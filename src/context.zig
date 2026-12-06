@@ -49529,3 +49529,62 @@ test "string and number formatters leave no scratch in the execution arena" {
         };
     }
 }
+
+test "legacy RegExp statics keep their subject alive across collections" {
+    // `RegExp.input`, `$&`, the contexts and `$1`..`$9` borrow the subject's
+    // bytes rather than copying them per match. Nothing retained the subject,
+    // so once it was collected these accessors read freed memory: on the
+    // previous tree the `exec` row below returned the allocator's poison bytes
+    // for `lastMatch` and `input` after 28 collections. Every way of recording
+    // a match is covered, each with a subject that becomes garbage before the
+    // statics are read.
+    const Case = struct { name: []const u8, record: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "exec", .record = "/a(b+)(c)?/.exec(subject());" },
+        .{ .name = "test", .record = "/a(b+)(c)?/.test(subject());" },
+        .{ .name = "match /g", .record = "subject().match(/a(b+)(c)?/g);" },
+        .{ .name = "replace /g", .record = "subject().replace(/a(b+)(c)?/g, '$1');" },
+        .{ .name = "split", .record = "subject().split(/a(b+)(c)?/);" },
+        .{ .name = "exec on a coerced object", .record = "/a(b+)(c)?/.exec({ toString: subject });" },
+    };
+    for ([_][]const u8{ "", "\\u00e9", "\\u4e2d", "\\ud83d\\ude00" }) |suffix| {
+        for (cases) |case| {
+            const ctx = try Context.createWith(std.testing.allocator, .{
+                .enable_gc = true,
+                .enable_jit = false,
+                .heap_limit_bytes = 16 * 1024 * 1024,
+            });
+            defer ctx.destroy();
+            const source = try std.fmt.allocPrint(std.testing.allocator,
+                \\var TAIL = "{s}", LEFT = "xy".repeat(40);
+                \\function subject() {{ return LEFT + "a" + "b".repeat(3000) + TAIL + String(Date.now() % 1); }}
+                \\function churn() {{ var junk; for (var i = 0; i < 2000; i++) junk = "z".repeat(5000 + (i % 13)) + i; }}
+                \\function check() {{
+                \\  var want = subject(), body = "a" + "b".repeat(3000);
+                \\  if (RegExp.input !== want) return "input " + RegExp.input.length;
+                \\  if (RegExp.lastMatch !== body) return "lastMatch " + RegExp.lastMatch.length;
+                \\  if (RegExp.leftContext !== LEFT) return "leftContext";
+                \\  if (RegExp.rightContext !== TAIL + "0") return "rightContext";
+                \\  if (RegExp.$1 !== "b".repeat(3000)) return "$1";
+                \\  if (RegExp.$2 !== "" || RegExp.lastParen !== RegExp.$1) return "$2/lastParen";
+                \\  return "ok";
+                \\}}
+                \\{s}
+                \\for (var round = 0; round < 20; round++) churn();
+                \\var first = check();
+                \\RegExp.input = subject() + "!";
+                \\for (var round = 0; round < 20; round++) churn();
+                \\first === "ok" ? (RegExp.input === subject() + "!" && RegExp.lastMatch.length === 3001 ? "ok" : "setter") : first;
+            , .{ suffix, case.record });
+            defer std.testing.allocator.free(source);
+            const collections_before = ctx.runtimeHeapAccounting().collections;
+            const verdict = try ctx.evaluate(source);
+            std.testing.expectEqualStrings("ok", verdict.asStr()) catch |err| {
+                std.debug.print("legacy RegExp statics: {s}, tail \"{s}\"\n", .{ case.name, suffix });
+                return err;
+            };
+            // The subject really was collectable while the statics borrowed it.
+            try std.testing.expect(ctx.runtimeHeapAccounting().collections > collections_before);
+        }
+    }
+}

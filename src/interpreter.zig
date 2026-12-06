@@ -3682,15 +3682,25 @@ pub const OperandRoots = struct {
 /// `ret` unwinds to the enclosing function, `brk`/`cont` to the enclosing loop.
 const Signal = enum { none, ret, brk, cont };
 
-/// Legacy static RegExp match state (Annex B 22.2.4.x). All slices are owned by
-/// the interpreter arena; the empty string is the initial/no-match value.
-const RegExpLegacy = struct {
+/// Legacy static RegExp match state (Annex B 22.2.4.x). The slices borrow the
+/// subject's bytes instead of copying them per match, so they are valid only
+/// while that subject is: `input_owner` and `match_owner` are the String
+/// values whose cells own the borrowed bytes, and the collector marks and
+/// relocates both (a string cell's bytes are out of line and do not move with
+/// it). Without an owner, reading `RegExp.lastMatch` after the subject was
+/// collected returned freed memory. A slice into the execution arena needs no
+/// owner; the empty string is the initial/no-match value.
+pub const RegExpLegacy = struct {
     input: []const u8 = "",
     last_match: []const u8 = "",
     last_paren: []const u8 = "",
     left_context: []const u8 = "",
     right_context: []const u8 = "",
     groups: [9][]const u8 = .{ "", "", "", "", "", "", "", "", "" },
+    /// Owner of `input`; replaced by a match and by the `RegExp.input` setter.
+    input_owner: Value = Value.undef(),
+    /// Owner of the match, context and capture slices.
+    match_owner: Value = Value.undef(),
 };
 
 pub const InheritedPropertyObservation = struct {
@@ -14080,10 +14090,19 @@ pub const Interpreter = struct {
             return Value.obj(o);
         }
         if (eq(name, "exec")) {
-            const src = arg0(args);
+            // ToString(S) once, kept in a published slot: `input` borrows this
+            // cell's bytes across the `lastIndex` coercion (user code) and the
+            // result allocations below, and the legacy statics retain it.
+            var subject = [1]Value{try self.toStringValue(arg0(args))};
+            var subject_roots = OperandRoots{ .previous = self.gc_operand_roots, .values = &subject };
+            if (self.gc != null) self.gc_operand_roots = &subject_roots;
+            defer if (self.gc != null) {
+                self.gc_operand_roots = subject_roots.previous;
+            };
+            const src = subject[0];
             // The regex engine scans `input` as WTF-8, so a flat-latin1 subject
             // cell must be re-encoded (not read as its raw 1-byte-per-unit image).
-            const input = try self.toStringWtf8(src);
+            const input = try src.asWtf8(self.arena);
             // ASCII input ⇒ byte offset == UTF-16 index, so the conversions below
             // are O(1) and this exec-in-a-loop stays O(n) overall (see isAscii).
             // The flag is cached on the source string's cell; a coerced non-string
@@ -14124,12 +14143,12 @@ pub const Interpreter = struct {
                 // Borrowed legacy slices + reuse of the source string cell avoid an
                 // O(n) input/context copy per call, so exec-in-a-loop stays O(n)
                 // (search_input is arena/cell lifetime — same as the fast path).
-                recordRegexpLegacyBorrowed(self, search_input, mstart, mend, m.captures);
+                try recordRegexpLegacyBorrowed(self, subject[0], search_input, m);
                 const arr = try self.newArray();
                 try arr.asObj().appendElement(self.arena, try Value.strAlloc(self.arena, try self.stringSliceFromSearchSpan(input, search_input, mstart, mend, null)));
                 for (0..m.captures.len) |i| try arr.asObj().appendElement(self.arena, try self.captureValSpan(m, i, input, search_input, null));
                 try self.setProp(arr.asObj(), "index", Value.num(@floatFromInt(utf16IndexForByteOffsetA(search_input, mstart, ascii))));
-                try self.setProp(arr.asObj(), "input", if (src.isString()) src else try Value.strAlloc(self.arena, input));
+                try self.setProp(arr.asObj(), "input", subject[0]);
                 const groups = try self.regexGroupsSpan(re, m, input, search_input, null);
                 try self.setProp(arr.asObj(), "groups", if (groups) |g| Value.obj(g) else Value.undef());
                 // The `d` (hasIndices) flag adds a parallel match-indices array.
@@ -14147,8 +14166,15 @@ pub const Interpreter = struct {
     }
 
     pub fn regexpTestBuiltin(self: *Interpreter, o: *value.Object, input_arg: Value) EvalError!bool {
-        const input = try self.toStringWtf8(input_arg);
-        const ascii = input_arg.isString() and input_arg.strIsAscii();
+        // As in `exec`: one ToString(S), published while `input` borrows it.
+        var subject = [1]Value{try self.toStringValue(input_arg)};
+        var subject_roots = OperandRoots{ .previous = self.gc_operand_roots, .values = &subject };
+        if (self.gc != null) self.gc_operand_roots = &subject_roots;
+        defer if (self.gc != null) {
+            self.gc_operand_roots = subject_roots.previous;
+        };
+        const input = try subject[0].asWtf8(self.arena);
+        const ascii = subject[0].strIsAscii();
         const li = toLen(try self.toNumberV(try self.getProperty(Value.obj(o), "lastIndex")));
         const flags = o.regexFlags();
         const global = std.mem.indexOfScalar(u8, flags, 'g') != null;
@@ -14177,7 +14203,7 @@ pub const Interpreter = struct {
             if (global or sticky) try self.setRegExpLastIndex(o, @floatFromInt(utf16IndexForByteOffsetA(search_input, m.end, ascii)));
             // Borrowed legacy slices avoid an O(n) copy per call → test-in-a-loop
             // is O(n) (search_input is arena/cell lifetime, same as the fast path).
-            recordRegexpLegacyBorrowed(self, search_input, m.start, m.end, m.captures);
+            try recordRegexpLegacyBorrowed(self, subject[0], search_input, m);
             return true;
         }
         if (global or sticky) try self.setRegExpLastIndex(o, 0);
@@ -14986,7 +15012,22 @@ pub const Interpreter = struct {
     /// and `input_u16_len` are precomputed once by the caller, and the UTF-16↔byte
     /// conversions resume from the shared `cursor`. Identical result to the
     /// property-`exec` path; used by the internal global loops.
-    fn regexBuiltinExecWith(self: *Interpreter, o: *value.Object, input: []const u8, input_value: Value, search_input: []const u8, flags: []const u8, input_u16_len: usize, cursor: *RxCursor, input_cursor: *RxCursor) EvalError!Value {
+    fn regexBuiltinExecWith(
+        self: *Interpreter,
+        o: *value.Object,
+        input: []const u8,
+        input_value: Value,
+        /// `input_value`'s own WTF-8 bytes (its `asWtf8` view), byte for
+        /// byte equal to `input`. `input` belongs to a cell this loop cannot
+        /// name, so the legacy statics borrow these instead and retain
+        /// `input_value` as their owner.
+        legacy_input: []const u8,
+        search_input: []const u8,
+        flags: []const u8,
+        input_u16_len: usize,
+        cursor: *RxCursor,
+        input_cursor: *RxCursor,
+    ) EvalError!Value {
         const li = toLen(try self.toNumberV(try self.getProperty(Value.obj(o), "lastIndex")));
         const live_flags = o.regexFlags();
         const cached_unicode = std.mem.indexOfScalar(u8, flags, 'u') != null or std.mem.indexOfScalar(u8, flags, 'v') != null;
@@ -15020,7 +15061,10 @@ pub const Interpreter = struct {
             _ = input_cursor.byteForUtf16(input, mstart_units);
             const origin = RxSpanOrigin{ .search = search_origin, .input = input_cursor.* };
             if (global or sticky) try self.setRegExpLastIndex(o, @floatFromInt(mend_units));
-            recordRegexpLegacyBorrowed(self, search_input, mstart, mend, m.captures);
+            // `search_input` is `input` itself unless a non-Unicode scan had to
+            // expand astral scalars, and that expansion lives in the arena.
+            std.debug.assert(legacy_input.len == input.len);
+            try recordRegexpLegacyBorrowed(self, input_value, if (search_input.ptr == input.ptr) legacy_input else search_input, m);
             const arr = try self.newArray();
             try arr.asObj().appendElement(self.arena, try Value.strAlloc(self.arena, try self.stringSliceFromSearchSpan(input, search_input, mstart, mend, origin)));
             for (0..m.captures.len) |i| try arr.asObj().appendElement(self.arena, try self.captureValSpan(m, i, input, search_input, origin));
@@ -15203,6 +15247,7 @@ pub const Interpreter = struct {
         const fast = self.regexpHasBuiltinExec(rx);
         const search_input = if (fast) try self.regexpSearchInput(s, full_unicode) else "";
         const input_value = if (fast) try Value.strAlloc(self.arena, s) else Value.undef();
+        const legacy_input = if (fast) try input_value.asWtf8(self.arena) else "";
         const input_ascii = fast and input_value.strIsAscii();
         const input_u16 = if (fast) utf16LenOfStringA(s, input_ascii) else 0;
         var cursor: RxCursor = .{ .ascii = input_ascii };
@@ -15216,7 +15261,7 @@ pub const Interpreter = struct {
         const arr = try self.newArray();
         while (true) {
             const result = if (fast)
-                try self.regexBuiltinExecWith(rx.asObj(), s, input_value, search_input, flags, input_u16, &cursor, &input_cursor)
+                try self.regexBuiltinExecWith(rx.asObj(), s, input_value, legacy_input, search_input, flags, input_u16, &cursor, &input_cursor)
             else
                 try self.regexpExecGenericValue(rx, self.tempRoot(exec_input_root, exec_input));
             if (result.isNull()) return if (arr.asObj().elementsLen() == 0) Value.nul() else arr;
@@ -15260,6 +15305,7 @@ pub const Interpreter = struct {
         const unicode = std.mem.indexOfScalar(u8, flags, 'u') != null or std.mem.indexOfScalar(u8, flags, 'v') != null;
         const search_input = if (fast) try self.regexpSearchInput(s, unicode) else "";
         const input_value = if (fast) try Value.strAlloc(self.arena, s) else Value.undef();
+        const legacy_input = if (fast) try input_value.asWtf8(self.arena) else "";
         const input_ascii = fast and input_value.strIsAscii();
         const input_u16 = if (fast) utf16LenOfStringA(s, input_ascii) else 0;
         var cursor: RxCursor = .{ .ascii = input_ascii };
@@ -15273,7 +15319,7 @@ pub const Interpreter = struct {
         var results: std.ArrayListUnmanaged(Value) = .empty;
         while (true) {
             const result = if (fast)
-                try self.regexBuiltinExecWith(rx.asObj(), s, input_value, search_input, flags, input_u16, &cursor, &input_cursor)
+                try self.regexBuiltinExecWith(rx.asObj(), s, input_value, legacy_input, search_input, flags, input_u16, &cursor, &input_cursor)
             else
                 try self.regexpExecGenericValue(rx, self.tempRoot(exec_input_root, exec_input));
             if (result.isNull()) break;
@@ -15420,6 +15466,7 @@ pub const Interpreter = struct {
         const fast = self.regexpHasBuiltinExec(splitter);
         const search_input = if (fast) try self.regexpSearchInput(s, full_unicode) else "";
         const input_value = if (fast) try Value.strAlloc(self.arena, s) else Value.undef();
+        const legacy_input = if (fast) try input_value.asWtf8(self.arena) else "";
         const input_ascii = fast and input_value.strIsAscii();
         const input_u16 = if (fast) size else 0;
         var exec_cursor: RxCursor = .{ .ascii = input_ascii };
@@ -15434,7 +15481,7 @@ pub const Interpreter = struct {
         while (q < size) {
             try self.setRegExpLikeLastIndex(splitter, @floatFromInt(q));
             const z = if (fast)
-                try self.regexBuiltinExecWith(splitter.asObj(), s, input_value, search_input, splitter_flags, input_u16, &exec_cursor, &input_cursor)
+                try self.regexBuiltinExecWith(splitter.asObj(), s, input_value, legacy_input, search_input, splitter_flags, input_u16, &exec_cursor, &input_cursor)
             else
                 try self.regexpExecGenericValue(splitter, self.tempRoot(exec_input_root, exec_input));
             if (z.isNull()) {
@@ -42494,25 +42541,38 @@ fn regexpSymbolMethod(comptime op: []const u8) value.NativeFn {
 /// substrings (group i at index i-1); an absent group is the empty string. The
 /// whole-input parts are stored as borrowed slices into `input` (O(1), no copy)
 /// instead of duping the entire string per match — so exec/test/replace in a loop
-/// stay O(n) rather than O(n^2). Safe only when `input` is arena/cell-lifetime
-/// (it outlives the legacy statics), which every caller guarantees; `captures`
-/// may come from a reused match buffer, so those small values are still copied.
-pub fn recordRegexpLegacyBorrowed(self: *Interpreter, input: []const u8, start: usize, end: usize, captures: []const []const u8) void {
-    const s = @min(start, input.len);
-    const e = @min(end, input.len);
-    self.re_legacy.input = input;
-    self.re_legacy.last_match = input[s..e];
-    self.re_legacy.left_context = input[0..s];
-    self.re_legacy.right_context = input[e..];
-    // The whole-input parts above are arena-stable slices (O(1)); capture strings
-    // may come from a reused match buffer, so copy those small values.
+/// stay O(n) rather than O(n^2). `input` is either bytes of `subject`'s cell or
+/// an execution-arena transcoding of them; `subject` is retained as the owner
+/// so the borrowed slices cannot outlive it. Capture groups borrow the same
+/// way through their byte spans; only a match that reports no spans has its
+/// (small) capture strings copied, since those may sit in a reused buffer.
+pub fn recordRegexpLegacyBorrowed(self: *Interpreter, subject: Value, input: []const u8, m: regex.Match) EvalError!void {
+    const s = @min(m.start, input.len);
+    const e = @min(m.end, input.len);
+    var groups: [9][]const u8 = .{ "", "", "", "", "", "", "", "", "" };
     var last_paren: []const u8 = "";
-    for (self.re_legacy.groups[0..], 0..) |*g, i| {
-        const cap: []const u8 = if (i < captures.len) (self.arena.dupe(u8, captures[i]) catch "") else "";
+    for (&groups, 0..) |*g, i| {
+        if (i >= m.captures.len) break;
+        if (i < m.captures_present.len and !m.captures_present[i]) continue;
+        const cap: []const u8 = if (i < m.capture_spans.len) span: {
+            const lo = @min(m.capture_spans[i][0], input.len);
+            const hi = @min(m.capture_spans[i][1], input.len);
+            break :span if (lo < hi) input[lo..hi] else "";
+        } else try self.arena.dupe(u8, m.captures[i]);
         g.* = cap;
         if (cap.len > 0) last_paren = cap;
     }
-    self.re_legacy.last_paren = last_paren;
+    // Nothing above can fail after this point, so the statics change as one.
+    self.re_legacy = .{
+        .input = input,
+        .last_match = input[s..e],
+        .left_context = input[0..s],
+        .right_context = input[e..],
+        .last_paren = last_paren,
+        .groups = groups,
+        .input_owner = subject,
+        .match_owner = subject,
+    };
 }
 
 /// A legacy RegExp accessor getter/setter must be invoked with the %RegExp%
@@ -42557,7 +42617,9 @@ fn regexpLegacyGetter(comptime field: ReLegacyField) value.NativeFn {
 fn regexpLegacyInputSetter(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     try regexpLegacyBrandCheck(self, this);
-    self.re_legacy.input = try self.toStringWtf8(if (args.len > 0) args[0] else Value.undef());
+    const subject = try self.toStringValue(if (args.len > 0) args[0] else Value.undef());
+    self.re_legacy.input_owner = subject; // published before `asWtf8` can allocate
+    self.re_legacy.input = try subject.asWtf8(self.arena);
     return Value.undef();
 }
 
@@ -66082,7 +66144,7 @@ test "RegExp budget exhaustion throws without resetting lastIndex" {
             else => {
                 var cursor = Interpreter.RxCursor{ .ascii = true };
                 var input_cursor = Interpreter.RxCursor{ .ascii = true };
-                try std.testing.expectError(error.Throw, machine.regexBuiltinExecWith(expression, input, Value.str(input), input, "gy", input.len, &cursor, &input_cursor));
+                try std.testing.expectError(error.Throw, machine.regexBuiltinExecWith(expression, input, Value.str(input), input, input, "gy", input.len, &cursor, &input_cursor));
             },
         }
         try std.testing.expectEqualStrings("RangeError", (try machine.getProperty(machine.exception, "name")).asStr());

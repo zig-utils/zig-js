@@ -3271,6 +3271,9 @@ pub fn traceInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
     var operand_roots = machine.gc_operand_roots;
     while (operand_roots) |operands| : (operand_roots = operands.previous)
         for (operands.values) |operand| markValue(v, operand);
+    // The legacy RegExp statics borrow these strings' bytes (see `RegExpLegacy`).
+    markValue(v, machine.re_legacy.input_owner);
+    markValue(v, machine.re_legacy.match_owner);
     // A tree tail call is prepared after its owning call's root record has been
     // published, but is consumed after that record is retired. Keep the pending
     // [[Call]] inputs live across that handoff (including a callee that triggers
@@ -3431,6 +3434,8 @@ pub fn relocateInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
     var operand_roots = machine.gc_operand_roots;
     while (operand_roots) |operands| : (operand_roots = operands.previous)
         for (operands.values) |*operand| gc_relocation.rewriteValueSlot(v, operand);
+    gc_relocation.rewriteValueSlot(v, &machine.re_legacy.input_owner);
+    gc_relocation.rewriteValueSlot(v, &machine.re_legacy.match_owner);
     for (machine.gc_execs.items) |exec| relocateExecRoots(exec, v);
     if (machine.tree_tail_call) |*tail| {
         gc_relocation.rewriteValueSlot(v, &tail.callee);
