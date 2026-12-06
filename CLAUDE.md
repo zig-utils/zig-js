@@ -143,10 +143,20 @@ it, because the peak is one step. For work confined to one module, compile that
 module as its own test root instead; it links only what the module imports:
 
 ```bash
-zig test --dep regex --dep gc -Mroot=src/parser.zig \
-  -Mregex=../zig-regex/src/root.zig -Mgc=../zig-gc/src/root.zig -lc \
+zig test --dep regex --dep gc --dep engine_options -Mroot=src/parser.zig \
+  -Mregex=../zig-regex/src/root.zig -Mgc=../zig-gc/src/root.zig \
+  -Mengine_options=<options.zig> -lc \
   --test-filter <substr>          # peaks ~307 MB, names each test it ran
 ```
+
+`build.zig` generates the `engine_options` module (the `-Dslim` feature
+switches), so a hand-run probe must supply it: `<options.zig>` is any file
+declaring `pub const enable_intl`, `enable_wasm`, `enable_temporal` and
+`enable_legacy_encodings` as `bool` (all `true` for the default profile; the
+authoritative list is the `engine_options.addOption` calls in `build.zig`).
+Without it the root fails with `no module named 'engine_options'`. A filter
+that reaches a WebAssembly test also needs `wasm_test_options`, which only
+`zig build test` provides — keep probe filters off those names.
 
 Zig's optimization and sanitizer options apply to the **next module
 declaration**. Put `-OReleaseSafe` or `-fsanitize-thread` before `-Mroot`, and
@@ -155,9 +165,10 @@ Appending it after `-Mgc` does not qualify the engine root. For example, an
 instrumented engine and both dependencies use:
 
 ```bash
-zig test -fsanitize-thread --dep regex --dep gc -Mroot=src/context.zig \
+zig test -fsanitize-thread --dep regex --dep gc --dep engine_options -Mroot=src/context.zig \
   -fsanitize-thread -Mregex=../zig-regex/src/root.zig \
-  -fsanitize-thread -Mgc=../zig-gc/src/root.zig -lc \
+  -fsanitize-thread -Mgc=../zig-gc/src/root.zig \
+  -Mengine_options=<options.zig> -lc \
   --test-filter <substr>
 ```
 
