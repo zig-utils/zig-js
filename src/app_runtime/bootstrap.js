@@ -157,6 +157,14 @@
         if (fill) out.fill(fill);
         return out;
       }
+      static allocUnsafe(size) {
+        return new BufferPolyfill(size);
+      }
+      static byteLength(val, encoding = 'utf8') {
+        if (typeof val === 'string') return BufferPolyfill.from(val, encoding).length;
+        if (val && typeof val.byteLength === 'number') return val.byteLength;
+        return 0;
+      }
       static isBuffer(v) { return v instanceof Uint8Array; }
       static concat(list) {
         const total = list.reduce((a, b) => a + b.length, 0);
@@ -183,14 +191,68 @@
         }
         return dec.decode(this);
       }
-      includes(val) {
-        const needle = typeof val === 'string' ? BufferPolyfill.from(val) : val;
-        if (!needle.length) return true;
-        outer: for (let i = 0; i <= this.length - needle.length; i++) {
-          for (let j = 0; j < needle.length; j++) if (this[i + j] !== needle[j]) continue outer;
-          return true;
+      copy(target, targetStart = 0, sourceStart = 0, sourceEnd = this.length) {
+        const s = Math.max(0, sourceStart | 0);
+        const e = Math.min(this.length, sourceEnd === undefined ? this.length : (sourceEnd | 0));
+        const t = Math.max(0, targetStart | 0);
+        const len = Math.max(0, Math.min(e - s, target.length - t));
+        if (len === 0) return 0;
+        if (target === this || target.buffer === this.buffer) {
+          target.set(Uint8Array.prototype.slice.call(this, s, s + len), t);
+        } else {
+          target.set(Uint8Array.prototype.subarray.call(this, s, s + len), t);
         }
-        return false;
+        return len;
+      }
+      write(str, offset = 0, length, encoding = 'utf8') {
+        const off = Math.max(0, offset | 0);
+        if (off >= this.length) return 0;
+        const bytes = BufferPolyfill.from(String(str), encoding);
+        const len = Math.min(bytes.length, length === undefined ? this.length - off : Math.max(0, length | 0), this.length - off);
+        this.set(bytes.subarray(0, len), off);
+        return len;
+      }
+      equals(other) {
+        if (!other || this.length !== other.length) return false;
+        for (let i = 0; i < this.length; i++) if (this[i] !== other[i]) return false;
+        return true;
+      }
+      readUInt32BE(off = 0) {
+        return (((this[off] << 24) >>> 0) | (this[off + 1] << 16) | (this[off + 2] << 8) | this[off + 3]) >>> 0;
+      }
+      readUInt32LE(off = 0) {
+        return (((this[off + 3] << 24) >>> 0) | (this[off + 2] << 16) | (this[off + 1] << 8) | this[off]) >>> 0;
+      }
+      readInt32BE(off = 0) {
+        return (this[off] << 24) | (this[off + 1] << 16) | (this[off + 2] << 8) | this[off + 3];
+      }
+      readInt32LE(off = 0) {
+        return (this[off + 3] << 24) | (this[off + 2] << 16) | (this[off + 1] << 8) | this[off];
+      }
+      readUInt16BE(off = 0) { return (this[off] << 8) | this[off + 1]; }
+      readUInt16LE(off = 0) { return this[off] | (this[off + 1] << 8); }
+      indexOf(val, byteOffset = 0, encoding) {
+        if (typeof val === 'number') return Uint8Array.prototype.indexOf.call(this, val & 0xff, byteOffset);
+        const needle = typeof val === 'string' ? BufferPolyfill.from(val, encoding) : val;
+        const nlen = needle.length;
+        if (nlen === 0) return Math.max(0, Math.min(byteOffset | 0, this.length));
+        const first = needle[0];
+        const limit = this.length - nlen;
+        let pos = Math.max(0, byteOffset | 0);
+        while (pos <= limit) {
+          pos = Uint8Array.prototype.indexOf.call(this, first, pos);
+          if (pos === -1 || pos > limit) return -1;
+          let match = true;
+          for (let j = 1; j < nlen; j++) {
+            if (this[pos + j] !== needle[j]) { match = false; break; }
+          }
+          if (match) return pos;
+          pos++;
+        }
+        return -1;
+      }
+      includes(val, byteOffset = 0, encoding) {
+        return this.indexOf(val, byteOffset, encoding) !== -1;
       }
     }
     globalThis.Buffer = BufferPolyfill;
@@ -294,24 +356,34 @@
     readFileSync: (p, opts) => {
       const enc = typeof opts === 'string' ? opts : opts?.encoding;
       if (enc) return z.fsReadFile(String(p));
-      return Buffer.from(z.fsReadFileBase64(String(p)), 'base64');
+      const filePath = String(p);
+      const st = wrapStat(z.fsStat(filePath, false));
+      const size = st.size || 0;
+      if (size === 0) return Buffer.alloc(0);
+      const out = Buffer.allocUnsafe(size);
+      const n = z.fsReadInto(filePath, 0, out, 0, size);
+      return n === size ? out : out.subarray(0, n);
     },
     writeFileSync: (p, data) => {
       if (typeof data === 'string') {
         z.fsWriteFile(String(p), data);
       } else {
-        z.fsWriteFileBase64(String(p), Buffer.from(data).toString('base64'), false);
+        const buf = ArrayBuffer.isView(data) ? data : Buffer.from(data);
+        z.fsWriteFrom(String(p), buf, 0, buf.byteLength, false);
       }
     },
     appendFileSync: (p, data) => {
       if (typeof data === 'string') {
         z.fsAppendFile(String(p), data);
       } else {
-        z.fsWriteFileBase64(String(p), Buffer.from(data).toString('base64'), true);
+        const buf = ArrayBuffer.isView(data) ? data : Buffer.from(data);
+        z.fsWriteFrom(String(p), buf, 0, buf.byteLength, true);
       }
     },
     mkdirSync: (p, opts) => z.fsMkdir(String(p), Boolean(opts && opts.recursive)),
     rmSync: (p, opts) => z.fsRm(String(p), Boolean(opts && opts.recursive), Boolean(opts && opts.force)),
+    rmdirSync: (p) => z.fsRmdir(String(p)),
+    utimesSync: () => {},
     unlinkSync: (p) => z.fsUnlink(String(p)),
     renameSync: (a, b) => z.fsRename(String(a), String(b)),
     copyFileSync: (a, b) => z.fsCopyFile(String(a), String(b)),
@@ -327,22 +399,137 @@
     },
     constants: { F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1 },
     openSync: (p) => {
-      const content = Buffer.from(z.fsReadFileBase64(String(p)), 'base64');
+      const filePath = String(p);
+      z.fsStat(filePath, false);
       const id = ++_nextFd;
-      _openFds.set(id, { buf: content, pos: 0 });
+      _openFds.set(id, { path: filePath, pos: 0 });
       return id;
     },
     readSync: (fd, buf, offset, length, position) => {
       const entry = _openFds.get(fd);
       if (!entry) return 0;
       const start = position === null || position === undefined ? entry.pos : position;
-      if (start >= entry.buf.length) return 0;
-      const count = Math.min(length, entry.buf.length - start);
-      buf.set(entry.buf.subarray(start, start + count), offset);
+      const count = z.fsReadInto(entry.path, start, buf, offset || 0, length);
       entry.pos = start + count;
       return count;
     },
     closeSync: (fd) => { _openFds.delete(fd); },
+    createReadStream: (p, opts = {}) => {
+      const filePath = String(p);
+      const em = new EventEmitter();
+      const chunkSize = (opts && opts.highWaterMark) || 65536;
+      let destroyed = false;
+      const stream = {
+        on: (ev, fn) => { em.on(ev, fn); return stream; },
+        once: (ev, fn) => { em.once(ev, fn); return stream; },
+        off: (ev, fn) => { em.off(ev, fn); return stream; },
+        removeListener: (ev, fn) => { em.removeListener(ev, fn); return stream; },
+        destroy: () => { destroyed = true; return stream; },
+      };
+      setTimeout(() => {
+        if (destroyed) return;
+        let total = 0;
+        try {
+          total = wrapStat(z.fsStat(filePath, false)).size || 0;
+        } catch (err) {
+          em.emit('error', err);
+          em.emit('close');
+          return;
+        }
+        let off = 0;
+        const pump = () => {
+          if (destroyed) return;
+          if (off >= total) {
+            em.emit('end');
+            em.emit('close');
+            return;
+          }
+          const toRead = Math.min(chunkSize, total - off);
+          const buf = Buffer.allocUnsafe(toRead);
+          let n = 0;
+          try {
+            n = z.fsReadInto(filePath, off, buf, 0, toRead);
+          } catch (err) {
+            em.emit('error', err);
+            em.emit('close');
+            return;
+          }
+          if (n <= 0) {
+            em.emit('end');
+            em.emit('close');
+            return;
+          }
+          off += n;
+          em.emit('data', n === toRead ? buf : buf.subarray(0, n));
+          if (off >= total) {
+            em.emit('end');
+            em.emit('close');
+          } else {
+            setTimeout(pump, 0);
+          }
+        };
+        pump();
+      }, 0);
+      return stream;
+    },
+    createWriteStream: (p) => {
+      const filePath = String(p);
+      const em = new EventEmitter();
+      let opened = false;
+      let finished = false;
+      let failed = null;
+      const writeChunk = (chunk) => {
+        if (failed) return;
+        try {
+          const append = opened;
+          opened = true;
+          if (typeof chunk === 'string') {
+            if (append) z.fsAppendFile(filePath, chunk);
+            else z.fsWriteFile(filePath, chunk);
+          } else {
+            const buf = ArrayBuffer.isView(chunk) ? chunk : Buffer.from(chunk);
+            z.fsWriteFrom(filePath, buf, 0, buf.byteLength, append);
+          }
+        } catch (err) {
+          failed = err;
+          Promise.resolve().then(() => em.emit('error', err));
+        }
+      };
+      const stream = {
+        on: (ev, fn) => {
+          em.on(ev, fn);
+          if (ev === 'finish' && finished) Promise.resolve().then(fn);
+          if (ev === 'error' && failed) Promise.resolve().then(() => fn(failed));
+          return stream;
+        },
+        once: (ev, fn) => {
+          if (ev === 'finish' && finished) { Promise.resolve().then(fn); return stream; }
+          if (ev === 'error' && failed) { Promise.resolve().then(() => fn(failed)); return stream; }
+          em.once(ev, fn);
+          return stream;
+        },
+        off: (ev, fn) => { em.off(ev, fn); return stream; },
+        removeListener: (ev, fn) => { em.removeListener(ev, fn); return stream; },
+        write: (chunk) => {
+          if (chunk !== undefined && chunk !== null) writeChunk(chunk);
+          return !failed;
+        },
+        end: (chunk) => {
+          if (chunk !== undefined && chunk !== null) writeChunk(chunk);
+          else if (!opened && !failed) writeChunk('');
+          if (!failed && !finished) {
+            finished = true;
+            Promise.resolve().then(() => {
+              em.emit('finish');
+              em.emit('close');
+            });
+          }
+          return stream;
+        },
+        destroy: () => stream,
+      };
+      return stream;
+    },
     watch: () => ({ close() {} }),
     readdirSync: (p, opts) => {
       const entries = JSON.parse(z.fsReaddir(String(p)));
@@ -446,22 +633,19 @@
     randomBytes: (n) => Buffer.from(z.cryptoRandomBytesHex(Number(n)), 'hex'),
     createHash: (alg) => {
       if (String(alg).toLowerCase() !== 'sha256') throw new Error(`Unsupported hash algorithm: ${alg}`);
-      const parts = [];
-      let allStrings = true;
+      const id = z.cryptoSha256Create();
       return {
         update(data) {
           if (typeof data === 'string') {
-            parts.push(data);
+            z.cryptoSha256Update(id, data);
           } else {
-            allStrings = false;
-            parts.push(Buffer.from(data));
+            const buf = ArrayBuffer.isView(data) ? data : Buffer.from(data);
+            z.cryptoSha256Update(id, buf);
           }
           return this;
         },
         digest(enc = 'hex') {
-          const hex = allStrings
-            ? z.cryptoSha256Hex(parts.join(''))
-            : z.cryptoSha256Base64(Buffer.concat(parts.map((p) => (typeof p === 'string' ? Buffer.from(p, 'utf8') : p))).toString('base64'));
+          const hex = z.cryptoSha256DigestHex(id);
           return enc === 'hex' ? hex : Buffer.from(hex, 'hex');
         },
       };
@@ -472,20 +656,34 @@
   // --- Unified timers & async child process scheduler ---
   let _nextTimer = 1;
   const _timers = new Map();
+  function makeTimerHandle(entry) {
+    return {
+      id: entry.id,
+      ref() { entry.refd = true; return this; },
+      unref() { entry.refd = false; return this; },
+      [Symbol.toPrimitive]() { return entry.id; },
+    };
+  }
+  function timerIdOf(t) {
+    if (t === undefined || t === null) return null;
+    return typeof t === 'object' ? t.id : t;
+  }
   globalThis.setTimeout = (fn, delay = 0, ...args) => {
     const id = _nextTimer++;
     const ms = Math.max(0, Number(delay) || 0);
-    _timers.set(id, { id, fn, args, dueAt: Date.now() + ms, interval: 0 });
-    return id;
+    const entry = { id, fn, args, dueAt: Date.now() + ms, interval: 0, refd: true };
+    _timers.set(id, entry);
+    return makeTimerHandle(entry);
   };
-  globalThis.clearTimeout = (id) => { if (id !== undefined && id !== null) _timers.delete(id); };
+  globalThis.clearTimeout = (t) => { const id = timerIdOf(t); if (id !== null) _timers.delete(id); };
   globalThis.setInterval = (fn, delay = 0, ...args) => {
     const id = _nextTimer++;
     const ms = Math.max(10, Number(delay) || 10);
-    _timers.set(id, { id, fn, args, dueAt: Date.now() + ms, interval: ms });
-    return id;
+    const entry = { id, fn, args, dueAt: Date.now() + ms, interval: ms, refd: true };
+    _timers.set(id, entry);
+    return makeTimerHandle(entry);
   };
-  globalThis.clearInterval = (id) => { if (id !== undefined && id !== null) _timers.delete(id); };
+  globalThis.clearInterval = (t) => { const id = timerIdOf(t); if (id !== null) _timers.delete(id); };
 
   const _activePipes = new Set();
   const _activeChildren = new Set();
@@ -669,9 +867,11 @@
   }
 
   z.setEventTick((sigNum) => {
+    let didWork = false;
     if (sigNum && sigNum !== 0) {
       const sigName = SIGNAL_NAMES[sigNum];
       if (sigName && _procEmitter.listenerCount(sigName) > 0) {
+        didWork = true;
         try { _procEmitter.emit(sigName); } catch {}
       } else {
         procObj.exit(128 + sigNum);
@@ -683,8 +883,9 @@
       if (p.closed) { _activePipes.delete(p); continue; }
       for (let reads = 0; reads < 8; reads++) {
         const b64 = z.fdReadBase64(p.fd, 0);
-        if (b64 === null) { p.finish(); break; }
+        if (b64 === null) { didWork = true; p.finish(); break; }
         if (b64.length === 0) break;
+        didWork = true;
         p.pushChunk(Buffer.from(b64, 'base64'));
       }
     }
@@ -694,6 +895,7 @@
       if (c.done) { _activeChildren.delete(c); continue; }
       const code = z.procWait(c.pid, true);
       if (code !== null && code !== undefined) {
+        didWork = true;
         c.finish(code);
       }
     }
@@ -703,6 +905,7 @@
       const raw = z.httpFetchPoll(fid);
       if (raw !== null && raw !== undefined) {
         _activeFetches.delete(fid);
+        didWork = true;
         try { fjob.finish(JSON.parse(raw)); } catch (err) { fjob.reject(err); }
       }
     }
@@ -717,11 +920,17 @@
         } else {
           _timers.delete(id);
         }
+        didWork = true;
         try { if (typeof t.fn === 'function') t.fn(...t.args); } catch {}
       }
     }
 
-    let hasWork = _timers.size > 0 || _activePipes.size > 0 || _activeFetches.size > 0;
+    let hasWork = didWork || _activePipes.size > 0 || _activeFetches.size > 0;
+    if (!hasWork) {
+      for (const t of _timers.values()) {
+        if (t.refd) { hasWork = true; break; }
+      }
+    }
     if (!hasWork) {
       for (const c of _activeChildren) {
         if (c.refd && !c.done) { hasWork = true; break; }
@@ -774,9 +983,32 @@
       if (body && typeof body === 'object' && typeof body.__zigjsFilePath === 'string') {
         super('', init);
         this.__zigjsFilePath = body.__zigjsFilePath;
+      } else if (body && typeof body === 'object' && (typeof body.getReader === 'function' || typeof body[Symbol.asyncIterator] === 'function')) {
+        super('', init);
+        this.__zigjsStream = body;
       } else {
         super(body, init);
       }
+    }
+    async text() {
+      if (this.__zigjsStream) return readStreamText(this.__zigjsStream);
+      if (this.__zigjsFilePath) return z.fsReadFile(this.__zigjsFilePath);
+      return super.text();
+    }
+    async json() {
+      if (this.__zigjsStream || this.__zigjsFilePath) return JSON.parse(await this.text());
+      return super.json();
+    }
+    async arrayBuffer() {
+      if (this.__zigjsStream) {
+        const b = Buffer.from(await readStreamText(this.__zigjsStream), 'utf8');
+        return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+      }
+      if (this.__zigjsFilePath) {
+        const b = fsMod.readFileSync(this.__zigjsFilePath);
+        return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+      }
+      return super.arrayBuffer();
     }
   };
   globalThis.Response.json = (data, init = {}) => {
@@ -799,7 +1031,7 @@
       text: async () => z.fsReadFile(String(filePath)),
       json: async () => JSON.parse(z.fsReadFile(String(filePath))),
       arrayBuffer: async () => {
-        const buf = Buffer.from(z.fsReadFileBase64(String(filePath)), 'base64');
+        const buf = fsMod.readFileSync(String(filePath));
         return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
       },
     }),
@@ -820,8 +1052,8 @@
         z.fsWriteFile(String(filePath), data);
         return data.length;
       }
-      const buf = Buffer.from(data);
-      z.fsWriteFileBase64(String(filePath), buf.toString('base64'), false);
+      const buf = ArrayBuffer.isView(data) ? data : Buffer.from(data);
+      z.fsWriteFrom(String(filePath), buf, 0, buf.byteLength, false);
       return buf.byteLength;
     },
     spawnSync: (cmd, opts) => {
@@ -915,7 +1147,9 @@
           const readAllBytes = () => {
             try {
               if (!fsMod.existsSync(bodyPath) || totalSize === 0) return Buffer.alloc(0);
-              return Buffer.from(z.fsReadFileBase64(bodyPath), 'base64');
+              const out = Buffer.allocUnsafe(totalSize);
+              const n = z.fsReadInto(bodyPath, 0, out, 0, totalSize);
+              return n === totalSize ? out : out.subarray(0, n);
             } finally {
               cleanup();
             }
@@ -930,15 +1164,16 @@
                     cleanup();
                     return { done: true, value: undefined };
                   }
-                  const b64 = z.fsReadSliceBase64(bodyPath, offset, CHUNK);
-                  if (!b64) {
+                  const toRead = Math.min(CHUNK, totalSize - offset);
+                  const buf = Buffer.allocUnsafe(toRead);
+                  const n = z.fsReadInto(bodyPath, offset, buf, 0, toRead);
+                  if (n <= 0) {
                     cleanup();
                     return { done: true, value: undefined };
                   }
-                  const slice = Buffer.from(b64, 'base64');
-                  offset += slice.length;
+                  offset += n;
                   if (offset >= totalSize) cleanup();
-                  return { done: false, value: new Uint8Array(slice) };
+                  return { done: false, value: n === toRead ? buf : buf.subarray(0, n) };
                 },
                 releaseLock() {},
                 async cancel() { cleanup(); },

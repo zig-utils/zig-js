@@ -1,6 +1,6 @@
 .{
     .name = .zig_js,
-    .version = "0.2.0",
+    .version = "0.2.1",
     .fingerprint = 0x18569fa43f653b80,
     .minimum_zig_version = "0.18.0-dev",
     .dependencies = .{

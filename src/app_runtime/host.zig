@@ -131,6 +131,8 @@ pub const RuntimeState = struct {
     next_http_req_id: u32 = 1,
     pending_fetches: std.AutoHashMapUnmanaged(u32, *FetchJob) = .empty,
     next_fetch_id: u32 = 1,
+    sha256_hashers: std.AutoHashMapUnmanaged(u32, std.crypto.hash.sha2.Sha256) = .empty,
+    next_sha256_id: u32 = 1,
     context: ?*js.Context = null,
 
     pub fn deinit(self: *RuntimeState) void {
@@ -145,6 +147,7 @@ pub const RuntimeState = struct {
         }
         self.pending_http_clients.deinit(self.gpa);
         self.pending_fetches.deinit(self.gpa);
+        self.sha256_hashers.deinit(self.gpa);
         if (self.event_tick) |tick| {
             if (self.context) |js_ctx| _ = js_ctx.unprotectValue(tick);
             self.event_tick = null;
@@ -530,6 +533,82 @@ fn fsUnlinkFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
     return Value.undef();
 }
 
+fn fsRmdirFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
+    const self = interpFrom(ctx);
+    const p = try argStr(self, args, 0);
+    const pz = try toZ(g_state.gpa, p);
+    defer g_state.gpa.free(pz);
+    if (posix.rmdir(pz.ptr) != 0) return self.throwError("Error", "rmdir failed");
+    return Value.undef();
+}
+
+fn argTypedArrayBytes(args: []const Value, idx: usize) ?[]u8 {
+    if (idx >= args.len or !args[idx].isObject()) return null;
+    const obj = args[idx].asObj();
+    if (obj.typedArray()) |ta| {
+        const ab = ta.buffer.arrayBuffer() orelse return null;
+        const len = ta.currentLength() orelse return null;
+        const byte_len = len * ta.kind.byteSize();
+        return ab.bytes()[ta.byte_offset .. ta.byte_offset + byte_len];
+    }
+    if (obj.arrayBuffer()) |ab| {
+        if (ab.isDetached()) return null;
+        return ab.bytes();
+    }
+    return null;
+}
+
+/// Zero-copy read from `path` at `fileOffset` directly into a JS TypedArray/Buffer.
+fn fsReadIntoFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
+    const self = interpFrom(ctx);
+    const p = try argStr(self, args, 0);
+    const file_off = argInt(u64, args, 1, 0);
+    const target = argTypedArrayBytes(args, 2) orelse
+        return self.throwError("TypeError", "fsReadInto requires a TypedArray or ArrayBuffer target");
+    const target_off = argInt(usize, args, 3, 0);
+    if (target_off >= target.len) return Value.num(0);
+    const max_req = argInt(usize, args, 4, target.len - target_off);
+    const to_read = @min(max_req, target.len - target_off);
+    if (to_read == 0) return Value.num(0);
+
+    const pz = try toZ(g_state.gpa, p);
+    defer g_state.gpa.free(pz);
+    const fd = posix.open(pz.ptr, .{ .ACCMODE = .RDONLY }, @as(posix.mode_t, 0));
+    if (fd < 0) return self.throwError("Error", "ENOENT");
+    defer _ = posix.close(fd);
+    if (file_off > 0) {
+        if (posix.lseek(fd, @intCast(file_off), posix.SEEK.SET) < 0) return Value.num(0);
+    }
+    var total: usize = 0;
+    while (total < to_read) {
+        const n = posix.read(fd, target.ptr + target_off + total, to_read - total);
+        if (n < 0) {
+            if (posix.errno(n) == .INTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        total += @intCast(n);
+    }
+    return Value.num(@floatFromInt(total));
+}
+
+/// Zero-copy write from a JS TypedArray/Buffer directly to `path`.
+fn fsWriteFromFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
+    const self = interpFrom(ctx);
+    const p = try argStr(self, args, 0);
+    const src = argTypedArrayBytes(args, 1) orelse
+        return self.throwError("TypeError", "fsWriteFrom requires a TypedArray or ArrayBuffer source");
+    const src_off = argInt(usize, args, 2, 0);
+    const avail = if (src_off < src.len) src.len - src_off else 0;
+    const req_len = argInt(usize, args, 3, avail);
+    const to_write = @min(req_len, avail);
+    const append = args.len > 4 and args[4].toBoolean();
+    if (!writeFileMode(p, src[src_off .. src_off + to_write], append)) {
+        return self.throwError("Error", "EIO: failed to write file");
+    }
+    return Value.num(@floatFromInt(to_write));
+}
+
 fn fsRenameFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
     const self = interpFrom(ctx);
     const a = try toZ(g_state.gpa, try argStr(self, args, 0));
@@ -706,6 +785,40 @@ fn cryptoSha256Base64Fn(ctx: *anyopaque, _: Value, args: []const Value) HostErro
         return self.throwError("TypeError", "Invalid base64 payload");
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    return try Value.strAlloc(self.arena, &hex);
+}
+
+fn cryptoSha256CreateFn(_: *anyopaque, _: Value, _: []const Value) HostError!Value {
+    const id = g_state.next_sha256_id;
+    g_state.next_sha256_id +%= 1;
+    if (g_state.next_sha256_id == 0) g_state.next_sha256_id = 1;
+    g_state.sha256_hashers.put(g_state.gpa, id, std.crypto.hash.sha2.Sha256.init(.{})) catch return error.OutOfMemory;
+    return Value.num(@floatFromInt(id));
+}
+
+fn cryptoSha256UpdateFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
+    const self = interpFrom(ctx);
+    const id = argInt(u32, args, 0, 0);
+    const hasher = g_state.sha256_hashers.getPtr(id) orelse
+        return self.throwError("Error", "Invalid sha256 handle");
+    if (argTypedArrayBytes(args, 1)) |bytes| {
+        hasher.update(bytes);
+    } else {
+        const s = try argStr(self, args, 1);
+        hasher.update(s);
+    }
+    return Value.undef();
+}
+
+fn cryptoSha256DigestHexFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
+    const self = interpFrom(ctx);
+    const id = argInt(u32, args, 0, 0);
+    const kv = g_state.sha256_hashers.fetchRemove(id) orelse
+        return self.throwError("Error", "Invalid sha256 handle");
+    var hasher = kv.value;
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
     const hex = std.fmt.bytesToHex(digest, .lower);
     return try Value.strAlloc(self.arena, &hex);
 }
@@ -1972,11 +2085,14 @@ pub fn install(js_ctx: *js.Context, state: *RuntimeState) !void {
         .{ "fsReadFile", 1, fsReadFileFn },
         .{ "fsReadFileBase64", 1, fsReadFileBase64Fn },
         .{ "fsReadSliceBase64", 3, fsReadSliceBase64Fn },
+        .{ "fsReadInto", 5, fsReadIntoFn },
+        .{ "fsWriteFrom", 5, fsWriteFromFn },
         .{ "fsWriteFile", 2, fsWriteFileFn },
         .{ "fsWriteFileBase64", 3, fsWriteFileBase64Fn },
         .{ "fsAppendFile", 2, fsAppendFileFn },
         .{ "fsMkdir", 2, fsMkdirFn },
         .{ "fsRm", 3, fsRmFn },
+        .{ "fsRmdir", 1, fsRmdirFn },
         .{ "fsUnlink", 1, fsUnlinkFn },
         .{ "fsRename", 2, fsRenameFn },
         .{ "fsCopyFile", 2, fsCopyFileFn },
@@ -1994,6 +2110,9 @@ pub fn install(js_ctx: *js.Context, state: *RuntimeState) !void {
         .{ "osUptime", 0, osUptimeFn },
         .{ "cryptoSha256Hex", 1, cryptoSha256HexFn },
         .{ "cryptoSha256Base64", 1, cryptoSha256Base64Fn },
+        .{ "cryptoSha256Create", 0, cryptoSha256CreateFn },
+        .{ "cryptoSha256Update", 2, cryptoSha256UpdateFn },
+        .{ "cryptoSha256DigestHex", 1, cryptoSha256DigestHexFn },
         .{ "cryptoRandomBytesHex", 1, cryptoRandomBytesHexFn },
         .{ "cryptoRandomUUID", 0, cryptoRandomUUIDFn },
         .{ "procSpawnSync", 2, procSpawnSyncFn },
