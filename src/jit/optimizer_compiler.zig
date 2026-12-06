@@ -5368,8 +5368,13 @@ fn emitDirectDenseArrayPush(
         descriptor.first_input,
         value_count,
     );
-    try assembler.load64(23, 10, try objectElementsByteOffset("len"));
-    try assembler.addImmediate64(0, 23, std.math.cast(u12, value_count) orelse return error.UnsupportedChunk);
+    // x16 is the dense-length temporary `emitDenseArrayAppendValues` consumes
+    // and stores back. It is not a persistent register: x23 carries
+    // `steps_until_budget` for the whole function, and loading the length
+    // there both destroyed the budget and left x16 stale, so the append
+    // published a garbage `len`.
+    try assembler.load64(16, 10, try objectElementsByteOffset("len"));
+    try assembler.addImmediate64(0, 16, std.math.cast(u12, value_count) orelse return error.UnsupportedChunk);
     try assembler.movImmediate64(11, std.math.maxInt(u32));
     try assembler.compareRegister64(0, 11);
     try direct.addFallback(try assembler.branchConditionPlaceholder(.hi), false);
