@@ -87,8 +87,8 @@ fn tokenExistsLocked(token: SharedRefToken) bool {
 }
 
 fn registerSharedRefToken(storage: *shared_buffer.SharedBufferStorage) error{OutOfMemory}!SharedRefToken {
-    const entry = try std.heap.page_allocator.create(SharedRefEntry);
-    errdefer std.heap.page_allocator.destroy(entry);
+    const entry = try std.heap.smp_allocator.create(SharedRefEntry);
+    errdefer std.heap.smp_allocator.destroy(entry);
     entry.storage = storage.tryRetain() orelse return error.OutOfMemory;
     errdefer entry.storage.release();
 
@@ -114,7 +114,7 @@ fn consumeSharedRefToken(token: SharedRefToken) ?*shared_buffer.SharedBufferStor
             link.* = entry.next;
             shared_ref_lock.unlock();
             const storage = entry.storage;
-            std.heap.page_allocator.destroy(entry);
+            std.heap.smp_allocator.destroy(entry);
             return storage;
         }
         link = &entry.next;

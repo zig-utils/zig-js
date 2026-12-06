@@ -12470,8 +12470,9 @@ pub const Interpreter = struct {
         self.saveMicrotaskRoots(&outer_roots);
         defer self.restoreMicrotaskRoots(&outer_roots);
         if (self.microtasks != null or self.next_ticks != null) {
+            const batch_alloc = self.gcRootAllocator();
             var batch: std.ArrayListUnmanaged(promise.Microtask) = .empty;
-            defer batch.deinit(self.arena);
+            defer batch.deinit(batch_alloc);
             while (true) {
                 if (self.next_ticks) |queue| try self.drainJobQueue(queue, &batch);
                 if (self.microtasks) |queue| try self.drainJobQueue(queue, &batch);
@@ -12595,7 +12596,7 @@ pub const Interpreter = struct {
             return false;
         }
         if (batch.capacity - batch.items.len < pending.len) promise_profile.recordMicrotaskBatchGrow();
-        try batch.appendSlice(self.arena, pending);
+        try batch.appendSlice(self.gcRootAllocator(), pending);
         promise_profile.recordMicrotaskPops(pending.len);
         const reserved = queue.detachBatch();
         std.debug.assert(reserved == batch.items.len);

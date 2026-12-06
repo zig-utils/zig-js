@@ -272,15 +272,15 @@ fn noCorsSafelistedName(name: []const u8) bool {
 }
 
 const Entry = struct {
-    /// Canonical WebCore spelling for known names; first spelling for uncommon
-    /// names. Comparisons always use `lower_name`.
-    display_name: []u8,
+    /// Canonical WebCore spelling for known names (borrowed from `known_names`);
+    /// owned first spelling for uncommon names. Comparisons always use `lower_name`.
+    display_name: []const u8,
     lower_name: []u8,
     value: []u8,
     known_index: ?u8,
 
     fn deinit(self: Entry, allocator: std.mem.Allocator) void {
-        allocator.free(self.display_name);
+        if (self.known_index == null) allocator.free(self.display_name);
         allocator.free(self.lower_name);
         allocator.free(self.value);
     }
@@ -315,7 +315,7 @@ pub const Record = struct {
     entries: std.ArrayListUnmanaged(Entry) = .empty,
 
     pub fn create() Error!*Record {
-        const allocator = std.heap.page_allocator;
+        const allocator = std.heap.smp_allocator;
         const self = allocator.create(Record) catch return error.OutOfMemory;
         self.* = .{ .allocator = allocator };
         return self;
@@ -406,8 +406,11 @@ pub const Record = struct {
     }
 
     fn makeEntry(self: *Record, name: []const u8, value: []const u8, known_index: ?u8) Error!Entry {
-        const display = self.allocator.dupe(u8, if (known_index) |index| known_names[index] else name) catch return error.OutOfMemory;
-        errdefer self.allocator.free(display);
+        const display: []const u8 = if (known_index) |index|
+            known_names[index]
+        else
+            self.allocator.dupe(u8, name) catch return error.OutOfMemory;
+        errdefer if (known_index == null) self.allocator.free(display);
         const lower = try self.lowerAlloc(name);
         errdefer self.allocator.free(lower);
         const owned_value = self.allocator.dupe(u8, value) catch return error.OutOfMemory;

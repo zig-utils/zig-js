@@ -513,10 +513,22 @@ pub const MicrotaskQueue = struct {
     fn reserve(self: *MicrotaskQueue, a: std.mem.Allocator, additional: usize) !void {
         if (additional == 0) return;
         const occupied = std.math.add(usize, self.items.items.len, self.reservations) catch return error.OutOfMemory;
-        const spare = self.items.capacity - occupied;
-        if (spare >= additional) return;
+        if (self.items.capacity - occupied >= additional) return;
+        // Reclaim consumed prefix `[0..head]` before growing so a sustained
+        // non-empty microtask pipeline does not grow the backing slice unboundedly.
+        if (self.head > 0) {
+            const pending = self.pendingLen();
+            if (pending > 0) {
+                std.mem.copyForwards(Microtask, self.items.items[0..pending], self.items.items[self.head..]);
+            }
+            self.items.items.len = pending;
+            self.head = 0;
+            const compacted_occupied = std.math.add(usize, pending, self.reservations) catch return error.OutOfMemory;
+            if (self.items.capacity - compacted_occupied >= additional) return;
+        }
+        const cur_occupied = std.math.add(usize, self.items.items.len, self.reservations) catch return error.OutOfMemory;
         const extra = @max(additional, microtask_queue_reserve_granularity);
-        const required = std.math.add(usize, occupied, extra) catch return error.OutOfMemory;
+        const required = std.math.add(usize, cur_occupied, extra) catch return error.OutOfMemory;
         promise_profile.recordMicrotaskQueueGrow();
         try self.items.ensureTotalCapacity(a, required);
     }
@@ -579,6 +591,21 @@ pub const MicrotaskQueue = struct {
         return self.generation.load(.acquire);
     }
 };
+
+test "microtask queue compacts consumed prefix instead of growing unboundedly" {
+    var q = MicrotaskQueue{};
+    const a = std.testing.allocator;
+    defer q.items.deinit(a);
+
+    // Keep queue non-empty while pushing/popping many items.
+    try q.append(a, .{ .reaction = undefined, .argument = Value.num(0), .fulfilled = true });
+    for (1..1000) |i| {
+        try q.append(a, .{ .reaction = undefined, .argument = Value.num(@floatFromInt(i)), .fulfilled = true });
+        const popped = q.pop() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(f64, @floatFromInt(i - 1)), popped.argument.asNum());
+    }
+    try std.testing.expect(q.items.capacity <= microtask_queue_reserve_granularity * 2);
+}
 
 test "microtask queue is FIFO with a head cursor" {
     var q = MicrotaskQueue{};
