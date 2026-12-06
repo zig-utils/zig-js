@@ -196,7 +196,7 @@ fn compileStandalone(alloc: std.mem.Allocator, exe_path: []const u8, bundle_path
     }
 }
 
-fn runSource(alloc: std.mem.Allocator, exe_path: []const u8, argv: []const []const u8, source: []const u8) !void {
+fn runSource(alloc: std.mem.Allocator, io: std.Io, exe_path: []const u8, argv: []const []const u8, source: []const u8) !void {
     const js_ctx = try js.Context.createWith(alloc, .{
         .enable_gc = true,
         .enable_jit = true,
@@ -206,6 +206,7 @@ fn runSource(alloc: std.mem.Allocator, exe_path: []const u8, argv: []const []con
 
     var state = host.RuntimeState{
         .gpa = alloc,
+        .io = io,
         .argv = argv,
         .exec_path = exe_path,
     };
@@ -241,11 +242,12 @@ fn runSource(alloc: std.mem.Allocator, exe_path: []const u8, argv: []const []con
     try host.runEventLoop(js_ctx);
 }
 
-pub fn main(init: std.process.Init.Minimal) !void {
+pub fn main(init: std.process.Init) !void {
     const alloc = std.heap.c_allocator;
+    const io = init.io;
     var raw_args: std.ArrayListUnmanaged([]const u8) = .empty;
     defer raw_args.deinit(alloc);
-    var it = init.args.iterate();
+    var it = init.minimal.args.iterate();
     while (it.next()) |arg| try raw_args.append(alloc, arg);
 
     const argv0 = if (raw_args.items.len > 0) raw_args.items[0] else "zig-js-runtime";
@@ -259,22 +261,22 @@ pub fn main(init: std.process.Init.Minimal) !void {
         try app_argv.append(alloc, exe_path);
         try app_argv.append(alloc, exe_path);
         if (raw_args.items.len > 1) try app_argv.appendSlice(alloc, raw_args.items[1..]);
-        try runSource(alloc, exe_path, app_argv.items, payload);
+        try runSource(alloc, io, exe_path, app_argv.items, payload);
         return;
     }
 
     if (raw_args.items.len < 2) {
-        writeStdout("zig-js-runtime 0.1.0 (slim zig-js)\nUsage:\n  zig-js-runtime run <script.js> [args...]\n  zig-js-runtime eval <code>\n  zig-js-runtime compile <bundle.js> -o <outfile>\n");
+        writeStdout("zig-js-runtime 0.2.0 (slim zig-js)\nUsage:\n  zig-js-runtime run <script.js> [args...]\n  zig-js-runtime eval <code>\n  zig-js-runtime compile <bundle.js> -o <outfile>\n");
         return;
     }
 
     const cmd = raw_args.items[1];
     if (std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-v")) {
-        writeStdout("zig-js-runtime 0.1.0\n");
+        writeStdout("zig-js-runtime 0.2.0\n");
         return;
     }
     if (std.mem.eql(u8, cmd, "eval") and raw_args.items.len >= 3) {
-        try runSource(alloc, exe_path, raw_args.items, raw_args.items[2]);
+        try runSource(alloc, io, exe_path, raw_args.items, raw_args.items[2]);
         return;
     }
     if (std.mem.eql(u8, cmd, "compile") and raw_args.items.len >= 3) {
@@ -309,5 +311,5 @@ pub fn main(init: std.process.Init.Minimal) !void {
     defer run_argv.deinit(alloc);
     try run_argv.append(alloc, exe_path);
     try run_argv.appendSlice(alloc, raw_args.items[script_idx..]);
-    try runSource(alloc, exe_path, run_argv.items, source);
+    try runSource(alloc, io, exe_path, run_argv.items, source);
 }

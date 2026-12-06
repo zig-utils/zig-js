@@ -489,6 +489,7 @@
 
   const _activePipes = new Set();
   const _activeChildren = new Set();
+  const _activeFetches = new Map();
 
   function createPipeStream(fd) {
     const emitter = new EventEmitter();
@@ -697,7 +698,16 @@
       }
     }
 
-    // 3. Fire due timers.
+    // 3. Poll native async HTTP/TLS fetches.
+    for (const [fid, fjob] of [..._activeFetches.entries()]) {
+      const raw = z.httpFetchPoll(fid);
+      if (raw !== null && raw !== undefined) {
+        _activeFetches.delete(fid);
+        try { fjob.finish(JSON.parse(raw)); } catch (err) { fjob.reject(err); }
+      }
+    }
+
+    // 4. Fire due timers.
     const now = Date.now();
     for (const [id, t] of [..._timers.entries()]) {
       if (!_timers.has(id)) continue;
@@ -711,7 +721,7 @@
       }
     }
 
-    let hasWork = _timers.size > 0 || _activePipes.size > 0;
+    let hasWork = _timers.size > 0 || _activePipes.size > 0 || _activeFetches.size > 0;
     if (!hasWork) {
       for (const c of _activeChildren) {
         if (c.refd && !c.done) { hasWork = true; break; }
@@ -837,7 +847,7 @@
       const port = Number(options.port ?? 0) | 0;
       const fetchFn = options.fetch;
       if (typeof fetchFn !== 'function') throw new Error('Bun.serve requires a fetch(req) handler');
-      const serverHandle = z.httpServe(hostname, port, (method, rawPath, headersJson, body) => {
+      const serverHandle = z.httpServe(hostname, port, (reqId, method, rawPath, headersJson, body) => {
         const url = `http://${hostname}:${serverHandle.port}${rawPath}`;
         const hdrs = new Headers(JSON.parse(headersJson || '{}'));
         const reqInit = { method, headers: hdrs };
@@ -849,13 +859,13 @@
             resp.headers.forEach((v, k) => { outHeaders[k] = v; });
           }
           if (resp && typeof resp.__zigjsFilePath === 'string') {
-            z.httpFinish(JSON.stringify({ status: resp.status || 200, headers: outHeaders, filePath: resp.__zigjsFilePath }));
+            z.httpFinish(reqId, JSON.stringify({ status: resp.status || 200, headers: outHeaders, filePath: resp.__zigjsFilePath }));
             return;
           }
           const respBody = resp && typeof resp.text === 'function' ? await resp.text() : '';
-          z.httpFinish(JSON.stringify({ status: (resp && resp.status) || 200, headers: outHeaders, body: respBody }));
+          z.httpFinish(reqId, JSON.stringify({ status: (resp && resp.status) || 200, headers: outHeaders, body: respBody }));
         }).catch((err) => {
-          z.httpFinish(JSON.stringify({ status: 500, headers: { 'content-type': 'text/plain' }, body: String(err) }));
+          z.httpFinish(reqId, JSON.stringify({ status: 500, headers: { 'content-type': 'text/plain' }, body: String(err) }));
         });
       });
       serverHandle.url = new URL(`http://${hostname}:${serverHandle.port}/`);
@@ -863,73 +873,100 @@
     },
   };
 
-  // --- Binary-safe, redirect-following fetch (supports streaming DMG downloads) ---
-  globalThis.fetch = async (input, init = {}) => {
+  // --- Native non-blocking Zig HTTP/TLS fetch (App Sandbox safe, zero curl) ---
+  globalThis.fetch = (input, init = {}) => {
     const url = typeof input === 'string' ? input : (input && input.url ? input.url : String(input));
     const method = (init && init.method) || 'GET';
-    const tmpBase = pathMod.join(z.osTmpdir(), `zigjs-fetch-${z.cryptoRandomBytesHex(8)}`);
-    const hdrFile = `${tmpBase}.hdr`;
-    const bodyFile = `${tmpBase}.body`;
-    const args = ['curl', '-sS', '-L', '-X', method, '-D', hdrFile, '-o', bodyFile];
+    const headersObj = {};
     if (init && init.headers) {
       const entries = typeof init.headers.entries === 'function' ? [...init.headers.entries()] : Object.entries(init.headers);
-      for (const [k, v] of entries) args.push('-H', `${k}: ${v}`);
+      for (const [k, v] of entries) headersObj[String(k)] = String(v);
     }
-    if (init && init.body) args.push('--data-raw', String(init.body));
-    args.push('--', url);
-    try {
-      const r = spawnSyncImpl(args, {});
-      if (r.exitCode !== 0) throw new Error(`fetch failed: ${r.stderr.toString().trim()}`);
-      const hdrRaw = fsMod.existsSync(hdrFile) ? z.fsReadFile(hdrFile) : '';
-      // With -L, curl writes every redirect's header block separated by blank lines; take the last HTTP/ block.
-      const blocks = hdrRaw.split(/\r?\n\r?\n/).map(b => b.trim()).filter(b => b.startsWith('HTTP/'));
-      const lastHdr = blocks.length > 0 ? blocks[blocks.length - 1] : '';
-      const hdrLines = lastHdr.split(/\r?\n/);
-      const statusMatch = (hdrLines[0] || '').match(/^HTTP\/\S+\s+(\d+)/);
-      const status = statusMatch ? parseInt(statusMatch[1], 10) : 200;
-      const hdrs = new Headers();
-      for (const line of hdrLines.slice(1)) {
-        const idx = line.indexOf(':');
-        if (idx > 0) hdrs.set(line.slice(0, idx).trim(), line.slice(idx + 1).trim());
-      }
-      const bytes = fsMod.existsSync(bodyFile) ? Buffer.from(z.fsReadFileBase64(bodyFile), 'base64') : new Buffer(0);
-      const CHUNK = 65536;
-      const bodyStream = {
-        getReader() {
-          let offset = 0;
-          return {
-            async read() {
-              if (offset >= bytes.length) return { done: true, value: undefined };
-              const end = Math.min(offset + CHUNK, bytes.length);
-              const slice = new Uint8Array(bytes.subarray(offset, end));
-              offset = end;
-              return { done: false, value: slice };
-            },
-            releaseLock() {},
-            async cancel() { offset = bytes.length; },
+    const bodyPath = pathMod.join(z.osTmpdir(), `zigjs-fetch-${z.cryptoRandomBytesHex(8)}.body`);
+    const payload = {
+      url,
+      method,
+      headers: headersObj,
+      body: init && init.body !== undefined && init.body !== null ? String(init.body) : undefined,
+      bodyPath,
+    };
+    const fetchId = z.httpFetchStart(JSON.stringify(payload));
+    return new Promise((resolve, reject) => {
+      _activeFetches.set(fetchId, {
+        reject(err) {
+          try { if (fsMod.existsSync(bodyPath)) z.fsUnlink(bodyPath); } catch {}
+          reject(err);
+        },
+        finish(res) {
+          if (!res.ok) {
+            try { if (fsMod.existsSync(bodyPath)) z.fsUnlink(bodyPath); } catch {}
+            reject(new Error(res.error || 'fetch failed'));
+            return;
+          }
+          const status = res.status || 200;
+          const totalSize = res.size || 0;
+          const hdrs = new Headers(res.headers || {});
+          let cleaned = false;
+          const cleanup = () => {
+            if (cleaned) return;
+            cleaned = true;
+            try { if (fsMod.existsSync(bodyPath)) z.fsUnlink(bodyPath); } catch {}
           };
+          const readAllBytes = () => {
+            try {
+              if (!fsMod.existsSync(bodyPath) || totalSize === 0) return Buffer.alloc(0);
+              return Buffer.from(z.fsReadFileBase64(bodyPath), 'base64');
+            } finally {
+              cleanup();
+            }
+          };
+          const CHUNK = 65536;
+          const bodyStream = {
+            getReader() {
+              let offset = 0;
+              return {
+                async read() {
+                  if (offset >= totalSize || cleaned) {
+                    cleanup();
+                    return { done: true, value: undefined };
+                  }
+                  const b64 = z.fsReadSliceBase64(bodyPath, offset, CHUNK);
+                  if (!b64) {
+                    cleanup();
+                    return { done: true, value: undefined };
+                  }
+                  const slice = Buffer.from(b64, 'base64');
+                  offset += slice.length;
+                  if (offset >= totalSize) cleanup();
+                  return { done: false, value: new Uint8Array(slice) };
+                },
+                releaseLock() {},
+                async cancel() { cleanup(); },
+              };
+            },
+            [Symbol.asyncIterator]() {
+              const reader = this.getReader();
+              return { next: () => reader.read() };
+            },
+          };
+          resolve({
+            ok: status >= 200 && status < 300,
+            status,
+            statusText: status >= 200 && status < 300 ? 'OK' : '',
+            headers: hdrs,
+            url,
+            body: bodyStream,
+            text: async () => readAllBytes().toString('utf8'),
+            json: async () => JSON.parse(readAllBytes().toString('utf8')),
+            bytes: async () => new Uint8Array(readAllBytes()),
+            arrayBuffer: async () => {
+              const b = readAllBytes();
+              return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+            },
+          });
         },
-        [Symbol.asyncIterator]() {
-          const reader = this.getReader();
-          return { next: () => reader.read() };
-        },
-      };
-      return {
-        ok: status >= 200 && status < 300,
-        status,
-        statusText: status >= 200 && status < 300 ? 'OK' : '',
-        headers: hdrs,
-        url,
-        body: bodyStream,
-        text: async () => bytes.toString('utf8'),
-        json: async () => JSON.parse(bytes.toString('utf8')),
-        bytes: async () => new Uint8Array(bytes),
-        arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
-      };
-    } finally {
-      try { if (fsMod.existsSync(hdrFile)) z.fsUnlink(hdrFile); } catch {}
-      try { if (fsMod.existsSync(bodyFile)) z.fsUnlink(bodyFile); } catch {}
-    }
+      });
+    });
   };
 
   async function readStreamText(s) {

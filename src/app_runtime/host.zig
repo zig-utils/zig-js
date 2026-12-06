@@ -83,8 +83,41 @@ const Value = js.Value;
 const Interpreter = js.Interpreter;
 const HostError = js.HostError;
 
+pub const FetchJob = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    url: []u8,
+    method: []u8,
+    headers: []std.http.Header,
+    body: ?[]u8,
+    body_path: []u8,
+    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    ok: bool = false,
+    status: u16 = 0,
+    size: usize = 0,
+    resp_headers_json: ?[]u8 = null,
+    err_msg: ?[]u8 = null,
+
+    fn deinit(self: *FetchJob) void {
+        const a = self.gpa;
+        a.free(self.url);
+        a.free(self.method);
+        for (self.headers) |h| {
+            a.free(h.name);
+            a.free(h.value);
+        }
+        a.free(self.headers);
+        if (self.body) |b| a.free(b);
+        a.free(self.body_path);
+        if (self.resp_headers_json) |h| a.free(h);
+        if (self.err_msg) |e| a.free(e);
+        a.destroy(self);
+    }
+};
+
 pub const RuntimeState = struct {
     gpa: std.mem.Allocator,
+    io: std.Io,
     argv: []const []const u8,
     exec_path: []const u8,
     sql_dbs: std.AutoHashMapUnmanaged(u32, *Sqlite3) = .empty,
@@ -94,7 +127,10 @@ pub const RuntimeState = struct {
     active_server_stop: bool = false,
     active_server_handler: ?*js.Context.ProtectedValue = null,
     event_tick: ?*js.Context.ProtectedValue = null,
-    pending_http_reply: ?[]u8 = null,
+    pending_http_clients: std.AutoHashMapUnmanaged(u32, c_int) = .empty,
+    next_http_req_id: u32 = 1,
+    pending_fetches: std.AutoHashMapUnmanaged(u32, *FetchJob) = .empty,
+    next_fetch_id: u32 = 1,
     context: ?*js.Context = null,
 
     pub fn deinit(self: *RuntimeState) void {
@@ -103,10 +139,12 @@ pub const RuntimeState = struct {
             _ = sqlite3_close(db_ptr.*);
         }
         self.sql_dbs.deinit(self.gpa);
-        if (self.pending_http_reply) |reply| {
-            self.gpa.free(reply);
-            self.pending_http_reply = null;
+        var hc_it = self.pending_http_clients.valueIterator();
+        while (hc_it.next()) |fd_ptr| {
+            _ = posix.close(fd_ptr.*);
         }
+        self.pending_http_clients.deinit(self.gpa);
+        self.pending_fetches.deinit(self.gpa);
         if (self.event_tick) |tick| {
             if (self.context) |js_ctx| _ = js_ctx.unprotectValue(tick);
             self.event_tick = null;
@@ -1357,13 +1395,227 @@ fn sqlRunFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
     return try Value.strAlloc(self.arena, json);
 }
 
+fn fsReadSliceBase64Fn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
+    const self = interpFrom(ctx);
+    const p = try argStr(self, args, 0);
+    const offset = argInt(u64, args, 1, 0);
+    const length = @min(argInt(usize, args, 2, 65536), 4 * 1024 * 1024);
+    const pz = try toZ(g_state.gpa, p);
+    defer g_state.gpa.free(pz);
+    const fd = posix.open(pz.ptr, .{ .ACCMODE = .RDONLY }, @as(posix.mode_t, 0));
+    if (fd < 0) return self.throwError("Error", "ENOENT");
+    defer _ = posix.close(fd);
+    if (offset > 0) {
+        if (posix.lseek(fd, @intCast(offset), posix.SEEK.SET) < 0) return Value.str("");
+    }
+    const buf = g_state.gpa.alloc(u8, length) catch return error.OutOfMemory;
+    defer g_state.gpa.free(buf);
+    var total: usize = 0;
+    while (total < length) {
+        const n = posix.read(fd, buf.ptr + total, length - total);
+        if (n < 0) {
+            if (posix.errno(n) == .INTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        total += @intCast(n);
+    }
+    if (total == 0) return Value.str("");
+    const enc_len = std.base64.standard.Encoder.calcSize(total);
+    const out = g_state.gpa.alloc(u8, enc_len) catch return error.OutOfMemory;
+    defer g_state.gpa.free(out);
+    _ = std.base64.standard.Encoder.encode(out, buf[0..total]);
+    return try Value.strAlloc(self.arena, out);
+}
+
+fn parseHttpMethod(name: []const u8) std.http.Method {
+    if (std.ascii.eqlIgnoreCase(name, "GET")) return .GET;
+    if (std.ascii.eqlIgnoreCase(name, "POST")) return .POST;
+    if (std.ascii.eqlIgnoreCase(name, "PUT")) return .PUT;
+    if (std.ascii.eqlIgnoreCase(name, "DELETE")) return .DELETE;
+    if (std.ascii.eqlIgnoreCase(name, "PATCH")) return .PATCH;
+    if (std.ascii.eqlIgnoreCase(name, "HEAD")) return .HEAD;
+    if (std.ascii.eqlIgnoreCase(name, "OPTIONS")) return .OPTIONS;
+    return .GET;
+}
+
+fn runFetchJob(job: *FetchJob) void {
+    defer job.done.store(true, .release);
+    executeFetchJob(job) catch |err| {
+        job.ok = false;
+        job.err_msg = std.fmt.allocPrint(job.gpa, "fetch failed: {s}", .{@errorName(err)}) catch null;
+    };
+}
+
+fn executeFetchJob(job: *FetchJob) !void {
+    const uri = try std.Uri.parse(job.url);
+    const method = parseHttpMethod(job.method);
+    var client: std.http.Client = .{ .allocator = job.gpa, .io = job.io };
+    defer client.deinit();
+
+    var req = try client.request(method, uri, .{
+        .redirect_behavior = @enumFromInt(10),
+        .extra_headers = job.headers,
+        .keep_alive = false,
+    });
+    defer req.deinit();
+
+    if (job.body) |payload| {
+        req.transfer_encoding = .{ .content_length = payload.len };
+        var body = try req.sendBodyUnflushed(&.{});
+        try body.writer.writeAll(payload);
+        try body.end();
+        try req.connection.?.flush();
+    } else {
+        try req.sendBodiless();
+    }
+
+    var redirect_buf: [16 * 1024]u8 = undefined;
+    var response = try req.receiveHead(&redirect_buf);
+    job.status = @intFromEnum(response.head.status);
+
+    var hdr_json: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer hdr_json.deinit(job.gpa);
+    try hdr_json.append(job.gpa, '{');
+    var first = true;
+    var hit = response.head.iterateHeaders();
+    while (hit.next()) |hdr| {
+        if (!first) try hdr_json.append(job.gpa, ',');
+        first = false;
+        try jsonEscapeAppend(job.gpa, &hdr_json, hdr.name);
+        try hdr_json.append(job.gpa, ':');
+        try jsonEscapeAppend(job.gpa, &hdr_json, hdr.value);
+    }
+    try hdr_json.append(job.gpa, '}');
+    job.resp_headers_json = try hdr_json.toOwnedSlice(job.gpa);
+
+    var body_out = std.Io.Writer.Allocating.init(job.gpa);
+    defer body_out.deinit();
+    if (method != .HEAD) {
+        const decompress_buf: []u8 = switch (response.head.content_encoding) {
+            .identity => &.{},
+            .zstd => try job.gpa.alloc(u8, std.compress.zstd.default_window_len),
+            .deflate, .gzip => try job.gpa.alloc(u8, std.compress.flate.max_window_len),
+            .compress => return error.UnsupportedCompressionMethod,
+        };
+        defer if (decompress_buf.len > 0) job.gpa.free(decompress_buf);
+        var transfer_buf: [16 * 1024]u8 = undefined;
+        var decompress: std.http.Decompress = undefined;
+        const reader = response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
+        _ = reader.streamRemaining(&body_out.writer) catch |err| switch (err) {
+            error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
+            else => return err,
+        };
+    }
+
+    const bytes = body_out.written();
+    const pz = try dupeZ(job.gpa, job.body_path);
+    defer job.gpa.free(pz);
+    const fd = posix.open(pz.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(posix.mode_t, 0o600));
+    if (fd < 0) return error.CannotCreateBodyFile;
+    defer _ = posix.close(fd);
+    writeAllFd(fd, bytes);
+    job.size = bytes.len;
+    job.ok = true;
+}
+
+fn httpFetchStartFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
+    const self = interpFrom(ctx);
+    const opts_json = try argStr(self, args, 0);
+    const parsed = std.json.parseFromSlice(std.json.Value, g_state.gpa, opts_json, .{}) catch
+        return self.throwError("TypeError", "Invalid fetch options JSON");
+    defer parsed.deinit();
+    if (parsed.value != .object) return self.throwError("TypeError", "fetch options must be an object");
+    const obj = parsed.value.object;
+    const url_v = obj.get("url") orelse return self.throwError("TypeError", "fetch missing url");
+    const body_path_v = obj.get("bodyPath") orelse return self.throwError("TypeError", "fetch missing bodyPath");
+    if (url_v != .string or body_path_v != .string) return self.throwError("TypeError", "fetch url/bodyPath must be strings");
+
+    const method_str = if (obj.get("method")) |m| (if (m == .string and m.string.len > 0) m.string else "GET") else "GET";
+    var hdr_list: std.ArrayListUnmanaged(std.http.Header) = .empty;
+    errdefer {
+        for (hdr_list.items) |h| {
+            g_state.gpa.free(h.name);
+            g_state.gpa.free(h.value);
+        }
+        hdr_list.deinit(g_state.gpa);
+    }
+    if (obj.get("headers")) |hv| {
+        if (hv == .object) {
+            var it = hv.object.iterator();
+            while (it.next()) |kv| {
+                if (kv.value_ptr.* != .string) continue;
+                const k = g_state.gpa.dupe(u8, kv.key_ptr.*) catch return error.OutOfMemory;
+                errdefer g_state.gpa.free(k);
+                const v = g_state.gpa.dupe(u8, kv.value_ptr.string) catch return error.OutOfMemory;
+                errdefer g_state.gpa.free(v);
+                hdr_list.append(g_state.gpa, .{ .name = k, .value = v }) catch return error.OutOfMemory;
+            }
+        }
+    }
+    const body_dup: ?[]u8 = if (obj.get("body")) |bv| (if (bv == .string) (g_state.gpa.dupe(u8, bv.string) catch return error.OutOfMemory) else null) else null;
+
+    const job = g_state.gpa.create(FetchJob) catch return error.OutOfMemory;
+    job.* = .{
+        .gpa = g_state.gpa,
+        .io = g_state.io,
+        .url = g_state.gpa.dupe(u8, url_v.string) catch return error.OutOfMemory,
+        .method = g_state.gpa.dupe(u8, method_str) catch return error.OutOfMemory,
+        .headers = hdr_list.toOwnedSlice(g_state.gpa) catch return error.OutOfMemory,
+        .body = body_dup,
+        .body_path = g_state.gpa.dupe(u8, body_path_v.string) catch return error.OutOfMemory,
+    };
+
+    const id = g_state.next_fetch_id;
+    g_state.next_fetch_id += 1;
+    g_state.pending_fetches.put(g_state.gpa, id, job) catch {
+        job.deinit();
+        return error.OutOfMemory;
+    };
+    const thread = std.Thread.spawn(.{}, runFetchJob, .{job}) catch {
+        _ = g_state.pending_fetches.remove(id);
+        job.deinit();
+        return self.throwError("Error", "Could not spawn HTTP fetch thread");
+    };
+    thread.detach();
+    return Value.num(@floatFromInt(id));
+}
+
+fn httpFetchPollFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
+    const self = interpFrom(ctx);
+    const id = argInt(u32, args, 0, 0);
+    const job = g_state.pending_fetches.get(id) orelse return Value.nul();
+    if (!job.done.load(.acquire)) return Value.nul();
+    _ = g_state.pending_fetches.remove(id);
+    defer job.deinit();
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(g_state.gpa);
+    if (job.ok) {
+        var hdr_buf: [128]u8 = undefined;
+        const prefix = std.fmt.bufPrint(&hdr_buf, "{{\"ok\":true,\"status\":{d},\"size\":{d},\"headers\":", .{ job.status, job.size }) catch unreachable;
+        try out.appendSlice(g_state.gpa, prefix);
+        try out.appendSlice(g_state.gpa, job.resp_headers_json orelse "{}");
+        try out.append(g_state.gpa, '}');
+    } else {
+        try out.appendSlice(g_state.gpa, "{\"ok\":false,\"error\":");
+        try jsonEscapeAppend(g_state.gpa, &out, job.err_msg orelse "fetch failed");
+        try out.append(g_state.gpa, '}');
+    }
+    return try Value.strAlloc(self.arena, out.items);
+}
+
 // --- Native POSIX Loopback HTTP/1.1 Server (Bun.serve) ---
 
 fn httpFinishFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
     const self = interpFrom(ctx);
-    const payload = try argStr(self, args, 0);
-    if (g_state.pending_http_reply) |old| g_state.gpa.free(old);
-    g_state.pending_http_reply = g_state.gpa.dupe(u8, payload) catch return error.OutOfMemory;
+    const req_id = argInt(u32, args, 0, 0);
+    const payload = try argStr(self, args, 1);
+    if (g_state.pending_http_clients.fetchRemove(req_id)) |kv| {
+        const client_fd = kv.value;
+        defer _ = posix.close(client_fd);
+        writeJsonHttpResponse(client_fd, payload) catch {};
+    }
     return Value.undef();
 }
 
@@ -1483,25 +1735,31 @@ pub fn runEventLoop(js_ctx: *js.Context) !void {
         }
 
         const still_serving = g_state.active_server_fd >= 0 and !g_state.active_server_stop;
-        if (!still_serving and !has_js_work) break;
+        const has_pending = has_js_work or g_state.pending_http_clients.count() > 0 or g_state.pending_fetches.count() > 0;
+        if (!still_serving and !has_pending) break;
 
         if (still_serving) {
             var pfd = [1]PollFd{.{ .fd = g_state.active_server_fd, .events = POLLIN, .revents = 0 }};
-            const wait_ms: c_int = if (has_js_work) 15 else 150;
+            const wait_ms: c_int = if (has_pending) 10 else 150;
             const ready = poll(&pfd, 1, wait_ms);
             if (ready > 0 and (pfd[0].revents & POLLIN) != 0) {
-                const client_fd = posix.accept(g_state.active_server_fd, null, null);
-                if (client_fd >= 0) {
-                    defer _ = posix.close(client_fd);
+                // Accept and dispatch incoming requests without blocking on async handlers.
+                var accepted: usize = 0;
+                while (accepted < 16) : (accepted += 1) {
+                    const client_fd = posix.accept(g_state.active_server_fd, null, null);
+                    if (client_fd < 0) break;
                     var tv = SockTimeVal{ .tv_sec = 10, .tv_usec = 0 };
                     _ = posix.setsockopt(client_fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, &tv, @sizeOf(SockTimeVal));
                     _ = posix.setsockopt(client_fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, &tv, @sizeOf(SockTimeVal));
                     handleHttpClient(js_ctx, client_fd) catch {};
+                    // Check if another connection is already queued before returning to JS tick.
+                    var more = [1]PollFd{.{ .fd = g_state.active_server_fd, .events = POLLIN, .revents = 0 }};
+                    if (poll(&more, 1, 0) <= 0 or (more[0].revents & POLLIN) == 0) break;
                 }
             }
         } else {
-            // No HTTP server, only async children/timers — sleep 15ms between ticks.
-            var req: TimeSpec = .{ .tv_sec = 0, .tv_nsec = 15_000_000 };
+            // No HTTP server, only async children/timers/fetches — sleep 10ms between ticks.
+            var req: TimeSpec = .{ .tv_sec = 0, .tv_nsec = 10_000_000 };
             _ = nanosleep(&req, null);
         }
         _ = server_alive;
@@ -1514,7 +1772,14 @@ pub fn runHttpEventLoop(js_ctx: *js.Context) !void {
 }
 
 fn handleHttpClient(js_ctx: *js.Context, client_fd: c_int) !void {
-    const handler = g_state.active_server_handler orelse return;
+    const handler = g_state.active_server_handler orelse {
+        _ = posix.close(client_fd);
+        return;
+    };
+    var owned_fd = true;
+    errdefer if (owned_fd) {
+        _ = posix.close(client_fd);
+    };
     var req_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer req_buf.deinit(g_state.gpa);
     var chunk: [8192]u8 = undefined;
@@ -1540,10 +1805,12 @@ fn handleHttpClient(js_ctx: *js.Context, client_fd: c_int) !void {
                         const v = std.mem.trim(u8, line["content-length:".len..], " \t");
                         const parsed_len = std.fmt.parseInt(usize, v, 10) catch {
                             writeAllFd(client_fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            _ = posix.close(client_fd);
                             return;
                         };
                         if (parsed_len > MAX_HTTP_REQ_BYTES) {
                             writeAllFd(client_fd, "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            _ = posix.close(client_fd);
                             return;
                         }
                         content_length = parsed_len;
@@ -1556,10 +1823,16 @@ fn handleHttpClient(js_ctx: *js.Context, client_fd: c_int) !void {
         }
     }
 
-    const he = header_end orelse return;
+    const he = header_end orelse {
+        _ = posix.close(client_fd);
+        return;
+    };
     const hdr_block = req_buf.items[0 .. he - 4];
     var lines = std.mem.splitSequence(u8, hdr_block, "\r\n");
-    const req_line = lines.next() orelse return;
+    const req_line = lines.next() orelse {
+        _ = posix.close(client_fd);
+        return;
+    };
     var parts = std.mem.splitScalar(u8, req_line, ' ');
     const method = parts.next() orelse "GET";
     const raw_path = parts.next() orelse "/";
@@ -1583,6 +1856,13 @@ fn handleHttpClient(js_ctx: *js.Context, client_fd: c_int) !void {
     const avail = if (req_buf.items.len > he) req_buf.items.len - he else 0;
     const body_slice = req_buf.items[he .. he + @min(avail, content_length)];
 
+    const req_id = g_state.next_http_req_id;
+    g_state.next_http_req_id += 1;
+    try g_state.pending_http_clients.put(g_state.gpa, req_id, client_fd);
+    owned_fd = false;
+
+    const v_req_id = try js_ctx.createHostValue(.{ .number = @floatFromInt(req_id) });
+    defer _ = js_ctx.unprotectValue(v_req_id);
     const v_method = try js_ctx.createHostValue(.{ .string = method });
     defer _ = js_ctx.unprotectValue(v_method);
     const v_path = try js_ctx.createHostValue(.{ .string = raw_path });
@@ -1590,51 +1870,18 @@ fn handleHttpClient(js_ctx: *js.Context, client_fd: c_int) !void {
     const v_hdrs = try js_ctx.createHostValue(.{ .string = hdr_json.items });
     defer _ = js_ctx.unprotectValue(v_hdrs);
     const v_body = js_ctx.createHostValue(.{ .string = body_slice }) catch blk: {
-        // Non-UTF-8 binary request body: pass as Uint8Array instead of dropping the connection.
         break :blk try js_ctx.createHostValue(.{ .typed_array = .{ .kind = .u8, .bytes = body_slice } });
     };
     defer _ = js_ctx.unprotectValue(v_body);
 
-    if (g_state.pending_http_reply) |old| {
-        g_state.gpa.free(old);
-        g_state.pending_http_reply = null;
-    }
-
-    const res_val = js_ctx.callProtected(handler, null, &.{ v_method, v_path, v_hdrs, v_body }) catch {
-        writeAllFd(client_fd, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 21\r\nConnection: close\r\n\r\nInternal Server Error");
+    const res_val = js_ctx.callProtected(handler, null, &.{ v_req_id, v_method, v_path, v_hdrs, v_body }) catch {
+        if (g_state.pending_http_clients.fetchRemove(req_id)) |kv| {
+            writeAllFd(kv.value, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 21\r\nConnection: close\r\n\r\nInternal Server Error");
+            _ = posix.close(kv.value);
+        }
         return;
     };
     defer _ = js_ctx.unprotectValue(res_val);
-
-    // If the async route handler is awaiting a timer or async child process,
-    // pump the event tick until `z.httpFinish(...)` supplies the response.
-    if (g_state.pending_http_reply == null and g_state.event_tick != null) {
-        var wait_iters: usize = 0;
-        while (g_state.pending_http_reply == null and wait_iters < 3000) : (wait_iters += 1) {
-            const v_zero = js_ctx.createHostValue(.{ .number = 0 }) catch break;
-            defer _ = js_ctx.unprotectValue(v_zero);
-            const tick_res = js_ctx.callProtected(g_state.event_tick.?, null, &.{v_zero}) catch break;
-            defer _ = js_ctx.unprotectValue(tick_res);
-            if (g_state.pending_http_reply != null) break;
-            if (!tick_res.get().toBoolean()) break;
-            var req: TimeSpec = .{ .tv_sec = 0, .tv_nsec = 10_000_000 };
-            _ = nanosleep(&req, null);
-        }
-    }
-
-    const reply_json = g_state.pending_http_reply orelse {
-        const direct = res_val.get();
-        if (!direct.isString()) {
-            writeAllFd(client_fd, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-            return;
-        }
-        return writeJsonHttpResponse(client_fd, direct.asStr());
-    };
-    defer {
-        g_state.gpa.free(reply_json);
-        g_state.pending_http_reply = null;
-    }
-    try writeJsonHttpResponse(client_fd, reply_json);
 }
 
 fn writeJsonHttpResponse(client_fd: c_int, reply_json: []const u8) !void {
@@ -1724,6 +1971,7 @@ pub fn install(js_ctx: *js.Context, state: *RuntimeState) !void {
         .{ "fsExists", 1, fsExistsFn },
         .{ "fsReadFile", 1, fsReadFileFn },
         .{ "fsReadFileBase64", 1, fsReadFileBase64Fn },
+        .{ "fsReadSliceBase64", 3, fsReadSliceBase64Fn },
         .{ "fsWriteFile", 2, fsWriteFileFn },
         .{ "fsWriteFileBase64", 3, fsWriteFileBase64Fn },
         .{ "fsAppendFile", 2, fsAppendFileFn },
@@ -1763,7 +2011,9 @@ pub fn install(js_ctx: *js.Context, state: *RuntimeState) !void {
         .{ "sqlQueryGet", 3, sqlQueryGetFn },
         .{ "sqlRun", 3, sqlRunFn },
         .{ "httpServe", 3, httpServeFn },
-        .{ "httpFinish", 1, httpFinishFn },
+        .{ "httpFinish", 2, httpFinishFn },
+        .{ "httpFetchStart", 1, httpFetchStartFn },
+        .{ "httpFetchPoll", 1, httpFetchPollFn },
         .{ "setEventTick", 1, setEventTickFn },
     };
     _ = signal(@intFromEnum(posix.SIG.INT), onPosixSignal);
