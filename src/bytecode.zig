@@ -203,7 +203,10 @@ pub const InlineCache = struct {
         if (v1 & 1 != 0) return null; // a writer holds the cache
         const sh = @atomicLoad(?*Shape, &ic.shape, .seq_cst);
         const sl = @atomicLoad(u32, &ic.slot, .seq_cst);
-        var hit = if (sh != null and sh == obj_shape) sl else null;
+        if (sh != null and sh == obj_shape) {
+            return if (ic.version.load(.seq_cst) == v1) sl else null;
+        }
+        var hit: ?u32 = null;
         inline for (0..ic.secondary_shapes.len) |index| {
             const secondary_shape = @atomicLoad(?*Shape, &ic.secondary_shapes[index], .seq_cst);
             const secondary_slot = @atomicLoad(u32, &ic.secondary_slots[index], .seq_cst);
@@ -218,10 +221,10 @@ pub const InlineCache = struct {
         if (v1 & 1 != 0) return null;
         const primary_shape = @atomicLoad(?*Shape, &ic.shape, .seq_cst);
         const primary_slot = @atomicLoad(u32, &ic.slot, .seq_cst);
-        var hit: ?LiteralTransition = if (primary_shape != null and primary_shape.?.parent == parent)
-            .{ .shape = primary_shape.?, .slot = primary_slot }
-        else
-            null;
+        if (primary_shape != null and primary_shape.?.parent == parent) {
+            return if (ic.version.load(.seq_cst) == v1) .{ .shape = primary_shape.?, .slot = primary_slot } else null;
+        }
+        var hit: ?LiteralTransition = null;
         inline for (0..ic.secondary_shapes.len) |index| {
             const child = @atomicLoad(?*Shape, &ic.secondary_shapes[index], .seq_cst);
             const slot = @atomicLoad(u32, &ic.secondary_slots[index], .seq_cst);

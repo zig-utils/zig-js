@@ -141,15 +141,16 @@ pub fn utf16LengthOfWtf8(bytes: []const u8) usize {
     return units;
 }
 
-fn utf16LengthState(bytes: []const u8) u64 {
-    const units = utf16LengthOfWtf8(bytes);
+fn utf16LengthStateFor(bytes: []const u8, classification: u64) u64 {
+    const units = if ((classification & ascii_flag) != 0) bytes.len else utf16LengthOfWtf8(bytes);
     return if (units < utf16_length_unknown) @intCast(units) else utf16_length_unknown;
 }
 
 /// XXH3 content hash with eager classification and a ready marker. Static
 /// literals and intern-table entries consume this during construction.
 pub fn contentHash(bytes: []const u8) u64 {
-    return classificationBits(bytes) | utf16LengthState(bytes) | hash_ready_flag |
+    const classification = classificationBits(bytes);
+    return classification | utf16LengthStateFor(bytes, classification) | hash_ready_flag |
         (hashBytes(bytes) & content_hash_mask);
 }
 
@@ -158,7 +159,8 @@ pub fn contentHash(bytes: []const u8) u64 {
 /// the current canonical WTF-8 representation can derive it from stored bytes
 /// on first equality.
 pub fn uninternedHashState(bytes: []const u8) u64 {
-    const classification = classificationBits(bytes) | utf16LengthState(bytes);
+    const raw_class = classificationBits(bytes);
+    const classification = raw_class | utf16LengthStateFor(bytes, raw_class);
     if (isFlatLatin1(classification))
         return classification | hash_ready_flag | (hashBytes(bytes) & content_hash_mask);
     return classification;

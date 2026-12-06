@@ -3117,7 +3117,7 @@ fn nativeSetPropertyAtSite(
             object.attrsMap() == null)
         {
             if (nativePropertyCacheSlot(cache, object)) |slot| {
-                gc_mod.barrierValueFrom(object, value_word);
+                gc_mod.barrierValueFromManaged(object, value_word);
                 object.slotsItems()[slot] = value_word;
                 if (builtin.is_test) _ = optimizer_native_property_write_cache_hits.fetchAdd(1, .monotonic);
                 return value_word;
@@ -9672,10 +9672,10 @@ fn runChunk(
                                     null
                                 else if (o.holesMap() != null)
                                     o.denseElement(index)
-                                else if (index < o.elementsItems().len)
-                                    o.elementsItems()[index]
-                                else
-                                    null;
+                                else blk: {
+                                    const items = o.elementsItems();
+                                    break :blk if (index < items.len) items[index] else null;
+                                };
                                 if (element) |present| {
                                     try stack.append(stack_alloc, present);
                                     if (builtin.is_test) _ = quick_dense_array_index_hits.fetchAdd(1, .monotonic);

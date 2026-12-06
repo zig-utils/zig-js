@@ -3359,8 +3359,6 @@ const Stringifier = struct {
                             holder_fallback;
                         if (index != 0) try buf.append(st.output_allocator, ',');
                         try st.newlineIndent(buf);
-                        var key_storage: [32]u8 = undefined;
-                        const element_key = std.fmt.bufPrint(&key_storage, "{d}", .{index}) catch unreachable;
 
                         self.depth += 1;
                         try self.stackGuard();
@@ -3368,7 +3366,6 @@ const Stringifier = struct {
                             buf,
                             &frames,
                             rooted_holder,
-                            element_key,
                             index,
                             direct_ordinary,
                         );
@@ -3523,7 +3520,20 @@ const Stringifier = struct {
             .boolean => try buf.appendSlice(output_allocator, if (v.asBool()) "true" else "false"),
             .number => {
                 const n = v.asNum();
-                try buf.appendSlice(output_allocator, if (std.math.isNan(n) or std.math.isInf(n)) "null" else try value.numberToString(a, n));
+                if (std.math.isNan(n) or std.math.isInf(n)) {
+                    try buf.appendSlice(output_allocator, "null");
+                } else if (n == 0) {
+                    try buf.append(output_allocator, '0');
+                } else if (@floor(n) == n and @abs(n) < 9.007199254740992e15) {
+                    var num_buf: [32]u8 = undefined;
+                    const s = std.fmt.bufPrint(&num_buf, "{d}", .{@as(i64, @intFromFloat(n))}) catch unreachable;
+                    try buf.appendSlice(output_allocator, s);
+                } else {
+                    var num_buf: [128]u8 = undefined;
+                    var fba = std.heap.FixedBufferAllocator.init(&num_buf);
+                    const s = value.numberToString(fba.allocator(), n) catch try value.numberToString(a, n);
+                    try buf.appendSlice(output_allocator, s);
+                }
             },
             .string => try writeJsonValueString(output_allocator, buf, v),
             .object => {
@@ -3945,20 +3955,33 @@ const Stringifier = struct {
         buf: *std.ArrayListUnmanaged(u8),
         frames: *FrameStack,
         holder: Value,
-        key: []const u8,
         index: usize,
         direct_ordinary: bool,
     ) HostError!PreparedDisposition {
         const self = st.self;
+        var key_storage: [32]u8 = undefined;
         if (direct_ordinary) {
             const object = holder.asObj();
             try self.checkRestricted(object);
-            // Read each element immediately before its callbacks: an earlier
-            // toJSON/replacer may mutate a later index. Accessors and holes fall
-            // through to full [[Get]] for getter/prototype observability.
-            if (object.denseElementWithoutAccessor(key, index)) |loaded|
-                return st.prepareLoaded(buf, frames, loaded, holder, key);
+            // Fast path: when there are no accessors on the array and no replacer,
+            // read the dense element without formatting the decimal index key
+            // unless the value is an object that may define `toJSON(key)`.
+            if (object.accessorsMap() == null) {
+                if (object.denseElement(index)) |loaded| {
+                    if (st.replacer_fn == null and (!loaded.isObject() or loaded.asObj().is_symbol)) {
+                        return st.prepareLoaded(buf, frames, loaded, holder, "");
+                    }
+                    const key = std.fmt.bufPrint(&key_storage, "{d}", .{index}) catch unreachable;
+                    return st.prepareLoaded(buf, frames, loaded, holder, key);
+                }
+            } else {
+                const key = std.fmt.bufPrint(&key_storage, "{d}", .{index}) catch unreachable;
+                if (object.denseElementWithoutAccessor(key, index)) |loaded|
+                    return st.prepareLoaded(buf, frames, loaded, holder, key);
+                return st.prepareProperty(buf, frames, holder, key, null, null);
+            }
         }
+        const key = std.fmt.bufPrint(&key_storage, "{d}", .{index}) catch unreachable;
         return st.prepareProperty(buf, frames, holder, key, null, null);
     }
 
@@ -4181,6 +4204,17 @@ fn writeJsonString(a: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), s: []
         // every byte. A valid scalar whose UTF-8 lead byte is 0xED remains in
         // the run unless the continuation bytes identify WTF-8 surrogate data.
         const run_start = i;
+        const Vec = @Vector(16, u8);
+        const ctrl_splat: Vec = @splat(32);
+        const quote_splat: Vec = @splat('"');
+        const slash_splat: Vec = @splat('\\');
+        const sur_splat: Vec = @splat(0xED);
+        while (i + 16 <= s.len) {
+            const chunk: Vec = s[i..][0..16].*;
+            const needs_check = (chunk < ctrl_splat) | (chunk == quote_splat) | (chunk == slash_splat) | (chunk == sur_splat);
+            if (@reduce(.Or, needs_check)) break;
+            i += 16;
+        }
         while (i < s.len) : (i += 1) {
             const c = s[i];
             if (c <= 31 or c == '"' or c == '\\' or
@@ -4210,6 +4244,17 @@ fn writeJsonFlatLatin1String(a: std.mem.Allocator, buf: *std.ArrayListUnmanaged(
     var i: usize = 0;
     while (i < flat.len) {
         const run_start = i;
+        const Vec = @Vector(16, u8);
+        const ctrl_splat: Vec = @splat(32);
+        const quote_splat: Vec = @splat('"');
+        const slash_splat: Vec = @splat('\\');
+        const hi_splat: Vec = @splat(0x80);
+        while (i + 16 <= flat.len) {
+            const chunk: Vec = flat[i..][0..16].*;
+            const needs_check = (chunk < ctrl_splat) | (chunk == quote_splat) | (chunk == slash_splat) | (chunk >= hi_splat);
+            if (@reduce(.Or, needs_check)) break;
+            i += 16;
+        }
         while (i < flat.len) : (i += 1) {
             const c = flat[i];
             if (c <= 31 or c == '"' or c == '\\' or c >= 0x80) break;
