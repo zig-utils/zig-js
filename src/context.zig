@@ -6017,6 +6017,28 @@ pub const Context = struct {
         self.exception = self.reserved_thread_oom_error;
     }
 
+    /// The error a host entry reports for a failed evaluation, with
+    /// `exception` already holding any thrown value.
+    ///
+    /// An allocation failure that meets an active handler becomes a throw of
+    /// the reserved `OutOfMemoryError` so `catch` can land it. A `finally`
+    /// block and an iterator-close handler are handlers too, but neither
+    /// consumes the throw: it resumes once they complete, and the VM and the
+    /// native tiers carry it from there as an ordinary throw completion. An
+    /// escape through such a region therefore reached the host as
+    /// `error.Throw`, while the same program without the `finally` (or the
+    /// `for…of`) reported `error.OutOfMemory`. Which one a host saw depended
+    /// on which allocation failed first. The reserved object is only ever
+    /// thrown for a heap-limit failure, so an uncaught one is that failure in
+    /// every tier: report the documented `error.OutOfMemory`, exception named.
+    fn escapedHostError(self: *Context, err: anytype) @TypeOf(err) {
+        self.surfaceEscapedOutOfMemory(err);
+        if (err != error.Throw) return err;
+        const reserved = self.reserved_thread_oom_error orelse return err;
+        const thrown = self.exception orelse return err;
+        return if (thrown.bits == reserved.bits) error.OutOfMemory else err;
+    }
+
     fn createReservedThreadOomError(self: *Context) !Value {
         var machine = self.interpreter();
         const err = try machine.makeError("OutOfMemoryError", "Context heap limit exceeded");
@@ -8092,8 +8114,11 @@ pub const Context = struct {
             self.surfaceEscapedOutOfMemory(err);
             if (self.terminationRequested()) return error.Terminated;
             if (err != error.Throw) return err;
-            output_record.value = machine.exception;
             self.exception = machine.exception;
+            // An uncaught reserved OutOfMemoryError is the heap-limit failure
+            // itself (see escapedHostError); it is not a completion to retain.
+            if (self.escapedHostError(err) != error.Throw) return error.OutOfMemory;
+            output_record.value = machine.exception;
             break :failed true;
         };
         // Root the completion before the ordinary host checkpoint, which can
@@ -8102,9 +8127,8 @@ pub const Context = struct {
         if (operation == .call) machine.drainHostCheckpoint(false) catch |err| {
             if (!failed) {
                 if (err == error.Throw) self.exception = machine.exception;
-                self.surfaceEscapedOutOfMemory(err);
                 if (self.terminationRequested()) return error.Terminated;
-                return err;
+                return self.escapedHostError(err);
             }
         };
         self.collectRequestedGarbage();
@@ -10799,15 +10823,13 @@ pub const Context = struct {
             // registered as precise root sources.
             self.collectRequestedGarbage();
             if (checkpoint_error) |err| {
-                self.surfaceEscapedOutOfMemory(err);
-                return err;
+                return self.escapedHostError(err);
             }
             return machine.tempRoot(result_root_mark, result);
         } else |err| {
             self.collectRequestedGarbage();
             if (err == error.Throw) self.exception = machine.tempRoot(result_root_mark, primary_exception);
-            self.surfaceEscapedOutOfMemory(err);
-            return err;
+            return self.escapedHostError(err);
         }
     }
 
@@ -10958,8 +10980,7 @@ pub const Context = struct {
         if (outcome) |_| {} else |_| machine.setTempRoot(completion_root, primary_exception);
         const module_started = if (outcome) |_| true else |_| false;
         if (module_started) self.drainUntilModuleSettled(&machine, root) catch |err| {
-            self.surfaceEscapedOutOfMemory(err);
-            return err;
+            return self.escapedHostError(err);
         };
         var checkpoint_error: ?interp.EvalError = if (outcome) |_| null else |err| if (err == error.Throw) null else err;
         if (checkpoint_error == null) machine.drainHostCheckpoint(module_started) catch |err| {
@@ -10967,12 +10988,10 @@ pub const Context = struct {
         };
         outcome catch |err| {
             if (err == error.Throw) self.exception = machine.tempRoot(completion_root, primary_exception);
-            self.surfaceEscapedOutOfMemory(err);
-            return err;
+            return self.escapedHostError(err);
         };
         if (checkpoint_error) |err| {
-            self.surfaceEscapedOutOfMemory(err);
-            return err;
+            return self.escapedHostError(err);
         }
         return Value.undef();
     }
@@ -26389,6 +26408,66 @@ test "Context heap_limit_bytes names an escaping top-level OOM" {
     // The reserved bootstrap object itself, not a fresh one: the failed path
     // cannot allocate, which is the whole reason it is prebuilt.
     try std.testing.expectEqual(ctx.reserved_thread_oom_error.?.bits, exception.bits);
+}
+
+test "Context heap_limit_bytes reports an OOM that unwinds through finally or iterator close" {
+    // A `finally` block and a `for…of` iterator-close handler both count as
+    // handlers, so the allocation failure is converted to a throw of the
+    // reserved OutOfMemoryError before it unwinds through them. Neither catches
+    // it. The host must see the same `error.OutOfMemory` it sees for the plain
+    // loop above, in the tree-walker (top level) and in a function body (the
+    // VM and native tiers), with the cleanup code having run.
+    const sources = [_][]const u8{
+        \\var keep = [];
+        \\try {
+        \\  for (var i = 0; ; i = i + 1) keep.push({ i: i, nested: { j: i + 1 } });
+        \\} finally { globalThis.cleaned = true; }
+        ,
+        \\(() => {
+        \\  const keep = [];
+        \\  try {
+        \\    for (let i = 0; ; i++) keep.push({ i: i, nested: { j: i + 1 } });
+        \\  } finally { globalThis.cleaned = true; }
+        \\})();
+        ,
+        \\(() => {
+        \\  const keep = [];
+        \\  const names = ["a", "b", "c", "d"];
+        \\  globalThis.cleaned = true;
+        \\  for (;;) {
+        \\    const o = {};
+        \\    for (const name of names) o[name] = { n: keep.length };
+        \\    keep.push(o);
+        \\  }
+        \\})();
+        ,
+        \\(() => {
+        \\  const keep = [];
+        \\  try {
+        \\    for (let i = 0; ; i++) keep.push({ i: i, nested: { j: i + 1 } });
+        \\  } catch (e) { globalThis.cleaned = true; throw e; }
+        \\})();
+        ,
+    };
+    for ([_]bool{ false, true }) |enable_jit| for (sources) |source| {
+        const ctx = try Context.createWith(std.testing.allocator, .{
+            .enable_gc = true,
+            .enable_jit = enable_jit,
+            .heap_limit_bytes = 4 * 1024 * 1024,
+        });
+        defer ctx.destroy();
+        try std.testing.expectError(error.OutOfMemory, ctx.evaluate(source));
+        const exception = ctx.exception orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(ctx.reserved_thread_oom_error.?.bits, exception.bits);
+        // The realm stays usable and the cleanup ran before the failure left.
+        const cleaned = try ctx.evaluate("cleaned");
+        try std.testing.expect(cleaned.isBoolean() and cleaned.asBool());
+    };
+
+    // An ordinary error thrown through the same regions is still a throw.
+    const ctx = try Context.createWith(std.testing.allocator, .{ .heap_limit_bytes = 4 * 1024 * 1024 });
+    defer ctx.destroy();
+    try std.testing.expectError(error.Throw, ctx.evaluate("try { throw new RangeError('x'); } finally { }"));
 }
 
 test "Context bounded collection preserves reuse tails only with refill headroom" {
