@@ -3701,6 +3701,10 @@ pub const RegExpLegacy = struct {
     input_owner: Value = Value.undef(),
     /// Owner of the match, context and capture slices.
     match_owner: Value = Value.undef(),
+    /// True when `input` borrows raw flat-Latin1 bytes directly from `input_owner`.
+    input_is_flat_latin1: bool = false,
+    /// True when match/context/capture slices borrow raw flat-Latin1 bytes directly from `match_owner`.
+    match_is_flat_latin1: bool = false,
 };
 
 pub const InheritedPropertyObservation = struct {
@@ -12113,10 +12117,14 @@ pub const Interpreter = struct {
     /// Like `toStringWtf8`, but publishes the coerced String cell into an
     /// active `OperandRoots` slot before borrowing its WTF-8 bytes so a later
     /// callback or allocation cannot collect the backing cell (#1137).
-    fn toStringWtf8Rooted(self: *Interpreter, v: Value, slot: *Value) EvalError![]const u8 {
+    fn toStringWtf8RootedIn(self: *Interpreter, allocator: std.mem.Allocator, v: Value, slot: *Value) EvalError![]const u8 {
         const s = try self.toStringValue(v);
         slot.* = s;
-        return try s.asWtf8(self.arena);
+        return try s.asWtf8(allocator);
+    }
+
+    fn toStringWtf8Rooted(self: *Interpreter, v: Value, slot: *Value) EvalError![]const u8 {
+        return self.toStringWtf8RootedIn(self.arena, v, slot);
     }
 
     /// ToNumber(v): runs `[Symbol.toPrimitive]`/`valueOf`/`toString` for an
@@ -14143,7 +14151,13 @@ pub const Interpreter = struct {
             const src = subject[0];
             // The regex engine scans `input` as WTF-8, so a flat-latin1 subject
             // cell must be re-encoded (not read as its raw 1-byte-per-unit image).
-            const input = try src.asWtf8(self.arena);
+            const tmp_alloc = gc_mod.temporaryAllocator(self.arena);
+            const owned_input: ?[]u8 = if (src.isString() and src.strIsFlatLatin1())
+                try strcell.latin1FlatToWtf8(tmp_alloc, src.asStr())
+            else
+                null;
+            defer if (owned_input) |buf| if (self.gc != null) tmp_alloc.free(buf);
+            const input = owned_input orelse src.asStr();
             // ASCII input ⇒ byte offset == UTF-16 index, so the conversions below
             // are O(1) and this exec-in-a-loop stays O(n) overall (see isAscii).
             // The flag is cached on the source string's cell; a coerced non-string
@@ -14214,7 +14228,13 @@ pub const Interpreter = struct {
         defer if (self.gc != null) {
             self.gc_operand_roots = subject_roots.previous;
         };
-        const input = try subject[0].asWtf8(self.arena);
+        const tmp_alloc = gc_mod.temporaryAllocator(self.arena);
+        const owned_input: ?[]u8 = if (subject[0].isString() and subject[0].strIsFlatLatin1())
+            try strcell.latin1FlatToWtf8(tmp_alloc, subject[0].asStr())
+        else
+            null;
+        defer if (owned_input) |buf| if (self.gc != null) tmp_alloc.free(buf);
+        const input = owned_input orelse subject[0].asStr();
         const ascii = subject[0].strIsAscii();
         const li = toLen(try self.toNumberV(try self.getProperty(Value.obj(o), "lastIndex")));
         const flags = o.regexFlags();
@@ -14520,18 +14540,19 @@ pub const Interpreter = struct {
         try buf.appendSlice(allocator, bytes);
     }
 
-    fn appendStringUtf16Prefix(self: *Interpreter, buf: *std.ArrayListUnmanaged(u8), s: []const u8, units: usize) EvalError!void {
+    fn appendStringUtf16Prefix(self: *Interpreter, buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, s: []const u8, units: usize) EvalError!void {
         var copied: usize = 0;
         var i: usize = 0;
         while (i < s.len and copied < units) {
             const seq_len = jsStringSeqLen(s, i);
             const seq_units = utf16LenOfSeq(s, i);
             if (copied + seq_units <= units) {
-                try buf.appendSlice(self.arena, s[i .. i + seq_len]);
+                try buf.appendSlice(allocator, s[i .. i + seq_len]);
                 copied += seq_units;
             } else {
                 const cu = stringCodeUnitAt(s, copied) orelse return;
-                try buf.appendSlice(self.arena, try self.stringFromCodeUnit(cu.unit));
+                _ = self;
+                try appendCodeUnitWtf8(buf, allocator, cu.unit);
                 copied += 1;
             }
             i += seq_len;
@@ -15290,7 +15311,7 @@ pub const Interpreter = struct {
         const fast = self.regexpHasBuiltinExec(rx);
         const search_input = if (fast) try self.regexpSearchInput(s, full_unicode) else "";
         const input_value = if (fast) try Value.strAlloc(self.arena, s) else Value.undef();
-        const legacy_input = if (fast) try input_value.asWtf8(self.arena) else "";
+        const legacy_input = if (fast) (if (input_value.strIsFlatLatin1()) s else input_value.asStr()) else "";
         const input_ascii = fast and input_value.strIsAscii();
         const input_u16 = if (fast) utf16LenOfStringA(s, input_ascii) else 0;
         var cursor: RxCursor = .{ .ascii = input_ascii };
@@ -15354,7 +15375,7 @@ pub const Interpreter = struct {
         const unicode = std.mem.indexOfScalar(u8, flags, 'u') != null or std.mem.indexOfScalar(u8, flags, 'v') != null;
         const search_input = if (fast) try self.regexpSearchInput(s, unicode) else "";
         const input_value = if (fast) try Value.strAlloc(self.arena, s) else Value.undef();
-        const legacy_input = if (fast) try input_value.asWtf8(self.arena) else "";
+        const legacy_input = if (fast) (if (input_value.strIsFlatLatin1()) s else input_value.asStr()) else "";
         const input_ascii = fast and input_value.strIsAscii();
         const input_u16 = if (fast) utf16LenOfStringA(s, input_ascii) else 0;
         var cursor: RxCursor = .{ .ascii = input_ascii };
@@ -15601,7 +15622,7 @@ pub const Interpreter = struct {
         const fast = self.regexpHasBuiltinExec(splitter);
         const search_input = if (fast) try self.regexpSearchInput(s, full_unicode) else "";
         const input_value = if (fast) try Value.strAlloc(self.arena, s) else Value.undef();
-        const legacy_input = if (fast) try input_value.asWtf8(self.arena) else "";
+        const legacy_input = if (fast) (if (input_value.strIsFlatLatin1()) s else input_value.asStr()) else "";
         const input_ascii = fast and input_value.strIsAscii();
         const input_u16 = if (fast) size else 0;
         var exec_cursor: RxCursor = .{ .ascii = input_ascii };
@@ -22158,10 +22179,13 @@ pub const Interpreter = struct {
         // math read the stored image directly instead; everything else keeps the
         // WTF-8 view, so no other reader can meet a flat byte.
         const flat = string.strIsFlatLatin1() and stringMethodReadsFlatImage(name);
-        const bytes = if (flat or stringMethodUsesCodeUnitCell(name))
-            string.asStr()
+        const tmp_alloc = gc_mod.temporaryAllocator(self.arena);
+        const owned_wtf8: ?[]u8 = if (!flat and !stringMethodUsesCodeUnitCell(name) and string.strIsFlatLatin1())
+            try strcell.latin1FlatToWtf8(tmp_alloc, string.asStr())
         else
-            try string.asWtf8(self.arena);
+            null;
+        defer if (owned_wtf8) |buf| if (self.gc != null) tmp_alloc.free(buf);
+        const bytes = owned_wtf8 orelse string.asStr();
         return self.stringMethod(bytes, name, args, check_protocol, string.asStringCell(), protocol_receiver, flat);
     }
 
@@ -22696,26 +22720,28 @@ pub const Interpreter = struct {
         }
         if (eq(name, "toWellFormed")) {
             // Replace every LONE surrogate with U+FFFD, leaving valid pairs intact.
+            const out_alloc = gc_mod.temporaryAllocator(self.arena);
             var buf: std.ArrayListUnmanaged(u8) = .empty;
+            errdefer buf.deinit(out_alloc);
             var i: usize = 0;
             while (i < s.len) {
                 if (wtf8SurrogateAt(s, i)) |first| {
                     if (isHighSurrogate(first)) {
                         if (wtf8SurrogateAt(s, i + 3)) |second| if (isLowSurrogate(second)) {
-                            try buf.appendSlice(self.arena, s[i .. i + 6]);
+                            try buf.appendSlice(out_alloc, s[i .. i + 6]);
                             i += 6;
                             continue;
                         };
                     }
-                    try buf.appendSlice(self.arena, "\u{FFFD}");
+                    try buf.appendSlice(out_alloc, "\u{FFFD}");
                     i += 3;
                 } else {
                     const n = utf8SeqLen(s, i);
-                    try buf.appendSlice(self.arena, s[i .. i + n]);
+                    try buf.appendSlice(out_alloc, s[i .. i + n]);
                     i += n;
                 }
             }
-            return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+            return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
         }
         if (eq(name, "padStart") or eq(name, "padEnd")) {
             const start = eq(name, "padStart");
@@ -22740,7 +22766,9 @@ pub const Interpreter = struct {
             // re-encoding the receiver just to copy it back. Other receivers keep
             // the buffer path, whose cell hashes lazily.
             if (s_flat and stringBytesAreAscii(pad)) {
-                const fill = try self.arena.alloc(u8, fill_units);
+                var fill_scratch = self.stringScratch();
+                defer fill_scratch.deinit();
+                const fill = try fill_scratch.allocator().alloc(u8, fill_units);
                 var written: usize = 0;
                 while (written < fill_units) {
                     const chunk = @min(pad.len, fill_units - written);
@@ -22756,21 +22784,25 @@ pub const Interpreter = struct {
 
             // Non-ASCII pad: build the canonical WTF-8 result, so a flat receiver
             // needs its WTF-8 view here.
-            const body = if (s_flat) try strcell.latin1FlatToWtf8(self.arena, s) else s;
+            var body_scratch = self.stringScratch();
+            defer body_scratch.deinit();
+            const body = if (s_flat) try strcell.latin1FlatToWtf8(body_scratch.allocator(), s) else s;
+            const out_alloc = gc_mod.temporaryAllocator(self.arena);
             var buf: std.ArrayListUnmanaged(u8) = .empty;
+            errdefer buf.deinit(out_alloc);
             var fill_len = fill_units;
-            if (!start) try buf.appendSlice(self.arena, body);
+            if (!start) try buf.appendSlice(out_alloc, body);
             while (fill_len >= pad_units) : (fill_len -= pad_units) {
                 // A non-ASCII pad takes up to three bytes a code unit.
                 try self.ensureStringAppend(&buf, pad.len);
-                try buf.appendSlice(self.arena, pad);
+                try buf.appendSlice(out_alloc, pad);
             }
-            if (fill_len > 0) try self.appendStringUtf16Prefix(&buf, pad, fill_len);
+            if (fill_len > 0) try self.appendStringUtf16Prefix(&buf, out_alloc, pad, fill_len);
             if (start) {
                 try self.ensureStringAppend(&buf, body.len);
-                try buf.appendSlice(self.arena, body);
+                try buf.appendSlice(out_alloc, body);
             }
-            return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+            return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
         }
         if (eq(name, "replace") or eq(name, "replaceAll")) {
             const all = eq(name, "replaceAll");
@@ -22826,8 +22858,11 @@ pub const Interpreter = struct {
             }
 
             // String pattern: replace the first occurrence (or all for replaceAll).
-            const pat = try self.toStringWtf8Rooted(arg0(args), &str_repl_roots_buf[0]);
-            const template: []const u8 = if (is_func) "" else try self.toStringWtf8Rooted(repl_val, &str_repl_roots_buf[1]);
+            var arg_scratch = self.stringScratch();
+            defer arg_scratch.deinit();
+            const arg_alloc = arg_scratch.allocator();
+            const pat = try self.toStringWtf8RootedIn(arg_alloc, arg0(args), &str_repl_roots_buf[0]);
+            const template: []const u8 = if (is_func) "" else try self.toStringWtf8RootedIn(arg_alloc, repl_val, &str_repl_roots_buf[1]);
             const s_len = stringLengthForAccess(s, s_ascii, s_cell);
             const pat_len = utf16LenOfString(pat);
             const scratch = self.scratch_allocator orelse self.arena;
@@ -22931,29 +22966,40 @@ pub const Interpreter = struct {
             };
             for (html) |h| {
                 if (!eq(name, h.m)) continue;
+                const out_alloc = gc_mod.temporaryAllocator(self.arena);
                 var buf: std.ArrayListUnmanaged(u8) = .empty;
-                try buf.append(self.arena, '<');
-                try buf.appendSlice(self.arena, h.tag);
+                errdefer buf.deinit(out_alloc);
+                try buf.append(out_alloc, '<');
+                try buf.appendSlice(out_alloc, h.tag);
                 if (h.attr.len != 0) {
-                    const v = try self.toStringWtf8(arg0(args));
-                    try buf.append(self.arena, ' ');
-                    try buf.appendSlice(self.arena, h.attr);
-                    try buf.appendSlice(self.arena, "=\"");
+                    var attr_scratch = self.stringScratch();
+                    defer attr_scratch.deinit();
+                    const v_val = try self.toStringValue(arg0(args));
+                    const v = try v_val.asWtf8(attr_scratch.allocator());
+                    try buf.append(out_alloc, ' ');
+                    try buf.appendSlice(out_alloc, h.attr);
+                    try buf.appendSlice(out_alloc, "=\"");
                     for (v) |ch| {
-                        if (ch == '"') try buf.appendSlice(self.arena, "&quot;") else try buf.append(self.arena, ch);
+                        if (ch == '"') try buf.appendSlice(out_alloc, "&quot;") else try buf.append(out_alloc, ch);
                     }
-                    try buf.append(self.arena, '"');
+                    try buf.append(out_alloc, '"');
                 }
-                try buf.append(self.arena, '>');
-                try buf.appendSlice(self.arena, s);
-                try buf.appendSlice(self.arena, "</");
-                try buf.appendSlice(self.arena, h.tag);
-                try buf.append(self.arena, '>');
-                return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+                try buf.append(out_alloc, '>');
+                try buf.appendSlice(out_alloc, s);
+                try buf.appendSlice(out_alloc, "</");
+                try buf.appendSlice(out_alloc, h.tag);
+                try buf.append(out_alloc, '>');
+                return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
             }
         }
         if (eq(name, "localeCompare")) {
-            const other = try self.toStringWtf8(arg0(args));
+            var other_root = [_]Value{Value.undef()};
+            var other_roots = OperandRoots{ .values = &other_root, .previous = self.gc_operand_roots };
+            self.gc_operand_roots = &other_roots;
+            defer self.gc_operand_roots = other_roots.previous;
+            var other_scratch = self.stringScratch();
+            defer other_scratch.deinit();
+            const other = try self.toStringWtf8RootedIn(other_scratch.allocator(), arg0(args), &other_root[0]);
             if (!engine_options.enable_intl) {
                 return Value.num(switch (std.mem.order(u8, s, other)) {
                     .lt => -1,
@@ -42577,7 +42623,9 @@ fn regexSourceGetter(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
         if (isHomeRegExpProto(self, o)) return Value.str("(?:)");
         return throwRegExpAccessorTypeError(self, "The RegExp.prototype.source getter can only be called on a RegExp object");
     }
-    return try Value.strAlloc(self.arena, try escapeRegexSource(self.arena, o.regexSource()));
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    return try Value.strAlloc(self.arena, try escapeRegexSource(scratch.allocator(), o.regexSource()));
 }
 
 /// ToString of the integers 0 to 1023 as static cells. Template
@@ -42745,8 +42793,20 @@ fn regexpSymbolMethod(comptime op: []const u8) value.NativeFn {
             else
                 "RegExp.prototype.@@" ++ op ++ " requires that |this| be an Object");
             const str_src = if (args.len > 0) args[0] else Value.undef();
-            const string = try self.toStringValue(str_src);
-            const str = try string.asWtf8(self.arena);
+            var str_root = [_]Value{try self.toStringValue(str_src)};
+            var str_roots = OperandRoots{ .values = &str_root, .previous = self.gc_operand_roots };
+            if (self.gc != null) self.gc_operand_roots = &str_roots;
+            defer if (self.gc != null) {
+                self.gc_operand_roots = str_roots.previous;
+            };
+            const string = str_root[0];
+            const tmp_alloc = gc_mod.temporaryAllocator(self.arena);
+            const owned_str: ?[]u8 = if (string.isString() and string.strIsFlatLatin1())
+                try strcell.latin1FlatToWtf8(tmp_alloc, string.asStr())
+            else
+                null;
+            defer if (owned_str) |buf| if (self.gc != null) tmp_alloc.free(buf);
+            const str = owned_str orelse string.asStr();
             if (comptime std.mem.eql(u8, op, "match")) {
                 return try self.regexpMatch(this, str);
             }
@@ -42779,18 +42839,30 @@ fn regexpSymbolMethod(comptime op: []const u8) value.NativeFn {
 /// so the borrowed slices cannot outlive it. Capture groups borrow the same
 /// way through their byte spans; only a match that reports no spans has its
 /// (small) capture strings copied, since those may sit in a reused buffer.
+fn wtf8OffsetToFlatLatin1(wtf8: []const u8, byte_off: usize) usize {
+    const end = @min(byte_off, wtf8.len);
+    var i: usize = 0;
+    var units: usize = 0;
+    while (i < end) : (units += 1) {
+        i += if (wtf8[i] < 0x80) 1 else 2;
+    }
+    return units;
+}
+
 pub fn recordRegexpLegacyBorrowed(self: *Interpreter, subject: Value, input: []const u8, m: regex.Match) EvalError!void {
-    const s = @min(m.start, input.len);
-    const e = @min(m.end, input.len);
+    const use_flat = subject.isString() and subject.strIsFlatLatin1();
+    const raw = if (use_flat) subject.asStr() else input;
+    const s = if (use_flat) wtf8OffsetToFlatLatin1(input, m.start) else @min(m.start, input.len);
+    const e = if (use_flat) wtf8OffsetToFlatLatin1(input, m.end) else @min(m.end, input.len);
     var groups: [9][]const u8 = .{ "", "", "", "", "", "", "", "", "" };
     var last_paren: []const u8 = "";
     for (&groups, 0..) |*g, i| {
         if (i >= m.captures.len) break;
         if (i < m.captures_present.len and !m.captures_present[i]) continue;
         const cap: []const u8 = if (i < m.capture_spans.len) span: {
-            const lo = @min(m.capture_spans[i][0], input.len);
-            const hi = @min(m.capture_spans[i][1], input.len);
-            break :span if (lo < hi) input[lo..hi] else "";
+            const lo = if (use_flat) wtf8OffsetToFlatLatin1(input, m.capture_spans[i][0]) else @min(m.capture_spans[i][0], input.len);
+            const hi = if (use_flat) wtf8OffsetToFlatLatin1(input, m.capture_spans[i][1]) else @min(m.capture_spans[i][1], input.len);
+            break :span if (lo < hi) raw[lo..hi] else "";
         } else try self.arena.dupe(u8, m.captures[i]);
         g.* = cap;
         if (cap.len > 0) last_paren = cap;
@@ -42800,14 +42872,16 @@ pub fn recordRegexpLegacyBorrowed(self: *Interpreter, subject: Value, input: []c
     self.lockRealm();
     defer self.unlockRealm();
     legacy.* = .{
-        .input = input,
-        .last_match = input[s..e],
-        .left_context = input[0..s],
-        .right_context = input[e..],
+        .input = raw,
+        .last_match = raw[s..e],
+        .left_context = raw[0..s],
+        .right_context = raw[e..],
         .last_paren = last_paren,
         .groups = groups,
         .input_owner = subject,
         .match_owner = subject,
+        .input_is_flat_latin1 = use_flat,
+        .match_is_flat_latin1 = use_flat,
     };
 }
 
@@ -42855,7 +42929,12 @@ fn regexpLegacyGetter(comptime field: ReLegacyField) value.NativeFn {
                 .g9 => legacy.groups[8],
             };
             owner_slot[0] = if (field == .input) legacy.input_owner else legacy.match_owner;
+            const is_flat = if (field == .input) legacy.input_is_flat_latin1 else legacy.match_is_flat_latin1;
             self.unlockRealm();
+            if (is_flat) {
+                const out_alloc = gc_mod.temporaryAllocator(self.arena);
+                return try Value.strOwned(out_alloc, try strcell.latin1FlatToWtf8(out_alloc, s));
+            }
             return try Value.strAlloc(self.arena, s);
         }
     }.call;
@@ -42869,12 +42948,14 @@ fn regexpLegacyInputSetter(ctx: *anyopaque, this: Value, args: []const Value) va
     var roots = OperandRoots{ .values = &owner_slot, .previous = self.gc_operand_roots };
     self.gc_operand_roots = &roots;
     defer self.gc_operand_roots = roots.previous;
-    const bytes = try owner_slot[0].asWtf8(self.arena);
+    const is_flat = owner_slot[0].isString() and owner_slot[0].strIsFlatLatin1();
+    const bytes = owner_slot[0].asStr();
     const legacy = self.re_legacy_storage orelse &self.re_legacy;
     self.lockRealm();
     defer self.unlockRealm();
     legacy.input_owner = owner_slot[0];
     legacy.input = bytes;
+    legacy.input_is_flat_latin1 = is_flat;
     return Value.undef();
 }
 

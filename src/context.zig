@@ -49576,7 +49576,11 @@ fn formattersLeaveNoArenaScratch(allocator: std.mem.Allocator) anyerror!void {
     // Arena capacity is a coarse meter (it moves a block at a time), so each
     // operation runs 6,000 times after warm-up; the smallest of the fixed
     // leaks would have added more than 800 KiB over that span.
-    const Op = struct { name: []const u8, body: []const u8 };
+    const Op = struct {
+        name: []const u8,
+        body: []const u8,
+        enabled: bool = true,
+    };
     const ops = [_]Op{
         .{ .name = "concat", .body = "s = A + B;" },
         .{ .name = "repeat", .body = "s = 'x'.repeat(400);" },
@@ -49596,21 +49600,78 @@ fn formattersLeaveNoArenaScratch(allocator: std.mem.Allocator) anyerror!void {
         .{ .name = "toExponential", .body = "s = (i + 0.5).toExponential(4);" },
         .{ .name = "toPrecision", .body = "s = (i + 0.5).toPrecision(6);" },
         .{ .name = "BigInt toString(16)", .body = "s = (BigInt(i) + 1000000n).toString(16);" },
+        .{ .name = "RegExp replace", .body = "s = AB.replace(/xy/, 'Q');" },
+        .{ .name = "RegExp replace (fn)", .body = "s = AB.replace(/xy/g, REPL_FN);" },
+        .{ .name = "RegExp replaceAll", .body = "s = AB.replaceAll(/xy/g, 'Q');" },
+        .{ .name = "RegExp match", .body = "s = AB.match(/x+y/)[0];" },
+        .{ .name = "RegExp match (global)", .body = "s = AB.match(/x+y/g)[0];" },
+        .{ .name = "RegExp split", .body = "s = AB.split(/xy/)[0];" },
+        .{ .name = "TypedArray join", .body = "s = TA.join('-');" },
+        .{ .name = "URL href", .body = "s = URL_OBJ.href;" },
+        .{ .name = "new URL().href", .body = "s = new URL('https://example.com/a/b?c=1&d=2#h').href;" },
+        .{ .name = "URLSearchParams toString", .body = "s = USP.toString();" },
+        .{ .name = "btoa", .body = "s = btoa(A);" },
+        .{ .name = "atob", .body = "s = atob(B64);" },
+        .{ .name = "Temporal PlainDate toString", .body = "s = TPD.toString();", .enabled = engine_options.enable_temporal },
+        .{ .name = "Temporal PlainTime toString", .body = "s = TPT.toString();", .enabled = engine_options.enable_temporal },
+        .{ .name = "Temporal PlainDateTime toString", .body = "s = TPDT.toString();", .enabled = engine_options.enable_temporal },
+        .{ .name = "Temporal Instant toString", .body = "s = TI.toString();", .enabled = engine_options.enable_temporal },
+        .{ .name = "Temporal Duration toString", .body = "s = TDUR.toString();", .enabled = engine_options.enable_temporal },
+        .{ .name = "Temporal ZonedDateTime toString", .body = "s = TZDT.toString();", .enabled = engine_options.enable_temporal },
+        .{ .name = "Temporal PlainYearMonth toString", .body = "s = TYM.toString();", .enabled = engine_options.enable_temporal },
+        .{ .name = "Intl NumberFormat format", .body = "s = INF.format(i + 0.5);", .enabled = engine_options.enable_intl },
+        .{ .name = "Intl RelativeTimeFormat format", .body = "s = IRTF.format(-1, 'day');", .enabled = engine_options.enable_intl },
+        .{ .name = "Intl ListFormat format", .body = "s = ILF.format(['a', 'b', 'c']);", .enabled = engine_options.enable_intl },
+        .{ .name = "Intl DurationFormat format", .body = "s = IDF.format({ hours: 1, minutes: 2 });", .enabled = engine_options.enable_intl },
+        .{ .name = "latin1 toUpperCase", .body = "s = L1.toUpperCase();" },
+        .{ .name = "latin1 replace", .body = "s = L1.replace('\\u00e9', 'e');" },
+        .{ .name = "latin1 match", .body = "s = L1.match(/\\u00e9/)[0];" },
+        .{ .name = "latin1 padStart (ASCII)", .body = "s = L1.padStart(410, ' ');" },
+        .{ .name = "latin1 padStart (non-ASCII)", .body = "s = L1.padStart(410, '中');" },
+        .{ .name = "latin1 normalize", .body = "s = L1.normalize('NFC');" },
+        .{ .name = "latin1 split", .body = "s = L1.split('a')[0];" },
+        .{ .name = "latin1 localeCompare", .body = "s = L1.localeCompare(L1) === 0 ? 'eq' : 'ne';" },
     };
     for (ops) |op| {
+        if (!op.enabled) continue;
         const ctx = try Context.createWith(allocator, .{
             .enable_gc = true,
             .enable_jit = false,
             .heap_limit_bytes = 64 * 1024 * 1024,
         });
         defer ctx.destroy();
+        const temporal_setup: []const u8 = if (engine_options.enable_temporal)
+            \\var TPD = new Temporal.PlainDate(2025, 5, 10);
+            \\var TPT = new Temporal.PlainTime(12, 34, 56, 789);
+            \\var TPDT = new Temporal.PlainDateTime(2025, 5, 10, 12, 34, 56);
+            \\var TI = Temporal.Instant.fromEpochMilliseconds(1700000000000);
+            \\var TDUR = Temporal.Duration.from({ years: 1, months: 2, days: 3, hours: 4 });
+            \\var TZDT = Temporal.ZonedDateTime.from("2025-05-10T12:34:56+00:00[UTC]");
+            \\var TYM = new Temporal.PlainYearMonth(2025, 5);
+        else
+            "";
+        const intl_setup: []const u8 = if (engine_options.enable_intl)
+            \\var INF = new Intl.NumberFormat("en-US");
+            \\var IRTF = new Intl.RelativeTimeFormat("en");
+            \\var ILF = new Intl.ListFormat("en");
+            \\var IDF = new Intl.DurationFormat("en");
+        else
+            "";
         const source = try std.fmt.allocPrint(allocator,
             \\var A = "x".repeat(400), B = "y".repeat(330), AB = A + B, U = " é中😀".repeat(90) + " ", next = 0, s;
+            \\var L1 = "\u00e9".repeat(400);
             \\var ARR = ["a", "bb", "ccc", "dddd", 5, 6.5];
+            \\var REPL_FN = function() {{ return "Q"; }};
+            \\var TA = new Int32Array([1, 2, 3, 4, 5, 6]);
+            \\var URL_OBJ = new URL("https://example.com/a/b?c=1&d=2#h");
+            \\var USP = new URLSearchParams("a=1&b=2&c=hello+world&d=4");
+            \\var B64 = btoa(A);
+            \\{s}
+            \\{s}
             \\function round(start, count) {{ var i = 0; for (i = start; i < start + count; ++i) {{ {s} }} return typeof s; }}
             \\function frame() {{ var r = round(next, 100); next += 100; s = undefined; return r; }}
             \\frame.bind(null);
-        , .{op.body});
+        , .{ temporal_setup, intl_setup, op.body });
         defer allocator.free(source);
         const frame = try ctx.evaluateProtected(source);
         defer std.debug.assert(ctx.unprotectValue(frame));
