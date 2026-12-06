@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const engine_options = @import("engine_options");
 const ast = @import("ast.zig");
 const lex = @import("lexer.zig");
 const value = @import("value.zig");
@@ -15563,6 +15564,10 @@ pub const Interpreter = struct {
         // (locales, options).format(this), with the method's required/defaults.
         if (eq(name, "toLocaleString") or eq(name, "toLocaleDateString") or eq(name, "toLocaleTimeString")) {
             if (std.math.isNan(t)) return Value.str("Invalid Date");
+            if (!engine_options.enable_intl) {
+                const fallback_method = if (eq(name, "toLocaleDateString")) "toDateString" else if (eq(name, "toLocaleTimeString")) "toTimeString" else "toISOString";
+                return try self.dateMethod(o, fallback_method, &.{});
+            }
             const required: DtfRequired = if (eq(name, "toLocaleDateString")) .date else if (eq(name, "toLocaleTimeString")) .time else .any;
             const defaults: DtfDefaults = if (eq(name, "toLocaleDateString")) .date else if (eq(name, "toLocaleTimeString")) .time else .all;
             const locs = try rootedLocaleList(self, if (args.len > 0) args[0] else Value.undef());
@@ -21611,6 +21616,9 @@ pub const Interpreter = struct {
         // Number.prototype.toLocaleString(locales, options) ===
         // new Intl.NumberFormat(locales, options).format(this).
         if (eq(name, "toLocaleString")) {
+            if (!engine_options.enable_intl) {
+                return try Value.strAlloc(self.arena, try value.numberToString(self.arena, n));
+            }
             const locs = try rootedLocaleList(self, if (args.len > 0) args[0] else Value.undef());
             defer self.restoreTempRoots(locs.root);
             const loc = localeListFirstOr(locs.object(), "en");
@@ -22544,6 +22552,13 @@ pub const Interpreter = struct {
         }
         if (eq(name, "localeCompare")) {
             const other = try self.toStringWtf8(arg0(args));
+            if (!engine_options.enable_intl) {
+                return Value.num(switch (std.mem.order(u8, s, other)) {
+                    .lt => -1,
+                    .eq => 0,
+                    .gt => 1,
+                });
+            }
             const opts = try collatorOptionsFrom(self, if (args.len > 1) args[1] else Value.undef(), if (args.len > 2) args[2] else Value.undef());
             return Value.num(try collatorCompareStrings(self, s, other, opts));
         }
@@ -26878,6 +26893,7 @@ fn bigIntFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!V
 }
 
 fn bigIntToLocaleStringFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+    if (!engine_options.enable_intl) return bigIntToStringFn(ctx, this, &.{});
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const big = if (this.isObject() and this.asObj().is_bigint) this.asObj() else if (this.isObject() and this.asObj().boxedPrimitive() != null and this.asObj().boxedPrimitive().?.isObject() and this.asObj().boxedPrimitive().?.asObj().is_bigint) this.asObj().boxedPrimitive().?.asObj() else return self.throwError("TypeError", "'this' value must be a BigInt or BigIntObject");
     const locs = try rootedLocaleList(self, if (args.len > 0) args[0] else Value.undef());
@@ -40532,7 +40548,9 @@ pub fn installGlobalsInner(env: *Environment, root_shape: *Shape, parent_symbol:
 
     // The WebAssembly JS API (issue #141, part 1): the WebAssembly namespace,
     // its CompileError/LinkError/RuntimeError constructors, and Module.
-    try wasm_api.installWebAssembly(env, root_shape);
+    if (engine_options.enable_wasm) {
+        try wasm_api.installWebAssembly(env, root_shape);
+    }
     try env.captureRealmIntrinsics();
 }
 
@@ -42370,8 +42388,12 @@ fn installTypedArrays(env: *Environment, rs: *Shape) EvalError!void {
     try installBlob(env, rs, object_proto);
     try installReadableStream(env, rs, object_proto);
     try installFetchTypes(env, rs, object_proto);
-    try installTemporal(env, rs, object_proto);
-    try installIntl(env, rs, object_proto);
+    if (engine_options.enable_temporal) {
+        try installTemporal(env, rs, object_proto);
+    }
+    if (engine_options.enable_intl) {
+        try installIntl(env, rs, object_proto);
+    }
     // ShadowRealm: a child realm with `evaluate` (and a minimal `importValue`).
     {
         const proto = try gc_mod.allocObj(a);
@@ -51580,10 +51602,18 @@ fn installTextEncoder(env: *Environment, rs: *Shape, object_proto: *value.Object
 /// Map an encoding label (trimmed, case-insensitive) to its canonical name, or
 /// null for an unsupported/unknown label (→ RangeError).
 fn textDecoderEncoding(label: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, label, " \t\n\r\x0c");
+    if (!engine_options.enable_legacy_encodings) {
+        if (std.ascii.eqlIgnoreCase(trimmed, "utf-8") or std.ascii.eqlIgnoreCase(trimmed, "utf8") or std.ascii.eqlIgnoreCase(trimmed, "unicode-1-1-utf-8")) return "utf-8";
+        if (std.ascii.eqlIgnoreCase(trimmed, "utf-16") or std.ascii.eqlIgnoreCase(trimmed, "utf-16le")) return "utf-16le";
+        if (std.ascii.eqlIgnoreCase(trimmed, "utf-16be")) return "utf-16be";
+        if (std.ascii.eqlIgnoreCase(trimmed, "windows-1252") or std.ascii.eqlIgnoreCase(trimmed, "iso-8859-1") or std.ascii.eqlIgnoreCase(trimmed, "latin1") or std.ascii.eqlIgnoreCase(trimmed, "ascii") or std.ascii.eqlIgnoreCase(trimmed, "us-ascii")) return "windows-1252";
+        return null;
+    }
     // The full WHATWG label→name map (utf-8/utf-16le/utf-16be + all single-byte
     // encodings). Multi-byte (big5/gbk/gb18030/shift_jis/euc-*) is not yet
     // supported, so their labels are absent → RangeError.
-    return enc_data.labelToName(std.mem.trim(u8, label, " \t\n\r\x0c"));
+    return enc_data.labelToName(trimmed);
 }
 
 /// The bytes a BufferSource (ArrayBuffer/SharedArrayBuffer/TypedArray/DataView)
@@ -51698,12 +51728,13 @@ fn textDecoderDecodeFn(ctx: *anyopaque, this: Value, args: []const Value) value.
         // node/V8 decodes windows-1252 (and its iso-8859-1/latin1/ascii aliases)
         // as latin1 — a raw byte→code-point map, not the WHATWG index.
         for (bytes) |b| try tdEmit(self, &out, b);
-    } else if (enc_mb.isMultibyte(enc)) {
+    } else if (engine_options.enable_legacy_encodings and enc_mb.isMultibyte(enc)) {
         enc_mb.decode(self.arena, &out, enc, bytes, fatal) catch |e| switch (e) {
             error.DecodeInvalid => return self.throwError("TypeError", "The encoded data was not valid."),
             error.OutOfMemory => return error.OutOfMemory,
         };
-    } else if (enc_data.singleByteTable(enc)) |tbl| {
+    } else if (engine_options.enable_legacy_encodings and enc_data.singleByteTable(enc) != null) {
+        const tbl = enc_data.singleByteTable(enc).?;
         // WHATWG single-byte decoder: 0x00–0x7F is ASCII; a high byte indexes the
         // table, and a 0xFFFD entry is an unmapped byte (error / U+FFFD).
         for (bytes) |b| {

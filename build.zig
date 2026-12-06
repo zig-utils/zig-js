@@ -5,6 +5,20 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const tsan = b.option(bool, "tsan", "Build tests with ThreadSanitizer") orelse false;
     const owned_objc = b.option(bool, "owned-objc", "Use ZigJS Objective-C names for native embedders") orelse false;
+    // Comptime size profile for embedded app runtimes (Craft, Stacks desktop/CLI).
+    // Default keeps full test262/WASM/Intl conformance; `-Dslim=true` strips
+    // ~8.6 MB of CLDR/DisplayNames/IANA tzdata, WebAssembly, and legacy CJK
+    // TextDecoder tables while keeping full ES2025 core + UTF-8/16 + Fetch/URL/crypto.
+    const slim = b.option(bool, "slim", "Disable heavy Intl/CLDR, Temporal/tzdata, WebAssembly, and legacy TextDecoder tables for compact app binaries") orelse false;
+    const enable_intl = b.option(bool, "intl", "Include full Intl/CLDR locale and formatting tables") orelse !slim;
+    const enable_wasm = b.option(bool, "wasm", "Include the WebAssembly engine and JS API") orelse !slim;
+    const enable_temporal = b.option(bool, "temporal", "Include Temporal and IANA timezone transition tables") orelse !slim;
+    const enable_legacy_encodings = b.option(bool, "legacy-encodings", "Include WHATWG legacy single-byte and CJK TextDecoder tables") orelse !slim;
+    const engine_options = b.addOptions();
+    engine_options.addOption(bool, "enable_intl", enable_intl);
+    engine_options.addOption(bool, "enable_wasm", enable_wasm);
+    engine_options.addOption(bool, "enable_temporal", enable_temporal);
+    engine_options.addOption(bool, "enable_legacy_encodings", enable_legacy_encodings);
     const home_tool = b.option([]const u8, "home-tool", "Path to Home's native JS/TS repository-tool runner") orelse
         b.graph.environ_map.get("HOME_TOOL") orelse blk: {
         const home_dir = b.graph.environ_map.get("HOME") orelse break :blk "home-tool";
@@ -358,7 +372,9 @@ pub fn build(b: *std.Build) void {
     const private_abi_options = b.addOptions();
     private_abi_options.addOption(bool, "is_bun", private_abi_is_bun);
     mod.addOptions("private_abi_options", private_abi_options);
+    mod.addOptions("engine_options", engine_options);
     lib.root_module.addOptions("private_abi_options", private_abi_options);
+    lib.root_module.addOptions("engine_options", engine_options);
 
     // Focused Home and Bun fixtures may run together. Compile the opposite
     // private-tag profile once so neither fixture inherits the command-line
@@ -380,6 +396,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     fixture_private_lib.root_module.addOptions("private_abi_options", fixture_private_abi_options);
+    fixture_private_lib.root_module.addOptions("engine_options", engine_options);
     const home_private_lib = if (private_abi_is_bun) fixture_private_lib else lib;
     const bun_private_lib = if (private_abi_is_bun) lib else fixture_private_lib;
 
@@ -1675,6 +1692,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     tests.root_module.addOptions("private_abi_options", private_abi_options);
+    tests.root_module.addOptions("engine_options", engine_options);
     const wasm_test_options = b.addOptions();
     wasm_test_options.addOption([]const u8, "threads_benchmark_source", @embedFile("bench/wasm_threads_comparison.js"));
     tests.root_module.addOptions("wasm_test_options", wasm_test_options);
@@ -1984,16 +2002,21 @@ pub fn build(b: *std.Build) void {
     // ThreadSanitizer — the issue #1 "whole-corpus TSan run" gate. It uses a
     // dedicated TSan-instrumented copy of the `js` module so the other
     // consumers of the shared `mod` are unaffected; off by default it is `mod`.
-    const threads_js_mod = if (tsan) b.createModule(.{
-        .root_source_file = b.path("src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .sanitize_thread = true,
-        .imports = &.{
-            .{ .name = "regex", .module = regex_mod },
-            .{ .name = "gc", .module = gc_mod },
-        },
-    }) else mod;
+    const threads_js_mod = if (tsan) blk_threads: {
+        const tm = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .sanitize_thread = true,
+            .imports = &.{
+                .{ .name = "regex", .module = regex_mod },
+                .{ .name = "gc", .module = gc_mod },
+            },
+        });
+        tm.addOptions("private_abi_options", private_abi_options);
+        tm.addOptions("engine_options", engine_options);
+        break :blk_threads tm;
+    } else mod;
 
     // Frontend/VM/concurrency semantic gates use an executable so importing the
     // production interpreter does not recursively link every inline unit test.
@@ -2272,6 +2295,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "gc", .module = gc_mod },
         },
     });
+    bench_js_mod.addOptions("private_abi_options", private_abi_options);
+    bench_js_mod.addOptions("engine_options", engine_options);
     const bench = b.addExecutable(.{
         .name = "bench",
         .root_module = b.createModule(.{
@@ -2848,4 +2873,22 @@ pub fn build(b: *std.Build) void {
         run_gc_generation.addArgs(&.{ "--readme", "README.md" });
     const gc_generation_step = b.step("gc-generation-benchmark", "Benchmark nursery ages, triggers, pauses, and no-GIL rendezvous");
     gc_generation_step.dependOn(&run_gc_generation.step);
+
+    // Compact standalone JavaScript app runtime & single-file compiler for
+    // Stacks desktop/CLI apps (`zig build runtime -Doptimize=ReleaseSmall -Dslim=true`).
+    const app_runtime = b.addExecutable(.{
+        .name = "zig-js-runtime",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/app_runtime/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .strip = if (optimize != .debug) true else null,
+            .imports = &.{.{ .name = "js", .module = mod }},
+        }),
+    });
+    app_runtime.root_module.linkSystemLibrary("sqlite3", .{});
+    const install_app_runtime = b.addInstallArtifact(app_runtime, .{});
+    const runtime_step = b.step("runtime", "Build standalone zig-js-runtime executable (use -Doptimize=ReleaseSmall -Dslim=true for ~4.5 MB binary)");
+    runtime_step.dependOn(&install_app_runtime.step);
 }

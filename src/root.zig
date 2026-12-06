@@ -42,6 +42,7 @@ pub const Lexer = @import("lexer.zig").Lexer;
 pub const Parser = @import("parser.zig").Parser;
 pub const JsString = @import("jsstring.zig").JsString;
 pub const installGlobals = @import("interpreter.zig").installGlobals;
+pub const setNative = @import("interpreter.zig").setNative;
 pub const shape = @import("shape.zig");
 pub const promise_profile = @import("promise_profile.zig");
 pub const RuntimeThreadResourceKind = @import("runtime_threads.zig").Kind;

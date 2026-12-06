@@ -1,4 +1,5 @@
 const std = @import("std");
+const engine_options = @import("engine_options");
 const ContextArena = @import("context_arena.zig").ContextArena;
 const runtime_threads = @import("runtime_threads.zig");
 const io_compat = @import("io_compat.zig");
@@ -5898,7 +5899,7 @@ pub const Context = struct {
 
         try interp.installGlobals(&self.env, self.root_shape);
         if (shared_owner) |owner| try self.shareSymbolRegistry(owner);
-        if (options.wasm_spec_bit_exact)
+        if (engine_options.enable_wasm and options.wasm_spec_bit_exact)
             try wasm_api.installSpecHarness(&self.env, self.root_shape);
         inline for (.{ "Date", "Error", "RegExp", "Function" }, 0..) |name, index| {
             self.c_api_builtin_constructors[index] = self.env.get(name) orelse Value.undef();
@@ -6875,7 +6876,7 @@ pub const Context = struct {
         // Free every WebAssembly native allocation while the arena (which may
         // still hold JS wrappers pointing at them) is alive; idempotent, and
         // the registry list itself is gpa-owned (issue #141).
-        wasm_api.teardownWasmStore(self);
+        if (engine_options.enable_wasm) wasm_api.teardownWasmStore(self);
         self.wasm_registry.deinit(self.gpa);
         self.sab_retains.deinit();
         self.jit_owner.deinit();
@@ -6939,7 +6940,7 @@ pub const Context = struct {
         self.external_string_owners.deinit(self.gpa);
         self.module_registry.deinit(self.arena());
         self.module_loader_sources.deinit(self.arena());
-        wasm_api.teardownWasmStore(self);
+        if (engine_options.enable_wasm) wasm_api.teardownWasmStore(self);
         self.wasm_registry.deinit(self.gpa);
         self.sab_retains.deinit();
         self.jit_owner.deinit();
@@ -8819,7 +8820,7 @@ pub const Context = struct {
         h.collect();
         if (self.markWorkCollectionAborted(h)) return;
         self.noteQuiescentFullCollection(h);
-        wasm_api.collectWasmGarbage(self);
+        if (engine_options.enable_wasm) wasm_api.collectWasmGarbage(self);
         self.trimCollectedCellBacking(.ordinary_collection);
         self.gc_requested.store(false, .monotonic);
     }
@@ -8932,7 +8933,7 @@ pub const Context = struct {
         if (self.markWorkCollectionAborted(h)) return result;
         if (!moving_safepoint and result.status != .unsupported)
             self.noteQuiescentFullCollection(h);
-        wasm_api.collectWasmGarbage(self);
+        if (engine_options.enable_wasm) wasm_api.collectWasmGarbage(self);
         if (result.status == .compacted or result.status == .no_candidates)
             _ = backing.trimCompactedTailChunks();
         self.gc_requested.store(false, .monotonic);
@@ -9100,7 +9101,7 @@ pub const Context = struct {
         } else {
             return;
         }
-        wasm_api.collectWasmGarbage(self);
+        if (engine_options.enable_wasm) wasm_api.collectWasmGarbage(self);
         self.trimCollectedCellBacking(.ordinary_collection);
         const scheduled_auto_compaction =
             full_collection and self.scheduleAutomaticCompactionIfNeeded();
@@ -9314,7 +9315,7 @@ pub const Context = struct {
         self.gc_concurrent_post_sweep_pending = false;
         const h = self.gc orelse return false;
         self.noteQuiescentFullCollection(h);
-        wasm_api.collectWasmGarbage(self);
+        if (engine_options.enable_wasm) wasm_api.collectWasmGarbage(self);
         self.trimCollectedCellBacking(trim_cause);
         if (schedule_compaction) _ = self.scheduleAutomaticCompactionIfNeeded();
         return true;
