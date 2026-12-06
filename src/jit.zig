@@ -1054,18 +1054,26 @@ const NativeCodeMetadata = struct {
         var source_line = self.source_line;
         var source_column = self.source_column;
         const native_offset = pc - self.pc_start;
-        for (self.pc_locations) |location| {
-            if (location.native_offset > native_offset) break;
+        // `pc_locations` is sorted by ascending `native_offset`; binary search
+        // for the last entry with `location.native_offset <= native_offset`.
+        var lo: usize = 0;
+        var hi: usize = self.pc_locations.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.pc_locations[mid].native_offset <= native_offset) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo > 0) {
+            const location = self.pc_locations[lo - 1];
             bytecode_offset = location.bytecode_offset;
             source_is_exact = location.source != null;
             if (location.source) |source| {
                 source_byte_offset = source.byte_offset;
                 source_line = source.line;
                 source_column = source.column;
-            } else {
-                source_byte_offset = self.source_byte_offset;
-                source_line = self.source_line;
-                source_column = self.source_column;
             }
         }
         return .{
@@ -1307,6 +1315,8 @@ pub const StackMapMetadata = struct {
     }
 
     pub fn forDeopt(self: *const StackMapMetadata, deopt_index: usize) ?StackMap {
+        if (deopt_index < self.maps.len and self.maps[deopt_index].deopt_index == deopt_index)
+            return self.maps[deopt_index];
         for (self.maps) |map| if (map.deopt_index == deopt_index) return map;
         return null;
     }

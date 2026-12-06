@@ -4196,20 +4196,21 @@ fn compileAarch64WithAllocator(
     try assembler.popPair(29, 30);
     try assembler.ret();
     try memory.publish(assembler.bytes().len);
-    const native_pc_map = try pc_map.finishWithAllocator(std.heap.page_allocator);
+    const metadata_alloc = std.heap.smp_allocator;
+    const native_pc_map = try pc_map.finishWithAllocator(metadata_alloc);
     errdefer if (native_pc_map) |metadata| metadata.destroy();
     const deopt = try jit.DeoptMetadata.create(
-        std.heap.page_allocator,
+        metadata_alloc,
         program.deopt_points,
         program.deopt_values,
         program.deopt_handlers,
     );
     errdefer deopt.destroy();
-    const stack_maps = try jit.StackMapMetadata.create(std.heap.page_allocator, program.stack_maps);
+    const stack_maps = try jit.StackMapMetadata.create(metadata_alloc, program.stack_maps);
     errdefer stack_maps.destroy();
     const native_operations = if (program.native_operations.len != 0)
         try jit.NativeOperationMetadata.createWithSideTables(
-            std.heap.page_allocator,
+            metadata_alloc,
             program.native_operations,
             program.native_exceptional_targets,
             program.native_operation_names,
@@ -4221,7 +4222,7 @@ fn compileAarch64WithAllocator(
         null;
     errdefer if (native_operations) |metadata| metadata.destroy();
     const osr = if (program.osr) |metadata|
-        try jit.OsrMetadata.create(std.heap.page_allocator, metadata.entries, metadata.imports)
+        try jit.OsrMetadata.create(metadata_alloc, metadata.entries, metadata.imports)
     else
         null;
     errdefer if (osr) |metadata| metadata.destroy();

@@ -1822,17 +1822,19 @@ pub const GcCellBacking = struct {
     /// `parallel` remains false so that bootstrap does not pay lock overhead.
     expanded_chunks: bool = false,
     bulk_teardown: bool = false,
-    /// Fast-path cell allocation is independent by size class. Chunk growth and
+    /// Fast-path cell allocation is independent by size class. Each size-class
+    /// lock occupies its own cache line so concurrent allocations in distinct
+    /// buckets do not false-share a single 64-byte line. Chunk growth and
     /// delegated side-storage operations still serialize through `inner_lock`
     /// because the embedder allocator is not required to be thread-safe.
-    bucket_locks: [bucket_count]std.atomic.Value(u32) = .{
-        .init(0), .init(0), .init(0), .init(0), .init(0), .init(0),
-    },
+    bucket_locks: [bucket_count]struct {
+        state: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+    } = .{ .{}, .{}, .{}, .{}, .{}, .{} },
     /// Test-only telemetry proving that a same-size allocation batch takes its
     /// size-class lock once. Kept unconditional so the backing type is stable
     /// across test and release builds.
     bucket_lock_acquisitions_for_testing: [bucket_count]usize = .{ 0, 0, 0, 0, 0, 0 },
-    inner_lock: std.atomic.Value(u32) = .init(0),
+    inner_lock: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
     bucket_chunks: [bucket_count]std.ArrayListUnmanaged([]align(16) u8) = .{ .empty, .empty, .empty, .empty, .empty, .empty },
     bucket_next_offsets: [bucket_count]std.ArrayListUnmanaged(usize) = .{ .empty, .empty, .empty, .empty, .empty, .empty },
     bucket_live_counts: [bucket_count]std.ArrayListUnmanaged(usize) = .{ .empty, .empty, .empty, .empty, .empty, .empty },
@@ -1937,10 +1939,10 @@ pub const GcCellBacking = struct {
     inline fn acquireBucket(self: *GcCellBacking, idx: usize, purpose: CellSlabLockPurpose) void {
         if (self.runtime_attribution_profiler) |profile| {
             profile.recordCellSlabLockAttempt(idx, purpose);
-            const result = self.acquireLockProfiled(&self.bucket_locks[idx]);
+            const result = self.acquireLockProfiled(&self.bucket_locks[idx].state);
             if (result.contended) profile.recordCellSlabLockContention(idx, result.spins);
         } else {
-            self.acquireLock(&self.bucket_locks[idx]);
+            self.acquireLock(&self.bucket_locks[idx].state);
         }
         if (builtin.is_test) self.bucket_lock_acquisitions_for_testing[idx] += 1;
     }
@@ -1949,11 +1951,11 @@ pub const GcCellBacking = struct {
         self.acquireBucket(idx, .ownership);
     }
     inline fn unlockBucket(self: *GcCellBacking, idx: usize) void {
-        self.unlockLock(&self.bucket_locks[idx]);
+        self.unlockLock(&self.bucket_locks[idx].state);
     }
     inline fn tryAcquireBucket(self: *GcCellBacking, idx: usize) bool {
         if (!self.parallel) return true;
-        return self.bucket_locks[idx].cmpxchgStrong(0, 1, .acquire, .monotonic) == null;
+        return self.bucket_locks[idx].state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null;
     }
     inline fn acquireInner(self: *GcCellBacking) void {
         self.acquireLock(&self.inner_lock);
@@ -4182,7 +4184,7 @@ test "GC cell backing bulk teardown leaves parallel mode for single-owner destro
     try std.testing.expect(backing.parallel);
     try std.testing.expectEqual(@as(u32, 0), backing.inner_lock.load(.monotonic));
     for (&backing.bucket_locks) |*lock| {
-        try std.testing.expectEqual(@as(u32, 0), lock.load(.monotonic));
+        try std.testing.expectEqual(@as(u32, 0), lock.state.load(.monotonic));
     }
 
     backing.beginBulkTeardown();
@@ -4190,7 +4192,7 @@ test "GC cell backing bulk teardown leaves parallel mode for single-owner destro
     try std.testing.expect(!backing.parallel);
     try std.testing.expectEqual(@as(u32, 0), backing.inner_lock.load(.monotonic));
     for (&backing.bucket_locks) |*lock| {
-        try std.testing.expectEqual(@as(u32, 0), lock.load(.monotonic));
+        try std.testing.expectEqual(@as(u32, 0), lock.state.load(.monotonic));
     }
 
     a.free(cell);

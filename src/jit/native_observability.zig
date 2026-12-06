@@ -193,18 +193,24 @@ pub const SignalSafeRegistry = struct {
                 var source_byte_offset = artifact.source_byte_offset;
                 var source_line = artifact.source_line;
                 var source_column = artifact.source_column;
-                for (artifact.pc_locations) |location| {
-                    if (location.native_offset > native_offset) break;
+                var lo: usize = 0;
+                var hi: usize = artifact.pc_locations.len;
+                while (lo < hi) {
+                    const mid = lo + (hi - lo) / 2;
+                    if (artifact.pc_locations[mid].native_offset <= native_offset) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if (lo > 0) {
+                    const location = artifact.pc_locations[lo - 1];
                     bytecode_offset = location.bytecode_offset;
                     source_is_exact = location.source != null;
                     if (location.source) |source| {
                         source_byte_offset = source.byte_offset;
                         source_line = source.line;
                         source_column = source.column;
-                    } else {
-                        source_byte_offset = artifact.source_byte_offset;
-                        source_line = artifact.source_line;
-                        source_column = artifact.source_column;
                     }
                 }
                 return .{

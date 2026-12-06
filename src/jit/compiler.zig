@@ -1680,7 +1680,7 @@ fn compileNumeric(
     const frame_epilogue_offset = try emitRestoreAndReturn(&assembler, selection.locals);
 
     try memory.publish(assembler.bytes().len);
-    const native_pc_map = try pc_map.finishWithAllocator(std.heap.page_allocator);
+    const native_pc_map = try pc_map.finishWithAllocator(std.heap.smp_allocator);
     errdefer if (native_pc_map) |metadata| metadata.destroy();
     const entry: jit.NativeEntry = @ptrCast(@alignCast(memory.executableBytes().ptr));
     const required_numeric_slots: u64 = if (chunk.param_count == 64)
