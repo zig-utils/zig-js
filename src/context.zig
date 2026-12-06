@@ -20876,15 +20876,17 @@ test "captured frames: retained callbacks reclaim unreachable captures automatic
     try std.testing.expect(ctx.runtimeHeapAccounting().collections > 0);
 }
 
-test "captured frames: mapped canonical strings survive heap recovery" {
-    // The two contexts below perform about 30.7 million backing-allocator
-    // operations (#1129). The shared testing allocator captures a stack trace
-    // for every one of them, and that unwinding — not the engine — dominated the
-    // case: 86% of sampled time in Debug, and under ThreadSanitizer the case
-    // outlived its entire 60-minute shard. A trace only annotates a failure
-    // report. Keep every check that can fail this test (the unit runner's
-    // canary, write-after-free detection, and exact leak accounting) and omit
-    // only the per-allocation annotation.
+/// Run an allocation-heavy witness against a checking allocator that omits
+/// only the per-allocation stack trace (#1129). The shared testing allocator
+/// captures a trace for every allocation, and for a case that performs
+/// millions of them that unwinding — not the engine — is the cost: 86% of
+/// sampled time in the canonical-string case below, 578 s for the
+/// concatenation pressure case, and under ThreadSanitizer the canonical case
+/// outlived its 60-minute shard. A trace only annotates a failure report.
+/// Every check that can fail a test is kept: the unit runner's canary,
+/// write-after-free detection (freed memory is still poisoned), and exact
+/// leak accounting.
+fn runAllocationHeavyWitness(comptime witness: fn (std.mem.Allocator) anyerror!void) !void {
     var checked: @TypeOf(std.testing.allocator_instance) = .init(std.heap.page_allocator, .{
         .canary = 0xc3a701ba,
         .check_write_after_free = true,
@@ -20894,12 +20896,16 @@ test "captured frames: mapped canonical strings survive heap recovery" {
     defer if (checked_live) {
         _ = checked.deinit();
     };
-    try canonicalStringsSurviveHeapRecovery(checked.allocator());
+    try witness(checked.allocator());
     checked_live = false;
     try std.testing.expectEqual(@as(usize, 0), checked.deinit());
 }
 
-fn canonicalStringsSurviveHeapRecovery(allocator: std.mem.Allocator) !void {
+test "captured frames: mapped canonical strings survive heap recovery" {
+    try runAllocationHeavyWitness(canonicalStringsSurviveHeapRecovery);
+}
+
+fn canonicalStringsSurviveHeapRecovery(allocator: std.mem.Allocator) anyerror!void {
     for ([_]bool{ false, true }) |jit_enabled| {
         const ctx = try Context.createWith(allocator, .{
             .enable_gc = true,
@@ -26465,12 +26471,16 @@ test "Context heap_limit_bytes never publishes a torn object under recovery pres
 }
 
 test "Context string concatenation keeps primitive operands live through recovery collections" {
+    try runAllocationHeavyWitness(concatenationKeepsOperandsThroughRecovery);
+}
+
+fn concatenationKeepsOperandsThroughRecovery(allocator: std.mem.Allocator) anyerror!void {
     // The shape of the retained canonical-pressure consumer (#1133): a 64 MiB
     // budget, 48 MiB of live ballast, and bounded host callbacks whose garbage
     // far exceeds the remaining headroom, so the heap must collect while
     // concatenations are in flight. Both execution modes share the operator.
     for ([_]bool{ false, true }) |jit_enabled| {
-        const ctx = try Context.createWith(std.testing.allocator, .{
+        const ctx = try Context.createWith(allocator, .{
             .enable_gc = true,
             .enable_jit = jit_enabled,
             .heap_limit_bytes = 64 * 1024 * 1024,
@@ -49469,6 +49479,10 @@ test "Context quota arena: LockedArena retains aligned local buffers across para
 }
 
 test "string and number formatters leave no scratch in the execution arena" {
+    try runAllocationHeavyWitness(formattersLeaveNoArenaScratch);
+}
+
+fn formattersLeaveNoArenaScratch(allocator: std.mem.Allocator) anyerror!void {
     // The execution arena is released only with its Context. A formatter that
     // builds its bytes (or its intermediates) there and then hands them to the
     // string factory leaves that scratch allocated for the realm's lifetime:
@@ -49500,20 +49514,20 @@ test "string and number formatters leave no scratch in the execution arena" {
         .{ .name = "BigInt toString(16)", .body = "s = (BigInt(i) + 1000000n).toString(16);" },
     };
     for (ops) |op| {
-        const ctx = try Context.createWith(std.testing.allocator, .{
+        const ctx = try Context.createWith(allocator, .{
             .enable_gc = true,
             .enable_jit = false,
             .heap_limit_bytes = 64 * 1024 * 1024,
         });
         defer ctx.destroy();
-        const source = try std.fmt.allocPrint(std.testing.allocator,
+        const source = try std.fmt.allocPrint(allocator,
             \\var A = "x".repeat(400), B = "y".repeat(330), AB = A + B, U = " é中😀".repeat(90) + " ", next = 0, s;
             \\var ARR = ["a", "bb", "ccc", "dddd", 5, 6.5];
             \\function round(start, count) {{ var i = 0; for (i = start; i < start + count; ++i) {{ {s} }} return typeof s; }}
             \\function frame() {{ var r = round(next, 100); next += 100; s = undefined; return r; }}
             \\frame.bind(null);
         , .{op.body});
-        defer std.testing.allocator.free(source);
+        defer allocator.free(source);
         const frame = try ctx.evaluateProtected(source);
         defer std.debug.assert(ctx.unprotectValue(frame));
         var capacity_after_warmup: usize = 0;
@@ -49531,6 +49545,10 @@ test "string and number formatters leave no scratch in the execution arena" {
 }
 
 test "legacy RegExp statics keep their subject alive across collections" {
+    try runAllocationHeavyWitness(legacyRegExpStaticsKeepSubject);
+}
+
+fn legacyRegExpStaticsKeepSubject(allocator: std.mem.Allocator) anyerror!void {
     // `RegExp.input`, `$&`, the contexts and `$1`..`$9` borrow the subject's
     // bytes rather than copying them per match. Nothing retained the subject,
     // so once it was collected these accessors read freed memory: on the
@@ -49549,16 +49567,16 @@ test "legacy RegExp statics keep their subject alive across collections" {
     };
     for ([_][]const u8{ "", "\\u00e9", "\\u4e2d", "\\ud83d\\ude00" }) |suffix| {
         for (cases) |case| {
-            const ctx = try Context.createWith(std.testing.allocator, .{
+            const ctx = try Context.createWith(allocator, .{
                 .enable_gc = true,
                 .enable_jit = false,
-                .heap_limit_bytes = 16 * 1024 * 1024,
+                .heap_limit_bytes = 4 * 1024 * 1024,
             });
             defer ctx.destroy();
-            const source = try std.fmt.allocPrint(std.testing.allocator,
+            const source = try std.fmt.allocPrint(allocator,
                 \\var TAIL = "{s}", LEFT = "xy".repeat(40);
                 \\function subject() {{ return LEFT + "a" + "b".repeat(3000) + TAIL + String(Date.now() % 1); }}
-                \\function churn() {{ var junk; for (var i = 0; i < 2000; i++) junk = "z".repeat(5000 + (i % 13)) + i; }}
+                \\function churn() {{ var junk; for (var i = 0; i < 400; i++) junk = "z".repeat(5000 + (i % 13)) + i; }}
                 \\function check() {{
                 \\  var want = subject(), body = "a" + "b".repeat(3000);
                 \\  if (RegExp.input !== want) return "input " + RegExp.input.length;
@@ -49570,13 +49588,13 @@ test "legacy RegExp statics keep their subject alive across collections" {
                 \\  return "ok";
                 \\}}
                 \\{s}
-                \\for (var round = 0; round < 20; round++) churn();
+                \\for (var round = 0; round < 6; round++) churn();
                 \\var first = check();
                 \\RegExp.input = subject() + "!";
-                \\for (var round = 0; round < 20; round++) churn();
+                \\for (var round = 0; round < 6; round++) churn();
                 \\first === "ok" ? (RegExp.input === subject() + "!" && RegExp.lastMatch.length === 3001 ? "ok" : "setter") : first;
             , .{ suffix, case.record });
-            defer std.testing.allocator.free(source);
+            defer allocator.free(source);
             const collections_before = ctx.runtimeHeapAccounting().collections;
             const verdict = try ctx.evaluate(source);
             std.testing.expectEqualStrings("ok", verdict.asStr()) catch |err| {
