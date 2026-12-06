@@ -49623,6 +49623,7 @@ fn canonicalHostTimeZone(raw_in: []const u8, canonical_buffer: []u8) ?[]const u8
         raw = raw[marker + "/zoneinfo/".len ..];
     if (std.ascii.eqlIgnoreCase(raw, "UTC") or std.ascii.eqlIgnoreCase(raw, "Etc/UTC") or std.ascii.eqlIgnoreCase(raw, "GMT"))
         return "UTC";
+    if (comptime !(engine_options.enable_temporal or engine_options.enable_intl)) return null;
     const exact = canonicalTimeZoneName(raw);
     if (iana_zones.isCanonical(exact)) return exact;
     return validCanonicalTimeZoneName(raw, canonical_buffer);
@@ -49647,6 +49648,9 @@ test "Date host time zone discovery canonicalizes process inputs" {
 /// is unknown, malformed, or longer than `buf`. Offset-form zones are not
 /// named zones and are rejected here like the Intl named-zone path.
 pub fn validCanonicalTimeZoneName(name: []const u8, buf: []u8) ?[]const u8 {
+    if (comptime !(engine_options.enable_temporal or engine_options.enable_intl)) {
+        return if (std.ascii.eqlIgnoreCase(name, "UTC") or std.ascii.eqlIgnoreCase(name, "Etc/UTC") or std.ascii.eqlIgnoreCase(name, "GMT")) "UTC" else null;
+    }
     if (name.len == 0 or name.len > buf.len) return null;
     if (name[0] == '+' or name[0] == '-' or name[0] >= 0x80) return null;
     var word_start = true;
@@ -49834,8 +49838,10 @@ fn timeZoneTransitionEpoch(name: []const u8, epoch_ns: i128, next: bool) ?i128 {
         @intCast(@divFloor(epoch_ns, 1_000_000_000))
     else
         @intCast(@divFloor(epoch_ns - 1, 1_000_000_000) + 1);
-    if (iana_offsets.transitionAt(canonicalTimeZoneName(name), query_s, next)) |t_s|
-        return @as(i128, t_s) * 1_000_000_000;
+    if (comptime (engine_options.enable_temporal or engine_options.enable_intl)) {
+        if (iana_offsets.transitionAt(canonicalTimeZoneName(name), query_s, next)) |t_s|
+            return @as(i128, t_s) * 1_000_000_000;
+    }
     if (std.mem.eql(u8, name, "America/Los_Angeles")) {
         const transitions = [_]i128{
             (@as(i128, tDaysFromCivil(1999, 4, 4)) * nsPerUnit(.day)) + 10 * nsPerUnit(.hour),
@@ -50081,8 +50087,10 @@ fn timeZoneOffsetAtEpoch(name: []const u8, epoch_ns: i128, fallback: i64) i64 {
     // Authoritative: the generated tzdata transition table (DST-aware). Covers
     // the canonical IANA zones; the hardcoded fall-throughs below remain only
     // for anything not tabulated.
-    if (iana_offsets.offsetAt(name, @intCast(@divFloor(epoch_ns, 1_000_000_000)))) |off_s|
-        return @as(i64, off_s) * 1_000_000_000;
+    if (comptime (engine_options.enable_temporal or engine_options.enable_intl)) {
+        if (iana_offsets.offsetAt(name, @intCast(@divFloor(epoch_ns, 1_000_000_000)))) |off_s|
+            return @as(i64, off_s) * 1_000_000_000;
+    }
     if (std.mem.eql(u8, name, "Asia/Tokyo")) return 9 * 3_600_000_000_000;
     if (std.mem.eql(u8, name, "Europe/Moscow")) return 3 * 3_600_000_000_000;
     if (std.mem.eql(u8, name, "Europe/Berlin")) {
