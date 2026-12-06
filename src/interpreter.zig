@@ -15330,7 +15330,9 @@ pub const Interpreter = struct {
 
     fn regexpReplace(self: *Interpreter, rx: Value, s: []const u8, replace_value: Value) EvalError!Value {
         if (!isRegExpObjectValue(rx)) return self.throwError("TypeError", "RegExp.prototype.@@replace requires that |this| be an Object");
-        var replace_roots_buf = [_]Value{ Value.undef(), Value.undef(), Value.undef() };
+        // Owners of: the replacement template, the match, a replacer result;
+        // then the match's `groups` value.
+        var replace_roots_buf = [_]Value{ Value.undef(), Value.undef(), Value.undef(), Value.undef() };
         var replace_roots = OperandRoots{ .values = &replace_roots_buf, .previous = self.gc_operand_roots };
         self.gc_operand_roots = &replace_roots;
         defer self.gc_operand_roots = replace_roots.previous;
@@ -15359,19 +15361,26 @@ pub const Interpreter = struct {
         const exec_input_root = try self.pushTempRoot(exec_input);
         defer self.restoreTempRoots(exec_input_root);
 
+        // The exec results and each replacer call's arguments are collected
+        // across steps that allocate and run user code (a generic `exec`, the
+        // replacer, `groups` getters). They live in rooted lists: as plain
+        // scratch lists no collector saw them, so a collection inside the
+        // replacer freed captures the next call then passed on (#1138).
         const scratch = gc_mod.temporaryAllocator(self.arena);
-        var results: std.ArrayListUnmanaged(Value) = .empty;
-        defer results.deinit(scratch);
+        var results = RootedValueList{ .interpreter = self, .allocator = scratch };
+        results.publish();
+        defer results.retire();
         while (true) {
+            try results.reserve(1);
             const result = if (fast)
                 try self.regexBuiltinExecWith(rx.asObj(), s, input_value, legacy_input, search_input, flags, input_u16, &cursor, &input_cursor)
             else
                 try self.regexpExecGenericValue(rx, self.tempRoot(exec_input_root, exec_input));
             if (result.isNull()) break;
-            try results.append(scratch, result);
+            results.push(result);
             if (!global) break;
 
-            const match = try self.toStringV(try self.getProperty(result, "0"));
+            const match = try self.toStringWtf8Rooted(try self.getProperty(results.last(), "0"), &replace_roots_buf[1]);
             if (match.len == 0) {
                 const li = toArrayLikeLen(try self.toNumberV(try self.getProperty(rx, "lastIndex")));
                 try self.setRegExpLikeLastIndex(rx, @floatFromInt(advanceStringIndex(s, li, full_unicode)));
@@ -15385,48 +15394,45 @@ pub const Interpreter = struct {
         // Matches are in increasing position order, so one cursor keeps the
         // per-match output slices O(n) overall.
         var out_cursor: RxCursor = .{ .ascii = input_ascii };
-        var captures: std.ArrayListUnmanaged(Value) = .empty;
-        defer captures.deinit(scratch);
-        var call_args: std.ArrayListUnmanaged(Value) = .empty;
-        defer call_args.deinit(scratch);
+        // Replacer arguments: matched, the captures, position, string, groups.
+        var call_args = RootedValueList{ .interpreter = self, .allocator = scratch };
+        call_args.publish();
+        defer call_args.retire();
         var repl_buf: std.ArrayListUnmanaged(u8) = .empty;
         defer repl_buf.deinit(scratch);
-        for (results.items) |result| {
-            const length = toLen(try self.toNumberV(try self.getProperty(result, "length")));
+        for (0..results.items().len) |result_index| {
+            call_args.clear();
+            const length = toLen(try self.toNumberV(try self.getProperty(results.items()[result_index], "length")));
             const captures_len = if (length == 0) 0 else length - 1;
-            const matched = try self.toStringWtf8Rooted(try self.getProperty(result, "0"), &replace_roots_buf[1]);
-            const position = @min(toLen(try self.toNumberV(try self.getProperty(result, "index"))), string_len);
+            const matched = try self.toStringWtf8Rooted(try self.getProperty(results.items()[result_index], "0"), &replace_roots_buf[1]);
+            const position = @min(toLen(try self.toNumberV(try self.getProperty(results.items()[result_index], "index"))), string_len);
 
-            captures.clearRetainingCapacity();
+            try call_args.reserve(1);
+            call_args.push(replace_roots_buf[1]);
             var i: usize = 1;
             while (i <= captures_len) : (i += 1) {
                 var key_buf: [24]u8 = undefined;
                 const key = std.fmt.bufPrint(&key_buf, "{d}", .{i}) catch unreachable;
-                const capture = try self.getProperty(result, key);
-                if (capture.isUndefined()) {
-                    try captures.append(scratch, Value.undef());
-                } else {
-                    try captures.append(scratch, try Value.strAlloc(self.arena, try self.toStringWtf8(capture)));
-                }
+                try call_args.reserve(1);
+                // Stored before ToString runs: the conversion may call user
+                // code, and the value has no other root until then.
+                call_args.push(try self.getProperty(results.items()[result_index], key));
+                if (!call_args.last().isUndefined()) call_args.setLast(try self.toStringValue(call_args.last()));
             }
-            const named_captures = try self.getProperty(result, "groups");
+            replace_roots_buf[3] = try self.getProperty(results.items()[result_index], "groups");
 
             var replacement: []const u8 = "";
             if (functional_replace) {
-                call_args.clearRetainingCapacity();
-                try call_args.append(scratch, try Value.strAlloc(self.arena, matched));
-                try call_args.appendSlice(scratch, captures.items);
-                try call_args.append(scratch, Value.num(@floatFromInt(position)));
-                try call_args.append(scratch, self.tempRoot(exec_input_root, exec_input));
-                if (!named_captures.isUndefined()) try call_args.append(scratch, named_captures);
-                replacement = try self.toStringWtf8Rooted(try self.callValue(replace_value, call_args.items), &replace_roots_buf[2]);
+                try call_args.reserve(3);
+                call_args.push(Value.num(@floatFromInt(position)));
+                call_args.push(self.tempRoot(exec_input_root, exec_input));
+                if (!replace_roots_buf[3].isUndefined()) call_args.push(replace_roots_buf[3]);
+                replacement = try self.toStringWtf8Rooted(try self.callValue(replace_value, call_args.items()), &replace_roots_buf[2]);
             } else {
-                const substitution_groups: Value = if (named_captures.isUndefined())
-                    Value.undef()
-                else
-                    Value.obj(try self.toObject(named_captures));
+                if (!replace_roots_buf[3].isUndefined())
+                    replace_roots_buf[3] = Value.obj(try self.toObject(replace_roots_buf[3]));
                 repl_buf.clearRetainingCapacity();
-                try self.getSubstitutionValues(&repl_buf, scratch, replace_string, matched, s, position, captures.items, substitution_groups);
+                try self.getSubstitutionValues(&repl_buf, scratch, replace_string, matched, s, position, call_args.items()[1..], replace_roots_buf[3]);
                 replacement = repl_buf.items;
             }
 
@@ -15439,6 +15445,62 @@ pub const Interpreter = struct {
         try appendUtf16SliceFrom(&out, scratch, s, &out_cursor, accumulated, string_len);
         return try Value.strOwned(scratch, try out.toOwnedSlice(scratch));
     }
+
+    /// Values a native helper accumulates, in storage of its own, across steps
+    /// that allocate or run user code. The storage is published through the
+    /// `OperandRoots` chain, so a collector traces the values and rewrites
+    /// them in place. A slice of it can therefore be passed as a call's
+    /// arguments: a callee reads `args` after allocations of its own and
+    /// relies on the caller's roots to keep every element live and current.
+    /// `publish` and `retire` nest like any other `OperandRoots` frame, and the
+    /// list must not move in between.
+    const RootedValueList = struct {
+        interpreter: *Interpreter,
+        allocator: std.mem.Allocator,
+        list: std.ArrayListUnmanaged(Value) = .empty,
+        frame: OperandRoots = undefined,
+
+        fn publish(self: *RootedValueList) void {
+            self.frame = .{ .previous = self.interpreter.gc_operand_roots, .values = self.list.items };
+            self.interpreter.gc_operand_roots = &self.frame;
+        }
+
+        fn retire(self: *RootedValueList) void {
+            std.debug.assert(self.interpreter.gc_operand_roots == &self.frame);
+            self.interpreter.gc_operand_roots = self.frame.previous;
+            self.list.deinit(self.allocator);
+        }
+
+        /// Make room before producing the value to store. Growing can enter
+        /// allocation recovery, and a value that is not stored yet has no
+        /// root; the old storage stays published until the new one is ready.
+        fn reserve(self: *RootedValueList, count: usize) EvalError!void {
+            try self.list.ensureUnusedCapacity(self.allocator, count);
+            self.frame.values = self.list.items;
+        }
+
+        fn push(self: *RootedValueList, item: Value) void {
+            self.list.appendAssumeCapacity(item);
+            self.frame.values = self.list.items;
+        }
+
+        fn clear(self: *RootedValueList) void {
+            self.list.clearRetainingCapacity();
+            self.frame.values = self.list.items;
+        }
+
+        fn items(self: *const RootedValueList) []Value {
+            return self.list.items;
+        }
+
+        fn last(self: *const RootedValueList) Value {
+            return self.list.items[self.list.items.len - 1];
+        }
+
+        fn setLast(self: *RootedValueList, item: Value) void {
+            self.list.items[self.list.items.len - 1] = item;
+        }
+    };
 
     /// A new array filled in steps that each allocate (and may collect), so it
     /// can move or age while it is built. It stays rooted, and every value goes

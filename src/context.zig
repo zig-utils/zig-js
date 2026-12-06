@@ -49796,3 +49796,39 @@ fn multiArgToStringWtf8SurvivesGc(allocator: std.mem.Allocator) anyerror!void {
     try std.testing.expectEqualStrings("true,true,true,true,true,true,true,true", verdict.asStr());
     try std.testing.expect(ctx.runtimeHeapAccounting().collections > before);
 }
+
+test "RegExp replace keeps match results and replacer arguments rooted" {
+    try runAllocationHeavyWitness(regexpReplaceKeepsValuesRooted);
+}
+
+fn regexpReplaceKeepsValuesRooted(allocator: std.mem.Allocator) anyerror!void {
+    // RegExp.prototype[@@replace] collects every exec result first, then
+    // builds each replacer call's arguments. Both lists used to live in the
+    // execution arena, where no collector sees them: with collections running
+    // inside the replacer, the second program below stored a freed capture
+    // into its `arguments` object and tripped the write barrier's header
+    // check. The replacer allocates enough to force collections mid-replace.
+    const ctx = try Context.createWith(allocator, .{ .enable_gc = true, .enable_jit = false, .heap_limit_bytes = 48 * 1024 * 1024 });
+    defer ctx.destroy();
+    const collections_before = ctx.runtimeHeapAccounting().collections;
+    const result = try ctx.evaluate(
+        \\var KV = '', expect = '';
+        \\for (var q = 0; q < 600; q++) { KV += 'key' + q + '=value' + q + ';'; expect += 'value' + q + ':key' + q + '|'; }
+        \\var junk = [];
+        \\var positional = KV.replace(/(key\d+)=(value\d+);/g, function (m, a, b) {
+        \\  for (var j = 0; j < 300; j++) junk.push({ a: a + j, b: [b, j, m] });
+        \\  if (junk.length > 3000) junk = [];
+        \\  return b + ':' + a + '|';
+        \\});
+        \\var named = KV.replace(/(?<k>key\d+)=(?<v>value\d+);/g, function () {
+        \\  var g = arguments[arguments.length - 1];
+        \\  for (var j = 0; j < 300; j++) junk.push({ a: g.k + j });
+        \\  if (junk.length > 3000) junk = [];
+        \\  return g.v + ':' + g.k + '|';
+        \\});
+        \\var template = KV.replace(/(?<k>key\d+)=(?<v>value\d+);/g, '$<v>:$1|');
+        \\String(positional === expect) + String(named === expect) + String(template === expect);
+    );
+    try std.testing.expectEqualStrings("truetruetrue", result.asStr());
+    try std.testing.expect(ctx.runtimeHeapAccounting().collections > collections_before);
+}
