@@ -17812,12 +17812,19 @@ test "moving nursery rewrites a Date string result without losing its bytes" {
         \\globalThis.__movingDateString = new Date(-62198755200000).toString();
     );
     const before = ctx.global_object.getOwn("__movingDateString").?.asStringCell();
+    // `Date.prototype.toString` renders local time, so the expected text is
+    // whatever this host's zone produced before the move, not a UTC literal:
+    // the property under test is that relocation keeps those exact bytes.
+    const rendered = try std.testing.allocator.dupe(u8, ctx.global_object.getOwn("__movingDateString").?.asStr());
+    defer std.testing.allocator.free(rendered);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, " GMT") != null);
     const moved = ctx.collectYoungAfterRootValidation(ctx.gc.?);
     try std.testing.expectEqual(Context.GcHeap.CompactionStatus.compacted, moved.status);
     const after = ctx.global_object.getOwn("__movingDateString").?.asStringCell();
     try std.testing.expect(before != after);
+    try std.testing.expectEqualStrings(rendered, ctx.global_object.getOwn("__movingDateString").?.asStr());
     try std.testing.expect((try ctx.evaluate(
-        \\__movingDateString === "Fri Jan 01 -0001 00:00:00 GMT+0000 (Coordinated Universal Time)"
+        \\__movingDateString === new Date(-62198755200000).toString()
     )).asBool());
 }
 
