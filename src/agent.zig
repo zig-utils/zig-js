@@ -646,22 +646,25 @@ fn removeListIfEmptyLocked(key: WaitKey, list: *WaiterList) void {
     }
 }
 
-/// Allocation-free sweep used after operations that visit multiple lists.
-/// Restarting after each removal keeps the hash-map iterator valid.
+/// Allocation-free batched sweep used after operations that visit multiple
+/// lists. Collecting up to 32 empty keys per pass avoids O(N^2) iterator
+/// restarts during bulk teardown while keeping the map iterator valid.
 fn removeEmptyListsLocked() void {
+    const EmptyEntry = struct { key: WaitKey, list: *WaiterList };
+    var batch: [32]EmptyEntry = undefined;
     while (true) {
-        var empty_key: ?WaitKey = null;
-        var empty_list: ?*WaiterList = null;
+        var count: usize = 0;
         var it = waiters.iterator();
         while (it.next()) |entry| {
             if (entry.value_ptr.*.tickets.items.len == 0) {
-                empty_key = entry.key_ptr.*;
-                empty_list = entry.value_ptr.*;
-                break;
+                batch[count] = .{ .key = entry.key_ptr.*, .list = entry.value_ptr.* };
+                count += 1;
+                if (count == batch.len) break;
             }
         }
-        if (empty_key == null) return;
-        removeListIfEmptyLocked(empty_key.?, empty_list.?);
+        if (count == 0) return;
+        for (batch[0..count]) |item| removeListIfEmptyLocked(item.key, item.list);
+        if (count < batch.len) return;
     }
 }
 

@@ -1715,6 +1715,8 @@ const SyncCondTicket = struct {
     /// Set once the woken waiter has re-registered on the lock — notifyAll's
     /// handoff loops until every wake is consumed.
     consumed: bool = false,
+    /// Intrusive freelist link (owned by `CondRecord.free_tickets` under `rec.mutex`).
+    next_free: ?*SyncCondTicket = null,
 };
 
 const CondEntry = union(enum) {
@@ -1737,6 +1739,21 @@ const CondRecord = struct {
     /// `mutex` across the handoff wait, so this is a single-operation counter
     /// rather than a durable queue field.
     sync_handoff_pending: usize = 0,
+    /// Freelist of completed/canceled `SyncCondTicket` nodes protected by
+    /// `mutex`, avoiding an unbounded arena allocation on every `Condition.wait`.
+    free_tickets: ?*SyncCondTicket = null,
+
+    fn takeFreeSyncTicketLocked(self: *CondRecord) ?*SyncCondTicket {
+        const ticket = self.free_tickets orelse return null;
+        self.free_tickets = ticket.next_free;
+        ticket.next_free = null;
+        return ticket;
+    }
+
+    fn recycleSyncTicketLocked(self: *CondRecord, ticket: *SyncCondTicket) void {
+        ticket.next_free = self.free_tickets;
+        self.free_tickets = ticket;
+    }
 
     fn maybeCompactBeforeAppend(self: *CondRecord) void {
         if (self.queue_head == 0) return;
@@ -1782,7 +1799,10 @@ const CondRecord = struct {
                 self.queue_head = 0;
             }
             switch (entry) {
-                .sync => |t| if (t.canceled) continue,
+                .sync => |t| if (t.canceled) {
+                    self.recycleSyncTicketLocked(t);
+                    continue;
+                },
                 else => {},
             }
             return entry;
@@ -2943,6 +2963,9 @@ fn ackSyncCondTicketLocked(rec: *CondRecord, ticket: *SyncCondTicket) void {
     ticket.consumed = true;
     if (rec.sync_handoff_pending > 0)
         rec.sync_handoff_pending -= 1;
+    // Both `rec.queue` and `condNotify` have already finished reading `ticket`
+    // (`condNotify` only tracks `sync_handoff_pending`), so recycle it now.
+    rec.recycleSyncTicketLocked(ticket);
 }
 
 fn waitOnCondRecord(self: *Interpreter, rec: *CondRecord, timeout: std.Io.Timeout) void {
@@ -2980,16 +3003,17 @@ fn condWaitCore(self: *Interpreter, rec: *CondRecord, lock: *LockRecord, timeout
         rec.mutex.unlock(io);
         return self.throwError("TypeError", "Condition wait cannot block the current thread");
     }
-    // Arena-allocated, NOT stack: the notifier's consume-loop reads the
-    // ticket after this frame may have returned (a stack ticket dangles —
-    // it read clobbered memory and spun forever).
-    const ticket = createSyncCondTicketTraceSensitive(self.arena) catch |err| {
+    // Arena-allocated (pooled via `rec.free_tickets`), NOT stack: a canceled
+    // ticket stays queued until `popWaiter` discards it, and recycling under
+    // `rec.mutex` bounds memory to the peak concurrent waiter count.
+    const ticket = rec.takeFreeSyncTicketLocked() orelse (createSyncCondTicketTraceSensitive(self.arena) catch |err| {
         lock.mutex.unlock(io);
         rec.mutex.unlock(io);
         return err;
-    };
+    });
     ticket.* = .{};
     rec.appendWaiter(self.arena, .{ .sync = ticket }) catch |err| {
+        rec.recycleSyncTicketLocked(ticket);
         lock.mutex.unlock(io);
         rec.mutex.unlock(io);
         return err;

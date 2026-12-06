@@ -4781,18 +4781,41 @@ const JsonParser = struct {
         return p.parsed(Value.num(n), p.s[start..p.i], .none);
     }
 
+    /// Scan forward across ordinary JSONStringCharacters (not `"`, `\`, or `< 0x20`)
+    /// 16 bytes at a time using SIMD vectors.
+    inline fn scanOrdinaryStringRun(s: []const u8, start: usize) usize {
+        var i = start;
+        const Vec = @Vector(16, u8);
+        const quotes: Vec = @splat('"');
+        const slashes: Vec = @splat('\\');
+        const ctrl_limit: Vec = @splat(0x20);
+        while (i + 16 <= s.len) {
+            const chunk: Vec = s[i..][0..16].*;
+            const special = (chunk == quotes) | (chunk == slashes) | (chunk < ctrl_limit);
+            const mask: u16 = @bitCast(special);
+            if (mask != 0) return i + @ctz(mask);
+            i += 16;
+        }
+        while (i < s.len) : (i += 1) {
+            const c = s[i];
+            if (c == '"' or c == '\\' or c < 0x20) break;
+        }
+        return i;
+    }
+
     fn parseString(p: *JsonParser) JErr![]const u8 {
         p.i += 1; // opening quote
         const source_start = p.i;
-        while (p.i < p.s.len) : (p.i += 1) {
+        p.i = scanOrdinaryStringRun(p.s, p.i);
+        if (p.i < p.s.len) {
             const c = p.s[p.i];
             if (c == '"') {
                 const result = p.s[source_start..p.i];
                 p.i += 1;
                 return result;
             }
-            if (c == '\\') break;
             if (c < 0x20) return p.fail(.unterminated_string);
+            // Otherwise c == '\\', fall through to escape decoding.
         }
 
         // Escapes require decoding into owned scratch. The overwhelmingly
@@ -4861,11 +4884,7 @@ const JsonParser = struct {
                 // JSONStringCharacter excludes quotes, escapes and controls.
                 // Copy a whole ordinary run; its WTF-8 bytes are unchanged.
                 const run_start = p.i;
-                p.i += 1;
-                while (p.i < p.s.len) : (p.i += 1) {
-                    const next = p.s[p.i];
-                    if (next == '"' or next == '\\' or next < 0x20) break;
-                }
+                p.i = scanOrdinaryStringRun(p.s, p.i + 1);
                 try buf.appendSlice(a, p.s[run_start..p.i]);
             }
         }

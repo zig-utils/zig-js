@@ -5676,6 +5676,13 @@ pub const Context = struct {
         }, primary);
     }
 
+    fn allocatorIsThreadSafe(alloc: std.mem.Allocator) bool {
+        if (alloc.vtable == std.heap.page_allocator.vtable) return true;
+        if (alloc.vtable == std.heap.smp_allocator.vtable) return true;
+        if (builtin.link_libc and alloc.vtable == std.heap.c_allocator.vtable) return true;
+        return false;
+    }
+
     fn createWithTestingOptionsForSharedOwner(
         gpa: std.mem.Allocator,
         options: TestingOptions,
@@ -5691,7 +5698,7 @@ pub const Context = struct {
             return error.InvalidWasmFeatures;
         var host_allocator_lock: ?*SerializedAllocator = null;
         errdefer if (host_allocator_lock) |lock| gpa.destroy(lock);
-        const serialized_gpa = if (options.parallel_gc) blk: {
+        const serialized_gpa = if (options.parallel_gc and !allocatorIsThreadSafe(gpa)) blk: {
             const lock = try gpa.create(SerializedAllocator);
             lock.* = .{ .inner = gpa };
             host_allocator_lock = lock;
