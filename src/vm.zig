@@ -5588,8 +5588,13 @@ fn nativeOperationDispatch(frame: *jit.NativeFrame, operation_id: u32) callconv(
             values.len == 3 and Interpreter.isIntrinsicArrayPush(values[0]))
             _ = optimizer_native_array_append_callbacks.fetchAdd(1, .monotonic);
         const result = if (descriptor.bytecode_op == @backingInt(bc.Op.call) and values.len >= 1)
-            (tryLinkedNativeCall(vm, metadata.callLinkFor(operation_id), values[0], values[1..]) catch |err|
-                return finishNativeOperation(frame, vm, operation_id, err)) orelse
+            (if (jsPlainFunction(values[0])) |function|
+                (tryQuickArgumentsCall(vm, function, values[1..]) catch |err|
+                    return finishNativeOperation(frame, vm, operation_id, err))
+            else
+                null) orelse
+                (tryLinkedNativeCall(vm, metadata.callLinkFor(operation_id), values[0], values[1..]) catch |err|
+                    return finishNativeOperation(frame, vm, operation_id, err)) orelse
                 callValue(vm, values[0], values[1..], Value.undef(), nativeCallSite(metadata, operation_id))
         else if (descriptor.bytecode_op == @backingInt(bc.Op.call_eval) and values.len >= 1)
             callEvalValue(vm, values[0], values[1..], nativeCallSite(metadata, operation_id))
@@ -8638,7 +8643,7 @@ fn execLoop(vm: *Interpreter, exec: *Exec, chunk: *Chunk, frame: ?*Frame, gen: ?
     // throw propagates to the caller (uncaught — the generator/function ends).
     while (true) {
         return runChunk(vm, exec, chunk, frame, gen, &optimizer_delta) catch |e| {
-            const abrupt = if (exec.handlers.items.len > 0) vm.catchableOutOfMemory(e) else e;
+            const abrupt = if (execHasCatchHandler(exec)) vm.catchableOutOfMemory(e) else e;
             if (abrupt == error.Throw and exec.handlers.items.len > 0) {
                 const stack_alloc = generatorStackAllocator(vm, gen);
                 const h = exec.handlers.pop().?;
@@ -14563,9 +14568,16 @@ fn unwindThrow(vm: *Interpreter, acts: *ActivationStack) EvalError!bool {
     return false;
 }
 
-fn activationStackHasHandler(acts: *const ActivationStack) bool {
+fn execHasCatchHandler(exec: *const Exec) bool {
+    for (exec.handlers.items) |h| {
+        if (h.catch_pc != Handler.none) return true;
+    }
+    return false;
+}
+
+fn activationStackHasCatchHandler(acts: *const ActivationStack) bool {
     for (acts.items) |act| {
-        if (act.exec.handlers.items.len > 0) return true;
+        if (execHasCatchHandler(&act.exec)) return true;
     }
     return false;
 }
@@ -14632,7 +14644,7 @@ fn runDriver(vm: *Interpreter, initial: *Activation) EvalError!Value {
         const outcome = runActivationStep(vm, cur);
         if (cur.exec.debug_environment != null) syncFrameFromDebugEnvironment(cur);
         const rv = outcome catch |e| {
-            const abrupt = if (activationStackHasHandler(&acts)) vm.catchableOutOfMemory(e) else e;
+            const abrupt = if (activationStackHasCatchHandler(&acts)) vm.catchableOutOfMemory(e) else e;
             if (abrupt != error.Throw) return abrupt;
             if (try unwindThrow(vm, &acts)) continue; // resumed at a handler
             return error.Throw; // uncaught → propagate to the native caller

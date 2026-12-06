@@ -179,6 +179,7 @@ pub const Program = struct {
     loop_region_blocks: []LoopRegionBlock = &.{},
     loop_region_entry_operations_block: u32 = optimizer.Block.none,
     loop_region_header_steps: u12 = 0,
+    loop_region_header_runtime_steps: u12 = 0,
     loop_region_dynamic_checks: bool = false,
     scratch_slots: u8,
     frame_slots: u32,
@@ -2777,6 +2778,17 @@ fn lowerRegionOsr(
     }
     const header_steps = std.math.cast(u12, plan.blocks[header_block].instruction_count) orelse
         return error.UnsupportedChunk;
+    var header_runtime_steps_u32: u32 = 0;
+    for (owned_operations) |operation| if (operation.kind == .runtime_operation and operation.block == header_block) {
+        if (operation.immediate >= native_operations.len) return error.UnsupportedChunk;
+        header_runtime_steps_u32 = std.math.add(
+            u32,
+            header_runtime_steps_u32,
+            native_operations[operation.immediate].step_delta,
+        ) catch return error.UnsupportedChunk;
+    };
+    if (header_runtime_steps_u32 > header_steps) return error.UnsupportedChunk;
+    const header_runtime_steps: u12 = @intCast(header_runtime_steps_u32);
     const published_steps = std.math.add(u32, maximum_steps, enum_cleanup.step_count) catch return error.UnsupportedChunk;
     const iteration_steps = std.math.cast(u12, published_steps) orelse return error.UnsupportedChunk;
     if (graph.canonical_locals) for (stack_maps) |*map| {
@@ -2801,6 +2813,7 @@ fn lowerRegionOsr(
         .loop_region_blocks = owned_region_blocks,
         .loop_region_entry_operations_block = entry_operations_block,
         .loop_region_header_steps = header_steps,
+        .loop_region_header_runtime_steps = header_runtime_steps,
         .loop_region_dynamic_checks = mode == .fused,
         .scratch_slots = @intCast(scratch_slots),
         .frame_slots = chunk.local_count,
@@ -3915,7 +3928,9 @@ fn compileAarch64WithAllocator(
         for (program.operations) |operation| if (operation.block == program.execution_block)
             try emitMappedOperation(&assembler, &returns, program, operation, &pc_map, &unlowered_runtime_ops);
         if (program.loop_region_blocks.len != 0) {
-            try emitStepIncrement(&assembler, program.loop_region_header_steps);
+            if (program.loop_region_header_runtime_steps > program.loop_region_header_steps) return error.UnsupportedChunk;
+            const header_remaining = program.loop_region_header_steps - program.loop_region_header_runtime_steps;
+            if (header_remaining != 0) try emitStepIncrement(&assembler, header_remaining);
             try assembler.subtractImmediate64(22, 22, program.loop_region_header_steps);
             try assembler.subtractImmediate64(23, 23, program.loop_region_header_steps);
         }
