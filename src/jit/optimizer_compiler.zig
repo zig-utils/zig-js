@@ -5652,6 +5652,11 @@ fn emitRuntimeOperation(
         try assembler.store64(9, 21, try slotOffset(cleanup_value_slot));
         try assembler.movImmediate64(9, Value.num(1).rawBits());
         try assembler.store64(9, 21, try slotOffset(cleanup_kind_slot));
+        // x17 is caller-saved: the operation call above is free to clobber
+        // it (and the dynamic linker's stubs do), so the cleanup call needs
+        // its own load. Reusing the stale register branched to whatever the
+        // first callee left there.
+        try assembler.load64(17, 19, frameOffset("operation"));
         try assembler.moveRegister64(0, 19);
         try assembler.movImmediate32(1, cleanup_index);
         try assembler.branchLinkRegister(17);
