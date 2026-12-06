@@ -166,6 +166,10 @@ pub fn build(b: *std.Build) void {
     // through it; src/gc.zig supplies the engine binding. See P7-gc-design.md.
     const gc_dep = b.dependency("zig_gc", .{ .target = target, .optimize = optimize });
     const gc_mod = gc_dep.module("gc");
+    if (tsan) {
+        regex_mod.sanitize_thread = true;
+        gc_mod.sanitize_thread = true;
+    }
 
     // The importable module: `@import("js")` once a consumer adds this package.
     const mod = b.addModule("js", .{
@@ -1793,6 +1797,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     focused_jit_tests.root_module.addOptions("private_abi_options", private_abi_options);
+    focused_jit_tests.root_module.addOptions("engine_options", engine_options);
     focused_jit_tests.root_module.addOptions("wasm_test_options", wasm_test_options);
     const run_focused_jit_tests = b.addRunArtifact(focused_jit_tests);
     // Imported production modules bring their transitive test declarations
