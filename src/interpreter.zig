@@ -20399,10 +20399,31 @@ pub const Interpreter = struct {
             return self.throwError("TypeError", "Array.prototype.map callback must be a function");
         const result = try self.arraySpeciesCreate(self.tempRoot(roots, receiver), len);
         const result_root = try self.pushTempRoot(result);
+        // Pre-reserve dense output storage for reasonably sized arrays so mapped
+        // results avoid repeated backing reallocations (capped so huge sparse
+        // arrays do not over-allocate).
+        if (len > 0 and len <= 65536 and result.isObject()) {
+            const res_obj = result.asObj();
+            if (res_obj.is_array and !res_obj.is_arguments and res_obj.proxyHandler() == null) {
+                res_obj.reserveElements(self.arena, len) catch {};
+            }
+        }
         var i: usize = 0;
         while (i < len) : (i += 1) {
-            if (!try self.arrIndexPresent(self.tempRoot(roots, receiver).asObj(), i)) continue;
-            const element = try self.arrIndexGet(self.tempRoot(roots, receiver).asObj(), i);
+            const recv_val = self.tempRoot(roots, receiver);
+            const recv_obj = recv_val.asObj();
+            // Combined presence + load fast path for packed dense arrays: one
+            // lookup instead of separate arrIndexPresent + arrIndexGet.
+            const element = fast: {
+                if (recv_obj.is_array and !recv_obj.is_arguments and
+                    recv_obj.proxyHandler() == null and !recv_obj.proxy_revoked and
+                    recv_obj.accessorsMap() == null)
+                {
+                    if (recv_obj.denseElement(i)) |present| break :fast present;
+                }
+                if (!try self.arrIndexPresent(recv_obj, i)) continue;
+                break :fast try self.arrIndexGet(self.tempRoot(roots, receiver).asObj(), i);
+            };
             const mapped = try self.callValueWithThis(
                 self.tempRoot(roots + 1, callback),
                 &.{ element, Value.num(@floatFromInt(i)), self.tempRoot(roots, receiver) },
@@ -20413,24 +20434,53 @@ pub const Interpreter = struct {
         return self.tempRoot(result_root, result);
     }
 
+    const ArrayMethodRetention = enum(u8) { callback, operands };
+    const array_method_retention_map = std.StaticStringMap(ArrayMethodRetention).initComptime(.{
+        .{ "forEach", .callback },
+        .{ "filter", .callback },
+        .{ "some", .callback },
+        .{ "every", .callback },
+        .{ "find", .callback },
+        .{ "findIndex", .callback },
+        .{ "findLast", .callback },
+        .{ "findLastIndex", .callback },
+        .{ "reduce", .callback },
+        .{ "reduceRight", .callback },
+        .{ "flatMap", .callback },
+        .{ "slice", .operands },
+        .{ "concat", .operands },
+        .{ "flat", .operands },
+        .{ "splice", .operands },
+        .{ "reverse", .operands },
+        .{ "toReversed", .operands },
+        .{ "with", .operands },
+        .{ "toSpliced", .operands },
+        .{ "fill", .operands },
+        .{ "copyWithin", .operands },
+        .{ "sort", .operands },
+        .{ "toSorted", .operands },
+        .{ "push", .operands },
+        .{ "pop", .operands },
+        .{ "shift", .operands },
+        .{ "unshift", .operands },
+        .{ "indexOf", .operands },
+        .{ "includes", .operands },
+        .{ "join", .operands },
+        .{ "toLocaleString", .operands },
+        .{ "at", .operands },
+        .{ "lastIndexOf", .operands },
+        .{ "values", .operands },
+        .{ "keys", .operands },
+        .{ "entries", .operands },
+        .{ "toString", .operands },
+    });
+
     fn arrayMethodUsesCallback(name: []const u8) bool {
-        inline for (.{
-            "forEach",  "filter",        "some",   "every",       "find",    "findIndex",
-            "findLast", "findLastIndex", "reduce", "reduceRight", "flatMap",
-        }) |candidate| if (eq(name, candidate)) return true;
-        return false;
+        return array_method_retention_map.get(name) == .callback;
     }
 
     fn arrayMethodRetainsOperands(name: []const u8) bool {
-        inline for (.{
-            "slice",   "concat",         "flat",  "splice",      "reverse", "toReversed",
-            "with",    "toSpliced",      "fill",  "copyWithin",  "sort",    "toSorted",
-            "push",    "pop",            "shift", "unshift",     "indexOf", "includes",
-            "join",    "toLocaleString", "at",    "lastIndexOf", "values",  "keys",
-            "entries", "toString",
-        }) |candidate|
-            if (eq(name, candidate)) return true;
-        return false;
+        return array_method_retention_map.get(name) == .operands;
     }
 
     inline fn arrayMethodOperand(self: *Interpreter, roots: ?usize, offset: usize, fallback: Value) Value {
@@ -29885,6 +29935,57 @@ fn arrayBufferSliceImpl(self: *Interpreter, this: Value, args: []const Value, co
     return new_v;
 }
 
+/// Reverse a contiguous little-endian TypedArray byte slice in place by
+/// element width (1, 2, 4, or 8 bytes), handling unaligned views safely.
+fn reverseTypedSlice(slice: []u8, esz: usize) void {
+    switch (esz) {
+        1 => std.mem.reverse(u8, slice),
+        2 => if (@intFromPtr(slice.ptr) & 1 == 0) {
+            std.mem.reverse(u16, @ptrCast(@alignCast(slice)));
+        } else {
+            var lo: usize = 0;
+            var hi: usize = slice.len - 2;
+            while (lo < hi) : ({
+                lo += 2;
+                hi -= 2;
+            }) {
+                const tmp = slice[lo..][0..2].*;
+                slice[lo..][0..2].* = slice[hi..][0..2].*;
+                slice[hi..][0..2].* = tmp;
+            }
+        },
+        4 => if (@intFromPtr(slice.ptr) & 3 == 0) {
+            std.mem.reverse(u32, @ptrCast(@alignCast(slice)));
+        } else {
+            var lo: usize = 0;
+            var hi: usize = slice.len - 4;
+            while (lo < hi) : ({
+                lo += 4;
+                hi -= 4;
+            }) {
+                const tmp = slice[lo..][0..4].*;
+                slice[lo..][0..4].* = slice[hi..][0..4].*;
+                slice[hi..][0..4].* = tmp;
+            }
+        },
+        8 => if (@intFromPtr(slice.ptr) & 7 == 0) {
+            std.mem.reverse(u64, @ptrCast(@alignCast(slice)));
+        } else {
+            var lo: usize = 0;
+            var hi: usize = slice.len - 8;
+            while (lo < hi) : ({
+                lo += 8;
+                hi -= 8;
+            }) {
+                const tmp = slice[lo..][0..8].*;
+                slice[lo..][0..8].* = slice[hi..][0..8].*;
+                slice[hi..][0..8].* = tmp;
+            }
+        },
+        else => unreachable,
+    }
+}
+
 /// Build a fresh typed array of `kind` with `len` zero-initialized elements.
 fn newTypedArray(self: *Interpreter, kind: value.TAKind, len: usize) EvalError!*value.Object {
     return newTypedArrayWithInitialization(self, kind, len, true);
@@ -30137,16 +30238,80 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
         // the live length (throw if detached) and clamp the write range to it.
         const live = ta.currentLength() orelse return self.throwError("TypeError", "Cannot fill a TypedArray whose buffer is detached or out of bounds");
         const hi = @min(end, live);
-        var i = start;
-        while (i < hi) : (i += 1) try self.taStore(ta, i, coerced);
+        if (start < hi) {
+            const abuf = ta.buffer.arrayBuffer().?;
+            if (abuf.shared == null and !abuf.immutable) {
+                // Encode the first element through taStore so NaN/clamping/BigInt
+                // semantics are exact, then replicate the encoded bytes across
+                // the remaining elements in native width.
+                try self.taStore(ta, start, coerced);
+                if (start + 1 < hi) {
+                    const locked = abuf.needsElementLock();
+                    if (locked) abuf.lockBuffer();
+                    defer if (locked) abuf.unlockBuffer();
+                    const cur_live = ta.currentLength() orelse 0;
+                    const cur_hi = @min(hi, cur_live);
+                    if (start + 1 < cur_hi) {
+                        const esz = ta.kind.byteSize();
+                        const bytes = abuf.bytes();
+                        const first_off = ta.byte_offset + start * esz;
+                        const fill_start = first_off + esz;
+                        const fill_end = ta.byte_offset + cur_hi * esz;
+                        const dst = bytes[fill_start..fill_end];
+                        switch (esz) {
+                            1 => @memset(dst, bytes[first_off]),
+                            2 => if (@intFromPtr(dst.ptr) & 1 == 0) {
+                                const pat = std.mem.readInt(u16, bytes[first_off..][0..2], .little);
+                                @memset(@as([]u16, @ptrCast(@alignCast(dst))), pat);
+                            } else {
+                                var p: usize = 0;
+                                while (p < dst.len) : (p += 2) @memcpy(dst[p..][0..2], bytes[first_off..][0..2]);
+                            },
+                            4 => if (@intFromPtr(dst.ptr) & 3 == 0) {
+                                const pat = std.mem.readInt(u32, bytes[first_off..][0..4], .little);
+                                @memset(@as([]u32, @ptrCast(@alignCast(dst))), pat);
+                            } else {
+                                var p: usize = 0;
+                                while (p < dst.len) : (p += 4) @memcpy(dst[p..][0..4], bytes[first_off..][0..4]);
+                            },
+                            8 => if (@intFromPtr(dst.ptr) & 7 == 0) {
+                                const pat = std.mem.readInt(u64, bytes[first_off..][0..8], .little);
+                                @memset(@as([]u64, @ptrCast(@alignCast(dst))), pat);
+                            } else {
+                                var p: usize = 0;
+                                while (p < dst.len) : (p += 8) @memcpy(dst[p..][0..8], bytes[first_off..][0..8]);
+                            },
+                            else => unreachable,
+                        }
+                    }
+                }
+            } else {
+                var i = start;
+                while (i < hi) : (i += 1) try self.taStore(ta, i, coerced);
+            }
+        }
         return recv;
     }
     if (eq(name, "reverse")) {
-        var i: usize = 0;
-        while (i < len / 2) : (i += 1) {
-            const tmp = try self.taLoad(ta, i);
-            try self.taStore(ta, i, try self.taLoad(ta, len - 1 - i));
-            try self.taStore(ta, len - 1 - i, tmp);
+        if (len > 1) {
+            const abuf = ta.buffer.arrayBuffer().?;
+            if (abuf.shared == null and !abuf.immutable) {
+                const locked = abuf.needsElementLock();
+                if (locked) abuf.lockBuffer();
+                defer if (locked) abuf.unlockBuffer();
+                if (ta.currentLength()) |live_len| if (live_len >= len) {
+                    const esz = ta.kind.byteSize();
+                    const slice = abuf.bytes()[ta.byte_offset .. ta.byte_offset + len * esz];
+                    reverseTypedSlice(slice, esz);
+                    return recv;
+                };
+            }
+            var i: usize = 0;
+            while (i < len / 2) : (i += 1) {
+                const tmp = try self.taLoad(ta, i);
+                try self.taStore(ta, i, try self.taLoad(ta, len - 1 - i));
+                try self.taStore(ta, len - 1 - i, tmp);
+            }
         }
         return recv;
     }
@@ -30225,14 +30390,49 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
         const idx: usize = @intFromFloat(actual);
         // The result has the entry length; indices now out of bounds copy undefined.
         const result = try newTypedArray(self, ta.kind, len);
-        var i: usize = 0;
-        while (i < len) : (i += 1) try self.taStore(result.typedArray().?, i, if (i == idx) cv else try self.taLoadIdx(ta, i));
+        const res_ta = result.typedArray().?;
+        const abuf = ta.buffer.arrayBuffer().?;
+        if (len > 0 and abuf.shared == null) {
+            const locked = abuf.needsElementLock();
+            if (locked) abuf.lockBuffer();
+            defer if (locked) abuf.unlockBuffer();
+            const live_len = ta.currentLength() orelse 0;
+            const copy_count = @min(len, live_len);
+            const esz = ta.kind.byteSize();
+            if (copy_count > 0) {
+                const dst_bytes = res_ta.buffer.arrayBuffer().?.bytes();
+                const src_bytes = abuf.bytes();
+                @memcpy(dst_bytes[0 .. copy_count * esz], src_bytes[ta.byte_offset .. ta.byte_offset + copy_count * esz]);
+            }
+            // Out-of-bounds tail (if buffer shrank during value coercion) gets undefined.
+            var tail: usize = copy_count;
+            while (tail < len) : (tail += 1) try self.taStore(res_ta, tail, Value.undef());
+            try self.taStore(res_ta, idx, cv);
+        } else {
+            var i: usize = 0;
+            while (i < len) : (i += 1) try self.taStore(res_ta, i, if (i == idx) cv else try self.taLoadIdx(ta, i));
+        }
         return Value.obj(result);
     }
     if (eq(name, "toReversed")) {
         const result = try newTypedArray(self, ta.kind, len);
+        const res_ta = result.typedArray().?;
+        const abuf = ta.buffer.arrayBuffer().?;
+        if (len > 0 and abuf.shared == null) {
+            const locked = abuf.needsElementLock();
+            if (locked) abuf.lockBuffer();
+            defer if (locked) abuf.unlockBuffer();
+            if (ta.currentLength()) |live_len| if (live_len >= len) {
+                const esz = ta.kind.byteSize();
+                const dst_bytes = res_ta.buffer.arrayBuffer().?.bytes()[0 .. len * esz];
+                const src_bytes = abuf.bytes()[ta.byte_offset .. ta.byte_offset + len * esz];
+                @memcpy(dst_bytes, src_bytes);
+                reverseTypedSlice(dst_bytes, esz);
+                return Value.obj(result);
+            };
+        }
         var i: usize = 0;
-        while (i < len) : (i += 1) try self.taStore(result.typedArray().?, i, try self.taLoad(ta, len - 1 - i));
+        while (i < len) : (i += 1) try self.taStore(res_ta, i, try self.taLoad(ta, len - 1 - i));
         return Value.obj(result);
     }
     if (eq(name, "sort") or eq(name, "toSorted")) {

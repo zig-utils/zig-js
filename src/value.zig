@@ -5619,8 +5619,26 @@ pub const Object = struct {
         try holes.index.putContext(a, i, {}, holes.hash_context);
     }
 
+    pub fn reserveElements(self: *Object, arena: std.mem.Allocator, cap: usize) std.mem.Allocator.Error!void {
+        if (cap == 0) return;
+        const elements_locked = self.lockElements();
+        defer self.unlockElements(elements_locked);
+        const elements = try self.ensureElementsList(arena);
+        try elements.ensureTotalCapacity(self.elementsAllocator(arena), cap);
+    }
+
     fn clearHoleUnlocked(self: *Object, i: usize) void {
-        if (self.holesMap()) |h| _ = h.index.removeContext(i, h.hash_context);
+        const cold = self.coldState() orelse return;
+        if (!cold.hasRare(.sparse_array)) return;
+        const h = cold.rare.sparse_array.holes orelse return;
+        if (h.index.removeContext(i, h.hash_context) and h.index.count() == 0) {
+            cold.rare.sparse_array.holes = null;
+            if (self.activeBackingAllocator("holes")) |a| {
+                h.index.deinit(a);
+                a.destroy(h);
+                self.deactivateBacking("holes");
+            }
+        }
     }
 
     pub fn denseElementInBounds(self: *const Object, i: usize) bool {
