@@ -1516,6 +1516,51 @@ const CContextGroup = struct {
     /// address rather than the pre-compaction pointer.
     fn reconcilePrivateObjectBoxes(self: *CContextGroup) void {
         const backing = self.primary.gc_cell_backing orelse return;
+        const count = self.private_object_boxes.count();
+        if (count == 0) return;
+
+        const Relocation = struct {
+            old_key: usize,
+            new_key: ?usize,
+            boxed: *Boxed,
+        };
+        const alloc = std.heap.smp_allocator;
+        var updates: std.ArrayListUnmanaged(Relocation) = .empty;
+        defer updates.deinit(alloc);
+
+        var iterator = self.private_object_boxes.iterator();
+        while (iterator.next()) |entry| {
+            const boxed = entry.value_ptr.*;
+            if (!boxed.value.isObject()) {
+                updates.append(alloc, .{ .old_key = entry.key_ptr.*, .new_key = null, .boxed = boxed }) catch {
+                    self.reconcilePrivateObjectBoxesFallback(backing);
+                    return;
+                };
+                continue;
+            }
+            const current = boxed.value.asObj();
+            const realm_id = backing.realmIdForCellAddress(@intFromPtr(current));
+            if (realm_id == ContextMod.GcCellBacking.no_realm or @intFromPtr(current) != entry.key_ptr.*) {
+                updates.append(alloc, .{
+                    .old_key = entry.key_ptr.*,
+                    .new_key = if (realm_id != ContextMod.GcCellBacking.no_realm) @intFromPtr(current) else null,
+                    .boxed = boxed,
+                }) catch {
+                    self.reconcilePrivateObjectBoxesFallback(backing);
+                    return;
+                };
+            }
+        }
+        for (updates.items) |upd| _ = self.private_object_boxes.remove(upd.old_key);
+        for (updates.items) |upd| {
+            if (upd.new_key) |current_key| {
+                if (!self.private_object_boxes.contains(current_key))
+                    self.private_object_boxes.putAssumeCapacity(current_key, upd.boxed);
+            }
+        }
+    }
+
+    fn reconcilePrivateObjectBoxesFallback(self: *CContextGroup, backing: *ContextMod.GcCellBacking) void {
         while (true) {
             var stale_key: ?usize = null;
             var replacement_key: ?usize = null;

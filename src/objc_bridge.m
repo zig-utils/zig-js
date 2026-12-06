@@ -477,11 +477,23 @@ static JSValueRef ZJSBlockCall(JSContextRef contextRef, JSObjectRef functionRef,
     if (nativeCount > (SIZE_MAX - 16) / (64 + sizeof(ZJSNativeArgument)))
         return NULL;
     size_t scratchCapacity = nativeCount * 64 + 16;
-    size_t allocationSize = nativeCount * sizeof(ZJSNativeArgument) + scratchCapacity;
-    ZJSNativeArgument *nativeArguments = ZJSBridgeCalloc(1, allocationSize);
-    if (!nativeArguments)
-        return NULL;
-    void *scratch = nativeArguments + nativeCount;
+    ZJSNativeArgument stackArguments[8];
+    _Alignas(16) uint8_t stackScratch[8 * 64 + 16];
+    BOOL heapAllocated = nativeCount > 8;
+    ZJSNativeArgument *nativeArguments = NULL;
+    void *scratch = NULL;
+    if (!heapAllocated) {
+        memset(stackArguments, 0, nativeCount * sizeof(ZJSNativeArgument));
+        memset(stackScratch, 0, scratchCapacity);
+        nativeArguments = stackArguments;
+        scratch = stackScratch;
+    } else {
+        size_t allocationSize = nativeCount * sizeof(ZJSNativeArgument) + scratchCapacity;
+        nativeArguments = ZJSBridgeCalloc(1, allocationSize);
+        if (!nativeArguments)
+            return NULL;
+        scratch = nativeArguments + nativeCount;
+    }
 
     NSMutableArray *retainedObjects = [NSMutableArray array];
     NSMutableArray<JSValue *> *callbackArguments = [NSMutableArray array];
@@ -552,7 +564,8 @@ static JSValueRef ZJSBlockCall(JSContextRef contextRef, JSObjectRef functionRef,
             threadDictionary[ZJSCallbackStateThreadKey] = previousState;
         else
             [threadDictionary removeObjectForKey:ZJSCallbackStateThreadKey];
-        free(nativeArguments);
+        if (heapAllocated)
+            free(nativeArguments);
     }
     return result.JSValueRef;
 }
@@ -595,8 +608,23 @@ static void ZJSAddExportProtocol(Protocol *protocol,
 
 static NSArray<Protocol *> *ZJSExportProtocols(id target)
 {
-    NSMutableArray<Protocol *> *result = [NSMutableArray array];
     Class targetClass = object_isClass(target) ? target : [target class];
+    if (!targetClass)
+        return @[];
+
+    static NSMapTable<Class, NSArray<Protocol *> *> *cache = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        cache = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality
+                                      valueOptions:NSPointerFunctionsStrongMemory];
+    });
+    @synchronized(cache) {
+        NSArray<Protocol *> *cached = [cache objectForKey:targetClass];
+        if (cached)
+            return cached;
+    }
+
+    NSMutableArray<Protocol *> *result = [NSMutableArray array];
     for (Class current = targetClass; current; current = class_getSuperclass(current)) {
         unsigned count = 0;
         Protocol *__unsafe_unretained *protocols = class_copyProtocolList(current, &count);
@@ -604,7 +632,11 @@ static NSArray<Protocol *> *ZJSExportProtocols(id target)
             ZJSAddExportProtocol(protocols[index], result);
         free(protocols);
     }
-    return result;
+    NSArray<Protocol *> *immutable = [result copy];
+    @synchronized(cache) {
+        [cache setObject:immutable forKey:targetClass];
+    }
+    return immutable;
 }
 
 static NSString *ZJSJavaScriptNameForSelector(SEL selector)
@@ -782,11 +814,23 @@ static JSValue *ZJSInvokeSelector(JSContext *context, id target, SEL selector,
     if (nativeCount > (SIZE_MAX - 16) / (64 + sizeof(ZJSNativeArgument)))
         return nil;
     size_t scratchCapacity = nativeCount * 64 + 16;
-    size_t allocationSize = nativeCount * sizeof(ZJSNativeArgument) + scratchCapacity;
-    ZJSNativeArgument *nativeArguments = ZJSBridgeCalloc(1, allocationSize);
-    if (!nativeArguments)
-        return nil;
-    void *scratch = nativeArguments + nativeCount;
+    ZJSNativeArgument stackArguments[8];
+    _Alignas(16) uint8_t stackScratch[8 * 64 + 16];
+    BOOL heapAllocated = nativeCount > 8;
+    ZJSNativeArgument *nativeArguments = NULL;
+    void *scratch = NULL;
+    if (!heapAllocated) {
+        memset(stackArguments, 0, nativeCount * sizeof(ZJSNativeArgument));
+        memset(stackScratch, 0, scratchCapacity);
+        nativeArguments = stackArguments;
+        scratch = stackScratch;
+    } else {
+        size_t allocationSize = nativeCount * sizeof(ZJSNativeArgument) + scratchCapacity;
+        nativeArguments = ZJSBridgeCalloc(1, allocationSize);
+        if (!nativeArguments)
+            return nil;
+        scratch = nativeArguments + nativeCount;
+    }
 
     NSMutableArray *retainedObjects = [NSMutableArray array];
     JSValue *previousException = context.exception;
@@ -855,7 +899,8 @@ static JSValue *ZJSInvokeSelector(JSContext *context, id target, SEL selector,
             threadDictionary[ZJSCallbackStateThreadKey] = previousState;
         else
             [threadDictionary removeObjectForKey:ZJSCallbackStateThreadKey];
-        free(nativeArguments);
+        if (heapAllocated)
+            free(nativeArguments);
     }
     return result;
 }
