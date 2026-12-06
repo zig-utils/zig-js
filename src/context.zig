@@ -20783,8 +20783,31 @@ test "captured frames: retained callbacks reclaim unreachable captures automatic
 }
 
 test "captured frames: mapped canonical strings survive heap recovery" {
+    // The two contexts below perform about 30.7 million backing-allocator
+    // operations (#1129). The shared testing allocator captures a stack trace
+    // for every one of them, and that unwinding — not the engine — dominated the
+    // case: 86% of sampled time in Debug, and under ThreadSanitizer the case
+    // outlived its entire 60-minute shard. A trace only annotates a failure
+    // report. Keep every check that can fail this test (the unit runner's
+    // canary, write-after-free detection, and exact leak accounting) and omit
+    // only the per-allocation annotation.
+    var checked: @TypeOf(std.testing.allocator_instance) = .init(std.heap.page_allocator, .{
+        .canary = 0xc3a701ba,
+        .check_write_after_free = true,
+        .stack_trace_frames = 0,
+    });
+    var checked_live = true;
+    defer if (checked_live) {
+        _ = checked.deinit();
+    };
+    try canonicalStringsSurviveHeapRecovery(checked.allocator());
+    checked_live = false;
+    try std.testing.expectEqual(@as(usize, 0), checked.deinit());
+}
+
+fn canonicalStringsSurviveHeapRecovery(allocator: std.mem.Allocator) !void {
     for ([_]bool{ false, true }) |jit_enabled| {
-        const ctx = try Context.createWith(std.testing.allocator, .{
+        const ctx = try Context.createWith(allocator, .{
             .enable_gc = true,
             .enable_jit = jit_enabled,
             .heap_limit_bytes = 64 * 1024 * 1024,
