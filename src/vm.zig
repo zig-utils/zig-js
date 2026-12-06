@@ -185,7 +185,7 @@ pub const Frame = struct {
         if (!enabled or !self.escaped.load(.monotonic)) return false;
         var spins: usize = 0;
         while (!self.slot_lock.tryLock()) : (spins += 1) {
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
         return true;
     }
@@ -668,7 +668,7 @@ pub const Generator = struct {
     fn claimAsyncResume(self: *Generator) void {
         var spins: usize = 0;
         while (self.running.cmpxchgWeak(false, true, .acquire, .monotonic) != null) : (spins += 1) {
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
     }
 
@@ -690,7 +690,7 @@ pub const Generator = struct {
         const a = self.backing_allocator orelse return fallback;
         var spins: usize = 0;
         while (!self.backing_lock.tryLock()) : (spins += 1) {
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
         defer self.backing_lock.unlock();
         if (!@field(self.backing_flags, field)) {
@@ -11494,7 +11494,7 @@ const AsyncDisposeCompletion = struct {
     fn lockState(self: *AsyncDisposeCompletion) void {
         var spins: usize = 0;
         while (!self.lock.tryLock()) : (spins += 1) {
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
         gc_runtime.enterTraceSensitiveLock();
     }

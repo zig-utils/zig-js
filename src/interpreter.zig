@@ -840,7 +840,7 @@ pub const ArrayJoinActiveMemoryStats = struct {
         var spins: usize = 0;
         while (true) : (spins += 1) {
             if (stats.trySnapshot()) |result| return result;
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
     }
 };
@@ -1189,7 +1189,7 @@ pub const DebugRegistryLock = struct {
         }
         var spins: usize = 0;
         while (!self.mutex.tryLock()) : (spins += 1) {
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
         if (stats) |profile| if (spins != 0) {
             _ = profile.lock_contentions.fetchAdd(1, .monotonic);
@@ -1333,7 +1333,7 @@ pub const ActivationFrameView = struct {
         if (!bc.ic_seqlock_enabled.load(.monotonic) or !self.escaped.load(.monotonic)) return false;
         var spins: usize = 0;
         while (!self.slot_lock.tryLock()) : (spins += 1) {
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
         return true;
     }
@@ -1785,7 +1785,7 @@ pub const Environment = struct {
         if (!self.binding_lock_required or !binding_locks_enabled.load(.acquire)) return;
         var spins: usize = 0;
         while (!self.binding_lock.tryLock()) : (spins += 1) {
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
         jsthread.recordEnvLockAcquire(spins);
         gc_runtime.enterTraceSensitiveLock();
@@ -3025,7 +3025,7 @@ pub const ImportMetaSlot = struct {
     fn lockInitialization(self: *ImportMetaSlot) void {
         var spins: usize = 0;
         while (!self.init_lock.tryLock()) : (spins += 1) {
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
     }
 };
@@ -3995,7 +3995,7 @@ pub const JsonStringifyFrameCacheMemoryStats = struct {
         var spins: usize = 0;
         while (true) : (spins += 1) {
             if (stats.trySnapshot()) |result| return result;
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
     }
 };
@@ -12634,7 +12634,7 @@ pub const Interpreter = struct {
         const m = self.realm_lock orelse return;
         var spins: usize = 0;
         while (!m.tryLock()) : (spins += 1) {
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
         // The parallel tracer takes this same realm lock for async waiters and
         // other persistent roots. Do not recover allocation while holding it.
@@ -12652,7 +12652,7 @@ pub const Interpreter = struct {
         const m = self.prototype_lock orelse return;
         var spins: usize = 0;
         while (!m.tryLock()) : (spins += 1) {
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
         gc_runtime.enterTraceSensitiveLock();
     }
@@ -13042,7 +13042,7 @@ pub const Interpreter = struct {
     pub fn lockGcRoots(self: *Interpreter) void {
         var spins: usize = 0;
         while (!self.gc_root_lock.tryLock()) : (spins += 1) {
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
     }
     pub fn unlockGcRoots(self: *Interpreter) void {
@@ -13080,7 +13080,7 @@ pub const Interpreter = struct {
             const request_word = self.mutator_stop_request orelse unreachable;
             var spins: usize = 0;
             while (request_word.load(.acquire) == request) : (spins += 1) {
-                if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+                if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
             }
         }
     }
@@ -49491,7 +49491,7 @@ var tz_host_initial_offset_ns: i64 = 0;
 fn tzOverrideLock() void {
     var spins: usize = 0;
     while (!tz_override_lock.tryLock()) : (spins += 1) {
-        if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+        if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
     }
 }
 

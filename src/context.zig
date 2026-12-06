@@ -195,7 +195,7 @@ const SerializedAllocator = struct {
     inline fn acquire(self: *SerializedAllocator) void {
         var spins: usize = 0;
         while (self.lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) : (spins += 1) {
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
     }
 
@@ -577,7 +577,7 @@ pub const BudgetAllocator = struct {
             },
             2 => {
                 while (self.recovery_reserve_state.load(.acquire) == 2) : (spins += 1) {
-                    if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+                    if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
                 }
                 state = self.recovery_reserve_state.load(.acquire);
             },
@@ -1087,7 +1087,7 @@ pub const RuntimeAttributionProfiler = struct {
     fn lockPauses(self: *RuntimeAttributionProfiler) void {
         var spins: usize = 0;
         while (!self.pause_lock.tryLock()) : (spins += 1) {
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
     }
 
@@ -1177,7 +1177,7 @@ pub const RuntimeAttributionProfiler = struct {
                 out = counter_snapshot;
                 break;
             }
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
         self.lockPauses();
         defer self.pause_lock.unlock();
@@ -5210,7 +5210,7 @@ pub const Context = struct {
         pub fn acquire(self: *GcRealmRegistry) void {
             var spins: usize = 0;
             while (!self.lock.tryLock()) : (spins += 1) {
-                if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+                if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
             }
             // Binding.traceRoots/relocateRoots take this lock. Registry growth
             // must therefore fail closed instead of recovering allocation by
@@ -8273,7 +8273,7 @@ pub const Context = struct {
                 }
             };
             if (!private_write_active) return;
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
     }
 
@@ -8290,7 +8290,7 @@ pub const Context = struct {
     fn spinLockMutex(m: *std.atomic.Mutex) void {
         var spins: usize = 0;
         while (!m.tryLock()) : (spins += 1) {
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
     }
     pub fn appendWasmOwned(self: *Context, owned: WasmOwned) std.mem.Allocator.Error!void {
@@ -8473,7 +8473,7 @@ pub const Context = struct {
         if (!self.gc_cooperative_enabled) return;
         var spins: usize = 0;
         while (self.gc_par_request.load(.acquire) != 0) : (spins += 1) {
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
     }
 
@@ -8544,7 +8544,7 @@ pub const Context = struct {
         defer blocking.end();
         var spins: usize = 0;
         while (self.mutator_stop_request.load(.acquire) == request) : (spins += 1) {
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
     }
 
@@ -8575,7 +8575,7 @@ pub const Context = struct {
                 defer blocking.end();
                 var spins: usize = 0;
                 while (!self.allMutatorsStoppedAtBoundary(request, machine)) : (spins += 1) {
-                    if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+                    if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
                 }
                 return .{ .context = self };
             }
@@ -9404,7 +9404,7 @@ pub const Context = struct {
                     }
                     break;
                 }
-                if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+                if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
             }
             // A successor request can open before this peer has left the old
             // park. Publish it in-place and remain frozen, closing the gap where
@@ -9594,7 +9594,7 @@ pub const Context = struct {
                 self.deferParallelGcRetry();
                 return;
             }
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
         if (moving_request) {
             if (automatic_moving_request) {
@@ -9817,7 +9817,7 @@ pub const Context = struct {
         // the owner-held Generator in reliance on the handshake.
         var spins: usize = 0;
         while (req == 0 and self.gc_par_collector.load(.acquire) != null) : (spins += 1) {
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
             req = self.gc_par_request.load(.acquire);
         }
         if (req == 0) return;

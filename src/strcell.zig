@@ -216,7 +216,7 @@ pub const BoundNameBacking = struct {
         if (start >= self.initialized_start.load(.acquire)) return;
         var spins: usize = 0;
         while (self.prefix_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) : (spins += 1) {
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
         defer self.prefix_lock.store(0, .release);
         if (start >= self.initialized_start.load(.monotonic)) return;
@@ -1281,7 +1281,7 @@ pub const InternTable = struct {
         fn acquire(self: *Shard) void {
             var spins: usize = 0;
             while (self.lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) : (spins += 1) {
-                if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+                if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
             }
         }
         fn releaseLock(self: *Shard) void {
@@ -1362,7 +1362,7 @@ pub const InternTable = struct {
                 return cell;
             },
             placement_initializing => {
-                if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+                if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
             },
             else => unreachable,
         };
@@ -1441,7 +1441,7 @@ pub const InternTable = struct {
     pub fn count(self: *InternTable) usize {
         var spins: usize = 0;
         while (self.placement_state.load(.acquire) == placement_initializing) : (spins += 1) {
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
         var n: usize = 0;
         for (&self.shards) |*shard| {

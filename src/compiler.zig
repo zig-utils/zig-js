@@ -722,7 +722,7 @@ pub const LazyProgram = struct {
     fn acquire(self: *LazyProgram) void {
         var spins: usize = 0;
         while (!self.lock.tryLock()) : (spins += 1) {
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
     }
 };

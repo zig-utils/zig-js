@@ -405,7 +405,7 @@ pub const NativeArrayBufferHandle = struct {
     fn lockHandle(self: *NativeArrayBufferHandle) void {
         var spins: usize = 0;
         while (!self.lock.tryLock()) : (spins += 1) {
-            if ((spins & 0xff) == 0) {
+            if ((spins & 0x3f) == 0x3f) {
                 std.Thread.yield() catch {};
             } else {
                 std.atomic.spinLoopHint();
@@ -556,7 +556,7 @@ pub const ArrayBufferData = struct {
         var spins: usize = 0;
         const mutex = &@constCast(self).lock;
         while (!mutex.tryLock()) : (spins += 1) {
-            if ((spins & 0xff) == 0) {
+            if ((spins & 0x3f) == 0x3f) {
                 std.Thread.yield() catch {};
             } else {
                 std.atomic.spinLoopHint();
@@ -2004,7 +2004,7 @@ pub const IterHelper = struct {
     pub fn lockState(self: *IterHelper) void {
         var spins: usize = 0;
         while (!self.lock.tryLock()) : (spins += 1) {
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
         gc_runtime.enterTraceSensitiveLock();
     }
@@ -3050,7 +3050,7 @@ pub const Object = struct {
         if (!element_locks_enabled.load(.acquire)) return false;
         var spins: usize = 0;
         while (!self.backing_lock.tryLock()) : (spins += 1) {
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
         object_profile.recordBackingLockAcquire(spins);
         // Concurrent tracing snapshots the cold pointer and its rare GC edges
@@ -3389,7 +3389,7 @@ pub const Object = struct {
         var spins: usize = 0;
         while (true) : (spins += 1) {
             if (observed & accessor_writer_bit != 0 or observed & accessor_reader_mask == accessor_reader_mask) {
-                if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+                if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
                 observed = cold.accessor_gate.load(.acquire);
                 continue;
             }
@@ -3418,7 +3418,7 @@ pub const Object = struct {
         std.debug.assert(previous & accessor_writer_bit == 0);
         var spins: usize = 0;
         while (cold.accessor_gate.load(.acquire) != accessor_writer_bit) : (spins += 1) {
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
     }
 
@@ -4781,7 +4781,7 @@ pub const Object = struct {
         var spins: usize = 0;
         const mutex = &self.property_lock;
         while (!mutex.tryLock()) : (spins += 1) {
-            if ((spins & 0xff) == 0) {
+            if ((spins & 0x3f) == 0x3f) {
                 std.Thread.yield() catch {};
             } else {
                 std.atomic.spinLoopHint();
@@ -4800,7 +4800,7 @@ pub const Object = struct {
         var spins: usize = 0;
         const mutex = &self.indexed_property_lock;
         while (!mutex.tryLock()) : (spins += 1) {
-            if ((spins & 0xff) == 0) {
+            if ((spins & 0x3f) == 0x3f) {
                 std.Thread.yield() catch {};
             } else {
                 std.atomic.spinLoopHint();
@@ -4861,7 +4861,7 @@ pub const Object = struct {
         var spins: usize = 0;
         const mutex = &self.elements_lock;
         while (!mutex.tryLock()) : (spins += 1) {
-            if ((spins & 0xff) == 0) {
+            if ((spins & 0x3f) == 0x3f) {
                 std.Thread.yield() catch {};
             } else {
                 std.atomic.spinLoopHint();

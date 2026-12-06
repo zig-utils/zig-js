@@ -772,7 +772,7 @@ pub const Shape = struct {
         var spins: usize = 0;
         while (!self.transition_lock.tryLock()) : (spins += 1) {
             if (self.findTransitionCached(name)) |child| return .{ .cached = child };
-            if ((spins & 0xff) == 0) {
+            if ((spins & 0x3f) == 0x3f) {
                 bumpShapeStat("transition_lock_yields");
                 std.Thread.yield() catch {};
             } else {

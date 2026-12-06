@@ -148,7 +148,7 @@ pub const Promise = struct {
             promise_profile.recordPromiseLockAcquire();
             var spins: usize = 0;
             while (!self.lock.tryLock()) : (spins += 1) {
-                if ((spins & 0xff) == 0) {
+                if ((spins & 0x3f) == 0x3f) {
                     promise_profile.recordPromiseLockYield();
                     std.Thread.yield() catch {};
                 } else {
@@ -411,7 +411,7 @@ pub const MicrotaskQueue = struct {
         promise_profile.recordMicrotaskLockAcquire();
         var spins: usize = 0;
         while (!self.lock.tryLock()) : (spins += 1) {
-            if ((spins & 0xff) == 0) {
+            if ((spins & 0x3f) == 0x3f) {
                 promise_profile.recordMicrotaskLockYield();
                 std.Thread.yield() catch {};
             } else std.atomic.spinLoopHint();
@@ -873,7 +873,7 @@ pub const Combine = struct {
     pub fn lockState(self: *Combine) void {
         var spins: usize = 0;
         while (!self.lock.tryLock()) : (spins += 1) {
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
         gc_runtime.enterTraceSensitiveLock();
     }

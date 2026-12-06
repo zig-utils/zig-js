@@ -507,7 +507,7 @@ var private_serialized_script_handles: CPrivateIdentityMapUnmanaged(PrivateSeria
 fn lockPrivateSerializedScripts() void {
     var spins: usize = 0;
     while (!private_serialized_script_lock.tryLock()) : (spins += 1) {
-        if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+        if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
     }
 }
 
@@ -540,14 +540,14 @@ fn takePrivateSerializedScript(raw: ?*anyopaque) ?PrivateSerializedScriptOwned {
 fn lockPrivateScriptExecutionContexts() void {
     var spins: usize = 0;
     while (!private_script_execution_contexts_lock.tryLock()) : (spins += 1) {
-        if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+        if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
     }
 }
 
 fn lockPrivateGlobalLifecycles() void {
     var spins: usize = 0;
     while (!private_global_lifecycles_lock.tryLock()) : (spins += 1) {
-        if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+        if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
     }
 }
 
@@ -1199,7 +1199,7 @@ const PrivateCPUProfiler = struct {
     fn acquire(self: *PrivateCPUProfiler) void {
         var spins: usize = 0;
         while (!self.lock.tryLock()) : (spins += 1) {
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
     }
 
@@ -7298,7 +7298,7 @@ fn privateBorrowedZigStringView(
 ) PrivateBunStringError!PrivateZigString {
     var spins: usize = 0;
     while (!group.zig_string_views_mutex.tryLock()) : (spins += 1) {
-        if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+        if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
     }
     defer group.zig_string_views_mutex.unlock();
     return privateInternZigStringView(&group.zig_string_views, bytes);
@@ -7313,7 +7313,10 @@ var private_global_zig_string_views: CPrivateStringMapUnmanaged(PrivateZigString
 var private_global_zig_string_views_mutex: std.atomic.Mutex = .unlocked;
 
 fn privateGlobalZigStringView(bytes: []const u8) PrivateBunStringError!PrivateZigString {
-    while (!private_global_zig_string_views_mutex.tryLock()) {}
+    var spins: usize = 0;
+    while (!private_global_zig_string_views_mutex.tryLock()) : (spins += 1) {
+        if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+    }
     defer private_global_zig_string_views_mutex.unlock();
     return privateInternZigStringView(&private_global_zig_string_views, bytes);
 }
@@ -14636,7 +14639,7 @@ fn privateCurrentJSCProcessOptions() PrivateJSCProcessOptions {
     if (state == 1 and private_jsc_initialization_owner.load(.acquire) != @as(u64, @intCast(std.Thread.getCurrentId()))) {
         var spins: usize = 0;
         while (state == 1) : (spins += 1) {
-            if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
             state = private_jsc_initialization_state.load(.acquire);
         }
     }
@@ -15259,7 +15262,7 @@ fn privateGroupApiLock(group: *CContextGroup) void {
     }
     var spins: usize = 0;
     while (!group.api_lock.tryLock()) : (spins += 1) {
-        if ((spins & 0xff) == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+        if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
     }
     group.api_lock_owner.store(me, .release);
     group.api_lock_depth = 1;
@@ -18021,7 +18024,7 @@ fn inspectorSession(ref: ZJSInspectorSessionRef) ?*CInspectorSession {
 fn lockPrivateInspectorSessions() void {
     var spins: usize = 0;
     while (!private_inspector_sessions_lock.tryLock()) : (spins += 1) {
-        if ((spins & 0xff) == 0)
+        if ((spins & 0x3f) == 0x3f)
             std.Thread.yield() catch {}
         else
             std.atomic.spinLoopHint();
