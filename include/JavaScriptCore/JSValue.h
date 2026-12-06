@@ -322,19 +322,29 @@ NS_CLASS_AVAILABLE(10_9, 7_0)
 */
 - (uint32_t)toUInt32;
 
+// ZigJSValue implements these conversions in the linked engine. Only the
+// system JavaScriptCore declarations depend on Apple's SDK availability.
+#if defined(ZIG_JS_OWNED_OBJC)
+#define ZJS_INT64_METHOD_AVAILABILITY
+#else
+#define ZJS_INT64_METHOD_AVAILABILITY API_AVAILABLE(macos(15.0), ios(18.0))
+#endif
+
 /*!
 @method
 @abstract Convert a JSValue to a <code>int64_t</code>.
 @discussion The JSValue is converted to an integer according to the rules specified by the JavaScript language. If the value is a BigInt, then the value is truncated to an <code>int64_t</code>.
 */
-- (int64_t)toInt64 API_AVAILABLE(macos(15.0), ios(18.0));
+- (int64_t)toInt64 ZJS_INT64_METHOD_AVAILABILITY;
 
 /*!
 @method
 @abstract Convert a JSValue to a <code>uint64_t</code>.
 @discussion The JSValue is converted to an integer according to the rules specified by the JavaScript language. If the value is a BigInt, then the value is truncated to a <code>uint64_t</code>.
 */
-- (uint64_t)toUInt64 API_AVAILABLE(macos(15.0), ios(18.0));
+- (uint64_t)toUInt64 ZJS_INT64_METHOD_AVAILABILITY;
+
+#undef ZJS_INT64_METHOD_AVAILABILITY
 
 /*!
 @method
