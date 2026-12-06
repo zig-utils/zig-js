@@ -4288,6 +4288,8 @@ pub fn relocateContextRoots(ctx: *ContextMod.Context, v: anytype) void {
         }
     }
     gc_relocation.rewriteValueSlot(v, &ctx.private_async_context);
+    gc_relocation.rewriteValueSlot(v, &ctx.re_legacy.input_owner);
+    gc_relocation.rewriteValueSlot(v, &ctx.re_legacy.match_owner);
     relocateEnv(&ctx.env, v);
 
     for (ctx.microtasks.pendingItems()) |*task| relocateMicrotask(task, v);
@@ -4682,6 +4684,8 @@ pub const Binding = struct {
         // queue traversal marks every intrusive node; `tracePromise` therefore
         // does not treat the overlaid rejection successor as an independent edge.
         ctx.realmLock();
+        markValue(v, ctx.re_legacy.input_owner);
+        markValue(v, ctx.re_legacy.match_owner);
         for ([_]?ContextMod.Context.PrivateExceptionRoot{ ctx.private_pending_exception_root, ctx.private_termination_exception_root }) |maybe_root| {
             if (maybe_root) |root| {
                 markValue(v, root.value.*);

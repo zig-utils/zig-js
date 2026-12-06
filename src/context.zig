@@ -4430,6 +4430,10 @@ pub const Context = struct {
     /// Root the actual aliases so both exception and value projections relocate.
     private_pending_exception_root: ?PrivateExceptionRoot = null,
     private_termination_exception_root: ?PrivateExceptionRoot = null,
+    /// Legacy Annex B RegExp static match state (`RegExp.input`, `RegExp.$&`,
+    /// `$1`..`$9`, etc.), persistent across `evaluate` calls for the realm and
+    /// synchronized with `realm_lock` under `parallel_js`.
+    re_legacy: interp.RegExpLegacy = .{},
     /// The value inherited by callbacks wrapped through Bun/Home's private
     /// AsyncContextFrame ABI. `undefined` is the exact inactive sentinel used
     /// by JSC. This realm-local slot is a precise root because a callback can
@@ -6089,6 +6093,7 @@ pub const Context = struct {
             .global_object = self.global_object,
             .this_value = Value.obj(self.global_object),
             .root_shape = self.root_shape,
+            .re_legacy_storage = &self.re_legacy,
             .microtasks = &self.microtasks,
             .next_ticks = &self.next_ticks,
             .unhandled_rejections = &self.unhandled_rejections,
@@ -49684,4 +49689,37 @@ fn legacyRegExpStaticsKeepSubject(allocator: std.mem.Allocator) anyerror!void {
             try std.testing.expect(ctx.runtimeHeapAccounting().collections > collections_before);
         }
     }
+}
+
+test "legacy RegExp statics persist across Context.evaluate calls and collections" {
+    const ctx = try Context.createWith(std.testing.allocator, .{
+        .enable_gc = true,
+        .enable_jit = false,
+        .heap_limit_bytes = 4 * 1024 * 1024,
+    });
+    defer ctx.destroy();
+
+    _ = try ctx.evaluate(
+        \\var LEFT = "xy".repeat(20);
+        \\var BODY = "a" + "b".repeat(1500);
+        \\/a(b+)/.exec(LEFT + BODY + "tail" + String(Date.now() % 1));
+    );
+    ctx.collectGarbage();
+    const first = try ctx.evaluate(
+        \\RegExp.input === LEFT + BODY + "tail0" &&
+        \\RegExp.lastMatch === BODY &&
+        \\RegExp.leftContext === LEFT &&
+        \\RegExp.rightContext === "tail0" &&
+        \\RegExp.$1 === "b".repeat(1500) &&
+        \\RegExp.lastParen === "b".repeat(1500)
+    );
+    try std.testing.expect(first.isBoolean() and first.asBool());
+
+    _ = try ctx.evaluate("RegExp.input = 'updated_' + 'q'.repeat(1000);");
+    ctx.collectGarbage();
+    const second = try ctx.evaluate(
+        \\RegExp.input === "updated_" + "q".repeat(1000) &&
+        \\RegExp.lastMatch === BODY
+    );
+    try std.testing.expect(second.isBoolean() and second.asBool());
 }

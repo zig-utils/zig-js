@@ -4670,6 +4670,10 @@ pub const Interpreter = struct {
     /// match, read by `RegExp.input`/`$_`/`lastMatch`/`$&`/`lastParen`/`$+`/
     /// `leftContext`/`$\``/`rightContext`/`$'`/`$1`..`$9`.
     re_legacy: RegExpLegacy = .{},
+    /// Realm-owned persistent RegExp legacy statics (`Context.re_legacy`).
+    /// When null (standalone Interpreter without Context), falls back to the
+    /// inline `re_legacy` field above.
+    re_legacy_storage: ?*RegExpLegacy = null,
     /// Compiled programs and matcher scratch are interpreter-local, freeable,
     /// and bounded together, shared by source and flags. Leases pin entries
     /// across reentrant callbacks, so a nested use of the same pattern gets
@@ -42563,7 +42567,10 @@ pub fn recordRegexpLegacyBorrowed(self: *Interpreter, subject: Value, input: []c
         if (cap.len > 0) last_paren = cap;
     }
     // Nothing above can fail after this point, so the statics change as one.
-    self.re_legacy = .{
+    const legacy = self.re_legacy_storage orelse &self.re_legacy;
+    self.lockRealm();
+    defer self.unlockRealm();
+    legacy.* = .{
         .input = input,
         .last_match = input[s..e],
         .left_context = input[0..s],
@@ -42592,22 +42599,34 @@ fn regexpLegacyGetter(comptime field: ReLegacyField) value.NativeFn {
             _ = args;
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             try regexpLegacyBrandCheck(self, this);
+            const legacy = self.re_legacy_storage orelse &self.re_legacy;
+            // Snapshot both the borrowed slice and its owning string cell under
+            // `realm_lock`, then root the owner across `Value.strAlloc` so a
+            // concurrent thread overwriting `ctx.re_legacy` cannot let GC free
+            // the backing bytes while we copy them.
+            var owner_slot = [_]Value{Value.undef()};
+            var roots = OperandRoots{ .values = &owner_slot, .previous = self.gc_operand_roots };
+            self.gc_operand_roots = &roots;
+            defer self.gc_operand_roots = roots.previous;
+            self.lockRealm();
             const s: []const u8 = switch (field) {
-                .input => self.re_legacy.input,
-                .last_match => self.re_legacy.last_match,
-                .last_paren => self.re_legacy.last_paren,
-                .left_context => self.re_legacy.left_context,
-                .right_context => self.re_legacy.right_context,
-                .g1 => self.re_legacy.groups[0],
-                .g2 => self.re_legacy.groups[1],
-                .g3 => self.re_legacy.groups[2],
-                .g4 => self.re_legacy.groups[3],
-                .g5 => self.re_legacy.groups[4],
-                .g6 => self.re_legacy.groups[5],
-                .g7 => self.re_legacy.groups[6],
-                .g8 => self.re_legacy.groups[7],
-                .g9 => self.re_legacy.groups[8],
+                .input => legacy.input,
+                .last_match => legacy.last_match,
+                .last_paren => legacy.last_paren,
+                .left_context => legacy.left_context,
+                .right_context => legacy.right_context,
+                .g1 => legacy.groups[0],
+                .g2 => legacy.groups[1],
+                .g3 => legacy.groups[2],
+                .g4 => legacy.groups[3],
+                .g5 => legacy.groups[4],
+                .g6 => legacy.groups[5],
+                .g7 => legacy.groups[6],
+                .g8 => legacy.groups[7],
+                .g9 => legacy.groups[8],
             };
+            owner_slot[0] = if (field == .input) legacy.input_owner else legacy.match_owner;
+            self.unlockRealm();
             return try Value.strAlloc(self.arena, s);
         }
     }.call;
@@ -42617,9 +42636,16 @@ fn regexpLegacyGetter(comptime field: ReLegacyField) value.NativeFn {
 fn regexpLegacyInputSetter(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     try regexpLegacyBrandCheck(self, this);
-    const subject = try self.toStringValue(if (args.len > 0) args[0] else Value.undef());
-    self.re_legacy.input_owner = subject; // published before `asWtf8` can allocate
-    self.re_legacy.input = try subject.asWtf8(self.arena);
+    var owner_slot = [_]Value{try self.toStringValue(if (args.len > 0) args[0] else Value.undef())};
+    var roots = OperandRoots{ .values = &owner_slot, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &roots;
+    defer self.gc_operand_roots = roots.previous;
+    const bytes = try owner_slot[0].asWtf8(self.arena);
+    const legacy = self.re_legacy_storage orelse &self.re_legacy;
+    self.lockRealm();
+    defer self.unlockRealm();
+    legacy.input_owner = owner_slot[0];
+    legacy.input = bytes;
     return Value.undef();
 }
 
