@@ -2441,6 +2441,7 @@ pub const GcCellBacking = struct {
     }
 
     pub fn unpublishCellAllocation(self: *GcCellBacking, allocation: *anyopaque, total: usize) void {
+        if (self.bulk_teardown) return;
         self.setCellPublished(total, allocation, false, no_realm);
         self.advanceStableIdentityEpoch();
     }

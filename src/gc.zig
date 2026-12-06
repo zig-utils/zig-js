@@ -228,15 +228,24 @@ pub fn traceObject(o: *Object, v: anytype) void {
     // tears the slice. Under stop-the-world (M1) / GIL-held incremental (M2)
     // marking the world is quiescent during the read, so we skip the lock.
     if (concurrent) o.lockProperties();
-    for (o.slotsItems(), 0..) |slot, slot_index| {
-        var shape = o.shape;
-        const name = while (shape) |current| : (shape = current.parent) {
-            if (current.name != null and current.slot == slot_index) break current.name.?;
-        } else null;
-        if (name) |property_name|
-            markValueProperty(v, property_name, slot)
-        else
-            markValue(v, slot);
+    const wants_property_names = comptime blk: {
+        const V = @TypeOf(v.*);
+        break :blk @hasDecl(V, "wants_property_names") and V.wants_property_names;
+    };
+    if (wants_property_names) {
+        for (o.slotsItems(), 0..) |slot, slot_index| {
+            if (!slot.isObject() and !slot.isString()) continue;
+            var shape = o.shape;
+            const name = while (shape) |current| : (shape = current.parent) {
+                if (current.name != null and current.slot == slot_index) break current.name.?;
+            } else null;
+            if (name) |property_name|
+                markValueProperty(v, property_name, slot)
+            else
+                markValue(v, slot);
+        }
+    } else {
+        for (o.slotsItems()) |slot| markValue(v, slot);
     }
     if (o.accessorsMap()) |acc| {
         var it = acc.valueIterator();

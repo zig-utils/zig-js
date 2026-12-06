@@ -1107,6 +1107,8 @@ const ReachabilityVisitor = struct {
         self.markEdge(.internal, .{ .string = name }, maybe_cell);
     }
 
+    pub const wants_property_names = true;
+
     pub fn markProperty(self: *ReachabilityVisitor, name: []const u8, maybe_cell: anytype) void {
         self.markEdge(.property, .{ .string = name }, maybe_cell);
     }
