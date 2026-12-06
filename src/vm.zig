@@ -1528,47 +1528,49 @@ pub inline fn getPropAtSite(
                 // probe rules out an own accessor `name`; misses
                 // try the prototype-chain entry, then a plain
                 // resolve that records one.
-                const ic = &chunk.ics[instruction];
-                if (ic.lookupSlotMode(o.shape, false)) |sl| {
-                    if (o.accessorsMap() == null or !o.hasOwnAccessorNamedUnlocked(name, siteNameBloom(ic, name))) {
+                if (chunk.icAt(instruction)) |ic| {
+                    if (ic.lookupSlotMode(o.shape, false)) |sl| {
+                        if (o.accessorsMap() == null or !o.hasOwnAccessorNamedUnlocked(name, siteNameBloom(ic, name))) {
+                            result = o.slotsItems()[sl];
+                            break :fast;
+                        }
+                    } else if (quickInheritedNamedGet(vm, ic, o, name)) |inherited| {
+                        result = inherited;
+                        if (builtin.is_test) _ = quick_named_inherited_hits.fetchAdd(1, .monotonic);
+                        break :fast;
+                    } else if (quickResolveNamedGet(vm, ic, o, name)) |resolved| {
+                        result = resolved;
+                        if (builtin.is_test) _ = quick_named_resolve_hits.fetchAdd(1, .monotonic);
+                        break :fast;
+                    }
+                }
+            } else if (!o.is_array and o.accessorsMap() == null) {
+                if (chunk.icAt(instruction)) |ic| {
+                    if (ic.lookupSlotMode(o.shape, parallel_sync)) |sl| {
                         result = o.slotsItems()[sl];
                         break :fast;
                     }
-                } else if (quickInheritedNamedGet(vm, ic, o, name)) |inherited| {
-                    result = inherited;
-                    if (builtin.is_test) _ = quick_named_inherited_hits.fetchAdd(1, .monotonic);
-                    break :fast;
-                } else if (quickResolveNamedGet(vm, ic, o, name)) |resolved| {
-                    result = resolved;
-                    if (builtin.is_test) _ = quick_named_resolve_hits.fetchAdd(1, .monotonic);
-                    break :fast;
-                }
-            } else if (!o.is_array and o.accessorsMap() == null) {
-                const ic = &chunk.ics[instruction];
-                if (ic.lookupSlotMode(o.shape, parallel_sync)) |sl| {
-                    result = o.slotsItems()[sl];
-                    break :fast;
-                }
-                if (o.shape) |sh| {
-                    if (sh.lookup(name)) |slot| {
-                        ic.recordMode(sh, slot, parallel_sync);
-                        result = o.slotsItems()[slot];
-                        break :fast;
+                    if (o.shape) |sh| {
+                        if (sh.lookup(name)) |slot| {
+                            ic.recordMode(sh, slot, parallel_sync);
+                            result = o.slotsItems()[slot];
+                            break :fast;
+                        }
                     }
                 }
             }
             // An own miss needs the full [[Get]] prototype walk.
         } else if (!parallel_sync and obj.isString()) {
-            if (quickStringNamedGet(vm, &chunk.ics[instruction], name)) |inherited| {
+            if (chunk.icAt(instruction)) |ic| if (quickStringNamedGet(vm, ic, name)) |inherited| {
                 result = inherited;
                 if (builtin.is_test) _ = quick_named_inherited_hits.fetchAdd(1, .monotonic);
                 break :fast;
-            }
+            };
         }
         var inherited_observation: ?interp.InheritedPropertyObservation = null;
         result = try vm.getPropertyObserved(obj, name, &inherited_observation); // arrays, strings, proto chain, null/undefined
         if (inherited_observation) |observation|
-            chunk.ics[instruction].recordInheritedMode(
+            if (chunk.icAt(instruction)) |ic| ic.recordInheritedMode(
                 observation.receiver_shape,
                 observation.holder_shape,
                 observation.slot,
@@ -1603,8 +1605,7 @@ fn quickArrayPrototypeData(
     defer if (parallel_sync) prototype.unlockProperties();
     if (!quickPropertyAccessAllowed(prototype)) return null;
     if (prototype.accessorsMap() != null) return null;
-    if (instruction >= chunk.ics.len) return null;
-    const ic = &chunk.ics[instruction];
+    const ic = chunk.icAt(instruction) orelse return null;
     const slot = ic.lookupSlotMode(prototype.shape, parallel_sync) orelse slot: {
         const shape = prototype.shape orelse return null;
         const resolved = shape.lookup(name) orelse return null;
@@ -2271,8 +2272,8 @@ inline fn quickPropertySlot(chunk: *Chunk, instruction: usize, object: *value.Ob
 
 inline fn quickPropertySlotMode(chunk: *Chunk, instruction: usize, object: *value.Object, parallel_sync: bool) ?usize {
     if (!quickPropertyAccessAllowed(object)) return null;
-    if (instruction >= chunk.ics.len) return null;
-    const slot: usize = @intCast(chunk.ics[instruction].lookupSlotMode(object.shape, parallel_sync) orelse return null);
+    const ic = chunk.icAt(instruction) orelse return null;
+    const slot: usize = @intCast(ic.lookupSlotMode(object.shape, parallel_sync) orelse return null);
     if (slot >= object.slotsItems().len) return null;
     return slot;
 }
@@ -7849,16 +7850,16 @@ fn optimizerLowersNatively(chunk: *const Chunk, pc: usize, inst: bc.Inst, parall
         .get_prop => {
             if (inst.a < chunk.names.items.len and std.mem.eql(u8, chunk.names.items[inst.a], "length"))
                 return true;
-            if (pc < chunk.ics.len) {
-                if (chunk.ics[pc].snapshotMode(parallel_ic)) |snap| {
+            if (chunk.icAt(pc)) |ic| {
+                if (ic.snapshotMode(parallel_ic)) |snap| {
                     if (snap.shapes[0] != null or snap.inherited_holder_shape != null) return true;
                 }
             }
             return false;
         },
         .set_prop => {
-            if (pc < chunk.ics.len) {
-                if (chunk.ics[pc].snapshotMode(parallel_ic)) |snap| {
+            if (chunk.icAt(pc)) |ic| {
+                if (ic.snapshotMode(parallel_ic)) |snap| {
                     if (snap.shapes[0] != null) return true;
                 }
             }
@@ -9671,19 +9672,19 @@ fn runChunk(
                 const object = obj.asObj();
                 const key = chunk.names.items[inst.a];
                 const base_shape = object.shape orelse vm.root_shape;
-                const cache = &chunk.ics[ip - 1];
-                if (cache.lookupLiteralTransitionMode(base_shape, parallel_sync)) |transition| {
+                const cache = chunk.icAt(ip - 1);
+                if (cache) |ic| if (ic.lookupLiteralTransitionMode(base_shape, parallel_sync)) |transition| {
                     if (try object.applyLiteralTransition(vm.arena, vm.root_shape, transition.shape, transition.slot, v, parallel_sync)) {
                         if (builtin.is_test) _ = quick_literal_transition_hits.fetchAdd(1, .monotonic);
                         inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
                         continue :sw inst.op;
                     }
-                }
+                };
                 try vm.defineLiteralDataProp(object, key, v);
-                if (object.shape) |child| {
+                if (cache) |ic| if (object.shape) |child| {
                     if (child.parent == base_shape and child.name != null and std.mem.eql(u8, child.name.?, key))
-                        cache.recordMode(child, child.slot, parallel_sync);
-                }
+                        ic.recordMode(child, child.slot, parallel_sync);
+                };
                 inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
@@ -10016,18 +10017,19 @@ fn runChunk(
                         defer if (parallel_sync) o.unlockProperties();
                         const plain_metadata = o.accessorsMap() == null and o.attrsMap() == null;
                         if (!o.is_array and (plain_metadata or !parallel_sync)) {
-                            const ic = &chunk.ics[ip - 1];
-                            const slot = ic.lookupSlotMode(o.shape, parallel_sync) orelse resolved: {
-                                const sh = o.shape orelse break :resolved null;
-                                const slot = sh.lookup(name) orelse break :resolved null;
-                                ic.recordMode(sh, slot, parallel_sync);
-                                break :resolved slot;
-                            };
-                            if (slot) |sl| if (plain_metadata or !o.hasOwnAccessorOrAttrNamedUnlocked(name, siteNameBloom(ic, name))) {
-                                gc_mod.barrierValueFrom(o, v); // IC fast-path slot store
-                                o.slotsItems()[sl] = v;
-                                break :fast;
-                            };
+                            if (chunk.icAt(ip - 1)) |ic| {
+                                const slot = ic.lookupSlotMode(o.shape, parallel_sync) orelse resolved: {
+                                    const sh = o.shape orelse break :resolved null;
+                                    const slot = sh.lookup(name) orelse break :resolved null;
+                                    ic.recordMode(sh, slot, parallel_sync);
+                                    break :resolved slot;
+                                };
+                                if (slot) |sl| if (plain_metadata or !o.hasOwnAccessorOrAttrNamedUnlocked(name, siteNameBloom(ic, name))) {
+                                    gc_mod.barrierValueFrom(o, v); // IC fast-path slot store
+                                    o.slotsItems()[sl] = v;
+                                    break :fast;
+                                };
+                            }
                         }
                     }
                     v = try nativeSetPropertyAtSite(vm, null, obj, name, v, vmEvaluationSite(chunk, ip));
@@ -18935,7 +18937,7 @@ test "vm: Thread restriction gates warmed native property artifacts" {
             _ = try chunk.emit(.ret, 0);
             try chunk.finalize();
             const shape = target.asObj().shape.?;
-            chunk.ics[property_ip].recordMode(shape, shape.lookup("value").?, parallel);
+            chunk.icAt(property_ip).?.recordMode(shape, shape.lookup("value").?, parallel);
             var compiled = try optimizer_compiler.compile(&chunk);
             defer compiled.deinit();
 
@@ -19003,7 +19005,7 @@ test "vm: Thread restriction guards warmed prototype holders without shape chang
         _ = try chunk.emit(.ret, 0);
         try chunk.finalize();
         const holder_shape = holder.asObj().shape.?;
-        chunk.ics[property_ip].recordInheritedMode(receiver.asObj().shape, holder_shape, holder_shape.lookup("value").?, parallel);
+        chunk.icAt(property_ip).?.recordInheritedMode(receiver.asObj().shape, holder_shape, holder_shape.lookup("value").?, parallel);
         var compiled = try optimizer_compiler.compile(&chunk);
         defer compiled.deinit();
         const callbacks = &optimizer_native_property_read_callbacks;
@@ -19072,7 +19074,7 @@ test "vm: optimizer native property cache guards polymorphic shapes and malforme
         try machine.setProp(object_value.asObj(), "value", Value.num(@floatFromInt(index + 10)));
         const shape = object_value.asObj().shape orelse return error.TestUnexpectedResult;
         const slot = shape.lookup("value") orelse return error.TestUnexpectedResult;
-        chunk.ics[1].recordMode(shape, slot, false);
+        chunk.icAt(1).?.recordMode(shape, slot, false);
     }
     var compiled = try optimizer_compiler.compile(&chunk);
     defer compiled.deinit();
@@ -19174,7 +19176,7 @@ test "vm: optimizer native property cache guards polymorphic shapes and malforme
     _ = try malformed_chunk.emit(.get_prop, malformed_name);
     _ = try malformed_chunk.emit(.ret, 0);
     try malformed_chunk.finalize();
-    malformed_chunk.ics[1].recordMode(objects[0].asObj().shape.?, std.math.maxInt(u32), false);
+    malformed_chunk.icAt(1).?.recordMode(objects[0].asObj().shape.?, std.math.maxInt(u32), false);
     var malformed = try optimizer_compiler.compile(&malformed_chunk);
     defer malformed.deinit();
     const malformed_operations = malformed.native_operations orelse return error.TestUnexpectedResult;
@@ -19253,7 +19255,7 @@ test "vm: optimizer reads attributed builtin namespace slots directly" {
     const property_ip = try chunk.emit(.get_prop, name);
     _ = try chunk.emit(.ret, 0);
     try chunk.finalize();
-    chunk.ics[property_ip].recordMode(shape, slot, false);
+    chunk.icAt(property_ip).?.recordMode(shape, slot, false);
     var compiled = try optimizer_compiler.compile(&chunk);
     defer compiled.deinit();
 
@@ -19422,7 +19424,7 @@ test "vm: optimizer inherited property cache serves a one-hop prototype read" {
 
     const receiver = try machine.newObject();
     receiver.asObj().setProtoAtomic(holder.asObj());
-    chunk.ics[1].recordInheritedMode(receiver.asObj().shape, holder_shape, holder_slot, false);
+    chunk.icAt(1).?.recordInheritedMode(receiver.asObj().shape, holder_shape, holder_slot, false);
 
     var compiled = try optimizer_compiler.compile(&chunk);
     defer compiled.deinit();
@@ -19470,7 +19472,7 @@ test "vm: optimizer inherited property cache yields to shadowing, chain edits, a
 
     const receiver = try machine.newObject();
     receiver.asObj().setProtoAtomic(holder.asObj());
-    chunk.ics[1].recordInheritedMode(receiver.asObj().shape, holder_shape, holder_slot, false);
+    chunk.icAt(1).?.recordInheritedMode(receiver.asObj().shape, holder_shape, holder_slot, false);
 
     var compiled = try optimizer_compiler.compile(&chunk);
     defer compiled.deinit();
@@ -20306,7 +20308,7 @@ test "vm: optimizer native property cache uses the shared write protocol" {
     _ = try chunk.emit(.ret, 0);
     try chunk.finalize();
     const shape = target.asObj().shape orelse return error.TestUnexpectedResult;
-    chunk.ics[2].recordMode(shape, shape.lookup("value") orelse return error.TestUnexpectedResult, true);
+    chunk.icAt(2).?.recordMode(shape, shape.lookup("value") orelse return error.TestUnexpectedResult, true);
     var compiled = try optimizer_compiler.compile(&chunk);
     defer compiled.deinit();
     var slots = [_]Value{ target, Value.num(9) };

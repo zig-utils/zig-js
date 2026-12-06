@@ -1026,9 +1026,13 @@ pub const Chunk = struct {
     /// Tagged-template AST nodes referenced by `template_object`; the VM asks the
     /// interpreter for the per-site cached+frozen strings object (GetTemplateObject).
     templates: std.ArrayListUnmanaged(*ast.Node) = .empty,
-    /// One inline cache per instruction, allocated by `finalize` once the code
-    /// stream is complete. Warm across runs of the same chunk.
+    /// Dense inline caches for property/literal opcodes (`.get_prop`,
+    /// `.set_prop`, `.init_prop`), indexed via `ic_slots[pc]`. Property-free
+    /// chunks allocate zero `InlineCache` entries.
     ics: []InlineCache = &.{},
+    /// Per-instruction index into `ics`, or `ic_slot_none` when an opcode does
+    /// not carry an inline cache. Empty when `ics.len == 0`.
+    ic_slots: []u32 = &.{},
     /// Instruction-local operand observations and adjacent byte-sized adaptive
     /// state for arithmetic/comparison sites. Keeping them separate from the
     /// coarse function result profile lets the optimizer retain Number-specialized
@@ -1081,11 +1085,42 @@ pub const Chunk = struct {
         return true;
     }
 
+    pub const ic_slot_none: u32 = std.math.maxInt(u32);
+
+    pub inline fn usesInlineCache(op: Op) bool {
+        return op == .get_prop or op == .set_prop or op == .init_prop;
+    }
+
+    pub inline fn icAt(self: *const Chunk, instruction: usize) ?*InlineCache {
+        if (instruction >= self.ic_slots.len) return null;
+        const slot = self.ic_slots[instruction];
+        return if (slot == ic_slot_none) null else &self.ics[slot];
+    }
+
     /// Allocate the inline-cache table. Call once after emitting all code.
     pub fn finalize(self: *Chunk) std.mem.Allocator.Error!void {
         self.inline_calls_safe = self.allowsInlineCalls();
-        self.ics = try self.arena.alloc(InlineCache, self.code.items.len);
-        @memset(self.ics, .{});
+        var ic_count: usize = 0;
+        for (self.code.items) |inst| {
+            if (usesInlineCache(inst.op)) ic_count += 1;
+        }
+        if (ic_count > 0) {
+            self.ic_slots = try self.arena.alloc(u32, self.code.items.len);
+            self.ics = try self.arena.alloc(InlineCache, ic_count);
+            @memset(self.ics, .{});
+            var next_ic: u32 = 0;
+            for (self.code.items, 0..) |inst, idx| {
+                if (usesInlineCache(inst.op)) {
+                    self.ic_slots[idx] = next_ic;
+                    next_ic += 1;
+                } else {
+                    self.ic_slots[idx] = ic_slot_none;
+                }
+            }
+        } else {
+            self.ic_slots = &.{};
+            self.ics = &.{};
+        }
         self.optimizer_binary_profiles = try self.arena.alloc(OptimizerBinaryProfile, self.code.items.len);
         @memset(self.optimizer_binary_profiles, .{});
         if (self.debug_sites.items.len > 0) {

@@ -1573,13 +1573,14 @@ pub fn lower(chunk: *const bc.Chunk, plan: *const optimizer.Plan, allocator: std
     @memset(native_property_caches, .{});
     const parallel_inline_caches = bc.ic_seqlock_enabled.load(.monotonic);
     for (native_operations, native_property_caches) |descriptor, *property_cache| {
-        if (descriptor.origin >= chunk.code.items.len or descriptor.origin >= chunk.ics.len) continue;
+        if (descriptor.origin >= chunk.code.items.len) continue;
         const instruction = chunk.code.items[descriptor.origin];
         const op = instruction.op;
         if (op != .get_prop and op != .set_prop) continue;
         if (instruction.a >= chunk.names.items.len) return error.UnsupportedChunk;
         const name = chunk.names.items[instruction.a];
-        const snapshot = chunk.ics[descriptor.origin].snapshotMode(parallel_inline_caches) orelse continue;
+        const ic = chunk.icAt(descriptor.origin) orelse continue;
+        const snapshot = ic.snapshotMode(parallel_inline_caches) orelse continue;
         for (snapshot.shapes, snapshot.slots, 0..) |maybe_shape, slot, cache_index| {
             const shape = maybe_shape orelse continue;
             if (shape.lookup(name) != slot) continue;
@@ -2647,12 +2648,13 @@ fn lowerRegionOsr(
     @memset(native_property_caches, .{});
     const parallel_inline_caches = bc.ic_seqlock_enabled.load(.monotonic);
     for (native_operations, native_property_caches) |descriptor, *property_cache| {
-        if (descriptor.origin >= chunk.code.items.len or descriptor.origin >= chunk.ics.len) continue;
+        if (descriptor.origin >= chunk.code.items.len) continue;
         const instruction = chunk.code.items[descriptor.origin];
         if (instruction.op != .get_prop and instruction.op != .set_prop) continue;
         if (instruction.a >= chunk.names.items.len) return error.UnsupportedChunk;
         const name = chunk.names.items[instruction.a];
-        const snapshot = chunk.ics[descriptor.origin].snapshotMode(parallel_inline_caches) orelse continue;
+        const ic = chunk.icAt(descriptor.origin) orelse continue;
+        const snapshot = ic.snapshotMode(parallel_inline_caches) orelse continue;
         for (snapshot.shapes, snapshot.slots, 0..) |maybe_shape, slot, cache_index| {
             const shape = maybe_shape orelse continue;
             if (shape.lookup(name) != slot) continue;
@@ -6664,7 +6666,7 @@ test "optimizer lowering publishes an executable named property read" {
     try chunk.finalize();
     const root_shape = try Shape.createRoot(arena.allocator());
     const observed_shape = try root_shape.transition("value");
-    chunk.ics[1].recordMode(observed_shape, observed_shape.slot, false);
+    chunk.icAt(1).?.recordMode(observed_shape, observed_shape.slot, false);
     var plan = try optimizer.build(&chunk, std.testing.allocator);
     defer plan.deinit();
     var program = try lower(&chunk, &plan, std.testing.allocator);
