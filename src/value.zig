@@ -652,7 +652,15 @@ pub fn writeArrayBufferBytes(dest_buf: *ArrayBufferData, dest_bytes: []u8, dest_
 }
 
 fn taOrdinaryReadRaw(buf: *const ArrayBufferData, bytes_: []u8, offset: usize, kind: TAKind) u64 {
-    if (!buf.is_shared) return buf.readUnordered(bytes_, offset, kind.byteSize(), .little);
+    if (!buf.is_shared) {
+        const p = bytes_.ptr + offset;
+        return switch (kind) {
+            .i8, .u8, .u8c => p[0],
+            .i16, .u16, .f16 => std.mem.readInt(u16, p[0..2], .little),
+            .i32, .u32, .f32 => std.mem.readInt(u32, p[0..4], .little),
+            .f64, .i64, .u64 => std.mem.readInt(u64, p[0..8], .little),
+        };
+    }
     const p = bytes_.ptr + offset;
     // ECMAScript IsNoTearConfiguration requires unordered integer TypedArray
     // elements (other than the one-byte clamped distinction) to be read as one
@@ -667,7 +675,13 @@ fn taOrdinaryReadRaw(buf: *const ArrayBufferData, bytes_: []u8, offset: usize, k
 
 fn taOrdinaryWriteRaw(buf: *const ArrayBufferData, bytes_: []u8, offset: usize, kind: TAKind, raw: u64) void {
     if (!buf.is_shared) {
-        buf.writeUnordered(bytes_, offset, kind.byteSize(), .little, raw);
+        const p = bytes_.ptr + offset;
+        switch (kind) {
+            .i8, .u8, .u8c => p[0] = @truncate(raw),
+            .i16, .u16, .f16 => std.mem.writeInt(u16, p[0..2], @truncate(raw), .little),
+            .i32, .u32, .f32 => std.mem.writeInt(u32, p[0..4], @truncate(raw), .little),
+            .f64, .i64, .u64 => std.mem.writeInt(u64, p[0..8], raw, .little),
+        }
         return;
     }
     const p = bytes_.ptr + offset;
@@ -716,8 +730,9 @@ test "ArrayBuffer ordinary shared accesses are host-race-free" {
 /// Read typed-array element `i` (within bounds, buffer attached) as a Number.
 pub fn taRead(ta: *const TypedArrayData, i: usize) Value {
     const buf = ta.buffer.arrayBuffer().?;
-    buf.lockBuffer();
-    defer buf.unlockBuffer();
+    const locked = buf.needsElementLock();
+    if (locked) buf.lockBuffer();
+    defer if (locked) buf.unlockBuffer();
     const bytes = buf.bytes();
     const off = ta.byte_offset + i * ta.kind.byteSize();
     // A resizable buffer may have shrunk below the view's cached length; reading
@@ -746,8 +761,9 @@ pub fn taRead(ta: *const TypedArrayData, i: usize) Value {
 /// sign-extended for BigInt64Array).
 pub fn taReadBig(ta: *const TypedArrayData, i: usize) i128 {
     const buf = ta.buffer.arrayBuffer().?;
-    buf.lockBuffer();
-    defer buf.unlockBuffer();
+    const locked = buf.needsElementLock();
+    if (locked) buf.lockBuffer();
+    defer if (locked) buf.unlockBuffer();
     const bytes = buf.bytes();
     const off = ta.byte_offset + i * ta.kind.byteSize();
     if (off + 8 > bytes.len) return 0;
@@ -762,8 +778,9 @@ pub fn taReadBig(ta: *const TypedArrayData, i: usize) i128 {
 /// Write a BigInt typed-array element `i` from an `i128` (the low 64 bits).
 pub fn taWriteBig(ta: *const TypedArrayData, i: usize, val: i128) void {
     const buf = ta.buffer.arrayBuffer().?;
-    buf.lockBuffer();
-    defer buf.unlockBuffer();
+    const locked = buf.needsElementLock();
+    if (locked) buf.lockBuffer();
+    defer if (locked) buf.unlockBuffer();
     const bytes = buf.bytes();
     const off = ta.byte_offset + i * ta.kind.byteSize();
     if (off + 8 > bytes.len) return;
@@ -775,7 +792,12 @@ pub fn taWriteBig(ta: *const TypedArrayData, i: usize, val: i128) void {
 fn taToInt(comptime T: type, num: f64) T {
     if (std.math.isNan(num) or std.math.isInf(num)) return 0;
     const bits = @bitSizeOf(T);
-    const two_pow: f64 = std.math.pow(f64, 2, @floatFromInt(bits));
+    if (bits <= 32) {
+        const min_v: f64 = @floatFromInt(std.math.minInt(T));
+        const max_v: f64 = @floatFromInt(std.math.maxInt(T));
+        if (num >= min_v and num <= max_v) return @intFromFloat(@trunc(num));
+    }
+    const two_pow: f64 = comptime std.math.pow(f64, 2, @floatFromInt(bits));
     var m = @mod(@trunc(num), two_pow); // wrap into [0, 2^bits)
     if (m < 0) m += two_pow;
     // For a signed target, map the upper half [2^(bits-1), 2^bits) to negatives.
@@ -787,8 +809,9 @@ fn taToInt(comptime T: type, num: f64) T {
 /// (integer wrap, Uint8Clamped rounding/clamping, float narrowing).
 pub fn taWrite(ta: *const TypedArrayData, i: usize, num: f64) void {
     const buf = ta.buffer.arrayBuffer().?;
-    buf.lockBuffer();
-    defer buf.unlockBuffer();
+    const locked = buf.needsElementLock();
+    if (locked) buf.lockBuffer();
+    defer if (locked) buf.unlockBuffer();
     const bytes = buf.bytes();
     const off = ta.byte_offset + i * ta.kind.byteSize();
     if (off + ta.kind.byteSize() > bytes.len) return; // shrunk resizable buffer

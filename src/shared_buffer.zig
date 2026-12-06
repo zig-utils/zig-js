@@ -50,10 +50,15 @@ pub const SharedBufferStorage = struct {
         std.debug.assert(cap >= byte_len);
         const self = try global_alloc.create(SharedBufferStorage);
         errdefer global_alloc.destroy(self);
-        const slab = try global_alloc.alloc(u8, @max(cap, 1));
-        @memset(slab, 0);
+        // `global_alloc` (`std.heap.page_allocator`) returns fresh anonymous
+        // OS pages which are already zero-filled on demand. Using `rawAlloc`
+        // bypasses both Debug-mode `0xaa` poisoning and an eager `@memset`,
+        // avoiding faulting gigabytes of physical RAM on large growable SABs.
+        const slab_len = @max(cap, 1);
+        const slab_ptr = global_alloc.rawAlloc(slab_len, .fromByteUnits(1), @returnAddress()) orelse
+            return error.OutOfMemory;
         self.* = .{
-            .slab = slab.ptr,
+            .slab = slab_ptr,
             .capacity = cap,
             .growable = max_byte_len != null,
             .byte_len = .init(byte_len),
@@ -86,7 +91,7 @@ pub const SharedBufferStorage = struct {
     pub fn release(self: *SharedBufferStorage) void {
         if (self.refcount.fetchSub(1, .release) == 1) {
             _ = self.refcount.load(.acquire);
-            global_alloc.free(self.slab[0..@max(self.capacity, 1)]);
+            global_alloc.rawFree(self.slab[0..@max(self.capacity, 1)], .fromByteUnits(1), @returnAddress());
             global_alloc.destroy(self);
         }
     }
