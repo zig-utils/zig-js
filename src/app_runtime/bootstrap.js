@@ -4,6 +4,8 @@
 (function initZigJsRuntime() {
   const z = globalThis.__zigjs;
   if (!z) throw new Error('zig-js-runtime native host bindings missing');
+  // Remove raw privileged host bindings from globalThis after bootstrap capture.
+  try { delete globalThis.__zigjs; } catch {}
 
   // --- console ---
   function fmtArg(v) {
@@ -84,6 +86,12 @@
             for (let i = 0; i < len; i++) out[i] = parseInt(input.slice(i * 2, i * 2 + 2), 16);
             return out;
           }
+          if (encoding === 'base64') {
+            const bin = atob(input.replace(/\s+/g, ''));
+            const out = new BufferPolyfill(bin.length);
+            for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+            return out;
+          }
           if (encoding === 'latin1' || encoding === 'binary') {
             const out = new BufferPolyfill(input.length);
             for (let i = 0; i < input.length; i++) out[i] = input.charCodeAt(i) & 0xff;
@@ -121,6 +129,11 @@
           let s = '';
           for (let i = 0; i < this.length; i++) s += this[i].toString(16).padStart(2, '0');
           return s;
+        }
+        if (encoding === 'base64') {
+          let bin = '';
+          for (let i = 0; i < this.length; i++) bin += String.fromCharCode(this[i]);
+          return btoa(bin);
         }
         if (encoding === 'latin1' || encoding === 'binary') {
           let s = '';
@@ -239,16 +252,22 @@
     existsSync: (p) => z.fsExists(String(p)),
     readFileSync: (p, opts) => {
       const enc = typeof opts === 'string' ? opts : opts?.encoding;
-      const content = z.fsReadFile(String(p));
-      return enc ? content : Buffer.from(content, 'utf8');
+      if (enc) return z.fsReadFile(String(p));
+      return Buffer.from(z.fsReadFileBase64(String(p)), 'base64');
     },
     writeFileSync: (p, data) => {
-      const str = typeof data === 'string' ? data : Buffer.from(data).toString('utf8');
-      z.fsWriteFile(String(p), str);
+      if (typeof data === 'string') {
+        z.fsWriteFile(String(p), data);
+      } else {
+        z.fsWriteFileBase64(String(p), Buffer.from(data).toString('base64'), false);
+      }
     },
     appendFileSync: (p, data) => {
-      const str = typeof data === 'string' ? data : Buffer.from(data).toString('utf8');
-      z.fsAppendFile(String(p), str);
+      if (typeof data === 'string') {
+        z.fsAppendFile(String(p), data);
+      } else {
+        z.fsWriteFileBase64(String(p), Buffer.from(data).toString('base64'), true);
+      }
     },
     mkdirSync: (p, opts) => z.fsMkdir(String(p), Boolean(opts && opts.recursive)),
     rmSync: (p, opts) => z.fsRm(String(p), Boolean(opts && opts.recursive), Boolean(opts && opts.force)),
@@ -267,7 +286,7 @@
     },
     constants: { F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1 },
     openSync: (p) => {
-      const content = Buffer.from(z.fsReadFile(String(p)), 'utf8');
+      const content = Buffer.from(z.fsReadFileBase64(String(p)), 'base64');
       const id = ++_nextFd;
       _openFds.set(id, { buf: content, pos: 0 });
       return id;
@@ -336,12 +355,22 @@
   osMod.default = osMod;
 
   // --- bun:sqlite ---
+  function reviveSqliteRow(row) {
+    if (!row || typeof row !== 'object') return row;
+    for (const k of Object.keys(row)) {
+      const v = row[k];
+      if (v && typeof v === 'object' && typeof v.__zigjsBlobBase64 === 'string') {
+        row[k] = Buffer.from(v.__zigjsBlobBase64, 'base64');
+      }
+    }
+    return row;
+  }
   class Statement {
     constructor(dbId, sql) { this._dbId = dbId; this._sql = sql; }
-    all(...params) { return JSON.parse(z.sqlQueryAll(this._dbId, this._sql, JSON.stringify(params))); }
+    all(...params) { return JSON.parse(z.sqlQueryAll(this._dbId, this._sql, JSON.stringify(params))).map(reviveSqliteRow); }
     get(...params) {
       const raw = z.sqlQueryGet(this._dbId, this._sql, JSON.stringify(params));
-      return raw === null ? null : JSON.parse(raw);
+      return raw === null ? null : reviveSqliteRow(JSON.parse(raw));
     }
     run(...params) { return JSON.parse(z.sqlRun(this._dbId, this._sql, JSON.stringify(params))); }
     finalize() {}
@@ -375,11 +404,22 @@
     randomBytes: (n) => Buffer.from(z.cryptoRandomBytesHex(Number(n)), 'hex'),
     createHash: (alg) => {
       if (String(alg).toLowerCase() !== 'sha256') throw new Error(`Unsupported hash algorithm: ${alg}`);
-      let chunks = '';
+      const parts = [];
+      let allStrings = true;
       return {
-        update(data) { chunks += typeof data === 'string' ? data : Buffer.from(data).toString('utf8'); return this; },
+        update(data) {
+          if (typeof data === 'string') {
+            parts.push(data);
+          } else {
+            allStrings = false;
+            parts.push(Buffer.from(data));
+          }
+          return this;
+        },
         digest(enc = 'hex') {
-          const hex = z.cryptoSha256Hex(chunks);
+          const hex = allStrings
+            ? z.cryptoSha256Hex(parts.join(''))
+            : z.cryptoSha256Base64(Buffer.concat(parts.map((p) => (typeof p === 'string' ? Buffer.from(p, 'utf8') : p))).toString('base64'));
           return enc === 'hex' ? hex : Buffer.from(hex, 'hex');
         },
       };
@@ -455,22 +495,31 @@
       exists: async () => fsMod.existsSync(filePath),
       text: async () => z.fsReadFile(String(filePath)),
       json: async () => JSON.parse(z.fsReadFile(String(filePath))),
-      arrayBuffer: async () => Buffer.from(z.fsReadFile(String(filePath))).buffer,
+      arrayBuffer: async () => {
+        const buf = Buffer.from(z.fsReadFileBase64(String(filePath)), 'base64');
+        return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+      },
     }),
     stdout: { __zigjsFd: 1 },
     stderr: { __zigjsFd: 2 },
     write: async (filePath, data) => {
-      const str = typeof data === 'string' ? data : Buffer.from(data).toString('utf8');
       if (filePath && typeof filePath === 'object' && filePath.__zigjsFd === 1) {
+        const str = typeof data === 'string' ? data : Buffer.from(data).toString('utf8');
         z.writeStdout(str);
         return str.length;
       }
       if (filePath && typeof filePath === 'object' && filePath.__zigjsFd === 2) {
+        const str = typeof data === 'string' ? data : Buffer.from(data).toString('utf8');
         z.writeStderr(str);
         return str.length;
       }
-      z.fsWriteFile(String(filePath), str);
-      return str.length;
+      if (typeof data === 'string') {
+        z.fsWriteFile(String(filePath), data);
+        return data.length;
+      }
+      const buf = Buffer.from(data);
+      z.fsWriteFileBase64(String(filePath), buf.toString('base64'), false);
+      return buf.byteLength;
     },
     spawnSync: (cmd, opts) => {
       const argv = Array.isArray(cmd) ? cmd : (cmd && cmd.cmd ? cmd.cmd : []);
@@ -493,7 +542,7 @@
       digest(enc) { return this._h.digest(enc); }
     },
     which: (bin) => {
-      const r = spawnSyncImpl(['/usr/bin/which', String(bin)], {});
+      const r = spawnSyncImpl(['which', '--', String(bin)], {});
       return r.exitCode === 0 ? r.stdout.toString().trim() || null : null;
     },
     serve: (options) => {
@@ -547,26 +596,47 @@
 
   // --- Timers & fetch ---
   let _nextTimer = 1;
-  globalThis.setTimeout = (fn) => { const id = _nextTimer++; Promise.resolve().then(() => { try { fn(); } catch {} }); return id; };
-  globalThis.clearTimeout = () => {};
+  const _cancelledTimers = new Set();
+  globalThis.setTimeout = (fn, _delay, ...args) => {
+    const id = _nextTimer++;
+    Promise.resolve().then(() => {
+      if (_cancelledTimers.delete(id)) return;
+      try { if (typeof fn === 'function') fn(...args); } catch {}
+    });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => { if (id !== undefined && id !== null) _cancelledTimers.add(id); };
   globalThis.setInterval = () => _nextTimer++;
-  globalThis.clearInterval = () => {};
+  globalThis.clearInterval = (id) => { if (id !== undefined && id !== null) _cancelledTimers.add(id); };
 
   globalThis.fetch = async (input, init = {}) => {
     const url = typeof input === 'string' ? input : (input && input.url ? input.url : String(input));
     const method = (init && init.method) || 'GET';
-    const args = ['/usr/bin/curl', '-sS', '-i', '-X', method, url];
+    const args = ['curl', '-sS', '-i', '-X', method];
     if (init && init.headers) {
       const entries = typeof init.headers.entries === 'function' ? [...init.headers.entries()] : Object.entries(init.headers);
       for (const [k, v] of entries) args.push('-H', `${k}: ${v}`);
     }
     if (init && init.body) args.push('--data-raw', String(init.body));
+    // `--` prevents a URL starting with `-` from injecting arbitrary curl flags.
+    args.push('--', url);
     const r = spawnSyncImpl(args, {});
     if (r.exitCode !== 0) throw new Error(`fetch failed: ${r.stderr.toString().trim()}`);
     const raw = r.stdout.toString('utf8');
-    const sep = raw.indexOf('\r\n\r\n');
-    const hdrPart = sep >= 0 ? raw.slice(0, sep) : '';
-    const bodyPart = sep >= 0 ? raw.slice(sep + 4) : raw;
+    // Skip interim responses (e.g. HTTP/1.1 100 Continue) to locate the final header block.
+    let offset = 0;
+    let hdrPart = '';
+    let bodyPart = raw;
+    while (true) {
+      const sep = raw.indexOf('\r\n\r\n', offset);
+      if (sep < 0) break;
+      const candidate = raw.slice(offset, sep);
+      if (!candidate.startsWith('HTTP/')) break;
+      hdrPart = candidate;
+      bodyPart = raw.slice(sep + 4);
+      offset = sep + 4;
+      if (!raw.slice(offset).startsWith('HTTP/')) break;
+    }
     const statusMatch = hdrPart.match(/^HTTP\/\S+\s+(\d+)/);
     const status = statusMatch ? parseInt(statusMatch[1], 10) : 200;
     const hdrs = new Headers();
@@ -595,8 +665,14 @@
     'url': { fileURLToPath: (u) => String(u).replace(/^file:\/\//, ''), pathToFileURL: (p) => new URL('file://' + p) },
     'node:util': { promisify: (fn) => (...args) => new Promise((res, rej) => fn(...args, (e, v) => e ? rej(e) : res(v))) },
     'util': { promisify: (fn) => (...args) => new Promise((res, rej) => fn(...args, (e, v) => e ? rej(e) : res(v))) },
-    'node:zlib': { deflateRawSync: (x) => x, inflateRawSync: (x) => x },
-    'zlib': { deflateRawSync: (x) => x, inflateRawSync: (x) => x },
+    'node:zlib': {
+      deflateRawSync: () => { throw new Error('node:zlib.deflateRawSync is not implemented in zig-js-runtime'); },
+      inflateRawSync: () => { throw new Error('node:zlib.inflateRawSync is not implemented in zig-js-runtime'); },
+    },
+    'zlib': {
+      deflateRawSync: () => { throw new Error('node:zlib.deflateRawSync is not implemented in zig-js-runtime'); },
+      inflateRawSync: () => { throw new Error('node:zlib.inflateRawSync is not implemented in zig-js-runtime'); },
+    },
   };
   globalThis.__zigjs_require = (spec) => {
     if (Object.prototype.hasOwnProperty.call(builtins, spec)) return builtins[spec];

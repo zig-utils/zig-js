@@ -20,6 +20,7 @@ const SQLITE_DONE: c_int = 101;
 const SQLITE_INTEGER: c_int = 1;
 const SQLITE_FLOAT: c_int = 2;
 const SQLITE_TEXT: c_int = 3;
+const SQLITE_BLOB: c_int = 4;
 const SQLITE_TRANSIENT: usize = @bitCast(@as(isize, -1));
 
 extern "c" fn sqlite3_open(filename: [*:0]const u8, ppDb: *?*Sqlite3) c_int;
@@ -40,6 +41,7 @@ extern "c" fn sqlite3_column_type(stmt: *Sqlite3Stmt, col: c_int) c_int;
 extern "c" fn sqlite3_column_int64(stmt: *Sqlite3Stmt, col: c_int) i64;
 extern "c" fn sqlite3_column_double(stmt: *Sqlite3Stmt, col: c_int) f64;
 extern "c" fn sqlite3_column_text(stmt: *Sqlite3Stmt, col: c_int) ?[*]const u8;
+extern "c" fn sqlite3_column_blob(stmt: *Sqlite3Stmt, col: c_int) ?[*]const u8;
 extern "c" fn sqlite3_column_bytes(stmt: *Sqlite3Stmt, col: c_int) c_int;
 extern "c" fn sqlite3_changes(db: *Sqlite3) c_int;
 extern "c" fn sqlite3_last_insert_rowid(db: *Sqlite3) i64;
@@ -56,10 +58,16 @@ extern "c" fn getppid() posix.pid_t;
 extern "c" fn realpath(path: [*:0]const u8, resolved: [*]u8) ?[*:0]u8;
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn sysconf(name: c_int) c_long;
-extern "c" fn usleep(usec: c_uint) c_int;
 extern "c" fn setsid() posix.pid_t;
 extern "c" fn time(tloc: ?*i64) i64;
 extern "c" fn inet_pton(af: c_int, src: [*:0]const u8, dst: *anyopaque) c_int;
+const TimeSpec = extern struct { tv_sec: isize, tv_nsec: isize };
+const SockTimeVal = extern struct { tv_sec: isize, tv_usec: if (builtin.os.tag == .macos) i32 else isize };
+const PollFd = extern struct { fd: c_int, events: i16, revents: i16 };
+const POLLIN: i16 = 0x0001;
+extern "c" fn nanosleep(req: *const TimeSpec, rem: ?*TimeSpec) c_int;
+extern "c" fn poll(fds: [*]PollFd, nfds: usize, timeout: c_int) c_int;
+extern "c" fn arc4random_buf(buf: [*]u8, nbytes: usize) void;
 
 extern var environ: [*:null]?[*:0]u8;
 
@@ -86,6 +94,14 @@ pub const RuntimeState = struct {
             _ = sqlite3_close(db_ptr.*);
         }
         self.sql_dbs.deinit(self.gpa);
+        if (self.pending_http_reply) |reply| {
+            self.gpa.free(reply);
+            self.pending_http_reply = null;
+        }
+        if (self.active_server_handler) |handler| {
+            if (self.context) |js_ctx| _ = js_ctx.unprotectValue(handler);
+            self.active_server_handler = null;
+        }
         if (self.active_server_fd >= 0) {
             _ = posix.close(self.active_server_fd);
             self.active_server_fd = -1;
@@ -102,6 +118,20 @@ fn interpFrom(ctx: *anyopaque) *Interpreter {
 fn argStr(self: *Interpreter, args: []const Value, idx: usize) HostError![]const u8 {
     if (idx >= args.len or args[idx].isUndefined() or args[idx].isNull()) return "";
     return self.toStringV(args[idx]);
+}
+
+/// Safely coerce an optional numeric JS argument to integer type `T`, clamping
+/// out-of-range values and returning `default` for non-finite/non-numeric inputs.
+fn argInt(comptime T: type, args: []const Value, idx: usize, default: T) T {
+    if (idx >= args.len or !args[idx].isNumber()) return default;
+    const raw = args[idx].asNum();
+    if (!std.math.isFinite(raw)) return default;
+    const tr = @trunc(raw);
+    const min_f: f64 = @floatFromInt(std.math.minInt(T));
+    const max_f: f64 = @floatFromInt(std.math.maxInt(T));
+    if (tr <= min_f) return std.math.minInt(T);
+    if (tr >= max_f) return std.math.maxInt(T);
+    return @intFromFloat(tr);
 }
 
 pub fn dupeZ(alloc: std.mem.Allocator, s: []const u8) ![:0]u8 {
@@ -138,7 +168,11 @@ fn writeAllFd(fd: c_int, data: []const u8) void {
     var off: usize = 0;
     while (off < data.len) {
         const n = posix.write(fd, data.ptr + off, data.len - off);
-        if (n <= 0) break;
+        if (n < 0) {
+            if (posix.errno(n) == .INTR) continue;
+            break;
+        }
+        if (n == 0) break;
         off += @intCast(n);
     }
 }
@@ -158,7 +192,7 @@ fn writeStderrFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value
 }
 
 fn exitFn(_: *anyopaque, _: Value, args: []const Value) HostError!Value {
-    const code: c_int = if (args.len > 0 and args[0].isNumber()) @intFromFloat(args[0].asNum()) else 0;
+    const code = argInt(c_int, args, 0, 0);
     posix.exit(code);
 }
 
@@ -286,7 +320,10 @@ pub fn readEntireFileAlloc(alloc: std.mem.Allocator, path_str: []const u8) ![]u8
     var buf: [16384]u8 = undefined;
     while (true) {
         const n = posix.read(fd, &buf, buf.len);
-        if (n < 0) return error.ReadFailed;
+        if (n < 0) {
+            if (posix.errno(n) == .INTR) continue;
+            return error.ReadFailed;
+        }
         if (n == 0) break;
         try out.appendSlice(alloc, buf[0..@intCast(n)]);
     }
@@ -299,6 +336,33 @@ fn fsReadFileFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value 
     const bytes = readEntireFileAlloc(g_state.gpa, p) catch return self.throwError("Error", "ENOENT: cannot read file");
     defer g_state.gpa.free(bytes);
     return try Value.strAlloc(self.arena, bytes);
+}
+
+fn fsReadFileBase64Fn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
+    const self = interpFrom(ctx);
+    const p = try argStr(self, args, 0);
+    const bytes = readEntireFileAlloc(g_state.gpa, p) catch return self.throwError("Error", "ENOENT: cannot read file");
+    defer g_state.gpa.free(bytes);
+    const enc_len = std.base64.standard.Encoder.calcSize(bytes.len);
+    const enc = g_state.gpa.alloc(u8, enc_len) catch return error.OutOfMemory;
+    defer g_state.gpa.free(enc);
+    _ = std.base64.standard.Encoder.encode(enc, bytes);
+    return try Value.strAlloc(self.arena, enc);
+}
+
+fn fsWriteFileBase64Fn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
+    const self = interpFrom(ctx);
+    const p = try argStr(self, args, 0);
+    const b64 = try argStr(self, args, 1);
+    const append = args.len > 2 and args[2].toBoolean();
+    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(b64) catch
+        return self.throwError("TypeError", "Invalid base64 payload");
+    const raw = g_state.gpa.alloc(u8, dec_len) catch return error.OutOfMemory;
+    defer g_state.gpa.free(raw);
+    std.base64.standard.Decoder.decode(raw, b64) catch
+        return self.throwError("TypeError", "Invalid base64 payload");
+    if (!writeFileMode(p, raw, append)) return self.throwError("Error", "EIO: failed to write file");
+    return Value.undef();
 }
 
 fn writeFileMode(path_str: []const u8, data: []const u8, append: bool) bool {
@@ -439,7 +503,7 @@ fn fsChmodFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
     const self = interpFrom(ctx);
     const p = try toZ(g_state.gpa, try argStr(self, args, 0));
     defer g_state.gpa.free(p);
-    const mode: posix.mode_t = if (args.len > 1 and args[1].isNumber()) @intFromFloat(args[1].asNum()) else 0o644;
+    const mode = argInt(posix.mode_t, args, 1, 0o644);
     if (chmod(p.ptr, mode) != 0) return self.throwError("Error", "chmod failed");
     return Value.undef();
 }
@@ -580,24 +644,48 @@ fn cryptoSha256HexFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!V
     return try Value.strAlloc(self.arena, &hex);
 }
 
-fn fillUrandom(buf: []u8) void {
+fn cryptoSha256Base64Fn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
+    const self = interpFrom(ctx);
+    const b64 = try argStr(self, args, 0);
+    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(b64) catch
+        return self.throwError("TypeError", "Invalid base64 payload");
+    const raw = g_state.gpa.alloc(u8, dec_len) catch return error.OutOfMemory;
+    defer g_state.gpa.free(raw);
+    std.base64.standard.Decoder.decode(raw, b64) catch
+        return self.throwError("TypeError", "Invalid base64 payload");
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    return try Value.strAlloc(self.arena, &hex);
+}
+
+fn fillEntropy(buf: []u8) !void {
+    if (buf.len == 0) return;
+    if (builtin.os.tag == .macos or builtin.os.tag == .freebsd or builtin.os.tag == .openbsd) {
+        arc4random_buf(buf.ptr, buf.len);
+        return;
+    }
     const fd = posix.open("/dev/urandom", .{ .ACCMODE = .RDONLY }, @as(posix.mode_t, 0));
-    if (fd < 0) return;
+    if (fd < 0) return error.EntropyUnavailable;
     defer _ = posix.close(fd);
     var off: usize = 0;
     while (off < buf.len) {
         const got = posix.read(fd, buf.ptr + off, buf.len - off);
-        if (got <= 0) break;
+        if (got < 0) {
+            if (posix.errno(got) == .INTR) continue;
+            return error.EntropyUnavailable;
+        }
+        if (got == 0) return error.EntropyUnavailable;
         off += @intCast(got);
     }
 }
 
 fn cryptoRandomBytesHexFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
     const self = interpFrom(ctx);
-    const n: usize = if (args.len > 0 and args[0].isNumber()) @intFromFloat(@max(0, args[0].asNum())) else 16;
+    const n: usize = argInt(u32, args, 0, 16);
     const raw = g_state.gpa.alloc(u8, n) catch return error.OutOfMemory;
     defer g_state.gpa.free(raw);
-    fillUrandom(raw);
+    fillEntropy(raw) catch return self.throwError("Error", "OS entropy unavailable");
     const hex = g_state.gpa.alloc(u8, n * 2) catch return error.OutOfMemory;
     defer g_state.gpa.free(hex);
     const lut = "0123456789abcdef";
@@ -611,7 +699,7 @@ fn cryptoRandomBytesHexFn(ctx: *anyopaque, _: Value, args: []const Value) HostEr
 fn cryptoRandomUUIDFn(ctx: *anyopaque, _: Value, _: []const Value) HostError!Value {
     const self = interpFrom(ctx);
     var b: [16]u8 = undefined;
-    fillUrandom(&b);
+    fillEntropy(&b) catch return self.throwError("Error", "OS entropy unavailable");
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     var buf: [36]u8 = undefined;
@@ -639,16 +727,53 @@ fn parseJsonStringArray(alloc: std.mem.Allocator, json_str: []const u8) !std.Arr
     return list;
 }
 
-fn drainPipe(alloc: std.mem.Allocator, fd: c_int) ![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer out.deinit(alloc);
+fn parseSpawnCwd(alloc: std.mem.Allocator, opts_json: []const u8) !?[:0]u8 {
+    if (opts_json.len == 0) return null;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, opts_json, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const cwd_val = parsed.value.object.get("cwd") orelse return null;
+    if (cwd_val != .string or cwd_val.string.len == 0) return null;
+    return try dupeZ(alloc, cwd_val.string);
+}
+
+/// Drain stdout and stderr concurrently with `poll()` so a child producing
+/// >64 KB on stderr before closing stdout cannot deadlock.
+fn drainTwoPipes(
+    alloc: std.mem.Allocator,
+    out_fd: c_int,
+    err_fd: c_int,
+    stdout_out: *std.ArrayListUnmanaged(u8),
+    stderr_out: *std.ArrayListUnmanaged(u8),
+) !void {
+    var fds = [2]PollFd{
+        .{ .fd = out_fd, .events = POLLIN, .revents = 0 },
+        .{ .fd = err_fd, .events = POLLIN, .revents = 0 },
+    };
+    var open_count: usize = 2;
     var buf: [4096]u8 = undefined;
-    while (true) {
-        const n = posix.read(fd, &buf, buf.len);
-        if (n <= 0) break;
-        try out.appendSlice(alloc, buf[0..@intCast(n)]);
+    while (open_count > 0) {
+        const ready = poll(&fds, fds.len, -1);
+        if (ready < 0) {
+            if (posix.errno(ready) == .INTR) continue;
+            break;
+        }
+        for (0..2) |idx| {
+            if (fds[idx].fd < 0 or fds[idx].revents == 0) continue;
+            const n = posix.read(fds[idx].fd, &buf, buf.len);
+            if (n < 0) {
+                if (posix.errno(n) == .INTR) continue;
+                fds[idx].fd = -1;
+                open_count -= 1;
+            } else if (n == 0) {
+                fds[idx].fd = -1;
+                open_count -= 1;
+            } else {
+                const target = if (idx == 0) stdout_out else stderr_out;
+                try target.appendSlice(alloc, buf[0..@intCast(n)]);
+            }
+        }
     }
-    return out.toOwnedSlice(alloc);
 }
 
 extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
@@ -656,12 +781,16 @@ extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_
 fn procSpawnSyncFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
     const self = interpFrom(ctx);
     const argv_json = try argStr(self, args, 0);
+    const opts_json = try argStr(self, args, 1);
     var argv_list = parseJsonStringArray(g_state.gpa, argv_json) catch return self.throwError("TypeError", "Invalid argv JSON");
     defer {
         for (argv_list.items) |item| g_state.gpa.free(item);
         argv_list.deinit(g_state.gpa);
     }
     if (argv_list.items.len == 0) return self.throwError("TypeError", "Empty argv");
+
+    const cwd_z = parseSpawnCwd(g_state.gpa, opts_json) catch return error.OutOfMemory;
+    defer if (cwd_z) |c| g_state.gpa.free(c);
 
     var c_argv = g_state.gpa.alloc(?[*:0]const u8, argv_list.items.len + 1) catch return error.OutOfMemory;
     defer g_state.gpa.free(c_argv);
@@ -670,9 +799,21 @@ fn procSpawnSyncFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Val
 
     var out_pipe: [2]c_int = undefined;
     var err_pipe: [2]c_int = undefined;
-    if (posix.pipe(&out_pipe) != 0 or posix.pipe(&err_pipe) != 0) return self.throwError("Error", "pipe failed");
+    if (posix.pipe(&out_pipe) != 0) return self.throwError("Error", "pipe failed");
+    if (posix.pipe(&err_pipe) != 0) {
+        _ = posix.close(out_pipe[0]);
+        _ = posix.close(out_pipe[1]);
+        return self.throwError("Error", "pipe failed");
+    }
 
     const pid = posix.fork();
+    if (pid < 0) {
+        _ = posix.close(out_pipe[0]);
+        _ = posix.close(out_pipe[1]);
+        _ = posix.close(err_pipe[0]);
+        _ = posix.close(err_pipe[1]);
+        return self.throwError("Error", "fork failed");
+    }
     if (pid == 0) {
         _ = posix.close(out_pipe[0]);
         _ = posix.close(err_pipe[0]);
@@ -680,29 +821,37 @@ fn procSpawnSyncFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Val
         _ = posix.dup2(err_pipe[1], 2);
         _ = posix.close(out_pipe[1]);
         _ = posix.close(err_pipe[1]);
+        if (cwd_z) |c| {
+            if (chdir(c.ptr) != 0) posix._exit(127);
+        }
         _ = execvp(c_argv[0].?, @ptrCast(c_argv.ptr));
         posix._exit(127);
     }
     _ = posix.close(out_pipe[1]);
     _ = posix.close(err_pipe[1]);
-    const stdout_bytes = drainPipe(g_state.gpa, out_pipe[0]) catch "";
-    defer if (stdout_bytes.len > 0) g_state.gpa.free(stdout_bytes);
-    const stderr_bytes = drainPipe(g_state.gpa, err_pipe[0]) catch "";
-    defer if (stderr_bytes.len > 0) g_state.gpa.free(stderr_bytes);
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stdout_buf.deinit(g_state.gpa);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer stderr_buf.deinit(g_state.gpa);
+    drainTwoPipes(g_state.gpa, out_pipe[0], err_pipe[0], &stdout_buf, &stderr_buf) catch {};
     _ = posix.close(out_pipe[0]);
     _ = posix.close(err_pipe[0]);
     var status: c_int = 0;
-    _ = posix.waitpid(pid, &status, 0);
+    while (true) {
+        const w = posix.waitpid(pid, &status, 0);
+        if (w < 0 and posix.errno(w) == .INTR) continue;
+        break;
+    }
     const exit_code: c_int = if ((status & 0x7f) == 0) (status >> 8) & 0xff else 128 + (status & 0x7f);
 
     var res: std.ArrayListUnmanaged(u8) = .empty;
     defer res.deinit(g_state.gpa);
-    const hdr = std.fmt.allocPrint(g_state.gpa, "{{\"exitCode\":{d},\"stdout\":", .{exit_code}) catch return error.OutOfMemory;
-    defer g_state.gpa.free(hdr);
+    var hdr_buf: [64]u8 = undefined;
+    const hdr = std.fmt.bufPrint(&hdr_buf, "{{\"exitCode\":{d},\"stdout\":", .{exit_code}) catch unreachable;
     try res.appendSlice(g_state.gpa, hdr);
-    try jsonEscapeAppend(g_state.gpa, &res, stdout_bytes);
+    try jsonEscapeAppend(g_state.gpa, &res, stdout_buf.items);
     try res.appendSlice(g_state.gpa, ",\"stderr\":");
-    try jsonEscapeAppend(g_state.gpa, &res, stderr_bytes);
+    try jsonEscapeAppend(g_state.gpa, &res, stderr_buf.items);
     try res.append(g_state.gpa, '}');
     return try Value.strAlloc(self.arena, res.items);
 }
@@ -710,36 +859,95 @@ fn procSpawnSyncFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Val
 fn procSpawnDetachedFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
     const self = interpFrom(ctx);
     const argv_json = try argStr(self, args, 0);
+    const opts_json = try argStr(self, args, 1);
     var argv_list = parseJsonStringArray(g_state.gpa, argv_json) catch return self.throwError("TypeError", "Invalid argv JSON");
     defer {
         for (argv_list.items) |item| g_state.gpa.free(item);
         argv_list.deinit(g_state.gpa);
     }
     if (argv_list.items.len == 0) return self.throwError("TypeError", "Empty argv");
+    const cwd_z = parseSpawnCwd(g_state.gpa, opts_json) catch return error.OutOfMemory;
+    defer if (cwd_z) |c| g_state.gpa.free(c);
+
     var c_argv = g_state.gpa.alloc(?[*:0]const u8, argv_list.items.len + 1) catch return error.OutOfMemory;
     defer g_state.gpa.free(c_argv);
     for (argv_list.items, 0..) |s, i| c_argv[i] = s.ptr;
     c_argv[argv_list.items.len] = null;
 
-    const pid = posix.fork();
-    if (pid == 0) {
-        _ = setsid();
-        _ = execvp(c_argv[0].?, @ptrCast(c_argv.ptr));
-        posix._exit(127);
+    // Double-fork so the detached grandchild is reparented to init (no zombies)
+    // while sending its real PID back to the parent over a pipe.
+    var pid_pipe: [2]c_int = undefined;
+    if (posix.pipe(&pid_pipe) != 0) return self.throwError("Error", "pipe failed");
+
+    const mid_pid = posix.fork();
+    if (mid_pid < 0) {
+        _ = posix.close(pid_pipe[0]);
+        _ = posix.close(pid_pipe[1]);
+        return self.throwError("Error", "fork failed");
     }
-    return Value.num(@floatFromInt(pid));
+    if (mid_pid == 0) {
+        _ = posix.close(pid_pipe[0]);
+        _ = setsid();
+        const grand_pid = posix.fork();
+        if (grand_pid == 0) {
+            _ = posix.close(pid_pipe[1]);
+            if (cwd_z) |c| {
+                if (chdir(c.ptr) != 0) posix._exit(127);
+            }
+            _ = execvp(c_argv[0].?, @ptrCast(c_argv.ptr));
+            posix._exit(127);
+        }
+        var pid_bytes: [@sizeOf(posix.pid_t)]u8 = undefined;
+        std.mem.writeInt(posix.pid_t, &pid_bytes, grand_pid, .little);
+        writeAllFd(pid_pipe[1], &pid_bytes);
+        _ = posix.close(pid_pipe[1]);
+        posix._exit(0);
+    }
+    _ = posix.close(pid_pipe[1]);
+    var pid_bytes: [@sizeOf(posix.pid_t)]u8 = std.mem.zeroes([@sizeOf(posix.pid_t)]u8);
+    var off: usize = 0;
+    while (off < pid_bytes.len) {
+        const n = posix.read(pid_pipe[0], pid_bytes[off..].ptr, pid_bytes.len - off);
+        if (n < 0) {
+            if (posix.errno(n) == .INTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        off += @intCast(n);
+    }
+    _ = posix.close(pid_pipe[0]);
+    var status: c_int = 0;
+    while (true) {
+        const w = posix.waitpid(mid_pid, &status, 0);
+        if (w < 0 and posix.errno(w) == .INTR) continue;
+        break;
+    }
+    const grand_pid = if (off == pid_bytes.len) std.mem.readInt(posix.pid_t, &pid_bytes, .little) else -1;
+    if (grand_pid < 0) return self.throwError("Error", "fork failed");
+    return Value.num(@floatFromInt(grand_pid));
 }
 
 fn procKillFn(_: *anyopaque, _: Value, args: []const Value) HostError!Value {
-    const pid: posix.pid_t = if (args.len > 0 and args[0].isNumber()) @intFromFloat(args[0].asNum()) else return Value.undef();
-    const sig: c_int = if (args.len > 1 and args[1].isNumber()) @intFromFloat(args[1].asNum()) else @intFromEnum(posix.SIG.TERM);
+    if (args.len == 0 or !args[0].isNumber() or !std.math.isFinite(args[0].asNum())) return Value.undef();
+    const pid = argInt(posix.pid_t, args, 0, 0);
+    const sig = argInt(c_int, args, 1, @intFromEnum(posix.SIG.TERM));
+    if (pid == 0 or sig < 0 or sig > 64) return Value.undef();
     _ = posix.kill(pid, @enumFromInt(sig));
     return Value.undef();
 }
 
 fn sleepMsFn(_: *anyopaque, _: Value, args: []const Value) HostError!Value {
-    const ms: u64 = if (args.len > 0 and args[0].isNumber()) @intFromFloat(@max(0, args[0].asNum())) else 0;
-    _ = usleep(@intCast(ms * 1000));
+    const ms: u64 = argInt(u64, args, 0, 0);
+    if (ms == 0) return Value.undef();
+    var req: TimeSpec = .{
+        .tv_sec = @intCast(@min(ms / 1000, @as(u64, std.math.maxInt(isize)))),
+        .tv_nsec = @intCast((ms % 1000) * 1_000_000),
+    };
+    var rem: TimeSpec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    while (nanosleep(&req, &rem) != 0) {
+        if (posix.errno(-1) != .INTR) break;
+        req = rem;
+    }
     return Value.undef();
 }
 
@@ -754,6 +962,7 @@ fn sqlOpenFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
         if (db) |d| _ = sqlite3_close(d);
         return self.throwError("Error", "sqlite3_open failed");
     }
+    errdefer _ = sqlite3_close(db.?);
     const id = g_state.next_sql_id;
     g_state.next_sql_id += 1;
     g_state.sql_dbs.put(g_state.gpa, id, db.?) catch return error.OutOfMemory;
@@ -761,14 +970,16 @@ fn sqlOpenFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
 }
 
 fn sqlCloseFn(_: *anyopaque, _: Value, args: []const Value) HostError!Value {
-    const id: u32 = if (args.len > 0 and args[0].isNumber()) @intFromFloat(args[0].asNum()) else return Value.undef();
+    const id = argInt(u32, args, 0, 0);
+    if (id == 0) return Value.undef();
     if (g_state.sql_dbs.fetchRemove(id)) |kv| _ = sqlite3_close(kv.value);
     return Value.undef();
 }
 
 fn sqlExecFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
     const self = interpFrom(ctx);
-    const id: u32 = if (args.len > 0 and args[0].isNumber()) @intFromFloat(args[0].asNum()) else return self.throwError("Error", "Invalid db id");
+    const id = argInt(u32, args, 0, 0);
+    if (id == 0) return self.throwError("Error", "Invalid db id");
     const db = g_state.sql_dbs.get(id) orelse return self.throwError("Error", "Database closed");
     const sql = try toZ(g_state.gpa, try argStr(self, args, 1));
     defer g_state.gpa.free(sql);
@@ -802,6 +1013,7 @@ fn bindJsonParams(alloc: std.mem.Allocator, stmt: *Sqlite3Stmt, params_json: []c
 fn appendRowJson(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), stmt: *Sqlite3Stmt) HostError!void {
     const cols = sqlite3_column_count(stmt);
     try out.append(alloc, '{');
+    var num_buf: [64]u8 = undefined;
     var i: c_int = 0;
     while (i < cols) : (i += 1) {
         if (i > 0) try out.append(alloc, ',');
@@ -810,20 +1022,35 @@ fn appendRowJson(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), stm
         try out.append(alloc, ':');
         switch (sqlite3_column_type(stmt, i)) {
             SQLITE_INTEGER => {
-                const s = std.fmt.allocPrint(alloc, "{d}", .{sqlite3_column_int64(stmt, i)}) catch return error.OutOfMemory;
-                defer alloc.free(s);
+                const s = std.fmt.bufPrint(&num_buf, "{d}", .{sqlite3_column_int64(stmt, i)}) catch unreachable;
                 try out.appendSlice(alloc, s);
             },
             SQLITE_FLOAT => {
-                const s = std.fmt.allocPrint(alloc, "{d}", .{sqlite3_column_double(stmt, i)}) catch return error.OutOfMemory;
-                defer alloc.free(s);
-                try out.appendSlice(alloc, s);
+                const f = sqlite3_column_double(stmt, i);
+                if (!std.math.isFinite(f)) {
+                    try out.appendSlice(alloc, "null");
+                } else {
+                    const s = std.fmt.bufPrint(&num_buf, "{d}", .{f}) catch unreachable;
+                    try out.appendSlice(alloc, s);
+                }
             },
             SQLITE_TEXT => {
                 const ptr = sqlite3_column_text(stmt, i);
-                const len: usize = @intCast(sqlite3_column_bytes(stmt, i));
+                const len: usize = @intCast(@max(0, sqlite3_column_bytes(stmt, i)));
                 const slice = if (ptr) |p| p[0..len] else "";
                 try jsonEscapeAppend(alloc, out, slice);
+            },
+            SQLITE_BLOB => {
+                const ptr = sqlite3_column_blob(stmt, i);
+                const len: usize = @intCast(@max(0, sqlite3_column_bytes(stmt, i)));
+                const slice = if (ptr) |p| p[0..len] else "";
+                const enc_len = std.base64.standard.Encoder.calcSize(slice.len);
+                const enc = alloc.alloc(u8, enc_len) catch return error.OutOfMemory;
+                defer alloc.free(enc);
+                _ = std.base64.standard.Encoder.encode(enc, slice);
+                try out.appendSlice(alloc, "{\"__zigjsBlobBase64\":\"");
+                try out.appendSlice(alloc, enc);
+                try out.appendSlice(alloc, "\"}");
             },
             else => try out.appendSlice(alloc, "null"),
         }
@@ -833,7 +1060,8 @@ fn appendRowJson(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), stm
 
 fn sqlQueryAllFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
     const self = interpFrom(ctx);
-    const id: u32 = if (args.len > 0 and args[0].isNumber()) @intFromFloat(args[0].asNum()) else return self.throwError("Error", "Invalid db id");
+    const id = argInt(u32, args, 0, 0);
+    if (id == 0) return self.throwError("Error", "Invalid db id");
     const db = g_state.sql_dbs.get(id) orelse return self.throwError("Error", "Database closed");
     const sql = try toZ(g_state.gpa, try argStr(self, args, 1));
     defer g_state.gpa.free(sql);
@@ -849,10 +1077,17 @@ fn sqlQueryAllFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value
     defer out.deinit(g_state.gpa);
     try out.append(g_state.gpa, '[');
     var first = true;
-    while (sqlite3_step(stmt.?) == SQLITE_ROW) {
-        if (!first) try out.append(g_state.gpa, ',');
-        first = false;
-        try appendRowJson(g_state.gpa, &out, stmt.?);
+    while (true) {
+        const rc = sqlite3_step(stmt.?);
+        if (rc == SQLITE_ROW) {
+            if (!first) try out.append(g_state.gpa, ',');
+            first = false;
+            try appendRowJson(g_state.gpa, &out, stmt.?);
+        } else if (rc == SQLITE_DONE) {
+            break;
+        } else {
+            return self.throwError("Error", std.mem.sliceTo(sqlite3_errmsg(db), 0));
+        }
     }
     try out.append(g_state.gpa, ']');
     return try Value.strAlloc(self.arena, out.items);
@@ -860,7 +1095,8 @@ fn sqlQueryAllFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value
 
 fn sqlQueryGetFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
     const self = interpFrom(ctx);
-    const id: u32 = if (args.len > 0 and args[0].isNumber()) @intFromFloat(args[0].asNum()) else return self.throwError("Error", "Invalid db id");
+    const id = argInt(u32, args, 0, 0);
+    if (id == 0) return self.throwError("Error", "Invalid db id");
     const db = g_state.sql_dbs.get(id) orelse return self.throwError("Error", "Database closed");
     const sql = try toZ(g_state.gpa, try argStr(self, args, 1));
     defer g_state.gpa.free(sql);
@@ -872,7 +1108,9 @@ fn sqlQueryGetFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value
     defer _ = sqlite3_finalize(stmt.?);
     bindJsonParams(g_state.gpa, stmt.?, params_json) catch return self.throwError("Error", "Invalid SQL params");
 
-    if (sqlite3_step(stmt.?) != SQLITE_ROW) return Value.nul();
+    const rc = sqlite3_step(stmt.?);
+    if (rc == SQLITE_DONE) return Value.nul();
+    if (rc != SQLITE_ROW) return self.throwError("Error", std.mem.sliceTo(sqlite3_errmsg(db), 0));
     var out: std.ArrayListUnmanaged(u8) = .empty;
     defer out.deinit(g_state.gpa);
     try appendRowJson(g_state.gpa, &out, stmt.?);
@@ -881,7 +1119,8 @@ fn sqlQueryGetFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value
 
 fn sqlRunFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
     const self = interpFrom(ctx);
-    const id: u32 = if (args.len > 0 and args[0].isNumber()) @intFromFloat(args[0].asNum()) else return self.throwError("Error", "Invalid db id");
+    const id = argInt(u32, args, 0, 0);
+    if (id == 0) return self.throwError("Error", "Invalid db id");
     const db = g_state.sql_dbs.get(id) orelse return self.throwError("Error", "Database closed");
     const sql = try toZ(g_state.gpa, try argStr(self, args, 1));
     defer g_state.gpa.free(sql);
@@ -895,10 +1134,10 @@ fn sqlRunFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
     const rc = sqlite3_step(stmt.?);
     if (rc != SQLITE_DONE and rc != SQLITE_ROW)
         return self.throwError("Error", std.mem.sliceTo(sqlite3_errmsg(db), 0));
-    const json = std.fmt.allocPrint(g_state.gpa, "{{\"changes\":{d},\"lastInsertRowid\":{d}}}", .{
+    var res_buf: [96]u8 = undefined;
+    const json = std.fmt.bufPrint(&res_buf, "{{\"changes\":{d},\"lastInsertRowid\":{d}}}", .{
         sqlite3_changes(db), sqlite3_last_insert_rowid(db),
-    }) catch return error.OutOfMemory;
-    defer g_state.gpa.free(json);
+    }) catch unreachable;
     return try Value.strAlloc(self.arena, json);
 }
 
@@ -924,7 +1163,7 @@ fn httpStopFn(_: *anyopaque, _: Value, _: []const Value) HostError!Value {
 fn httpServeFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
     const self = interpFrom(ctx);
     const hostname = try argStr(self, args, 0);
-    const port: u16 = if (args.len > 1 and args[1].isNumber()) @intFromFloat(@max(0, args[1].asNum())) else 0;
+    const port = argInt(u16, args, 1, 0);
     if (args.len < 3 or !args[2].isObject()) return self.throwError("TypeError", "httpServe requires handler function");
 
     const fd = posix.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
@@ -955,6 +1194,13 @@ fn httpServeFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
     _ = posix.getsockname(fd, @ptrCast(&bound_addr), &bound_len);
     const bound_port = std.mem.bigToNative(u16, bound_addr.port);
 
+    if (g_state.active_server_fd >= 0) {
+        _ = posix.close(g_state.active_server_fd);
+    }
+    if (g_state.active_server_handler) |old_handler| {
+        if (g_state.context) |js_ctx| _ = js_ctx.unprotectValue(old_handler);
+        g_state.active_server_handler = null;
+    }
     g_state.active_server_fd = fd;
     g_state.active_server_port = bound_port;
     g_state.active_server_stop = false;
@@ -970,6 +1216,23 @@ fn httpServeFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
     return obj;
 }
 
+const MAX_HTTP_REQ_BYTES: usize = 4 * 1024 * 1024;
+
+fn isValidHeaderToken(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |ch| {
+        if (ch <= 0x20 or ch == 0x7f or ch == ':') return false;
+    }
+    return true;
+}
+
+fn isSafeHeaderValue(s: []const u8) bool {
+    for (s) |ch| {
+        if (ch == '\r' or ch == '\n' or ch == 0) return false;
+    }
+    return true;
+}
+
 /// Drive the active `Bun.serve` accept loop until `server.stop()` is called.
 pub fn runHttpEventLoop(js_ctx: *js.Context) !void {
     while (g_state.active_server_fd >= 0 and !g_state.active_server_stop) {
@@ -979,6 +1242,10 @@ pub fn runHttpEventLoop(js_ctx: *js.Context) !void {
             continue;
         }
         defer _ = posix.close(client_fd);
+        // Bound client socket I/O so an idle/Slowloris peer cannot stall the server.
+        var tv = SockTimeVal{ .tv_sec = 10, .tv_usec = 0 };
+        _ = posix.setsockopt(client_fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, &tv, @sizeOf(SockTimeVal));
+        _ = posix.setsockopt(client_fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, &tv, @sizeOf(SockTimeVal));
         handleHttpClient(js_ctx, client_fd) catch {};
     }
 }
@@ -991,9 +1258,13 @@ fn handleHttpClient(js_ctx: *js.Context, client_fd: c_int) !void {
     var header_end: ?usize = null;
     var content_length: usize = 0;
 
-    while (req_buf.items.len < 4 * 1024 * 1024) {
+    while (req_buf.items.len < MAX_HTTP_REQ_BYTES) {
         const n = posix.read(client_fd, &chunk, chunk.len);
-        if (n <= 0) break;
+        if (n < 0) {
+            if (posix.errno(n) == .INTR) continue;
+            break;
+        }
+        if (n == 0) break;
         try req_buf.appendSlice(g_state.gpa, chunk[0..@intCast(n)]);
         if (header_end == null) {
             if (std.mem.indexOf(u8, req_buf.items, "\r\n\r\n")) |idx| {
@@ -1004,13 +1275,21 @@ fn handleHttpClient(js_ctx: *js.Context, client_fd: c_int) !void {
                 while (lines.next()) |line| {
                     if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
                         const v = std.mem.trim(u8, line["content-length:".len..], " \t");
-                        content_length = std.fmt.parseInt(usize, v, 10) catch 0;
+                        const parsed_len = std.fmt.parseInt(usize, v, 10) catch {
+                            writeAllFd(client_fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            return;
+                        };
+                        if (parsed_len > MAX_HTTP_REQ_BYTES) {
+                            writeAllFd(client_fd, "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            return;
+                        }
+                        content_length = parsed_len;
                     }
                 }
             }
         }
         if (header_end) |he| {
-            if (req_buf.items.len >= he + content_length) break;
+            if (req_buf.items.len - he >= content_length) break;
         }
     }
 
@@ -1038,10 +1317,8 @@ fn handleHttpClient(js_ctx: *js.Context, client_fd: c_int) !void {
     }
     try hdr_json.append(g_state.gpa, '}');
 
-    const body_slice = if (req_buf.items.len > he)
-        req_buf.items[he..@min(req_buf.items.len, he + content_length)]
-    else
-        "";
+    const avail = if (req_buf.items.len > he) req_buf.items.len - he else 0;
+    const body_slice = req_buf.items[he .. he + @min(avail, content_length)];
 
     const v_method = try js_ctx.createHostValue(.{ .string = method });
     defer _ = js_ctx.unprotectValue(v_method);
@@ -1049,7 +1326,10 @@ fn handleHttpClient(js_ctx: *js.Context, client_fd: c_int) !void {
     defer _ = js_ctx.unprotectValue(v_path);
     const v_hdrs = try js_ctx.createHostValue(.{ .string = hdr_json.items });
     defer _ = js_ctx.unprotectValue(v_hdrs);
-    const v_body = try js_ctx.createHostValue(.{ .string = body_slice });
+    const v_body = js_ctx.createHostValue(.{ .string = body_slice }) catch blk: {
+        // Non-UTF-8 binary request body: pass as Uint8Array instead of dropping the connection.
+        break :blk try js_ctx.createHostValue(.{ .typed_array = .{ .kind = .u8, .bytes = body_slice } });
+    };
     defer _ = js_ctx.unprotectValue(v_body);
 
     if (g_state.pending_http_reply) |old| {
@@ -1085,14 +1365,22 @@ fn writeJsonHttpResponse(client_fd: c_int, reply_json: []const u8) !void {
     };
     defer parsed.deinit();
 
+    if (parsed.value != .object) {
+        writeAllFd(client_fd, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
     const root = parsed.value.object;
-    const status_code: i64 = if (root.get("status")) |s| (if (s == .integer) s.integer else 200) else 200;
+    const raw_status: i64 = if (root.get("status")) |s| (if (s == .integer) s.integer else 200) else 200;
+    const status_code: u16 = if (raw_status >= 100 and raw_status <= 599) @intCast(raw_status) else 200;
     var owned_file_bytes: ?[]u8 = null;
     defer if (owned_file_bytes) |b| g_state.gpa.free(b);
     const body: []const u8 = blk: {
         if (root.get("filePath")) |fp| {
             if (fp == .string and fp.string.len > 0) {
-                owned_file_bytes = readEntireFileAlloc(g_state.gpa, fp.string) catch "";
+                owned_file_bytes = readEntireFileAlloc(g_state.gpa, fp.string) catch {
+                    writeAllFd(client_fd, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found");
+                    return;
+                };
                 break :blk owned_file_bytes.?;
             }
         }
@@ -1101,8 +1389,8 @@ fn writeJsonHttpResponse(client_fd: c_int, reply_json: []const u8) !void {
 
     var resp_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer resp_buf.deinit(g_state.gpa);
-    const status_line = try std.fmt.allocPrint(g_state.gpa, "HTTP/1.1 {d} OK\r\n", .{status_code});
-    defer g_state.gpa.free(status_line);
+    var status_buf: [64]u8 = undefined;
+    const status_line = std.fmt.bufPrint(&status_buf, "HTTP/1.1 {d} OK\r\n", .{status_code}) catch unreachable;
     try resp_buf.appendSlice(g_state.gpa, status_line);
 
     var has_ct = false;
@@ -1111,6 +1399,7 @@ fn writeJsonHttpResponse(client_fd: c_int, reply_json: []const u8) !void {
             var it = hdrs_val.object.iterator();
             while (it.next()) |kv| {
                 if (kv.value_ptr.* != .string) continue;
+                if (!isValidHeaderToken(kv.key_ptr.*) or !isSafeHeaderValue(kv.value_ptr.string)) continue;
                 if (std.ascii.eqlIgnoreCase(kv.key_ptr.*, "content-length")) continue;
                 if (std.ascii.eqlIgnoreCase(kv.key_ptr.*, "content-type")) has_ct = true;
                 try resp_buf.appendSlice(g_state.gpa, kv.key_ptr.*);
@@ -1121,8 +1410,8 @@ fn writeJsonHttpResponse(client_fd: c_int, reply_json: []const u8) !void {
         }
     }
     if (!has_ct) try resp_buf.appendSlice(g_state.gpa, "content-type: text/plain; charset=utf-8\r\n");
-    const cl = try std.fmt.allocPrint(g_state.gpa, "content-length: {d}\r\nconnection: close\r\n\r\n", .{body.len});
-    defer g_state.gpa.free(cl);
+    var cl_buf: [64]u8 = undefined;
+    const cl = std.fmt.bufPrint(&cl_buf, "content-length: {d}\r\nconnection: close\r\n\r\n", .{body.len}) catch unreachable;
     try resp_buf.appendSlice(g_state.gpa, cl);
     try resp_buf.appendSlice(g_state.gpa, body);
     writeAllFd(client_fd, resp_buf.items);
@@ -1155,7 +1444,9 @@ pub fn install(js_ctx: *js.Context, state: *RuntimeState) !void {
         .{ "envKeysJson", 0, envKeysJsonFn },
         .{ "fsExists", 1, fsExistsFn },
         .{ "fsReadFile", 1, fsReadFileFn },
+        .{ "fsReadFileBase64", 1, fsReadFileBase64Fn },
         .{ "fsWriteFile", 2, fsWriteFileFn },
+        .{ "fsWriteFileBase64", 3, fsWriteFileBase64Fn },
         .{ "fsAppendFile", 2, fsAppendFileFn },
         .{ "fsMkdir", 2, fsMkdirFn },
         .{ "fsRm", 3, fsRmFn },
@@ -1175,6 +1466,7 @@ pub fn install(js_ctx: *js.Context, state: *RuntimeState) !void {
         .{ "osCpuCount", 0, osCpuCountFn },
         .{ "osUptime", 0, osUptimeFn },
         .{ "cryptoSha256Hex", 1, cryptoSha256HexFn },
+        .{ "cryptoSha256Base64", 1, cryptoSha256Base64Fn },
         .{ "cryptoRandomBytesHex", 1, cryptoRandomBytesHexFn },
         .{ "cryptoRandomUUID", 0, cryptoRandomUUIDFn },
         .{ "procSpawnSync", 2, procSpawnSyncFn },

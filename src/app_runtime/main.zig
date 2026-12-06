@@ -19,26 +19,31 @@ const posix = std.c;
 
 extern "c" fn chmod(path: [*:0]const u8, mode: posix.mode_t) c_int;
 extern "c" fn _NSGetExecutablePath(buf: [*]u8, bufsize: *u32) c_int;
+extern "c" fn readlink(path: [*:0]const u8, buf: [*]u8, bufsiz: usize) isize;
+extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
 
 const TRAILER_MAGIC = "\x00ZIGJSAPP\x01"; // 10 bytes
 const TRAILER_SIZE: usize = TRAILER_MAGIC.len + 8 + 4; // 22 bytes
 
-fn writeStderr(msg: []const u8) void {
+fn writeFdAll(fd: c_int, msg: []const u8) void {
     var off: usize = 0;
     while (off < msg.len) {
-        const n = posix.write(2, msg.ptr + off, msg.len - off);
-        if (n <= 0) break;
+        const n = posix.write(fd, msg.ptr + off, msg.len - off);
+        if (n < 0) {
+            if (posix.errno(n) == .INTR) continue;
+            break;
+        }
+        if (n == 0) break;
         off += @intCast(n);
     }
 }
 
+fn writeStderr(msg: []const u8) void {
+    writeFdAll(2, msg);
+}
+
 fn writeStdout(msg: []const u8) void {
-    var off: usize = 0;
-    while (off < msg.len) {
-        const n = posix.write(1, msg.ptr + off, msg.len - off);
-        if (n <= 0) break;
-        off += @intCast(n);
-    }
+    writeFdAll(1, msg);
 }
 
 fn selfExecPath(alloc: std.mem.Allocator, argv0: []const u8) ![]u8 {
@@ -47,6 +52,12 @@ fn selfExecPath(alloc: std.mem.Allocator, argv0: []const u8) ![]u8 {
         var sz: u32 = buf.len;
         if (_NSGetExecutablePath(&buf, &sz) == 0) {
             return alloc.dupe(u8, std.mem.sliceTo(&buf, 0));
+        }
+    } else if (builtin.os.tag == .linux) {
+        var buf: [4096]u8 = undefined;
+        const n = readlink("/proc/self/exe", &buf, buf.len);
+        if (n > 0) {
+            return alloc.dupe(u8, buf[0..@intCast(n)]);
         }
     }
     return alloc.dupe(u8, argv0);
@@ -65,12 +76,23 @@ fn readEmbeddedPayload(alloc: std.mem.Allocator, exe_path: []const u8) ?[]u8 {
 
     var trailer: [TRAILER_SIZE]u8 = undefined;
     if (posix.lseek(fd, @intCast(total - TRAILER_SIZE), posix.SEEK.SET) < 0) return null;
-    if (posix.read(fd, &trailer, TRAILER_SIZE) != TRAILER_SIZE) return null;
+    {
+        var t_off: usize = 0;
+        while (t_off < TRAILER_SIZE) {
+            const n = posix.read(fd, trailer[t_off..].ptr, TRAILER_SIZE - t_off);
+            if (n < 0) {
+                if (posix.errno(n) == .INTR) continue;
+                return null;
+            }
+            if (n == 0) return null;
+            t_off += @intCast(n);
+        }
+    }
     if (!std.mem.eql(u8, trailer[0..TRAILER_MAGIC.len], TRAILER_MAGIC)) return null;
 
     const payload_len = std.mem.readInt(u64, trailer[TRAILER_MAGIC.len..][0..8], .little);
     const expected_crc = std.mem.readInt(u32, trailer[TRAILER_MAGIC.len + 8 ..][0..4], .little);
-    if (payload_len == 0 or payload_len + TRAILER_SIZE > total) return null;
+    if (payload_len == 0 or payload_len > total - TRAILER_SIZE) return null;
 
     const payload = alloc.alloc(u8, @intCast(payload_len)) catch return null;
     if (posix.lseek(fd, @intCast(total - TRAILER_SIZE - @as(usize, @intCast(payload_len))), posix.SEEK.SET) < 0) {
@@ -80,7 +102,12 @@ fn readEmbeddedPayload(alloc: std.mem.Allocator, exe_path: []const u8) ?[]u8 {
     var off: usize = 0;
     while (off < payload.len) {
         const n = posix.read(fd, payload.ptr + off, payload.len - off);
-        if (n <= 0) {
+        if (n < 0) {
+            if (posix.errno(n) == .INTR) continue;
+            alloc.free(payload);
+            return null;
+        }
+        if (n == 0) {
             alloc.free(payload);
             return null;
         }
@@ -103,7 +130,7 @@ fn compileStandalone(alloc: std.mem.Allocator, exe_path: []const u8, bundle_path
     var base_len = runtime_bytes.len;
     if (base_len >= TRAILER_SIZE and std.mem.eql(u8, runtime_bytes[base_len - TRAILER_SIZE .. base_len - TRAILER_SIZE + TRAILER_MAGIC.len], TRAILER_MAGIC)) {
         const prev_len = std.mem.readInt(u64, runtime_bytes[base_len - 12 ..][0..8], .little);
-        if (prev_len + TRAILER_SIZE <= base_len) base_len -= @as(usize, @intCast(prev_len)) + TRAILER_SIZE;
+        if (prev_len <= base_len - TRAILER_SIZE) base_len -= @as(usize, @intCast(prev_len)) + TRAILER_SIZE;
     }
 
     var trailer: [TRAILER_SIZE]u8 = undefined;
@@ -113,35 +140,60 @@ fn compileStandalone(alloc: std.mem.Allocator, exe_path: []const u8, bundle_path
 
     const out_z = try host.dupeZ(alloc, out_path);
     defer alloc.free(out_z);
-    const fd = posix.open(out_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(posix.mode_t, 0o755));
-    if (fd < 0) return error.CannotCreateOutput;
-    defer _ = posix.close(fd);
+    {
+        const fd = posix.open(out_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(posix.mode_t, 0o755));
+        if (fd < 0) return error.CannotCreateOutput;
+        defer _ = posix.close(fd);
 
-    inline for (.{ runtime_bytes[0..base_len], payload, trailer[0..] }) |slice| {
-        var off: usize = 0;
-        while (off < slice.len) {
-            const n = posix.write(fd, slice.ptr + off, slice.len - off);
-            if (n <= 0) return error.WriteFailed;
-            off += @intCast(n);
+        inline for (.{ runtime_bytes[0..base_len], payload, trailer[0..] }) |slice| {
+            var off: usize = 0;
+            while (off < slice.len) {
+                const n = posix.write(fd, slice.ptr + off, slice.len - off);
+                if (n < 0) {
+                    if (posix.errno(n) == .INTR) continue;
+                    return error.WriteFailed;
+                }
+                if (n == 0) return error.WriteFailed;
+                off += @intCast(n);
+            }
         }
     }
     _ = chmod(out_z.ptr, 0o755);
+    // Appending a trailer modifies the last signed Mach-O page on Apple Silicon;
+    // refresh the ad-hoc signature so macOS does not SIGKILL the output binary.
+    if (builtin.os.tag == .macos) {
+        const pid = posix.fork();
+        if (pid == 0) {
+            const devnull = posix.open("/dev/null", .{ .ACCMODE = .WRONLY }, @as(posix.mode_t, 0));
+            if (devnull >= 0) {
+                _ = posix.dup2(devnull, 1);
+                _ = posix.dup2(devnull, 2);
+                _ = posix.close(devnull);
+            }
+            const sign_argv = [_:null]?[*:0]const u8{ "/usr/bin/codesign", "--force", "--sign", "-", out_z.ptr, null };
+            _ = execvp("/usr/bin/codesign", &sign_argv);
+            posix._exit(127);
+        } else if (pid > 0) {
+            var status: c_int = 0;
+            _ = posix.waitpid(pid, &status, 0);
+        }
+    }
 }
 
 fn runSource(alloc: std.mem.Allocator, exe_path: []const u8, argv: []const []const u8, source: []const u8) !void {
-    var state = host.RuntimeState{
-        .gpa = alloc,
-        .argv = argv,
-        .exec_path = exe_path,
-    };
-    defer state.deinit();
-
     const js_ctx = try js.Context.createWith(alloc, .{
         .enable_gc = true,
         .enable_jit = true,
         .heap_limit_bytes = 256 * 1024 * 1024,
     });
     defer js_ctx.destroy();
+
+    var state = host.RuntimeState{
+        .gpa = alloc,
+        .argv = argv,
+        .exec_path = exe_path,
+    };
+    defer state.deinit();
 
     host.install(js_ctx, &state) catch |err| {
         if (js_ctx.exception) |exc| {
