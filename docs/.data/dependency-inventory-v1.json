@@ -69,6 +69,17 @@
       "runtime_semantics": "Provides the host C/C++ ABI only; no JavaScript implementation is imported."
     },
     {
+      "id": "platform-sqlite3",
+      "class": "standard_platform_interface",
+      "status": "allowed",
+      "scope": "standalone zig-js-runtime executable only",
+      "locator": "target system libsqlite3",
+      "pin": "selected target SDK/runtime",
+      "license": "platform supplied",
+      "affects_runtime_semantics": false,
+      "runtime_semantics": "Backs the optional zig-js-runtime CLI SQLite host binding; never linked into libzig-js."
+    },
+    {
       "id": "macos-sdk-foundation",
       "class": "standard_platform_interface",
       "status": "allowed",
@@ -183,8 +194,8 @@
       "class": "owner_maintained_pinned_tooling",
       "status": "allowed",
       "scope": "release publication bootstrap",
-      "locator": "home-lang/pantry/packages/action",
-      "pin": "home-lang/pantry 75b5d0d7e01f9d0ace56c20fcdc73aee0e1dc3b5",
+      "locator": "pantry-pm/pantry/packages/action",
+      "pin": "pantry-pm/pantry fada133db14e94ebc132d2519ea71c2f79f467ed",
       "license": "MIT",
       "affects_runtime_semantics": false,
       "runtime_semantics": "Owner-maintained release publication only; never part of libzig-js."
@@ -210,11 +221,12 @@
       { "name": "gc", "external": true, "edge": "zig-gc" },
       { "name": "js", "external": false },
       { "name": "private_abi_options", "external": false },
-      { "name": "wasm_test_options", "external": false }
+      { "name": "engine_options", "external": false }
     ],
     "build_links": [
       { "kind": "framework", "name": "Foundation", "count": 6, "edge": "macos-sdk-foundation" },
-      { "kind": "framework", "name": "JavaScriptCore", "count": 2, "edge": "system-javascriptcore" }
+      { "kind": "framework", "name": "JavaScriptCore", "count": 2, "edge": "system-javascriptcore" },
+      { "kind": "system_library", "name": "sqlite3", "count": 1, "edge": "platform-sqlite3" }
     ],
     "system_commands": [
       { "name": "xcrun", "count": 5, "edge": "macos-sdk-foundation" },
@@ -249,7 +261,7 @@
       { "name": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02", "count": 2, "edge": "ci-bootstrap-actions" },
       { "name": "stacksjs/action-releaser@e925e292fd97978624d41cb513d7b1a5e120d693", "count": 1, "edge": "ci-bootstrap-actions" },
       { "name": "pantry-pm/pantry/packages/action@4ad0cc7b728ba6dc295fcccf9b88240f9fe610c9", "count": 9, "edge": "pantry-docs-bootstrap" },
-      { "name": "home-lang/pantry/packages/action@75b5d0d7e01f9d0ace56c20fcdc73aee0e1dc3b5", "count": 1, "edge": "pantry-release-bootstrap" }
+      { "name": "pantry-pm/pantry/packages/action@fada133db14e94ebc132d2519ea71c2f79f467ed", "count": 1, "edge": "pantry-release-bootstrap" }
     ],
     "pinned_downloads": [
       { "url": "https://github.com/BurntSushi/ripgrep/releases/download/$RIPGREP_VERSION/ripgrep-$RIPGREP_VERSION-x86_64-unknown-linux-musl.tar.gz", "sha256": "1c9297be4a084eea7ecaedf93eb03d058d6faae29bbc57ecdaf5063921491599", "occurrences": 1, "edge": "pinned-ripgrep-bootstrap" },

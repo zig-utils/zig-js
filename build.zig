@@ -1697,9 +1697,10 @@ pub fn build(b: *std.Build) void {
     });
     tests.root_module.addOptions("private_abi_options", private_abi_options);
     tests.root_module.addOptions("engine_options", engine_options);
-    const wasm_test_options = b.addOptions();
-    wasm_test_options.addOption([]const u8, "threads_benchmark_source", @embedFile("bench/wasm_threads_comparison.js"));
-    tests.root_module.addOptions("wasm_test_options", wasm_test_options);
+    const wasm_threads_benchmark_mod = b.createModule(.{
+        .root_source_file = b.path("bench/wasm_threads_comparison.js"),
+    });
+    tests.root_module.addImport("wasm_threads_benchmark_source", wasm_threads_benchmark_mod);
     const run_tests = b.addRunArtifact(tests);
     run_tests.setEnvironmentVariable("TZ", "UTC");
     if (test_filter) |filter| {
@@ -1798,7 +1799,7 @@ pub fn build(b: *std.Build) void {
     });
     focused_jit_tests.root_module.addOptions("private_abi_options", private_abi_options);
     focused_jit_tests.root_module.addOptions("engine_options", engine_options);
-    focused_jit_tests.root_module.addOptions("wasm_test_options", wasm_test_options);
+    focused_jit_tests.root_module.addImport("wasm_threads_benchmark_source", wasm_threads_benchmark_mod);
     const run_focused_jit_tests = b.addRunArtifact(focused_jit_tests);
     // Imported production modules bring their transitive test declarations
     // into the linked artifact. Execute only JIT-owned namespaces by default;

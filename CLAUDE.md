@@ -155,8 +155,9 @@ declaring `pub const enable_intl`, `enable_wasm`, `enable_temporal` and
 `enable_legacy_encodings` as `bool` (all `true` for the default profile; the
 authoritative list is the `engine_options.addOption` calls in `build.zig`).
 Without it the root fails with `no module named 'engine_options'`. A filter
-that reaches a WebAssembly test also needs `wasm_test_options`, which only
-`zig build test` provides — keep probe filters off those names.
+that reaches a WebAssembly benchmark test also needs
+`wasm_threads_benchmark_source`, which `zig build test` attaches lazily — keep
+probe filters off those names.
 
 Zig's optimization and sanitizer options apply to the **next module
 declaration**. Put `-OReleaseSafe` or `-fsanitize-thread` before `-Mroot`, and
