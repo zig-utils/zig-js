@@ -63,7 +63,7 @@ pub fn isCandidate(chunk: *const Chunk) bool {
     if (chunk.arguments_slot != null) return false;
     if (constantResult(chunk) != null) return true;
     if (chunk.code.items.len == 0 or chunk.code.items.len > max_code_len or
-        chunk.local_count > max_slots or chunk.param_count > chunk.local_count)
+        chunk.local_count > numeric_local_register_capacity or chunk.param_count > chunk.local_count)
         return false;
     for (chunk.code.items) |inst| switch (inst.op) {
         .load_const,

@@ -4818,6 +4818,13 @@ fn emitDirectNamedPropertyWrite(
         try assembler.compareImmediate64(17, 0);
         try direct.addFallback(try assembler.branchConditionPlaceholder(.eq), false);
 
+        // Elide the C write-barrier call when storing an unboxed IEEE-754 Number.
+        try assembler.load64(10, 14, try slotOffset(descriptor.first_input + 1));
+        try assembler.movImmediate64(1, Value.number_box_mask);
+        try assembler.andRegister64(10, 10, 1);
+        try assembler.compareRegister64(10, 1);
+        const skip_prop_barrier = try assembler.branchConditionPlaceholder(.ne);
+
         try assembler.pushPair(8, 12);
         try assembler.pushPair(13, 14);
         try assembler.pushPair(15, 16);
@@ -4829,6 +4836,7 @@ fn emitDirectNamedPropertyWrite(
         try assembler.popPair(15, 16);
         try assembler.popPair(13, 14);
         try assembler.popPair(8, 12);
+        try assembler.patchConditionBranch(skip_prop_barrier, assembler.position());
 
         try assembler.load64(9, 14, try slotOffset(descriptor.first_input));
         try assembler.movImmediate64(10, Value.boxed_payload_mask);
@@ -4977,10 +4985,9 @@ fn emitDirectDenseArrayGuards(
 }
 
 fn emitDenseArrayElementAddress(assembler: *aarch64.Assembler, index_register: u5) !void {
+    comptime std.debug.assert(@sizeOf(Value) == 8);
     try assembler.load64(11, 10, try objectElementsByteOffset("items"));
-    try assembler.movImmediate64(17, @sizeOf(Value));
-    try assembler.multiply64(17, index_register, 17);
-    try assembler.addRegister64(11, 11, 17);
+    try assembler.addRegisterShiftedLeft64(11, 11, index_register, 3);
 }
 
 fn emitDirectDenseArrayRead(
@@ -5104,6 +5111,14 @@ fn emitDenseArrayWriteBarrier(
     try assembler.load64(17, 12, frameOffset("property_write_barrier"));
     try assembler.compareImmediate64(17, 0);
     try direct.addFallback(try assembler.branchConditionPlaceholder(.eq), false);
+
+    // Elide the C write-barrier call when storing an unboxed IEEE-754 Number.
+    try assembler.load64(1, 14, try slotOffset(value_input));
+    try assembler.movImmediate64(2, Value.number_box_mask);
+    try assembler.andRegister64(1, 1, 2);
+    try assembler.compareRegister64(1, 2);
+    const skip_dense_barrier = try assembler.branchConditionPlaceholder(.ne);
+
     try assembler.pushPair(8, 12);
     try assembler.pushPair(13, 14);
     try assembler.pushPair(15, 16);
@@ -5119,6 +5134,7 @@ fn emitDenseArrayWriteBarrier(
     try assembler.popPair(15, 16);
     try assembler.popPair(13, 14);
     try assembler.popPair(8, 12);
+    try assembler.patchConditionBranch(skip_dense_barrier, assembler.position());
 }
 
 const DenseAppendResult = enum { target, value, length };

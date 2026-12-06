@@ -79,7 +79,9 @@ pub const Assembler = struct {
         inline for (1..4) |halfword| {
             const shift: u6 = @intCast(halfword * 16);
             const part: u16 = @truncate(value >> shift);
-            try self.emit32(0xf280_0000 | (@as(u32, halfword) << 21) | (@as(u32, part) << 5) | rd);
+            if (part != 0) {
+                try self.emit32(0xf280_0000 | (@as(u32, halfword) << 21) | (@as(u32, part) << 5) | rd);
+            }
         }
     }
 
@@ -97,6 +99,10 @@ pub const Assembler = struct {
 
     pub fn addRegister64(self: *Assembler, rd: u5, rn: u5, rm: u5) error{NoSpace}!void {
         try self.emit32(0x8b00_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd);
+    }
+
+    pub fn addRegisterShiftedLeft64(self: *Assembler, rd: u5, rn: u5, rm: u5, shift: u6) error{NoSpace}!void {
+        try self.emit32(0x8b00_0000 | (@as(u32, rm) << 16) | (@as(u32, shift) << 10) | (@as(u32, rn) << 5) | rd);
     }
 
     pub fn subtractRegister64(self: *Assembler, rd: u5, rn: u5, rm: u5) error{NoSpace}!void {
@@ -469,6 +475,22 @@ test "AArch64 64-bit compare-and-branch encodings" {
     try std.testing.expectEqual(@as(u32, 0xb400_004a), std.mem.readInt(u32, assembler.bytes()[0..4], .little));
     try std.testing.expectEqual(@as(u32, 0xb500_002b), std.mem.readInt(u32, assembler.bytes()[4..8], .little));
     try std.testing.expectEqual(@as(u32, 0xd65f_03c0), std.mem.readInt(u32, assembler.bytes()[8..12], .little));
+}
+
+test "AArch64 compressed movImmediate64 and shifted add encodings" {
+    var storage: [16]u8 = undefined;
+    var assembler = Assembler.init(&storage);
+    try assembler.movImmediate64(17, 8);
+    try assembler.movImmediate64(10, 0xfff8_0000_0000_0000);
+    try assembler.addRegisterShiftedLeft64(11, 11, 0, 3);
+    try std.testing.expectEqual(@as(usize, 16), assembler.bytes().len);
+    // MOVZ X17, #8
+    try std.testing.expectEqual(@as(u32, 0xd280_0111), std.mem.readInt(u32, assembler.bytes()[0..4], .little));
+    // MOVZ X10, #0; MOVK X10, #0xfff8, LSL #48
+    try std.testing.expectEqual(@as(u32, 0xd280_000a), std.mem.readInt(u32, assembler.bytes()[4..8], .little));
+    try std.testing.expectEqual(@as(u32, 0xf2ff_ff0a), std.mem.readInt(u32, assembler.bytes()[8..12], .little));
+    // ADD X11, X11, X0, LSL #3
+    try std.testing.expectEqual(@as(u32, 0x8b00_0d6b), std.mem.readInt(u32, assembler.bytes()[12..16], .little));
 }
 
 test "AArch64 guarded unsigned remainder encodings" {
