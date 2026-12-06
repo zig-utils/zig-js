@@ -180,7 +180,7 @@ pub fn main() !void {
     // returned closure is created there.
     const tree_admissions_before = context.bytecodeAdmissionSnapshot().count(.program_policy_legacy_caller);
     const relocating = try context.evaluateProtected(
-        \\void "the legacy .caller text keeps this Script tree-walked";
+        \\if (false) (function() {}).caller;
         \\globalThis.hostedDiscard = [];
         \\for (var dead = 0; dead < 2048; dead = dead + 1)
         \\  hostedDiscard.push({ dead: dead, child: { marker: dead + 1 } });

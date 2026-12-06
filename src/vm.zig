@@ -261,7 +261,10 @@ const OperandStack = struct {
     pub const empty: OperandStack = .{};
 
     pub inline fn append(self: *OperandStack, allocator: std.mem.Allocator, item: Value) std.mem.Allocator.Error!void {
-        if (self.items.len == self.capacity) try self.grow(allocator);
+        if (self.items.len == self.capacity) {
+            @branchHint(.unlikely);
+            try self.grow(allocator);
+        }
         self.appendAssumeCapacity(item);
     }
 
@@ -9210,12 +9213,15 @@ fn runChunk(
                     if (quickGlobalBindingValue(chunk, ip - 1, vm)) |cached| {
                         try stack.append(stack_alloc, cached);
                         if (builtin.is_test) _ = quick_global_binding_hits.fetchAdd(1, .monotonic);
-                        continue;
+                        inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                        continue :sw inst.op;
                     }
                 }
                 const v = (try vm.resolveBindingValue(name, false)).value;
                 if (!parallel_sync) recordQuickGlobalBinding(chunk, ip - 1, vm, name);
                 try stack.append(stack_alloc, v);
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                continue :sw inst.op;
             },
             .load_local_mapped => try stack.append(stack_alloc, try executeLocalBinding(vm, frame.?, chunk, inst.*, Value.undef(), parallel_sync)),
             .load_var_or_undef => try stack.append(stack_alloc, (try executeEnvironmentBinding(vm, exec, chunk, inst.*, Value.undef())).value),
@@ -9355,7 +9361,14 @@ fn runChunk(
                 // ToNumeric then ±1 of the operand's own numeric type, matching
                 // the tree-walker's evalUpdate (so `"5"++` is 6, not "51", and a
                 // BigInt increments as a BigInt rather than TypeError-ing on `+1`).
-                try stack.append(stack_alloc, try applyUnaryEffect(vm, inst.op, stack.pop().?));
+                const operand = stack.pop().?;
+                const updated = if (operand.isNumber())
+                    Value.num(if (inst.op == .inc) operand.asNum() + 1 else operand.asNum() - 1)
+                else
+                    try applyUnaryEffect(vm, inst.op, operand);
+                try stack.append(stack_alloc, updated);
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                continue :sw inst.op;
             },
             .in_op => {
                 const r = stack.pop().?;
@@ -9438,6 +9451,8 @@ fn runChunk(
                         return result;
                     }
                 }
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                continue :sw inst.op;
             },
             .jump_env => {
                 unwindEnvironmentToDepth(vm, gen, exec, inst.b);
@@ -9660,7 +9675,8 @@ fn runChunk(
                 if (cache.lookupLiteralTransitionMode(base_shape, parallel_sync)) |transition| {
                     if (try object.applyLiteralTransition(vm.arena, vm.root_shape, transition.shape, transition.slot, v, parallel_sync)) {
                         if (builtin.is_test) _ = quick_literal_transition_hits.fetchAdd(1, .monotonic);
-                        continue;
+                        inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                        continue :sw inst.op;
                     }
                 }
                 try vm.defineLiteralDataProp(object, key, v);
@@ -9668,6 +9684,8 @@ fn runChunk(
                     if (child.parent == base_shape and child.name != null and std.mem.eql(u8, child.name.?, key))
                         cache.recordMode(child, child.slot, parallel_sync);
                 }
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                continue :sw inst.op;
             },
             .init_proto => {
                 const v = stack.pop().?;
@@ -9789,6 +9807,8 @@ fn runChunk(
                     }
                     try stack.append(stack_alloc, try nativeGetIndex(vm, obj, key));
                 }
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                continue :sw inst.op;
             },
             .super_get => {
                 // `super.name`: GetSuperBase = home_object.[[Prototype]]; read with
@@ -10013,6 +10033,8 @@ fn runChunk(
                     v = try nativeSetPropertyAtSite(vm, null, obj, name, v, vmEvaluationSite(chunk, ip));
                 }
                 try stack.append(stack_alloc, v); // assignment yields the value
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                continue :sw inst.op;
             },
             .set_index => {
                 const v = stack.pop().?;
@@ -10022,37 +10044,41 @@ fn runChunk(
                 // evaluated); `null[k] = v` throws before the key's `toString` runs.
                 if (obj.isNull() or obj.isUndefined())
                     return interp.throwNotAnObject(vm, obj, vmEvaluationSite(chunk, ip));
-                if (try quickTypedArrayStore(vm, obj, key, v)) |stored| {
-                    try stack.append(stack_alloc, stored);
-                    if (builtin.is_test) _ = quick_typed_array_store_hits.fetchAdd(1, .monotonic);
-                    continue;
+                fast_set_index: {
+                    if (try quickTypedArrayStore(vm, obj, key, v)) |stored| {
+                        try stack.append(stack_alloc, stored);
+                        if (builtin.is_test) _ = quick_typed_array_store_hits.fetchAdd(1, .monotonic);
+                        break :fast_set_index;
+                    }
+                    if (try quickArgumentsStore(vm, obj, key, v)) |stored| {
+                        try stack.append(stack_alloc, stored);
+                        if (builtin.is_test) _ = quick_arguments_store_hits.fetchAdd(1, .monotonic);
+                        break :fast_set_index;
+                    }
+                    if (try quickDenseArrayStore(vm, obj, key, v)) {
+                        if (builtin.is_test) _ = quick_dense_array_store_hits.fetchAdd(1, .monotonic);
+                        try stack.append(stack_alloc, v);
+                        break :fast_set_index;
+                    }
+                    if (try quickDenseArrayCreate(vm, obj, key, v)) {
+                        if (builtin.is_test) _ = quick_dense_array_create_hits.fetchAdd(1, .monotonic);
+                        try stack.append(stack_alloc, v);
+                        break :fast_set_index;
+                    }
+                    if (try quickSparseArrayStore(vm, obj, key, v)) |stored| {
+                        if (builtin.is_test) _ = quick_sparse_array_store_hits.fetchAdd(1, .monotonic);
+                        try stack.append(stack_alloc, stored);
+                        break :fast_set_index;
+                    }
+                    if (try quickSparseArrayCreate(vm, obj, key, v)) {
+                        if (builtin.is_test) _ = quick_sparse_array_create_hits.fetchAdd(1, .monotonic);
+                        try stack.append(stack_alloc, v);
+                        break :fast_set_index;
+                    }
+                    try stack.append(stack_alloc, try nativeSetIndex(vm, obj, key, v));
                 }
-                if (try quickArgumentsStore(vm, obj, key, v)) |stored| {
-                    try stack.append(stack_alloc, stored);
-                    if (builtin.is_test) _ = quick_arguments_store_hits.fetchAdd(1, .monotonic);
-                    continue;
-                }
-                if (try quickDenseArrayStore(vm, obj, key, v)) {
-                    if (builtin.is_test) _ = quick_dense_array_store_hits.fetchAdd(1, .monotonic);
-                    try stack.append(stack_alloc, v);
-                    continue;
-                }
-                if (try quickDenseArrayCreate(vm, obj, key, v)) {
-                    if (builtin.is_test) _ = quick_dense_array_create_hits.fetchAdd(1, .monotonic);
-                    try stack.append(stack_alloc, v);
-                    continue;
-                }
-                if (try quickSparseArrayStore(vm, obj, key, v)) |stored| {
-                    if (builtin.is_test) _ = quick_sparse_array_store_hits.fetchAdd(1, .monotonic);
-                    try stack.append(stack_alloc, stored);
-                    continue;
-                }
-                if (try quickSparseArrayCreate(vm, obj, key, v)) {
-                    if (builtin.is_test) _ = quick_sparse_array_create_hits.fetchAdd(1, .monotonic);
-                    try stack.append(stack_alloc, v);
-                    continue;
-                }
-                try stack.append(stack_alloc, try nativeSetIndex(vm, obj, key, v));
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                continue :sw inst.op;
             },
             .super_set_from => {
                 const v = stack.pop().?;
@@ -10600,12 +10626,54 @@ fn runChunk(
                 const args = stack.items[base..];
                 const this_val = stack.items[base - 1];
                 const callee = stack.items[base - 2];
-                const fast_array_push = try vm.tryFastArrayPush(callee, this_val, args);
-                const res = fast_array_push orelse blk: {
-                    break :blk try callValue(vm, callee, args, this_val, vmCallSite(chunk, ip));
-                };
-                if (builtin.is_test and fast_array_push != null)
-                    _ = quick_array_push_hits.fetchAdd(1, .monotonic);
+                if (try vm.tryFastArrayPush(callee, this_val, args)) |res| {
+                    if (builtin.is_test)
+                        _ = quick_array_push_hits.fetchAdd(1, .monotonic);
+                    stack.shrinkRetainingCapacity(base - 2);
+                    try stack.append(stack_alloc, res);
+                    continue;
+                }
+                // Mirror `.call`: under the heap-activation trampoline, plain JS
+                // method calls push a heap activation (or run a non-recursing
+                // native leaf that ignores `this`) instead of recursing on the
+                // host C stack.
+                if (vm.driver_active) {
+                    if (jsChunkFn(callee)) |func| {
+                        if (vm.jit_owner != null and !debug_execution) {
+                            if (try tryRunNativeLeafCall(vm, func, args)) |result| {
+                                stack.shrinkRetainingCapacity(base - 2);
+                                try stack.append(stack_alloc, result);
+                                continue;
+                            }
+                        }
+                        const act = try buildActivation(vm, func, func.compiledChunk().?, args, this_val, Value.undef());
+                        act.result_base = base - 2;
+                        stack.shrinkRetainingCapacity(base - 2);
+                        exec.acc = acc;
+                        exec.ip = ip;
+                        vm.pending_activation = act;
+                        return acc;
+                    }
+                }
+                if (!debug_execution) {
+                    if (jsChunkFn(callee)) |func| {
+                        if (try tryRunNativeDirectCall(vm, func, args)) |result| {
+                            stack.shrinkRetainingCapacity(base - 2);
+                            try stack.append(stack_alloc, result);
+                            continue;
+                        }
+                        if (!parallel_sync and func.compiledChunk().?.inline_calls_safe and !vm.vm_inline_calls_disabled) {
+                            const result = if (vm.vm_inline_call_depth < inline_call_depth_limit)
+                                try runInlineFunction(vm, func, func.compiledChunk().?, args, this_val, Value.undef())
+                            else
+                                try callValueWithInlineCallsDisabled(vm, callee, args, this_val, vmCallSite(chunk, ip));
+                            stack.shrinkRetainingCapacity(base - 2);
+                            try stack.append(stack_alloc, result);
+                            continue;
+                        }
+                    }
+                }
+                const res = try callValue(vm, callee, args, this_val, vmCallSite(chunk, ip));
                 stack.shrinkRetainingCapacity(base - 2);
                 try stack.append(stack_alloc, res);
             },

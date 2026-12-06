@@ -3490,6 +3490,12 @@ pub const Function = struct {
     /// (`compiler.LazyFunction`): `chunk` is null until `vm.lazyChunk`
     /// compiles it or moves this closure to the tree-walker.
     lazy_template: ?*bc.FnTemplate = null,
+    /// Retained AST node when a tree-walked plain function was skipped only by
+    /// the cold policy filter (`.plain_policy_not_candidate`). Cleared once
+    /// hotness tier-up compiles or permanently rejects the function.
+    deferred_policy_ast: std.atomic.Value(?*const ast.FunctionNode) = .init(null),
+    /// Tree-walker invocation counter for hotness-based VM tier-up.
+    tree_walk_calls: std.atomic.Value(u32) = .init(0),
     /// VM closure capture: the defining function's address-stable frame
     /// (type-erased `*vm.Frame`), used to resolve upvalues. Null at top level.
     frame: ?*anyopaque = null,
@@ -8814,7 +8820,11 @@ pub const Interpreter = struct {
         // lowerable function here even when it is too cold/simple for automatic
         // admission. Genuine compiler barriers remain causal rejections below.
         if (self.call_state.bytecode_execution_mode != .required)
-            if (plainFunctionPolicyRejection(fnode)) |reason| return reason;
+            if (plainFunctionPolicyRejection(fnode)) |reason| {
+                if (reason == .plain_policy_not_candidate)
+                    func.deferred_policy_ast.store(fnode, .release);
+                return reason;
+            };
         return switch (Compiler.admitPlainFunction(self.arena, fnode) catch |err| return self.compileAdmissionFailed(err)) {
             .compiled => |code| blk: {
                 @atomicStore(?*bc.Chunk, &func.chunk, code.chunk, .release);
@@ -8862,7 +8872,9 @@ pub const Interpreter = struct {
         if (fnode.requires_tree_walk_class_constructor) return .plain_policy_class_constructor_semantics;
         if (fnode.is_derived_class_constructor) return null;
         if (fnode.class_instance_initializers.len != 0) return null;
-        if (fnode.is_strict) return if (fnode.uses_direct_eval or sourceMayHaveTailCall(fnode.source) or std.mem.indexOfScalar(u8, fnode.source, '.') != null)
+        if (fnode.is_strict) return if (fnode.uses_direct_eval or sourceMayHaveTailCall(fnode.source) or
+            std.mem.indexOfScalar(u8, fnode.source, '.') != null or
+            std.mem.indexOfScalar(u8, fnode.source, '[') != null)
             null
         else
             .plain_policy_not_candidate;
@@ -11022,6 +11034,28 @@ pub const Interpreter = struct {
         if (func.compiledChunk()) |chunk| return vm.runFunction(self, func, chunk, args, this_val, new_target);
         if (func.lazy_template == null) {
             if (func.bytecode_execution_mode == .required) return self.throwMissingRequiredChunk(func, "plain");
+            // Tier up hot plain functions that were initially skipped only by
+            // the cold policy heuristic so numeric/recursive helpers reach VM/JIT.
+            if (!self.lock_microtasks and
+                self.call_state.bytecode_execution_mode != .tree_walker and
+                self.debug_statement_hook == null and
+                func.deferred_policy_ast.load(.monotonic) != null)
+            {
+                const calls = func.tree_walk_calls.fetchAdd(1, .monotonic) + 1;
+                if (calls >= 16) {
+                    if (func.deferred_policy_ast.swap(null, .acq_rel)) |fnode| {
+                        switch (Compiler.admitPlainFunction(self.arena, fnode) catch |err| return self.compileAdmissionFailed(err)) {
+                            .compiled => |code| {
+                                @atomicStore(?*bc.Chunk, &func.chunk, code.chunk, .release);
+                                gc_mod.rememberFunction(func);
+                                @atomicStore(BytecodeAdmissionReason, &func.bytecode_admission_reason, .plain_compiled, .release);
+                                return vm.runFunction(self, func, code.chunk, args, this_val, new_target);
+                            },
+                            .rejected => {},
+                        }
+                    }
+                }
+            }
             return self.callPlain(func, args, this_val, new_target);
         }
         const object = func.obj orelse return self.throwError("InternalError", "deferred function has no function object");

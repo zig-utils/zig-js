@@ -10296,16 +10296,84 @@ pub const Context = struct {
     /// nested function declarations all run on the VM now, so a bundle (which
     /// always contains `let ` or `const `) no longer tree-walks its top level
     /// and creates its functions one compile at a time.
+    ///
+    /// Token-aware scan: skips line/block comments and quoted string literals
+    /// and enforces identifier word boundaries so comments, strings, or
+    /// unrelated identifiers like `node.argumentsList` do not force a whole
+    /// bundle onto the tree-walker.
     fn scriptTreeWalkPolicy(source: []const u8) ?interp.BytecodeAdmissionReason {
-        const policies = [_]struct { needle: []const u8, reason: interp.BytecodeAdmissionReason }{
-            .{ .needle = "function arguments", .reason = .program_policy_arguments_function },
-            .{ .needle = ".caller", .reason = .program_policy_legacy_caller },
-            .{ .needle = ".arguments", .reason = .program_policy_legacy_arguments },
-        };
-        for (policies) |policy| {
-            if (std.mem.indexOf(u8, source, policy.needle) != null) return policy.reason;
+        const isIdentChar = struct {
+            fn f(c: u8) bool {
+                return std.ascii.isAlphanumeric(c) or c == '_' or c == '$';
+            }
+        }.f;
+        var i: usize = 0;
+        var found: ?interp.BytecodeAdmissionReason = null;
+        while (i < source.len) {
+            const c = source[i];
+            // Skip single-line and block comments.
+            if (c == '/' and i + 1 < source.len) {
+                if (source[i + 1] == '/') {
+                    i += 2;
+                    while (i < source.len and source[i] != '\n' and source[i] != '\r') : (i += 1) {}
+                    continue;
+                }
+                if (source[i + 1] == '*') {
+                    i += 2;
+                    while (i + 1 < source.len and !(source[i] == '*' and source[i + 1] == '/')) : (i += 1) {}
+                    i = if (i + 1 < source.len) i + 2 else source.len;
+                    continue;
+                }
+            }
+            // Skip single- and double-quoted string literals.
+            if (c == '\'' or c == '"') {
+                const quote = c;
+                i += 1;
+                while (i < source.len) : (i += 1) {
+                    if (source[i] == '\\') {
+                        i += 1;
+                        continue;
+                    }
+                    if (source[i] == quote or source[i] == '\n' or source[i] == '\r') {
+                        i += 1;
+                        break;
+                    }
+                }
+                continue;
+            }
+            // Match `function arguments` with identifier boundaries (highest priority).
+            if (c == 'f' and (i == 0 or !isIdentChar(source[i - 1])) and
+                std.mem.startsWith(u8, source[i..], "function"))
+            {
+                var j = i + "function".len;
+                if (j < source.len and !isIdentChar(source[j])) {
+                    while (j < source.len and (source[j] == ' ' or source[j] == '\t' or source[j] == '\n' or source[j] == '\r')) : (j += 1) {}
+                    if (std.mem.startsWith(u8, source[j..], "arguments")) {
+                        const after = j + "arguments".len;
+                        if (after >= source.len or !isIdentChar(source[after])) {
+                            return .program_policy_arguments_function;
+                        }
+                    }
+                }
+            }
+            // Match `.caller` or `.arguments` with identifier boundary after the property name.
+            if (c == '.') {
+                if (std.mem.startsWith(u8, source[i + 1 ..], "caller")) {
+                    const after = i + 1 + "caller".len;
+                    if (after >= source.len or !isIdentChar(source[after])) {
+                        if (found == null or found.? == .program_policy_legacy_arguments)
+                            found = .program_policy_legacy_caller;
+                    }
+                } else if (std.mem.startsWith(u8, source[i + 1 ..], "arguments")) {
+                    const after = i + 1 + "arguments".len;
+                    if (after >= source.len or !isIdentChar(source[after])) {
+                        if (found == null) found = .program_policy_legacy_arguments;
+                    }
+                }
+            }
+            i += 1;
         }
-        return null;
+        return found;
     }
 
     /// Lex + parse + run `source`, returning the completion value. On an
@@ -26333,7 +26401,7 @@ test "Context heap_limit_bytes never publishes a torn object under recovery pres
     // The legacy-reflection text keeps these Scripts on the tree-walker, whose
     // allocation profile this pressure budget was sized for.
     const pressure_result = try ctx.evaluate(
-        \\void "the legacy .caller text keeps this Script tree-walked";
+        \\if (false) (function() {}).caller;
         \\globalThis.recoveryReserve = [];
         \\for (let i = 0; i < 128; ++i)
         \\  recoveryReserve.push({ idx: -i, arr: new Array(64).fill(i), s: "reserve_" + i });
@@ -26349,7 +26417,7 @@ test "Context heap_limit_bytes never publishes a torn object under recovery pres
     ctx.collectGarbage();
 
     const result = try ctx.evaluate(
-        \\void "the legacy .caller text keeps this Script tree-walked";
+        \\if (false) (function() {}).caller;
         \\let torn = 0, made = 0, ooms = 0;
         // Keep the recovery probe's loop control predeclared: the body `try`
         // deliberately scores complete Object publication, not an unrelated
@@ -26624,7 +26692,7 @@ test "Context heap_limit_bytes pressure lands in a top-level catch binding on ev
         "var ok = false; try { var keep = []; for (var i = 0;; i++) keep.push(new ArrayBuffer(1 << 20)); } catch (e) { ok = e !== undefined; } ok;",
         "let ok = false; try { const keep = []; for (let i = 0;; i++) keep.push(new ArrayBuffer(1 << 20)); } catch (e) { ok = e !== undefined; } ok;",
         "(function(){ let ok = false; try { const keep = []; for (let i = 0;; i++) keep.push(new ArrayBuffer(1 << 20)); } catch (e) { ok = e !== undefined; } return ok; })();",
-        "void '.caller'; let ok = false; try { const keep = []; for (let i = 0;; i++) keep.push(new ArrayBuffer(1 << 20)); } catch (e) { ok = e !== undefined; } ok;",
+        "if (false) (function() {}).caller; let ok = false; try { const keep = []; for (let i = 0;; i++) keep.push(new ArrayBuffer(1 << 20)); } catch (e) { ok = e !== undefined; } ok;",
     };
     for (sources) |source| {
         const ctx = try Context.createWith(std.testing.allocator, .{ .heap_limit_bytes = 4 * 1024 * 1024 });
@@ -26665,7 +26733,7 @@ test "Context heap_limit_bytes object side-store pressure recovers garbage" {
     // The legacy-reflection text keeps this Script on the tree-walker, whose
     // allocation profile this pressure budget was sized for.
     const result = try ctx.evaluate(
-        \\void "the legacy .caller text keeps this Script tree-walked";
+        \\if (false) (function() {}).caller;
         \\(() => {
         \\  const names = [];
         \\  for (let i = 0; i < 96; i++)
@@ -30519,7 +30587,7 @@ test "bytecode admission inventory retains exact runtime reasons" {
     // The legacy-reflection text keeps this Script on the tree-walker, so
     // every function below is created (and admitted) one at a time.
     _ = try ctx.evaluate(
-        \\let marker = { x: 1 }; void "fn.caller";
+        \\let marker = { x: 1 }; if (false) (function() {}).caller;
         \\globalThis.admitted = function admitted(p) { "use strict"; return p.x; };
         \\globalThis.computedTagged = function computedTagged(holder, key, value) { "use strict"; return holder[key]`a${value}b`; };
         \\globalThis.withArguments = function withArguments() { return arguments[0]; };
@@ -30735,6 +30803,8 @@ test "bytecode admission source policies retain causal reasons" {
         .{ .source = "function arguments() {}", .reason = .program_policy_arguments_function },
         .{ .source = "fn.caller", .reason = .program_policy_legacy_caller },
         .{ .source = "fn.arguments", .reason = .program_policy_legacy_arguments },
+        .{ .source = "// fn.caller\nconst s = 'x.arguments'; obj.argumentsList = 1;", .reason = null },
+        .{ .source = "/* fn.arguments */ const x = \"fn.caller\"; obj.callerName;", .reason = null },
         .{ .source = "\n    function nested() {}", .reason = null },
         .{ .source = "var value = 1", .reason = null },
     };
@@ -33940,7 +34010,7 @@ test "forced tree-walker and required bytecode preserve strict arguments objects
     });
     defer automatic.destroy();
     try std.testing.expectEqual(@as(f64, 8), (try automatic.evaluate(
-        \\var scriptPolicyWitness = "the legacy .caller text keeps this Script tree-walked";
+        \\if (false) (function() {}).caller;
         \\function automaticArguments(value) { "use strict"; return (() => arguments[0])(); }
         \\function strictTailEval() { "use strict"; return eval("arguments.length"); }
         \\automaticArguments(6) + strictTailEval(1, 2);
@@ -34062,7 +34132,7 @@ test "compiled ordinary functions publish exact active legacy arguments" {
     });
     defer automatic.destroy();
     try std.testing.expectEqual(@as(f64, 19), (try automatic.evaluate(
-        \\var legacyPolicyWitness = "the legacy .caller text keeps this Script tree-walked";
+        \\if (false) (function() {}).caller;
         \\function automaticLegacy(value) { return automaticLegacy.arguments[0]; }
         \\automaticLegacy(19);
     )).asNum());
@@ -34359,7 +34429,7 @@ test "forced tree-walker and required bytecode preserve named rest parameters" {
     });
     defer automatic.destroy();
     try std.testing.expectEqual(@as(f64, 9), (try automatic.evaluate(
-        \\var restPolicyWitness = "the legacy .caller text keeps this Script tree-walked";
+        \\if (false) (function() {}).caller;
         \\function automaticRest(head, ...tail) { return head + tail.length + tail[0]; }
         \\automaticRest(3, 4, 5);
     )).asNum());
@@ -34576,7 +34646,7 @@ test "forced tree-walker and required bytecode preserve initializer-free destruc
     });
     defer automatic.destroy();
     try std.testing.expectEqual(@as(f64, 9), (try automatic.evaluate(
-        \\var destructuringParameterPolicyWitness = "the legacy .caller text keeps this Script tree-walked";
+        \\if (false) (function() {}).caller;
         \\function automaticPattern([first, second]) { return first + second; }
         \\automaticPattern([4, 5]);
     )).asNum());
@@ -34693,7 +34763,7 @@ test "forced tree-walker and required bytecode preserve closed primitive default
     });
     defer automatic.destroy();
     try std.testing.expectEqual(@as(f64, 9), (try automatic.evaluate(
-        \\var primitiveDefaultPolicyWitness = "the legacy .caller text keeps this Script tree-walked";
+        \\if (false) (function() {}).caller;
         \\function automaticLiteralDefault(value = 4 + 5) { return [value][0]; }
         \\automaticLiteralDefault();
     )).asNum());
@@ -34789,7 +34859,7 @@ test "forced tree-walker and required bytecode preserve invocation-context defau
     });
     defer automatic.destroy();
     try std.testing.expectEqual(@as(f64, 1), (try automatic.evaluate(
-        \\var invocationDefaultPolicyWitness = "the legacy .caller text keeps this Script tree-walked";
+        \\if (false) (function() {}).caller;
         \\function automaticInvocationDefault(receiver = this, args = arguments) { return receiver === globalThis && args === arguments ? 1 : 0; }
         \\automaticInvocationDefault();
     )).asNum());
@@ -34890,7 +34960,7 @@ test "forced tree-walker and required bytecode preserve earlier parameter defaul
     });
     defer automatic.destroy();
     try std.testing.expectEqual(@as(f64, 7), (try automatic.evaluate(
-        \\var earlierParameterPolicyWitness = "the legacy .caller text keeps this Script tree-walked";
+        \\if (false) (function() {}).caller;
         \\function automaticEarlier(first, second = first) { return [second][0]; }
         \\automaticEarlier(7);
     )).asNum());
@@ -37315,7 +37385,7 @@ test "forced tree-walker and required bytecode preserve parameter-safe default e
     });
     defer automatic.destroy();
     try std.testing.expectEqual(@as(f64, 9), (try automatic.evaluate(
-        \\var parameterExpressionPolicyWitness = "the legacy .caller text keeps this Script tree-walked";
+        \\if (false) (function() {}).caller;
         \\function automaticParameterExpression(first, second = first + 2) { return [second][0]; }
         \\automaticParameterExpression(7);
     )).asNum());
@@ -37423,7 +37493,7 @@ test "forced tree-walker and required bytecode preserve parameter-local property
     });
     defer automatic.destroy();
     try std.testing.expectEqual(@as(f64, 9), (try automatic.evaluate(
-        \\var parameterPropertyPolicyWitness = "the legacy .caller text keeps this Script tree-walked";
+        \\if (false) (function() {}).caller;
         \\function automaticParameterProperty(first, second = first.value) { return [second][0]; }
         \\automaticParameterProperty({ value: 9 });
     )).asNum());
@@ -37526,7 +37596,7 @@ test "forced tree-walker and required bytecode preserve parameter-local call def
     });
     defer automatic.destroy();
     try std.testing.expectEqual(@as(f64, 9), (try automatic.evaluate(
-        \\var parameterCallPolicyWitness = "the legacy .caller text keeps this Script tree-walked";
+        \\if (false) (function() {}).caller;
         \\function automaticParameterCall(callee, second = callee(8)) { return [second][0]; }
         \\automaticParameterCall(function (value) { return value + 1; });
     )).asNum());
@@ -37633,7 +37703,7 @@ test "forced tree-walker and required bytecode preserve parameter-local construc
     });
     defer automatic.destroy();
     try std.testing.expectEqual(@as(f64, 9), (try automatic.evaluate(
-        \\var parameterConstructionPolicyWitness = "the legacy .caller text keeps this Script tree-walked";
+        \\if (false) (function() {}).caller;
         \\function AutomaticParameterBox(value) { this.value = value; }
         \\function automaticParameterConstruction(Ctor, second = new Ctor(9)) { return [second.value][0]; }
         \\automaticParameterConstruction(AutomaticParameterBox);
@@ -44492,7 +44562,7 @@ test "parallel_js heap_limit_bytes recovers ArrayBuffer bytes while peer runs" {
     // The legacy-reflection text keeps this Script on the tree-walker, as the
     // recovery sequence below was written against.
     const result = try ctx.evaluate(
-        \\void "the legacy .caller text keeps this Script tree-walked";
+        \\if (false) (function() {}).caller;
         \\(() => {
         \\  globalThis.__abRecoveryGate = { ready: 0, stop: 0 };
         \\  globalThis.__abRecoveryWorker = new Thread((gate) => {
