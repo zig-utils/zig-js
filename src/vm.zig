@@ -8643,7 +8643,11 @@ fn execLoop(vm: *Interpreter, exec: *Exec, chunk: *Chunk, frame: ?*Frame, gen: ?
     // throw propagates to the caller (uncaught — the generator/function ends).
     while (true) {
         return runChunk(vm, exec, chunk, frame, gen, &optimizer_delta) catch |e| {
-            const abrupt = if (execHasCatchHandler(exec)) vm.catchableOutOfMemory(e) else e;
+            // Any handler counts, a `finally` or an iterator close included:
+            // both must run when a heap-limit failure unwinds through them,
+            // exactly as on the tree-walker. A host entry reports the uncaught
+            // reserved error as `error.OutOfMemory` (Context.escapedHostError).
+            const abrupt = if (exec.handlers.items.len > 0) vm.catchableOutOfMemory(e) else e;
             if (abrupt == error.Throw and exec.handlers.items.len > 0) {
                 const stack_alloc = generatorStackAllocator(vm, gen);
                 const h = exec.handlers.pop().?;
@@ -14568,16 +14572,9 @@ fn unwindThrow(vm: *Interpreter, acts: *ActivationStack) EvalError!bool {
     return false;
 }
 
-fn execHasCatchHandler(exec: *const Exec) bool {
-    for (exec.handlers.items) |h| {
-        if (h.catch_pc != Handler.none) return true;
-    }
-    return false;
-}
-
-fn activationStackHasCatchHandler(acts: *const ActivationStack) bool {
+fn activationStackHasHandler(acts: *const ActivationStack) bool {
     for (acts.items) |act| {
-        if (execHasCatchHandler(&act.exec)) return true;
+        if (act.exec.handlers.items.len > 0) return true;
     }
     return false;
 }
@@ -14644,7 +14641,8 @@ fn runDriver(vm: *Interpreter, initial: *Activation) EvalError!Value {
         const outcome = runActivationStep(vm, cur);
         if (cur.exec.debug_environment != null) syncFrameFromDebugEnvironment(cur);
         const rv = outcome catch |e| {
-            const abrupt = if (activationStackHasCatchHandler(&acts)) vm.catchableOutOfMemory(e) else e;
+            // As in `execLoop`: finally-only handlers must still run.
+            const abrupt = if (activationStackHasHandler(&acts)) vm.catchableOutOfMemory(e) else e;
             if (abrupt != error.Throw) return abrupt;
             if (try unwindThrow(vm, &acts)) continue; // resumed at a handler
             return error.Throw; // uncaught → propagate to the native caller
@@ -23312,6 +23310,63 @@ test "vm: call and closure execution preserves guards and exact steps" {
     try std.testing.expectEqual(@as(u64, 31563), fast.steps);
     try std.testing.expectEqual(fast_result.rawBits(), slow_result.rawBits());
     try std.testing.expectEqual(fast.steps, slow.steps);
+}
+
+test "vm: optimized loops charge header operations and arguments leaves like bytecode" {
+    if (!jit.supported or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+
+    // Each program runs twice over one compiled chunk: with the native tiers,
+    // then with them disabled. The loops tier up either at a backedge (one
+    // long call) or at function entry (twelve short calls). A captured local
+    // makes the loop condition's reads runtime operations in the region
+    // header; the `arguments` callee is the scalar-replaced leaf, whose step
+    // count is the tree-walker's.
+    const sources = [_][]const u8{
+        "function exerciseClosure(limit) { var seed = 13; for (var i = 0; i < limit; i = i + 1) { var closure = function (delta) { return (seed + delta) % 101; }; seed = closure(i); } return seed; }\nexerciseClosure(300)",
+        "function exerciseClosure(limit) { var seed = 13; for (var i = 0; i < limit; i = i + 1) { var closure = function (delta) { return (seed + delta) % 101; }; seed = closure(i); } return seed; }\nvar t = 0; for (var k = 0; k < 12; k = k + 1) t = t + exerciseClosure(30); t",
+        "function hoisted(limit) { var seed = 13; var closure = function (delta) { return (seed + delta) % 101; }; for (var i = 0; i < limit; i = i + 1) { seed = closure(i); } return seed; }\nhoisted(300)",
+        "function hoisted(limit) { var seed = 13; var closure = function (delta) { return (seed + delta) % 101; }; for (var i = 0; i < limit; i = i + 1) { seed = closure(i); } return seed; }\nvar t = 0; for (var k = 0; k < 12; k = k + 1) t = t + hoisted(30); t",
+        "function counted(limit) { var seed = 13; var j = 0; for (var i = 0; i < limit; i = i + 1) { var closure = function (delta) { return delta % 101; }; j = j + 1; } return seed + j; }\ncounted(300)",
+        "function counted(limit) { var seed = 13; var j = 0; for (var i = 0; i < limit; i = i + 1) { var closure = function (delta) { return delta % 101; }; j = j + 1; } return seed + j; }\nvar t = 0; for (var k = 0; k < 12; k = k + 1) t = t + counted(30); t",
+        "function argumentsStep(a, b) { return (arguments[0] + arguments[1]) % 101; }\nfunction exerciseArguments(limit) { var localStep = argumentsStep; var value = 17; for (var i = 0; i < limit; i = i + 1) value = localStep(value, i); return value; }\nexerciseArguments(300)",
+        "function argumentsStep(a, b) { return (arguments[0] + arguments[1]) % 101; }\nfunction exerciseArguments(limit) { var localStep = argumentsStep; var value = 17; for (var i = 0; i < limit; i = i + 1) value = localStep(value, i); return value; }\nvar t = 0; for (var k = 0; k < 12; k = k + 1) t = t + exerciseArguments(30); t",
+    };
+    const old_parallel = bc.ic_seqlock_enabled.load(.monotonic);
+    defer bc.ic_seqlock_enabled.store(old_parallel, .monotonic);
+    for ([_]bool{ false, true }) |parallel_sync| for (sources) |source| {
+        bc.ic_seqlock_enabled.store(parallel_sync, .monotonic);
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        var parser = try Parser.init(allocator, source);
+        const program = try parser.parseProgram();
+        const chunk = try Compiler.compileProgram(allocator, program);
+        var owner = jit.Owner.init(std.testing.allocator);
+        defer owner.deinit();
+        var steps: [2]u64 = undefined;
+        var results: [2]u64 = undefined;
+        for (0..2) |mode| {
+            var env = Environment{ .arena = allocator, .fn_scope = true };
+            const root_shape = try @import("shape.zig").Shape.createRoot(allocator);
+            try interp.installGlobals(&env, root_shape);
+            const global = try gc_mod.allocObj(allocator);
+            global.* = .{};
+            try env.put("globalThis", Value.obj(global));
+            try interp.mirrorGlobalsOnto(&env, global, root_shape);
+            var machine = try initTestInterpreter(.{
+                .arena = allocator,
+                .env = &env,
+                .root_shape = root_shape,
+                .global_object = global,
+                .this_value = Value.obj(global),
+                .jit_owner = if (mode == 0) &owner else null,
+            });
+            results[mode] = (try run(&machine, chunk, null)).rawBits();
+            steps[mode] = machine.steps;
+        }
+        try std.testing.expectEqual(results[1], results[0]);
+        try std.testing.expectEqual(steps[1], steps[0]);
+    };
 }
 
 test "vm: completed non-escaping recursive activations reuse bounded storage" {
