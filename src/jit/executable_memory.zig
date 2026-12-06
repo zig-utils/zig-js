@@ -128,9 +128,10 @@ pub const State = enum(u8) { writable, executable };
 /// publication establishes release/acquire visibility only after `publish`
 /// returns, and Owner retirement unmaps only after the final execution reader.
 pub const Memory = struct {
-    mapping: []align(std.heap.page_size_min) u8,
+    mapping: []u8,
     used: usize = 0,
     state: State = .writable,
+    slab: ?*DarwinJitSlab = null,
 
     pub const InitError = std.posix.MMapError || error{ UnsupportedTarget, InvalidCapacity };
     pub const PublishError = std.process.ProtectMemoryError || error{InvalidCodeSize};
@@ -138,28 +139,44 @@ pub const Memory = struct {
     pub fn init(min_capacity: usize) InitError!Memory {
         const selected = comptime host_profile orelse return error.UnsupportedTarget;
         selected.verify() catch unreachable;
-        const capacity = alignedCapacity(min_capacity) catch return error.InvalidCapacity;
-        const mapping = switch (comptime selected.backend) {
-            .darwin_map_jit => blk: {
+        if (min_capacity == 0) return error.InvalidCapacity;
+        switch (comptime selected.backend) {
+            .darwin_map_jit => {
+                if (min_capacity <= darwin_slab_max_suballoc) {
+                    if (darwin_slab_pool.alloc(min_capacity)) |sub| {
+                        enterDarwinJitWrite();
+                        return .{
+                            .mapping = sub.slice,
+                            .slab = sub.slab,
+                        };
+                    } else |err| switch (err) {
+                        error.OutOfMemory => {},
+                        else => |e| return e,
+                    }
+                }
+                const capacity = alignedCapacity(min_capacity) catch return error.InvalidCapacity;
                 const protection: std.posix.PROT = .{ .READ = true, .WRITE = true, .EXEC = true };
                 var flags: std.posix.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true };
                 flags.JIT = true;
                 const result = try std.posix.mmap(null, capacity, protection, flags, -1, 0);
                 // MAP_JIT write protection is thread-local. The compiling
                 // thread alone receives the writable view until publication.
-                pthread_jit_write_protect_np(0);
-                break :blk result;
+                enterDarwinJitWrite();
+                return .{ .mapping = result };
             },
-            .posix_mprotect => try std.posix.mmap(
-                null,
-                capacity,
-                .{ .READ = true, .WRITE = true },
-                .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
-                -1,
-                0,
-            ),
-        };
-        return .{ .mapping = mapping };
+            .posix_mprotect => {
+                const capacity = alignedCapacity(min_capacity) catch return error.InvalidCapacity;
+                const result = try std.posix.mmap(
+                    null,
+                    capacity,
+                    .{ .READ = true, .WRITE = true },
+                    .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+                    -1,
+                    0,
+                );
+                return .{ .mapping = result };
+            },
+        }
     }
 
     pub fn deinit(self: *Memory) void {
@@ -171,9 +188,15 @@ pub const Memory = struct {
         // build even though this code was dead there.
         if (comptime host_profile) |selected| {
             if (comptime selected.backend == .darwin_map_jit) {
-                if (self.state == .writable) pthread_jit_write_protect_np(1);
+                if (self.state == .writable) leaveDarwinJitWrite();
+                if (self.slab) |slab| {
+                    darwin_slab_pool.release(slab);
+                    self.* = undefined;
+                    return;
+                }
             }
-            std.posix.munmap(self.mapping);
+            const aligned: []align(std.heap.page_size_min) u8 = @alignCast(self.mapping);
+            std.posix.munmap(aligned);
             self.* = undefined;
         } else unreachable;
     }
@@ -195,11 +218,14 @@ pub const Memory = struct {
         if (comptime host_profile) |selected| {
             synchronizeInstructionCache(self.mapping.ptr, used);
             switch (comptime selected.backend) {
-                .darwin_map_jit => pthread_jit_write_protect_np(1),
-                .posix_mprotect => try std.process.protectMemory(self.mapping, .{
-                    .read = true,
-                    .execute = true,
-                }),
+                .darwin_map_jit => leaveDarwinJitWrite(),
+                .posix_mprotect => {
+                    const aligned: []align(std.heap.page_size_min) u8 = @alignCast(self.mapping);
+                    try std.process.protectMemory(aligned, .{
+                        .read = true,
+                        .execute = true,
+                    });
+                },
             }
             self.used = used;
             self.state = .executable;
@@ -211,6 +237,109 @@ pub const Memory = struct {
         return self.mapping[0..self.used];
     }
 };
+
+const darwin_slab_size: usize = 256 * 1024;
+const darwin_slab_max_suballoc: usize = 64 * 1024;
+const darwin_suballoc_align: usize = 16;
+
+threadlocal var darwin_jit_write_depth: usize = 0;
+
+fn enterDarwinJitWrite() void {
+    if (darwin_jit_write_depth == 0) pthread_jit_write_protect_np(0);
+    darwin_jit_write_depth += 1;
+}
+
+fn leaveDarwinJitWrite() void {
+    std.debug.assert(darwin_jit_write_depth > 0);
+    darwin_jit_write_depth -= 1;
+    if (darwin_jit_write_depth == 0) pthread_jit_write_protect_np(1);
+}
+
+const DarwinJitSlab = struct {
+    mapping: []align(std.heap.page_size_min) u8,
+    used: usize = 0,
+    /// Reference count: 1 held by `DarwinJitSlabPool.active` while current,
+    /// plus 1 per live `Memory` sub-allocation.
+    refs: std.atomic.Value(usize) = .init(1),
+};
+
+const DarwinJitSlabPool = struct {
+    lock: std.atomic.Mutex = .unlocked,
+    active: ?*DarwinJitSlab = null,
+
+    const Allocation = struct {
+        slice: []u8,
+        slab: *DarwinJitSlab,
+    };
+
+    fn acquireLock(self: *DarwinJitSlabPool) void {
+        var spins: usize = 0;
+        while (!self.lock.tryLock()) {
+            std.atomic.spinLoopHint();
+            spins +%= 1;
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {};
+        }
+    }
+
+    fn alloc(self: *DarwinJitSlabPool, min_capacity: usize) (std.posix.MMapError || error{ OutOfMemory, InvalidCapacity })!Allocation {
+        const size = std.mem.alignForward(usize, min_capacity, darwin_suballoc_align);
+        if (size > darwin_slab_size) return error.InvalidCapacity;
+        self.acquireLock();
+        defer self.lock.unlock();
+
+        if (self.active) |slab| {
+            // If no live Memory instances remain in the active slab, reset its
+            // bump cursor so repeated compile/retire cycles stay in one slab.
+            if (slab.refs.load(.acquire) == 1) slab.used = 0;
+            if (slab.used + size <= slab.mapping.len) {
+                const start = slab.used;
+                slab.used += size;
+                _ = slab.refs.fetchAdd(1, .acq_rel);
+                return .{
+                    .slice = slab.mapping[start .. start + size],
+                    .slab = slab,
+                };
+            }
+            // Retire current active slab: drop the pool's reference.
+            const prev_refs = slab.refs.fetchSub(1, .acq_rel);
+            self.active = null;
+            if (prev_refs == 1) {
+                std.posix.munmap(slab.mapping);
+                std.heap.smp_allocator.destroy(slab);
+            }
+        }
+
+        const slab_capacity = alignedCapacity(darwin_slab_size) catch return error.InvalidCapacity;
+        const protection: std.posix.PROT = .{ .READ = true, .WRITE = true, .EXEC = true };
+        var flags: std.posix.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true };
+        flags.JIT = true;
+        const mapping = try std.posix.mmap(null, slab_capacity, protection, flags, -1, 0);
+        errdefer std.posix.munmap(mapping);
+        const slab = try std.heap.smp_allocator.create(DarwinJitSlab);
+        slab.* = .{
+            .mapping = mapping,
+            .used = size,
+            // 1 for `self.active` + 1 for the returned `Memory`.
+            .refs = .init(2),
+        };
+        self.active = slab;
+        return .{
+            .slice = slab.mapping[0..size],
+            .slab = slab,
+        };
+    }
+
+    fn release(self: *DarwinJitSlabPool, slab: *DarwinJitSlab) void {
+        _ = self;
+        const prev_refs = slab.refs.fetchSub(1, .acq_rel);
+        if (prev_refs == 1) {
+            std.posix.munmap(slab.mapping);
+            std.heap.smp_allocator.destroy(slab);
+        }
+    }
+};
+
+var darwin_slab_pool: DarwinJitSlabPool = .{};
 
 fn alignedCapacity(min_capacity: usize) error{InvalidCapacity}!usize {
     if (min_capacity == 0) return error.InvalidCapacity;
@@ -291,4 +420,23 @@ test "executable memory publishes one exact immutable prefix" {
     try memory.publish(3);
     try std.testing.expectEqual(State.executable, memory.state);
     try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, memory.executableBytes());
+}
+
+test "darwin MAP_JIT slab sub-allocates small buffers and balances nested write depth" {
+    if (comptime host_profile == null or host_profile.?.backend != .darwin_map_jit) return error.SkipZigTest;
+    var a = try Memory.init(64);
+    defer a.deinit();
+    var b = try Memory.init(64);
+    defer b.deinit();
+    try std.testing.expect(a.slab != null and b.slab != null);
+    try std.testing.expectEqual(a.slab.?, b.slab.?);
+    try std.testing.expect(@intFromPtr(a.writableBytes().ptr) != @intFromPtr(b.writableBytes().ptr));
+    a.writableBytes()[0..4].* = .{ 0xc0, 0x03, 0x5f, 0xd6 };
+    b.writableBytes()[0..4].* = .{ 0x1f, 0x20, 0x03, 0xd5 };
+    try a.publish(4);
+    // `b` must remain writable while its own write-depth is still held.
+    b.writableBytes()[0..4].* = .{ 0xc0, 0x03, 0x5f, 0xd6 };
+    try b.publish(4);
+    try std.testing.expectEqualSlices(u8, &.{ 0xc0, 0x03, 0x5f, 0xd6 }, a.executableBytes());
+    try std.testing.expectEqualSlices(u8, &.{ 0xc0, 0x03, 0x5f, 0xd6 }, b.executableBytes());
 }

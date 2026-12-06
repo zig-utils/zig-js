@@ -3382,6 +3382,8 @@ test "Owner shape invalidation retires affected artifact and preserves survivor"
     second_compilation.release();
 
     var old_execution = owner.enterExecution() orelse return error.TestUnexpectedResult;
+    var old_execution_released = false;
+    errdefer if (!old_execution_released) old_execution.release();
     try std.testing.expect(owner.clearShape(0x1000));
     try std.testing.expect(first_tier.loadArtifact(CompiledCode) == null);
     try std.testing.expectEqual(second, second_tier.loadArtifact(CompiledCode).?);
@@ -3396,7 +3398,7 @@ test "Owner shape invalidation retires affected artifact and preserves survivor"
     try std.testing.expectEqual(@as(u64, 1), stats.shape_invalidation_events);
     try std.testing.expectEqual(@as(u64, 1), stats.shape_retired_artifacts);
     try std.testing.expectEqual(@as(u64, 1), stats.shape_survivor_artifacts);
-    try std.testing.expect(stats.shape_retired_bytes >= std.heap.page_size_min);
+    try std.testing.expect(stats.shape_retired_bytes > 0);
 
     var new_execution = owner.enterExecution() orelse return error.TestUnexpectedResult;
     var frame = NativeFrame{};
@@ -3413,6 +3415,7 @@ test "Owner shape invalidation retires affected artifact and preserves survivor"
     try std.testing.expectEqual(@as(usize, 2), stats.retired_artifacts);
     try std.testing.expectEqual(@as(usize, 0), stats.reclaimed_artifacts);
 
+    old_execution_released = true;
     old_execution.release();
     stats = owner.stats();
     try std.testing.expectEqual(@as(usize, 0), stats.retired_artifacts);
@@ -3540,7 +3543,7 @@ test "Owner retires invalidated artifacts by execution epoch" {
     var stats = owner.stats();
     try std.testing.expectEqual(@as(usize, 0), stats.live_artifacts);
     try std.testing.expectEqual(@as(usize, 1), stats.retired_artifacts);
-    try std.testing.expect(stats.retired_bytes >= std.heap.page_size_min);
+    try std.testing.expect(stats.retired_bytes > 0);
 
     var second_compilation = owner.claimCompilation(&tier, 1) orelse return error.TestUnexpectedResult;
     _ = try owner.adoptAndPublish(&tier, try compileConstantEntry(0x6789));
@@ -3555,7 +3558,7 @@ test "Owner retires invalidated artifacts by execution epoch" {
     try std.testing.expectEqual(@as(usize, 1), stats.live_artifacts);
     try std.testing.expectEqual(@as(usize, 0), stats.retired_artifacts);
     try std.testing.expectEqual(@as(usize, 1), stats.reclaimed_artifacts);
-    try std.testing.expect(stats.reclaimed_bytes >= std.heap.page_size_min);
+    try std.testing.expect(stats.reclaimed_bytes > 0);
 
     owner.clear();
     stats = owner.stats();
@@ -3591,7 +3594,7 @@ test "Owner retirement churn keeps executable memory at steady state" {
     const stats = owner.stats();
     try std.testing.expectEqual(@as(usize, 0), stats.live_bytes);
     try std.testing.expectEqual(@as(usize, 0), stats.retired_bytes);
-    try std.testing.expect(stats.reclaimed_bytes >= rounds * std.heap.page_size_min);
+    try std.testing.expect(stats.reclaimed_bytes >= rounds * 16);
 }
 
 test "CodeMemory publishes and executes native code" {
