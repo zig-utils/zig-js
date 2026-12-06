@@ -616,9 +616,7 @@ pub fn releaseGcWrapper(raw: *anyopaque, wrapper: *js_value.Object) void {
     owner.gpa.destroy(handle);
 }
 
-fn createGcAggregate(inst: *Instance, type_index: u32, kind: GcAggregateKind, fields: []const ValueSlot) error{OutOfMemory}!*GcObject {
-    const owned_fields = try inst.gpa.dupe(ValueSlot, fields);
-    errdefer inst.gpa.free(owned_fields);
+fn createGcAggregateOwned(inst: *Instance, type_index: u32, kind: GcAggregateKind, owned_fields: []ValueSlot) error{OutOfMemory}!*GcObject {
     const object = try inst.gpa.create(GcObject);
     object.* = .{
         .trace_ref = .{
@@ -637,6 +635,12 @@ fn createGcAggregate(inst: *Instance, type_index: u32, kind: GcAggregateKind, fi
     inst.gc_object_count += 1;
     inst.gc_object_lock.unlock();
     return object;
+}
+
+fn createGcAggregate(inst: *Instance, type_index: u32, kind: GcAggregateKind, fields: []const ValueSlot) error{OutOfMemory}!*GcObject {
+    const owned_fields = try inst.gpa.dupe(ValueSlot, fields);
+    errdefer inst.gpa.free(owned_fields);
+    return createGcAggregateOwned(inst, type_index, kind, owned_fields);
 }
 
 fn destroyGcAggregates(inst: *Instance) void {
@@ -2011,7 +2015,8 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
         .struct_new, .struct_new_default => {
             const type_index = instr.imm.gc_type.type_index;
             const structure = inst.module.types[type_index].subtype.composite.struct_;
-            const fields = try s.alloc.alloc(ValueSlot, structure.fields.len);
+            const fields = try inst.gpa.alloc(ValueSlot, structure.fields.len);
+            errdefer inst.gpa.free(fields);
             if (op == .struct_new) {
                 var index = fields.len;
                 while (index > 0) {
@@ -2020,7 +2025,7 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
                 }
             } else for (structure.fields, fields) |field, *slot|
                 slot.* = zeroSlotIn(inst.module, field.storage.unpacked());
-            const object = try createGcAggregate(inst, type_index, .struct_, fields);
+            const object = try createGcAggregateOwned(inst, type_index, .struct_, fields);
             try pushSlot(s, .{ .gcref = gcObjectRef(object) });
         },
         .struct_get, .struct_get_s, .struct_get_u => {
@@ -2056,7 +2061,8 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
                 .array_new_fixed => immediate.second,
                 else => unreachable,
             };
-            const fields = try s.alloc.alloc(ValueSlot, count);
+            const fields = try inst.gpa.alloc(ValueSlot, count);
+            errdefer inst.gpa.free(fields);
             if (op == .array_new_fixed) {
                 var index = fields.len;
                 while (index > 0) {
@@ -2070,7 +2076,7 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
                     zeroSlotIn(inst.module, array_type.field.storage.unpacked());
                 @memset(fields, initial);
             }
-            const object = try createGcAggregate(inst, immediate.first, .array, fields);
+            const object = try createGcAggregateOwned(inst, immediate.first, .array, fields);
             try pushSlot(s, .{ .gcref = gcObjectRef(object) });
         },
         .array_new_data, .array_new_elem => {
@@ -2078,25 +2084,30 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
             const source = popI32(s);
             const immediate = instr.imm.gc_two_indices;
             const array_type = inst.module.types[immediate.first].subtype.composite.array;
-            const fields = try s.alloc.alloc(ValueSlot, count);
             if (op == .array_new_data) {
                 const segment = &inst.data_segments[immediate.second];
                 const bytes = if (segment.dropped) &.{} else segment.bytes;
                 const width = fieldByteWidth(array_type.field.storage);
                 const byte_count = std.math.mul(u64, count, width) catch return s.trap("out of bounds array initialization");
                 const range = checkedRange(source, byte_count, bytes.len) orelse return s.trap("out of bounds array initialization");
+                const fields = try inst.gpa.alloc(ValueSlot, count);
+                errdefer inst.gpa.free(fields);
                 for (fields, 0..) |*field, index| {
                     const start = range.start + index * width;
                     field.* = fieldFromBytes(array_type.field.storage, bytes[start..][0..width]);
                 }
+                const object = try createGcAggregateOwned(inst, immediate.first, .array, fields);
+                try pushSlot(s, .{ .gcref = gcObjectRef(object) });
             } else {
                 const segment = &inst.elem_segments[immediate.second];
                 const elems = if (segment.dropped) &.{} else segment.elems;
                 const range = checkedRange(source, count, elems.len) orelse return s.trap("out of bounds array initialization");
+                const fields = try inst.gpa.alloc(ValueSlot, count);
+                errdefer inst.gpa.free(fields);
                 @memcpy(fields, elems[range.start..range.end]);
+                const object = try createGcAggregateOwned(inst, immediate.first, .array, fields);
+                try pushSlot(s, .{ .gcref = gcObjectRef(object) });
             }
-            const object = try createGcAggregate(inst, immediate.first, .array, fields);
-            try pushSlot(s, .{ .gcref = gcObjectRef(object) });
         },
         .array_get, .array_get_s, .array_get_u => {
             const index = popI32(s);

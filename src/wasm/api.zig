@@ -1537,10 +1537,21 @@ fn wasmExportCall(ctx: *anyopaque, _: Value, args: []const Value) value.HostErro
     const self = activeInterpreter(ctx);
     const function_state = self.active_native.?.wasmFunction() orelse return self.throwError("TypeError", "WebAssembly function is unavailable");
     const owner: *FunctionOwner = @ptrCast(@alignCast(function_state.func orelse return self.throwError("TypeError", "WebAssembly function is unavailable")));
-    const slot_args = try owner.store.gpa.alloc(exec.ValueSlot, owner.function_type.params.len);
-    defer owner.store.gpa.free(slot_args);
-    const slot_results = try owner.store.gpa.alloc(exec.ValueSlot, owner.function_type.results.len);
-    defer owner.store.gpa.free(slot_results);
+    const inline_slot_cap = 8;
+    var stack_args: [inline_slot_cap]exec.ValueSlot = undefined;
+    var stack_results: [inline_slot_cap]exec.ValueSlot = undefined;
+    const param_count = owner.function_type.params.len;
+    const result_count = owner.function_type.results.len;
+    const slot_args: []exec.ValueSlot = if (param_count <= inline_slot_cap)
+        stack_args[0..param_count]
+    else
+        try owner.store.gpa.alloc(exec.ValueSlot, param_count);
+    defer if (param_count > inline_slot_cap) owner.store.gpa.free(slot_args);
+    const slot_results: []exec.ValueSlot = if (result_count <= inline_slot_cap)
+        stack_results[0..result_count]
+    else
+        try owner.store.gpa.alloc(exec.ValueSlot, result_count);
+    defer if (result_count > inline_slot_cap) owner.store.gpa.free(slot_results);
     for (owner.function_type.params, 0..) |kind, i|
         slot_args[i] = try jsToWasmSlot(self, owner.store, owner.inst, kind, if (i < args.len) args[i] else Value.undef());
 

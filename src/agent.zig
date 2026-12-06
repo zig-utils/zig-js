@@ -864,6 +864,7 @@ pub const AsyncEnqueue = union(enum) { not_equal, timed_out, enqueued: u64 };
 pub const Settled = struct { id: u64, outcome: WaitOutcome };
 
 var async_id_counter = std.atomic.Value(u64).init(1);
+var async_id_wrapped = std.atomic.Value(bool).init(false);
 
 fn asyncIdInUseLocked(id: u64) bool {
     var it = waiters.valueIterator();
@@ -878,7 +879,14 @@ fn asyncIdInUseLocked(id: u64) bool {
 fn nextAsyncWaiterIdLocked() u64 {
     while (true) {
         const id = async_id_counter.fetchAdd(1, .monotonic);
-        if (id != 0 and !asyncIdInUseLocked(id)) return id;
+        if (id == std.math.maxInt(u64)) async_id_wrapped.store(true, .monotonic);
+        if (id == 0) {
+            async_id_wrapped.store(true, .monotonic);
+            continue;
+        }
+        // Before 64-bit counter wraparound, every non-zero counter value is
+        // globally unique without scanning the waiter table under lock.
+        if (!async_id_wrapped.load(.monotonic) or !asyncIdInUseLocked(id)) return id;
     }
 }
 
