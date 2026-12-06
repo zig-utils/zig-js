@@ -26370,6 +26370,72 @@ test "Context heap_limit_bytes never publishes a torn object under recovery pres
     try std.testing.expect(ctx.runtimeHeapAccounting().full_collections > full_collections_before);
 }
 
+test "Context string concatenation keeps primitive operands live through recovery collections" {
+    // The shape of the retained canonical-pressure consumer (#1133): a 64 MiB
+    // budget, 48 MiB of live ballast, and bounded host callbacks whose garbage
+    // far exceeds the remaining headroom, so the heap must collect while
+    // concatenations are in flight. Both execution modes share the operator.
+    for ([_]bool{ false, true }) |jit_enabled| {
+        const ctx = try Context.createWith(std.testing.allocator, .{
+            .enable_gc = true,
+            .enable_jit = jit_enabled,
+            .heap_limit_bytes = 64 * 1024 * 1024,
+        });
+        defer ctx.destroy();
+        // A generator body always runs on the bytecode VM, which pops both
+        // operands before the shared operator helper: between that pop and the
+        // result, the helper's published frame is the only owner of two fresh
+        // string cells (and of the string a Number operand was converted to).
+        // Each result is checked exactly, so a reclaimed operand cannot hide
+        // behind a plausible length.
+        const frame = try ctx.evaluateProtected(
+            \\var ballast = new Uint8Array(48 * 1024 * 1024);
+            \\ballast[0] = 37;
+            \\ballast[ballast.length - 1] = 99;
+            \\var next = 0;
+            \\function* concatRound(start, count) {
+            \\  var bad = 0, i = 0, left, right, joined, numeric;
+            \\  for (i = start; i < start + count; ++i) {
+            \\    left = "L" + i + "-" + "x".repeat(400 + (i & 7));
+            \\    right = "R" + (i * 3) + "-" + "y".repeat(330 + (i & 3));
+            \\    joined = left + right;
+            \\    numeric = (i + 0.5) + right;
+            \\    if (joined.length !== left.length + right.length ||
+            \\        joined.slice(0, left.length) !== left ||
+            \\        joined.slice(left.length) !== right ||
+            \\        numeric.length !== String(i + 0.5).length + right.length ||
+            \\        numeric.indexOf(i + ".5R" + (i * 3) + "-y") !== 0 ||
+            \\        !(left < right) || (right < left))
+            \\      ++bad;
+            \\  }
+            \\  return bad;
+            \\}
+            \\function frame() {
+            \\  if (ballast[0] !== 37 || ballast[ballast.length - 1] !== 99) throw new Error('Retained ballast differs');
+            \\  var bad = concatRound(next, 100).next().value;
+            \\  next += 100;
+            \\  return bad;
+            \\}
+            \\frame.bind(null);
+        );
+        defer std.debug.assert(ctx.unprotectValue(frame));
+        const collections_before = ctx.runtimeHeapAccounting().collections;
+        for (0..500) |index| {
+            const result = ctx.callProtected(frame, null, &.{}) catch |err| {
+                std.debug.print("concat pressure: jit={any}, callback={d}, collections={d}\n", .{
+                    jit_enabled, index, ctx.runtimeHeapAccounting().collections,
+                });
+                return err;
+            };
+            defer std.debug.assert(ctx.unprotectValue(result));
+            // No torn, truncated or misplaced result in this round of 100.
+            try std.testing.expectEqual(@as(f64, 0), result.get().asNum());
+        }
+        // The pressure was real: the heap collected while operands were in flight.
+        try std.testing.expect(ctx.runtimeHeapAccounting().collections > collections_before);
+    }
+}
+
 test "Context whole-array fill leaves no unreclaimable per-element residue" {
     const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{
         .enable_gc = true,
@@ -27853,6 +27919,146 @@ test "binary coercion roots pending and completed operands across moving nursery
         try std.testing.expectEqualStrings("leftleftrightright", try result.asWtf8(ctx.gpa));
         try std.testing.expectEqual(moving_before + 1, heap.accounting().moving_minor_collections);
         try std.testing.expect(left_text_before != ctx.global_object.getOwn("binaryMovingLeftText").?.asStringCell());
+        try std.testing.expect(!ctx.gc_relocation_active.load(.acquire));
+    }
+
+    // `instanceof`: the @@hasInstance getter evacuates the nursery and then
+    // supplies a handler. The handler must receive the relocated candidate and
+    // constructor, not the copies the operator held before the lookup.
+    {
+        const ctx = try Harness.create();
+        defer ctx.destroy();
+        _ = try ctx.evaluate(
+            \\globalThis.binaryMovingCtor = function () {};
+            \\Object.defineProperty(binaryMovingCtor, Symbol.hasInstance, {
+            \\  get() {
+            \\    binaryMovingLoop(20000);
+            \\    return function (candidate) {
+            \\      return candidate === globalThis.binaryMovingCandidate &&
+            \\        this === globalThis.binaryMovingCtor;
+            \\    };
+            \\  },
+            \\});
+            \\globalThis.binaryMovingCandidate = { marker: 1 };
+        );
+        const moved_before = ctx.global_object.getOwn("binaryMovingCandidate").?.asObj();
+
+        const gc_saved = gc_mod.setActiveContext(ctx);
+        defer gc_mod.restoreActiveContext(gc_saved);
+        const sa_saved = strcell.setActiveArena(ctx.arena());
+        defer _ = strcell.setActiveArena(sa_saved);
+        const ss_saved = stack_scan.enter(@frameAddress());
+        defer stack_scan.leave(ss_saved);
+        var machine = ctx.interpreter();
+        try ctx.pushActiveInterpreter(&machine);
+        defer ctx.popActiveInterpreter(&machine);
+        const ai_saved = gc_mod.setActiveInterpreter(&machine);
+        defer _ = gc_mod.setActiveInterpreter(ai_saved);
+
+        const heap = ctx.gc.?;
+        heap.nursery_threshold_bytes = 1;
+        ctx.movingCheckpointRequest().store(true, .release);
+        const moving_before = heap.accounting().moving_minor_collections;
+        const result = try machine.applyBinary(
+            .instanceof,
+            ctx.global_object.getOwn("binaryMovingCandidate").?,
+            ctx.global_object.getOwn("binaryMovingCtor").?,
+        );
+        try std.testing.expect(result.asBool());
+        try std.testing.expectEqual(moving_before + 1, heap.accounting().moving_minor_collections);
+        try std.testing.expect(moved_before != ctx.global_object.getOwn("binaryMovingCandidate").?.asObj());
+        try std.testing.expect(machine.gc_operand_roots == null);
+        try std.testing.expect(!ctx.gc_relocation_active.load(.acquire));
+    }
+
+    // OrdinaryHasInstance: a Proxy on the candidate's chain evacuates the
+    // nursery from its getPrototypeOf trap after the constructor's prototype
+    // was read. The identity comparison must see the relocated prototype.
+    {
+        const ctx = try Harness.create();
+        defer ctx.destroy();
+        _ = try ctx.evaluate(
+            \\globalThis.binaryMovingProto = { marker: 2 };
+            \\globalThis.binaryMovingCtor = function () {};
+            \\binaryMovingCtor.prototype = binaryMovingProto;
+            \\globalThis.binaryMovingCandidate = Object.create(new Proxy(
+            \\  Object.create(binaryMovingProto),
+            \\  { getPrototypeOf(target) { binaryMovingLoop(20000); return Reflect.getPrototypeOf(target); } },
+            \\));
+        );
+        const moved_before = ctx.global_object.getOwn("binaryMovingProto").?.asObj();
+
+        const gc_saved = gc_mod.setActiveContext(ctx);
+        defer gc_mod.restoreActiveContext(gc_saved);
+        const sa_saved = strcell.setActiveArena(ctx.arena());
+        defer _ = strcell.setActiveArena(sa_saved);
+        const ss_saved = stack_scan.enter(@frameAddress());
+        defer stack_scan.leave(ss_saved);
+        var machine = ctx.interpreter();
+        try ctx.pushActiveInterpreter(&machine);
+        defer ctx.popActiveInterpreter(&machine);
+        const ai_saved = gc_mod.setActiveInterpreter(&machine);
+        defer _ = gc_mod.setActiveInterpreter(ai_saved);
+
+        const heap = ctx.gc.?;
+        heap.nursery_threshold_bytes = 1;
+        ctx.movingCheckpointRequest().store(true, .release);
+        const moving_before = heap.accounting().moving_minor_collections;
+        const result = try machine.applyBinary(
+            .instanceof,
+            ctx.global_object.getOwn("binaryMovingCandidate").?,
+            ctx.global_object.getOwn("binaryMovingCtor").?,
+        );
+        try std.testing.expect(result.asBool());
+        try std.testing.expectEqual(moving_before + 1, heap.accounting().moving_minor_collections);
+        try std.testing.expect(moved_before != ctx.global_object.getOwn("binaryMovingProto").?.asObj());
+        try std.testing.expect(machine.gc_operand_roots == null);
+        try std.testing.expect(!ctx.gc_relocation_active.load(.acquire));
+    }
+
+    // `in`: ToPropertyKey evacuates the nursery before HasProperty. The Proxy
+    // target handed to the `has` trap must be the relocated one.
+    {
+        const ctx = try Harness.create();
+        defer ctx.destroy();
+        _ = try ctx.evaluate(
+            \\globalThis.binaryMovingTarget = { present: 1 };
+            \\globalThis.binaryMovingCtor = new Proxy(binaryMovingTarget, {
+            \\  has(target, key) {
+            \\    return target === globalThis.binaryMovingTarget && key === "present";
+            \\  },
+            \\});
+            \\globalThis.binaryMovingCandidate = {
+            \\  toString() { binaryMovingLoop(20000); return "present"; }
+            \\};
+        );
+        const moved_before = ctx.global_object.getOwn("binaryMovingCtor").?.asObj();
+
+        const gc_saved = gc_mod.setActiveContext(ctx);
+        defer gc_mod.restoreActiveContext(gc_saved);
+        const sa_saved = strcell.setActiveArena(ctx.arena());
+        defer _ = strcell.setActiveArena(sa_saved);
+        const ss_saved = stack_scan.enter(@frameAddress());
+        defer stack_scan.leave(ss_saved);
+        var machine = ctx.interpreter();
+        try ctx.pushActiveInterpreter(&machine);
+        defer ctx.popActiveInterpreter(&machine);
+        const ai_saved = gc_mod.setActiveInterpreter(&machine);
+        defer _ = gc_mod.setActiveInterpreter(ai_saved);
+
+        const heap = ctx.gc.?;
+        heap.nursery_threshold_bytes = 1;
+        ctx.movingCheckpointRequest().store(true, .release);
+        const moving_before = heap.accounting().moving_minor_collections;
+        const result = try machine.applyBinary(
+            .in_op,
+            ctx.global_object.getOwn("binaryMovingCandidate").?,
+            ctx.global_object.getOwn("binaryMovingCtor").?,
+        );
+        try std.testing.expect(result.asBool());
+        try std.testing.expectEqual(moving_before + 1, heap.accounting().moving_minor_collections);
+        try std.testing.expect(moved_before != ctx.global_object.getOwn("binaryMovingCtor").?.asObj());
+        try std.testing.expect(machine.gc_operand_roots == null);
         try std.testing.expect(!ctx.gc_relocation_active.load(.acquire));
     }
 }

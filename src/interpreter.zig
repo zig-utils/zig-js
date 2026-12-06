@@ -3658,6 +3658,20 @@ pub const TreeCallRoots = struct {
     caller_function: ?*value.Object,
 };
 
+/// Operands a shared native operator helper keeps live in its own Zig frame.
+/// The VM pops both operands before calling such a helper, so no registered
+/// Exec slot owns them while the helper allocates (allocation-failure
+/// recovery may collect) or runs user code (a JIT checkpoint may relocate
+/// every cell). The helper publishes its slots through this intrusive chain
+/// before the first such operation and reads every later use back from the
+/// slot. Like `TreeCallRoots`, publication stores one pointer and therefore
+/// can never itself allocate, fail, or enter recovery (#1133); collectors
+/// visit the chain under the existing interpreter safepoint/park protocol.
+pub const OperandRoots = struct {
+    previous: ?*OperandRoots,
+    values: []Value,
+};
+
 /// Non-local control flow the tree-walker propagates up the statement list:
 /// `ret` unwinds to the enclosing function, `brk`/`cont` to the enclosing loop.
 const Signal = enum { none, ret, brk, cont };
@@ -4481,6 +4495,8 @@ pub const Interpreter = struct {
     /// covers interpreter paths such as iterator records/results in `for...of`.
     gc_temp_roots: std.ArrayListUnmanaged(Value) = .empty,
     gc_tree_call_roots: ?*TreeCallRoots = null,
+    /// Live operands of native operator helpers (see `OperandRoots`).
+    gc_operand_roots: ?*OperandRoots = null,
     /// Tree-walker identifier References retained across RHS, iterator, getter,
     /// coercion, or argument evaluation. Unlike VM references these do not live
     /// in a registered Exec, so their tagged Environment/Object bases need an
@@ -14309,18 +14325,24 @@ pub const Interpreter = struct {
 
     fn stringFromCodeUnit(self: *Interpreter, unit: u16) EvalError![]const u8 {
         var buf: std.ArrayListUnmanaged(u8) = .empty;
+        try appendCodeUnitWtf8(&buf, self.arena, unit);
+        return buf.toOwnedSlice(self.arena);
+    }
+
+    /// Append one UTF-16 code unit as canonical WTF-8: a lone surrogate takes
+    /// its three-byte generalized form, every other unit its UTF-8 encoding.
+    fn appendCodeUnitWtf8(buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, unit: u16) std.mem.Allocator.Error!void {
         if (unit >= 0xD800 and unit <= 0xDFFF) {
-            try appendWtf8CodeUnit(&buf, self.arena, unit);
+            try appendWtf8CodeUnit(buf, allocator, unit);
         } else {
             var tmp: [3]u8 = undefined;
             const n = std.unicode.utf8Encode(@intCast(unit), &tmp) catch 1;
             if (n == 1 and unit > 0x7F) {
-                try appendWtf8CodeUnit(&buf, self.arena, unit);
+                try appendWtf8CodeUnit(buf, allocator, unit);
             } else {
-                try buf.appendSlice(self.arena, tmp[0..n]);
+                try buf.appendSlice(allocator, tmp[0..n]);
             }
         }
-        return buf.toOwnedSlice(self.arena);
     }
 
     fn stringValueFromCodeUnit(self: *Interpreter, unit: u16) EvalError!Value {
@@ -14418,16 +14440,33 @@ pub const Interpreter = struct {
     /// ASCII WTF-8 and flat latin1 both have one byte per UTF-16 code unit.
     /// Only the extracted range needs encoding; scanning an ASCII prefix for
     /// every slice makes byte-at-a-time decoders repeatedly traverse that prefix.
-    fn stringSliceUtf16A(self: *Interpreter, s: []const u8, start: usize, end: usize, fixed_width: bool) EvalError![]const u8 {
-        if (!fixed_width) return self.stringSliceUtf16(s, start, end);
-        const lo = @min(start, s.len);
-        const hi = @min(end, s.len);
-        if (lo >= hi) return "";
-        return strcell.latin1FlatToWtf8(self.arena, s[lo..hi]);
+    /// The String value holding code units `[start, end)` of `s`, for
+    /// `slice`/`substring`/`substr`. The canonical bytes are built once in the
+    /// allocator the result cell will own them through (`temporaryAllocator`,
+    /// as in `concatStringSequence`), so a precise realm adopts the buffer
+    /// instead of copying it out of the execution arena, where the scratch
+    /// copy would stay allocated for the Context's whole lifetime.
+    fn stringSliceValue(self: *Interpreter, s: []const u8, start: usize, end: usize, fixed_width: bool) EvalError!Value {
+        const output_allocator = gc_mod.temporaryAllocator(self.arena);
+        if (fixed_width) {
+            const lo = @min(start, s.len);
+            const hi = @min(end, s.len);
+            if (lo >= hi) return Value.str("");
+            return Value.strOwned(output_allocator, try strcell.latin1FlatToWtf8(output_allocator, s[lo..hi]));
+        }
+        return Value.strOwned(output_allocator, try stringSliceUtf16In(output_allocator, s, start, end));
     }
 
     fn stringSliceUtf16(self: *Interpreter, s: []const u8, start: usize, end: usize) EvalError![]const u8 {
+        return stringSliceUtf16In(self.arena, s, start, end);
+    }
+
+    /// Canonical WTF-8 for code units `[start, end)` of `s`, owned by
+    /// `allocator`. A boundary inside an astral scalar's surrogate pair emits
+    /// the exact lone surrogate; nothing is allocated outside `allocator`.
+    fn stringSliceUtf16In(allocator: std.mem.Allocator, s: []const u8, start: usize, end: usize) std.mem.Allocator.Error![]u8 {
         var buf: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer buf.deinit(allocator);
         var units: usize = 0;
         var i: usize = 0;
         while (i < s.len and units < end) {
@@ -14441,18 +14480,18 @@ pub const Interpreter = struct {
                 continue;
             }
             if (start <= seq_start and seq_end <= end) {
-                try buf.appendSlice(self.arena, s[i .. i + seq_len]);
+                try buf.appendSlice(allocator, s[i .. i + seq_len]);
             } else {
                 var u = @max(start, seq_start);
                 while (u < @min(end, seq_end)) : (u += 1) {
                     const cu = stringCodeUnitAt(s, u) orelse break;
-                    try buf.appendSlice(self.arena, try self.stringFromCodeUnit(cu.unit));
+                    try appendCodeUnitWtf8(&buf, allocator, cu.unit);
                 }
             }
             units = seq_end;
             i += seq_len;
         }
-        return buf.toOwnedSlice(self.arena);
+        return buf.toOwnedSlice(allocator);
     }
 
     /// Return at most `max_units` UTF-16 code units from canonical WTF-8.
@@ -21876,7 +21915,14 @@ pub const Interpreter = struct {
         if (nonempty_count == 0) return strings[0];
         if (nonempty_count == 1) return sole_nonempty;
 
-        const output = try self.arena.alloc(u8, output_len);
+        // A managed realm takes ownership of exactly this buffer. Requesting it
+        // from the execution arena instead made the string factory copy it and
+        // left the original in the arena for the life of the Context, so a
+        // long-running realm ran out of budget on concatenation alone. The
+        // realm allocator can enter allocation-failure recovery, which is why
+        // every caller keeps `strings` in published root slots (#1133).
+        const output_allocator = gc_mod.temporaryAllocator(self.arena);
+        const output = try output_allocator.alloc(u8, output_len);
         var written: usize = 0;
         previous = null;
         for (strings) |string| {
@@ -21906,11 +21952,17 @@ pub const Interpreter = struct {
             previous = string;
         }
         std.debug.assert(written == output.len);
-        return Value.strOwned(self.arena, output);
+        return Value.strOwned(output_allocator, output);
     }
 
     fn concatStringValues(self: *Interpreter, left: Value, right: Value) EvalError!Value {
-        return self.concatStringSequence(&.{ left, right });
+        var pieces = [2]Value{ left, right };
+        var roots = OperandRoots{ .previous = self.gc_operand_roots, .values = &pieces };
+        if (self.gc != null) self.gc_operand_roots = &roots;
+        defer if (self.gc != null) {
+            self.gc_operand_roots = roots.previous;
+        };
+        return self.concatStringSequence(&pieces);
     }
 
     fn stringConcatReceiverValue(
@@ -21990,7 +22042,18 @@ pub const Interpreter = struct {
         const count: usize = @intFromFloat(count_integer);
         const tail_len = std.math.mul(usize, count - 1, per_additional_copy) catch return error.OutOfMemory;
         const output_len = std.math.add(usize, canonical_source_len, tail_len) catch return error.OutOfMemory;
-        const output = try self.arena.alloc(u8, output_len);
+        // As in `concatStringSequence`, the realm owns this exact buffer. Only
+        // `source`, an interior pointer into the receiver's bytes, is used from
+        // here on, so publish the receiver cell itself before the allocation
+        // that may collect.
+        var receiver = [1]Value{string};
+        var roots = OperandRoots{ .previous = self.gc_operand_roots, .values = &receiver };
+        if (self.gc != null) self.gc_operand_roots = &roots;
+        defer if (self.gc != null) {
+            self.gc_operand_roots = roots.previous;
+        };
+        const output_allocator = gc_mod.temporaryAllocator(self.arena);
+        const output = try output_allocator.alloc(u8, output_len);
 
         if (source_flat) {
             var initialized = copyCanonicalString(string, output);
@@ -22029,7 +22092,7 @@ pub const Interpreter = struct {
                 initialized += copy_len;
             }
         }
-        return Value.strOwned(self.arena, output);
+        return Value.strOwned(output_allocator, output);
     }
 
     /// ToIntegerOrInfinity(v) clamped into `[0, len]` — the position argument of
@@ -22133,7 +22196,7 @@ pub const Interpreter = struct {
             const len = stringLengthForAccess(s, s_ascii, s_cell);
             const start = try relIndex(self, arg0(args), len, 0);
             const end = try relIndex(self, arg(args, 1), len, @floatFromInt(len));
-            if (start < end) return try Value.strAlloc(self.arena, try self.stringSliceUtf16A(s, start, end, s_ascii));
+            if (start < end) return try self.stringSliceValue(s, start, end, s_ascii);
             return Value.str("");
         }
         if (eq(name, "substring")) {
@@ -22145,7 +22208,7 @@ pub const Interpreter = struct {
                 a0 = b0;
                 b0 = t;
             }
-            return try Value.strAlloc(self.arena, try self.stringSliceUtf16A(s, a0, b0, s_ascii));
+            return try self.stringSliceValue(s, a0, b0, s_ascii);
         }
         if (eq(name, "toUpperCase") or eq(name, "toLocaleUpperCase")) {
             if (eq(name, "toLocaleUpperCase")) {
@@ -22513,7 +22576,7 @@ pub const Interpreter = struct {
                 const lu: usize = @intFromFloat(@trunc(l));
                 break :blk @min(lu, remaining);
             } else remaining;
-            return try Value.strAlloc(self.arena, try self.stringSliceUtf16A(s, start, start + len, s_ascii));
+            return try self.stringSliceValue(s, start, start + len, s_ascii);
         }
         if (eq(name, "trimLeft")) return if (s_ascii) try self.trimmedFixedWidthValue(s, s_cell, s_flat, true, false) else try Value.strAlloc(self.arena, jsTrim(s, true, false));
         if (eq(name, "trimRight")) return if (s_ascii) try self.trimmedFixedWidthValue(s, s_cell, s_flat, false, true) else try Value.strAlloc(self.arena, jsTrim(s, false, true));
@@ -23531,42 +23594,43 @@ pub const Interpreter = struct {
         return null;
     }
 
-    pub fn applyBinary(self: *Interpreter, op_in: ast.BinaryOp, l_in: Value, r_in: Value) EvalError!Value {
-        const op = op_in;
-        const l_object = l_in.isObject() and !l_in.asObj().is_bigint and !l_in.asObj().is_symbol;
-        const r_object = r_in.isObject() and !r_in.asObj().is_bigint and !r_in.asObj().is_symbol;
-        const has_observable_coercion = switch (op) {
-            .add, .sub, .mul, .div, .mod, .pow, .lt, .le, .gt, .ge, .bit_and, .bit_or, .bit_xor, .shl, .shr, .ushr => l_object or r_object,
-            .eq, .neq => (l_object and !r_object and !r_in.isUndefined() and !r_in.isNull()) or
-                (r_object and !l_object and !l_in.isUndefined() and !l_in.isNull()),
-            else => false,
+    /// Whether a binary operator must keep its operands published. Immediate
+    /// operands own no cell, and strict equality neither allocates nor runs
+    /// user code, so both stay on the root-free path.
+    inline fn binaryOperandsNeedRoots(op: ast.BinaryOp, l: Value, r: Value) bool {
+        return switch (op) {
+            .eq_strict, .neq_strict => false,
+            else => l.isObject() or l.isString() or r.isObject() or r.isString(),
         };
-        // Primitive-only arithmetic stays on the existing root-free fast path.
-        // Once either side can run user code, publish both originals before the
-        // first ToPrimitive so a moving checkpoint cannot stale the other side.
-        const roots_mark: ?usize = if (self.gc != null and has_observable_coercion) roots: {
-            const mark = try self.pushTempRoot(l_in);
-            errdefer self.restoreTempRoots(mark);
-            const right_root = try self.pushTempRoot(r_in);
-            std.debug.assert(right_root == mark + 1);
-            break :roots mark;
-        } else null;
-        defer if (roots_mark) |mark| self.restoreTempRoots(mark);
+    }
 
-        var l = l_in;
-        var r = r_in;
+    pub fn applyBinary(self: *Interpreter, op: ast.BinaryOp, l_in: Value, r_in: Value) EvalError!Value {
+        var operands = [2]Value{ l_in, r_in };
+        if (self.gc == null or !binaryOperandsNeedRoots(op, l_in, r_in))
+            return self.applyBinaryOperands(op, &operands);
+        // Publish both originals before the first ToPrimitive, ToString, or
+        // result allocation. Primitive strings need this as much as objects: a
+        // string cell popped off the VM stack has no other precise owner while
+        // the second operand's conversion or the result buffer allocates.
+        var roots = OperandRoots{ .previous = self.gc_operand_roots, .values = &operands };
+        self.gc_operand_roots = &roots;
+        defer self.gc_operand_roots = roots.previous;
+        return self.applyBinaryOperands(op, &operands);
+    }
+
+    /// `operands` is the only owner of both values for the whole operation:
+    /// every completed conversion is stored back before the next step can
+    /// allocate or call out, and every use after such a step re-reads the slot.
+    inline fn applyBinaryOperands(self: *Interpreter, op: ast.BinaryOp, operands: *[2]Value) EvalError!Value {
+        const left = &operands[0];
+        const right = &operands[1];
         // Coerce object operands to primitives first (ToPrimitive). `+` uses the
         // "default" hint; the other arithmetic / relational / bitwise ops use
         // "number". Equality and instanceof/in handle objects themselves.
         switch (op) {
             .add => {
-                l = try self.toPrimitive(if (roots_mark) |mark| self.tempRoot(mark, l) else l, .default);
-                if (roots_mark) |mark| self.setTempRoot(mark, l);
-                r = try self.toPrimitive(if (roots_mark) |mark| self.tempRoot(mark + 1, r) else r, .default);
-                if (roots_mark) |mark| {
-                    self.setTempRoot(mark + 1, r);
-                    l = self.tempRoot(mark, l);
-                }
+                left.* = try self.toPrimitive(left.*, .default);
+                right.* = try self.toPrimitive(right.*, .default);
             },
             .sub, .mul, .div, .mod, .pow, .lt, .le, .gt, .ge, .bit_and, .bit_or, .bit_xor, .shl, .shr, .ushr => {
                 // ApplyStringOrNumericBinaryOperator evaluates ToNumeric(lhs)
@@ -23575,16 +23639,11 @@ pub const Interpreter = struct {
                 // each operand in order: a throwing lhs conversion must abort
                 // before the rhs operand is coerced at all (its `valueOf` must not
                 // run). (BigInt mixing is diagnosed later, after both ToNumerics.)
-                l = try self.toPrimitive(if (roots_mark) |mark| self.tempRoot(mark, l) else l, .number);
-                if (roots_mark) |mark| self.setTempRoot(mark, l);
-                if (l.isObject() and l.asObj().is_symbol)
+                left.* = try self.toPrimitive(left.*, .number);
+                if (left.isObject() and left.asObj().is_symbol)
                     return self.throwError("TypeError", "Cannot convert a symbol to a number");
-                r = try self.toPrimitive(if (roots_mark) |mark| self.tempRoot(mark + 1, r) else r, .number);
-                if (roots_mark) |mark| {
-                    self.setTempRoot(mark + 1, r);
-                    l = self.tempRoot(mark, l);
-                }
-                if (r.isObject() and r.asObj().is_symbol)
+                right.* = try self.toPrimitive(right.*, .number);
+                if (right.isObject() and right.asObj().is_symbol)
                     return self.throwError("TypeError", "Cannot convert a symbol to a number");
             },
             .eq, .neq => {
@@ -23595,21 +23654,25 @@ pub const Interpreter = struct {
                 // objects compare by identity, and an object vs null/undefined is
                 // always unequal, so neither is coerced. A BigInt/Symbol value is
                 // boxed as an object here but counts as a primitive operand.
-                if (l_object and !r_object and !r.isUndefined() and !r.isNull()) {
-                    l = try self.toPrimitive(if (roots_mark) |mark| self.tempRoot(mark, l) else l, .default);
-                    if (roots_mark) |mark| self.setTempRoot(mark, l);
-                }
-                if (r_object and !l_object and !l.isUndefined() and !l.isNull()) {
-                    r = try self.toPrimitive(if (roots_mark) |mark| self.tempRoot(mark + 1, r) else r, .default);
-                    if (roots_mark) |mark| self.setTempRoot(mark + 1, r);
-                }
+                const l_object = left.isObject() and !left.asObj().is_bigint and !left.asObj().is_symbol;
+                const r_object = right.isObject() and !right.asObj().is_bigint and !right.asObj().is_symbol;
+                if (l_object and !r_object and !right.isUndefined() and !right.isNull())
+                    left.* = try self.toPrimitive(left.*, .default);
+                if (r_object and !l_object and !left.isUndefined() and !left.isNull())
+                    right.* = try self.toPrimitive(right.*, .default);
             },
             else => {},
         }
-        if (roots_mark) |mark| {
-            l = self.tempRoot(mark, l);
-            r = self.tempRoot(mark + 1, r);
+        if (op == .add and (left.isString() or right.isString())) {
+            // String concatenation if either operand is a string. Each
+            // completed ToString replaces its slot before the next one
+            // allocates, and the writer reads its pieces from the slots.
+            left.* = try self.toStringValue(left.*);
+            right.* = try self.toStringValue(right.*);
+            return self.concatStringSequence(operands);
         }
+        const l = left.*;
+        const r = right.*;
         // (Symbol operands for the number-hint ops above were already rejected
         // in-order during their ToNumeric coercion.)
         // BigInt operands. Arithmetic/bitwise require both to be BigInt (mixing
@@ -23619,7 +23682,7 @@ pub const Interpreter = struct {
         const r_big = r.isObject() and r.asObj().is_bigint;
         if (l_big or r_big) {
             switch (op) {
-                .add => if (l.isString() or r.isString()) {} else return self.bigIntBinary(op, l, r, l_big, r_big),
+                .add => return self.bigIntBinary(op, l, r, l_big, r_big),
                 .sub, .mul, .div, .mod, .pow, .bit_and, .bit_or, .bit_xor, .shl, .shr => return self.bigIntBinary(op, l, r, l_big, r_big),
                 .ushr => return self.throwError("TypeError", "BigInt does not support >>> operator"),
                 // A null order is the spec's "undefined" comparison result (a
@@ -23636,12 +23699,6 @@ pub const Interpreter = struct {
         }
         return switch (op) {
             .add => blk: {
-                // String concatenation if either operand is a string.
-                if (l.isString() or r.isString()) {
-                    const left_string = try self.toStringValue(l);
-                    const right_string = try self.toStringValue(r);
-                    break :blk try self.concatStringValues(left_string, right_string);
-                }
                 // Numeric `+`: both operands were already ToPrimitive'd (default
                 // hint) above; ToNumeric(lhs) then ToNumeric(rhs) follow in order,
                 // each throwing on a Symbol operand.
@@ -23927,18 +23984,36 @@ pub const Interpreter = struct {
 
     pub fn inOperator(self: *Interpreter, l: Value, r: Value) EvalError!bool {
         if (!r.isObject()) return self.throwError("TypeError", "cannot use 'in' on a non-object");
-        const o = r.asObj();
+        // ToPropertyKey(l) can run user code that relocates the target, so the
+        // target is read back from its published slot afterwards. The key's
+        // bytes are copied into the arena and need no root.
+        var operands = [1]Value{r};
+        var roots = OperandRoots{ .previous = self.gc_operand_roots, .values = &operands };
+        if (self.gc != null) self.gc_operand_roots = &roots;
+        defer if (self.gc != null) {
+            self.gc_operand_roots = roots.previous;
+        };
         const key = try self.keyOf(l);
-        if (try self.hasPropertyResult(o, key)) return true;
+        if (try self.hasPropertyResult(operands[0].asObj(), key)) return true;
         return false;
     }
 
     pub fn instanceOf(self: *Interpreter, l: Value, r: Value) EvalError!bool {
+        // The @@hasInstance lookup can run a getter or Proxy trap between two
+        // uses of either operand, so both live in published slots and every use
+        // after that lookup reads the slot rather than a frame-local copy.
+        var operands = [2]Value{ l, r };
+        var roots = OperandRoots{ .previous = self.gc_operand_roots, .values = &operands };
+        if (self.gc != null) self.gc_operand_roots = &roots;
+        defer if (self.gc != null) {
+            self.gc_operand_roots = roots.previous;
+        };
+        const left = &operands[0];
+        const right = &operands[1];
         // OrdinaryHasInstance step 2 re-enters InstanceofOperator once per
         // [[BoundTargetFunction]] link. Nothing between two links runs user
         // code, so unwrap the chain in this frame rather than recursing into it
         // (#940); each hop still repeats the observable @@hasInstance lookup.
-        var right = r;
         while (true) {
             if (!right.isObject())
                 return self.throwError("TypeError", "Right-hand side of 'instanceof' is not an object");
@@ -23946,7 +24021,7 @@ pub const Interpreter = struct {
             // custom `[Symbol.hasInstance]` (even on a non-callable object) decides
             // membership, with ToBoolean applied to its result.
             if (self.wellKnownSymbolKey("hasInstance")) |hk| {
-                const handler = try self.getProperty(right, hk);
+                const handler = try self.getProperty(right.*, hk);
                 if (!handler.isUndefined() and !handler.isNull()) {
                     if (!handler.isCallable())
                         return self.throwError("TypeError", "Symbol.hasInstance method is not callable");
@@ -23955,25 +24030,25 @@ pub const Interpreter = struct {
                     if (handler.isObject() and handler.asObj().native == functionHasInstanceFn) {
                         if (!right.asObj().isCallableObject()) return false;
                         if (boundTargetOf(right.asObj())) |target| {
-                            right = target;
+                            right.* = target;
                             continue;
                         }
-                        return self.ordinaryHasInstance(right.asObj(), l);
+                        return self.ordinaryHasInstance(right.asObj(), left.*);
                     }
-                    return (try self.callValueWithThis(handler, &.{l}, right)).toBoolean();
+                    return (try self.callValueWithThis(handler, &.{left.*}, right.*)).toBoolean();
                 }
             }
             if (right.asObj().hostClassHooks()) |hooks| if (hooks.has_instance) |has_instance| {
                 self.recordExecutionTier(.host_callbacks);
-                return has_instance(@ptrCast(self), right.asObj(), l);
+                return has_instance(@ptrCast(self), right.asObj(), left.*);
             };
             if (!right.asObj().isCallableObject())
                 return self.throwError("TypeError", "Right-hand side of 'instanceof' is not callable");
             if (boundTargetOf(right.asObj())) |target| {
-                right = target;
+                right.* = target;
                 continue;
             }
-            return self.ordinaryHasInstance(right.asObj(), l);
+            return self.ordinaryHasInstance(right.asObj(), left.*);
         }
     }
 
@@ -24029,12 +24104,22 @@ pub const Interpreter = struct {
             return self.instanceOf(l, bf.target);
         }
         if (!builtins.isRealObject(l)) return false;
-        const lo = l.asObj();
+        // A callable Proxy constructor runs its `get` trap for "prototype", and
+        // a Proxy on the chain runs `getPrototypeOf` at each step. The identity
+        // comparison below is only meaningful if the candidate and the target
+        // prototype were both rewritten by any collection those traps reached.
+        var operands = [2]Value{ l, Value.undef() };
+        var roots = OperandRoots{ .previous = self.gc_operand_roots, .values = &operands };
+        if (self.gc != null) self.gc_operand_roots = &roots;
+        defer if (self.gc != null) {
+            self.gc_operand_roots = roots.previous;
+        };
         const p = try self.getProperty(Value.obj(rc), "prototype");
         if (!builtins.isRealObject(p)) return self.throwError("TypeError", "Function has non-object prototype in instanceof check");
-        var cur = try self.objectGetPrototypeValue(lo);
+        operands[1] = p;
+        var cur = try self.objectGetPrototypeValue(operands[0].asObj());
         while (cur.isObject()) {
-            if (cur.asObj() == p.asObj()) return true;
+            if (cur.asObj() == operands[1].asObj()) return true;
             cur = try self.objectGetPrototypeValue(cur.asObj());
         }
         // OrdinaryHasInstance depends only on this prototype chain. Error
@@ -59208,6 +59293,114 @@ test "Object reflection roots unwind on every allocation failure" {
         defer std.debug.assert(fault_backing.deinit() == .ok);
         try std.testing.checkAllAllocationFailures(fault_backing.allocator(), Probe.run, .{operation});
     }
+}
+
+test "binary operators publish primitive operands before their first allocation" {
+    // The VM pops both operands before the shared helper runs, so the helper's
+    // own frame is their only owner. Observe every allocation the operator
+    // makes and require the operand frame to be published already: a root
+    // stack that had to grow first would allocate before it protected anything.
+    const Observer = struct {
+        backing: std.mem.Allocator,
+        machine: ?*Interpreter = null,
+        allocations: usize = 0,
+        unpublished: usize = 0,
+        left_missing: usize = 0,
+        both_strings: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.machine) |machine| {
+                self.allocations += 1;
+                if (machine.gc_operand_roots) |roots| {
+                    const left = roots.values[0];
+                    if (!left.isString() or !std.mem.eql(u8, left.asStr(), "left"))
+                        self.left_missing += 1;
+                    if (left.isString() and roots.values[1].isString()) self.both_strings += 1;
+                } else self.unpublished += 1;
+            }
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ret_addr);
+        }
+
+        const vtable: std.mem.Allocator.VTable = .{
+            .alloc = allocFn,
+            .resize = resizeFn,
+            .remap = remapFn,
+            .free = freeFn,
+        };
+    };
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = Environment{ .arena = a };
+    // Nothing here collects; the sentinel selects the managed-Context path.
+    var gc_sentinel: u8 = 0;
+    var machine = Interpreter{ .arena = a, .env = &env, .root_shape = undefined, .gc = &gc_sentinel };
+    const left = try Value.strAlloc(a, "left");
+    // Not a cached small integer, so ToString must allocate its result while
+    // the left string has no owner but the operand frame.
+    const right = Value.num(1234567.5);
+
+    var observer = Observer{ .backing = a };
+    machine.arena = observer.allocator();
+    observer.machine = &machine;
+    const joined = try machine.applyBinary(.add, left, right);
+    observer.machine = null;
+    machine.arena = a;
+    try std.testing.expectEqualStrings("left1234567.5", try joined.asWtf8(a));
+    try std.testing.expect(observer.allocations >= 2);
+    try std.testing.expectEqual(@as(usize, 0), observer.unpublished);
+    try std.testing.expectEqual(@as(usize, 0), observer.left_missing);
+    // The result buffer was requested only after the completed right-side
+    // string had replaced the number in its slot.
+    try std.testing.expect(observer.both_strings >= 1);
+    try std.testing.expect(machine.gc_operand_roots == null);
+    try std.testing.expectEqual(@as(usize, 0), machine.gc_temp_roots.capacity);
+
+    // Immediate-only arithmetic and strict equality stay on the root-free path.
+    observer = .{ .backing = a };
+    machine.arena = observer.allocator();
+    observer.machine = &machine;
+    try std.testing.expectEqual(@as(f64, 5), (try machine.applyBinary(.add, Value.num(2), Value.num(3))).asNum());
+    try std.testing.expect((try machine.applyBinary(.eq_strict, left, left)).asBool());
+    observer.machine = null;
+    machine.arena = a;
+    try std.testing.expectEqual(@as(usize, 0), observer.allocations);
+
+    // Every failing allocation unwinds the frame it was published under.
+    var fail_index: usize = 0;
+    while (fail_index < 64) : (fail_index += 1) {
+        var failing: std.testing.FailingAllocator = .init(a, .{ .fail_index = fail_index });
+        machine.arena = failing.allocator();
+        defer machine.arena = a;
+        const outcome = machine.applyBinary(.add, left, right);
+        try std.testing.expect(machine.gc_operand_roots == null);
+        if (outcome) |completed| {
+            try std.testing.expectEqualStrings("left1234567.5", try completed.asWtf8(a));
+            try std.testing.expect(fail_index >= 2);
+            break;
+        } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+    } else return error.TestUnexpectedResult;
 }
 
 test "numeric updates unwind temporary roots on every allocation failure" {

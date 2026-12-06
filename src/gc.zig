@@ -3268,6 +3268,9 @@ pub fn traceInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
         v.mark(call.caller_function);
         if (call.caller_this_cell) |cell| markValue(v, cell.value());
     }
+    var operand_roots = machine.gc_operand_roots;
+    while (operand_roots) |operands| : (operand_roots = operands.previous)
+        for (operands.values) |operand| markValue(v, operand);
     // A tree tail call is prepared after its owning call's root record has been
     // published, but is consumed after that record is retired. Keep the pending
     // [[Call]] inputs live across that handoff (including a callee that triggers
@@ -3425,6 +3428,9 @@ pub fn relocateInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
         gc_relocation.rewriteOptionalSlot(v, Object, &call.caller_function);
         if (call.caller_this_cell) |cell| gc_relocation.rewriteAtomicValueSlot(v, &cell.value_bits);
     }
+    var operand_roots = machine.gc_operand_roots;
+    while (operand_roots) |operands| : (operand_roots = operands.previous)
+        for (operands.values) |*operand| gc_relocation.rewriteValueSlot(v, operand);
     for (machine.gc_execs.items) |exec| relocateExecRoots(exec, v);
     if (machine.tree_tail_call) |*tail| {
         gc_relocation.rewriteValueSlot(v, &tail.callee);
@@ -3671,6 +3677,60 @@ test "microtask nested checkpoints trace and relocate every outer job" {
     try std.testing.expectEqual(&new_objects[3], inner.pending[0].callback.asObj());
     visitor.seen = @splat(false);
     machine.outer_microtask_roots = null;
+    traceInterpreterRoots(&machine, &visitor);
+    for (visitor.seen) |seen| try std.testing.expect(!seen);
+}
+
+test "nested native operand frames are traced and relocated in place" {
+    const context = try ContextMod.Context.create(std.testing.allocator);
+    defer context.destroy();
+    var machine = context.interpreter();
+    var old_objects: [3]Object = @splat(.{});
+    var new_objects = old_objects;
+    // An immediate shares a frame with cells and must pass through untouched.
+    var outer_values = [2]Value{ Value.obj(&old_objects[0]), Value.num(7) };
+    var inner_values = [2]Value{ Value.obj(&old_objects[1]), Value.obj(&old_objects[2]) };
+    var outer = interp.OperandRoots{ .previous = null, .values = &outer_values };
+    var inner = interp.OperandRoots{ .previous = &outer, .values = &inner_values };
+    machine.gc_operand_roots = &inner;
+    const Visitor = struct {
+        old: *[3]Object,
+        new: *[3]Object,
+        seen: [3]bool = @splat(false),
+
+        pub fn concurrent(_: *@This()) bool {
+            return false;
+        }
+
+        pub fn mark(self: *@This(), maybe: anytype) void {
+            const cell = switch (@typeInfo(@TypeOf(maybe))) {
+                .optional => maybe orelse return,
+                .pointer => maybe,
+                else => @compileError("expected cell pointer"),
+            };
+            for (self.old, 0..) |*object, i|
+                if (@intFromPtr(cell) == @intFromPtr(object)) {
+                    self.seen[i] = true;
+                };
+        }
+
+        pub fn resolve(self: *@This(), old: *anyopaque) *anyopaque {
+            for (self.old, 0..) |*object, i|
+                if (old == @as(*anyopaque, @ptrCast(object))) return &self.new[i];
+            return old;
+        }
+    };
+    var visitor = Visitor{ .old = &old_objects, .new = &new_objects };
+    traceInterpreterRoots(&machine, &visitor);
+    for (visitor.seen) |seen| try std.testing.expect(seen);
+    relocateInterpreterRoots(&machine, &visitor);
+    try std.testing.expectEqual(&new_objects[0], outer_values[0].asObj());
+    try std.testing.expectEqual(@as(f64, 7), outer_values[1].asNum());
+    try std.testing.expectEqual(&new_objects[1], inner_values[0].asObj());
+    try std.testing.expectEqual(&new_objects[2], inner_values[1].asObj());
+    // A retired frame contributes nothing.
+    visitor.seen = @splat(false);
+    machine.gc_operand_roots = null;
     traceInterpreterRoots(&machine, &visitor);
     for (visitor.seen) |seen| try std.testing.expect(!seen);
 }
