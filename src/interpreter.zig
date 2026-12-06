@@ -16260,6 +16260,13 @@ pub const Interpreter = struct {
             return Value.boolVal(setFindPos(o, key, self.arena) != null);
         }
         if (eq(name, "delete")) {
+            // Check membership before allocating a GC tombstone object so misses
+            // allocate zero garbage (mirroring Map.prototype.set's pre-check).
+            {
+                const elements_locked_pre = o.lockElements();
+                defer o.unlockElements(elements_locked_pre);
+                if (setFindPos(o, key, self.arena) == null) return Value.boolVal(false);
+            }
             const tomb = try gc_mod.allocObj(self.arena);
             tomb.* = .{ .behavior = .{ .is_set_deleted = true } };
             const elements_locked_9 = o.lockElements();
@@ -30121,7 +30128,9 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
             try taSortDefault(self, ta, ta, len);
             return recv;
         }
-        const buf = try self.arena.alloc(Value, len);
+        const sort_alloc = self.gcRootAllocator();
+        const buf = try sort_alloc.alloc(Value, len);
+        defer sort_alloc.free(buf);
         var i: usize = 0;
         while (i < len) : (i += 1) buf[i] = try self.taLoad(ta, i);
         try taSort(self, buf, cmp);
@@ -30157,12 +30166,54 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
             if (s.kind.isBigInt() != ta.kind.isBigInt()) return self.throwError("TypeError", "Cannot mix BigInt and other types when setting a TypedArray");
             const slen = s.currentLength() orelse return self.throwError("TypeError", "source TypedArray buffer is detached or out of bounds");
             if (offset > tlen or slen > tlen - offset) return self.throwError("RangeError", "offset is out of bounds");
-            // Snapshot the source first so an overlapping same-buffer copy is safe.
-            const tmp = try self.arena.alloc(Value, slen);
-            var i: usize = 0;
-            while (i < slen) : (i += 1) tmp[i] = try self.taLoad(s, i);
-            i = 0;
-            while (i < slen) : (i += 1) try self.taStore(ta, offset + i, tmp[i]);
+            const dst_abuf = ta.buffer.arrayBuffer().?;
+            if (dst_abuf.immutable) return self.throwError("TypeError", "Cannot modify an immutable ArrayBuffer");
+            if (s.kind == ta.kind and slen > 0) {
+                const src_abuf = s.buffer.arrayBuffer().?;
+                const lock_dst = dst_abuf.needsElementLock();
+                const lock_src = src_abuf != dst_abuf and src_abuf.needsElementLock();
+                if (lock_dst and lock_src) {
+                    if (@intFromPtr(dst_abuf) < @intFromPtr(src_abuf)) {
+                        dst_abuf.lockBuffer();
+                        src_abuf.lockBuffer();
+                    } else {
+                        src_abuf.lockBuffer();
+                        dst_abuf.lockBuffer();
+                    }
+                } else if (lock_dst) {
+                    dst_abuf.lockBuffer();
+                } else if (lock_src) {
+                    src_abuf.lockBuffer();
+                }
+                defer {
+                    if (lock_src) src_abuf.unlockBuffer();
+                    if (lock_dst) dst_abuf.unlockBuffer();
+                }
+                const live_dst = ta.currentLength() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
+                const live_src = s.currentLength() orelse return self.throwError("TypeError", "source TypedArray buffer is detached or out of bounds");
+                const copy_elems = @min(slen, @min(live_src, if (offset <= live_dst) live_dst - offset else 0));
+                if (copy_elems > 0) {
+                    const esz = ta.kind.byteSize();
+                    value.copyArrayBufferBytes(
+                        dst_abuf,
+                        dst_abuf.bytes(),
+                        ta.byte_offset + offset * esz,
+                        src_abuf,
+                        src_abuf.bytes(),
+                        s.byte_offset,
+                        copy_elems * esz,
+                    );
+                }
+            } else if (slen > 0) {
+                // Snapshot the source first so an overlapping same-buffer copy is safe.
+                const tmp_alloc = self.gcRootAllocator();
+                const tmp = try tmp_alloc.alloc(Value, slen);
+                defer tmp_alloc.free(tmp);
+                var i: usize = 0;
+                while (i < slen) : (i += 1) tmp[i] = try self.taLoad(s, i);
+                i = 0;
+                while (i < slen) : (i += 1) try self.taStore(ta, offset + i, tmp[i]);
+            }
         } else {
             // SetTypedArrayFromArrayLike: ToObject(source) — boxes a primitive
             // (string/number/boolean/symbol), throws on undefined/null — then Get
@@ -30170,9 +30221,11 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
             const src_v = Value.obj(try self.toObject(src));
             const slen = toLen(try self.toNumberV(try self.getProperty(src_v, "length")));
             if (offset > tlen or slen > tlen - offset) return self.throwError("RangeError", "offset is out of bounds");
+            var kbuf: [32]u8 = undefined;
             var k: usize = 0;
             while (k < slen) : (k += 1) {
-                const v = try self.getProperty(src_v, try std.fmt.allocPrint(self.arena, "{d}", .{k}));
+                const kstr = std.fmt.bufPrint(&kbuf, "{d}", .{k}) catch unreachable;
+                const v = try self.getProperty(src_v, kstr);
                 try self.taStore(ta, offset + k, v);
             }
         }

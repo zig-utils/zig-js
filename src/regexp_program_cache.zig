@@ -120,11 +120,16 @@ pub const Cache = struct {
         // leases or live captures retain this entry.
         matcher: ?*Regex.Matcher = null,
         pins: usize = 0,
+        referenced: bool = false,
     };
 
     allocator: std.mem.Allocator,
     entries: [capacity]Entry = undefined,
     occupied: [capacity]bool = @splat(false),
+    /// Intrusive 256-bucket hash chain over `entries` for O(1) lookup while
+    /// preserving full 256-slot capacity and stable indices for active leases.
+    bucket_heads: [capacity]i16 = @splat(-1),
+    next_in_bucket: [capacity]i16 = @splat(-1),
     len: usize = 0,
     next: usize = 0,
 
@@ -263,14 +268,60 @@ pub const Cache = struct {
         return entry.hash == hash and std.mem.eql(u8, entry.flags, flags) and std.mem.eql(u8, entry.source, source);
     }
 
+    fn bucketIndex(hash: u64) usize {
+        return @intCast(hash & (capacity - 1));
+    }
+
+    fn linkBucket(self: *Cache, slot: usize, hash: u64) void {
+        const b = bucketIndex(hash);
+        self.next_in_bucket[slot] = self.bucket_heads[b];
+        self.bucket_heads[b] = @intCast(slot);
+    }
+
+    fn unlinkBucket(self: *Cache, slot: usize, hash: u64) void {
+        const b = bucketIndex(hash);
+        const target: i16 = @intCast(slot);
+        var link = &self.bucket_heads[b];
+        while (link.* >= 0) {
+            if (link.* == target) {
+                link.* = self.next_in_bucket[slot];
+                self.next_in_bucket[slot] = -1;
+                return;
+            }
+            link = &self.next_in_bucket[@intCast(link.*)];
+        }
+    }
+
+    fn pickEvictionVictim(self: *Cache) ?usize {
+        // Two-pass clock (second-chance LRU): pass 0 clears `referenced` on
+        // hot entries; pass 1 picks the first unpinned entry.
+        for (0..2) |pass| {
+            for (0..capacity) |offset| {
+                const candidate = (self.next + offset) % capacity;
+                if (!self.occupied[candidate]) continue;
+                const entry = &self.entries[candidate];
+                if (inUse(entry)) continue;
+                if (pass == 0 and entry.referenced) {
+                    entry.referenced = false;
+                    continue;
+                }
+                return candidate;
+            }
+        }
+        return null;
+    }
+
     fn inUse(entry: *const Entry) bool {
         return entry.pins != 0 or entry.owned.live_results != 0;
     }
 
     pub fn acquire(self: *Cache, source: []const u8, flags: []const u8) ?Lease {
         const hash = keyHash(source, flags);
-        for (&self.entries, self.occupied, 0..) |*entry, occupied, index| {
-            if (!occupied) continue;
+        var cur = self.bucket_heads[bucketIndex(hash)];
+        while (cur >= 0) {
+            const index: usize = @intCast(cur);
+            cur = self.next_in_bucket[index];
+            const entry = &self.entries[index];
             if (!matches(entry, hash, source, flags)) continue;
             // A callback may recursively use the same RegExp while its outer
             // operation still owns matcher state. Skip pinned matches so the
@@ -278,6 +329,7 @@ pub const Cache = struct {
             // program/matcher pair instead of corrupting the outer search.
             if (inUse(entry)) continue;
             entry.pins = 1;
+            entry.referenced = true;
             return .{ .owner = .{ .cached = .{ .cache = self, .index = index } } };
         }
         return null;
@@ -288,11 +340,9 @@ pub const Cache = struct {
     /// a hole and is filled by `adopt` after compilation succeeds.
     pub fn ownerForMiss(self: *Cache) !*OwnedProgram {
         if (self.len < capacity) return OwnedProgram.create(self.allocator);
-        for (0..capacity) |offset| {
-            const candidate = (self.next + offset) % capacity;
-            if (!self.occupied[candidate]) continue;
+        if (self.pickEvictionVictim()) |candidate| {
             const entry = &self.entries[candidate];
-            if (inUse(entry)) continue;
+            self.unlinkBucket(candidate, entry.hash);
             if (entry.matcher) |matcher| matcher.deinit();
             const owned = entry.owned;
             owned.reset();
@@ -315,28 +365,27 @@ pub const Cache = struct {
                 index = candidate;
                 break;
             }
-        } else {
-            for (0..capacity) |offset| {
-                const candidate = (self.next + offset) % capacity;
-                if (inUse(&self.entries[candidate])) continue;
-                destroyEntry(&self.entries[candidate]);
-                self.occupied[candidate] = false;
-                self.len -= 1;
-                index = candidate;
-                break;
-            }
+        } else if (self.pickEvictionVictim()) |candidate| {
+            self.unlinkBucket(candidate, self.entries[candidate].hash);
+            destroyEntry(&self.entries[candidate]);
+            self.occupied[candidate] = false;
+            self.len -= 1;
+            index = candidate;
         }
         const target = index orelse return .{ .owner = .{ .transient = .{
             .owned = owned,
         } } };
+        const hash = keyHash(source, flags);
         self.entries[target] = .{
-            .hash = keyHash(source, flags),
+            .hash = hash,
             .source = source,
             .flags = flags,
             .owned = owned,
             .pins = 1,
+            .referenced = true,
         };
         self.occupied[target] = true;
+        self.linkBucket(target, hash);
         self.len += 1;
         self.next = (target + 1) % capacity;
         return .{ .owner = .{ .cached = .{ .cache = self, .index = target } } };
