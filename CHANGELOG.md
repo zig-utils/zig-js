@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.2.0 - 2026-12-06
+
+- feat(runtime): add concurrent HTTP server and non-blocking native Zig HTTP/TLS fetch (37c31420)
+- fix(build,audit): remove configure-time benchmark embed and sync dependency/thread inventories (50fc61b4)
+- perf(intl): pack cldr_numbers tables into zero-relocation binary blob (f7b7438e)
+- perf(intl): pack DisplayNames CLDR tables into zero-relocation binary blob (cbdb09bb)
+- perf(wasm,lexer): stack-backed Wasm call arena, skip GC root locks for non-GC modules, and SIMD lexer scanning (93563807)
+- perf(sync,json,context,agent): pool Condition.wait tickets, bypass SerializedAllocator for thread-safe allocators, batch agent cleanup, and SIMD JSON.parse (609091db)
+- docs(claude): supply the engine_options module in the per-module probe commands (39e5359c)
+- test(context): make the Date relocation case independent of the host time zone (842ef8a3)
+- fix(string,number): stop formatters leaving scratch in the execution arena (bb53b241)
+- perf(c_api,objc): intern primitive Boxed singletons, O(1) JSValueProtect/Unprotect index, and per-Class JSExport cache (a7b08ece)
+- perf(value,builtins): fast Array.map, StaticStringMap dispatch, native TypedArray fill/reverse/toReversed/with, and empty hole reclamation (073f665f)
+- perf(jsstring,shape,value): lazy UTF-16 JsString, variable-height Shape skip list, and O(1) keyOrderNeedsAdd (35753cbb)
+- perf(bytecode,vm,jit): compact Chunk.ics to dense property-op inline caches (86224b43)
+- perf(vm,interp,context): mirror .call fast paths in .call_with_this, expand threaded dispatch, and fix tiering heuristics (2437a0b2)
+- perf(jit): add Darwin MAP_JIT slab pool and move optimizer frame registers to x19-x24 (a8fc5630)
+- tools(threadfuzz): report waitAsync counters when the mid-GC microtask check fails (d7d95c06)
+- fix(gc,interpreter): publish native operator operands before the first allocation (26a33804)
+- test(context): drop per-allocation stack capture from the canonical-string recovery case (e34d5ba5)
+
 ## v0.1.0 - 2026-12-06
 
 - feat(runtime): add async Bun.spawn/timers event loop, binary fetch, and .app bundle loader (dd945bae)
