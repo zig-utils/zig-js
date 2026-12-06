@@ -18000,7 +18000,7 @@ export fn JSGlobalContextSetName(ctx: JSContextRef, name: JSStringRef) callconv(
         return;
     }
     const string = strFrom(name) orelse return;
-    c.c_api_name_utf16 = c.arena().dupe(u16, string.utf16) catch return;
+    c.c_api_name_utf16 = c.arena().dupe(u16, string.utf16Slice() catch return) catch return;
 }
 
 /// Process-wide JavaScriptCore remote-inspector controls. They configure the
@@ -23359,14 +23359,18 @@ export fn JSStringGetLength(str: JSStringRef) callconv(.c) usize {
     return s.utf16Len();
 }
 
+const empty_utf16_sentinel: [1]u16 = .{0};
+
 export fn JSStringGetCharactersPtr(str: JSStringRef) callconv(.c) [*c]const u16 {
     const s = strFrom(str) orelse return null;
-    return s.utf16.ptr;
+    if (s.utf16_len == 0) return &empty_utf16_sentinel;
+    const slice = s.utf16Slice() catch return null;
+    return slice.ptr;
 }
 
 export fn JSStringGetMaximumUTF8CStringSize(str: JSStringRef) callconv(.c) usize {
     const s = strFrom(str) orelse return 0;
-    const payload = std.math.mul(usize, s.utf16.len, 3) catch return std.math.maxInt(usize);
+    const payload = std.math.mul(usize, s.utf16Len(), 3) catch return std.math.maxInt(usize);
     return std.math.add(usize, payload, 1) catch std.math.maxInt(usize);
 }
 
@@ -23386,15 +23390,21 @@ export fn JSStringGetUTF8CString(str: JSStringRef, buffer: [*c]u8, buffer_size: 
 export fn JSStringIsEqual(a: JSStringRef, b: JSStringRef) callconv(.c) bool {
     const left = strFrom(a) orelse return false;
     const right = strFrom(b) orelse return false;
-    return std.mem.eql(u16, left.utf16, right.utf16);
+    return left.equals(right);
 }
 
 export fn JSStringIsEqualToUTF8CString(a: JSStringRef, b: [*c]const u8) callconv(.c) bool {
     const left = strFrom(a) orelse return false;
     if (b == null) return false;
-    const utf16 = std.unicode.utf8ToUtf16LeAlloc(gpa, std.mem.sliceTo(b, 0)) catch return false;
+    const slice = std.mem.sliceTo(b, 0);
+    if (!left.has_unpaired_surrogate) {
+        if (!std.unicode.utf8ValidateSlice(slice)) return false;
+        return std.mem.eql(u8, left.bytes, slice);
+    }
+    const utf16 = std.unicode.utf8ToUtf16LeAlloc(gpa, slice) catch return false;
     defer gpa.free(utf16);
-    return std.mem.eql(u16, left.utf16, utf16);
+    const left_utf16 = left.utf16Slice() catch return false;
+    return std.mem.eql(u16, left_utf16, utf16);
 }
 
 // ---- JSWorker: embedder worker agents (issue #1 Phase 5) ----------------
@@ -27791,9 +27801,9 @@ test "C-API: JSString preserves embedded NUL and saturates maximum UTF-8 size" {
     try std.testing.expect(!JSStringIsEqualToUTF8CString(string, "a"));
 
     const raw = strFrom(string) orelse return error.StringInitFailed;
-    const original = raw.utf16;
-    raw.utf16 = raw.utf16.ptr[0 .. std.math.maxInt(usize) / 3 + 1];
-    defer raw.utf16 = original;
+    const original_len = raw.utf16_len;
+    raw.utf16_len = std.math.maxInt(usize) / 3 + 1;
+    defer raw.utf16_len = original_len;
     try std.testing.expectEqual(std.math.maxInt(usize), JSStringGetMaximumUTF8CStringSize(string));
 }
 

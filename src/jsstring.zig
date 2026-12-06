@@ -6,10 +6,16 @@ const std = @import("std");
 /// the C API hands ownership across the boundary.
 pub const JsString = struct {
     bytes: []u8,
-    /// Stable UTF-16 storage for JSStringGetCharactersPtr. It is allocated
-    /// eagerly so the borrowed pointer remains valid for the retained lifetime
-    /// of this immutable string and is safe to read from any thread.
-    utf16: []u16,
+    /// Lazily materialized UTF-16 storage for JSStringGetCharactersPtr.
+    /// Published via acquire/release CAS so the borrowed pointer remains valid
+    /// for the retained lifetime of this immutable string and is race-free
+    /// across threads, while UTF-8-only C-API callers avoid allocating and
+    /// transcoding UTF-16 altogether.
+    utf16_ptr: std.atomic.Value(?[*]u16) = .init(null),
+    utf16_len: usize,
+    /// True when constructed from UTF-16/WTF-8 that may contain lone surrogates
+    /// (in which case `bytes` substitutes U+FFFD and equality must compare UTF-16).
+    has_unpaired_surrogate: bool = false,
     refcount: std.atomic.Value(usize),
     gpa: std.mem.Allocator,
 
@@ -21,17 +27,22 @@ pub const JsString = struct {
     /// and substitute U+FFFD in the UTF-8 view a C caller reads. Genuinely
     /// malformed input still fails with `error.InvalidUtf8`.
     pub fn create(gpa: std.mem.Allocator, wtf8: []const u8) !*JsString {
-        if (!std.unicode.utf8ValidateSlice(wtf8)) {
+        const utf16_len = utf8ValidatedUtf16Len(wtf8) orelse {
             const units = try wtf8ToUtf16Alloc(gpa, wtf8);
             defer gpa.free(units);
             return createUtf16(gpa, units);
-        }
+        };
         const self = try gpa.create(JsString);
         errdefer gpa.destroy(self);
         const buf = try gpa.dupe(u8, wtf8);
-        errdefer gpa.free(buf);
-        const utf16 = try std.unicode.utf8ToUtf16LeAlloc(gpa, wtf8);
-        self.* = .{ .bytes = buf, .utf16 = utf16, .refcount = .init(1), .gpa = gpa };
+        self.* = .{
+            .bytes = buf,
+            .utf16_ptr = .init(null),
+            .utf16_len = utf16_len,
+            .has_unpaired_surrogate = false,
+            .refcount = .init(1),
+            .gpa = gpa,
+        };
         return self;
     }
 
@@ -41,10 +52,18 @@ pub const JsString = struct {
     pub fn createUtf16(gpa: std.mem.Allocator, units: []const u16) !*JsString {
         const self = try gpa.create(JsString);
         errdefer gpa.destroy(self);
-        const utf16 = try gpa.dupe(u16, units);
-        errdefer gpa.free(utf16);
-        const bytes = try utf16ToUtf8ReplacingUnpaired(gpa, units);
-        self.* = .{ .bytes = bytes, .utf16 = utf16, .refcount = .init(1), .gpa = gpa };
+        const utf16: ?[]u16 = if (units.len > 0) try gpa.dupe(u16, units) else null;
+        errdefer if (utf16) |slice| gpa.free(slice);
+        var has_unpaired = false;
+        const bytes = try utf16ToUtf8ReplacingUnpaired(gpa, units, &has_unpaired);
+        self.* = .{
+            .bytes = bytes,
+            .utf16_ptr = .init(if (utf16) |slice| slice.ptr else null),
+            .utf16_len = units.len,
+            .has_unpaired_surrogate = has_unpaired,
+            .refcount = .init(1),
+            .gpa = gpa,
+        };
         return self;
     }
 
@@ -70,7 +89,9 @@ pub const JsString = struct {
         if (prev == 1) {
             _ = self.refcount.load(.acquire);
             self.gpa.free(self.bytes);
-            self.gpa.free(self.utf16);
+            if (self.utf16_ptr.load(.monotonic)) |ptr| {
+                self.gpa.free(ptr[0..self.utf16_len]);
+            }
             self.gpa.destroy(self);
         }
     }
@@ -78,9 +99,76 @@ pub const JsString = struct {
     /// JSC's JSStringGetLength returns the number of UTF-16 code units. For
     /// ASCII this equals the byte length; astral code points count as 2.
     pub fn utf16Len(self: *const JsString) usize {
-        return self.utf16.len;
+        return self.utf16_len;
+    }
+
+    /// Return the stable UTF-16 view, lazily transcoding from `self.bytes` on
+    /// first request. Safe for concurrent callers via acquire/release CAS.
+    pub fn utf16Slice(self: *JsString) std.mem.Allocator.Error![]const u16 {
+        if (self.utf16_len == 0) return &.{};
+        if (self.utf16_ptr.load(.acquire)) |ptr| return ptr[0..self.utf16_len];
+
+        const buf = try self.gpa.alloc(u16, self.utf16_len);
+        if (self.utf16_len == self.bytes.len) {
+            // Pure ASCII: zero-extend bytes directly.
+            for (self.bytes, buf) |b, *dst| dst.* = b;
+        } else {
+            const written = std.unicode.utf8ToUtf16Le(buf, self.bytes) catch unreachable;
+            std.debug.assert(written == self.utf16_len);
+        }
+        if (self.utf16_ptr.cmpxchgStrong(null, buf.ptr, .acq_rel, .acquire)) |existing| {
+            self.gpa.free(buf);
+            return existing.?[0..self.utf16_len];
+        }
+        return buf;
+    }
+
+    pub fn equals(self: *JsString, other: *JsString) bool {
+        if (self == other) return true;
+        if (self.utf16_len != other.utf16_len) return false;
+        if (!self.has_unpaired_surrogate and !other.has_unpaired_surrogate) {
+            return std.mem.eql(u8, self.bytes, other.bytes);
+        }
+        const a = self.utf16Slice() catch return false;
+        const b = other.utf16Slice() catch return false;
+        return std.mem.eql(u16, a, b);
     }
 };
+
+/// Single-pass UTF-8 validation + UTF-16 code-unit count. Returns `null` if
+/// `bytes` is not valid UTF-8 (including WTF-8 lone surrogates).
+fn utf8ValidatedUtf16Len(bytes: []const u8) ?usize {
+    const Vec = @Vector(16, u8);
+    const high_bit: Vec = @splat(0x80);
+    const zero: Vec = @splat(0);
+    var i: usize = 0;
+    while (i + 16 <= bytes.len) : (i += 16) {
+        const chunk: Vec = bytes[i..][0..16].*;
+        if (@reduce(.Or, (chunk & high_bit) != zero)) break;
+    }
+    while (i < bytes.len and bytes[i] < 0x80) : (i += 1) {}
+    if (i == bytes.len) return bytes.len;
+
+    if (!std.unicode.utf8ValidateSlice(bytes[i..])) return null;
+    var units: usize = i;
+    while (i < bytes.len) {
+        const b = bytes[i];
+        if (b < 0x80) {
+            units += 1;
+            i += 1;
+        } else if (b < 0xE0) {
+            units += 1;
+            i += 2;
+        } else if (b < 0xF0) {
+            units += 1;
+            i += 3;
+        } else {
+            units += 2;
+            i += 4;
+        }
+    }
+    return units;
+}
 
 /// Decode WTF-8 to UTF-16 code units. Identical to UTF-8 decoding except that a
 /// three-byte sequence encoding U+D800..U+DFFF yields that lone surrogate as one
@@ -129,7 +217,8 @@ fn wtf8ToUtf16Alloc(gpa: std.mem.Allocator, wtf8: []const u8) ![]u16 {
     return units.toOwnedSlice(gpa);
 }
 
-fn utf16ToUtf8ReplacingUnpaired(gpa: std.mem.Allocator, units: []const u16) ![]u8 {
+fn utf16ToUtf8ReplacingUnpaired(gpa: std.mem.Allocator, units: []const u16, has_unpaired: *bool) ![]u8 {
+    has_unpaired.* = false;
     const max_len = try std.math.mul(usize, units.len, 3);
     const scratch = try gpa.alloc(u8, max_len);
     defer gpa.free(scratch);
@@ -146,9 +235,11 @@ fn utf16ToUtf8ReplacingUnpaired(gpa: std.mem.Allocator, units: []const u16) ![]u
                 codepoint = @intCast(0x10000 + (high << 10) + low);
                 input += 1;
             } else {
+                has_unpaired.* = true;
                 codepoint = 0xFFFD;
             }
         } else if (first >= 0xDC00 and first <= 0xDFFF) {
+            has_unpaired.* = true;
             codepoint = 0xFFFD;
         }
 
@@ -171,7 +262,7 @@ test "JSString retain/release is atomic across threads" {
             for (0..iterations) |_| {
                 const held = str.retain();
                 if (held.bytes.len == 0) @panic("lost JSString bytes");
-                if (!std.mem.eql(u16, held.utf16, std.unicode.utf8ToUtf16LeStringLiteral("thread-safe string")))
+                if (!std.mem.eql(u16, held.utf16Slice() catch @panic("oom"), std.unicode.utf8ToUtf16LeStringLiteral("thread-safe string")))
                     @panic("lost JSString UTF-16 backing");
                 held.release();
             }
@@ -194,7 +285,7 @@ test "JSString preserves raw UTF-16 including lone surrogates" {
     const units = [_]u16{ 'A', 0xD83D, 0xDE00, 0xD800, 'Z' };
     const s = try JsString.createUtf16(std.testing.allocator, &units);
     defer s.release();
-    try std.testing.expectEqualSlices(u16, &units, s.utf16);
+    try std.testing.expectEqualSlices(u16, &units, try s.utf16Slice());
     try std.testing.expectEqualStrings("A😀�Z", s.bytes);
 }
 
@@ -211,7 +302,7 @@ test "JSString accepts WTF-8 lone surrogates from the engine" {
     // The engine stores '\ud800' as the three-byte WTF-8 sequence ED A0 80.
     const s = try JsString.create(std.testing.allocator, "A\xed\xa0\x80Z");
     defer s.release();
-    try std.testing.expectEqualSlices(u16, &[_]u16{ 'A', 0xD800, 'Z' }, s.utf16);
+    try std.testing.expectEqualSlices(u16, &[_]u16{ 'A', 0xD800, 'Z' }, try s.utf16Slice());
     try std.testing.expectEqualStrings("A\u{FFFD}Z", s.bytes);
     try std.testing.expectEqual(@as(usize, 3), s.utf16Len());
 }
@@ -219,12 +310,12 @@ test "JSString accepts WTF-8 lone surrogates from the engine" {
 test "JSString WTF-8 ingress keeps astral pairs and rejects malformed bytes" {
     const astral = try JsString.create(std.testing.allocator, "\xf0\x9f\x98\x80");
     defer astral.release();
-    try std.testing.expectEqualSlices(u16, &[_]u16{ 0xD83D, 0xDE00 }, astral.utf16);
+    try std.testing.expectEqualSlices(u16, &[_]u16{ 0xD83D, 0xDE00 }, try astral.utf16Slice());
 
     // A surrogate PAIR spelled as two WTF-8 sequences stays two units.
     const paired = try JsString.create(std.testing.allocator, "\xed\xa0\xbd\xed\xb8\x80");
     defer paired.release();
-    try std.testing.expectEqualSlices(u16, &[_]u16{ 0xD83D, 0xDE00 }, paired.utf16);
+    try std.testing.expectEqualSlices(u16, &[_]u16{ 0xD83D, 0xDE00 }, try paired.utf16Slice());
 
     try std.testing.expectError(error.InvalidUtf8, JsString.create(std.testing.allocator, "\xed\xa0"));
     try std.testing.expectError(error.InvalidUtf8, JsString.create(std.testing.allocator, "\xed\xa0\x41"));

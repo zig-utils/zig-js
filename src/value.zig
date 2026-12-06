@@ -2676,6 +2676,10 @@ pub const ObjectColdState = struct {
     /// Logical Array length only when it exceeds the dense element count.
     /// Packed dense arrays derive their length directly and leave this zero.
     array_len: u32 = 0,
+    /// True once a data↔accessor conversion deleted a property while preserving
+    /// its key_order slot; when false, live membership in `key_order` is simply
+    /// `shape ∪ accessors`, avoiding an O(N) linear scan per property insertion.
+    key_order_has_conversion: bool = false,
     arg_map_env: ?*anyopaque = null,
     arg_map_names: [][]const u8 = &.{},
     /// Sloppy VM-frame parameter cells. The owning arguments object and any
@@ -6362,10 +6366,15 @@ pub const Object = struct {
             // neither semantic metadata nor the Object's shared hash context.
             try self.ensureKeyOrderUnlocked(arena);
             const order = self.keyOrder().?;
+            const cold_state = self.coldState().?;
+            const needs_add = if (cold_state.key_order_has_conversion)
+                keyOrderNeedsAdd(order, name)
+            else
+                self.shape == null or self.shape.?.lookup(name) == null;
             var pending_order_key: ?[]u8 = null;
             var pending_order_allocator: ?std.mem.Allocator = null;
             defer if (pending_order_key) |owned| pending_order_allocator.?.free(owned);
-            if (keyOrderNeedsAdd(order, name)) {
+            if (needs_add) {
                 const order_alloc = try self.keyOrderAllocator(arena);
                 const owned = try order_alloc.dupe(u8, name);
                 order.ensureUnusedCapacity(order_alloc, 1) catch |err| {
@@ -6876,7 +6885,13 @@ pub const Object = struct {
         const child = transition.shape;
         var pending_order_key: ?[]const u8 = null;
         if (self.keyOrder()) |order| {
-            const should_append = keyOrderNeedsAdd(order, name);
+            const cold_state = self.coldState().?;
+            const should_append = if (cold_state.key_order_has_conversion)
+                keyOrderNeedsAdd(order, name)
+            else if (self.accessorsMap()) |acc|
+                !acc.contains(self.installedNameHashContext(), name)
+            else
+                true;
             if (should_append) {
                 const alloc = try self.keyOrderAllocator(arena);
                 try order.ensureUnusedCapacity(alloc, 1);
@@ -7043,7 +7058,9 @@ pub const Object = struct {
         var pending_order_key: ?[]u8 = null;
         var pending_order_allocator: ?std.mem.Allocator = null;
         errdefer if (pending_order_key) |owned| pending_order_allocator.?.free(owned);
-        if (!preserve_order) {
+        if (preserve_order) {
+            if (self.coldState()) |cold| cold.key_order_has_conversion = true;
+        } else {
             try self.ensureKeyOrderUnlocked(arena);
             const order = self.keyOrder().?;
             const alloc = try self.keyOrderAllocator(arena);
@@ -7154,7 +7171,9 @@ pub const Object = struct {
         try self.ensureKeyOrderUnlocked(arena);
         var pending_order_key: ?[]const u8 = null;
         const next = (try current.deleteTransition(key)) orelse return true;
-        if (!preserve_order) {
+        if (preserve_order) {
+            if (self.coldState()) |cold| cold.key_order_has_conversion = true;
+        } else {
             const order = self.keyOrder().?;
             const alloc = try self.keyOrderAllocator(arena);
             try order.ensureUnusedCapacity(alloc, 1);

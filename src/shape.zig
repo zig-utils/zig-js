@@ -189,10 +189,23 @@ fn ConcurrentStringSkipList(comptime ValueType: type) type {
         const SipHash = std.crypto.auth.siphash.SipHash64(2, 4);
 
         pub const Node = struct {
-            next: [max_level]Link,
             key: []const u8,
             value: ValueType,
             height: u8,
+
+            /// Trailing `[height]Link` forward pointers stored immediately after
+            /// the Node header, cutting average node size from 224 B to ~48 B.
+            inline fn nextConst(self: *const Node) [*]const Link {
+                comptime std.debug.assert(@sizeOf(Node) % @alignOf(Link) == 0);
+                const base: [*]const u8 = @ptrCast(self);
+                return @ptrCast(@alignCast(base + @sizeOf(Node)));
+            }
+
+            inline fn nextMut(self: *Node) [*]Link {
+                comptime std.debug.assert(@sizeOf(Node) % @alignOf(Link) == 0);
+                const base: [*]u8 = @ptrCast(self);
+                return @ptrCast(@alignCast(base + @sizeOf(Node)));
+            }
         };
 
         pub const Head = struct {
@@ -225,14 +238,14 @@ fn ConcurrentStringSkipList(comptime ValueType: type) type {
             while (level > 0) {
                 level -= 1;
                 var cursor = if (predecessor) |node|
-                    node.next[level].load(.acquire)
+                    node.nextConst()[level].load(.acquire)
                 else
                     list.next[level].load(.acquire);
                 while (cursor) |node| {
                     switch (std.mem.order(u8, node.key, key)) {
                         .lt => {
                             predecessor = node;
-                            cursor = node.next[level].load(.acquire);
+                            cursor = node.nextConst()[level].load(.acquire);
                         },
                         .eq => return node.value,
                         .gt => break,
@@ -259,7 +272,7 @@ fn ConcurrentStringSkipList(comptime ValueType: type) type {
             while (level > 0) {
                 level -= 1;
                 var link: *Link = if (predecessor) |node|
-                    @constCast(&node.next[level])
+                    @constCast(&node.nextConst()[level])
                 else
                     &head.next[level];
                 var cursor = link.load(.acquire);
@@ -267,7 +280,7 @@ fn ConcurrentStringSkipList(comptime ValueType: type) type {
                     switch (std.mem.order(u8, node.key, key)) {
                         .lt => {
                             predecessor = node;
-                            link = @constCast(&node.next[level]);
+                            link = @constCast(&node.nextConst()[level]);
                             cursor = link.load(.acquire);
                         },
                         .eq => return,
@@ -278,10 +291,14 @@ fn ConcurrentStringSkipList(comptime ValueType: type) type {
             }
 
             const height = nodeHeight(head, key);
-            const node = try arena.create(Node);
-            node.* = .{ .next = emptyLinks(), .key = key, .value = list_value, .height = height };
+            const node_align = comptime std.mem.Alignment.fromByteUnits(@max(@alignOf(Node), @alignOf(Link)));
+            const total_bytes = @sizeOf(Node) + @as(usize, height) * @sizeOf(Link);
+            const raw = try arena.alignedAlloc(u8, node_align, total_bytes);
+            const node: *Node = @ptrCast(@alignCast(raw.ptr));
+            node.* = .{ .key = key, .value = list_value, .height = height };
+            const links = node.nextMut();
             for (0..height) |index|
-                node.next[index].store(predecessors[index].load(.monotonic), .monotonic);
+                links[index] = .init(predecessors[index].load(.monotonic));
             // Level zero makes the node reachable to every reader. Higher-level
             // links are accelerators and may appear afterward without affecting
             // exactness.
@@ -297,7 +314,7 @@ fn ConcurrentStringSkipList(comptime ValueType: type) type {
             while (level > 0) {
                 level -= 1;
                 var cursor = if (predecessor) |node|
-                    node.next[level].load(.acquire)
+                    node.nextConst()[level].load(.acquire)
                 else
                     list.next[level].load(.acquire);
                 while (cursor) |node| {
@@ -305,7 +322,7 @@ fn ConcurrentStringSkipList(comptime ValueType: type) type {
                     switch (std.mem.order(u8, node.key, key)) {
                         .lt => {
                             predecessor = node;
-                            cursor = node.next[level].load(.acquire);
+                            cursor = node.nextConst()[level].load(.acquire);
                         },
                         .eq, .gt => break,
                     }
