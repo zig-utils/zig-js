@@ -1361,7 +1361,7 @@ pub const Lexer = struct {
         var in_class = false;
         while (self.i < self.src.len) {
             const c = self.src[self.i];
-            if (self.lineTerminatorLenAt(self.i) != null)
+            if (c == '\n' or c == '\r' or (c == 0xe2 and self.lineTerminatorLenAt(self.i) != null))
                 return self.fail(LexError.UnterminatedString, .unterminated_string, start);
             if (c == '\\') {
                 if (lineTerminatorLen(self.src, self.i + 1) != null)
@@ -1383,7 +1383,7 @@ pub const Lexer = struct {
         const pattern = self.src[pat_start..self.i];
         self.i += 1; // closing /
         const flags_start = self.i;
-        while (self.i < self.src.len and std.ascii.isAlphabetic(self.src[self.i])) self.i += 1;
+        while (self.i < self.src.len and isIdentPart(self.src[self.i])) self.i += 1;
         return .{ .kind = .regex, .text = pattern, .flags = self.src[flags_start..self.i], .pos = start };
     }
 };

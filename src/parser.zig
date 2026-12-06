@@ -1714,9 +1714,9 @@ pub const Parser = struct {
     }
 
     fn isEscapedReservedWord(self: *Parser, t: Token) bool {
+        if (t.kind != .identifier or !t.escaped_identifier) return false;
         const keyword = bindingKeywordClass(t.text);
-        return t.kind == .identifier and t.escaped_identifier and
-            (keyword.always_reserved or (self.strict and keyword.strict_reserved));
+        return keyword.always_reserved or (self.strict and keyword.strict_reserved);
     }
 
     fn letDeclAhead(self: *Parser) bool {
