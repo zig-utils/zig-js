@@ -12080,11 +12080,15 @@ pub const Interpreter = struct {
             if (prim.isObject() and prim.asObj().is_symbol)
                 return self.throwError("TypeError", "Cannot convert a symbol to a string");
             if (prim.isString()) return prim;
-            return Value.strAlloc(self.arena, try prim.toString(self.arena));
+            var scratch = self.stringScratch();
+            defer scratch.deinit();
+            return Value.strAlloc(self.arena, try prim.toString(scratch.allocator()));
         }
         if (v.isString()) return v;
         if (v.isNumber()) if (smallIntegerString(v.asNum())) |cell| return Value.strCell(cell);
-        return Value.strAlloc(self.arena, try v.toString(self.arena));
+        var scratch = self.stringScratch();
+        defer scratch.deinit();
+        return Value.strAlloc(self.arena, try v.toString(scratch.allocator()));
     }
 
     /// Like `toStringV`, but a string result is returned as canonical WTF-8 via
@@ -30322,14 +30326,18 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
         self.gc_operand_roots = &sep_roots;
         defer self.gc_operand_roots = sep_roots.previous;
         const sep = if (args.len > 0 and !args[0].isUndefined()) try self.toStringWtf8Rooted(args[0], &sep_root[0]) else ",";
+        const out_alloc = gc_mod.temporaryAllocator(self.arena);
+        var elem_scratch = self.stringScratch();
+        defer elem_scratch.deinit();
         var buf: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer buf.deinit(out_alloc);
         var i: usize = 0;
         while (i < len) : (i += 1) {
-            if (i > 0) try buf.appendSlice(self.arena, sep);
+            if (i > 0) try buf.appendSlice(out_alloc, sep);
             const el = try self.taLoadIdx(ta, i);
-            if (!el.isUndefined()) try buf.appendSlice(self.arena, try self.toStringWtf8(el));
+            if (!el.isUndefined()) try buf.appendSlice(out_alloc, try el.toString(elem_scratch.allocator()));
         }
-        return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+        return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
     }
     if (eq(name, "toLocaleString")) {
         // Per spec: R = ToString(? Invoke(element, "toLocaleString")), joined by ",".
@@ -31163,27 +31171,27 @@ fn hexDigit(c: u8) ?u8 {
 /// DecodeBase64Chunk: append the 1–3 bytes a 2/3/4-sextet chunk encodes. With
 /// `throw_extra` (strict mode) a non-zero tail-bit pattern yields no output and
 /// signals an error instead.
-fn decodeBase64Chunk(self: *Interpreter, bytes: *std.ArrayListUnmanaged(u8), chunk: []const u8, throw_extra: bool) EvalError!bool {
+fn decodeBase64Chunk(allocator: std.mem.Allocator, bytes: *std.ArrayListUnmanaged(u8), chunk: []const u8, throw_extra: bool) EvalError!bool {
     switch (chunk.len) {
         2 => {
             if (throw_extra and (chunk[1] & 0x0F) != 0) return true;
-            try bytes.append(self.arena, (chunk[0] << 2) | (chunk[1] >> 4));
+            try bytes.append(allocator, (chunk[0] << 2) | (chunk[1] >> 4));
         },
         3 => {
             if (throw_extra and (chunk[2] & 0x03) != 0) return true;
-            try bytes.append(self.arena, (chunk[0] << 2) | (chunk[1] >> 4));
-            try bytes.append(self.arena, ((chunk[1] & 0x0F) << 4) | (chunk[2] >> 2));
+            try bytes.append(allocator, (chunk[0] << 2) | (chunk[1] >> 4));
+            try bytes.append(allocator, ((chunk[1] & 0x0F) << 4) | (chunk[2] >> 2));
         },
         else => {
-            try bytes.append(self.arena, (chunk[0] << 2) | (chunk[1] >> 4));
-            try bytes.append(self.arena, ((chunk[1] & 0x0F) << 4) | (chunk[2] >> 2));
-            try bytes.append(self.arena, ((chunk[2] & 0x03) << 6) | chunk[3]);
+            try bytes.append(allocator, (chunk[0] << 2) | (chunk[1] >> 4));
+            try bytes.append(allocator, ((chunk[1] & 0x0F) << 4) | (chunk[2] >> 2));
+            try bytes.append(allocator, ((chunk[2] & 0x03) << 6) | chunk[3]);
         },
     }
     return false;
 }
 
-fn decodeBase64(self: *Interpreter, s: []const u8, url: bool, lch: LastChunkHandling, max_len: usize) EvalError!DecodeResult {
+fn decodeBase64(allocator: std.mem.Allocator, s: []const u8, url: bool, lch: LastChunkHandling, max_len: usize) EvalError!DecodeResult {
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
     var read: usize = 0;
     var chunk: [4]u8 = undefined;
@@ -31198,7 +31206,7 @@ fn decodeBase64(self: *Interpreter, s: []const u8, url: bool, lch: LastChunkHand
                 .stop_before_partial => return .{ .read = read, .bytes = bytes.items, .err = false },
                 .loose => {
                     if (chunk_len == 1) return .{ .read = read, .bytes = bytes.items, .err = true };
-                    _ = try decodeBase64Chunk(self, &bytes, chunk[0..chunk_len], false);
+                    _ = try decodeBase64Chunk(allocator, &bytes, chunk[0..chunk_len], false);
                 },
                 .strict => return .{ .read = read, .bytes = bytes.items, .err = true },
             };
@@ -31220,7 +31228,7 @@ fn decodeBase64(self: *Interpreter, s: []const u8, url: bool, lch: LastChunkHand
                 }
             }
             if (index < length) return .{ .read = read, .bytes = bytes.items, .err = true };
-            const had_extra = try decodeBase64Chunk(self, &bytes, chunk[0..chunk_len], lch == .strict);
+            const had_extra = try decodeBase64Chunk(allocator, &bytes, chunk[0..chunk_len], lch == .strict);
             return .{ .read = if (had_extra) read else length, .bytes = bytes.items, .err = had_extra };
         }
         const val = base64Sextet(ch, url) orelse return .{ .read = read, .bytes = bytes.items, .err = true };
@@ -31232,7 +31240,7 @@ fn decodeBase64(self: *Interpreter, s: []const u8, url: bool, lch: LastChunkHand
         chunk_len += 1;
         index += 1;
         if (chunk_len == 4) {
-            _ = try decodeBase64Chunk(self, &bytes, chunk[0..4], false);
+            _ = try decodeBase64Chunk(allocator, &bytes, chunk[0..4], false);
             chunk_len = 0;
             read = index;
             if (bytes.items.len == max_len) return .{ .read = read, .bytes = bytes.items, .err = false };
@@ -31240,7 +31248,7 @@ fn decodeBase64(self: *Interpreter, s: []const u8, url: bool, lch: LastChunkHand
     }
 }
 
-fn decodeHex(self: *Interpreter, s: []const u8, max_len: usize) EvalError!DecodeResult {
+fn decodeHex(allocator: std.mem.Allocator, s: []const u8, max_len: usize) EvalError!DecodeResult {
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
     var read: usize = 0;
     // FromHex rejects an odd-length input up front, before decoding any byte —
@@ -31249,43 +31257,44 @@ fn decodeHex(self: *Interpreter, s: []const u8, max_len: usize) EvalError!Decode
     while (read < s.len and bytes.items.len < max_len) {
         const hi = hexDigit(s[read]) orelse return .{ .read = read, .bytes = bytes.items, .err = true };
         const lo = hexDigit(s[read + 1]) orelse return .{ .read = read, .bytes = bytes.items, .err = true };
-        try bytes.append(self.arena, hi * 16 + lo);
+        try bytes.append(allocator, hi * 16 + lo);
         read += 2;
     }
     return .{ .read = read, .bytes = bytes.items, .err = false };
 }
 
-fn encodeBase64(self: *Interpreter, bytes: []const u8, url: bool, omit_padding: bool) EvalError![]const u8 {
+fn encodeBase64(allocator: std.mem.Allocator, bytes: []const u8, url: bool, omit_padding: bool) EvalError![]u8 {
     const tbl: []const u8 = if (url)
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
     else
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
     var i: usize = 0;
     while (i + 3 <= bytes.len) : (i += 3) {
         const n = (@as(u32, bytes[i]) << 16) | (@as(u32, bytes[i + 1]) << 8) | bytes[i + 2];
-        try out.append(self.arena, tbl[(n >> 18) & 63]);
-        try out.append(self.arena, tbl[(n >> 12) & 63]);
-        try out.append(self.arena, tbl[(n >> 6) & 63]);
-        try out.append(self.arena, tbl[n & 63]);
+        try out.append(allocator, tbl[(n >> 18) & 63]);
+        try out.append(allocator, tbl[(n >> 12) & 63]);
+        try out.append(allocator, tbl[(n >> 6) & 63]);
+        try out.append(allocator, tbl[n & 63]);
     }
     switch (bytes.len - i) {
         1 => {
             const n = @as(u32, bytes[i]) << 16;
-            try out.append(self.arena, tbl[(n >> 18) & 63]);
-            try out.append(self.arena, tbl[(n >> 12) & 63]);
-            if (!omit_padding) try out.appendSlice(self.arena, "==");
+            try out.append(allocator, tbl[(n >> 18) & 63]);
+            try out.append(allocator, tbl[(n >> 12) & 63]);
+            if (!omit_padding) try out.appendSlice(allocator, "==");
         },
         2 => {
             const n = (@as(u32, bytes[i]) << 16) | (@as(u32, bytes[i + 1]) << 8);
-            try out.append(self.arena, tbl[(n >> 18) & 63]);
-            try out.append(self.arena, tbl[(n >> 12) & 63]);
-            try out.append(self.arena, tbl[(n >> 6) & 63]);
-            if (!omit_padding) try out.append(self.arena, '=');
+            try out.append(allocator, tbl[(n >> 18) & 63]);
+            try out.append(allocator, tbl[(n >> 12) & 63]);
+            try out.append(allocator, tbl[(n >> 6) & 63]);
+            if (!omit_padding) try out.append(allocator, '=');
         },
         else => {},
     }
-    return out.items;
+    return out.toOwnedSlice(allocator);
 }
 
 /// `btoa(data)` — ToString, then base64-encode the bytes, requiring each UTF-16
@@ -31295,6 +31304,9 @@ fn btoaFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const s = try self.toStringWtf8(if (args.len > 0) args[0] else Value.undef());
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const scratch_alloc = scratch.allocator();
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
     var i: usize = 0;
     while (i < s.len) {
@@ -31313,9 +31325,10 @@ fn btoaFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
             i += 1;
         }
         if (cp > 0xFF) return self.throwDOMException("InvalidCharacterError", "The string to be encoded contains characters outside of the Latin1 range.");
-        try bytes.append(self.arena, @intCast(cp));
+        try bytes.append(scratch_alloc, @intCast(cp));
     }
-    return try Value.strAlloc(self.arena, try encodeBase64(self, bytes.items, false, false));
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
+    return try Value.strOwned(out_alloc, try encodeBase64(out_alloc, bytes.items, false, false));
 }
 
 /// `atob(data)` — ToString, then the HTML forgiving-base64 decode; each decoded
@@ -31324,15 +31337,19 @@ fn atobFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const s = try self.toStringWtf8(if (args.len > 0) args[0] else Value.undef());
-    const res = try decodeBase64(self, s, false, .loose, std.math.maxInt(usize));
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const res = try decodeBase64(scratch.allocator(), s, false, .loose, std.math.maxInt(usize));
     if (res.err) return self.throwDOMException("InvalidCharacterError", "The string to be decoded is not correctly encoded.");
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(out_alloc);
     var buf: [4]u8 = undefined;
     for (res.bytes) |b| {
         const n = std.unicode.utf8Encode(@as(u21, b), &buf) catch unreachable;
-        try out.appendSlice(self.arena, buf[0..n]);
+        try out.appendSlice(out_alloc, buf[0..n]);
     }
-    return try Value.strAlloc(self.arena, out.items);
+    return try Value.strOwned(out_alloc, try out.toOwnedSlice(out_alloc));
 }
 
 /// GetOptionsObject: undefined → no options; an ordinary object → itself;
@@ -31379,9 +31396,9 @@ fn uint8ArrayBytes(o: *value.Object) ?[]u8 {
 /// convergence) — then the live bytes are memcpy'd in under the lock and clamped
 /// to the length observed there, so a concurrent shrink copies fewer bytes and a
 /// concurrent resize can neither read out of bounds nor use a freed base.
-fn uint8SnapshotBytes(self: *Interpreter, o: *value.Object) EvalError!?[]u8 {
+fn uint8SnapshotBytes(allocator: std.mem.Allocator, o: *value.Object) EvalError!?[]u8 {
     const hint = uint8ArrayBytes(o) orelse return null;
-    const copy = try self.arena.alloc(u8, hint.len);
+    const copy = try allocator.alloc(u8, hint.len);
     const buf = o.typedArray().?.buffer.arrayBuffer().?;
     const locked = buf.needsElementLock();
     if (locked) buf.lockBuffer();
@@ -31409,7 +31426,9 @@ fn uint8FromBase64Fn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     const opts = try getOptionsObject(self, arg(args, 1));
     const url = std.mem.eql(u8, try getStringOption(self, opts, "alphabet", &.{ "base64", "base64url" }, "base64"), "base64url");
     const lch = lastChunkFromName(try getStringOption(self, opts, "lastChunkHandling", &.{ "loose", "strict", "stop-before-partial" }, "loose"));
-    const r = try decodeBase64(self, try sv.asWtf8(self.arena), url, lch, std.math.maxInt(usize));
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const r = try decodeBase64(scratch.allocator(), try sv.asWtf8(scratch.allocator()), url, lch, std.math.maxInt(usize));
     if (r.err) return self.throwError("SyntaxError", "invalid base64-encoded string");
     const o = try newTypedArray(self, .u8, r.bytes.len);
     @memcpy(o.typedArray().?.buffer.arrayBuffer().?.bytes()[0..r.bytes.len], r.bytes);
@@ -31421,7 +31440,9 @@ fn uint8FromHexFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
     _ = this;
     const sv = arg(args, 0);
     if (!sv.isString()) return self.throwError("TypeError", "Uint8Array.fromHex requires a string argument");
-    const r = try decodeHex(self, sv.asStr(), std.math.maxInt(usize));
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const r = try decodeHex(scratch.allocator(), sv.asStr(), std.math.maxInt(usize));
     if (r.err) return self.throwError("SyntaxError", "invalid hex-encoded string");
     const o = try newTypedArray(self, .u8, r.bytes.len);
     @memcpy(o.typedArray().?.buffer.arrayBuffer().?.bytes()[0..r.bytes.len], r.bytes);
@@ -31434,22 +31455,29 @@ fn uint8ToBase64Fn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     const opts = try getOptionsObject(self, arg(args, 0));
     const url = std.mem.eql(u8, try getStringOption(self, opts, "alphabet", &.{ "base64", "base64url" }, "base64"), "base64url");
     const omit = try getBoolOption(self, opts, "omitPadding");
-    const bytes = (try uint8SnapshotBytes(self, o)) orelse return self.throwError("TypeError", "Uint8Array buffer is detached");
-    return try Value.strAlloc(self.arena, try encodeBase64(self, bytes, url, omit));
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const bytes = (try uint8SnapshotBytes(scratch.allocator(), o)) orelse return self.throwError("TypeError", "Uint8Array buffer is detached");
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
+    return try Value.strOwned(out_alloc, try encodeBase64(out_alloc, bytes, url, omit));
 }
 
 fn uint8ToHexFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     _ = args;
     const o = try requireUint8Array(self, this);
-    const bytes = (try uint8SnapshotBytes(self, o)) orelse return self.throwError("TypeError", "Uint8Array buffer is detached");
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const bytes = (try uint8SnapshotBytes(scratch.allocator(), o)) orelse return self.throwError("TypeError", "Uint8Array buffer is detached");
     const hex = "0123456789abcdef";
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(out_alloc);
     for (bytes) |b| {
-        try out.append(self.arena, hex[b >> 4]);
-        try out.append(self.arena, hex[b & 0x0F]);
+        try out.append(out_alloc, hex[b >> 4]);
+        try out.append(out_alloc, hex[b & 0x0F]);
     }
-    return try Value.strAlloc(self.arena, out.items);
+    return try Value.strOwned(out_alloc, try out.toOwnedSlice(out_alloc));
 }
 
 fn uint8SetFromBase64Fn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -31464,7 +31492,9 @@ fn uint8SetFromBase64Fn(ctx: *anyopaque, this: Value, args: []const Value) value
     // Bound the decode by the current writable length (racy read, re-clamped
     // under the lock below); `decodeBase64` allocates `r.bytes` OUTSIDE the lock.
     const cap = (uint8ArrayBytes(o) orelse return self.throwError("TypeError", "Uint8Array buffer is detached")).len;
-    const r = try decodeBase64(self, try sv.asWtf8(self.arena), url, lch, cap);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const r = try decodeBase64(scratch.allocator(), try sv.asWtf8(scratch.allocator()), url, lch, cap);
     // Write into the live buffer under the lock so a peer resize()+free can't
     // dangle the target mid-copy (UAF); re-resolve + clamp to the live length.
     {
@@ -31490,7 +31520,9 @@ fn uint8SetFromHexFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     // Bound the decode by the current writable length (racy read, re-clamped
     // under the lock below); `decodeHex` allocates `r.bytes` OUTSIDE the lock.
     const cap = (uint8ArrayBytes(o) orelse return self.throwError("TypeError", "Uint8Array buffer is detached")).len;
-    const r = try decodeHex(self, sv.asStr(), cap);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const r = try decodeHex(scratch.allocator(), sv.asStr(), cap);
     // Write into the live buffer under the lock so a peer resize()+free can't
     // dangle the target mid-copy (UAF); re-resolve + clamp to the live length.
     {
@@ -36586,15 +36618,18 @@ const NfOutput = struct {
         else
             null;
         switch (self.mode) {
-            .text => if (digit_set) |digits| {
-                for (bytes) |byte| {
-                    if (byte >= '0' and byte <= '9')
-                        try self.text.appendSlice(interpreter.arena, numbering_systems.nth(digits, byte - '0'))
-                    else
-                        try self.text.append(interpreter.arena, byte);
+            .text => {
+                const alloc = self.storageAllocator(interpreter);
+                if (digit_set) |digits| {
+                    for (bytes) |byte| {
+                        if (byte >= '0' and byte <= '9')
+                            try self.text.appendSlice(alloc, numbering_systems.nth(digits, byte - '0'))
+                        else
+                            try self.text.append(alloc, byte);
+                    }
+                } else {
+                    try self.text.appendSlice(alloc, bytes);
                 }
-            } else {
-                try self.text.appendSlice(interpreter.arena, bytes);
             },
             .parts => try self.parts.append(self.storageAllocator(interpreter), .{
                 .typ = typ,
@@ -37048,10 +37083,15 @@ fn nfBuildParts(self: *Interpreter, this: Value, args: []const Value, scratch: s
     return output.parts;
 }
 
-fn nfBuildText(self: *Interpreter, this: Value, args: []const Value) value.HostError![]u8 {
-    var output = NfOutput{ .mode = .text };
+fn nfBuildTextIn(self: *Interpreter, allocator: std.mem.Allocator, this: Value, args: []const Value) value.HostError![]u8 {
+    var output = NfOutput{ .mode = .text, .scratch = allocator };
+    errdefer output.text.deinit(allocator);
     try nfBuildOutput(self, this, args, &output);
-    return output.text.toOwnedSlice(self.arena);
+    return output.text.toOwnedSlice(allocator);
+}
+
+fn nfBuildText(self: *Interpreter, this: Value, args: []const Value) value.HostError![]u8 {
+    return nfBuildTextIn(self, self.arena, this, args);
 }
 
 /// en unit display name for NumberFormat style:unit. The handful of units the
@@ -37119,10 +37159,15 @@ fn numberFormatUnitName(self: *Interpreter, locale: []const u8, unit: []const u8
 fn intlNumberFormatFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!intlBrandOk(this, "NumberFormat")) return self.throwError("TypeError", "Intl.NumberFormat.prototype.format on incompatible receiver");
-    return try Value.strOwned(self.arena, try nfBuildText(self, this, args));
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
+    return try Value.strOwned(out_alloc, try nfBuildTextIn(self, out_alloc, this, args));
 }
 
 /// Format one value directly through the text sink.
+fn nfFormatOneIn(self: *Interpreter, allocator: std.mem.Allocator, this: Value, v: Value) value.HostError![]const u8 {
+    return nfBuildTextIn(self, allocator, this, &.{v});
+}
+
 fn nfFormatOne(self: *Interpreter, this: Value, v: Value) value.HostError![]const u8 {
     return nfBuildText(self, this, &.{v});
 }
@@ -37535,7 +37580,7 @@ fn durUnitNf(self: *Interpreter, locale: []const u8, numbering_system: ?[]const 
 /// Format `input` with a fresh DurationFormat unit formatter. The formatter
 /// is rooted before the input string is made, and both stay rooted for the
 /// formatting call.
-fn durFormatWith(self: *Interpreter, formatter: Value, input: union(enum) { number: f64, decimal: []const u8 }) value.HostError![]const u8 {
+fn durFormatWith(self: *Interpreter, allocator: std.mem.Allocator, formatter: Value, input: union(enum) { number: f64, decimal: []const u8 }) value.HostError![]const u8 {
     const formatter_root = try self.pushTempRoot(formatter);
     defer self.restoreTempRoots(formatter_root);
     const argument = switch (input) {
@@ -37544,11 +37589,11 @@ fn durFormatWith(self: *Interpreter, formatter: Value, input: union(enum) { numb
     };
     const argument_root = try self.pushTempRoot(argument);
     defer self.restoreTempRoots(argument_root);
-    return nfFormatOne(self, self.tempRoot(formatter_root, formatter), self.tempRoot(argument_root, argument));
+    return nfFormatOneIn(self, allocator, self.tempRoot(formatter_root, formatter), self.tempRoot(argument_root, argument));
 }
 
-fn durFmtVal(self: *Interpreter, locale: []const u8, numbering_system: ?[]const u8, num: f64, style: []const u8, unit_singular: []const u8, sign_never: bool) value.HostError![]const u8 {
-    return durFormatWith(self, try durUnitNf(self, locale, numbering_system, style, unit_singular, sign_never), .{ .number = num });
+fn durFmtVal(self: *Interpreter, allocator: std.mem.Allocator, locale: []const u8, numbering_system: ?[]const u8, num: f64, style: []const u8, unit_singular: []const u8, sign_never: bool) value.HostError![]const u8 {
+    return durFormatWith(self, allocator, try durUnitNf(self, locale, numbering_system, style, unit_singular, sign_never), .{ .number = num });
 }
 
 /// Format a combined fractional value (a decimal string like "444.055006") for a
@@ -37556,7 +37601,7 @@ fn durFmtVal(self: *Interpreter, locale: []const u8, numbering_system: ?[]const 
 /// NumberFormat with trunc rounding and the fractional-digit bounds. The decimal
 /// string is fed verbatim so precision matches the conformance reference, which
 /// formats the same constructed string.
-fn durFmtCombineUnit(self: *Interpreter, locale: []const u8, numbering_system: ?[]const u8, dec: []const u8, style: []const u8, unit_singular: []const u8, sign_never: bool, fd: ?usize) value.HostError![]const u8 {
+fn durFmtCombineUnit(self: *Interpreter, allocator: std.mem.Allocator, locale: []const u8, numbering_system: ?[]const u8, dec: []const u8, style: []const u8, unit_singular: []const u8, sign_never: bool, fd: ?usize) value.HostError![]const u8 {
     const formatter = try durNumberFormat(self, locale, .{
         .numbering_system = numbering_system,
         .style = "unit",
@@ -37567,10 +37612,10 @@ fn durFmtCombineUnit(self: *Interpreter, locale: []const u8, numbering_system: ?
         .rounding_mode = "trunc",
         .sign_never = sign_never,
     });
-    return durFormatWith(self, formatter, .{ .decimal = dec });
+    return durFormatWith(self, allocator, formatter, .{ .decimal = dec });
 }
 
-fn durFmtCombineNumeric(self: *Interpreter, locale: []const u8, numbering_system: ?[]const u8, dec: []const u8, min_int: usize, sign_never: bool, fd: ?usize) value.HostError![]const u8 {
+fn durFmtCombineNumeric(self: *Interpreter, allocator: std.mem.Allocator, locale: []const u8, numbering_system: ?[]const u8, dec: []const u8, min_int: usize, sign_never: bool, fd: ?usize) value.HostError![]const u8 {
     const formatter = try durNumberFormat(self, locale, .{
         .numbering_system = numbering_system,
         .use_grouping = false,
@@ -37579,7 +37624,7 @@ fn durFmtCombineNumeric(self: *Interpreter, locale: []const u8, numbering_system
         .maximum_fraction_digits = if (fd) |f| @floatFromInt(f) else 9,
         .sign_never = sign_never,
     });
-    return durFormatWith(self, formatter, .{ .decimal = dec });
+    return durFormatWith(self, allocator, formatter, .{ .decimal = dec });
 }
 
 /// The combined sub-second total for `unit` is non-zero (so it must display even
@@ -37657,6 +37702,9 @@ fn intlDurationFormatFn(ctx: *anyopaque, this: Value, args: []const Value) value
     // Build the list of formatted items. Consecutive numeric/2-digit units join
     // with ":" into one item (digital style); standalone units are separate
     // items joined with ", " (en ListFormat type:unit). Mirrors the spec.
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const scratch_alloc = scratch.allocator();
     var items: std.ArrayListUnmanaged([]const u8) = .empty;
     var need_sep = false; // previous unit was numeric/2-digit
     var first = true;
@@ -37683,20 +37731,20 @@ fn intlDurationFormatFn(ctx: *anyopaque, this: Value, args: []const Value) value
             const numeric = unit_style.isNumeric();
             const s = if (combine) blk: {
                 const fd: ?usize = if (data.fractional_digits) |digits| digits else null;
-                const dec = try durCombineFrac(self.arena, vals, u, fd orelse 9, fd orelse 0, sign_never, min_int);
+                const dec = try durCombineFrac(scratch_alloc, vals, u, fd orelse 9, fd orelse 0, sign_never, min_int);
                 // A standalone-styled combine unit renders the fractional value
                 // with its unit name ("444.055006 millisecond"); numeric/2-digit
                 // units stay bare digits for the ":"-joined run.
-                if (numeric) break :blk try durFmtCombineNumeric(self, locale, numbering_system, dec, min_int, sign_never, fd);
-                break :blk try durFmtCombineUnit(self, locale, numbering_system, dec, style, u[0 .. u.len - 1], sign_never, fd);
-            } else try durFmtVal(self, locale, numbering_system, fnum, style, u[0 .. u.len - 1], sign_never);
+                if (numeric) break :blk try durFmtCombineNumeric(self, scratch_alloc, locale, numbering_system, dec, min_int, sign_never, fd);
+                break :blk try durFmtCombineUnit(self, scratch_alloc, locale, numbering_system, dec, style, u[0 .. u.len - 1], sign_never, fd);
+            } else try durFmtVal(self, scratch_alloc, locale, numbering_system, fnum, style, u[0 .. u.len - 1], sign_never);
             // Once a numeric run starts (need_sep latches), every later unit
             // appends to it with ":" — even standalone ones (digital
             // "4:5:6:7 millisecond").
             if (need_sep and items.items.len > 0) {
-                items.items[items.items.len - 1] = try std.fmt.allocPrint(self.arena, "{s}:{s}", .{ items.items[items.items.len - 1], s });
+                items.items[items.items.len - 1] = try std.fmt.allocPrint(scratch_alloc, "{s}:{s}", .{ items.items[items.items.len - 1], s });
             } else {
-                try items.append(self.arena, s);
+                try items.append(scratch_alloc, s);
                 if (numeric) need_sep = true;
             }
         }
@@ -37706,15 +37754,17 @@ fn intlDurationFormatFn(ctx: *anyopaque, this: Value, args: []const Value) value
     // the short list style).
     const lstyle = if (data.style == .digital) "short" else base;
     const uc = unitConnectors(localeLanguage(locale), lstyle);
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(out_alloc);
     for (items.items, 0..) |it, idx| {
         if (idx != 0) {
             const sep = if (idx == items.items.len - 1) (if (items.items.len == 2) uc.pair else uc.fin) else uc.mid;
-            try buf.appendSlice(self.arena, sep);
+            try buf.appendSlice(out_alloc, sep);
         }
-        try buf.appendSlice(self.arena, it);
+        try buf.appendSlice(out_alloc, it);
     }
-    return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+    return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
 }
 
 const DurPart = struct { typ: NfPartType, value: []const u8, unit: ?[]const u8 };
@@ -38100,7 +38150,7 @@ fn unitConnectors(lang: []const u8, style: []const u8) UnitConn {
 
 /// Build the ListFormat parts for `args[0]` (en). The connectors depend on the
 /// instance's `type` (conjunction "and" / disjunction "or" / unit none).
-fn lfBuildParts(self: *Interpreter, this: Value, args: []const Value) value.HostError!std.ArrayListUnmanaged(LfPart) {
+fn lfBuildParts(self: *Interpreter, allocator: std.mem.Allocator, this: Value, args: []const Value) value.HostError!std.ArrayListUnmanaged(LfPart) {
     var parts: std.ArrayListUnmanaged(LfPart) = .empty;
     const v = if (args.len > 0) args[0] else Value.undef();
     if (v.isUndefined()) return parts;
@@ -38126,7 +38176,7 @@ fn lfBuildParts(self: *Interpreter, this: Value, args: []const Value) value.Host
             try self.notifyDebuggerException(false);
             return error.Throw;
         }
-        try strs.append(self.arena, try nv.asWtf8(self.arena));
+        try strs.append(allocator, try nv.asWtf8(allocator));
     }
     const list = strs.items;
     const data = this.asObj().intlListFormatData() orelse
@@ -38166,9 +38216,9 @@ fn lfBuildParts(self: *Interpreter, this: Value, args: []const Value) value.Host
     for (list, 0..) |item, i| {
         if (i != 0) {
             const sep = if (i == list.len - 1) (if (list.len == 2) pair else final) else middle;
-            try parts.append(self.arena, .{ .typ = .literal, .value = sep });
+            try parts.append(allocator, .{ .typ = .literal, .value = sep });
         }
-        try parts.append(self.arena, .{ .typ = .element, .value = item });
+        try parts.append(allocator, .{ .typ = .element, .value = item });
     }
     return parts;
 }
@@ -38862,17 +38912,23 @@ fn intlListFormatFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().intlListFormatData() == null)
         return self.throwError("TypeError", "Intl.ListFormat.prototype.format on incompatible receiver");
-    const parts = try lfBuildParts(self, this, args);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const parts = try lfBuildParts(self, scratch.allocator(), this, args);
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
-    for (parts.items) |p| try buf.appendSlice(self.arena, p.value);
-    return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+    errdefer buf.deinit(out_alloc);
+    for (parts.items) |p| try buf.appendSlice(out_alloc, p.value);
+    return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
 }
 
 fn intlListFormatToPartsFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().intlListFormatData() == null)
         return self.throwError("TypeError", "Intl.ListFormat.prototype.formatToParts on incompatible receiver");
-    const parts = try lfBuildParts(self, this, args);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const parts = try lfBuildParts(self, scratch.allocator(), this, args);
     const out = try newIntlPartsArray(self);
     defer self.restoreTempRoots(out.root);
     for (parts.items) |p| try appendIntlPart(self, out, p.typ.value(), p.value, null, {});
@@ -39003,7 +39059,7 @@ fn rtfPolishUnitName(unit: []const u8, style: []const u8, category: []const u8) 
     return null;
 }
 
-fn rtfCompute(self: *Interpreter, this: Value, args: []const Value) value.HostError!RtfResult {
+fn rtfCompute(self: *Interpreter, allocator: std.mem.Allocator, this: Value, args: []const Value) value.HostError!RtfResult {
     const valnum = try self.toNumberV(if (args.len > 0) args[0] else Value.undef());
     if (!std.math.isFinite(valnum)) return self.throwError("RangeError", "value must be finite");
     const unit_s = try self.toStringWtf8(if (args.len > 1) args[1] else Value.undef());
@@ -39029,8 +39085,8 @@ fn rtfCompute(self: *Interpreter, this: Value, args: []const Value) value.HostEr
     var decimal_scratch: NfDecimalScratch = .{};
     const rounded = nfRound(&decimal_scratch, mag, false, 1, 0, 3, null, null, false, "auto", 1, "halfExpand");
     const r = NfRound{
-        .int_str = try self.arena.dupe(u8, rounded.int_str),
-        .frac_str = if (rounded.frac_str.len > 0) try self.arena.dupe(u8, rounded.frac_str) else "",
+        .int_str = try allocator.dupe(u8, rounded.int_str),
+        .frac_str = if (rounded.frac_str.len > 0) try allocator.dupe(u8, rounded.frac_str) else "",
         .is_zero = rounded.is_zero,
     };
     const plural = mag != 1;
@@ -39047,7 +39103,7 @@ fn rtfCompute(self: *Interpreter, this: Value, args: []const Value) value.HostEr
         break :blk if (short and rtfShortName(info.singular, plural) != null)
             rtfShortName(info.singular, plural).?
         else if (plural)
-            try std.fmt.allocPrint(self.arena, "{s}s", .{info.singular})
+            try std.fmt.allocPrint(allocator, "{s}s", .{info.singular})
         else
             info.singular;
     };
@@ -39060,9 +39116,9 @@ fn rtfCompute(self: *Interpreter, this: Value, args: []const Value) value.HostEr
         .unit = info.singular,
         .prefix = if (std.mem.eql(u8, lang, "pl")) (if (neg) "" else "za ") else (if (neg) "" else "in "),
         .suffix = if (std.mem.eql(u8, lang, "pl"))
-            (if (neg) try std.fmt.allocPrint(self.arena, " {s} temu", .{unit_name}) else try std.fmt.allocPrint(self.arena, " {s}", .{unit_name}))
+            (if (neg) try std.fmt.allocPrint(allocator, " {s} temu", .{unit_name}) else try std.fmt.allocPrint(allocator, " {s}", .{unit_name}))
         else
-            (if (neg) try std.fmt.allocPrint(self.arena, "{s}{s} ago", .{ sep, unit_name }) else try std.fmt.allocPrint(self.arena, "{s}{s}", .{ sep, unit_name })),
+            (if (neg) try std.fmt.allocPrint(allocator, "{s}{s} ago", .{ sep, unit_name }) else try std.fmt.allocPrint(allocator, "{s}{s}", .{ sep, unit_name })),
         .group = syms.group,
         .decimal = syms.decimal,
         .numbering = numbering,
@@ -39074,29 +39130,34 @@ fn intlRelativeTimeFormatFn(ctx: *anyopaque, this: Value, args: []const Value) v
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().intlRelativeTimeFormatData() == null)
         return self.throwError("TypeError", "Intl.RelativeTimeFormat.prototype.format on incompatible receiver");
-    const r = try rtfCompute(self, this, args);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const scratch_alloc = scratch.allocator();
+    const r = try rtfCompute(self, scratch_alloc, this, args);
     if (r.term) |t| return try Value.strAlloc(self.arena, t);
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
-    try buf.appendSlice(self.arena, r.prefix);
-    try buf.appendSlice(self.arena, try rtfTranslateNumber(self, try rtfGroup(self, r.int_str, r.group, r.min_group_digits), r.numbering));
+    errdefer buf.deinit(out_alloc);
+    try buf.appendSlice(out_alloc, r.prefix);
+    try buf.appendSlice(out_alloc, try rtfTranslateNumberAlloc(scratch_alloc, try rtfGroupIn(scratch_alloc, r.int_str, r.group, r.min_group_digits), r.numbering));
     if (r.frac_str.len > 0) {
-        try buf.appendSlice(self.arena, r.decimal);
-        try buf.appendSlice(self.arena, try rtfTranslateNumber(self, r.frac_str, r.numbering));
+        try buf.appendSlice(out_alloc, r.decimal);
+        try buf.appendSlice(out_alloc, try rtfTranslateNumberAlloc(scratch_alloc, r.frac_str, r.numbering));
     }
-    try buf.appendSlice(self.arena, r.suffix);
-    return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+    try buf.appendSlice(out_alloc, r.suffix);
+    return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
 }
 
 /// Group an integer digit string every three digits.
-fn rtfGroup(self: *Interpreter, int_str: []const u8, group: []const u8, min_group_digits: usize) EvalError![]const u8 {
+fn rtfGroupIn(allocator: std.mem.Allocator, int_str: []const u8, group: []const u8, min_group_digits: usize) EvalError![]const u8 {
     if (int_str.len < min_group_digits) return int_str;
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     const first_group = int_str.len % 3;
     for (int_str, 0..) |c, i| {
-        if (i != 0 and (i % 3) == first_group) try buf.appendSlice(self.arena, group);
-        try buf.append(self.arena, c);
+        if (i != 0 and (i % 3) == first_group) try buf.appendSlice(allocator, group);
+        try buf.append(allocator, c);
     }
-    return buf.toOwnedSlice(self.arena);
+    return buf.toOwnedSlice(allocator);
 }
 
 fn rtfTranslateNumber(self: *Interpreter, s: []const u8, numbering: []const u8) EvalError![]const u8 {
@@ -39112,7 +39173,10 @@ fn intlRelativeTimeFormatToPartsFn(ctx: *anyopaque, this: Value, args: []const V
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().intlRelativeTimeFormatData() == null)
         return self.throwError("TypeError", "Intl.RelativeTimeFormat.prototype.formatToParts on incompatible receiver");
-    const r = try rtfCompute(self, this, args);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const scratch_alloc = scratch.allocator();
+    const r = try rtfCompute(self, scratch_alloc, this, args);
     const arr = try newIntlPartsArray(self);
     defer self.restoreTempRoots(arr.root);
     const addPart = struct {
@@ -39133,15 +39197,15 @@ fn intlRelativeTimeFormatToPartsFn(ctx: *anyopaque, this: Value, args: []const V
     var run_start: usize = 0;
     for (r.int_str, 0..) |_, i| {
         if (r.int_str.len >= r.min_group_digits and i != 0 and (i % 3) == first_group) {
-            try addPart(self, arr, .integer, try rtfTranslateNumber(self, r.int_str[run_start..i], r.numbering), r.unit);
+            try addPart(self, arr, .integer, try rtfTranslateNumberAlloc(scratch_alloc, r.int_str[run_start..i], r.numbering), r.unit);
             try addPart(self, arr, .group, r.group, r.unit);
             run_start = i;
         }
     }
-    try addPart(self, arr, .integer, try rtfTranslateNumber(self, r.int_str[run_start..], r.numbering), r.unit);
+    try addPart(self, arr, .integer, try rtfTranslateNumberAlloc(scratch_alloc, r.int_str[run_start..], r.numbering), r.unit);
     if (r.frac_str.len > 0) {
         try addPart(self, arr, .decimal, r.decimal, r.unit);
-        try addPart(self, arr, .fraction, try rtfTranslateNumber(self, r.frac_str, r.numbering), r.unit);
+        try addPart(self, arr, .fraction, try rtfTranslateNumberAlloc(scratch_alloc, r.frac_str, r.numbering), r.unit);
     }
     if (r.suffix.len > 0) try addPart(self, arr, .literal, r.suffix, null);
     return arr.value();
@@ -44171,19 +44235,21 @@ fn temporalDurationToStringFn(ctx: *anyopaque, this: Value, args: []const Value)
     const precision = try readTemporalStringPrecision(self, if (args.len > 0) args[0] else Value.undef(), .second);
     const d = try durationApplyStringPrecision(self, this.asObj().temporalData().?.dur, precision);
     const sign = durationSign(this.asObj().temporalData().?);
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
-    if (sign < 0) try buf.append(self.arena, '-');
-    try buf.append(self.arena, 'P');
+    errdefer buf.deinit(out_alloc);
+    if (sign < 0) try buf.append(out_alloc, '-');
+    try buf.append(out_alloc, 'P');
     const date_units = [_]struct { v: f64, c: u8 }{ .{ .v = d[0], .c = 'Y' }, .{ .v = d[1], .c = 'M' }, .{ .v = d[2], .c = 'W' }, .{ .v = d[3], .c = 'D' } };
     for (date_units) |u| {
-        if (u.v != 0) try tfmt(self, &buf, "{d}{c}", .{ @abs(u.v), u.c });
+        if (u.v != 0) try tfmtIn(out_alloc, &buf, "{d}{c}", .{ @abs(u.v), u.c });
     }
     // Time part. Seconds combine s + ms + us + ns into a fractional second.
     const have_time = !precision.auto or d[4] != 0 or d[5] != 0 or d[6] != 0 or d[7] != 0 or d[8] != 0 or d[9] != 0;
     if (have_time) {
-        try buf.append(self.arena, 'T');
-        if (d[4] != 0) try tfmt(self, &buf, "{d}H", .{@abs(d[4])});
-        if (d[5] != 0) try tfmt(self, &buf, "{d}M", .{@abs(d[5])});
+        try buf.append(out_alloc, 'T');
+        if (d[4] != 0) try tfmtIn(out_alloc, &buf, "{d}H", .{@abs(d[4])});
+        if (d[5] != 0) try tfmtIn(out_alloc, &buf, "{d}M", .{@abs(d[5])});
         if (!std.math.isFinite(d[6]) or !std.math.isFinite(d[7]) or !std.math.isFinite(d[8]) or !std.math.isFinite(d[9]))
             return self.throwError("RangeError", "duration value out of range");
         const second_ns =
@@ -44202,14 +44268,14 @@ fn temporalDurationToStringFn(ctx: *anyopaque, this: Value, args: []const Value)
                 if (digits == null) {
                     while (flen > 0 and fb[flen - 1] == '0') flen -= 1;
                 }
-                try tfmt(self, &buf, "{d}.{s}S", .{ whole, fb[0..flen] });
+                try tfmtIn(out_alloc, &buf, "{d}.{s}S", .{ whole, fb[0..flen] });
             } else {
-                try tfmt(self, &buf, "{d}S", .{whole});
+                try tfmtIn(out_alloc, &buf, "{d}S", .{whole});
             }
         }
     }
-    if (buf.items.len == @as(usize, if (sign < 0) 2 else 1)) try buf.appendSlice(self.arena, "T0S");
-    return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+    if (buf.items.len == @as(usize, if (sign < 0) 2 else 1)) try buf.appendSlice(out_alloc, "T0S");
+    return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
 }
 
 fn temporalDurationToJSONFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -44256,27 +44322,47 @@ fn temporalDurationFromFn(ctx: *anyopaque, this: Value, args: []const Value) val
 
 // ---- ISO date/time formatting helpers -------------------------------
 
-/// Append `std.fmt`-formatted text to an ArrayListUnmanaged (the engine has no
-/// `.writer(allocator)` on the unmanaged list in this Zig version).
+/// Append `std.fmt`-formatted text to an ArrayListUnmanaged using `allocator`,
+/// formatting short strings on the stack without allocating intermediates.
+fn tfmtIn(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), comptime fmt: []const u8, args: anytype) EvalError!void {
+    var stack_buf: [64]u8 = undefined;
+    if (std.fmt.bufPrint(&stack_buf, fmt, args)) |slice| {
+        try buf.appendSlice(allocator, slice);
+    } else |_| {
+        const heap_slice = try std.fmt.allocPrint(allocator, fmt, args);
+        defer allocator.free(heap_slice);
+        try buf.appendSlice(allocator, heap_slice);
+    }
+}
+
 fn tfmt(self: *Interpreter, buf: *std.ArrayListUnmanaged(u8), comptime fmt: []const u8, args: anytype) EvalError!void {
-    try buf.appendSlice(self.arena, try std.fmt.allocPrint(self.arena, fmt, args));
+    try tfmtIn(self.arena, buf, fmt, args);
 }
 
 /// Append `n` as a decimal zero-padded to at least `width` digits.
-fn tfmtPad(self: *Interpreter, buf: *std.ArrayListUnmanaged(u8), n: u64, width: usize) EvalError!void {
-    const s = try std.fmt.allocPrint(self.arena, "{d}", .{n});
+fn tfmtPadIn(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), n: u64, width: usize) EvalError!void {
+    var stack_buf: [24]u8 = undefined;
+    const s = std.fmt.bufPrint(&stack_buf, "{d}", .{n}) catch unreachable;
     var k = s.len;
-    while (k < width) : (k += 1) try buf.append(self.arena, '0');
-    try buf.appendSlice(self.arena, s);
+    while (k < width) : (k += 1) try buf.append(allocator, '0');
+    try buf.appendSlice(allocator, s);
+}
+
+fn tfmtPad(self: *Interpreter, buf: *std.ArrayListUnmanaged(u8), n: u64, width: usize) EvalError!void {
+    try tfmtPadIn(self.arena, buf, n, width);
+}
+
+fn isoYearStrIn(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), y: i64) EvalError!void {
+    if (y < 0 or y > 9999) {
+        try buf.append(allocator, if (y < 0) '-' else '+');
+        try tfmtPadIn(allocator, buf, @intCast(@abs(y)), 6);
+    } else {
+        try tfmtPadIn(allocator, buf, @intCast(y), 4);
+    }
 }
 
 fn isoYearStr(self: *Interpreter, buf: *std.ArrayListUnmanaged(u8), y: i64) EvalError!void {
-    if (y < 0 or y > 9999) {
-        try buf.append(self.arena, if (y < 0) '-' else '+');
-        try tfmtPad(self, buf, @intCast(@abs(y)), 6);
-    } else {
-        try tfmtPad(self, buf, @intCast(y), 4);
-    }
+    try isoYearStrIn(self.arena, buf, y);
 }
 
 /// Append "HH:MM:SS" plus a fractional second when any sub-second field is set.
@@ -45638,12 +45724,16 @@ fn calShowsAnnotation(name: CalName, calendar: []const u8) bool {
 }
 
 /// Append "[u-ca=iso8601]" (or the critical variant) per the show option.
-fn appendCalAnnotation(self: *Interpreter, buf: *std.ArrayListUnmanaged(u8), name: CalName, calendar: []const u8) EvalError!void {
+fn appendCalAnnotationIn(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), name: CalName, calendar: []const u8) EvalError!void {
     if (!calShowsAnnotation(name, calendar)) return;
     const critical = name == .critical;
-    try buf.appendSlice(self.arena, if (critical) "[!u-ca=" else "[u-ca=");
-    try buf.appendSlice(self.arena, calendar);
-    try buf.appendSlice(self.arena, "]");
+    try buf.appendSlice(allocator, if (critical) "[!u-ca=" else "[u-ca=");
+    try buf.appendSlice(allocator, calendar);
+    try buf.appendSlice(allocator, "]");
+}
+
+fn appendCalAnnotation(self: *Interpreter, buf: *std.ArrayListUnmanaged(u8), name: CalName, calendar: []const u8) EvalError!void {
+    try appendCalAnnotationIn(self.arena, buf, name, calendar);
 }
 
 fn temporalPlainDateToStringFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -45652,11 +45742,13 @@ fn temporalPlainDateToStringFn(ctx: *anyopaque, this: Value, args: []const Value
     const cal = try readCalendarName(self, if (args.len > 0) args[0] else Value.undef());
     const t = this.asObj().temporalData().?;
     const iso = calendarDateToIso(t.calendar, t.year, t.month, t.day);
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
-    try isoYearStr(self, &buf, iso.y);
-    try tfmt(self, &buf, "-{d:0>2}-{d:0>2}", .{ iso.m, iso.d });
-    try appendCalAnnotation(self, &buf, cal, t.calendar);
-    return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+    errdefer buf.deinit(out_alloc);
+    try isoYearStrIn(out_alloc, &buf, iso.y);
+    try tfmtIn(out_alloc, &buf, "-{d:0>2}-{d:0>2}", .{ iso.m, iso.d });
+    try appendCalAnnotationIn(out_alloc, &buf, cal, t.calendar);
+    return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
 }
 
 fn temporalPlainDateToJSONFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -45665,11 +45757,13 @@ fn temporalPlainDateToJSONFn(ctx: *anyopaque, this: Value, args: []const Value) 
     if (!tIsTemporal(this, .plain_date)) return self.throwError("TypeError", "non-PlainDate");
     const t = this.asObj().temporalData().?;
     const iso = calendarDateToIso(t.calendar, t.year, t.month, t.day);
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
-    try isoYearStr(self, &buf, iso.y);
-    try tfmt(self, &buf, "-{d:0>2}-{d:0>2}", .{ iso.m, iso.d });
-    try appendCalAnnotation(self, &buf, .auto, t.calendar);
-    return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+    errdefer buf.deinit(out_alloc);
+    try isoYearStrIn(out_alloc, &buf, iso.y);
+    try tfmtIn(out_alloc, &buf, "-{d:0>2}-{d:0>2}", .{ iso.m, iso.d });
+    try appendCalAnnotationIn(out_alloc, &buf, .auto, t.calendar);
+    return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
 }
 
 /// Validate a `calendar` property in a Temporal fields bag (ToTemporalCalendar
@@ -46656,18 +46750,22 @@ fn temporalPlainTimeToStringFn(ctx: *anyopaque, this: Value, args: []const Value
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_time)) return self.throwError("TypeError", "non-PlainTime");
     const precision = try readTemporalStringPrecision(self, if (args.len > 0) args[0] else Value.undef(), .minute);
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
-    _ = try appendIsoTimeString(self, &buf, this.asObj().temporalData().?, precision);
-    return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+    errdefer buf.deinit(out_alloc);
+    _ = try appendIsoTimeStringIn(out_alloc, &buf, this.asObj().temporalData().?, precision);
+    return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
 }
 
 fn temporalPlainTimeToJSONFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_time)) return self.throwError("TypeError", "non-PlainTime");
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
-    _ = try appendIsoTimeString(self, &buf, this.asObj().temporalData().?, .{});
-    return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+    errdefer buf.deinit(out_alloc);
+    _ = try appendIsoTimeStringIn(out_alloc, &buf, this.asObj().temporalData().?, .{});
+    return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
 }
 
 // ---- Temporal.PlainDateTime -----------------------------------------
@@ -46712,12 +46810,14 @@ fn temporalPlainDateTimeToStringFn(ctx: *anyopaque, this: Value, args: []const V
     const day_delta = @divFloor(rounded_time, 86_400_000_000_000);
     const iso = calendarDateToIso(t.calendar, t.year, t.month, t.day);
     const c = tCivilFromDays(tDaysFromCivil(iso.y, iso.m, iso.d) + @as(i64, @intCast(day_delta)));
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
-    try isoYearStr(self, &buf, c.y);
-    try tfmt(self, &buf, "-{d:0>2}-{d:0>2}T", .{ c.m, c.d });
-    try appendIsoTimeFromNs(self, &buf, rounded_time, precision);
-    try appendCalAnnotation(self, &buf, cal, t.calendar);
-    return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+    errdefer buf.deinit(out_alloc);
+    try isoYearStrIn(out_alloc, &buf, c.y);
+    try tfmtIn(out_alloc, &buf, "-{d:0>2}-{d:0>2}T", .{ c.m, c.d });
+    try appendIsoTimeFromNsIn(out_alloc, &buf, rounded_time, precision);
+    try appendCalAnnotationIn(out_alloc, &buf, cal, t.calendar);
+    return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
 }
 
 fn temporalPlainDateTimeToJSONFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -46726,12 +46826,14 @@ fn temporalPlainDateTimeToJSONFn(ctx: *anyopaque, this: Value, args: []const Val
     if (!tIsTemporal(this, .plain_date_time)) return self.throwError("TypeError", "non-PlainDateTime");
     const t = this.asObj().temporalData().?;
     const iso = calendarDateToIso(t.calendar, t.year, t.month, t.day);
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
-    try isoYearStr(self, &buf, iso.y);
-    try tfmt(self, &buf, "-{d:0>2}-{d:0>2}T", .{ iso.m, iso.d });
-    _ = try appendIsoTimeString(self, &buf, t, .{});
-    try appendCalAnnotation(self, &buf, .auto, t.calendar);
-    return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+    errdefer buf.deinit(out_alloc);
+    try isoYearStrIn(out_alloc, &buf, iso.y);
+    try tfmtIn(out_alloc, &buf, "-{d:0>2}-{d:0>2}T", .{ iso.m, iso.d });
+    _ = try appendIsoTimeStringIn(out_alloc, &buf, t, .{});
+    try appendCalAnnotationIn(out_alloc, &buf, .auto, t.calendar);
+    return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
 }
 
 // ---- `with` (PlainDate / PlainTime / PlainDateTime) -----------------
@@ -47060,14 +47162,16 @@ fn temporalYearMonthToStringFn(ctx: *anyopaque, this: Value, args: []const Value
     const cal = try readCalendarName(self, if (args.len > 0) args[0] else Value.undef());
     const t = this.asObj().temporalData().?;
     const iso = calendarDateToIso(t.calendar, t.year, t.month, t.day);
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
-    try isoYearStr(self, &buf, iso.y);
-    try tfmt(self, &buf, "-{d:0>2}", .{iso.m});
+    errdefer buf.deinit(out_alloc);
+    try isoYearStrIn(out_alloc, &buf, iso.y);
+    try tfmtIn(out_alloc, &buf, "-{d:0>2}", .{iso.m});
     // When the calendar annotation is shown the reference day completes the
     // ISO string ("YYYY-MM-DD[u-ca=iso8601]").
-    if (!std.mem.eql(u8, t.calendar, "iso8601") or calShowsAnnotation(cal, t.calendar)) try tfmt(self, &buf, "-{d:0>2}", .{iso.d});
-    try appendCalAnnotation(self, &buf, cal, t.calendar);
-    return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+    if (!std.mem.eql(u8, t.calendar, "iso8601") or calShowsAnnotation(cal, t.calendar)) try tfmtIn(out_alloc, &buf, "-{d:0>2}", .{iso.d});
+    try appendCalAnnotationIn(out_alloc, &buf, cal, t.calendar);
+    return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
 }
 
 fn temporalYearMonthToJSONFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -47076,14 +47180,16 @@ fn temporalYearMonthToJSONFn(ctx: *anyopaque, this: Value, args: []const Value) 
     if (!tIsTemporal(this, .plain_year_month)) return self.throwError("TypeError", "non-PlainYearMonth");
     const t = this.asObj().temporalData().?;
     const iso = calendarDateToIso(t.calendar, t.year, t.month, t.day);
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
-    try isoYearStr(self, &buf, iso.y);
-    try tfmt(self, &buf, "-{d:0>2}", .{iso.m});
+    errdefer buf.deinit(out_alloc);
+    try isoYearStrIn(out_alloc, &buf, iso.y);
+    try tfmtIn(out_alloc, &buf, "-{d:0>2}", .{iso.m});
     if (!std.mem.eql(u8, t.calendar, "iso8601")) {
-        try tfmt(self, &buf, "-{d:0>2}", .{iso.d});
-        try appendCalAnnotation(self, &buf, .auto, t.calendar);
+        try tfmtIn(out_alloc, &buf, "-{d:0>2}", .{iso.d});
+        try appendCalAnnotationIn(out_alloc, &buf, .auto, t.calendar);
     }
-    return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+    return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
 }
 
 fn checkIsoYearMonth(self: *Interpreter, y: i64, m: u8) EvalError!void {
@@ -47529,7 +47635,8 @@ fn temporalMonthDayToStringFn(ctx: *anyopaque, this: Value, args: []const Value)
     if (!tIsTemporal(this, .plain_month_day)) return self.throwError("TypeError", "non-PlainMonthDay");
     const cal = try readCalendarName(self, if (args.len > 0) args[0] else Value.undef());
     const t = this.asObj().temporalData().?;
-    return try Value.strAlloc(self.arena, try temporalMonthDayString(self, t, cal));
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
+    return try Value.strOwned(out_alloc, try temporalMonthDayStringIn(out_alloc, t, cal));
 }
 
 fn temporalMonthDayToJSONFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -47537,21 +47644,23 @@ fn temporalMonthDayToJSONFn(ctx: *anyopaque, this: Value, args: []const Value) v
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_month_day)) return self.throwError("TypeError", "non-PlainMonthDay");
     const t = this.asObj().temporalData().?;
-    return try Value.strAlloc(self.arena, try temporalMonthDayString(self, t, .auto));
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
+    return try Value.strOwned(out_alloc, try temporalMonthDayStringIn(out_alloc, t, .auto));
 }
 
-fn temporalMonthDayString(self: *Interpreter, t: *const value.TemporalData, cal: CalName) EvalError![]const u8 {
+fn temporalMonthDayStringIn(allocator: std.mem.Allocator, t: *const value.TemporalData, cal: CalName) EvalError![]u8 {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
     // The reference year (1972) renders the short "MM-DD" form; a non-reference
     // year, or a shown calendar annotation, forces the full "YYYY-MM-DD".
     if (t.year != 1972 or !std.mem.eql(u8, t.calendar, "iso8601") or calShowsAnnotation(cal, t.calendar)) {
-        try isoYearStr(self, &buf, t.year);
-        try tfmt(self, &buf, "-{d:0>2}-{d:0>2}", .{ t.month, t.day });
+        try isoYearStrIn(allocator, &buf, t.year);
+        try tfmtIn(allocator, &buf, "-{d:0>2}-{d:0>2}", .{ t.month, t.day });
     } else {
-        try tfmt(self, &buf, "{d:0>2}-{d:0>2}", .{ t.month, t.day });
+        try tfmtIn(allocator, &buf, "{d:0>2}-{d:0>2}", .{ t.month, t.day });
     }
-    try appendCalAnnotation(self, &buf, cal, t.calendar);
-    return buf.toOwnedSlice(self.arena);
+    try appendCalAnnotationIn(allocator, &buf, cal, t.calendar);
+    return buf.toOwnedSlice(allocator);
 }
 
 const IsoMD = struct { y: i64, m: u8, d: u8, cal: []const u8 = "iso8601" };
@@ -48339,22 +48448,22 @@ fn roundInstantNsForString(ns: i128, p: TemporalStringPrecision) i128 {
     return applyRoundingAsIfPositive(ns, step, p.mode) * step;
 }
 
-fn appendIsoTimeFromNs(self: *Interpreter, buf: *std.ArrayListUnmanaged(u8), ns_in: i128, p: TemporalStringPrecision) EvalError!void {
+fn appendIsoTimeFromNsIn(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), ns_in: i128, p: TemporalStringPrecision) EvalError!void {
     var ns = @mod(ns_in, 86_400_000_000_000);
     if (ns < 0) ns += 86_400_000_000_000;
     const hour = @divTrunc(ns, nsPerUnit(.hour));
     ns = @mod(ns, nsPerUnit(.hour));
     const minute = @divTrunc(ns, nsPerUnit(.minute));
     ns = @mod(ns, nsPerUnit(.minute));
-    try tfmtPad(self, buf, @intCast(hour), 2);
-    try buf.append(self.arena, ':');
-    try tfmtPad(self, buf, @intCast(minute), 2);
+    try tfmtPadIn(allocator, buf, @intCast(hour), 2);
+    try buf.append(allocator, ':');
+    try tfmtPadIn(allocator, buf, @intCast(minute), 2);
     if (!p.auto and p.unit == .minute) return;
 
     const second = @divTrunc(ns, nsPerUnit(.second));
     ns = @mod(ns, nsPerUnit(.second));
-    try buf.append(self.arena, ':');
-    try tfmtPad(self, buf, @intCast(second), 2);
+    try buf.append(allocator, ':');
+    try tfmtPadIn(allocator, buf, @intCast(second), 2);
 
     if (p.auto) {
         if (ns == 0) return;
@@ -48362,7 +48471,7 @@ fn appendIsoTimeFromNs(self: *Interpreter, buf: *std.ArrayListUnmanaged(u8), ns_
         _ = std.fmt.bufPrint(&fb, "{d:0>9}", .{@as(u64, @intCast(ns))}) catch {};
         var flen: usize = 9;
         while (flen > 0 and fb[flen - 1] == '0') flen -= 1;
-        try tfmt(self, buf, ".{s}", .{fb[0..flen]});
+        try tfmtIn(allocator, buf, ".{s}", .{fb[0..flen]});
         return;
     }
 
@@ -48370,13 +48479,13 @@ fn appendIsoTimeFromNs(self: *Interpreter, buf: *std.ArrayListUnmanaged(u8), ns_
     if (digits == 0) return;
     var fb: [9]u8 = undefined;
     _ = std.fmt.bufPrint(&fb, "{d:0>9}", .{@as(u64, @intCast(ns))}) catch {};
-    try tfmt(self, buf, ".{s}", .{fb[0..digits]});
+    try tfmtIn(allocator, buf, ".{s}", .{fb[0..digits]});
 }
 
-fn appendIsoTimeString(self: *Interpreter, buf: *std.ArrayListUnmanaged(u8), t: *const value.TemporalData, p: TemporalStringPrecision) EvalError!i64 {
+fn appendIsoTimeStringIn(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), t: *const value.TemporalData, p: TemporalStringPrecision) EvalError!i64 {
     const raw = timeToNs(t);
     const rounded = roundNsForString(raw, p);
-    try appendIsoTimeFromNs(self, buf, rounded, p);
+    try appendIsoTimeFromNsIn(allocator, buf, rounded, p);
     return @intCast(@divFloor(rounded, 86_400_000_000_000));
 }
 
@@ -49744,27 +49853,29 @@ fn temporalInstantEpochGetter(comptime ms: bool) value.NativeFn {
     }.call;
 }
 
-fn appendInstantIsoUtcString(self: *Interpreter, buf: *std.ArrayListUnmanaged(u8), epoch_ns: i128, precision: TemporalStringPrecision) EvalError!void {
+fn appendInstantIsoUtcStringIn(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), epoch_ns: i128, precision: TemporalStringPrecision) EvalError!void {
     const rounded_epoch = roundNsForString(epoch_ns, precision);
     const days = @divFloor(rounded_epoch, 86_400_000_000_000);
     const c = tCivilFromDays(@intCast(days));
-    try isoYearStr(self, buf, c.y);
-    try buf.append(self.arena, '-');
-    try tfmtPad(self, buf, c.m, 2);
-    try buf.append(self.arena, '-');
-    try tfmtPad(self, buf, c.d, 2);
-    try buf.append(self.arena, 'T');
-    try appendIsoTimeFromNs(self, buf, rounded_epoch, precision);
-    try buf.append(self.arena, 'Z');
+    try isoYearStrIn(allocator, buf, c.y);
+    try buf.append(allocator, '-');
+    try tfmtPadIn(allocator, buf, c.m, 2);
+    try buf.append(allocator, '-');
+    try tfmtPadIn(allocator, buf, c.d, 2);
+    try buf.append(allocator, 'T');
+    try appendIsoTimeFromNsIn(allocator, buf, rounded_epoch, precision);
+    try buf.append(allocator, 'Z');
 }
 
 fn temporalInstantToJSONFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .instant)) return self.throwError("TypeError", "non-Instant");
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
-    try appendInstantIsoUtcString(self, &buf, this.asObj().temporalData().?.epoch_ns, .{});
-    return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+    errdefer buf.deinit(out_alloc);
+    try appendInstantIsoUtcStringIn(out_alloc, &buf, this.asObj().temporalData().?.epoch_ns, .{});
+    return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
 }
 
 const InstantToStringOptions = struct { precision: TemporalStringPrecision, tz: TimeZone, z_suffix: bool };
@@ -49829,21 +49940,23 @@ fn temporalInstantToStringFn(ctx: *anyopaque, this: Value, args: []const Value) 
     const ns = rounded_epoch + @as(i128, render_offset);
     const days = @divFloor(ns, 86_400_000_000_000);
     const c = tCivilFromDays(@intCast(days));
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
-    try isoYearStr(self, &buf, c.y);
-    try buf.append(self.arena, '-');
-    try tfmtPad(self, &buf, c.m, 2);
-    try buf.append(self.arena, '-');
-    try tfmtPad(self, &buf, c.d, 2);
-    try buf.append(self.arena, 'T');
-    try appendIsoTimeFromNs(self, &buf, ns, opts.precision);
+    errdefer buf.deinit(out_alloc);
+    try isoYearStrIn(out_alloc, &buf, c.y);
+    try buf.append(out_alloc, '-');
+    try tfmtPadIn(out_alloc, &buf, c.m, 2);
+    try buf.append(out_alloc, '-');
+    try tfmtPadIn(out_alloc, &buf, c.d, 2);
+    try buf.append(out_alloc, 'T');
+    try appendIsoTimeFromNsIn(out_alloc, &buf, ns, opts.precision);
     if (opts.z_suffix)
-        try buf.append(self.arena, 'Z')
+        try buf.append(out_alloc, 'Z')
     else if (std.mem.eql(u8, opts.tz.name, "Africa/Monrovia"))
-        try buf.appendSlice(self.arena, "-00:45")
+        try buf.appendSlice(out_alloc, "-00:45")
     else
-        try buf.appendSlice(self.arena, try offsetNsToString(self, render_offset));
-    return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+        try appendOffsetNsIn(out_alloc, &buf, render_offset);
+    return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
 }
 
 fn temporalInstantFromEpochFn(comptime unit_ns: i128) value.NativeFn {
@@ -50861,8 +50974,8 @@ fn zdtOffsetAt(t: *const value.TemporalData) i64 {
     return timeZoneOffsetAtEpoch(t.tz_name, t.epoch_ns, t.tz_offset_ns);
 }
 
-/// Render a UTC offset (ns) as "±HH:MM" or "±HH:MM:SS".
-fn offsetNsToString(self: *Interpreter, off: i64) EvalError![]const u8 {
+/// Render a UTC offset (ns) as "±HH:MM" or "±HH:MM:SS" into `buf`.
+fn appendOffsetNsIn(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), off: i64) EvalError!void {
     const neg = off < 0;
     var v: u64 = @intCast(if (neg) -off else off);
     const hh = v / 3_600_000_000_000;
@@ -50870,15 +50983,20 @@ fn offsetNsToString(self: *Interpreter, off: i64) EvalError![]const u8 {
     const mm = v / 60_000_000_000;
     v %= 60_000_000_000;
     const ss = v / 1_000_000_000;
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    try buf.append(self.arena, if (neg) '-' else '+');
-    try tfmtPad(self, &buf, hh, 2);
-    try buf.append(self.arena, ':');
-    try tfmtPad(self, &buf, mm, 2);
+    try buf.append(allocator, if (neg) '-' else '+');
+    try tfmtPadIn(allocator, buf, hh, 2);
+    try buf.append(allocator, ':');
+    try tfmtPadIn(allocator, buf, mm, 2);
     if (ss != 0) {
-        try buf.append(self.arena, ':');
-        try tfmtPad(self, &buf, ss, 2);
+        try buf.append(allocator, ':');
+        try tfmtPadIn(allocator, buf, ss, 2);
     }
+}
+
+/// Render a UTC offset (ns) as "±HH:MM" or "±HH:MM:SS".
+fn offsetNsToString(self: *Interpreter, off: i64) EvalError![]const u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    try appendOffsetNsIn(self.arena, &buf, off);
     return buf.toOwnedSlice(self.arena);
 }
 
@@ -51096,23 +51214,25 @@ fn temporalZdtToStringFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     const local_ns = rounded_epoch + @as(i128, render_offset);
     const days = @divFloor(local_ns, 86_400_000_000_000);
     const c = tCivilFromDays(@intCast(days));
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
-    try isoYearStr(self, &buf, c.y);
-    try tfmt(self, &buf, "-{d:0>2}-{d:0>2}T", .{ c.m, c.d });
-    try appendIsoTimeFromNs(self, &buf, local_ns, opts.precision);
+    errdefer buf.deinit(out_alloc);
+    try isoYearStrIn(out_alloc, &buf, c.y);
+    try tfmtIn(out_alloc, &buf, "-{d:0>2}-{d:0>2}T", .{ c.m, c.d });
+    try appendIsoTimeFromNsIn(out_alloc, &buf, local_ns, opts.precision);
     if (opts.show_offset) {
         if (std.mem.eql(u8, t.tz_name, "Europe/Paris") and render_offset == 9 * 60_000_000_000 + 21 * 1_000_000_000)
-            try buf.appendSlice(self.arena, "+00:09")
+            try buf.appendSlice(out_alloc, "+00:09")
         else
-            try buf.appendSlice(self.arena, try offsetNsToString(self, render_offset));
+            try appendOffsetNsIn(out_alloc, &buf, render_offset);
     }
     if (!std.mem.eql(u8, opts.time_zone_name, "never")) {
-        try buf.appendSlice(self.arena, if (std.mem.eql(u8, opts.time_zone_name, "critical")) "[!" else "[");
-        try buf.appendSlice(self.arena, t.tz_name);
-        try buf.append(self.arena, ']');
+        try buf.appendSlice(out_alloc, if (std.mem.eql(u8, opts.time_zone_name, "critical")) "[!" else "[");
+        try buf.appendSlice(out_alloc, t.tz_name);
+        try buf.append(out_alloc, ']');
     }
-    try appendCalAnnotation(self, &buf, opts.cal, t.calendar);
-    return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+    try appendCalAnnotationIn(out_alloc, &buf, opts.cal, t.calendar);
+    return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
 }
 
 fn temporalZdtToJSONFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -53139,12 +53259,15 @@ fn urlConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
     self.gc_operand_roots = &url_roots;
     defer self.gc_operand_roots = url_roots.previous;
     const input = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), &url_roots_buf[0]);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const scratch_alloc = scratch.allocator();
     var base: ?UrlParts = null;
     if (args.len > 1 and !args[1].isUndefined()) {
         const bs = try self.toStringWtf8Rooted(args[1], &url_roots_buf[1]);
-        base = (try urlParse(self.arena, bs, null)) orelse return self.throwError("TypeError", "Invalid base URL");
+        base = (try urlParse(scratch_alloc, bs, null)) orelse return self.throwError("TypeError", "Invalid base URL");
     }
-    const parts = (try urlParse(self.arena, input, base)) orelse return self.throwError("TypeError", "Invalid URL");
+    const parts = (try urlParse(scratch_alloc, input, base)) orelse return self.throwError("TypeError", "Invalid URL");
     const obj = try gc_mod.allocObj(self.arena);
     obj.* = .{};
     if (self.env.get("URL")) |c| if (c.isObject()) {
@@ -53167,7 +53290,9 @@ fn urlConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
 /// searchParams snapshot. Invalid input raises the TypeError through the
 /// caller (the private ABI publishes it and returns an empty handle).
 pub fn urlCreateDomUrlObject(self: *Interpreter, input: []const u8) EvalError!Value {
-    const parts = (try urlParse(self.arena, input, null)) orelse
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const parts = (try urlParse(scratch.allocator(), input, null)) orelse
         return self.throwError("TypeError", "Invalid URL");
     const obj = try gc_mod.allocObj(self.arena);
     obj.* = .{};
@@ -53193,9 +53318,12 @@ fn urlGetter(comptime which: []const u8) value.NativeFn {
             const o = this.asObj();
             const p = urlLoad(o);
             if (std.mem.eql(u8, which, "searchParams")) return o.getOwn("\x00Usp") orelse Value.undef();
+            var scratch = self.stringScratch();
+            defer scratch.deinit();
+            const scratch_alloc = scratch.allocator();
             const s: []const u8 = blk: {
-                if (std.mem.eql(u8, which, "href")) break :blk try urlSerialize(self.arena, p, false);
-                if (std.mem.eql(u8, which, "protocol")) break :blk try std.mem.concat(self.arena, u8, &.{ p.scheme, ":" });
+                if (std.mem.eql(u8, which, "href")) break :blk try urlSerialize(scratch_alloc, p, false);
+                if (std.mem.eql(u8, which, "protocol")) break :blk try std.mem.concat(scratch_alloc, u8, &.{ p.scheme, ":" });
                 if (std.mem.eql(u8, which, "username")) break :blk p.username;
                 if (std.mem.eql(u8, which, "password")) break :blk p.password;
                 if (std.mem.eql(u8, which, "hostname")) break :blk (p.host orelse "");
@@ -53203,14 +53331,14 @@ fn urlGetter(comptime which: []const u8) value.NativeFn {
                 if (std.mem.eql(u8, which, "pathname")) break :blk p.path;
                 if (std.mem.eql(u8, which, "host")) {
                     if (p.host) |h| {
-                        if (p.port.len > 0) break :blk try std.mem.concat(self.arena, u8, &.{ h, ":", p.port });
+                        if (p.port.len > 0) break :blk try std.mem.concat(scratch_alloc, u8, &.{ h, ":", p.port });
                         break :blk h;
                     }
                     break :blk "";
                 }
-                if (std.mem.eql(u8, which, "search")) break :blk if (p.query) |q| (if (q.len == 0) "" else try std.mem.concat(self.arena, u8, &.{ "?", q })) else "";
-                if (std.mem.eql(u8, which, "hash")) break :blk if (p.fragment) |f| (if (f.len == 0) "" else try std.mem.concat(self.arena, u8, &.{ "#", f })) else "";
-                if (std.mem.eql(u8, which, "origin")) break :blk try urlOrigin(self.arena, p);
+                if (std.mem.eql(u8, which, "search")) break :blk if (p.query) |q| (if (q.len == 0) "" else try std.mem.concat(scratch_alloc, u8, &.{ "?", q })) else "";
+                if (std.mem.eql(u8, which, "hash")) break :blk if (p.fragment) |f| (if (f.len == 0) "" else try std.mem.concat(scratch_alloc, u8, &.{ "#", f })) else "";
+                if (std.mem.eql(u8, which, "origin")) break :blk try urlOrigin(scratch_alloc, p);
                 break :blk "";
             };
             return try Value.strAlloc(self.arena, s);
@@ -53224,11 +53352,13 @@ fn urlHashSetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
     var p = urlLoad(this.asObj());
     var v = try self.toStringWtf8(if (args.len > 0) args[0] else Value.undef());
     if (v.len > 0 and v[0] == '#') v = v[1..];
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
     if (v.len == 0) {
         p.fragment = null;
     } else {
         var fb: std.ArrayListUnmanaged(u8) = .empty;
-        try urlPercentEncode(self.arena, &fb, v, .fragment);
+        try urlPercentEncode(scratch.allocator(), &fb, v, .fragment);
         p.fragment = fb.items;
     }
     try urlStore(self, this.asObj(), p);
@@ -53239,7 +53369,9 @@ fn urlToStringFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or !this.asObj().hasPrivateBrand(url_receiver_brand))
         return self.throwError("TypeError", "URL.toString requires a URL receiver");
-    return try Value.strAlloc(self.arena, try urlSerialize(self.arena, urlLoad(this.asObj()), false));
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    return try Value.strAlloc(self.arena, try urlSerialize(scratch.allocator(), urlLoad(this.asObj()), false));
 }
 /// Re-seed the URL's live `.searchParams` pairs from a new query string (identity
 /// of the URLSearchParams object is preserved).
@@ -54424,27 +54556,30 @@ fn installURL(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalEr
 // ===== URLSearchParams (form-urlencoded) =============================
 /// application/x-www-form-urlencoded byte: unreserved bytes pass through, space
 /// becomes '+', everything else is percent-encoded (uppercase hex).
-fn formUrlEncode(self: *Interpreter, s: []const u8) EvalError![]const u8 {
-    const utf8 = try wtf8ToUtf8Bytes(self.arena, s);
+fn formUrlEncodeIn(allocator: std.mem.Allocator, s: []const u8) EvalError![]const u8 {
+    const utf8 = try wtf8ToUtf8Bytes(allocator, s);
     const hex = "0123456789ABCDEF";
     var out: std.ArrayListUnmanaged(u8) = .empty;
     for (utf8) |b| {
         if (b == ' ') {
-            try out.append(self.arena, '+');
+            try out.append(allocator, '+');
         } else if ((b >= 'A' and b <= 'Z') or (b >= 'a' and b <= 'z') or (b >= '0' and b <= '9') or b == '*' or b == '-' or b == '.' or b == '_') {
-            try out.append(self.arena, b);
+            try out.append(allocator, b);
         } else {
-            try out.append(self.arena, '%');
-            try out.append(self.arena, hex[b >> 4]);
-            try out.append(self.arena, hex[b & 0x0F]);
+            try out.append(allocator, '%');
+            try out.append(allocator, hex[b >> 4]);
+            try out.append(allocator, hex[b & 0x0F]);
         }
     }
     return out.items;
 }
+fn formUrlEncode(self: *Interpreter, s: []const u8) EvalError![]const u8 {
+    return formUrlEncodeIn(self.arena, s);
+}
 /// Encoding Standard UTF-8 decoder with replacement. Invalid continuation
 /// bytes terminate one pending sequence and are then reprocessed as possible
 /// lead bytes, matching the standard's error-token consumption.
-fn utf8DecodeReplacing(self: *Interpreter, bytes: []const u8) EvalError![]const u8 {
+fn utf8DecodeReplacingIn(allocator: std.mem.Allocator, bytes: []const u8) EvalError![]const u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     var code_point: u32 = 0;
     var bytes_needed: u3 = 0;
@@ -54456,7 +54591,7 @@ fn utf8DecodeReplacing(self: *Interpreter, bytes: []const u8) EvalError![]const 
         const byte = bytes[index];
         if (bytes_needed == 0) {
             if (byte <= 0x7F) {
-                try out.append(self.arena, byte);
+                try out.append(allocator, byte);
                 index += 1;
             } else if (byte >= 0xC2 and byte <= 0xDF) {
                 bytes_needed = 1;
@@ -54475,7 +54610,7 @@ fn utf8DecodeReplacing(self: *Interpreter, bytes: []const u8) EvalError![]const 
                 if (byte == 0xF4) upper_boundary = 0x8F;
                 index += 1;
             } else {
-                try out.appendSlice(self.arena, "\u{FFFD}");
+                try out.appendSlice(allocator, "\u{FFFD}");
                 index += 1;
             }
             continue;
@@ -54487,7 +54622,7 @@ fn utf8DecodeReplacing(self: *Interpreter, bytes: []const u8) EvalError![]const 
             bytes_seen = 0;
             lower_boundary = 0x80;
             upper_boundary = 0xBF;
-            try out.appendSlice(self.arena, "\u{FFFD}");
+            try out.appendSlice(allocator, "\u{FFFD}");
             continue;
         }
 
@@ -54500,41 +54635,47 @@ fn utf8DecodeReplacing(self: *Interpreter, bytes: []const u8) EvalError![]const 
 
         var encoded: [4]u8 = undefined;
         const encoded_len = std.unicode.utf8Encode(@intCast(code_point), &encoded) catch unreachable;
-        try out.appendSlice(self.arena, encoded[0..encoded_len]);
+        try out.appendSlice(allocator, encoded[0..encoded_len]);
         code_point = 0;
         bytes_needed = 0;
         bytes_seen = 0;
     }
-    if (bytes_needed != 0) try out.appendSlice(self.arena, "\u{FFFD}");
+    if (bytes_needed != 0) try out.appendSlice(allocator, "\u{FFFD}");
     return out.items;
+}
+fn utf8DecodeReplacing(self: *Interpreter, bytes: []const u8) EvalError![]const u8 {
+    return utf8DecodeReplacingIn(self.arena, bytes);
 }
 
 /// application/x-www-form-urlencoded decode: '+' → space, percent-decode,
 /// then UTF-8 decode without BOM using replacement semantics.
-fn formUrlDecode(self: *Interpreter, s: []const u8) EvalError![]const u8 {
+fn formUrlDecodeIn(allocator: std.mem.Allocator, s: []const u8) EvalError![]const u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     var i: usize = 0;
     while (i < s.len) {
         const c = s[i];
         if (c == '+') {
-            try out.append(self.arena, ' ');
+            try out.append(allocator, ' ');
             i += 1;
         } else if (c == '%' and i + 2 < s.len) {
             if (hexDigit(s[i + 1])) |hi| {
                 if (hexDigit(s[i + 2])) |lo| {
-                    try out.append(self.arena, hi * 16 + lo);
+                    try out.append(allocator, hi * 16 + lo);
                     i += 3;
                     continue;
                 }
             }
-            try out.append(self.arena, c);
+            try out.append(allocator, c);
             i += 1;
         } else {
-            try out.append(self.arena, c);
+            try out.append(allocator, c);
             i += 1;
         }
     }
-    return utf8DecodeReplacing(self, out.items);
+    return utf8DecodeReplacingIn(allocator, out.items);
+}
+fn formUrlDecode(self: *Interpreter, s: []const u8) EvalError![]const u8 {
+    return formUrlDecodeIn(self.arena, s);
 }
 /// The mutable `[[k,v],…]` pairs array backing a URLSearchParams instance.
 fn uspPairs(self: *Interpreter, this: Value) EvalError!*value.Object {
@@ -54552,13 +54693,16 @@ fn uspParseString(self: *Interpreter, pairs: *value.Object, input: []const u8) E
     var s = input;
     if (s.len > 0 and s[0] == '?') s = s[1..];
     if (s.len == 0) return;
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const scratch_alloc = scratch.allocator();
     var it = std.mem.splitScalar(u8, s, '&');
     while (it.next()) |seg| {
         if (seg.len == 0) continue;
         const eqi = std.mem.indexOfScalar(u8, seg, '=');
         const k = if (eqi) |e| seg[0..e] else seg;
         const v = if (eqi) |e| seg[e + 1 ..] else "";
-        try uspPush(self, pairs, try formUrlDecode(self, k), try formUrlDecode(self, v));
+        try uspPush(self, pairs, try formUrlDecodeIn(scratch_alloc, k), try formUrlDecodeIn(scratch_alloc, v));
     }
 }
 /// Read a stored `[key, value]` pair back as WTF-8. The pair cells were built
@@ -54566,12 +54710,16 @@ fn uspParseString(self: *Interpreter, pairs: *value.Object, input: []const u8) E
 /// 1-byte/unit; every consumer here byte-compares (`mem.eql`/`mem.order`),
 /// percent-encodes (`formUrlEncode`), or rebuilds (`strAlloc`) these bytes as
 /// WTF-8, so the read must route through `asWtf8` (no-op when the flag is off).
-fn uspPairKV(self: *Interpreter, pair: Value) EvalError!struct { k: []const u8, v: []const u8 } {
+const UspPairKV = struct { k: []const u8, v: []const u8 };
+fn uspPairKVIn(allocator: std.mem.Allocator, pair: Value) EvalError!UspPairKV {
     if (!pair.isObject()) return .{ .k = "", .v = "" };
     const kv = pair.asObj();
-    const k = if (kv.elementAt(0)) |x| (if (x.isString()) try x.asWtf8(self.arena) else "") else "";
-    const v = if (kv.elementAt(1)) |x| (if (x.isString()) try x.asWtf8(self.arena) else "") else "";
+    const k = if (kv.elementAt(0)) |x| (if (x.isString()) try x.asWtf8(allocator) else "") else "";
+    const v = if (kv.elementAt(1)) |x| (if (x.isString()) try x.asWtf8(allocator) else "") else "";
     return .{ .k = k, .v = v };
+}
+fn uspPairKV(self: *Interpreter, pair: Value) EvalError!UspPairKV {
+    return uspPairKVIn(self.arena, pair);
 }
 const UspAllocation = struct { obj: *value.Object, pairs: *value.Object };
 /// Shared instance setup for the JS constructor and the c_api create shim:
@@ -54633,17 +54781,20 @@ fn urlSearchParamsConstructorFn(ctx: *anyopaque, this: Value, args: []const Valu
     }
     return Value.obj(allocation.obj);
 }
-fn uspToString(self: *Interpreter, this: Value) EvalError![]const u8 {
+fn uspToStringIn(self: *Interpreter, allocator: std.mem.Allocator, this: Value) EvalError![]const u8 {
     const pairs = try uspPairs(self, this);
     var out: std.ArrayListUnmanaged(u8) = .empty;
-    for (try pairs.internalElementsSnapshot(self.arena), 0..) |pair, idx| {
-        const kv = try uspPairKV(self, pair);
-        if (idx != 0) try out.append(self.arena, '&');
-        try out.appendSlice(self.arena, try formUrlEncode(self, kv.k));
-        try out.append(self.arena, '=');
-        try out.appendSlice(self.arena, try formUrlEncode(self, kv.v));
+    for (try pairs.internalElementsSnapshot(allocator), 0..) |pair, idx| {
+        const kv = try uspPairKVIn(allocator, pair);
+        if (idx != 0) try out.append(allocator, '&');
+        try out.appendSlice(allocator, try formUrlEncodeIn(allocator, kv.k));
+        try out.append(allocator, '=');
+        try out.appendSlice(allocator, try formUrlEncodeIn(allocator, kv.v));
     }
     return out.items;
+}
+fn uspToString(self: *Interpreter, this: Value) EvalError![]const u8 {
+    return uspToStringIn(self, self.arena, this);
 }
 fn uspGetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
@@ -54698,7 +54849,9 @@ fn uspSyncToUrl(self: *Interpreter, this: Value) EvalError!void {
     const urlv = this.asObj().getOwn("\x00Uspurl") orelse return;
     if (!urlv.isObject()) return;
     var p = urlLoad(urlv.asObj());
-    const s = try uspToString(self, this);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const s = try uspToStringIn(self, scratch.allocator(), this);
     p.query = if (s.len == 0) null else s;
     try urlStore(self, urlv.asObj(), p);
 }
@@ -54776,7 +54929,9 @@ fn uspSortFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!
 fn uspToStringFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    return try Value.strAlloc(self.arena, try uspToString(self, this));
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    return try Value.strAlloc(self.arena, try uspToStringIn(self, scratch.allocator(), this));
 }
 fn uspSizeGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
