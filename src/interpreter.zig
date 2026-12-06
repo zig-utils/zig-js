@@ -32371,8 +32371,8 @@ fn intlSupportedValuesOfFn(ctx: *anyopaque, this: Value, args: []const Value) va
     const key = try self.toStringV(if (args.len > 0) args[0] else Value.undef());
     const arr = (try self.newArray()).asObj();
     if (std.mem.eql(u8, key, "currency")) {
-        for (dn_data.en_currencies_long) |entry|
-            try arr.appendElement(self.arena, try Value.strAlloc(self.arena, entry.code));
+        for (0..dn_data.en_currencies_long.len) |i|
+            try arr.appendElement(self.arena, try Value.strAlloc(self.arena, dn_data.en_currencies_long.at(i).code));
         return Value.obj(arr);
     }
     // Each list must be sorted ascending by code point and contain no
@@ -38393,16 +38393,8 @@ fn intlPluralSelectRangeFn(ctx: *anyopaque, this: Value, args: []const Value) va
 }
 
 /// Binary search a sorted DisplayNames name table for `code` (exact match).
-fn dnLookup(table: []const dn_data.Entry, code: []const u8) ?[]const u8 {
-    var lo: usize = 0;
-    var hi: usize = table.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        const ord = std.mem.order(u8, table[mid].code, code);
-        if (ord == .eq) return table[mid].name;
-        if (ord == .lt) lo = mid + 1 else hi = mid;
-    }
-    return null;
+fn dnLookup(table: dn_data.Table, code: []const u8) ?[]const u8 {
+    return table.lookup(code);
 }
 
 /// Resolve the formatter's already-canonicalized locale to the most specific
@@ -38413,10 +38405,10 @@ fn dnLocaleIndex(locale: []const u8) ?u8 {
     var candidate = if (std.mem.indexOf(u8, locale, "-u-")) |extension| locale[0..extension] else locale;
     while (true) {
         var lo: usize = 0;
-        var hi: usize = dn_data.locales.len;
+        var hi: usize = dn_data.locales_len;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            const ord = std.mem.order(u8, dn_data.locales[mid].locale, candidate);
+            const ord = std.mem.order(u8, dn_data.localeNameAt(mid), candidate);
             if (ord == .eq) return @intCast(mid);
             if (ord == .lt) lo = mid + 1 else hi = mid;
         }
@@ -38426,22 +38418,22 @@ fn dnLocaleIndex(locale: []const u8) ?u8 {
     return null;
 }
 
-fn dnLocaleData(locale: []const u8) ?*const dn_data.LocaleData {
+fn dnLocaleData(locale: []const u8) ?dn_data.LocaleData {
     const index = dnLocaleIndex(locale) orelse return null;
-    return &dn_data.locales[index];
+    return dn_data.localeAt(index);
 }
 
-fn dnLocaleDataAt(index: ?u8) ?*const dn_data.LocaleData {
+fn dnLocaleDataAt(index: ?u8) ?dn_data.LocaleData {
     const i = index orelse return null;
-    if (i >= dn_data.locales.len) return null;
-    return &dn_data.locales[i];
+    if (i >= dn_data.locales_len) return null;
+    return dn_data.localeAt(i);
 }
 
 fn dnStyleLookup(
     style: value.IntlDisplayNamesData.Style,
-    long: []const dn_data.Entry,
-    short: []const dn_data.Entry,
-    narrow: []const dn_data.Entry,
+    long: dn_data.Table,
+    short: dn_data.Table,
+    narrow: dn_data.Table,
     code: []const u8,
 ) ?[]const u8 {
     switch (style) {
@@ -38618,11 +38610,11 @@ fn intlDisplayNamesOfFn(ctx: *anyopaque, this: Value, args: []const Value) value
                 // traffic; an alias may still point at a static compound tag.
                 var language_buf: [8]u8 = undefined;
                 const low = std.ascii.lowerString(language_buf[0..code.len], code);
-                canon = dnLookup(&dn_data.language_aliases, low) orelse low;
+                canon = dnLookup(dn_data.language_aliases, low) orelse low;
             } else {
                 canon = try canonicalizeLocaleTagForIntl(self, scratch_allocator, code);
             }
-            if (locale) |names| name = try dnLanguageName(scratch_allocator, names, data.style, canon, data.language_display == .dialect);
+            if (locale) |names| name = try dnLanguageName(scratch_allocator, &names, data.style, canon, data.language_display == .dialect);
         },
         .calendar => {
             if (!dtfWellFormedType(code)) return self.throwError("RangeError", "invalid calendar code");
@@ -62619,14 +62611,15 @@ test "Intl.DisplayNames uses pinned locale data and composition" {
 
 test "Intl.DisplayNames generated tables and locale inheritance are deterministic" {
     const sorted = struct {
-        fn check(table: []const dn_data.Entry) !void {
-            if (table.len > 1) for (table[1..], 1..) |entry, index|
-                try std.testing.expect(std.mem.order(u8, table[index - 1].code, entry.code) == .lt);
+        fn check(table: dn_data.Table) !void {
+            if (table.len > 1) for (1..table.len) |index|
+                try std.testing.expect(std.mem.order(u8, table.at(index - 1).code, table.at(index).code) == .lt);
         }
     }.check;
-    try std.testing.expectEqual(@as(usize, 51), dn_data.locales.len);
-    for (dn_data.locales, 0..) |locale, index| {
-        if (index > 0) try std.testing.expect(std.mem.order(u8, dn_data.locales[index - 1].locale, locale.locale) == .lt);
+    try std.testing.expectEqual(@as(usize, 51), dn_data.locales_len);
+    for (0..dn_data.locales_len) |index| {
+        const locale = dn_data.localeAt(index);
+        if (index > 0) try std.testing.expect(std.mem.order(u8, dn_data.localeNameAt(index - 1), locale.locale) == .lt);
         try std.testing.expect(std.mem.indexOf(u8, locale.locale_pattern, "{0}") != null);
         try std.testing.expect(std.mem.indexOf(u8, locale.locale_pattern, "{1}") != null);
         try std.testing.expect(std.mem.indexOf(u8, locale.locale_separator, "{0}") != null);
@@ -62662,7 +62655,7 @@ test "Intl.DisplayNames locale-pattern composition is OOM-safe" {
             var arena = std.heap.ArenaAllocator.init(backing);
             defer arena.deinit();
             const names = dnLocaleData("fr").?;
-            const rendered = (try dnLanguageName(arena.allocator(), names, .long, "en-Latn-US", false)).?;
+            const rendered = (try dnLanguageName(arena.allocator(), &names, .long, "en-Latn-US", false)).?;
             try std.testing.expectEqualStrings("anglais (latin, États-Unis)", rendered);
         }
     }.check;
@@ -62694,7 +62687,7 @@ test "Intl.DisplayNames resolved state is immutable across native threads" {
                     result.* = std.math.maxInt(u64);
                     return;
                 };
-                const name = dnLookup(&dn_data.en_regions_short, "US") orelse {
+                const name = dnLookup(dn_data.en_regions_short, "US") orelse {
                     result.* = std.math.maxInt(u64);
                     return;
                 };
