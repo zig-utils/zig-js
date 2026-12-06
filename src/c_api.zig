@@ -3482,14 +3482,35 @@ fn ctxForLifecycle(ref: JSContextRef) ?*Context {
     return c;
 }
 
-fn box(ctx: *Context, v: Value) JSValueRef {
+fn primitiveSingletonSlot(v: Value) ?usize {
+    return switch (v.rawBits()) {
+        Value.undef().rawBits() => 0,
+        Value.nul().rawBits() => 1,
+        Value.boolVal(false).rawBits() => 2,
+        Value.boolVal(true).rawBits() => 3,
+        else => null,
+    };
+}
+
+fn boxFresh(ctx: *Context, v: Value) ?*Boxed {
     const native_owner = if (ctx.c_api_group) |opaque_group| blk: {
         const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
         break :blk group.primary;
     } else ctx;
     const b = native_owner.arena().create(Boxed) catch return null;
     b.* = .{ .value = v, .owner = ctx, .storage_owner = ctx };
-    return @ptrCast(b);
+    return b;
+}
+
+fn box(ctx: *Context, v: Value) JSValueRef {
+    if (primitiveSingletonSlot(v)) |slot| {
+        if (ctx.c_api_primitive_boxes[slot]) |cached| return cached;
+        const b = boxFresh(ctx, v) orelse return null;
+        const ptr: *anyopaque = @ptrCast(b);
+        ctx.c_api_primitive_boxes[slot] = ptr;
+        return ptr;
+    }
+    return @ptrCast(boxFresh(ctx, v) orelse return null);
 }
 
 fn initializeCApiOomHandle(ctx: *Context) !void {
@@ -20337,10 +20358,10 @@ fn evaluateScriptBytes(
     // Reserve the single externally returned completion before executing user
     // code. A primary throw must remain boxable even when cleanup exhausts the
     // arena; successful completion must not fail after observable side effects.
-    const completion = boxedFrom(box(c, Value.undef()) orelse {
+    const completion = boxFresh(c, Value.undef()) orelse {
         setException(c, exception, "OutOfMemory");
         return null;
-    }).?;
+    };
     const saved_script_id = c.debug_script_id;
     const saved_start_line = c.debug_script_start_line;
     defer {
@@ -20421,14 +20442,14 @@ export fn ZJSContextTakeUnhandledRejection(
         setException(c, exception, "TypeError: rejection outputs must be non-null and distinct");
         return false;
     }
-    const reason_box = boxedFrom(box(c, Value.undef()) orelse {
+    const reason_box = boxFresh(c, Value.undef()) orelse {
         setException(c, exception, "OutOfMemory");
         return false;
-    }).?;
-    const promise_box = boxedFrom(box(c, Value.undef()) orelse {
+    };
+    const promise_box = boxFresh(c, Value.undef()) orelse {
         setException(c, exception, "OutOfMemory");
         return false;
-    }).?;
+    };
     var machine = c.interpreter();
     const notification = promise.takeUnhandledRejection(&machine) orelse return false;
     // No allocation or JS execution between removing the queue's strong roots
@@ -21006,11 +21027,10 @@ fn valueProtectInContext(c: *Context, boxed: *Boxed, raw: *anyopaque) bool {
     // under `realm_lock` (a no-op outside parallel_js).
     root_context.realmLock();
     defer root_context.realmUnlock();
-    for (root_context.c_api_handles.items) |*h| {
-        if (h.ref == raw) {
-            h.count = std.math.add(usize, h.count, 1) catch return false;
-            return true;
-        }
+    if (root_context.c_api_handle_index.get(raw)) |idx| {
+        const h = &root_context.c_api_handles.items[idx];
+        h.count = std.math.add(usize, h.count, 1) catch return false;
+        return true;
     }
     root_context.reserveCApiHandlesLocked(1) catch return false;
     const group: ?*CContextGroup = if (root_context.c_api_group) |opaque_group|
@@ -21021,11 +21041,13 @@ fn valueProtectInContext(c: *Context, boxed: *Boxed, raw: *anyopaque) bool {
     // protections only increment its count, so final unprotect releases the
     // VM exactly once after removing the root.
     if (group) |owner| if (!owner.retain()) return false;
+    const new_idx = root_context.c_api_handles.items.len;
     root_context.c_api_handles.appendAssumeCapacity(.{
         .ref = raw,
         .count = 1,
         .encoded_value = if (boxed.private_kind == .exception) privateExceptionRoot(boxed).encoded_value else null,
     });
+    root_context.c_api_handle_index.putAssumeCapacity(raw, new_idx);
     return true;
 }
 
@@ -21042,13 +21064,19 @@ fn valueUnprotectInContext(c: *Context, boxed: *Boxed, raw: *anyopaque) bool {
     const root_context = boxed.storage_owner;
     if (root_context.gc != c.gc) return false;
     root_context.realmLock();
-    for (root_context.c_api_handles.items, 0..) |*h, i| {
-        if (h.ref != raw) continue;
+    if (root_context.c_api_handle_index.get(raw)) |idx| {
+        const h = &root_context.c_api_handles.items[idx];
         if (h.count > 1) {
             h.count -= 1;
             root_context.realmUnlock();
         } else {
-            _ = root_context.c_api_handles.swapRemove(i);
+            _ = root_context.c_api_handle_index.remove(raw);
+            const last_idx = root_context.c_api_handles.items.len - 1;
+            _ = root_context.c_api_handles.swapRemove(idx);
+            if (idx < last_idx) {
+                const moved_ref = root_context.c_api_handles.items[idx].ref;
+                root_context.c_api_handle_index.putAssumeCapacity(moved_ref, idx);
+            }
             const opaque_group = root_context.c_api_group;
             root_context.realmUnlock();
             if (opaque_group) |opaque_ref| {
@@ -22988,10 +23016,10 @@ export fn JSObjectCallAsFunction(ctx: JSContextRef, function: JSObjectRef, this_
         };
     const args = collectArgs(c, argc, argv, exception) orelse return null;
     if (!obj.isCallableObject()) return null;
-    const completion = boxedFrom(box(c, Value.undef()) orelse {
+    const completion = boxFresh(c, Value.undef()) orelse {
         setException(c, exception, "OutOfMemory");
         return null;
-    }).?;
+    };
     const parent = gc_mod.currentInterpreter();
     const nested = if (parent) |caller| caller.gc_realm_context == @as(*anyopaque, @ptrCast(c)) else false;
     const gc_saved = gc_mod.setActiveContext(c);

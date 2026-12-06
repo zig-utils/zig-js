@@ -686,24 +686,16 @@ static NSString *ZJSExportAlias(Protocol *protocol, SEL selector,
     return nil;
 }
 
-static objc_property_t ZJSExportedProperty(id target, NSString *name)
-{
-    if (object_isClass(target))
-        return NULL;
-    for (Protocol *protocol in ZJSExportProtocols(target)) {
-        unsigned count = 0;
-        objc_property_t *properties = protocol_copyPropertyList(protocol, &count);
-        for (unsigned index = 0; index < count; ++index) {
-            objc_property_t property = properties[index];
-            if ([name isEqualToString:@(property_getName(property))]) {
-                free(properties);
-                return property;
-            }
-        }
-        free(properties);
-    }
-    return NULL;
-}
+@interface ZJSExportClassInfo : NSObject
+@property (nonatomic, copy) NSDictionary<NSString *, NSValue *> *properties;
+@property (nonatomic, copy) NSDictionary<NSString *, NSValue *> *instanceMethods;
+@property (nonatomic, copy) NSDictionary<NSString *, NSValue *> *classMethods;
+@property (nonatomic, copy) NSArray<NSString *> *instancePropertyNames;
+@property (nonatomic, copy) NSArray<NSString *> *classPropertyNames;
+@end
+
+@implementation ZJSExportClassInfo
+@end
 
 static BOOL ZJSPropertyIsReadonly(objc_property_t property)
 {
@@ -752,54 +744,109 @@ static SEL ZJSPropertySetter(objc_property_t property)
     return NSSelectorFromString(setterName);
 }
 
-static BOOL ZJSSelectorIsPropertyAccessor(id target, SEL selector)
+static ZJSExportClassInfo *ZJSExportInfoForTarget(id target)
 {
-    if (object_isClass(target))
-        return NO;
-    for (Protocol *protocol in ZJSExportProtocols(target)) {
+    Class targetClass = object_isClass(target) ? target : [target class];
+    if (!targetClass)
+        return nil;
+
+    static NSMapTable<Class, ZJSExportClassInfo *> *infoCache = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        infoCache = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality
+                                          valueOptions:NSPointerFunctionsStrongMemory];
+    });
+    @synchronized(infoCache) {
+        ZJSExportClassInfo *cached = [infoCache objectForKey:targetClass];
+        if (cached)
+            return cached;
+    }
+
+    NSMutableDictionary<NSString *, NSValue *> *propMap = [NSMutableDictionary dictionary];
+    NSMutableSet<NSValue *> *accessorSels = [NSMutableSet set];
+    NSMutableDictionary<NSString *, NSValue *> *instMap = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSValue *> *clsMap = [NSMutableDictionary dictionary];
+    NSMutableOrderedSet<NSString *> *instNames = [NSMutableOrderedSet orderedSet];
+    NSMutableOrderedSet<NSString *> *clsNames = [NSMutableOrderedSet orderedSet];
+
+    NSArray<Protocol *> *protocols = ZJSExportProtocols(targetClass);
+    for (Protocol *protocol in protocols) {
         unsigned count = 0;
         objc_property_t *properties = protocol_copyPropertyList(protocol, &count);
         for (unsigned index = 0; index < count; ++index) {
-            BOOL matches = selector == ZJSPropertyGetter(properties[index]) ||
-                selector == ZJSPropertySetter(properties[index]);
-            if (matches) {
-                free(properties);
-                return YES;
-            }
+            objc_property_t property = properties[index];
+            NSString *propName = @(property_getName(property));
+            if (!propMap[propName])
+                propMap[propName] = [NSValue valueWithPointer:property];
+            [instNames addObject:propName];
+            SEL getter = ZJSPropertyGetter(property);
+            if (getter)
+                [accessorSels addObject:[NSValue valueWithPointer:getter]];
+            SEL setter = ZJSPropertySetter(property);
+            if (setter)
+                [accessorSels addObject:[NSValue valueWithPointer:setter]];
         }
         free(properties);
     }
-    return NO;
+
+    for (Protocol *protocol in protocols) {
+        for (NSUInteger isInstanceIndex = 0; isInstanceIndex < 2; ++isInstanceIndex) {
+            BOOL instanceMethod = isInstanceIndex == 0;
+            NSMutableDictionary<NSString *, NSValue *> *targetMap = instanceMethod ? instMap : clsMap;
+            NSMutableOrderedSet<NSString *> *targetNames = instanceMethod ? instNames : clsNames;
+            for (NSUInteger requiredIndex = 0; requiredIndex < 2; ++requiredIndex) {
+                BOOL required = requiredIndex == 0;
+                unsigned count = 0;
+                struct objc_method_description *methods =
+                    protocol_copyMethodDescriptionList(protocol, required, instanceMethod, &count);
+                for (unsigned index = 0; index < count; ++index) {
+                    SEL selector = methods[index].name;
+                    if (!selector || strstr(sel_getName(selector), "__JS_EXPORT_AS__"))
+                        continue;
+                    if (instanceMethod && [accessorSels containsObject:[NSValue valueWithPointer:selector]])
+                        continue;
+                    NSString *exportName = ZJSExportAlias(protocol, selector, instanceMethod) ?:
+                        ZJSJavaScriptNameForSelector(selector);
+                    if (!targetMap[exportName])
+                        targetMap[exportName] = [NSValue valueWithPointer:selector];
+                    [targetNames addObject:exportName];
+                }
+                free(methods);
+            }
+        }
+    }
+
+    ZJSExportClassInfo *info = [ZJSExportClassInfo new];
+    info.properties = propMap;
+    info.instanceMethods = instMap;
+    info.classMethods = clsMap;
+    info.instancePropertyNames = instNames.array;
+    info.classPropertyNames = clsNames.array;
+    @synchronized(infoCache) {
+        [infoCache setObject:info forKey:targetClass];
+    }
+    return info;
+}
+
+static objc_property_t ZJSExportedProperty(id target, NSString *name)
+{
+    if (object_isClass(target))
+        return NULL;
+    NSValue *boxed = ZJSExportInfoForTarget(target).properties[name];
+    return boxed ? (objc_property_t)boxed.pointerValue : NULL;
 }
 
 static SEL ZJSExportedSelector(id target, NSString *name)
 {
-    BOOL instanceMethod = !object_isClass(target);
-    for (Protocol *protocol in ZJSExportProtocols(target)) {
-        for (NSUInteger requiredIndex = 0; requiredIndex < 2; ++requiredIndex) {
-            BOOL required = requiredIndex == 0;
-            unsigned count = 0;
-            struct objc_method_description *methods =
-                protocol_copyMethodDescriptionList(protocol, required,
-                                                   instanceMethod, &count);
-            for (unsigned index = 0; index < count; ++index) {
-                SEL selector = methods[index].name;
-                if (!selector || strstr(sel_getName(selector), "__JS_EXPORT_AS__") ||
-                    ZJSSelectorIsPropertyAccessor(target, selector))
-                    continue;
-                NSString *exportName = ZJSExportAlias(protocol, selector,
-                                                       instanceMethod) ?:
-                    ZJSJavaScriptNameForSelector(selector);
-                if ([name isEqualToString:exportName] &&
-                    [target respondsToSelector:selector]) {
-                    free(methods);
-                    return selector;
-                }
-            }
-            free(methods);
-        }
-    }
-    return NULL;
+    ZJSExportClassInfo *info = ZJSExportInfoForTarget(target);
+    NSDictionary<NSString *, NSValue *> *map = object_isClass(target)
+        ? info.classMethods
+        : info.instanceMethods;
+    NSValue *boxed = map[name];
+    if (!boxed)
+        return NULL;
+    SEL selector = (SEL)boxed.pointerValue;
+    return [target respondsToSelector:selector] ? selector : NULL;
 }
 
 static JSValue *ZJSInvokeSelector(JSContext *context, id target, SEL selector,
@@ -1026,35 +1073,10 @@ static void ZJSExportGetPropertyNames(JSContextRef contextRef,
     JSContext *context = [JSContext contextWithJSGlobalContextRef:(JSGlobalContextRef)contextRef];
     JSValue *object = [JSValue valueWithJSValueRef:objectRef inContext:context];
     id target = ZJSHostRecord(object).object;
-    BOOL instanceMethod = !object_isClass(target);
-    NSMutableSet<NSString *> *published = [NSMutableSet set];
-    for (Protocol *protocol in ZJSExportProtocols(target)) {
-        if (instanceMethod) {
-            unsigned propertyCount = 0;
-            objc_property_t *properties = protocol_copyPropertyList(protocol,
-                                                                     &propertyCount);
-            for (unsigned index = 0; index < propertyCount; ++index)
-                [published addObject:@(property_getName(properties[index]))];
-            free(properties);
-        }
-        for (NSUInteger requiredIndex = 0; requiredIndex < 2; ++requiredIndex) {
-            unsigned methodCount = 0;
-            struct objc_method_description *methods =
-                protocol_copyMethodDescriptionList(protocol, requiredIndex == 0,
-                                                   instanceMethod, &methodCount);
-            for (unsigned index = 0; index < methodCount; ++index) {
-                SEL selector = methods[index].name;
-                if (selector && !strstr(sel_getName(selector), "__JS_EXPORT_AS__") &&
-                    !ZJSSelectorIsPropertyAccessor(target, selector)) {
-                    NSString *exportName = ZJSExportAlias(protocol, selector,
-                                                           instanceMethod) ?:
-                        ZJSJavaScriptNameForSelector(selector);
-                    [published addObject:exportName];
-                }
-            }
-            free(methods);
-        }
-    }
+    ZJSExportClassInfo *info = ZJSExportInfoForTarget(target);
+    NSArray<NSString *> *published = object_isClass(target)
+        ? info.classPropertyNames
+        : info.instancePropertyNames;
     for (NSString *name in published) {
         JSStringRef string = ZJSStringCreate(name);
         if (!string)

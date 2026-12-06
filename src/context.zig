@@ -4357,6 +4357,10 @@ pub const Context = struct {
     /// Immutable C-boundary OOM value handle, admitted before the Context is
     /// exposed to an embedder. Its static string needs no managed root.
     c_api_oom_handle: ?*anyopaque = null,
+    /// Per-context interned `Boxed` handles for `undefined`, `null`, `false`,
+    /// and `true` so `JSValueMakeUndefined`/`Null`/`Boolean` and primitive returns
+    /// stop leaking a fresh `Boxed` into the group arena on every call.
+    c_api_primitive_boxes: [4]?*anyopaque = .{ null, null, null, null },
     /// Public inspectability is opt-in. The opaque session list is owned by the
     /// C API; each live session retains this Context, so it is necessarily null
     /// before engine teardown.
@@ -4813,6 +4817,9 @@ pub const Context = struct {
     /// aliases `*Value`, its first field); `gc.zig`'s `traceRoots` marks them
     /// until matching `JSValueUnprotect` calls remove the entry.
     c_api_handles: std.ArrayListUnmanaged(CApiHandle) = .empty,
+    /// O(1) lookup from `*anyopaque` handle pointer to its current index in
+    /// `c_api_handles`, maintained under `realm_lock` on insert and `swapRemove`.
+    c_api_handle_index: std.AutoHashMapUnmanaged(*anyopaque, usize) = .empty,
     /// Address-stable roots for Zig embedders that need a managed Value to
     /// survive explicit movement. The handle stays fixed while gc.zig rewrites
     /// its contained Value at the relocation safepoint.
@@ -6795,6 +6802,7 @@ pub const Context = struct {
         self.cancelAllTimers();
         self.finalization_cleanup_jobs.deinit(self.gpa);
         self.c_api_handles.deinit(self.gpa);
+        self.c_api_handle_index.deinit(self.gpa);
         self.deinitProtectedValues();
         self.private_strong_roots.deinit(self.gpa);
         self.private_weak_roots.deinit(self.gpa);
@@ -6909,6 +6917,7 @@ pub const Context = struct {
         self.cancelAllTimers();
         self.finalization_cleanup_jobs.deinit(self.gpa);
         self.c_api_handles.deinit(self.gpa);
+        self.c_api_handle_index.deinit(self.gpa);
         self.deinitProtectedValues();
         self.private_strong_roots.deinit(self.gpa);
         self.private_weak_roots.deinit(self.gpa);
@@ -7016,6 +7025,7 @@ pub const Context = struct {
         self.protected_values.clearRetainingCapacity();
         self.private_strong_roots.clearRetainingCapacity();
         self.c_api_handles.clearRetainingCapacity();
+        self.c_api_handle_index.clearRetainingCapacity();
         state.realms.retireQuiescent(self) catch |err| switch (err) {
             error.RealmNotRegistered => {
                 if (state.realms.realmForId(self.gc_realm_id) != self) return err;
@@ -10128,9 +10138,11 @@ pub const Context = struct {
 
     pub fn reserveCApiHandlesLocked(self: *Context, additional: usize) error{OutOfMemory}!void {
         const spare = self.c_api_handles.capacity - self.c_api_handles.items.len;
-        if (spare >= additional) return;
-        const extra = @max(additional, c_api_handle_reserve_granularity);
-        try self.c_api_handles.ensureTotalCapacity(self.gpa, self.c_api_handles.items.len + extra);
+        if (spare < additional) {
+            const extra = @max(additional, c_api_handle_reserve_granularity);
+            try self.c_api_handles.ensureTotalCapacity(self.gpa, self.c_api_handles.items.len + extra);
+        }
+        try self.c_api_handle_index.ensureUnusedCapacity(self.gpa, @intCast(additional));
     }
 
     pub fn reserveJsThreadsLocked(self: *Context, additional: usize) error{OutOfMemory}!void {
