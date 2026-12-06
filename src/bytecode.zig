@@ -1177,13 +1177,26 @@ pub const Chunk = struct {
     }
 
     pub fn addConst(self: *Chunk, v: Value) std.mem.Allocator.Error!u32 {
-        const idx: u32 = @intCast(self.consts.items.len);
+        const items = self.consts.items;
+        const start = if (items.len > 64) items.len - 64 else 0;
+        if (!v.isObject() and !v.isString()) {
+            const bits = v.rawBits();
+            for (items[start..], start..) |existing, i| {
+                if (existing.rawBits() == bits) return @intCast(i);
+            }
+        }
+        const idx: u32 = @intCast(items.len);
         try self.consts.append(self.arena, v);
         return idx;
     }
 
     pub fn addName(self: *Chunk, name: []const u8) std.mem.Allocator.Error!u32 {
-        const idx: u32 = @intCast(self.names.items.len);
+        const items = self.names.items;
+        const start = if (items.len > 64) items.len - 64 else 0;
+        for (items[start..], start..) |existing, i| {
+            if (std.mem.eql(u8, existing, name)) return @intCast(i);
+        }
+        const idx: u32 = @intCast(items.len);
         try self.names.append(self.arena, name);
         return idx;
     }

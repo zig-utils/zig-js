@@ -9284,7 +9284,7 @@ fn runChunk(
                 chunk.observeOptimizerBinary(ip - 1, optimizerProfileKind(l), optimizerProfileKind(r));
                 try stack.append(stack_alloc, try vm.applyBinary(binOp(inst.op), l, r));
             },
-            .add, .sub, .mul, .div, .mod, .pow, .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict, .bit_and, .bit_or, .bit_xor, .shl, .shr, .ushr => {
+            inline .add, .sub, .mul, .div, .mod, .pow, .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict, .bit_and, .bit_or, .bit_xor, .shl, .shr, .ushr => |op| {
                 const r = stack.pop().?;
                 const l = stack.pop().?;
                 const instruction = ip - 1;
@@ -9296,7 +9296,7 @@ fn runChunk(
                     if (state) |quick| {
                         const mode = quick.mode();
                         if (mode == .number) {
-                            if (quickNumberBinary(inst.op, l, r)) |number| {
+                            if (quickNumberBinary(op, l, r)) |number| {
                                 if (execution_inventory != null) {
                                     vm_quick_kernel_hits += 1;
                                     quick_binary_number_hits += 1;
@@ -9311,16 +9311,24 @@ fn runChunk(
                             chunk.observeOptimizerBinary(instruction, optimizerProfileKind(l), optimizerProfileKind(r));
                             if (quick.dequicken() and execution_inventory != null)
                                 quick_binary_dequickenings += 1;
-                            break :binary try vm.applyBinary(binOp(inst.op), l, r);
+                            if (comptime (op == .eq_strict or op == .neq_strict)) {
+                                if (l.rawBits() == r.rawBits() and !l.isNumber())
+                                    break :binary Value.boolVal(op == .eq_strict);
+                            }
+                            break :binary try vm.applyBinary(binOp(op), l, r);
                         }
-                        break :binary try runUnquickenedBinary(vm, chunk, quick, mode, instruction, inst.op, l, r);
+                        break :binary try runUnquickenedBinary(vm, chunk, quick, mode, instruction, op, l, r);
                     }
 
                     chunk.observeOptimizerBinary(instruction, optimizerProfileKind(l), optimizerProfileKind(r));
-                    if (quickNumberBinary(inst.op, l, r)) |number| {
+                    if (quickNumberBinary(op, l, r)) |number| {
                         break :binary number;
                     }
-                    break :binary try vm.applyBinary(binOp(inst.op), l, r);
+                    if (comptime (op == .eq_strict or op == .neq_strict)) {
+                        if (l.rawBits() == r.rawBits() and !l.isNumber())
+                            break :binary Value.boolVal(op == .eq_strict);
+                    }
+                    break :binary try vm.applyBinary(binOp(op), l, r);
                 };
                 try stack.append(stack_alloc, result);
                 inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;

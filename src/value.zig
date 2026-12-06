@@ -6913,52 +6913,7 @@ pub const Object = struct {
     }
 
     fn setOwnUnpublishedUnlocked(self: *Object, arena: std.mem.Allocator, root: *Shape, name: []const u8, v: Value) std.mem.Allocator.Error!void {
-        gcBarrier(self, v); // stored into this cell's slots on either path below
-        const base = self.shape orelse root;
-        const transition = switch (try base.planDataWrite(name)) {
-            .present => |slot| {
-                self.slotsItems()[slot] = v;
-                return;
-            },
-            .transition => |planned| planned,
-        };
-        const child = transition.shape;
-        var pending_order_key: ?[]const u8 = null;
-        if (self.keyOrder()) |order| {
-            const should_append = keyOrderNeedsAdd(order, name);
-            if (should_append) {
-                const alloc = try self.keyOrderAllocator(arena);
-                try order.ensureUnusedCapacity(alloc, 1);
-                // `planDataWrite` either returns a child whose immutable
-                // arena-owned operation name is `name`, or undoes an immediate
-                // delete and returns its parent. In that undo case `base` is
-                // the matching delete operation. Either slice outlives Object.
-                pending_order_key = if (child.name) |stable|
-                    if (std.mem.eql(u8, stable, name)) stable else base.name.?
-                else
-                    base.name.?;
-                std.debug.assert(std.mem.eql(u8, pending_order_key.?, name));
-            }
-        }
-        const target_slot = transition.slot;
-        if (target_slot < self.slotsItems().len) {
-            self.slotsItems()[target_slot] = v;
-        } else {
-            try self.appendSlot(arena, v);
-        }
-        self.publishShapeUnlocked(child);
-        if (canonicalIndex(name) != null) {
-            self.has_indexed_property.store(true, .monotonic);
-            self.indexed_own_seen.store(true, .release);
-        }
-        // A new data key on an accessor-bearing object records its creation order
-        // (a data↔accessor conversion keeps its position; an explicit delete
-        // operation makes a genuinely re-added key land at the end).
-        if (pending_order_key) |stable| {
-            self.keyOrder().?.appendAssumeCapacity(.{ .key = stable, .owned = false });
-            pending_order_key = null;
-        }
-        self.maybeCompactKeyOrderUnlocked(arena);
+        return self.setOwnUnlocked(arena, root, name, v);
     }
 
     pub const OrdinaryOwnDataSetResult = enum {
