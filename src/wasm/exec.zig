@@ -538,7 +538,21 @@ pub const Instance = struct {
     gc_mark_epoch: u32 = 0,
     gc_active_roots: ?*GcRootRegistration = null,
     gc_external_roots: ?*GcRootHandle = null,
+    /// Precomputed at instantiation: true iff `module.types` declares any Wasm
+    /// GC struct/array type. Non-GC modules skip `gc_object_lock` root
+    /// registration/unregistration on every invocation.
+    has_gc_types: bool = false,
 };
+
+fn moduleHasGcTypes(mod: *const types.Module) bool {
+    for (mod.types) |defined| {
+        switch (defined.subtype.composite) {
+            .func => {},
+            else => return true,
+        }
+    }
+    return false;
+}
 
 /// Stable external root indirection. A moving collector rewrites `object`
 /// without changing the handle held by a JavaScript/embedding wrapper.
@@ -1428,6 +1442,7 @@ pub fn instantiateStore(gpa: Allocator, mod: *const types.Module, imports: Impor
         .data_segments = &.{},
         .gpa = gpa,
         .arena = std.heap.ArenaAllocator.init(gpa),
+        .has_gc_types = moduleHasGcTypes(mod),
     };
     var created_tables: usize = 0;
     var created_mems: usize = 0;
@@ -1704,6 +1719,58 @@ pub fn callFuncInstSlots(f: *const FuncInst, args: []const ValueSlot, results: [
     }
 }
 
+const WasmCallStackFallback = struct {
+    buffer: [8192]u8 align(16) = undefined,
+    fba: std.heap.FixedBufferAllocator = undefined,
+    fallback: Allocator,
+
+    fn init(fallback: Allocator) WasmCallStackFallback {
+        return .{ .fallback = fallback };
+    }
+
+    fn allocator(self: *WasmCallStackFallback) Allocator {
+        self.fba = std.heap.FixedBufferAllocator.init(&self.buffer);
+        return .{
+            .ptr = self,
+            .vtable = &vtable,
+        };
+    }
+
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *WasmCallStackFallback = @ptrCast(@alignCast(ctx));
+        return self.fba.allocator().rawAlloc(len, alignment, ret_addr) orelse
+            self.fallback.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resizeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *WasmCallStackFallback = @ptrCast(@alignCast(ctx));
+        if (self.fba.ownsSlice(buf)) return self.fba.allocator().rawResize(buf, alignment, new_len, ret_addr);
+        return self.fallback.rawResize(buf, alignment, new_len, ret_addr);
+    }
+
+    fn remapFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *WasmCallStackFallback = @ptrCast(@alignCast(ctx));
+        if (self.fba.ownsSlice(buf)) return self.fba.allocator().rawRemap(buf, alignment, new_len, ret_addr);
+        return self.fallback.rawRemap(buf, alignment, new_len, ret_addr);
+    }
+
+    fn freeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *WasmCallStackFallback = @ptrCast(@alignCast(ctx));
+        if (self.fba.ownsSlice(buf)) {
+            self.fba.allocator().rawFree(buf, alignment, ret_addr);
+            return;
+        }
+        self.fallback.rawFree(buf, alignment, ret_addr);
+    }
+
+    const vtable: Allocator.VTable = .{
+        .alloc = allocFn,
+        .resize = resizeFn,
+        .remap = remapFn,
+        .free = freeFn,
+    };
+};
+
 fn runDefinedSlots(f: *const FuncInst, args: []const ValueSlot, results: []ValueSlot, diag: *types.Diagnostic) ExecError!void {
     const def = f.defined;
     const fty = def.inst.module.funcTypeAt(def.inst.module.funcs[def.idx]).?;
@@ -1712,8 +1779,11 @@ fn runDefinedSlots(f: *const FuncInst, args: []const ValueSlot, results: []Value
         return error.Trap;
     }
     // Per-invocation state: reentrant by construction (a host import calling
-    // back into wasm gets a fresh arena, stack, and frame set).
-    var arena = std.heap.ArenaAllocator.init(def.inst.gpa);
+    // back into wasm gets a fresh arena, stack, and frame set). Ordinary calls
+    // fit in the 8 KiB host-stack buffer without hitting the heap allocator;
+    // deep recursion or large frames spill transparently to `def.inst.gpa`.
+    var stack_fallback = WasmCallStackFallback.init(def.inst.gpa);
+    var arena = std.heap.ArenaAllocator.init(stack_fallback.allocator());
     defer arena.deinit();
     var s: State = .{ .alloc = arena.allocator(), .diag = diag, .root_hooks = def.inst.root_hooks };
     defer unregisterGcRoots(&s);
@@ -1771,6 +1841,11 @@ const ActiveException = struct {
 };
 
 const State = struct {
+    const RegisteredGcRoot = struct {
+        inst: *Instance,
+        registration: *GcRootRegistration,
+    };
+
     alloc: Allocator, // per-invocation arena
     diag: *types.Diagnostic,
     stack: std.ArrayListUnmanaged(WasmSlot) = .empty,
@@ -1780,7 +1855,7 @@ const State = struct {
     handlers: std.ArrayListUnmanaged(ExceptionHandler) = .empty,
     created_exceptions: std.ArrayListUnmanaged(*js_value.WasmException) = .empty,
     touched_instances: std.ArrayListUnmanaged(*Instance) = .empty,
-    gc_registrations: std.ArrayListUnmanaged(*GcRootRegistration) = .empty,
+    gc_registrations: std.ArrayListUnmanaged(RegisteredGcRoot) = .empty,
     roots: js_value.WasmExecutionRoots = .{},
     root_hooks: ?RootHooks = null,
 
@@ -1793,7 +1868,7 @@ const State = struct {
 fn registerGcRoots(s: *State, inst: *Instance) error{OutOfMemory}!void {
     const registration = try s.alloc.create(GcRootRegistration);
     registration.* = .{ .roots = &s.roots };
-    try s.gc_registrations.append(s.alloc, registration);
+    try s.gc_registrations.append(s.alloc, .{ .inst = inst, .registration = registration });
     while (!inst.gc_object_lock.tryLock()) std.atomic.spinLoopHint();
     registration.next = inst.gc_active_roots;
     inst.gc_active_roots = registration;
@@ -1801,7 +1876,9 @@ fn registerGcRoots(s: *State, inst: *Instance) error{OutOfMemory}!void {
 }
 
 fn unregisterGcRoots(s: *State) void {
-    for (s.touched_instances.items, s.gc_registrations.items) |inst, registration| {
+    for (s.gc_registrations.items) |entry| {
+        const inst = entry.inst;
+        const registration = entry.registration;
         while (!inst.gc_object_lock.tryLock()) std.atomic.spinLoopHint();
         var link = &inst.gc_active_roots;
         while (link.*) |candidate| {
@@ -3435,10 +3512,12 @@ fn pushFrame(s: *State, f: *const FuncInst) ExecError!void {
     }
     if (!seen_instance) {
         try s.touched_instances.append(s.alloc, def.inst);
-        registerGcRoots(s, def.inst) catch |err| {
-            s.touched_instances.items.len -= 1;
-            return err;
-        };
+        if (def.inst.has_gc_types) {
+            registerGcRoots(s, def.inst) catch |err| {
+                s.touched_instances.items.len -= 1;
+                return err;
+            };
+        }
     }
     const mod = def.inst.module;
     const body = &mod.code[def.idx];

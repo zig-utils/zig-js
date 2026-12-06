@@ -355,14 +355,29 @@ pub const Lexer = struct {
     }
 
     fn skipTrivia(self: *Lexer) LexError!void {
+        const Vec = @Vector(16, u8);
+        const spaces: Vec = @splat(' ');
+        const tabs: Vec = @splat('\t');
         while (self.i < self.src.len) {
             const c = self.src[self.i];
             // ASCII whitespace incl. vertical tab (0x0B) and form feed (0x0C).
-            if (c == '\r' or c == '\n') {
+            if (c == ' ' or c == '\t') {
+                self.i += 1;
+                while (self.i + 16 <= self.src.len) {
+                    const chunk: Vec = self.src[self.i..][0..16].*;
+                    const ws = (chunk == spaces) | (chunk == tabs);
+                    const non_ws: u16 = @bitCast(~ws);
+                    if (non_ws != 0) {
+                        self.i += @ctz(non_ws);
+                        break;
+                    }
+                    self.i += 16;
+                }
+            } else if (c == '\r' or c == '\n') {
                 self.i += 1;
                 self.at_line_start = true; // a `-->` after this is an HTML close comment
                 self.line_terminator_before_token = true;
-            } else if (c == ' ' or c == '\t' or c == 0x0B or c == 0x0C) {
+            } else if (c == 0x0B or c == 0x0C) {
                 self.i += 1;
             } else if (c == '/' and self.peek2() == '/') {
                 self.i += 2;
@@ -413,7 +428,28 @@ pub const Lexer = struct {
     fn skipBlockComment(self: *Lexer) error{Unterminated}!bool {
         self.i += 2; // `/*`
         var had_nl = false;
-        while (self.i + 1 < self.src.len and !(self.src[self.i] == '*' and self.src[self.i + 1] == '/')) {
+        const Vec = @Vector(16, u8);
+        const stars: Vec = @splat('*');
+        const lfs: Vec = @splat('\n');
+        const crs: Vec = @splat('\r');
+        const high_bit: Vec = @splat(0x80);
+        const zero: Vec = @splat(0);
+        while (self.i + 1 < self.src.len) {
+            while (self.i + 16 <= self.src.len) {
+                const chunk: Vec = self.src[self.i..][0..16].*;
+                const stop = (chunk == stars) | (chunk == lfs) | (chunk == crs) | ((chunk & high_bit) != zero);
+                const mask: u16 = @bitCast(stop);
+                if (mask != 0) {
+                    self.i += @ctz(mask);
+                    break;
+                }
+                self.i += 16;
+            }
+            if (self.i + 1 >= self.src.len) break;
+            if (self.src[self.i] == '*' and self.src[self.i + 1] == '/') {
+                self.i += 2; // `*/`
+                return had_nl;
+            }
             const ch = self.src[self.i];
             if (ch == '\n' or ch == '\r') {
                 had_nl = true;
@@ -426,13 +462,27 @@ pub const Lexer = struct {
             }
             self.i += 1;
         }
-        if (self.i + 1 >= self.src.len) return error.Unterminated;
-        self.i += 2; // `*/`
-        return had_nl;
+        return error.Unterminated;
     }
 
     fn skipSingleLineCommentBody(self: *Lexer) void {
+        const Vec = @Vector(16, u8);
+        const lfs: Vec = @splat('\n');
+        const crs: Vec = @splat('\r');
+        const high_bit: Vec = @splat(0x80);
+        const zero: Vec = @splat(0);
         while (self.i < self.src.len) {
+            while (self.i + 16 <= self.src.len) {
+                const chunk: Vec = self.src[self.i..][0..16].*;
+                const stop = (chunk == lfs) | (chunk == crs) | ((chunk & high_bit) != zero);
+                const mask: u16 = @bitCast(stop);
+                if (mask != 0) {
+                    self.i += @ctz(mask);
+                    break;
+                }
+                self.i += 16;
+            }
+            if (self.i >= self.src.len) break;
             const ch = self.src[self.i];
             if (ch == '\n' or ch == '\r') break;
             if (ch >= 0x80) {
@@ -456,12 +506,27 @@ pub const Lexer = struct {
         }
     }
 
-    fn isIdentStart(c: u8) bool {
-        return std.ascii.isAlphabetic(c) or c == '_' or c == '$';
+    const ascii_ident_start: [256]bool = blk: {
+        var t: [256]bool = @splat(false);
+        for ('a'..'z' + 1) |ch| t[ch] = true;
+        for ('A'..'Z' + 1) |ch| t[ch] = true;
+        t['_'] = true;
+        t['$'] = true;
+        break :blk t;
+    };
+
+    const ascii_ident_part: [256]bool = blk: {
+        var t = ascii_ident_start;
+        for ('0'..'9' + 1) |ch| t[ch] = true;
+        break :blk t;
+    };
+
+    inline fn isIdentStart(c: u8) bool {
+        return ascii_ident_start[c];
     }
 
-    fn isIdentPart(c: u8) bool {
-        return std.ascii.isAlphanumeric(c) or c == '_' or c == '$';
+    inline fn isIdentPart(c: u8) bool {
+        return ascii_ident_part[c];
     }
 
     /// ECMAScript WhiteSpace code points (TAB/VT/FF/SP handled as ASCII above)
@@ -1206,7 +1271,23 @@ pub const Lexer = struct {
         var decoded_len: usize = 0;
         var cursor = content_start;
         var raw_start = content_start;
+        const Vec = @Vector(16, u8);
+        const quotes: Vec = @splat(quote);
+        const slashes: Vec = @splat('\\');
+        const lfs: Vec = @splat('\n');
+        const crs: Vec = @splat('\r');
         while (cursor < self.src.len) {
+            while (cursor + 16 <= self.src.len) {
+                const chunk: Vec = self.src[cursor..][0..16].*;
+                const stop = (chunk == quotes) | (chunk == slashes) | (chunk == lfs) | (chunk == crs);
+                const mask: u16 = @bitCast(stop);
+                if (mask != 0) {
+                    cursor += @ctz(mask);
+                    break;
+                }
+                cursor += 16;
+            }
+            if (cursor >= self.src.len) break;
             const ch = self.src[cursor];
             if (ch == quote) {
                 const content_end = cursor;
@@ -1313,7 +1394,22 @@ pub const Lexer = struct {
     /// no-substitution/head chunk it is just after the opening backtick.
     fn lexTemplateChunk(self: *Lexer, start: usize, continuation: bool) LexError!Token {
         const text_start = self.i;
+        const Vec = @Vector(16, u8);
+        const ticks: Vec = @splat('`');
+        const slashes: Vec = @splat('\\');
+        const dollars: Vec = @splat('$');
         while (self.i < self.src.len) {
+            while (self.i + 16 <= self.src.len) {
+                const chunk: Vec = self.src[self.i..][0..16].*;
+                const stop = (chunk == ticks) | (chunk == slashes) | (chunk == dollars);
+                const mask: u16 = @bitCast(stop);
+                if (mask != 0) {
+                    self.i += @ctz(mask);
+                    break;
+                }
+                self.i += 16;
+            }
+            if (self.i >= self.src.len) break;
             const c = self.src[self.i];
             if (c == '`') {
                 const text = self.src[text_start..self.i];
