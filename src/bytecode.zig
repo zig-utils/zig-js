@@ -1057,7 +1057,18 @@ pub const Chunk = struct {
 
     pub fn isTailCall(op: Op) bool {
         return switch (op) {
-            .tail_call, .tail_call_eval, .tail_call_eval_with_this, .tail_call_method, .tail_call_with_this, .tail_call_spread, .tail_call_with_this_spread => true,
+            .tail_call,
+            .tail_call_eval,
+            .tail_call_eval_with_this,
+            .tail_call_eval_activation,
+            .tail_call_eval_activation_with_this,
+            .tail_call_method,
+            .tail_call_with_this,
+            .tail_call_eval_activation_spread,
+            .tail_call_eval_activation_with_this_spread,
+            .tail_call_spread,
+            .tail_call_with_this_spread,
+            => true,
             else => false,
         };
     }

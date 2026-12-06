@@ -4972,25 +4972,6 @@ fn nativeOperationCanElideLegacyFrame(
     }
 }
 
-fn chunkHasTailCall(chunk: *const Chunk) bool {
-    for (chunk.code.items) |instruction| switch (instruction.op) {
-        .tail_call,
-        .tail_call_eval,
-        .tail_call_eval_with_this,
-        .tail_call_eval_activation,
-        .tail_call_eval_activation_with_this,
-        .tail_call_method,
-        .tail_call_with_this,
-        .tail_call_eval_activation_spread,
-        .tail_call_eval_activation_with_this_spread,
-        .tail_call_spread,
-        .tail_call_with_this_spread,
-        => return true,
-        else => {},
-    };
-    return false;
-}
-
 fn nativeOwnDataNumber(object: *value.Object, name: []const u8) ?Value {
     if (object.private_data_tag != .none or object.is_array or object.is_arguments or
         object.is_symbol or object.is_bigint or object.native != null) return null;
@@ -8021,8 +8002,14 @@ fn tryRunLoopOsr(vm: *Interpreter, exec: *Exec, chunk: *Chunk, frame: ?*Frame, g
     var empty_slots: [0]Value = .{};
     const slots: []Value = if (frame) |live_frame| live_frame.slots else empty_slots[0..];
     if (builtin.is_test) _ = optimizer_native_attempts.fetchAdd(1, .monotonic);
+    const start_steps = vm.steps;
     const outcome = try tryRunOsrNative(vm, native, chunk, slots, exec);
-    noteOptimizerOutcome(vm, native, outcome);
+    // OSR loops always resume in bytecode via `side_exit` (both on normal
+    // loop exit and at 1024-step checkpoints). Only count a side exit as an
+    // unprofitable deoptimization when the loop exited without advancing past
+    // entry (`vm.steps == start_steps`).
+    const profitable_osr_exit = outcome == .deoptimized and vm.steps > start_steps;
+    noteOptimizerOutcome(vm, native, if (profitable_osr_exit) .{ .complete = Value.undef() } else outcome);
     if (builtin.is_test and outcome == .complete) _ = optimizer_native_hits.fetchAdd(1, .monotonic);
     if (builtin.is_test and outcome == .deoptimized) _ = optimizer_osr_entries.fetchAdd(1, .monotonic);
     return outcome;
@@ -8371,7 +8358,7 @@ fn tryRunNativeDirectCallMode(vm: *Interpreter, func: *Function, args: []const V
     if (optimizer_artifact) |artifact| if ((artifact.has_side_exits and !continuation_direct) or artifact.requires_activation_context) return null;
 
     const legacy_allowed = interp.Interpreter.legacyCallerArgumentsAllowed(func);
-    const restricted_tail = !func.is_arrow and !legacy_allowed and chunkHasTailCall(chunk);
+    const restricted_tail = !func.is_arrow and !legacy_allowed and !chunk.allowsInlineCalls();
     const guard_reentry = legacy_allowed or restricted_tail or continuation_direct;
     if (guard_reentry) vm.native_legacy_direct_depth += 1;
     defer {
