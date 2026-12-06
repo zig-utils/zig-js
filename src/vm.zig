@@ -42,6 +42,7 @@ const async_gen_request_reserve_granularity: usize = 16;
 const native_tier_entry_threshold: u32 = 3;
 const eager_native_tier_entry_threshold: u32 = 1;
 const optimizer_tier_entry_threshold: u64 = 8;
+const optimizer_osr_backedge_threshold: u64 = 64;
 const inline_call_depth_limit: u8 = 32;
 
 fn tierTimingStarted(vm: *const Interpreter) i96 {
@@ -7797,8 +7798,8 @@ const optimizer_max_runtime_operation_percent: usize = 10;
 /// allocation, upvalues, environments) becomes a runtime operation. Counting
 /// the complement bounds the artifact's runtime-operation share from above,
 /// cheaply enough to run before compiling.
-fn optimizerLowersNatively(op: bc.Op) bool {
-    return switch (op) {
+fn optimizerLowersNatively(chunk: *const Chunk, pc: usize, inst: bc.Inst, parallel_ic: bool) bool {
+    return switch (inst.op) {
         .nop,
         .load_const,
         .load_undefined,
@@ -7816,6 +7817,10 @@ fn optimizerLowersNatively(op: bc.Op) bool {
         .mul,
         .div,
         .mod,
+        .bit_and,
+        .get_index,
+        .set_index,
+        .array_append,
         .lt,
         .le,
         .gt,
@@ -7838,6 +7843,24 @@ fn optimizerLowersNatively(op: bc.Op) bool {
         .ret_undef,
         .halt,
         => true,
+        .get_prop => {
+            if (inst.a < chunk.names.items.len and std.mem.eql(u8, chunk.names.items[inst.a], "length"))
+                return true;
+            if (pc < chunk.ics.len) {
+                if (chunk.ics[pc].snapshotMode(parallel_ic)) |snap| {
+                    if (snap.shapes[0] != null or snap.inherited_holder_shape != null) return true;
+                }
+            }
+            return false;
+        },
+        .set_prop => {
+            if (pc < chunk.ics.len) {
+                if (chunk.ics[pc].snapshotMode(parallel_ic)) |snap| {
+                    if (snap.shapes[0] != null) return true;
+                }
+            }
+            return false;
+        },
         else => false,
     };
 }
@@ -7845,16 +7868,17 @@ fn optimizerLowersNatively(op: bc.Op) bool {
 fn optimizerChunkWorthCompiling(chunk: *const Chunk) bool {
     const code = chunk.code.items;
     if (code.len == 0) return false;
+    const parallel_ic = bc.ic_seqlock_enabled.load(.monotonic);
     var runtime_ops: usize = 0;
-    for (code) |inst| {
-        if (!optimizerLowersNatively(inst.op)) runtime_ops += 1;
+    for (code, 0..) |inst, pc| {
+        if (!optimizerLowersNatively(chunk, pc, inst, parallel_ic)) runtime_ops += 1;
     }
     return runtime_ops * 100 <= code.len * optimizer_max_runtime_operation_percent;
 }
 
 fn optimizerArtifactProfitable(chunk: *const Chunk, compiled: *const jit.CompiledCode) bool {
-    const operations = compiled.native_operations orelse return true;
-    return operations.descriptors.len * 100 <= chunk.code.items.len * optimizer_max_runtime_operation_percent;
+    if (compiled.native_operations == null) return true;
+    return @as(usize, compiled.unlowered_runtime_operations) * 100 <= chunk.code.items.len * optimizer_max_runtime_operation_percent;
 }
 
 fn loadOrCompileOptimizer(
@@ -7887,58 +7911,90 @@ fn loadOrCompileOptimizer(
         &chunk.optimizer_profile,
         optimizer_tier_entry_threshold,
     )) |claim_value| {
-        var claim = claim_value;
-        // Most of a reject's cost is the compile itself (a plan, then up to
-        // six lowering strategies). Refuse chunks that cannot pass the
-        // runtime-operation bound before paying it.
-        if (vm.optimizer_profitability_gate and !optimizerChunkWorthCompiling(chunk)) {
-            _ = chunk.optimizer_tier.publishRejected(claim.claim);
-            claim.release();
-            return null;
-        }
-        var work = runtime_threads.beginInternalWork(.native_compilation);
-        defer work.end();
-        var scratch = runtime_threads.ScratchAllocator.init(.native_compilation, native_compilation_backing);
-        defer scratch.deinit();
-        const scratch_allocator = scratch.allocator();
-        const tier_up_started_ns = tierTimingStarted(vm);
-        var compiled = (if (owner.nativeObservabilityEnabled())
-            optimizer_compiler.compileObservedWithAllocator(chunk, scratch_allocator)
-        else
-            optimizer_compiler.compileWithAllocator(chunk, scratch_allocator)) catch |err| {
-            recordOptimizerTierUp(vm, tier_up_started_ns, false);
-            if (err == error.OutOfMemory) {
-                chunk.optimizer_tier.invalidate();
-            } else {
-                _ = chunk.optimizer_tier.publishRejected(claim.claim);
-            }
-            claim.release();
-            return null;
-        };
-        if (vm.optimizer_profitability_gate and !optimizerArtifactProfitable(chunk, &compiled)) {
-            recordOptimizerTierUp(vm, tier_up_started_ns, false);
-            compiled.deinit();
-            _ = chunk.optimizer_tier.publishRejected(claim.claim);
-            claim.release();
-            return null;
-        }
-        _ = owner.adoptOptimizerAndPublishObserved(
-            &chunk.optimizer_tier,
-            claim.claim,
-            compiled,
-            origin,
-        ) catch {
-            recordOptimizerTierUp(vm, tier_up_started_ns, false);
-            compiled.deinit();
-            chunk.optimizer_tier.invalidate();
-            claim.release();
-            return null;
-        };
-        recordOptimizerTierUp(vm, tier_up_started_ns, true);
-        claim.release();
+        compileAndPublishOptimizerClaim(vm, owner, chunk, claim_value, origin);
         artifact = chunk.optimizer_tier.loadArtifact(jit.CompiledCode);
     };
     return artifact;
+}
+
+fn loadOrCompileOptimizerForOsr(
+    vm: *Interpreter,
+    owner: *jit.Owner,
+    chunk: *Chunk,
+    prefer_managed_baseline: bool,
+    origin: jit.NativeCodeOrigin,
+) ?*const jit.CompiledCode {
+    if (prefer_managed_baseline)
+        if (chunk.tier.loadCode()) |baseline| if (baseline.manages_steps) return null;
+    if (chunk.destructuring_parameter_indices.len != 0) return null;
+    var artifact = chunk.optimizer_tier.loadArtifact(jit.CompiledCode);
+    if (artifact == null) if (owner.claimOptimizerOsrCompilation(
+        &chunk.optimizer_tier,
+        &chunk.optimizer_profile,
+        optimizer_osr_backedge_threshold,
+    )) |claim_value| {
+        compileAndPublishOptimizerClaim(vm, owner, chunk, claim_value, origin);
+        artifact = chunk.optimizer_tier.loadArtifact(jit.CompiledCode);
+    };
+    return artifact;
+}
+
+fn compileAndPublishOptimizerClaim(
+    vm: *Interpreter,
+    owner: *jit.Owner,
+    chunk: *Chunk,
+    claim_value: jit.Owner.OptimizerCompilation,
+    origin: jit.NativeCodeOrigin,
+) void {
+    var claim = claim_value;
+    // Most of a reject's cost is the compile itself (a plan, then up to
+    // six lowering strategies). Refuse chunks that cannot pass the
+    // runtime-operation bound before paying it.
+    if (vm.optimizer_profitability_gate and !optimizerChunkWorthCompiling(chunk)) {
+        _ = chunk.optimizer_tier.publishRejected(claim.claim);
+        claim.release();
+        return;
+    }
+    var work = runtime_threads.beginInternalWork(.native_compilation);
+    defer work.end();
+    var scratch = runtime_threads.ScratchAllocator.init(.native_compilation, native_compilation_backing);
+    defer scratch.deinit();
+    const scratch_allocator = scratch.allocator();
+    const tier_up_started_ns = tierTimingStarted(vm);
+    var compiled = (if (owner.nativeObservabilityEnabled())
+        optimizer_compiler.compileObservedWithAllocator(chunk, scratch_allocator)
+    else
+        optimizer_compiler.compileWithAllocator(chunk, scratch_allocator)) catch |err| {
+        recordOptimizerTierUp(vm, tier_up_started_ns, false);
+        if (err == error.OutOfMemory) {
+            chunk.optimizer_tier.invalidate();
+        } else {
+            _ = chunk.optimizer_tier.publishRejected(claim.claim);
+        }
+        claim.release();
+        return;
+    };
+    if (vm.optimizer_profitability_gate and !optimizerArtifactProfitable(chunk, &compiled)) {
+        recordOptimizerTierUp(vm, tier_up_started_ns, false);
+        compiled.deinit();
+        _ = chunk.optimizer_tier.publishRejected(claim.claim);
+        claim.release();
+        return;
+    }
+    _ = owner.adoptOptimizerAndPublishObserved(
+        &chunk.optimizer_tier,
+        claim.claim,
+        compiled,
+        origin,
+    ) catch {
+        recordOptimizerTierUp(vm, tier_up_started_ns, false);
+        compiled.deinit();
+        chunk.optimizer_tier.invalidate();
+        claim.release();
+        return;
+    };
+    recordOptimizerTierUp(vm, tier_up_started_ns, true);
+    claim.release();
 }
 
 fn tryExecuteNative(vm: *Interpreter, native: *const jit.CompiledCode, chunk: *const Chunk, frame: ?*Frame, exec: *Exec) EvalError!NativeRunOutcome {
@@ -8024,13 +8080,36 @@ fn tryRunLoopOsrAtBackedge(
     target: u32,
     instruction: usize,
     acc: Value,
+    optimizer_delta: *jit.OptimizerProfile.Delta,
 ) EvalError!?Value {
     if (@as(usize, target) > instruction) return null;
     exec.acc = acc;
     exec.ip = target;
-    // Every backedge reaches here; only a published optimizer artifact can
-    // take the loop over.
-    if (chunk.optimizer_tier.state.load(.monotonic) != .ready) return null;
+    // Every backedge reaches here; trigger OSR compilation once a hot loop
+    // crosses `optimizer_osr_backedge_threshold` even in single-call functions
+    // or top-level scripts that never hit the entry threshold.
+    const state = chunk.optimizer_tier.state.load(.monotonic);
+    if (state != .ready) {
+        if ((state == .cold or state == .profiling) and
+            optimizer_delta.backedges >= optimizer_osr_backedge_threshold and
+            gen == null and !statementHooksRequireBytecode(vm))
+        {
+            chunk.optimizer_profile.merge(optimizer_delta.*);
+            optimizer_delta.* = .{};
+            if (vm.jit_owner) |owner| {
+                if (nativeExecutionPermitted(vm, owner)) {
+                    _ = loadOrCompileOptimizerForOsr(
+                        vm,
+                        owner,
+                        chunk,
+                        vm.prefer_managed_baseline,
+                        nativeCodeOrigin(vm, owner, chunk),
+                    );
+                }
+            }
+        }
+        if (chunk.optimizer_tier.state.load(.monotonic) != .ready) return null;
+    }
     const outcome = try tryRunLoopOsr(vm, exec, chunk, frame, gen);
     // Native code counts (and on deoptimization restores) steps itself.
     if (outcome != .miss) vm.step_limit = 0;
@@ -9350,6 +9429,7 @@ fn runChunk(
                         inst.a,
                         instruction,
                         acc,
+                        optimizer_delta,
                     );
                     acc = exec.acc;
                     ip = exec.ip;
@@ -9381,6 +9461,7 @@ fn runChunk(
                             inst.a,
                             instruction,
                             acc,
+                            optimizer_delta,
                         );
                         acc = exec.acc;
                         ip = exec.ip;
@@ -9411,6 +9492,7 @@ fn runChunk(
                             inst.a,
                             instruction,
                             acc,
+                            optimizer_delta,
                         );
                         acc = exec.acc;
                         ip = exec.ip;
@@ -9439,6 +9521,7 @@ fn runChunk(
                             inst.a,
                             instruction,
                             acc,
+                            optimizer_delta,
                         );
                         acc = exec.acc;
                         ip = exec.ip;
@@ -9468,6 +9551,7 @@ fn runChunk(
                             inst.a,
                             instruction,
                             acc,
+                            optimizer_delta,
                         );
                         acc = exec.acc;
                         ip = exec.ip;
@@ -9497,6 +9581,7 @@ fn runChunk(
                             inst.a,
                             instruction,
                             acc,
+                            optimizer_delta,
                         );
                         acc = exec.acc;
                         ip = exec.ip;

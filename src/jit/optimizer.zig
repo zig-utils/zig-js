@@ -805,6 +805,17 @@ fn hasNativeContinuation(inst: bc.Inst) bool {
 }
 
 const GraphBuilder = struct {
+    const LeafKey = struct {
+        kind: ValueKind,
+        immediate: u64,
+    };
+    const BinaryCseKey = struct {
+        block: u32,
+        kind: ValueKind,
+        lhs: ValueId,
+        rhs: ValueId,
+    };
+
     allocator: std.mem.Allocator,
     nodes: std.ArrayListUnmanaged(ValueNode) = .empty,
     edges: std.ArrayListUnmanaged(Edge) = .empty,
@@ -816,6 +827,8 @@ const GraphBuilder = struct {
     frame_state_values: std.ArrayListUnmanaged(ValueId) = .empty,
     handler_states: std.ArrayListUnmanaged(HandlerState) = .empty,
     exceptional_targets: std.ArrayListUnmanaged(ExceptionalTarget) = .empty,
+    leaf_map: std.AutoHashMapUnmanaged(LeafKey, ValueId) = .empty,
+    binary_cse: std.AutoHashMapUnmanaged(BinaryCseKey, ValueId) = .empty,
 
     fn deinit(self: *GraphBuilder) void {
         self.nodes.deinit(self.allocator);
@@ -828,6 +841,8 @@ const GraphBuilder = struct {
         self.frame_state_values.deinit(self.allocator);
         self.handler_states.deinit(self.allocator);
         self.exceptional_targets.deinit(self.allocator);
+        self.leaf_map.deinit(self.allocator);
+        self.binary_cse.deinit(self.allocator);
     }
 
     fn appendNode(self: *GraphBuilder, node: ValueNode) std.mem.Allocator.Error!ValueId {
@@ -838,17 +853,18 @@ const GraphBuilder = struct {
     }
 
     fn internLeaf(self: *GraphBuilder, block: u32, origin: u32, kind: ValueKind, immediate: u64) std.mem.Allocator.Error!ValueId {
-        for (self.nodes.items) |node| {
-            if (node.kind == kind and node.immediate == immediate and node.lhs == ValueNode.none and node.rhs == ValueNode.none)
-                return node.id;
-        }
-        return self.appendNode(.{
+        const key: LeafKey = .{ .kind = kind, .immediate = immediate };
+        const gop = try self.leaf_map.getOrPut(self.allocator, key);
+        if (gop.found_existing) return gop.value_ptr.*;
+        const id = try self.appendNode(.{
             .id = undefined,
             .block = block,
             .origin = origin,
             .kind = kind,
             .immediate = immediate,
         });
+        gop.value_ptr.* = id;
+        return id;
     }
 
     fn appendBinary(
@@ -863,10 +879,25 @@ const GraphBuilder = struct {
         const may_have_effect = force_effect or !knownSafePrimitive(self.nodes.items[lhs]) or
             !knownSafePrimitive(self.nodes.items[rhs]);
         if (!may_have_effect) {
-            for (self.nodes.items) |node| {
-                if (node.block == block and node.kind == kind and node.lhs == lhs and node.rhs == rhs and !node.may_have_effect)
-                    return node.id;
-            }
+            const key: BinaryCseKey = .{
+                .block = block,
+                .kind = kind,
+                .lhs = lhs,
+                .rhs = rhs,
+            };
+            const gop = try self.binary_cse.getOrPut(self.allocator, key);
+            if (gop.found_existing) return gop.value_ptr.*;
+            const id = try self.appendNode(.{
+                .id = undefined,
+                .block = block,
+                .origin = origin,
+                .kind = kind,
+                .lhs = lhs,
+                .rhs = rhs,
+                .may_have_effect = false,
+            });
+            gop.value_ptr.* = id;
+            return id;
         }
         const id = try self.appendNode(.{
             .id = undefined,
@@ -877,7 +908,7 @@ const GraphBuilder = struct {
             .rhs = rhs,
             .may_have_effect = may_have_effect,
         });
-        if (may_have_effect) try self.roots.append(self.allocator, id);
+        try self.roots.append(self.allocator, id);
         return id;
     }
 

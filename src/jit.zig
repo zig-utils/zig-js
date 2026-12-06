@@ -237,6 +237,17 @@ pub const OptimizerTier = struct {
         std.debug.assert(threshold > 0);
         self.beginProfiling();
         if (profile.entries.load(.acquire) < threshold) return null;
+        return self.claimProfilingLocked();
+    }
+
+    pub fn claimOsrCompilation(self: *OptimizerTier, profile: *const OptimizerProfile, backedge_threshold: u64) ?CompilationClaim {
+        std.debug.assert(backedge_threshold > 0);
+        self.beginProfiling();
+        if (profile.backedges.load(.acquire) < backedge_threshold) return null;
+        return self.claimProfilingLocked();
+    }
+
+    fn claimProfilingLocked(self: *OptimizerTier) ?CompilationClaim {
         self.acquirePublicationLock();
         defer self.publication_lock.unlock();
         if (self.state.load(.acquire) != .profiling) return null;
@@ -1477,6 +1488,9 @@ pub const CompiledCode = struct {
     stack_maps: ?*StackMapMetadata = null,
     osr: ?*OsrMetadata = null,
     native_operations: ?*NativeOperationMetadata = null,
+    /// Number of emitted runtime operations that had no inline direct fast path
+    /// and unconditionally call into `nativeOperationDispatch`.
+    unlowered_runtime_operations: u32 = 0,
     /// Immutable admission ruling: activation-eliding entry has no callee
     /// receiver/new-target context and must refuse before executing any effect.
     requires_activation_context: bool = false,
@@ -1921,6 +1935,33 @@ pub const Owner = struct {
             return null;
         }
         const claim = tier.claimCompilation(profile, threshold) orelse {
+            _ = self.active_compilations.fetchSub(1, .release);
+            return null;
+        };
+        return .{ .owner = self, .claim = claim };
+    }
+
+    pub fn claimOptimizerOsrCompilation(
+        self: *Owner,
+        tier: *OptimizerTier,
+        profile: *const OptimizerProfile,
+        backedge_threshold: u64,
+    ) ?OptimizerCompilation {
+        switch (tier.state.load(.monotonic)) {
+            .cold, .profiling => {},
+            else => return null,
+        }
+        if (profile.backedges.load(.monotonic) < backedge_threshold) {
+            tier.beginProfiling();
+            return null;
+        }
+        if (self.invalidating.load(.acquire)) return null;
+        _ = self.active_compilations.fetchAdd(1, .acquire);
+        if (self.invalidating.load(.acquire)) {
+            _ = self.active_compilations.fetchSub(1, .release);
+            return null;
+        }
+        const claim = tier.claimOsrCompilation(profile, backedge_threshold) orelse {
             _ = self.active_compilations.fetchSub(1, .release);
             return null;
         };
