@@ -121,6 +121,22 @@ fn readEmbeddedPayload(alloc: std.mem.Allocator, exe_path: []const u8) ?[]u8 {
     return payload;
 }
 
+fn readBundleSiblingPayload(alloc: std.mem.Allocator, exe_path: []const u8) ?[]u8 {
+    const dir = std.fs.path.dirname(exe_path) orelse return null;
+    const candidates = [_][]const u8{
+        "../Resources/launcher.bundle.js",
+        "../Resources/app.bundle.js",
+    };
+    for (candidates) |rel| {
+        const full = std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, rel }) catch continue;
+        defer alloc.free(full);
+        const bytes = host.readEntireFileAlloc(alloc, full) catch continue;
+        if (bytes.len > 0) return bytes;
+        alloc.free(bytes);
+    }
+    return null;
+}
+
 fn compileStandalone(alloc: std.mem.Allocator, exe_path: []const u8, bundle_path: []const u8, out_path: []const u8) !void {
     const runtime_bytes = try host.readEntireFileAlloc(alloc, exe_path);
     defer alloc.free(runtime_bytes);
@@ -222,9 +238,7 @@ fn runSource(alloc: std.mem.Allocator, exe_path: []const u8, argv: []const []con
         posix.exit(1);
     };
 
-    if (state.active_server_fd >= 0 and !state.active_server_stop) {
-        try host.runHttpEventLoop(js_ctx);
-    }
+    try host.runEventLoop(js_ctx);
 }
 
 pub fn main(init: std.process.Init.Minimal) !void {
@@ -238,7 +252,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const exe_path = try selfExecPath(alloc, argv0);
     defer alloc.free(exe_path);
 
-    if (readEmbeddedPayload(alloc, exe_path)) |payload| {
+    if (readEmbeddedPayload(alloc, exe_path) orelse readBundleSiblingPayload(alloc, exe_path)) |payload| {
         defer alloc.free(payload);
         var app_argv: std.ArrayListUnmanaged([]const u8) = .empty;
         defer app_argv.deinit(alloc);

@@ -68,6 +68,14 @@ const POLLIN: i16 = 0x0001;
 extern "c" fn nanosleep(req: *const TimeSpec, rem: ?*TimeSpec) c_int;
 extern "c" fn poll(fds: [*]PollFd, nfds: usize, timeout: c_int) c_int;
 extern "c" fn arc4random_buf(buf: [*]u8, nbytes: usize) void;
+const SigHandler = *const fn (c_int) callconv(.c) void;
+extern "c" fn signal(sig: c_int, handler: SigHandler) ?SigHandler;
+
+var g_pending_signal: std.atomic.Value(c_int) = std.atomic.Value(c_int).init(0);
+
+fn onPosixSignal(sig: c_int) callconv(.c) void {
+    g_pending_signal.store(sig, .release);
+}
 
 extern var environ: [*:null]?[*:0]u8;
 
@@ -85,6 +93,7 @@ pub const RuntimeState = struct {
     active_server_port: u16 = 0,
     active_server_stop: bool = false,
     active_server_handler: ?*js.Context.ProtectedValue = null,
+    event_tick: ?*js.Context.ProtectedValue = null,
     pending_http_reply: ?[]u8 = null,
     context: ?*js.Context = null,
 
@@ -97,6 +106,10 @@ pub const RuntimeState = struct {
         if (self.pending_http_reply) |reply| {
             self.gpa.free(reply);
             self.pending_http_reply = null;
+        }
+        if (self.event_tick) |tick| {
+            if (self.context) |js_ctx| _ = js_ctx.unprotectValue(tick);
+            self.event_tick = null;
         }
         if (self.active_server_handler) |handler| {
             if (self.context) |js_ctx| _ = js_ctx.unprotectValue(handler);
@@ -927,13 +940,216 @@ fn procSpawnDetachedFn(ctx: *anyopaque, _: Value, args: []const Value) HostError
     return Value.num(@floatFromInt(grand_pid));
 }
 
+const SpawnOpts = struct {
+    cwd: ?[:0]u8 = null,
+    env_keys: std.ArrayListUnmanaged([:0]u8) = .empty,
+    env_vals: std.ArrayListUnmanaged([:0]u8) = .empty,
+    stdout_pipe: bool = false,
+    stdout_ignore: bool = false,
+    stderr_pipe: bool = false,
+    stderr_ignore: bool = false,
+    stdin_ignore: bool = false,
+    detached: bool = false,
+
+    fn deinit(self: *SpawnOpts, alloc: std.mem.Allocator) void {
+        if (self.cwd) |c| alloc.free(c);
+        for (self.env_keys.items) |k| alloc.free(k);
+        for (self.env_vals.items) |v| alloc.free(v);
+        self.env_keys.deinit(alloc);
+        self.env_vals.deinit(alloc);
+    }
+};
+
+fn parseSpawnOpts(alloc: std.mem.Allocator, opts_json: []const u8) !SpawnOpts {
+    var opts: SpawnOpts = .{};
+    errdefer opts.deinit(alloc);
+    if (opts_json.len == 0) return opts;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, opts_json, .{}) catch return opts;
+    defer parsed.deinit();
+    if (parsed.value != .object) return opts;
+    const obj = parsed.value.object;
+    if (obj.get("cwd")) |v| {
+        if (v == .string and v.string.len > 0) opts.cwd = try dupeZ(alloc, v.string);
+    }
+    if (obj.get("detached")) |v| {
+        if (v == .bool) opts.detached = v.bool;
+    }
+    if (obj.get("stdin")) |v| {
+        if (v == .string and std.mem.eql(u8, v.string, "ignore")) opts.stdin_ignore = true;
+    }
+    if (obj.get("stdout")) |v| {
+        if (v == .string) {
+            if (std.mem.eql(u8, v.string, "pipe")) opts.stdout_pipe = true;
+            if (std.mem.eql(u8, v.string, "ignore")) opts.stdout_ignore = true;
+        }
+    }
+    if (obj.get("stderr")) |v| {
+        if (v == .string) {
+            if (std.mem.eql(u8, v.string, "pipe")) opts.stderr_pipe = true;
+            if (std.mem.eql(u8, v.string, "ignore")) opts.stderr_ignore = true;
+        }
+    }
+    if (obj.get("env")) |ev| {
+        if (ev == .object) {
+            var it = ev.object.iterator();
+            while (it.next()) |kv| {
+                if (kv.value_ptr.* == .string) {
+                    const kz = try dupeZ(alloc, kv.key_ptr.*);
+                    errdefer alloc.free(kz);
+                    const vz = try dupeZ(alloc, kv.value_ptr.string);
+                    errdefer alloc.free(vz);
+                    try opts.env_keys.append(alloc, kz);
+                    try opts.env_vals.append(alloc, vz);
+                }
+            }
+        }
+    }
+    return opts;
+}
+
+fn procSpawnAsyncFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
+    const self = interpFrom(ctx);
+    const argv_json = try argStr(self, args, 0);
+    const opts_json = try argStr(self, args, 1);
+    var argv_list = parseJsonStringArray(g_state.gpa, argv_json) catch return self.throwError("TypeError", "Invalid argv JSON");
+    defer {
+        for (argv_list.items) |item| g_state.gpa.free(item);
+        argv_list.deinit(g_state.gpa);
+    }
+    if (argv_list.items.len == 0) return self.throwError("TypeError", "Empty argv");
+
+    var opts = parseSpawnOpts(g_state.gpa, opts_json) catch return error.OutOfMemory;
+    defer opts.deinit(g_state.gpa);
+
+    var c_argv = g_state.gpa.alloc(?[*:0]const u8, argv_list.items.len + 1) catch return error.OutOfMemory;
+    defer g_state.gpa.free(c_argv);
+    for (argv_list.items, 0..) |s, i| c_argv[i] = s.ptr;
+    c_argv[argv_list.items.len] = null;
+
+    var out_pipe: [2]c_int = .{ -1, -1 };
+    var err_pipe: [2]c_int = .{ -1, -1 };
+    if (opts.stdout_pipe) {
+        if (posix.pipe(&out_pipe) != 0) return self.throwError("Error", "pipe failed");
+    }
+    if (opts.stderr_pipe) {
+        if (posix.pipe(&err_pipe) != 0) {
+            if (out_pipe[0] >= 0) _ = posix.close(out_pipe[0]);
+            if (out_pipe[1] >= 0) _ = posix.close(out_pipe[1]);
+            return self.throwError("Error", "pipe failed");
+        }
+    }
+
+    const pid = posix.fork();
+    if (pid < 0) {
+        if (out_pipe[0] >= 0) _ = posix.close(out_pipe[0]);
+        if (out_pipe[1] >= 0) _ = posix.close(out_pipe[1]);
+        if (err_pipe[0] >= 0) _ = posix.close(err_pipe[0]);
+        if (err_pipe[1] >= 0) _ = posix.close(err_pipe[1]);
+        return self.throwError("Error", "fork failed");
+    }
+    if (pid == 0) {
+        if (opts.detached) _ = setsid();
+        const need_devnull = opts.stdin_ignore or opts.stdout_ignore or opts.stderr_ignore;
+        const devnull = if (need_devnull) posix.open("/dev/null", .{ .ACCMODE = .RDWR }, @as(posix.mode_t, 0)) else -1;
+        if (opts.stdin_ignore and devnull >= 0) _ = posix.dup2(devnull, 0);
+        if (opts.stdout_pipe) {
+            _ = posix.close(out_pipe[0]);
+            _ = posix.dup2(out_pipe[1], 1);
+            _ = posix.close(out_pipe[1]);
+        } else if (opts.stdout_ignore and devnull >= 0) {
+            _ = posix.dup2(devnull, 1);
+        }
+        if (opts.stderr_pipe) {
+            _ = posix.close(err_pipe[0]);
+            _ = posix.dup2(err_pipe[1], 2);
+            _ = posix.close(err_pipe[1]);
+        } else if (opts.stderr_ignore and devnull >= 0) {
+            _ = posix.dup2(devnull, 2);
+        }
+        if (devnull >= 0) _ = posix.close(devnull);
+        for (opts.env_keys.items, 0..) |k, i| {
+            _ = setenv(k.ptr, opts.env_vals.items[i].ptr, 1);
+        }
+        if (opts.cwd) |c| {
+            if (chdir(c.ptr) != 0) posix._exit(127);
+        }
+        _ = execvp(c_argv[0].?, @ptrCast(c_argv.ptr));
+        posix._exit(127);
+    }
+    if (out_pipe[1] >= 0) _ = posix.close(out_pipe[1]);
+    if (err_pipe[1] >= 0) _ = posix.close(err_pipe[1]);
+
+    var res_buf: [128]u8 = undefined;
+    const json = std.fmt.bufPrint(&res_buf, "{{\"pid\":{d},\"stdoutFd\":{d},\"stderrFd\":{d}}}", .{
+        pid, out_pipe[0], err_pipe[0],
+    }) catch unreachable;
+    return try Value.strAlloc(self.arena, json);
+}
+
+fn fdReadBase64Fn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
+    const self = interpFrom(ctx);
+    const fd = argInt(c_int, args, 0, -1);
+    const timeout_ms = argInt(c_int, args, 1, 0);
+    if (fd < 0) return Value.nul();
+
+    var pfd = [1]PollFd{.{ .fd = fd, .events = POLLIN, .revents = 0 }};
+    const ready = poll(&pfd, 1, timeout_ms);
+    if (ready < 0) {
+        if (posix.errno(ready) == .INTR) return Value.str("");
+        if (fd > 2) _ = posix.close(fd);
+        return Value.nul();
+    }
+    if (ready == 0) return Value.str("");
+
+    var buf: [16384]u8 = undefined;
+    const n = posix.read(fd, &buf, buf.len);
+    if (n < 0) {
+        if (posix.errno(n) == .INTR) return Value.str("");
+        if (fd > 2) _ = posix.close(fd);
+        return Value.nul();
+    }
+    if (n == 0) {
+        if (fd > 2) _ = posix.close(fd);
+        return Value.nul();
+    }
+    const slice = buf[0..@intCast(n)];
+    const enc_len = std.base64.standard.Encoder.calcSize(slice.len);
+    const out = g_state.gpa.alloc(u8, enc_len) catch return error.OutOfMemory;
+    defer g_state.gpa.free(out);
+    _ = std.base64.standard.Encoder.encode(out, slice);
+    return try Value.strAlloc(self.arena, out);
+}
+
+fn fdCloseFn(_: *anyopaque, _: Value, args: []const Value) HostError!Value {
+    const fd = argInt(c_int, args, 0, -1);
+    if (fd > 2) _ = posix.close(fd);
+    return Value.undef();
+}
+
+const WNOHANG: c_int = 1;
+
+fn procWaitFn(_: *anyopaque, _: Value, args: []const Value) HostError!Value {
+    const pid = argInt(posix.pid_t, args, 0, 0);
+    const no_hang = args.len > 1 and args[1].toBoolean();
+    if (pid <= 0) return Value.num(-1);
+    var status: c_int = 0;
+    const w = posix.waitpid(pid, &status, if (no_hang) WNOHANG else 0);
+    if (w == 0) return Value.nul();
+    if (w < 0) {
+        if (posix.errno(w) == .INTR) return Value.nul();
+        return Value.num(0);
+    }
+    const exit_code: c_int = if ((status & 0x7f) == 0) (status >> 8) & 0xff else 128 + (status & 0x7f);
+    return Value.num(@floatFromInt(exit_code));
+}
+
 fn procKillFn(_: *anyopaque, _: Value, args: []const Value) HostError!Value {
-    if (args.len == 0 or !args[0].isNumber() or !std.math.isFinite(args[0].asNum())) return Value.undef();
+    if (args.len == 0 or !args[0].isNumber() or !std.math.isFinite(args[0].asNum())) return Value.boolVal(false);
     const pid = argInt(posix.pid_t, args, 0, 0);
     const sig = argInt(c_int, args, 1, @intFromEnum(posix.SIG.TERM));
-    if (pid == 0 or sig < 0 or sig > 64) return Value.undef();
-    _ = posix.kill(pid, @enumFromInt(sig));
-    return Value.undef();
+    if (pid == 0 or sig < 0 or sig > 64) return Value.boolVal(false);
+    const rc = posix.kill(pid, @enumFromInt(sig));
+    return Value.boolVal(rc == 0);
 }
 
 fn sleepMsFn(_: *anyopaque, _: Value, args: []const Value) HostError!Value {
@@ -1233,21 +1449,68 @@ fn isSafeHeaderValue(s: []const u8) bool {
     return true;
 }
 
-/// Drive the active `Bun.serve` accept loop until `server.stop()` is called.
-pub fn runHttpEventLoop(js_ctx: *js.Context) !void {
-    while (g_state.active_server_fd >= 0 and !g_state.active_server_stop) {
-        const client_fd = posix.accept(g_state.active_server_fd, null, null);
-        if (client_fd < 0) {
-            if (g_state.active_server_stop) break;
-            continue;
-        }
-        defer _ = posix.close(client_fd);
-        // Bound client socket I/O so an idle/Slowloris peer cannot stall the server.
-        var tv = SockTimeVal{ .tv_sec = 10, .tv_usec = 0 };
-        _ = posix.setsockopt(client_fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, &tv, @sizeOf(SockTimeVal));
-        _ = posix.setsockopt(client_fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, &tv, @sizeOf(SockTimeVal));
-        handleHttpClient(js_ctx, client_fd) catch {};
+fn setEventTickFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
+    const self = interpFrom(ctx);
+    if (args.len < 1 or !args[0].isObject()) return self.throwError("TypeError", "setEventTick requires function");
+    if (g_state.event_tick) |old| {
+        if (g_state.context) |js_ctx| _ = js_ctx.unprotectValue(old);
+        g_state.event_tick = null;
     }
+    if (g_state.context) |js_ctx| {
+        g_state.event_tick = js_ctx.protectValue(args[0]) catch return error.OutOfMemory;
+    }
+    return Value.undef();
+}
+
+/// Unified POSIX event loop driving `Bun.serve`, async child processes,
+/// timers (`setTimeout`/`setInterval`/`Bun.sleep`), and POSIX signals.
+pub fn runEventLoop(js_ctx: *js.Context) !void {
+    while (true) {
+        const sig = g_pending_signal.swap(0, .acq_rel);
+        const server_alive = g_state.active_server_fd >= 0 and !g_state.active_server_stop;
+
+        var has_js_work = false;
+        if (g_state.event_tick) |tick| {
+            const v_sig = try js_ctx.createHostValue(.{ .number = @floatFromInt(sig) });
+            defer _ = js_ctx.unprotectValue(v_sig);
+            const res = js_ctx.callProtected(tick, null, &.{v_sig}) catch null;
+            if (res) |r| {
+                defer _ = js_ctx.unprotectValue(r);
+                has_js_work = r.get().toBoolean();
+            }
+        } else if (sig != 0) {
+            posix.exit(128 + sig);
+        }
+
+        const still_serving = g_state.active_server_fd >= 0 and !g_state.active_server_stop;
+        if (!still_serving and !has_js_work) break;
+
+        if (still_serving) {
+            var pfd = [1]PollFd{.{ .fd = g_state.active_server_fd, .events = POLLIN, .revents = 0 }};
+            const wait_ms: c_int = if (has_js_work) 15 else 150;
+            const ready = poll(&pfd, 1, wait_ms);
+            if (ready > 0 and (pfd[0].revents & POLLIN) != 0) {
+                const client_fd = posix.accept(g_state.active_server_fd, null, null);
+                if (client_fd >= 0) {
+                    defer _ = posix.close(client_fd);
+                    var tv = SockTimeVal{ .tv_sec = 10, .tv_usec = 0 };
+                    _ = posix.setsockopt(client_fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, &tv, @sizeOf(SockTimeVal));
+                    _ = posix.setsockopt(client_fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, &tv, @sizeOf(SockTimeVal));
+                    handleHttpClient(js_ctx, client_fd) catch {};
+                }
+            }
+        } else {
+            // No HTTP server, only async children/timers — sleep 15ms between ticks.
+            var req: TimeSpec = .{ .tv_sec = 0, .tv_nsec = 15_000_000 };
+            _ = nanosleep(&req, null);
+        }
+        _ = server_alive;
+    }
+}
+
+/// Legacy alias kept for callers expecting `runHttpEventLoop`.
+pub fn runHttpEventLoop(js_ctx: *js.Context) !void {
+    return runEventLoop(js_ctx);
 }
 
 fn handleHttpClient(js_ctx: *js.Context, client_fd: c_int) !void {
@@ -1342,6 +1605,22 @@ fn handleHttpClient(js_ctx: *js.Context, client_fd: c_int) !void {
         return;
     };
     defer _ = js_ctx.unprotectValue(res_val);
+
+    // If the async route handler is awaiting a timer or async child process,
+    // pump the event tick until `z.httpFinish(...)` supplies the response.
+    if (g_state.pending_http_reply == null and g_state.event_tick != null) {
+        var wait_iters: usize = 0;
+        while (g_state.pending_http_reply == null and wait_iters < 3000) : (wait_iters += 1) {
+            const v_zero = js_ctx.createHostValue(.{ .number = 0 }) catch break;
+            defer _ = js_ctx.unprotectValue(v_zero);
+            const tick_res = js_ctx.callProtected(g_state.event_tick.?, null, &.{v_zero}) catch break;
+            defer _ = js_ctx.unprotectValue(tick_res);
+            if (g_state.pending_http_reply != null) break;
+            if (!tick_res.get().toBoolean()) break;
+            var req: TimeSpec = .{ .tv_sec = 0, .tv_nsec = 10_000_000 };
+            _ = nanosleep(&req, null);
+        }
+    }
 
     const reply_json = g_state.pending_http_reply orelse {
         const direct = res_val.get();
@@ -1470,8 +1749,12 @@ pub fn install(js_ctx: *js.Context, state: *RuntimeState) !void {
         .{ "cryptoRandomBytesHex", 1, cryptoRandomBytesHexFn },
         .{ "cryptoRandomUUID", 0, cryptoRandomUUIDFn },
         .{ "procSpawnSync", 2, procSpawnSyncFn },
+        .{ "procSpawnAsync", 2, procSpawnAsyncFn },
         .{ "procSpawnDetached", 2, procSpawnDetachedFn },
+        .{ "procWait", 2, procWaitFn },
         .{ "procKill", 2, procKillFn },
+        .{ "fdReadBase64", 2, fdReadBase64Fn },
+        .{ "fdClose", 1, fdCloseFn },
         .{ "sleepMs", 1, sleepMsFn },
         .{ "sqlOpen", 1, sqlOpenFn },
         .{ "sqlClose", 1, sqlCloseFn },
@@ -1481,7 +1764,11 @@ pub fn install(js_ctx: *js.Context, state: *RuntimeState) !void {
         .{ "sqlRun", 3, sqlRunFn },
         .{ "httpServe", 3, httpServeFn },
         .{ "httpFinish", 1, httpFinishFn },
+        .{ "setEventTick", 1, setEventTickFn },
     };
+    _ = signal(@intFromEnum(posix.SIG.INT), onPosixSignal);
+    _ = signal(@intFromEnum(posix.SIG.TERM), onPosixSignal);
+    _ = signal(@intFromEnum(posix.SIG.HUP), onPosixSignal);
     inline for (bindings) |b| {
         try js.setNative(a, rs, host_obj, b[0], b[1], b[2]);
     }

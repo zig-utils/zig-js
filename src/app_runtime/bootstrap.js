@@ -51,6 +51,33 @@
     },
   });
 
+  // --- EventEmitter (defined early so process and streams can use it) ---
+  class EventEmitter {
+    constructor() { this._events = new Map(); this._maxListeners = 10; }
+    setMaxListeners(n) { this._maxListeners = n; return this; }
+    getMaxListeners() { return this._maxListeners; }
+    addListener(ev, fn) { return this.on(ev, fn); }
+    prependListener(ev, fn) { if (!this._events.has(ev)) this._events.set(ev, []); this._events.get(ev).unshift(fn); return this; }
+    on(ev, fn) { if (!this._events.has(ev)) this._events.set(ev, []); this._events.get(ev).push(fn); return this; }
+    once(ev, fn) { const w = (...a) => { this.off(ev, w); fn(...a); }; return this.on(ev, w); }
+    off(ev, fn) { const l = this._events.get(ev); if (l) this._events.set(ev, l.filter(f => f !== fn)); return this; }
+    removeListener(ev, fn) { return this.off(ev, fn); }
+    removeAllListeners(ev) { if (ev === undefined) this._events.clear(); else this._events.delete(ev); return this; }
+    listeners(ev) { return [...(this._events.get(ev) || [])]; }
+    listenerCount(ev) { return (this._events.get(ev) || []).length; }
+    emit(ev, ...args) { const l = this._events.get(ev); if (!l || !l.length) return false; for (const fn of [...l]) fn(...args); return true; }
+  }
+  const eventsMod = { EventEmitter, default: EventEmitter };
+
+  const SIGNALS = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGKILL: 9, SIGTERM: 15 };
+  const SIGNAL_NAMES = { 1: 'SIGHUP', 2: 'SIGINT', 3: 'SIGQUIT', 9: 'SIGKILL', 15: 'SIGTERM' };
+  function parseSignal(sig) {
+    if (sig === undefined || sig === null) return 15;
+    if (typeof sig === 'number') return sig | 0;
+    return SIGNALS[String(sig).toUpperCase()] ?? 15;
+  }
+
+  const _procEmitter = new EventEmitter();
   const procObj = globalThis.process && typeof globalThis.process === 'object' ? globalThis.process : {};
   procObj.argv = JSON.parse(z.argvJson());
   procObj.env = envProxy;
@@ -63,13 +90,27 @@
   procObj.versions = { zigjs: '0.1.0', bun: '1.4.4-zigjs', node: '22.0.0' };
   procObj.cwd = () => z.cwd();
   procObj.chdir = (dir) => z.chdir(String(dir));
-  procObj.exit = (code = 0) => z.exit(Number(code) | 0);
+  procObj.exit = (code = 0) => {
+    const c = Number(code) | 0;
+    try { _procEmitter.emit('exit', c); } catch {}
+    z.exit(c);
+  };
+  procObj.kill = (pid, sig = 'SIGTERM') => {
+    const ok = z.procKill(Number(pid) | 0, parseSignal(sig));
+    if (!ok) {
+      const err = new Error(`kill ESRCH ${pid}`);
+      err.code = 'ESRCH';
+      throw err;
+    }
+    return true;
+  };
   procObj.stdout = { write: (s) => { z.writeStdout(String(s)); return true; } };
   procObj.stderr = { write: (s) => { z.writeStderr(String(s)); return true; } };
-  procObj.on = () => procObj;
-  procObj.once = () => procObj;
-  procObj.off = () => procObj;
-  procObj.removeListener = () => procObj;
+  procObj.on = (ev, fn) => { _procEmitter.on(ev, fn); return procObj; };
+  procObj.once = (ev, fn) => { _procEmitter.once(ev, fn); return procObj; };
+  procObj.off = (ev, fn) => { _procEmitter.off(ev, fn); return procObj; };
+  procObj.removeListener = (ev, fn) => { _procEmitter.removeListener(ev, fn); return procObj; };
+  procObj.emit = (ev, ...args) => _procEmitter.emit(ev, ...args);
   procObj.hrtime = { bigint: () => BigInt(Date.now()) * 1000000n };
   globalThis.process = procObj;
 
@@ -328,6 +369,7 @@
     stat: async (p) => fsMod.statSync(p),
     lstat: async (p) => fsMod.lstatSync(p),
     realpath: async (p) => fsMod.realpathSync(p),
+    access: async (p) => fsMod.accessSync(p),
   };
   fsMod.default = fsMod;
 
@@ -427,6 +469,257 @@
   };
   cryptoMod.default = cryptoMod;
 
+  // --- Unified timers & async child process scheduler ---
+  let _nextTimer = 1;
+  const _timers = new Map();
+  globalThis.setTimeout = (fn, delay = 0, ...args) => {
+    const id = _nextTimer++;
+    const ms = Math.max(0, Number(delay) || 0);
+    _timers.set(id, { id, fn, args, dueAt: Date.now() + ms, interval: 0 });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => { if (id !== undefined && id !== null) _timers.delete(id); };
+  globalThis.setInterval = (fn, delay = 0, ...args) => {
+    const id = _nextTimer++;
+    const ms = Math.max(10, Number(delay) || 10);
+    _timers.set(id, { id, fn, args, dueAt: Date.now() + ms, interval: ms });
+    return id;
+  };
+  globalThis.clearInterval = (id) => { if (id !== undefined && id !== null) _timers.delete(id); };
+
+  const _activePipes = new Set();
+  const _activeChildren = new Set();
+
+  function createPipeStream(fd) {
+    const emitter = new EventEmitter();
+    const queue = [];
+    const waiters = [];
+    let closed = fd < 0;
+    const pipeObj = {
+      fd,
+      closed,
+      emitter,
+      pushChunk(buf) {
+        if (emitter.listenerCount('data') > 0) {
+          try { emitter.emit('data', buf); } catch {}
+        }
+        if (waiters.length > 0) {
+          const w = waiters.shift();
+          w({ done: false, value: buf });
+        } else {
+          queue.push(buf);
+        }
+      },
+      finish() {
+        if (pipeObj.closed) return;
+        pipeObj.closed = true;
+        _activePipes.delete(pipeObj);
+        while (waiters.length > 0) {
+          const w = waiters.shift();
+          w({ done: true, value: undefined });
+        }
+        try { emitter.emit('end'); } catch {}
+        try { emitter.emit('close'); } catch {}
+      },
+    };
+    if (!closed) _activePipes.add(pipeObj);
+
+    const readNext = () => {
+      if (queue.length > 0) return Promise.resolve({ done: false, value: queue.shift() });
+      if (pipeObj.closed) return Promise.resolve({ done: true, value: undefined });
+      return new Promise((resolve) => { waiters.push(resolve); });
+    };
+
+    const stream = {
+      on: (ev, fn) => {
+        emitter.on(ev, fn);
+        if (ev === 'data' && queue.length > 0) {
+          while (queue.length > 0) {
+            try { emitter.emit('data', queue.shift()); } catch {}
+          }
+        }
+        if ((ev === 'end' || ev === 'close') && pipeObj.closed) {
+          Promise.resolve().then(() => { try { fn(); } catch {} });
+        }
+        return stream;
+      },
+      once: (ev, fn) => { emitter.once(ev, fn); return stream; },
+      off: (ev, fn) => { emitter.off(ev, fn); return stream; },
+      removeListener: (ev, fn) => { emitter.removeListener(ev, fn); return stream; },
+      getReader: () => ({
+        read: readNext,
+        releaseLock() {},
+        cancel: async () => { if (pipeObj.fd > 2 && !pipeObj.closed) { z.fdClose(pipeObj.fd); pipeObj.finish(); } },
+      }),
+      [Symbol.asyncIterator]: () => ({ next: readNext }),
+    };
+    return { stream, pipeObj };
+  }
+
+  function collectEnvObject(envObj) {
+    if (!envObj || typeof envObj !== 'object') return undefined;
+    const out = {};
+    for (const k of Object.keys(envObj)) {
+      const v = envObj[k];
+      if (v !== undefined && v !== null) out[k] = String(v);
+    }
+    return out;
+  }
+
+  function spawnAsyncCore(argv, opts = {}) {
+    const stdio = opts.stdio;
+    let stdinMode = opts.stdin || 'inherit';
+    let stdoutMode = opts.stdout || 'inherit';
+    let stderrMode = opts.stderr || 'inherit';
+    if (typeof stdio === 'string') {
+      stdinMode = stdio; stdoutMode = stdio; stderrMode = stdio;
+    } else if (Array.isArray(stdio)) {
+      if (stdio[0]) stdinMode = stdio[0];
+      if (stdio[1]) stdoutMode = stdio[1];
+      if (stdio[2]) stderrMode = stdio[2];
+    }
+
+    if (opts.detached && stdoutMode === 'ignore' && stderrMode === 'ignore') {
+      const pid = z.procSpawnDetached(JSON.stringify(argv.map(String)), JSON.stringify({ cwd: opts.cwd || null }));
+      const em = new EventEmitter();
+      const child = {
+        pid,
+        exitCode: null,
+        stdout: null,
+        stderr: null,
+        exited: Promise.resolve(0),
+        unref() {},
+        kill: (sig = 'SIGTERM') => z.procKill(pid, parseSignal(sig)),
+        on: (ev, fn) => { em.on(ev, fn); return child; },
+        once: (ev, fn) => { if (ev === 'spawn') Promise.resolve().then(fn); else em.once(ev, fn); return child; },
+        off: (ev, fn) => { em.off(ev, fn); return child; },
+      };
+      return child;
+    }
+
+    const spawnPayload = {
+      cwd: opts.cwd || null,
+      env: collectEnvObject(opts.env),
+      stdin: stdinMode,
+      stdout: stdoutMode,
+      stderr: stderrMode,
+      detached: Boolean(opts.detached),
+    };
+    const info = JSON.parse(z.procSpawnAsync(JSON.stringify(argv.map(String)), JSON.stringify(spawnPayload)));
+    const outPipe = info.stdoutFd >= 0 ? createPipeStream(info.stdoutFd) : null;
+    const errPipe = info.stderrFd >= 0 ? createPipeStream(info.stderrFd) : null;
+    const em = new EventEmitter();
+    let resolveExit;
+    const exited = new Promise((res) => { resolveExit = res; });
+    const entry = {
+      pid: info.pid,
+      refd: true,
+      done: false,
+      exitCode: null,
+      outPipe: outPipe ? outPipe.pipeObj : null,
+      errPipe: errPipe ? errPipe.pipeObj : null,
+      finish(code) {
+        if (entry.done) return;
+        entry.done = true;
+        entry.exitCode = code;
+        child.exitCode = code;
+        _activeChildren.delete(entry);
+        // Drain any remaining buffered pipe bytes before signaling close.
+        for (const p of [entry.outPipe, entry.errPipe]) {
+          if (p && !p.closed) {
+            while (true) {
+              const b64 = z.fdReadBase64(p.fd, 0);
+              if (b64 === null) { p.finish(); break; }
+              if (b64.length === 0) break;
+              p.pushChunk(Buffer.from(b64, 'base64'));
+            }
+            if (!p.closed) { z.fdClose(p.fd); p.finish(); }
+          }
+        }
+        resolveExit(code);
+        try { em.emit('exit', code, null); } catch {}
+        try { em.emit('close', code, null); } catch {}
+      },
+    };
+    _activeChildren.add(entry);
+
+    const child = {
+      pid: info.pid,
+      exitCode: null,
+      stdout: outPipe ? outPipe.stream : null,
+      stderr: errPipe ? errPipe.stream : null,
+      exited,
+      unref() { entry.refd = false; },
+      kill: (sig = 'SIGTERM') => z.procKill(info.pid, parseSignal(sig)),
+      on: (ev, fn) => {
+        em.on(ev, fn);
+        if ((ev === 'exit' || ev === 'close') && entry.done) Promise.resolve().then(() => fn(entry.exitCode, null));
+        return child;
+      },
+      once: (ev, fn) => {
+        if (ev === 'spawn') Promise.resolve().then(fn);
+        else if ((ev === 'exit' || ev === 'close') && entry.done) Promise.resolve().then(() => fn(entry.exitCode, null));
+        else em.once(ev, fn);
+        return child;
+      },
+      off: (ev, fn) => { em.off(ev, fn); return child; },
+    };
+    return child;
+  }
+
+  z.setEventTick((sigNum) => {
+    if (sigNum && sigNum !== 0) {
+      const sigName = SIGNAL_NAMES[sigNum];
+      if (sigName && _procEmitter.listenerCount(sigName) > 0) {
+        try { _procEmitter.emit(sigName); } catch {}
+      } else {
+        procObj.exit(128 + sigNum);
+      }
+    }
+
+    // 1. Poll open pipes for incoming stdout/stderr/stdin bytes.
+    for (const p of [..._activePipes]) {
+      if (p.closed) { _activePipes.delete(p); continue; }
+      for (let reads = 0; reads < 8; reads++) {
+        const b64 = z.fdReadBase64(p.fd, 0);
+        if (b64 === null) { p.finish(); break; }
+        if (b64.length === 0) break;
+        p.pushChunk(Buffer.from(b64, 'base64'));
+      }
+    }
+
+    // 2. Poll active child processes for exit.
+    for (const c of [..._activeChildren]) {
+      if (c.done) { _activeChildren.delete(c); continue; }
+      const code = z.procWait(c.pid, true);
+      if (code !== null && code !== undefined) {
+        c.finish(code);
+      }
+    }
+
+    // 3. Fire due timers.
+    const now = Date.now();
+    for (const [id, t] of [..._timers.entries()]) {
+      if (!_timers.has(id)) continue;
+      if (now >= t.dueAt) {
+        if (t.interval > 0) {
+          t.dueAt = now + t.interval;
+        } else {
+          _timers.delete(id);
+        }
+        try { if (typeof t.fn === 'function') t.fn(...t.args); } catch {}
+      }
+    }
+
+    let hasWork = _timers.size > 0 || _activePipes.size > 0;
+    if (!hasWork) {
+      for (const c of _activeChildren) {
+        if (c.refd && !c.done) { hasWork = true; break; }
+      }
+    }
+    return hasWork;
+  });
+
   // --- node:child_process + Bun.spawn / Bun.spawnSync ---
   function spawnSyncImpl(argv, opts = {}) {
     const raw = z.procSpawnSync(JSON.stringify(argv.map(String)), JSON.stringify({ cwd: opts.cwd || null }));
@@ -458,10 +751,7 @@
       const r = spawnSyncImpl([cmd, ...(args || [])], opts || {});
       if (cb) cb(r.exitCode === 0 ? null : new Error(r.stderr.toString()), r.stdout.toString(), r.stderr.toString());
     },
-    spawn: (cmd, args = [], opts = {}) => {
-      const pid = z.procSpawnDetached(JSON.stringify([cmd, ...args].map(String)), JSON.stringify({ cwd: opts.cwd || null }));
-      return { pid, unref() {}, kill: (sig = 15) => z.procKill(pid, sig), once: (ev, fn) => { if (ev === 'spawn' && fn) fn(); } };
-    },
+    spawn: (cmd, args = [], opts = {}) => spawnAsyncCore([cmd, ...args], opts),
   };
   childProcessMod.default = childProcessMod;
 
@@ -489,7 +779,10 @@
   // --- Bun global ---
   globalThis.Bun = {
     version: '1.4.4-zigjs',
-    sleep: async (ms) => { z.sleepMs(Number(ms) | 0); },
+    sleep: (ms) => new Promise((resolve) => { setTimeout(resolve, Math.max(0, Number(ms) || 0)); }),
+    stdin: {
+      stream: () => createPipeStream(0).stream,
+    },
     file: (filePath) => ({
       __zigjsFilePath: String(filePath),
       exists: async () => fsMod.existsSync(filePath),
@@ -527,14 +820,8 @@
     },
     spawn: (cmd, opts = {}) => {
       const argv = Array.isArray(cmd) ? cmd : (cmd && cmd.cmd ? cmd.cmd : []);
-      const r = spawnSyncImpl(argv, opts);
-      return {
-        exited: Promise.resolve(r.exitCode),
-        exitCode: r.exitCode,
-        stdout: new ReadableStream({ start(c) { c.enqueue(r.stdout); c.close(); } }),
-        stderr: new ReadableStream({ start(c) { c.enqueue(r.stderr); c.close(); } }),
-        kill() {},
-      };
+      const mergedOpts = Array.isArray(cmd) ? opts : cmd;
+      return spawnAsyncCore(argv, mergedOpts || {});
     },
     CryptoHasher: class {
       constructor(alg) { this._h = cryptoMod.createHash(alg); }
@@ -576,76 +863,100 @@
     },
   };
 
-  // --- EventEmitter ---
-  class EventEmitter {
-    constructor() { this._events = new Map(); this._maxListeners = 10; }
-    setMaxListeners(n) { this._maxListeners = n; return this; }
-    getMaxListeners() { return this._maxListeners; }
-    addListener(ev, fn) { return this.on(ev, fn); }
-    prependListener(ev, fn) { if (!this._events.has(ev)) this._events.set(ev, []); this._events.get(ev).unshift(fn); return this; }
-    on(ev, fn) { if (!this._events.has(ev)) this._events.set(ev, []); this._events.get(ev).push(fn); return this; }
-    once(ev, fn) { const w = (...a) => { this.off(ev, w); fn(...a); }; return this.on(ev, w); }
-    off(ev, fn) { const l = this._events.get(ev); if (l) this._events.set(ev, l.filter(f => f !== fn)); return this; }
-    removeListener(ev, fn) { return this.off(ev, fn); }
-    removeAllListeners(ev) { if (ev === undefined) this._events.clear(); else this._events.delete(ev); return this; }
-    listeners(ev) { return [...(this._events.get(ev) || [])]; }
-    listenerCount(ev) { return (this._events.get(ev) || []).length; }
-    emit(ev, ...args) { const l = this._events.get(ev); if (!l || !l.length) return false; for (const fn of [...l]) fn(...args); return true; }
-  }
-  const eventsMod = { EventEmitter, default: EventEmitter };
-
-  // --- Timers & fetch ---
-  let _nextTimer = 1;
-  const _cancelledTimers = new Set();
-  globalThis.setTimeout = (fn, _delay, ...args) => {
-    const id = _nextTimer++;
-    Promise.resolve().then(() => {
-      if (_cancelledTimers.delete(id)) return;
-      try { if (typeof fn === 'function') fn(...args); } catch {}
-    });
-    return id;
-  };
-  globalThis.clearTimeout = (id) => { if (id !== undefined && id !== null) _cancelledTimers.add(id); };
-  globalThis.setInterval = () => _nextTimer++;
-  globalThis.clearInterval = (id) => { if (id !== undefined && id !== null) _cancelledTimers.add(id); };
-
+  // --- Binary-safe, redirect-following fetch (supports streaming DMG downloads) ---
   globalThis.fetch = async (input, init = {}) => {
     const url = typeof input === 'string' ? input : (input && input.url ? input.url : String(input));
     const method = (init && init.method) || 'GET';
-    const args = ['curl', '-sS', '-i', '-X', method];
+    const tmpBase = pathMod.join(z.osTmpdir(), `zigjs-fetch-${z.cryptoRandomBytesHex(8)}`);
+    const hdrFile = `${tmpBase}.hdr`;
+    const bodyFile = `${tmpBase}.body`;
+    const args = ['curl', '-sS', '-L', '-X', method, '-D', hdrFile, '-o', bodyFile];
     if (init && init.headers) {
       const entries = typeof init.headers.entries === 'function' ? [...init.headers.entries()] : Object.entries(init.headers);
       for (const [k, v] of entries) args.push('-H', `${k}: ${v}`);
     }
     if (init && init.body) args.push('--data-raw', String(init.body));
-    // `--` prevents a URL starting with `-` from injecting arbitrary curl flags.
     args.push('--', url);
-    const r = spawnSyncImpl(args, {});
-    if (r.exitCode !== 0) throw new Error(`fetch failed: ${r.stderr.toString().trim()}`);
-    const raw = r.stdout.toString('utf8');
-    // Skip interim responses (e.g. HTTP/1.1 100 Continue) to locate the final header block.
-    let offset = 0;
-    let hdrPart = '';
-    let bodyPart = raw;
-    while (true) {
-      const sep = raw.indexOf('\r\n\r\n', offset);
-      if (sep < 0) break;
-      const candidate = raw.slice(offset, sep);
-      if (!candidate.startsWith('HTTP/')) break;
-      hdrPart = candidate;
-      bodyPart = raw.slice(sep + 4);
-      offset = sep + 4;
-      if (!raw.slice(offset).startsWith('HTTP/')) break;
+    try {
+      const r = spawnSyncImpl(args, {});
+      if (r.exitCode !== 0) throw new Error(`fetch failed: ${r.stderr.toString().trim()}`);
+      const hdrRaw = fsMod.existsSync(hdrFile) ? z.fsReadFile(hdrFile) : '';
+      // With -L, curl writes every redirect's header block separated by blank lines; take the last HTTP/ block.
+      const blocks = hdrRaw.split(/\r?\n\r?\n/).map(b => b.trim()).filter(b => b.startsWith('HTTP/'));
+      const lastHdr = blocks.length > 0 ? blocks[blocks.length - 1] : '';
+      const hdrLines = lastHdr.split(/\r?\n/);
+      const statusMatch = (hdrLines[0] || '').match(/^HTTP\/\S+\s+(\d+)/);
+      const status = statusMatch ? parseInt(statusMatch[1], 10) : 200;
+      const hdrs = new Headers();
+      for (const line of hdrLines.slice(1)) {
+        const idx = line.indexOf(':');
+        if (idx > 0) hdrs.set(line.slice(0, idx).trim(), line.slice(idx + 1).trim());
+      }
+      const bytes = fsMod.existsSync(bodyFile) ? Buffer.from(z.fsReadFileBase64(bodyFile), 'base64') : new Buffer(0);
+      const CHUNK = 65536;
+      const bodyStream = {
+        getReader() {
+          let offset = 0;
+          return {
+            async read() {
+              if (offset >= bytes.length) return { done: true, value: undefined };
+              const end = Math.min(offset + CHUNK, bytes.length);
+              const slice = new Uint8Array(bytes.subarray(offset, end));
+              offset = end;
+              return { done: false, value: slice };
+            },
+            releaseLock() {},
+            async cancel() { offset = bytes.length; },
+          };
+        },
+        [Symbol.asyncIterator]() {
+          const reader = this.getReader();
+          return { next: () => reader.read() };
+        },
+      };
+      return {
+        ok: status >= 200 && status < 300,
+        status,
+        statusText: status >= 200 && status < 300 ? 'OK' : '',
+        headers: hdrs,
+        url,
+        body: bodyStream,
+        text: async () => bytes.toString('utf8'),
+        json: async () => JSON.parse(bytes.toString('utf8')),
+        bytes: async () => new Uint8Array(bytes),
+        arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+      };
+    } finally {
+      try { if (fsMod.existsSync(hdrFile)) z.fsUnlink(hdrFile); } catch {}
+      try { if (fsMod.existsSync(bodyFile)) z.fsUnlink(bodyFile); } catch {}
     }
-    const statusMatch = hdrPart.match(/^HTTP\/\S+\s+(\d+)/);
-    const status = statusMatch ? parseInt(statusMatch[1], 10) : 200;
-    const hdrs = new Headers();
-    for (const line of hdrPart.split('\r\n').slice(1)) {
-      const idx = line.indexOf(':');
-      if (idx > 0) hdrs.set(line.slice(0, idx).trim(), line.slice(idx + 1).trim());
-    }
-    return new Response(bodyPart, { status, headers: hdrs });
   };
+
+  async function readStreamText(s) {
+    if (s === null || s === undefined) return '';
+    if (typeof s === 'string') return s;
+    const dec = new TextDecoder();
+    if (typeof s.getReader === 'function') {
+      const reader = s.getReader();
+      const parts = [];
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) parts.push(typeof value === 'string' ? value : dec.decode(value, { stream: true }));
+      }
+      parts.push(dec.decode());
+      return parts.join('');
+    }
+    if (typeof s[Symbol.asyncIterator] === 'function') {
+      const parts = [];
+      for await (const chunk of s) {
+        parts.push(typeof chunk === 'string' ? chunk : dec.decode(chunk, { stream: true }));
+      }
+      parts.push(dec.decode());
+      return parts.join('');
+    }
+    return String(s);
+  }
 
   // --- Built-in module registry for bundled apps ---
   const builtins = {
@@ -659,8 +970,8 @@
     'node:events': eventsMod, 'events': eventsMod,
     'bun:sqlite': sqliteMod,
     'bun:ffi': { dlopen: () => { throw new Error('bun:ffi unavailable in zig-js-runtime'); }, CString: String, FFIType: {}, ptr: (x) => x },
-    'node:stream/consumers': { text: async (s) => (typeof s === 'string' ? s : String(s ?? '')) },
-    'stream/consumers': { text: async (s) => (typeof s === 'string' ? s : String(s ?? '')) },
+    'node:stream/consumers': { text: readStreamText },
+    'stream/consumers': { text: readStreamText },
     'node:url': { fileURLToPath: (u) => String(u).replace(/^file:\/\//, ''), pathToFileURL: (p) => new URL('file://' + p) },
     'url': { fileURLToPath: (u) => String(u).replace(/^file:\/\//, ''), pathToFileURL: (p) => new URL('file://' + p) },
     'node:util': { promisify: (fn) => (...args) => new Promise((res, rej) => fn(...args, (e, v) => e ? rej(e) : res(v))) },
