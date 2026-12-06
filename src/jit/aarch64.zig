@@ -290,6 +290,18 @@ pub const Assembler = struct {
         return at;
     }
 
+    pub fn branchNotZero64Placeholder(self: *Assembler, rt: u5) error{NoSpace}!usize {
+        const at = self.offset;
+        try self.emit32(0xb500_0000 | @as(u32, rt));
+        return at;
+    }
+
+    pub fn branchZero64Placeholder(self: *Assembler, rt: u5) error{NoSpace}!usize {
+        const at = self.offset;
+        try self.emit32(0xb400_0000 | @as(u32, rt));
+        return at;
+    }
+
     pub fn testBitZeroPlaceholder(self: *Assembler, rt: u5, bit: u6) error{NoSpace}!usize {
         const at = self.offset;
         const b5: u32 = @as(u32, bit >> 5) << 31;
@@ -443,6 +455,20 @@ test "AArch64 release-store encoding" {
     try std.testing.expectEqual(@as(u32, 0xc89f_fe29), std.mem.readInt(u32, assembler.bytes()[4..8], .little));
     try assembler.storeRelease8(10, 16);
     try std.testing.expectEqual(@as(u32, 0x089f_fe0a), std.mem.readInt(u32, assembler.bytes()[8..12], .little));
+}
+
+test "AArch64 64-bit compare-and-branch encodings" {
+    var storage: [12]u8 = undefined;
+    var assembler = Assembler.init(&storage);
+    const cbz64 = try assembler.branchZero64Placeholder(10);
+    const cbnz64 = try assembler.branchNotZero64Placeholder(11);
+    const target = assembler.position();
+    try assembler.ret();
+    try assembler.patchCompareBranch(cbz64, target);
+    try assembler.patchCompareBranch(cbnz64, target);
+    try std.testing.expectEqual(@as(u32, 0xb400_004a), std.mem.readInt(u32, assembler.bytes()[0..4], .little));
+    try std.testing.expectEqual(@as(u32, 0xb500_002b), std.mem.readInt(u32, assembler.bytes()[4..8], .little));
+    try std.testing.expectEqual(@as(u32, 0xd65f_03c0), std.mem.readInt(u32, assembler.bytes()[8..12], .little));
 }
 
 test "AArch64 guarded unsigned remainder encodings" {

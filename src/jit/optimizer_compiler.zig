@@ -4559,19 +4559,19 @@ fn emitDirectReadableStorageGuards(
     direct: *DirectRuntimeAccess,
 ) !void {
     try assembler.load64(10, 9, try objectByteOffset("storage"));
-    const no_storage = try assembler.branchZero32Placeholder(10);
+    const no_storage = try assembler.branchZero64Placeholder(10);
 
     try assembler.load64(11, 10, try objectStorageByteOffset("c_api_object_owner"));
-    try direct.addFallback(try assembler.branchNotZero32Placeholder(11), true);
+    try direct.addFallback(try assembler.branchNotZero64Placeholder(11), true);
     try assembler.load64(10, 10, try objectStorageByteOffset("cold"));
-    const no_cold = try assembler.branchZero32Placeholder(10);
+    const no_cold = try assembler.branchZero64Placeholder(10);
 
     try assembler.load8(11, 10, try objectColdByteOffset("rare_tag"));
     try direct.addFallback(try assembler.branchNotZero32Placeholder(11), true);
     try assembler.load64(11, 10, try objectColdByteOffset("accessors"));
-    try direct.addFallback(try assembler.branchNotZero32Placeholder(11), true);
+    try direct.addFallback(try assembler.branchNotZero64Placeholder(11), true);
     try assembler.load64(11, 10, try objectColdByteOffset("restricted_to"));
-    try direct.addFallback(try assembler.branchNotZero32Placeholder(11), true);
+    try direct.addFallback(try assembler.branchNotZero64Placeholder(11), true);
 
     const done = assembler.position();
     try assembler.patchCompareBranch(no_storage, done);
@@ -4585,9 +4585,9 @@ fn emitDirectNamedPropertyValueLoad(
 ) !void {
     std.debug.assert(slot < Object.inline_slot_capacity);
     try assembler.load64(10, object_register, try objectByteOffset("storage"));
-    const inline_without_storage = try assembler.branchZero32Placeholder(10);
+    const inline_without_storage = try assembler.branchZero64Placeholder(10);
     try assembler.load64(10, 10, try objectStorageByteOffset("slots"));
-    const inline_without_slots = try assembler.branchZero32Placeholder(10);
+    const inline_without_slots = try assembler.branchZero64Placeholder(10);
     try assembler.load64(10, 10, try objectSlotsByteOffset("items"));
     try assembler.load64(10, 10, @as(u15, @intCast(slot * @sizeOf(Value))));
     const loaded = try assembler.branchPlaceholder();
@@ -4607,9 +4607,9 @@ fn emitDirectDynamicExternalPropertyValueLoad(
     cache_register: u5,
 ) !void {
     try assembler.load64(10, object_register, try objectByteOffset("storage"));
-    try direct.addFallback(try assembler.branchZero32Placeholder(10), true);
+    try direct.addFallback(try assembler.branchZero64Placeholder(10), true);
     try assembler.load64(10, 10, try objectStorageByteOffset("slots"));
-    try direct.addFallback(try assembler.branchZero32Placeholder(10), true);
+    try direct.addFallback(try assembler.branchZero64Placeholder(10), true);
     try assembler.load64(10, 10, try objectSlotsByteOffset("items"));
     try assembler.load64(11, cache_register, try globalBindingCacheByteOffset("slot_byte_offset"));
     try assembler.addRegister64(10, 10, 11);
@@ -4697,19 +4697,19 @@ fn emitDirectGlobalBindingRead(
     try direct.addFallback(try assembler.branchNotZero32Placeholder(10), true);
 
     try assembler.load64(17, 12, frameOffset("global_binding_caches"));
-    try direct.addFallback(try assembler.branchZero32Placeholder(17), true);
+    try direct.addFallback(try assembler.branchZero64Placeholder(17), true);
     try assembler.addImmediate64(17, 17, std.math.cast(u12, cache_offset) orelse return error.UnsupportedChunk);
     try assembler.loadAcquire64(11, 17);
-    try direct.addFallback(try assembler.branchZero32Placeholder(11), true);
+    try direct.addFallback(try assembler.branchZero64Placeholder(11), true);
 
     try assembler.load64(9, 12, frameOffset("runtime_context"));
-    try direct.addFallback(try assembler.branchZero32Placeholder(9), true);
+    try direct.addFallback(try assembler.branchZero64Placeholder(9), true);
     try assembler.load64(10, 9, try interpreterByteOffset("env"));
     try assembler.compareRegister64(10, 11);
     try direct.addFallback(try assembler.branchConditionPlaceholder(.ne), false);
 
     try assembler.load64(9, 9, try interpreterByteOffset("global_object"));
-    try direct.addFallback(try assembler.branchZero32Placeholder(9), true);
+    try direct.addFallback(try assembler.branchZero64Placeholder(9), true);
     try assembler.load64(10, 11, try environmentByteOffset("realm_global"));
     try assembler.compareRegister64(9, 10);
     try direct.addFallback(try assembler.branchConditionPlaceholder(.ne), false);
@@ -5368,13 +5368,13 @@ fn emitDirectNativeBuiltinCall(
     try assembler.load8(10, 10, 0);
     try direct.addFallback(try assembler.branchNotZero32Placeholder(10), true);
     try assembler.load64(17, 12, frameOffset("call_links"));
-    try direct.addFallback(try assembler.branchZero32Placeholder(17), true);
+    try direct.addFallback(try assembler.branchZero64Placeholder(17), true);
     try assembler.movImmediate64(10, link_offset);
     try assembler.addRegister64(17, 17, 10);
     try assembler.loadAcquire64(10, 17);
-    try direct.addFallback(try assembler.branchZero32Placeholder(10), true);
+    try direct.addFallback(try assembler.branchZero64Placeholder(10), true);
     try assembler.load64(17, 12, frameOffset("native_builtin_call"));
-    try direct.addFallback(try assembler.branchZero32Placeholder(17), true);
+    try direct.addFallback(try assembler.branchZero64Placeholder(17), true);
 
     try assembler.pushPair(8, 12);
     try assembler.pushPair(13, 14);
@@ -5404,7 +5404,7 @@ fn emitDirectNumericDataAccess(
         op != .store_upval and op != .store_upval_mapped and op != .store_upval_lexical) return null;
     var direct = DirectRuntimeAccess{};
     try assembler.load64(17, 12, frameOffset("numeric_data_access"));
-    try direct.addFallback(try assembler.branchZero32Placeholder(17), true);
+    try direct.addFallback(try assembler.branchZero64Placeholder(17), true);
     try assembler.pushPair(8, 12);
     try assembler.pushPair(13, 14);
     try assembler.pushPair(15, 16);
