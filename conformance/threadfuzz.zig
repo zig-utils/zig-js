@@ -17562,29 +17562,40 @@ fn runMidScriptMicrotaskChurnGc(gpa: std.mem.Allocator, seed: u64) !bool {
         \\    globalThis.__midgcMicrotaskJoinObserved += joined.marker;
         \\  }}
         \\  globalThis.__midgcMicrotaskCheck = function(expectedPromise, expectedWait, expectedJoin, expectedAsyncHold, expectedRelease, expectedJoinObserved, expectedCount, expectedHoldCount, expectedThreadMask, expectedHoldLo, expectedHoldHi) {{
+        \\    // Failure-only detail. A short score alone cannot tell a reaction
+        \\    // that never ran (its count and unique marker are missing too) from
+        \\    // one that ran and lost its total; the oracle below is unchanged.
+        \\    const detail = ' [wait ' + Atomics.load(globalThis, '__midgcMicrotaskWaitCount') + '/' + expectedCount +
+        \\      ' seen ' + Atomics.load(globalThis, '__midgcMicrotaskWaitSeen') + '/' + expectedThreadMask +
+        \\      '; join ' + Atomics.load(globalThis, '__midgcMicrotaskJoinCount') + '/' + expectedCount +
+        \\      ' seen ' + Atomics.load(globalThis, '__midgcMicrotaskJoinSeen') + '/' + expectedThreadMask +
+        \\      '; hold ' + Atomics.load(globalThis, '__midgcMicrotaskAsyncHoldCount') + '/' + expectedHoldCount +
+        \\      ' seen ' + Atomics.load(globalThis, '__midgcMicrotaskAsyncHoldSeenLo') + ',' + Atomics.load(globalThis, '__midgcMicrotaskAsyncHoldSeenHi') +
+        \\      '/' + expectedHoldLo + ',' + expectedHoldHi +
+        \\      '; failure ' + Atomics.load(globalThis, '__midgcMicrotaskFailure') + ']';
         \\    if (globalThis.__midgcMicrotaskPromiseScore !== expectedPromise)
         \\      throw new Error('bad midgc microtask promise score ' + globalThis.__midgcMicrotaskPromiseScore + '/' + expectedPromise);
         \\    if (Atomics.load(globalThis, '__midgcMicrotaskWaitScore') !== expectedWait)
-        \\      throw new Error('bad midgc microtask waitAsync score ' + Atomics.load(globalThis, '__midgcMicrotaskWaitScore') + '/' + expectedWait);
+        \\      throw new Error('bad midgc microtask waitAsync score ' + Atomics.load(globalThis, '__midgcMicrotaskWaitScore') + '/' + expectedWait + detail);
         \\    if (Atomics.load(globalThis, '__midgcMicrotaskJoinScore') !== expectedJoin)
-        \\      throw new Error('bad midgc microtask asyncJoin score ' + Atomics.load(globalThis, '__midgcMicrotaskJoinScore') + '/' + expectedJoin);
+        \\      throw new Error('bad midgc microtask asyncJoin score ' + Atomics.load(globalThis, '__midgcMicrotaskJoinScore') + '/' + expectedJoin + detail);
         \\    if (Atomics.load(globalThis, '__midgcMicrotaskAsyncHoldScore') !== expectedAsyncHold)
-        \\      throw new Error('bad midgc microtask asyncHold score ' + Atomics.load(globalThis, '__midgcMicrotaskAsyncHoldScore') + '/' + expectedAsyncHold);
+        \\      throw new Error('bad midgc microtask asyncHold score ' + Atomics.load(globalThis, '__midgcMicrotaskAsyncHoldScore') + '/' + expectedAsyncHold + detail);
         \\    if (globalThis.__midgcMicrotaskReleaseScore !== expectedRelease)
         \\      throw new Error('bad midgc microtask release score ' + globalThis.__midgcMicrotaskReleaseScore + '/' + expectedRelease);
         \\    if (globalThis.__midgcMicrotaskJoinObserved !== expectedJoinObserved)
         \\      throw new Error('bad midgc microtask joined score ' + globalThis.__midgcMicrotaskJoinObserved + '/' + expectedJoinObserved);
         \\    if (Atomics.load(globalThis, '__midgcMicrotaskFailure') !== 0)
-        \\      throw new Error('bad midgc microtask rejected or repeated delivery');
+        \\      throw new Error('bad midgc microtask rejected or repeated delivery' + detail);
         \\    if (Atomics.load(globalThis, '__midgcMicrotaskWaitCount') !== expectedCount ||
         \\        Atomics.load(globalThis, '__midgcMicrotaskJoinCount') !== expectedCount ||
         \\        Atomics.load(globalThis, '__midgcMicrotaskAsyncHoldCount') !== expectedHoldCount)
-        \\      throw new Error('bad midgc microtask completion counts');
+        \\      throw new Error('bad midgc microtask completion counts' + detail);
         \\    if (Atomics.load(globalThis, '__midgcMicrotaskWaitSeen') !== expectedThreadMask ||
         \\        Atomics.load(globalThis, '__midgcMicrotaskJoinSeen') !== expectedThreadMask ||
         \\        Atomics.load(globalThis, '__midgcMicrotaskAsyncHoldSeenLo') !== expectedHoldLo ||
         \\        Atomics.load(globalThis, '__midgcMicrotaskAsyncHoldSeenHi') !== expectedHoldHi)
-        \\      throw new Error('bad midgc microtask unique completion markers');
+        \\      throw new Error('bad midgc microtask unique completion markers' + detail);
         \\    return 1;
         \\  }};
         \\  return keep.length;
