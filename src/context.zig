@@ -49453,3 +49453,65 @@ test "Context quota arena: LockedArena retains aligned local buffers across para
     };
     try std.testing.expect(ctx.heapBudgetStats().?.peak_bytes <= 64 * 1024 * 1024);
 }
+
+test "string and number formatters leave no scratch in the execution arena" {
+    // The execution arena is released only with its Context. A formatter that
+    // builds its bytes (or its intermediates) there and then hands them to the
+    // string factory leaves that scratch allocated for the realm's lifetime:
+    // before these were moved to owned or scratch buffers, `slice` kept about
+    // 620 bytes per call, the case mappings about 495, `toFixed` about 1,850,
+    // and `normalize("NFD")` exhausted a 64 MiB realm inside 15,000 calls.
+    // Arena capacity is a coarse meter (it moves a block at a time), so each
+    // operation runs 6,000 times after warm-up; the smallest of the fixed
+    // leaks would have added more than 800 KiB over that span.
+    const Op = struct { name: []const u8, body: []const u8 };
+    const ops = [_]Op{
+        .{ .name = "concat", .body = "s = A + B;" },
+        .{ .name = "repeat", .body = "s = 'x'.repeat(400);" },
+        .{ .name = "slice", .body = "s = AB.slice(0, 400);" },
+        .{ .name = "slice (astral)", .body = "s = U.slice(1, 300);" },
+        .{ .name = "substring", .body = "s = AB.substring(3, 300);" },
+        .{ .name = "substr", .body = "s = AB.substr(3, 300);" },
+        .{ .name = "toUpperCase", .body = "s = AB.toUpperCase();" },
+        .{ .name = "toLowerCase", .body = "s = AB.toLowerCase();" },
+        .{ .name = "toLocaleUpperCase(tr)", .body = "s = AB.toLocaleUpperCase('tr');" },
+        .{ .name = "toLocaleLowerCase(lt)", .body = "s = U.toLocaleLowerCase('lt');" },
+        .{ .name = "normalize", .body = "s = U.normalize('NFD');" },
+        .{ .name = "Array join", .body = "s = ARR.join('-');" },
+        .{ .name = "Array toLocaleString", .body = "s = ARR.toLocaleString();" },
+        .{ .name = "toFixed", .body = "s = (i + 0.5).toFixed(3);" },
+        .{ .name = "toString(16)", .body = "s = (i + 1000000).toString(16);" },
+        .{ .name = "toExponential", .body = "s = (i + 0.5).toExponential(4);" },
+        .{ .name = "toPrecision", .body = "s = (i + 0.5).toPrecision(6);" },
+        .{ .name = "BigInt toString(16)", .body = "s = (BigInt(i) + 1000000n).toString(16);" },
+    };
+    for (ops) |op| {
+        const ctx = try Context.createWith(std.testing.allocator, .{
+            .enable_gc = true,
+            .enable_jit = false,
+            .heap_limit_bytes = 64 * 1024 * 1024,
+        });
+        defer ctx.destroy();
+        const source = try std.fmt.allocPrint(std.testing.allocator,
+            \\var A = "x".repeat(400), B = "y".repeat(330), AB = A + B, U = " é中😀".repeat(90) + " ", next = 0, s;
+            \\var ARR = ["a", "bb", "ccc", "dddd", 5, 6.5];
+            \\function round(start, count) {{ var i = 0; for (i = start; i < start + count; ++i) {{ {s} }} return typeof s; }}
+            \\function frame() {{ var r = round(next, 100); next += 100; s = undefined; return r; }}
+            \\frame.bind(null);
+        , .{op.body});
+        defer std.testing.allocator.free(source);
+        const frame = try ctx.evaluateProtected(source);
+        defer std.debug.assert(ctx.unprotectValue(frame));
+        var capacity_after_warmup: usize = 0;
+        for (0..90) |call| {
+            if (call == 30) capacity_after_warmup = ctx.arena_state.queryCapacity();
+            const result = try ctx.callProtected(frame, null, &.{});
+            defer std.debug.assert(ctx.unprotectValue(result));
+            try std.testing.expectEqualStrings("string", result.get().asStr());
+        }
+        std.testing.expectEqual(capacity_after_warmup, ctx.arena_state.queryCapacity()) catch |err| {
+            std.debug.print("arena grew during: {s}\n", .{op.name});
+            return err;
+        };
+    }
+}

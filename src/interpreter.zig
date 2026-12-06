@@ -481,30 +481,30 @@ fn combiningLen(s: []const u8, i: usize) ?usize {
     return null;
 }
 
-fn turkicUpper(self: *Interpreter, s: []const u8) EvalError![]const u8 {
+fn turkicUpper(allocator: std.mem.Allocator, s: []const u8) EvalError![]const u8 {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     var i: usize = 0;
     while (i < s.len) {
         if (s[i] == 'i') {
-            try buf.appendSlice(self.arena, "\xc4\xb0");
+            try buf.appendSlice(allocator, "\xc4\xb0");
             i += 1;
         } else if (i + 1 < s.len and s[i] == 0xc4 and s[i + 1] == 0xb1) {
-            try buf.append(self.arena, 'I');
+            try buf.append(allocator, 'I');
             i += 2;
         } else {
-            try buf.append(self.arena, s[i]);
+            try buf.append(allocator, s[i]);
             i += 1;
         }
     }
-    return unicode_case.toUpper(self.arena, try buf.toOwnedSlice(self.arena));
+    return unicode_case.toUpper(allocator, try buf.toOwnedSlice(allocator));
 }
 
-fn turkicLower(self: *Interpreter, s: []const u8) EvalError![]const u8 {
+fn turkicLower(allocator: std.mem.Allocator, s: []const u8) EvalError![]const u8 {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     var i: usize = 0;
     while (i < s.len) {
         if (i + 1 < s.len and s[i] == 0xc4 and s[i + 1] == 0xb0) {
-            try buf.append(self.arena, 'i');
+            try buf.append(allocator, 'i');
             i += 2;
         } else if (s[i] == 'I') {
             var j = i + 1;
@@ -521,26 +521,26 @@ fn turkicLower(self: *Interpreter, s: []const u8) EvalError![]const u8 {
                 break;
             }
             if (remove_dot) {
-                try buf.append(self.arena, 'i');
+                try buf.append(allocator, 'i');
                 i += 1;
                 while (i < s.len) {
                     if (i + 1 < s.len and s[i] == 0xcc and s[i + 1] == 0x87) {
                         i += 2;
                         break;
                     }
-                    try buf.append(self.arena, s[i]);
+                    try buf.append(allocator, s[i]);
                     i += 1;
                 }
             } else {
-                try buf.appendSlice(self.arena, "\xc4\xb1");
+                try buf.appendSlice(allocator, "\xc4\xb1");
                 i += 1;
             }
         } else {
-            try buf.append(self.arena, s[i]);
+            try buf.append(allocator, s[i]);
             i += 1;
         }
     }
-    return unicode_case.toLower(self.arena, try buf.toOwnedSlice(self.arena));
+    return unicode_case.toLower(allocator, try buf.toOwnedSlice(allocator));
 }
 
 /// Rewrite every U+0130 to its lowercase expansion `i` U+0307, which is already
@@ -563,31 +563,31 @@ fn replaceDottedCapitalI(arena: std.mem.Allocator, s: []const u8) std.mem.Alloca
     return out.toOwnedSlice(arena);
 }
 
-fn lithuanianLower(self: *Interpreter, s: []const u8) EvalError![]const u8 {
+fn lithuanianLower(allocator: std.mem.Allocator, s: []const u8) EvalError![]const u8 {
     // U+0130 already carries its dot, so it lowercases to `i` + U+0307 and the
     // More_Above rule must not add a second one. Decomposing it first would make
     // it indistinguishable from a source `I` followed by a combining dot, which
     // DOES take the rule (SpecialCasing gives `I` U+0307 two dots there), so
     // resolve it before normalizing rather than after.
-    const predotted = try replaceDottedCapitalI(self.arena, s);
-    const nfd = try unicode_normalize.normalize(self.arena, predotted, .nfd);
+    const predotted = try replaceDottedCapitalI(allocator, s);
+    const nfd = try unicode_normalize.normalize(allocator, predotted, .nfd);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     var i: usize = 0;
     while (i < nfd.len) {
         if (i + 2 <= nfd.len) {
             const two = nfd[i .. i + 2];
             if (std.mem.eql(u8, two, "\xc3\x8c")) { // Ì
-                try buf.appendSlice(self.arena, "i\xcc\x87\xcc\x80");
+                try buf.appendSlice(allocator, "i\xcc\x87\xcc\x80");
                 i += 2;
                 continue;
             }
             if (std.mem.eql(u8, two, "\xc3\x8d")) { // Í
-                try buf.appendSlice(self.arena, "i\xcc\x87\xcc\x81");
+                try buf.appendSlice(allocator, "i\xcc\x87\xcc\x81");
                 i += 2;
                 continue;
             }
             if (std.mem.eql(u8, two, "\xc4\xa8")) { // Ĩ
-                try buf.appendSlice(self.arena, "i\xcc\x87\xcc\x83");
+                try buf.appendSlice(allocator, "i\xcc\x87\xcc\x83");
                 i += 2;
                 continue;
             }
@@ -620,22 +620,22 @@ fn lithuanianLower(self: *Interpreter, s: []const u8) EvalError![]const u8 {
                 }
                 break;
             }
-            try buf.appendSlice(self.arena, lower);
-            if (has_above) try buf.appendSlice(self.arena, "\xcc\x87");
+            try buf.appendSlice(allocator, lower);
+            if (has_above) try buf.appendSlice(allocator, "\xcc\x87");
             i += base_len;
             continue;
         }
         if (nfd[i] < 0x80) {
-            try buf.append(self.arena, if (nfd[i] >= 'A' and nfd[i] <= 'Z') nfd[i] + 32 else nfd[i]);
+            try buf.append(allocator, if (nfd[i] >= 'A' and nfd[i] <= 'Z') nfd[i] + 32 else nfd[i]);
             i += 1;
         } else {
             const seq_len: usize = std.unicode.utf8ByteSequenceLength(nfd[i]) catch 1;
             const j = @min(i + seq_len, nfd.len);
-            try buf.appendSlice(self.arena, try unicode_case.toLower(self.arena, nfd[i..j]));
+            try buf.appendSlice(allocator, try unicode_case.toLower(allocator, nfd[i..j]));
             i = j;
         }
     }
-    return buf.toOwnedSlice(self.arena);
+    return buf.toOwnedSlice(allocator);
 }
 
 fn softDottedLen(s: []const u8, i: usize) ?usize {
@@ -650,12 +650,12 @@ fn softDottedLen(s: []const u8, i: usize) ?usize {
     return null;
 }
 
-fn lithuanianUpper(self: *Interpreter, s: []const u8) EvalError![]const u8 {
+fn lithuanianUpper(allocator: std.mem.Allocator, s: []const u8) EvalError![]const u8 {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     var i: usize = 0;
     while (i < s.len) {
         if (softDottedLen(s, i)) |base_len| {
-            try buf.appendSlice(self.arena, try unicode_case.toUpper(self.arena, s[i .. i + base_len]));
+            try buf.appendSlice(allocator, try unicode_case.toUpper(allocator, s[i .. i + base_len]));
             i += base_len;
             while (i < s.len) {
                 if (markLenAt(s, i, "\xcc\x87")) |n| {
@@ -663,7 +663,7 @@ fn lithuanianUpper(self: *Interpreter, s: []const u8) EvalError![]const u8 {
                     break;
                 }
                 if (combiningBelowLen(s, i)) |n| {
-                    try buf.appendSlice(self.arena, s[i .. i + n]);
+                    try buf.appendSlice(allocator, s[i .. i + n]);
                     i += n;
                     continue;
                 }
@@ -673,10 +673,10 @@ fn lithuanianUpper(self: *Interpreter, s: []const u8) EvalError![]const u8 {
         }
         const seq_len: usize = if (s[i] < 0x80) 1 else (std.unicode.utf8ByteSequenceLength(s[i]) catch 1);
         const j = @min(i + seq_len, s.len);
-        try buf.appendSlice(self.arena, try unicode_case.toUpper(self.arena, s[i..j]));
+        try buf.appendSlice(allocator, try unicode_case.toUpper(allocator, s[i..j]));
         i = j;
     }
-    return buf.toOwnedSlice(self.arena);
+    return buf.toOwnedSlice(allocator);
 }
 
 /// `error.Throw` is the carrier for *any* JS exception: the thrown value lives
@@ -14495,6 +14495,29 @@ pub const Interpreter = struct {
         return stringSliceUtf16In(self.arena, s, start, end);
     }
 
+    /// The String value a multi-step builder produces. `build` may allocate
+    /// any number of intermediates; they live in a scratch arena released on
+    /// return, and only the final bytes are copied into the result cell. A
+    /// builder handed the execution arena directly would leave every
+    /// intermediate allocated for the Context's whole lifetime.
+    fn scratchBuiltStringValue(
+        self: *Interpreter,
+        comptime build: fn (std.mem.Allocator, []const u8) EvalError![]const u8,
+        s: []const u8,
+    ) EvalError!Value {
+        var scratch = self.stringScratch();
+        defer scratch.deinit();
+        return Value.strAlloc(self.arena, try build(scratch.allocator(), s));
+    }
+
+    /// Scratch storage for a formatter that allocates intermediates and
+    /// returns bytes the caller copies into a String value. The caller
+    /// `deinit`s it once the value exists; in an arena-only interpreter it
+    /// degrades to the execution arena's own lifetime, as before.
+    fn stringScratch(self: *Interpreter) std.heap.ArenaAllocator {
+        return .init(gc_mod.temporaryAllocator(self.arena));
+    }
+
     /// Canonical WTF-8 for code units `[start, end)` of `s`, owned by
     /// `allocator`. A boundary inside an astral scalar's surrogate pair emits
     /// the exact lone surrogate; nothing is allocated outside `allocator`.
@@ -20800,7 +20823,12 @@ pub const Interpreter = struct {
                 Value.str(",");
             const sep_root = try self.pushTempRoot(sep);
             defer self.restoreTempRoots(sep_root);
+            // The result bytes grow in the allocator their cell will own them
+            // through. Growing them in the execution arena left every
+            // outgrown buffer allocated for the Context's whole lifetime.
+            const output_allocator = gc_mod.temporaryAllocator(self.arena);
             var buf: std.ArrayListUnmanaged(u8) = .empty;
+            errdefer buf.deinit(output_allocator);
             const sep_len = (try self.tempRoot(sep_root, sep).asWtf8(self.arena)).len;
             // Walk the logical length: a hole reads as `undefined` (via [[Get]])
             // and — like `undefined`/`null` — renders as the empty string.
@@ -20813,7 +20841,7 @@ pub const Interpreter = struct {
                     // then throws after element 0, as V8 does, instead of
                     // walking a billion holes first (#970).
                     try self.ensureJoinSeparators(&buf, sep_len, ilen - i);
-                    try buf.appendSlice(self.arena, try self.tempRoot(sep_root, sep).asWtf8(self.arena));
+                    try buf.appendSlice(output_allocator, try self.tempRoot(sep_root, sep).asWtf8(self.arena));
                 }
                 const el = try self.arrIndexGet(self.tempRoot(roots, receiver).asObj(), i);
                 const element_root = try self.pushTempRoot(el);
@@ -20824,11 +20852,11 @@ pub const Interpreter = struct {
                         const string = try self.toStringValue(self.tempRoot(element_root, el));
                         const string_root = try self.pushTempRoot(string);
                         defer self.restoreTempRoots(string_root);
-                        try buf.appendSlice(self.arena, try self.tempRoot(string_root, string).asWtf8(self.arena));
+                        try buf.appendSlice(output_allocator, try self.tempRoot(string_root, string).asWtf8(self.arena));
                     },
                 }
             }
-            return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+            return try Value.strOwned(output_allocator, try buf.toOwnedSlice(output_allocator));
         }
         if (eq(name, "toLocaleString")) {
             const roots = operand_roots.?;
@@ -20838,12 +20866,14 @@ pub const Interpreter = struct {
             defer self.leaveArrayJoin();
             // Like join(","), but each present element is rendered via
             // ToString(? Invoke(element, "toLocaleString", « locales, options »)).
+            const output_allocator = gc_mod.temporaryAllocator(self.arena); // as in join
             var buf: std.ArrayListUnmanaged(u8) = .empty;
+            errdefer buf.deinit(output_allocator);
             var i: usize = 0;
             while (i < ilen) : (i += 1) {
                 if (i != 0) {
                     try self.ensureJoinSeparators(&buf, 1, ilen - i); // as in join
-                    try buf.append(self.arena, ',');
+                    try buf.append(output_allocator, ',');
                 }
                 const el = try self.arrIndexGet(self.tempRoot(roots, receiver).asObj(), i);
                 const element_root = try self.pushTempRoot(el);
@@ -20859,9 +20889,9 @@ pub const Interpreter = struct {
                 const string = try self.toStringValue(self.tempRoot(result_root, result));
                 const string_root = try self.pushTempRoot(string);
                 defer self.restoreTempRoots(string_root);
-                try buf.appendSlice(self.arena, try self.tempRoot(string_root, string).asWtf8(self.arena));
+                try buf.appendSlice(output_allocator, try self.tempRoot(string_root, string).asWtf8(self.arena));
             }
-            return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+            return try Value.strOwned(output_allocator, try buf.toOwnedSlice(output_allocator));
         }
         if (eq(name, "slice")) {
             const roots = operand_roots.?;
@@ -21773,7 +21803,9 @@ pub const Interpreter = struct {
             if (radix == 10) return try Value.strAlloc(self.arena, try value.numberToString(self.arena, n));
             if (std.math.isNan(n)) return Value.str("NaN");
             if (std.math.isInf(n)) return if (n < 0) Value.str("-Infinity") else Value.str("Infinity");
-            return try Value.strAlloc(self.arena, try numberToRadix(self.arena, n, radix));
+            var scratch = self.stringScratch();
+            defer scratch.deinit();
+            return try Value.strAlloc(self.arena, try numberToRadix(scratch.allocator(), n, radix));
         }
         if (eq(name, "toFixed")) {
             // ToIntegerOrInfinity(fractionDigits) runs first (can throw TypeError
@@ -21785,7 +21817,9 @@ pub const Interpreter = struct {
                 return self.throwError("RangeError", "toFixed() argument must be between 0 and 100");
             if (std.math.isNan(n) or std.math.isInf(n))
                 return try Value.strAlloc(self.arena, try value.numberToString(self.arena, n));
-            return try Value.strAlloc(self.arena, try toFixed(self.arena, n, @intFromFloat(fi)));
+            var scratch = self.stringScratch();
+            defer scratch.deinit();
+            return try Value.strAlloc(self.arena, try toFixed(scratch.allocator(), n, @intFromFloat(fi)));
         }
         if (eq(name, "toExponential")) {
             const has_arg = args.len > 0 and !args[0].isUndefined();
@@ -21800,7 +21834,9 @@ pub const Interpreter = struct {
                 if (fi < 0 or fi > 100) return self.throwError("RangeError", "toExponential() argument must be between 0 and 100");
                 frac = @intFromFloat(fi);
             }
-            return try Value.strAlloc(self.arena, try toExponentialStr(self.arena, n, frac));
+            var scratch = self.stringScratch();
+            defer scratch.deinit();
+            return try Value.strAlloc(self.arena, try toExponentialStr(scratch.allocator(), n, frac));
         }
         if (eq(name, "toPrecision")) {
             // `precision === undefined` returns ToString(x) without coercion;
@@ -21812,7 +21848,9 @@ pub const Interpreter = struct {
             if (std.math.isInf(n)) return if (n < 0) Value.str("-Infinity") else Value.str("Infinity");
             const pf = if (std.math.isNan(p)) @as(f64, 0) else @trunc(p);
             if (pf < 1 or pf > 100) return self.throwError("RangeError", "toPrecision() argument must be between 1 and 100");
-            return try Value.strAlloc(self.arena, try toPrecisionStr(self.arena, n, @intFromFloat(pf)));
+            var scratch = self.stringScratch();
+            defer scratch.deinit();
+            return try Value.strAlloc(self.arena, try toPrecisionStr(scratch.allocator(), n, @intFromFloat(pf)));
         }
         return null;
     }
@@ -22298,19 +22336,21 @@ pub const Interpreter = struct {
             if (eq(name, "toLocaleUpperCase")) {
                 const locs = try canonicalizeLocaleList(self, if (args.len > 0) args[0] else Value.undef());
                 const loc = localeListFirstOr(locs, "");
-                if (localeIsLithuanian(loc)) return try Value.strAlloc(self.arena, try lithuanianUpper(self, s));
-                if (localeIsTurkic(loc)) return try Value.strAlloc(self.arena, try turkicUpper(self, s));
+                if (localeIsLithuanian(loc)) return try self.scratchBuiltStringValue(lithuanianUpper, s);
+                if (localeIsTurkic(loc)) return try self.scratchBuiltStringValue(turkicUpper, s);
             }
-            return try Value.strAlloc(self.arena, try unicode_case.toUpper(self.arena, s));
+            const output_allocator = gc_mod.temporaryAllocator(self.arena);
+            return try Value.strOwned(output_allocator, try unicode_case.toUpper(output_allocator, s));
         }
         if (eq(name, "toLowerCase") or eq(name, "toLocaleLowerCase")) {
             if (eq(name, "toLocaleLowerCase")) {
                 const locs = try canonicalizeLocaleList(self, if (args.len > 0) args[0] else Value.undef());
                 const loc = localeListFirstOr(locs, "");
-                if (localeIsLithuanian(loc)) return try Value.strAlloc(self.arena, try lithuanianLower(self, s));
-                if (localeIsTurkic(loc)) return try Value.strAlloc(self.arena, try turkicLower(self, s));
+                if (localeIsLithuanian(loc)) return try self.scratchBuiltStringValue(lithuanianLower, s);
+                if (localeIsTurkic(loc)) return try self.scratchBuiltStringValue(turkicLower, s);
             }
-            return try Value.strAlloc(self.arena, try unicode_case.toLower(self.arena, s));
+            const output_allocator = gc_mod.temporaryAllocator(self.arena);
+            return try Value.strOwned(output_allocator, try unicode_case.toLower(output_allocator, s));
         }
         if (eq(name, "trim")) return if (s_ascii) try self.trimmedFixedWidthValue(s, s_cell, s_flat, true, true) else try Value.strAlloc(self.arena, jsTrim(s, true, true));
         if (eq(name, "split")) {
@@ -22731,7 +22771,10 @@ pub const Interpreter = struct {
                 .nfkd
             else
                 return self.throwError("RangeError", "argument does not match any normalization form");
-            return try Value.strAlloc(self.arena, try unicode_normalize.normalize(self.arena, s, nf));
+            // `normalize` frees its own intermediates, so the realm adopts
+            // the one buffer it returns.
+            const output_allocator = gc_mod.temporaryAllocator(self.arena);
+            return try Value.strOwned(output_allocator, try unicode_normalize.normalize(output_allocator, s, nf));
         }
         if (eq(name, "search")) {
             const re_obj = try self.toRegexObject(arg0(args));
@@ -27109,7 +27152,9 @@ fn bigIntToStringFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
         };
         return try Value.strAlloc(self.arena, s);
     }
-    return try Value.strAlloc(self.arena, try formatBigIntRadix(self.arena, big.bigIntValue(), radix));
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    return try Value.strAlloc(self.arena, try formatBigIntRadix(scratch.allocator(), big.bigIntValue(), radix));
 }
 
 fn bigIntValueOfFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
