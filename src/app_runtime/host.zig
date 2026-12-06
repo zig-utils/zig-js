@@ -48,6 +48,30 @@ extern "c" fn sqlite3_last_insert_rowid(db: *Sqlite3) i64;
 extern "c" fn sqlite3_errmsg(db: *Sqlite3) [*:0]const u8;
 
 extern "c" fn access(path: [*:0]const u8, mode: c_int) c_int;
+extern "c" fn truncate(path: [*:0]const u8, length: i64) c_int;
+extern "c" fn getloadavg(loadavg: [*]f64, nelem: c_int) c_int;
+extern "c" fn getuid() u32;
+extern "c" fn getgid() u32;
+const StatFsMac = extern struct {
+    f_bsize: u32,
+    f_iosize: i32,
+    f_blocks: u64,
+    f_bfree: u64,
+    f_bavail: u64,
+    f_files: u64,
+    f_ffree: u64,
+    f_fsid: [2]i32,
+    f_owner: u32,
+    f_type: u32,
+    f_flags: u32,
+    f_fssubtype: u32,
+    f_fstypename: [16]u8,
+    f_mntonname: [1024]u8,
+    f_mntfromname: [1024]u8,
+    f_flags_ext: u32,
+    f_reserved: [7]u32,
+};
+extern "c" fn statfs(path: [*:0]const u8, buf: *StatFsMac) c_int;
 extern "c" fn chdir(path: [*:0]const u8) c_int;
 extern "c" fn chmod(path: [*:0]const u8, mode: posix.mode_t) c_int;
 extern "c" fn lstat(path: [*:0]const u8, buf: *posix.Stat) c_int;
@@ -647,6 +671,31 @@ fn fsRealpathFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value 
     return try Value.strAlloc(self.arena, std.mem.sliceTo(ptr, 0));
 }
 
+fn errnoName() []const u8 {
+    const e: posix.E = @enumFromInt(posix._errno().*);
+    return switch (e) {
+        .PERM => "EPERM",
+        .ACCES => "EACCES",
+        .NOENT => "ENOENT",
+        .NOTDIR => "ENOTDIR",
+        .ISDIR => "EISDIR",
+        .EXIST => "EEXIST",
+        .NOTEMPTY => "ENOTEMPTY",
+        .BUSY => "EBUSY",
+        .INVAL => "EINVAL",
+        .ROFS => "EROFS",
+        .NOSPC => "ENOSPC",
+        else => "EIO",
+    };
+}
+
+fn throwErrno(self: *Interpreter, op: []const u8) HostError!Value {
+    const code = errnoName();
+    var buf: [128]u8 = undefined;
+    const msg = std.fmt.bufPrint(&buf, "{s}: {s} failed", .{ code, op }) catch "EIO: syscall failed";
+    return self.throwError("Error", msg);
+}
+
 fn fsStatFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
     const self = interpFrom(ctx);
     const p = try toZ(g_state.gpa, try argStr(self, args, 0));
@@ -654,7 +703,7 @@ fn fsStatFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
     const is_lstat = args.len > 1 and args[1].toBoolean();
     var st: posix.Stat = undefined;
     const rc = if (is_lstat) lstat(p.ptr, &st) else posix.stat(p.ptr, &st);
-    if (rc != 0) return self.throwError("Error", "ENOENT: stat failed");
+    if (rc != 0) return throwErrno(self, "stat");
     const fmt = st.mode & posix.S.IFMT;
     const is_file = fmt == posix.S.IFREG;
     const is_dir = fmt == posix.S.IFDIR;
@@ -668,12 +717,55 @@ fn fsStatFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
     return try Value.strAlloc(self.arena, json);
 }
 
+fn fsOpendirCheckFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
+    const self = interpFrom(ctx);
+    const p = try toZ(g_state.gpa, try argStr(self, args, 0));
+    defer g_state.gpa.free(p);
+    const dir = posix.opendir(p.ptr) orelse return throwErrno(self, "opendir");
+    _ = posix.closedir(dir);
+    return Value.undef();
+}
+
+fn fsAccessFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
+    const self = interpFrom(ctx);
+    const p = try toZ(g_state.gpa, try argStr(self, args, 0));
+    defer g_state.gpa.free(p);
+    const mode = argInt(c_int, args, 1, 0);
+    if (access(p.ptr, mode) != 0) return throwErrno(self, "access");
+    return Value.undef();
+}
+
+fn fsTruncateFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
+    const self = interpFrom(ctx);
+    const p = try toZ(g_state.gpa, try argStr(self, args, 0));
+    defer g_state.gpa.free(p);
+    const len = argInt(i64, args, 1, 0);
+    if (truncate(p.ptr, len) != 0) return throwErrno(self, "truncate");
+    return Value.undef();
+}
+
+fn fsStatfsFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
+    const self = interpFrom(ctx);
+    const p = try toZ(g_state.gpa, try argStr(self, args, 0));
+    defer g_state.gpa.free(p);
+    if (builtin.os.tag == .macos) {
+        var sfs: StatFsMac = undefined;
+        if (statfs(p.ptr, &sfs) != 0) return throwErrno(self, "statfs");
+        const json = std.fmt.allocPrint(g_state.gpa, "{{\"bsize\":{d},\"blocks\":{d},\"bfree\":{d},\"bavail\":{d},\"files\":{d},\"ffree\":{d}}}", .{
+            sfs.f_bsize, sfs.f_blocks, sfs.f_bfree, sfs.f_bavail, sfs.f_files, sfs.f_ffree,
+        }) catch return error.OutOfMemory;
+        defer g_state.gpa.free(json);
+        return try Value.strAlloc(self.arena, json);
+    }
+    return Value.str("{\"bsize\":4096,\"blocks\":0,\"bfree\":0,\"bavail\":0,\"files\":0,\"ffree\":0}");
+}
+
 fn fsReaddirFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
     const self = interpFrom(ctx);
     const p = try argStr(self, args, 0);
     const pz = try toZ(g_state.gpa, p);
     defer g_state.gpa.free(pz);
-    const dir = posix.opendir(pz.ptr) orelse return self.throwError("Error", "ENOENT: opendir failed");
+    const dir = posix.opendir(pz.ptr) orelse return throwErrno(self, "opendir");
     defer _ = posix.closedir(dir);
     var out: std.ArrayListUnmanaged(u8) = .empty;
     defer out.deinit(g_state.gpa);
@@ -761,6 +853,34 @@ fn osUptimeFn(_: *anyopaque, _: Value, _: []const Value) HostError!Value {
         }
     }
     return Value.num(0);
+}
+
+fn osLoadavgFn(ctx: *anyopaque, _: Value, _: []const Value) HostError!Value {
+    const self = interpFrom(ctx);
+    var av = [3]f64{ 0, 0, 0 };
+    _ = getloadavg(&av, 3);
+    const json = std.fmt.allocPrint(g_state.gpa, "[{d:.4},{d:.4},{d:.4}]", .{ av[0], av[1], av[2] }) catch return error.OutOfMemory;
+    defer g_state.gpa.free(json);
+    return try Value.strAlloc(self.arena, json);
+}
+
+fn osUserInfoFn(ctx: *anyopaque, _: Value, _: []const Value) HostError!Value {
+    const self = interpFrom(ctx);
+    const user = if (posix.getenv("USER")) |u| std.mem.sliceTo(u, 0) else "user";
+    const home = if (posix.getenv("HOME")) |h| std.mem.sliceTo(h, 0) else "/";
+    const shell = if (posix.getenv("SHELL")) |s| std.mem.sliceTo(s, 0) else "/bin/zsh";
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(g_state.gpa);
+    try out.appendSlice(g_state.gpa, "{\"username\":");
+    try jsonEscapeAppend(g_state.gpa, &out, user);
+    try out.appendSlice(g_state.gpa, ",\"homedir\":");
+    try jsonEscapeAppend(g_state.gpa, &out, home);
+    try out.appendSlice(g_state.gpa, ",\"shell\":");
+    try jsonEscapeAppend(g_state.gpa, &out, shell);
+    const ids = std.fmt.allocPrint(g_state.gpa, ",\"uid\":{d},\"gid\":{d}}}", .{ getuid(), getgid() }) catch return error.OutOfMemory;
+    defer g_state.gpa.free(ids);
+    try out.appendSlice(g_state.gpa, ids);
+    return try Value.strAlloc(self.arena, out.items);
 }
 
 // --- Crypto (Zig std.crypto) ---
@@ -2099,6 +2219,10 @@ pub fn install(js_ctx: *js.Context, state: *RuntimeState) !void {
         .{ "fsChmod", 2, fsChmodFn },
         .{ "fsRealpath", 1, fsRealpathFn },
         .{ "fsStat", 2, fsStatFn },
+        .{ "fsOpendirCheck", 1, fsOpendirCheckFn },
+        .{ "fsAccess", 2, fsAccessFn },
+        .{ "fsTruncate", 2, fsTruncateFn },
+        .{ "fsStatfs", 1, fsStatfsFn },
         .{ "fsReaddir", 1, fsReaddirFn },
         .{ "osHomedir", 0, osHomedirFn },
         .{ "osTmpdir", 0, osTmpdirFn },
@@ -2108,6 +2232,8 @@ pub fn install(js_ctx: *js.Context, state: *RuntimeState) !void {
         .{ "osFreemem", 0, osFreememFn },
         .{ "osCpuCount", 0, osCpuCountFn },
         .{ "osUptime", 0, osUptimeFn },
+        .{ "osLoadavg", 0, osLoadavgFn },
+        .{ "osUserInfo", 0, osUserInfoFn },
         .{ "cryptoSha256Hex", 1, cryptoSha256HexFn },
         .{ "cryptoSha256Base64", 1, cryptoSha256Base64Fn },
         .{ "cryptoSha256Create", 0, cryptoSha256CreateFn },

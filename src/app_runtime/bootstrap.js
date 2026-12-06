@@ -351,9 +351,20 @@
       isSymbolicLink: () => info.isSymlink,
     };
   }
+  function rethrowErrno(err, pathStr) {
+    const msg = err && typeof err.message === 'string' ? err.message : String(err);
+    const m = /^([A-Z0-9_]+):/.exec(msg);
+    const wrapped = err instanceof Error ? err : new Error(msg);
+    if (m && !wrapped.code) wrapped.code = m[1];
+    if (pathStr !== undefined && !wrapped.path) wrapped.path = String(pathStr);
+    throw wrapped;
+  }
+  function callFs(fn, pathStr) {
+    try { return fn(); } catch (err) { rethrowErrno(err, pathStr); }
+  }
   const fsMod = {
     existsSync: (p) => z.fsExists(String(p)),
-    readFileSync: (p, opts) => {
+    readFileSync: (p, opts) => callFs(() => {
       const enc = typeof opts === 'string' ? opts : opts?.encoding;
       if (enc) return z.fsReadFile(String(p));
       const filePath = String(p);
@@ -363,55 +374,121 @@
       const out = Buffer.allocUnsafe(size);
       const n = z.fsReadInto(filePath, 0, out, 0, size);
       return n === size ? out : out.subarray(0, n);
-    },
-    writeFileSync: (p, data) => {
+    }, p),
+    writeFileSync: (p, data) => callFs(() => {
       if (typeof data === 'string') {
         z.fsWriteFile(String(p), data);
       } else {
         const buf = ArrayBuffer.isView(data) ? data : Buffer.from(data);
         z.fsWriteFrom(String(p), buf, 0, buf.byteLength, false);
       }
-    },
-    appendFileSync: (p, data) => {
+    }, p),
+    appendFileSync: (p, data) => callFs(() => {
       if (typeof data === 'string') {
         z.fsAppendFile(String(p), data);
       } else {
         const buf = ArrayBuffer.isView(data) ? data : Buffer.from(data);
         z.fsWriteFrom(String(p), buf, 0, buf.byteLength, true);
       }
-    },
-    mkdirSync: (p, opts) => z.fsMkdir(String(p), Boolean(opts && opts.recursive)),
-    rmSync: (p, opts) => z.fsRm(String(p), Boolean(opts && opts.recursive), Boolean(opts && opts.force)),
-    rmdirSync: (p) => z.fsRmdir(String(p)),
+    }, p),
+    mkdirSync: (p, opts) => callFs(() => z.fsMkdir(String(p), Boolean(opts && opts.recursive)), p),
+    rmSync: (p, opts) => callFs(() => z.fsRm(String(p), Boolean(opts && opts.recursive), Boolean(opts && opts.force)), p),
+    rmdirSync: (p) => callFs(() => z.fsRmdir(String(p)), p),
     utimesSync: () => {},
-    unlinkSync: (p) => z.fsUnlink(String(p)),
-    renameSync: (a, b) => z.fsRename(String(a), String(b)),
-    copyFileSync: (a, b) => z.fsCopyFile(String(a), String(b)),
-    chmodSync: (p, mode) => z.fsChmod(String(p), Number(mode)),
-    realpathSync: (p) => z.fsRealpath(String(p)),
-    statSync: (p) => wrapStat(z.fsStat(String(p), false)),
-    lstatSync: (p) => wrapStat(z.fsStat(String(p), true)),
-    accessSync: (p) => { if (!z.fsExists(String(p))) throw new Error(`ENOENT: ${p}`); },
-    mkdtempSync: (prefix) => {
+    unlinkSync: (p) => callFs(() => z.fsUnlink(String(p)), p),
+    renameSync: (a, b) => callFs(() => z.fsRename(String(a), String(b)), a),
+    copyFileSync: (a, b) => callFs(() => z.fsCopyFile(String(a), String(b)), a),
+    chmodSync: (p, mode) => callFs(() => z.fsChmod(String(p), Number(mode)), p),
+    realpathSync: (p) => callFs(() => z.fsRealpath(String(p)), p),
+    statSync: (p) => callFs(() => wrapStat(z.fsStat(String(p), false)), p),
+    lstatSync: (p) => callFs(() => wrapStat(z.fsStat(String(p), true)), p),
+    statfsSync: (p) => callFs(() => JSON.parse(z.fsStatfs(String(p))), p),
+    accessSync: (p, mode = 0) => callFs(() => z.fsAccess(String(p), Number(mode) || 0), p),
+    opendirSync: (p) => callFs(() => {
+      const dirPath = String(p);
+      z.fsOpendirCheck(dirPath);
+      let entries = null;
+      let idx = 0;
+      let closed = false;
+      const load = () => {
+        if (entries === null) {
+          entries = JSON.parse(z.fsReaddir(dirPath)).map((e) => ({
+            name: e.name,
+            isFile: () => e.type === 'file',
+            isDirectory: () => e.type === 'dir',
+            isSymbolicLink: () => e.type === 'symlink',
+          }));
+        }
+      };
+      return {
+        path: dirPath,
+        readSync() {
+          if (closed) return null;
+          load();
+          return idx < entries.length ? entries[idx++] : null;
+        },
+        async read() { return this.readSync(); },
+        closeSync() { closed = true; entries = null; },
+        async close() { closed = true; entries = null; },
+        [Symbol.asyncIterator]() {
+          const self = this;
+          return {
+            async next() {
+              const v = self.readSync();
+              if (v === null) { self.closeSync(); return { done: true, value: undefined }; }
+              return { done: false, value: v };
+            },
+          };
+        },
+      };
+    }, p),
+    mkdtempSync: (prefix) => callFs(() => {
       const dir = String(prefix) + z.cryptoRandomBytesHex(6);
       z.fsMkdir(dir, true);
       return dir;
-    },
+    }, prefix),
     constants: { F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1 },
-    openSync: (p) => {
+    openSync: (p, flags = 'r') => callFs(() => {
       const filePath = String(p);
-      z.fsStat(filePath, false);
+      const fl = String(flags || 'r');
+      if (fl.includes('w') || fl.includes('a')) {
+        if (!z.fsExists(filePath)) z.fsWriteFile(filePath, '');
+      } else {
+        z.fsStat(filePath, false);
+      }
       const id = ++_nextFd;
       _openFds.set(id, { path: filePath, pos: 0 });
       return id;
-    },
+    }, p),
     readSync: (fd, buf, offset, length, position) => {
       const entry = _openFds.get(fd);
       if (!entry) return 0;
       const start = position === null || position === undefined ? entry.pos : position;
-      const count = z.fsReadInto(entry.path, start, buf, offset || 0, length);
+      const count = callFs(() => z.fsReadInto(entry.path, start, buf, offset || 0, length), entry.path);
       entry.pos = start + count;
       return count;
+    },
+    writeSync: (fd, buf, offset = 0, length, position) => {
+      const entry = _openFds.get(fd);
+      if (!entry) return 0;
+      const bytes = typeof buf === 'string' ? Buffer.from(buf, 'utf8') : (ArrayBuffer.isView(buf) ? buf : Buffer.from(buf));
+      const off = offset || 0;
+      const len = length === undefined ? (bytes.byteLength - off) : length;
+      const append = position === null || position === undefined ? entry.pos > 0 : position > 0;
+      const written = callFs(() => z.fsWriteFrom(entry.path, bytes, off, len, append), entry.path);
+      entry.pos = (position === null || position === undefined ? entry.pos : position) + written;
+      return written;
+    },
+    fstatSync: (fd) => {
+      const entry = _openFds.get(fd);
+      if (!entry) throw Object.assign(new Error('EBADF: bad file descriptor'), { code: 'EBADF' });
+      return fsMod.statSync(entry.path);
+    },
+    fsyncSync: () => {},
+    ftruncateSync: (fd, len = 0) => {
+      const entry = _openFds.get(fd);
+      if (!entry) return;
+      callFs(() => z.fsTruncate(entry.path, Number(len) || 0), entry.path);
     },
     closeSync: (fd) => { _openFds.delete(fd); },
     createReadStream: (p, opts = {}) => {
@@ -531,7 +608,7 @@
       return stream;
     },
     watch: () => ({ close() {} }),
-    readdirSync: (p, opts) => {
+    readdirSync: (p, opts) => callFs(() => {
       const entries = JSON.parse(z.fsReaddir(String(p)));
       if (opts && opts.withFileTypes) {
         return entries.map((e) => ({
@@ -542,21 +619,37 @@
         }));
       }
       return entries.map((e) => e.name);
-    },
+    }, p),
   };
   fsMod.promises = {
     readFile: async (p, o) => fsMod.readFileSync(p, o),
     writeFile: async (p, d) => fsMod.writeFileSync(p, d),
     mkdir: async (p, o) => fsMod.mkdirSync(p, o),
+    mkdtemp: async (p) => fsMod.mkdtempSync(p),
     rm: async (p, o) => fsMod.rmSync(p, o),
+    rmdir: async (p) => fsMod.rmdirSync(p),
     unlink: async (p) => fsMod.unlinkSync(p),
     rename: async (a, b) => fsMod.renameSync(a, b),
     copyFile: async (a, b) => fsMod.copyFileSync(a, b),
+    chmod: async (p, m) => fsMod.chmodSync(p, m),
     readdir: async (p, o) => fsMod.readdirSync(p, o),
     stat: async (p) => fsMod.statSync(p),
     lstat: async (p) => fsMod.lstatSync(p),
+    statfs: async (p) => fsMod.statfsSync(p),
     realpath: async (p) => fsMod.realpathSync(p),
-    access: async (p) => fsMod.accessSync(p),
+    access: async (p, m) => fsMod.accessSync(p, m),
+    open: async (p, flags = 'r') => {
+      const fd = fsMod.openSync(p, flags);
+      return {
+        fd,
+        stat: async () => fsMod.fstatSync(fd),
+        read: async (buf, off, len, pos) => ({ bytesRead: fsMod.readSync(fd, buf, off, len, pos), buffer: buf }),
+        write: async (buf, off, len, pos) => ({ bytesWritten: fsMod.writeSync(fd, buf, off, len, pos), buffer: buf }),
+        sync: async () => fsMod.fsyncSync(fd),
+        truncate: async (len = 0) => fsMod.ftruncateSync(fd, len),
+        close: async () => fsMod.closeSync(fd),
+      };
+    },
   };
   fsMod.default = fsMod;
 
@@ -573,13 +666,14 @@
     totalmem: () => z.osTotalmem(),
     freemem: () => z.osFreemem(),
     release: () => z.osRelease(),
-    loadavg: () => [0, 0, 0],
+    loadavg: () => JSON.parse(z.osLoadavg()),
+    networkInterfaces: () => ({}),
     cpus: () => Array.from({ length: Math.max(1, z.osCpuCount()) }, () => ({
       model: 'Apple Silicon',
       speed: 3200,
       times: { user: 1000, nice: 0, sys: 500, idle: 8500, irq: 0 },
     })),
-    userInfo: () => ({ username: procObj.env.USER || 'user', homedir: z.osHomedir() }),
+    userInfo: () => JSON.parse(z.osUserInfo()),
   };
   osMod.default = osMod;
 
@@ -631,6 +725,16 @@
   const cryptoMod = {
     randomUUID: () => z.cryptoRandomUUID(),
     randomBytes: (n) => Buffer.from(z.cryptoRandomBytesHex(Number(n)), 'hex'),
+    randomFillSync: (buf, offset = 0, size) => {
+      const target = buf instanceof Uint8Array ? buf : new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+      const off = Math.max(0, offset | 0);
+      const len = Math.min(size === undefined ? target.length - off : (size | 0), target.length - off);
+      if (len > 0) {
+        const rnd = Buffer.from(z.cryptoRandomBytesHex(len), 'hex');
+        target.set(rnd.subarray(0, len), off);
+      }
+      return buf;
+    },
     createHash: (alg) => {
       if (String(alg).toLowerCase() !== 'sha256') throw new Error(`Unsupported hash algorithm: ${alg}`);
       const id = z.cryptoSha256Create();
@@ -694,13 +798,23 @@
     const queue = [];
     const waiters = [];
     let closed = fd < 0;
+    let encoding = null;
+    let decoder = null;
+    const decodeChunk = (buf) => {
+      if (!encoding) return buf;
+      if (encoding === 'utf8' || encoding === 'utf-8') {
+        if (!decoder) decoder = new TextDecoder('utf-8');
+        return decoder.decode(buf, { stream: true });
+      }
+      return buf.toString(encoding);
+    };
     const pipeObj = {
       fd,
       closed,
       emitter,
       pushChunk(buf) {
         if (emitter.listenerCount('data') > 0) {
-          try { emitter.emit('data', buf); } catch {}
+          try { emitter.emit('data', decodeChunk(buf)); } catch {}
         }
         if (waiters.length > 0) {
           const w = waiters.shift();
@@ -713,6 +827,10 @@
         if (pipeObj.closed) return;
         pipeObj.closed = true;
         _activePipes.delete(pipeObj);
+        if (decoder && emitter.listenerCount('data') > 0) {
+          const tail = decoder.decode();
+          if (tail) { try { emitter.emit('data', tail); } catch {} }
+        }
         while (waiters.length > 0) {
           const w = waiters.shift();
           w({ done: true, value: undefined });
@@ -730,11 +848,19 @@
     };
 
     const stream = {
+      setEncoding: (enc) => {
+        encoding = enc ? String(enc).toLowerCase() : null;
+        decoder = (encoding === 'utf8' || encoding === 'utf-8') ? new TextDecoder('utf-8') : null;
+        return stream;
+      },
+      resume: () => stream,
+      pause: () => stream,
+      destroy: () => { if (pipeObj.fd > 2 && !pipeObj.closed) { z.fdClose(pipeObj.fd); pipeObj.finish(); } return stream; },
       on: (ev, fn) => {
         emitter.on(ev, fn);
         if (ev === 'data' && queue.length > 0) {
           while (queue.length > 0) {
-            try { emitter.emit('data', queue.shift()); } catch {}
+            try { emitter.emit('data', decodeChunk(queue.shift())); } catch {}
           }
         }
         if ((ev === 'end' || ev === 'close') && pipeObj.closed) {
