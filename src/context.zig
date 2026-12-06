@@ -49723,3 +49723,76 @@ test "legacy RegExp statics persist across Context.evaluate calls and collection
     );
     try std.testing.expect(second.isBoolean() and second.asBool());
 }
+
+test "multi-argument toStringWtf8 builtins keep first coerced string alive across GC" {
+    try runAllocationHeavyWitness(multiArgToStringWtf8SurvivesGc);
+}
+
+fn multiArgToStringWtf8SurvivesGc(allocator: std.mem.Allocator) anyerror!void {
+    const ctx = try Context.createWith(allocator, .{
+        .enable_gc = true,
+        .enable_jit = false,
+        .heap_limit_bytes = 4 * 1024 * 1024,
+    });
+    defer ctx.destroy();
+
+    const before = ctx.runtimeHeapAccounting().collections;
+    const verdict = try ctx.evaluate(
+        \\function churn() { var junk; for (var i = 0; i < 400; i++) junk = "z".repeat(4500 + (i % 13)) + i; }
+        \\function fresh(prefix) { return prefix + "a".repeat(2500) + String(Date.now() % 1); }
+        \\
+        \\// 1. Error.prototype.toString: `name` stays live while `message` coerces + triggers GC
+        \\var errObj = {
+        \\  get name() { return fresh("Err"); },
+        \\  get message() { churn(); churn(); return "msg"; }
+        \\};
+        \\var errOk = Error.prototype.toString.call(errObj) === fresh("Err") + ": msg";
+        \\
+        \\// 2. RegExp.prototype.compile: `pattern` stays live while `flags` coerces + triggers GC
+        \\var rx = /x/;
+        \\var patShort = "p" + "a".repeat(200) + String(Date.now() % 1);
+        \\rx.compile({ toString() { return "p" + "a".repeat(200) + String(Date.now() % 1); } }, { toString() { churn(); churn(); return "i"; } });
+        \\var compileOk = rx.source === patShort && rx.flags === "i";
+        \\
+        \\// 3. String.prototype.replaceAll: `pat` stays live while `repl` coerces + triggers GC
+        \\var needle = fresh("n");
+        \\var hay = "A" + needle + "B" + needle + "C";
+        \\var repAll = hay.replaceAll({ toString() { return fresh("n"); } }, { toString() { churn(); churn(); return "X"; } });
+        \\var repAllOk = repAll === "AXBXC";
+        \\
+        \\// 4. RegExp.prototype[@@replace]: `replace_string` stays live across exec + GC
+        \\var rxRep = "hello_world".replace(/world/g, { toString() { return fresh("R"); } });
+        \\churn();
+        \\var rxRepOk = rxRep === "hello_" + fresh("R");
+        \\
+        \\// 5. Intl.Collator.prototype.compare: first arg stays live while second triggers GC
+        \\var cmp = new Intl.Collator("en").compare(
+        \\  { toString() { return fresh("c"); } },
+        \\  { toString() { churn(); churn(); return fresh("c"); } }
+        \\);
+        \\var cmpOk = cmp === 0;
+        \\
+        \\// 6. new DOMException: message stays live while name triggers GC
+        \\var dom = new DOMException(
+        \\  { toString() { return fresh("dm"); } },
+        \\  { toString() { churn(); churn(); return "AbortError"; } }
+        \\);
+        \\var domOk = dom.message === fresh("dm") && dom.name === "AbortError";
+        \\
+        \\// 7. new URL: input stays live while base triggers GC
+        \\var u = new URL(
+        \\  { toString() { return "/" + fresh("u"); } },
+        \\  { toString() { churn(); churn(); return "https://example.com"; } }
+        \\);
+        \\var urlOk = u.pathname === "/" + fresh("u");
+        \\
+        \\// 8. URLSearchParams.append: key stays live while value triggers GC
+        \\var usp = new URLSearchParams();
+        \\usp.append({ toString() { return fresh("k"); } }, { toString() { churn(); churn(); return "v"; } });
+        \\var uspOk = usp.get(fresh("k")) === "v";
+        \\
+        \\[errOk, compileOk, repAllOk, rxRepOk, cmpOk, domOk, urlOk, uspOk].join(",");
+    );
+    try std.testing.expectEqualStrings("true,true,true,true,true,true,true,true", verdict.asStr());
+    try std.testing.expect(ctx.runtimeHeapAccounting().collections > before);
+}

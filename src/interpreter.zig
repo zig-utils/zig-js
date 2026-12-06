@@ -12106,6 +12106,15 @@ pub const Interpreter = struct {
         return v.toString(self.arena);
     }
 
+    /// Like `toStringWtf8`, but publishes the coerced String cell into an
+    /// active `OperandRoots` slot before borrowing its WTF-8 bytes so a later
+    /// callback or allocation cannot collect the backing cell (#1137).
+    fn toStringWtf8Rooted(self: *Interpreter, v: Value, slot: *Value) EvalError![]const u8 {
+        const s = try self.toStringValue(v);
+        slot.* = s;
+        return try s.asWtf8(self.arena);
+    }
+
     /// ToNumber(v): runs `[Symbol.toPrimitive]`/`valueOf`/`toString` for an
     /// object (propagating throws), and a TypeError for a Symbol.
     pub fn toNumberV(self: *Interpreter, v: Value) EvalError!f64 {
@@ -14067,6 +14076,10 @@ pub const Interpreter = struct {
             }
             var pattern: []const u8 = "";
             var flags: []const u8 = "";
+            var compile_roots_buf = [_]Value{ Value.undef(), Value.undef() };
+            var compile_roots = OperandRoots{ .values = &compile_roots_buf, .previous = self.gc_operand_roots };
+            self.gc_operand_roots = &compile_roots;
+            defer self.gc_operand_roots = compile_roots.previous;
             const pattern_v = if (args.len > 0) args[0] else Value.undef();
             const flags_v = if (args.len > 1) args[1] else Value.undef();
             if (pattern_v.isObject() and pattern_v.asObj().behavior.is_regex) {
@@ -14074,8 +14087,8 @@ pub const Interpreter = struct {
                 pattern = pattern_v.asObj().regexSource();
                 flags = pattern_v.asObj().regexFlags();
             } else {
-                if (!pattern_v.isUndefined()) pattern = try self.toStringWtf8(pattern_v);
-                if (!flags_v.isUndefined()) flags = try self.toStringWtf8(flags_v);
+                if (!pattern_v.isUndefined()) pattern = try self.toStringWtf8Rooted(pattern_v, &compile_roots_buf[0]);
+                if (!flags_v.isUndefined()) flags = try self.toStringWtf8Rooted(flags_v, &compile_roots_buf[1]);
             }
             try self.validateRegExpFlags(flags);
             const source = if (pattern.len == 0) "(?:)" else pattern;
@@ -15295,8 +15308,12 @@ pub const Interpreter = struct {
 
     fn regexpReplace(self: *Interpreter, rx: Value, s: []const u8, replace_value: Value) EvalError!Value {
         if (!isRegExpObjectValue(rx)) return self.throwError("TypeError", "RegExp.prototype.@@replace requires that |this| be an Object");
+        var replace_roots_buf = [_]Value{ Value.undef(), Value.undef(), Value.undef() };
+        var replace_roots = OperandRoots{ .values = &replace_roots_buf, .previous = self.gc_operand_roots };
+        self.gc_operand_roots = &replace_roots;
+        defer self.gc_operand_roots = replace_roots.previous;
         const functional_replace = replace_value.isCallable();
-        const replace_string = if (functional_replace) "" else try self.toStringWtf8(replace_value);
+        const replace_string = if (functional_replace) "" else try self.toStringWtf8Rooted(replace_value, &replace_roots_buf[0]);
         const flags = try regexpFlagsOf(self, rx);
         const global = std.mem.indexOfScalar(u8, flags, 'g') != null;
         const full_unicode = global and (std.mem.indexOfScalar(u8, flags, 'u') != null or std.mem.indexOfScalar(u8, flags, 'v') != null);
@@ -15346,7 +15363,7 @@ pub const Interpreter = struct {
         for (results.items) |result| {
             const length = toLen(try self.toNumberV(try self.getProperty(result, "length")));
             const captures_len = if (length == 0) 0 else length - 1;
-            const matched = try self.toStringWtf8(try self.getProperty(result, "0"));
+            const matched = try self.toStringWtf8Rooted(try self.getProperty(result, "0"), &replace_roots_buf[1]);
             const position = @min(toLen(try self.toNumberV(try self.getProperty(result, "index"))), string_len);
 
             var captures: std.ArrayListUnmanaged(Value) = .empty;
@@ -15370,7 +15387,7 @@ pub const Interpreter = struct {
                 try call_args.append(self.arena, Value.num(@floatFromInt(position)));
                 try call_args.append(self.arena, self.tempRoot(exec_input_root, exec_input));
                 if (!named_captures.isUndefined()) try call_args.append(self.arena, named_captures);
-                replacement = try self.toStringWtf8(try self.callValue(replace_value, call_args.items));
+                replacement = try self.toStringWtf8Rooted(try self.callValue(replace_value, call_args.items), &replace_roots_buf[2]);
             } else {
                 const substitution_groups: Value = if (named_captures.isUndefined())
                     Value.undef()
@@ -22627,6 +22644,10 @@ pub const Interpreter = struct {
             const all = eq(name, "replaceAll");
             const repl_val = arg(args, 1);
             const is_func = repl_val.isCallable();
+            var str_repl_roots_buf = [_]Value{ Value.undef(), Value.undef(), Value.undef() };
+            var str_repl_roots = OperandRoots{ .values = &str_repl_roots_buf, .previous = self.gc_operand_roots };
+            self.gc_operand_roots = &str_repl_roots;
+            defer self.gc_operand_roots = str_repl_roots.previous;
             const a = self.arena;
             var buf: std.ArrayListUnmanaged(u8) = .empty;
 
@@ -22638,7 +22659,7 @@ pub const Interpreter = struct {
                 var program = try self.compileRegex(ro);
                 defer program.release();
                 const re = program.program();
-                const template: []const u8 = if (is_func) "" else try self.toStringWtf8(repl_val);
+                const template: []const u8 = if (is_func) "" else try self.toStringWtf8Rooted(repl_val, &str_repl_roots_buf[0]);
                 var last: usize = 0; // end of the last copied region
                 var search: usize = 0; // absolute scan cursor
                 while (search <= s.len) {
@@ -22670,8 +22691,8 @@ pub const Interpreter = struct {
             }
 
             // String pattern: replace the first occurrence (or all for replaceAll).
-            const pat = try self.toStringWtf8(arg0(args));
-            const template: []const u8 = if (is_func) "" else try self.toStringWtf8(repl_val);
+            const pat = try self.toStringWtf8Rooted(arg0(args), &str_repl_roots_buf[0]);
+            const template: []const u8 = if (is_func) "" else try self.toStringWtf8Rooted(repl_val, &str_repl_roots_buf[1]);
             const s_len = stringLengthForAccess(s, s_ascii, s_cell);
             const pat_len = utf16LenOfString(pat);
             const scratch = self.scratch_allocator orelse self.arena;
@@ -22701,7 +22722,7 @@ pub const Interpreter = struct {
                 try appendUtf16SliceFrom(&buf, a, s, &slice_cursor, end_of_last_match, position);
                 if (is_func) {
                     const r = try self.callValue(repl_val, &.{ matched_value, Value.num(@floatFromInt(position)), source_value });
-                    try buf.appendSlice(a, try self.toStringWtf8(r));
+                    try buf.appendSlice(a, try self.toStringWtf8Rooted(r, &str_repl_roots_buf[2]));
                 } else {
                     try self.getSubstitutionValues(&buf, template, pat, s, position, &.{}, Value.undef());
                 }
@@ -26093,10 +26114,14 @@ fn errorToStringFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
         return self.throwError("TypeError", "Error.prototype.toString called on a non-object");
     // ToString(name)/ToString(message) run ToPrimitive (throwing for a Symbol and
     // propagating an abrupt valueOf/toString).
+    var err_roots_buf = [_]Value{ Value.undef(), Value.undef() };
+    var err_roots = OperandRoots{ .values = &err_roots_buf, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &err_roots;
+    defer self.gc_operand_roots = err_roots.previous;
     const name_v = try self.getProperty(this, "name");
-    const name = if (name_v.isUndefined()) "Error" else try self.toStringWtf8(name_v);
+    const name = if (name_v.isUndefined()) "Error" else try self.toStringWtf8Rooted(name_v, &err_roots_buf[0]);
     const msg_v = try self.getProperty(this, "message");
-    const msg = if (msg_v.isUndefined()) "" else try self.toStringWtf8(msg_v);
+    const msg = if (msg_v.isUndefined()) "" else try self.toStringWtf8Rooted(msg_v, &err_roots_buf[1]);
     if (name.len == 0) return try Value.strAlloc(self.arena, msg);
     if (msg.len == 0) return try Value.strAlloc(self.arena, name);
     return try Value.strOwned(self.arena, try std.mem.concat(self.arena, u8, &.{ name, ": ", msg }));
@@ -30160,7 +30185,11 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
     if (eq(name, "join")) {
         // The separator coerces once (it can resize the buffer); each element is
         // then read length-aware — an index now out of bounds joins as "".
-        const sep = if (args.len > 0 and !args[0].isUndefined()) try self.toStringWtf8(args[0]) else ",";
+        var sep_root = [_]Value{Value.undef()};
+        var sep_roots = OperandRoots{ .values = &sep_root, .previous = self.gc_operand_roots };
+        self.gc_operand_roots = &sep_roots;
+        defer self.gc_operand_roots = sep_roots.previous;
+        const sep = if (args.len > 0 and !args[0].isUndefined()) try self.toStringWtf8Rooted(args[0], &sep_root[0]) else ",";
         var buf: std.ArrayListUnmanaged(u8) = .empty;
         var i: usize = 0;
         while (i < len) : (i += 1) {
@@ -37718,8 +37747,12 @@ fn intlCollatorCompareFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject()) return self.throwError("TypeError", "Intl.Collator.prototype.compare on incompatible receiver");
     const data = this.asObj().intlCollatorData() orelse return self.throwError("TypeError", "Intl.Collator.prototype.compare on incompatible receiver");
-    const x = try self.toStringWtf8(if (args.len > 0) args[0] else Value.undef());
-    const y = try self.toStringWtf8(if (args.len > 1) args[1] else Value.undef());
+    var cmp_roots_buf = [_]Value{ Value.undef(), Value.undef() };
+    var cmp_roots = OperandRoots{ .values = &cmp_roots_buf, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &cmp_roots;
+    defer self.gc_operand_roots = cmp_roots.previous;
+    const x = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), &cmp_roots_buf[0]);
+    const y = try self.toStringWtf8Rooted(if (args.len > 1) args[1] else Value.undef(), &cmp_roots_buf[1]);
     return Value.num(try collatorCompareStrings(self, x, y, data.*));
 }
 
@@ -51863,8 +51896,12 @@ fn domExceptionConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) 
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'DOMException': Please use the 'new' operator");
-    const message = if (args.len > 0 and !args[0].isUndefined()) try self.toStringWtf8(args[0]) else "";
-    const name = if (args.len > 1 and !args[1].isUndefined()) try self.toStringWtf8(args[1]) else "Error";
+    var dom_roots_buf = [_]Value{ Value.undef(), Value.undef() };
+    var dom_roots = OperandRoots{ .values = &dom_roots_buf, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &dom_roots;
+    defer self.gc_operand_roots = dom_roots.previous;
+    const message = if (args.len > 0 and !args[0].isUndefined()) try self.toStringWtf8Rooted(args[0], &dom_roots_buf[0]) else "";
+    const name = if (args.len > 1 and !args[1].isUndefined()) try self.toStringWtf8Rooted(args[1], &dom_roots_buf[1]) else "Error";
     return self.makeDOMException(name, message);
 }
 
@@ -52965,10 +53002,14 @@ fn urlConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'URL': Please use the 'new' operator");
-    const input = try self.toStringWtf8(if (args.len > 0) args[0] else Value.undef());
+    var url_roots_buf = [_]Value{ Value.undef(), Value.undef() };
+    var url_roots = OperandRoots{ .values = &url_roots_buf, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &url_roots;
+    defer self.gc_operand_roots = url_roots.previous;
+    const input = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), &url_roots_buf[0]);
     var base: ?UrlParts = null;
     if (args.len > 1 and !args[1].isUndefined()) {
-        const bs = try self.toStringWtf8(args[1]);
+        const bs = try self.toStringWtf8Rooted(args[1], &url_roots_buf[1]);
         base = (try urlParse(self.arena, bs, null)) orelse return self.throwError("TypeError", "Invalid base URL");
     }
     const parts = (try urlParse(self.arena, input, base)) orelse return self.throwError("TypeError", "Invalid URL");
@@ -53173,10 +53214,14 @@ fn urlSetter(comptime which: []const u8) value.NativeFn {
 fn urlCanParseFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const input = try self.toStringWtf8(if (args.len > 0) args[0] else Value.undef());
+    var url_roots_buf = [_]Value{ Value.undef(), Value.undef() };
+    var url_roots = OperandRoots{ .values = &url_roots_buf, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &url_roots;
+    defer self.gc_operand_roots = url_roots.previous;
+    const input = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), &url_roots_buf[0]);
     var base: ?UrlParts = null;
     if (args.len > 1 and !args[1].isUndefined()) {
-        base = (try urlParse(self.arena, try self.toStringWtf8(args[1]), null)) orelse return Value.boolVal(false);
+        base = (try urlParse(self.arena, try self.toStringWtf8Rooted(args[1], &url_roots_buf[1]), null)) orelse return Value.boolVal(false);
     }
     return Value.boolVal((try urlParse(self.arena, input, base)) != null);
 }
@@ -54432,10 +54477,14 @@ fn urlSearchParamsConstructorFn(ctx: *anyopaque, this: Value, args: []const Valu
     const pairs = allocation.pairs;
     const init = if (args.len > 0) args[0] else Value.undef();
     if (init.isObject() and init.asObj().is_array) {
+        var pair_roots_buf = [_]Value{ Value.undef(), Value.undef() };
+        var pair_roots = OperandRoots{ .values = &pair_roots_buf, .previous = self.gc_operand_roots };
+        self.gc_operand_roots = &pair_roots;
+        defer self.gc_operand_roots = pair_roots.previous;
         for (try init.asObj().internalElementsSnapshot(self.arena)) |entry| {
             if (!entry.isObject()) return self.throwError("TypeError", "URLSearchParams init sequence entry must be a pair");
-            const k = try self.toStringWtf8(if (entry.asObj().elementAt(0)) |x| x else Value.undef());
-            const v = try self.toStringWtf8(if (entry.asObj().elementAt(1)) |x| x else Value.undef());
+            const k = try self.toStringWtf8Rooted(if (entry.asObj().elementAt(0)) |x| x else Value.undef(), &pair_roots_buf[0]);
+            const v = try self.toStringWtf8Rooted(if (entry.asObj().elementAt(1)) |x| x else Value.undef(), &pair_roots_buf[1]);
             try uspPush(self, pairs, value.decodeStringKey(k), v);
         }
     } else if (init.isObject() and !init.asObj().is_symbol) {
@@ -54485,9 +54534,13 @@ fn uspGetAllFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErro
 }
 fn uspHasFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const name = try self.toStringWtf8(if (args.len > 0) args[0] else Value.undef());
+    var usp_roots_buf = [_]Value{ Value.undef(), Value.undef() };
+    var usp_roots = OperandRoots{ .values = &usp_roots_buf, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &usp_roots;
+    defer self.gc_operand_roots = usp_roots.previous;
+    const name = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), &usp_roots_buf[0]);
     const check_val = args.len > 1 and !args[1].isUndefined();
-    const val = if (check_val) try self.toStringWtf8(args[1]) else "";
+    const val = if (check_val) try self.toStringWtf8Rooted(args[1], &usp_roots_buf[1]) else "";
     for (try (try uspPairs(self, this)).internalElementsSnapshot(self.arena)) |pair| {
         const kv = try uspPairKV(self, pair);
         if (std.mem.eql(u8, kv.k, name) and (!check_val or std.mem.eql(u8, kv.v, val))) return Value.boolVal(true);
@@ -54496,8 +54549,12 @@ fn uspHasFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!V
 }
 fn uspAppendFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const name = try self.toStringWtf8(if (args.len > 0) args[0] else Value.undef());
-    const val = try self.toStringWtf8(if (args.len > 1) args[1] else Value.undef());
+    var usp_roots_buf = [_]Value{ Value.undef(), Value.undef() };
+    var usp_roots = OperandRoots{ .values = &usp_roots_buf, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &usp_roots;
+    defer self.gc_operand_roots = usp_roots.previous;
+    const name = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), &usp_roots_buf[0]);
+    const val = try self.toStringWtf8Rooted(if (args.len > 1) args[1] else Value.undef(), &usp_roots_buf[1]);
     try uspPush(self, try uspPairs(self, this), name, val);
     try uspSyncToUrl(self, this);
     return Value.undef();
@@ -54540,15 +54597,23 @@ fn uspRebuild(self: *Interpreter, this: Value, name: []const u8, set_value: ?[]c
 }
 fn uspSetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const name = try self.toStringWtf8(if (args.len > 0) args[0] else Value.undef());
-    const val = try self.toStringWtf8(if (args.len > 1) args[1] else Value.undef());
+    var usp_roots_buf = [_]Value{ Value.undef(), Value.undef() };
+    var usp_roots = OperandRoots{ .values = &usp_roots_buf, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &usp_roots;
+    defer self.gc_operand_roots = usp_roots.previous;
+    const name = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), &usp_roots_buf[0]);
+    const val = try self.toStringWtf8Rooted(if (args.len > 1) args[1] else Value.undef(), &usp_roots_buf[1]);
     try uspRebuild(self, this, name, val, null);
     return Value.undef();
 }
 fn uspDeleteFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const name = try self.toStringWtf8(if (args.len > 0) args[0] else Value.undef());
-    const dv: ?[]const u8 = if (args.len > 1 and !args[1].isUndefined()) try self.toStringWtf8(args[1]) else null;
+    var usp_roots_buf = [_]Value{ Value.undef(), Value.undef() };
+    var usp_roots = OperandRoots{ .values = &usp_roots_buf, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &usp_roots;
+    defer self.gc_operand_roots = usp_roots.previous;
+    const name = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), &usp_roots_buf[0]);
+    const dv: ?[]const u8 = if (args.len > 1 and !args[1].isUndefined()) try self.toStringWtf8Rooted(args[1], &usp_roots_buf[1]) else null;
     try uspRebuild(self, this, name, null, dv);
     return Value.undef();
 }
