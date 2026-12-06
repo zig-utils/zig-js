@@ -2727,6 +2727,7 @@ pub const ObjectPrimitiveState = extern union {
 pub const ObjectRegexState = struct {
     source: []const u8 = "",
     flags: []const u8 = "",
+    owned: bool = false,
 };
 
 /// Instance-only tracing metadata lives behind one arena-owned pointer so the
@@ -4451,6 +4452,10 @@ pub const Object = struct {
 
     pub fn ensureRegexState(self: *Object, fallback: std.mem.Allocator) std.mem.Allocator.Error!*ObjectRegexState {
         return self.ensureRare(fallback, .regex, .{});
+    }
+
+    pub fn regexBackingAllocator(self: *Object, fallback: std.mem.Allocator) std.mem.Allocator {
+        return self.backingFor(fallback, "cold");
     }
 
     pub inline fn finalizationCallback(self: *const Object) Value {

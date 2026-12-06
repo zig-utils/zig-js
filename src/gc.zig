@@ -1804,7 +1804,13 @@ fn finalizeObjectBacking(o: *Object, a: std.mem.Allocator) usize {
         released += 1;
     }
     if (flags.cold) {
-        a.destroy(o.coldState().?);
+        const cold = o.coldState().?;
+        if (cold.hasRare(.regex) and cold.rare.regex.owned) {
+            if (cold.rare.regex.source.len > 0) a.free(cold.rare.regex.source);
+            if (cold.rare.regex.flags.len > 0) a.free(cold.rare.regex.flags);
+            cold.rare.regex = .{};
+        }
+        a.destroy(cold);
         storage.cold.store(null, .release);
         released += 1;
     }

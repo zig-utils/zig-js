@@ -13919,8 +13919,15 @@ pub const Interpreter = struct {
         // data property (writable). source/flags/global/… resolve via the
         // RegExp.prototype accessor getters.
         const regex_state = try o.ensureRegexState(self.arena);
-        regex_state.source = try self.arena.dupe(u8, source);
-        regex_state.flags = try self.arena.dupe(u8, flags);
+        const regex_alloc = o.regexBackingAllocator(self.arena);
+        const owned_regex = o.backingAllocatorIfActive() != null;
+        const dup_source = if (source.len == 0) "" else try regex_alloc.dupe(u8, source);
+        errdefer if (owned_regex and dup_source.len > 0) regex_alloc.free(dup_source);
+        const dup_flags = if (flags.len == 0) "" else try regex_alloc.dupe(u8, flags);
+        errdefer if (owned_regex and dup_flags.len > 0) regex_alloc.free(dup_flags);
+        regex_state.source = dup_source;
+        regex_state.flags = dup_flags;
+        regex_state.owned = owned_regex;
         try self.setProp(o, "lastIndex", Value.num(0));
         try o.setAttr(self.arena, "lastIndex", .{ .writable = true, .enumerable = false, .configurable = false });
         if (constructor_target) |target| {
@@ -14095,14 +14102,27 @@ pub const Interpreter = struct {
             const old_source = o.regexSource();
             const old_flags = o.regexFlags();
             const regex_state = try o.ensureRegexState(self.arena);
-            regex_state.source = try self.arena.dupe(u8, source);
-            regex_state.flags = try self.arena.dupe(u8, flags);
+            const old_owned = regex_state.owned;
+            const regex_alloc = o.regexBackingAllocator(self.arena);
+            const owned_regex = o.backingAllocatorIfActive() != null;
+            const new_source = if (source.len == 0) "" else try regex_alloc.dupe(u8, source);
+            errdefer if (owned_regex and new_source.len > 0) regex_alloc.free(new_source);
+            const new_flags = if (flags.len == 0) "" else try regex_alloc.dupe(u8, flags);
+            errdefer if (owned_regex and new_flags.len > 0) regex_alloc.free(new_flags);
+            regex_state.source = new_source;
+            regex_state.flags = new_flags;
+            regex_state.owned = owned_regex;
             var program = self.compileRegex(o) catch |err| {
                 regex_state.source = old_source;
                 regex_state.flags = old_flags;
+                regex_state.owned = old_owned;
                 return err;
             };
             program.release();
+            if (old_owned) {
+                if (old_source.len > 0) regex_alloc.free(old_source);
+                if (old_flags.len > 0) regex_alloc.free(old_flags);
+            }
             try self.setRegExpLastIndex(o, 0);
             return Value.obj(o);
         }
@@ -14162,7 +14182,7 @@ pub const Interpreter = struct {
                 // (search_input is arena/cell lifetime — same as the fast path).
                 try recordRegexpLegacyBorrowed(self, subject[0], search_input, m);
                 const arr = try self.newArray();
-                try arr.asObj().appendElement(self.arena, try Value.strAlloc(self.arena, try self.stringSliceFromSearchSpan(input, search_input, mstart, mend, null)));
+                try arr.asObj().appendElement(self.arena, try self.stringValueFromSearchSpan(input, search_input, mstart, mend, null));
                 for (0..m.captures.len) |i| try arr.asObj().appendElement(self.arena, try self.captureValSpan(m, i, input, search_input, null));
                 try self.setProp(arr.asObj(), "index", Value.num(@floatFromInt(utf16IndexForByteOffsetA(search_input, mstart, ascii))));
                 try self.setProp(arr.asObj(), "input", subject[0]);
@@ -14486,14 +14506,14 @@ pub const Interpreter = struct {
         try self.ensureStringAppend(buf, floor);
     }
 
-    fn appendStringByte(self: *Interpreter, buf: *std.ArrayListUnmanaged(u8), byte: u8) EvalError!void {
+    fn appendStringByte(self: *Interpreter, buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, byte: u8) EvalError!void {
         try self.ensureStringAppend(buf, 1);
-        try buf.append(self.arena, byte);
+        try buf.append(allocator, byte);
     }
 
-    fn appendStringSlice(self: *Interpreter, buf: *std.ArrayListUnmanaged(u8), bytes: []const u8) EvalError!void {
+    fn appendStringSlice(self: *Interpreter, buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, bytes: []const u8) EvalError!void {
         try self.ensureStringAppend(buf, bytes.len);
-        try buf.appendSlice(self.arena, bytes);
+        try buf.appendSlice(allocator, bytes);
     }
 
     fn appendStringUtf16Prefix(self: *Interpreter, buf: *std.ArrayListUnmanaged(u8), s: []const u8, units: usize) EvalError!void {
@@ -15083,7 +15103,7 @@ pub const Interpreter = struct {
             std.debug.assert(legacy_input.len == input.len);
             try recordRegexpLegacyBorrowed(self, input_value, if (search_input.ptr == input.ptr) legacy_input else search_input, m);
             const arr = try self.newArray();
-            try arr.asObj().appendElement(self.arena, try Value.strAlloc(self.arena, try self.stringSliceFromSearchSpan(input, search_input, mstart, mend, origin)));
+            try arr.asObj().appendElement(self.arena, try self.stringValueFromSearchSpan(input, search_input, mstart, mend, origin));
             for (0..m.captures.len) |i| try arr.asObj().appendElement(self.arena, try self.captureValSpan(m, i, input, search_input, origin));
             try self.setProp(arr.asObj(), "index", Value.num(@floatFromInt(mstart_units)));
             try self.setProp(arr.asObj(), "input", input_value); // shared cell (no per-match re-copy)
@@ -15101,15 +15121,17 @@ pub const Interpreter = struct {
         return regexpSearchInputAlloc(self.arena, input, unicode);
     }
 
-    fn stringSliceFromSearchSpan(self: *Interpreter, input: []const u8, search_input: []const u8, start: usize, end: usize, origin: ?RxSpanOrigin) EvalError![]const u8 {
+    fn stringValueFromSearchSpan(self: *Interpreter, input: []const u8, search_input: []const u8, start: usize, end: usize, origin: ?RxSpanOrigin) EvalError!Value {
         // Common case: no astral chars, so `search_input` IS `input` and the match
         // byte span is exactly the substring — a direct byte slice (O(match len)).
-        if (search_input.ptr == input.ptr) return input[start..end];
+        if (search_input.ptr == input.ptr) return Value.strAlloc(self.arena, input[start..end]);
         const units = searchSpanUnits(search_input, start, end, if (origin) |o| o.search else null);
         var input_cursor = if (origin) |o| o.input else RxCursor{};
+        const out_alloc = gc_mod.temporaryAllocator(self.arena);
         var buf: std.ArrayListUnmanaged(u8) = .empty;
-        try appendUtf16SliceFrom(&buf, self.arena, input, &input_cursor, units[0], units[1]);
-        return try buf.toOwnedSlice(self.arena);
+        errdefer buf.deinit(out_alloc);
+        try appendUtf16SliceFrom(&buf, out_alloc, input, &input_cursor, units[0], units[1]);
+        return Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
     }
 
     fn appendUtf16Slice(buf: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, s: []const u8, start: usize, end: usize) !void {
@@ -15244,7 +15266,7 @@ pub const Interpreter = struct {
             if (p.isObject()) it.setProtoAtomic(p.asObj());
         }
         try self.setProp(it, "__re", matcher);
-        try self.setProp(it, "__str", try Value.strOwned(self.arena, try self.arena.dupe(u8, s)));
+        try self.setProp(it, "__str", try Value.strAlloc(self.arena, s));
         try self.setProp(it, "__g", Value.boolVal(global));
         try self.setProp(it, "__u", Value.boolVal(unicode));
         try self.setProp(it, "__done", Value.boolVal(false));
@@ -15285,7 +15307,7 @@ pub const Interpreter = struct {
 
             const match_v = try self.getProperty(result, "0");
             const match_s = try self.toStringWtf8(match_v);
-            try arr.asObj().appendElement(self.arena, try Value.strOwned(self.arena, try self.arena.dupe(u8, match_s)));
+            try arr.asObj().appendElement(self.arena, try Value.strAlloc(self.arena, match_s));
 
             if (match_s.len == 0) {
                 const li = toLen(try self.toNumberV(try self.getProperty(rx, "lastIndex")));
@@ -15337,14 +15359,16 @@ pub const Interpreter = struct {
         const exec_input_root = try self.pushTempRoot(exec_input);
         defer self.restoreTempRoots(exec_input_root);
 
+        const scratch = gc_mod.temporaryAllocator(self.arena);
         var results: std.ArrayListUnmanaged(Value) = .empty;
+        defer results.deinit(scratch);
         while (true) {
             const result = if (fast)
                 try self.regexBuiltinExecWith(rx.asObj(), s, input_value, legacy_input, search_input, flags, input_u16, &cursor, &input_cursor)
             else
                 try self.regexpExecGenericValue(rx, self.tempRoot(exec_input_root, exec_input));
             if (result.isNull()) break;
-            try results.append(self.arena, result);
+            try results.append(scratch, result);
             if (!global) break;
 
             const match = try self.toStringV(try self.getProperty(result, "0"));
@@ -15357,55 +15381,63 @@ pub const Interpreter = struct {
         const string_len = utf16LenOfStringA(s, input_ascii);
         var accumulated: usize = 0;
         var out: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer out.deinit(scratch);
         // Matches are in increasing position order, so one cursor keeps the
         // per-match output slices O(n) overall.
         var out_cursor: RxCursor = .{ .ascii = input_ascii };
+        var captures: std.ArrayListUnmanaged(Value) = .empty;
+        defer captures.deinit(scratch);
+        var call_args: std.ArrayListUnmanaged(Value) = .empty;
+        defer call_args.deinit(scratch);
+        var repl_buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer repl_buf.deinit(scratch);
         for (results.items) |result| {
             const length = toLen(try self.toNumberV(try self.getProperty(result, "length")));
             const captures_len = if (length == 0) 0 else length - 1;
             const matched = try self.toStringWtf8Rooted(try self.getProperty(result, "0"), &replace_roots_buf[1]);
             const position = @min(toLen(try self.toNumberV(try self.getProperty(result, "index"))), string_len);
 
-            var captures: std.ArrayListUnmanaged(Value) = .empty;
+            captures.clearRetainingCapacity();
             var i: usize = 1;
             while (i <= captures_len) : (i += 1) {
-                const key = try std.fmt.allocPrint(self.arena, "{d}", .{i});
+                var key_buf: [24]u8 = undefined;
+                const key = std.fmt.bufPrint(&key_buf, "{d}", .{i}) catch unreachable;
                 const capture = try self.getProperty(result, key);
                 if (capture.isUndefined()) {
-                    try captures.append(self.arena, Value.undef());
+                    try captures.append(scratch, Value.undef());
                 } else {
-                    try captures.append(self.arena, try Value.strAlloc(self.arena, try self.toStringWtf8(capture)));
+                    try captures.append(scratch, try Value.strAlloc(self.arena, try self.toStringWtf8(capture)));
                 }
             }
             const named_captures = try self.getProperty(result, "groups");
 
             var replacement: []const u8 = "";
             if (functional_replace) {
-                var call_args: std.ArrayListUnmanaged(Value) = .empty;
-                try call_args.append(self.arena, try Value.strAlloc(self.arena, matched));
-                try call_args.appendSlice(self.arena, captures.items);
-                try call_args.append(self.arena, Value.num(@floatFromInt(position)));
-                try call_args.append(self.arena, self.tempRoot(exec_input_root, exec_input));
-                if (!named_captures.isUndefined()) try call_args.append(self.arena, named_captures);
+                call_args.clearRetainingCapacity();
+                try call_args.append(scratch, try Value.strAlloc(self.arena, matched));
+                try call_args.appendSlice(scratch, captures.items);
+                try call_args.append(scratch, Value.num(@floatFromInt(position)));
+                try call_args.append(scratch, self.tempRoot(exec_input_root, exec_input));
+                if (!named_captures.isUndefined()) try call_args.append(scratch, named_captures);
                 replacement = try self.toStringWtf8Rooted(try self.callValue(replace_value, call_args.items), &replace_roots_buf[2]);
             } else {
                 const substitution_groups: Value = if (named_captures.isUndefined())
                     Value.undef()
                 else
                     Value.obj(try self.toObject(named_captures));
-                var repl_buf: std.ArrayListUnmanaged(u8) = .empty;
-                try self.getSubstitutionValues(&repl_buf, replace_string, matched, s, position, captures.items, substitution_groups);
-                replacement = try repl_buf.toOwnedSlice(self.arena);
+                repl_buf.clearRetainingCapacity();
+                try self.getSubstitutionValues(&repl_buf, scratch, replace_string, matched, s, position, captures.items, substitution_groups);
+                replacement = repl_buf.items;
             }
 
             if (position >= accumulated) {
-                try appendUtf16SliceFrom(&out, self.arena, s, &out_cursor, accumulated, position);
-                try self.appendStringSlice(&out, replacement);
+                try appendUtf16SliceFrom(&out, scratch, s, &out_cursor, accumulated, position);
+                try self.appendStringSlice(&out, scratch, replacement);
                 accumulated = @min(position + utf16LenOfString(matched), string_len);
             }
         }
-        try appendUtf16SliceFrom(&out, self.arena, s, &out_cursor, accumulated, string_len);
-        return try Value.strOwned(self.arena, try out.toOwnedSlice(self.arena));
+        try appendUtf16SliceFrom(&out, scratch, s, &out_cursor, accumulated, string_len);
+        return try Value.strOwned(scratch, try out.toOwnedSlice(scratch));
     }
 
     /// A new array filled in steps that each allocate (and may collect), so it
@@ -15454,9 +15486,11 @@ pub const Interpreter = struct {
     };
 
     fn appendSplitSegment(self: *Interpreter, out: RootedArray, s: []const u8, cursor: *RxCursor, start: usize, end: usize) EvalError!void {
+        const out_alloc = gc_mod.temporaryAllocator(self.arena);
         var buf: std.ArrayListUnmanaged(u8) = .empty;
-        try appendUtf16SliceFrom(&buf, self.arena, s, cursor, start, end);
-        try out.append(try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena)));
+        errdefer buf.deinit(out_alloc);
+        try appendUtf16SliceFrom(&buf, out_alloc, s, cursor, start, end);
+        try out.append(try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc)));
     }
 
     fn regexpSplit(self: *Interpreter, rx: Value, s: []const u8, limit_value: Value) EvalError!Value {
@@ -15470,7 +15504,21 @@ pub const Interpreter = struct {
         const ctor = try self.speciesConstructor(rx, default_ctor, Interpreter.bad_species_this);
         const flags = try regexpFlagsOf(self, rx);
         const full_unicode = std.mem.indexOfScalar(u8, flags, 'u') != null or std.mem.indexOfScalar(u8, flags, 'v') != null;
-        const splitter_flags = if (std.mem.indexOfScalar(u8, flags, 'y') != null) flags else try std.mem.concat(self.arena, u8, &.{ flags, "y" });
+        const scratch = gc_mod.temporaryAllocator(self.arena);
+        var flags_stack: [16]u8 = undefined;
+        var owned_splitter_flags: ?[]u8 = null;
+        defer if (owned_splitter_flags) |f| scratch.free(f);
+        const splitter_flags: []const u8 = if (std.mem.indexOfScalar(u8, flags, 'y') != null)
+            flags
+        else if (flags.len < flags_stack.len) blk: {
+            @memcpy(flags_stack[0..flags.len], flags);
+            flags_stack[flags.len] = 'y';
+            break :blk flags_stack[0 .. flags.len + 1];
+        } else blk: {
+            const dup = try std.mem.concat(scratch, u8, &.{ flags, "y" });
+            owned_splitter_flags = dup;
+            break :blk dup;
+        };
         const splitter = try self.construct(ctor, &.{ rx, try Value.strAlloc(self.arena, splitter_flags) });
         const lim: usize = if (limit_value.isUndefined()) std.math.maxInt(u32) else value.Value.uint32FromF64(try self.toNumberV(limit_value));
         if (lim == 0) return out.value();
@@ -15522,7 +15570,8 @@ pub const Interpreter = struct {
             const length = toLen(try self.toNumberV(try self.getProperty(z, "length")));
             var i: usize = 1;
             while (i < length) : (i += 1) {
-                const key = try std.fmt.allocPrint(self.arena, "{d}", .{i});
+                var key_buf: [24]u8 = undefined;
+                const key = std.fmt.bufPrint(&key_buf, "{d}", .{i}) catch unreachable;
                 try out.append(try self.getProperty(z, key));
                 if (out.len() >= lim) return out.value();
             }
@@ -15537,9 +15586,14 @@ pub const Interpreter = struct {
     fn regexpToString(self: *Interpreter, this: Value) EvalError!Value {
         if (!this.isObject()) return self.throwError("TypeError", "RegExp.prototype.toString called on a non-object");
         if (self.isRegExpProto(this.asObj())) return Value.str("/(?:)/");
-        const src = try self.toStringWtf8(try self.getProperty(this, "source"));
+        var roots_buf = [_]Value{Value.undef()};
+        var roots = OperandRoots{ .values = &roots_buf, .previous = self.gc_operand_roots };
+        self.gc_operand_roots = &roots;
+        defer self.gc_operand_roots = roots.previous;
+        const src = try self.toStringWtf8Rooted(try self.getProperty(this, "source"), &roots_buf[0]);
         const flags = try regexpFlagsOf(self, this);
-        return try Value.strOwned(self.arena, try std.mem.concat(self.arena, u8, &.{ "/", src, "/", flags }));
+        const out_alloc = gc_mod.temporaryAllocator(self.arena);
+        return try Value.strOwned(out_alloc, try std.mem.concat(out_alloc, u8, &.{ "/", src, "/", flags }));
     }
 
     const ms_per_day: i64 = 86400000;
@@ -21962,9 +22016,21 @@ pub const Interpreter = struct {
         const method = try self.getProperty(target, key);
         if (method.isUndefined() or method.isNull()) return null;
         if (!method.isCallable()) return self.throwErrorFmt("TypeError", "{s} is not a function", .{try notAConstructorSubject(self, method)});
+        if (args.len <= 4) {
+            var stack_argv: [4]Value = undefined;
+            stack_argv[0] = receiver;
+            const n = if (args.len > 1) blk: {
+                @memcpy(stack_argv[1..args.len], args[1..]);
+                break :blk args.len;
+            } else 1;
+            return try self.callValueWithThis(method, stack_argv[0..n], target);
+        }
+        const scratch = gc_mod.temporaryAllocator(self.arena);
         var argv: std.ArrayListUnmanaged(Value) = .empty;
-        try argv.append(self.arena, receiver);
-        if (args.len > 1) try argv.appendSlice(self.arena, args[1..]);
+        defer argv.deinit(scratch);
+        try argv.ensureTotalCapacity(scratch, args.len);
+        argv.appendAssumeCapacity(receiver);
+        argv.appendSliceAssumeCapacity(args[1..]);
         return try self.callValueWithThis(method, argv.items, target);
     }
 
@@ -22648,8 +22714,9 @@ pub const Interpreter = struct {
             var str_repl_roots = OperandRoots{ .values = &str_repl_roots_buf, .previous = self.gc_operand_roots };
             self.gc_operand_roots = &str_repl_roots;
             defer self.gc_operand_roots = str_repl_roots.previous;
-            const a = self.arena;
+            const out_alloc = gc_mod.temporaryAllocator(self.arena);
             var buf: std.ArrayListUnmanaged(u8) = .empty;
+            errdefer buf.deinit(out_alloc);
 
             // Regex pattern: replace each match (all matches when global/replaceAll),
             // expanding `$` substitutions or invoking a function replacer.
@@ -22662,6 +22729,8 @@ pub const Interpreter = struct {
                 const template: []const u8 = if (is_func) "" else try self.toStringWtf8Rooted(repl_val, &str_repl_roots_buf[0]);
                 var last: usize = 0; // end of the last copied region
                 var search: usize = 0; // absolute scan cursor
+                var call_args: std.ArrayListUnmanaged(Value) = .empty;
+                defer call_args.deinit(out_alloc);
                 while (search <= s.len) {
                     const match = program.find(s[search..]) catch null orelse break;
                     var owned_match = match;
@@ -22669,25 +22738,25 @@ pub const Interpreter = struct {
                     const m = owned_match.value;
                     const mstart = search + m.start;
                     const mend = search + m.end;
-                    try buf.appendSlice(a, s[last..mstart]);
+                    try buf.appendSlice(out_alloc, s[last..mstart]);
                     if (is_func) {
-                        var call_args: std.ArrayListUnmanaged(Value) = .empty;
-                        try call_args.append(a, try Value.strOwned(self.arena, try a.dupe(u8, m.slice)));
-                        for (0..m.captures.len) |i| try call_args.append(a, try self.captureVal(m, i));
-                        try call_args.append(a, Value.num(@floatFromInt(mstart)));
-                        try call_args.append(a, try Value.strAlloc(self.arena, s));
+                        call_args.clearRetainingCapacity();
+                        try call_args.append(out_alloc, try Value.strAlloc(self.arena, m.slice));
+                        for (0..m.captures.len) |i| try call_args.append(out_alloc, try self.captureVal(m, i));
+                        try call_args.append(out_alloc, Value.num(@floatFromInt(mstart)));
+                        try call_args.append(out_alloc, try Value.strAlloc(self.arena, s));
                         const r = try self.callValue(repl_val, call_args.items);
-                        try buf.appendSlice(a, try self.toStringWtf8(r));
+                        try buf.appendSlice(out_alloc, try self.toStringWtf8(r));
                     } else {
                         const groups = try self.regexGroups(re, m);
-                        try self.getSubstitution(&buf, template, m.slice, s, mstart, m.captures, groups);
+                        try self.getSubstitution(&buf, out_alloc, template, m.slice, s, mstart, m.captures, groups);
                     }
                     last = mend;
                     search = if (mend > mstart) mend else mend + 1; // step past an empty match
                     if (!g) break;
                 }
-                try buf.appendSlice(a, s[last..]);
-                return try Value.strOwned(self.arena, try buf.toOwnedSlice(a));
+                try buf.appendSlice(out_alloc, s[last..]);
+                return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
             }
 
             // String pattern: replace the first occurrence (or all for replaceAll).
@@ -22719,17 +22788,17 @@ pub const Interpreter = struct {
             const source_value = if (is_func and match_positions.len != 0) try Value.strAlloc(self.arena, s) else Value.undef();
             for (match_positions) |compact_position| {
                 const position: usize = compact_position;
-                try appendUtf16SliceFrom(&buf, a, s, &slice_cursor, end_of_last_match, position);
+                try appendUtf16SliceFrom(&buf, out_alloc, s, &slice_cursor, end_of_last_match, position);
                 if (is_func) {
                     const r = try self.callValue(repl_val, &.{ matched_value, Value.num(@floatFromInt(position)), source_value });
-                    try buf.appendSlice(a, try self.toStringWtf8Rooted(r, &str_repl_roots_buf[2]));
+                    try buf.appendSlice(out_alloc, try self.toStringWtf8Rooted(r, &str_repl_roots_buf[2]));
                 } else {
-                    try self.getSubstitutionValues(&buf, template, pat, s, position, &.{}, Value.undef());
+                    try self.getSubstitutionValues(&buf, out_alloc, template, pat, s, position, &.{}, Value.undef());
                 }
                 end_of_last_match = position + pat_len;
             }
-            try appendUtf16SliceFrom(&buf, a, s, &slice_cursor, end_of_last_match, s_len);
-            return try Value.strOwned(self.arena, try buf.toOwnedSlice(a));
+            try appendUtf16SliceFrom(&buf, out_alloc, s, &slice_cursor, end_of_last_match, s_len);
+            return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
         }
         if (eq(name, "codePointAt")) {
             // ToIntegerOrInfinity(pos): a position outside [0, len) yields undefined
@@ -22949,13 +23018,13 @@ pub const Interpreter = struct {
     /// input` IS `input` and this is byte-identical to `m.captures[i]`.
     fn captureValSpan(self: *Interpreter, m: regex.Match, i: usize, input: []const u8, search_input: []const u8, origin: ?RxSpanOrigin) EvalError!Value {
         if (i < m.captures_present.len and !m.captures_present[i]) return Value.undef();
-        if (i >= m.capture_spans.len) return try Value.strOwned(self.arena, try self.arena.dupe(u8, m.captures[i]));
+        if (i >= m.capture_spans.len) return try Value.strAlloc(self.arena, m.captures[i]);
         const span = m.capture_spans[i];
-        return try Value.strAlloc(self.arena, try self.stringSliceFromSearchSpan(input, search_input, span[0], span[1], origin));
+        return try self.stringValueFromSearchSpan(input, search_input, span[0], span[1], origin);
     }
 
     /// `regexGroups` but each named capture's value comes from its byte SPAN via
-    /// `stringSliceFromSearchSpan` (see `captureValSpan`), so astral/lone-surrogate
+    /// `stringValueFromSearchSpan` (see `captureValSpan`), so astral/lone-surrogate
     /// named captures in a non-`u` match are correct rather than malformed.
     fn regexGroupsSpan(self: *Interpreter, re: *regex.Regex, m: regex.Match, input: []const u8, search_input: []const u8, origin: ?RxSpanOrigin) EvalError!?*value.Object {
         if (re.named_capture_list.len == 0) return null;
@@ -22963,7 +23032,7 @@ pub const Interpreter = struct {
         o.setProtoAtomic(null); // RegExpBuiltinExec: the groups object is ObjectCreate(null)
         for (re.named_capture_list) |entry| {
             const v: Value = if (namedCaptureSpan(re, m, entry.name)) |span|
-                try Value.strAlloc(self.arena, try self.stringSliceFromSearchSpan(input, search_input, span[0], span[1], origin))
+                try self.stringValueFromSearchSpan(input, search_input, span[0], span[1], origin)
             else
                 Value.undef();
             try self.setProp(o, entry.name, v);
@@ -23035,6 +23104,7 @@ pub const Interpreter = struct {
     fn getSubstitution(
         self: *Interpreter,
         buf: *std.ArrayListUnmanaged(u8),
+        allocator: std.mem.Allocator,
         template: []const u8,
         matched: []const u8,
         str: []const u8,
@@ -23045,39 +23115,39 @@ pub const Interpreter = struct {
         var i: usize = 0;
         while (i < template.len) : (i += 1) {
             if (template[i] != '$' or i + 1 >= template.len) {
-                try self.appendStringByte(buf, template[i]);
+                try self.appendStringByte(buf, allocator, template[i]);
                 continue;
             }
             switch (template[i + 1]) {
                 '$' => {
-                    try self.appendStringByte(buf, '$');
+                    try self.appendStringByte(buf, allocator, '$');
                     i += 1;
                 },
                 '&' => {
-                    try self.appendStringSlice(buf, matched);
+                    try self.appendStringSlice(buf, allocator, matched);
                     i += 1;
                 },
                 '`' => {
-                    try self.appendStringSlice(buf, str[0..position]);
+                    try self.appendStringSlice(buf, allocator, str[0..position]);
                     i += 1;
                 },
                 '\'' => {
                     const end = position + matched.len;
-                    try self.appendStringSlice(buf, if (end <= str.len) str[end..] else "");
+                    try self.appendStringSlice(buf, allocator, if (end <= str.len) str[end..] else "");
                     i += 1;
                 },
                 '<' => {
                     // `$<name>` — only when the pattern had named groups.
                     if (groups == null) {
-                        try self.appendStringByte(buf, '$');
+                        try self.appendStringByte(buf, allocator, '$');
                         continue;
                     }
                     const close = std.mem.indexOfScalarPos(u8, template, i + 2, '>') orelse {
-                        try self.appendStringByte(buf, '$');
+                        try self.appendStringByte(buf, allocator, '$');
                         continue;
                     };
                     const gv = groups.?.getOwn(template[i + 2 .. close]) orelse Value.undef();
-                    if (gv.isString()) try self.appendStringSlice(buf, try gv.asWtf8(self.arena));
+                    if (gv.isString()) try self.appendStringSlice(buf, allocator, try gv.asWtf8(self.arena));
                     i = close;
                 },
                 '0'...'9' => {
@@ -23091,13 +23161,13 @@ pub const Interpreter = struct {
                         }
                     }
                     if (idx >= 1 and idx <= captures.len) {
-                        try self.appendStringSlice(buf, captures[idx - 1]);
+                        try self.appendStringSlice(buf, allocator, captures[idx - 1]);
                         i += consumed;
                     } else {
-                        try self.appendStringByte(buf, '$'); // not a valid group reference → literal `$`
+                        try self.appendStringByte(buf, allocator, '$'); // not a valid group reference → literal `$`
                     }
                 },
-                else => try self.appendStringByte(buf, '$'),
+                else => try self.appendStringByte(buf, allocator, '$'),
             }
         }
     }
@@ -23105,6 +23175,7 @@ pub const Interpreter = struct {
     fn getSubstitutionValues(
         self: *Interpreter,
         buf: *std.ArrayListUnmanaged(u8),
+        allocator: std.mem.Allocator,
         template: []const u8,
         matched: []const u8,
         str: []const u8,
@@ -23112,42 +23183,41 @@ pub const Interpreter = struct {
         captures: []const Value,
         groups: Value,
     ) EvalError!void {
-        const a = self.arena;
         var i: usize = 0;
         while (i < template.len) : (i += 1) {
             if (template[i] != '$' or i + 1 >= template.len) {
-                try self.appendStringByte(buf, template[i]);
+                try self.appendStringByte(buf, allocator, template[i]);
                 continue;
             }
             switch (template[i + 1]) {
                 '$' => {
-                    try self.appendStringByte(buf, '$');
+                    try self.appendStringByte(buf, allocator, '$');
                     i += 1;
                 },
                 '&' => {
-                    try self.appendStringSlice(buf, matched);
+                    try self.appendStringSlice(buf, allocator, matched);
                     i += 1;
                 },
                 '`' => {
-                    try appendUtf16Slice(buf, a, str, 0, position);
+                    try appendUtf16Slice(buf, allocator, str, 0, position);
                     i += 1;
                 },
                 '\'' => {
                     const end = position + utf16LenOfString(matched);
-                    try appendUtf16Slice(buf, a, str, @min(end, utf16LenOfString(str)), utf16LenOfString(str));
+                    try appendUtf16Slice(buf, allocator, str, @min(end, utf16LenOfString(str)), utf16LenOfString(str));
                     i += 1;
                 },
                 '<' => {
                     if (groups.isUndefined()) {
-                        try self.appendStringByte(buf, '$');
+                        try self.appendStringByte(buf, allocator, '$');
                         continue;
                     }
                     const close = std.mem.indexOfScalarPos(u8, template, i + 2, '>') orelse {
-                        try self.appendStringByte(buf, '$');
+                        try self.appendStringByte(buf, allocator, '$');
                         continue;
                     };
                     const gv = try self.getProperty(groups, template[i + 2 .. close]);
-                    if (!gv.isUndefined()) try self.appendStringSlice(buf, try self.toStringWtf8(gv));
+                    if (!gv.isUndefined()) try self.appendStringSlice(buf, allocator, try self.toStringWtf8(gv));
                     i = close;
                 },
                 '0'...'9' => {
@@ -23161,13 +23231,13 @@ pub const Interpreter = struct {
                         }
                     }
                     if (idx >= 1 and idx <= captures.len) {
-                        if (!captures[idx - 1].isUndefined()) try self.appendStringSlice(buf, try captures[idx - 1].asWtf8(self.arena));
+                        if (!captures[idx - 1].isUndefined()) try self.appendStringSlice(buf, allocator, try captures[idx - 1].asWtf8(self.arena));
                         i += consumed;
                     } else {
-                        try self.appendStringByte(buf, '$');
+                        try self.appendStringByte(buf, allocator, '$');
                     }
                 },
-                else => try self.appendStringByte(buf, '$'),
+                else => try self.appendStringByte(buf, allocator, '$'),
             }
         }
     }
@@ -42495,7 +42565,7 @@ fn regexFlagsGetter(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
             n += 1;
         }
     }
-    return try Value.strOwned(self.arena, try self.arena.dupe(u8, buf[0..n]));
+    return try Value.strAlloc(self.arena, buf[0..n]);
 }
 
 /// A `RegExp.prototype` method thunk (`exec`/`test`/`toString`) dispatching to
