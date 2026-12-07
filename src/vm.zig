@@ -9161,7 +9161,13 @@ inline fn nextInstruction(
 ) EvalError!?*const bc.Inst {
     if (ip.* >= code.len) return null;
     if (location_execution) if (debug_nodes[ip.*]) |node| {
-        try serviceInstructionStatement(vm, node, debug_execution, chunk, frame);
+        if (debug_execution or vm.mutator_stop_request != null) {
+            @branchHint(.unlikely);
+            try serviceInstructionStatement(vm, node, debug_execution, chunk, frame);
+        } else {
+            vm.debug_current_location_node = node;
+            if (vm.stack_trace_call_frame) |call_frame| call_frame.location_node = node;
+        }
     };
     vm.steps += 1;
     // One compare covers both the budget and the 1024-step service point
@@ -9868,22 +9874,10 @@ fn runChunk(
                 if (obj.isNull() or obj.isUndefined())
                     return interp.throwNotAnObject(vm, obj, vmEvaluationSite(chunk, ip));
                 fast: {
-                    if (try quickTypedArrayLoad(vm, obj, key)) |element| {
-                        try stack.append(stack_alloc, element);
-                        if (builtin.is_test) _ = quick_typed_array_index_hits.fetchAdd(1, .monotonic);
-                        break :fast;
-                    }
-                    if (try quickArgumentsLoad(vm, obj, key)) |element| {
-                        try stack.append(stack_alloc, element);
-                        if (builtin.is_test) _ = quick_arguments_index_hits.fetchAdd(1, .monotonic);
-                        break :fast;
-                    }
-                    // A present dense element has no observable coercion,
-                    // accessor, hole, or prototype work. Shared arrays take a
-                    // short element-lock snapshot; isolated arrays read their
-                    // stable allocation directly.
                     if (obj.isObject()) {
                         const o = obj.asObj();
+                        // Check dense Array first (dominant case) with one index parse,
+                        // before TypedArray or Arguments checks.
                         if (o.is_array and !o.is_arguments and o.proxyHandler() == null and !o.proxy_revoked) {
                             if (quickPropertyArrayIndex(key)) |index| {
                                 try vm.checkRestricted(o);
@@ -9912,6 +9906,18 @@ fn runChunk(
                                     if (builtin.is_test) _ = quick_array_prototype_index_hits.fetchAdd(1, .monotonic);
                                     break :fast;
                                 }
+                            }
+                        } else if (o.typedArray() != null) {
+                            if (try quickTypedArrayLoad(vm, obj, key)) |element| {
+                                try stack.append(stack_alloc, element);
+                                if (builtin.is_test) _ = quick_typed_array_index_hits.fetchAdd(1, .monotonic);
+                                break :fast;
+                            }
+                        } else if (o.is_arguments) {
+                            if (try quickArgumentsLoad(vm, obj, key)) |element| {
+                                try stack.append(stack_alloc, element);
+                                if (builtin.is_test) _ = quick_arguments_index_hits.fetchAdd(1, .monotonic);
+                                break :fast;
                             }
                         }
                     }
@@ -10156,35 +10162,56 @@ fn runChunk(
                 if (obj.isNull() or obj.isUndefined())
                     return interp.throwNotAnObject(vm, obj, vmEvaluationSite(chunk, ip));
                 fast_set_index: {
-                    if (try quickTypedArrayStore(vm, obj, key, v)) |stored| {
-                        try stack.append(stack_alloc, stored);
-                        if (builtin.is_test) _ = quick_typed_array_store_hits.fetchAdd(1, .monotonic);
-                        break :fast_set_index;
-                    }
-                    if (try quickArgumentsStore(vm, obj, key, v)) |stored| {
-                        try stack.append(stack_alloc, stored);
-                        if (builtin.is_test) _ = quick_arguments_store_hits.fetchAdd(1, .monotonic);
-                        break :fast_set_index;
-                    }
-                    if (try quickDenseArrayStore(vm, obj, key, v)) {
-                        if (builtin.is_test) _ = quick_dense_array_store_hits.fetchAdd(1, .monotonic);
-                        try stack.append(stack_alloc, v);
-                        break :fast_set_index;
-                    }
-                    if (try quickDenseArrayCreate(vm, obj, key, v)) {
-                        if (builtin.is_test) _ = quick_dense_array_create_hits.fetchAdd(1, .monotonic);
-                        try stack.append(stack_alloc, v);
-                        break :fast_set_index;
-                    }
-                    if (try quickSparseArrayStore(vm, obj, key, v)) |stored| {
-                        if (builtin.is_test) _ = quick_sparse_array_store_hits.fetchAdd(1, .monotonic);
-                        try stack.append(stack_alloc, stored);
-                        break :fast_set_index;
-                    }
-                    if (try quickSparseArrayCreate(vm, obj, key, v)) {
-                        if (builtin.is_test) _ = quick_sparse_array_create_hits.fetchAdd(1, .monotonic);
-                        try stack.append(stack_alloc, v);
-                        break :fast_set_index;
+                    if (obj.isObject()) {
+                        const o = obj.asObj();
+                        if (o.is_array and !o.is_arguments and o.proxyHandler() == null and !o.proxy_revoked) {
+                            if (quickPropertyArrayIndex(key)) |index| {
+                                if (o.accessorsMap() == null and o.attrsMap() == null) {
+                                    try vm.checkRestricted(o);
+                                    const replaced = if (!parallel_sync and o.holesMap() == null) blk: {
+                                        const items = o.elementsItems();
+                                        if (index < items.len) {
+                                            gc_mod.barrierValueFrom(o, v);
+                                            items[index] = v;
+                                            break :blk true;
+                                        }
+                                        break :blk false;
+                                    } else o.replaceDenseElement(index, v);
+                                    if (replaced) {
+                                        if (builtin.is_test) _ = quick_dense_array_store_hits.fetchAdd(1, .monotonic);
+                                        try stack.append(stack_alloc, v);
+                                        break :fast_set_index;
+                                    }
+                                }
+                                if (try vm.setFastArrayNumericIndex(obj, index, v)) {
+                                    if (builtin.is_test) _ = quick_dense_array_create_hits.fetchAdd(1, .monotonic);
+                                    try stack.append(stack_alloc, v);
+                                    break :fast_set_index;
+                                }
+                                if (try quickSparseArrayStore(vm, obj, key, v)) |stored| {
+                                    if (builtin.is_test) _ = quick_sparse_array_store_hits.fetchAdd(1, .monotonic);
+                                    try stack.append(stack_alloc, stored);
+                                    break :fast_set_index;
+                                }
+                                if (try quickSparseArrayCreate(vm, obj, key, v)) {
+                                    if (builtin.is_test) _ = quick_sparse_array_create_hits.fetchAdd(1, .monotonic);
+                                    try stack.append(stack_alloc, v);
+                                    break :fast_set_index;
+                                }
+                            }
+                        } else if (o.typedArray() != null) {
+                            if (try quickTypedArrayStore(vm, obj, key, v)) |stored| {
+                                try stack.append(stack_alloc, stored);
+                                if (builtin.is_test) _ = quick_typed_array_store_hits.fetchAdd(1, .monotonic);
+                                break :fast_set_index;
+                            }
+                        } else if (o.is_arguments) {
+                            if (try quickArgumentsStore(vm, obj, key, v)) |stored| {
+                                try stack.append(stack_alloc, stored);
+                                if (builtin.is_test) _ = quick_arguments_store_hits.fetchAdd(1, .monotonic);
+                                break :fast_set_index;
+                            }
+                        }
                     }
                     try stack.append(stack_alloc, try nativeSetIndex(vm, obj, key, v));
                 }
@@ -10319,13 +10346,16 @@ fn runChunk(
                                 try callValueWithInlineCallsDisabled(vm, callee, stack.items[base..], Value.undef(), vmCallSite(chunk, ip));
                             stack.shrinkRetainingCapacity(base - 1);
                             try stack.append(stack_alloc, result);
-                            continue;
+                            inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                            continue :sw inst.op;
                         }
                     }
                 }
                 const result = try callValue(vm, callee, stack.items[base..], Value.undef(), vmCallSite(chunk, ip));
                 stack.shrinkRetainingCapacity(base - 1);
                 try stack.append(stack_alloc, result);
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                continue :sw inst.op;
             },
             .tail_call => {
                 const argc = inst.a;
@@ -10471,8 +10501,7 @@ fn runChunk(
                 const base = stack.items.len - argc;
                 const recv = stack.items[base - 1];
                 const args = stack.items[base..];
-                const name = chunk.names.items[inst.a];
-                const method = try vm.getProperty(recv, name);
+                const method = try getPropAtSite(vm, chunk, optimizer_delta, parallel_sync, ip - 1, inst.a, recv);
                 if (vm.driver_active) {
                     if (jsChunkFn(method)) |func| {
                         const act = try buildActivation(vm, func, func.compiledChunk().?, args, recv, Value.undef());
@@ -10779,7 +10808,8 @@ fn runChunk(
                         _ = quick_array_push_hits.fetchAdd(1, .monotonic);
                     stack.shrinkRetainingCapacity(base - 2);
                     try stack.append(stack_alloc, res);
-                    continue;
+                    inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                    continue :sw inst.op;
                 }
                 // Mirror `.call`: under the heap-activation trampoline, plain JS
                 // method calls push a heap activation (or run a non-recursing
@@ -10791,7 +10821,8 @@ fn runChunk(
                             if (try tryRunNativeLeafCall(vm, func, args)) |result| {
                                 stack.shrinkRetainingCapacity(base - 2);
                                 try stack.append(stack_alloc, result);
-                                continue;
+                                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                                continue :sw inst.op;
                             }
                         }
                         const act = try buildActivation(vm, func, func.compiledChunk().?, args, this_val, Value.undef());
@@ -10808,7 +10839,8 @@ fn runChunk(
                         if (try tryRunNativeDirectCall(vm, func, args)) |result| {
                             stack.shrinkRetainingCapacity(base - 2);
                             try stack.append(stack_alloc, result);
-                            continue;
+                            inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                            continue :sw inst.op;
                         }
                         if (!parallel_sync and func.compiledChunk().?.inline_calls_safe and !vm.vm_inline_calls_disabled) {
                             const result = if (vm.vm_inline_call_depth < inline_call_depth_limit)
@@ -10817,13 +10849,16 @@ fn runChunk(
                                 try callValueWithInlineCallsDisabled(vm, callee, args, this_val, vmCallSite(chunk, ip));
                             stack.shrinkRetainingCapacity(base - 2);
                             try stack.append(stack_alloc, result);
-                            continue;
+                            inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                            continue :sw inst.op;
                         }
                     }
                 }
                 const res = try callValue(vm, callee, args, this_val, vmCallSite(chunk, ip));
                 stack.shrinkRetainingCapacity(base - 2);
                 try stack.append(stack_alloc, res);
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                continue :sw inst.op;
             },
             .tail_call_with_this => {
                 const argc = inst.a;

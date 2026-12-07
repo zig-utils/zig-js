@@ -1088,7 +1088,7 @@ pub const Chunk = struct {
     pub const ic_slot_none: u32 = std.math.maxInt(u32);
 
     pub inline fn usesInlineCache(op: Op) bool {
-        return op == .get_prop or op == .set_prop or op == .init_prop;
+        return op == .get_prop or op == .set_prop or op == .init_prop or op == .tail_call_method;
     }
 
     pub inline fn icAt(self: *const Chunk, instruction: usize) ?*InlineCache {
