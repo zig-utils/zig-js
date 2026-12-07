@@ -134,6 +134,7 @@ JS_EXPORT NSString *const JSPropertyDescriptorSetKey = @"set";
 @interface ZJSObjectConversionState : NSObject
 @property (nonatomic, strong) NSMutableArray<JSValue *> *values;
 @property (nonatomic, strong) NSMutableArray *objects;
+@property (nonatomic, strong) NSMapTable<NSValue *, id> *byRef;
 - (id)objectForValue:(JSValue *)value;
 - (void)recordValue:(JSValue *)value object:(id)object;
 @end
@@ -146,17 +147,25 @@ JS_EXPORT NSString *const JSPropertyDescriptorSetKey = @"set";
     if (self) {
         _values = [NSMutableArray array];
         _objects = [NSMutableArray array];
+        _byRef = [NSMapTable strongToStrongObjectsMapTable];
     }
     return self;
 }
 
 - (id)objectForValue:(JSValue *)value
 {
+    JSValueRef ref = value.JSValueRef;
+    id fast = [_byRef objectForKey:[NSValue valueWithPointer:ref]];
+    if (fast)
+        return fast;
+    JSGlobalContextRef ctx = value.context.JSGlobalContextRef;
     for (NSUInteger index = 0; index < _values.count; ++index) {
         JSValue *candidate = _values[index];
-        if (JSValueIsStrictEqual(value.context.JSGlobalContextRef,
-                                 value.JSValueRef, candidate.JSValueRef))
-            return _objects[index];
+        if (JSValueIsStrictEqual(ctx, ref, candidate.JSValueRef)) {
+            id found = _objects[index];
+            [_byRef setObject:found forKey:[NSValue valueWithPointer:ref]];
+            return found;
+        }
     }
     return nil;
 }
@@ -165,6 +174,7 @@ JS_EXPORT NSString *const JSPropertyDescriptorSetKey = @"set";
 {
     [_values addObject:value];
     [_objects addObject:object];
+    [_byRef setObject:object forKey:[NSValue valueWithPointer:value.JSValueRef]];
 }
 
 @end
@@ -483,6 +493,8 @@ static JSValueRef ZJSBlockCall(JSContextRef contextRef, JSObjectRef functionRef,
     ZJSNativeArgument *nativeArguments = NULL;
     void *scratch = NULL;
     if (!heapAllocated) {
+        if (ZJSBridgeShouldFail())
+            return NULL;
         memset(stackArguments, 0, nativeCount * sizeof(ZJSNativeArgument));
         memset(stackScratch, 0, scratchCapacity);
         nativeArguments = stackArguments;
@@ -867,6 +879,8 @@ static JSValue *ZJSInvokeSelector(JSContext *context, id target, SEL selector,
     ZJSNativeArgument *nativeArguments = NULL;
     void *scratch = NULL;
     if (!heapAllocated) {
+        if (ZJSBridgeShouldFail())
+            return nil;
         memset(stackArguments, 0, nativeCount * sizeof(ZJSNativeArgument));
         memset(stackScratch, 0, scratchCapacity);
         nativeArguments = stackArguments;
@@ -1222,11 +1236,19 @@ static JSStringRef ZJSStringCreate(NSString *string)
     if (!string)
         return NULL;
     NSUInteger length = string.length;
-    JSChar *characters = length ? ZJSBridgeMalloc(length * sizeof(JSChar)) : NULL;
-    if (length && !characters)
+    if (length == 0)
+        return JSStringCreateWithCharacters(NULL, 0);
+    if (length <= 256) {
+        if (ZJSBridgeShouldFail())
+            return NULL;
+        JSChar stack_characters[256];
+        [string getCharacters:stack_characters range:NSMakeRange(0, length)];
+        return JSStringCreateWithCharacters(stack_characters, length);
+    }
+    JSChar *characters = ZJSBridgeMalloc(length * sizeof(JSChar));
+    if (!characters)
         return NULL;
-    if (length)
-        [string getCharacters:characters range:NSMakeRange(0, length)];
+    [string getCharacters:characters range:NSMakeRange(0, length)];
     JSStringRef result = JSStringCreateWithCharacters(characters, length);
     free(characters);
     return result;
@@ -1509,6 +1531,11 @@ static JSVirtualMachine *ZJSVirtualMachineForGroup(JSContextGroupRef group)
     // (a lone surrogate) takes the exact UTF-16 path instead.
     NSUInteger capacity = [script maximumLengthOfBytesUsingEncoding:NSUTF8StringEncoding];
     char *bytes = capacity ? ZJSBridgeMalloc(capacity) : NULL;
+    if (capacity && !bytes) {
+        if (url)
+            JSStringRelease(url);
+        return nil;
+    }
     NSUInteger used = 0;
     NSRange remaining = NSMakeRange(0, 0);
     BOOL converted = capacity == 0 || (bytes && [script getBytes:bytes maxLength:capacity usedLength:&used

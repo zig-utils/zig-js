@@ -3992,7 +3992,12 @@ fn privateJSHostFunctionNative(
         return machine.throwError("RangeError", "Too many host function arguments");
     if (args.len >= std.math.maxInt(i32))
         return machine.throwError("RangeError", "Too many host function arguments");
-    const registers = try machine.arena.alloc(EncodedValue, register_count);
+    var inline_registers: [22]EncodedValue = undefined;
+    const registers: []EncodedValue = if (register_count <= inline_registers.len)
+        inline_registers[0..register_count]
+    else
+        try gpa.alloc(EncodedValue, register_count);
+    defer if (register_count > inline_registers.len) gpa.free(registers);
     @memset(registers, .empty);
     registers[3] = privateEncodedFromValue(record.context, Value.obj(function));
     registers[4] = EncodedValue.fromInt32(@intCast(args.len + 1));
@@ -4936,11 +4941,22 @@ export fn JSC__JSValue__stringIncludes(
         privateSetPendingAbrupt(context, &machine, err);
         return false;
     };
-    const haystack = machine.toStringV(value_to_search) catch |err| {
+    var scratch = machine.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    var roots_buf = [_]Value{ Value.undef(), Value.undef() };
+    var op_roots = interp.OperandRoots{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    machine.gc_operand_roots = &op_roots;
+    defer machine.gc_operand_roots = op_roots.previous;
+    const haystack_raw = machine.toStringWtf8RootedIn(tmp, value_to_search, &roots_buf[0]) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return false;
     };
-    const needle = machine.toStringV(search_value) catch |err| {
+    const haystack = tmp.dupe(u8, haystack_raw) catch {
+        privateSetPendingAbrupt(context, &machine, error.OutOfMemory);
+        return false;
+    };
+    const needle = machine.toStringWtf8RootedIn(tmp, search_value, &roots_buf[1]) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return false;
     };
@@ -5695,13 +5711,24 @@ export fn JSC__JSValue__createRopeString(
     };
     defer context.popActiveInterpreter(&machine);
 
+    var scratch = machine.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    var roots_buf = [_]Value{ Value.undef(), Value.undef() };
+    var op_roots = interp.OperandRoots{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    machine.gc_operand_roots = &op_roots;
+    defer machine.gc_operand_roots = op_roots.previous;
     const left = privateValueFrom(global, left_encoded) orelse {
         const err = machine.throwError("TypeError", "Rope string value belongs to another VM");
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    const left_string = machine.toStringV(left) catch |err| {
+    const left_raw = machine.toStringWtf8RootedIn(tmp, left, &roots_buf[0]) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    const left_string = tmp.dupe(u8, left_raw) catch {
+        privateSetPendingAbrupt(context, &machine, error.OutOfMemory);
         return .empty;
     };
     const right = privateValueFrom(global, right_encoded) orelse {
@@ -5709,15 +5736,16 @@ export fn JSC__JSValue__createRopeString(
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    const right_string = machine.toStringV(right) catch |err| {
+    const right_string = machine.toStringWtf8RootedIn(tmp, right, &roots_buf[1]) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    const joined = std.mem.concat(context.arena(), u8, &.{ left_string, right_string }) catch |err| {
+    const out_alloc = gc_mod.temporaryAllocator(context.arena());
+    const joined = std.mem.concat(out_alloc, u8, &.{ left_string, right_string }) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    const result = Value.strOwned(context.arena(), joined) catch |err| {
+    const result = Value.strOwned(out_alloc, joined) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
@@ -7357,24 +7385,38 @@ fn privateInternZigStringViewUsing(
     if (bytes.len == 0) return .{ .tagged_ptr = @intFromPtr("".ptr), .len = 0 };
     if (views.get(bytes)) |view| return view.result;
 
-    const units = try privateWTF8ToUTF16(allocator, bytes);
-    var owns_units = true;
-    errdefer if (owns_units) allocator.free(units);
-    const view: PrivateZigStringView = if (interp.Interpreter.jsStringIs8Bit(bytes)) latin1: {
-        const latin1_bytes = try allocator.alloc(u8, units.len);
-        errdefer allocator.free(latin1_bytes);
-        for (units, latin1_bytes) |unit, *byte| byte.* = @intCast(unit);
-        allocator.free(units);
-        owns_units = false;
-        break :latin1 .{
+    var all_ascii = true;
+    for (bytes) |byte| {
+        if ((byte & 0x80) != 0) {
+            all_ascii = false;
+            break;
+        }
+    }
+    const view: PrivateZigStringView = if (all_ascii) ascii: {
+        const latin1_bytes = try allocator.dupe(u8, bytes);
+        break :ascii .{
             .result = .{ .tagged_ptr = @intFromPtr(latin1_bytes.ptr), .len = latin1_bytes.len },
             .storage = .{ .latin1 = latin1_bytes },
         };
-    } else .{
-        .result = .{ .tagged_ptr = @intFromPtr(units.ptr) | (@as(usize, 1) << 63), .len = units.len },
-        .storage = .{ .utf16 = units },
+    } else blk: {
+        const units = try privateWTF8ToUTF16(allocator, bytes);
+        var owns_units = true;
+        errdefer if (owns_units) allocator.free(units);
+        break :blk if (interp.Interpreter.jsStringIs8Bit(bytes)) latin1: {
+            const latin1_bytes = try allocator.alloc(u8, units.len);
+            errdefer allocator.free(latin1_bytes);
+            for (units, latin1_bytes) |unit, *byte| byte.* = @intCast(unit);
+            allocator.free(units);
+            owns_units = false;
+            break :latin1 .{
+                .result = .{ .tagged_ptr = @intFromPtr(latin1_bytes.ptr), .len = latin1_bytes.len },
+                .storage = .{ .latin1 = latin1_bytes },
+            };
+        } else .{
+            .result = .{ .tagged_ptr = @intFromPtr(units.ptr) | (@as(usize, 1) << 63), .len = units.len },
+            .storage = .{ .utf16 = units },
+        };
     };
-    owns_units = false;
     errdefer switch (view.storage) {
         .latin1 => |storage| allocator.free(storage),
         .utf16 => |storage| allocator.free(storage),
@@ -7468,23 +7510,39 @@ export fn JSC__JSString__iterator(
     if (iterator.stop != 0) return;
     const boxed = privateStringBoxFromCell(cell) orelse return;
     if (boxed.owner.c_api_group != context.c_api_group) return;
+    // `iterator.append8`/`append16` consumes the slice synchronously, so feed
+    // it directly without interning permanently into `group.zig_string_views`.
+    if (boxed.value.strIsAscii() or boxed.value.strIsFlatLatin1()) {
+        const raw_bytes = boxed.value.asStr();
+        if (raw_bytes.len == 0 or raw_bytes.len > std.math.maxInt(u32)) return;
+        const callback = iterator.append8 orelse return;
+        callback(iterator, raw_bytes.ptr, @intCast(raw_bytes.len));
+        return;
+    }
     const w = boxed.value.asWtf8Owned(gpa) catch |err| {
         privatePublishBunStringError(context, err);
         return;
     };
     defer gpa.free(w);
-    const view = privateBorrowedZigStringView(group, w) catch |err| {
+    if (w.len == 0) return;
+    const units = privateWTF8ToUTF16(gpa, w) catch |err| {
         privatePublishBunStringError(context, err);
         return;
     };
-    const address = view.tagged_ptr & ((@as(usize, 1) << 53) - 1);
-    if (address == 0 or view.len > std.math.maxInt(u32)) return;
-    if (view.tagged_ptr & (@as(usize, 1) << 63) != 0) {
-        const callback = iterator.append16 orelse return;
-        callback(iterator, @ptrFromInt(address), @intCast(view.len));
-    } else {
+    defer gpa.free(units);
+    if (units.len > std.math.maxInt(u32)) return;
+    if (interp.Interpreter.jsStringIs8Bit(w)) {
+        const latin1_bytes = gpa.alloc(u8, units.len) catch {
+            privatePublishBunStringError(context, error.OutOfMemory);
+            return;
+        };
+        defer gpa.free(latin1_bytes);
+        for (units, latin1_bytes) |unit, *byte| byte.* = @intCast(unit);
         const callback = iterator.append8 orelse return;
-        callback(iterator, @ptrFromInt(address), @intCast(view.len));
+        callback(iterator, latin1_bytes.ptr, @intCast(latin1_bytes.len));
+    } else {
+        const callback = iterator.append16 orelse return;
+        callback(iterator, units.ptr, @intCast(units.len));
     }
 }
 
@@ -12314,7 +12372,9 @@ export fn URLSearchParams__toString(params: ?*anyopaque, ctx: ?*anyopaque, callb
     var machine = context.interpreter();
     context.pushActiveInterpreter(&machine) catch return;
     defer context.popActiveInterpreter(&machine);
-    const bytes = interp.urlSearchParamsSerialize(&machine, boxed.value) catch return;
+    var scratch = machine.stringScratch();
+    defer scratch.deinit();
+    const bytes = interp.urlSearchParamsSerializeIn(&machine, scratch.allocator(), boxed.value) catch return;
     const view = privateBorrowedZigStringView(group, bytes) catch return;
     cb(ctx, &view);
 }
@@ -20412,16 +20472,24 @@ fn evaluateScriptBytes(
         c.debug_script_id = saved_script_id;
         c.debug_script_start_line = saved_start_line;
     }
-    const registered_script = c.registerDebugScript(
-        script_bytes,
-        evaluationSourceName(source_url),
-        if (starting_line_number > 0) @intCast(starting_line_number) else 1,
-    ) catch {
-        setException(c, exception, "OutOfMemory");
-        return null;
-    };
-    c.debug_script_id = registered_script.id;
-    c.debug_script_start_line = registered_script.start_line;
+    // Only retain full script source bytes in `c.arena()` when an inspector is
+    // enabled/attached or a named `source_url` was supplied (needed for
+    // `Debugger.getScriptSource` and `ZigException__collectSourceLines`).
+    if (c.c_api_inspectable or c.debug_script_notify_hook != null or source_url != null) {
+        const registered_script = c.registerDebugScript(
+            script_bytes,
+            evaluationSourceName(source_url),
+            if (starting_line_number > 0) @intCast(starting_line_number) else 1,
+        ) catch {
+            setException(c, exception, "OutOfMemory");
+            return null;
+        };
+        c.debug_script_id = registered_script.id;
+        c.debug_script_start_line = registered_script.start_line;
+    } else {
+        c.debug_script_id = 0;
+        c.debug_script_start_line = if (starting_line_number > 0) @intCast(starting_line_number) else 1;
+    }
     const result = c.evaluateWithThis(script_bytes, this_value) catch |err| {
         // A JS `throw` surfaces the actual thrown value; host failures (parse
         // errors, OOM) surface their error name as a string.
@@ -21070,7 +21138,10 @@ export fn JSValueToStringCopy(ctx: JSContextRef, v: JSValueRef, exception: Excep
         return null;
     };
     defer c.popActiveInterpreter(&machine);
-    const s = machine.toStringV(val) catch |err| {
+    var scratch = machine.stringScratch();
+    defer scratch.deinit();
+    var slot: Value = Value.undef();
+    const s = machine.toStringWtf8RootedIn(scratch.allocator(), val, &slot) catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
         } else {
@@ -21412,16 +21483,44 @@ export fn JSObjectSetPrivate(object: JSObjectRef, data: ?*anyopaque) callconv(.c
     return false;
 }
 
-fn collectArgs(c: *Context, argc: usize, argv: [*c]const JSValueRef, exception: ExceptionRef) ?[]Value {
-    const args = c.arena().alloc(Value, argc) catch {
-        setException(c, exception, "OutOfMemory");
-        return null;
+const CollectedArgs = struct {
+    inline_buf: [16]Value = undefined,
+    heap_buf: ?[]Value = null,
+    len: usize = 0,
+
+    fn slice(self: *const CollectedArgs) []const Value {
+        if (self.heap_buf) |buf| return buf;
+        return self.inline_buf[0..self.len];
+    }
+
+    fn deinit(self: *CollectedArgs) void {
+        if (self.heap_buf) |buf| {
+            gpa.free(buf);
+            self.heap_buf = null;
+        }
+    }
+};
+
+fn collectArgs(c: *Context, argc: usize, argv: [*c]const JSValueRef, exception: ExceptionRef) ?CollectedArgs {
+    var out = CollectedArgs{ .len = argc };
+    const dst: []Value = if (argc <= out.inline_buf.len)
+        out.inline_buf[0..argc]
+    else blk: {
+        const heap = gpa.alloc(Value, argc) catch {
+            setException(c, exception, "OutOfMemory");
+            return null;
+        };
+        out.heap_buf = heap;
+        break :blk heap;
     };
     var i: usize = 0;
     while (i < argc) : (i += 1) {
-        args[i] = valueArgFrom(c, argv[i], exception) orelse return null;
+        dst[i] = valueArgFrom(c, argv[i], exception) orelse {
+            out.deinit();
+            return null;
+        };
     }
-    return args;
+    return out;
 }
 
 export fn JSObjectMakeArray(ctx: JSContextRef, argc: usize, argv: [*c]const JSValueRef, exception: ExceptionRef) callconv(.c) JSObjectRef {
@@ -21430,7 +21529,9 @@ export fn JSObjectMakeArray(ctx: JSContextRef, argc: usize, argv: [*c]const JSVa
         setException(c, exception, "TypeError: argc > 0 requires non-null argv");
         return null;
     }
-    const args = collectArgs(c, argc, argv, exception) orelse return null;
+    var collected = collectArgs(c, argc, argv, exception) orelse return null;
+    defer collected.deinit();
+    const args = collected.slice();
     const gc_saved = gc_mod.setActiveContext(c);
     defer gc_mod.restoreActiveContext(gc_saved);
     const sa_saved = strcell.setActiveArena(c.arena());
@@ -21513,8 +21614,9 @@ fn makeBuiltinObjectFromRefs(
         setException(c, exception, "TypeError: argc > 0 requires non-null argv");
         return null;
     }
-    const args = collectArgs(c, argc, argv, exception) orelse return null;
-    return makeBuiltinObject(c, constructor_kind, args, exception, null, 1);
+    var collected = collectArgs(c, argc, argv, exception) orelse return null;
+    defer collected.deinit();
+    return makeBuiltinObject(c, constructor_kind, collected.slice(), exception, null, 1);
 }
 
 export fn JSObjectMakeDate(ctx: JSContextRef, argc: usize, argv: [*c]const JSValueRef, exception: ExceptionRef) callconv(.c) JSObjectRef {
@@ -23139,7 +23241,9 @@ export fn JSObjectCallAsFunction(ctx: JSContextRef, function: JSObjectRef, this_
             setException(c, exception, "OutOfMemory");
             return null;
         };
-    const args = collectArgs(c, argc, argv, exception) orelse return null;
+    var collected = collectArgs(c, argc, argv, exception) orelse return null;
+    defer collected.deinit();
+    const args = collected.slice();
     if (!obj.isCallableObject()) return null;
     const completion = boxFresh(c, Value.undef()) orelse {
         setException(c, exception, "OutOfMemory");
@@ -23320,8 +23424,7 @@ fn makeHostFunctionObject(
     const obj = try gc_mod.allocObject(c.gc, c.arena());
     obj.* = .{ .native = hostCallbackNative, .proto = machine.functionProto() };
     try obj.setHostCallback(c.arena(), cb, c);
-    const name_copy = try c.arena().dupe(u8, name);
-    try obj.setOwn(c.arena(), c.root_shape, "name", try Value.strOwned(c.arena(), name_copy));
+    try obj.setOwn(c.arena(), c.root_shape, "name", try Value.strAlloc(c.arena(), name));
     try obj.setAttr(c.arena(), "name", .{ .writable = false, .enumerable = false, .configurable = true });
     return obj;
 }
@@ -23398,7 +23501,9 @@ export fn JSObjectCallAsConstructor(ctx: JSContextRef, constructor: JSObjectRef,
         setException(c, exception, "TypeError: value is not a constructor");
         return null;
     };
-    const args = collectArgs(c, argc, argv, exception) orelse return null;
+    var collected = collectArgs(c, argc, argv, exception) orelse return null;
+    defer collected.deinit();
+    const args = collected.slice();
     const gc_saved = gc_mod.setActiveContext(c);
     defer gc_mod.restoreActiveContext(gc_saved);
     const sa_saved = strcell.setActiveArena(c.arena());

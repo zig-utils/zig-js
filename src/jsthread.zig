@@ -5746,8 +5746,8 @@ test "property waitAsync completion survives exhausted temporary-root storage" {
     const pp = promise.promiseOf(Value.obj(object)).?;
     const dependent_pp = promise.promiseOf(Value.obj(dependent)).?;
     pp.reactions_inline = .{
-        .fulfill = .{ .handler = null, .result = dependent_pp },
-        .reject = .{ .handler = null, .result = dependent_pp },
+        .fulfill = promise.Reaction.initPromise(null, dependent_pp),
+        .reject = promise.Reaction.initPromise(null, dependent_pp),
     };
     try ctx.microtasks.items.ensureTotalCapacity(ctx.arena(), 1);
     const g = ctx.gil.?;

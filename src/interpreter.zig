@@ -55437,6 +55437,10 @@ pub fn urlSearchParamsCreateFromString(self: *Interpreter, init: []const u8) Eva
 
 /// c_api `URLSearchParams__toString`: serialize the pairs slot exactly like
 /// the JS `toString` method (empty string when the slot is absent).
+pub fn urlSearchParamsSerializeIn(self: *Interpreter, allocator: std.mem.Allocator, this: Value) EvalError![]const u8 {
+    return uspToStringIn(self, allocator, this);
+}
+
 pub fn urlSearchParamsSerialize(self: *Interpreter, this: Value) EvalError![]const u8 {
     return uspToString(self, this);
 }
@@ -56124,7 +56128,9 @@ fn fdUSVString(self: *Interpreter, input: Value) EvalError![]const u8 {
     return fdUSVStringIn(self, self.arena, input);
 }
 
-fn fdPairIn(allocator: std.mem.Allocator, pair: Value) EvalError!struct { name: []const u8, value: Value } {
+const FdPair = struct { name: []const u8, value: Value };
+
+fn fdPairIn(allocator: std.mem.Allocator, pair: Value) EvalError!FdPair {
     if (!pair.isObject()) return .{ .name = "", .value = Value.str("") };
     const entry = pair.asObj();
     const name_value = entry.elementAt(0) orelse Value.str("");
@@ -56134,7 +56140,7 @@ fn fdPairIn(allocator: std.mem.Allocator, pair: Value) EvalError!struct { name: 
     };
 }
 
-fn fdPair(self: *Interpreter, pair: Value) EvalError!struct { name: []const u8, value: Value } {
+fn fdPair(self: *Interpreter, pair: Value) EvalError!FdPair {
     return fdPairIn(self.arena, pair);
 }
 
@@ -67011,8 +67017,8 @@ test "shared-buffer waitAsync completion survives exhausted temporary-root stora
     const pp = promise.promiseOf(Value.obj(object)).?;
     const dependent_pp = promise.promiseOf(Value.obj(dependent)).?;
     pp.reactions_inline = .{
-        .fulfill = .{ .handler = null, .result = dependent_pp },
-        .reject = .{ .handler = null, .result = dependent_pp },
+        .fulfill = promise.Reaction.initPromise(null, dependent_pp),
+        .reject = promise.Reaction.initPromise(null, dependent_pp),
     };
     const storage = try shared_buffer.SharedBufferStorage.create(4, null);
     defer storage.release();
@@ -67091,8 +67097,8 @@ test "shared-buffer waitAsync harvest boundary retains every outcome under alloc
         target.* = promise.promiseOf(Value.obj(object)).?;
         dependents[i] = promise.promiseOf(Value.obj(try promise.newPromise(&machine))).?;
         target.*.reactions_inline = .{
-            .fulfill = .{ .handler = null, .result = dependents[i] },
-            .reject = .{ .handler = null, .result = dependents[i] },
+            .fulfill = promise.Reaction.initPromise(null, dependents[i]),
+            .reject = promise.Reaction.initPromise(null, dependents[i]),
         };
         var completion = try promise.PreparedSettlement.prepare(&machine, &ctx.microtasks);
         defer completion.cancel(&machine);
