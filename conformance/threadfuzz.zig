@@ -22,21 +22,33 @@ const Worker = js.Worker;
 // keeps reaching ordinary safepoints while the existing peers remain live.
 const ParallelCollectionCheckpoint = struct {
     context: *js.Context,
-    before: u64 = 0,
+    before: std.atomic.Value(u64) = .init(0),
+
+    fn arm(raw: *anyopaque, _: js.Value, _: []const js.Value) js.HostError!js.Value {
+        const machine: *js.Interpreter = @ptrCast(@alignCast(raw));
+        const checkpoint: *@This() = @ptrCast(@alignCast(machine.active_native.?.private_data.?));
+        const count = checkpoint.context.gc_par_collections.load(.acquire);
+        checkpoint.before.store(count, .release);
+        return js.Value.num(@floatFromInt(count));
+    }
 
     fn completed(raw: *anyopaque, _: js.Value, _: []const js.Value) js.HostError!js.Value {
         const machine: *js.Interpreter = @ptrCast(@alignCast(raw));
         const checkpoint: *@This() = @ptrCast(@alignCast(machine.active_native.?.private_data.?));
-        return js.Value.boolVal(checkpoint.context.gc_par_collections.load(.acquire) > checkpoint.before);
+        return js.Value.boolVal(checkpoint.context.gc_par_collections.load(.acquire) > checkpoint.before.load(.acquire));
     }
 
     fn install(self: *@This()) !void {
         const ctx = self.context;
+        self.before.store(ctx.gc_par_collections.load(.acquire), .release);
         const saved = js.gc.setActiveContext(ctx);
         defer js.gc.restoreActiveContext(saved);
-        const function = try js.gc.allocObj(ctx.arena());
-        function.* = .{ .native = completed, .private_data = self };
-        try ctx.global_object.setOwn(ctx.arena(), ctx.root_shape, "__threadfuzzParallelCollectionCompleted", js.Value.obj(function));
+        const arm_fn = try js.gc.allocObj(ctx.arena());
+        arm_fn.* = .{ .native = arm, .private_data = self };
+        try ctx.global_object.setOwn(ctx.arena(), ctx.root_shape, "__threadfuzzArmParallelCollectionCheckpoint", js.Value.obj(arm_fn));
+        const completed_fn = try js.gc.allocObj(ctx.arena());
+        completed_fn.* = .{ .native = completed, .private_data = self };
+        try ctx.global_object.setOwn(ctx.arena(), ctx.root_shape, "__threadfuzzParallelCollectionCompleted", js.Value.obj(completed_fn));
     }
 };
 
@@ -6622,6 +6634,7 @@ fn runFinalizationAsyncJoinCleanupInterleavingKind(gpa: std.mem.Allocator, seed:
             "";
     const midgc_pressure_src =
         if (midgc)
+            \\  __threadfuzzArmParallelCollectionCheckpoint();
             \\  const __midgcFinAsyncKeep = [];
             \\  for (let round = 0; round < __MIDGC_ROUNDS__; round++) {
             \\    for (let i = 0; i < __MIDGC_PER_ROUND__; i++)
@@ -6794,7 +6807,7 @@ fn runFinalizationAsyncJoinCleanupInterleavingKind(gpa: std.mem.Allocator, seed:
 
     const before_attempts = if (midgc) ctx.gc_par_attempts.load(.monotonic) else 0;
     const before_collections = if (midgc) ctx.gc_par_collections.load(.monotonic) else 0;
-    collection_checkpoint.before = before_collections;
+    collection_checkpoint.before.store(before_collections, .release);
     const joined = ctx.evaluate(src) catch |err| {
         const msg_txt = if (ctx.exception) |ex| blk: {
             var render = ctx.interpreter();
@@ -11667,6 +11680,8 @@ fn runMidScriptNestedThreadAsyncJoinCleanupGc(gpa: std.mem.Allocator, seed: u64)
         return false;
     };
     defer ctx.destroy();
+    var collection_checkpoint = ParallelCollectionCheckpoint{ .context = ctx };
+    try collection_checkpoint.install();
 
     const src = try std.fmt.allocPrint(
         gpa,
@@ -11729,6 +11744,7 @@ fn runMidScriptNestedThreadAsyncJoinCleanupGc(gpa: std.mem.Allocator, seed: u64)
         \\  $drainFinalizationCleanup();
         \\  if (globalThis.__midgcNestedThreadCleanupCount > {d})
         \\    throw new Error('midgc nested thread cleanup overcount before child release');
+        \\  __threadfuzzArmParallelCollectionCheckpoint();
         \\  const keep = [];
         \\  for (let round = 0; round < {d}; round++) {{
         \\    for (let i = 0; i < {d}; i++)
@@ -11738,6 +11754,7 @@ fn runMidScriptNestedThreadAsyncJoinCleanupGc(gpa: std.mem.Allocator, seed: u64)
         \\    if (spin < 0) keep.push({{ impossible: true }});
         \\  }}
         \\  if (typeof gc === 'function') gc();
+        \\  while (!__threadfuzzParallelCollectionCompleted()) {{}}
         \\  Atomics.store(gate, 'releaseParents', 1);
         \\  Atomics.notify(gate, 'releaseParents', {d});
         \\  const records = [];
@@ -12607,6 +12624,7 @@ fn runWorkerTerminateThreadLocalAsyncHoldCleanupInterleavingKind(
         try std.fmt.allocPrint(
             gpa,
             \\  if ({d} > 0) {{
+            \\    __threadfuzzArmParallelCollectionCheckpoint();
             \\    const keep = [];
             \\    const midRoot = {{ seed: {d}, label: 'midgc-worker-tls-asynchold-root' }};
             \\    for (let round = 0; round < {d}; round++) {{
@@ -12883,7 +12901,7 @@ fn runWorkerTerminateThreadLocalAsyncHoldCleanupInterleavingKind(
     defer gpa.free(fail_src);
     const before_attempts = if (midgc) ctx.gc_par_attempts.load(.monotonic) else 0;
     const before_collections = if (midgc) ctx.gc_par_collections.load(.monotonic) else 0;
-    collection_checkpoint.before = before_collections;
+    collection_checkpoint.before.store(before_collections, .release);
     if (ctx.evaluate(fail_src)) |_| {
         std.debug.print("seed {d}: worker terminate/ThreadLocal asyncHold failure script returned normally\n", .{seed});
         return false;
@@ -13676,6 +13694,8 @@ fn runMidScriptWaitPumpGc(gpa: std.mem.Allocator, seed: u64) !bool {
         return false;
     };
     defer ctx.destroy();
+    var collection_checkpoint = ParallelCollectionCheckpoint{ .context = ctx };
+    try collection_checkpoint.install();
 
     const src = try std.fmt.allocPrint(
         gpa,
@@ -13920,6 +13940,7 @@ fn runMidScriptWaitPumpGc(gpa: std.mem.Allocator, seed: u64) !bool {
         \\    Atomics.wait(gate, 'joinThrowReady', 0, 1);
         \\  while (Atomics.load(gate, 'asyncCondReady') === 0)
         \\    Atomics.wait(gate, 'asyncCondReady', 0, 1);
+        \\  __threadfuzzArmParallelCollectionCheckpoint();
         \\  const keep = [];
         \\  for (let round = 0; round < {d}; round++) {{
         \\    for (let i = 0; i < {d}; i++) {{
@@ -13958,6 +13979,8 @@ fn runMidScriptWaitPumpGc(gpa: std.mem.Allocator, seed: u64) !bool {
         \\    throw new Error('rejected asyncHold grant was not pumped during mid-script GC pressure');
         \\  if (asyncRejectThen !== asyncRoot.nested.base + 28672)
         \\    throw new Error('bad rejected asyncHold midgc score: ' + asyncRejectThen);
+        \\  // Observe a finishing sweep while every parked peer and root remains live.
+        \\  while (!__threadfuzzParallelCollectionCompleted()) {{}}
         \\  condLock.hold(() => {{
         \\    Atomics.store(gate, 'state', 1);
         \\    Atomics.notify(gate, 'state');
@@ -14062,6 +14085,7 @@ fn runMidScriptWaitPumpGc(gpa: std.mem.Allocator, seed: u64) !bool {
 
     const before_attempts = ctx.gc_par_attempts.load(.monotonic);
     const before_collections = ctx.gc_par_collections.load(.monotonic);
+    collection_checkpoint.before.store(before_collections, .release);
     const expected: f64 = @floatFromInt(rounds * per_round);
     var expected_cleanup_count: usize = 0;
     var expected_cleanup_sum: usize = 0;
@@ -14213,6 +14237,8 @@ fn runMidScriptSyncWaitCleanupGc(gpa: std.mem.Allocator, seed: u64) !bool {
         return false;
     };
     defer ctx.destroy();
+    var collection_checkpoint = ParallelCollectionCheckpoint{ .context = ctx };
+    try collection_checkpoint.install();
     var machine = ctx.interpreter();
 
     const worker_msg_src = try std.fmt.allocPrint(
@@ -14400,6 +14426,7 @@ fn runMidScriptSyncWaitCleanupGc(gpa: std.mem.Allocator, seed: u64) !bool {
         \\  }}
         \\  if (globalThis.__midgcSyncWaitAsyncCount !== waitAsyncTimeoutCount)
         \\    throw new Error('midgc sync waitAsync timeouts did not settle before sweep: ' + globalThis.__midgcSyncWaitAsyncCount);
+        \\  __threadfuzzArmParallelCollectionCheckpoint();
         \\  const keep = [];
         \\  for (let round = 0; round < {d}; round++) {{
         \\    for (let i = 0; i < {d}; i++) {{
@@ -14417,6 +14444,7 @@ fn runMidScriptSyncWaitCleanupGc(gpa: std.mem.Allocator, seed: u64) !bool {
         \\    if (spin < 0) keep.push({{ impossible: true }});
         \\  }}
         \\  if (typeof gc === 'function') gc();
+        \\  while (!__threadfuzzParallelCollectionCompleted()) {{}}
         \\  if (Atomics.load(workerView, 1) !== 1)
         \\    throw new Error('midgc sync-wait Worker was not parked through sweep');
         \\  if (Atomics.load(moduleWorkerView, 1) !== 1)
@@ -14668,6 +14696,8 @@ fn runMidScriptSyncWaitBurstCleanupGc(gpa: std.mem.Allocator, seed: u64) !bool {
         return false;
     };
     defer ctx.destroy();
+    var collection_checkpoint = ParallelCollectionCheckpoint{ .context = ctx };
+    try collection_checkpoint.install();
 
     const src = try std.fmt.allocPrint(
         gpa,
@@ -14757,6 +14787,7 @@ fn runMidScriptSyncWaitBurstCleanupGc(gpa: std.mem.Allocator, seed: u64) !bool {
         \\  $drainFinalizationCleanup();
         \\  if (globalThis.__midgcSyncBurstCleanupCount !== 0)
         \\    throw new Error('midgc sync-burst cleanup fired before parked sweep');
+        \\  __threadfuzzArmParallelCollectionCheckpoint();
         \\  const keep = [];
         \\  const root = {{ seed: seedMarker, tag: 'midgc-sync-burst-main-root' }};
         \\  for (let round = 0; round < {d}; round++) {{
@@ -14767,6 +14798,7 @@ fn runMidScriptSyncWaitBurstCleanupGc(gpa: std.mem.Allocator, seed: u64) !bool {
         \\    if (spin < 0) keep.push({{ impossible: true }});
         \\  }}
         \\  if (typeof gc === 'function') gc();
+        \\  while (!__threadfuzzParallelCollectionCompleted()) {{}}
         \\  $drainFinalizationCleanup();
         \\  if (globalThis.__midgcSyncBurstCleanupCount !== 0)
         \\    throw new Error('midgc sync-burst cleanup fired while peers were parked');
@@ -14922,6 +14954,8 @@ fn runMidScriptSyncTimeoutGc(gpa: std.mem.Allocator, seed: u64) !bool {
         return false;
     };
     defer ctx.destroy();
+    var collection_checkpoint = ParallelCollectionCheckpoint{ .context = ctx };
+    try collection_checkpoint.install();
 
     // Finite waits may expire before the allocation sweep finishes. Retain
     // their root graphs until main publishes sweep completion; liveness must
@@ -15002,6 +15036,7 @@ fn runMidScriptSyncTimeoutGc(gpa: std.mem.Allocator, seed: u64) !bool {
         \\  $drainFinalizationCleanup();
         \\  if (globalThis.__midgcSyncTimeoutCleanupCount !== 0)
         \\    throw new Error('midgc sync-timeout cleanup fired before parked sweep');
+        \\  __threadfuzzArmParallelCollectionCheckpoint();
         \\  const keep = [];
         \\  const root = {{ seed: seedMarker, tag: 'midgc-sync-timeout-main-root' }};
         \\  for (let round = 0; round < {d}; round++) {{
@@ -15012,6 +15047,7 @@ fn runMidScriptSyncTimeoutGc(gpa: std.mem.Allocator, seed: u64) !bool {
         \\    if (spin < 0) keep.push({{ impossible: true }});
         \\  }}
         \\  if (typeof gc === 'function') gc();
+        \\  while (!__threadfuzzParallelCollectionCompleted()) {{}}
         \\  $drainFinalizationCleanup();
         \\  if (globalThis.__midgcSyncTimeoutCleanupCount !== 0)
         \\    throw new Error('midgc sync-timeout cleanup fired before the parked-root release');
@@ -15145,6 +15181,8 @@ fn runMidScriptAtomicsMutexLockIfAvailableGc(gpa: std.mem.Allocator, seed: u64) 
         return false;
     };
     defer ctx.destroy();
+    var collection_checkpoint = ParallelCollectionCheckpoint{ .context = ctx };
+    try collection_checkpoint.install();
 
     const src = try std.fmt.allocPrint(
         gpa,
@@ -15251,6 +15289,7 @@ fn runMidScriptAtomicsMutexLockIfAvailableGc(gpa: std.mem.Allocator, seed: u64) 
         \\  $drainFinalizationCleanup();
         \\  if (globalThis.__midgcMutexLiaCleanupCount !== 0)
         \\    throw new Error('midgc lockIfAvailable cleanup fired before parked sweep');
+        \\  __threadfuzzArmParallelCollectionCheckpoint();
         \\  const keep = [];
         \\  const root = {{ seed: seedMarker, tag: 'midgc-mutex-lia-main-root' }};
         \\  for (let round = 0; round < {d}; round++) {{
@@ -15261,6 +15300,7 @@ fn runMidScriptAtomicsMutexLockIfAvailableGc(gpa: std.mem.Allocator, seed: u64) 
         \\    if (spin < 0) keep.push({{ impossible: true }});
         \\  }}
         \\  if (typeof gc === 'function') gc();
+        \\  while (!__threadfuzzParallelCollectionCompleted()) {{}}
         \\  $drainFinalizationCleanup();
         \\  if (globalThis.__midgcMutexLiaAcquireCleanupCount !== 0)
         \\    throw new Error('midgc lockIfAvailable acquire cleanup fired while peers were parked');
@@ -15406,6 +15446,8 @@ fn runMidScriptAtomicsConditionWaitGc(gpa: std.mem.Allocator, seed: u64) !bool {
         return false;
     };
     defer ctx.destroy();
+    var collection_checkpoint = ParallelCollectionCheckpoint{ .context = ctx };
+    try collection_checkpoint.install();
 
     const src = try std.fmt.allocPrint(
         gpa,
@@ -15472,6 +15514,7 @@ fn runMidScriptAtomicsConditionWaitGc(gpa: std.mem.Allocator, seed: u64) !bool {
         \\  $drainFinalizationCleanup();
         \\  if (globalThis.__midgcCondWaitCleanupCount !== 0)
         \\    throw new Error('midgc Condition.wait cleanup fired before parked sweep');
+        \\  __threadfuzzArmParallelCollectionCheckpoint();
         \\  const keep = [];
         \\  const root = {{ seed: seedMarker, tag: 'midgc-condition-wait-main-root' }};
         \\  for (let round = 0; round < {d}; round++) {{
@@ -15482,6 +15525,7 @@ fn runMidScriptAtomicsConditionWaitGc(gpa: std.mem.Allocator, seed: u64) !bool {
         \\    if (spin < 0) keep.push({{ impossible: true }});
         \\  }}
         \\  if (typeof gc === 'function') gc();
+        \\  while (!__threadfuzzParallelCollectionCompleted()) {{}}
         \\  $drainFinalizationCleanup();
         \\  if (globalThis.__midgcCondWaitCleanupCount !== 0)
         \\    throw new Error('midgc Condition.wait cleanup fired while peers were parked');
@@ -15617,6 +15661,8 @@ fn runMidScriptThreadLocalFinalizationGc(gpa: std.mem.Allocator, seed: u64) !boo
         return false;
     };
     defer ctx.destroy();
+    var collection_checkpoint = ParallelCollectionCheckpoint{ .context = ctx };
+    try collection_checkpoint.install();
 
     const src = try std.fmt.allocPrint(
         gpa,
@@ -15658,6 +15704,7 @@ fn runMidScriptThreadLocalFinalizationGc(gpa: std.mem.Allocator, seed: u64) !boo
         \\  $drainFinalizationCleanup();
         \\  if (globalThis.__midgcTlsFinCleanupCount !== 0)
         \\    throw new Error('midgc ThreadLocal cleanup fired before parked roots released');
+        \\  __threadfuzzArmParallelCollectionCheckpoint();
         \\  const keep = [];
         \\  for (let round = 0; round < {d}; round++) {{
         \\    for (let i = 0; i < {d}; i++)
@@ -15667,6 +15714,7 @@ fn runMidScriptThreadLocalFinalizationGc(gpa: std.mem.Allocator, seed: u64) !boo
         \\    if (spin < 0) keep.push({{ impossible: true }});
         \\  }}
         \\  if (typeof gc === 'function') gc();
+        \\  while (!__threadfuzzParallelCollectionCompleted()) {{}}
         \\  $drainFinalizationCleanup();
         \\  if (globalThis.__midgcTlsFinCleanupCount !== 0)
         \\    throw new Error('midgc ThreadLocal cleanup fired during parked sweep');
@@ -15780,6 +15828,8 @@ fn runMidScriptThreadLocalTerminationCleanupGc(gpa: std.mem.Allocator, seed: u64
         return false;
     };
     defer ctx.destroy();
+    var collection_checkpoint = ParallelCollectionCheckpoint{ .context = ctx };
+    try collection_checkpoint.install();
 
     const src = try std.fmt.allocPrint(
         gpa,
@@ -15822,6 +15872,7 @@ fn runMidScriptThreadLocalTerminationCleanupGc(gpa: std.mem.Allocator, seed: u64
         \\  $drainFinalizationCleanup();
         \\  if (Atomics.load(globalThis.__midgcTlsTermCleanup, 'count') !== 0)
         \\    throw new Error('midgc ThreadLocal termination cleanup fired before sweep');
+        \\  __threadfuzzArmParallelCollectionCheckpoint();
         \\  const keep = [];
         \\  for (let round = 0; round < {d}; round++) {{
         \\    for (let i = 0; i < {d}; i++)
@@ -15833,10 +15884,14 @@ fn runMidScriptThreadLocalTerminationCleanupGc(gpa: std.mem.Allocator, seed: u64
         \\  if (keep.length !== {d})
         \\    throw new Error('bad midgc ThreadLocal termination keep length ' + keep.length);
         \\  if (typeof gc === 'function') gc();
+        \\  // Observe a finishing sweep while ThreadLocal owners remain parked and live.
+        \\  while (!__threadfuzzParallelCollectionCompleted()) {{}}
         \\  $drainFinalizationCleanup();
         \\  if (Atomics.load(globalThis.__midgcTlsTermCleanup, 'count') !== 0)
         \\    throw new Error('midgc ThreadLocal termination cleanup fired while owners were parked');
-        \\  throw new Error('threadfuzz midgc ThreadLocal termination cleanup {d}');
+        \\  const intended = new Error('threadfuzz midgc ThreadLocal termination cleanup {d}');
+        \\  globalThis.__midgcTlsTermIntendedError = intended;
+        \\  throw intended;
         \\}})();
         \\
     ,
@@ -15857,12 +15912,26 @@ fn runMidScriptThreadLocalTerminationCleanupGc(gpa: std.mem.Allocator, seed: u64
 
     const before_attempts = ctx.gc_par_attempts.load(.monotonic);
     const before_collections = ctx.gc_par_collections.load(.monotonic);
+    collection_checkpoint.before.store(before_collections, .release);
     if (ctx.evaluate(src)) |_| {
         std.debug.print("seed {d}: midgc ThreadLocal termination cleanup script returned normally\n", .{seed});
         return false;
     } else |err| {
         if (err != error.Throw) {
             std.debug.print("seed {d}: midgc ThreadLocal termination cleanup failed with {s}\n", .{ seed, @errorName(err) });
+            return false;
+        }
+        const thrown = ctx.exception orelse {
+            std.debug.print("seed {d}: midgc ThreadLocal termination cleanup threw with null exception\n", .{seed});
+            return false;
+        };
+        const intended = ctx.global_object.getOwn("__midgcTlsTermIntendedError") orelse js.Value.undef();
+        if (!thrown.isObject() or !intended.isObject() or thrown.asObj() != intended.asObj()) {
+            const msg_txt = blk: {
+                var render = ctx.interpreter();
+                break :blk render.toStringV(thrown) catch "<unstringifiable>";
+            };
+            std.debug.print("seed {d}: midgc ThreadLocal termination cleanup threw unexpected error: {s}\n", .{ seed, msg_txt });
             return false;
         }
     }
@@ -15973,6 +16042,8 @@ fn runMidScriptThreadRestrictFinalizationGc(gpa: std.mem.Allocator, seed: u64) !
         return false;
     };
     defer ctx.destroy();
+    var collection_checkpoint = ParallelCollectionCheckpoint{ .context = ctx };
+    try collection_checkpoint.install();
 
     const src = try std.fmt.allocPrint(
         gpa,
@@ -16043,6 +16114,7 @@ fn runMidScriptThreadRestrictFinalizationGc(gpa: std.mem.Allocator, seed: u64) !
         \\  $drainFinalizationCleanup();
         \\  if (globalThis.__midgcRestrictFinCleanupCount !== 0)
         \\    throw new Error('midgc restrict cleanup fired before owner threads released');
+        \\  __threadfuzzArmParallelCollectionCheckpoint();
         \\  const keep = [];
         \\  for (let round = 0; round < {d}; round++) {{
         \\    for (let i = 0; i < {d}; i++)
@@ -16052,6 +16124,7 @@ fn runMidScriptThreadRestrictFinalizationGc(gpa: std.mem.Allocator, seed: u64) !
         \\    if (spin < 0) keep.push({{ impossible: true }});
         \\  }}
         \\  if (typeof gc === 'function') gc();
+        \\  while (!__threadfuzzParallelCollectionCompleted()) {{}}
         \\  $drainFinalizationCleanup();
         \\  if (globalThis.__midgcRestrictFinCleanupCount !== 0)
         \\    throw new Error('midgc restrict cleanup fired while owner threads were parked');
@@ -16232,6 +16305,8 @@ fn runMidScriptWeakCollectionGc(gpa: std.mem.Allocator, seed: u64) !bool {
         return false;
     };
     defer ctx.destroy();
+    var collection_checkpoint = ParallelCollectionCheckpoint{ .context = ctx };
+    try collection_checkpoint.install();
 
     const src = try std.fmt.allocPrint(
         gpa,
@@ -16302,6 +16377,7 @@ fn runMidScriptWeakCollectionGc(gpa: std.mem.Allocator, seed: u64) !bool {
         \\    Atomics.wait(gate, 'condReady', 0, 1);
         \\  while (Atomics.load(gate, 'lockReady') === 0)
         \\    Atomics.wait(gate, 'lockReady', 0, 1);
+        \\  __threadfuzzArmParallelCollectionCheckpoint();
         \\  const keep = [];
         \\  let liveSum = 0;
         \\  for (let round = 0; round < {d}; round++) {{
@@ -16345,6 +16421,7 @@ fn runMidScriptWeakCollectionGc(gpa: std.mem.Allocator, seed: u64) !bool {
         \\  if (liveSum !== {d})
         \\    throw new Error('bad midgc weak live construction sum ' + liveSum + '/' + {d});
         \\  if (typeof gc === 'function') gc();
+        \\  while (!__threadfuzzParallelCollectionCompleted()) {{}}
         \\  Atomics.store(gate, 'prop', 1);
         \\  Atomics.notify(gate, 'prop');
         \\  condLock.hold(() => {{
@@ -16743,6 +16820,8 @@ fn runMidScriptPromisePublicationGc(gpa: std.mem.Allocator, seed: u64) !bool {
         return false;
     };
     defer ctx.destroy();
+    var collection_checkpoint = ParallelCollectionCheckpoint{ .context = ctx };
+    try collection_checkpoint.install();
 
     const src = try std.fmt.allocPrint(
         gpa,
@@ -16896,6 +16975,7 @@ fn runMidScriptPromisePublicationGc(gpa: std.mem.Allocator, seed: u64) !bool {
         \\    Atomics.wait(gate, 'rejectReady', 0, 1);
         \\  while (Atomics.load(gate, 'thenReady') === 0)
         \\    Atomics.wait(gate, 'thenReady', 0, 1);
+        \\  __threadfuzzArmParallelCollectionCheckpoint();
         \\  const keep = [];
         \\  for (let round = 0; round < {d}; round++) {{
         \\    for (let i = 0; i < {d}; i++) {{
@@ -16911,6 +16991,7 @@ fn runMidScriptPromisePublicationGc(gpa: std.mem.Allocator, seed: u64) !bool {
         \\    if (spin < 0) keep.push({{ never: true }});
         \\  }}
         \\  if (typeof gc === 'function') gc();
+        \\  while (!__threadfuzzParallelCollectionCompleted()) {{}}
         \\  const joinedPromise = returnedThread.join();
         \\  if (!(joinedPromise instanceof Promise))
         \\    throw new Error('midgc join did not return child promise');
@@ -17142,6 +17223,8 @@ fn runMidScriptPropertyWaitAsyncLateSettlementGc(gpa: std.mem.Allocator, seed: u
         return false;
     };
     defer ctx.destroy();
+    var collection_checkpoint = ParallelCollectionCheckpoint{ .context = ctx };
+    try collection_checkpoint.install();
 
     // Adoption observers follow the settling-thread rule, so their shared
     // totals need atomic read/modify/write even when join observers run here.
@@ -17212,6 +17295,7 @@ fn runMidScriptPropertyWaitAsyncLateSettlementGc(gpa: std.mem.Allocator, seed: u
         \\  }}
         \\  while (Atomics.load(gate, 'ready') < {d})
         \\    Atomics.wait(gate, 'ready', Atomics.load(gate, 'ready'), 1);
+        \\  __threadfuzzArmParallelCollectionCheckpoint();
         \\  var keep = [];
         \\  for (var round = 0; round < {d}; round++) {{
         \\    for (var i = 0; i < {d}; i++) {{
@@ -17227,6 +17311,7 @@ fn runMidScriptPropertyWaitAsyncLateSettlementGc(gpa: std.mem.Allocator, seed: u
         \\    if (spin < 0) keep.push({{ impossible: true }});
         \\  }}
         \\  if (typeof gc === 'function') gc();
+        \\  while (!__threadfuzzParallelCollectionCompleted()) {{}}
         \\  for (var tid = 0; tid < threads.length; tid++) {{
         \\    (function(tid) {{
         \\      var joined = threads[tid].join();
@@ -17406,6 +17491,8 @@ fn runMidScriptMicrotaskChurnGc(gpa: std.mem.Allocator, seed: u64) !bool {
         return false;
     };
     defer ctx.destroy();
+    var collection_checkpoint = ParallelCollectionCheckpoint{ .context = ctx };
+    try collection_checkpoint.install();
 
     // waitAsync, asyncJoin and callback-form asyncHold reactions may run on
     // settling threads after their primitive has released ownership. Ordinary
@@ -17540,6 +17627,7 @@ fn runMidScriptMicrotaskChurnGc(gpa: std.mem.Allocator, seed: u64) !bool {
         \\  }}
         \\  while (Atomics.load(gate, 'ready') < {d})
         \\    Atomics.wait(gate, 'ready', Atomics.load(gate, 'ready'), 1);
+        \\  __threadfuzzArmParallelCollectionCheckpoint();
         \\  const keep = [];
         \\  for (let round = 0; round < {d}; round++) {{
         \\    for (let i = 0; i < {d}; i++) {{
@@ -17555,6 +17643,7 @@ fn runMidScriptMicrotaskChurnGc(gpa: std.mem.Allocator, seed: u64) !bool {
         \\    if (spin < 0) keep.push({{ impossible: true }});
         \\  }}
         \\  if (typeof gc === 'function') gc();
+        \\  while (!__threadfuzzParallelCollectionCompleted()) {{}}
         \\  for (const t of threads) {{
         \\    const joined = t.join();
         \\    if (!joined || joined.nested.seed !== {d})
@@ -17740,6 +17829,8 @@ fn runMidScriptCreatorOwnedBufferGc(gpa: std.mem.Allocator, seed: u64) !bool {
         return false;
     };
     defer ctx.destroy();
+    var collection_checkpoint = ParallelCollectionCheckpoint{ .context = ctx };
+    try collection_checkpoint.install();
 
     const src = try std.fmt.allocPrint(
         gpa,
@@ -17791,6 +17882,7 @@ fn runMidScriptCreatorOwnedBufferGc(gpa: std.mem.Allocator, seed: u64) !bool {
         \\  }}
         \\  while (Atomics.load(gate, 'ready') < {d})
         \\    Atomics.wait(gate, 'ready', Atomics.load(gate, 'ready'), 1);
+        \\  __threadfuzzArmParallelCollectionCheckpoint();
         \\  const keep = [];
         \\  for (let round = 0; round < {d}; round++) {{
         \\    for (let i = 0; i < {d}; i++) {{
@@ -17806,6 +17898,7 @@ fn runMidScriptCreatorOwnedBufferGc(gpa: std.mem.Allocator, seed: u64) !bool {
         \\    if (spin < 0) keep.push({{ impossible: true }});
         \\  }}
         \\  if (typeof gc === 'function') gc();
+        \\  while (!__threadfuzzParallelCollectionCompleted()) {{}}
         \\  let total = 0;
         \\  for (const t of threads) {{
         \\    const bundle = t.join();
@@ -17988,6 +18081,8 @@ fn runMidScriptWorkerCloseTerminateProfile(gpa: std.mem.Allocator, seed: u64, co
         return false;
     };
     defer ctx.destroy();
+    var collection_checkpoint = ParallelCollectionCheckpoint{ .context = ctx };
+    try collection_checkpoint.install();
     var machine = ctx.interpreter();
 
     const msg_prefix = if (module_worker) "__midgcModuleWorkerClose" else "__midgcWorkerClose";
@@ -18180,6 +18275,7 @@ fn runMidScriptWorkerCloseTerminateProfile(gpa: std.mem.Allocator, seed: u64, co
         \\  }}
         \\  while (Atomics.load(gate, 'ready') < {d})
         \\    Atomics.wait(gate, 'ready', Atomics.load(gate, 'ready'), 1);
+        \\  __threadfuzzArmParallelCollectionCheckpoint();
         \\  const keep = [];
         \\  const root = {{ seed: {d}, tag: 'midgc-worker-close-main-root' }};
         \\  for (let round = 0; round < {d}; round++) {{
@@ -18198,6 +18294,7 @@ fn runMidScriptWorkerCloseTerminateProfile(gpa: std.mem.Allocator, seed: u64, co
         \\    if (spin < 0) keep.push({{ impossible: true }});
         \\  }}
         \\  if (typeof gc === 'function') gc();
+        \\  while (!__threadfuzzParallelCollectionCompleted()) {{}}
         \\  Atomics.store(gate, 'release', 1);
         \\  Atomics.notify(gate, 'release', {d});
         \\  let joinSum = 0;
@@ -18463,6 +18560,8 @@ fn runMidScriptWorkerCleanupProfile(gpa: std.mem.Allocator, seed: u64, comptime 
         return false;
     };
     defer ctx.destroy();
+    var collection_checkpoint = ParallelCollectionCheckpoint{ .context = ctx };
+    try collection_checkpoint.install();
     var machine = ctx.interpreter();
 
     const msg_src = try std.fmt.allocPrint(
@@ -18606,6 +18705,7 @@ fn runMidScriptWorkerCleanupProfile(gpa: std.mem.Allocator, seed: u64, comptime 
         \\    ;
         \\  if (Atomics.load(v, 3) === 0)
         \\    throw new Error('midgc worker-cleanup workers did not run concurrently');
+        \\  __threadfuzzArmParallelCollectionCheckpoint();
         \\  const keep = [];
         \\  const root = {{ seed: {d}, tag: 'midgc-worker-cleanup-main-root' }};
         \\  for (let round = 0; round < {d}; round++) {{
@@ -18624,6 +18724,7 @@ fn runMidScriptWorkerCleanupProfile(gpa: std.mem.Allocator, seed: u64, comptime 
         \\    if (spin < 0) keep.push({{ impossible: true }});
         \\  }}
         \\  if (typeof gc === 'function') gc();
+        \\  while (!__threadfuzzParallelCollectionCompleted()) {{}}
         \\  Atomics.store(gate, 'release', 1);
         \\  Atomics.notify(gate, 'release', {d});
         \\  let joinSum = 0;
