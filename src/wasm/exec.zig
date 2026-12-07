@@ -587,6 +587,16 @@ pub fn releaseGcReference(handle: *GcRootHandle) void {
     owner.gpa.destroy(handle);
 }
 
+/// Fast lock-free check for an existing JavaScript wrapper before allocating a
+/// candidate wrapper object and root handle.
+pub fn existingGcWrapper(slot: ValueSlot) ?*js_value.Object {
+    const reference = switch (slot) {
+        .gcref => |value| value orelse return null,
+        else => return null,
+    };
+    return gcObjectFromRef(reference).wrapper.load(.acquire);
+}
+
 /// Publishes exactly one weak JavaScript identity for an aggregate and roots
 /// the aggregate until that wrapper is finalized. The wrapper pointer itself
 /// is weak: its finalizer clears it before releasing the native root.
@@ -1584,7 +1594,12 @@ pub fn applyActiveSegments(inst: *Instance, diag: *types.Diagnostic) error{ OutO
             return error.Trap;
         }
         const lo: usize = @intCast(start);
-        @memcpy(mem.bytes()[lo..][0..d.bytes.len], d.bytes);
+        const dst = mem.bytes()[lo..][0..d.bytes.len];
+        if (mem.isShared()) {
+            for (dst, d.bytes) |*slot, byte| @atomicStore(u8, slot, byte, .unordered);
+        } else {
+            @memcpy(dst, d.bytes);
+        }
     }
 }
 
@@ -3500,25 +3515,23 @@ fn zeroSlotIn(mod: ?*const types.Module, val_type: types.ValType) WasmSlot {
     };
 }
 
+fn ensureTouchedInstance(s: *State, inst: *Instance) ExecError!void {
+    for (s.touched_instances.items) |instance| {
+        if (instance == inst) return;
+    }
+    try s.touched_instances.append(s.alloc, inst);
+    if (inst.has_gc_types) {
+        registerGcRoots(s, inst) catch |err| {
+            s.touched_instances.items.len -= 1;
+            return err;
+        };
+    }
+}
+
 fn pushFrame(s: *State, f: *const FuncInst) ExecError!void {
     if (s.frames.items.len >= MAX_FRAMES) return s.trap("call stack exhausted");
     const def = f.defined;
-    var seen_instance = false;
-    for (s.touched_instances.items) |instance| {
-        if (instance == def.inst) {
-            seen_instance = true;
-            break;
-        }
-    }
-    if (!seen_instance) {
-        try s.touched_instances.append(s.alloc, def.inst);
-        if (def.inst.has_gc_types) {
-            registerGcRoots(s, def.inst) catch |err| {
-                s.touched_instances.items.len -= 1;
-                return err;
-            };
-        }
-    }
+    try ensureTouchedInstance(s, def.inst);
     const mod = def.inst.module;
     const body = &mod.code[def.idx];
     const fty = mod.funcTypeAt(mod.funcs[def.idx]).?;
@@ -3860,6 +3873,7 @@ fn replaceFrame(s: *State, f: *const FuncInst) ExecError!void {
     const current_index = s.frames.items.len - 1;
     const current = s.frames.items[current_index];
     const def = f.defined;
+    try ensureTouchedInstance(s, def.inst);
     const mod = def.inst.module;
     const body = &mod.code[def.idx];
     const fty = mod.funcTypeAt(mod.funcs[def.idx]).?;

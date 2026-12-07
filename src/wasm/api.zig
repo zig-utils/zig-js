@@ -1260,16 +1260,28 @@ fn coerceGlobalSlot(self: *Interpreter, inst: ?*exec.Instance, kind: types.ValTy
     };
 }
 
+/// WebAssembly JS API `ToBigInt64` (2's-complement wrap modulo 2^64) computed
+/// directly from the BigInt representation without consulting mutable
+/// `globalThis.BigInt.asIntN`.
+fn bigIntToU64Bits(obj: *const value.Object) u64 {
+    if (obj.bigIntText()) |text| {
+        const neg = text.len > 0 and text[0] == '-';
+        const digits = if (neg) text[1..] else text;
+        var acc: u64 = 0;
+        for (digits) |ch| {
+            if (ch >= '0' and ch <= '9') acc = acc *% 10 +% @as(u64, ch - '0');
+        }
+        return if (neg) 0 -% acc else acc;
+    }
+    return @truncate(@as(u128, @bitCast(obj.bigIntValue())));
+}
+
 fn coerceGlobalBits(self: *Interpreter, kind: types.ValType, input: Value) value.HostError!u64 {
     return switch (kind) {
         .i32 => @as(u64, @as(u32, @bitCast(Value.num(try self.toNumberV(input)).toInt32()))),
         .i64 => blk: {
             const bigint = try self.toBigIntValue(input);
-            const ctor = self.env.get("BigInt") orelse return self.throwError("TypeError", "BigInt is unavailable");
-            const as_int_n = try self.getProperty(ctor, "asIntN");
-            const narrowed = try self.callValue(as_int_n, &.{ Value.num(64), bigint });
-            const signed: i64 = @intCast(narrowed.asObj().bigIntValue());
-            break :blk @bitCast(signed);
+            break :blk bigIntToU64Bits(bigint.asObj());
         },
         .f32 => @as(u64, @as(u32, @bitCast(@as(f32, @floatCast(try self.toNumberV(input)))))),
         .f64 => @bitCast(try self.toNumberV(input)),
@@ -1345,6 +1357,7 @@ fn wasmGcReferenceToJs(self: *Interpreter, slot: exec.ValueSlot) value.HostError
         .externalized_gcref => |reference| wasmGcReferenceToJs(self, .{ .gcref = reference }),
         .externalized_i31 => |bits| wasmGcReferenceToJs(self, .{ .i31ref = bits }),
         .gcref => |reference| if (reference) |root| blk: {
+            if (exec.existingGcWrapper(slot)) |existing| break :blk Value.obj(existing);
             const wrapper = try gc.allocObj(self.arena);
             wrapper.* = .{};
             wrapper.setExtensible(false);
@@ -1471,48 +1484,92 @@ fn importCallError(err: value.HostError) exec.ImportCallError {
 fn jsImportCall(raw: *anyopaque, args: []const u64, results: []u64, _: *types.Diagnostic) exec.ImportCallError!void {
     const bridge: *JsImportBridge = @ptrCast(@alignCast(raw));
     const self: *Interpreter = @ptrCast(@alignCast(active_wasm_interp orelse return error.Host));
-    const js_args = bridge.store.gpa.alloc(Value, args.len) catch return error.OutOfMemory;
-    defer bridge.store.gpa.free(js_args);
-    for (args, bridge.function_type.params, 0..) |bits, kind, i|
-        js_args[i] = wasmBitsToJs(self, kind, bits) catch |err| return importCallError(err);
-    const result = self.callValueWithThis(bridge.callable, js_args, Value.undef()) catch |err| return importCallError(err);
+    const inline_arg_cap = 8;
+    var stack_args: [inline_arg_cap]Value = undefined;
+    const js_args: []Value = if (args.len <= inline_arg_cap)
+        stack_args[0..args.len]
+    else
+        bridge.store.gpa.alloc(Value, args.len) catch return error.OutOfMemory;
+    defer if (args.len > inline_arg_cap) bridge.store.gpa.free(js_args);
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    for (args, bridge.function_type.params, 0..) |bits, kind, i| {
+        const converted = wasmBitsToJs(self, kind, bits) catch |err| return importCallError(err);
+        js_args[i] = converted;
+        _ = self.pushTempRoot(converted) catch |err| return importCallError(err);
+    }
+    const call_args: []const Value = if (self.gc != null)
+        self.gc_temp_roots.items[root_mark .. root_mark + args.len]
+    else
+        js_args;
+    const result = self.callValueWithThis(bridge.callable, call_args, Value.undef()) catch |err| return importCallError(err);
     if (bridge.function_type.results.len == 1) {
         results[0] = coerceGlobalBits(self, bridge.function_type.results[0], result) catch |err| return importCallError(err);
     } else if (bridge.function_type.results.len > 1) {
+        const result_root = self.pushTempRoot(result) catch |err| return importCallError(err);
         var values: std.ArrayListUnmanaged(Value) = .empty;
-        self.spreadInto(&values, result) catch |err| return importCallError(err);
+        self.spreadInto(&values, self.tempRoot(result_root, result)) catch |err| return importCallError(err);
         if (values.items.len != bridge.function_type.results.len) {
             _ = self.throwError("TypeError", "WebAssembly multi-value import returned the wrong number of values") catch {};
             return error.Host;
         }
-        for (bridge.function_type.results, values.items, 0..) |kind, item, i|
+        const values_mark = self.pushTempRootSlice(values.items) catch |err| return importCallError(err);
+        for (bridge.function_type.results, 0..) |kind, i| {
+            const item = if (self.gc != null) self.gc_temp_roots.items[values_mark + i] else values.items[i];
             results[i] = coerceGlobalBits(self, kind, item) catch |err| return importCallError(err);
+        }
     }
 }
 
 fn jsImportCallSlots(raw: *anyopaque, args: []const exec.ValueSlot, results: []exec.ValueSlot, _: *types.Diagnostic) exec.ImportCallError!void {
     const bridge: *JsImportBridge = @ptrCast(@alignCast(raw));
     const self: *Interpreter = @ptrCast(@alignCast(active_wasm_interp orelse return error.Host));
-    const js_args = bridge.store.gpa.alloc(Value, args.len) catch return error.OutOfMemory;
-    defer bridge.store.gpa.free(js_args);
-    for (args, bridge.function_type.params, 0..) |slot, kind, i|
-        js_args[i] = wasmSlotToJs(self, kind, slot, bridge.inst) catch |err| return importCallError(err);
+    const inline_arg_cap = 8;
+    var stack_args: [inline_arg_cap]Value = undefined;
+    const js_args: []Value = if (args.len <= inline_arg_cap)
+        stack_args[0..args.len]
+    else
+        bridge.store.gpa.alloc(Value, args.len) catch return error.OutOfMemory;
+    defer if (args.len > inline_arg_cap) bridge.store.gpa.free(js_args);
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    for (args, bridge.function_type.params, 0..) |slot, kind, i| {
+        const converted = wasmSlotToJs(self, kind, slot, bridge.inst) catch |err| return importCallError(err);
+        js_args[i] = converted;
+        _ = self.pushTempRoot(converted) catch |err| return importCallError(err);
+    }
+    const call_args: []const Value = if (self.gc != null)
+        self.gc_temp_roots.items[root_mark .. root_mark + args.len]
+    else
+        js_args;
 
-    const result = self.callValueWithThis(bridge.callable, js_args, Value.undef()) catch |err| return importCallError(err);
+    const result = self.callValueWithThis(bridge.callable, call_args, Value.undef()) catch |err| return importCallError(err);
     if (bridge.function_type.results.len == 0) return;
     if (bridge.function_type.results.len == 1) {
         results[0] = jsToWasmSlot(self, bridge.store, bridge.inst, bridge.function_type.results[0], result) catch |err| return importCallError(err);
         return;
     }
 
+    const result_root = self.pushTempRoot(result) catch |err| return importCallError(err);
     var values: std.ArrayListUnmanaged(Value) = .empty;
-    self.spreadInto(&values, result) catch |err| return importCallError(err);
+    self.spreadInto(&values, self.tempRoot(result_root, result)) catch |err| return importCallError(err);
     if (values.items.len != bridge.function_type.results.len) {
         _ = self.throwError("TypeError", "WebAssembly multi-value import returned the wrong number of values") catch {};
         return error.Host;
     }
-    for (bridge.function_type.results, values.items, 0..) |kind, item, i|
+    const values_mark = self.pushTempRootSlice(values.items) catch |err| return importCallError(err);
+    var result_roots: value.WasmExecutionRoots = .{
+        .stack = results[0..0],
+        .locals = &.{},
+        .exceptions = &.{},
+    };
+    self.pushWasmRoots(&result_roots) catch return error.OutOfMemory;
+    defer self.popWasmRoots(&result_roots);
+    for (bridge.function_type.results, 0..) |kind, i| {
+        const item = if (self.gc != null) self.gc_temp_roots.items[values_mark + i] else values.items[i];
         results[i] = jsToWasmSlot(self, bridge.store, bridge.inst, kind, item) catch |err| return importCallError(err);
+        result_roots.stack = results[0 .. i + 1];
+    }
 }
 
 fn takeJsImportException(raw: *anyopaque) ?exec.HostException {
@@ -1552,8 +1609,17 @@ fn wasmExportCall(ctx: *anyopaque, _: Value, args: []const Value) value.HostErro
     else
         try owner.store.gpa.alloc(exec.ValueSlot, result_count);
     defer if (result_count > inline_slot_cap) owner.store.gpa.free(slot_results);
-    for (owner.function_type.params, 0..) |kind, i|
+    var slot_roots: value.WasmExecutionRoots = .{
+        .stack = slot_args[0..0],
+        .locals = &.{},
+        .exceptions = &.{},
+    };
+    try self.pushWasmRoots(&slot_roots);
+    defer self.popWasmRoots(&slot_roots);
+    for (owner.function_type.params, 0..) |kind, i| {
         slot_args[i] = try jsToWasmSlot(self, owner.store, owner.inst, kind, if (i < args.len) args[i] else Value.undef());
+        slot_roots.stack = slot_args[0 .. i + 1];
+    }
 
     var diag: types.Diagnostic = .{};
     const previous = active_wasm_interp;
@@ -1566,13 +1632,21 @@ fn wasmExportCall(ctx: *anyopaque, _: Value, args: []const Value) value.HostErro
         error.Host => return error.Throw,
         error.OutOfMemory => return error.OutOfMemory,
     };
+    slot_roots.stack = slot_results;
     if (slot_results.len == 0) return Value.undef();
     if (slot_results.len == 1)
         return wasmSlotToJs(self, owner.function_type.results[0], slot_results[0], owner.inst);
-    const result = (try self.newArray()).asObj();
-    for (owner.function_type.results, slot_results) |kind, slot|
-        try result.appendElement(self.arena, try wasmSlotToJs(self, kind, slot, owner.inst));
-    return Value.obj(result);
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const result_val = try self.newArray();
+    const result_root = try self.pushTempRoot(result_val);
+    for (owner.function_type.results, 0..) |kind, i| {
+        const item = try wasmSlotToJs(self, kind, slot_results[i], owner.inst);
+        const item_root = try self.pushTempRoot(item);
+        try self.tempRoot(result_root, result_val).asObj().appendElement(self.arena, self.tempRoot(item_root, item));
+        self.restoreTempRoots(item_root);
+    }
+    return self.tempRoot(result_root, result_val);
 }
 
 fn rawSlotString(self: *Interpreter, kind: types.ValType, slot: exec.ValueSlot) value.HostError!Value {
@@ -4823,6 +4897,22 @@ test "wasm api Global converts numeric values and enforces mutability" {
         \\first && i32.value === 1 && i64.value === -9223372036854775808n && Object.is(f32.value, -0) &&
         \\immutable && wrong && derived instanceof DerivedGlobal && +derived === 7 && i32 instanceof WebAssembly.Global &&
         \\Object.prototype.toString.call(i32) === '[object WebAssembly.Global]';
+    );
+    try std.testing.expect(result.isBoolean() and result.asBool());
+}
+
+test "wasm api Global i64 wraps arbitrary-precision BigInt without BigInt.asIntN" {
+    const store = try context.Context.create(std.testing.allocator);
+    defer store.destroy();
+    const result = try store.evaluate(
+        \\delete BigInt.asIntN;
+        \\const g = new WebAssembly.Global({ value: 'i64', mutable: true }, (1n << 200n) - 1n);
+        \\const a = g.value === -1n;
+        \\g.value = -(1n << 200n) - 5n;
+        \\const b = g.value === -5n;
+        \\g.value = (1n << 200n) + 42n;
+        \\const c = g.value === 42n;
+        \\a && b && c;
     );
     try std.testing.expect(result.isBoolean() and result.asBool());
 }
