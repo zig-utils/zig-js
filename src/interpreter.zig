@@ -19917,23 +19917,30 @@ pub const Interpreter = struct {
             // (ToBigInt for a BigInt view, ToNumber otherwise). The iterable path
             // is taken only when GetMethod(@@iterator) yields a callable — a null
             // or undefined @@iterator falls back to the array-like length path.
+            var ctor_slots = [_]Value{ Value.obj(o), a0, Value.undef() };
+            var ctor_roots = OperandRoots{ .values = &ctor_slots, .previous = self.gc_operand_roots };
+            self.gc_operand_roots = &ctor_roots;
+            defer self.gc_operand_roots = ctor_roots.previous;
             const ik = self.symbolIteratorKey();
-            const itm = if (ik) |k| try self.getProperty(a0, k) else Value.undef();
-            const use_iter = !itm.isUndefined() and !itm.isNull();
-            if (use_iter and !itm.isCallable()) return self.throwError("TypeError", "@@iterator is not a function");
-            const list = if (use_iter) try self.iterableToListFromMethod(a0, itm) else blk: {
-                const len = toLen(try self.toNumberV(try self.getProperty(a0, "length")));
+            ctor_slots[2] = if (ik) |k| try self.getProperty(ctor_slots[1], k) else Value.undef();
+            const use_iter = !ctor_slots[2].isUndefined() and !ctor_slots[2].isNull();
+            if (use_iter and !ctor_slots[2].isCallable()) return self.throwError("TypeError", "@@iterator is not a function");
+            var list_buf: RootedArgBuffer = .{};
+            defer list_buf.deinit(self);
+            const list = if (use_iter) try self.iterableToListFromMethodInto(&list_buf, ctor_slots[1], ctor_slots[2]) else blk: {
+                const len = toLen(try self.toNumberV(try self.getProperty(ctor_slots[1], "length")));
                 if (len > typedArrayLengthLimit(size)) return self.throwError("RangeError", "Length out of range of buffer");
-                break :blk try self.arrayLikeToListLen(a0, len);
+                break :blk try self.arrayLikeToListLenInto(&list_buf, ctor_slots[1], len);
             };
             if (list.len > typedArrayLengthLimit(size)) return self.throwError("RangeError", "Length out of range of buffer");
-            try self.initTypedArrayProto(o, kind);
+            const dst_obj = ctor_slots[0].asObj();
+            try self.initTypedArrayProto(dst_obj, kind);
             ta.* = .{ .buffer = try self.makeArrayBuffer(list.len * size), .byte_offset = 0, .length = list.len, .kind = kind };
-            try o.setTypedArray(self.arena, ta);
+            try dst_obj.setTypedArray(self.arena, ta);
             ta_installed = true;
             var i: usize = 0;
-            while (i < list.len) : (i += 1) try self.taStore(ta, i, list[i]);
-            return Value.obj(o);
+            while (i < list.len) : (i += 1) try self.taStore(ctor_slots[0].asObj().typedArray().?, i, list[i]);
+            return ctor_slots[0];
         }
         // new TA(length): ToIndex(length) — truncates (0.9→0, 1.9→1), a Symbol or
         // BigInt throws (ToNumber), a negative or >2^53-1 value is a RangeError.
@@ -20035,21 +20042,30 @@ pub const Interpreter = struct {
     /// TypedArray construction's iterable branch. `method` is the exact
     /// GetMethod(@@iterator) result already read by the constructor; calling it
     /// here avoids a second observable property lookup before capturing `next`.
-    fn iterableToListFromMethod(self: *Interpreter, v: Value, method: Value) EvalError![]Value {
-        var out: std.ArrayListUnmanaged(Value) = .empty;
+    fn iterableToListFromMethodInto(self: *Interpreter, buf: *RootedArgBuffer, v: Value, method: Value) EvalError![]const Value {
+        buf.begin(self);
+        const alloc = gc_mod.temporaryAllocator(self.arena);
+        buf.heap_alloc = alloc;
         const iterator = try self.requireIteratorObject(try self.callValueWithThis(method, &.{}, v));
         const iter_root = try self.pushTempRoot(iterator);
         defer self.restoreTempRoots(iter_root);
-        const next_method = try self.getProperty(iterator, "next");
+        const next_method = try self.getProperty(self.tempRoot(iter_root, iterator), "next");
         const next_root = try self.pushTempRoot(next_method);
         defer self.restoreTempRoots(next_root);
         while (true) {
-            const result = try self.callValueWithThis(next_method, &.{}, iterator);
+            const result = try self.callValueWithThis(
+                self.tempRoot(next_root, next_method),
+                &.{},
+                self.tempRoot(iter_root, iterator),
+            );
             if (!builtins.isRealObject(result)) return self.throwError("TypeError", "Iterator result interface is not an object");
-            if ((try self.getProperty(result, "done")).toBoolean()) break;
-            try out.append(self.arena, try self.getProperty(result, "value"));
+            const res_root = try self.pushTempRoot(result);
+            defer self.restoreTempRoots(res_root);
+            if ((try self.getProperty(self.tempRoot(res_root, result), "done")).toBoolean()) break;
+            try buf.heap.append(alloc, try self.getProperty(self.tempRoot(res_root, result), "value"));
+            buf.roots.values = buf.heap.items;
         }
-        return out.items;
+        return buf.roots.values;
     }
 
     /// GetIteratorFlattenable(obj, reject-primitives) per the joint-iteration
@@ -20076,15 +20092,31 @@ pub const Interpreter = struct {
         };
     }
 
-    fn arrayLikeToListLen(self: *Interpreter, v: Value, len: usize) EvalError![]Value {
-        var out: std.ArrayListUnmanaged(Value) = .empty;
-        var i: usize = 0;
-        while (i < len) : (i += 1) {
-            var kb: [24]u8 = undefined;
-            const k = std.fmt.bufPrint(&kb, "{d}", .{i}) catch unreachable;
-            try out.append(self.arena, try self.getProperty(v, k));
+    fn arrayLikeToListLenInto(self: *Interpreter, buf: *RootedArgBuffer, v: Value, len: usize) EvalError![]const Value {
+        buf.begin(self);
+        if (len == 0) return &.{};
+        var v_slot = [_]Value{v};
+        var v_roots = OperandRoots{ .values = &v_slot, .previous = self.gc_operand_roots };
+        self.gc_operand_roots = &v_roots;
+        defer self.gc_operand_roots = v_roots.previous;
+        var kb: [24]u8 = undefined;
+        if (len <= buf.stack.len) {
+            for (0..len) |i| {
+                const k = std.fmt.bufPrint(&kb, "{d}", .{i}) catch unreachable;
+                buf.stack[i] = try self.getProperty(v_slot[0], k);
+                buf.roots.values = buf.stack[0 .. i + 1];
+            }
+            return buf.roots.values;
         }
-        return out.items;
+        const alloc = gc_mod.temporaryAllocator(self.arena);
+        buf.heap_alloc = alloc;
+        try buf.heap.ensureTotalCapacity(alloc, len);
+        for (0..len) |i| {
+            const k = std.fmt.bufPrint(&kb, "{d}", .{i}) catch unreachable;
+            buf.heap.appendAssumeCapacity(try self.getProperty(v_slot[0], k));
+            buf.roots.values = buf.heap.items;
+        }
+        return buf.roots.values;
     }
 
     /// Append `v` as the next element of a method's result (an array uses its
@@ -25286,21 +25318,29 @@ fn objectGroupByFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const cb = if (args.len > 1) args[1] else Value.undef();
     if (!cb.isCallable()) return self.throwError("TypeError", "Object.groupBy requires that the second argument must be a function");
-    const elems = try collectIterable(self, if (args.len > 0) args[0] else Value.undef());
-    const obj = (try self.newObject()).asObj();
-    obj.setProtoAtomic(null); // groupBy result has a null prototype
-    for (elems, 0..) |el, i| {
-        const kv = try self.callValue(cb, &.{ el, Value.num(@floatFromInt(i)) });
+    var group_slots = [_]Value{ cb, Value.undef() };
+    var group_roots = OperandRoots{ .values = &group_slots, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &group_roots;
+    defer self.gc_operand_roots = group_roots.previous;
+    var elem_buf: Interpreter.RootedArgBuffer = .{};
+    defer elem_buf.deinit(self);
+    const elems = try collectIterableInto(self, &elem_buf, if (args.len > 0) args[0] else Value.undef());
+    group_slots[1] = try self.newObject();
+    group_slots[1].asObj().setProtoAtomic(null); // groupBy result has a null prototype
+    for (0..elems.len) |i| {
+        const el = elems[i];
+        const kv = try self.callValue(group_slots[0], &.{ el, Value.num(@floatFromInt(i)) });
         const key = try self.keyOf(kv);
+        const obj = group_slots[1].asObj();
         if (obj.getOwn(key)) |bucket| {
-            try bucket.asObj().appendElement(self.arena, el);
+            try bucket.asObj().appendElement(self.arena, elems[i]);
         } else {
             const arr = try self.newArray();
-            try arr.asObj().appendElement(self.arena, el);
-            try self.setProp(obj, key, arr);
+            try arr.asObj().appendElement(self.arena, elems[i]);
+            try self.setProp(group_slots[1].asObj(), key, arr);
         }
     }
-    return Value.obj(obj);
+    return group_slots[1];
 }
 
 /// `Map.groupBy(items, callback)` — like Object.groupBy but the result is a Map
@@ -25310,26 +25350,36 @@ fn mapGroupByFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const cb = if (args.len > 1) args[1] else Value.undef();
     if (!cb.isCallable()) return self.throwError("TypeError", "Map.groupBy requires that the second argument must be a function");
-    const elems = try collectIterable(self, if (args.len > 0) args[0] else Value.undef());
-    const map = (try self.makeMap(Value.undef())).asObj();
-    for (elems, 0..) |el, i| {
-        const key = try self.callValue(cb, &.{ el, Value.num(@floatFromInt(i)) });
-        if ((try self.mapMethod(map, "has", &.{key})).?.asBool()) {
-            const bucket = (try self.mapMethod(map, "get", &.{key})).?;
-            try bucket.asObj().appendElement(self.arena, el);
+    var group_slots = [_]Value{ cb, Value.undef(), Value.undef() };
+    var group_roots = OperandRoots{ .values = &group_slots, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &group_roots;
+    defer self.gc_operand_roots = group_roots.previous;
+    var elem_buf: Interpreter.RootedArgBuffer = .{};
+    defer elem_buf.deinit(self);
+    const elems = try collectIterableInto(self, &elem_buf, if (args.len > 0) args[0] else Value.undef());
+    group_slots[1] = try self.makeMap(Value.undef());
+    for (0..elems.len) |i| {
+        group_slots[2] = try self.callValue(group_slots[0], &.{ elems[i], Value.num(@floatFromInt(i)) });
+        if ((try self.mapMethod(group_slots[1].asObj(), "has", &.{group_slots[2]})).?.asBool()) {
+            const bucket = (try self.mapMethod(group_slots[1].asObj(), "get", &.{group_slots[2]})).?;
+            try bucket.asObj().appendElement(self.arena, elems[i]);
         } else {
             const arr = try self.newArray();
-            try arr.asObj().appendElement(self.arena, el);
-            _ = try self.mapMethod(map, "set", &.{ key, arr });
+            try arr.asObj().appendElement(self.arena, elems[i]);
+            _ = try self.mapMethod(group_slots[1].asObj(), "set", &.{ group_slots[2], arr });
         }
     }
-    return Value.obj(map);
+    return group_slots[1];
 }
 
-/// Collect an iterable's elements into a slice through the language GetIterator
-/// path. Even a packed Array must perform the observable @@iterator and `next`
-/// lookups once; direct snapshots are reserved for internal cursor consumers.
-fn collectIterable(self: *Interpreter, v: Value) EvalError![]Value {
+/// Collect an iterable's elements into a GC-rooted scratch buffer through the
+/// language GetIterator path. Even a packed Array must perform the observable
+/// @@iterator and `next` lookups once; direct snapshots are reserved for
+/// internal cursor consumers.
+fn collectIterableInto(self: *Interpreter, buf: *Interpreter.RootedArgBuffer, v: Value) EvalError![]const Value {
+    buf.begin(self);
+    const alloc = gc_mod.temporaryAllocator(self.arena);
+    buf.heap_alloc = alloc;
     const record = try self.getIteratorRecord(v);
     const iter = record.iterator;
     const iter_root = try self.pushTempRoot(iter);
@@ -25337,7 +25387,6 @@ fn collectIterable(self: *Interpreter, v: Value) EvalError![]Value {
     const next_method = record.next_method;
     const next_root = try self.pushTempRoot(next_method);
     defer self.restoreTempRoots(next_root);
-    var list: std.ArrayListUnmanaged(Value) = .empty;
     var done = false;
     errdefer if (!done) self.iteratorCloseKeepingThrow(self.tempRoot(iter_root, iter));
     while (true) {
@@ -25349,9 +25398,10 @@ fn collectIterable(self: *Interpreter, v: Value) EvalError![]Value {
             done = true;
             break;
         }
-        try list.append(self.arena, step.value);
+        try buf.heap.append(alloc, step.value);
+        buf.roots.values = buf.heap.items;
     }
-    return list.items;
+    return buf.roots.values;
 }
 
 /// One element's settle reaction for `Promise.all`/`allSettled`/`any`: record
@@ -28356,76 +28406,85 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
             // strict); `padding` = per-source padding (longest); `func` = key
             // array (zip_keyed). Implements the IteratorZip abstract closure.
             h.started = true; // the generator has run (→ "suspended-yield")
-            const iters = try h.src.asObj().internalElementsSnapshot(self.arena);
-            const next_methods = h.inner_next.asObj();
-            const flags = h.inner.?.asObj();
+            const tmp_alloc = gc_mod.temporaryAllocator(self.arena);
+            const iters = try h.src.asObj().internalElementsSnapshot(tmp_alloc);
+            defer tmp_alloc.free(iters);
+            var iters_roots = OperandRoots{ .values = iters, .previous = self.gc_operand_roots };
+            self.gc_operand_roots = &iters_roots;
+            defer self.gc_operand_roots = iters_roots.previous;
             const n = iters.len;
             if (n == 0) {
                 h.done = true;
                 return self.iterResultObj(Value.undef(), true);
             }
             const mode: u8 = @intFromFloat(h.limit);
-            const results = (try self.newArray()).asObj();
-            const result_elements = try results.ensureElementsList(self.arena);
-            try result_elements.ensureTotalCapacity(results.elementsAllocator(self.arena), n);
+            var zip_slots = [_]Value{ try self.newArray(), Value.undef() };
+            var zip_roots = OperandRoots{ .values = &zip_slots, .previous = self.gc_operand_roots };
+            self.gc_operand_roots = &zip_roots;
+            defer self.gc_operand_roots = zip_roots.previous;
+            const result_elements = try zip_slots[0].asObj().ensureElementsList(self.arena);
+            try result_elements.ensureTotalCapacity(zip_slots[0].asObj().elementsAllocator(self.arena), n);
             var i: usize = 0;
             while (i < n) : (i += 1) {
+                const flags = h.inner.?.asObj();
                 if ((flags.elementAt(i) orelse Value.undef()).toBoolean()) {
                     // openIters[i] is null — longest padding.
                     const pad = if (h.padding.isObject()) h.padding.asObj().elementAt(i) orelse Value.undef() else Value.undef();
-                    try results.appendElement(self.arena, pad);
+                    try zip_slots[0].asObj().appendElement(self.arena, pad);
                     continue;
                 }
                 // IteratorStepValue(openIters[i]); an abrupt completion closes the
                 // remaining open iterators (reverse order) and propagates.
-                const next_method = next_methods.elementAt(i) orelse Value.undef();
-                const s = self.iterStepM(iters[i], next_method) catch {
-                    _ = flags.setElementAt(i, Value.boolVal(true));
+                const next_method = h.inner_next.asObj().elementAt(i) orelse Value.undef();
+                const s = self.iterStepM(iters[i], next_method) catch |err| {
+                    if (err != error.Throw) return err;
+                    _ = h.inner.?.asObj().setElementAt(i, Value.boolVal(true));
                     h.done = true;
-                    try zipCloseAll(self, iters, flags, true);
+                    try zipCloseAll(self, iters, h.inner.?.asObj(), true);
                     return error.Throw;
                 };
                 if (!s.done) {
-                    try results.appendElement(self.arena, s.value);
+                    try zip_slots[0].asObj().appendElement(self.arena, s.value);
                     continue;
                 }
                 // The source is done — remove it from openIters.
-                _ = flags.setElementAt(i, Value.boolVal(true));
+                _ = h.inner.?.asObj().setElementAt(i, Value.boolVal(true));
                 switch (mode) {
                     0 => { // shortest: close the rest and finish.
                         h.done = true;
-                        try zipCloseAll(self, iters, flags, false);
+                        try zipCloseAll(self, iters, h.inner.?.asObj(), false);
                         return self.iterResultObj(Value.undef(), true);
                     },
                     2 => { // strict: every source must end together.
                         h.done = true;
                         if (i != 0) {
                             self.exception = try self.makeError("TypeError", "Iterator.zip: strict mode requires all iterators to have the same length");
-                            try zipCloseAll(self, iters, flags, true);
+                            try zipCloseAll(self, iters, h.inner.?.asObj(), true);
                             return error.Throw;
                         }
                         // i == 0: each remaining source must also be done now.
                         var k: usize = 1;
                         while (k < n) : (k += 1) {
-                            if ((flags.elementAt(k) orelse Value.undef()).toBoolean()) continue;
-                            const k_next_method = next_methods.elementAt(k) orelse Value.undef();
-                            const kdone = self.iterStepDoneOnlyM(iters[k], k_next_method) catch {
-                                _ = flags.setElementAt(k, Value.boolVal(true));
-                                try zipCloseAll(self, iters, flags, true);
+                            if ((h.inner.?.asObj().elementAt(k) orelse Value.undef()).toBoolean()) continue;
+                            const k_next_method = h.inner_next.asObj().elementAt(k) orelse Value.undef();
+                            const kdone = self.iterStepDoneOnlyM(iters[k], k_next_method) catch |err| {
+                                if (err != error.Throw) return err;
+                                _ = h.inner.?.asObj().setElementAt(k, Value.boolVal(true));
+                                try zipCloseAll(self, iters, h.inner.?.asObj(), true);
                                 return error.Throw;
                             };
                             if (!kdone) {
                                 self.exception = try self.makeError("TypeError", "Iterator.zip: strict mode requires all iterators to have the same length");
-                                try zipCloseAll(self, iters, flags, true);
+                                try zipCloseAll(self, iters, h.inner.?.asObj(), true);
                                 return error.Throw;
                             }
-                            _ = flags.setElementAt(k, Value.boolVal(true));
+                            _ = h.inner.?.asObj().setElementAt(k, Value.boolVal(true));
                         }
                         return self.iterResultObj(Value.undef(), true);
                     },
                     else => { // longest: pad this slot and continue.
                         const pad = if (h.padding.isObject()) h.padding.asObj().elementAt(i) orelse Value.undef() else Value.undef();
-                        try results.appendElement(self.arena, pad);
+                        try zip_slots[0].asObj().appendElement(self.arena, pad);
                     },
                 }
             }
@@ -28433,7 +28492,7 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
             var all_null = true;
             var flag_i: usize = 0;
             while (flag_i < n) : (flag_i += 1) {
-                if (!(flags.elementAt(flag_i) orelse Value.undef()).toBoolean()) {
+                if (!(h.inner.?.asObj().elementAt(flag_i) orelse Value.undef()).toBoolean()) {
                     all_null = false;
                     break;
                 }
@@ -28442,18 +28501,22 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
                 h.done = true;
                 return self.iterResultObj(Value.undef(), true);
             }
-            if (h.kind == .zip) return self.iterResultObj(Value.obj(results), false);
+            if (h.kind == .zip) return self.iterResultObj(zip_slots[0], false);
             // zip_keyed: OrdinaryObjectCreate(null) with one data property per
             // key (CreateDataPropertyOrThrow → writable/enumerable/configurable).
-            const keys = try h.func.asObj().internalElementsSnapshot(self.arena);
-            const obj = (try self.newObject()).asObj();
-            obj.setProtoAtomic(null);
+            zip_slots[1] = try self.newObject();
+            zip_slots[1].asObj().setProtoAtomic(null);
+            var key_scratch = self.stringScratch();
+            defer key_scratch.deinit();
+            const keys_len = h.func.asObj().elementsLen();
+            const result_len = zip_slots[0].asObj().elementsLen();
             var k: usize = 0;
-            const result_len = results.elementsLen();
-            while (k < keys.len and k < result_len) : (k += 1) {
-                try self.setProp(obj, try keys[k].asWtf8(self.arena), results.elementAt(k) orelse Value.undef());
+            while (k < keys_len and k < result_len) : (k += 1) {
+                const key_val = h.func.asObj().elementAt(k) orelse Value.undef();
+                const val = zip_slots[0].asObj().elementAt(k) orelse Value.undef();
+                try self.setProp(zip_slots[1].asObj(), try key_val.asWtf8(key_scratch.allocator()), val);
             }
-            return self.iterResultObj(Value.obj(obj), false);
+            return self.iterResultObj(zip_slots[1], false);
         },
     }
 }
@@ -28541,7 +28604,12 @@ fn iterHelperReturnFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
                     // during the close, so a re-entrant call throws TypeError.
                     // "suspended-start" (never stepped) → state is "completed",
                     // so a re-entrant call just returns {undefined, done:true}.
-                    const iters = try h.src.asObj().internalElementsSnapshot(self.arena);
+                    const tmp_alloc = gc_mod.temporaryAllocator(self.arena);
+                    const iters = try h.src.asObj().internalElementsSnapshot(tmp_alloc);
+                    defer tmp_alloc.free(iters);
+                    var iters_roots = OperandRoots{ .values = iters, .previous = self.gc_operand_roots };
+                    self.gc_operand_roots = &iters_roots;
+                    defer self.gc_operand_roots = iters_roots.previous;
                     try zipCloseAll(self, iters, h.inner.?.asObj(), false);
                 }
                 return self.iterResultObj(Value.undef(), true);
@@ -30682,21 +30750,32 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
     }
     if (eq(name, "toLocaleString")) {
         // Per spec: R = ToString(? Invoke(element, "toLocaleString")), joined by ",".
+        const out_alloc = gc_mod.temporaryAllocator(self.arena);
+        var str_scratch = self.stringScratch();
+        defer str_scratch.deinit();
         var buf: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer buf.deinit(out_alloc);
+        var loc_slots = [_]Value{
+            recv,
+            if (args.len > 0) args[0] else Value.undef(),
+            if (args.len > 1) args[1] else Value.undef(),
+            Value.undef(),
+        };
+        var loc_roots = OperandRoots{ .values = &loc_slots, .previous = self.gc_operand_roots };
+        self.gc_operand_roots = &loc_roots;
+        defer self.gc_operand_roots = loc_roots.previous;
         var i: usize = 0;
         while (i < len) : (i += 1) {
-            if (i > 0) try buf.append(self.arena, ',');
-            const el = try self.taLoadIdx(ta, i);
+            if (i > 0) try buf.append(out_alloc, ',');
+            const el = try self.taLoadIdx(loc_slots[0].asObj().typedArray().?, i);
             if (el.isUndefined()) continue;
             const method = try self.getProperty(el, "toLocaleString");
-            const forwarded = [_]Value{
-                if (args.len > 0) args[0] else Value.undef(),
-                if (args.len > 1) args[1] else Value.undef(),
-            };
+            const forwarded = [_]Value{ loc_slots[1], loc_slots[2] };
             const r = try self.callValueWithThis(method, &forwarded, el);
-            try buf.appendSlice(self.arena, try self.toStringWtf8(r));
+            try buf.appendSlice(out_alloc, try self.toStringWtf8RootedIn(str_scratch.allocator(), r, &loc_slots[3]));
+            _ = str_scratch.reset(.retain_capacity);
         }
-        return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+        return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
     }
     if (eq(name, "forEach")) {
         const cb = if (args.len > 0) args[0] else Value.undef();
@@ -30705,27 +30784,41 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
         return Value.undef();
     }
     if (eq(name, "map")) {
-        const cb = if (args.len > 0) args[0] else Value.undef();
-        const result = try self.typedArraySpeciesCreate(o, len, null);
+        var map_slots = [_]Value{ recv, if (args.len > 0) args[0] else Value.undef(), cb_this, Value.undef() };
+        var map_roots = OperandRoots{ .values = &map_slots, .previous = self.gc_operand_roots };
+        self.gc_operand_roots = &map_roots;
+        defer self.gc_operand_roots = map_roots.previous;
+        map_slots[3] = Value.obj(try self.typedArraySpeciesCreate(map_slots[0].asObj(), len, null));
         var i: usize = 0;
         while (i < len) : (i += 1) {
-            const r = try self.callValueWithThis(cb, &.{ try self.taLoadIdx(ta, i), Value.num(@floatFromInt(i)), recv }, cb_this);
-            try self.taStore(result.typedArray().?, i, r);
+            const el = try self.taLoadIdx(map_slots[0].asObj().typedArray().?, i);
+            const r = try self.callValueWithThis(map_slots[1], &.{ el, Value.num(@floatFromInt(i)), map_slots[0] }, map_slots[2]);
+            try self.taStore(map_slots[3].asObj().typedArray().?, i, r);
         }
-        return Value.obj(result);
+        return map_slots[3];
     }
     if (eq(name, "filter")) {
-        const cb = if (args.len > 0) args[0] else Value.undef();
-        var kept: std.ArrayListUnmanaged(Value) = .empty;
+        var filter_slots = [_]Value{ recv, if (args.len > 0) args[0] else Value.undef(), cb_this, Value.undef(), Value.undef() };
+        var filter_roots = OperandRoots{ .values = &filter_slots, .previous = self.gc_operand_roots };
+        self.gc_operand_roots = &filter_roots;
+        defer self.gc_operand_roots = filter_roots.previous;
+        var kept_buf: Interpreter.RootedArgBuffer = .{};
+        defer kept_buf.deinit(self);
+        kept_buf.begin(self);
+        const kept_alloc = gc_mod.temporaryAllocator(self.arena);
+        kept_buf.heap_alloc = kept_alloc;
         var i: usize = 0;
         while (i < len) : (i += 1) {
-            const el = try self.taLoadIdx(ta, i);
-            if ((try self.callValueWithThis(cb, &.{ el, Value.num(@floatFromInt(i)), recv }, cb_this)).toBoolean())
-                try kept.append(self.arena, el);
+            filter_slots[4] = try self.taLoadIdx(filter_slots[0].asObj().typedArray().?, i);
+            if ((try self.callValueWithThis(filter_slots[1], &.{ filter_slots[4], Value.num(@floatFromInt(i)), filter_slots[0] }, filter_slots[2])).toBoolean()) {
+                try kept_buf.heap.append(kept_alloc, filter_slots[4]);
+                kept_buf.roots.values = kept_buf.heap.items;
+            }
         }
-        const result = try self.typedArraySpeciesCreate(o, kept.items.len, null);
-        for (kept.items, 0..) |x, k| try self.taStore(result.typedArray().?, k, x);
-        return Value.obj(result);
+        filter_slots[3] = Value.obj(try self.typedArraySpeciesCreate(filter_slots[0].asObj(), kept_buf.heap.items.len, null));
+        for (0..kept_buf.heap.items.len) |k|
+            try self.taStore(filter_slots[3].asObj().typedArray().?, k, kept_buf.heap.items[k]);
+        return filter_slots[3];
     }
     if (eq(name, "some") or eq(name, "every")) {
         const every = eq(name, "every");
@@ -31403,42 +31496,58 @@ fn typedArrayFromFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
     const mapfn = if (args.len > 1) args[1] else Value.undef();
     if (!mapfn.isUndefined() and !mapfn.isCallable()) return self.throwError("TypeError", "%TypedArray%.from mapfn is not callable");
     const this_arg = if (args.len > 2) args[2] else Value.undef();
+    var from_slots = [_]Value{ this, source, mapfn, this_arg, Value.undef(), Value.undef(), Value.undef() };
+    var from_roots = OperandRoots{ .values = &from_slots, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &from_roots;
+    defer self.gc_operand_roots = from_roots.previous;
 
-    const using_iter = if (self.symbolIteratorKey()) |ik| try self.getProperty(source, ik) else Value.undef();
+    const using_iter = if (self.symbolIteratorKey()) |ik| try self.getProperty(from_slots[1], ik) else Value.undef();
     if (!using_iter.isUndefined() and !using_iter.isNull()) {
         if (!using_iter.isCallable()) return self.throwError("TypeError", "%TypedArray%.from source iterator is not callable");
-        const iterator = try self.callValueWithThis(using_iter, &.{}, source);
-        if (!builtins.isRealObject(iterator)) return self.throwError("TypeError", "%TypedArray%.from iterator is not an object");
-        const next = try self.getProperty(iterator, "next");
-        if (!next.isCallable()) return self.throwError("TypeError", "%TypedArray%.from iterator next is not callable");
-        var list: std.ArrayListUnmanaged(Value) = .empty;
+        from_slots[4] = try self.callValueWithThis(using_iter, &.{}, from_slots[1]);
+        if (!builtins.isRealObject(from_slots[4])) return self.throwError("TypeError", "%TypedArray%.from iterator is not an object");
+        from_slots[5] = try self.getProperty(from_slots[4], "next");
+        if (!from_slots[5].isCallable()) return self.throwError("TypeError", "%TypedArray%.from iterator next is not callable");
+        var list_buf: Interpreter.RootedArgBuffer = .{};
+        defer list_buf.deinit(self);
+        list_buf.begin(self);
+        const list_alloc = gc_mod.temporaryAllocator(self.arena);
+        list_buf.heap_alloc = list_alloc;
         while (true) {
-            const r = try self.callValueWithThis(next, &.{}, iterator);
+            const r = try self.callValueWithThis(from_slots[5], &.{}, from_slots[4]);
             if (!builtins.isRealObject(r)) return self.throwError("TypeError", "%TypedArray%.from iterator result is not an object");
-            if ((try self.getProperty(r, "done")).toBoolean()) break;
-            try list.append(self.arena, try self.getProperty(r, "value"));
+            const r_root = try self.pushTempRoot(r);
+            defer self.restoreTempRoots(r_root);
+            if ((try self.getProperty(self.tempRoot(r_root, r), "done")).toBoolean()) break;
+            try list_buf.heap.append(list_alloc, try self.getProperty(self.tempRoot(r_root, r), "value"));
+            list_buf.roots.values = list_buf.heap.items;
         }
-        const result = try typedArrayCreateLen(self, this, list.items.len);
-        const ta = result.asObj().typedArray().?;
-        for (list.items, 0..) |v, i| {
-            const mapped = if (mapfn.isCallable()) try self.callValueWithThis(mapfn, &.{ v, Value.num(@floatFromInt(i)) }, this_arg) else v;
-            try self.taStore(ta, i, mapped);
+        from_slots[6] = try typedArrayCreateLen(self, from_slots[0], list_buf.heap.items.len);
+        for (0..list_buf.heap.items.len) |i| {
+            const v = list_buf.heap.items[i];
+            const mapped = if (from_slots[2].isCallable())
+                try self.callValueWithThis(from_slots[2], &.{ v, Value.num(@floatFromInt(i)) }, from_slots[3])
+            else
+                v;
+            try self.taStore(from_slots[6].asObj().typedArray().?, i, mapped);
         }
-        return result;
+        return from_slots[6];
     }
 
-    const len = toLen(try self.toNumberV(try self.getProperty(source, "length")));
-    const result = try typedArrayCreateLen(self, this, len);
-    const ta = result.asObj().typedArray().?;
+    const len = toLen(try self.toNumberV(try self.getProperty(from_slots[1], "length")));
+    from_slots[6] = try typedArrayCreateLen(self, from_slots[0], len);
     var i: usize = 0;
     while (i < len) : (i += 1) {
         var kb: [24]u8 = undefined;
         const k = std.fmt.bufPrint(&kb, "{d}", .{i}) catch unreachable;
-        const v = try self.getProperty(source, k);
-        const mapped = if (mapfn.isCallable()) try self.callValueWithThis(mapfn, &.{ v, Value.num(@floatFromInt(i)) }, this_arg) else v;
-        try self.taStore(ta, i, mapped);
+        const v = try self.getProperty(from_slots[1], k);
+        const mapped = if (from_slots[2].isCallable())
+            try self.callValueWithThis(from_slots[2], &.{ v, Value.num(@floatFromInt(i)) }, from_slots[3])
+        else
+            v;
+        try self.taStore(from_slots[6].asObj().typedArray().?, i, mapped);
     }
-    return result;
+    return from_slots[6];
 }
 
 /// A `%TypedArray%.prototype` accessor getter (`length`/`byteLength`/`byteOffset`/
@@ -54766,28 +54875,33 @@ fn abortSignalStaticTimeoutFn(ctx: *anyopaque, this: Value, args: []const Value)
 fn abortSignalStaticAnyFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const res = try makeAbortSignal(self);
-    const sources = try collectIterable(self, if (args.len > 0) args[0] else Value.undef());
+    var res_slot = [_]Value{Value.obj(try makeAbortSignal(self))};
+    var res_roots = OperandRoots{ .values = &res_slot, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &res_roots;
+    defer self.gc_operand_roots = res_roots.previous;
+    var src_buf: Interpreter.RootedArgBuffer = .{};
+    defer src_buf.deinit(self);
+    const sources = try collectIterableInto(self, &src_buf, if (args.len > 0) args[0] else Value.undef());
     for (sources) |src| {
         if (!abortIsSignal(src)) return self.throwError("TypeError", "AbortSignal.any expects AbortSignal instances");
         if (evBool(src.asObj(), "\x00ASaborted")) {
-            try signalAbort(self, res, src.asObj().getOwn("\x00ASreason") orelse Value.undef());
-            return Value.obj(res);
+            try signalAbort(self, res_slot[0].asObj(), src.asObj().getOwn("\x00ASreason") orelse Value.undef());
+            return res_slot[0];
         }
     }
     // Register `res` as a dependent of each source: aborting any source aborts
     // `res` with that source's reason (see signalAbort propagation).
-    for (sources) |src| {
-        const so = src.asObj();
+    for (0..sources.len) |i| {
+        const so = sources[i].asObj();
         const deps: *value.Object = blk: {
             if (so.getOwn("\x00ASdeps")) |d| if (d.isObject()) break :blk d.asObj();
             const arr = (try self.newArray()).asObj();
-            try so.setOwn(self.arena, self.root_shape, "\x00ASdeps", Value.obj(arr));
+            try sources[i].asObj().setOwn(self.arena, self.root_shape, "\x00ASdeps", Value.obj(arr));
             break :blk arr;
         };
-        try deps.appendElement(self.arena, Value.obj(res));
+        try deps.appendElement(self.arena, res_slot[0]);
     }
-    return Value.obj(res);
+    return res_slot[0];
 }
 fn abortControllerConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
@@ -55600,8 +55714,13 @@ pub fn fetchHeadersFill(self: *Interpreter, this: Value, init: Value) EvalError!
     }
     if (is_sequence) {
         // Sequence of [name, value] sequences.
-        for (try collectIterable(self, init)) |entry| {
-            const pair = try collectIterable(self, entry);
+        var entry_buf: Interpreter.RootedArgBuffer = .{};
+        defer entry_buf.deinit(self);
+        const entries = try collectIterableInto(self, &entry_buf, init);
+        for (0..entries.len) |i| {
+            var pair_buf: Interpreter.RootedArgBuffer = .{};
+            defer pair_buf.deinit(self);
+            const pair = try collectIterableInto(self, &pair_buf, entries[i]);
             if (pair.len != 2) return self.throwError("TypeError", "Invalid header init: expected name/value pair");
             try headersAppendRaw(self, this, pair[0], pair[1]);
         }
@@ -56020,7 +56139,11 @@ fn blobConcatParts(self: *Interpreter, parts_v: Value) EvalError![]u8 {
     // WebIDL sequence conversion requires an object; a primitive (e.g. a bare
     // string, which is iterable but not an object) is a TypeError.
     if (!parts_v.isObject()) return self.throwError("TypeError", "The provided value cannot be converted to a sequence");
-    for (try collectIterable(self, parts_v)) |part| {
+    var parts_buf: Interpreter.RootedArgBuffer = .{};
+    defer parts_buf.deinit(self);
+    const parts = try collectIterableInto(self, &parts_buf, parts_v);
+    for (0..parts.len) |i| {
+        const part = parts[i];
         if (blobIsBlob(part)) {
             if (!blobHasBytes(part.asObj())) return self.throwError("TypeError", "Native Blob data is unavailable");
             try out.appendSlice(self.arena, blobBytesOf(part.asObj()));
