@@ -3457,6 +3457,7 @@ pub fn relocateInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
         for (operands.values) |*operand| gc_relocation.rewriteValueSlot(v, operand);
     gc_relocation.rewriteValueSlot(v, &machine.re_legacy.input_owner);
     gc_relocation.rewriteValueSlot(v, &machine.re_legacy.match_owner);
+    vm.relocateActivationPool(machine.vm_activation_free, v);
     for (machine.gc_execs.items) |exec| relocateExecRoots(exec, v);
     if (machine.tree_tail_call) |*tail| {
         gc_relocation.rewriteValueSlot(v, &tail.callee);
@@ -3546,6 +3547,7 @@ pub fn relocateInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
         gc_relocation.rewriteOptionalValueSlot(v, &frame.arguments);
         if (frame.lazy_func) |*function| rewriteFunctionSlot(v, function);
         gc_relocation.rewriteOptionalSlot(v, Environment, &frame.lazy_env);
+        gc_relocation.rewriteOptionalSlot(v, vm.Frame, &frame.lazy_vm_frame);
         if (frame.lazy_args_root == null)
             for (@constCast(frame.lazy_args)) |*argument|
                 gc_relocation.rewriteValueSlot(v, argument);
@@ -4175,8 +4177,7 @@ test "realm root relocation rewrites Context registries and embedder handles" {
 fn traceWasmSlot(slot: value.WasmSlot, v: anytype) void {
     switch (slot) {
         .externref, .hostref => |root| markValue(v, root),
-        .exnref => |exception| if (exception) |ex|
-            for (ex.externrefs) |root| markValue(v, root),
+        .exnref => |exception| if (exception) |ex| traceWasmException(v, ex),
         .gcref => |reference| if (reference) |root| {
             const Marker = struct {
                 fn mark(raw: *anyopaque, child: Value) void {
@@ -4199,8 +4200,7 @@ fn traceWasmSlot(slot: value.WasmSlot, v: anytype) void {
 fn traceWasmExecutionRoots(roots: *const value.WasmExecutionRoots, v: anytype) void {
     for (roots.stack) |slot| traceWasmSlot(slot, v);
     for (roots.locals) |slot| traceWasmSlot(slot, v);
-    for (roots.exceptions) |exception|
-        for (exception.externrefs) |root| markValue(v, root);
+    for (roots.exceptions) |exception| traceWasmException(v, exception);
 }
 
 fn relocateWasmSlot(slot: *value.WasmSlot, v: anytype) void {
@@ -4312,6 +4312,7 @@ pub fn relocateContextRoots(ctx: *ContextMod.Context, v: anytype) void {
     gc_relocation.rewriteValueSlot(v, &ctx.re_legacy.input_owner);
     gc_relocation.rewriteValueSlot(v, &ctx.re_legacy.match_owner);
     relocateEnv(&ctx.env, v);
+    vm.relocateActivationPool(ctx.vm_activation_pool, v);
 
     for (ctx.microtasks.pendingItems()) |*task| relocateMicrotask(task, v);
     for (ctx.next_ticks.pendingItems()) |*task| relocateMicrotask(task, v);
@@ -6413,7 +6414,7 @@ test "gc traces only the active microtask variant" {
 
 test "Wasm relocation: direct and exception-payload execution roots" {
     const Recorder = struct {
-        marked: [7]?*anyopaque = .{ null, null, null, null, null, null, null },
+        marked: [24]?*anyopaque = @splat(null),
         len: usize = 0,
 
         pub fn mark(self: *@This(), cell: ?*anyopaque) void {
@@ -6437,12 +6438,18 @@ test "Wasm relocation: direct and exception-payload execution roots" {
     var pending_ref = Object{};
     var aggregate_ref = Object{};
     var host_ref = Object{};
+    var wrapper_ref = Object{};
+    var js_exception_ref = Object{};
+    var payload_only_ref = Object{};
     var new_stack_ref = Object{};
     var new_local_ref = Object{};
     var new_nested_ref = Object{};
     var new_pending_ref = Object{};
     var new_aggregate_ref = Object{};
     var new_host_ref = Object{};
+    var new_wrapper_ref = Object{};
+    var new_js_exception_ref = Object{};
+    var new_payload_only_ref = Object{};
     var dummy_tag: u8 = 0;
     var dummy_owner: u8 = 0;
     var aggregate_value = Value.obj(&aggregate_ref);
@@ -6462,13 +6469,17 @@ test "Wasm relocation: direct and exception-payload execution roots" {
         .trace = AggregateTrace.trace,
         .relocate = AggregateTrace.relocate,
     };
-    var nested_payload = [_]value.WasmSlot{.{ .externref = Value.obj(&nested_ref) }};
+    var nested_payload = [_]value.WasmSlot{
+        .{ .externref = Value.obj(&nested_ref) },
+        .{ .externref = Value.obj(&payload_only_ref) },
+    };
     var nested_externrefs = [_]Value{Value.obj(&nested_ref)};
     var nested_exception: value.WasmException = .{
         .tag = @ptrCast(&dummy_tag),
         .payload = &nested_payload,
         .externrefs = &nested_externrefs,
         .owner = @ptrCast(&dummy_owner),
+        .wrapper = .init(&wrapper_ref),
     };
     var pending_payload = [_]value.WasmSlot{.{ .externref = Value.obj(&pending_ref) }};
     var pending_externrefs = [_]Value{Value.obj(&pending_ref)};
@@ -6477,6 +6488,8 @@ test "Wasm relocation: direct and exception-payload execution roots" {
         .payload = &pending_payload,
         .externrefs = &pending_externrefs,
         .owner = @ptrCast(&dummy_owner),
+        .is_js_exception = true,
+        .js_exception = Value.obj(&js_exception_ref),
     };
     var stack = [_]value.WasmSlot{
         .{ .numeric = @intFromPtr(&numeric_only) },
@@ -6501,12 +6514,15 @@ test "Wasm relocation: direct and exception-payload execution roots" {
     try std.testing.expect(recorder.contains(&pending_ref));
     try std.testing.expect(recorder.contains(&aggregate_ref));
     try std.testing.expect(recorder.contains(&host_ref));
+    try std.testing.expect(recorder.contains(&wrapper_ref));
+    try std.testing.expect(recorder.contains(&js_exception_ref));
+    try std.testing.expect(recorder.contains(&payload_only_ref));
     try std.testing.expect(!recorder.contains(&numeric_only));
     try std.testing.expect(!recorder.contains(&funcref_only));
 
     const Plan = struct {
-        old: [6]*Object,
-        new: [6]*Object,
+        old: [9]*Object,
+        new: [9]*Object,
 
         pub fn resolve(self: *const @This(), pointer: *anyopaque) *anyopaque {
             for (self.old, self.new) |old, new|
@@ -6515,12 +6531,15 @@ test "Wasm relocation: direct and exception-payload execution roots" {
         }
     };
     const plan = Plan{
-        .old = .{ &stack_ref, &local_ref, &nested_ref, &pending_ref, &aggregate_ref, &host_ref },
-        .new = .{ &new_stack_ref, &new_local_ref, &new_nested_ref, &new_pending_ref, &new_aggregate_ref, &new_host_ref },
+        .old = .{ &stack_ref, &local_ref, &nested_ref, &pending_ref, &aggregate_ref, &host_ref, &wrapper_ref, &js_exception_ref, &payload_only_ref },
+        .new = .{ &new_stack_ref, &new_local_ref, &new_nested_ref, &new_pending_ref, &new_aggregate_ref, &new_host_ref, &new_wrapper_ref, &new_js_exception_ref, &new_payload_only_ref },
     };
     relocateWasmExecutionRoots(&roots, &plan);
     try std.testing.expectEqual(&new_stack_ref, stack[2].externref.asObj());
     try std.testing.expectEqual(&new_nested_ref, nested_payload[0].externref.asObj());
+    try std.testing.expectEqual(&new_payload_only_ref, nested_payload[1].externref.asObj());
+    try std.testing.expectEqual(&new_wrapper_ref, nested_exception.wrapper.load(.acquire).?);
+    try std.testing.expectEqual(&new_js_exception_ref, pending_exception.js_exception.asObj());
     try std.testing.expectEqual(&new_nested_ref, nested_externrefs[0].asObj());
     try std.testing.expectEqual(&new_aggregate_ref, aggregate_value.asObj());
     try std.testing.expectEqual(&new_host_ref, stack[5].hostref.asObj());

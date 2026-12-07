@@ -13990,6 +13990,20 @@ pub fn traceActivationPool(first: ?*anyopaque, visitor: anytype) void {
     }
 }
 
+/// Rewrite every cached managed `Frame` cell inside an activation free list
+/// during a moving collection (mirroring `traceActivationPool`).
+pub fn relocateActivationPool(first: ?*anyopaque, visitor: anytype) void {
+    var next = first;
+    while (next) |raw| {
+        const act: *Activation = @ptrCast(@alignCast(raw));
+        if (act.frame) |frame| if (frame.gc_managed) {
+            gc_relocation.rewriteOptionalSlot(visitor, Frame, &act.frame);
+            if (act.frame) |moved| act.slot_storage = moved.slots;
+        };
+        next = act.next_free;
+    }
+}
+
 /// A quiescent collection retires unused managed storage, while keeping the
 /// arena-owned activation metadata reusable. Dropping both aliases before the
 /// sweep lets the collector reclaim private Frame cells and their full slot

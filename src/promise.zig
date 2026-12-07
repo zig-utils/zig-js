@@ -1196,6 +1196,7 @@ fn barrierReactionFrom(p: *Promise, r: Reaction) void {
     if (r.handler) |h| gc_mod.barrierValueFrom(p, h);
     gc_mod.barrierValueFrom(p, r.async_context);
     if (r.extraArgument()) |extra| gc_mod.barrierValueFrom(p, extra);
+    if (r.retained_async_activation) |act| gc_mod.barrierCellFrom(p, @ptrCast(act));
     if (r.result) |result| {
         gc_mod.barrierCellFrom(p, @ptrCast(result));
     } else {

@@ -12,13 +12,14 @@
 //!   waiter table; neither is ever held while running JS.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const engine_io = @import("engine_io.zig");
 const runtime_threads = @import("runtime_threads.zig");
 const io_compat = @import("io_compat.zig");
 const shared_buffer = @import("shared_buffer.zig");
 const SharedBufferStorage = shared_buffer.SharedBufferStorage;
 
-const alloc = std.heap.page_allocator;
+const alloc = if (builtin.link_libc) std.heap.c_allocator else std.heap.smp_allocator;
 const report_queue_reserve_granularity = 64;
 const waiter_ticket_reserve_granularity = 16;
 
@@ -48,7 +49,7 @@ const Group = struct {
     reports_head: usize = 0,
     bcast: ?*SharedBufferStorage = null, // holds its own reference while set
     bcast_gen: u64 = 0,
-    stopping: bool = false,
+    stopping: std.atomic.Value(bool) = .init(false),
 };
 
 var group: Group = .{};
@@ -148,12 +149,12 @@ pub fn parkUntilBroadcast() ?*SharedBufferStorage {
     const io = engineIo();
     group.mutex.lockUncancelable(io);
     defer group.mutex.unlock(io);
-    while (group.bcast_gen == a.acked_gen and !group.stopping) {
+    while (group.bcast_gen == a.acked_gen and !group.stopping.load(.acquire)) {
         var blocking = runtime_threads.beginBlocking();
         defer blocking.endWithMutex(&group.mutex, io);
         group.cond.waitUncancelable(io, &group.mutex);
     }
-    if (group.stopping) return null;
+    if (group.stopping.load(.acquire)) return null;
     const s = group.bcast orelse return null;
     a.acked_gen = group.bcast_gen;
     group.cond.broadcast(io); // wake the rendezvous in `broadcast`
@@ -174,7 +175,7 @@ pub fn broadcast(storage: *SharedBufferStorage) void {
     group.bcast_gen = nextBroadcastGeneration(group.bcast_gen);
     group.cond.broadcast(io);
     var rounds: usize = 0;
-    while (!group.stopping) {
+    while (!group.stopping.load(.acquire)) {
         var pending: usize = 0;
         for (group.agents.items) |a| {
             if (agentNeedsBroadcastAck(a, group.bcast_gen)) pending += 1;
@@ -255,7 +256,7 @@ pub fn reset() void {
     if (!group_used.load(.monotonic)) return;
     const io = engineIo();
     group.mutex.lockUncancelable(io);
-    group.stopping = true;
+    group.stopping.store(true, .release);
     group.cond.broadcast(io);
     group.mutex.unlock(io);
     wakeAllWaiters();
@@ -281,7 +282,7 @@ pub fn reset() void {
     if (group.bcast) |s| s.release();
     group.bcast = null;
     group.bcast_gen = 0;
-    group.stopping = false;
+    group.stopping.store(false, .release);
     group_used.store(false, .monotonic);
     group.mutex.unlock(io);
 }
@@ -718,7 +719,7 @@ pub fn waitInterruptible(storage: *SharedBufferStorage, offset: usize, comptime 
         waiters_mutex.unlock(io);
         return .interrupted;
     };
-    if (group.stopping) {
+    if (group.stopping.load(.acquire)) {
         waiters_mutex.unlock(io);
         return .timed_out;
     }
@@ -742,7 +743,7 @@ pub fn waitInterruptible(storage: *SharedBufferStorage, offset: usize, comptime 
     } }).toDeadline(io) else .none;
     var outcome: WaitOutcome = .ok;
     while (!ticket.woken) {
-        if (group.stopping) {
+        if (group.stopping.load(.acquire)) {
             outcome = .timed_out;
             break;
         }
@@ -899,7 +900,7 @@ fn asyncWaitCheckLocked(storage: *SharedBufferStorage, offset: usize, comptime T
     const p: *T = @ptrCast(@alignCast(storage.slab + offset));
     if (@atomicLoad(T, p, .seq_cst) != expected) return .not_equal;
     if (timeout_ns) |ns| if (ns == 0) return .timed_out;
-    if (group.stopping) return .timed_out;
+    if (group.stopping.load(.acquire)) return .timed_out;
     return .pending;
 }
 
@@ -987,7 +988,7 @@ pub fn harvestAsyncInterruptible(
                 var keep = true;
                 if (t.is_async and t.owner == owner) {
                     const expired = t.deadline_ns != null and t.deadline_ns.? <= now;
-                    if ((t.woken or expired or group.stopping) and n < out.len) {
+                    if ((t.woken or expired or group.stopping.load(.acquire)) and n < out.len) {
                         out[n] = .{ .id = t.async_id, .outcome = if (t.woken) .ok else .timed_out };
                         n += 1;
                         t.linked = false;
@@ -1008,7 +1009,7 @@ pub fn harvestAsyncInterruptible(
         removeEmptyListsLocked();
         if (n > 0 or outstanding == 0) return n;
         if (interrupt) |i| if (i.is_interrupted(i.ctx)) return 0;
-        if (!wait_for_infinite and !group.stopping and nearest == null and live_agents.load(.monotonic) == 0) return 0;
+        if (!wait_for_infinite and !group.stopping.load(.acquire) and nearest == null and live_agents.load(.monotonic) == 0) return 0;
         const wait_timeout: std.Io.Timeout = if (nearest) |d| .{ .duration = .{
             .raw = .fromNanoseconds(@intCast(@max(1, d - now))),
             .clock = .awake,
