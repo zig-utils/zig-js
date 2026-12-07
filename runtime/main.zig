@@ -14,6 +14,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const js = @import("js");
 const host = @import("host.zig");
+const runtime_options = @import("runtime_options");
 
 const posix = std.c;
 
@@ -266,13 +267,13 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (raw_args.items.len < 2) {
-        writeStdout("zig-js-runtime 0.2.2 (slim zig-js)\nUsage:\n  zig-js-runtime run <script.js> [args...]\n  zig-js-runtime eval <code>\n  zig-js-runtime compile <bundle.js> -o <outfile>\n");
+        writeStdout("zig-js-runtime " ++ runtime_options.version ++ " (slim zig-js)\nUsage:\n  zig-js-runtime run <script.js> [args...]\n  zig-js-runtime eval <code>\n  zig-js-runtime compile <bundle.js> -o <outfile>\n");
         return;
     }
 
     const cmd = raw_args.items[1];
     if (std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-v")) {
-        writeStdout("zig-js-runtime 0.2.2\n");
+        writeStdout("zig-js-runtime " ++ runtime_options.version ++ "\n");
         return;
     }
     if (std.mem.eql(u8, cmd, "eval") and raw_args.items.len >= 3) {

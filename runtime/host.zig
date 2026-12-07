@@ -121,8 +121,13 @@ pub const FetchJob = struct {
     size: usize = 0,
     resp_headers_json: ?[]u8 = null,
     err_msg: ?[]u8 = null,
+    thread: ?std.Thread = null,
 
     fn deinit(self: *FetchJob) void {
+        if (self.thread) |t| {
+            t.join();
+            self.thread = null;
+        }
         const a = self.gpa;
         a.free(self.url);
         a.free(self.method);
@@ -170,6 +175,10 @@ pub const RuntimeState = struct {
             _ = posix.close(fd_ptr.*);
         }
         self.pending_http_clients.deinit(self.gpa);
+        var pf_it = self.pending_fetches.valueIterator();
+        while (pf_it.next()) |job_ptr| {
+            job_ptr.*.deinit();
+        }
         self.pending_fetches.deinit(self.gpa);
         self.sha256_hashers.deinit(self.gpa);
         if (self.event_tick) |tick| {
@@ -242,30 +251,39 @@ fn jsonEscapeAppend(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), 
     try out.append(alloc, '"');
 }
 
-fn writeAllFd(fd: c_int, data: []const u8) void {
+fn setCloexec(fd: c_int) void {
+    if (fd < 0) return;
+    const flags = posix.fcntl(fd, posix.F.GETFD, @as(c_int, 0));
+    if (flags >= 0) {
+        _ = posix.fcntl(fd, posix.F.SETFD, flags | posix.FD_CLOEXEC);
+    }
+}
+
+fn writeAllFd(fd: c_int, data: []const u8) bool {
     var off: usize = 0;
     while (off < data.len) {
         const n = posix.write(fd, data.ptr + off, data.len - off);
         if (n < 0) {
             if (posix.errno(n) == .INTR) continue;
-            break;
+            return false;
         }
-        if (n == 0) break;
+        if (n == 0) return false;
         off += @intCast(n);
     }
+    return true;
 }
 
 fn writeStdoutFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
     const self = interpFrom(ctx);
     const s = try argStr(self, args, 0);
-    writeAllFd(1, s);
+    _ = writeAllFd(1, s);
     return Value.undef();
 }
 
 fn writeStderrFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
     const self = interpFrom(ctx);
     const s = try argStr(self, args, 0);
-    writeAllFd(2, s);
+    _ = writeAllFd(2, s);
     return Value.undef();
 }
 
@@ -454,8 +472,7 @@ fn writeFileMode(path_str: []const u8, data: []const u8, append: bool) bool {
     }, @as(posix.mode_t, 0o644));
     if (fd < 0) return false;
     defer _ = posix.close(fd);
-    writeAllFd(fd, data);
-    return true;
+    return writeAllFd(fd, data);
 }
 
 fn fsWriteFileFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
@@ -535,7 +552,8 @@ fn fsRmFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
     const force = args.len > 2 and args[2].toBoolean();
     const pz = try toZ(g_state.gpa, p);
     defer g_state.gpa.free(pz);
-    if (access(pz.ptr, 0) != 0) {
+    var rm_st: posix.Stat = undefined;
+    if (lstat(pz.ptr, &rm_st) != 0) {
         if (force) return Value.undef();
         return self.throwError("Error", "ENOENT: path not found");
     }
@@ -1061,6 +1079,64 @@ fn drainTwoPipes(
 }
 
 extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
+extern "c" fn execve(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) c_int;
+
+/// Resolve a command name against PATH before fork() so the child can invoke
+/// async-signal-safe `execve` without touching libc locks (e.g. `setenv`).
+fn resolveExecutablePreFork(alloc: std.mem.Allocator, cmd: []const u8) !?[:0]u8 {
+    if (std.mem.indexOfScalar(u8, cmd, '/') != null) {
+        return try dupeZ(alloc, cmd);
+    }
+    const path_c = posix.getenv("PATH") orelse return null;
+    const path_env = std.mem.span(path_c);
+    var it = std.mem.splitScalar(u8, path_env, ':');
+    while (it.next()) |dir| {
+        const prefix = if (dir.len == 0) "." else dir;
+        const candidate = try std.fmt.allocPrintSentinel(alloc, "{s}/{s}", .{ prefix, cmd }, 0);
+        if (access(candidate.ptr, 1) == 0) return candidate;
+        alloc.free(candidate);
+    }
+    return null;
+}
+
+/// Build a merged `KEY=VAL` environment vector before `fork()` so the child
+/// never calls non-async-signal-safe `setenv()` after a multithreaded `fork()`.
+fn buildMergedEnvp(
+    alloc: std.mem.Allocator,
+    keys: []const [:0]u8,
+    vals: []const [:0]u8,
+) !struct { owned: std.ArrayListUnmanaged([:0]u8), ptrs: [][:null]?[*:0]const u8 } {
+    var owned: std.ArrayListUnmanaged([:0]u8) = .empty;
+    errdefer {
+        for (owned.items) |s| alloc.free(s);
+        owned.deinit(alloc);
+    }
+    var raw_ptrs: std.ArrayListUnmanaged(?[*:0]const u8) = .empty;
+    errdefer raw_ptrs.deinit(alloc);
+
+    var env_i: usize = 0;
+    while (posix.environ[env_i]) |entry_ptr| : (env_i += 1) {
+        const entry = std.mem.span(entry_ptr);
+        const eq_pos = std.mem.indexOfScalar(u8, entry, '=') orelse entry.len;
+        const name = entry[0..eq_pos];
+        var overridden = false;
+        for (keys) |k| {
+            if (std.mem.eql(u8, name, k)) {
+                overridden = true;
+                break;
+            }
+        }
+        if (!overridden) try raw_ptrs.append(alloc, entry_ptr);
+    }
+    for (keys, vals) |k, v| {
+        const kv = try std.fmt.allocPrintSentinel(alloc, "{s}={s}", .{ k, v }, 0);
+        try owned.append(alloc, kv);
+        try raw_ptrs.append(alloc, kv.ptr);
+    }
+    try raw_ptrs.append(alloc, null);
+    const slice = try raw_ptrs.toOwnedSlice(alloc);
+    return .{ .owned = owned, .ptrs = @ptrCast(slice) };
+}
 
 fn procSpawnSyncFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
     const self = interpFrom(ctx);
@@ -1183,7 +1259,7 @@ fn procSpawnDetachedFn(ctx: *anyopaque, _: Value, args: []const Value) HostError
         }
         var pid_bytes: [@sizeOf(posix.pid_t)]u8 = undefined;
         std.mem.writeInt(posix.pid_t, &pid_bytes, grand_pid, .little);
-        writeAllFd(pid_pipe[1], &pid_bytes);
+        _ = writeAllFd(pid_pipe[1], &pid_bytes);
         _ = posix.close(pid_pipe[1]);
         posix._exit(0);
     }
@@ -1301,6 +1377,7 @@ fn procSpawnAsyncFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Va
     var err_pipe: [2]c_int = .{ -1, -1 };
     if (opts.stdout_pipe) {
         if (posix.pipe(&out_pipe) != 0) return self.throwError("Error", "pipe failed");
+        setCloexec(out_pipe[0]);
     }
     if (opts.stderr_pipe) {
         if (posix.pipe(&err_pipe) != 0) {
@@ -1308,6 +1385,23 @@ fn procSpawnAsyncFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Va
             if (out_pipe[1] >= 0) _ = posix.close(out_pipe[1]);
             return self.throwError("Error", "pipe failed");
         }
+        setCloexec(err_pipe[0]);
+    }
+
+    var resolved_exec: ?[:0]u8 = null;
+    defer if (resolved_exec) |p| g_state.gpa.free(p);
+    var merged_env_owned: std.ArrayListUnmanaged([:0]u8) = .empty;
+    defer {
+        for (merged_env_owned.items) |s| g_state.gpa.free(s);
+        merged_env_owned.deinit(g_state.gpa);
+    }
+    var merged_envp: ?[]?[*:0]const u8 = null;
+    defer if (merged_envp) |ep| g_state.gpa.free(ep);
+    if (opts.env_keys.items.len > 0) {
+        resolved_exec = resolveExecutablePreFork(g_state.gpa, argv_list.items[0]) catch return error.OutOfMemory;
+        const built = buildMergedEnvp(g_state.gpa, opts.env_keys.items, opts.env_vals.items) catch return error.OutOfMemory;
+        merged_env_owned = built.owned;
+        merged_envp = @ptrCast(built.ptrs);
     }
 
     const pid = posix.fork();
@@ -1338,11 +1432,14 @@ fn procSpawnAsyncFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Va
             _ = posix.dup2(devnull, 2);
         }
         if (devnull >= 0) _ = posix.close(devnull);
-        for (opts.env_keys.items, 0..) |k, i| {
-            _ = setenv(k.ptr, opts.env_vals.items[i].ptr, 1);
-        }
         if (opts.cwd) |c| {
             if (chdir(c.ptr) != 0) posix._exit(127);
+        }
+        if (merged_envp) |ep| {
+            if (resolved_exec) |exec_path| {
+                _ = execve(exec_path.ptr, @ptrCast(c_argv.ptr), @ptrCast(ep.ptr));
+            }
+            posix._exit(127);
         }
         _ = execvp(c_argv[0].?, @ptrCast(c_argv.ptr));
         posix._exit(127);
@@ -1747,7 +1844,7 @@ fn executeFetchJob(job: *FetchJob) !void {
     const fd = posix.open(pz.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(posix.mode_t, 0o600));
     if (fd < 0) return error.CannotCreateBodyFile;
     defer _ = posix.close(fd);
-    writeAllFd(fd, bytes);
+    if (!writeAllFd(fd, bytes)) return error.BodyWriteFailed;
     job.size = bytes.len;
     job.ok = true;
 }
@@ -1787,16 +1884,25 @@ fn httpFetchStartFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Va
         }
     }
     const body_dup: ?[]u8 = if (obj.get("body")) |bv| (if (bv == .string) (g_state.gpa.dupe(u8, bv.string) catch return error.OutOfMemory) else null) else null;
+    errdefer if (body_dup) |b| g_state.gpa.free(b);
 
+    const url_dup = g_state.gpa.dupe(u8, url_v.string) catch return error.OutOfMemory;
+    errdefer g_state.gpa.free(url_dup);
+    const method_dup = g_state.gpa.dupe(u8, method_str) catch return error.OutOfMemory;
+    errdefer g_state.gpa.free(method_dup);
+    const body_path_dup = g_state.gpa.dupe(u8, body_path_v.string) catch return error.OutOfMemory;
+    errdefer g_state.gpa.free(body_path_dup);
     const job = g_state.gpa.create(FetchJob) catch return error.OutOfMemory;
+    errdefer g_state.gpa.destroy(job);
+    const owned_headers = hdr_list.toOwnedSlice(g_state.gpa) catch return error.OutOfMemory;
     job.* = .{
         .gpa = g_state.gpa,
         .io = g_state.io,
-        .url = g_state.gpa.dupe(u8, url_v.string) catch return error.OutOfMemory,
-        .method = g_state.gpa.dupe(u8, method_str) catch return error.OutOfMemory,
-        .headers = hdr_list.toOwnedSlice(g_state.gpa) catch return error.OutOfMemory,
+        .url = url_dup,
+        .method = method_dup,
+        .headers = owned_headers,
         .body = body_dup,
-        .body_path = g_state.gpa.dupe(u8, body_path_v.string) catch return error.OutOfMemory,
+        .body_path = body_path_dup,
     };
 
     const id = g_state.next_fetch_id;
@@ -1810,7 +1916,7 @@ fn httpFetchStartFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Va
         job.deinit();
         return self.throwError("Error", "Could not spawn HTTP fetch thread");
     };
-    thread.detach();
+    job.thread = thread;
     return Value.num(@floatFromInt(id));
 }
 
@@ -1889,6 +1995,7 @@ fn httpServeFn(ctx: *anyopaque, _: Value, args: []const Value) HostError!Value {
         _ = posix.close(fd);
         return self.throwError("Error", "listen() failed");
     }
+    setCloexec(fd);
 
     var bound_addr: posix.sockaddr.in = std.mem.zeroes(posix.sockaddr.in);
     var bound_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
@@ -1981,6 +2088,7 @@ pub fn runEventLoop(js_ctx: *js.Context) !void {
                 while (accepted < 16) : (accepted += 1) {
                     const client_fd = posix.accept(g_state.active_server_fd, null, null);
                     if (client_fd < 0) break;
+                    setCloexec(client_fd);
                     var tv = SockTimeVal{ .tv_sec = 10, .tv_usec = 0 };
                     _ = posix.setsockopt(client_fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, &tv, @sizeOf(SockTimeVal));
                     _ = posix.setsockopt(client_fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, &tv, @sizeOf(SockTimeVal));
@@ -2037,12 +2145,12 @@ fn handleHttpClient(js_ctx: *js.Context, client_fd: c_int) !void {
                     if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
                         const v = std.mem.trim(u8, line["content-length:".len..], " \t");
                         const parsed_len = std.fmt.parseInt(usize, v, 10) catch {
-                            writeAllFd(client_fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            _ = writeAllFd(client_fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                             _ = posix.close(client_fd);
                             return;
                         };
                         if (parsed_len > MAX_HTTP_REQ_BYTES) {
-                            writeAllFd(client_fd, "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            _ = writeAllFd(client_fd, "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                             _ = posix.close(client_fd);
                             return;
                         }
@@ -2091,8 +2199,6 @@ fn handleHttpClient(js_ctx: *js.Context, client_fd: c_int) !void {
 
     const req_id = g_state.next_http_req_id;
     g_state.next_http_req_id += 1;
-    try g_state.pending_http_clients.put(g_state.gpa, req_id, client_fd);
-    owned_fd = false;
 
     const v_req_id = try js_ctx.createHostValue(.{ .number = @floatFromInt(req_id) });
     defer _ = js_ctx.unprotectValue(v_req_id);
@@ -2107,9 +2213,12 @@ fn handleHttpClient(js_ctx: *js.Context, client_fd: c_int) !void {
     };
     defer _ = js_ctx.unprotectValue(v_body);
 
+    try g_state.pending_http_clients.put(g_state.gpa, req_id, client_fd);
+    owned_fd = false;
+
     const res_val = js_ctx.callProtected(handler, null, &.{ v_req_id, v_method, v_path, v_hdrs, v_body }) catch {
         if (g_state.pending_http_clients.fetchRemove(req_id)) |kv| {
-            writeAllFd(kv.value, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 21\r\nConnection: close\r\n\r\nInternal Server Error");
+            _ = writeAllFd(kv.value, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 21\r\nConnection: close\r\n\r\nInternal Server Error");
             _ = posix.close(kv.value);
         }
         return;
@@ -2119,13 +2228,13 @@ fn handleHttpClient(js_ctx: *js.Context, client_fd: c_int) !void {
 
 fn writeJsonHttpResponse(client_fd: c_int, reply_json: []const u8) !void {
     const parsed = std.json.parseFromSlice(std.json.Value, g_state.gpa, reply_json, .{}) catch {
-        writeAllFd(client_fd, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        _ = writeAllFd(client_fd, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     };
     defer parsed.deinit();
 
     if (parsed.value != .object) {
-        writeAllFd(client_fd, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        _ = writeAllFd(client_fd, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     }
     const root = parsed.value.object;
@@ -2137,7 +2246,7 @@ fn writeJsonHttpResponse(client_fd: c_int, reply_json: []const u8) !void {
         if (root.get("filePath")) |fp| {
             if (fp == .string and fp.string.len > 0) {
                 owned_file_bytes = readEntireFileAlloc(g_state.gpa, fp.string) catch {
-                    writeAllFd(client_fd, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found");
+                    _ = writeAllFd(client_fd, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found");
                     return;
                 };
                 break :blk owned_file_bytes.?;
@@ -2173,7 +2282,7 @@ fn writeJsonHttpResponse(client_fd: c_int, reply_json: []const u8) !void {
     const cl = std.fmt.bufPrint(&cl_buf, "content-length: {d}\r\nconnection: close\r\n\r\n", .{body.len}) catch unreachable;
     try resp_buf.appendSlice(g_state.gpa, cl);
     try resp_buf.appendSlice(g_state.gpa, body);
-    writeAllFd(client_fd, resp_buf.items);
+    _ = writeAllFd(client_fd, resp_buf.items);
 }
 
 pub fn install(js_ctx: *js.Context, state: *RuntimeState) !void {

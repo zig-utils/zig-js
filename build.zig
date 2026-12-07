@@ -2895,10 +2895,12 @@ pub fn build(b: *std.Build) void {
 
     // Compact standalone JavaScript app runtime & single-file compiler for
     // Stacks desktop/CLI apps (`zig build runtime -Doptimize=ReleaseSmall -Dslim=true`).
+    const runtime_options = b.addOptions();
+    runtime_options.addOption([]const u8, "version", @import("build.zig.zon").version);
     const app_runtime = b.addExecutable(.{
         .name = "zig-js-runtime",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/app_runtime/main.zig"),
+            .root_source_file = b.path("runtime/main.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
@@ -2906,6 +2908,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "js", .module = mod }},
         }),
     });
+    app_runtime.root_module.addOptions("runtime_options", runtime_options);
     app_runtime.root_module.linkSystemLibrary("sqlite3", .{});
     const install_app_runtime = b.addInstallArtifact(app_runtime, .{});
     const runtime_step = b.step("runtime", "Build standalone zig-js-runtime executable (use -Doptimize=ReleaseSmall -Dslim=true for ~4.5 MB binary)");
