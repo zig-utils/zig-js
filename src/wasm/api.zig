@@ -2448,6 +2448,7 @@ fn instantiateModuleObject(
         .enter = enterExecutionRoots,
         .leave = leaveExecutionRoots,
         .checkpoint = checkpointExecutionRoots,
+        .checkpoint_interval = 256,
         .begin_wait = beginExecutionWait,
         .end_wait = endExecutionWait,
         .wait_interrupted = executionWaitInterrupted,

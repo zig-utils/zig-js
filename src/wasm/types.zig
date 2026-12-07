@@ -600,29 +600,29 @@ pub const Instr = struct {
         /// `loop`: else_pc = loop body start pc; end_pc = pc past `end`.
         /// `if_`: else_pc = pc past `else` (or past `end` when no else),
         ///        end_pc = pc past `end`.
-        block: Block,
-        try_table: TryTable,
-        br_table: BrTable,
+        block: *Block,
+        try_table: *TryTable,
+        br_table: *const BrTable,
         indices: Indices,
         simd: simd.Op,
-        simd_memarg: SimdMemArg,
-        simd_v128: SimdV128,
-        simd_shuffle: SimdShuffle,
+        simd_memarg: *const SimdMemArg,
+        simd_v128: *const SimdV128,
+        simd_shuffle: *const SimdShuffle,
         simd_lane: SimdLane,
-        simd_memarg_lane: SimdMemArgLane,
+        simd_memarg_lane: *const SimdMemArgLane,
         atomic: atomic.Op,
-        atomic_memarg: AtomicMemArg,
+        atomic_memarg: *const AtomicMemArg,
         gc: gc.Op,
         gc_type: GcType,
         gc_type_field: GcTypeField,
         gc_two_indices: GcTwoIndices,
         gc_heap: GcHeap,
-        gc_cast_branch: GcCastBranch,
+        gc_cast_branch: *const GcCastBranch,
     };
 
     pub const MemArg = struct {
-        align_: u32,
         offset: u64,
+        align_: u32,
         memory_index: u32 = 0,
     };
 
@@ -691,6 +691,10 @@ pub const Instr = struct {
         block: Block,
         catches: []const Catch,
     };
+
+    comptime {
+        std.debug.assert(@sizeOf(Instr) <= 32);
+    }
 };
 
 /// Every recognized opcode in the current binary and validation profiles.
@@ -1022,6 +1026,9 @@ pub const Module = struct {
 
     /// Type of any tag in the index space (imports precede definitions).
     pub fn tagType(self: *const Module, tagidx: u32) FuncType {
+        if (tagidx >= self.imported_tags) {
+            return self.funcTypeAt(self.tags[tagidx - self.imported_tags].type_index).?;
+        }
         var i: u32 = tagidx;
         for (self.imports) |imp| switch (imp.desc) {
             .tag => |tag| {
@@ -1030,11 +1037,14 @@ pub const Module = struct {
             },
             else => {},
         };
-        return self.funcTypeAt(self.tags[i].type_index).?;
+        unreachable;
     }
 
     /// Type index of any function in the index space (imported or defined).
     pub fn funcTypeIndex(self: *const Module, funcidx: u32) u32 {
+        if (funcidx >= self.imported_funcs) {
+            return self.funcs[funcidx - self.imported_funcs];
+        }
         var i: u32 = funcidx;
         for (self.imports) |imp| switch (imp.desc) {
             .func => |type_index| {
@@ -1043,7 +1053,7 @@ pub const Module = struct {
             },
             else => {},
         };
-        return self.funcs[i];
+        unreachable;
     }
 
     /// Type of any function in the index space (imported or defined).
@@ -1053,6 +1063,9 @@ pub const Module = struct {
 
     /// Global type of any global in the index space (imported or defined).
     pub fn globalType(self: *const Module, globalidx: u32) GlobalType {
+        if (globalidx >= self.imported_globals) {
+            return self.globals[globalidx - self.imported_globals].type;
+        }
         var i: u32 = globalidx;
         for (self.imports) |imp| {
             switch (imp.desc) {
@@ -1063,11 +1076,14 @@ pub const Module = struct {
                 else => {},
             }
         }
-        return self.globals[i].type;
+        unreachable;
     }
 
     /// Table type at any table index (imports precede module-defined tables).
     pub fn tableType(self: *const Module, tableidx: u32) TableType {
+        if (tableidx >= self.imported_tables) {
+            return self.tables[tableidx - self.imported_tables];
+        }
         var i: u32 = tableidx;
         for (self.imports) |imp| {
             switch (imp.desc) {
@@ -1078,11 +1094,14 @@ pub const Module = struct {
                 else => {},
             }
         }
-        return self.tables[i];
+        unreachable;
     }
 
     /// Memory type at any memory index (imports precede module-defined memories).
     pub fn memoryType(self: *const Module, memidx: u32) MemType {
+        if (memidx >= self.imported_mems) {
+            return self.mems[memidx - self.imported_mems];
+        }
         var i: u32 = memidx;
         for (self.imports) |imp| {
             switch (imp.desc) {
@@ -1093,7 +1112,7 @@ pub const Module = struct {
                 else => {},
             }
         }
-        return self.mems[i];
+        unreachable;
     }
 };
 

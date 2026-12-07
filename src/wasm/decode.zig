@@ -956,6 +956,12 @@ const ControlFrame = struct {
     else_pc: u32 = 0, // instr index of the else_ instruction
 };
 
+fn boxImm(a: Allocator, value: anytype) error{OutOfMemory}!*@TypeOf(value) {
+    const ptr = try a.create(@TypeOf(value));
+    ptr.* = value;
+    return ptr;
+}
+
 /// Decode one function-body expression. Emits every instruction (structured
 /// control included) and patches jump targets per the contract in types.zig.
 /// Returns after the `end` that terminates the function body.
@@ -1027,7 +1033,7 @@ fn decodeInstrs(r: *Reader, a: Allocator) DecodeError!struct { instrs: []types.I
         switch (op) {
             .block, .loop, .if_ => {
                 const bt = try r.readBlockType(a);
-                instr.imm = .{ .block = .{ .type = bt, .else_pc = 0, .end_pc = 0 } };
+                instr.imm = .{ .block = try boxImm(a, types.Instr.Block{ .type = bt, .else_pc = 0, .end_pc = 0 }) };
                 try ctrl.append(scratch, .{ .op = op, .pc = @intCast(instrs.items.len) });
             },
             .try_table => {
@@ -1050,10 +1056,10 @@ fn decodeInstrs(r: *Reader, a: Allocator) DecodeError!struct { instrs: []types.I
                         else => return r.failAt(kind_off, "invalid catch kind", .{}),
                     };
                 }
-                instr.imm = .{ .try_table = .{
+                instr.imm = .{ .try_table = try boxImm(a, types.Instr.TryTable{
                     .block = .{ .type = block_type, .else_pc = 0, .end_pc = 0 },
                     .catches = catches,
-                } };
+                }) };
                 try ctrl.append(scratch, .{ .op = op, .pc = @intCast(instrs.items.len) });
             },
             .else_ => {
@@ -1064,7 +1070,7 @@ fn decodeInstrs(r: *Reader, a: Allocator) DecodeError!struct { instrs: []types.I
                     return r.failAt(instr_off, "else opcode without matching if", .{});
                 top.seen_else = true;
                 top.else_pc = @intCast(instrs.items.len);
-                instr.imm = .{ .block = .{ .type = .empty, .else_pc = 0, .end_pc = 0 } };
+                instr.imm = .{ .block = try boxImm(a, types.Instr.Block{ .type = .empty, .else_pc = 0, .end_pc = 0 }) };
             },
             .end => {
                 try instrs.append(scratch, instr);
@@ -1083,7 +1089,7 @@ fn decodeInstrs(r: *Reader, a: Allocator) DecodeError!struct { instrs: []types.I
                 switch (frame.op) {
                     .block, .try_table => {
                         const block = if (frame.op == .block)
-                            &open.imm.block
+                            open.imm.block
                         else
                             &open.imm.try_table.block;
                         block.else_pc = end_pc;
@@ -1185,7 +1191,10 @@ fn decodeInstrs(r: *Reader, a: Allocator) DecodeError!struct { instrs: []types.I
                 const cnt = try r.readCount();
                 const targets = try a.alloc(u32, cnt);
                 for (targets) |*t| t.* = try r.readU32Leb();
-                instr.imm = .{ .br_table = .{ .targets = targets, .default = try r.readU32Leb() } };
+                instr.imm = .{ .br_table = try boxImm(a, types.Instr.BrTable{
+                    .targets = targets,
+                    .default = try r.readU32Leb(),
+                }) };
             },
             .memory_size, .memory_grow => {
                 if (r.features.multi_memory) {
@@ -1228,14 +1237,14 @@ fn decodeInstrs(r: *Reader, a: Allocator) DecodeError!struct { instrs: []types.I
                         const flags_off = r.offset();
                         const flags = try r.readU8();
                         if (flags > 3) return r.failAt(flags_off, "malformed cast flags", .{});
-                        instr.imm = .{ .gc_cast_branch = .{
+                        instr.imm = .{ .gc_cast_branch = try boxImm(a, types.Instr.GcCastBranch{
                             .op = gc_op,
                             .source_nullable = flags & 1 != 0,
                             .target_nullable = flags & 2 != 0,
                             .label_index = try r.readU32Leb(),
                             .source_heap = try r.readHeapType(),
                             .target_heap = try r.readHeapType(),
-                        } };
+                        }) };
                     },
                 }
             },
@@ -1247,22 +1256,28 @@ fn decodeInstrs(r: *Reader, a: Allocator) DecodeError!struct { instrs: []types.I
                     return r.unsupportedFeature(subopcode_off, .relaxed_simd);
                 switch (simd_op.immediate()) {
                     .none => instr.imm = .{ .simd = simd_op },
-                    .memarg => instr.imm = .{ .simd_memarg = .{ .op = simd_op, .memarg = try r.readMemArg() } },
-                    .v128 => instr.imm = .{ .simd_v128 = .{
+                    .memarg => instr.imm = .{ .simd_memarg = try boxImm(a, types.Instr.SimdMemArg{
+                        .op = simd_op,
+                        .memarg = try r.readMemArg(),
+                    }) },
+                    .v128 => instr.imm = .{ .simd_v128 = try boxImm(a, types.Instr.SimdV128{
                         .op = simd_op,
                         .bits = std.mem.readInt(u128, (try r.readBytes(16))[0..16], .little),
-                    } },
+                    }) },
                     .lane16 => {
                         var lanes: [16]u8 = undefined;
                         @memcpy(&lanes, try r.readBytes(16));
-                        instr.imm = .{ .simd_shuffle = .{ .op = simd_op, .lanes = lanes } };
+                        instr.imm = .{ .simd_shuffle = try boxImm(a, types.Instr.SimdShuffle{
+                            .op = simd_op,
+                            .lanes = lanes,
+                        }) };
                     },
                     .lane => instr.imm = .{ .simd_lane = .{ .op = simd_op, .lane = try r.readU8() } },
-                    .memarg_lane => instr.imm = .{ .simd_memarg_lane = .{
+                    .memarg_lane => instr.imm = .{ .simd_memarg_lane = try boxImm(a, types.Instr.SimdMemArgLane{
                         .op = simd_op,
                         .memarg = try r.readMemArg(),
                         .lane = try r.readU8(),
-                    } },
+                    }) },
                 }
             },
             .atomic => {
@@ -1270,10 +1285,10 @@ fn decodeInstrs(r: *Reader, a: Allocator) DecodeError!struct { instrs: []types.I
                 const atomic_op = atomic.Op.fromSubopcode(try r.readU32Leb()) orelse
                     return r.failAt(subopcode_off, "invalid 0xfe subopcode", .{});
                 switch (atomic_op.immediate()) {
-                    .memarg => instr.imm = .{ .atomic_memarg = .{
+                    .memarg => instr.imm = .{ .atomic_memarg = try boxImm(a, types.Instr.AtomicMemArg{
                         .op = atomic_op,
                         .memarg = try r.readMemArg(),
-                    } },
+                    }) },
                     .fence => {
                         const reserved_off = r.offset();
                         if (try r.readU8() != 0)
@@ -1513,10 +1528,10 @@ test "wasm.decode kitchen sink module" {
     }
 
     // Patched jump targets.
-    try std.testing.expectEqualDeep(types.Instr.Imm{ .block = .{ .type = .empty, .else_pc = 26, .end_pc = 26 } }, body.instrs[0].imm);
-    try std.testing.expectEqualDeep(types.Instr.Imm{ .block = .{ .type = .empty, .else_pc = 2, .end_pc = 11 } }, body.instrs[1].imm);
-    try std.testing.expectEqualDeep(types.Instr.Imm{ .block = .{ .type = .{ .value = .i32 }, .else_pc = 6, .end_pc = 9 } }, body.instrs[3].imm);
-    try std.testing.expectEqualDeep(types.Instr.Imm{ .block = .{ .type = .empty, .else_pc = 0, .end_pc = 9 } }, body.instrs[5].imm);
+    try std.testing.expectEqualDeep(types.Instr.Block{ .type = .empty, .else_pc = 26, .end_pc = 26 }, body.instrs[0].imm.block.*);
+    try std.testing.expectEqualDeep(types.Instr.Block{ .type = .empty, .else_pc = 2, .end_pc = 11 }, body.instrs[1].imm.block.*);
+    try std.testing.expectEqualDeep(types.Instr.Block{ .type = .{ .value = .i32 }, .else_pc = 6, .end_pc = 9 }, body.instrs[3].imm.block.*);
+    try std.testing.expectEqualDeep(types.Instr.Block{ .type = .empty, .else_pc = 0, .end_pc = 9 }, body.instrs[5].imm.block.*);
     try std.testing.expectEqual(types.Op.end, body.instrs[8].op);
     try std.testing.expectEqualDeep(types.Instr.Imm.none, body.instrs[8].imm);
     try std.testing.expectEqual(types.Op.end, body.instrs[10].op);
@@ -1526,7 +1541,7 @@ test "wasm.decode kitchen sink module" {
     // Immediates.
     try std.testing.expectEqualDeep(types.Instr.Imm{ .i32 = 0 }, body.instrs[2].imm);
     try std.testing.expectEqualDeep(types.Instr.Imm{ .i64 = -2 }, body.instrs[6].imm);
-    try std.testing.expectEqualDeep(types.Instr.Imm{ .br_table = .{ .targets = &[_]u32{ 0, 1 }, .default = 1 } }, body.instrs[9].imm);
+    try std.testing.expectEqualDeep(types.Instr.BrTable{ .targets = &[_]u32{ 0, 1 }, .default = 1 }, body.instrs[9].imm.br_table.*);
     try std.testing.expectEqualDeep(types.Instr.Imm{ .f32 = 0x3FC00000 }, body.instrs[11].imm);
     try std.testing.expectEqualDeep(types.Instr.Imm{ .f64 = 0xC004000000000000 }, body.instrs[13].imm);
     try std.testing.expectEqualDeep(types.Instr.Imm{ .memarg = .{ .align_ = 2, .offset = 4 } }, body.instrs[16].imm);

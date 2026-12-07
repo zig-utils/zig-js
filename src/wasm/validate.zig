@@ -720,7 +720,10 @@ fn validateAllocating(mod: *types.Module, diag: *types.Diagnostic, allocator: Al
     if (mod.data_count) |count|
         if (count != mod.datas.len) return failMod(diag, "data count and data section have inconsistent lengths");
 
-    // 6. Exports: indices resolve and names are unique.
+    // 6. Exports: indices resolve and names are unique (O(E) hash check for large export tables).
+    var export_names: std.StringHashMapUnmanaged(void) = .empty;
+    defer export_names.deinit(allocator);
+    if (mod.exports.len > 8) try export_names.ensureTotalCapacity(allocator, @intCast(mod.exports.len));
     for (mod.exports, 0..) |e, i| {
         switch (e.kind) {
             .func => if (e.index >= mod.totalFuncs())
@@ -734,9 +737,14 @@ fn validateAllocating(mod: *types.Module, diag: *types.Diagnostic, allocator: Al
             .tag => if (e.index >= mod.totalTags())
                 return failMod(diag, "unknown tag"),
         }
-        for (mod.exports[0..i]) |prev|
-            if (std.mem.eql(u8, prev.name, e.name))
-                return failMod(diag, "duplicate export name");
+        if (mod.exports.len > 8) {
+            const gop = export_names.getOrPutAssumeCapacity(e.name);
+            if (gop.found_existing) return failMod(diag, "duplicate export name");
+        } else {
+            for (mod.exports[0..i]) |prev|
+                if (std.mem.eql(u8, prev.name, e.name))
+                    return failMod(diag, "duplicate export name");
+        }
     }
 
     // 7. Start function must exist and have type [] -> [].
@@ -754,8 +762,21 @@ fn validateAllocating(mod: *types.Module, diag: *types.Diagnostic, allocator: Al
     const arena = mod.arena.allocator();
     const operand_depths = try arena.alloc(u32, mod.code.len);
     const label_depths = try arena.alloc(u32, mod.code.len);
+
+    // Precompute module-wide `max_arity` and `declared_funcs` bitset once, and
+    // reuse per-body scratch buffers across all function bodies.
+    var max_arity: usize = 1;
+    for (mod.types) |definition| {
+        if (definition.funcType()) |signature|
+            max_arity = @max(max_arity, signature.params.len, signature.results.len);
+    }
+    var declared_funcs = try buildDeclaredFuncSet(mod, allocator);
+    defer declared_funcs.deinit(allocator);
+    var scratch: FuncScratch = .{};
+    defer scratch.deinit(allocator);
+
     for (mod.funcs, mod.code, operand_depths, label_depths) |typeidx, body, *operand_depth, *label_depth| {
-        const depths = try validateFunc(mod, diag, mod.funcTypeAt(typeidx).?, body, allocator);
+        const depths = try validateFunc(mod, diag, mod.funcTypeAt(typeidx).?, body, max_arity, &declared_funcs, &scratch, allocator);
         operand_depth.* = depths.operands;
         label_depth.* = depths.labels;
     }
@@ -905,6 +926,30 @@ fn checkExtendedConstExpr(
     try v.run();
 }
 
+fn markConstExprDeclaredFunctions(expr: types.ConstExpr, total_funcs: u32, set: *std.DynamicBitSetUnmanaged) void {
+    switch (expr) {
+        .ref_func => |declared| if (declared < total_funcs) set.set(declared),
+        .extended => |extended| for (extended.instrs) |instr| {
+            if (instr.op == .ref_func and instr.imm.idx < total_funcs) set.set(instr.imm.idx);
+        },
+        else => {},
+    }
+}
+
+fn buildDeclaredFuncSet(mod: *const types.Module, allocator: Allocator) Allocator.Error!std.DynamicBitSetUnmanaged {
+    const total_funcs = mod.totalFuncs();
+    var set = try std.DynamicBitSetUnmanaged.initEmpty(allocator, total_funcs);
+    for (mod.exports) |exported|
+        if (exported.kind == .func and exported.index < total_funcs) set.set(exported.index);
+    for (mod.tables) |table|
+        if (table.init) |init| markConstExprDeclaredFunctions(init, total_funcs, &set);
+    for (mod.globals) |global|
+        markConstExprDeclaredFunctions(global.init, total_funcs, &set);
+    for (mod.elems) |elem|
+        for (elem.init) |init| markConstExprDeclaredFunctions(init, total_funcs, &set);
+    return set;
+}
+
 fn constExprDeclaresFunction(expr: types.ConstExpr, funcidx: u32) bool {
     return switch (expr) {
         .ref_func => |declared| declared == funcidx,
@@ -1027,6 +1072,7 @@ fn memInfo(op: types.Op) MemInfo {
 const FuncValidator = struct {
     mod: *const types.Module,
     diag: *types.Diagnostic,
+    declared_funcs: ?*const std.DynamicBitSetUnmanaged = null,
     params: []const types.ValType,
     locals: []const types.ValType, // declared locals (params excluded)
     locals_init: []bool,
@@ -1986,7 +2032,11 @@ const FuncValidator = struct {
                 },
                 .ref_func => {
                     if (instr.imm.idx >= self.mod.totalFuncs()) return self.fail("unknown function");
-                    if (!isDeclaredFunction(self.mod, instr.imm.idx)) return self.fail("undeclared function reference");
+                    const declared = if (self.declared_funcs) |set|
+                        set.isSet(instr.imm.idx)
+                    else
+                        isDeclaredFunction(self.mod, instr.imm.idx);
+                    if (!declared) return self.fail("undeclared function reference");
                     const result_type = if (self.mod.features.typed_function_references)
                         types.ValType.fromRef(.{
                             .nullable = false,
@@ -2149,46 +2199,55 @@ const FuncValidator = struct {
 
 const BodyDepths = struct { operands: u32, labels: u32 };
 
+const FuncScratch = struct {
+    opds: std.ArrayListUnmanaged(StackVal) = .empty,
+    frames: std.ArrayListUnmanaged(Frame) = .empty,
+    locals_init: std.ArrayListUnmanaged(bool) = .empty,
+    init_stack: std.ArrayListUnmanaged(u32) = .empty,
+
+    fn deinit(self: *FuncScratch, allocator: Allocator) void {
+        self.opds.deinit(allocator);
+        self.frames.deinit(allocator);
+        self.locals_init.deinit(allocator);
+        self.init_stack.deinit(allocator);
+    }
+};
+
 fn validateFunc(
     mod: *const types.Module,
     diag: *types.Diagnostic,
     ft: types.FuncType,
     body: types.FuncBody,
+    max_arity: usize,
+    declared_funcs: *const std.DynamicBitSetUnmanaged,
+    scratch: *FuncScratch,
     allocator: Allocator,
 ) (Error || Allocator.Error)!BodyDepths {
     // Both stacks are bounded by the instruction count: each instruction
-    // pushes at most one operand and opens at most one control frame. The
+    // pushes at most one operand and opens at most one control frame.
     const n = body.instrs.len + 1;
-    var max_arity: usize = 1;
-    for (mod.types) |definition| {
-        if (definition.funcType()) |signature|
-            max_arity = @max(max_arity, signature.params.len, signature.results.len);
-    }
     const operand_slots = std.math.mul(usize, n, max_arity) catch return error.OutOfMemory;
-    const opds = try allocator.alloc(StackVal, operand_slots);
-    defer allocator.free(opds);
-    const frames = try allocator.alloc(Frame, n);
-    defer allocator.free(frames);
+    try scratch.opds.resize(allocator, operand_slots);
+    try scratch.frames.resize(allocator, n);
     const local_count = ft.params.len + body.locals.len;
-    const locals_init = try allocator.alloc(bool, local_count);
-    defer allocator.free(locals_init);
-    const init_stack = try allocator.alloc(u32, local_count);
-    defer allocator.free(init_stack);
-    for (locals_init, 0..) |*initialized, index| {
+    try scratch.locals_init.resize(allocator, local_count);
+    try scratch.init_stack.resize(allocator, local_count);
+    for (scratch.locals_init.items, 0..) |*initialized, index| {
         initialized.* = index < ft.params.len or valTypeDefaultable(body.locals[index - ft.params.len]);
     }
 
     var v: FuncValidator = .{
         .mod = mod,
         .diag = diag,
+        .declared_funcs = declared_funcs,
         .params = ft.params,
         .locals = body.locals,
-        .locals_init = locals_init,
-        .init_stack = init_stack,
+        .locals_init = scratch.locals_init.items,
+        .init_stack = scratch.init_stack.items,
         .instrs = body.instrs,
         .offsets = body.offsets,
-        .opds = opds,
-        .frames = frames,
+        .opds = scratch.opds.items,
+        .frames = scratch.frames.items,
     };
     try v.pushFrame(.block, .{ .params = &.{}, .results = ft.results });
     try v.run();

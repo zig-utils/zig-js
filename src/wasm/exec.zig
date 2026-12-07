@@ -37,6 +37,9 @@ pub const RootHooks = struct {
     enter: *const fn (*anyopaque, *js_value.WasmExecutionRoots) error{OutOfMemory}!void,
     leave: *const fn (*anyopaque, *js_value.WasmExecutionRoots) void,
     checkpoint: *const fn (*anyopaque, *js_value.WasmExecutionRoots) void,
+    /// Number of backedges / internal calls between periodic checkpoint calls.
+    /// Host imports, memory growth, and waits always checkpoint immediately.
+    checkpoint_interval: u32 = 1,
     begin_wait: ?*const fn (*anyopaque) void = null,
     end_wait: ?*const fn (*anyopaque) void = null,
     wait_interrupted: ?*const fn (*anyopaque) bool = null,
@@ -108,56 +111,53 @@ pub const MemoryInst = struct {
         return self.shared_storage != null;
     }
 
-    /// Ordinary Wasm memory operations are byte-atomic on shared memories.
-    /// This preserves the proposal's permitted tearing for multi-byte accesses
-    /// while avoiding host-language data races with atomic instructions.
-    pub fn readUnordered(self: *const MemoryInst, offset: usize, len: usize) u64 {
+    /// Comptime-width unordered read so scalar load opcodes avoid runtime width switching.
+    pub inline fn readUnorderedT(self: *const MemoryInst, comptime T: type, offset: usize) T {
         const data = self.bytes();
         if (!self.isShared()) {
-            return switch (len) {
-                inline 1, 2, 4, 8 => |n| std.mem.readInt(@Int(.unsigned, n * 8), data[offset..][0..n], .little),
-                else => unreachable,
-            };
+            return std.mem.readInt(T, data[offset..][0..@sizeOf(T)], .little);
         }
         const address = @intFromPtr(data.ptr) + offset;
-        switch (len) {
-            inline 1, 2, 4, 8 => |n| {
-                const T = @Int(.unsigned, n * 8);
-                if (address % @alignOf(T) == 0)
-                    return @atomicLoad(T, @as(*T, @ptrFromInt(address)), .monotonic);
-            },
-            else => unreachable,
-        }
-        var raw: u64 = 0;
-        for (0..len) |i| {
-            raw |= @as(u64, @atomicLoad(u8, &data[offset + i], .monotonic)) << @intCast(i * 8);
+        if (address % @alignOf(T) == 0)
+            return @atomicLoad(T, @as(*T, @ptrFromInt(address)), .monotonic);
+        var raw: T = 0;
+        inline for (0..@sizeOf(T)) |i| {
+            raw |= @as(T, @atomicLoad(u8, &data[offset + i], .monotonic)) << @intCast(i * 8);
         }
         return raw;
     }
 
-    pub fn writeUnordered(self: *MemoryInst, offset: usize, len: usize, raw: u64) void {
+    pub inline fn writeUnorderedT(self: *MemoryInst, comptime T: type, offset: usize, value: T) void {
         const data = self.bytes();
         if (!self.isShared()) {
-            switch (len) {
-                inline 1, 2, 4, 8 => |n| std.mem.writeInt(@Int(.unsigned, n * 8), data[offset..][0..n], @truncate(raw), .little),
-                else => unreachable,
-            }
+            std.mem.writeInt(T, data[offset..][0..@sizeOf(T)], value, .little);
             return;
         }
         const address = @intFromPtr(data.ptr) + offset;
-        switch (len) {
-            inline 1, 2, 4, 8 => |n| {
-                const T = @Int(.unsigned, n * 8);
-                if (address % @alignOf(T) == 0) {
-                    @atomicStore(T, @as(*T, @ptrFromInt(address)), @truncate(raw), .monotonic);
-                    return;
-                }
-            },
-            else => unreachable,
+        if (address % @alignOf(T) == 0) {
+            @atomicStore(T, @as(*T, @ptrFromInt(address)), value, .monotonic);
+            return;
         }
-        for (0..len) |i| {
-            const byte: u8 = @truncate(raw >> @intCast(i * 8));
+        inline for (0..@sizeOf(T)) |i| {
+            const byte: u8 = @truncate(value >> @intCast(i * 8));
             @atomicStore(u8, &data[offset + i], byte, .monotonic);
+        }
+    }
+
+    /// Ordinary Wasm memory operations are byte-atomic on shared memories.
+    /// This preserves the proposal's permitted tearing for multi-byte accesses
+    /// while avoiding host-language data races with atomic instructions.
+    pub fn readUnordered(self: *const MemoryInst, offset: usize, len: usize) u64 {
+        return switch (len) {
+            inline 1, 2, 4, 8 => |n| self.readUnorderedT(@Int(.unsigned, n * 8), offset),
+            else => unreachable,
+        };
+    }
+
+    pub fn writeUnordered(self: *MemoryInst, offset: usize, len: usize, raw: u64) void {
+        switch (len) {
+            inline 1, 2, 4, 8 => |n| self.writeUnorderedT(@Int(.unsigned, n * 8), offset, @truncate(raw)),
+            else => unreachable,
         }
     }
 
@@ -293,6 +293,7 @@ pub const DataSegmentInst = struct {
 };
 
 const GcAggregateKind = enum { struct_, array };
+const GcArrayStorageKind = enum(u2) { slots, packed_i8, packed_i16 };
 
 /// Stable Wasm GC identity. Objects and their slot arrays are individually
 /// owned so publication into the instance list happens only after every
@@ -303,12 +304,40 @@ pub const GcObject = struct {
     owner: *Instance,
     type_index: u32,
     kind: GcAggregateKind,
+    storage_kind: GcArrayStorageKind = .slots,
+    field_lock: std.atomic.Mutex = .unlocked,
     fields: []ValueSlot,
+    packed_i8: []u8 = &.{},
+    packed_i16: []u16 = &.{},
     next: ?*GcObject = null,
     mark_epoch: u32 = 0,
     host_trace_epoch: u64 = 0,
     host_trace_next: ?*GcObject = null,
     wrapper: std.atomic.Value(?*js_value.Object) = .init(null),
+
+    inline fn arrayLen(self: *const GcObject) usize {
+        return switch (self.storage_kind) {
+            .slots => self.fields.len,
+            .packed_i8 => self.packed_i8.len,
+            .packed_i16 => self.packed_i16.len,
+        };
+    }
+
+    inline fn lockFields(self: *GcObject) void {
+        while (!self.field_lock.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    inline fn unlockFields(self: *GcObject) void {
+        self.field_lock.unlock();
+    }
+
+    fn freePayload(self: *GcObject, allocator: Allocator) void {
+        switch (self.storage_kind) {
+            .slots => allocator.free(self.fields),
+            .packed_i8 => allocator.free(self.packed_i8),
+            .packed_i16 => allocator.free(self.packed_i16),
+        }
+    }
 };
 
 var gc_host_trace_lock: std.atomic.Mutex = .unlocked;
@@ -345,8 +374,8 @@ fn traceGcReference(
     while (worklist) |object| {
         worklist = object.host_trace_next;
         object.host_trace_next = null;
-        const owner = object.owner;
-        while (!owner.gc_object_lock.tryLock()) std.atomic.spinLoopHint();
+        if (object.storage_kind != .slots) continue;
+        object.lockFields();
         for (object.fields) |slot| switch (slot) {
             .externref, .hostref => |child| mark_value(visitor, child),
             .exnref => |exception| if (exception) |ex|
@@ -369,7 +398,7 @@ fn traceGcReference(
             },
             .numeric, .vector, .funcref, .i31ref, .externalized_i31 => {},
         };
-        owner.gc_object_lock.unlock();
+        object.unlockFields();
     }
 }
 
@@ -661,6 +690,52 @@ fn createGcAggregateOwned(inst: *Instance, type_index: u32, kind: GcAggregateKin
     return object;
 }
 
+fn createGcPackedI8ArrayOwned(inst: *Instance, type_index: u32, owned_bytes: []u8) error{OutOfMemory}!*GcObject {
+    const object = try inst.gpa.create(GcObject);
+    object.* = .{
+        .trace_ref = .{
+            .context = @ptrCast(object),
+            .trace = traceGcReference,
+            .relocate = relocateGcReference,
+        },
+        .owner = inst,
+        .type_index = type_index,
+        .kind = .array,
+        .storage_kind = .packed_i8,
+        .fields = &.{},
+        .packed_i8 = owned_bytes,
+    };
+    while (!inst.gc_object_lock.tryLock()) std.atomic.spinLoopHint();
+    object.next = inst.gc_objects;
+    inst.gc_objects = object;
+    inst.gc_object_count += 1;
+    inst.gc_object_lock.unlock();
+    return object;
+}
+
+fn createGcPackedI16ArrayOwned(inst: *Instance, type_index: u32, owned_words: []u16) error{OutOfMemory}!*GcObject {
+    const object = try inst.gpa.create(GcObject);
+    object.* = .{
+        .trace_ref = .{
+            .context = @ptrCast(object),
+            .trace = traceGcReference,
+            .relocate = relocateGcReference,
+        },
+        .owner = inst,
+        .type_index = type_index,
+        .kind = .array,
+        .storage_kind = .packed_i16,
+        .fields = &.{},
+        .packed_i16 = owned_words,
+    };
+    while (!inst.gc_object_lock.tryLock()) std.atomic.spinLoopHint();
+    object.next = inst.gc_objects;
+    inst.gc_objects = object;
+    inst.gc_object_count += 1;
+    inst.gc_object_lock.unlock();
+    return object;
+}
+
 fn createGcAggregate(inst: *Instance, type_index: u32, kind: GcAggregateKind, fields: []const ValueSlot) error{OutOfMemory}!*GcObject {
     const owned_fields = try inst.gpa.dupe(ValueSlot, fields);
     errdefer inst.gpa.free(owned_fields);
@@ -680,7 +755,7 @@ fn destroyGcAggregates(inst: *Instance) void {
     inst.gc_object_count = 0;
     while (current) |object| {
         const next = object.next;
-        inst.gpa.free(object.fields);
+        object.freePayload(inst.gpa);
         inst.gpa.destroy(object);
         current = next;
     }
@@ -862,7 +937,7 @@ fn collectGcAggregatesQuiescentUsing(
             link = &object.next;
         } else {
             link.* = object.next;
-            inst.gpa.free(object.fields);
+            object.freePayload(inst.gpa);
             inst.gpa.destroy(object);
             inst.gc_object_count -= 1;
             reclaimed += 1;
@@ -1313,7 +1388,7 @@ fn evalExtendedConstExpr(inst: *Instance, instrs: []const types.Instr) error{Out
                     const type_index = instr.imm.gc_type.type_index;
                     const structure = inst.module.types[type_index].subtype.composite.struct_;
                     const fields = try inst.gpa.alloc(ValueSlot, structure.fields.len);
-                    defer inst.gpa.free(fields);
+                    errdefer inst.gpa.free(fields);
                     if (op == .struct_new) {
                         var index = fields.len;
                         while (index > 0) {
@@ -1322,7 +1397,7 @@ fn evalExtendedConstExpr(inst: *Instance, instrs: []const types.Instr) error{Out
                         }
                     } else for (structure.fields, fields) |field, *slot|
                         slot.* = zeroSlotIn(inst.module, field.storage.unpacked());
-                    const object = try createGcAggregate(inst, type_index, .struct_, fields);
+                    const object = try createGcAggregateOwned(inst, type_index, .struct_, fields);
                     try stack.append(inst.gpa, .{ .gcref = gcObjectRef(object) });
                 },
                 .array_new, .array_new_default, .array_new_fixed => {
@@ -1336,22 +1411,56 @@ fn evalExtendedConstExpr(inst: *Instance, instrs: []const types.Instr) error{Out
                         .array_new_fixed => immediate.second,
                         else => unreachable,
                     };
-                    const fields = try inst.gpa.alloc(ValueSlot, count);
-                    defer inst.gpa.free(fields);
-                    if (op == .array_new_fixed) {
-                        var index = fields.len;
-                        while (index > 0) {
-                            index -= 1;
-                            fields[index] = normalizePackedField(array_type.field.storage, stack.pop().?);
-                        }
-                    } else {
-                        const initial = if (op == .array_new)
-                            normalizePackedField(array_type.field.storage, stack.pop().?)
-                        else
-                            zeroSlotIn(inst.module, array_type.field.storage.unpacked());
-                        @memset(fields, initial);
-                    }
-                    const object = try createGcAggregate(inst, immediate.first, .array, fields);
+                    const object = switch (array_type.field.storage) {
+                        .i8 => blk: {
+                            const bytes = try inst.gpa.alloc(u8, count);
+                            errdefer inst.gpa.free(bytes);
+                            if (op == .array_new_fixed) {
+                                var index = bytes.len;
+                                while (index > 0) {
+                                    index -= 1;
+                                    bytes[index] = @truncate(stack.pop().?.numericBits());
+                                }
+                            } else {
+                                const initial: u8 = if (op == .array_new) @truncate(stack.pop().?.numericBits()) else 0;
+                                @memset(bytes, initial);
+                            }
+                            break :blk try createGcPackedI8ArrayOwned(inst, immediate.first, bytes);
+                        },
+                        .i16 => blk: {
+                            const words = try inst.gpa.alloc(u16, count);
+                            errdefer inst.gpa.free(words);
+                            if (op == .array_new_fixed) {
+                                var index = words.len;
+                                while (index > 0) {
+                                    index -= 1;
+                                    words[index] = @truncate(stack.pop().?.numericBits());
+                                }
+                            } else {
+                                const initial: u16 = if (op == .array_new) @truncate(stack.pop().?.numericBits()) else 0;
+                                @memset(words, initial);
+                            }
+                            break :blk try createGcPackedI16ArrayOwned(inst, immediate.first, words);
+                        },
+                        .value => blk: {
+                            const fields = try inst.gpa.alloc(ValueSlot, count);
+                            errdefer inst.gpa.free(fields);
+                            if (op == .array_new_fixed) {
+                                var index = fields.len;
+                                while (index > 0) {
+                                    index -= 1;
+                                    fields[index] = stack.pop().?;
+                                }
+                            } else {
+                                const initial = if (op == .array_new)
+                                    stack.pop().?
+                                else
+                                    zeroSlotIn(inst.module, array_type.field.storage.unpacked());
+                                @memset(fields, initial);
+                            }
+                            break :blk try createGcAggregateOwned(inst, immediate.first, .array, fields);
+                        },
+                    };
                     try stack.append(inst.gpa, .{ .gcref = gcObjectRef(object) });
                 },
                 else => unreachable,
@@ -1879,6 +1988,7 @@ const State = struct {
     gc_registrations: std.ArrayListUnmanaged(RegisteredGcRoot) = .empty,
     roots: js_value.WasmExecutionRoots = .{},
     root_hooks: ?RootHooks = null,
+    checkpoint_budget: u32 = 1,
 
     fn trap(s: *State, comptime msg: []const u8) error{Trap} {
         s.diag.set(types.Diagnostic.no_offset, msg, .{});
@@ -1915,10 +2025,42 @@ fn unregisterGcRoots(s: *State) void {
 }
 
 fn checkpoint(s: *State) void {
+    const hooks = s.root_hooks orelse return;
     s.roots.stack = s.stack.items;
     s.roots.locals = s.locals.items;
     s.roots.exceptions = s.created_exceptions.items;
-    if (s.root_hooks) |hooks| hooks.checkpoint(hooks.ctx, &s.roots);
+    hooks.checkpoint(hooks.ctx, &s.roots);
+}
+
+/// Periodic safepoint/checkpoint used on loop backedges and internal calls.
+/// Amortizes the indirect host callback according to `RootHooks.checkpoint_interval`
+/// (1 for exact test probes, 256 for JS-hosted execution).
+inline fn checkpointPeriodic(s: *State) void {
+    const hooks = s.root_hooks orelse return;
+    if (s.checkpoint_budget > 1) {
+        s.checkpoint_budget -= 1;
+        return;
+    }
+    s.checkpoint_budget = if (hooks.checkpoint_interval == 0) 1 else hooks.checkpoint_interval;
+    s.roots.stack = s.stack.items;
+    s.roots.locals = s.locals.items;
+    s.roots.exceptions = s.created_exceptions.items;
+    hooks.checkpoint(hooks.ctx, &s.roots);
+}
+
+inline fn topNumericPtr(s: *State) *u64 {
+    return &s.stack.items[s.stack.items.len - 1].numeric;
+}
+
+inline fn replaceTopNumeric(s: *State, v: u64) void {
+    s.stack.items[s.stack.items.len - 1] = .{ .numeric = v };
+}
+
+inline fn popNumeric(s: *State) u64 {
+    const idx = s.stack.items.len - 1;
+    const v = s.stack.items[idx].numeric;
+    s.stack.items.len = idx;
+    return v;
 }
 
 fn push(s: *State, v: u64) ExecError!void {
@@ -2001,26 +2143,29 @@ fn gcReferenceMatches(inst: ?*const Instance, slot: WasmSlot, target: types.RefT
     return switch (slot) {
         .funcref => |raw| blk: {
             const function: *const FuncInst = @ptrCast(@alignCast(raw.?));
-            if (target.heap.concreteIndex() != null) {
+            if (target.heap.concreteIndex()) |target_idx| {
                 const target_inst = inst orelse break :blk false;
                 break :blk switch (function.*) {
-                    .defined => |defined| validate.heapTypeMatchesAcross(
-                        defined.inst.module,
-                        types.HeapType.concrete(defined.inst.module.funcTypeIndex(
-                            defined.inst.module.imported_funcs + defined.idx,
-                        )),
-                        target_inst.module,
-                        target.heap,
-                    ),
-                    .imported => |imported| if (imported.nominal_type_owner) |actual_mod|
-                        validate.heapTypeMatchesAcross(
-                            actual_mod,
-                            .concrete(imported.nominal_type_index orelse break :blk false),
+                    .defined => |defined| {
+                        const actual_idx = defined.inst.module.funcs[defined.idx];
+                        if (defined.inst.module == target_inst.module and actual_idx == target_idx) break :blk true;
+                        break :blk validate.heapTypeMatchesAcross(
+                            defined.inst.module,
+                            types.HeapType.concrete(actual_idx),
                             target_inst.module,
                             target.heap,
-                        )
-                    else
-                        false,
+                        );
+                    },
+                    .imported => |imported| if (imported.nominal_type_owner) |actual_mod| {
+                        const actual_idx = imported.nominal_type_index orelse break :blk false;
+                        if (actual_mod == target_inst.module and actual_idx == target_idx) break :blk true;
+                        break :blk validate.heapTypeMatchesAcross(
+                            actual_mod,
+                            .concrete(actual_idx),
+                            target_inst.module,
+                            target.heap,
+                        );
+                    } else false,
                 };
             }
             break :blk target.heap == .func;
@@ -2031,8 +2176,10 @@ fn gcReferenceMatches(inst: ?*const Instance, slot: WasmSlot, target: types.RefT
         .hostref => target.heap == .any,
         .gcref => |raw| blk: {
             const object = gcObjectFromRef(raw.?);
-            if (target.heap.concreteIndex() != null) {
+            if (target.heap.concreteIndex()) |target_idx| {
                 const target_inst = inst orelse break :blk false;
+                if (object.owner.module == target_inst.module and object.type_index == target_idx)
+                    break :blk true;
                 break :blk validate.heapTypeMatchesAcross(
                     object.owner.module,
                     types.HeapType.concrete(object.type_index),
@@ -2130,9 +2277,9 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
             const immediate = instr.imm.gc_type_field;
             const object = try gcObjectFromSlot(s, popSlot(s));
             const field = inst.module.types[immediate.type_index].subtype.composite.struct_.fields[immediate.field_index];
-            while (!object.owner.gc_object_lock.tryLock()) std.atomic.spinLoopHint();
+            object.lockFields();
             const field_value = object.fields[immediate.field_index];
-            object.owner.gc_object_lock.unlock();
+            object.unlockFields();
             if (op == .struct_get) {
                 try pushSlot(s, field_value);
             } else {
@@ -2144,8 +2291,8 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
             const value = popSlot(s);
             const object = try gcObjectFromSlot(s, popSlot(s));
             const field = inst.module.types[immediate.type_index].subtype.composite.struct_.fields[immediate.field_index];
-            while (!object.owner.gc_object_lock.tryLock()) std.atomic.spinLoopHint();
-            defer object.owner.gc_object_lock.unlock();
+            object.lockFields();
+            defer object.unlockFields();
             object.fields[immediate.field_index] = normalizePackedField(field.storage, value);
         },
         .array_new, .array_new_default, .array_new_fixed => {
@@ -2159,22 +2306,56 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
                 .array_new_fixed => immediate.second,
                 else => unreachable,
             };
-            const fields = try inst.gpa.alloc(ValueSlot, count);
-            errdefer inst.gpa.free(fields);
-            if (op == .array_new_fixed) {
-                var index = fields.len;
-                while (index > 0) {
-                    index -= 1;
-                    fields[index] = normalizePackedField(array_type.field.storage, popSlot(s));
-                }
-            } else {
-                const initial = if (op == .array_new)
-                    normalizePackedField(array_type.field.storage, popSlot(s))
-                else
-                    zeroSlotIn(inst.module, array_type.field.storage.unpacked());
-                @memset(fields, initial);
-            }
-            const object = try createGcAggregateOwned(inst, immediate.first, .array, fields);
+            const object = switch (array_type.field.storage) {
+                .i8 => blk: {
+                    const bytes = try inst.gpa.alloc(u8, count);
+                    errdefer inst.gpa.free(bytes);
+                    if (op == .array_new_fixed) {
+                        var index = bytes.len;
+                        while (index > 0) {
+                            index -= 1;
+                            bytes[index] = @truncate(popSlot(s).numericBits());
+                        }
+                    } else {
+                        const initial: u8 = if (op == .array_new) @truncate(popSlot(s).numericBits()) else 0;
+                        @memset(bytes, initial);
+                    }
+                    break :blk try createGcPackedI8ArrayOwned(inst, immediate.first, bytes);
+                },
+                .i16 => blk: {
+                    const words = try inst.gpa.alloc(u16, count);
+                    errdefer inst.gpa.free(words);
+                    if (op == .array_new_fixed) {
+                        var index = words.len;
+                        while (index > 0) {
+                            index -= 1;
+                            words[index] = @truncate(popSlot(s).numericBits());
+                        }
+                    } else {
+                        const initial: u16 = if (op == .array_new) @truncate(popSlot(s).numericBits()) else 0;
+                        @memset(words, initial);
+                    }
+                    break :blk try createGcPackedI16ArrayOwned(inst, immediate.first, words);
+                },
+                .value => blk: {
+                    const fields = try inst.gpa.alloc(ValueSlot, count);
+                    errdefer inst.gpa.free(fields);
+                    if (op == .array_new_fixed) {
+                        var index = fields.len;
+                        while (index > 0) {
+                            index -= 1;
+                            fields[index] = popSlot(s);
+                        }
+                    } else {
+                        const initial = if (op == .array_new)
+                            popSlot(s)
+                        else
+                            zeroSlotIn(inst.module, array_type.field.storage.unpacked());
+                        @memset(fields, initial);
+                    }
+                    break :blk try createGcAggregateOwned(inst, immediate.first, .array, fields);
+                },
+            };
             try pushSlot(s, .{ .gcref = gcObjectRef(object) });
         },
         .array_new_data, .array_new_elem => {
@@ -2188,13 +2369,32 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
                 const width = fieldByteWidth(array_type.field.storage);
                 const byte_count = std.math.mul(u64, count, width) catch return s.trap("out of bounds array initialization");
                 const range = checkedRange(source, byte_count, bytes.len) orelse return s.trap("out of bounds array initialization");
-                const fields = try inst.gpa.alloc(ValueSlot, count);
-                errdefer inst.gpa.free(fields);
-                for (fields, 0..) |*field, index| {
-                    const start = range.start + index * width;
-                    field.* = fieldFromBytes(array_type.field.storage, bytes[start..][0..width]);
-                }
-                const object = try createGcAggregateOwned(inst, immediate.first, .array, fields);
+                const object = switch (array_type.field.storage) {
+                    .i8 => blk: {
+                        const dst = try inst.gpa.alloc(u8, count);
+                        errdefer inst.gpa.free(dst);
+                        @memcpy(dst, bytes[range.start..range.end]);
+                        break :blk try createGcPackedI8ArrayOwned(inst, immediate.first, dst);
+                    },
+                    .i16 => blk: {
+                        const dst = try inst.gpa.alloc(u16, count);
+                        errdefer inst.gpa.free(dst);
+                        for (dst, 0..) |*word, index| {
+                            const start = range.start + index * 2;
+                            word.* = std.mem.readInt(u16, bytes[start..][0..2], .little);
+                        }
+                        break :blk try createGcPackedI16ArrayOwned(inst, immediate.first, dst);
+                    },
+                    .value => blk: {
+                        const fields = try inst.gpa.alloc(ValueSlot, count);
+                        errdefer inst.gpa.free(fields);
+                        for (fields, 0..) |*field, index| {
+                            const start = range.start + index * width;
+                            field.* = fieldFromBytes(array_type.field.storage, bytes[start..][0..width]);
+                        }
+                        break :blk try createGcAggregateOwned(inst, immediate.first, .array, fields);
+                    },
+                };
                 try pushSlot(s, .{ .gcref = gcObjectRef(object) });
             } else {
                 const segment = &inst.elem_segments[immediate.second];
@@ -2210,41 +2410,75 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
         .array_get, .array_get_s, .array_get_u => {
             const index = popI32(s);
             const object = try gcObjectFromSlot(s, popSlot(s));
-            if (index >= object.fields.len) return s.trap("out of bounds array access");
-            const storage = inst.module.types[instr.imm.gc_type.type_index].subtype.composite.array.field.storage;
-            while (!object.owner.gc_object_lock.tryLock()) std.atomic.spinLoopHint();
-            const field_value = object.fields[index];
-            object.owner.gc_object_lock.unlock();
-            if (op == .array_get) {
-                try pushSlot(s, field_value);
-            } else {
-                try pushI32(s, readPackedField(storage, op == .array_get_s, field_value));
+            if (index >= object.arrayLen()) return s.trap("out of bounds array access");
+            object.lockFields();
+            switch (object.storage_kind) {
+                .slots => {
+                    const field_value = object.fields[index];
+                    object.unlockFields();
+                    if (op == .array_get) {
+                        try pushSlot(s, field_value);
+                    } else {
+                        const storage = inst.module.types[instr.imm.gc_type.type_index].subtype.composite.array.field.storage;
+                        try pushI32(s, readPackedField(storage, op == .array_get_s, field_value));
+                    }
+                },
+                .packed_i8 => {
+                    const raw = object.packed_i8[index];
+                    object.unlockFields();
+                    const res: u32 = if (op == .array_get_s)
+                        @bitCast(@as(i32, @as(i8, @bitCast(raw))))
+                    else
+                        raw;
+                    try pushI32(s, res);
+                },
+                .packed_i16 => {
+                    const raw = object.packed_i16[index];
+                    object.unlockFields();
+                    const res: u32 = if (op == .array_get_s)
+                        @bitCast(@as(i32, @as(i16, @bitCast(raw))))
+                    else
+                        raw;
+                    try pushI32(s, res);
+                },
             }
         },
         .array_set => {
             const value = popSlot(s);
             const index = popI32(s);
             const object = try gcObjectFromSlot(s, popSlot(s));
-            if (index >= object.fields.len) return s.trap("out of bounds array access");
-            const storage = inst.module.types[instr.imm.gc_type.type_index].subtype.composite.array.field.storage;
-            while (!object.owner.gc_object_lock.tryLock()) std.atomic.spinLoopHint();
-            defer object.owner.gc_object_lock.unlock();
-            object.fields[index] = normalizePackedField(storage, value);
+            if (index >= object.arrayLen()) return s.trap("out of bounds array access");
+            object.lockFields();
+            defer object.unlockFields();
+            switch (object.storage_kind) {
+                .slots => {
+                    const storage = inst.module.types[instr.imm.gc_type.type_index].subtype.composite.array.field.storage;
+                    object.fields[index] = normalizePackedField(storage, value);
+                },
+                .packed_i8 => object.packed_i8[index] = @truncate(value.numericBits()),
+                .packed_i16 => object.packed_i16[index] = @truncate(value.numericBits()),
+            }
         },
         .array_len => {
             const object = try gcObjectFromSlot(s, popSlot(s));
-            try pushI32(s, @intCast(object.fields.len));
+            try pushI32(s, @intCast(object.arrayLen()));
         },
         .array_fill => {
             const count = popI32(s);
             const value = popSlot(s);
             const start = popI32(s);
             const object = try gcObjectFromSlot(s, popSlot(s));
-            const range = checkedRange(start, count, object.fields.len) orelse return s.trap("out of bounds array access");
-            const storage = inst.module.types[instr.imm.gc_type.type_index].subtype.composite.array.field.storage;
-            while (!object.owner.gc_object_lock.tryLock()) std.atomic.spinLoopHint();
-            defer object.owner.gc_object_lock.unlock();
-            @memset(object.fields[range.start..range.end], normalizePackedField(storage, value));
+            const range = checkedRange(start, count, object.arrayLen()) orelse return s.trap("out of bounds array access");
+            object.lockFields();
+            defer object.unlockFields();
+            switch (object.storage_kind) {
+                .slots => {
+                    const storage = inst.module.types[instr.imm.gc_type.type_index].subtype.composite.array.field.storage;
+                    @memset(object.fields[range.start..range.end], normalizePackedField(storage, value));
+                },
+                .packed_i8 => @memset(object.packed_i8[range.start..range.end], @truncate(value.numericBits())),
+                .packed_i16 => @memset(object.packed_i16[range.start..range.end], @truncate(value.numericBits())),
+            }
         },
         .array_copy => {
             const count = popI32(s);
@@ -2252,23 +2486,34 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
             const source = try gcObjectFromSlot(s, popSlot(s));
             const destination_index = popI32(s);
             const destination = try gcObjectFromSlot(s, popSlot(s));
-            const source_range = checkedRange(source_index, count, source.fields.len) orelse return s.trap("out of bounds array access");
-            const destination_range = checkedRange(destination_index, count, destination.fields.len) orelse return s.trap("out of bounds array access");
-            const first_owner = if (@intFromPtr(destination.owner) <= @intFromPtr(source.owner)) destination.owner else source.owner;
-            const second_owner = if (first_owner == destination.owner) source.owner else destination.owner;
-            while (!first_owner.gc_object_lock.tryLock()) std.atomic.spinLoopHint();
-            if (second_owner != first_owner)
-                while (!second_owner.gc_object_lock.tryLock()) std.atomic.spinLoopHint();
+            const source_range = checkedRange(source_index, count, source.arrayLen()) orelse return s.trap("out of bounds array access");
+            const destination_range = checkedRange(destination_index, count, destination.arrayLen()) orelse return s.trap("out of bounds array access");
+            const first = if (@intFromPtr(destination) <= @intFromPtr(source)) destination else source;
+            const second = if (first == destination) source else destination;
+            first.lockFields();
+            if (second != first) second.lockFields();
             defer {
-                if (second_owner != first_owner) second_owner.gc_object_lock.unlock();
-                first_owner.gc_object_lock.unlock();
+                if (second != first) second.unlockFields();
+                first.unlockFields();
             }
-            const from = source.fields[source_range.start..source_range.end];
-            const to = destination.fields[destination_range.start..destination_range.end];
-            if (source != destination or destination_range.start <= source_range.start)
-                std.mem.copyForwards(ValueSlot, to, from)
-            else
-                std.mem.copyBackwards(ValueSlot, to, from);
+            const forward = source != destination or destination_range.start <= source_range.start;
+            switch (destination.storage_kind) {
+                .slots => {
+                    const from = source.fields[source_range.start..source_range.end];
+                    const to = destination.fields[destination_range.start..destination_range.end];
+                    if (forward) std.mem.copyForwards(ValueSlot, to, from) else std.mem.copyBackwards(ValueSlot, to, from);
+                },
+                .packed_i8 => {
+                    const from = source.packed_i8[source_range.start..source_range.end];
+                    const to = destination.packed_i8[destination_range.start..destination_range.end];
+                    if (forward) std.mem.copyForwards(u8, to, from) else std.mem.copyBackwards(u8, to, from);
+                },
+                .packed_i16 => {
+                    const from = source.packed_i16[source_range.start..source_range.end];
+                    const to = destination.packed_i16[destination_range.start..destination_range.end];
+                    if (forward) std.mem.copyForwards(u16, to, from) else std.mem.copyBackwards(u16, to, from);
+                },
+            }
         },
         .array_init_data, .array_init_elem => {
             const count = popI32(s);
@@ -2276,10 +2521,10 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
             const destination_index = popI32(s);
             const destination = try gcObjectFromSlot(s, popSlot(s));
             const immediate = instr.imm.gc_two_indices;
-            const destination_range = checkedRange(destination_index, count, destination.fields.len) orelse
+            const destination_range = checkedRange(destination_index, count, destination.arrayLen()) orelse
                 return s.trap("out of bounds array access");
-            while (!destination.owner.gc_object_lock.tryLock()) std.atomic.spinLoopHint();
-            defer destination.owner.gc_object_lock.unlock();
+            destination.lockFields();
+            defer destination.unlockFields();
             if (op == .array_init_data) {
                 const segment = &inst.data_segments[immediate.second];
                 const bytes = if (segment.dropped) &.{} else segment.bytes;
@@ -2287,9 +2532,20 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
                 const width = fieldByteWidth(storage);
                 const byte_count = std.math.mul(u64, count, width) catch return s.trap("out of bounds array initialization");
                 const source_range = checkedRange(source, byte_count, bytes.len) orelse return s.trap("out of bounds array initialization");
-                for (destination.fields[destination_range.start..destination_range.end], 0..) |*field, index| {
-                    const start = source_range.start + index * width;
-                    field.* = fieldFromBytes(storage, bytes[start..][0..width]);
+                switch (destination.storage_kind) {
+                    .packed_i8 => @memcpy(destination.packed_i8[destination_range.start..destination_range.end], bytes[source_range.start..source_range.end]),
+                    .packed_i16 => {
+                        for (destination.packed_i16[destination_range.start..destination_range.end], 0..) |*word, index| {
+                            const start = source_range.start + index * 2;
+                            word.* = std.mem.readInt(u16, bytes[start..][0..2], .little);
+                        }
+                    },
+                    .slots => {
+                        for (destination.fields[destination_range.start..destination_range.end], 0..) |*field, index| {
+                            const start = source_range.start + index * width;
+                            field.* = fieldFromBytes(storage, bytes[start..][0..width]);
+                        }
+                    },
                 }
             } else {
                 const segment = &inst.elem_segments[immediate.second];
@@ -2323,7 +2579,7 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
             const matches = gcReferenceMatches(inst, reference, target);
             try pushSlot(s, reference);
             if ((op == .br_on_cast and matches) or (op == .br_on_cast_fail and !matches))
-                branchTo(s, immediate.label_index);
+                _ = branchTo(s, immediate.label_index);
         },
         .any_convert_extern => {
             const reference = popSlot(s);
@@ -2977,30 +3233,25 @@ fn executeSimdConversion(s: *State, op: simd.Op) ExecError!void {
         },
         .f32x4_convert_i32x4_s, .f32x4_convert_i32x4_u => {
             const source = popVector(s);
-            var result: u128 = 0;
-            for (0..4) |lane| {
-                const bits: u32 = @truncate(laneBits(source, @intCast(lane), 32));
-                const converted: f32 = if (op == .f32x4_convert_i32x4_s)
-                    @floatFromInt(@as(i32, @bitCast(bits)))
-                else
-                    @floatFromInt(bits);
-                result = replaceF32Lane(result, @intCast(lane), converted);
-            }
-            try pushVector(s, result);
+            const converted: @Vector(4, f32) = if (op == .f32x4_convert_i32x4_s)
+                @floatFromInt(@as(@Vector(4, i32), @bitCast(source)))
+            else
+                @floatFromInt(@as(@Vector(4, u32), @bitCast(source)));
+            try pushVector(s, @bitCast(converted));
         },
         .f32x4_demote_f64x2_zero => {
             const source = popVector(s);
-            var result: u128 = 0;
-            for (0..2) |lane|
-                result = replaceF32Lane(result, @intCast(lane), @floatCast(f64Lane(source, @intCast(lane))));
-            try pushVector(s, result);
+            const src_f64: @Vector(2, f64) = @bitCast(source);
+            const demoted: @Vector(2, f32) = @floatCast(src_f64);
+            const full = canonFloat(32, @Vector(4, f32){ demoted[0], demoted[1], 0.0, 0.0 });
+            try pushVector(s, fromVec(full));
         },
         .f64x2_promote_low_f32x4 => {
             const source = popVector(s);
-            var result: u128 = 0;
-            for (0..2) |lane|
-                result = replaceF64Lane(result, @intCast(lane), f32Lane(source, @intCast(lane)));
-            try pushVector(s, result);
+            const src_f32: @Vector(4, f32) = @bitCast(source);
+            const low: @Vector(2, f32) = .{ src_f32[0], src_f32[1] };
+            const promoted: @Vector(2, f64) = @floatCast(low);
+            try pushVector(s, fromVec(canonFloat(64, promoted)));
         },
         .i32x4_trunc_sat_f64x2_s_zero,
         .i32x4_trunc_sat_f64x2_u_zero,
@@ -3021,16 +3272,14 @@ fn executeSimdConversion(s: *State, op: simd.Op) ExecError!void {
         },
         .f64x2_convert_low_i32x4_s, .f64x2_convert_low_i32x4_u => {
             const source = popVector(s);
-            var result: u128 = 0;
-            for (0..2) |lane| {
-                const bits: u32 = @truncate(laneBits(source, @intCast(lane), 32));
-                const converted: f64 = if (op == .f64x2_convert_low_i32x4_s)
-                    @floatFromInt(@as(i32, @bitCast(bits)))
-                else
-                    @floatFromInt(bits);
-                result = replaceF64Lane(result, @intCast(lane), converted);
-            }
-            try pushVector(s, result);
+            const converted: @Vector(2, f64) = if (op == .f64x2_convert_low_i32x4_s) blk: {
+                const lanes: @Vector(4, i32) = @bitCast(source);
+                break :blk @floatFromInt(@Vector(2, i32){ lanes[0], lanes[1] });
+            } else blk: {
+                const lanes: @Vector(4, u32) = @bitCast(source);
+                break :blk @floatFromInt(@Vector(2, u32){ lanes[0], lanes[1] });
+            };
+            try pushVector(s, @bitCast(converted));
         },
         else => unreachable,
     }
@@ -3590,26 +3839,32 @@ fn pruneHandlers(s: *State) void {
 
 /// Branch to the label `depth` levels out, carrying its arity of values.
 /// A branch to the function-level label returns from the current frame.
-fn branchTo(s: *State, depth: u32) void {
+/// Returns `true` when the branch popped the current frame.
+fn branchTo(s: *State, depth: u32) bool {
     const fr = &s.frames.items[s.frames.items.len - 1];
     const li = s.labels.items.len - 1 - depth;
     const lab = s.labels.items[li];
     const top = s.stack.items.len;
-    std.mem.copyForwards(WasmSlot, s.stack.items[lab.stack_height..][0..lab.arity], s.stack.items[top - lab.arity ..]);
+    if (lab.arity > 0) {
+        std.mem.copyForwards(WasmSlot, s.stack.items[lab.stack_height..][0..lab.arity], s.stack.items[top - lab.arity ..]);
+    }
     s.stack.items.len = lab.stack_height + lab.arity;
+    var popped_frame = false;
     if (li == fr.label_base) {
         s.labels.items.len = fr.label_base;
         s.locals.items.len = fr.locals_base;
         s.frames.items.len -= 1;
+        popped_frame = true;
     } else if (lab.is_loop) {
         s.labels.items.len = li + 1;
         fr.pc = lab.target_pc;
-        checkpoint(s);
+        checkpointPeriodic(s);
     } else {
         s.labels.items.len = li;
         fr.pc = lab.target_pc;
     }
     pruneHandlers(s);
+    return popped_frame;
 }
 
 fn publishStoredException(exception: *js_value.WasmException) void {
@@ -3755,17 +4010,17 @@ fn handleException(s: *State, active: *ActiveException) ExecError!void {
             switch (catch_clause) {
                 .catch_tag => |tagged| {
                     for (active.payload) |slot| try pushSlot(s, slot);
-                    branchTo(s, tagged.label_index);
+                    _ = branchTo(s, tagged.label_index);
                 },
                 .catch_ref => |tagged| {
                     for (active.payload) |slot| try pushSlot(s, slot);
                     try pushSlot(s, .{ .exnref = try publishExceptionReference(s, active) });
-                    branchTo(s, tagged.label_index);
+                    _ = branchTo(s, tagged.label_index);
                 },
-                .catch_all => |label_index| branchTo(s, label_index),
+                .catch_all => |label_index| _ = branchTo(s, label_index),
                 .catch_all_ref => |label_index| {
                     try pushSlot(s, .{ .exnref = try publishExceptionReference(s, active) });
-                    branchTo(s, label_index);
+                    _ = branchTo(s, label_index);
                 },
             }
             checkpoint(s);
@@ -3849,10 +4104,13 @@ fn handleHostException(s: *State, imp: *const ImportFunc, owner: *Instance) Exec
 }
 
 fn callFunc(s: *State, f: *const FuncInst) ExecError!void {
-    checkpoint(s);
     switch (f.*) {
-        .defined => try pushFrame(s, f),
+        .defined => {
+            checkpointPeriodic(s);
+            try pushFrame(s, f);
+        },
         .imported => |*imp| {
+            checkpoint(s);
             const signature_mod = imp.nominal_type_owner orelse if (imp.owner_instance) |owner| owner.module else null;
             const arg_start = s.stack.items.len - imp.type.params.len;
             const args = s.stack.items[arg_start..];
@@ -3925,7 +4183,7 @@ fn replaceFrame(s: *State, f: *const FuncInst) ExecError!void {
         .arity = fty.results.len,
         .is_loop = false,
     });
-    checkpoint(s);
+    checkpointPeriodic(s);
 }
 
 fn tailCallFunc(s: *State, f: *const FuncInst) ExecError!void {
@@ -4006,23 +4264,26 @@ fn indirectCallable(
         return error.Trap;
     };
     const compatible = switch (callable.*) {
-        .defined => |defined| validate.heapTypeMatchesAcross(
-            defined.inst.module,
-            types.HeapType.concrete(defined.inst.module.funcTypeIndex(
-                defined.inst.module.imported_funcs + defined.idx,
-            )),
-            inst.module,
-            types.HeapType.concrete(immediate.type_index),
-        ),
-        .imported => |imported| if (imported.nominal_type_owner) |actual_mod|
-            validate.heapTypeMatchesAcross(
+        .defined => |defined| blk: {
+            const actual_idx = defined.inst.module.funcs[defined.idx];
+            if (defined.inst.module == inst.module and actual_idx == immediate.type_index) break :blk true;
+            break :blk validate.heapTypeMatchesAcross(
+                defined.inst.module,
+                types.HeapType.concrete(actual_idx),
+                inst.module,
+                types.HeapType.concrete(immediate.type_index),
+            );
+        },
+        .imported => |imported| if (imported.nominal_type_owner) |actual_mod| blk: {
+            const actual_idx = imported.nominal_type_index orelse return s.trap("indirect call type mismatch");
+            if (actual_mod == inst.module and actual_idx == immediate.type_index) break :blk true;
+            break :blk validate.heapTypeMatchesAcross(
                 actual_mod,
-                .concrete(imported.nominal_type_index orelse return s.trap("indirect call type mismatch")),
+                .concrete(actual_idx),
                 inst.module,
                 .concrete(immediate.type_index),
-            )
-        else
-            types.funcTypeEql(expected, imported.type),
+            );
+        } else types.funcTypeEql(expected, imported.type),
     };
     if (!compatible) return s.trap("indirect call type mismatch");
     return callable;
@@ -4031,21 +4292,26 @@ fn indirectCallable(
 fn referenceCallable(s: *State, inst: *const Instance, expected_type_index: u32) ExecError!*const FuncInst {
     const callable = funcFromSlot(popSlot(s)) orelse return s.trap("null function reference");
     const compatible = switch (callable.*) {
-        .defined => |defined| validate.heapTypeMatchesAcross(
-            defined.inst.module,
-            .concrete(defined.inst.module.funcTypeIndex(defined.inst.module.imported_funcs + defined.idx)),
-            inst.module,
-            .concrete(expected_type_index),
-        ),
-        .imported => |imported| if (imported.nominal_type_owner) |actual_mod|
-            validate.heapTypeMatchesAcross(
-                actual_mod,
-                .concrete(imported.nominal_type_index orelse return s.trap("function reference type mismatch")),
+        .defined => |defined| blk: {
+            const actual_idx = defined.inst.module.funcs[defined.idx];
+            if (defined.inst.module == inst.module and actual_idx == expected_type_index) break :blk true;
+            break :blk validate.heapTypeMatchesAcross(
+                defined.inst.module,
+                .concrete(actual_idx),
                 inst.module,
                 .concrete(expected_type_index),
-            )
-        else
-            types.funcTypeEql(inst.module.funcTypeAt(expected_type_index).?, imported.type),
+            );
+        },
+        .imported => |imported| if (imported.nominal_type_owner) |actual_mod| blk: {
+            const actual_idx = imported.nominal_type_index orelse return s.trap("function reference type mismatch");
+            if (actual_mod == inst.module and actual_idx == expected_type_index) break :blk true;
+            break :blk validate.heapTypeMatchesAcross(
+                actual_mod,
+                .concrete(actual_idx),
+                inst.module,
+                .concrete(expected_type_index),
+            );
+        } else types.funcTypeEql(inst.module.funcTypeAt(expected_type_index).?, imported.type),
     };
     if (!compatible) return s.trap("function reference type mismatch");
     return callable;
@@ -4339,6 +4605,51 @@ fn truncSatI64U(x: anytype) u64 {
     return @intFromFloat(x);
 }
 
+const ExecMem0 = struct {
+    ptr: [*]u8 = undefined,
+    len: usize = 0,
+    fast: bool = false,
+
+    inline fn init(inst: *const Instance) ExecMem0 {
+        if (inst.mems.len > 0) {
+            const m0 = inst.mems[0];
+            if (!m0.isShared() and m0.address == .i32) {
+                return .{ .ptr = m0.local_bytes.ptr, .len = m0.local_bytes.len, .fast = true };
+            }
+        }
+        return .{};
+    }
+
+    inline fn loadTop(self: ExecMem0, s: *State, inst: *const Instance, m: types.Instr.MemArg, comptime T: type) ExecError!T {
+        const raw_addr = topNumericPtr(s).*;
+        if (self.fast and m.memory_index == 0) {
+            const addr: u64 = @as(u32, @truncate(raw_addr));
+            const ea = std.math.add(u64, addr, m.offset) catch return s.trap("out of bounds memory access");
+            const end = std.math.add(u64, ea, @sizeOf(T)) catch return s.trap("out of bounds memory access");
+            if (end > self.len) return s.trap("out of bounds memory access");
+            return std.mem.readInt(T, self.ptr[@intCast(ea)..][0..@sizeOf(T)], .little);
+        }
+        const mem = inst.mems[m.memory_index];
+        const addr: u64 = if (mem.address == .i32) @as(u32, @truncate(raw_addr)) else raw_addr;
+        const ea = try effAddr(s, mem, addr, m.offset, @sizeOf(T));
+        return mem.readUnorderedT(T, ea);
+    }
+
+    inline fn storePop(self: ExecMem0, s: *State, inst: *const Instance, m: types.Instr.MemArg, comptime T: type, value: T) ExecError!void {
+        if (self.fast and m.memory_index == 0) {
+            const addr: u64 = popI32(s);
+            const ea = std.math.add(u64, addr, m.offset) catch return s.trap("out of bounds memory access");
+            const end = std.math.add(u64, ea, @sizeOf(T)) catch return s.trap("out of bounds memory access");
+            if (end > self.len) return s.trap("out of bounds memory access");
+            std.mem.writeInt(T, self.ptr[@intCast(ea)..][0..@sizeOf(T)], value, .little);
+            return;
+        }
+        const mem = inst.mems[m.memory_index];
+        const ea = try effAddr(s, mem, popAddress(s, mem.address), m.offset, @sizeOf(T));
+        mem.writeUnorderedT(T, ea, value);
+    }
+};
+
 fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: []ValueSlot) ExecError!void {
     // The entry arguments are the caller's push, not the callee body's, so no
     // published depth covers them and `pushFrame` has not reserved anything
@@ -4347,21 +4658,31 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
     try s.stack.ensureUnusedCapacity(s.alloc, args.len);
     for (args) |slot| try pushSlot(s, slot);
     try pushFrame(s, entry);
-    while (s.frames.items.len > 0) {
-        const fr = &s.frames.items[s.frames.items.len - 1];
-        const inst = fr.func.defined.inst;
-        const mod = inst.module;
-        const instr = mod.code[fr.func.defined.idx].instrs[fr.pc];
-        fr.pc += 1;
+
+    var fr = &s.frames.items[s.frames.items.len - 1];
+    var inst = fr.func.defined.inst;
+    var mod = inst.module;
+    var instrs = mod.code[fr.func.defined.idx].instrs;
+    var pc: u32 = fr.pc;
+    var locals_base: usize = fr.locals_base;
+    var mem0 = ExecMem0.init(inst);
+
+    while (true) {
+        const instr = instrs[pc];
+        pc += 1;
         switch (instr.op) {
             .unreachable_ => return s.trap("unreachable"),
             .nop => {},
-            .block => s.labels.appendAssumeCapacity(.{
-                .target_pc = instr.imm.block.end_pc,
-                .stack_height = s.stack.items.len - instr.imm.block.type.funcType(mod).?.params.len,
-                .arity = instr.imm.block.type.funcType(mod).?.results.len,
-                .is_loop = false,
-            }),
+            .block => {
+                const b = instr.imm.block;
+                const bt = b.type.funcType(mod).?;
+                s.labels.appendAssumeCapacity(.{
+                    .target_pc = b.end_pc,
+                    .stack_height = s.stack.items.len - bt.params.len,
+                    .arity = bt.results.len,
+                    .is_loop = false,
+                });
+            },
             .try_table => {
                 const immediate = instr.imm.try_table;
                 const block_type = immediate.block.type.funcType(mod).?;
@@ -4382,37 +4703,43 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                     .catches = immediate.catches,
                 });
             },
-            .loop => s.labels.appendAssumeCapacity(.{
-                .target_pc = instr.imm.block.else_pc,
-                .stack_height = s.stack.items.len - instr.imm.block.type.funcType(mod).?.params.len,
-                .arity = instr.imm.block.type.funcType(mod).?.params.len,
-                .is_loop = true,
-            }),
+            .loop => {
+                const b = instr.imm.block;
+                const bt = b.type.funcType(mod).?;
+                s.labels.appendAssumeCapacity(.{
+                    .target_pc = b.else_pc,
+                    .stack_height = s.stack.items.len - bt.params.len,
+                    .arity = bt.params.len,
+                    .is_loop = true,
+                });
+            },
             .if_ => {
                 const b = instr.imm.block;
                 if (popI32(s) != 0) {
+                    const bt = b.type.funcType(mod).?;
                     s.labels.appendAssumeCapacity(.{
                         .target_pc = b.end_pc,
-                        .stack_height = s.stack.items.len - b.type.funcType(mod).?.params.len,
-                        .arity = b.type.funcType(mod).?.results.len,
+                        .stack_height = s.stack.items.len - bt.params.len,
+                        .arity = bt.results.len,
                         .is_loop = false,
                     });
                 } else if (b.else_pc == b.end_pc) {
-                    fr.pc = b.end_pc; // no else arm: skip the whole if
+                    pc = b.end_pc; // no else arm: skip the whole if
                 } else {
+                    const bt = b.type.funcType(mod).?;
                     s.labels.appendAssumeCapacity(.{
                         .target_pc = b.end_pc,
-                        .stack_height = s.stack.items.len - b.type.funcType(mod).?.params.len,
-                        .arity = b.type.funcType(mod).?.results.len,
+                        .stack_height = s.stack.items.len - bt.params.len,
+                        .arity = bt.results.len,
                         .is_loop = false,
                     });
-                    fr.pc = b.else_pc;
+                    pc = b.else_pc;
                 }
             },
             .else_ => {
                 // The if-arm completed: discard its label, jump past `end`.
                 s.labels.items.len -= 1;
-                fr.pc = instr.imm.block.end_pc;
+                pc = instr.imm.block.end_pc;
             },
             .end => {
                 if (s.labels.items[s.labels.items.len - 1].is_try) {
@@ -4421,58 +4748,221 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                     s.handlers.items.len -= 1;
                 }
                 s.labels.items.len -= 1;
-                if (s.labels.items.len == fr.label_base) returnFrame(s);
+                if (s.labels.items.len == fr.label_base) {
+                    returnFrame(s);
+                    if (s.frames.items.len == 0) break;
+                    fr = &s.frames.items[s.frames.items.len - 1];
+                    inst = fr.func.defined.inst;
+                    mod = inst.module;
+                    instrs = mod.code[fr.func.defined.idx].instrs;
+                    pc = fr.pc;
+                    locals_base = fr.locals_base;
+                    mem0 = ExecMem0.init(inst);
+                }
             },
-            .br => branchTo(s, instr.imm.idx),
+            .br => {
+                if (branchTo(s, instr.imm.idx)) {
+                    if (s.frames.items.len == 0) break;
+                    fr = &s.frames.items[s.frames.items.len - 1];
+                    inst = fr.func.defined.inst;
+                    mod = inst.module;
+                    instrs = mod.code[fr.func.defined.idx].instrs;
+                    pc = fr.pc;
+                    locals_base = fr.locals_base;
+                    mem0 = ExecMem0.init(inst);
+                } else {
+                    pc = fr.pc;
+                }
+            },
             .br_if => {
-                if (popI32(s) != 0) branchTo(s, instr.imm.idx);
+                if (popI32(s) != 0) {
+                    if (branchTo(s, instr.imm.idx)) {
+                        if (s.frames.items.len == 0) break;
+                        fr = &s.frames.items[s.frames.items.len - 1];
+                        inst = fr.func.defined.inst;
+                        mod = inst.module;
+                        instrs = mod.code[fr.func.defined.idx].instrs;
+                        pc = fr.pc;
+                        locals_base = fr.locals_base;
+                        mem0 = ExecMem0.init(inst);
+                    } else {
+                        pc = fr.pc;
+                    }
+                }
             },
             .br_on_null => {
                 const reference = popSlot(s);
-                if (slotIsNull(reference))
-                    branchTo(s, instr.imm.idx)
-                else
+                if (slotIsNull(reference)) {
+                    if (branchTo(s, instr.imm.idx)) {
+                        if (s.frames.items.len == 0) break;
+                        fr = &s.frames.items[s.frames.items.len - 1];
+                        inst = fr.func.defined.inst;
+                        mod = inst.module;
+                        instrs = mod.code[fr.func.defined.idx].instrs;
+                        pc = fr.pc;
+                        locals_base = fr.locals_base;
+                        mem0 = ExecMem0.init(inst);
+                    } else {
+                        pc = fr.pc;
+                    }
+                } else {
                     try pushSlot(s, reference);
+                }
             },
             .br_on_non_null => {
                 const reference = popSlot(s);
                 if (!slotIsNull(reference)) {
                     try pushSlot(s, reference);
-                    branchTo(s, instr.imm.idx);
+                    if (branchTo(s, instr.imm.idx)) {
+                        if (s.frames.items.len == 0) break;
+                        fr = &s.frames.items[s.frames.items.len - 1];
+                        inst = fr.func.defined.inst;
+                        mod = inst.module;
+                        instrs = mod.code[fr.func.defined.idx].instrs;
+                        pc = fr.pc;
+                        locals_base = fr.locals_base;
+                        mem0 = ExecMem0.init(inst);
+                    } else {
+                        pc = fr.pc;
+                    }
                 }
             },
             .br_table => {
                 const i = popI32(s);
                 const bt = instr.imm.br_table;
-                branchTo(s, if (i < bt.targets.len) bt.targets[i] else bt.default);
+                if (branchTo(s, if (i < bt.targets.len) bt.targets[i] else bt.default)) {
+                    if (s.frames.items.len == 0) break;
+                    fr = &s.frames.items[s.frames.items.len - 1];
+                    inst = fr.func.defined.inst;
+                    mod = inst.module;
+                    instrs = mod.code[fr.func.defined.idx].instrs;
+                    pc = fr.pc;
+                    locals_base = fr.locals_base;
+                    mem0 = ExecMem0.init(inst);
+                } else {
+                    pc = fr.pc;
+                }
             },
-            .return_ => branchTo(s, @intCast(s.labels.items.len - 1 - fr.label_base)),
-            .throw => try throwTag(s, inst, instr.imm.idx),
-            .throw_ref => try throwReference(s, inst),
-            .call => try callFunc(s, inst.funcs[instr.imm.idx]),
-            .return_call => try tailCallFunc(s, inst.funcs[instr.imm.idx]),
-            .call_ref => try callFunc(s, try referenceCallable(s, inst, instr.imm.idx)),
-            .return_call_ref => try tailCallFunc(s, try referenceCallable(s, inst, instr.imm.idx)),
+            .return_ => {
+                _ = branchTo(s, @intCast(s.labels.items.len - 1 - fr.label_base));
+                if (s.frames.items.len == 0) break;
+                fr = &s.frames.items[s.frames.items.len - 1];
+                inst = fr.func.defined.inst;
+                mod = inst.module;
+                instrs = mod.code[fr.func.defined.idx].instrs;
+                pc = fr.pc;
+                locals_base = fr.locals_base;
+                mem0 = ExecMem0.init(inst);
+            },
+            .throw => {
+                fr.pc = pc;
+                try throwTag(s, inst, instr.imm.idx);
+                if (s.frames.items.len == 0) break;
+                fr = &s.frames.items[s.frames.items.len - 1];
+                inst = fr.func.defined.inst;
+                mod = inst.module;
+                instrs = mod.code[fr.func.defined.idx].instrs;
+                pc = fr.pc;
+                locals_base = fr.locals_base;
+                mem0 = ExecMem0.init(inst);
+            },
+            .throw_ref => {
+                fr.pc = pc;
+                try throwReference(s, inst);
+                if (s.frames.items.len == 0) break;
+                fr = &s.frames.items[s.frames.items.len - 1];
+                inst = fr.func.defined.inst;
+                mod = inst.module;
+                instrs = mod.code[fr.func.defined.idx].instrs;
+                pc = fr.pc;
+                locals_base = fr.locals_base;
+                mem0 = ExecMem0.init(inst);
+            },
+            .call => {
+                fr.pc = pc;
+                try callFunc(s, inst.funcs[instr.imm.idx]);
+                if (s.frames.items.len == 0) break;
+                fr = &s.frames.items[s.frames.items.len - 1];
+                inst = fr.func.defined.inst;
+                mod = inst.module;
+                instrs = mod.code[fr.func.defined.idx].instrs;
+                pc = fr.pc;
+                locals_base = fr.locals_base;
+                mem0 = ExecMem0.init(inst);
+            },
+            .return_call => {
+                fr.pc = pc;
+                try tailCallFunc(s, inst.funcs[instr.imm.idx]);
+                if (s.frames.items.len == 0) break;
+                fr = &s.frames.items[s.frames.items.len - 1];
+                inst = fr.func.defined.inst;
+                mod = inst.module;
+                instrs = mod.code[fr.func.defined.idx].instrs;
+                pc = fr.pc;
+                locals_base = fr.locals_base;
+                mem0 = ExecMem0.init(inst);
+            },
+            .call_ref => {
+                fr.pc = pc;
+                try callFunc(s, try referenceCallable(s, inst, instr.imm.idx));
+                if (s.frames.items.len == 0) break;
+                fr = &s.frames.items[s.frames.items.len - 1];
+                inst = fr.func.defined.inst;
+                mod = inst.module;
+                instrs = mod.code[fr.func.defined.idx].instrs;
+                pc = fr.pc;
+                locals_base = fr.locals_base;
+                mem0 = ExecMem0.init(inst);
+            },
+            .return_call_ref => {
+                fr.pc = pc;
+                try tailCallFunc(s, try referenceCallable(s, inst, instr.imm.idx));
+                if (s.frames.items.len == 0) break;
+                fr = &s.frames.items[s.frames.items.len - 1];
+                inst = fr.func.defined.inst;
+                mod = inst.module;
+                instrs = mod.code[fr.func.defined.idx].instrs;
+                pc = fr.pc;
+                locals_base = fr.locals_base;
+                mem0 = ExecMem0.init(inst);
+            },
             .call_indirect => {
+                fr.pc = pc;
                 const immediate = instr.imm.call_indirect;
                 const callable = try indirectCallable(s, inst, mod.funcTypeAt(immediate.type_index).?, immediate);
                 try callFunc(s, callable);
+                if (s.frames.items.len == 0) break;
+                fr = &s.frames.items[s.frames.items.len - 1];
+                inst = fr.func.defined.inst;
+                mod = inst.module;
+                instrs = mod.code[fr.func.defined.idx].instrs;
+                pc = fr.pc;
+                locals_base = fr.locals_base;
+                mem0 = ExecMem0.init(inst);
             },
             .return_call_indirect => {
+                fr.pc = pc;
                 const immediate = instr.imm.call_indirect;
                 const callable = try indirectCallable(s, inst, mod.funcTypeAt(immediate.type_index).?, immediate);
                 try tailCallFunc(s, callable);
+                if (s.frames.items.len == 0) break;
+                fr = &s.frames.items[s.frames.items.len - 1];
+                inst = fr.func.defined.inst;
+                mod = inst.module;
+                instrs = mod.code[fr.func.defined.idx].instrs;
+                pc = fr.pc;
+                locals_base = fr.locals_base;
+                mem0 = ExecMem0.init(inst);
             },
-            .drop => _ = popSlot(s),
+            .drop => s.stack.items.len -= 1,
             .select, .typed_select => {
                 const c = popI32(s);
                 const v2 = popSlot(s);
-                const v1 = popSlot(s);
-                try pushSlot(s, if (c != 0) v1 else v2);
+                if (c == 0) s.stack.items[s.stack.items.len - 1] = v2;
             },
-            .local_get => try pushSlot(s, s.locals.items[fr.locals_base + instr.imm.idx]),
-            .local_set => s.locals.items[fr.locals_base + instr.imm.idx] = popSlot(s),
-            .local_tee => s.locals.items[fr.locals_base + instr.imm.idx] = s.stack.items[s.stack.items.len - 1],
+            .local_get => try pushSlot(s, s.locals.items[locals_base + instr.imm.idx]),
+            .local_set => s.locals.items[locals_base + instr.imm.idx] = popSlot(s),
+            .local_tee => s.locals.items[locals_base + instr.imm.idx] = s.stack.items[s.stack.items.len - 1],
             .global_get => try pushSlot(s, inst.globals[instr.imm.idx].value),
             .global_set => setGlobalValue(inst.globals[instr.imm.idx], popSlot(s)),
             .table_get => {
@@ -4630,153 +5120,44 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                     std.mem.copyBackwards(ValueSlot, dest_slice, source_slice);
                 if (dest_table.host) |host| host.sync(host.ctx, dest_table, dest_range.start, dest_range.end - dest_range.start);
             },
-            .i32_load => {
-                const m = instr.imm.memarg;
-                const mem = inst.mems[m.memory_index];
-                const ea = try effAddr(s, mem, popAddress(s, mem.address), m.offset, 4);
-                try pushI32(s, @truncate(mem.readUnordered(ea, 4)));
-            },
-            .i64_load => {
-                const m = instr.imm.memarg;
-                const mem = inst.mems[m.memory_index];
-                const ea = try effAddr(s, mem, popAddress(s, mem.address), m.offset, 8);
-                try pushI64(s, mem.readUnordered(ea, 8));
-            },
-            .f32_load => {
-                const m = instr.imm.memarg;
-                const mem = inst.mems[m.memory_index];
-                const ea = try effAddr(s, mem, popAddress(s, mem.address), m.offset, 4);
-                try push(s, @truncate(mem.readUnordered(ea, 4)));
-            },
-            .f64_load => {
-                const m = instr.imm.memarg;
-                const mem = inst.mems[m.memory_index];
-                const ea = try effAddr(s, mem, popAddress(s, mem.address), m.offset, 8);
-                try push(s, mem.readUnordered(ea, 8));
-            },
+            .i32_load => topNumericPtr(s).* = try mem0.loadTop(s, inst, instr.imm.memarg, u32),
+            .i64_load => topNumericPtr(s).* = try mem0.loadTop(s, inst, instr.imm.memarg, u64),
+            .f32_load => topNumericPtr(s).* = try mem0.loadTop(s, inst, instr.imm.memarg, u32),
+            .f64_load => topNumericPtr(s).* = try mem0.loadTop(s, inst, instr.imm.memarg, u64),
             .i32_load8_s => {
-                const m = instr.imm.memarg;
-                const mem = inst.mems[m.memory_index];
-                const ea = try effAddr(s, mem, popAddress(s, mem.address), m.offset, 1);
-                try pushI32(s, @bitCast(@as(i32, @as(i8, @bitCast(@as(u8, @truncate(mem.readUnordered(ea, 1))))))));
+                const v = try mem0.loadTop(s, inst, instr.imm.memarg, u8);
+                topNumericPtr(s).* = @as(u32, @bitCast(@as(i32, @as(i8, @bitCast(v)))));
             },
-            .i32_load8_u => {
-                const m = instr.imm.memarg;
-                const mem = inst.mems[m.memory_index];
-                const ea = try effAddr(s, mem, popAddress(s, mem.address), m.offset, 1);
-                try pushI32(s, @truncate(mem.readUnordered(ea, 1)));
-            },
+            .i32_load8_u => topNumericPtr(s).* = try mem0.loadTop(s, inst, instr.imm.memarg, u8),
             .i32_load16_s => {
-                const m = instr.imm.memarg;
-                const mem = inst.mems[m.memory_index];
-                const ea = try effAddr(s, mem, popAddress(s, mem.address), m.offset, 2);
-                try pushI32(s, @bitCast(@as(i32, @as(i16, @bitCast(@as(u16, @truncate(mem.readUnordered(ea, 2))))))));
+                const v = try mem0.loadTop(s, inst, instr.imm.memarg, u16);
+                topNumericPtr(s).* = @as(u32, @bitCast(@as(i32, @as(i16, @bitCast(v)))));
             },
-            .i32_load16_u => {
-                const m = instr.imm.memarg;
-                const mem = inst.mems[m.memory_index];
-                const ea = try effAddr(s, mem, popAddress(s, mem.address), m.offset, 2);
-                try pushI32(s, @truncate(mem.readUnordered(ea, 2)));
-            },
+            .i32_load16_u => topNumericPtr(s).* = try mem0.loadTop(s, inst, instr.imm.memarg, u16),
             .i64_load8_s => {
-                const m = instr.imm.memarg;
-                const mem = inst.mems[m.memory_index];
-                const ea = try effAddr(s, mem, popAddress(s, mem.address), m.offset, 1);
-                try pushI64(s, @bitCast(@as(i64, @as(i8, @bitCast(@as(u8, @truncate(mem.readUnordered(ea, 1))))))));
+                const v = try mem0.loadTop(s, inst, instr.imm.memarg, u8);
+                topNumericPtr(s).* = @bitCast(@as(i64, @as(i8, @bitCast(v))));
             },
-            .i64_load8_u => {
-                const m = instr.imm.memarg;
-                const mem = inst.mems[m.memory_index];
-                const ea = try effAddr(s, mem, popAddress(s, mem.address), m.offset, 1);
-                try pushI64(s, mem.readUnordered(ea, 1));
-            },
+            .i64_load8_u => topNumericPtr(s).* = try mem0.loadTop(s, inst, instr.imm.memarg, u8),
             .i64_load16_s => {
-                const m = instr.imm.memarg;
-                const mem = inst.mems[m.memory_index];
-                const ea = try effAddr(s, mem, popAddress(s, mem.address), m.offset, 2);
-                try pushI64(s, @bitCast(@as(i64, @as(i16, @bitCast(@as(u16, @truncate(mem.readUnordered(ea, 2))))))));
+                const v = try mem0.loadTop(s, inst, instr.imm.memarg, u16);
+                topNumericPtr(s).* = @bitCast(@as(i64, @as(i16, @bitCast(v))));
             },
-            .i64_load16_u => {
-                const m = instr.imm.memarg;
-                const mem = inst.mems[m.memory_index];
-                const ea = try effAddr(s, mem, popAddress(s, mem.address), m.offset, 2);
-                try pushI64(s, mem.readUnordered(ea, 2));
-            },
+            .i64_load16_u => topNumericPtr(s).* = try mem0.loadTop(s, inst, instr.imm.memarg, u16),
             .i64_load32_s => {
-                const m = instr.imm.memarg;
-                const mem = inst.mems[m.memory_index];
-                const ea = try effAddr(s, mem, popAddress(s, mem.address), m.offset, 4);
-                try pushI64(s, @bitCast(@as(i64, @as(i32, @bitCast(@as(u32, @truncate(mem.readUnordered(ea, 4))))))));
+                const v = try mem0.loadTop(s, inst, instr.imm.memarg, u32);
+                topNumericPtr(s).* = @bitCast(@as(i64, @as(i32, @bitCast(v))));
             },
-            .i64_load32_u => {
-                const m = instr.imm.memarg;
-                const mem = inst.mems[m.memory_index];
-                const ea = try effAddr(s, mem, popAddress(s, mem.address), m.offset, 4);
-                try pushI64(s, mem.readUnordered(ea, 4));
-            },
-            .i32_store => {
-                const v = popI32(s);
-                const m = instr.imm.memarg;
-                const mem = inst.mems[m.memory_index];
-                const ea = try effAddr(s, mem, popAddress(s, mem.address), m.offset, 4);
-                mem.writeUnordered(ea, 4, v);
-            },
-            .i64_store => {
-                const v = pop(s);
-                const m = instr.imm.memarg;
-                const mem = inst.mems[m.memory_index];
-                const ea = try effAddr(s, mem, popAddress(s, mem.address), m.offset, 8);
-                mem.writeUnordered(ea, 8, v);
-            },
-            .f32_store => {
-                const v = @as(u32, @truncate(pop(s)));
-                const m = instr.imm.memarg;
-                const mem = inst.mems[m.memory_index];
-                const ea = try effAddr(s, mem, popAddress(s, mem.address), m.offset, 4);
-                mem.writeUnordered(ea, 4, v);
-            },
-            .f64_store => {
-                const v = pop(s);
-                const m = instr.imm.memarg;
-                const mem = inst.mems[m.memory_index];
-                const ea = try effAddr(s, mem, popAddress(s, mem.address), m.offset, 8);
-                mem.writeUnordered(ea, 8, v);
-            },
-            .i32_store8 => {
-                const v = @as(u8, @truncate(pop(s)));
-                const m = instr.imm.memarg;
-                const mem = inst.mems[m.memory_index];
-                const ea = try effAddr(s, mem, popAddress(s, mem.address), m.offset, 1);
-                mem.writeUnordered(ea, 1, v);
-            },
-            .i32_store16 => {
-                const v = @as(u16, @truncate(pop(s)));
-                const m = instr.imm.memarg;
-                const mem = inst.mems[m.memory_index];
-                const ea = try effAddr(s, mem, popAddress(s, mem.address), m.offset, 2);
-                mem.writeUnordered(ea, 2, v);
-            },
-            .i64_store8 => {
-                const v = @as(u8, @truncate(pop(s)));
-                const m = instr.imm.memarg;
-                const mem = inst.mems[m.memory_index];
-                const ea = try effAddr(s, mem, popAddress(s, mem.address), m.offset, 1);
-                mem.writeUnordered(ea, 1, v);
-            },
-            .i64_store16 => {
-                const v = @as(u16, @truncate(pop(s)));
-                const m = instr.imm.memarg;
-                const mem = inst.mems[m.memory_index];
-                const ea = try effAddr(s, mem, popAddress(s, mem.address), m.offset, 2);
-                mem.writeUnordered(ea, 2, v);
-            },
-            .i64_store32 => {
-                const v = @as(u32, @truncate(pop(s)));
-                const m = instr.imm.memarg;
-                const mem = inst.mems[m.memory_index];
-                const ea = try effAddr(s, mem, popAddress(s, mem.address), m.offset, 4);
-                mem.writeUnordered(ea, 4, v);
-            },
+            .i64_load32_u => topNumericPtr(s).* = try mem0.loadTop(s, inst, instr.imm.memarg, u32),
+            .i32_store => try mem0.storePop(s, inst, instr.imm.memarg, u32, @truncate(popNumeric(s))),
+            .i64_store => try mem0.storePop(s, inst, instr.imm.memarg, u64, popNumeric(s)),
+            .f32_store => try mem0.storePop(s, inst, instr.imm.memarg, u32, @truncate(popNumeric(s))),
+            .f64_store => try mem0.storePop(s, inst, instr.imm.memarg, u64, popNumeric(s)),
+            .i32_store8 => try mem0.storePop(s, inst, instr.imm.memarg, u8, @truncate(popNumeric(s))),
+            .i32_store16 => try mem0.storePop(s, inst, instr.imm.memarg, u16, @truncate(popNumeric(s))),
+            .i64_store8 => try mem0.storePop(s, inst, instr.imm.memarg, u8, @truncate(popNumeric(s))),
+            .i64_store16 => try mem0.storePop(s, inst, instr.imm.memarg, u16, @truncate(popNumeric(s))),
+            .i64_store32 => try mem0.storePop(s, inst, instr.imm.memarg, u32, @truncate(popNumeric(s))),
             .memory_size => {
                 const memory = inst.mems[if (inst.module.features.multi_memory) instr.imm.idx else 0];
                 try pushAddress(s, memory.address, memory.pages());
@@ -4786,12 +5167,29 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                 const delta = popAddress(s, memory.address);
                 checkpoint(s);
                 try pushAddressGrowResult(s, memory.address, memoryGrowAddressed(memory, delta));
+                mem0 = ExecMem0.init(inst);
             },
             .i32_const => try pushI32(s, @bitCast(instr.imm.i32)),
             .i64_const => try pushI64(s, @bitCast(instr.imm.i64)),
             .f32_const => try push(s, instr.imm.f32),
             .f64_const => try push(s, instr.imm.f64),
-            .gc => try executeGc(s, inst, instr),
+            .gc => {
+                fr.pc = pc;
+                const prev_frames = s.frames.items.len;
+                try executeGc(s, inst, instr);
+                if (s.frames.items.len == 0) break;
+                if (s.frames.items.len != prev_frames) {
+                    fr = &s.frames.items[s.frames.items.len - 1];
+                    inst = fr.func.defined.inst;
+                    mod = inst.module;
+                    instrs = mod.code[fr.func.defined.idx].instrs;
+                    pc = fr.pc;
+                    locals_base = fr.locals_base;
+                    mem0 = ExecMem0.init(inst);
+                } else {
+                    pc = fr.pc;
+                }
+            },
             .ref_eq => {
                 const b = popSlot(s);
                 const a = popSlot(s);
@@ -4809,13 +5207,17 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
             },
             .simd => try executeSimd(s, inst, instr),
             .atomic => try executeAtomic(s, inst, instr),
-            .i32_eqz => try pushBool(s, popI32(s) == 0),
+            .i32_eqz => {
+                const top = topNumericPtr(s);
+                top.* = @intFromBool(@as(u32, @truncate(top.*)) == 0);
+            },
             .i32_eq, .i32_ne, .i32_lt_s, .i32_lt_u, .i32_gt_s, .i32_gt_u, .i32_le_s, .i32_le_u, .i32_ge_s, .i32_ge_u => {
-                const bu = popI32(s);
-                const au = popI32(s);
+                const bu: u32 = @truncate(popNumeric(s));
+                const top = topNumericPtr(s);
+                const au: u32 = @truncate(top.*);
                 const a: i32 = @bitCast(au);
                 const b: i32 = @bitCast(bu);
-                try pushBool(s, switch (instr.op) {
+                top.* = @intFromBool(switch (instr.op) {
                     .i32_eq => au == bu,
                     .i32_ne => au != bu,
                     .i32_lt_s => a < b,
@@ -4829,13 +5231,17 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                     else => unreachable,
                 });
             },
-            .i64_eqz => try pushBool(s, pop(s) == 0),
+            .i64_eqz => {
+                const top = topNumericPtr(s);
+                top.* = @intFromBool(top.* == 0);
+            },
             .i64_eq, .i64_ne, .i64_lt_s, .i64_lt_u, .i64_gt_s, .i64_gt_u, .i64_le_s, .i64_le_u, .i64_ge_s, .i64_ge_u => {
-                const bu = pop(s);
-                const au = pop(s);
+                const bu = popNumeric(s);
+                const top = topNumericPtr(s);
+                const au = top.*;
                 const a: i64 = @bitCast(au);
                 const b: i64 = @bitCast(bu);
-                try pushBool(s, switch (instr.op) {
+                top.* = @intFromBool(switch (instr.op) {
                     .i64_eq => au == bu,
                     .i64_ne => au != bu,
                     .i64_lt_s => a < b,
@@ -4850,9 +5256,10 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                 });
             },
             .f32_eq, .f32_ne, .f32_lt, .f32_gt, .f32_le, .f32_ge => {
-                const b = popF32(s);
-                const a = popF32(s);
-                try pushBool(s, switch (instr.op) {
+                const b: f32 = @bitCast(@as(u32, @truncate(popNumeric(s))));
+                const top = topNumericPtr(s);
+                const a: f32 = @bitCast(@as(u32, @truncate(top.*)));
+                top.* = @intFromBool(switch (instr.op) {
                     .f32_eq => a == b,
                     .f32_ne => a != b,
                     .f32_lt => a < b,
@@ -4863,9 +5270,10 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                 });
             },
             .f64_eq, .f64_ne, .f64_lt, .f64_gt, .f64_le, .f64_ge => {
-                const b = popF64(s);
-                const a = popF64(s);
-                try pushBool(s, switch (instr.op) {
+                const b: f64 = @bitCast(popNumeric(s));
+                const top = topNumericPtr(s);
+                const a: f64 = @bitCast(top.*);
+                top.* = @intFromBool(switch (instr.op) {
                     .f64_eq => a == b,
                     .f64_ne => a != b,
                     .f64_lt => a < b,
@@ -4875,12 +5283,22 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                     else => unreachable,
                 });
             },
-            .i32_clz => try pushI32(s, @clz(popI32(s))),
-            .i32_ctz => try pushI32(s, @ctz(popI32(s))),
-            .i32_popcnt => try pushI32(s, @popCount(popI32(s))),
+            .i32_clz => {
+                const top = topNumericPtr(s);
+                top.* = @clz(@as(u32, @truncate(top.*)));
+            },
+            .i32_ctz => {
+                const top = topNumericPtr(s);
+                top.* = @ctz(@as(u32, @truncate(top.*)));
+            },
+            .i32_popcnt => {
+                const top = topNumericPtr(s);
+                top.* = @popCount(@as(u32, @truncate(top.*)));
+            },
             .i32_add, .i32_sub, .i32_mul, .i32_div_s, .i32_div_u, .i32_rem_s, .i32_rem_u, .i32_and, .i32_or, .i32_xor, .i32_shl, .i32_shr_s, .i32_shr_u, .i32_rotl, .i32_rotr => {
-                const bu = popI32(s);
-                const au = popI32(s);
+                const bu: u32 = @truncate(popNumeric(s));
+                const top = topNumericPtr(s);
+                const au: u32 = @truncate(top.*);
                 const a: i32 = @bitCast(au);
                 const b: i32 = @bitCast(bu);
                 const r: u32 = switch (instr.op) {
@@ -4915,17 +5333,27 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                     .i32_rotr => std.math.rotr(u32, au, bu),
                     else => unreachable,
                 };
-                try pushI32(s, r);
+                top.* = r;
             },
-            .i64_clz => try pushI64(s, @clz(pop(s))),
-            .i64_ctz => try pushI64(s, @ctz(pop(s))),
-            .i64_popcnt => try pushI64(s, @popCount(pop(s))),
+            .i64_clz => {
+                const top = topNumericPtr(s);
+                top.* = @clz(top.*);
+            },
+            .i64_ctz => {
+                const top = topNumericPtr(s);
+                top.* = @ctz(top.*);
+            },
+            .i64_popcnt => {
+                const top = topNumericPtr(s);
+                top.* = @popCount(top.*);
+            },
             .i64_add, .i64_sub, .i64_mul, .i64_div_s, .i64_div_u, .i64_rem_s, .i64_rem_u, .i64_and, .i64_or, .i64_xor, .i64_shl, .i64_shr_s, .i64_shr_u, .i64_rotl, .i64_rotr => {
-                const bu = pop(s);
-                const au = pop(s);
+                const bu = popNumeric(s);
+                const top = topNumericPtr(s);
+                const au = top.*;
                 const a: i64 = @bitCast(au);
                 const b: i64 = @bitCast(bu);
-                const r: u64 = switch (instr.op) {
+                top.* = switch (instr.op) {
                     .i64_add => au +% bu,
                     .i64_sub => au -% bu,
                     .i64_mul => au *% bu,
@@ -4957,19 +5385,39 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                     .i64_rotr => std.math.rotr(u64, au, bu),
                     else => unreachable,
                 };
-                try pushI64(s, r);
             },
-            .f32_abs => try push(s, pop(s) & 0x7FFF_FFFF),
-            .f32_neg => try push(s, pop(s) ^ 0x8000_0000),
-            .f32_ceil => try pushF32(s, @ceil(popF32(s))),
-            .f32_floor => try pushF32(s, @floor(popF32(s))),
-            .f32_trunc => try pushF32(s, @trunc(popF32(s))),
-            .f32_nearest => try pushF32(s, nearestF32(popF32(s))),
-            .f32_sqrt => try pushF32(s, @sqrt(popF32(s))),
+            .f32_abs => topNumericPtr(s).* &= 0x7FFF_FFFF,
+            .f32_neg => topNumericPtr(s).* ^= 0x8000_0000,
+            .f32_ceil => {
+                const top = topNumericPtr(s);
+                const v: f32 = @ceil(@as(f32, @bitCast(@as(u32, @truncate(top.*)))));
+                top.* = if (std.math.isNan(v)) 0x7FC0_0000 else @as(u32, @bitCast(v));
+            },
+            .f32_floor => {
+                const top = topNumericPtr(s);
+                const v: f32 = @floor(@as(f32, @bitCast(@as(u32, @truncate(top.*)))));
+                top.* = if (std.math.isNan(v)) 0x7FC0_0000 else @as(u32, @bitCast(v));
+            },
+            .f32_trunc => {
+                const top = topNumericPtr(s);
+                const v: f32 = @trunc(@as(f32, @bitCast(@as(u32, @truncate(top.*)))));
+                top.* = if (std.math.isNan(v)) 0x7FC0_0000 else @as(u32, @bitCast(v));
+            },
+            .f32_nearest => {
+                const top = topNumericPtr(s);
+                const v: f32 = nearestF32(@bitCast(@as(u32, @truncate(top.*))));
+                top.* = if (std.math.isNan(v)) 0x7FC0_0000 else @as(u32, @bitCast(v));
+            },
+            .f32_sqrt => {
+                const top = topNumericPtr(s);
+                const v: f32 = @sqrt(@as(f32, @bitCast(@as(u32, @truncate(top.*)))));
+                top.* = if (std.math.isNan(v)) 0x7FC0_0000 else @as(u32, @bitCast(v));
+            },
             .f32_add, .f32_sub, .f32_mul, .f32_div, .f32_min, .f32_max => {
-                const b = popF32(s);
-                const a = popF32(s);
-                try pushF32(s, switch (instr.op) {
+                const b: f32 = @bitCast(@as(u32, @truncate(popNumeric(s))));
+                const top = topNumericPtr(s);
+                const a: f32 = @bitCast(@as(u32, @truncate(top.*)));
+                const v: f32 = switch (instr.op) {
                     .f32_add => a + b,
                     .f32_sub => a - b,
                     .f32_mul => a * b,
@@ -4977,24 +5425,46 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                     .f32_min => fminF32(a, b),
                     .f32_max => fmaxF32(a, b),
                     else => unreachable,
-                });
+                };
+                top.* = if (std.math.isNan(v)) 0x7FC0_0000 else @as(u32, @bitCast(v));
             },
             .f32_copysign => {
-                const b = pop(s);
-                const a = pop(s);
-                try push(s, (a & 0x7FFF_FFFF) | (b & 0x8000_0000));
+                const b = popNumeric(s);
+                const top = topNumericPtr(s);
+                top.* = (top.* & 0x7FFF_FFFF) | (b & 0x8000_0000);
             },
-            .f64_abs => try push(s, pop(s) & 0x7FFF_FFFF_FFFF_FFFF),
-            .f64_neg => try push(s, pop(s) ^ 0x8000_0000_0000_0000),
-            .f64_ceil => try pushF64(s, @ceil(popF64(s))),
-            .f64_floor => try pushF64(s, @floor(popF64(s))),
-            .f64_trunc => try pushF64(s, @trunc(popF64(s))),
-            .f64_nearest => try pushF64(s, nearestF64(popF64(s))),
-            .f64_sqrt => try pushF64(s, @sqrt(popF64(s))),
+            .f64_abs => topNumericPtr(s).* &= 0x7FFF_FFFF_FFFF_FFFF,
+            .f64_neg => topNumericPtr(s).* ^= 0x8000_0000_0000_0000,
+            .f64_ceil => {
+                const top = topNumericPtr(s);
+                const v: f64 = @ceil(@as(f64, @bitCast(top.*)));
+                top.* = if (std.math.isNan(v)) 0x7FF8_0000_0000_0000 else @bitCast(v);
+            },
+            .f64_floor => {
+                const top = topNumericPtr(s);
+                const v: f64 = @floor(@as(f64, @bitCast(top.*)));
+                top.* = if (std.math.isNan(v)) 0x7FF8_0000_0000_0000 else @bitCast(v);
+            },
+            .f64_trunc => {
+                const top = topNumericPtr(s);
+                const v: f64 = @trunc(@as(f64, @bitCast(top.*)));
+                top.* = if (std.math.isNan(v)) 0x7FF8_0000_0000_0000 else @bitCast(v);
+            },
+            .f64_nearest => {
+                const top = topNumericPtr(s);
+                const v: f64 = nearestF64(@bitCast(top.*));
+                top.* = if (std.math.isNan(v)) 0x7FF8_0000_0000_0000 else @bitCast(v);
+            },
+            .f64_sqrt => {
+                const top = topNumericPtr(s);
+                const v: f64 = @sqrt(@as(f64, @bitCast(top.*)));
+                top.* = if (std.math.isNan(v)) 0x7FF8_0000_0000_0000 else @bitCast(v);
+            },
             .f64_add, .f64_sub, .f64_mul, .f64_div, .f64_min, .f64_max => {
-                const b = popF64(s);
-                const a = popF64(s);
-                try pushF64(s, switch (instr.op) {
+                const b: f64 = @bitCast(popNumeric(s));
+                const top = topNumericPtr(s);
+                const a: f64 = @bitCast(top.*);
+                const v: f64 = switch (instr.op) {
                     .f64_add => a + b,
                     .f64_sub => a - b,
                     .f64_mul => a * b,
@@ -5002,66 +5472,175 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                     .f64_min => fminF64(a, b),
                     .f64_max => fmaxF64(a, b),
                     else => unreachable,
-                });
+                };
+                top.* = if (std.math.isNan(v)) 0x7FF8_0000_0000_0000 else @bitCast(v);
             },
             .f64_copysign => {
-                const b = pop(s);
-                const a = pop(s);
-                try push(s, (a & 0x7FFF_FFFF_FFFF_FFFF) | (b & 0x8000_0000_0000_0000));
+                const b = popNumeric(s);
+                const top = topNumericPtr(s);
+                top.* = (top.* & 0x7FFF_FFFF_FFFF_FFFF) | (b & 0x8000_0000_0000_0000);
             },
-            .i32_wrap_i64 => try pushI32(s, @truncate(pop(s))),
-            .i32_trunc_f32_s => try pushI32(s, @bitCast(try truncI32S(s, popF32(s)))),
-            .i32_trunc_f32_u => try pushI32(s, try truncI32U(s, popF32(s))),
-            .i32_trunc_f64_s => try pushI32(s, @bitCast(try truncI32S(s, popF64(s)))),
-            .i32_trunc_f64_u => try pushI32(s, try truncI32U(s, popF64(s))),
-            .i64_extend_i32_s => try pushI64(s, @bitCast(@as(i64, @as(i32, @bitCast(popI32(s)))))),
-            .i64_extend_i32_u => try pushI64(s, popI32(s)),
-            .i64_trunc_f32_s => try pushI64(s, @bitCast(try truncI64S(s, popF32(s)))),
-            .i64_trunc_f32_u => try pushI64(s, try truncI64U(s, popF32(s))),
-            .i64_trunc_f64_s => try pushI64(s, @bitCast(try truncI64S(s, popF64(s)))),
-            .i64_trunc_f64_u => try pushI64(s, try truncI64U(s, popF64(s))),
-            .f32_convert_i32_s => try pushF32(s, @floatFromInt(@as(i32, @bitCast(popI32(s))))),
-            .f32_convert_i32_u => try pushF32(s, @floatFromInt(popI32(s))),
-            .f32_convert_i64_s => try pushF32(s, @floatFromInt(@as(i64, @bitCast(pop(s))))),
-            .f32_convert_i64_u => try pushF32(s, @floatFromInt(pop(s))),
-            .f32_demote_f64 => try pushF32(s, @floatCast(popF64(s))),
-            .f64_convert_i32_s => try pushF64(s, @floatFromInt(@as(i32, @bitCast(popI32(s))))),
-            .f64_convert_i32_u => try pushF64(s, @floatFromInt(popI32(s))),
-            .f64_convert_i64_s => try pushF64(s, @floatFromInt(@as(i64, @bitCast(pop(s))))),
-            .f64_convert_i64_u => try pushF64(s, @floatFromInt(pop(s))),
-            .f64_promote_f32 => try pushF64(s, @floatCast(popF32(s))),
-            .i32_reinterpret_f32 => try pushI32(s, @bitCast(popF32(s))),
-            .i64_reinterpret_f64 => try pushI64(s, @bitCast(popF64(s))),
-            .f32_reinterpret_i32 => try pushF32(s, @bitCast(popI32(s))),
-            .f64_reinterpret_i64 => try pushF64(s, @bitCast(pop(s))),
+            .i32_wrap_i64 => {
+                const top = topNumericPtr(s);
+                top.* = @as(u32, @truncate(top.*));
+            },
+            .i32_trunc_f32_s => {
+                const top = topNumericPtr(s);
+                top.* = @as(u32, @bitCast(try truncI32S(s, @as(f32, @bitCast(@as(u32, @truncate(top.*)))))));
+            },
+            .i32_trunc_f32_u => {
+                const top = topNumericPtr(s);
+                top.* = try truncI32U(s, @as(f32, @bitCast(@as(u32, @truncate(top.*)))));
+            },
+            .i32_trunc_f64_s => {
+                const top = topNumericPtr(s);
+                top.* = @as(u32, @bitCast(try truncI32S(s, @as(f64, @bitCast(top.*)))));
+            },
+            .i32_trunc_f64_u => {
+                const top = topNumericPtr(s);
+                top.* = try truncI32U(s, @as(f64, @bitCast(top.*)));
+            },
+            .i64_extend_i32_s => {
+                const top = topNumericPtr(s);
+                top.* = @bitCast(@as(i64, @as(i32, @bitCast(@as(u32, @truncate(top.*))))));
+            },
+            .i64_extend_i32_u => {
+                const top = topNumericPtr(s);
+                top.* = @as(u32, @truncate(top.*));
+            },
+            .i64_trunc_f32_s => {
+                const top = topNumericPtr(s);
+                top.* = @bitCast(try truncI64S(s, @as(f32, @bitCast(@as(u32, @truncate(top.*))))));
+            },
+            .i64_trunc_f32_u => {
+                const top = topNumericPtr(s);
+                top.* = try truncI64U(s, @as(f32, @bitCast(@as(u32, @truncate(top.*)))));
+            },
+            .i64_trunc_f64_s => {
+                const top = topNumericPtr(s);
+                top.* = @bitCast(try truncI64S(s, @as(f64, @bitCast(top.*))));
+            },
+            .i64_trunc_f64_u => {
+                const top = topNumericPtr(s);
+                top.* = try truncI64U(s, @as(f64, @bitCast(top.*)));
+            },
+            .f32_convert_i32_s => {
+                const top = topNumericPtr(s);
+                const v: f32 = @floatFromInt(@as(i32, @bitCast(@as(u32, @truncate(top.*)))));
+                top.* = @as(u32, @bitCast(v));
+            },
+            .f32_convert_i32_u => {
+                const top = topNumericPtr(s);
+                const v: f32 = @floatFromInt(@as(u32, @truncate(top.*)));
+                top.* = @as(u32, @bitCast(v));
+            },
+            .f32_convert_i64_s => {
+                const top = topNumericPtr(s);
+                const v: f32 = @floatFromInt(@as(i64, @bitCast(top.*)));
+                top.* = @as(u32, @bitCast(v));
+            },
+            .f32_convert_i64_u => {
+                const top = topNumericPtr(s);
+                const v: f32 = @floatFromInt(top.*);
+                top.* = @as(u32, @bitCast(v));
+            },
+            .f32_demote_f64 => {
+                const top = topNumericPtr(s);
+                const v: f32 = @floatCast(@as(f64, @bitCast(top.*)));
+                top.* = if (std.math.isNan(v)) 0x7FC0_0000 else @as(u32, @bitCast(v));
+            },
+            .f64_convert_i32_s => {
+                const top = topNumericPtr(s);
+                const v: f64 = @floatFromInt(@as(i32, @bitCast(@as(u32, @truncate(top.*)))));
+                top.* = @bitCast(v);
+            },
+            .f64_convert_i32_u => {
+                const top = topNumericPtr(s);
+                const v: f64 = @floatFromInt(@as(u32, @truncate(top.*)));
+                top.* = @bitCast(v);
+            },
+            .f64_convert_i64_s => {
+                const top = topNumericPtr(s);
+                const v: f64 = @floatFromInt(@as(i64, @bitCast(top.*)));
+                top.* = @bitCast(v);
+            },
+            .f64_convert_i64_u => {
+                const top = topNumericPtr(s);
+                const v: f64 = @floatFromInt(top.*);
+                top.* = @bitCast(v);
+            },
+            .f64_promote_f32 => {
+                const top = topNumericPtr(s);
+                const v: f64 = @floatCast(@as(f32, @bitCast(@as(u32, @truncate(top.*)))));
+                top.* = if (std.math.isNan(v)) 0x7FF8_0000_0000_0000 else @bitCast(v);
+            },
+            .i32_reinterpret_f32 => {
+                const top = topNumericPtr(s);
+                top.* = @as(u32, @truncate(top.*));
+            },
+            .i64_reinterpret_f64 => {},
+            .f32_reinterpret_i32 => {
+                const top = topNumericPtr(s);
+                top.* = @as(u32, @truncate(top.*));
+            },
+            .f64_reinterpret_i64 => {},
             .i32_extend8_s => {
-                const value: i8 = @bitCast(@as(u8, @truncate(popI32(s))));
-                try pushI32(s, @bitCast(@as(i32, value)));
+                const top = topNumericPtr(s);
+                const value: i8 = @bitCast(@as(u8, @truncate(top.*)));
+                top.* = @as(u32, @bitCast(@as(i32, value)));
             },
             .i32_extend16_s => {
-                const value: i16 = @bitCast(@as(u16, @truncate(popI32(s))));
-                try pushI32(s, @bitCast(@as(i32, value)));
+                const top = topNumericPtr(s);
+                const value: i16 = @bitCast(@as(u16, @truncate(top.*)));
+                top.* = @as(u32, @bitCast(@as(i32, value)));
             },
             .i64_extend8_s => {
-                const value: i8 = @bitCast(@as(u8, @truncate(pop(s))));
-                try pushI64(s, @bitCast(@as(i64, value)));
+                const top = topNumericPtr(s);
+                const value: i8 = @bitCast(@as(u8, @truncate(top.*)));
+                top.* = @bitCast(@as(i64, value));
             },
             .i64_extend16_s => {
-                const value: i16 = @bitCast(@as(u16, @truncate(pop(s))));
-                try pushI64(s, @bitCast(@as(i64, value)));
+                const top = topNumericPtr(s);
+                const value: i16 = @bitCast(@as(u16, @truncate(top.*)));
+                top.* = @bitCast(@as(i64, value));
             },
             .i64_extend32_s => {
-                const value: i32 = @bitCast(@as(u32, @truncate(pop(s))));
-                try pushI64(s, @bitCast(@as(i64, value)));
+                const top = topNumericPtr(s);
+                const value: i32 = @bitCast(@as(u32, @truncate(top.*)));
+                top.* = @bitCast(@as(i64, value));
             },
-            .i32_trunc_sat_f32_s => try pushI32(s, @bitCast(truncSatI32S(popF32(s)))),
-            .i32_trunc_sat_f32_u => try pushI32(s, truncSatI32U(popF32(s))),
-            .i32_trunc_sat_f64_s => try pushI32(s, @bitCast(truncSatI32S(popF64(s)))),
-            .i32_trunc_sat_f64_u => try pushI32(s, truncSatI32U(popF64(s))),
-            .i64_trunc_sat_f32_s => try pushI64(s, @bitCast(truncSatI64S(popF32(s)))),
-            .i64_trunc_sat_f32_u => try pushI64(s, truncSatI64U(popF32(s))),
-            .i64_trunc_sat_f64_s => try pushI64(s, @bitCast(truncSatI64S(popF64(s)))),
-            .i64_trunc_sat_f64_u => try pushI64(s, truncSatI64U(popF64(s))),
+            .i32_trunc_sat_f32_s => {
+                const top = topNumericPtr(s);
+                top.* = @as(u32, @bitCast(truncSatI32S(@as(f32, @bitCast(@as(u32, @truncate(top.*)))))));
+            },
+            .i32_trunc_sat_f32_u => {
+                const top = topNumericPtr(s);
+                top.* = truncSatI32U(@as(f32, @bitCast(@as(u32, @truncate(top.*)))));
+            },
+            .i32_trunc_sat_f64_s => {
+                const top = topNumericPtr(s);
+                top.* = @as(u32, @bitCast(truncSatI32S(@as(f64, @bitCast(top.*)))));
+            },
+            .i32_trunc_sat_f64_u => {
+                const top = topNumericPtr(s);
+                top.* = truncSatI32U(@as(f64, @bitCast(top.*)));
+            },
+            .i64_trunc_sat_f32_s => {
+                const top = topNumericPtr(s);
+                top.* = @bitCast(truncSatI64S(@as(f32, @bitCast(@as(u32, @truncate(top.*))))));
+            },
+            .i64_trunc_sat_f32_u => {
+                const top = topNumericPtr(s);
+                top.* = truncSatI64U(@as(f32, @bitCast(@as(u32, @truncate(top.*)))));
+            },
+            .i64_trunc_sat_f64_s => {
+                const top = topNumericPtr(s);
+                top.* = @bitCast(truncSatI64S(@as(f64, @bitCast(top.*))));
+            },
+            .i64_trunc_sat_f64_u => {
+                const top = topNumericPtr(s);
+                top.* = truncSatI64U(@as(f64, @bitCast(top.*)));
+            },
         }
     }
     @memcpy(results, s.stack.items[s.stack.items.len - results.len ..]);
@@ -6212,17 +6791,25 @@ test "wasm.exec shared memory backing outlives its store owner" {
     storage.release();
 }
 
+const atomic_test_imms = blk: {
+    @setEvalBranchQuota(5000);
+    const ops = std.enums.values(wasm_atomic.Op);
+    var table: [ops.len]types.Instr.AtomicMemArg = undefined;
+    for (ops, 0..) |op, i| {
+        table[i] = .{
+            .op = op,
+            .memarg = .{ .align_ = op.naturalAlignment() orelse 0, .offset = 0 },
+        };
+    }
+    break :blk table;
+};
+
 fn atomicTestInstr(op: wasm_atomic.Op) types.Instr {
-    return .{
-        .op = .atomic,
-        .imm = if (op == .memory_atomic_fence)
-            .{ .atomic = op }
-        else
-            .{ .atomic_memarg = .{
-                .op = op,
-                .memarg = .{ .align_ = op.naturalAlignment().?, .offset = 0 },
-            } },
-    };
+    if (op == .memory_atomic_fence) return .{ .op = .atomic, .imm = .{ .atomic = op } };
+    for (&atomic_test_imms) |*entry| {
+        if (entry.op == op) return .{ .op = .atomic, .imm = .{ .atomic_memarg = entry } };
+    }
+    unreachable;
 }
 
 test "wasm.exec executes every atomic load store RMW and cmpxchg opcode" {
