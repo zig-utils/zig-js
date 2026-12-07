@@ -236,6 +236,19 @@ pub const Memory = struct {
         std.debug.assert(self.state == .executable);
         return self.mapping[0..self.used];
     }
+
+    /// Allocate exact-sized executable memory from a RAM-assembled code buffer,
+    /// copy once under W^X write mode, flush icache, and publish immediately.
+    /// Avoids wasting 85-90% of DarwinJitSlabPool capacity and keeps MAP_JIT
+    /// writable only across the memcpy instead of the whole compilation pass.
+    pub fn initFromBytes(code: []const u8) (InitError || PublishError)!Memory {
+        if (code.len == 0) return error.InvalidCapacity;
+        var memory = try Memory.init(code.len);
+        errdefer memory.deinit();
+        @memcpy(memory.writableBytes()[0..code.len], code);
+        try memory.publish(code.len);
+        return memory;
+    }
 };
 
 const darwin_slab_size: usize = 256 * 1024;

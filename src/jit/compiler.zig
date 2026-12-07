@@ -1410,10 +1410,9 @@ fn compileNumeric(
     const covered_successors = try buildCoveredSuccessors(chunk, &analysis, blocks, allocator);
     defer allocator.free(covered_successors);
 
-    const estimated = std.math.mul(usize, code_len, 768) catch return error.UnsupportedChunk;
-    var memory = try jit.CodeMemory.init(estimated + 4096);
-    errdefer memory.deinit();
-    var assembler = aarch64.Assembler.init(memory.writableBytes());
+    const estimated = std.math.mul(usize, code_len, 256) catch return error.UnsupportedChunk;
+    var assembler = try aarch64.Assembler.initDynamic(allocator, estimated + 1024);
+    defer assembler.deinit();
     var returns = aarch64.ReturnBranches.init(allocator);
     defer returns.deinit();
     var pc_map = jit.NativePcMapBuilder.init(allocator, native_observability);
@@ -1679,7 +1678,8 @@ fn compileNumeric(
     try returns.patchAll(&assembler, epilogue_offset);
     const frame_epilogue_offset = try emitRestoreAndReturn(&assembler, selection.locals);
 
-    try memory.publish(assembler.bytes().len);
+    var memory = try jit.CodeMemory.initFromBytes(assembler.bytes());
+    errdefer memory.deinit();
     const native_pc_map = try pc_map.finishWithAllocator(std.heap.smp_allocator);
     errdefer if (native_pc_map) |metadata| metadata.destroy();
     const entry: jit.NativeEntry = @ptrCast(@alignCast(memory.executableBytes().ptr));

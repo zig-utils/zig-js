@@ -64593,7 +64593,7 @@ test "Intl.NumberFormat sink emission is OOM-safe" {
             try parts.push(&machine, .fraction, "89");
             try std.testing.expectEqual(@as(usize, 3), parts.parts.items.len);
             var joined: std.ArrayListUnmanaged(u8) = .empty;
-            try nfAppendPartValues(&machine, &joined, parts.parts.items);
+            try nfAppendPartValues(machine.arena, &joined, parts.parts.items);
             try std.testing.expectEqualStrings(text.text.items, joined.items);
 
             const exact = try nfRoundExact(&machine, "1234567890123456789012345678901234567890", 1, false, 1, 0, 3, null, null, true, "auto", 1, "halfExpand");

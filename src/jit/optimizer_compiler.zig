@@ -3877,7 +3877,7 @@ fn emitLoopRegionTarget(
 }
 
 fn compileAarch64(program: *const Program, native_observability: bool) !jit.CompiledCode {
-    return compileAarch64WithAllocator(program, native_observability, std.heap.page_allocator);
+    return compileAarch64WithAllocator(program, native_observability, std.heap.c_allocator);
 }
 
 fn compileAarch64WithAllocator(
@@ -3887,11 +3887,11 @@ fn compileAarch64WithAllocator(
 ) !jit.CompiledCode {
     if (builtin.is_test) program.verifyForTesting();
     if (!jit.optimizer_supported) return error.UnsupportedTarget;
-    var memory = try jit.CodeMemory.init(
+    var assembler = try aarch64.Assembler.initDynamic(
+        scratch_allocator,
         @as(usize, program.operations.len) * 192 + @as(usize, program.loop_region_blocks.len) * 256 + 2048,
     );
-    errdefer memory.deinit();
-    var assembler = aarch64.Assembler.init(memory.writableBytes());
+    defer assembler.deinit();
     var returns = aarch64.ReturnBranches.init(scratch_allocator);
     defer returns.deinit();
     var pc_map = jit.NativePcMapBuilder.init(scratch_allocator, native_observability);
@@ -4240,7 +4240,8 @@ fn compileAarch64WithAllocator(
     const epilogue_offset = assembler.position();
     try assembler.popPair(29, 30);
     try assembler.ret();
-    try memory.publish(assembler.bytes().len);
+    var memory = try jit.CodeMemory.initFromBytes(assembler.bytes());
+    errdefer memory.deinit();
     const metadata_alloc = std.heap.smp_allocator;
     const native_pc_map = try pc_map.finishWithAllocator(metadata_alloc);
     errdefer if (native_pc_map) |metadata| metadata.destroy();
@@ -4253,8 +4254,18 @@ fn compileAarch64WithAllocator(
     errdefer deopt.destroy();
     const stack_maps = try jit.StackMapMetadata.create(metadata_alloc, program.stack_maps);
     errdefer stack_maps.destroy();
-    const native_operations = if (program.native_operations.len != 0)
-        try jit.NativeOperationMetadata.createWithSideTables(
+    const native_operations = if (program.native_operations.len != 0) blk: {
+        var needs_global_binding_caches = false;
+        var needs_call_links = false;
+        for (program.native_operations) |descriptor| {
+            const op: bc.Op = @enumFromInt(descriptor.bytecode_op);
+            switch (op) {
+                .load_var, .load_var_or_undef, .store_var => needs_global_binding_caches = true,
+                .call, .call_with_this, .call_method, .tail_call, .tail_call_method, .tail_call_with_this, .new_call => needs_call_links = true,
+                else => {},
+            }
+        }
+        break :blk try jit.NativeOperationMetadata.createWithSelectiveSideTables(
             metadata_alloc,
             program.native_operations,
             program.native_exceptional_targets,
@@ -4262,9 +4273,10 @@ fn compileAarch64WithAllocator(
             program.native_property_caches,
             program.native_call_sites,
             program.native_evaluation_sites,
-        )
-    else
-        null;
+            needs_global_binding_caches,
+            needs_call_links,
+        );
+    } else null;
     errdefer if (native_operations) |metadata| metadata.destroy();
     const osr = if (program.osr) |metadata|
         try jit.OsrMetadata.create(metadata_alloc, metadata.entries, metadata.imports)

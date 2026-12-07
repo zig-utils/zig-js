@@ -523,14 +523,14 @@ pub const NativeCallLink = struct {
 
     pub fn lookup(self: *const NativeCallLink, callee_identity: usize) ?Snapshot {
         if (callee_identity == 0) return null;
-        const before = self.version.load(.seq_cst);
+        const before = self.version.load(.acquire);
         if (before & 1 != 0) return null;
         const snapshot = Snapshot{
-            .callee_identity = self.callee_identity.load(.seq_cst),
-            .target_generation = self.target_generation.load(.seq_cst),
-            .target_artifact = self.target_artifact.load(.seq_cst),
+            .callee_identity = self.callee_identity.load(.acquire),
+            .target_generation = self.target_generation.load(.acquire),
+            .target_artifact = self.target_artifact.load(.acquire),
         };
-        const after = self.version.load(.seq_cst);
+        const after = self.version.load(.acquire);
         if (before != after or after & 1 != 0 or snapshot.callee_identity != callee_identity or
             snapshot.target_artifact == 0) return null;
         return snapshot;
@@ -569,13 +569,13 @@ pub const NativeCallLink = struct {
         target_generation: u64,
         target_artifact: usize,
     ) bool {
-        const stable = self.version.load(.seq_cst);
-        if (stable & 1 != 0 or self.version.cmpxchgStrong(stable, stable +% 1, .seq_cst, .seq_cst) != null)
+        const stable = self.version.load(.acquire);
+        if (stable & 1 != 0 or self.version.cmpxchgStrong(stable, stable +% 1, .acq_rel, .monotonic) != null)
             return false;
-        self.callee_identity.store(callee_identity, .seq_cst);
-        self.target_generation.store(target_generation, .seq_cst);
-        self.target_artifact.store(target_artifact, .seq_cst);
-        self.version.store(stable +% 2, .seq_cst);
+        self.callee_identity.store(callee_identity, .release);
+        self.target_generation.store(target_generation, .release);
+        self.target_artifact.store(target_artifact, .release);
+        self.version.store(stable +% 2, .release);
         return true;
     }
 };
@@ -657,6 +657,30 @@ pub const NativeOperationMetadata = struct {
         call_sites: []const diagnostic_site.CallSiteSpan,
         evaluation_sites: []const diagnostic_site.EvaluationSiteSpan,
     ) std.mem.Allocator.Error!*NativeOperationMetadata {
+        return createWithSelectiveSideTables(
+            allocator,
+            descriptors,
+            exceptional_targets,
+            operation_names,
+            property_caches,
+            call_sites,
+            evaluation_sites,
+            true,
+            true,
+        );
+    }
+
+    pub fn createWithSelectiveSideTables(
+        allocator: std.mem.Allocator,
+        descriptors: []const NativeOperationDescriptor,
+        exceptional_targets: []const NativeExceptionalTarget,
+        operation_names: []const ?[]const u8,
+        property_caches: []const NativePropertyCache,
+        call_sites: []const diagnostic_site.CallSiteSpan,
+        evaluation_sites: []const diagnostic_site.EvaluationSiteSpan,
+        allocate_global_binding_caches: bool,
+        allocate_call_links: bool,
+    ) std.mem.Allocator.Error!*NativeOperationMetadata {
         std.debug.assert(operation_names.len == 0 or operation_names.len == descriptors.len);
         std.debug.assert(property_caches.len == 0 or property_caches.len == descriptors.len);
         std.debug.assert(call_sites.len == 0 or call_sites.len == descriptors.len);
@@ -667,14 +691,20 @@ pub const NativeOperationMetadata = struct {
         errdefer allocator.free(owned_descriptors);
         const owned_targets = try allocator.dupe(NativeExceptionalTarget, exceptional_targets);
         errdefer allocator.free(owned_targets);
-        const owned_global_binding_caches = try allocator.alloc(NativeGlobalBindingCache, descriptors.len);
-        errdefer allocator.free(owned_global_binding_caches);
-        for (owned_global_binding_caches) |*cache| cache.* = .{};
+        const owned_global_binding_caches: []NativeGlobalBindingCache = if (allocate_global_binding_caches and descriptors.len != 0) blk: {
+            const caches = try allocator.alloc(NativeGlobalBindingCache, descriptors.len);
+            for (caches) |*cache| cache.* = .{};
+            break :blk caches;
+        } else &.{};
+        errdefer if (owned_global_binding_caches.len != 0) allocator.free(owned_global_binding_caches);
         const owned_property_caches = try allocator.dupe(NativePropertyCache, property_caches);
         errdefer allocator.free(owned_property_caches);
-        const owned_call_links = try allocator.alloc(NativeCallLink, descriptors.len);
-        errdefer allocator.free(owned_call_links);
-        for (owned_call_links) |*call_link| call_link.* = .{};
+        const owned_call_links: []NativeCallLink = if (allocate_call_links and descriptors.len != 0) blk: {
+            const links = try allocator.alloc(NativeCallLink, descriptors.len);
+            for (links) |*call_link| call_link.* = .{};
+            break :blk links;
+        } else &.{};
+        errdefer if (owned_call_links.len != 0) allocator.free(owned_call_links);
         const owned_names = try allocator.alloc(?[]const u8, operation_names.len);
         var owned_name_count: usize = 0;
         errdefer {
@@ -2005,6 +2035,20 @@ pub const Owner = struct {
             return had_artifacts;
         }
         const allocator = self.allocator orelse return false;
+        // Pre-scan published artifacts before asserting the realm-wide
+        // invalidation barrier so Bloom false positives from unrelated shapes
+        // do not stall mutators when no compilation is in flight.
+        if (self.active_compilations.load(.acquire) == 0) {
+            self.acquireLock();
+            var any_affected = false;
+            for (self.codes.items) |code| if (codeWatchesShape(code, shape_token)) {
+                any_affected = true;
+                break;
+            };
+            const no_in_flight = self.active_compilations.load(.acquire) == 0;
+            self.lock.unlock();
+            if (!any_affected and no_in_flight) return false;
+        }
         self.beginInvalidation();
         while (self.active_compilations.load(.acquire) != 0) std.Thread.yield() catch {};
 
