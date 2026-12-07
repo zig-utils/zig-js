@@ -49667,9 +49667,10 @@ fn formattersLeaveNoArenaScratch(allocator: std.mem.Allocator) anyerror!void {
     // before these were moved to owned or scratch buffers, `slice` kept about
     // 620 bytes per call, the case mappings about 495, `toFixed` about 1,850,
     // and `normalize("NFD")` exhausted a 64 MiB realm inside 15,000 calls.
-    // Arena capacity is a coarse meter (it moves a block at a time), so each
-    // operation runs 6,000 times after warm-up; the smallest of the fixed
-    // leaks would have added more than 800 KiB over that span.
+    // Each operation runs 6,000 times after warm-up and must not add a byte:
+    // the meter is the arena's exact used size. Block capacity moves a block
+    // at a time, so a capacity comparison passed with a 54-byte-per-error leak
+    // in place whenever no block boundary fell inside the window.
     const Op = struct {
         name: []const u8,
         body: []const u8,
@@ -49736,6 +49737,12 @@ fn formattersLeaveNoArenaScratch(allocator: std.mem.Allocator) anyerror!void {
         .{ .name = "Symbol.prototype.toString", .body = "s = SYM.toString();" },
         .{ .name = "JSON.stringify (space)", .body = "s = JSON.stringify({ a: i, b: [1, 2, 3] }, ['a', 'b'], 2);" },
         .{ .name = "JSON.parse (latin1)", .body = "s = JSON.parse(L1_JSON).k;" },
+        // Decoded escape text, a NUL-led key's storage spelling, the reviver's
+        // source records and a fault message are all per-parse scratch.
+        .{ .name = "JSON.parse (escapes)", .body = "s = JSON.parse(ESC_JSON).k;" },
+        .{ .name = "JSON.parse (reviver)", .body = "s = JSON.parse(REV_JSON, REVIVER).k;" },
+        .{ .name = "JSON.parse (syntax error)", .body = "try { JSON.parse('{\"a\":' + i + ',}'); } catch (e) { s = e.message; }" },
+        .{ .name = "JSON.rawJSON", .body = "s = JSON.rawJSON(ESC_RAW).rawJSON;" },
         .{ .name = "latin1 Array join", .body = "s = L1_ARR.join(L1_SEP);" },
         .{ .name = "latin1 String iterator", .body = "for (var ch of L1_SHORT) s = ch;" },
         .{ .name = "latin1 toUpperCase", .body = "s = L1.toUpperCase();" },
@@ -49747,6 +49754,7 @@ fn formattersLeaveNoArenaScratch(allocator: std.mem.Allocator) anyerror!void {
         .{ .name = "latin1 split", .body = "s = L1.split('a')[0];" },
         .{ .name = "latin1 localeCompare", .body = "s = L1.localeCompare(L1) === 0 ? 'eq' : 'ne';" },
     };
+    var failed: usize = 0;
     for (ops) |op| {
         if (!op.enabled) continue;
         const ctx = try Context.createWith(allocator, .{
@@ -49779,6 +49787,9 @@ fn formattersLeaveNoArenaScratch(allocator: std.mem.Allocator) anyerror!void {
             \\var L1 = "\u00e9".repeat(400), L1_SHORT = "\u00e9a".repeat(20), L1_SEP = "\u00e9-";
             \\var L1_ARR = [L1_SHORT, L1_SHORT, L1_SHORT];
             \\var L1_JSON = '{{"k":"' + L1_SHORT + '"}}';
+            \\var ESC_RAW = '"a\\nb\\u0041x"', ESC_JSON = '{{"k":' + ESC_RAW + ',"\\u0000z":[1,"\\t"]}}';
+            \\var REV_JSON = '{{"k":' + ESC_RAW + ',"list":[1,"\\t",{{"n":null}}]}}';
+            \\var REVIVER = function(key, value) {{ return value; }};
             \\var ENC_L1 = encodeURIComponent(L1_SHORT), ESC_L1 = escape(L1_SHORT);
             \\var TD = new TextDecoder(), TE = new TextEncoder(), TD_BYTES = TE.encode(A);
             \\var ERR = new Error("boom"), SYM = Symbol("desc");
@@ -49797,18 +49808,23 @@ fn formattersLeaveNoArenaScratch(allocator: std.mem.Allocator) anyerror!void {
         defer allocator.free(source);
         const frame = try ctx.evaluateProtected(source);
         defer std.debug.assert(ctx.unprotectValue(frame));
-        var capacity_after_warmup: usize = 0;
+        // Exact bytes, not block capacity: a leak that fits in the current
+        // block's slack leaves capacity unchanged.
+        var used_after_warmup: usize = 0;
         for (0..90) |call| {
-            if (call == 30) capacity_after_warmup = ctx.arena_state.queryCapacity();
+            if (call == 30) used_after_warmup = ctx.arena_state.queryUsed();
             const result = try ctx.callProtected(frame, null, &.{});
             defer std.debug.assert(ctx.unprotectValue(result));
             try std.testing.expectEqualStrings("string", result.get().asStr());
         }
-        std.testing.expectEqual(capacity_after_warmup, ctx.arena_state.queryCapacity()) catch |err| {
-            std.debug.print("arena grew during: {s}\n", .{op.name});
-            return err;
-        };
+        const grown = ctx.arena_state.queryUsed() - used_after_warmup;
+        if (grown != 0) {
+            // Name every operation that grew, not only the first.
+            std.debug.print("arena grew during: {s}: {d} bytes over 6000 operations\n", .{ op.name, grown });
+            failed += 1;
+        }
     }
+    try std.testing.expectEqual(@as(usize, 0), failed);
 }
 
 test "legacy RegExp statics keep their subject alive across collections" {

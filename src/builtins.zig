@@ -1078,6 +1078,9 @@ test "Object.fromEntries allocation failures release invocation roots and key sc
             const saved_gc = gc_mod.setActiveContext(context);
             defer gc_mod.restoreActiveContext(saved_gc);
             var machine = context.interpreter();
+            // Not registered with the Context, so nothing else releases the
+            // interpreter-local caches a parse may create.
+            defer machine.deinit();
             machine.arena = arena.allocator();
             machine.scratch_allocator = backing;
             machine.gc_safepoint_fn = null;
@@ -4346,17 +4349,19 @@ pub fn jsonRawJSON(ctx: *anyopaque, this: Value, args: []const Value) HostError!
     }.f;
     if (s.len == 0 or isJsonWs(s[0]) or isJsonWs(s[s.len - 1]))
         return self.throwError("SyntaxError", "JSON.rawJSON text must be non-empty and not start or end with whitespace");
-    var p = JsonParser{ .s = s, .i = 0, .interp = self };
+    var parse_scratch = self.stringScratch();
+    defer parse_scratch.deinit();
+    var p = JsonParser{ .s = s, .i = 0, .interp = self, .scratch = parse_scratch.allocator() };
     p.skipWs();
     const parsed = p.parseValue() catch |err| switch (err) {
-        error.Invalid => return self.throwError("SyntaxError", try jsonFaultMessage(self, p.fault)),
+        error.Invalid => return self.throwError("SyntaxError", try jsonFaultMessage(parse_scratch.allocator(), p.fault)),
         error.OutOfMemory => return error.OutOfMemory,
         error.Throw => return error.Throw,
         error.OptShortCircuit => return error.OptShortCircuit,
     };
     const v = parsed.value;
     p.skipWs();
-    if (p.i != s.len) return self.throwError("SyntaxError", try jsonFaultMessage(self, .unable_to_parse));
+    if (p.i != s.len) return self.throwError("SyntaxError", try jsonFaultMessage(parse_scratch.allocator(), .unable_to_parse));
     // The outermost value must be a primitive (not an object or array).
     if (v.isObject() and !v.asObj().is_bigint and !v.asObj().is_symbol)
         return self.throwError("SyntaxError", "JSON.rawJSON text must be a primitive JSON value");
@@ -4401,19 +4406,20 @@ pub fn jsonParse(ctx: *anyopaque, this: Value, args: []const Value) HostError!Va
     // A reviver makes both parsing source records and the later recursive walk
     // callback-live. Give every moving record value a stable relocation slot as
     // it is created, and keep the reviver in the same call-scoped root set.
-    // JsonParseRecord is arena-owned (and therefore does not move); its root
-    // index is the explicit bridge from that native record to the moving heap.
-    var p = JsonParser{ .s = text, .i = 0, .interp = self, .track_records = has_reviver };
+    // JsonParseRecord is owned by this call's scratch (and therefore does not
+    // move); its root index is the explicit bridge from that native record to
+    // the moving heap. The scratch outlives the reviver walk below.
+    var p = JsonParser{ .s = text, .i = 0, .interp = self, .track_records = has_reviver, .scratch = text_scratch.allocator() };
     p.skipWs();
     const parsed = p.parseValue() catch |err| switch (err) {
-        error.Invalid => return self.throwError("SyntaxError", try jsonFaultMessage(self, p.fault)),
+        error.Invalid => return self.throwError("SyntaxError", try jsonFaultMessage(text_scratch.allocator(), p.fault)),
         error.OutOfMemory => return error.OutOfMemory,
         error.Throw => return error.Throw,
         error.OptShortCircuit => return error.OptShortCircuit,
     };
     const v = parsed.value;
     p.skipWs();
-    if (p.i != text.len) return self.throwError("SyntaxError", try jsonFaultMessage(self, .unable_to_parse));
+    if (p.i != text.len) return self.throwError("SyntaxError", try jsonFaultMessage(text_scratch.allocator(), .unable_to_parse));
 
     // Optional reviver: walk the result bottom-up, replacing (or deleting, when
     // the reviver returns undefined) each property by the reviver's return.
@@ -4471,7 +4477,9 @@ fn internalizeJson(self: *Interpreter, holder: Value, key: []const u8, reviver: 
             // throw if the reviver replaced `length` with a throwing accessor.
             const len = interpreter.toLen(try self.toNumberV(try self.getProperty(self.tempRoot(val_root, val), "length")));
             while (i < len) : (i += 1) {
-                const k = try std.fmt.allocPrint(a, "{d}", .{i});
+                // The index key is needed only while this element is visited.
+                var index_text: [20]u8 = undefined;
+                const k = std.fmt.bufPrint(&index_text, "{d}", .{i}) catch unreachable;
                 const child_record = if (record) |matched| switch (matched.children) {
                     .elements => |elements| if (i < elements.items.len) elements.items[i] else null,
                     else => null,
@@ -4566,7 +4574,7 @@ const JsonFault = union(enum) {
     invalid_exponent,
 };
 
-fn jsonFaultMessage(self: *Interpreter, fault: JsonFault) std.mem.Allocator.Error![]const u8 {
+fn jsonFaultMessage(allocator: std.mem.Allocator, fault: JsonFault) std.mem.Allocator.Error![]const u8 {
     const prefix = "JSON Parse error: ";
     return switch (fault) {
         .unexpected_eof => prefix ++ "Unexpected EOF",
@@ -4582,11 +4590,11 @@ fn jsonFaultMessage(self: *Interpreter, fault: JsonFault) std.mem.Allocator.Erro
         .invalid_number => prefix ++ "Invalid number",
         .invalid_fraction_digits => prefix ++ "Invalid digits after decimal point",
         .invalid_exponent => prefix ++ "Exponent symbols should be followed by an optional '+' or '-' and then by at least one number",
-        .unexpected_token => |c| try std.fmt.allocPrint(self.arena, prefix ++ "Unexpected token '{s}'", .{c}),
-        .unrecognized_token => |c| try std.fmt.allocPrint(self.arena, prefix ++ "Unrecognized token '{s}'", .{c}),
-        .unexpected_identifier => |w| try std.fmt.allocPrint(self.arena, prefix ++ "Unexpected identifier \"{s}\"", .{w}),
-        .invalid_escape => |c| try std.fmt.allocPrint(self.arena, prefix ++ "Invalid escape character {s}", .{c}),
-        .invalid_unicode_escape => |t| try std.fmt.allocPrint(self.arena, prefix ++ "\"{s}\" is not a valid unicode escape", .{t}),
+        .unexpected_token => |c| try std.fmt.allocPrint(allocator, prefix ++ "Unexpected token '{s}'", .{c}),
+        .unrecognized_token => |c| try std.fmt.allocPrint(allocator, prefix ++ "Unrecognized token '{s}'", .{c}),
+        .unexpected_identifier => |w| try std.fmt.allocPrint(allocator, prefix ++ "Unexpected identifier \"{s}\"", .{w}),
+        .invalid_escape => |c| try std.fmt.allocPrint(allocator, prefix ++ "Invalid escape character {s}", .{c}),
+        .invalid_unicode_escape => |t| try std.fmt.allocPrint(allocator, prefix ++ "\"{s}\" is not a valid unicode escape", .{t}),
     };
 }
 
@@ -4677,9 +4685,20 @@ const JsonParser = struct {
     interp: *Interpreter,
     track_records: bool = false,
     record_hash_context: ?JsonStringHashContext = null,
+    /// Owner of everything the parse needs only until its caller has the
+    /// result: decoded escape text, escaped storage keys and reviver source
+    /// records. The public entry points release it when they return. In the
+    /// execution arena, which a Context frees only when it is destroyed, each
+    /// string with an escape left its decoded bytes behind for the realm's
+    /// lifetime. Direct parser tests may leave this unset and use that arena.
+    scratch: ?std.mem.Allocator = null,
     /// Set by `fail` alongside every `error.Invalid`, read once at the public
     /// boundary. Only meaningful after a parse returned `error.Invalid`.
     fault: JsonFault = .unexpected_eof,
+
+    fn scratchAllocator(p: *const JsonParser) std.mem.Allocator {
+        return p.scratch orelse p.interp.arena;
+    }
 
     fn fail(p: *JsonParser, fault: JsonFault) JErr {
         p.fault = fault;
@@ -4728,7 +4747,7 @@ const JsonParser = struct {
 
     fn parsed(p: *JsonParser, val: Value, source: ?[]const u8, children: JsonParseChildren) HostError!JsonParsed {
         if (!p.track_records) return .{ .value = val };
-        const record = try p.interp.arena.create(JsonParseRecord);
+        const record = try p.scratchAllocator().create(JsonParseRecord);
         // Numbers, booleans and null carry no relocatable payload. Static or
         // arena-owned strings are likewise stable; only moving heap identities
         // need a slot, keeping numeric-heavy reviver parses compact.
@@ -4878,7 +4897,7 @@ const JsonParser = struct {
         // The prefix was already validated. Copy it once rather than scanning
         // it again through the decoding loop's per-byte append path.
         var buf: std.ArrayListUnmanaged(u8) = .empty;
-        const a = p.interp.arena;
+        const a = p.scratchAllocator();
         try buf.appendSlice(a, p.s[source_start..p.i]);
         while (p.i < p.s.len) {
             const c = p.s[p.i];
@@ -4965,7 +4984,7 @@ const JsonParser = struct {
             } else {
                 unpublished_elements = try result.asObj().beginUnpublishedElementAppend(p.interp.arena, child.value);
             }
-            if (p.track_records) try elements.append(p.interp.arena, child.record.?);
+            if (p.track_records) try elements.append(p.scratchAllocator(), child.record.?);
             p.skipWs();
             if (p.i >= p.s.len) return p.fail(.expected_array_close);
             if (p.s[p.i] == ',') {
@@ -5008,8 +5027,11 @@ const JsonParser = struct {
 
     fn rememberInlineShape(p: *JsonParser, prepared: value.PreparedInlineLiteralShape) std.mem.Allocator.Error!void {
         const cache = p.interp.json_parse_inline_shape_cache orelse cache: {
-            const cache = try p.interp.arena.create(interpreter.JsonParseInlineShapeCache);
-            cache.* = .{};
+            // Released by `Interpreter.deinit`: every host call builds its own
+            // Interpreter, so an arena-owned cache was 104 bytes kept per call.
+            const allocator = p.interp.scratch_allocator orelse gc_mod.temporaryAllocator(p.interp.arena);
+            const cache = try allocator.create(interpreter.JsonParseInlineShapeCache);
+            cache.* = .{ .allocator = allocator };
             p.interp.json_parse_inline_shape_cache = cache;
             break :cache cache;
         };
@@ -5068,7 +5090,7 @@ const JsonParser = struct {
             // be hidden as a Symbol/private/internal key. The parse-record
             // index uses that same canonical key because reviver traversal
             // receives storage keys from [[OwnPropertyKeys]].
-            const storage_key = try value.encodeStringKey(p.interp.arena, key);
+            const storage_key = try value.encodeStringKey(p.scratchAllocator(), key);
             // CreateDataPropertyOrThrow: define an own data property (default
             // attrs). Not [[Set]] — so "__proto__" becomes a normal own property
             // and duplicate keys overwrite without invoking inherited setters.
@@ -5088,7 +5110,7 @@ const JsonParser = struct {
                 try result.asObj().setOwnUnpublished(p.interp.arena, p.interp.root_shape, storage_key, child.value);
             }
             if (p.track_records) try entries.putWithContext(
-                p.interp.arena,
+                p.scratchAllocator(),
                 storage_key,
                 child.record.?,
                 try p.recordHashContext(),
@@ -5502,6 +5524,9 @@ test "JSON reviver traversal roots unwind on every allocation failure" {
             const saved_gc = gc_mod.setActiveContext(context);
             defer gc_mod.restoreActiveContext(saved_gc);
             var machine = context.interpreter();
+            // Not registered with the Context, so nothing else releases the
+            // interpreter-local caches a parse may create.
+            defer machine.deinit();
             machine.arena = arena.allocator();
             machine.scratch_allocator = backing;
             machine.gc_safepoint_fn = null;

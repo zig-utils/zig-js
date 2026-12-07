@@ -3857,6 +3857,7 @@ fn SecureIdentityMapUnmanaged(comptime MapValue: type) type {
 }
 
 pub const JsonParseInlineShapeCache = struct {
+    allocator: std.mem.Allocator,
     entries: [4]?value.PreparedInlineLiteralShape = @splat(null),
     next: u8 = 0,
 };
@@ -14236,6 +14237,10 @@ pub const Interpreter = struct {
         if (self.json_stringify_frame_cache) |cache| {
             cache.deinit();
             self.json_stringify_frame_cache = null;
+        }
+        if (self.json_parse_inline_shape_cache) |cache| {
+            cache.allocator.destroy(cache);
+            self.json_parse_inline_shape_cache = null;
         }
     }
 
