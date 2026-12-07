@@ -21853,7 +21853,10 @@ fn privateReleaseMmapBytes(bytes: ?*anyopaque, length_context: ?*anyopaque) call
     if (length == 0) return;
     if (builtin.is_test) _ = private_mmap_release_count.fetchAdd(1, .monotonic);
     if (comptime builtin.os.tag == .windows) {
-        _ = std.os.windows.kernel32.UnmapViewOfFile(pointer);
+        const win_k32 = struct {
+            extern "kernel32" fn UnmapViewOfFile(lpBaseAddress: ?*const anyopaque) callconv(.winapi) std.os.windows.BOOL;
+        };
+        _ = win_k32.UnmapViewOfFile(pointer);
     } else {
         const mapping: []align(std.heap.page_size_min) const u8 = @alignCast(@as([*]const u8, @ptrCast(pointer))[0..length]);
         std.posix.munmap(mapping);
