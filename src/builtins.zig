@@ -136,13 +136,20 @@ pub fn functionConstructor(ctx: *anyopaque, this: Value, args: []const Value) Ho
     defer self.env = self.tempEnvRoot(saved_env_root, saved_env);
     var params: std.ArrayListUnmanaged(u8) = .empty;
     var body: []const u8 = "";
+    // The body text is borrowed until the source is assembled below.
+    var body_root: interpreter.OperandFrame(1) = .{};
+    body_root.enter(self);
+    defer body_root.leave(self);
     if (args.len > 0) {
         var i: usize = 0;
         while (i + 1 < args.len) : (i += 1) {
             if (i != 0) try params.append(self.arena, ',');
-            try params.appendSlice(self.arena, try self.toStringWtf8(self.tempRoot(roots + i, args[i])));
+            var text_root: interpreter.OperandFrame(1) = .{};
+            text_root.enter(self);
+            defer text_root.leave(self);
+            try params.appendSlice(self.arena, try self.toStringWtf8Rooted(self.tempRoot(roots + i, args[i]), text_root.slot(0)));
         }
-        body = try self.toStringWtf8(self.tempRoot(roots + args.len - 1, args[args.len - 1]));
+        body = try self.toStringWtf8Rooted(self.tempRoot(roots + args.len - 1, args[args.len - 1]), body_root.slot(0));
     }
     // CreateDynamicFunction uses the constructor's realm for parsing and for
     // any SyntaxError it creates, not the caller's current realm.
@@ -221,7 +228,10 @@ pub fn parseFloatFn(ctx: *anyopaque, this: Value, args: []const Value) HostError
     const self = interp(ctx);
     // ToString(string) — throws a TypeError for a Symbol argument (per spec),
     // rather than silently stringifying it to NaN.
-    const s = try self.toStringWtf8(arg(args, 0));
+    var s_root: interpreter.OperandFrame(1) = .{};
+    s_root.enter(self);
+    defer s_root.leave(self);
+    const s = try self.toStringWtf8Rooted(arg(args, 0), s_root.slot(0));
     const nan = std.math.nan(f64);
     // ParseFloat: trim leading StrWhiteSpace, then take the longest prefix that is
     // a StrDecimalLiteral. We scan that grammar by hand rather than leaning on
@@ -259,7 +269,10 @@ pub fn parseIntFn(ctx: *anyopaque, this: Value, args: []const Value) HostError!V
     _ = this;
     const self = interp(ctx);
     // ToString(string) — throws a TypeError for a Symbol argument (per spec).
-    const s = try self.toStringWtf8(arg(args, 0));
+    var s_root: interpreter.OperandFrame(1) = .{};
+    s_root.enter(self);
+    defer s_root.leave(self);
+    const s = try self.toStringWtf8Rooted(arg(args, 0), s_root.slot(0));
     var radix: i32 = 10;
     var strip_prefix = true;
     if (args.len >= 2 and !args[1].isUndefined()) {
@@ -4341,7 +4354,10 @@ pub fn jsonRawJSON(ctx: *anyopaque, this: Value, args: []const Value) HostError!
     const self = interp(ctx);
     const realm = try enterActiveNativeRealm(self);
     defer leaveActiveNativeRealm(self, realm);
-    const s = try self.toStringWtf8(arg(args, 0));
+    var s_root: interpreter.OperandFrame(1) = .{};
+    s_root.enter(self);
+    defer s_root.leave(self);
+    const s = try self.toStringWtf8Rooted(arg(args, 0), s_root.slot(0));
     const isJsonWs = struct {
         fn f(c: u8) bool {
             return c == ' ' or c == '\t' or c == '\n' or c == '\r';

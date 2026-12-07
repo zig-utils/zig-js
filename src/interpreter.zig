@@ -3680,6 +3680,34 @@ pub const OperandRoots = struct {
     values: []Value,
 };
 
+/// An `OperandRoots` frame with its `n` slots inline, for a native helper that
+/// borrows bytes from a String it coerced itself. `toStringWtf8Rooted` returns
+/// a slice into the coerced cell, and nothing else owns that cell when the
+/// argument was an object (ToPrimitive made a fresh String) or a property
+/// read: the next allocation or user callback may collect it and leave the
+/// slice dangling (#1137). `enter` publishes the slots, `leave` unlinks them;
+/// the frame must outlive every use of the borrowed bytes.
+pub fn OperandFrame(comptime n: usize) type {
+    return struct {
+        values: [n]Value = @splat(Value.undef()),
+        roots: OperandRoots = undefined,
+
+        pub fn enter(frame: *@This(), interp: *Interpreter) void {
+            frame.roots = .{ .previous = interp.gc_operand_roots, .values = &frame.values };
+            interp.gc_operand_roots = &frame.roots;
+        }
+
+        pub fn leave(frame: *@This(), interp: *Interpreter) void {
+            std.debug.assert(interp.gc_operand_roots == &frame.roots);
+            interp.gc_operand_roots = frame.roots.previous;
+        }
+
+        pub fn slot(frame: *@This(), index: usize) *Value {
+            return &frame.values[index];
+        }
+    };
+}
+
 /// Non-local control flow the tree-walker propagates up the statement list:
 /// `ret` unwinds to the enclosing function, `brk`/`cont` to the enclosing loop.
 const Signal = enum { none, ret, brk, cont };
@@ -9158,7 +9186,13 @@ pub const Interpreter = struct {
         if (kv.isObject() and kv.asObj().is_symbol)
             return if (kv.asObj().symbolDescription()) |d| try std.fmt.allocPrint(self.arena, "[{s}]", .{d}) else "";
         if (kv.isString()) return kv.asWtf8(self.arena);
-        return self.toStringWtf8(kv);
+        if (!kv.isObject()) return kv.toString(self.arena);
+        // Not a property key. Nothing would own a String coerced from it once
+        // this returns, so the name is copied rather than borrowed.
+        var name_root: OperandFrame(1) = .{};
+        name_root.enter(self);
+        defer name_root.leave(self);
+        return self.arena.dupe(u8, try self.toStringWtf8Rooted(kv, name_root.slot(0)));
     }
 
     /// NamedEvaluation supplies ClassDefinitionEvaluation's name before any
@@ -12307,35 +12341,20 @@ pub const Interpreter = struct {
         return Value.strAlloc(self.arena, try v.toString(scratch.allocator()));
     }
 
-    /// Like `toStringV`, but a string result is returned as canonical WTF-8 via
-    /// `Value.asWtf8` (re-encoding a flat-latin1 cell). Use this — not
-    /// `toStringV` — at every site that feeds the coerced string into WTF-8
-    /// decoding/slicing logic, so a flat-stored receiver is seen as WTF-8. A
-    /// number/boolean/etc. renders to ASCII, for which `asWtf8`/`toString` agree.
-    pub fn toStringWtf8(self: *Interpreter, v: Value) EvalError![]const u8 {
-        if (v.isObject() and v.asObj().is_symbol)
-            return self.throwError("TypeError", "Cannot convert a symbol to a string");
-        if (v.isObject()) {
-            const prim = try self.toPrimitive(v, .string);
-            if (prim.isObject() and prim.asObj().is_symbol)
-                return self.throwError("TypeError", "Cannot convert a symbol to a string");
-            if (prim.isString()) return prim.asWtf8(self.arena);
-            return prim.toString(self.arena);
-        }
-        if (v.isString()) return v.asWtf8(self.arena);
-        return v.toString(self.arena);
-    }
-
-    /// Like `toStringWtf8`, but publishes the coerced String cell into an
-    /// active `OperandRoots` slot before borrowing its WTF-8 bytes so a later
-    /// callback or allocation cannot collect the backing cell (#1137).
+    /// ToString as canonical WTF-8 bytes (`Value.asWtf8`, which re-encodes a
+    /// flat-latin1 cell), for every site that decodes or slices the coerced
+    /// string. The bytes may be borrowed from the coerced String cell, so the
+    /// cell is published into `slot` -- a slot of an active `OperandRoots`
+    /// frame, see `OperandFrame` -- before they are returned: a later callback
+    /// or allocation would otherwise be free to collect it (#1137). There is
+    /// deliberately no variant without a slot.
     pub fn toStringWtf8RootedIn(self: *Interpreter, allocator: std.mem.Allocator, v: Value, slot: *Value) EvalError![]const u8 {
         const s = try self.toStringValue(v);
         slot.* = s;
         return try s.asWtf8(allocator);
     }
 
-    fn toStringWtf8Rooted(self: *Interpreter, v: Value, slot: *Value) EvalError![]const u8 {
+    pub fn toStringWtf8Rooted(self: *Interpreter, v: Value, slot: *Value) EvalError![]const u8 {
         return self.toStringWtf8RootedIn(self.arena, v, slot);
     }
 
@@ -15516,7 +15535,10 @@ pub const Interpreter = struct {
         if (!this.isObject()) return self.throwError("TypeError", "RegExp.prototype.@@matchAll requires |this| to be an Object");
         const default_ctor = self.env.get("RegExp") orelse return self.throwError("TypeError", "RegExp is not defined");
         const c = try self.speciesConstructor(this, default_ctor, Interpreter.bad_species_this);
-        const flags = try regexpFlagsOf(self, this);
+        var flags_root: OperandFrame(1) = .{};
+        flags_root.enter(self);
+        defer flags_root.leave(self);
+        const flags = try regexpFlagsOf(self, this, flags_root.slot(0));
         const matcher = try self.construct(c, &.{ this, try Value.strAlloc(self.arena, flags) });
         const last_index = toLen(try self.toNumberV(try self.getProperty(this, "lastIndex")));
         try self.setRegExpLikeLastIndex(matcher, @floatFromInt(last_index));
@@ -15541,7 +15563,10 @@ pub const Interpreter = struct {
 
     fn regexpMatch(self: *Interpreter, rx: Value, s: []const u8) EvalError!Value {
         if (!isRegExpObjectValue(rx)) return self.throwError("TypeError", "RegExp.prototype.@@match requires that |this| be an Object");
-        const flags = try regexpFlagsOf(self, rx);
+        var flags_root: OperandFrame(1) = .{};
+        flags_root.enter(self);
+        defer flags_root.leave(self);
+        const flags = try regexpFlagsOf(self, rx, flags_root.slot(0));
         const global = std.mem.indexOfScalar(u8, flags, 'g') != null;
         if (!global) return try self.regexpExecGeneric(rx, s);
         const full_unicode = std.mem.indexOfScalar(u8, flags, 'u') != null or std.mem.indexOfScalar(u8, flags, 'v') != null;
@@ -15572,7 +15597,10 @@ pub const Interpreter = struct {
             if (result.isNull()) return if (arr.asObj().elementsLen() == 0) Value.nul() else arr;
 
             const match_v = try self.getProperty(result, "0");
-            const match_s = try self.toStringWtf8(match_v);
+            var match_s_root: OperandFrame(1) = .{};
+            match_s_root.enter(self);
+            defer match_s_root.leave(self);
+            const match_s = try self.toStringWtf8Rooted(match_v, match_s_root.slot(0));
             try arr.asObj().appendElement(self.arena, try Value.strAlloc(self.arena, match_s));
 
             if (match_s.len == 0) {
@@ -15604,7 +15632,10 @@ pub const Interpreter = struct {
         defer self.gc_operand_roots = replace_roots.previous;
         const functional_replace = replace_value.isCallable();
         const replace_string = if (functional_replace) "" else try self.toStringWtf8Rooted(replace_value, &replace_roots_buf[0]);
-        const flags = try regexpFlagsOf(self, rx);
+        var flags_root: OperandFrame(1) = .{};
+        flags_root.enter(self);
+        defer flags_root.leave(self);
+        const flags = try regexpFlagsOf(self, rx, flags_root.slot(0));
         const global = std.mem.indexOfScalar(u8, flags, 'g') != null;
         const full_unicode = global and (std.mem.indexOfScalar(u8, flags, 'u') != null or std.mem.indexOfScalar(u8, flags, 'v') != null);
 
@@ -15830,7 +15861,10 @@ pub const Interpreter = struct {
 
         const default_ctor = self.env.get("RegExp") orelse Value.undef();
         const ctor = try self.speciesConstructor(rx, default_ctor, Interpreter.bad_species_this);
-        const flags = try regexpFlagsOf(self, rx);
+        var flags_root: OperandFrame(1) = .{};
+        flags_root.enter(self);
+        defer flags_root.leave(self);
+        const flags = try regexpFlagsOf(self, rx, flags_root.slot(0));
         const full_unicode = std.mem.indexOfScalar(u8, flags, 'u') != null or std.mem.indexOfScalar(u8, flags, 'v') != null;
         const scratch = gc_mod.temporaryAllocator(self.arena);
         var flags_stack: [16]u8 = undefined;
@@ -15919,7 +15953,10 @@ pub const Interpreter = struct {
         self.gc_operand_roots = &roots;
         defer self.gc_operand_roots = roots.previous;
         const src = try self.toStringWtf8Rooted(try self.getProperty(this, "source"), &roots_buf[0]);
-        const flags = try regexpFlagsOf(self, this);
+        var flags_root: OperandFrame(1) = .{};
+        flags_root.enter(self);
+        defer flags_root.leave(self);
+        const flags = try regexpFlagsOf(self, this, flags_root.slot(0));
         const out_alloc = gc_mod.temporaryAllocator(self.arena);
         return try Value.strOwned(out_alloc, try std.mem.concat(out_alloc, u8, &.{ "/", src, "/", flags }));
     }
@@ -22418,7 +22455,10 @@ pub const Interpreter = struct {
             const flags_v = try self.getProperty(search, "flags");
             if (flags_v.isUndefined() or flags_v.isNull())
                 return self.throwError("TypeError", "String.prototype.replaceAll called with a RegExp whose flags is undefined or null");
-            const flags_s = try self.toStringWtf8(flags_v);
+            var flags_s_root: OperandFrame(1) = .{};
+            flags_s_root.enter(self);
+            defer flags_s_root.leave(self);
+            const flags_s = try self.toStringWtf8Rooted(flags_v, flags_s_root.slot(0));
             if (std.mem.indexOfScalar(u8, flags_s, 'g') == null)
                 return self.throwError("TypeError", "String.prototype.replaceAll argument must not be a non-global regular expression");
         }
@@ -23073,7 +23113,10 @@ pub const Interpreter = struct {
             // The result is the receiver itself; returning its cell keeps an
             // immutable string from being copied (and never re-encodes a flat one).
             if (len >= target) return try self.stringReceiverValue(s, s_cell);
-            const pad = if (args.len > 1 and !args[1].isUndefined()) try self.toStringWtf8(args[1]) else " ";
+            var pad_root: OperandFrame(1) = .{};
+            pad_root.enter(self);
+            defer pad_root.leave(self);
+            const pad = if (args.len > 1 and !args[1].isUndefined()) try self.toStringWtf8Rooted(args[1], pad_root.slot(0)) else " ";
             const pad_units = utf16LenOfString(pad);
             if (pad_units == 0) return try self.stringReceiverValue(s, s_cell);
             // The result has `target` code units, each at least one byte, so a
@@ -23167,7 +23210,10 @@ pub const Interpreter = struct {
                         try call_args.append(out_alloc, Value.num(@floatFromInt(mstart)));
                         try call_args.append(out_alloc, try Value.strAlloc(self.arena, s));
                         const r = try self.callValue(repl_val, call_args.items);
-                        try buf.appendSlice(out_alloc, try self.toStringWtf8(r));
+                        var text_root: OperandFrame(1) = .{};
+                        text_root.enter(self);
+                        defer text_root.leave(self);
+                        try buf.appendSlice(out_alloc, try self.toStringWtf8Rooted(r, text_root.slot(0)));
                     } else {
                         const groups = try self.regexGroups(re, m);
                         try self.getSubstitution(&buf, out_alloc, template, m.slice, s, mstart, m.captures, groups);
@@ -23384,7 +23430,10 @@ pub const Interpreter = struct {
                     const flags_v = try self.getProperty(regexp, "flags");
                     if (flags_v.isUndefined() or flags_v.isNull())
                         return self.throwError("TypeError", "String.prototype.matchAll called with a RegExp whose flags is undefined or null");
-                    const flags_s = try self.toStringWtf8(flags_v);
+                    var flags_s_root: OperandFrame(1) = .{};
+                    flags_s_root.enter(self);
+                    defer flags_s_root.leave(self);
+                    const flags_s = try self.toStringWtf8Rooted(flags_v, flags_s_root.slot(0));
                     if (std.mem.indexOfScalar(u8, flags_s, 'g') == null)
                         return self.throwError("TypeError", "String.prototype.matchAll argument must not be a non-global regular expression");
                 }
@@ -23401,12 +23450,15 @@ pub const Interpreter = struct {
             }
             // RegExpCreate(regexp, "g"), then Invoke(rx, @@matchAll, « S ») so a
             // replaced/deleted RegExp.prototype[@@matchAll] is honoured.
+            var src_root: OperandFrame(1) = .{};
+            src_root.enter(self);
+            defer src_root.leave(self);
             const src = if (regexp.isObject() and regexp.asObj().behavior.is_regex)
                 regexp.asObj().regexSource()
             else if (regexp.isUndefined())
                 ""
             else
-                try self.toStringWtf8(regexp);
+                try self.toStringWtf8Rooted(regexp, src_root.slot(0));
             const rx = try self.makeRegex(src, "g");
             if (skey) |k| {
                 const m = try self.getProperty(rx, k);
@@ -23421,7 +23473,10 @@ pub const Interpreter = struct {
     /// becomes `new RegExp(String(v))`.
     fn toRegexObject(self: *Interpreter, v: Value) EvalError!*value.Object {
         if (v.isObject() and v.asObj().behavior.is_regex) return v.asObj();
-        const pat = if (v.isUndefined()) "" else try self.toStringWtf8(v);
+        var pat_root: OperandFrame(1) = .{};
+        pat_root.enter(self);
+        defer pat_root.leave(self);
+        const pat = if (v.isUndefined()) "" else try self.toStringWtf8Rooted(v, pat_root.slot(0));
         return (try self.makeRegex(pat, "")).asObj();
     }
 
@@ -23658,7 +23713,10 @@ pub const Interpreter = struct {
                         continue;
                     };
                     const gv = try self.getProperty(groups, template[i + 2 .. close]);
-                    if (!gv.isUndefined()) try self.appendStringSlice(buf, allocator, try self.toStringWtf8(gv));
+                    var text_root: OperandFrame(1) = .{};
+                    text_root.enter(self);
+                    defer text_root.leave(self);
+                    if (!gv.isUndefined()) try self.appendStringSlice(buf, allocator, try self.toStringWtf8Rooted(gv, text_root.slot(0)));
                     i = close;
                 },
                 '0'...'9' => {
@@ -26203,7 +26261,10 @@ fn printFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Va
         // as JavaScriptCore's shell prints it: the host-side conversion recursed
         // into nested arrays with no stack limit, so printing one nested deeply
         // enough (or containing itself) overflowed the native stack (#938).
-        try buf.appendSlice(self.arena, if (a.isString()) try a.asWtf8(self.arena) else try self.toStringWtf8(a));
+        var text_root: OperandFrame(1) = .{};
+        text_root.enter(self);
+        defer text_root.leave(self);
+        try buf.appendSlice(self.arena, if (a.isString()) try a.asWtf8(self.arena) else try self.toStringWtf8Rooted(a, text_root.slot(0)));
     }
     try buf.append(self.arena, '\n');
     return Value.undef();
@@ -29985,13 +30046,20 @@ fn dynamicFunctionFn(comptime kind: DynFnKind) value.NativeFn {
             defer self.env = self.tempEnvRoot(saved_env_root, saved_env);
             var params: std.ArrayListUnmanaged(u8) = .empty;
             var body: []const u8 = "";
+            // The body text is borrowed until the source is assembled below.
+            var body_root: OperandFrame(1) = .{};
+            body_root.enter(self);
+            defer body_root.leave(self);
             if (args.len > 0) {
                 var i: usize = 0;
                 while (i + 1 < args.len) : (i += 1) {
                     if (i != 0) try params.append(self.arena, ',');
-                    try params.appendSlice(self.arena, try self.toStringWtf8(self.tempRoot(roots + i, args[i])));
+                    var text_root: OperandFrame(1) = .{};
+                    text_root.enter(self);
+                    defer text_root.leave(self);
+                    try params.appendSlice(self.arena, try self.toStringWtf8Rooted(self.tempRoot(roots + i, args[i]), text_root.slot(0)));
                 }
-                body = try self.toStringWtf8(self.tempRoot(roots + args.len - 1, args[args.len - 1]));
+                body = try self.toStringWtf8Rooted(self.tempRoot(roots + args.len - 1, args[args.len - 1]), body_root.slot(0));
             }
             // CreateDynamicFunction parses in the constructor's realm, so
             // SyntaxError instances are from that realm too.
@@ -31870,7 +31938,10 @@ fn encodeBase64(allocator: std.mem.Allocator, bytes: []const u8, url: bool, omit
 fn btoaFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const s = try self.toStringWtf8(if (args.len > 0) args[0] else Value.undef());
+    var s_root: OperandFrame(1) = .{};
+    s_root.enter(self);
+    defer s_root.leave(self);
+    const s = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), s_root.slot(0));
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const scratch_alloc = scratch.allocator();
@@ -31903,7 +31974,10 @@ fn btoaFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
 fn atobFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const s = try self.toStringWtf8(if (args.len > 0) args[0] else Value.undef());
+    var s_root: OperandFrame(1) = .{};
+    s_root.enter(self);
+    defer s_root.leave(self);
+    const s = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), s_root.slot(0));
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const res = try decodeBase64(scratch.allocator(), s, false, .loose, std.math.maxInt(usize));
@@ -33074,7 +33148,10 @@ fn canonicalizeLocaleList(self: *Interpreter, v: Value) EvalError!*value.Object 
         if (!ev.isString() and !ev.isObject()) return self.throwError("TypeError", "Intl: locale must be a string or object");
         // An Intl.Locale element contributes its [[Locale]] slot directly (its
         // toString must not be observed).
-        const s = intlLocaleTag(ev) orelse try self.toStringWtf8(ev);
+        var s_root: OperandFrame(1) = .{};
+        s_root.enter(self);
+        defer s_root.leave(self);
+        const s = intlLocaleTag(ev) orelse try self.toStringWtf8Rooted(ev, s_root.slot(0));
         _ = canonical_arena.reset(.retain_capacity);
         const c = try canonicalizeLocaleTagForIntlNaming(self, canonical_arena.allocator(), s, true);
         var duplicate = if (locale_index) |*index|
@@ -33791,7 +33868,10 @@ fn intlBadOptionValue(
 fn dtfGetStr(self: *Interpreter, opts: Value, name: []const u8, allowed: []const []const u8, fallback: ?[]const u8) EvalError!?[]const u8 {
     const v = try self.getProperty(opts, name);
     if (v.isUndefined()) return fallback;
-    const s = try self.toStringWtf8(v);
+    var s_root: OperandFrame(1) = .{};
+    s_root.enter(self);
+    defer s_root.leave(self);
+    const s = try self.toStringWtf8Rooted(v, s_root.slot(0));
     for (allowed) |a| if (std.mem.eql(u8, s, a)) return a;
     return intlBadOptionValue(self, name, allowed, true);
 }
@@ -33801,7 +33881,10 @@ fn dtfGetStr(self: *Interpreter, opts: Value, name: []const u8, allowed: []const
 fn dtfGetStrPlain(self: *Interpreter, opts: Value, name: []const u8, allowed: []const []const u8, fallback: ?[]const u8) EvalError!?[]const u8 {
     const v = try self.getProperty(opts, name);
     if (v.isUndefined()) return fallback;
-    const s = try self.toStringWtf8(v);
+    var s_root: OperandFrame(1) = .{};
+    s_root.enter(self);
+    defer s_root.leave(self);
+    const s = try self.toStringWtf8Rooted(v, s_root.slot(0));
     for (allowed) |a| if (std.mem.eql(u8, s, a)) return a;
     return intlBadOptionValue(self, name, allowed, false);
 }
@@ -33811,7 +33894,10 @@ fn dtfGetStrPlain(self: *Interpreter, opts: Value, name: []const u8, allowed: []
 fn dtfGetType(self: *Interpreter, opts: Value, name: []const u8) EvalError!?[]const u8 {
     const v = try self.getProperty(opts, name);
     if (v.isUndefined()) return null;
-    const s = try self.toStringWtf8(v);
+    var s_root: OperandFrame(1) = .{};
+    s_root.enter(self);
+    defer s_root.leave(self);
+    const s = try self.toStringWtf8Rooted(v, s_root.slot(0));
     // The well-formedness check runs on the raw value (so a non-ASCII char like
     // U+0130 İ rejects); the canonical form is then ASCII-lowercased.
     if (!dtfWellFormedType(s)) return self.throwErrorFmt("RangeError", "{s} is not a well-formed {s} value", .{
@@ -33987,6 +34073,11 @@ fn dtfProcessOptionsKind(self: *Interpreter, raw_in: Value, required: DtfRequire
     // CoerceOptionsToObject: undefined -> none; null -> TypeError; primitive -> boxed.
     const raw: Value = if (raw_in.isUndefined()) Value.undef() else Value.obj(try self.toObject(raw_in));
     var r = DtfOptions{ .time_zone = defaultTimeZoneName() };
+    // `timeZone` is borrowed from its coerced String until `dtfCanonTimeZone`
+    // below replaces it with a canonical name the String does not own.
+    var time_zone_root: OperandFrame(1) = .{};
+    time_zone_root.enter(self);
+    defer time_zone_root.leave(self);
     // Read options only when an options object was supplied; the required/default
     // logic below still runs for `new Intl.DateTimeFormat()` (no options).
     if (raw.isObject()) {
@@ -34000,7 +34091,7 @@ fn dtfProcessOptionsKind(self: *Interpreter, raw_in: Value, required: DtfRequire
         if (!h12v.isUndefined()) r.hour12 = h12v.toBoolean();
         if (try dtfGetStrPlain(self, raw, "hourCycle", &.{ "h11", "h12", "h23", "h24" }, null)) |c| r.hour_cycle = c;
         const tzv = try self.getProperty(raw, "timeZone");
-        if (!tzv.isUndefined()) r.time_zone = try self.toStringWtf8(tzv);
+        if (!tzv.isUndefined()) r.time_zone = try self.toStringWtf8Rooted(tzv, time_zone_root.slot(0));
         if (try dtfGetStrPlain(self, raw, "weekday", &style3, null)) |c| r.weekday = c;
         if (try dtfGetStrPlain(self, raw, "era", &style3, null)) |c| r.era = c;
         if (try dtfGetStrPlain(self, raw, "year", &numeric2, null)) |c| r.year = c;
@@ -34359,7 +34450,10 @@ fn nfProcessOptions(self: *Interpreter, raw_in: Value) EvalError!*value.Object {
         fn str(s: *Interpreter, opts: Value, dst: Interpreter.RootedObject, name: []const u8, allowed: []const []const u8) EvalError!?[]const u8 {
             const v = try s.getProperty(opts, name);
             if (v.isUndefined()) return null;
-            const sval = try s.toStringWtf8(v);
+            var sval_root: OperandFrame(1) = .{};
+            sval_root.enter(s);
+            defer sval_root.leave(s);
+            const sval = try s.toStringWtf8Rooted(v, sval_root.slot(0));
             for (allowed) |a| if (std.mem.eql(u8, sval, a)) {
                 try dst.set(name, try Value.strAlloc(s.arena, a));
                 return a;
@@ -34380,20 +34474,29 @@ fn nfProcessOptions(self: *Interpreter, raw_in: Value) EvalError!*value.Object {
     {
         const lm = try self.getProperty(self.tempRoot(raw_root, raw_value), "localeMatcher");
         if (!lm.isUndefined()) {
-            const s = try self.toStringWtf8(lm);
+            var s_root: OperandFrame(1) = .{};
+            s_root.enter(self);
+            defer s_root.leave(self);
+            const s = try self.toStringWtf8Rooted(lm, s_root.slot(0));
             if (!std.mem.eql(u8, s, "lookup") and !std.mem.eql(u8, s, "best fit")) return self.throwError("RangeError", "invalid value for option localeMatcher");
         }
     }
     const nsv = try self.getProperty(self.tempRoot(raw_root, raw_value), "numberingSystem");
     if (!nsv.isUndefined()) {
-        const ns = try std.ascii.allocLowerString(self.arena, try self.toStringWtf8(nsv));
+        var ns_root: OperandFrame(1) = .{};
+        ns_root.enter(self);
+        defer ns_root.leave(self);
+        const ns = try std.ascii.allocLowerString(self.arena, try self.toStringWtf8Rooted(nsv, ns_root.slot(0)));
         if (!dtfWellFormedType(ns)) return self.throwError("RangeError", "numberingSystem is not a well-formed numbering system value");
         try ro.set("numberingSystem", try Value.strAlloc(self.arena, ns));
     }
     // SetNumberFormatUnitOptions: style, then currency*/unit* (all read).
     const style = (try H.str(self, self.tempRoot(raw_root, raw_value), ro, "style", &.{ "decimal", "percent", "currency", "unit" })) orelse "decimal";
     const cv = try self.getProperty(self.tempRoot(raw_root, raw_value), "currency");
-    const cur_code: ?[]const u8 = if (cv.isUndefined()) null else try self.toStringWtf8(cv);
+    var cur_code_root: OperandFrame(1) = .{};
+    cur_code_root.enter(self);
+    defer cur_code_root.leave(self);
+    const cur_code: ?[]const u8 = if (cv.isUndefined()) null else try self.toStringWtf8Rooted(cv, cur_code_root.slot(0));
     // A present currency is validated regardless of style (IsWellFormedCurrencyCode
     // = exactly three ASCII letters).
     if (cur_code) |code| {
@@ -34402,7 +34505,10 @@ fn nfProcessOptions(self: *Interpreter, raw_in: Value) EvalError!*value.Object {
     const cdisp = try H.str(self, self.tempRoot(raw_root, raw_value), ro, "currencyDisplay", &.{ "code", "symbol", "narrowSymbol", "name" });
     const csign = try H.str(self, self.tempRoot(raw_root, raw_value), ro, "currencySign", &.{ "standard", "accounting" });
     const uv = try self.getProperty(self.tempRoot(raw_root, raw_value), "unit");
-    const unit: ?[]const u8 = if (uv.isUndefined()) null else try self.toStringWtf8(uv);
+    var unit_root: OperandFrame(1) = .{};
+    unit_root.enter(self);
+    defer unit_root.leave(self);
+    const unit: ?[]const u8 = if (uv.isUndefined()) null else try self.toStringWtf8Rooted(uv, unit_root.slot(0));
     const udisp = try H.str(self, self.tempRoot(raw_root, raw_value), ro, "unitDisplay", &.{ "short", "narrow", "long" });
     // A missing currency under style:"currency" is a TypeError (takes precedence
     // over the unit check); a present-but-malformed unit is a RangeError for any
@@ -34446,7 +34552,10 @@ fn nfProcessOptions(self: *Interpreter, raw_in: Value) EvalError!*value.Object {
             const has_fd = ro.value().asObj().getOwn("minimumFractionDigits") != null or ro.value().asObj().getOwn("maximumFractionDigits") != null;
             const rp = try self.getProperty(self.tempRoot(raw_root, raw_value), "roundingPriority");
             if (!rp.isUndefined()) {
-                const rps = try self.toStringWtf8(rp);
+                var rps_root: OperandFrame(1) = .{};
+                rps_root.enter(self);
+                defer rps_root.leave(self);
+                const rps = try self.toStringWtf8Rooted(rp, rps_root.slot(0));
                 if (std.mem.eql(u8, rps, "morePrecision") or std.mem.eql(u8, rps, "lessPrecision"))
                     return self.throwError("TypeError", "roundingIncrement is incompatible with roundingPriority");
             }
@@ -34474,7 +34583,10 @@ fn nfProcessOptions(self: *Interpreter, raw_in: Value) EvalError!*value.Object {
         } else if (!ug.toBoolean()) {
             try ro.set("useGrouping", Value.boolVal(false));
         } else {
-            const s = try self.toStringWtf8(ug);
+            var s_root: OperandFrame(1) = .{};
+            s_root.enter(self);
+            defer s_root.leave(self);
+            const s = try self.toStringWtf8Rooted(ug, s_root.slot(0));
             if (std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "false")) {
                 // The strings "true"/"false" fall back to the default ("auto").
             } else if (std.mem.eql(u8, s, "min2") or std.mem.eql(u8, s, "auto") or std.mem.eql(u8, s, "always")) {
@@ -34651,7 +34763,10 @@ fn prProcessOptions(self: *Interpreter, raw: Value) EvalError!*value.Object {
         fn str(s: *Interpreter, opts: Value, dst: Interpreter.RootedObject, name: []const u8, allowed: []const []const u8) EvalError!?[]const u8 {
             const v = try s.getProperty(opts, name);
             if (v.isUndefined()) return null;
-            const sval = try s.toStringWtf8(v);
+            var sval_root: OperandFrame(1) = .{};
+            sval_root.enter(s);
+            defer sval_root.leave(s);
+            const sval = try s.toStringWtf8Rooted(v, sval_root.slot(0));
             for (allowed) |a| if (std.mem.eql(u8, sval, a)) {
                 try dst.set(name, try Value.strAlloc(s.arena, a));
                 return a;
@@ -34696,7 +34811,10 @@ fn prProcessOptions(self: *Interpreter, raw: Value) EvalError!*value.Object {
             if (has_sd) return self.throwError("TypeError", "roundingIncrement is incompatible with significant-digits options");
             const rp = try self.getProperty(raw, "roundingPriority");
             if (!rp.isUndefined()) {
-                const rps = try self.toStringWtf8(rp);
+                var rps_root: OperandFrame(1) = .{};
+                rps_root.enter(self);
+                defer rps_root.leave(self);
+                const rps = try self.toStringWtf8Rooted(rp, rps_root.slot(0));
                 if (std.mem.eql(u8, rps, "morePrecision") or std.mem.eql(u8, rps, "lessPrecision"))
                     return self.throwError("TypeError", "roundingIncrement is incompatible with roundingPriority");
             }
@@ -34948,7 +35066,10 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
                     // collation: a well-formed Unicode collation type, else RangeError.
                     const cov = try self.getProperty(raw, "collation");
                     if (!cov.isUndefined()) {
-                        const cstr = try std.ascii.allocLowerString(self.arena, try self.toStringWtf8(cov));
+                        var cstr_root: OperandFrame(1) = .{};
+                        cstr_root.enter(self);
+                        defer cstr_root.leave(self);
+                        const cstr = try std.ascii.allocLowerString(self.arena, try self.toStringWtf8Rooted(cov, cstr_root.slot(0)));
                         if (!dtfWellFormedType(cstr)) return self.throwError("RangeError", "collation is not a well-formed collation value");
                         try ro.set("collation", try Value.strAlloc(self.arena, cstr));
                     }
@@ -36707,7 +36828,10 @@ fn collatorOptionsFrom(self: *Interpreter, locales: Value, options: Value) EvalE
         if (!ip.isUndefined()) opts.ignore_punctuation = ip.toBoolean();
         const collation = try self.getProperty(raw, "collation");
         if (!collation.isUndefined()) {
-            const cstr = try std.ascii.allocLowerString(self.arena, try self.toStringWtf8(collation));
+            var cstr_root: OperandFrame(1) = .{};
+            cstr_root.enter(self);
+            defer cstr_root.leave(self);
+            const cstr = try std.ascii.allocLowerString(self.arena, try self.toStringWtf8Rooted(collation, cstr_root.slot(0)));
             if (!dtfWellFormedType(cstr)) return self.throwError("RangeError", "collation is not a well-formed collation value");
             if (collatorCollationSupported(locale, cstr)) opts.collation = .fromString(cstr);
         }
@@ -39425,7 +39549,10 @@ fn intlDisplayNamesOfFn(ctx: *anyopaque, this: Value, args: []const Value) value
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject()) return self.throwError("TypeError", "Intl.DisplayNames.prototype.of on incompatible receiver");
     const data = this.asObj().intlDisplayNamesData() orelse return self.throwError("TypeError", "Intl.DisplayNames.prototype.of on incompatible receiver");
-    const code = try self.toStringWtf8(if (args.len > 0) args[0] else Value.undef());
+    var code_root: OperandFrame(1) = .{};
+    code_root.enter(self);
+    defer code_root.leave(self);
+    const code = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), code_root.slot(0));
     var scratch = std.heap.ArenaAllocator.init(self.scratch_allocator orelse gc_mod.temporaryAllocator(self.arena));
     defer scratch.deinit();
     const scratch_allocator = scratch.allocator();
@@ -39658,7 +39785,10 @@ fn rtfPolishUnitName(unit: []const u8, style: []const u8, category: []const u8) 
 fn rtfCompute(self: *Interpreter, allocator: std.mem.Allocator, this: Value, args: []const Value) value.HostError!RtfResult {
     const valnum = try self.toNumberV(if (args.len > 0) args[0] else Value.undef());
     if (!std.math.isFinite(valnum)) return self.throwError("RangeError", "value must be finite");
-    const unit_s = try self.toStringWtf8(if (args.len > 1) args[1] else Value.undef());
+    var unit_s_root: OperandFrame(1) = .{};
+    unit_s_root.enter(self);
+    defer unit_s_root.leave(self);
+    const unit_s = try self.toStringWtf8Rooted(if (args.len > 1) args[1] else Value.undef(), unit_s_root.slot(0));
     const info = rtfUnitInfo(unit_s) orelse return self.throwErrorFmt("RangeError", "invalid unit '{s}'", .{unit_s});
 
     const data = this.asObj().intlRelativeTimeFormatData() orelse
@@ -40048,7 +40178,10 @@ fn intlSupportedLocalesOfFn(comptime service: []const u8) value.NativeFn {
                 const opts: Value = Value.obj(try self.toObject(args[1]));
                 const lm = try self.getProperty(opts, "localeMatcher");
                 if (!lm.isUndefined()) {
-                    const s = try self.toStringWtf8(lm);
+                    var s_root: OperandFrame(1) = .{};
+                    s_root.enter(self);
+                    defer s_root.leave(self);
+                    const s = try self.toStringWtf8Rooted(lm, s_root.slot(0));
                     if (!std.mem.eql(u8, s, "lookup") and !std.mem.eql(u8, s, "best fit")) return self.throwError("RangeError", "invalid value for option localeMatcher");
                 }
             }
@@ -41889,7 +42022,10 @@ fn regexpStringIterNext(ctx: *anyopaque, this: Value, args: []const Value) value
     }
     // Global: a zero-length match would otherwise stall lastIndex; bump it past
     // the current position (honouring surrogate pairs under the `u`/`v` flag).
-    const match_str = try self.toStringWtf8(try self.getProperty(match, "0"));
+    var match_str_root: OperandFrame(1) = .{};
+    match_str_root.enter(self);
+    defer match_str_root.leave(self);
+    const match_str = try self.toStringWtf8Rooted(try self.getProperty(match, "0"), match_str_root.slot(0));
     if (match_str.len == 0) {
         const this_index = toLen(try self.toNumberV(try self.getProperty(matcher, "lastIndex")));
         // AdvanceStringIndex reads the string only for a unicode matcher.
@@ -43297,9 +43433,12 @@ fn pristineRegExpFlagsMask(o: *value.Object) ?usize {
 /// ToString(Get(rx, "flags")), as the RegExp built-ins read it, without the
 /// nine getter calls and the string they build while that read can only
 /// reach the built-in accessors.
-fn regexpFlagsOf(self: *Interpreter, rx: Value) EvalError![]const u8 {
+///
+/// A custom `flags` value is borrowed from its coerced String; `slot` is the
+/// caller's operand-root slot keeping that String alive while the text is read.
+fn regexpFlagsOf(self: *Interpreter, rx: Value, slot: *Value) EvalError![]const u8 {
     if (rx.isObject()) if (pristineRegExpFlagsMask(rx.asObj())) |mask| return regexp_flags_texts[mask];
-    return self.toStringWtf8(try self.getProperty(rx, "flags"));
+    return self.toStringWtf8Rooted(try self.getProperty(rx, "flags"), slot);
 }
 
 fn regexFlagsGetter(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -43340,7 +43479,10 @@ fn regexProtoMethod(comptime name: []const u8) value.NativeFn {
                 // fast-path guard). Otherwise honor the overridden exec via generic.
                 if (self.regexpHasBuiltinExec(this))
                     return Value.boolVal(try self.regexpTestBuiltin(this.asObj(), str_src));
-                const r = try self.regexpExecGeneric(this, try self.toStringWtf8(str_src));
+                var r_root: OperandFrame(1) = .{};
+                r_root.enter(self);
+                defer r_root.leave(self);
+                const r = try self.regexpExecGeneric(this, try self.toStringWtf8Rooted(str_src, r_root.slot(0)));
                 return Value.boolVal(!r.isNull());
             }
             if (!this.isObject() or !this.asObj().behavior.is_regex) {
@@ -54020,7 +54162,10 @@ fn urlHashSetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
     if (!this.isObject() or !this.asObj().hasPrivateBrand(url_receiver_brand))
         return self.throwError("TypeError", "URL setter requires a URL receiver");
     var p = urlLoad(this.asObj());
-    var v = try self.toStringWtf8(if (args.len > 0) args[0] else Value.undef());
+    var v_root: OperandFrame(1) = .{};
+    v_root.enter(self);
+    defer v_root.leave(self);
+    var v = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), v_root.slot(0));
     if (v.len > 0 and v[0] == '#') v = v[1..];
     var scratch = self.stringScratch();
     defer scratch.deinit();
@@ -54062,7 +54207,10 @@ fn urlSetter(comptime which: []const u8) value.NativeFn {
                 return self.throwError("TypeError", "URL setter requires a URL receiver");
             const o = this.asObj();
             var p = urlLoad(o);
-            const val = try self.toStringWtf8(if (args.len > 0) args[0] else Value.undef());
+            var val_root: OperandFrame(1) = .{};
+            val_root.enter(self);
+            defer val_root.leave(self);
+            const val = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), val_root.slot(0));
             const special = urlIsSpecialScheme(p.scheme);
             const enc = struct {
                 fn f(s: *Interpreter, in: []const u8, set: UrlEncSet) EvalError![]const u8 {
@@ -54477,7 +54625,10 @@ fn eventConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'Event': Please use the 'new' operator");
     if (args.len == 0) return self.throwError("TypeError", "Failed to construct 'Event': 1 argument required, but only 0 present.");
-    const ty = try self.toStringWtf8(args[0]);
+    var ty_root: OperandFrame(1) = .{};
+    ty_root.enter(self);
+    defer ty_root.leave(self);
+    const ty = try self.toStringWtf8Rooted(args[0], ty_root.slot(0));
     var bubbles = false;
     var cancelable = false;
     var composed = false;
@@ -54507,7 +54658,10 @@ fn customEventConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) v
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'CustomEvent': Please use the 'new' operator");
     if (args.len == 0) return self.throwError("TypeError", "Failed to construct 'CustomEvent': 1 argument required, but only 0 present.");
-    const ty = try self.toStringWtf8(args[0]);
+    var ty_root: OperandFrame(1) = .{};
+    ty_root.enter(self);
+    defer ty_root.leave(self);
+    const ty = try self.toStringWtf8Rooted(args[0], ty_root.slot(0));
     var bubbles = false;
     var cancelable = false;
     var composed = false;
@@ -56537,7 +56691,10 @@ fn blobConcatParts(self: *Interpreter, parts_v: Value) EvalError![]u8 {
         } else if (bufferSourceBytes(part)) |b| {
             try out.appendSlice(self.arena, b);
         } else {
-            try out.appendSlice(self.arena, try wtf8ToUtf8Bytes(self.arena, try self.toStringWtf8(part)));
+            var text_root: OperandFrame(1) = .{};
+            text_root.enter(self);
+            defer text_root.leave(self);
+            try out.appendSlice(self.arena, try wtf8ToUtf8Bytes(self.arena, try self.toStringWtf8Rooted(part, text_root.slot(0))));
         }
     }
     return out.items;
@@ -56674,7 +56831,10 @@ fn fileConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'File': Please use the 'new' operator");
     if (args.len < 2) return self.throwError("TypeError", "Failed to construct 'File': 2 arguments required");
     const bytes = try blobConcatParts(self, args[0]);
-    const name = try wtf8ToUtf8Bytes(self.arena, try self.toStringWtf8(args[1]));
+    var name_root: OperandFrame(1) = .{};
+    name_root.enter(self);
+    defer name_root.leave(self);
+    const name = try wtf8ToUtf8Bytes(self.arena, try self.toStringWtf8Rooted(args[1], name_root.slot(0)));
     var ty: []const u8 = "";
     var last_mod: f64 = 0;
     if (args.len > 2 and args[2].isObject()) {
@@ -57894,7 +58054,10 @@ fn readableStreamConsumeInner(
 // Rbody(ArrayBuffer|ReadableStream|null)/RbodyUsed. Request state: \x00Qurl/Qmethod/Qheaders/
 // Qbody/QbodyUsed + the request-init string slots (cache/credentials/…).
 const BodyExtract = struct { bytes: ?[]const u8, stream: ?Value = null, ctype: ?[]const u8 };
-fn fetchExtractBody(self: *Interpreter, body_v: Value) EvalError!BodyExtract {
+/// A String body is returned as bytes borrowed from the coerced String cell;
+/// `text_slot` is the caller's operand-root slot that keeps the cell alive
+/// until the caller has stored the body.
+fn fetchExtractBody(self: *Interpreter, body_v: Value, text_slot: *Value) EvalError!BodyExtract {
     if (body_v.isUndefined() or body_v.isNull()) return .{ .bytes = null, .ctype = null };
     if (rsIsStream(body_v)) return .{ .bytes = null, .stream = body_v, .ctype = null };
     if (blobIsBlob(body_v)) {
@@ -57907,7 +58070,7 @@ fn fetchExtractBody(self: *Interpreter, body_v: Value) EvalError!BodyExtract {
         return .{ .bytes = try uspToString(self, body_v), .ctype = "application/x-www-form-urlencoded;charset=UTF-8" };
     }
     if (bufferSourceBytes(body_v)) |b| return .{ .bytes = b, .ctype = null };
-    return .{ .bytes = try wtf8ToUtf8Bytes(self.arena, try self.toStringWtf8(body_v)), .ctype = "text/plain;charset=UTF-8" };
+    return .{ .bytes = try wtf8ToUtf8Bytes(self.arena, try self.toStringWtf8Rooted(body_v, text_slot)), .ctype = "text/plain;charset=UTF-8" };
 }
 fn fetchMakeHeaders(self: *Interpreter, init_v: Value, guard: fetch_headers.Guard) EvalError!*value.Object {
     const created = try fetchHeadersCreateEmptyGuarded(self, guard);
@@ -58089,18 +58252,23 @@ fn responseConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     const body_v = if (args.len > 0) args[0] else Value.undef();
     var status: f64 = 200;
     var status_text: []const u8 = "";
+    // Slot 0 owns the statusText String, slot 1 a body String, until
+    // `responseMake` has copied both into the Response.
+    var text_roots: OperandFrame(2) = .{};
+    text_roots.enter(self);
+    defer text_roots.leave(self);
     var headers_init: Value = Value.undef();
     if (args.len > 1 and args[1].isObject()) {
         const sv = try self.getProperty(args[1], "status");
         if (!sv.isUndefined()) status = try self.toNumberV(sv);
         const stv = try self.getProperty(args[1], "statusText");
-        if (!stv.isUndefined()) status_text = try self.toStringWtf8(stv);
+        if (!stv.isUndefined()) status_text = try self.toStringWtf8Rooted(stv, text_roots.slot(0));
         headers_init = try self.getProperty(args[1], "headers");
     }
     if (status < 200 or status > 599) return self.throwError("RangeError", "Failed to construct 'Response': The status provided is outside the range [200, 599].");
     const st: u32 = @intFromFloat(status);
     const headers = try fetchMakeHeaders(self, headers_init, .response);
-    const be = try fetchExtractBody(self, body_v);
+    const be = try fetchExtractBody(self, body_v, text_roots.slot(1));
     if ((be.bytes != null or be.stream != null) and (st == 204 or st == 205 or st == 304))
         return self.throwError("TypeError", "Response with null body status cannot have body");
     try responseApplyBodyCT(self, headers, be);
@@ -58178,15 +58346,21 @@ fn responseJsonStaticFn(ctx: *anyopaque, this: Value, args: []const Value) value
     const stringify = try self.getProperty(json, "stringify");
     const jstr = try self.callValue(stringify, &.{if (args.len > 0) args[0] else Value.undef()});
     if (jstr.isUndefined()) return self.throwError("TypeError", "The data is not JSON serializable");
-    const bytes = try wtf8ToUtf8Bytes(self.arena, try self.toStringWtf8(jstr));
+    var bytes_root: OperandFrame(1) = .{};
+    bytes_root.enter(self);
+    defer bytes_root.leave(self);
+    const bytes = try wtf8ToUtf8Bytes(self.arena, try self.toStringWtf8Rooted(jstr, bytes_root.slot(0)));
     var status: u32 = 200;
     var status_text: []const u8 = "";
+    var status_text_root: OperandFrame(1) = .{};
+    status_text_root.enter(self);
+    defer status_text_root.leave(self);
     var headers_init: Value = Value.undef();
     if (args.len > 1 and args[1].isObject()) {
         const sv = try self.getProperty(args[1], "status");
         if (!sv.isUndefined()) status = @intFromFloat(try self.toNumberV(sv));
         const stv = try self.getProperty(args[1], "statusText");
-        if (!stv.isUndefined()) status_text = try self.toStringWtf8(stv);
+        if (!stv.isUndefined()) status_text = try self.toStringWtf8Rooted(stv, status_text_root.slot(0));
         headers_init = try self.getProperty(args[1], "headers");
     }
     const headers = try fetchMakeHeaders(self, headers_init, .response);
@@ -58197,7 +58371,10 @@ fn responseJsonStaticFn(ctx: *anyopaque, this: Value, args: []const Value) value
 fn responseRedirectStaticFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const url_raw = try self.toStringWtf8(if (args.len > 0) args[0] else Value.undef());
+    var url_raw_root: OperandFrame(1) = .{};
+    url_raw_root.enter(self);
+    defer url_raw_root.leave(self);
+    const url_raw = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), url_raw_root.slot(0));
     const parsed = (try urlParse(self.arena, url_raw, null)) orelse return self.throwError("TypeError", "Failed to execute 'redirect' on 'Response': Invalid URL");
     const url = try urlSerialize(self.arena, parsed, false);
     var status: u32 = 302;
@@ -58217,7 +58394,10 @@ fn requestByteString(self: *Interpreter, input: Value) EvalError![]const u8 {
     return string.asWtf8(self.arena);
 }
 fn requestEnum(self: *Interpreter, input: Value, comptime member: []const u8, comptime allowed: anytype) EvalError![]const u8 {
-    const string = try self.toStringWtf8(input);
+    var string_root: OperandFrame(1) = .{};
+    string_root.enter(self);
+    defer string_root.leave(self);
+    const string = try self.toStringWtf8Rooted(input, string_root.slot(0));
     inline for (allowed) |candidate| if (std.mem.eql(u8, string, candidate)) return candidate;
     return self.throwError("TypeError", "Invalid RequestInit " ++ member);
 }
@@ -58265,6 +58445,11 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
     var mode: []const u8 = "cors";
     var redirect: []const u8 = "follow";
     var integrity: []const u8 = "";
+    // Slot 0 owns a coerced `integrity` String, slot 1 a String body, until
+    // the Request below has copied them.
+    var request_text_roots: OperandFrame(2) = .{};
+    request_text_roots.enter(self);
+    defer request_text_roots.leave(self);
     var keepalive = false;
     var referrer: []const u8 = "about:client";
     var referrer_policy: []const u8 = "";
@@ -58316,7 +58501,7 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
         const bv = try self.getProperty(init, "body");
         if (!bv.isUndefined()) {
             init_nonempty = true;
-            if (!bv.isNull()) body_override = try fetchExtractBody(self, bv);
+            if (!bv.isNull()) body_override = try fetchExtractBody(self, bv, request_text_roots.slot(1));
         }
         const cv = try self.getProperty(init, "cache");
         if (!cv.isUndefined()) {
@@ -58344,7 +58529,7 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
         const iv = try self.getProperty(init, "integrity");
         if (!iv.isUndefined()) {
             init_nonempty = true;
-            integrity = try self.toStringWtf8(iv);
+            integrity = try self.toStringWtf8Rooted(iv, request_text_roots.slot(0));
         }
         const kv = try self.getProperty(init, "keepalive");
         if (!kv.isUndefined()) {
@@ -58451,8 +58636,8 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
         return self.throwError("TypeError", "Request with GET/HEAD method cannot have body");
     const using_inherited_body = body_override == null and !inherited_body.isUndefined() and !inherited_body.isNull();
     const be = if (body_override) |configured| configured else if (!inherited_body.isUndefined()) blk: {
-        break :blk try fetchExtractBody(self, inherited_body);
-    } else try fetchExtractBody(self, Value.undef());
+        break :blk try fetchExtractBody(self, inherited_body, request_text_roots.slot(1));
+    } else try fetchExtractBody(self, Value.undef(), request_text_roots.slot(1));
     if (body_override != null and be.stream != null) {
         const stream = be.stream.?.asObj();
         if (keepalive) return self.throwError("TypeError", "keepalive Request cannot use a ReadableStream body");
@@ -59614,7 +59799,10 @@ fn symbolForFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErro
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     // `key` is ToString(arg) — honoring a `{toString}`/`{valueOf}` object and
     // throwing for a Symbol — not the raw default stringification.
-    const key = if (args.len > 0) try self.toStringWtf8(args[0]) else "undefined";
+    var key_root: OperandFrame(1) = .{};
+    key_root.enter(self);
+    defer key_root.leave(self);
+    const key = if (args.len > 0) try self.toStringWtf8Rooted(args[0], key_root.slot(0)) else "undefined";
     return symbolForKey(self, key);
 }
 

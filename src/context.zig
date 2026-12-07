@@ -50029,6 +50029,144 @@ fn multiArgToStringWtf8SurvivesGc(allocator: std.mem.Allocator) anyerror!void {
     try std.testing.expect(ctx.runtimeHeapAccounting().collections > before);
 }
 
+test "toStringWtf8 builtins keep the coerced string alive until they have read it" {
+    try runAllocationHeavyWitness(coercedStringSurvivesUntilRead);
+}
+
+fn coercedStringSurvivesUntilRead(allocator: std.mem.Allocator) anyerror!void {
+    // Each builtin coerces an argument to a string and borrows its bytes. The
+    // coerced string is a fresh cell that nothing else holds, so unless the
+    // builtin publishes it, a collection before the last read frees the bytes
+    // it goes on to use (#1137). Two shapes are exercised: more user code
+    // between the borrow and the read (a later coercion or option getter that
+    // floods the heap), and an allocation of the builtin's own, repeated until
+    // collections have landed inside that window.
+    //
+    // A Debug build rarely shows the fault: the conservative native-stack scan
+    // finds a stale copy of the string in a dead frame slot and keeps it. The
+    // optimized build has no such copy; before the callers were rooted this
+    // witness failed there.
+    const ctx = try Context.createWith(allocator, .{
+        .enable_gc = true,
+        .enable_jit = false,
+        .heap_limit_bytes = 4 * 1024 * 1024,
+    });
+    defer ctx.destroy();
+
+    const before = ctx.runtimeHeapAccounting().collections;
+    const verdict = try ctx.evaluate(
+        \\function churn() { var junk; for (var i = 0; i < 400; i++) junk = "z".repeat(4500 + (i % 13)) + i; }
+        \\function pressure() { churn(); churn(); }
+        \\function fresh(prefix) { return prefix + "a".repeat(2500) + String(Date.now() % 1); }
+        \\function freshShort(text) { return (text + "#".repeat(600)).slice(0, text.length) + String(Date.now() % 1).slice(1); }
+        \\var failed = [];
+        \\function attempt(name, body) {
+        \\  try { if (!body()) failed.push(name); }
+        \\  catch (e) { failed.push(name + " threw " + e.name + ": " + String(e.message).slice(0, 48)); }
+        \\}
+        \\function repeated(name, body) {
+        \\  attempt(name, function () { for (var round = 0; round < 300; round++) if (!body(round)) return false; return true; });
+        \\}
+        \\
+        \\// --- user code between the borrow and the read
+        \\var digits = "1234567890".repeat(30);
+        \\attempt("parseInt", function () {
+        \\  return String(parseInt(
+        \\    { toString() { return ("7" + digits + "x").slice(0, 16); } },
+        \\    { valueOf() { pressure(); return 10; } })) === "7123456789012345";
+        \\});
+        \\if (typeof Intl === "object") {
+        \\  attempt("NumberFormat currency", function () {
+        \\    return new Intl.NumberFormat("en-US", {
+        \\      style: "currency",
+        \\      currency: { toString() { return freshShort("EUR"); } },
+        \\      get currencyDisplay() { pressure(); return "code"; },
+        \\    }).resolvedOptions().currency === "EUR";
+        \\  });
+        \\  attempt("NumberFormat unit", function () {
+        \\    return new Intl.NumberFormat("en-US", {
+        \\      style: "unit",
+        \\      unit: { toString() { return freshShort("kilometer"); } },
+        \\      get unitDisplay() { pressure(); return "long"; },
+        \\    }).resolvedOptions().unit === "kilometer";
+        \\  });
+        \\  attempt("DateTimeFormat timeZone", function () {
+        \\    return new Intl.DateTimeFormat("en-US", {
+        \\      timeZone: { toString() { return freshShort("UTC"); } },
+        \\      get weekday() { pressure(); return "long"; },
+        \\    }).resolvedOptions().timeZone === "UTC";
+        \\  });
+        \\}
+        \\attempt("Event type", function () {
+        \\  var event = new Event({ toString() { return fresh("ev"); } }, { get bubbles() { pressure(); return true; } });
+        \\  return event.type === fresh("ev") && event.bubbles === true;
+        \\});
+        \\attempt("CustomEvent type", function () {
+        \\  var event = new CustomEvent({ toString() { return fresh("cu"); } }, { get detail() { pressure(); return 7; } });
+        \\  return event.type === fresh("cu") && event.detail === 7;
+        \\});
+        \\attempt("Response statusText", function () {
+        \\  return new Response("body", {
+        \\    statusText: { toString() { return fresh("st"); } },
+        \\    get headers() { pressure(); return undefined; },
+        \\  }).statusText === fresh("st");
+        \\});
+        \\attempt("Response.json statusText", function () {
+        \\  return Response.json({ a: 1 }, {
+        \\    statusText: { toString() { return fresh("js"); } },
+        \\    get headers() { pressure(); return undefined; },
+        \\  }).statusText === fresh("js");
+        \\});
+        \\attempt("Request integrity", function () {
+        \\  return new Request("https://example.com/", {
+        \\    integrity: { toString() { return fresh("sha"); } },
+        \\    get keepalive() { pressure(); return false; },
+        \\  }).integrity === fresh("sha");
+        \\});
+        \\attempt("File name", function () {
+        \\  return new File(["x"], { toString() { return fresh("name"); } }, { get type() { pressure(); return "text/plain"; } }).name === fresh("name");
+        \\});
+        \\attempt("Function constructor", function () {
+        \\  var made = new Function(
+        \\    { toString() { return "a /* " + fresh("p") + " */"; } },
+        \\    { toString() { pressure(); return "b"; } },
+        \\    { toString() { pressure(); return "return a + b + '" + fresh("body") + "';"; } });
+        \\  return made(1, 2) === "3" + fresh("body");
+        \\});
+        \\
+        \\// --- only the builtin's own allocations between the borrow and the read
+        \\var b64 = "QUJD".repeat(700);
+        \\repeated("btoa", function (round) {
+        \\  return btoa({ toString() { return fresh("b" + round); } }) === btoa(fresh("b" + round));
+        \\});
+        \\repeated("atob", function (round) {
+        \\  return atob({ toString() { return b64 + "QUJD".repeat(round % 7); } }).length === 2100 + 3 * (round % 7);
+        \\});
+        \\repeated("padStart", function (round) {
+        \\  var padded = "x".padStart(6001, { toString() { return fresh("p" + (round % 10)); } });
+        \\  return padded.length === 6001 && padded.slice(0, 2503) === fresh("p" + (round % 10)).slice(0, 2503);
+        \\});
+        \\repeated("Symbol.for", function (round) {
+        \\  return Symbol.for({ toString() { return fresh("s" + (round % 5)); } }) === Symbol.for(fresh("s" + (round % 5)));
+        \\});
+        \\repeated("JSON.rawJSON", function (round) {
+        \\  return JSON.rawJSON({ toString() { return JSON.stringify(fresh("r" + round)); } }).rawJSON === JSON.stringify(fresh("r" + round));
+        \\});
+        \\repeated("URL hash setter", function (round) {
+        \\  var url = new URL("https://example.com/");
+        \\  url.hash = { toString() { return fresh("h" + round); } };
+        \\  return url.hash === "#" + fresh("h" + round);
+        \\});
+        \\
+        \\failed.length === 0 ? "ok" : failed.join(" | ");
+    );
+    std.testing.expectEqualStrings("ok", verdict.asStr()) catch |err| {
+        std.debug.print("borrowed string not kept by: {s}\n", .{verdict.asStr()});
+        return err;
+    };
+    try std.testing.expect(ctx.runtimeHeapAccounting().collections > before);
+}
+
 test "error objects release their stack frames when collected" {
     try runAllocationHeavyWitness(errorStackFramesAreReclaimed);
 }
