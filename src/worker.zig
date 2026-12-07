@@ -12,9 +12,11 @@
 //! serialized bytes (process-allocator-owned) and retained SAB storage.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const runtime_threads = @import("runtime_threads.zig");
 const io_compat = @import("io_compat.zig");
 const gc_mod = @import("gc.zig");
+const strcell = @import("strcell.zig");
 const value = @import("value.zig");
 const interp = @import("interpreter.zig");
 const ContextMod = @import("context.zig");
@@ -24,7 +26,7 @@ const jsthread = @import("jsthread.zig");
 
 const Context = ContextMod.Context;
 const Value = value.Value;
-const alloc = std.heap.page_allocator;
+const alloc = if (builtin.link_libc) std.heap.c_allocator else std.heap.smp_allocator;
 const channel_queue_reserve_granularity = 64;
 
 /// Stable inspector identity is process-wide and never derived from a Worker
@@ -273,11 +275,25 @@ const InspectorEventQueue = struct {
     head: usize = 0,
     closed: bool = false,
 
+    fn compactLocked(q: *InspectorEventQueue) void {
+        if (q.head == 0) return;
+        const live = q.items.items.len - q.head;
+        if (live == 0) {
+            q.items.clearRetainingCapacity();
+            q.head = 0;
+            return;
+        }
+        std.mem.copyForwards(InspectorEvent, q.items.items[0..live], q.items.items[q.head..]);
+        q.items.shrinkRetainingCapacity(live);
+        q.head = 0;
+    }
+
     fn push(q: *InspectorEventQueue, event: InspectorEvent) !void {
         const io = agent.engineIo();
         q.mutex.lockUncancelable(io);
         defer q.mutex.unlock(io);
         if (q.closed) return error.Closed;
+        if (q.items.items.len == q.items.capacity and q.head > 0) q.compactLocked();
         try q.items.append(alloc, event);
         q.cond.signal(io);
     }
@@ -408,11 +424,25 @@ const InspectorCommandQueue = struct {
     pending: std.atomic.Value(u32) = .init(0),
     closed: bool = false,
 
+    fn compactLocked(q: *InspectorCommandQueue) void {
+        if (q.head == 0) return;
+        const live = q.items.items.len - q.head;
+        if (live == 0) {
+            q.items.clearRetainingCapacity();
+            q.head = 0;
+            return;
+        }
+        std.mem.copyForwards(InspectorCommand, q.items.items[0..live], q.items.items[q.head..]);
+        q.items.shrinkRetainingCapacity(live);
+        q.head = 0;
+    }
+
     fn push(q: *InspectorCommandQueue, command: InspectorCommand) !void {
         const io = agent.engineIo();
         q.mutex.lockUncancelable(io);
         defer q.mutex.unlock(io);
         if (q.closed) return error.Closed;
+        if (q.items.items.len == q.items.capacity and q.head > 0) q.compactLocked();
         try q.items.append(alloc, command);
         _ = q.pending.fetchAdd(1, .release);
         q.cond.signal(io);
@@ -1158,6 +1188,8 @@ fn workerMain(w: *Worker) void {
     };
     const gc_saved = gc_mod.setActiveContext(ctx);
     defer gc_mod.restoreActiveContext(gc_saved);
+    const sa_saved = strcell.setActiveArena(ctx.arena());
+    defer _ = strcell.setActiveArena(sa_saved);
     if (w.inspector_backend != null) ctx.initCApiRef();
     defer {
         if (w.inspector_backend != null) std.debug.assert(ctx.releaseCApiRef());
@@ -1197,14 +1229,34 @@ fn workerMain(w: *Worker) void {
         };
         defer alloc.free(bytes);
         var machine = ctx.interpreter();
-        defer machine.deinit();
-        const data = structured_clone.deserialize(&machine, bytes) catch continue;
-        const handler = machine.getProperty(Value.obj(ctx.global_object), "onmessage") catch continue;
-        if (!handler.isObject()) continue;
-        const event = machine.newObject() catch continue;
-        machine.setProp(event.asObj(), "data", data) catch continue;
-        _ = machine.callValueWithThis(handler, &.{event}, Value.undef()) catch {};
-        machine.drainAgentCheckpoint() catch return;
+        ctx.pushActiveInterpreter(&machine) catch {
+            machine.deinit();
+            continue;
+        };
+        {
+            defer ctx.popActiveInterpreter(&machine);
+            const root_mark = machine.gc_temp_roots.items.len;
+            defer machine.restoreTempRoots(root_mark);
+            const data = structured_clone.deserialize(&machine, bytes) catch continue;
+            const data_root = machine.pushTempRoot(data) catch continue;
+            const handler = machine.getProperty(Value.obj(ctx.global_object), "onmessage") catch continue;
+            if (!handler.isObject()) continue;
+            const handler_root = machine.pushTempRoot(handler) catch continue;
+            const event = machine.newObject() catch continue;
+            const event_root = machine.pushTempRoot(event) catch continue;
+            machine.setProp(
+                machine.tempRoot(event_root, event).asObj(),
+                "data",
+                machine.tempRoot(data_root, data),
+            ) catch continue;
+            _ = machine.callValueWithThis(
+                machine.tempRoot(handler_root, handler),
+                &.{machine.tempRoot(event_root, event)},
+                Value.undef(),
+            ) catch {};
+            machine.drainAgentCheckpoint() catch return;
+        }
+        ctx.collectQuiescentGarbage();
     }
 }
 

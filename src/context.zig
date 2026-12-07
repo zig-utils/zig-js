@@ -9117,7 +9117,7 @@ pub const Context = struct {
     /// A full collection that leaves a large fragmented or retained slab suffix
     /// schedules one guarded moving pass and records whether the same movement
     /// gates accepted it.
-    fn collectQuiescentGarbage(self: *Context) void {
+    pub fn collectQuiescentGarbage(self: *Context) void {
         const h = self.gc orelse return;
         if (self.hasRunningJsThreads()) return;
         if (self.gc_par_collector.load(.acquire) != null) return;
