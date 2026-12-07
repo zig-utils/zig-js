@@ -7,25 +7,8 @@ const std = @import("std");
 const data = @import("unicode_idna_data.zig");
 const unicode_normalize = @import("unicode_normalize.zig");
 
-const Lookup = union(enum) { keep, ignored, disallowed, mapped: []const u21 };
-
-fn lookup(cp: u21) Lookup {
-    var lo: usize = 0;
-    var hi: usize = data.entries.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        const e = data.entries[mid];
-        if (cp < e.lo) {
-            hi = mid;
-        } else if (cp > e.hi) {
-            lo = mid + 1;
-        } else return switch (e.action) {
-            .mapped => .{ .mapped = data.map_data[e.off .. e.off + e.len] },
-            .ignored => .ignored,
-            .disallowed => .disallowed,
-        };
-    }
-    return .keep; // not listed → valid, kept as-is
+fn lookup(cp: u21) data.Lookup {
+    return data.lookup(cp);
 }
 
 // RFC 3492 Bootstring parameters for Punycode.
@@ -158,30 +141,15 @@ fn validXnLabel(arena: std.mem.Allocator, puny: []const u8, is_bidi: bool) !bool
 }
 
 fn isMark(cp: u21) bool {
-    var lo: usize = 0;
-    var hi: usize = data.mark_ranges.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        const r = data.mark_ranges[mid];
-        if (cp < r.lo) hi = mid else if (cp > r.hi) lo = mid + 1 else return true;
-    }
-    return false;
+    return data.isMark(cp);
 }
 
 fn isVirama(cp: u21) bool {
-    for (data.virama) |v| if (v == cp) return true;
-    return false;
+    return data.isVirama(cp);
 }
 
 fn joinType(cp: u21) ?data.JoinType {
-    var lo: usize = 0;
-    var hi: usize = data.join_ranges.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        const r = data.join_ranges[mid];
-        if (cp < r.lo) hi = mid else if (cp > r.hi) lo = mid + 1 else return r.jt;
-    }
-    return null;
+    return data.joinType(cp);
 }
 
 /// UTS-46 label validity (the subset the URL host parser needs, CheckHyphens
@@ -233,14 +201,7 @@ fn validateLabel(cps: []const u21) bool {
 }
 
 fn bidiClass(cp: u21) data.BidiClass {
-    var lo: usize = 0;
-    var hi: usize = data.bidi_ranges.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        const r = data.bidi_ranges[mid];
-        if (cp < r.lo) hi = mid else if (cp > r.hi) lo = mid + 1 else return r.bc;
-    }
-    return .l; // unlisted → L (the default)
+    return data.bidiClass(cp);
 }
 
 /// RFC 5893 Bidi Rule: applied to every label of a "bidi domain" (a domain with
@@ -326,9 +287,10 @@ pub fn domainToAscii(arena: std.mem.Allocator, input: []const u8) !?[]const u8 {
             .ignored => {},
             .disallowed => return null,
             .mapped => |targets| {
-                for (targets) |t| {
+                var ti: usize = 0;
+                while (ti < targets.len) : (ti += 1) {
                     var buf: [4]u8 = undefined;
-                    const n = std.unicode.utf8Encode(t, &buf) catch return null;
+                    const n = std.unicode.utf8Encode(targets.at(ti), &buf) catch return null;
                     try mapped.appendSlice(arena, buf[0..n]);
                 }
             },

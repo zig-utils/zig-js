@@ -25,32 +25,12 @@ const n_count: Codepoint = v_count * t_count; // 588
 const s_count: Codepoint = l_count * n_count; // 11172
 
 fn canonicalCombiningClass(cp: Codepoint) u8 {
-    var lo: usize = 0;
-    var hi: usize = data.ccc_table.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        const e = data.ccc_table[mid];
-        if (e.cp == cp) return e.cc;
-        if (e.cp < cp) lo = mid + 1 else hi = mid;
-    }
-    return 0;
+    return data.canonicalCombiningClass(cp);
 }
 
-fn lookupDecompIn(table: []const data.Decomp, cp: Codepoint) ?[]const Codepoint {
-    var lo: usize = 0;
-    var hi: usize = table.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        const e = table[mid];
-        if (e.cp == cp) return e.d;
-        if (e.cp < cp) lo = mid + 1 else hi = mid;
-    }
-    return null;
-}
-
-fn lookupDecomp(cp: Codepoint, compat: bool) ?[]const Codepoint {
-    if (lookupDecompIn(&data.canon_decomp, cp)) |d| return d;
-    if (compat) return lookupDecompIn(&data.compat_decomp, cp);
+fn lookupDecomp(cp: Codepoint, compat: bool) ?data.DecompSeq {
+    if (data.lookupCanonDecomp(cp)) |d| return d;
+    if (compat) return data.lookupCompatDecomp(cp);
     return null;
 }
 
@@ -64,15 +44,7 @@ fn composePair(a: Codepoint, b: Codepoint) ?Codepoint {
         return a + (b - t_base);
     }
     // Table of primary composites, sorted by (a, b).
-    var lo: usize = 0;
-    var hi: usize = data.compose_table.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        const e = data.compose_table[mid];
-        if (e.a == a and e.b == b) return e.to;
-        if (e.a < a or (e.a == a and e.b < b)) lo = mid + 1 else hi = mid;
-    }
-    return null;
+    return data.composePair(a, b);
 }
 
 fn appendDecomposed(out: *std.ArrayListUnmanaged(Codepoint), alloc: std.mem.Allocator, cp: Codepoint, compat: bool) !void {
@@ -86,7 +58,8 @@ fn appendDecomposed(out: *std.ArrayListUnmanaged(Codepoint), alloc: std.mem.Allo
         return;
     }
     if (lookupDecomp(cp, compat)) |mapping| {
-        for (mapping) |mapped| try appendDecomposed(out, alloc, mapped, compat);
+        var mi: usize = 0;
+        while (mi < mapping.len) : (mi += 1) try appendDecomposed(out, alloc, mapping.at(mi), compat);
     } else {
         try out.append(alloc, cp);
     }
