@@ -971,6 +971,9 @@ pub const Parser = struct {
     pending_labels: std.ArrayListUnmanaged([]const u8) = .empty,
     /// Labels of currently enclosing iteration statements.
     continue_labels: std.ArrayListUnmanaged([]const u8) = .empty,
+    /// Reusable scratch stack for building child `*Node` slices without stranding
+    /// exponentially-grown ArrayList backing buffers in the permanent AST arena.
+    node_scratch: std.ArrayListUnmanaged(*Node) = .empty,
     /// Best-effort byte offset for the most recent parse failure. The parser
     /// still returns compact Zig error tags, but embedders can combine this with
     /// `sourceLocationAt` to report useful source diagnostics.
@@ -1096,6 +1099,8 @@ pub const Parser = struct {
         self.pending_labels = .empty;
         self.continue_labels.deinit(a);
         self.continue_labels = .empty;
+        self.node_scratch.deinit(a);
+        self.node_scratch = .empty;
         if (self.super_offsets) |offsets| {
             a.free(offsets);
             self.super_offsets = null;
@@ -1702,13 +1707,27 @@ pub const Parser = struct {
         self.continue_labels = saved.continue_targets;
     }
 
+    fn box(self: *Parser, value: anytype) ParseError!*@TypeOf(value) {
+        const ptr = try self.arena.create(@TypeOf(value));
+        ptr.* = value;
+        return ptr;
+    }
+
+    fn finishNodeSlice(self: *Parser, base: usize) ParseError![]*Node {
+        const items = self.node_scratch.items[base..];
+        if (items.len == 0) return &[_]*Node{};
+        const out = try self.arena.dupe(*Node, items);
+        self.node_scratch.items.len = base;
+        return out;
+    }
+
     fn statementCanInheritPendingLabels(self: *Parser) bool {
         const t = self.cur();
         if (t.kind != .identifier) return false;
-        if (std.mem.eql(u8, t.text, "while") or
-            std.mem.eql(u8, t.text, "do") or
-            std.mem.eql(u8, t.text, "for"))
-            return true;
+        switch (t.keyword) {
+            .@"while", .do, .@"for" => return true,
+            else => {},
+        }
         return self.peekKind(1) == .colon and !self.isForbiddenLabelName(t.text);
     }
 
@@ -1747,8 +1766,7 @@ pub const Parser = struct {
 
     fn isEscapedReservedWord(self: *Parser, t: Token) bool {
         if (t.kind != .identifier or !t.escaped_identifier) return false;
-        const keyword = bindingKeywordClass(t.text);
-        return keyword.always_reserved or (self.strict and keyword.strict_reserved);
+        return t.keyword.isAlwaysReserved() or (self.strict and t.keyword.isStrictReserved());
     }
 
     fn letDeclAhead(self: *Parser) bool {
@@ -1862,20 +1880,22 @@ pub const Parser = struct {
             i += 1;
             if (self.tokenAt(i).kind == .semicolon) i += 1;
         }
-        var stmts: std.ArrayListUnmanaged(*Node) = .empty;
+        const base = self.node_scratch.items.len;
+        defer self.node_scratch.items.len = base;
         while (!self.check(.eof)) {
-            try stmts.append(self.arena, try self.parseStatement());
+            try self.node_scratch.append(self.token_allocator, try self.parseStatement());
         }
+        const stmts = try self.finishNodeSlice(base);
         // Early error: no duplicate lexically-declared names in a scope.
         var lexical_scope = self.lexicalScope();
         defer lexical_scope.undo.deinit(self.scratch_allocator);
-        try self.checkLexicalDupes(stmts.items, false, &lexical_scope);
+        try self.checkLexicalDupes(stmts, false, &lexical_scope);
         lexical_scope.assertBalanced();
-        try self.checkPrivateUsesInProgram(stmts.items);
+        try self.checkPrivateUsesInProgram(stmts);
         // A CoverInitializedName (`{ a = 1 }`) never refined to a pattern is an
         // early error.
         try self.checkPendingCoverErrors();
-        return self.alloc(.{ .program = stmts.items });
+        return self.alloc(.{ .program = stmts });
     }
 
     fn checkPendingCoverErrors(self: *Parser) ParseError!void {
@@ -2734,13 +2754,15 @@ pub const Parser = struct {
         self.in_async = true;
         // Module top level permits `using`/`await using` (unlike a Script's).
         self.using_allowed = true;
-        var stmts: std.ArrayListUnmanaged(*Node) = .empty;
+        const base = self.node_scratch.items.len;
+        defer self.node_scratch.items.len = base;
         while (!self.check(.eof)) {
-            try stmts.append(self.arena, try self.parseModuleItem());
+            try self.node_scratch.append(self.token_allocator, try self.parseModuleItem());
         }
-        try self.checkModuleEarlyErrors(stmts.items);
+        const stmts = try self.finishNodeSlice(base);
+        try self.checkModuleEarlyErrors(stmts);
         try self.checkPendingCoverErrors();
-        return self.alloc(.{ .program = stmts.items });
+        return self.alloc(.{ .program = stmts });
     }
 
     /// A ModuleItem: an `import`/`export` declaration or an ordinary statement.
@@ -2749,9 +2771,9 @@ pub const Parser = struct {
         if (t.kind == .identifier) {
             // `import` declaration — but `import(` (dynamic) and `import.meta`
             // are expressions, so only treat it as a declaration otherwise.
-            if (std.mem.eql(u8, t.text, "import") and !self.peekIs(1, .lparen) and !self.peekIs(1, .dot))
+            if (t.keyword == .import and !self.peekIs(1, .lparen) and !self.peekIs(1, .dot))
                 return self.parseImportDecl();
-            if (std.mem.eql(u8, t.text, "export")) return self.parseExportDecl();
+            if (t.keyword == .@"export") return self.parseExportDecl();
         }
         return self.parseStatement();
     }
@@ -2765,7 +2787,7 @@ pub const Parser = struct {
             const spec = self.advance().text;
             const at = try self.parseImportAttributesOpt();
             try self.consumeStatementTerminator();
-            return self.alloc(.{ .import_decl = .{ .specifier = spec, .entries = &.{}, .attr_type = at } });
+            return self.alloc(.{ .import_decl = try self.box(ast.ImportDecl{ .specifier = spec, .entries = &.{}, .attr_type = at }) });
         }
         // Source-phase import: `import source x from "mod"`. The contextual
         // keyword is only recognized when a binding and following `from` are
@@ -2780,7 +2802,7 @@ pub const Parser = struct {
             const spec = if (self.check(.string)) self.advance().text else return self.failWithTokenReason(.expected_module_specifier);
             const at = try self.parseImportAttributesOpt();
             try self.consumeStatementTerminator();
-            return self.alloc(.{ .import_decl = .{ .specifier = spec, .entries = entries.items, .attr_type = at } });
+            return self.alloc(.{ .import_decl = try self.box(ast.ImportDecl{ .specifier = spec, .entries = entries.items, .attr_type = at }) });
         }
         // Deferred namespace import: `import defer * as ns from "m"`. `defer` is
         // a contextual keyword recognized only when followed by `*` (otherwise it
@@ -2811,7 +2833,7 @@ pub const Parser = struct {
         const spec = if (self.check(.string)) self.advance().text else return self.failWithTokenReason(.expected_module_specifier);
         const at = try self.parseImportAttributesOpt();
         try self.consumeStatementTerminator();
-        return self.alloc(.{ .import_decl = .{ .specifier = spec, .entries = entries.items, .attr_type = at, .deferred = deferred } });
+        return self.alloc(.{ .import_decl = try self.box(ast.ImportDecl{ .specifier = spec, .entries = entries.items, .attr_type = at, .deferred = deferred }) });
     }
 
     /// Static import attributes: `with { key: "value", ... }`. Validates the
@@ -3011,102 +3033,85 @@ pub const Parser = struct {
         const t = self.cur();
         if (t.kind == .identifier) {
             if (self.isEscapedReservedWord(t)) return self.failWithToken(.escaped_keyword, t);
-            if (std.mem.eql(u8, t.text, "var")) return self.parseVarDecl(.@"var");
-            if (std.mem.eql(u8, t.text, "let") and !t.escaped_identifier) {
-                if (suppress_let) {
-                    // Statement position (body of if/loop/with, label item): a
-                    // LexicalDeclaration is not allowed, so `let` is an ordinary
-                    // identifier — EXCEPT `let [`, the restricted ExpressionStatement
-                    // production, which is a SyntaxError even with an intervening
-                    // LineTerminator (the restriction has no [no LineTerminator]).
-                    if (self.peekKind(1) == .lbracket) return self.failWithToken(.lexical_declaration_single_statement, self.tokenAt(self.pos + 1));
-                } else if (self.letDeclAhead()) return self.parseVarDecl(.let);
-            }
-            if (std.mem.eql(u8, t.text, "const")) return self.parseVarDecl(.@"const");
-            // `using x = e, …;` (explicit resource management): a block-scoped,
-            // initializer-required declaration — parsed like `const` (disposal at
-            // scope exit is not yet implemented). `using` not followed (on the
-            // same line) by a binding identifier is an ordinary expression.
-            if (std.mem.eql(u8, t.text, "using") and self.peekKind(1) == .identifier and
-                self.noNewlineBefore(1) and !isReservedWord(self.tokens.items[self.pos + 1].text))
-            {
-                // A `using` declaration is only valid in a Block/function body or
-                // at Module top level — not at Script top level or in a switch
-                // CaseClause/DefaultClause.
-                if (!self.using_allowed) return self.failWithReasonAt(.using_declaration_invalid_context, t.pos);
-                return self.parseVarDeclDispose(.@"const", 1);
-            }
-            if (std.mem.eql(u8, t.text, "await") and self.peekIsKeyword(1, "using") and
-                self.peekKind(2) == .identifier and self.noNewlineBefore(2))
-            {
-                if (!self.using_allowed) return self.failWithReasonAt(.using_declaration_invalid_context, t.pos);
-                _ = self.advance(); // await
-                return self.parseVarDeclDispose(.@"const", 2);
-            }
-            if (std.mem.eql(u8, t.text, "if")) return self.parseIf();
-            if (std.mem.eql(u8, t.text, "while")) return self.parseWhile();
-            if (std.mem.eql(u8, t.text, "do")) return self.parseDoWhile();
-            if (std.mem.eql(u8, t.text, "for")) return self.parseFor();
-            if (std.mem.eql(u8, t.text, "switch")) return self.parseSwitch();
-            if (std.mem.eql(u8, t.text, "with")) {
-                if (self.strict) return self.failWithReasonAt(.strict_with_statement, t.pos); // `with` is forbidden in strict mode
-                _ = self.advance();
-                try self.expect(.lparen);
-                const obj = try self.parseExpression();
-                try self.expect(.rparen);
-                const body = try self.parseSubStatement(.loop_with);
-                return self.alloc(.{ .with_stmt = .{ .obj = obj, .body = body } });
-            }
-            if (std.mem.eql(u8, t.text, "function")) return self.parseFunctionDecl(false);
-            // `async function …` declaration (contextual keyword: `async`
-            // immediately followed by `function`). `async [no LineTerminator here]
-            // function` — a newline after `async` ends the statement, so `async`
-            // becomes an ordinary identifier expression and `function …` is a
-            // separate declaration. `async` followed by anything else is also an
-            // ordinary expression statement (async arrow / identifier).
-            if (std.mem.eql(u8, t.text, "async") and !t.escaped_identifier and self.peekIsKeyword(1, "function") and self.noNewlineBefore(1)) return self.parseFunctionDecl(true);
-            if (std.mem.eql(u8, t.text, "return")) return self.parseReturn();
-            if (std.mem.eql(u8, t.text, "throw")) return self.parseThrow();
-            if (std.mem.eql(u8, t.text, "try")) return self.parseTry();
-            if (std.mem.eql(u8, t.text, "debugger")) {
-                _ = self.advance();
-                try self.consumeStatementTerminator();
-                return self.alloc(.debugger_stmt);
-            }
-            if (std.mem.eql(u8, t.text, "class")) {
-                // `class C {...}` declaration binds C; anonymous class is an expr.
-                const cls = try self.parseClassExpr();
-                if (cls.class_expr.name.len > 0) {
-                    return self.alloc(.{ .var_decl = .{ .kind = .let, .name = cls.class_expr.name, .init = cls } });
-                }
-                _ = self.match(.semicolon);
-                return self.alloc(.{ .expr_stmt = cls });
-            }
-            if (std.mem.eql(u8, t.text, "break")) {
-                _ = self.advance();
-                const label_token = self.cur();
-                const label = self.optionalLabel();
-                _ = self.match(.semicolon);
-                // Unlabeled `break` requires an enclosing loop or switch.
-                if (label == null and self.iter_depth == 0 and self.switch_depth == 0) return self.failWithReasonAt(.break_outside_loop_or_switch, t.pos);
-                if (label) |name| {
-                    if (!labelListContains(self.active_labels.items, name)) return self.failWithToken(.undeclared_label, label_token);
-                }
-                return self.alloc(.{ .break_stmt = label });
-            }
-            if (std.mem.eql(u8, t.text, "continue")) {
-                _ = self.advance();
-                const label_token = self.cur();
-                const label = self.optionalLabel();
-                _ = self.match(.semicolon);
-                // `continue` requires an enclosing loop (labeled or not).
-                if (label) |name| {
-                    if (!labelListContains(self.active_labels.items, name)) return self.failWithToken(.undeclared_label, label_token);
-                    if (!labelListContains(self.continue_labels.items, name)) return self.failWithToken(.continue_non_loop_label, label_token);
-                } else if (self.iter_depth == 0) {
-                    return self.failWithReasonAt(.continue_outside_loop, t.pos);
-                }
-                return self.alloc(.{ .continue_stmt = label });
+            switch (t.keyword) {
+                .@"var" => return self.parseVarDecl(.@"var"),
+                .let => if (!t.escaped_identifier) {
+                    if (suppress_let) {
+                        if (self.peekKind(1) == .lbracket) return self.failWithToken(.lexical_declaration_single_statement, self.tokenAt(self.pos + 1));
+                    } else if (self.letDeclAhead()) return self.parseVarDecl(.let);
+                },
+                .@"const" => return self.parseVarDecl(.@"const"),
+                .using => if (self.peekKind(1) == .identifier and
+                    self.noNewlineBefore(1) and !isReservedWord(self.tokens.items[self.pos + 1].text))
+                {
+                    if (!self.using_allowed) return self.failWithReasonAt(.using_declaration_invalid_context, t.pos);
+                    return self.parseVarDeclDispose(.@"const", 1);
+                },
+                .await => if (self.peekIsKeyword(1, "using") and
+                    self.peekKind(2) == .identifier and self.noNewlineBefore(2))
+                {
+                    if (!self.using_allowed) return self.failWithReasonAt(.using_declaration_invalid_context, t.pos);
+                    _ = self.advance(); // await
+                    return self.parseVarDeclDispose(.@"const", 2);
+                },
+                .@"if" => return self.parseIf(),
+                .@"while" => return self.parseWhile(),
+                .do => return self.parseDoWhile(),
+                .@"for" => return self.parseFor(),
+                .@"switch" => return self.parseSwitch(),
+                .with => {
+                    if (self.strict) return self.failWithReasonAt(.strict_with_statement, t.pos);
+                    _ = self.advance();
+                    try self.expect(.lparen);
+                    const obj = try self.parseExpression();
+                    try self.expect(.rparen);
+                    const body = try self.parseSubStatement(.loop_with);
+                    return self.alloc(.{ .with_stmt = .{ .obj = obj, .body = body } });
+                },
+                .function => return self.parseFunctionDecl(false),
+                .async => if (!t.escaped_identifier and self.peekIsKeyword(1, "function") and self.noNewlineBefore(1))
+                    return self.parseFunctionDecl(true),
+                .@"return" => return self.parseReturn(),
+                .throw => return self.parseThrow(),
+                .@"try" => return self.parseTry(),
+                .debugger => {
+                    _ = self.advance();
+                    try self.consumeStatementTerminator();
+                    return self.alloc(.debugger_stmt);
+                },
+                .class => {
+                    const cls = try self.parseClassExpr();
+                    if (cls.class_expr.name.len > 0) {
+                        return self.alloc(.{ .var_decl = .{ .kind = .let, .name = cls.class_expr.name, .init = cls } });
+                    }
+                    _ = self.match(.semicolon);
+                    return self.alloc(.{ .expr_stmt = cls });
+                },
+                .@"break" => {
+                    _ = self.advance();
+                    const label_token = self.cur();
+                    const label = self.optionalLabel();
+                    _ = self.match(.semicolon);
+                    if (label == null and self.iter_depth == 0 and self.switch_depth == 0) return self.failWithReasonAt(.break_outside_loop_or_switch, t.pos);
+                    if (label) |name| {
+                        if (!labelListContains(self.active_labels.items, name)) return self.failWithToken(.undeclared_label, label_token);
+                    }
+                    return self.alloc(.{ .break_stmt = label });
+                },
+                .@"continue" => {
+                    _ = self.advance();
+                    const label_token = self.cur();
+                    const label = self.optionalLabel();
+                    _ = self.match(.semicolon);
+                    if (label) |name| {
+                        if (!labelListContains(self.active_labels.items, name)) return self.failWithToken(.undeclared_label, label_token);
+                        if (!labelListContains(self.continue_labels.items, name)) return self.failWithToken(.continue_non_loop_label, label_token);
+                    } else if (self.iter_depth == 0) {
+                        return self.failWithReasonAt(.continue_outside_loop, t.pos);
+                    }
+                    return self.alloc(.{ .continue_stmt = label });
+                },
+                else => {},
             }
             // Labeled statement: `label: stmt` (identifier directly followed by `:`).
             if (self.peekKind(1) == .colon and !self.isForbiddenLabelName(t.text)) {
@@ -3372,7 +3377,7 @@ pub const Parser = struct {
                 key_token = kt;
                 key = switch (kt.kind) {
                     .identifier, .string => kt.text,
-                    .number => try std.fmt.allocPrint(self.arena, "{d}", .{kt.number}),
+                    .number => try std.fmt.allocPrint(self.arena, "{d}", .{kt.numberValue()}),
                     else => return self.failWithToken(.expected_property_name, kt),
                 };
                 key_is_ident = kt.kind == .identifier;
@@ -3450,7 +3455,8 @@ pub const Parser = struct {
         _ = self.advance(); // var/let/const/using
         const forbidden_reason: DiagnosticReason = if (kind == .@"var") .variable_keyword_binding else .lexical_keyword_binding;
         // One or more comma-separated declarators: `let a, {b} = obj, c = 1`.
-        var decls: std.ArrayListUnmanaged(*Node) = .empty;
+        const base = self.node_scratch.items.len;
+        defer self.node_scratch.items.len = base;
         while (true) {
             if (self.check(.lbrace) or self.check(.lbracket)) {
                 if (dispose != 0) return self.failWithTokenReason(.unexpected_token);
@@ -3458,7 +3464,7 @@ pub const Parser = struct {
                 try self.expectWithTokenReason(.assign, .destructuring_declaration_initializer);
                 const init_expr = try self.parseAssignment();
                 if (kind == .@"var") try self.noteVarPattern(pattern);
-                try decls.append(self.arena, try self.alloc(.{ .destructure_decl = .{ .kind = kind, .pattern = pattern, .init = init_expr } }));
+                try self.node_scratch.append(self.token_allocator, try self.alloc(.{ .destructure_decl = .{ .kind = kind, .pattern = pattern, .init = init_expr } }));
             } else {
                 const name_tok = self.advance();
                 if (name_tok.kind != .identifier) return self.failWithToken(.expected_variable_binding, name_tok);
@@ -3467,7 +3473,7 @@ pub const Parser = struct {
                 if (self.isForbiddenBindingName(name_tok.text)) return self.failWithToken(forbidden_reason, name_tok);
                 // A lexical declaration's (let/const/using) BoundNames may not contain
                 // `let`, in every mode — `let let`, `const x, let`.
-                if (kind != .@"var" and std.mem.eql(u8, name_tok.text, "let")) return self.failWithToken(.lexical_let_binding, name_tok);
+                if (kind != .@"var" and name_tok.keyword == .let) return self.failWithToken(.lexical_let_binding, name_tok);
                 var init_expr: ?*Node = null;
                 if (self.match(.assign)) {
                     init_expr = try self.parseAssignment();
@@ -3479,15 +3485,15 @@ pub const Parser = struct {
                     return self.failWithTokenDetail(.const_initializer, self.cur(), name_tok.text);
                 }
                 if (kind == .@"var") try self.noteVarName(name_tok.text);
-                try decls.append(self.arena, try self.alloc(.{ .var_decl = .{ .kind = kind, .name = name_tok.text, .init = init_expr, .dispose = dispose, .await_offset = await_offset } }));
+                try self.node_scratch.append(self.token_allocator, try self.alloc(.{ .var_decl = .{ .kind = kind, .name = name_tok.text, .init = init_expr, .dispose = dispose, .await_offset = await_offset } }));
             }
             if (!self.match(.comma)) break;
         }
         try self.consumeStatementTerminatorWithReason(.expected_semicolon_after_variable_declaration);
         // A single declarator stays a bare declaration; multiples become a
         // transparent declaration group (NOT a block — no new scope).
-        if (decls.items.len == 1) return decls.items[0];
-        return self.alloc(.{ .decl_group = decls.items });
+        if (self.node_scratch.items.len - base == 1) return self.node_scratch.items[base];
+        return self.alloc(.{ .decl_group = try self.finishNodeSlice(base) });
     }
 
     fn parseBlock(self: *Parser) ParseError!*Node {
@@ -3496,12 +3502,13 @@ pub const Parser = struct {
         const saved_using = self.using_allowed;
         self.using_allowed = true;
         defer self.using_allowed = saved_using;
-        var stmts: std.ArrayListUnmanaged(*Node) = .empty;
+        const base = self.node_scratch.items.len;
+        defer self.node_scratch.items.len = base;
         while (!self.check(.rbrace) and !self.check(.eof)) {
-            try stmts.append(self.arena, try self.parseStatement());
+            try self.node_scratch.append(self.token_allocator, try self.parseStatement());
         }
         try self.expect(.rbrace);
-        return self.alloc(.{ .block = stmts.items });
+        return self.alloc(.{ .block = try self.finishNodeSlice(base) });
     }
 
     fn parseIf(self: *Parser) ParseError!*Node {
@@ -3685,7 +3692,7 @@ pub const Parser = struct {
                     if (decl_kind != null) try self.noteVarPattern(target);
                     break :body try self.parseLoopBody();
                 };
-                return self.alloc(.{ .for_in = .{
+                return self.alloc(.{ .for_in = try self.box(ast.ForIn{
                     .decl_kind = decl_kind,
                     .target = target,
                     .var_init = var_init,
@@ -3695,7 +3702,7 @@ pub const Parser = struct {
                     .is_await = is_await,
                     .dispose = dispose,
                     .await_offset = await_offset,
-                } });
+                }) });
             }
         }
         if (is_await) return self.failForAwaitClassicHead();
@@ -3988,13 +3995,14 @@ pub const Parser = struct {
             } else return self.failWithTokenReason(.switch_body_end);
             try self.expect(.colon);
             // Statements until the next case/default/closing brace.
-            var body: std.ArrayListUnmanaged(*Node) = .empty;
+            const body_base = self.node_scratch.items.len;
+            defer self.node_scratch.items.len = body_base;
             while (!self.check(.rbrace) and !self.check(.eof) and
                 !isKeyword(self.cur(), "case") and !isKeyword(self.cur(), "default"))
             {
-                try body.append(self.arena, try self.parseStatement());
+                try self.node_scratch.append(self.token_allocator, try self.parseStatement());
             }
-            try cases.append(self.arena, .{ .@"test" = test_expr, .body = body.items });
+            try cases.append(self.arena, .{ .@"test" = test_expr, .body = try self.finishNodeSlice(body_base) });
         }
         try self.expect(.rbrace);
         return self.alloc(.{ .switch_stmt = .{ .disc = disc, .cases = cases.items } });
@@ -4599,8 +4607,8 @@ pub const Parser = struct {
             return ParseError.UnexpectedToken;
         }
         _ = self.advance();
-        try self.validateRegexLiteral(token.text, token.flags, token.pos);
-        return self.alloc(.{ .regex_literal = .{ .pattern = token.text, .flags = token.flags } });
+        try self.validateRegexLiteral(token.text, token.regexFlags(), token.pos);
+        return self.alloc(.{ .regex_literal = .{ .pattern = token.text, .flags = token.regexFlags() } });
     }
 
     /// Whether the current token can begin an expression (used to decide if a
@@ -5332,10 +5340,14 @@ pub const Parser = struct {
     /// follow JS precedence: `||` < `&&` < `|` < `^` < `&` < equality <
     /// relational < shift < additive < multiplicative < `**`.
     fn curBinInfo(self: *Parser) ?BinInfo {
-        if (isKeyword(self.cur(), "instanceof")) return .{ .bp = 7, .binary = .instanceof };
-        // `[~In]` (classic for-init): a top-level `in` is not a binary operator.
-        if (!self.no_in and isKeyword(self.cur(), "in")) return .{ .bp = 7, .binary = .in_op };
-        return binInfo(self.cur().kind);
+        const t = self.cur();
+        if (t.kind == .identifier) {
+            if (t.keyword == .instanceof) return .{ .bp = 7, .binary = .instanceof };
+            // `[~In]` (classic for-init): a top-level `in` is not a binary operator.
+            if (!self.no_in and t.keyword == .in) return .{ .bp = 7, .binary = .in_op };
+            return null;
+        }
+        return binInfo(t.kind);
     }
 
     fn binInfo(kind: TokenKind) ?BinInfo {
@@ -5428,22 +5440,55 @@ pub const Parser = struct {
     }
 
     fn parseUnary(self: *Parser) ParseError!*Node {
-        // `await expr` — a unary operator, only inside an async function body.
-        // An escaped `await` (`await`) is never the keyword (the leftover
-        // identifier is then rejected as a reserved reference in its context).
-        if (self.in_async and !self.cur().escaped_identifier and isKeyword(self.cur(), "await")) {
-            const await_token = self.advance();
-            if (self.parsing_parameter_suspension_diagnostic != null and switch (self.cur().kind) {
-                .rparen, .rbracket, .rbrace, .comma, .eof => true,
-                else => false,
-            }) return self.failWithReasonAt(.async_parameter_await_expression, await_token.pos);
-            const operand = try self.parseUnaryOperand();
-            try self.rejectExponentAfterUnary();
-            return self.alloc(.{ .await_expr = .{ .argument = operand, .offset = await_token.pos } });
+        const t = self.cur();
+        if (t.kind == .identifier) {
+            // `await expr` — a unary operator, only inside an async function body.
+            if (self.in_async and !t.escaped_identifier and t.keyword == .await) {
+                const await_token = self.advance();
+                if (self.parsing_parameter_suspension_diagnostic != null and switch (self.cur().kind) {
+                    .rparen, .rbracket, .rbrace, .comma, .eof => true,
+                    else => false,
+                }) return self.failWithReasonAt(.async_parameter_await_expression, await_token.pos);
+                const operand = try self.parseUnaryOperand();
+                try self.rejectExponentAfterUnary();
+                return self.alloc(.{ .await_expr = .{ .argument = operand, .offset = await_token.pos } });
+            }
+            if (t.keyword == .delete) {
+                const delete_start = self.pos;
+                _ = self.advance();
+                const operand = try self.parseUnaryOperand();
+                // Strict mode: `delete` of an unqualified identifier is a SyntaxError.
+                if (self.strict and operand.* == .identifier)
+                    return self.failWithNameAt(.strict_delete_identifier, operand.identifier, self.cur().pos);
+                // ECMA-262 13.5.1.1 includes private OptionalChain references. Only
+                // unwrap the chain boundary: a public outer property, call result,
+                // or comma-expression value is not itself a private reference.
+                const reference = if (operand.* == .optional_chain) operand.optional_chain else operand;
+                if (reference.* == .member and reference.member.property.len > 0 and reference.member.property[0] == '#') {
+                    const err = self.failWithReasonAt(.private_field_delete, t.pos);
+                    self.last_error_token = .{ .kind = .token, .text = reference.member.property };
+                    return err;
+                }
+                try self.rejectExponentAfterUnary();
+                if (operand.* == .member) {
+                    operand.member.source = self.sourceFrom(delete_start);
+                } else if (operand.* == .optional_chain and operand.optional_chain.* == .member) {
+                    operand.optional_chain.member.source = self.sourceFrom(delete_start);
+                }
+                return self.alloc(.{ .delete_expr = operand });
+            }
+            if (t.keyword == .typeof or t.keyword == .void) {
+                const o: ast.UnaryOp = if (t.keyword == .typeof) .typeof else .void_op;
+                _ = self.advance();
+                const operand = try self.parseUnaryOperand();
+                try self.rejectExponentAfterUnary();
+                return self.alloc(.{ .unary = .{ .op = o, .operand = operand } });
+            }
+            return self.parsePostfix();
         }
-        if (self.check(.plus_plus) or self.check(.minus_minus)) {
-            const inc = self.cur().kind == .plus_plus;
-            const operator_offset = self.cur().pos;
+        if (t.kind == .plus_plus or t.kind == .minus_minus) {
+            const inc = t.kind == .plus_plus;
+            const operator_offset = t.pos;
             _ = self.advance();
             const operand_offset = self.cur().pos;
             const operand = try self.parseUnaryOperand();
@@ -5459,42 +5504,12 @@ pub const Parser = struct {
                 return self.failWithReasonAt(if (std.mem.eql(u8, operand.identifier, "eval")) .strict_modify_eval else .strict_modify_arguments, operand_offset);
             return self.alloc(.{ .update = .{ .inc = inc, .prefix = true, .target = operand } });
         }
-        const t = self.cur();
-        if (isKeyword(t, "delete")) {
-            const delete_start = self.pos;
-            _ = self.advance();
-            const operand = try self.parseUnaryOperand();
-            // Strict mode: `delete` of an unqualified identifier is a SyntaxError.
-            if (self.strict and operand.* == .identifier)
-                return self.failWithNameAt(.strict_delete_identifier, operand.identifier, self.cur().pos);
-            // ECMA-262 13.5.1.1 includes private OptionalChain references. Only
-            // unwrap the chain boundary: a public outer property, call result,
-            // or comma-expression value is not itself a private reference.
-            const reference = if (operand.* == .optional_chain) operand.optional_chain else operand;
-            if (reference.* == .member and reference.member.property.len > 0 and reference.member.property[0] == '#') {
-                const err = self.failWithReasonAt(.private_field_delete, t.pos);
-                self.last_error_token = .{ .kind = .token, .text = reference.member.property };
-                return err;
-            }
-            try self.rejectExponentAfterUnary();
-            if (operand.* == .member) {
-                operand.member.source = self.sourceFrom(delete_start);
-            } else if (operand.* == .optional_chain and operand.optional_chain.* == .member) {
-                operand.optional_chain.member.source = self.sourceFrom(delete_start);
-            }
-            return self.alloc(.{ .delete_expr = operand });
-        }
         const op: ?ast.UnaryOp = switch (t.kind) {
             .minus => .neg,
             .plus => .pos,
             .bang => .not,
             .tilde => .bit_not,
-            else => if (isKeyword(t, "typeof"))
-                ast.UnaryOp.typeof
-            else if (isKeyword(t, "void"))
-                ast.UnaryOp.void_op
-            else
-                null,
+            else => null,
         };
         if (op) |o| {
             _ = self.advance();
@@ -5582,7 +5597,7 @@ pub const Parser = struct {
             const suffix_token = self.pos;
             if (self.match(.dot)) {
                 const name = try self.parseMemberName();
-                e = try self.alloc(.{ .member = .{ .object = e, .property = name.text, .property_offset = name.offset, .source = self.sourceFrom(start_token) } });
+                e = try self.alloc(.{ .member = .{ .object = e, .property = name.text, .property_offset = @intCast(name.offset), .source = self.sourceFrom(start_token) } });
             } else if (self.match(.question_dot)) {
                 has_optional = true;
                 if (self.check(.lparen)) {
@@ -5604,7 +5619,7 @@ pub const Parser = struct {
                     e = try self.alloc(.{ .member = .{ .object = e, .computed = idx, .optional = true, .source = self.sourceFrom(start_token) } });
                 } else {
                     const name = try self.parseMemberName();
-                    e = try self.alloc(.{ .member = .{ .object = e, .property = name.text, .property_offset = name.offset, .optional = true, .source = self.sourceFrom(start_token) } });
+                    e = try self.alloc(.{ .member = .{ .object = e, .property = name.text, .property_offset = @intCast(name.offset), .optional = true, .source = self.sourceFrom(start_token) } });
                 }
             } else if (self.match(.lbracket)) {
                 const saved_no_in = self.no_in; // a computed key is `[+In]`
@@ -5643,13 +5658,14 @@ pub const Parser = struct {
         const saved_no_in = self.no_in; // arguments are `[+In]`
         self.no_in = false;
         defer self.no_in = saved_no_in;
-        var args: std.ArrayListUnmanaged(*Node) = .empty;
+        const base = self.node_scratch.items.len;
+        defer self.node_scratch.items.len = base;
         while (!self.check(.rparen) and !self.check(.eof)) {
-            try args.append(self.arena, try self.parseSpreadable());
+            try self.node_scratch.append(self.token_allocator, try self.parseSpreadable());
             if (!self.match(.comma)) break;
         }
         try self.expect(.rparen);
-        return args.items;
+        return self.finishNodeSlice(base);
     }
 
     /// An array element or call argument, which may be a `...spread`.
@@ -5700,7 +5716,7 @@ pub const Parser = struct {
                 // `new MemberExpression Arguments` includes private property
                 // access; it has the same lexical-name gate as ordinary access.
                 const name = try self.parseMemberName();
-                callee = try self.alloc(.{ .member = .{ .object = callee, .property = name.text, .property_offset = name.offset, .source = self.sourceFrom(new_start_token) } });
+                callee = try self.alloc(.{ .member = .{ .object = callee, .property = name.text, .property_offset = @intCast(name.offset), .source = self.sourceFrom(new_start_token) } });
             } else if (self.check(.question_dot)) {
                 // `new o?.C()` / `new C?.()` is syntactically invalid; callers
                 // must parenthesize the optional chain (`new (o?.C)()`).
@@ -5863,13 +5879,13 @@ pub const Parser = struct {
             cooked[0] = first_cooked;
             const raws = try self.arena.alloc([]const u8, 1);
             raws[0] = first_raw;
-            return self.alloc(.{ .tagged_template = .{
+            return self.alloc(.{ .tagged_template = try self.box(ast.TaggedTemplate{
                 .tag = tag,
                 .cooked = cooked,
                 .raw = raws,
                 .exprs = &.{},
                 .source = self.sourceFrom(start_token),
-            } });
+            }) });
         }
         std.debug.assert(first.kind == .template_head);
 
@@ -5907,13 +5923,13 @@ pub const Parser = struct {
             raws[index] = part.raw;
             if (part.expression_before) |expression| exprs[index - 1] = expression;
         }
-        return self.alloc(.{ .tagged_template = .{
+        return self.alloc(.{ .tagged_template = try self.box(ast.TaggedTemplate{
             .tag = tag,
             .cooked = cooked,
             .raw = raws,
             .exprs = exprs,
             .source = self.sourceFrom(start_token),
-        } });
+        }) });
     }
 
     /// Convert a cursor in the normalized TV/TRV byte sequence back to the
@@ -6078,11 +6094,11 @@ pub const Parser = struct {
                 // A BigInt literal key (`1n`) is ToString'd from its exact value,
                 // not the lossy f64.
                 .number => if (key_tok.is_bigint)
-                    (key_tok.bigint_text orelse try std.fmt.allocPrint(self.arena, "{d}", .{key_tok.bigint}))
+                    (key_tok.bigintText() orelse try std.fmt.allocPrint(self.arena, "{d}", .{key_tok.bigintValue()}))
                 else
                     // A numeric LiteralPropertyName is ToString'd via Number::toString
                     // (so `0.0000001` keys as "1e-7", `1.0` as "1"), not Zig's `{d}`.
-                    try value_mod.numberToString(self.arena, key_tok.number),
+                    try value_mod.numberToString(self.arena, key_tok.numberValue()),
                 else => return self.failWithToken(.expected_property_name, key_tok),
             };
             var val: *Node = undefined;
@@ -6232,10 +6248,10 @@ pub const Parser = struct {
             .identifier, .string, .private_name => t.text,
             // A BigInt literal key (`1n`) is ToString'd from its exact value.
             .number => if (t.is_bigint)
-                (t.bigint_text orelse try std.fmt.allocPrint(self.arena, "{d}", .{t.bigint}))
+                (t.bigintText() orelse try std.fmt.allocPrint(self.arena, "{d}", .{t.bigintValue()}))
             else
                 // ToString'd via Number::toString (`0.0000001` → "1e-7"), not `{d}`.
-                try value_mod.numberToString(self.arena, t.number),
+                try value_mod.numberToString(self.arena, t.numberValue()),
             else => return self.failWithToken(.unexpected_token, t),
         };
         return .{ .key = key, .expr = null };
@@ -6455,7 +6471,7 @@ pub const Parser = struct {
         try self.expect(.rbrace);
         try self.checkPrivateNames(members.items, member_offsets.items);
         try self.checkClassMemberErrors(members.items, member_offsets.items, superclass != null);
-        return self.alloc(.{ .class_expr = .{ .name = name, .superclass = superclass, .members = members.items, .source = self.sourceFrom(start) } });
+        return self.alloc(.{ .class_expr = try self.box(ast.ClassExpr{ .name = name, .superclass = superclass, .members = members.items, .source = self.sourceFrom(start) }) });
     }
 
     /// Class element early errors (15.7.1) beyond private-name uniqueness:
@@ -7405,18 +7421,19 @@ pub const Parser = struct {
         const saved_no_in = self.no_in; // array elements are `[+In]`
         self.no_in = false;
         defer self.no_in = saved_no_in;
-        var elems: std.ArrayListUnmanaged(*Node) = .empty;
+        const base = self.node_scratch.items.len;
+        defer self.node_scratch.items.len = base;
         var rest_comma_offset: ?usize = null;
         while (!self.check(.rbracket) and !self.check(.eof)) {
             // Elision / hole: a bare `,` yields an empty slot (v1: undefined, as
             // arrays are dense). `[ , x ]`, `[1, , 3]`, `[,]`.
             if (self.check(.comma)) {
-                try elems.append(self.arena, try self.alloc(.elision));
+                try self.node_scratch.append(self.token_allocator, try self.alloc(.elision));
                 _ = self.advance();
                 continue;
             }
             const el = try self.parseSpreadable();
-            try elems.append(self.arena, el);
+            try self.node_scratch.append(self.token_allocator, el);
             if (!self.match(.comma)) break;
             // A comma after a spread is fine in a literal but invalid when the
             // cover grammar is refined to a rest element in a pattern.
@@ -7424,41 +7441,42 @@ pub const Parser = struct {
                 rest_comma_offset = self.tokens.items[self.pos - 1].pos;
         }
         try self.expect(.rbracket);
-        const node = try self.alloc(.{ .array_lit = elems.items });
+        const node = try self.alloc(.{ .array_lit = try self.finishNodeSlice(base) });
         if (rest_comma_offset) |offset|
             try self.rest_comma_arrays.put(self.token_allocator, self.secureHashState(), @intFromPtr(node), offset);
         return node;
     }
 
     fn parsePrimary(self: *Parser) ParseError!*Node {
-        if (self.check(.identifier)) {
-            if (self.isEscapedReservedWord(self.cur())) return self.failWithTokenReason(.escaped_keyword);
-            const w = self.cur().text;
-            if (std.mem.eql(u8, w, "function")) return self.parseFunctionExpr(false);
-            // `async [no LineTerminator here] function` — a newline after `async`
-            // breaks the async-function-expression form (`async` is then a plain
-            // identifier reference).
-            if (std.mem.eql(u8, w, "async") and !self.cur().escaped_identifier and self.peekIsKeyword(1, "function") and self.noNewlineBefore(1)) return self.parseFunctionExpr(true);
-            if (std.mem.eql(u8, w, "new")) return self.parseNew();
-            if (std.mem.eql(u8, w, "class")) return self.parseClassExpr();
-            if (std.mem.eql(u8, w, "super")) return self.parseSuper();
-            if (std.mem.eql(u8, w, "import")) return self.parseImportExpr();
+        const cur_tok = self.cur();
+        if (cur_tok.kind == .identifier) {
+            if (self.isEscapedReservedWord(cur_tok)) return self.failWithTokenReason(.escaped_keyword);
+            switch (cur_tok.keyword) {
+                .function => return self.parseFunctionExpr(false),
+                .async => if (!cur_tok.escaped_identifier and self.peekIsKeyword(1, "function") and self.noNewlineBefore(1))
+                    return self.parseFunctionExpr(true),
+                .new => return self.parseNew(),
+                .class => return self.parseClassExpr(),
+                .super => return self.parseSuper(),
+                .import => return self.parseImportExpr(),
+                else => {},
+            }
         }
         // A decorated class expression: `@dec class {…}`.
-        if (self.check(.at)) {
+        if (cur_tok.kind == .at) {
             try self.parseDecorators();
             return self.parseClassExpr();
         }
-        if (self.check(.regex) or self.check(.slash) or self.check(.slash_eq)) return self.parseRegexLiteralFromSlash();
-        if (self.check(.lbrace)) return self.parseObjectLiteral();
-        if (self.check(.lbracket)) return self.parseArrayLiteral();
+        if (cur_tok.kind == .regex or cur_tok.kind == .slash or cur_tok.kind == .slash_eq) return self.parseRegexLiteralFromSlash();
+        if (cur_tok.kind == .lbrace) return self.parseObjectLiteral();
+        if (cur_tok.kind == .lbracket) return self.parseArrayLiteral();
         const t = self.advance();
         switch (t.kind) {
             .number => {
                 // Legacy octal / non-octal-decimal literals are SyntaxErrors in strict mode.
                 if (self.strict and t.legacy_octal) return self.failWithReasonAt(.strict_legacy_decimal, t.pos);
-                if (t.is_bigint) return self.alloc(.{ .bigint_lit = .{ .value = t.bigint, .text = t.bigint_text } });
-                return self.alloc(.{ .number = t.number });
+                if (t.is_bigint) return self.alloc(.{ .bigint_lit = try self.box(ast.BigIntLit{ .value = if (t.has_bigint_text) 0 else t.bigintValue(), .text = t.bigintText() }) });
+                return self.alloc(.{ .number = t.numberValue() });
             },
             .string => {
                 // A string with a legacy octal / non-octal-decimal escape is a
@@ -7472,8 +7490,8 @@ pub const Parser = struct {
                 // them at parse time so an invalid literal fails the parse (the
                 // `phase: parse` negative tests rely on this), matching the same
                 // compile the interpreter runs eagerly at evaluation.
-                try self.validateRegexLiteral(t.text, t.flags, t.pos);
-                return self.alloc(.{ .regex_literal = .{ .pattern = t.text, .flags = t.flags } });
+                try self.validateRegexLiteral(t.text, t.regexFlags(), t.pos);
+                return self.alloc(.{ .regex_literal = .{ .pattern = t.text, .flags = t.regexFlags() } });
             },
             .lparen => {
                 const saved_no_in = self.no_in; // a parenthesized expr is `[+In]`
@@ -7489,18 +7507,18 @@ pub const Parser = struct {
                 return e;
             },
             .identifier => {
-                if (std.mem.eql(u8, t.text, "true")) return self.alloc(.{ .boolean = true });
-                if (std.mem.eql(u8, t.text, "false")) return self.alloc(.{ .boolean = false });
-                if (std.mem.eql(u8, t.text, "null")) return self.alloc(.null_lit);
-                if (std.mem.eql(u8, t.text, "this")) return self.alloc(.this_expr);
-                if (isAlwaysReservedBinding(t.text) or (self.strict and isStrictReservedBinding(t.text))) return self.failWithToken(.unexpected_token, t);
-                // `yield`/`await` are reserved words in their contexts, so neither
-                // may appear here as an IdentifierReference — `void yield` inside a
-                // generator, `void await` inside an async function/module — even
-                // though a YieldExpression/AwaitExpression (handled higher up) is
-                // fine. (Outside those contexts they are ordinary identifiers.)
-                if (self.in_generator and std.mem.eql(u8, t.text, "yield")) return self.failWithToken(.unexpected_token, t);
-                if ((self.in_async or self.module) and std.mem.eql(u8, t.text, "await")) return self.failWithToken(.unexpected_token, t);
+                switch (t.keyword) {
+                    .@"true" => return self.alloc(.{ .boolean = true }),
+                    .@"false" => return self.alloc(.{ .boolean = false }),
+                    .@"null" => return self.alloc(.null_lit),
+                    .this => return self.alloc(.this_expr),
+                    .yield => if (self.in_generator or self.strict) return self.failWithToken(.unexpected_token, t),
+                    .await => if (self.in_async or self.module) return self.failWithToken(.unexpected_token, t),
+                    else => {
+                        if (t.keyword.isAlwaysReserved() or (self.strict and t.keyword.isStrictReserved()))
+                            return self.failWithToken(.unexpected_token, t);
+                    },
+                }
                 self.recordArgumentsUse(t.text);
                 return self.alloc(.{ .identifier = t.text });
             },

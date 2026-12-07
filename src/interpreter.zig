@@ -9486,7 +9486,11 @@ pub const Interpreter = struct {
             .super_member => |sm| .{ .super_member = .{ .property = sm.property, .computed = try self.deepCopyOpt(sm.computed), .super_offset = sm.super_offset } },
             .call => |c| .{ .call = .{ .callee = try self.deepCopyNode(c.callee), .args = try self.deepCopyNodes(c.args), .optional = c.optional, .source = c.source, .callee_len = c.callee_len } },
             .new_expr => |x| .{ .new_expr = .{ .callee = try self.deepCopyNode(x.callee), .args = try self.deepCopyNodes(x.args), .source = x.source } },
-            .tagged_template => |t| .{ .tagged_template = .{ .tag = try self.deepCopyNode(t.tag), .cooked = t.cooked, .raw = t.raw, .exprs = try self.deepCopyNodes(t.exprs), .source = t.source } },
+            .tagged_template => |t| blk: {
+                const nt = try self.arena.create(ast.TaggedTemplate);
+                nt.* = .{ .tag = try self.deepCopyNode(t.tag), .cooked = t.cooked, .raw = t.raw, .exprs = try self.deepCopyNodes(t.exprs), .source = t.source };
+                break :blk .{ .tagged_template = nt };
+            },
             .member => |m| .{ .member = .{ .object = try self.deepCopyNode(m.object), .property = m.property, .property_offset = m.property_offset, .computed = try self.deepCopyOpt(m.computed), .optional = m.optional, .source = m.source } },
             .optional_chain => |x| .{ .optional_chain = try self.deepCopyNode(x) },
             .field_init_value => |x| .{ .field_init_value = .{ .expression = try self.deepCopyNode(x.expression), .name = x.name } },
@@ -9527,7 +9531,11 @@ pub const Interpreter = struct {
             .while_stmt => |w| .{ .while_stmt = .{ .cond = try self.deepCopyNode(w.cond), .body = try self.deepCopyNode(w.body) } },
             .do_while_stmt => |d| .{ .do_while_stmt = .{ .body = try self.deepCopyNode(d.body), .cond = try self.deepCopyNode(d.cond) } },
             .for_stmt => |f| .{ .for_stmt = .{ .init = try self.deepCopyOpt(f.init), .cond = try self.deepCopyOpt(f.cond), .update = try self.deepCopyOpt(f.update), .body = try self.deepCopyNode(f.body) } },
-            .for_in => |f| .{ .for_in = .{ .decl_kind = f.decl_kind, .target = try self.deepCopyNode(f.target), .var_init = try self.deepCopyOpt(f.var_init), .iterable = try self.deepCopyNode(f.iterable), .body = try self.deepCopyNode(f.body), .is_of = f.is_of, .is_await = f.is_await, .dispose = f.dispose, .await_offset = f.await_offset } },
+            .for_in => |f| blk: {
+                const nf = try self.arena.create(ast.ForIn);
+                nf.* = .{ .decl_kind = f.decl_kind, .target = try self.deepCopyNode(f.target), .var_init = try self.deepCopyOpt(f.var_init), .iterable = try self.deepCopyNode(f.iterable), .body = try self.deepCopyNode(f.body), .is_of = f.is_of, .is_await = f.is_await, .dispose = f.dispose, .await_offset = f.await_offset };
+                break :blk .{ .for_in = nf };
+            },
             .switch_stmt => |s| blk: {
                 const cases = try self.arena.alloc(ast.SwitchCase, s.cases.len);
                 for (s.cases, 0..) |c, i| cases[i] = .{ .@"test" = try self.deepCopyOpt(c.@"test"), .body = try self.deepCopyNodes(c.body) };

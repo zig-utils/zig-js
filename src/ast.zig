@@ -200,12 +200,18 @@ pub const TryNode = struct {
 /// union because the tree-walk interpreter evaluates both to a `Value`
 /// (statements generally produce `undefined`, except expression statements
 /// which carry the completion value JSEvaluateScript returns).
+pub const BigIntLit = struct { value: i128 = 0, text: ?[]const u8 = null };
+pub const ClassExpr = struct { name: []const u8, inferred_name: []const u8 = "", superclass: ?*Node, members: []ClassMember, source: []const u8 = "" };
+pub const TaggedTemplate = struct { tag: *Node, cooked: []?[]const u8, raw: [][]const u8, exprs: []*Node, source: []const u8 = "" };
+pub const ForIn = struct { decl_kind: ?DeclKind, target: *Node, var_init: ?*Node = null, iterable: *Node, body: *Node, is_of: bool, is_await: bool = false, dispose: u8 = 0, await_offset: usize = 0 };
+pub const ImportDecl = struct { specifier: []const u8, entries: []ImportEntry, attr_type: []const u8 = "", deferred: bool = false };
+
 pub const Node = union(enum) {
     // expressions
     number: f64,
     /// A `123n` BigInt literal. `text` is a canonical decimal value when it is
     /// too large for the current i128 fast path.
-    bigint_lit: struct { value: i128 = 0, text: ?[]const u8 = null },
+    bigint_lit: *BigIntLit,
     string: []const u8,
     boolean: bool,
     null_lit,
@@ -252,7 +258,7 @@ pub const Node = union(enum) {
     yield_expr: struct { argument: ?*Node = null, delegate: bool = false, offset: usize },
     /// `await expr` — only valid inside an async function body.
     await_expr: struct { argument: *Node, offset: usize },
-    class_expr: struct { name: []const u8, inferred_name: []const u8 = "", superclass: ?*Node, members: []ClassMember, source: []const u8 = "" },
+    class_expr: *ClassExpr,
     /// `super(args)` — call the superclass constructor on the current `this`.
     /// Both token offsets survive until context-specific early-error scans.
     super_call: struct { args: []*Node, super_offset: usize, call_offset: usize },
@@ -285,13 +291,13 @@ pub const Node = union(enum) {
     // `cooked[k]` is null when that quasi contains an invalid escape sequence:
     // a tagged template tolerates these (the cooked value is `undefined`) while
     // the raw text is preserved. (An untagged template is a SyntaxError.)
-    tagged_template: struct { tag: *Node, cooked: []?[]const u8, raw: [][]const u8, exprs: []*Node, source: []const u8 = "" },
+    tagged_template: *TaggedTemplate,
     /// `object.property` (computed == null) or `object[computed]`. `optional`
     /// marks `?.` access (short-circuits the chain when the object is nullish).
     /// `source` names the expression whose RequireObjectCoercible failed. For
     /// simple assignment and delete targets JSC names the enclosing operation,
     /// so the parser widens that target's otherwise-member-only span.
-    member: struct { object: *Node, property: []const u8 = "", property_offset: usize = 0, computed: ?*Node = null, optional: bool = false, source: []const u8 = "" },
+    member: struct { object: *Node, property: []const u8 = "", computed: ?*Node = null, source: []const u8 = "", property_offset: u32 = 0, optional: bool = false },
     /// Root of an optional chain (`a?.b.c`): catches the short-circuit and
     /// yields `undefined`.
     optional_chain: *Node,
@@ -348,7 +354,7 @@ pub const Node = union(enum) {
     /// assignment form) a member expression. `is_of` picks `for-of` (values) vs
     /// `for-in` (keys).
     // `dispose`: 0 = ordinary head, 1 = `for (using x of …)`, 2 = `for (await using x of …)`.
-    for_in: struct { decl_kind: ?DeclKind, target: *Node, var_init: ?*Node = null, iterable: *Node, body: *Node, is_of: bool, is_await: bool = false, dispose: u8 = 0, await_offset: usize = 0 },
+    for_in: *ForIn,
     switch_stmt: struct { disc: *Node, cases: []SwitchCase },
     with_stmt: struct { obj: *Node, body: *Node },
     /// `import ... from "spec"` / `import "spec"`. `entries` carries each binding
@@ -360,7 +366,7 @@ pub const Node = union(enum) {
     // `deferred` marks `import defer * as ns from "m"`: the module is loaded and
     // linked but not evaluated until a binding of the (deferred) namespace is
     // first accessed.
-    import_decl: struct { specifier: []const u8, entries: []ImportEntry, attr_type: []const u8 = "", deferred: bool = false },
+    import_decl: *ImportDecl,
     /// An `export` declaration in one of its forms (see `ExportNode`).
     export_decl: *ExportNode,
     /// `import(specifier)` / `import(specifier, options)` — dynamic import; an
@@ -371,6 +377,10 @@ pub const Node = union(enum) {
     /// `import.meta` — the meta-object of the surrounding module.
     import_meta,
     program: []*Node,
+
+    comptime {
+        std.debug.assert(@sizeOf(Node) <= 64);
+    }
 };
 
 /// One binding introduced by an `import` declaration.

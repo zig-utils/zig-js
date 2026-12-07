@@ -74,29 +74,342 @@ pub const TokenKind = enum {
     at, // @ (decorator)
 };
 
+pub const Keyword = enum(u8) {
+    none = 0,
+    // Unconditional ReservedWords (ECMA-262 12.7.2) + literal keywords
+    await,
+    @"break",
+    case,
+    @"catch",
+    class,
+    @"const",
+    @"continue",
+    debugger,
+    default,
+    delete,
+    do,
+    @"else",
+    @"enum",
+    @"export",
+    extends,
+    @"false",
+    finally,
+    @"for",
+    function,
+    @"if",
+    import,
+    in,
+    instanceof,
+    new,
+    @"null",
+    @"return",
+    super,
+    @"switch",
+    this,
+    throw,
+    @"true",
+    @"try",
+    typeof,
+    @"var",
+    void,
+    @"while",
+    with,
+    yield,
+    // Strict-mode FutureReservedWords
+    implements,
+    interface,
+    let,
+    package,
+    private,
+    protected,
+    public,
+    static,
+    // Contextual keywords & special identifiers
+    accessor,
+    arguments,
+    as,
+    async,
+    @"defer",
+    eval,
+    from,
+    get,
+    meta,
+    of,
+    set,
+    source,
+    target,
+    using,
+
+    pub inline fn isAlwaysReserved(self: Keyword) bool {
+        return switch (self) {
+            .@"break",
+            .case,
+            .@"catch",
+            .class,
+            .@"const",
+            .@"continue",
+            .debugger,
+            .default,
+            .delete,
+            .do,
+            .@"else",
+            .@"enum",
+            .@"export",
+            .extends,
+            .@"false",
+            .finally,
+            .@"for",
+            .function,
+            .@"if",
+            .import,
+            .in,
+            .instanceof,
+            .new,
+            .@"null",
+            .@"return",
+            .super,
+            .@"switch",
+            .this,
+            .throw,
+            .@"true",
+            .@"try",
+            .typeof,
+            .@"var",
+            .void,
+            .@"while",
+            .with,
+            => true,
+            else => false,
+        };
+    }
+
+    pub inline fn isStrictReserved(self: Keyword) bool {
+        return switch (self) {
+            .implements,
+            .interface,
+            .let,
+            .package,
+            .private,
+            .protected,
+            .public,
+            .static,
+            .yield,
+            => true,
+            else => false,
+        };
+    }
+};
+
+/// O(1) length-and-first-byte keyword classifier run once when an identifier
+/// token is lexed. Returns `.none` for ordinary identifiers without scanning a
+/// string table.
+pub fn classifyKeyword(text: []const u8) Keyword {
+    switch (text.len) {
+        2 => switch (text[0]) {
+            'a' => if (text[1] == 's') return .as,
+            'd' => if (text[1] == 'o') return .do,
+            'i' => {
+                if (text[1] == 'f') return .@"if";
+                if (text[1] == 'n') return .in;
+            },
+            'o' => if (text[1] == 'f') return .of,
+            else => {},
+        },
+        3 => switch (text[0]) {
+            'f' => if (text[1] == 'o' and text[2] == 'r') return .@"for",
+            'g' => if (text[1] == 'e' and text[2] == 't') return .get,
+            'l' => if (text[1] == 'e' and text[2] == 't') return .let,
+            'n' => if (text[1] == 'e' and text[2] == 'w') return .new,
+            's' => if (text[1] == 'e' and text[2] == 't') return .set,
+            't' => if (text[1] == 'r' and text[2] == 'y') return .@"try",
+            'v' => if (text[1] == 'a' and text[2] == 'r') return .@"var",
+            else => {},
+        },
+        4 => switch (text[0]) {
+            'c' => if (std.mem.eql(u8, text, "case")) return .case,
+            'e' => {
+                if (std.mem.eql(u8, text, "else")) return .@"else";
+                if (std.mem.eql(u8, text, "enum")) return .@"enum";
+                if (std.mem.eql(u8, text, "eval")) return .eval;
+            },
+            'f' => if (std.mem.eql(u8, text, "from")) return .from,
+            'm' => if (std.mem.eql(u8, text, "meta")) return .meta,
+            'n' => if (std.mem.eql(u8, text, "null")) return .@"null",
+            't' => {
+                if (std.mem.eql(u8, text, "this")) return .this;
+                if (std.mem.eql(u8, text, "true")) return .@"true";
+            },
+            'v' => if (std.mem.eql(u8, text, "void")) return .void,
+            'w' => if (std.mem.eql(u8, text, "with")) return .with,
+            else => {},
+        },
+        5 => switch (text[0]) {
+            'a' => {
+                if (std.mem.eql(u8, text, "async")) return .async;
+                if (std.mem.eql(u8, text, "await")) return .await;
+            },
+            'b' => if (std.mem.eql(u8, text, "break")) return .@"break",
+            'c' => {
+                if (std.mem.eql(u8, text, "const")) return .@"const";
+                if (std.mem.eql(u8, text, "class")) return .class;
+                if (std.mem.eql(u8, text, "catch")) return .@"catch";
+            },
+            'd' => if (std.mem.eql(u8, text, "defer")) return .@"defer",
+            'f' => if (std.mem.eql(u8, text, "false")) return .@"false",
+            's' => if (std.mem.eql(u8, text, "super")) return .super,
+            't' => if (std.mem.eql(u8, text, "throw")) return .throw,
+            'u' => if (std.mem.eql(u8, text, "using")) return .using,
+            'w' => if (std.mem.eql(u8, text, "while")) return .@"while",
+            'y' => if (std.mem.eql(u8, text, "yield")) return .yield,
+            else => {},
+        },
+        6 => switch (text[0]) {
+            'd' => if (std.mem.eql(u8, text, "delete")) return .delete,
+            'e' => if (std.mem.eql(u8, text, "export")) return .@"export",
+            'i' => if (std.mem.eql(u8, text, "import")) return .import,
+            'p' => if (std.mem.eql(u8, text, "public")) return .public,
+            'r' => if (std.mem.eql(u8, text, "return")) return .@"return",
+            's' => {
+                if (std.mem.eql(u8, text, "switch")) return .@"switch";
+                if (std.mem.eql(u8, text, "static")) return .static;
+                if (std.mem.eql(u8, text, "source")) return .source;
+            },
+            't' => {
+                if (std.mem.eql(u8, text, "typeof")) return .typeof;
+                if (std.mem.eql(u8, text, "target")) return .target;
+            },
+            else => {},
+        },
+        7 => switch (text[0]) {
+            'd' => if (std.mem.eql(u8, text, "default")) return .default,
+            'e' => if (std.mem.eql(u8, text, "extends")) return .extends,
+            'f' => if (std.mem.eql(u8, text, "finally")) return .finally,
+            'p' => {
+                if (std.mem.eql(u8, text, "private")) return .private;
+                if (std.mem.eql(u8, text, "package")) return .package;
+            },
+            else => {},
+        },
+        8 => switch (text[0]) {
+            'a' => if (std.mem.eql(u8, text, "accessor")) return .accessor,
+            'c' => if (std.mem.eql(u8, text, "continue")) return .@"continue",
+            'd' => if (std.mem.eql(u8, text, "debugger")) return .debugger,
+            'f' => if (std.mem.eql(u8, text, "function")) return .function,
+            else => {},
+        },
+        9 => switch (text[0]) {
+            'a' => if (std.mem.eql(u8, text, "arguments")) return .arguments,
+            'i' => if (std.mem.eql(u8, text, "interface")) return .interface,
+            'p' => if (std.mem.eql(u8, text, "protected")) return .protected,
+            else => {},
+        },
+        10 => switch (text[0]) {
+            'i' => {
+                if (std.mem.eql(u8, text, "instanceof")) return .instanceof;
+                if (std.mem.eql(u8, text, "implements")) return .implements;
+            },
+            else => {},
+        },
+        else => {},
+    }
+    return .none;
+}
+
 pub const Token = struct {
-    kind: TokenKind,
     /// Slice into the original source for identifiers/strings (decoded for
     /// strings) and the raw lexeme otherwise.
     text: []const u8,
-    number: f64 = 0,
-    /// Regex flag characters (only for `.regex` tokens).
-    flags: []const u8 = "",
+    /// Kind-specific 16-byte payload (number f64, regex flags slice, i128 BigInt,
+    /// or oversized BigInt decimal slice) packed as two u64 words so `Token`
+    /// stays 56 bytes (8-byte aligned) in both Debug and Release modes.
+    extra_lo: u64 = 0,
+    extra_hi: u64 = 0,
     pos: usize,
     /// Byte offset just past the token's raw lexeme (the lexer cursor after the
     /// scan). Unlike `pos + text.len`, this is exact for decoded strings, so it
     /// lets callers slice the original source (e.g. `Function.prototype.toString`).
     end: usize = 0,
+    kind: TokenKind,
+    /// Pre-classified keyword for `.identifier` tokens (including escaped forms;
+    /// callers check `escaped_identifier` where escapes disqualify a keyword).
+    keyword: Keyword = .none,
     /// A legacy octal (`0123`) or non-octal-decimal (`08`) integer literal —
     /// a SyntaxError in strict mode (the parser checks).
     legacy_octal: bool = false,
-    /// A `123n` BigInt literal. `bigint_text`, when present, holds a canonical
-    /// decimal value too large for the current i128 fast path.
+    /// A `123n` BigInt literal. When `has_bigint_text` is true, `extra_lo/hi`
+    /// holds a canonical decimal slice too large for the i128 fast path.
     is_bigint: bool = false,
-    bigint: i128 = 0,
-    bigint_text: ?[]const u8 = null,
+    has_bigint_text: bool = false,
     /// True when an IdentifierName token contained at least one `\u` escape.
     escaped_identifier: bool = false,
+
+    pub inline fn numberValue(self: Token) f64 {
+        return @bitCast(self.extra_lo);
+    }
+
+    pub inline fn regexFlags(self: Token) []const u8 {
+        if (self.kind != .regex or self.extra_hi == 0) return "";
+        return @as([*]const u8, @ptrFromInt(self.extra_lo))[0..self.extra_hi];
+    }
+
+    pub inline fn bigintValue(self: Token) i128 {
+        const words: [2]u64 = .{ self.extra_lo, self.extra_hi };
+        return @bitCast(words);
+    }
+
+    pub inline fn bigintText(self: Token) ?[]const u8 {
+        if (!self.has_bigint_text) return null;
+        if (self.extra_hi == 0) return "";
+        return @as([*]const u8, @ptrFromInt(self.extra_lo))[0..self.extra_hi];
+    }
+
+    pub inline fn fromNumber(text: []const u8, pos: usize, value: f64, legacy_octal: bool) Token {
+        return .{
+            .kind = .number,
+            .text = text,
+            .extra_lo = @bitCast(value),
+            .pos = pos,
+            .legacy_octal = legacy_octal,
+        };
+    }
+
+    pub inline fn fromRegex(pattern: []const u8, flags: []const u8, pos: usize) Token {
+        return .{
+            .kind = .regex,
+            .text = pattern,
+            .extra_lo = if (flags.len == 0) 0 else @intFromPtr(flags.ptr),
+            .extra_hi = flags.len,
+            .pos = pos,
+        };
+    }
+
+    pub inline fn fromBigInt(text: []const u8, pos: usize, value: i128) Token {
+        const words: [2]u64 = @bitCast(value);
+        return .{
+            .kind = .number,
+            .text = text,
+            .extra_lo = words[0],
+            .extra_hi = words[1],
+            .pos = pos,
+            .is_bigint = true,
+        };
+    }
+
+    pub inline fn fromBigIntText(text: []const u8, pos: usize, decimal: []const u8) Token {
+        return .{
+            .kind = .number,
+            .text = text,
+            .extra_lo = if (decimal.len == 0) 0 else @intFromPtr(decimal.ptr),
+            .extra_hi = decimal.len,
+            .pos = pos,
+            .is_bigint = true,
+            .has_bigint_text = true,
+        };
+    }
+
+    comptime {
+        std.debug.assert(@sizeOf(Token) <= 56);
+    }
 };
 
 /// `StackExhausted` is a resource failure like `OutOfMemory`, not a grammar
@@ -187,11 +500,11 @@ pub const Lexer = struct {
     /// normal token rules; no byte-level shadow scanner or recursive re-lexing
     /// exists.
     template_brace_depths: std.ArrayListUnmanaged(usize) = .empty,
-    /// A stack of brace kinds (true = object literal `{`, false = block `{`), to
-    /// resolve the `}`-then-`/` ambiguity: `{…} / x` divides an object literal,
-    /// whereas a block `}` allows a regex.
-    brace_obj: [512]bool = undefined,
-    brace_top: usize = 0,
+    /// A compact 512-bit stack of brace kinds (1 = object literal `{`, 0 = block `{`),
+    /// to resolve the `}`-then-`/` ambiguity: `{…} / x` divides an object literal,
+    /// whereas a block `}` allows a regex. 64B instead of 512B keeps Lexer copies small.
+    brace_obj: [8]u64 = @splat(0),
+    brace_top: u16 = 0,
     last_rbrace_object: bool = false,
     pending_function_expr: bool = false,
     /// Annex B B.1.3 HTML-like comments (`<!--` … and line-leading `-->` …).
@@ -208,6 +521,24 @@ pub const Lexer = struct {
     /// without one cannot reference a private name, so the parser skips its
     /// whole-tree private-name check.
     saw_private_name: bool = false,
+
+    const max_brace_obj_depth: usize = 512;
+
+    inline fn setBraceObj(self: *Lexer, idx: usize, is_obj: bool) void {
+        const word = idx >> 6;
+        const bit: u64 = @as(u64, 1) << @as(u6, @truncate(idx));
+        if (is_obj) {
+            self.brace_obj[word] |= bit;
+        } else {
+            self.brace_obj[word] &= ~bit;
+        }
+    }
+
+    inline fn getBraceObj(self: *const Lexer, idx: usize) bool {
+        const word = idx >> 6;
+        const bit: u64 = @as(u64, 1) << @as(u6, @truncate(idx));
+        return (self.brace_obj[word] & bit) != 0;
+    }
 
     pub fn init(arena: std.mem.Allocator, src: []const u8) Lexer {
         // Nesting guards probe this thread's stack bounds. The lexer is the
@@ -618,18 +949,11 @@ pub const Lexer = struct {
         return cursor;
     }
 
-    /// Advance across complete ASCII IdentifierPart blocks only when every lane
-    /// is valid. A mixed block stays untouched so the caller can distinguish an
-    /// escape, non-ASCII scalar, malformed byte, or exact token delimiter at the
-    /// original boundary. The scalar tail also covers short identifiers.
+    /// Advance across ASCII IdentifierPart bytes using 8-byte SIMD vectors.
+    /// Uses `@ctz` on the first mismatch mask so short 1..7-byte identifiers
+    /// finish in a single vector step without re-scanning in a scalar loop.
     inline fn consumeAsciiIdentPart(self: *Lexer) void {
         const Block = @Vector(8, u8);
-        // Lane count, taken from the type so the two cannot drift. Deliberately
-        // not the vector's byte size: a vector is padded up to its alignment,
-        // so that is 16 on x86_64 and 8 on aarch64. Sizing the loop by it
-        // happened to match the lane count on one target and not the other,
-        // where it does not even compile — slicing 16 bytes to coerce into an
-        // 8-lane vector is `expected type '@Vector(8, u8)', found '[16]u8'`.
         const lanes = @typeInfo(Block).vector.len;
         const lower_a: Block = @splat('a');
         const lower_z: Block = @splat('z');
@@ -645,7 +969,12 @@ pub const Lexer = struct {
                 ((bytes >= upper_a) & (bytes <= upper_z)) |
                 ((bytes >= digit_0) & (bytes <= digit_9)) |
                 (bytes == underscore) | (bytes == dollar);
-            if (!@reduce(.And, valid)) break;
+            const valid_bits: u8 = @bitCast(valid);
+            const invalid_bits: u8 = ~valid_bits;
+            if (invalid_bits != 0) {
+                self.i += @ctz(invalid_bits);
+                return;
+            }
             self.i += lanes;
         }
         while (self.i < self.src.len and isIdentPart(self.src[self.i])) self.i += 1;
@@ -794,26 +1123,25 @@ pub const Lexer = struct {
             }
         }
         if (t.kind == .lbrace) {
-            if (self.brace_top < self.brace_obj.len) {
+            if (self.brace_top < max_brace_obj_depth) {
                 const function_expr_body = self.pending_function_expr and prev == .rparen;
-                self.brace_obj[self.brace_top] = function_expr_body or bracePosIsObject(prev, prev_text);
+                self.setBraceObj(self.brace_top, function_expr_body or bracePosIsObject(prev, prev_text));
                 self.brace_top += 1;
                 if (function_expr_body) self.pending_function_expr = false;
             }
         } else if (t.kind == .rbrace) {
             self.last_rbrace_object = if (self.brace_top > 0) blk: {
                 self.brace_top -= 1;
-                break :blk self.brace_obj[self.brace_top];
+                break :blk self.getBraceObj(self.brace_top);
             } else false;
         } else if (t.kind == .identifier) {
-            if (std.mem.eql(u8, t.text, "function"))
+            if (t.keyword == .function)
                 self.pending_function_expr = functionExprAllowed(prev, prev_text);
             var identifier_context: u8 = 0;
             if (prev == .dot or prev == .question_dot)
                 identifier_context |= identifier_property;
             if (t.escaped_identifier) identifier_context |= identifier_escaped;
-            if (!t.escaped_identifier and t.text.len == 5 and t.text[0] == 'a' and
-                std.mem.eql(u8, t.text, "await") and
+            if (!t.escaped_identifier and t.keyword == .await and
                 prev == .identifier and prev_identifier_context == 0 and
                 std.mem.eql(u8, prev_text, "for"))
                 identifier_context |= identifier_for_await;
@@ -882,6 +1210,34 @@ pub const Lexer = struct {
         };
     }
 
+    const FirstByteClass = enum(u8) {
+        punct,
+        ident_ascii,
+        digit,
+        quote,
+        template,
+        hash,
+        dot,
+        backslash_or_non_ascii,
+    };
+
+    const first_byte_table: [256]FirstByteClass = blk: {
+        var table: [256]FirstByteClass = @splat(.punct);
+        for ('a'..('z' + 1)) |b| table[b] = .ident_ascii;
+        for ('A'..('Z' + 1)) |b| table[b] = .ident_ascii;
+        table['_'] = .ident_ascii;
+        table['$'] = .ident_ascii;
+        for ('0'..('9' + 1)) |b| table[b] = .digit;
+        table['"'] = .quote;
+        table['\''] = .quote;
+        table['`'] = .template;
+        table['#'] = .hash;
+        table['.'] = .dot;
+        table['\\'] = .backslash_or_non_ascii;
+        for (128..256) |b| table[b] = .backslash_or_non_ascii;
+        break :blk table;
+    };
+
     fn nextRaw(self: *Lexer, goal: LexicalGoal) LexError!Token {
         try self.skipTrivia();
         const start = self.i;
@@ -892,57 +1248,80 @@ pub const Lexer = struct {
         }
 
         const c = self.src[self.i];
-
-        // A substitution-closing `}` is part of TemplateMiddle/TemplateTail,
-        // not an ordinary punctuator. Nested braces keep using normal tokens
-        // until the active substitution's structural depth returns to zero.
-        if (c == '}' and self.template_brace_depths.items.len != 0 and
-            self.template_brace_depths.items[self.template_brace_depths.items.len - 1] == 0)
-            return self.lexTemplateContinuation();
-
-        // HashbangComment (`#!...`) — only valid at the very start of the source.
-        if (c == '#' and self.peek2() == '!' and start == 0) {
-            self.i += 2;
-            self.skipSingleLineCommentBody();
-            return self.nextRaw(goal);
-        }
-        // Numbers
-        if (std.ascii.isDigit(c) or (c == '.' and std.ascii.isDigit(self.peek2()))) {
-            const num = try self.lexNumber();
-            // A numeric literal may not be immediately followed by an
-            // IdentifierStart (a digit is already consumed): `3in`, `3abc`,
-            // `3.toString()` are SyntaxErrors.
-            if (self.i < self.src.len) if (self.identStartLen()) |identifier_start_len| {
-                if (identifier_start_len == 0) {
-                    const identifier_start = self.i;
-                    return self.fail(LexError.UnexpectedCharacter, .numeric_escaped_identifier, identifier_start);
+        switch (first_byte_table[c]) {
+            .ident_ascii => {
+                const name = try self.lexIdentName(1);
+                return .{
+                    .kind = .identifier,
+                    .text = name,
+                    .pos = start,
+                    .keyword = classifyKeyword(name),
+                    .escaped_identifier = self.last_identifier_escaped,
+                };
+            },
+            .digit => {
+                const num = try self.lexNumber();
+                if (self.i < self.src.len) if (self.identStartLen()) |identifier_start_len| {
+                    if (identifier_start_len == 0) {
+                        const identifier_start = self.i;
+                        return self.fail(LexError.UnexpectedCharacter, .numeric_escaped_identifier, identifier_start);
+                    }
+                    return self.fail(LexError.UnexpectedCharacter, .numeric_identifier, start);
+                };
+                return num;
+            },
+            .quote => return self.lexString(),
+            .template => return self.lexTemplateStart(),
+            .dot => {
+                if (std.ascii.isDigit(self.peek2())) {
+                    const num = try self.lexNumber();
+                    if (self.i < self.src.len) if (self.identStartLen()) |identifier_start_len| {
+                        if (identifier_start_len == 0) {
+                            const identifier_start = self.i;
+                            return self.fail(LexError.UnexpectedCharacter, .numeric_escaped_identifier, identifier_start);
+                        }
+                        return self.fail(LexError.UnexpectedCharacter, .numeric_identifier, start);
+                    };
+                    return num;
                 }
-                return self.fail(LexError.UnexpectedCharacter, .numeric_identifier, start);
-            };
-            return num;
+            },
+            .hash => {
+                // HashbangComment (`#!...`) — only valid at the very start of the source.
+                if (self.peek2() == '!' and start == 0) {
+                    self.i += 2;
+                    self.skipSingleLineCommentBody();
+                    return self.nextRaw(goal);
+                }
+                // Private names (#ident) for class private members; the name after the
+                // `#` may itself use Unicode letters or `\u` escapes.
+                self.i += 1; // '#'
+                const start_len = self.identStartLen() orelse
+                    return self.failAt(LexError.UnexpectedCharacter, .invalid_character, start, start);
+                const name = try self.lexIdentNameWithOwnedPrefix("#", start_len);
+                self.saw_private_name = true;
+                const text = if (self.last_identifier_escaped) name else self.src[start..self.i];
+                return .{ .kind = .private_name, .text = text, .pos = start };
+            },
+            .backslash_or_non_ascii => {
+                if (self.identStartLen()) |start_len| {
+                    const name = try self.lexIdentName(start_len);
+                    return .{
+                        .kind = .identifier,
+                        .text = name,
+                        .pos = start,
+                        .keyword = classifyKeyword(name),
+                        .escaped_identifier = self.last_identifier_escaped,
+                    };
+                }
+            },
+            .punct => {
+                // A substitution-closing `}` is part of TemplateMiddle/TemplateTail,
+                // not an ordinary punctuator.
+                if (c == '}' and self.template_brace_depths.items.len != 0 and
+                    self.template_brace_depths.items[self.template_brace_depths.items.len - 1] == 0)
+                    return self.lexTemplateContinuation();
+            },
         }
-        // Identifiers / keywords — ASCII, Unicode letters, or `\u` escapes.
-        if (self.identStartLen()) |start_len| {
-            const name = try self.lexIdentName(start_len);
-            return .{ .kind = .identifier, .text = name, .pos = start, .escaped_identifier = self.last_identifier_escaped };
-        }
-        // Private names (#ident) for class private members; the name after the
-        // `#` may itself use Unicode letters or `\u` escapes.
-        if (c == '#') {
-            self.i += 1; // '#'
-            const start_len = self.identStartLen() orelse
-                return self.failAt(LexError.UnexpectedCharacter, .invalid_character, start, start);
-            const name = try self.lexIdentNameWithOwnedPrefix("#", start_len);
-            self.saw_private_name = true;
-            // The token's complete unescaped spelling is already stable source.
-            // Escapes seed their one owned decoded buffer with `#` directly.
-            const text = if (self.last_identifier_escaped) name else self.src[start..self.i];
-            return .{ .kind = .private_name, .text = text, .pos = start };
-        }
-        // Strings
-        if (c == '"' or c == '\'') return self.lexString();
-        // Template literals
-        if (c == '`') return self.lexTemplateStart();
 
         // Operators / punctuation
         self.i += 1;
@@ -1174,15 +1553,40 @@ pub const Lexer = struct {
                     self.i += 1; // `0xFFn` — a BigInt literal.
                     if (std.fmt.parseInt(u128, cleaned, r)) |n| {
                         if (n <= @as(u128, @intCast(std.math.maxInt(i128))))
-                            return .{ .kind = .number, .text = self.src[start..self.i], .number = @floatFromInt(n), .pos = start, .is_bigint = true, .bigint = @intCast(n) };
+                            return Token.fromBigInt(self.src[start..self.i], start, @intCast(n));
                     } else |_| {}
-                    return .{ .kind = .number, .text = self.src[start..self.i], .pos = start, .is_bigint = true, .bigint_text = try radixDigitsToDecimal(self.arena, cleaned, r) };
+                    return Token.fromBigIntText(self.src[start..self.i], start, try radixDigitsToDecimal(self.arena, cleaned, r));
                 }
                 const n: f64 = if (std.fmt.parseInt(u128, cleaned, r)) |integer|
                     @floatFromInt(integer)
                 else |_|
                     try radixIntegerToF64(cleaned, r);
-                return .{ .kind = .number, .text = self.src[start..self.i], .number = n, .pos = start };
+                return Token.fromNumber(self.src[start..self.i], start, n, false);
+            }
+        }
+        // Single-pass fast path for plain decimal integers (0 or [1-9][0-9]{0,14})
+        // without separators, fraction, exponent, or BigInt suffix.
+        const first_ch = self.src[start];
+        if (first_ch >= '0' and first_ch <= '9') {
+            var acc: u64 = first_ch - '0';
+            var j = start + 1;
+            const non_zero_lead = first_ch != '0';
+            if (non_zero_lead) {
+                while (j < self.src.len and j - start < 15) {
+                    const ch = self.src[j];
+                    if (ch < '0' or ch > '9') break;
+                    acc = acc * 10 + (ch - '0');
+                    j += 1;
+                }
+            }
+            const next_ch: u8 = if (j < self.src.len) self.src[j] else 0;
+            const plain_done = switch (next_ch) {
+                '0'...'9', '_', '.', 'e', 'E', 'n' => false,
+                else => true,
+            };
+            if (plain_done) {
+                self.i = j;
+                return Token.fromNumber(self.src[start..j], start, @floatFromInt(acc), false);
             }
         }
         while (self.i < self.src.len and (std.ascii.isDigit(self.src[self.i]) or self.src[self.i] == '_')) self.i += 1;
@@ -1225,9 +1629,9 @@ pub const Lexer = struct {
             const digits = try stripSeparators(self.arena, self.src[start..self.i]);
             self.i += 1;
             if (std.fmt.parseInt(i128, digits, 10)) |bi| {
-                return .{ .kind = .number, .text = self.src[start..self.i], .number = @floatFromInt(bi), .pos = start, .is_bigint = true, .bigint = bi };
+                return Token.fromBigInt(self.src[start..self.i], start, bi);
             } else |_| {
-                return .{ .kind = .number, .text = self.src[start..self.i], .pos = start, .is_bigint = true, .bigint_text = canonicalDecimalDigits(digits) };
+                return Token.fromBigIntText(self.src[start..self.i], start, canonicalDecimalDigits(digits));
             }
         }
         const cleaned = try stripSeparators(self.arena, self.src[start..self.i]);
@@ -1252,7 +1656,7 @@ pub const Lexer = struct {
                 n = v;
             }
         }
-        return .{ .kind = .number, .text = num_tok, .number = n, .pos = start, .legacy_octal = legacy };
+        return Token.fromNumber(num_tok, start, n, legacy);
     }
 
     fn lexString(self: *Lexer) LexError!Token {
@@ -1480,7 +1884,7 @@ pub const Lexer = struct {
         self.i += 1; // closing /
         const flags_start = self.i;
         while (self.i < self.src.len and isIdentPart(self.src[self.i])) self.i += 1;
-        return .{ .kind = .regex, .text = pattern, .flags = self.src[flags_start..self.i], .pos = start };
+        return Token.fromRegex(pattern, self.src[flags_start..self.i], start);
     }
 };
 
@@ -2047,11 +2451,11 @@ test "lexer tokenizes arithmetic" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var lx = Lexer.init(arena.allocator(), "1 + 2 * 3");
-    try std.testing.expectEqual(@as(f64, 1), (try lx.next()).number);
+    try std.testing.expectEqual(@as(f64, 1), (try lx.next()).numberValue());
     try std.testing.expectEqual(TokenKind.plus, (try lx.next()).kind);
-    try std.testing.expectEqual(@as(f64, 2), (try lx.next()).number);
+    try std.testing.expectEqual(@as(f64, 2), (try lx.next()).numberValue());
     try std.testing.expectEqual(TokenKind.star, (try lx.next()).kind);
-    try std.testing.expectEqual(@as(f64, 3), (try lx.next()).number);
+    try std.testing.expectEqual(@as(f64, 3), (try lx.next()).numberValue());
     try std.testing.expectEqual(TokenKind.eof, (try lx.next()).kind);
 }
 
@@ -2136,7 +2540,7 @@ test "lexer preserves numeric separator values forms and source offsets" {
         var lexer = Lexer.init(arena.allocator(), case.source);
         const token = try lexer.next();
         try std.testing.expectEqual(TokenKind.number, token.kind);
-        try std.testing.expectEqual(case.expected, token.number);
+        try std.testing.expectEqual(case.expected, token.numberValue());
         try std.testing.expectEqualStrings(case.source, token.text);
         try std.testing.expectEqual(@as(usize, 0), token.pos);
         try std.testing.expectEqual(case.source.len, token.end);
@@ -2147,13 +2551,13 @@ test "lexer preserves numeric separator values forms and source offsets" {
     var small_bigint = Lexer.init(bigint_arena.allocator(), "123_456n");
     const small = try small_bigint.next();
     try std.testing.expect(small.is_bigint);
-    try std.testing.expectEqual(@as(i128, 123_456), small.bigint);
+    try std.testing.expectEqual(@as(i128, 123_456), small.bigintValue());
 
     const large_source = "340_282_366_920_938_463_463_374_607_431_768_211_456n";
     var large_bigint = Lexer.init(bigint_arena.allocator(), large_source);
     const large = try large_bigint.next();
     try std.testing.expect(large.is_bigint);
-    try std.testing.expectEqualStrings("340282366920938463463374607431768211456", large.bigint_text.?);
+    try std.testing.expectEqualStrings("340282366920938463463374607431768211456", large.bigintText().?);
     try std.testing.expectEqualStrings(large_source, large.text);
     try std.testing.expectEqual(large_source.len, large.end);
 
@@ -2181,15 +2585,15 @@ test "lexer preserves numeric separator values forms and source offsets" {
     var wide_lexer = Lexer.init(wide_arena.allocator(), wide_radix);
     const wide = try wide_lexer.next();
     try std.testing.expectEqual(TokenKind.number, wide.kind);
-    try std.testing.expect(std.math.isFinite(wide.number));
-    try std.testing.expect(wide.number > @as(f64, @floatFromInt(std.math.maxInt(u128))));
-    try std.testing.expectEqual(@as(u64, 0x51f0000000000000), @as(u64, @bitCast(wide.number)));
+    try std.testing.expect(std.math.isFinite(wide.numberValue()));
+    try std.testing.expect(wide.numberValue() > @as(f64, @floatFromInt(std.math.maxInt(u128))));
+    try std.testing.expectEqual(@as(u64, 0x51f0000000000000), @as(u64, @bitCast(wide.numberValue())));
     try std.testing.expectEqualStrings(wide_radix, wide.text);
 
     const rounded_source = "0b100011100010011101010100100111101101001011100001110101001101110101110111101011110011111101111100011110000000010111100000110010100";
     var rounded_lexer = Lexer.init(wide_arena.allocator(), rounded_source);
     const rounded = try rounded_lexer.next();
-    try std.testing.expectEqual(@as(u64, 0x47f1c4ea93da5c3b), @as(u64, @bitCast(rounded.number)));
+    try std.testing.expectEqual(@as(u64, 0x47f1c4ea93da5c3b), @as(u64, @bitCast(rounded.numberValue())));
 }
 
 test "lexer borrows canonical oversized decimal BigInt digits" {
@@ -2199,17 +2603,17 @@ test "lexer borrows canonical oversized decimal BigInt digits" {
     var plain_lexer = Lexer.init(fixed.allocator(), plain);
     const plain_token = try plain_lexer.next();
     try std.testing.expect(plain_token.is_bigint);
-    try std.testing.expectEqualStrings(plain[0 .. plain.len - 1], plain_token.bigint_text.?);
-    try std.testing.expectEqual(@intFromPtr(plain.ptr), @intFromPtr(plain_token.bigint_text.?.ptr));
+    try std.testing.expectEqualStrings(plain[0 .. plain.len - 1], plain_token.bigintText().?);
+    try std.testing.expectEqual(@intFromPtr(plain.ptr), @intFromPtr(plain_token.bigintText().?.ptr));
 
     const separated = "340_282_366_920_938_463_463_374_607_431_768_211_456n";
     var measured = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var separated_lexer = Lexer.init(measured.allocator(), separated);
     const separated_token = try separated_lexer.next();
-    defer measured.allocator().free(separated_token.bigint_text.?);
-    try std.testing.expectEqualStrings(plain[0 .. plain.len - 1], separated_token.bigint_text.?);
+    defer measured.allocator().free(separated_token.bigintText().?);
+    try std.testing.expectEqualStrings(plain[0 .. plain.len - 1], separated_token.bigintText().?);
     try std.testing.expectEqual(@as(usize, 1), measured.alloc_index);
-    try std.testing.expectEqual(separated_token.bigint_text.?.len, measured.allocated_bytes);
+    try std.testing.expectEqual(separated_token.bigintText().?.len, measured.allocated_bytes);
 
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     var failing_lexer = Lexer.init(failing.allocator(), separated);
@@ -2232,7 +2636,7 @@ test "lexer converts oversized radix BigInts through bounded exact storage" {
         var lexer = Lexer.init(arena.allocator(), source);
         const token = try lexer.next();
         try std.testing.expect(token.is_bigint);
-        try std.testing.expectEqualStrings(expected, token.bigint_text.?);
+        try std.testing.expectEqualStrings(expected, token.bigintText().?);
         try std.testing.expectEqualStrings(source, token.text);
         try std.testing.expectEqual(@as(usize, 0), token.pos);
         try std.testing.expectEqual(source.len, token.end);
@@ -2242,8 +2646,8 @@ test "lexer converts oversized radix BigInts through bounded exact storage" {
     defer small_arena.deinit();
     var small_lexer = Lexer.init(small_arena.allocator(), "0xFFn");
     const small = try small_lexer.next();
-    try std.testing.expectEqual(@as(i128, 255), small.bigint);
-    try std.testing.expectEqual(@as(?[]const u8, null), small.bigint_text);
+    try std.testing.expectEqual(@as(i128, 255), small.bigintValue());
+    try std.testing.expectEqual(@as(?[]const u8, null), small.bigintText());
 
     const wide = "ffffffffffffffffffffffffffffffff";
     var measured_arena = std.heap.ArenaAllocator.init(std.testing.allocator);

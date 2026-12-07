@@ -88,7 +88,17 @@ const type_fingerprint: u64 = blk: {
     break :blk std.hash.Wyhash.hash(0x5a4a_5343_4153_5400, text);
 };
 
-const pointee_types = [_]type{ Node, ast.FunctionNode, ast.TryNode, ast.ExportNode };
+const pointee_types = [_]type{
+    Node,
+    ast.FunctionNode,
+    ast.TryNode,
+    ast.ExportNode,
+    ast.BigIntLit,
+    ast.ClassExpr,
+    ast.TaggedTemplate,
+    ast.ForIn,
+    ast.ImportDecl,
+};
 
 fn pointeeIndex(comptime T: type) u32 {
     inline for (pointee_types, 0..) |P, index| if (P == T) return index;
