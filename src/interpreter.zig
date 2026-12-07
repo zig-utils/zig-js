@@ -9693,6 +9693,11 @@ pub const Interpreter = struct {
         const superclass = if (super_obj) |object| Value.obj(object) else Value.nul();
         const superclass_root = try self.pushTempRoot(superclass);
         defer self.restoreTempRoots(superclass_root);
+        const super_proto_val = if (super_proto) |object| Value.obj(object) else Value.nul();
+        const super_proto_root = try self.pushTempRoot(super_proto_val);
+        defer self.restoreTempRoots(super_proto_root);
+        const computed_keys_root = if (computed_keys) |keys| try self.pushTempRootSlice(keys) else null;
+        defer if (computed_keys_root) |mark| self.restoreTempRoots(mark);
         // A class evaluated inside any PrivateEnvironment rewrites raw names to
         // that evaluation's storage keys. Copy its own body first, stopping at
         // nested-class boundaries: each nested class copies its body when its
@@ -9855,8 +9860,12 @@ pub const Interpreter = struct {
         try proto.setAttr(self.arena, "constructor", .{ .writable = true, .enumerable = false, .configurable = true });
 
         // Link the prototype chains for inheritance.
-        if (super_obj) |so| {
-            proto.setProtoAtomic(super_proto);
+        const rooted_superclass = self.tempRoot(superclass_root, superclass);
+        const rooted_super_obj: ?*value.Object = if (rooted_superclass.isObject()) rooted_superclass.asObj() else null;
+        const rooted_super_proto_val = self.tempRoot(super_proto_root, super_proto_val);
+        const rooted_super_proto: ?*value.Object = if (rooted_super_proto_val.isObject()) rooted_super_proto_val.asObj() else null;
+        if (rooted_super_obj) |so| {
+            proto.setProtoAtomic(rooted_super_proto);
             class_obj.setProtoAtomic(so); // static methods inherit
         } else if (derived) {
             // `extends null`: the prototype object's [[Prototype]] is null; the
@@ -9866,7 +9875,7 @@ pub const Interpreter = struct {
         // The constructor's home object is the prototype; super(...) targets the superclass.
         if (funcOf(class_val)) |cf| {
             cf.home_object = proto;
-            cf.super_ctor = super_obj;
+            cf.super_ctor = rooted_super_obj;
             cf.private_map = private_map; // a direct eval in a field initializer resolves private names
             cf.is_class_constructor = true;
             cf.is_derived_constructor = derived;
@@ -9916,7 +9925,11 @@ pub const Interpreter = struct {
                 if (computed_keys) |keys| {
                     if (computed_i >= keys.len)
                         return self.throwError("TypeError", "missing computed class name");
-                    const key = try self.toPropertyKeyValue(keys[computed_i]);
+                    const raw_key = if (self.gc != null and computed_keys_root != null)
+                        self.gc_temp_roots.items[computed_keys_root.? + computed_i]
+                    else
+                        keys[computed_i];
+                    const key = try self.toPropertyKeyValue(raw_key);
                     computed_i += 1;
                     break :blk key;
                 }

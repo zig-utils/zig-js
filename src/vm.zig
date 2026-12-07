@@ -3188,11 +3188,56 @@ fn applyBinaryEffect(vm: *Interpreter, op: bc.Op, lhs: Value, rhs: Value) EvalEr
     return vm.applyBinary(binOp(op), lhs, rhs);
 }
 
-fn spreadArguments(vm: *Interpreter, args_array: Value) EvalError![]const Value {
+fn pushSpreadArguments(
+    vm: *Interpreter,
+    stack: *OperandStack,
+    stack_alloc: std.mem.Allocator,
+    args_array: Value,
+) EvalError!usize {
     if (!args_array.isObject() or args_array.asObj().is_symbol or args_array.asObj().is_bigint or
         !args_array.asObj().is_array)
         return vm.throwError("TypeError", "internal spread argument list is not an array");
-    return args_array.asObj().internalElementsSnapshot(vm.arena);
+    const obj = args_array.asObj();
+    while (true) {
+        const locked = obj.lockElements();
+        const items = obj.elementsItems();
+        if (stack.capacity - stack.items.len >= items.len) {
+            const base = stack.items.len;
+            stack.items.len = base + items.len;
+            @memcpy(stack.items[base..], items);
+            const count = items.len;
+            obj.unlockElements(locked);
+            return count;
+        }
+        const needed = stack.items.len + items.len;
+        obj.unlockElements(locked);
+        try stack.ensureTotalCapacity(stack_alloc, needed);
+    }
+}
+
+fn spreadArgumentsRooted(
+    vm: *Interpreter,
+    args_array: Value,
+    scratch: *std.ArrayListUnmanaged(Value),
+    scratch_alloc: std.mem.Allocator,
+) EvalError![]const Value {
+    if (!args_array.isObject() or args_array.asObj().is_symbol or args_array.asObj().is_bigint or
+        !args_array.asObj().is_array)
+        return vm.throwError("TypeError", "internal spread argument list is not an array");
+    const obj = args_array.asObj();
+    while (true) {
+        const locked = obj.lockElements();
+        const items = obj.elementsItems();
+        if (scratch.capacity - scratch.items.len >= items.len) {
+            const base = scratch.items.len;
+            scratch.appendSliceAssumeCapacity(items);
+            obj.unlockElements(locked);
+            return scratch.items[base..];
+        }
+        const needed = scratch.items.len + items.len;
+        obj.unlockElements(locked);
+        try scratch.ensureTotalCapacity(scratch_alloc, needed);
+    }
 }
 
 /// The CallExpression owning the call opcode currently executing. `ip` has
@@ -4633,11 +4678,29 @@ test "vm parameter direct-eval entry allocation failure restores the caller acti
 }
 
 fn callSpreadValue(vm: *Interpreter, callee: Value, args_array: Value, this_val: Value, site: interp.CallSite) EvalError!Value {
-    return callValue(vm, callee, try spreadArguments(vm, args_array), this_val, site);
+    if (vm.gc != null) {
+        const mark = vm.gc_temp_roots.items.len;
+        defer vm.restoreTempRoots(mark);
+        const args = try spreadArgumentsRooted(vm, args_array, &vm.gc_temp_roots, vm.gcRootAllocator());
+        return callValue(vm, callee, args, this_val, site);
+    }
+    var tmp: std.ArrayListUnmanaged(Value) = .empty;
+    const tmp_alloc = gc_mod.temporaryAllocator(vm.arena);
+    defer tmp.deinit(tmp_alloc);
+    return callValue(vm, callee, try spreadArgumentsRooted(vm, args_array, &tmp, tmp_alloc), this_val, site);
 }
 
 fn callEvalSpreadValue(vm: *Interpreter, callee: Value, args_array: Value, site: interp.CallSite) EvalError!Value {
-    return callEvalValue(vm, callee, try spreadArguments(vm, args_array), site);
+    if (vm.gc != null) {
+        const mark = vm.gc_temp_roots.items.len;
+        defer vm.restoreTempRoots(mark);
+        const args = try spreadArgumentsRooted(vm, args_array, &vm.gc_temp_roots, vm.gcRootAllocator());
+        return callEvalValue(vm, callee, args, site);
+    }
+    var tmp: std.ArrayListUnmanaged(Value) = .empty;
+    const tmp_alloc = gc_mod.temporaryAllocator(vm.arena);
+    defer tmp.deinit(tmp_alloc);
+    return callEvalValue(vm, callee, try spreadArgumentsRooted(vm, args_array, &tmp, tmp_alloc), site);
 }
 
 fn constructSpreadValue(vm: *Interpreter, callee: Value, args_array: Value) EvalError!Value {
@@ -4645,7 +4708,16 @@ fn constructSpreadValue(vm: *Interpreter, callee: Value, args_array: Value) Eval
 }
 
 fn constructSpreadValueAtSite(vm: *Interpreter, callee: Value, args_array: Value, site: interp.EvaluationSite) EvalError!Value {
-    return constructAtSite(vm, callee, try spreadArguments(vm, args_array), site);
+    if (vm.gc != null) {
+        const mark = vm.gc_temp_roots.items.len;
+        defer vm.restoreTempRoots(mark);
+        const args = try spreadArgumentsRooted(vm, args_array, &vm.gc_temp_roots, vm.gcRootAllocator());
+        return constructAtSite(vm, callee, args, site);
+    }
+    var tmp: std.ArrayListUnmanaged(Value) = .empty;
+    const tmp_alloc = gc_mod.temporaryAllocator(vm.arena);
+    defer tmp.deinit(tmp_alloc);
+    return constructAtSite(vm, callee, try spreadArgumentsRooted(vm, args_array, &tmp, tmp_alloc), site);
 }
 
 fn tailCallValue(vm: *Interpreter, callee: Value, args: []const Value, this_val: Value, site: interp.CallSite) EvalError!Value {
@@ -4665,7 +4737,16 @@ fn tailCallEvalValue(vm: *Interpreter, callee: Value, args: []const Value, site:
 }
 
 fn tailCallSpreadValue(vm: *Interpreter, callee: Value, args_array: Value, this_val: Value, site: interp.CallSite) EvalError!Value {
-    return tailCallValue(vm, callee, try spreadArguments(vm, args_array), this_val, site);
+    if (vm.gc != null) {
+        const mark = vm.gc_temp_roots.items.len;
+        defer vm.restoreTempRoots(mark);
+        const args = try spreadArgumentsRooted(vm, args_array, &vm.gc_temp_roots, vm.gcRootAllocator());
+        return tailCallValue(vm, callee, args, this_val, site);
+    }
+    var tmp: std.ArrayListUnmanaged(Value) = .empty;
+    const tmp_alloc = gc_mod.temporaryAllocator(vm.arena);
+    defer tmp.deinit(tmp_alloc);
+    return tailCallValue(vm, callee, try spreadArgumentsRooted(vm, args_array, &tmp, tmp_alloc), this_val, site);
 }
 
 fn tailCallMethodValue(vm: *Interpreter, receiver: Value, name: []const u8, args: []const Value, site: interp.CallSite) EvalError!Value {
@@ -9836,7 +9917,7 @@ fn runChunk(
                 // the current `this` as receiver (so an inherited getter sees it).
                 const home = vm.call_state.home_object orelse return vm.throwError("SyntaxError", "'super' outside a method");
                 const receiver = try initializedThis(vm);
-                const parent = home.proto orelse return vm.throwError("TypeError", "null is not an object");
+                const parent = home.protoAtomic() orelse return vm.throwError("TypeError", "null is not an object");
                 const name = chunk.names.items[inst.a];
                 try stack.append(stack_alloc, try vm.getPropertyWithReceiver(Value.obj(parent), name, receiver));
             },
@@ -9844,7 +9925,7 @@ fn runChunk(
                 const key = stack.pop().?;
                 const home = vm.call_state.home_object orelse return vm.throwError("SyntaxError", "'super' outside a method");
                 const receiver = try initializedThis(vm);
-                const parent = home.proto orelse return vm.throwError("TypeError", "null is not an object");
+                const parent = home.protoAtomic() orelse return vm.throwError("TypeError", "null is not an object");
                 try stack.append(stack_alloc, try getSuperIndex(vm, Value.obj(parent), key, receiver));
             },
             .check_super_this => {
@@ -10036,7 +10117,7 @@ fn runChunk(
                         if (parallel_sync) o.lockProperties();
                         defer if (parallel_sync) o.unlockProperties();
                         const plain_metadata = o.accessorsMap() == null and o.attrsMap() == null;
-                        if (!o.is_array and (plain_metadata or !parallel_sync)) {
+                        if (!o.is_array and (vm.global_object == null or o != vm.global_object.?) and (plain_metadata or !parallel_sync)) {
                             if (chunk.icAt(ip - 1)) |ic| {
                                 const slot = ic.lookupSlotMode(o.shape, parallel_sync) orelse resolved: {
                                     const sh = o.shape orelse break :resolved null;
@@ -10414,9 +10495,12 @@ fn runChunk(
                 try stack.append(stack_alloc, result);
             },
             .super_construct_spread => {
-                const args_array = stack.pop().?;
-                const super_constructor = stack.pop().?;
-                try stack.append(stack_alloc, try constructSuper(vm, super_constructor, try spreadArguments(vm, args_array)));
+                const frame_base = stack.items.len - 2;
+                const args_base = stack.items.len;
+                _ = try pushSpreadArguments(vm, stack, stack_alloc, stack.items[frame_base + 1]);
+                const result = try constructSuper(vm, stack.items[frame_base], stack.items[args_base..]);
+                stack.shrinkRetainingCapacity(frame_base);
+                try stack.append(stack_alloc, result);
             },
             .super_construct_default => {
                 const active_frame = frame orelse return vm.throwError("InternalError", "default derived constructor has no frame");
@@ -10436,66 +10520,83 @@ fn runChunk(
                 try stack.append(stack_alloc, result);
             },
             .call_spread => {
-                const args_arr = stack.pop().?;
-                const callee = stack.pop().?;
-                try stack.append(stack_alloc, try callValue(vm, callee, try spreadArguments(vm, args_arr), Value.undef(), vmCallSite(chunk, ip)));
+                const frame_base = stack.items.len - 2;
+                const args_base = stack.items.len;
+                _ = try pushSpreadArguments(vm, stack, stack_alloc, stack.items[frame_base + 1]);
+                const result = try callValue(vm, stack.items[frame_base], stack.items[args_base..], Value.undef(), vmCallSite(chunk, ip));
+                stack.shrinkRetainingCapacity(frame_base);
+                try stack.append(stack_alloc, result);
             },
             .call_eval_spread => {
-                const args_arr = stack.pop().?;
-                const callee = stack.pop().?;
-                try stack.append(stack_alloc, try callEvalValue(vm, callee, try spreadArguments(vm, args_arr), vmCallSite(chunk, ip)));
+                const frame_base = stack.items.len - 2;
+                const args_base = stack.items.len;
+                _ = try pushSpreadArguments(vm, stack, stack_alloc, stack.items[frame_base + 1]);
+                const result = try callEvalValue(vm, stack.items[frame_base], stack.items[args_base..], vmCallSite(chunk, ip));
+                stack.shrinkRetainingCapacity(frame_base);
+                try stack.append(stack_alloc, result);
             },
             .call_eval_with_this_spread => {
-                const args_arr = stack.pop().?;
-                const this_val = stack.pop().?;
-                const callee = stack.pop().?;
-                try stack.append(stack_alloc, try callEvalValueWithThis(vm, callee, try spreadArguments(vm, args_arr), this_val, vmCallSite(chunk, ip)));
+                const frame_base = stack.items.len - 3;
+                const args_base = stack.items.len;
+                _ = try pushSpreadArguments(vm, stack, stack_alloc, stack.items[frame_base + 2]);
+                const result = try callEvalValueWithThis(vm, stack.items[frame_base], stack.items[args_base..], stack.items[frame_base + 1], vmCallSite(chunk, ip));
+                stack.shrinkRetainingCapacity(frame_base);
+                try stack.append(stack_alloc, result);
             },
             .call_eval_activation_spread => {
-                const args_arr = stack.pop().?;
-                const callee = stack.pop().?;
-                try stack.append(stack_alloc, try callActivationEvalValue(
+                const frame_base = stack.items.len - 2;
+                const args_base = stack.items.len;
+                _ = try pushSpreadArguments(vm, stack, stack_alloc, stack.items[frame_base + 1]);
+                const result = try callActivationEvalValue(
                     vm,
                     chunk,
                     frame,
                     exec,
                     inst.a,
-                    callee,
-                    try spreadArguments(vm, args_arr),
+                    stack.items[frame_base],
+                    stack.items[args_base..],
                     null,
                     vmCallSite(chunk, ip),
-                ));
+                );
+                stack.shrinkRetainingCapacity(frame_base);
+                try stack.append(stack_alloc, result);
             },
             .call_eval_activation_with_this_spread => {
-                const args_arr = stack.pop().?;
-                const this_val = stack.pop().?;
-                const callee = stack.pop().?;
-                try stack.append(stack_alloc, try callActivationEvalValue(
+                const frame_base = stack.items.len - 3;
+                const args_base = stack.items.len;
+                _ = try pushSpreadArguments(vm, stack, stack_alloc, stack.items[frame_base + 2]);
+                const result = try callActivationEvalValue(
                     vm,
                     chunk,
                     frame,
                     exec,
                     inst.a,
-                    callee,
-                    try spreadArguments(vm, args_arr),
-                    this_val,
+                    stack.items[frame_base],
+                    stack.items[args_base..],
+                    stack.items[frame_base + 1],
                     vmCallSite(chunk, ip),
-                ));
+                );
+                stack.shrinkRetainingCapacity(frame_base);
+                try stack.append(stack_alloc, result);
             },
             .call_with_this_spread => {
-                const args_arr = stack.pop().?;
-                const this_val = stack.pop().?;
-                const callee = stack.pop().?;
-                try stack.append(stack_alloc, try callValue(vm, callee, try spreadArguments(vm, args_arr), this_val, vmCallSite(chunk, ip)));
+                const frame_base = stack.items.len - 3;
+                const args_base = stack.items.len;
+                _ = try pushSpreadArguments(vm, stack, stack_alloc, stack.items[frame_base + 2]);
+                const result = try callValue(vm, stack.items[frame_base], stack.items[args_base..], stack.items[frame_base + 1], vmCallSite(chunk, ip));
+                stack.shrinkRetainingCapacity(frame_base);
+                try stack.append(stack_alloc, result);
             },
             .tail_call_spread => {
-                const args_arr = stack.items[stack.items.len - 1];
-                const callee = stack.items[stack.items.len - 2];
-                const args = try spreadArguments(vm, args_arr);
+                const frame_base = stack.items.len - 2;
+                const args_base = stack.items.len;
+                _ = try pushSpreadArguments(vm, stack, stack_alloc, stack.items[frame_base + 1]);
+                const callee = stack.items[frame_base];
+                const args = stack.items[args_base..];
                 if (vm.driver_active) {
                     if (jsChunkFn(callee)) |func| {
                         const act = try buildActivation(vm, func, func.compiledChunk().?, args, Value.undef(), Value.undef());
-                        stack.shrinkRetainingCapacity(stack.items.len - 2);
+                        stack.shrinkRetainingCapacity(frame_base);
                         exec.acc = acc;
                         exec.ip = ip;
                         vm.pending_activation = act;
@@ -10503,17 +10604,21 @@ fn runChunk(
                         return acc;
                     }
                 }
-                return try callValue(vm, callee, args, Value.undef(), vmCallSite(chunk, ip));
+                const result = try callValue(vm, callee, args, Value.undef(), vmCallSite(chunk, ip));
+                stack.shrinkRetainingCapacity(frame_base);
+                return result;
             },
             .tail_call_with_this_spread => {
-                const args_arr = stack.items[stack.items.len - 1];
-                const this_val = stack.items[stack.items.len - 2];
-                const callee = stack.items[stack.items.len - 3];
-                const args = try spreadArguments(vm, args_arr);
+                const frame_base = stack.items.len - 3;
+                const args_base = stack.items.len;
+                _ = try pushSpreadArguments(vm, stack, stack_alloc, stack.items[frame_base + 2]);
+                const callee = stack.items[frame_base];
+                const this_val = stack.items[frame_base + 1];
+                const args = stack.items[args_base..];
                 if (vm.driver_active) {
                     if (jsChunkFn(callee)) |func| {
                         const act = try buildActivation(vm, func, func.compiledChunk().?, args, this_val, Value.undef());
-                        stack.shrinkRetainingCapacity(stack.items.len - 3);
+                        stack.shrinkRetainingCapacity(frame_base);
                         exec.acc = acc;
                         exec.ip = ip;
                         vm.pending_activation = act;
@@ -10521,16 +10626,20 @@ fn runChunk(
                         return acc;
                     }
                 }
-                return try callValue(vm, callee, args, this_val, vmCallSite(chunk, ip));
+                const result = try callValue(vm, callee, args, this_val, vmCallSite(chunk, ip));
+                stack.shrinkRetainingCapacity(frame_base);
+                return result;
             },
             .tail_call_eval_activation_spread => {
-                const args_arr = stack.items[stack.items.len - 1];
-                const callee = stack.items[stack.items.len - 2];
-                const args = try spreadArguments(vm, args_arr);
+                const frame_base = stack.items.len - 2;
+                const args_base = stack.items.len;
+                _ = try pushSpreadArguments(vm, stack, stack_alloc, stack.items[frame_base + 1]);
+                const callee = stack.items[frame_base];
+                const args = stack.items[args_base..];
                 if (vm.driver_active and !vm.isDirectEvalCallee(callee)) {
                     if (jsChunkFn(callee)) |func| {
                         const act = try buildActivation(vm, func, func.compiledChunk().?, args, Value.undef(), Value.undef());
-                        stack.shrinkRetainingCapacity(stack.items.len - 2);
+                        stack.shrinkRetainingCapacity(frame_base);
                         exec.acc = acc;
                         exec.ip = ip;
                         vm.pending_activation = act;
@@ -10538,17 +10647,21 @@ fn runChunk(
                         return acc;
                     }
                 }
-                return try callActivationEvalValue(vm, chunk, frame, exec, inst.a, callee, args, null, vmCallSite(chunk, ip));
+                const result = try callActivationEvalValue(vm, chunk, frame, exec, inst.a, callee, args, null, vmCallSite(chunk, ip));
+                stack.shrinkRetainingCapacity(frame_base);
+                return result;
             },
             .tail_call_eval_activation_with_this_spread => {
-                const args_arr = stack.items[stack.items.len - 1];
-                const this_val = stack.items[stack.items.len - 2];
-                const callee = stack.items[stack.items.len - 3];
-                const args = try spreadArguments(vm, args_arr);
+                const frame_base = stack.items.len - 3;
+                const args_base = stack.items.len;
+                _ = try pushSpreadArguments(vm, stack, stack_alloc, stack.items[frame_base + 2]);
+                const callee = stack.items[frame_base];
+                const this_val = stack.items[frame_base + 1];
+                const args = stack.items[args_base..];
                 if (vm.driver_active and !vm.isDirectEvalCallee(callee)) {
                     if (jsChunkFn(callee)) |func| {
                         const act = try buildActivation(vm, func, func.compiledChunk().?, args, this_val, Value.undef());
-                        stack.shrinkRetainingCapacity(stack.items.len - 3);
+                        stack.shrinkRetainingCapacity(frame_base);
                         exec.acc = acc;
                         exec.ip = ip;
                         vm.pending_activation = act;
@@ -10556,12 +10669,17 @@ fn runChunk(
                         return acc;
                     }
                 }
-                return try callActivationEvalValue(vm, chunk, frame, exec, inst.a, callee, args, this_val, vmCallSite(chunk, ip));
+                const result = try callActivationEvalValue(vm, chunk, frame, exec, inst.a, callee, args, this_val, vmCallSite(chunk, ip));
+                stack.shrinkRetainingCapacity(frame_base);
+                return result;
             },
             .new_spread => {
-                const args_arr = stack.pop().?;
-                const callee = stack.pop().?;
-                try stack.append(stack_alloc, try constructAtSite(vm, callee, try spreadArguments(vm, args_arr), vmEvaluationSite(chunk, ip)));
+                const frame_base = stack.items.len - 2;
+                const args_base = stack.items.len;
+                _ = try pushSpreadArguments(vm, stack, stack_alloc, stack.items[frame_base + 1]);
+                const result = try constructAtSite(vm, stack.items[frame_base], stack.items[args_base..], vmEvaluationSite(chunk, ip));
+                stack.shrinkRetainingCapacity(frame_base);
+                try stack.append(stack_alloc, result);
             },
 
             .ret => {
@@ -10853,20 +10971,21 @@ fn runChunk(
                 const total_count: usize = inst.b;
                 const heritage_count: usize = if (c.superclass != null) 2 else 0;
                 const name_count: usize = @intFromBool(template.name_from_stack);
-                if (total_count < heritage_count + name_count) return error.OutOfMemory;
-                const computed_count = total_count - heritage_count - name_count;
-                const keys = try vm.arena.alloc(Value, computed_count);
-                var i = computed_count;
-                while (i > 0) {
-                    i -= 1;
-                    keys[i] = stack.pop().?;
-                }
+                if (total_count < heritage_count + name_count or stack.items.len < total_count) return error.OutOfMemory;
+                // Keep name_key, heritage, and computed keys on the GC-rooted
+                // operand stack across evalClassTemplate/buildClass (zero arena
+                // allocation and full moving-GC root coverage).
+                const frame_base = stack.items.len - total_count;
+                const name_key: ?Value = if (template.name_from_stack) stack.items[frame_base] else null;
+                const heritage_base = frame_base + name_count;
                 const heritage: ?Interpreter.PreparedClassHeritage = if (c.superclass != null) .{
-                    .prototype = stack.pop().?,
-                    .constructor = stack.pop().?,
+                    .constructor = stack.items[heritage_base],
+                    .prototype = stack.items[heritage_base + 1],
                 } else null;
-                const name_key = if (template.name_from_stack) stack.pop().? else null;
-                try stack.append(stack_alloc, try evalClassTemplate(vm, template, frame, heritage, keys, name_key));
+                const keys_base = heritage_base + heritage_count;
+                const result = try evalClassTemplate(vm, template, frame, heritage, stack.items[keys_base..], name_key);
+                stack.shrinkRetainingCapacity(frame_base);
+                try stack.append(stack_alloc, result);
             },
             .template_object => {
                 const node = chunk.templates.items[inst.a];
@@ -30013,4 +30132,40 @@ test "vm: for-in honors proxy prototypes and candidate descriptors in every mode
             \\JSON.stringify([first,second,log,enumerate(shaded),abruptMatch,abruptCalls,invariant,revoked]);
         )).asStr());
     };
+}
+
+test "vm: set_prop IC syncs globalThis with rootEnv and spread/class stay rooted" {
+    const Context = @import("context.zig").Context;
+    for ([_]bool{ false, true }) |bytecode| {
+        const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{
+            .enable_gc = true,
+            .enable_jit = false,
+            .bytecode_execution_mode = if (bytecode) .required else .tree_walker,
+        });
+        defer ctx.destroy();
+        const result = try ctx.evaluate(
+            \\globalThis.sharedX = 1;
+            \\var sharedX = 2;
+            \\function writeProp(o, v) { o.sharedX = v; }
+            \\for (let i = 0; i < 8; i++) writeProp(globalThis, 40 + i);
+            \\const globalSync = (globalThis.sharedX === 47 && sharedX === 47);
+            \\function sumSpread(...xs) {
+            \\  let s = 0;
+            \\  for (const v of xs) s += v;
+            \\  return s;
+            \\}
+            \\function forward(a) { return sumSpread(...a); }
+            \\const spreadOk = forward([1, 2, 3, 4, 5]) === 15;
+            \\function makeClass(tag) {
+            \\  class Base { base() { return "b"; } }
+            \\  class Sub extends Base {
+            \\    [tag]() { return super.base() + ":" + tag; }
+            \\  }
+            \\  return new Sub()[tag]();
+            \\}
+            \\const classOk = makeClass("hello") === "b:hello";
+            \\globalSync && spreadOk && classOk;
+        );
+        try std.testing.expect(result.isBoolean() and result.asBool());
+    }
 }
