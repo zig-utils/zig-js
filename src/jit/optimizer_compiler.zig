@@ -77,6 +77,7 @@ pub const BranchSelection = struct {
     false_steps: u12 = 0,
     true_steps: u12 = 0,
     merge_steps: u12 = 0,
+    per_arm_steps: bool = false,
 };
 
 pub const SideExitBranch = struct {
@@ -995,11 +996,13 @@ pub fn lower(chunk: *const bc.Chunk, plan: *const optimizer.Plan, allocator: std
 
     var aliases: [jit.numeric_scratch_capacity]optimizer.ValueId = @splat(optimizer.ValueNode.none);
     var types: [jit.numeric_scratch_capacity]ValueType = @splat(.other);
-    for (graph.nodes, 0..) |node, node_index| if (node.kind == .block_argument) {
-        var ordinal: usize = 0;
-        for (graph.nodes[0..node_index]) |previous| if (previous.kind == .block_argument and previous.block == node.block) {
-            ordinal += 1;
-        };
+    var block_arg_ordinals = try allocator.alloc(u32, plan.blocks.len);
+    defer allocator.free(block_arg_ordinals);
+    @memset(block_arg_ordinals, 0);
+    for (graph.nodes) |node| if (node.kind == .block_argument) {
+        if (node.block >= block_arg_ordinals.len) return error.UnsupportedChunk;
+        const ordinal: usize = block_arg_ordinals[node.block];
+        block_arg_ordinals[node.block] += 1;
         var incoming: ?optimizer.Edge = null;
         var incoming_count: usize = 0;
         for (graph.edges) |edge| if (edge.to == node.block) {
@@ -1439,8 +1442,11 @@ pub fn lower(chunk: *const bc.Chunk, plan: *const optimizer.Plan, allocator: std
             if (types[condition] != .boolean) return error.UnsupportedChunk;
             const false_result = try resolveAlias(false_return.value, aliases);
             const true_result = try resolveAlias(true_return.value, aliases);
-            const false_steps = plan.blocks[0].instruction_count + plan.blocks[branch.false_block].instruction_count;
-            const true_steps = plan.blocks[0].instruction_count + plan.blocks[branch.true_block].instruction_count;
+            const entry_steps = plan.blocks[0].instruction_count;
+            const false_arm_steps = plan.blocks[branch.false_block].instruction_count;
+            const true_arm_steps = plan.blocks[branch.true_block].instruction_count;
+            const false_steps = entry_steps + false_arm_steps;
+            const true_steps = entry_steps + true_arm_steps;
             if (false_steps == true_steps) {
                 bytecode_steps = false_steps;
                 branch_selection = .{
@@ -1452,6 +1458,25 @@ pub fn lower(chunk: *const bc.Chunk, plan: *const optimizer.Plan, allocator: std
                     .origin = branch.origin,
                     .false_return_origin = false_return.origin,
                     .true_return_origin = true_return.origin,
+                };
+            } else if (entry_steps <= std.math.maxInt(u12) and
+                false_arm_steps <= std.math.maxInt(u12) and
+                true_arm_steps <= std.math.maxInt(u12))
+            {
+                bytecode_steps = entry_steps + @max(false_arm_steps, true_arm_steps);
+                branch_selection = .{
+                    .condition = @intCast(condition),
+                    .false_result = @intCast(false_result),
+                    .true_result = @intCast(true_result),
+                    .false_block = branch.false_block,
+                    .true_block = branch.true_block,
+                    .origin = branch.origin,
+                    .false_return_origin = false_return.origin,
+                    .true_return_origin = true_return.origin,
+                    .entry_steps = @intCast(entry_steps),
+                    .false_steps = @intCast(false_arm_steps),
+                    .true_steps = @intCast(true_arm_steps),
+                    .per_arm_steps = true,
                 };
             } else {
                 bytecode_steps = plan.blocks[0].instruction_count;
@@ -2981,18 +3006,23 @@ fn numericRequirements(graph: *const optimizer.ValueGraph) error{UnsupportedChun
         else => {},
     };
 
+    // Precompute block_argument ordinals in O(N) before the fixed-point loop.
+    var arg_ordinals: [jit.numeric_scratch_capacity]u16 = @splat(0);
+    var per_block_counts: [jit.numeric_scratch_capacity]u16 = @splat(0);
+    for (graph.nodes) |node| if (node.kind == .block_argument) {
+        if (node.id >= arg_ordinals.len or node.block >= per_block_counts.len) return error.UnsupportedChunk;
+        arg_ordinals[node.id] = per_block_counts[node.block];
+        per_block_counts[node.block] += 1;
+    };
+
     // Numeric phi inputs require their matching source on every predecessor.
     // Iterate to a fixed point so loop-carried chains reach the OSR import.
     var changed = true;
     while (changed) {
         changed = false;
-        for (graph.nodes, 0..) |node, node_index| {
+        for (graph.nodes) |node| {
             if (node.kind != .block_argument or !required[node.id]) continue;
-            var ordinal: usize = 0;
-            for (graph.nodes[0..node_index]) |previous|
-                if (previous.kind == .block_argument and previous.block == node.block) {
-                    ordinal += 1;
-                };
+            const ordinal: usize = arg_ordinals[node.id];
             for (graph.edges) |edge| {
                 if (edge.to != node.block or ordinal >= edge.argument_count) continue;
                 const source = graph.edge_arguments[edge.first_argument + ordinal];
@@ -3735,11 +3765,11 @@ fn resolveAlias(initial: optimizer.ValueId, aliases: [jit.numeric_scratch_capaci
 }
 
 pub fn compile(chunk: *const bc.Chunk) !jit.CompiledCode {
-    return compileWithAllocator(chunk, std.heap.page_allocator);
+    return compileWithAllocator(chunk, std.heap.c_allocator);
 }
 
 pub fn compileObserved(chunk: *const bc.Chunk) !jit.CompiledCode {
-    return compileObservedWithAllocator(chunk, std.heap.page_allocator);
+    return compileObservedWithAllocator(chunk, std.heap.c_allocator);
 }
 
 pub fn compileWithAllocator(chunk: *const bc.Chunk, scratch_allocator: std.mem.Allocator) !jit.CompiledCode {
@@ -3755,8 +3785,6 @@ fn lowerCompactedLoop(
     plan: *const optimizer.Plan,
     allocator: std.mem.Allocator,
 ) !Program {
-    if (plan.graph.nodes.len <= jit.numeric_scratch_capacity) return error.UnsupportedChunk;
-
     var outer = compactSelectedLoopPlan(plan, allocator, true) catch |err| switch (err) {
         error.UnsupportedChunk => null,
         else => return err,
@@ -4184,22 +4212,25 @@ fn compileAarch64WithAllocator(
         try emitStepIncrement(&assembler, branch.false_steps);
         try emitSideExit(&assembler, &returns, branch.false_deopt_index, program.deopt_points[branch.false_deopt_index].exit_ip);
     } else if (program.branch) |branch| {
+        comptime {
+            std.debug.assert((Value.boolVal(false).rawBits() & 1) == 0);
+            std.debug.assert((Value.boolVal(true).rawBits() & 1) == 1);
+        }
+        const tracks_arm_steps = branch.merge_block != null or branch.per_arm_steps;
         for (program.operations) |operation| if (operation.block == program.execution_block)
             try emitMappedOperation(&assembler, &returns, program, operation, &pc_map, &unlowered_runtime_ops);
-        if (branch.merge_block != null) try emitBlockStepSuffix(&assembler, program, program.execution_block, branch.entry_steps);
+        if (tracks_arm_steps) try emitBlockStepSuffix(&assembler, program, program.execution_block, branch.entry_steps);
         try pc_map.mark(assembler.position(), branch.origin);
         try assembler.load64(9, 21, try slotOffset(branch.condition));
-        try assembler.movImmediate64(10, Value.boolVal(false).rawBits());
-        try assembler.compareRegister64(9, 10);
-        const false_jump = try assembler.branchConditionPlaceholder(.eq);
+        const false_jump = try assembler.testBitZeroPlaceholder(9, 0);
         try emitBlockOperations(&assembler, &returns, program, branch.true_block, &pc_map, &unlowered_runtime_ops);
-        if (branch.merge_block != null) try emitBlockStepSuffix(&assembler, program, branch.true_block, branch.true_steps);
+        if (tracks_arm_steps) try emitBlockStepSuffix(&assembler, program, branch.true_block, branch.true_steps);
         try pc_map.mark(assembler.position(), branch.true_return_origin);
         if (branch.merge_block == null) try assembler.load64(9, 21, try slotOffset(branch.true_result));
         const done = try assembler.branchPlaceholder();
-        try assembler.patchConditionBranch(false_jump, assembler.position());
+        try assembler.patchTestBranch(false_jump, assembler.position());
         try emitBlockOperations(&assembler, &returns, program, branch.false_block, &pc_map, &unlowered_runtime_ops);
-        if (branch.merge_block != null) try emitBlockStepSuffix(&assembler, program, branch.false_block, branch.false_steps);
+        if (tracks_arm_steps) try emitBlockStepSuffix(&assembler, program, branch.false_block, branch.false_steps);
         try pc_map.mark(assembler.position(), branch.false_return_origin);
         if (branch.merge_block == null) try assembler.load64(9, 21, try slotOffset(branch.false_result));
         try assembler.patchBranch(done, assembler.position());
@@ -4219,7 +4250,7 @@ fn compileAarch64WithAllocator(
     }
     if (program.side_exit == null and program.side_exit_branch == null and program.finally_dispatch == null) {
         try assembler.store64(9, 19, frameOffset("result_bits"));
-        const runtime_steps = if (program.branch != null and program.branch.?.merge_block != null)
+        const runtime_steps = if (program.branch != null and (program.branch.?.merge_block != null or program.branch.?.per_arm_steps))
             program.bytecode_steps
         else
             try runtimeOperationSteps(program);
@@ -4337,7 +4368,7 @@ fn compileAarch64WithAllocator(
         .entry_enabled = program.entry_enabled,
         .manages_steps = program.side_exit != null or program.side_exit_branch != null or
             program.finally_dispatch != null or program.native_operations.len != 0 or
-            (program.branch != null and program.branch.?.merge_block != null),
+            (program.branch != null and (program.branch.?.merge_block != null or program.branch.?.per_arm_steps)),
         .has_side_exits = program.side_exit != null or program.side_exit_branch != null or
             program.finally_dispatch != null or programHasExceptionalOperations(program) or has_continuation_exits,
         .has_continuation_exits = has_continuation_exits,
@@ -4455,6 +4486,7 @@ fn emitOperation(
 ) !void {
     switch (operation.kind) {
         .copy => {
+            if (operation.destination == operation.lhs) return;
             try assembler.load64(9, 21, try slotOffset(operation.lhs));
             try assembler.store64(9, 21, try slotOffset(operation.destination));
         },
@@ -4812,8 +4844,7 @@ fn emitDirectPropertyGuards(
     try assembler.movImmediate64(10, Value.object_kind_bits);
     try assembler.compareRegister64(11, 10);
     try direct.addFallback(try assembler.branchConditionPlaceholder(.ne), false);
-    try assembler.movImmediate64(10, Value.boxed_payload_mask);
-    try assembler.andRegister64(9, 9, 10);
+    try assembler.andMask48(9, 9);
 
     if (access == .read) {
         try emitDirectOrdinaryObjectReadGuards(assembler, direct);
@@ -5155,8 +5186,7 @@ fn emitDirectDenseArrayGuards(
     try assembler.movImmediate64(10, Value.object_kind_bits);
     try assembler.compareRegister64(11, 10);
     try direct.addFallback(try assembler.branchConditionPlaceholder(.ne), false);
-    try assembler.movImmediate64(10, Value.boxed_payload_mask);
-    try assembler.andRegister64(9, 9, 10);
+    try assembler.andMask48(9, 9);
 
     try assembler.load8(10, 9, try objectByteOffset("is_array"));
     try direct.addFallback(try assembler.branchZero32Placeholder(10), true);
@@ -5229,8 +5259,7 @@ fn emitDirectStringOrDenseArrayLengthRead(
     try assembler.movImmediate64(10, Value.string_kind_bits);
     try assembler.compareRegister64(11, 10);
     const not_string = try assembler.branchConditionPlaceholder(.ne);
-    try assembler.movImmediate64(10, Value.boxed_payload_mask);
-    try assembler.andRegister64(9, 9, 10);
+    try assembler.andMask48(9, 9);
     try assembler.addImmediate64(9, 9, @intCast(@offsetOf(StringCell, "hash")));
     try assembler.loadAcquire64(16, 9);
     try assembler.movImmediate64(10, strcell.utf16_length_mask);
@@ -6121,11 +6150,10 @@ fn emitMovingSafepointPoll(assembler: *aarch64.Assembler, deopt_index: u16, exit
 
 fn emitBackedgeObserver(assembler: *aarch64.Assembler) !void {
     try assembler.load64(17, 19, frameOffset("loop_backedge_observer"));
-    try assembler.compareImmediate64(17, 0);
-    const absent = try assembler.branchConditionPlaceholder(.eq);
+    const absent = try assembler.branchZero64Placeholder(17);
     try assembler.movImmediate32(9, 1);
     try assembler.storeRelease64(9, 17);
-    try assembler.patchConditionBranch(absent, assembler.position());
+    try assembler.patchCompareBranch(absent, assembler.position());
 }
 
 fn emitSideExit(
@@ -7829,7 +7857,7 @@ test "optimizer compiler lowers remainder with guarded u32 fast path" {
     try std.testing.expectEqual(jit.ExitStatus.operation_trap, compiled.run(&frame));
 }
 
-test "optimizer compiler side exits asymmetric control exactly" {
+test "optimizer compiler executes asymmetric control with exact per-arm steps" {
     if (!jit.supported or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -7853,9 +7881,8 @@ test "optimizer compiler side exits asymmetric control exactly" {
     var compiled = try compileObserved(&asymmetric);
     defer compiled.deinit();
     try std.testing.expect(compiled.manages_steps);
-    try std.testing.expect(compiled.has_side_exits);
-    try std.testing.expectEqual(@as(u32, 4), compiled.bytecode_steps);
-    const pc_map = compiled.native_pc_map orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!compiled.has_side_exits);
+    try std.testing.expectEqual(@as(u32, 8), compiled.bytecode_steps);
     var slots = [_]Value{Value.num(-1)};
     var scratch: [jit.numeric_scratch_capacity]u64 = undefined;
     var steps: u64 = 0;
@@ -7864,22 +7891,15 @@ test "optimizer compiler side exits asymmetric control exactly" {
         .scratch = scratch[0..].ptr,
         .steps = &steps,
     };
-    try std.testing.expectEqual(jit.ExitStatus.side_exit, compiled.run(&frame));
-    try std.testing.expectEqual(@as(usize, 4), frame.exit_ip);
-    try std.testing.expectEqual(@as(u64, 4), steps);
-    try std.testing.expectEqual(jit.DeoptPointKind.block_entry, compiled.deopt.?.points[frame.deopt_index].kind);
-    for (pc_map.entries) |entry| {
-        if (entry.bytecode_offset == @as(u32, @intCast(frame.exit_ip))) break;
-    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(jit.ExitStatus.complete, compiled.run(&frame));
+    try std.testing.expectEqual(@as(f64, 1), Value.fromRawBits(frame.result_bits).asNum());
+    try std.testing.expectEqual(@as(u64, 8), steps);
 
     slots[0] = Value.num(1);
     steps = 0;
-    try std.testing.expectEqual(jit.ExitStatus.side_exit, compiled.run(&frame));
-    try std.testing.expectEqual(@as(usize, 8), frame.exit_ip);
-    try std.testing.expectEqual(@as(u64, 4), steps);
-    for (pc_map.entries) |entry| {
-        if (entry.bytecode_offset == @as(u32, @intCast(frame.exit_ip))) break;
-    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(jit.ExitStatus.complete, compiled.run(&frame));
+    try std.testing.expectEqual(@as(f64, 2), Value.fromRawBits(frame.result_bits).asNum());
+    try std.testing.expectEqual(@as(u64, 6), steps);
 }
 
 test "optimizer compiler side exits with an active catch handler" {

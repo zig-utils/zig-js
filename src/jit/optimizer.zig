@@ -867,6 +867,30 @@ const GraphBuilder = struct {
         return id;
     }
 
+    fn isKnownNumeric(node: ValueNode) bool {
+        return switch (node.kind) {
+            .constant => RuntimeValue.fromRawBits(node.immediate).isNumber(),
+            .sub, .mul, .div, .mod => true,
+            else => false,
+        };
+    }
+
+    fn foldNumericBinary(kind: ValueKind, a: f64, b: f64) ?struct { kind: ValueKind, immediate: u64 } {
+        return switch (kind) {
+            .add => .{ .kind = .constant, .immediate = RuntimeValue.num(a + b).rawBits() },
+            .sub => .{ .kind = .constant, .immediate = RuntimeValue.num(a - b).rawBits() },
+            .mul => .{ .kind = .constant, .immediate = RuntimeValue.num(a * b).rawBits() },
+            .div => .{ .kind = .constant, .immediate = RuntimeValue.num(a / b).rawBits() },
+            .lt => .{ .kind = if (a < b) .true else .false, .immediate = 0 },
+            .le => .{ .kind = if (a <= b) .true else .false, .immediate = 0 },
+            .gt => .{ .kind = if (a > b) .true else .false, .immediate = 0 },
+            .ge => .{ .kind = if (a >= b) .true else .false, .immediate = 0 },
+            .eq, .eq_strict => .{ .kind = if (a == b) .true else .false, .immediate = 0 },
+            .neq, .neq_strict => .{ .kind = if (a != b) .true else .false, .immediate = 0 },
+            else => null,
+        };
+    }
+
     fn appendBinary(
         self: *GraphBuilder,
         block: u32,
@@ -876,14 +900,36 @@ const GraphBuilder = struct {
         rhs: ValueId,
         force_effect: bool,
     ) std.mem.Allocator.Error!ValueId {
-        const may_have_effect = force_effect or !knownSafePrimitive(self.nodes.items[lhs]) or
-            !knownSafePrimitive(self.nodes.items[rhs]);
+        const lhs_node = self.nodes.items[lhs];
+        const rhs_node = self.nodes.items[rhs];
+        const may_have_effect = force_effect or !knownSafePrimitive(lhs_node) or
+            !knownSafePrimitive(rhs_node);
         if (!may_have_effect) {
+            // Constant-fold pure numeric binary expressions at graph-build time.
+            if (lhs_node.kind == .constant and rhs_node.kind == .constant) {
+                const lv = RuntimeValue.fromRawBits(lhs_node.immediate);
+                const rv = RuntimeValue.fromRawBits(rhs_node.immediate);
+                if (lv.isNumber() and rv.isNumber()) {
+                    if (foldNumericBinary(kind, lv.asNum(), rv.asNum())) |folded| {
+                        return self.internLeaf(block, origin, folded.kind, folded.immediate);
+                    }
+                }
+            }
+            // Canonicalize commutative operand order so `a * b` and `b * a`
+            // share one CSE entry (only canonicalize `.add` when both sides are
+            // proven numeric, since string concatenation is non-commutative).
+            const commutative = switch (kind) {
+                .mul, .eq, .neq, .eq_strict, .neq_strict => true,
+                .add => isKnownNumeric(lhs_node) and isKnownNumeric(rhs_node),
+                else => false,
+            };
+            const key_lhs = if (commutative and lhs > rhs) rhs else lhs;
+            const key_rhs = if (commutative and lhs > rhs) lhs else rhs;
             const key: BinaryCseKey = .{
                 .block = block,
                 .kind = kind,
-                .lhs = lhs,
-                .rhs = rhs,
+                .lhs = key_lhs,
+                .rhs = key_rhs,
             };
             const gop = try self.binary_cse.getOrPut(self.allocator, key);
             if (gop.found_existing) return gop.value_ptr.*;
@@ -892,8 +938,8 @@ const GraphBuilder = struct {
                 .block = block,
                 .origin = origin,
                 .kind = kind,
-                .lhs = lhs,
-                .rhs = rhs,
+                .lhs = key_lhs,
+                .rhs = key_rhs,
                 .may_have_effect = false,
             });
             gop.value_ptr.* = id;

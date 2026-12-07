@@ -1395,7 +1395,7 @@ fn compileNumeric(
         break :blk IntegerSelection{ .locals = 0, .states = states, .allocator = allocator };
     };
     defer selection.deinit();
-    if (selection.locals == 0) {
+    if (selection.locals == 0 and chunk.param_count != 0) {
         selection.deinit();
         analysis.deinit();
         analysis = try analyzeNumeric(chunk, false, allocator);
@@ -1481,8 +1481,7 @@ fn compileNumeric(
     try assembler.load64(24, 21, frameOffset("steps_until_checkpoint"));
     try assembler.load64(25, 21, frameOffset("steps_until_budget"));
     for (0..chunk.param_count) |slot| {
-        try assembler.load64(9, 22, try slotOffset(slot));
-        try assembler.moveFloatFromRegister64(try numericLocalRegister(slot), 9);
+        try assembler.loadFloat64(try numericLocalRegister(slot), 22, try slotOffset(slot));
         const bit = @as(u64, 1) << @intCast(slot);
         if (selection.locals & bit != 0)
             try assembler.convertFloat64ToUnsigned64(try integerLocalRegister(selection.locals, slot), try numericLocalRegister(slot));
@@ -1695,7 +1694,7 @@ fn compileNumeric(
         .manages_steps = true,
         .frame_slots = chunk.local_count,
         .required_numeric_slots = required_numeric_slots,
-        .required_u32_slots = if (selection.locals != 0) lowBits(chunk.param_count) else 0,
+        .required_u32_slots = selection.locals & lowBits(chunk.param_count),
         .max_stack_depth = analysis.max_stack_depth,
         .native_pc_map = native_pc_map,
         .unwind = .{ .aarch64_frame_pointer = .{
