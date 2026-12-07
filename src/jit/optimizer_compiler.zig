@@ -1153,7 +1153,7 @@ pub fn lower(chunk: *const bc.Chunk, plan: *const optimizer.Plan, allocator: std
                 .ge => .ge,
                 .eq, .eq_strict => .eq,
                 .neq, .neq_strict => .neq,
-                .mod => return error.UnsupportedChunk,
+                .mod => .mod,
                 else => unreachable,
             };
             types[node.id] = switch (kind) {
@@ -4408,11 +4408,9 @@ fn emitMappedOperation(
     try emitOperation(assembler, returns, program, operation, unlowered_runtime_ops);
     var producer: ?Operation = null;
     if (operation.kind == .runtime_operation) {
-        if (operation.immediate >= program.native_operations.len) return error.UnsupportedChunk;
-        const descriptor = program.native_operations[operation.immediate];
-        if (descriptor.result_count <= 1 and
-            (descriptor.bytecode_op != @backingInt(bc.Op.load_binding_ref) or descriptor.operand_b & bc.binding_ref_load_with_base == 0))
-            producer = operation;
+        // Non-numeric scalar runtime_operations emit their continuation
+        // checkpoint strictly on the callback path inside emitRuntimeOperation,
+        // so direct inline fast paths pay zero checkpoint overhead.
     } else if (operation.kind == .runtime_result) {
         if (operation.immediate >= program.native_operations.len) return error.UnsupportedChunk;
         const descriptor = program.native_operations[operation.immediate];
@@ -4477,22 +4475,50 @@ fn emitOperation(
                 .div => .div,
                 else => unreachable,
             }, 0, 0, 1);
-            try emitCanonicalNumber(assembler, 9, 0);
-            try assembler.store64(9, 21, try slotOffset(operation.destination));
+            // AArch64 IEEE-754 binary FP ops on canonical zig-js Numbers
+            // (which never carry negative/signaling NaNs) always produce
+            // canonical positive Default NaN (0x7FF8_0000_0000_0000), never
+            // colliding with NaN-boxed tags (0xFFF8...). Store directly from d0.
+            try assembler.storeFloat64(0, 21, try slotOffset(operation.destination));
         },
         .mod => {
             try loadNumericOperands(assembler, operation);
+            // Fast path for strictly positive exact uint32 operands: avoids
+            // the C-ABI remainder call while sending ±0.0, negatives,
+            // fractional numbers, and non-finites to the exact helper.
+            try assembler.convertFloat64ToUnsigned32(9, 0);
+            try assembler.convertUnsigned32ToFloat64(2, 9);
+            try assembler.compareFloat64(0, 2);
+            const lhs_not_u32 = try assembler.branchConditionPlaceholder(.ne);
+            const lhs_zero = try assembler.branchZero32Placeholder(9);
+            try assembler.convertFloat64ToUnsigned32(10, 1);
+            try assembler.convertUnsigned32ToFloat64(2, 10);
+            try assembler.compareFloat64(1, 2);
+            const rhs_not_u32 = try assembler.branchConditionPlaceholder(.ne);
+            const rhs_zero = try assembler.branchZero32Placeholder(10);
+            try assembler.divideUnsigned32(11, 9, 10);
+            try assembler.multiplySubtract32(9, 11, 10, 9);
+            try assembler.convertUnsigned32ToFloat64(0, 9);
+            try assembler.storeFloat64(0, 21, try slotOffset(operation.destination));
+            const fast_done = try assembler.branchPlaceholder();
+
+            const slow_mod = assembler.position();
+            try assembler.patchConditionBranch(lhs_not_u32, slow_mod);
+            try assembler.patchCompareBranch(lhs_zero, slow_mod);
+            try assembler.patchConditionBranch(rhs_not_u32, slow_mod);
+            try assembler.patchCompareBranch(rhs_zero, slow_mod);
             try assembler.load64(17, 19, frameOffset("remainder"));
-            try assembler.compareImmediate64(17, 0);
-            const absent = try assembler.branchConditionPlaceholder(.eq);
+            const absent = try assembler.branchZero64Placeholder(17);
             try assembler.branchLinkRegister(17);
             try emitCanonicalNumber(assembler, 9, 0);
             try assembler.store64(9, 21, try slotOffset(operation.destination));
             const done = try assembler.branchPlaceholder();
-            try assembler.patchConditionBranch(absent, assembler.position());
+            try assembler.patchCompareBranch(absent, assembler.position());
             try assembler.movImmediate32(0, @backingInt(jit.ExitStatus.operation_trap));
             try emitReturn(assembler, returns);
-            try assembler.patchBranch(done, assembler.position());
+            const end_mod = assembler.position();
+            try assembler.patchBranch(fast_done, end_mod);
+            try assembler.patchBranch(done, end_mod);
         },
         .lt, .le, .gt, .ge, .eq, .neq => {
             try loadNumericOperands(assembler, operation);
@@ -4508,10 +4534,70 @@ fn emitOperation(
             const op: bc.Op = @fromBackingInt(@intCast(operation.immediate));
             const nullish = op == .jump_if_nullish_peek or op == .jump_if_not_nullish_peek;
             try assembler.load64(0, 21, try slotOffset(operation.lhs));
-            try assembler.movImmediate64(1, if (nullish) 1 else 0);
-            try assembler.movImmediate64(17, @intFromPtr(&jit.evaluateBranchPredicate));
-            try assembler.branchLinkRegister(17);
-            try assembler.store64(0, 21, try slotOffset(operation.destination));
+            if (nullish) {
+                try assembler.movImmediate64(9, Value.undef().rawBits());
+                try assembler.compareRegister64(0, 9);
+                const is_undef = try assembler.branchConditionPlaceholder(.eq);
+                try assembler.movImmediate64(9, Value.nul().rawBits());
+                try assembler.compareRegister64(0, 9);
+                const is_null = try assembler.branchConditionPlaceholder(.eq);
+                try assembler.movImmediate64(0, Value.boolVal(false).rawBits());
+                const not_nullish_done = try assembler.branchPlaceholder();
+                const nullish_true = assembler.position();
+                try assembler.patchConditionBranch(is_undef, nullish_true);
+                try assembler.patchConditionBranch(is_null, nullish_true);
+                try assembler.movImmediate64(0, Value.boolVal(true).rawBits());
+                try assembler.patchBranch(not_nullish_done, assembler.position());
+                try assembler.store64(0, 21, try slotOffset(operation.destination));
+            } else {
+                // Inline fast paths for booleans, numbers, undefined, and null;
+                // fall back to evaluateBranchPredicate only for strings/objects/BigInt.
+                try assembler.movImmediate64(9, Value.number_box_mask);
+                try assembler.andRegister64(10, 0, 9);
+                try assembler.compareRegister64(10, 9);
+                const not_number = try assembler.branchConditionPlaceholder(.eq);
+                try assembler.moveFloatFromRegister64(0, 0);
+                try assembler.movImmediate64(10, 0);
+                try assembler.moveFloatFromRegister64(1, 10);
+                try assembler.compareFloat64(0, 1);
+                const num_zero = try assembler.branchConditionPlaceholder(.eq);
+                const num_nan = try assembler.branchConditionPlaceholder(.vs);
+                try assembler.movImmediate64(0, Value.boolVal(true).rawBits());
+                const num_true_done = try assembler.branchPlaceholder();
+
+                try assembler.patchConditionBranch(not_number, assembler.position());
+                try assembler.movImmediate64(9, Value.boolVal(false).rawBits());
+                try assembler.compareRegister64(0, 9);
+                const is_bool_false = try assembler.branchConditionPlaceholder(.eq);
+                try assembler.movImmediate64(9, Value.boolVal(true).rawBits());
+                try assembler.compareRegister64(0, 9);
+                const is_bool_true = try assembler.branchConditionPlaceholder(.eq);
+                try assembler.movImmediate64(9, Value.undef().rawBits());
+                try assembler.compareRegister64(0, 9);
+                const is_undef = try assembler.branchConditionPlaceholder(.eq);
+                try assembler.movImmediate64(9, Value.nul().rawBits());
+                try assembler.compareRegister64(0, 9);
+                const is_null = try assembler.branchConditionPlaceholder(.eq);
+
+                try assembler.movImmediate64(1, 0);
+                try assembler.movImmediate64(17, @intFromPtr(&jit.evaluateBranchPredicate));
+                try assembler.branchLinkRegister(17);
+                const slow_done = try assembler.branchPlaceholder();
+
+                const falsy_label = assembler.position();
+                try assembler.patchConditionBranch(num_zero, falsy_label);
+                try assembler.patchConditionBranch(num_nan, falsy_label);
+                try assembler.patchConditionBranch(is_undef, falsy_label);
+                try assembler.patchConditionBranch(is_null, falsy_label);
+                try assembler.movImmediate64(0, Value.boolVal(false).rawBits());
+
+                const end_pred = assembler.position();
+                try assembler.patchBranch(num_true_done, end_pred);
+                try assembler.patchConditionBranch(is_bool_false, end_pred);
+                try assembler.patchConditionBranch(is_bool_true, end_pred);
+                try assembler.patchBranch(slow_done, end_pred);
+                try assembler.store64(0, 21, try slotOffset(operation.destination));
+            }
         },
         .runtime_base => {
             try assembler.load64(9, 19, frameOffset("operation_base_bits"));
@@ -5172,7 +5258,7 @@ fn emitDirectStringOrDenseArrayLengthRead(
     return direct;
 }
 
-fn emitExactUnsigned32Operand(
+fn emitExactInt32Operand(
     assembler: *aarch64.Assembler,
     direct: *DirectRuntimeAccess,
     input: u16,
@@ -5186,30 +5272,172 @@ fn emitExactUnsigned32Operand(
     try assembler.compareRegister64(masked_register, 11);
     try direct.addFallback(try assembler.branchConditionPlaceholder(.eq), false);
     try assembler.moveFloatFromRegister64(float_register, value_register);
+    // Signed i32 fast check admits [-2^31, 2^31-1] and -0.0 (whose ToInt32 is 0),
+    // so negative bitwise outputs stay in native code across chains; unsigned u32
+    // fallback admits [2^31, 2^32-1] with identical mod-2^32 bit pattern.
+    try assembler.convertFloat64ToSigned32(value_register, float_register);
+    try assembler.convertSigned32ToFloat64(2, value_register);
+    try assembler.compareFloat64(float_register, 2);
+    const signed_ok = try assembler.branchConditionPlaceholder(.eq);
     try assembler.convertFloat64ToUnsigned32(value_register, float_register);
     try assembler.convertUnsigned32ToFloat64(2, value_register);
     try assembler.compareFloat64(float_register, 2);
     try direct.addFallback(try assembler.branchConditionPlaceholder(.ne), false);
+    try assembler.patchConditionBranch(signed_ok, assembler.position());
 }
 
-fn emitDirectUnsigned32BitAnd(
+fn emitDirectNumberUnary(
     assembler: *aarch64.Assembler,
     operation: Operation,
     descriptor: jit.NativeOperationDescriptor,
 ) !?DirectRuntimeAccess {
-    if (descriptor.bytecode_op != @backingInt(bc.Op.bit_and) or descriptor.input_count != 2)
-        return null;
+    if (descriptor.input_count != 1) return null;
+    const op: bc.Op = @fromBackingInt(@intCast(descriptor.bytecode_op));
+    switch (op) {
+        .to_numeric, .pos => {
+            var direct = DirectRuntimeAccess{};
+            try assembler.load64(9, 21, try slotOffset(descriptor.first_input));
+            try assembler.movImmediate64(10, Value.number_box_mask);
+            try assembler.andRegister64(11, 9, 10);
+            try assembler.compareRegister64(11, 10);
+            try direct.addFallback(try assembler.branchConditionPlaceholder(.eq), false);
+            try assembler.store64(9, 21, try slotOffset(operation.destination));
+            try direct.addCompletion(try assembler.branchPlaceholder());
+            return direct;
+        },
+        .inc, .dec => {
+            var direct = DirectRuntimeAccess{};
+            try assembler.load64(9, 21, try slotOffset(descriptor.first_input));
+            try assembler.movImmediate64(10, Value.number_box_mask);
+            try assembler.andRegister64(11, 9, 10);
+            try assembler.compareRegister64(11, 10);
+            try direct.addFallback(try assembler.branchConditionPlaceholder(.eq), false);
+            try assembler.moveFloatFromRegister64(0, 9);
+            try assembler.movImmediate64(10, @bitCast(@as(f64, 1.0)));
+            try assembler.moveFloatFromRegister64(1, 10);
+            try assembler.floatBinary64(if (op == .inc) .add else .sub, 0, 0, 1);
+            try assembler.storeFloat64(0, 21, try slotOffset(operation.destination));
+            try direct.addCompletion(try assembler.branchPlaceholder());
+            return direct;
+        },
+        .neg => {
+            var direct = DirectRuntimeAccess{};
+            try assembler.load64(9, 21, try slotOffset(descriptor.first_input));
+            try assembler.movImmediate64(10, Value.number_box_mask);
+            try assembler.andRegister64(11, 9, 10);
+            try assembler.compareRegister64(11, 10);
+            try direct.addFallback(try assembler.branchConditionPlaceholder(.eq), false);
+            try assembler.moveFloatFromRegister64(0, 9);
+            try assembler.floatNegate64(0, 0);
+            // fneg flips the sign bit of canonical NaN to 0xFFF8...; canonicalize.
+            try emitCanonicalNumber(assembler, 9, 0);
+            try assembler.store64(9, 21, try slotOffset(operation.destination));
+            try direct.addCompletion(try assembler.branchPlaceholder());
+            return direct;
+        },
+        .bit_not => {
+            var direct = DirectRuntimeAccess{};
+            try emitExactInt32Operand(assembler, &direct, descriptor.first_input, 9, 16, 0);
+            try assembler.mvnRegister32(9, 9);
+            try assembler.convertSigned32ToFloat64(0, 9);
+            try assembler.storeFloat64(0, 21, try slotOffset(operation.destination));
+            try direct.addCompletion(try assembler.branchPlaceholder());
+            return direct;
+        },
+        .not => {
+            if (descriptor.flags & jit.NativeOperationDescriptor.numeric_result != 0) return null;
+            var direct = DirectRuntimeAccess{};
+            try assembler.load64(9, 21, try slotOffset(descriptor.first_input));
+            try assembler.movImmediate64(10, Value.number_box_mask);
+            try assembler.andRegister64(11, 9, 10);
+            try assembler.compareRegister64(11, 10);
+            const not_number = try assembler.branchConditionPlaceholder(.eq);
+            try assembler.moveFloatFromRegister64(0, 9);
+            try assembler.movImmediate64(10, 0);
+            try assembler.moveFloatFromRegister64(1, 10);
+            try assembler.compareFloat64(0, 1);
+            const num_zero = try assembler.branchConditionPlaceholder(.eq);
+            const num_nan = try assembler.branchConditionPlaceholder(.vs);
+            try assembler.movImmediate64(9, Value.boolVal(false).rawBits());
+            try assembler.store64(9, 21, try slotOffset(operation.destination));
+            try direct.addCompletion(try assembler.branchPlaceholder());
+
+            try assembler.patchConditionBranch(not_number, assembler.position());
+            try assembler.movImmediate64(10, Value.boolVal(false).rawBits());
+            try assembler.compareRegister64(9, 10);
+            const is_false = try assembler.branchConditionPlaceholder(.eq);
+            try assembler.movImmediate64(10, Value.boolVal(true).rawBits());
+            try assembler.compareRegister64(9, 10);
+            const is_true = try assembler.branchConditionPlaceholder(.eq);
+            try assembler.movImmediate64(10, Value.undef().rawBits());
+            try assembler.compareRegister64(9, 10);
+            const is_undef = try assembler.branchConditionPlaceholder(.eq);
+            try assembler.movImmediate64(10, Value.nul().rawBits());
+            try assembler.compareRegister64(9, 10);
+            try direct.addFallback(try assembler.branchConditionPlaceholder(.ne), false);
+
+            const emit_true = assembler.position();
+            try assembler.patchConditionBranch(num_zero, emit_true);
+            try assembler.patchConditionBranch(num_nan, emit_true);
+            try assembler.patchConditionBranch(is_false, emit_true);
+            try assembler.patchConditionBranch(is_undef, emit_true);
+            try assembler.movImmediate64(9, Value.boolVal(true).rawBits());
+            try assembler.store64(9, 21, try slotOffset(operation.destination));
+            try direct.addCompletion(try assembler.branchPlaceholder());
+
+            try assembler.patchConditionBranch(is_true, assembler.position());
+            try assembler.movImmediate64(9, Value.boolVal(false).rawBits());
+            try assembler.store64(9, 21, try slotOffset(operation.destination));
+            try direct.addCompletion(try assembler.branchPlaceholder());
+            return direct;
+        },
+        else => return null,
+    }
+}
+
+fn emitDirectBitwiseBinary(
+    assembler: *aarch64.Assembler,
+    operation: Operation,
+    descriptor: jit.NativeOperationDescriptor,
+) !?DirectRuntimeAccess {
+    if (descriptor.input_count != 2) return null;
+    const op: bc.Op = @fromBackingInt(@intCast(descriptor.bytecode_op));
+    switch (op) {
+        .bit_and, .bit_or, .bit_xor, .shl, .shr, .ushr => {},
+        else => return null,
+    }
 
     var direct = DirectRuntimeAccess{};
-    // The round-trip guards admit exactly represented uint32 operands (and
-    // -0, whose ToInt32 result is +0). Every fractional, negative, non-finite,
-    // oversized, BigInt, or coercive operand retains the canonical callback.
-    try emitExactUnsigned32Operand(assembler, &direct, descriptor.first_input, 9, 16, 0);
-    try emitExactUnsigned32Operand(assembler, &direct, descriptor.first_input + 1, 10, 16, 1);
-    try assembler.andRegister32(9, 9, 10);
-    try assembler.convertSigned32ToFloat64(0, 9);
-    try assembler.moveRegisterFromFloat64(17, 0);
-    try assembler.store64(17, 21, try slotOffset(operation.destination));
+    try emitExactInt32Operand(assembler, &direct, descriptor.first_input, 9, 16, 0);
+    try emitExactInt32Operand(assembler, &direct, descriptor.first_input + 1, 10, 16, 1);
+    switch (op) {
+        .bit_and => {
+            try assembler.andRegister32(9, 9, 10);
+            try assembler.convertSigned32ToFloat64(0, 9);
+        },
+        .bit_or => {
+            try assembler.orRegister32(9, 9, 10);
+            try assembler.convertSigned32ToFloat64(0, 9);
+        },
+        .bit_xor => {
+            try assembler.eorRegister32(9, 9, 10);
+            try assembler.convertSigned32ToFloat64(0, 9);
+        },
+        .shl => {
+            try assembler.lslRegister32(9, 9, 10);
+            try assembler.convertSigned32ToFloat64(0, 9);
+        },
+        .shr => {
+            try assembler.asrRegister32(9, 9, 10);
+            try assembler.convertSigned32ToFloat64(0, 9);
+        },
+        .ushr => {
+            try assembler.lsrRegister32(9, 9, 10);
+            try assembler.convertUnsigned32ToFloat64(0, 9);
+        },
+        else => unreachable,
+    }
+    try assembler.storeFloat64(0, 21, try slotOffset(operation.destination));
     try direct.addCompletion(try assembler.branchPlaceholder());
     return direct;
 }
@@ -5555,25 +5783,14 @@ fn emitRuntimeOperation(
     // The pre-effect map exposes result storage during callback reentry.
     // Publish undefined before installing it, so first entry and failed effects
     // cannot expose uninitialized or stale transport words to the collector.
-    if (descriptor.result_count > 1) {
-        if (descriptor.result_count > 4) return error.UnsupportedChunk;
-        try assembler.movImmediate64(9, Value.undef().rawBits());
-        for (0..descriptor.result_count) |ordinal|
-            try assembler.store64(9, 19, std.math.cast(u15, @offsetOf(jit.NativeFrame, "operation_result_bits") + ordinal * @sizeOf(u64)) orelse return error.UnsupportedChunk);
-    }
-    try assembler.movImmediate64(9, descriptor.origin);
-    try assembler.store64(9, 19, frameOffset("exit_ip"));
-    try assembler.movImmediate64(9, descriptor.deopt_index);
-    try assembler.store64(9, 19, frameOffset("deopt_index"));
-    try assembler.movImmediate64(9, operation.immediate);
-    try assembler.store64(9, 19, frameOffset("operation_detail"));
     const numeric_result = descriptor.flags & jit.NativeOperationDescriptor.numeric_result != 0;
     if (numeric_result) {
         const fast = (try emitDirectGlobalBindingRead(assembler, program, operation, descriptor)) orelse
             (try emitDirectNamedPropertyRead(assembler, program, operation, descriptor)) orelse
             (try emitDirectStringOrDenseArrayLengthRead(assembler, program, operation, descriptor)) orelse
             (try emitDirectDenseArrayRead(assembler, operation, descriptor)) orelse
-            try emitDirectUnsigned32BitAnd(assembler, operation, descriptor);
+            (try emitDirectNumberUnary(assembler, operation, descriptor)) orelse
+            try emitDirectBitwiseBinary(assembler, operation, descriptor);
         const synchronized_position = assembler.position();
         const synchronized = try emitDirectNumericDataAccess(assembler, operation, descriptor);
         var direct: DirectRuntimeAccess = undefined;
@@ -5587,11 +5804,17 @@ fn emitRuntimeOperation(
             }
         } else direct = fast orelse return error.UnsupportedChunk;
         try direct.patchCompletions(assembler, assembler.position());
-        try assembler.load64(9, 21, try slotOffset(operation.destination));
-        try assembler.movImmediate64(10, Value.number_box_mask);
-        try assembler.andRegister64(9, 9, 10);
-        try assembler.compareRegister64(9, 10);
-        try direct.addFallback(try assembler.branchConditionPlaceholder(.eq), false);
+        const guaranteed_number = switch (@as(bc.Op, @fromBackingInt(@intCast(descriptor.bytecode_op)))) {
+            .to_numeric, .pos, .inc, .dec, .neg, .bit_not, .bit_and, .bit_or, .bit_xor, .shl, .shr, .ushr => true,
+            else => false,
+        };
+        if (!guaranteed_number) {
+            try assembler.load64(9, 21, try slotOffset(operation.destination));
+            try assembler.movImmediate64(10, Value.number_box_mask);
+            try assembler.andRegister64(9, 9, 10);
+            try assembler.compareRegister64(9, 10);
+            try direct.addFallback(try assembler.branchConditionPlaceholder(.eq), false);
+        }
         try emitStepIncrement(
             assembler,
             std.math.cast(u12, descriptor.step_delta) orelse return error.UnsupportedChunk,
@@ -5599,6 +5822,13 @@ fn emitRuntimeOperation(
         const completed = try assembler.branchPlaceholder();
         const fallback = assembler.position();
         try direct.patchFallbacks(assembler, fallback);
+        // Sink side-exit metadata writes off the fast path.
+        try assembler.movImmediate64(9, descriptor.origin);
+        try assembler.store64(9, 19, frameOffset("exit_ip"));
+        try assembler.movImmediate64(9, descriptor.deopt_index);
+        try assembler.store64(9, 19, frameOffset("deopt_index"));
+        try assembler.movImmediate64(9, operation.immediate);
+        try assembler.store64(9, 19, frameOffset("operation_detail"));
         try assembler.movImmediate32(0, @backingInt(jit.ExitStatus.side_exit));
         try emitReturn(assembler, returns);
         try assembler.patchBranch(completed, assembler.position());
@@ -5609,29 +5839,52 @@ fn emitRuntimeOperation(
         std.math.cast(u12, descriptor.step_delta) orelse return error.UnsupportedChunk,
     );
 
+    // Pure leaf inline fast paths never invoke C callbacks or GC, so they can
+    // run before publishing NativeFrame exit/deopt/continuation metadata.
+    var direct_runtime_access = (try emitDirectGlobalBindingRead(assembler, program, operation, descriptor)) orelse
+        (try emitDirectNamedPropertyRead(assembler, program, operation, descriptor)) orelse
+        (try emitDirectStringOrDenseArrayLengthRead(assembler, program, operation, descriptor)) orelse
+        (try emitDirectDenseArrayRead(assembler, operation, descriptor)) orelse
+        (try emitDirectNumberUnary(assembler, operation, descriptor)) orelse
+        try emitDirectBitwiseBinary(assembler, operation, descriptor);
+    const pure_leaf_fast_path = direct_runtime_access != null;
+    if (pure_leaf_fast_path) {
+        try direct_runtime_access.?.patchFallbacks(assembler, assembler.position());
+    }
+
+    if (descriptor.result_count > 1) {
+        if (descriptor.result_count > 4) return error.UnsupportedChunk;
+        try assembler.movImmediate64(9, Value.undef().rawBits());
+        for (0..descriptor.result_count) |ordinal|
+            try assembler.store64(9, 19, std.math.cast(u15, @offsetOf(jit.NativeFrame, "operation_result_bits") + ordinal * @sizeOf(u64)) orelse return error.UnsupportedChunk);
+    }
+    try assembler.movImmediate64(9, descriptor.origin);
+    try assembler.store64(9, 19, frameOffset("exit_ip"));
+    try assembler.movImmediate64(9, descriptor.deopt_index);
+    try assembler.store64(9, 19, frameOffset("deopt_index"));
+    try assembler.movImmediate64(9, operation.immediate);
+    try assembler.store64(9, 19, frameOffset("operation_detail"));
+
     if (descriptor.continuation_deopt_index != jit.NativeOperationDescriptor.none) {
         try assembler.load64(9, 19, frameOffset("steps"));
         try assembler.load64(10, 9, 0);
         try assembler.store64(10, 19, frameOffset("operation_entry_steps"));
     }
 
-    var direct_runtime_access = (try emitDirectGlobalBindingRead(assembler, program, operation, descriptor)) orelse
-        (try emitDirectNamedPropertyRead(assembler, program, operation, descriptor)) orelse
-        (try emitDirectNamedPropertyWrite(assembler, program, operation, descriptor)) orelse
-        (try emitDirectStringOrDenseArrayLengthRead(assembler, program, operation, descriptor)) orelse
-        (try emitDirectDenseArrayRead(assembler, operation, descriptor)) orelse
-        (try emitDirectUnsigned32BitAnd(assembler, operation, descriptor)) orelse
-        (try emitDirectDenseArrayWrite(assembler, operation, descriptor)) orelse
-        try emitDirectDenseArrayAppend(assembler, operation, descriptor);
     var secondary_runtime_access: ?DirectRuntimeAccess = null;
-    if (direct_runtime_access == null) {
-        direct_runtime_access = try emitDirectDenseArrayPush(assembler, returns, operation, descriptor);
-        if (direct_runtime_access != null) {
-            const secondary_position = assembler.position();
-            try direct_runtime_access.?.patchFallbacks(assembler, secondary_position);
-            secondary_runtime_access = try emitDirectNativeBuiltinCall(assembler, operation, descriptor);
-        } else {
-            direct_runtime_access = try emitDirectNativeBuiltinCall(assembler, operation, descriptor);
+    if (!pure_leaf_fast_path) {
+        direct_runtime_access = (try emitDirectNamedPropertyWrite(assembler, program, operation, descriptor)) orelse
+            (try emitDirectDenseArrayWrite(assembler, operation, descriptor)) orelse
+            try emitDirectDenseArrayAppend(assembler, operation, descriptor);
+        if (direct_runtime_access == null) {
+            direct_runtime_access = try emitDirectDenseArrayPush(assembler, returns, operation, descriptor);
+            if (direct_runtime_access != null) {
+                const secondary_position = assembler.position();
+                try direct_runtime_access.?.patchFallbacks(assembler, secondary_position);
+                secondary_runtime_access = try emitDirectNativeBuiltinCall(assembler, operation, descriptor);
+            } else {
+                direct_runtime_access = try emitDirectNativeBuiltinCall(assembler, operation, descriptor);
+            }
         }
     }
     if (direct_runtime_access == null and secondary_runtime_access == null) {
@@ -5640,12 +5893,12 @@ fn emitRuntimeOperation(
     const callback_position = assembler.position();
     if (secondary_runtime_access) |direct|
         try direct.patchFallbacks(assembler, callback_position)
-    else if (direct_runtime_access) |direct|
-        try direct.patchFallbacks(assembler, callback_position);
+    else if (!pure_leaf_fast_path)
+        if (direct_runtime_access) |direct|
+            try direct.patchFallbacks(assembler, callback_position);
 
     try assembler.load64(17, 19, frameOffset("operation"));
-    try assembler.compareImmediate64(17, 0);
-    const absent = try assembler.branchConditionPlaceholder(.eq);
+    const absent = try assembler.branchZero64Placeholder(17);
     try assembler.moveRegister64(0, 19);
     try assembler.movImmediate32(1, @intCast(operation.immediate));
     try assembler.branchLinkRegister(17);
@@ -5663,6 +5916,11 @@ fn emitRuntimeOperation(
             std.math.cast(u15, @offsetOf(jit.NativeFrame, "operation_result_bits")) orelse return error.UnsupportedChunk;
         try assembler.load64(9, 19, result_offset);
         try assembler.store64(9, 21, try slotOffset(operation.destination));
+    }
+    if (descriptor.result_count <= 1 and
+        (descriptor.bytecode_op != @backingInt(bc.Op.load_binding_ref) or descriptor.operand_b & bc.binding_ref_load_with_base == 0))
+    {
+        try emitContinuationCheckpoint(assembler, returns, program, operation, descriptor);
     }
     const done = try assembler.branchPlaceholder();
 
@@ -5750,7 +6008,7 @@ fn emitRuntimeOperation(
     try assembler.movImmediate32(0, @backingInt(jit.ExitStatus.stop));
     try emitReturn(assembler, returns);
     const trap_position = assembler.position();
-    try assembler.patchConditionBranch(absent, trap_position);
+    try assembler.patchCompareBranch(absent, trap_position);
     try assembler.patchConditionBranch(operation_trap, trap_position);
     try assembler.movImmediate32(0, @backingInt(jit.ExitStatus.operation_trap));
     try emitReturn(assembler, returns);
@@ -5922,10 +6180,8 @@ fn emitFinallyDispatch(
 }
 
 fn loadNumericOperands(assembler: *aarch64.Assembler, operation: Operation) !void {
-    try assembler.load64(9, 21, try slotOffset(operation.lhs));
-    try assembler.load64(10, 21, try slotOffset(operation.rhs));
-    try assembler.moveFloatFromRegister64(0, 9);
-    try assembler.moveFloatFromRegister64(1, 10);
+    try assembler.loadFloat64(0, 21, try slotOffset(operation.lhs));
+    try assembler.loadFloat64(1, 21, try slotOffset(operation.rhs));
 }
 
 fn emitCanonicalNumber(assembler: *aarch64.Assembler, register: u5, float_register: u5) !void {
@@ -6520,9 +6776,31 @@ test "optimizer executes to_numeric through the native operation ABI" {
         try std.testing.expectEqual(@as(u8, 0), unwind.saved_float_count);
         try std.testing.expectEqual(native_bytes.len - 8, unwind.epilogue_offset);
         try std.testing.expect(compiled.manages_steps);
-        var slots = [_]u64{Value.num(7).rawBits()};
+        // Number input completes inline via the direct unary fast path with zero callbacks.
+        var num_slots = [_]u64{Value.num(7).rawBits()};
         var scratch: [jit.numeric_scratch_capacity]u64 = undefined;
         var steps: u64 = 0;
+        var num_context = RuntimeOperationTestContext{
+            .input_slot = descriptor.first_input,
+            .expected_input = num_slots[0],
+            .output = Value.num(42).rawBits(),
+            .status = .value,
+        };
+        var num_frame = jit.NativeFrame{
+            .slots = &num_slots,
+            .scratch = &scratch,
+            .steps = &steps,
+            .operation = RuntimeOperationTestContext.dispatch,
+            .operation_context = &num_context,
+        };
+        try std.testing.expectEqual(jit.ExitStatus.complete, compiled.run(&num_frame));
+        try std.testing.expectEqual(Value.num(7).rawBits(), num_frame.result_bits);
+        try std.testing.expectEqual(@as(u64, 3), steps);
+        try std.testing.expectEqual(@as(u32, 0), num_context.calls);
+
+        // Non-number input falls back through the native operation ABI.
+        var slots = [_]u64{Value.boolVal(true).rawBits()};
+        steps = 0;
         var context = RuntimeOperationTestContext{
             .input_slot = descriptor.first_input,
             .expected_input = slots[0],
@@ -6665,7 +6943,8 @@ test "optimizer routes native to_numeric exceptions to an owned catch target" {
         var compiled = try compileAarch64(&program, false);
         defer compiled.deinit();
         try std.testing.expect(compiled.has_side_exits);
-        var slots = [_]u64{Value.num(7).rawBits()};
+        // Non-number input invokes the runtime operation callback (numbers never throw in ToNumeric).
+        var slots = [_]u64{Value.boolVal(true).rawBits()};
         var scratch: [jit.numeric_scratch_capacity]u64 = undefined;
         var steps: u64 = 0;
         var context = RuntimeOperationTestContext{
@@ -7525,7 +7804,8 @@ test "optimizer compiler executes exact two-way SSA control" {
     try std.testing.expectEqual(@as(f64, 22), Value.fromRawBits(frame.result_bits).asNum());
 }
 
-test "optimizer compiler rejects remainder before publication" {
+test "optimizer compiler lowers remainder with guarded u32 fast path" {
+    if (!jit.supported or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var chunk = bc.Chunk.init(arena.allocator());
@@ -7536,7 +7816,17 @@ test "optimizer compiler rejects remainder before publication" {
     _ = try chunk.emit(.load_const, two);
     _ = try chunk.emit(.mod, 0);
     _ = try chunk.emit(.ret, 0);
-    try std.testing.expectError(error.UnsupportedChunk, compile(&chunk));
+    var compiled = try compile(&chunk);
+    defer compiled.deinit();
+    var slots = [_]Value{Value.num(7)};
+    var scratch: [jit.numeric_scratch_capacity]u64 = undefined;
+    // Positive u32 operands succeed inline without a remainder C helper.
+    var frame = jit.NativeFrame{ .slots = @ptrCast(slots[0..].ptr), .scratch = scratch[0..].ptr };
+    try std.testing.expectEqual(jit.ExitStatus.complete, compiled.run(&frame));
+    try std.testing.expectEqual(@as(f64, 1), Value.fromRawBits(frame.result_bits).asNum());
+    // Negative operand falls back to the remainder helper (trapping when absent).
+    slots[0] = Value.num(-7);
+    try std.testing.expectEqual(jit.ExitStatus.operation_trap, compiled.run(&frame));
 }
 
 test "optimizer compiler side exits asymmetric control exactly" {
@@ -8181,7 +8471,8 @@ test "optimizer executes guarded uint32 bit and without callbacks" {
     }{
         .{ .lhs = Value.num(0xffff_ffff), .rhs = Value.num(0x8000_0001), .expected = -2_147_483_647, .direct = true },
         .{ .lhs = Value.num(-0.0), .rhs = Value.num(0xffff_ffff), .expected = 0, .direct = true },
-        .{ .lhs = Value.num(-1), .rhs = Value.num(1), .expected = 1, .direct = false },
+        .{ .lhs = Value.num(-1), .rhs = Value.num(1), .expected = 1, .direct = true },
+        .{ .lhs = Value.num(-2_147_483_649.0), .rhs = Value.num(1), .expected = 1, .direct = false },
         .{ .lhs = Value.num(3.5), .rhs = Value.num(1), .expected = 1, .direct = false },
         .{ .lhs = Value.num(std.math.nan(f64)), .rhs = Value.num(1), .expected = 0, .direct = false },
         .{ .lhs = Value.num(std.math.inf(f64)), .rhs = Value.num(1), .expected = 0, .direct = false },
