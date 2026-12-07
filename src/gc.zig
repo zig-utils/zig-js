@@ -4444,7 +4444,7 @@ pub const Binding = struct {
     /// Withdraw classification before zig-gc clears/finalizes/reuses a header.
     pub fn unpublishCellAllocation(self: *Binding, allocation: *anyopaque, total: usize) void {
         const backing = self.context.gc_cell_backing orelse unreachable;
-        backing.unpublishCellAllocation(allocation, total);
+        backing.unpublishCellAllocationDuringSweep(allocation, total);
     }
 
     /// A successful eligible-size allocation necessarily came from the cell
@@ -4815,7 +4815,10 @@ pub const Binding = struct {
     /// on every minor made each nursery collection proportional to all the
     /// closures a page had ever created.
     pub fn traceOldOnMinor(kind: Kind) bool {
-        return kind != .object and kind != .string and kind != .environment and kind != .function;
+        // BoundFunction (`bound_fn`) and ModuleNamespace (`module_ns`) cells
+        // are immutable after construction and cannot acquire new young edges.
+        return kind != .object and kind != .string and kind != .environment and
+            kind != .function and kind != .bound_fn and kind != .module_ns;
     }
 
     pub fn traceEphemeron(self: *Binding, cell: *anyopaque, kind: Kind, v: anytype) void {
@@ -4854,6 +4857,7 @@ pub const Binding = struct {
     /// its allocation lock, and restored allocation publication. Cell
     /// finalizers themselves merely enqueue stable Context-owned records.
     pub fn afterSweep(self: *Binding) void {
+        if (self.context.gc_cell_backing) |backing| backing.finishSweepIdentityEpoch();
         const state = self.context.gc_state orelse {
             self.context.runPrivateWeakFinalizers();
             self.context.runDeferredPostSweepCallbacks();

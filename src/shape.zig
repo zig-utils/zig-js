@@ -706,8 +706,8 @@ pub const Shape = struct {
         const newest = self.recent_transitions[0].load(.acquire);
         if (newest) |child| if (std.mem.eql(u8, child.name.?, name)) return child;
         if (self.recent_transitions[1].load(.acquire)) |child| if (std.mem.eql(u8, child.name.?, name)) {
-            self.recent_transitions[1].store(newest, .release);
-            self.recent_transitions[0].store(child, .release);
+            // Avoid MRU-swapping slot 1 -> slot 0 on hit: two-way polymorphic
+            // shapes stay read-only across cores without cache-line ping-pong.
             return child;
         };
         if (self.transition_head.load(.acquire)) |head| {

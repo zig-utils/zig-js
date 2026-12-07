@@ -3473,10 +3473,20 @@ pub const Object = struct {
     /// insert/delete may therefore linearize on either side without exposing a
     /// reallocating `StringHashMap` to the reader.
     fn accessorSnapshot(self: *const Object, name: []const u8) ?Accessor {
+        var name_bits: u64 = 0;
+        return self.accessorSnapshotWithBloom(name, &name_bits);
+    }
+
+    /// Bloom-filtered variant of `accessorSnapshot`: rejects names absent from
+    /// the accessor map's bloom summary inside the reader gate without running
+    /// a seeded hash lookup, reusing `name_bits` across a prototype walk.
+    fn accessorSnapshotWithBloom(self: *const Object, name: []const u8, name_bits: *u64) ?Accessor {
         const cold = self.coldState() orelse return null;
         const accessors = cold.accessors.load(.acquire) orelse return null;
+        if (name_bits.* == 0) name_bits.* = nameBloomBits(name);
         beginAccessorRead(cold);
         defer endAccessorRead(cold);
+        if (!accessors.mayContain(name_bits.*)) return null;
         return accessors.get(self.installedNameHashContext(), name);
     }
 
@@ -5579,8 +5589,7 @@ pub const Object = struct {
     fn maybeShrinkFinalizationRecords(self: *Object, records: *std.ArrayListUnmanaged(FinalizationRecord)) void {
         if (records.capacity < 32 or records.items.len * 4 > records.capacity) return;
         const alloc = self.activeBackingAllocator("finalization_records") orelse return;
-        const target = @max(records.items.len * 2, 16);
-        if (target < records.capacity) records.shrinkAndFree(alloc, target);
+        records.shrinkAndFree(alloc, records.items.len);
     }
 
     /// FinalizationRegistry `unregister`: remove every record whose token matches
@@ -5907,19 +5916,16 @@ pub const Object = struct {
     ) std.mem.Allocator.Error!bool {
         const elements_locked_44 = self.lockElements();
         defer self.unlockElements(elements_locked_44);
-        if (self.holesMap() != null or self.arrayLengthFloor() > self.elementsItems().len) return false;
+        const cur_len = self.elementsItems().len;
+        if (self.holesMap() != null or self.arrayLengthFloor() > cur_len) return false;
         for (inserts) |v| gcBarrier(self, v);
         if (inserts.len != 0) self.indexed_own_seen.store(true, .release);
-        var i: usize = 0;
-        while (i < delete_count) : (i += 1) {
-            if (start < self.elementsItems().len) {
-                _ = self.elementsState().?.list.orderedRemove(start);
-            }
-        }
-        var j: usize = inserts.len;
-        while (j > 0) : (j -= 1) {
+        const clamped_start = @min(start, cur_len);
+        const actual_delete = @min(delete_count, cur_len - clamped_start);
+        if (actual_delete != 0 or inserts.len != 0) {
             const elements = try self.ensureElementsList(arena);
-            try elements.insert(self.elementsAllocator(arena), start, inserts[j - 1]);
+            const alloc = self.elementsAllocator(arena);
+            try elements.replaceRange(alloc, clamped_start, actual_delete, inserts);
         }
         if (self.coldState()) |cold| cold.array_len = 0;
         return true;
@@ -6811,13 +6817,31 @@ pub const Object = struct {
     /// mutator), skips the attribute map [[Get]] never consults, and probes
     /// accessors only when the map's bloom admits `name`. `name_bits` caches
     /// `nameBloomBits(name)` across one prototype walk (0 = not yet computed).
-    /// Shared realms keep the gated `namedOwnPropertySnapshot`.
+    /// Shared realms use the bloom-gated accessor reader and skip `getAttrUnlocked`.
     pub fn namedOwnGetSnapshot(self: *const Object, name: []const u8, name_bits: *u64) NamedOwnGetSnapshot {
-        if (property_snapshot_locks_enabled.load(.monotonic)) return switch (self.namedOwnPropertySnapshot(name)) {
-            .absent => .absent,
-            .accessor => |accessor| .{ .accessor = accessor },
-            .data => |own| .{ .data = .{ .value = own.value, .shape = own.shape, .slot = own.slot } },
-        };
+        if (property_snapshot_locks_enabled.load(.monotonic)) {
+            if (self.accessorSnapshotWithBloom(name, name_bits)) |accessor| return .{ .accessor = accessor };
+            const published = @atomicLoad(?*Shape, &self.shape, .acquire) orelse return .absent;
+            const published_slot = (@constCast(published)).lookup(name) orelse return .absent;
+            @constCast(self).lockPropertiesFor(.named_snapshot);
+            defer @constCast(self).unlockProperties();
+            if (self.accessorsMap()) |accessors| {
+                if (name_bits.* == 0) name_bits.* = nameBloomBits(name);
+                if (accessors.mayContain(name_bits.*)) {
+                    if (accessors.get(self.installedNameHashContext(), name)) |accessor| return .{ .accessor = accessor };
+                }
+            }
+            const shape = self.shape orelse return .absent;
+            const slot = if (shape == published)
+                published_slot
+            else
+                (@constCast(shape)).lookup(name) orelse return .absent;
+            return .{ .data = .{
+                .value = self.slotsItems()[slot],
+                .shape = shape,
+                .slot = slot,
+            } };
+        }
         if (self.accessorsMap()) |accessors| {
             if (name_bits.* == 0) name_bits.* = nameBloomBits(name);
             if (accessors.mayContain(name_bits.*)) {
@@ -7089,6 +7113,13 @@ pub const Object = struct {
     /// that walk, then validate and publish the data write without reopening the
     /// lock between [[GetOwnProperty]] and [[DefineOwnProperty]]. Shape-changing
     /// callers may use this only when no native artifact needs invalidation.
+    /// Update an already-resolved writable own data slot while holding `property_lock`.
+    /// Avoids repeating `shape.lookup` after the caller has already verified slot presence.
+    pub inline fn writeExistingSlotUnlocked(self: *Object, slot: u32, v: Value) void {
+        gcBarrier(self, v);
+        self.slotsItems()[slot] = v;
+    }
+
     pub fn setOrdinaryOwnData(
         self: *Object,
         arena: std.mem.Allocator,
@@ -7100,12 +7131,18 @@ pub const Object = struct {
         defer self.unlockProperties();
         if (self.getAccessorUnlocked(name) != null) return .blocked;
         const state = (self.shape orelse root).lookupState(name);
-        const result: OrdinaryOwnDataSetResult = switch (state) {
-            .present => if (self.getAttrUnlocked(name).writable) .updated else return .blocked,
-            .absent, .deleted => if (self.isExtensible()) .created else return .blocked,
-        };
-        try self.setOwnUnlocked(arena, root, name, v);
-        return result;
+        switch (state) {
+            .present => |slot| {
+                if (!self.getAttrUnlocked(name).writable) return .blocked;
+                self.writeExistingSlotUnlocked(slot, v);
+                return .updated;
+            },
+            .absent, .deleted => {
+                if (!self.isExtensible()) return .blocked;
+                try self.setOwnUnlocked(arena, root, name, v);
+                return .created;
+            },
+        }
     }
 
     /// Create one distant Array index as a named own data property while the

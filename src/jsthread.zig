@@ -820,44 +820,49 @@ fn threadCtorFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.Hos
     // must not both pass the live cap or claim the same `next_thread_id`. The
     // API lock serializes this independently of the execution GIL. No JS runs
     // inside, so there is no reentrancy back into the lock.
-    g.lockApi();
-    defer g.unlockApi();
+    // Release the spinlock `api_lock` BEFORE `spawnCancelable` (`pthread_create`)
+    // so no spinlock is ever held across OS thread creation.
+    const rec = blk: {
+        g.lockApi();
+        defer g.unlockApi();
 
-    // Live cap and id-space checks come BEFORE the id is consumed — a
-    // refused spawn must not burn a TID or leak a live entry (I17).
-    if (ctx.max_js_threads) |cap| {
-        if (liveThreadCountLocked(ctx.js_threads.items) >= cap)
+        // Live cap and id-space checks come BEFORE the id is consumed — a
+        // refused spawn must not burn a TID or leak a live entry (I17).
+        if (ctx.max_js_threads) |cap| {
+            if (liveThreadCountLocked(ctx.js_threads.items) >= cap)
+                return self.throwError("RangeError", "too many live Threads (or thread-ID space exhausted)");
+        }
+        if (g.next_thread_id > 0x7ffe)
             return self.throwError("RangeError", "too many live Threads (or thread-ID space exhausted)");
-    }
-    if (g.next_thread_id > 0x7ffe)
-        return self.throwError("RangeError", "too many live Threads (or thread-ID space exhausted)");
 
-    const a = ctx.arena();
-    try ctx.reserveJsThreadsLocked(1);
-    const rec = try a.create(ThreadRecord);
-    rec.* = .{ .id = g.next_thread_id, .gil = g, .ctx = ctx };
-    rec.js_obj = makeWrapper(ctx, rec) catch return error.OutOfMemory;
-    rec.entry_function = fn_v;
-    rec.entry_args = try a.dupe(Value, if (args.len > 1) args[1..] else &.{});
-    rec.microtasks = try a.create(promise.MicrotaskQueue);
-    rec.microtasks.?.* = .{};
-    rec.interpreter_registration = try ctx.prepareActiveInterpreter();
-    errdefer rec.interpreter_registration.?.cancel();
-    const queue_alloc = if (ctx.gc != null) ctx.gpa else a;
-    if (ctx.parallel_js) ctx.microtasks.acquire();
-    ctx.microtasks.prepareTransfer(queue_alloc, &rec.microtask_transfer) catch |err| {
+        const a = ctx.arena();
+        try ctx.reserveJsThreadsLocked(1);
+        const r = try a.create(ThreadRecord);
+        r.* = .{ .id = g.next_thread_id, .gil = g, .ctx = ctx };
+        r.js_obj = makeWrapper(ctx, r) catch return error.OutOfMemory;
+        r.entry_function = fn_v;
+        r.entry_args = try a.dupe(Value, if (args.len > 1) args[1..] else &.{});
+        r.microtasks = try a.create(promise.MicrotaskQueue);
+        r.microtasks.?.* = .{};
+        r.interpreter_registration = try ctx.prepareActiveInterpreter();
+        errdefer r.interpreter_registration.?.cancel();
+        const queue_alloc = if (ctx.gc != null) ctx.gpa else a;
+        if (ctx.parallel_js) ctx.microtasks.acquire();
+        ctx.microtasks.prepareTransfer(queue_alloc, &r.microtask_transfer) catch |err| {
+            if (ctx.parallel_js) ctx.microtasks.release();
+            return err;
+        };
         if (ctx.parallel_js) ctx.microtasks.release();
-        return err;
+        errdefer cancelUnusedThreadTransfer(r);
+        g.next_thread_id += 1;
+        gc_mod.barrierValue(r.entry_function);
+        for (r.entry_args) |arg| gc_mod.barrierValue(arg);
+        ctx.js_threads.appendAssumeCapacity(r);
+        if (ctx.js_threads.items.len >= 3) ctx.enableCooperativeGcTracking();
+        break :blk r;
     };
-    if (ctx.parallel_js) ctx.microtasks.release();
-    errdefer cancelUnusedThreadTransfer(rec);
-    g.next_thread_id += 1;
-    gc_mod.barrierValue(rec.entry_function);
-    for (rec.entry_args) |arg| gc_mod.barrierValue(arg);
-    ctx.js_threads.appendAssumeCapacity(rec);
-    if (ctx.js_threads.items.len >= 3) ctx.enableCooperativeGcTracking();
 
-    rec.thread = runtime_threads.spawnCancelable(
+    const spawned = runtime_threads.spawnCancelable(
         .javascript_thread,
         .{ .stack_size = 64 << 20 },
         &rec.start_cancellation,
@@ -866,14 +871,19 @@ fn threadCtorFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.Hos
         threadStartCanceled,
         .{rec},
     ) catch {
+        g.lockApi();
         rec.done = true;
         rec.exited = true;
         rec.entry_function = Value.undef();
         rec.entry_args = &.{};
         if (rec.microtasks) |q| q.deinit();
         rec.microtasks = null;
+        g.unlockApi();
         return self.throwError("Error", "Thread: could not spawn OS thread");
     };
+    g.lockApi();
+    rec.thread = spawned;
+    g.unlockApi();
     return Value.obj(rec.js_obj.?);
 }
 
@@ -2226,6 +2236,9 @@ test "ThreadLocal value index is secure lazy failure atomic and exact" {
 fn rememberThreadLocalForCurrentThread(self: *Interpreter, rec: *TLRecord) !void {
     const thread_rec = currentThreadRecord(self) orelse return;
     if (thread_rec.id == 0) return;
+    const io = agent.engineIo();
+    thread_rec.join_mutex.lockUncancelable(io);
+    defer thread_rec.join_mutex.unlock(io);
     for (thread_rec.touched_thread_locals.items) |seen| {
         if (seen == rec) return;
     }
@@ -2233,6 +2246,9 @@ fn rememberThreadLocalForCurrentThread(self: *Interpreter, rec: *TLRecord) !void
 }
 
 fn clearThreadLocalValuesForCurrentThread(thread_rec: *ThreadRecord) void {
+    const io = agent.engineIo();
+    thread_rec.join_mutex.lockUncancelable(io);
+    defer thread_rec.join_mutex.unlock(io);
     if (thread_rec.touched_thread_locals.items.len == 0) return;
     const tid = currentTid();
     for (thread_rec.touched_thread_locals.items) |rec| {
@@ -3516,8 +3532,10 @@ pub fn propStore(self: *Interpreter, args: []const Value) value.HostError!Value 
         o.lockProperties();
         defer o.unlockProperties();
         if (accessorUnlocked(o, key)) return self.throwError("TypeError", "Atomics.store: property is an accessor");
-        if (namedSlotUnlocked(o, key) != null) {
+        if (namedSlotUnlocked(o, key)) |slot| {
             if (!attrUnlocked(o, key).writable) return self.throwError("TypeError", "Atomics.store: property is not writable");
+            o.writeExistingSlotUnlocked(@intCast(slot), v);
+            return v;
         } else if (!o.isExtensible()) {
             return self.throwError("TypeError", "Atomics.store: cannot add a property to a non-extensible object");
         }
@@ -3576,7 +3594,7 @@ pub fn propExchange(self: *Interpreter, args: []const Value) value.HostError!Val
             return self.throwError("TypeError", "Atomics.exchange: object has no own data property");
         const old = o.slotsItems()[slot];
         if (!attrUnlocked(o, key).writable) return self.throwError("TypeError", "Atomics.exchange: property is not writable");
-        try o.setOwnUnlocked(self.arena, self.root_shape, key, argAt(args, 2));
+        o.writeExistingSlotUnlocked(@intCast(slot), argAt(args, 2));
         return old;
     }
     const old = try ownDataOrThrow(self, o, key, "Atomics.exchange: object has no own data property");
@@ -3604,7 +3622,7 @@ pub fn propCompareExchange(self: *Interpreter, args: []const Value) value.HostEr
         // would fail.
         if (!attrUnlocked(o, key).writable) return self.throwError("TypeError", "Atomics.compareExchange: property is not writable");
         if (sameValueZero(old, argAt(args, 2)))
-            try o.setOwnUnlocked(self.arena, self.root_shape, key, argAt(args, 3));
+            o.writeExistingSlotUnlocked(@intCast(slot), argAt(args, 3));
         return old;
     }
     const old = try ownDataOrThrow(self, o, key, "Atomics.compareExchange: object has no own data property");
@@ -3650,7 +3668,7 @@ pub fn propRmw(self: *Interpreter, op: PropRmwOp, args: []const Value) value.Hos
             .or_ => @floatFromInt(jsInt32(old.asNum()) | jsInt32(operand)),
             .xor => @floatFromInt(jsInt32(old.asNum()) ^ jsInt32(operand)),
         };
-        try o.setOwnUnlocked(self.arena, self.root_shape, key, Value.num(result));
+        o.writeExistingSlotUnlocked(@intCast(slot), Value.num(result));
         return old;
     }
     const old = try ownDataOrThrow(self, o, key, "Atomics RMW: object has no own data property");
@@ -3821,6 +3839,7 @@ fn appendPropTicketLocked(g: *gil_mod.Gil, ticket: *PropTicket) !void {
 fn appendPropAsyncLocked(g: *gil_mod.Gil, ticket: *PropAsyncTicket) !void {
     try reservePropQueueLocked(g, &g.prop_async, 1, prop_async_reserve_granularity);
     g.prop_async.appendAssumeCapacity(@ptrCast(ticket));
+    g.prop_async_count.store(g.prop_async.items.len, .release);
 }
 
 fn propertyKeyRootValue(self: *Interpreter, input: Value) value.HostError!Value {
@@ -3995,6 +4014,7 @@ fn abandonPropAsyncQueue(self: *Interpreter, queue: *promise.MicrotaskQueue) voi
 /// poll points (awaitValue's GIL-handover loop, the drain tail).
 pub fn pollPropAsync(self: *Interpreter) void {
     const g = self.gil orelse return;
+    if (g.prop_async_count.load(.acquire) == 0) return;
     const now = std.Io.Timestamp.now(agent.engineIo(), .awake).nanoseconds;
     var expired = PropAsyncRootFrame{ .parent = self.current_prop_async_roots };
     self.current_prop_async_roots = &expired;
@@ -4009,6 +4029,7 @@ pub fn pollPropAsync(self: *Interpreter) void {
 /// interpreter's microtask queue, or null when that queue has no finite timer.
 pub fn nextPropAsyncDeadline(self: *Interpreter) ?i96 {
     const g = self.gil orelse return null;
+    if (g.prop_async_count.load(.acquire) == 0) return null;
     const queue = self.microtasks orelse return null;
     var nearest: ?i96 = null;
     g.lockPropWaiters();
@@ -4104,6 +4125,7 @@ fn shrinkPropAsyncLocked(g: *gil_mod.Gil, len: usize) void {
     } else {
         g.prop_async.shrinkRetainingCapacity(len);
     }
+    g.prop_async_count.store(len, .release);
 }
 
 fn notifyPropWaitersLocked(g: *gil_mod.Gil, obj: *value.Object, key: []const u8, count: usize, io: std.Io) usize {

@@ -1891,6 +1891,7 @@ pub const GcCellBacking = struct {
     /// scanning the other exact ranges. Atomic because parallel marking can
     /// classify cells concurrently with mutators allocating private cells.
     owned_bucket_hint: std.atomic.Value(u8) = .init(bucket_count),
+    sweep_identity_epoch_dirty: bool = false,
     /// Invalidates thread-local stable-identity hits before a reclaimed or
     /// relocated slab address can name a different cell.
     stable_identity_epoch: std.atomic.Value(u64) = .init(1),
@@ -2448,6 +2449,26 @@ pub const GcCellBacking = struct {
         self.advanceStableIdentityEpoch();
     }
 
+    /// Collector-sweep companion to `unpublishCellAllocation`: advances the
+    /// stable-identity epoch once on the first swept cell rather than running an
+    /// atomic CAS per reclaimed object. `finishSweepIdentityEpoch` advances once
+    /// more after sweep completes before any freed slot can be reused.
+    pub fn unpublishCellAllocationDuringSweep(self: *GcCellBacking, allocation: *anyopaque, total: usize) void {
+        if (self.bulk_teardown) return;
+        self.setCellPublished(total, allocation, false, no_realm);
+        if (!self.sweep_identity_epoch_dirty) {
+            self.sweep_identity_epoch_dirty = true;
+            self.advanceStableIdentityEpoch();
+        }
+    }
+
+    pub fn finishSweepIdentityEpoch(self: *GcCellBacking) void {
+        if (self.sweep_identity_epoch_dirty) {
+            self.sweep_identity_epoch_dirty = false;
+            self.advanceStableIdentityEpoch();
+        }
+    }
+
     pub inline fn stableIdentityEpoch(self: *const GcCellBacking) u64 {
         return @constCast(&self.stable_identity_epoch).load(.acquire);
     }
@@ -2598,28 +2619,40 @@ pub const GcCellBacking = struct {
         return target;
     }
 
+    fn shouldRelocateCellInBucket(self: *GcCellBacking, idx: usize, address: usize) ?bool {
+        self.acquireBucket(idx, .relocation);
+        const entry = self.findChunkAddrLocked(idx, address) orelse {
+            self.unlockBucket(idx);
+            return null;
+        };
+        const chunk = self.bucket_chunks[idx].items[entry.chunk_idx];
+        const offset = address - @intFromPtr(chunk.ptr);
+        const slot = (offset - offset % bucket_sizes[idx]) / bucket_sizes[idx];
+        if (!self.bucket_published_bitmaps[idx].items[entry.chunk_idx].contains(slot)) {
+            self.unlockBucket(idx);
+            return false;
+        }
+        const relocate = entry.chunk_idx >= self.relocationTargetChunksLocked(idx);
+        self.unlockBucket(idx);
+        return relocate;
+    }
+
     /// True only for a published cell outside its size class's minimal dense
     /// chunk prefix. The collector will still rewrite pinned prefix cells so
     /// their edges can point at evacuated destinations.
     pub fn shouldRelocateCell(self: *GcCellBacking, payload: *anyopaque) bool {
         if (!self.relocation_planning) return false;
         const address = @intFromPtr(payload);
+        const hint: usize = @intCast(self.owned_bucket_hint.load(.monotonic));
+        if (hint < bucket_count) {
+            if (self.shouldRelocateCellInBucket(hint, address)) |relocate| return relocate;
+        }
         for (0..bucket_count) |idx| {
-            self.acquireBucket(idx, .relocation);
-            const entry = self.findChunkAddrLocked(idx, address) orelse {
-                self.unlockBucket(idx);
-                continue;
-            };
-            const chunk = self.bucket_chunks[idx].items[entry.chunk_idx];
-            const offset = address - @intFromPtr(chunk.ptr);
-            const slot = (offset - offset % bucket_sizes[idx]) / bucket_sizes[idx];
-            if (!self.bucket_published_bitmaps[idx].items[entry.chunk_idx].contains(slot)) {
-                self.unlockBucket(idx);
-                return false;
+            if (idx == hint) continue;
+            if (self.shouldRelocateCellInBucket(idx, address)) |relocate| {
+                self.owned_bucket_hint.store(@intCast(idx), .monotonic);
+                return relocate;
             }
-            const relocate = entry.chunk_idx >= self.relocationTargetChunksLocked(idx);
-            self.unlockBucket(idx);
-            return relocate;
         }
         return false;
     }

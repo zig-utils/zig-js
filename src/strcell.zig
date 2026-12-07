@@ -131,7 +131,18 @@ fn classificationBits(bytes: []const u8) u64 {
 /// adds the second surrogate code unit represented by that scalar.
 pub fn utf16LengthOfWtf8(bytes: []const u8) usize {
     var units = bytes.len;
-    for (bytes) |byte| {
+    var i: usize = 0;
+    const Vec = @Vector(16, u8);
+    const mask_c0: Vec = @splat(0xC0);
+    const val_80: Vec = @splat(0x80);
+    const val_f0: Vec = @splat(0xF0);
+    while (bytes.len - i >= 16) : (i += 16) {
+        const block: Vec = bytes[i..][0..16].*;
+        const cont_bits: u16 = @bitCast((block & mask_c0) == val_80);
+        const astral_bits: u16 = @bitCast(block >= val_f0);
+        units = units - @popCount(cont_bits) + @popCount(astral_bits);
+    }
+    for (bytes[i..]) |byte| {
         if (byte & 0xC0 == 0x80) {
             units -= 1;
         } else if (byte >= 0xF0) {
@@ -528,18 +539,23 @@ pub const StringCell = struct {
         const content_hash = if (isFlatLatin1(pending)) blk: {
             std.debug.assert(self.boundNameOwner() != null);
             var hasher = std.hash.XxHash3.init(0);
+            var buf: [256]u8 = undefined;
+            var pos: usize = 0;
             for (self.bytes) |byte| {
+                if (pos + 2 > buf.len) {
+                    hasher.update(buf[0..pos]);
+                    pos = 0;
+                }
                 if (byte < 0x80) {
-                    const one = [1]u8{byte};
-                    hasher.update(&one);
+                    buf[pos] = byte;
+                    pos += 1;
                 } else {
-                    const encoded = [2]u8{
-                        @intCast(0xC0 | (byte >> 6)),
-                        @intCast(0x80 | (byte & 0x3F)),
-                    };
-                    hasher.update(&encoded);
+                    buf[pos] = @intCast(0xC0 | (byte >> 6));
+                    buf[pos + 1] = @intCast(0x80 | (byte & 0x3F));
+                    pos += 2;
                 }
             }
+            if (pos != 0) hasher.update(buf[0..pos]);
             break :blk hasher.final();
         } else hashBytes(self.bytes);
         const computed = (pending & persistent_state_mask) | hash_ready_flag |
@@ -827,22 +843,23 @@ pub fn latin1FlatToWtf8(allocator: std.mem.Allocator, flat: []const u8) std.mem.
 /// transform that shrinks a latin1-but-not-ASCII string to 1 byte/unit at
 /// storage. Caller MUST guarantee latin1 input (asserted in debug).
 pub fn wtf8ToLatin1Flat(allocator: std.mem.Allocator, wtf8: []const u8) std.mem.Allocator.Error![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer out.deinit(allocator);
-    try out.ensureTotalCapacityPrecise(allocator, wtf8.len); // latin1 WTF-8 only shrinks
+    const out_len = utf16LengthOfWtf8(wtf8);
+    const out = try allocator.alloc(u8, out_len);
     var i: usize = 0;
-    while (i < wtf8.len) {
+    var j: usize = 0;
+    while (i < wtf8.len) : (j += 1) {
         const b = wtf8[i];
         if (b < 0x80) {
-            out.appendAssumeCapacity(b);
+            out[j] = b;
             i += 1;
         } else {
             std.debug.assert(b == 0xC2 or b == 0xC3);
-            out.appendAssumeCapacity((@as(u8, b & 0x1F) << 6) | (wtf8[i + 1] & 0x3F));
+            out[j] = (@as(u8, b & 0x1F) << 6) | (wtf8[i + 1] & 0x3F);
             i += 2;
         }
     }
-    return out.toOwnedSlice(allocator);
+    std.debug.assert(j == out_len);
+    return out;
 }
 
 /// Choose the STORED byte image for canonical WTF-8 `canon` (content hash `h`):
@@ -1277,7 +1294,7 @@ pub const InternTable = struct {
     const placement_ready: u8 = 2;
 
     const Shard = struct {
-        lock: std.atomic.Value(u32) = .init(0), // 0 = free, 1 = held
+        lock: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0), // 0 = free, 1 = held
         map: InternMap = .empty,
 
         fn acquire(self: *Shard) void {
@@ -1322,12 +1339,14 @@ pub const InternTable = struct {
         for (&self.shards) |*shard| {
             var it = shard.map.iterator();
             while (it.next()) |entry| {
-                // Key (WTF-8 content) and cell.bytes (stored image, possibly flat
-                // latin1) are separate allocations — free both.
-                self.allocator.free(entry.key_ptr.bytes);
-                entry.value_ptr.*.deinitUtf16Index(string_allocator);
-                self.allocator.free(entry.value_ptr.*.bytes);
-                self.allocator.destroy(entry.value_ptr.*);
+                const key_bytes = entry.key_ptr.bytes;
+                const cell = entry.value_ptr.*;
+                const cell_bytes = cell.bytes;
+                cell.deinitUtf16Index(string_allocator);
+                // Non-flat-latin1 entries share one allocation for key and cell.bytes.
+                if (cell_bytes.ptr != key_bytes.ptr) self.allocator.free(cell_bytes);
+                self.allocator.free(key_bytes);
+                self.allocator.destroy(cell);
             }
             shard.map.deinit(self.allocator);
         }
@@ -1339,10 +1358,9 @@ pub const InternTable = struct {
     /// sight. Repeated calls with equal bytes return the *same* pointer, from
     /// any thread. The returned cell is owned by the table (freed at `deinit`).
     pub fn intern(self: *InternTable, bytes: []const u8) std.mem.Allocator.Error!*StringCell {
-        const h = contentHash(bytes);
         var spins: usize = 0;
         while (true) : (spins += 1) switch (self.placement_state.load(.acquire)) {
-            placement_ready => return self.internWithContext(bytes, h, self.placement_context),
+            placement_ready => return self.internWithContext(bytes, self.placement_context),
             placement_empty => if (self.placement_state.cmpxchgStrong(
                 placement_empty,
                 placement_initializing,
@@ -1353,7 +1371,7 @@ pub const InternTable = struct {
                     self.placement_state.store(placement_empty, .release);
                     return err;
                 };
-                const cell = self.internWithContext(bytes, h, context) catch |err| {
+                const cell = self.internWithContext(bytes, context) catch |err| {
                     self.resetEmptyShardStorage();
                     self.resetStringOwner();
                     self.placement_state.store(placement_empty, .release);
@@ -1387,7 +1405,6 @@ pub const InternTable = struct {
     fn internWithContext(
         self: *InternTable,
         bytes: []const u8,
-        content_hash: u64,
         context: InternPlacementContext,
     ) std.mem.Allocator.Error!*StringCell {
         const placement_hash = context.hash(bytes);
@@ -1398,6 +1415,7 @@ pub const InternTable = struct {
 
         // Look up by the WTF-8 CONTENT `bytes` (not the stored image): a flat
         // latin1 image can collide byte-for-byte with a different string's WTF-8.
+        // Probing before `contentHash` skips classification + XxHash3 on every hit.
         const result = try shard.map.getOrPutContextAdapted(
             self.allocator,
             lookup,
@@ -1409,15 +1427,17 @@ pub const InternTable = struct {
         var inserted = true;
         errdefer if (inserted) std.debug.assert(shard.map.removeAdapted(lookup, InternLookupContext{}));
 
-        // Miss: the map key is an owned copy of the WTF-8 content (collision-free
-        // canonical key); the cell stores the representation-selected image
-        // (flat latin1 when applicable), a separate allocation.
+        // Miss: compute content hash now, and share the owned WTF-8 slice
+        // between key and cell whenever the stored image is not flat-latin1.
         debugAssertWtf8(bytes);
+        const content_hash = contentHash(bytes);
         const key = try self.allocator.dupe(u8, bytes);
         errdefer self.allocator.free(key);
-        const canon = try self.allocator.dupe(u8, bytes);
-        const stored = try storedImage(self.allocator, canon, content_hash); // consumes canon
-        errdefer self.allocator.free(stored);
+        const stored: []u8 = if (isFlatLatin1(content_hash))
+            try wtf8ToLatin1Flat(self.allocator, key)
+        else
+            key;
+        errdefer if (stored.ptr != key.ptr) self.allocator.free(stored);
         const string_owner = try self.ensureStringOwner();
         const cell = try self.allocator.create(StringCell);
         errdefer self.allocator.destroy(cell);

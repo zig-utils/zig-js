@@ -55,6 +55,10 @@ pub const Gil = struct {
     /// Property-mode `Atomics.waitAsync` tickets for this realm. Entries are
     /// type-erased `*jsthread.PropAsyncTicket` and allocated with `prop_alloc`.
     prop_async: std.ArrayListUnmanaged(*anyopaque) = .empty,
+    /// Fast-exit counter mirroring `prop_async.items.len` under `prop_mutex`.
+    /// Lets `pollPropAsync` and `nextPropAsyncDeadline` skip the mutex and
+    /// clock syscall completely when zero async property waiters are registered.
+    prop_async_count: std.atomic.Value(usize) = .init(0),
     /// Allocator for property-mode waiter metadata (`prop_waiters`,
     /// `prop_async`, ticket key copies, and settlement scratch). Threaded
     /// contexts overwrite this with their Context allocator so
@@ -65,7 +69,7 @@ pub const Gil = struct {
     /// waiter tables independently from the context GIL. Sync waits use this as
     /// the condition-variable mutex, so notify cannot race enqueue/unlink once
     /// `parallel_js` drops the execution-path GIL.
-    prop_mutex: std.Io.Mutex = .init,
+    prop_mutex: std.Io.Mutex align(std.atomic.cache_line) = .init,
     /// Per-realm Thread-id allocator: ids in [1, 0x7ffe], monotonically
     /// fresh (no reuse before a rebias lands), main = 0.
     next_thread_id: u32 = 1,
@@ -94,7 +98,7 @@ pub const Gil = struct {
     /// operations still need a single mutual-exclusion point — e.g. two
     /// concurrent `Thread` constructions must not both pass the live cap or
     /// claim the same id. Held only across the (rare) bookkeeping mutation.
-    api_lock: std.atomic.Mutex = .unlocked,
+    api_lock: std.atomic.Mutex align(std.atomic.cache_line) = .unlocked,
 
     /// Serializes shared-realm lazy materialization that is a check-then-act over
     /// shared object storage — chiefly a function's lazily-installed `.prototype`
@@ -138,21 +142,26 @@ pub const Gil = struct {
     }
 
     pub fn enqueueTask(g: *Gil, a: std.mem.Allocator, task: *anyopaque) !void {
-        g.lockApi();
-        defer g.unlockApi();
-        try g.ensureTaskCapacityLocked(a, 1);
-        g.tasks.appendAssumeCapacity(task);
-        g.tasks_queued.store(g.queuedTaskCountLocked(), .release);
+        {
+            g.lockApi();
+            defer g.unlockApi();
+            try g.ensureTaskCapacityLocked(a, 1);
+            g.tasks.appendAssumeCapacity(task);
+            g.tasks_queued.store(g.queuedTaskCountLocked(), .release);
+        }
+        // Never hold the spinlock `api_lock` across sleepable `task_state_mutex`.
         g.publishTaskStateChange();
     }
 
     pub fn enqueueTaskBurst(g: *Gil, a: std.mem.Allocator, tasks: []const *anyopaque) !void {
         if (tasks.len == 0) return;
-        g.lockApi();
-        defer g.unlockApi();
-        try g.ensureTaskCapacityLocked(a, tasks.len);
-        g.tasks.appendSliceAssumeCapacity(tasks);
-        g.tasks_queued.store(g.queuedTaskCountLocked(), .release);
+        {
+            g.lockApi();
+            defer g.unlockApi();
+            try g.ensureTaskCapacityLocked(a, tasks.len);
+            g.tasks.appendSliceAssumeCapacity(tasks);
+            g.tasks_queued.store(g.queuedTaskCountLocked(), .release);
+        }
         g.publishTaskStateChange();
     }
 
@@ -166,51 +175,62 @@ pub const Gil = struct {
     }
 
     pub fn dequeueTask(g: *Gil) ?*anyopaque {
-        g.lockApi();
-        defer g.unlockApi();
+        const item = blk: {
+            g.lockApi();
+            defer g.unlockApi();
 
-        if (g.tasks_head >= g.tasks.items.len) {
-            g.tasks.clearRetainingCapacity();
-            g.tasks_head = 0;
-            g.tasks_queued.store(0, .release);
-            return null;
-        }
+            if (g.tasks_head >= g.tasks.items.len) {
+                g.tasks.clearRetainingCapacity();
+                g.tasks_head = 0;
+                g.tasks_queued.store(0, .release);
+                return null;
+            }
 
-        const item = g.tasks.items[g.tasks_head];
-        g.beginTaskBurst(1);
-        g.tasks.items[g.tasks_head] = undefined;
-        g.tasks_head += 1;
-        if (g.tasks_head == g.tasks.items.len) {
-            g.tasks.clearRetainingCapacity();
-            g.tasks_head = 0;
-        }
-        g.tasks_queued.store(g.queuedTaskCountLocked(), .release);
+            const next = g.tasks.items[g.tasks_head];
+            // Raise in-flight count BEFORE dropping tasks_queued so quiescence
+            // observers never see a transient zero-work gap while api_lock is
+            // released prior to bumping task_state_generation.
+            _ = g.tasks_in_flight.fetchAdd(1, .acq_rel);
+            g.tasks.items[g.tasks_head] = undefined;
+            g.tasks_head += 1;
+            if (g.tasks_head == g.tasks.items.len) {
+                g.tasks.clearRetainingCapacity();
+                g.tasks_head = 0;
+            }
+            g.tasks_queued.store(g.queuedTaskCountLocked(), .release);
+            break :blk next;
+        };
+        g.bumpTaskStateGeneration();
         return item;
     }
 
     pub fn dequeueTaskBurst(g: *Gil, out: []*anyopaque) usize {
         if (out.len == 0) return 0;
-        g.lockApi();
-        defer g.unlockApi();
+        const n = blk: {
+            g.lockApi();
+            defer g.unlockApi();
 
-        if (g.tasks_head >= g.tasks.items.len) {
-            g.tasks.clearRetainingCapacity();
-            g.tasks_head = 0;
-            g.tasks_queued.store(0, .release);
-            return 0;
-        }
+            if (g.tasks_head >= g.tasks.items.len) {
+                g.tasks.clearRetainingCapacity();
+                g.tasks_head = 0;
+                g.tasks_queued.store(0, .release);
+                return 0;
+            }
 
-        const available = g.tasks.items.len - g.tasks_head;
-        const n = @min(out.len, available);
-        g.beginTaskBurst(n);
-        @memcpy(out[0..n], g.tasks.items[g.tasks_head..][0..n]);
-        @memset(g.tasks.items[g.tasks_head..][0..n], undefined);
-        g.tasks_head += n;
-        if (g.tasks_head == g.tasks.items.len) {
-            g.tasks.clearRetainingCapacity();
-            g.tasks_head = 0;
-        }
-        g.tasks_queued.store(g.queuedTaskCountLocked(), .release);
+            const available = g.tasks.items.len - g.tasks_head;
+            const take = @min(out.len, available);
+            _ = g.tasks_in_flight.fetchAdd(take, .acq_rel);
+            @memcpy(out[0..take], g.tasks.items[g.tasks_head..][0..take]);
+            @memset(g.tasks.items[g.tasks_head..][0..take], undefined);
+            g.tasks_head += take;
+            if (g.tasks_head == g.tasks.items.len) {
+                g.tasks.clearRetainingCapacity();
+                g.tasks_head = 0;
+            }
+            g.tasks_queued.store(g.queuedTaskCountLocked(), .release);
+            break :blk take;
+        };
+        g.bumpTaskStateGeneration();
         return n;
     }
 
@@ -251,11 +271,9 @@ pub const Gil = struct {
         io_compat.conditionWaitTimeout(&g.task_state_cond, io, &g.task_state_mutex, timeout) catch {};
     }
 
-    fn beginTaskBurst(g: *Gil, count: usize) void {
-        if (count == 0) return;
+    fn bumpTaskStateGeneration(g: *Gil) void {
         const io = agent.engineIo();
         g.task_state_mutex.lockUncancelable(io);
-        _ = g.tasks_in_flight.fetchAdd(count, .release);
         g.task_state_generation +%= 1;
         g.task_state_mutex.unlock(io);
     }

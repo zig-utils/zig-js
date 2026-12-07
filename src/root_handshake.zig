@@ -54,11 +54,13 @@ fn allocateCycleId() u64 {
 
 pub const RootHandshake = struct {
     /// Cycle id the collector currently wants roots for; 0 when idle.
-    request: std.atomic.Value(u64) = .init(0),
-    /// Mutators that have published for the current request.
-    acks: std.atomic.Value(u32) = .init(0),
+    /// Kept on its own cache line so mutator `acks.fetchAdd` traffic never
+    /// invalidates the read-mostly `request` line polled at every safepoint.
+    request: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
     /// Mutators the collector expects to publish for this request.
     expected: std.atomic.Value(u32) = .init(0),
+    /// Mutators that have published for the current request.
+    acks: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
 
     /// The cycle this thread last published for. Per-thread; compared against
     /// the (globally unique) request id, so it disambiguates across handshakes.
