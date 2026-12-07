@@ -31,17 +31,17 @@ const lines = [
 
 for (const name of names) {
   const table = oracle.tables[name];
-  if (!Array.isArray(table) || table.length !== 128 || table.some((point) => !Number.isInteger(point) || point < 0 || point > 0x10ffff)) {
-    throw new Error(`${oraclePath}: ${name} must contain exactly 128 Unicode scalar values`);
+  if (!Array.isArray(table) || table.length !== 128 || table.some((point) => !Number.isInteger(point) || point < 0 || point > 0xffff)) {
+    throw new Error(`${oraclePath}: ${name} must contain exactly 128 BMP Unicode scalar values`);
   }
-  lines.push(`pub const ${zigName(name)} = [128]u21{`);
+  lines.push(`pub const ${zigName(name)} = [128]u16{`);
   for (let index = 0; index < table.length; index += 12) {
     lines.push("    " + table.slice(index, index + 12).map((point) => `0x${point.toString(16).toUpperCase()}`).join(", ") + ",");
   }
   lines.push("};");
 }
 
-lines.push("", "/// Canonical name → its 128-entry high-byte (0x80..0xFF) table, or null.", "pub fn singleByteTable(name: []const u8) ?*const [128]u21 {");
+lines.push("", "/// Canonical name → its 128-entry high-byte (0x80..0xFF) table, or null.", "pub fn singleByteTable(name: []const u8) ?*const [128]u16 {");
 for (const name of names) lines.push(`    if (std.mem.eql(u8, name, "${name}")) return &${zigName(name)};`);
 lines.push("    return null;", "}", "", "/// TextDecoder label (trimmed) → canonical encoding name, or null.", "pub fn labelToName(label: []const u8) ?[]const u8 {");
 for (const label of labels) {
