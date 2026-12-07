@@ -3029,6 +3029,8 @@ pub fn jsonStringify(ctx: *anyopaque, this: Value, args: []const Value) HostErro
     else
         std.heap.ArenaAllocator.init(key_snapshot_backing.allocator());
     defer if (key_snapshot_arena) |*arena| arena.deinit();
+    var allow_scratch = self.stringScratch();
+    defer allow_scratch.deinit();
     var st = Stringifier{
         .self = self,
         .cycle_allocator = temporary_allocator,
@@ -3037,6 +3039,7 @@ pub fn jsonStringify(ctx: *anyopaque, this: Value, args: []const Value) HostErro
         .key_snapshot_allocator = if (key_snapshot_arena) |*arena| arena.allocator() else null,
     };
     defer st.active.deinit(a, temporary_allocator);
+    defer st.indent.deinit(temporary_allocator);
 
     // arg 1 — replacer: a callable (transform) or an array (property allowlist).
     const replacer = arg(args, 1);
@@ -3046,6 +3049,7 @@ pub fn jsonStringify(ctx: *anyopaque, this: Value, args: []const Value) HostErro
         } else if (try interpreter.objectToStringIsArray(self, replacer.asObj())) {
             // PropertyList: read via LengthOfArrayLike + Get(replacer, ToString(i))
             // so a Proxy/array-like replacer's traps run (and abrupts propagate).
+            const allow_alloc = allow_scratch.allocator();
             var allow: std.ArrayListUnmanaged([]const u8) = .empty;
             const membership_allocator = gc_mod.temporaryAllocator(a);
             var allow_seen: JsonPropertyListIndex = .empty;
@@ -3054,24 +3058,29 @@ pub fn jsonStringify(ctx: *anyopaque, this: Value, args: []const Value) HostErro
             const rlen = interpreter.toLen(try self.toNumberV(try self.getProperty(replacer, "length")));
             var idx: usize = 0;
             while (idx < rlen) : (idx += 1) {
-                const ikey = try std.fmt.allocPrint(a, "{d}", .{idx});
+                var ikey_buf: [32]u8 = undefined;
+                const ikey = std.fmt.bufPrint(&ikey_buf, "{d}", .{idx}) catch unreachable;
                 const item = try self.getProperty(replacer, ikey);
                 // Items are property keys: strings as-is, numbers ToString'd,
                 // String/Number wrappers unwrapped; anything else is ignored.
                 var k: ?[]const u8 = null;
                 switch (item.kind()) {
-                    .string => k = try item.asWtf8(a),
-                    .number => k = try value.numberToString(a, item.asNum()),
+                    .string => k = try item.asWtf8(allow_alloc),
+                    .number => k = try value.numberToString(allow_alloc, item.asNum()),
                     // A String/Number wrapper is ToString'd (invoking its own
                     // toString, e.g. an overridden one), not unwrapped raw.
                     .object => if (item.asObj().boxedPrimitive()) |p| switch (p.kind()) {
-                        .string, .number => k = try self.toStringWtf8(item),
+                        .string, .number => {
+                            const s = try self.toStringValue(item);
+                            k = try allow_alloc.dupe(u8, try s.asWtf8(allow_alloc));
+                        },
                         else => {},
                     },
                     else => {},
                 }
                 if (k) |key| {
-                    const storage_key = try value.encodeStringKey(a, key);
+                    const encoded = try value.encodeStringKey(allow_alloc, key);
+                    const storage_key = try allow_alloc.dupe(u8, encoded);
                     const seen = if (allow_hash_context) |hash_context|
                         try allow_seen.getOrPutContext(membership_allocator, storage_key, hash_context)
                     else blk: {
@@ -3083,7 +3092,7 @@ pub fn jsonStringify(ctx: *anyopaque, this: Value, args: []const Value) HostErro
                         allow_hash_context = hash_context;
                         break :blk entry;
                     };
-                    if (!seen.found_existing) try allow.append(a, storage_key);
+                    if (!seen.found_existing) try allow.append(allow_alloc, storage_key);
                 }
             }
             st.allow = allow.items;
@@ -3109,26 +3118,26 @@ pub fn jsonStringify(ctx: *anyopaque, this: Value, args: []const Value) HostErro
     };
     switch (space.kind()) {
         .number => {
+            const ten_spaces = "          ";
             const n = space.asNum();
             const cnt: usize = if (std.math.isNan(n) or n < 1) 0 else @intFromFloat(@min(@trunc(n), 10));
-            const sp = try a.alloc(u8, cnt);
-            @memset(sp, ' ');
-            st.gap = sp;
+            st.gap = ten_spaces[0..cnt];
         },
         .string => {
             // ECMA-262 JSON.stringify step 8: `gap` is the first ten UTF-16
             // code units, not ten WTF-8 bytes or ten Unicode scalar values.
-            // Keep the overwhelmingly common ASCII prefix borrowed; the
-            // representation-aware path also preserves a lone surrogate when
-            // the tenth code unit bisects an astral scalar.
+            // Copy into `allow_scratch` so GC compaction during user callbacks
+            // cannot move a borrowed StringCell buffer and nothing leaks to `a`.
+            const gap_alloc = allow_scratch.allocator();
             if (space.strIsAscii()) {
                 const sp = space.asStr();
-                st.gap = sp[0..@min(sp.len, 10)];
+                st.gap = try gap_alloc.dupe(u8, sp[0..@min(sp.len, 10)]);
             } else if (space.strIsFlatLatin1()) {
                 const flat = space.asStr();
-                st.gap = try strcell.latin1FlatToWtf8(a, flat[0..@min(flat.len, 10)]);
+                st.gap = try strcell.latin1FlatToWtf8(gap_alloc, flat[0..@min(flat.len, 10)]);
             } else {
-                st.gap = try self.stringPrefixUtf16(space.asStr(), 10);
+                const prefix = try Interpreter.stringPrefixUtf16In(gap_alloc, space.asStr(), 10);
+                st.gap = try gap_alloc.dupe(u8, prefix);
             }
         },
         else => {},
@@ -3670,7 +3679,7 @@ const Stringifier = struct {
                 return false;
             }
             const outer = st.indent.items.len;
-            try st.indent.appendSlice(a, st.gap);
+            try st.indent.appendSlice(st.output_allocator, st.gap);
             try buf.append(st.output_allocator, '[');
             try frames.append(self, st.frame_allocator, .{ .array = .{
                 .holder = holder,
@@ -3695,7 +3704,7 @@ const Stringifier = struct {
         else
             &.{};
         const outer = st.indent.items.len;
-        try st.indent.appendSlice(a, st.gap);
+        try st.indent.appendSlice(st.output_allocator, st.gap);
         try buf.append(st.output_allocator, '{');
         const key_count = if (stable_keys) |snapshots| snapshots.len else keys.len;
         if (key_count == 0) {
@@ -3735,7 +3744,7 @@ const Stringifier = struct {
             try buf.appendSlice(st.output_allocator, "[]");
             return true;
         }
-        try st.indent.appendSlice(self.arena, st.gap);
+        try st.indent.appendSlice(st.output_allocator, st.gap);
         try buf.append(st.output_allocator, '[');
         var index: usize = 0;
         while (index < len) : (index += 1) {
@@ -3788,7 +3797,7 @@ const Stringifier = struct {
         const output_mark = buf.items.len;
         const outer = st.indent.items.len;
         var count: usize = 0;
-        try st.indent.appendSlice(self.arena, st.gap);
+        try st.indent.appendSlice(st.output_allocator, st.gap);
         try buf.append(st.output_allocator, '{');
         for (snapshots, 0..) |snapshot, index| {
             if (jsonHiddenKey(snapshot.name)) continue;
@@ -3906,10 +3915,25 @@ const Stringifier = struct {
             .boolean => try buf.appendSlice(st.output_allocator, if (primitive.asBool()) "true" else "false"),
             .number => {
                 const number = primitive.asNum();
-                try buf.appendSlice(
-                    st.output_allocator,
-                    if (std.math.isNan(number) or std.math.isInf(number)) "null" else try value.numberToString(st.self.arena, number),
-                );
+                if (std.math.isNan(number) or std.math.isInf(number)) {
+                    try buf.appendSlice(st.output_allocator, "null");
+                } else if (number == 0) {
+                    try buf.append(st.output_allocator, '0');
+                } else if (@floor(number) == number and @abs(number) < 9.007199254740992e15) {
+                    var num_buf: [32]u8 = undefined;
+                    const s = std.fmt.bufPrint(&num_buf, "{d}", .{@as(i64, @intFromFloat(number))}) catch unreachable;
+                    try buf.appendSlice(st.output_allocator, s);
+                } else {
+                    var num_buf: [128]u8 = undefined;
+                    var fba = std.heap.FixedBufferAllocator.init(&num_buf);
+                    if (value.numberToString(fba.allocator(), number)) |s| {
+                        try buf.appendSlice(st.output_allocator, s);
+                    } else |_| {
+                        const s = try value.numberToString(st.output_allocator, number);
+                        defer st.output_allocator.free(s);
+                        try buf.appendSlice(st.output_allocator, s);
+                    }
+                }
             },
             .string => try writeJsonValueString(st.output_allocator, buf, primitive),
             .object => unreachable,
@@ -4348,7 +4372,9 @@ pub fn jsonParse(ctx: *anyopaque, this: Value, args: []const Value) HostError!Va
     // is tokenized as canonical WTF-8 (parsed keys/values then store correctly).
     const text_value = try self.toStringValue(arg(args, 0));
     const text_root = try self.pushTempRoot(text_value);
-    const text = try self.tempRoot(text_root, text_value).asWtf8(self.arena);
+    var text_scratch = self.stringScratch();
+    defer text_scratch.deinit();
+    const text = try self.tempRoot(text_root, text_value).asWtf8(text_scratch.allocator());
     const reviver = self.tempRoot(reviver_root, reviver_fallback);
     const has_reviver = reviver.isObject() and reviver.asObj().isCallableObject();
     // A reviver makes both parsing source records and the later recursive walk

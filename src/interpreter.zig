@@ -14666,7 +14666,19 @@ pub const Interpreter = struct {
     }
 
     fn stringValueFromCodeUnit(self: *Interpreter, unit: u16) EvalError!Value {
-        return try Value.strAlloc(self.arena, try self.stringFromCodeUnit(unit));
+        var buf: [3]u8 = undefined;
+        if (unit < 0x80) {
+            buf[0] = @intCast(unit);
+            return Value.strAlloc(self.arena, buf[0..1]);
+        }
+        if (unit >= 0xD800 and unit <= 0xDFFF) {
+            buf[0] = 0xE0 | @as(u8, @intCast(unit >> 12));
+            buf[1] = 0x80 | @as(u8, @intCast((unit >> 6) & 0x3F));
+            buf[2] = 0x80 | @as(u8, @intCast(unit & 0x3F));
+            return Value.strAlloc(self.arena, buf[0..3]);
+        }
+        const n = std.unicode.utf8Encode(@intCast(unit), &buf) catch unreachable;
+        return Value.strAlloc(self.arena, buf[0..n]);
     }
 
     /// Build `prefix + middle + suffix` with ASCII affixes directly in the
@@ -14842,7 +14854,7 @@ pub const Interpreter = struct {
     /// A boundary between an astral scalar's surrogate pair must materialize
     /// the exact lone high surrogate; every complete-sequence boundary can
     /// borrow the existing immutable prefix.
-    pub fn stringPrefixUtf16(self: *Interpreter, s: []const u8, max_units: usize) EvalError![]const u8 {
+    pub fn stringPrefixUtf16In(allocator: std.mem.Allocator, s: []const u8, max_units: usize) std.mem.Allocator.Error![]const u8 {
         if (max_units == 0) return s[0..0];
         var units: usize = 0;
         var i: usize = 0;
@@ -14850,12 +14862,16 @@ pub const Interpreter = struct {
             const seq_len = jsStringSeqLen(s, i);
             const seq_units = utf16LenOfSeq(s, i);
             if (seq_units > max_units - units)
-                return self.stringSliceUtf16(s, 0, max_units);
+                return stringSliceUtf16In(allocator, s, 0, max_units);
             units += seq_units;
             i += seq_len;
             if (units == max_units) return s[0..i];
         }
         return s;
+    }
+
+    pub fn stringPrefixUtf16(self: *Interpreter, s: []const u8, max_units: usize) EvalError![]const u8 {
+        return stringPrefixUtf16In(self.arena, s, max_units);
     }
 
     fn stringLengthForAccess(s: []const u8, ascii: bool, cell: ?*const StringCell) usize {
@@ -42303,7 +42319,9 @@ fn cursorIterStep(self: *Interpreter, o: *value.Object) EvalError!?Value {
             if (so.is_arguments) {
                 const len = toLen(try self.toNumberV(try self.getProperty(src, "length")));
                 if (i < len) {
-                    val = try arrayIteratorValue(self, kind, i, try self.getProperty(src, try std.fmt.allocPrint(self.arena, "{d}", .{i})));
+                    var idx_buf: [24]u8 = undefined;
+                    const idx_key = std.fmt.bufPrint(&idx_buf, "{d}", .{i}) catch unreachable;
+                    val = try arrayIteratorValue(self, kind, i, try self.getProperty(src, idx_key));
                     done = false;
                 }
             } else if (so.is_array) {
@@ -42316,7 +42334,9 @@ fn cursorIterStep(self: *Interpreter, o: *value.Object) EvalError!?Value {
             } else if (so.proxyHandler() != null or so.proxy_revoked) {
                 const len = toLen((try self.toPrimitive(try self.getProperty(src, "length"), .number)).toNumber());
                 if (i < len) {
-                    val = try arrayIteratorValue(self, kind, i, try self.getProperty(src, try std.fmt.allocPrint(self.arena, "{d}", .{i})));
+                    var idx_buf: [24]u8 = undefined;
+                    const idx_key = std.fmt.bufPrint(&idx_buf, "{d}", .{i}) catch unreachable;
+                    val = try arrayIteratorValue(self, kind, i, try self.getProperty(src, idx_key));
                     done = false;
                 }
             } else if (so.typedArray()) |ta| {
@@ -42387,20 +42407,35 @@ fn cursorIterStep(self: *Interpreter, o: *value.Object) EvalError!?Value {
             } else {
                 const len = toLen((try self.toPrimitive(try self.getProperty(src, "length"), .number)).toNumber());
                 if (i < len) {
-                    val = try arrayIteratorValue(self, kind, i, try self.getProperty(src, try std.fmt.allocPrint(self.arena, "{d}", .{i})));
+                    var idx_buf: [24]u8 = undefined;
+                    const idx_key = std.fmt.bufPrint(&idx_buf, "{d}", .{i}) catch unreachable;
+                    val = try arrayIteratorValue(self, kind, i, try self.getProperty(src, idx_key));
                     done = false;
                 }
             }
         },
         .string => {
-            const s = try src.asWtf8(self.arena);
-            if (i < s.len) {
-                // A String iterator yields one JS code point, not one byte. That is
-                // normally one UTF-8 scalar, but can also be a WTF-8 surrogate pair
-                // when two UTF-16 code units were concatenated at runtime.
-                advance = stringIteratorSeqLen(s, i);
-                val = try Value.strOwned(self.arena, try self.arena.dupe(u8, s[i .. i + advance]));
-                done = false;
+            if (src.strIsFlatLatin1()) {
+                // Flat Latin-1 strings contain only U+0000..U+00FF (never surrogates),
+                // so indexing directly by byte avoids O(N^2) full-string WTF-8 expansion.
+                const flat = src.asStr();
+                if (i < flat.len) {
+                    advance = 1;
+                    val = try self.stringValueFromCodeUnit(flat[i]);
+                    done = false;
+                }
+            } else {
+                var scratch = self.stringScratch();
+                defer scratch.deinit();
+                const s = try src.asWtf8(scratch.allocator());
+                if (i < s.len) {
+                    // A String iterator yields one JS code point, not one byte. That is
+                    // normally one UTF-8 scalar, but can also be a WTF-8 surrogate pair
+                    // when two UTF-16 code units were concatenated at runtime.
+                    advance = stringIteratorSeqLen(s, i);
+                    val = try Value.strAlloc(self.arena, s[i .. i + advance]);
+                    done = false;
+                }
             }
         },
         else => {},
@@ -54027,9 +54062,12 @@ fn processListenerMatches(rec: Value, event_key: Value, listener: ?Value) bool {
 }
 
 fn processRemoveRecord(self: *Interpreter, process_obj: *value.Object, record: *value.Object) EvalError!void {
+    const tmp = gc_mod.temporaryAllocator(self.arena);
     const listeners = try processListeners(self, process_obj);
     const fresh = (try self.newArray()).asObj();
-    for (try listeners.internalElementsSnapshot(self.arena)) |rec| {
+    const snapshot = try listeners.internalElementsSnapshot(tmp);
+    defer tmp.free(snapshot);
+    for (snapshot) |rec| {
         if (rec.isObject() and rec.asObj() == record) continue;
         try fresh.appendElement(self.arena, rec);
     }
@@ -54070,8 +54108,10 @@ fn processRemoveListenerFn(ctx: *anyopaque, this: Value, args: []const Value) va
     if (!listener.isObject() or !listener.asObj().isCallableObject())
         return self.throwError("TypeError", "The \"listener\" argument must be a function");
 
+    const tmp = gc_mod.temporaryAllocator(self.arena);
     const listeners = try processListeners(self, this.asObj());
-    const snapshot = try listeners.internalElementsSnapshot(self.arena);
+    const snapshot = try listeners.internalElementsSnapshot(tmp);
+    defer tmp.free(snapshot);
     var remove_index: ?usize = null;
     var i = snapshot.len;
     while (i > 0) {
@@ -54096,8 +54136,11 @@ fn processListenerCountFn(ctx: *anyopaque, this: Value, args: []const Value) val
     const listener: ?Value = if (args.len > 1) args[1] else null;
     if (listener) |candidate| if (!candidate.isObject() or !candidate.asObj().isCallableObject())
         return Value.num(0);
+    const tmp = gc_mod.temporaryAllocator(self.arena);
+    const snapshot = try (try processListeners(self, this.asObj())).internalElementsSnapshot(tmp);
+    defer tmp.free(snapshot);
     var count: usize = 0;
-    for (try (try processListeners(self, this.asObj())).internalElementsSnapshot(self.arena)) |rec| {
+    for (snapshot) |rec| {
         if (processListenerMatches(rec, event_key, listener)) count += 1;
     }
     return Value.num(@floatFromInt(count));
@@ -54106,17 +54149,27 @@ fn processListenerCountFn(ctx: *anyopaque, this: Value, args: []const Value) val
 fn processEmitFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!processIsProcess(this)) return self.throwError("TypeError", "process EventEmitter method called on an incompatible receiver");
-    const event_key = try processEventKey(self, arg(args, 0));
-    const snapshot = try (try processListeners(self, this.asObj())).internalElementsSnapshot(self.arena);
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const this_root = try self.pushTempRoot(this);
+    const event_key_init = try processEventKey(self, arg(args, 0));
+    const key_root = try self.pushTempRoot(event_key_init);
+    const tmp = gc_mod.temporaryAllocator(self.arena);
+    const snapshot = try (try processListeners(self, self.tempRoot(this_root, this).asObj())).internalElementsSnapshot(tmp);
+    defer tmp.free(snapshot);
+    const snap_root = try self.pushTempRootSlice(snapshot);
     var emitted = false;
-    for (snapshot) |rec| {
-        if (!processListenerMatches(rec, event_key, null)) continue;
+    for (snapshot, 0..) |snap_item, idx| {
+        const rec = self.tempRoot(snap_root + idx, snap_item);
+        if (!processListenerMatches(rec, self.tempRoot(key_root, event_key_init), null)) continue;
         emitted = true;
         const ro = rec.asObj();
-        if (evBool(ro, "#processOnce\x00runtime")) try processRemoveRecord(self, this.asObj(), ro);
-        const callback = ro.getOwn("#processCallback\x00runtime") orelse continue;
-        _ = try self.callValueWithThis(callback, if (args.len > 1) args[1..] else &.{}, this);
+        const cur_this = self.tempRoot(this_root, this);
+        if (evBool(ro, "#processOnce\x00runtime")) try processRemoveRecord(self, cur_this.asObj(), ro);
+        const callback = self.tempRoot(snap_root + idx, rec).asObj().getOwn("#processCallback\x00runtime") orelse continue;
+        _ = try self.callValueWithThis(callback, if (args.len > 1) args[1..] else &.{}, self.tempRoot(this_root, cur_this));
     }
+    const event_key = self.tempRoot(key_root, event_key_init);
     if (!emitted and event_key.isString() and std.mem.eql(u8, event_key.asStr(), "error")) {
         const reason = arg(args, 1);
         if (reason.isObject() and reason.asObj().behavior.is_error) {
@@ -54170,7 +54223,14 @@ pub fn enqueueProcessWarning(self: *Interpreter, warning: Value) EvalError!void 
 /// path used by JavaScript. The return value reports whether listeners ran.
 pub fn emitProcessEvent(self: *Interpreter, event: []const u8, args: []const Value) EvalError!bool {
     const process_obj = self.env.get("process") orelse return false;
-    var call_args = try self.arena.alloc(Value, args.len + 1);
+    const total = args.len + 1;
+    var inline_args: [8]Value = undefined;
+    const tmp = gc_mod.temporaryAllocator(self.arena);
+    const call_args: []Value = if (total <= inline_args.len)
+        inline_args[0..total]
+    else
+        try tmp.alloc(Value, total);
+    defer if (total > inline_args.len) tmp.free(call_args);
     call_args[0] = try Value.strAlloc(self.arena, event);
     @memcpy(call_args[1..], args);
     return (try processEmitFn(self, process_obj, call_args)).toBoolean();
@@ -54277,7 +54337,9 @@ fn evIsEvent(v: Value) bool {
 }
 fn eventTypeEquals(self: *Interpreter, stored: Value, canonical: []const u8) EvalError!bool {
     if (!stored.isString()) return false;
-    return std.mem.eql(u8, try stored.asWtf8(self.arena), canonical);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    return std.mem.eql(u8, try stored.asWtf8(scratch.allocator()), canonical);
 }
 fn eventConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
@@ -54435,7 +54497,12 @@ fn eventTargetConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) v
 fn etAddListenerFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject()) return self.throwError("TypeError", "Illegal invocation");
-    const ty = try self.toStringWtf8(if (args.len > 0) args[0] else Value.undef());
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    var ty_slot: Value = Value.undef();
+    const ty_raw = try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), &ty_slot);
+    const ty = try tmp.dupe(u8, ty_raw);
     const cb = if (args.len > 1) args[1] else Value.undef();
     if (cb.isNull() or cb.isUndefined()) return Value.undef(); // no-op
     if (!cb.isObject()) return self.throwError("TypeError", "The \"listener\" argument must be an object or function");
@@ -54456,7 +54523,7 @@ fn etAddListenerFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     }
     const list = try etListeners(self, this.asObj());
     // Dedup: same type + same callback identity + same capture.
-    for (try list.internalElementsSnapshot(self.arena)) |rec| {
+    for (try list.internalElementsSnapshot(tmp)) |rec| {
         if (!rec.isObject()) continue;
         const ro = rec.asObj();
         const rt = ro.getOwn("\x00Lt") orelse continue;
@@ -54494,9 +54561,13 @@ fn etAddListenerFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     return Value.undef();
 }
 fn etRemoveRecord(self: *Interpreter, target: *value.Object, rec: *value.Object) EvalError!void {
+    try rec.setOwn(self.arena, self.root_shape, "\x00Lrem", Value.boolVal(true));
+    const tmp = gc_mod.temporaryAllocator(self.arena);
     const list = try etListeners(self, target);
     const fresh = (try self.newArray()).asObj();
-    for (try list.internalElementsSnapshot(self.arena)) |r| {
+    const snapshot = try list.internalElementsSnapshot(tmp);
+    defer tmp.free(snapshot);
+    for (snapshot) |r| {
         if (r.isObject() and r.asObj() == rec) continue;
         try fresh.appendElement(self.arena, r);
     }
@@ -54506,7 +54577,12 @@ fn etRemoveRecord(self: *Interpreter, target: *value.Object, rec: *value.Object)
 fn etRemoveListenerFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject()) return self.throwError("TypeError", "Illegal invocation");
-    const ty = try self.toStringWtf8(if (args.len > 0) args[0] else Value.undef());
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    var ty_slot: Value = Value.undef();
+    const ty_raw = try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), &ty_slot);
+    const ty = try tmp.dupe(u8, ty_raw);
     const cb = if (args.len > 1) args[1] else Value.undef();
     if (!cb.isObject()) return Value.undef();
     var capture = false;
@@ -54516,7 +54592,7 @@ fn etRemoveListenerFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
     }
     const list = try etListeners(self, this.asObj());
     const fresh = (try self.newArray()).asObj();
-    for (try list.internalElementsSnapshot(self.arena)) |rec| {
+    for (try list.internalElementsSnapshot(tmp)) |rec| {
         var drop = false;
         if (rec.isObject()) {
             const ro = rec.asObj();
@@ -54527,6 +54603,7 @@ fn etRemoveListenerFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
                 evBool(ro, "\x00Lcap") == capture and rc != null and rc.?.isObject() and cb.isObject() and rc.?.asObj() == cb.asObj())
             {
                 drop = true;
+                try ro.setOwn(self.arena, self.root_shape, "\x00Lrem", Value.boolVal(true));
             }
         }
         if (!drop) try fresh.appendElement(self.arena, rec);
@@ -54540,56 +54617,58 @@ fn etDispatchFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
     if (!this.isObject()) return self.throwError("TypeError", "Illegal invocation");
     const evv = if (args.len > 0) args[0] else Value.undef();
     if (!evIsEvent(evv)) return self.throwError("TypeError", "parameter 1 is not of type 'Event'.");
-    const ev = evv.asObj();
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const this_root = try self.pushTempRoot(this);
+    const ev_root = try self.pushTempRoot(evv);
     const rs = self.root_shape;
-    if (evBool(ev, "\x00Edf")) return self.throwDOMException("InvalidStateError", "The event is already being dispatched.");
+    if (evBool(evv.asObj(), "\x00Edf")) return self.throwDOMException("InvalidStateError", "The event is already being dispatched.");
     // Initialise dispatch: set flags/target, reset propagation stops.
-    try ev.setOwn(self.arena, rs, "\x00Edf", Value.boolVal(true));
-    try ev.setOwn(self.arena, rs, "\x00Esp", Value.boolVal(false));
-    try ev.setOwn(self.arena, rs, "\x00Esi", Value.boolVal(false));
-    try ev.setOwn(self.arena, rs, "\x00Etg", this);
-    try ev.setOwn(self.arena, rs, "\x00Ect", this);
-    const ty_value = ev.getOwn("\x00Et") orelse Value.str("");
-    const ty = try ty_value.asWtf8(self.arena);
-    const list = try etListeners(self, this.asObj());
-    const snapshot = try list.internalElementsSnapshot(self.arena);
-    for (snapshot) |rec| {
+    try evv.asObj().setOwn(self.arena, rs, "\x00Edf", Value.boolVal(true));
+    try evv.asObj().setOwn(self.arena, rs, "\x00Esp", Value.boolVal(false));
+    try evv.asObj().setOwn(self.arena, rs, "\x00Esi", Value.boolVal(false));
+    try evv.asObj().setOwn(self.arena, rs, "\x00Etg", this);
+    try evv.asObj().setOwn(self.arena, rs, "\x00Ect", this);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    const ty_value = evv.asObj().getOwn("\x00Et") orelse Value.str("");
+    const ty = try tmp.dupe(u8, try ty_value.asWtf8(tmp));
+    const list = try etListeners(self, self.tempRoot(this_root, this).asObj());
+    const snapshot = try list.internalElementsSnapshot(tmp);
+    const snap_root = try self.pushTempRootSlice(snapshot);
+    for (snapshot, 0..) |snap_item, idx| {
+        const rec = self.tempRoot(snap_root + idx, snap_item);
         if (!rec.isObject()) continue;
         const ro = rec.asObj();
+        // O(1) removed-flag check replaces O(N^2) per-listener re-snapshotting.
+        if (evBool(ro, "\x00Lrem")) continue;
         const rt = ro.getOwn("\x00Lt") orelse continue;
         if (!try eventTypeEquals(self, rt, ty)) continue;
-        // Skip listeners removed since the snapshot was taken. removeEventListener
-        // swaps in a fresh \x00etl array, so re-read the live list, not `list`.
-        var still_present = false;
-        for (try (try etListeners(self, this.asObj())).internalElementsSnapshot(self.arena)) |cur| {
-            if (cur.isObject() and cur.asObj() == ro) {
-                still_present = true;
-                break;
-            }
-        }
-        if (!still_present) continue;
-        if (evBool(ro, "\x00Lonce")) try etRemoveRecord(self, this.asObj(), ro);
-        const cb = ro.getOwn("\x00Lc") orelse continue;
+        if (evBool(ro, "\x00Lonce")) try etRemoveRecord(self, self.tempRoot(this_root, this).asObj(), ro);
+        const ro_live = self.tempRoot(snap_root + idx, rec).asObj();
+        const cb = ro_live.getOwn("\x00Lc") orelse continue;
         if (!cb.isObject()) continue;
         // An object listener dispatches through its handleEvent method.
         var callee = cb;
-        var this_arg = this;
+        var this_arg = self.tempRoot(this_root, this);
         if (!cb.asObj().isCallableObject()) {
             const he = try self.getProperty(cb, "handleEvent");
             if (!he.isObject() or !he.asObj().isCallableObject()) continue;
             callee = he;
             this_arg = cb;
         }
-        _ = self.callValueWithThis(callee, &.{evv}, this_arg) catch |err| {
+        _ = self.callValueWithThis(callee, &.{self.tempRoot(ev_root, evv)}, this_arg) catch |err| {
             if (err == error.Throw) {
                 self.exception = Value.undef(); // report + continue per spec
             } else return err;
         };
-        if (evBool(ev, "\x00Esi")) break;
+        if (evBool(self.tempRoot(ev_root, evv).asObj(), "\x00Esi")) break;
     }
-    try ev.setOwn(self.arena, rs, "\x00Edf", Value.boolVal(false));
-    try ev.setOwn(self.arena, rs, "\x00Ect", Value.nul());
-    return Value.boolVal(!evBool(ev, "\x00Ed"));
+    const final_ev = self.tempRoot(ev_root, evv).asObj();
+    try final_ev.setOwn(self.arena, rs, "\x00Edf", Value.boolVal(false));
+    try final_ev.setOwn(self.arena, rs, "\x00Ect", Value.nul());
+    return Value.boolVal(!evBool(final_ev, "\x00Ed"));
 }
 fn installEventTarget(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalError!void {
     const a = env.arena;
@@ -55265,28 +55344,39 @@ fn urlSearchParamsConstructorFn(ctx: *anyopaque, this: Value, args: []const Valu
     const allocation = try uspAllocate(self);
     const pairs = allocation.pairs;
     const init = if (args.len > 0) args[0] else Value.undef();
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
     if (init.isObject() and init.asObj().is_array) {
         var pair_roots_buf = [_]Value{ Value.undef(), Value.undef() };
         var pair_roots = OperandRoots{ .values = &pair_roots_buf, .previous = self.gc_operand_roots };
         self.gc_operand_roots = &pair_roots;
         defer self.gc_operand_roots = pair_roots.previous;
-        for (try init.asObj().internalElementsSnapshot(self.arena)) |entry| {
+        for (try init.asObj().internalElementsSnapshot(tmp)) |entry| {
             if (!entry.isObject()) return self.throwError("TypeError", "URLSearchParams init sequence entry must be a pair");
-            const k = try self.toStringWtf8Rooted(if (entry.asObj().elementAt(0)) |x| x else Value.undef(), &pair_roots_buf[0]);
-            const v = try self.toStringWtf8Rooted(if (entry.asObj().elementAt(1)) |x| x else Value.undef(), &pair_roots_buf[1]);
+            const k = try self.toStringWtf8RootedIn(tmp, if (entry.asObj().elementAt(0)) |x| x else Value.undef(), &pair_roots_buf[0]);
+            const v = try self.toStringWtf8RootedIn(tmp, if (entry.asObj().elementAt(1)) |x| x else Value.undef(), &pair_roots_buf[1]);
             try uspPush(self, pairs, value.decodeStringKey(k), v);
         }
     } else if (init.isObject() and !init.asObj().is_symbol) {
         var key_snapshot = try self.objectOwnKeysList(init.asObj());
         defer key_snapshot.deinit();
+        var val_slot: Value = Value.undef();
+        var val_roots = OperandRoots{ .values = (&val_slot)[0..1], .previous = self.gc_operand_roots };
+        self.gc_operand_roots = &val_roots;
+        defer self.gc_operand_roots = val_roots.previous;
         for (key_snapshot.items) |k| {
             if (value.isRealSymbolKey(k) or value.isHiddenInternalKey(k) or value.isPrivateKey(k)) continue;
             if (!objectHasOwn(init.asObj(), k) or !init.asObj().getAttr(k).enumerable) continue;
-            const v = try self.toStringWtf8(try self.getProperty(init, k));
+            const v = try self.toStringWtf8RootedIn(tmp, try self.getProperty(init, k), &val_slot);
             try uspPush(self, pairs, k, v);
         }
     } else if (!init.isUndefined()) {
-        try uspParseString(self, pairs, try self.toStringWtf8(init));
+        var init_slot: Value = Value.undef();
+        var init_roots = OperandRoots{ .values = (&init_slot)[0..1], .previous = self.gc_operand_roots };
+        self.gc_operand_roots = &init_roots;
+        defer self.gc_operand_roots = init_roots.previous;
+        try uspParseString(self, pairs, try self.toStringWtf8RootedIn(tmp, init, &init_slot));
     }
     return Value.obj(allocation.obj);
 }
@@ -55307,46 +55397,66 @@ fn uspToString(self: *Interpreter, this: Value) EvalError![]const u8 {
 }
 fn uspGetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const name = try self.toStringWtf8(if (args.len > 0) args[0] else Value.undef());
-    for (try (try uspPairs(self, this)).internalElementsSnapshot(self.arena)) |pair| {
-        const kv = try uspPairKV(self, pair);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    var name_slot: Value = Value.undef();
+    var roots = OperandRoots{ .values = (&name_slot)[0..1], .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &roots;
+    defer self.gc_operand_roots = roots.previous;
+    const name = try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), &name_slot);
+    for (try (try uspPairs(self, this)).internalElementsSnapshot(tmp)) |pair| {
+        const kv = try uspPairKVIn(tmp, pair);
         if (std.mem.eql(u8, kv.k, name)) return try Value.strAlloc(self.arena, kv.v);
     }
     return Value.nul();
 }
 fn uspGetAllFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const name = try self.toStringWtf8(if (args.len > 0) args[0] else Value.undef());
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    var name_slot: Value = Value.undef();
+    var roots = OperandRoots{ .values = (&name_slot)[0..1], .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &roots;
+    defer self.gc_operand_roots = roots.previous;
+    const name = try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), &name_slot);
     const res = (try self.newArray()).asObj();
-    for (try (try uspPairs(self, this)).internalElementsSnapshot(self.arena)) |pair| {
-        const kv = try uspPairKV(self, pair);
+    for (try (try uspPairs(self, this)).internalElementsSnapshot(tmp)) |pair| {
+        const kv = try uspPairKVIn(tmp, pair);
         if (std.mem.eql(u8, kv.k, name)) try res.appendElement(self.arena, try Value.strAlloc(self.arena, kv.v));
     }
     return Value.obj(res);
 }
 fn uspHasFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
     var usp_roots_buf = [_]Value{ Value.undef(), Value.undef() };
     var usp_roots = OperandRoots{ .values = &usp_roots_buf, .previous = self.gc_operand_roots };
     self.gc_operand_roots = &usp_roots;
     defer self.gc_operand_roots = usp_roots.previous;
-    const name = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), &usp_roots_buf[0]);
+    const name = try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), &usp_roots_buf[0]));
     const check_val = args.len > 1 and !args[1].isUndefined();
-    const val = if (check_val) try self.toStringWtf8Rooted(args[1], &usp_roots_buf[1]) else "";
-    for (try (try uspPairs(self, this)).internalElementsSnapshot(self.arena)) |pair| {
-        const kv = try uspPairKV(self, pair);
+    const val = if (check_val) try self.toStringWtf8RootedIn(tmp, args[1], &usp_roots_buf[1]) else "";
+    for (try (try uspPairs(self, this)).internalElementsSnapshot(tmp)) |pair| {
+        const kv = try uspPairKVIn(tmp, pair);
         if (std.mem.eql(u8, kv.k, name) and (!check_val or std.mem.eql(u8, kv.v, val))) return Value.boolVal(true);
     }
     return Value.boolVal(false);
 }
 fn uspAppendFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
     var usp_roots_buf = [_]Value{ Value.undef(), Value.undef() };
     var usp_roots = OperandRoots{ .values = &usp_roots_buf, .previous = self.gc_operand_roots };
     self.gc_operand_roots = &usp_roots;
     defer self.gc_operand_roots = usp_roots.previous;
-    const name = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), &usp_roots_buf[0]);
-    const val = try self.toStringWtf8Rooted(if (args.len > 1) args[1] else Value.undef(), &usp_roots_buf[1]);
+    const name = try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), &usp_roots_buf[0]));
+    const val = try self.toStringWtf8RootedIn(tmp, if (args.len > 1) args[1] else Value.undef(), &usp_roots_buf[1]);
     try uspPush(self, try uspPairs(self, this), name, val);
     try uspSyncToUrl(self, this);
     return Value.undef();
@@ -55366,11 +55476,14 @@ fn uspSyncToUrl(self: *Interpreter, this: Value) EvalError!void {
 }
 /// Rebuild the pairs array applying set/delete semantics.
 fn uspRebuild(self: *Interpreter, this: Value, name: []const u8, set_value: ?[]const u8, del_value: ?[]const u8) EvalError!void {
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
     const old = try uspPairs(self, this);
     const fresh = (try self.newArray()).asObj();
     var placed = false;
-    for (try old.internalElementsSnapshot(self.arena)) |pair| {
-        const kv = try uspPairKV(self, pair);
+    for (try old.internalElementsSnapshot(tmp)) |pair| {
+        const kv = try uspPairKVIn(tmp, pair);
         if (std.mem.eql(u8, kv.k, name)) {
             if (set_value) |sv| {
                 if (!placed) {
@@ -55391,37 +55504,46 @@ fn uspRebuild(self: *Interpreter, this: Value, name: []const u8, set_value: ?[]c
 }
 fn uspSetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
     var usp_roots_buf = [_]Value{ Value.undef(), Value.undef() };
     var usp_roots = OperandRoots{ .values = &usp_roots_buf, .previous = self.gc_operand_roots };
     self.gc_operand_roots = &usp_roots;
     defer self.gc_operand_roots = usp_roots.previous;
-    const name = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), &usp_roots_buf[0]);
-    const val = try self.toStringWtf8Rooted(if (args.len > 1) args[1] else Value.undef(), &usp_roots_buf[1]);
+    const name = try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), &usp_roots_buf[0]));
+    const val = try self.toStringWtf8RootedIn(tmp, if (args.len > 1) args[1] else Value.undef(), &usp_roots_buf[1]);
     try uspRebuild(self, this, name, val, null);
     return Value.undef();
 }
 fn uspDeleteFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
     var usp_roots_buf = [_]Value{ Value.undef(), Value.undef() };
     var usp_roots = OperandRoots{ .values = &usp_roots_buf, .previous = self.gc_operand_roots };
     self.gc_operand_roots = &usp_roots;
     defer self.gc_operand_roots = usp_roots.previous;
-    const name = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), &usp_roots_buf[0]);
-    const dv: ?[]const u8 = if (args.len > 1 and !args[1].isUndefined()) try self.toStringWtf8Rooted(args[1], &usp_roots_buf[1]) else null;
+    const name = try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), &usp_roots_buf[0]));
+    const dv: ?[]const u8 = if (args.len > 1 and !args[1].isUndefined()) try self.toStringWtf8RootedIn(tmp, args[1], &usp_roots_buf[1]) else null;
     try uspRebuild(self, this, name, null, dv);
     return Value.undef();
 }
 fn uspSortFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
     const pairs = try uspPairs(self, this);
-    const items = try pairs.internalElementsSnapshot(self.arena);
+    const items = try pairs.internalElementsSnapshot(tmp);
     // Precompute each pair's WTF-8 key so the comparator stays allocation-free
     // and total (`asWtf8` can allocate under the flat-string model), and the
     // per-comparison decode collapses to a single pass.
     const Keyed = struct { key: []const u8, pair: Value };
-    const keyed = try self.arena.alloc(Keyed, items.len);
-    for (items, 0..) |p, i| keyed[i] = .{ .key = (try uspPairKV(self, p)).k, .pair = p };
+    const keyed = try tmp.alloc(Keyed, items.len);
+    for (items, 0..) |p, i| keyed[i] = .{ .key = (try uspPairKVIn(tmp, p)).k, .pair = p };
     // Stable sort by key (code-unit order — the keys are already UTF-8/code-point
     // ordered for the common ASCII case).
     std.mem.sort(Keyed, keyed, {}, struct {
@@ -55452,9 +55574,26 @@ fn uspForEachFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
     const cb = if (args.len > 0) args[0] else Value.undef();
     if (!cb.isObject() or !cb.asObj().isCallableObject()) return self.throwError("TypeError", "URLSearchParams.forEach callback is not a function");
     const this_arg = if (args.len > 1) args[1] else Value.undef();
-    for (try (try uspPairs(self, this)).internalElementsSnapshot(self.arena)) |pair| {
-        const kv = try uspPairKV(self, pair);
-        _ = try self.callValueWithThis(cb, &.{ try Value.strAlloc(self.arena, kv.v), try Value.strAlloc(self.arena, kv.k), this }, this_arg);
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const this_root = try self.pushTempRoot(this);
+    const cb_root = try self.pushTempRoot(cb);
+    const targ_root = try self.pushTempRoot(this_arg);
+    const tmp = gc_mod.temporaryAllocator(self.arena);
+    const snapshot = try (try uspPairs(self, this)).internalElementsSnapshot(tmp);
+    defer tmp.free(snapshot);
+    const snap_root = try self.pushTempRootSlice(snapshot);
+    for (snapshot, 0..) |snap_item, idx| {
+        var scratch = self.stringScratch();
+        defer scratch.deinit();
+        const kv = try uspPairKVIn(scratch.allocator(), self.tempRoot(snap_root + idx, snap_item));
+        const val_s = try Value.strAlloc(self.arena, kv.v);
+        const key_s = try Value.strAlloc(self.arena, kv.k);
+        _ = try self.callValueWithThis(
+            self.tempRoot(cb_root, cb),
+            &.{ val_s, key_s, self.tempRoot(this_root, this) },
+            self.tempRoot(targ_root, this_arg),
+        );
     }
     return Value.undef();
 }
@@ -55465,9 +55604,12 @@ fn uspIterFn(comptime which: enum { entries, keys, values }) value.NativeFn {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             _ = args;
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
+            var scratch = self.stringScratch();
+            defer scratch.deinit();
+            const tmp = scratch.allocator();
             const snap = (try self.newArray()).asObj();
-            for (try (try uspPairs(self, this)).internalElementsSnapshot(self.arena)) |pair| {
-                const kv = try uspPairKV(self, pair);
+            for (try (try uspPairs(self, this)).internalElementsSnapshot(tmp)) |pair| {
+                const kv = try uspPairKVIn(tmp, pair);
                 switch (which) {
                     .keys => try snap.appendElement(self.arena, try Value.strAlloc(self.arena, kv.k)),
                     .values => try snap.appendElement(self.arena, try Value.strAlloc(self.arena, kv.v)),
@@ -55549,16 +55691,21 @@ fn headersThrow(self: *Interpreter, err: fetch_headers.Error) EvalError {
 
 /// Web IDL ByteString conversion for Fetch header names and values. Header
 /// storage is the isomorphic byte image, not the string's WTF-8 encoding.
-fn headersByteString(self: *Interpreter, input: Value) EvalError![]const u8 {
+/// When `copy_to_allocator` is true, always returns bytes owned by `allocator`
+/// so a subsequent JS coercion cannot relocate a borrowed StringCell buffer.
+fn headersByteStringIn(self: *Interpreter, allocator: std.mem.Allocator, input: Value, copy_to_allocator: bool) EvalError![]const u8 {
     const string = try self.toStringValue(input);
-    if (string.strIsAscii()) return string.asStr();
+    if (string.strIsAscii() or string.strIsFlatLatin1()) {
+        const raw = string.asStr();
+        return if (copy_to_allocator) try allocator.dupe(u8, raw) else raw;
+    }
     var length: usize = 0;
     var units = Interpreter.StringCodeUnitIterator.initValue(string);
     while (units.next()) |unit| {
         if (unit.unit > 0xff) return self.throwError("TypeError", "Header value is not a ByteString");
         length += 1;
     }
-    const bytes = try self.arena.alloc(u8, length);
+    const bytes = try allocator.alloc(u8, length);
     units = Interpreter.StringCodeUnitIterator.initValue(string);
     var index: usize = 0;
     while (units.next()) |unit| : (index += 1) bytes[index] = @intCast(unit.unit);
@@ -55567,7 +55714,9 @@ fn headersByteString(self: *Interpreter, input: Value) EvalError![]const u8 {
 
 fn headersStringValue(self: *Interpreter, bytes: []const u8) EvalError!Value {
     for (bytes) |byte| if (byte >= 0x80) {
-        return Value.strAlloc(self.arena, try strcell.latin1FlatToWtf8(self.arena, bytes));
+        var scratch = self.stringScratch();
+        defer scratch.deinit();
+        return Value.strAlloc(self.arena, try strcell.latin1FlatToWtf8(scratch.allocator(), bytes));
     };
     return Value.strAlloc(self.arena, bytes);
 }
@@ -55617,8 +55766,11 @@ fn fetchHeadersAppendBytesPrivileged(self: *Interpreter, this: Value, name: []co
 }
 
 fn headersAppendRaw(self: *Interpreter, this: Value, name_v: Value, value_v: Value) EvalError!void {
-    const name = try headersByteString(self, name_v);
-    const header_value = try headersByteString(self, value_v);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    const name = try headersByteStringIn(self, tmp, name_v, true);
+    const header_value = try headersByteStringIn(self, tmp, value_v, false);
     try fetchHeadersAppendBytes(self, this, name, header_value);
 }
 fn headersAppendFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -55628,28 +55780,38 @@ fn headersAppendFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
 }
 fn headersSetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const name = try headersByteString(self, if (args.len > 0) args[0] else Value.undef());
-    const header_value = try headersByteString(self, if (args.len > 1) args[1] else Value.undef());
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    const name = try headersByteStringIn(self, tmp, if (args.len > 0) args[0] else Value.undef(), true);
+    const header_value = try headersByteStringIn(self, tmp, if (args.len > 1) args[1] else Value.undef(), false);
     const record = try headersRecord(self, this);
     record.setGuarded(name, header_value) catch |err| return headersThrow(self, err);
     return Value.undef();
 }
 fn headersGetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const name = try headersByteString(self, if (args.len > 0) args[0] else Value.undef());
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    const name = try headersByteStringIn(self, tmp, if (args.len > 0) args[0] else Value.undef(), false);
     const record = try headersRecord(self, this);
-    const result = record.getCopy(self.arena, name) catch |err| return headersThrow(self, err);
+    const result = record.getCopy(tmp, name) catch |err| return headersThrow(self, err);
     return if (result) |bytes| try headersStringValue(self, bytes) else Value.nul();
 }
 fn headersHasFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const name = try headersByteString(self, if (args.len > 0) args[0] else Value.undef());
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const name = try headersByteStringIn(self, scratch.allocator(), if (args.len > 0) args[0] else Value.undef(), false);
     const record = try headersRecord(self, this);
     return Value.boolVal(record.has(name) catch |err| return headersThrow(self, err));
 }
 fn headersDeleteFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const name = try headersByteString(self, if (args.len > 0) args[0] else Value.undef());
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const name = try headersByteStringIn(self, scratch.allocator(), if (args.len > 0) args[0] else Value.undef(), false);
     const record = try headersRecord(self, this);
     record.removeGuarded(name) catch |err| return headersThrow(self, err);
     return Value.undef();
@@ -55657,17 +55819,19 @@ fn headersDeleteFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
 fn headersGetSetCookieFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    const tmp = gc_mod.temporaryAllocator(self.arena);
     const arr = (try self.newArray()).asObj();
-    const snapshot = (try headersRecord(self, this)).snapshot(self.arena, .lower) catch |err| return headersThrow(self, err);
-    defer snapshot.deinit(self.arena);
+    const snapshot = (try headersRecord(self, this)).snapshot(tmp, .lower) catch |err| return headersThrow(self, err);
+    defer snapshot.deinit(tmp);
     for (snapshot.rows) |row| {
         if (std.mem.eql(u8, row.name, "set-cookie")) try arr.appendElement(self.arena, try headersStringValue(self, row.value));
     }
     return Value.obj(arr);
 }
 fn headersSortedEntries(self: *Interpreter, this: Value) EvalError!*value.Object {
-    const snapshot = (try headersRecord(self, this)).snapshot(self.arena, .lower) catch |err| return headersThrow(self, err);
-    defer snapshot.deinit(self.arena);
+    const tmp = gc_mod.temporaryAllocator(self.arena);
+    const snapshot = (try headersRecord(self, this)).snapshot(tmp, .lower) catch |err| return headersThrow(self, err);
+    defer snapshot.deinit(tmp);
     const out = (try self.newArray()).asObj();
     for (snapshot.rows) |row| {
         const pair = (try self.newArray()).asObj();
@@ -55682,9 +55846,26 @@ fn headersForEachFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
     const cb = if (args.len > 0) args[0] else Value.undef();
     if (!cb.isObject() or !cb.asObj().isCallableObject()) return self.throwError("TypeError", "Headers.forEach callback is not a function");
     const this_arg = if (args.len > 1) args[1] else Value.undef();
-    for (try (try headersSortedEntries(self, this)).internalElementsSnapshot(self.arena)) |pair| {
-        const kv = try uspPairKV(self, pair);
-        _ = try self.callValueWithThis(cb, &.{ try Value.strAlloc(self.arena, kv.v), try Value.strAlloc(self.arena, kv.k), this }, this_arg);
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const this_root = try self.pushTempRoot(this);
+    const cb_root = try self.pushTempRoot(cb);
+    const targ_root = try self.pushTempRoot(this_arg);
+    const tmp = gc_mod.temporaryAllocator(self.arena);
+    const snapshot = try (try headersSortedEntries(self, this)).internalElementsSnapshot(tmp);
+    defer tmp.free(snapshot);
+    const snap_root = try self.pushTempRootSlice(snapshot);
+    for (snapshot, 0..) |snap_item, idx| {
+        var scratch = self.stringScratch();
+        defer scratch.deinit();
+        const kv = try uspPairKVIn(scratch.allocator(), self.tempRoot(snap_root + idx, snap_item));
+        const val_s = try Value.strAlloc(self.arena, kv.v);
+        const key_s = try Value.strAlloc(self.arena, kv.k);
+        _ = try self.callValueWithThis(
+            self.tempRoot(cb_root, cb),
+            &.{ val_s, key_s, self.tempRoot(this_root, this) },
+            self.tempRoot(targ_root, this_arg),
+        );
     }
     return Value.undef();
 }
@@ -55693,9 +55874,12 @@ fn headersIterFn(comptime which: enum { entries, keys, values }) value.NativeFn 
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             _ = args;
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
+            var scratch = self.stringScratch();
+            defer scratch.deinit();
+            const tmp = scratch.allocator();
             const snap = (try self.newArray()).asObj();
-            for (try (try headersSortedEntries(self, this)).internalElementsSnapshot(self.arena)) |pair| {
-                const kv = try uspPairKV(self, pair);
+            for (try (try headersSortedEntries(self, this)).internalElementsSnapshot(tmp)) |pair| {
+                const kv = try uspPairKVIn(tmp, pair);
                 switch (which) {
                     .keys => try snap.appendElement(self.arena, try Value.strAlloc(self.arena, kv.k)),
                     .values => try snap.appendElement(self.arena, try Value.strAlloc(self.arena, kv.v)),
@@ -55709,8 +55893,9 @@ fn headersIterFn(comptime which: enum { entries, keys, values }) value.NativeFn 
 pub fn fetchHeadersFill(self: *Interpreter, this: Value, init: Value) EvalError!void {
     if (fetchHeadersRecord(init)) |source| {
         // Another Headers: copy its (already validated) entries.
-        const snapshot = source.snapshot(self.arena, .display) catch |err| return headersThrow(self, err);
-        defer snapshot.deinit(self.arena);
+        const tmp = gc_mod.temporaryAllocator(self.arena);
+        const snapshot = source.snapshot(tmp, .display) catch |err| return headersThrow(self, err);
+        defer snapshot.deinit(tmp);
         for (snapshot.rows) |row| {
             try fetchHeadersAppendBytes(self, this, row.name, row.value);
         }
@@ -55823,18 +56008,31 @@ fn fdAllocate(self: *Interpreter) EvalError!FormDataAllocation {
     return .{ .obj = obj, .list = list };
 }
 
-fn fdUSVString(self: *Interpreter, input: Value) EvalError![]const u8 {
-    return wtf8ToUtf8Bytes(self.arena, try self.toStringWtf8(input));
+fn fdUSVStringIn(self: *Interpreter, allocator: std.mem.Allocator, input: Value) EvalError![]const u8 {
+    var slot: Value = Value.undef();
+    var roots = OperandRoots{ .values = (&slot)[0..1], .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &roots;
+    defer self.gc_operand_roots = roots.previous;
+    const raw = try self.toStringWtf8RootedIn(allocator, input, &slot);
+    return try allocator.dupe(u8, try wtf8ToUtf8Bytes(allocator, raw));
 }
 
-fn fdPair(self: *Interpreter, pair: Value) EvalError!struct { name: []const u8, value: Value } {
+fn fdUSVString(self: *Interpreter, input: Value) EvalError![]const u8 {
+    return fdUSVStringIn(self, self.arena, input);
+}
+
+fn fdPairIn(allocator: std.mem.Allocator, pair: Value) EvalError!struct { name: []const u8, value: Value } {
     if (!pair.isObject()) return .{ .name = "", .value = Value.str("") };
     const entry = pair.asObj();
     const name_value = entry.elementAt(0) orelse Value.str("");
     return .{
-        .name = if (name_value.isString()) try name_value.asWtf8(self.arena) else "",
+        .name = if (name_value.isString()) try name_value.asWtf8(allocator) else "",
         .value = entry.elementAt(1) orelse Value.str(""),
     };
+}
+
+fn fdPair(self: *Interpreter, pair: Value) EvalError!struct { name: []const u8, value: Value } {
+    return fdPairIn(self.arena, pair);
 }
 
 fn fdPushValue(self: *Interpreter, list: *value.Object, name: []const u8, entry_value: Value) EvalError!void {
@@ -55850,45 +56048,53 @@ fn fdPushString(self: *Interpreter, list: *value.Object, name: []const u8, strin
 
 fn fdRequireArgs(self: *Interpreter, args: []const Value, required: usize, method: []const u8) EvalError!void {
     if (args.len >= required) return;
-    const message = try std.fmt.allocPrint(self.arena, "Failed to execute '{s}' on 'FormData': {d} arguments required", .{ method, required });
+    var msg_buf: [128]u8 = undefined;
+    const message = std.fmt.bufPrint(&msg_buf, "Failed to execute '{s}' on 'FormData': {d} arguments required", .{ method, required }) catch
+        "Failed to execute method on 'FormData': insufficient arguments";
     return self.throwError("TypeError", message);
 }
 
-fn fdEntryValue(
+fn fdEntryValueIn(
     self: *Interpreter,
+    allocator: std.mem.Allocator,
     input: Value,
     filename: ?[]const u8,
 ) EvalError!Value {
-    if (!blobIsBlob(input)) return try Value.strAlloc(self.arena, try fdUSVString(self, input));
+    if (!blobIsBlob(input)) return try Value.strAlloc(self.arena, try fdUSVStringIn(self, allocator, input));
     if (blobIsFile(input) and filename == null) return input;
     return Value.obj(try blobCloneAsFile(self, input.asObj(), filename orelse "blob"));
 }
 
-fn fdMethodEntry(self: *Interpreter, args: []const Value, method: []const u8) EvalError!struct { name: []const u8, value: Value } {
+fn fdMethodEntryIn(self: *Interpreter, allocator: std.mem.Allocator, args: []const Value, method: []const u8) EvalError!struct { name: []const u8, value: Value } {
     try fdRequireArgs(self, args, 2, method);
-    const name = try fdUSVString(self, args[0]);
+    const name = try fdUSVStringIn(self, allocator, args[0]);
     if (args.len > 2 and !blobIsBlob(args[1]))
         return self.throwError("TypeError", "FormData filename is only valid for a Blob value");
     const filename_given = args.len > 2 and !args[2].isUndefined();
-    const filename: ?[]const u8 = if (filename_given) try fdUSVString(self, args[2]) else null;
-    return .{ .name = name, .value = try fdEntryValue(self, args[1], filename) };
+    const filename: ?[]const u8 = if (filename_given) try fdUSVStringIn(self, allocator, args[2]) else null;
+    return .{ .name = name, .value = try fdEntryValueIn(self, allocator, args[1], filename) };
 }
 
 fn fdAppendFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const entry = try fdMethodEntry(self, args, "append");
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const entry = try fdMethodEntryIn(self, scratch.allocator(), args, "append");
     try fdPushValue(self, try fdList(self, this), entry.name, entry.value);
     return Value.undef();
 }
 fn fdSetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const entry = try fdMethodEntry(self, args, "set");
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    const entry = try fdMethodEntryIn(self, tmp, args, "set");
     // Replace the first occurrence in place, drop the rest; append if absent.
     const list = try fdList(self, this);
     const fresh = (try self.newArray()).asObj();
     var placed = false;
-    for (try list.internalElementsSnapshot(self.arena)) |pair| {
-        if (std.mem.eql(u8, (try fdPair(self, pair)).name, entry.name)) {
+    for (try list.internalElementsSnapshot(tmp)) |pair| {
+        if (std.mem.eql(u8, (try fdPairIn(tmp, pair)).name, entry.name)) {
             if (!placed) {
                 try fdPushValue(self, fresh, entry.name, entry.value);
                 placed = true;
@@ -55904,9 +56110,12 @@ fn fdSetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Va
 fn fdGetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     try fdRequireArgs(self, args, 1, "get");
-    const name = try fdUSVString(self, args[0]);
-    for (try (try fdList(self, this)).internalElementsSnapshot(self.arena)) |pair| {
-        const entry = try fdPair(self, pair);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    const name = try fdUSVStringIn(self, tmp, args[0]);
+    for (try (try fdList(self, this)).internalElementsSnapshot(tmp)) |pair| {
+        const entry = try fdPairIn(tmp, pair);
         if (std.mem.eql(u8, entry.name, name)) return entry.value;
     }
     return Value.nul();
@@ -55914,10 +56123,13 @@ fn fdGetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Va
 fn fdGetAllFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     try fdRequireArgs(self, args, 1, "getAll");
-    const name = try fdUSVString(self, args[0]);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    const name = try fdUSVStringIn(self, tmp, args[0]);
     const arr = (try self.newArray()).asObj();
-    for (try (try fdList(self, this)).internalElementsSnapshot(self.arena)) |pair| {
-        const entry = try fdPair(self, pair);
+    for (try (try fdList(self, this)).internalElementsSnapshot(tmp)) |pair| {
+        const entry = try fdPairIn(tmp, pair);
         if (std.mem.eql(u8, entry.name, name)) try arr.appendElement(self.arena, entry.value);
     }
     return Value.obj(arr);
@@ -55925,20 +56137,26 @@ fn fdGetAllFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError
 fn fdHasFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     try fdRequireArgs(self, args, 1, "has");
-    const name = try fdUSVString(self, args[0]);
-    for (try (try fdList(self, this)).internalElementsSnapshot(self.arena)) |pair| {
-        if (std.mem.eql(u8, (try fdPair(self, pair)).name, name)) return Value.boolVal(true);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    const name = try fdUSVStringIn(self, tmp, args[0]);
+    for (try (try fdList(self, this)).internalElementsSnapshot(tmp)) |pair| {
+        if (std.mem.eql(u8, (try fdPairIn(tmp, pair)).name, name)) return Value.boolVal(true);
     }
     return Value.boolVal(false);
 }
 fn fdDeleteFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     try fdRequireArgs(self, args, 1, "delete");
-    const name = try fdUSVString(self, args[0]);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    const name = try fdUSVStringIn(self, tmp, args[0]);
     const list = try fdList(self, this);
     const fresh = (try self.newArray()).asObj();
-    for (try list.internalElementsSnapshot(self.arena)) |pair| {
-        if (std.mem.eql(u8, (try fdPair(self, pair)).name, name)) continue;
+    for (try list.internalElementsSnapshot(tmp)) |pair| {
+        if (std.mem.eql(u8, (try fdPairIn(tmp, pair)).name, name)) continue;
         try fresh.appendElement(self.arena, pair);
     }
     try this.asObj().setOwn(self.arena, self.root_shape, "\x00fd", Value.obj(fresh));
@@ -55949,9 +56167,25 @@ fn fdForEachFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErro
     const cb = if (args.len > 0) args[0] else Value.undef();
     if (!cb.isObject() or !cb.asObj().isCallableObject()) return self.throwError("TypeError", "FormData.forEach callback is not a function");
     const this_arg = if (args.len > 1) args[1] else Value.undef();
-    for (try (try fdList(self, this)).internalElementsSnapshot(self.arena)) |pair| {
-        const entry = try fdPair(self, pair);
-        _ = try self.callValueWithThis(cb, &.{ entry.value, try Value.strAlloc(self.arena, entry.name), this }, this_arg);
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const this_root = try self.pushTempRoot(this);
+    const cb_root = try self.pushTempRoot(cb);
+    const targ_root = try self.pushTempRoot(this_arg);
+    const tmp = gc_mod.temporaryAllocator(self.arena);
+    const snapshot = try (try fdList(self, this)).internalElementsSnapshot(tmp);
+    defer tmp.free(snapshot);
+    const snap_root = try self.pushTempRootSlice(snapshot);
+    for (snapshot, 0..) |snap_item, idx| {
+        var scratch = self.stringScratch();
+        defer scratch.deinit();
+        const entry = try fdPairIn(scratch.allocator(), self.tempRoot(snap_root + idx, snap_item));
+        const name_s = try Value.strAlloc(self.arena, entry.name);
+        _ = try self.callValueWithThis(
+            self.tempRoot(cb_root, cb),
+            &.{ entry.value, name_s, self.tempRoot(this_root, this) },
+            self.tempRoot(targ_root, this_arg),
+        );
     }
     return Value.undef();
 }
@@ -55960,9 +56194,12 @@ fn fdIterFn(comptime which: enum { entries, keys, values }) value.NativeFn {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             _ = args;
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
+            var scratch = self.stringScratch();
+            defer scratch.deinit();
+            const tmp = scratch.allocator();
             const snap = (try self.newArray()).asObj();
-            for (try (try fdList(self, this)).internalElementsSnapshot(self.arena)) |pair| {
-                const entry = try fdPair(self, pair);
+            for (try (try fdList(self, this)).internalElementsSnapshot(tmp)) |pair| {
+                const entry = try fdPairIn(tmp, pair);
                 switch (which) {
                     .keys => try snap.appendElement(self.arena, try Value.strAlloc(self.arena, entry.name)),
                     .values => try snap.appendElement(self.arena, entry.value),
