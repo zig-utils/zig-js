@@ -49858,6 +49858,62 @@ fn multiArgToStringWtf8SurvivesGc(allocator: std.mem.Allocator) anyerror!void {
     try std.testing.expect(ctx.runtimeHeapAccounting().collections > before);
 }
 
+test "error objects release their stack frames when collected" {
+    try runAllocationHeavyWitness(errorStackFramesAreReclaimed);
+}
+
+fn errorStackFramesAreReclaimed(allocator: std.mem.Allocator) anyerror!void {
+    // An error's structured stack (one record and a frame slice) was stored in
+    // the execution arena, which is released only with its Context: about
+    // 220 bytes stayed behind for every error ever created. It now lives in
+    // the error object's own backing. Constructed, thrown-and-caught and
+    // engine-raised errors are covered, from a nested call so the stack has
+    // several frames, and the stack stays readable while the error is live.
+    const Case = struct { name: []const u8, body: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "new Error", .body = "s = new Error('e' + i).message;" },
+        .{ .name = "throw and catch", .body = "try { throw new RangeError('r' + i); } catch (e) { s = e.message; }" },
+        .{ .name = "engine TypeError", .body = "try { null.x; } catch (e) { s = e.name; }" },
+        .{ .name = "stack read", .body = "s = String(new Error('e').stack).slice(0, 5);" },
+    };
+    for (cases) |case| {
+        const ctx = try Context.createWith(allocator, .{ .enable_gc = true, .enable_jit = false, .heap_limit_bytes = 64 * 1024 * 1024 });
+        defer ctx.destroy();
+        const source = try std.fmt.allocPrint(allocator,
+            \\var next = 0, s;
+            \\function inner(i) {{ {s} return s; }}
+            \\function round(start, count) {{ for (var i = start; i < start + count; ++i) inner(i); return typeof s; }}
+            \\function frame() {{ var r = round(next, 100); next += 100; s = undefined; return r; }}
+            \\frame.bind(null);
+        , .{case.body});
+        defer allocator.free(source);
+        const frame = try ctx.evaluateProtected(source);
+        defer std.debug.assert(ctx.unprotectValue(frame));
+        var capacity_after_warmup: usize = 0;
+        for (0..90) |call| {
+            if (call == 30) capacity_after_warmup = ctx.arena_state.queryCapacity();
+            const result = try ctx.callProtected(frame, null, &.{});
+            defer std.debug.assert(ctx.unprotectValue(result));
+            try std.testing.expectEqualStrings("string", result.get().asStr());
+        }
+        std.testing.expectEqual(capacity_after_warmup, ctx.arena_state.queryCapacity()) catch |err| {
+            std.debug.print("arena grew during: {s}\n", .{case.name});
+            return err;
+        };
+    }
+
+    // The frames are still the error's own while it is reachable.
+    const ctx = try Context.createWith(allocator, .{ .enable_gc = true, .heap_limit_bytes = 16 * 1024 * 1024 });
+    defer ctx.destroy();
+    const kept = try ctx.evaluate(
+        \\function deep() { return new Error('kept'); }
+        \\var kept = deep(), junk = [];
+        \\for (var i = 0; i < 40000; i++) { junk.push({ i: i, e: new Error('x' + i) }); if (junk.length > 500) junk = []; }
+        \\String(kept.stack).indexOf('deep') >= 0;
+    );
+    try std.testing.expect(kept.isBoolean() and kept.asBool());
+}
+
 test "RegExp replace keeps match results and replacer arguments rooted" {
     try runAllocationHeavyWitness(regexpReplaceKeepsValuesRooted);
 }

@@ -2460,7 +2460,10 @@ pub const ObjectRareState = union(ObjectRareTag) {
     error_state: struct {
         name: []const u8 = "",
         ctor: ?[]const u8 = null,
-        stack: ?*const ErrorStack = null,
+        stack: ?*ErrorStack = null,
+        /// The stack record and its frame slice belong to the object's own
+        /// backing and are released with it (see `setErrorStackFrames`).
+        stack_owned: bool = false,
         stack_materialized: bool = false,
         wasm_uncatchable: bool = false,
     },
@@ -4431,11 +4434,28 @@ pub const Object = struct {
         state.ctor = name;
     }
 
+    /// Record an error object's structured stack. The frames are copied into
+    /// the object's own backing, which the collector releases with the object;
+    /// the caller keeps ownership of `frames`. Stored in the execution arena,
+    /// the record and frames of every error ever created (each thrown
+    /// TypeError included) stayed allocated until the Context was destroyed
+    /// (#1135). The strings a frame names stay borrowed, as before.
     pub fn setErrorStackFrames(self: *Object, fallback: std.mem.Allocator, frames: []const ErrorStackFrame) std.mem.Allocator.Error!void {
         const state = try self.ensureRare(fallback, .error_state, .{});
-        const stack = try fallback.create(ErrorStack);
-        stack.* = .{ .frames = frames };
+        // No record means no frames to every reader, so an empty capture
+        // allocates nothing and a later attach has nothing to release.
+        if (frames.len == 0 and state.stack == null) return;
+        const backing = self.backingFor(fallback, "cold");
+        const owned = self.backingAllocatorIfActive() != null;
+        const stack = try backing.create(ErrorStack);
+        errdefer if (owned) backing.destroy(stack);
+        stack.* = .{ .frames = if (frames.len == 0) &.{} else try backing.dupe(ErrorStackFrame, frames) };
+        if (state.stack_owned) if (state.stack) |previous| {
+            if (previous.frames.len != 0) backing.free(previous.frames);
+            backing.destroy(previous);
+        };
         state.stack = stack;
+        state.stack_owned = owned;
     }
 
     pub inline fn regexSource(self: *const Object) []const u8 {

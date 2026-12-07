@@ -1810,6 +1810,14 @@ fn finalizeObjectBacking(o: *Object, a: std.mem.Allocator) usize {
             if (cold.rare.regex.flags.len > 0) a.free(cold.rare.regex.flags);
             cold.rare.regex = .{};
         }
+        if (cold.hasRare(.error_state) and cold.rare.error_state.stack_owned) {
+            if (cold.rare.error_state.stack) |stack| {
+                if (stack.frames.len != 0) a.free(stack.frames);
+                a.destroy(stack);
+            }
+            cold.rare.error_state.stack = null;
+            cold.rare.error_state.stack_owned = false;
+        }
         a.destroy(cold);
         storage.cold.store(null, .release);
         released += 1;

@@ -16846,7 +16846,11 @@ export fn Bun__attachAsyncStackFromPromise(
     const limit = machine.selectedStackTraceLimit();
     if (limit == 0) return;
     var current = privatePromiseFromCell(global, promise_cell) orelse return;
+    // The object copies the frames into its own backing, so the list is
+    // operation scratch (#1135); only the strings a frame names stay borrowed.
+    const scratch = gc_mod.temporaryAllocator(context.arena());
     var frames: std.ArrayListUnmanaged(value.ErrorStackFrame) = .empty;
+    defer frames.deinit(scratch);
     frame_walk: while (frames.items.len < limit) {
         var activation: ?*vm.Generator = null;
         var forward_hops: usize = 0;
@@ -16866,14 +16870,13 @@ export fn Bun__attachAsyncStackFromPromise(
         frame.source_url = context.arena().dupe(u8, frame.source_url) catch return;
         frame.is_async = true;
         frame.jsc_stack_frame_index = @intCast(frames.items.len);
-        frames.append(context.arena(), frame) catch return;
+        frames.append(scratch, frame) catch return;
         const parent = suspended.async_parent_promise orelse break;
         if (parent == current) break;
         current = parent;
     }
     if (frames.items.len == 0) return;
-    const owned = frames.toOwnedSlice(context.arena()) catch return;
-    error_object.setErrorStackFrames(context.arena(), owned) catch return;
+    error_object.setErrorStackFrames(context.arena(), frames.items) catch return;
 }
 
 export fn JSC__JSPromise__wrap(

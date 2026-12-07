@@ -6265,8 +6265,8 @@ pub const Interpreter = struct {
         };
     }
 
-    fn appendErrorStackFrame(self: *Interpreter, frames: *std.ArrayListUnmanaged(value.ErrorStackFrame), frame: *const StackTraceCallFrame) EvalError!void {
-        try frames.append(self.arena, errorStackFrameFromCallFrame(frame, frames.items.len));
+    fn appendErrorStackFrame(allocator: std.mem.Allocator, frames: *std.ArrayListUnmanaged(value.ErrorStackFrame), frame: *const StackTraceCallFrame) EvalError!void {
+        try frames.append(allocator, errorStackFrameFromCallFrame(frame, frames.items.len));
     }
 
     /// Realm-local limit used by private async-stack reconstruction. The
@@ -6285,10 +6285,13 @@ pub const Interpreter = struct {
 
     fn captureErrorStack(self: *Interpreter, obj: *value.Object) EvalError!void {
         self.resolveStackTraceLocations();
+        // The walk only needs scratch: the object copies the frames it keeps.
+        const scratch = gc_mod.temporaryAllocator(self.arena);
         var frames: std.ArrayListUnmanaged(value.ErrorStackFrame) = .empty;
+        defer frames.deinit(scratch);
         var current = self.stack_trace_call_frame;
         while (current) |frame| : (current = frame.caller) {
-            try self.appendErrorStackFrame(&frames, frame);
+            try appendErrorStackFrame(scratch, &frames, frame);
             if (frames.items.len == std.math.maxInt(u8)) break;
         }
         if (frames.items.len == 0) {
@@ -6296,9 +6299,9 @@ pub const Interpreter = struct {
                 .code_type = if (self.call_state.cur_module.len > 0) .module else .global,
                 .location = self.debug_current_location,
             };
-            try self.appendErrorStackFrame(&frames, &global_frame);
+            try appendErrorStackFrame(scratch, &frames, &global_frame);
         }
-        try obj.setErrorStackFrames(self.arena, try frames.toOwnedSlice(self.arena));
+        try obj.setErrorStackFrames(self.arena, frames.items);
     }
 
     pub fn makeError(self: *Interpreter, name: []const u8, message: []const u8) EvalError!Value {
