@@ -1697,10 +1697,6 @@ pub fn build(b: *std.Build) void {
     });
     tests.root_module.addOptions("private_abi_options", private_abi_options);
     tests.root_module.addOptions("engine_options", engine_options);
-    const wasm_threads_benchmark_mod = b.createModule(.{
-        .root_source_file = b.path("bench/wasm_threads_comparison.js"),
-    });
-    tests.root_module.addImport("wasm_threads_benchmark_source", wasm_threads_benchmark_mod);
     const run_tests = b.addRunArtifact(tests);
     run_tests.setEnvironmentVariable("TZ", "UTC");
     if (test_filter) |filter| {
@@ -1713,7 +1709,9 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run zig-js unit tests");
     test_step.dependOn(&run_tests.step);
-    test_step.dependOn(&run_hosted_values.step);
+    if (test_filter == null and unit_shard_count == null) {
+        test_step.dependOn(&run_hosted_values.step);
+    }
 
     // `zig build test` runs the whole suite in one single-threaded process,
     // which on this suite is hours on one core while every other core idles.
@@ -1738,7 +1736,9 @@ pub fn build(b: *std.Build) void {
     const parallel_test_step = b.step("test-parallel", "Run zig-js unit tests as parallel shards");
     parallel_test_step.dependOn(&parallel_driver_test.step);
     parallel_test_step.dependOn(&parallel_tests.step);
-    parallel_test_step.dependOn(&run_hosted_values.step);
+    if (test_filter == null) {
+        parallel_test_step.dependOn(&run_hosted_values.step);
+    }
 
     const iteration_parser = b.createModule(.{
         .root_source_file = b.path("src/parser.zig"),
@@ -1761,7 +1761,9 @@ pub fn build(b: *std.Build) void {
     const run_iteration_tests = b.addRunArtifact(iteration_tests);
     const iteration_step = b.step("test-parser-iteration-heads", "Parse compact iteration heads with later regexp bodies");
     iteration_step.dependOn(&run_iteration_tests.step);
-    parallel_test_step.dependOn(&run_iteration_tests.step);
+    if (test_filter == null) {
+        parallel_test_step.dependOn(&run_iteration_tests.step);
+    }
 
     const arrow_lookahead_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -1775,7 +1777,9 @@ pub fn build(b: *std.Build) void {
     const run_arrow_lookahead_tests = b.addRunArtifact(arrow_lookahead_tests);
     const arrow_lookahead_step = b.step("test-parser-arrow-lookahead", "Tell arrows from groups without rescanning minified bundles");
     arrow_lookahead_step.dependOn(&run_arrow_lookahead_tests.step);
-    parallel_test_step.dependOn(&run_arrow_lookahead_tests.step);
+    if (test_filter == null) {
+        parallel_test_step.dependOn(&run_arrow_lookahead_tests.step);
+    }
 
     // Small production JIT test root for tight development loops. It uses the
     // same runtime filter as the full root, so distinct filters reuse its linked
@@ -1799,7 +1803,6 @@ pub fn build(b: *std.Build) void {
     });
     focused_jit_tests.root_module.addOptions("private_abi_options", private_abi_options);
     focused_jit_tests.root_module.addOptions("engine_options", engine_options);
-    focused_jit_tests.root_module.addImport("wasm_threads_benchmark_source", wasm_threads_benchmark_mod);
     const run_focused_jit_tests = b.addRunArtifact(focused_jit_tests);
     // Imported production modules bring their transitive test declarations
     // into the linked artifact. Execute only JIT-owned namespaces by default;
@@ -2292,13 +2295,23 @@ pub fn build(b: *std.Build) void {
 
     // Benchmarks: `zig build bench` times the VM against the tree-walker.
     // ReleaseFast so the numbers reflect real performance, not Debug overhead.
+    // Ensure zig-regex and zig-gc are also built ReleaseFast even when the outer
+    // `zig build` invocation leaves `-Doptimize` at its Debug default.
+    const bench_regex_mod = if (optimize == .fast and !tsan)
+        regex_mod
+    else
+        b.dependency("zig_regex", .{ .target = target, .optimize = std.builtin.OptimizeMode.fast }).module("regex");
+    const bench_gc_mod = if (optimize == .fast and !tsan)
+        gc_mod
+    else
+        b.dependency("zig_gc", .{ .target = target, .optimize = std.builtin.OptimizeMode.fast }).module("gc");
     const bench_js_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = std.builtin.OptimizeMode.fast,
         .imports = &.{
-            .{ .name = "regex", .module = regex_mod },
-            .{ .name = "gc", .module = gc_mod },
+            .{ .name = "regex", .module = bench_regex_mod },
+            .{ .name = "gc", .module = bench_gc_mod },
         },
     });
     bench_js_mod.addOptions("private_abi_options", private_abi_options);

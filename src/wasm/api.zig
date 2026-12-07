@@ -4765,7 +4765,13 @@ test "wasm api atomic exports scale across no-GIL Threads and wake waiters" {
 }
 
 test "wasm Threads benchmark kernels survive repeated no-GIL lifecycle stress" {
-    const benchmark_source = @embedFile("wasm_threads_benchmark_source");
+    const benchmark_source = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        "bench/wasm_threads_comparison.js",
+        std.testing.allocator,
+        .limited(1024 * 1024),
+    );
+    defer std.testing.allocator.free(benchmark_source);
     for (0..5) |_| {
         const store = try context.Context.createWith(std.testing.allocator, .{
             .enable_threads = true,
