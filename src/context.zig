@@ -9225,7 +9225,8 @@ pub const Context = struct {
             if (result.status != .unsupported) return;
         }
         var full_collection = false;
-        if (h.shouldCollectOld() or self.hasQuiescentPromotionDebt(h)) {
+        const under_budget_pressure = shouldReleaseEmptyCellTails(self.heapBudgetStats(), .ordinary_collection);
+        if (h.shouldCollectOld() or self.hasQuiescentPromotionDebt(h) or under_budget_pressure) {
             vm.trimActivationPoolFrames(self.vm_activation_pool);
             h.collect();
             if (self.markWorkCollectionAborted(h)) return;

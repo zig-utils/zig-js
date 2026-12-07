@@ -24108,7 +24108,7 @@ test "private borrowed string views use lazy secure exact-byte interning" {
     try std.testing.expectEqual(@as(usize, 0), unavailable.count());
     try std.testing.expectEqual(@as(usize, 0), unavailable.index.capacity());
 
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 3 });
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 2 });
     var failed: CPrivateStringMapUnmanaged(PrivateZigStringView) = .{};
     try std.testing.expectError(
         error.OutOfMemory,
