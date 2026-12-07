@@ -407,6 +407,10 @@ pub const Shape = struct {
     lookup_root: ?*const LookupTree.Node = null,
     /// Transition fanout is an append-only, keyed skip list. Readers acquire
     /// published links without locking; the existing per-Shape writer lock
+    /// Inline fan-out-1 transition edge. Linear shape chains (`{a}->{a,b}->{a,b,c}`)
+    /// stay here without allocating the 216-byte skip-list `Head` or running
+    /// SipHash; only the second distinct outgoing key promotes to `transition_head`.
+    single_transition: std.atomic.Value(?*Shape) = .init(null),
     /// serializes insertion and same-name convergence.
     transition_head: std.atomic.Value(?*TransitionList.Head) = .init(null),
     transition_count: std.atomic.Value(usize) = .init(0),
@@ -706,18 +710,40 @@ pub const Shape = struct {
             self.recent_transitions[0].store(child, .release);
             return child;
         };
-        const child = TransitionList.get(self.transition_head.load(.acquire), name) orelse return null;
-        self.recent_transitions[1].store(newest, .release);
-        self.recent_transitions[0].store(child, .release);
-        return child;
+        if (self.transition_head.load(.acquire)) |head| {
+            const child = TransitionList.get(head, name) orelse return null;
+            self.recent_transitions[1].store(newest, .release);
+            self.recent_transitions[0].store(child, .release);
+            return child;
+        }
+        if (self.single_transition.load(.acquire)) |only| {
+            if (std.mem.eql(u8, only.name.?, name)) return only;
+        }
+        return null;
     }
 
     fn publishTransition(self: *Shape, child: *Shape) std.mem.Allocator.Error!void {
         const arena = self.owner.arena;
         const existing = self.transition_head.load(.monotonic);
-        const head = existing orelse try TransitionList.createHead(arena, try self.owner.transition_keys.derive());
-        try TransitionList.put(arena, head, child.name.?, child);
-        if (existing == null) self.transition_head.store(head, .release);
+        if (existing) |head| {
+            try TransitionList.put(arena, head, child.name.?, child);
+            _ = self.transition_count.fetchAdd(1, .release);
+            return;
+        }
+        if (self.single_transition.load(.monotonic)) |first| {
+            // Second distinct outgoing edge: promote to the keyed skip list
+            // containing both edges before publishing `transition_head`.
+            const head = try TransitionList.createHead(arena, try self.owner.transition_keys.derive());
+            try TransitionList.put(arena, head, first.name.?, first);
+            try TransitionList.put(arena, head, child.name.?, child);
+            self.transition_head.store(head, .release);
+            self.recent_transitions[1].store(first, .release);
+            self.recent_transitions[0].store(child, .release);
+            _ = self.transition_count.fetchAdd(1, .release);
+            return;
+        }
+        self.single_transition.store(child, .release);
+        self.recent_transitions[0].store(child, .release);
         _ = self.transition_count.fetchAdd(1, .release);
     }
 
@@ -1150,4 +1176,26 @@ test "deep shape indexes roll back every allocation failure" {
         exerciseDeepShapeAllocationFailures,
         .{},
     );
+}
+
+test "fan-out-1 linear shape chains avoid TransitionList.Head allocation until second edge" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const root = try Shape.createRoot(arena.allocator());
+    var shape = root;
+    const keys = [_][]const u8{ "a", "b", "c", "d", "e", "f" };
+    for (keys) |k| {
+        const next = try shape.transition(k);
+        try std.testing.expectEqual(@as(usize, 1), shape.transitionCount());
+        try std.testing.expect(shape.transition_head.load(.acquire) == null);
+        try std.testing.expectEqual(next, try shape.transition(k));
+        shape = next;
+    }
+    // Adding a second distinct key on root promotes cleanly and preserves both edges.
+    const a_child = try root.transition("a");
+    const z_child = try root.transition("z");
+    try std.testing.expect(root.transition_head.load(.acquire) != null);
+    try std.testing.expectEqual(@as(usize, 2), root.transitionCount());
+    try std.testing.expectEqual(a_child, try root.transition("a"));
+    try std.testing.expectEqual(z_child, try root.transition("z"));
 }
