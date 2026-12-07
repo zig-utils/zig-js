@@ -27741,6 +27741,13 @@ test "deferred class captures retain exact identities through moving nursery" {
 }
 
 test "enable_gc nursery: tenured closures keep frame edges stored after promotion" {
+    // A minor cycle at every safepoint makes this millions of string
+    // allocations and releases: 1,223 s under the stack-capturing testing
+    // allocator, where a sample put the time in that unwinding (#1129).
+    try runAllocationHeavyWitness(tenuredClosuresKeepFrameEdges);
+}
+
+fn tenuredClosuresKeepFrameEdges(allocator: std.mem.Allocator) anyerror!void {
     // Old Function cells are not rescanned by minor cycles. Each case tenures
     // a closure while its captured state is still being written, then stores
     // young cells into that state through a path no owner barrier sees: the
@@ -27793,7 +27800,7 @@ test "enable_gc nursery: tenured closures keep frame edges stored after promotio
     };
     for ([_]interp.BytecodeExecutionMode{ .tree_walker, .required }) |mode| {
         for (cases) |case| {
-            const ctx = try Context.createWith(std.testing.allocator, .{ .enable_gc = true, .enable_jit = true });
+            const ctx = try Context.createWith(allocator, .{ .enable_gc = true, .enable_jit = true });
             defer ctx.destroy();
             {
                 const saved = gc_mod.setActiveContext(ctx);
