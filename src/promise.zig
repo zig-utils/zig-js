@@ -32,8 +32,31 @@ pub const State = enum { pending, fulfilled, rejected };
 /// A `.then` reaction: when the source promise settles, `handler` (the
 /// onFulfilled/onRejected callback, or null for pass-through) is run and its
 /// outcome resolves/rejects `result` (the promise `.then` returned).
-pub const Reaction = struct {
-    handler: ?Value,
+pub const Reaction = extern struct {
+    pub const TargetKind = enum(u2) { detached, promise, capability };
+
+    pub const Capability = extern struct {
+        resolve: Value = Value.undef(),
+        reject: Value = Value.undef(),
+    };
+
+    pub const Target = extern union {
+        /// Intrinsic `.then` fast path: settle this result promise directly
+        /// instead of allocating native resolve/reject capability closures.
+        promise: ?*Promise,
+        /// Custom species / explicit capability: settle the dependent promise
+        /// by calling `resolve` or `reject`.
+        capability: Capability,
+    };
+
+    pub const Flags = packed struct(u8) {
+        has_handler: bool = false,
+        has_extra_argument: bool = false,
+        target_kind: TargetKind = .detached,
+        _padding: u4 = 0,
+    };
+
+    handler_value: Value = Value.undef(),
     async_context: Value = Value.undef(),
     /// Optional second argument supplied after the settlement value. Private
     /// Home/Bun Promise bridges use this to retain and deliver their opaque
@@ -41,34 +64,76 @@ pub const Reaction = struct {
     // Keep presence separate from the full Value: an explicitly supplied
     // undefined argument still contributes to the native callback's arity.
     extra_argument_value: Value = Value.undef(),
-    has_extra_argument: bool = false,
-    /// Host-only reactions have no result capability. Their callback result is
-    /// discarded; an abrupt callback still escapes the microtask checkpoint.
-    detached: bool = false,
     /// Suspended async activation retained until this reaction job runs. The
     /// Promise's pending-link is cleared at settlement; this edge bridges the
     /// queued interval without teaching native callback objects to trace their
     /// opaque `private_data` payload.
     retained_async_activation: ?*anyopaque = null,
-    /// Intrinsic `.then` fast path: settle this result promise directly instead
-    /// of allocating native resolve/reject capability closures. Custom species
-    /// capabilities keep using `resolve`/`reject` below.
-    result: ?*Promise = null,
-    /// The result capability's resolve/reject functions: running the reaction
-    /// settles the dependent promise by *calling* one of these. For a plain
-    /// `.then` they are native closures over a fresh promise; for a subclass
-    /// (`SpeciesConstructor`) they are the functions that constructor handed out.
-    resolve: Value = Value.undef(),
-    reject: Value = Value.undef(),
+    target: Target = .{ .promise = null },
+    flags: Flags = .{},
+
+    comptime {
+        if (@sizeOf(Reaction) > 56) @compileError("Reaction exceeded 56-byte compact layout budget");
+    }
+
+    pub fn initDetached(h: ?Value) Reaction {
+        return .{
+            .handler_value = h orelse Value.undef(),
+            .target = .{ .promise = null },
+            .flags = .{ .has_handler = h != null, .target_kind = .detached },
+        };
+    }
+
+    pub fn initPromise(h: ?Value, result: *Promise) Reaction {
+        return .{
+            .handler_value = h orelse Value.undef(),
+            .target = .{ .promise = result },
+            .flags = .{ .has_handler = h != null, .target_kind = .promise },
+        };
+    }
+
+    pub fn initCapability(h: ?Value, resolve_fn: Value, reject_fn: Value) Reaction {
+        return .{
+            .handler_value = h orelse Value.undef(),
+            .target = .{ .capability = .{ .resolve = resolve_fn, .reject = reject_fn } },
+            .flags = .{ .has_handler = h != null, .target_kind = .capability },
+        };
+    }
+
+    pub inline fn handler(self: Reaction) ?Value {
+        return if (self.flags.has_handler) self.handler_value else null;
+    }
+
+    pub inline fn handlerSlot(self: *Reaction) ?*Value {
+        return if (self.flags.has_handler) &self.handler_value else null;
+    }
+
+    pub inline fn isDetached(self: Reaction) bool {
+        return self.flags.target_kind == .detached;
+    }
+
+    pub inline fn resultPromise(self: Reaction) ?*Promise {
+        return if (self.flags.target_kind == .promise) self.target.promise else null;
+    }
+
+    pub inline fn capability(self: Reaction) ?Capability {
+        return if (self.flags.target_kind == .capability) self.target.capability else null;
+    }
+
+    pub fn withAsyncActivation(self: Reaction, activation: ?*anyopaque) Reaction {
+        var result = self;
+        result.retained_async_activation = activation;
+        return result;
+    }
 
     pub fn extraArgument(self: Reaction) ?Value {
-        return if (self.has_extra_argument) self.extra_argument_value else null;
+        return if (self.flags.has_extra_argument) self.extra_argument_value else null;
     }
 
     /// Initialize before publication, or while holding the owning state lock.
     pub fn setExtraArgument(self: *Reaction, extra: ?Value) void {
         self.extra_argument_value = extra orelse Value.undef();
-        self.has_extra_argument = extra != null;
+        self.flags.has_extra_argument = extra != null;
     }
 
     pub fn withExtraArgument(self: Reaction, extra: Value) Reaction {
@@ -79,7 +144,7 @@ pub const Reaction = struct {
 
     /// Relocation must rewrite the stored slot rather than an optional copy.
     pub fn extraArgumentSlot(self: *Reaction) ?*Value {
-        return if (self.has_extra_argument) &self.extra_argument_value else null;
+        return if (self.flags.has_extra_argument) &self.extra_argument_value else null;
     }
 };
 
@@ -336,40 +401,177 @@ fn linkAsyncForward(source: *Promise, destination: *Promise) void {
     source.async_forward_to = destination;
 }
 
-/// A queued reaction job: run `reaction.handler(argument)` and settle
-/// `reaction.result` accordingly (a pass-through when `handler` is null).
+/// A queued microtask job: the active arm of `payload` is selected by `kind`,
+/// keeping every queue entry at 80 bytes instead of reserving simultaneous
+/// slots for every variant.
 pub const Microtask = struct {
-    kind: enum { reaction, settlement_batch, transferred_batch, thenable, callback, native_callback, job, next_tick, engine_failure } = .reaction,
-    reaction: Reaction,
-    argument: Value,
-    fulfilled: bool, // whether the source settled fulfilled (vs rejected)
-    async_context: Value = Value.undef(),
-    thenable: Value = Value.undef(),
-    then_fn: Value = Value.undef(),
-    /// Selected by `kind`: transferred batches own arena-lived backing, while
-    /// thenable and settlement jobs own a managed Promise. The union preserves
-    /// the ordinary job's allocation density.
-    payload: extern union { promise: ?*Promise, transfer: *MicrotaskTransfer, error_code: u16 } = .{ .promise = null },
-    /// `.callback` jobs (HTML queueMicrotask): the function to invoke with no
-    /// arguments. Settles no promise; a throw propagates as a reported exception.
-    callback: Value = Value.undef(),
-    /// Private-JSC native microtask callback. These are opaque host bits, not GC
-    /// pointers; copying both fields into the queue retains their exact identity
-    /// until the callback has run once.
-    native_callback_context: ?*anyopaque = null,
-    native_callback: ?*const fn (?*anyopaque) callconv(.c) void = null,
-    /// BunPerformMicrotaskJob payload. The async-context slot is intentionally
-    /// absent until AsyncContextFrame exists; the callable receives the exact
-    /// two pinned encoded arguments (empty values normalize to undefined).
-    job: Value = Value.undef(),
-    job_first: Value = Value.undef(),
-    job_second: Value = Value.undef(),
+    pub const Kind = enum(u8) {
+        reaction,
+        settlement_batch,
+        transferred_batch,
+        thenable,
+        callback,
+        native_callback,
+        job,
+        next_tick,
+        engine_failure,
+    };
+
+    pub const ReactionPayload = extern struct {
+        reaction: Reaction,
+        argument: Value,
+    };
+
+    pub const ThenablePayload = extern struct {
+        thenable: Value = Value.undef(),
+        then_fn: Value = Value.undef(),
+        promise: ?*Promise = null,
+    };
+
+    /// Private-JSC native microtask callback. These are opaque host bits, not
+    /// GC pointers; copying both fields into the queue retains their exact
+    /// identity until the callback has run once.
+    pub const NativeCallbackPayload = extern struct {
+        context: ?*anyopaque = null,
+        callback: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    };
+
+    /// BunPerformMicrotaskJob payload: the callable receives the exact two
+    /// pinned encoded arguments (empty values normalize to undefined).
+    pub const JobPayload = extern struct {
+        callee: Value = Value.undef(),
+        first: Value = Value.undef(),
+        second: Value = Value.undef(),
+    };
+
     /// Process next-tick jobs retain their exact argument count. The slice is
     /// owned by `gc_side_storage` when `job_args_owned` is true (freed right
     /// after execution or on queue teardown) and otherwise arena-backed. Every
     /// value is traced while queued or in an active drain batch.
-    job_args: []const Value = &.{},
+    pub const NextTickPayload = extern struct {
+        callee: Value = Value.undef(),
+        args_ptr: ?[*]const Value = null,
+        args_len: usize = 0,
+
+        pub inline fn args(self: NextTickPayload) []const Value {
+            const ptr = self.args_ptr orelse return &.{};
+            return ptr[0..self.args_len];
+        }
+
+        pub inline fn argsMut(self: NextTickPayload) []Value {
+            const ptr = self.args_ptr orelse return &.{};
+            return @constCast(ptr)[0..self.args_len];
+        }
+
+        pub inline fn clearArgs(self: *NextTickPayload) void {
+            self.args_ptr = null;
+            self.args_len = 0;
+        }
+    };
+
+    pub const Payload = extern union {
+        reaction: ReactionPayload,
+        promise: ?*Promise,
+        transfer: *MicrotaskTransfer,
+        thenable: ThenablePayload,
+        /// `.callback` jobs (HTML queueMicrotask): invoked with no arguments.
+        callback: Value,
+        native_callback: NativeCallbackPayload,
+        job: JobPayload,
+        next_tick: NextTickPayload,
+        error_code: u16,
+    };
+
+    async_context: Value = Value.undef(),
+    payload: Payload = .{ .promise = null },
+    kind: Kind = .reaction,
+    fulfilled: bool = true, // whether the source settled fulfilled (vs rejected)
     job_args_owned: bool = false,
+
+    comptime {
+        if (@sizeOf(Microtask) > 80) @compileError("Microtask exceeded 80-byte compact layout budget");
+    }
+
+    pub fn initReaction(reaction: Reaction, argument: Value, fulfilled: bool) Microtask {
+        return .{
+            .kind = .reaction,
+            .fulfilled = fulfilled,
+            .payload = .{ .reaction = .{ .reaction = reaction, .argument = argument } },
+        };
+    }
+
+    pub fn initSettlementBatch(p: *Promise, fulfilled: bool) Microtask {
+        return .{
+            .kind = .settlement_batch,
+            .fulfilled = fulfilled,
+            .payload = .{ .promise = p },
+        };
+    }
+
+    pub fn initTransferredBatch(transfer: *MicrotaskTransfer) Microtask {
+        return .{
+            .kind = .transferred_batch,
+            .fulfilled = true,
+            .payload = .{ .transfer = transfer },
+        };
+    }
+
+    pub fn initThenable(thenable: Value, then_fn: Value, p: ?*Promise) Microtask {
+        return .{
+            .kind = .thenable,
+            .fulfilled = true,
+            .payload = .{ .thenable = .{ .thenable = thenable, .then_fn = then_fn, .promise = p } },
+        };
+    }
+
+    pub fn initCallback(callback: Value) Microtask {
+        return .{
+            .kind = .callback,
+            .fulfilled = true,
+            .payload = .{ .callback = callback },
+        };
+    }
+
+    pub fn initNativeCallback(
+        context: ?*anyopaque,
+        callback: ?*const fn (?*anyopaque) callconv(.c) void,
+    ) Microtask {
+        return .{
+            .kind = .native_callback,
+            .fulfilled = true,
+            .payload = .{ .native_callback = .{ .context = context, .callback = callback } },
+        };
+    }
+
+    pub fn initJob(callee: Value, first: Value, second: Value) Microtask {
+        return .{
+            .kind = .job,
+            .fulfilled = true,
+            .payload = .{ .job = .{ .callee = callee, .first = first, .second = second } },
+        };
+    }
+
+    pub fn initNextTick(async_context: Value, callee: Value, args: []const Value, owned: bool) Microtask {
+        return .{
+            .kind = .next_tick,
+            .async_context = async_context,
+            .fulfilled = true,
+            .job_args_owned = owned,
+            .payload = .{ .next_tick = .{
+                .callee = callee,
+                .args_ptr = if (args.len > 0) args.ptr else null,
+                .args_len = args.len,
+            } },
+        };
+    }
+
+    pub fn initEngineFailure(err: EvalError) Microtask {
+        return .{
+            .kind = .engine_failure,
+            .fulfilled = false,
+            .payload = .{ .error_code = @intFromError(err) },
+        };
+    }
 };
 
 /// One future queue handoff, reserved before a Thread can publish work. After
@@ -396,9 +598,9 @@ pub const MicrotaskTransfer = struct {
     pub fn deinit(self: *MicrotaskTransfer) void {
         if (self.backing_allocator) |alloc| {
             for (self.pendingItems()) |*task| {
-                if (task.kind == .next_tick and task.job_args_owned and task.job_args.len > 0) {
-                    alloc.free(task.job_args);
-                    task.job_args = &.{};
+                if (task.kind == .next_tick and task.job_args_owned and task.payload.next_tick.args_len > 0) {
+                    alloc.free(task.payload.next_tick.args());
+                    task.payload.next_tick.clearArgs();
                     task.job_args_owned = false;
                 }
             }
@@ -483,13 +685,7 @@ pub const MicrotaskQueue = struct {
         transfer.backing_allocator = source.backing_allocator;
         transfer.head = source.head;
         gc_mod.barrierMicrotasks(transfer.pendingItems());
-        self.appendInTransactionSlot(.{
-            .kind = .transferred_batch,
-            .reaction = undefined,
-            .argument = Value.undef(),
-            .fulfilled = true,
-            .payload = .{ .transfer = transfer },
-        });
+        self.appendInTransactionSlot(Microtask.initTransferredBatch(transfer));
         if (count > 1) _ = self.generation.fetchAdd(@intCast(count - 1), .release);
         transfer.state = .queued;
         source.items = .empty;
@@ -561,9 +757,9 @@ pub const MicrotaskQueue = struct {
     pub fn deinit(self: *MicrotaskQueue) void {
         if (self.backing_allocator) |alloc| {
             for (self.pendingItems()) |*task| {
-                if (task.kind == .next_tick and task.job_args_owned and task.job_args.len > 0) {
-                    alloc.free(task.job_args);
-                    task.job_args = &.{};
+                if (task.kind == .next_tick and task.job_args_owned and task.payload.next_tick.args_len > 0) {
+                    alloc.free(task.payload.next_tick.args());
+                    task.payload.next_tick.clearArgs();
                     task.job_args_owned = false;
                 }
             }
@@ -640,11 +836,11 @@ test "microtask queue compacts consumed prefix instead of growing unboundedly" {
     defer q.items.deinit(a);
 
     // Keep queue non-empty while pushing/popping many items.
-    try q.append(a, .{ .reaction = undefined, .argument = Value.num(0), .fulfilled = true });
+    try q.append(a, Microtask.initReaction(Reaction.initDetached(null), Value.num(0), true));
     for (1..1000) |i| {
-        try q.append(a, .{ .reaction = undefined, .argument = Value.num(@floatFromInt(i)), .fulfilled = true });
+        try q.append(a, Microtask.initReaction(Reaction.initDetached(null), Value.num(@floatFromInt(i)), true));
         const popped = q.pop() orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqual(@as(f64, @floatFromInt(i - 1)), popped.argument.asNum());
+        try std.testing.expectEqual(@as(f64, @floatFromInt(i - 1)), popped.payload.reaction.argument.asNum());
     }
     try std.testing.expect(q.items.capacity <= microtask_queue_reserve_granularity * 2);
 }
@@ -654,21 +850,21 @@ test "microtask queue is FIFO with a head cursor" {
     const a = std.testing.allocator;
     defer q.items.deinit(a);
 
-    try q.append(a, .{ .reaction = undefined, .argument = Value.num(1), .fulfilled = true });
+    try q.append(a, Microtask.initReaction(Reaction.initDetached(null), Value.num(1), true));
     try std.testing.expect(q.items.capacity >= microtask_queue_reserve_granularity);
     const first_capacity = q.items.capacity;
-    try q.append(a, .{ .reaction = undefined, .argument = Value.num(2), .fulfilled = true });
-    try q.append(a, .{ .reaction = undefined, .argument = Value.num(3), .fulfilled = true });
+    try q.append(a, Microtask.initReaction(Reaction.initDetached(null), Value.num(2), true));
+    try q.append(a, Microtask.initReaction(Reaction.initDetached(null), Value.num(3), true));
 
     try std.testing.expectEqual(@as(u64, 3), q.enqueueGeneration());
     try std.testing.expectEqual(@as(usize, 3), q.pendingLen());
-    try std.testing.expectEqual(@as(f64, 1), q.pop().?.argument.asNum());
+    try std.testing.expectEqual(@as(f64, 1), q.pop().?.payload.reaction.argument.asNum());
     try std.testing.expectEqual(@as(usize, 2), q.pendingLen());
-    try q.append(a, .{ .reaction = undefined, .argument = Value.num(4), .fulfilled = true });
+    try q.append(a, Microtask.initReaction(Reaction.initDetached(null), Value.num(4), true));
     try std.testing.expectEqual(@as(u64, 4), q.enqueueGeneration());
-    try std.testing.expectEqual(@as(f64, 2), q.pop().?.argument.asNum());
-    try std.testing.expectEqual(@as(f64, 3), q.pop().?.argument.asNum());
-    try std.testing.expectEqual(@as(f64, 4), q.pop().?.argument.asNum());
+    try std.testing.expectEqual(@as(f64, 2), q.pop().?.payload.reaction.argument.asNum());
+    try std.testing.expectEqual(@as(f64, 3), q.pop().?.payload.reaction.argument.asNum());
+    try std.testing.expectEqual(@as(f64, 4), q.pop().?.payload.reaction.argument.asNum());
     try std.testing.expect(q.isEmpty());
     try std.testing.expect(q.pop() == null);
     try std.testing.expectEqual(@as(u64, 4), q.enqueueGeneration());
@@ -676,9 +872,9 @@ test "microtask queue is FIFO with a head cursor" {
 
     var source = MicrotaskQueue{};
     defer source.items.deinit(a);
-    try source.append(a, .{ .reaction = undefined, .argument = Value.num(5), .fulfilled = true });
-    try source.append(a, .{ .reaction = undefined, .argument = Value.num(6), .fulfilled = true });
-    try std.testing.expectEqual(@as(f64, 5), source.pop().?.argument.asNum());
+    try source.append(a, Microtask.initReaction(Reaction.initDetached(null), Value.num(5), true));
+    try source.append(a, Microtask.initReaction(Reaction.initDetached(null), Value.num(6), true));
+    try std.testing.expectEqual(@as(f64, 5), source.pop().?.payload.reaction.argument.asNum());
     var transfer = MicrotaskTransfer{};
     try q.prepareTransfer(a, &transfer);
     q.publishTransfer(&source, &transfer);
@@ -686,14 +882,16 @@ test "microtask queue is FIFO with a head cursor" {
     try materializeSettlementBatches(&machine, &q);
     try std.testing.expectEqual(@as(u64, 5), q.enqueueGeneration());
     try std.testing.expectEqual(@as(usize, 1), q.pendingLen());
-    try std.testing.expectEqual(@as(f64, 6), q.pop().?.argument.asNum());
+    try std.testing.expectEqual(@as(f64, 6), q.pop().?.payload.reaction.argument.asNum());
 }
 
 test "microtask transfer owns the closed suffix through allocation failure" {
     const a = std.testing.allocator;
     const Job = struct {
         fn make(n: f64) Microtask {
-            return .{ .kind = .native_callback, .reaction = undefined, .argument = Value.num(n), .fulfilled = true };
+            var task = Microtask.initNativeCallback(null, null);
+            task.async_context = Value.num(n);
+            return task;
         }
     };
     for ([_]bool{ false, true }) |nonempty| {
@@ -711,7 +909,7 @@ test "microtask transfer owns the closed suffix through allocation failure" {
         try destination.reserveTransactionSlot(unavailable.allocator());
         try std.testing.expectError(error.OutOfMemory, destination.append(unavailable.allocator(), Job.make(2)));
         for ([_]f64{ 10, 11, 12, 13 }) |n| try source.append(a, Job.make(n));
-        try std.testing.expectEqual(@as(f64, 10), source.pop().?.argument.asNum());
+        try std.testing.expectEqual(@as(f64, 10), source.pop().?.async_context.asNum());
         const backing = source.items.items.ptr;
         const generation = destination.enqueueGeneration();
         destination.publishTransfer(&source, &transfer);
@@ -726,7 +924,7 @@ test "microtask transfer owns the closed suffix through allocation failure" {
         try std.testing.expectEqual(.queued, transfer.state);
         try std.testing.expectEqual(backing, transfer.items.items.ptr);
         for (transfer.pendingItems(), 11..) |task, n|
-            try std.testing.expectEqual(@as(f64, @floatFromInt(n)), task.argument.asNum());
+            try std.testing.expectEqual(@as(f64, @floatFromInt(n)), task.async_context.asNum());
         try std.testing.expectEqual(.transferred_batch, destination.pendingItems()[@intFromBool(nonempty)].kind);
         machine.arena = a;
         try materializeSettlementBatches(&machine, &destination);
@@ -734,9 +932,9 @@ test "microtask transfer owns the closed suffix through allocation failure" {
         try std.testing.expectEqual(@as(usize, 0), transfer.items.capacity);
         try std.testing.expectEqual(@as(usize, 0), transfer.head);
         destination.appendInTransactionSlot(Job.make(99));
-        if (nonempty) try std.testing.expectEqual(@as(f64, 1), destination.pop().?.argument.asNum());
+        if (nonempty) try std.testing.expectEqual(@as(f64, 1), destination.pop().?.async_context.asNum());
         for ([_]f64{ 11, 12, 13, 99 }) |n|
-            try std.testing.expectEqual(n, destination.pop().?.argument.asNum());
+            try std.testing.expectEqual(n, destination.pop().?.async_context.asNum());
         try std.testing.expect(destination.isEmpty());
         try std.testing.expectEqual(@as(usize, 0), destination.reservations);
     }
@@ -745,14 +943,14 @@ test "microtask transfer owns the closed suffix through allocation failure" {
 test "microtask transferred settlement batch expands atomically with sibling reactions" {
     const a = std.testing.allocator;
     const pair = ReactionPair{
-        .fulfill = .{ .handler = null, .detached = true },
-        .reject = .{ .handler = null, .detached = true },
+        .fulfill = Reaction.initDetached(null),
+        .reject = Reaction.initDetached(null),
     };
     var overflow = [_]ReactionPair{pair};
     var settled = Promise{ .state = .fulfilled, .value = Value.num(886), .reactions_inline = pair, .reactions = .fromOwnedSlice(&overflow) };
     var source = MicrotaskQueue{};
     defer source.items.deinit(a);
-    try source.append(a, .{ .kind = .settlement_batch, .reaction = undefined, .argument = Value.undef(), .fulfilled = true, .payload = .{ .promise = &settled } });
+    try source.append(a, Microtask.initSettlementBatch(&settled, true));
     const storage = try a.alloc(Microtask, 1);
     var queue_items = std.ArrayListUnmanaged(Microtask).fromOwnedSlice(storage);
     queue_items.items.len = 0;
@@ -776,7 +974,7 @@ test "microtask transferred settlement batch expands atomically with sibling rea
     for (0..2) |_| {
         const task = queue.pop().?;
         try std.testing.expectEqual(.reaction, task.kind);
-        try std.testing.expectEqual(@as(f64, 886), task.argument.asNum());
+        try std.testing.expectEqual(@as(f64, 886), task.payload.reaction.argument.asNum());
     }
     try std.testing.expect(queue.isEmpty());
 }
@@ -802,7 +1000,8 @@ test "microtask transfer preparation and empty completion preserve reservation o
     queue.cancelTransfer(&canceled);
     try std.testing.expectEqual(.consumed, canceled.state);
     try std.testing.expectEqual(@as(usize, 0), queue.reservations);
-    try std.testing.expectEqual(@sizeOf(?*Promise), @sizeOf(@FieldType(Microtask, "payload")));
+    try std.testing.expect(@sizeOf(Reaction) <= 56);
+    try std.testing.expect(@sizeOf(Microtask) <= 80);
 }
 
 test "microtask batch reservations survive OOM and nested restoration" {
@@ -813,7 +1012,9 @@ test "microtask batch reservations survive OOM and nested restoration" {
     const a = unavailable.allocator();
     const Job = struct {
         fn make(n: f64) Microtask {
-            return .{ .kind = .native_callback, .reaction = undefined, .argument = Value.num(n), .fulfilled = true };
+            var task = Microtask.initNativeCallback(null, null);
+            task.async_context = Value.num(n);
+            return task;
         }
     };
     try queue.reserveTransactionSlot(a);
@@ -837,7 +1038,7 @@ test "microtask batch reservations survive OOM and nested restoration" {
     try std.testing.expectEqual(@as(usize, 1), queue.reservations);
     queue.appendInTransactionSlot(Job.make(9));
     for ([_]f64{ 2, 4, 5, 6, 7, 9 }) |n|
-        try std.testing.expectEqual(n, queue.pop().?.argument.asNum());
+        try std.testing.expectEqual(n, queue.pop().?.async_context.asNum());
     try std.testing.expect(queue.isEmpty());
     try std.testing.expectEqual(@as(usize, 0), queue.reservations);
     try queue.append(a, Job.make(10));
@@ -889,11 +1090,7 @@ test "Promise reaction pairs keep first entry inline then reserve overflow chunk
     var p = Promise{ .gc_owned = true };
     defer p.reactions.deinit(reactionAllocator(&machine));
 
-    const reaction = Reaction{
-        .handler = null,
-        .resolve = Value.undef(),
-        .reject = Value.undef(),
-    };
+    const reaction = Reaction.initCapability(null, Value.undef(), Value.undef());
     const pair = ReactionPair{ .fulfill = reaction, .reject = reaction };
     try appendReactionPairUnlocked(&machine, &p, pair);
     try std.testing.expect(p.reactions_inline != null);
@@ -1235,15 +1432,17 @@ fn reserveReactionListUnlocked(self: *Interpreter, list: *std.ArrayListUnmanaged
 fn barrierReactionFrom(p: *Promise, r: Reaction) void {
     // Incremental-GC barrier: the reaction's callbacks are stored into the live
     // promise cell (which may already be marked black). Shade them.
-    if (r.handler) |h| gc_mod.barrierValueFrom(p, h);
+    if (r.handler()) |h| gc_mod.barrierValueFrom(p, h);
     gc_mod.barrierValueFrom(p, r.async_context);
     if (r.extraArgument()) |extra| gc_mod.barrierValueFrom(p, extra);
     if (r.retained_async_activation) |act| gc_mod.barrierCellFrom(p, @ptrCast(act));
-    if (r.result) |result| {
-        gc_mod.barrierCellFrom(p, @ptrCast(result));
-    } else {
-        gc_mod.barrierValueFrom(p, r.resolve);
-        gc_mod.barrierValueFrom(p, r.reject);
+    switch (r.flags.target_kind) {
+        .detached => {},
+        .promise => if (r.target.promise) |result| gc_mod.barrierCellFrom(p, @ptrCast(result)),
+        .capability => {
+            gc_mod.barrierValueFrom(p, r.target.capability.resolve);
+            gc_mod.barrierValueFrom(p, r.target.capability.reject);
+        },
     }
 }
 
@@ -1355,13 +1554,7 @@ const LockedSettlement = struct {
         }
         if (queue) |jobs| {
             if (pair_count != 0) {
-                const task = Microtask{
-                    .kind = .settlement_batch,
-                    .reaction = undefined,
-                    .argument = Value.undef(),
-                    .fulfilled = state == .fulfilled,
-                    .payload = .{ .promise = p },
-                };
+                const task = Microtask.initSettlementBatch(p, state == .fulfilled);
                 if (reservation) |slot| {
                     jobs.appendInTransactionSlot(task);
                     slot.active = false;
@@ -1528,19 +1721,11 @@ fn materializeSettlement(self: *Interpreter, task: Microtask, output: []Microtas
     var pairs = p.reactions;
     var out: usize = 0;
     if (inline_pair) |pair| {
-        output[out] = .{
-            .reaction = if (task.fulfilled) pair.fulfill else pair.reject,
-            .argument = p.value,
-            .fulfilled = task.fulfilled,
-        };
+        output[out] = Microtask.initReaction(if (task.fulfilled) pair.fulfill else pair.reject, p.value, task.fulfilled);
         out += 1;
     }
     for (pairs.items) |pair| {
-        output[out] = .{
-            .reaction = if (task.fulfilled) pair.fulfill else pair.reject,
-            .argument = p.value,
-            .fulfilled = task.fulfilled,
-        };
+        output[out] = Microtask.initReaction(if (task.fulfilled) pair.fulfill else pair.reject, p.value, task.fulfilled);
         out += 1;
     }
     std.debug.assert(out == output.len);
@@ -1587,13 +1772,7 @@ pub fn materializeSettlementBatches(self: *Interpreter, queue: *MicrotaskQueue) 
             std.debug.assert(transfer.destination == queue);
             var out: usize = 0;
             if (transfer.failure) |err| {
-                output[out] = .{
-                    .kind = .engine_failure,
-                    .reaction = undefined,
-                    .argument = Value.undef(),
-                    .fulfilled = false,
-                    .payload = .{ .error_code = @intFromError(err) },
-                };
+                output[out] = Microtask.initEngineFailure(err);
                 out += 1;
             }
             for (transfer.pendingItems()) |child| {
@@ -1646,15 +1825,11 @@ fn resolveRootedWithReservation(
             return err;
         };
         if (then_fn.isCallable()) {
-            try enqueueWithReservation(self, .{
-                .kind = .thenable,
-                .reaction = undefined,
-                .argument = Value.undef(),
-                .fulfilled = true,
-                .thenable = self.tempRoot(value_mark, v),
-                .then_fn = then_fn,
-                .payload = .{ .promise = self.tempPromiseRoot(promise_mark, p) },
-            }, reservation);
+            try enqueueWithReservation(
+                self,
+                Microtask.initThenable(self.tempRoot(value_mark, v), then_fn, self.tempPromiseRoot(promise_mark, p)),
+                reservation,
+            );
             if (promiseOf(self.tempRoot(value_mark, v))) |inner|
                 linkAsyncForward(inner, self.tempPromiseRoot(promise_mark, p));
             return;
@@ -1753,8 +1928,8 @@ pub fn nativeResolveReject(self: *Interpreter, p: *Promise) EvalError!struct { r
 pub fn performThen(self: *Interpreter, p: *Promise, on_f: Value, on_r: Value, resolve_fn: Value, reject_fn: Value) EvalError!void {
     const fh: ?Value = if (on_f.isCallable()) on_f else null;
     const rh: ?Value = if (on_r.isCallable()) on_r else null;
-    const react_f = Reaction{ .handler = fh, .resolve = resolve_fn, .reject = reject_fn };
-    const react_r = Reaction{ .handler = rh, .resolve = resolve_fn, .reject = reject_fn };
+    const react_f = Reaction.initCapability(fh, resolve_fn, reject_fn);
+    const react_r = Reaction.initCapability(rh, resolve_fn, reject_fn);
     try performThenReactions(self, p, react_f, react_r);
 }
 
@@ -1764,8 +1939,8 @@ pub fn performThen(self: *Interpreter, p: *Promise, on_f: Value, on_r: Value, re
 pub fn performThenResult(self: *Interpreter, p: *Promise, on_f: Value, on_r: Value, result: *Promise) EvalError!void {
     const fh: ?Value = if (on_f.isCallable()) on_f else null;
     const rh: ?Value = if (on_r.isCallable()) on_r else null;
-    const react_f = Reaction{ .handler = fh, .result = result };
-    const react_r = Reaction{ .handler = rh, .result = result };
+    const react_f = Reaction.initPromise(fh, result);
+    const react_r = Reaction.initPromise(rh, result);
     try performThenReactions(self, p, react_f, react_r);
     if (fh == null and rh == null) linkAsyncForward(p, result);
 }
@@ -1783,8 +1958,8 @@ pub fn thenRetainingAsyncActivation(
     const rp: *Promise = @ptrCast(@alignCast(result.promiseData().?));
     const fh: ?Value = if (on_f.isCallable()) on_f else null;
     const rh: ?Value = if (on_r.isCallable()) on_r else null;
-    const react_f = Reaction{ .handler = fh, .result = rp, .retained_async_activation = activation };
-    const react_r = Reaction{ .handler = rh, .result = rp, .retained_async_activation = activation };
+    const react_f = Reaction.initPromise(fh, rp).withAsyncActivation(activation);
+    const react_r = Reaction.initPromise(rh, rp).withAsyncActivation(activation);
     try performThenReactions(self, p, react_f, react_r);
     return Value.obj(result);
 }
@@ -1793,8 +1968,8 @@ pub fn thenRetainingAsyncActivation(
 /// receive `(settlement_value, context)` in their CallFrame, matching Bun's
 /// private `JSC__JSValue___then` bridge.
 pub fn performThenDetached(self: *Interpreter, p: *Promise, on_f: Value, on_r: Value, context: Value) EvalError!void {
-    const react_f = (Reaction{ .handler = on_f, .detached = true }).withExtraArgument(context);
-    const react_r = (Reaction{ .handler = on_r, .detached = true }).withExtraArgument(context);
+    const react_f = Reaction.initDetached(on_f).withExtraArgument(context);
+    const react_r = Reaction.initDetached(on_r).withExtraArgument(context);
     try performThenReactions(self, p, react_f, react_r);
 }
 
@@ -1827,7 +2002,7 @@ test "Promise compact reactions preserve native argument presence" {
             try performThenDetached(&machine, source, Value.obj(handler), Value.obj(handler), if (mode == 1) Value.undef() else Value.nul());
         } else {
             // Clearing a previously present argument must restore one-argument delivery.
-            var reaction = (Reaction{ .handler = Value.obj(handler), .detached = true }).withExtraArgument(Value.num(9));
+            var reaction = Reaction.initDetached(Value.obj(handler)).withExtraArgument(Value.num(9));
             reaction.setExtraArgument(null);
             try performThenReactions(&machine, source, reaction, reaction);
         }
@@ -2027,7 +2202,7 @@ fn performThenReactions(self: *Interpreter, p: *Promise, fulfill: Reaction, reje
     const snap = .{ .state = p.state, .value = p.value };
     if (self.microtasks) |queue| {
         const reaction = if (snap.state == .fulfilled) react_f else react_r;
-        queue.appendAssumeCapacity(.{ .reaction = reaction, .argument = snap.value, .fulfilled = snap.state == .fulfilled });
+        queue.appendAssumeCapacity(Microtask.initReaction(reaction, snap.value, snap.state == .fulfilled));
         promise_profile.recordMicrotaskEnqueue(false);
     }
     p.unlockState();
@@ -2084,7 +2259,7 @@ test "rejection tracker publication is allocation-free and state exact" {
 
     var handled_oom = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     machine.arena = handled_oom.allocator();
-    const reaction = Reaction{ .handler = null, .detached = true };
+    const reaction = Reaction.initDetached(null);
     try performThenReactions(&machine, &rejected, reaction, reaction);
     try std.testing.expect(!handled_oom.has_induced_failure);
     try std.testing.expectEqual(@as(usize, 0), handled_oom.alloc_index);
@@ -2107,12 +2282,12 @@ test "settlement reserves the complete reaction batch before state commit" {
         .microtasks = &queue,
     };
     const first = ReactionPair{
-        .fulfill = (Reaction{ .handler = null, .detached = true }).withExtraArgument(Value.num(1)),
-        .reject = (Reaction{ .handler = null, .detached = true }).withExtraArgument(Value.num(-1)),
+        .fulfill = Reaction.initDetached(null).withExtraArgument(Value.num(1)),
+        .reject = Reaction.initDetached(null).withExtraArgument(Value.num(-1)),
     };
     const second = ReactionPair{
-        .fulfill = (Reaction{ .handler = null, .detached = true }).withExtraArgument(Value.num(2)),
-        .reject = (Reaction{ .handler = null, .detached = true }).withExtraArgument(Value.num(-2)),
+        .fulfill = Reaction.initDetached(null).withExtraArgument(Value.num(2)),
+        .reject = Reaction.initDetached(null).withExtraArgument(Value.num(-2)),
     };
     var overflow = [_]ReactionPair{second};
     var p = Promise{ .reactions_inline = first, .reactions = .fromOwnedSlice(&overflow) };
@@ -2130,8 +2305,8 @@ test "settlement reserves the complete reaction batch before state commit" {
     try std.testing.expectEqual(.settlement_batch, queue.pendingItems()[0].kind);
     try materializeSettlementBatches(&machine, &queue);
     try std.testing.expectEqual(@as(usize, 2), queue.pendingLen());
-    try std.testing.expectEqual(@as(f64, 1), queue.pendingItems()[0].reaction.extraArgument().?.asNum());
-    try std.testing.expectEqual(@as(f64, 2), queue.pendingItems()[1].reaction.extraArgument().?.asNum());
+    try std.testing.expectEqual(@as(f64, 1), queue.pendingItems()[0].payload.reaction.reaction.extraArgument().?.asNum());
+    try std.testing.expectEqual(@as(f64, 2), queue.pendingItems()[1].payload.reaction.reaction.extraArgument().?.asNum());
 }
 
 test "settlement batch expansion is OOM-atomic between sibling jobs" {
@@ -2147,8 +2322,8 @@ test "settlement batch expansion is OOM-atomic between sibling jobs" {
         .microtasks = &queue,
     };
     const pair = ReactionPair{
-        .fulfill = .{ .handler = null, .detached = true },
-        .reject = .{ .handler = null, .detached = true },
+        .fulfill = Reaction.initDetached(null),
+        .reject = Reaction.initDetached(null),
     };
     var overflow = [_]ReactionPair{pair};
     var p = Promise{ .reactions_inline = pair, .reactions = .fromOwnedSlice(&overflow) };
@@ -2173,15 +2348,15 @@ test "settlement batch expansion is OOM-atomic between sibling jobs" {
     machine.arena = a;
     try materializeSettlementBatches(&machine, &recovery);
     try std.testing.expectEqual(@as(usize, 2), recovery.pendingLen());
-    try std.testing.expectEqual(@as(f64, 7), recovery.pendingItems()[0].argument.asNum());
-    try std.testing.expectEqual(@as(f64, 7), recovery.pendingItems()[1].argument.asNum());
+    try std.testing.expectEqual(@as(f64, 7), recovery.pendingItems()[0].payload.reaction.argument.asNum());
+    try std.testing.expectEqual(@as(f64, 7), recovery.pendingItems()[1].payload.reaction.argument.asNum());
 }
 
 test "resolving capability reserves settlement publication before once-only commit" {
     const a = std.testing.allocator;
     const pair = ReactionPair{
-        .fulfill = .{ .handler = null, .detached = true },
-        .reject = .{ .handler = null, .detached = true },
+        .fulfill = Reaction.initDetached(null),
+        .reject = Reaction.initDetached(null),
     };
     var overflow = [_]ReactionPair{pair};
     var p = Promise{ .reactions_inline = pair, .reactions = .fromOwnedSlice(&overflow) };
@@ -2269,7 +2444,7 @@ test "settled then reserves its job before handled tracker publication" {
         .handled_rejections = &handled,
     };
     var p = Promise{ .state = .rejected, .value = Value.num(885), .rejection_tracker = .{ .notified = true } };
-    const reaction = Reaction{ .handler = null, .detached = true };
+    const reaction = Reaction.initDetached(null);
 
     try std.testing.expectError(error.OutOfMemory, performThenReactions(&machine, &p, reaction, reaction));
     try std.testing.expect(!p.rejection_tracker.is_handled);
@@ -2289,7 +2464,7 @@ test "settled then reserves its job before handled tracker publication" {
 /// Queue a bare callback microtask (HTML `queueMicrotask`). Runs on the same
 /// checkpoint as Promise reactions, in FIFO order relative to them.
 pub fn enqueueCallback(self: *Interpreter, callback: Value) EvalError!void {
-    try enqueue(self, .{ .kind = .callback, .reaction = undefined, .argument = Value.undef(), .fulfilled = true, .callback = callback });
+    try enqueue(self, Microtask.initCallback(callback));
 }
 
 pub fn enqueueNativeCallback(
@@ -2297,26 +2472,11 @@ pub fn enqueueNativeCallback(
     callback_context: ?*anyopaque,
     callback: *const fn (?*anyopaque) callconv(.c) void,
 ) EvalError!void {
-    try enqueue(self, .{
-        .kind = .native_callback,
-        .reaction = undefined,
-        .argument = Value.undef(),
-        .fulfilled = true,
-        .native_callback_context = callback_context,
-        .native_callback = callback,
-    });
+    try enqueue(self, Microtask.initNativeCallback(callback_context, callback));
 }
 
 pub fn enqueueJob(self: *Interpreter, job: Value, first: Value, second: Value) EvalError!void {
-    try enqueue(self, .{
-        .kind = .job,
-        .reaction = undefined,
-        .argument = Value.undef(),
-        .fulfilled = true,
-        .job = job,
-        .job_first = first,
-        .job_second = second,
-    });
+    try enqueue(self, Microtask.initJob(job, first, second));
 }
 
 pub inline fn microtaskBackingAllocator(self: *Interpreter) std.mem.Allocator {
@@ -2329,16 +2489,7 @@ pub fn enqueueNextTick(self: *Interpreter, callback: Value, args: []const Value)
     const owned = self.gc_side_storage != null and args.len > 0;
     const copied_args = if (args.len > 0) try alloc.dupe(Value, args) else &[_]Value{};
     errdefer if (owned) alloc.free(copied_args);
-    const task = Microtask{
-        .kind = .next_tick,
-        .async_context = self.getAsyncContext(),
-        .reaction = undefined,
-        .argument = Value.undef(),
-        .fulfilled = true,
-        .job = callback,
-        .job_args = copied_args,
-        .job_args_owned = owned,
-    };
+    const task = Microtask.initNextTick(self.getAsyncContext(), callback, copied_args, owned);
     self.lockJobQueue(queue);
     defer self.unlockJobQueue(queue);
     try queue.append(alloc, task);
@@ -2413,10 +2564,11 @@ fn enqueue(self: *Interpreter, task: Microtask) EvalError!void {
 /// Run one reaction job: invoke the handler (or pass through) and settle the
 /// dependent promise. A handler that throws rejects the dependent promise.
 fn nativeReactionState(r: *const Reaction) ?*Object {
-    if (!r.resolve.isObject() or !r.reject.isObject()) return null;
-    const state = r.resolve.asObj();
-    if (state.native != resolveThunk or r.reject.asObj().native != rejectThunk) return null;
-    if (resolvingStateObject(r.reject.asObj()) != state) return null;
+    const cap = r.capability() orelse return null;
+    if (!cap.resolve.isObject() or !cap.reject.isObject()) return null;
+    const state = cap.resolve.asObj();
+    if (state.native != resolveThunk or cap.reject.asObj().native != rejectThunk) return null;
+    if (resolvingStateObject(cap.reject.asObj()) != state) return null;
     return state;
 }
 
@@ -2427,22 +2579,24 @@ fn rejectResolvingState(self: *Interpreter, state: *Object, reason: Value, publi
 }
 
 fn settleReaction(self: *Interpreter, task: *Microtask, publication: *PreparedSettlement) EvalError!void {
-    if (task.reaction.result) |result| {
+    const payload = &task.payload.reaction;
+    if (payload.reaction.resultPromise()) |result| {
         if (task.fulfilled) {
-            publication.resolve(self, result, task.argument) catch |err| {
+            publication.resolve(self, result, payload.argument) catch |err| {
                 const reason = try abruptJobValue(self, err);
-                publication.reject(self, task.reaction.result.?, reason);
+                publication.reject(self, payload.reaction.resultPromise().?, reason);
                 if (err == error.Throw) self.exception = Value.undef();
             };
-        } else publication.reject(self, result, task.argument);
+        } else publication.reject(self, result, payload.argument);
         return;
     }
-    const callback = if (task.fulfilled) task.reaction.resolve else task.reaction.reject;
-    _ = self.callValue(callback, &.{task.argument}) catch |err| {
+    const cap = payload.reaction.capability() orelse return;
+    const callback = if (task.fulfilled) cap.resolve else cap.reject;
+    _ = self.callValue(callback, &.{payload.argument}) catch |err| {
         // Custom species keep their ordinary Call/abrupt semantics. For the
         // engine's paired native closures, root/call setup OOM must instead
         // complete the still-unclaimed capability using the job's owned slot.
-        const state = nativeReactionState(&task.reaction) orelse return err;
+        const state = nativeReactionState(&payload.reaction) orelse return err;
         const reason = try abruptJobValue(self, err);
         if (!rejectResolvingState(self, state, reason, publication)) return err;
         if (err == error.Throw) self.exception = Value.undef();
@@ -2450,25 +2604,26 @@ fn settleReaction(self: *Interpreter, task: *Microtask, publication: *PreparedSe
 }
 
 fn runThenableJob(self: *Interpreter, task: *Microtask, publication: *PreparedSettlement) EvalError!void {
-    if (task.payload.promise == null or !isPending(task.payload.promise.?)) return;
+    const payload = &task.payload.thenable;
+    if (payload.promise == null or !isPending(payload.promise.?)) return;
     // Reserve both root slots before creating the resolving pair. On failure
     // no user function has observed the pair; the current job roots its target.
     const pair_mark = self.pushTempRootSlice(&.{ Value.undef(), Value.undef() }) catch |err| {
-        publication.reject(self, task.payload.promise.?, try abruptJobValue(self, err));
+        publication.reject(self, payload.promise.?, try abruptJobValue(self, err));
         return;
     };
     defer self.restoreTempRoots(pair_mark);
-    const nr = nativeResolveReject(self, task.payload.promise.?) catch |err| {
-        publication.reject(self, task.payload.promise.?, try abruptJobValue(self, err));
+    const nr = nativeResolveReject(self, payload.promise.?) catch |err| {
+        publication.reject(self, payload.promise.?, try abruptJobValue(self, err));
         if (err == error.Throw) self.exception = Value.undef();
         return;
     };
     self.setTempRoot(pair_mark, nr.resolve);
     self.setTempRoot(pair_mark + 1, nr.reject);
     if (self.callValueWithThis(
-        task.then_fn,
+        payload.then_fn,
         &.{ self.tempRoot(pair_mark, nr.resolve), self.tempRoot(pair_mark + 1, nr.reject) },
-        task.thenable,
+        payload.thenable,
     )) |_| {} else |err| {
         const reason = try abruptJobValue(self, err);
         const state = self.tempRoot(pair_mark, nr.resolve).asObj();
@@ -2493,30 +2648,34 @@ pub fn runJob(self: *Interpreter, task: *Microtask, publication: *PreparedSettle
         self.setAsyncContext(if (previous_root) |root| self.tempRoot(root, previous) else Value.undef());
         if (previous_root) |root| self.restoreTempRoots(root);
     }
-    self.setAsyncContext(if (task.kind == .reaction) task.reaction.async_context else task.async_context);
+    self.setAsyncContext(if (task.kind == .reaction) task.payload.reaction.reaction.async_context else task.async_context);
     if (task.kind == .native_callback) {
         promise_profile.recordMicrotaskRun(false);
-        if (task.native_callback) |callback| callback(task.native_callback_context);
+        if (task.payload.native_callback.callback) |callback| callback(task.payload.native_callback.context);
         return;
     }
     if (task.kind == .job) {
         promise_profile.recordMicrotaskRun(false);
-        _ = try self.callValueWithThis(task.job, &.{ task.job_first, task.job_second }, Value.undef());
+        _ = try self.callValueWithThis(
+            task.payload.job.callee,
+            &.{ task.payload.job.first, task.payload.job.second },
+            Value.undef(),
+        );
         return;
     }
     if (task.kind == .next_tick) {
         promise_profile.recordMicrotaskRun(false);
         defer if (task.job_args_owned) {
-            if (self.gc_side_storage) |alloc| alloc.free(task.job_args);
-            task.job_args = &.{};
+            if (self.gc_side_storage) |alloc| alloc.free(task.payload.next_tick.args());
+            task.payload.next_tick.clearArgs();
             task.job_args_owned = false;
         };
-        _ = try self.callValueWithThis(task.job, task.job_args, Value.undef());
+        _ = try self.callValueWithThis(task.payload.next_tick.callee, task.payload.next_tick.args(), Value.undef());
         return;
     }
     if (task.kind == .callback) {
         promise_profile.recordMicrotaskRun(false);
-        _ = try self.callValueWithThis(task.callback, &.{}, Value.undef());
+        _ = try self.callValueWithThis(task.payload.callback, &.{}, Value.undef());
         return;
     }
     if (task.kind == .thenable) {
@@ -2524,24 +2683,25 @@ pub fn runJob(self: *Interpreter, task: *Microtask, publication: *PreparedSettle
         return runThenableJob(self, task, publication);
     }
     promise_profile.recordMicrotaskRun(false);
-    if (task.reaction.handler) |handler| {
-        const result = if (task.reaction.extraArgument()) |extra|
-            self.callValueWithThis(handler, &.{ task.argument, extra }, Value.undef())
+    const payload = &task.payload.reaction;
+    if (payload.reaction.handler()) |handler| {
+        const result = if (payload.reaction.extraArgument()) |extra|
+            self.callValueWithThis(handler, &.{ payload.argument, extra }, Value.undef())
         else
-            self.callValueWithThis(handler, &.{task.argument}, Value.undef());
+            self.callValueWithThis(handler, &.{payload.argument}, Value.undef());
         if (result) |res| {
-            if (task.reaction.detached) return;
+            if (payload.reaction.isDetached()) return;
             // The callback's input is no longer needed. Its current-job slot
             // now owns the result across allocating/moving settlement work.
             gc_mod.barrierValue(res);
-            task.argument = res;
+            payload.argument = res;
             task.fulfilled = true;
         } else |err| {
-            if (task.reaction.detached) return err;
-            if (err != error.Throw and task.reaction.result == null and nativeReactionState(&task.reaction) == null) return err;
+            if (payload.reaction.isDetached()) return err;
+            if (err != error.Throw and payload.reaction.resultPromise() == null and nativeReactionState(&payload.reaction) == null) return err;
             const reason = try abruptJobValue(self, err);
             gc_mod.barrierValue(reason);
-            task.argument = reason;
+            payload.argument = reason;
             task.fulfilled = false;
             if (err == error.Throw) self.exception = Value.undef();
         }
@@ -2580,23 +2740,8 @@ test "Promise job preparation OOM rejects its target and keeps the untouched suf
     thenable.private_data = &calls;
     const method = try gc_mod.allocObj(ctx.arena());
     method.native = Calls.then;
-    try ctx.microtasks.append(ctx.arena(), .{
-        .kind = .thenable,
-        .reaction = undefined,
-        .argument = Value.undef(),
-        .fulfilled = true,
-        .thenable = Value.obj(thenable),
-        .then_fn = Value.obj(method),
-        .payload = .{ .promise = promiseOf(Value.obj(wrapper)).? },
-    });
-    try ctx.microtasks.append(ctx.arena(), .{
-        .kind = .native_callback,
-        .reaction = undefined,
-        .argument = Value.undef(),
-        .fulfilled = true,
-        .native_callback = Calls.suffix,
-        .native_callback_context = &calls,
-    });
+    try ctx.microtasks.append(ctx.arena(), Microtask.initThenable(Value.obj(thenable), Value.obj(method), promiseOf(Value.obj(wrapper)).?));
+    try ctx.microtasks.append(ctx.arena(), Microtask.initNativeCallback(&calls, Calls.suffix));
     // The batch copy succeeds; resolving-function root storage cannot grow
     // after the first job has left the queue. Its native then body never runs.
     var exhausted = std.testing.FailingAllocator.init(ctx.arena(), .{ .fail_index = 1, .resize_fail_index = 0 });
@@ -2714,14 +2859,12 @@ test "Promise job reaction handler OOM rejects intrinsic and native capabilities
         try ctx.global_object.setOwn(ctx.arena(), ctx.root_shape, "jobTarget", Value.obj(wrapper));
         const handler = try gc_mod.allocObj(ctx.arena());
         handler.* = .{ .native = Calls.fail, .private_data = &calls };
-        var reaction = Reaction{ .handler = Value.obj(handler), .result = promiseOf(Value.obj(wrapper)).? };
+        var reaction = Reaction.initPromise(Value.obj(handler), promiseOf(Value.obj(wrapper)).?);
         if (native_pair) {
-            const pair = try nativeResolveReject(&machine, reaction.result.?);
-            reaction.result = null;
-            reaction.resolve = pair.resolve;
-            reaction.reject = pair.reject;
+            const pair = try nativeResolveReject(&machine, reaction.resultPromise().?);
+            reaction = Reaction.initCapability(Value.obj(handler), pair.resolve, pair.reject);
         }
-        try ctx.microtasks.append(ctx.arena(), .{ .reaction = reaction, .argument = Value.num(1), .fulfilled = true });
+        try ctx.microtasks.append(ctx.arena(), Microtask.initReaction(reaction, Value.num(1), true));
         try enqueueNativeCallback(&machine, &calls, Calls.suffix);
         try machine.drainMicrotasks();
         const target = promiseOf(ctx.global_object.getOwn("jobTarget").?).?;
@@ -2758,15 +2901,11 @@ test "Promise job consumed publication preserves suffix before its newly queued 
     handler.* = .{ .native = Calls.record, .private_data = &calls };
     const abort = try gc_mod.allocObj(ctx.arena());
     abort.native = Calls.abort;
-    const dependent = Reaction{ .handler = Value.obj(handler), .detached = true };
+    const dependent = Reaction.initDetached(Value.obj(handler));
     var target = Promise{ .reactions_inline = .{ .fulfill = dependent, .reject = dependent } };
-    try ctx.microtasks.append(ctx.arena(), .{
-        .reaction = .{ .handler = null, .result = &target },
-        .argument = Value.num(2),
-        .fulfilled = true,
-    });
+    try ctx.microtasks.append(ctx.arena(), Microtask.initReaction(Reaction.initPromise(null, &target), Value.num(2), true));
     try enqueueCallback(&machine, Value.obj(abort));
-    try ctx.microtasks.append(ctx.arena(), .{ .reaction = dependent, .argument = Value.num(1), .fulfilled = true });
+    try ctx.microtasks.append(ctx.arena(), Microtask.initReaction(dependent, Value.num(1), true));
     try std.testing.expectError(error.OutOfMemory, machine.drainMicrotasks());
     try std.testing.expectEqual(State.fulfilled, target.state);
     try std.testing.expectEqual(@as(usize, 2), ctx.microtasks.pendingLen());
@@ -2806,11 +2945,11 @@ test "Promise job custom capability abrupt completion is observed without fallba
     res.* = .{ .native = Calls.resolve, .private_data = &calls };
     const rej = try gc_mod.allocObj(ctx.arena());
     rej.* = .{ .native = Calls.reject, .private_data = &calls };
-    try ctx.microtasks.append(ctx.arena(), .{
-        .reaction = .{ .handler = null, .resolve = Value.obj(res), .reject = Value.obj(rej) },
-        .argument = Value.num(885),
-        .fulfilled = true,
-    });
+    try ctx.microtasks.append(ctx.arena(), Microtask.initReaction(
+        Reaction.initCapability(null, Value.obj(res), Value.obj(rej)),
+        Value.num(885),
+        true,
+    ));
     try std.testing.expectError(error.OutOfMemory, machine.drainMicrotasks());
     try machine.drainMicrotasks();
     try std.testing.expectEqual(@as(usize, 1), calls.resolve_calls);
@@ -2861,8 +3000,8 @@ test "waitAsync prepared primitive completion commits without root or queue allo
     var storage: [2]Microtask = undefined;
     var queue = MicrotaskQueue{ .items = .initBuffer(&storage) };
     const pair = ReactionPair{
-        .fulfill = .{ .handler = null, .detached = true },
-        .reject = .{ .handler = null, .detached = true },
+        .fulfill = Reaction.initDetached(null),
+        .reject = Reaction.initDetached(null),
     };
     var overflow = [_]ReactionPair{pair};
     var target = Promise{ .reactions_inline = pair, .reactions = .fromOwnedSlice(&overflow) };
@@ -2874,12 +3013,9 @@ test "waitAsync prepared primitive completion commits without root or queue allo
         .microtasks = &queue,
         .gc = &gc_sentinel,
     };
-    try queue.append(exhausted.allocator(), .{
-        .kind = .native_callback,
-        .reaction = undefined,
-        .argument = Value.num(897),
-        .fulfilled = true,
-    });
+    var sentinel_task = Microtask.initNativeCallback(null, null);
+    sentinel_task.async_context = Value.num(897);
+    try queue.append(exhausted.allocator(), sentinel_task);
     var completion = try PreparedSettlement.prepare(&machine, &queue);
     completion.fulfillPrimitive(&machine, &target, Value.str("ok"));
     try std.testing.expectEqual(State.fulfilled, target.state);
@@ -2887,7 +3023,7 @@ test "waitAsync prepared primitive completion commits without root or queue allo
     try std.testing.expect(!completion.slot.active);
     try std.testing.expectEqual(@as(usize, 0), queue.reservations);
     try std.testing.expectEqual(@as(usize, 2), queue.pendingLen());
-    try std.testing.expectEqual(@as(f64, 897), queue.pendingItems()[0].argument.asNum());
+    try std.testing.expectEqual(@as(f64, 897), queue.pendingItems()[0].async_context.asNum());
     try std.testing.expectEqual(.settlement_batch, queue.pendingItems()[1].kind);
     try std.testing.expect(queue.pendingItems()[1].payload.promise.? == &target);
     try std.testing.expect(target.reactions_inline != null);
@@ -2918,17 +3054,12 @@ test "host checkpoint transferred engine failure survives queue OOM and precedes
         fn record(raw: ?*anyopaque) callconv(.c) void {
             const probe: *@This() = @ptrCast(@alignCast(raw.?));
             probe.calls += 1;
-            probe.ordered = probe.ordered and probe.machine.current_microtask.?.argument.asNum() == @as(f64, @floatFromInt(probe.calls));
+            probe.ordered = probe.ordered and probe.machine.current_microtask.?.async_context.asNum() == @as(f64, @floatFromInt(probe.calls));
         }
         fn job(probe: *@This(), index: usize) Microtask {
-            return .{
-                .kind = .native_callback,
-                .reaction = undefined,
-                .argument = Value.num(@floatFromInt(index)),
-                .fulfilled = true,
-                .native_callback_context = probe,
-                .native_callback = record,
-            };
+            var task = Microtask.initNativeCallback(probe, record);
+            task.async_context = Value.num(@floatFromInt(index));
+            return task;
         }
     };
     for ([_]bool{ false, true }) |has_suffix| {

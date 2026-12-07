@@ -42224,8 +42224,8 @@ test "microtask nested drain and await restore the outer current job and suffix"
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             const roots = self.machine.outer_microtask_roots orelse return;
             self.nested_rooted = roots.current != null and
-                roots.current.?.native_callback == outer and roots.pending.len == 1 and
-                roots.pending[0].native_callback == suffix;
+                roots.current.?.payload.native_callback.callback == outer and roots.pending.len == 1 and
+                roots.pending[0].payload.native_callback.callback == suffix;
         }
 
         fn suffix(raw: ?*anyopaque) callconv(.c) void {
@@ -42251,9 +42251,9 @@ test "microtask nested drain and await restore the outer current job and suffix"
                 };
             }
             self.restored = self.machine.current_microtask != null and
-                self.machine.current_microtask.?.native_callback == outer and
+                self.machine.current_microtask.?.payload.native_callback.callback == outer and
                 self.machine.current_microtask_batch.len == 1 and
-                self.machine.current_microtask_batch[0].native_callback == suffix;
+                self.machine.current_microtask_batch[0].payload.native_callback.callback == suffix;
         }
     };
     for ([_]bool{ false, true }) |use_await| {
@@ -42285,18 +42285,13 @@ test "microtask abrupt drain restores the exact suffix under exhausted allocator
         fn record(raw: ?*anyopaque) callconv(.c) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.calls += 1;
-            self.ordered = self.ordered and self.machine.current_microtask.?.argument.asNum() == @as(f64, @floatFromInt(self.calls));
+            self.ordered = self.ordered and self.machine.current_microtask.?.async_context.asNum() == @as(f64, @floatFromInt(self.calls));
         }
 
         fn job(self: *@This(), n: usize) promise.Microtask {
-            return .{
-                .kind = .native_callback,
-                .reaction = undefined,
-                .argument = Value.num(@floatFromInt(n)),
-                .fulfilled = true,
-                .native_callback_context = self,
-                .native_callback = record,
-            };
+            var task = promise.Microtask.initNativeCallback(self, record);
+            task.async_context = Value.num(@floatFromInt(n));
+            return task;
         }
 
         fn abort(raw: *anyopaque, _: Value, _: []const Value) value.HostError!Value {
@@ -42336,7 +42331,7 @@ test "microtask abrupt drain restores the exact suffix under exhausted allocator
             try std.testing.expectEqual(@as(usize, 2) + state.appended, ctx.microtasks.pendingLen());
             try std.testing.expectEqual(@as(usize, 0), ctx.microtasks.reservations);
             for (ctx.microtasks.pendingItems(), 2..) |job, n|
-                try std.testing.expectEqual(@as(f64, @floatFromInt(n)), job.argument.asNum());
+                try std.testing.expectEqual(@as(f64, @floatFromInt(n)), job.async_context.asNum());
             try std.testing.expect(machine.current_microtask == null);
             try std.testing.expectEqual(@as(usize, 0), machine.current_microtask_batch.len);
             try std.testing.expect(machine.outer_microtask_roots == null);
@@ -42360,12 +42355,7 @@ test "enable_gc: precise nursery cadence amortizes large microtask roots" {
     const root_count = precise_gc_nursery_threshold_bytes / @sizeOf(promise.Microtask) + 256;
     const roots = try std.testing.allocator.alloc(promise.Microtask, root_count);
     defer std.testing.allocator.free(roots);
-    @memset(roots, .{
-        .kind = .callback,
-        .reaction = undefined,
-        .argument = Value.undef(),
-        .fulfilled = true,
-    });
+    @memset(roots, promise.Microtask.initCallback(Value.undef()));
 
     var machine = ctx.interpreter();
     machine.gc_precise_safepoint = true;
@@ -48515,10 +48505,10 @@ test "Promise job returned thenable and reserved OOM survive moving getter failu
             const machine: *interp.Interpreter = @ptrCast(@alignCast(raw));
             const fault: *@This() = @ptrCast(@alignCast(machine.active_native.?.private_data.?));
             fault.calls += 1;
-            const before = machine.current_microtask.?.argument.asObj();
+            const before = machine.current_microtask.?.payload.reaction.argument.asObj();
             fault.context.gc_scan_native_stack = false;
             const result = fault.context.collectYoungAfterRootValidation(fault.context.gc.?);
-            fault.moved = result.status == .compacted and before != machine.current_microtask.?.argument.asObj();
+            fault.moved = result.status == .compacted and before != machine.current_microtask.?.payload.reaction.argument.asObj();
             return error.OutOfMemory;
         }
     };

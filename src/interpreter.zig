@@ -66598,14 +66598,7 @@ test "Promise job await dequeue reserves before observing its callback" {
     };
     var calls: usize = 0;
     const storage = try ctx.arena().alloc(promise.Microtask, 1);
-    storage[0] = .{
-        .kind = .native_callback,
-        .reaction = undefined,
-        .argument = Value.undef(),
-        .fulfilled = true,
-        .native_callback = Callback.run,
-        .native_callback_context = &calls,
-    };
+    storage[0] = promise.Microtask.initNativeCallback(&calls, Callback.run);
     var queue = promise.MicrotaskQueue{ .items = .fromOwnedSlice(storage) };
     machine.microtasks = &queue;
     var exhausted = std.testing.FailingAllocator.init(ctx.arena(), .{ .fail_index = 0, .resize_fail_index = 0 });
@@ -66625,13 +66618,7 @@ test "Promise job await dequeue reserves before observing its callback" {
 test "Promise job await preparation OOM consumes its owned rejection slot" {
     var target = promise.Promise{ .rejection_tracker = .{ .is_handled = true } };
     var storage: [2]promise.Microtask = undefined;
-    storage[0] = .{
-        .kind = .thenable,
-        .reaction = undefined,
-        .argument = Value.undef(),
-        .fulfilled = true,
-        .payload = .{ .promise = &target },
-    };
+    storage[0] = promise.Microtask.initThenable(Value.undef(), Value.undef(), &target);
     var queue = promise.MicrotaskQueue{ .items = .initBuffer(&storage) };
     queue.items.items.len = 1;
     var exhausted = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });

@@ -1248,12 +1248,11 @@ test "microtask concurrent closed queue transfers retain FIFO and single ownersh
             return err;
         };
         ctx.microtasks.release();
-        for (0..per_producer) |j| try state.source.append(ctx.arena(), .{
-            .kind = .native_callback,
-            .reaction = undefined,
-            .argument = Value.num(@floatFromInt(i * per_producer + j)),
-            .fulfilled = true,
-        });
+        for (0..per_producer) |j| {
+            var task = promise.Microtask.initNativeCallback(null, null);
+            task.async_context = Value.num(@floatFromInt(i * per_producer + j));
+            try state.source.append(ctx.arena(), task);
+        }
         threads[i] = try std.Thread.spawn(.{}, State.run, .{state});
         spawned += 1;
     }
@@ -1271,7 +1270,7 @@ test "microtask concurrent closed queue transfers retain FIFO and single ownersh
         const task = ctx.microtasks.pop();
         ctx.microtasks.release();
         if (task) |job| {
-            const n: usize = @intFromFloat(job.argument.asNum());
+            const n: usize = @intFromFloat(job.async_context.asNum());
             const producer = n / per_producer;
             try std.testing.expect(producer < producers);
             try std.testing.expectEqual(expected[producer], n % per_producer);
@@ -1452,8 +1451,8 @@ test "Thread asyncJoin commits exact OOM for every pending capability before set
         for (0..count) |i| {
             const job = ctx.microtasks.pop().?;
             try std.testing.expect(!job.fulfilled);
-            try std.testing.expectEqual(@as(f64, @floatFromInt(i)), job.reaction.extraArgument().?.asNum());
-            try std.testing.expectEqual(reason.asObj(), job.argument.asObj());
+            try std.testing.expectEqual(@as(f64, @floatFromInt(i)), job.payload.reaction.reaction.extraArgument().?.asNum());
+            try std.testing.expectEqual(reason.asObj(), job.payload.reaction.argument.asObj());
         }
         try std.testing.expect(ctx.microtasks.isEmpty());
     }
@@ -5818,8 +5817,8 @@ test "property waitAsync detached completion transfers every local reservation a
         target.* = promise.promiseOf(Value.obj(object)).?;
         dependents[i] = promise.promiseOf(Value.obj(try promise.newPromise(&machine))).?;
         target.*.reactions_inline = .{
-            .fulfill = .{ .handler = null, .result = dependents[i] },
-            .reject = .{ .handler = null, .result = dependents[i] },
+            .fulfill = promise.Reaction.initPromise(null, dependents[i]),
+            .reject = promise.Reaction.initPromise(null, dependents[i]),
         };
         const ticket = try g.prop_alloc.create(PropAsyncTicket);
         ticket.* = .{

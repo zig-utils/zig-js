@@ -36,14 +36,8 @@ pub fn main() !void {
         var state = State{ .throwing = throwing };
         fn_value.asObj().private_data = @ptrCast(&state);
         machine.setAsyncContext(Value.num(11));
-        var task = promise.Microtask{
-            .kind = .callback,
-            .reaction = undefined,
-            .argument = Value.undef(),
-            .fulfilled = true,
-            .callback = fn_value,
-            .async_context = Value.num(22),
-        };
+        var task = promise.Microtask.initCallback(fn_value);
+        task.async_context = Value.num(22);
         var publication = try promise.PreparedSettlement.prepare(&machine, machine.microtasks.?);
         defer publication.cancel(&machine);
         var threw = false;

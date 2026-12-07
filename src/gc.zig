@@ -2348,31 +2348,33 @@ pub fn tracePromise(p: *promise.Promise, v: anytype) void {
 }
 
 inline fn traceReaction(r: promise.Reaction, v: anytype) void {
-    markValueOpt(v, r.handler);
+    markValueOpt(v, r.handler());
     markValue(v, r.async_context);
     markValueOpt(v, r.extraArgument());
     if (r.retained_async_activation) |activation|
         v.mark(@as(*vm.Generator, @ptrCast(@alignCast(activation))));
-    if (r.detached) return;
-    if (r.result) |result| {
-        markManaged(v, result);
-    } else {
-        markValue(v, r.resolve);
-        markValue(v, r.reject);
+    switch (r.flags.target_kind) {
+        .detached => {},
+        .promise => if (r.target.promise) |result| markManaged(v, result),
+        .capability => {
+            markValue(v, r.target.capability.resolve);
+            markValue(v, r.target.capability.reject);
+        },
     }
 }
 
 inline fn relocateReaction(r: *promise.Reaction, v: anytype) void {
-    gc_relocation.rewriteOptionalValueSlot(v, &r.handler);
+    if (r.handlerSlot()) |slot| gc_relocation.rewriteValueSlot(v, slot);
     gc_relocation.rewriteValueSlot(v, &r.async_context);
     if (r.extraArgumentSlot()) |slot| gc_relocation.rewriteValueSlot(v, slot);
     gc_relocation.rewriteOptionalSlot(v, anyopaque, &r.retained_async_activation);
-    if (r.detached) return;
-    if (r.result) |_| {
-        gc_relocation.rewriteOptionalSlot(v, promise.Promise, &r.result);
-    } else {
-        gc_relocation.rewriteValueSlot(v, &r.resolve);
-        gc_relocation.rewriteValueSlot(v, &r.reject);
+    switch (r.flags.target_kind) {
+        .detached => {},
+        .promise => gc_relocation.rewriteOptionalSlot(v, promise.Promise, &r.target.promise),
+        .capability => {
+            gc_relocation.rewriteValueSlot(v, &r.target.capability.resolve);
+            gc_relocation.rewriteValueSlot(v, &r.target.capability.reject);
+        },
     }
 }
 
@@ -2416,17 +2418,12 @@ test "Promise relocation rewrites inline and overflow reaction graphs" {
     var old_generators: [5]vm.Generator = undefined;
     var new_generators: [5]vm.Generator = undefined;
     var overflow = [_]promise.ReactionPair{.{
-        .fulfill = (promise.Reaction{
-            .handler = Value.obj(&old_objects[8]),
-            .retained_async_activation = &old_generators[3],
-            .result = &old_promises[2],
-        }).withExtraArgument(Value.obj(&old_objects[9])),
-        .reject = (promise.Reaction{
-            .handler = Value.obj(&old_objects[10]),
-            .retained_async_activation = &old_generators[4],
-            .resolve = Value.obj(&old_objects[12]),
-            .reject = Value.obj(&old_objects[13]),
-        }).withExtraArgument(Value.obj(&old_objects[11])),
+        .fulfill = promise.Reaction.initPromise(Value.obj(&old_objects[8]), &old_promises[2])
+            .withAsyncActivation(&old_generators[3])
+            .withExtraArgument(Value.obj(&old_objects[9])),
+        .reject = promise.Reaction.initCapability(Value.obj(&old_objects[10]), Value.obj(&old_objects[12]), Value.obj(&old_objects[13]))
+            .withAsyncActivation(&old_generators[4])
+            .withExtraArgument(Value.obj(&old_objects[11])),
     }};
     var state = promise.Promise{
         .value = Value.obj(&old_objects[0]),
@@ -2434,17 +2431,12 @@ test "Promise relocation rewrites inline and overflow reaction graphs" {
         .awaiting_activation_or_rejection_link = .{ .awaiting_async_activation = &old_generators[0] },
         .async_forward_to = &old_promises[0],
         .reactions_inline = .{
-            .fulfill = (promise.Reaction{
-                .handler = Value.obj(&old_objects[2]),
-                .retained_async_activation = &old_generators[1],
-                .result = &old_promises[1],
-            }).withExtraArgument(Value.obj(&old_objects[3])),
-            .reject = (promise.Reaction{
-                .handler = Value.obj(&old_objects[4]),
-                .retained_async_activation = &old_generators[2],
-                .resolve = Value.obj(&old_objects[6]),
-                .reject = Value.obj(&old_objects[7]),
-            }).withExtraArgument(Value.obj(&old_objects[5])),
+            .fulfill = promise.Reaction.initPromise(Value.obj(&old_objects[2]), &old_promises[1])
+                .withAsyncActivation(&old_generators[1])
+                .withExtraArgument(Value.obj(&old_objects[3])),
+            .reject = promise.Reaction.initCapability(Value.obj(&old_objects[4]), Value.obj(&old_objects[6]), Value.obj(&old_objects[7]))
+                .withAsyncActivation(&old_generators[2])
+                .withExtraArgument(Value.obj(&old_objects[5])),
         },
         .reactions = .fromOwnedSlice(&overflow),
     };
@@ -2488,25 +2480,25 @@ test "Promise relocation rewrites inline and overflow reaction graphs" {
     );
     try std.testing.expectEqual(&new_promises[0], state.async_forward_to.?);
     const fulfill_inline = state.reactions_inline.?.fulfill;
-    try std.testing.expectEqual(&new_objects[2], fulfill_inline.handler.?.asObj());
+    try std.testing.expectEqual(&new_objects[2], fulfill_inline.handler().?.asObj());
     try std.testing.expectEqual(&new_objects[3], fulfill_inline.extraArgument().?.asObj());
     try std.testing.expectEqual(@as(*anyopaque, @ptrCast(&new_generators[1])), fulfill_inline.retained_async_activation.?);
-    try std.testing.expectEqual(&new_promises[1], fulfill_inline.result.?);
+    try std.testing.expectEqual(&new_promises[1], fulfill_inline.resultPromise().?);
     const reject_inline = state.reactions_inline.?.reject;
-    try std.testing.expectEqual(&new_objects[4], reject_inline.handler.?.asObj());
+    try std.testing.expectEqual(&new_objects[4], reject_inline.handler().?.asObj());
     try std.testing.expectEqual(&new_objects[5], reject_inline.extraArgument().?.asObj());
     try std.testing.expectEqual(@as(*anyopaque, @ptrCast(&new_generators[2])), reject_inline.retained_async_activation.?);
-    try std.testing.expectEqual(&new_objects[6], reject_inline.resolve.asObj());
-    try std.testing.expectEqual(&new_objects[7], reject_inline.reject.asObj());
-    try std.testing.expectEqual(&new_objects[8], overflow[0].fulfill.handler.?.asObj());
+    try std.testing.expectEqual(&new_objects[6], reject_inline.capability().?.resolve.asObj());
+    try std.testing.expectEqual(&new_objects[7], reject_inline.capability().?.reject.asObj());
+    try std.testing.expectEqual(&new_objects[8], overflow[0].fulfill.handler().?.asObj());
     try std.testing.expectEqual(&new_objects[9], overflow[0].fulfill.extraArgument().?.asObj());
     try std.testing.expectEqual(@as(*anyopaque, @ptrCast(&new_generators[3])), overflow[0].fulfill.retained_async_activation.?);
-    try std.testing.expectEqual(&new_promises[2], overflow[0].fulfill.result.?);
-    try std.testing.expectEqual(&new_objects[10], overflow[0].reject.handler.?.asObj());
+    try std.testing.expectEqual(&new_promises[2], overflow[0].fulfill.resultPromise().?);
+    try std.testing.expectEqual(&new_objects[10], overflow[0].reject.handler().?.asObj());
     try std.testing.expectEqual(&new_objects[11], overflow[0].reject.extraArgument().?.asObj());
     try std.testing.expectEqual(@as(*anyopaque, @ptrCast(&new_generators[4])), overflow[0].reject.retained_async_activation.?);
-    try std.testing.expectEqual(&new_objects[12], overflow[0].reject.resolve.asObj());
-    try std.testing.expectEqual(&new_objects[13], overflow[0].reject.reject.asObj());
+    try std.testing.expectEqual(&new_objects[12], overflow[0].reject.capability().?.resolve.asObj());
+    try std.testing.expectEqual(&new_objects[13], overflow[0].reject.capability().?.reject.asObj());
 
     var linked = promise.Promise{
         .state = .rejected,
@@ -2524,26 +2516,26 @@ inline fn traceMicrotask(mt: promise.Microtask, v: anytype) void {
     markValue(v, mt.async_context);
     switch (mt.kind) {
         .reaction => {
-            traceReaction(mt.reaction, v);
-            markValue(v, mt.argument);
+            traceReaction(mt.payload.reaction.reaction, v);
+            markValue(v, mt.payload.reaction.argument);
         },
         .settlement_batch => if (mt.payload.promise) |p| markManaged(v, p),
         .transferred_batch => traceTransferredMicrotasks(mt.payload.transfer, v),
         .thenable => {
-            markValue(v, mt.thenable);
-            markValue(v, mt.then_fn);
-            if (mt.payload.promise) |p| markManaged(v, p);
+            markValue(v, mt.payload.thenable.thenable);
+            markValue(v, mt.payload.thenable.then_fn);
+            if (mt.payload.thenable.promise) |p| markManaged(v, p);
         },
-        .callback => markValue(v, mt.callback),
+        .callback => markValue(v, mt.payload.callback),
         .native_callback, .engine_failure => {},
         .job => {
-            markValue(v, mt.job);
-            markValue(v, mt.job_first);
-            markValue(v, mt.job_second);
+            markValue(v, mt.payload.job.callee);
+            markValue(v, mt.payload.job.first);
+            markValue(v, mt.payload.job.second);
         },
         .next_tick => {
-            markValue(v, mt.job);
-            for (mt.job_args) |argument| markValue(v, argument);
+            markValue(v, mt.payload.next_tick.callee);
+            for (mt.payload.next_tick.args()) |argument| markValue(v, argument);
         },
     }
 }
@@ -2552,26 +2544,26 @@ inline fn relocateMicrotask(mt: *promise.Microtask, v: anytype) void {
     gc_relocation.rewriteValueSlot(v, &mt.async_context);
     switch (mt.kind) {
         .reaction => {
-            relocateReaction(&mt.reaction, v);
-            gc_relocation.rewriteValueSlot(v, &mt.argument);
+            relocateReaction(&mt.payload.reaction.reaction, v);
+            gc_relocation.rewriteValueSlot(v, &mt.payload.reaction.argument);
         },
         .settlement_batch => gc_relocation.rewriteOptionalSlot(v, promise.Promise, &mt.payload.promise),
         .transferred_batch => relocateTransferredMicrotasks(mt.payload.transfer, v),
         .thenable => {
-            gc_relocation.rewriteValueSlot(v, &mt.thenable);
-            gc_relocation.rewriteValueSlot(v, &mt.then_fn);
-            gc_relocation.rewriteOptionalSlot(v, promise.Promise, &mt.payload.promise);
+            gc_relocation.rewriteValueSlot(v, &mt.payload.thenable.thenable);
+            gc_relocation.rewriteValueSlot(v, &mt.payload.thenable.then_fn);
+            gc_relocation.rewriteOptionalSlot(v, promise.Promise, &mt.payload.thenable.promise);
         },
-        .callback => gc_relocation.rewriteValueSlot(v, &mt.callback),
+        .callback => gc_relocation.rewriteValueSlot(v, &mt.payload.callback),
         .native_callback, .engine_failure => {},
         .job => {
-            gc_relocation.rewriteValueSlot(v, &mt.job);
-            gc_relocation.rewriteValueSlot(v, &mt.job_first);
-            gc_relocation.rewriteValueSlot(v, &mt.job_second);
+            gc_relocation.rewriteValueSlot(v, &mt.payload.job.callee);
+            gc_relocation.rewriteValueSlot(v, &mt.payload.job.first);
+            gc_relocation.rewriteValueSlot(v, &mt.payload.job.second);
         },
         .next_tick => {
-            gc_relocation.rewriteValueSlot(v, &mt.job);
-            for (@constCast(mt.job_args)) |*argument|
+            gc_relocation.rewriteValueSlot(v, &mt.payload.next_tick.callee);
+            for (mt.payload.next_tick.argsMut()) |*argument|
                 gc_relocation.rewriteValueSlot(v, argument);
         },
     }
@@ -2991,44 +2983,15 @@ test "realm root relocation rewrites microtask variants and module graph" {
     var new_environment = Environment{ .arena = std.testing.allocator, .gc_managed = true };
     var next_tick_args = [_]Value{ Value.obj(&old_objects[9]), Value.obj(&old_objects[10]) };
     var tasks = [_]promise.Microtask{
-        .{
-            .reaction = .{ .handler = Value.obj(&old_objects[0]), .result = &old_promises[0] },
-            .argument = Value.obj(&old_objects[1]),
-            .fulfilled = true,
-        },
-        .{
-            .kind = .thenable,
-            .reaction = undefined,
-            .argument = Value.undef(),
-            .fulfilled = true,
-            .thenable = Value.obj(&old_objects[2]),
-            .then_fn = Value.obj(&old_objects[3]),
-            .payload = .{ .promise = &old_promises[1] },
-        },
-        .{
-            .kind = .callback,
-            .reaction = undefined,
-            .argument = Value.undef(),
-            .fulfilled = true,
-            .callback = Value.obj(&old_objects[4]),
-        },
-        .{
-            .kind = .job,
-            .reaction = undefined,
-            .argument = Value.undef(),
-            .fulfilled = true,
-            .job = Value.obj(&old_objects[5]),
-            .job_first = Value.obj(&old_objects[6]),
-            .job_second = Value.obj(&old_objects[7]),
-        },
-        .{
-            .kind = .next_tick,
-            .reaction = undefined,
-            .argument = Value.undef(),
-            .fulfilled = true,
-            .job = Value.obj(&old_objects[8]),
-            .job_args = &next_tick_args,
-        },
+        promise.Microtask.initReaction(
+            promise.Reaction.initPromise(Value.obj(&old_objects[0]), &old_promises[0]),
+            Value.obj(&old_objects[1]),
+            true,
+        ),
+        promise.Microtask.initThenable(Value.obj(&old_objects[2]), Value.obj(&old_objects[3]), &old_promises[1]),
+        promise.Microtask.initCallback(Value.obj(&old_objects[4])),
+        promise.Microtask.initJob(Value.obj(&old_objects[5]), Value.obj(&old_objects[6]), Value.obj(&old_objects[7])),
+        promise.Microtask.initNextTick(Value.undef(), Value.obj(&old_objects[8]), &next_tick_args, false),
     };
 
     var module = ContextMod.Context.Module{
@@ -3084,17 +3047,17 @@ test "realm root relocation rewrites microtask variants and module graph" {
     for (&tasks) |*task| relocateMicrotask(task, &plan);
     relocateModuleGraph(&modules, &plan);
 
-    try std.testing.expectEqual(&new_objects[0], tasks[0].reaction.handler.?.asObj());
-    try std.testing.expectEqual(&new_promises[0], tasks[0].reaction.result.?);
-    try std.testing.expectEqual(&new_objects[1], tasks[0].argument.asObj());
-    try std.testing.expectEqual(&new_objects[2], tasks[1].thenable.asObj());
-    try std.testing.expectEqual(&new_objects[3], tasks[1].then_fn.asObj());
-    try std.testing.expectEqual(&new_promises[1], tasks[1].payload.promise.?);
-    try std.testing.expectEqual(&new_objects[4], tasks[2].callback.asObj());
-    try std.testing.expectEqual(&new_objects[5], tasks[3].job.asObj());
-    try std.testing.expectEqual(&new_objects[6], tasks[3].job_first.asObj());
-    try std.testing.expectEqual(&new_objects[7], tasks[3].job_second.asObj());
-    try std.testing.expectEqual(&new_objects[8], tasks[4].job.asObj());
+    try std.testing.expectEqual(&new_objects[0], tasks[0].payload.reaction.reaction.handler().?.asObj());
+    try std.testing.expectEqual(&new_promises[0], tasks[0].payload.reaction.reaction.resultPromise().?);
+    try std.testing.expectEqual(&new_objects[1], tasks[0].payload.reaction.argument.asObj());
+    try std.testing.expectEqual(&new_objects[2], tasks[1].payload.thenable.thenable.asObj());
+    try std.testing.expectEqual(&new_objects[3], tasks[1].payload.thenable.then_fn.asObj());
+    try std.testing.expectEqual(&new_promises[1], tasks[1].payload.thenable.promise.?);
+    try std.testing.expectEqual(&new_objects[4], tasks[2].payload.callback.asObj());
+    try std.testing.expectEqual(&new_objects[5], tasks[3].payload.job.callee.asObj());
+    try std.testing.expectEqual(&new_objects[6], tasks[3].payload.job.first.asObj());
+    try std.testing.expectEqual(&new_objects[7], tasks[3].payload.job.second.asObj());
+    try std.testing.expectEqual(&new_objects[8], tasks[4].payload.next_tick.callee.asObj());
     try std.testing.expectEqual(&new_objects[9], next_tick_args[0].asObj());
     try std.testing.expectEqual(&new_objects[10], next_tick_args[1].asObj());
     try std.testing.expectEqual(&new_environment, module.env);
@@ -3657,13 +3620,7 @@ test "microtask nested checkpoints trace and relocate every outer job" {
     var old_objects: [4]Object = @splat(.{});
     var new_objects = old_objects;
     var jobs: [4]promise.Microtask = undefined;
-    for (&jobs, &old_objects) |*job, *object| job.* = .{
-        .kind = .callback,
-        .reaction = undefined,
-        .argument = Value.undef(),
-        .fulfilled = true,
-        .callback = Value.obj(object),
-    };
+    for (&jobs, &old_objects) |*job, *object| job.* = promise.Microtask.initCallback(Value.obj(object));
     var outer = interp.MicrotaskRootFrame{ .current = jobs[0], .pending = jobs[1..2], .parent = null };
     var inner = interp.MicrotaskRootFrame{ .current = jobs[2], .pending = jobs[3..4], .parent = &outer };
     machine.outer_microtask_roots = &inner;
@@ -3699,10 +3656,10 @@ test "microtask nested checkpoints trace and relocate every outer job" {
     for (visitor.seen) |seen| try std.testing.expect(seen);
     try std.testing.expectEqual(@as(usize, 4 * @sizeOf(promise.Microtask)), machine.preciseJobRootBytes());
     relocateInterpreterRoots(&machine, &visitor);
-    try std.testing.expectEqual(&new_objects[0], outer.current.?.callback.asObj());
-    try std.testing.expectEqual(&new_objects[1], outer.pending[0].callback.asObj());
-    try std.testing.expectEqual(&new_objects[2], inner.current.?.callback.asObj());
-    try std.testing.expectEqual(&new_objects[3], inner.pending[0].callback.asObj());
+    try std.testing.expectEqual(&new_objects[0], outer.current.?.payload.callback.asObj());
+    try std.testing.expectEqual(&new_objects[1], outer.pending[0].payload.callback.asObj());
+    try std.testing.expectEqual(&new_objects[2], inner.current.?.payload.callback.asObj());
+    try std.testing.expectEqual(&new_objects[3], inner.pending[0].payload.callback.asObj());
     visitor.seen = @splat(false);
     machine.outer_microtask_roots = null;
     traceInterpreterRoots(&machine, &visitor);
@@ -4025,20 +3982,8 @@ test "realm root relocation rewrites Context registries and embedder handles" {
     context.exception = Value.obj(&old_objects[17]);
     try context.env.put("__gc_relocation_context_root__", Value.obj(&old_objects[5]));
 
-    var microtask_items = [_]promise.Microtask{.{
-        .kind = .callback,
-        .reaction = undefined,
-        .argument = Value.undef(),
-        .fulfilled = false,
-        .callback = Value.obj(&old_objects[6]),
-    }};
-    var next_tick_items = [_]promise.Microtask{.{
-        .kind = .callback,
-        .reaction = undefined,
-        .argument = Value.undef(),
-        .fulfilled = false,
-        .callback = Value.obj(&old_objects[7]),
-    }};
+    var microtask_items = [_]promise.Microtask{promise.Microtask.initCallback(Value.obj(&old_objects[6]))};
+    var next_tick_items = [_]promise.Microtask{promise.Microtask.initCallback(Value.obj(&old_objects[7]))};
     const saved_microtasks = context.microtasks.items;
     const saved_microtask_head = context.microtasks.head;
     const saved_next_ticks = context.next_ticks.items;
@@ -4155,8 +4100,8 @@ test "realm root relocation rewrites Context registries and embedder handles" {
     try std.testing.expectEqual(&new_objects[4], encoded_exception_value.asObj());
     try std.testing.expectEqual(&new_objects[16], context.private_async_context.asObj());
     try std.testing.expectEqual(&new_objects[5], context.env.get("__gc_relocation_context_root__").?.asObj());
-    try std.testing.expectEqual(&new_objects[6], microtask_items[0].callback.asObj());
-    try std.testing.expectEqual(&new_objects[7], next_tick_items[0].callback.asObj());
+    try std.testing.expectEqual(&new_objects[6], microtask_items[0].payload.callback.asObj());
+    try std.testing.expectEqual(&new_objects[7], next_tick_items[0].payload.callback.asObj());
     try std.testing.expectEqual(&new_promises[0], context.unhandled_rejections.head.?);
     try std.testing.expectEqual(&new_promises[1], context.unhandled_rejections.tail.?);
     try std.testing.expectEqual(@as(usize, 2), context.unhandled_rejections.pendingLen());
@@ -6245,13 +6190,7 @@ test "microtask transfer shades its graph after the concurrent root scan" {
     const child = try allocObj(ctx.arena());
     try object.setOwn(ctx.arena(), ctx.root_shape, "child", Value.obj(child));
     var source = promise.MicrotaskQueue{};
-    try source.append(ctx.arena(), .{
-        .kind = .callback,
-        .reaction = undefined,
-        .argument = Value.undef(),
-        .fulfilled = true,
-        .callback = Value.obj(object),
-    });
+    try source.append(ctx.arena(), promise.Microtask.initCallback(Value.obj(object)));
     var transfer = promise.MicrotaskTransfer{};
     try ctx.microtasks.prepareTransfer(ctx.arena(), &transfer);
     heap.beginConcurrentMark();
@@ -6264,7 +6203,7 @@ test "microtask transfer shades its graph after the concurrent root scan" {
     while (!heap.concurrentMarkRound()) {}
     heap.finishConcurrentMark();
     try std.testing.expectEqual(baseline + 2, heap.live_cells);
-    try std.testing.expectEqual(child, transfer.pendingItems()[0].callback.asObj().getOwn("child").?.asObj());
+    try std.testing.expectEqual(child, transfer.pendingItems()[0].payload.callback.asObj().getOwn("child").?.asObj());
     var machine = ctx.interpreter();
     try promise.materializeSettlementBatches(&machine, &ctx.microtasks);
     try std.testing.expectEqual(.consumed, transfer.state);
@@ -6277,25 +6216,13 @@ test "microtask transferred backing traces and relocates only its owned suffix" 
     var old_objects: [3]Object = @splat(.{});
     var new_objects = old_objects;
     var jobs: [3]promise.Microtask = undefined;
-    for (&jobs, &old_objects) |*job, *object| job.* = .{
-        .kind = .callback,
-        .reaction = undefined,
-        .argument = Value.undef(),
-        .fulfilled = true,
-        .callback = Value.obj(object),
-    };
+    for (&jobs, &old_objects) |*job, *object| job.* = promise.Microtask.initCallback(Value.obj(object));
     var transfer = promise.MicrotaskTransfer{
         .state = .queued,
         .items = .fromOwnedSlice(&jobs),
         .head = 1,
     };
-    var descriptor = promise.Microtask{
-        .kind = .transferred_batch,
-        .reaction = undefined,
-        .argument = Value.undef(),
-        .fulfilled = true,
-        .payload = .{ .transfer = &transfer },
-    };
+    var descriptor = promise.Microtask.initTransferredBatch(&transfer);
     const Visitor = struct {
         old: *[3]Object,
         new: *[3]Object,
@@ -6316,9 +6243,9 @@ test "microtask transferred backing traces and relocates only its owned suffix" 
     traceMicrotask(descriptor, &visitor);
     try std.testing.expectEqual([_]bool{ false, true, true }, visitor.seen);
     relocateMicrotask(&descriptor, &visitor);
-    try std.testing.expectEqual(&old_objects[0], jobs[0].callback.asObj());
-    try std.testing.expectEqual(&new_objects[1], jobs[1].callback.asObj());
-    try std.testing.expectEqual(&new_objects[2], jobs[2].callback.asObj());
+    try std.testing.expectEqual(&old_objects[0], jobs[0].payload.callback.asObj());
+    try std.testing.expectEqual(&new_objects[1], jobs[1].payload.callback.asObj());
+    try std.testing.expectEqual(&new_objects[2], jobs[2].payload.callback.asObj());
     try std.testing.expectEqual(&transfer, descriptor.payload.transfer);
 }
 
@@ -6345,74 +6272,43 @@ test "gc traces only the active microtask variant" {
     var reaction_argument = Object{};
     var thenable = Object{};
     var then_fn = Object{};
-    var inactive_argument = Object{};
     var reaction_result = promise.Promise{ .gc_owned = true };
     var settlement_result = promise.Promise{ .gc_owned = true };
     var thenable_result = promise.Promise{ .gc_owned = true };
-    var inactive_result = promise.Promise{ .gc_owned = true };
 
     var reaction_marks = Recorder{};
-    traceMicrotask(.{
-        .kind = .reaction,
-        .reaction = .{ .handler = Value.obj(&reaction_handler), .result = &reaction_result },
-        .argument = Value.obj(&reaction_argument),
-        .fulfilled = true,
-        .thenable = Value.obj(&thenable),
-        .then_fn = Value.obj(&then_fn),
-        .payload = .{ .promise = &inactive_result },
-    }, &reaction_marks);
+    traceMicrotask(promise.Microtask.initReaction(
+        promise.Reaction.initPromise(Value.obj(&reaction_handler), &reaction_result),
+        Value.obj(&reaction_argument),
+        true,
+    ), &reaction_marks);
+    try std.testing.expectEqual(@as(usize, 3), reaction_marks.len);
     try std.testing.expect(reaction_marks.contains(&reaction_handler));
     try std.testing.expect(reaction_marks.contains(&reaction_argument));
     try std.testing.expect(reaction_marks.contains(&reaction_result));
-    try std.testing.expect(!reaction_marks.contains(&thenable));
-    try std.testing.expect(!reaction_marks.contains(&then_fn));
-    try std.testing.expect(!reaction_marks.contains(&inactive_result));
 
     var settlement_marks = Recorder{};
-    traceMicrotask(.{
-        .kind = .settlement_batch,
-        .reaction = undefined,
-        .argument = Value.obj(&inactive_argument),
-        .fulfilled = true,
-        .payload = .{ .promise = &settlement_result },
-    }, &settlement_marks);
+    traceMicrotask(promise.Microtask.initSettlementBatch(&settlement_result, true), &settlement_marks);
+    try std.testing.expectEqual(@as(usize, 1), settlement_marks.len);
     try std.testing.expect(settlement_marks.contains(&settlement_result));
-    try std.testing.expect(!settlement_marks.contains(&inactive_argument));
 
     var thenable_marks = Recorder{};
-    traceMicrotask(.{
-        .kind = .thenable,
-        .reaction = .{ .handler = Value.obj(&reaction_handler), .result = &inactive_result },
-        .argument = Value.obj(&inactive_argument),
-        .fulfilled = true,
-        .thenable = Value.obj(&thenable),
-        .then_fn = Value.obj(&then_fn),
-        .payload = .{ .promise = &thenable_result },
-    }, &thenable_marks);
+    traceMicrotask(promise.Microtask.initThenable(Value.obj(&thenable), Value.obj(&then_fn), &thenable_result), &thenable_marks);
+    try std.testing.expectEqual(@as(usize, 3), thenable_marks.len);
     try std.testing.expect(thenable_marks.contains(&thenable));
     try std.testing.expect(thenable_marks.contains(&then_fn));
     try std.testing.expect(thenable_marks.contains(&thenable_result));
-    try std.testing.expect(!thenable_marks.contains(&reaction_handler));
-    try std.testing.expect(!thenable_marks.contains(&inactive_argument));
-    try std.testing.expect(!thenable_marks.contains(&inactive_result));
 
     var next_tick_callback = Object{};
     var next_tick_first = Object{};
     var next_tick_second = Object{};
     const next_tick_args = [_]Value{ Value.obj(&next_tick_first), Value.obj(&next_tick_second) };
     var next_tick_marks = Recorder{};
-    traceMicrotask(.{
-        .kind = .next_tick,
-        .reaction = undefined,
-        .argument = Value.obj(&inactive_argument),
-        .fulfilled = true,
-        .job = Value.obj(&next_tick_callback),
-        .job_args = &next_tick_args,
-    }, &next_tick_marks);
+    traceMicrotask(promise.Microtask.initNextTick(Value.undef(), Value.obj(&next_tick_callback), &next_tick_args, false), &next_tick_marks);
+    try std.testing.expectEqual(@as(usize, 3), next_tick_marks.len);
     try std.testing.expect(next_tick_marks.contains(&next_tick_callback));
     try std.testing.expect(next_tick_marks.contains(&next_tick_first));
     try std.testing.expect(next_tick_marks.contains(&next_tick_second));
-    try std.testing.expect(!next_tick_marks.contains(&inactive_argument));
 }
 
 test "Wasm relocation: direct and exception-payload execution roots" {

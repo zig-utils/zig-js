@@ -7563,7 +7563,7 @@ pub const PropAttr = struct {
 /// encoding is the one proven in `nanbox.zig` / `value_nb.zig`; every call site
 /// reaches the value only through the API below (`kind`/`num`/`str`/`obj`/
 /// `boolVal`/`undef`/`nul`/`asNum`/`asStr`/`asObj`/`asBool`/`isX`).
-pub const Value = struct {
+pub const Value = extern struct {
     bits: u64,
 
     const box_mask: u64 = 0xFFF8_0000_0000_0000;
