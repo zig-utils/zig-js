@@ -6833,16 +6833,27 @@ pub const Interpreter = struct {
                 // to the super constructor DIRECTLY — its `super(...args)` does not
                 // run a user-observable spread, so a hijacked Array.prototype
                 // @@iterator is never invoked. (`args` is its rest-parameter array.)
-                const args = if (self.call_state.in_default_ctor) dblk: {
+                var super_args_buf: RootedArgBuffer = .{};
+                defer super_args_buf.deinit(self);
+                var sup_root_buf = [_]Value{if (sup_opt) |s| Value.obj(s) else Value.undef()};
+                var sup_roots = OperandRoots{ .values = &sup_root_buf, .previous = self.gc_operand_roots };
+                self.gc_operand_roots = &sup_roots;
+                defer self.gc_operand_roots = sup_roots.previous;
+                const args: []const Value = if (self.call_state.in_default_ctor) dblk: {
                     const av = self.env.get("args") orelse Value.undef();
-                    break :dblk if (av.isObject() and av.asObj().is_array) try av.asObj().internalElementsSnapshot(self.arena) else &[_]Value{};
-                } else try self.evalArgs(sc.args);
+                    if (av.isObject() and av.asObj().is_array) {
+                        try self.copyArrayElementsInto(&super_args_buf, av.asObj());
+                        break :dblk super_args_buf.slice();
+                    }
+                    break :dblk &[_]Value{};
+                } else try self.evalArgsInto(&super_args_buf, sc.args);
                 // IsConstructor(superConstructor) AFTER the arguments are evaluated.
-                const sup = sup_opt orelse return self.throwError("TypeError", "Super constructor null is not a constructor");
-                if (!isConstructorValue(Value.obj(sup))) return self.throwError("TypeError", "Super constructor is not a constructor");
+                if (sup_opt == null) return self.throwError("TypeError", "Super constructor null is not a constructor");
+                const sup_val = sup_root_buf[0];
+                if (!isConstructorValue(sup_val)) return self.throwError("TypeError", "Super constructor is not a constructor");
                 // Construct the superclass with the most-derived class as NewTarget,
                 // so the produced object's prototype is the derived class's.
-                const sup_ret = try self.constructNT(Value.obj(sup), args, self.new_target);
+                const sup_ret = try self.constructNT(sup_val, args, self.new_target);
                 // BindThisValue: `super()` initializes `this` exactly once — a
                 // second call (after the construct's side effects) is a ReferenceError.
                 if (self.this_cell) |c| {
@@ -10151,26 +10162,110 @@ pub const Interpreter = struct {
         return self.tempRoot(class_root, class_val);
     }
 
-    fn evalArgs(self: *Interpreter, arg_nodes: []*Node) EvalError![]Value {
-        // Fast path: no spreads → fixed-size slice.
-        var has_spread = false;
-        for (arg_nodes) |an| {
-            if (an.* == .spread) has_spread = true;
+    const RootedArgBuffer = struct {
+        stack: [8]Value = undefined,
+        heap: std.ArrayListUnmanaged(Value) = .empty,
+        heap_alloc: ?std.mem.Allocator = null,
+        roots: OperandRoots = .{ .values = &.{}, .previous = null },
+        registered: bool = false,
+
+        fn begin(buf: *RootedArgBuffer, self: *Interpreter) void {
+            buf.roots = .{ .values = &.{}, .previous = self.gc_operand_roots };
+            self.gc_operand_roots = &buf.roots;
+            buf.registered = true;
         }
-        if (!has_spread) {
-            const args = try self.arena.alloc(Value, arg_nodes.len);
-            for (arg_nodes, 0..) |an, i| args[i] = try self.eval(an);
-            return args;
-        }
-        var list: std.ArrayListUnmanaged(Value) = .empty;
-        for (arg_nodes) |an| {
-            if (an.* == .spread) {
-                try self.spreadInto(&list, try self.eval(an.spread));
-            } else {
-                try list.append(self.arena, try self.eval(an));
+
+        fn deinit(buf: *RootedArgBuffer, self: *Interpreter) void {
+            if (buf.registered) {
+                self.gc_operand_roots = buf.roots.previous;
+                buf.registered = false;
+            }
+            if (buf.heap_alloc) |alloc| {
+                buf.heap.deinit(alloc);
+                buf.heap_alloc = null;
             }
         }
-        return list.items;
+
+        fn slice(buf: *const RootedArgBuffer) []const Value {
+            return buf.roots.values;
+        }
+    };
+
+    fn copyArrayElementsInto(self: *Interpreter, buf: *RootedArgBuffer, obj: *value.Object) EvalError!void {
+        buf.begin(self);
+        const locked = obj.lockElements();
+        const items = obj.elementsItems();
+        if (items.len <= buf.stack.len) {
+            @memcpy(buf.stack[0..items.len], items);
+            obj.unlockElements(locked);
+            buf.roots.values = buf.stack[0..items.len];
+            return;
+        }
+        const alloc = gc_mod.temporaryAllocator(self.arena);
+        buf.heap_alloc = alloc;
+        const needed = items.len;
+        obj.unlockElements(locked);
+        try buf.heap.ensureTotalCapacity(alloc, needed);
+        while (true) {
+            const relocked = obj.lockElements();
+            const cur = obj.elementsItems();
+            if (buf.heap.capacity >= cur.len) {
+                buf.heap.clearRetainingCapacity();
+                buf.heap.appendSliceAssumeCapacity(cur);
+                obj.unlockElements(relocked);
+                buf.roots.values = buf.heap.items;
+                return;
+            }
+            const next_need = cur.len;
+            obj.unlockElements(relocked);
+            try buf.heap.ensureTotalCapacity(alloc, next_need);
+        }
+    }
+
+    fn evalArgsInto(self: *Interpreter, buf: *RootedArgBuffer, arg_nodes: []*Node) EvalError![]const Value {
+        buf.begin(self);
+        if (arg_nodes.len == 0) return &.{};
+        var has_spread = false;
+        for (arg_nodes) |an| {
+            if (an.* == .spread) {
+                has_spread = true;
+                break;
+            }
+        }
+        if (!has_spread and arg_nodes.len <= buf.stack.len) {
+            for (arg_nodes, 0..) |an, i| {
+                buf.stack[i] = try self.eval(an);
+                buf.roots.values = buf.stack[0 .. i + 1];
+            }
+            return buf.roots.values;
+        }
+        const alloc = gc_mod.temporaryAllocator(self.arena);
+        buf.heap_alloc = alloc;
+        if (!has_spread) {
+            try buf.heap.ensureTotalCapacity(alloc, arg_nodes.len);
+            for (arg_nodes) |an| {
+                buf.heap.appendAssumeCapacity(try self.eval(an));
+                buf.roots.values = buf.heap.items;
+            }
+            return buf.roots.values;
+        }
+        const RootedSink = struct {
+            buf: *RootedArgBuffer,
+            allocator: std.mem.Allocator,
+            fn add(sink: @This(), _: *Interpreter, item: Value) EvalError!void {
+                try sink.buf.heap.append(sink.allocator, item);
+                sink.buf.roots.values = sink.buf.heap.items;
+            }
+        };
+        for (arg_nodes) |an| {
+            if (an.* == .spread) {
+                try self.spreadEach(try self.eval(an.spread), RootedSink{ .buf = buf, .allocator = alloc });
+            } else {
+                try buf.heap.append(alloc, try self.eval(an));
+                buf.roots.values = buf.heap.items;
+            }
+        }
+        return buf.roots.values;
     }
 
     /// Expand an iterable into `list` for `...spread`. The full iterator protocol
@@ -10323,7 +10418,7 @@ pub const Interpreter = struct {
         if (tail_position and !direct_eval) {
             self.tree_tail_call = .{
                 .callee = callee,
-                .args = args,
+                .args = if (args.len == 0) &.{} else try self.arena.dupe(Value, args),
                 .this_value = this_value,
                 .site = site,
                 .resolved_method_name = resolved_method_name,
@@ -10351,28 +10446,43 @@ pub const Interpreter = struct {
                 // throws for calling undefined. Do not leak OptShortCircuit past
                 // the wrapper or accidentally retain the pre-short-circuit base.
                 if (optional) return error.OptShortCircuit;
-                return self.finishEvaluatedCall(Value.undef(), try self.evalArgs(arg_nodes), Value.undef(), site, tail_position, false, null);
+                var arg_buf: RootedArgBuffer = .{};
+                defer arg_buf.deinit(self);
+                const args = try self.evalArgsInto(&arg_buf, arg_nodes);
+                return self.finishEvaluatedCall(Value.undef(), args, Value.undef(), site, tail_position, false, null);
             }
-            const recv = recv_opt.?;
+            var call_slots = [_]Value{ recv_opt.?, Value.undef() };
+            var call_roots = OperandRoots{ .values = &call_slots, .previous = self.gc_operand_roots };
+            self.gc_operand_roots = &call_roots;
+            defer self.gc_operand_roots = call_roots.previous;
             const key = try self.memberKey(m.property, m.computed);
             if (optional) {
-                const method = try self.getPropertyAtSite(recv, key, .{ .source = m.source });
+                const method = try self.getPropertyAtSite(call_slots[0], key, .{ .source = m.source });
                 if (method.isNull() or method.isUndefined()) return error.OptShortCircuit;
-                return self.finishEvaluatedCall(method, try self.evalArgs(arg_nodes), recv, site, tail_position, false, null);
+                call_slots[1] = method;
+                var arg_buf: RootedArgBuffer = .{};
+                defer arg_buf.deinit(self);
+                const args = try self.evalArgsInto(&arg_buf, arg_nodes);
+                return self.finishEvaluatedCall(call_slots[1], args, call_slots[0], site, tail_position, false, null);
             }
             // Evaluate the MemberExpression's Get before its Arguments. Keep the
             // resolved value so an accessor/proxy is observed exactly once.
-            const method = try self.getPropertyAtSite(recv, key, .{ .source = m.source });
-            const args = try self.evalArgs(arg_nodes);
-            return self.finishEvaluatedCall(method, args, recv, site, tail_position, false, key);
+            call_slots[1] = try self.getPropertyAtSite(call_slots[0], key, .{ .source = m.source });
+            var arg_buf: RootedArgBuffer = .{};
+            defer arg_buf.deinit(self);
+            const args = try self.evalArgsInto(&arg_buf, arg_nodes);
+            return self.finishEvaluatedCall(call_slots[1], args, call_slots[0], site, tail_position, false, key);
         }
         // Method call `obj.m(...)`: evaluate the receiver once so it can both
         // resolve the method and bind `this`. Array/string builtins (push,
         // pop, ...) that aren't own properties are dispatched here too.
         if (callee_node.* == .member) {
             const m = callee_node.member;
-            const recv = try self.eval(m.object);
-            if (m.optional and (recv.isNull() or recv.isUndefined())) return error.OptShortCircuit;
+            var call_slots = [_]Value{ try self.eval(m.object), Value.undef() };
+            var call_roots = OperandRoots{ .values = &call_slots, .previous = self.gc_operand_roots };
+            self.gc_operand_roots = &call_roots;
+            defer self.gc_operand_roots = call_roots.previous;
+            if (m.optional and (call_slots[0].isNull() or call_slots[0].isUndefined())) return error.OptShortCircuit;
             // Evaluate a computed key's EXPRESSION now, but defer ToPropertyKey (its
             // toString/valueOf) until after RequireObjectCoercible — a nullish
             // receiver throws before the key's toString runs, matching the read path
@@ -10382,21 +10492,27 @@ pub const Interpreter = struct {
             // the base, so a nullish receiver throws BEFORE the arguments are
             // evaluated — `o.bar.gar(foo())` must not run `foo()` when `o.bar` is
             // undefined.
-            if (recv.isNull() or recv.isUndefined())
-                return throwNotAnObject(self, recv, .{ .source = m.source });
+            if (call_slots[0].isNull() or call_slots[0].isUndefined())
+                return throwNotAnObject(self, call_slots[0], .{ .source = m.source });
             const key = if (kv) |k| try self.keyOf(k) else m.property;
             // `recv.m?.(...)`: short-circuit if the method itself is nullish.
             if (optional) {
-                const method = try self.getPropertyAtSite(recv, key, .{ .source = m.source });
+                const method = try self.getPropertyAtSite(call_slots[0], key, .{ .source = m.source });
                 if (method.isNull() or method.isUndefined()) return error.OptShortCircuit;
-                return self.finishEvaluatedCall(method, try self.evalArgs(arg_nodes), recv, site, tail_position, false, null);
+                call_slots[1] = method;
+                var arg_buf: RootedArgBuffer = .{};
+                defer arg_buf.deinit(self);
+                const args = try self.evalArgsInto(&arg_buf, arg_nodes);
+                return self.finishEvaluatedCall(call_slots[1], args, call_slots[0], site, tail_position, false, null);
             }
             // Evaluate the MemberExpression's Get before its Arguments (ECMA-262
             // EvaluateCall), then retain that exact reference through argument
             // expansion. Re-reading here would duplicate getters/proxy traps.
-            const method = try self.getPropertyAtSite(recv, key, .{ .source = m.source });
-            const args = try self.evalArgs(arg_nodes);
-            return self.finishEvaluatedCall(method, args, recv, site, tail_position, false, key);
+            call_slots[1] = try self.getPropertyAtSite(call_slots[0], key, .{ .source = m.source });
+            var arg_buf: RootedArgBuffer = .{};
+            defer arg_buf.deinit(self);
+            const args = try self.evalArgsInto(&arg_buf, arg_nodes);
+            return self.finishEvaluatedCall(call_slots[1], args, call_slots[0], site, tail_position, false, key);
         }
         // `super.m(args)`: look the method up on the home object's prototype,
         // but invoke it with the current `this`.
@@ -10410,9 +10526,14 @@ pub const Interpreter = struct {
             const parent = home.protoAtomic() orelse
                 return self.throwError("TypeError", "no superclass method");
             const key = if (key_val) |kv| try self.keyOf(kv) else sm.property;
-            const method = try self.getProperty(Value.obj(parent), key);
-            const args = try self.evalArgs(arg_nodes);
-            return self.finishEvaluatedCall(method, args, self.this_value, site, tail_position, false, null);
+            var method_slots = [_]Value{try self.getProperty(Value.obj(parent), key)};
+            var method_roots = OperandRoots{ .values = &method_slots, .previous = self.gc_operand_roots };
+            self.gc_operand_roots = &method_roots;
+            defer self.gc_operand_roots = method_roots.previous;
+            var arg_buf: RootedArgBuffer = .{};
+            defer arg_buf.deinit(self);
+            const args = try self.evalArgsInto(&arg_buf, arg_nodes);
+            return self.finishEvaluatedCall(method_slots[0], args, self.this_value, site, tail_position, false, null);
         }
         // A bare identifier carries its exact WithBaseObject out of the same
         // ResolveBinding/GetValue operation. Root both Values across argument
@@ -10428,7 +10549,9 @@ pub const Interpreter = struct {
         defer self.restoreTempRoots(with_base_root);
         const callee = self.tempRoot(callee_root, resolved.value);
         if (optional and (callee.isNull() or callee.isUndefined())) return error.OptShortCircuit;
-        const args = try self.evalArgs(arg_nodes);
+        var arg_buf: RootedArgBuffer = .{};
+        defer arg_buf.deinit(self);
+        const args = try self.evalArgsInto(&arg_buf, arg_nodes);
         const rooted_callee = self.tempRoot(callee_root, resolved.value);
         const rooted_with_base = self.tempRoot(with_base_root, resolved.with_base);
         // A direct eval requires the callee to be THIS realm's %eval% intrinsic.
@@ -10765,21 +10888,54 @@ pub const Interpreter = struct {
     /// (and Reflect.apply). `undefined`/`null` → empty; a non-object throws; an
     /// object is read by `length` (ToLength) and indices 0..length via [[Get]],
     /// so a real array-like (e.g. `arguments`) works, not only a dense array.
-    fn argListFromArrayLike(self: *Interpreter, v: Value) EvalError![]const Value {
+    fn argListFromArrayLikeInto(self: *Interpreter, buf: *RootedArgBuffer, v: Value) EvalError![]const Value {
+        buf.begin(self);
         if (v.isUndefined() or v.isNull()) return &.{};
         if (!builtins.isRealObject(v)) return self.throwError("TypeError", "CreateListFromArrayLike called on non-object");
-        const o = v.asObj();
-        const len = toLen((try self.toPrimitive(try self.getProperty(v, "length"), .number)).toNumber());
+        var v_slot = [_]Value{v};
+        var v_roots = OperandRoots{ .values = &v_slot, .previous = self.gc_operand_roots };
+        self.gc_operand_roots = &v_roots;
+        defer self.gc_operand_roots = v_roots.previous;
+        const len = toLen((try self.toPrimitive(try self.getProperty(v_slot[0], "length"), .number)).toNumber());
         if (len > (1 << 24)) return self.throwError("RangeError", "argument list too large");
+        if (len == 0) return &.{};
+        const o = v_slot[0].asObj();
         // Dense fast path for a plain array with no accessors.
         if (o.is_array) {
-            if (try o.packedDenseElementsSnapshot(self.arena)) |items| {
-                if (len <= items.len) return items[0..len];
+            const tmp_alloc = gc_mod.temporaryAllocator(self.arena);
+            if (try o.packedDenseElementsSnapshot(tmp_alloc)) |items| {
+                defer tmp_alloc.free(items);
+                if (len <= items.len) {
+                    if (len <= buf.stack.len) {
+                        @memcpy(buf.stack[0..len], items[0..len]);
+                        buf.roots.values = buf.stack[0..len];
+                    } else {
+                        buf.heap_alloc = tmp_alloc;
+                        try buf.heap.appendSlice(tmp_alloc, items[0..len]);
+                        buf.roots.values = buf.heap.items;
+                    }
+                    return buf.roots.values;
+                }
             }
         }
-        const buf = try self.arena.alloc(Value, len);
-        for (buf, 0..) |*slot, i| slot.* = try self.getProperty(v, try std.fmt.allocPrint(self.arena, "{d}", .{i}));
-        return buf;
+        var idx_buf: [24]u8 = undefined;
+        if (len <= buf.stack.len) {
+            for (0..len) |i| {
+                const key = std.fmt.bufPrint(&idx_buf, "{d}", .{i}) catch unreachable;
+                buf.stack[i] = try self.getProperty(v_slot[0], key);
+                buf.roots.values = buf.stack[0 .. i + 1];
+            }
+            return buf.roots.values;
+        }
+        const alloc = gc_mod.temporaryAllocator(self.arena);
+        buf.heap_alloc = alloc;
+        try buf.heap.ensureTotalCapacity(alloc, len);
+        for (0..len) |i| {
+            const key = std.fmt.bufPrint(&idx_buf, "{d}", .{i}) catch unreachable;
+            buf.heap.appendAssumeCapacity(try self.getProperty(v_slot[0], key));
+            buf.roots.values = buf.heap.items;
+        }
+        return buf.roots.values;
     }
 
     fn createBound(self: *Interpreter, target: *value.Object, this: Value, bound_args: []const Value) EvalError!*value.Object {
@@ -11756,9 +11912,14 @@ pub const Interpreter = struct {
     /// reference for `instanceof`) and may override it by explicitly returning
     /// an object.
     fn evalNew(self: *Interpreter, callee_node: *Node, arg_nodes: []*Node, site: EvaluationSite) EvalError!Value {
-        const callee = try self.eval(callee_node);
-        const args = try self.evalArgs(arg_nodes);
-        return self.constructAtSite(callee, args, site);
+        var callee_slot = [_]Value{try self.eval(callee_node)};
+        var callee_roots = OperandRoots{ .values = &callee_slot, .previous = self.gc_operand_roots };
+        self.gc_operand_roots = &callee_roots;
+        defer self.gc_operand_roots = callee_roots.previous;
+        var arg_buf: RootedArgBuffer = .{};
+        defer arg_buf.deinit(self);
+        const args = try self.evalArgsInto(&arg_buf, arg_nodes);
+        return self.constructAtSite(callee_slot[0], args, site);
     }
 
     /// Construct an instance from `callee` with already-evaluated `args`. Shared
@@ -12133,7 +12294,7 @@ pub const Interpreter = struct {
     /// Like `toStringWtf8`, but publishes the coerced String cell into an
     /// active `OperandRoots` slot before borrowing its WTF-8 bytes so a later
     /// callback or allocation cannot collect the backing cell (#1137).
-    fn toStringWtf8RootedIn(self: *Interpreter, allocator: std.mem.Allocator, v: Value, slot: *Value) EvalError![]const u8 {
+    pub fn toStringWtf8RootedIn(self: *Interpreter, allocator: std.mem.Allocator, v: Value, slot: *Value) EvalError![]const u8 {
         const s = try self.toStringValue(v);
         slot.* = s;
         return try s.asWtf8(allocator);
@@ -14627,7 +14788,7 @@ pub const Interpreter = struct {
     /// returns bytes the caller copies into a String value. The caller
     /// `deinit`s it once the value exists; in an arena-only interpreter it
     /// degrades to the execution arena's own lifetime, as before.
-    fn stringScratch(self: *Interpreter) std.heap.ArenaAllocator {
+    pub fn stringScratch(self: *Interpreter) std.heap.ArenaAllocator {
         return .init(gc_mod.temporaryAllocator(self.arena));
     }
 
@@ -18416,7 +18577,7 @@ pub const Interpreter = struct {
             .string => {
                 const s = val.asStr();
                 if (i >= s.len) return Value.undef();
-                return try Value.strOwned(self.arena, try self.arena.dupe(u8, s[i .. i + 1]));
+                return try Value.strAlloc(self.arena, s[i .. i + 1]);
             },
             else => return self.throwError("TypeError", "value is not iterable"),
         }
@@ -20223,9 +20384,14 @@ pub const Interpreter = struct {
                             return try self.callValueWithThis(recv, if (args.len > 1) args[1..] else &.{}, t);
                         }
                         if (eq(name, "apply")) {
-                            const t: Value = if (args.len > 0) args[0] else Value.undef();
-                            const list = try self.argListFromArrayLike(if (args.len > 1) args[1] else Value.undef());
-                            return try self.callValueWithThis(recv, list, t);
+                            var apply_slots = [_]Value{ recv, if (args.len > 0) args[0] else Value.undef() };
+                            var apply_roots = OperandRoots{ .values = &apply_slots, .previous = self.gc_operand_roots };
+                            self.gc_operand_roots = &apply_roots;
+                            defer self.gc_operand_roots = apply_roots.previous;
+                            var arg_buf: RootedArgBuffer = .{};
+                            defer arg_buf.deinit(self);
+                            const list = try self.argListFromArrayLikeInto(&arg_buf, if (args.len > 1) args[1] else Value.undef());
+                            return try self.callValueWithThis(apply_slots[0], list, apply_slots[1]);
                         }
                         if (eq(name, "bind")) {
                             return try self.makeBound(o, if (args.len > 0) args[0] else Value.undef(), if (args.len > 1) args[1..] else &.{});
@@ -22521,7 +22687,13 @@ pub const Interpreter = struct {
             // ToString(searchString) precedes ToInteger(position), and each runs
             // the argument's valueOf/toString (so an abrupt completion in either
             // propagates in spec order).
-            const sub = try self.toStringWtf8(arg0(args));
+            var sub_slot = [_]Value{Value.undef()};
+            var sub_roots = OperandRoots{ .values = &sub_slot, .previous = self.gc_operand_roots };
+            self.gc_operand_roots = &sub_roots;
+            defer self.gc_operand_roots = sub_roots.previous;
+            var sub_scratch = self.stringScratch();
+            defer sub_scratch.deinit();
+            const sub = try self.toStringWtf8RootedIn(sub_scratch.allocator(), arg0(args), &sub_slot[0]);
             // ECMA-262 String.prototype.indexOf steps 5–10: both `start` and
             // StringIndexOf are defined over UTF-16 code units.
             const len = stringLengthForAccess(s, s_ascii, s_cell);
@@ -22530,7 +22702,13 @@ pub const Interpreter = struct {
         }
         if (eq(name, "includes")) {
             if (try self.isRegExp(arg0(args))) return self.throwError("TypeError", "First argument to String.prototype.includes must not be a regular expression");
-            const sub = try self.toStringWtf8(arg0(args));
+            var sub_slot = [_]Value{Value.undef()};
+            var sub_roots = OperandRoots{ .values = &sub_slot, .previous = self.gc_operand_roots };
+            self.gc_operand_roots = &sub_roots;
+            defer self.gc_operand_roots = sub_roots.previous;
+            var sub_scratch = self.stringScratch();
+            defer sub_scratch.deinit();
+            const sub = try self.toStringWtf8RootedIn(sub_scratch.allocator(), arg0(args), &sub_slot[0]);
             // ECMA-262 String.prototype.includes steps 7–10: positions and
             // StringIndexOf operate on UTF-16 code units, not backing bytes.
             const len = stringLengthForAccess(s, s_ascii, s_cell);
@@ -22539,7 +22717,13 @@ pub const Interpreter = struct {
         }
         if (eq(name, "startsWith")) {
             if (try self.isRegExp(arg0(args))) return self.throwError("TypeError", "First argument to String.prototype.startsWith must not be a regular expression");
-            const sub = try self.toStringWtf8(arg0(args));
+            var sub_slot = [_]Value{Value.undef()};
+            var sub_roots = OperandRoots{ .values = &sub_slot, .previous = self.gc_operand_roots };
+            self.gc_operand_roots = &sub_roots;
+            defer self.gc_operand_roots = sub_roots.previous;
+            var sub_scratch = self.stringScratch();
+            defer sub_scratch.deinit();
+            const sub = try self.toStringWtf8RootedIn(sub_scratch.allocator(), arg0(args), &sub_slot[0]);
             // ECMA-262 String.prototype.startsWith steps 7–15: `start` and the
             // extracted substring are UTF-16 code-unit boundaries.
             const len = stringLengthForAccess(s, s_ascii, s_cell);
@@ -22553,7 +22737,13 @@ pub const Interpreter = struct {
         }
         if (eq(name, "endsWith")) {
             if (try self.isRegExp(arg0(args))) return self.throwError("TypeError", "First argument to String.prototype.endsWith must not be a regular expression");
-            const sub = try self.toStringWtf8(arg0(args));
+            var sub_slot = [_]Value{Value.undef()};
+            var sub_roots = OperandRoots{ .values = &sub_slot, .previous = self.gc_operand_roots };
+            self.gc_operand_roots = &sub_roots;
+            defer self.gc_operand_roots = sub_roots.previous;
+            var sub_scratch = self.stringScratch();
+            defer sub_scratch.deinit();
+            const sub = try self.toStringWtf8RootedIn(sub_scratch.allocator(), arg0(args), &sub_slot[0]);
             // ECMA-262 String.prototype.endsWith steps 7–14: compute the
             // candidate substring entirely in UTF-16 code-unit space.
             const len = stringLengthForAccess(s, s_ascii, s_cell);
@@ -22644,7 +22834,7 @@ pub const Interpreter = struct {
                         q = m_start + 1;
                         continue;
                     }
-                    try out.append(try Value.strOwned(self.arena, try self.arena.dupe(u8, s[p..m_start])));
+                    try out.append(try Value.strAlloc(self.arena, s[p..m_start]));
                     if (out.len() >= lim) return out.value();
                     for (0..m.captures.len) |ci| {
                         try out.append(try self.captureVal(m, ci));
@@ -22653,10 +22843,16 @@ pub const Interpreter = struct {
                     p = m_end;
                     q = if (m_end > m_start) m_end else m_end + 1;
                 }
-                try out.append(try Value.strOwned(self.arena, try self.arena.dupe(u8, s[p..])));
+                try out.append(try Value.strAlloc(self.arena, s[p..]));
                 return out.value();
             }
-            const sep = try self.toStringWtf8(args[0]);
+            var sep_slot = [_]Value{Value.undef()};
+            var sep_roots = OperandRoots{ .values = &sep_slot, .previous = self.gc_operand_roots };
+            self.gc_operand_roots = &sep_roots;
+            defer self.gc_operand_roots = sep_roots.previous;
+            var sep_scratch = self.stringScratch();
+            defer sep_scratch.deinit();
+            const sep = try self.toStringWtf8RootedIn(sep_scratch.allocator(), args[0], &sep_slot[0]);
             if (lim == 0) return out.value();
             if (sep.len == 0) {
                 // Empty separator splits into individual UTF-16 code units (an
@@ -22683,7 +22879,7 @@ pub const Interpreter = struct {
                 var it = std.mem.splitSequence(u8, s, sep);
                 while (it.next()) |part| {
                     if (out.len() >= lim) return out.value();
-                    try out.append(try Value.strOwned(self.arena, try self.arena.dupe(u8, part)));
+                    try out.append(try Value.strAlloc(self.arena, part));
                 }
                 return out.value();
             }
@@ -22693,6 +22889,7 @@ pub const Interpreter = struct {
             const s_len = stringLengthForAccess(s, s_ascii, s_cell);
             const sep_len = utf16LenOfString(sep);
             const scratch = self.scratch_allocator orelse self.arena;
+            const part_alloc = gc_mod.temporaryAllocator(self.arena);
             var positions = try self.stringMatchPositionsUtf16(s, sep, s_len, s_ascii, lim);
             defer positions.deinit(scratch);
             var search_start: usize = 0;
@@ -22700,14 +22897,16 @@ pub const Interpreter = struct {
             for (positions.items) |compact_position| {
                 const position: usize = compact_position;
                 var part: std.ArrayListUnmanaged(u8) = .empty;
-                try appendUtf16SliceFrom(&part, self.arena, s, &slice_cursor, search_start, position);
-                try out.append(try Value.strOwned(self.arena, try part.toOwnedSlice(self.arena)));
+                errdefer part.deinit(part_alloc);
+                try appendUtf16SliceFrom(&part, part_alloc, s, &slice_cursor, search_start, position);
+                try out.append(try Value.strOwned(part_alloc, try part.toOwnedSlice(part_alloc)));
                 if (out.len() >= lim) return out.value();
                 search_start = position + sep_len;
             }
             var tail: std.ArrayListUnmanaged(u8) = .empty;
-            try appendUtf16SliceFrom(&tail, self.arena, s, &slice_cursor, search_start, s_len);
-            try out.append(try Value.strOwned(self.arena, try tail.toOwnedSlice(self.arena)));
+            errdefer tail.deinit(part_alloc);
+            try appendUtf16SliceFrom(&tail, part_alloc, s, &slice_cursor, search_start, s_len);
+            try out.append(try Value.strOwned(part_alloc, try tail.toOwnedSlice(part_alloc)));
             return out.value();
         }
         if (eq(name, "at")) {
@@ -22944,7 +23143,13 @@ pub const Interpreter = struct {
             // ToString(searchString) then ToNumber(position): a NaN position
             // (incl. the default `undefined`) searches the whole string; otherwise
             // the match must start at or before the clamped position.
-            const sub = try self.toStringWtf8(arg0(args));
+            var sub_slot = [_]Value{Value.undef()};
+            var sub_roots = OperandRoots{ .values = &sub_slot, .previous = self.gc_operand_roots };
+            self.gc_operand_roots = &sub_roots;
+            defer self.gc_operand_roots = sub_roots.previous;
+            var sub_scratch = self.stringScratch();
+            defer sub_scratch.deinit();
+            const sub = try self.toStringWtf8RootedIn(sub_scratch.allocator(), arg0(args), &sub_slot[0]);
             // `position` and the returned index are UTF-16 code-unit offsets.
             const cu_len = stringLengthForAccess(s, s_ascii, s_cell);
             const np = try self.toNumberV(arg(args, 1));
@@ -23125,7 +23330,7 @@ pub const Interpreter = struct {
     /// in the match (an unmatched optional), else its matched substring.
     fn captureVal(self: *Interpreter, m: regex.Match, i: usize) EvalError!Value {
         if (i < m.captures_present.len and !m.captures_present[i]) return Value.undef();
-        return try Value.strOwned(self.arena, try self.arena.dupe(u8, m.captures[i]));
+        return try Value.strAlloc(self.arena, m.captures[i]);
     }
 
     /// The `groups` object for a match — `{ name: capture }` for each named
@@ -23137,7 +23342,7 @@ pub const Interpreter = struct {
         o.setProtoAtomic(null); // RegExpBuiltinExec: the groups object is ObjectCreate(null)
         for (re.named_capture_list) |entry| {
             const v: Value = if (re.getNamedCapture(&m, entry.name)) |capture|
-                try Value.strOwned(self.arena, try self.arena.dupe(u8, capture))
+                try Value.strAlloc(self.arena, capture)
             else
                 Value.undef();
             try self.setProp(o, entry.name, v);
@@ -26675,18 +26880,51 @@ fn reflectGetProtoFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
 /// `length` + indexed properties (a throwing `length`/index getter propagates);
 /// a non-object is a TypeError. Packed real arrays take a locked snapshot fast
 /// path; holes/sparse tails/accessor indices fall back to observable `[[Get]]`.
-fn createListFromArrayLike(self: *Interpreter, v: Value) EvalError![]const Value {
+fn createListFromArrayLikeInto(self: *Interpreter, buf: *Interpreter.RootedArgBuffer, v: Value) EvalError![]const Value {
+    buf.begin(self);
     if (!builtins.isRealObject(v)) return self.throwError("TypeError", "Reflect: arguments list is not an object");
-    const len = toLen((try self.toPrimitive(try self.getProperty(v, "length"), .number)).toNumber());
+    var v_slot = [_]Value{v};
+    var v_roots = OperandRoots{ .values = &v_slot, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &v_roots;
+    defer self.gc_operand_roots = v_roots.previous;
+    const len = toLen((try self.toPrimitive(try self.getProperty(v_slot[0], "length"), .number)).toNumber());
     if (len > (1 << 22)) return self.throwError("RangeError", "arguments list is too large");
-    if (v.asObj().is_array) {
-        if (try v.asObj().packedDenseElementsSnapshot(self.arena)) |items| {
-            if (len <= items.len) return items[0..len];
+    if (len == 0) return &.{};
+    if (v_slot[0].asObj().is_array) {
+        const tmp_alloc = gc_mod.temporaryAllocator(self.arena);
+        if (try v_slot[0].asObj().packedDenseElementsSnapshot(tmp_alloc)) |items| {
+            defer tmp_alloc.free(items);
+            if (len <= items.len) {
+                if (len <= buf.stack.len) {
+                    @memcpy(buf.stack[0..len], items[0..len]);
+                    buf.roots.values = buf.stack[0..len];
+                } else {
+                    buf.heap_alloc = tmp_alloc;
+                    try buf.heap.appendSlice(tmp_alloc, items[0..len]);
+                    buf.roots.values = buf.heap.items;
+                }
+                return buf.roots.values;
+            }
         }
     }
-    const buf = try self.arena.alloc(Value, len);
-    for (buf, 0..) |*slot, i| slot.* = try self.getProperty(v, try std.fmt.allocPrint(self.arena, "{d}", .{i}));
-    return buf;
+    var idx_buf: [24]u8 = undefined;
+    if (len <= buf.stack.len) {
+        for (0..len) |i| {
+            const key = std.fmt.bufPrint(&idx_buf, "{d}", .{i}) catch unreachable;
+            buf.stack[i] = try self.getProperty(v_slot[0], key);
+            buf.roots.values = buf.stack[0 .. i + 1];
+        }
+        return buf.roots.values;
+    }
+    const alloc = gc_mod.temporaryAllocator(self.arena);
+    buf.heap_alloc = alloc;
+    try buf.heap.ensureTotalCapacity(alloc, len);
+    for (0..len) |i| {
+        const key = std.fmt.bufPrint(&idx_buf, "{d}", .{i}) catch unreachable;
+        buf.heap.appendAssumeCapacity(try self.getProperty(v_slot[0], key));
+        buf.roots.values = buf.heap.items;
+    }
+    return buf.roots.values;
 }
 
 fn reflectApplyFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -26695,8 +26933,14 @@ fn reflectApplyFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
     const target = if (args.len > 0) args[0] else Value.undef();
     if (!target.isCallable()) return self.throwError("TypeError", "Reflect.apply requires the first argument be a function");
     const this_arg = if (args.len > 1) args[1] else Value.undef();
-    const list = try createListFromArrayLike(self, if (args.len > 2) args[2] else Value.undef());
-    return self.callValueWithThis(target, list, this_arg);
+    var op_slots = [_]Value{ target, this_arg };
+    var op_roots = OperandRoots{ .values = &op_slots, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &op_roots;
+    defer self.gc_operand_roots = op_roots.previous;
+    var arg_buf: Interpreter.RootedArgBuffer = .{};
+    defer arg_buf.deinit(self);
+    const list = try createListFromArrayLikeInto(self, &arg_buf, if (args.len > 2) args[2] else Value.undef());
+    return self.callValueWithThis(op_slots[0], list, op_slots[1]);
 }
 
 fn reflectConstructFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -26708,9 +26952,15 @@ fn reflectConstructFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
     // `isConstructor` harness probes via `Reflect.construct(fn, [], target)`.
     if (args.len > 2 and !isConstructorValue(args[2]))
         return self.throwError("TypeError", "Reflect.construct newTarget is not a constructor");
-    const list = try createListFromArrayLike(self, if (args.len > 1) args[1] else Value.undef());
     const new_target = if (args.len > 2) args[2] else target;
-    return self.constructNT(target, list, new_target);
+    var op_slots = [_]Value{ target, new_target };
+    var op_roots = OperandRoots{ .values = &op_slots, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &op_roots;
+    defer self.gc_operand_roots = op_roots.previous;
+    var arg_buf: Interpreter.RootedArgBuffer = .{};
+    defer arg_buf.deinit(self);
+    const list = try createListFromArrayLikeInto(self, &arg_buf, if (args.len > 1) args[1] else Value.undef());
+    return self.constructNT(op_slots[0], list, op_slots[1]);
 }
 
 /// `Reflect.getOwnPropertyDescriptor(target, key)` — like the Object.* form but
@@ -29959,7 +30209,12 @@ fn dispOnlyAsyncSentinels(entries: []const Value) bool {
 
 const DispStart = struct {
     entries: []Value,
+    entries_alloc: std.mem.Allocator,
     needs_tick: bool,
+
+    fn deinit(self: DispStart) void {
+        self.entries_alloc.free(self.entries);
+    }
 };
 
 /// Atomically publish disposed state and detach a resource snapshot.
@@ -29969,46 +30224,59 @@ fn dispStartDispose(self: *Interpreter, o: *value.Object, is_async: bool) EvalEr
     defer o.unlockElements(elements_locked_17);
     if (dispDisposed(o)) return null;
     const res = o.getOwn("\x00ds_res").?.asObj();
-    const entries = try res.internalElementsSnapshot(self.arena);
+    const entries_alloc = gc_mod.temporaryAllocator(self.arena);
+    const entries = try res.internalElementsSnapshot(entries_alloc);
+    errdefer entries_alloc.free(entries);
     const needs_tick = is_async and dispOnlyAsyncSentinels(entries);
     try dsHidden(self, o, "\x00ds_done", Value.boolVal(true));
     res.clearElementsRetainingCapacity();
-    return .{ .entries = entries, .needs_tick = needs_tick };
+    return .{ .entries = entries, .entries_alloc = entries_alloc, .needs_tick = needs_tick };
 }
 
 /// Run a stack's disposal: dispose every resource in reverse, chaining throws
 /// into SuppressedError. Returns the pending error (to throw) or null.
-fn dispRunAll(self: *Interpreter, entries: []const Value, is_async: bool) EvalError!?Value {
+fn dispRunAll(self: *Interpreter, entries: []Value, is_async: bool) EvalError!?Value {
+    var entries_roots = OperandRoots{ .values = entries, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &entries_roots;
+    defer self.gc_operand_roots = entries_roots.previous;
+    var err_slots = [_]Value{ Value.undef(), Value.undef() };
+    var err_roots = OperandRoots{ .values = &err_slots, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &err_roots;
+    defer self.gc_operand_roots = err_roots.previous;
     var has_err = false;
-    var err: Value = Value.undef();
     var i = entries.len;
     while (i > 0) {
         i -= 1;
         const entry = entries[i].asObj();
         if (dispOne(self, entry, is_async)) |_| {} else |e| {
             if (e != error.Throw) return e;
-            const thrown = self.exception;
+            err_slots[1] = self.exception;
             self.exception = Value.undef();
             if (has_err) {
-                err = try makeSuppressed(self, thrown, err);
+                err_slots[0] = try makeSuppressed(self, err_slots[1], err_slots[0]);
             } else {
                 has_err = true;
-                err = thrown;
+                err_slots[0] = err_slots[1];
             }
+            err_slots[1] = Value.undef();
         }
     }
-    return if (has_err) err else null;
+    return if (has_err) err_slots[0] else null;
 }
 
 fn makeSuppressed(self: *Interpreter, errv: Value, suppressed: Value) EvalError!Value {
-    const e = try self.makeError("SuppressedError", "An error was suppressed during disposal");
-    if (e.isObject()) {
-        try self.setProp(e.asObj(), "error", errv);
-        try e.asObj().setAttr(self.arena, "error", .{ .enumerable = false, .configurable = true, .writable = true });
-        try self.setProp(e.asObj(), "suppressed", suppressed);
-        try e.asObj().setAttr(self.arena, "suppressed", .{ .enumerable = false, .configurable = true, .writable = true });
+    var slots = [_]Value{ errv, suppressed, Value.undef() };
+    var roots = OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &roots;
+    defer self.gc_operand_roots = roots.previous;
+    slots[2] = try self.makeError("SuppressedError", "An error was suppressed during disposal");
+    if (slots[2].isObject()) {
+        try self.setProp(slots[2].asObj(), "error", slots[0]);
+        try slots[2].asObj().setAttr(self.arena, "error", .{ .enumerable = false, .configurable = true, .writable = true });
+        try self.setProp(slots[2].asObj(), "suppressed", slots[1]);
+        try slots[2].asObj().setAttr(self.arena, "suppressed", .{ .enumerable = false, .configurable = true, .writable = true });
     }
-    return e;
+    return slots[2];
 }
 
 fn dispDisposeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -30016,6 +30284,7 @@ fn dispDisposeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!isDispStackOf(this, false)) return self.throwError("TypeError", "dispose called on an incompatible receiver");
     const start = (try dispStartDispose(self, this.asObj(), false)) orelse return Value.undef();
+    defer start.deinit();
     if (try dispRunAll(self, start.entries, false)) |err| {
         self.exception = err;
         return error.Throw;
@@ -30032,6 +30301,7 @@ fn dispDisposeAsyncFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
         self.exception = Value.undef();
         return promiseRejectValue(self, exc);
     }) orelse return promiseResolveValue(self, Value.undef());
+    defer start.deinit();
     const r = dispRunAll(self, start.entries, true) catch {
         const exc = self.exception;
         self.exception = Value.undef();
@@ -42286,8 +42556,14 @@ fn funcProtoMethod(comptime name: []const u8) value.NativeFn {
             const tail = if (args.len > 1) args[1..] else &.{};
             if (comptime eq(name, "call")) return self.callValueWithThis(this, tail, receiver);
             if (comptime eq(name, "apply")) {
-                const list = try self.argListFromArrayLike(arg(args, 1));
-                return self.callValueWithThis(this, list, receiver);
+                var apply_slots = [_]Value{ this, receiver };
+                var apply_roots = OperandRoots{ .values = &apply_slots, .previous = self.gc_operand_roots };
+                self.gc_operand_roots = &apply_roots;
+                defer self.gc_operand_roots = apply_roots.previous;
+                var arg_buf: Interpreter.RootedArgBuffer = .{};
+                defer arg_buf.deinit(self);
+                const list = try self.argListFromArrayLikeInto(&arg_buf, arg(args, 1));
+                return self.callValueWithThis(apply_slots[0], list, apply_slots[1]);
             }
             if (comptime eq(name, "bind")) return self.makeBound(this.asObj(), receiver, tail);
             return self.functionToString(this.asObj());

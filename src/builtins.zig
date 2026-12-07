@@ -1599,17 +1599,23 @@ pub fn regExpFn(ctx: *anyopaque, this: Value, args: []const Value) HostError!Val
     // values come from Get(obj,"source")/Get(obj,"flags"), and an absent property
     // reads undefined — so `new RegExp({[Symbol.match]:true})` is /(?:)/, not a
     // SyntaxError from parsing the literal "undefined".
+    var re_slots = [_]Value{ a0, flags_arg, Value.undef(), Value.undef() };
+    var re_roots = interpreter.OperandRoots{ .values = &re_slots, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &re_roots;
+    defer self.gc_operand_roots = re_roots.previous;
+    var str_scratch = self.stringScratch();
+    defer str_scratch.deinit();
     const pattern: []const u8 = if (internal_pattern) |p| p else blk: {
-        const pv = if (pattern_is_regexp) try self.getProperty(a0, "source") else a0;
-        break :blk if (pv.isUndefined()) "" else try self.toStringWtf8(pv);
+        const pv = if (pattern_is_regexp) try self.getProperty(re_slots[0], "source") else re_slots[0];
+        break :blk if (pv.isUndefined()) "" else try self.toStringWtf8RootedIn(str_scratch.allocator(), pv, &re_slots[2]);
     };
-    const flags: []const u8 = if (!flags_arg.isUndefined())
-        try self.toStringWtf8(flags_arg)
+    const flags: []const u8 = if (!re_slots[1].isUndefined())
+        try self.toStringWtf8RootedIn(str_scratch.allocator(), re_slots[1], &re_slots[3])
     else if (internal_flags) |f|
         f
     else blk: {
-        const fv = if (pattern_is_regexp) try self.getProperty(a0, "flags") else Value.undef();
-        break :blk if (fv.isUndefined()) "" else try self.toStringWtf8(fv);
+        const fv = if (pattern_is_regexp) try self.getProperty(re_slots[0], "flags") else Value.undef();
+        break :blk if (fv.isUndefined()) "" else try self.toStringWtf8RootedIn(str_scratch.allocator(), fv, &re_slots[3]);
     };
     return self.makeRegexFromConstructor(pattern, flags);
 }
