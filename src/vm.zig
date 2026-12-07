@@ -2761,10 +2761,21 @@ fn nativeContinuationCheckpoint(frame: *jit.NativeFrame, operation_id: u32) call
     const descriptor = metadata.descriptors[operation_id];
     if (descriptor.continuation_deopt_index == jit.NativeOperationDescriptor.none or
         frame.deopt_index != descriptor.continuation_deopt_index or frame.exit_ip != descriptor.origin + 1) return false;
-    frame.steps_until_checkpoint = 1024 - (machine.steps & 1023);
-    frame.steps_until_budget = if (machine.steps <= machine.step_budget) machine.step_budget - machine.steps else 0;
-    return machine.steps <= machine.step_budget and descriptor.continuation_steps < frame.steps_until_checkpoint and
-        descriptor.continuation_steps <= frame.steps_until_budget;
+    const remaining_checkpoint = 1024 - (machine.steps & 1023);
+    const remaining_budget = if (machine.steps <= machine.step_budget) machine.step_budget - machine.steps else 0;
+    const can_resume = machine.steps <= machine.step_budget and descriptor.continuation_steps < remaining_checkpoint and
+        descriptor.continuation_steps <= remaining_budget;
+    if (can_resume) {
+        // The block-end deduction owns the whole block. Add its consumed
+        // prefix back to the live post-callback window with saturating
+        // arithmetic so unlimited step budgets (`maxInt(u64)`) never wrap.
+        frame.steps_until_checkpoint = remaining_checkpoint +| descriptor.block_prefix_steps;
+        frame.steps_until_budget = remaining_budget +| descriptor.block_prefix_steps;
+    } else {
+        frame.steps_until_checkpoint = remaining_checkpoint;
+        frame.steps_until_budget = remaining_budget;
+    }
+    return can_resume;
 }
 
 fn nativeCheckpoint(frame: *jit.NativeFrame) callconv(.c) u32 {
@@ -29924,6 +29935,48 @@ test "vm: optimizer nested for-in publishes cleanup for every enum_next" {
                 try std.testing.expect(enum_next_count >= 1);
                 try std.testing.expectEqual(enum_next_count, cleanup_count);
             }
+        }
+    }
+}
+
+test "vm: optimizer for-in exception cleanup preserves thrown error with staged body ops" {
+    if (!jit.optimizer_supported) return error.SkipZigTest;
+    const Context = @import("context.zig").Context;
+    for ([_]bool{ false, true }) |native| {
+        const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{
+            .enable_gc = false,
+            .enable_jit = native,
+            .bytecode_execution_mode = .required,
+        });
+        defer ctx.destroy();
+        const result = try ctx.evaluate(
+            \\function sumIn(object, table) {
+            \\  var sum = 0;
+            \\  for (var k in object) {
+            \\    sum += table[k];
+            \\  }
+            \\  return sum;
+            \\}
+            \\var warm = { a: 1, b: 2, c: 3 };
+            \\for (var i = 0; i < 64; i++) sumIn(warm, warm);
+            \\var calls = 0;
+            \\var sentinel = "exact-enum-error";
+            \\var proxy = new Proxy({ a: 1, b: 2, c: 3 }, {
+            \\  getOwnPropertyDescriptor(target, key) {
+            \\    calls += 1;
+            \\    if (calls === 2) throw sentinel;
+            \\    return Reflect.getOwnPropertyDescriptor(target, key);
+            \\  },
+            \\});
+            \\var caught = "none";
+            \\try { sumIn(proxy, warm); } catch (e) { caught = String(e); }
+            \\caught + "|" + calls;
+        );
+        try std.testing.expectEqualStrings("exact-enum-error|2", result.asStr());
+        if (native) {
+            const function = Interpreter.funcOf(ctx.global_object.getOwn("sumIn").?) orelse
+                return error.TestUnexpectedResult;
+            try std.testing.expect(function.compiledChunk().?.optimizer_tier.loadArtifact(jit.CompiledCode) != null);
         }
     }
 }

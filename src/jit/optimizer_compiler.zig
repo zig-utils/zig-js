@@ -1740,13 +1740,29 @@ fn publishEnumExceptionalCleanup(
         const cleanup_start = candidate.cleanup_start;
 
         const source_deopt = descriptor.deopt_index;
-        const enum_next_first_input = descriptor.first_input;
         if (source_deopt >= deopt_points.items.len) return error.UnsupportedChunk;
         const source_point = deopt_points.items[source_deopt];
         if (source_point.stack_count != 3 or source_point.local_count > 64) return error.UnsupportedChunk;
-        const extra_first = scratch_slots.*;
-        scratch_slots.* = std.math.add(usize, scratch_slots.*, 2) catch return error.UnsupportedChunk;
+        // Allocate a dedicated 5-slot staging window for enum_end_completion:
+        // slots +0..+2 receive the 3 enum_next state values on the throw path,
+        // and slots +3..+4 hold [thrown_error, Completion.throw] for both the
+        // cleanup operation and cleanup_dispatch_deopt. Using enum_next's
+        // original first_input would collide with any loop-body staging slots
+        // allocated after enum_next and desync cleanup_dispatch_deopt.
+        const cleanup_first = scratch_slots.*;
+        scratch_slots.* = std.math.add(usize, scratch_slots.*, 5) catch return error.UnsupportedChunk;
         if (scratch_slots.* > jit.numeric_scratch_capacity) return error.UnsupportedChunk;
+        const extra_first = cleanup_first + 3;
+        for (0..3) |offset| {
+            try operations.append(allocator, .{
+                .kind = .constant,
+                .destination = @intCast(cleanup_first + offset),
+                .block = optimizer.Block.none,
+                .immediate = Value.undef().rawBits(),
+                .origin = cleanup_start,
+            });
+            types[cleanup_first + offset] = .other;
+        }
         try operations.append(allocator, .{
             .kind = .constant,
             .destination = @intCast(extra_first),
@@ -1774,9 +1790,9 @@ fn publishEnumExceptionalCleanup(
             return error.UnsupportedChunk;
         var source_values: [128]jit.RecoveryValue = undefined;
         @memcpy(source_values[0..source_count], deopt_values.items[source_first .. source_first + source_count]);
-        for (source_values[0..source_count]) |value| try deopt_values.append(allocator, value);
-        try deopt_values.append(allocator, .{ .source = .scratch_slot, .index = @intCast(extra_first) });
-        try deopt_values.append(allocator, .{ .source = .scratch_slot, .index = @intCast(extra_first + 1) });
+        for (source_values[0..source_point.local_count]) |value| try deopt_values.append(allocator, value);
+        for (0..5) |offset|
+            try deopt_values.append(allocator, .{ .source = .scratch_slot, .index = @intCast(cleanup_first + offset) });
         const cleanup_deopt = std.math.cast(u16, deopt_points.items.len) orelse return error.UnsupportedChunk;
         try deopt_points.append(allocator, .{
             .kind = .effect,
@@ -1811,7 +1827,7 @@ fn publishEnumExceptionalCleanup(
         const cleanup_index = std.math.cast(u16, original_count + cleanup_number) orelse return error.UnsupportedChunk;
         native_operations[cleanup_index] = .{
             .bytecode_op = @backingInt(bc.Op.enum_end_completion),
-            .first_input = enum_next_first_input,
+            .first_input = @intCast(cleanup_first),
             .input_count = 5,
             .deopt_index = cleanup_deopt,
             .step_delta = 1,
@@ -5649,7 +5665,8 @@ fn emitRuntimeOperation(
             return error.UnsupportedChunk;
         const cleanup = program.native_operations[cleanup_index];
         if (cleanup.bytecode_op != @backingInt(bc.Op.enum_end_completion) or cleanup.input_count != 5 or
-            cleanup.result_count != 0 or cleanup.first_input != descriptor.first_input or cleanup.step_delta == 0)
+            cleanup.result_count != 0 or cleanup.first_input > program.scratch_slots or
+            5 > program.scratch_slots - cleanup.first_input or cleanup.step_delta == 0)
             return error.UnsupportedChunk;
 
         // enum_next has already captured the thrown value in operation_value_bits.
@@ -5661,6 +5678,14 @@ fn emitRuntimeOperation(
         try assembler.store64(9, 19, frameOffset("deopt_index"));
         try assembler.movImmediate64(9, cleanup_index);
         try assembler.store64(9, 19, frameOffset("operation_detail"));
+        for (0..3) |enum_slot| {
+            const src_slot = std.math.add(u16, descriptor.first_input, @intCast(enum_slot)) catch return error.UnsupportedChunk;
+            const dst_slot = std.math.add(u16, cleanup.first_input, @intCast(enum_slot)) catch return error.UnsupportedChunk;
+            if (src_slot != dst_slot) {
+                try assembler.load64(9, 21, try slotOffset(src_slot));
+                try assembler.store64(9, 21, try slotOffset(dst_slot));
+            }
+        }
         const cleanup_value_slot = std.math.add(u16, cleanup.first_input, 3) catch return error.UnsupportedChunk;
         const cleanup_kind_slot = std.math.add(u16, cleanup.first_input, 4) catch return error.UnsupportedChunk;
         try assembler.load64(9, 19, frameOffset("operation_value_bits"));
@@ -5751,13 +5776,11 @@ fn emitContinuationCheckpoint(
     try assembler.compareImmediate64(0, 0);
     const resume_branch = try assembler.branchConditionPlaceholder(.eq);
     if (program.osr != null) {
-        // The block-end deduction owns the whole block. Add its consumed
-        // prefix back to the live post-callback window so it is counted once.
+        // `nativeContinuationCheckpoint` already added `block_prefix_steps`
+        // back with saturating arithmetic so unlimited step budgets
+        // (`maxInt(u64)`) cannot wrap.
         try assembler.load64(22, 19, frameOffset("steps_until_checkpoint"));
         try assembler.load64(23, 19, frameOffset("steps_until_budget"));
-        const prefix = std.math.cast(u12, descriptor.block_prefix_steps) orelse return error.UnsupportedChunk;
-        try assembler.addImmediate64(22, 22, prefix);
-        try assembler.addImmediate64(23, 23, prefix);
     }
     const done = try assembler.branchPlaceholder();
     try assembler.patchConditionBranch(resume_branch, assembler.position());

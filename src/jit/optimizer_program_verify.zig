@@ -171,12 +171,19 @@ pub fn verify(program: *const compiler.Program) Error!void {
                 return error.InvalidDescriptor;
             const cleanup = program.native_operations[descriptor.exception_cleanup_operation];
             if (cleanup.bytecode_op != @backingInt(bc.Op.enum_end_completion) or cleanup.input_count != 5 or
-                cleanup.result_count != 0 or cleanup.first_input != descriptor.first_input or
-                cleanup.deopt_index >= program.deopt_points.len)
+                cleanup.result_count != 0 or cleanup.deopt_index >= program.deopt_points.len or
+                cleanup.first_input > program.scratch_slots or 5 > program.scratch_slots - cleanup.first_input)
                 return error.InvalidDescriptor;
             const dispatch = program.deopt_points[descriptor.exception_cleanup_deopt_index];
             if (dispatch.kind != .finally_dispatch or dispatch.exit_ip != descriptor.exception_cleanup_exit_ip or
                 dispatch.stack_count != 2)
+                return error.InvalidDescriptor;
+            const dispatch_stack_start = std.math.add(usize, dispatch.first_value, dispatch.local_count) catch return error.InvalidDescriptor;
+            if (dispatch_stack_start + 2 > program.deopt_values.len) return error.InvalidDescriptor;
+            const dispatch_value = program.deopt_values[dispatch_stack_start];
+            const dispatch_kind = program.deopt_values[dispatch_stack_start + 1];
+            if (dispatch_value.source != .scratch_slot or dispatch_value.index != cleanup.first_input + 3 or
+                dispatch_kind.source != .scratch_slot or dispatch_kind.index != cleanup.first_input + 4)
                 return error.InvalidDescriptor;
         } else if (descriptor.exception_cleanup_deopt_index != jit.NativeOperationDescriptor.none) {
             return error.InvalidDescriptor;
