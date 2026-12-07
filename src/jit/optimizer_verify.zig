@@ -46,8 +46,11 @@ fn binary(kind: ir.ValueKind) bool {
 }
 
 fn primitive(node: ir.ValueNode) bool {
-    if (node.kind == .argument or node.kind == .frame_slot or node.kind == .block_argument or node.kind == .interpreter_value or node.kind == .binding_base) return false;
-    return !node.may_have_effect;
+    return switch (node.kind) {
+        .argument, .frame_slot, .block_argument, .interpreter_value, .binding_base => false,
+        .constant, .undefined, .null, .true, .false, .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict, .not => true,
+        else => !node.may_have_effect,
+    };
 }
 
 fn operandCount(kind: ir.ValueKind) u2 {

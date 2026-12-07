@@ -6517,11 +6517,11 @@ test "optimizer lowering executes a finally body before exact dispatch" {
     try std.testing.expectEqual(@as(u12, 9), dispatch.steps);
     try std.testing.expectEqual(jit.DeoptPointKind.finally_dispatch, program.deopt_points[dispatch.deopt_index].kind);
     try std.testing.expectEqual(@as(u16, 2), program.deopt_points[dispatch.deopt_index].stack_count);
-    var saw_finally_add = false;
-    for (program.operations) |operation| if (operation.block != 0 and operation.kind == .add) {
-        saw_finally_add = true;
+    var saw_finally_three = false;
+    for (program.operations) |operation| if (operation.kind == .constant and operation.immediate == Value.num(3).rawBits()) {
+        saw_finally_three = true;
     };
-    try std.testing.expect(saw_finally_add);
+    try std.testing.expect(saw_finally_three);
 
     if (jit.supported and builtin.cpu.arch == .aarch64) {
         var compiled = try compile(&chunk);
@@ -7940,21 +7940,23 @@ test "optimizer compiler side exits with an active catch handler" {
         .scratch = &scratch,
         .steps = &steps,
     };
-    try std.testing.expectEqual(jit.ExitStatus.side_exit, compiled.run(&frame));
-    try std.testing.expectEqual(@as(usize, 5), frame.exit_ip);
-    try std.testing.expectEqual(@as(u64, 5), steps);
-    var point = compiled.deopt.?.points[frame.deopt_index];
-    try std.testing.expectEqual(@as(u16, 1), point.handler_count);
-    try std.testing.expectEqual(@as(u32, 13), compiled.deopt.?.handlers[point.first_handler].catch_ip);
+    try std.testing.expectEqual(jit.ExitStatus.complete, compiled.run(&frame));
+    try std.testing.expectEqual(@as(f64, 11), Value.fromRawBits(frame.result_bits).asNum());
+    try std.testing.expectEqual(@as(u64, 8), steps);
+    var saw_catch_handler = false;
+    for (compiled.deopt.?.points) |point| {
+        if (point.handler_count == 1 and compiled.deopt.?.handlers[point.first_handler].catch_ip == 13) {
+            saw_catch_handler = true;
+            break;
+        }
+    }
+    try std.testing.expect(saw_catch_handler);
 
     slots[0] = Value.num(1);
     steps = 0;
-    try std.testing.expectEqual(jit.ExitStatus.side_exit, compiled.run(&frame));
-    try std.testing.expectEqual(@as(usize, 8), frame.exit_ip);
-    try std.testing.expectEqual(@as(u64, 5), steps);
-    point = compiled.deopt.?.points[frame.deopt_index];
-    try std.testing.expectEqual(@as(u16, 1), point.handler_count);
-    try std.testing.expectEqual(@as(u32, 13), compiled.deopt.?.handlers[point.first_handler].catch_ip);
+    try std.testing.expectEqual(jit.ExitStatus.complete, compiled.run(&frame));
+    try std.testing.expectEqual(@as(f64, 22), Value.fromRawBits(frame.result_bits).asNum());
+    try std.testing.expectEqual(@as(u64, 10), steps);
 }
 
 test "optimizer loop OSR metadata imports an exact VM frame" {

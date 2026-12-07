@@ -2004,7 +2004,7 @@ test "compiler executes guarded integer remainder loop" {
         try std.testing.expectEqual(@as(f64, @floatFromInt(expected)), Value.fromRawBits(frame.result_bits).asNum());
         try std.testing.expect(checkpoint_calls > 0);
     }
-    try std.testing.expectEqual(@as(u64, 0b11), compiled.required_u32_slots);
+    try std.testing.expectEqual(@as(u64, 0b10), compiled.required_u32_slots);
 }
 
 test "compiler executes a numeric local loop across a checkpoint" {

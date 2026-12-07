@@ -1068,7 +1068,7 @@ pub fn binaryNeedsRuntimeOperands(nodes: []const ValueNode, lhs: ValueId, rhs: V
 fn knownSafePrimitive(node: ValueNode) bool {
     return switch (node.kind) {
         .argument, .frame_slot, .block_argument, .binding_base => false,
-        .constant, .undefined, .null, .true, .false => true,
+        .constant, .undefined, .null, .true, .false, .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict, .not => true,
         else => !node.may_have_effect,
     };
 }
@@ -2913,12 +2913,43 @@ test "optimizer canonicalizes pure values and removes dead SSA" {
 
     var plan = try build(&chunk, std.testing.allocator);
     defer plan.deinit();
-    try std.testing.expectEqual(@as(usize, 4), plan.graph.nodes.len);
-    var additions: usize = 0;
-    for (plan.graph.nodes) |node| if (node.kind == .add) {
-        additions += 1;
-    };
-    try std.testing.expectEqual(@as(usize, 2), additions);
+    // Constant folding collapses `(1 + 2) + (1 + 2)` to a single constant `6`
+    // while DCE drops the dead `3 + 4`.
+    try std.testing.expectEqual(@as(usize, 1), plan.graph.nodes.len);
+    try std.testing.expectEqual(ValueKind.constant, plan.graph.nodes[0].kind);
+    try std.testing.expectEqual(RuntimeValue.num(6).rawBits(), plan.graph.nodes[0].immediate);
+
+    // Commutative CSE merges `((a < 0) === (b < 0))` and `((b < 0) === (a < 0))`
+    // because comparison results are known safe primitives.
+    var cse_chunk = bc.Chunk.init(a);
+    cse_chunk.param_count = 2;
+    cse_chunk.local_count = 2;
+    const zero = try cse_chunk.addConst(RuntimeValue.num(0));
+    _ = try cse_chunk.emit(.load_local, 0);
+    _ = try cse_chunk.emit(.load_const, zero);
+    _ = try cse_chunk.emit(.lt, 0);
+    _ = try cse_chunk.emit(.store_local, 0);
+    _ = try cse_chunk.emit(.pop, 0);
+    _ = try cse_chunk.emit(.load_local, 1);
+    _ = try cse_chunk.emit(.load_const, zero);
+    _ = try cse_chunk.emit(.lt, 0);
+    _ = try cse_chunk.emit(.store_local, 1);
+    _ = try cse_chunk.emit(.pop, 0);
+    _ = try cse_chunk.emit(.load_local, 0);
+    _ = try cse_chunk.emit(.load_local, 1);
+    _ = try cse_chunk.emit(.eq_strict, 0);
+    _ = try cse_chunk.emit(.load_local, 1);
+    _ = try cse_chunk.emit(.load_local, 0);
+    _ = try cse_chunk.emit(.eq_strict, 0);
+    _ = try cse_chunk.emit(.eq_strict, 0);
+    _ = try cse_chunk.emit(.ret, 0);
+    var cse_plan = try build(&cse_chunk, std.testing.allocator);
+    defer cse_plan.deinit();
+    var eqs: usize = 0;
+    for (cse_plan.graph.nodes) |node| {
+        if (node.kind == .eq_strict) eqs += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), eqs);
 }
 
 test "optimizer rejects unsupported bytecode and invalid control flow" {
