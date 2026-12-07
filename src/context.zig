@@ -49996,7 +49996,13 @@ fn errorStackFramesAreReclaimed(allocator: std.mem.Allocator) anyerror!void {
         .{ .name = "new Error", .body = "s = new Error('e' + i).message;" },
         .{ .name = "throw and catch", .body = "try { throw new RangeError('r' + i); } catch (e) { s = e.message; }" },
         .{ .name = "engine TypeError", .body = "try { null.x; } catch (e) { s = e.name; }" },
-        .{ .name = "stack read", .body = "s = String(new Error('e').stack).slice(0, 5);" },
+        // Formatted engine messages and the subject text they describe.
+        .{ .name = "not a function", .body = "try { ({ n: i }).m(); } catch (e) { s = e.message; }" },
+        .{ .name = "string is not a function", .body = "try { ('v' + i)(); } catch (e) { s = e.message; }" },
+        .{ .name = "instance is not a function", .body = "try { (new Date(i))(); } catch (e) { s = e.message; }" },
+        .{ .name = "not a constructor", .body = "try { new (i + 0.5)(); } catch (e) { s = e.message; }" },
+        .{ .name = "not defined", .body = "try { missingBinding; } catch (e) { s = e.message; }" },
+        .{ .name = "class constructor call", .body = "try { (globalThis.K || (globalThis.K = class Named {}))(); } catch (e) { s = e.message; }" },
     };
     for (cases) |case| {
         const ctx = try Context.createWith(allocator, .{ .enable_gc = true, .enable_jit = false, .heap_limit_bytes = 64 * 1024 * 1024 });
@@ -50011,14 +50017,16 @@ fn errorStackFramesAreReclaimed(allocator: std.mem.Allocator) anyerror!void {
         defer allocator.free(source);
         const frame = try ctx.evaluateProtected(source);
         defer std.debug.assert(ctx.unprotectValue(frame));
-        var capacity_after_warmup: usize = 0;
+        // Exact bytes, not block capacity: a leak that fits in the current
+        // block's slack leaves capacity unchanged.
+        var used_after_warmup: usize = 0;
         for (0..90) |call| {
-            if (call == 30) capacity_after_warmup = ctx.arena_state.queryCapacity();
+            if (call == 30) used_after_warmup = ctx.arena_state.queryUsed();
             const result = try ctx.callProtected(frame, null, &.{});
             defer std.debug.assert(ctx.unprotectValue(result));
             try std.testing.expectEqualStrings("string", result.get().asStr());
         }
-        std.testing.expectEqual(capacity_after_warmup, ctx.arena_state.queryCapacity()) catch |err| {
+        std.testing.expectEqual(used_after_warmup, ctx.arena_state.queryUsed()) catch |err| {
             std.debug.print("arena grew during: {s}\n", .{case.name});
             return err;
         };
@@ -50067,14 +50075,16 @@ fn uniqueSymbolsAreReclaimed(allocator: std.mem.Allocator) anyerror!void {
         defer allocator.free(source);
         const frame = try ctx.evaluateProtected(source);
         defer std.debug.assert(ctx.unprotectValue(frame));
-        var capacity_after_warmup: usize = 0;
+        // Exact bytes, not block capacity: a leak that fits in the current
+        // block's slack leaves capacity unchanged.
+        var used_after_warmup: usize = 0;
         for (0..90) |call| {
-            if (call == 30) capacity_after_warmup = ctx.arena_state.queryCapacity();
+            if (call == 30) used_after_warmup = ctx.arena_state.queryUsed();
             const result = try ctx.callProtected(frame, null, &.{});
             defer std.debug.assert(ctx.unprotectValue(result));
             try std.testing.expectEqualStrings("string", result.get().asStr());
         }
-        std.testing.expectEqual(capacity_after_warmup, ctx.arena_state.queryCapacity()) catch |err| {
+        std.testing.expectEqual(used_after_warmup, ctx.arena_state.queryUsed()) catch |err| {
             std.debug.print("arena grew during: {s}\n", .{case.name});
             return err;
         };

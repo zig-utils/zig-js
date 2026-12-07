@@ -180,18 +180,18 @@ fn notIterableSubject(v: Value) []const u8 {
 /// through a proxy. Building an error message must not run a `@@toStringTag`
 /// getter (or a proxy trap), which could observe, mutate, or throw over the
 /// error being reported.
-pub fn notAConstructorSubject(self: *Interpreter, v: Value) EvalError![]const u8 {
+pub fn notAConstructorSubject(self: *Interpreter, allocator: std.mem.Allocator, v: Value) EvalError![]const u8 {
     switch (v.kind()) {
         .undefined => return "undefined",
         .null => return "null",
         .boolean => return if (v.asBool()) "true" else "false",
-        .number => return try value.numberToString(self.arena, v.asNum()),
-        .string => return try std.fmt.allocPrint(self.arena, "\"{s}\"", .{try self.toStringWtf8(v)}),
+        .number => return try value.numberToString(allocator, v.asNum()),
+        .string => return try std.fmt.allocPrint(allocator, "\"{s}\"", .{try v.asWtf8(allocator)}),
         .object => {},
     }
     const o = v.asObj();
-    if (o.is_symbol) return try std.fmt.allocPrint(self.arena, "Symbol({s})", .{o.symbolDescription() orelse ""});
-    if (o.is_bigint) return try self.toStringWtf8(v);
+    if (o.is_symbol) return try std.fmt.allocPrint(allocator, "Symbol({s})", .{o.symbolDescription() orelse ""});
+    if (o.is_bigint) return try v.toString(allocator);
     if (o.isCallableObject()) return "function";
     // JavaScriptCore names a Proxy by its own internal class. The tag ladder
     // below refuses to walk into a proxy, so this used to fall through to
@@ -204,7 +204,7 @@ pub fn notAConstructorSubject(self: *Interpreter, v: Value) EvalError![]const u8
                 if (c.proxyHandler() != null or c.proxy_revoked) break;
                 if (c.getAccessor(tk) != null) break;
                 if (c.getOwn(tk)) |tv| {
-                    if (tv.isString()) return try self.toStringWtf8(tv);
+                    if (tv.isString()) return try allocator.dupe(u8, try tv.asWtf8(allocator));
                     break;
                 }
                 cur = c.protoAtomic();
@@ -233,19 +233,19 @@ pub fn notAConstructorSubject(self: *Interpreter, v: Value) EvalError![]const u8
 /// Same discipline as the constructor subject — every lookup is data-only.
 /// Building an error message must not run a `@@toStringTag` getter or a proxy
 /// trap, which could observe, mutate, or throw over the error being reported.
-pub fn notAFunctionSubject(self: *Interpreter, v: Value) EvalError![]const u8 {
+pub fn notAFunctionSubject(self: *Interpreter, allocator: std.mem.Allocator, v: Value) EvalError![]const u8 {
     switch (v.kind()) {
         .undefined => return "undefined",
         .null => return "null",
         .boolean => return if (v.asBool()) "true" else "false",
-        .number => return try value.numberToString(self.arena, v.asNum()),
-        .string => return try std.fmt.allocPrint(self.arena, "\"{s}\"", .{try self.toStringWtf8(v)}),
+        .number => return try value.numberToString(allocator, v.asNum()),
+        .string => return try std.fmt.allocPrint(allocator, "\"{s}\"", .{try v.asWtf8(allocator)}),
         .object => {},
     }
     const o = v.asObj();
     if (o.is_symbol) return "a Symbol";
-    if (o.is_bigint) return try self.toStringWtf8(v);
-    return try std.fmt.allocPrint(self.arena, "an instance of {s}", .{try calculatedClassName(self, o)});
+    if (o.is_bigint) return try v.toString(allocator);
+    return try std.fmt.allocPrint(allocator, "an instance of {s}", .{try calculatedClassName(self, allocator, o)});
 }
 
 /// JavaScriptCore's `calculatedClassName`, restricted to data-only lookups: a
@@ -253,7 +253,7 @@ pub fn notAFunctionSubject(self: *Interpreter, v: Value) EvalError![]const u8 {
 /// prototype chain, else the generic class name. An anonymous constructor has an
 /// empty name and falls through to "Object", as it does in JSC. A Proxy reports
 /// its own internal class rather than its target's.
-fn calculatedClassName(self: *Interpreter, o: *value.Object) EvalError![]const u8 {
+fn calculatedClassName(self: *Interpreter, allocator: std.mem.Allocator, o: *value.Object) EvalError![]const u8 {
     if (o.proxyHandler() != null or o.proxy_revoked) return "ProxyObject";
     if (symbolToStringTagKey(self)) |tk| {
         var cur: ?*value.Object = o;
@@ -261,7 +261,7 @@ fn calculatedClassName(self: *Interpreter, o: *value.Object) EvalError![]const u
             if (c.proxyHandler() != null or c.proxy_revoked) break;
             if (c.getAccessor(tk) != null) break;
             if (c.getOwn(tk)) |tv| {
-                if (tv.isString()) return try self.toStringWtf8(tv);
+                if (tv.isString()) return try allocator.dupe(u8, try tv.asWtf8(allocator));
                 break;
             }
             cur = c.protoAtomic();
@@ -277,7 +277,7 @@ fn calculatedClassName(self: *Interpreter, o: *value.Object) EvalError![]const u
             if (ctor.isObject() and ctor.asObj().isCallableObject()) {
                 if (ctor.asObj().getOwn("name")) |n| {
                     if (n.isString()) {
-                        const text = try self.toStringWtf8(n);
+                        const text = try allocator.dupe(u8, try n.asWtf8(allocator));
                         if (text.len > 0) return text;
                     }
                 }
@@ -366,7 +366,9 @@ pub fn throwNotAnObject(self: *Interpreter, base: Value, site: EvaluationSite) E
 }
 
 pub fn throwNotAConstructor(self: *Interpreter, callee: Value, site: EvaluationSite) EvalError {
-    const subject = try notAConstructorSubject(self, callee);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const subject = try notAConstructorSubject(self, scratch.allocator(), callee);
     if (site.resolve()) |source| return self.throwErrorFmt(
         "TypeError",
         "{s} is not a constructor (evaluating '{s}')",
@@ -6342,9 +6344,14 @@ pub const Interpreter = struct {
 
     /// `throwError` with a formatted message. JavaScriptCore names the offending
     /// builtin in most of its `TypeError`s, so a great many of these messages are
-    /// built rather than literal; the arena owns the text for the frame's life.
+    /// built rather than literal. The error object copies its message into a
+    /// String of its own, so the formatted text is scratch: printed into the
+    /// execution arena it stayed allocated for every engine error ever raised
+    /// (a caught `null.x` cost about 54 bytes until the Context was destroyed).
     pub fn throwErrorFmt(self: *Interpreter, name: []const u8, comptime fmt: []const u8, fmt_args: anytype) EvalError {
-        return self.throwError(name, try std.fmt.allocPrint(self.arena, fmt, fmt_args));
+        var scratch = self.stringScratch();
+        defer scratch.deinit();
+        return self.throwError(name, try std.fmt.allocPrint(scratch.allocator(), fmt, fmt_args));
     }
 
     /// Annex B (sec-runtime-errors-for-function-call-assignment-targets): a
@@ -6371,12 +6378,11 @@ pub const Interpreter = struct {
 
     fn throwMissingRequiredChunk(self: *Interpreter, func: *const Function, kind: []const u8) EvalError {
         const function_name = if (func.name.len == 0) "<anonymous>" else func.name;
-        const message = try std.fmt.allocPrint(self.arena, "required bytecode {s} function '{s}' has no compiled chunk ({s})", .{
+        return self.throwErrorFmt("InternalError", "required bytecode {s} function '{s}' has no compiled chunk ({s})", .{
             kind,
             function_name,
             @tagName(func.admissionReason()),
         });
-        return self.throwError("InternalError", message);
     }
 
     /// Raise an engine-originated exception that WebAssembly `try_table` must
@@ -10877,19 +10883,22 @@ pub const Interpreter = struct {
     /// source in JSC's `(near '...source...')` form. A syntax-less `[[Call]]`
     /// describes only its value.
     fn throwNotAFunction(self: *Interpreter, callee: Value, site: CallSite) EvalError {
+        // The subject is text for the message only; the error copies it.
+        var scratch = self.stringScratch();
+        defer scratch.deinit();
         if (site.resolve()) |resolved| switch (resolved) {
             .call => |text| return self.throwErrorFmt(
                 "TypeError",
                 "{s} is not a function. (In '{s}', '{s}' is {s})",
-                .{ text.callee, text.text, text.callee, try notAFunctionSubject(self, callee) },
+                .{ text.callee, text.text, text.callee, try notAFunctionSubject(self, scratch.allocator(), callee) },
             ),
             .tagged_template => |source| return self.throwErrorFmt(
                 "TypeError",
                 "{s} is not a function (near '...{s}...')",
-                .{ try notAConstructorSubject(self, callee), source },
+                .{ try notAConstructorSubject(self, scratch.allocator(), callee), source },
             ),
         };
-        return self.throwErrorFmt("TypeError", "{s} is not a function", .{try notAConstructorSubject(self, callee)});
+        return self.throwErrorFmt("TypeError", "{s} is not a function", .{try notAConstructorSubject(self, scratch.allocator(), callee)});
     }
 
     /// A bound function: target + the `this`/leading args fixed by `fn.bind`.
@@ -22374,7 +22383,11 @@ pub const Interpreter = struct {
         const key = self.wellKnownSymbolKey(sym) orelse return null;
         const method = try self.getProperty(target, key);
         if (method.isUndefined() or method.isNull()) return null;
-        if (!method.isCallable()) return self.throwErrorFmt("TypeError", "{s} is not a function", .{try notAConstructorSubject(self, method)});
+        if (!method.isCallable()) {
+            var scratch = self.stringScratch();
+            defer scratch.deinit();
+            return self.throwErrorFmt("TypeError", "{s} is not a function", .{try notAConstructorSubject(self, scratch.allocator(), method)});
+        }
         if (args.len <= 4) {
             var stack_argv: [4]Value = undefined;
             stack_argv[0] = receiver;
@@ -26901,7 +26914,7 @@ fn thisSymbol(self: *Interpreter, this: Value, method: []const u8) EvalError!*va
             if (p.isObject() and p.asObj().is_symbol) return p.asObj();
         }
     }
-    return self.throwError("TypeError", try std.fmt.allocPrint(self.arena, "{s} requires that |this| be a symbol or a symbol object", .{method}));
+    return self.throwErrorFmt("TypeError", "{s} requires that |this| be a symbol or a symbol object", .{method});
 }
 
 // ---- Proxy / Reflect natives ----------------------------------------------
@@ -27404,7 +27417,9 @@ fn throwErrorInRealm(self: *Interpreter, realm: *Environment, name: []const u8, 
 pub fn throwClassConstructorCallError(self: *Interpreter, func: *Function) EvalError {
     // JSC names the class: "Cannot call a class constructor C without |new|".
     if (func.name.len != 0) {
-        if (std.fmt.allocPrint(self.arena, "Cannot call a class constructor {s} without |new|", .{func.name})) |named|
+        var scratch = self.stringScratch();
+        defer scratch.deinit();
+        if (std.fmt.allocPrint(scratch.allocator(), "Cannot call a class constructor {s} without |new|", .{func.name})) |named|
             return throwErrorInRealm(self, func.closureEnvironment(), "TypeError", named)
         else |_| {}
     }
@@ -39639,7 +39654,7 @@ fn rtfCompute(self: *Interpreter, allocator: std.mem.Allocator, this: Value, arg
     const valnum = try self.toNumberV(if (args.len > 0) args[0] else Value.undef());
     if (!std.math.isFinite(valnum)) return self.throwError("RangeError", "value must be finite");
     const unit_s = try self.toStringWtf8(if (args.len > 1) args[1] else Value.undef());
-    const info = rtfUnitInfo(unit_s) orelse return self.throwError("RangeError", try std.fmt.allocPrint(self.arena, "invalid unit '{s}'", .{unit_s}));
+    const info = rtfUnitInfo(unit_s) orelse return self.throwErrorFmt("RangeError", "invalid unit '{s}'", .{unit_s});
 
     const data = this.asObj().intlRelativeTimeFormatData() orelse
         return self.throwError("TypeError", "Intl.RelativeTimeFormat has no resolved state");

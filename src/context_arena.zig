@@ -34,6 +34,30 @@ pub const ContextArena = union(enum) {
             inline else => |*arena| arena.queryCapacity(),
         };
     }
+
+    /// Payload bytes handed out so far, alignment padding included. Unlike
+    /// `queryCapacity`, which moves only when a whole block is added, this
+    /// moves with every allocation: a leak witness that compares capacities
+    /// misses any leak that fits in the current block's slack, and reports one
+    /// only when a block boundary happens to fall inside its window.
+    pub fn queryUsed(self: *ContextArena) usize {
+        return switch (self.*) {
+            .bounded => |*arena| arena.queryUsed(),
+            .unbounded => |*arena| unboundedUsed(arena),
+        };
+    }
+
+    fn unboundedUsed(arena: *std.heap.ArenaAllocator) usize {
+        var used: usize = 0;
+        var node = arena.state.used_list;
+        while (node) |current| : (node = current.next) {
+            // `size` carries a resize flag in bit 0; `end_index` may overshoot
+            // the buffer after a request that did not fit.
+            const size: usize = @as(usize, @bitCast(current.size)) & ~@as(usize, 1);
+            used += @min(current.end_index, size - @sizeOf(@TypeOf(current.*)));
+        }
+        return used;
+    }
 };
 
 const BoundedArena = struct {
@@ -55,6 +79,12 @@ const BoundedArena = struct {
 
     fn queryCapacity(self: *BoundedArena) usize {
         return self.capacity;
+    }
+    fn queryUsed(self: *BoundedArena) usize {
+        var used: usize = 0;
+        var block = self.head;
+        while (block) |current| : (block = current.next) used += current.used;
+        return used;
     }
     fn allocator(self: *BoundedArena) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &vtable };
@@ -327,5 +357,30 @@ test "Context arena: unbounded allocations retain storage across growth" {
     for (retained, 0..) |memory, index| {
         try std.testing.expectEqual(@as(u8, @intCast(index + 1)), memory[0]);
         try std.testing.expectEqual(@as(u8, @intCast(index + 1)), memory[memory.len - 1]);
+    }
+}
+
+test "Context arena: used bytes move with every allocation, capacity only with a block" {
+    var backing: TestBacking = .{ .limit = 1 << 20 };
+    var bounded = ContextArena.init(backing.allocator(), backing.budget());
+    defer bounded.deinit();
+    var unbounded = ContextArena.init(std.testing.allocator, null);
+    defer unbounded.deinit();
+    for ([_]*ContextArena{ &bounded, &unbounded }) |arena| {
+        const allocator = arena.allocator();
+        try std.testing.expectEqual(@as(usize, 0), arena.queryUsed());
+        _ = try allocator.alloc(u8, 4000);
+        const capacity = arena.queryCapacity();
+        const used = arena.queryUsed();
+        try std.testing.expect(used >= 4000 and used <= capacity);
+        // A request that fits in the block's slack is invisible to capacity.
+        _ = try allocator.alloc(u8, 16);
+        try std.testing.expectEqual(capacity, arena.queryCapacity());
+        try std.testing.expectEqual(used + 16, arena.queryUsed());
+        // Earlier blocks stay counted once a request opens a new one.
+        _ = try allocator.alloc(u8, 3 * capacity);
+        try std.testing.expect(arena.queryCapacity() > capacity);
+        try std.testing.expect(arena.queryUsed() >= used + 16 + 3 * capacity);
+        try std.testing.expect(arena.queryUsed() <= arena.queryCapacity());
     }
 }
