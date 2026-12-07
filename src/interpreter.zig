@@ -12225,13 +12225,13 @@ pub const Interpreter = struct {
     }
 
     pub fn keyOf(self: *Interpreter, k: Value) EvalError![]const u8 {
-        if (k.isObject() and k.asObj().is_symbol) return self.registerSymbol(k.asObj());
+        if (k.isObject() and k.asObj().is_symbol) return try self.registerSymbol(k.asObj());
         // ToPropertyKey: an object key is first ToPrimitive(key, string) — running
         // its `[Symbol.toPrimitive]`/`toString`/`valueOf` (a TypeError if none
         // yields a primitive) — and a resulting Symbol keeps its key.
         if (k.isObject()) {
             const prim = try self.toPrimitive(k, .string);
-            if (prim.isObject() and prim.asObj().is_symbol) return self.registerSymbol(prim.asObj());
+            if (prim.isObject() and prim.asObj().is_symbol) return try self.registerSymbol(prim.asObj());
             // Property keys are canonical WTF-8 (compared by bytes, read by JSON /
             // enumeration), so re-encode a flat-latin1 string key.
             if (prim.isString()) return value.encodeStringKey(self.arena, try prim.asWtf8(self.arena));
@@ -12257,13 +12257,22 @@ pub const Interpreter = struct {
 
     /// Index a Symbol by its encoded `sym_key` so it can later be recovered (by
     /// getOwnPropertySymbols / proxy traps), then return that key.
-    fn registerSymbol(self: *Interpreter, sym: *value.Object) []const u8 {
-        self.cacheSymbol(sym.symbolKey(), sym) catch {};
+    ///
+    /// This is the point where a symbol stops being collectable: an object may
+    /// now hold the key, and only the index and the realm registry can turn
+    /// that key back into this Symbol. A symbol whose key is never requested
+    /// is registered nowhere and is reclaimed like any other value (#1139).
+    pub fn registerSymbol(self: *Interpreter, sym: *value.Object) std.mem.Allocator.Error![]const u8 {
+        // The returned bytes live in the symbol's own sidecar, so they are
+        // only handed out once something keeps the symbol alive: a failed
+        // registration is an allocation failure for the caller, never a key
+        // whose symbol can be collected underneath it.
+        try self.cacheSymbol(sym.symbolKey(), sym);
         if (self.symbolIdentityRegistry()) |symbol_registry| {
             var snapshot = OwnKeySnapshot.init(self);
             defer snapshot.deinit();
-            const storage_key = self.symbolRegistryStorageKey(snapshot.arena.allocator(), sym.symbolKey()) catch return sym.symbolKey();
-            symbol_registry.setOwn(self.arena, self.root_shape, storage_key, Value.obj(sym)) catch {};
+            const storage_key = try std.fmt.allocPrint(snapshot.arena.allocator(), "\x00r{s}", .{sym.symbolKey()});
+            try symbol_registry.setOwn(self.arena, self.root_shape, storage_key, Value.obj(sym));
         }
         return sym.symbolKey();
     }
@@ -13562,10 +13571,10 @@ pub const Interpreter = struct {
 
     /// Create a fresh Symbol primitive linked to this realm's live
     /// Symbol.prototype, owning a stable copy of the optional description.
+    /// It is an ordinary collectable value until `registerSymbol` first hands
+    /// out its property key.
     pub fn makeSymbol(self: *Interpreter, description: ?[]const u8) EvalError!Value {
-        const symbol = try makeSymbolObj(self.arena, self.root_shape, description, symbolProto(self));
-        _ = self.registerSymbol(symbol.asObj());
-        return symbol;
+        return makeSymbolObj(self.arena, self.root_shape, description, symbolProto(self));
     }
 
     pub fn makeBigIntText(self: *Interpreter, s: []const u8) EvalError!Value {
@@ -17523,7 +17532,7 @@ pub const Interpreter = struct {
             const encoded = if (k.isString())
                 try value.encodeStringKey(result, try k.asWtf8(result))
             else
-                self.registerSymbol(k.asObj());
+                try self.registerSymbol(k.asObj());
             try list.append(result, try result.dupe(u8, encoded));
         }
         var seen: SecureStringMembership = .{};
@@ -34460,7 +34469,7 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
                     if (ct.getOwn(fs.asObj().symbolKey()) != null) return self.throwError("TypeError", "Intl." ++ service ++ " already constructed on this object");
                     // Register the symbol so keyToValue recovers it (with its
                     // description) for getOwnPropertySymbols.
-                    try self.cacheSymbol(fs.asObj().symbolKey(), fs.asObj());
+                    _ = try self.registerSymbol(fs.asObj());
                     try ct.setOwn(self.arena, self.root_shape, fs.asObj().symbolKey(), self.tempRoot(instance_root, instance));
                     try ct.setAttr(self.arena, fs.asObj().symbolKey(), .{ .writable = false, .enumerable = false, .configurable = false });
                 };
@@ -58039,18 +58048,22 @@ var symbol_counter = std.atomic.Value(usize).init(0);
 /// string that can't collide with user property names) and a `description`.
 fn makeSymbolObj(a: std.mem.Allocator, rs: *Shape, desc: ?[]const u8, proto: ?*value.Object) EvalError!Value {
     _ = rs;
-    // Symbol [[Description]] outlives ToString's borrowed String bytes. The
-    // primitive sidecar stores unmanaged bytes, so own them in this realm's
-    // stable arena instead of retaining an untraced pointer into a moving cell.
-    const owned_desc = if (desc) |bytes| try a.dupe(u8, bytes) else null;
+    // `desc` may borrow a String cell the caller no longer roots, and the
+    // allocations below can collect: copy it out first. The object then owns
+    // its own stable copy, because the sidecar stores unmanaged bytes.
+    const scratch = gc_mod.temporaryAllocator(a);
+    const held_desc = if (desc) |bytes| try scratch.dupe(u8, bytes) else null;
+    defer if (held_desc) |bytes| scratch.free(bytes);
     const o = try gc_mod.allocObj(a);
     o.* = .{
         .is_symbol = true,
         .proto = proto,
     };
-    try o.setPrimitiveState(a, .{ .symbol = .{ .description = .init(owned_desc) } });
+    try o.setPrimitiveState(a, .{ .symbol = .{} });
+    try o.setSymbolDescription(a, held_desc);
     const n = try mintUniqueAtomicSerial(usize, &symbol_counter);
-    o.setSymbolKey(try std.fmt.allocPrint(a, "\x00s{d}", .{n}));
+    var key_buffer: [value.symbol_key_capacity]u8 = undefined;
+    o.setSymbolKey(std.fmt.bufPrint(&key_buffer, "\x00s{d}", .{n}) catch unreachable);
     return Value.obj(o);
 }
 
@@ -58738,13 +58751,19 @@ fn symbolFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!V
     if (!self.new_target.isUndefined()) return self.throwError("TypeError", "function is not a constructor");
     // `description` is ToString'd (honoring a `{toString}`/`{valueOf}` object);
     // a Symbol description is a TypeError, and `undefined` means none.
+    // The coerced String stays rooted while its bytes are borrowed, and a
+    // flat Latin-1 cell's WTF-8 view is operation scratch (#1135).
+    var desc_root = [_]Value{Value.undef()};
+    var desc_roots = OperandRoots{ .values = &desc_root, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &desc_roots;
+    defer self.gc_operand_roots = desc_roots.previous;
+    var desc_scratch = self.stringScratch();
+    defer desc_scratch.deinit();
     const desc: ?[]const u8 = if (args.len > 0 and !args[0].isUndefined())
-        try self.toStringWtf8(args[0])
+        try self.toStringWtf8RootedIn(desc_scratch.allocator(), args[0], &desc_root[0])
     else
         null;
-    const sym = try makeSymbolObj(self.arena, self.root_shape, desc, symbolProto(self));
-    _ = self.registerSymbol(sym.asObj());
-    return sym;
+    return makeSymbolObj(self.arena, self.root_shape, desc, symbolProto(self));
 }
 
 /// The cross-realm GlobalSymbolRegistry, kept as a hidden object on the `Symbol`
@@ -58812,7 +58831,7 @@ pub fn symbolForKey(self: *Interpreter, key: []const u8) EvalError!Value {
                 key,
                 symbolProto(&owner_machine),
             );
-            _ = owner_machine.registerSymbol(sym.asObj());
+            _ = try owner_machine.registerSymbol(sym.asObj());
             try sym.asObj().setOwn(
                 owner_machine.arena,
                 owner_machine.root_shape,
@@ -58824,7 +58843,7 @@ pub fn symbolForKey(self: *Interpreter, key: []const u8) EvalError!Value {
         }
     }
     const sym = try makeSymbolObj(self.arena, self.root_shape, key, symbolProto(self));
-    _ = self.registerSymbol(sym.asObj());
+    _ = try self.registerSymbol(sym.asObj());
     try sym.asObj().setOwn(self.arena, self.root_shape, "\x00forKey", try Value.strAlloc(self.arena, key));
     try reg.setOwn(self.arena, self.root_shape, key, sym);
     return sym;

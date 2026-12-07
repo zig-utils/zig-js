@@ -1810,6 +1810,13 @@ fn finalizeObjectBacking(o: *Object, a: std.mem.Allocator) usize {
             if (cold.rare.regex.flags.len > 0) a.free(cold.rare.regex.flags);
             cold.rare.regex = .{};
         }
+        if (o.is_symbol and cold.hasRare(.primitive) and cold.rare.primitive.symbol.description_owned) {
+            // A zero-length description is still a distinct allocation-free
+            // slice; `free` of an empty slice is a no-op.
+            if (cold.rare.primitive.symbol.description.get()) |description| a.free(description);
+            cold.rare.primitive.symbol.description = .{};
+            cold.rare.primitive.symbol.description_owned = false;
+        }
         if (cold.hasRare(.error_state) and cold.rare.error_state.stack_owned) {
             if (cold.rare.error_state.stack) |stack| {
                 if (stack.frames.len != 0) a.free(stack.frames);

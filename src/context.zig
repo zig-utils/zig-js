@@ -49914,6 +49914,102 @@ fn errorStackFramesAreReclaimed(allocator: std.mem.Allocator) anyerror!void {
     try std.testing.expect(kept.isBoolean() and kept.asBool());
 }
 
+test "unique symbols are reclaimed until their property key is used" {
+    try runAllocationHeavyWitness(uniqueSymbolsAreReclaimed);
+}
+
+fn uniqueSymbolsAreReclaimed(allocator: std.mem.Allocator) anyerror!void {
+    // Every `Symbol()` used to be registered at creation: indexed by the
+    // interpreter, stored as a property of the realm's hidden registry, and
+    // given an encoded key and a description copy in the execution arena. No
+    // symbol was ever collected (#1139). Registration now happens when a
+    // symbol's property key is first requested, the key is stored inline and
+    // the description belongs to the object.
+    const Case = struct { name: []const u8, body: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "Symbol()", .body = "s = typeof Symbol();" },
+        .{ .name = "Symbol(description)", .body = "s = typeof Symbol('d' + i);" },
+        .{ .name = "Latin-1 description", .body = "s = Symbol('caf\\u00e9' + i).description;" },
+        .{ .name = "toString", .body = "s = Symbol('t' + i).toString();" },
+        .{ .name = "Map key", .body = "var m = new Map(), k = Symbol('k'); m.set(k, 'v'); s = m.get(k);" },
+    };
+    for (cases) |case| {
+        const ctx = try Context.createWith(allocator, .{ .enable_gc = true, .enable_jit = false, .heap_limit_bytes = 64 * 1024 * 1024 });
+        defer ctx.destroy();
+        const source = try std.fmt.allocPrint(allocator,
+            \\var next = 0, s;
+            \\function round(start, count) {{ for (var i = start; i < start + count; ++i) {{ {s} }} return typeof s; }}
+            \\function frame() {{ var r = round(next, 100); next += 100; s = undefined; return r; }}
+            \\frame.bind(null);
+        , .{case.body});
+        defer allocator.free(source);
+        const frame = try ctx.evaluateProtected(source);
+        defer std.debug.assert(ctx.unprotectValue(frame));
+        var capacity_after_warmup: usize = 0;
+        for (0..90) |call| {
+            if (call == 30) capacity_after_warmup = ctx.arena_state.queryCapacity();
+            const result = try ctx.callProtected(frame, null, &.{});
+            defer std.debug.assert(ctx.unprotectValue(result));
+            try std.testing.expectEqualStrings("string", result.get().asStr());
+        }
+        std.testing.expectEqual(capacity_after_warmup, ctx.arena_state.queryCapacity()) catch |err| {
+            std.debug.print("arena grew during: {s}\n", .{case.name});
+            return err;
+        };
+    }
+
+    // The symbols themselves are collected: 300,000 of them do not fit a
+    // 16 MiB heap at once, with or without a description.
+    {
+        const ctx = try Context.createWith(allocator, .{ .enable_gc = true, .heap_limit_bytes = 16 * 1024 * 1024 });
+        defer ctx.destroy();
+        const churned = try ctx.evaluate(
+            \\var last;
+            \\for (var i = 0; i < 300000; i++) last = (i & 1) ? Symbol() : Symbol('churn' + i);
+            \\typeof last === 'symbol' && last.description === undefined;
+        );
+        try std.testing.expect(churned.isBoolean() and churned.asBool());
+    }
+
+    // A symbol that is an own key stays recoverable with its identity and
+    // description after every other reference is gone, across collections and
+    // across host calls (each `evaluate` runs on a fresh interpreter). A live
+    // symbol that was never a key keeps its description through collection.
+    const ctx = try Context.createWith(allocator, .{ .enable_gc = true, .heap_limit_bytes = 16 * 1024 * 1024 });
+    defer ctx.destroy();
+    const installed = try ctx.evaluate(
+        \\var holder = {}, accessors = {}, live = Symbol('live'), registered = Symbol.for('shared');
+        \\class Keyed { [Symbol('method')]() { return 3; } }
+        \\(function () {
+        \\  holder[Symbol('data')] = 7;
+        \\  Object.defineProperty(accessors, Symbol('accessor'), { get: function () { return 9; } });
+        \\})();
+        \\function churn() {
+        \\  var junk = [];
+        \\  for (var i = 0; i < 40000; i++) { junk.push({ i: i, s: Symbol('junk' + i) }); if (junk.length > 500) junk = []; }
+        \\}
+        \\function check() {
+        \\  var data = Object.getOwnPropertySymbols(holder), acc = Object.getOwnPropertySymbols(accessors);
+        \\  var method = Object.getOwnPropertySymbols(Keyed.prototype);
+        \\  var seen = new Proxy({}, { get: function (t, k) { return typeof k === 'symbol' ? k.description : 'string'; } });
+        \\  return data.length === 1 && data[0].description === 'data' && holder[data[0]] === 7 &&
+        \\    data[0] === Reflect.ownKeys(holder)[0] &&
+        \\    acc.length === 1 && acc[0].description === 'accessor' && accessors[acc[0]] === 9 &&
+        \\    method.length === 1 && method[0].toString() === 'Symbol(method)' && new Keyed()[method[0]]() === 3 &&
+        \\    live.description === 'live' && live.toString() === 'Symbol(live)' &&
+        \\    registered === Symbol.for('shared') && Symbol.keyFor(registered) === 'shared' &&
+        \\    seen[Symbol('trap')] === 'trap' && Object.getOwnPropertySymbols(Array.prototype).indexOf(Symbol.iterator) >= 0;
+        \\}
+        \\churn();
+        \\check();
+    );
+    try std.testing.expect(installed.isBoolean() and installed.asBool());
+    for (0..3) |_| {
+        const later = try ctx.evaluate("churn(); check();");
+        try std.testing.expect(later.isBoolean() and later.asBool());
+    }
+}
+
 test "RegExp replace keeps match results and replacer arguments rooted" {
     try runAllocationHeavyWitness(regexpReplaceKeepsValuesRooted);
 }

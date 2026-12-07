@@ -2716,9 +2716,19 @@ pub const ObjectOptionalBytes = extern struct {
     }
 };
 
+/// `"\x00s"` followed by the decimal digits of a 64-bit serial.
+pub const symbol_key_capacity = 2 + 20;
+
 pub const ObjectPrimitiveState = extern union {
     symbol: extern struct {
-        key: ObjectOptionalBytes = .{},
+        /// Encoded property key (`"\x00s<serial>"`), stored inline so a symbol
+        /// that is never used as a property key owns no storage outside its
+        /// own sidecar (#1139). The slice `symbolKey` returns points here.
+        key_bytes: [symbol_key_capacity]u8 = @splat(0),
+        key_len: u8 = 0,
+        /// `description` was copied into the object's own backing and is
+        /// released with it (see `setSymbolDescription`).
+        description_owned: bool = false,
         description: ObjectOptionalBytes = .{},
     },
     bigint: extern struct {
@@ -3725,10 +3735,17 @@ pub const Object = struct {
         self.behavior.is_custom_getter_setter = data.custom;
     }
 
+    /// The symbol's encoded property key. The bytes live in the symbol's own
+    /// sidecar and are released with it. Objects copy a key they install, but
+    /// recovering the Symbol from that key later (`getOwnPropertySymbols`,
+    /// Proxy traps) needs the symbol to still exist: install the key of a
+    /// symbol that is not a rooted intrinsic only through
+    /// `Interpreter.keyOf` / `registerSymbol`, which keep it alive.
     pub inline fn symbolKey(self: *const Object) []const u8 {
         const cold = self.coldState() orelse return "";
         if (!cold.hasRare(.primitive)) return "";
-        return cold.rare.primitive.symbol.key.get() orelse "";
+        const symbol = &cold.rare.primitive.symbol;
+        return symbol.key_bytes[0..symbol.key_len];
     }
 
     pub inline fn symbolDescription(self: *const Object) ?[]const u8 {
@@ -3755,7 +3772,24 @@ pub const Object = struct {
     }
 
     pub fn setSymbolKey(self: *Object, key: []const u8) void {
-        self.coldState().?.rare.primitive.symbol.key = .init(key);
+        const symbol = &self.coldState().?.rare.primitive.symbol;
+        std.debug.assert(key.len <= symbol_key_capacity);
+        @memcpy(symbol.key_bytes[0..key.len], key);
+        symbol.key_len = @intCast(key.len);
+    }
+
+    /// Give an unpublished symbol its [[Description]]. The bytes are copied
+    /// into the object's own backing, which the collector releases with the
+    /// object; the caller keeps ownership of `description`. The sidecar holds
+    /// unmanaged bytes, so they cannot borrow a moving String cell (#816),
+    /// and in the execution arena they outlived every collected symbol (#1139).
+    pub fn setSymbolDescription(self: *Object, fallback: std.mem.Allocator, description: ?[]const u8) std.mem.Allocator.Error!void {
+        const symbol = &self.coldState().?.rare.primitive.symbol;
+        std.debug.assert(symbol.description.ptr == null);
+        const bytes = description orelse return;
+        const backing = self.backingFor(fallback, "cold");
+        symbol.description = .init(try backing.dupe(u8, bytes));
+        symbol.description_owned = self.backingAllocatorIfActive() != null;
     }
 
     pub inline fn errorName(self: *const Object) []const u8 {

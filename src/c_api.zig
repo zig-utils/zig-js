@@ -22742,7 +22742,10 @@ fn propertyKeyBytes(c: *Context, machine: *interp.Interpreter, key_ref: JSValueR
         setException(c, exception, "OutOfMemory");
         return null;
     };
-    if (key.isObject() and key.asObj().is_symbol) return key.asObj().symbolKey();
+    if (key.isObject() and key.asObj().is_symbol) return machine.registerSymbol(key.asObj()) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
     return key.toString(c.arena()) catch {
         setException(c, exception, "OutOfMemory");
         return null;
