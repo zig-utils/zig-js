@@ -21,7 +21,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
       - name: Install the published managed compiler
         uses: pantry-pm/pantry/packages/action@edda9c23439a37a35e0f828315e2380889cc75e9 # v0.11.92
         with:
@@ -41,7 +41,7 @@ jobs:
           for target in aarch64-ios x86_64-ios-simulator aarch64-ios-simulator; do
             zig build-obj -target "$target" -lc -Mroot=.github/probes/mobile-io.zig -femit-bin="artifacts/mobile-io/$target.o"
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: runner.os == 'macOS'
         with:
           name: mobile-io-${{ matrix.zig }}

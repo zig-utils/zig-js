@@ -195,10 +195,21 @@
       "status": "allowed",
       "scope": "release publication bootstrap",
       "locator": "pantry-pm/pantry/packages/action",
-      "pin": "pantry-pm/pantry fada133db14e94ebc132d2519ea71c2f79f467ed",
+      "pin": "pantry-pm/pantry fada133db14e94ebc132d2519ea71c2f79f467ed; mobile-io edda9c23439a37a35e0f828315e2380889cc75e9",
       "license": "MIT",
       "affects_runtime_semantics": false,
-      "runtime_semantics": "Owner-maintained release publication only; never part of libzig-js."
+      "runtime_semantics": "Owner-maintained CI and release publication bootstrap only; never part of libzig-js."
+    },
+    {
+      "id": "zig-js-ecosystem-workflow",
+      "class": "owner_maintained_pinned_tooling",
+      "status": "allowed",
+      "scope": "reusable ecosystem verification workflow",
+      "locator": "zig-utils/zig-js-ecosystem/.github/workflows/ecosystem.yml",
+      "pin": "zig-utils/zig-js-ecosystem 76b5b9a4e67ab69a672dce9cc6eb9f0cbf86a72c",
+      "license": "MIT",
+      "affects_runtime_semantics": false,
+      "runtime_semantics": "Owner-maintained downstream ecosystem verification workflow; never part of libzig-js."
     }
   ],
   "boundaries": {
@@ -207,8 +218,8 @@
       {"name": "zig_gc", "repository": "zig-utils/zig-gc", "revision": "9bdb139cb4c6cdaa37b6fa2abebcf549cfe43762", "hash": "zig_gc-0.0.1-e4SVf1WzBAA0WpyH09Vg97LmvYYKPjZ9n8LBvrwGxh-V", "edge": "zig-gc"}
     ],
     "owned_sibling_checkouts": [
-      { "repository": "zig-utils/zig-regex", "path": "zig-regex", "revision": "fdd9c2e333ea6ac2fd06d080d939ef7f11d61b1b", "occurrences": 8, "edge": "zig-regex" },
-      { "repository": "zig-utils/zig-gc", "path": "zig-gc", "revision": "73c802e05768a729614e9c4296abb118aa06faf9", "occurrences": 8, "edge": "zig-gc" },
+      { "repository": "zig-utils/zig-regex", "path": "zig-regex", "revision": "fdd9c2e333ea6ac2fd06d080d939ef7f11d61b1b", "occurrences": 9, "edge": "zig-regex" },
+      { "repository": "zig-utils/zig-gc", "path": "zig-gc", "revision": "73c802e05768a729614e9c4296abb118aa06faf9", "occurrences": 9, "edge": "zig-gc" },
       { "repository": "home-lang/home", "path": "Home/lang", "revision": "d01469e9dd90e84cf9434b056390dcb4667b18bc", "occurrences": 4, "edge": "home-tool-runtime" },
       { "repository": "zig-utils/zig-regex", "path": "Libraries/zig-regex", "revision": "fdd9c2e333ea6ac2fd06d080d939ef7f11d61b1b", "occurrences": 1, "edge": "zig-regex" },
       { "repository": "zig-utils/zig-gc", "path": "Libraries/zig-gc", "revision": "73c802e05768a729614e9c4296abb118aa06faf9", "occurrences": 1, "edge": "zig-gc" },
@@ -257,11 +268,13 @@
       { "manifest": "package.json", "name": "docs:data", "command": "~/Code/Home/lang/zig-out/bin/home-tool run scripts/gen-test262-data.ts", "edge": "home-tool-runtime" }
     ],
     "ci_actions": [
-      { "name": "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803", "count": 33, "edge": "ci-bootstrap-actions" },
-      { "name": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02", "count": 2, "edge": "ci-bootstrap-actions" },
+      { "name": "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803", "count": 38, "edge": "ci-bootstrap-actions" },
+      { "name": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02", "count": 5, "edge": "ci-bootstrap-actions" },
       { "name": "stacksjs/action-releaser@e925e292fd97978624d41cb513d7b1a5e120d693", "count": 1, "edge": "ci-bootstrap-actions" },
-      { "name": "pantry-pm/pantry/packages/action@4ad0cc7b728ba6dc295fcccf9b88240f9fe610c9", "count": 9, "edge": "pantry-docs-bootstrap" },
-      { "name": "pantry-pm/pantry/packages/action@fada133db14e94ebc132d2519ea71c2f79f467ed", "count": 1, "edge": "pantry-release-bootstrap" }
+      { "name": "pantry-pm/pantry/packages/action@4ad0cc7b728ba6dc295fcccf9b88240f9fe610c9", "count": 10, "edge": "pantry-docs-bootstrap" },
+      { "name": "pantry-pm/pantry/packages/action@fada133db14e94ebc132d2519ea71c2f79f467ed", "count": 1, "edge": "pantry-release-bootstrap" },
+      { "name": "pantry-pm/pantry/packages/action@edda9c23439a37a35e0f828315e2380889cc75e9", "count": 1, "edge": "pantry-release-bootstrap" },
+      { "name": "zig-utils/zig-js-ecosystem/.github/workflows/ecosystem.yml@76b5b9a4e67ab69a672dce9cc6eb9f0cbf86a72c", "count": 1, "edge": "zig-js-ecosystem-workflow" }
     ],
     "pinned_downloads": [
       { "url": "https://github.com/BurntSushi/ripgrep/releases/download/$RIPGREP_VERSION/ripgrep-$RIPGREP_VERSION-x86_64-unknown-linux-musl.tar.gz", "sha256": "1c9297be4a084eea7ecaedf93eb03d058d6faae29bbc57ecdaf5063921491599", "occurrences": 1, "edge": "pinned-ripgrep-bootstrap" },

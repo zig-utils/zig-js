@@ -584,7 +584,11 @@ fn auditToolMigrationInventory(gpa: std.mem.Allocator, io: std.Io, inventory: To
         const name_end = std.mem.indexOfScalarPos(u8, index_source, name_start, 0) orelse return fail("unterminated git index path", .{});
         const path = index_source[name_start..name_end];
         const mode = std.mem.readInt(u32, index_source[cursor + 24 ..][0..4], .big);
-        if (toolIndex(inventory, path)) |i| found_tools[i] = true;
+        if (toolIndex(inventory, path)) |i| {
+            found_tools[i] = true;
+        } else if ((std.mem.startsWith(u8, path, "tools/") or std.mem.startsWith(u8, path, "scripts/")) and expectedRuntime(path) != null) {
+            return fail("tracked script '{s}' is missing from tool migration inventory", .{path});
+        }
 
         // Do not follow tracked symlinks while classifying call sites. The real
         // tracked target is audited directly, and following links would count
@@ -735,18 +739,26 @@ fn auditGitIndex(gpa: std.mem.Allocator, io: std.Io, inventory: Inventory) !void
 }
 
 fn auditCi(gpa: std.mem.Allocator, io: std.Io, inventory: Inventory) !void {
-    const workflow_paths = [_][]const u8{
-        ".github/workflows/ci.yml",
-        ".github/workflows/performance.yml",
-        ".github/workflows/release.yml",
-    };
-    var sources: [workflow_paths.len][]u8 = undefined;
-    var loaded: usize = 0;
-    defer for (sources[0..loaded]) |source| gpa.free(source);
-    for (&sources, workflow_paths) |*source, path| {
-        source.* = try read(gpa, io, path);
-        loaded += 1;
+    var sources_list: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (sources_list.items) |source| gpa.free(source);
+        sources_list.deinit(gpa);
     }
+    {
+        var dir = try std.Io.Dir.cwd().openDir(io, ".github/workflows", .{ .iterate = true });
+        defer dir.close(io);
+        var walker = try dir.walk(gpa);
+        defer walker.deinit();
+        while (try walker.next(io)) |entry| {
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.basename, ".yml") and !std.mem.endsWith(u8, entry.basename, ".yaml")) continue;
+            const source = try entry.dir.readFileAlloc(io, entry.basename, gpa, .limited(max_source_bytes));
+            errdefer gpa.free(source);
+            try sources_list.append(gpa, source);
+        }
+    }
+    if (sources_list.items.len == 0) return fail("no workflow files found under .github/workflows", .{});
+    const sources = sources_list.items;
 
     var sibling_occurrences: usize = 0;
     for (inventory.boundaries.owned_sibling_checkouts) |item| {
@@ -756,33 +768,33 @@ fn auditCi(gpa: std.mem.Allocator, io: std.Io, inventory: Inventory) !void {
             .{ item.repository, item.path, item.revision },
         );
         defer gpa.free(fragment);
-        const actual = countSources(&sources, fragment);
+        const actual = countSources(sources, fragment);
         if (actual != item.occurrences)
             return fail("owned sibling {s}@{s} occurs {d} times, expected {d}", .{ item.repository, item.revision, actual, item.occurrences });
         sibling_occurrences += item.occurrences;
     }
-    if (countSources(&sources, "repository: ") != sibling_occurrences)
+    if (countSources(sources, "repository: ") != sibling_occurrences)
         return fail("workflow set contains an unclassified owned sibling checkout", .{});
 
     var action_occurrences: usize = 0;
     for (inventory.boundaries.ci_actions) |item| {
         const fragment = try std.fmt.allocPrint(gpa, "uses: {s}", .{item.name});
         defer gpa.free(fragment);
-        const actual = countSources(&sources, fragment);
+        const actual = countSources(sources, fragment);
         if (actual != item.count) return fail("workflow action '{s}' occurs {d} times, expected {d}", .{ item.name, actual, item.count });
         action_occurrences += item.count;
     }
-    if (countSources(&sources, "uses: ") != action_occurrences) return fail("workflow set contains an unclassified action", .{});
+    if (countSources(sources, "uses: ") != action_occurrences) return fail("workflow set contains an unclassified action", .{});
 
     var download_occurrences: usize = 0;
     for (inventory.boundaries.pinned_downloads) |item| {
-        const urls = countSources(&sources, item.url);
-        const hashes = countSources(&sources, item.sha256);
+        const urls = countSources(sources, item.url);
+        const hashes = countSources(sources, item.sha256);
         if (urls != item.occurrences or hashes != item.occurrences)
             return fail("download pin '{s}' occurs URL/hash {d}/{d}, expected {d}/{d}", .{ item.url, urls, hashes, item.occurrences, item.occurrences });
         download_occurrences += item.occurrences;
     }
-    if (countSources(&sources, "releases/download/") != download_occurrences)
+    if (countSources(sources, "releases/download/") != download_occurrences)
         return fail("workflow set contains an unclassified release download", .{});
 
     for (inventory.boundaries.pinned_ci_corpora) |item| {
@@ -803,7 +815,7 @@ fn auditCi(gpa: std.mem.Allocator, io: std.Io, inventory: Inventory) !void {
         }
         if (!matched) return fail("CI corpus {s}@{s} is not pinned beside its remote", .{ item.url, item.revision });
     }
-    if (countSources(&sources, "remote add origin https://github.com/WebAssembly/") != inventory.boundaries.pinned_ci_corpora.len)
+    if (countSources(sources, "remote add origin https://github.com/WebAssembly/") != inventory.boundaries.pinned_ci_corpora.len)
         return fail("workflow set contains an unclassified WebAssembly corpus checkout", .{});
 }
 
