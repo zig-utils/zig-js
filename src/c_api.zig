@@ -2939,8 +2939,21 @@ fn cApiConstructorConstruct(
         return error.Throw;
     };
     if (data.callback) |callback| {
-        const js_args = try machine.arena.alloc(JSValueRef, args.len);
-        for (args, js_args) |arg, *slot| slot.* = box(data.context, arg) orelse return error.OutOfMemory;
+        var stack_args: [16]JSValueRef = undefined;
+        const js_args: []JSValueRef = if (args.len <= stack_args.len)
+            stack_args[0..args.len]
+        else
+            try gpa.alloc(JSValueRef, args.len);
+        defer if (args.len > stack_args.len) gpa.free(js_args);
+        var protected_count: usize = 0;
+        defer for (js_args[0..protected_count]) |ref| unprotectCallbackRef(data.context, ref);
+        for (args, js_args) |arg, *slot| {
+            slot.* = box(data.context, arg) orelse return error.OutOfMemory;
+            try protectCallbackRef(data.context, slot.*);
+            protected_count += 1;
+        }
+        try protectCallbackRef(data.context, data.constructor_ref);
+        defer unprotectCallbackRef(data.context, data.constructor_ref);
         var exception: JSValueRef = null;
         const result = callback(
             @ptrCast(data.context),
@@ -3282,13 +3295,28 @@ fn classCall(
     var class: ?*CClass = target.class;
     while (class) |item| : (class = item.parent) {
         const callback = item.definition.call_as_function orelse continue;
-        const js_args = try machine.arena.alloc(JSValueRef, args.len);
-        for (args, js_args) |arg, *slot| slot.* = box(target.context, arg) orelse return error.OutOfMemory;
+        var stack_args: [16]JSValueRef = undefined;
+        const js_args: []JSValueRef = if (args.len <= stack_args.len)
+            stack_args[0..args.len]
+        else
+            try gpa.alloc(JSValueRef, args.len);
+        defer if (args.len > stack_args.len) gpa.free(js_args);
+        var protected_count: usize = 0;
+        defer for (js_args[0..protected_count]) |ref| unprotectCallbackRef(target.context, ref);
+        for (args, js_args) |arg, *slot| {
+            slot.* = box(target.context, arg) orelse return error.OutOfMemory;
+            try protectCallbackRef(target.context, slot.*);
+            protected_count += 1;
+        }
         const this_ref = if (this_value.isObject() and !this_value.asObj().is_symbol and !this_value.asObj().is_bigint)
             box(target.context, this_value)
         else
             box(target.context, Value.obj(target.context.global_object));
         if (this_ref == null) return error.OutOfMemory;
+        try protectCallbackRef(target.context, this_ref);
+        defer unprotectCallbackRef(target.context, this_ref);
+        try protectCallbackRef(target.context, target.object_ref);
+        defer unprotectCallbackRef(target.context, target.object_ref);
         var exception: JSValueRef = null;
         const result = callback(
             @ptrCast(target.context),
@@ -3322,8 +3350,21 @@ fn classConstruct(
     var class: ?*CClass = target.class;
     while (class) |item| : (class = item.parent) {
         const callback = item.definition.call_as_constructor orelse continue;
-        const js_args = try machine.arena.alloc(JSValueRef, args.len);
-        for (args, js_args) |arg, *slot| slot.* = box(target.context, arg) orelse return error.OutOfMemory;
+        var stack_args: [16]JSValueRef = undefined;
+        const js_args: []JSValueRef = if (args.len <= stack_args.len)
+            stack_args[0..args.len]
+        else
+            try gpa.alloc(JSValueRef, args.len);
+        defer if (args.len > stack_args.len) gpa.free(js_args);
+        var protected_count: usize = 0;
+        defer for (js_args[0..protected_count]) |ref| unprotectCallbackRef(target.context, ref);
+        for (args, js_args) |arg, *slot| {
+            slot.* = box(target.context, arg) orelse return error.OutOfMemory;
+            try protectCallbackRef(target.context, slot.*);
+            protected_count += 1;
+        }
+        try protectCallbackRef(target.context, target.object_ref);
+        defer unprotectCallbackRef(target.context, target.object_ref);
         var exception: JSValueRef = null;
         const result = callback(
             @ptrCast(target.context),
@@ -20705,6 +20746,58 @@ export fn JSValueMakeNumber(ctx: JSContextRef, n: f64) callconv(.c) JSValueRef {
     return box(c, Value.num(n));
 }
 
+/// Return canonical WTF-8 bytes for a `JsString`. Well-formed strings borrow
+/// `s.bytes` zero-copy; strings created from UTF-16 containing lone surrogates
+/// encode `s.utf16Slice()` into `scratch` so unpaired surrogates survive
+/// round-tripping through JS strings and property keys instead of turning into
+/// U+FFFD.
+fn jsStringAsWtf8(s: *JsString, scratch: *std.ArrayListUnmanaged(u8)) error{OutOfMemory}![]const u8 {
+    if (!s.has_unpaired_surrogate) return s.bytes;
+    const units = try s.utf16Slice();
+    try scratch.ensureTotalCapacity(gpa, units.len * 3);
+    var i: usize = 0;
+    while (i < units.len) {
+        const u = units[i];
+        if (u < 0x80) {
+            scratch.appendAssumeCapacity(@intCast(u));
+            i += 1;
+        } else if (u < 0x800) {
+            scratch.appendAssumeCapacity(@intCast(0xC0 | (u >> 6)));
+            scratch.appendAssumeCapacity(@intCast(0x80 | (u & 0x3F)));
+            i += 1;
+        } else if (u >= 0xD800 and u <= 0xDBFF and i + 1 < units.len and units[i + 1] >= 0xDC00 and units[i + 1] <= 0xDFFF) {
+            const cp: u21 = 0x10000 + ((@as(u21, u - 0xD800) << 10) | @as(u21, units[i + 1] - 0xDC00));
+            scratch.appendAssumeCapacity(@intCast(0xF0 | (cp >> 18)));
+            scratch.appendAssumeCapacity(@intCast(0x80 | ((cp >> 12) & 0x3F)));
+            scratch.appendAssumeCapacity(@intCast(0x80 | ((cp >> 6) & 0x3F)));
+            scratch.appendAssumeCapacity(@intCast(0x80 | (cp & 0x3F)));
+            i += 2;
+        } else {
+            scratch.appendAssumeCapacity(@intCast(0xE0 | (u >> 12)));
+            scratch.appendAssumeCapacity(@intCast(0x80 | ((u >> 6) & 0x3F)));
+            scratch.appendAssumeCapacity(@intCast(0x80 | (u & 0x3F)));
+            i += 1;
+        }
+    }
+    return scratch.items;
+}
+
+fn protectCallbackRef(c: *Context, ref: JSValueRef) error{OutOfMemory}!void {
+    if (c.gc == null) return;
+    const raw = ref orelse return;
+    const boxed = boxedFrom(ref) orelse return;
+    if (boxed.private_kind != .value) return;
+    if (!valueProtectInContext(c, boxed, raw)) return error.OutOfMemory;
+}
+
+fn unprotectCallbackRef(c: *Context, ref: JSValueRef) void {
+    if (c.gc == null) return;
+    const raw = ref orelse return;
+    const boxed = boxedFrom(ref) orelse return;
+    if (boxed.private_kind != .value) return;
+    _ = valueUnprotectInContext(c, boxed, raw);
+}
+
 export fn JSValueMakeString(ctx: JSContextRef, str: JSStringRef) callconv(.c) JSValueRef {
     const c = ctxFrom(ctx) orelse return null;
     const s = strFrom(str) orelse return null;
@@ -20712,14 +20805,19 @@ export fn JSValueMakeString(ctx: JSContextRef, str: JSStringRef) callconv(.c) JS
     defer gc_mod.restoreActiveContext(gc_saved);
     const sa_saved = strcell.setActiveArena(c.arena());
     defer _ = strcell.setActiveArena(sa_saved);
-    return box(c, Value.strAlloc(c.arena(), s.bytes) catch return null);
+    var wtf8_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer wtf8_buf.deinit(gpa);
+    const wtf8 = jsStringAsWtf8(s, &wtf8_buf) catch return null;
+    return box(c, Value.strAlloc(c.arena(), wtf8) catch return null);
 }
 
 export fn JSValueMakeSymbol(ctx: JSContextRef, description: JSStringRef) callconv(.c) JSValueRef {
     const c = ctxFrom(ctx) orelse return null;
+    var wtf8_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer wtf8_buf.deinit(gpa);
     const desc: ?[]const u8 = if (description) |_| blk: {
         const source = strFrom(description) orelse return null;
-        break :blk source.bytes;
+        break :blk jsStringAsWtf8(source, &wtf8_buf) catch return null;
     } else null;
 
     const gc_saved = gc_mod.setActiveContext(c);
@@ -22723,7 +22821,10 @@ export fn JSObjectHasProperty(ctx: JSContextRef, object: JSObjectRef, name: JSSt
     var machine = c.interpreter();
     c.pushActiveInterpreter(&machine) catch return false;
     defer c.popActiveInterpreter(&machine);
-    return machine.hasPropertyResult(obj, key.bytes) catch false;
+    var wtf8_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer wtf8_buf.deinit(gpa);
+    const key_bytes = jsStringAsWtf8(key, &wtf8_buf) catch return false;
+    return machine.hasPropertyResult(obj, key_bytes) catch false;
 }
 
 fn propertyKeyBytes(c: *Context, machine: *interp.Interpreter, key_ref: JSValueRef, exception: ExceptionRef) ?[]const u8 {
@@ -22791,7 +22892,13 @@ export fn JSObjectGetProperty(ctx: JSContextRef, object: JSObjectRef, name: JSSt
         return null;
     };
     defer c.popActiveInterpreter(&machine);
-    const result = machine.getProperty(Value.obj(obj), key.bytes) catch |err| {
+    var wtf8_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer wtf8_buf.deinit(gpa);
+    const key_bytes = jsStringAsWtf8(key, &wtf8_buf) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    const result = machine.getProperty(Value.obj(obj), key_bytes) catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
         } else {
@@ -22843,8 +22950,14 @@ export fn JSObjectSetProperty(ctx: JSContextRef, object: JSObjectRef, name: JSSt
         return;
     };
     defer c.popActiveInterpreter(&machine);
-    const had_own = interp.objectHasOwn(obj, key.bytes);
-    const accepted = machine.setMemberResult(Value.obj(obj), key.bytes, property_value, Value.obj(obj)) catch |err| {
+    var wtf8_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer wtf8_buf.deinit(gpa);
+    const key_bytes = jsStringAsWtf8(key, &wtf8_buf) catch {
+        setException(c, exception, "OutOfMemory");
+        return;
+    };
+    const had_own = interp.objectHasOwn(obj, key_bytes);
+    const accepted = machine.setMemberResult(Value.obj(obj), key_bytes, property_value, Value.obj(obj)) catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
         } else setException(c, exception, @errorName(err));
@@ -22854,8 +22967,8 @@ export fn JSObjectSetProperty(ctx: JSContextRef, object: JSObjectRef, name: JSSt
         setException(c, exception, "TypeError: property assignment was rejected");
         return;
     }
-    if (!had_own and interp.objectHasOwn(obj, key.bytes)) {
-        obj.setAttr(c.arena(), key.bytes, propAttrFromC(attrs)) catch {
+    if (!had_own and interp.objectHasOwn(obj, key_bytes)) {
+        obj.setAttr(c.arena(), key_bytes, propAttrFromC(attrs)) catch {
             setException(c, exception, "OutOfMemory");
         };
     }
@@ -22878,7 +22991,13 @@ export fn JSObjectDeleteProperty(ctx: JSContextRef, object: JSObjectRef, name: J
         return false;
     };
     defer c.popActiveInterpreter(&machine);
-    return machine.deleteOwn(obj, key.bytes) catch |err| {
+    var wtf8_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer wtf8_buf.deinit(gpa);
+    const key_bytes = jsStringAsWtf8(key, &wtf8_buf) catch {
+        setException(c, exception, "OutOfMemory");
+        return false;
+    };
+    return machine.deleteOwn(obj, key_bytes) catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
         } else setException(c, exception, @errorName(err));
@@ -23162,10 +23281,27 @@ fn hostCallbackNative(ctx: *anyopaque, this: Value, args: []const Value) value.H
         machine.exception = Value.str("TypeError: host callback missing context");
         return error.Throw;
     }));
-    const js_args = try machine.arena.alloc(JSValueRef, args.len);
-    for (args, js_args) |arg, *slot| slot.* = box(c, arg);
+    var stack_args: [16]JSValueRef = undefined;
+    const js_args: []JSValueRef = if (args.len <= stack_args.len)
+        stack_args[0..args.len]
+    else
+        try gpa.alloc(JSValueRef, args.len);
+    defer if (args.len > stack_args.len) gpa.free(js_args);
+    var protected_count: usize = 0;
+    defer for (js_args[0..protected_count]) |ref| unprotectCallbackRef(c, ref);
+    for (args, js_args) |arg, *slot| {
+        slot.* = box(c, arg) orelse return error.OutOfMemory;
+        try protectCallbackRef(c, slot.*);
+        protected_count += 1;
+    }
+    const fn_ref = box(c, Value.obj(obj)) orelse return error.OutOfMemory;
+    try protectCallbackRef(c, fn_ref);
+    defer unprotectCallbackRef(c, fn_ref);
+    const this_ref = box(c, this) orelse return error.OutOfMemory;
+    try protectCallbackRef(c, this_ref);
+    defer unprotectCallbackRef(c, this_ref);
     var exception: JSValueRef = null;
-    const result = cb(@ptrCast(c), box(c, Value.obj(obj)), box(c, this), args.len, js_args.ptr, &exception);
+    const result = cb(@ptrCast(c), fn_ref, this_ref, args.len, js_args.ptr, &exception);
     if (result) |ref| return valueFromContext(c, ref) orelse return machine.throwError("TypeError", "host callback returned invalid value");
     if (exception) |ref| {
         machine.exception = valueFromContext(c, ref) orelse Value.str("TypeError: host callback set invalid exception");
@@ -37391,4 +37527,69 @@ test "private VM termination watchdog never sets the owner's permanent stop" {
             "var counter = 0; while (counter < 4096) counter++; counter",
         )).asNum());
     }
+}
+
+test "C-API callback roots arguments across GC and JSValueMakeString preserves lone surrogates" {
+    const Callback = struct {
+        fn call(
+            ctx: JSContextRef,
+            _: JSObjectRef,
+            _: JSObjectRef,
+            argc: usize,
+            argv: ?[*]const JSValueRef,
+            exception: ExceptionRef,
+        ) callconv(.c) JSValueRef {
+            if (argc < 1 or argv == null) return JSValueMakeUndefined(ctx);
+            const c = ctxFrom(ctx) orelse return null;
+            // Allocate garbage and trigger a full collection while the callback
+            // holds only the un-protected argv[0] handle.
+            JSGarbageCollect(ctx);
+            const prop = JSStringCreateWithUTF8CString("tag");
+            defer JSStringRelease(prop);
+            const obj = JSValueToObject(ctx, argv.?[0], exception) orelse return null;
+            _ = c;
+            return JSObjectGetProperty(ctx, obj, prop, exception);
+        }
+    };
+    const ctx = JSGlobalContextCreate(null) orelse return error.OutOfMemory;
+    defer JSGlobalContextRelease(ctx);
+    const fn_name = JSStringCreateWithUTF8CString("probeArg");
+    defer JSStringRelease(fn_name);
+    const fn_obj = JSObjectMakeFunctionWithCallback(ctx, fn_name, Callback.call) orelse return error.OutOfMemory;
+    const global = JSContextGetGlobalObject(ctx);
+    var exc: JSValueRef = null;
+    JSObjectSetProperty(ctx, global, fn_name, fn_obj, 0, &exc);
+    try std.testing.expect(exc == null);
+
+    // Invoke callback with a freshly allocated object that has no other JS root.
+    const script = JSStringCreateWithUTF8CString("probeArg({ tag: 12345 })");
+    defer JSStringRelease(script);
+    const res = JSEvaluateScript(ctx, script, null, null, 1, &exc) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(exc == null);
+    try std.testing.expectEqual(@as(f64, 12345), JSValueToNumber(ctx, res, &exc));
+
+    // Lone surrogate 0xD800 must round-trip losslessly through JSValueMakeString
+    // and JSObjectSetProperty / JSObjectGetProperty instead of becoming 0xFFFD.
+    const units = [_]u16{ 0xD800, 'x' };
+    const lone = JSStringCreateWithCharacters(&units, units.len) orelse return error.OutOfMemory;
+    defer JSStringRelease(lone);
+    const js_str = JSValueMakeString(ctx, lone) orelse return error.TestUnexpectedResult;
+    const key_name = JSStringCreateWithUTF8CString("loneVal");
+    defer JSStringRelease(key_name);
+    JSObjectSetProperty(ctx, global, key_name, js_str, 0, &exc);
+    try std.testing.expect(exc == null);
+    JSObjectSetProperty(ctx, global, lone, JSValueMakeNumber(ctx, 77), 0, &exc);
+    try std.testing.expect(exc == null);
+    const read_back = JSObjectGetProperty(ctx, global, lone, &exc) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(exc == null);
+    try std.testing.expectEqual(@as(f64, 77), JSValueToNumber(ctx, read_back, &exc));
+    try std.testing.expect(JSObjectHasProperty(ctx, global, lone));
+
+    const check_script = JSStringCreateWithUTF8CString(
+        "loneVal.length === 2 && loneVal.charCodeAt(0) === 0xD800 && loneVal.charCodeAt(1) === 120 && globalThis['\\uD800x'] === 77",
+    );
+    defer JSStringRelease(check_script);
+    const ok = JSEvaluateScript(ctx, check_script, null, null, 1, &exc) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(exc == null);
+    try std.testing.expect(JSValueToBoolean(ctx, ok));
 }
