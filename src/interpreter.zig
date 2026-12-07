@@ -12261,12 +12261,25 @@ pub const Interpreter = struct {
             if (prim.isObject() and prim.asObj().is_symbol)
                 return self.throwError("TypeError", "Cannot convert a symbol to a string");
             if (prim.isString()) return prim;
-            var scratch = self.stringScratch();
-            defer scratch.deinit();
-            return Value.strAlloc(self.arena, try prim.toString(scratch.allocator()));
+            return self.primitiveStringValue(prim);
         }
         if (v.isString()) return v;
-        if (v.isNumber()) if (smallIntegerString(v.asNum())) |cell| return Value.strCell(cell);
+        return self.primitiveStringValue(v);
+    }
+
+    /// ToString of a non-String primitive as a managed String. A Number's
+    /// text is short and bounded, so it is formatted in a stack buffer: this
+    /// runs for every `string + number`, and a heap scratch per conversion
+    /// costs an allocation and a release each time. Anything that does not
+    /// fit (a BigInt's digits) uses operation scratch instead.
+    fn primitiveStringValue(self: *Interpreter, v: Value) EvalError!Value {
+        if (v.isNumber()) {
+            if (smallIntegerString(v.asNum())) |cell| return Value.strCell(cell);
+            // Sized for the formatter's own working capacity, not just the text.
+            var buffer: [1024]u8 = undefined;
+            var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+            if (v.toString(fixed.allocator())) |text| return Value.strAlloc(self.arena, text) else |_| {}
+        }
         var scratch = self.stringScratch();
         defer scratch.deinit();
         return Value.strAlloc(self.arena, try v.toString(scratch.allocator()));
