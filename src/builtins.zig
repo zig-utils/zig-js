@@ -2888,13 +2888,15 @@ pub fn numberIsFinite(ctx: *anyopaque, this: Value, args: []const Value) HostErr
 pub fn stringFromCharCode(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
     _ = this;
     const self = interp(ctx);
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(out_alloc);
     for (args) |c| {
         const n = try self.toNumberV(c);
         const code: u16 = if (std.math.isNan(n) or std.math.isInf(n)) 0 else @intFromFloat(@mod(@trunc(n), 65536));
-        try appendCodePointWtf8(self.arena, &buf, @intCast(code));
+        try appendCodePointWtf8(out_alloc, &buf, @intCast(code));
     }
-    return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+    return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
 }
 
 /// Append code point `cp` (already validated to be ≤ 0x10FFFF) to `buf`. A lone
@@ -2917,8 +2919,10 @@ fn appendCodePointWtf8(arena: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8
 pub fn stringFromCodePoint(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
     _ = this;
     const self = interp(ctx);
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
-    try buf.ensureTotalCapacity(self.arena, args.len * 4);
+    errdefer buf.deinit(out_alloc);
+    try buf.ensureTotalCapacity(out_alloc, args.len * 4);
     for (args) |c| {
         // ToNumber(arg) runs valueOf/@@toPrimitive (and throws for a Symbol/BigInt)
         // BEFORE the integer-code-point range check.
@@ -2929,9 +2933,9 @@ pub fn stringFromCodePoint(ctx: *anyopaque, this: Value, args: []const Value) Ho
         // A lone surrogate (0xD800–0xDFFF) is a valid fromCodePoint argument even
         // though it is not a valid UTF-8 scalar; encode it as WTF-8 (the generic
         // 3-byte form) rather than rejecting it the way std.unicode does.
-        try appendCodePointWtf8(self.arena, &buf, cp);
+        try appendCodePointWtf8(out_alloc, &buf, cp);
     }
-    return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+    return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
 }
 
 /// `String.raw(template, ...subs)` — reassemble a template literal from its
@@ -2946,21 +2950,38 @@ pub fn stringRaw(ctx: *anyopaque, this: Value, args: []const Value) HostError!Va
     const raw = try self.getProperty(cooked, "raw");
     if (raw.isNull() or raw.isUndefined())
         return self.throwError("TypeError", "String.raw requires template.raw not be null or undefined");
+    const raw_root = try self.pushTempRoot(raw);
+    defer self.restoreTempRoots(raw_root);
     // ToLength(Get(raw,"length")) — ToNumber throws for a Symbol/BigInt length.
-    const segs = interpreter.toLen(try self.toNumberV(try self.getProperty(raw, "length")));
+    const segs = interpreter.toLen(try self.toNumberV(try self.getProperty(self.tempRoot(raw_root, raw), "length")));
     if (segs == 0) return Value.str("");
     const subs: []const Value = if (args.len > 1) args[1..] else &.{};
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(out_alloc);
     var i: usize = 0;
     while (i < segs) : (i += 1) {
-        const key = try std.fmt.allocPrint(self.arena, "{d}", .{i});
+        var key_buf: [24]u8 = undefined;
+        const key = std.fmt.bufPrint(&key_buf, "{d}", .{i}) catch unreachable;
         // ToString of each cooked segment and substitution runs valueOf/toString
         // (and throws for a Symbol), propagating any abrupt completion.
-        try buf.appendSlice(self.arena, try self.toStringWtf8(try self.getProperty(raw, key)));
+        {
+            var scratch = self.stringScratch();
+            defer scratch.deinit();
+            var slot: Value = Value.undef();
+            const seg = try self.toStringWtf8RootedIn(scratch.allocator(), try self.getProperty(self.tempRoot(raw_root, raw), key), &slot);
+            try buf.appendSlice(out_alloc, seg);
+        }
         if (i + 1 == segs) break;
-        if (i < subs.len) try buf.appendSlice(self.arena, try self.toStringWtf8(subs[i]));
+        if (i < subs.len) {
+            var scratch = self.stringScratch();
+            defer scratch.deinit();
+            var slot: Value = Value.undef();
+            const sub = try self.toStringWtf8RootedIn(scratch.allocator(), subs[i], &slot);
+            try buf.appendSlice(out_alloc, sub);
+        }
     }
-    return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+    return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
 }
 
 // ---- JSON --------------------------------------------------------------
@@ -5803,15 +5824,20 @@ fn appendUriEscapedCodePoint(arena: std.mem.Allocator, buf: *std.ArrayListUnmana
 /// Encode (24.5.2.1): ToString, then percent-escape every byte not in the
 /// `unescaped` set. `component` excludes the reserved set (encodeURIComponent).
 fn uriEncode(self: *Interpreter, v: Value, comptime component: bool) HostError!Value {
-    const s = try self.toStringWtf8(v);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    var slot: Value = Value.undef();
+    const s = try self.toStringWtf8RootedIn(scratch.allocator(), v, &slot);
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(out_alloc);
     var i: usize = 0;
     while (i < s.len) {
         const b = s[i];
         const keep = b < 0x80 and (std.mem.indexOfScalar(u8, uri_unreserved, b) != null or
             (!component and std.mem.indexOfScalar(u8, uri_reserved, b) != null));
         if (keep) {
-            try buf.append(self.arena, b);
+            try buf.append(out_alloc, b);
             i += 1;
         } else if (b >= 0x80) {
             if (wtf8SurrogateAt(s, i)) |lead| {
@@ -5819,21 +5845,21 @@ fn uriEncode(self: *Interpreter, v: Value, comptime component: bool) HostError!V
                 const trail = wtf8SurrogateAt(s, i + 3) orelse return self.throwError("URIError", "URI malformed");
                 if (!isLowSurrogateCp(trail)) return self.throwError("URIError", "URI malformed");
                 const cp: u21 = 0x10000 + ((lead - 0xD800) << 10) + (trail - 0xDC00);
-                try appendUriEscapedCodePoint(self.arena, &buf, cp);
+                try appendUriEscapedCodePoint(out_alloc, &buf, cp);
                 i += 6;
             } else {
                 const n = std.unicode.utf8ByteSequenceLength(b) catch return self.throwError("URIError", "URI malformed");
                 if (i + n > s.len) return self.throwError("URIError", "URI malformed");
                 _ = std.unicode.utf8Decode(s[i .. i + n]) catch return self.throwError("URIError", "URI malformed");
-                for (s[i .. i + n]) |bb| try appendUriEscapedByte(self.arena, &buf, bb);
+                for (s[i .. i + n]) |bb| try appendUriEscapedByte(out_alloc, &buf, bb);
                 i += n;
             }
         } else {
-            try appendUriEscapedByte(self.arena, &buf, b);
+            try appendUriEscapedByte(out_alloc, &buf, b);
             i += 1;
         }
     }
-    return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+    return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
 }
 
 /// Decode (24.5.2.2): ToString, then un-escape `%XX` runs. A single byte whose
@@ -5841,12 +5867,17 @@ fn uriEncode(self: *Interpreter, v: Value, comptime component: bool) HostError!V
 /// runs are decoded and validated. `full` (decodeURIComponent) has no reserved
 /// set. A malformed escape/sequence is a URIError.
 fn uriDecode(self: *Interpreter, v: Value, comptime full: bool) HostError!Value {
-    const s = try self.toStringWtf8(v);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    var slot: Value = Value.undef();
+    const s = try self.toStringWtf8RootedIn(scratch.allocator(), v, &slot);
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(out_alloc);
     var i: usize = 0;
     while (i < s.len) {
         if (s[i] != '%') {
-            try buf.append(self.arena, s[i]);
+            try buf.append(out_alloc, s[i]);
             i += 1;
             continue;
         }
@@ -5856,9 +5887,9 @@ fn uriDecode(self: *Interpreter, v: Value, comptime full: bool) HostError!Value 
         const b0: u8 = h * 16 + l;
         if (b0 < 0x80) {
             if (!full and std.mem.indexOfScalar(u8, uri_reserved, b0) != null) {
-                try buf.appendSlice(self.arena, s[i .. i + 3]); // keep the escape
+                try buf.appendSlice(out_alloc, s[i .. i + 3]); // keep the escape
             } else {
-                try buf.append(self.arena, b0);
+                try buf.append(out_alloc, b0);
             }
             i += 3;
         } else {
@@ -5880,15 +5911,15 @@ fn uriDecode(self: *Interpreter, v: Value, comptime full: bool) HostError!Value 
             if (cp > 0xFFFF) {
                 const high: u21 = 0xD800 + ((cp - 0x10000) >> 10);
                 const low: u21 = 0xDC00 + ((cp - 0x10000) & 0x3FF);
-                try appendCodePointWtf8(self.arena, &buf, high);
-                try appendCodePointWtf8(self.arena, &buf, low);
+                try appendCodePointWtf8(out_alloc, &buf, high);
+                try appendCodePointWtf8(out_alloc, &buf, low);
             } else {
-                try buf.appendSlice(self.arena, bytes[0..n]);
+                try buf.appendSlice(out_alloc, bytes[0..n]);
             }
             i = j;
         }
     }
-    return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+    return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
 }
 
 pub fn encodeURIFn(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
@@ -5933,9 +5964,14 @@ pub fn escapeFn(ctx: *anyopaque, this: Value, args: []const Value) HostError!Val
     const self = interp(ctx);
     // WTF-8 view: the Utf8Iterator below would panic on a flat-latin1 cell's raw
     // 1-byte-per-unit image (0x80–0xFF decodes as a truncated UTF-8 sequence).
-    const s = try self.toStringWtf8(arg(args, 0));
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    var slot: Value = Value.undef();
+    const s = try self.toStringWtf8RootedIn(scratch.allocator(), arg(args, 0), &slot);
     const keep = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789@*_+-./";
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(out_alloc);
     var it = std.unicode.Utf8Iterator{ .bytes = s, .i = 0 };
     while (it.nextCodepoint()) |cp| {
         // `escape` is defined over UTF-16 code units, not code points: an astral
@@ -5945,21 +5981,26 @@ pub fn escapeFn(ctx: *anyopaque, this: Value, args: []const Value) HostError!Val
             const v = cp - 0x10000;
             const high: u16 = @intCast(0xD800 + (v >> 10));
             const low: u16 = @intCast(0xDC00 + (v & 0x3FF));
-            escapeCodeUnit(self.arena, &buf, keep, high) catch return error.OutOfMemory;
-            escapeCodeUnit(self.arena, &buf, keep, low) catch return error.OutOfMemory;
+            escapeCodeUnit(out_alloc, &buf, keep, high) catch return error.OutOfMemory;
+            escapeCodeUnit(out_alloc, &buf, keep, low) catch return error.OutOfMemory;
         } else {
-            escapeCodeUnit(self.arena, &buf, keep, @intCast(cp)) catch return error.OutOfMemory;
+            escapeCodeUnit(out_alloc, &buf, keep, @intCast(cp)) catch return error.OutOfMemory;
         }
     }
-    return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+    return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
 }
 
 /// `unescape` (Annex B B.2.2): reverse of `escape` — `%uXXXX` and `%XX`.
 pub fn unescapeFn(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
     _ = this;
     const self = interp(ctx);
-    const s = try self.toStringWtf8(arg(args, 0));
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    var slot: Value = Value.undef();
+    const s = try self.toStringWtf8RootedIn(scratch.allocator(), arg(args, 0), &slot);
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(out_alloc);
     var cpbuf: [4]u8 = undefined;
     var i: usize = 0;
     while (i < s.len) {
@@ -5970,17 +6011,17 @@ pub fn unescapeFn(ctx: *anyopaque, this: Value, args: []const Value) HostError!V
             const cp: u21 = @as(u21, hexVal(s[i + 2]).?) << 12 | @as(u21, hexVal(s[i + 3]).?) << 8 |
                 @as(u21, hexVal(s[i + 4]).?) << 4 | hexVal(s[i + 5]).?;
             const n = std.unicode.utf8Encode(cp, &cpbuf) catch 1;
-            try buf.appendSlice(self.arena, cpbuf[0..n]);
+            try buf.appendSlice(out_alloc, cpbuf[0..n]);
             i += 6;
         } else if (s[i] == '%' and i + 3 <= s.len and hexVal(s[i + 1]) != null and hexVal(s[i + 2]) != null) {
             const cp: u21 = @as(u21, hexVal(s[i + 1]).?) * 16 + hexVal(s[i + 2]).?;
             const n = std.unicode.utf8Encode(cp, &cpbuf) catch 1;
-            try buf.appendSlice(self.arena, cpbuf[0..n]);
+            try buf.appendSlice(out_alloc, cpbuf[0..n]);
             i += 3;
         } else {
-            try buf.append(self.arena, s[i]);
+            try buf.append(out_alloc, s[i]);
             i += 1;
         }
     }
-    return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+    return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
 }

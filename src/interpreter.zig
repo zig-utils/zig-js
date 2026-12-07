@@ -9100,14 +9100,18 @@ pub const Interpreter = struct {
         // NativeFunction source form is anonymous (`function () { [native code] }`).
         // The source form consumes semantic StringData, never its physical cell
         // image, so a flat Latin-1 name must cross the canonical byte boundary.
+        var scratch = self.stringScratch();
+        defer scratch.deinit();
         const raw_name: []const u8 = if (o.boundFunction() != null)
             ""
         else if (o.getOwn("name")) |n|
-            (if (n.isString()) try n.asWtf8(self.arena) else "")
+            (if (n.isString()) try n.asWtf8(scratch.allocator()) else "")
         else
             "";
         const nm: []const u8 = if (raw_name.len > 0 and raw_name[0] == 0) "" else raw_name;
-        return try Value.strOwned(self.arena, try std.mem.concat(self.arena, u8, &.{ "function ", nm, "() { [native code] }" }));
+        if (nm.len == 0) return Value.str("function () { [native code] }");
+        const out_alloc = gc_mod.temporaryAllocator(self.arena);
+        return try Value.strOwned(out_alloc, try std.mem.concat(out_alloc, u8, &.{ "function ", nm, "() { [native code] }" }));
     }
 
     /// True if `node` is an *anonymous* function/class definition — the
@@ -21086,7 +21090,13 @@ pub const Interpreter = struct {
             if (dense_receiver.is_array and !dense_receiver.is_arguments and dense_receiver.accessorsMap() == null and dense_receiver.attrsMap() == null and
                 !dense_receiver.has_indexed_property.load(.monotonic) and dense_receiver.isExtensible() and self.arrayProtoChainCleanForDenseAppend(dense_receiver))
             {
-                const dense_args = try self.arena.alloc(Value, args.len);
+                var inline_dense_args: [16]Value = undefined;
+                const tmp_alloc = gc_mod.temporaryAllocator(self.arena);
+                const dense_args: []Value = if (args.len <= inline_dense_args.len)
+                    inline_dense_args[0..args.len]
+                else
+                    try tmp_alloc.alloc(Value, args.len);
+                defer if (args.len > inline_dense_args.len) tmp_alloc.free(dense_args);
                 for (dense_args, 0..) |*argument, index|
                     argument.* = self.arrayMethodArgument(roots, args, index);
                 if (try self.tempRoot(roots, receiver).asObj().appendPackedDenseElements(self.arena, dense_args)) |new_len|
@@ -21290,7 +21300,9 @@ pub const Interpreter = struct {
             const output_allocator = gc_mod.temporaryAllocator(self.arena);
             var buf: std.ArrayListUnmanaged(u8) = .empty;
             errdefer buf.deinit(output_allocator);
-            const sep_len = (try self.tempRoot(sep_root, sep).asWtf8(self.arena)).len;
+            var sep_scratch = self.stringScratch();
+            defer sep_scratch.deinit();
+            const sep_bytes = try sep_scratch.allocator().dupe(u8, try self.tempRoot(sep_root, sep).asWtf8(sep_scratch.allocator()));
             // Walk the logical length: a hole reads as `undefined` (via [[Get]])
             // and — like `undefined`/`null` — renders as the empty string.
             var i: usize = 0;
@@ -21301,8 +21313,8 @@ pub const Interpreter = struct {
                     // the join can only throw. `new Array(2**30).join("ab")`
                     // then throws after element 0, as V8 does, instead of
                     // walking a billion holes first (#970).
-                    try self.ensureJoinSeparators(&buf, sep_len, ilen - i);
-                    try buf.appendSlice(output_allocator, try self.tempRoot(sep_root, sep).asWtf8(self.arena));
+                    try self.ensureJoinSeparators(&buf, sep_bytes.len, ilen - i);
+                    try buf.appendSlice(output_allocator, sep_bytes);
                 }
                 const el = try self.arrIndexGet(self.tempRoot(roots, receiver).asObj(), i);
                 const element_root = try self.pushTempRoot(el);
@@ -21313,7 +21325,7 @@ pub const Interpreter = struct {
                         const string = try self.toStringValue(self.tempRoot(element_root, el));
                         const string_root = try self.pushTempRoot(string);
                         defer self.restoreTempRoots(string_root);
-                        try buf.appendSlice(output_allocator, try self.tempRoot(string_root, string).asWtf8(self.arena));
+                        try appendStringValueWtf8(self, output_allocator, &buf, self.tempRoot(string_root, string));
                     },
                 }
             }
@@ -21350,7 +21362,7 @@ pub const Interpreter = struct {
                 const string = try self.toStringValue(self.tempRoot(result_root, result));
                 const string_root = try self.pushTempRoot(string);
                 defer self.restoreTempRoots(string_root);
-                try buf.appendSlice(output_allocator, try self.tempRoot(string_root, string).asWtf8(self.arena));
+                try appendStringValueWtf8(self, output_allocator, &buf, self.tempRoot(string_root, string));
             }
             return try Value.strOwned(output_allocator, try buf.toOwnedSlice(output_allocator));
         }
@@ -26495,6 +26507,30 @@ fn protoSetterFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
     return Value.undef();
 }
 
+fn appendStringValueWtf8(
+    self: *Interpreter,
+    allocator: std.mem.Allocator,
+    buf: *std.ArrayListUnmanaged(u8),
+    v: Value,
+) std.mem.Allocator.Error!void {
+    if (v.strIsFlatLatin1()) {
+        const flat = v.asStr();
+        try buf.ensureUnusedCapacity(allocator, flat.len);
+        for (flat) |b| {
+            if (b < 0x80) {
+                try buf.append(allocator, b);
+            } else {
+                try buf.append(allocator, 0xC0 | (b >> 6));
+                try buf.append(allocator, 0x80 | (b & 0x3F));
+            }
+        }
+        return;
+    }
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    try buf.appendSlice(allocator, try v.asWtf8(scratch.allocator()));
+}
+
 fn objectProtoToStringFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
@@ -26504,20 +26540,33 @@ fn objectProtoToStringFn(ctx: *anyopaque, this: Value, args: []const Value) valu
         .object => this.asObj(),
         else => try self.toObject(this),
     };
-    const builtin_tag: []const u8 = switch (this.kind()) {
-        .number => "Number",
-        .boolean => "Boolean",
-        .string => "String",
+    const builtin_result: Value = switch (this.kind()) {
+        .number => Value.str("[object Number]"),
+        .boolean => Value.str("[object Boolean]"),
+        .string => Value.str("[object String]"),
         .object => blk: {
             const o = this.asObj();
-            break :blk if (o.is_arguments) "Arguments" else if (try objectToStringIsArray(self, o)) "Array" else if (o.behavior.is_error) "Error" else if (o.behavior.is_date) "Date" else if (o.behavior.is_regex) "RegExp" else if (o.boxedPrimitive()) |p| (switch (p.kind()) {
-                .number => "Number",
-                .string => "String",
-                .boolean => "Boolean",
-                else => "Object",
-            }) else if (o.isCallableObject()) "Function" else "Object";
+            break :blk if (o.is_arguments)
+                Value.str("[object Arguments]")
+            else if (try objectToStringIsArray(self, o))
+                Value.str("[object Array]")
+            else if (o.behavior.is_error)
+                Value.str("[object Error]")
+            else if (o.behavior.is_date)
+                Value.str("[object Date]")
+            else if (o.behavior.is_regex)
+                Value.str("[object RegExp]")
+            else if (o.boxedPrimitive()) |p| (switch (p.kind()) {
+                .number => Value.str("[object Number]"),
+                .string => Value.str("[object String]"),
+                .boolean => Value.str("[object Boolean]"),
+                else => Value.str("[object Object]"),
+            }) else if (o.isCallableObject())
+                Value.str("[object Function]")
+            else
+                Value.str("[object Object]");
         },
-        else => "Object",
+        else => Value.str("[object Object]"),
     };
     // `Symbol.toStringTag` (a string) wins over the builtin tag.
     var custom_tag: ?Value = null;
@@ -26528,7 +26577,7 @@ fn objectProtoToStringFn(ctx: *anyopaque, this: Value, args: []const Value) valu
         }
     }
     if (custom_tag) |tag| return self.stringValueWithAsciiAffixes("[object ", tag, "]");
-    return try Value.strOwned(self.arena, try std.mem.concat(self.arena, u8, &.{ "[object ", builtin_tag, "]" }));
+    return builtin_result;
 }
 
 pub fn objectToStringIsArray(self: *Interpreter, o: *value.Object) EvalError!bool {
@@ -26605,17 +26654,21 @@ fn errorToStringFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
         return self.throwError("TypeError", "Error.prototype.toString called on a non-object");
     // ToString(name)/ToString(message) run ToPrimitive (throwing for a Symbol and
     // propagating an abrupt valueOf/toString).
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
     var err_roots_buf = [_]Value{ Value.undef(), Value.undef() };
     var err_roots = OperandRoots{ .values = &err_roots_buf, .previous = self.gc_operand_roots };
     self.gc_operand_roots = &err_roots;
     defer self.gc_operand_roots = err_roots.previous;
     const name_v = try self.getProperty(this, "name");
-    const name = if (name_v.isUndefined()) "Error" else try self.toStringWtf8Rooted(name_v, &err_roots_buf[0]);
+    const name = if (name_v.isUndefined()) "Error" else try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, name_v, &err_roots_buf[0]));
     const msg_v = try self.getProperty(this, "message");
-    const msg = if (msg_v.isUndefined()) "" else try self.toStringWtf8Rooted(msg_v, &err_roots_buf[1]);
+    const msg = if (msg_v.isUndefined()) "" else try self.toStringWtf8RootedIn(tmp, msg_v, &err_roots_buf[1]);
     if (name.len == 0) return try Value.strAlloc(self.arena, msg);
     if (msg.len == 0) return try Value.strAlloc(self.arena, name);
-    return try Value.strOwned(self.arena, try std.mem.concat(self.arena, u8, &.{ name, ": ", msg }));
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
+    return try Value.strOwned(out_alloc, try std.mem.concat(out_alloc, u8, &.{ name, ": ", msg }));
 }
 
 /// `Error.prototype.stack` getter (V8-style): a string for a receiver that has
@@ -26634,13 +26687,17 @@ fn errorStackGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
     const obj = this.asObj();
     if (!obj.behavior.is_error) return Value.undef();
     obj.markErrorInfoMaterialized();
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
     const name = if (obj.errorName().len == 0) "Error" else obj.errorName();
     const message_value = obj.getOwn("message") orelse Value.undef();
-    const message = if (message_value.isString()) try message_value.asWtf8(self.arena) else "";
+    const message = if (message_value.isString()) try message_value.asWtf8(tmp) else "";
     const first_line = if (message.len == 0)
         name
     else
-        try std.mem.concat(self.arena, u8, &.{ name, ": ", message });
+        try std.mem.concat(tmp, u8, &.{ name, ": ", message });
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     // Preserve the JavaScriptCore-shaped Error constructor metadata boundary:
     // explicit sourceURL/startingLineNumber owns the formatted eval location.
     if (obj.getOwn("sourceURL")) |source_v| {
@@ -26649,8 +26706,8 @@ fn errorStackGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
                 if (line_v.isNumber()) {
                     const line = line_v.asNum();
                     if (!std.math.isNan(line) and !std.math.isInf(line) and line >= 1) {
-                        const source_url = try source_v.asWtf8(self.arena);
-                        return try Value.strOwned(self.arena, try std.fmt.allocPrint(self.arena, "{s}\n    at <eval> ({s}:{d})", .{
+                        const source_url = try source_v.asWtf8(tmp);
+                        return try Value.strOwned(out_alloc, try std.fmt.allocPrint(out_alloc, "{s}\n    at <eval> ({s}:{d})", .{
                             first_line,
                             source_url,
                             @as(usize, @intFromFloat(@trunc(line))),
@@ -26665,10 +26722,10 @@ fn errorStackGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
         const frame_limit = self.selectedStackTraceLimit();
         if (frame_limit == 0) return try Value.strAlloc(self.arena, first_line);
         var stack: std.ArrayListUnmanaged(u8) = .empty;
-        errdefer stack.deinit(self.arena);
-        try stack.appendSlice(self.arena, first_line);
+        errdefer stack.deinit(out_alloc);
+        try stack.appendSlice(out_alloc, first_line);
         for (frames[0..@min(frames.len, frame_limit)]) |frame| {
-            try stack.appendSlice(self.arena, "\n    at ");
+            try stack.appendSlice(out_alloc, "\n    at ");
             const function_name = if (frame.function_name.len > 0)
                 frame.function_name
             else switch (frame.code_type) {
@@ -26679,20 +26736,21 @@ fn errorStackGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
                 .constructor => "<constructor>",
                 else => "<anonymous>",
             };
-            try stack.appendSlice(self.arena, function_name);
+            try stack.appendSlice(out_alloc, function_name);
             if (frame.source_url.len > 0 or frame.line_zero_based >= 0) {
-                try stack.append(self.arena, ' ');
-                try stack.append(self.arena, '(');
-                try stack.appendSlice(self.arena, if (frame.source_url.len > 0) frame.source_url else "<anonymous>");
+                try stack.append(out_alloc, ' ');
+                try stack.append(out_alloc, '(');
+                try stack.appendSlice(out_alloc, if (frame.source_url.len > 0) frame.source_url else "<anonymous>");
                 if (frame.line_zero_based >= 0) {
-                    try tfmt(self, &stack, ":{d}", .{@as(i64, frame.line_zero_based) + 1});
+                    var pos_buf: [32]u8 = undefined;
+                    try stack.appendSlice(out_alloc, std.fmt.bufPrint(&pos_buf, ":{d}", .{@as(i64, frame.line_zero_based) + 1}) catch unreachable);
                     if (frame.column_zero_based >= 0)
-                        try tfmt(self, &stack, ":{d}", .{@as(i64, frame.column_zero_based) + 1});
+                        try stack.appendSlice(out_alloc, std.fmt.bufPrint(&pos_buf, ":{d}", .{@as(i64, frame.column_zero_based) + 1}) catch unreachable);
                 }
-                try stack.append(self.arena, ')');
+                try stack.append(out_alloc, ')');
             }
         }
-        return try Value.strOwned(self.arena, try stack.toOwnedSlice(self.arena));
+        return try Value.strOwned(out_alloc, try stack.toOwnedSlice(out_alloc));
     }
     return try Value.strAlloc(self.arena, first_line);
 }
@@ -26784,7 +26842,9 @@ fn symbolToStringFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const sym = try thisSymbol(self, this, "Symbol.prototype.toString");
     const ds = sym.symbolDescription() orelse "";
-    return try Value.strOwned(self.arena, try std.mem.concat(self.arena, u8, &.{ "Symbol(", ds, ")" }));
+    if (ds.len == 0) return Value.str("Symbol()");
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
+    return try Value.strOwned(out_alloc, try std.mem.concat(out_alloc, u8, &.{ "Symbol(", ds, ")" }));
 }
 
 /// `Symbol.prototype.valueOf` → the Symbol itself. Requires a Symbol `this`.
@@ -35048,6 +35108,10 @@ const DtfParts = struct {
 const DtfOutput = struct {
     mode: enum { text, parts },
     text: std.ArrayListUnmanaged(u8) = .empty,
+    /// Dedicated allocator for the owned `.text` buffer when distinct from
+    /// invocation-local `scratch` (which frees temporary helper allocations
+    /// like `dtfChineseYearName`).
+    text_allocator: ?std.mem.Allocator = null,
     /// Present only for the structural sink. Keeping the fixed buffer in its
     /// caller avoids adding it to the dominant text-only formatter frame.
     parts: ?*DtfParts = null,
@@ -35061,21 +35125,28 @@ const DtfOutput = struct {
         return self.scratch orelse interpreter.arena;
     }
 
+    fn textStorageAllocator(self: *const DtfOutput, interpreter: *Interpreter) std.mem.Allocator {
+        return self.text_allocator orelse self.storageAllocator(interpreter);
+    }
+
     fn push(self: *DtfOutput, interpreter: *Interpreter, typ: DtfPartType, bytes: []const u8) EvalError!void {
         const digit_set = if (typ.isNumeric() and !std.mem.eql(u8, self.numbering_system, "latn"))
             numbering_systems.digits(self.numbering_system)
         else
             null;
         switch (self.mode) {
-            .text => if (digit_set) |digits| {
-                for (bytes) |byte| {
-                    if (byte >= '0' and byte <= '9')
-                        try self.text.appendSlice(interpreter.arena, numbering_systems.nth(digits, byte - '0'))
-                    else
-                        try self.text.append(interpreter.arena, byte);
+            .text => {
+                const out_alloc = self.textStorageAllocator(interpreter);
+                if (digit_set) |digits| {
+                    for (bytes) |byte| {
+                        if (byte >= '0' and byte <= '9')
+                            try self.text.appendSlice(out_alloc, numbering_systems.nth(digits, byte - '0'))
+                        else
+                            try self.text.append(out_alloc, byte);
+                    }
+                } else {
+                    try self.text.appendSlice(out_alloc, bytes);
                 }
-            } else {
-                try self.text.appendSlice(interpreter.arena, bytes);
             },
             .parts => {
                 const value_bytes = if (digit_set) |digits| try translateDigitsAlloc(self.storageAllocator(interpreter), bytes, digits) else bytes;
@@ -35602,10 +35673,17 @@ fn dtfBuildParts(self: *Interpreter, this: Value, args: []const Value, scratch: 
     return parts;
 }
 
-fn dtfBuildText(self: *Interpreter, this: Value, args: []const Value) value.HostError![]u8 {
-    var output = DtfOutput{ .mode = .text };
+fn dtfBuildTextIn(self: *Interpreter, allocator: std.mem.Allocator, this: Value, args: []const Value) value.HostError![]u8 {
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    var output = DtfOutput{ .mode = .text, .text_allocator = allocator, .scratch = scratch.allocator() };
+    errdefer output.text.deinit(allocator);
     try dtfBuildOutput(self, this, args, &output);
-    return output.text.toOwnedSlice(self.arena);
+    return output.text.toOwnedSlice(allocator);
+}
+
+fn dtfBuildText(self: *Interpreter, this: Value, args: []const Value) value.HostError![]u8 {
+    return dtfBuildTextIn(self, self.arena, this, args);
 }
 
 /// en flexible day period for an hour. Per CLDR's *format* dayPeriodRules:
@@ -35622,7 +35700,8 @@ fn enDayPeriod(h: u8, width: []const u8) []const u8 {
 fn intlDateTimeFormatFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!intlBrandOk(this, "DateTimeFormat")) return self.throwError("TypeError", "Intl.DateTimeFormat.prototype.format on incompatible receiver");
-    return try Value.strOwned(self.arena, try dtfBuildText(self, this, args));
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
+    return try Value.strOwned(out_alloc, try dtfBuildTextIn(self, out_alloc, this, args));
 }
 
 /// A new rooted array for an Intl `formatToParts`-style result.
@@ -35731,8 +35810,8 @@ fn dtfFormattableSame(a: Value, b: Value) bool {
     return a.isObject() and b.isObject() and a.asObj() == b.asObj() and dtfArgKind(a) != null;
 }
 
-fn dtfAppendPartValues(self: *Interpreter, buf: *std.ArrayListUnmanaged(u8), parts: []const DtfPart) EvalError!void {
-    for (parts) |p| try buf.appendSlice(self.arena, p.value);
+fn dtfAppendPartValues(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), parts: []const DtfPart) std.mem.Allocator.Error!void {
+    for (parts) |p| try buf.appendSlice(allocator, p.value);
 }
 
 fn dtfPartsSameValues(xp: []const DtfPart, yp: []const DtfPart) bool {
@@ -35764,49 +35843,50 @@ fn dtfIsTextualDateOnly(parts: []const DtfPart) bool {
         parts[4].typ == .year;
 }
 
-fn dtfAppendTextualDateRangeText(self: *Interpreter, buf: *std.ArrayListUnmanaged(u8), xp: []const DtfPart, yp: []const DtfPart) EvalError!bool {
+fn dtfAppendTextualDateRangeText(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), xp: []const DtfPart, yp: []const DtfPart) std.mem.Allocator.Error!bool {
     if (!dtfIsTextualDateOnly(xp) or !dtfIsTextualDateOnly(yp)) return false;
     if (!std.mem.eql(u8, xp[4].value, yp[4].value)) return false;
     if (std.mem.eql(u8, xp[0].value, yp[0].value)) {
-        try dtfAppendPartValues(self, buf, xp[0..3]);
-        try buf.appendSlice(self.arena, dtf_range_sep);
-        try buf.appendSlice(self.arena, yp[2].value);
-        try dtfAppendPartValues(self, buf, xp[3..5]);
+        try dtfAppendPartValues(allocator, buf, xp[0..3]);
+        try buf.appendSlice(allocator, dtf_range_sep);
+        try buf.appendSlice(allocator, yp[2].value);
+        try dtfAppendPartValues(allocator, buf, xp[3..5]);
     } else {
-        try dtfAppendPartValues(self, buf, xp[0..3]);
-        try buf.appendSlice(self.arena, dtf_range_sep);
-        try dtfAppendPartValues(self, buf, yp[0..3]);
-        try dtfAppendPartValues(self, buf, xp[3..5]);
+        try dtfAppendPartValues(allocator, buf, xp[0..3]);
+        try buf.appendSlice(allocator, dtf_range_sep);
+        try dtfAppendPartValues(allocator, buf, yp[0..3]);
+        try dtfAppendPartValues(allocator, buf, xp[3..5]);
     }
     return true;
 }
 
-fn dtfFormatRangePartsText(self: *Interpreter, xp: []const DtfPart, yp: []const DtfPart) EvalError![]const u8 {
+fn dtfFormatRangePartsTextIn(allocator: std.mem.Allocator, xp: []const DtfPart, yp: []const DtfPart) std.mem.Allocator.Error![]u8 {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
     if (dtfPartsSameValues(xp, yp)) {
-        try dtfAppendPartValues(self, &buf, xp);
-        return buf.toOwnedSlice(self.arena);
+        try dtfAppendPartValues(allocator, &buf, xp);
+        return buf.toOwnedSlice(allocator);
     }
-    if (try dtfAppendTextualDateRangeText(self, &buf, xp, yp))
-        return buf.toOwnedSlice(self.arena);
+    if (try dtfAppendTextualDateRangeText(allocator, &buf, xp, yp))
+        return buf.toOwnedSlice(allocator);
     if (dtfIsTextualDateOnly(xp) and dtfIsTextualDateOnly(yp)) {
-        try dtfAppendPartValues(self, &buf, xp);
-        try buf.appendSlice(self.arena, dtf_range_sep);
-        try dtfAppendPartValues(self, &buf, yp);
-        return buf.toOwnedSlice(self.arena);
+        try dtfAppendPartValues(allocator, &buf, xp);
+        try buf.appendSlice(allocator, dtf_range_sep);
+        try dtfAppendPartValues(allocator, &buf, yp);
+        return buf.toOwnedSlice(allocator);
     }
     const shared_prefix = dtfSharedDateTimePrefixLen(xp, yp);
     if (shared_prefix > 0) {
-        try dtfAppendPartValues(self, &buf, xp[0..shared_prefix]);
-        try dtfAppendPartValues(self, &buf, xp[shared_prefix..]);
-        try buf.appendSlice(self.arena, dtf_range_sep);
-        try dtfAppendPartValues(self, &buf, yp[shared_prefix..]);
-        return buf.toOwnedSlice(self.arena);
+        try dtfAppendPartValues(allocator, &buf, xp[0..shared_prefix]);
+        try dtfAppendPartValues(allocator, &buf, xp[shared_prefix..]);
+        try buf.appendSlice(allocator, dtf_range_sep);
+        try dtfAppendPartValues(allocator, &buf, yp[shared_prefix..]);
+        return buf.toOwnedSlice(allocator);
     }
-    try dtfAppendPartValues(self, &buf, xp);
-    try buf.appendSlice(self.arena, dtf_range_sep);
-    try dtfAppendPartValues(self, &buf, yp);
-    return buf.toOwnedSlice(self.arena);
+    try dtfAppendPartValues(allocator, &buf, xp);
+    try buf.appendSlice(allocator, dtf_range_sep);
+    try dtfAppendPartValues(allocator, &buf, yp);
+    return buf.toOwnedSlice(allocator);
 }
 
 /// `Intl.DateTimeFormat.prototype.formatRange(start, end)` — compact en range
@@ -35819,13 +35899,14 @@ fn intlDateTimeFormatRangeFn(ctx: *anyopaque, this: Value, args: []const Value) 
     const start = try dtfToDateTimeFormattable(self, args[0]);
     const end = try dtfToDateTimeFormattable(self, args[1]);
     try dtfRangeCheckKinds(self, start, end);
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     if (dtfFormattableSame(start, end))
-        return try Value.strOwned(self.arena, try dtfBuildText(self, this, &.{start}));
-    var scratch = std.heap.ArenaAllocator.init(self.scratch_allocator orelse gc_mod.temporaryAllocator(self.arena));
+        return try Value.strOwned(out_alloc, try dtfBuildTextIn(self, out_alloc, this, &.{start}));
+    var scratch = std.heap.ArenaAllocator.init(self.scratch_allocator orelse out_alloc);
     defer scratch.deinit();
     const xp = try dtfBuildParts(self, this, &.{start}, scratch.allocator()); // dtfBuildParts TimeClips (RangeError on bad value)
     const yp = try dtfBuildParts(self, this, &.{end}, scratch.allocator());
-    return try Value.strAlloc(self.arena, try dtfFormatRangePartsText(self, xp.items(), yp.items()));
+    return try Value.strOwned(out_alloc, try dtfFormatRangePartsTextIn(out_alloc, xp.items(), yp.items()));
 }
 
 fn intlDateTimeFormatRangeToPartsFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -37651,8 +37732,8 @@ fn nfFormatOne(self: *Interpreter, this: Value, v: Value) value.HostError![]cons
     return nfBuildText(self, this, &.{v});
 }
 
-fn nfAppendPartValues(self: *Interpreter, buf: *std.ArrayListUnmanaged(u8), parts: []const NfPart) EvalError!void {
-    for (parts) |p| try buf.appendSlice(self.arena, p.value);
+fn nfAppendPartValues(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), parts: []const NfPart) std.mem.Allocator.Error!void {
+    for (parts) |p| try buf.appendSlice(allocator, p.value);
 }
 
 fn nfPartValuesEqual(x: []const NfPart, y: []const NfPart) bool {
@@ -37720,20 +37801,25 @@ fn nfRangeBetween(pattern: cldr_numbers.RangePattern, xp: []const NfPart, yp: []
     return if (nfRangeRepeatsAffix(xp) or nfRangeRepeatsAffix(yp)) pattern.padded_between else pattern.between;
 }
 
-fn nfFormatRangePartsText(self: *Interpreter, pattern: cldr_numbers.RangePattern, xp: []const NfPart, yp: []const NfPart) EvalError![]u8 {
+fn nfFormatRangePartsTextIn(allocator: std.mem.Allocator, pattern: cldr_numbers.RangePattern, xp: []const NfPart, yp: []const NfPart) std.mem.Allocator.Error![]u8 {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
     const shared_prefix = nfSharedAffixLen(xp, yp);
     const shared_suffix = nfSharedSuffixLen(xp, yp);
     const x_end = xp.len - shared_suffix;
     const y_end = yp.len - shared_suffix;
-    if (pattern.leading.len > 0) try buf.appendSlice(self.arena, pattern.leading);
-    if (shared_prefix > 0) try nfAppendPartValues(self, &buf, xp[0..shared_prefix]);
-    try nfAppendPartValues(self, &buf, xp[shared_prefix..x_end]);
-    try buf.appendSlice(self.arena, nfRangeBetween(pattern, xp[shared_prefix..x_end], yp[shared_prefix..y_end]));
-    try nfAppendPartValues(self, &buf, yp[shared_prefix..y_end]);
-    if (shared_suffix > 0) try nfAppendPartValues(self, &buf, xp[x_end..]);
-    if (pattern.trailing.len > 0) try buf.appendSlice(self.arena, pattern.trailing);
-    return buf.toOwnedSlice(self.arena);
+    if (pattern.leading.len > 0) try buf.appendSlice(allocator, pattern.leading);
+    if (shared_prefix > 0) try nfAppendPartValues(allocator, &buf, xp[0..shared_prefix]);
+    try nfAppendPartValues(allocator, &buf, xp[shared_prefix..x_end]);
+    try buf.appendSlice(allocator, nfRangeBetween(pattern, xp[shared_prefix..x_end], yp[shared_prefix..y_end]));
+    try nfAppendPartValues(allocator, &buf, yp[shared_prefix..y_end]);
+    if (shared_suffix > 0) try nfAppendPartValues(allocator, &buf, xp[x_end..]);
+    if (pattern.trailing.len > 0) try buf.appendSlice(allocator, pattern.trailing);
+    return buf.toOwnedSlice(allocator);
+}
+
+fn nfFormatRangePartsText(self: *Interpreter, pattern: cldr_numbers.RangePattern, xp: []const NfPart, yp: []const NfPart) EvalError![]u8 {
+    return nfFormatRangePartsTextIn(self.arena, pattern, xp, yp);
 }
 
 /// `Intl.NumberFormat.prototype.formatRange(start, end)` — en. Equal formatted
@@ -37822,15 +37908,17 @@ fn intlNumberFormatRangeFn(ctx: *anyopaque, this: Value, args: []const Value) va
     const xp = outputs.start.parts;
     const yp = outputs.end.parts;
     const pattern = cldr_numbers.numberRange(outputs.data.locale, outputs.data.numbering_system);
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     if (nfPartValuesEqual(xp.items, yp.items)) {
         var buf: std.ArrayListUnmanaged(u8) = .empty;
-        try buf.appendSlice(self.arena, pattern.approximately_prefix_literal);
-        try buf.appendSlice(self.arena, pattern.approximately);
-        try buf.appendSlice(self.arena, pattern.approximately_suffix_literal);
-        try nfAppendPartValues(self, &buf, xp.items);
-        return try Value.strOwned(self.arena, try buf.toOwnedSlice(self.arena));
+        errdefer buf.deinit(out_alloc);
+        try buf.appendSlice(out_alloc, pattern.approximately_prefix_literal);
+        try buf.appendSlice(out_alloc, pattern.approximately);
+        try buf.appendSlice(out_alloc, pattern.approximately_suffix_literal);
+        try nfAppendPartValues(out_alloc, &buf, xp.items);
+        return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
     }
-    return try Value.strOwned(self.arena, try nfFormatRangePartsText(self, pattern, xp.items, yp.items));
+    return try Value.strOwned(out_alloc, try nfFormatRangePartsTextIn(out_alloc, pattern, xp.items, yp.items));
 }
 
 fn intlNumberFormatRangeToPartsFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -38733,10 +38821,11 @@ const SegmenterInput = struct {
     }
 
     fn segmentValue(self: SegmenterInput, allocator: std.mem.Allocator, start: usize, end: usize) std.mem.Allocator.Error!Value {
+        const out_alloc = gc_mod.temporaryAllocator(allocator);
         if (self.flat_latin1) {
-            return try Value.strOwned(allocator, try strcell.latin1FlatToWtf8(allocator, self.bytes[start..end]));
+            return try Value.strOwned(out_alloc, try strcell.latin1FlatToWtf8(out_alloc, self.bytes[start..end]));
         }
-        return try Value.strOwned(allocator, try allocator.dupe(u8, self.bytes[start..end]));
+        return try Value.strAlloc(allocator, self.bytes[start..end]);
     }
 };
 
@@ -41744,7 +41833,7 @@ fn stringIteratorFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (this.isUndefined() or this.isNull())
         return self.throwError("TypeError", "String.prototype[Symbol.iterator] called on null or undefined");
-    return self.makeCursorIterator(try Value.strAlloc(self.arena, try self.toStringWtf8(this)));
+    return self.makeCursorIterator(try self.toStringValue(this));
 }
 
 /// %RegExpStringIteratorPrototype%.next — lazily RegExpExec the matcher against
@@ -42963,33 +43052,37 @@ fn regexpEscapeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (args.len == 0 or !args[0].isString())
         return self.throwError("TypeError", "RegExp.escape requires a string");
-    const s = try args[0].asWtf8(self.arena);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const s = try args[0].asWtf8(scratch.allocator());
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(out_alloc);
     var i: usize = 0;
     var first = true;
     while (i < s.len) {
         const b = s[i];
         if (b < 0x80) {
             if (first and std.ascii.isAlphanumeric(b)) {
-                try appendHex2(&out, self.arena, b);
+                try appendHex2(&out, out_alloc, b);
             } else switch (b) {
                 '^', '$', '\\', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '/' => {
-                    try out.append(self.arena, '\\');
-                    try out.append(self.arena, b);
+                    try out.append(out_alloc, '\\');
+                    try out.append(out_alloc, b);
                 },
-                ',', '-', '=', '<', '>', '#', '&', '!', '%', ':', ';', '@', '~', '\'', '`', '"' => try appendHex2(&out, self.arena, b),
-                '\x0c' => try out.appendSlice(self.arena, "\\f"),
-                '\n' => try out.appendSlice(self.arena, "\\n"),
-                '\r' => try out.appendSlice(self.arena, "\\r"),
-                '\t' => try out.appendSlice(self.arena, "\\t"),
-                '\x0b' => try out.appendSlice(self.arena, "\\v"),
-                ' ' => try appendHex2(&out, self.arena, b),
-                else => try out.append(self.arena, b),
+                ',', '-', '=', '<', '>', '#', '&', '!', '%', ':', ';', '@', '~', '\'', '`', '"' => try appendHex2(&out, out_alloc, b),
+                '\x0c' => try out.appendSlice(out_alloc, "\\f"),
+                '\n' => try out.appendSlice(out_alloc, "\\n"),
+                '\r' => try out.appendSlice(out_alloc, "\\r"),
+                '\t' => try out.appendSlice(out_alloc, "\\t"),
+                '\x0b' => try out.appendSlice(out_alloc, "\\v"),
+                ' ' => try appendHex2(&out, out_alloc, b),
+                else => try out.append(out_alloc, b),
             }
             i += 1;
         } else {
             if (wtf8SurrogateAt(s, i)) |cp| {
-                try appendHex4(&out, self.arena, cp);
+                try appendHex4(&out, out_alloc, cp);
                 i += 3;
             } else {
                 const len = std.unicode.utf8ByteSequenceLength(b) catch 1;
@@ -42997,23 +43090,23 @@ fn regexpEscapeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
                     const cp = std.unicode.utf8Decode(s[i .. i + len]) catch 0;
                     if (cp == 0x2028 or cp == 0x2029 or isJsTrimCp(cp)) {
                         if (cp <= 0xFF) {
-                            try appendHex2(&out, self.arena, @intCast(cp));
+                            try appendHex2(&out, out_alloc, @intCast(cp));
                         } else {
-                            try appendHex4(&out, self.arena, cp);
+                            try appendHex4(&out, out_alloc, cp);
                         }
                     } else {
-                        try out.appendSlice(self.arena, s[i .. i + len]);
+                        try out.appendSlice(out_alloc, s[i .. i + len]);
                     }
                     i += len;
                 } else {
-                    try out.append(self.arena, b);
+                    try out.append(out_alloc, b);
                     i += 1;
                 }
             }
         }
         first = false;
     }
-    return try Value.strOwned(self.arena, try out.toOwnedSlice(self.arena));
+    return try Value.strOwned(out_alloc, try out.toOwnedSlice(out_alloc));
 }
 
 /// A `RegExp.prototype` accessor remembers the realm/prototype it was installed
@@ -52839,8 +52932,12 @@ fn textEncoderEncodingGet(ctx: *anyopaque, this: Value, args: []const Value) val
 fn textEncoderEncodeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const s = if (args.len > 0 and !args[0].isUndefined()) try self.toStringWtf8(args[0]) else "";
-    const bytes = try wtf8ToUtf8Bytes(self.arena, s);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    var slot: Value = Value.undef();
+    const s = if (args.len > 0 and !args[0].isUndefined()) try self.toStringWtf8RootedIn(tmp, args[0], &slot) else "";
+    const bytes = try wtf8ToUtf8Bytes(tmp, s);
     const o = try newTypedArray(self, .u8, bytes.len);
     if (bytes.len > 0) @memcpy(o.typedArray().?.buffer.arrayBuffer().?.bytes()[0..bytes.len], bytes);
     return Value.obj(o);
@@ -52851,7 +52948,11 @@ fn textEncoderEncodeFn(ctx: *anyopaque, this: Value, args: []const Value) value.
 fn textEncoderEncodeIntoFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const s = if (args.len > 0 and !args[0].isUndefined()) try self.toStringWtf8(args[0]) else "";
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    var slot: Value = Value.undef();
+    const s = if (args.len > 0 and !args[0].isUndefined()) try self.toStringWtf8RootedIn(tmp, args[0], &slot) else "";
     const dv = if (args.len > 1) args[1] else Value.undef();
     if (!dv.isObject() or dv.asObj().typedArray() == null or dv.asObj().typedArray().?.kind != .u8)
         return self.throwError("TypeError", "TextEncoder.encodeInto destination must be a Uint8Array");
@@ -52973,13 +53074,13 @@ fn bufferSourceBytes(v: Value) ?[]const u8 {
     return null;
 }
 
-fn tdEmit(self: *Interpreter, out: *std.ArrayListUnmanaged(u8), cp: u21) EvalError!void {
+fn tdEmit(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), cp: u21) std.mem.Allocator.Error!void {
     var b: [4]u8 = undefined;
     const n = std.unicode.utf8Encode(cp, &b) catch {
-        try out.appendSlice(self.arena, "\u{FFFD}");
+        try out.appendSlice(allocator, "\u{FFFD}");
         return;
     };
-    try out.appendSlice(self.arena, b[0..n]);
+    try out.appendSlice(allocator, b[0..n]);
 }
 
 fn textDecoderConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -53038,32 +53139,34 @@ fn textDecoderDecodeFn(ctx: *anyopaque, this: Value, args: []const Value) value.
     if (args.len > 0 and !args[0].isUndefined()) {
         bytes = bufferSourceBytes(args[0]) orelse return self.throwError("TypeError", "TextDecoder.decode input must be a BufferSource");
     }
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(out_alloc);
     if (std.mem.eql(u8, enc, "utf-8")) {
         var i: usize = 0;
         if (!ignore_bom and bytes.len >= 3 and bytes[0] == 0xEF and bytes[1] == 0xBB and bytes[2] == 0xBF) i = 3;
         while (i < bytes.len) {
             const n = std.unicode.utf8ByteSequenceLength(bytes[i]) catch {
                 if (fatal) return self.throwError("TypeError", "The encoded data was not valid.");
-                try out.appendSlice(self.arena, "\u{FFFD}");
+                try out.appendSlice(out_alloc, "\u{FFFD}");
                 i += 1;
                 continue;
             };
             if (i + n > bytes.len or (std.unicode.utf8Decode(bytes[i .. i + n]) catch null) == null) {
                 if (fatal) return self.throwError("TypeError", "The encoded data was not valid.");
-                try out.appendSlice(self.arena, "\u{FFFD}");
+                try out.appendSlice(out_alloc, "\u{FFFD}");
                 i += 1;
                 continue;
             }
-            try out.appendSlice(self.arena, bytes[i .. i + n]);
+            try out.appendSlice(out_alloc, bytes[i .. i + n]);
             i += n;
         }
     } else if (std.mem.eql(u8, enc, "windows-1252")) {
         // node/V8 decodes windows-1252 (and its iso-8859-1/latin1/ascii aliases)
         // as latin1 — a raw byte→code-point map, not the WHATWG index.
-        for (bytes) |b| try tdEmit(self, &out, b);
+        for (bytes) |b| try tdEmit(out_alloc, &out, b);
     } else if (engine_options.enable_legacy_encodings and enc_mb.isMultibyte(enc)) {
-        enc_mb.decode(self.arena, &out, enc, bytes, fatal) catch |e| switch (e) {
+        enc_mb.decode(out_alloc, &out, enc, bytes, fatal) catch |e| switch (e) {
             error.DecodeInvalid => return self.throwError("TypeError", "The encoded data was not valid."),
             error.OutOfMemory => return error.OutOfMemory,
         };
@@ -53073,11 +53176,11 @@ fn textDecoderDecodeFn(ctx: *anyopaque, this: Value, args: []const Value) value.
         // table, and a 0xFFFD entry is an unmapped byte (error / U+FFFD).
         for (bytes) |b| {
             if (b < 0x80) {
-                try tdEmit(self, &out, b);
+                try tdEmit(out_alloc, &out, b);
             } else {
                 const cp = tbl[b - 0x80];
                 if (cp == 0xFFFD and fatal) return self.throwError("TypeError", "The encoded data was not valid.");
-                try tdEmit(self, &out, cp);
+                try tdEmit(out_alloc, &out, cp);
             }
         }
     } else { // utf-16le / utf-16be
@@ -53092,22 +53195,22 @@ fn textDecoderDecodeFn(ctx: *anyopaque, this: Value, args: []const Value) value.
                 const lo: u16 = if (le) @as(u16, bytes[i + 2]) | (@as(u16, bytes[i + 3]) << 8) else (@as(u16, bytes[i + 2]) << 8) | bytes[i + 3];
                 if (lo >= 0xDC00 and lo <= 0xDFFF) {
                     const cp: u21 = 0x10000 + ((@as(u21, unit - 0xD800) << 10) | (lo - 0xDC00));
-                    try tdEmit(self, &out, cp);
+                    try tdEmit(out_alloc, &out, cp);
                     i += 2;
                     continue;
                 }
             }
             if (unit >= 0xD800 and unit <= 0xDFFF) {
                 if (fatal) return self.throwError("TypeError", "The encoded data was not valid.");
-                try out.appendSlice(self.arena, "\u{FFFD}");
-            } else try tdEmit(self, &out, unit);
+                try out.appendSlice(out_alloc, "\u{FFFD}");
+            } else try tdEmit(out_alloc, &out, unit);
         }
         if (i < bytes.len) { // dangling odd byte
             if (fatal) return self.throwError("TypeError", "The encoded data was not valid.");
-            try out.appendSlice(self.arena, "\u{FFFD}");
+            try out.appendSlice(out_alloc, "\u{FFFD}");
         }
     }
-    return try Value.strAlloc(self.arena, out.items);
+    return try Value.strOwned(out_alloc, try out.toOwnedSlice(out_alloc));
 }
 
 fn installTextDecoder(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalError!void {
@@ -57452,10 +57555,13 @@ fn rscNormalizeChunk(self: *Interpreter, input: Value) EvalError!Value {
 }
 
 fn rscMeasureBytes(self: *Interpreter, chunks: *value.Object) EvalError!usize {
-    const items = try chunks.internalElementsSnapshot(self.arena);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    const items = try chunks.internalElementsSnapshot(tmp);
     var total: usize = 0;
     for (items) |chunk| {
-        const bytes = if (chunk.isString()) try wtf8ToUtf8Bytes(self.arena, try chunk.asWtf8(self.arena)) else bufferSourceBytes(chunk) orelse
+        const bytes = if (chunk.isString()) try wtf8ToUtf8Bytes(tmp, try chunk.asWtf8(tmp)) else bufferSourceBytes(chunk) orelse
             return self.throwError("TypeError", "ReadableStream produced an invalid chunk");
         total = std.math.add(usize, total, bytes.len) catch return self.throwError("RangeError", "ReadableStream body is too large");
     }
@@ -57463,17 +57569,21 @@ fn rscMeasureBytes(self: *Interpreter, chunks: *value.Object) EvalError!usize {
 }
 
 fn rscWriteBytes(self: *Interpreter, chunks: *value.Object, output: []u8) EvalError!void {
-    const items = try chunks.internalElementsSnapshot(self.arena);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    const items = try chunks.internalElementsSnapshot(tmp);
     var offset: usize = 0;
     for (items) |chunk| {
-        const bytes = if (chunk.isString()) try wtf8ToUtf8Bytes(self.arena, try chunk.asWtf8(self.arena)) else bufferSourceBytes(chunk).?;
+        const bytes = if (chunk.isString()) try wtf8ToUtf8Bytes(tmp, try chunk.asWtf8(tmp)) else bufferSourceBytes(chunk).?;
         if (bytes.len != 0) @memcpy(output[offset .. offset + bytes.len], bytes);
         offset += bytes.len;
     }
 }
 
-fn rscCollectBytes(self: *Interpreter, chunks: *value.Object) EvalError![]u8 {
-    const output = try self.arena.alloc(u8, try rscMeasureBytes(self, chunks));
+fn rscCollectBytesIn(self: *Interpreter, allocator: std.mem.Allocator, chunks: *value.Object) EvalError![]u8 {
+    const output = try allocator.alloc(u8, try rscMeasureBytes(self, chunks));
+    errdefer allocator.free(output);
     try rscWriteBytes(self, chunks, output);
     return output;
 }
@@ -57526,9 +57636,12 @@ fn rscDispositionParameter(disposition: []const u8, wanted: []const u8) ?[]const
 }
 
 fn rscParseMultipart(self: *Interpreter, bytes: []const u8, content_type: []const u8) EvalError!Value {
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
     const boundary = try rscMultipartBoundary(self, content_type);
-    const marker = try std.fmt.allocPrint(self.arena, "--{s}", .{boundary});
-    const body_marker = try std.fmt.allocPrint(self.arena, "\r\n--{s}", .{boundary});
+    const marker = try std.fmt.allocPrint(tmp, "--{s}", .{boundary});
+    const body_marker = try std.fmt.allocPrint(tmp, "\r\n--{s}", .{boundary});
     const allocation = try fdAllocate(self);
     var cursor: usize = 0;
     var saw_boundary = false;
@@ -57558,11 +57671,11 @@ fn rscParseMultipart(self: *Interpreter, bytes: []const u8, content_type: []cons
             const raw_type = rscHeaderValue(headers, "content-type") orelse "application/octet-stream";
             const normalized_type = try blobNormalizeType(self, raw_type);
             const file = try blobMake(self, "File", body, normalized_type);
-            try file.setOwn(self.arena, self.root_shape, "\x00filename", try Value.strAlloc(self.arena, try utf8DecodeReplacing(self, filename)));
+            try file.setOwn(self.arena, self.root_shape, "\x00filename", try Value.strAlloc(self.arena, try utf8DecodeReplacingIn(tmp, filename)));
             try file.setOwn(self.arena, self.root_shape, "\x00filemod", Value.num(0));
-            try fdPushValue(self, allocation.list, try utf8DecodeReplacing(self, name), Value.obj(file));
+            try fdPushValue(self, allocation.list, try utf8DecodeReplacingIn(tmp, name), Value.obj(file));
         } else {
-            try fdPushString(self, allocation.list, try utf8DecodeReplacing(self, name), try utf8DecodeReplacing(self, body));
+            try fdPushString(self, allocation.list, try utf8DecodeReplacingIn(tmp, name), try utf8DecodeReplacingIn(tmp, body));
         }
         cursor = body_end + 2;
     }
@@ -57570,11 +57683,12 @@ fn rscParseMultipart(self: *Interpreter, bytes: []const u8, content_type: []cons
     return Value.obj(allocation.obj);
 }
 
-fn rscContentType(self: *Interpreter, input: Value) EvalError![]const u8 {
+fn rscContentTypeIn(self: *Interpreter, allocator: std.mem.Allocator, input: Value) EvalError![]const u8 {
     if (input.isUndefined() or input.isNull()) return "";
     if (rscBufferSourceDetached(input)) return self.throwError("TypeError", "FormData content type views a detached ArrayBuffer");
     if (bufferSourceBytes(input)) |bytes| return bytes;
-    return wtf8ToUtf8Bytes(self.arena, try self.toStringWtf8(input));
+    var slot: Value = Value.undef();
+    return wtf8ToUtf8Bytes(allocator, try self.toStringWtf8RootedIn(allocator, input, &slot));
 }
 
 fn rscFinalize(self: *Interpreter, state: *value.Object) EvalError!Value {
@@ -57592,21 +57706,24 @@ fn rscFinalize(self: *Interpreter, state: *value.Object) EvalError!Value {
         try rscWriteBytes(self, chunks, array.typedArray().?.buffer.arrayBuffer().?.bytes());
         return Value.obj(array);
     }
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
     if (std.mem.eql(u8, kind_name, "blob")) {
         const buffer = try self.makeArrayBuffer(try rscMeasureBytes(self, chunks));
         try rscWriteBytes(self, chunks, buffer.arrayBuffer().?.bytes());
-        const content_type = try rscContentType(self, rscStateValue(state, "\x00rscContentType"));
+        const content_type = try rscContentTypeIn(self, tmp, rscStateValue(state, "\x00rscContentType"));
         return Value.obj(try blobMakeWithBuffer(self, "Blob", buffer, try blobNormalizeType(self, content_type)));
     }
-    const bytes = try rscCollectBytes(self, chunks);
+    const bytes = try rscCollectBytesIn(self, tmp, chunks);
     if (std.mem.eql(u8, kind_name, "form_data")) {
-        const content_type = try rscContentType(self, rscStateValue(state, "\x00rscContentType"));
+        const content_type = try rscContentTypeIn(self, tmp, rscStateValue(state, "\x00rscContentType"));
         if (content_type.len == 0 or rscAsciiIndexOfIgnoreCase(content_type, "application/x-www-form-urlencoded") != null)
             return formDataCreateFromURLQuery(self, bytes);
         return rscParseMultipart(self, bytes, content_type);
     }
     const text_bytes = if (bytes.len >= 3 and bytes[0] == 0xEF and bytes[1] == 0xBB and bytes[2] == 0xBF) bytes[3..] else bytes;
-    const decoded = try Value.strAlloc(self.arena, try utf8DecodeReplacing(self, text_bytes));
+    const decoded = try Value.strAlloc(self.arena, try utf8DecodeReplacingIn(tmp, text_bytes));
     if (std.mem.eql(u8, kind_name, "text")) return decoded;
     const json = self.env.get("JSON") orelse return self.throwError("Error", "JSON is unavailable");
     const parse = try self.getProperty(json, "parse");

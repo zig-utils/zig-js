@@ -49706,9 +49706,30 @@ fn formattersLeaveNoArenaScratch(allocator: std.mem.Allocator) anyerror!void {
         .{ .name = "Temporal ZonedDateTime toString", .body = "s = TZDT.toString();", .enabled = engine_options.enable_temporal },
         .{ .name = "Temporal PlainYearMonth toString", .body = "s = TYM.toString();", .enabled = engine_options.enable_temporal },
         .{ .name = "Intl NumberFormat format", .body = "s = INF.format(i + 0.5);", .enabled = engine_options.enable_intl },
+        .{ .name = "Intl NumberFormat formatRange", .body = "s = INF.formatRange(i, i + 10);", .enabled = engine_options.enable_intl },
+        .{ .name = "Intl DateTimeFormat format", .body = "s = IDTF.format(DT1);", .enabled = engine_options.enable_intl },
+        .{ .name = "Intl DateTimeFormat formatRange", .body = "s = IDTF.formatRange(DT1, DT2);", .enabled = engine_options.enable_intl },
         .{ .name = "Intl RelativeTimeFormat format", .body = "s = IRTF.format(-1, 'day');", .enabled = engine_options.enable_intl },
         .{ .name = "Intl ListFormat format", .body = "s = ILF.format(['a', 'b', 'c']);", .enabled = engine_options.enable_intl },
         .{ .name = "Intl DurationFormat format", .body = "s = IDF.format({ hours: 1, minutes: 2 });", .enabled = engine_options.enable_intl },
+        .{ .name = "TextDecoder decode", .body = "s = TD.decode(TD_BYTES);" },
+        .{ .name = "TextEncoder encode", .body = "s = TE.encode(A).byteLength === 400 ? 'ok' : 'bad';" },
+        .{ .name = "encodeURIComponent", .body = "s = encodeURIComponent(L1_SHORT);" },
+        .{ .name = "decodeURIComponent", .body = "s = decodeURIComponent(ENC_L1);" },
+        .{ .name = "escape", .body = "s = escape(L1_SHORT);" },
+        .{ .name = "unescape", .body = "s = unescape(ESC_L1);" },
+        .{ .name = "String.fromCharCode", .body = "s = String.fromCharCode(65, 66, 233, 0x2603);" },
+        .{ .name = "String.fromCodePoint", .body = "s = String.fromCodePoint(65, 233, 0x1F600);" },
+        .{ .name = "String.raw", .body = "s = String.raw({ raw: ['a', 'b', 'c'] }, 1, 2);" },
+        .{ .name = "RegExp.escape", .body = "s = RegExp.escape(L1_SHORT);" },
+        .{ .name = "Object.prototype.toString", .body = "s = Object.prototype.toString.call(ARR);" },
+        .{ .name = "Function.prototype.toString", .body = "s = Function.prototype.toString.call(Math.abs);" },
+        .{ .name = "Error.prototype.toString", .body = "s = ERR.toString();" },
+        .{ .name = "Symbol.prototype.toString", .body = "s = SYM.toString();" },
+        .{ .name = "JSON.stringify (space)", .body = "s = JSON.stringify({ a: i, b: [1, 2, 3] }, ['a', 'b'], 2);" },
+        .{ .name = "JSON.parse (latin1)", .body = "s = JSON.parse(L1_JSON).k;" },
+        .{ .name = "latin1 Array join", .body = "s = L1_ARR.join(L1_SEP);" },
+        .{ .name = "latin1 String iterator", .body = "for (var ch of L1_SHORT) s = ch;" },
         .{ .name = "latin1 toUpperCase", .body = "s = L1.toUpperCase();" },
         .{ .name = "latin1 replace", .body = "s = L1.replace('\\u00e9', 'e');" },
         .{ .name = "latin1 match", .body = "s = L1.match(/\\u00e9/)[0];" },
@@ -49738,6 +49759,8 @@ fn formattersLeaveNoArenaScratch(allocator: std.mem.Allocator) anyerror!void {
             "";
         const intl_setup: []const u8 = if (engine_options.enable_intl)
             \\var INF = new Intl.NumberFormat("en-US");
+            \\var IDTF = new Intl.DateTimeFormat("en-US");
+            \\var DT1 = new Date(1700000000000), DT2 = new Date(1700086400000);
             \\var IRTF = new Intl.RelativeTimeFormat("en");
             \\var ILF = new Intl.ListFormat("en");
             \\var IDF = new Intl.DurationFormat("en");
@@ -49745,7 +49768,12 @@ fn formattersLeaveNoArenaScratch(allocator: std.mem.Allocator) anyerror!void {
             "";
         const source = try std.fmt.allocPrint(allocator,
             \\var A = "x".repeat(400), B = "y".repeat(330), AB = A + B, U = " é中😀".repeat(90) + " ", next = 0, s;
-            \\var L1 = "\u00e9".repeat(400);
+            \\var L1 = "\u00e9".repeat(400), L1_SHORT = "\u00e9a".repeat(20), L1_SEP = "\u00e9-";
+            \\var L1_ARR = [L1_SHORT, L1_SHORT, L1_SHORT];
+            \\var L1_JSON = '{{"k":"' + L1_SHORT + '"}}';
+            \\var ENC_L1 = encodeURIComponent(L1_SHORT), ESC_L1 = escape(L1_SHORT);
+            \\var TD = new TextDecoder(), TE = new TextEncoder(), TD_BYTES = TE.encode(A);
+            \\var ERR = new Error("boom"), SYM = Symbol("desc");
             \\var ARR = ["a", "bb", "ccc", "dddd", 5, 6.5];
             \\var REPL_FN = function() {{ return "Q"; }};
             \\var TA = new Int32Array([1, 2, 3, 4, 5, 6]);
