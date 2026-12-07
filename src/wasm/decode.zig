@@ -918,16 +918,21 @@ fn decodeOneBody(r: *Reader, a: Allocator) DecodeError!types.FuncBody {
     var groups: std.ArrayListUnmanaged(LocalDecl) = .empty;
     defer groups.deinit(r.scratch);
     var total: u64 = 0;
+    var cap_exceeded_off: ?u32 = null;
     var g: u32 = 0;
     while (g < group_count) : (g += 1) {
         const cnt_off = r.offset();
         const cnt = try r.readU32Leb();
         const t = try r.readValType();
         total += cnt;
-        if (total > max_function_locals)
+        if (total > std.math.maxInt(u32))
             return r.failAt(cnt_off, "too many locals", .{});
+        if (total > max_function_locals and cap_exceeded_off == null)
+            cap_exceeded_off = cnt_off;
         try groups.append(r.scratch, .{ .count = cnt, .value_type = t });
     }
+    if (cap_exceeded_off) |off|
+        return r.failAt(off, "too many locals", .{});
     const locals = try a.alloc(types.ValType, @intCast(total));
     errdefer a.free(locals);
     var start: usize = 0;
