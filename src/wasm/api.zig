@@ -173,7 +173,7 @@ fn registerStreamingCompilerUsing(
     }
 }
 
-const streaming_compiler_allocator = std.heap.page_allocator;
+const streaming_compiler_allocator = std.heap.c_allocator;
 var streaming_compiler_lock: std.atomic.Mutex = .unlocked;
 var streaming_compilers: StreamingCompilerRegistry = .{};
 var streaming_compiler_test_spans: if (builtin.is_test) std.atomic.Value(usize) else void = if (builtin.is_test) .init(0) else {};
@@ -1458,11 +1458,21 @@ fn jsToWasmSlot(self: *Interpreter, store: *context.Context, inst: ?*exec.Instan
     };
 }
 
+fn findInstanceFunctionIndex(inst: *const exec.Instance, func: *const exec.FuncInst) ?u32 {
+    if (func.* == .defined and func.defined.inst == inst) {
+        const index = inst.module.imported_funcs + func.defined.idx;
+        if (index < inst.funcs.len and inst.funcs[index] == func) return index;
+    }
+    for (inst.funcs, 0..) |candidate, index| {
+        if (candidate == func) return @intCast(index);
+    }
+    return null;
+}
+
 fn resolveFunctionReference(raw: *anyopaque, func: *exec.FuncInst) value.HostError!Value {
     const host: *FunctionHostContext = @ptrCast(@alignCast(raw));
     const self: *Interpreter = @ptrCast(@alignCast(active_wasm_interp orelse return error.OutOfMemory));
-    for (host.inst.funcs, 0..) |candidate, index| {
-        if (candidate != func) continue;
+    if (findInstanceFunctionIndex(host.inst, func)) |index| {
         return functionValueFor(
             self,
             host.descriptor,
@@ -1470,7 +1480,7 @@ fn resolveFunctionReference(raw: *anyopaque, func: *exec.FuncInst) value.HostErr
             host.instance_object,
             host.inst,
             host.cache,
-            @intCast(index),
+            index,
             "wasm-function",
         );
     }
@@ -2380,12 +2390,7 @@ fn syncImportedTables(
             }
             const raw_func = slot.funcref orelse continue;
             const func: *exec.FuncInst = @ptrCast(@alignCast(raw_func));
-            var function_index: ?u32 = null;
-            for (inst.funcs, 0..) |candidate, index| if (candidate == func) {
-                function_index = @intCast(index);
-                break;
-            };
-            const index = function_index orelse continue;
+            const index = findInstanceFunctionIndex(inst, func) orelse continue;
             const function_value = try functionValueFor(self, descriptor, store, instance_object, inst, function_cache, index, "wasm-function");
             owner.lockOwner();
             owner.table.lockTable();
@@ -3079,6 +3084,13 @@ pub fn collectWasmGarbage(store: *context.Context) void {
         .instance => |owner_ptr| {
             const owner: *InstanceOwner = @ptrCast(@alignCast(owner_ptr));
             _ = exec.collectGcAggregatesQuiescent(owner.inst, &.{}) catch {};
+        },
+        .table => |owner_ptr| {
+            const owner: *TableOwner = @ptrCast(@alignCast(owner_ptr));
+            owner.lockOwner();
+            defer owner.unlockOwner();
+            for (owner.retired_refs.items) |refs| owner.store.gpa.free(refs);
+            owner.retired_refs.items.len = 0;
         },
         else => {},
     };

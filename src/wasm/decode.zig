@@ -29,7 +29,7 @@ pub fn decodeWithFeatures(gpa: Allocator, bytes: []const u8, features: types.Fea
     errdefer mod.deinit();
     const a = mod.arena.allocator();
 
-    var r: Reader = .{ .bytes = bytes, .limit = bytes.len, .diag = diag, .features = features };
+    var r: Reader = .{ .bytes = bytes, .limit = bytes.len, .diag = diag, .features = features, .scratch = gpa };
 
     // Header: magic + version.
     const magic = try r.readBytes(4);
@@ -40,6 +40,7 @@ pub fn decodeWithFeatures(gpa: Allocator, bytes: []const u8, features: types.Fea
         return r.failAt(4, "unknown binary version", .{});
 
     var custom: std.ArrayListUnmanaged(types.CustomSection) = .empty;
+    defer custom.deinit(gpa);
     var last_order: u8 = 0;
     var func_count: ?u32 = null;
     var code_count: ?u32 = null;
@@ -59,7 +60,7 @@ pub fn decodeWithFeatures(gpa: Allocator, bytes: []const u8, features: types.Fea
             const name = try r.readName(a);
             const rest = try a.dupe(u8, r.bytes[r.pos..r.limit]);
             r.pos = r.limit;
-            try custom.append(a, .{ .name = name, .bytes = rest, .offset = sec_off });
+            try custom.append(gpa, .{ .name = name, .bytes = rest, .offset = sec_off });
         } else {
             const order = sectionOrder(id) orelse return r.failAt(sec_off, "invalid section id", .{});
             if (order <= last_order) return r.failAt(sec_off, "unexpected content after last section", .{});
@@ -107,7 +108,7 @@ pub fn decodeWithFeatures(gpa: Allocator, bytes: []const u8, features: types.Fea
     if (fc != cc)
         return r.fail("function and code section have inconsistent lengths", .{});
 
-    mod.custom_sections = try custom.toOwnedSlice(a);
+    mod.custom_sections = try a.dupe(types.CustomSection, custom.items);
     return mod;
 }
 
@@ -136,6 +137,7 @@ const Reader = struct {
     limit: usize,
     diag: *types.Diagnostic,
     features: types.Features,
+    scratch: Allocator,
 
     fn offset(self: *const Reader) u32 {
         return @intCast(@min(self.pos, std.math.maxInt(u32)));
@@ -902,6 +904,11 @@ fn parseCodeSection(r: *Reader, a: Allocator) DecodeError![]const types.FuncBody
     return bodies;
 }
 
+/// Practical cap on RLE-expanded locals per function body (JS API limit is
+/// 50,000; 1,000,000 bounds adversarial 10-byte RLE DoS without rejecting any
+/// valid WebAssembly core test module).
+const max_function_locals: u64 = 1_000_000;
+
 fn decodeOneBody(r: *Reader, a: Allocator) DecodeError!types.FuncBody {
     // Parse and bound every declaration before expanding any group. A hostile
     // first count may fit u32 by itself but must not force a multi-gigabyte
@@ -909,7 +916,7 @@ fn decodeOneBody(r: *Reader, a: Allocator) DecodeError!types.FuncBody {
     const LocalDecl = struct { count: u32, value_type: types.ValType };
     const group_count = try r.readCount();
     var groups: std.ArrayListUnmanaged(LocalDecl) = .empty;
-    defer groups.deinit(a);
+    defer groups.deinit(r.scratch);
     var total: u64 = 0;
     var g: u32 = 0;
     while (g < group_count) : (g += 1) {
@@ -917,9 +924,9 @@ fn decodeOneBody(r: *Reader, a: Allocator) DecodeError!types.FuncBody {
         const cnt = try r.readU32Leb();
         const t = try r.readValType();
         total += cnt;
-        if (total > std.math.maxInt(u32))
+        if (total > max_function_locals)
             return r.failAt(cnt_off, "too many locals", .{});
-        try groups.append(a, .{ .count = cnt, .value_type = t });
+        try groups.append(r.scratch, .{ .count = cnt, .value_type = t });
     }
     const locals = try a.alloc(types.ValType, @intCast(total));
     errdefer a.free(locals);
@@ -948,9 +955,13 @@ const ControlFrame = struct {
 /// control included) and patches jump targets per the contract in types.zig.
 /// Returns after the `end` that terminates the function body.
 fn decodeInstrs(r: *Reader, a: Allocator) DecodeError!struct { instrs: []types.Instr, offsets: []u32 } {
+    const scratch = r.scratch;
     var instrs: std.ArrayListUnmanaged(types.Instr) = .empty;
+    defer instrs.deinit(scratch);
     var offsets: std.ArrayListUnmanaged(u32) = .empty;
+    defer offsets.deinit(scratch);
     var ctrl: std.ArrayListUnmanaged(ControlFrame) = .empty;
+    defer ctrl.deinit(scratch);
 
     while (true) {
         if (r.pos >= r.limit)
@@ -1012,7 +1023,7 @@ fn decodeInstrs(r: *Reader, a: Allocator) DecodeError!struct { instrs: []types.I
             .block, .loop, .if_ => {
                 const bt = try r.readBlockType(a);
                 instr.imm = .{ .block = .{ .type = bt, .else_pc = 0, .end_pc = 0 } };
-                try ctrl.append(a, .{ .op = op, .pc = @intCast(instrs.items.len) });
+                try ctrl.append(scratch, .{ .op = op, .pc = @intCast(instrs.items.len) });
             },
             .try_table => {
                 const block_type = try r.readBlockType(a);
@@ -1038,7 +1049,7 @@ fn decodeInstrs(r: *Reader, a: Allocator) DecodeError!struct { instrs: []types.I
                     .block = .{ .type = block_type, .else_pc = 0, .end_pc = 0 },
                     .catches = catches,
                 } };
-                try ctrl.append(a, .{ .op = op, .pc = @intCast(instrs.items.len) });
+                try ctrl.append(scratch, .{ .op = op, .pc = @intCast(instrs.items.len) });
             },
             .else_ => {
                 if (ctrl.items.len == 0)
@@ -1051,13 +1062,13 @@ fn decodeInstrs(r: *Reader, a: Allocator) DecodeError!struct { instrs: []types.I
                 instr.imm = .{ .block = .{ .type = .empty, .else_pc = 0, .end_pc = 0 } };
             },
             .end => {
-                try instrs.append(a, instr);
-                try offsets.append(a, instr_off);
+                try instrs.append(scratch, instr);
+                try offsets.append(scratch, instr_off);
                 if (ctrl.items.len == 0) {
                     // The function body's final end terminates decoding.
                     return .{
-                        .instrs = try instrs.toOwnedSlice(a),
-                        .offsets = try offsets.toOwnedSlice(a),
+                        .instrs = try a.dupe(types.Instr, instrs.items),
+                        .offsets = try a.dupe(u32, offsets.items),
                     };
                 }
                 const frame = ctrl.items[ctrl.items.len - 1];
@@ -1273,8 +1284,8 @@ fn decodeInstrs(r: *Reader, a: Allocator) DecodeError!struct { instrs: []types.I
                 }
             },
         }
-        try instrs.append(a, instr);
-        try offsets.append(a, instr_off);
+        try instrs.append(scratch, instr);
+        try offsets.append(scratch, instr_off);
     }
 }
 

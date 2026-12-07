@@ -1650,11 +1650,14 @@ pub fn invokeSlots(inst: *Instance, funcidx: u32, args: []const ValueSlot, resul
 
 /// Invoke a function instance obtained e.g. from a table (cross-instance).
 pub fn callFuncInst(f: *const FuncInst, args: []const u64, results: []u64, diag: *types.Diagnostic) ExecError!void {
-    const alloc = std.heap.page_allocator;
-    const slot_args = try alloc.alloc(ValueSlot, args.len);
-    defer alloc.free(slot_args);
-    const slot_results = try alloc.alloc(ValueSlot, results.len);
-    defer alloc.free(slot_results);
+    const inline_cap = 8;
+    const alloc = std.heap.c_allocator;
+    var stack_args: [inline_cap]ValueSlot = undefined;
+    var stack_results: [inline_cap]ValueSlot = undefined;
+    const slot_args = if (args.len <= inline_cap) stack_args[0..args.len] else try alloc.alloc(ValueSlot, args.len);
+    defer if (args.len > inline_cap) alloc.free(slot_args);
+    const slot_results = if (results.len <= inline_cap) stack_results[0..results.len] else try alloc.alloc(ValueSlot, results.len);
+    defer if (results.len > inline_cap) alloc.free(slot_results);
     for (args, 0..) |bits, i| slot_args[i] = .{ .numeric = bits };
     try callFuncInstSlots(f, slot_args, slot_results, diag);
     for (slot_results, 0..) |slot, i| results[i] = slot.numericBits();
@@ -1701,10 +1704,13 @@ fn argumentsMatchSignature(
 }
 
 fn callNumericImport(alloc: Allocator, imp: *const ImportFunc, args: []const ValueSlot, results: []ValueSlot, diag: *types.Diagnostic) ExecError!void {
-    const raw_args = try alloc.alloc(u64, args.len);
-    defer alloc.free(raw_args);
-    const raw_results = try alloc.alloc(u64, results.len);
-    defer alloc.free(raw_results);
+    const inline_cap = 8;
+    var stack_args: [inline_cap]u64 = undefined;
+    var stack_results: [inline_cap]u64 = undefined;
+    const raw_args = if (args.len <= inline_cap) stack_args[0..args.len] else try alloc.alloc(u64, args.len);
+    defer if (args.len > inline_cap) alloc.free(raw_args);
+    const raw_results = if (results.len <= inline_cap) stack_results[0..results.len] else try alloc.alloc(u64, results.len);
+    defer if (results.len > inline_cap) alloc.free(raw_results);
     for (args, 0..) |slot, i| raw_args[i] = slot.numericBits();
     try imp.call(imp.ctx, raw_args, raw_results, diag);
     for (raw_results, 0..) |bits, i| results[i] = .{ .numeric = bits };
@@ -1722,7 +1728,7 @@ pub fn callFuncInstSlots(f: *const FuncInst, args: []const ValueSlot, results: [
             if (imp.call_slots) |call_slots|
                 try call_slots(imp.ctx, args, results, diag)
             else
-                try callNumericImport(std.heap.page_allocator, imp, args, results, diag);
+                try callNumericImport(std.heap.c_allocator, imp, args, results, diag);
             for (results, imp.type.results) |slot, val_type| {
                 if (!slotMatchesType(signature_mod, slot, val_type)) {
                     diag.set(types.Diagnostic.no_offset, "function signature mismatch", .{});
@@ -3784,7 +3790,14 @@ fn throwTag(s: *State, inst: *Instance, tag_index: u32) ExecError!void {
     const tag = inst.tags[tag_index];
     const payload_len = tag.type.params.len;
     const payload_start = s.stack.items.len - payload_len;
-    const payload = try s.alloc.dupe(WasmSlot, s.stack.items[payload_start..]);
+    const inline_cap = 8;
+    var stack_payload: [inline_cap]WasmSlot = undefined;
+    const payload = if (payload_len <= inline_cap) blk: {
+        const dst = stack_payload[0..payload_len];
+        @memcpy(dst, s.stack.items[payload_start..]);
+        break :blk dst;
+    } else try s.alloc.dupe(WasmSlot, s.stack.items[payload_start..]);
+    defer if (payload_len > inline_cap) s.alloc.free(payload);
     s.stack.items.len = payload_start;
     var active: ActiveException = .{ .tag = tag, .payload = payload, .owner = inst };
     try handleException(s, &active);
@@ -3844,7 +3857,13 @@ fn callFunc(s: *State, f: *const FuncInst) ExecError!void {
             const arg_start = s.stack.items.len - imp.type.params.len;
             const args = s.stack.items[arg_start..];
             publishEscapingSlots(args);
-            const res = try s.alloc.alloc(ValueSlot, imp.type.results.len);
+            const inline_cap = 8;
+            var stack_res: [inline_cap]ValueSlot = undefined;
+            const res = if (imp.type.results.len <= inline_cap)
+                stack_res[0..imp.type.results.len]
+            else
+                try s.alloc.alloc(ValueSlot, imp.type.results.len);
+            defer if (imp.type.results.len > inline_cap) s.alloc.free(res);
             if (!argumentsMatchSignature(signature_mod, imp.type, args, res.len))
                 return s.trap("function signature mismatch");
             if (imp.call_slots) |call_slots|
@@ -3921,7 +3940,13 @@ fn tailCallFunc(s: *State, f: *const FuncInst) ExecError!void {
             const arg_start = s.stack.items.len - imp.type.params.len;
             const args = s.stack.items[arg_start..];
             publishEscapingSlots(args);
-            const res = try s.alloc.alloc(ValueSlot, imp.type.results.len);
+            const inline_cap = 8;
+            var stack_res: [inline_cap]ValueSlot = undefined;
+            const res = if (imp.type.results.len <= inline_cap)
+                stack_res[0..imp.type.results.len]
+            else
+                try s.alloc.alloc(ValueSlot, imp.type.results.len);
+            defer if (imp.type.results.len > inline_cap) s.alloc.free(res);
             if (!argumentsMatchSignature(signature_mod, imp.type, args, res.len))
                 return s.trap("function signature mismatch");
             const caller_inst = current.func.defined.inst;

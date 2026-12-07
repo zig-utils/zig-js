@@ -11246,7 +11246,9 @@ pub const Context = struct {
         const a = self.arena();
 
         const owned_source = try a.dupe(u8, source);
-        var parser = try Parser.initWithScratch(a, self.gpa, owned_source);
+        var lex_diagnostic: ?parser_mod.SourceLocation = null;
+        var parser = try Parser.initForScript(a, self.gpa, owned_source, &lex_diagnostic);
+        defer parser.deinit();
         parser.useRealmHashKeys(self.root_shape);
         const prog = try parser.parseModule();
         _ = try self.registerDebugScriptWithLocations(
@@ -26513,10 +26515,15 @@ test "Context heap_limit_bytes reports an OOM that unwinds through finally or it
     // loop above, in the tree-walker (top level) and in a function body (the
     // VM and native tiers), with the cleanup code having run.
     const sources = [_][]const u8{
-        \\var keep = [];
-        \\try {
-        \\  for (var i = 0; ; i = i + 1) keep.push({ i: i, nested: { j: i + 1 } });
-        \\} finally { globalThis.cleaned = true; }
+        // Top-level block keeps `keep` off `globalThis` so quiescent GC can
+        // reclaim it after unwind instead of leaving the follow-up `evaluate`
+        // dependent on slab-fragmentation headroom under the 4 MiB hard cap.
+        \\{
+        \\  let keep = [];
+        \\  try {
+        \\    for (let i = 0; ; i = i + 1) keep.push({ i: i, nested: { j: i + 1 } });
+        \\  } finally { globalThis.cleaned = true; }
+        \\}
         ,
         \\(() => {
         \\  const keep = [];

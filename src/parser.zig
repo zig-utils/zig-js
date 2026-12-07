@@ -1070,12 +1070,40 @@ pub const Parser = struct {
         return parser;
     }
 
-    /// Release the token buffer of a parser made by `initForScript`. The AST,
-    /// statement locations and diagnostics stay valid: they live in the arena.
+    /// Release the token buffer and parse-only scratch tables of a parser made
+    /// by `initForScript`. The AST, statement locations and diagnostics stay
+    /// valid: they live in the arena.
     pub fn deinit(self: *Parser) void {
-        self.tokens.deinit(self.token_allocator);
+        const a = self.token_allocator;
+        self.tokens.deinit(a);
         self.tokens = .empty;
         self.current_token = &synthetic_eof_token;
+        self.arrow_lookahead.deinit(a);
+        self.arrow_lookahead = .empty;
+        self.rest_comma_arrays.deinit(a);
+        self.rest_comma_arrays = .{};
+        self.rest_comma_objects.deinit(a);
+        self.rest_comma_objects = .{};
+        self.pending_cover_inits.deinit(a);
+        self.pending_cover_inits = .{};
+        self.pending_proto_dup.deinit(a);
+        self.pending_proto_dup = .{};
+        self.paren_wrapped.deinit(a);
+        self.paren_wrapped = .{};
+        self.active_labels.deinit(a);
+        self.active_labels = .empty;
+        self.pending_labels.deinit(a);
+        self.pending_labels = .empty;
+        self.continue_labels.deinit(a);
+        self.continue_labels = .empty;
+        if (self.super_offsets) |offsets| {
+            a.free(offsets);
+            self.super_offsets = null;
+        }
+        if (self.hash_offsets) |offsets| {
+            a.free(offsets);
+            self.hash_offsets = null;
+        }
     }
 
     fn secureHashState(self: *Parser) *SecureHashState {
@@ -1665,6 +1693,10 @@ pub const Parser = struct {
     }
 
     fn restoreLabelContext(self: *Parser, saved: LabelContext) void {
+        const a = self.token_allocator;
+        self.active_labels.deinit(a);
+        self.pending_labels.deinit(a);
+        self.continue_labels.deinit(a);
         self.active_labels = saved.active;
         self.pending_labels = saved.pending;
         self.continue_labels = saved.continue_targets;
@@ -1748,7 +1780,7 @@ pub const Parser = struct {
     }
 
     fn markParenWrapped(self: *Parser, node: *Node) ParseError!void {
-        try self.paren_wrapped.put(self.arena, self.secureHashState(), @intFromPtr(node), {});
+        try self.paren_wrapped.put(self.token_allocator, self.secureHashState(), @intFromPtr(node), {});
     }
 
     fn isParenWrapped(self: *Parser, node: *Node) bool {
@@ -3081,10 +3113,10 @@ pub const Parser = struct {
                 _ = self.advance(); // label
                 _ = self.advance(); // ':'
                 if (labelListContains(self.active_labels.items, t.text)) return self.failWithTokenDetail(.duplicate_label, self.cur(), t.text);
-                try self.active_labels.append(self.arena, t.text);
+                try self.active_labels.append(self.token_allocator, t.text);
                 defer self.active_labels.items.len -= 1;
                 const saved_pending = self.pending_labels.items.len;
-                try self.pending_labels.append(self.arena, t.text);
+                try self.pending_labels.append(self.token_allocator, t.text);
                 if (!self.statementCanInheritPendingLabels()) {
                     self.pending_labels.items.len = saved_pending;
                 }
@@ -3491,7 +3523,7 @@ pub const Parser = struct {
         const saved_pending = self.pending_labels.items.len;
         const saved_continue = self.continue_labels.items.len;
         for (self.pending_labels.items) |label|
-            try self.continue_labels.append(self.arena, label);
+            try self.continue_labels.append(self.token_allocator, label);
         self.pending_labels.items.len = 0;
         self.iter_depth += 1;
         defer {
@@ -4892,12 +4924,12 @@ pub const Parser = struct {
                         if (close_index == no_matching_paren) continue;
                         if (uncertain_before[close_index] != uncertain_before[index]) continue;
                         try self.arrow_lookahead.put(
-                            self.arena,
+                            self.token_allocator,
                             token.pos,
                             self.tokenAt(@as(usize, close_index) + 1).kind == .arrow,
                         );
                     }
-                } else try self.arrow_lookahead.put(self.arena, open_offset, guessed);
+                } else try self.arrow_lookahead.put(self.token_allocator, open_offset, guessed);
             }
             break :scan .{
                 .guessed = guessed,
@@ -4907,7 +4939,7 @@ pub const Parser = struct {
 
         if (!scan.ambiguous) return scan.guessed;
         const followed = try self.sourceParenFollowedByArrow(open_offset);
-        try self.arrow_lookahead.put(self.arena, open_offset, followed);
+        try self.arrow_lookahead.put(self.token_allocator, open_offset, followed);
         return followed;
     }
 
@@ -6102,9 +6134,9 @@ pub const Parser = struct {
         try self.expect(.rbrace);
         for (props.items) |p| try self.checkMethodNoSuperCall(p.value);
         const node = try self.alloc(.{ .object_lit = props.items });
-        if (has_cover_init) try self.pending_cover_inits.put(self.arena, self.secureHashState(), @intFromPtr(node), {});
-        if (duplicate_proto_offset) |offset| try self.pending_proto_dup.put(self.arena, self.secureHashState(), @intFromPtr(node), offset);
-        if (rest_comma_offset) |offset| try self.rest_comma_objects.put(self.arena, self.secureHashState(), @intFromPtr(node), offset);
+        if (has_cover_init) try self.pending_cover_inits.put(self.token_allocator, self.secureHashState(), @intFromPtr(node), {});
+        if (duplicate_proto_offset) |offset| try self.pending_proto_dup.put(self.token_allocator, self.secureHashState(), @intFromPtr(node), offset);
+        if (rest_comma_offset) |offset| try self.rest_comma_objects.put(self.token_allocator, self.secureHashState(), @intFromPtr(node), offset);
         return node;
     }
 
@@ -7252,11 +7284,13 @@ pub const Parser = struct {
             return std.mem.indexOf(u8, span, needle) != null;
         const offsets = cache.* orelse blk: {
             var list: std.ArrayListUnmanaged(u32) = .empty;
+            errdefer list.deinit(self.token_allocator);
             var at: usize = 0;
             while (std.mem.indexOfPos(u8, self.source, at, needle)) |found| : (at = found + 1)
-                try list.append(self.arena, @intCast(found));
-            cache.* = list.items;
-            break :blk list.items;
+                try list.append(self.token_allocator, @intCast(found));
+            const owned = try list.toOwnedSlice(self.token_allocator);
+            cache.* = owned;
+            break :blk owned;
         };
         const lo: u32 = @intCast(lo_addr - base);
         const hi: u32 = @intCast(lo + span.len - needle.len + 1);
@@ -7392,7 +7426,7 @@ pub const Parser = struct {
         try self.expect(.rbracket);
         const node = try self.alloc(.{ .array_lit = elems.items });
         if (rest_comma_offset) |offset|
-            try self.rest_comma_arrays.put(self.arena, self.secureHashState(), @intFromPtr(node), offset);
+            try self.rest_comma_arrays.put(self.token_allocator, self.secureHashState(), @intFromPtr(node), offset);
         return node;
     }
 

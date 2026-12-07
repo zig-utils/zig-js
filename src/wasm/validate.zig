@@ -618,7 +618,7 @@ fn validateDefinedTypes(mod: *const types.Module, diag: *types.Diagnostic) Error
 }
 
 pub fn validate(mod: *types.Module, diag: *types.Diagnostic) Error!void {
-    return validateWithAllocator(mod, diag, std.heap.page_allocator);
+    return validateWithAllocator(mod, diag, std.heap.c_allocator);
 }
 
 /// Validate with caller-owned temporary storage. Published operand and label
