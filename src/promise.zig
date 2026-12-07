@@ -365,9 +365,11 @@ pub const Microtask = struct {
     job_first: Value = Value.undef(),
     job_second: Value = Value.undef(),
     /// Process next-tick jobs retain their exact argument count. The slice is
-    /// arena-owned and every value is traced while queued or in an active drain
-    /// batch, so one- and two-argument private calls remain observably distinct.
+    /// owned by `gc_side_storage` when `job_args_owned` is true (freed right
+    /// after execution or on queue teardown) and otherwise arena-backed. Every
+    /// value is traced while queued or in an active drain batch.
     job_args: []const Value = &.{},
+    job_args_owned: bool = false,
 };
 
 /// One future queue handoff, reserved before a Thread can publish work. After
@@ -378,6 +380,7 @@ pub const MicrotaskTransfer = struct {
     destination: ?*MicrotaskQueue = null,
     state: enum { empty, reserved, queued, consumed } = .empty,
     items: std.ArrayListUnmanaged(Microtask) = .empty,
+    backing_allocator: ?std.mem.Allocator = null,
     head: usize = 0,
 
     /// The finishing Thread can no longer reject its already-published result.
@@ -389,10 +392,27 @@ pub const MicrotaskTransfer = struct {
     pub fn pendingItems(self: *MicrotaskTransfer) []Microtask {
         return self.items.items[self.head..];
     }
+
+    pub fn deinit(self: *MicrotaskTransfer) void {
+        if (self.backing_allocator) |alloc| {
+            for (self.pendingItems()) |*task| {
+                if (task.kind == .next_tick and task.job_args_owned and task.job_args.len > 0) {
+                    alloc.free(task.job_args);
+                    task.job_args = &.{};
+                    task.job_args_owned = false;
+                }
+            }
+            self.items.deinit(alloc);
+            self.backing_allocator = null;
+        }
+        self.items = .empty;
+        self.head = 0;
+    }
 };
 
 pub const MicrotaskQueue = struct {
     items: std.ArrayListUnmanaged(Microtask) = .empty,
+    backing_allocator: ?std.mem.Allocator = null,
     head: usize = 0,
     /// Capacity promised to resolving-function transactions and detached drain
     /// batches. Every producer includes these slots in growth decisions, so
@@ -460,6 +480,7 @@ pub const MicrotaskQueue = struct {
             return;
         }
         transfer.items = source.items;
+        transfer.backing_allocator = source.backing_allocator;
         transfer.head = source.head;
         gc_mod.barrierMicrotasks(transfer.pendingItems());
         self.appendInTransactionSlot(.{
@@ -472,6 +493,7 @@ pub const MicrotaskQueue = struct {
         if (count > 1) _ = self.generation.fetchAdd(@intCast(count - 1), .release);
         transfer.state = .queued;
         source.items = .empty;
+        source.backing_allocator = null;
         source.head = 0;
     }
 
@@ -530,7 +552,27 @@ pub const MicrotaskQueue = struct {
         const extra = @max(additional, microtask_queue_reserve_granularity);
         const required = std.math.add(usize, cur_occupied, extra) catch return error.OutOfMemory;
         promise_profile.recordMicrotaskQueueGrow();
-        try self.items.ensureTotalCapacity(a, required);
+        const alloc = self.backing_allocator orelse a;
+        const track_owner = self.backing_allocator == null and self.items.capacity == 0;
+        try self.items.ensureTotalCapacity(alloc, required);
+        if (track_owner) self.backing_allocator = alloc;
+    }
+
+    pub fn deinit(self: *MicrotaskQueue) void {
+        if (self.backing_allocator) |alloc| {
+            for (self.pendingItems()) |*task| {
+                if (task.kind == .next_tick and task.job_args_owned and task.job_args.len > 0) {
+                    alloc.free(task.job_args);
+                    task.job_args = &.{};
+                    task.job_args_owned = false;
+                }
+            }
+            self.items.deinit(alloc);
+            self.backing_allocator = null;
+        }
+        self.items = .empty;
+        self.head = 0;
+        self.reservations = 0;
     }
 
     /// Called with the queue locked, before an await-driven dequeue. Failure
@@ -1253,7 +1295,7 @@ fn reserveResolvingJob(self: *Interpreter) EvalError!MicrotaskReservation {
     const queue = self.microtasks orelse return .{};
     self.lockMicrotasks();
     defer self.unlockMicrotasks();
-    try queue.reserveTransactionSlot(self.arena);
+    try queue.reserveTransactionSlot(microtaskBackingAllocator(self));
     return .{ .queue = queue, .active = true };
 }
 
@@ -1360,7 +1402,7 @@ fn settleWithReservation(
         if (reservation) |slot| {
             std.debug.assert(slot.active and slot.queue == queue);
         } else {
-            queue.reserve(self.arena, 1) catch |err| {
+            queue.reserve(microtaskBackingAllocator(self), 1) catch |err| {
                 locked.end();
                 return err;
             };
@@ -1386,7 +1428,7 @@ pub const PreparedSettlement = struct {
     pub fn prepare(self: *Interpreter, queue: *MicrotaskQueue) EvalError!PreparedSettlement {
         self.lockJobQueue(queue);
         defer self.unlockJobQueue(queue);
-        try queue.reserveTransactionSlot(self.arena);
+        try queue.reserveTransactionSlot(microtaskBackingAllocator(self));
         return .{ .slot = .{ .queue = queue, .active = true } };
     }
 
@@ -1528,7 +1570,7 @@ pub fn materializeSettlementBatches(self: *Interpreter, queue: *MicrotaskQueue) 
         queue.head = 0;
         pending = queue.items.items;
     }
-    try queue.reserve(self.arena, expanded_len - pending.len);
+    try queue.reserve(microtaskBackingAllocator(self), expanded_len - pending.len);
     const original_len = pending.len;
     queue.items.items.len = expanded_len;
     var read = original_len;
@@ -1560,7 +1602,12 @@ pub fn materializeSettlementBatches(self: *Interpreter, queue: *MicrotaskQueue) 
                 out += child_count;
             }
             std.debug.assert(out == count);
-            transfer.items.deinit(self.arena);
+            if (transfer.backing_allocator) |alloc| {
+                transfer.items.deinit(alloc);
+                transfer.backing_allocator = null;
+            } else {
+                transfer.items.deinit(self.arena);
+            }
             transfer.items = .empty;
             transfer.head = 0;
             transfer.failure = null;
@@ -1962,7 +2009,7 @@ fn performThenReactions(self: *Interpreter, p: *Promise, fulfill: Reaction, reje
     if (realm_locked) self.lockRealm();
     p.lockState();
     if (self.microtasks) |queue| {
-        queue.reserve(self.arena, 1) catch |err| {
+        queue.reserve(microtaskBackingAllocator(self), 1) catch |err| {
             p.unlockState();
             if (realm_locked) self.unlockRealm();
             self.unlockMicrotasks();
@@ -2272,9 +2319,16 @@ pub fn enqueueJob(self: *Interpreter, job: Value, first: Value, second: Value) E
     });
 }
 
+pub inline fn microtaskBackingAllocator(self: *Interpreter) std.mem.Allocator {
+    return self.gc_side_storage orelse self.arena;
+}
+
 pub fn enqueueNextTick(self: *Interpreter, callback: Value, args: []const Value) EvalError!void {
     const queue = self.next_ticks orelse return;
-    const copied_args = try self.arena.dupe(Value, args);
+    const alloc = microtaskBackingAllocator(self);
+    const owned = self.gc_side_storage != null and args.len > 0;
+    const copied_args = if (args.len > 0) try alloc.dupe(Value, args) else &[_]Value{};
+    errdefer if (owned) alloc.free(copied_args);
     const task = Microtask{
         .kind = .next_tick,
         .async_context = self.getAsyncContext(),
@@ -2283,10 +2337,11 @@ pub fn enqueueNextTick(self: *Interpreter, callback: Value, args: []const Value)
         .fulfilled = true,
         .job = callback,
         .job_args = copied_args,
+        .job_args_owned = owned,
     };
     self.lockJobQueue(queue);
     defer self.unlockJobQueue(queue);
-    try queue.append(self.arena, task);
+    try queue.append(alloc, task);
 }
 
 pub fn takeHandledRejection(self: *Interpreter) ?Value {
@@ -2346,7 +2401,7 @@ fn enqueueWithReservation(
         q.appendInTransactionSlot(task);
         slot.active = false;
     } else {
-        try q.append(self.arena, task);
+        try q.append(microtaskBackingAllocator(self), task);
     }
     promise_profile.recordMicrotaskEnqueue(task.kind == .thenable);
 }
@@ -2451,6 +2506,11 @@ pub fn runJob(self: *Interpreter, task: *Microtask, publication: *PreparedSettle
     }
     if (task.kind == .next_tick) {
         promise_profile.recordMicrotaskRun(false);
+        defer if (task.job_args_owned) {
+            if (self.gc_side_storage) |alloc| alloc.free(task.job_args);
+            task.job_args = &.{};
+            task.job_args_owned = false;
+        };
         _ = try self.callValueWithThis(task.job, task.job_args, Value.undef());
         return;
     }
@@ -2878,7 +2938,7 @@ test "host checkpoint transferred engine failure survives queue OOM and precedes
         var probe = Probe{ .machine = &machine };
         const destination = &ctx.microtasks;
         var source = MicrotaskQueue{};
-        defer source.items.deinit(ctx.arena());
+        defer source.deinit();
         var transfer = MicrotaskTransfer{};
         try destination.append(ctx.arena(), probe.job(1));
         try destination.prepareTransfer(ctx.arena(), &transfer);

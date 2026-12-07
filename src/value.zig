@@ -276,7 +276,7 @@ pub const ExternalBufferOwner = struct {
 /// ref/deref operations touch only `external_refs`, so an imbalanced consumer
 /// cannot steal the wrapper/tracker references before an underflow is detected.
 pub const NativeArrayBufferHandle = struct {
-    const global_allocator = std.heap.page_allocator;
+    const global_allocator = if (@import("builtin").link_libc) std.heap.c_allocator else std.heap.smp_allocator;
 
     const Storage = union(enum) {
         owned: []u8,
@@ -5576,6 +5576,13 @@ pub const Object = struct {
         try records.append(allocator, record);
     }
 
+    fn maybeShrinkFinalizationRecords(self: *Object, records: *std.ArrayListUnmanaged(FinalizationRecord)) void {
+        if (records.capacity < 32 or records.items.len * 4 > records.capacity) return;
+        const alloc = self.activeBackingAllocator("finalization_records") orelse return;
+        const target = @max(records.items.len * 2, 16);
+        if (target < records.capacity) records.shrinkAndFree(alloc, target);
+    }
+
     /// FinalizationRegistry `unregister`: remove every record whose token matches
     /// `token`; returns whether any were removed.
     pub fn finRecordUnregister(self: *Object, token: ?*anyopaque) bool {
@@ -5593,22 +5600,33 @@ pub const Object = struct {
             if (write != read) records.items[write] = record;
             write += 1;
         }
-        if (removed) records.shrinkRetainingCapacity(write);
+        if (removed) {
+            records.shrinkRetainingCapacity(write);
+            self.maybeShrinkFinalizationRecords(records);
+        }
         return removed;
     }
 
     /// Pop the next `ready` finalization record (its target died), or null. The
     /// caller runs the cleanup callback *after* this returns — never under the
     /// lock — so the callback may re-enter the registry.
+    ///
+    /// ECMAScript 9.13 CleanupFinalizationRegistry permits choosing any ready
+    /// cell in any order; scanning from the tail with swapRemove avoids O(N^2)
+    /// shifting when draining large batches and shrinks dead capacity afterward.
     pub fn finRecordTakeReady(self: *Object) ?FinalizationRecord {
         const elements_locked_25 = self.lockElements();
         defer self.unlockElements(elements_locked_25);
         const cold = self.coldState() orelse return null;
         const records = cold.finalization_records orelse return null;
-        var i: usize = 0;
-        while (i < records.items.len) : (i += 1) {
-            if (records.items[i].ready)
-                return records.orderedRemove(i);
+        var i = records.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (records.items[i].ready) {
+                const record = records.swapRemove(i);
+                self.maybeShrinkFinalizationRecords(records);
+                return record;
+            }
         }
         return null;
     }
@@ -6034,7 +6052,17 @@ pub const Object = struct {
     }
 
     fn ownKeysUnlockedWithScratch(self: *const Object, arena: std.mem.Allocator, scratch: std.mem.Allocator) std.mem.Allocator.Error![]const []const u8 {
+        return self.ownKeysUnlockedInto(arena, arena, scratch);
+    }
+
+    fn ownKeysUnlockedInto(
+        self: *const Object,
+        key_arena: std.mem.Allocator,
+        result_alloc: std.mem.Allocator,
+        scratch: std.mem.Allocator,
+    ) std.mem.Allocator.Error![]const []const u8 {
         var insertion: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer insertion.deinit(scratch);
         const key_order = self.keyOrder();
         if (key_order) |ord| {
             // Creation order across data + accessor keys. Keep each present key's
@@ -6071,7 +6099,7 @@ pub const Object = struct {
                 const state = membership.getPtr(hash_context, k) orelse continue;
                 if (state.* != .pending) continue;
                 state.* = .emitted;
-                try insertion.append(arena, k);
+                try insertion.append(scratch, k);
             }
             std.mem.reverse([]const u8, insertion.items);
             // Safety net: surface any current data slot or accessor that somehow
@@ -6082,7 +6110,7 @@ pub const Object = struct {
                     const state = membership.getPtr(hash_context, n).?;
                     if (state.* == .pending) {
                         state.* = .emitted;
-                        try insertion.append(arena, n);
+                        try insertion.append(scratch, n);
                     }
                 }
                 s2 = sh.parent;
@@ -6094,7 +6122,7 @@ pub const Object = struct {
                     const state = membership.getPtr(hash_context, k).?;
                     if (state.* == .pending) {
                         state.* = .emitted;
-                        try insertion.append(arena, k);
+                        try insertion.append(scratch, k);
                     }
                 }
             }
@@ -6110,7 +6138,7 @@ pub const Object = struct {
                 if (sh.name) |n| {
                     const context = try self.scratchNameHashContext(&hash_context);
                     const entry = try seen.getOrPut(scratch, n, context);
-                    if (!entry.found_existing and !sh.deleted) try insertion.append(arena, n);
+                    if (!entry.found_existing and !sh.deleted) try insertion.append(scratch, n);
                 }
                 s = sh.parent;
             }
@@ -6122,8 +6150,11 @@ pub const Object = struct {
         // public reflection filters them at the interpreter boundary, while
         // engine algorithms that call this low-level helper still need them.
         var indices: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer indices.deinit(scratch);
         var strings: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer strings.deinit(scratch);
         var symbols: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer symbols.deinit(scratch);
         for (insertion.items) |k| {
             // Shape names are Context-arena immutable, but key_order/accessor
             // names use individually reclaimable backing. A writer may compact
@@ -6131,13 +6162,13 @@ pub const Object = struct {
             // externally returned snapshot must own those bytes. This is the
             // same lock-scoped copy required by EnumerateObjectProperties; keep
             // the ordinary shape-only path zero-copy.
-            const snapshot_key = if (key_order != null) try arena.dupe(u8, k) else k;
+            const snapshot_key = if (key_order != null) try key_arena.dupe(u8, k) else k;
             if (canonicalIndex(snapshot_key) != null) {
-                try indices.append(arena, snapshot_key);
+                try indices.append(scratch, snapshot_key);
             } else if (isRealSymbolKey(snapshot_key)) {
-                try symbols.append(arena, snapshot_key);
+                try symbols.append(scratch, snapshot_key);
             } else {
-                try strings.append(arena, snapshot_key);
+                try strings.append(scratch, snapshot_key);
             }
         }
         std.mem.sort([]const u8, indices.items, {}, struct {
@@ -6145,11 +6176,15 @@ pub const Object = struct {
                 return canonicalIndex(x).? < canonicalIndex(y).?;
             }
         }.lt);
-        var out: std.ArrayListUnmanaged([]const u8) = .empty;
-        try out.appendSlice(arena, indices.items);
-        try out.appendSlice(arena, strings.items);
-        try out.appendSlice(arena, symbols.items);
-        return out.items;
+        const total = indices.items.len + strings.items.len + symbols.items.len;
+        const out = try result_alloc.alloc([]const u8, total);
+        var cursor: usize = 0;
+        @memcpy(out[cursor..][0..indices.items.len], indices.items);
+        cursor += indices.items.len;
+        @memcpy(out[cursor..][0..strings.items.len], strings.items);
+        cursor += strings.items.len;
+        @memcpy(out[cursor..][0..symbols.items.len], symbols.items);
+        return out;
     }
 
     /// Atomic view of the `attrs` map pointer. Hot fast-path guards read
@@ -6296,12 +6331,29 @@ pub const Object = struct {
     /// Own named data + accessor keys whose [[Enumerable]] is true, in insertion
     /// order (for `Object.keys`/`values`/`entries`, `for-in`, JSON).
     pub fn enumerableKeys(self: *const Object, arena: std.mem.Allocator) std.mem.Allocator.Error![]const []const u8 {
-        var list: std.ArrayListUnmanaged([]const u8) = .empty;
-        for (try self.ownKeys(arena)) |k| {
+        const scratch = if (gc_runtime.activeObjectBacking()) |state| state.allocator else arena;
+        return self.enumerableKeysWithScratch(arena, scratch);
+    }
+
+    pub fn enumerableKeysWithScratch(
+        self: *const Object,
+        arena: std.mem.Allocator,
+        scratch: std.mem.Allocator,
+    ) std.mem.Allocator.Error![]const []const u8 {
+        @constCast(self).lockProperties();
+        defer @constCast(self).unlockProperties();
+        const all_keys = try self.ownKeysUnlockedInto(arena, scratch, scratch);
+        defer scratch.free(all_keys);
+        var filtered: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer filtered.deinit(scratch);
+        try filtered.ensureTotalCapacity(scratch, all_keys.len);
+        for (all_keys) |k| {
             if (isRealSymbolKey(k) or isHiddenInternalKey(k) or isPrivateKey(k)) continue;
-            if (self.getAttr(k).enumerable) try list.append(arena, k);
+            if (self.getAttrUnlocked(k).enumerable) filtered.appendAssumeCapacity(k);
         }
-        return list.items;
+        const out = try arena.alloc([]const u8, filtered.items.len);
+        @memcpy(out, filtered.items);
+        return out;
     }
 
     /// Whether this object carries the private brand `name`. Guarded by
@@ -6553,7 +6605,7 @@ pub const Object = struct {
             return;
         };
         var seed: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer seed.deinit(arena);
+        defer seed.deinit(alloc);
         var seen: ObjectNameMapUnmanaged(void) = .{};
         defer seen.deinit(alloc);
         var hash_context = self.installedNameHashContext();
@@ -6562,7 +6614,7 @@ pub const Object = struct {
             if (sh.name) |n| {
                 const context = try self.scratchNameHashContext(&hash_context);
                 const entry = try seen.getOrPut(alloc, n, context);
-                if (!entry.found_existing and !sh.deleted) try seed.append(arena, n);
+                if (!entry.found_existing and !sh.deleted) try seed.append(alloc, n);
             }
             s = sh.parent;
         }

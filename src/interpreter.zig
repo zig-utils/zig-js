@@ -12858,7 +12858,7 @@ pub const Interpreter = struct {
         defer self.unlockMicrotasks();
         try promise.materializeSettlementBatches(self, q);
         if (q.isEmpty()) return null;
-        publication.* = try q.prepareJobPublication(self.arena);
+        publication.* = try q.prepareJobPublication(promise.microtaskBackingAllocator(self));
         return q.pop();
     }
 

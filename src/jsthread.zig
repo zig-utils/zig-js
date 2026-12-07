@@ -843,8 +843,9 @@ fn threadCtorFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.Hos
     rec.microtasks.?.* = .{};
     rec.interpreter_registration = try ctx.prepareActiveInterpreter();
     errdefer rec.interpreter_registration.?.cancel();
+    const queue_alloc = if (ctx.gc != null) ctx.gpa else a;
     if (ctx.parallel_js) ctx.microtasks.acquire();
-    ctx.microtasks.prepareTransfer(a, &rec.microtask_transfer) catch |err| {
+    ctx.microtasks.prepareTransfer(queue_alloc, &rec.microtask_transfer) catch |err| {
         if (ctx.parallel_js) ctx.microtasks.release();
         return err;
     };
@@ -869,6 +870,7 @@ fn threadCtorFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.Hos
         rec.exited = true;
         rec.entry_function = Value.undef();
         rec.entry_args = &.{};
+        if (rec.microtasks) |q| q.deinit();
         rec.microtasks = null;
         return self.throwError("Error", "Thread: could not spawn OS thread");
     };
@@ -1051,6 +1053,7 @@ fn threadMain(rec: *ThreadRecord) void {
     // Serialized with peer enqueues by the source and destination queue locks
     // under no-GIL (a direct transfer in GIL mode).
     transferMicrotasks(rec.ctx, microtasks, &rec.ctx.microtasks, &rec.microtask_transfer);
+    microtasks.deinit();
 }
 
 fn threadStartCanceled(rec: *ThreadRecord) void {
@@ -1060,6 +1063,7 @@ fn threadStartCanceled(rec: *ThreadRecord) void {
         rec.interpreter_registration = null;
     }
     std.debug.assert(rec.microtasks.?.isEmpty());
+    if (rec.microtasks) |q| q.deinit();
     rec.microtasks = null;
     rootThreadResult(rec, Value.undef());
     var pending = publishThreadCompletion(rec, false, Value.undef());
@@ -1622,6 +1626,8 @@ const condition_queue_reserve_granularity = 16;
 const LockRecord = struct {
     brand: SyncBrand = sync_brand_lock,
     gil: *gil_mod.Gil,
+    backing_allocator: ?std.mem.Allocator = null,
+    gc_owned: bool = false,
     /// GC wrapper that owns this native side record. Used only as the owner of
     /// old-to-young barriers for pending jobs; the record itself is arena-lived.
     owner: ?*value.Object = null,
@@ -1674,7 +1680,7 @@ const LockRecord = struct {
     }
 
     fn appendPending(self: *LockRecord, arena: std.mem.Allocator, job: *HoldJob) !void {
-        try reservePending(arena, &self.pending, 1);
+        try reservePending(self.backing_allocator orelse arena, &self.pending, 1);
         self.pending.appendAssumeCapacity(job);
     }
 
@@ -1684,7 +1690,7 @@ const LockRecord = struct {
             self.pending.items[self.pending_head] = job;
             return;
         }
-        try reservePending(arena, &self.pending_front, 1);
+        try reservePending(self.backing_allocator orelse arena, &self.pending_front, 1);
         self.pending_front.appendAssumeCapacity(job);
     }
 
@@ -1727,6 +1733,8 @@ const CondEntry = union(enum) {
 const CondRecord = struct {
     brand: SyncBrand = sync_brand_condition,
     gil: *gil_mod.Gil,
+    backing_allocator: ?std.mem.Allocator = null,
+    gc_owned: bool = false,
     owner: ?*value.Object = null,
     mutex: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
@@ -1778,12 +1786,13 @@ const CondRecord = struct {
     }
 
     fn appendWaiter(self: *CondRecord, arena: std.mem.Allocator, entry: CondEntry) !void {
+        const alloc = self.backing_allocator orelse arena;
         self.maybeCompactBeforeAppend();
         const spare = self.queue.capacity - self.queue.items.len;
         if (spare == 0) {
             gc_runtime.enterTraceSensitiveLock();
             defer gc_runtime.leaveTraceSensitiveLock();
-            try self.queue.ensureTotalCapacity(arena, self.queue.items.len + condition_queue_reserve_granularity);
+            try self.queue.ensureTotalCapacity(alloc, self.queue.items.len + condition_queue_reserve_granularity);
             bumpContention("condition_queue_grows");
         }
         self.queue.appendAssumeCapacity(entry);
@@ -2073,6 +2082,7 @@ const TLRecord = struct {
     brand: SyncBrand = sync_brand_thread_local,
     gil: *gil_mod.Gil,
     arena: std.mem.Allocator,
+    gc_owned: bool = false,
     owner: ?*value.Object = null,
     /// OS thread IDs are exact equality keys, but their bucket placement is
     /// independently seeded on the first store. Entropy/allocation failure
@@ -2220,7 +2230,7 @@ fn rememberThreadLocalForCurrentThread(self: *Interpreter, rec: *TLRecord) !void
     for (thread_rec.touched_thread_locals.items) |seen| {
         if (seen == rec) return;
     }
-    try thread_rec.touched_thread_locals.append(thread_rec.ctx.arena(), rec);
+    try thread_rec.touched_thread_locals.append(thread_rec.ctx.gpa, rec);
 }
 
 fn clearThreadLocalValuesForCurrentThread(thread_rec: *ThreadRecord) void {
@@ -2231,12 +2241,14 @@ fn clearThreadLocalValuesForCurrentThread(thread_rec: *ThreadRecord) void {
         _ = rec.map.remove(tid);
         rec.unlockMap();
     }
-    thread_rec.touched_thread_locals.clearRetainingCapacity();
+    thread_rec.touched_thread_locals.deinit(thread_rec.ctx.gpa);
+    thread_rec.touched_thread_locals = .empty;
 }
 
 const UnlockTokenRecord = struct {
     brand: SyncBrand = sync_brand_unlock_token,
     lock: ?*LockRecord = null,
+    gc_owned: bool = false,
 };
 
 inline fn traceThreadValue(v: anytype, val: Value) void {
@@ -2305,7 +2317,66 @@ pub fn traceNativePrivateData(o: *value.Object, v: anytype) void {
             v.mark(st.lock.owner);
             traceLockRecordRoots(st.lock, v);
         },
-        .jsthread_thread, .jsthread_unlock_token, .abort_signal, .form_data_native_blob, .fetch_headers, .promise, .temporal, .native_realm, .host, .none => {},
+        .jsthread_unlock_token => {
+            const tok: *UnlockTokenRecord = @ptrCast(@alignCast(pd));
+            if (tok.lock) |lock| {
+                v.mark(lock.owner);
+                traceLockRecordRoots(lock, v);
+            }
+        },
+        .jsthread_thread, .abort_signal, .form_data_native_blob, .fetch_headers, .promise, .temporal, .native_realm, .host, .none => {},
+    }
+}
+
+pub fn finalizeNativePrivateData(o: *value.Object, gpa: std.mem.Allocator) void {
+    const pd = o.private_data orelse return;
+    switch (o.private_data_tag) {
+        .jsthread_unlock_token => {
+            const tok: *UnlockTokenRecord = @ptrCast(@alignCast(pd));
+            o.private_data = null;
+            o.private_data_tag = .none;
+            if (tok.gc_owned) gpa.destroy(tok);
+        },
+        .jsthread_lock => {
+            const lock: *LockRecord = @ptrCast(@alignCast(pd));
+            o.private_data = null;
+            o.private_data_tag = .none;
+            if (lock.gc_owned) {
+                if (lock.backing_allocator) |alloc| {
+                    lock.pending.deinit(alloc);
+                    lock.pending_front.deinit(alloc);
+                }
+                gpa.destroy(lock);
+            }
+        },
+        .jsthread_condition => {
+            const cond: *CondRecord = @ptrCast(@alignCast(pd));
+            o.private_data = null;
+            o.private_data_tag = .none;
+            if (cond.gc_owned) {
+                if (cond.backing_allocator) |alloc| {
+                    cond.queue.deinit(alloc);
+                    var cur = cond.free_tickets;
+                    while (cur) |ticket| {
+                        const next = ticket.next_free;
+                        alloc.destroy(ticket);
+                        cur = next;
+                    }
+                    cond.free_tickets = null;
+                }
+                gpa.destroy(cond);
+            }
+        },
+        .jsthread_thread_local => {
+            const tl: *TLRecord = @ptrCast(@alignCast(pd));
+            o.private_data = null;
+            o.private_data_tag = .none;
+            if (tl.gc_owned) {
+                tl.map.deinit(tl.arena);
+                gpa.destroy(tl);
+            }
+        },
+        else => {},
     }
 }
 
@@ -2348,7 +2419,11 @@ pub fn relocateNativePrivateData(o: *value.Object, v: anytype) void {
             const state: *ReleaseState = @ptrCast(@alignCast(pd));
             relocateLockRecordRoots(state.lock, v);
         },
-        .jsthread_thread, .jsthread_unlock_token, .abort_signal, .form_data_native_blob, .fetch_headers, .promise, .temporal, .native_realm, .host, .none => {},
+        .jsthread_unlock_token => {
+            const tok: *UnlockTokenRecord = @ptrCast(@alignCast(pd));
+            if (tok.lock) |lock| relocateLockRecordRoots(lock, v);
+        },
+        .jsthread_thread, .abort_signal, .form_data_native_blob, .fetch_headers, .promise, .temporal, .native_realm, .host, .none => {},
     }
 }
 
@@ -2473,6 +2548,8 @@ pub fn relocateThreadRecordRoots(record: *ThreadRecord, v: anytype) void {
         gc_relocation.rewriteRequiredSlot(v, value.Object, &pending.promise);
     for (record.settling_joins.items) |*pending|
         gc_relocation.rewriteRequiredSlot(v, value.Object, &pending.promise);
+    for (record.touched_thread_locals.items) |tl|
+        gc_relocation.rewriteOptionalSlot(v, value.Object, &tl.owner);
 }
 
 /// Rewrite the managed fields in a type-erased property waitAsync ticket.
@@ -2666,14 +2743,26 @@ fn syncCtor(comptime T: type, comptime ctor_name: []const u8) value.NativeFn {
             const ctx: *Context = @ptrCast(@alignCast(native.private_data.?));
             const g = ctx.gil orelse return self.throwError("TypeError", "requires an enable_threads Context");
             const a = ctx.arena();
-            const rec = try a.create(T);
-            rec.* = if (T == TLRecord) .{ .gil = g, .arena = a } else .{ .gil = g };
+            const gc_enabled = ctx.gc != null;
+            const rec_alloc = if (gc_enabled) ctx.gpa else a;
+            const rec = try rec_alloc.create(T);
+            var rec_owned_by_obj = false;
+            errdefer if (!rec_owned_by_obj and gc_enabled) rec_alloc.destroy(rec);
+            rec.* = if (T == TLRecord)
+                .{ .gil = g, .arena = rec_alloc, .gc_owned = gc_enabled }
+            else
+                .{ .gil = g, .backing_allocator = if (gc_enabled) ctx.gpa else null, .gc_owned = gc_enabled };
             const o = try gc_mod.allocObj(a);
             o.* = .{ .private_data = rec, .private_data_tag = privateDataTagOf(T) };
             rec.owner = o;
+            rec_owned_by_obj = true;
+            var obj_root = [1]Value{Value.obj(o)};
+            var roots = interp.OperandRoots{ .previous = self.gc_operand_roots, .values = &obj_root };
+            self.gc_operand_roots = &roots;
+            defer self.gc_operand_roots = roots.previous;
             const p = try self.getProperty(Value.obj(native), "prototype");
-            if (p.isObject()) o.proto = p.asObj();
-            return Value.obj(o);
+            if (p.isObject()) obj_root[0].asObj().proto = p.asObj();
+            return obj_root[0];
         }
     }.call;
 }
@@ -2803,21 +2892,30 @@ fn acquireLock(self: *Interpreter, rec: *LockRecord, timeout_ns: ?u64, err_name:
 
 fn unlockTokenCreate(self: *Interpreter, token_v: Value, lock: *LockRecord) value.HostError!Value {
     const token = if (token_v.isUndefined()) blk: {
-        const rec = try self.arena.create(UnlockTokenRecord);
-        rec.* = .{};
+        const rec_alloc = self.gc_side_storage orelse self.arena;
+        const gc_owned = self.gc_side_storage != null;
+        const rec = try rec_alloc.create(UnlockTokenRecord);
+        var rec_owned_by_obj = false;
+        errdefer if (!rec_owned_by_obj and gc_owned) rec_alloc.destroy(rec);
+        rec.* = .{ .gc_owned = gc_owned };
         const obj = try gc_mod.allocObj(self.arena);
         obj.* = .{ .private_data = rec, .private_data_tag = .jsthread_unlock_token };
+        rec_owned_by_obj = true;
+        var obj_root = [1]Value{Value.obj(obj)};
+        var roots = interp.OperandRoots{ .previous = self.gc_operand_roots, .values = &obj_root };
+        self.gc_operand_roots = &roots;
+        defer self.gc_operand_roots = roots.previous;
         if (self.env.get("Atomics")) |atomics_v| if (atomics_v.isObject()) {
             const mutex_v = try self.getProperty(Value.obj(atomics_v.asObj()), "Mutex");
             if (mutex_v.isObject()) {
                 const token_ctor_v = try self.getProperty(mutex_v, "UnlockToken");
                 if (token_ctor_v.isObject()) {
                     const proto_v = try self.getProperty(token_ctor_v, "prototype");
-                    if (proto_v.isObject()) obj.proto = proto_v.asObj();
+                    if (proto_v.isObject()) obj_root[0].asObj().proto = proto_v.asObj();
                 }
             }
         };
-        break :blk obj;
+        break :blk obj_root[0].asObj();
     } else blk: {
         const rec = recOf(UnlockTokenRecord, token_v) orelse
             return self.throwError("TypeError", "Atomics.Mutex expected an UnlockToken");
@@ -2838,13 +2936,22 @@ fn unlockTokenCtorFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) valu
         return self.throwError("TypeError", "calling Atomics.Mutex.UnlockToken constructor without new is invalid");
     const native = self.active_native orelse return self.throwError("TypeError", "UnlockToken constructor lost its context");
     const ctx: *Context = @ptrCast(@alignCast(native.private_data.?));
-    const rec = try ctx.arena().create(UnlockTokenRecord);
-    rec.* = .{};
+    const gc_enabled = ctx.gc != null;
+    const rec_alloc = if (gc_enabled) ctx.gpa else ctx.arena();
+    const rec = try rec_alloc.create(UnlockTokenRecord);
+    var rec_owned_by_obj = false;
+    errdefer if (!rec_owned_by_obj and gc_enabled) rec_alloc.destroy(rec);
+    rec.* = .{ .gc_owned = gc_enabled };
     const obj = try gc_mod.allocObj(ctx.arena());
     obj.* = .{ .private_data = rec, .private_data_tag = .jsthread_unlock_token };
+    rec_owned_by_obj = true;
+    var obj_root = [1]Value{Value.obj(obj)};
+    var roots = interp.OperandRoots{ .previous = self.gc_operand_roots, .values = &obj_root };
+    self.gc_operand_roots = &roots;
+    defer self.gc_operand_roots = roots.previous;
     const proto = try self.getProperty(Value.obj(native), "prototype");
-    if (proto.isObject()) obj.proto = proto.asObj();
-    return Value.obj(obj);
+    if (proto.isObject()) obj_root[0].asObj().proto = proto.asObj();
+    return obj_root[0];
 }
 
 fn unlockTokenLockedGetter(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -3006,7 +3113,7 @@ fn condWaitCore(self: *Interpreter, rec: *CondRecord, lock: *LockRecord, timeout
     // Arena-allocated (pooled via `rec.free_tickets`), NOT stack: a canceled
     // ticket stays queued until `popWaiter` discards it, and recycling under
     // `rec.mutex` bounds memory to the peak concurrent waiter count.
-    const ticket = rec.takeFreeSyncTicketLocked() orelse (createSyncCondTicketTraceSensitive(self.arena) catch |err| {
+    const ticket = rec.takeFreeSyncTicketLocked() orelse (createSyncCondTicketTraceSensitive(rec.backing_allocator orelse self.arena) catch |err| {
         lock.mutex.unlock(io);
         rec.mutex.unlock(io);
         return err;
@@ -5697,7 +5804,7 @@ test "property waitAsync detached completion transfers every local reservation a
     defer ctx.destroy();
     var machine = ctx.interpreter();
     var local = promise.MicrotaskQueue{};
-    defer local.items.deinit(ctx.arena());
+    defer local.deinit();
     var rec = ThreadRecord{ .id = 897, .ctx = ctx, .gil = ctx.gil.?, .microtasks = &local };
     const g = ctx.gil.?;
     var batch = PropAsyncRootFrame{};

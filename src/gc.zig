@@ -4752,6 +4752,7 @@ pub const Binding = struct {
             if (rec.js_obj) |o| v.mark(o);
             for (rec.pending_joins.items) |pending| v.mark(pending.promise);
             for (rec.settling_joins.items) |pending| v.mark(pending.promise);
+            for (rec.touched_thread_locals.items) |tl| if (tl.owner) |owner| v.mark(owner);
         }
         if (par != null) if (ctx.gil) |g| g.unlockApi();
 
@@ -4958,7 +4959,8 @@ pub const Binding = struct {
             // the per-kind count. Shared heaps retain exact per-cell routing.
             if (!state.realms.requiresCellRouting() and
                 self.context.gc_finalizer_stats_out == null and
-                object.storageState() == null)
+                object.storageState() == null and
+                object.private_data_tag == .none)
             {
                 if (builtin.is_test) _ = plain_object_finalizer_skips_for_testing.fetchAdd(1, .monotonic);
                 return;
@@ -4977,6 +4979,7 @@ pub const Binding = struct {
             .object => {
                 const o: *Object = @ptrCast(@alignCast(cell));
                 if (o.cApiObjectOwner()) |owner| ctx.queueCApiObjectFinish(owner);
+                if (o.private_data != null) jsthread.finalizeNativePrivateData(o, ctx.gpa);
                 if (o.wasmGcReference()) |state| {
                     if (state.root) |root| if (state.release) |release| release(root, o);
                     state.root = null;

@@ -4468,6 +4468,7 @@ pub const Context = struct {
     /// object finalizers may release a record early; Context teardown releases
     /// any remaining arena-mode records and destroys every record exactly once.
     external_buffer_owners: std.ArrayListUnmanaged(*value.ExternalBufferOwner) = .empty,
+    external_owner_lock: std.atomic.Mutex = .unlocked,
     /// Lock-free intrusive stack of external owners whose cells died during a
     /// sweep. Finalizers only publish here; zig-gc's post-sweep hook drains it
     /// after collector locks are released so callbacks may safely re-enter.
@@ -6831,7 +6832,14 @@ pub const Context = struct {
         }
         var waiter_cleanup = self.interpreter();
         waiter_cleanup.abandonAsyncWaiters();
+        for (self.js_threads.items) |rec| {
+            if (rec.microtasks) |q| q.deinit();
+            rec.microtask_transfer.deinit();
+            rec.touched_thread_locals.deinit(self.gpa);
+        }
         self.js_threads.deinit(self.gpa);
+        self.microtasks.deinit();
+        self.next_ticks.deinit();
         self.active_interpreters.deinit(self.gpa);
         self.cancelAllTimers();
         self.finalization_cleanup_jobs.deinit(self.gpa);
@@ -6946,7 +6954,14 @@ pub const Context = struct {
             self.c_api_script_execution_context_unregister = null;
             unregister(self);
         }
+        for (self.js_threads.items) |rec| {
+            if (rec.microtasks) |q| q.deinit();
+            rec.microtask_transfer.deinit();
+            rec.touched_thread_locals.deinit(self.gpa);
+        }
         self.js_threads.deinit(self.gpa);
+        self.microtasks.deinit();
+        self.next_ticks.deinit();
         self.active_interpreters.deinit(self.gpa);
         self.cancelAllTimers();
         self.finalization_cleanup_jobs.deinit(self.gpa);
@@ -7142,6 +7157,8 @@ pub const Context = struct {
             .deallocator = deallocator,
             .deallocator_context = deallocator_context,
         };
+        spinLockMutex(&self.external_owner_lock);
+        defer self.external_owner_lock.unlock();
         try self.external_buffer_owners.append(self.gpa, owner);
         return owner;
     }
@@ -7175,6 +7192,8 @@ pub const Context = struct {
             .context = callback_context,
             .deallocator = deallocator,
         };
+        spinLockMutex(&self.external_owner_lock);
+        defer self.external_owner_lock.unlock();
         try self.external_string_owners.append(self.gpa, owner);
         return owner;
     }
@@ -7207,10 +7226,76 @@ pub const Context = struct {
         }
     }
 
+    fn unlinkExternalBufferOwner(self: *Context, target: *value.ExternalBufferOwner) bool {
+        spinLockMutex(&self.external_owner_lock);
+        defer self.external_owner_lock.unlock();
+        for (self.external_buffer_owners.items, 0..) |owner, index| {
+            if (owner == target) {
+                _ = self.external_buffer_owners.swapRemove(index);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn unlinkExternalStringOwner(self: *Context, target: *strcell.ExternalStringOwner) bool {
+        spinLockMutex(&self.external_owner_lock);
+        defer self.external_owner_lock.unlock();
+        for (self.external_string_owners.items, 0..) |owner, index| {
+            if (owner == target) {
+                _ = self.external_string_owners.swapRemove(index);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn unlinkCApiObjectOwner(self: *Context, target: *value.CApiObjectOwner) bool {
+        spinLockMutex(&self.c_api_object_owner_lock);
+        defer self.c_api_object_owner_lock.unlock();
+        for (self.c_api_object_owners.items, 0..) |owner, index| {
+            if (owner == target) {
+                _ = self.c_api_object_owners.swapRemove(index);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn destroyCApiObjectOwner(self: *Context, owner: *value.CApiObjectOwner) void {
+        owner.finishOnce();
+        if (self.unlinkCApiObjectOwner(owner)) self.gpa.destroy(owner);
+    }
+
+    fn pruneDeadNativeArrayBufferHandles(self: *Context) void {
+        var released_batch: [16]*value.NativeArrayBufferHandle = undefined;
+        while (true) {
+            var count: usize = 0;
+            self.realmLock();
+            var i: usize = 0;
+            while (i < self.native_array_buffer_handles.items.len and count < released_batch.len) {
+                const handle = self.native_array_buffer_handles.items[i];
+                if (handle.wrapper_released.load(.acquire) and
+                    handle.external_refs.load(.acquire) == 0 and
+                    handle.refcount.load(.acquire) == 1)
+                {
+                    released_batch[count] = self.native_array_buffer_handles.swapRemove(i);
+                    count += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            self.realmUnlock();
+            if (count == 0) break;
+            for (released_batch[0..count]) |handle| handle.releaseTracking();
+        }
+    }
+
     /// Invoke every callback a cell finalizer published only after zig-gc has
     /// released collector locks. Each intrusive stack is allocation-free on the
     /// sweep path and is drained to a fixed point so reentrant collections are
-    /// harmless.
+    /// harmless. Finalized owner records are unlinked and destroyed immediately
+    /// so long-lived contexts do not retain dead owner metadata until teardown.
     pub fn runDeferredPostSweepCallbacks(self: *Context) void {
         while (self.external_owner_release_head.swap(null, .acq_rel)) |first| {
             var current: ?*value.ExternalBufferOwner = first;
@@ -7219,6 +7304,7 @@ pub const Context = struct {
                 owner.pending_next = null;
                 owner.release_queued.store(false, .release);
                 _ = owner.release();
+                if (self.unlinkExternalBufferOwner(owner)) self.gpa.destroy(owner);
                 current = next;
             }
         }
@@ -7229,6 +7315,7 @@ pub const Context = struct {
                 owner.pending_next = null;
                 owner.release_queued.store(false, .release);
                 _ = owner.release();
+                if (self.unlinkExternalStringOwner(owner)) self.gpa.destroy(owner);
                 current = next;
             }
         }
@@ -7239,9 +7326,11 @@ pub const Context = struct {
                 owner.pending_next = null;
                 owner.finish_queued.store(false, .release);
                 owner.finishOnce();
+                if (self.unlinkCApiObjectOwner(owner)) self.gpa.destroy(owner);
                 current = next;
             }
         }
+        self.pruneDeadNativeArrayBufferHandles();
     }
 
     pub fn trackNativeArrayBufferHandle(self: *Context, handle: *value.NativeArrayBufferHandle) !void {
@@ -7368,7 +7457,7 @@ pub const Context = struct {
         object.setCApiObjectOwner(self.arena(), owner) catch {
             // Payload is intentionally still null: the caller retains ownership
             // of the record when attachment cannot be completed.
-            owner.finishOnce();
+            self.destroyCApiObjectOwner(owner);
             return error.OutOfMemory;
         };
         owner.payload = @ptrCast(record);
@@ -7404,7 +7493,7 @@ pub const Context = struct {
         };
         object_owner.payload = @ptrCast(owner);
         object.setCApiObjectOwner(self.arena(), object_owner) catch {
-            object_owner.finishOnce();
+            self.destroyCApiObjectOwner(object_owner);
             return error.OutOfMemory;
         };
         object.private_data = @ptrCast(&owner.native);
