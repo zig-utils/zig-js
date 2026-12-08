@@ -10805,16 +10805,34 @@ pub const Interpreter = struct {
         const receiver_root = try self.pushTempRoot(receiver_fallback);
         defer self.restoreTempRoots(receiver_root);
         const strings = try self.getTemplateObject(site);
-        var args: std.ArrayListUnmanaged(Value) = .empty;
-        try args.append(self.arena, Value.obj(strings));
-        for (expr_nodes) |en| try args.append(self.arena, try self.eval(en));
+        // The argument list is `(strings, ...substitutions)`. It lives exactly
+        // as long as the call, and each value is a root while the remaining
+        // substitutions run. It used to be an arena list, which is neither:
+        // every evaluation kept its list until the Context died (#1142).
+        var arg_buf: RootedArgBuffer = .{};
+        defer arg_buf.deinit(self);
+        arg_buf.begin(self);
+        const arg_count = expr_nodes.len + 1;
+        const arg_storage: []Value = if (arg_count <= arg_buf.stack.len) arg_buf.stack[0..arg_count] else storage: {
+            const alloc = gc_mod.temporaryAllocator(self.arena);
+            arg_buf.heap_alloc = alloc;
+            try arg_buf.heap.resize(alloc, arg_count);
+            break :storage arg_buf.heap.items;
+        };
+        arg_storage[0] = Value.obj(strings);
+        arg_buf.roots.values = arg_storage[0..1];
+        for (expr_nodes, 1..) |en, index| {
+            arg_storage[index] = try self.eval(en);
+            arg_buf.roots.values = arg_storage[0 .. index + 1];
+        }
+        const args = arg_buf.roots.values;
         const call_site: CallSite = if (site.tagged_template.source.len == 0)
             .none
         else
             .{ .source = .{ .text = site.tagged_template.source, .kind = .tagged_template } };
         return self.finishEvaluatedCall(
             self.tempRoot(callee_root, callee),
-            args.items,
+            args,
             self.tempRoot(receiver_root, receiver_fallback),
             call_site,
             tail_position,

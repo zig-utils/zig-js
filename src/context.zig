@@ -27901,6 +27901,41 @@ test "closures over one function node share its compiled code" {
     }
 }
 
+test "a tagged template call keeps nothing in the execution arena" {
+    // The tree-walker built `(strings, ...substitutions)` in the arena on
+    // every evaluation (#1142). The template object is cached per site, so a
+    // warmed-up call site must not pay for its arguments again.
+    const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{
+        .enable_gc = true,
+        .enable_jit = false,
+        .bytecode_execution_mode = .tree_walker,
+    });
+    defer ctx.destroy();
+    _ = try ctx.evaluate(
+        \\function tag(strings, a, b) { return strings[0] + a + strings[1] + b + strings[2]; }
+        \\function run(count) {
+        \\  var last;
+        \\  for (var i = 0; i < count; i++) last = tag`<${i}|${"x"}>`;
+        \\  return last;
+        \\}
+        \\run(8);
+    );
+    // Both measured scripts parse to the same tree shape; only the number of
+    // evaluations of the call site differs.
+    const before_short = ctx.arena_state.queryUsed();
+    try std.testing.expectEqualStrings("<9|x>", (try ctx.evaluate("run(10)")).asStr());
+    const short = ctx.arena_state.queryUsed() - before_short;
+    const before_long = ctx.arena_state.queryUsed();
+    try std.testing.expectEqualStrings("<1009|x>", (try ctx.evaluate("run(1010)")).asStr());
+    const long = ctx.arena_state.queryUsed() - before_long;
+    errdefer std.debug.print("arena growth: 10 evaluations {d} bytes, 1010 evaluations {d} bytes\n", .{ short, long });
+    // The old list cost at least its three 8-byte values on each of the 1000
+    // extra evaluations. Unrelated arena users (a collector work list growing
+    // when a cycle happens to land in the longer run) stay far below one
+    // value per evaluation.
+    try std.testing.expect(long < short + 1000 * @sizeOf(Value));
+}
+
 test "a Context that shares its heap stops publishing function code" {
     // A function of one realm can be instantiated by a sibling's interpreter,
     // whose arena may be released first; code published from there would
