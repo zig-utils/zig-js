@@ -27776,6 +27776,44 @@ test "reads beneath class and tagged-template nodes keep their TDZ checks in bot
     }
 }
 
+test "numeric literal property names denote the same key in literals, classes and binding patterns" {
+    // LiteralPropertyName : NumericLiteral is ToString of the numeric value
+    // (ECMA-262 13.2.5.5): exact for a BigInt literal, Number::toString for a
+    // Number. Binding patterns formatted the key themselves and looked up
+    // `{ 1n: a }` and `{ 1e21: a }` under names no object has.
+    const cases = [_]struct { body: []const u8, result: []const u8, expected: []const u8 }{
+        .{ .body = "var { 1n: a } = { '1': 'y' };", .result = "a", .expected = "y" },
+        .{ .body = "var { 0x10n: a } = { '16': 'y' };", .result = "a", .expected = "y" },
+        .{ .body = "var { 999999999999999999n: a } = { '999999999999999999': 'y' };", .result = "a", .expected = "y" },
+        .{ .body = "var { 123456789012345678901234567890123456789012345n: a } = { '123456789012345678901234567890123456789012345': 'y' };", .result = "a", .expected = "y" },
+        .{ .body = "var { 0.0000001: a } = { '1e-7': 'y' };", .result = "a", .expected = "y" },
+        .{ .body = "var { 1e21: a } = { '1e+21': 'y' };", .result = "a", .expected = "y" },
+        .{ .body = "var { 1.50: a } = { '1.5': 'y' };", .result = "a", .expected = "y" },
+        .{ .body = "var { 0x10: a } = { '16': 'y' };", .result = "a", .expected = "y" },
+        .{ .body = "let { 1n: a, 1e21: b } = { '1': 'x', '1e+21': 'y' };", .result = "a + b", .expected = "xy" },
+        .{ .body = "function read({ 1n: a, 1e21: b }) { return a + b; }", .result = "read({ '1': 'x', '1e+21': 'y' })", .expected = "xy" },
+        .{ .body = "var a, b; ({ 1n: a, 0.0000001: b } = { '1': 'x', '1e-7': 'y' });", .result = "a + b", .expected = "xy" },
+        .{ .body = "var caught; try { throw { '1': 'x', '1e+21': 'y' }; } catch ({ 1n: a, 1e21: b }) { caught = a + b; }", .result = "caught", .expected = "xy" },
+        .{ .body = "var out = ''; for (var { 1n: a } of [{ '1': 'x' }, { '1': 'y' }]) out += a;", .result = "out", .expected = "xy" },
+        .{ .body = "var keys = Object.keys({ 1n: 0, 1e21: 0, 0.0000001: 0, 999999999999999999n: 0 });", .result = "keys.join()", .expected = "1,1e+21,1e-7,999999999999999999" },
+        .{ .body = "class C { 1n() { return 'x'; } static 1e21() { return 'y'; } }", .result = "new C()['1']() + C['1e+21']()", .expected = "xy" },
+    };
+    for ([_]interp.BytecodeExecutionMode{ .tree_walker, .automatic, .required }) |mode| {
+        const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{
+            .enable_gc = true,
+            .enable_jit = false,
+            .bytecode_execution_mode = mode,
+        });
+        defer ctx.destroy();
+        for (cases) |case| {
+            errdefer std.debug.print("numeric property name ({s}): {s}\n", .{ @tagName(mode), case.body });
+            const source = try std.fmt.allocPrint(std.testing.allocator, "(function () {{ {s} return {s}; }})()", .{ case.body, case.result });
+            defer std.testing.allocator.free(source);
+            try std.testing.expectEqualStrings(case.expected, (try ctx.evaluate(source)).asStr());
+        }
+    }
+}
+
 test "ordinary constructors retain implicit receivers for every primitive result" {
     const cases = [_]struct { source: []const u8, expected: []const u8 }{
         .{ .source = "(function(){function C(){this.x=7;return undefined;}return new C().x;})()", .expected = "7" },

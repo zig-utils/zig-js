@@ -3346,6 +3346,20 @@ pub const Parser = struct {
         return fallback;
     }
 
+    /// The property key a NumericLiteral LiteralPropertyName denotes: ToString
+    /// of its numeric value (ECMA-262 13.2.5.5). A BigInt literal (`1n`) is
+    /// rendered from its exact value, never through f64; a Number goes through
+    /// Number::toString, so `0.0000001` keys as "1e-7" and `1.0` as "1", which
+    /// Zig's `{d}` does not produce. Object literals, class elements and
+    /// binding patterns all name properties this way and must agree: a binding
+    /// pattern that formatted the key itself looked up `{ 1n: a }` and
+    /// `{ 1e21: a }` under names no object has.
+    fn numericLiteralPropertyKey(self: *Parser, token: Token) ParseError![]const u8 {
+        if (token.is_bigint)
+            return token.bigintText() orelse try std.fmt.allocPrint(self.arena, "{d}", .{token.bigintValue()});
+        return value_mod.numberToString(self.arena, token.numberValue());
+    }
+
     fn parseObjectPattern(self: *Parser, forbidden_reason: DiagnosticReason) ParseError!*Node {
         try self.expect(.lbrace);
         var props: std.ArrayListUnmanaged(ast.ObjPatProp) = .empty;
@@ -3377,7 +3391,7 @@ pub const Parser = struct {
                 key_token = kt;
                 key = switch (kt.kind) {
                     .identifier, .string => kt.text,
-                    .number => try std.fmt.allocPrint(self.arena, "{d}", .{kt.numberValue()}),
+                    .number => try self.numericLiteralPropertyKey(kt),
                     else => return self.failWithToken(.expected_property_name, kt),
                 };
                 key_is_ident = kt.kind == .identifier;
@@ -6093,12 +6107,7 @@ pub const Parser = struct {
                 .identifier, .string => key_tok.text,
                 // A BigInt literal key (`1n`) is ToString'd from its exact value,
                 // not the lossy f64.
-                .number => if (key_tok.is_bigint)
-                    (key_tok.bigintText() orelse try std.fmt.allocPrint(self.arena, "{d}", .{key_tok.bigintValue()}))
-                else
-                    // A numeric LiteralPropertyName is ToString'd via Number::toString
-                    // (so `0.0000001` keys as "1e-7", `1.0` as "1"), not Zig's `{d}`.
-                    try value_mod.numberToString(self.arena, key_tok.numberValue()),
+                .number => try self.numericLiteralPropertyKey(key_tok),
                 else => return self.failWithToken(.expected_property_name, key_tok),
             };
             var val: *Node = undefined;
@@ -6247,11 +6256,7 @@ pub const Parser = struct {
         const key: []const u8 = switch (t.kind) {
             .identifier, .string, .private_name => t.text,
             // A BigInt literal key (`1n`) is ToString'd from its exact value.
-            .number => if (t.is_bigint)
-                (t.bigintText() orelse try std.fmt.allocPrint(self.arena, "{d}", .{t.bigintValue()}))
-            else
-                // ToString'd via Number::toString (`0.0000001` → "1e-7"), not `{d}`.
-                try value_mod.numberToString(self.arena, t.numberValue()),
+            .number => try self.numericLiteralPropertyKey(t),
             else => return self.failWithToken(.unexpected_token, t),
         };
         return .{ .key = key, .expr = null };
