@@ -4258,6 +4258,8 @@ pub fn relocateContextRoots(ctx: *ContextMod.Context, v: anytype) void {
     gc_relocation.rewriteValueSlot(v, &ctx.re_legacy.match_owner);
     relocateEnv(&ctx.env, v);
     vm.relocateActivationPool(ctx.vm_activation_pool, v);
+    for (ctx.shared_function_code.entries.items) |code|
+        if (code.chunk()) |chunk| relocateChunk(chunk, v);
 
     for (ctx.microtasks.pendingItems()) |*task| relocateMicrotask(task, v);
     for (ctx.next_ticks.pendingItems()) |*task| relocateMicrotask(task, v);
@@ -4682,6 +4684,10 @@ pub const Binding = struct {
         for (ctx.protected_values.items) |handle| markValue(v, handle.value);
         for (ctx.private_strong_roots.items) |root| markValue(v, root.value);
         for (ctx.private_weak_roots.items) |root| v.markWeakAtomic(&root.target);
+        // Shared function code outlives the functions using it (#1140): the
+        // node's slot hands the same chunk to the next closure.
+        for (ctx.shared_function_code.entries.items) |code|
+            if (code.chunk()) |chunk| traceChunk(chunk, v);
         ctx.realmUnlock();
 
         if (ctx.gil) |g| jsthread.traceGilTaskRoots(g, v);

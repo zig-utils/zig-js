@@ -106,6 +106,8 @@ fn pointeeIndex(comptime T: type) u32 {
 }
 
 fn signature(comptime T: type, comptime by_name: bool) []const u8 {
+    // Run-time state is not part of the tree's encoding (see `Encoder.value`).
+    if (T == ast.RuntimeSlot) return "r";
     return switch (@typeInfo(T)) {
         .bool => "b",
         .void => "v",
@@ -205,6 +207,9 @@ const Encoder = struct {
     }
 
     fn value(self: *Encoder, comptime T: type, item: T) EncodeError!void {
+        // A node's run-time slot describes one execution of one process, and
+        // may hold an address. A decoded tree starts with every slot empty.
+        if (T == ast.RuntimeSlot) return;
         switch (@typeInfo(T)) {
             .void => {},
             .bool => try self.out.append(self.gpa, @intFromBool(item)),
@@ -384,6 +389,7 @@ const Decoder = struct {
     }
 
     fn value(self: *Decoder, comptime T: type) DecodeError!T {
+        if (T == ast.RuntimeSlot) return .{};
         switch (@typeInfo(T)) {
             .void => return {},
             .bool => return switch (try self.byte()) {

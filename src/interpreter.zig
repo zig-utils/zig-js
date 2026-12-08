@@ -31,7 +31,8 @@ const units_data = @import("intl_units_data.zig");
 const weekdata = @import("intl_weekdata.zig");
 const localeinfo = @import("intl_localeinfo.zig");
 const gbd = @import("unicode_grapheme_data.zig");
-const Compiler = @import("compiler.zig").Compiler;
+const compiler_mod = @import("compiler.zig");
+const Compiler = compiler_mod.Compiler;
 const Shape = @import("shape.zig").Shape;
 const unicode_case = @import("unicode_case.zig");
 const unicode_normalize = @import("unicode_normalize.zig");
@@ -4294,6 +4295,9 @@ pub const Interpreter = struct {
     /// mid-script parallel collector reads under the same lock. Null on the
     /// GIL-serialized path.
     realm_lock: ?*std.atomic.Mutex = null,
+    /// Whether, and how, this interpreter may publish the code it compiles for
+    /// a function node so later closures over that node reuse it (#1140).
+    function_code_sharing: FunctionCodeSharing = .off,
     /// Serializes OrdinarySetPrototypeOf's cycle check with its graph update in
     /// no-GIL realms. The prototype relation spans multiple objects, so no
     /// single object's lock can make opposite-direction updates atomic.
@@ -8814,24 +8818,36 @@ pub const Interpreter = struct {
         // generator throws a clear TypeError rather than running incorrectly.
         var admission_reason: BytecodeAdmissionReason = undefined;
         var admission_deferred = false;
+        compiler_mod.SharedFunctionCode.noteInstantiation(fnode);
+        const shared_code = compiler_mod.SharedFunctionCode.of(fnode);
         if (fnode.is_generator) {
-            switch (Compiler.admitGenerator(self.arena, fnode, true) catch |err| return self.compileAdmissionFailed(err)) {
+            const admission = if (shared_code) |shared|
+                shared.generator
+            else
+                Compiler.admitGenerator(self.arena, fnode, true) catch |err| return self.compileAdmissionFailed(err);
+            switch (admission) {
                 .compiled => |chunk| {
                     func.gen_chunk = chunk;
                     admission_reason = .generator_compiled;
                 },
                 .rejected => |reason| admission_reason = generatorRejectionAdmission(reason),
             }
+            if (shared_code == null) self.publishFunctionCode(fnode, .{ .generator = admission });
         } else if (fnode.is_async) {
             // A plain async function compiles to a suspendable body (await is a
             // suspend point); null on unsupported syntax → tree-walk fallback.
-            switch (Compiler.admitAsync(self.arena, fnode, true) catch |err| return self.compileAdmissionFailed(err)) {
+            const admission = if (shared_code) |shared|
+                shared.async_function
+            else
+                Compiler.admitAsync(self.arena, fnode, true) catch |err| return self.compileAdmissionFailed(err);
+            switch (admission) {
                 .compiled => |chunk| {
                     func.async_chunk = chunk;
                     admission_reason = .async_compiled;
                 },
                 .rejected => |reason| admission_reason = asyncRejectionAdmission(reason),
             }
+            if (shared_code == null) self.publishFunctionCode(fnode, .{ .async_function = admission });
         } else if (fnode.defer_plain_bytecode_compilation) {
             admission_reason = .synthetic;
             admission_deferred = true;
@@ -8878,6 +8894,69 @@ pub const Interpreter = struct {
         };
     }
 
+    /// See `compiler.SharedFunctionCode` for what is shared and from when.
+    pub const FunctionCodeSharing = union(enum) {
+        /// An interpreter no Context owns: nothing guarantees that the arena
+        /// it compiles into outlives the syntax tree it is given.
+        off,
+        /// A Context whose values all live in its arena. Nothing a chunk
+        /// refers to is released before the chunk itself, so the node's slot
+        /// is the only record needed. Contexts of one group share that arena.
+        arena_heap,
+        /// A Context with a precise heap: the collector must be told.
+        precise_heap: struct {
+            registry: *compiler_mod.SharedFunctionCodeRegistry,
+            /// Owns the registry's list; the Context's general allocator.
+            gpa: std.mem.Allocator,
+        },
+    };
+
+    /// Offer freshly compiled `code` as the shared code of `fnode`. The caller
+    /// has already stored any chunk in the function object it is creating, so
+    /// the chunk's constants are reachable whether or not this publishes.
+    /// Publishing is an economy: when the record cannot be allocated the
+    /// function simply keeps a private copy, as every function did before.
+    fn publishFunctionCode(self: *Interpreter, fnode: *const ast.FunctionNode, code: compiler_mod.SharedFunctionCode) void {
+        if (!compiler_mod.SharedFunctionCode.wanted(fnode)) return;
+        switch (self.function_code_sharing) {
+            .off => {},
+            .arena_heap => {
+                const record = self.arena.create(compiler_mod.SharedFunctionCode) catch return;
+                record.* = code;
+                _ = compiler_mod.SharedFunctionCode.publish(fnode, record);
+            },
+            .precise_heap => |heap| {
+                const registry = heap.registry;
+                if (registry.closed.load(.acquire)) return;
+                const record = self.arena.create(compiler_mod.SharedFunctionCode) catch return;
+                record.* = code;
+                self.lockRealm();
+                defer self.unlockRealm();
+                // Root the record before the node can hand it out: from the
+                // instant the slot holds it, another thread may give the chunk
+                // to a function that dies before the next collection.
+                registry.entries.append(heap.gpa, record) catch return;
+                if (registry.closed.load(.acquire) or !compiler_mod.SharedFunctionCode.publish(fnode, record))
+                    _ = registry.entries.pop();
+            },
+        }
+    }
+
+    /// The plain-function admission of `fnode`, with a compiled chunk already
+    /// installed in `func`: the node's shared code when it has some, a fresh
+    /// compilation otherwise.
+    fn admitPlainFunctionInto(self: *Interpreter, func: *Function, fnode: *const ast.FunctionNode) EvalError!Compiler.PlainFunctionAdmission {
+        if (compiler_mod.SharedFunctionCode.of(fnode)) |shared| {
+            const admission = shared.plain;
+            if (admission == .compiled) @atomicStore(?*bc.Chunk, &func.chunk, admission.compiled.chunk, .release);
+            return admission;
+        }
+        const admission = Compiler.admitPlainFunction(self.arena, fnode) catch |err| return self.compileAdmissionFailed(err);
+        if (admission == .compiled) @atomicStore(?*bc.Chunk, &func.chunk, admission.compiled.chunk, .release);
+        self.publishFunctionCode(fnode, .{ .plain = admission });
+        return admission;
+    }
+
     fn installPlainFunctionBytecode(self: *Interpreter, func: *Function, fnode: *const ast.FunctionNode) EvalError!BytecodeAdmissionReason {
         if (self.call_state.bytecode_execution_mode == .tree_walker) return .plain_forced_tree_walker;
         if (self.debug_statement_hook != null) return .plain_policy_debugger;
@@ -8892,11 +8971,8 @@ pub const Interpreter = struct {
                     func.deferred_policy_ast.store(fnode, .release);
                 return reason;
             };
-        return switch (Compiler.admitPlainFunction(self.arena, fnode) catch |err| return self.compileAdmissionFailed(err)) {
-            .compiled => |code| blk: {
-                @atomicStore(?*bc.Chunk, &func.chunk, code.chunk, .release);
-                break :blk .plain_compiled;
-            },
+        return switch (try self.admitPlainFunctionInto(func, fnode)) {
+            .compiled => .plain_compiled,
             .rejected => |reason| plainRejectionAdmission(reason),
         };
     }
@@ -9452,6 +9528,9 @@ pub const Interpreter = struct {
     fn deepCopyFunction(self: *Interpreter, f: *const ast.FunctionNode) EvalError!*ast.FunctionNode {
         const nf = try self.arena.create(ast.FunctionNode);
         nf.* = f.*; // scalars + flags
+        // The copy is a different node: it has made no function yet, and its
+        // body is about to be rewritten, so the original's code is not its code.
+        nf.shared_code = .{};
         const params = try self.arena.alloc(ast.Param, f.params.len);
         for (f.params, 0..) |p, i| params[i] = .{
             .name = p.name,
@@ -11290,9 +11369,8 @@ pub const Interpreter = struct {
                 const calls = func.tree_walk_calls.fetchAdd(1, .monotonic) + 1;
                 if (calls >= 16) {
                     if (func.deferred_policy_ast.swap(null, .acq_rel)) |fnode| {
-                        switch (Compiler.admitPlainFunction(self.arena, fnode) catch |err| return self.compileAdmissionFailed(err)) {
+                        switch (try self.admitPlainFunctionInto(func, fnode)) {
                             .compiled => |code| {
-                                @atomicStore(?*bc.Chunk, &func.chunk, code.chunk, .release);
                                 gc_mod.rememberFunction(func);
                                 @atomicStore(BytecodeAdmissionReason, &func.bytecode_admission_reason, .plain_compiled, .release);
                                 return vm.runFunction(self, func, code.chunk, args, this_val, new_target);

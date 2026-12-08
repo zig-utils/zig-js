@@ -2261,6 +2261,110 @@ const FunctionBindingPhase = enum {
     parameters,
 };
 
+/// The compiled form of one function node, shared by every function object
+/// created from that node (#1140).
+///
+/// Compiling a function needs nothing but its node, so two closures over the
+/// same node have identical code. Before this record existed each closure
+/// compiled its own copy into the execution arena, which is released only
+/// when the Context is destroyed: a class evaluated in a loop, or a generator
+/// created per request, grew the arena by a whole chunk each time.
+///
+/// A node's `shared_code` slot counts how often it became a function object:
+///
+///     0          never
+///     1          once; that function owns the only copy of its code
+///     2          more than once, and no shared code published yet
+///     otherwise  the address of the node's `SharedFunctionCode`
+///
+/// Code is shared from the second function on, not the first, so a node that
+/// runs once (a script's top level, the body of an `eval`) never pins
+/// anything: its constants die with its one function, exactly as before.
+/// A rejection is recorded as well as a chunk, because a body the compiler
+/// refuses consumes arena on every attempt too.
+pub const SharedFunctionCode = union(enum) {
+    plain: Compiler.PlainFunctionAdmission,
+    generator: Compiler.GeneratorAdmission,
+    async_function: Compiler.AsyncAdmission,
+
+    const instantiated_once: usize = 1;
+    const instantiated_repeatedly: usize = 2;
+
+    comptime {
+        // The two counter states must not be mistaken for an address.
+        std.debug.assert(@alignOf(SharedFunctionCode) > instantiated_repeatedly);
+    }
+
+    /// Record that `fnode` is becoming a function object.
+    pub fn noteInstantiation(fnode: *const ast.FunctionNode) void {
+        if (fnode.shared_code.replace(0, instantiated_once)) return;
+        // A lost race means another thread advanced the slot; either way the
+        // node has now been instantiated more than once.
+        _ = fnode.shared_code.replace(instantiated_once, instantiated_repeatedly);
+    }
+
+    /// The code every function object of `fnode` shares, once published.
+    pub fn of(fnode: *const ast.FunctionNode) ?*const SharedFunctionCode {
+        const raw = fnode.shared_code.load();
+        if (raw <= instantiated_repeatedly) return null;
+        return @ptrFromInt(raw);
+    }
+
+    /// Whether `fnode` has been instantiated more than once and still has no
+    /// shared code, which is when a fresh compilation is worth publishing.
+    pub fn wanted(fnode: *const ast.FunctionNode) bool {
+        return fnode.shared_code.load() == instantiated_repeatedly;
+    }
+
+    /// Make `code` the node's shared code. False when another thread
+    /// published first; the caller's copy then stays private to its function.
+    pub fn publish(fnode: *const ast.FunctionNode, code: *const SharedFunctionCode) bool {
+        return fnode.shared_code.replace(instantiated_repeatedly, @intFromPtr(code));
+    }
+
+    pub fn chunk(self: *const SharedFunctionCode) ?*Chunk {
+        return switch (self.*) {
+            .plain => |admission| switch (admission) {
+                .compiled => |code| code.chunk,
+                .rejected => null,
+            },
+            inline .generator, .async_function => |admission| switch (admission) {
+                .compiled => |compiled| compiled,
+                .rejected => null,
+            },
+        };
+    }
+};
+
+/// The shared code a precise-heap Context keeps alive.
+///
+/// A chunk's constants are managed values. While a function object holds the
+/// chunk, tracing that function reaches them; shared code must also survive
+/// the moments when no function of its node exists, because the node's slot
+/// still hands it to the next one. The collector therefore treats every
+/// record listed here as a root (`gc.traceRealmRoots`, `relocateContextRoots`).
+///
+/// Mutators append under the Context's `realm_lock`, which the tracer holds
+/// while it reads the list; relocation runs with every mutator stopped.
+pub const SharedFunctionCodeRegistry = struct {
+    entries: std.ArrayListUnmanaged(*const SharedFunctionCode) = .empty,
+    /// Set, permanently, once this Context shares its heap with another
+    /// Context. A function of one such Context can be instantiated by the
+    /// interpreter of another, whose arena may be released first; code
+    /// published from there would leave the node pointing at freed memory.
+    /// Records published earlier stay valid: they were compiled while every
+    /// node this Context could reach was its own.
+    closed: std.atomic.Value(bool) = .init(false),
+
+    pub fn deinit(self: *SharedFunctionCodeRegistry, gpa: std.mem.Allocator) void {
+        self.entries.deinit(gpa);
+    }
+
+    pub fn close(self: *SharedFunctionCodeRegistry) void {
+        self.closed.store(true, .release);
+    }
+};
+
 pub const Compiler = struct {
     arena: std.mem.Allocator,
     chunk: *Chunk,

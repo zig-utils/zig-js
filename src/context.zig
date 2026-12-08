@@ -4867,6 +4867,9 @@ pub const Context = struct {
     /// the end of each collection cycle.
     private_strong_roots: std.ArrayListUnmanaged(*PrivateStrongRoot) = .empty,
     private_weak_roots: std.ArrayListUnmanaged(*PrivateWeakRoot) = .empty,
+    /// Compiled code shared by every closure over one function node (#1140).
+    /// Roots under a precise heap; mutated and traced under `realm_lock`.
+    shared_function_code: compiler.SharedFunctionCodeRegistry = .{},
     /// Per-realm CommonJS extension callbacks. The pointed-to records live in
     /// the VM arena; their addresses are also present in `private_strong_roots`
     /// while registered so precise collection retains the functions.
@@ -6016,7 +6019,13 @@ pub const Context = struct {
         }
         if (!options.enable_threads and (options.concurrent_gc or options.parallel_gc)) enableParallelSync();
         if (self.budget_allocator) |ba| ba.setRecovery(self, recoverAllocationFailure);
-        if (shared_owner) |owner| try owner.gc_state.?.realms.registerBootstrapped(owner.gpa, self);
+        if (shared_owner) |owner| {
+            // From here a function of either realm can be instantiated by the
+            // other's interpreter, and the two arenas end at different times.
+            owner.shared_function_code.close();
+            self.shared_function_code.close();
+            try owner.gc_state.?.realms.registerBootstrapped(owner.gpa, self);
+        }
         self.gc_bootstrapping = false;
         return self;
     }
@@ -6139,6 +6148,10 @@ pub const Context = struct {
             .lock_microtasks = self.parallel_js,
             .lock_promise_state = self.promise_state_locking,
             .realm_lock = if (self.parallel_js) &self.realm_lock else null,
+            .function_code_sharing = if (self.gc != null)
+                .{ .precise_heap = .{ .registry = &self.shared_function_code, .gpa = self.gpa } }
+            else
+                .arena_heap,
             .prototype_lock = if (self.parallel_js) &self.prototype_lock else null,
             .print_buffer = &self.print_buffer,
             .tdz_marker = self.tdz_marker,
@@ -6942,6 +6955,7 @@ pub const Context = struct {
             self.gpa.destroy(owner);
         }
         self.c_api_class_prototypes.deinit(self.gpa);
+        self.shared_function_code.deinit(self.gpa);
         for (self.external_buffer_owners.items) |owner| {
             _ = owner.release();
             self.gpa.destroy(owner);
@@ -7022,6 +7036,7 @@ pub const Context = struct {
             self.gpa.destroy(owner);
         }
         self.c_api_class_prototypes.deinit(self.gpa);
+        self.shared_function_code.deinit(self.gpa);
         for (self.external_buffer_owners.items) |owner| {
             _ = owner.release();
             self.gpa.destroy(owner);
@@ -27812,6 +27827,109 @@ test "numeric literal property names denote the same key in literals, classes an
             try std.testing.expectEqualStrings(case.expected, (try ctx.evaluate(source)).asStr());
         }
     }
+}
+
+test "closures over one function node share its compiled code" {
+    // A function body compiles from its node alone, so every closure over
+    // one node has the same code. Each used to compile its own copy into the
+    // execution arena, which is released only with the Context (#1140).
+    const Kind = enum { generator, async_function, method };
+    const cases = [_]struct { kind: Kind, mode: interp.BytecodeExecutionMode, make: []const u8, use: []const u8 }{
+        .{
+            .kind = .generator,
+            .mode = .tree_walker,
+            .make = "function make() { return function* () { yield 'a constant long enough to be a heap string'; }; }",
+            .use = "[...make()()].join()",
+        },
+        .{
+            .kind = .async_function,
+            .mode = .tree_walker,
+            .make = "function make() { return async function () { return 'a constant long enough to be a heap string'; }; }",
+            .use = "var seen; make()().then(v => { seen = v; }); undefined",
+        },
+        .{
+            .kind = .method,
+            .mode = .automatic,
+            .make = "function make() { return class { read(box) { return box.text + 'a constant long enough to be a heap string'; } }.prototype.read; }",
+            .use = "make()({ text: '' })",
+        },
+    };
+    const expected = "a constant long enough to be a heap string";
+    const chunkOf = struct {
+        fn of(kind: Kind, function_value: Value) ?*bc.Chunk {
+            const function = interp.Interpreter.funcOf(function_value).?;
+            return switch (kind) {
+                .generator => function.gen_chunk,
+                .async_function => function.async_chunk,
+                .method => function.chunk,
+            };
+        }
+    }.of;
+    for (cases) |case| {
+        errdefer std.debug.print("shared code: {s}\n", .{@tagName(case.kind)});
+        const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{
+            .enable_gc = true,
+            .enable_jit = false,
+            .bytecode_execution_mode = case.mode,
+        });
+        defer ctx.destroy();
+        _ = try ctx.evaluate(case.make);
+        // The first closure owns the only copy: a node that runs once pins
+        // nothing. The second compiles the copy every later closure reuses.
+        const first = chunkOf(case.kind, try ctx.evaluate("globalThis.first = make()")).?;
+        const second = chunkOf(case.kind, try ctx.evaluate("globalThis.second = make()")).?;
+        try std.testing.expect(first != second);
+        try std.testing.expectEqual(@as(usize, 1), ctx.shared_function_code.entries.items.len);
+        const third = chunkOf(case.kind, try ctx.evaluate("globalThis.third = make()")).?;
+        try std.testing.expectEqual(second, third);
+
+        // Sixty-four more closures compile nothing and publish nothing.
+        _ = try ctx.evaluate("for (var i = 0; i < 64; i++) globalThis.third = make();");
+        try std.testing.expectEqual(second, chunkOf(case.kind, ctx.global_object.getOwn("third").?).?);
+        try std.testing.expectEqual(@as(usize, 1), ctx.shared_function_code.entries.items.len);
+
+        // With every closure gone the registry alone keeps the chunk's
+        // constants alive for the closures still to come.
+        _ = try ctx.evaluate("first = second = third = undefined;");
+        for (0..3) |_| ctx.collectGarbage();
+        try std.testing.expectEqual(second, chunkOf(case.kind, try ctx.evaluate("globalThis.third = make()")).?);
+        // The async closure settles in the job queue the evaluation drains.
+        const used = try ctx.evaluate(case.use);
+        const result = if (case.kind == .async_function) try ctx.evaluate("seen") else used;
+        try std.testing.expect(result.isString());
+        try std.testing.expectEqualStrings(expected, result.asStr());
+    }
+}
+
+test "a Context that shares its heap stops publishing function code" {
+    // A function of one realm can be instantiated by a sibling's interpreter,
+    // whose arena may be released first; code published from there would
+    // leave the node pointing at freed memory. Earlier records stay valid.
+    const primary = try Context.createWithTestingOptions(std.testing.allocator, .{
+        .enable_gc = true,
+        .enable_jit = false,
+        .bytecode_execution_mode = .tree_walker,
+    });
+    defer primary.destroy();
+    _ = try primary.evaluate(
+        \\function before() { return function* () { yield 1; }; }
+        \\function after() { return function* () { yield 2; }; }
+        \\before(); before(); before();
+    );
+    try std.testing.expectEqual(@as(usize, 1), primary.shared_function_code.entries.items.len);
+
+    const sibling = try Context.createSharedPreciseRealm(primary);
+    defer sibling.destroySharedPreciseRealm() catch @panic("sibling realm did not retire");
+    try std.testing.expect(primary.shared_function_code.closed.load(.acquire));
+    try std.testing.expect(sibling.shared_function_code.closed.load(.acquire));
+
+    const kept = interp.Interpreter.funcOf(try primary.evaluate("before()")).?.gen_chunk.?;
+    try std.testing.expectEqual(kept, interp.Interpreter.funcOf(try primary.evaluate("before()")).?.gen_chunk.?);
+    const unshared = interp.Interpreter.funcOf(try primary.evaluate("after(); after(); after()")).?.gen_chunk.?;
+    try std.testing.expect(unshared != interp.Interpreter.funcOf(try primary.evaluate("after()")).?.gen_chunk.?);
+    try std.testing.expectEqual(@as(usize, 1), primary.shared_function_code.entries.items.len);
+    _ = try sibling.evaluate("function* inSibling() {} [inSibling, inSibling].length");
+    try std.testing.expectEqual(@as(usize, 0), sibling.shared_function_code.entries.items.len);
 }
 
 test "ordinary constructors retain implicit receivers for every primitive result" {

@@ -62,6 +62,24 @@ pub const ArrPatElem = struct {
     default: ?*Node = null,
 };
 
+/// Run-time state the engine attaches to a syntax node. It is not syntax: a
+/// copy of the node starts empty (`deepCopyFunction` resets it) and the script
+/// cache neither stores nor restores it. The owner defines the encoding; every
+/// access is atomic because one tree is shared by all threads of a realm.
+pub const RuntimeSlot = struct {
+    raw: std.atomic.Value(usize) = .init(0),
+
+    pub fn load(self: *const RuntimeSlot) usize {
+        return self.raw.load(.acquire);
+    }
+
+    /// Replace `expected` with `replacement`; false when another writer got
+    /// there first, in which case the slot is left as that writer set it.
+    pub fn replace(self: *const RuntimeSlot, expected: usize, replacement: usize) bool {
+        return @constCast(&self.raw).cmpxchgStrong(expected, replacement, .acq_rel, .acquire) == null;
+    }
+};
+
 pub const FunctionNode = struct {
     name: []const u8 = "",
     params: []const Param,
@@ -132,6 +150,10 @@ pub const FunctionNode = struct {
     /// therefore compile only after that pass bakes each one-time key into the
     /// initializer AST. No function can observe the constructor in between.
     defer_plain_bytecode_compilation: bool = false,
+    /// How often this node has become a function object, and the compiled code
+    /// those objects share once it has done so more than once (#1140). Owned by
+    /// `compiler.SharedFunctionCode`, which documents the encoding.
+    shared_code: RuntimeSlot = .{},
 };
 
 /// A `class` member: a method (`func` is a `.function` node) or a field
