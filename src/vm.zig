@@ -22632,7 +22632,10 @@ test "vm: unsupported optimizer input caches rejection and preserves fallback" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    var parser = try Parser.init(allocator, "function remainder(x) { return x % 2; } remainder(41)");
+    // Exponentiation stays a runtime operation, one of four instructions here,
+    // which is above the profitability bound, so the chunk is refused before
+    // any compile. (`%` served this purpose until it was lowered natively.)
+    var parser = try Parser.init(allocator, "function power(x) { return x ** 2; } power(1)");
     const program = try parser.parseProgram();
     const root = try Compiler.compileProgram(allocator, program);
     var owner = jit.Owner.init(std.testing.allocator);

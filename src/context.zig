@@ -49522,6 +49522,7 @@ test "finalization cleanup reloads registry callback and held value after moving
         context: *Context,
         calls: usize = 0,
         moved: bool = false,
+        first: ?usize = null,
         nested: bool,
         fn move(host: *@This(), machine: *interp.Interpreter) void {
             const before_registry = host.context.global_object.getOwn("movingCleanupRegistry").?.asObj();
@@ -49531,18 +49532,32 @@ test "finalization cleanup reloads registry callback and held value after moving
             const result = host.context.collectYoungAfterRootValidation(host.context.gc.?);
             host.moved = result.status == .compacted and before_registry != host.context.global_object.getOwn("movingCleanupRegistry").?.asObj() and before_callback != machine.active_native.? and before_held != host.context.global_object.getOwn("movingCleanupHeld").?.asObj();
         }
+        const held_names = [_][]const u8{ "movingCleanupHeld", "movingCleanupOther" };
+        /// Which of the two held objects `held` is, by identity with the
+        /// global that still names it.
+        fn heldIndex(host: *const @This(), held: Value) ?usize {
+            if (!held.isObject()) return null;
+            for (held_names, 0..) |name, index| {
+                if (host.context.global_object.getOwn(name).?.asObj() == held.asObj()) return index;
+            }
+            return null;
+        }
         fn cleanup(raw: *anyopaque, _: Value, args: []const Value) value.HostError!Value {
             const machine: *interp.Interpreter = @ptrCast(@alignCast(raw));
             const host: *@This() = @ptrCast(@alignCast(machine.active_native.?.private_data.?));
             host.calls += 1;
+            // CleanupFinalizationRegistry (9.12, 3.a) chooses any ready cell,
+            // so which held value arrives first is not part of the contract.
+            const index = host.heldIndex(args[0]) orelse return error.OutOfMemory;
             if (host.calls == 1) {
+                host.first = index;
                 if (host.nested) try machine.drainFinalizationCleanupJobs() else host.move(machine);
                 // In the nested case the queue has already been cleared. The
                 // suspended outer cleanup still owns its rewritten argument.
-                const expected = host.context.global_object.getOwn("movingCleanupHeld").?.asObj();
+                const expected = host.context.global_object.getOwn(held_names[index]).?.asObj();
                 if (args[0].asObj() != expected) return error.OutOfMemory;
             } else {
-                if (args[0].asNum() != 2) return error.OutOfMemory;
+                if (index == host.first.?) return error.OutOfMemory;
                 if (host.nested) host.move(machine);
             }
             return Value.undef();
@@ -49563,10 +49578,11 @@ test "finalization cleanup reloads registry callback and held value after moving
         _ = try ctx.evaluate(
             \\var movingCleanupRegistry = new FinalizationRegistry(movingCleanup);
             \\var movingCleanupHeld = { alive: 906 };
+            \\var movingCleanupOther = { alive: 907 };
         );
         const registry = ctx.global_object.getOwn("movingCleanupRegistry").?.asObj();
         try registry.finRecordAppend(ctx.arena(), .{ .held = ctx.global_object.getOwn("movingCleanupHeld").?, .ready = true });
-        try registry.finRecordAppend(ctx.arena(), .{ .held = Value.num(2), .ready = true });
+        try registry.finRecordAppend(ctx.arena(), .{ .held = ctx.global_object.getOwn("movingCleanupOther").?, .ready = true });
         ctx.queueFinalizationRegistryCleanup(registry);
         _ = try ctx.evaluate("0;");
         try std.testing.expect(host.moved);
