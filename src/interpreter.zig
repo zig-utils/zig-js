@@ -6832,7 +6832,7 @@ pub const Interpreter = struct {
                 }
                 break :blk try self.makeFunction(fnode, self.env);
             },
-            .class_expr => |c| try self.evalClass(c.name, c.inferred_name, c.superclass, c.members, c.source),
+            .class_expr => |c| try self.evalClass(c, c.inferred_name),
 
             // `yield` only executes inside a compiled generator body (on the
             // suspendable VM). Reaching it in the tree-walker means a generator
@@ -7089,11 +7089,8 @@ pub const Interpreter = struct {
                         .func_decl => |fnode| try self.makeFunction(fnode, self.env),
                         .function => |fnode| if (fnode.is_default_export_decl) try self.makeFunction(fnode, self.env) else try self.eval(dx),
                         .class_expr => |c| try self.evalClass(
-                            c.name,
+                            c,
                             if (c.name.len > 0 or c.inferred_name.len > 0) c.inferred_name else "default",
-                            c.superclass,
-                            c.members,
-                            c.source,
                         ),
                         else => try self.eval(dx),
                     };
@@ -9279,7 +9276,7 @@ pub const Interpreter = struct {
             const c = node.class_expr;
             const retained_name = try self.arena.dupe(u8, name);
             try self.beginNodeEvaluation(node);
-            return self.evalClass(c.name, retained_name, c.superclass, c.members, c.source);
+            return self.evalClass(c, retained_name);
         }
         const result = try self.eval(node);
         try self.maybeNameAnon(result, node, name);
@@ -9718,8 +9715,8 @@ pub const Interpreter = struct {
     /// fields are desugared into the constructor (`this.f = init`). With
     /// `extends`, the prototypes are linked and methods get a home object so
     /// `super.x` / `super(...)` resolve. (Accessors are still deferred.)
-    fn evalClass(self: *Interpreter, name: []const u8, inferred_name: []const u8, superclass: ?*Node, members: []ast.ClassMember, source: []const u8) EvalError!Value {
-        return self.evalClassWithComputedKeys(name, inferred_name, superclass, members, source, null);
+    fn evalClass(self: *Interpreter, class: *const ast.ClassExpr, inferred_name: []const u8) EvalError!Value {
+        return self.evalClassWithComputedKeys(class.name, inferred_name, class.superclass, class.members, class.source, null, &class.desugaring);
     }
 
     pub const PreparedClassHeritage = struct {
@@ -9746,7 +9743,7 @@ pub const Interpreter = struct {
         return self.throwError("TypeError", "The value of the superclass's prototype property is not an object or null.");
     }
 
-    pub fn evalClassWithComputedKeys(self: *Interpreter, name: []const u8, inferred_name: []const u8, superclass: ?*Node, members: []ast.ClassMember, source: []const u8, computed_keys: ?[]const Value) EvalError!Value {
+    pub fn evalClassWithComputedKeys(self: *Interpreter, name: []const u8, inferred_name: []const u8, superclass: ?*Node, members: []ast.ClassMember, source: []const u8, computed_keys: ?[]const Value, desugaring: ?*const ast.RuntimeSlot) EvalError!Value {
         // A class with ClassHeritage is a *derived* class even when the heritage
         // is `null` (`class C extends null`): the constructor is a derived
         // constructor (its `this` is uninitialized until a — here impossible —
@@ -9793,6 +9790,7 @@ pub const Interpreter = struct {
             self.tempEnvRoot(class_env_root, class_env),
             computed_keys,
             null,
+            desugaring,
         );
     }
 
@@ -9808,6 +9806,7 @@ pub const Interpreter = struct {
         heritage: ?PreparedClassHeritage,
         computed_keys: []const Value,
         private_map: ?*const PrivateNameMap,
+        desugaring: ?*const ast.RuntimeSlot,
     ) EvalError!Value {
         const saved_strict = self.strict;
         self.strict = true;
@@ -9823,6 +9822,7 @@ pub const Interpreter = struct {
             self.env,
             computed_keys,
             .{ .map = private_map },
+            desugaring,
         );
     }
 
@@ -9830,7 +9830,50 @@ pub const Interpreter = struct {
         map: ?*const PrivateNameMap,
     };
 
-    fn buildClass(self: *Interpreter, name: []const u8, inferred_name: []const u8, members_arg: []ast.ClassMember, super_obj: ?*value.Object, super_proto: ?*value.Object, source: []const u8, derived: bool, class_env: *Environment, computed_keys: ?[]const Value, prepared_private: ?PreparedPrivateEnvironment) EvalError!Value {
+    /// The synthesized constructor of a class node whose desugaring does not
+    /// depend on the evaluation (see `stable_desugaring` in `buildClass`).
+    /// The record and the tree it names live in the execution arena and hold
+    /// no managed values, so the node's slot is the only bookkeeping.
+    const ClassDesugaring = struct {
+        /// The constructor's `name` is the class binding or, for an anonymous
+        /// class, the name NamedEvaluation supplied. One anonymous class
+        /// expression can be named differently by different evaluations
+        /// (`({ [key]: class {} })`); only an evaluation asking for the
+        /// recorded name may reuse the record.
+        display_name: []const u8,
+        constructor: *const ast.FunctionNode,
+
+        fn find(slot: ?*const ast.RuntimeSlot, display_name: []const u8) ?*const ast.FunctionNode {
+            const raw = (slot orelse return null).load();
+            if (raw == 0) return null;
+            const record: *const ClassDesugaring = @ptrFromInt(raw);
+            return if (std.mem.eql(u8, record.display_name, display_name)) record.constructor else null;
+        }
+    };
+
+    /// Whether this interpreter may attach arena-allocated run-time records to
+    /// syntax nodes. The node and the record must end together, which holds
+    /// only while every node it can reach is in its own Context's arena; see
+    /// `FunctionCodeSharing` and `SharedFunctionCodeRegistry.closed`.
+    fn mayAnnotateSyntax(self: *const Interpreter) bool {
+        return switch (self.function_code_sharing) {
+            .off => false,
+            .arena_heap => true,
+            .precise_heap => |heap| !heap.registry.closed.load(.acquire),
+        };
+    }
+
+    fn publishClassDesugaring(self: *Interpreter, slot: ?*const ast.RuntimeSlot, display_name: []const u8, constructor: *const ast.FunctionNode) void {
+        const target = slot orelse return;
+        if (target.load() != 0 or !self.mayAnnotateSyntax()) return;
+        // An economy, like `publishFunctionCode`: without the record the next
+        // evaluation builds its own constructor, as every evaluation used to.
+        const record = self.arena.create(ClassDesugaring) catch return;
+        record.* = .{ .display_name = display_name, .constructor = constructor };
+        _ = target.replace(0, @intFromPtr(record));
+    }
+
+    fn buildClass(self: *Interpreter, name: []const u8, inferred_name: []const u8, members_arg: []ast.ClassMember, super_obj: ?*value.Object, super_proto: ?*value.Object, source: []const u8, derived: bool, class_env: *Environment, computed_keys: ?[]const Value, prepared_private: ?PreparedPrivateEnvironment, desugaring: ?*const ast.RuntimeSlot) EvalError!Value {
         const class_env_root = try self.pushTempEnvRoot(class_env);
         defer self.restoreTempEnvRoots(class_env_root);
         const superclass = if (super_obj) |object| Value.obj(object) else Value.nul();
@@ -9882,9 +9925,33 @@ pub const Interpreter = struct {
         // once the constructor exists, so methods, static initializers, and
         // instance-field initializers can refer to it (`static x = C.m()`).
 
+        // Constructor: explicit (augmented with field inits) or default.
+        var ctor_node: ?*const ast.FunctionNode = null;
+        for (members) |m| {
+            if (m.is_ctor) ctor_node = m.func.?.function;
+        }
+        const display_name = if (inferred_name.len > 0) inferred_name else name;
+        // The constructor this class desugars to is the same tree on every
+        // evaluation unless the evaluation itself contributes to it: a private
+        // environment (members are copied and rewritten per evaluation), an
+        // auto-accessor (a fresh storage key), or a computed instance field
+        // name (evaluated once, then written into the initializer). Without
+        // those it is built once per class node and reused (#1140), which also
+        // lets every evaluation's constructor share one compiled chunk.
+        const stable_desugaring = private_map == null and for (members) |m| {
+            if (m.is_auto_accessor or (m.is_field and !m.is_static and m.key_expr != null)) break false;
+        } else true;
+        const reused_constructor: ?*const ast.FunctionNode = if (stable_desugaring)
+            ClassDesugaring.find(desugaring, display_name)
+        else
+            null;
+
+        // Per-member working tables, needed only while this class is built.
+        const table_allocator = gc_mod.temporaryAllocator(self.arena);
         // Instance field initializers, prepended to the constructor body.
         var field_inits: std.ArrayListUnmanaged(*Node) = .empty;
-        const auto_storage_keys = try self.arena.alloc([]const u8, members.len);
+        const auto_storage_keys = try table_allocator.alloc([]const u8, members.len);
+        defer table_allocator.free(auto_storage_keys);
         for (members, 0..) |m, i| {
             auto_storage_keys[i] = if (m.is_auto_accessor)
                 try self.nextPrivateStorageKey("#<auto-accessor>")
@@ -9896,11 +9963,14 @@ pub const Interpreter = struct {
         // evaluated ONCE (at class definition, in source order); the member loop
         // below bakes that key into the node so it is not re-evaluated for every
         // instance.
-        const field_member_nodes = try self.arena.alloc(?*Node, members.len);
+        const field_member_nodes = try table_allocator.alloc(?*Node, members.len);
+        defer table_allocator.free(field_member_nodes);
         @memset(field_member_nodes, null);
-        const field_value_nodes = try self.arena.alloc(?*Node, members.len);
+        const field_value_nodes = try table_allocator.alloc(?*Node, members.len);
+        defer table_allocator.free(field_value_nodes);
         @memset(field_value_nodes, null);
         for (members, 0..) |m, i| {
+            if (reused_constructor != null) break;
             if (!m.is_field or m.is_static) continue;
             const this_node = try self.arena.create(Node);
             this_node.* = .this_expr;
@@ -9919,8 +9989,14 @@ pub const Interpreter = struct {
             // ordinary assignment semantics (notably for Symbol keys and an
             // inherited setter).
             const value_node = try self.arena.create(Node);
-            value_node.* = .{ .field_init_value = .{ .expression = raw_value, .name = std.mem.sliceTo(m.key, 0) } };
-            field_value_nodes[i] = value_node;
+            // A stable tree is shared by later evaluations as soon as it is
+            // published, so it gets its final name here; the member loop below
+            // names only the per-evaluation wrappers.
+            value_node.* = .{ .field_init_value = .{
+                .expression = raw_value,
+                .name = if (stable_desugaring and !value.isPrivateKey(m.key)) m.key else std.mem.sliceTo(m.key, 0),
+            } };
+            if (!stable_desugaring) field_value_nodes[i] = value_node;
             const stmt = try self.arena.create(Node);
             // A private field is *defined* (PrivateFieldAdd) on `this`, not
             // assigned via PrivateSet; a public field is an ordinary assignment.
@@ -9936,16 +10012,11 @@ pub const Interpreter = struct {
             try field_inits.append(self.arena, stmt);
         }
 
-        // Constructor: explicit (augmented with field inits) or default. For a
-        // derived class with no explicit constructor, synthesize
+        // For a derived class with no explicit constructor, synthesize
         // `constructor(...args) { super(...args); }`.
-        var ctor_node: ?*const ast.FunctionNode = null;
-        for (members) |m| {
-            if (m.is_ctor) ctor_node = m.func.?.function;
-        }
         var default_params: []const ast.Param = &.{};
         var default_super: []*Node = &.{};
-        if (ctor_node == null and derived) {
+        if (reused_constructor == null and ctor_node == null and derived) {
             const args_id = try self.arena.create(Node);
             args_id.* = .{ .identifier = "args" };
             const spread_node = try self.arena.create(Node);
@@ -9958,36 +10029,39 @@ pub const Interpreter = struct {
             default_super = try self.arena.dupe(*Node, &.{stmt});
             default_params = try self.arena.dupe(ast.Param, &.{.{ .name = "args", .is_rest = true }});
         }
-        const orig: []*Node = if (ctor_node) |cf| cf.body.block else default_super;
-        // Instance elements are not ordinary constructor-body statements. A base
-        // class initializes them before parameter default evaluation; a derived
-        // class initializes them when `super()` returns.
-        const body_stmts = orig;
-        const body = try self.arena.create(Node);
-        body.* = .{ .block = body_stmts };
-        const fnode = try self.arena.create(ast.FunctionNode);
-        const display_name = if (inferred_name.len > 0) inferred_name else name;
-        fnode.* = .{
-            .name = display_name,
-            .params = if (ctor_node) |cf| cf.params else default_params,
-            .body = body,
-            .source = source,
-            .is_expr_body = false,
-            // Preserve the parser's exact conservative ruling. FunctionNode's
-            // default is true for hand-built nodes, which otherwise forces an
-            // unused arguments exotic and blocks bytecode for every class
-            // constructor synthesized here.
-            .uses_arguments = if (ctor_node) |cf| cf.uses_arguments else false,
-            .uses_direct_eval = if (ctor_node) |cf| cf.uses_direct_eval else false,
-            .requires_tree_walk_class_constructor = false,
-            .class_instance_initializers = field_inits.items,
-            .is_derived_class_constructor = derived,
-            .is_default_class_constructor = derived and ctor_node == null,
-            .defer_plain_bytecode_compilation = field_inits.items.len != 0,
-            // All class code is strict, so the constructor is a strict function
-            // (e.g. its `.caller`/`.arguments` hit the %ThrowTypeError% poison pill
-            // rather than the legacy sloppy `null`).
-            .is_strict = true,
+        const fnode: *const ast.FunctionNode = reused_constructor orelse synthesized: {
+            const orig: []*Node = if (ctor_node) |cf| cf.body.block else default_super;
+            // Instance elements are not ordinary constructor-body statements. A base
+            // class initializes them before parameter default evaluation; a derived
+            // class initializes them when `super()` returns.
+            const body_stmts = orig;
+            const body = try self.arena.create(Node);
+            body.* = .{ .block = body_stmts };
+            const constructor = try self.arena.create(ast.FunctionNode);
+            constructor.* = .{
+                .name = display_name,
+                .params = if (ctor_node) |cf| cf.params else default_params,
+                .body = body,
+                .source = source,
+                .is_expr_body = false,
+                // Preserve the parser's exact conservative ruling. FunctionNode's
+                // default is true for hand-built nodes, which otherwise forces an
+                // unused arguments exotic and blocks bytecode for every class
+                // constructor synthesized here.
+                .uses_arguments = if (ctor_node) |cf| cf.uses_arguments else false,
+                .uses_direct_eval = if (ctor_node) |cf| cf.uses_direct_eval else false,
+                .requires_tree_walk_class_constructor = false,
+                .class_instance_initializers = field_inits.items,
+                .is_derived_class_constructor = derived,
+                .is_default_class_constructor = derived and ctor_node == null,
+                .defer_plain_bytecode_compilation = field_inits.items.len != 0,
+                // All class code is strict, so the constructor is a strict function
+                // (e.g. its `.caller`/`.arguments` hit the %ThrowTypeError% poison pill
+                // rather than the legacy sloppy `null`).
+                .is_strict = true,
+            };
+            if (stable_desugaring) self.publishClassDesugaring(desugaring, display_name, constructor);
+            break :synthesized constructor;
         };
         var class_val = try self.makeFunction(fnode, self.env);
         const class_root = try self.pushTempRoot(class_val);
@@ -10027,7 +10101,7 @@ pub const Interpreter = struct {
             gc_mod.barrierFunctionEdge(cf, proto);
             gc_mod.barrierFunctionEdge(cf, super_obj);
             gc_mod.barrierFunctionEdge(cf, cf.derived_constructor);
-            cf.field_inits = field_inits.items;
+            cf.field_inits = fnode.class_instance_initializers;
             // Private brands. Methods/accessors are added all at once before field
             // initializers run, so they brand the instance up front; *fields* are
             // added in declaration order, so each field brands the instance at its

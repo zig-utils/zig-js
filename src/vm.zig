@@ -13025,7 +13025,7 @@ fn evalClassTemplate(vm: *Interpreter, template: *const bc.ClassTemplate, frame:
         materialized.environment.markCaptured();
     }
     const class = template.node.class_expr;
-    return vm.evalClassWithPreparedHeritage(class.name, inferred_name, class.members, class.source, heritage, keys, vm.call_state.current_private_map);
+    return vm.evalClassWithPreparedHeritage(class.name, inferred_name, class.members, class.source, heritage, keys, vm.call_state.current_private_map, &class.desugaring);
 }
 
 test "computed class names retain their per-evaluation private environment" {

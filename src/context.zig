@@ -27834,7 +27834,7 @@ test "closures over one function node share its compiled code" {
     // one node has the same code. Each used to compile its own copy into the
     // execution arena, which is released only with the Context (#1140).
     const Kind = enum { generator, async_function, method };
-    const cases = [_]struct { kind: Kind, mode: interp.BytecodeExecutionMode, make: []const u8, use: []const u8 }{
+    const cases = [_]struct { kind: Kind, mode: interp.BytecodeExecutionMode, records: usize = 1, make: []const u8, use: []const u8 }{
         .{
             .kind = .generator,
             .mode = .tree_walker,
@@ -27850,6 +27850,8 @@ test "closures over one function node share its compiled code" {
         .{
             .kind = .method,
             .mode = .automatic,
+            // The method, and the constructor its class node desugars to once.
+            .records = 2,
             .make = "function make() { return class { read(box) { return box.text + 'a constant long enough to be a heap string'; } }.prototype.read; }",
             .use = "make()({ text: '' })",
         },
@@ -27879,14 +27881,14 @@ test "closures over one function node share its compiled code" {
         const first = chunkOf(case.kind, try ctx.evaluate("globalThis.first = make()")).?;
         const second = chunkOf(case.kind, try ctx.evaluate("globalThis.second = make()")).?;
         try std.testing.expect(first != second);
-        try std.testing.expectEqual(@as(usize, 1), ctx.shared_function_code.entries.items.len);
+        try std.testing.expectEqual(case.records, ctx.shared_function_code.entries.items.len);
         const third = chunkOf(case.kind, try ctx.evaluate("globalThis.third = make()")).?;
         try std.testing.expectEqual(second, third);
 
         // Sixty-four more closures compile nothing and publish nothing.
         _ = try ctx.evaluate("for (var i = 0; i < 64; i++) globalThis.third = make();");
         try std.testing.expectEqual(second, chunkOf(case.kind, ctx.global_object.getOwn("third").?).?);
-        try std.testing.expectEqual(@as(usize, 1), ctx.shared_function_code.entries.items.len);
+        try std.testing.expectEqual(case.records, ctx.shared_function_code.entries.items.len);
 
         // With every closure gone the registry alone keeps the chunk's
         // constants alive for the closures still to come.
@@ -27899,6 +27901,52 @@ test "closures over one function node share its compiled code" {
         try std.testing.expect(result.isString());
         try std.testing.expectEqualStrings(expected, result.asStr());
     }
+}
+
+test "a class node desugars to one constructor unless the evaluation contributes to it" {
+    // ClassDefinitionEvaluation builds the constructor function from the class
+    // body. That tree is the same on every evaluation of a class node, so it
+    // is built once (#1140) -- except where the evaluation itself is part of
+    // it: private names, auto-accessors and computed instance field names.
+    const cases = [_]struct { name: []const u8, class: []const u8, shared: bool, probe: []const u8, expected: []const u8 }{
+        .{ .name = "empty", .class = "class {}", .shared = true, .probe = "typeof new (make())()", .expected = "object" },
+        .{ .name = "explicit constructor", .class = "class { constructor(v) { this.v = v; } }", .shared = true, .probe = "String(new (make())(4).v)", .expected = "4" },
+        .{ .name = "derived default", .class = "class extends Array {}", .shared = true, .probe = "String(new (make())(3).length)", .expected = "3" },
+        .{ .name = "fields", .class = "class { a = 1; 'b c' = this.a + 1; static s = 5; m() { return this.a; } }", .shared = true, .probe = "var o = new (make())(); o.a + ',' + o['b c'] + ',' + make().s + ',' + o.m()", .expected = "1,2,5,1" },
+        .{ .name = "field named by evaluation", .class = "class { f = function () {}; g = () => 1; }", .shared = true, .probe = "var o = new (make())(); o.f.name + ',' + o.g.name", .expected = "f,g" },
+        .{ .name = "computed field name", .class = "class { ['k' + n] = n; }", .shared = false, .probe = "n = 7; var o = new (make())(); n = 8; Object.keys(o) + ',' + o.k7", .expected = "k7,7" },
+        .{ .name = "private field", .class = "class { #p = n; get() { return this.#p; } }", .shared = false, .probe = "n = 9; String(new (make())().get())", .expected = "9" },
+        .{ .name = "auto-accessor", .class = "class { accessor a = n; }", .shared = false, .probe = "n = 3; String(new (make())().a)", .expected = "3" },
+    };
+    for ([_]interp.BytecodeExecutionMode{ .tree_walker, .automatic, .required }) |mode| {
+        for (cases) |case| {
+            errdefer std.debug.print("class desugaring: {s} ({s})\n", .{ case.name, @tagName(mode) });
+            const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{
+                .enable_gc = true,
+                .enable_jit = false,
+                .bytecode_execution_mode = mode,
+            });
+            defer ctx.destroy();
+            const source = try std.fmt.allocPrint(std.testing.allocator, "var n = 0; function make() {{ return {s}; }}", .{case.class});
+            defer std.testing.allocator.free(source);
+            _ = try ctx.evaluate(source);
+            _ = try ctx.evaluate("var first = make(), second = make();");
+            const first = interp.Interpreter.funcOf(ctx.global_object.getOwn("first").?).?;
+            const second = interp.Interpreter.funcOf(ctx.global_object.getOwn("second").?).?;
+            try std.testing.expectEqual(case.shared, first.body == second.body);
+            try std.testing.expectEqualStrings(case.expected, (try ctx.evaluate(case.probe)).asStr());
+            // Each evaluation still yields a distinct class with its own prototype.
+            try std.testing.expectEqualStrings("false,false", (try ctx.evaluate("(first === second) + ',' + (first.prototype === second.prototype)")).asStr());
+        }
+    }
+    // NamedEvaluation can name one anonymous class node differently per
+    // evaluation; a recorded constructor serves only its own name.
+    const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{ .enable_gc = true, .enable_jit = false });
+    defer ctx.destroy();
+    try std.testing.expectEqualStrings("a,b,a", (try ctx.evaluate(
+        \\function named(key) { return { [key]: class {} }[key]; }
+        \\[named("a"), named("b"), named("a")].map(c => c.name).join()
+    )).asStr());
 }
 
 test "a tagged template call keeps nothing in the execution arena" {

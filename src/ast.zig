@@ -223,7 +223,17 @@ pub const TryNode = struct {
 /// (statements generally produce `undefined`, except expression statements
 /// which carry the completion value JSEvaluateScript returns).
 pub const BigIntLit = struct { value: i128 = 0, text: ?[]const u8 = null };
-pub const ClassExpr = struct { name: []const u8, inferred_name: []const u8 = "", superclass: ?*Node, members: []ClassMember, source: []const u8 = "" };
+pub const ClassExpr = struct {
+    name: []const u8,
+    inferred_name: []const u8 = "",
+    superclass: ?*Node,
+    members: []ClassMember,
+    source: []const u8 = "",
+    /// The constructor this class desugars to, once an evaluation has built
+    /// one that later evaluations can reuse (#1140). Owned by the
+    /// interpreter's `ClassDesugaring`.
+    desugaring: RuntimeSlot = .{},
+};
 pub const TaggedTemplate = struct { tag: *Node, cooked: []?[]const u8, raw: [][]const u8, exprs: []*Node, source: []const u8 = "" };
 pub const ForIn = struct { decl_kind: ?DeclKind, target: *Node, var_init: ?*Node = null, iterable: *Node, body: *Node, is_of: bool, is_await: bool = false, dispose: u8 = 0, await_offset: usize = 0 };
 pub const ImportDecl = struct { specifier: []const u8, entries: []ImportEntry, attr_type: []const u8 = "", deferred: bool = false };
