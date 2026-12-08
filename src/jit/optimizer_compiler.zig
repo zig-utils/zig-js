@@ -5768,6 +5768,16 @@ fn emitDirectNumericDataAccess(
     var direct = DirectRuntimeAccess{};
     try assembler.load64(17, 19, frameOffset("numeric_data_access"));
     try direct.addFallback(try assembler.branchZero64Placeholder(17), true);
+    // Unlike the pure leaf fast paths, this is a call into the runtime, and
+    // the callback refuses an operation whose origin and deopt index are not
+    // the ones the frame has published. The fallback's own publication comes
+    // too late for it: without these stores every access missed, so a loop
+    // reading a captured binding left native code on its first iteration and
+    // never reached its backedge safepoint poll (#1136).
+    try assembler.movImmediate64(9, descriptor.origin);
+    try assembler.store64(9, 19, frameOffset("exit_ip"));
+    try assembler.movImmediate64(9, descriptor.deopt_index);
+    try assembler.store64(9, 19, frameOffset("deopt_index"));
     try assembler.moveRegister64(0, 19);
     try assembler.movImmediate32(1, @intCast(operation.immediate));
     try assembler.branchLinkRegister(17);
