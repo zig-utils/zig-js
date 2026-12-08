@@ -2030,6 +2030,18 @@ fn stmtListCanEscapeAbruptly(stmts: []*Node, floor: usize) error{StackExhausted}
 /// Where a referenced name lives.
 const ScratchBinding = struct { name: []const u8, slot: u32 };
 
+/// Whether a structural AST walk must follow a `*T` it meets. `ast.Node` keeps
+/// its large payloads (functions, classes, tagged templates, `try`, `for-in`,
+/// imports/exports, BigInt literals) behind a pointer to a struct, and every
+/// one of them can hold nodes. The rule is the type's shape, not a list of
+/// names: when class and tagged-template payloads were boxed, a list that
+/// named only the three payloads boxed before them made these walks skip
+/// class bodies and tagged templates, so reads inside them lost their TDZ
+/// checks in compiled functions.
+fn isBoxedAstPayload(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct";
+}
+
 /// Whether `pred` holds for `node` or any node beneath it, nested functions
 /// and classes included: a structural walk over every child the tree types
 /// can hold, so no node kind is forgotten.
@@ -2047,8 +2059,7 @@ fn anyChild(comptime T: type, item: T, context: anytype, floor: usize) error{Sta
         .pointer => |info| switch (info.size) {
             .one => {
                 if (info.child == Node) return anyNode(item, context, floor);
-                if (info.child == ast.FunctionNode or info.child == ast.TryNode or info.child == ast.ExportNode)
-                    return anyChild(info.child, item.*, context, floor);
+                if (comptime isBoxedAstPayload(info.child)) return anyChild(info.child, item.*, context, floor);
                 return false;
             },
             .slice => {
@@ -2727,8 +2738,7 @@ pub const Compiler = struct {
                 .pointer => |info| switch (info.size) {
                     .one => {
                         if (info.child == Node) return self.gather(Node, item.*);
-                        if (info.child == ast.FunctionNode or info.child == ast.TryNode or info.child == ast.ExportNode)
-                            return gatherChildren(info.child, item.*, self);
+                        if (comptime isBoxedAstPayload(info.child)) return gatherChildren(info.child, item.*, self);
                     },
                     .slice => if (info.child != u8) for (item) |element| try gatherChildren(info.child, element, self),
                     else => {},

@@ -27738,6 +27738,44 @@ test "deferred class captures retain live defining bindings in both tiers" {
     }
 }
 
+test "reads beneath class and tagged-template nodes keep their TDZ checks in both tiers" {
+    // The compiler gives a lexical slot TDZ checks only when its hazard walk
+    // finds a read that can run before the initialization. Class and tagged-
+    // template payloads sit behind a pointer in `ast.Node`; a walk that did not
+    // follow them left these reads unchecked, and a compiled function returned
+    // `undefined` (or a TypeError from using it) instead of the ReferenceError.
+    const cases = [_]struct { name: []const u8, body: []const u8 }{
+        .{ .name = "static field", .body = "class Box { static field = seed; } let seed = 7;" },
+        .{ .name = "static block", .body = "class Box { static { seed; } } let seed = 7;" },
+        .{ .name = "computed key", .body = "class Box { [seed]() {} } let seed = 7;" },
+        .{ .name = "heritage", .body = "class Box extends seed {} let seed = Object;" },
+        .{ .name = "method called early", .body = "class Box { read() { return seed; } } new Box().read(); let seed = 7;" },
+        .{ .name = "instance field", .body = "class Box { field = seed; } new Box(); let seed = 7;" },
+        .{ .name = "class expression", .body = "var Box = class { static field = seed; }; let seed = 7;" },
+        .{ .name = "tagged template substitution", .body = "(strings => strings)`a${seed}`; let seed = 7;" },
+        .{ .name = "tagged template tag", .body = "seed`a`; let seed = strings => strings;" },
+        .{ .name = "tagged template in a class", .body = "class Box { static field = (strings => strings)`a${seed}`; } let seed = 7;" },
+    };
+    for ([_]interp.BytecodeExecutionMode{ .tree_walker, .automatic, .required }) |mode| {
+        const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{
+            .enable_gc = true,
+            .enable_jit = false,
+            .bytecode_execution_mode = mode,
+        });
+        defer ctx.destroy();
+        for (cases) |case| {
+            errdefer std.debug.print("TDZ read beneath {s} ({s})\n", .{ case.name, @tagName(mode) });
+            const source = try std.fmt.allocPrint(
+                std.testing.allocator,
+                "(function () {{ try {{ {s} }} catch (error) {{ return error.name; }} return 'no error'; }})()",
+                .{case.body},
+            );
+            defer std.testing.allocator.free(source);
+            try std.testing.expectEqualStrings("ReferenceError", (try ctx.evaluate(source)).asStr());
+        }
+    }
+}
+
 test "ordinary constructors retain implicit receivers for every primitive result" {
     const cases = [_]struct { source: []const u8, expected: []const u8 }{
         .{ .source = "(function(){function C(){this.x=7;return undefined;}return new C().x;})()", .expected = "7" },
