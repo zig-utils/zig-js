@@ -9247,10 +9247,22 @@ pub const Interpreter = struct {
     /// parser-assigned bare name.
     fn nameAccessor(self: *Interpreter, fnv: Value, prefix: []const u8, name_str: []const u8) EvalError!void {
         if (!fnv.isObject() or !fnv.asObj().isCallableObject()) return;
-        const nm = try std.fmt.allocPrint(self.arena, "{s} {s}", .{ prefix, name_str });
-        try fnv.asObj().setOwn(self.arena, self.root_shape, "name", try Value.strAlloc(self.arena, nm));
+        // A literal key's accessor already carries this name from the parser;
+        // reuse those bytes rather than leaving a fresh copy in the execution
+        // arena on every evaluation (#1142). Computed keys still format here.
+        const nm = if (funcOf(fnv)) |f| (if (isPrefixedName(f.name, prefix, name_str)) f.name else null) else null;
+        const name_bytes = nm orelse try std.fmt.allocPrint(self.arena, "{s} {s}", .{ prefix, name_str });
+        try fnv.asObj().setOwn(self.arena, self.root_shape, "name", try Value.strAlloc(self.arena, name_bytes));
         try fnv.asObj().setAttr(self.arena, "name", .{ .writable = false, .enumerable = false, .configurable = true });
-        if (funcOf(fnv)) |f| f.name = nm;
+        if (funcOf(fnv)) |f| f.name = name_bytes;
+    }
+
+    /// Whether `name` is exactly `<prefix> <key>`.
+    fn isPrefixedName(name: []const u8, prefix: []const u8, key: []const u8) bool {
+        return name.len == prefix.len + 1 + key.len and
+            std.mem.startsWith(u8, name, prefix) and
+            name[prefix.len] == ' ' and
+            std.mem.endsWith(u8, name, key);
     }
 
     /// The function-name string a property key contributes (PropertyName's name):
@@ -9270,14 +9282,16 @@ pub const Interpreter = struct {
     }
 
     /// NamedEvaluation supplies ClassDefinitionEvaluation's name before any
-    /// heritage or static initialization effects. Retain dynamic key bytes before
-    /// those effects can evacuate the key's String cell; never mutate shared ASTs.
+    /// heritage or static initialization effects; never mutate shared ASTs.
+    /// `name` must outlive those effects: callers pass tree-owned names, and a
+    /// name taken from a run-time key is copied by the caller first, because
+    /// the key's String cell can be evacuated meanwhile. Copying every name here
+    /// left one copy in the execution arena per evaluation (#1142).
     fn evalNamed(self: *Interpreter, node: *Node, name: []const u8) EvalError!Value {
         if (node.* == .class_expr and node.class_expr.name.len == 0) {
             const c = node.class_expr;
-            const retained_name = try self.arena.dupe(u8, name);
             try self.beginNodeEvaluation(node);
-            return self.evalClass(c, retained_name);
+            return self.evalClass(c, name);
         }
         const result = try self.eval(node);
         try self.maybeNameAnon(result, node, name);
@@ -14270,7 +14284,9 @@ pub const Interpreter = struct {
             const named_class = p.accessor == .none and !p.proto_setter and
                 p.value.* == .class_expr and p.value.class_expr.name.len == 0;
             const pv = if (named_class)
-                try self.evalNamed(p.value, if (kv) |k| try self.keyDisplayName(k) else p.key)
+                // A computed key's display name can borrow the key String's
+                // bytes, which the class's own evaluation may move.
+                try self.evalNamed(p.value, if (kv) |k| try self.arena.dupe(u8, try self.keyDisplayName(k)) else p.key)
             else
                 try self.eval(p.value);
             const object = self.tempRoot(object_root, v).asObj();

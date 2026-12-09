@@ -27984,6 +27984,105 @@ test "a tagged template call keeps nothing in the execution arena" {
     try std.testing.expect(long < short + 1000 * @sizeOf(Value));
 }
 
+test "installing a literal-key accessor keeps nothing in the execution arena" {
+    // SetFunctionName formatted `get <key>` / `set <key>` into the arena each
+    // time an object literal or class installed the accessor (#1142). The
+    // parser now forms that name once per definition.
+    for ([_]interp.BytecodeExecutionMode{ .tree_walker, .required }) |mode| {
+        const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{
+            .enable_gc = true,
+            .enable_jit = false,
+            .bytecode_execution_mode = mode,
+        });
+        defer ctx.destroy();
+        _ = try ctx.evaluate(
+            \\function make(i) {
+            \\  return { get accessorNameLongEnoughToMeasure() { return i; }, set accessorNameLongEnoughToMeasure(v) {} };
+            \\}
+            \\function run(count) {
+            \\  var last;
+            \\  for (var i = 0; i < count; i++) last = make(i);
+            \\  var d = Object.getOwnPropertyDescriptor(last, "accessorNameLongEnoughToMeasure");
+            \\  return d.get.name + "|" + d.set.name + "|" + last.accessorNameLongEnoughToMeasure;
+            \\}
+            \\run(8);
+        );
+        const before_short = ctx.arena_state.queryUsed();
+        try std.testing.expectEqualStrings(
+            "get accessorNameLongEnoughToMeasure|set accessorNameLongEnoughToMeasure|9",
+            (try ctx.evaluate("run(10)")).asStr(),
+        );
+        const short = ctx.arena_state.queryUsed() - before_short;
+        const before_long = ctx.arena_state.queryUsed();
+        try std.testing.expectEqualStrings(
+            "get accessorNameLongEnoughToMeasure|set accessorNameLongEnoughToMeasure|1009",
+            (try ctx.evaluate("run(1010)")).asStr(),
+        );
+        const long = ctx.arena_state.queryUsed() - before_long;
+        errdefer std.debug.print("{s}: arena growth 10 evaluations {d} bytes, 1010 evaluations {d} bytes\n", .{ @tagName(mode), short, long });
+        // Each evaluation formatted two 35-byte names. Unrelated arena users
+        // stay below one value per evaluation, as in the tagged-template test.
+        try std.testing.expect(long < short + 1000 * @sizeOf(Value));
+    }
+}
+
+test "naming an anonymous class keeps nothing in the execution arena" {
+    // NamedEvaluation copied the inferred name into the arena on every
+    // evaluation of `var C = class {}` (#1142); only names taken from
+    // run-time keys need a copy.
+    const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{
+        .enable_gc = true,
+        .enable_jit = false,
+        .bytecode_execution_mode = .tree_walker,
+    });
+    defer ctx.destroy();
+    _ = try ctx.evaluate(
+        \\function run(count) {
+        \\  var last, k = "computed" + count;
+        \\  for (var i = 0; i < count; i++) { var AnonymousClassNameLongEnoughToMeasure = class {}; last = AnonymousClassNameLongEnoughToMeasure; }
+        \\  return last.name + "|" + ({ [k]: class {} })[k].name;
+        \\}
+        \\run(8);
+    );
+    const before_short = ctx.arena_state.queryUsed();
+    try std.testing.expectEqualStrings("AnonymousClassNameLongEnoughToMeasure|computed10", (try ctx.evaluate("run(10)")).asStr());
+    const short = ctx.arena_state.queryUsed() - before_short;
+    const before_long = ctx.arena_state.queryUsed();
+    try std.testing.expectEqualStrings("AnonymousClassNameLongEnoughToMeasure|computed1010", (try ctx.evaluate("run(1010)")).asStr());
+    const long = ctx.arena_state.queryUsed() - before_long;
+    errdefer std.debug.print("arena growth: 10 evaluations {d} bytes, 1010 evaluations {d} bytes\n", .{ short, long });
+    // Each evaluation copied a 37-byte name; unrelated users stay below one
+    // value per evaluation.
+    try std.testing.expect(long < short + 1000 * @sizeOf(Value));
+}
+
+test "accessor names follow SetFunctionName for every key form" {
+    const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{ .enable_gc = true, .enable_jit = false });
+    defer ctx.destroy();
+    const result = try ctx.evaluate(
+        \\var k = "dyn", s = Symbol("sym"), names = [];
+        \\function add(o, key) {
+        \\  var d = Object.getOwnPropertyDescriptor(o, key);
+        \\  names.push(d.get ? d.get.name : d.set.name);
+        \\}
+        \\add({ get a() {} }, "a");
+        \\add({ set "str key"(v) {} }, "str key");
+        \\add({ get 1e3() {} }, "1000");
+        \\add({ get 0x10() {} }, "16");
+        \\add({ get [k]() {} }, "dyn");
+        \\add({ set [s](v) {} }, s);
+        \\class C { static get b() {} set c(v) {} get [k + 2]() {} }
+        \\add(C, "b");
+        \\add(C.prototype, "c");
+        \\add(C.prototype, "dyn2");
+        \\names.join(",");
+    );
+    try std.testing.expectEqualStrings(
+        "get a,set str key,get 1000,get 16,get dyn,set [sym],get b,set c,get dyn2",
+        result.asStr(),
+    );
+}
+
 test "a Context that shares its heap stops publishing function code" {
     // A function of one realm can be instantiated by a sibling's interpreter,
     // whose arena may be released first; code published from there would

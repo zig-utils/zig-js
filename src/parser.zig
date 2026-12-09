@@ -7416,8 +7416,18 @@ pub const Parser = struct {
         if (fn_strict) try self.validateStrictParams(params, own_use_strict);
         try self.checkParamBodyConflict(params, body);
         uses_direct_eval = uses_direct_eval_in_parameters or uses_direct_eval_in_body;
+        // A getter or setter with a literal key is named `get <key>` /
+        // `set <key>` (SetFunctionName with a prefix, ECMA-262 15.4.5). Form
+        // that name once here, with the tree's lifetime, so installing the
+        // accessor at run time reuses it instead of formatting a new copy into
+        // the execution arena on every evaluation (#1142). A computed key
+        // (empty `name`) is only known at run time and is named there.
+        const function_name = switch (accessor) {
+            .none => name,
+            .get, .set => if (name.len == 0) name else try std.fmt.allocPrint(self.arena, "{s} {s}", .{ if (accessor == .get) "get" else "set", name }),
+        };
         const fnode = try self.arena.create(ast.FunctionNode);
-        fnode.* = .{ .name = name, .params = params, .body = body, .source = self.sourceFrom(start), .is_expr_body = false, .is_generator = is_gen, .is_async = is_async, .is_strict = fn_strict, .is_method = true, .uses_arguments = uses_arguments, .uses_direct_eval = uses_direct_eval, .uses_direct_eval_in_parameters = uses_direct_eval_in_parameters, .uses_direct_eval_in_body = uses_direct_eval_in_body };
+        fnode.* = .{ .name = function_name, .params = params, .body = body, .source = self.sourceFrom(start), .is_expr_body = false, .is_generator = is_gen, .is_async = is_async, .is_strict = fn_strict, .is_method = true, .uses_arguments = uses_arguments, .uses_direct_eval = uses_direct_eval, .uses_direct_eval_in_parameters = uses_direct_eval_in_parameters, .uses_direct_eval_in_body = uses_direct_eval_in_body };
         return self.alloc(.{ .function = fnode });
     }
 
