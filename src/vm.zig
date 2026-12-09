@@ -22633,9 +22633,12 @@ test "vm: unsupported optimizer input caches rejection and preserves fallback" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    // Exponentiation stays a runtime operation, one of four instructions here,
-    // which is above the profitability bound, so the chunk is refused before
-    // any compile. (`%` served this purpose until it was lowered natively.)
+    // Exponentiation is a runtime operation and far more than the permitted
+    // share of this chunk, so the profitability gate refuses it before any
+    // compile. The gate is off by default under test, so it is enabled here:
+    // without it the compiler accepts the chunk and dispatches `**` at run
+    // time. (`%` was an input the compiler itself refused until it was
+    // lowered natively.)
     var parser = try Parser.init(allocator, "function power(x) { return x ** 2; } power(1)");
     const program = try parser.parseProgram();
     const root = try Compiler.compileProgram(allocator, program);
@@ -22644,7 +22647,7 @@ test "vm: unsupported optimizer input caches rejection and preserves fallback" {
     var env = Environment{ .arena = allocator, .fn_scope = true };
     const root_shape = try @import("shape.zig").Shape.createRoot(allocator);
     try interp.installGlobals(&env, root_shape);
-    var machine = try initTestInterpreter(.{ .arena = allocator, .env = &env, .root_shape = root_shape, .jit_owner = &owner });
+    var machine = try initTestInterpreter(.{ .arena = allocator, .env = &env, .root_shape = root_shape, .jit_owner = &owner, .optimizer_profitability_gate = true });
     const hits_before = optimizer_native_hits.load(.monotonic);
 
     for (0..10) |_| try std.testing.expectEqual(@as(f64, 1), (try run(&machine, root, null)).asNum());
