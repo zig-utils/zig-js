@@ -8876,6 +8876,7 @@ pub const Interpreter = struct {
         // object's cell, after which its chunk constants are young edges no
         // owner barrier saw; have the next minor cycle trace it.
         gc_mod.rememberFunction(func);
+        if (func.compiledChunk()) |chunk| gc_mod.barrierChunkConstants(chunk);
         gc_mod.barrierFunctionEdge(func, fproto);
         try installFunctionProps(self.arena, self.root_shape, obj, fnode.params, func.name);
         return Value.obj(obj);
@@ -10270,6 +10271,7 @@ pub const Interpreter = struct {
             // Computed names ran first and may have tenured the constructor;
             // its new chunk's constants arrive after any promotion trace.
             gc_mod.rememberFunction(cf);
+            if (cf.compiledChunk()) |chunk| gc_mod.barrierChunkConstants(chunk);
             @atomicStore(BytecodeAdmissionReason, &cf.bytecode_admission_reason, reason, .release);
             self.recordBytecodeAdmission(reason);
         };
@@ -11464,6 +11466,7 @@ pub const Interpreter = struct {
                         switch (try self.admitPlainFunctionInto(func, fnode)) {
                             .compiled => |code| {
                                 gc_mod.rememberFunction(func);
+                                gc_mod.barrierChunkConstants(code.chunk);
                                 @atomicStore(BytecodeAdmissionReason, &func.bytecode_admission_reason, .plain_compiled, .release);
                                 return vm.runFunction(self, func, code.chunk, args, this_val, new_target);
                             },

@@ -13737,6 +13737,7 @@ fn publishLazyChunk(func: *Function, chunk: *bc.Chunk) void {
     if (@cmpxchgStrong(?*bc.Chunk, &func.chunk, null, chunk, .acq_rel, .acquire)) |existing|
         std.debug.assert(existing == chunk);
     gc_mod.rememberFunction(func);
+    gc_mod.barrierChunkConstants(chunk);
 }
 
 /// For hosts that act on a function's bytecode before it has run (tier-up

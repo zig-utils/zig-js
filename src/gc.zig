@@ -2035,6 +2035,17 @@ pub inline fn rememberFunction(function: *interp.Function) void {
     barrierWeak(@ptrCast(functionCell(function)));
 }
 
+/// Barrier every GC-managed constant inside a freshly compiled chunk (and any
+/// nested compiled chunks) so minor GC traces and promotes them even when the
+/// shared FnTemplate is attached to an already-tenured enclosing function and
+/// the triggering ephemeral closure does not survive until the next cycle.
+pub fn barrierChunkConstants(chunk: *const bytecode.Chunk) void {
+    for (chunk.consts.items) |constant| barrierValue(constant);
+    for (chunk.fns.items) |template|
+        if (@import("compiler.zig").templateSnapshot(template).chunk) |nested|
+            barrierChunkConstants(nested);
+}
+
 /// Relocation runs after every realm mutator has parked, so the same captured
 /// frame chain is stable and must be rewritten without taking mutator locks.
 fn relocateCapturedFrame(raw: ?*anyopaque, v: anytype) void {
