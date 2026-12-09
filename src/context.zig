@@ -28056,6 +28056,40 @@ test "naming an anonymous class keeps nothing in the execution arena" {
     try std.testing.expect(long < short + 1000 * @sizeOf(Value));
 }
 
+test "tree-walker tail calls keep their arguments out of the execution arena" {
+    // Each pending tail call copied its arguments into the arena (#1142), so a
+    // tail-recursive loop grew it by one argument list per iteration.
+    const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{
+        .enable_gc = true,
+        .enable_jit = false,
+        .bytecode_execution_mode = .tree_walker,
+    });
+    defer ctx.destroy();
+    _ = try ctx.evaluate(
+        \\"use strict";
+        \\function few(n, acc, a) { if (n === 0) return acc; return few(n - 1, acc + a, a); }
+        \\function many(n, acc, a, b, c, d, e, f, g, h, i) {
+        \\  if (n === 0) return acc + a + i;
+        \\  return many(n - 1, acc + 1, a, b, c, d, e, f, g, h, i);
+        \\}
+        \\function id(v) { return v; }
+        \\function twice(x) { return id(x * 2); }
+        \\function viaNative(list) { return list.map(twice, undefined); }
+        \\function run(n) { return few(n, 0, 2) + "|" + many(n, 0, "a", 2, 3, 4, 5, 6, 7, 8, "i") + "|" + viaNative([1, 2, 3]).join(","); }
+        \\run(8);
+    );
+    const before_short = ctx.arena_state.queryUsed();
+    try std.testing.expectEqualStrings("20|10ai|2,4,6", (try ctx.evaluate("run(10)")).asStr());
+    const short = ctx.arena_state.queryUsed() - before_short;
+    const before_long = ctx.arena_state.queryUsed();
+    try std.testing.expectEqualStrings("2020|1010ai|2,4,6", (try ctx.evaluate("run(1010)")).asStr());
+    const long = ctx.arena_state.queryUsed() - before_long;
+    errdefer std.debug.print("arena growth: 10 iterations {d} bytes, 1010 iterations {d} bytes\n", .{ short, long });
+    // The old copies cost 3 and 11 values per iteration of the two loops;
+    // unrelated users stay below one value per iteration.
+    try std.testing.expect(long < short + 1000 * @sizeOf(Value));
+}
+
 test "accessor names follow SetFunctionName for every key form" {
     const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{ .enable_gc = true, .enable_jit = false });
     defer ctx.destroy();

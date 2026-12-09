@@ -4792,6 +4792,13 @@ pub const Interpreter = struct {
     /// (notably functions whose source contains syntactic `eval`).
     tree_tail_allowed: bool = false,
     tree_tail_call: ?TreeTailCall = null,
+    /// Storage behind `tree_tail_call.args`, reused by every tail call. Only one
+    /// call is pending at a time, and the trampoline copies its arguments out
+    /// before running anything (#1142: these copies went to the execution
+    /// arena, one per tail call, which a tail-recursive loop grows without
+    /// bound). Arena-backed with retained capacity, so it is bounded by the
+    /// largest argument count rather than the number of calls.
+    tree_tail_args: std.ArrayListUnmanaged(Value) = .empty,
     /// True while executing eval'd code: EvalDeclarationInstantiation creates
     /// new global var/function bindings as *deletable* (configurable), unlike a
     /// script's GlobalDeclarationInstantiation (D = false). Saved/restored
@@ -10640,7 +10647,7 @@ pub const Interpreter = struct {
         if (tail_position and !direct_eval) {
             self.tree_tail_call = .{
                 .callee = callee,
-                .args = if (args.len == 0) &.{} else try self.arena.dupe(Value, args),
+                .args = if (args.len == 0) &.{} else try self.holdPendingTailArgs(args),
                 .this_value = this_value,
                 .site = site,
                 .resolved_method_name = resolved_method_name,
@@ -10654,6 +10661,31 @@ pub const Interpreter = struct {
         if (resolved_method_name) |name|
             return self.callResolvedMethod(this_value, name, callee, args, site);
         return self.callValueWithThisAtSite(callee, args, this_value, site);
+    }
+
+    fn holdPendingTailArgs(self: *Interpreter, args: []const Value) EvalError![]const Value {
+        self.tree_tail_args.clearRetainingCapacity();
+        try self.tree_tail_args.appendSlice(self.arena, args);
+        return self.tree_tail_args.items;
+    }
+
+    /// Copy a consumed tail call's arguments into the trampoline's own rooted
+    /// buffer. The pending storage is reused by the next tail call, which a
+    /// native callee (say, a builtin still reading its arguments while it calls
+    /// back into script) could reach while these arguments are still in use.
+    fn takeTailArgs(buf: *RootedArgBuffer, args: []const Value) EvalError![]const Value {
+        if (args.len <= buf.stack.len) {
+            @memcpy(buf.stack[0..args.len], args);
+            buf.roots.values = buf.stack[0..args.len];
+            return buf.roots.values;
+        }
+        // Unpublish the old values before the heap list may move them.
+        buf.roots.values = &.{};
+        const allocator = buf.heap_alloc orelse return error.OutOfMemory;
+        buf.heap.clearRetainingCapacity();
+        try buf.heap.appendSlice(allocator, args);
+        buf.roots.values = buf.heap.items;
+        return buf.roots.values;
     }
 
     fn evalCall(self: *Interpreter, callee_node: *Node, arg_nodes: []*Node, optional: bool, site: CallSite, tail_position: bool) EvalError!Value {
@@ -11436,9 +11468,14 @@ pub const Interpreter = struct {
         var cur_args = args;
         var cur_this = this_val;
         var cur_new_target = new_target;
+        var held_args: RootedArgBuffer = .{ .heap_alloc = gc_mod.temporaryAllocator(self.arena) };
+        held_args.begin(self);
+        defer held_args.deinit(self);
         while (true) {
             const rv = try self.callPlainOrBytecode(cur_func, cur_args, cur_this, cur_new_target);
-            const tail = self.tree_tail_call orelse return rv;
+            var tail = self.tree_tail_call orelse return rv;
+            // Copy while the pending record still roots the arguments.
+            tail.args = try takeTailArgs(&held_args, tail.args);
             self.tree_tail_call = null;
             if (tail.resolved_method_name) |name| {
                 if (!tail.callee.isObject() or !tail.callee.asObj().isCallableObject())
