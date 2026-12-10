@@ -49456,13 +49456,22 @@ test "host checkpoint timer OOM retains queued callback without replaying the ti
 }
 
 test "host checkpoint finalization OOM retains untouched cleanup records" {
+    // CleanupFinalizationRegistry may take the ready cells in any order, so
+    // the first delivery fails whichever cell it is, and the retry must
+    // deliver the other one.
     const Fault = struct {
         calls: usize = 0,
+        failed: f64 = 0,
+        delivered: f64 = 0,
         fn cleanup(raw: *anyopaque, _: Value, args: []const Value) value.HostError!Value {
             const machine: *interp.Interpreter = @ptrCast(@alignCast(raw));
             const fault: *@This() = @ptrCast(@alignCast(machine.active_native.?.private_data.?));
             fault.calls += 1;
-            if (args[0].asNum() == 1) return error.OutOfMemory;
+            if (fault.calls == 1) {
+                fault.failed = args[0].asNum();
+                return error.OutOfMemory;
+            }
+            fault.delivered = args[0].asNum();
             return Value.undef();
         }
     };
@@ -49480,6 +49489,7 @@ test "host checkpoint finalization OOM retains untouched cleanup records" {
     try std.testing.expectEqual(@as(usize, 1), ctx.finalization_cleanup_jobs.items.len);
     _ = try ctx.evaluate("0;");
     try std.testing.expectEqual(@as(usize, 2), fault.calls);
+    try std.testing.expectEqual(@as(f64, 3), fault.failed + fault.delivered);
     try std.testing.expectEqual(@as(usize, 0), ctx.finalization_cleanup_jobs.items.len);
 }
 
@@ -49602,7 +49612,10 @@ test "finalization cleanup reentrant drains retain newly queued registries" {
             host.calls[host.count] = id;
             host.count += 1;
             if (id == 1) {
-                const current = host.context.global_object.getOwn("cleanupA").?.asObj();
+                // The token record sits in B, whose job runs after A's, so it is
+                // unregistered before any drain could take it whatever order a
+                // registry hands out its own ready cells in.
+                const current = host.context.global_object.getOwn("cleanupB").?.asObj();
                 const token = host.context.global_object.getOwn("cleanupToken").?.asObj();
                 if (!current.finRecordUnregister(@ptrCast(token))) return error.OutOfMemory;
                 try machine.drainFinalizationCleanupJobs();
@@ -49637,7 +49650,7 @@ test "finalization cleanup reentrant drains retain newly queued registries" {
             try registry.finRecordAppend(ctx.arena(), .{ .held = Value.num(@floatFromInt(id)), .ready = true });
             ctx.queueFinalizationRegistryCleanup(registry);
         }
-        const registry = ctx.global_object.getOwn("cleanupA").?.asObj();
+        const registry = ctx.global_object.getOwn("cleanupB").?.asObj();
         try registry.finRecordAppend(ctx.arena(), .{
             .held = Value.num(99),
             .ready = true,
@@ -49785,8 +49798,8 @@ test "finalization cleanup never replays a cell after an abrupt Proxy apply gett
         try interp.setNative(ctx.arena(), ctx.root_shape, ctx.global_object, "failCleanupAdmissionOnce", 0, Host.failOnce);
         ctx.global_object.getOwn("failCleanupAdmissionOnce").?.asObj().private_data = &host;
         _ = try ctx.evaluate(
-            \\var cleanupGetterCalls = 0, cleanupDelivered = 0;
-            \\var abruptCleanupRegistry = new FinalizationRegistry(new Proxy(function(value) { cleanupDelivered += value; }, {
+            \\var cleanupGetterCalls = 0, cleanupDelivered = 0, cleanupDeliveries = 0;
+            \\var abruptCleanupRegistry = new FinalizationRegistry(new Proxy(function(value) { cleanupDelivered += value; cleanupDeliveries++; }, {
             \\    get apply() { cleanupGetterCalls++; failCleanupAdmissionOnce(); return undefined; }
             \\}));
         );
@@ -49799,7 +49812,12 @@ test "finalization cleanup never replays a cell after an abrupt Proxy apply gett
         try std.testing.expectEqual(@as(f64, 1), ctx.global_object.getOwn("cleanupGetterCalls").?.asNum());
         _ = try ctx.evaluate("0;");
         try std.testing.expectEqual(@as(f64, 2), ctx.global_object.getOwn("cleanupGetterCalls").?.asNum());
-        try std.testing.expectEqual(@as(f64, 2), ctx.global_object.getOwn("cleanupDelivered").?.asNum());
+        // CleanupFinalizationRegistry may choose any ready cell, so either one
+        // can be the cell the abrupt attempt removed. Exactly the other one is
+        // delivered, once.
+        try std.testing.expectEqual(@as(f64, 1), ctx.global_object.getOwn("cleanupDeliveries").?.asNum());
+        const delivered = ctx.global_object.getOwn("cleanupDelivered").?.asNum();
+        try std.testing.expect(delivered == 1 or delivered == 2);
         try std.testing.expectEqual(@as(usize, 0), ctx.finalization_cleanup_jobs.items.len);
     }
 }
@@ -49823,7 +49841,8 @@ test "finalization cleanup races ready publication without losing or duplicating
         finished: std.atomic.Value(bool) = .init(false),
         failed: std.atomic.Value(bool) = .init(false),
         calls: usize = 0,
-        ordered: bool = true,
+        seen: [129]bool = @splat(false),
+        exact: bool = true,
         fn publish(host: *@This()) void {
             const previous = gc_mod.setActiveContext(host.context);
             defer gc_mod.restoreActiveContext(previous);
@@ -49841,7 +49860,15 @@ test "finalization cleanup races ready publication without losing or duplicating
             const machine: *interp.Interpreter = @ptrCast(@alignCast(raw));
             const host: *@This() = @ptrCast(@alignCast(machine.active_native.?.private_data.?));
             host.calls += 1;
-            host.ordered = host.ordered and args[0].asNum() == @as(f64, @floatFromInt(host.calls));
+            // Cells may be delivered in any order; each must arrive exactly once.
+            const id = args[0].asNum();
+            if (id < 1 or id > 128 or id != @floor(id)) {
+                host.exact = false;
+            } else {
+                const index: usize = @intFromFloat(id);
+                if (host.seen[index]) host.exact = false;
+                host.seen[index] = true;
+            }
             std.Thread.yield() catch {};
             return Value.undef();
         }
@@ -49871,7 +49898,7 @@ test "finalization cleanup races ready publication without losing or duplicating
     try machine.drainFinalizationCleanupJobs();
     try std.testing.expect(!host.failed.load(.acquire));
     try std.testing.expect(!unavailable.has_induced_failure);
-    try std.testing.expect(host.ordered);
+    try std.testing.expect(host.exact);
     try std.testing.expectEqual(@as(usize, 128), host.calls);
     try std.testing.expectEqual(@as(usize, 0), ctx.finalization_cleanup_jobs.items.len);
 }
