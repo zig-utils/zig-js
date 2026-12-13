@@ -4267,6 +4267,10 @@ pub fn relocateContextRoots(ctx: *ContextMod.Context, v: anytype) void {
     gc_relocation.rewriteValueSlot(v, &ctx.private_async_context);
     gc_relocation.rewriteValueSlot(v, &ctx.re_legacy.input_owner);
     gc_relocation.rewriteValueSlot(v, &ctx.re_legacy.match_owner);
+    inline for (.{ .string, .template }) |kind| {
+        var literals = ctx.realm_literal_caches.valueIterator(kind);
+        while (literals.next()) |literal| gc_relocation.rewriteValueSlot(v, literal);
+    }
     relocateEnv(&ctx.env, v);
     vm.relocateActivationPool(ctx.vm_activation_pool, v);
     for (ctx.shared_function_code.entries.items) |code|
@@ -4666,6 +4670,10 @@ pub const Binding = struct {
         ctx.realmLock();
         markValue(v, ctx.re_legacy.input_owner);
         markValue(v, ctx.re_legacy.match_owner);
+        inline for (.{ .string, .template }) |kind| {
+            var literals = ctx.realm_literal_caches.valueIterator(kind);
+            while (literals.next()) |literal| markValue(v, literal.*);
+        }
         for ([_]?ContextMod.Context.PrivateExceptionRoot{ ctx.private_pending_exception_root, ctx.private_termination_exception_root }) |maybe_root| {
             if (maybe_root) |root| {
                 markValue(v, root.value.*);

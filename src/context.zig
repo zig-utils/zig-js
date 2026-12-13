@@ -4467,6 +4467,13 @@ pub const Context = struct {
     /// `$1`..`$9`, etc.), persistent across `evaluate` calls for the realm and
     /// synchronized with `realm_lock` under `parallel_js`.
     re_legacy: interp.RegExpLegacy = .{},
+    /// The realm's string-literal and template-object caches (see
+    /// `interp.RealmLiteralCaches`), synchronized with `realm_lock` under
+    /// `parallel_js` and traced/relocated as Context roots.
+    realm_literal_caches: interp.RealmLiteralCaches = .{
+        .allocator_owner = undefined,
+        .allocator_fn = undefined,
+    },
     /// The value inherited by callbacks wrapped through Bun/Home's private
     /// AsyncContextFrame ABI. `undefined` is the exact inactive sentinel used
     /// by JSC. This realm-local slot is a precise root because a callback can
@@ -6137,6 +6144,7 @@ pub const Context = struct {
             .this_value = Value.obj(self.global_object),
             .root_shape = self.root_shape,
             .re_legacy_storage = &self.re_legacy,
+            .realm_literal_caches = self.realmLiteralCaches(),
             .microtasks = &self.microtasks,
             .next_ticks = &self.next_ticks,
             .unhandled_rejections = &self.unhandled_rejections,
@@ -8366,6 +8374,17 @@ pub const Context = struct {
     pub fn arena(self: *Context) std.mem.Allocator {
         if (self.locked_arena) |la| return la.allocator();
         return self.arena_state.allocator();
+    }
+
+    fn realmLiteralCaches(self: *Context) *interp.RealmLiteralCaches {
+        self.realm_literal_caches.allocator_owner = self;
+        self.realm_literal_caches.allocator_fn = realmLiteralAllocator;
+        return &self.realm_literal_caches;
+    }
+
+    fn realmLiteralAllocator(raw: *anyopaque) std.mem.Allocator {
+        const self: *Context = @ptrCast(@alignCast(raw));
+        return self.arena();
     }
 
     fn serviceRequestedGcCheckpoint(ctx: *anyopaque) void {
@@ -28088,6 +28107,51 @@ test "tree-walker tail calls keep their arguments out of the execution arena" {
     // The old copies cost 3 and 11 values per iteration of the two loops;
     // unrelated users stay below one value per iteration.
     try std.testing.expect(long < short + 1000 * @sizeOf(Value));
+}
+
+test "a template site keeps one template object across evaluations and host calls" {
+    // GetTemplateObject keys the object on the realm's [[TemplateMap]]. The
+    // cache lived on the Interpreter value built for each host entry, so a
+    // later `evaluate` or `callProtected` received a different object.
+    for ([_]interp.BytecodeExecutionMode{ .tree_walker, .required }) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{@tagName(mode)});
+        const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{ .enable_gc = true, .enable_jit = false, .bytecode_execution_mode = mode });
+        defer ctx.destroy();
+        _ = try ctx.evaluate("function tag(s) { return s; } function get() { return tag`x${1}y`; } var first = get();");
+        try std.testing.expect((try ctx.evaluate("first === get() && Object.isFrozen(first) && first.raw[1] === 'y'")).asBool());
+        const getter = try ctx.evaluateProtected("get");
+        defer std.debug.assert(ctx.unprotectValue(getter));
+        const a = try ctx.callProtected(getter, null, &.{});
+        defer std.debug.assert(ctx.unprotectValue(a));
+        ctx.collectGarbage();
+        const b = try ctx.callProtected(getter, null, &.{});
+        defer std.debug.assert(ctx.unprotectValue(b));
+        try std.testing.expect(a.get().asObj() == b.get().asObj());
+        try std.testing.expect((try ctx.evaluate("first")).asObj() == b.get().asObj());
+    }
+}
+
+test "calling a function with a string literal keeps nothing in the execution arena" {
+    // Each host call started a fresh string-literal cache and allocated its
+    // table in the arena: 160 bytes per call of the enclosing function (#1142).
+    for ([_]interp.BytecodeExecutionMode{ .tree_walker, .required }) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{@tagName(mode)});
+        const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{ .enable_gc = true, .enable_jit = false, .bytecode_execution_mode = mode });
+        defer ctx.destroy();
+        const callback = try ctx.evaluateProtected("(function () { var last; for (var i = 0; i < 100; i++) last = \"a\" + i + `b${i}c`; return last; })");
+        defer std.debug.assert(ctx.unprotectValue(callback));
+        var before: usize = 0;
+        for (0..61) |call| {
+            if (call == 10) before = ctx.arena_state.queryUsed();
+            const result = try ctx.callProtected(callback, null, &.{});
+            defer std.debug.assert(ctx.unprotectValue(result));
+            try std.testing.expectEqualStrings("a99b99c", result.get().asStr());
+        }
+        const growth = ctx.arena_state.queryUsed() - before;
+        errdefer std.debug.print("arena growth over 50 calls: {d} bytes\n", .{growth});
+        // The fresh table alone was 160 bytes per call.
+        try std.testing.expect(growth < 50 * @sizeOf(Value));
+    }
 }
 
 test "accessor names follow SetFunctionName for every key form" {

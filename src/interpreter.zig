@@ -3885,6 +3885,66 @@ fn SecureIdentityMapUnmanaged(comptime MapValue: type) type {
     };
 }
 
+/// The realm's literal caches, owned by the Context so they outlive the
+/// Interpreter value built for each `evaluate` / host call. ECMA-262
+/// GetTemplateObject keys a site's template object on the realm's
+/// [[TemplateMap]]: a later evaluation of the same site, from any entry point,
+/// must receive the same object. String literals are cached the same way so a
+/// site allocates one primitive for the realm's lifetime rather than one per
+/// host call (#1142: 160 bytes of fresh table per call of an enclosing
+/// function).
+///
+/// Synchronization: every access holds `realm_lock` (taken only under
+/// `parallel_js`, like `re_legacy`); the collector traces and relocates the
+/// values as Context roots under the same lock. The seed is the realm's own,
+/// since interpreters sharing the maps each have a different seed.
+pub const RealmLiteralCaches = struct {
+    const Index = std.HashMapUnmanaged(usize, Value, SecureIdentityHashContext, std.hash_map.default_max_load_percentage);
+
+    /// The Context arena, resolved on each publication: the Context swaps in
+    /// its locked arena once `parallel_js` starts, and the maps live as long
+    /// as that arena, so they need no teardown of their own.
+    allocator_owner: *anyopaque,
+    allocator_fn: *const fn (*anyopaque) std.mem.Allocator,
+    hash_context: ?SecureIdentityHashContext = null,
+    strings: Index = .empty,
+    templates: Index = .empty,
+
+    pub const Kind = enum { string, template };
+
+    fn index(self: *RealmLiteralCaches, kind: Kind) *Index {
+        return switch (kind) {
+            .string => &self.strings,
+            .template => &self.templates,
+        };
+    }
+
+    /// Caller holds `realm_lock`.
+    fn getLocked(self: *RealmLiteralCaches, kind: Kind, identity: usize) ?Value {
+        const context = self.hash_context orelse return null;
+        return self.index(kind).getContext(identity, context);
+    }
+
+    /// Caller holds `realm_lock`. Returns the entry already published for
+    /// `identity` if another interpreter got there first, else publishes
+    /// `candidate` and returns it.
+    fn publishLocked(self: *RealmLiteralCaches, kind: Kind, interpreter: *Interpreter, identity: usize, candidate: Value) EvalError!Value {
+        const context = self.hash_context orelse
+            SecureIdentityHashContext{ .seed = try interpreter.newSecureHashSeed() };
+        const entry = try self.index(kind).getOrPutContext(self.allocator_fn(self.allocator_owner), identity, context);
+        if (self.hash_context == null) self.hash_context = context;
+        if (!entry.found_existing) entry.value_ptr.* = candidate;
+        return entry.value_ptr.*;
+    }
+
+    pub fn valueIterator(self: *const RealmLiteralCaches, kind: Kind) Index.ValueIterator {
+        return switch (kind) {
+            .string => self.strings.valueIterator(),
+            .template => self.templates.valueIterator(),
+        };
+    }
+};
+
 pub const JsonParseInlineShapeCache = struct {
     allocator: std.mem.Allocator,
     entries: [4]?value.PreparedInlineLiteralShape = @splat(null),
@@ -4757,6 +4817,10 @@ pub const Interpreter = struct {
     /// literal. The cache is interpreter-local, arena-backed, and traced as an
     /// interpreter root while the activation is registered with the Context.
     string_literal_cache: SecureIdentityMapUnmanaged(Value) = .{},
+    /// The Context's realm-wide literal caches. When set they replace the two
+    /// interpreter-local maps above, which remain for interpreters built
+    /// without a Context (unit tests, sibling scratch interpreters).
+    realm_literal_caches: ?*RealmLiteralCaches = null,
     /// Scoped flag for a running derived class constructor. `super()` flips this
     /// from false to true; completion reads it to implement GetThisBinding.
     this_initialized: bool = true,
@@ -6596,10 +6660,8 @@ pub const Interpreter = struct {
             .number => |n| Value.num(n),
             .bigint_lit => |b| if (b.text) |s| try self.makeBigIntText(s) else try self.makeBigInt(b.value),
             .string => |s| blk: {
-                if (self.string_literal_cache.get(self, @intFromPtr(node))) |cached| break :blk cached;
-                const literal = try Value.strAlloc(self.arena, s);
-                try self.string_literal_cache.put(self.arena, self, @intFromPtr(node), literal);
-                break :blk literal;
+                if (self.cachedLiteral(.string, node)) |cached| break :blk cached;
+                break :blk try self.publishLiteral(.string, node, try Value.strAlloc(self.arena, s));
             },
             .boolean => |b| Value.boolVal(b),
             .null_lit => Value.nul(),
@@ -10869,7 +10931,7 @@ pub const Interpreter = struct {
     /// evaluation — and the SAME object whether the site runs on the tree-walker
     /// or the bytecode VM (both key `template_cache` on the node pointer).
     pub fn getTemplateObject(self: *Interpreter, site: *const Node) EvalError!*value.Object {
-        if (self.template_cache.get(self, @intFromPtr(site))) |cached| return cached.asObj();
+        if (self.cachedLiteral(.template, site)) |cached| return cached.asObj();
         const t = site.tagged_template;
         const s = (try self.newArray()).asObj();
         for (t.cooked) |c| try s.appendElement(self.arena, if (c) |cv| try Value.strAlloc(self.arena, cv) else Value.undef());
@@ -10879,8 +10941,36 @@ pub const Interpreter = struct {
         try s.setOwn(self.arena, self.root_shape, "raw", Value.obj(raw_arr));
         try s.setAttr(self.arena, "raw", .{ .writable = false, .enumerable = false, .configurable = false });
         try freezeTemplateArray(self, s);
-        try self.template_cache.put(self.arena, self, @intFromPtr(site), Value.obj(s));
-        return s;
+        // A peer thread may have published this site meanwhile; every
+        // evaluation must observe the one object the realm kept.
+        return (try self.publishLiteral(.template, site, Value.obj(s))).asObj();
+    }
+
+    fn cachedLiteral(self: *Interpreter, kind: RealmLiteralCaches.Kind, node: *const Node) ?Value {
+        const identity = @intFromPtr(node);
+        if (self.realm_literal_caches) |caches| {
+            self.lockRealm();
+            defer self.unlockRealm();
+            return caches.getLocked(kind, identity);
+        }
+        return switch (kind) {
+            .string => self.string_literal_cache.get(self, identity),
+            .template => self.template_cache.get(self, identity),
+        };
+    }
+
+    fn publishLiteral(self: *Interpreter, kind: RealmLiteralCaches.Kind, node: *const Node, candidate: Value) EvalError!Value {
+        const identity = @intFromPtr(node);
+        if (self.realm_literal_caches) |caches| {
+            self.lockRealm();
+            defer self.unlockRealm();
+            return caches.publishLocked(kind, self, identity, candidate);
+        }
+        switch (kind) {
+            .string => try self.string_literal_cache.put(self.arena, self, identity, candidate),
+            .template => try self.template_cache.put(self.arena, self, identity, candidate),
+        }
+        return candidate;
     }
 
     fn evalTaggedTemplate(self: *Interpreter, site: *const Node, tag_node: *Node, expr_nodes: []*Node, tail_position: bool) EvalError!Value {
