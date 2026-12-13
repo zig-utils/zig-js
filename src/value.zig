@@ -2120,6 +2120,32 @@ pub const FinalizationRecord = struct {
     held: Value = Value.undef(),
     token: ?*anyopaque = null,
     ready: bool = false,
+    /// A cell already handed to a cleanup callback, left in place until the
+    /// drain reaches the end of the list so taking a cell never shifts the
+    /// rest. It holds no target, held value or token.
+    taken: bool = false,
+};
+
+/// A FinalizationRegistry's [[Cells]], in registration order. Cleanup takes
+/// ready cells in that order (#13; threadfuzz lifecycle checks it): ECMA-262
+/// CleanupFinalizationRegistry allows any ready cell, and the engine commits
+/// to registration order so hosts and gates see a deterministic sequence.
+///
+/// Taking a cell turns its slot into a `taken` tombstone and advances
+/// `take_cursor`, so a drain of R cells out of N costs O(N), not the O(N*R)
+/// of removing each from the front. The drain compacts tombstones once the
+/// cursor finds no further ready cell. Invariant: no untaken ready cell sits
+/// below `take_cursor`; the collector lowers the cursor whenever it marks a
+/// cell ready.
+pub const FinalizationRecordList = struct {
+    list: std.ArrayListUnmanaged(FinalizationRecord) = .empty,
+    take_cursor: usize = 0,
+    taken: usize = 0,
+
+    /// Called by the collector after marking `index` ready.
+    pub fn noteReady(self: *FinalizationRecordList, index: usize) void {
+        if (index < self.take_cursor) self.take_cursor = index;
+    }
 };
 
 pub const ObjectNameHashContext = struct {
@@ -2694,7 +2720,7 @@ pub const ObjectColdState = struct {
     finalization_callback: Value = Value.undef(),
     /// FinalizationRegistry is uncommon, so keep its 24-byte list header behind
     /// the backing flag instead of charging every cold object for it.
-    finalization_records: ?*std.ArrayListUnmanaged(FinalizationRecord) = null,
+    finalization_records: ?*FinalizationRecordList = null,
     pub inline fn hasRare(self: *const ObjectColdState, tag: ObjectRareTag) bool {
         return @constCast(&self.rare_tag).load(.acquire) == tag;
     }
@@ -5572,24 +5598,38 @@ pub const Object = struct {
         const allocator = try self.finalizationRecordsAllocator(fallback);
         var created = false;
         if (cold.finalization_records == null) {
-            const records = try allocator.create(std.ArrayListUnmanaged(FinalizationRecord));
-            records.* = .empty;
+            const records = try allocator.create(FinalizationRecordList);
+            records.* = .{};
             cold.finalization_records = records;
             created = true;
         }
         const records = cold.finalization_records.?;
         errdefer if (created) {
-            records.deinit(allocator);
+            records.list.deinit(allocator);
             allocator.destroy(records);
             cold.finalization_records = null;
         };
-        try records.append(allocator, record);
+        try records.list.append(allocator, record);
     }
 
-    fn maybeShrinkFinalizationRecords(self: *Object, records: *std.ArrayListUnmanaged(FinalizationRecord)) void {
-        if (records.capacity < 32 or records.items.len * 4 > records.capacity) return;
+    fn maybeShrinkFinalizationRecords(self: *Object, records: *FinalizationRecordList) void {
+        if (records.list.capacity < 32 or records.list.items.len * 4 > records.list.capacity) return;
         const alloc = self.activeBackingAllocator("finalization_records") orelse return;
-        records.shrinkAndFree(alloc, records.items.len);
+        records.list.shrinkAndFree(alloc, records.list.items.len);
+    }
+
+    /// Drop `taken` tombstones, keeping registration order. The caller holds
+    /// the elements lock.
+    fn compactTakenFinalizationRecords(records: *FinalizationRecordList) void {
+        if (records.taken == 0) return;
+        var write: usize = 0;
+        for (records.list.items) |record| {
+            if (record.taken) continue;
+            records.list.items[write] = record;
+            write += 1;
+        }
+        records.list.shrinkRetainingCapacity(write);
+        records.taken = 0;
     }
 
     /// FinalizationRegistry `unregister`: remove every record whose token matches
@@ -5601,16 +5641,21 @@ pub const Object = struct {
         const records = cold.finalization_records orelse return false;
         var removed = false;
         var write: usize = 0;
-        for (records.items, 0..) |record, read| {
+        for (records.list.items, 0..) |record, read| {
+            if (record.taken) continue;
             if (record.token == token) {
                 removed = true;
                 continue;
             }
-            if (write != read) records.items[write] = record;
+            if (write != read) records.list.items[write] = record;
             write += 1;
         }
-        if (removed) {
-            records.shrinkRetainingCapacity(write);
+        if (removed or records.taken != 0) {
+            records.list.shrinkRetainingCapacity(write);
+            records.taken = 0;
+            // Indices moved; rescan from the start, which is O(N) like this
+            // pass and keeps the no-ready-cell-below-cursor invariant.
+            records.take_cursor = 0;
             self.maybeShrinkFinalizationRecords(records);
         }
         return removed;
@@ -5621,22 +5666,29 @@ pub const Object = struct {
     /// lock — so the callback may re-enter the registry.
     ///
     /// ECMAScript 9.13 CleanupFinalizationRegistry permits choosing any ready
-    /// cell in any order; scanning from the tail with swapRemove avoids O(N^2)
-    /// shifting when draining large batches and shrinks dead capacity afterward.
+    /// cell; this takes them in registration order (see
+    /// `FinalizationRecordList`) at O(1) amortized per cell.
     pub fn finRecordTakeReady(self: *Object) ?FinalizationRecord {
         const elements_locked_25 = self.lockElements();
         defer self.unlockElements(elements_locked_25);
         const cold = self.coldState() orelse return null;
         const records = cold.finalization_records orelse return null;
-        var i = records.items.len;
-        while (i > 0) {
-            i -= 1;
-            if (records.items[i].ready) {
-                const record = records.swapRemove(i);
-                self.maybeShrinkFinalizationRecords(records);
+        var i = records.take_cursor;
+        while (i < records.list.items.len) : (i += 1) {
+            const slot = &records.list.items[i];
+            if (slot.ready and !slot.taken) {
+                const record = slot.*;
+                slot.* = .{ .taken = true };
+                records.taken += 1;
+                records.take_cursor = i + 1;
                 return record;
             }
         }
+        // Nothing ready at or above the cursor, and by the invariant nothing
+        // below it: the drain is over, so reclaim its tombstones.
+        compactTakenFinalizationRecords(records);
+        records.take_cursor = records.list.items.len;
+        self.maybeShrinkFinalizationRecords(records);
         return null;
     }
 
@@ -9909,6 +9961,50 @@ test "strong collection insertion serial reservation is atomic and clear is mono
     try std.testing.expectEqual(@as(u64, 1), try o.collPrepareInsert(a));
 }
 
+test "FinalizationRegistry takes ready cells in registration order without shifting" {
+    const a = std.testing.allocator;
+    var o = Object{ .behavior = .{ .is_finalization_registry = true } };
+    const cold = try o.ensureCold(a);
+    defer a.destroy(o.storageState().?);
+    defer a.destroy(cold);
+
+    var token: u8 = 1;
+    var targets: [6]u8 = .{ 0, 1, 2, 3, 4, 5 };
+    for (&targets, 0..) |*target, i|
+        try o.finRecordAppend(a, .{ .target = @ptrCast(target), .held = Value.num(@floatFromInt(i)), .token = if (i == 4) @ptrCast(&token) else null });
+    const records = cold.finalization_records.?;
+    defer a.destroy(records);
+    defer records.list.deinit(a);
+
+    // The collector found cells 1, 3, 4 and 5 dead.
+    for ([_]usize{ 5, 1, 4, 3 }) |i| {
+        records.list.items[i].ready = true;
+        records.list.items[i].target = null;
+        records.noteReady(i);
+    }
+    try std.testing.expectEqual(@as(f64, 1), o.finRecordTakeReady().?.held.asNum());
+    try std.testing.expectEqual(@as(f64, 3), o.finRecordTakeReady().?.held.asNum());
+    // Taking leaves tombstones rather than moving later cells.
+    try std.testing.expectEqual(@as(usize, 6), records.list.items.len);
+    try std.testing.expectEqual(@as(usize, 2), records.taken);
+
+    // A cleanup callback unregisters cell 4 mid-drain, and a collection marks
+    // cell 0 ready below the cursor: both must be honored, still in order.
+    try std.testing.expect(o.finRecordUnregister(@ptrCast(&token)));
+    records.list.items[0].ready = true;
+    records.list.items[0].target = null;
+    records.noteReady(0);
+    try std.testing.expectEqual(@as(f64, 0), o.finRecordTakeReady().?.held.asNum());
+    try std.testing.expectEqual(@as(f64, 5), o.finRecordTakeReady().?.held.asNum());
+    try std.testing.expect(o.finRecordTakeReady() == null);
+
+    // The finished drain compacted its tombstones; cell 2 remains, unready.
+    try std.testing.expectEqual(@as(usize, 1), records.list.items.len);
+    try std.testing.expectEqual(@as(usize, 0), records.taken);
+    try std.testing.expectEqual(@as(f64, 2), records.list.items[0].held.asNum());
+    try std.testing.expect(!records.list.items[0].ready);
+}
+
 test "FinalizationRegistry unregister stable-compacts matching records" {
     const a = std.testing.allocator;
     var o = Object{ .behavior = .{ .is_finalization_registry = true } };
@@ -9927,24 +10023,24 @@ test "FinalizationRegistry unregister stable-compacts matching records" {
     try o.finRecordAppend(a, .{ .target = @ptrCast(&target1), .held = Value.num(1), .token = @ptrCast(&token_a) });
     const records = cold.finalization_records.?;
     defer a.destroy(records);
-    defer records.deinit(a);
+    defer records.list.deinit(a);
     try o.finRecordAppend(a, .{ .target = @ptrCast(&target2), .held = Value.num(2), .token = @ptrCast(&token_b) });
     try o.finRecordAppend(a, .{ .target = @ptrCast(&target3), .held = Value.num(3), .token = @ptrCast(&token_a) });
     try o.finRecordAppend(a, .{ .target = @ptrCast(&target4), .held = Value.num(4), .token = @ptrCast(&token_c) });
     try o.finRecordAppend(a, .{ .target = @ptrCast(&target5), .held = Value.num(5), .token = @ptrCast(&token_a) });
 
     try std.testing.expect(o.finRecordUnregister(@ptrCast(&token_a)));
-    try std.testing.expectEqual(@as(usize, 2), records.items.len);
-    try std.testing.expectEqual(@as(f64, 2), records.items[0].held.asNum());
-    try std.testing.expectEqual(@as(f64, 4), records.items[1].held.asNum());
-    try std.testing.expectEqual(@intFromPtr(&token_b), @intFromPtr(records.items[0].token.?));
-    try std.testing.expectEqual(@intFromPtr(&token_c), @intFromPtr(records.items[1].token.?));
+    try std.testing.expectEqual(@as(usize, 2), records.list.items.len);
+    try std.testing.expectEqual(@as(f64, 2), records.list.items[0].held.asNum());
+    try std.testing.expectEqual(@as(f64, 4), records.list.items[1].held.asNum());
+    try std.testing.expectEqual(@intFromPtr(&token_b), @intFromPtr(records.list.items[0].token.?));
+    try std.testing.expectEqual(@intFromPtr(&token_c), @intFromPtr(records.list.items[1].token.?));
 
     var missing: u8 = 4;
     try std.testing.expect(!o.finRecordUnregister(@ptrCast(&missing)));
     try std.testing.expect(o.finRecordUnregister(@ptrCast(&token_b)));
-    try std.testing.expectEqual(@as(usize, 1), records.items.len);
-    try std.testing.expectEqual(@as(f64, 4), records.items[0].held.asNum());
+    try std.testing.expectEqual(@as(usize, 1), records.list.items.len);
+    try std.testing.expectEqual(@as(f64, 4), records.list.items[0].held.asNum());
 }
 
 test "stringToNumber flat-latin1 trims NBSP by byte, matching the WTF-8 path" {

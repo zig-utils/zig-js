@@ -289,7 +289,7 @@ pub fn traceObject(o: *Object, v: anytype) void {
             // weak — their liveness is decided by `isLive` at finish, not registered.
             const elements_locked = if (concurrent) o.lockElements() else false;
             if (state.finalization_records) |records|
-                for (records.items) |*record| markValue(v, record.held);
+                for (records.list.items) |*record| markValue(v, record.held);
             o.unlockElements(elements_locked);
         }
     }
@@ -1050,12 +1050,15 @@ pub fn pruneDeadWeakEntries(o: *Object, heap: anytype) bool {
     if (o.behavior.is_finalization_registry) {
         const cold = o.coldState() orelse return cleanup_ready;
         const records = cold.finalization_records orelse return cleanup_ready;
-        for (records.items) |*record| {
+        for (records.list.items, 0..) |*record, index| {
+            // A taken cell is a tombstone awaiting compaction, not a cell.
+            if (record.taken) continue;
             // Once a record is ready, its target may have been swept in an
             // earlier cycle; never ask the heap about that stale pointer again.
             if (!record.ready and !heap.isLive(record.target)) {
                 record.ready = true;
                 record.target = null;
+                records.noteReady(index);
                 cleanup_ready = true;
             }
             // A dead unregister token can never match a future unregister; drop it.
@@ -1084,7 +1087,7 @@ pub fn relocateObjectWeakState(o: *Object, v: anytype) void {
     }
     if (!o.behavior.is_finalization_registry) return;
     gc_relocation.rewriteValueSlot(v, &cold.finalization_callback);
-    if (cold.finalization_records) |records| for (records.items) |*record| {
+    if (cold.finalization_records) |records| for (records.list.items) |*record| {
         if (record.ready) {
             // A ready record's target was swept before relocation.
             record.target = null;
@@ -1163,10 +1166,10 @@ test "weak and finalization relocation never resolves dead targets" {
     };
     try std.testing.expect(pruneDeadWeakEntries(&registry, &liveness));
     const records = registry.coldState().?.finalization_records.?;
-    try std.testing.expect(!records.items[0].ready);
-    try std.testing.expect(records.items[1].ready);
-    try std.testing.expectEqual(@as(?*anyopaque, null), records.items[1].target);
-    try std.testing.expectEqual(@as(?*anyopaque, null), records.items[1].token);
+    try std.testing.expect(!records.list.items[0].ready);
+    try std.testing.expect(records.list.items[1].ready);
+    try std.testing.expectEqual(@as(?*anyopaque, null), records.list.items[1].target);
+    try std.testing.expectEqual(@as(?*anyopaque, null), records.list.items[1].token);
 
     const Plan = struct {
         old_objects: *[10]Object,
@@ -1199,12 +1202,12 @@ test "weak and finalization relocation never resolves dead targets" {
     try std.testing.expectEqual(@as(*anyopaque, @ptrCast(&new_objects[1])), weak_entry.key.?);
     try std.testing.expectEqual(&new_objects[2], weak_entry.value.asObj());
     try std.testing.expectEqual(@as(usize, 1), weak_map.collectionState().?.weak_index.count());
-    try std.testing.expectEqual(@as(*anyopaque, @ptrCast(&new_objects[3])), records.items[0].target.?);
-    try std.testing.expectEqual(&new_objects[4], records.items[0].held.asObj());
-    try std.testing.expectEqual(@as(*anyopaque, @ptrCast(&new_objects[5])), records.items[0].token.?);
-    try std.testing.expectEqual(@as(?*anyopaque, null), records.items[1].target);
-    try std.testing.expectEqual(&new_objects[7], records.items[1].held.asObj());
-    try std.testing.expectEqual(@as(?*anyopaque, null), records.items[1].token);
+    try std.testing.expectEqual(@as(*anyopaque, @ptrCast(&new_objects[3])), records.list.items[0].target.?);
+    try std.testing.expectEqual(&new_objects[4], records.list.items[0].held.asObj());
+    try std.testing.expectEqual(@as(*anyopaque, @ptrCast(&new_objects[5])), records.list.items[0].token.?);
+    try std.testing.expectEqual(@as(?*anyopaque, null), records.list.items[1].target);
+    try std.testing.expectEqual(&new_objects[7], records.list.items[1].held.asObj());
+    try std.testing.expectEqual(@as(?*anyopaque, null), records.list.items[1].token);
     try std.testing.expectEqual(&new_objects[9], registry.finalizationCallback().asObj());
     try std.testing.expect(!plan.resolved_forbidden);
 }
@@ -1682,7 +1685,7 @@ fn finalizeObjectBacking(o: *Object, a: std.mem.Allocator) usize {
     }
     if (flags.finalization_records) {
         if (o.coldState().?.finalization_records) |records| {
-            records.deinit(a);
+            records.list.deinit(a);
             a.destroy(records);
             o.coldState().?.finalization_records = null;
         }
@@ -4368,7 +4371,7 @@ fn verifyObjectWeakRelocation(o: *Object, v: anytype) void {
         }
     }
     if (o.behavior.is_finalization_registry) {
-        if (cold.finalization_records) |records| for (records.items) |record| {
+        if (cold.finalization_records) |records| for (records.list.items) |record| {
             v.mark(record.target);
             markValue(v, record.held);
             v.mark(record.token);
