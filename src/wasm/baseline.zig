@@ -4710,3 +4710,257 @@ test "wasm aarch64 optimizing compiler M2: FP regalloc, br_table, memory.grow, c
     try std.testing.expectEqual(@as(usize, 7), opt_stats.compiled_functions);
     try std.testing.expectEqual(@as(usize, 0), opt_stats.rejected_functions);
 }
+
+test "wasm aarch64 optimizing compiler SIMD: NEON v128 regalloc, FMA fusion, and checkpoint q16-q23 preservation (#1157)" {
+    if (!supported) return;
+    const alloc = std.testing.allocator;
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const exec = @import("exec.zig");
+
+    const WasmBuilder = struct {
+        out: std.ArrayListUnmanaged(u8) = .empty,
+        a: std.mem.Allocator,
+        fn init(a: std.mem.Allocator) @This() {
+            return .{ .a = a };
+        }
+        fn deinit(self: *@This()) void {
+            self.out.deinit(self.a);
+        }
+        fn byte(self: *@This(), b: u8) !void {
+            try self.out.append(self.a, b);
+        }
+        fn slice(self: *@This(), s: []const u8) !void {
+            try self.out.appendSlice(self.a, s);
+        }
+        fn u32Leb(self: *@This(), v_in: u32) !void {
+            var v = v_in;
+            while (true) {
+                var b: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) b |= 0x80;
+                try self.byte(b);
+                if (v == 0) break;
+            }
+        }
+        fn simdOp(self: *@This(), subop: u32) !void {
+            try self.byte(0xfd);
+            try self.u32Leb(subop);
+        }
+        fn section(self: *@This(), id: u8, payload: []const u8) !void {
+            try self.byte(id);
+            try self.u32Leb(@intCast(payload.len));
+            try self.slice(payload);
+        }
+    };
+    const emitBody = struct {
+        fn run(sec: *WasmBuilder, code: []const u8) !void {
+            try sec.u32Leb(@intCast(code.len));
+            try sec.slice(code);
+        }
+    }.run;
+
+    var mod_buf = WasmBuilder.init(alloc);
+    defer mod_buf.deinit();
+    try mod_buf.slice(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+
+    // Types: 0: (i32) -> (v128), 1: (v128, v128, i32) -> (i32)
+    var type_sec = WasmBuilder.init(alloc);
+    defer type_sec.deinit();
+    try type_sec.u32Leb(2);
+    try type_sec.slice(&.{ 0x60, 1, 0x7f, 1, 0x7b });
+    try type_sec.slice(&.{ 0x60, 3, 0x7b, 0x7b, 0x7f, 1, 0x7f });
+    try mod_buf.section(1, type_sec.out.items);
+
+    // 3 leaf SIMD functions:
+    // 0: fma_loop(n) -> v128 (pinned q16..q18 locals across 600 iterations -> triggers checkpoint save/restore!)
+    // 1: dot_shuffle_select(a, b, cond) -> i32 (dot, swizzle, shuffle, bitselect, shift, pmin, global, typed_select, bitmask)
+    // 2: popcnt_mem_loop(n) -> v128 (v128.load + i8x16.popcnt + i8x16.add)
+    try mod_buf.section(3, &.{ 3, 0, 1, 0 });
+    try mod_buf.section(5, &.{ 1, 0x00, 1 }); // 1 page memory
+    // 1 mutable v128 global initialized to 0
+    {
+        var gsec = WasmBuilder.init(alloc);
+        defer gsec.deinit();
+        try gsec.slice(&.{ 1, 0x7b, 0x01 });
+        try gsec.simdOp(0x0c);
+        const z16: [16]u8 = @splat(0);
+        try gsec.slice(&z16);
+        try gsec.byte(0x0b);
+        try mod_buf.section(6, gsec.out.items);
+    }
+
+    var code_sec = WasmBuilder.init(alloc);
+    defer code_sec.deinit();
+    try code_sec.u32Leb(3);
+
+    // 0: fma_loop(n) -> v128: locals 1=i(i32), 2=acc(v128), 3=a(v128), 4=b(v128)
+    {
+        var b = WasmBuilder.init(alloc);
+        defer b.deinit();
+        try b.slice(&.{ 2, 1, 0x7f, 3, 0x7b });
+        try b.slice(&.{ 0x43, 0x00, 0x00, 0x80, 0x3f }); // 1.0f
+        try b.simdOp(0x13); // f32x4.splat
+        try b.slice(&.{ 0x21, 3 });
+        try b.slice(&.{ 0x43, 0x00, 0x00, 0x00, 0x3f }); // 0.5f
+        try b.simdOp(0x13);
+        try b.slice(&.{ 0x21, 4 });
+        try b.slice(&.{ 0x03, 0x40 }); // loop
+        try b.slice(&.{ 0x20, 3, 0x20, 4, 0x20, 2 });
+        try b.simdOp(0x105); // f32x4.relaxed_madd(a, b, acc)
+        try b.slice(&.{ 0x21, 2 }); // fused FMLA straight into pinned q16!
+        try b.slice(&.{ 0x20, 1, 0x41, 1, 0x6a, 0x22, 1, 0x20, 0, 0x48, 0x0d, 0 });
+        try b.slice(&.{ 0x0b, 0x20, 2, 0x0b });
+        try emitBody(&code_sec, b.out.items);
+    }
+
+    // 1: dot_shuffle_select(a, b, cond) -> i32
+    {
+        var b = WasmBuilder.init(alloc);
+        defer b.deinit();
+        try b.byte(0);
+        try b.slice(&.{ 0x20, 0, 0x20, 1 });
+        try b.simdOp(0xba); // i32x4.dot_i16x8_s
+        try b.slice(&.{ 0x20, 0, 0x20, 1 });
+        try b.simdOp(0x0d); // i8x16.shuffle
+        try b.slice(&.{ 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23 });
+        try b.slice(&.{ 0x20, 0 });
+        try b.simdOp(0x52); // v128.bitselect
+        try b.slice(&.{ 0x41, 3 });
+        try b.simdOp(0xab); // i32x4.shl
+        try b.slice(&.{ 0x24, 0 }); // global.set 0 (v128 global!)
+        try b.slice(&.{ 0x23, 0, 0x20, 1, 0x20, 2, 0x1c, 1, 0x7b }); // typed_select v128
+        try b.simdOp(0x64); // i8x16.bitmask
+        try b.byte(0x0b);
+        try emitBody(&code_sec, b.out.items);
+    }
+
+    // 2: popcnt_mem_loop(n) -> v128
+    {
+        var b = WasmBuilder.init(alloc);
+        defer b.deinit();
+        try b.slice(&.{ 2, 1, 0x7f, 1, 0x7b }); // local 1=off, local 2=acc
+        try b.slice(&.{ 0x03, 0x40, 0x20, 2, 0x20, 1 });
+        try b.simdOp(0x00); // v128.load
+        try b.slice(&.{ 0, 0 });
+        try b.simdOp(0x62); // i8x16.popcnt
+        try b.simdOp(0x6e); // i8x16.add
+        try b.slice(&.{ 0x21, 2 });
+        try b.slice(&.{ 0x20, 1, 0x41, 16, 0x6a, 0x22, 1, 0x20, 0, 0x48, 0x0d, 0 });
+        try b.slice(&.{ 0x0b, 0x20, 2, 0x0b });
+        try emitBody(&code_sec, b.out.items);
+    }
+
+    try mod_buf.section(10, code_sec.out.items);
+
+    var diag = types.Diagnostic{};
+    const mod = try decode.decodeWithFeatures(alloc, mod_buf.out.items, .{
+        .fixed_width_simd = true,
+        .relaxed_simd = true,
+        .reference_types = true,
+    }, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    const interp_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, interp_inst);
+    interp_inst.enable_native_baseline = false;
+
+    const base_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, base_inst);
+    base_inst.enable_native_baseline = true;
+    base_inst.enable_native_optimize = false;
+
+    const opt_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, opt_inst);
+    opt_inst.enable_native_baseline = true;
+    opt_inst.enable_native_optimize = true;
+
+    for (0..256) |i| {
+        const val: u8 = @truncate(i * 37 +% 13);
+        interp_inst.mems[0].bytes()[i] = val;
+        base_inst.mems[0].bytes()[i] = val;
+        opt_inst.mems[0].bytes()[i] = val;
+    }
+
+    // Attach a non-interrupting checkpoint hook that exercises NEON/FP inside the callback
+    // to verify cold-path STP/LDP Q16..Q23 preserves pinned v128 locals bit-for-bit!
+    const ClobberHook = struct {
+        checks: usize = 0,
+        interrupt_after: usize = 999999,
+        sink: @Vector(4, f32) = .{ 1, 2, 3, 4 },
+        fn enter(_: *anyopaque, _: *@import("../value.zig").WasmExecutionRoots) error{OutOfMemory}!void {}
+        fn leave(_: *anyopaque, _: *@import("../value.zig").WasmExecutionRoots) void {}
+        fn checkpoint(raw: *anyopaque, _: *@import("../value.zig").WasmExecutionRoots) void {
+            const st: *@This() = @ptrCast(@alignCast(raw));
+            st.checks += 1;
+            const v: @Vector(4, f32) = .{ @floatFromInt(st.checks), 3.14, -2.71, 42.0 };
+            st.sink = st.sink * v + v;
+        }
+        fn interrupted(raw: *anyopaque) bool {
+            const st: *@This() = @ptrCast(@alignCast(raw));
+            return st.checks >= st.interrupt_after;
+        }
+    };
+    var hook = ClobberHook{};
+    opt_inst.root_hooks = .{
+        .ctx = @ptrCast(&hook),
+        .enter = ClobberHook.enter,
+        .leave = ClobberHook.leave,
+        .checkpoint = ClobberHook.checkpoint,
+        .checkpoint_interval = 32,
+        .wait_interrupted = ClobberHook.interrupted,
+    };
+
+    // 600 iterations triggers >= 2 cold-path checkpoint callbacks while q16..q18 hold live v128 locals!
+    {
+        var ir = [_]exec.ValueSlot{.{ .vector = 0 }};
+        var br = [_]exec.ValueSlot{.{ .vector = 0 }};
+        var or_ = [_]exec.ValueSlot{.{ .vector = 0 }};
+        try exec.callFuncInstSlots(interp_inst.funcs[0], &.{.{ .numeric = 600 }}, &ir, &diag);
+        try exec.callFuncInstSlots(base_inst.funcs[0], &.{.{ .numeric = 600 }}, &br, &diag);
+        try exec.callFuncInstSlots(opt_inst.funcs[0], &.{.{ .numeric = 600 }}, &or_, &diag);
+        try std.testing.expectEqual(ir[0].vectorBits(), br[0].vectorBits());
+        try std.testing.expectEqual(ir[0].vectorBits(), or_[0].vectorBits());
+        try std.testing.expect(hook.checks >= 2);
+    }
+
+    // Verify interruption cleanly terminates SIMD loop
+    hook.checks = 0;
+    hook.interrupt_after = 2;
+    {
+        var tr = [_]exec.ValueSlot{.{ .vector = 0 }};
+        try std.testing.expectError(error.Trap, exec.callFuncInstSlots(opt_inst.funcs[0], &.{.{ .numeric = 100000 }}, &tr, &diag));
+        try std.testing.expectEqualStrings("execution interrupted", diag.message());
+    }
+    opt_inst.root_hooks = null;
+
+    // 3-way differential on dot_shuffle_select and popcnt_mem_loop
+    const vA: u128 = 0x81_7f_00_ff_05_fe_10_80_12_34_56_78_9a_bc_de_f0;
+    const vB: u128 = 0x15_03_ff_02_10_07_00_11_01_02_03_04_05_06_07_08;
+    for ([_]u64{ 0, 1 }) |cond| {
+        var ir = [_]exec.ValueSlot{.{ .numeric = 0 }};
+        var br = [_]exec.ValueSlot{.{ .numeric = 0 }};
+        var or_ = [_]exec.ValueSlot{.{ .numeric = 0 }};
+        try exec.callFuncInstSlots(interp_inst.funcs[1], &.{ .{ .vector = vA }, .{ .vector = vB }, .{ .numeric = cond } }, &ir, &diag);
+        try exec.callFuncInstSlots(base_inst.funcs[1], &.{ .{ .vector = vA }, .{ .vector = vB }, .{ .numeric = cond } }, &br, &diag);
+        try exec.callFuncInstSlots(opt_inst.funcs[1], &.{ .{ .vector = vA }, .{ .vector = vB }, .{ .numeric = cond } }, &or_, &diag);
+        try std.testing.expectEqual(ir[0].numericBits(), br[0].numericBits());
+        try std.testing.expectEqual(ir[0].numericBits(), or_[0].numericBits());
+    }
+    {
+        var ir = [_]exec.ValueSlot{.{ .vector = 0 }};
+        var br = [_]exec.ValueSlot{.{ .vector = 0 }};
+        var or_ = [_]exec.ValueSlot{.{ .vector = 0 }};
+        try exec.callFuncInstSlots(interp_inst.funcs[2], &.{.{ .numeric = 256 }}, &ir, &diag);
+        try exec.callFuncInstSlots(base_inst.funcs[2], &.{.{ .numeric = 256 }}, &br, &diag);
+        try exec.callFuncInstSlots(opt_inst.funcs[2], &.{.{ .numeric = 256 }}, &or_, &diag);
+        try std.testing.expectEqual(ir[0].vectorBits(), br[0].vectorBits());
+        try std.testing.expectEqual(ir[0].vectorBits(), or_[0].vectorBits());
+    }
+
+    const opt_stats = opt_inst.nativeBaselineStats();
+    try std.testing.expectEqual(@as(usize, 3), opt_stats.optimized_functions);
+    try std.testing.expectEqual(@as(usize, 3), opt_stats.compiled_functions);
+    try std.testing.expectEqual(@as(usize, 0), opt_stats.rejected_functions);
+}

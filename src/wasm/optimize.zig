@@ -24,6 +24,7 @@
 const std = @import("std");
 const types = @import("types.zig");
 const baseline = @import("baseline.zig");
+const opt_simd = @import("optimize_simd.zig");
 const aarch64 = @import("../jit/aarch64.zig");
 const executable_memory = @import("../jit/executable_memory.zig");
 
@@ -36,6 +37,7 @@ const EntryFn = baseline.EntryFn;
 
 const max_pinned_gpr_locals: u32 = 6; // x21..x26
 const max_pinned_fpr_locals: u32 = 8; // d8..d15
+const max_pinned_vpr_locals: u32 = 8; // q16..q23 (leaf SIMD kernels only)
 const max_frame_slots: usize = 3840;
 const max_code_bytes: usize = 512 * 1024;
 const scratch_pool = [_]u5{ 0, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13 };
@@ -44,8 +46,9 @@ const scratch_mask_all: u32 = blk: {
     for (scratch_pool) |r| m |= (@as(u32, 1) << r);
     break :blk m;
 };
-// Caller-saved FP scratch registers (`d28`/`d29` reserved as compiler temps).
+// Caller-saved FP/SIMD scratch registers (`v28..v31` reserved as compiler temps).
 const fscratch_pool = [_]u5{ 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23 };
+const vscratch_pool = [_]u5{ 0, 1, 2, 3, 4, 5, 6, 7 };
 const fscratch_mask_all: u32 = blk: {
     var m: u32 = 0;
     for (fscratch_pool) |r| m |= (@as(u32, 1) << r);
@@ -68,6 +71,13 @@ fn isScalarValType(vt: types.ValType) bool {
     };
 }
 
+fn isNumericValType(vt: types.ValType) bool {
+    return switch (vt) {
+        .i32, .i64, .f32, .f64, .v128 => true,
+        else => false,
+    };
+}
+
 fn isFloatValType(vt: types.ValType) bool {
     return vt == .f32 or vt == .f64;
 }
@@ -75,6 +85,18 @@ fn isFloatValType(vt: types.ValType) bool {
 fn isScalarFuncType(fty: types.FuncType) bool {
     for (fty.params) |p| if (!isScalarValType(p)) return false;
     for (fty.results) |r| if (!isScalarValType(r)) return false;
+    return true;
+}
+
+fn isNumericFuncType(fty: types.FuncType, has_v128: *bool) bool {
+    for (fty.params) |p| {
+        if (!isNumericValType(p)) return false;
+        if (p == .v128) has_v128.* = true;
+    }
+    for (fty.results) |r| {
+        if (!isNumericValType(r)) return false;
+        if (r == .v128) has_v128.* = true;
+    }
     return true;
 }
 
@@ -112,17 +134,22 @@ fn globalValType(mod: *const types.Module, global_idx: u32) ?types.ValType {
 
 const Eligibility = struct {
     uses_mem0: bool = false,
+    has_v128: bool = false,
 };
 
 /// Pre-scan eligibility so unsupported functions fall straight to baseline
 /// without allocating an assembler or emitting partial code.
 fn checkEligibility(mod: *const types.Module, mem0_usable: bool, def_idx: u32) ?Eligibility {
-    const fty = mod.funcTypeAt(mod.funcs[def_idx]) orelse return null;
-    if (!isScalarFuncType(fty)) return null;
-    const body = &mod.code[def_idx];
-    for (body.locals) |l| if (!isScalarValType(l)) return null;
-
     var elig = Eligibility{};
+    const fty = mod.funcTypeAt(mod.funcs[def_idx]) orelse return null;
+    if (!isNumericFuncType(fty, &elig.has_v128)) return null;
+    const body = &mod.code[def_idx];
+    for (body.locals) |l| {
+        if (!isNumericValType(l)) return null;
+        if (l == .v128) elig.has_v128 = true;
+    }
+
+    var has_calls_or_grow = false;
     for (body.instrs) |instr| {
         switch (instr.op) {
             .nop, .unreachable_, .else_, .end, .br, .br_if, .return_, .drop, .select,
@@ -153,17 +180,25 @@ fn checkEligibility(mod: *const types.Module, mem0_usable: bool, def_idx: u32) ?
             .f32_demote_f64, .f64_promote_f32,
             .i32_reinterpret_f32, .i64_reinterpret_f64, .f32_reinterpret_i32, .f64_reinterpret_i64,
             => {},
+            .simd => {
+                elig.has_v128 = true;
+                if (!opt_simd.isEligibleSimdOp(mem0_usable, instr, &elig.uses_mem0)) return null;
+            },
             .br_table => {
                 if (instr.imm.br_table.targets.len > 256) return null;
             },
             .block, .loop, .if_ => {
                 const bt = instr.imm.block.type.funcType(mod) orelse return null;
-                if (!isScalarFuncType(bt)) return null;
+                if (!isNumericFuncType(bt, &elig.has_v128)) return null;
             },
-            .typed_select => if (!isScalarValType(instr.imm.type)) return null,
+            .typed_select => {
+                if (!isNumericValType(instr.imm.type)) return null;
+                if (instr.imm.type == .v128) elig.has_v128 = true;
+            },
             .global_get, .global_set => {
                 const gvt = globalValType(mod, instr.imm.idx) orelse return null;
-                if (!isScalarValType(gvt)) return null;
+                if (!isNumericValType(gvt)) return null;
+                if (gvt == .v128) elig.has_v128 = true;
             },
             .i32_load, .i64_load, .f32_load, .f64_load,
             .i32_load8_s, .i32_load8_u, .i32_load16_s, .i32_load16_u,
@@ -174,29 +209,41 @@ fn checkEligibility(mod: *const types.Module, mem0_usable: bool, def_idx: u32) ?
                 if (!mem0_usable or instr.imm.memarg.memory_index != 0) return null;
                 elig.uses_mem0 = true;
             },
-            .memory_size, .memory_grow => {
+            .memory_size => {
                 const mem_idx: u32 = if (mod.features.multi_memory) instr.imm.idx else 0;
                 if (!mem0_usable or mem_idx != 0) return null;
                 elig.uses_mem0 = true;
             },
+            .memory_grow => {
+                const mem_idx: u32 = if (mod.features.multi_memory) instr.imm.idx else 0;
+                if (!mem0_usable or mem_idx != 0) return null;
+                elig.uses_mem0 = true;
+                has_calls_or_grow = true;
+            },
             .call, .return_call => {
                 const cty = funcTypeAtIndex(mod, instr.imm.idx) orelse return null;
                 if (!isScalarFuncType(cty)) return null;
+                has_calls_or_grow = true;
             },
             .call_indirect => {
                 const cty = mod.funcTypeAt(instr.imm.call_indirect.type_index) orelse return null;
                 if (!isScalarFuncType(cty)) return null;
+                has_calls_or_grow = true;
             },
             else => return null,
         }
     }
+    // Pinning v128 locals in caller-saved q16..q23 requires leaf SIMD kernels
+    // (no call / memory.grow); non-leaf SIMD functions fall back to baseline.
+    if (elig.has_v128 and has_calls_or_grow) return null;
     return elig;
 }
 
 const LocalLoc = union(enum) {
     gpr: u5, // callee-saved x21..x26
     fpr: u5, // callee-saved d8..d15
-    frame: u32, // [x20 + local_idx * 8]
+    vpr: u5, // leaf-kernel q16..q23
+    frame: u32, // [x20 + local_idx * slot_stride]
 };
 
 const VItem = union(enum) {
@@ -205,10 +252,14 @@ const VItem = union(enum) {
     local_reg: u32,
     /// Lazy alias of pinned float local `local_idx` in FPR `d8..d15`.
     flocal_reg: u32,
+    /// Lazy alias of pinned v128 local `local_idx` in VPR `q16..q23`.
+    vlocal_reg: u32,
     /// Allocated integer scratch register from `scratch_pool`.
     reg: u5,
     /// Allocated FP scratch register from `fscratch_pool` (f32 has upper 32 bits zero).
     freg: u5,
+    /// Allocated 128-bit vector scratch register from `vscratch_pool` (`q0..q7`).
+    vreg: u5,
     /// Value residing in frame slot `total_locals + slot`.
     spill: u32,
 };
@@ -254,6 +305,9 @@ const OptCompiler = struct {
     local_locs: []LocalLoc,
     pinned_gpr_count: u32,
     pinned_fpr_count: u32,
+    pinned_vpr_count: u32,
+    has_v128: bool,
+    slot_stride: u32,
     uses_mem0: bool,
     frame_slots: u32,
     has_calls: bool,
@@ -289,7 +343,7 @@ const OptCompiler = struct {
         self.asm_.deinit();
     }
 
-    inline fn emit32(self: *OptCompiler, inst: u32) OptError!void {
+    pub inline fn emit32(self: *OptCompiler, inst: u32) OptError!void {
         if (self.asm_.offset >= max_code_bytes) return error.CodeTooLarge;
         try self.asm_.emit32(inst);
     }
@@ -302,30 +356,48 @@ const OptCompiler = struct {
         return self.local_locs[local_idx].fpr;
     }
 
-    fn slotByteOffset(slot_idx: u32) OptError!u15 {
-        const off = @as(usize, slot_idx) * 8;
+    pub inline fn pinnedVpr(self: *const OptCompiler, local_idx: u32) u5 {
+        return self.local_locs[local_idx].vpr;
+    }
+
+    fn slotByteOffset(self: *const OptCompiler, slot_idx: u32) OptError!u15 {
+        const off = @as(usize, slot_idx) * self.slot_stride;
         if (off > 32760) return error.FrameTooLarge;
         return @intCast(off);
     }
 
     fn loadFrameSlot(self: *OptCompiler, rd: u5, slot_idx: u32) OptError!void {
-        const off = try slotByteOffset(slot_idx);
+        const off = try self.slotByteOffset(slot_idx);
         self.asm_.load64(rd, 20, off) catch return error.FrameTooLarge;
     }
 
     fn storeFrameSlot(self: *OptCompiler, rs: u5, slot_idx: u32) OptError!void {
-        const off = try slotByteOffset(slot_idx);
+        const off = try self.slotByteOffset(slot_idx);
         self.asm_.store64(rs, 20, off) catch return error.FrameTooLarge;
     }
 
     fn loadFrameFloat64(self: *OptCompiler, fd: u5, slot_idx: u32) OptError!void {
-        const off = try slotByteOffset(slot_idx);
+        const off = try self.slotByteOffset(slot_idx);
         self.asm_.loadFloat64(fd, 20, off) catch return error.FrameTooLarge;
     }
 
     fn storeFrameFloat64(self: *OptCompiler, fs: u5, slot_idx: u32) OptError!void {
-        const off = try slotByteOffset(slot_idx);
+        const off = try self.slotByteOffset(slot_idx);
         self.asm_.storeFloat64(fs, 20, off) catch return error.FrameTooLarge;
+    }
+
+    fn loadFrameVec128(self: *OptCompiler, vd: u5, slot_idx: u32) OptError!void {
+        std.debug.assert(self.has_v128);
+        if (slot_idx > 4095) return error.FrameTooLarge;
+        // LDR Qt, [X20, #(slot_idx * 16)]
+        try self.emit32(@as(u32, 0x3dc0_0000) | (@as(u32, slot_idx) << 10) | (20 << 5) | vd);
+    }
+
+    fn storeFrameVec128(self: *OptCompiler, vs: u5, slot_idx: u32) OptError!void {
+        std.debug.assert(self.has_v128);
+        if (slot_idx > 4095) return error.FrameTooLarge;
+        // STR Qt, [X20, #(slot_idx * 16)]
+        try self.emit32(@as(u32, 0x3d80_0000) | (@as(u32, slot_idx) << 10) | (20 << 5) | vs);
     }
 
     fn emitFmovSFromW(self: *OptCompiler, fd: u5, rn: u5) OptError!void {
@@ -364,15 +436,15 @@ const OptCompiler = struct {
         return (fscratch_mask_all & (@as(u32, 1) << r)) != 0;
     }
 
-    fn freeReg(self: *OptCompiler, r: u5) void {
+    pub fn freeReg(self: *OptCompiler, r: u5) void {
         if (isScratch(r)) self.reg_used &= ~(@as(u32, 1) << r);
     }
 
-    fn freeFReg(self: *OptCompiler, r: u5) void {
+    pub fn freeFReg(self: *OptCompiler, r: u5) void {
         if (isFScratch(r)) self.freg_used &= ~(@as(u32, 1) << r);
     }
 
-    fn allocReg(self: *OptCompiler) OptError!u5 {
+    pub fn allocReg(self: *OptCompiler) OptError!u5 {
         for (scratch_pool) |r| {
             const bit = @as(u32, 1) << r;
             if ((self.reg_used & bit) == 0) {
@@ -391,8 +463,9 @@ const OptCompiler = struct {
         return error.FrameTooLarge;
     }
 
-    fn allocFReg(self: *OptCompiler) OptError!u5 {
-        for (fscratch_pool) |r| {
+    pub fn allocFReg(self: *OptCompiler) OptError!u5 {
+        const pool: []const u5 = if (self.has_v128) &vscratch_pool else &fscratch_pool;
+        for (pool) |r| {
             const bit = @as(u32, 1) << r;
             if ((self.freg_used & bit) == 0) {
                 self.freg_used |= bit;
@@ -401,6 +474,35 @@ const OptCompiler = struct {
         }
         for (self.vstack.items, 0..) |*item, idx| {
             if (item.* == .freg) {
+                const r = item.freg;
+                try self.storeFrameFloat64(r, self.total_locals + @as(u32, @intCast(idx)));
+                item.* = .{ .spill = @intCast(idx) };
+                return r;
+            } else if (item.* == .vreg) {
+                const r = item.vreg;
+                try self.storeFrameVec128(r, self.total_locals + @as(u32, @intCast(idx)));
+                item.* = .{ .spill = @intCast(idx) };
+                return r;
+            }
+        }
+        return error.FrameTooLarge;
+    }
+
+    pub fn allocVReg(self: *OptCompiler) OptError!u5 {
+        for (vscratch_pool) |r| {
+            const bit = @as(u32, 1) << r;
+            if ((self.freg_used & bit) == 0) {
+                self.freg_used |= bit;
+                return r;
+            }
+        }
+        for (self.vstack.items, 0..) |*item, idx| {
+            if (item.* == .vreg) {
+                const r = item.vreg;
+                try self.storeFrameVec128(r, self.total_locals + @as(u32, @intCast(idx)));
+                item.* = .{ .spill = @intCast(idx) };
+                return r;
+            } else if (item.* == .freg) {
                 const r = item.freg;
                 try self.storeFrameFloat64(r, self.total_locals + @as(u32, @intCast(idx)));
                 item.* = .{ .spill = @intCast(idx) };
@@ -454,10 +556,23 @@ const OptCompiler = struct {
         const skip_call = try self.asm_.branchNotZero32Placeholder(10);
         // Cold path: caller must only invoke emitCheckpointCheck when scratch regs are empty.
         std.debug.assert(self.reg_used == 0 and self.freg_used == 0);
+        // Preserve caller-saved pinned v128 locals (q16..q23) ONLY on this cold callback path!
+        const save_q16_17 = self.pinned_vpr_count >= 1;
+        const save_q18_19 = self.pinned_vpr_count >= 3;
+        const save_q20_21 = self.pinned_vpr_count >= 5;
+        const save_q22_23 = self.pinned_vpr_count >= 7;
+        if (save_q16_17) try self.emit32(@as(u32, 0xadbf_03e0) | (17 << 10) | 16); // STP Q16, Q17, [SP, #-32]!
+        if (save_q18_19) try self.emit32(@as(u32, 0xadbf_03e0) | (19 << 10) | 18);
+        if (save_q20_21) try self.emit32(@as(u32, 0xadbf_03e0) | (21 << 10) | 20);
+        if (save_q22_23) try self.emit32(@as(u32, 0xadbf_03e0) | (23 << 10) | 22);
         try self.asm_.movImmediate32(10, 256);
         try self.storeCtxU32(10, @offsetOf(RuntimeContext, "checkpoint_countdown"));
         self.asm_.load64(0, 19, @offsetOf(RuntimeContext, "checkpoint_ctx")) catch return error.FrameTooLarge;
         try self.asm_.branchLinkRegister(9);
+        if (save_q22_23) try self.emit32(@as(u32, 0xacc1_03e0) | (23 << 10) | 22); // LDP Q22, Q23, [SP], #32
+        if (save_q20_21) try self.emit32(@as(u32, 0xacc1_03e0) | (21 << 10) | 20);
+        if (save_q18_19) try self.emit32(@as(u32, 0xacc1_03e0) | (19 << 10) | 18);
+        if (save_q16_17) try self.emit32(@as(u32, 0xacc1_03e0) | (17 << 10) | 16);
         try self.asm_.compareImmediate32(0, 0);
         try self.emitTrapIfCond(.ne, .interrupted);
         const after = self.asm_.position();
@@ -466,7 +581,7 @@ const OptCompiler = struct {
     }
 
     /// Ensure no item on `vstack` lazily references pinned local `local_idx`
-    /// before overwriting its callee-saved GPR or FPR.
+    /// before overwriting its register.
     fn materializeLocalAliases(self: *OptCompiler, local_idx: u32) OptError!void {
         for (self.vstack.items) |*item| {
             if (item.* == .local_reg and item.local_reg == local_idx) {
@@ -477,6 +592,10 @@ const OptCompiler = struct {
                 const fr = try self.allocFReg();
                 try self.emitFmovD(fr, self.pinnedFpr(local_idx));
                 item.* = .{ .freg = fr };
+            } else if (item.* == .vlocal_reg and item.vlocal_reg == local_idx) {
+                const vr = try self.allocVReg();
+                try opt_simd.emitMovVec(self, vr, self.pinnedVpr(local_idx));
+                item.* = .{ .vreg = vr };
             }
         }
     }
@@ -497,6 +616,7 @@ const OptCompiler = struct {
                 try self.asm_.moveRegisterFromFloat64(r, self.pinnedFpr(idx));
                 break :blk .{ .reg = r, .owned = true };
             },
+            .vreg, .vlocal_reg => return error.Ineligible,
             .const_u64 => |val| blk: {
                 const r = try self.allocReg();
                 try self.asm_.movImmediate64(r, val);
@@ -526,10 +646,10 @@ const OptCompiler = struct {
                 try self.asm_.moveFloatFromRegister64(fr, self.pinnedGpr(idx));
                 break :blk .{ .reg = fr, .owned = true };
             },
+            .vreg, .vlocal_reg => return error.Ineligible,
             .const_u64 => |val| blk: {
                 const fr = try self.allocFReg();
                 if (val == 0) {
-                    // FMOV Dd, XZR
                     try self.emit32(@as(u32, 0x9e67_03e0) | fr);
                 } else {
                     try self.asm_.movImmediate64(9, val);
@@ -545,8 +665,35 @@ const OptCompiler = struct {
         };
     }
 
-    /// Materialize any `VItem` into a specific target GPR `dst`, releasing owned scratch reg.
-    fn materializeInto(self: *OptCompiler, item: VItem, dst: u5) OptError!void {
+    /// Materialize a `v128` `VItem` into a readable 128-bit V-register (`owned == true` -> caller calls `freeFReg`).
+    pub fn materializeReadVec(self: *OptCompiler, item: VItem) OptError!struct { reg: u5, owned: bool } {
+        return switch (item) {
+            .vreg => |vr| .{ .reg = vr, .owned = true },
+            .vlocal_reg => |idx| .{ .reg = self.pinnedVpr(idx), .owned = false },
+            .spill => |slot| blk: {
+                const vr = try self.allocVReg();
+                try self.loadFrameVec128(vr, self.total_locals + slot);
+                break :blk .{ .reg = vr, .owned = true };
+            },
+            else => return error.Ineligible,
+        };
+    }
+
+    /// Materialize a `v128` `VItem` into a specific target V-register `dst`, releasing owned scratch reg.
+    fn materializeIntoVec(self: *OptCompiler, item: VItem, dst: u5) OptError!void {
+        switch (item) {
+            .vreg => |vr| {
+                try opt_simd.emitMovVec(self, dst, vr);
+                self.freeFReg(vr);
+            },
+            .vlocal_reg => |idx| try opt_simd.emitMovVec(self, dst, self.pinnedVpr(idx)),
+            .spill => |slot| try self.loadFrameVec128(dst, self.total_locals + slot),
+            else => return error.Ineligible,
+        }
+    }
+
+    /// Materialize any scalar `VItem` into a specific target GPR `dst`, releasing owned scratch reg.
+    pub fn materializeInto(self: *OptCompiler, item: VItem, dst: u5) OptError!void {
         switch (item) {
             .reg => |r| {
                 if (r != dst) try self.asm_.moveRegister64(dst, r);
@@ -563,12 +710,13 @@ const OptCompiler = struct {
             .flocal_reg => |idx| {
                 try self.asm_.moveRegisterFromFloat64(dst, self.pinnedFpr(idx));
             },
+            .vreg, .vlocal_reg => return error.Ineligible,
             .const_u64 => |val| try self.asm_.movImmediate64(dst, val),
             .spill => |slot| try self.loadFrameSlot(dst, self.total_locals + slot),
         }
     }
 
-    /// Materialize any `VItem` into a specific target FPR `dst`, releasing owned scratch reg.
+    /// Materialize any scalar `VItem` into a specific target FPR `dst`, releasing owned scratch reg.
     fn materializeIntoFloat(self: *OptCompiler, item: VItem, dst: u5) OptError!void {
         switch (item) {
             .freg => |fr| {
@@ -586,6 +734,7 @@ const OptCompiler = struct {
             .local_reg => |idx| {
                 try self.asm_.moveFloatFromRegister64(dst, self.pinnedGpr(idx));
             },
+            .vreg, .vlocal_reg => return error.Ineligible,
             .const_u64 => |val| {
                 if (val == 0) {
                     try self.emit32(@as(u32, 0x9e67_03e0) | dst);
@@ -598,43 +747,52 @@ const OptCompiler = struct {
         }
     }
 
+    /// Store any `VItem` (scalar or 128-bit `v128`) into frame slot `dst_slot`,
+    /// preserving all 128 bits for `.spill` moves when `self.has_v128` is true.
+    fn storeItemToSlot(self: *OptCompiler, item: VItem, dst_slot: u32) OptError!void {
+        switch (item) {
+            .spill => |s| {
+                const src_slot = self.total_locals + s;
+                if (src_slot != dst_slot) {
+                    if (self.has_v128) {
+                        try self.loadFrameVec128(28, src_slot);
+                        try self.storeFrameVec128(28, dst_slot);
+                    } else {
+                        try self.loadFrameSlot(9, src_slot);
+                        try self.storeFrameSlot(9, dst_slot);
+                    }
+                }
+            },
+            .reg => |r| {
+                try self.storeFrameSlot(r, dst_slot);
+                self.freeReg(r);
+            },
+            .local_reg => |lidx| try self.storeFrameSlot(self.pinnedGpr(lidx), dst_slot),
+            .freg => |fr| {
+                try self.storeFrameFloat64(fr, dst_slot);
+                self.freeFReg(fr);
+            },
+            .flocal_reg => |lidx| try self.storeFrameFloat64(self.pinnedFpr(lidx), dst_slot),
+            .vreg => |vr| {
+                try self.storeFrameVec128(vr, dst_slot);
+                self.freeFReg(vr);
+            },
+            .vlocal_reg => |lidx| try self.storeFrameVec128(self.pinnedVpr(lidx), dst_slot),
+            .const_u64 => |val| {
+                try self.asm_.movImmediate64(9, val);
+                try self.storeFrameSlot(9, dst_slot);
+            },
+        }
+    }
+
     /// Flush all items in `vstack[0..count]` to their canonical frame slots
     /// `[total_locals + i]` and release their scratch registers.
     fn flushPrefix(self: *OptCompiler, count: usize) OptError!void {
         for (self.vstack.items[0..count], 0..) |*item, i| {
             const slot: u32 = @intCast(i);
-            switch (item.*) {
-                .spill => |s| {
-                    if (s != slot) {
-                        try self.loadFrameSlot(9, self.total_locals + s);
-                        try self.storeFrameSlot(9, self.total_locals + slot);
-                        item.* = .{ .spill = slot };
-                    }
-                },
-                .reg => |r| {
-                    try self.storeFrameSlot(r, self.total_locals + slot);
-                    self.freeReg(r);
-                    item.* = .{ .spill = slot };
-                },
-                .local_reg => |lidx| {
-                    try self.storeFrameSlot(self.pinnedGpr(lidx), self.total_locals + slot);
-                    item.* = .{ .spill = slot };
-                },
-                .freg => |fr| {
-                    try self.storeFrameFloat64(fr, self.total_locals + slot);
-                    self.freeFReg(fr);
-                    item.* = .{ .spill = slot };
-                },
-                .flocal_reg => |lidx| {
-                    try self.storeFrameFloat64(self.pinnedFpr(lidx), self.total_locals + slot);
-                    item.* = .{ .spill = slot };
-                },
-                .const_u64 => |val| {
-                    try self.asm_.movImmediate64(9, val);
-                    try self.storeFrameSlot(9, self.total_locals + slot);
-                    item.* = .{ .spill = slot };
-                },
-            }
+            if (item.* == .spill and item.spill == slot) continue;
+            try self.storeItemToSlot(item.*, self.total_locals + slot);
+            item.* = .{ .spill = slot };
         }
     }
 
@@ -653,12 +811,12 @@ const OptCompiler = struct {
         }
     }
 
-    fn pushItem(self: *OptCompiler, item: VItem) OptError!void {
+    pub fn pushItem(self: *OptCompiler, item: VItem) OptError!void {
         if (self.total_locals + self.vstack.items.len >= self.frame_slots) return error.FrameTooLarge;
         try self.vstack.append(self.allocator, item);
     }
 
-    fn popItem(self: *OptCompiler) VItem {
+    pub fn popItem(self: *OptCompiler) VItem {
         return self.vstack.pop().?;
     }
 
@@ -677,8 +835,7 @@ const OptCompiler = struct {
             var i: u32 = 0;
             while (i < arity) : (i += 1) {
                 const item = self.vstack.items[cur_sp - arity + i];
-                try self.materializeInto(item, 9);
-                try self.storeFrameSlot(9, i);
+                try self.storeItemToSlot(item, i);
             }
             const br_at = try self.asm_.branchPlaceholder();
             try self.return_branches.append(self.allocator, br_at);
@@ -691,8 +848,7 @@ const OptCompiler = struct {
             const item = self.vstack.items[cur_sp - arity + i];
             const dst_slot = self.total_locals + target.base_sp + i;
             if (item == .spill and item.spill == target.base_sp + i) continue;
-            try self.materializeInto(item, 9);
-            try self.storeFrameSlot(9, dst_slot);
+            try self.storeItemToSlot(item, dst_slot);
         }
         if (target.kind == .loop) {
             // Release all live regs before checkpoint check (we are unconditionally jumping!).
@@ -856,7 +1012,17 @@ const OptCompiler = struct {
         return k;
     }
 
-    fn emitMem0BoundsCheck(self: *OptCompiler, memarg: types.Instr.MemArg, access_size: u64) OptError!void {
+    /// Check if `pc + 1` is `local.set k` targeting a pinned VPR (`v128`) local `k`.
+    pub fn tryFuseDestVprLocal(self: *OptCompiler, instrs: []const types.Instr, pc: usize) OptError!?u32 {
+        if (pc + 1 >= instrs.len) return null;
+        if (instrs[pc + 1].op != .local_set) return null;
+        const k = instrs[pc + 1].imm.idx;
+        if (k >= self.local_locs.len or self.local_locs[k] != .vpr) return null;
+        try self.materializeLocalAliases(k);
+        return k;
+    }
+
+    pub fn emitMem0BoundsCheck(self: *OptCompiler, memarg: types.Instr.MemArg, access_size: u64) OptError!void {
         const addr_item = self.popItem();
         if (memarg.offset > 0xFFFF_FFFF) {
             if (addr_item == .reg) self.freeReg(addr_item.reg);
@@ -972,8 +1138,8 @@ const OptCompiler = struct {
         try self.asm_.moveRegister64(19, 0); // x19 = ctx
         try self.asm_.moveRegister64(20, 1); // x20 = frame_base
 
-        // Stack-buffer bounds check: x20 + frame_slots * 8 <= ctx.stack_end.
-        const frame_bytes: u64 = @as(u64, self.frame_slots) * 8;
+        // Stack-buffer bounds check: x20 + frame_slots * slot_stride <= ctx.stack_end.
+        const frame_bytes: u64 = @as(u64, self.frame_slots) * self.slot_stride;
         if (frame_bytes <= 4095) {
             try self.asm_.addImmediate64(9, 20, @intCast(frame_bytes));
         } else {
@@ -1012,17 +1178,34 @@ const OptCompiler = struct {
                         try self.emit32(@as(u32, 0x9e67_03e0) | fr);
                     }
                 },
+                .vpr => |vr| {
+                    if (idx < self.param_count) {
+                        try self.loadFrameVec128(vr, idx);
+                    } else {
+                        try opt_simd.emitZeroVec(self, vr);
+                    }
+                },
                 .frame => {
                     if (idx >= self.param_count) need_zero_reg = true;
                 },
             }
         }
         if (need_zero_reg) {
-            try self.asm_.movImmediate64(9, 0);
-            for (self.local_locs, 0..) |loc, i| {
-                const idx: u32 = @intCast(i);
-                if (loc == .frame and idx >= self.param_count) {
-                    try self.storeFrameSlot(9, idx);
+            if (self.has_v128) {
+                try opt_simd.emitZeroVec(self, 28);
+                for (self.local_locs, 0..) |loc, i| {
+                    const idx: u32 = @intCast(i);
+                    if (loc == .frame and idx >= self.param_count) {
+                        try self.storeFrameVec128(28, idx);
+                    }
+                }
+            } else {
+                try self.asm_.movImmediate64(9, 0);
+                for (self.local_locs, 0..) |loc, i| {
+                    const idx: u32 = @intCast(i);
+                    if (loc == .frame and idx >= self.param_count) {
+                        try self.storeFrameSlot(9, idx);
+                    }
                 }
             }
         }
@@ -1088,7 +1271,7 @@ const OptCompiler = struct {
             .frame_slots = self.frame_slots,
             .has_calls = self.has_calls,
             .has_loops = self.has_loops,
-            .has_v128 = false,
+            .has_v128 = self.has_v128,
         };
     }
 
@@ -1476,7 +1659,7 @@ const OptCompiler = struct {
                 const item = self.popItem();
                 switch (item) {
                     .reg => |r| self.freeReg(r),
-                    .freg => |fr| self.freeFReg(fr),
+                    .freg, .vreg => |fr| self.freeFReg(fr),
                     else => {},
                 }
             },
@@ -1488,14 +1671,14 @@ const OptCompiler = struct {
                     if (@as(u32, @truncate(c_item.const_u64)) != 0) {
                         switch (b_item) {
                             .reg => |r| self.freeReg(r),
-                            .freg => |fr| self.freeFReg(fr),
+                            .freg, .vreg => |fr| self.freeFReg(fr),
                             else => {},
                         }
                         try self.pushItem(a_item);
                     } else {
                         switch (a_item) {
                             .reg => |r| self.freeReg(r),
-                            .freg => |fr| self.freeFReg(fr),
+                            .freg, .vreg => |fr| self.freeFReg(fr),
                             else => {},
                         }
                         try self.pushItem(b_item);
@@ -1504,6 +1687,26 @@ const OptCompiler = struct {
                 }
                 const cr = try self.materializeRead(c_item);
                 defer if (cr.owned) self.freeReg(cr.reg);
+                const is_vec_select = (a_item == .vreg or a_item == .vlocal_reg or b_item == .vreg or b_item == .vlocal_reg) or
+                    (instr.op == .typed_select and instr.imm.type == .v128) or
+                    (self.has_v128 and a_item == .spill and b_item == .spill);
+                if (is_vec_select) {
+                    const ar = try self.materializeReadVec(a_item);
+                    const br = try self.materializeReadVec(b_item);
+                    const dst = if (ar.owned) ar.reg else if (br.owned) br.reg else try self.allocVReg();
+                    try self.asm_.compareImmediate32(cr.reg, 0);
+                    // CMEQ / branch select: if cond != 0 -> dst = ar, else dst = br (preserves all 128 bits!)
+                    const take_b = try self.asm_.branchConditionPlaceholder(.eq);
+                    if (dst != ar.reg) try opt_simd.emitMovVec(self, dst, ar.reg);
+                    const done = try self.asm_.branchPlaceholder();
+                    self.asm_.patchConditionBranch(take_b, self.asm_.position()) catch return error.CodeTooLarge;
+                    if (dst != br.reg) try opt_simd.emitMovVec(self, dst, br.reg);
+                    self.asm_.patchBranch(done, self.asm_.position()) catch return error.CodeTooLarge;
+                    if (ar.owned and ar.reg != dst) self.freeFReg(ar.reg);
+                    if (br.owned and br.reg != dst) self.freeFReg(br.reg);
+                    try self.pushItem(.{ .vreg = dst });
+                    return;
+                }
                 const both_fp = (a_item == .freg or a_item == .flocal_reg) and (b_item == .freg or b_item == .flocal_reg);
                 if (both_fp) {
                     const ar = try self.materializeReadFloat(a_item);
@@ -1530,10 +1733,24 @@ const OptCompiler = struct {
                 switch (self.local_locs[lidx]) {
                     .gpr => try self.pushItem(.{ .local_reg = lidx }),
                     .fpr => try self.pushItem(.{ .flocal_reg = lidx }),
+                    .vpr => try self.pushItem(.{ .vlocal_reg = lidx }),
                     .frame => {
-                        const rd = try self.allocReg();
-                        try self.loadFrameSlot(rd, lidx);
-                        try self.pushItem(.{ .reg = rd });
+                        const fty = self.mod.funcTypeAt(self.mod.funcs[self.def_idx]).?;
+                        const body = &self.mod.code[self.def_idx];
+                        const vt = if (lidx < self.param_count) fty.params[lidx] else body.locals[lidx - self.param_count];
+                        if (vt == .v128) {
+                            const vd = try self.allocVReg();
+                            try self.loadFrameVec128(vd, lidx);
+                            try self.pushItem(.{ .vreg = vd });
+                        } else if (isFloatValType(vt)) {
+                            const fd = try self.allocFReg();
+                            try self.loadFrameFloat64(fd, lidx);
+                            try self.pushItem(.{ .freg = fd });
+                        } else {
+                            const rd = try self.allocReg();
+                            try self.loadFrameSlot(rd, lidx);
+                            try self.pushItem(.{ .reg = rd });
+                        }
                     },
                 }
             },
@@ -1549,16 +1766,11 @@ const OptCompiler = struct {
                         try self.materializeLocalAliases(lidx);
                         try self.materializeIntoFloat(val, fr);
                     },
-                    .frame => {
-                        if (val == .freg or val == .flocal_reg) {
-                            const vr = try self.materializeReadFloat(val);
-                            defer if (vr.owned) self.freeFReg(vr.reg);
-                            try self.storeFrameFloat64(vr.reg, lidx);
-                        } else {
-                            try self.materializeInto(val, 9);
-                            try self.storeFrameSlot(9, lidx);
-                        }
+                    .vpr => |vr| {
+                        try self.materializeLocalAliases(lidx);
+                        try self.materializeIntoVec(val, vr);
                     },
+                    .frame => try self.storeItemToSlot(val, lidx),
                 }
             },
             .local_tee => {
@@ -1575,8 +1787,18 @@ const OptCompiler = struct {
                         try self.materializeIntoFloat(val, fr);
                         try self.pushItem(.{ .flocal_reg = lidx });
                     },
+                    .vpr => |vr| {
+                        try self.materializeLocalAliases(lidx);
+                        try self.materializeIntoVec(val, vr);
+                        try self.pushItem(.{ .vlocal_reg = lidx });
+                    },
                     .frame => {
-                        if (val == .freg or val == .flocal_reg) {
+                        if (val == .vreg or val == .vlocal_reg) {
+                            const vr = try self.allocVReg();
+                            try self.materializeIntoVec(val, vr);
+                            try self.storeFrameVec128(vr, lidx);
+                            try self.pushItem(.{ .vreg = vr });
+                        } else if (val == .freg or val == .flocal_reg) {
                             const fr = try self.allocFReg();
                             try self.materializeIntoFloat(val, fr);
                             try self.storeFrameFloat64(fr, lidx);
@@ -1602,7 +1824,11 @@ const OptCompiler = struct {
                     try self.asm_.addRegister64(9, 9, 10);
                     self.asm_.load64(9, 9, 0) catch return error.FrameTooLarge;
                 }
-                if (isFloatValType(gvt)) {
+                if (gvt == .v128) {
+                    const vd = try self.allocVReg();
+                    try self.emit32(@as(u32, 0x3dc0_0000) | (9 << 5) | vd); // LDR Qd, [X9]
+                    try self.pushItem(.{ .vreg = vd });
+                } else if (isFloatValType(gvt)) {
                     const fd = try self.allocFReg();
                     self.asm_.loadFloat64(fd, 9, 0) catch return error.FrameTooLarge;
                     try self.pushItem(.{ .freg = fd });
@@ -1614,6 +1840,7 @@ const OptCompiler = struct {
             },
             .global_set => {
                 const gidx = instr.imm.idx;
+                const gvt = globalValType(self.mod, gidx).?;
                 const val = self.popItem();
                 self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "globals")) catch return error.FrameTooLarge;
                 const goff = @as(usize, gidx) * 8;
@@ -1624,7 +1851,11 @@ const OptCompiler = struct {
                     try self.asm_.addRegister64(9, 9, 10);
                     self.asm_.load64(9, 9, 0) catch return error.FrameTooLarge;
                 }
-                if (val == .freg or val == .flocal_reg) {
+                if (gvt == .v128) {
+                    const vr = try self.materializeReadVec(val);
+                    defer if (vr.owned) self.freeFReg(vr.reg);
+                    try self.emit32(@as(u32, 0x3d80_0000) | (9 << 5) | vr.reg); // STR Qv, [X9]
+                } else if (val == .freg or val == .flocal_reg) {
                     const vr = try self.materializeReadFloat(val);
                     defer if (vr.owned) self.freeFReg(vr.reg);
                     self.asm_.storeFloat64(vr.reg, 9, 0) catch return error.FrameTooLarge;
@@ -1957,6 +2188,7 @@ const OptCompiler = struct {
             .i64_extend8_s => try self.emitUnaryInt(0x9340_1c00, true), // SXTB Xd, Xn
             .i64_extend16_s => try self.emitUnaryInt(0x9340_3c00, true), // SXTH Xd, Xn
             .i64_extend32_s => try self.emitUnaryInt(0x9340_7c00, true), // SXTW Xd, Xn
+            .simd => try opt_simd.compileSimd(self, instrs, pc),
             else => return error.Ineligible,
         }
     }
@@ -2447,14 +2679,7 @@ const OptCompiler = struct {
                 var i: u32 = 0;
                 while (i < frame.result_count) : (i += 1) {
                     const item = self.vstack.items[cur_sp - frame.result_count + i];
-                    if (item == .freg or item == .flocal_reg) {
-                        const vr = try self.materializeReadFloat(item);
-                        defer if (vr.owned) self.freeFReg(vr.reg);
-                        try self.storeFrameFloat64(vr.reg, i);
-                    } else {
-                        try self.materializeInto(item, 9);
-                        try self.storeFrameSlot(9, i);
-                    }
+                    try self.storeItemToSlot(item, i);
                 }
             }
             self.reg_used = 0;
@@ -2501,15 +2726,25 @@ pub fn compileFunction(
     const total_locals: u32 = param_count + @as(u32, @intCast(body.locals.len));
     const max_stack: u32 = if (def_idx < mod.operand_depths.len) mod.operand_depths[def_idx] else 64;
     const min_slots = @max(total_locals + max_stack + 4, result_count);
-    if (min_slots > max_frame_slots) return error.FrameTooLarge;
+    const slot_stride: u32 = if (elig.has_v128) 16 else 8;
+    const max_slots_for_stride: usize = if (elig.has_v128) 2040 else max_frame_slots;
+    if (min_slots > max_slots_for_stride) return error.FrameTooLarge;
 
     const local_locs: []LocalLoc = if (total_locals > 0) try gpa.alloc(LocalLoc, total_locals) else &.{};
     defer if (local_locs.len > 0) gpa.free(local_locs);
     var pinned_gpr: u32 = 0;
     var pinned_fpr: u32 = 0;
+    var pinned_vpr: u32 = 0;
     for (0..total_locals) |i| {
         const vt: types.ValType = if (i < param_count) fty.params[i] else body.locals[i - param_count];
-        if (isFloatValType(vt)) {
+        if (vt == .v128) {
+            if (pinned_vpr < max_pinned_vpr_locals) {
+                local_locs[i] = .{ .vpr = @intCast(16 + pinned_vpr) };
+                pinned_vpr += 1;
+            } else {
+                local_locs[i] = .{ .frame = @intCast(i) };
+            }
+        } else if (isFloatValType(vt)) {
             if (pinned_fpr < max_pinned_fpr_locals) {
                 local_locs[i] = .{ .fpr = @intCast(8 + pinned_fpr) };
                 pinned_fpr += 1;
@@ -2537,6 +2772,9 @@ pub fn compileFunction(
         .local_locs = local_locs,
         .pinned_gpr_count = pinned_gpr,
         .pinned_fpr_count = pinned_fpr,
+        .pinned_vpr_count = pinned_vpr,
+        .has_v128 = elig.has_v128,
+        .slot_stride = slot_stride,
         .uses_mem0 = elig.uses_mem0,
         .frame_slots = min_slots,
         .has_calls = has_calls,
