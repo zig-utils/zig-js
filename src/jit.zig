@@ -48,6 +48,7 @@ test {
     _ = @import("jit/executable_memory.zig");
     _ = @import("jit/gdb_jit.zig");
     _ = @import("jit/perf_jitdump.zig");
+    _ = @import("jit/compiler_x86_64.zig");
 }
 
 pub const ExecutableMemoryProfile = executable_memory.Profile;
@@ -2547,7 +2548,11 @@ pub fn compileConstantEntryObserved(result_bits: u64, exit_bytecode_offset: usiz
 }
 
 fn compileConstantEntryWithPcMap(result_bits: u64, exit_bytecode_offset: ?usize) !CompiledCode {
-    if (!supported or builtin.cpu.arch != .aarch64) return error.UnsupportedTarget;
+    if (!supported) return error.UnsupportedTarget;
+    if (builtin.cpu.arch == .x86_64) {
+        return @import("jit/compiler_x86_64.zig").compileConstantEntry(result_bits, exit_bytecode_offset);
+    }
+    if (builtin.cpu.arch != .aarch64) return error.UnsupportedTarget;
 
     var memory = try CodeMemory.init(32);
     errdefer memory.deinit();

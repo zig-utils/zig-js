@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const bc = @import("../bytecode.zig");
 const jit = @import("../jit.zig");
 const aarch64 = @import("aarch64.zig");
+const compiler_x86_64 = @import("compiler_x86_64.zig");
 const value = @import("../value.zig");
 
 const Chunk = bc.Chunk;
@@ -121,43 +122,43 @@ fn constantResult(chunk: *const Chunk) ?ConstantSelection {
 
 const max_slots = 64;
 const max_code_len = 4096;
-const numeric_stack_register_capacity = 8;
-const numeric_local_register_capacity = 8;
-const unreachable_offset = std.math.maxInt(usize);
+pub const numeric_stack_register_capacity = 8;
+pub const numeric_local_register_capacity = 8;
+pub const unreachable_offset = std.math.maxInt(usize);
 
-const Kind = enum(u8) { unknown, undefined, null, boolean, number };
+pub const Kind = enum(u8) { unknown, undefined, null, boolean, number };
 
 /// Integer-valued expression provenance. This deliberately does not encode a
 /// finite bound: lowering must also obtain a range proof before relying on a
 /// fact, because repeated Number arithmetic can overflow to infinity.
-const IntegerFact = enum(u8) { unknown, signed, nonnegative, positive };
+pub const IntegerFact = enum(u8) { unknown, signed, nonnegative, positive };
 
 const max_safe_integer: i64 = 9_007_199_254_740_991;
 
-const IntegerRange = struct {
+pub const IntegerRange = struct {
     min: i64,
     max: i64,
 
-    const unknown: IntegerRange = .{ .min = 1, .max = 0 };
+    pub const unknown: IntegerRange = .{ .min = 1, .max = 0 };
 
-    fn isKnown(self: IntegerRange) bool {
+    pub fn isKnown(self: IntegerRange) bool {
         return self.min <= self.max;
     }
 };
 
-const RangeOperand = struct {
+pub const RangeOperand = struct {
     integer: IntegerFact,
     range: IntegerRange,
     local: ?u8,
 };
 
-const Condition = struct {
+pub const Condition = struct {
     op: bc.Op,
     lhs: RangeOperand,
     rhs: RangeOperand,
 };
 
-const StackValue = struct {
+pub const StackValue = struct {
     kind: Kind,
     integer: IntegerFact,
     range: IntegerRange,
@@ -165,7 +166,7 @@ const StackValue = struct {
     condition: ?Condition = null,
 };
 
-const State = struct {
+pub const State = struct {
     locals: [max_slots]Kind = @splat(.undefined),
     local_integers: [max_slots]IntegerFact = @splat(.unknown),
     local_ranges: [max_slots]IntegerRange = @splat(.unknown),
@@ -203,12 +204,12 @@ const State = struct {
     }
 };
 
-const Analysis = struct {
+pub const Analysis = struct {
     states: []?State,
     max_stack_depth: u8,
     allocator: std.mem.Allocator,
 
-    fn deinit(self: *Analysis) void {
+    pub fn deinit(self: *Analysis) void {
         self.allocator.free(self.states);
         self.* = undefined;
     }
@@ -216,7 +217,7 @@ const Analysis = struct {
 
 const integer_local_register_capacity = 4;
 
-const RepresentationState = struct {
+pub const RepresentationState = struct {
     locals: u64 = 0,
     stack: u8 = 0,
     depth: u8 = 0,
@@ -238,34 +239,34 @@ const RepresentationState = struct {
     }
 };
 
-const IntegerSelection = struct {
+pub const IntegerSelection = struct {
     locals: u64,
     states: []?RepresentationState,
     allocator: std.mem.Allocator,
 
-    fn deinit(self: *IntegerSelection) void {
+    pub fn deinit(self: *IntegerSelection) void {
         self.allocator.free(self.states);
         self.* = undefined;
     }
 };
 
-const Block = struct {
+pub const Block = struct {
     start: u32,
     end: u32,
 
-    fn instructionCount(self: Block) u12 {
+    pub fn instructionCount(self: Block) u12 {
         return @intCast(self.end - self.start);
     }
 };
 
-fn isBlockTerminator(op: bc.Op) bool {
+pub fn isBlockTerminator(op: bc.Op) bool {
     return switch (op) {
         .jump, .jump_if_false, .ret, .ret_undef => true,
         else => false,
     };
 }
 
-fn buildBlocks(chunk: *const Chunk, analysis: *const Analysis, allocator: std.mem.Allocator) ![]Block {
+pub fn buildBlocks(chunk: *const Chunk, analysis: *const Analysis, allocator: std.mem.Allocator) ![]Block {
     const code = chunk.code.items;
     const starts = try allocator.alloc(bool, code.len);
     defer allocator.free(starts);
@@ -310,7 +311,7 @@ fn buildBlocks(chunk: *const Chunk, analysis: *const Analysis, allocator: std.me
     return blocks.toOwnedSlice(allocator);
 }
 
-fn buildCoveredSuccessors(
+pub fn buildCoveredSuccessors(
     chunk: *const Chunk,
     analysis: *const Analysis,
     blocks: []const Block,
@@ -359,7 +360,7 @@ fn buildCoveredSuccessors(
     return covered;
 }
 
-fn classify(v: Value) ?Kind {
+pub fn classify(v: Value) ?Kind {
     return switch (v.kind()) {
         .undefined => .undefined,
         .null => .null,
@@ -378,7 +379,7 @@ fn classifyInteger(v: Value) IntegerFact {
     return .signed;
 }
 
-fn classifyIntegerRange(v: Value) IntegerRange {
+pub fn classifyIntegerRange(v: Value) IntegerRange {
     if (classifyInteger(v) == .unknown) return .unknown;
     const number = v.asNum();
     if (number < -@as(f64, @floatFromInt(max_safe_integer)) or number > @as(f64, @floatFromInt(max_safe_integer)))
@@ -651,7 +652,7 @@ fn enqueueState(
     try worklist.append(allocator, target);
 }
 
-fn analyzeNumeric(chunk: *const Chunk, integer_parameters: bool, allocator: std.mem.Allocator) !Analysis {
+pub fn analyzeNumeric(chunk: *const Chunk, integer_parameters: bool, allocator: std.mem.Allocator) !Analysis {
     if (chunk.code.items.len == 0 or chunk.code.items.len > max_code_len) return error.UnsupportedChunk;
     if (chunk.local_count > max_slots or chunk.param_count > chunk.local_count) return error.UnsupportedChunk;
 
@@ -780,13 +781,13 @@ fn analyzeNumeric(chunk: *const Chunk, integer_parameters: bool, allocator: std.
     return .{ .states = states, .max_stack_depth = max_stack_depth, .allocator = allocator };
 }
 
-fn lowBits(count: u32) u64 {
+pub fn lowBits(count: u32) u64 {
     if (count == 64) return std.math.maxInt(u64);
     if (count == 0) return 0;
     return (@as(u64, 1) << @intCast(count)) - 1;
 }
 
-fn isUnsignedSafeRange(range: IntegerRange) bool {
+pub fn isUnsignedSafeRange(range: IntegerRange) bool {
     return range.isKnown() and range.min >= 0 and range.max <= max_safe_integer;
 }
 
@@ -851,7 +852,7 @@ fn enqueueRepresentation(
     try worklist.append(allocator, target);
 }
 
-fn analyzeRepresentations(
+pub fn analyzeRepresentations(
     chunk: *const Chunk,
     analysis: *const Analysis,
     selected_locals: u64,
@@ -933,7 +934,7 @@ fn analyzeRepresentations(
     return states;
 }
 
-fn selectIntegerLocals(
+pub fn selectIntegerLocals(
     chunk: *const Chunk,
     analysis: *const Analysis,
     allocator: std.mem.Allocator,
@@ -1006,7 +1007,7 @@ fn integerLocalRegister(selected: u64, local_slot: usize) error{UnsupportedChunk
     };
 }
 
-fn stackIsInteger(representation: RepresentationState, stack_slot: usize) bool {
+pub fn stackIsInteger(representation: RepresentationState, stack_slot: usize) bool {
     return representation.stack & (@as(u8, 1) << @intCast(stack_slot)) != 0;
 }
 
@@ -1068,7 +1069,7 @@ fn comparisonCondition(op: bc.Op) aarch64.Condition {
     };
 }
 
-fn isNumericComparison(op: bc.Op) bool {
+pub fn isNumericComparison(op: bc.Op) bool {
     return switch (op) {
         .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict => true,
         else => false,
@@ -1145,7 +1146,7 @@ fn emitFusedComparisonBranch(
     };
 }
 
-fn integerArithmeticResult(state: State, representation: RepresentationState, op: bc.Op) bool {
+pub fn integerArithmeticResult(state: State, representation: RepresentationState, op: bc.Op) bool {
     if (state.depth < 2) return false;
     const rhs_slot = state.depth - 1;
     const lhs_slot = rhs_slot - 1;
@@ -1379,7 +1380,11 @@ fn compileNumeric(
     native_observability: bool,
     allocator: std.mem.Allocator,
 ) !jit.CompiledCode {
-    if (!jit.supported or builtin.cpu.arch != .aarch64) return error.UnsupportedTarget;
+    if (!jit.supported) return error.UnsupportedTarget;
+    if (builtin.cpu.arch == .x86_64) {
+        return compiler_x86_64.compileNumeric(chunk, native_observability, allocator);
+    }
+    if (builtin.cpu.arch != .aarch64) return error.UnsupportedTarget;
     // The opcode/size filter rejects exactly what the analysis would reject on
     // those grounds, without allocating one abstract state per instruction.
     // Object- and call-heavy chunks reach this tier through the ordinary hot
