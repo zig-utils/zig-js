@@ -1,6 +1,19 @@
 const std = @import("std");
+const engine_io = @import("engine_io.zig");
 const regex = @import("regex");
 const Regex = regex.Regex;
+
+var fallback_seed_counter: std.atomic.Value(u64) = .init(1);
+
+fn defaultHashSeed() u64 {
+    var seed_bytes: [8]u8 = undefined;
+    if (engine_io.get().randomSecure(&seed_bytes)) |_| {
+        const s = std.mem.readInt(u64, &seed_bytes, .little);
+        if (s != 0) return s;
+    } else |_| {}
+    const n = fallback_seed_counter.fetchAdd(1, .monotonic);
+    return (n *% 0x9e37_79b9_7f4a_7c15) ^ 0x5245_4745_5850_5f53;
+}
 
 /// Bounded interpreter-local ownership for compiled programs and mutable
 /// matcher scratch. A lease pins its entry across reentrant JavaScript calls;
@@ -19,9 +32,11 @@ pub const Cache = struct {
     /// misses on every lookup. A compiled program is a few KB.
     pub const capacity = 256;
 
-    // Retired results must not make every cache entry retain its largest
-    // search. Keep small hot-match storage, while releasing one-off peaks.
-    // Live results and persistent matcher scratch have separate lifetimes.
+    // Retired results and recycled slots must not make every cache entry retain
+    // one-off peak allocations forever. Keep small hot storage, while releasing
+    // oversized spikes back to the backing allocator (#480 / #1238).
+    const max_retained_compile_bytes: usize = 64 * 1024;
+    const max_retained_matcher_bytes: usize = 64 * 1024;
     const max_retained_result_bytes: usize = 64 * 1024;
 
     /// Compilation performs many small allocations whose lifetimes are exactly
@@ -91,10 +106,16 @@ pub const Cache = struct {
         fn reset(self: *OwnedProgram) void {
             std.debug.assert(self.regex != null);
             std.debug.assert(self.live_results == 0);
-            _ = self.compile_arena.reset(.retain_capacity);
-            _ = self.matcher_arena.reset(.retain_capacity);
+            _ = self.compile_arena.reset(.{ .retain_with_limit = max_retained_compile_bytes });
+            _ = self.matcher_arena.reset(.{ .retain_with_limit = max_retained_matcher_bytes });
             self.resetResults();
             self.regex = null;
+        }
+
+        fn retainedBytes(self: *const OwnedProgram) usize {
+            return self.compile_arena.queryCapacity() +
+                self.matcher_arena.queryCapacity() +
+                self.result_arena.queryCapacity();
         }
 
         pub fn deinit(self: *OwnedProgram) void {
@@ -124,11 +145,16 @@ pub const Cache = struct {
     };
 
     allocator: std.mem.Allocator,
+    /// Per-cache randomized Wyhash seed defeating offline bucket-0 collision
+    /// flooding (#493 / #1238).
+    hash_seed: u64 = 0,
     entries: [capacity]Entry = undefined,
     occupied: [capacity]bool = @splat(false),
-    /// Intrusive 256-bucket hash chain over `entries` for O(1) lookup while
-    /// preserving full 256-slot capacity and stable indices for active leases.
+    /// Intrusive 256-bucket doubly-linked hash chain over `entries` for O(1)
+    /// lookup and O(1) eviction unlink while preserving full 256-slot capacity
+    /// and stable indices for active leases.
     bucket_heads: [capacity]i16 = @splat(-1),
+    prev_in_bucket: [capacity]i16 = @splat(-1),
     next_in_bucket: [capacity]i16 = @splat(-1),
     len: usize = 0,
     next: usize = 0,
@@ -238,17 +264,29 @@ pub const Cache = struct {
     };
 
     pub fn init(allocator: std.mem.Allocator) Cache {
-        return .{ .allocator = allocator };
+        return .{
+            .allocator = allocator,
+            .hash_seed = defaultHashSeed(),
+        };
+    }
+
+    /// Deterministic constructor for collision and unit testing.
+    pub fn initWithSeed(allocator: std.mem.Allocator, seed: u64) Cache {
+        return .{
+            .allocator = allocator,
+            .hash_seed = seed,
+        };
     }
 
     pub fn deinit(self: *Cache) void {
         const allocator = self.allocator;
+        const seed = self.hash_seed;
         for (&self.entries, self.occupied) |*entry, occupied| {
             if (!occupied) continue;
             std.debug.assert(entry.pins == 0);
             destroyEntry(entry);
         }
-        self.* = .init(allocator);
+        self.* = .initWithSeed(allocator, seed);
     }
 
     fn destroyEntry(entry: *Entry) void {
@@ -256,8 +294,8 @@ pub const Cache = struct {
         entry.owned.deinit();
     }
 
-    fn keyHash(source: []const u8, flags: []const u8) u64 {
-        var hasher = std.hash.Wyhash.init(0);
+    fn keyHash(self: *const Cache, source: []const u8, flags: []const u8) u64 {
+        var hasher = std.hash.Wyhash.init(self.hash_seed);
         hasher.update(flags);
         hasher.update(&.{0});
         hasher.update(source);
@@ -274,22 +312,27 @@ pub const Cache = struct {
 
     fn linkBucket(self: *Cache, slot: usize, hash: u64) void {
         const b = bucketIndex(hash);
-        self.next_in_bucket[slot] = self.bucket_heads[b];
+        const old_head = self.bucket_heads[b];
+        self.prev_in_bucket[slot] = -1;
+        self.next_in_bucket[slot] = old_head;
+        if (old_head >= 0) self.prev_in_bucket[@intCast(old_head)] = @intCast(slot);
         self.bucket_heads[b] = @intCast(slot);
     }
 
     fn unlinkBucket(self: *Cache, slot: usize, hash: u64) void {
         const b = bucketIndex(hash);
-        const target: i16 = @intCast(slot);
-        var link = &self.bucket_heads[b];
-        while (link.* >= 0) {
-            if (link.* == target) {
-                link.* = self.next_in_bucket[slot];
-                self.next_in_bucket[slot] = -1;
-                return;
-            }
-            link = &self.next_in_bucket[@intCast(link.*)];
+        const prev = self.prev_in_bucket[slot];
+        const next = self.next_in_bucket[slot];
+        if (prev >= 0) {
+            self.next_in_bucket[@intCast(prev)] = next;
+        } else {
+            self.bucket_heads[b] = next;
         }
+        if (next >= 0) {
+            self.prev_in_bucket[@intCast(next)] = prev;
+        }
+        self.prev_in_bucket[slot] = -1;
+        self.next_in_bucket[slot] = -1;
     }
 
     fn pickEvictionVictim(self: *Cache) ?usize {
@@ -316,7 +359,7 @@ pub const Cache = struct {
     }
 
     pub fn acquire(self: *Cache, source: []const u8, flags: []const u8) ?Lease {
-        const hash = keyHash(source, flags);
+        const hash = self.keyHash(source, flags);
         var cur = self.bucket_heads[bucketIndex(hash)];
         while (cur >= 0) {
             const index: usize = @intCast(cur);
@@ -375,7 +418,7 @@ pub const Cache = struct {
         const target = index orelse return .{ .owner = .{ .transient = .{
             .owned = owned,
         } } };
-        const hash = keyHash(source, flags);
+        const hash = self.keyHash(source, flags);
         self.entries[target] = .{
             .hash = hash,
             .source = source,
@@ -405,6 +448,17 @@ pub const Cache = struct {
             if (entry.matcher) |matcher| if (matcher.vm_cell != null) return true;
         }
         return false;
+    }
+
+    /// Total arena capacity currently retained across all occupied cache slots
+    /// (compile + matcher + result arenas) for memory-pressure telemetry (#480).
+    pub fn retainedBytes(self: *const Cache) usize {
+        var total: usize = 0;
+        for (self.entries, self.occupied) |entry, occupied| {
+            if (!occupied) continue;
+            total += entry.owned.retainedBytes();
+        }
+        return total;
     }
 };
 
@@ -659,4 +713,87 @@ test "RegExp program cache releases oversized result scratch after misses and er
     var recovered = (try lease.find("aok!")).?;
     defer recovered.deinit();
     try std.testing.expectEqualStrings("ok", recovered.value.captures[0]);
+}
+
+test "RegExp program cache per-cache seed defeats Wyhash(0) flooding, O(1) unlinks, and caps recycled arenas (#1238)" {
+    const allocator = std.testing.allocator;
+
+    // 1. Generate 64 keys that ALL collide in bucket 0 under unseeded Wyhash(0).
+    var key_arena = std.heap.ArenaAllocator.init(allocator);
+    defer key_arena.deinit();
+    const ka = key_arena.allocator();
+    var colliding: [64][]const u8 = undefined;
+    var found_count: usize = 0;
+    var n: usize = 0;
+    while (found_count < colliding.len) : (n += 1) {
+        const s = try std.fmt.allocPrint(ka, "re_{d}", .{n});
+        var h = std.hash.Wyhash.init(0);
+        h.update("g");
+        h.update(&.{0});
+        h.update(s);
+        if ((h.final() & (Cache.capacity - 1)) == 0) {
+            colliding[found_count] = s;
+            found_count += 1;
+        }
+    }
+
+    // Default randomized seed disperses those bucket-0 collisions across many buckets.
+    var seeded = Cache.init(allocator);
+    defer seeded.deinit();
+    try std.testing.expect(seeded.hash_seed != 0);
+    var used_buckets: [Cache.capacity]bool = @splat(false);
+    var distinct_buckets: usize = 0;
+    for (colliding) |k| {
+        const b = Cache.bucketIndex(seeded.keyHash(k, "g"));
+        if (!used_buckets[b]) {
+            used_buckets[b] = true;
+            distinct_buckets += 1;
+        }
+        var lease = seeded.adopt(k, "g", try compileOwned(allocator, "a"));
+        lease.release();
+    }
+    try std.testing.expect(distinct_buckets >= 32);
+    for (colliding) |k| {
+        var hit = seeded.acquire(k, "g").?;
+        hit.release();
+    }
+    try std.testing.expect(seeded.retainedBytes() > 0);
+
+    // 2. Deterministic seed 0 forces a multi-entry collision chain in bucket 0 so
+    //    we exercise O(1) doubly-linked unlink across head, middle, and tail evictions.
+    var forced = Cache.initWithSeed(allocator, 0);
+    defer forced.deinit();
+    for (colliding[0..4]) |k| {
+        var lease = forced.adopt(k, "g", try compileOwned(allocator, "a"));
+        lease.release();
+    }
+    // Fill remaining slots and trigger eviction recycling of the colliding chain.
+    var filler_keys: [Cache.capacity][4]u8 = undefined;
+    for (&filler_keys, 0..) |*fk, i| {
+        std.mem.writeInt(u32, fk, @intCast(i + 1000), .little);
+        const owned = try forced.ownerForMiss();
+        const ca = owned.compileAllocator();
+        const prog = try ca.create(Regex);
+        prog.* = try Regex.compileWithFlags(ca, "a", .{ .ecmascript = true });
+        owned.publish(prog);
+        var lease = forced.adopt(fk, "", owned);
+        lease.release();
+    }
+    for (&filler_keys) |*fk| {
+        var hit = forced.acquire(fk, "").?;
+        hit.release();
+    }
+
+    // 3. Oversized compile_arena and matcher_arena (> 64 KiB) are capped on reset().
+    const big = try compileOwned(allocator, "a");
+    defer big.deinit();
+    const spike_compile = try big.compile_arena.allocator().alloc(u8, 128 * 1024);
+    @memset(spike_compile, 1);
+    const spike_matcher = try big.matcher_arena.allocator().alloc(u8, 128 * 1024);
+    @memset(spike_matcher, 2);
+    try std.testing.expect(big.compile_arena.queryCapacity() > 64 * 1024);
+    try std.testing.expect(big.matcher_arena.queryCapacity() > 64 * 1024);
+    big.reset();
+    try std.testing.expect(big.compile_arena.queryCapacity() <= 64 * 1024);
+    try std.testing.expect(big.matcher_arena.queryCapacity() <= 64 * 1024);
 }
