@@ -152,7 +152,7 @@ fn allocKindFor(kind: optimizer.ValueKind) ?AllocKind {
 
 /// Follow SSA initializer chains (`init_prop`, `array_append`) back to the
 /// originating allocation node (`new_object`, `new_array`, `make_closure`).
-fn originAlloc(nodes: []const optimizer.ValueNode, start_id: optimizer.ValueId) ?optimizer.ValueId {
+pub fn originAlloc(nodes: []const optimizer.ValueNode, start_id: optimizer.ValueId) ?optimizer.ValueId {
     var cur = start_id;
     var steps: usize = 0;
     while (cur < nodes.len and steps < nodes.len) : (steps += 1) {
@@ -167,6 +167,18 @@ fn originAlloc(nodes: []const optimizer.ValueNode, start_id: optimizer.ValueId) 
         }
     }
     return null;
+}
+
+fn constantArrayIndex(nodes: []const optimizer.ValueNode, id: optimizer.ValueId) ?u32 {
+    if (id >= nodes.len) return null;
+    const node = nodes[id];
+    if (node.kind != .constant) return null;
+    const v = RuntimeValue.fromRawBits(node.immediate);
+    if (v.kind() != .number) return null;
+    const f = v.asNum();
+    if (!std.math.isFinite(f) or @trunc(f) != f or f < 0 or f > @as(f64, @floatFromInt(std.math.maxInt(u32))))
+        return null;
+    return @intFromFloat(f);
 }
 
 /// Analyze a verified `optimizer.Plan` and compute per-node escape states,
@@ -223,6 +235,38 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
                 // `lhs` = target array; `rhs` = appended element (escapes if `lhs` escapes!).
                 if (node.lhs < n_nodes and node.rhs < n_nodes) {
                     try dep_edges.append(allocator, .{ .from = canonical_id[node.lhs], .to = canonical_id[node.rhs] });
+                }
+            },
+            .get_index => {
+                // Constant non-negative index read from a fresh `new_array` does not
+                // escape the array; any dynamic index or non-array receiver fails closed.
+                const recv_ok = node.lhs < n_nodes and nodes[canonical_id[node.lhs]].kind == .new_array;
+                if (recv_ok and constantArrayIndex(nodes, node.rhs) != null) {
+                    // Valid scalar-replaceable array element read.
+                } else {
+                    for ([_]optimizer.ValueId{ node.lhs, node.rhs }) |op_id| {
+                        if (op_id != optimizer.ValueNode.none and op_id < n_nodes) {
+                            const cid = canonical_id[op_id];
+                            states[cid] = .global_escape;
+                            scalar_ok[cid] = false;
+                        }
+                    }
+                }
+            },
+            .set_index => {
+                // Constant non-negative index write to a fresh `new_array` propagates
+                // escape to the stored value without escaping the array itself.
+                const recv_ok = node.lhs < n_nodes and nodes[canonical_id[node.lhs]].kind == .new_array;
+                if (recv_ok and constantArrayIndex(nodes, node.rhs) != null and node.third < n_nodes) {
+                    try dep_edges.append(allocator, .{ .from = canonical_id[node.lhs], .to = canonical_id[node.third] });
+                } else {
+                    for ([_]optimizer.ValueId{ node.lhs, node.rhs, node.third }) |op_id| {
+                        if (op_id != optimizer.ValueNode.none and op_id < n_nodes) {
+                            const cid = canonical_id[op_id];
+                            states[cid] = .global_escape;
+                            scalar_ok[cid] = false;
+                        }
+                    }
                 }
             },
             .new_object, .new_array, .make_closure, .block_argument => {},

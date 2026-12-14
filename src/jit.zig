@@ -17,6 +17,7 @@ const executable_memory = @import("jit/executable_memory.zig");
 pub const licm = @import("jit/licm.zig");
 const native_observability = @import("jit/native_observability.zig");
 pub const representation = @import("jit/representation.zig");
+pub const scalar_replacement = @import("jit/scalar_replacement.zig");
 
 pub const CodeCache = code_cache.CodeCache;
 pub const CodeCacheConfig = code_cache.Config;
@@ -70,6 +71,7 @@ test {
     _ = @import("jit/compiler_x86_64.zig");
     _ = @import("jit/optimizer_x86_64.zig");
     _ = @import("jit/representation.zig");
+    _ = @import("jit/scalar_replacement.zig");
 }
 
 pub const ExecutableMemoryProfile = executable_memory.Profile;
