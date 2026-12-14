@@ -3085,6 +3085,89 @@ const OptCompiler = struct {
         }
     }
 
+    const MagicU64 = struct {
+        multiplier: u64,
+        shift: u7, // 0..63 when !add_indicator, 1..64 when add_indicator
+        add_indicator: bool,
+    };
+
+    /// Granlund-Montgomery / Hacker's Delight (2nd ed., Fig. 10-2) pure-u64
+    /// exact unsigned 64-bit reciprocal multiplier for any non-power-of-2 `d >= 3`.
+    fn computeMagicU64(d: u64) MagicU64 {
+        std.debug.assert(d >= 3 and !std.math.isPowerOfTwo(d));
+        const two63: u64 = 1 << 63;
+        const nc: u64 = std.math.maxInt(u64) - ((0 -% d) % d);
+        var p: u8 = 63;
+        var q1: u64 = two63 / nc;
+        var r1: u64 = two63 - q1 * nc;
+        var q2: u64 = (two63 - 1) / d;
+        var r2: u64 = (two63 - 1) - q2 * d;
+        var add_indicator = false;
+        while (true) {
+            p += 1;
+            if (r1 >= nc - r1) {
+                q1 = 2 *% q1 +% 1;
+                r1 = 2 *% r1 -% nc;
+            } else {
+                q1 = 2 *% q1;
+                r1 = 2 *% r1;
+            }
+            if (r2 + 1 >= d - r2) {
+                if (q2 >= two63 - 1) add_indicator = true;
+                q2 = 2 *% q2 +% 1;
+                r2 = 2 *% r2 +% 1 -% d;
+            } else {
+                if (q2 >= two63) add_indicator = true;
+                q2 = 2 *% q2;
+                r2 = 2 *% r2 +% 1;
+            }
+            const delta: u64 = d - 1 - r2;
+            if (!(p < 128 and (q1 < delta or (q1 == delta and r1 == 0)))) break;
+        }
+        return .{
+            .multiplier = q2 +% 1,
+            .shift = @intCast(p - 64),
+            .add_indicator = add_indicator,
+        };
+    }
+
+    /// Granlund-Montgomery / Hacker's Delight (2nd ed., Fig. 10-1) exact signed
+    /// 32-bit or 64-bit reciprocal multiplier for any `|d| >= 2` with `d != minInt(T)`.
+    fn computeMagicSigned(comptime T: type, d: T) struct { multiplier: T, shift: std.math.Log2Int(T) } {
+        const W = @bitSizeOf(T);
+        const U = if (T == i32) u32 else u64;
+        std.debug.assert(d != 0 and d != 1 and d != -1 and d != std.math.minInt(T));
+        const two_wm1: U = @as(U, 1) << (W - 1);
+        const ad: U = @intCast(@abs(d));
+        const t: U = two_wm1 +% (@as(U, @bitCast(d)) >> (W - 1));
+        const anc: U = t - 1 - (t % ad);
+        var p: u8 = W - 1;
+        var q1: U = two_wm1 / anc;
+        var r1: U = two_wm1 - q1 * anc;
+        var q2: U = two_wm1 / ad;
+        var r2: U = two_wm1 - q2 * ad;
+        while (true) {
+            p += 1;
+            q1 = 2 *% q1;
+            r1 = 2 *% r1;
+            if (r1 >= anc) {
+                q1 +%= 1;
+                r1 -= anc;
+            }
+            q2 = 2 *% q2;
+            r2 = 2 *% r2;
+            if (r2 >= ad) {
+                q2 +%= 1;
+                r2 -= ad;
+            }
+            const delta: U = ad - r2;
+            if (!(q1 < delta or (q1 == delta and r1 == 0))) break;
+        }
+        const m_u: U = q2 +% 1;
+        const m: T = if (d < 0) -%@as(T, @bitCast(m_u)) else @bitCast(m_u);
+        return .{ .multiplier = m, .shift = @intCast(p - W) };
+    }
+
     fn emitDivRem32(self: *OptCompiler, op: types.Op, instrs: []const types.Instr, pc: *usize) OptError!void {
         const b = self.popItem();
         const a = self.popItem();
@@ -3205,8 +3288,46 @@ const OptCompiler = struct {
                     return;
                 }
 
+                if ((op == .i32_div_s or op == .i32_rem_s) and sb != -1 and sb != std.math.minInt(i32)) {
+                    // Granlund-Montgomery exact signed 32-bit reciprocal multiply (0 branches, 0 SDIV!).
+                    const magic = computeMagicSigned(i32, sb);
+                    const q_reg: u5 = if (op == .i32_div_s) dst else 9;
+                    try self.asm_.movImmediate64(9, @as(u32, @bitCast(magic.multiplier)));
+                    // SMULL X9, Wa, W9 (SMADDL X9, Wa, W9, XZR)
+                    try self.emit32(0x9b20_7c00 | (9 << 16) | (@as(u32, ar.reg) << 5) | 9);
+                    if (sb > 0 and magic.multiplier < 0) {
+                        // ASR X9, X9, #32; ADD W9, W9, Wa; [ASR W9, W9, #s]
+                        try self.emit32(0x9340_fc00 | (32 << 16) | (9 << 5) | 9);
+                        try self.emit32(0x0b00_0000 | (@as(u32, ar.reg) << 16) | (9 << 5) | 9);
+                        if (magic.shift > 0) {
+                            try self.emit32(0x1300_7c00 | (@as(u32, magic.shift) << 16) | (9 << 5) | 9);
+                        }
+                    } else if (sb < 0 and magic.multiplier > 0) {
+                        // ASR X9, X9, #32; SUB W9, W9, Wa; [ASR W9, W9, #s]
+                        try self.emit32(0x9340_fc00 | (32 << 16) | (9 << 5) | 9);
+                        try self.emit32(0x4b00_0000 | (@as(u32, ar.reg) << 16) | (9 << 5) | 9);
+                        if (magic.shift > 0) {
+                            try self.emit32(0x1300_7c00 | (@as(u32, magic.shift) << 16) | (9 << 5) | 9);
+                        }
+                    } else {
+                        // Fuse ASR #32 + ASR #s into a single 64-bit ASR #(32 + s)!
+                        const total_shift: u6 = @as(u6, 32) + magic.shift;
+                        try self.emit32(0x9340_fc00 | (@as(u32, total_shift) << 16) | (9 << 5) | 9);
+                    }
+                    // ADD Wq, W9, W9, LSR #31 (round toward zero for negative quotient; also zero-extends Xq)
+                    try self.emit32(@as(u32, 0x0b40_0000) | (9 << 16) | (31 << 10) | (9 << 5) | q_reg);
+                    if (op == .i32_rem_s) {
+                        try self.asm_.movImmediate64(10, bv);
+                        // MSUB Wd, W9, W10, Wa => Wa - q * d
+                        try self.emit32(0x1b00_8000 | (10 << 16) | (@as(u32, ar.reg) << 10) | (9 << 5) | dst);
+                    }
+                    if (ar.owned and ar.reg != dst) self.freeReg(ar.reg);
+                    if (fused_local != null) pc.* += 1 else try self.pushItem(.{ .reg = dst });
+                    return;
+                }
+
                 if ((op == .i32_div_s or op == .i32_rem_s) and sb != -1) {
-                    // Non-zero, non-(-1) signed constant: elide BOTH div-by-zero and INT_MIN/-1 guards!
+                    // sb == minInt(i32): elide BOTH div-by-zero and INT_MIN/-1 guards.
                     try self.asm_.movImmediate64(10, bv);
                     if (op == .i32_div_s) {
                         try self.emit32(0x1ac0_0c00 | (10 << 16) | (@as(u32, ar.reg) << 5) | dst); // SDIV Wd
@@ -3367,13 +3488,63 @@ const OptCompiler = struct {
                     return;
                 }
 
-                if (op == .i64_div_u or op == .i64_rem_u) {
-                    // Non-zero unsigned constant: elide CBZ guard.
-                    try self.asm_.movImmediate64(10, bv);
-                    if (op == .i64_div_u) {
-                        try self.emit32(0x9ac0_0800 | (10 << 16) | (@as(u32, ar.reg) << 5) | dst);
+                if ((op == .i64_div_u or op == .i64_rem_u) and bv >= 3) {
+                    // Granlund-Montgomery exact unsigned 64-bit reciprocal multiply via UMULH (0 branches, 0 UDIV!).
+                    const magic = computeMagicU64(bv);
+                    const q_reg: u5 = if (op == .i64_div_u) dst else 9;
+                    try self.asm_.movImmediate64(9, magic.multiplier);
+                    if (!magic.add_indicator) {
+                        if (magic.shift == 0) {
+                            // UMULH Xq, Xa, X9
+                            try self.emit32(0x9bc0_7c00 | (9 << 16) | (@as(u32, ar.reg) << 5) | q_reg);
+                        } else {
+                            // UMULH X9, Xa, X9; LSR Xq, X9, #shift
+                            try self.emit32(0x9bc0_7c00 | (9 << 16) | (@as(u32, ar.reg) << 5) | 9);
+                            const sh: u6 = @intCast(magic.shift);
+                            try self.emit32(0xd340_fc00 | (@as(u32, sh) << 16) | (9 << 5) | q_reg);
+                        }
                     } else {
-                        try self.emit32(0x9ac0_0800 | (10 << 16) | (@as(u32, ar.reg) << 5) | 9);
+                        // t = UMULH(a, m); q = (t + ((a - t) >> 1)) >> (shift - 1)
+                        try self.emit32(0x9bc0_7c00 | (9 << 16) | (@as(u32, ar.reg) << 5) | 9); // UMULH X9, Xa, X9
+                        try self.emit32(0xcb00_0000 | (9 << 16) | (@as(u32, ar.reg) << 5) | 10); // SUB X10, Xa, X9
+                        try self.emit32(0x8b40_0000 | (10 << 16) | (1 << 10) | (9 << 5) | 9); // ADD X9, X9, X10, LSR #1
+                        if (magic.shift > 1) {
+                            const sh: u6 = @intCast(magic.shift - 1);
+                            try self.emit32(0xd340_fc00 | (@as(u32, sh) << 16) | (9 << 5) | q_reg); // LSR Xq, X9, #(shift-1)
+                        } else if (q_reg != 9) {
+                            try self.asm_.moveRegister64(q_reg, 9);
+                        }
+                    }
+                    if (op == .i64_rem_u) {
+                        try self.asm_.movImmediate64(10, bv);
+                        // MSUB Xd, X9, X10, Xa => Xa - q * d
+                        try self.emit32(0x9b00_8000 | (10 << 16) | (@as(u32, ar.reg) << 10) | (9 << 5) | dst);
+                    }
+                    if (ar.owned and ar.reg != dst) self.freeReg(ar.reg);
+                    if (fused_local != null) pc.* += 1 else try self.pushItem(.{ .reg = dst });
+                    return;
+                }
+
+                if ((op == .i64_div_s or op == .i64_rem_s) and sb != -1 and sb != std.math.minInt(i64)) {
+                    // Granlund-Montgomery exact signed 64-bit reciprocal multiply via SMULH (0 branches, 0 SDIV!).
+                    const magic = computeMagicSigned(i64, sb);
+                    const q_reg: u5 = if (op == .i64_div_s) dst else 9;
+                    try self.asm_.movImmediate64(9, @bitCast(magic.multiplier));
+                    // SMULH X9, Xa, X9
+                    try self.emit32(0x9b40_7c00 | (9 << 16) | (@as(u32, ar.reg) << 5) | 9);
+                    if (sb > 0 and magic.multiplier < 0) {
+                        try self.emit32(0x8b00_0000 | (@as(u32, ar.reg) << 16) | (9 << 5) | 9); // ADD X9, X9, Xa
+                    } else if (sb < 0 and magic.multiplier > 0) {
+                        try self.emit32(0xcb00_0000 | (@as(u32, ar.reg) << 16) | (9 << 5) | 9); // SUB X9, X9, Xa
+                    }
+                    if (magic.shift > 0) {
+                        try self.emit32(0x9340_fc00 | (@as(u32, magic.shift) << 16) | (9 << 5) | 9); // ASR X9, X9, #s
+                    }
+                    // ADD Xq, X9, X9, LSR #63 (round toward zero for negative quotient)
+                    try self.emit32(@as(u32, 0x8b40_0000) | (9 << 16) | (63 << 10) | (9 << 5) | q_reg);
+                    if (op == .i64_rem_s) {
+                        try self.asm_.movImmediate64(10, bv);
+                        // MSUB Xd, X9, X10, Xa => Xa - q * d
                         try self.emit32(0x9b00_8000 | (10 << 16) | (@as(u32, ar.reg) << 10) | (9 << 5) | dst);
                     }
                     if (ar.owned and ar.reg != dst) self.freeReg(ar.reg);
@@ -3382,7 +3553,7 @@ const OptCompiler = struct {
                 }
 
                 if (sb != -1) {
-                    // Non-zero, non-(-1) signed constant: elide BOTH guards!
+                    // sb == minInt(i64): elide BOTH guards.
                     try self.asm_.movImmediate64(10, bv);
                     if (op == .i64_div_s) {
                         try self.emit32(0x9ac0_0c00 | (10 << 16) | (@as(u32, ar.reg) << 5) | dst);
@@ -3737,4 +3908,198 @@ pub fn compileFunction(
         .used_optimizer = cc.used_optimizer,
         .unwind = cc.unwind,
     };
+}
+
+test "wasm optimize aarch64: 64-bit UMULH unsigned & 32/64-bit SMULL/SMULH signed magic div/rem exactness (#1195)" {
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const exec = @import("exec.zig");
+    const alloc = std.testing.allocator;
+
+    const H = struct {
+        fn uleb(out: *std.ArrayList(u8), a: std.mem.Allocator, val: usize) !void {
+            var v = val;
+            while (true) {
+                var b: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) b |= 0x80;
+                try out.append(a, b);
+                if (v == 0) break;
+            }
+        }
+        fn sleb32(out: *std.ArrayList(u8), a: std.mem.Allocator, val: i32) !void {
+            var v = val;
+            while (true) {
+                var b: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                const done = (v == 0 and (b & 0x40) == 0) or (v == -1 and (b & 0x40) != 0);
+                if (!done) b |= 0x80;
+                try out.append(a, b);
+                if (done) break;
+            }
+        }
+        fn sleb64(out: *std.ArrayList(u8), a: std.mem.Allocator, val: i64) !void {
+            var v = val;
+            while (true) {
+                var b: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                const done = (v == 0 and (b & 0x40) == 0) or (v == -1 and (b & 0x40) != 0);
+                if (!done) b |= 0x80;
+                try out.append(a, b);
+                if (done) break;
+            }
+        }
+        fn sec(out: *std.ArrayList(u8), a: std.mem.Allocator, id: u8, payload: []const u8) !void {
+            try out.append(a, id);
+            try uleb(out, a, payload.len);
+            try out.appendSlice(a, payload);
+        }
+    };
+
+    const u64_divs = [_]u64{
+        3, 5, 6, 7, 9, 10, 11, 13, 100, 1000, 1_000_000_007,
+        0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0001,
+        0xffff_ffff_ffff_fffe, 0xffff_ffff_ffff_ffff,
+    };
+    const s32_divs = [_]i32{
+        -2147483647, -1_000_000_007, -100, -10, -8, -7, -4, -3, -2,
+        3, 5, 6, 7, 9, 10, 11, 13, 100, 1_000_000_007, 2147483647,
+    };
+    const s64_divs = [_]i64{
+        -9223372036854775807, -1_000_000_007, -100, -10, -8, -7, -4, -3, -2,
+        3, 5, 6, 7, 9, 10, 11, 13, 100, 1_000_000_007, 9223372036854775807,
+    };
+
+    const total_funcs = u64_divs.len * 2 + s32_divs.len * 2 + s64_divs.len * 2;
+
+    var wasm: std.ArrayList(u8) = .empty;
+    defer wasm.deinit(alloc);
+    try wasm.appendSlice(alloc, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    // Type 0: (i64) -> i64; Type 1: (i32) -> i32
+    try H.sec(&wasm, alloc, 1, &.{ 2, 0x60, 1, 0x7e, 1, 0x7e, 0x60, 1, 0x7f, 1, 0x7f });
+
+    var func_sec: std.ArrayList(u8) = .empty;
+    defer func_sec.deinit(alloc);
+    try H.uleb(&func_sec, alloc, total_funcs);
+    for (0..u64_divs.len * 2) |_| try func_sec.append(alloc, 0);
+    for (0..s32_divs.len * 2) |_| try func_sec.append(alloc, 1);
+    for (0..s64_divs.len * 2) |_| try func_sec.append(alloc, 0);
+    try H.sec(&wasm, alloc, 3, func_sec.items);
+
+    var code_sec: std.ArrayList(u8) = .empty;
+    defer code_sec.deinit(alloc);
+    try H.uleb(&code_sec, alloc, total_funcs);
+
+    for (u64_divs) |d| {
+        inline for (.{ @as(u8, 0x80), @as(u8, 0x82) }) |op_byte| {
+            var b: std.ArrayList(u8) = .empty;
+            defer b.deinit(alloc);
+            try b.appendSlice(alloc, &.{ 0, 0x20, 0, 0x42 });
+            try H.sleb64(&b, alloc, @bitCast(d));
+            try b.appendSlice(alloc, &.{ op_byte, 0x0b });
+            try H.uleb(&code_sec, alloc, b.items.len);
+            try code_sec.appendSlice(alloc, b.items);
+        }
+    }
+    for (s32_divs) |d| {
+        inline for (.{ @as(u8, 0x6d), @as(u8, 0x6f) }) |op_byte| {
+            var b: std.ArrayList(u8) = .empty;
+            defer b.deinit(alloc);
+            try b.appendSlice(alloc, &.{ 0, 0x20, 0, 0x41 });
+            try H.sleb32(&b, alloc, d);
+            try b.appendSlice(alloc, &.{ op_byte, 0x0b });
+            try H.uleb(&code_sec, alloc, b.items.len);
+            try code_sec.appendSlice(alloc, b.items);
+        }
+    }
+    for (s64_divs) |d| {
+        inline for (.{ @as(u8, 0x7f), @as(u8, 0x81) }) |op_byte| {
+            var b: std.ArrayList(u8) = .empty;
+            defer b.deinit(alloc);
+            try b.appendSlice(alloc, &.{ 0, 0x20, 0, 0x42 });
+            try H.sleb64(&b, alloc, d);
+            try b.appendSlice(alloc, &.{ op_byte, 0x0b });
+            try H.uleb(&code_sec, alloc, b.items.len);
+            try code_sec.appendSlice(alloc, b.items);
+        }
+    }
+    try H.sec(&wasm, alloc, 10, code_sec.items);
+
+    var diag = types.Diagnostic{};
+    const mod = try decode.decode(alloc, wasm.items, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    // 1. Verify zero UDIV/SDIV instructions are emitted in any of the 110 functions!
+    for (0..total_funcs) |fi| {
+        var cc = try compileAArch64Code(alloc, mod, false, @intCast(fi), false);
+        defer cc.deinit();
+        var off: usize = 0;
+        while (off + 4 <= cc.code.len) : (off += 4) {
+            const insn = std.mem.readInt(u32, cc.code[off..][0..4], .little);
+            // UDIV/SDIV 32/64-bit: (insn & 0x7fe0_f800) == 0x1ac0_0800
+            try std.testing.expect((insn & 0x7fe0_f800) != 0x1ac0_0800);
+        }
+    }
+
+    if (!baseline.supported) return;
+
+    // 2. Execute live on AArch64 hardware and diff bit-for-bit against portable interpreter!
+    const ref_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, ref_inst);
+    ref_inst.enable_native_baseline = false;
+
+    const opt_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, opt_inst);
+    opt_inst.enable_native_baseline = true;
+    opt_inst.enable_native_optimize = true;
+
+    const u64_vals = [_]u64{
+        0, 1, 2, 3, 7, 10, 99, 1000, 1_000_000_007,
+        0x7fff_ffff_ffff_fffe, 0x7fff_ffff_ffff_ffff,
+        0x8000_0000_0000_0000, 0x8000_0000_0000_0001,
+        0xffff_ffff_ffff_fffe, 0xffff_ffff_ffff_ffff,
+    };
+    const s32_vals = [_]i32{
+        std.math.minInt(i32), std.math.minInt(i32) + 1, -1_000_000_007,
+        -100, -10, -7, -3, -2, -1, 0, 1, 2, 3, 7, 10, 100,
+        1_000_000_007, std.math.maxInt(i32) - 1, std.math.maxInt(i32),
+    };
+    const s64_vals = [_]i64{
+        std.math.minInt(i64), std.math.minInt(i64) + 1, -1_000_000_007,
+        -100, -10, -7, -3, -2, -1, 0, 1, 2, 3, 7, 10, 100,
+        1_000_000_007, std.math.maxInt(i64) - 1, std.math.maxInt(i64),
+    };
+
+    var ref_out = [_]u64{0};
+    var opt_out = [_]u64{0};
+    var fi: u32 = 0;
+
+    for (0..u64_divs.len * 2) |_| {
+        for (u64_vals) |v| {
+            try exec.invoke(ref_inst, fi, &.{v}, &ref_out, &diag);
+            try exec.invoke(opt_inst, fi, &.{v}, &opt_out, &diag);
+            try std.testing.expectEqual(ref_out[0], opt_out[0]);
+        }
+        fi += 1;
+    }
+    for (0..s32_divs.len * 2) |_| {
+        for (s32_vals) |v| {
+            const arg: u64 = @as(u32, @bitCast(v));
+            try exec.invoke(ref_inst, fi, &.{arg}, &ref_out, &diag);
+            try exec.invoke(opt_inst, fi, &.{arg}, &opt_out, &diag);
+            try std.testing.expectEqual(ref_out[0], opt_out[0]);
+        }
+        fi += 1;
+    }
+    for (0..s64_divs.len * 2) |_| {
+        for (s64_vals) |v| {
+            const arg: u64 = @bitCast(v);
+            try exec.invoke(ref_inst, fi, &.{arg}, &ref_out, &diag);
+            try exec.invoke(opt_inst, fi, &.{arg}, &opt_out, &diag);
+            try std.testing.expectEqual(ref_out[0], opt_out[0]);
+        }
+        fi += 1;
+    }
+    try std.testing.expectEqual(@as(u32, @intCast(total_funcs)), opt_inst.nativeBaselineStats().optimized_functions);
 }
