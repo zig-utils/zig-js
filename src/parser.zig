@@ -660,16 +660,19 @@ fn SecureStringMapUnmanaged(comptime Value: type) type {
         }
 
         fn get(self: *const Self, key: []const u8) ?Value {
+            if (self.index.size == 0) return null;
             const context = self.state.context orelse return null;
             return self.index.getContext(key, context);
         }
 
         fn getPtr(self: *Self, key: []const u8) ?*Value {
+            if (self.index.size == 0) return null;
             const context = self.state.context orelse return null;
             return self.index.getPtrContext(key, context);
         }
 
         fn contains(self: *const Self, key: []const u8) bool {
+            if (self.index.size == 0) return false;
             const context = self.state.context orelse return false;
             return self.index.containsContext(key, context);
         }
@@ -679,6 +682,7 @@ fn SecureStringMapUnmanaged(comptime Value: type) type {
         /// there is nothing to remove and no reason to mint a key for the
         /// attempt. Returns whether the key was present.
         fn remove(self: *Self, key: []const u8) bool {
+            if (self.index.size == 0) return false;
             const context = self.state.context orelse return false;
             return self.index.removeContext(key, context);
         }
@@ -726,16 +730,19 @@ fn SecureIdentityMapUnmanaged(comptime Value: type) type {
         }
 
         fn contains(self: *const Self, state: *const SecureHashState, identity: usize) bool {
+            if (self.index.size == 0) return false;
             const root_context = state.context orelse return false;
             return self.index.containsContext(identity, .{ .seed = root_context.seed });
         }
 
         fn get(self: *const Self, state: *const SecureHashState, identity: usize) ?Value {
+            if (self.index.size == 0) return null;
             const root_context = state.context orelse return null;
             return self.index.getContext(identity, .{ .seed = root_context.seed });
         }
 
         fn remove(self: *Self, state: *const SecureHashState, identity: usize) bool {
+            if (self.index.size == 0) return false;
             const root_context = state.context orelse return false;
             return self.index.removeContext(identity, .{ .seed = root_context.seed });
         }
@@ -1197,10 +1204,11 @@ pub const Parser = struct {
     /// Source slice from the start position of the token at `start_pos` through
     /// the end of the most recently consumed token (`self.pos - 1`). Used to
     /// capture a function's exact definition text for `Function.prototype.toString`.
-    fn sourceFrom(self: *Parser, start_pos: usize) []const u8 {
+    inline fn sourceFrom(self: *Parser, start_pos: usize) []const u8 {
         if (self.source.len == 0 or self.pos == 0) return "";
-        const lo = self.tokenAt(start_pos).pos;
-        const hi = self.tokenAt(self.pos - 1).end;
+        const last_idx = self.pos - 1;
+        const lo = if (start_pos < self.tokens.items.len) self.tokens.items[start_pos].pos else self.tokenAt(start_pos).pos;
+        const hi = if (last_idx < self.tokens.items.len) self.tokens.items[last_idx].end else self.tokenAt(last_idx).end;
         if (lo > hi or hi > self.source.len) return "";
         return self.source[lo..hi];
     }
@@ -1296,7 +1304,12 @@ pub const Parser = struct {
         self.html_comment_offset = self.lexer.htmlCommentOffset();
     }
 
-    fn tokenAt(self: *Parser, index: usize) Token {
+    inline fn tokenAt(self: *Parser, index: usize) Token {
+        if (index < self.tokens.items.len) return self.tokens.items[index];
+        return self.tokenAtSlow(index);
+    }
+
+    fn tokenAtSlow(self: *Parser, index: usize) Token {
         self.ensureToken(index);
         if (index < self.tokens.items.len) return self.tokens.items[index];
         return .{
@@ -3071,9 +3084,9 @@ pub const Parser = struct {
 
     fn parseStatement(self: *Parser) ParseError!*Node {
         try self.checkNesting();
-        const token = self.cur();
+        const token = self.current_token;
         const is_debugger = token.kind == .identifier and
-            std.mem.eql(u8, token.text, "debugger") and !token.escaped_identifier;
+            token.keyword == .debugger and !token.escaped_identifier;
         // Capture at entry: nested statements complete first, but statement entry
         // offsets are monotonic even when a production speculatively rewinds.
         const location = try self.statementLocationAt(token.pos);
@@ -4727,171 +4740,195 @@ pub const Parser = struct {
 
     fn parseAssignment(self: *Parser) ParseError!*Node {
         try self.checkNesting();
-        // `yield` is an AssignmentExpression-level production inside generators.
-        if (self.in_generator and isKeyword(self.cur(), "yield")) return self.parseYield();
-        // Async arrows: `async x => ...` and `async (a, b) => ...`. (`async` here
-        // is a contextual keyword; a `=>` must follow its parameter list.)
-        // An escaped `async` (`async`) is never the contextual keyword, so it
-        // cannot begin an async arrow; a LineTerminator after `async` also breaks
-        // the `async [no LineTerminator here] ArrowParameters` form (`async\n(x)=>`
-        // is a call, not an arrow).
-        if (isKeyword(self.cur(), "async") and !self.cur().escaped_identifier and self.noNewlineBefore(1)) {
-            const start = self.pos;
-            if (self.peekKind(1) == .identifier and self.peekKind(2) == .arrow and
-                !isAlwaysReservedBinding(self.tokens.items[self.pos + 1].text) and
-                !(self.strict and isStrictReservedBinding(self.tokens.items[self.pos + 1].text)))
-            {
-                _ = self.advance(); // async
-                const param_token = self.advance();
-                const param = param_token.text;
-                // An async arrow's parameter is [+Await]: `await` is reserved.
-                if (std.mem.eql(u8, param, "await")) return self.failWithToken(.async_parameter_await, param_token);
-                const params = try self.arena.dupe(ast.Param, &.{.{ .name = param }});
-                return self.parseArrowBody(params, true, start, false);
-            }
-            if (self.peekKind(1) == .lparen and try self.arrowAheadAt(self.pos + 1)) {
-                _ = self.advance(); // async
-                var uses_direct_eval_in_parameters = false;
-                const saved_direct_eval_use = self.current_direct_eval_use;
-                self.current_direct_eval_use = &uses_direct_eval_in_parameters;
-                const params = try self.parseAsyncArrowParams();
-                self.current_direct_eval_use = saved_direct_eval_use;
-                if (uses_direct_eval_in_parameters) {
-                    if (saved_direct_eval_use) |use| use.* = true;
+        switch (self.current_token.kind) {
+            .identifier => {
+                // `yield` is an AssignmentExpression-level production inside generators.
+                if (self.in_generator and self.current_token.keyword == .yield) return self.parseYield();
+                // Async arrows: `async x => ...` and `async (a, b) => ...`. (`async` here
+                // is a contextual keyword; a `=>` must follow its parameter list.)
+                // An escaped `async` (`async`) is never the contextual keyword, so it
+                // cannot begin an async arrow; a LineTerminator after `async` also breaks
+                // the `async [no LineTerminator here] ArrowParameters` form (`async\n(x)=>`
+                // is a call, not an arrow).
+                if (self.current_token.keyword == .async and !self.current_token.escaped_identifier and self.noNewlineBefore(1)) {
+                    const start = self.pos;
+                    if (self.peekKind(1) == .identifier and self.peekKind(2) == .arrow and
+                        !bindingKeywordClassForTag(self.tokens.items[self.pos + 1].keyword).always_reserved and
+                        !(self.strict and bindingKeywordClassForTag(self.tokens.items[self.pos + 1].keyword).strict_reserved))
+                    {
+                        _ = self.advance(); // async
+                        const param_token = self.advance();
+                        const param = param_token.text;
+                        // An async arrow's parameter is [+Await]: `await` is reserved.
+                        if (param_token.keyword == .await) return self.failWithToken(.async_parameter_await, param_token);
+                        const params = try self.arena.dupe(ast.Param, &.{.{ .name = param }});
+                        return self.parseArrowBody(params, true, start, false);
+                    }
+                    if (self.peekKind(1) == .lparen and try self.arrowAheadAt(self.pos + 1)) {
+                        _ = self.advance(); // async
+                        var uses_direct_eval_in_parameters = false;
+                        const saved_direct_eval_use = self.current_direct_eval_use;
+                        self.current_direct_eval_use = &uses_direct_eval_in_parameters;
+                        const params = try self.parseAsyncArrowParams();
+                        self.current_direct_eval_use = saved_direct_eval_use;
+                        if (uses_direct_eval_in_parameters) {
+                            if (saved_direct_eval_use) |use| use.* = true;
+                        }
+                        return self.parseArrowBody(params, true, start, uses_direct_eval_in_parameters);
+                    }
                 }
-                return self.parseArrowBody(params, true, start, uses_direct_eval_in_parameters);
-            }
-        }
-        // Arrow functions: `x => ...` and `(a, b) => ...`.
-        if (self.check(.identifier) and self.peekKind(1) == .arrow) {
-            const start = self.pos;
-            // No LineTerminator is allowed between the parameter and `=>`
-            // (the `[no LineTerminator here]` ASI restriction): `x \n => x` is a
-            // SyntaxError. The single binding must also be a legal name (not
-            // `eval`/`arguments`/a reserved word in the current strict/[Yield,
-            // Await] context).
-            if (!self.noNewlineBefore(1)) return self.failWithToken(.unexpected_token, self.tokenAt(self.pos + 1));
-            const param_token = self.advance();
-            const param = param_token.text;
-            if (self.isForbiddenBindingName(param))
-                return self.failWithToken(self.parameterForbiddenReason(.arrow_parameter_keyword, param), param_token);
-            const params = try self.arena.dupe(ast.Param, &.{.{ .name = param }});
-            return self.parseArrowBody(params, false, start, false);
-        }
-        if (self.check(.lparen) and try self.arrowAhead()) {
-            const start = self.pos;
-            var uses_direct_eval_in_parameters = false;
-            const saved_direct_eval_use = self.current_direct_eval_use;
-            self.current_direct_eval_use = &uses_direct_eval_in_parameters;
-            const params = try self.parseParamListWithSuspensionDiagnostic(.arrow_cover);
-            self.current_direct_eval_use = saved_direct_eval_use;
-            if (uses_direct_eval_in_parameters) {
-                if (saved_direct_eval_use) |use| use.* = true;
-            }
-            // An arrow inherits [Yield]/[Await], so a YieldExpression (in a
-            // generator) or AwaitExpression (in an async function/module) among
-            // its parameter defaults is an early error: `function* g(){ (x =
-            // yield) => {}; }`.
-            if (self.in_generator or self.in_async or self.module) {
-                try self.forbidYieldAwaitInParams(params, self.in_generator, self.in_async or self.module, .arrow_cover);
-            }
-            return self.parseArrowBody(params, false, start, uses_direct_eval_in_parameters);
+                // Arrow function: `x => ...`.
+                if (self.peekKind(1) == .arrow) {
+                    const start = self.pos;
+                    // No LineTerminator is allowed between the parameter and `=>`
+                    // (the `[no LineTerminator here]` ASI restriction): `x \n => x` is a
+                    // SyntaxError. The single binding must also be a legal name (not
+                    // `eval`/`arguments`/a reserved word in the current strict/[Yield,
+                    // Await] context).
+                    if (!self.noNewlineBefore(1)) return self.failWithToken(.unexpected_token, self.tokenAt(self.pos + 1));
+                    const param_token = self.advance();
+                    const param = param_token.text;
+                    if (self.isForbiddenBindingTag(param_token.keyword))
+                        return self.failWithToken(self.parameterForbiddenReason(.arrow_parameter_keyword, param), param_token);
+                    const params = try self.arena.dupe(ast.Param, &.{.{ .name = param }});
+                    return self.parseArrowBody(params, false, start, false);
+                }
+            },
+            .lparen => {
+                if (try self.arrowAhead()) {
+                    const start = self.pos;
+                    var uses_direct_eval_in_parameters = false;
+                    const saved_direct_eval_use = self.current_direct_eval_use;
+                    self.current_direct_eval_use = &uses_direct_eval_in_parameters;
+                    const params = try self.parseParamListWithSuspensionDiagnostic(.arrow_cover);
+                    self.current_direct_eval_use = saved_direct_eval_use;
+                    if (uses_direct_eval_in_parameters) {
+                        if (saved_direct_eval_use) |use| use.* = true;
+                    }
+                    // An arrow inherits [Yield]/[Await], so a YieldExpression (in a
+                    // generator) or AwaitExpression (in an async function/module) among
+                    // its parameter defaults is an early error: `function* g(){ (x =
+                    // yield) => {}; }`.
+                    if (self.in_generator or self.in_async or self.module) {
+                        try self.forbidYieldAwaitInParams(params, self.in_generator, self.in_async or self.module, .arrow_cover);
+                    }
+                    return self.parseArrowBody(params, false, start, uses_direct_eval_in_parameters);
+                }
+            },
+            else => {},
         }
 
         const expression_start = self.pos;
         const left = try self.parseConditional();
-        if (self.check(.assign)) {
-            // An array/object literal on the LHS is a destructuring pattern.
-            const target = switch (left.*) {
-                .identifier, .member, .super_member => left,
-                .call => if (!self.strict and isAnnexBCallAssignmentTarget(left)) left else return self.failWithReasonAt(.invalid_assignment, self.cur().pos),
-                .array_lit, .object_lit => self.litToPattern(left) catch |err| {
-                    if (err == ParseError.InvalidAssignmentTarget and
-                        (self.last_error_reason == .invalid_destructuring_assignment or self.last_error_reason == .invalid_assignment))
-                        self.last_error_offset = self.tokens.items[expression_start].pos;
-                    return err;
-                },
-                else => return self.failWithReasonAt(.invalid_assignment, self.cur().pos),
-            };
-            // Strict mode forbids assigning to `eval`/`arguments`.
-            if (self.strict and target.* == .identifier and isEvalOrArguments(target.identifier))
-                return self.failWithReasonAt(if (std.mem.eql(u8, target.identifier, "eval")) .strict_modify_eval else .strict_modify_arguments, self.tokens.items[expression_start].pos);
-            // A parenthesized LHS (`(f) = function(){}`) is not an IdentifierRef,
-            // so NamedEvaluation does not apply — the function stays anonymous.
-            const assign_pos = self.pos;
-            const lhs_paren = self.isParenWrapped(target) or
-                (target.* == .identifier and self.paren_assign_target_name != null and std.mem.eql(u8, target.identifier, self.paren_assign_target_name.?)) or
-                (target.* == .identifier and self.parenWrappedIdentifierBefore(assign_pos, target.identifier));
-            self.paren_assign_target_name = null;
-            _ = self.advance();
-            const value = try self.parseAssignment();
-            if (target.* == .identifier and !lhs_paren) nameAnon(value, target.identifier); // `f = function(){}`
-            if (target.* == .member) target.member.source = self.sourceFrom(expression_start);
-            return self.alloc(.{ .assign = .{ .target = target, .value = value, .target_parenthesized = lhs_paren } });
+        switch (self.current_token.kind) {
+            .assign => {
+                // An array/object literal on the LHS is a destructuring pattern.
+                const target = switch (left.*) {
+                    .identifier, .member, .super_member => left,
+                    .call => if (!self.strict and isAnnexBCallAssignmentTarget(left)) left else return self.failWithReasonAt(.invalid_assignment, self.cur().pos),
+                    .array_lit, .object_lit => self.litToPattern(left) catch |err| {
+                        if (err == ParseError.InvalidAssignmentTarget and
+                            (self.last_error_reason == .invalid_destructuring_assignment or self.last_error_reason == .invalid_assignment))
+                            self.last_error_offset = self.tokens.items[expression_start].pos;
+                        return err;
+                    },
+                    else => return self.failWithReasonAt(.invalid_assignment, self.cur().pos),
+                };
+                // Strict mode forbids assigning to `eval`/`arguments`.
+                if (self.strict and target.* == .identifier and isEvalOrArguments(target.identifier))
+                    return self.failWithReasonAt(if (std.mem.eql(u8, target.identifier, "eval")) .strict_modify_eval else .strict_modify_arguments, self.tokens.items[expression_start].pos);
+                // A parenthesized LHS (`(f) = function(){}`) is not an IdentifierRef,
+                // so NamedEvaluation does not apply — the function stays anonymous.
+                const assign_pos = self.pos;
+                const lhs_paren = self.isParenWrapped(target) or
+                    (target.* == .identifier and self.paren_assign_target_name != null and std.mem.eql(u8, target.identifier, self.paren_assign_target_name.?)) or
+                    (target.* == .identifier and self.parenWrappedIdentifierBefore(assign_pos, target.identifier));
+                self.paren_assign_target_name = null;
+                _ = self.advance();
+                const value = try self.parseAssignment();
+                if (target.* == .identifier and !lhs_paren) nameAnon(value, target.identifier); // `f = function(){}`
+                if (target.* == .member) target.member.source = self.sourceFrom(expression_start);
+                return self.alloc(.{ .assign = .{ .target = target, .value = value, .target_parenthesized = lhs_paren } });
+            },
+            // Compound assignment `a op= b` desugars to `a = a op b`.
+            .plus_eq,
+            .minus_eq,
+            .star_eq,
+            .slash_eq,
+            .percent_eq,
+            .star_star_eq,
+            .shl_eq,
+            .shr_eq,
+            .ushr_eq,
+            .amp_eq,
+            .pipe_eq,
+            .caret_eq,
+            => {
+                const op: ast.BinaryOp = switch (self.current_token.kind) {
+                    .plus_eq => .add,
+                    .minus_eq => .sub,
+                    .star_eq => .mul,
+                    .slash_eq => .div,
+                    .percent_eq => .mod,
+                    .star_star_eq => .pow,
+                    .shl_eq => .shl,
+                    .shr_eq => .shr,
+                    .ushr_eq => .ushr,
+                    .amp_eq => .bit_and,
+                    .pipe_eq => .bit_or,
+                    .caret_eq => .bit_xor,
+                    else => unreachable,
+                };
+                if (left.* != .identifier and left.* != .member and left.* != .super_member and
+                    (self.strict or !isAnnexBCallAssignmentTarget(left)))
+                    return self.failWithReasonAt(.invalid_assignment, self.cur().pos);
+                if (self.strict and left.* == .identifier and isEvalOrArguments(left.identifier))
+                    return self.failWithReasonAt(if (std.mem.eql(u8, left.identifier, "eval")) .strict_modify_eval else .strict_modify_arguments, self.tokens.items[expression_start].pos);
+                _ = self.advance();
+                const rhs = try self.parseAssignment();
+                return self.alloc(.{ .op_assign = .{ .target = left, .op = op, .value = rhs } });
+            },
+            // Logical assignment retains one LeftHandSide Reference across GetValue,
+            // the short-circuit decision, RHS evaluation, and possible PutValue.
+            .amp_amp_eq, .pipe_pipe_eq, .qq_eq => {
+                const op: ast.LogicalOp = switch (self.current_token.kind) {
+                    .amp_amp_eq => .@"and",
+                    .pipe_pipe_eq => .@"or",
+                    .qq_eq => .nullish,
+                    else => unreachable,
+                };
+                if (left.* != .identifier and left.* != .member and left.* != .super_member)
+                    return self.failWithReasonAt(.invalid_assignment, self.cur().pos);
+                if (self.strict and left.* == .identifier and isEvalOrArguments(left.identifier))
+                    return self.failWithReasonAt(if (std.mem.eql(u8, left.identifier, "eval")) .strict_modify_eval else .strict_modify_arguments, self.tokens.items[expression_start].pos);
+                // A parenthesized LHS (`(a) ||= function(){}`) is not an IdentifierRef,
+                // so NamedEvaluation does not apply (mirrors the plain-`=` check above).
+                const assign_pos = self.pos;
+                const lhs_paren = self.isParenWrapped(left) or
+                    (left.* == .identifier and self.paren_assign_target_name != null and std.mem.eql(u8, left.identifier, self.paren_assign_target_name.?)) or
+                    (left.* == .identifier and self.parenWrappedIdentifierBefore(assign_pos, left.identifier));
+                self.paren_assign_target_name = null;
+                _ = self.advance();
+                const rhs = try self.parseAssignment();
+                // NamedEvaluation: `a ||= function(){}` names the anonymous RHS "a".
+                if (left.* == .identifier and !lhs_paren) nameAnon(rhs, left.identifier);
+                return self.alloc(.{ .logical_assign = .{ .target = left, .op = op, .value = rhs } });
+            },
+            else => return left,
         }
-        // Compound assignment `a op= b` desugars to `a = a op b`.
-        const compound: ?ast.BinaryOp = switch (self.cur().kind) {
-            .plus_eq => .add,
-            .minus_eq => .sub,
-            .star_eq => .mul,
-            .slash_eq => .div,
-            .percent_eq => .mod,
-            .star_star_eq => .pow,
-            .shl_eq => .shl,
-            .shr_eq => .shr,
-            .ushr_eq => .ushr,
-            .amp_eq => .bit_and,
-            .pipe_eq => .bit_or,
-            .caret_eq => .bit_xor,
-            else => null,
-        };
-        if (compound) |op| {
-            if (left.* != .identifier and left.* != .member and left.* != .super_member and
-                (self.strict or !isAnnexBCallAssignmentTarget(left)))
-                return self.failWithReasonAt(.invalid_assignment, self.cur().pos);
-            if (self.strict and left.* == .identifier and isEvalOrArguments(left.identifier))
-                return self.failWithReasonAt(if (std.mem.eql(u8, left.identifier, "eval")) .strict_modify_eval else .strict_modify_arguments, self.tokens.items[expression_start].pos);
-            _ = self.advance();
-            const rhs = try self.parseAssignment();
-            return self.alloc(.{ .op_assign = .{ .target = left, .op = op, .value = rhs } });
-        }
-        // Logical assignment retains one LeftHandSide Reference across GetValue,
-        // the short-circuit decision, RHS evaluation, and possible PutValue.
-        const logassign: ?ast.LogicalOp = switch (self.cur().kind) {
-            .amp_amp_eq => .@"and",
-            .pipe_pipe_eq => .@"or",
-            .qq_eq => .nullish,
-            else => null,
-        };
-        if (logassign) |op| {
-            if (left.* != .identifier and left.* != .member and left.* != .super_member)
-                return self.failWithReasonAt(.invalid_assignment, self.cur().pos);
-            if (self.strict and left.* == .identifier and isEvalOrArguments(left.identifier))
-                return self.failWithReasonAt(if (std.mem.eql(u8, left.identifier, "eval")) .strict_modify_eval else .strict_modify_arguments, self.tokens.items[expression_start].pos);
-            // A parenthesized LHS (`(a) ||= function(){}`) is not an IdentifierRef,
-            // so NamedEvaluation does not apply (mirrors the plain-`=` check above).
-            const assign_pos = self.pos;
-            const lhs_paren = self.isParenWrapped(left) or
-                (left.* == .identifier and self.paren_assign_target_name != null and std.mem.eql(u8, left.identifier, self.paren_assign_target_name.?)) or
-                (left.* == .identifier and self.parenWrappedIdentifierBefore(assign_pos, left.identifier));
-            self.paren_assign_target_name = null;
-            _ = self.advance();
-            const rhs = try self.parseAssignment();
-            // NamedEvaluation: `a ||= function(){}` names the anonymous RHS "a".
-            if (left.* == .identifier and !lhs_paren) nameAnon(rhs, left.identifier);
-            return self.alloc(.{ .logical_assign = .{ .target = left, .op = op, .value = rhs } });
-        }
-        return left;
     }
 
-    fn peekKind(self: *Parser, ahead: usize) TokenKind {
-        return self.tokenAt(self.pos + ahead).kind;
+    inline fn peekKind(self: *Parser, ahead: usize) TokenKind {
+        const idx = self.pos + ahead;
+        if (idx < self.tokens.items.len) return self.tokens.items[idx].kind;
+        return self.tokenAtSlow(idx).kind;
     }
 
     /// True if the token `ahead` of the cursor is an identifier with text `word`
     /// (i.e. one of the contextual keywords the lexer emits as identifiers).
     inline fn peekIsKeyword(self: *Parser, ahead: usize, comptime word: []const u8) bool {
-        const t = self.tokenAt(self.pos + ahead);
+        const idx = self.pos + ahead;
+        const t = if (idx < self.tokens.items.len) self.tokens.items[idx] else self.tokenAtSlow(idx);
         return isKeyword(t, word);
     }
 
@@ -5403,7 +5440,7 @@ pub const Parser = struct {
         return self.alloc(.{ .function = fnode });
     }
 
-    fn parseConditional(self: *Parser) ParseError!*Node {
+    inline fn parseConditional(self: *Parser) ParseError!*Node {
         const cond = try self.parseBinary(0);
         if (self.match(.question)) {
             // The consequent of `?:` is always `[+In]`; the alternate inherits the
@@ -5419,50 +5456,56 @@ pub const Parser = struct {
         return cond;
     }
 
-    const BinInfo = struct { bp: u8, binary: ?ast.BinaryOp = null, logical: ?ast.LogicalOp = null, right_assoc: bool = false };
+    const BinInfo = struct {
+        bp: u8 = 0,
+        binary: ast.BinaryOp = .add,
+        logical: ast.LogicalOp = .@"or",
+        is_logical: bool = false,
+        right_assoc: bool = false,
+    };
+
+    const bin_info_table: [256]BinInfo = blk: {
+        var table: [256]BinInfo = @splat(.{});
+        table[@intFromEnum(TokenKind.qq)] = .{ .bp = 1, .logical = .nullish, .is_logical = true };
+        table[@intFromEnum(TokenKind.pipe_pipe)] = .{ .bp = 1, .logical = .@"or", .is_logical = true };
+        table[@intFromEnum(TokenKind.amp_amp)] = .{ .bp = 2, .logical = .@"and", .is_logical = true };
+        table[@intFromEnum(TokenKind.pipe)] = .{ .bp = 3, .binary = .bit_or };
+        table[@intFromEnum(TokenKind.caret)] = .{ .bp = 4, .binary = .bit_xor };
+        table[@intFromEnum(TokenKind.amp)] = .{ .bp = 5, .binary = .bit_and };
+        table[@intFromEnum(TokenKind.eq)] = .{ .bp = 6, .binary = .eq };
+        table[@intFromEnum(TokenKind.neq)] = .{ .bp = 6, .binary = .neq };
+        table[@intFromEnum(TokenKind.eq_strict)] = .{ .bp = 6, .binary = .eq_strict };
+        table[@intFromEnum(TokenKind.neq_strict)] = .{ .bp = 6, .binary = .neq_strict };
+        table[@intFromEnum(TokenKind.lt)] = .{ .bp = 7, .binary = .lt };
+        table[@intFromEnum(TokenKind.le)] = .{ .bp = 7, .binary = .le };
+        table[@intFromEnum(TokenKind.gt)] = .{ .bp = 7, .binary = .gt };
+        table[@intFromEnum(TokenKind.ge)] = .{ .bp = 7, .binary = .ge };
+        table[@intFromEnum(TokenKind.shl)] = .{ .bp = 8, .binary = .shl };
+        table[@intFromEnum(TokenKind.shr)] = .{ .bp = 8, .binary = .shr };
+        table[@intFromEnum(TokenKind.ushr)] = .{ .bp = 8, .binary = .ushr };
+        table[@intFromEnum(TokenKind.plus)] = .{ .bp = 9, .binary = .add };
+        table[@intFromEnum(TokenKind.minus)] = .{ .bp = 9, .binary = .sub };
+        table[@intFromEnum(TokenKind.star)] = .{ .bp = 10, .binary = .mul };
+        table[@intFromEnum(TokenKind.slash)] = .{ .bp = 10, .binary = .div };
+        table[@intFromEnum(TokenKind.percent)] = .{ .bp = 10, .binary = .mod };
+        table[@intFromEnum(TokenKind.star_star)] = .{ .bp = 11, .binary = .pow, .right_assoc = true };
+        break :blk table;
+    };
 
     /// Binding info for the current token, including keyword operators
     /// (`instanceof`) that the lexer emits as plain identifiers. Binding powers
     /// follow JS precedence: `||` < `&&` < `|` < `^` < `&` < equality <
     /// relational < shift < additive < multiplicative < `**`.
-    fn curBinInfo(self: *Parser) ?BinInfo {
-        const t = self.cur();
+    inline fn curBinInfo(self: *const Parser) BinInfo {
+        const t = self.current_token;
+        const entry = bin_info_table[@intFromEnum(t.kind)];
+        if (entry.bp != 0) return entry;
         if (t.kind == .identifier) {
             if (t.keyword == .instanceof) return .{ .bp = 7, .binary = .instanceof };
             // `[~In]` (classic for-init): a top-level `in` is not a binary operator.
             if (!self.no_in and t.keyword == .in) return .{ .bp = 7, .binary = .in_op };
-            return null;
         }
-        return binInfo(t.kind);
-    }
-
-    fn binInfo(kind: TokenKind) ?BinInfo {
-        return switch (kind) {
-            .qq => .{ .bp = 1, .logical = .nullish },
-            .pipe_pipe => .{ .bp = 1, .logical = .@"or" },
-            .amp_amp => .{ .bp = 2, .logical = .@"and" },
-            .pipe => .{ .bp = 3, .binary = .bit_or },
-            .caret => .{ .bp = 4, .binary = .bit_xor },
-            .amp => .{ .bp = 5, .binary = .bit_and },
-            .eq => .{ .bp = 6, .binary = .eq },
-            .neq => .{ .bp = 6, .binary = .neq },
-            .eq_strict => .{ .bp = 6, .binary = .eq_strict },
-            .neq_strict => .{ .bp = 6, .binary = .neq_strict },
-            .lt => .{ .bp = 7, .binary = .lt },
-            .le => .{ .bp = 7, .binary = .le },
-            .gt => .{ .bp = 7, .binary = .gt },
-            .ge => .{ .bp = 7, .binary = .ge },
-            .shl => .{ .bp = 8, .binary = .shl },
-            .shr => .{ .bp = 8, .binary = .shr },
-            .ushr => .{ .bp = 8, .binary = .ushr },
-            .plus => .{ .bp = 9, .binary = .add },
-            .minus => .{ .bp = 9, .binary = .sub },
-            .star => .{ .bp = 10, .binary = .mul },
-            .slash => .{ .bp = 10, .binary = .div },
-            .percent => .{ .bp = 10, .binary = .mod },
-            .star_star => .{ .bp = 11, .binary = .pow, .right_assoc = true },
-            else => null,
-        };
+        return .{};
     }
 
     /// The right operand of a binary operator. Only this recursion follows the
@@ -5499,10 +5542,11 @@ pub const Parser = struct {
         // parenthesized operand parses in a nested call, so it never trips this.
         var seen_coalesce = false;
         var seen_logical = false;
-        while (self.curBinInfo()) |info| {
-            if (info.bp < min_bp) break;
-            if (info.logical) |lop| {
-                if (lop == .nullish) {
+        while (true) {
+            const info = self.curBinInfo();
+            if (info.bp == 0 or info.bp < min_bp) break;
+            if (info.is_logical) {
+                if (info.logical == .nullish) {
                     if (seen_logical) return self.failWithTokenReason(.coalescing_logical_mix);
                     seen_coalesce = true;
                 } else {
@@ -5514,96 +5558,104 @@ pub const Parser = struct {
             // A `??` operand is a BitwiseORExpression, so it binds tighter than
             // `&&`/`||` — parse the right side above the logical level so an
             // unparenthesized `a ?? b && c` leaves `&& c` for the loop to reject.
-            const next_min: u8 = if (info.logical == .nullish) 3 else if (info.right_assoc) info.bp else info.bp + 1;
+            const next_min: u8 = if (info.is_logical and info.logical == .nullish) 3 else if (info.right_assoc) info.bp else info.bp + 1;
             const right = try self.parseBinaryOperand(next_min);
-            if (info.logical) |lop| {
-                left = try self.alloc(.{ .logical = .{ .op = lop, .left = left, .right = right } });
+            if (info.is_logical) {
+                left = try self.alloc(.{ .logical = .{ .op = info.logical, .left = left, .right = right } });
             } else {
-                left = try self.alloc(.{ .binary = .{ .op = info.binary.?, .left = left, .right = right } });
+                left = try self.alloc(.{ .binary = .{ .op = info.binary, .left = left, .right = right } });
             }
         }
         return left;
     }
 
     fn parseUnary(self: *Parser) ParseError!*Node {
-        const t = self.cur();
-        if (t.kind == .identifier) {
-            // `await expr` — a unary operator, only inside an async function body.
-            if (self.in_async and !t.escaped_identifier and t.keyword == .await) {
-                const await_token = self.advance();
-                if (self.parsing_parameter_suspension_diagnostic != null and switch (self.cur().kind) {
-                    .rparen, .rbracket, .rbrace, .comma, .eof => true,
-                    else => false,
-                }) return self.failWithReasonAt(.async_parameter_await_expression, await_token.pos);
-                const operand = try self.parseUnaryOperand();
-                try self.rejectExponentAfterUnary();
-                return self.alloc(.{ .await_expr = .{ .argument = operand, .offset = await_token.pos } });
-            }
-            if (t.keyword == .delete) {
-                const delete_start = self.pos;
+        switch (self.current_token.kind) {
+            .identifier => {
+                const t = self.current_token;
+                switch (t.keyword) {
+                    .await => {
+                        // `await expr` — a unary operator, only inside an async function body.
+                        if (self.in_async and !t.escaped_identifier) {
+                            const await_token = self.advance();
+                            if (self.parsing_parameter_suspension_diagnostic != null and switch (self.cur().kind) {
+                                .rparen, .rbracket, .rbrace, .comma, .eof => true,
+                                else => false,
+                            }) return self.failWithReasonAt(.async_parameter_await_expression, await_token.pos);
+                            const operand = try self.parseUnaryOperand();
+                            try self.rejectExponentAfterUnary();
+                            return self.alloc(.{ .await_expr = .{ .argument = operand, .offset = await_token.pos } });
+                        }
+                    },
+                    .delete => {
+                        const delete_start = self.pos;
+                        const delete_pos = t.pos;
+                        _ = self.advance();
+                        const operand = try self.parseUnaryOperand();
+                        // Strict mode: `delete` of an unqualified identifier is a SyntaxError.
+                        if (self.strict and operand.* == .identifier)
+                            return self.failWithNameAt(.strict_delete_identifier, operand.identifier, self.cur().pos);
+                        // ECMA-262 13.5.1.1 includes private OptionalChain references. Only
+                        // unwrap the chain boundary: a public outer property, call result,
+                        // or comma-expression value is not itself a private reference.
+                        const reference = if (operand.* == .optional_chain) operand.optional_chain else operand;
+                        if (reference.* == .member and reference.member.property.len > 0 and reference.member.property[0] == '#') {
+                            const err = self.failWithReasonAt(.private_field_delete, delete_pos);
+                            self.last_error_token = .{ .kind = .token, .text = reference.member.property };
+                            return err;
+                        }
+                        try self.rejectExponentAfterUnary();
+                        if (operand.* == .member) {
+                            operand.member.source = self.sourceFrom(delete_start);
+                        } else if (operand.* == .optional_chain and operand.optional_chain.* == .member) {
+                            operand.optional_chain.member.source = self.sourceFrom(delete_start);
+                        }
+                        return self.alloc(.{ .delete_expr = operand });
+                    },
+                    .typeof, .void => {
+                        const o: ast.UnaryOp = if (t.keyword == .typeof) .typeof else .void_op;
+                        _ = self.advance();
+                        const operand = try self.parseUnaryOperand();
+                        try self.rejectExponentAfterUnary();
+                        return self.alloc(.{ .unary = .{ .op = o, .operand = operand } });
+                    },
+                    else => {},
+                }
+                return self.parsePostfix();
+            },
+            .plus_plus, .minus_minus => {
+                const inc = self.current_token.kind == .plus_plus;
+                const operator_offset = self.current_token.pos;
                 _ = self.advance();
+                const operand_offset = self.cur().pos;
                 const operand = try self.parseUnaryOperand();
-                // Strict mode: `delete` of an unqualified identifier is a SyntaxError.
-                if (self.strict and operand.* == .identifier)
-                    return self.failWithNameAt(.strict_delete_identifier, operand.identifier, self.cur().pos);
-                // ECMA-262 13.5.1.1 includes private OptionalChain references. Only
-                // unwrap the chain boundary: a public outer property, call result,
-                // or comma-expression value is not itself a private reference.
-                const reference = if (operand.* == .optional_chain) operand.optional_chain else operand;
-                if (reference.* == .member and reference.member.property.len > 0 and reference.member.property[0] == '#') {
-                    const err = self.failWithReasonAt(.private_field_delete, t.pos);
-                    self.last_error_token = .{ .kind = .token, .text = reference.member.property };
-                    return err;
-                }
-                try self.rejectExponentAfterUnary();
-                if (operand.* == .member) {
-                    operand.member.source = self.sourceFrom(delete_start);
-                } else if (operand.* == .optional_chain and operand.optional_chain.* == .member) {
-                    operand.optional_chain.member.source = self.sourceFrom(delete_start);
-                }
-                return self.alloc(.{ .delete_expr = operand });
-            }
-            if (t.keyword == .typeof or t.keyword == .void) {
-                const o: ast.UnaryOp = if (t.keyword == .typeof) .typeof else .void_op;
+                // The operand of a prefix `++`/`--` must be a simple assignment
+                // target (identifier or member access) — `++import(x)`, `++f()`,
+                // `++1` are early SyntaxErrors.
+                if (operand.* != .identifier and operand.* != .member and operand.* != .super_member and
+                    (self.strict or !isAnnexBCallAssignmentTarget(operand)))
+                    return self.failWithReasonAt(if (inc) .invalid_prefix_increment else .invalid_prefix_decrement, operator_offset);
+                // Strict mode forbids updating `eval`/`arguments` (they are not valid
+                // assignment targets): `"use strict"; ++eval;` is a SyntaxError.
+                if (self.strict and operand.* == .identifier and isEvalOrArguments(operand.identifier))
+                    return self.failWithReasonAt(if (std.mem.eql(u8, operand.identifier, "eval")) .strict_modify_eval else .strict_modify_arguments, operand_offset);
+                return self.alloc(.{ .update = .{ .inc = inc, .prefix = true, .target = operand } });
+            },
+            .minus, .plus, .bang, .tilde => {
+                const o: ast.UnaryOp = switch (self.current_token.kind) {
+                    .minus => .neg,
+                    .plus => .pos,
+                    .bang => .not,
+                    .tilde => .bit_not,
+                    else => unreachable,
+                };
                 _ = self.advance();
                 const operand = try self.parseUnaryOperand();
                 try self.rejectExponentAfterUnary();
                 return self.alloc(.{ .unary = .{ .op = o, .operand = operand } });
-            }
-            return self.parsePostfix();
+            },
+            else => return self.parsePostfix(),
         }
-        if (t.kind == .plus_plus or t.kind == .minus_minus) {
-            const inc = t.kind == .plus_plus;
-            const operator_offset = t.pos;
-            _ = self.advance();
-            const operand_offset = self.cur().pos;
-            const operand = try self.parseUnaryOperand();
-            // The operand of a prefix `++`/`--` must be a simple assignment
-            // target (identifier or member access) — `++import(x)`, `++f()`,
-            // `++1` are early SyntaxErrors.
-            if (operand.* != .identifier and operand.* != .member and operand.* != .super_member and
-                (self.strict or !isAnnexBCallAssignmentTarget(operand)))
-                return self.failWithReasonAt(if (inc) .invalid_prefix_increment else .invalid_prefix_decrement, operator_offset);
-            // Strict mode forbids updating `eval`/`arguments` (they are not valid
-            // assignment targets): `"use strict"; ++eval;` is a SyntaxError.
-            if (self.strict and operand.* == .identifier and isEvalOrArguments(operand.identifier))
-                return self.failWithReasonAt(if (std.mem.eql(u8, operand.identifier, "eval")) .strict_modify_eval else .strict_modify_arguments, operand_offset);
-            return self.alloc(.{ .update = .{ .inc = inc, .prefix = true, .target = operand } });
-        }
-        const op: ?ast.UnaryOp = switch (t.kind) {
-            .minus => .neg,
-            .plus => .pos,
-            .bang => .not,
-            .tilde => .bit_not,
-            else => null,
-        };
-        if (op) |o| {
-            _ = self.advance();
-            const operand = try self.parseUnaryOperand();
-            try self.rejectExponentAfterUnary();
-            return self.alloc(.{ .unary = .{ .op = o, .operand = operand } });
-        }
-        return self.parsePostfix();
     }
 
     /// `ExponentiationExpression : UpdateExpression ** ...` — the left operand of
@@ -5621,9 +5673,12 @@ pub const Parser = struct {
         // retain its exact source span (see `callSourceFrom`).
         const start_token = self.pos;
         const e = try self.parsePrimary();
-        const m = try self.parseMemberTail(e, start_token);
-        if ((self.check(.plus_plus) or self.check(.minus_minus)) and !self.hasLineTerminatorBefore(0)) {
-            const inc = self.cur().kind == .plus_plus;
+        const m = switch (self.current_token.kind) {
+            .dot, .question_dot, .lbracket, .lparen, .template_no_substitution, .template_head => try self.parseMemberTail(e, start_token),
+            else => e,
+        };
+        if ((self.current_token.kind == .plus_plus or self.current_token.kind == .minus_minus) and !self.hasLineTerminatorBefore(0)) {
+            const inc = self.current_token.kind == .plus_plus;
             // A postfix `++`/`--` target must be a simple assignment target —
             // `import(x)++`, `f()++`, `1++` are early SyntaxErrors.
             if (m.* != .identifier and m.* != .member and m.* != .super_member and
@@ -5681,59 +5736,69 @@ pub const Parser = struct {
         while (true) {
             // Bounds the callee text of a call suffix opening at this token.
             const suffix_token = self.pos;
-            if (self.match(.dot)) {
-                const name = try self.parseMemberName();
-                e = try self.alloc(.{ .member = .{ .object = e, .property = name.text, .property_offset = @intCast(name.offset), .source = self.sourceFrom(start_token) } });
-            } else if (self.match(.question_dot)) {
-                has_optional = true;
-                if (self.check(.lparen)) {
-                    const args = try self.parseArgs();
-                    const source = self.callSourceFrom(start_token, suffix_token);
-                    e = try self.alloc(.{ .call = .{
-                        .callee = e,
-                        .args = args,
-                        .optional = true,
-                        .source = source.text,
-                        .callee_len = source.callee_len,
-                    } });
-                } else if (self.match(.lbracket)) {
+            switch (self.current_token.kind) {
+                .dot => {
+                    _ = self.advance();
+                    const name = try self.parseMemberName();
+                    e = try self.alloc(.{ .member = .{ .object = e, .property = name.text, .property_offset = @intCast(name.offset), .source = self.sourceFrom(start_token) } });
+                },
+                .question_dot => {
+                    _ = self.advance();
+                    has_optional = true;
+                    if (self.check(.lparen)) {
+                        const args = try self.parseArgs();
+                        const source = self.callSourceFrom(start_token, suffix_token);
+                        e = try self.alloc(.{ .call = .{
+                            .callee = e,
+                            .args = args,
+                            .optional = true,
+                            .source = source.text,
+                            .callee_len = source.callee_len,
+                        } });
+                    } else if (self.match(.lbracket)) {
+                        const saved_no_in = self.no_in; // a computed key is `[+In]`
+                        self.no_in = false;
+                        const idx = try self.parseExpression();
+                        self.no_in = saved_no_in;
+                        try self.expect(.rbracket);
+                        e = try self.alloc(.{ .member = .{ .object = e, .computed = idx, .optional = true, .source = self.sourceFrom(start_token) } });
+                    } else {
+                        const name = try self.parseMemberName();
+                        e = try self.alloc(.{ .member = .{ .object = e, .property = name.text, .property_offset = @intCast(name.offset), .optional = true, .source = self.sourceFrom(start_token) } });
+                    }
+                },
+                .lbracket => {
+                    _ = self.advance();
                     const saved_no_in = self.no_in; // a computed key is `[+In]`
                     self.no_in = false;
                     const idx = try self.parseExpression();
                     self.no_in = saved_no_in;
                     try self.expect(.rbracket);
-                    e = try self.alloc(.{ .member = .{ .object = e, .computed = idx, .optional = true, .source = self.sourceFrom(start_token) } });
-                } else {
-                    const name = try self.parseMemberName();
-                    e = try self.alloc(.{ .member = .{ .object = e, .property = name.text, .property_offset = @intCast(name.offset), .optional = true, .source = self.sourceFrom(start_token) } });
-                }
-            } else if (self.match(.lbracket)) {
-                const saved_no_in = self.no_in; // a computed key is `[+In]`
-                self.no_in = false;
-                const idx = try self.parseExpression();
-                self.no_in = saved_no_in;
-                try self.expect(.rbracket);
-                e = try self.alloc(.{ .member = .{ .object = e, .computed = idx, .source = self.sourceFrom(start_token) } });
-            } else if (self.check(.lparen)) {
-                const args = try self.parseArgs();
-                if (!has_optional) self.recordDirectEvalUse(e);
-                const source = self.callSourceFrom(start_token, suffix_token);
-                e = try self.alloc(.{ .call = .{
-                    .callee = e,
-                    .args = args,
-                    .source = source.text,
-                    .callee_len = source.callee_len,
-                } });
-            } else if (self.check(.template_no_substitution) or self.check(.template_head)) {
-                // A tagged template may not appear in an optional chain
-                // (`a?.b`tmpl`` is a SyntaxError) — short-circuiting a tag call is
-                // disallowed.
-                if (has_optional) return self.failWithReasonAt(.optional_chain_tagged_template, self.cur().pos);
-                // Tagged template: `tag`...`` — call `tag` with the cooked-string
-                // array (carrying `raw`) and the substitution values.
-                const tmpl = self.advance();
-                e = try self.parseTaggedTemplate(e, tmpl, start_token);
-            } else break;
+                    e = try self.alloc(.{ .member = .{ .object = e, .computed = idx, .source = self.sourceFrom(start_token) } });
+                },
+                .lparen => {
+                    const args = try self.parseArgs();
+                    if (!has_optional) self.recordDirectEvalUse(e);
+                    const source = self.callSourceFrom(start_token, suffix_token);
+                    e = try self.alloc(.{ .call = .{
+                        .callee = e,
+                        .args = args,
+                        .source = source.text,
+                        .callee_len = source.callee_len,
+                    } });
+                },
+                .template_no_substitution, .template_head => {
+                    // A tagged template may not appear in an optional chain
+                    // (`a?.b`tmpl`` is a SyntaxError) — short-circuiting a tag call is
+                    // disallowed.
+                    if (has_optional) return self.failWithReasonAt(.optional_chain_tagged_template, self.cur().pos);
+                    // Tagged template: `tag`...`` — call `tag` with the cooked-string
+                    // array (carrying `raw`) and the substitution values.
+                    const tmpl = self.advance();
+                    e = try self.parseTaggedTemplate(e, tmpl, start_token);
+                },
+                else => break,
+            }
         }
         if (has_optional) e = try self.alloc(.{ .optional_chain = e });
         return e;
