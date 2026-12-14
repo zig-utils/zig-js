@@ -274,10 +274,93 @@ fn decodeUtf8(bytes: []const u8, i: *usize) ?u21 {
     return cp;
 }
 
+const AsciiDomainClass = enum(u2) { ok, upper, forbidden, non_ascii };
+
+const ascii_domain_lut: [256]AsciiDomainClass = blk: {
+    var lut: [256]AsciiDomainClass = @splat(.non_ascii);
+    for (0..128) |b| {
+        const ch: u8 = @intCast(b);
+        if (isForbiddenDomainCodePoint(ch)) {
+            lut[b] = .forbidden;
+        } else if (ch >= 'A' and ch <= 'Z') {
+            lut[b] = .upper;
+        } else {
+            lut[b] = .ok;
+        }
+    }
+    break :blk lut;
+};
+
+/// Single-pass ASCII fast path for `domainToAscii`. Returns:
+/// - `.fast_ok` with the arena-allocated lowercased ASCII hostname,
+/// - `.invalid` when an ASCII forbidden domain code point is seen,
+/// - `.needs_full` when non-ASCII bytes or an `xn--` label require full UTS-46.
+const FastAsciiResult = union(enum) {
+    fast_ok: []const u8,
+    invalid,
+    needs_full,
+};
+
+fn tryFastAsciiDomain(arena: std.mem.Allocator, input: []const u8) !FastAsciiResult {
+    var has_upper = false;
+    var at_label_start = true;
+    for (input, 0..) |b, idx| {
+        switch (ascii_domain_lut[b]) {
+            .ok => {
+                if (at_label_start and b == 'x' and idx + 3 < input.len and
+                    (input[idx + 1] | 0x20) == 'n' and input[idx + 2] == '-' and input[idx + 3] == '-')
+                {
+                    return .needs_full;
+                }
+                at_label_start = (b == '.');
+            },
+            .upper => {
+                has_upper = true;
+                if (at_label_start and b == 'X' and idx + 3 < input.len and
+                    (input[idx + 1] | 0x20) == 'n' and input[idx + 2] == '-' and input[idx + 3] == '-')
+                {
+                    return .needs_full;
+                }
+                at_label_start = false;
+            },
+            .forbidden => return .invalid,
+            .non_ascii => return .needs_full,
+        }
+    }
+    if (input.len == 0) return .{ .fast_ok = &.{} };
+    const dst = try arena.alloc(u8, input.len);
+    if (!has_upper) {
+        @memcpy(dst, input);
+        return .{ .fast_ok = dst };
+    }
+    const SimdVec = @Vector(16, u8);
+    const upper_a: SimdVec = @splat('A');
+    const upper_z: SimdVec = @splat('Z');
+    const case_bit: SimdVec = @splat(0x20);
+    const zero_vec: SimdVec = @splat(0);
+    var i: usize = 0;
+    while (i + 16 <= input.len) : (i += 16) {
+        const chunk: SimdVec = input[i..][0..16].*;
+        const is_upper = (chunk >= upper_a) & (chunk <= upper_z);
+        dst[i..][0..16].* = chunk | @select(u8, is_upper, case_bit, zero_vec);
+    }
+    while (i < input.len) : (i += 1) {
+        const c = input[i];
+        dst[i] = if (c >= 'A' and c <= 'Z') c | 0x20 else c;
+    }
+    return .{ .fast_ok = dst };
+}
+
 /// Convert a Unicode domain to its ASCII (Punycode) form. `input` is UTF-8.
 pub fn domainToAscii(arena: std.mem.Allocator, input: []const u8) !?[]const u8 {
+    switch (try tryFastAsciiDomain(arena, input)) {
+        .fast_ok => |ascii| return ascii,
+        .invalid => return null,
+        .needs_full => {},
+    }
     // 1. Map: apply the IdnaMappingTable to every code point.
     var mapped: std.ArrayListUnmanaged(u8) = .empty;
+    try mapped.ensureTotalCapacity(arena, input.len);
     var i: usize = 0;
     while (i < input.len) {
         const start = i;
@@ -313,6 +396,7 @@ pub fn domainToAscii(arena: std.mem.Allocator, input: []const u8) !?[]const u8 {
     }
     // 3. Punycode-encode each label that still has non-ASCII.
     var out: std.ArrayListUnmanaged(u8) = .empty;
+    try out.ensureTotalCapacity(arena, norm.len);
     var first = true;
     var it = std.mem.splitScalar(u8, norm, '.');
     while (it.next()) |label| {
@@ -344,4 +428,54 @@ pub fn domainToAscii(arena: std.mem.Allocator, input: []const u8) !?[]const u8 {
     // The ToASCII result must contain no forbidden domain code point.
     for (out.items) |c| if (isForbiddenDomainCodePoint(c)) return null;
     return out.items;
+}
+
+test "IDNA ASCII fast path matches UTS-46 table invariants across all 128 ASCII bytes (#1183)" {
+    // Prove every ASCII byte 0x00..0x7f obeys the assumptions of tryFastAsciiDomain:
+    // - never .ignored or .disallowed in UTS-46 (UseSTD3ASCIIRules=false),
+    // - 'A'..'Z' maps 1:1 to 'a'..'z', all other ASCII bytes are .keep,
+    // - never an RTL/AL/AN bidi class.
+    for (0..128) |b| {
+        const cp: u21 = @intCast(b);
+        const bc = bidiClass(cp);
+        try std.testing.expect(bc != .r and bc != .al and bc != .an);
+        switch (lookup(cp)) {
+            .keep => try std.testing.expect(!(b >= 'A' and b <= 'Z')),
+            .mapped => |seq| {
+                try std.testing.expect(b >= 'A' and b <= 'Z');
+                try std.testing.expectEqual(@as(u16, 1), seq.len);
+                try std.testing.expectEqual(@as(u21, @intCast(b | 0x20)), seq.at(0));
+            },
+            .ignored, .disallowed => return error.TestUnexpectedResult,
+        }
+    }
+}
+
+test "IDNA domainToAscii handles ASCII, uppercase SIMD, forbidden bytes, xn-- labels, and Unicode (#1183)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // Pure lowercase and mixed-case ASCII (including >16 and >32 bytes for SIMD path).
+    try std.testing.expectEqualStrings("", (try domainToAscii(alloc, "")).?);
+    try std.testing.expectEqualStrings("example.com", (try domainToAscii(alloc, "example.com")).?);
+    try std.testing.expectEqualStrings(
+        "cdn-01.static-assets.cloudfront.net",
+        (try domainToAscii(alloc, "CDN-01.Static-Assets.CloudFront.NET")).?,
+    );
+    // Mid-label "xn--" is NOT a punycode prefix; leading "XN--" IS validated.
+    try std.testing.expectEqualStrings("axn--foo.com", (try domainToAscii(alloc, "aXN--FOO.COM")).?);
+    try std.testing.expectEqualStrings("xn--bcher-kva.example", (try domainToAscii(alloc, "XN--BCHER-KVA.EXAMPLE")).?);
+    try std.testing.expect((try domainToAscii(alloc, "xn--.example")) == null);
+    try std.testing.expect((try domainToAscii(alloc, "sub.XN--")) == null);
+
+    // Forbidden domain code points rejected immediately.
+    try std.testing.expect((try domainToAscii(alloc, "bad host.com")) == null);
+    try std.testing.expect((try domainToAscii(alloc, "bad%20host.com")) == null);
+    try std.testing.expect((try domainToAscii(alloc, "bad:80.com")) == null);
+
+    // Unicode domains continue through full UTS-46 + NFC + Punycode path.
+    try std.testing.expectEqualStrings("xn--bcher-kva.example", (try domainToAscii(alloc, "Bücher.Example")).?);
+    try std.testing.expectEqualStrings("xn--caf-dma.com", (try domainToAscii(alloc, "café.com")).?);
+    try std.testing.expectEqualStrings("xn--wgv71a119e.jp", (try domainToAscii(alloc, "日本語.jp")).?);
 }
