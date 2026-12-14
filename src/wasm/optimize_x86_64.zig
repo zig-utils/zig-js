@@ -4033,9 +4033,8 @@ pub fn compileFunction(
     defer cc.deinit();
 
     const env = cc.envelope();
-    var mem = env.publishVerified(executable_memory.RuntimePolicy.defaultForHost()) catch return error.NoSpace;
-    errdefer mem.deinit();
-
+    const published = env.publishVerified() catch return error.NoSpace;
+    const mem = published.memory;
     const entry: EntryFn = @ptrCast(@alignCast(mem.executableBytes().ptr));
     return .{
         .memory = mem,

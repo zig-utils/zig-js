@@ -552,13 +552,19 @@ pub const WindowsX64UnwindInfo = struct {
 
 /// Encode a byte-exact Windows x64 `UNWIND_INFO` structure (`Version=1`,
 /// `UWOP_PUSH_NONVOL`, `UWOP_SET_FPREG`, and optional `UWOP_ALLOC_SMALL` for
-/// stack-alignment `sub rsp, imm8`) for an `x86_64_frame_pointer` prologue.
+pub const WindowsX64UnwindInfoBuf = struct {
+    len: usize,
+    prolog_size: u8,
+    code_count: u8,
+};
+
+/// Stack-buffered Microsoft x64 `UNWIND_INFO` encoder (zero heap allocation).
 /// Returns `null` for `UnwindPlan.none`.
-pub fn encodeWindowsX64UnwindInfo(
-    allocator: std.mem.Allocator,
+pub fn encodeWindowsX64UnwindInfoBuf(
+    out: *[24]u8,
     code: []const u8,
     unwind: UnwindPlan,
-) PublishError!?WindowsX64UnwindInfo {
+) PublishError!?WindowsX64UnwindInfoBuf {
     switch (unwind) {
         .none => return null,
         .aarch64_leaf, .aarch64_frame_pointer => return error.NativeCodePublicationFailed,
@@ -623,30 +629,50 @@ pub fn encodeWindowsX64UnwindInfo(
             const prolog_size: u8 = std.math.cast(u8, cursor) orelse return error.NativeUnwindInfoTooLarge;
             const padded_codes = (count + 1) & ~@as(usize, 1);
             const total_bytes = 4 + padded_codes * 2;
-            const bytes = try allocator.alignedAlloc(u8, .@"4", total_bytes);
-            errdefer allocator.free(bytes);
-            @memset(bytes, 0);
+            std.debug.assert(total_bytes <= out.len);
+            @memset(out[0..total_bytes], 0);
 
             // Header: Version=1 (bits 0..2), Flags=0 (bits 3..7), FrameReg=RBP(5), FrameOffset=0.
-            bytes[0] = 0x01;
-            bytes[1] = prolog_size;
-            bytes[2] = @intCast(count);
-            bytes[3] = 0x05;
+            out[0] = 0x01;
+            out[1] = prolog_size;
+            out[2] = @intCast(count);
+            out[3] = 0x05;
 
             // Microsoft x64 ABI requires UNWIND_CODE entries in descending CodeOffset order.
             for (0..count) |i| {
                 const src = ascending[count - 1 - i];
-                bytes[4 + i * 2] = src.code_offset;
-                bytes[4 + i * 2 + 1] = @as(u8, src.op) | (@as(u8, src.info) << 4);
+                out[4 + i * 2] = src.code_offset;
+                out[4 + i * 2 + 1] = @as(u8, src.op) | (@as(u8, src.info) << 4);
             }
 
             return .{
-                .bytes = bytes,
+                .len = total_bytes,
                 .prolog_size = prolog_size,
                 .code_count = @intCast(count),
             };
         },
     }
+}
+
+/// Encode Microsoft x64 `UNWIND_INFO` bytes (`push rbp`, `mov rbp, rsp`,
+/// `saved_gpr_count` callee-saved pushes in `rbx, r12..r15` order, and optional
+/// stack-alignment `sub rsp, imm8`) for an `x86_64_frame_pointer` prologue.
+/// Returns `null` for `UnwindPlan.none`.
+pub fn encodeWindowsX64UnwindInfo(
+    allocator: std.mem.Allocator,
+    code: []const u8,
+    unwind: UnwindPlan,
+) PublishError!?WindowsX64UnwindInfo {
+    var buf: [24]u8 = undefined;
+    const meta = (try encodeWindowsX64UnwindInfoBuf(&buf, code, unwind)) orelse return null;
+    const bytes = try allocator.alignedAlloc(u8, .@"4", meta.len);
+    errdefer allocator.free(bytes);
+    @memcpy(bytes, buf[0..meta.len]);
+    return .{
+        .bytes = bytes,
+        .prolog_size = meta.prolog_size,
+        .code_count = meta.code_count,
+    };
 }
 
 /// Build a `WindowsX64RuntimeFunction` RVA record relative to `base_address`.

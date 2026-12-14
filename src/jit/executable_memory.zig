@@ -225,11 +225,53 @@ pub const State = enum(u8) { writable, executable };
 /// Allocation and publication stay on the compilation-claiming thread. Owner
 /// publication establishes release/acquire visibility only after `publish`
 /// returns, and Owner retirement unmaps only after the final execution reader.
+pub const WindowsUnwindLayout = struct {
+    unwind_offset: u32,
+    runtime_fn_offset: u32,
+    total_bytes: usize,
+};
+
+/// Compute the 4-byte-aligned layout placing `[code][UNWIND_INFO][RUNTIME_FUNCTION]`
+/// within a single W^X mapping so all RVAs stay `< 4 GiB` with zero heap allocation (#500 / #1205).
+pub fn computeWindowsUnwindLayout(code_len: usize, unwind_info_len: usize) error{InvalidCapacity}!WindowsUnwindLayout {
+    if (code_len == 0 or unwind_info_len == 0) return error.InvalidCapacity;
+    const unwind_off = std.mem.alignForward(usize, code_len, 4);
+    const after_unwind = std.math.add(usize, unwind_off, unwind_info_len) catch return error.InvalidCapacity;
+    const rf_off = std.mem.alignForward(usize, after_unwind, 4);
+    const total = std.math.add(usize, rf_off, 12) catch return error.InvalidCapacity;
+    if (total > std.math.maxInt(u32)) return error.InvalidCapacity;
+    return .{
+        .unwind_offset = @intCast(unwind_off),
+        .runtime_fn_offset = @intCast(rf_off),
+        .total_bytes = total,
+    };
+}
+
+/// Populate `[code][pad][UNWIND_INFO][pad][RUNTIME_FUNCTION]` into a writable mapping slice.
+pub fn writeWindowsUnwindLayout(dst: []u8, code: []const u8, unwind_info: []const u8) error{InvalidCapacity}!WindowsUnwindLayout {
+    const layout = try computeWindowsUnwindLayout(code.len, unwind_info.len);
+    if (layout.total_bytes > dst.len) return error.InvalidCapacity;
+    @memcpy(dst[0..code.len], code);
+    if (layout.unwind_offset > code.len) @memset(dst[code.len..layout.unwind_offset], 0);
+    const unwind_end = layout.unwind_offset + unwind_info.len;
+    @memcpy(dst[layout.unwind_offset..unwind_end], unwind_info);
+    if (layout.runtime_fn_offset > unwind_end) @memset(dst[unwind_end..layout.runtime_fn_offset], 0);
+    // Microsoft x64 RUNTIME_FUNCTION: { BeginAddress = 0, EndAddress = code.len, UnwindData = unwind_offset }.
+    const rf = dst[layout.runtime_fn_offset..][0..12];
+    std.mem.writeInt(u32, rf[0..4], 0, .little);
+    std.mem.writeInt(u32, rf[4..8], @intCast(code.len), .little);
+    std.mem.writeInt(u32, rf[8..12], layout.unwind_offset, .little);
+    return layout;
+}
+
 pub const Memory = struct {
     mapping: []u8,
     used: usize = 0,
     state: State = .writable,
     slab: ?*DarwinJitSlab = null,
+    /// Non-zero byte offset inside `mapping` of a `RtlAddFunctionTable`-registered
+    /// Windows x64 `RUNTIME_FUNCTION` record (unregistered before `VirtualFree`).
+    win64_runtime_fn_offset: u32 = 0,
 
     const OsInitError = if (builtin.os.tag == .windows) error{OutOfMemory} else std.posix.MMapError;
     const OsPublishError = if (builtin.os.tag == .windows) error{AccessDenied} else std.process.ProtectMemoryError;
@@ -315,6 +357,9 @@ pub const Memory = struct {
                     std.posix.munmap(aligned);
                 },
                 .windows_virtual_protect => {
+                    if (self.win64_runtime_fn_offset != 0) {
+                        _ = RtlDeleteFunctionTable(@ptrCast(self.mapping.ptr + self.win64_runtime_fn_offset));
+                    }
                     _ = VirtualFree(self.mapping.ptr, 0, 0x0000_8000);
                 },
             }
@@ -375,6 +420,32 @@ pub const Memory = struct {
         errdefer memory.deinit();
         @memcpy(memory.writableBytes()[0..code.len], code);
         try memory.publish(code.len);
+        return memory;
+    }
+
+    /// Publish immutable executable bytes and, on Windows x64, co-locate
+    /// `UNWIND_INFO` + `RUNTIME_FUNCTION` inside the same `PAGE_EXECUTE_READ`
+    /// mapping and register it via `RtlAddFunctionTable` (#500 / #501 / #1205).
+    /// Zero overhead on non-Windows targets.
+    pub fn initFromBytesWithWindowsUnwind(
+        code: []const u8,
+        unwind_info: []const u8,
+    ) (InitError || PublishError)!Memory {
+        const selected = comptime host_profile orelse return error.UnsupportedTarget;
+        if (comptime selected.backend != .windows_virtual_protect) {
+            return initFromBytes(code);
+        }
+        if (unwind_info.len == 0) return initFromBytes(code);
+        const layout = try computeWindowsUnwindLayout(code.len, unwind_info.len);
+        var memory = try Memory.init(layout.total_bytes);
+        errdefer memory.deinit();
+        _ = try writeWindowsUnwindLayout(memory.writableBytes(), code, unwind_info);
+        try memory.publish(code.len);
+        const rf_ptr: *anyopaque = @ptrCast(memory.mapping.ptr + layout.runtime_fn_offset);
+        if (RtlAddFunctionTable(rf_ptr, 1, @intCast(@intFromPtr(memory.mapping.ptr))) == 0) {
+            return error.AccessDenied;
+        }
+        memory.win64_runtime_fn_offset = layout.runtime_fn_offset;
         return memory;
     }
 };
@@ -513,6 +584,8 @@ extern "kernel32" fn VirtualProtect(addr: *anyopaque, size: usize, new_protect: 
 extern "kernel32" fn VirtualFree(addr: *anyopaque, size: usize, free_type: u32) callconv(.winapi) i32;
 extern "kernel32" fn GetCurrentProcess() callconv(.winapi) *anyopaque;
 extern "kernel32" fn FlushInstructionCache(process: *anyopaque, base: *const anyopaque, size: usize) callconv(.winapi) i32;
+extern "kernel32" fn RtlAddFunctionTable(function_table: *anyopaque, entry_count: u32, base_address: u64) callconv(.winapi) u8;
+extern "kernel32" fn RtlDeleteFunctionTable(function_table: *anyopaque) callconv(.winapi) u8;
 
 test "executable memory target matrix separates mapping from tier support" {
     const mac_arm = profileFor(.macos, .aarch64).?;
@@ -625,4 +698,24 @@ test "darwin MAP_JIT slab sub-allocates small buffers and balances nested write 
     try b.publish(4);
     try std.testing.expectEqualSlices(u8, &.{ 0xc0, 0x03, 0x5f, 0xd6 }, a.executableBytes());
     try std.testing.expectEqualSlices(u8, &.{ 0xc0, 0x03, 0x5f, 0xd6 }, b.executableBytes());
+}
+
+test "windows x64 SEH co-located UNWIND_INFO and RUNTIME_FUNCTION layout (#1205)" {
+    const code = [_]u8{ 0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3 }; // 6 bytes (not 4-byte aligned)
+    const unwind = [_]u8{ 0x01, 0x04, 0x02, 0x05, 0x04, 0x03, 0x01, 0x50 }; // 8 bytes
+    const layout = try computeWindowsUnwindLayout(code.len, unwind.len);
+    try std.testing.expectEqual(@as(u32, 8), layout.unwind_offset);
+    try std.testing.expectEqual(@as(u32, 16), layout.runtime_fn_offset);
+    try std.testing.expectEqual(@as(usize, 28), layout.total_bytes);
+
+    var buf: [32]u8 = @splat(0xaa);
+    _ = try writeWindowsUnwindLayout(&buf, &code, &unwind);
+    try std.testing.expectEqualSlices(u8, &code, buf[0..6]);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0 }, buf[6..8]);
+    try std.testing.expectEqualSlices(u8, &unwind, buf[8..16]);
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, buf[16..20], .little));
+    try std.testing.expectEqual(@as(u32, 6), std.mem.readInt(u32, buf[20..24], .little));
+    try std.testing.expectEqual(@as(u32, 8), std.mem.readInt(u32, buf[24..28], .little));
+    try std.testing.expectError(error.InvalidCapacity, computeWindowsUnwindLayout(0, 8));
+    try std.testing.expectError(error.InvalidCapacity, computeWindowsUnwindLayout(6, 0));
 }

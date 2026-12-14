@@ -16,6 +16,7 @@ const optimize = @import("optimize.zig");
 const optimize_x86_64 = @import("optimize_x86_64.zig");
 const aarch64 = @import("../jit/aarch64.zig");
 const executable_memory = @import("../jit/executable_memory.zig");
+const backend_contract = @import("../jit/backend_contract.zig");
 const runtime_threads = @import("../runtime_threads.zig");
 pub const tier_policy = @import("../jit/tier_policy.zig");
 pub const observability = @import("../jit/native_observability.zig");
@@ -346,10 +347,19 @@ pub const Store = struct {
         if (self.stats.code_bytes + cc.code.len > self.max_code_bytes) {
             return error.CodeBudgetExceeded;
         }
-        const memory = executable_memory.Memory.initFromBytes(cc.code) catch |err| switch (err) {
-            error.UnsupportedTarget => return error.UnsupportedTarget,
+        const host_abi = backend_contract.TargetAbi.host() orelse return error.UnsupportedTarget;
+        const env = backend_contract.ArtifactEnvelope{
+            .abi = host_abi,
+            .kind = if (cc.used_optimizer) .wasm_optimizer else .wasm_baseline,
+            .code = cc.code,
+            .unwind = cc.unwind,
+        };
+        const published = env.publishVerified() catch |err| switch (err) {
+            error.UnsupportedTarget, error.ProfileMismatch => return error.UnsupportedTarget,
+            error.JitPolicyRestricted => return error.PolicyRestricted,
             else => return error.OutOfMemory,
         };
+        const memory = published.memory;
         const entry: EntryFn = @ptrCast(@alignCast(memory.executableBytes().ptr));
         var compiled = CompiledFunc{
             .memory = memory,
@@ -5606,7 +5616,6 @@ test "wasm native observability: signal-safe PC lookup, backend_contract unwind 
     const validate = @import("validate.zig");
     const exec = @import("exec.zig");
     const gdb_jit = @import("../jit/gdb_jit.zig");
-    const backend_contract = @import("../jit/backend_contract.zig");
 
     // 2-function module exporting "add_one" (func 0) and "mul_three" (func 1).
     const wasm_bytes = [_]u8{

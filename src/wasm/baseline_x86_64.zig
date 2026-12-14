@@ -2367,10 +2367,12 @@ pub fn compileFunction(
     var compiled = try compileCode(allocator, mod, mem0_usable, def_idx, has_calls, host_abi, .{});
     defer compiled.deinit();
 
-    const memory = executable_memory.Memory.initFromBytes(compiled.code) catch |err| switch (err) {
+    const env = compiled.envelope();
+    const published = env.publishVerified() catch |err| switch (err) {
         error.UnsupportedTarget => return error.UnsupportedTarget,
         else => return error.OutOfMemory,
     };
+    const memory = published.memory;
     const entry: EntryFn = @ptrCast(@alignCast(memory.executableBytes().ptr));
     return .{
         .memory = memory,

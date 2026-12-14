@@ -305,7 +305,12 @@ pub const ArtifactEnvelope = struct {
         const host_profile = executable_memory.host_profile orelse return error.UnsupportedTarget;
         if (!std.meta.eql(expected_profile, host_profile)) return error.ProfileMismatch;
 
-        const mem = try executable_memory.Memory.initFromBytes(self.code);
+        const mem = if (self.abi == .windows_x86_64 and self.unwind == .x86_64_frame_pointer) blk: {
+            var unwind_buf: [24]u8 = undefined;
+            const ui = (observability.encodeWindowsX64UnwindInfoBuf(&unwind_buf, self.code, self.unwind) catch
+                return error.InvalidUnwindPlan) orelse return error.InvalidUnwindPlan;
+            break :blk try executable_memory.Memory.initFromBytesWithWindowsUnwind(self.code, unwind_buf[0..ui.len]);
+        } else try executable_memory.Memory.initFromBytes(self.code);
         return .{
             .memory = mem,
             .digest = digest,
