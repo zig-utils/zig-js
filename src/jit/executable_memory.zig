@@ -80,6 +80,7 @@ pub const AccountingSnapshot = struct {
     total_publications: u64,
     total_retirements: u64,
     total_policy_rejections: u64,
+    total_budget_rejections: u64,
 };
 
 var acct_live_mappings: std.atomic.Value(usize) = .init(0);
@@ -89,14 +90,46 @@ var acct_peak_mapping_bytes: std.atomic.Value(usize) = .init(0);
 var acct_total_publications: std.atomic.Value(u64) = .init(0);
 var acct_total_retirements: std.atomic.Value(u64) = .init(0);
 var acct_total_policy_rejections: std.atomic.Value(u64) = .init(0);
+var acct_total_budget_rejections: std.atomic.Value(u64) = .init(0);
+/// Process-wide hard cap on live executable mapping bytes (`0` = unbounded) (#480 / #1227).
+var global_max_mapping_bytes: std.atomic.Value(usize) = .init(0);
 
-fn recordAllocation(mapping_bytes: usize) void {
-    _ = acct_live_mappings.fetchAdd(1, .acq_rel);
-    const live = acct_live_mapping_bytes.fetchAdd(mapping_bytes, .acq_rel) + mapping_bytes;
-    var peak = acct_peak_mapping_bytes.load(.acquire);
-    while (live > peak) {
-        peak = acct_peak_mapping_bytes.cmpxchgWeak(peak, live, .acq_rel, .acquire) orelse break;
+pub fn maxMappingBytes() usize {
+    return global_max_mapping_bytes.load(.acquire);
+}
+
+pub fn setMaxMappingBytes(cap_bytes: usize) void {
+    global_max_mapping_bytes.store(cap_bytes, .release);
+}
+
+fn tryReserveMappingBytes(mapping_bytes: usize) bool {
+    const cap = global_max_mapping_bytes.load(.acquire);
+    var cur = acct_live_mapping_bytes.load(.acquire);
+    while (true) {
+        const next = std.math.add(usize, cur, mapping_bytes) catch {
+            _ = acct_total_budget_rejections.fetchAdd(1, .acq_rel);
+            return false;
+        };
+        if (cap != 0 and next > cap) {
+            _ = acct_total_budget_rejections.fetchAdd(1, .acq_rel);
+            return false;
+        }
+        if (acct_live_mapping_bytes.cmpxchgWeak(cur, next, .acq_rel, .acquire)) |observed| {
+            cur = observed;
+            continue;
+        }
+        _ = acct_live_mappings.fetchAdd(1, .acq_rel);
+        var peak = acct_peak_mapping_bytes.load(.acquire);
+        while (next > peak) {
+            peak = acct_peak_mapping_bytes.cmpxchgWeak(peak, next, .acq_rel, .acquire) orelse break;
+        }
+        return true;
     }
+}
+
+fn cancelMappingReservation(mapping_bytes: usize) void {
+    _ = acct_live_mappings.fetchSub(1, .acq_rel);
+    _ = acct_live_mapping_bytes.fetchSub(mapping_bytes, .acq_rel);
 }
 
 fn recordPublication(code_bytes: usize) void {
@@ -120,7 +153,19 @@ pub fn accountingSnapshot() AccountingSnapshot {
         .total_publications = acct_total_publications.load(.acquire),
         .total_retirements = acct_total_retirements.load(.acquire),
         .total_policy_rejections = acct_total_policy_rejections.load(.acquire),
+        .total_budget_rejections = acct_total_budget_rejections.load(.acquire),
     };
+}
+
+/// Release any idle cached JIT backing slab back to the OS (#480 / #1227).
+/// Returns the number of OS mapping bytes returned to the kernel.
+pub fn reclaimIdleSlabs() usize {
+    if (comptime host_profile) |selected| {
+        if (comptime selected.backend == .darwin_map_jit) {
+            return darwin_slab_pool.reclaimIdle();
+        }
+    }
+    return 0;
 }
 
 /// Deterministic target contract. Runtime mapping addresses are intentionally
@@ -276,7 +321,7 @@ pub const Memory = struct {
     const OsInitError = if (builtin.os.tag == .windows) error{OutOfMemory} else std.posix.MMapError;
     const OsPublishError = if (builtin.os.tag == .windows) error{AccessDenied} else std.process.ProtectMemoryError;
 
-    pub const InitError = OsInitError || error{ UnsupportedTarget, InvalidCapacity, JitPolicyRestricted };
+    pub const InitError = OsInitError || error{ UnsupportedTarget, InvalidCapacity, JitPolicyRestricted, CodeBudgetExceeded };
     pub const PublishError = OsPublishError || error{InvalidCodeSize};
 
     pub fn init(min_capacity: usize) InitError!Memory {
@@ -290,19 +335,26 @@ pub const Memory = struct {
         switch (comptime selected.backend) {
             .darwin_map_jit => {
                 if (min_capacity <= darwin_slab_max_suballoc) {
+                    const sub_size = std.mem.alignForward(usize, min_capacity, darwin_suballoc_align);
+                    if (!tryReserveMappingBytes(sub_size)) return error.CodeBudgetExceeded;
                     if (darwin_slab_pool.alloc(min_capacity)) |sub| {
+                        std.debug.assert(sub.slice.len == sub_size);
                         enterDarwinJitWrite();
-                        recordAllocation(sub.slice.len);
                         return .{
                             .mapping = sub.slice,
                             .slab = sub.slab,
                         };
-                    } else |err| switch (err) {
-                        error.OutOfMemory => {},
-                        else => |e| return e,
+                    } else |err| {
+                        cancelMappingReservation(sub_size);
+                        switch (err) {
+                            error.OutOfMemory => {},
+                            else => |e| return e,
+                        }
                     }
                 }
                 const capacity = alignedCapacity(min_capacity) catch return error.InvalidCapacity;
+                if (!tryReserveMappingBytes(capacity)) return error.CodeBudgetExceeded;
+                errdefer cancelMappingReservation(capacity);
                 const protection: std.posix.PROT = .{ .READ = true, .WRITE = true, .EXEC = true };
                 var flags: std.posix.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true };
                 flags.JIT = true;
@@ -310,11 +362,12 @@ pub const Memory = struct {
                 // MAP_JIT write protection is thread-local. The compiling
                 // thread alone receives the writable view until publication.
                 enterDarwinJitWrite();
-                recordAllocation(result.len);
                 return .{ .mapping = result };
             },
             .posix_mprotect => {
                 const capacity = alignedCapacity(min_capacity) catch return error.InvalidCapacity;
+                if (!tryReserveMappingBytes(capacity)) return error.CodeBudgetExceeded;
+                errdefer cancelMappingReservation(capacity);
                 const result = try std.posix.mmap(
                     null,
                     capacity,
@@ -323,14 +376,14 @@ pub const Memory = struct {
                     -1,
                     0,
                 );
-                recordAllocation(result.len);
                 return .{ .mapping = result };
             },
             .windows_virtual_protect => {
                 const capacity = alignedCapacity(min_capacity) catch return error.InvalidCapacity;
+                if (!tryReserveMappingBytes(capacity)) return error.CodeBudgetExceeded;
+                errdefer cancelMappingReservation(capacity);
                 const raw = VirtualAlloc(null, capacity, 0x0000_3000, 0x04) orelse return error.OutOfMemory;
                 const ptr: [*]u8 = @ptrCast(raw);
-                recordAllocation(capacity);
                 return .{ .mapping = ptr[0..capacity] };
             },
         }
@@ -548,6 +601,18 @@ const DarwinJitSlabPool = struct {
             std.posix.munmap(slab.mapping);
             std.heap.smp_allocator.destroy(slab);
         }
+    }
+
+    fn reclaimIdle(self: *DarwinJitSlabPool) usize {
+        self.acquireLock();
+        defer self.lock.unlock();
+        const slab = self.active orelse return 0;
+        if (slab.refs.load(.acquire) != 1) return 0;
+        const len = slab.mapping.len;
+        self.active = null;
+        std.posix.munmap(slab.mapping);
+        std.heap.smp_allocator.destroy(slab);
+        return len;
     }
 };
 

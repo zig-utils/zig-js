@@ -10,8 +10,19 @@ const builtin = @import("builtin");
 const diagnostic_site = @import("diagnostic_site.zig");
 
 const aarch64 = @import("jit/aarch64.zig");
+const code_cache = @import("jit/code_cache.zig");
 const executable_memory = @import("jit/executable_memory.zig");
 const native_observability = @import("jit/native_observability.zig");
+
+pub const CodeCache = code_cache.CodeCache;
+pub const CodeCacheConfig = code_cache.Config;
+pub const CodeCacheSnapshot = code_cache.Snapshot;
+pub const CodeCacheEntryKind = code_cache.EntryKind;
+pub const CodeCacheHandle = code_cache.Handle;
+pub const CodeCacheEvictionReport = code_cache.EvictionReport;
+pub const maxExecutableMappingBytes = executable_memory.maxMappingBytes;
+pub const setMaxExecutableMappingBytes = executable_memory.setMaxMappingBytes;
+pub const reclaimIdleCodeSlabs = executable_memory.reclaimIdleSlabs;
 
 pub const NativeCodePublisher = native_observability.Publisher;
 pub const NativeCodeArtifact = native_observability.Artifact;
@@ -45,6 +56,7 @@ pub fn gdbJitStats() GdbJitStats {
 }
 
 test {
+    _ = @import("jit/code_cache.zig");
     _ = @import("jit/executable_memory.zig");
     _ = @import("jit/gdb_jit.zig");
     _ = @import("jit/perf_jitdump.zig");
