@@ -213,12 +213,10 @@ pub fn compileModule(
                 };
             }
         } else {
-            // x86-64 baseline handles non-shared mem0.
-            const x64_mem0 = mem0_usable and (mod.mems.len > 0 and !mod.mems[0].shared);
             const x64_res: ?baseline_x86_64.CompiledCode = baseline_x86_64.compileCode(
                 allocator,
                 mod,
-                x64_mem0,
+                mem0_usable,
                 def_idx,
                 has_calls,
                 opts.target_abi,
@@ -237,7 +235,7 @@ pub fn compileModule(
                     .frame_slots = xc.frame_slots,
                     .has_calls = xc.has_calls,
                     .has_loops = xc.has_loops,
-                    .has_v128 = false,
+                    .has_v128 = xc.has_v128,
                     .used_optimizer = false,
                     .unwind = xc.unwind,
                 };

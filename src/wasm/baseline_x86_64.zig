@@ -22,6 +22,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("types.zig");
 const baseline = @import("baseline.zig");
+const baseline_x86_64_simd = @import("baseline_x86_64_simd.zig");
 const x64 = @import("../jit/x86_64.zig");
 const executable_memory = @import("../jit/executable_memory.zig");
 const backend_contract = @import("../jit/backend_contract.zig");
@@ -69,6 +70,7 @@ pub const CompiledCode = struct {
     frame_slots: u32,
     has_calls: bool,
     has_loops: bool,
+    has_v128: bool = false,
 
     pub fn deinit(self: *CompiledCode) void {
         self.allocator.free(self.code);
@@ -86,17 +88,23 @@ pub const CompiledCode = struct {
     }
 };
 
-fn isScalarValType(vt: types.ValType) bool {
+fn isNumericValType(vt: types.ValType) bool {
     return switch (vt) {
-        .i32, .i64, .f32, .f64 => true,
+        .i32, .i64, .f32, .f64, .v128 => true,
         else => false,
     };
 }
 
-fn isScalarFuncType(ft: types.FuncType) bool {
-    for (ft.params) |p| if (!isScalarValType(p)) return false;
-    for (ft.results) |r| if (!isScalarValType(r)) return false;
+fn isNumericFuncType(ft: types.FuncType) bool {
+    for (ft.params) |p| if (!isNumericValType(p)) return false;
+    for (ft.results) |r| if (!isNumericValType(r)) return false;
     return true;
+}
+
+fn funcTypeHasV128(ft: types.FuncType) bool {
+    for (ft.params) |p| if (p == .v128) return true;
+    for (ft.results) |r| if (r == .v128) return true;
+    return false;
 }
 
 const ControlKind = enum { function, block, loop, if_ };
@@ -130,6 +138,8 @@ const Compiler = struct {
     result_count: u32,
     total_locals: u32,
     frame_slots: u32,
+    has_v128: bool = false,
+    slot_stride: u32 = 8,
     has_calls: bool,
     has_loops: bool = false,
     body_start_offset: usize = 0,
@@ -157,16 +167,15 @@ const Compiler = struct {
         if (self.asm_.position() > max_code_bytes) return error.CodeTooLarge;
     }
 
-    fn slotMem(self: *const Compiler, slot_idx: u32) Mem {
-        _ = self;
-        return Mem.baseDisp(.r12, @intCast(@as(i64, slot_idx) * 8));
+    pub fn slotMem(self: *const Compiler, slot_idx: u32) Mem {
+        return Mem.baseDisp(.r12, @intCast(@as(i64, slot_idx) * self.slot_stride));
     }
 
     fn ctxMem(comptime field: []const u8) Mem {
         return Mem.baseDisp(.rbx, @intCast(@offsetOf(RuntimeContext, field)));
     }
 
-    fn push64(self: *Compiler, reg: Reg) CompileError!void {
+    pub fn push64(self: *Compiler, reg: Reg) CompileError!void {
         const slot = self.total_locals + self.sp;
         if (slot >= self.frame_slots) return error.FrameTooLarge;
         try self.asm_.store64(self.slotMem(slot), reg);
@@ -174,12 +183,38 @@ const Compiler = struct {
         try self.checkCodeSize();
     }
 
-    fn pop64(self: *Compiler, reg: Reg) CompileError!void {
+    pub fn pop64(self: *Compiler, reg: Reg) CompileError!void {
         std.debug.assert(self.sp > 0);
         self.sp -= 1;
         const slot = self.total_locals + self.sp;
         try self.asm_.load64(reg, self.slotMem(slot));
         try self.checkCodeSize();
+    }
+
+    pub fn pushV128(self: *Compiler, reg: Xmm) CompileError!void {
+        const slot = self.total_locals + self.sp;
+        if (slot >= self.frame_slots) return error.FrameTooLarge;
+        try self.asm_.storeDqu(self.slotMem(slot), reg);
+        self.sp += 1;
+        try self.checkCodeSize();
+    }
+
+    pub fn popV128(self: *Compiler, reg: Xmm) CompileError!void {
+        std.debug.assert(self.sp > 0);
+        self.sp -= 1;
+        const slot = self.total_locals + self.sp;
+        try self.asm_.loadDqu(reg, self.slotMem(slot));
+        try self.checkCodeSize();
+    }
+
+    fn emitCopyFrameSlot(self: *Compiler, dst_slot: u32, src_slot: u32) CompileError!void {
+        if (self.has_v128) {
+            try self.asm_.loadDqu(.xmm0, self.slotMem(src_slot));
+            try self.asm_.storeDqu(self.slotMem(dst_slot), .xmm0);
+        } else {
+            try self.asm_.load64(.rax, self.slotMem(src_slot));
+            try self.asm_.store64(self.slotMem(dst_slot), .rax);
+        }
     }
 
     fn emitTrap(self: *Compiler, code: TrapCode) CompileError!void {
@@ -245,7 +280,9 @@ const Compiler = struct {
         if (std.mem.eql(u8, field, "memory_init_fn")) return @offsetOf(RuntimeContext, "memory_init_fn");
         if (std.mem.eql(u8, field, "data_drop_fn")) return @offsetOf(RuntimeContext, "data_drop_fn");
         if (std.mem.eql(u8, field, "call_indirect_fn")) return @offsetOf(RuntimeContext, "call_indirect_fn");
+        if (std.mem.eql(u8, field, "call_indirect_v128_fn")) return @offsetOf(RuntimeContext, "call_indirect_v128_fn");
         if (std.mem.eql(u8, field, "resolve_indirect_fn")) return @offsetOf(RuntimeContext, "resolve_indirect_fn");
+        if (std.mem.eql(u8, field, "resolve_indirect_v128_fn")) return @offsetOf(RuntimeContext, "resolve_indirect_v128_fn");
         if (std.mem.eql(u8, field, "atomic_notify_fn")) return @offsetOf(RuntimeContext, "atomic_notify_fn");
         if (std.mem.eql(u8, field, "atomic_wait_fn")) return @offsetOf(RuntimeContext, "atomic_wait_fn");
         unreachable;
@@ -714,7 +751,7 @@ const Compiler = struct {
     /// Compute effective address in `rax` and verify `[ea, ea + size) <= mem_len`
     /// across 32-bit mem0, multi-memory (`mem_idx > 0`), `memory64`, and shared memories.
     /// Leaves `rcx = mem_base` and `rax = ea` on success; preserves `r9` and `r11`.
-    fn emitMemBoundsCheck(self: *Compiler, memarg: types.Instr.MemArg, access_size: u64) CompileError!void {
+    pub fn emitMemBoundsCheck(self: *Compiler, memarg: types.Instr.MemArg, access_size: u64) CompileError!void {
         const mt = try self.checkMemUsable(memarg.memory_index);
         try self.pop64(.rax);
         if (mt.address == .i32) {
@@ -747,7 +784,7 @@ const Compiler = struct {
 
     fn resolveBlockArity(self: *const Compiler, bt: types.BlockType) CompileError!struct { params: u32, results: u32 } {
         const ft = bt.funcType(self.mod) orelse return error.UnsupportedBlockType;
-        if (!isScalarFuncType(ft)) return error.UnsupportedBlockType;
+        if (!isNumericFuncType(ft)) return error.UnsupportedBlockType;
         return .{ .params = @intCast(ft.params.len), .results = @intCast(ft.results.len) };
     }
 
@@ -762,15 +799,13 @@ const Compiler = struct {
         if (dst_base < src_base) {
             var i: u32 = 0;
             while (i < arity) : (i += 1) {
-                try self.asm_.load64(.rax, self.slotMem(self.total_locals + src_base + i));
-                try self.asm_.store64(self.slotMem(self.total_locals + dst_base + i), .rax);
+                try self.emitCopyFrameSlot(self.total_locals + dst_base + i, self.total_locals + src_base + i);
             }
         } else {
             var i: u32 = arity;
             while (i > 0) {
                 i -= 1;
-                try self.asm_.load64(.rax, self.slotMem(self.total_locals + src_base + i));
-                try self.asm_.store64(self.slotMem(self.total_locals + dst_base + i), .rax);
+                try self.emitCopyFrameSlot(self.total_locals + dst_base + i, self.total_locals + src_base + i);
             }
         }
     }
@@ -1007,11 +1042,11 @@ const Compiler = struct {
             .call => {
                 const target_idx = instr.imm.idx;
                 const callee_ty = self.mod.funcType(target_idx);
-                if (!isScalarFuncType(callee_ty)) return error.UnsupportedCallTarget;
+                if (!isNumericFuncType(callee_ty)) return error.UnsupportedCallTarget;
                 const callee_params: u32 = @intCast(callee_ty.params.len);
                 const callee_results: u32 = @intCast(callee_ty.results.len);
                 const arg_base = self.sp - callee_params;
-                const callee_frame_off: i32 = @intCast(@as(i64, self.total_locals + arg_base) * 8);
+                const callee_frame_off: i32 = @intCast(@as(i64, self.total_locals + arg_base) * self.slot_stride);
 
                 // Depth guard: ctx.call_depth + 1 <= max_call_frames
                 try self.asm_.load32(.rax, ctxMem("call_depth"));
@@ -1023,11 +1058,13 @@ const Compiler = struct {
                 const arg0: Reg = if (self.isWin64()) .rcx else .rdi;
                 const arg1: Reg = if (self.isWin64()) .rdx else .rsi;
                 const arg2: Reg = if (self.isWin64()) .r8 else .rdx;
+                const entries_mem = if (self.has_v128) ctxMem("call_entries_v128") else ctxMem("call_entries");
+                const direct_fn_mem = if (self.has_v128) ctxMem("call_direct_v128_fn") else ctxMem("call_direct_fn");
 
                 if (target_idx >= self.mod.imported_funcs) {
                     const callee_def = target_idx - self.mod.imported_funcs;
-                    // Check ctx.call_entries[callee_def] for fast direct native call.
-                    try self.asm_.load64(.r10, ctxMem("call_entries"));
+                    // Check ctx.call_entries[_v128][callee_def] for fast direct native call.
+                    try self.asm_.load64(.r10, entries_mem);
                     try self.asm_.load64(.r10, Mem.baseDisp(.r10, @intCast(@as(i64, callee_def) * 8)));
                     try self.asm_.testReg64(.r10, .r10);
                     const slow_br = try self.asm_.jccPlaceholder(.e);
@@ -1041,7 +1078,7 @@ const Compiler = struct {
                     try self.asm_.movReg64(arg0, .rbx);
                     try self.asm_.movImm32(arg1, target_idx);
                     try self.asm_.lea64(arg2, Mem.baseDisp(.r12, callee_frame_off));
-                    try self.asm_.load64(.r10, ctxMem("call_direct_fn"));
+                    try self.asm_.load64(.r10, direct_fn_mem);
                     try self.emitHostCallReg(.r10);
 
                     self.asm_.patchRel32(done_br, self.asm_.position()) catch return error.CodeTooLarge;
@@ -1049,7 +1086,7 @@ const Compiler = struct {
                     try self.asm_.movReg64(arg0, .rbx);
                     try self.asm_.movImm32(arg1, target_idx);
                     try self.asm_.lea64(arg2, Mem.baseDisp(.r12, callee_frame_off));
-                    try self.asm_.load64(.r10, ctxMem("call_direct_fn"));
+                    try self.asm_.load64(.r10, direct_fn_mem);
                     try self.emitHostCallReg(.r10);
                 }
 
@@ -1066,13 +1103,13 @@ const Compiler = struct {
             .call_indirect => {
                 const ci = instr.imm.call_indirect;
                 const callee_ty = self.mod.funcTypeAt(ci.type_index) orelse return error.UnsupportedCallTarget;
-                if (!isScalarFuncType(callee_ty)) return error.UnsupportedCallTarget;
+                if (!isNumericFuncType(callee_ty)) return error.UnsupportedCallTarget;
                 const callee_params: u32 = @intCast(callee_ty.params.len);
                 const callee_results: u32 = @intCast(callee_ty.results.len);
 
                 try self.pop64(.r9); // elem_idx
                 const arg_base = self.sp - callee_params;
-                const callee_frame_off: i32 = @intCast(@as(i64, self.total_locals + arg_base) * 8);
+                const callee_frame_off: i32 = @intCast(@as(i64, self.total_locals + arg_base) * self.slot_stride);
                 const tmp_base = self.total_locals + self.sp;
                 if (tmp_base + 5 > self.frame_slots) return error.FrameTooLarge;
                 try self.asm_.store64(self.slotMem(tmp_base + 3), .r9);
@@ -1085,33 +1122,34 @@ const Compiler = struct {
                 try self.asm_.store64(self.slotMem(tmp_base + 2), .rax);
                 try self.asm_.lea64(.rax, Mem.baseDisp(.r12, callee_frame_off));
                 try self.asm_.store64(self.slotMem(tmp_base + 4), .rax);
-                try self.emitHostCallFromSlots("call_indirect_fn", tmp_base, 5);
+                try self.emitHostCallFromSlots(if (self.has_v128) "call_indirect_v128_fn" else "call_indirect_fn", tmp_base, 5);
                 try self.emitPropagateTrapInEax();
                 self.sp = arg_base + callee_results;
             },
             .return_call => {
                 const target_idx = instr.imm.idx;
                 const callee_ty = self.mod.funcType(target_idx);
-                if (!isScalarFuncType(callee_ty)) return error.UnsupportedCallTarget;
+                if (!isNumericFuncType(callee_ty)) return error.UnsupportedCallTarget;
                 const callee_params: u32 = @intCast(callee_ty.params.len);
                 const arg_base = self.sp - callee_params;
                 try self.emitCheckpointCheck();
 
                 var i: u32 = 0;
                 while (i < callee_params) : (i += 1) {
-                    try self.asm_.load64(.rax, self.slotMem(self.total_locals + arg_base + i));
-                    try self.asm_.store64(self.slotMem(i), .rax);
+                    try self.emitCopyFrameSlot(i, self.total_locals + arg_base + i);
                 }
 
                 const arg0: Reg = if (self.isWin64()) .rcx else .rdi;
                 const arg1: Reg = if (self.isWin64()) .rdx else .rsi;
                 const arg2: Reg = if (self.isWin64()) .r8 else .rdx;
+                const entries_mem = if (self.has_v128) ctxMem("call_entries_v128") else ctxMem("call_entries");
+                const direct_fn_mem = if (self.has_v128) ctxMem("call_direct_v128_fn") else ctxMem("call_direct_fn");
                 if (target_idx >= self.mod.imported_funcs and (target_idx - self.mod.imported_funcs) == self.def_idx) {
                     const site = try self.asm_.jmpPlaceholder();
                     self.asm_.patchRel32(site, self.body_start_offset) catch return error.CodeTooLarge;
                 } else if (target_idx >= self.mod.imported_funcs) {
                     const callee_def = target_idx - self.mod.imported_funcs;
-                    try self.asm_.load64(.r10, ctxMem("call_entries"));
+                    try self.asm_.load64(.r10, entries_mem);
                     try self.asm_.load64(.r10, Mem.baseDisp(.r10, @intCast(@as(i64, callee_def) * 8)));
                     try self.asm_.testReg64(.r10, .r10);
                     const slow_br = try self.asm_.jccPlaceholder(.e);
@@ -1127,7 +1165,7 @@ const Compiler = struct {
                     try self.asm_.movReg64(arg0, .rbx);
                     try self.asm_.movImm32(arg1, target_idx);
                     try self.asm_.movReg64(arg2, .r12);
-                    try self.asm_.load64(.r10, ctxMem("call_direct_fn"));
+                    try self.asm_.load64(.r10, direct_fn_mem);
                     try self.emitHostCallReg(.r10);
                     const done = try self.asm_.jmpPlaceholder();
                     try self.shared_epilogue_branches.append(self.allocator, done);
@@ -1135,7 +1173,7 @@ const Compiler = struct {
                     try self.asm_.movReg64(arg0, .rbx);
                     try self.asm_.movImm32(arg1, target_idx);
                     try self.asm_.movReg64(arg2, .r12);
-                    try self.asm_.load64(.r10, ctxMem("call_direct_fn"));
+                    try self.asm_.load64(.r10, direct_fn_mem);
                     try self.emitHostCallReg(.r10);
                     const done = try self.asm_.jmpPlaceholder();
                     try self.shared_epilogue_branches.append(self.allocator, done);
@@ -1145,7 +1183,7 @@ const Compiler = struct {
             .return_call_indirect => {
                 const ci = instr.imm.call_indirect;
                 const callee_ty = self.mod.funcTypeAt(ci.type_index) orelse return error.UnsupportedCallTarget;
-                if (!isScalarFuncType(callee_ty)) return error.UnsupportedCallTarget;
+                if (!isNumericFuncType(callee_ty)) return error.UnsupportedCallTarget;
                 const callee_params: u32 = @intCast(callee_ty.params.len);
 
                 try self.pop64(.r9); // elem_idx
@@ -1157,8 +1195,7 @@ const Compiler = struct {
 
                 var i: u32 = 0;
                 while (i < callee_params) : (i += 1) {
-                    try self.asm_.load64(.rax, self.slotMem(self.total_locals + arg_base + i));
-                    try self.asm_.store64(self.slotMem(i), .rax);
+                    try self.emitCopyFrameSlot(i, self.total_locals + arg_base + i);
                 }
 
                 try self.asm_.store64(self.slotMem(tmp_base + 0), .rbx);
@@ -1167,7 +1204,7 @@ const Compiler = struct {
                 try self.asm_.movImm32(.rax, ci.type_index);
                 try self.asm_.store64(self.slotMem(tmp_base + 2), .rax);
                 try self.asm_.store64(self.slotMem(tmp_base + 4), .r12);
-                try self.emitHostCallFromSlots("resolve_indirect_fn", tmp_base, 5);
+                try self.emitHostCallFromSlots(if (self.has_v128) "resolve_indirect_v128_fn" else "resolve_indirect_fn", tmp_base, 5);
 
                 try self.asm_.testReg64(.rax, .rax);
                 try self.emitTrapIfCond(.e, .external_error);
@@ -1194,44 +1231,70 @@ const Compiler = struct {
                 self.sp -= 1;
             },
             .select, .typed_select => {
-                if (instr.op == .typed_select and !isScalarValType(instr.imm.type)) return error.UnsupportedOpcode;
-                try self.pop64(.rdx); // cond
-                try self.pop64(.rcx); // val2 (false)
-                try self.pop64(.rax); // val1 (true)
-                try self.asm_.testReg32(.rdx, .rdx);
-                try self.asm_.cmovcc64(.e, .rax, .rcx);
-                try self.push64(.rax);
+                if (instr.op == .typed_select and !isNumericValType(instr.imm.type)) return error.UnsupportedOpcode;
+                if (self.has_v128) {
+                    try self.pop64(.rdx); // cond
+                    try self.popV128(.xmm1); // val2 (false)
+                    try self.popV128(.xmm0); // val1 (true)
+                    try self.asm_.testReg32(.rdx, .rdx);
+                    const keep_true = try self.asm_.jccPlaceholder(.ne);
+                    try self.asm_.movdqa(.xmm0, .xmm1);
+                    self.asm_.patchRel32(keep_true, self.asm_.position()) catch return error.CodeTooLarge;
+                    try self.pushV128(.xmm0);
+                } else {
+                    try self.pop64(.rdx); // cond
+                    try self.pop64(.rcx); // val2 (false)
+                    try self.pop64(.rax); // val1 (true)
+                    try self.asm_.testReg32(.rdx, .rdx);
+                    try self.asm_.cmovcc64(.e, .rax, .rcx);
+                    try self.push64(.rax);
+                }
             },
             .local_get => {
-                try self.asm_.load64(.rax, self.slotMem(instr.imm.idx));
-                try self.push64(.rax);
+                const dst = self.total_locals + self.sp;
+                if (dst >= self.frame_slots) return error.FrameTooLarge;
+                try self.emitCopyFrameSlot(dst, instr.imm.idx);
+                self.sp += 1;
+                try self.checkCodeSize();
             },
             .local_set => {
-                try self.pop64(.rax);
-                try self.asm_.store64(self.slotMem(instr.imm.idx), .rax);
+                std.debug.assert(self.sp > 0);
+                self.sp -= 1;
+                try self.emitCopyFrameSlot(instr.imm.idx, self.total_locals + self.sp);
+                try self.checkCodeSize();
             },
             .local_tee => {
                 const top = self.total_locals + self.sp - 1;
-                try self.asm_.load64(.rax, self.slotMem(top));
-                try self.asm_.store64(self.slotMem(instr.imm.idx), .rax);
+                try self.emitCopyFrameSlot(instr.imm.idx, top);
+                try self.checkCodeSize();
             },
             .global_get => {
                 const gidx = instr.imm.idx;
                 const gty = self.mod.globalType(gidx);
-                if (!isScalarValType(gty.val)) return error.UnsupportedGlobal;
+                if (!isNumericValType(gty.val)) return error.UnsupportedGlobal;
                 try self.asm_.load64(.r10, ctxMem("globals"));
                 try self.asm_.load64(.r10, Mem.baseDisp(.r10, @intCast(@as(i64, gidx) * 8)));
-                try self.asm_.load64(.rax, Mem.baseDisp(.r10, 0));
-                try self.push64(.rax);
+                if (gty.val == .v128) {
+                    try self.asm_.loadDqu(.xmm0, Mem.baseDisp(.r10, 0));
+                    try self.pushV128(.xmm0);
+                } else {
+                    try self.asm_.load64(.rax, Mem.baseDisp(.r10, 0));
+                    try self.push64(.rax);
+                }
             },
             .global_set => {
                 const gidx = instr.imm.idx;
                 const gty = self.mod.globalType(gidx);
-                if (!isScalarValType(gty.val)) return error.UnsupportedGlobal;
-                try self.pop64(.rax);
+                if (!isNumericValType(gty.val)) return error.UnsupportedGlobal;
                 try self.asm_.load64(.r10, ctxMem("globals"));
                 try self.asm_.load64(.r10, Mem.baseDisp(.r10, @intCast(@as(i64, gidx) * 8)));
-                try self.asm_.store64(Mem.baseDisp(.r10, 0), .rax);
+                if (gty.val == .v128) {
+                    try self.popV128(.xmm0);
+                    try self.asm_.storeDqu(Mem.baseDisp(.r10, 0), .xmm0);
+                } else {
+                    try self.pop64(.rax);
+                    try self.asm_.store64(Mem.baseDisp(.r10, 0), .rax);
+                }
             },
 
             // ---- Linear memory 0 loads/stores/size ------------------------
@@ -2030,6 +2093,7 @@ const Compiler = struct {
             .i64_trunc_sat_f64_s => try self.emitTruncFloatToInt(true, true, false, true),
             .i64_trunc_sat_f64_u => try self.emitTruncFloatToInt(true, true, true, true),
             .i32_reinterpret_f32, .f32_reinterpret_i32, .i64_reinterpret_f64, .f64_reinterpret_i64 => {},
+            .simd => try baseline_x86_64_simd.compileSimd(self, instr),
 
             else => return error.UnsupportedOpcode,
         }
@@ -2058,8 +2122,8 @@ const Compiler = struct {
             try self.asm_.movReg64(.r12, .rsi); // locals_and_stack
         }
 
-        // Stack-buffer bounds check: r12 + frame_slots * 8 <= ctx.stack_end.
-        const frame_bytes: i32 = @intCast(@as(i64, self.frame_slots) * 8);
+        // Stack-buffer bounds check: r12 + frame_slots * slot_stride <= ctx.stack_end.
+        const frame_bytes: i32 = @intCast(@as(i64, self.frame_slots) * self.slot_stride);
         try self.asm_.lea64(.rax, Mem.baseDisp(.r12, frame_bytes));
         try self.asm_.load64(.rcx, ctxMem("stack_end"));
         try self.asm_.aluReg64(.cmp, .rax, .rcx);
@@ -2069,10 +2133,18 @@ const Compiler = struct {
 
         // Zero-initialize non-parameter locals.
         if (self.total_locals > self.param_count) {
-            try self.asm_.movImm32(.rax, 0);
-            var idx = self.param_count;
-            while (idx < self.total_locals) : (idx += 1) {
-                try self.asm_.store64(self.slotMem(idx), .rax);
+            if (self.has_v128) {
+                try self.asm_.pxor(.xmm0, .xmm0);
+                var idx = self.param_count;
+                while (idx < self.total_locals) : (idx += 1) {
+                    try self.asm_.storeDqu(self.slotMem(idx), .xmm0);
+                }
+            } else {
+                try self.asm_.movImm32(.rax, 0);
+                var idx = self.param_count;
+                while (idx < self.total_locals) : (idx += 1) {
+                    try self.asm_.store64(self.slotMem(idx), .rax);
+                }
             }
         }
 
@@ -2146,6 +2218,7 @@ const Compiler = struct {
             .frame_slots = self.frame_slots,
             .has_calls = self.has_calls,
             .has_loops = self.has_loops,
+            .has_v128 = self.has_v128,
         };
 
         // Fail-closed contract verification before returning any emitted code.
@@ -2171,16 +2244,54 @@ pub fn compileCode(
     if (def_idx >= mod.funcs.len or def_idx >= mod.code.len) return error.UnsupportedOpcode;
 
     const ft = mod.funcTypeAt(mod.funcs[def_idx]) orelse return error.NonNumericSignature;
-    if (!isScalarFuncType(ft)) return error.NonNumericSignature;
+    if (!isNumericFuncType(ft)) return error.NonNumericSignature;
 
+    var has_v128 = funcTypeHasV128(ft);
     const body = &mod.code[def_idx];
     for (body.locals) |vt| {
-        if (!isScalarValType(vt)) return error.NonNumericLocal;
+        if (!isNumericValType(vt)) return error.NonNumericLocal;
+        if (vt == .v128) has_v128 = true;
+    }
+    if (!has_v128) {
+        for (body.instrs) |instr| {
+            switch (instr.op) {
+                .simd => {
+                    has_v128 = true;
+                    break;
+                },
+                .typed_select => if (instr.imm.type == .v128) {
+                    has_v128 = true;
+                    break;
+                },
+                .global_get, .global_set => if (mod.globalType(instr.imm.idx).val == .v128) {
+                    has_v128 = true;
+                    break;
+                },
+                .block, .loop, .if_ => if (instr.imm.block.type.funcType(mod)) |bft| {
+                    if (funcTypeHasV128(bft)) {
+                        has_v128 = true;
+                        break;
+                    }
+                },
+                .call, .return_call => if (funcTypeHasV128(mod.funcType(instr.imm.idx))) {
+                    has_v128 = true;
+                    break;
+                },
+                .call_indirect, .return_call_indirect => if (mod.funcTypeAt(instr.imm.call_indirect.type_index)) |cft| {
+                    if (funcTypeHasV128(cft)) {
+                        has_v128 = true;
+                        break;
+                    }
+                },
+                else => {},
+            }
+        }
     }
     const total_locals: usize = ft.params.len + body.locals.len;
     const max_operand: usize = if (def_idx < mod.operand_depths.len) mod.operand_depths[def_idx] else 64;
     const frame_slots = total_locals + max_operand + ft.results.len + 8;
-    if (frame_slots > max_frame_slots) return error.FrameTooLarge;
+    const slot_limit: usize = if (has_v128) 2040 else max_frame_slots;
+    if (frame_slots > slot_limit) return error.FrameTooLarge;
 
     var compiler = Compiler{
         .allocator = allocator,
@@ -2193,6 +2304,8 @@ pub fn compileCode(
         .result_count = @intCast(ft.results.len),
         .total_locals = @intCast(total_locals),
         .frame_slots = @intCast(frame_slots),
+        .has_v128 = has_v128,
+        .slot_stride = if (has_v128) 16 else 8,
         .has_calls = has_calls,
         .asm_ = try Assembler.initDynamic(allocator, 512),
     };
@@ -2228,7 +2341,7 @@ pub fn compileFunction(
         .frame_slots = compiled.frame_slots,
         .has_calls = compiled.has_calls,
         .has_loops = compiled.has_loops,
-        .has_v128 = false,
+        .has_v128 = compiled.has_v128,
         .used_optimizer = false,
         .unwind = compiled.unwind,
     };
@@ -2537,5 +2650,120 @@ test "wasm baseline_x86_64: multi-memory, memory64, shared-memory, and atomic cm
             defer cc.deinit();
             try cc.envelope().verify();
         }
+    }
+}
+
+test "wasm baseline_x86_64: SIMD128 v128 lowering across 3 x86-64 ABIs and 5-target AOT ZJSB packaging (#1185)" {
+    const alloc = std.testing.allocator;
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const aot = @import("aot.zig");
+
+    const Helper = struct {
+        fn appendSection(out: *std.ArrayList(u8), gpa: std.mem.Allocator, id: u8, payload: []const u8) !void {
+            try out.append(gpa, id);
+            try appendUleb(out, gpa, payload.len);
+            try out.appendSlice(gpa, payload);
+        }
+        fn appendUleb(out: *std.ArrayList(u8), gpa: std.mem.Allocator, val: usize) !void {
+            var v = val;
+            while (true) {
+                var b: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) b |= 0x80;
+                try out.append(gpa, b);
+                if (v == 0) break;
+            }
+        }
+        fn appendBody(out: *std.ArrayList(u8), gpa: std.mem.Allocator, body: []const u8) !void {
+            try appendUleb(out, gpa, body.len);
+            try out.appendSlice(gpa, body);
+        }
+    };
+
+    var wasm: std.ArrayList(u8) = .empty;
+    defer wasm.deinit(alloc);
+    try wasm.appendSlice(alloc, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+
+    // Type 0: (v128, v128) -> v128, Type 1: (i32) -> i32
+    try Helper.appendSection(&wasm, alloc, 1, &.{
+        2,
+        0x60, 2, 0x7b, 0x7b, 1, 0x7b,
+        0x60, 1, 0x7f, 1, 0x7f,
+    });
+    try Helper.appendSection(&wasm, alloc, 3, &.{ 2, 0, 1 });
+    try Helper.appendSection(&wasm, alloc, 5, &.{ 1, 0x00, 1 }); // 1 mem0 i32 min 1
+
+    var code_sec: std.ArrayList(u8) = .empty;
+    defer code_sec.deinit(alloc);
+    try code_sec.append(alloc, 2);
+
+    // Body 0: (a: v128, b: v128) -> v128 exercising swizzle, shuffle, bitselect, i32x4.add/mul, f32x4.add/ceil, select!
+    try Helper.appendBody(&code_sec, alloc, &.{
+        1, 1, 0x7b, // 1 v128 local
+        0x20, 0, 0x20, 1, 0xfd, 0xae, 0x01, // i32x4.add (174)
+        0x20, 1, 0xfd, 0xb5, 0x01, // i32x4.mul (181)
+        0x22, 2, // local.tee 2
+        0x20, 0, 0xfd, 0x0e, // i8x16.swizzle (14)
+        0x20, 1, 0xfd, 0x0d, 0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23, // i8x16.shuffle (13)
+        0x20, 0, 0x20, 2, 0xfd, 0x52, // v128.bitselect (82)
+        0xfd, 0x67, // f32x4.ceil (103)
+        0x20, 0, 0xfd, 0xe4, 0x01, // f32x4.add (228)
+        0x20, 1, 0x41, 1, 0x1b, // select (v128!)
+        0x0b,
+    });
+
+    // Body 1: (addr: i32) -> i32 exercising v128.load, v128.store, i32x4.splat, i8x16.bitmask, v128.any_true, i64x2.mul
+    try Helper.appendBody(&code_sec, alloc, &.{
+        0,
+        0x20, 0, // dst addr
+        0x20, 0, 0xfd, 0x00, 0x04, 0, // v128.load mem0
+        0x20, 0, 0xfd, 0x11, // i32x4.splat (17)
+        0xfd, 0xd5, 0x01, // i64x2.mul (213)
+        0xfd, 0x0b, 0x04, 16, // v128.store offset=16
+        0x20, 0, 0xfd, 0x00, 0x04, 16, // v128.load offset=16
+        0xfd, 0x64, // i8x16.bitmask (100)
+        0x20, 0, 0xfd, 0x00, 0x04, 16, // v128.load offset=16
+        0xfd, 0x53, // v128.any_true (83)
+        0x6a, // i32.add
+        0x0b,
+    });
+
+    try Helper.appendSection(&wasm, alloc, 10, code_sec.items);
+
+    const feats = types.Features{ .fixed_width_simd = true };
+    var diag = types.Diagnostic{};
+    const mod = try decode.decodeWithFeatures(alloc, wasm.items, feats, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    // Verify all 3 x86-64 ABIs compile BOTH SIMD128 functions with has_v128=true and valid envelopes!
+    inline for (.{
+        backend_contract.TargetAbi.linux_x86_64,
+        backend_contract.TargetAbi.darwin_x86_64,
+        backend_contract.TargetAbi.windows_x86_64,
+    }) |abi| {
+        for (0..2) |i| {
+            var cc = try compileCode(alloc, mod, true, @intCast(i), false, abi, .{});
+            defer cc.deinit();
+            try std.testing.expect(cc.has_v128);
+            try cc.envelope().verify();
+        }
+    }
+
+    // Verify ALL 5 target ABIs package the SIMD128 module into valid ZJSB .wasm_aot containers!
+    inline for (.{
+        backend_contract.TargetAbi.darwin_aarch64,
+        backend_contract.TargetAbi.linux_aarch64,
+        backend_contract.TargetAbi.darwin_x86_64,
+        backend_contract.TargetAbi.linux_x86_64,
+        backend_contract.TargetAbi.windows_x86_64,
+    }) |abi| {
+        const zjsb = try aot.compileModule(alloc, mod, .{
+            .target_abi = abi,
+            .enable_optimize = true,
+        });
+        defer alloc.free(zjsb);
+        try std.testing.expect(zjsb.len > 64);
     }
 }

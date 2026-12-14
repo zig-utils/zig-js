@@ -1033,23 +1033,253 @@ pub const Assembler = struct {
     pub fn pand(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void {
         try self.emitSseRegReg(0x66, 0xdb, dst, src);
     }
+    pub fn pandn(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void {
+        try self.emitSseRegReg(0x66, 0xdf, dst, src);
+    }
     pub fn por(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void {
         try self.emitSseRegReg(0x66, 0xeb, dst, src);
     }
     pub fn pxor(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void {
         try self.emitSseRegReg(0x66, 0xef, dst, src);
     }
-    pub fn addps(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void {
-        try self.emitSseRegReg(null, 0x58, dst, src);
+    pub fn movdqa(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void {
+        if (dst == src) return;
+        try self.emitSseRegReg(0x66, 0x6f, dst, src);
     }
-    pub fn mulps(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void {
-        try self.emitSseRegReg(null, 0x59, dst, src);
+
+    fn emitSse38RegReg(self: *Assembler, opcode: u8, dst: Xmm, src: Xmm) EmitError!void {
+        try self.emit8(0x66);
+        try self.emitRex(false, dst.isHigh(), false, src.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0x38, opcode });
+        try self.emitModRmReg(dst.low(), src.low());
     }
-    pub fn addpd(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void {
-        try self.emitSseRegReg(0x66, 0x58, dst, src);
+
+    fn emitSseImm8(self: *Assembler, prefix: ?u8, opcode: u8, dst: Xmm, src: Xmm, imm: u8) EmitError!void {
+        try self.emitSseRegReg(prefix, opcode, dst, src);
+        try self.emit8(imm);
     }
-    pub fn mulpd(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void {
-        try self.emitSseRegReg(0x66, 0x59, dst, src);
+
+    fn emitSseShiftImm(self: *Assembler, opcode: u8, ext: u3, dst: Xmm, imm: u8) EmitError!void {
+        try self.emit8(0x66);
+        try self.emitRex(false, false, false, dst.isHigh());
+        try self.emitBytes(&.{ 0x0f, opcode });
+        try self.emitModRmReg(ext, dst.low());
+        try self.emit8(imm);
+    }
+
+    // Packed integer arithmetic, saturation, min/max, avg, abs, compare
+    pub fn paddb(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xfc, dst, src); }
+    pub fn paddw(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xfd, dst, src); }
+    pub fn paddq(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xd4, dst, src); }
+    pub fn psubb(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xf8, dst, src); }
+    pub fn psubw(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xf9, dst, src); }
+    pub fn psubq(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xfb, dst, src); }
+    pub fn paddsb(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xec, dst, src); }
+    pub fn paddsw(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xed, dst, src); }
+    pub fn paddusb(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xdc, dst, src); }
+    pub fn paddusw(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xdd, dst, src); }
+    pub fn psubsb(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xe8, dst, src); }
+    pub fn psubsw(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xe9, dst, src); }
+    pub fn psubusb(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xd8, dst, src); }
+    pub fn psubusw(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xd9, dst, src); }
+    pub fn pmullw(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xd5, dst, src); }
+    pub fn pmulld(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x40, dst, src); }
+    pub fn pmuludq(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xf4, dst, src); }
+    pub fn pmaddwd(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xf5, dst, src); }
+    pub fn pminsb(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x38, dst, src); }
+    pub fn pminub(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xda, dst, src); }
+    pub fn pminsw(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xea, dst, src); }
+    pub fn pminuw(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x3a, dst, src); }
+    pub fn pminsd(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x39, dst, src); }
+    pub fn pminud(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x3b, dst, src); }
+    pub fn pmaxsb(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x3c, dst, src); }
+    pub fn pmaxub(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xde, dst, src); }
+    pub fn pmaxsw(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xee, dst, src); }
+    pub fn pmaxuw(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x3e, dst, src); }
+    pub fn pmaxsd(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x3d, dst, src); }
+    pub fn pmaxud(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x3f, dst, src); }
+    pub fn pavgb(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xe0, dst, src); }
+    pub fn pavgw(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xe3, dst, src); }
+    pub fn pabsb(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x1c, dst, src); }
+    pub fn pabsw(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x1d, dst, src); }
+    pub fn pabsd(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x1e, dst, src); }
+    pub fn pcmpeqb(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0x74, dst, src); }
+    pub fn pcmpeqw(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0x75, dst, src); }
+    pub fn pcmpeqd(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0x76, dst, src); }
+    pub fn pcmpeqq(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x29, dst, src); }
+    pub fn pcmpgtb(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0x64, dst, src); }
+    pub fn pcmpgtw(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0x65, dst, src); }
+    pub fn pcmpgtd(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0x66, dst, src); }
+    pub fn pcmpgtq(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x37, dst, src); }
+
+    // Packed shifts (reg count in xmm and immediate count)
+    pub fn psllwReg(self: *Assembler, dst: Xmm, cnt: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xf1, dst, cnt); }
+    pub fn pslldReg(self: *Assembler, dst: Xmm, cnt: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xf2, dst, cnt); }
+    pub fn psllqReg(self: *Assembler, dst: Xmm, cnt: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xf3, dst, cnt); }
+    pub fn psrlwReg(self: *Assembler, dst: Xmm, cnt: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xd1, dst, cnt); }
+    pub fn psrldReg(self: *Assembler, dst: Xmm, cnt: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xd2, dst, cnt); }
+    pub fn psrlqReg(self: *Assembler, dst: Xmm, cnt: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xd3, dst, cnt); }
+    pub fn psrawReg(self: *Assembler, dst: Xmm, cnt: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xe1, dst, cnt); }
+    pub fn psradReg(self: *Assembler, dst: Xmm, cnt: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xe2, dst, cnt); }
+    pub fn psllwImm(self: *Assembler, dst: Xmm, imm: u8) EmitError!void { try self.emitSseShiftImm(0x71, 6, dst, imm); }
+    pub fn psrlwImm(self: *Assembler, dst: Xmm, imm: u8) EmitError!void { try self.emitSseShiftImm(0x71, 2, dst, imm); }
+    pub fn psrawImm(self: *Assembler, dst: Xmm, imm: u8) EmitError!void { try self.emitSseShiftImm(0x71, 4, dst, imm); }
+    pub fn pslldImm(self: *Assembler, dst: Xmm, imm: u8) EmitError!void { try self.emitSseShiftImm(0x72, 6, dst, imm); }
+    pub fn psrldImm(self: *Assembler, dst: Xmm, imm: u8) EmitError!void { try self.emitSseShiftImm(0x72, 2, dst, imm); }
+    pub fn psradImm(self: *Assembler, dst: Xmm, imm: u8) EmitError!void { try self.emitSseShiftImm(0x72, 4, dst, imm); }
+    pub fn psllqImm(self: *Assembler, dst: Xmm, imm: u8) EmitError!void { try self.emitSseShiftImm(0x73, 6, dst, imm); }
+    pub fn psrlqImm(self: *Assembler, dst: Xmm, imm: u8) EmitError!void { try self.emitSseShiftImm(0x73, 2, dst, imm); }
+    pub fn pslldqImm(self: *Assembler, dst: Xmm, imm: u8) EmitError!void { try self.emitSseShiftImm(0x73, 7, dst, imm); }
+    pub fn psrldqImm(self: *Assembler, dst: Xmm, imm: u8) EmitError!void { try self.emitSseShiftImm(0x73, 3, dst, imm); }
+
+    // Pack, unpack, extend, shuffle, blend, test, masks, insert/extract
+    pub fn packsswb(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0x63, dst, src); }
+    pub fn packuswb(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0x67, dst, src); }
+    pub fn packssdw(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0x6b, dst, src); }
+    pub fn packusdw(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x2b, dst, src); }
+    pub fn punpcklbw(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0x60, dst, src); }
+    pub fn punpcklwd(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0x61, dst, src); }
+    pub fn punpckldq(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0x62, dst, src); }
+    pub fn punpcklqdq(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0x6c, dst, src); }
+    pub fn punpckhbw(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0x68, dst, src); }
+    pub fn punpckhwd(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0x69, dst, src); }
+    pub fn punpckhdq(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0x6a, dst, src); }
+    pub fn punpckhqdq(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0x6d, dst, src); }
+    pub fn pmovsxbw(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x20, dst, src); }
+    pub fn pmovsxwd(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x23, dst, src); }
+    pub fn pmovsxdq(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x25, dst, src); }
+    pub fn pmovzxbw(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x30, dst, src); }
+    pub fn pmovzxwd(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x33, dst, src); }
+    pub fn pmovzxdq(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x35, dst, src); }
+    pub fn pshufb(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x00, dst, src); }
+    pub fn pblendvb(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x10, dst, src); }
+    pub fn ptest(self: *Assembler, a: Xmm, b: Xmm) EmitError!void { try self.emitSse38RegReg(0x17, a, b); }
+    pub fn pshufd(self: *Assembler, dst: Xmm, src: Xmm, imm: u8) EmitError!void { try self.emitSseImm8(0x66, 0x70, dst, src, imm); }
+    pub fn pshuflw(self: *Assembler, dst: Xmm, src: Xmm, imm: u8) EmitError!void { try self.emitSseImm8(0xf2, 0x70, dst, src, imm); }
+    pub fn pshufhw(self: *Assembler, dst: Xmm, src: Xmm, imm: u8) EmitError!void { try self.emitSseImm8(0xf3, 0x70, dst, src, imm); }
+
+    pub fn pmovmskb(self: *Assembler, dst: Reg, src: Xmm) EmitError!void {
+        try self.emit8(0x66);
+        try self.emitRex(false, dst.isHigh(), false, src.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0xd7 });
+        try self.emitModRmReg(dst.low(), src.low());
+    }
+
+    pub fn movmskps(self: *Assembler, dst: Reg, src: Xmm) EmitError!void {
+        try self.emitRex(false, dst.isHigh(), false, src.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0x50 });
+        try self.emitModRmReg(dst.low(), src.low());
+    }
+
+    pub fn movmskpd(self: *Assembler, dst: Reg, src: Xmm) EmitError!void {
+        try self.emit8(0x66);
+        try self.emitRex(false, dst.isHigh(), false, src.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0x50 });
+        try self.emitModRmReg(dst.low(), src.low());
+    }
+
+    pub fn pinsrb(self: *Assembler, dst: Xmm, src: Reg, lane: u8) EmitError!void {
+        try self.emit8(0x66);
+        try self.emitRex(false, dst.isHigh(), false, src.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0x3a, 0x20 });
+        try self.emitModRmReg(dst.low(), src.low());
+        try self.emit8(lane);
+    }
+
+    pub fn pinsrw(self: *Assembler, dst: Xmm, src: Reg, lane: u8) EmitError!void {
+        try self.emit8(0x66);
+        try self.emitRex(false, dst.isHigh(), false, src.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0xc4 });
+        try self.emitModRmReg(dst.low(), src.low());
+        try self.emit8(lane);
+    }
+
+    pub fn pinsrd(self: *Assembler, dst: Xmm, src: Reg, lane: u8) EmitError!void {
+        try self.emit8(0x66);
+        try self.emitRex(false, dst.isHigh(), false, src.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0x3a, 0x22 });
+        try self.emitModRmReg(dst.low(), src.low());
+        try self.emit8(lane);
+    }
+
+    pub fn pinsrq(self: *Assembler, dst: Xmm, src: Reg, lane: u8) EmitError!void {
+        try self.emit8(0x66);
+        try self.emitRex(true, dst.isHigh(), false, src.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0x3a, 0x22 });
+        try self.emitModRmReg(dst.low(), src.low());
+        try self.emit8(lane);
+    }
+
+    pub fn pextrb(self: *Assembler, dst: Reg, src: Xmm, lane: u8) EmitError!void {
+        try self.emit8(0x66);
+        try self.emitRex(false, src.isHigh(), false, dst.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0x3a, 0x14 });
+        try self.emitModRmReg(src.low(), dst.low());
+        try self.emit8(lane);
+    }
+
+    pub fn pextrw(self: *Assembler, dst: Reg, src: Xmm, lane: u8) EmitError!void {
+        try self.emit8(0x66);
+        try self.emitRex(false, dst.isHigh(), false, src.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0xc5 });
+        try self.emitModRmReg(dst.low(), src.low());
+        try self.emit8(lane);
+    }
+
+    pub fn pextrd(self: *Assembler, dst: Reg, src: Xmm, lane: u8) EmitError!void {
+        try self.emit8(0x66);
+        try self.emitRex(false, src.isHigh(), false, dst.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0x3a, 0x16 });
+        try self.emitModRmReg(src.low(), dst.low());
+        try self.emit8(lane);
+    }
+
+    pub fn pextrq(self: *Assembler, dst: Reg, src: Xmm, lane: u8) EmitError!void {
+        try self.emit8(0x66);
+        try self.emitRex(true, src.isHigh(), false, dst.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0x3a, 0x16 });
+        try self.emitModRmReg(src.low(), dst.low());
+        try self.emit8(lane);
+    }
+
+    // Packed floating-point arithmetic, comparisons, rounding, conversions
+    pub fn addps(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(null, 0x58, dst, src); }
+    pub fn subps(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(null, 0x5c, dst, src); }
+    pub fn mulps(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(null, 0x59, dst, src); }
+    pub fn divps(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(null, 0x5e, dst, src); }
+    pub fn sqrtps(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(null, 0x51, dst, src); }
+    pub fn minps(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(null, 0x5d, dst, src); }
+    pub fn maxps(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(null, 0x5f, dst, src); }
+    pub fn addpd(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0x58, dst, src); }
+    pub fn subpd(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0x5c, dst, src); }
+    pub fn mulpd(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0x59, dst, src); }
+    pub fn divpd(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0x5e, dst, src); }
+    pub fn sqrtpd(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0x51, dst, src); }
+    pub fn minpd(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0x5d, dst, src); }
+    pub fn maxpd(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0x5f, dst, src); }
+    pub fn cmpps(self: *Assembler, dst: Xmm, src: Xmm, pred: u8) EmitError!void { try self.emitSseImm8(null, 0xc2, dst, src, pred); }
+    pub fn cmppd(self: *Assembler, dst: Xmm, src: Xmm, pred: u8) EmitError!void { try self.emitSseImm8(0x66, 0xc2, dst, src, pred); }
+    pub fn cvtdq2ps(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(null, 0x5b, dst, src); }
+    pub fn cvttps2dq(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0xf3, 0x5b, dst, src); }
+    pub fn cvtdq2pd(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0xf3, 0xe6, dst, src); }
+    pub fn cvttpd2dq(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xe6, dst, src); }
+    pub fn cvtps2pd(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(null, 0x5a, dst, src); }
+    pub fn cvtpd2ps(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0x5a, dst, src); }
+
+    pub fn roundps(self: *Assembler, dst: Xmm, src: Xmm, mode: RoundMode) EmitError!void {
+        try self.emit8(0x66);
+        try self.emitRex(false, dst.isHigh(), false, src.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0x3a, 0x08 });
+        try self.emitModRmReg(dst.low(), src.low());
+        try self.emit8(@intFromEnum(mode));
+    }
+
+    pub fn roundpd(self: *Assembler, dst: Xmm, src: Xmm, mode: RoundMode) EmitError!void {
+        try self.emit8(0x66);
+        try self.emitRex(false, dst.isHigh(), false, src.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0x3a, 0x09 });
+        try self.emitModRmReg(dst.low(), src.low());
+        try self.emit8(@intFromEnum(mode));
     }
 };
 
@@ -1199,5 +1429,48 @@ test "x86-64: ReturnBranches and OOM/NoSpace fail-closed behavior" {
         0x90,
         0xe9, 0x00, 0x00, 0x00, 0x00,
         0xc3,
+    }, a.bytes());
+}
+
+test "x86-64: Intel SDM Vol. 2 byte-exact SSSE3/SSE4.1/SSE4.2 SIMD128 encodings (#1185)" {
+    var buf: [256]u8 = undefined;
+    var a = Assembler.init(&buf);
+
+    try a.pshufb(.xmm0, .xmm1); // 66 0F 38 00 C1
+    try a.pblendvb(.xmm1, .xmm2); // 66 0F 38 10 CA
+    try a.ptest(.xmm0, .xmm0); // 66 0F 38 17 C0
+    try a.pmulld(.xmm2, .xmm3); // 66 0F 38 40 D3
+    try a.pcmpeqq(.xmm0, .xmm1); // 66 0F 38 29 C1
+    try a.pcmpgtq(.xmm0, .xmm1); // 66 0F 38 37 C1
+    try a.pshufd(.xmm0, .xmm1, 0xe4); // 66 0F 70 C1 E4
+    try a.pslldImm(.xmm0, 4); // 66 0F 72 F0 04
+    try a.psrldqImm(.xmm1, 8); // 66 0F 73 D9 08
+    try a.pmovmskb(.rax, .xmm1); // 66 0F D7 C1
+    try a.pinsrb(.xmm0, .rax, 3); // 66 0F 3A 20 C0 03
+    try a.pinsrq(.xmm1, .r9, 1); // 66 49 0F 3A 22 C9 01
+    try a.pextrb(.rax, .xmm2, 5); // 66 0F 3A 14 D0 05
+    try a.pextrq(.r8, .xmm1, 1); // 66 49 0F 3A 16 C8 01
+    try a.cmpps(.xmm0, .xmm1, 1); // 0F C2 C1 01
+    try a.roundps(.xmm0, .xmm1, .ceil); // 66 0F 3A 08 C1 0A
+    try a.roundpd(.xmm2, .xmm3, .trunc); // 66 0F 3A 09 D3 0B
+
+    try std.testing.expectEqualSlices(u8, &.{
+        0x66, 0x0f, 0x38, 0x00, 0xc1,
+        0x66, 0x0f, 0x38, 0x10, 0xca,
+        0x66, 0x0f, 0x38, 0x17, 0xc0,
+        0x66, 0x0f, 0x38, 0x40, 0xd3,
+        0x66, 0x0f, 0x38, 0x29, 0xc1,
+        0x66, 0x0f, 0x38, 0x37, 0xc1,
+        0x66, 0x0f, 0x70, 0xc1, 0xe4,
+        0x66, 0x0f, 0x72, 0xf0, 0x04,
+        0x66, 0x0f, 0x73, 0xd9, 0x08,
+        0x66, 0x0f, 0xd7, 0xc1,
+        0x66, 0x0f, 0x3a, 0x20, 0xc0, 0x03,
+        0x66, 0x49, 0x0f, 0x3a, 0x22, 0xc9, 0x01,
+        0x66, 0x0f, 0x3a, 0x14, 0xd0, 0x05,
+        0x66, 0x49, 0x0f, 0x3a, 0x16, 0xc8, 0x01,
+        0x0f, 0xc2, 0xc1, 0x01,
+        0x66, 0x0f, 0x3a, 0x08, 0xc1, 0x0a,
+        0x66, 0x0f, 0x3a, 0x09, 0xd3, 0x0b,
     }, a.bytes());
 }
