@@ -132,6 +132,7 @@ const Compiler = struct {
     frame_slots: u32,
     has_calls: bool,
     has_loops: bool = false,
+    body_start_offset: usize = 0,
     sp: u32 = 0,
     asm_: Assembler,
     control: std.ArrayListUnmanaged(ControlFrame) = .empty,
@@ -201,6 +202,447 @@ const Compiler = struct {
         } else {
             try self.asm_.callReg(target);
         }
+    }
+
+    /// Emit a C-ABI call with up to 6 integer arguments stored in temp frame slots
+    /// `[arg_slot_base .. arg_slot_base + argc)`. Handles SysV (`rdi,rsi,rdx,rcx,r8,r9`)
+    /// and Win64 (`rcx,rdx,r8,r9,[rsp+32],[rsp+40]` with 48-byte aligned frame) cleanly.
+    fn emitHostCallFromSlots(self: *Compiler, fn_field: []const u8, arg_slot_base: u32, argc: u32) CompileError!void {
+        std.debug.assert(argc <= 6);
+        if (self.isWin64()) {
+            const stack_alloc: i32 = if (argc > 4) 48 else 32;
+            try self.asm_.aluImm64(.sub, .rsp, stack_alloc);
+            if (argc >= 6) {
+                try self.asm_.load64(.rax, self.slotMem(arg_slot_base + 5));
+                try self.asm_.store64(Mem.baseDisp(.rsp, 40), .rax);
+            }
+            if (argc >= 5) {
+                try self.asm_.load64(.rax, self.slotMem(arg_slot_base + 4));
+                try self.asm_.store64(Mem.baseDisp(.rsp, 32), .rax);
+            }
+            const win_regs = [_]Reg{ .rcx, .rdx, .r8, .r9 };
+            const reg_n = @min(argc, 4);
+            for (0..reg_n) |i| {
+                try self.asm_.load64(win_regs[i], self.slotMem(arg_slot_base + @as(u32, @intCast(i))));
+            }
+            try self.asm_.load64(.r10, Mem.baseDisp(.rbx, @intCast(runtimeCtxFieldOffset(fn_field))));
+            try self.asm_.callReg(.r10);
+            try self.asm_.aluImm64(.add, .rsp, stack_alloc);
+        } else {
+            const sysv_regs = [_]Reg{ .rdi, .rsi, .rdx, .rcx, .r8, .r9 };
+            for (0..argc) |i| {
+                try self.asm_.load64(sysv_regs[i], self.slotMem(arg_slot_base + @as(u32, @intCast(i))));
+            }
+            try self.asm_.load64(.r10, Mem.baseDisp(.rbx, @intCast(runtimeCtxFieldOffset(fn_field))));
+            try self.asm_.callReg(.r10);
+        }
+    }
+
+    fn runtimeCtxFieldOffset(field: []const u8) usize {
+        if (std.mem.eql(u8, field, "memory_grow_fn")) return @offsetOf(RuntimeContext, "memory_grow_fn");
+        if (std.mem.eql(u8, field, "memory_copy_fn")) return @offsetOf(RuntimeContext, "memory_copy_fn");
+        if (std.mem.eql(u8, field, "memory_fill_fn")) return @offsetOf(RuntimeContext, "memory_fill_fn");
+        if (std.mem.eql(u8, field, "memory_init_fn")) return @offsetOf(RuntimeContext, "memory_init_fn");
+        if (std.mem.eql(u8, field, "data_drop_fn")) return @offsetOf(RuntimeContext, "data_drop_fn");
+        if (std.mem.eql(u8, field, "call_indirect_fn")) return @offsetOf(RuntimeContext, "call_indirect_fn");
+        if (std.mem.eql(u8, field, "resolve_indirect_fn")) return @offsetOf(RuntimeContext, "resolve_indirect_fn");
+        if (std.mem.eql(u8, field, "atomic_notify_fn")) return @offsetOf(RuntimeContext, "atomic_notify_fn");
+        if (std.mem.eql(u8, field, "atomic_wait_fn")) return @offsetOf(RuntimeContext, "atomic_wait_fn");
+        unreachable;
+    }
+
+    fn emitPropagateTrapInEax(self: *Compiler) CompileError!void {
+        try self.asm_.testReg32(.rax, .rax);
+        const trap_br = try self.asm_.jccPlaceholder(.ne);
+        try self.shared_epilogue_branches.append(self.allocator, trap_br);
+    }
+
+    fn emitFloatMinMax(self: *Compiler, is_f64: bool, is_max: bool) CompileError!void {
+        try self.pop64(.rcx); // rhs
+        try self.pop64(.rax); // lhs
+        if (is_f64) {
+            try self.asm_.movqFromGpr(.xmm0, .rax);
+            try self.asm_.movqFromGpr(.xmm1, .rcx);
+            try self.asm_.ucomisd(.xmm0, .xmm1);
+        } else {
+            try self.asm_.movdFromGpr(.xmm0, .rax);
+            try self.asm_.movdFromGpr(.xmm1, .rcx);
+            try self.asm_.ucomiss(.xmm0, .xmm1);
+        }
+        // NaN (PF=1) -> canonical qNaN; equal (ZF=1, PF=0) -> sign-bit combine for -0.0/+0.0.
+        const nan_br = try self.asm_.jccPlaceholder(.p);
+        const eq_br = try self.asm_.jccPlaceholder(.e);
+        if (is_f64) {
+            if (is_max) try self.asm_.maxsd(.xmm0, .xmm1) else try self.asm_.minsd(.xmm0, .xmm1);
+            try self.asm_.movqToGpr(.rax, .xmm0);
+        } else {
+            if (is_max) try self.asm_.maxss(.xmm0, .xmm1) else try self.asm_.minss(.xmm0, .xmm1);
+            try self.asm_.movdToGpr(.rax, .xmm0);
+        }
+        const done1 = try self.asm_.jmpPlaceholder();
+
+        self.asm_.patchRel32(eq_br, self.asm_.position()) catch return error.CodeTooLarge;
+        if (is_f64) {
+            // max(-0, +0) = +0 (AND sign bit); min(-0, +0) = -0 (OR sign bit)
+            if (is_max) try self.asm_.aluReg64(.and_, .rax, .rcx) else try self.asm_.aluReg64(.or_, .rax, .rcx);
+        } else {
+            if (is_max) try self.asm_.aluReg32(.and_, .rax, .rcx) else try self.asm_.aluReg32(.or_, .rax, .rcx);
+        }
+        const done2 = try self.asm_.jmpPlaceholder();
+
+        self.asm_.patchRel32(nan_br, self.asm_.position()) catch return error.CodeTooLarge;
+        if (is_f64) {
+            try self.asm_.movImm64(.rax, 0x7ff8_0000_0000_0000);
+        } else {
+            try self.asm_.movImm32(.rax, 0x7fc0_0000);
+        }
+
+        const end = self.asm_.position();
+        self.asm_.patchRel32(done1, end) catch return error.CodeTooLarge;
+        self.asm_.patchRel32(done2, end) catch return error.CodeTooLarge;
+        try self.push64(.rax);
+    }
+
+    fn emitTruncFloatToInt(
+        self: *Compiler,
+        src_is_f64: bool,
+        dst_is_i64: bool,
+        is_unsigned: bool,
+        saturating: bool,
+    ) CompileError!void {
+        try self.pop64(.rax);
+        if (src_is_f64) {
+            try self.asm_.movqFromGpr(.xmm0, .rax);
+            try self.asm_.ucomisd(.xmm0, .xmm0);
+        } else {
+            try self.asm_.movdFromGpr(.xmm0, .rax);
+            try self.asm_.ucomiss(.xmm0, .xmm0);
+        }
+        // NaN check (PF=1)
+        const nan_br = try self.asm_.jccPlaceholder(.p);
+
+        // Bounds constants in source float format:
+        // Valid range is (low_excl, high_excl) for strict `<` or `[low_incl, high_excl)`.
+        const low_bits: u64 = if (is_unsigned)
+            (if (src_is_f64) @bitCast(@as(f64, -1.0)) else @as(u32, @bitCast(@as(f32, -1.0))))
+        else if (!dst_is_i64)
+            (if (src_is_f64) @bitCast(@as(f64, -2147483649.0)) else @as(u32, @bitCast(@as(f32, -2147483648.0))))
+        else
+            (if (src_is_f64) @bitCast(@as(f64, -9223372036854775808.0)) else @as(u32, @bitCast(@as(f32, -9223372036854775808.0))));
+
+        const high_bits: u64 = if (!dst_is_i64 and !is_unsigned)
+            (if (src_is_f64) @bitCast(@as(f64, 2147483648.0)) else @as(u32, @bitCast(@as(f32, 2147483648.0))))
+        else if (!dst_is_i64 and is_unsigned)
+            (if (src_is_f64) @bitCast(@as(f64, 4294967296.0)) else @as(u32, @bitCast(@as(f32, 4294967296.0))))
+        else if (dst_is_i64 and !is_unsigned)
+            (if (src_is_f64) @bitCast(@as(f64, 9223372036854775808.0)) else @as(u32, @bitCast(@as(f32, 9223372036854775808.0))))
+        else
+            (if (src_is_f64) @bitCast(@as(f64, 18446744073709551616.0)) else @as(u32, @bitCast(@as(f32, 18446744073709551616.0))));
+
+        // Compare against lower bound.
+        if (src_is_f64) {
+            try self.asm_.movImm64(.rcx, low_bits);
+            try self.asm_.movqFromGpr(.xmm1, .rcx);
+            try self.asm_.ucomisd(.xmm0, .xmm1);
+        } else {
+            try self.asm_.movImm32(.rcx, @truncate(low_bits));
+            try self.asm_.movdFromGpr(.xmm1, .rcx);
+            try self.asm_.ucomiss(.xmm0, .xmm1);
+        }
+        const low_cond: Condition = if (is_unsigned or (!dst_is_i64 and src_is_f64)) .be else .b;
+        const under_br = try self.asm_.jccPlaceholder(low_cond);
+
+        // Compare against upper bound (>= high_excl -> overflow).
+        if (src_is_f64) {
+            try self.asm_.movImm64(.rcx, high_bits);
+            try self.asm_.movqFromGpr(.xmm1, .rcx);
+            try self.asm_.ucomisd(.xmm0, .xmm1);
+        } else {
+            try self.asm_.movImm32(.rcx, @truncate(high_bits));
+            try self.asm_.movdFromGpr(.xmm1, .rcx);
+            try self.asm_.ucomiss(.xmm0, .xmm1);
+        }
+        const over_br = try self.asm_.jccPlaceholder(.ae);
+
+        // In-range conversion!
+        if (dst_is_i64 and is_unsigned) {
+            // Split around 2^63 (`0x43e0_0000_0000_0000` / `0x5f00_0000`).
+            if (src_is_f64) {
+                try self.asm_.movImm64(.rcx, @bitCast(@as(f64, 9223372036854775808.0)));
+                try self.asm_.movqFromGpr(.xmm1, .rcx);
+                try self.asm_.ucomisd(.xmm0, .xmm1);
+            } else {
+                try self.asm_.movImm32(.rcx, @bitCast(@as(f32, 9223372036854775808.0)));
+                try self.asm_.movdFromGpr(.xmm1, .rcx);
+                try self.asm_.ucomiss(.xmm0, .xmm1);
+            }
+            const big_br = try self.asm_.jccPlaceholder(.ae);
+            if (src_is_f64) try self.asm_.cvttsd2si64(.rax, .xmm0) else try self.asm_.cvttss2si64(.rax, .xmm0);
+            const conv_done1 = try self.asm_.jmpPlaceholder();
+            self.asm_.patchRel32(big_br, self.asm_.position()) catch return error.CodeTooLarge;
+            if (src_is_f64) {
+                try self.asm_.subsd(.xmm0, .xmm1);
+                try self.asm_.cvttsd2si64(.rax, .xmm0);
+            } else {
+                try self.asm_.subss(.xmm0, .xmm1);
+                try self.asm_.cvttss2si64(.rax, .xmm0);
+            }
+            try self.asm_.movImm64(.rcx, 0x8000_0000_0000_0000);
+            try self.asm_.aluReg64(.xor_, .rax, .rcx);
+            self.asm_.patchRel32(conv_done1, self.asm_.position()) catch return error.CodeTooLarge;
+        } else if (!dst_is_i64 and is_unsigned) {
+            // i32.trunc_u fits directly into signed i64 (`cvttsd2si64`/`cvttss2si64`) then zero-extend 32!
+            if (src_is_f64) try self.asm_.cvttsd2si64(.rax, .xmm0) else try self.asm_.cvttss2si64(.rax, .xmm0);
+            try self.asm_.movReg32(.rax, .rax);
+        } else if (dst_is_i64) {
+            if (src_is_f64) try self.asm_.cvttsd2si64(.rax, .xmm0) else try self.asm_.cvttss2si64(.rax, .xmm0);
+        } else {
+            if (src_is_f64) try self.asm_.cvttsd2si32(.rax, .xmm0) else try self.asm_.cvttss2si32(.rax, .xmm0);
+            try self.asm_.movReg32(.rax, .rax);
+        }
+        const ok_done = try self.asm_.jmpPlaceholder();
+
+        if (!saturating) {
+            self.asm_.patchRel32(nan_br, self.asm_.position()) catch return error.CodeTooLarge;
+            try self.emitTrap(.invalid_conversion_to_integer);
+            const ovf_pos = self.asm_.position();
+            self.asm_.patchRel32(under_br, ovf_pos) catch return error.CodeTooLarge;
+            self.asm_.patchRel32(over_br, ovf_pos) catch return error.CodeTooLarge;
+            try self.emitTrap(.integer_overflow);
+        } else {
+            self.asm_.patchRel32(nan_br, self.asm_.position()) catch return error.CodeTooLarge;
+            try self.asm_.movImm32(.rax, 0);
+            const sat_done1 = try self.asm_.jmpPlaceholder();
+
+            self.asm_.patchRel32(under_br, self.asm_.position()) catch return error.CodeTooLarge;
+            if (is_unsigned) {
+                try self.asm_.movImm32(.rax, 0);
+            } else if (dst_is_i64) {
+                try self.asm_.movImm64(.rax, 0x8000_0000_0000_0000);
+            } else {
+                try self.asm_.movImm32(.rax, 0x8000_0000);
+            }
+            const sat_done2 = try self.asm_.jmpPlaceholder();
+
+            self.asm_.patchRel32(over_br, self.asm_.position()) catch return error.CodeTooLarge;
+            if (!dst_is_i64 and !is_unsigned) {
+                try self.asm_.movImm32(.rax, 0x7fff_ffff);
+            } else if (!dst_is_i64 and is_unsigned) {
+                try self.asm_.movImm32(.rax, 0xffff_ffff);
+            } else if (dst_is_i64 and !is_unsigned) {
+                try self.asm_.movImm64(.rax, 0x7fff_ffff_ffff_ffff);
+            } else {
+                try self.asm_.movImm64(.rax, 0xffff_ffff_ffff_ffff);
+            }
+            const sat_end = self.asm_.position();
+            self.asm_.patchRel32(sat_done1, sat_end) catch return error.CodeTooLarge;
+            self.asm_.patchRel32(sat_done2, sat_end) catch return error.CodeTooLarge;
+        }
+        self.asm_.patchRel32(ok_done, self.asm_.position()) catch return error.CodeTooLarge;
+        try self.push64(.rax);
+    }
+
+    fn emitAtomicBoundsAndAlign(self: *Compiler, memarg: types.Instr.MemArg, access_size: u64) CompileError!void {
+        if (memarg.memory_index != 0 or !self.mem0_usable) return error.UnsupportedMemory;
+        try self.pop64(.rax);
+        try self.asm_.movReg32(.rax, .rax);
+        if (memarg.offset != 0) {
+            try self.asm_.movImm64(.rcx, memarg.offset);
+            try self.asm_.aluReg64(.add, .rax, .rcx);
+            try self.emitTrapIfCond(.b, .out_of_bounds_memory_access);
+        }
+        if (access_size > 1) {
+            try self.asm_.testImm32(.rax, @intCast(access_size - 1));
+            try self.emitTrapIfCond(.ne, .unaligned_atomic);
+        }
+        try self.asm_.movReg64(.rdx, .rax);
+        try self.asm_.aluImm64(.add, .rdx, @intCast(access_size));
+        try self.emitTrapIfCond(.b, .out_of_bounds_memory_access);
+        try self.asm_.load64(.r8, ctxMem("mem0_len"));
+        try self.asm_.aluReg64(.cmp, .rdx, .r8);
+        try self.emitTrapIfCond(.a, .out_of_bounds_memory_access);
+        try self.asm_.load64(.rcx, ctxMem("mem0_base"));
+        try self.asm_.aluReg64(.add, .rcx, .rax); // rcx = exact element address
+    }
+
+    fn compileAtomic(self: *Compiler, instr: types.Instr) CompileError!void {
+        const wasm_atomic = @import("atomic.zig");
+        if (instr.imm == .atomic) {
+            if (instr.imm.atomic != .memory_atomic_fence) return error.UnsupportedOpcode;
+            try self.asm_.mfence();
+            return;
+        }
+        if (instr.imm != .atomic_memarg) return error.UnsupportedOpcode;
+        const am = instr.imm.atomic_memarg;
+        const op = am.op;
+        const memarg = am.memarg;
+        const width: u64 = @as(u64, 1) << @intCast(op.naturalAlignment() orelse 0);
+
+        switch (op.shape()) {
+            .fence => try self.asm_.mfence(),
+            .load_i32, .load_i64 => {
+                try self.emitAtomicBoundsAndAlign(memarg, width);
+                const m = Mem.baseDisp(.rcx, 0);
+                switch (width) {
+                    1 => try self.asm_.load8ZeroExt(.rax, m),
+                    2 => try self.asm_.load16ZeroExt(.rax, m),
+                    4 => try self.asm_.load32(.rax, m),
+                    8 => try self.asm_.load64(.rax, m),
+                    else => unreachable,
+                }
+                try self.push64(.rax);
+            },
+            .store_i32, .store_i64 => {
+                try self.pop64(.r9);
+                try self.emitAtomicBoundsAndAlign(memarg, width);
+                const m = Mem.baseDisp(.rcx, 0);
+                // XCHG with memory is sequentially consistent on x86-64.
+                switch (width) {
+                    1 => try self.asm_.xchgMem8(m, .r9),
+                    2 => try self.asm_.xchgMem16(m, .r9),
+                    4 => try self.asm_.xchgMem32(m, .r9),
+                    8 => try self.asm_.xchgMem64(m, .r9),
+                    else => unreachable,
+                }
+            },
+            .rmw_i32, .rmw_i64 => {
+                try self.pop64(.r9); // operand
+                try self.emitAtomicBoundsAndAlign(memarg, width);
+                const m = Mem.baseDisp(.rcx, 0);
+                const rmw_group = (@intFromEnum(op) - 0x1E) / 7; // 0=add,1=sub,2=and,3=or,4=xor,5=xchg
+                if (op == .i32_atomic_rmw_add or op == .i64_atomic_rmw_add) {
+                    if (width == 8) try self.asm_.lockXadd64(m, .r9) else try self.asm_.lockXadd32(m, .r9);
+                    if (width == 4) try self.asm_.movReg32(.r9, .r9);
+                    try self.push64(.r9);
+                    return;
+                }
+                if (rmw_group == 5) {
+                    switch (width) {
+                        1 => {
+                            try self.asm_.xchgMem8(m, .r9);
+                            try self.asm_.movzxByteTo32(.r9, .r9);
+                        },
+                        2 => {
+                            try self.asm_.xchgMem16(m, .r9);
+                            try self.asm_.aluImm32(.and_, .r9, 0xffff);
+                        },
+                        4 => {
+                            try self.asm_.xchgMem32(m, .r9);
+                            try self.asm_.movReg32(.r9, .r9);
+                        },
+                        8 => try self.asm_.xchgMem64(m, .r9),
+                        else => unreachable,
+                    }
+                    try self.push64(.r9);
+                    return;
+                }
+                // General LOCK CMPXCHG retry loop for sub/and/or/xor and narrow add.
+                switch (width) {
+                    1 => try self.asm_.load8ZeroExt(.rax, m),
+                    2 => try self.asm_.load16ZeroExt(.rax, m),
+                    4 => try self.asm_.load32(.rax, m),
+                    8 => try self.asm_.load64(.rax, m),
+                    else => unreachable,
+                }
+                const retry = self.asm_.position();
+                try self.asm_.movReg64(.rdx, .rax);
+                const alu_op: x64.Assembler.AluOp = switch (rmw_group) {
+                    0 => .add,
+                    1 => .sub,
+                    2 => .and_,
+                    3 => .or_,
+                    4 => .xor_,
+                    else => unreachable,
+                };
+                if (width == 8)
+                    try self.asm_.aluReg64(alu_op, .rdx, .r9)
+                else
+                    try self.asm_.aluReg32(alu_op, .rdx, .r9);
+                switch (width) {
+                    1 => try self.asm_.lockCmpxchg8(m, .rdx),
+                    2 => try self.asm_.lockCmpxchg16(m, .rdx),
+                    4 => try self.asm_.lockCmpxchg32(m, .rdx),
+                    8 => try self.asm_.lockCmpxchg64(m, .rdx),
+                    else => unreachable,
+                }
+                const loop_br = try self.asm_.jccPlaceholder(.ne);
+                self.asm_.patchRel32(loop_br, retry) catch return error.CodeTooLarge;
+                switch (width) {
+                    1 => try self.asm_.movzxByteTo32(.rax, .rax),
+                    2 => try self.asm_.aluImm32(.and_, .rax, 0xffff),
+                    4 => try self.asm_.movReg32(.rax, .rax),
+                    8 => {},
+                    else => unreachable,
+                }
+                try self.push64(.rax);
+            },
+            .cmpxchg_i32, .cmpxchg_i64 => {
+                try self.pop64(.rdx); // replacement
+                try self.pop64(.r9); // expected
+                try self.emitAtomicBoundsAndAlign(memarg, width);
+                const m = Mem.baseDisp(.rcx, 0);
+                try self.asm_.movReg64(.rax, .r9);
+                switch (width) {
+                    1 => {
+                        try self.asm_.lockCmpxchg8(m, .rdx);
+                        try self.asm_.movzxByteTo32(.rax, .rax);
+                    },
+                    2 => {
+                        try self.asm_.lockCmpxchg16(m, .rdx);
+                        try self.asm_.aluImm32(.and_, .rax, 0xffff);
+                    },
+                    4 => {
+                        try self.asm_.lockCmpxchg32(m, .rdx);
+                        try self.asm_.movReg32(.rax, .rax);
+                    },
+                    8 => try self.asm_.lockCmpxchg64(m, .rdx),
+                    else => unreachable,
+                }
+                try self.push64(.rax);
+            },
+            .notify => {
+                try self.pop64(.r9); // count
+                try self.emitAtomicBoundsAndAlign(memarg, 4);
+                // Recompute byte offset ea = rcx - mem0_base.
+                try self.asm_.load64(.rax, ctxMem("mem0_base"));
+                try self.asm_.aluReg64(.sub, .rcx, .rax);
+                const tmp_base = self.total_locals + self.sp;
+                if (tmp_base + 4 > self.frame_slots) return error.FrameTooLarge;
+                try self.asm_.store64(self.slotMem(tmp_base + 0), .rbx);
+                try self.asm_.movImm32(.rax, memarg.memory_index);
+                try self.asm_.store64(self.slotMem(tmp_base + 1), .rax);
+                try self.asm_.store64(self.slotMem(tmp_base + 2), .rcx);
+                try self.asm_.store64(self.slotMem(tmp_base + 3), .r9);
+                try self.emitHostCallFromSlots("atomic_notify_fn", tmp_base, 4);
+                try self.asm_.aluImm32(.cmp, .rax, -1);
+                try self.emitTrapIfCond(.e, .external_error);
+                try self.asm_.movReg32(.rax, .rax);
+                try self.push64(.rax);
+            },
+            .wait32, .wait64 => {
+                try self.pop64(.r11); // timeout
+                try self.pop64(.r9); // expected
+                try self.emitAtomicBoundsAndAlign(memarg, width);
+                try self.asm_.load64(.rax, ctxMem("mem0_base"));
+                try self.asm_.aluReg64(.sub, .rcx, .rax); // rcx = ea
+                const tmp_base = self.total_locals + self.sp;
+                if (tmp_base + 6 > self.frame_slots) return error.FrameTooLarge;
+                try self.asm_.store64(self.slotMem(tmp_base + 0), .rbx);
+                try self.asm_.movImm32(.rax, memarg.memory_index);
+                try self.asm_.store64(self.slotMem(tmp_base + 1), .rax);
+                try self.asm_.store64(self.slotMem(tmp_base + 2), .rcx);
+                try self.asm_.store64(self.slotMem(tmp_base + 3), .r9);
+                try self.asm_.store64(self.slotMem(tmp_base + 4), .r11);
+                try self.asm_.movImm32(.rax, if (op.shape() == .wait64) 1 else 0);
+                try self.asm_.store64(self.slotMem(tmp_base + 5), .rax);
+                try self.emitHostCallFromSlots("atomic_wait_fn", tmp_base, 6);
+                try self.asm_.aluImm32(.cmp, .rax, 2);
+                try self.emitTrapIfCond(.a, .external_error);
+                try self.asm_.movReg32(.rax, .rax);
+                try self.push64(.rax);
+            },
+        }
+        _ = wasm_atomic;
     }
 
     /// Decrement `ctx.checkpoint_countdown` and invoke `ctx.checkpoint_fn(ctx.checkpoint_ctx)`
@@ -568,6 +1010,132 @@ const Compiler = struct {
 
                 self.sp = arg_base + callee_results;
             },
+            .call_indirect => {
+                const ci = instr.imm.call_indirect;
+                const callee_ty = self.mod.funcTypeAt(ci.type_index) orelse return error.UnsupportedCallTarget;
+                if (!isScalarFuncType(callee_ty)) return error.UnsupportedCallTarget;
+                const callee_params: u32 = @intCast(callee_ty.params.len);
+                const callee_results: u32 = @intCast(callee_ty.results.len);
+
+                try self.pop64(.r9); // elem_idx
+                const arg_base = self.sp - callee_params;
+                const callee_frame_off: i32 = @intCast(@as(i64, self.total_locals + arg_base) * 8);
+                const tmp_base = self.total_locals + self.sp;
+                if (tmp_base + 5 > self.frame_slots) return error.FrameTooLarge;
+                try self.asm_.store64(self.slotMem(tmp_base + 3), .r9);
+                try self.emitCheckpointCheck();
+
+                try self.asm_.store64(self.slotMem(tmp_base + 0), .rbx);
+                try self.asm_.movImm32(.rax, ci.table_index);
+                try self.asm_.store64(self.slotMem(tmp_base + 1), .rax);
+                try self.asm_.movImm32(.rax, ci.type_index);
+                try self.asm_.store64(self.slotMem(tmp_base + 2), .rax);
+                try self.asm_.lea64(.rax, Mem.baseDisp(.r12, callee_frame_off));
+                try self.asm_.store64(self.slotMem(tmp_base + 4), .rax);
+                try self.emitHostCallFromSlots("call_indirect_fn", tmp_base, 5);
+                try self.emitPropagateTrapInEax();
+                self.sp = arg_base + callee_results;
+            },
+            .return_call => {
+                const target_idx = instr.imm.idx;
+                const callee_ty = self.mod.funcType(target_idx);
+                if (!isScalarFuncType(callee_ty)) return error.UnsupportedCallTarget;
+                const callee_params: u32 = @intCast(callee_ty.params.len);
+                const arg_base = self.sp - callee_params;
+                try self.emitCheckpointCheck();
+
+                var i: u32 = 0;
+                while (i < callee_params) : (i += 1) {
+                    try self.asm_.load64(.rax, self.slotMem(self.total_locals + arg_base + i));
+                    try self.asm_.store64(self.slotMem(i), .rax);
+                }
+
+                const arg0: Reg = if (self.isWin64()) .rcx else .rdi;
+                const arg1: Reg = if (self.isWin64()) .rdx else .rsi;
+                const arg2: Reg = if (self.isWin64()) .r8 else .rdx;
+                if (target_idx >= self.mod.imported_funcs and (target_idx - self.mod.imported_funcs) == self.def_idx) {
+                    const site = try self.asm_.jmpPlaceholder();
+                    self.asm_.patchRel32(site, self.body_start_offset) catch return error.CodeTooLarge;
+                } else if (target_idx >= self.mod.imported_funcs) {
+                    const callee_def = target_idx - self.mod.imported_funcs;
+                    try self.asm_.load64(.r10, ctxMem("call_entries"));
+                    try self.asm_.load64(.r10, Mem.baseDisp(.r10, @intCast(@as(i64, callee_def) * 8)));
+                    try self.asm_.testReg64(.r10, .r10);
+                    const slow_br = try self.asm_.jccPlaceholder(.e);
+
+                    try self.asm_.movReg64(arg0, .rbx);
+                    try self.asm_.movReg64(arg1, .r12);
+                    try self.asm_.popReg(.r12);
+                    try self.asm_.popReg(.rbx);
+                    try self.asm_.popReg(.rbp);
+                    try self.asm_.jmpReg(.r10);
+
+                    self.asm_.patchRel32(slow_br, self.asm_.position()) catch return error.CodeTooLarge;
+                    try self.asm_.movReg64(arg0, .rbx);
+                    try self.asm_.movImm32(arg1, target_idx);
+                    try self.asm_.movReg64(arg2, .r12);
+                    try self.asm_.load64(.r10, ctxMem("call_direct_fn"));
+                    try self.emitHostCallReg(.r10);
+                    const done = try self.asm_.jmpPlaceholder();
+                    try self.shared_epilogue_branches.append(self.allocator, done);
+                } else {
+                    try self.asm_.movReg64(arg0, .rbx);
+                    try self.asm_.movImm32(arg1, target_idx);
+                    try self.asm_.movReg64(arg2, .r12);
+                    try self.asm_.load64(.r10, ctxMem("call_direct_fn"));
+                    try self.emitHostCallReg(.r10);
+                    const done = try self.asm_.jmpPlaceholder();
+                    try self.shared_epilogue_branches.append(self.allocator, done);
+                }
+                self.currentFrame().is_unreachable = true;
+            },
+            .return_call_indirect => {
+                const ci = instr.imm.call_indirect;
+                const callee_ty = self.mod.funcTypeAt(ci.type_index) orelse return error.UnsupportedCallTarget;
+                if (!isScalarFuncType(callee_ty)) return error.UnsupportedCallTarget;
+                const callee_params: u32 = @intCast(callee_ty.params.len);
+
+                try self.pop64(.r9); // elem_idx
+                const arg_base = self.sp - callee_params;
+                const tmp_base = self.total_locals + self.sp;
+                if (tmp_base + 5 > self.frame_slots) return error.FrameTooLarge;
+                try self.asm_.store64(self.slotMem(tmp_base + 3), .r9);
+                try self.emitCheckpointCheck();
+
+                var i: u32 = 0;
+                while (i < callee_params) : (i += 1) {
+                    try self.asm_.load64(.rax, self.slotMem(self.total_locals + arg_base + i));
+                    try self.asm_.store64(self.slotMem(i), .rax);
+                }
+
+                try self.asm_.store64(self.slotMem(tmp_base + 0), .rbx);
+                try self.asm_.movImm32(.rax, ci.table_index);
+                try self.asm_.store64(self.slotMem(tmp_base + 1), .rax);
+                try self.asm_.movImm32(.rax, ci.type_index);
+                try self.asm_.store64(self.slotMem(tmp_base + 2), .rax);
+                try self.asm_.store64(self.slotMem(tmp_base + 4), .r12);
+                try self.emitHostCallFromSlots("resolve_indirect_fn", tmp_base, 5);
+
+                try self.asm_.testReg64(.rax, .rax);
+                try self.emitTrapIfCond(.e, .external_error);
+                try self.asm_.aluImm64(.cmp, .rax, 1);
+                const is_native = try self.asm_.jccPlaceholder(.ne);
+                try self.asm_.movImm32(.rax, @intFromEnum(TrapCode.ok));
+                const ok_done = try self.asm_.jmpPlaceholder();
+                try self.shared_epilogue_branches.append(self.allocator, ok_done);
+
+                self.asm_.patchRel32(is_native, self.asm_.position()) catch return error.CodeTooLarge;
+                try self.asm_.movReg64(.r10, .rax);
+                const arg0: Reg = if (self.isWin64()) .rcx else .rdi;
+                const arg1: Reg = if (self.isWin64()) .rdx else .rsi;
+                try self.asm_.movReg64(arg0, .rbx);
+                try self.asm_.movReg64(arg1, .r12);
+                try self.asm_.popReg(.r12);
+                try self.asm_.popReg(.rbx);
+                try self.asm_.popReg(.rbp);
+                try self.asm_.jmpReg(.r10);
+                self.currentFrame().is_unreachable = true;
+            },
             .drop => {
                 std.debug.assert(self.sp > 0);
                 self.sp -= 1;
@@ -687,11 +1255,100 @@ const Compiler = struct {
                 try self.asm_.store16(Mem.indexed(.rcx, .rax, .x1, 0), .r9);
             },
             .memory_size => {
-                if (instr.imm.idx != 0 or !self.mem0_usable) return error.UnsupportedMemory;
+                const mem_idx: u32 = if (instr.imm == .idx) instr.imm.idx else 0;
+                if (mem_idx != 0 or !self.mem0_usable) return error.UnsupportedMemory;
                 try self.asm_.load64(.rax, ctxMem("mem0_len"));
                 try self.asm_.shiftImm64(.shr, .rax, 16);
                 try self.push64(.rax);
             },
+            .memory_grow => {
+                const mem_idx: u32 = if (instr.imm == .idx) instr.imm.idx else 0;
+                if (mem_idx != 0 or !self.mem0_usable) return error.UnsupportedMemory;
+                try self.pop64(.r9);
+                const arg0: Reg = if (self.isWin64()) .rcx else .rdi;
+                const arg1: Reg = if (self.isWin64()) .rdx else .rsi;
+                const arg2: Reg = if (self.isWin64()) .r8 else .rdx;
+                try self.asm_.movReg64(arg0, .rbx);
+                try self.asm_.movImm32(arg1, mem_idx);
+                try self.asm_.movReg32(arg2, .r9);
+                try self.asm_.load64(.r10, ctxMem("memory_grow_fn"));
+                try self.emitHostCallReg(.r10);
+                try self.asm_.movReg32(.rax, .rax);
+                try self.push64(.rax);
+            },
+            .memory_copy => {
+                const imm = instr.imm.indices;
+                if (!self.mem0_usable or imm.first != 0 or imm.second != 0) return error.UnsupportedMemory;
+                try self.pop64(.r11); // len
+                try self.pop64(.r9); // src
+                try self.pop64(.rax); // dst
+                const tmp_base = self.total_locals + self.sp;
+                if (tmp_base + 6 > self.frame_slots) return error.FrameTooLarge;
+                try self.asm_.store64(self.slotMem(tmp_base + 0), .rbx);
+                try self.asm_.movImm32(.rcx, imm.first);
+                try self.asm_.store64(self.slotMem(tmp_base + 1), .rcx);
+                try self.asm_.movImm32(.rcx, imm.second);
+                try self.asm_.store64(self.slotMem(tmp_base + 2), .rcx);
+                try self.asm_.movReg32(.rax, .rax);
+                try self.asm_.store64(self.slotMem(tmp_base + 3), .rax);
+                try self.asm_.movReg32(.r9, .r9);
+                try self.asm_.store64(self.slotMem(tmp_base + 4), .r9);
+                try self.asm_.movReg32(.r11, .r11);
+                try self.asm_.store64(self.slotMem(tmp_base + 5), .r11);
+                try self.emitHostCallFromSlots("memory_copy_fn", tmp_base, 6);
+                try self.emitPropagateTrapInEax();
+            },
+            .memory_fill => {
+                const mem_idx: u32 = if (instr.imm == .idx) instr.imm.idx else 0;
+                if (!self.mem0_usable or mem_idx != 0) return error.UnsupportedMemory;
+                try self.pop64(.r11); // len
+                try self.pop64(.r9); // val
+                try self.pop64(.rax); // dst
+                const tmp_base = self.total_locals + self.sp;
+                if (tmp_base + 5 > self.frame_slots) return error.FrameTooLarge;
+                try self.asm_.store64(self.slotMem(tmp_base + 0), .rbx);
+                try self.asm_.movImm32(.rcx, mem_idx);
+                try self.asm_.store64(self.slotMem(tmp_base + 1), .rcx);
+                try self.asm_.movReg32(.rax, .rax);
+                try self.asm_.store64(self.slotMem(tmp_base + 2), .rax);
+                try self.asm_.movReg32(.r9, .r9);
+                try self.asm_.store64(self.slotMem(tmp_base + 3), .r9);
+                try self.asm_.movReg32(.r11, .r11);
+                try self.asm_.store64(self.slotMem(tmp_base + 4), .r11);
+                try self.emitHostCallFromSlots("memory_fill_fn", tmp_base, 5);
+                try self.emitPropagateTrapInEax();
+            },
+            .memory_init => {
+                const imm = instr.imm.indices;
+                if (!self.mem0_usable or imm.second != 0) return error.UnsupportedMemory;
+                try self.pop64(.r11); // len
+                try self.pop64(.r9); // src
+                try self.pop64(.rax); // dst
+                const tmp_base = self.total_locals + self.sp;
+                if (tmp_base + 6 > self.frame_slots) return error.FrameTooLarge;
+                try self.asm_.store64(self.slotMem(tmp_base + 0), .rbx);
+                try self.asm_.movImm32(.rcx, imm.first);
+                try self.asm_.store64(self.slotMem(tmp_base + 1), .rcx);
+                try self.asm_.movImm32(.rcx, imm.second);
+                try self.asm_.store64(self.slotMem(tmp_base + 2), .rcx);
+                try self.asm_.movReg32(.rax, .rax);
+                try self.asm_.store64(self.slotMem(tmp_base + 3), .rax);
+                try self.asm_.movReg32(.r9, .r9);
+                try self.asm_.store64(self.slotMem(tmp_base + 4), .r9);
+                try self.asm_.movReg32(.r11, .r11);
+                try self.asm_.store64(self.slotMem(tmp_base + 5), .r11);
+                try self.emitHostCallFromSlots("memory_init_fn", tmp_base, 6);
+                try self.emitPropagateTrapInEax();
+            },
+            .data_drop => {
+                const arg0: Reg = if (self.isWin64()) .rcx else .rdi;
+                const arg1: Reg = if (self.isWin64()) .rdx else .rsi;
+                try self.asm_.movReg64(arg0, .rbx);
+                try self.asm_.movImm32(arg1, instr.imm.idx);
+                try self.asm_.load64(.r10, ctxMem("data_drop_fn"));
+                try self.emitHostCallReg(.r10);
+            },
+            .atomic => try self.compileAtomic(instr),
 
             // ---- Constants ------------------------------------------------
             .i32_const => {
@@ -762,7 +1419,35 @@ const Compiler = struct {
             .f64_le => try self.emitFloatCmp(true, .le),
             .f64_ge => try self.emitFloatCmp(true, .ge),
 
-            // ---- i32 ALU / shifts / div / rem -----------------------------
+            // ---- i32 ALU / shifts / div / rem / bitops --------------------
+            .i32_clz => {
+                try self.pop64(.rax);
+                try self.asm_.testReg32(.rax, .rax);
+                const zero_br = try self.asm_.jccPlaceholder(.e);
+                try self.asm_.bsr32(.rax, .rax);
+                try self.asm_.aluImm32(.xor_, .rax, 31);
+                const done = try self.asm_.jmpPlaceholder();
+                self.asm_.patchRel32(zero_br, self.asm_.position()) catch return error.CodeTooLarge;
+                try self.asm_.movImm32(.rax, 32);
+                self.asm_.patchRel32(done, self.asm_.position()) catch return error.CodeTooLarge;
+                try self.push64(.rax);
+            },
+            .i32_ctz => {
+                try self.pop64(.rax);
+                try self.asm_.testReg32(.rax, .rax);
+                const zero_br = try self.asm_.jccPlaceholder(.e);
+                try self.asm_.bsf32(.rax, .rax);
+                const done = try self.asm_.jmpPlaceholder();
+                self.asm_.patchRel32(zero_br, self.asm_.position()) catch return error.CodeTooLarge;
+                try self.asm_.movImm32(.rax, 32);
+                self.asm_.patchRel32(done, self.asm_.position()) catch return error.CodeTooLarge;
+                try self.push64(.rax);
+            },
+            .i32_popcnt => {
+                try self.pop64(.rax);
+                try self.asm_.popcnt32(.rax, .rax);
+                try self.push64(.rax);
+            },
             .i32_add => {
                 try self.pop64(.rcx);
                 try self.pop64(.rax);
@@ -881,7 +1566,35 @@ const Compiler = struct {
                 try self.push64(.rax);
             },
 
-            // ---- i64 ALU / shifts / div / rem -----------------------------
+            // ---- i64 ALU / shifts / div / rem / bitops --------------------
+            .i64_clz => {
+                try self.pop64(.rax);
+                try self.asm_.testReg64(.rax, .rax);
+                const zero_br = try self.asm_.jccPlaceholder(.e);
+                try self.asm_.bsr64(.rax, .rax);
+                try self.asm_.aluImm64(.xor_, .rax, 63);
+                const done = try self.asm_.jmpPlaceholder();
+                self.asm_.patchRel32(zero_br, self.asm_.position()) catch return error.CodeTooLarge;
+                try self.asm_.movImm32(.rax, 64);
+                self.asm_.patchRel32(done, self.asm_.position()) catch return error.CodeTooLarge;
+                try self.push64(.rax);
+            },
+            .i64_ctz => {
+                try self.pop64(.rax);
+                try self.asm_.testReg64(.rax, .rax);
+                const zero_br = try self.asm_.jccPlaceholder(.e);
+                try self.asm_.bsf64(.rax, .rax);
+                const done = try self.asm_.jmpPlaceholder();
+                self.asm_.patchRel32(zero_br, self.asm_.position()) catch return error.CodeTooLarge;
+                try self.asm_.movImm32(.rax, 64);
+                self.asm_.patchRel32(done, self.asm_.position()) catch return error.CodeTooLarge;
+                try self.push64(.rax);
+            },
+            .i64_popcnt => {
+                try self.pop64(.rax);
+                try self.asm_.popcnt64(.rax, .rax);
+                try self.push64(.rax);
+            },
             .i64_add => {
                 try self.pop64(.rcx);
                 try self.pop64(.rax);
@@ -1019,6 +1732,32 @@ const Compiler = struct {
                 try self.asm_.movdToGpr(.rax, .xmm0);
                 try self.push64(.rax);
             },
+            .f32_ceil, .f32_floor, .f32_trunc, .f32_nearest => {
+                try self.pop64(.rax);
+                try self.asm_.movdFromGpr(.xmm0, .rax);
+                const mode: x64.RoundMode = switch (instr.op) {
+                    .f32_ceil => .ceil,
+                    .f32_floor => .floor,
+                    .f32_trunc => .trunc,
+                    .f32_nearest => .nearest,
+                    else => unreachable,
+                };
+                try self.asm_.roundss(.xmm0, .xmm0, mode);
+                try self.asm_.movdToGpr(.rax, .xmm0);
+                try self.push64(.rax);
+            },
+            .f32_min => try self.emitFloatMinMax(false, false),
+            .f32_max => try self.emitFloatMinMax(false, true),
+            .f32_copysign => {
+                try self.pop64(.rcx);
+                try self.pop64(.rax);
+                try self.asm_.movImm32(.rdx, 0x7fff_ffff);
+                try self.asm_.aluReg32(.and_, .rax, .rdx);
+                try self.asm_.movImm32(.rdx, 0x8000_0000);
+                try self.asm_.aluReg32(.and_, .rcx, .rdx);
+                try self.asm_.aluReg32(.or_, .rax, .rcx);
+                try self.push64(.rax);
+            },
             .f32_add, .f32_sub, .f32_mul, .f32_div => {
                 try self.pop64(.rcx);
                 try self.pop64(.rax);
@@ -1051,6 +1790,32 @@ const Compiler = struct {
                 try self.asm_.movqFromGpr(.xmm0, .rax);
                 try self.asm_.sqrtsd(.xmm0, .xmm0);
                 try self.asm_.movqToGpr(.rax, .xmm0);
+                try self.push64(.rax);
+            },
+            .f64_ceil, .f64_floor, .f64_trunc, .f64_nearest => {
+                try self.pop64(.rax);
+                try self.asm_.movqFromGpr(.xmm0, .rax);
+                const mode: x64.RoundMode = switch (instr.op) {
+                    .f64_ceil => .ceil,
+                    .f64_floor => .floor,
+                    .f64_trunc => .trunc,
+                    .f64_nearest => .nearest,
+                    else => unreachable,
+                };
+                try self.asm_.roundsd(.xmm0, .xmm0, mode);
+                try self.asm_.movqToGpr(.rax, .xmm0);
+                try self.push64(.rax);
+            },
+            .f64_min => try self.emitFloatMinMax(true, false),
+            .f64_max => try self.emitFloatMinMax(true, true),
+            .f64_copysign => {
+                try self.pop64(.rcx);
+                try self.pop64(.rax);
+                try self.asm_.movImm64(.rdx, 0x7fff_ffff_ffff_ffff);
+                try self.asm_.aluReg64(.and_, .rax, .rdx);
+                try self.asm_.movImm64(.rdx, 0x8000_0000_0000_0000);
+                try self.asm_.aluReg64(.and_, .rcx, .rdx);
+                try self.asm_.aluReg64(.or_, .rax, .rcx);
                 try self.push64(.rax);
             },
             .f64_add, .f64_sub, .f64_mul, .f64_div => {
@@ -1123,12 +1888,88 @@ const Compiler = struct {
                 try self.asm_.movqToGpr(.rax, .xmm0);
                 try self.push64(.rax);
             },
+            .f64_convert_i32_u => {
+                try self.pop64(.rax);
+                try self.asm_.movReg32(.rax, .rax);
+                try self.asm_.cvtsi2sd64(.xmm0, .rax);
+                try self.asm_.movqToGpr(.rax, .xmm0);
+                try self.push64(.rax);
+            },
             .f64_convert_i64_s => {
                 try self.pop64(.rax);
                 try self.asm_.cvtsi2sd64(.xmm0, .rax);
                 try self.asm_.movqToGpr(.rax, .xmm0);
                 try self.push64(.rax);
             },
+            .f64_convert_i64_u => {
+                try self.pop64(.rax);
+                try self.asm_.testReg64(.rax, .rax);
+                const hi_br = try self.asm_.jccPlaceholder(.s);
+                try self.asm_.cvtsi2sd64(.xmm0, .rax);
+                const done = try self.asm_.jmpPlaceholder();
+                self.asm_.patchRel32(hi_br, self.asm_.position()) catch return error.CodeTooLarge;
+                try self.asm_.movReg64(.rcx, .rax);
+                try self.asm_.shiftImm64(.shr, .rax, 1);
+                try self.asm_.aluImm64(.and_, .rcx, 1);
+                try self.asm_.aluReg64(.or_, .rax, .rcx);
+                try self.asm_.cvtsi2sd64(.xmm0, .rax);
+                try self.asm_.addsd(.xmm0, .xmm0);
+                self.asm_.patchRel32(done, self.asm_.position()) catch return error.CodeTooLarge;
+                try self.asm_.movqToGpr(.rax, .xmm0);
+                try self.push64(.rax);
+            },
+            .f32_convert_i32_s => {
+                try self.pop64(.rax);
+                try self.asm_.cvtsi2ss32(.xmm0, .rax);
+                try self.asm_.movdToGpr(.rax, .xmm0);
+                try self.push64(.rax);
+            },
+            .f32_convert_i32_u => {
+                try self.pop64(.rax);
+                try self.asm_.movReg32(.rax, .rax);
+                try self.asm_.cvtsi2ss64(.xmm0, .rax);
+                try self.asm_.movdToGpr(.rax, .xmm0);
+                try self.push64(.rax);
+            },
+            .f32_convert_i64_s => {
+                try self.pop64(.rax);
+                try self.asm_.cvtsi2ss64(.xmm0, .rax);
+                try self.asm_.movdToGpr(.rax, .xmm0);
+                try self.push64(.rax);
+            },
+            .f32_convert_i64_u => {
+                try self.pop64(.rax);
+                try self.asm_.testReg64(.rax, .rax);
+                const hi_br = try self.asm_.jccPlaceholder(.s);
+                try self.asm_.cvtsi2ss64(.xmm0, .rax);
+                const done = try self.asm_.jmpPlaceholder();
+                self.asm_.patchRel32(hi_br, self.asm_.position()) catch return error.CodeTooLarge;
+                try self.asm_.movReg64(.rcx, .rax);
+                try self.asm_.shiftImm64(.shr, .rax, 1);
+                try self.asm_.aluImm64(.and_, .rcx, 1);
+                try self.asm_.aluReg64(.or_, .rax, .rcx);
+                try self.asm_.cvtsi2ss64(.xmm0, .rax);
+                try self.asm_.addss(.xmm0, .xmm0);
+                self.asm_.patchRel32(done, self.asm_.position()) catch return error.CodeTooLarge;
+                try self.asm_.movdToGpr(.rax, .xmm0);
+                try self.push64(.rax);
+            },
+            .i32_trunc_f32_s => try self.emitTruncFloatToInt(false, false, false, false),
+            .i32_trunc_f32_u => try self.emitTruncFloatToInt(false, false, true, false),
+            .i32_trunc_f64_s => try self.emitTruncFloatToInt(true, false, false, false),
+            .i32_trunc_f64_u => try self.emitTruncFloatToInt(true, false, true, false),
+            .i64_trunc_f32_s => try self.emitTruncFloatToInt(false, true, false, false),
+            .i64_trunc_f32_u => try self.emitTruncFloatToInt(false, true, true, false),
+            .i64_trunc_f64_s => try self.emitTruncFloatToInt(true, true, false, false),
+            .i64_trunc_f64_u => try self.emitTruncFloatToInt(true, true, true, false),
+            .i32_trunc_sat_f32_s => try self.emitTruncFloatToInt(false, false, false, true),
+            .i32_trunc_sat_f32_u => try self.emitTruncFloatToInt(false, false, true, true),
+            .i32_trunc_sat_f64_s => try self.emitTruncFloatToInt(true, false, false, true),
+            .i32_trunc_sat_f64_u => try self.emitTruncFloatToInt(true, false, true, true),
+            .i64_trunc_sat_f32_s => try self.emitTruncFloatToInt(false, true, false, true),
+            .i64_trunc_sat_f32_u => try self.emitTruncFloatToInt(false, true, true, true),
+            .i64_trunc_sat_f64_s => try self.emitTruncFloatToInt(true, true, false, true),
+            .i64_trunc_sat_f64_u => try self.emitTruncFloatToInt(true, true, true, true),
             .i32_reinterpret_f32, .f32_reinterpret_i32, .i64_reinterpret_f64, .f64_reinterpret_i64 => {},
 
             else => return error.UnsupportedOpcode,
@@ -1164,6 +2005,8 @@ const Compiler = struct {
         try self.asm_.load64(.rcx, ctxMem("stack_end"));
         try self.asm_.aluReg64(.cmp, .rax, .rcx);
         try self.emitTrapIfCond(.a, .call_stack_exhausted);
+
+        self.body_start_offset = self.asm_.position();
 
         // Zero-initialize non-parameter locals.
         if (self.total_locals > self.param_count) {
@@ -1277,7 +2120,7 @@ pub fn compileCode(
     }
     const total_locals: usize = ft.params.len + body.locals.len;
     const max_operand: usize = if (def_idx < mod.operand_depths.len) mod.operand_depths[def_idx] else 64;
-    const frame_slots = total_locals + max_operand + ft.results.len + 2;
+    const frame_slots = total_locals + max_operand + ft.results.len + 8;
     if (frame_slots > max_frame_slots) return error.FrameTooLarge;
 
     var compiler = Compiler{
@@ -1460,5 +2303,70 @@ test "wasm baseline_x86_64: linear memory, globals, br_table, and direct call co
         defer c1.deinit();
         try c0.envelope().verify();
         try c1.envelope().verify();
+    }
+}
+
+test "wasm baseline_x86_64: bitops, float min/max/round/trunc_sat, bulk memory, tail calls, and hardware atomics (#484 / #1171)" {
+    const alloc = std.testing.allocator;
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+
+    // Module exercising bitops, float rounding/min/max/trunc_sat, bulk memory, tail call, and atomics.
+    const wasm_bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        // Type 0: (i32) -> i32, Type 1: (f64, f64) -> i32
+        0x01, 0x0c, 0x02,
+        0x60, 0x01, 0x7f, 0x01, 0x7f,
+        0x60, 0x02, 0x7c, 0x7c, 0x01, 0x7f,
+        // 3 funcs: f0 (type 0), f1 (type 1), f2 (type 0)
+        0x03, 0x04, 0x03, 0x00, 0x01, 0x00,
+        // 1 table (funcref min 1)
+        0x04, 0x04, 0x01, 0x70, 0x00, 0x01,
+        // 1 shared memory min 1 max 2
+        0x05, 0x04, 0x01, 0x03, 0x01, 0x02,
+        // Code section (60 bytes = 0x3c)
+        0x0a, 0x3c, 0x03,
+        // f0(x): clz(x) + ctz(x) + popcnt(x) + atomic.rmw.add(0, x) (22 bytes = 0x16)
+        0x16, 0x00,
+        0x20, 0x00, 0x67,
+        0x20, 0x00, 0x68, 0x6a,
+        0x20, 0x00, 0x69, 0x6a,
+        0x41, 0x00, 0x20, 0x00, 0xfe, 0x1e, 0x02, 0x00,
+        0x6a, 0x0b,
+        // f1(a, b): i32.trunc_sat_f64_s(f64.max(f64.ceil(a), f64.min(a, b))) (13 bytes = 0x0d)
+        0x0d, 0x00,
+        0x20, 0x00, 0x9b,
+        0x20, 0x00, 0x20, 0x01, 0xa4,
+        0xa5,
+        0xfc, 0x02,
+        0x0b,
+        // f2(x): memory.fill(0, x, 4); fence; return_call_indirect(x, idx=0) (21 bytes = 0x15)
+        0x15, 0x00,
+        0x41, 0x00, 0x20, 0x00, 0x41, 0x04, 0xfc, 0x0b, 0x00,
+        0xfe, 0x03, 0x00,
+        0x20, 0x00, 0x41, 0x00, 0x13, 0x00, 0x00,
+        0x0b,
+    };
+    const feats = types.Features{
+        .nontrapping_float_to_int = true,
+        .bulk_memory = true,
+        .threads = true,
+        .tail_calls = true,
+    };
+    var diag = types.Diagnostic{};
+    const mod = try decode.decodeWithFeatures(alloc, &wasm_bytes, feats, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    inline for (.{
+        backend_contract.TargetAbi.linux_x86_64,
+        backend_contract.TargetAbi.darwin_x86_64,
+        backend_contract.TargetAbi.windows_x86_64,
+    }) |abi| {
+        for (0..3) |i| {
+            var cc = try compileCode(alloc, mod, true, @intCast(i), i == 2, abi, .{});
+            defer cc.deinit();
+            try cc.envelope().verify();
+        }
     }
 }

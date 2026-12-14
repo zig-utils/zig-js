@@ -702,6 +702,37 @@ pub const Assembler = struct {
         try self.emitModRmReg(dst.low(), src.low());
     }
 
+    pub fn popcnt32(self: *Assembler, dst: Reg, src: Reg) EmitError!void {
+        try self.emit8(0xf3);
+        try self.emitRex(false, dst.isHigh(), false, src.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0xb8 });
+        try self.emitModRmReg(dst.low(), src.low());
+    }
+
+    pub fn bsf32(self: *Assembler, dst: Reg, src: Reg) EmitError!void {
+        try self.emitRex(false, dst.isHigh(), false, src.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0xbc });
+        try self.emitModRmReg(dst.low(), src.low());
+    }
+
+    pub fn bsf64(self: *Assembler, dst: Reg, src: Reg) EmitError!void {
+        try self.emitRex(true, dst.isHigh(), false, src.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0xbc });
+        try self.emitModRmReg(dst.low(), src.low());
+    }
+
+    pub fn bsr32(self: *Assembler, dst: Reg, src: Reg) EmitError!void {
+        try self.emitRex(false, dst.isHigh(), false, src.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0xbd });
+        try self.emitModRmReg(dst.low(), src.low());
+    }
+
+    pub fn bsr64(self: *Assembler, dst: Reg, src: Reg) EmitError!void {
+        try self.emitRex(true, dst.isHigh(), false, src.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0xbd });
+        try self.emitModRmReg(dst.low(), src.low());
+    }
+
     // ---- Hardware atomics (LOCK prefix) -----------------------------------
 
     pub fn lockXadd64(self: *Assembler, mem: Mem, reg: Reg) EmitError!void {
@@ -732,10 +763,47 @@ pub const Assembler = struct {
         try self.emitModRmMem(replacement.low(), mem);
     }
 
+    pub fn lockCmpxchg16(self: *Assembler, mem: Mem, replacement: Reg) EmitError!void {
+        try self.emitBytes(&.{ 0x66, 0xf0 });
+        try self.emitRexForMem(false, replacement.isHigh(), mem);
+        try self.emitBytes(&.{ 0x0f, 0xb1 });
+        try self.emitModRmMem(replacement.low(), mem);
+    }
+
+    pub fn lockCmpxchg8(self: *Assembler, mem: Mem, replacement: Reg) EmitError!void {
+        try self.emit8(0xf0);
+        const force_rex = @intFromEnum(replacement) >= 4 and @intFromEnum(replacement) <= 7;
+        const x_high = if (mem.index) |idx| idx.isHigh() else false;
+        try self.emitRexByte(replacement.isHigh(), x_high, mem.base.isHigh(), force_rex);
+        try self.emitBytes(&.{ 0x0f, 0xb0 });
+        try self.emitModRmMem(replacement.low(), mem);
+    }
+
     pub fn xchgMem64(self: *Assembler, mem: Mem, reg: Reg) EmitError!void {
         // XCHG with memory operand implicitly asserts LOCK on x86-64.
         try self.emitRexForMem(true, reg.isHigh(), mem);
         try self.emit8(0x87);
+        try self.emitModRmMem(reg.low(), mem);
+    }
+
+    pub fn xchgMem32(self: *Assembler, mem: Mem, reg: Reg) EmitError!void {
+        try self.emitRexForMem(false, reg.isHigh(), mem);
+        try self.emit8(0x87);
+        try self.emitModRmMem(reg.low(), mem);
+    }
+
+    pub fn xchgMem16(self: *Assembler, mem: Mem, reg: Reg) EmitError!void {
+        try self.emit8(0x66);
+        try self.emitRexForMem(false, reg.isHigh(), mem);
+        try self.emit8(0x87);
+        try self.emitModRmMem(reg.low(), mem);
+    }
+
+    pub fn xchgMem8(self: *Assembler, mem: Mem, reg: Reg) EmitError!void {
+        const force_rex = @intFromEnum(reg) >= 4 and @intFromEnum(reg) <= 7;
+        const x_high = if (mem.index) |idx| idx.isHigh() else false;
+        try self.emitRexByte(reg.isHigh(), x_high, mem.base.isHigh(), force_rex);
+        try self.emit8(0x86);
         try self.emitModRmMem(reg.low(), mem);
     }
 
@@ -824,6 +892,12 @@ pub const Assembler = struct {
     pub fn sqrtsd(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void {
         try self.emitSseRegReg(0xf2, 0x51, dst, src);
     }
+    pub fn minsd(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void {
+        try self.emitSseRegReg(0xf2, 0x5d, dst, src);
+    }
+    pub fn maxsd(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void {
+        try self.emitSseRegReg(0xf2, 0x5f, dst, src);
+    }
 
     pub fn addss(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void {
         try self.emitSseRegReg(0xf3, 0x58, dst, src);
@@ -840,12 +914,25 @@ pub const Assembler = struct {
     pub fn sqrtss(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void {
         try self.emitSseRegReg(0xf3, 0x51, dst, src);
     }
+    pub fn minss(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void {
+        try self.emitSseRegReg(0xf3, 0x5d, dst, src);
+    }
+    pub fn maxss(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void {
+        try self.emitSseRegReg(0xf3, 0x5f, dst, src);
+    }
 
     pub fn ucomisd(self: *Assembler, a: Xmm, b: Xmm) EmitError!void {
         try self.emitSseRegReg(0x66, 0x2e, a, b);
     }
     pub fn ucomiss(self: *Assembler, a: Xmm, b: Xmm) EmitError!void {
         try self.emitSseRegReg(null, 0x2e, a, b);
+    }
+
+    pub fn cvtsi2sd32(self: *Assembler, dst: Xmm, src: Reg) EmitError!void {
+        try self.emit8(0xf2);
+        try self.emitRex(false, dst.isHigh(), false, src.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0x2a });
+        try self.emitModRmReg(dst.low(), src.low());
     }
 
     pub fn cvtsi2sd64(self: *Assembler, dst: Xmm, src: Reg) EmitError!void {
@@ -855,8 +942,43 @@ pub const Assembler = struct {
         try self.emitModRmReg(dst.low(), src.low());
     }
 
+    pub fn cvtsi2ss32(self: *Assembler, dst: Xmm, src: Reg) EmitError!void {
+        try self.emit8(0xf3);
+        try self.emitRex(false, dst.isHigh(), false, src.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0x2a });
+        try self.emitModRmReg(dst.low(), src.low());
+    }
+
+    pub fn cvtsi2ss64(self: *Assembler, dst: Xmm, src: Reg) EmitError!void {
+        try self.emit8(0xf3);
+        try self.emitRex(true, dst.isHigh(), false, src.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0x2a });
+        try self.emitModRmReg(dst.low(), src.low());
+    }
+
+    pub fn cvttsd2si32(self: *Assembler, dst: Reg, src: Xmm) EmitError!void {
+        try self.emit8(0xf2);
+        try self.emitRex(false, dst.isHigh(), false, src.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0x2c });
+        try self.emitModRmReg(dst.low(), src.low());
+    }
+
     pub fn cvttsd2si64(self: *Assembler, dst: Reg, src: Xmm) EmitError!void {
         try self.emit8(0xf2);
+        try self.emitRex(true, dst.isHigh(), false, src.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0x2c });
+        try self.emitModRmReg(dst.low(), src.low());
+    }
+
+    pub fn cvttss2si32(self: *Assembler, dst: Reg, src: Xmm) EmitError!void {
+        try self.emit8(0xf3);
+        try self.emitRex(false, dst.isHigh(), false, src.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0x2c });
+        try self.emitModRmReg(dst.low(), src.low());
+    }
+
+    pub fn cvttss2si64(self: *Assembler, dst: Reg, src: Xmm) EmitError!void {
+        try self.emit8(0xf3);
         try self.emitRex(true, dst.isHigh(), false, src.isHigh());
         try self.emitBytes(&.{ 0x0f, 0x2c });
         try self.emitModRmReg(dst.low(), src.low());
@@ -868,6 +990,15 @@ pub const Assembler = struct {
 
     pub fn cvtss2sd(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void {
         try self.emitSseRegReg(0xf3, 0x5a, dst, src);
+    }
+
+    /// SSE4.1 `ROUNDSS dst, src, mode`.
+    pub fn roundss(self: *Assembler, dst: Xmm, src: Xmm, mode: RoundMode) EmitError!void {
+        try self.emit8(0x66);
+        try self.emitRex(false, dst.isHigh(), false, src.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0x3a, 0x0a });
+        try self.emitModRmReg(dst.low(), src.low());
+        try self.emit8(@intFromEnum(mode));
     }
 
     /// SSE4.1 `ROUNDSD dst, src, mode`.
