@@ -121,6 +121,7 @@ test {
     _ = @import("builtins.zig");
     _ = @import("unicode_normalize.zig");
     _ = @import("bytecode.zig");
+    _ = @import("artifact_format.zig");
     _ = @import("compiler.zig");
     _ = @import("vm.zig");
     _ = @import("jit.zig");
