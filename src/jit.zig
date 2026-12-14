@@ -17,6 +17,7 @@ pub const escape_analysis = @import("jit/escape_analysis.zig");
 const executable_memory = @import("jit/executable_memory.zig");
 pub const inlining = @import("jit/inlining.zig");
 pub const licm = @import("jit/licm.zig");
+pub const load_store_forwarding = @import("jit/load_store_forwarding.zig");
 const native_observability = @import("jit/native_observability.zig");
 pub const optimizer_fuzz = @import("jit/optimizer_fuzz.zig");
 pub const representation = @import("jit/representation.zig");
@@ -74,6 +75,7 @@ test {
     _ = @import("jit/gdb_jit.zig");
     _ = @import("jit/inlining.zig");
     _ = @import("jit/licm.zig");
+    _ = @import("jit/load_store_forwarding.zig");
     _ = @import("jit/perf_jitdump.zig");
     _ = @import("jit/compiler_x86_64.zig");
     _ = @import("jit/optimizer_fuzz.zig");

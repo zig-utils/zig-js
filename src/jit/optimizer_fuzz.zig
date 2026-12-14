@@ -25,6 +25,7 @@ const escape_analysis = @import("escape_analysis.zig");
 const scalar_replacement = @import("scalar_replacement.zig");
 const bounds_check = @import("bounds_check.zig");
 const licm = @import("licm.zig");
+const load_store_forwarding = @import("load_store_forwarding.zig");
 const cost_model = @import("cost_model.zig");
 const bc = @import("../bytecode.zig");
 const RuntimeValue = @import("../value.zig").Value;
@@ -50,6 +51,8 @@ pub const FuzzSummary = struct {
     total_licm_ops_hoisted: u32 = 0,
     total_licm_guards_hoisted: u32 = 0,
     total_strength_reductions: u32 = 0,
+    total_lsf_forwarded: u32 = 0,
+    total_lsf_guards_eliminated: u32 = 0,
 };
 
 fn emitStorePop(chunk: *bc.Chunk, slot: u32) !void {
@@ -777,8 +780,16 @@ pub fn runSeededSweep(allocator: std.mem.Allocator, base_seed: u64, iterations: 
         defer cm.deinit();
         try cm.verify(&plan);
 
+        var lsf_st = try load_store_forwarding.analyze(&plan, &chunk, .single_threaded, allocator);
+        defer lsf_st.deinit();
+        try lsf_st.verify(&plan, &chunk, allocator);
+
+        var lsf_nogil = try load_store_forwarding.analyze(&plan, &chunk, .shared_nogil_conservative, allocator);
+        defer lsf_nogil.deinit();
+        try lsf_nogil.verify(&plan, &chunk, allocator);
+
         summary.programs_tested += 1;
-        summary.verifications_passed += 7;
+        summary.verifications_passed += 9;
         summary.total_constants_folded += cm.report.constants_folded;
         summary.total_gvn_eliminated += cm.report.gvn_eliminated;
         summary.total_gc_roots_elided += cm.report.gc_roots_elided;
@@ -788,6 +799,8 @@ pub fn runSeededSweep(allocator: std.mem.Allocator, base_seed: u64, iterations: 
         summary.total_licm_ops_hoisted += cm.report.licm_ops_hoisted;
         summary.total_licm_guards_hoisted += cm.report.licm_guards_hoisted;
         summary.total_strength_reductions += cm.report.affine_strength_reductions;
+        summary.total_lsf_forwarded += lsf_st.totalForwarded();
+        summary.total_lsf_guards_eliminated += lsf_st.stats.guards_eliminated;
 
         // Differential runtime execution verification on executable families!
         switch (family) {
@@ -825,7 +838,7 @@ test "optimizer_fuzz: 150-program deterministic seeded sweep verifies all 7 opti
 
     // Non-zero denominator & active firing checks across EVERY optimizer pass!
     try std.testing.expectEqual(@as(u32, 150), s1.programs_tested);
-    try std.testing.expectEqual(@as(u32, 150 * 7), s1.verifications_passed);
+    try std.testing.expectEqual(@as(u32, 150 * 9), s1.verifications_passed);
     try std.testing.expectEqual(@as(u32, 90), s1.differential_execs_checked);
     try std.testing.expect(s1.total_constants_folded > 0);
     try std.testing.expect(s1.total_gvn_eliminated > 0);
@@ -836,4 +849,6 @@ test "optimizer_fuzz: 150-program deterministic seeded sweep verifies all 7 opti
     try std.testing.expect(s1.total_licm_ops_hoisted > 0);
     try std.testing.expect(s1.total_licm_guards_hoisted > 0);
     try std.testing.expect(s1.total_strength_reductions > 0);
+    try std.testing.expect(s1.total_lsf_forwarded > 0);
+    try std.testing.expect(s1.total_lsf_guards_eliminated > 0);
 }
