@@ -20,6 +20,7 @@ const exec = @import("exec.zig");
 const baseline = @import("baseline.zig");
 const baseline_x86_64 = @import("baseline_x86_64.zig");
 const optimize = @import("optimize.zig");
+const optimize_x86_64 = @import("optimize_x86_64.zig");
 const artifact_format = @import("../artifact_format.zig");
 const backend_contract = @import("../jit/backend_contract.zig");
 const executable_memory = @import("../jit/executable_memory.zig");
@@ -144,7 +145,39 @@ pub fn moduleFingerprint(mod: *const types.Module) [16]u8 {
                     hashU32(&h, bt.default);
                 },
                 .simd => |op| hashU32(&h, @intFromEnum(op)),
+                .simd_v128 => |sv| {
+                    hashU32(&h, @intFromEnum(sv.op));
+                    hashU64(&h, @truncate(sv.bits));
+                    hashU64(&h, @truncate(sv.bits >> 64));
+                },
+                .simd_shuffle => |ss| {
+                    hashU32(&h, @intFromEnum(ss.op));
+                    h.update(&ss.lanes);
+                },
+                .simd_lane => |sl| {
+                    hashU32(&h, @intFromEnum(sl.op));
+                    h.update(&.{sl.lane});
+                },
+                .simd_memarg => |sm| {
+                    hashU32(&h, @intFromEnum(sm.op));
+                    hashU64(&h, sm.memarg.offset);
+                    hashU32(&h, sm.memarg.align_);
+                    hashU32(&h, sm.memarg.memory_index);
+                },
+                .simd_memarg_lane => |sml| {
+                    hashU32(&h, @intFromEnum(sml.op));
+                    hashU64(&h, sml.memarg.offset);
+                    hashU32(&h, sml.memarg.align_);
+                    hashU32(&h, sml.memarg.memory_index);
+                    h.update(&.{sml.lane});
+                },
                 .atomic => |op| hashU32(&h, @intFromEnum(op)),
+                .atomic_memarg => |am| {
+                    hashU32(&h, @intFromEnum(am.op));
+                    hashU64(&h, am.memarg.offset);
+                    hashU32(&h, am.memarg.align_);
+                    hashU32(&h, am.memarg.memory_index);
+                },
                 else => hashU32(&h, @intFromEnum(std.meta.activeTag(instr.imm))),
             }
         }
@@ -213,32 +246,63 @@ pub fn compileModule(
                 };
             }
         } else {
-            const x64_res: ?baseline_x86_64.CompiledCode = baseline_x86_64.compileCode(
-                allocator,
-                mod,
-                mem0_usable,
-                def_idx,
-                has_calls,
-                opts.target_abi,
-                .{},
-            ) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => null,
-            };
-            if (x64_res) |xc| {
-                maybe_cc = .{
-                    .allocator = xc.allocator,
-                    .code = xc.code,
-                    .param_count = xc.param_count,
-                    .result_count = xc.result_count,
-                    .total_locals = xc.total_locals,
-                    .frame_slots = xc.frame_slots,
-                    .has_calls = xc.has_calls,
-                    .has_loops = xc.has_loops,
-                    .has_v128 = xc.has_v128,
-                    .used_optimizer = false,
-                    .unwind = xc.unwind,
+            if (opts.enable_optimize) {
+                const x64_opt: ?optimize_x86_64.CompiledCode = optimize_x86_64.compileCode(
+                    allocator,
+                    mod,
+                    mem0_usable,
+                    def_idx,
+                    has_calls,
+                    opts.target_abi,
+                    .{},
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => null,
                 };
+                if (x64_opt) |xo| {
+                    maybe_cc = .{
+                        .allocator = xo.allocator,
+                        .code = xo.code,
+                        .param_count = xo.param_count,
+                        .result_count = xo.result_count,
+                        .total_locals = xo.total_locals,
+                        .frame_slots = xo.frame_slots,
+                        .has_calls = xo.has_calls,
+                        .has_loops = xo.has_loops,
+                        .has_v128 = false,
+                        .used_optimizer = true,
+                        .unwind = xo.unwind,
+                    };
+                }
+            }
+            if (maybe_cc == null) {
+                const x64_res: ?baseline_x86_64.CompiledCode = baseline_x86_64.compileCode(
+                    allocator,
+                    mod,
+                    mem0_usable,
+                    def_idx,
+                    has_calls,
+                    opts.target_abi,
+                    .{},
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => null,
+                };
+                if (x64_res) |xc| {
+                    maybe_cc = .{
+                        .allocator = xc.allocator,
+                        .code = xc.code,
+                        .param_count = xc.param_count,
+                        .result_count = xc.result_count,
+                        .total_locals = xc.total_locals,
+                        .frame_slots = xc.frame_slots,
+                        .has_calls = xc.has_calls,
+                        .has_loops = xc.has_loops,
+                        .has_v128 = xc.has_v128,
+                        .used_optimizer = false,
+                        .unwind = xc.unwind,
+                    };
+                }
             }
         }
 

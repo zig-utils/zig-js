@@ -1,0 +1,3095 @@
+//! Owned x86-64 optimizing WebAssembly compiler (#484 / #489 / #1187).
+//!
+//! Compiles eligible scalar numeric (`i32`/`i64`/`f32`/`f64`) Wasm functions
+//! directly to register-allocated x86-64 machine code targeting System V
+//! (`darwin_x86_64`, `linux_x86_64`) and Windows x64 (`windows_x86_64`):
+//! - Callee-saved GPR pinning (`saved_gpr_count = 5`: `rbx`, `r12`, `r13`,
+//!   `r14`, `r15`) with exact 16-byte stack alignment and exact
+//!   `UnwindPlan.x86_64_frame_pointer` compliance across all 3 x86-64 ABIs
+//! - Cached linear memory 0 base (`r13`) and byte length (`r14`) when the
+//!   function accesses `mem0` (refreshed only across `call` / `memory.grow`),
+//!   plus loop-frequency-weighted integer local pinning in `r15` (or `r13..r15`
+//!   for the top 3 hottest integer locals when `!uses_mem0`)
+//! - Per-block virtual operand stack (`VVal`) with compile-time constant
+//!   propagation & folding, volatile GPR scratch pool (`rax, rcx, rdx, r8..r10`
+//!   + `rsi, rdi` on SysV), volatile XMM scratch pool (`xmm0..xmm4`), lazy
+//!   zero-copy aliasing of pinned integer locals with write-barrier
+//!   materialization, immediate ALU/shift lowering, power-of-2 multiply
+//!   strength reduction, constant linear-memory offset folding, and fused
+//!   compare-and-branch (`CMP`/`TEST + Jcc`) for `if` / `br_if`
+//! - Functions outside the optimizing subset transparently fall back to
+//!   `src/wasm/baseline_x86_64.zig` (and portable interpreter `src/wasm/exec.zig`),
+//!   preserving identical `EntryFn` ABI and trap semantics.
+
+const std = @import("std");
+const types = @import("types.zig");
+const baseline = @import("baseline.zig");
+const x64 = @import("../jit/x86_64.zig");
+const backend_contract = @import("../jit/backend_contract.zig");
+const executable_memory = @import("../jit/executable_memory.zig");
+const observability = @import("../jit/native_observability.zig");
+
+const Assembler = x64.Assembler;
+const Reg = x64.Reg;
+const Xmm = x64.Xmm;
+const Mem = x64.Mem;
+const Condition = x64.Condition;
+const RuntimeContext = baseline.RuntimeContext;
+const TrapCode = baseline.TrapCode;
+const CompiledFunc = baseline.CompiledFunc;
+const EntryFn = baseline.EntryFn;
+
+const max_frame_slots: usize = 3840;
+const max_code_bytes: usize = 512 * 1024;
+const max_pinned_locals: usize = 3; // r13, r14, r15 (or r15 alone when mem0 is cached)
+
+/// Dedicated compiler scratch temporaries (never allocated on the virtual stack).
+const temp_gpr: Reg = .r11;
+const temp_xmm: Xmm = .xmm5;
+
+/// Allocatable volatile GPR pools (strictly volatile on the target ABI).
+const sysv_gpr_pool = [_]Reg{ .r8, .r9, .r10, .rsi, .rdi, .rax, .rcx, .rdx };
+const win64_gpr_pool = [_]Reg{ .r8, .r9, .r10, .rax, .rcx, .rdx };
+
+/// Allocatable volatile XMM pool (strictly volatile on BOTH SysV and Win64).
+const xmm_pool = [_]Xmm{ .xmm0, .xmm1, .xmm2, .xmm3, .xmm4 };
+
+pub const OptError = error{
+    Ineligible,
+    FrameTooLarge,
+    CodeTooLarge,
+    OutOfMemory,
+    NoSpace,
+    UnsupportedTarget,
+};
+
+pub const CompiledCode = struct {
+    allocator: std.mem.Allocator,
+    code: []u8,
+    abi: backend_contract.TargetAbi,
+    mitigations: backend_contract.MitigationPolicy,
+    unwind: observability.UnwindPlan,
+    param_count: u32,
+    result_count: u32,
+    total_locals: u32,
+    frame_slots: u32,
+    has_calls: bool,
+    has_loops: bool,
+
+    pub fn deinit(self: *CompiledCode) void {
+        self.allocator.free(self.code);
+        self.code = &.{};
+    }
+
+    pub fn envelope(self: *const CompiledCode) backend_contract.ArtifactEnvelope {
+        return .{
+            .abi = self.abi,
+            .mitigations = self.mitigations,
+            .kind = .wasm_optimizer,
+            .code = self.code,
+            .unwind = self.unwind,
+        };
+    }
+};
+
+fn isScalarValType(vt: types.ValType) bool {
+    return switch (vt) {
+        .i32, .i64, .f32, .f64 => true,
+        else => false,
+    };
+}
+
+fn isIntValType(vt: types.ValType) bool {
+    return vt == .i32 or vt == .i64;
+}
+
+fn isScalarFuncType(fty: types.FuncType) bool {
+    for (fty.params) |p| if (!isScalarValType(p)) return false;
+    for (fty.results) |r| if (!isScalarValType(r)) return false;
+    return true;
+}
+
+fn funcTypeAtIndex(mod: *const types.Module, func_idx: u32) ?types.FuncType {
+    if (func_idx < mod.imported_funcs) {
+        var seen: u32 = 0;
+        for (mod.imports) |imp| {
+            if (imp.desc == .func) {
+                if (seen == func_idx) return mod.funcTypeAt(imp.desc.func);
+                seen += 1;
+            }
+        }
+        return null;
+    }
+    const def = func_idx - mod.imported_funcs;
+    if (def >= mod.funcs.len) return null;
+    return mod.funcTypeAt(mod.funcs[def]);
+}
+
+fn globalValType(mod: *const types.Module, global_idx: u32) ?types.ValType {
+    if (global_idx < mod.imported_globals) {
+        var seen: u32 = 0;
+        for (mod.imports) |imp| {
+            if (imp.desc == .global) {
+                if (seen == global_idx) return imp.desc.global.val;
+                seen += 1;
+            }
+        }
+        return null;
+    }
+    const def = global_idx - mod.imported_globals;
+    if (def >= mod.globals.len) return null;
+    return mod.globals[def].type.val;
+}
+
+const Eligibility = struct {
+    uses_mem0: bool = false,
+};
+
+fn checkEligibility(
+    mod: *const types.Module,
+    mem0_usable: bool,
+    body: *const types.FuncBody,
+) ?Eligibility {
+    var info = Eligibility{};
+    for (body.instrs) |instr| {
+        switch (instr.op) {
+            .unreachable_,
+            .nop,
+            .end,
+            .else_,
+            .br,
+            .br_if,
+            .br_table,
+            .return_,
+            .drop,
+            .select,
+            .local_get,
+            .local_set,
+            .local_tee,
+            .i32_const,
+            .i64_const,
+            .f32_const,
+            .f64_const,
+            .i32_eqz,
+            .i32_eq,
+            .i32_ne,
+            .i32_lt_s,
+            .i32_lt_u,
+            .i32_gt_s,
+            .i32_gt_u,
+            .i32_le_s,
+            .i32_le_u,
+            .i32_ge_s,
+            .i32_ge_u,
+            .i64_eqz,
+            .i64_eq,
+            .i64_ne,
+            .i64_lt_s,
+            .i64_lt_u,
+            .i64_gt_s,
+            .i64_gt_u,
+            .i64_le_s,
+            .i64_le_u,
+            .i64_ge_s,
+            .i64_ge_u,
+            .f32_eq,
+            .f32_ne,
+            .f32_lt,
+            .f32_gt,
+            .f32_le,
+            .f32_ge,
+            .f64_eq,
+            .f64_ne,
+            .f64_lt,
+            .f64_gt,
+            .f64_le,
+            .f64_ge,
+            .i32_clz,
+            .i32_ctz,
+            .i32_popcnt,
+            .i32_add,
+            .i32_sub,
+            .i32_mul,
+            .i32_div_s,
+            .i32_div_u,
+            .i32_rem_s,
+            .i32_rem_u,
+            .i32_and,
+            .i32_or,
+            .i32_xor,
+            .i32_shl,
+            .i32_shr_s,
+            .i32_shr_u,
+            .i32_rotl,
+            .i32_rotr,
+            .i64_clz,
+            .i64_ctz,
+            .i64_popcnt,
+            .i64_add,
+            .i64_sub,
+            .i64_mul,
+            .i64_div_s,
+            .i64_div_u,
+            .i64_rem_s,
+            .i64_rem_u,
+            .i64_and,
+            .i64_or,
+            .i64_xor,
+            .i64_shl,
+            .i64_shr_s,
+            .i64_shr_u,
+            .i64_rotl,
+            .i64_rotr,
+            .f32_abs,
+            .f32_neg,
+            .f32_ceil,
+            .f32_floor,
+            .f32_trunc,
+            .f32_nearest,
+            .f32_sqrt,
+            .f32_add,
+            .f32_sub,
+            .f32_mul,
+            .f32_div,
+            .f32_min,
+            .f32_max,
+            .f32_copysign,
+            .f64_abs,
+            .f64_neg,
+            .f64_ceil,
+            .f64_floor,
+            .f64_trunc,
+            .f64_nearest,
+            .f64_sqrt,
+            .f64_add,
+            .f64_sub,
+            .f64_mul,
+            .f64_div,
+            .f64_min,
+            .f64_max,
+            .f64_copysign,
+            .i32_wrap_i64,
+            .i32_trunc_f32_s,
+            .i32_trunc_f32_u,
+            .i32_trunc_f64_s,
+            .i32_trunc_f64_u,
+            .i64_extend_i32_s,
+            .i64_extend_i32_u,
+            .i64_trunc_f32_s,
+            .i64_trunc_f32_u,
+            .i64_trunc_f64_s,
+            .i64_trunc_f64_u,
+            .f32_convert_i32_s,
+            .f32_convert_i32_u,
+            .f32_convert_i64_s,
+            .f32_convert_i64_u,
+            .f32_demote_f64,
+            .f64_convert_i32_s,
+            .f64_convert_i32_u,
+            .f64_convert_i64_s,
+            .f64_convert_i64_u,
+            .f64_promote_f32,
+            .i32_reinterpret_f32,
+            .i64_reinterpret_f64,
+            .f32_reinterpret_i32,
+            .f64_reinterpret_i64,
+            .i32_extend8_s,
+            .i32_extend16_s,
+            .i64_extend8_s,
+            .i64_extend16_s,
+            .i64_extend32_s,
+            .i32_trunc_sat_f32_s,
+            .i32_trunc_sat_f32_u,
+            .i32_trunc_sat_f64_s,
+            .i32_trunc_sat_f64_u,
+            .i64_trunc_sat_f32_s,
+            .i64_trunc_sat_f32_u,
+            .i64_trunc_sat_f64_s,
+            .i64_trunc_sat_f64_u,
+            => {},
+            .typed_select => {
+                if (instr.imm != .type or !isScalarValType(instr.imm.type)) return null;
+            },
+            .block, .loop, .if_ => {
+                const bt = instr.imm.block.type.funcType(mod) orelse return null;
+                if (!isScalarFuncType(bt)) return null;
+            },
+            .global_get, .global_set => {
+                const gvt = globalValType(mod, instr.imm.idx) orelse return null;
+                if (!isScalarValType(gvt)) return null;
+            },
+            .call => {
+                const callee_idx = instr.imm.idx;
+                if (callee_idx < mod.imported_funcs) return null;
+                const ft = funcTypeAtIndex(mod, callee_idx) orelse return null;
+                if (!isScalarFuncType(ft)) return null;
+            },
+            .memory_size, .memory_grow => {
+                if (!mem0_usable) return null;
+                if (instr.imm == .idx and instr.imm.idx != 0) return null;
+                if (mod.mems.len == 0 or mod.mems[0].shared or mod.mems[0].address != .i32) return null;
+                info.uses_mem0 = true;
+            },
+            .i32_load,
+            .i64_load,
+            .f32_load,
+            .f64_load,
+            .i32_load8_s,
+            .i32_load8_u,
+            .i32_load16_s,
+            .i32_load16_u,
+            .i64_load8_s,
+            .i64_load8_u,
+            .i64_load16_s,
+            .i64_load16_u,
+            .i64_load32_s,
+            .i64_load32_u,
+            .i32_store,
+            .i64_store,
+            .f32_store,
+            .f64_store,
+            .i32_store8,
+            .i32_store16,
+            .i64_store8,
+            .i64_store16,
+            .i64_store32,
+            => {
+                if (!mem0_usable) return null;
+                if (instr.imm.memarg.memory_index != 0) return null;
+                if (mod.mems.len == 0 or mod.mems[0].shared or mod.mems[0].address != .i32) return null;
+                info.uses_mem0 = true;
+            },
+            else => return null,
+        }
+    }
+    return info;
+}
+
+const VVal = union(enum) {
+    const_i32: i32,
+    const_i64: i64,
+    const_f32: u32,
+    const_f64: u64,
+    gpr: Reg,
+    fpr: struct { reg: Xmm, is_f64: bool },
+    local_gpr: struct { local_idx: u32, reg: Reg, is_i64: bool },
+    flags: Condition,
+    slot: u32,
+};
+
+const ControlKind = enum {
+    function,
+    block,
+    loop,
+    @"if",
+};
+
+const ControlEntry = struct {
+    kind: ControlKind,
+    param_count: u32,
+    result_count: u32,
+    base_sp: u32,
+    loop_head: usize = 0,
+    if_false_branch: ?usize = null,
+    if_end_branch: ?usize = null,
+    end_branches: std.ArrayListUnmanaged(usize) = .empty,
+    unreachable_stack: bool = false,
+};
+
+const TrapBranch = struct {
+    site: usize,
+    code: TrapCode,
+};
+
+const LocalPin = struct {
+    reg: ?Reg = null,
+    val_type: types.ValType = .i32,
+};
+
+fn ctxMem(comptime field: []const u8) Mem {
+    return Mem.baseDisp(.rbx, @intCast(@offsetOf(RuntimeContext, field)));
+}
+
+fn invertCond(c: Condition) Condition {
+    return switch (c) {
+        .e => .ne,
+        .ne => .e,
+        .l => .ge,
+        .ge => .l,
+        .le => .g,
+        .g => .le,
+        .b => .ae,
+        .ae => .b,
+        .be => .a,
+        .a => .be,
+        .p => .np,
+        .np => .p,
+        .s => .ns,
+        .ns => .s,
+        .o => .no,
+        .no => .o,
+    };
+}
+
+fn regBit(r: Reg) u16 {
+    return @as(u16, 1) << @intFromEnum(r);
+}
+
+fn xmmBit(x: Xmm) u16 {
+    return @as(u16, 1) << @intFromEnum(x);
+}
+
+const Compiler = struct {
+    allocator: std.mem.Allocator,
+    mod: *const types.Module,
+    abi: backend_contract.TargetAbi,
+    mitigations: backend_contract.MitigationPolicy,
+    asm_: Assembler,
+
+    param_count: u32,
+    result_count: u32,
+    total_locals: u32,
+    frame_slots: u32,
+    uses_mem0: bool,
+    has_calls: bool,
+    has_loops: bool = false,
+
+    local_pins: []LocalPin,
+    vstack: std.ArrayListUnmanaged(VVal) = .empty,
+    gpr_used: u16 = 0,
+    xmm_used: u16 = 0,
+
+    control: std.ArrayListUnmanaged(ControlEntry) = .empty,
+    trap_branches: std.ArrayListUnmanaged(TrapBranch) = .empty,
+    return_branches: std.ArrayListUnmanaged(usize) = .empty,
+    shared_epilogue_branches: std.ArrayListUnmanaged(usize) = .empty,
+
+    fn init(
+        allocator: std.mem.Allocator,
+        mod: *const types.Module,
+        def_idx: u32,
+        abi: backend_contract.TargetAbi,
+        mitigations: backend_contract.MitigationPolicy,
+        ft: types.FuncType,
+        body: *const types.FuncBody,
+        uses_mem0: bool,
+        has_calls: bool,
+    ) OptError!Compiler {
+        const param_count: u32 = @intCast(ft.params.len);
+        const result_count: u32 = @intCast(ft.results.len);
+        const total_locals: u32 = param_count + @as(u32, @intCast(body.locals.len));
+        const max_operand: u32 = if (def_idx < mod.operand_depths.len) @intCast(mod.operand_depths[def_idx]) else 64;
+        const max_stack: u32 = @max(max_operand, result_count);
+        const frame_slots: u32 = total_locals + max_stack + 8;
+        if (frame_slots > max_frame_slots) return error.FrameTooLarge;
+
+        const pins = try allocator.alloc(LocalPin, total_locals);
+        errdefer allocator.free(pins);
+        for (0..param_count) |i| {
+            pins[i] = .{ .reg = null, .val_type = ft.params[i] };
+        }
+        for (0..body.locals.len) |i| {
+            pins[param_count + i] = .{ .reg = null, .val_type = body.locals[i] };
+        }
+
+        // Frequency-weighted local pinning (8x weight inside loops).
+        if (total_locals > 0) {
+            const scores = try allocator.alloc(u64, total_locals);
+            defer allocator.free(scores);
+            @memset(scores, 0);
+            var loop_depth: u32 = 0;
+            var loop_stack: std.ArrayListUnmanaged(bool) = .empty;
+            defer loop_stack.deinit(allocator);
+            for (body.instrs) |instr| {
+                switch (instr.op) {
+                    .loop => {
+                        loop_depth += 1;
+                        try loop_stack.append(allocator, true);
+                    },
+                    .block, .if_ => {
+                        try loop_stack.append(allocator, false);
+                    },
+                    .end => {
+                        if (loop_stack.items.len > 0) {
+                            if (loop_stack.pop().?) loop_depth -|= 1;
+                        }
+                    },
+                    .local_get, .local_set, .local_tee => {
+                        const idx = instr.imm.idx;
+                        if (idx < total_locals and isIntValType(pins[idx].val_type)) {
+                            const shift: u6 = @intCast(@min(loop_depth * 3, 24));
+                            scores[idx] +|= (@as(u64, 1) << shift);
+                        }
+                    },
+                    else => {},
+                }
+            }
+
+            // Available callee-saved registers for locals:
+            // - uses_mem0: r13=mem0_base, r14=mem0_len -> r15 pins top 1 hot int local.
+            // - !uses_mem0: r13, r14, r15 pin top 3 hot int locals!
+            const pin_regs: []const Reg = if (uses_mem0) &.{.r15} else &.{ .r13, .r14, .r15 };
+            for (pin_regs) |preg| {
+                var best_idx: ?usize = null;
+                var best_score: u64 = 0;
+                for (scores, 0..) |sc, idx| {
+                    if (sc > best_score and pins[idx].reg == null and isIntValType(pins[idx].val_type)) {
+                        best_score = sc;
+                        best_idx = idx;
+                    }
+                }
+                if (best_idx) |bi| {
+                    pins[bi].reg = preg;
+                } else break;
+            }
+        }
+
+        const asm_ = try Assembler.initDynamic(allocator, 512);
+        return .{
+            .allocator = allocator,
+            .mod = mod,
+            .abi = abi,
+            .mitigations = mitigations,
+            .asm_ = asm_,
+            .param_count = param_count,
+            .result_count = result_count,
+            .total_locals = total_locals,
+            .frame_slots = frame_slots,
+            .uses_mem0 = uses_mem0,
+            .has_calls = has_calls,
+            .local_pins = pins,
+        };
+    }
+
+    fn deinit(self: *Compiler) void {
+        for (self.control.items) |*ce| ce.end_branches.deinit(self.allocator);
+        self.control.deinit(self.allocator);
+        self.trap_branches.deinit(self.allocator);
+        self.return_branches.deinit(self.allocator);
+        self.shared_epilogue_branches.deinit(self.allocator);
+        self.vstack.deinit(self.allocator);
+        self.allocator.free(self.local_pins);
+        self.asm_.deinit();
+    }
+
+    inline fn isWin64(self: *const Compiler) bool {
+        return self.abi == .windows_x86_64;
+    }
+
+    inline fn gprPool(self: *const Compiler) []const Reg {
+        return if (self.isWin64()) &win64_gpr_pool else &sysv_gpr_pool;
+    }
+
+    inline fn slotMem(slot: u32) Mem {
+        return Mem.baseDisp(.r12, @intCast(@as(i64, slot) * 8));
+    }
+
+    inline fn currentSp(self: *const Compiler) u32 {
+        return @intCast(self.vstack.items.len);
+    }
+
+    inline fn isUnreachable(self: *const Compiler) bool {
+        if (self.control.items.len == 0) return false;
+        return self.control.items[self.control.items.len - 1].unreachable_stack;
+    }
+
+    fn emitTrap(self: *Compiler, code: TrapCode) OptError!void {
+        const site = try self.asm_.jmpPlaceholder();
+        try self.trap_branches.append(self.allocator, .{ .site = site, .code = code });
+    }
+
+    fn emitTrapIfCond(self: *Compiler, cond: Condition, code: TrapCode) OptError!void {
+        const site = try self.asm_.jccPlaceholder(cond);
+        try self.trap_branches.append(self.allocator, .{ .site = site, .code = code });
+    }
+
+    fn emitReloadMem0(self: *Compiler) OptError!void {
+        if (!self.uses_mem0) return;
+        try self.asm_.load64(.r13, ctxMem("mem0_base"));
+        try self.asm_.load64(.r14, ctxMem("mem0_len"));
+    }
+
+    // ---- Register allocation & virtual stack management -------------------
+
+    fn spillEntryAt(self: *Compiler, idx: usize) OptError!void {
+        const slot: u32 = self.total_locals + @as(u32, @intCast(idx));
+        const val = self.vstack.items[idx];
+        switch (val) {
+            .slot => |s| {
+                if (s != slot) {
+                    try self.asm_.load64(temp_gpr, slotMem(s));
+                    try self.asm_.store64(slotMem(slot), temp_gpr);
+                }
+            },
+            .const_i32 => |v| {
+                try self.asm_.movImm32(temp_gpr, @bitCast(v));
+                try self.asm_.store64(slotMem(slot), temp_gpr);
+            },
+            .const_i64 => |v| {
+                try self.asm_.movImm64(temp_gpr, @bitCast(v));
+                try self.asm_.store64(slotMem(slot), temp_gpr);
+            },
+            .const_f32 => |bits| {
+                try self.asm_.movImm32(temp_gpr, bits);
+                try self.asm_.store64(slotMem(slot), temp_gpr);
+            },
+            .const_f64 => |bits| {
+                try self.asm_.movImm64(temp_gpr, bits);
+                try self.asm_.store64(slotMem(slot), temp_gpr);
+            },
+            .gpr => |r| {
+                try self.asm_.store64(slotMem(slot), r);
+                self.gpr_used &= ~regBit(r);
+            },
+            .fpr => |fp| {
+                if (fp.is_f64) {
+                    try self.asm_.storeSd(slotMem(slot), fp.reg);
+                } else {
+                    try self.asm_.movdToGpr(temp_gpr, fp.reg);
+                    try self.asm_.store64(slotMem(slot), temp_gpr);
+                }
+                self.xmm_used &= ~xmmBit(fp.reg);
+            },
+            .local_gpr => |lg| {
+                try self.asm_.store64(slotMem(slot), lg.reg);
+            },
+            .flags => |cond| {
+                try self.asm_.setcc(cond, temp_gpr);
+                try self.asm_.movzxByteTo32(temp_gpr, temp_gpr);
+                try self.asm_.store64(slotMem(slot), temp_gpr);
+            },
+        }
+        self.vstack.items[idx] = .{ .slot = slot };
+    }
+
+    fn materializeFlags(self: *Compiler) OptError!void {
+        for (self.vstack.items, 0..) |val, idx| {
+            if (val == .flags) {
+                const cond = val.flags;
+                // Allocate a GPR without touching RFLAGS!
+                const pool = self.gprPool();
+                var chosen: ?Reg = null;
+                for (pool) |r| {
+                    if ((self.gpr_used & regBit(r)) == 0) {
+                        chosen = r;
+                        break;
+                    }
+                }
+                if (chosen) |dst| {
+                    self.gpr_used |= regBit(dst);
+                    try self.asm_.setcc(cond, dst);
+                    try self.asm_.movzxByteTo32(dst, dst);
+                    self.vstack.items[idx] = .{ .gpr = dst };
+                } else {
+                    try self.asm_.setcc(cond, temp_gpr);
+                    try self.asm_.movzxByteTo32(temp_gpr, temp_gpr);
+                    const slot: u32 = self.total_locals + @as(u32, @intCast(idx));
+                    try self.asm_.store64(slotMem(slot), temp_gpr);
+                    self.vstack.items[idx] = .{ .slot = slot };
+                }
+            }
+        }
+    }
+
+    fn spillAll(self: *Compiler) OptError!void {
+        // Materialize flags FIRST so no xor/movImm(0) during spill clobbers RFLAGS.
+        try self.materializeFlags();
+        for (0..self.vstack.items.len) |i| {
+            try self.spillEntryAt(i);
+        }
+        self.gpr_used = 0;
+        self.xmm_used = 0;
+    }
+
+    fn allocGprExcluding(self: *Compiler, forbidden_mask: u16) OptError!Reg {
+        try self.materializeFlags();
+        const pool = self.gprPool();
+        for (pool) |r| {
+            const b = regBit(r);
+            if ((self.gpr_used & b) == 0 and (forbidden_mask & b) == 0) {
+                self.gpr_used |= b;
+                return r;
+            }
+        }
+        // Spill the oldest live .gpr entry not in forbidden_mask.
+        for (self.vstack.items, 0..) |val, i| {
+            if (val == .gpr and (forbidden_mask & regBit(val.gpr)) == 0) {
+                const freed = val.gpr;
+                try self.spillEntryAt(i);
+                self.gpr_used |= regBit(freed);
+                return freed;
+            }
+        }
+        // Fallback: spill all and pick first non-forbidden pool reg.
+        try self.spillAll();
+        for (pool) |r| {
+            if ((forbidden_mask & regBit(r)) == 0) {
+                self.gpr_used |= regBit(r);
+                return r;
+            }
+        }
+        unreachable;
+    }
+
+    fn allocGpr(self: *Compiler) OptError!Reg {
+        return self.allocGprExcluding(0);
+    }
+
+    fn allocXmmExcluding(self: *Compiler, forbidden_mask: u16) OptError!Xmm {
+        for (xmm_pool) |x| {
+            const b = xmmBit(x);
+            if ((self.xmm_used & b) == 0 and (forbidden_mask & b) == 0) {
+                self.xmm_used |= b;
+                return x;
+            }
+        }
+        for (self.vstack.items, 0..) |val, i| {
+            if (val == .fpr and (forbidden_mask & xmmBit(val.fpr.reg)) == 0) {
+                const freed = val.fpr.reg;
+                try self.spillEntryAt(i);
+                self.xmm_used |= xmmBit(freed);
+                return freed;
+            }
+        }
+        try self.spillAll();
+        for (xmm_pool) |x| {
+            if ((forbidden_mask & xmmBit(x)) == 0) {
+                self.xmm_used |= xmmBit(x);
+                return x;
+            }
+        }
+        unreachable;
+    }
+
+    fn allocXmm(self: *Compiler) OptError!Xmm {
+        return self.allocXmmExcluding(0);
+    }
+
+    fn freeVVal(self: *Compiler, val: VVal) void {
+        switch (val) {
+            .gpr => |r| self.gpr_used &= ~regBit(r),
+            .fpr => |fp| self.xmm_used &= ~xmmBit(fp.reg),
+            else => {},
+        }
+    }
+
+    fn evictGpr(self: *Compiler, target: Reg, keep_mask: u16) OptError!void {
+        if ((self.gpr_used & regBit(target)) == 0) return;
+        for (self.vstack.items, 0..) |val, i| {
+            if (val == .gpr and val.gpr == target) {
+                // Try moving to another free scratch register first; otherwise spill.
+                const pool = self.gprPool();
+                for (pool) |cand| {
+                    const cb = regBit(cand);
+                    if ((self.gpr_used & cb) == 0 and (keep_mask & cb) == 0 and cand != target) {
+                        try self.asm_.movReg64(cand, target);
+                        self.gpr_used &= ~regBit(target);
+                        self.gpr_used |= cb;
+                        self.vstack.items[i] = .{ .gpr = cand };
+                        return;
+                    }
+                }
+                try self.spillEntryAt(i);
+                return;
+            }
+        }
+        self.gpr_used &= ~regBit(target);
+    }
+
+    /// Write barrier before overwriting a pinned callee-saved local register.
+    fn writeBarrierLocal(self: *Compiler, local_idx: u32) OptError!void {
+        for (self.vstack.items, 0..) |val, i| {
+            if (val == .local_gpr and val.local_gpr.local_idx == local_idx) {
+                try self.spillEntryAt(i);
+            }
+        }
+    }
+
+    fn popVVal(self: *Compiler) VVal {
+        return self.vstack.pop().?;
+    }
+
+    /// Materialize a popped VVal into a freshly-owned writable scratch GPR.
+    fn materializeGpr(self: *Compiler, val: VVal, forbidden_mask: u16) OptError!Reg {
+        switch (val) {
+            .gpr => |r| {
+                if ((forbidden_mask & regBit(r)) == 0) return r;
+                const dst = try self.allocGprExcluding(forbidden_mask);
+                try self.asm_.movReg64(dst, r);
+                self.gpr_used &= ~regBit(r);
+                return dst;
+            },
+            .local_gpr => |lg| {
+                const dst = try self.allocGprExcluding(forbidden_mask);
+                try self.asm_.movReg64(dst, lg.reg);
+                return dst;
+            },
+            .const_i32 => |v| {
+                const dst = try self.allocGprExcluding(forbidden_mask);
+                try self.asm_.movImm32(dst, @bitCast(v));
+                return dst;
+            },
+            .const_i64 => |v| {
+                const dst = try self.allocGprExcluding(forbidden_mask);
+                try self.asm_.movImm64(dst, @bitCast(v));
+                return dst;
+            },
+            .const_f32 => |bits| {
+                const dst = try self.allocGprExcluding(forbidden_mask);
+                try self.asm_.movImm32(dst, bits);
+                return dst;
+            },
+            .const_f64 => |bits| {
+                const dst = try self.allocGprExcluding(forbidden_mask);
+                try self.asm_.movImm64(dst, bits);
+                return dst;
+            },
+            .fpr => |fp| {
+                const dst = try self.allocGprExcluding(forbidden_mask);
+                if (fp.is_f64) {
+                    try self.asm_.movqToGpr(dst, fp.reg);
+                } else {
+                    try self.asm_.movdToGpr(dst, fp.reg);
+                }
+                self.xmm_used &= ~xmmBit(fp.reg);
+                return dst;
+            },
+            .flags => |cond| {
+                // Allocate without clobbering RFLAGS.
+                const pool = self.gprPool();
+                for (pool) |cand| {
+                    const cb = regBit(cand);
+                    if ((self.gpr_used & cb) == 0 and (forbidden_mask & cb) == 0) {
+                        self.gpr_used |= cb;
+                        try self.asm_.setcc(cond, cand);
+                        try self.asm_.movzxByteTo32(cand, cand);
+                        return cand;
+                    }
+                }
+                // Preserve boolean in temp_gpr, then allocate freely.
+                try self.asm_.setcc(cond, temp_gpr);
+                try self.asm_.movzxByteTo32(temp_gpr, temp_gpr);
+                const dst = try self.allocGprExcluding(forbidden_mask);
+                try self.asm_.movReg32(dst, temp_gpr);
+                return dst;
+            },
+            .slot => |s| {
+                const dst = try self.allocGprExcluding(forbidden_mask);
+                try self.asm_.load64(dst, slotMem(s));
+                return dst;
+            },
+        }
+    }
+
+    /// Read a popped VVal into a GPR (may return a pinned local directly, read-only!).
+    /// Returns `(reg, is_owned_scratch)`.
+    fn readGpr(self: *Compiler, val: VVal, forbidden_mask: u16) OptError!struct { reg: Reg, owned: bool } {
+        if (val == .local_gpr and (forbidden_mask & regBit(val.local_gpr.reg)) == 0) {
+            return .{ .reg = val.local_gpr.reg, .owned = false };
+        }
+        return .{ .reg = try self.materializeGpr(val, forbidden_mask), .owned = true };
+    }
+
+    /// Load a popped VVal into an explicit target GPR (clobbers `dst`).
+    fn loadIntoExactGpr(self: *Compiler, val: VVal, dst: Reg) OptError!void {
+        switch (val) {
+            .gpr => |r| {
+                if (r != dst) try self.asm_.movReg64(dst, r);
+                self.gpr_used &= ~regBit(r);
+            },
+            .local_gpr => |lg| {
+                if (lg.reg != dst) try self.asm_.movReg64(dst, lg.reg);
+            },
+            .const_i32 => |v| try self.asm_.movImm32(dst, @bitCast(v)),
+            .const_i64 => |v| try self.asm_.movImm64(dst, @bitCast(v)),
+            .const_f32 => |bits| try self.asm_.movImm32(dst, bits),
+            .const_f64 => |bits| try self.asm_.movImm64(dst, bits),
+            .fpr => |fp| {
+                if (fp.is_f64) try self.asm_.movqToGpr(dst, fp.reg) else try self.asm_.movdToGpr(dst, fp.reg);
+                self.xmm_used &= ~xmmBit(fp.reg);
+            },
+            .flags => |cond| {
+                try self.asm_.setcc(cond, dst);
+                try self.asm_.movzxByteTo32(dst, dst);
+            },
+            .slot => |s| try self.asm_.load64(dst, slotMem(s)),
+        }
+    }
+
+    /// Materialize a popped VVal into an owned volatile XMM register.
+    fn materializeXmm(self: *Compiler, val: VVal, is_f64: bool, forbidden_mask: u16) OptError!Xmm {
+        switch (val) {
+            .fpr => |fp| {
+                if ((forbidden_mask & xmmBit(fp.reg)) == 0) return fp.reg;
+                const dst = try self.allocXmmExcluding(forbidden_mask);
+                try self.asm_.movsdReg(dst, fp.reg);
+                self.xmm_used &= ~xmmBit(fp.reg);
+                return dst;
+            },
+            .const_f32 => |bits| {
+                const dst = try self.allocXmmExcluding(forbidden_mask);
+                try self.asm_.movImm32(temp_gpr, bits);
+                try self.asm_.movdFromGpr(dst, temp_gpr);
+                return dst;
+            },
+            .const_f64 => |bits| {
+                const dst = try self.allocXmmExcluding(forbidden_mask);
+                try self.asm_.movImm64(temp_gpr, bits);
+                try self.asm_.movqFromGpr(dst, temp_gpr);
+                return dst;
+            },
+            .const_i32 => |v| {
+                const dst = try self.allocXmmExcluding(forbidden_mask);
+                try self.asm_.movImm32(temp_gpr, @bitCast(v));
+                try self.asm_.movdFromGpr(dst, temp_gpr);
+                return dst;
+            },
+            .const_i64 => |v| {
+                const dst = try self.allocXmmExcluding(forbidden_mask);
+                try self.asm_.movImm64(temp_gpr, @bitCast(v));
+                try self.asm_.movqFromGpr(dst, temp_gpr);
+                return dst;
+            },
+            .gpr => |r| {
+                const dst = try self.allocXmmExcluding(forbidden_mask);
+                if (is_f64) try self.asm_.movqFromGpr(dst, r) else try self.asm_.movdFromGpr(dst, r);
+                self.gpr_used &= ~regBit(r);
+                return dst;
+            },
+            .local_gpr => |lg| {
+                const dst = try self.allocXmmExcluding(forbidden_mask);
+                if (is_f64) try self.asm_.movqFromGpr(dst, lg.reg) else try self.asm_.movdFromGpr(dst, lg.reg);
+                return dst;
+            },
+            .flags => |cond| {
+                try self.asm_.setcc(cond, temp_gpr);
+                try self.asm_.movzxByteTo32(temp_gpr, temp_gpr);
+                const dst = try self.allocXmmExcluding(forbidden_mask);
+                if (is_f64) try self.asm_.movqFromGpr(dst, temp_gpr) else try self.asm_.movdFromGpr(dst, temp_gpr);
+                return dst;
+            },
+            .slot => |s| {
+                const dst = try self.allocXmmExcluding(forbidden_mask);
+                if (is_f64) try self.asm_.loadSd(dst, slotMem(s)) else try self.asm_.loadSs(dst, slotMem(s));
+                return dst;
+            },
+        }
+    }
+
+    // ---- Memory bounds check (cached r13=mem0_base, r14=mem0_len) ---------
+
+    /// Computes effective address into `dst_ea` (clobbers `temp_gpr`) and traps
+    /// on OOB using cached `r14` (`mem0_len`). Returns `Mem.indexed(.r13, dst_ea, .x1, 0)`.
+    fn emitMem0BoundsCheck(self: *Compiler, addr: VVal, memarg: types.Instr.MemArg, access_width: u64) OptError!struct { ea: Reg, mem: Mem } {
+        const total_off: u64 = memarg.offset +| access_width;
+        if (addr == .const_i32) {
+            const base_u32: u64 = @as(u32, @bitCast(addr.const_i32));
+            const end_pos = std.math.add(u64, base_u32, total_off) catch {
+                try self.emitTrap(.out_of_bounds_memory_access);
+                const ea = try self.allocGpr();
+                return .{ .ea = ea, .mem = Mem.indexed(.r13, ea, .x1, 0) };
+            };
+            try self.asm_.movImm64(temp_gpr, end_pos);
+            try self.asm_.aluReg64(.cmp, temp_gpr, .r14);
+            try self.emitTrapIfCond(.a, .out_of_bounds_memory_access);
+            const ea_val = base_u32 + memarg.offset;
+            const ea = try self.allocGpr();
+            try self.asm_.movImm64(ea, ea_val);
+            return .{ .ea = ea, .mem = Mem.indexed(.r13, ea, .x1, 0) };
+        }
+
+        const ea = try self.materializeGpr(addr, 0);
+        // Zero-extend 32-bit Wasm address to 64-bit.
+        try self.asm_.movReg32(ea, ea);
+        if (memarg.offset != 0) {
+            if (memarg.offset <= std.math.maxInt(i32)) {
+                try self.asm_.aluImm64(.add, ea, @intCast(memarg.offset));
+            } else {
+                try self.asm_.movImm64(temp_gpr, memarg.offset);
+                try self.asm_.aluReg64(.add, ea, temp_gpr);
+            }
+        }
+        // Check `ea + access_width <= r14` (u64 addition cannot overflow 64-bit
+        // since ea <= 2^32 - 1 + 2^32 - 1 < 2^33 for 32-bit mem0).
+        try self.asm_.lea64(temp_gpr, Mem.baseDisp(ea, @intCast(access_width)));
+        try self.asm_.aluReg64(.cmp, temp_gpr, .r14);
+        try self.emitTrapIfCond(.a, .out_of_bounds_memory_access);
+        return .{ .ea = ea, .mem = Mem.indexed(.r13, ea, .x1, 0) };
+    }
+
+    // ---- Control flow & branch helpers ------------------------------------
+
+    fn blockArity(self: *const Compiler, imm: types.Instr.Imm) struct { params: u32, results: u32 } {
+        const bt = imm.block.type.funcType(self.mod).?;
+        return .{ .params = @intCast(bt.params.len), .results = @intCast(bt.results.len) };
+    }
+
+    fn emitBranchTransferAndJump(self: *Compiler, depth: u32) OptError!void {
+        const target_idx = self.control.items.len - 1 - depth;
+        const target = &self.control.items[target_idx];
+        const arity = if (target.kind == .loop) target.param_count else target.result_count;
+        const dst_base = if (target.kind == .function) 0 else self.total_locals + target.base_sp;
+        const src_base = self.total_locals + (self.currentSp() - arity);
+
+        if (arity > 0 and src_base != dst_base) {
+            var i: u32 = 0;
+            while (i < arity) : (i += 1) {
+                try self.asm_.load64(temp_gpr, slotMem(src_base + i));
+                try self.asm_.store64(slotMem(dst_base + i), temp_gpr);
+            }
+        }
+
+        if (target.kind == .function) {
+            const br = try self.asm_.jmpPlaceholder();
+            try self.return_branches.append(self.allocator, br);
+        } else if (target.kind == .loop) {
+            const br = try self.asm_.jmpPlaceholder();
+            self.asm_.patchRel32(br, target.loop_head) catch return error.CodeTooLarge;
+        } else {
+            const br = try self.asm_.jmpPlaceholder();
+            try target.end_branches.append(self.allocator, br);
+        }
+    }
+
+    fn emitLoopCheckpoint(self: *Compiler) OptError!void {
+        try self.asm_.load64(temp_gpr, ctxMem("checkpoint_fn"));
+        try self.asm_.testReg64(temp_gpr, temp_gpr);
+        const skip = try self.asm_.jccPlaceholder(.e);
+        if (self.isWin64()) {
+            try self.asm_.aluImm64(.sub, .rsp, 32);
+            try self.asm_.load64(.rcx, ctxMem("checkpoint_ctx"));
+            try self.asm_.callReg(temp_gpr);
+            try self.asm_.aluImm64(.add, .rsp, 32);
+        } else {
+            try self.asm_.load64(.rdi, ctxMem("checkpoint_ctx"));
+            try self.asm_.callReg(temp_gpr);
+        }
+        try self.asm_.testReg32(.rax, .rax);
+        const trap_br = try self.asm_.jccPlaceholder(.ne);
+        try self.shared_epilogue_branches.append(self.allocator, trap_br);
+        self.asm_.patchRel32(skip, self.asm_.position()) catch return error.CodeTooLarge;
+    }
+
+    // ---- Float min/max & trunc helpers ------------------------------------
+
+    fn emitFloatMinMax(self: *Compiler, is_f64: bool, is_max: bool) OptError!void {
+        const rhs_v = self.popVVal();
+        const lhs_v = self.popVVal();
+        const lhs = try self.materializeXmm(lhs_v, is_f64, 0);
+        const rhs = try self.materializeXmm(rhs_v, is_f64, xmmBit(lhs));
+
+        if (is_f64) {
+            try self.asm_.ucomisd(lhs, rhs);
+        } else {
+            try self.asm_.ucomiss(lhs, rhs);
+        }
+        const nan_br = try self.asm_.jccPlaceholder(.p);
+        const eq_br = try self.asm_.jccPlaceholder(.e);
+        if (is_f64) {
+            if (is_max) try self.asm_.maxsd(lhs, rhs) else try self.asm_.minsd(lhs, rhs);
+        } else {
+            if (is_max) try self.asm_.maxss(lhs, rhs) else try self.asm_.minss(lhs, rhs);
+        }
+        const done1 = try self.asm_.jmpPlaceholder();
+
+        self.asm_.patchRel32(eq_br, self.asm_.position()) catch return error.CodeTooLarge;
+        // Equal (including -0.0 / +0.0): max(-0,+0)=+0 (AND), min(-0,+0)=-0 (OR).
+        if (is_max) try self.asm_.pand(lhs, rhs) else try self.asm_.por(lhs, rhs);
+        const done2 = try self.asm_.jmpPlaceholder();
+
+        self.asm_.patchRel32(nan_br, self.asm_.position()) catch return error.CodeTooLarge;
+        if (is_f64) {
+            try self.asm_.movImm64(temp_gpr, 0x7ff8_0000_0000_0000);
+            try self.asm_.movqFromGpr(lhs, temp_gpr);
+        } else {
+            try self.asm_.movImm32(temp_gpr, 0x7fc0_0000);
+            try self.asm_.movdFromGpr(lhs, temp_gpr);
+        }
+
+        const end = self.asm_.position();
+        self.asm_.patchRel32(done1, end) catch return error.CodeTooLarge;
+        self.asm_.patchRel32(done2, end) catch return error.CodeTooLarge;
+
+        self.xmm_used &= ~xmmBit(rhs);
+        try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = lhs, .is_f64 = is_f64 } });
+    }
+
+    fn emitTruncFloatToInt(
+        self: *Compiler,
+        src_is_f64: bool,
+        dst_is_i64: bool,
+        is_unsigned: bool,
+        saturating: bool,
+    ) OptError!void {
+        const val = self.popVVal();
+        const xsrc = try self.materializeXmm(val, src_is_f64, 0);
+        const dst = try self.allocGpr();
+
+        if (src_is_f64) try self.asm_.ucomisd(xsrc, xsrc) else try self.asm_.ucomiss(xsrc, xsrc);
+        const nan_br = try self.asm_.jccPlaceholder(.p);
+
+        const low_bits: u64 = if (is_unsigned)
+            (if (src_is_f64) @bitCast(@as(f64, -1.0)) else @as(u32, @bitCast(@as(f32, -1.0))))
+        else if (!dst_is_i64)
+            (if (src_is_f64) @bitCast(@as(f64, -2147483649.0)) else @as(u32, @bitCast(@as(f32, -2147483648.0))))
+        else
+            (if (src_is_f64) @bitCast(@as(f64, -9223372036854775808.0)) else @as(u32, @bitCast(@as(f32, -9223372036854775808.0))));
+
+        const high_bits: u64 = if (!dst_is_i64 and !is_unsigned)
+            (if (src_is_f64) @bitCast(@as(f64, 2147483648.0)) else @as(u32, @bitCast(@as(f32, 2147483648.0))))
+        else if (!dst_is_i64 and is_unsigned)
+            (if (src_is_f64) @bitCast(@as(f64, 4294967296.0)) else @as(u32, @bitCast(@as(f32, 4294967296.0))))
+        else if (dst_is_i64 and !is_unsigned)
+            (if (src_is_f64) @bitCast(@as(f64, 9223372036854775808.0)) else @as(u32, @bitCast(@as(f32, 9223372036854775808.0))))
+        else
+            (if (src_is_f64) @bitCast(@as(f64, 18446744073709551616.0)) else @as(u32, @bitCast(@as(f32, 18446744073709551616.0))));
+
+        if (src_is_f64) {
+            try self.asm_.movImm64(temp_gpr, low_bits);
+            try self.asm_.movqFromGpr(temp_xmm, temp_gpr);
+            try self.asm_.ucomisd(xsrc, temp_xmm);
+        } else {
+            try self.asm_.movImm32(temp_gpr, @truncate(low_bits));
+            try self.asm_.movdFromGpr(temp_xmm, temp_gpr);
+            try self.asm_.ucomiss(xsrc, temp_xmm);
+        }
+        const low_fail_cond: Condition = if (is_unsigned or (!dst_is_i64 and src_is_f64)) .be else .b;
+        const low_br = try self.asm_.jccPlaceholder(low_fail_cond);
+
+        if (src_is_f64) {
+            try self.asm_.movImm64(temp_gpr, high_bits);
+            try self.asm_.movqFromGpr(temp_xmm, temp_gpr);
+            try self.asm_.ucomisd(xsrc, temp_xmm);
+        } else {
+            try self.asm_.movImm32(temp_gpr, @truncate(high_bits));
+            try self.asm_.movdFromGpr(temp_xmm, temp_gpr);
+            try self.asm_.ucomiss(xsrc, temp_xmm);
+        }
+        const high_br = try self.asm_.jccPlaceholder(.ae);
+
+        // In-range conversion
+        if (!dst_is_i64 and !is_unsigned) {
+            if (src_is_f64) try self.asm_.cvttsd2si32(dst, xsrc) else try self.asm_.cvttss2si32(dst, xsrc);
+        } else if (!dst_is_i64 and is_unsigned) {
+            if (src_is_f64) try self.asm_.cvttsd2si64(dst, xsrc) else try self.asm_.cvttss2si64(dst, xsrc);
+            try self.asm_.movReg32(dst, dst);
+        } else if (dst_is_i64 and !is_unsigned) {
+            if (src_is_f64) try self.asm_.cvttsd2si64(dst, xsrc) else try self.asm_.cvttss2si64(dst, xsrc);
+        } else {
+            // u64: split at 2^63
+            if (src_is_f64) {
+                try self.asm_.movImm64(temp_gpr, @bitCast(@as(f64, 9223372036854775808.0)));
+                try self.asm_.movqFromGpr(temp_xmm, temp_gpr);
+                try self.asm_.ucomisd(xsrc, temp_xmm);
+            } else {
+                try self.asm_.movImm32(temp_gpr, @bitCast(@as(f32, 9223372036854775808.0)));
+                try self.asm_.movdFromGpr(temp_xmm, temp_gpr);
+                try self.asm_.ucomiss(xsrc, temp_xmm);
+            }
+            const big_br = try self.asm_.jccPlaceholder(.ae);
+            if (src_is_f64) try self.asm_.cvttsd2si64(dst, xsrc) else try self.asm_.cvttss2si64(dst, xsrc);
+            const u64_done = try self.asm_.jmpPlaceholder();
+            self.asm_.patchRel32(big_br, self.asm_.position()) catch return error.CodeTooLarge;
+            if (src_is_f64) {
+                try self.asm_.subsd(xsrc, temp_xmm);
+                try self.asm_.cvttsd2si64(dst, xsrc);
+            } else {
+                try self.asm_.subss(xsrc, temp_xmm);
+                try self.asm_.cvttss2si64(dst, xsrc);
+            }
+            try self.asm_.movImm64(temp_gpr, 0x8000_0000_0000_0000);
+            try self.asm_.aluReg64(.xor_, dst, temp_gpr);
+            self.asm_.patchRel32(u64_done, self.asm_.position()) catch return error.CodeTooLarge;
+        }
+        const ok_done = try self.asm_.jmpPlaceholder();
+
+        if (!saturating) {
+            self.asm_.patchRel32(nan_br, self.asm_.position()) catch return error.CodeTooLarge;
+            try self.emitTrap(.invalid_conversion_to_integer);
+            const ovf_pos = self.asm_.position();
+            self.asm_.patchRel32(low_br, ovf_pos) catch return error.CodeTooLarge;
+            self.asm_.patchRel32(high_br, ovf_pos) catch return error.CodeTooLarge;
+            try self.emitTrap(.integer_overflow);
+        } else {
+            self.asm_.patchRel32(nan_br, self.asm_.position()) catch return error.CodeTooLarge;
+            try self.asm_.movImm32(dst, 0);
+            const nan_done = try self.asm_.jmpPlaceholder();
+
+            self.asm_.patchRel32(low_br, self.asm_.position()) catch return error.CodeTooLarge;
+            if (is_unsigned) {
+                try self.asm_.movImm32(dst, 0);
+            } else if (!dst_is_i64) {
+                try self.asm_.movImm32(dst, 0x8000_0000);
+            } else {
+                try self.asm_.movImm64(dst, 0x8000_0000_0000_0000);
+            }
+            const low_done = try self.asm_.jmpPlaceholder();
+
+            self.asm_.patchRel32(high_br, self.asm_.position()) catch return error.CodeTooLarge;
+            if (!dst_is_i64) {
+                try self.asm_.movImm32(dst, if (is_unsigned) 0xffff_ffff else 0x7fff_ffff);
+            } else {
+                try self.asm_.movImm64(dst, if (is_unsigned) 0xffff_ffff_ffff_ffff else 0x7fff_ffff_ffff_ffff);
+            }
+
+            const sat_end = self.asm_.position();
+            self.asm_.patchRel32(nan_done, sat_end) catch return error.CodeTooLarge;
+            self.asm_.patchRel32(low_done, sat_end) catch return error.CodeTooLarge;
+        }
+
+        self.asm_.patchRel32(ok_done, self.asm_.position()) catch return error.CodeTooLarge;
+        self.xmm_used &= ~xmmBit(xsrc);
+        try self.vstack.append(self.allocator, .{ .gpr = dst });
+    }
+
+    // ---- Main instruction compiler ----------------------------------------
+
+    fn compileInstr(self: *Compiler, instr: types.Instr) OptError!void {
+        if (self.isUnreachable()) {
+            switch (instr.op) {
+                .block, .loop, .if_ => {
+                    const ar = self.blockArity(instr.imm);
+                    try self.control.append(self.allocator, .{
+                        .kind = switch (instr.op) {
+                            .block => .block,
+                            .loop => .loop,
+                            .if_ => .@"if",
+                            else => unreachable,
+                        },
+                        .param_count = ar.params,
+                        .result_count = ar.results,
+                        .base_sp = self.currentSp(),
+                        .unreachable_stack = true,
+                    });
+                },
+                .else_ => {
+                    const top = &self.control.items[self.control.items.len - 1];
+                    const outer_unreach = if (self.control.items.len >= 2)
+                        self.control.items[self.control.items.len - 2].unreachable_stack
+                    else
+                        false;
+                    if (!outer_unreach) {
+                        if (top.if_false_branch) |fb| {
+                            self.asm_.patchRel32(fb, self.asm_.position()) catch return error.CodeTooLarge;
+                            top.if_false_branch = null;
+                        }
+                        self.vstack.shrinkRetainingCapacity(top.base_sp + top.param_count);
+                        for (top.base_sp..self.vstack.items.len) |i| {
+                            self.vstack.items[i] = .{ .slot = self.total_locals + @as(u32, @intCast(i)) };
+                        }
+                        self.gpr_used = 0;
+                        self.xmm_used = 0;
+                        top.unreachable_stack = false;
+                    }
+                },
+                .end => {
+                    var top = self.control.pop().?;
+                    defer top.end_branches.deinit(self.allocator);
+                    const outer_unreach = if (self.control.items.len > 0)
+                        self.control.items[self.control.items.len - 1].unreachable_stack
+                    else
+                        false;
+                    if (!outer_unreach) {
+                        const pos = self.asm_.position();
+                        if (top.if_false_branch) |fb| self.asm_.patchRel32(fb, pos) catch return error.CodeTooLarge;
+                        if (top.if_end_branch) |eb| self.asm_.patchRel32(eb, pos) catch return error.CodeTooLarge;
+                        for (top.end_branches.items) |br| self.asm_.patchRel32(br, pos) catch return error.CodeTooLarge;
+                        self.vstack.shrinkRetainingCapacity(top.base_sp);
+                        var i: u32 = 0;
+                        while (i < top.result_count) : (i += 1) {
+                            try self.vstack.append(self.allocator, .{ .slot = self.total_locals + top.base_sp + i });
+                        }
+                        self.gpr_used = 0;
+                        self.xmm_used = 0;
+                    }
+                },
+                else => {},
+            }
+            return;
+        }
+
+        switch (instr.op) {
+            .nop => {},
+            .unreachable_ => {
+                try self.spillAll();
+                try self.emitTrap(.unreachable_trap);
+                self.control.items[self.control.items.len - 1].unreachable_stack = true;
+            },
+            .drop => {
+                const v = self.popVVal();
+                self.freeVVal(v);
+            },
+            .select, .typed_select => {
+                const cond_v = self.popVVal();
+                const false_v = self.popVVal();
+                const true_v = self.popVVal();
+                if (cond_v == .const_i32) {
+                    if (cond_v.const_i32 != 0) {
+                        self.freeVVal(false_v);
+                        try self.vstack.append(self.allocator, true_v);
+                    } else {
+                        self.freeVVal(true_v);
+                        try self.vstack.append(self.allocator, false_v);
+                    }
+                    return;
+                }
+                const f_reg = try self.materializeGpr(false_v, 0);
+                const t_reg = try self.materializeGpr(true_v, regBit(f_reg));
+                if (cond_v == .flags) {
+                    try self.asm_.cmovcc64(cond_v.flags, f_reg, t_reg);
+                } else {
+                    const c_r = try self.readGpr(cond_v, regBit(f_reg) | regBit(t_reg));
+                    try self.asm_.testReg32(c_r.reg, c_r.reg);
+                    if (c_r.owned) self.gpr_used &= ~regBit(c_r.reg);
+                    try self.asm_.cmovcc64(.ne, f_reg, t_reg);
+                }
+                self.gpr_used &= ~regBit(t_reg);
+                try self.vstack.append(self.allocator, .{ .gpr = f_reg });
+            },
+
+            // ---- Structured control flow ----------------------------------
+            .block => {
+                const ar = self.blockArity(instr.imm);
+                try self.spillAll();
+                try self.control.append(self.allocator, .{
+                    .kind = .block,
+                    .param_count = ar.params,
+                    .result_count = ar.results,
+                    .base_sp = self.currentSp() - ar.params,
+                });
+            },
+            .loop => {
+                self.has_loops = true;
+                const ar = self.blockArity(instr.imm);
+                try self.spillAll();
+                const head = self.asm_.position();
+                try self.emitLoopCheckpoint();
+                try self.control.append(self.allocator, .{
+                    .kind = .loop,
+                    .param_count = ar.params,
+                    .result_count = ar.results,
+                    .base_sp = self.currentSp() - ar.params,
+                    .loop_head = head,
+                });
+            },
+            .if_ => {
+                const ar = self.blockArity(instr.imm);
+                const cond_v = self.popVVal();
+                const base_sp = self.currentSp() - ar.params;
+                // Fused compare-and-branch when stack underneath is already spilled (or empty)!
+                const can_fuse = cond_v == .flags and blk: {
+                    for (self.vstack.items) |it| if (it != .slot) break :blk false;
+                    break :blk true;
+                };
+                if (can_fuse) {
+                    const fb = try self.asm_.jccPlaceholder(invertCond(cond_v.flags));
+                    try self.control.append(self.allocator, .{
+                        .kind = .@"if",
+                        .param_count = ar.params,
+                        .result_count = ar.results,
+                        .base_sp = base_sp,
+                        .if_false_branch = fb,
+                    });
+                } else {
+                    const c_reg = try self.materializeGpr(cond_v, 0);
+                    // Preserve condition in temp_gpr across spillAll!
+                    try self.asm_.movReg32(temp_gpr, c_reg);
+                    self.gpr_used &= ~regBit(c_reg);
+                    try self.spillAll();
+                    try self.asm_.testReg32(temp_gpr, temp_gpr);
+                    const fb = try self.asm_.jccPlaceholder(.e);
+                    try self.control.append(self.allocator, .{
+                        .kind = .@"if",
+                        .param_count = ar.params,
+                        .result_count = ar.results,
+                        .base_sp = base_sp,
+                        .if_false_branch = fb,
+                    });
+                }
+            },
+            .else_ => {
+                try self.spillAll();
+                const top = &self.control.items[self.control.items.len - 1];
+                top.if_end_branch = try self.asm_.jmpPlaceholder();
+                if (top.if_false_branch) |fb| {
+                    self.asm_.patchRel32(fb, self.asm_.position()) catch return error.CodeTooLarge;
+                    top.if_false_branch = null;
+                }
+                self.vstack.shrinkRetainingCapacity(top.base_sp + top.param_count);
+                for (top.base_sp..self.vstack.items.len) |i| {
+                    self.vstack.items[i] = .{ .slot = self.total_locals + @as(u32, @intCast(i)) };
+                }
+            },
+            .end => {
+                try self.spillAll();
+                var top = self.control.pop().?;
+                defer top.end_branches.deinit(self.allocator);
+                if (top.kind == .function) {
+                    // Copy function results into slots 0..result_count.
+                    var i: u32 = 0;
+                    while (i < self.result_count) : (i += 1) {
+                        const src_slot = self.total_locals + top.base_sp + i;
+                        try self.asm_.load64(temp_gpr, slotMem(src_slot));
+                        try self.asm_.store64(slotMem(i), temp_gpr);
+                    }
+                } else {
+                    const pos = self.asm_.position();
+                    if (top.if_false_branch) |fb| self.asm_.patchRel32(fb, pos) catch return error.CodeTooLarge;
+                    if (top.if_end_branch) |eb| self.asm_.patchRel32(eb, pos) catch return error.CodeTooLarge;
+                    for (top.end_branches.items) |br| self.asm_.patchRel32(br, pos) catch return error.CodeTooLarge;
+                    self.vstack.shrinkRetainingCapacity(top.base_sp);
+                    var i: u32 = 0;
+                    while (i < top.result_count) : (i += 1) {
+                        try self.vstack.append(self.allocator, .{ .slot = self.total_locals + top.base_sp + i });
+                    }
+                }
+            },
+            .br => {
+                try self.spillAll();
+                try self.emitBranchTransferAndJump(instr.imm.idx);
+                self.control.items[self.control.items.len - 1].unreachable_stack = true;
+            },
+            .br_if => {
+                const depth = instr.imm.idx;
+                const cond_v = self.popVVal();
+                const target_idx = self.control.items.len - 1 - depth;
+                const target = &self.control.items[target_idx];
+                const arity = if (target.kind == .loop) target.param_count else target.result_count;
+
+                // Fast path: 0-arity fused compare-and-branch (loop backedge / loop exit)!
+                if (arity == 0 and cond_v == .flags and self.vstack.items.len == 0) {
+                    if (target.kind == .loop) {
+                        const br = try self.asm_.jccPlaceholder(cond_v.flags);
+                        self.asm_.patchRel32(br, target.loop_head) catch return error.CodeTooLarge;
+                    } else if (target.kind == .function) {
+                        const br = try self.asm_.jccPlaceholder(cond_v.flags);
+                        try self.return_branches.append(self.allocator, br);
+                    } else {
+                        const br = try self.asm_.jccPlaceholder(cond_v.flags);
+                        try target.end_branches.append(self.allocator, br);
+                    }
+                    return;
+                }
+
+                // General path: evaluate condition, spill stack, conditionally branch.
+                const c_reg = try self.materializeGpr(cond_v, 0);
+                try self.asm_.movReg32(temp_gpr, c_reg);
+                self.gpr_used &= ~regBit(c_reg);
+                try self.spillAll();
+                try self.asm_.testReg32(temp_gpr, temp_gpr);
+                const skip = try self.asm_.jccPlaceholder(.e);
+                try self.emitBranchTransferAndJump(depth);
+                self.asm_.patchRel32(skip, self.asm_.position()) catch return error.CodeTooLarge;
+            },
+            .br_table => {
+                const bt = instr.imm.br_table;
+                const idx_v = self.popVVal();
+                const idx_r = try self.materializeGpr(idx_v, 0);
+                try self.asm_.movReg32(temp_gpr, idx_r);
+                self.gpr_used &= ~regBit(idx_r);
+                try self.spillAll();
+
+                // Save index in rax (free after spillAll), compare against each target.
+                try self.asm_.movReg32(.rax, temp_gpr);
+                for (bt.targets, 0..) |t_depth, ti| {
+                    try self.asm_.aluImm32(.cmp, .rax, @intCast(ti));
+                    const next_br = try self.asm_.jccPlaceholder(.ne);
+                    try self.emitBranchTransferAndJump(t_depth);
+                    self.asm_.patchRel32(next_br, self.asm_.position()) catch return error.CodeTooLarge;
+                }
+                try self.emitBranchTransferAndJump(bt.default);
+                self.control.items[self.control.items.len - 1].unreachable_stack = true;
+            },
+            .return_ => {
+                try self.spillAll();
+                const depth: u32 = @intCast(self.control.items.len - 1);
+                try self.emitBranchTransferAndJump(depth);
+                self.control.items[self.control.items.len - 1].unreachable_stack = true;
+            },
+
+            // ---- Direct calls ---------------------------------------------
+            .call => {
+                const callee_idx = instr.imm.idx;
+                const def_idx = callee_idx - self.mod.imported_funcs;
+                const ft = funcTypeAtIndex(self.mod, callee_idx).?;
+                const pc: u32 = @intCast(ft.params.len);
+                const rc: u32 = @intCast(ft.results.len);
+
+                try self.spillAll();
+                const arg_base = self.total_locals + (self.currentSp() - pc);
+
+                // Depth guard: ctx.call_depth + 1 <= max_call_frames
+                try self.asm_.load32(.rax, ctxMem("call_depth"));
+                try self.asm_.aluImm32(.add, .rax, 1);
+                try self.asm_.aluImm32(.cmp, .rax, @intCast(baseline.max_call_frames));
+                try self.emitTrapIfCond(.a, .call_stack_exhausted);
+                try self.asm_.store32(ctxMem("call_depth"), .rax);
+
+                // Look up compiled entry pointer in ctx.call_entries[def_idx].
+                try self.asm_.load64(.rax, ctxMem("call_entries"));
+                try self.asm_.load64(.r10, Mem.baseDisp(.rax, @intCast(@as(i64, def_idx) * 8)));
+                try self.asm_.testReg64(.r10, .r10);
+                const slow_br = try self.asm_.jccPlaceholder(.e);
+
+                // Direct native call: entry(ctx, &locals_and_stack[arg_base])
+                if (self.isWin64()) {
+                    try self.asm_.aluImm64(.sub, .rsp, 32);
+                    try self.asm_.movReg64(.rcx, .rbx);
+                    try self.asm_.lea64(.rdx, slotMem(arg_base));
+                    try self.asm_.callReg(.r10);
+                    try self.asm_.aluImm64(.add, .rsp, 32);
+                } else {
+                    try self.asm_.movReg64(.rdi, .rbx);
+                    try self.asm_.lea64(.rsi, slotMem(arg_base));
+                    try self.asm_.callReg(.r10);
+                }
+                const after_call = try self.asm_.jmpPlaceholder();
+
+                // Slow fallback: ctx.call_direct_fn(ctx, callee_idx, &frame[arg_base])
+                self.asm_.patchRel32(slow_br, self.asm_.position()) catch return error.CodeTooLarge;
+                if (self.isWin64()) {
+                    try self.asm_.aluImm64(.sub, .rsp, 32);
+                    try self.asm_.movReg64(.rcx, .rbx);
+                    try self.asm_.movImm32(.rdx, callee_idx);
+                    try self.asm_.lea64(.r8, slotMem(arg_base));
+                    try self.asm_.load64(.r10, ctxMem("call_direct_fn"));
+                    try self.asm_.callReg(.r10);
+                    try self.asm_.aluImm64(.add, .rsp, 32);
+                } else {
+                    try self.asm_.movReg64(.rdi, .rbx);
+                    try self.asm_.movImm32(.rsi, callee_idx);
+                    try self.asm_.lea64(.rdx, slotMem(arg_base));
+                    try self.asm_.load64(.r10, ctxMem("call_direct_fn"));
+                    try self.asm_.callReg(.r10);
+                }
+
+                self.asm_.patchRel32(after_call, self.asm_.position()) catch return error.CodeTooLarge;
+                // Decrement call_depth preserving trap code in eax.
+                try self.asm_.load32(.rcx, ctxMem("call_depth"));
+                try self.asm_.aluImm32(.sub, .rcx, 1);
+                try self.asm_.store32(ctxMem("call_depth"), .rcx);
+                try self.asm_.testReg32(.rax, .rax);
+                const trap_br = try self.asm_.jccPlaceholder(.ne);
+                try self.shared_epilogue_branches.append(self.allocator, trap_br);
+
+                // Callee may have grown mem0: refresh cached r13/r14!
+                try self.emitReloadMem0();
+
+                self.vstack.shrinkRetainingCapacity(self.currentSp() - pc);
+                var i: u32 = 0;
+                while (i < rc) : (i += 1) {
+                    try self.vstack.append(self.allocator, .{ .slot = arg_base + i });
+                }
+            },
+
+            // ---- Locals & Globals -----------------------------------------
+            .local_get => {
+                const idx = instr.imm.idx;
+                const pin = self.local_pins[idx];
+                if (pin.reg) |preg| {
+                    try self.vstack.append(self.allocator, .{ .local_gpr = .{
+                        .local_idx = idx,
+                        .reg = preg,
+                        .is_i64 = pin.val_type == .i64,
+                    } });
+                } else {
+                    try self.vstack.append(self.allocator, .{ .slot = idx });
+                }
+            },
+            .local_set, .local_tee => {
+                const idx = instr.imm.idx;
+                const is_tee = instr.op == .local_tee;
+                const pin = self.local_pins[idx];
+                const val = self.popVVal();
+                if (pin.reg) |preg| {
+                    try self.writeBarrierLocal(idx);
+                    try self.loadIntoExactGpr(val, preg);
+                    if (is_tee) {
+                        try self.vstack.append(self.allocator, .{ .local_gpr = .{
+                            .local_idx = idx,
+                            .reg = preg,
+                            .is_i64 = pin.val_type == .i64,
+                        } });
+                    }
+                } else {
+                    // Store into frame local slot; for tee, keep value live!
+                    switch (val) {
+                        .const_i32 => |v| {
+                            try self.asm_.movImm32(temp_gpr, @bitCast(v));
+                            try self.asm_.store64(slotMem(idx), temp_gpr);
+                            if (is_tee) try self.vstack.append(self.allocator, val);
+                        },
+                        .const_i64 => |v| {
+                            try self.asm_.movImm64(temp_gpr, @bitCast(v));
+                            try self.asm_.store64(slotMem(idx), temp_gpr);
+                            if (is_tee) try self.vstack.append(self.allocator, val);
+                        },
+                        .const_f32 => |bits| {
+                            try self.asm_.movImm32(temp_gpr, bits);
+                            try self.asm_.store64(slotMem(idx), temp_gpr);
+                            if (is_tee) try self.vstack.append(self.allocator, val);
+                        },
+                        .const_f64 => |bits| {
+                            try self.asm_.movImm64(temp_gpr, bits);
+                            try self.asm_.store64(slotMem(idx), temp_gpr);
+                            if (is_tee) try self.vstack.append(self.allocator, val);
+                        },
+                        .gpr => |r| {
+                            try self.asm_.store64(slotMem(idx), r);
+                            if (is_tee) {
+                                try self.vstack.append(self.allocator, val);
+                            } else {
+                                self.gpr_used &= ~regBit(r);
+                            }
+                        },
+                        .fpr => |fp| {
+                            if (fp.is_f64) {
+                                try self.asm_.storeSd(slotMem(idx), fp.reg);
+                            } else {
+                                try self.asm_.movdToGpr(temp_gpr, fp.reg);
+                                try self.asm_.store64(slotMem(idx), temp_gpr);
+                            }
+                            if (is_tee) {
+                                try self.vstack.append(self.allocator, val);
+                            } else {
+                                self.xmm_used &= ~xmmBit(fp.reg);
+                            }
+                        },
+                        .local_gpr => |lg| {
+                            try self.asm_.store64(slotMem(idx), lg.reg);
+                            if (is_tee) try self.vstack.append(self.allocator, val);
+                        },
+                        .flags => |cond| {
+                            try self.asm_.setcc(cond, temp_gpr);
+                            try self.asm_.movzxByteTo32(temp_gpr, temp_gpr);
+                            try self.asm_.store64(slotMem(idx), temp_gpr);
+                            if (is_tee) try self.vstack.append(self.allocator, .{ .slot = idx });
+                        },
+                        .slot => |s| {
+                            if (s != idx) {
+                                try self.asm_.load64(temp_gpr, slotMem(s));
+                                try self.asm_.store64(slotMem(idx), temp_gpr);
+                            }
+                            if (is_tee) try self.vstack.append(self.allocator, .{ .slot = idx });
+                        },
+                    }
+                }
+            },
+            .global_get => {
+                const gidx = instr.imm.idx;
+                const gvt = globalValType(self.mod, gidx).?;
+                try self.asm_.load64(temp_gpr, ctxMem("globals"));
+                try self.asm_.load64(temp_gpr, Mem.baseDisp(temp_gpr, @intCast(@as(i64, gidx) * 8)));
+                const mem = Mem.baseDisp(temp_gpr, 0);
+                if (gvt == .f32 or gvt == .f64) {
+                    const dst = try self.allocXmm();
+                    if (gvt == .f64) try self.asm_.loadSd(dst, mem) else try self.asm_.loadSs(dst, mem);
+                    try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = dst, .is_f64 = gvt == .f64 } });
+                } else {
+                    const dst = try self.allocGpr();
+                    try self.asm_.load64(dst, mem);
+                    try self.vstack.append(self.allocator, .{ .gpr = dst });
+                }
+            },
+            .global_set => {
+                const gidx = instr.imm.idx;
+                const val = self.popVVal();
+                const r = try self.readGpr(val, 0);
+                try self.asm_.load64(temp_gpr, ctxMem("globals"));
+                try self.asm_.load64(temp_gpr, Mem.baseDisp(temp_gpr, @intCast(@as(i64, gidx) * 8)));
+                try self.asm_.store64(Mem.baseDisp(temp_gpr, 0), r.reg);
+                if (r.owned) self.gpr_used &= ~regBit(r.reg);
+            },
+
+            // ---- Constants (pure virtual — zero code emitted!) ------------
+            .i32_const => try self.vstack.append(self.allocator, .{ .const_i32 = instr.imm.i32 }),
+            .i64_const => try self.vstack.append(self.allocator, .{ .const_i64 = instr.imm.i64 }),
+            .f32_const => try self.vstack.append(self.allocator, .{ .const_f32 = instr.imm.f32 }),
+            .f64_const => try self.vstack.append(self.allocator, .{ .const_f64 = instr.imm.f64 }),
+
+            // ---- Linear memory 0 loads, stores, size, grow ----------------
+            .memory_size => {
+                const dst = try self.allocGpr();
+                try self.asm_.movReg64(dst, .r14);
+                try self.asm_.shiftImm64(.shr, dst, 16);
+                try self.vstack.append(self.allocator, .{ .gpr = dst });
+            },
+            .memory_grow => {
+                const delta_v = self.popVVal();
+                const delta_r = try self.materializeGpr(delta_v, 0);
+                try self.asm_.movReg32(temp_gpr, delta_r);
+                self.gpr_used &= ~regBit(delta_r);
+                try self.spillAll();
+
+                if (self.isWin64()) {
+                    try self.asm_.aluImm64(.sub, .rsp, 32);
+                    try self.asm_.movReg64(.rcx, .rbx);
+                    try self.asm_.movImm32(.rdx, 0); // mem_idx = 0
+                    try self.asm_.movReg64(.r8, temp_gpr); // delta
+                    try self.asm_.load64(.r10, ctxMem("memory_grow_fn"));
+                    try self.asm_.callReg(.r10);
+                    try self.asm_.aluImm64(.add, .rsp, 32);
+                } else {
+                    try self.asm_.movReg64(.rdi, .rbx);
+                    try self.asm_.movImm32(.rsi, 0);
+                    try self.asm_.movReg64(.rdx, temp_gpr);
+                    try self.asm_.load64(.r10, ctxMem("memory_grow_fn"));
+                    try self.asm_.callReg(.r10);
+                }
+                try self.emitReloadMem0();
+                self.gpr_used |= regBit(.rax);
+                try self.vstack.append(self.allocator, .{ .gpr = .rax });
+            },
+            .i32_load,
+            .i64_load,
+            .f32_load,
+            .f64_load,
+            .i32_load8_s,
+            .i32_load8_u,
+            .i32_load16_s,
+            .i32_load16_u,
+            .i64_load8_s,
+            .i64_load8_u,
+            .i64_load16_s,
+            .i64_load16_u,
+            .i64_load32_s,
+            .i64_load32_u,
+            => {
+                const width: u64 = switch (instr.op) {
+                    .i32_load8_s, .i32_load8_u, .i64_load8_s, .i64_load8_u => 1,
+                    .i32_load16_s, .i32_load16_u, .i64_load16_s, .i64_load16_u => 2,
+                    .i32_load, .f32_load, .i64_load32_s, .i64_load32_u => 4,
+                    .i64_load, .f64_load => 8,
+                    else => unreachable,
+                };
+                const addr_v = self.popVVal();
+                const res = try self.emitMem0BoundsCheck(addr_v, instr.imm.memarg, width);
+                if (instr.op == .f32_load or instr.op == .f64_load) {
+                    const dst = try self.allocXmm();
+                    if (instr.op == .f64_load) try self.asm_.loadSd(dst, res.mem) else try self.asm_.loadSs(dst, res.mem);
+                    self.gpr_used &= ~regBit(res.ea);
+                    try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = dst, .is_f64 = instr.op == .f64_load } });
+                } else {
+                    const dst = res.ea; // reuse ea register in place!
+                    switch (instr.op) {
+                        .i32_load, .i64_load32_u => try self.asm_.load32(dst, res.mem),
+                        .i64_load => try self.asm_.load64(dst, res.mem),
+                        .i32_load8_u, .i64_load8_u => try self.asm_.load8ZeroExt(dst, res.mem),
+                        .i32_load8_s => {
+                            try self.asm_.load8SignExt64(dst, res.mem);
+                            try self.asm_.movReg32(dst, dst);
+                        },
+                        .i64_load8_s => try self.asm_.load8SignExt64(dst, res.mem),
+                        .i32_load16_u, .i64_load16_u => try self.asm_.load16ZeroExt(dst, res.mem),
+                        .i32_load16_s => {
+                            try self.asm_.load16SignExt64(dst, res.mem);
+                            try self.asm_.movReg32(dst, dst);
+                        },
+                        .i64_load16_s => try self.asm_.load16SignExt64(dst, res.mem),
+                        .i64_load32_s => try self.asm_.load32SignExt64(dst, res.mem),
+                        else => unreachable,
+                    }
+                    try self.vstack.append(self.allocator, .{ .gpr = dst });
+                }
+            },
+            .i32_store,
+            .i64_store,
+            .f32_store,
+            .f64_store,
+            .i32_store8,
+            .i32_store16,
+            .i64_store8,
+            .i64_store16,
+            .i64_store32,
+            => {
+                const width: u64 = switch (instr.op) {
+                    .i32_store8, .i64_store8 => 1,
+                    .i32_store16, .i64_store16 => 2,
+                    .i32_store, .f32_store, .i64_store32 => 4,
+                    .i64_store, .f64_store => 8,
+                    else => unreachable,
+                };
+                const val_v = self.popVVal();
+                const addr_v = self.popVVal();
+                const res = try self.emitMem0BoundsCheck(addr_v, instr.imm.memarg, width);
+                if (instr.op == .f32_store or instr.op == .f64_store) {
+                    const xsrc = try self.materializeXmm(val_v, instr.op == .f64_store, 0);
+                    if (instr.op == .f64_store) try self.asm_.storeSd(res.mem, xsrc) else try self.asm_.storeSs(res.mem, xsrc);
+                    self.xmm_used &= ~xmmBit(xsrc);
+                } else {
+                    const vr = try self.readGpr(val_v, regBit(res.ea));
+                    switch (instr.op) {
+                        .i32_store8, .i64_store8 => try self.asm_.store8(res.mem, vr.reg),
+                        .i32_store16, .i64_store16 => try self.asm_.store16(res.mem, vr.reg),
+                        .i32_store, .i64_store32 => try self.asm_.store32(res.mem, vr.reg),
+                        .i64_store => try self.asm_.store64(res.mem, vr.reg),
+                        else => unreachable,
+                    }
+                    if (vr.owned) self.gpr_used &= ~regBit(vr.reg);
+                }
+                self.gpr_used &= ~regBit(res.ea);
+            },
+
+            // ---- Integer comparisons (with constant folding + fused flags!) -
+            .i32_eqz => {
+                const v = self.popVVal();
+                if (v == .const_i32) {
+                    try self.vstack.append(self.allocator, .{ .const_i32 = if (v.const_i32 == 0) 1 else 0 });
+                    return;
+                }
+                if (v == .flags) {
+                    try self.vstack.append(self.allocator, .{ .flags = invertCond(v.flags) });
+                    return;
+                }
+                try self.materializeFlags();
+                const r = try self.readGpr(v, 0);
+                try self.asm_.testReg32(r.reg, r.reg);
+                if (r.owned) self.gpr_used &= ~regBit(r.reg);
+                try self.vstack.append(self.allocator, .{ .flags = .e });
+            },
+            .i64_eqz => {
+                const v = self.popVVal();
+                if (v == .const_i64) {
+                    try self.vstack.append(self.allocator, .{ .const_i32 = if (v.const_i64 == 0) 1 else 0 });
+                    return;
+                }
+                try self.materializeFlags();
+                const r = try self.readGpr(v, 0);
+                try self.asm_.testReg64(r.reg, r.reg);
+                if (r.owned) self.gpr_used &= ~regBit(r.reg);
+                try self.vstack.append(self.allocator, .{ .flags = .e });
+            },
+            .i32_eq,
+            .i32_ne,
+            .i32_lt_s,
+            .i32_lt_u,
+            .i32_gt_s,
+            .i32_gt_u,
+            .i32_le_s,
+            .i32_le_u,
+            .i32_ge_s,
+            .i32_ge_u,
+            => {
+                const rhs_v = self.popVVal();
+                const lhs_v = self.popVVal();
+                if (lhs_v == .const_i32 and rhs_v == .const_i32) {
+                    const a = lhs_v.const_i32;
+                    const b = rhs_v.const_i32;
+                    const ua: u32 = @bitCast(a);
+                    const ub: u32 = @bitCast(b);
+                    const res: bool = switch (instr.op) {
+                        .i32_eq => a == b,
+                        .i32_ne => a != b,
+                        .i32_lt_s => a < b,
+                        .i32_lt_u => ua < ub,
+                        .i32_gt_s => a > b,
+                        .i32_gt_u => ua > ub,
+                        .i32_le_s => a <= b,
+                        .i32_le_u => ua <= ub,
+                        .i32_ge_s => a >= b,
+                        .i32_ge_u => ua >= ub,
+                        else => unreachable,
+                    };
+                    try self.vstack.append(self.allocator, .{ .const_i32 = @intFromBool(res) });
+                    return;
+                }
+                const cond: Condition = switch (instr.op) {
+                    .i32_eq => .e,
+                    .i32_ne => .ne,
+                    .i32_lt_s => .l,
+                    .i32_lt_u => .b,
+                    .i32_gt_s => .g,
+                    .i32_gt_u => .a,
+                    .i32_le_s => .le,
+                    .i32_le_u => .be,
+                    .i32_ge_s => .ge,
+                    .i32_ge_u => .ae,
+                    else => unreachable,
+                };
+                try self.materializeFlags();
+                const lhs = try self.readGpr(lhs_v, 0);
+                if (rhs_v == .const_i32) {
+                    try self.asm_.aluImm32(.cmp, lhs.reg, rhs_v.const_i32);
+                } else {
+                    const rhs = try self.readGpr(rhs_v, regBit(lhs.reg));
+                    try self.asm_.aluReg32(.cmp, lhs.reg, rhs.reg);
+                    if (rhs.owned) self.gpr_used &= ~regBit(rhs.reg);
+                }
+                if (lhs.owned) self.gpr_used &= ~regBit(lhs.reg);
+                try self.vstack.append(self.allocator, .{ .flags = cond });
+            },
+            .i64_eq,
+            .i64_ne,
+            .i64_lt_s,
+            .i64_lt_u,
+            .i64_gt_s,
+            .i64_gt_u,
+            .i64_le_s,
+            .i64_le_u,
+            .i64_ge_s,
+            .i64_ge_u,
+            => {
+                const rhs_v = self.popVVal();
+                const lhs_v = self.popVVal();
+                if (lhs_v == .const_i64 and rhs_v == .const_i64) {
+                    const a = lhs_v.const_i64;
+                    const b = rhs_v.const_i64;
+                    const ua: u64 = @bitCast(a);
+                    const ub: u64 = @bitCast(b);
+                    const res: bool = switch (instr.op) {
+                        .i64_eq => a == b,
+                        .i64_ne => a != b,
+                        .i64_lt_s => a < b,
+                        .i64_lt_u => ua < ub,
+                        .i64_gt_s => a > b,
+                        .i64_gt_u => ua > ub,
+                        .i64_le_s => a <= b,
+                        .i64_le_u => ua <= ub,
+                        .i64_ge_s => a >= b,
+                        .i64_ge_u => ua >= ub,
+                        else => unreachable,
+                    };
+                    try self.vstack.append(self.allocator, .{ .const_i32 = @intFromBool(res) });
+                    return;
+                }
+                const cond: Condition = switch (instr.op) {
+                    .i64_eq => .e,
+                    .i64_ne => .ne,
+                    .i64_lt_s => .l,
+                    .i64_lt_u => .b,
+                    .i64_gt_s => .g,
+                    .i64_gt_u => .a,
+                    .i64_le_s => .le,
+                    .i64_le_u => .be,
+                    .i64_ge_s => .ge,
+                    .i64_ge_u => .ae,
+                    else => unreachable,
+                };
+                try self.materializeFlags();
+                const lhs = try self.readGpr(lhs_v, 0);
+                if (rhs_v == .const_i64 and rhs_v.const_i64 >= std.math.minInt(i32) and rhs_v.const_i64 <= std.math.maxInt(i32)) {
+                    try self.asm_.aluImm64(.cmp, lhs.reg, @intCast(rhs_v.const_i64));
+                } else {
+                    const rhs = try self.readGpr(rhs_v, regBit(lhs.reg));
+                    try self.asm_.aluReg64(.cmp, lhs.reg, rhs.reg);
+                    if (rhs.owned) self.gpr_used &= ~regBit(rhs.reg);
+                }
+                if (lhs.owned) self.gpr_used &= ~regBit(lhs.reg);
+                try self.vstack.append(self.allocator, .{ .flags = cond });
+            },
+
+            // ---- Integer unary ops ----------------------------------------
+            .i32_clz, .i32_ctz, .i32_popcnt => {
+                const v = self.popVVal();
+                if (v == .const_i32) {
+                    const u: u32 = @bitCast(v.const_i32);
+                    const res: i32 = switch (instr.op) {
+                        .i32_clz => @intCast(@clz(u)),
+                        .i32_ctz => @intCast(@ctz(u)),
+                        .i32_popcnt => @intCast(@popCount(u)),
+                        else => unreachable,
+                    };
+                    try self.vstack.append(self.allocator, .{ .const_i32 = res });
+                    return;
+                }
+                const dst = try self.materializeGpr(v, 0);
+                switch (instr.op) {
+                    .i32_popcnt => try self.asm_.popcnt32(dst, dst),
+                    .i32_ctz => {
+                        try self.asm_.testReg32(dst, dst);
+                        const zero_br = try self.asm_.jccPlaceholder(.e);
+                        try self.asm_.bsf32(dst, dst);
+                        const done = try self.asm_.jmpPlaceholder();
+                        self.asm_.patchRel32(zero_br, self.asm_.position()) catch return error.CodeTooLarge;
+                        try self.asm_.movImm32(dst, 32);
+                        self.asm_.patchRel32(done, self.asm_.position()) catch return error.CodeTooLarge;
+                    },
+                    .i32_clz => {
+                        try self.asm_.testReg32(dst, dst);
+                        const zero_br = try self.asm_.jccPlaceholder(.e);
+                        try self.asm_.bsr32(dst, dst);
+                        try self.asm_.aluImm32(.xor_, dst, 31);
+                        const done = try self.asm_.jmpPlaceholder();
+                        self.asm_.patchRel32(zero_br, self.asm_.position()) catch return error.CodeTooLarge;
+                        try self.asm_.movImm32(dst, 32);
+                        self.asm_.patchRel32(done, self.asm_.position()) catch return error.CodeTooLarge;
+                    },
+                    else => unreachable,
+                }
+                try self.vstack.append(self.allocator, .{ .gpr = dst });
+            },
+            .i64_clz, .i64_ctz, .i64_popcnt => {
+                const v = self.popVVal();
+                if (v == .const_i64) {
+                    const u: u64 = @bitCast(v.const_i64);
+                    const res: i64 = switch (instr.op) {
+                        .i64_clz => @intCast(@clz(u)),
+                        .i64_ctz => @intCast(@ctz(u)),
+                        .i64_popcnt => @intCast(@popCount(u)),
+                        else => unreachable,
+                    };
+                    try self.vstack.append(self.allocator, .{ .const_i64 = res });
+                    return;
+                }
+                const dst = try self.materializeGpr(v, 0);
+                switch (instr.op) {
+                    .i64_popcnt => try self.asm_.popcnt64(dst, dst),
+                    .i64_ctz => {
+                        try self.asm_.testReg64(dst, dst);
+                        const zero_br = try self.asm_.jccPlaceholder(.e);
+                        try self.asm_.bsf64(dst, dst);
+                        const done = try self.asm_.jmpPlaceholder();
+                        self.asm_.patchRel32(zero_br, self.asm_.position()) catch return error.CodeTooLarge;
+                        try self.asm_.movImm32(dst, 64);
+                        self.asm_.patchRel32(done, self.asm_.position()) catch return error.CodeTooLarge;
+                    },
+                    .i64_clz => {
+                        try self.asm_.testReg64(dst, dst);
+                        const zero_br = try self.asm_.jccPlaceholder(.e);
+                        try self.asm_.bsr64(dst, dst);
+                        try self.asm_.aluImm64(.xor_, dst, 63);
+                        const done = try self.asm_.jmpPlaceholder();
+                        self.asm_.patchRel32(zero_br, self.asm_.position()) catch return error.CodeTooLarge;
+                        try self.asm_.movImm32(dst, 64);
+                        self.asm_.patchRel32(done, self.asm_.position()) catch return error.CodeTooLarge;
+                    },
+                    else => unreachable,
+                }
+                try self.vstack.append(self.allocator, .{ .gpr = dst });
+            },
+
+            // ---- i32 ALU / mul / shifts (constant folding + imm + strength red.) -
+            .i32_add, .i32_sub, .i32_and, .i32_or, .i32_xor => {
+                const rhs_v = self.popVVal();
+                const lhs_v = self.popVVal();
+                if (lhs_v == .const_i32 and rhs_v == .const_i32) {
+                    const a = lhs_v.const_i32;
+                    const b = rhs_v.const_i32;
+                    const res: i32 = switch (instr.op) {
+                        .i32_add => a +% b,
+                        .i32_sub => a -% b,
+                        .i32_and => a & b,
+                        .i32_or => a | b,
+                        .i32_xor => a ^ b,
+                        else => unreachable,
+                    };
+                    try self.vstack.append(self.allocator, .{ .const_i32 = res });
+                    return;
+                }
+                const alu: Assembler.AluOp = switch (instr.op) {
+                    .i32_add => .add,
+                    .i32_sub => .sub,
+                    .i32_and => .and_,
+                    .i32_or => .or_,
+                    .i32_xor => .xor_,
+                    else => unreachable,
+                };
+                const dst = try self.materializeGpr(lhs_v, 0);
+                if (rhs_v == .const_i32) {
+                    if (rhs_v.const_i32 != 0 or instr.op == .i32_and) {
+                        try self.asm_.aluImm32(alu, dst, rhs_v.const_i32);
+                    } else {
+                        try self.asm_.movReg32(dst, dst); // ensure upper 32 bits clear
+                    }
+                } else {
+                    const rhs = try self.readGpr(rhs_v, regBit(dst));
+                    try self.asm_.aluReg32(alu, dst, rhs.reg);
+                    if (rhs.owned) self.gpr_used &= ~regBit(rhs.reg);
+                }
+                try self.vstack.append(self.allocator, .{ .gpr = dst });
+            },
+            .i32_mul => {
+                const rhs_v = self.popVVal();
+                const lhs_v = self.popVVal();
+                if (lhs_v == .const_i32 and rhs_v == .const_i32) {
+                    try self.vstack.append(self.allocator, .{ .const_i32 = lhs_v.const_i32 *% rhs_v.const_i32 });
+                    return;
+                }
+                if (rhs_v == .const_i32) {
+                    const k: u32 = @bitCast(rhs_v.const_i32);
+                    if (k == 0) {
+                        self.freeVVal(lhs_v);
+                        try self.vstack.append(self.allocator, .{ .const_i32 = 0 });
+                        return;
+                    }
+                    if (k == 1) {
+                        try self.vstack.append(self.allocator, lhs_v);
+                        return;
+                    }
+                    if (std.math.isPowerOfTwo(k)) {
+                        const dst = try self.materializeGpr(lhs_v, 0);
+                        try self.asm_.shiftImm32(.shl, dst, @intCast(@ctz(k)));
+                        try self.vstack.append(self.allocator, .{ .gpr = dst });
+                        return;
+                    }
+                }
+                const dst = try self.materializeGpr(lhs_v, 0);
+                const rhs = try self.readGpr(rhs_v, regBit(dst));
+                try self.asm_.imulReg32(dst, rhs.reg);
+                if (rhs.owned) self.gpr_used &= ~regBit(rhs.reg);
+                try self.vstack.append(self.allocator, .{ .gpr = dst });
+            },
+            .i32_shl, .i32_shr_s, .i32_shr_u, .i32_rotl, .i32_rotr => {
+                const rhs_v = self.popVVal();
+                const lhs_v = self.popVVal();
+                if (lhs_v == .const_i32 and rhs_v == .const_i32) {
+                    const a: u32 = @bitCast(lhs_v.const_i32);
+                    const s: u5 = @truncate(@as(u32, @bitCast(rhs_v.const_i32)));
+                    const res: i32 = switch (instr.op) {
+                        .i32_shl => @bitCast(a << s),
+                        .i32_shr_u => @bitCast(a >> s),
+                        .i32_shr_s => lhs_v.const_i32 >> s,
+                        .i32_rotl => @bitCast(std.math.rotl(u32, a, s)),
+                        .i32_rotr => @bitCast(std.math.rotr(u32, a, s)),
+                        else => unreachable,
+                    };
+                    try self.vstack.append(self.allocator, .{ .const_i32 = res });
+                    return;
+                }
+                const sop: Assembler.ShiftOp = switch (instr.op) {
+                    .i32_shl => .shl,
+                    .i32_shr_s => .sar,
+                    .i32_shr_u => .shr,
+                    .i32_rotl => .rol,
+                    .i32_rotr => .ror,
+                    else => unreachable,
+                };
+                if (rhs_v == .const_i32) {
+                    const s: u5 = @truncate(@as(u32, @bitCast(rhs_v.const_i32)));
+                    const dst = try self.materializeGpr(lhs_v, 0);
+                    if (s != 0) try self.asm_.shiftImm32(sop, dst, s) else try self.asm_.movReg32(dst, dst);
+                    try self.vstack.append(self.allocator, .{ .gpr = dst });
+                    return;
+                }
+                const dst = try self.materializeGpr(lhs_v, regBit(.rcx));
+                try self.evictGpr(.rcx, regBit(dst));
+                try self.loadIntoExactGpr(rhs_v, .rcx);
+                try self.asm_.shiftCl32(sop, dst);
+                try self.vstack.append(self.allocator, .{ .gpr = dst });
+            },
+            .i32_div_s, .i32_div_u, .i32_rem_s, .i32_rem_u => {
+                const rhs_v = self.popVVal();
+                const lhs_v = self.popVVal();
+                try self.materializeFlags();
+                try self.evictGpr(.rax, 0);
+                try self.evictGpr(.rdx, regBit(.rax));
+                const rhs = try self.readGpr(rhs_v, regBit(.rax) | regBit(.rdx));
+                try self.loadIntoExactGpr(lhs_v, .rax);
+                // Move divisor into temp_gpr so rhs doesn't alias anything.
+                try self.asm_.movReg32(temp_gpr, rhs.reg);
+                if (rhs.owned) self.gpr_used &= ~regBit(rhs.reg);
+                try self.asm_.testReg32(temp_gpr, temp_gpr);
+                try self.emitTrapIfCond(.e, .integer_divide_by_zero);
+
+                if (instr.op == .i32_div_s or instr.op == .i32_rem_s) {
+                    try self.asm_.aluImm32(.cmp, temp_gpr, -1);
+                    const normal_br = try self.asm_.jccPlaceholder(.ne);
+                    try self.asm_.aluImm32(.cmp, .rax, @bitCast(@as(u32, 0x8000_0000)));
+                    if (instr.op == .i32_div_s) {
+                        try self.emitTrapIfCond(.e, .integer_overflow);
+                    } else {
+                        const not_min = try self.asm_.jccPlaceholder(.ne);
+                        try self.asm_.movImm32(.rdx, 0);
+                        const rem_done = try self.asm_.jmpPlaceholder();
+                        self.asm_.patchRel32(normal_br, self.asm_.position()) catch return error.CodeTooLarge;
+                        self.asm_.patchRel32(not_min, self.asm_.position()) catch return error.CodeTooLarge;
+                        try self.asm_.cdq();
+                        try self.asm_.idiv32(temp_gpr);
+                        self.asm_.patchRel32(rem_done, self.asm_.position()) catch return error.CodeTooLarge;
+                        self.gpr_used |= regBit(.rdx);
+                        try self.vstack.append(self.allocator, .{ .gpr = .rdx });
+                        return;
+                    }
+                    self.asm_.patchRel32(normal_br, self.asm_.position()) catch return error.CodeTooLarge;
+                    try self.asm_.cdq();
+                    try self.asm_.idiv32(temp_gpr);
+                } else {
+                    try self.asm_.movImm32(.rdx, 0);
+                    try self.asm_.div32(temp_gpr);
+                }
+                const out_reg: Reg = if (instr.op == .i32_div_s or instr.op == .i32_div_u) .rax else .rdx;
+                self.gpr_used |= regBit(out_reg);
+                try self.vstack.append(self.allocator, .{ .gpr = out_reg });
+            },
+
+            // ---- i64 ALU / mul / shifts / div / rem -----------------------
+            .i64_add, .i64_sub, .i64_and, .i64_or, .i64_xor => {
+                const rhs_v = self.popVVal();
+                const lhs_v = self.popVVal();
+                if (lhs_v == .const_i64 and rhs_v == .const_i64) {
+                    const a = lhs_v.const_i64;
+                    const b = rhs_v.const_i64;
+                    const res: i64 = switch (instr.op) {
+                        .i64_add => a +% b,
+                        .i64_sub => a -% b,
+                        .i64_and => a & b,
+                        .i64_or => a | b,
+                        .i64_xor => a ^ b,
+                        else => unreachable,
+                    };
+                    try self.vstack.append(self.allocator, .{ .const_i64 = res });
+                    return;
+                }
+                const alu: Assembler.AluOp = switch (instr.op) {
+                    .i64_add => .add,
+                    .i64_sub => .sub,
+                    .i64_and => .and_,
+                    .i64_or => .or_,
+                    .i64_xor => .xor_,
+                    else => unreachable,
+                };
+                const dst = try self.materializeGpr(lhs_v, 0);
+                if (rhs_v == .const_i64 and rhs_v.const_i64 >= std.math.minInt(i32) and rhs_v.const_i64 <= std.math.maxInt(i32)) {
+                    if (rhs_v.const_i64 != 0 or instr.op == .i64_and) {
+                        try self.asm_.aluImm64(alu, dst, @intCast(rhs_v.const_i64));
+                    }
+                } else {
+                    const rhs = try self.readGpr(rhs_v, regBit(dst));
+                    try self.asm_.aluReg64(alu, dst, rhs.reg);
+                    if (rhs.owned) self.gpr_used &= ~regBit(rhs.reg);
+                }
+                try self.vstack.append(self.allocator, .{ .gpr = dst });
+            },
+            .i64_mul => {
+                const rhs_v = self.popVVal();
+                const lhs_v = self.popVVal();
+                if (lhs_v == .const_i64 and rhs_v == .const_i64) {
+                    try self.vstack.append(self.allocator, .{ .const_i64 = lhs_v.const_i64 *% rhs_v.const_i64 });
+                    return;
+                }
+                if (rhs_v == .const_i64) {
+                    const k: u64 = @bitCast(rhs_v.const_i64);
+                    if (k == 0) {
+                        self.freeVVal(lhs_v);
+                        try self.vstack.append(self.allocator, .{ .const_i64 = 0 });
+                        return;
+                    }
+                    if (k == 1) {
+                        try self.vstack.append(self.allocator, lhs_v);
+                        return;
+                    }
+                    if (std.math.isPowerOfTwo(k)) {
+                        const dst = try self.materializeGpr(lhs_v, 0);
+                        try self.asm_.shiftImm64(.shl, dst, @intCast(@ctz(k)));
+                        try self.vstack.append(self.allocator, .{ .gpr = dst });
+                        return;
+                    }
+                }
+                const dst = try self.materializeGpr(lhs_v, 0);
+                const rhs = try self.readGpr(rhs_v, regBit(dst));
+                try self.asm_.imulReg64(dst, rhs.reg);
+                if (rhs.owned) self.gpr_used &= ~regBit(rhs.reg);
+                try self.vstack.append(self.allocator, .{ .gpr = dst });
+            },
+            .i64_shl, .i64_shr_s, .i64_shr_u, .i64_rotl, .i64_rotr => {
+                const rhs_v = self.popVVal();
+                const lhs_v = self.popVVal();
+                if (lhs_v == .const_i64 and rhs_v == .const_i64) {
+                    const a: u64 = @bitCast(lhs_v.const_i64);
+                    const s: u6 = @truncate(@as(u64, @bitCast(rhs_v.const_i64)));
+                    const res: i64 = switch (instr.op) {
+                        .i64_shl => @bitCast(a << s),
+                        .i64_shr_u => @bitCast(a >> s),
+                        .i64_shr_s => lhs_v.const_i64 >> s,
+                        .i64_rotl => @bitCast(std.math.rotl(u64, a, s)),
+                        .i64_rotr => @bitCast(std.math.rotr(u64, a, s)),
+                        else => unreachable,
+                    };
+                    try self.vstack.append(self.allocator, .{ .const_i64 = res });
+                    return;
+                }
+                const sop: Assembler.ShiftOp = switch (instr.op) {
+                    .i64_shl => .shl,
+                    .i64_shr_s => .sar,
+                    .i64_shr_u => .shr,
+                    .i64_rotl => .rol,
+                    .i64_rotr => .ror,
+                    else => unreachable,
+                };
+                if (rhs_v == .const_i64) {
+                    const s: u6 = @truncate(@as(u64, @bitCast(rhs_v.const_i64)));
+                    const dst = try self.materializeGpr(lhs_v, 0);
+                    if (s != 0) try self.asm_.shiftImm64(sop, dst, s);
+                    try self.vstack.append(self.allocator, .{ .gpr = dst });
+                    return;
+                }
+                const dst = try self.materializeGpr(lhs_v, regBit(.rcx));
+                try self.evictGpr(.rcx, regBit(dst));
+                try self.loadIntoExactGpr(rhs_v, .rcx);
+                try self.asm_.shiftCl64(sop, dst);
+                try self.vstack.append(self.allocator, .{ .gpr = dst });
+            },
+            .i64_div_s, .i64_div_u, .i64_rem_s, .i64_rem_u => {
+                const rhs_v = self.popVVal();
+                const lhs_v = self.popVVal();
+                try self.materializeFlags();
+                try self.evictGpr(.rax, 0);
+                try self.evictGpr(.rdx, regBit(.rax));
+                const rhs = try self.readGpr(rhs_v, regBit(.rax) | regBit(.rdx));
+                try self.loadIntoExactGpr(lhs_v, .rax);
+                try self.asm_.movReg64(temp_gpr, rhs.reg);
+                if (rhs.owned) self.gpr_used &= ~regBit(rhs.reg);
+                try self.asm_.testReg64(temp_gpr, temp_gpr);
+                try self.emitTrapIfCond(.e, .integer_divide_by_zero);
+
+                if (instr.op == .i64_div_s or instr.op == .i64_rem_s) {
+                    try self.asm_.aluImm64(.cmp, temp_gpr, -1);
+                    const normal_br = try self.asm_.jccPlaceholder(.ne);
+                    try self.asm_.movImm64(.rdx, 0x8000_0000_0000_0000);
+                    try self.asm_.aluReg64(.cmp, .rax, .rdx);
+                    if (instr.op == .i64_div_s) {
+                        try self.emitTrapIfCond(.e, .integer_overflow);
+                    } else {
+                        const not_min = try self.asm_.jccPlaceholder(.ne);
+                        try self.asm_.movImm32(.rdx, 0);
+                        const rem_done = try self.asm_.jmpPlaceholder();
+                        self.asm_.patchRel32(normal_br, self.asm_.position()) catch return error.CodeTooLarge;
+                        self.asm_.patchRel32(not_min, self.asm_.position()) catch return error.CodeTooLarge;
+                        try self.asm_.cqo();
+                        try self.asm_.idiv64(temp_gpr);
+                        self.asm_.patchRel32(rem_done, self.asm_.position()) catch return error.CodeTooLarge;
+                        self.gpr_used |= regBit(.rdx);
+                        try self.vstack.append(self.allocator, .{ .gpr = .rdx });
+                        return;
+                    }
+                    self.asm_.patchRel32(normal_br, self.asm_.position()) catch return error.CodeTooLarge;
+                    try self.asm_.cqo();
+                    try self.asm_.idiv64(temp_gpr);
+                } else {
+                    try self.asm_.movImm32(.rdx, 0);
+                    try self.asm_.div64(temp_gpr);
+                }
+                const out_reg: Reg = if (instr.op == .i64_div_s or instr.op == .i64_div_u) .rax else .rdx;
+                self.gpr_used |= regBit(out_reg);
+                try self.vstack.append(self.allocator, .{ .gpr = out_reg });
+            },
+
+            // ---- Floating-point comparisons -------------------------------
+            .f32_eq, .f32_ne, .f32_lt, .f32_gt, .f32_le, .f32_ge,
+            .f64_eq, .f64_ne, .f64_lt, .f64_gt, .f64_le, .f64_ge,
+            => {
+                const is_f64 = switch (instr.op) {
+                    .f64_eq, .f64_ne, .f64_lt, .f64_gt, .f64_le, .f64_ge => true,
+                    else => false,
+                };
+                const rhs_v = self.popVVal();
+                const lhs_v = self.popVVal();
+                const lhs = try self.materializeXmm(lhs_v, is_f64, 0);
+                const rhs = try self.materializeXmm(rhs_v, is_f64, xmmBit(lhs));
+                const dst = try self.allocGpr();
+
+                if (is_f64) try self.asm_.ucomisd(lhs, rhs) else try self.asm_.ucomiss(lhs, rhs);
+                switch (instr.op) {
+                    .f32_eq, .f64_eq => {
+                        // Ordered & equal: ZF=1 && PF=0
+                        try self.asm_.setcc(.e, dst);
+                        try self.asm_.setcc(.np, temp_gpr);
+                        try self.asm_.aluReg32(.and_, dst, temp_gpr);
+                        try self.asm_.movzxByteTo32(dst, dst);
+                    },
+                    .f32_ne, .f64_ne => {
+                        // Unordered or not equal: ZF=0 || PF=1
+                        try self.asm_.setcc(.ne, dst);
+                        try self.asm_.setcc(.p, temp_gpr);
+                        try self.asm_.aluReg32(.or_, dst, temp_gpr);
+                        try self.asm_.movzxByteTo32(dst, dst);
+                    },
+                    .f32_gt, .f64_gt => {
+                        try self.asm_.setcc(.a, dst);
+                        try self.asm_.movzxByteTo32(dst, dst);
+                    },
+                    .f32_ge, .f64_ge => {
+                        try self.asm_.setcc(.ae, dst);
+                        try self.asm_.movzxByteTo32(dst, dst);
+                    },
+                    .f32_lt, .f64_lt => {
+                        // Swap operands so `rhs > lhs` checks CF=0 && ZF=0 (false on NaN!).
+                        if (is_f64) try self.asm_.ucomisd(rhs, lhs) else try self.asm_.ucomiss(rhs, lhs);
+                        try self.asm_.setcc(.a, dst);
+                        try self.asm_.movzxByteTo32(dst, dst);
+                    },
+                    .f32_le, .f64_le => {
+                        if (is_f64) try self.asm_.ucomisd(rhs, lhs) else try self.asm_.ucomiss(rhs, lhs);
+                        try self.asm_.setcc(.ae, dst);
+                        try self.asm_.movzxByteTo32(dst, dst);
+                    },
+                    else => unreachable,
+                }
+                self.xmm_used &= ~xmmBit(lhs);
+                self.xmm_used &= ~xmmBit(rhs);
+                try self.vstack.append(self.allocator, .{ .gpr = dst });
+            },
+
+            // ---- Floating-point arithmetic --------------------------------
+            .f32_add, .f32_sub, .f32_mul, .f32_div => {
+                const rhs_v = self.popVVal();
+                const lhs_v = self.popVVal();
+                const lhs = try self.materializeXmm(lhs_v, false, 0);
+                const rhs = try self.materializeXmm(rhs_v, false, xmmBit(lhs));
+                switch (instr.op) {
+                    .f32_add => try self.asm_.addss(lhs, rhs),
+                    .f32_sub => try self.asm_.subss(lhs, rhs),
+                    .f32_mul => try self.asm_.mulss(lhs, rhs),
+                    .f32_div => try self.asm_.divss(lhs, rhs),
+                    else => unreachable,
+                }
+                self.xmm_used &= ~xmmBit(rhs);
+                try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = lhs, .is_f64 = false } });
+            },
+            .f64_add, .f64_sub, .f64_mul, .f64_div => {
+                const rhs_v = self.popVVal();
+                const lhs_v = self.popVVal();
+                const lhs = try self.materializeXmm(lhs_v, true, 0);
+                const rhs = try self.materializeXmm(rhs_v, true, xmmBit(lhs));
+                switch (instr.op) {
+                    .f64_add => try self.asm_.addsd(lhs, rhs),
+                    .f64_sub => try self.asm_.subsd(lhs, rhs),
+                    .f64_mul => try self.asm_.mulsd(lhs, rhs),
+                    .f64_div => try self.asm_.divsd(lhs, rhs),
+                    else => unreachable,
+                }
+                self.xmm_used &= ~xmmBit(rhs);
+                try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = lhs, .is_f64 = true } });
+            },
+            .f32_min => try self.emitFloatMinMax(false, false),
+            .f32_max => try self.emitFloatMinMax(false, true),
+            .f64_min => try self.emitFloatMinMax(true, false),
+            .f64_max => try self.emitFloatMinMax(true, true),
+            .f32_abs, .f32_neg => {
+                const v = self.popVVal();
+                const x = try self.materializeXmm(v, false, 0);
+                if (instr.op == .f32_abs) {
+                    try self.asm_.movImm32(temp_gpr, 0x7fff_ffff);
+                    try self.asm_.movdFromGpr(temp_xmm, temp_gpr);
+                    try self.asm_.pand(x, temp_xmm);
+                } else {
+                    try self.asm_.movImm32(temp_gpr, 0x8000_0000);
+                    try self.asm_.movdFromGpr(temp_xmm, temp_gpr);
+                    try self.asm_.pxor(x, temp_xmm);
+                }
+                try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = x, .is_f64 = false } });
+            },
+            .f64_abs, .f64_neg => {
+                const v = self.popVVal();
+                const x = try self.materializeXmm(v, true, 0);
+                if (instr.op == .f64_abs) {
+                    try self.asm_.movImm64(temp_gpr, 0x7fff_ffff_ffff_ffff);
+                    try self.asm_.movqFromGpr(temp_xmm, temp_gpr);
+                    try self.asm_.pand(x, temp_xmm);
+                } else {
+                    try self.asm_.movImm64(temp_gpr, 0x8000_0000_0000_0000);
+                    try self.asm_.movqFromGpr(temp_xmm, temp_gpr);
+                    try self.asm_.pxor(x, temp_xmm);
+                }
+                try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = x, .is_f64 = true } });
+            },
+            .f32_copysign, .f64_copysign => {
+                const is_f64 = instr.op == .f64_copysign;
+                const rhs_v = self.popVVal();
+                const lhs_v = self.popVVal();
+                const dst = try self.materializeGpr(lhs_v, 0);
+                const sign = try self.materializeGpr(rhs_v, regBit(dst));
+                if (is_f64) {
+                    try self.asm_.movImm64(temp_gpr, 0x7fff_ffff_ffff_ffff);
+                    try self.asm_.aluReg64(.and_, dst, temp_gpr);
+                    try self.asm_.movImm64(temp_gpr, 0x8000_0000_0000_0000);
+                    try self.asm_.aluReg64(.and_, sign, temp_gpr);
+                    try self.asm_.aluReg64(.or_, dst, sign);
+                } else {
+                    try self.asm_.aluImm32(.and_, dst, 0x7fff_ffff);
+                    try self.asm_.aluImm32(.and_, sign, @bitCast(@as(u32, 0x8000_0000)));
+                    try self.asm_.aluReg32(.or_, dst, sign);
+                }
+                self.gpr_used &= ~regBit(sign);
+                try self.vstack.append(self.allocator, .{ .gpr = dst });
+            },
+            .f32_sqrt, .f32_ceil, .f32_floor, .f32_trunc, .f32_nearest => {
+                const v = self.popVVal();
+                const x = try self.materializeXmm(v, false, 0);
+                switch (instr.op) {
+                    .f32_sqrt => try self.asm_.sqrtss(x, x),
+                    .f32_ceil => try self.asm_.roundss(x, x, .ceil),
+                    .f32_floor => try self.asm_.roundss(x, x, .floor),
+                    .f32_trunc => try self.asm_.roundss(x, x, .trunc),
+                    .f32_nearest => try self.asm_.roundss(x, x, .nearest),
+                    else => unreachable,
+                }
+                try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = x, .is_f64 = false } });
+            },
+            .f64_sqrt, .f64_ceil, .f64_floor, .f64_trunc, .f64_nearest => {
+                const v = self.popVVal();
+                const x = try self.materializeXmm(v, true, 0);
+                switch (instr.op) {
+                    .f64_sqrt => try self.asm_.sqrtsd(x, x),
+                    .f64_ceil => try self.asm_.roundsd(x, x, .ceil),
+                    .f64_floor => try self.asm_.roundsd(x, x, .floor),
+                    .f64_trunc => try self.asm_.roundsd(x, x, .trunc),
+                    .f64_nearest => try self.asm_.roundsd(x, x, .nearest),
+                    else => unreachable,
+                }
+                try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = x, .is_f64 = true } });
+            },
+
+            // ---- Conversions, sign extensions, reinterprets ---------------
+            .i32_wrap_i64 => {
+                const v = self.popVVal();
+                if (v == .const_i64) {
+                    try self.vstack.append(self.allocator, .{ .const_i32 = @truncate(v.const_i64) });
+                    return;
+                }
+                const dst = try self.materializeGpr(v, 0);
+                try self.asm_.movReg32(dst, dst);
+                try self.vstack.append(self.allocator, .{ .gpr = dst });
+            },
+            .i64_extend_i32_s => {
+                const v = self.popVVal();
+                if (v == .const_i32) {
+                    try self.vstack.append(self.allocator, .{ .const_i64 = v.const_i32 });
+                    return;
+                }
+                const dst = try self.materializeGpr(v, 0);
+                try self.asm_.movsxd(dst, dst);
+                try self.vstack.append(self.allocator, .{ .gpr = dst });
+            },
+            .i64_extend_i32_u => {
+                const v = self.popVVal();
+                if (v == .const_i32) {
+                    try self.vstack.append(self.allocator, .{ .const_i64 = @intCast(@as(u32, @bitCast(v.const_i32))) });
+                    return;
+                }
+                const dst = try self.materializeGpr(v, 0);
+                try self.asm_.movReg32(dst, dst);
+                try self.vstack.append(self.allocator, .{ .gpr = dst });
+            },
+            .i32_extend8_s => {
+                const v = self.popVVal();
+                if (v == .const_i32) {
+                    const b: i8 = @truncate(v.const_i32);
+                    try self.vstack.append(self.allocator, .{ .const_i32 = b });
+                    return;
+                }
+                const dst = try self.materializeGpr(v, 0);
+                try self.asm_.movsxByteTo64(dst, dst);
+                try self.asm_.movReg32(dst, dst);
+                try self.vstack.append(self.allocator, .{ .gpr = dst });
+            },
+            .i32_extend16_s => {
+                const v = self.popVVal();
+                if (v == .const_i32) {
+                    const w: i16 = @truncate(v.const_i32);
+                    try self.vstack.append(self.allocator, .{ .const_i32 = w });
+                    return;
+                }
+                const dst = try self.materializeGpr(v, 0);
+                try self.asm_.movsxWordTo64(dst, dst);
+                try self.asm_.movReg32(dst, dst);
+                try self.vstack.append(self.allocator, .{ .gpr = dst });
+            },
+            .i64_extend8_s => {
+                const v = self.popVVal();
+                if (v == .const_i64) {
+                    const b: i8 = @truncate(v.const_i64);
+                    try self.vstack.append(self.allocator, .{ .const_i64 = b });
+                    return;
+                }
+                const dst = try self.materializeGpr(v, 0);
+                try self.asm_.movsxByteTo64(dst, dst);
+                try self.vstack.append(self.allocator, .{ .gpr = dst });
+            },
+            .i64_extend16_s => {
+                const v = self.popVVal();
+                if (v == .const_i64) {
+                    const w: i16 = @truncate(v.const_i64);
+                    try self.vstack.append(self.allocator, .{ .const_i64 = w });
+                    return;
+                }
+                const dst = try self.materializeGpr(v, 0);
+                try self.asm_.movsxWordTo64(dst, dst);
+                try self.vstack.append(self.allocator, .{ .gpr = dst });
+            },
+            .i64_extend32_s => {
+                const v = self.popVVal();
+                if (v == .const_i64) {
+                    const d: i32 = @truncate(v.const_i64);
+                    try self.vstack.append(self.allocator, .{ .const_i64 = d });
+                    return;
+                }
+                const dst = try self.materializeGpr(v, 0);
+                try self.asm_.movsxd(dst, dst);
+                try self.vstack.append(self.allocator, .{ .gpr = dst });
+            },
+            .i32_trunc_f32_s => try self.emitTruncFloatToInt(false, false, false, false),
+            .i32_trunc_f32_u => try self.emitTruncFloatToInt(false, false, true, false),
+            .i32_trunc_f64_s => try self.emitTruncFloatToInt(true, false, false, false),
+            .i32_trunc_f64_u => try self.emitTruncFloatToInt(true, false, true, false),
+            .i64_trunc_f32_s => try self.emitTruncFloatToInt(false, true, false, false),
+            .i64_trunc_f32_u => try self.emitTruncFloatToInt(false, true, true, false),
+            .i64_trunc_f64_s => try self.emitTruncFloatToInt(true, true, false, false),
+            .i64_trunc_f64_u => try self.emitTruncFloatToInt(true, true, true, false),
+            .i32_trunc_sat_f32_s => try self.emitTruncFloatToInt(false, false, false, true),
+            .i32_trunc_sat_f32_u => try self.emitTruncFloatToInt(false, false, true, true),
+            .i32_trunc_sat_f64_s => try self.emitTruncFloatToInt(true, false, false, true),
+            .i32_trunc_sat_f64_u => try self.emitTruncFloatToInt(true, false, true, true),
+            .i64_trunc_sat_f32_s => try self.emitTruncFloatToInt(false, true, false, true),
+            .i64_trunc_sat_f32_u => try self.emitTruncFloatToInt(false, true, true, true),
+            .i64_trunc_sat_f64_s => try self.emitTruncFloatToInt(true, true, false, true),
+            .i64_trunc_sat_f64_u => try self.emitTruncFloatToInt(true, true, true, true),
+            .f32_convert_i32_s => {
+                const v = self.popVVal();
+                const r = try self.readGpr(v, 0);
+                const dst = try self.allocXmm();
+                try self.asm_.cvtsi2ss32(dst, r.reg);
+                if (r.owned) self.gpr_used &= ~regBit(r.reg);
+                try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = dst, .is_f64 = false } });
+            },
+            .f32_convert_i32_u => {
+                const v = self.popVVal();
+                const r = try self.materializeGpr(v, 0);
+                try self.asm_.movReg32(r, r); // zero-extend to 64-bit
+                const dst = try self.allocXmm();
+                try self.asm_.cvtsi2ss64(dst, r);
+                self.gpr_used &= ~regBit(r);
+                try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = dst, .is_f64 = false } });
+            },
+            .f32_convert_i64_s => {
+                const v = self.popVVal();
+                const r = try self.readGpr(v, 0);
+                const dst = try self.allocXmm();
+                try self.asm_.cvtsi2ss64(dst, r.reg);
+                if (r.owned) self.gpr_used &= ~regBit(r.reg);
+                try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = dst, .is_f64 = false } });
+            },
+            .f32_convert_i64_u => {
+                const v = self.popVVal();
+                const r = try self.materializeGpr(v, 0);
+                const dst = try self.allocXmm();
+                try self.asm_.testReg64(r, r);
+                const neg_br = try self.asm_.jccPlaceholder(.s);
+                try self.asm_.cvtsi2ss64(dst, r);
+                const done = try self.asm_.jmpPlaceholder();
+                self.asm_.patchRel32(neg_br, self.asm_.position()) catch return error.CodeTooLarge;
+                // Round-to-odd half-shift: ((x >> 1) | (x & 1)) * 2.0f
+                try self.asm_.movReg64(temp_gpr, r);
+                try self.asm_.shiftImm64(.shr, r, 1);
+                try self.asm_.aluImm32(.and_, temp_gpr, 1);
+                try self.asm_.aluReg64(.or_, r, temp_gpr);
+                try self.asm_.cvtsi2ss64(dst, r);
+                try self.asm_.addss(dst, dst);
+                self.asm_.patchRel32(done, self.asm_.position()) catch return error.CodeTooLarge;
+                self.gpr_used &= ~regBit(r);
+                try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = dst, .is_f64 = false } });
+            },
+            .f64_convert_i32_s => {
+                const v = self.popVVal();
+                const r = try self.readGpr(v, 0);
+                const dst = try self.allocXmm();
+                try self.asm_.cvtsi2sd32(dst, r.reg);
+                if (r.owned) self.gpr_used &= ~regBit(r.reg);
+                try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = dst, .is_f64 = true } });
+            },
+            .f64_convert_i32_u => {
+                const v = self.popVVal();
+                const r = try self.materializeGpr(v, 0);
+                try self.asm_.movReg32(r, r);
+                const dst = try self.allocXmm();
+                try self.asm_.cvtsi2sd64(dst, r);
+                self.gpr_used &= ~regBit(r);
+                try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = dst, .is_f64 = true } });
+            },
+            .f64_convert_i64_s => {
+                const v = self.popVVal();
+                const r = try self.readGpr(v, 0);
+                const dst = try self.allocXmm();
+                try self.asm_.cvtsi2sd64(dst, r.reg);
+                if (r.owned) self.gpr_used &= ~regBit(r.reg);
+                try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = dst, .is_f64 = true } });
+            },
+            .f64_convert_i64_u => {
+                const v = self.popVVal();
+                const r = try self.materializeGpr(v, 0);
+                const dst = try self.allocXmm();
+                try self.asm_.testReg64(r, r);
+                const neg_br = try self.asm_.jccPlaceholder(.s);
+                try self.asm_.cvtsi2sd64(dst, r);
+                const done = try self.asm_.jmpPlaceholder();
+                self.asm_.patchRel32(neg_br, self.asm_.position()) catch return error.CodeTooLarge;
+                try self.asm_.movReg64(temp_gpr, r);
+                try self.asm_.shiftImm64(.shr, r, 1);
+                try self.asm_.aluImm32(.and_, temp_gpr, 1);
+                try self.asm_.aluReg64(.or_, r, temp_gpr);
+                try self.asm_.cvtsi2sd64(dst, r);
+                try self.asm_.addsd(dst, dst);
+                self.asm_.patchRel32(done, self.asm_.position()) catch return error.CodeTooLarge;
+                self.gpr_used &= ~regBit(r);
+                try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = dst, .is_f64 = true } });
+            },
+            .f32_demote_f64 => {
+                const v = self.popVVal();
+                const x = try self.materializeXmm(v, true, 0);
+                try self.asm_.cvtsd2ss(x, x);
+                try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = x, .is_f64 = false } });
+            },
+            .f64_promote_f32 => {
+                const v = self.popVVal();
+                const x = try self.materializeXmm(v, false, 0);
+                try self.asm_.cvtss2sd(x, x);
+                try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = x, .is_f64 = true } });
+            },
+            .i32_reinterpret_f32 => {
+                const v = self.popVVal();
+                if (v == .const_f32) {
+                    try self.vstack.append(self.allocator, .{ .const_i32 = @bitCast(v.const_f32) });
+                    return;
+                }
+                const dst = try self.materializeGpr(v, 0);
+                try self.asm_.movReg32(dst, dst);
+                try self.vstack.append(self.allocator, .{ .gpr = dst });
+            },
+            .i64_reinterpret_f64 => {
+                const v = self.popVVal();
+                if (v == .const_f64) {
+                    try self.vstack.append(self.allocator, .{ .const_i64 = @bitCast(v.const_f64) });
+                    return;
+                }
+                const dst = try self.materializeGpr(v, 0);
+                try self.vstack.append(self.allocator, .{ .gpr = dst });
+            },
+            .f32_reinterpret_i32 => {
+                const v = self.popVVal();
+                if (v == .const_i32) {
+                    try self.vstack.append(self.allocator, .{ .const_f32 = @bitCast(v.const_i32) });
+                    return;
+                }
+                const dst = try self.materializeXmm(v, false, 0);
+                try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = dst, .is_f64 = false } });
+            },
+            .f64_reinterpret_i64 => {
+                const v = self.popVVal();
+                if (v == .const_i64) {
+                    try self.vstack.append(self.allocator, .{ .const_f64 = @bitCast(v.const_i64) });
+                    return;
+                }
+                const dst = try self.materializeXmm(v, true, 0);
+                try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = dst, .is_f64 = true } });
+            },
+            else => return error.Ineligible,
+        }
+
+        if (self.asm_.position() > max_code_bytes) return error.CodeTooLarge;
+    }
+
+    fn compile(self: *Compiler, body: *const types.FuncBody) OptError!CompiledCode {
+        if (self.mitigations.x86_cet_ibt) {
+            try self.asm_.endbr64();
+        }
+
+        // Standard x86-64 frame pointer + 5 callee-saved GPRs (`rbx`, `r12..r15`).
+        // Caller `call` leaves rsp % 16 == 8; `push rbp` -> 0; 5 pushes -> 8; `sub rsp, 8` -> 0.
+        try self.asm_.pushReg(.rbp);
+        try self.asm_.movReg64(.rbp, .rsp);
+        try self.asm_.pushReg(.rbx);
+        try self.asm_.pushReg(.r12);
+        try self.asm_.pushReg(.r13);
+        try self.asm_.pushReg(.r14);
+        try self.asm_.pushReg(.r15);
+        try self.asm_.aluImm64(.sub, .rsp, 8);
+
+        if (self.isWin64()) {
+            try self.asm_.movReg64(.rbx, .rcx); // ctx
+            try self.asm_.movReg64(.r12, .rdx); // locals_and_stack
+        } else {
+            try self.asm_.movReg64(.rbx, .rdi); // ctx
+            try self.asm_.movReg64(.r12, .rsi); // locals_and_stack
+        }
+
+        // Stack-buffer bounds check: r12 + frame_slots * 8 <= ctx.stack_end.
+        const frame_bytes: i32 = @intCast(@as(i64, self.frame_slots) * 8);
+        try self.asm_.lea64(.rax, Mem.baseDisp(.r12, frame_bytes));
+        try self.asm_.load64(.rcx, ctxMem("stack_end"));
+        try self.asm_.aluReg64(.cmp, .rax, .rcx);
+        try self.emitTrapIfCond(.a, .call_stack_exhausted);
+
+        // Load pinned parameter locals into their callee-saved registers.
+        for (0..self.param_count) |i| {
+            if (self.local_pins[i].reg) |preg| {
+                try self.asm_.load64(preg, slotMem(@intCast(i)));
+            }
+        }
+
+        // Zero-initialize non-parameter locals (register or frame slot).
+        if (self.total_locals > self.param_count) {
+            var zeroed_rax = false;
+            var idx = self.param_count;
+            while (idx < self.total_locals) : (idx += 1) {
+                if (self.local_pins[idx].reg) |preg| {
+                    try self.asm_.movImm32(preg, 0);
+                } else {
+                    if (!zeroed_rax) {
+                        try self.asm_.movImm32(.rax, 0);
+                        zeroed_rax = true;
+                    }
+                    try self.asm_.store64(slotMem(idx), .rax);
+                }
+            }
+        }
+
+        // Cache mem0 base (`r13`) and byte length (`r14`) when function touches mem0.
+        try self.emitReloadMem0();
+
+        try self.control.append(self.allocator, .{
+            .kind = .function,
+            .param_count = 0,
+            .result_count = self.result_count,
+            .base_sp = 0,
+        });
+
+        for (body.instrs) |instr| {
+            try self.compileInstr(instr);
+        }
+
+        // Normal epilogue (return TrapCode.ok = 0).
+        const ok_epilogue = self.asm_.position();
+        for (self.return_branches.items) |br| {
+            self.asm_.patchRel32(br, ok_epilogue) catch return error.CodeTooLarge;
+        }
+        try self.asm_.movImm32(.rax, @intFromEnum(TrapCode.ok));
+        const ok_to_epilogue: ?usize = if (self.trap_branches.items.len > 0)
+            try self.asm_.jmpPlaceholder()
+        else
+            null;
+
+        // Cold trap stubs BEFORE the sole trailing `pop rbp; ret` epilogue.
+        var trap_offsets: [std.enums.values(TrapCode).len]?usize = @splat(null);
+        var trap_to_epilogue: [std.enums.values(TrapCode).len]?usize = @splat(null);
+        for (self.trap_branches.items) |tb| {
+            const idx = @intFromEnum(tb.code);
+            const target = trap_offsets[idx] orelse blk: {
+                const pos = self.asm_.position();
+                try self.asm_.movImm32(.rax, @intCast(idx));
+                trap_to_epilogue[idx] = try self.asm_.jmpPlaceholder();
+                trap_offsets[idx] = pos;
+                break :blk pos;
+            };
+            self.asm_.patchRel32(tb.site, target) catch return error.CodeTooLarge;
+        }
+
+        const shared_epilogue = self.asm_.position();
+        if (ok_to_epilogue) |br| self.asm_.patchRel32(br, shared_epilogue) catch return error.CodeTooLarge;
+        for (trap_to_epilogue) |maybe_br| {
+            if (maybe_br) |br| self.asm_.patchRel32(br, shared_epilogue) catch return error.CodeTooLarge;
+        }
+        for (self.shared_epilogue_branches.items) |br| {
+            self.asm_.patchRel32(br, shared_epilogue) catch return error.CodeTooLarge;
+        }
+
+        try self.asm_.aluImm64(.add, .rsp, 8);
+        try self.asm_.popReg(.r15);
+        try self.asm_.popReg(.r14);
+        try self.asm_.popReg(.r13);
+        try self.asm_.popReg(.r12);
+        try self.asm_.popReg(.rbx);
+        const epilogue_offset: u32 = @intCast(self.asm_.position());
+        try self.asm_.popReg(.rbp);
+        try self.asm_.ret();
+
+        const code = try self.allocator.dupe(u8, self.asm_.bytes());
+        errdefer self.allocator.free(code);
+
+        const result = CompiledCode{
+            .allocator = self.allocator,
+            .code = code,
+            .abi = self.abi,
+            .mitigations = self.mitigations,
+            .unwind = .{ .x86_64_frame_pointer = .{
+                .epilogue_offset = epilogue_offset,
+                .saved_gpr_count = 5,
+            } },
+            .param_count = self.param_count,
+            .result_count = self.result_count,
+            .total_locals = self.total_locals,
+            .frame_slots = self.frame_slots,
+            .has_calls = self.has_calls,
+            .has_loops = self.has_loops,
+        };
+
+        // Fail-closed contract verification before returning any emitted code.
+        result.envelope().verify() catch return error.UnsupportedTarget;
+        return result;
+    }
+};
+
+/// Compile a validated WebAssembly defined function into register-allocated,
+/// verified x86-64 machine code for an explicit `TargetAbi` (`darwin_x86_64`,
+/// `linux_x86_64`, or `windows_x86_64`). Callable on any host architecture for
+/// cross-ABI verification and `ZJSB` `.wasm_aot` generation.
+pub fn compileCode(
+    allocator: std.mem.Allocator,
+    mod: *const types.Module,
+    mem0_usable: bool,
+    def_idx: u32,
+    has_calls: bool,
+    abi: backend_contract.TargetAbi,
+    mitigations: backend_contract.MitigationPolicy,
+) OptError!CompiledCode {
+    if (abi.isa() != .x86_64) return error.UnsupportedTarget;
+    if (def_idx >= mod.funcs.len or def_idx >= mod.code.len) return error.Ineligible;
+
+    const ft = mod.funcTypeAt(mod.funcs[def_idx]) orelse return error.Ineligible;
+    if (!isScalarFuncType(ft)) return error.Ineligible;
+
+    const body = &mod.code[def_idx];
+    for (body.locals) |vt| {
+        if (!isScalarValType(vt)) return error.Ineligible;
+    }
+
+    const elig = checkEligibility(mod, mem0_usable, body) orelse return error.Ineligible;
+
+    var compiler = try Compiler.init(
+        allocator,
+        mod,
+        def_idx,
+        abi,
+        mitigations,
+        ft,
+        body,
+        elig.uses_mem0,
+        has_calls,
+    );
+    defer compiler.deinit();
+    return compiler.compile(body);
+}
+
+/// Compile and publish a host-executable x86-64 optimizing function into W^X memory.
+pub fn compileFunction(
+    allocator: std.mem.Allocator,
+    mod: *const types.Module,
+    mem0_usable: bool,
+    def_idx: u32,
+    has_calls: bool,
+) OptError!CompiledFunc {
+    const host_abi = backend_contract.TargetAbi.host() orelse return error.UnsupportedTarget;
+    if (host_abi.isa() != .x86_64) return error.UnsupportedTarget;
+
+    var cc = try compileCode(allocator, mod, mem0_usable, def_idx, has_calls, host_abi, .{});
+    defer cc.deinit();
+
+    const env = cc.envelope();
+    var mem = env.publishVerified(executable_memory.RuntimePolicy.defaultForHost()) catch return error.NoSpace;
+    errdefer mem.deinit();
+
+    const entry: EntryFn = @ptrCast(@alignCast(mem.executableBytes().ptr));
+    return .{
+        .memory = mem,
+        .entry = entry,
+        .param_count = cc.param_count,
+        .result_count = cc.result_count,
+        .total_locals = cc.total_locals,
+        .frame_slots = cc.frame_slots,
+        .has_calls = cc.has_calls,
+        .has_loops = cc.has_loops,
+        .has_v128 = false,
+        .used_optimizer = true,
+        .unwind = cc.unwind,
+    };
+}
+
+// ---- Unit tests -----------------------------------------------------------
+
+test "wasm optimize_x86_64: register-allocated loop, constant folding, and ZJSB AOT across 3 x86-64 ABIs (#1187)" {
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const baseline_x86_64 = @import("baseline_x86_64.zig");
+    const aot = @import("aot.zig");
+    const alloc = std.testing.allocator;
+
+    const H = struct {
+        fn appendUleb(out: *std.ArrayList(u8), gpa: std.mem.Allocator, val: usize) !void {
+            var v = val;
+            while (true) {
+                var b: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) b |= 0x80;
+                try out.append(gpa, b);
+                if (v == 0) break;
+            }
+        }
+        fn appendSection(out: *std.ArrayList(u8), gpa: std.mem.Allocator, id: u8, payload: []const u8) !void {
+            try out.append(gpa, id);
+            try appendUleb(out, gpa, payload.len);
+            try out.appendSlice(gpa, payload);
+        }
+    };
+
+    // Build a 2-function module:
+    //  func 0: sum_loop(n: i32) -> i32  (hot loop pinning i & acc in r13/r14 with fused CMP+JL)
+    //  func 1: mem_sum(n: i32) -> i32   (hot mem0 load loop caching mem0_base/len in r13/r14 and acc in r15)
+    var wasm: std.ArrayList(u8) = .empty;
+    defer wasm.deinit(alloc);
+    try wasm.appendSlice(alloc, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    try H.appendSection(&wasm, alloc, 1, &.{ 1, 0x60, 1, 0x7f, 1, 0x7f });
+    try H.appendSection(&wasm, alloc, 3, &.{ 2, 0, 0 });
+    try H.appendSection(&wasm, alloc, 5, &.{ 1, 0x00, 1 }); // 1 mem0 min 1 page
+
+    const body0 = [_]u8{
+        1, 2, 0x7f, // 2 i32 locals: 1=i, 2=acc
+        0x03, 0x40, // loop
+        0x20, 2, 0x20, 1, 0x41, 4, 0x6c, 0x6a, 0x21, 2, // acc = acc + i * 4 (strength-reduced to shl 2!)
+        0x20, 1, 0x41, 1, 0x6a, 0x22, 1, // i = i + 1
+        0x20, 0, 0x48, // i < n (i32.lt_s -> fused flags!)
+        0x0d, 0, // br_if 0 (fused jl!)
+        0x0b, // end loop
+        0x20, 2, // return acc
+        0x0b, // end func
+    };
+    const body1 = [_]u8{
+        1, 2, 0x7f, // 2 i32 locals: 1=i, 2=acc
+        0x03, 0x40, // loop
+        0x20, 2, 0x20, 1, 0x41, 2, 0x74, 0x28, 0x02, 0x00, 0x6a, 0x21, 2, // acc += mem[i << 2]
+        0x20, 1, 0x41, 1, 0x6a, 0x22, 1, // i = i + 1
+        0x20, 0, 0x48, // i < n
+        0x0d, 0, // br_if 0
+        0x0b, // end loop
+        0x20, 2,
+        0x0b,
+    };
+
+    var code_sec: std.ArrayList(u8) = .empty;
+    defer code_sec.deinit(alloc);
+    try code_sec.append(alloc, 2);
+    try H.appendUleb(&code_sec, alloc, body0.len);
+    try code_sec.appendSlice(alloc, &body0);
+    try H.appendUleb(&code_sec, alloc, body1.len);
+    try code_sec.appendSlice(alloc, &body1);
+    try H.appendSection(&wasm, alloc, 10, code_sec.items);
+
+    var diag = types.Diagnostic{};
+    const mod = try decode.decode(alloc, wasm.items, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    inline for (.{
+        backend_contract.TargetAbi.linux_x86_64,
+        backend_contract.TargetAbi.darwin_x86_64,
+        backend_contract.TargetAbi.windows_x86_64,
+    }) |abi| {
+        for (0..2) |i| {
+            var opt_cc = try compileCode(alloc, mod, true, @intCast(i), false, abi, .{});
+            defer opt_cc.deinit();
+            try std.testing.expect(opt_cc.has_loops);
+            try opt_cc.envelope().verify();
+
+            var base_cc = try baseline_x86_64.compileCode(alloc, mod, true, @intCast(i), false, abi, .{});
+            defer base_cc.deinit();
+
+            // Register-allocated optimizer must produce tighter code than stack-machine baseline!
+            try std.testing.expect(opt_cc.code.len < base_cc.code.len);
+        }
+
+        // Verify AOT ZJSB packaging emits optimized x86-64 code with deterministic output!
+        const z1 = try aot.compileModule(alloc, mod, .{ .target_abi = abi, .enable_optimize = true });
+        defer alloc.free(z1);
+        const z2 = try aot.compileModule(alloc, mod, .{ .target_abi = abi, .enable_optimize = true });
+        defer alloc.free(z2);
+        try std.testing.expectEqualSlices(u8, z1, z2);
+    }
+}

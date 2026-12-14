@@ -13,6 +13,7 @@ const wasm_atomic = @import("atomic.zig");
 const baseline_simd = @import("baseline_simd.zig");
 const baseline_x86_64 = @import("baseline_x86_64.zig");
 const optimize = @import("optimize.zig");
+const optimize_x86_64 = @import("optimize_x86_64.zig");
 const aarch64 = @import("../jit/aarch64.zig");
 const executable_memory = @import("../jit/executable_memory.zig");
 const runtime_threads = @import("../runtime_threads.zig");
@@ -552,7 +553,7 @@ pub const Store = struct {
             .compiled => |*cur| {
                 if (enable_optimize and !cur.used_optimizer and
                     (decision == .promote_optimizer or decision == .osr_optimizer) and
-                    builtin.cpu.arch == .aarch64)
+                    (builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .x86_64))
                 {
                     if (try self.tryUpgradeToOptimizerLocked(mod, mem0_usable, def_idx, prof, cfg)) |upgraded| {
                         return upgraded;
@@ -588,7 +589,11 @@ pub const Store = struct {
             var scratch = runtime_threads.ScratchAllocator.init(.wasm_compilation, self.gpa);
             defer scratch.deinit();
             const denials_before = runtime_threads.snapshot().scratch.domain(.wasm_compilation).policy_rejections;
-            break :opt_blk optimize.compileFunction(scratch.allocator(), mod, mem0_usable, def_idx, has_calls) catch |err| switch (err) {
+            const opt_compile_res = if (builtin.cpu.arch == .x86_64)
+                optimize_x86_64.compileFunction(scratch.allocator(), mod, mem0_usable, def_idx, has_calls)
+            else
+                optimize.compileFunction(scratch.allocator(), mod, mem0_usable, def_idx, has_calls);
+            break :opt_blk opt_compile_res catch |err| switch (err) {
                 error.OutOfMemory => {
                     if (runtime_threads.snapshot().scratch.domain(.wasm_compilation).policy_rejections > denials_before) {
                         _ = prof.recordFailure(.optimizer, .code_budget_pressure, cfg);
@@ -687,8 +692,12 @@ pub const Store = struct {
             const scratch_alloc = scratch.allocator();
             const denials_before = runtime_threads.snapshot().scratch.domain(.wasm_compilation).policy_rejections;
 
-            const opt_result: ?CompiledFunc = if (enable_optimize and builtin.cpu.arch == .aarch64) blk: {
-                break :blk optimize.compileFunction(scratch_alloc, mod, mem0_usable, def_idx, has_calls) catch |err| switch (err) {
+            const opt_result: ?CompiledFunc = if (enable_optimize and (builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .x86_64)) blk: {
+                const res = if (builtin.cpu.arch == .x86_64)
+                    optimize_x86_64.compileFunction(scratch_alloc, mod, mem0_usable, def_idx, has_calls)
+                else
+                    optimize.compileFunction(scratch_alloc, mod, mem0_usable, def_idx, has_calls);
+                break :blk res catch |err| switch (err) {
                     error.OutOfMemory => {
                         if (runtime_threads.snapshot().scratch.domain(.wasm_compilation).policy_rejections > denials_before) {
                             self.recordRejectionLocked(def_idx, .scratch_budget_exceeded);

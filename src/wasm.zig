@@ -10,6 +10,7 @@ pub const atomic = @import("wasm/atomic.zig");
 pub const exec = @import("wasm/exec.zig");
 pub const baseline = @import("wasm/baseline.zig");
 pub const baseline_x86_64 = @import("wasm/baseline_x86_64.zig");
+pub const optimize_x86_64 = @import("wasm/optimize_x86_64.zig");
 pub const aot = @import("wasm/aot.zig");
 pub const fuzz = @import("wasm/fuzz.zig");
 pub const soak = @import("wasm/soak.zig");
@@ -21,6 +22,7 @@ test {
     _ = exec;
     _ = baseline;
     _ = baseline_x86_64;
+    _ = optimize_x86_64;
     _ = aot;
     _ = fuzz;
     _ = soak;
