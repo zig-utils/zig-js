@@ -5405,3 +5405,149 @@ test "wasm native observability: signal-safe PC lookup, backend_contract unwind 
     try std.testing.expectEqual(gdb_before.registrations + 4, gdb_after.registrations);
     try std.testing.expectEqual(gdb_before.unregistrations + 4, gdb_after.unregistrations);
 }
+
+test "wasm optimizer: O(1) 300-entry br_table, bulk-memory ops, and O(1)-stack return_call_indirect (#489 / #1169)" {
+    if (builtin.cpu.arch != .aarch64 or !supported) return;
+    const alloc = std.testing.allocator;
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const exec = @import("exec.zig");
+
+    // 1. Dynamically build a 300-entry br_table function dispatching to 4 distinct blocks.
+    var body_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer body_buf.deinit(alloc);
+    try body_buf.appendSlice(alloc, &.{
+        0x00, // 0 locals
+        0x02, 0x40, // block $b3 (depth 3)
+        0x02, 0x40, // block $b2 (depth 2)
+        0x02, 0x40, // block $b1 (depth 1)
+        0x02, 0x40, // block $b0 (depth 0)
+        0x20, 0x00, // local.get 0
+        0x0e, // br_table
+        0xac, 0x02, // LEB128(300) targets
+    });
+    for (0..300) |i| {
+        try body_buf.append(alloc, @intCast(i % 4));
+    }
+    try body_buf.appendSlice(alloc, &.{
+        0x03, // default -> $b3
+        0x0b, // end $b0 -> return 10
+        0x41, 0x0a, 0x0f,
+        0x0b, // end $b1 -> return 20
+        0x41, 0x14, 0x0f,
+        0x0b, // end $b2 -> return 30
+        0x41, 0x1e, 0x0f,
+        0x0b, // end $b3 -> return 40
+        0x41, 0x28, 0x0b,
+    });
+
+    var mod_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer mod_buf.deinit(alloc);
+    try mod_buf.appendSlice(alloc, &.{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x06, 0x01, 0x60, 0x01, 0x7f, 0x01, 0x7f,
+        0x03, 0x02, 0x01, 0x00,
+        0x0a, // code section
+    });
+    const code_sec_len = 1 + 2 + body_buf.items.len;
+    try mod_buf.append(alloc, @intCast((code_sec_len & 0x7f) | 0x80));
+    try mod_buf.append(alloc, @intCast(code_sec_len >> 7));
+    try mod_buf.append(alloc, 0x01); // 1 func
+    try mod_buf.append(alloc, @intCast((body_buf.items.len & 0x7f) | 0x80));
+    try mod_buf.append(alloc, @intCast(body_buf.items.len >> 7));
+    try mod_buf.appendSlice(alloc, body_buf.items);
+
+    var diag = types.Diagnostic{};
+    const mod = try decode.decode(alloc, mod_buf.items, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    const opt_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, opt_inst);
+    const interp_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, interp_inst);
+    interp_inst.enable_native_baseline = false;
+
+    const test_idxs = [_]u64{ 0, 1, 2, 3, 150, 297, 299, 300, 999999, 0xffff_ffff };
+    for (test_idxs) |idx| {
+        var o1 = [_]u64{0};
+        var o2 = [_]u64{0};
+        try exec.invoke(opt_inst, 0, &.{idx}, &o1, &diag);
+        try exec.invoke(interp_inst, 0, &.{idx}, &o2, &diag);
+        try std.testing.expectEqual(o2[0], o1[0]);
+    }
+    try std.testing.expectEqual(@as(usize, 1), opt_inst.nativeBaselineStats().optimized_functions);
+
+    // 2. Bulk memory (memory.fill + memory.copy + memory.init + data.drop) in optimizing tier.
+    const bulk_wasm = [_]u8{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, // () -> i32
+        0x03, 0x02, 0x01, 0x00,
+        0x05, 0x03, 0x01, 0x00, 0x01, // 1 mem
+        0x0c, 0x01, 0x01, // datacount = 1
+        // Code section:
+        //   memory.fill(0, 0x22, 8)
+        //   memory.init(seg=0, mem=0, dst=16, src=0, len=4)  // writes 0x11,0x22,0x33,0x44
+        //   memory.copy(dst=32, src=16, len=4)
+        //   data.drop(0)
+        //   return i32.load(32) + i32.load8_u(3)
+        0x0a, 0x2f, 0x01,
+        0x2d, 0x00,
+        0x41, 0x00, 0x41, 0x22, 0x41, 0x08, 0xfc, 0x0b, 0x00,
+        0x41, 0x10, 0x41, 0x00, 0x41, 0x04, 0xfc, 0x08, 0x00, 0x00,
+        0x41, 0x20, 0x41, 0x10, 0x41, 0x04, 0xfc, 0x0a, 0x00, 0x00,
+        0xfc, 0x09, 0x00,
+        0x41, 0x20, 0x28, 0x02, 0x00,
+        0x41, 0x03, 0x2d, 0x00, 0x00,
+        0x6a, 0x0b,
+        // Passive data segment 0: 4 bytes
+        0x0b, 0x07, 0x01, 0x01, 0x04, 0x11, 0x22, 0x33, 0x44,
+    };
+    const bulk_feats = types.Features{ .bulk_memory = true };
+    const bulk_mod = try decode.decodeWithFeatures(alloc, &bulk_wasm, bulk_feats, &diag);
+    defer decode.destroyModule(alloc, bulk_mod);
+    try validate.validate(bulk_mod, &diag);
+
+    const bulk_opt = try exec.instantiate(alloc, bulk_mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, bulk_opt);
+    const bulk_interp = try exec.instantiate(alloc, bulk_mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, bulk_interp);
+    bulk_interp.enable_native_baseline = false;
+
+    var bo1 = [_]u64{0};
+    var bo2 = [_]u64{0};
+    try exec.invoke(bulk_opt, 0, &.{}, &bo1, &diag);
+    try exec.invoke(bulk_interp, 0, &.{}, &bo2, &diag);
+    try std.testing.expectEqual(bo2[0], bo1[0]);
+    try std.testing.expectEqual(@as(u64, 0x4433_2211 + 0x22), bo1[0]);
+    try std.testing.expectEqual(@as(usize, 1), bulk_opt.nativeBaselineStats().optimized_functions);
+
+    // 3. O(1)-stack return_call_indirect tail recursion (5000 frames > max_call_frames = 1024).
+    const rci_wasm = [_]u8{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, // (n, acc) -> i32
+        0x03, 0x02, 0x01, 0x00,
+        0x04, 0x04, 0x01, 0x70, 0x00, 0x01, // table 0 funcref min 1
+        0x09, 0x07, 0x01, 0x00, 0x41, 0x00, 0x0b, 0x01, 0x00, // elem[0] = func 0
+        // f0(n, acc): if n == 0 return acc; return_call_indirect type 0 table 0 (n - 1, acc + n, idx = 0)
+        0x0a, 0x1c, 0x01,
+        0x1a, 0x00,
+        0x20, 0x00, 0x45, 0x04, 0x40, 0x20, 0x01, 0x0f, 0x0b,
+        0x20, 0x00, 0x41, 0x01, 0x6b,
+        0x20, 0x01, 0x20, 0x00, 0x6a,
+        0x41, 0x00,
+        0x13, 0x00, 0x00, // return_call_indirect type=0 table=0
+        0x0b,
+    };
+    const rci_feats = types.Features{ .tail_calls = true };
+    const rci_mod = try decode.decodeWithFeatures(alloc, &rci_wasm, rci_feats, &diag);
+    defer decode.destroyModule(alloc, rci_mod);
+    try validate.validate(rci_mod, &diag);
+
+    const rci_opt = try exec.instantiate(alloc, rci_mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, rci_opt);
+    var ro = [_]u64{0};
+    try exec.invoke(rci_opt, 0, &.{ 5000, 0 }, &ro, &diag);
+    try std.testing.expectEqual(@as(u64, 5000 * 5001 / 2), ro[0]);
+    try std.testing.expectEqual(@as(usize, 1), rci_opt.nativeBaselineStats().optimized_functions);
+}

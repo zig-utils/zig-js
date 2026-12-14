@@ -206,7 +206,7 @@ fn checkEligibility(mod: *const types.Module, mem0_usable: bool, def_idx: u32) ?
                 if (!opt_atomic.isEligibleAtomicOp(mem0_ok, instr, &elig.uses_mem0, &has_calls_or_grow)) return null;
             },
             .br_table => {
-                if (instr.imm.br_table.targets.len > 256) return null;
+                if (instr.imm.br_table.targets.len > 65536) return null;
             },
             .block, .loop, .if_ => {
                 const bt = instr.imm.block.type.funcType(mod) orelse return null;
@@ -241,12 +241,31 @@ fn checkEligibility(mod: *const types.Module, mem0_usable: bool, def_idx: u32) ?
                 elig.uses_mem0 = true;
                 has_calls_or_grow = true;
             },
+            .memory_copy => {
+                const immediate = instr.imm.indices;
+                if (!mem0_ok or immediate.first != 0 or immediate.second != 0) return null;
+                elig.uses_mem0 = true;
+                has_calls_or_grow = true;
+            },
+            .memory_fill => {
+                if (!mem0_ok or instr.imm.idx != 0) return null;
+                elig.uses_mem0 = true;
+                has_calls_or_grow = true;
+            },
+            .memory_init => {
+                if (!mem0_ok or instr.imm.indices.second != 0) return null;
+                elig.uses_mem0 = true;
+                has_calls_or_grow = true;
+            },
+            .data_drop => {
+                has_calls_or_grow = true;
+            },
             .call, .return_call => {
                 const cty = funcTypeAtIndex(mod, instr.imm.idx) orelse return null;
                 if (!isScalarFuncType(cty)) return null;
                 has_calls_or_grow = true;
             },
-            .call_indirect => {
+            .call_indirect, .return_call_indirect => {
                 const cty = mod.funcTypeAt(instr.imm.call_indirect.type_index) orelse return null;
                 if (!isScalarFuncType(cty)) return null;
                 has_calls_or_grow = true;
@@ -1526,18 +1545,65 @@ const OptCompiler = struct {
                 const idx_item = self.popItem();
                 try self.materializeInto(idx_item, 10); // w10 = table index
                 const bt = instr.imm.br_table;
-                for (bt.targets, 0..) |label_depth, ti| {
-                    if (ti <= 4095) {
+                if (bt.targets.len <= 8) {
+                    for (bt.targets, 0..) |label_depth, ti| {
                         try self.asm_.compareImmediate32(10, @intCast(ti));
+                        const next_case = try self.asm_.branchConditionPlaceholder(.ne);
+                        try self.emitBranchValuesAndJump(label_depth);
+                        self.asm_.patchConditionBranch(next_case, self.asm_.position()) catch return error.CodeTooLarge;
+                    }
+                    try self.emitBranchValuesAndJump(bt.default);
+                } else {
+                    // O(1) PC-relative jump table with deduplicated per-depth stubs (#489 / #493 / #1169).
+                    const len_u32: u32 = @intCast(bt.targets.len);
+                    if (len_u32 <= 4095) {
+                        try self.asm_.compareImmediate32(10, @intCast(len_u32));
                     } else {
-                        try self.asm_.movImmediate64(9, ti);
+                        try self.asm_.movImmediate64(9, len_u32);
                         try self.emitCmp32(10, 9);
                     }
-                    const next_case = try self.asm_.branchConditionPlaceholder(.ne);
-                    try self.emitBranchValuesAndJump(label_depth);
-                    self.asm_.patchConditionBranch(next_case, self.asm_.position()) catch return error.CodeTooLarge;
+                    const default_br = try self.asm_.branchConditionPlaceholder(.hs);
+                    // ADR X11, .+16 (points directly at table_base right after BR X11)
+                    try self.emit32(0x1000_0000 | (4 << 5) | 11);
+                    // LDRSW X12, [X11, W10, UXTW #2]
+                    try self.emit32(0xb8a0_5800 | (10 << 16) | (11 << 5) | 12);
+                    try self.asm_.addRegister64(11, 11, 12);
+                    try self.emit32(0xd61f_0000 | (11 << 5)); // BR X11
+
+                    const table_base = self.asm_.position();
+                    const table_bytes = bt.targets.len * 4;
+                    if (table_base + table_bytes > max_code_bytes) return error.CodeTooLarge;
+                    for (0..bt.targets.len) |_| try self.emit32(0);
+
+                    // Emit default stub first and deduplicate distinct target depths.
+                    const StubEntry = struct { depth: u32, pos: usize };
+                    var stubs: std.ArrayListUnmanaged(StubEntry) = .empty;
+                    defer stubs.deinit(self.allocator);
+
+                    const default_pos = self.asm_.position();
+                    self.asm_.patchConditionBranch(default_br, default_pos) catch return error.CodeTooLarge;
+                    try stubs.append(self.allocator, .{ .depth = bt.default, .pos = default_pos });
+                    try self.emitBranchValuesAndJump(bt.default);
+
+                    for (bt.targets, 0..) |label_depth, ti| {
+                        var found_pos: ?usize = null;
+                        for (stubs.items) |s| {
+                            if (s.depth == label_depth) {
+                                found_pos = s.pos;
+                                break;
+                            }
+                        }
+                        const stub_pos = found_pos orelse blk: {
+                            const pos = self.asm_.position();
+                            try stubs.append(self.allocator, .{ .depth = label_depth, .pos = pos });
+                            try self.emitBranchValuesAndJump(label_depth);
+                            break :blk pos;
+                        };
+                        const rel_bytes: isize = @as(isize, @intCast(stub_pos)) - @as(isize, @intCast(table_base));
+                        const rel_i32 = std.math.cast(i32, rel_bytes) orelse return error.CodeTooLarge;
+                        std.mem.writeInt(i32, self.asm_.buffer[table_base + ti * 4 ..][0..4], rel_i32, .little);
+                    }
                 }
-                try self.emitBranchValuesAndJump(bt.default);
                 self.reg_used = 0;
                 self.freg_used = 0;
                 self.currentFrame().is_unreachable = true;
@@ -1728,6 +1794,118 @@ const OptCompiler = struct {
                 self.reg_used = 0;
                 self.freg_used = 0;
                 self.currentFrame().is_unreachable = true;
+            },
+            .return_call_indirect => {
+                const ci = instr.imm.call_indirect;
+                const callee_ty = self.mod.funcTypeAt(ci.type_index) orelse return error.Ineligible;
+                const callee_params: u32 = @intCast(callee_ty.params.len);
+
+                try self.flushAll();
+                const elem_item = self.popItem();
+                const arg_base: u32 = @intCast(self.vstack.items.len - callee_params);
+                try self.materializeInto(elem_item, 10);
+                // Preserve elem_idx across checkpoint and arg copy in slot above args.
+                const elem_slot = self.total_locals + arg_base + callee_params;
+                try self.storeFrameSlot(10, elem_slot);
+                try self.emitCheckpointCheck();
+
+                // Copy args into current frame base [0 .. callee_params).
+                var i: u32 = 0;
+                while (i < callee_params) : (i += 1) {
+                    try self.loadFrameSlot(9, self.total_locals + arg_base + i);
+                    try self.storeFrameSlot(9, i);
+                }
+
+                // Resolve via runtimeResolveIndirect(ctx, table_idx, type_idx, elem_idx, x20) -> usize
+                //   0 => trap/error in bridge (return TrapCode.external_error)
+                //   1 => executed via bridge cleanly (return TrapCode.ok)
+                //  >1 => aligned native EntryFn pointer -> O(1) tail jump via BR X9
+                try self.asm_.moveRegister64(0, 19);
+                try self.asm_.movImmediate64(1, ci.table_index);
+                try self.asm_.movImmediate64(2, ci.type_index);
+                try self.loadFrameSlot(3, elem_slot);
+                try self.asm_.moveRegister64(4, 20);
+                self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "resolve_indirect_fn")) catch return error.FrameTooLarge;
+                try self.asm_.branchLinkRegister(9);
+
+                const non_zero = try self.asm_.branchNotZero64Placeholder(0);
+                try self.asm_.movImmediate32(0, @intFromEnum(TrapCode.external_error));
+                const err_br = try self.asm_.branchPlaceholder();
+                try self.shared_epilogue_uncond_branches.append(self.allocator, err_br);
+                self.asm_.patchCompareBranch(non_zero, self.asm_.position()) catch return error.CodeTooLarge;
+
+                try self.asm_.compareImmediate64(0, 1);
+                const is_native = try self.asm_.branchConditionPlaceholder(.ne);
+                try self.asm_.movImmediate32(0, @intFromEnum(TrapCode.ok));
+                const ok_br = try self.asm_.branchPlaceholder();
+                try self.shared_epilogue_uncond_branches.append(self.allocator, ok_br);
+                self.asm_.patchConditionBranch(is_native, self.asm_.position()) catch return error.CodeTooLarge;
+
+                try self.asm_.moveRegister64(9, 0);
+                try self.asm_.moveRegister64(0, 19);
+                try self.asm_.moveRegister64(1, 20);
+                try self.emitRestoreCalleeSaved();
+                try self.emit32(0xd61f_0000 | (9 << 5)); // BR X9
+
+                self.reg_used = 0;
+                self.freg_used = 0;
+                self.currentFrame().is_unreachable = true;
+            },
+            .memory_copy => {
+                const immediate = instr.imm.indices;
+                try self.flushAll();
+                const len_item = self.popItem();
+                const src_item = self.popItem();
+                const dst_item = self.popItem();
+                try self.materializeInto(len_item, 5);
+                try self.materializeInto(src_item, 4);
+                try self.materializeInto(dst_item, 3);
+                try self.asm_.moveRegister64(0, 19);
+                try self.asm_.movImmediate64(1, immediate.first);
+                try self.asm_.movImmediate64(2, immediate.second);
+                self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "memory_copy_fn")) catch return error.FrameTooLarge;
+                try self.asm_.branchLinkRegister(9);
+                const trap_br = try self.asm_.branchNotZero32Placeholder(0);
+                try self.shared_epilogue_branches.append(self.allocator, trap_br);
+            },
+            .memory_fill => {
+                try self.flushAll();
+                const len_item = self.popItem();
+                const val_item = self.popItem();
+                const dst_item = self.popItem();
+                try self.materializeInto(len_item, 4);
+                try self.materializeInto(val_item, 3);
+                try self.materializeInto(dst_item, 2);
+                try self.asm_.moveRegister64(0, 19);
+                try self.asm_.movImmediate64(1, instr.imm.idx);
+                self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "memory_fill_fn")) catch return error.FrameTooLarge;
+                try self.asm_.branchLinkRegister(9);
+                const trap_br = try self.asm_.branchNotZero32Placeholder(0);
+                try self.shared_epilogue_branches.append(self.allocator, trap_br);
+            },
+            .memory_init => {
+                const immediate = instr.imm.indices;
+                try self.flushAll();
+                const len_item = self.popItem();
+                const src_item = self.popItem();
+                const dst_item = self.popItem();
+                try self.materializeInto(len_item, 5);
+                try self.materializeInto(src_item, 4);
+                try self.materializeInto(dst_item, 3);
+                try self.asm_.moveRegister64(0, 19);
+                try self.asm_.movImmediate64(1, immediate.first);
+                try self.asm_.movImmediate64(2, immediate.second);
+                self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "memory_init_fn")) catch return error.FrameTooLarge;
+                try self.asm_.branchLinkRegister(9);
+                const trap_br = try self.asm_.branchNotZero32Placeholder(0);
+                try self.shared_epilogue_branches.append(self.allocator, trap_br);
+            },
+            .data_drop => {
+                try self.flushAll();
+                try self.asm_.moveRegister64(0, 19);
+                try self.asm_.movImmediate64(1, instr.imm.idx);
+                self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "data_drop_fn")) catch return error.FrameTooLarge;
+                try self.asm_.branchLinkRegister(9);
             },
             .drop => {
                 const item = self.popItem();
