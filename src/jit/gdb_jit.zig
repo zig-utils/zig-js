@@ -358,6 +358,7 @@ fn createEhFrame(
             for (0..frame.saved_float_count) |index|
                 try writeCfiSameValue(&cfi_storage, &cfi_len, @intCast(72 + index));
         },
+        .x86_64_frame_pointer => return error.NativeCodePublicationFailed,
     }
 
     const fde_offset = cie.len;

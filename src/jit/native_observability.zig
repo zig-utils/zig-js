@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const CodeKind = enum(u8) { baseline, optimizer };
+pub const CodeKind = enum(u8) { baseline, optimizer, wasm_baseline, wasm_optimizer };
 
 /// Process-wide storage and lifecycle accounting for the opt-in GDB JIT
 /// adapter. Lifetime counters are monotonic; live fields return to their prior
@@ -28,6 +28,12 @@ pub const UnwindPlan = union(enum(u8)) {
         /// Consecutive callee-saved registers starting at d8, pushed in pairs
         /// after the integer pairs.
         saved_float_count: u8 = 0,
+    },
+    x86_64_frame_pointer: struct {
+        /// Offset of the `pop rbp` immediately preceding `ret` (`code.len - epilogue_offset == 2`).
+        epilogue_offset: u32,
+        /// Count of SysV callee-saved GPRs (`rbx`, `r12..r15`) pushed after `push rbp; mov rbp, rsp`.
+        saved_gpr_count: u8 = 0,
     },
 };
 
