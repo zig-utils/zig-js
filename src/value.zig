@@ -5362,7 +5362,7 @@ pub const Object = struct {
         const state = try self.ensureCollectionState(fallback);
         const alloc = try self.weakEntriesAllocator(fallback);
         const identity = weakEntryIdentity(key);
-        if (self.weakEntryIndexUnlocked(key)) |i| {
+        if (weakEntryIndexWithIdentityUnlocked(state, key, identity)) |i| {
             state.weak_entries.items[i].value = v;
             return;
         }
@@ -5384,8 +5384,8 @@ pub const Object = struct {
         defer self.unlockElements(elements_locked_21);
         const state = try self.ensureCollectionState(fallback);
         const alloc = try self.weakEntriesAllocator(fallback);
-        if (self.weakEntryIndexUnlocked(key) != null) return;
         const identity = weakEntryIdentity(key);
+        if (weakEntryIndexWithIdentityUnlocked(state, key, identity) != null) return;
         try state.weak_entries.ensureUnusedCapacity(alloc, 1);
         try state.weak_index.ensureUnusedCapacityContext(alloc, 1, weakIdentityHashContext(state));
         const i = state.weak_entries.items.len;
@@ -5394,12 +5394,14 @@ pub const Object = struct {
     }
 
     /// WeakMap/WeakSet `delete`: remove the entry for `key`; returns whether one
-    /// was found.
+    /// was found. Reclaims high-water GC-owned backing under 4x hysteresis when
+    /// keys are explicitly deleted while still alive (#1270).
     pub fn weakEntryDelete(self: *Object, key: ?*anyopaque) bool {
         const elements_locked_22 = self.lockElements();
         defer self.unlockElements(elements_locked_22);
         const i = self.weakEntryIndexUnlocked(key) orelse return false;
         self.weakEntrySwapRemoveAtUnlocked(i);
+        self.maybeCompactWeakEntriesAfterDelete();
         return true;
     }
 
@@ -5424,30 +5426,34 @@ pub const Object = struct {
     }
     /// Add `pos` to this hash bucket. Positions are appended in lock-step with
     /// the ordered elements list; reserving both containers before either is
-    /// mutated prevents a partially authoritative index on OOM.
+    /// mutated prevents a partially authoritative index on OOM. Uses a single
+    /// `getOrPutAssumeCapacity` probe instead of `get` + `put` (#1270).
     pub fn collIndexPut(self: *Object, fallback: std.mem.Allocator, hash: u64, pos: u32) bool {
         const state = self.collectionState() orelse self.ensureCollectionState(fallback) catch return false;
         const alloc = self.collAllocator(fallback) catch return false;
         if (pos != state.coll_next.items.len) return false;
         state.coll_next.ensureUnusedCapacity(alloc, 1) catch return false;
         state.coll_index.ensureUnusedCapacity(alloc, 1) catch return false;
-        const previous = state.coll_index.get(hash) orelse std.math.maxInt(u32);
+        const gop = state.coll_index.getOrPutAssumeCapacity(hash);
+        const previous = if (gop.found_existing) gop.value_ptr.* else std.math.maxInt(u32);
         state.coll_next.appendAssumeCapacity(previous);
-        state.coll_index.putAssumeCapacity(hash, pos);
+        gop.value_ptr.* = pos;
         return true;
     }
     /// Unlink one exact ordered position without disturbing other colliding
     /// entries. The ordered element itself remains a tombstone per Map/Set.
+    /// Uses a single `getPtr` probe when updating a collision-chain head (#1270).
     pub fn collIndexRemove(self: *Object, hash: u64, pos: u32) void {
         const state = self.collectionState() orelse return;
         const end = std.math.maxInt(u32);
-        const head = state.coll_index.get(hash) orelse return;
+        const head_ptr = state.coll_index.getPtr(hash) orelse return;
+        const head = head_ptr.*;
         const removed_next = if (pos < state.coll_next.items.len) state.coll_next.items[pos] else end;
         if (head == pos) {
             if (removed_next == end)
                 _ = state.coll_index.remove(hash)
             else
-                state.coll_index.getPtr(hash).?.* = removed_next;
+                head_ptr.* = removed_next;
             if (pos < state.coll_next.items.len) state.coll_next.items[pos] = end;
             return;
         }
@@ -5595,13 +5601,16 @@ pub const Object = struct {
         return .{ .seed = if (state.coll_hash_seeded) state.coll_hash_seed else 0 };
     }
 
-    fn weakEntryIndexUnlocked(self: *Object, key: ?*anyopaque) ?usize {
-        const state = self.collectionState() orelse return null;
-        const identity = weakEntryIdentity(key);
+    fn weakEntryIndexWithIdentityUnlocked(state: *const ObjectCollectionState, key: ?*anyopaque, identity: u64) ?usize {
         const i = state.weak_index.getContext(identity, weakIdentityHashContext(state)) orelse return null;
         if (i >= state.weak_entries.items.len) return null;
         const entry = state.weak_entries.items[i];
         return if (entry.identity == identity and entry.key == key) i else null;
+    }
+
+    fn weakEntryIndexUnlocked(self: *Object, key: ?*anyopaque) ?usize {
+        const state = self.collectionState() orelse return null;
+        return weakEntryIndexWithIdentityUnlocked(state, key, weakEntryIdentity(key));
     }
 
     pub fn weakEntrySwapRemoveAtUnlocked(self: *Object, i: usize) void {
@@ -5617,13 +5626,11 @@ pub const Object = struct {
         }
     }
 
-    /// Release dead-key high-water backing after the collector has pruned the
-    /// entry set. The replacement is built completely before publication;
-    /// allocation failure retains the old exact index and retries next cycle.
-    /// Caller holds `elements_lock` at a world-stopped weak finish.
-    pub fn maybeCompactWeakEntriesAfterPrune(self: *Object) void {
-        const state = self.collectionState() orelse return;
-        const alloc = self.backingAllocatorIfActive() orelse return;
+    fn compactWeakEntriesWithAllocatorUnlocked(
+        state: *ObjectCollectionState,
+        alloc: std.mem.Allocator,
+        comptime shrink_divisor: usize,
+    ) void {
         const len = state.weak_entries.items.len;
         std.debug.assert(state.weak_index.count() == len);
         if (len == 0) {
@@ -5632,8 +5639,8 @@ pub const Object = struct {
             return;
         }
 
-        const list_oversized = state.weak_entries.capacity >= 64 and state.weak_entries.capacity / 2 > len;
-        const index_oversized = state.weak_index.capacity() >= 64 and state.weak_index.capacity() / 2 > len;
+        const list_oversized = state.weak_entries.capacity >= 64 and state.weak_entries.capacity / shrink_divisor >= len;
+        const index_oversized = state.weak_index.capacity() >= 64 and state.weak_index.capacity() / shrink_divisor >= len;
         if (!list_oversized and !index_oversized) return;
 
         var entries: std.ArrayListUnmanaged(WeakCollectionEntry) = .empty;
@@ -5655,6 +5662,25 @@ pub const Object = struct {
         state.weak_index = index;
         old_entries.deinit(alloc);
         old_index.deinit(alloc);
+    }
+
+    /// Reclaim high-water GC-owned backing after explicit `WeakMap`/`WeakSet`
+    /// deletes under 4x hysteresis (preventing thrashing while bounding peak
+    /// retained memory when keys remain alive). Caller holds `elements_lock`.
+    fn maybeCompactWeakEntriesAfterDelete(self: *Object) void {
+        const state = self.collectionState() orelse return;
+        const alloc = self.activeBackingAllocator("weak_entries") orelse return;
+        compactWeakEntriesWithAllocatorUnlocked(state, alloc, 4);
+    }
+
+    /// Release dead-key high-water backing after the collector has pruned the
+    /// entry set. The replacement is built completely before publication;
+    /// allocation failure retains the old exact index and retries next cycle.
+    /// Caller holds `elements_lock` at a world-stopped weak finish.
+    pub fn maybeCompactWeakEntriesAfterPrune(self: *Object) void {
+        const state = self.collectionState() orelse return;
+        const alloc = self.backingAllocatorIfActive() orelse return;
+        compactWeakEntriesWithAllocatorUnlocked(state, alloc, 2);
     }
 
     /// FinalizationRegistry `register`: append a record (the strong `held` value
@@ -10100,6 +10126,129 @@ test "strong collection index allocation failure never publishes a partial bucke
         try std.testing.expect(o.collUnindexed());
         try std.testing.expectEqual(@as(?u32, null), o.collIndexHead(0xabc));
     }
+}
+
+test "weak collection explicit delete reclaims high-water backing with 4x hysteresis and survives OOM (#1270)" {
+    const a = std.testing.allocator;
+    var o = Object{ .is_weak = true, .is_map = true };
+    var collection = ObjectCollectionState{
+        .coll_hash_seed = 0x1270,
+        .coll_hash_seeded = true,
+    };
+    var cold = ObjectColdState{ .collection_state = &collection };
+    var storage = ObjectStorageState{
+        .owner_allocator = a,
+        .backing_allocator = a,
+    };
+    storage.backing_flags.allocator_active = true;
+    storage.backing_flags.weak_entries = true;
+    storage.cold.store(&cold, .release);
+    o.storage.store(&storage, .release);
+    defer collection.weak_entries.deinit(a);
+    defer collection.weak_index.deinit(a);
+
+    var keys: [256]u8 = undefined;
+    for (&keys, 0..) |*key, index| {
+        key.* = @intCast(index);
+        try o.weakEntrySet(a, @ptrCast(key), Value.num(@floatFromInt(index)));
+    }
+    const peak_list_cap = collection.weak_entries.capacity;
+    const peak_index_cap = collection.weak_index.capacity();
+    try std.testing.expect(peak_list_cap >= 256);
+
+    // Delete 200 keys -> len=56 <= peak_list_cap/4 triggers compaction automatically.
+    for (keys[0..200]) |*key| {
+        try std.testing.expect(o.weakEntryDelete(@ptrCast(key)));
+    }
+    try std.testing.expectEqual(@as(usize, 56), collection.weak_entries.items.len);
+    try std.testing.expect(collection.weak_entries.capacity < peak_list_cap);
+    try std.testing.expect(collection.weak_index.capacity() <= peak_index_cap);
+    for (keys[200..], 200..) |*key, idx| {
+        try std.testing.expectEqual(@as(f64, @floatFromInt(idx)), o.weakEntryGet(@ptrCast(key)).?.asNum());
+    }
+
+    // Delete remaining keys -> reaches zero capacity (complete backing reclamation).
+    for (keys[200..]) |*key| {
+        try std.testing.expect(o.weakEntryDelete(@ptrCast(key)));
+    }
+    try std.testing.expectEqual(@as(usize, 0), collection.weak_entries.items.len);
+    try std.testing.expectEqual(@as(usize, 0), collection.weak_entries.capacity);
+    try std.testing.expectEqual(@as(usize, 0), collection.weak_index.capacity());
+
+    // Refill, inject OOM during delete compaction -> retains exact remaining entries safely.
+    for (&keys, 0..) |*key, index| {
+        try o.weakEntrySet(a, @ptrCast(key), Value.num(@floatFromInt(index + 1000)));
+    }
+    var failing: std.testing.FailingAllocator = .init(a, .{ .fail_index = 0 });
+    storage.backing_allocator = failing.allocator();
+    for (keys[0..240]) |*key| {
+        try std.testing.expect(o.weakEntryDelete(@ptrCast(key)));
+    }
+    storage.backing_allocator = a;
+    try std.testing.expectEqual(@as(usize, 16), collection.weak_entries.items.len);
+    for (keys[240..], 240..) |*key, idx| {
+        try std.testing.expectEqual(@as(f64, @floatFromInt(idx + 1000)), o.weakEntryGet(@ptrCast(key)).?.asNum());
+    }
+}
+
+test "weak collection concurrent set, get, and compacting delete are TSan-clean (#1270)" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const previous_locks = Object.element_locks_enabled.swap(true, .acq_rel);
+    defer Object.element_locks_enabled.store(previous_locks, .release);
+    const a = std.heap.smp_allocator;
+    var o = Object{ .is_weak = true, .is_map = true };
+    var collection = ObjectCollectionState{
+        .coll_hash_seed = 0x7a51,
+        .coll_hash_seeded = true,
+    };
+    var cold = ObjectColdState{ .collection_state = &collection };
+    var storage = ObjectStorageState{
+        .owner_allocator = a,
+        .backing_allocator = a,
+    };
+    storage.backing_flags.allocator_active = true;
+    storage.backing_flags.weak_entries = true;
+    storage.cold.store(&cold, .release);
+    o.storage.store(&storage, .release);
+    defer collection.weak_entries.deinit(a);
+    defer collection.weak_index.deinit(a);
+
+    var keys: [4][64]u8 = undefined;
+    for (0..4) |lane| {
+        for (0..64) |i| keys[lane][i] = @intCast(i);
+    }
+
+    const Worker = struct {
+        obj: *Object,
+        lane_keys: *[64]u8,
+        alloc: std.mem.Allocator,
+        fn run(self: @This()) void {
+            for (0..4) |_| {
+                for (self.lane_keys, 0..) |*k, idx| {
+                    self.obj.weakEntrySet(self.alloc, @ptrCast(k), Value.num(@floatFromInt(idx))) catch unreachable;
+                }
+                for (self.lane_keys, 0..) |*k, idx| {
+                    const got = self.obj.weakEntryGet(@ptrCast(k)).?;
+                    std.debug.assert(got.asNum() == @as(f64, @floatFromInt(idx)));
+                }
+                for (self.lane_keys) |*k| {
+                    std.debug.assert(self.obj.weakEntryDelete(@ptrCast(k)));
+                }
+            }
+        }
+    };
+
+    var threads: [4]std.Thread = undefined;
+    for (0..4) |lane| {
+        threads[lane] = try std.Thread.spawn(.{}, Worker.run, .{Worker{
+            .obj = &o,
+            .lane_keys = &keys[lane],
+            .alloc = a,
+        }});
+    }
+    for (&threads) |*th| th.join();
+    try std.testing.expectEqual(@as(usize, 0), o.weakEntryCount());
+    try std.testing.expectEqual(@as(usize, 0), collection.weak_entries.capacity);
 }
 
 test "strong collection insertion serial reservation is atomic and clear is monotonic" {
