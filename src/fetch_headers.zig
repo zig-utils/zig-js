@@ -8,6 +8,7 @@
 //! `HTTPHeaderMap` and `FetchHeaders::Iterator`.
 
 const std = @import("std");
+const engine_io = @import("engine_io.zig");
 
 pub const Error = error{ InvalidName, InvalidValue, Immutable, OutOfMemory };
 
@@ -186,6 +187,50 @@ inline fn eqlLowercaseAscii(lower_target: []const u8, raw: []const u8) bool {
     }
     return true;
 }
+
+inline fn eqlCaseInsensitiveAscii(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |ca, cb| {
+        const fa = if (ca >= 'A' and ca <= 'Z') ca | 0x20 else ca;
+        const fb = if (cb >= 'A' and cb <= 'Z') cb | 0x20 else cb;
+        if (fa != fb) return false;
+    }
+    return true;
+}
+
+const UncommonSipHash = std.crypto.auth.siphash.SipHash64(1, 3);
+const uncommon_index_threshold: usize = 16;
+
+const UncommonContext = struct {
+    seed: [UncommonSipHash.key_length]u8,
+
+    pub fn hash(self: UncommonContext, key: []const u8) u64 {
+        var hasher = UncommonSipHash.init(&self.seed);
+        var buf: [64]u8 = undefined;
+        var i: usize = 0;
+        while (i < key.len) {
+            const n = @min(buf.len, key.len - i);
+            for (0..n) |k| {
+                const b = key[i + k];
+                buf[k] = if (b >= 'A' and b <= 'Z') b | 0x20 else b;
+            }
+            hasher.update(buf[0..n]);
+            i += n;
+        }
+        return hasher.finalInt();
+    }
+
+    pub fn eql(_: UncommonContext, a: []const u8, b: []const u8) bool {
+        return eqlCaseInsensitiveAscii(a, b);
+    }
+};
+
+const UncommonMap = std.HashMapUnmanaged([]const u8, usize, UncommonContext, 80);
+
+const UncommonIndex = struct {
+    map: UncommonMap = .empty,
+    ctx: UncommonContext,
+};
 
 pub const set_cookie_index: u8 = 75;
 pub const cookie_index: u8 = 26;
@@ -370,8 +415,10 @@ const Entry = struct {
     lower_name: []const u8,
     value: []u8,
     known_index: ?u8,
+    deleted: bool = false,
 
     fn deinit(self: Entry, allocator: std.mem.Allocator) void {
+        if (self.deleted) return;
         if (self.known_index == null) {
             allocator.free(self.display_name);
             allocator.free(self.lower_name);
@@ -408,6 +455,12 @@ pub const Record = struct {
     guard: Guard = .none,
     /// Bitset tracking which of the 94 `known_names` are currently present in `entries`.
     known_present_mask: u128 = 0,
+    live_count: usize = 0,
+    uncommon_count: usize = 0,
+    /// Lazily promoted SipHash-1-3 case-insensitive index (`lower_name -> entry_idx`)
+    /// once `uncommon_count >= uncommon_index_threshold`, bounding custom-header
+    /// lookup/insert/delete to amortized O(1) (#493 / #495 / #1231).
+    uncommon_index: ?UncommonIndex = null,
     entries: std.ArrayListUnmanaged(Entry) = .empty,
 
     inline fn knownBit(index: u8) u128 {
@@ -429,6 +482,10 @@ pub const Record = struct {
     pub fn release(self: *Record) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
         self.lock();
+        if (self.uncommon_index) |*idx| {
+            idx.map.deinit(self.allocator);
+            self.uncommon_index = null;
+        }
         for (self.entries.items) |entry| entry.deinit(self.allocator);
         self.entries.deinit(self.allocator);
         self.mutex.unlock();
@@ -442,14 +499,17 @@ pub const Record = struct {
     fn findKnownLocked(self: *const Record, known_index: u8) ?usize {
         if ((self.known_present_mask & knownBit(known_index)) == 0) return null;
         for (self.entries.items, 0..) |entry, index| {
-            if (entry.known_index == known_index) return index;
+            if (!entry.deleted and entry.known_index == known_index) return index;
         }
         return null;
     }
 
     fn findUncommonLocked(self: *const Record, name: []const u8) ?usize {
+        if (self.uncommon_index) |*idx| {
+            return idx.map.getContext(name, idx.ctx);
+        }
         for (self.entries.items, 0..) |entry, index| {
-            if (entry.known_index == null and entry.lower_name.len == name.len and eqlLowercaseAscii(entry.lower_name, name)) {
+            if (!entry.deleted and entry.known_index == null and entry.lower_name.len == name.len and eqlLowercaseAscii(entry.lower_name, name)) {
                 return index;
             }
         }
@@ -461,19 +521,92 @@ pub const Record = struct {
         return self.findUncommonLocked(name);
     }
 
+    fn ensureUncommonIndexLocked(self: *Record) Error!void {
+        if (self.uncommon_index != null) return;
+        var seed: [UncommonSipHash.key_length]u8 = undefined;
+        engine_io.get().randomSecure(&seed) catch return error.OutOfMemory;
+        var idx = UncommonIndex{ .ctx = .{ .seed = seed } };
+        errdefer idx.map.deinit(self.allocator);
+        idx.map.ensureTotalCapacityContext(self.allocator, @intCast(self.uncommon_count + 8), idx.ctx) catch return error.OutOfMemory;
+        for (self.entries.items, 0..) |entry, i| {
+            if (!entry.deleted and entry.known_index == null) {
+                idx.map.putAssumeCapacityContext(entry.lower_name, i, idx.ctx);
+            }
+        }
+        self.uncommon_index = idx;
+    }
+
+    fn insertEntryLocked(self: *Record, entry: Entry) Error!void {
+        const new_idx = self.entries.items.len;
+        if (entry.known_index == null) {
+            if (self.uncommon_index) |*idx| {
+                idx.map.ensureUnusedCapacityContext(self.allocator, 1, idx.ctx) catch return error.OutOfMemory;
+            }
+        }
+        self.entries.append(self.allocator, entry) catch return error.OutOfMemory;
+        self.live_count += 1;
+        if (entry.known_index) |ki| {
+            self.known_present_mask |= knownBit(ki);
+        } else {
+            self.uncommon_count += 1;
+            if (self.uncommon_index) |*idx| {
+                idx.map.putAssumeCapacityContext(entry.lower_name, new_idx, idx.ctx);
+            } else if (self.uncommon_count >= uncommon_index_threshold) {
+                // Best-effort promotion: if entropy/OOM fails, linear fallback remains exact.
+                self.ensureUncommonIndexLocked() catch {};
+            }
+        }
+    }
+
+    fn deleteEntryAtLocked(self: *Record, index: usize) void {
+        const entry = &self.entries.items[index];
+        std.debug.assert(!entry.deleted);
+        if (entry.known_index == null) {
+            if (self.uncommon_index) |*idx| {
+                _ = idx.map.removeContext(entry.lower_name, idx.ctx);
+            }
+            self.uncommon_count -= 1;
+        }
+        entry.deinit(self.allocator);
+        entry.deleted = true;
+        self.live_count -= 1;
+    }
+
+    fn maybeCompactLocked(self: *Record) void {
+        if (self.live_count == 0) {
+            self.entries.clearRetainingCapacity();
+            if (self.uncommon_index) |*idx| idx.map.clearRetainingCapacity();
+            return;
+        }
+        if (self.entries.items.len < 32 or self.live_count * 2 > self.entries.items.len) return;
+        var write_idx: usize = 0;
+        for (self.entries.items) |entry| {
+            if (entry.deleted) continue;
+            self.entries.items[write_idx] = entry;
+            write_idx += 1;
+        }
+        std.debug.assert(write_idx == self.live_count);
+        self.entries.items.len = write_idx;
+        if (self.uncommon_index) |*idx| {
+            idx.map.clearRetainingCapacity();
+            for (self.entries.items, 0..) |entry, i| {
+                if (entry.known_index == null) {
+                    idx.map.putAssumeCapacityContext(entry.lower_name, i, idx.ctx);
+                }
+            }
+        }
+    }
+
     fn removeKnownLocked(self: *Record, known_index: u8) void {
         const bit = knownBit(known_index);
         if ((self.known_present_mask & bit) == 0) return;
-        var index: usize = 0;
-        while (index < self.entries.items.len) {
-            if (self.entries.items[index].known_index != known_index) {
-                index += 1;
-                continue;
-            }
-            const removed = self.entries.orderedRemove(index);
-            removed.deinit(self.allocator);
+        for (self.entries.items, 0..) |entry, index| {
+            if (entry.deleted or entry.known_index != known_index) continue;
+            self.deleteEntryAtLocked(index);
+            if (known_index != set_cookie_index) break;
         }
         self.known_present_mask &= ~bit;
+        self.maybeCompactLocked();
     }
 
     fn removeNameLocked(self: *Record, name: []const u8) void {
@@ -481,15 +614,9 @@ pub const Record = struct {
             self.removeKnownLocked(ki);
             return;
         }
-        var index: usize = 0;
-        while (index < self.entries.items.len) {
-            const entry = self.entries.items[index];
-            if (entry.known_index != null or entry.lower_name.len != name.len or !eqlLowercaseAscii(entry.lower_name, name)) {
-                index += 1;
-                continue;
-            }
-            const removed = self.entries.orderedRemove(index);
-            removed.deinit(self.allocator);
+        if (self.findUncommonLocked(name)) |index| {
+            self.deleteEntryAtLocked(index);
+            self.maybeCompactLocked();
         }
     }
 
@@ -523,9 +650,12 @@ pub const Record = struct {
     pub fn clear(self: *Record) void {
         self.lock();
         defer self.mutex.unlock();
+        if (self.uncommon_index) |*idx| idx.map.clearRetainingCapacity();
         for (self.entries.items) |entry| entry.deinit(self.allocator);
         self.entries.clearRetainingCapacity();
         self.known_present_mask = 0;
+        self.live_count = 0;
+        self.uncommon_count = 0;
     }
 
     fn lowerAlloc(self: *Record, name: []const u8) Error![]u8 {
@@ -566,8 +696,7 @@ pub const Record = struct {
             }
             const entry = try self.makeEntry(name, value, ki);
             errdefer entry.deinit(self.allocator);
-            self.entries.append(self.allocator, entry) catch return error.OutOfMemory;
-            self.known_present_mask |= knownBit(ki);
+            try self.insertEntryLocked(entry);
             return;
         }
 
@@ -581,7 +710,7 @@ pub const Record = struct {
 
         const entry = try self.makeEntry(name, value, null);
         errdefer entry.deinit(self.allocator);
-        self.entries.append(self.allocator, entry) catch return error.OutOfMemory;
+        try self.insertEntryLocked(entry);
     }
 
     fn appendLocked(self: *Record, name: []const u8, value: []const u8) Error!void {
@@ -661,8 +790,7 @@ pub const Record = struct {
             }
             const entry = try self.makeEntry(name, value, ki);
             errdefer entry.deinit(self.allocator);
-            self.entries.append(self.allocator, entry) catch return error.OutOfMemory;
-            self.known_present_mask |= knownBit(ki);
+            try self.insertEntryLocked(entry);
             return;
         }
 
@@ -676,7 +804,7 @@ pub const Record = struct {
 
         const entry = try self.makeEntry(name, value, null);
         errdefer entry.deinit(self.allocator);
-        self.entries.append(self.allocator, entry) catch return error.OutOfMemory;
+        try self.insertEntryLocked(entry);
     }
 
     fn setWithKnownLocked(self: *Record, name: []const u8, value: []const u8, known_index: ?u8) Error!void {
@@ -693,23 +821,18 @@ pub const Record = struct {
                 } else {
                     const new_val = self.allocator.dupe(u8, value) catch return error.OutOfMemory;
                     var first: ?usize = null;
-                    var index: usize = 0;
-                    while (index < self.entries.items.len) {
-                        if (self.entries.items[index].known_index != set_cookie_index) {
-                            index += 1;
-                            continue;
-                        }
+                    for (self.entries.items, 0..) |entry, index| {
+                        if (entry.deleted or entry.known_index != set_cookie_index) continue;
                         if (first == null) {
                             first = index;
-                            index += 1;
                             continue;
                         }
-                        const removed = self.entries.orderedRemove(index);
-                        removed.deinit(self.allocator);
+                        self.deleteEntryAtLocked(index);
                     }
                     if (first) |found| {
                         self.allocator.free(self.entries.items[found].value);
                         self.entries.items[found].value = new_val;
+                        self.maybeCompactLocked();
                         return;
                     }
                     self.allocator.free(new_val);
@@ -717,8 +840,7 @@ pub const Record = struct {
             }
             const entry = try self.makeEntry(name, value, ki);
             errdefer entry.deinit(self.allocator);
-            self.entries.append(self.allocator, entry) catch return error.OutOfMemory;
-            self.known_present_mask |= bit;
+            try self.insertEntryLocked(entry);
             return;
         }
 
@@ -726,30 +848,19 @@ pub const Record = struct {
         var owns_replacement = true;
         defer if (owns_replacement) replacement.deinit(self.allocator);
 
-        var first: ?usize = null;
-        var index: usize = 0;
-        while (index < self.entries.items.len) {
-            if (self.entries.items[index].known_index != null or
-                !std.mem.eql(u8, self.entries.items[index].lower_name, replacement.lower_name))
-            {
-                index += 1;
-                continue;
-            }
-            if (first == null) {
-                first = index;
-                index += 1;
-                continue;
-            }
-            const removed = self.entries.orderedRemove(index);
-            removed.deinit(self.allocator);
-        }
-        if (first) |found| {
+        if (self.findUncommonLocked(name)) |found| {
             const old = self.entries.items[found];
+            // Keep the hash index key pointing at the live `replacement.lower_name`
+            // before freeing `old`.
+            if (self.uncommon_index) |*idx| {
+                const map_entry = idx.map.getEntryContext(old.lower_name, idx.ctx).?;
+                map_entry.key_ptr.* = replacement.lower_name;
+            }
             self.entries.items[found] = replacement;
             owns_replacement = false;
             old.deinit(self.allocator);
         } else {
-            self.entries.append(self.allocator, replacement) catch return error.OutOfMemory;
+            try self.insertEntryLocked(replacement);
             owns_replacement = false;
         }
     }
@@ -844,7 +955,7 @@ pub const Record = struct {
         if ((self.known_present_mask & knownBit(ki)) == 0) return null;
         if (ki != set_cookie_index) {
             for (self.entries.items) |entry| {
-                if (entry.known_index == ki) {
+                if (!entry.deleted and entry.known_index == ki) {
                     return allocator.dupe(u8, entry.value) catch return error.OutOfMemory;
                 }
             }
@@ -852,7 +963,7 @@ pub const Record = struct {
         }
         var total: usize = 0;
         var matches: usize = 0;
-        for (self.entries.items) |entry| if (entry.known_index == set_cookie_index) {
+        for (self.entries.items) |entry| if (!entry.deleted and entry.known_index == set_cookie_index) {
             total = std.math.add(usize, total, entry.value.len) catch return error.OutOfMemory;
             if (matches != 0) total = std.math.add(usize, total, 2) catch return error.OutOfMemory;
             matches += 1;
@@ -861,7 +972,7 @@ pub const Record = struct {
         const result = allocator.alloc(u8, total) catch return error.OutOfMemory;
         var used: usize = 0;
         var seen: usize = 0;
-        for (self.entries.items) |entry| if (entry.known_index == set_cookie_index) {
+        for (self.entries.items) |entry| if (!entry.deleted and entry.known_index == set_cookie_index) {
             if (seen != 0) {
                 @memcpy(result[used .. used + 2], ", ");
                 used += 2;
@@ -898,13 +1009,13 @@ pub const Record = struct {
     pub fn isEmpty(self: *Record) bool {
         self.lock();
         defer self.mutex.unlock();
-        return self.entries.items.len == 0;
+        return self.live_count == 0;
     }
 
     pub fn count(self: *Record) usize {
         self.lock();
         defer self.mutex.unlock();
-        return self.entries.items.len;
+        return self.live_count;
     }
 
     pub fn clone(self: *Record) Error!*Record {
@@ -913,11 +1024,12 @@ pub const Record = struct {
         self.lock();
         defer self.mutex.unlock();
         result.guard = self.guard;
-        result.known_present_mask = self.known_present_mask;
-        result.entries.ensureTotalCapacity(result.allocator, self.entries.items.len) catch return error.OutOfMemory;
+        result.entries.ensureTotalCapacity(result.allocator, self.live_count) catch return error.OutOfMemory;
         for (self.entries.items) |entry| {
+            if (entry.deleted) continue;
             const copied = result.makeEntry(entry.display_name, entry.value, entry.known_index) catch return error.OutOfMemory;
-            result.entries.appendAssumeCapacity(copied);
+            errdefer copied.deinit(result.allocator);
+            try result.insertEntryLocked(copied);
         }
         return result;
     }
@@ -931,21 +1043,23 @@ pub const Record = struct {
     pub fn snapshot(self: *Record, allocator: std.mem.Allocator, mode: SnapshotMode) Error!Snapshot {
         self.lock();
         defer self.mutex.unlock();
-        const rows = allocator.alloc(Row, self.entries.items.len) catch return error.OutOfMemory;
+        const rows = allocator.alloc(Row, self.live_count) catch return error.OutOfMemory;
         var initialized: usize = 0;
         errdefer {
             for (rows[0..initialized]) |row| row.deinit(allocator);
             allocator.free(rows);
         }
-        for (self.entries.items, rows) |entry, *row| {
+        for (self.entries.items) |entry| {
+            if (entry.deleted) continue;
             const name = allocator.dupe(u8, if (mode == .lower) entry.lower_name else entry.display_name) catch return error.OutOfMemory;
             const header_value = allocator.dupe(u8, entry.value) catch {
                 allocator.free(name);
                 return error.OutOfMemory;
             };
-            row.* = .{ .name = name, .value = header_value };
+            rows[initialized] = .{ .name = name, .value = header_value };
             initialized += 1;
         }
+        std.debug.assert(initialized == rows.len);
         // Stable block sort keeps Set-Cookie rows in insertion order while the
         // sentinel comparison moves the entire cookie run after normal names.
         std.sort.block(Row, rows, {}, struct {
@@ -966,7 +1080,7 @@ pub const Record = struct {
     pub fn responseSnapshot(self: *Record, allocator: std.mem.Allocator) Error!Snapshot {
         self.lock();
         defer self.mutex.unlock();
-        const rows = allocator.alloc(Row, self.entries.items.len) catch return error.OutOfMemory;
+        const rows = allocator.alloc(Row, self.live_count) catch return error.OutOfMemory;
         var initialized: usize = 0;
         errdefer {
             for (rows[0..initialized]) |row| row.deinit(allocator);
@@ -974,6 +1088,7 @@ pub const Record = struct {
         }
         for (0..3) |category| {
             for (self.entries.items) |entry| {
+                if (entry.deleted) continue;
                 const selected = switch (category) {
                     0 => entry.known_index == set_cookie_index,
                     1 => entry.known_index != null and entry.known_index != set_cookie_index,
@@ -990,6 +1105,7 @@ pub const Record = struct {
                 initialized += 1;
             }
         }
+        std.debug.assert(initialized == rows.len);
         return .{ .rows = rows };
     }
 };
@@ -1222,4 +1338,129 @@ test "FetchHeaders bucketed knownNameIndex, SIMD validValue, and bitset invarian
     try std.testing.expect(!cloned.hasKnown(0));
     try std.testing.expect(!cloned.hasKnown(set_cookie_index));
     try std.testing.expect(cloned.isEmpty());
+}
+
+test "FetchHeaders lazy SipHash uncommon index, tombstone compaction, and ordering (#1231)" {
+    const rec = try Record.create();
+    defer rec.release();
+
+    // Seed known headers (including multiple Set-Cookie rows) interleaved with uncommon headers.
+    try rec.append("Set-Cookie", "sc=1");
+    try rec.append("Date", "Mon");
+
+    var name_buf: [32]u8 = undefined;
+    var upper_buf: [32]u8 = undefined;
+    var val_buf: [32]u8 = undefined;
+
+    // Below threshold (< 16 uncommon): index stays unallocated.
+    for (0..uncommon_index_threshold - 1) |i| {
+        const name = std.fmt.bufPrint(&name_buf, "X-Custom-{d}", .{i}) catch unreachable;
+        const val = std.fmt.bufPrint(&val_buf, "v{d}", .{i}) catch unreachable;
+        try rec.append(name, val);
+    }
+    try std.testing.expect(rec.uncommon_index == null);
+
+    // Crossing threshold promotes lazily to SipHash-1-3 index.
+    try rec.append("Set-Cookie", "sc=2");
+    for (uncommon_index_threshold - 1..256) |i| {
+        const name = std.fmt.bufPrint(&name_buf, "X-Custom-{d}", .{i}) catch unreachable;
+        const val = std.fmt.bufPrint(&val_buf, "v{d}", .{i}) catch unreachable;
+        try rec.append(name, val);
+    }
+    try std.testing.expect(rec.uncommon_index != null);
+    try std.testing.expectEqual(@as(usize, 256 + 3), rec.count());
+
+    // Mixed-case lookup, append, set (replacing owned key slice), and putParsed.
+    try rec.append("x-custom-42", "extra");
+    {
+        const v = (try rec.getCopy(std.testing.allocator, "X-CUSTOM-42")).?;
+        defer std.testing.allocator.free(v);
+        try std.testing.expectEqualStrings("v42, extra", v);
+    }
+    try rec.set("X-CUSTOM-42", "replaced");
+    {
+        const v = (try rec.getCopy(std.testing.allocator, "x-custom-42")).?;
+        defer std.testing.allocator.free(v);
+        try std.testing.expectEqualStrings("replaced", v);
+    }
+    try rec.putParsed("x-custom-100", " raw ");
+    {
+        const v = (try rec.getCopy(std.testing.allocator, "X-Custom-100")).?;
+        defer std.testing.allocator.free(v);
+        try std.testing.expectEqualStrings(" raw ", v);
+    }
+
+    // Delete 200 uncommon headers so tombstones cross the 50% compaction threshold.
+    for (0..200) |i| {
+        const name = std.fmt.bufPrint(&upper_buf, "X-CUSTOM-{d}", .{i}) catch unreachable;
+        try rec.remove(name);
+    }
+    try std.testing.expectEqual(@as(usize, 56 + 3), rec.count());
+    try std.testing.expect(rec.entries.items.len <= rec.count() * 2);
+
+    // Verify all deleted headers are gone and all surviving headers resolve accurately.
+    for (0..200) |i| {
+        const name = std.fmt.bufPrint(&name_buf, "x-custom-{d}", .{i}) catch unreachable;
+        try std.testing.expect(!try rec.has(name));
+    }
+    for (200..256) |i| {
+        const name = std.fmt.bufPrint(&name_buf, "x-custom-{d}", .{i}) catch unreachable;
+        const expected = std.fmt.bufPrint(&val_buf, "v{d}", .{i}) catch unreachable;
+        const got = (try rec.getCopy(std.testing.allocator, name)).?;
+        defer std.testing.allocator.free(got);
+        try std.testing.expectEqualStrings(expected, got);
+    }
+
+    // Verify responseSnapshot preserves Set-Cookie, known, and uncommon insertion order.
+    {
+        const snap = try rec.responseSnapshot(std.testing.allocator);
+        defer snap.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 59), snap.rows.len);
+        try std.testing.expectEqualStrings("Set-Cookie", snap.rows[0].name);
+        try std.testing.expectEqualStrings("sc=1", snap.rows[0].value);
+        try std.testing.expectEqualStrings("Set-Cookie", snap.rows[1].name);
+        try std.testing.expectEqualStrings("sc=2", snap.rows[1].value);
+        try std.testing.expectEqualStrings("Date", snap.rows[2].name);
+        try std.testing.expectEqualStrings("X-Custom-200", snap.rows[3].name);
+        try std.testing.expectEqualStrings("X-Custom-255", snap.rows[58].name);
+    }
+
+    // Clone copies live entries independently and clear resets cleanly for reuse.
+    const cloned = try rec.clone();
+    defer cloned.release();
+    try std.testing.expectEqual(rec.count(), cloned.count());
+    try std.testing.expect(cloned.uncommon_index != null);
+    try cloned.remove("X-Custom-200");
+    try std.testing.expect(!try cloned.has("x-custom-200"));
+    try std.testing.expect(try rec.has("x-custom-200"));
+
+    rec.clear();
+    try std.testing.expect(rec.isEmpty());
+    try std.testing.expect(!try rec.has("x-custom-255"));
+    try rec.set("X-Fresh", "ok");
+    const fresh = (try rec.getCopy(std.testing.allocator, "x-fresh")).?;
+    defer std.testing.allocator.free(fresh);
+    try std.testing.expectEqualStrings("ok", fresh);
+}
+
+test "FetchHeaders concurrent uncommon mutations are race-free (#1231)" {
+    const rec = try Record.create();
+    defer rec.release();
+    const Worker = struct {
+        fn run(headers: *Record, tid: usize) void {
+            var nbuf: [32]u8 = undefined;
+            var vbuf: [16]u8 = undefined;
+            for (0..40) |i| {
+                const name = std.fmt.bufPrint(&nbuf, "X-Thr-{d}-{d}", .{ tid, i }) catch return;
+                const val = std.fmt.bufPrint(&vbuf, "{d}", .{i}) catch return;
+                headers.set(name, val) catch return;
+                _ = headers.has(name) catch return;
+                if ((i & 1) == 0) headers.remove(name) catch return;
+            }
+        }
+    };
+    var threads: [4]std.Thread = undefined;
+    for (&threads, 0..) |*t, tid| t.* = try std.Thread.spawn(.{}, Worker.run, .{ rec, tid });
+    for (&threads) |*t| t.join();
+    try std.testing.expectEqual(@as(usize, 80), rec.count());
 }
