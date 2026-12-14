@@ -4239,6 +4239,28 @@ test "wasm optimize_x86_64: multi-memory, memory64, shared memory, all 67 atomic
             try cc.envelope().verify();
             if (abi == .linux_x86_64) {
                 try std.testing.expect(std.mem.startsWith(u8, cc.code, &.{ 0xf3, 0x0f, 0x1e, 0xfa })); // endbr64
+                const eh = (try observability.buildEhFrameForArch(alloc, .x86_64, .{
+                    .kind = .wasm_optimizer,
+                    .pc_start = @intFromPtr(cc.code.ptr),
+                    .code = cc.code,
+                    .symbol_name = "wasm_opt_x64",
+                    .function_name = "fn",
+                    .function_identity = i,
+                    .script_id = 1,
+                    .source_url = "test.wasm",
+                    .source_byte_offset = 0,
+                    .source_line = 1,
+                    .source_column = 1,
+                    .unwind = cc.unwind,
+                })) orelse return error.TestUnexpectedResult;
+                defer alloc.free(eh.bytes);
+                try std.testing.expect(eh.bytes.len > eh.fde_offset + 25);
+            } else if (abi == .windows_x86_64) {
+                var ui = (try observability.encodeWindowsX64UnwindInfo(alloc, cc.code, cc.unwind)) orelse
+                    return error.TestUnexpectedResult;
+                defer ui.deinit(alloc);
+                try std.testing.expectEqual(@as(u8, 17), ui.prolog_size);
+                try std.testing.expectEqual(@as(u8, 8), ui.code_count);
             }
         }
         // Verify deterministic ZJSB .wasm_aot serialization across all 3 functions & 3 ABIs.

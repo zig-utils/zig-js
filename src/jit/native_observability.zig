@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const CodeKind = enum(u8) { baseline, optimizer, wasm_baseline, wasm_optimizer };
 
@@ -471,7 +472,25 @@ pub fn buildEhFrameForArch(
             try writeCfiAdvance(&cfi_storage, &cfi_len, 3);
             try writeCfiByte(&cfi_storage, &cfi_len, 0x0d); // DW_CFA_def_cfa_register
             try writeCfiUleb(&cfi_storage, &cfi_len, 6); // RBP
-            const current_pc: u32 = prologue_base + 4;
+
+            // Callee-saved GPR push order matching baseline_x86_64 (rbx, r12)
+            // and optimize_x86_64 (rbx, r12, r13, r14, r15):
+            // SysV AMD64 DWARF register numbers: rbx=3, r12=12, r13=13, r14=14, r15=15.
+            const x86_64_saved_gprs = [_]struct { dwarf_reg: u8, push_len: u32 }{
+                .{ .dwarf_reg = 3, .push_len = 1 }, // push rbx (0x53)
+                .{ .dwarf_reg = 12, .push_len = 2 }, // push r12 (0x41 0x54)
+                .{ .dwarf_reg = 13, .push_len = 2 }, // push r13 (0x41 0x55)
+                .{ .dwarf_reg = 14, .push_len = 2 }, // push r14 (0x41 0x56)
+                .{ .dwarf_reg = 15, .push_len = 2 }, // push r15 (0x41 0x57)
+            };
+            var current_pc: u32 = prologue_base + 4;
+            for (0..frame.saved_gpr_count) |index| {
+                const entry = x86_64_saved_gprs[index];
+                try writeCfiAdvance(&cfi_storage, &cfi_len, entry.push_len);
+                current_pc += entry.push_len;
+                try writeCfiOffset(&cfi_storage, &cfi_len, entry.dwarf_reg, @intCast(3 + index));
+            }
+
             const return_offset = std.math.add(usize, epilogue_offset, 1) catch
                 return error.NativeUnwindInfoTooLarge;
             if (return_offset < current_pc) return error.NativeCodePublicationFailed;
@@ -482,6 +501,9 @@ pub fn buildEhFrameForArch(
             try writeCfiUleb(&cfi_storage, &cfi_len, 7); // RSP
             try writeCfiUleb(&cfi_storage, &cfi_len, 8);
             try writeCfiSameValue(&cfi_storage, &cfi_len, 6); // RBP
+            for (0..frame.saved_gpr_count) |index| {
+                try writeCfiSameValue(&cfi_storage, &cfi_len, x86_64_saved_gprs[index].dwarf_reg);
+            }
         },
     }
 
@@ -507,6 +529,190 @@ pub fn buildEhFrameForArch(
     @memcpy(bytes[fde_offset + 25 ..][0..cfi_len], cfi_storage[0..cfi_len]);
     return .{ .bytes = bytes, .fde_offset = fde_offset };
 }
+
+/// Microsoft x64 PE/COFF `RUNTIME_FUNCTION` entry (12 bytes) for dynamic SEH
+/// stack unwinding via `RtlAddFunctionTable` / `RtlDeleteFunctionTable` (#500 / #501).
+pub const WindowsX64RuntimeFunction = extern struct {
+    begin_address: u32,
+    end_address: u32,
+    unwind_data: u32,
+};
+
+/// 4-byte-aligned Microsoft x64 `UNWIND_INFO` blob.
+pub const WindowsX64UnwindInfo = struct {
+    bytes: []align(4) u8,
+    prolog_size: u8,
+    code_count: u8,
+
+    pub fn deinit(self: *WindowsX64UnwindInfo, allocator: std.mem.Allocator) void {
+        allocator.free(self.bytes);
+        self.bytes = &.{};
+    }
+};
+
+/// Encode a byte-exact Windows x64 `UNWIND_INFO` structure (`Version=1`,
+/// `UWOP_PUSH_NONVOL`, `UWOP_SET_FPREG`, and optional `UWOP_ALLOC_SMALL` for
+/// stack-alignment `sub rsp, imm8`) for an `x86_64_frame_pointer` prologue.
+/// Returns `null` for `UnwindPlan.none`.
+pub fn encodeWindowsX64UnwindInfo(
+    allocator: std.mem.Allocator,
+    code: []const u8,
+    unwind: UnwindPlan,
+) PublishError!?WindowsX64UnwindInfo {
+    switch (unwind) {
+        .none => return null,
+        .aarch64_leaf, .aarch64_frame_pointer => return error.NativeCodePublicationFailed,
+        .x86_64_frame_pointer => |frame| {
+            const has_cet = code.len >= 4 and std.mem.eql(u8, code[0..4], &.{ 0xf3, 0x0f, 0x1e, 0xfa });
+            const prologue_base: u32 = if (has_cet) 4 else 0;
+            const epilogue_offset: usize = frame.epilogue_offset;
+            if (epilogue_offset < prologue_base + 4 or epilogue_offset > code.len or
+                code.len - epilogue_offset != 2 or frame.saved_gpr_count > 5)
+                return error.NativeCodePublicationFailed;
+
+            const UnwindOp = struct {
+                code_offset: u8,
+                op: u4,
+                info: u4,
+            };
+            // Max ops: push rbp (1) + set fpreg (1) + 5 callee-saved pushes + sub rsp, imm8 (1) = 8.
+            var ascending: [8]UnwindOp = undefined;
+            var count: usize = 0;
+
+            // 1. `push rbp` (1 byte): UWOP_PUSH_NONVOL (0), Win64 reg RBP = 5.
+            ascending[count] = .{ .code_offset = @intCast(prologue_base + 1), .op = 0, .info = 5 };
+            count += 1;
+            // 2. `mov rbp, rsp` (3 bytes): UWOP_SET_FPREG (3), info = 0.
+            ascending[count] = .{ .code_offset = @intCast(prologue_base + 4), .op = 3, .info = 0 };
+            count += 1;
+
+            // 3. Callee-saved GPR pushes in exact push order (Win64 reg IDs: rbx=3, r12..r15=12..15).
+            const win64_saved_gprs = [_]struct { reg: u4, push_len: u32 }{
+                .{ .reg = 3, .push_len = 1 },
+                .{ .reg = 12, .push_len = 2 },
+                .{ .reg = 13, .push_len = 2 },
+                .{ .reg = 14, .push_len = 2 },
+                .{ .reg = 15, .push_len = 2 },
+            };
+            var cursor: u32 = prologue_base + 4;
+            for (0..frame.saved_gpr_count) |index| {
+                const entry = win64_saved_gprs[index];
+                cursor += entry.push_len;
+                if (cursor > epilogue_offset) return error.NativeCodePublicationFailed;
+                ascending[count] = .{ .code_offset = @intCast(cursor), .op = 0, .info = entry.reg };
+                count += 1;
+            }
+
+            // 4. Optional `sub rsp, imm8` (`48 83 ec <imm8>`) stack alignment immediately
+            //    after odd-count callee-saved pushes (e.g. optimize_x86_64 `sub rsp, 8`).
+            if (cursor + 4 <= epilogue_offset and
+                code[cursor] == 0x48 and code[cursor + 1] == 0x83 and code[cursor + 2] == 0xec)
+            {
+                const alloc_bytes = code[cursor + 3];
+                if (alloc_bytes != 0 and (alloc_bytes % 8) == 0 and alloc_bytes <= 128) {
+                    cursor += 4;
+                    ascending[count] = .{
+                        .code_offset = @intCast(cursor),
+                        .op = 2, // UWOP_ALLOC_SMALL
+                        .info = @intCast((alloc_bytes / 8) - 1),
+                    };
+                    count += 1;
+                }
+            }
+
+            const prolog_size: u8 = std.math.cast(u8, cursor) orelse return error.NativeUnwindInfoTooLarge;
+            const padded_codes = (count + 1) & ~@as(usize, 1);
+            const total_bytes = 4 + padded_codes * 2;
+            const bytes = try allocator.alignedAlloc(u8, .@"4", total_bytes);
+            errdefer allocator.free(bytes);
+            @memset(bytes, 0);
+
+            // Header: Version=1 (bits 0..2), Flags=0 (bits 3..7), FrameReg=RBP(5), FrameOffset=0.
+            bytes[0] = 0x01;
+            bytes[1] = prolog_size;
+            bytes[2] = @intCast(count);
+            bytes[3] = 0x05;
+
+            // Microsoft x64 ABI requires UNWIND_CODE entries in descending CodeOffset order.
+            for (0..count) |i| {
+                const src = ascending[count - 1 - i];
+                bytes[4 + i * 2] = src.code_offset;
+                bytes[4 + i * 2 + 1] = @as(u8, src.op) | (@as(u8, src.info) << 4);
+            }
+
+            return .{
+                .bytes = bytes,
+                .prolog_size = prolog_size,
+                .code_count = @intCast(count),
+            };
+        },
+    }
+}
+
+/// Build a `WindowsX64RuntimeFunction` RVA record relative to `base_address`.
+/// Validates that code and `UNWIND_INFO` offsets lie within `[base_address, base_address + 4 GiB)`.
+pub fn buildWindowsX64RuntimeFunction(
+    base_address: usize,
+    code_start: usize,
+    code_len: usize,
+    unwind_info_address: usize,
+) error{NativeUnwindInfoTooLarge}!WindowsX64RuntimeFunction {
+    if (code_start < base_address or unwind_info_address < base_address or code_len == 0)
+        return error.NativeUnwindInfoTooLarge;
+    const begin_delta = code_start - base_address;
+    const end_delta = std.math.add(usize, begin_delta, code_len) catch return error.NativeUnwindInfoTooLarge;
+    const unwind_delta = unwind_info_address - base_address;
+    return .{
+        .begin_address = std.math.cast(u32, begin_delta) orelse return error.NativeUnwindInfoTooLarge,
+        .end_address = std.math.cast(u32, end_delta) orelse return error.NativeUnwindInfoTooLarge,
+        .unwind_data = std.math.cast(u32, unwind_delta) orelse return error.NativeUnwindInfoTooLarge,
+    };
+}
+
+/// Dynamic Windows x64 SEH function-table registration handle (`RtlAddFunctionTable` /
+/// `RtlDeleteFunctionTable`). On non-Windows or non-x86_64 hosts, `register` cleanly
+/// returns `null` while `encodeWindowsX64UnwindInfo` and `buildWindowsX64RuntimeFunction`
+/// remain testable everywhere.
+pub const WindowsX64TableRegistration = struct {
+    entry: *WindowsX64RuntimeFunction,
+
+    const win_x64 = builtin.os.tag == .windows and builtin.cpu.arch == .x86_64;
+
+    const WinApi = if (win_x64) struct {
+        extern "kernel32" fn RtlAddFunctionTable(
+            function_table: [*]WindowsX64RuntimeFunction,
+            entry_count: u32,
+            base_address: u64,
+        ) callconv(.winapi) u8;
+        extern "kernel32" fn RtlDeleteFunctionTable(
+            function_table: [*]WindowsX64RuntimeFunction,
+        ) callconv(.winapi) u8;
+    } else struct {};
+
+    pub fn register(
+        allocator: std.mem.Allocator,
+        base_address: usize,
+        code_start: usize,
+        code_len: usize,
+        unwind_info_address: usize,
+    ) (std.mem.Allocator.Error || error{ NativeUnwindInfoTooLarge, NativeCodePublicationFailed })!?WindowsX64TableRegistration {
+        if (!win_x64) return null;
+        const entry = try allocator.create(WindowsX64RuntimeFunction);
+        errdefer allocator.destroy(entry);
+        entry.* = try buildWindowsX64RuntimeFunction(base_address, code_start, code_len, unwind_info_address);
+        if (WinApi.RtlAddFunctionTable(@ptrCast(entry), 1, @intCast(base_address)) == 0) {
+            return error.NativeCodePublicationFailed;
+        }
+        return .{ .entry = entry };
+    }
+
+    pub fn deinit(self: *WindowsX64TableRegistration, allocator: std.mem.Allocator) void {
+        if (win_x64) {
+            _ = WinApi.RtlDeleteFunctionTable(@ptrCast(self.entry));
+        }
+        allocator.destroy(self.entry);
+    }
+};
 
 test "signal-safe registry returns exact caller-owned identity" {
     var code: [16]u8 = @splat(0);
@@ -580,4 +786,140 @@ test "signal-safe registry returns exact caller-owned identity" {
         .function_name = &function_buffer,
         .source_url = &source_buffer,
     })) == null);
+}
+
+test "x86-64 DWARF .eh_frame emits exact callee-saved GPR CFI and epilogue restores (#501 / #1198)" {
+    const alloc = std.testing.allocator;
+
+    // Synthetic optimize_x86_64 prologue with CET endbr64 + 5 saved GPRs (rbx, r12..r15) + sub rsp, 8 + epilogue:
+    const cet_opt_code = [_]u8{
+        0xf3, 0x0f, 0x1e, 0xfa, // endbr64 (0..4)
+        0x55, // push rbp (4..5)
+        0x48, 0x89, 0xe5, // mov rbp, rsp (5..8)
+        0x53, // push rbx (8..9)
+        0x41, 0x54, // push r12 (9..11)
+        0x41, 0x55, // push r13 (11..13)
+        0x41, 0x56, // push r14 (13..15)
+        0x41, 0x57, // push r15 (15..17)
+        0x48, 0x83, 0xec, 0x08, // sub rsp, 8 (17..21)
+        0x90, // body nop (21..22)
+        0x48, 0x83, 0xc4, 0x08, // add rsp, 8 (22..26)
+        0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, // pop r15..rbx (26..35)
+        0x5d, 0xc3, // pop rbp; ret (35..37)
+    };
+    const art = Artifact{
+        .kind = .wasm_optimizer,
+        .pc_start = @intFromPtr(&cet_opt_code),
+        .code = &cet_opt_code,
+        .symbol_name = "wasm_opt_x64_cet",
+        .function_name = "opt_fn",
+        .function_identity = 0x1198,
+        .script_id = 1,
+        .source_url = "opt.wasm",
+        .source_byte_offset = 0,
+        .source_line = 1,
+        .source_column = 1,
+        .unwind = .{ .x86_64_frame_pointer = .{ .epilogue_offset = 35, .saved_gpr_count = 5 } },
+    };
+
+    var eh = (try buildEhFrameForArch(alloc, .x86_64, art)) orelse return error.TestUnexpectedResult;
+    defer alloc.free(eh.bytes);
+    const cfi = eh.bytes[eh.fde_offset + 25 ..];
+
+    // Prologue CFI must advance past endbr64+push rbp (5), mov rbp,rsp (3),
+    // then record DW_CFA_offset for rbx(3)@CFA-24, r12(12)@CFA-32, r13(13)@CFA-40,
+    // r14(14)@CFA-48, r15(15)@CFA-56:
+    const expected_prologue = [_]u8{
+        0x45, // advance_loc 5 (endbr64 + push rbp)
+        0x0e, 0x10, // DW_CFA_def_cfa_offset 16
+        0x86, 0x02, // DW_CFA_offset rbp(6), 2 (CFA-16)
+        0x43, // advance_loc 3 (mov rbp, rsp)
+        0x0d, 0x06, // DW_CFA_def_cfa_register rbp(6)
+        0x41, 0x83, 0x03, // advance_loc 1; rbx(3) @ CFA-24
+        0x42, 0x8c, 0x04, // advance_loc 2; r12(12) @ CFA-32
+        0x42, 0x8d, 0x05, // advance_loc 2; r13(13) @ CFA-40
+        0x42, 0x8e, 0x06, // advance_loc 2; r14(14) @ CFA-48
+        0x42, 0x8f, 0x07, // advance_loc 2; r15(15) @ CFA-56
+        // Epilogue advance: return_offset(36) - current_pc(17) = 19 (0x40 | 19 = 0x53)
+        0x53,
+        0x0c, 0x07, 0x08, // DW_CFA_def_cfa rsp(7), 8
+        0x08, 0x06, // DW_CFA_same_value rbp(6)
+        0x08, 0x03, // DW_CFA_same_value rbx(3)
+        0x08, 0x0c, // DW_CFA_same_value r12(12)
+        0x08, 0x0d, // DW_CFA_same_value r13(13)
+        0x08, 0x0e, // DW_CFA_same_value r14(14)
+        0x08, 0x0f, // DW_CFA_same_value r15(15)
+    };
+    try std.testing.expectEqualSlices(u8, &expected_prologue, cfi[0..expected_prologue.len]);
+}
+
+test "Windows x64 SEH UNWIND_INFO and RUNTIME_FUNCTION encoding for baseline & optimizer prologues (#500 / #501 / #1198)" {
+    const alloc = std.testing.allocator;
+
+    // 1. optimize_x86_64 Win64 prologue (5 saved GPRs + sub rsp, 8):
+    const win_opt_code = [_]u8{
+        0x55, // push rbp (0..1)
+        0x48, 0x89, 0xe5, // mov rbp, rsp (1..4)
+        0x53, // push rbx (4..5)
+        0x41, 0x54, // push r12 (5..7)
+        0x41, 0x55, // push r13 (7..9)
+        0x41, 0x56, // push r14 (9..11)
+        0x41, 0x57, // push r15 (11..13)
+        0x48, 0x83, 0xec, 0x08, // sub rsp, 8 (13..17)
+        0x48, 0x83, 0xc4, 0x08, // add rsp, 8
+        0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b,
+        0x5d, 0xc3, // epilogue at 30..32
+    };
+    var opt_ui = (try encodeWindowsX64UnwindInfo(alloc, &win_opt_code, .{
+        .x86_64_frame_pointer = .{ .epilogue_offset = 30, .saved_gpr_count = 5 },
+    })) orelse return error.TestUnexpectedResult;
+    defer opt_ui.deinit(alloc);
+
+    try std.testing.expectEqual(@as(u8, 17), opt_ui.prolog_size);
+    try std.testing.expectEqual(@as(u8, 8), opt_ui.code_count);
+    const expected_opt = [_]u8{
+        0x01, 17, 8, 0x05, // Version=1, SizeOfProlog=17, CountOfCodes=8, FrameReg=RBP(5)
+        17, 0x02, // offset 17: UWOP_ALLOC_SMALL(2), info=0 (8 bytes)
+        13, 0xf0, // offset 13: UWOP_PUSH_NONVOL(0), R15(15)
+        11, 0xe0, // offset 11: UWOP_PUSH_NONVOL(0), R14(14)
+        9, 0xd0, // offset 9:  UWOP_PUSH_NONVOL(0), R13(13)
+        7, 0xc0, // offset 7:  UWOP_PUSH_NONVOL(0), R12(12)
+        5, 0x30, // offset 5:  UWOP_PUSH_NONVOL(0), RBX(3)
+        4, 0x03, // offset 4:  UWOP_SET_FPREG(3), info=0
+        1, 0x50, // offset 1:  UWOP_PUSH_NONVOL(0), RBP(5)
+    };
+    try std.testing.expectEqualSlices(u8, &expected_opt, opt_ui.bytes);
+
+    // 2. baseline_x86_64 Win64 prologue (2 saved GPRs: rbx, r12; no sub rsp, 8):
+    const win_base_code = [_]u8{
+        0x55, // push rbp (0..1)
+        0x48, 0x89, 0xe5, // mov rbp, rsp (1..4)
+        0x53, // push rbx (4..5)
+        0x41, 0x54, // push r12 (5..7)
+        0x41, 0x5c, 0x5b, // pop r12; pop rbx
+        0x5d, 0xc3, // epilogue at 10..12
+    };
+    var base_ui = (try encodeWindowsX64UnwindInfo(alloc, &win_base_code, .{
+        .x86_64_frame_pointer = .{ .epilogue_offset = 10, .saved_gpr_count = 2 },
+    })) orelse return error.TestUnexpectedResult;
+    defer base_ui.deinit(alloc);
+
+    try std.testing.expectEqual(@as(u8, 7), base_ui.prolog_size);
+    try std.testing.expectEqual(@as(u8, 4), base_ui.code_count);
+    const expected_base = [_]u8{
+        0x01, 7, 4, 0x05,
+        7, 0xc0, // R12
+        5, 0x30, // RBX
+        4, 0x03, // SET_FPREG
+        1, 0x50, // RBP
+    };
+    try std.testing.expectEqualSlices(u8, &expected_base, base_ui.bytes);
+
+    // 3. RUNTIME_FUNCTION RVA calculation & fail-closed range validation:
+    const rf = try buildWindowsX64RuntimeFunction(0x1000_0000, 0x1000_0040, win_opt_code.len, 0x1000_0100);
+    try std.testing.expectEqual(@as(u32, 0x40), rf.begin_address);
+    try std.testing.expectEqual(@as(u32, 0x40 + win_opt_code.len), rf.end_address);
+    try std.testing.expectEqual(@as(u32, 0x100), rf.unwind_data);
+    try std.testing.expectError(error.NativeUnwindInfoTooLarge, buildWindowsX64RuntimeFunction(0x2000, 0x1000, 16, 0x2100));
+    try std.testing.expectError(error.NativeCodePublicationFailed, encodeWindowsX64UnwindInfo(alloc, &win_base_code, .aarch64_leaf));
 }
