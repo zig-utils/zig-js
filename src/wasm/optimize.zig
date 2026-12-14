@@ -1,20 +1,24 @@
-//! Owned AArch64 optimizing WebAssembly compiler (#489 / #1155).
+//! Owned AArch64 optimizing WebAssembly compiler (#489 / #1155 / #1156).
 //!
-//! Compiles eligible integer/control/memory/global/direct-call Wasm functions
+//! Compiles eligible scalar numeric (`i32`/`i64`/`f32`/`f64`) Wasm functions
 //! directly to optimized AArch64 machine code using:
-//! - Callee-saved register allocation (`x21..x26`) for up to 6 scalar locals
+//! - Independent callee-saved register allocation for up to 6 integer locals
+//!   (`x21..x26`) AND up to 8 floating-point locals (`d8..d15`) simultaneously
 //! - Cached linear memory 0 base/length (`x27` = `mem0_base`, `x28` = `mem0_len`)
-//!   refreshed only across effectful calls
+//!   refreshed only across effectful calls / `memory.grow`
 //! - Per-block virtual operand stack with constant propagation/folding,
 //!   immediate ALU/shift lowering, power-of-2 multiply strength reduction,
-//!   lazy local-register aliasing (with write-barrier materialization), and
-//!   11-register scratch GPR allocation
-//! - Fused compare-and-branch (`CMP + B.<cond>`) for `if` and `br_if`
-//! - Direct ALU-to-local destination fusion (`op; local.set k`)
+//!   lazy GPR & FPR local-register aliasing (with write-barrier materialization),
+//!   11-register integer scratch pool (`x0..x7, x11..x13`), and 16-register FP
+//!   scratch pool (`d0..d7, d16..d23`)
+//! - Fused integer & float compare-and-branch (`CMP`/`FCMP + B.<cond>`) for `if`/`br_if`
+//! - Direct ALU/FP/load-to-local destination fusion (`op; local.set k`)
+//! - O(1)-stack `return_call`, `br_table`, `call_indirect`, and `memory.grow`
 //! - Zero-store cooperative checkpoint fast path (`LDR checkpoint_fn; CBZ`)
 //!
-//! Functions outside the optimizing subset transparently fall back to the
-//! baseline native compiler (`src/wasm/baseline.zig`) or portable interpreter
+//! Functions outside the optimizing subset (e.g. `v128`, atomics, multi-memory,
+//! memory64, Wasm GC/reference types) transparently fall back to the baseline
+//! native compiler (`src/wasm/baseline.zig`) or portable interpreter
 //! (`src/wasm/exec.zig`), keeping identical `EntryFn` ABI and trap semantics.
 
 const std = @import("std");
@@ -30,13 +34,21 @@ const TrapCode = baseline.TrapCode;
 const CompiledFunc = baseline.CompiledFunc;
 const EntryFn = baseline.EntryFn;
 
-const max_pinned_locals: u32 = 6; // x21..x26
+const max_pinned_gpr_locals: u32 = 6; // x21..x26
+const max_pinned_fpr_locals: u32 = 8; // d8..d15
 const max_frame_slots: usize = 3840;
 const max_code_bytes: usize = 512 * 1024;
 const scratch_pool = [_]u5{ 0, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13 };
 const scratch_mask_all: u32 = blk: {
     var m: u32 = 0;
     for (scratch_pool) |r| m |= (@as(u32, 1) << r);
+    break :blk m;
+};
+// Caller-saved FP scratch registers (`d28`/`d29` reserved as compiler temps).
+const fscratch_pool = [_]u5{ 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23 };
+const fscratch_mask_all: u32 = blk: {
+    var m: u32 = 0;
+    for (fscratch_pool) |r| m |= (@as(u32, 1) << r);
     break :blk m;
 };
 
@@ -49,13 +61,20 @@ pub const OptError = error{
     UnsupportedTarget,
 };
 
-fn isIntValType(vt: types.ValType) bool {
-    return vt == .i32 or vt == .i64;
+fn isScalarValType(vt: types.ValType) bool {
+    return switch (vt) {
+        .i32, .i64, .f32, .f64 => true,
+        else => false,
+    };
 }
 
-fn isIntFuncType(fty: types.FuncType) bool {
-    for (fty.params) |p| if (!isIntValType(p)) return false;
-    for (fty.results) |r| if (!isIntValType(r)) return false;
+fn isFloatValType(vt: types.ValType) bool {
+    return vt == .f32 or vt == .f64;
+}
+
+fn isScalarFuncType(fty: types.FuncType) bool {
+    for (fty.params) |p| if (!isScalarValType(p)) return false;
+    for (fty.results) |r| if (!isScalarValType(r)) return false;
     return true;
 }
 
@@ -99,52 +118,74 @@ const Eligibility = struct {
 /// without allocating an assembler or emitting partial code.
 fn checkEligibility(mod: *const types.Module, mem0_usable: bool, def_idx: u32) ?Eligibility {
     const fty = mod.funcTypeAt(mod.funcs[def_idx]) orelse return null;
-    if (!isIntFuncType(fty)) return null;
+    if (!isScalarFuncType(fty)) return null;
     const body = &mod.code[def_idx];
-    for (body.locals) |l| if (!isIntValType(l)) return null;
+    for (body.locals) |l| if (!isScalarValType(l)) return null;
 
     var elig = Eligibility{};
     for (body.instrs) |instr| {
         switch (instr.op) {
             .nop, .unreachable_, .else_, .end, .br, .br_if, .return_, .drop, .select,
             .local_get, .local_set, .local_tee,
-            .i32_const, .i64_const,
+            .i32_const, .i64_const, .f32_const, .f64_const,
             .i32_eqz, .i32_eq, .i32_ne, .i32_lt_s, .i32_lt_u, .i32_gt_s, .i32_gt_u, .i32_le_s, .i32_le_u, .i32_ge_s, .i32_ge_u,
             .i64_eqz, .i64_eq, .i64_ne, .i64_lt_s, .i64_lt_u, .i64_gt_s, .i64_gt_u, .i64_le_s, .i64_le_u, .i64_ge_s, .i64_ge_u,
+            .f32_eq, .f32_ne, .f32_lt, .f32_gt, .f32_le, .f32_ge,
+            .f64_eq, .f64_ne, .f64_lt, .f64_gt, .f64_le, .f64_ge,
             .i32_clz, .i32_ctz, .i32_popcnt,
             .i32_add, .i32_sub, .i32_mul, .i32_div_s, .i32_div_u, .i32_rem_s, .i32_rem_u,
             .i32_and, .i32_or, .i32_xor, .i32_shl, .i32_shr_s, .i32_shr_u, .i32_rotl, .i32_rotr,
             .i64_clz, .i64_ctz, .i64_popcnt,
             .i64_add, .i64_sub, .i64_mul, .i64_div_s, .i64_div_u, .i64_rem_s, .i64_rem_u,
             .i64_and, .i64_or, .i64_xor, .i64_shl, .i64_shr_s, .i64_shr_u, .i64_rotl, .i64_rotr,
+            .f32_abs, .f32_neg, .f32_ceil, .f32_floor, .f32_trunc, .f32_nearest, .f32_sqrt,
+            .f32_add, .f32_sub, .f32_mul, .f32_div, .f32_min, .f32_max, .f32_copysign,
+            .f64_abs, .f64_neg, .f64_ceil, .f64_floor, .f64_trunc, .f64_nearest, .f64_sqrt,
+            .f64_add, .f64_sub, .f64_mul, .f64_div, .f64_min, .f64_max, .f64_copysign,
             .i32_wrap_i64, .i64_extend_i32_s, .i64_extend_i32_u,
             .i32_extend8_s, .i32_extend16_s, .i64_extend8_s, .i64_extend16_s, .i64_extend32_s,
+            .i32_trunc_f32_s, .i32_trunc_f32_u, .i32_trunc_f64_s, .i32_trunc_f64_u,
+            .i64_trunc_f32_s, .i64_trunc_f32_u, .i64_trunc_f64_s, .i64_trunc_f64_u,
+            .i32_trunc_sat_f32_s, .i32_trunc_sat_f32_u, .i32_trunc_sat_f64_s, .i32_trunc_sat_f64_u,
+            .i64_trunc_sat_f32_s, .i64_trunc_sat_f32_u, .i64_trunc_sat_f64_s, .i64_trunc_sat_f64_u,
+            .f32_convert_i32_s, .f32_convert_i32_u, .f32_convert_i64_s, .f32_convert_i64_u,
+            .f64_convert_i32_s, .f64_convert_i32_u, .f64_convert_i64_s, .f64_convert_i64_u,
+            .f32_demote_f64, .f64_promote_f32,
+            .i32_reinterpret_f32, .i64_reinterpret_f64, .f32_reinterpret_i32, .f64_reinterpret_i64,
             => {},
+            .br_table => {
+                if (instr.imm.br_table.targets.len > 256) return null;
+            },
             .block, .loop, .if_ => {
                 const bt = instr.imm.block.type.funcType(mod) orelse return null;
-                if (!isIntFuncType(bt)) return null;
+                if (!isScalarFuncType(bt)) return null;
             },
-            .typed_select => if (!isIntValType(instr.imm.type)) return null,
+            .typed_select => if (!isScalarValType(instr.imm.type)) return null,
             .global_get, .global_set => {
                 const gvt = globalValType(mod, instr.imm.idx) orelse return null;
-                if (!isIntValType(gvt)) return null;
+                if (!isScalarValType(gvt)) return null;
             },
-            .i32_load, .i64_load,
+            .i32_load, .i64_load, .f32_load, .f64_load,
             .i32_load8_s, .i32_load8_u, .i32_load16_s, .i32_load16_u,
             .i64_load8_s, .i64_load8_u, .i64_load16_s, .i64_load16_u, .i64_load32_s, .i64_load32_u,
-            .i32_store, .i64_store, .i32_store8, .i32_store16, .i64_store8, .i64_store16, .i64_store32,
+            .i32_store, .i64_store, .f32_store, .f64_store,
+            .i32_store8, .i32_store16, .i64_store8, .i64_store16, .i64_store32,
             => {
                 if (!mem0_usable or instr.imm.memarg.memory_index != 0) return null;
                 elig.uses_mem0 = true;
             },
-            .memory_size => {
+            .memory_size, .memory_grow => {
                 const mem_idx: u32 = if (mod.features.multi_memory) instr.imm.idx else 0;
                 if (!mem0_usable or mem_idx != 0) return null;
                 elig.uses_mem0 = true;
             },
-            .call => {
+            .call, .return_call => {
                 const cty = funcTypeAtIndex(mod, instr.imm.idx) orelse return null;
-                if (!isIntFuncType(cty)) return null;
+                if (!isScalarFuncType(cty)) return null;
+            },
+            .call_indirect => {
+                const cty = mod.funcTypeAt(instr.imm.call_indirect.type_index) orelse return null;
+                if (!isScalarFuncType(cty)) return null;
             },
             else => return null,
         }
@@ -152,12 +193,22 @@ fn checkEligibility(mod: *const types.Module, mem0_usable: bool, def_idx: u32) ?
     return elig;
 }
 
+const LocalLoc = union(enum) {
+    gpr: u5, // callee-saved x21..x26
+    fpr: u5, // callee-saved d8..d15
+    frame: u32, // [x20 + local_idx * 8]
+};
+
 const VItem = union(enum) {
     const_u64: u64,
-    /// Lazy alias of pinned local `0..5` residing in callee-saved register `21 + idx`.
+    /// Lazy alias of pinned integer local `local_idx` in GPR `x21..x26`.
     local_reg: u32,
-    /// Allocated scratch register from `scratch_pool`.
+    /// Lazy alias of pinned float local `local_idx` in FPR `d8..d15`.
+    flocal_reg: u32,
+    /// Allocated integer scratch register from `scratch_pool`.
     reg: u5,
+    /// Allocated FP scratch register from `fscratch_pool` (f32 has upper 32 bits zero).
+    freg: u5,
     /// Value residing in frame slot `total_locals + slot`.
     spill: u32,
 };
@@ -200,24 +251,32 @@ const OptCompiler = struct {
     param_count: u32,
     result_count: u32,
     total_locals: u32,
-    pinned_locals: u32,
+    local_locs: []LocalLoc,
+    pinned_gpr_count: u32,
+    pinned_fpr_count: u32,
     uses_mem0: bool,
     frame_slots: u32,
     has_calls: bool,
     has_loops: bool = false,
+    body_start_offset: usize = 0,
 
     vstack: std.ArrayListUnmanaged(VItem) = .empty,
     reg_used: u32 = 0,
+    freg_used: u32 = 0,
     control: std.ArrayListUnmanaged(ControlFrame) = .empty,
     trap_branches: std.ArrayListUnmanaged(TrapBranch) = .empty,
     return_branches: std.ArrayListUnmanaged(usize) = .empty,
     shared_epilogue_branches: std.ArrayListUnmanaged(usize) = .empty,
-    /// Pairs of callee-saved registers above (x19, x20):
-    /// pair 0 = (x21, x22), pair 1 = (x23, x24), pair 2 = (x25, x26), pair 3 = (x27, x28).
+    shared_epilogue_uncond_branches: std.ArrayListUnmanaged(usize) = .empty,
+    /// Callee-saved GPR pairs above (x19, x20) and FP pairs (d8..d15):
     save_pair_21_22: bool = false,
     save_pair_23_24: bool = false,
     save_pair_25_26: bool = false,
     save_pair_27_28: bool = false,
+    save_fpair_8_9: bool = false,
+    save_fpair_10_11: bool = false,
+    save_fpair_12_13: bool = false,
+    save_fpair_14_15: bool = false,
 
     fn deinit(self: *OptCompiler) void {
         for (self.control.items) |*f| f.deinit(self.allocator);
@@ -226,6 +285,7 @@ const OptCompiler = struct {
         self.trap_branches.deinit(self.allocator);
         self.return_branches.deinit(self.allocator);
         self.shared_epilogue_branches.deinit(self.allocator);
+        self.shared_epilogue_uncond_branches.deinit(self.allocator);
         self.asm_.deinit();
     }
 
@@ -234,8 +294,12 @@ const OptCompiler = struct {
         try self.asm_.emit32(inst);
     }
 
-    inline fn pinnedReg(local_idx: u32) u5 {
-        return @intCast(21 + local_idx);
+    inline fn pinnedGpr(self: *const OptCompiler, local_idx: u32) u5 {
+        return self.local_locs[local_idx].gpr;
+    }
+
+    inline fn pinnedFpr(self: *const OptCompiler, local_idx: u32) u5 {
+        return self.local_locs[local_idx].fpr;
     }
 
     fn slotByteOffset(slot_idx: u32) OptError!u15 {
@@ -254,6 +318,36 @@ const OptCompiler = struct {
         self.asm_.store64(rs, 20, off) catch return error.FrameTooLarge;
     }
 
+    fn loadFrameFloat64(self: *OptCompiler, fd: u5, slot_idx: u32) OptError!void {
+        const off = try slotByteOffset(slot_idx);
+        self.asm_.loadFloat64(fd, 20, off) catch return error.FrameTooLarge;
+    }
+
+    fn storeFrameFloat64(self: *OptCompiler, fs: u5, slot_idx: u32) OptError!void {
+        const off = try slotByteOffset(slot_idx);
+        self.asm_.storeFloat64(fs, 20, off) catch return error.FrameTooLarge;
+    }
+
+    fn emitFmovSFromW(self: *OptCompiler, fd: u5, rn: u5) OptError!void {
+        try self.emit32(0x1e27_0000 | (@as(u32, rn) << 5) | fd);
+    }
+
+    fn emitFmovWFromS(self: *OptCompiler, rd: u5, fn_: u5) OptError!void {
+        try self.emit32(0x1e26_0000 | (@as(u32, fn_) << 5) | rd);
+    }
+
+    fn emitFmovD(self: *OptCompiler, fd: u5, fn_: u5) OptError!void {
+        try self.emit32(0x1e60_4000 | (@as(u32, fn_) << 5) | fd);
+    }
+
+    fn emitFcmp32(self: *OptCompiler, fn_: u5, fm: u5) OptError!void {
+        try self.emit32(0x1e20_2000 | (@as(u32, fm) << 16) | (@as(u32, fn_) << 5));
+    }
+
+    fn emitFcsel64(self: *OptCompiler, fd: u5, fn_: u5, fm: u5, cond: Condition) OptError!void {
+        try self.emit32(0x1e60_0c00 | (@as(u32, fm) << 16) | (@as(u32, @intFromEnum(cond)) << 12) | (@as(u32, fn_) << 5) | fd);
+    }
+
     fn loadCtxU32(self: *OptCompiler, wt: u5, byte_off: u14) OptError!void {
         try self.emit32(0xb940_0000 | (@as(u32, byte_off >> 2) << 10) | (19 << 5) | wt);
     }
@@ -266,8 +360,16 @@ const OptCompiler = struct {
         return (scratch_mask_all & (@as(u32, 1) << r)) != 0;
     }
 
+    inline fn isFScratch(r: u5) bool {
+        return (fscratch_mask_all & (@as(u32, 1) << r)) != 0;
+    }
+
     fn freeReg(self: *OptCompiler, r: u5) void {
         if (isScratch(r)) self.reg_used &= ~(@as(u32, 1) << r);
+    }
+
+    fn freeFReg(self: *OptCompiler, r: u5) void {
+        if (isFScratch(r)) self.freg_used &= ~(@as(u32, 1) << r);
     }
 
     fn allocReg(self: *OptCompiler) OptError!u5 {
@@ -278,11 +380,29 @@ const OptCompiler = struct {
                 return r;
             }
         }
-        // Spill the oldest live `.reg` item on vstack to its frame slot and reuse its register.
         for (self.vstack.items, 0..) |*item, idx| {
             if (item.* == .reg) {
                 const r = item.reg;
                 try self.storeFrameSlot(r, self.total_locals + @as(u32, @intCast(idx)));
+                item.* = .{ .spill = @intCast(idx) };
+                return r;
+            }
+        }
+        return error.FrameTooLarge;
+    }
+
+    fn allocFReg(self: *OptCompiler) OptError!u5 {
+        for (fscratch_pool) |r| {
+            const bit = @as(u32, 1) << r;
+            if ((self.freg_used & bit) == 0) {
+                self.freg_used |= bit;
+                return r;
+            }
+        }
+        for (self.vstack.items, 0..) |*item, idx| {
+            if (item.* == .freg) {
+                const r = item.freg;
+                try self.storeFrameFloat64(r, self.total_locals + @as(u32, @intCast(idx)));
                 item.* = .{ .spill = @intCast(idx) };
                 return r;
             }
@@ -332,9 +452,8 @@ const OptCompiler = struct {
         try self.asm_.subtractImmediate32(10, 10, 1);
         try self.storeCtxU32(10, @offsetOf(RuntimeContext, "checkpoint_countdown"));
         const skip_call = try self.asm_.branchNotZero32Placeholder(10);
-        // Cold path: flush live scratch registers? No — caller must only invoke
-        // emitCheckpointCheck when vstack scratch regs are empty (loop backedge / call)!
-        std.debug.assert(self.reg_used == 0);
+        // Cold path: caller must only invoke emitCheckpointCheck when scratch regs are empty.
+        std.debug.assert(self.reg_used == 0 and self.freg_used == 0);
         try self.asm_.movImmediate32(10, 256);
         try self.storeCtxU32(10, @offsetOf(RuntimeContext, "checkpoint_countdown"));
         self.asm_.load64(0, 19, @offsetOf(RuntimeContext, "checkpoint_ctx")) catch return error.FrameTooLarge;
@@ -347,23 +466,37 @@ const OptCompiler = struct {
     }
 
     /// Ensure no item on `vstack` lazily references pinned local `local_idx`
-    /// before overwriting `x_(21 + local_idx)`.
+    /// before overwriting its callee-saved GPR or FPR.
     fn materializeLocalAliases(self: *OptCompiler, local_idx: u32) OptError!void {
         for (self.vstack.items) |*item| {
             if (item.* == .local_reg and item.local_reg == local_idx) {
                 const r = try self.allocReg();
-                try self.asm_.moveRegister64(r, pinnedReg(local_idx));
+                try self.asm_.moveRegister64(r, self.pinnedGpr(local_idx));
                 item.* = .{ .reg = r };
+            } else if (item.* == .flocal_reg and item.flocal_reg == local_idx) {
+                const fr = try self.allocFReg();
+                try self.emitFmovD(fr, self.pinnedFpr(local_idx));
+                item.* = .{ .freg = fr };
             }
         }
     }
 
-    /// Materialize a `VItem` into a readable register (without mutating its value).
-    /// Returns `{ reg, owned }` where `owned == true` means caller must `freeReg(reg)`.
+    /// Materialize any `VItem` into a readable GPR (`owned == true` -> caller calls `freeReg`).
     fn materializeRead(self: *OptCompiler, item: VItem) OptError!struct { reg: u5, owned: bool } {
         return switch (item) {
             .reg => |r| .{ .reg = r, .owned = true },
-            .local_reg => |idx| .{ .reg = pinnedReg(idx), .owned = false },
+            .local_reg => |idx| .{ .reg = self.pinnedGpr(idx), .owned = false },
+            .freg => |fr| blk: {
+                const r = try self.allocReg();
+                try self.asm_.moveRegisterFromFloat64(r, fr);
+                self.freeFReg(fr);
+                break :blk .{ .reg = r, .owned = true };
+            },
+            .flocal_reg => |idx| blk: {
+                const r = try self.allocReg();
+                try self.asm_.moveRegisterFromFloat64(r, self.pinnedFpr(idx));
+                break :blk .{ .reg = r, .owned = true };
+            },
             .const_u64 => |val| blk: {
                 const r = try self.allocReg();
                 try self.asm_.movImmediate64(r, val);
@@ -377,8 +510,42 @@ const OptCompiler = struct {
         };
     }
 
-    /// Materialize a `VItem` into a specific target register `dst` (e.g. `x9` or `x21+k`),
-    /// releasing any owned scratch register on `item`.
+    /// Materialize any `VItem` into a readable FPR (`owned == true` -> caller calls `freeFReg`).
+    fn materializeReadFloat(self: *OptCompiler, item: VItem) OptError!struct { reg: u5, owned: bool } {
+        return switch (item) {
+            .freg => |fr| .{ .reg = fr, .owned = true },
+            .flocal_reg => |idx| .{ .reg = self.pinnedFpr(idx), .owned = false },
+            .reg => |r| blk: {
+                const fr = try self.allocFReg();
+                try self.asm_.moveFloatFromRegister64(fr, r);
+                self.freeReg(r);
+                break :blk .{ .reg = fr, .owned = true };
+            },
+            .local_reg => |idx| blk: {
+                const fr = try self.allocFReg();
+                try self.asm_.moveFloatFromRegister64(fr, self.pinnedGpr(idx));
+                break :blk .{ .reg = fr, .owned = true };
+            },
+            .const_u64 => |val| blk: {
+                const fr = try self.allocFReg();
+                if (val == 0) {
+                    // FMOV Dd, XZR
+                    try self.emit32(@as(u32, 0x9e67_03e0) | fr);
+                } else {
+                    try self.asm_.movImmediate64(9, val);
+                    try self.asm_.moveFloatFromRegister64(fr, 9);
+                }
+                break :blk .{ .reg = fr, .owned = true };
+            },
+            .spill => |slot| blk: {
+                const fr = try self.allocFReg();
+                try self.loadFrameFloat64(fr, self.total_locals + slot);
+                break :blk .{ .reg = fr, .owned = true };
+            },
+        };
+    }
+
+    /// Materialize any `VItem` into a specific target GPR `dst`, releasing owned scratch reg.
     fn materializeInto(self: *OptCompiler, item: VItem, dst: u5) OptError!void {
         switch (item) {
             .reg => |r| {
@@ -386,11 +553,48 @@ const OptCompiler = struct {
                 self.freeReg(r);
             },
             .local_reg => |idx| {
-                const src = pinnedReg(idx);
+                const src = self.pinnedGpr(idx);
                 if (src != dst) try self.asm_.moveRegister64(dst, src);
+            },
+            .freg => |fr| {
+                try self.asm_.moveRegisterFromFloat64(dst, fr);
+                self.freeFReg(fr);
+            },
+            .flocal_reg => |idx| {
+                try self.asm_.moveRegisterFromFloat64(dst, self.pinnedFpr(idx));
             },
             .const_u64 => |val| try self.asm_.movImmediate64(dst, val),
             .spill => |slot| try self.loadFrameSlot(dst, self.total_locals + slot),
+        }
+    }
+
+    /// Materialize any `VItem` into a specific target FPR `dst`, releasing owned scratch reg.
+    fn materializeIntoFloat(self: *OptCompiler, item: VItem, dst: u5) OptError!void {
+        switch (item) {
+            .freg => |fr| {
+                if (fr != dst) try self.emitFmovD(dst, fr);
+                self.freeFReg(fr);
+            },
+            .flocal_reg => |idx| {
+                const src = self.pinnedFpr(idx);
+                if (src != dst) try self.emitFmovD(dst, src);
+            },
+            .reg => |r| {
+                try self.asm_.moveFloatFromRegister64(dst, r);
+                self.freeReg(r);
+            },
+            .local_reg => |idx| {
+                try self.asm_.moveFloatFromRegister64(dst, self.pinnedGpr(idx));
+            },
+            .const_u64 => |val| {
+                if (val == 0) {
+                    try self.emit32(@as(u32, 0x9e67_03e0) | dst);
+                } else {
+                    try self.asm_.movImmediate64(9, val);
+                    try self.asm_.moveFloatFromRegister64(dst, 9);
+                }
+            },
+            .spill => |slot| try self.loadFrameFloat64(dst, self.total_locals + slot),
         }
     }
 
@@ -413,7 +617,16 @@ const OptCompiler = struct {
                     item.* = .{ .spill = slot };
                 },
                 .local_reg => |lidx| {
-                    try self.storeFrameSlot(pinnedReg(lidx), self.total_locals + slot);
+                    try self.storeFrameSlot(self.pinnedGpr(lidx), self.total_locals + slot);
+                    item.* = .{ .spill = slot };
+                },
+                .freg => |fr| {
+                    try self.storeFrameFloat64(fr, self.total_locals + slot);
+                    self.freeFReg(fr);
+                    item.* = .{ .spill = slot };
+                },
+                .flocal_reg => |lidx| {
+                    try self.storeFrameFloat64(self.pinnedFpr(lidx), self.total_locals + slot);
                     item.* = .{ .spill = slot };
                 },
                 .const_u64 => |val| {
@@ -427,11 +640,12 @@ const OptCompiler = struct {
 
     fn flushAll(self: *OptCompiler) OptError!void {
         try self.flushPrefix(self.vstack.items.len);
-        std.debug.assert(self.reg_used == 0);
+        std.debug.assert(self.reg_used == 0 and self.freg_used == 0);
     }
 
     fn clearVStackToSpills(self: *OptCompiler, count: u32) OptError!void {
         self.reg_used = 0;
+        self.freg_used = 0;
         self.vstack.items.len = 0;
         var i: u32 = 0;
         while (i < count) : (i += 1) {
@@ -483,6 +697,7 @@ const OptCompiler = struct {
         if (target.kind == .loop) {
             // Release all live regs before checkpoint check (we are unconditionally jumping!).
             self.reg_used = 0;
+            self.freg_used = 0;
             try self.emitCheckpointCheck();
             const br_at = try self.asm_.branchPlaceholder();
             self.asm_.patchBranch(br_at, target.loop_start) catch return error.CodeTooLarge;
@@ -562,6 +777,42 @@ const OptCompiler = struct {
                     else => unreachable,
                 };
             },
+            .f32_eq, .f32_ne, .f32_lt, .f32_gt, .f32_le, .f32_ge => {
+                const b = self.popItem();
+                const a = self.popItem();
+                const ar = try self.materializeReadFloat(a);
+                defer if (ar.owned) self.freeFReg(ar.reg);
+                const br = try self.materializeReadFloat(b);
+                defer if (br.owned) self.freeFReg(br.reg);
+                try self.emitFcmp32(ar.reg, br.reg);
+                return switch (cmp_op) {
+                    .f32_eq => .eq,
+                    .f32_ne => .ne,
+                    .f32_lt => .mi,
+                    .f32_gt => .gt,
+                    .f32_le => .ls,
+                    .f32_ge => .ge,
+                    else => unreachable,
+                };
+            },
+            .f64_eq, .f64_ne, .f64_lt, .f64_gt, .f64_le, .f64_ge => {
+                const b = self.popItem();
+                const a = self.popItem();
+                const ar = try self.materializeReadFloat(a);
+                defer if (ar.owned) self.freeFReg(ar.reg);
+                const br = try self.materializeReadFloat(b);
+                defer if (br.owned) self.freeFReg(br.reg);
+                try self.asm_.compareFloat64(ar.reg, br.reg);
+                return switch (cmp_op) {
+                    .f64_eq => .eq,
+                    .f64_ne => .ne,
+                    .f64_lt => .mi,
+                    .f64_gt => .gt,
+                    .f64_le => .ls,
+                    .f64_ge => .ge,
+                    else => unreachable,
+                };
+            },
             else => unreachable,
         }
     }
@@ -574,6 +825,8 @@ const OptCompiler = struct {
         return switch (op) {
             .i32_eqz, .i32_eq, .i32_ne, .i32_lt_s, .i32_lt_u, .i32_gt_s, .i32_gt_u, .i32_le_s, .i32_le_u, .i32_ge_s, .i32_ge_u,
             .i64_eqz, .i64_eq, .i64_ne, .i64_lt_s, .i64_lt_u, .i64_gt_s, .i64_gt_u, .i64_le_s, .i64_le_u, .i64_ge_s, .i64_ge_u,
+            .f32_eq, .f32_ne, .f32_lt, .f32_gt, .f32_le, .f32_ge,
+            .f64_eq, .f64_ne, .f64_lt, .f64_gt, .f64_le, .f64_ge,
             => true,
             else => false,
         };
@@ -583,14 +836,22 @@ const OptCompiler = struct {
         return if (op == .i32_eqz or op == .i64_eqz) 1 else 2;
     }
 
-    /// Check if `pc + 1` is `local.set k` targeting a pinned local `k < pinned_locals`.
-    /// When true, materializes any other stack aliases of `k` and returns `k` so the
-    /// ALU op can write directly into `x_(21 + k)` with zero extra `MOV`!
+    /// Check if `pc + 1` is `local.set k` targeting a pinned GPR local `k`.
     fn tryFuseDestLocal(self: *OptCompiler, instrs: []const types.Instr, pc: usize) OptError!?u32 {
         if (pc + 1 >= instrs.len) return null;
         if (instrs[pc + 1].op != .local_set) return null;
         const k = instrs[pc + 1].imm.idx;
-        if (k >= self.pinned_locals) return null;
+        if (k >= self.local_locs.len or self.local_locs[k] != .gpr) return null;
+        try self.materializeLocalAliases(k);
+        return k;
+    }
+
+    /// Check if `pc + 1` is `local.set k` targeting a pinned FPR local `k`.
+    fn tryFuseDestFloatLocal(self: *OptCompiler, instrs: []const types.Instr, pc: usize) OptError!?u32 {
+        if (pc + 1 >= instrs.len) return null;
+        if (instrs[pc + 1].op != .local_set) return null;
+        const k = instrs[pc + 1].imm.idx;
+        if (k >= self.local_locs.len or self.local_locs[k] != .fpr) return null;
         try self.materializeLocalAliases(k);
         return k;
     }
@@ -629,7 +890,7 @@ const OptCompiler = struct {
     fn emitMem0Load(self: *OptCompiler, memarg: types.Instr.MemArg, access_size: u64, ldr_base: u32, instrs: []const types.Instr, pc: *usize) OptError!void {
         try self.emitMem0BoundsCheck(memarg, access_size);
         if (try self.tryFuseDestLocal(instrs, pc.*)) |k| {
-            const rd = pinnedReg(k);
+            const rd = self.pinnedGpr(k);
             // LDR* {Wd|Xd}, [X27, X9]
             try self.emit32(ldr_base | (9 << 16) | (27 << 5) | rd);
             pc.* += 1;
@@ -638,6 +899,19 @@ const OptCompiler = struct {
         const rd = try self.allocReg();
         try self.emit32(ldr_base | (9 << 16) | (27 << 5) | rd);
         try self.pushItem(.{ .reg = rd });
+    }
+
+    fn emitMem0FloatLoad(self: *OptCompiler, memarg: types.Instr.MemArg, access_size: u64, ldr_base: u32, instrs: []const types.Instr, pc: *usize) OptError!void {
+        try self.emitMem0BoundsCheck(memarg, access_size);
+        if (try self.tryFuseDestFloatLocal(instrs, pc.*)) |k| {
+            const fd = self.pinnedFpr(k);
+            try self.emit32(ldr_base | (9 << 16) | (27 << 5) | fd);
+            pc.* += 1;
+            return;
+        }
+        const fd = try self.allocFReg();
+        try self.emit32(ldr_base | (9 << 16) | (27 << 5) | fd);
+        try self.pushItem(.{ .freg = fd });
     }
 
     fn emitMem0Store(self: *OptCompiler, memarg: types.Instr.MemArg, access_size: u64, str_base: u32) OptError!void {
@@ -649,7 +923,20 @@ const OptCompiler = struct {
         try self.emit32(str_base | (9 << 16) | (27 << 5) | vr.reg);
     }
 
+    fn emitMem0FloatStore(self: *OptCompiler, memarg: types.Instr.MemArg, access_size: u64, str_base: u32) OptError!void {
+        const val_item = self.popItem();
+        const vr = try self.materializeReadFloat(val_item);
+        defer if (vr.owned) self.freeFReg(vr.reg);
+        try self.emitMem0BoundsCheck(memarg, access_size);
+        // STR {Sv|Dv}, [X27, X9]
+        try self.emit32(str_base | (9 << 16) | (27 << 5) | vr.reg);
+    }
+
     fn emitRestoreCalleeSaved(self: *OptCompiler) OptError!void {
+        if (self.save_fpair_14_15) try self.asm_.popFloatPair64(14, 15);
+        if (self.save_fpair_12_13) try self.asm_.popFloatPair64(12, 13);
+        if (self.save_fpair_10_11) try self.asm_.popFloatPair64(10, 11);
+        if (self.save_fpair_8_9) try self.asm_.popFloatPair64(8, 9);
         if (self.save_pair_27_28) try self.asm_.popPair(27, 28);
         if (self.save_pair_25_26) try self.asm_.popPair(25, 26);
         if (self.save_pair_23_24) try self.asm_.popPair(23, 24);
@@ -660,12 +947,16 @@ const OptCompiler = struct {
 
     fn compile(self: *OptCompiler) OptError!CompiledFunc {
         const body = &self.mod.code[self.def_idx];
-        self.save_pair_21_22 = self.pinned_locals >= 1;
-        self.save_pair_23_24 = self.pinned_locals >= 3;
-        self.save_pair_25_26 = self.pinned_locals >= 5;
+        self.save_pair_21_22 = self.pinned_gpr_count >= 1;
+        self.save_pair_23_24 = self.pinned_gpr_count >= 3;
+        self.save_pair_25_26 = self.pinned_gpr_count >= 5;
         self.save_pair_27_28 = self.uses_mem0;
+        self.save_fpair_8_9 = self.pinned_fpr_count >= 1;
+        self.save_fpair_10_11 = self.pinned_fpr_count >= 3;
+        self.save_fpair_12_13 = self.pinned_fpr_count >= 5;
+        self.save_fpair_14_15 = self.pinned_fpr_count >= 7;
 
-        // Prologue: save fp/lr, x19/x20, and only the callee-saved pairs we use.
+        // Prologue: save fp/lr, x19/x20, and only the callee-saved GPR & FP pairs we use.
         try self.asm_.pushPair(29, 30);
         try self.asm_.establishFramePointer();
         try self.asm_.pushPair(19, 20);
@@ -673,6 +964,10 @@ const OptCompiler = struct {
         if (self.save_pair_23_24) try self.asm_.pushPair(23, 24);
         if (self.save_pair_25_26) try self.asm_.pushPair(25, 26);
         if (self.save_pair_27_28) try self.asm_.pushPair(27, 28);
+        if (self.save_fpair_8_9) try self.asm_.pushFloatPair64(8, 9);
+        if (self.save_fpair_10_11) try self.asm_.pushFloatPair64(10, 11);
+        if (self.save_fpair_12_13) try self.asm_.pushFloatPair64(12, 13);
+        if (self.save_fpair_14_15) try self.asm_.pushFloatPair64(14, 15);
 
         try self.asm_.moveRegister64(19, 0); // x19 = ctx
         try self.asm_.moveRegister64(20, 1); // x20 = frame_base
@@ -695,20 +990,40 @@ const OptCompiler = struct {
             self.asm_.load64(28, 19, @offsetOf(RuntimeContext, "mem0_len")) catch return error.FrameTooLarge;
         }
 
-        // Load pinned params into x21.. and zero-initialize non-parameter locals.
-        var idx: u32 = 0;
-        while (idx < self.pinned_locals) : (idx += 1) {
-            if (idx < self.param_count) {
-                try self.loadFrameSlot(pinnedReg(idx), idx);
-            } else {
-                try self.asm_.movImmediate64(pinnedReg(idx), 0);
+        // Self tail-call entry point (reloads pinned params & re-zeros non-param locals in O(1) stack).
+        self.body_start_offset = self.asm_.position();
+
+        var need_zero_reg = false;
+        for (self.local_locs, 0..) |loc, i| {
+            const idx: u32 = @intCast(i);
+            switch (loc) {
+                .gpr => |r| {
+                    if (idx < self.param_count) {
+                        try self.loadFrameSlot(r, idx);
+                    } else {
+                        try self.asm_.movImmediate64(r, 0);
+                    }
+                },
+                .fpr => |fr| {
+                    if (idx < self.param_count) {
+                        try self.loadFrameFloat64(fr, idx);
+                    } else {
+                        // FMOV Dd, XZR
+                        try self.emit32(@as(u32, 0x9e67_03e0) | fr);
+                    }
+                },
+                .frame => {
+                    if (idx >= self.param_count) need_zero_reg = true;
+                },
             }
         }
-        if (self.total_locals > @max(self.param_count, self.pinned_locals)) {
+        if (need_zero_reg) {
             try self.asm_.movImmediate64(9, 0);
-            var sidx = @max(self.param_count, self.pinned_locals);
-            while (sidx < self.total_locals) : (sidx += 1) {
-                try self.storeFrameSlot(9, sidx);
+            for (self.local_locs, 0..) |loc, i| {
+                const idx: u32 = @intCast(i);
+                if (loc == .frame and idx >= self.param_count) {
+                    try self.storeFrameSlot(9, idx);
+                }
             }
         }
 
@@ -733,6 +1048,9 @@ const OptCompiler = struct {
         const shared_epilogue = self.asm_.position();
         for (self.shared_epilogue_branches.items) |br_at| {
             self.asm_.patchCompareBranch(br_at, shared_epilogue) catch return error.CodeTooLarge;
+        }
+        for (self.shared_epilogue_uncond_branches.items) |br_at| {
+            self.asm_.patchBranch(br_at, shared_epilogue) catch return error.CodeTooLarge;
         }
         try self.emitRestoreCalleeSaved();
         try self.asm_.ret();
@@ -828,7 +1146,7 @@ const OptCompiler = struct {
                 // Flush items below the compared operands BEFORE branching!
                 try self.flushPrefix(self.vstack.items.len - arity);
                 const cond = try self.emitCompareFlags(instr.op);
-                std.debug.assert(self.reg_used == 0);
+                std.debug.assert(self.reg_used == 0 and self.freg_used == 0);
                 const bt = next.imm.block.type.funcType(self.mod) orelse return error.Ineligible;
                 const base_sp: u32 = @intCast(self.vstack.items.len - bt.params.len);
                 const false_br = try self.asm_.branchConditionPlaceholder(invertCond(cond));
@@ -851,7 +1169,7 @@ const OptCompiler = struct {
                     // Flush items below the compared operands BEFORE the conditional branch!
                     try self.flushPrefix(self.vstack.items.len - arity);
                     const cond = try self.emitCompareFlags(instr.op);
-                    std.debug.assert(self.reg_used == 0);
+                    std.debug.assert(self.reg_used == 0 and self.freg_used == 0);
                     const skip = try self.asm_.branchConditionPlaceholder(invertCond(cond));
                     if (target.kind == .loop) {
                         try self.emitCheckpointCheck();
@@ -875,6 +1193,7 @@ const OptCompiler = struct {
             .nop => {},
             .unreachable_ => {
                 self.reg_used = 0;
+                self.freg_used = 0;
                 try self.emitTrap(.unreachable_trap);
                 self.currentFrame().is_unreachable = true;
             },
@@ -933,6 +1252,7 @@ const OptCompiler = struct {
             .br => {
                 try self.emitBranchValuesAndJump(instr.imm.idx);
                 self.reg_used = 0;
+                self.freg_used = 0;
                 self.currentFrame().is_unreachable = true;
             },
             .br_if => {
@@ -944,9 +1264,31 @@ const OptCompiler = struct {
                 try self.emitBranchValuesAndJump(instr.imm.idx);
                 self.asm_.patchCompareBranch(skip, self.asm_.position()) catch return error.CodeTooLarge;
             },
+            .br_table => {
+                try self.flushPrefix(self.vstack.items.len - 1);
+                const idx_item = self.popItem();
+                try self.materializeInto(idx_item, 10); // w10 = table index
+                const bt = instr.imm.br_table;
+                for (bt.targets, 0..) |label_depth, ti| {
+                    if (ti <= 4095) {
+                        try self.asm_.compareImmediate32(10, @intCast(ti));
+                    } else {
+                        try self.asm_.movImmediate64(9, ti);
+                        try self.emitCmp32(10, 9);
+                    }
+                    const next_case = try self.asm_.branchConditionPlaceholder(.ne);
+                    try self.emitBranchValuesAndJump(label_depth);
+                    self.asm_.patchConditionBranch(next_case, self.asm_.position()) catch return error.CodeTooLarge;
+                }
+                try self.emitBranchValuesAndJump(bt.default);
+                self.reg_used = 0;
+                self.freg_used = 0;
+                self.currentFrame().is_unreachable = true;
+            },
             .return_ => {
                 try self.emitBranchValuesAndJump(@intCast(self.control.items.len - 1));
                 self.reg_used = 0;
+                self.freg_used = 0;
                 self.currentFrame().is_unreachable = true;
             },
             .call => {
@@ -1030,9 +1372,113 @@ const OptCompiler = struct {
                     try self.pushItem(.{ .spill = arg_base + r });
                 }
             },
+            .call_indirect => {
+                const ci = instr.imm.call_indirect;
+                const callee_ty = self.mod.funcTypeAt(ci.type_index) orelse return error.Ineligible;
+                const callee_params: u32 = @intCast(callee_ty.params.len);
+                const callee_results: u32 = @intCast(callee_ty.results.len);
+
+                try self.flushPrefix(self.vstack.items.len - 1);
+                const elem_item = self.popItem();
+                const arg_base: u32 = @intCast(self.vstack.items.len - callee_params);
+                self.vstack.items.len = arg_base;
+
+                try self.materializeInto(elem_item, 10); // w10 = elem_idx (Wait: checkpoint uses x10!)
+                // Store elem_idx into temp slot above arg_base? No, check checkpoint BEFORE popping?
+                // Even cleaner: materialize elem_idx into x3 AFTER checkpoint!
+                // Wait: elem_item was already popped above; move into frame scratch or just store at [x20 + (total_locals + arg_base + callee_params)*8]!
+                try self.storeFrameSlot(10, self.total_locals + arg_base + callee_params);
+                try self.emitCheckpointCheck();
+                try self.loadFrameSlot(3, self.total_locals + arg_base + callee_params);
+
+                const arg_byte_off: u64 = @as(u64, self.total_locals + arg_base) * 8;
+                try self.asm_.moveRegister64(0, 19);
+                try self.asm_.movImmediate64(1, ci.table_index);
+                try self.asm_.movImmediate64(2, ci.type_index);
+                try self.emitSlotPtr(4, arg_byte_off);
+                self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "call_indirect_fn")) catch return error.FrameTooLarge;
+                try self.asm_.branchLinkRegister(9);
+
+                const trap_br = try self.asm_.branchNotZero32Placeholder(0);
+                try self.shared_epilogue_branches.append(self.allocator, trap_br);
+
+                if (self.uses_mem0) {
+                    self.asm_.load64(27, 19, @offsetOf(RuntimeContext, "mem0_base")) catch return error.FrameTooLarge;
+                    self.asm_.load64(28, 19, @offsetOf(RuntimeContext, "mem0_len")) catch return error.FrameTooLarge;
+                }
+
+                var r: u32 = 0;
+                while (r < callee_results) : (r += 1) {
+                    try self.pushItem(.{ .spill = arg_base + r });
+                }
+            },
+            .return_call => {
+                const target_idx = instr.imm.idx;
+                const callee_ty = funcTypeAtIndex(self.mod, target_idx) orelse return error.Ineligible;
+                const callee_params: u32 = @intCast(callee_ty.params.len);
+                const arg_base: u32 = @intCast(self.vstack.items.len - callee_params);
+
+                try self.flushAll();
+                try self.emitCheckpointCheck();
+
+                // Copy args into current frame base [0 .. callee_params) (overlap-safe low-to-high).
+                var i: u32 = 0;
+                while (i < callee_params) : (i += 1) {
+                    try self.loadFrameSlot(9, self.total_locals + arg_base + i);
+                    try self.storeFrameSlot(9, i);
+                }
+
+                if (target_idx >= self.mod.imported_funcs) {
+                    const callee_def = target_idx - self.mod.imported_funcs;
+                    if (callee_def == self.def_idx) {
+                        const br_at = try self.asm_.branchPlaceholder();
+                        self.asm_.patchBranch(br_at, self.body_start_offset) catch return error.CodeTooLarge;
+                    } else {
+                        self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "call_entries")) catch return error.FrameTooLarge;
+                        const entry_off = @as(usize, callee_def) * 8;
+                        if (entry_off <= 32760) {
+                            self.asm_.load64(9, 9, @intCast(entry_off)) catch return error.FrameTooLarge;
+                        } else {
+                            try self.asm_.movImmediate64(10, entry_off);
+                            try self.asm_.addRegister64(9, 9, 10);
+                            self.asm_.load64(9, 9, 0) catch return error.FrameTooLarge;
+                        }
+                        const slow_br = try self.asm_.branchZero64Placeholder(9);
+                        try self.asm_.moveRegister64(0, 19);
+                        try self.asm_.moveRegister64(1, 20);
+                        try self.emitRestoreCalleeSaved();
+                        try self.emit32(0xd61f_0000 | (9 << 5)); // BR X9
+
+                        self.asm_.patchCompareBranch(slow_br, self.asm_.position()) catch return error.CodeTooLarge;
+                        try self.asm_.moveRegister64(0, 19);
+                        try self.asm_.movImmediate64(1, target_idx);
+                        try self.asm_.moveRegister64(2, 20);
+                        self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "call_direct_fn")) catch return error.FrameTooLarge;
+                        try self.asm_.branchLinkRegister(9);
+                        const done_br = try self.asm_.branchPlaceholder();
+                        try self.shared_epilogue_uncond_branches.append(self.allocator, done_br);
+                    }
+                } else {
+                    try self.asm_.moveRegister64(0, 19);
+                    try self.asm_.movImmediate64(1, target_idx);
+                    try self.asm_.moveRegister64(2, 20);
+                    self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "call_direct_fn")) catch return error.FrameTooLarge;
+                    try self.asm_.branchLinkRegister(9);
+                    const done_br = try self.asm_.branchPlaceholder();
+                    try self.shared_epilogue_uncond_branches.append(self.allocator, done_br);
+                }
+
+                self.reg_used = 0;
+                self.freg_used = 0;
+                self.currentFrame().is_unreachable = true;
+            },
             .drop => {
                 const item = self.popItem();
-                if (item == .reg) self.freeReg(item.reg);
+                switch (item) {
+                    .reg => |r| self.freeReg(r),
+                    .freg => |fr| self.freeFReg(fr),
+                    else => {},
+                }
             },
             .select, .typed_select => {
                 const c_item = self.popItem();
@@ -1040,62 +1486,113 @@ const OptCompiler = struct {
                 const a_item = self.popItem();
                 if (c_item == .const_u64) {
                     if (@as(u32, @truncate(c_item.const_u64)) != 0) {
-                        if (b_item == .reg) self.freeReg(b_item.reg);
+                        switch (b_item) {
+                            .reg => |r| self.freeReg(r),
+                            .freg => |fr| self.freeFReg(fr),
+                            else => {},
+                        }
                         try self.pushItem(a_item);
                     } else {
-                        if (a_item == .reg) self.freeReg(a_item.reg);
+                        switch (a_item) {
+                            .reg => |r| self.freeReg(r),
+                            .freg => |fr| self.freeFReg(fr),
+                            else => {},
+                        }
                         try self.pushItem(b_item);
                     }
                     return;
                 }
                 const cr = try self.materializeRead(c_item);
                 defer if (cr.owned) self.freeReg(cr.reg);
-                const ar = try self.materializeRead(a_item);
-                const br = try self.materializeRead(b_item);
-                try self.asm_.compareImmediate32(cr.reg, 0);
-                const dst = if (ar.owned) ar.reg else if (br.owned) br.reg else try self.allocReg();
-                try self.emitCsel64(dst, ar.reg, br.reg, .ne);
-                if (ar.owned and ar.reg != dst) self.freeReg(ar.reg);
-                if (br.owned and br.reg != dst) self.freeReg(br.reg);
-                try self.pushItem(.{ .reg = dst });
+                const both_fp = (a_item == .freg or a_item == .flocal_reg) and (b_item == .freg or b_item == .flocal_reg);
+                if (both_fp) {
+                    const ar = try self.materializeReadFloat(a_item);
+                    const br = try self.materializeReadFloat(b_item);
+                    try self.asm_.compareImmediate32(cr.reg, 0);
+                    const dst = if (ar.owned) ar.reg else if (br.owned) br.reg else try self.allocFReg();
+                    try self.emitFcsel64(dst, ar.reg, br.reg, .ne);
+                    if (ar.owned and ar.reg != dst) self.freeFReg(ar.reg);
+                    if (br.owned and br.reg != dst) self.freeFReg(br.reg);
+                    try self.pushItem(.{ .freg = dst });
+                } else {
+                    const ar = try self.materializeRead(a_item);
+                    const br = try self.materializeRead(b_item);
+                    try self.asm_.compareImmediate32(cr.reg, 0);
+                    const dst = if (ar.owned) ar.reg else if (br.owned) br.reg else try self.allocReg();
+                    try self.emitCsel64(dst, ar.reg, br.reg, .ne);
+                    if (ar.owned and ar.reg != dst) self.freeReg(ar.reg);
+                    if (br.owned and br.reg != dst) self.freeReg(br.reg);
+                    try self.pushItem(.{ .reg = dst });
+                }
             },
             .local_get => {
                 const lidx = instr.imm.idx;
-                if (lidx < self.pinned_locals) {
-                    try self.pushItem(.{ .local_reg = lidx });
-                } else {
-                    const rd = try self.allocReg();
-                    try self.loadFrameSlot(rd, lidx);
-                    try self.pushItem(.{ .reg = rd });
+                switch (self.local_locs[lidx]) {
+                    .gpr => try self.pushItem(.{ .local_reg = lidx }),
+                    .fpr => try self.pushItem(.{ .flocal_reg = lidx }),
+                    .frame => {
+                        const rd = try self.allocReg();
+                        try self.loadFrameSlot(rd, lidx);
+                        try self.pushItem(.{ .reg = rd });
+                    },
                 }
             },
             .local_set => {
                 const lidx = instr.imm.idx;
                 const val = self.popItem();
-                if (lidx < self.pinned_locals) {
-                    try self.materializeLocalAliases(lidx);
-                    try self.materializeInto(val, pinnedReg(lidx));
-                } else {
-                    try self.materializeInto(val, 9);
-                    try self.storeFrameSlot(9, lidx);
+                switch (self.local_locs[lidx]) {
+                    .gpr => |r| {
+                        try self.materializeLocalAliases(lidx);
+                        try self.materializeInto(val, r);
+                    },
+                    .fpr => |fr| {
+                        try self.materializeLocalAliases(lidx);
+                        try self.materializeIntoFloat(val, fr);
+                    },
+                    .frame => {
+                        if (val == .freg or val == .flocal_reg) {
+                            const vr = try self.materializeReadFloat(val);
+                            defer if (vr.owned) self.freeFReg(vr.reg);
+                            try self.storeFrameFloat64(vr.reg, lidx);
+                        } else {
+                            try self.materializeInto(val, 9);
+                            try self.storeFrameSlot(9, lidx);
+                        }
+                    },
                 }
             },
             .local_tee => {
                 const lidx = instr.imm.idx;
                 const val = self.popItem();
-                if (lidx < self.pinned_locals) {
-                    try self.materializeLocalAliases(lidx);
-                    try self.materializeInto(val, pinnedReg(lidx));
-                    try self.pushItem(.{ .local_reg = lidx });
-                } else {
-                    const r = try self.allocReg();
-                    try self.materializeInto(val, r);
-                    try self.storeFrameSlot(r, lidx);
-                    try self.pushItem(.{ .reg = r });
+                switch (self.local_locs[lidx]) {
+                    .gpr => |r| {
+                        try self.materializeLocalAliases(lidx);
+                        try self.materializeInto(val, r);
+                        try self.pushItem(.{ .local_reg = lidx });
+                    },
+                    .fpr => |fr| {
+                        try self.materializeLocalAliases(lidx);
+                        try self.materializeIntoFloat(val, fr);
+                        try self.pushItem(.{ .flocal_reg = lidx });
+                    },
+                    .frame => {
+                        if (val == .freg or val == .flocal_reg) {
+                            const fr = try self.allocFReg();
+                            try self.materializeIntoFloat(val, fr);
+                            try self.storeFrameFloat64(fr, lidx);
+                            try self.pushItem(.{ .freg = fr });
+                        } else {
+                            const r = try self.allocReg();
+                            try self.materializeInto(val, r);
+                            try self.storeFrameSlot(r, lidx);
+                            try self.pushItem(.{ .reg = r });
+                        }
+                    },
                 }
             },
             .global_get => {
                 const gidx = instr.imm.idx;
+                const gvt = globalValType(self.mod, gidx).?;
                 self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "globals")) catch return error.FrameTooLarge;
                 const goff = @as(usize, gidx) * 8;
                 if (goff <= 32760) {
@@ -1105,9 +1602,15 @@ const OptCompiler = struct {
                     try self.asm_.addRegister64(9, 9, 10);
                     self.asm_.load64(9, 9, 0) catch return error.FrameTooLarge;
                 }
-                const rd = try self.allocReg();
-                self.asm_.load64(rd, 9, 0) catch return error.FrameTooLarge;
-                try self.pushItem(.{ .reg = rd });
+                if (isFloatValType(gvt)) {
+                    const fd = try self.allocFReg();
+                    self.asm_.loadFloat64(fd, 9, 0) catch return error.FrameTooLarge;
+                    try self.pushItem(.{ .freg = fd });
+                } else {
+                    const rd = try self.allocReg();
+                    self.asm_.load64(rd, 9, 0) catch return error.FrameTooLarge;
+                    try self.pushItem(.{ .reg = rd });
+                }
             },
             .global_set => {
                 const gidx = instr.imm.idx;
@@ -1121,14 +1624,22 @@ const OptCompiler = struct {
                     try self.asm_.addRegister64(9, 9, 10);
                     self.asm_.load64(9, 9, 0) catch return error.FrameTooLarge;
                 }
-                const vr = try self.materializeRead(val);
-                defer if (vr.owned) self.freeReg(vr.reg);
-                self.asm_.store64(vr.reg, 9, 0) catch return error.FrameTooLarge;
+                if (val == .freg or val == .flocal_reg) {
+                    const vr = try self.materializeReadFloat(val);
+                    defer if (vr.owned) self.freeFReg(vr.reg);
+                    self.asm_.storeFloat64(vr.reg, 9, 0) catch return error.FrameTooLarge;
+                } else {
+                    const vr = try self.materializeRead(val);
+                    defer if (vr.owned) self.freeReg(vr.reg);
+                    self.asm_.store64(vr.reg, 9, 0) catch return error.FrameTooLarge;
+                }
             },
 
             // ---- Linear memory 0 (cached x27=base, x28=len!) ----
             .i32_load => try self.emitMem0Load(instr.imm.memarg, 4, 0xb860_6800, instrs, pc),
             .i64_load => try self.emitMem0Load(instr.imm.memarg, 8, 0xf860_6800, instrs, pc),
+            .f32_load => try self.emitMem0FloatLoad(instr.imm.memarg, 4, 0xbc60_6800, instrs, pc),
+            .f64_load => try self.emitMem0FloatLoad(instr.imm.memarg, 8, 0xfc60_6800, instrs, pc),
             .i32_load8_s => try self.emitMem0Load(instr.imm.memarg, 1, 0x38e0_6800, instrs, pc),
             .i32_load8_u => try self.emitMem0Load(instr.imm.memarg, 1, 0x3860_6800, instrs, pc),
             .i32_load16_s => try self.emitMem0Load(instr.imm.memarg, 2, 0x78e0_6800, instrs, pc),
@@ -1141,6 +1652,8 @@ const OptCompiler = struct {
             .i64_load32_u => try self.emitMem0Load(instr.imm.memarg, 4, 0xb860_6800, instrs, pc),
             .i32_store, .i64_store32 => try self.emitMem0Store(instr.imm.memarg, 4, 0xb820_6800),
             .i64_store => try self.emitMem0Store(instr.imm.memarg, 8, 0xf820_6800),
+            .f32_store => try self.emitMem0FloatStore(instr.imm.memarg, 4, 0xbc20_6800),
+            .f64_store => try self.emitMem0FloatStore(instr.imm.memarg, 8, 0xfc20_6800),
             .i32_store8, .i64_store8 => try self.emitMem0Store(instr.imm.memarg, 1, 0x3820_6800),
             .i32_store16, .i64_store16 => try self.emitMem0Store(instr.imm.memarg, 2, 0x7820_6800),
             .memory_size => {
@@ -1149,10 +1662,29 @@ const OptCompiler = struct {
                 try self.emit32(@as(u32, 0xd350_fc00) | (@as(u32, 28) << 5) | rd);
                 try self.pushItem(.{ .reg = rd });
             },
+            .memory_grow => {
+                // Flush scratch regs below delta before calling C runtime helper!
+                try self.flushPrefix(self.vstack.items.len - 1);
+                const delta = self.popItem();
+                try self.materializeInto(delta, 2);
+                try self.asm_.moveRegister64(0, 19);
+                try self.asm_.movImmediate64(1, 0);
+                self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "memory_grow_fn")) catch return error.FrameTooLarge;
+                try self.asm_.branchLinkRegister(9);
+                // Refresh cached mem0_base/len in x27/x28!
+                self.asm_.load64(27, 19, @offsetOf(RuntimeContext, "mem0_base")) catch return error.FrameTooLarge;
+                self.asm_.load64(28, 19, @offsetOf(RuntimeContext, "mem0_len")) catch return error.FrameTooLarge;
+                // Reserve x0 as the allocated result scratch register!
+                std.debug.assert((self.reg_used & 1) == 0);
+                self.reg_used |= 1;
+                try self.pushItem(.{ .reg = 0 });
+            },
 
             // ---- Constants (zero code emitted!) ----
             .i32_const => try self.pushItem(.{ .const_u64 = @as(u32, @bitCast(instr.imm.i32)) }),
             .i64_const => try self.pushItem(.{ .const_u64 = @bitCast(instr.imm.i64) }),
+            .f32_const => try self.pushItem(.{ .const_u64 = @as(u32, @bitCast(instr.imm.f32)) }),
+            .f64_const => try self.pushItem(.{ .const_u64 = @bitCast(instr.imm.f64) }),
 
             // ---- Comparisons (non-fused fallback; constant-folded when both const!) ----
             .i32_eqz, .i64_eqz => {
@@ -1172,6 +1704,8 @@ const OptCompiler = struct {
             },
             .i32_eq, .i32_ne, .i32_lt_s, .i32_lt_u, .i32_gt_s, .i32_gt_u, .i32_le_s, .i32_le_u, .i32_ge_s, .i32_ge_u,
             .i64_eq, .i64_ne, .i64_lt_s, .i64_lt_u, .i64_gt_s, .i64_gt_u, .i64_le_s, .i64_le_u, .i64_ge_s, .i64_ge_u,
+            .f32_eq, .f32_ne, .f32_lt, .f32_gt, .f32_le, .f32_ge,
+            .f64_eq, .f64_ne, .f64_lt, .f64_gt, .f64_le, .f64_ge,
             => {
                 const cond = try self.emitCompareFlags(instr.op);
                 const rd = try self.allocReg();
@@ -1224,10 +1758,10 @@ const OptCompiler = struct {
                 const ar = try self.materializeRead(a);
                 const rd = if (ar.owned) ar.reg else try self.allocReg();
                 try self.emitZeroExt32(rd, ar.reg);
-                try self.asm_.moveFloatFromRegister64(0, rd);
-                try self.emit32(0x0e20_5800); // CNT V0.8B, V0.8B
-                try self.emit32(0x0e31_b800); // ADDV B0, V0.8B
-                try self.asm_.moveRegisterFromFloat64(rd, 0);
+                try self.asm_.moveFloatFromRegister64(28, rd);
+                try self.emit32(@as(u32, 0x0e20_5800) | (28 << 5) | 28); // CNT V28.8B, V28.8B
+                try self.emit32(@as(u32, 0x0e31_b800) | (28 << 5) | 28); // ADDV B28, V28.8B
+                try self.asm_.moveRegisterFromFloat64(rd, 28);
                 try self.pushItem(.{ .reg = rd });
             },
             .i64_clz => try self.emitUnaryInt(0xdac0_1000, true),
@@ -1243,11 +1777,146 @@ const OptCompiler = struct {
                 const a = self.popItem();
                 const ar = try self.materializeRead(a);
                 const rd = if (ar.owned) ar.reg else try self.allocReg();
-                try self.asm_.moveFloatFromRegister64(0, ar.reg);
-                try self.emit32(0x0e20_5800);
-                try self.emit32(0x0e31_b800);
-                try self.asm_.moveRegisterFromFloat64(rd, 0);
+                try self.asm_.moveFloatFromRegister64(28, ar.reg);
+                try self.emit32(@as(u32, 0x0e20_5800) | (28 << 5) | 28);
+                try self.emit32(@as(u32, 0x0e31_b800) | (28 << 5) | 28);
+                try self.asm_.moveRegisterFromFloat64(rd, 28);
                 try self.pushItem(.{ .reg = rd });
+            },
+            // ---- f32 unary & binary (FP register-allocated + dest-local fusion!) ----
+            .f32_abs => try self.emitFloatUnary(0x1e20_c000, instrs, pc),
+            .f32_neg => try self.emitFloatUnary(0x1e21_4000, instrs, pc),
+            .f32_sqrt => try self.emitFloatUnary(0x1e21_c000, instrs, pc),
+            .f32_nearest => try self.emitFloatUnary(0x1e24_4000, instrs, pc),
+            .f32_ceil => try self.emitFloatUnary(0x1e24_c000, instrs, pc),
+            .f32_floor => try self.emitFloatUnary(0x1e25_4000, instrs, pc),
+            .f32_trunc => try self.emitFloatUnary(0x1e25_c000, instrs, pc),
+            .f32_add => try self.emitFloatBin(0x1e20_2800, instrs, pc),
+            .f32_sub => try self.emitFloatBin(0x1e20_3800, instrs, pc),
+            .f32_mul => try self.emitFloatBin(0x1e20_0800, instrs, pc),
+            .f32_div => try self.emitFloatBin(0x1e20_1800, instrs, pc),
+            .f32_min => try self.emitFloatBin(0x1e20_5800, instrs, pc),
+            .f32_max => try self.emitFloatBin(0x1e20_4800, instrs, pc),
+            .f32_copysign => try self.emitFloatCopysign(false),
+            // ---- f64 unary & binary (FP register-allocated + dest-local fusion!) ----
+            .f64_abs => try self.emitFloatUnary(0x1e60_c000, instrs, pc),
+            .f64_neg => try self.emitFloatUnary(0x1e61_4000, instrs, pc),
+            .f64_sqrt => try self.emitFloatUnary(0x1e61_c000, instrs, pc),
+            .f64_nearest => try self.emitFloatUnary(0x1e64_4000, instrs, pc),
+            .f64_ceil => try self.emitFloatUnary(0x1e64_c000, instrs, pc),
+            .f64_floor => try self.emitFloatUnary(0x1e65_4000, instrs, pc),
+            .f64_trunc => try self.emitFloatUnary(0x1e65_c000, instrs, pc),
+            .f64_add => try self.emitFloatBin(0x1e60_2800, instrs, pc),
+            .f64_sub => try self.emitFloatBin(0x1e60_3800, instrs, pc),
+            .f64_mul => try self.emitFloatBin(0x1e60_0800, instrs, pc),
+            .f64_div => try self.emitFloatBin(0x1e60_1800, instrs, pc),
+            .f64_min => try self.emitFloatBin(0x1e60_5800, instrs, pc),
+            .f64_max => try self.emitFloatBin(0x1e60_4800, instrs, pc),
+            .f64_copysign => try self.emitFloatCopysign(true),
+
+            // ---- Int <-> Float conversions & reinterprets ----
+            .i32_trunc_f32_s => try self.emitTruncFloatToInt(false, false, true, @as(u32, @bitCast(@as(f32, -2147483648.0))), true, @as(u32, @bitCast(@as(f32, 2147483648.0)))),
+            .i32_trunc_f32_u => try self.emitTruncFloatToInt(false, false, false, @as(u32, @bitCast(@as(f32, -1.0))), false, @as(u32, @bitCast(@as(f32, 4294967296.0)))),
+            .i32_trunc_f64_s => try self.emitTruncFloatToInt(true, false, true, @bitCast(@as(f64, -2147483649.0)), false, @bitCast(@as(f64, 2147483648.0))),
+            .i32_trunc_f64_u => try self.emitTruncFloatToInt(true, false, false, @bitCast(@as(f64, -1.0)), false, @bitCast(@as(f64, 4294967296.0))),
+            .i64_trunc_f32_s => try self.emitTruncFloatToInt(false, true, true, @as(u32, @bitCast(@as(f32, -9223372036854775808.0))), true, @as(u32, @bitCast(@as(f32, 9223372036854775808.0)))),
+            .i64_trunc_f32_u => try self.emitTruncFloatToInt(false, true, false, @as(u32, @bitCast(@as(f32, -1.0))), false, @as(u32, @bitCast(@as(f32, 18446744073709551616.0)))),
+            .i64_trunc_f64_s => try self.emitTruncFloatToInt(true, true, true, @bitCast(@as(f64, -9223372036854775808.0)), true, @bitCast(@as(f64, 9223372036854775808.0))),
+            .i64_trunc_f64_u => try self.emitTruncFloatToInt(true, true, false, @bitCast(@as(f64, -1.0)), false, @bitCast(@as(f64, 18446744073709551616.0))),
+            .i32_trunc_sat_f32_s, .i32_trunc_sat_f32_u, .i64_trunc_sat_f32_s, .i64_trunc_sat_f32_u,
+            .i32_trunc_sat_f64_s, .i32_trunc_sat_f64_u, .i64_trunc_sat_f64_s, .i64_trunc_sat_f64_u,
+            => {
+                const a = self.popItem();
+                const ar = try self.materializeReadFloat(a);
+                defer if (ar.owned) self.freeFReg(ar.reg);
+                const rd = try self.allocReg();
+                const base: u32 = switch (instr.op) {
+                    .i32_trunc_sat_f32_s => 0x1e38_0000,
+                    .i32_trunc_sat_f32_u => 0x1e39_0000,
+                    .i64_trunc_sat_f32_s => 0x9e38_0000,
+                    .i64_trunc_sat_f32_u => 0x9e39_0000,
+                    .i32_trunc_sat_f64_s => 0x1e78_0000,
+                    .i32_trunc_sat_f64_u => 0x1e79_0000,
+                    .i64_trunc_sat_f64_s => 0x9e78_0000,
+                    .i64_trunc_sat_f64_u => 0x9e79_0000,
+                    else => unreachable,
+                };
+                try self.emit32(base | (@as(u32, ar.reg) << 5) | rd);
+                try self.pushItem(.{ .reg = rd });
+            },
+            .f32_convert_i32_s, .f32_convert_i32_u, .f32_convert_i64_s, .f32_convert_i64_u,
+            .f64_convert_i32_s, .f64_convert_i32_u, .f64_convert_i64_s, .f64_convert_i64_u,
+            => {
+                const a = self.popItem();
+                const ar = try self.materializeRead(a);
+                defer if (ar.owned) self.freeReg(ar.reg);
+                const fd = try self.allocFReg();
+                const base: u32 = switch (instr.op) {
+                    .f32_convert_i32_s => 0x1e22_0000,
+                    .f32_convert_i32_u => 0x1e23_0000,
+                    .f32_convert_i64_s => 0x9e22_0000,
+                    .f32_convert_i64_u => 0x9e23_0000,
+                    .f64_convert_i32_s => 0x1e62_0000,
+                    .f64_convert_i32_u => 0x1e63_0000,
+                    .f64_convert_i64_s => 0x9e62_0000,
+                    .f64_convert_i64_u => 0x9e63_0000,
+                    else => unreachable,
+                };
+                try self.emit32(base | (@as(u32, ar.reg) << 5) | fd);
+                try self.pushItem(.{ .freg = fd });
+            },
+            .f32_demote_f64 => try self.emitFloatUnary(0x1e62_4000, instrs, pc),
+            .f64_promote_f32 => try self.emitFloatUnary(0x1e22_c000, instrs, pc),
+            .i32_reinterpret_f32 => {
+                const a = self.popItem();
+                if (a == .const_u64) {
+                    try self.pushItem(.{ .const_u64 = @as(u32, @truncate(a.const_u64)) });
+                } else {
+                    const ar = try self.materializeRead(a);
+                    const rd = if (ar.owned) ar.reg else try self.allocReg();
+                    try self.emitZeroExt32(rd, ar.reg);
+                    try self.pushItem(.{ .reg = rd });
+                }
+            },
+            .f32_reinterpret_i32 => {
+                const a = self.popItem();
+                if (a == .const_u64) {
+                    try self.pushItem(.{ .const_u64 = @as(u32, @truncate(a.const_u64)) });
+                } else {
+                    const ar = try self.materializeRead(a);
+                    defer if (ar.owned) self.freeReg(ar.reg);
+                    const fd = try self.allocFReg();
+                    try self.emitFmovSFromW(fd, ar.reg);
+                    try self.pushItem(.{ .freg = fd });
+                }
+            },
+            .i64_reinterpret_f64 => {
+                const a = self.popItem();
+                if (a == .const_u64) {
+                    try self.pushItem(a);
+                } else {
+                    const ar = try self.materializeRead(a);
+                    const rd = if (ar.owned) ar.reg else blk: {
+                        const r = try self.allocReg();
+                        try self.asm_.moveRegister64(r, ar.reg);
+                        break :blk r;
+                    };
+                    try self.pushItem(.{ .reg = rd });
+                }
+            },
+            .f64_reinterpret_i64 => {
+                const a = self.popItem();
+                if (a == .const_u64) {
+                    try self.pushItem(a);
+                } else {
+                    const ar = try self.materializeReadFloat(a);
+                    const fd = if (ar.owned) ar.reg else blk: {
+                        const fr = try self.allocFReg();
+                        try self.emitFmovD(fr, ar.reg);
+                        break :blk fr;
+                    };
+                    try self.pushItem(.{ .freg = fd });
+                }
             },
             .i32_wrap_i64 => {
                 const a = self.popItem();
@@ -1325,7 +1994,7 @@ const OptCompiler = struct {
 
         const ar = try self.materializeRead(a);
         const dst: u5 = if (fused_local) |k|
-            pinnedReg(k)
+            self.pinnedGpr(k)
         else if (ar.owned)
             ar.reg
         else if (b == .reg)
@@ -1456,7 +2125,7 @@ const OptCompiler = struct {
 
         const ar = try self.materializeRead(a);
         const dst: u5 = if (fused_local) |k|
-            pinnedReg(k)
+            self.pinnedGpr(k)
         else if (ar.owned)
             ar.reg
         else if (b == .reg)
@@ -1639,6 +2308,127 @@ const OptCompiler = struct {
         try self.pushItem(.{ .reg = rd });
     }
 
+    fn emitFloatUnary(self: *OptCompiler, base: u32, instrs: []const types.Instr, pc: *usize) OptError!void {
+        const a = self.popItem();
+        const ar = try self.materializeReadFloat(a);
+        const fused_local = try self.tryFuseDestFloatLocal(instrs, pc.*);
+        const dst = if (fused_local) |k|
+            self.pinnedFpr(k)
+        else if (ar.owned)
+            ar.reg
+        else
+            try self.allocFReg();
+        try self.emit32(base | (@as(u32, ar.reg) << 5) | dst);
+        if (ar.owned and ar.reg != dst) self.freeFReg(ar.reg);
+        if (fused_local != null) {
+            pc.* += 1;
+        } else {
+            try self.pushItem(.{ .freg = dst });
+        }
+    }
+
+    fn emitFloatBin(self: *OptCompiler, base: u32, instrs: []const types.Instr, pc: *usize) OptError!void {
+        const b = self.popItem();
+        const a = self.popItem();
+        const ar = try self.materializeReadFloat(a);
+        const br = try self.materializeReadFloat(b);
+        const fused_local = try self.tryFuseDestFloatLocal(instrs, pc.*);
+        const dst = if (fused_local) |k|
+            self.pinnedFpr(k)
+        else if (ar.owned)
+            ar.reg
+        else if (br.owned)
+            br.reg
+        else
+            try self.allocFReg();
+        try self.emit32(base | (@as(u32, br.reg) << 16) | (@as(u32, ar.reg) << 5) | dst);
+        if (ar.owned and ar.reg != dst) self.freeFReg(ar.reg);
+        if (br.owned and br.reg != dst) self.freeFReg(br.reg);
+        if (fused_local != null) {
+            pc.* += 1;
+        } else {
+            try self.pushItem(.{ .freg = dst });
+        }
+    }
+
+    fn emitFloatCopysign(self: *OptCompiler, is_f64: bool) OptError!void {
+        const b = self.popItem();
+        const a = self.popItem();
+        try self.materializeInto(a, 9);
+        try self.materializeInto(b, 10);
+        const rd = try self.allocReg();
+        if (is_f64) {
+            try self.asm_.movImmediate64(rd, 0x7fff_ffff_ffff_ffff);
+            try self.asm_.andRegister64(9, 9, rd);
+            try self.asm_.movImmediate64(rd, 0x8000_0000_0000_0000);
+            try self.asm_.andRegister64(10, 10, rd);
+            try self.emit32(@as(u32, 0xaa00_0000) | (10 << 16) | (9 << 5) | rd); // ORR Xd, X9, X10
+        } else {
+            try self.asm_.movImmediate64(rd, 0x7fff_ffff);
+            try self.asm_.andRegister32(9, 9, rd);
+            try self.asm_.movImmediate64(rd, 0x8000_0000);
+            try self.asm_.andRegister32(10, 10, rd);
+            try self.asm_.orRegister32(rd, 9, 10);
+        }
+        const fd = try self.allocFReg();
+        if (is_f64) {
+            try self.asm_.moveFloatFromRegister64(fd, rd);
+        } else {
+            try self.emitFmovSFromW(fd, rd);
+        }
+        self.freeReg(rd);
+        try self.pushItem(.{ .freg = fd });
+    }
+
+    fn emitTruncFloatToInt(
+        self: *OptCompiler,
+        is_f64: bool,
+        is_i64: bool,
+        is_signed: bool,
+        lower_bits: u64,
+        lower_inclusive: bool,
+        upper_bits: u64,
+    ) OptError!void {
+        const a = self.popItem();
+        const ar = try self.materializeReadFloat(a);
+        defer if (ar.owned) self.freeFReg(ar.reg);
+        const rd = try self.allocReg();
+        if (is_f64) {
+            try self.asm_.compareFloat64(ar.reg, ar.reg);
+            try self.emitTrapIfCond(.vs, .invalid_conversion_to_integer);
+            try self.asm_.movImmediate64(9, lower_bits);
+            try self.asm_.moveFloatFromRegister64(29, 9);
+            try self.asm_.compareFloat64(ar.reg, 29);
+            try self.emitTrapIfCond(if (lower_inclusive) .mi else .ls, .integer_overflow);
+            try self.asm_.movImmediate64(9, upper_bits);
+            try self.asm_.moveFloatFromRegister64(29, 9);
+            try self.asm_.compareFloat64(ar.reg, 29);
+            try self.emitTrapIfCond(.ge, .integer_overflow);
+            const base: u32 = if (is_i64)
+                (if (is_signed) 0x9e78_0000 else 0x9e79_0000)
+            else
+                (if (is_signed) 0x1e78_0000 else 0x1e79_0000);
+            try self.emit32(base | (@as(u32, ar.reg) << 5) | rd);
+        } else {
+            try self.emitFcmp32(ar.reg, ar.reg);
+            try self.emitTrapIfCond(.vs, .invalid_conversion_to_integer);
+            try self.asm_.movImmediate64(9, lower_bits);
+            try self.emitFmovSFromW(29, 9);
+            try self.emitFcmp32(ar.reg, 29);
+            try self.emitTrapIfCond(if (lower_inclusive) .mi else .ls, .integer_overflow);
+            try self.asm_.movImmediate64(9, upper_bits);
+            try self.emitFmovSFromW(29, 9);
+            try self.emitFcmp32(ar.reg, 29);
+            try self.emitTrapIfCond(.ge, .integer_overflow);
+            const base: u32 = if (is_i64)
+                (if (is_signed) 0x9e38_0000 else 0x9e39_0000)
+            else
+                (if (is_signed) 0x1e38_0000 else 0x1e39_0000);
+            try self.emit32(base | (@as(u32, ar.reg) << 5) | rd);
+        }
+        try self.pushItem(.{ .reg = rd });
+    }
+
     fn emitSlotPtr(self: *OptCompiler, dst: u5, byte_off: u64) OptError!void {
         if (byte_off <= 4095) {
             try self.asm_.addImmediate64(dst, 20, @intCast(byte_off));
@@ -1657,11 +2447,18 @@ const OptCompiler = struct {
                 var i: u32 = 0;
                 while (i < frame.result_count) : (i += 1) {
                     const item = self.vstack.items[cur_sp - frame.result_count + i];
-                    try self.materializeInto(item, 9);
-                    try self.storeFrameSlot(9, i);
+                    if (item == .freg or item == .flocal_reg) {
+                        const vr = try self.materializeReadFloat(item);
+                        defer if (vr.owned) self.freeFReg(vr.reg);
+                        try self.storeFrameFloat64(vr.reg, i);
+                    } else {
+                        try self.materializeInto(item, 9);
+                        try self.storeFrameSlot(9, i);
+                    }
                 }
             }
             self.reg_used = 0;
+            self.freg_used = 0;
             return;
         }
         if (!frame.is_unreachable) {
@@ -1706,6 +2503,29 @@ pub fn compileFunction(
     const min_slots = @max(total_locals + max_stack + 4, result_count);
     if (min_slots > max_frame_slots) return error.FrameTooLarge;
 
+    const local_locs: []LocalLoc = if (total_locals > 0) try gpa.alloc(LocalLoc, total_locals) else &.{};
+    defer if (local_locs.len > 0) gpa.free(local_locs);
+    var pinned_gpr: u32 = 0;
+    var pinned_fpr: u32 = 0;
+    for (0..total_locals) |i| {
+        const vt: types.ValType = if (i < param_count) fty.params[i] else body.locals[i - param_count];
+        if (isFloatValType(vt)) {
+            if (pinned_fpr < max_pinned_fpr_locals) {
+                local_locs[i] = .{ .fpr = @intCast(8 + pinned_fpr) };
+                pinned_fpr += 1;
+            } else {
+                local_locs[i] = .{ .frame = @intCast(i) };
+            }
+        } else {
+            if (pinned_gpr < max_pinned_gpr_locals) {
+                local_locs[i] = .{ .gpr = @intCast(21 + pinned_gpr) };
+                pinned_gpr += 1;
+            } else {
+                local_locs[i] = .{ .frame = @intCast(i) };
+            }
+        }
+    }
+
     var compiler = OptCompiler{
         .allocator = gpa,
         .mod = mod,
@@ -1714,7 +2534,9 @@ pub fn compileFunction(
         .param_count = param_count,
         .result_count = result_count,
         .total_locals = total_locals,
-        .pinned_locals = @min(total_locals, max_pinned_locals),
+        .local_locs = local_locs,
+        .pinned_gpr_count = pinned_gpr,
+        .pinned_fpr_count = pinned_fpr,
         .uses_mem0 = elig.uses_mem0,
         .frame_slots = min_slots,
         .has_calls = has_calls,

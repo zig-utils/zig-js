@@ -4436,3 +4436,277 @@ test "wasm aarch64 optimizing compiler differential vs baseline and interpreter 
     try std.testing.expectEqual(@as(usize, 0), base_stats.optimized_functions);
     try std.testing.expectEqual(@as(usize, 5), base_stats.compiled_functions);
 }
+
+test "wasm aarch64 optimizing compiler M2: FP regalloc, br_table, memory.grow, call_indirect, return_call (#1156)" {
+    if (!supported) return;
+    const alloc = std.testing.allocator;
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const exec = @import("exec.zig");
+
+    const WasmBuilder = struct {
+        out: std.ArrayListUnmanaged(u8) = .empty,
+        a: std.mem.Allocator,
+        fn init(a: std.mem.Allocator) @This() {
+            return .{ .a = a };
+        }
+        fn deinit(self: *@This()) void {
+            self.out.deinit(self.a);
+        }
+        fn byte(self: *@This(), b: u8) !void {
+            try self.out.append(self.a, b);
+        }
+        fn slice(self: *@This(), s: []const u8) !void {
+            try self.out.appendSlice(self.a, s);
+        }
+        fn u32Leb(self: *@This(), v_in: u32) !void {
+            var v = v_in;
+            while (true) {
+                var b: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) b |= 0x80;
+                try self.byte(b);
+                if (v == 0) break;
+            }
+        }
+        fn section(self: *@This(), id: u8, payload: []const u8) !void {
+            try self.byte(id);
+            try self.u32Leb(@intCast(payload.len));
+            try self.slice(payload);
+        }
+    };
+    const emitBody = struct {
+        fn run(sec: *WasmBuilder, code: []const u8) !void {
+            try sec.u32Leb(@intCast(code.len));
+            try sec.slice(code);
+        }
+    }.run;
+
+    var mod_buf = WasmBuilder.init(alloc);
+    defer mod_buf.deinit();
+    try mod_buf.slice(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+
+    // Types:
+    // 0: (i32) -> (f64)
+    // 1: (f64, f64) -> (f64)
+    // 2: (f64) -> (i32)
+    // 3: (i32) -> (i32)
+    // 4: (i32, i32) -> (i32)
+    var type_sec = WasmBuilder.init(alloc);
+    defer type_sec.deinit();
+    try type_sec.u32Leb(5);
+    try type_sec.slice(&.{ 0x60, 1, 0x7f, 1, 0x7c });
+    try type_sec.slice(&.{ 0x60, 2, 0x7c, 0x7c, 1, 0x7c });
+    try type_sec.slice(&.{ 0x60, 1, 0x7c, 1, 0x7f });
+    try type_sec.slice(&.{ 0x60, 1, 0x7f, 1, 0x7f });
+    try type_sec.slice(&.{ 0x60, 2, 0x7f, 0x7f, 1, 0x7f });
+    try mod_buf.section(1, type_sec.out.items);
+
+    // 7 functions:
+    // 0: f64_loop(n) -> f64 (stores & sums f64s in memory + fused fcmp+br_if)
+    // 1: fp_ops(a, b) -> f64 (f64/f32 arithmetic, sqrt, min, max, copysign, demote/promote, select)
+    // 2: trunc_f64(x) -> i32 (trapping i32.trunc_f64_s)
+    // 3: br_table_fn(x) -> i32
+    // 4: grow_and_read(delta) -> i32 (memory.grow + load at new page)
+    // 5: sum_tail(n, acc) -> i32 (O(1) self return_call)
+    // 6: indirect_dispatch(idx, x) -> i32 (call_indirect to func 3)
+    var func_sec = WasmBuilder.init(alloc);
+    defer func_sec.deinit();
+    try func_sec.u32Leb(7);
+    try func_sec.slice(&.{ 0, 1, 2, 3, 3, 4, 4 });
+    try mod_buf.section(3, func_sec.out.items);
+
+    // Table section: 1 funcref table of size 2
+    try mod_buf.section(4, &.{ 1, 0x70, 0x00, 2 });
+    // Memory section: min 1 page, max 4 pages
+    try mod_buf.section(5, &.{ 1, 0x01, 1, 4 });
+    // Element section: table[0] = func 3
+    try mod_buf.section(9, &.{ 1, 0, 0x41, 0, 0x0b, 1, 3 });
+
+    var code_sec = WasmBuilder.init(alloc);
+    defer code_sec.deinit();
+    try code_sec.u32Leb(7);
+
+    // 0: f64_loop(n): local 1 = i (i32), local 2 = acc (f64), local 3 = x (f64)
+    {
+        var b = WasmBuilder.init(alloc);
+        defer b.deinit();
+        try b.slice(&.{ 2, 1, 0x7f, 2, 0x7c });
+        try b.slice(&.{
+            0x03, 0x40, // loop
+            0x20, 1, 0x41, 3, 0x74, // addr = i << 3
+            0x20, 1, 0xb7, // f64.convert_i32_s(i)
+            0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0x3f, // f64.const 0.5
+            0xa0, // f64.add -> i + 0.5
+            0x39, 3, 0, // f64.store
+            0x20, 1, 0x41, 3, 0x74, 0x2b, 3, 0, // f64.load
+            0x21, 3, // local.set 3 (fused LDR D, [X27, X9])
+            0x20, 2, 0x20, 3, 0x20, 3, 0xa2, 0xa0, 0x21, 2, // acc = acc + x*x (fused FADD D)
+            0x20, 1, 0x41, 1, 0x6a, 0x22, 1, // i += 1
+            0x20, 0, 0x48, 0x0d, 0, // i < n -> br_if 0
+            0x0b,
+            0x20, 2,
+            0x0b,
+        });
+        try emitBody(&code_sec, b.out.items);
+    }
+
+    // 1: fp_ops(a, b) -> f64
+    {
+        var b = WasmBuilder.init(alloc);
+        defer b.deinit();
+        try b.byte(0);
+        try b.slice(&.{
+            0x20, 0, 0x99, // f64.abs
+            0x9f, // f64.sqrt
+            0x20, 1, 0x9a, // f64.neg
+            0xa4, // f64.min
+            0x20, 0, 0x20, 1, 0xa6, // f64.copysign(a, b)
+            0xa5, // f64.max
+            0xb6, // f32.demote_f64
+            0x8d, // f32.ceil
+            0xbb, // f64.promote_f32
+            0x20, 0,
+            0x20, 0, 0x20, 1, 0x63, // f64.lt (a < b)
+            0x1b, // select (FP FCSEL!)
+            0x0b,
+        });
+        try emitBody(&code_sec, b.out.items);
+    }
+
+    // 2: trunc_f64(x) -> i32
+    {
+        var b = WasmBuilder.init(alloc);
+        defer b.deinit();
+        try b.byte(0);
+        try b.slice(&.{ 0x20, 0, 0xaa, 0x0b }); // i32.trunc_f64_s
+        try emitBody(&code_sec, b.out.items);
+    }
+
+    // 3: br_table_fn(x) -> i32
+    {
+        var b = WasmBuilder.init(alloc);
+        defer b.deinit();
+        try b.byte(0);
+        try b.slice(&.{
+            0x02, 0x40, // block 2
+            0x02, 0x40, // block 1
+            0x02, 0x40, // block 0
+            0x20, 0,
+            0x0e, 2, 0, 1, 2, // br_table [0, 1] default 2
+            0x0b,
+            0x41, 10, 0x0f, // case 0 -> 10
+            0x0b,
+            0x41, 20, 0x0f, // case 1 -> 20
+            0x0b,
+            0x41, 30, // default -> 30
+            0x0b,
+        });
+        try emitBody(&code_sec, b.out.items);
+    }
+
+    // 4: grow_and_read(delta) -> i32
+    {
+        var b = WasmBuilder.init(alloc);
+        defer b.deinit();
+        try b.slice(&.{ 1, 1, 0x7f }); // local 1 = old_pages
+        try b.slice(&.{
+            0x20, 0, 0x40, 0, 0x21, 1, // old = memory.grow(delta)
+            // Write & read in newly grown page if delta > 0
+            0x41, 0x80, 0x80, 0x04, // 65536
+            0x41, 77,
+            0x36, 2, 0, // i32.store at 65536
+            0x41, 0x80, 0x80, 0x04,
+            0x28, 2, 0, // i32.load at 65536
+            0x20, 1, 0x6a, // + old_pages
+            0x0b,
+        });
+        try emitBody(&code_sec, b.out.items);
+    }
+
+    // 5: sum_tail(n, acc) -> i32: if (n == 0) return acc; return_call sum_tail(n-1, acc+n)
+    {
+        var b = WasmBuilder.init(alloc);
+        defer b.deinit();
+        try b.byte(0);
+        try b.slice(&.{
+            0x20, 0, 0x45, // i32.eqz
+            0x04, 0x40,
+            0x20, 1, 0x0f,
+            0x0b,
+            0x20, 0, 0x41, 1, 0x6b,
+            0x20, 1, 0x20, 0, 0x6a,
+            0x12, 5, // return_call 5
+            0x0b,
+        });
+        try emitBody(&code_sec, b.out.items);
+    }
+
+    // 6: indirect_dispatch(idx, x) -> i32: call_indirect type 3 table 0 (arg=x, elem=idx)
+    {
+        var b = WasmBuilder.init(alloc);
+        defer b.deinit();
+        try b.byte(0);
+        try b.slice(&.{ 0x20, 1, 0x20, 0, 0x11, 3, 0, 0x0b });
+        try emitBody(&code_sec, b.out.items);
+    }
+
+    try mod_buf.section(10, code_sec.out.items);
+
+    var diag = types.Diagnostic{};
+    const mod = try decode.decodeWithFeatures(alloc, mod_buf.out.items, .{ .tail_calls = true }, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    const interp_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, interp_inst);
+    interp_inst.enable_native_baseline = false;
+
+    const base_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, base_inst);
+    base_inst.enable_native_baseline = true;
+    base_inst.enable_native_optimize = false;
+
+    const opt_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, opt_inst);
+    opt_inst.enable_native_baseline = true;
+    opt_inst.enable_native_optimize = true;
+
+    const check3 = struct {
+        fn run(ii: *exec.Instance, bi: *exec.Instance, oi: *exec.Instance, fidx: u32, a: []const exec.ValueSlot, d: *types.Diagnostic) !void {
+            var ir = [_]exec.ValueSlot{.{ .numeric = 0 }};
+            var br = [_]exec.ValueSlot{.{ .numeric = 0 }};
+            var or_ = [_]exec.ValueSlot{.{ .numeric = 0 }};
+            try exec.callFuncInstSlots(ii.funcs[fidx], a, &ir, d);
+            try exec.callFuncInstSlots(bi.funcs[fidx], a, &br, d);
+            try exec.callFuncInstSlots(oi.funcs[fidx], a, &or_, d);
+            try std.testing.expectEqual(ir[0].numericBits(), br[0].numericBits());
+            try std.testing.expectEqual(ir[0].numericBits(), or_[0].numericBits());
+        }
+    }.run;
+
+    try check3(interp_inst, base_inst, opt_inst, 0, &.{.{ .numeric = 200 }}, &diag);
+    try check3(interp_inst, base_inst, opt_inst, 1, &.{ .{ .numeric = @bitCast(@as(f64, 9.25)) }, .{ .numeric = @bitCast(@as(f64, -2.5)) } }, &diag);
+    try check3(interp_inst, base_inst, opt_inst, 1, &.{ .{ .numeric = @bitCast(@as(f64, -4.0)) }, .{ .numeric = @bitCast(@as(f64, 3.0)) } }, &diag);
+    try check3(interp_inst, base_inst, opt_inst, 2, &.{.{ .numeric = @bitCast(@as(f64, -123.75)) }}, &diag);
+    try check3(interp_inst, base_inst, opt_inst, 3, &.{.{ .numeric = 0 }}, &diag);
+    try check3(interp_inst, base_inst, opt_inst, 3, &.{.{ .numeric = 1 }}, &diag);
+    try check3(interp_inst, base_inst, opt_inst, 3, &.{.{ .numeric = 99 }}, &diag);
+    try check3(interp_inst, base_inst, opt_inst, 4, &.{.{ .numeric = 1 }}, &diag);
+    // Deep O(1)-stack tail recursion (far deeper than max_call_frames = 1024!)
+    try check3(interp_inst, base_inst, opt_inst, 5, &.{ .{ .numeric = 20000 }, .{ .numeric = 0 } }, &diag);
+    try check3(interp_inst, base_inst, opt_inst, 6, &.{ .{ .numeric = 0 }, .{ .numeric = 1 } }, &diag);
+
+    // Trapping float-to-int conversions
+    var tr = [_]exec.ValueSlot{.{ .numeric = 0 }};
+    try std.testing.expectError(error.Trap, exec.callFuncInstSlots(opt_inst.funcs[2], &.{.{ .numeric = @bitCast(std.math.nan(f64)) }}, &tr, &diag));
+    try std.testing.expectEqualStrings("invalid conversion to integer", diag.message());
+    try std.testing.expectError(error.Trap, exec.callFuncInstSlots(opt_inst.funcs[2], &.{.{ .numeric = @bitCast(@as(f64, 1e20)) }}, &tr, &diag));
+    try std.testing.expectEqualStrings("integer overflow", diag.message());
+
+    // All 7 functions compiled via the optimizing compiler!
+    const opt_stats = opt_inst.nativeBaselineStats();
+    try std.testing.expectEqual(@as(usize, 7), opt_stats.optimized_functions);
+    try std.testing.expectEqual(@as(usize, 7), opt_stats.compiled_functions);
+    try std.testing.expectEqual(@as(usize, 0), opt_stats.rejected_functions);
+}
