@@ -13,6 +13,7 @@ const aarch64 = @import("jit/aarch64.zig");
 const code_cache = @import("jit/code_cache.zig");
 const executable_memory = @import("jit/executable_memory.zig");
 const native_observability = @import("jit/native_observability.zig");
+pub const representation = @import("jit/representation.zig");
 
 pub const CodeCache = code_cache.CodeCache;
 pub const CodeCacheConfig = code_cache.Config;
@@ -62,6 +63,7 @@ test {
     _ = @import("jit/perf_jitdump.zig");
     _ = @import("jit/compiler_x86_64.zig");
     _ = @import("jit/optimizer_x86_64.zig");
+    _ = @import("jit/representation.zig");
 }
 
 pub const ExecutableMemoryProfile = executable_memory.Profile;

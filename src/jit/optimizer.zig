@@ -2207,21 +2207,21 @@ fn isLeafKind(kind: ValueKind) bool {
     };
 }
 
-const max_safe_int: i64 = (1 << 53) - 1;
-const min_safe_int: i64 = -max_safe_int;
+pub const max_safe_int: i64 = (1 << 53) - 1;
+pub const min_safe_int: i64 = -max_safe_int;
 
-const IntRange = struct {
+pub const IntRange = struct {
     min: i64,
     max: i64,
     /// True when IEEE-754 `-0.0` is a possible runtime value (only meaningful
     /// when `min <= 0 and max >= 0`).
     may_be_neg_zero: bool = false,
 
-    fn exact(v: i64, neg_zero: bool) IntRange {
+    pub fn exact(v: i64, neg_zero: bool) IntRange {
         return .{ .min = v, .max = v, .may_be_neg_zero = neg_zero and v == 0 };
     }
 
-    fn intersect(a: IntRange, b: IntRange) ?IntRange {
+    pub fn intersect(a: IntRange, b: IntRange) ?IntRange {
         const lo = @max(a.min, b.min);
         const hi = @min(a.max, b.max);
         if (lo > hi) return null;
@@ -2232,7 +2232,7 @@ const IntRange = struct {
         };
     }
 
-    fn join(a: IntRange, b: IntRange) IntRange {
+    pub fn join(a: IntRange, b: IntRange) IntRange {
         const lo = @min(a.min, b.min);
         const hi = @max(a.max, b.max);
         return .{
@@ -2243,7 +2243,7 @@ const IntRange = struct {
     }
 };
 
-const ValueFact = union(enum) {
+pub const ValueFact = union(enum) {
     unknown,
     /// Exact ECMAScript safe integer interval in `[-2^53+1, 2^53-1]` (guaranteed
     /// finite Number, never NaN).
@@ -2257,32 +2257,32 @@ const ValueFact = union(enum) {
     null_val,
     undefined_val,
 
-    fn isProvenPrimitive(self: ValueFact) bool {
+    pub fn isProvenPrimitive(self: ValueFact) bool {
         return self != .unknown;
     }
 
-    fn isNumber(self: ValueFact) bool {
+    pub fn isNumber(self: ValueFact) bool {
         return switch (self) {
             .int_range, .number_non_nan, .number_any => true,
             else => false,
         };
     }
 
-    fn isNonNaN(self: ValueFact) bool {
+    pub fn isNonNaN(self: ValueFact) bool {
         return switch (self) {
             .int_range, .number_non_nan, .boolean, .null_val, .undefined_val => true,
             .number_any, .unknown => false,
         };
     }
 
-    fn exactSafeInt(self: ValueFact) ?i64 {
+    pub fn exactSafeInt(self: ValueFact) ?i64 {
         return switch (self) {
             .int_range => |r| if (r.min == r.max and !r.may_be_neg_zero) r.min else null,
             else => null,
         };
     }
 
-    fn fromNode(node: ValueNode) ValueFact {
+    pub fn fromNode(node: ValueNode) ValueFact {
         return switch (node.kind) {
             .constant => blk: {
                 const v = RuntimeValue.fromRawBits(node.immediate);
@@ -2315,7 +2315,7 @@ const ValueFact = union(enum) {
         };
     }
 
-    fn join(a: ValueFact, b: ValueFact) ValueFact {
+    pub fn join(a: ValueFact, b: ValueFact) ValueFact {
         return switch (a) {
             .unknown => .unknown,
             .int_range => |ra| switch (b) {
@@ -2339,7 +2339,7 @@ const ValueFact = union(enum) {
         };
     }
 
-    fn refine(base: ValueFact, constraint: ValueFact) ValueFact {
+    pub fn refine(base: ValueFact, constraint: ValueFact) ValueFact {
         return switch (constraint) {
             .unknown => base,
             .int_range => |rc| switch (base) {
@@ -2356,7 +2356,7 @@ const ValueFact = union(enum) {
     }
 };
 
-fn transferBinaryFact(kind: ValueKind, fl: ValueFact, fr: ValueFact) ValueFact {
+pub fn transferBinaryFact(kind: ValueKind, fl: ValueFact, fr: ValueFact) ValueFact {
     switch (kind) {
         .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict => return .{ .boolean = null },
         .add => {
