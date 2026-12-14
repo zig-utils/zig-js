@@ -45,10 +45,20 @@ fn binary(kind: ir.ValueKind) bool {
     };
 }
 
-fn primitive(node: ir.ValueNode) bool {
+fn isNumericConstantNode(nodes: []const ir.ValueNode, id: u32) bool {
+    if (id >= nodes.len) return false;
+    const node = nodes[id];
+    return node.kind == .constant and RuntimeValue.fromRawBits(node.immediate).isNumber();
+}
+
+fn primitive(nodes: []const ir.ValueNode, id: u32) bool {
+    if (id >= nodes.len) return false;
+    const node = nodes[id];
     return switch (node.kind) {
         .argument, .frame_slot, .block_argument, .interpreter_value, .binding_base => false,
         .constant, .undefined, .null, .true, .false, .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict, .not => true,
+        .sub, .mul, .div, .mod => !node.may_have_effect or
+            isNumericConstantNode(nodes, node.lhs) or isNumericConstantNode(nodes, node.rhs),
         else => !node.may_have_effect,
     };
 }
@@ -622,7 +632,7 @@ pub fn verify(plan: *const ir.Plan, mode: Mode) Error!void {
         }
         if (binary(node.kind)) {
             if (node.lhs == none or node.rhs == none or node.third != none) return error.InvalidSSA;
-            if (!node.may_have_effect and (!primitive(graph.nodes[node.lhs]) or !primitive(graph.nodes[node.rhs]))) return error.InvalidEffect;
+            if (!node.may_have_effect and (!primitive(graph.nodes, node.lhs) or !primitive(graph.nodes, node.rhs))) return error.InvalidEffect;
             if (ir.binaryNeedsRuntimeOperands(graph.nodes, node.lhs, node.rhs) and effects[node.origin] == none) return error.InvalidEffect;
         } else if (!leaf(node.kind) and node.kind != .block_argument and node.kind != .binding_base and node.kind != .branch_predicate) {
             if (!node.may_have_effect) return error.InvalidEffect;

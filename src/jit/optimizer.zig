@@ -871,6 +871,9 @@ const GraphBuilder = struct {
         return switch (node.kind) {
             .constant => RuntimeValue.fromRawBits(node.immediate).isNumber(),
             .sub, .mul, .div, .mod => true,
+            // Pure `.add` only accepts `knownSafePrimitive` operands (no strings
+            // or objects), so its ECMAScript result is always a Number.
+            .add => !node.may_have_effect,
             else => false,
         };
     }
@@ -881,12 +884,49 @@ const GraphBuilder = struct {
             .sub => .{ .kind = .constant, .immediate = RuntimeValue.num(a - b).rawBits() },
             .mul => .{ .kind = .constant, .immediate = RuntimeValue.num(a * b).rawBits() },
             .div => .{ .kind = .constant, .immediate = RuntimeValue.num(a / b).rawBits() },
+            .mod => blk: {
+                const res: f64 = if (std.math.isNan(a) or std.math.isNan(b) or std.math.isInf(a) or b == 0.0)
+                    std.math.nan(f64)
+                else if (std.math.isInf(b))
+                    a
+                else
+                    std.math.rem(f64, a, b) catch std.math.nan(f64);
+                break :blk .{ .kind = .constant, .immediate = RuntimeValue.num(res).rawBits() };
+            },
             .lt => .{ .kind = if (a < b) .true else .false, .immediate = 0 },
             .le => .{ .kind = if (a <= b) .true else .false, .immediate = 0 },
             .gt => .{ .kind = if (a > b) .true else .false, .immediate = 0 },
             .ge => .{ .kind = if (a >= b) .true else .false, .immediate = 0 },
             .eq, .eq_strict => .{ .kind = if (a == b) .true else .false, .immediate = 0 },
             .neq, .neq_strict => .{ .kind = if (a != b) .true else .false, .immediate = 0 },
+            else => null,
+        };
+    }
+
+    /// Strictly bit-exact IEEE-754 numeric identities (preserving `-0.0`, `+0.0`,
+    /// `NaN`, and `+/-Inf` bit-for-bit; deliberately NOT folding `x + +0.0`,
+    /// `x * 0.0`, or `x - x`).
+    fn simplifyNumericIdentity(kind: ValueKind, lhs: ValueId, rhs: ValueId, lhs_node: ValueNode, rhs_node: ValueNode) ?ValueId {
+        const one_bits: u64 = @bitCast(@as(f64, 1.0));
+        const pos_zero_bits: u64 = @bitCast(@as(f64, 0.0));
+        const neg_zero_bits: u64 = @bitCast(@as(f64, -0.0));
+        const lhs_is_num = isKnownNumeric(lhs_node);
+        const rhs_is_num = isKnownNumeric(rhs_node);
+        return switch (kind) {
+            .mul => if (rhs_node.kind == .constant and rhs_node.immediate == one_bits and lhs_is_num)
+                lhs
+            else if (lhs_node.kind == .constant and lhs_node.immediate == one_bits and rhs_is_num)
+                rhs
+            else
+                null,
+            .div => if (rhs_node.kind == .constant and rhs_node.immediate == one_bits and lhs_is_num) lhs else null,
+            .sub => if (rhs_node.kind == .constant and rhs_node.immediate == pos_zero_bits and lhs_is_num) lhs else null,
+            .add => if (rhs_node.kind == .constant and rhs_node.immediate == neg_zero_bits and lhs_is_num)
+                lhs
+            else if (lhs_node.kind == .constant and lhs_node.immediate == neg_zero_bits and rhs_is_num)
+                rhs
+            else
+                null,
             else => null,
         };
     }
@@ -902,8 +942,8 @@ const GraphBuilder = struct {
     ) std.mem.Allocator.Error!ValueId {
         const lhs_node = self.nodes.items[lhs];
         const rhs_node = self.nodes.items[rhs];
-        const may_have_effect = force_effect or !knownSafePrimitive(lhs_node) or
-            !knownSafePrimitive(rhs_node);
+        const may_have_effect = force_effect or !knownSafePrimitive(self.nodes.items, lhs) or
+            !knownSafePrimitive(self.nodes.items, rhs);
         if (!may_have_effect) {
             // Constant-fold pure numeric binary expressions at graph-build time.
             if (lhs_node.kind == .constant and rhs_node.kind == .constant) {
@@ -914,6 +954,9 @@ const GraphBuilder = struct {
                         return self.internLeaf(block, origin, folded.kind, folded.immediate);
                     }
                 }
+            }
+            if (simplifyNumericIdentity(kind, lhs, rhs, lhs_node, rhs_node)) |identity_id| {
+                return identity_id;
             }
             // Canonicalize commutative operand order so `a * b` and `b * a`
             // share one CSE entry (only canonicalize `.add` when both sides are
@@ -1065,10 +1108,23 @@ pub fn binaryNeedsRuntimeOperands(nodes: []const ValueNode, lhs: ValueId, rhs: V
     return false;
 }
 
-fn knownSafePrimitive(node: ValueNode) bool {
+fn isNumericConstantNode(nodes: []const ValueNode, id: ValueId) bool {
+    if (id >= nodes.len) return false;
+    const node = nodes[id];
+    return node.kind == .constant and RuntimeValue.fromRawBits(node.immediate).isNumber();
+}
+
+fn knownSafePrimitive(nodes: []const ValueNode, id: ValueId) bool {
+    if (id >= nodes.len) return false;
+    const node = nodes[id];
     return switch (node.kind) {
         .argument, .frame_slot, .block_argument, .binding_base => false,
         .constant, .undefined, .null, .true, .false, .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict, .not => true,
+        // `-`, `*`, `/`, `%` with a Number constant operand either throws TypeError
+        // (for BigInt/Symbol) or produces a primitive Number — never an Object,
+        // String, or BigInt.
+        .sub, .mul, .div, .mod => !node.may_have_effect or
+            isNumericConstantNode(nodes, node.lhs) or isNumericConstantNode(nodes, node.rhs),
         else => !node.may_have_effect,
     };
 }
@@ -2120,7 +2176,314 @@ fn buildValueGraph(chunk: *const bc.Chunk, blocks: []const Block, allocator: std
         }
     }
 
+    try optimizeValueGraph(chunk, &builder, blocks, entry_values, entry_starts, entry_counts, canonical, allocator);
     return compactValueGraph(&builder, entry_values, entry_starts, entry_counts, allocator);
+}
+
+fn isPureGvnBinary(kind: ValueKind) bool {
+    return switch (kind) {
+        .add, .sub, .mul, .div, .mod, .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict => true,
+        else => false,
+    };
+}
+
+fn isLeafKind(kind: ValueKind) bool {
+    return switch (kind) {
+        .argument, .frame_slot, .constant, .undefined, .null, .true, .false => true,
+        else => false,
+    };
+}
+
+/// Dominator-tree Global Value Numbering (GVN) over pure SSA binary nodes (#469 / #1221).
+///
+/// Reuses identical pure binary expressions from dominating blocks within the
+/// same loop region (never crossing a loop-header boundary so OSR selected-loop
+/// regions remain self-contained), resolving single-predecessor trivial
+/// `block_argument` aliases so dominated branches share canonical operand IDs.
+fn optimizeValueGraph(
+    chunk: *const bc.Chunk,
+    builder: *GraphBuilder,
+    blocks: []const Block,
+    entry_values: []const ValueId,
+    entry_starts: []const usize,
+    entry_counts: []const usize,
+    canonical: bool,
+    allocator: std.mem.Allocator,
+) std.mem.Allocator.Error!void {
+    const n_blocks = blocks.len;
+    if (n_blocks <= 1 or builder.nodes.items.len == 0) return;
+
+    const none = Block.none;
+    const root: u32 = @intCast(n_blocks);
+    const vcount = n_blocks + 1;
+
+    // 1. Build CFG adjacency (edges + exceptional targets) for exact dominance.
+    const Arc = struct { from: u32, to: u32 };
+    var arcs: std.ArrayListUnmanaged(Arc) = .empty;
+    defer arcs.deinit(allocator);
+    for (builder.edges.items) |edge| {
+        const from = if (edge.from == none) root else edge.from;
+        try arcs.append(allocator, .{ .from = from, .to = edge.to });
+    }
+    for (builder.exceptional_targets.items) |t| {
+        try arcs.append(allocator, .{ .from = t.block, .to = t.target });
+    }
+
+    const succ_off = try allocator.alloc(usize, vcount + 1);
+    defer allocator.free(succ_off);
+    @memset(succ_off, 0);
+    const pred_off = try allocator.alloc(usize, vcount + 1);
+    defer allocator.free(pred_off);
+    @memset(pred_off, 0);
+    for (arcs.items) |a| {
+        succ_off[a.from + 1] += 1;
+        pred_off[a.to + 1] += 1;
+    }
+    for (1..vcount + 1) |i| {
+        succ_off[i] += succ_off[i - 1];
+        pred_off[i] += pred_off[i - 1];
+    }
+    const succ_v = try allocator.alloc(u32, arcs.items.len);
+    defer allocator.free(succ_v);
+    const pred_v = try allocator.alloc(u32, arcs.items.len);
+    defer allocator.free(pred_v);
+    const sc = try allocator.dupe(usize, succ_off[0..vcount]);
+    defer allocator.free(sc);
+    const pc = try allocator.dupe(usize, pred_off[0..vcount]);
+    defer allocator.free(pc);
+    for (arcs.items) |a| {
+        succ_v[sc[a.from]] = a.to;
+        sc[a.from] += 1;
+        pred_v[pc[a.to]] = a.from;
+        pc[a.to] += 1;
+    }
+
+    // Iterative DFS for RPO
+    const seen = try allocator.alloc(bool, vcount);
+    defer allocator.free(seen);
+    @memset(seen, false);
+    const Visit = struct { v: u32, next: usize };
+    var dfs: std.ArrayListUnmanaged(Visit) = .empty;
+    defer dfs.deinit(allocator);
+    var rpo: std.ArrayListUnmanaged(u32) = .empty;
+    defer rpo.deinit(allocator);
+    try dfs.ensureTotalCapacityPrecise(allocator, vcount);
+    try rpo.ensureTotalCapacityPrecise(allocator, vcount);
+    seen[root] = true;
+    dfs.appendAssumeCapacity(.{ .v = root, .next = succ_off[root] });
+    while (dfs.items.len != 0) {
+        const top = &dfs.items[dfs.items.len - 1];
+        if (top.next < succ_off[top.v + 1]) {
+            const child = succ_v[top.next];
+            top.next += 1;
+            if (!seen[child]) {
+                seen[child] = true;
+                dfs.appendAssumeCapacity(.{ .v = child, .next = succ_off[child] });
+            }
+        } else {
+            rpo.appendAssumeCapacity(top.v);
+            _ = dfs.pop();
+        }
+    }
+    std.mem.reverse(u32, rpo.items);
+
+    const rank = try allocator.alloc(u32, vcount);
+    defer allocator.free(rank);
+    @memset(rank, none);
+    for (rpo.items, 0..) |v, i| rank[v] = @intCast(i);
+
+    const idom = try allocator.alloc(u32, vcount);
+    defer allocator.free(idom);
+    @memset(idom, none);
+    idom[root] = root;
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (rpo.items[1..]) |v| {
+            var parent: u32 = none;
+            for (pred_v[pred_off[v]..pred_off[v + 1]]) |p| {
+                if (idom[p] == none) continue;
+                if (parent == none) {
+                    parent = p;
+                } else {
+                    var a = parent;
+                    var b = p;
+                    while (a != b) {
+                        while (rank[a] > rank[b]) a = idom[a];
+                        while (rank[b] > rank[a]) b = idom[b];
+                    }
+                    parent = a;
+                }
+            }
+            if (parent != none and idom[v] != parent) {
+                idom[v] = parent;
+                changed = true;
+            }
+        }
+    }
+
+    const DomHelper = struct {
+        fn dominates(dom: []const u32, r: u32, a: u32, b: u32) bool {
+            var cur = b;
+            while (cur != r and cur != none) {
+                if (cur == a) return true;
+                cur = dom[cur];
+            }
+            return false;
+        }
+        fn sameLoopDominates(dom: []const u32, loop_hdr: []const bool, r: u32, a: u32, b: u32) bool {
+            var cur = b;
+            while (cur != r and cur != none) {
+                if (cur == a) return true;
+                // Never cross a loop-header boundary into a loop from outside it.
+                if (loop_hdr[cur]) return false;
+                cur = dom[cur];
+            }
+            return false;
+        }
+    };
+
+    // 2. Identify loop headers (targets of backedges where target dominates source).
+    const is_loop_header = try allocator.alloc(bool, n_blocks);
+    defer allocator.free(is_loop_header);
+    @memset(is_loop_header, false);
+    for (arcs.items) |a| {
+        if (a.from < n_blocks and a.to < n_blocks and DomHelper.dominates(idom, root, a.to, a.from)) {
+            is_loop_header[a.to] = true;
+        }
+    }
+
+    // 3. Identify single-predecessor trivial block_argument aliases (in non-loop-header blocks)
+    //    so pure expressions in dominated branches see the same canonical SSA operand IDs.
+    const incoming_edge_count = try allocator.alloc(u32, n_blocks);
+    defer allocator.free(incoming_edge_count);
+    @memset(incoming_edge_count, 0);
+    const single_edge_index = try allocator.alloc(u32, n_blocks);
+    defer allocator.free(single_edge_index);
+    @memset(single_edge_index, none);
+    for (builder.edges.items, 0..) |edge, ei| {
+        incoming_edge_count[edge.to] += 1;
+        single_edge_index[edge.to] = @intCast(ei);
+    }
+    for (builder.exceptional_targets.items) |t| {
+        incoming_edge_count[t.target] +|= 2;
+    }
+
+    const n_nodes = builder.nodes.items.len;
+    const phi_alias = try allocator.alloc(ValueId, n_nodes);
+    defer allocator.free(phi_alias);
+    for (0..n_nodes) |i| phi_alias[i] = @intCast(i);
+
+    if (!canonical) {
+        for (rpo.items[1..]) |b| {
+            if (b >= n_blocks or is_loop_header[b] or incoming_edge_count[b] != 1) continue;
+            const ei = single_edge_index[b];
+            const edge = builder.edges.items[ei];
+            if (edge.from == none) continue;
+            const target_entry = entry_values[entry_starts[b] .. entry_starts[b] + entry_counts[b]];
+            for (target_entry, 0..) |phi_id, slot| {
+                const src = builder.edge_arguments.items[edge.first_argument + slot];
+                const resolved = phi_alias[src];
+                const rnode = builder.nodes.items[resolved];
+                if (isLeafKind(rnode.kind) or
+                    (rnode.block < n_blocks and DomHelper.sameLoopDominates(idom, is_loop_header, root, rnode.block, b)))
+                {
+                    phi_alias[phi_id] = resolved;
+                }
+            }
+        }
+    }
+
+    // 4. Collect non-runtime binary nodes per block and run dominator-order GVN.
+    const node_counts = try allocator.alloc(usize, n_blocks + 1);
+    defer allocator.free(node_counts);
+    @memset(node_counts, 0);
+    for (builder.nodes.items) |node| {
+        if (node.block < n_blocks and isPureGvnBinary(node.kind) and
+            !chunk.optimizerBinaryRequiresRuntime(node.origin) and
+            !binaryNeedsRuntimeOperands(builder.nodes.items, node.lhs, node.rhs))
+        {
+            node_counts[node.block + 1] += 1;
+        }
+    }
+    for (1..n_blocks + 1) |i| node_counts[i] += node_counts[i - 1];
+    const block_nodes = try allocator.alloc(ValueId, node_counts[n_blocks]);
+    defer allocator.free(block_nodes);
+    const nc = try allocator.dupe(usize, node_counts[0..n_blocks]);
+    defer allocator.free(nc);
+    for (builder.nodes.items) |node| {
+        if (node.block < n_blocks and isPureGvnBinary(node.kind) and
+            !chunk.optimizerBinaryRequiresRuntime(node.origin) and
+            !binaryNeedsRuntimeOperands(builder.nodes.items, node.lhs, node.rhs))
+        {
+            block_nodes[nc[node.block]] = node.id;
+            nc[node.block] += 1;
+        }
+    }
+
+    const replace = try allocator.alloc(ValueId, n_nodes);
+    defer allocator.free(replace);
+    for (0..n_nodes) |i| replace[i] = @intCast(i);
+
+    const GvnKey = struct { block: u32, kind: ValueKind, lhs: ValueId, rhs: ValueId };
+    var gvn_table = std.AutoHashMapUnmanaged(GvnKey, ValueId).empty;
+    defer gvn_table.deinit(allocator);
+    var any_replaced = false;
+
+    for (rpo.items[1..]) |b| {
+        if (b >= n_blocks) continue;
+        for (block_nodes[node_counts[b]..node_counts[b + 1]]) |id| {
+            const node = builder.nodes.items[id];
+            const raw_lhs = replace[node.lhs];
+            const raw_rhs = replace[node.rhs];
+            const norm_lhs = replace[phi_alias[raw_lhs]];
+            const norm_rhs = replace[phi_alias[raw_rhs]];
+            if (!knownSafePrimitive(builder.nodes.items, norm_lhs) or
+                !knownSafePrimitive(builder.nodes.items, norm_rhs))
+                continue;
+            const ln = builder.nodes.items[norm_lhs];
+            const rn = builder.nodes.items[norm_rhs];
+            const commutative = switch (node.kind) {
+                .mul, .eq, .neq, .eq_strict, .neq_strict => true,
+                .add => GraphBuilder.isKnownNumeric(ln) and GraphBuilder.isKnownNumeric(rn),
+                else => false,
+            };
+            const k_lhs = if (commutative and norm_lhs > norm_rhs) norm_rhs else norm_lhs;
+            const k_rhs = if (commutative and norm_lhs > norm_rhs) norm_lhs else norm_rhs;
+
+            // Walk dominator chain inside the same loop region.
+            var found: ?ValueId = null;
+            var cur = b;
+            while (cur != root and cur != none) {
+                if (gvn_table.get(.{ .block = cur, .kind = node.kind, .lhs = k_lhs, .rhs = k_rhs })) |existing| {
+                    found = existing;
+                    break;
+                }
+                if (is_loop_header[cur]) break;
+                cur = idom[cur];
+            }
+            if (found) |dom_id| {
+                replace[id] = dom_id;
+                any_replaced = true;
+            } else if (!node.may_have_effect) {
+                try gvn_table.put(allocator, .{ .block = b, .kind = node.kind, .lhs = k_lhs, .rhs = k_rhs }, id);
+            }
+        }
+    }
+
+    if (!any_replaced) return;
+
+    // 5. Rewrite all uses of replaced pure binary nodes.
+    for (builder.nodes.items) |*node| {
+        if (node.lhs != ValueNode.none) node.lhs = replace[node.lhs];
+        if (node.rhs != ValueNode.none) node.rhs = replace[node.rhs];
+        if (node.third != ValueNode.none) node.third = replace[node.third];
+    }
+    for (builder.edge_arguments.items) |*arg| arg.* = replace[arg.*];
+    for (builder.returns.items) |*ret| ret.value = replace[ret.value];
+    for (builder.branches.items) |*br| br.condition = replace[br.condition];
+    for (builder.frame_state_values.items) |*v| v.* = replace[v.*];
+    for (builder.roots.items) |*r| r.* = replace[r.*];
 }
 
 fn compactValueGraph(
@@ -3032,4 +3395,137 @@ test "optimizer continuation snapshots retain the completed call result before t
         plan.graph.frame_state_values[result_slot] = original;
     };
     try plan.verify(.function);
+}
+
+test "optimizer folds exact IEEE-754 mod constants and bit-exact numeric identities while preserving -0.0 and NaN (#469 / #1221)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Constant mod folding: 7 % 3 -> 1
+    {
+        var chunk = bc.Chunk.init(a);
+        const k7 = try chunk.addConst(RuntimeValue.num(7));
+        const k3 = try chunk.addConst(RuntimeValue.num(3));
+        _ = try chunk.emit(.load_const, k7);
+        _ = try chunk.emit(.load_const, k3);
+        _ = try chunk.emit(.mod, 0);
+        _ = try chunk.emit(.ret, 0);
+        var plan = try build(&chunk, std.testing.allocator);
+        defer plan.deinit();
+        try plan.verify(.function);
+        const ret_node = plan.graph.nodes[plan.graph.returns[0].value];
+        try std.testing.expectEqual(ValueKind.constant, ret_node.kind);
+        try std.testing.expectEqual(@as(f64, 1.0), RuntimeValue.fromRawBits(ret_node.immediate).asNum());
+    }
+
+    // 2. Bit-exact identity: ((p0 - 1) * 1) / 1 - (+0.0) + (-0.0) collapses to (p0 - 1)
+    {
+        var chunk = bc.Chunk.init(a);
+        chunk.param_count = 1;
+        chunk.local_count = 1;
+        const k1 = try chunk.addConst(RuntimeValue.num(1.0));
+        const kp0 = try chunk.addConst(RuntimeValue.num(0.0));
+        const kn0 = try chunk.addConst(RuntimeValue.num(-0.0));
+        _ = try chunk.emit(.load_local, 0);
+        _ = try chunk.emit(.load_const, k1);
+        _ = try chunk.emit(.sub, 0);
+        _ = try chunk.emit(.load_const, k1);
+        _ = try chunk.emit(.mul, 0);
+        _ = try chunk.emit(.load_const, k1);
+        _ = try chunk.emit(.div, 0);
+        _ = try chunk.emit(.load_const, kp0);
+        _ = try chunk.emit(.sub, 0);
+        _ = try chunk.emit(.load_const, kn0);
+        _ = try chunk.emit(.add, 0);
+        _ = try chunk.emit(.ret, 0);
+        var plan = try build(&chunk, std.testing.allocator);
+        defer plan.deinit();
+        try plan.verify(.function);
+        const ret_node = plan.graph.nodes[plan.graph.returns[0].value];
+        try std.testing.expectEqual(ValueKind.sub, ret_node.kind);
+    }
+
+    // 3. Negative control: (p0 - 1) + (+0.0) MUST NOT fold (changes -0.0 to +0.0)
+    {
+        var chunk = bc.Chunk.init(a);
+        chunk.param_count = 1;
+        chunk.local_count = 1;
+        const k1 = try chunk.addConst(RuntimeValue.num(1.0));
+        const kp0 = try chunk.addConst(RuntimeValue.num(0.0));
+        _ = try chunk.emit(.load_local, 0);
+        _ = try chunk.emit(.load_const, k1);
+        _ = try chunk.emit(.sub, 0);
+        _ = try chunk.emit(.load_const, kp0);
+        _ = try chunk.emit(.add, 0);
+        _ = try chunk.emit(.ret, 0);
+        var plan = try build(&chunk, std.testing.allocator);
+        defer plan.deinit();
+        try plan.verify(.function);
+        const ret_node = plan.graph.nodes[plan.graph.returns[0].value];
+        try std.testing.expectEqual(ValueKind.add, ret_node.kind);
+    }
+}
+
+test "optimizer dominator-tree GVN eliminates redundant pure binary expressions across dominated branches (#469 / #1221)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // function(p0, p1) {
+    //   let x = p0 - 1;          // guaranteed pure numeric
+    //   let y = p1 - 2;          // guaranteed pure numeric
+    //   let prod = x * y;        // computed in dominating block 0
+    //   if (prod < 10) return (x * y) + 1;  // dominated arm: reuses `prod`!
+    //   else return (y * x) + 2;            // dominated arm (commuted!): reuses `prod`!
+    // }
+    var chunk = bc.Chunk.init(a);
+    chunk.param_count = 2;
+    chunk.local_count = 5;
+    const k1 = try chunk.addConst(RuntimeValue.num(1));
+    const k2 = try chunk.addConst(RuntimeValue.num(2));
+    const k10 = try chunk.addConst(RuntimeValue.num(10));
+    _ = try chunk.emit(.load_local, 0);
+    _ = try chunk.emit(.load_const, k1);
+    _ = try chunk.emit(.sub, 0);
+    _ = try chunk.emit(.store_local, 2); // local 2 = x
+    _ = try chunk.emit(.pop, 0);
+    _ = try chunk.emit(.load_local, 1);
+    _ = try chunk.emit(.load_const, k2);
+    _ = try chunk.emit(.sub, 0);
+    _ = try chunk.emit(.store_local, 3); // local 3 = y
+    _ = try chunk.emit(.pop, 0);
+    _ = try chunk.emit(.load_local, 2);
+    _ = try chunk.emit(.load_local, 3);
+    _ = try chunk.emit(.mul, 0);
+    _ = try chunk.emit(.store_local, 4); // local 4 = x * y
+    _ = try chunk.emit(.load_const, k10);
+    _ = try chunk.emit(.lt, 0);
+    const j_else = try chunk.emit(.jump_if_false, 0);
+    // True arm: (x * y) + 1
+    _ = try chunk.emit(.load_local, 2);
+    _ = try chunk.emit(.load_local, 3);
+    _ = try chunk.emit(.mul, 0);
+    _ = try chunk.emit(.load_const, k1);
+    _ = try chunk.emit(.add, 0);
+    _ = try chunk.emit(.ret, 0);
+    // False arm: (y * x) + 2
+    chunk.code.items[j_else].a = @intCast(chunk.code.items.len);
+    _ = try chunk.emit(.load_local, 3);
+    _ = try chunk.emit(.load_local, 2);
+    _ = try chunk.emit(.mul, 0);
+    _ = try chunk.emit(.load_const, k2);
+    _ = try chunk.emit(.add, 0);
+    _ = try chunk.emit(.ret, 0);
+
+    var plan = try build(&chunk, std.testing.allocator);
+    defer plan.deinit();
+    try plan.verify(.function);
+
+    // Exactly ONE `.mul` node should survive across all 3 blocks!
+    var mul_count: usize = 0;
+    for (plan.graph.nodes) |node| {
+        if (node.kind == .mul) mul_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), mul_count);
 }
