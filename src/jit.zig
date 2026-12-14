@@ -20,6 +20,7 @@ pub const licm = @import("jit/licm.zig");
 pub const load_store_forwarding = @import("jit/load_store_forwarding.zig");
 const native_observability = @import("jit/native_observability.zig");
 pub const optimizer_fuzz = @import("jit/optimizer_fuzz.zig");
+pub const regalloc = @import("jit/regalloc.zig");
 pub const representation = @import("jit/representation.zig");
 pub const scalar_replacement = @import("jit/scalar_replacement.zig");
 pub const typed_array_simd = @import("jit/typed_array_simd.zig");
@@ -81,6 +82,7 @@ test {
     _ = @import("jit/compiler_x86_64.zig");
     _ = @import("jit/optimizer_fuzz.zig");
     _ = @import("jit/optimizer_x86_64.zig");
+    _ = @import("jit/regalloc.zig");
     _ = @import("jit/representation.zig");
     _ = @import("jit/scalar_replacement.zig");
     _ = @import("jit/typed_array_simd.zig");

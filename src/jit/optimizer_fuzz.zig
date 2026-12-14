@@ -27,6 +27,7 @@ const bounds_check = @import("bounds_check.zig");
 const licm = @import("licm.zig");
 const load_store_forwarding = @import("load_store_forwarding.zig");
 const cost_model = @import("cost_model.zig");
+const regalloc = @import("regalloc.zig");
 const bc = @import("../bytecode.zig");
 const RuntimeValue = @import("../value.zig").Value;
 
@@ -53,6 +54,9 @@ pub const FuzzSummary = struct {
     total_strength_reductions: u32 = 0,
     total_lsf_forwarded: u32 = 0,
     total_lsf_guards_eliminated: u32 = 0,
+    total_ra_intervals: u32 = 0,
+    total_ra_safepoints: u32 = 0,
+    total_ra_edge_moves: u32 = 0,
 };
 
 fn emitStorePop(chunk: *bc.Chunk, slot: u32) !void {
@@ -788,8 +792,13 @@ pub fn runSeededSweep(allocator: std.mem.Allocator, base_seed: u64, iterations: 
         defer lsf_nogil.deinit();
         try lsf_nogil.verify(&plan, &chunk, allocator);
 
+        const abis = [_]regalloc.TargetAbi{ .darwin_aarch64, .linux_x86_64, .windows_x86_64 };
+        var ra = try regalloc.allocate(&plan, &rep, &cm, &sra, abis[i % abis.len], allocator);
+        defer ra.deinit();
+        try ra.verify(&plan, &rep, allocator);
+
         summary.programs_tested += 1;
-        summary.verifications_passed += 9;
+        summary.verifications_passed += 10;
         summary.total_constants_folded += cm.report.constants_folded;
         summary.total_gvn_eliminated += cm.report.gvn_eliminated;
         summary.total_gc_roots_elided += cm.report.gc_roots_elided;
@@ -801,6 +810,9 @@ pub fn runSeededSweep(allocator: std.mem.Allocator, base_seed: u64, iterations: 
         summary.total_strength_reductions += cm.report.affine_strength_reductions;
         summary.total_lsf_forwarded += lsf_st.totalForwarded();
         summary.total_lsf_guards_eliminated += lsf_st.stats.guards_eliminated;
+        summary.total_ra_intervals += ra.stats.intervals_allocated;
+        summary.total_ra_safepoints += ra.stats.safepoint_count;
+        summary.total_ra_edge_moves += ra.stats.edge_moves_emitted;
 
         // Differential runtime execution verification on executable families!
         switch (family) {
@@ -838,7 +850,7 @@ test "optimizer_fuzz: 150-program deterministic seeded sweep verifies all 7 opti
 
     // Non-zero denominator & active firing checks across EVERY optimizer pass!
     try std.testing.expectEqual(@as(u32, 150), s1.programs_tested);
-    try std.testing.expectEqual(@as(u32, 150 * 9), s1.verifications_passed);
+    try std.testing.expectEqual(@as(u32, 150 * 10), s1.verifications_passed);
     try std.testing.expectEqual(@as(u32, 90), s1.differential_execs_checked);
     try std.testing.expect(s1.total_constants_folded > 0);
     try std.testing.expect(s1.total_gvn_eliminated > 0);
@@ -851,4 +863,7 @@ test "optimizer_fuzz: 150-program deterministic seeded sweep verifies all 7 opti
     try std.testing.expect(s1.total_strength_reductions > 0);
     try std.testing.expect(s1.total_lsf_forwarded > 0);
     try std.testing.expect(s1.total_lsf_guards_eliminated > 0);
+    try std.testing.expect(s1.total_ra_intervals > 0);
+    try std.testing.expect(s1.total_ra_safepoints > 0);
+    try std.testing.expect(s1.total_ra_edge_moves > 0);
 }
