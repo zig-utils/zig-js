@@ -25,6 +25,7 @@ const std = @import("std");
 const types = @import("types.zig");
 const baseline = @import("baseline.zig");
 const opt_simd = @import("optimize_simd.zig");
+const opt_atomic = @import("optimize_atomic.zig");
 const aarch64 = @import("../jit/aarch64.zig");
 const executable_memory = @import("../jit/executable_memory.zig");
 
@@ -134,13 +135,30 @@ fn globalValType(mod: *const types.Module, global_idx: u32) ?types.ValType {
 
 const Eligibility = struct {
     uses_mem0: bool = false,
+    mem0_shared: bool = false,
     has_v128: bool = false,
 };
+
+fn mem0IsShared32(mod: *const types.Module) bool {
+    if (mod.imported_mems > 0) {
+        for (mod.imports) |imp| {
+            if (imp.desc == .mem) {
+                return imp.desc.mem.address == .i32 and imp.desc.mem.shared;
+            }
+        }
+        return false;
+    }
+    if (mod.mems.len == 0) return false;
+    return mod.mems[0].address == .i32 and mod.mems[0].shared;
+}
 
 /// Pre-scan eligibility so unsupported functions fall straight to baseline
 /// without allocating an assembler or emitting partial code.
 fn checkEligibility(mod: *const types.Module, mem0_usable: bool, def_idx: u32) ?Eligibility {
-    var elig = Eligibility{};
+    var elig = Eligibility{
+        .mem0_shared = !mem0_usable and mem0IsShared32(mod),
+    };
+    const mem0_ok = mem0_usable or elig.mem0_shared;
     const fty = mod.funcTypeAt(mod.funcs[def_idx]) orelse return null;
     if (!isNumericFuncType(fty, &elig.has_v128)) return null;
     const body = &mod.code[def_idx];
@@ -182,7 +200,10 @@ fn checkEligibility(mod: *const types.Module, mem0_usable: bool, def_idx: u32) ?
             => {},
             .simd => {
                 elig.has_v128 = true;
-                if (!opt_simd.isEligibleSimdOp(mem0_usable, instr, &elig.uses_mem0)) return null;
+                if (!opt_simd.isEligibleSimdOp(mem0_ok, instr, &elig.uses_mem0)) return null;
+            },
+            .atomic => {
+                if (!opt_atomic.isEligibleAtomicOp(mem0_ok, instr, &elig.uses_mem0, &has_calls_or_grow)) return null;
             },
             .br_table => {
                 if (instr.imm.br_table.targets.len > 256) return null;
@@ -206,17 +227,17 @@ fn checkEligibility(mod: *const types.Module, mem0_usable: bool, def_idx: u32) ?
             .i32_store, .i64_store, .f32_store, .f64_store,
             .i32_store8, .i32_store16, .i64_store8, .i64_store16, .i64_store32,
             => {
-                if (!mem0_usable or instr.imm.memarg.memory_index != 0) return null;
+                if (!mem0_ok or instr.imm.memarg.memory_index != 0) return null;
                 elig.uses_mem0 = true;
             },
             .memory_size => {
                 const mem_idx: u32 = if (mod.features.multi_memory) instr.imm.idx else 0;
-                if (!mem0_usable or mem_idx != 0) return null;
+                if (!mem0_ok or mem_idx != 0) return null;
                 elig.uses_mem0 = true;
             },
             .memory_grow => {
                 const mem_idx: u32 = if (mod.features.multi_memory) instr.imm.idx else 0;
-                if (!mem0_usable or mem_idx != 0) return null;
+                if (!mem0_ok or mem_idx != 0) return null;
                 elig.uses_mem0 = true;
                 has_calls_or_grow = true;
             },
@@ -234,7 +255,7 @@ fn checkEligibility(mod: *const types.Module, mem0_usable: bool, def_idx: u32) ?
         }
     }
     // Pinning v128 locals in caller-saved q16..q23 requires leaf SIMD kernels
-    // (no call / memory.grow); non-leaf SIMD functions fall back to baseline.
+    // (no call / memory.grow / wait / notify); non-leaf SIMD functions fall back to baseline.
     if (elig.has_v128 and has_calls_or_grow) return null;
     return elig;
 }
@@ -309,6 +330,7 @@ const OptCompiler = struct {
     has_v128: bool,
     slot_stride: u32,
     uses_mem0: bool,
+    mem0_shared: bool,
     frame_slots: u32,
     has_calls: bool,
     has_loops: bool = false,
@@ -348,7 +370,7 @@ const OptCompiler = struct {
         try self.asm_.emit32(inst);
     }
 
-    inline fn pinnedGpr(self: *const OptCompiler, local_idx: u32) u5 {
+    pub inline fn pinnedGpr(self: *const OptCompiler, local_idx: u32) u5 {
         return self.local_locs[local_idx].gpr;
     }
 
@@ -512,7 +534,7 @@ const OptCompiler = struct {
         return error.FrameTooLarge;
     }
 
-    fn emitZeroExt32(self: *OptCompiler, rd: u5, rn: u5) OptError!void {
+    pub fn emitZeroExt32(self: *OptCompiler, rd: u5, rn: u5) OptError!void {
         try self.emit32(0x2a00_03e0 | (@as(u32, rn) << 16) | rd);
     }
 
@@ -529,7 +551,7 @@ const OptCompiler = struct {
         try self.trap_branches.append(self.allocator, .{ .at = at, .kind = .unconditional, .code = code });
     }
 
-    fn emitTrapIfCond(self: *OptCompiler, cond: Condition, code: TrapCode) OptError!void {
+    pub fn emitTrapIfCond(self: *OptCompiler, cond: Condition, code: TrapCode) OptError!void {
         const at = try self.asm_.branchConditionPlaceholder(cond);
         try self.trap_branches.append(self.allocator, .{ .at = at, .kind = .condition, .code = code });
     }
@@ -601,7 +623,7 @@ const OptCompiler = struct {
     }
 
     /// Materialize any `VItem` into a readable GPR (`owned == true` -> caller calls `freeReg`).
-    fn materializeRead(self: *OptCompiler, item: VItem) OptError!struct { reg: u5, owned: bool } {
+    pub fn materializeRead(self: *OptCompiler, item: VItem) OptError!struct { reg: u5, owned: bool } {
         return switch (item) {
             .reg => |r| .{ .reg = r, .owned = true },
             .local_reg => |idx| .{ .reg = self.pinnedGpr(idx), .owned = false },
@@ -787,7 +809,7 @@ const OptCompiler = struct {
 
     /// Flush all items in `vstack[0..count]` to their canonical frame slots
     /// `[total_locals + i]` and release their scratch registers.
-    fn flushPrefix(self: *OptCompiler, count: usize) OptError!void {
+    pub fn flushPrefix(self: *OptCompiler, count: usize) OptError!void {
         for (self.vstack.items[0..count], 0..) |*item, i| {
             const slot: u32 = @intCast(i);
             if (item.* == .spill and item.spill == slot) continue;
@@ -993,7 +1015,7 @@ const OptCompiler = struct {
     }
 
     /// Check if `pc + 1` is `local.set k` targeting a pinned GPR local `k`.
-    fn tryFuseDestLocal(self: *OptCompiler, instrs: []const types.Instr, pc: usize) OptError!?u32 {
+    pub fn tryFuseDestLocal(self: *OptCompiler, instrs: []const types.Instr, pc: usize) OptError!?u32 {
         if (pc + 1 >= instrs.len) return null;
         if (instrs[pc + 1].op != .local_set) return null;
         const k = instrs[pc + 1].imm.idx;
@@ -1048,8 +1070,14 @@ const OptCompiler = struct {
         }
         // x10 = eff_end = x9 + access_size
         try self.asm_.addImmediate64(10, 9, @intCast(access_size));
-        // Compare against cached mem0_len in x28!
-        try self.asm_.compareRegister64(10, 28);
+        if (self.mem0_shared) {
+            // Lock-free synchronized length read: LDAR X14, [X28]
+            try self.emit32(@as(u32, 0xc8df_fc00) | (28 << 5) | 14);
+            try self.asm_.compareRegister64(10, 14);
+        } else {
+            // Compare against cached mem0_len in x28!
+            try self.asm_.compareRegister64(10, 28);
+        }
         try self.emitTrapIfCond(.hi, .out_of_bounds_memory_access);
     }
 
@@ -1150,10 +1178,16 @@ const OptCompiler = struct {
         try self.asm_.compareRegister64(9, 10);
         try self.emitTrapIfCond(.hi, .call_stack_exhausted);
 
-        // Cache mem0_base in x27 and mem0_len in x28 once!
+        // Cache mem0_base in x27 and mem0_len (or shared_len_ptr) in x28 once!
         if (self.uses_mem0) {
-            self.asm_.load64(27, 19, @offsetOf(RuntimeContext, "mem0_base")) catch return error.FrameTooLarge;
-            self.asm_.load64(28, 19, @offsetOf(RuntimeContext, "mem0_len")) catch return error.FrameTooLarge;
+            if (self.mem0_shared) {
+                self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "mem_views")) catch return error.FrameTooLarge;
+                self.asm_.load64(27, 9, @offsetOf(baseline.MemoryView, "base")) catch return error.FrameTooLarge;
+                self.asm_.load64(28, 9, @offsetOf(baseline.MemoryView, "shared_len_ptr")) catch return error.FrameTooLarge;
+            } else {
+                self.asm_.load64(27, 19, @offsetOf(RuntimeContext, "mem0_base")) catch return error.FrameTooLarge;
+                self.asm_.load64(28, 19, @offsetOf(RuntimeContext, "mem0_len")) catch return error.FrameTooLarge;
+            }
         }
 
         // Self tail-call entry point (reloads pinned params & re-zeros non-param locals in O(1) stack).
@@ -1545,7 +1579,7 @@ const OptCompiler = struct {
                 try self.shared_epilogue_branches.append(self.allocator, trap_br);
 
                 // Refresh cached mem0_base/len in case callee grew memory 0.
-                if (self.uses_mem0) {
+                if (self.uses_mem0 and !self.mem0_shared) {
                     self.asm_.load64(27, 19, @offsetOf(RuntimeContext, "mem0_base")) catch return error.FrameTooLarge;
                     self.asm_.load64(28, 19, @offsetOf(RuntimeContext, "mem0_len")) catch return error.FrameTooLarge;
                 }
@@ -1585,7 +1619,7 @@ const OptCompiler = struct {
                 const trap_br = try self.asm_.branchNotZero32Placeholder(0);
                 try self.shared_epilogue_branches.append(self.allocator, trap_br);
 
-                if (self.uses_mem0) {
+                if (self.uses_mem0 and !self.mem0_shared) {
                     self.asm_.load64(27, 19, @offsetOf(RuntimeContext, "mem0_base")) catch return error.FrameTooLarge;
                     self.asm_.load64(28, 19, @offsetOf(RuntimeContext, "mem0_len")) catch return error.FrameTooLarge;
                 }
@@ -1889,8 +1923,14 @@ const OptCompiler = struct {
             .i32_store16, .i64_store16 => try self.emitMem0Store(instr.imm.memarg, 2, 0x7820_6800),
             .memory_size => {
                 const rd = try self.allocReg();
-                // LSR Xd, X28, #16
-                try self.emit32(@as(u32, 0xd350_fc00) | (@as(u32, 28) << 5) | rd);
+                if (self.mem0_shared) {
+                    // LDAR Xd, [X28]; LSR Xd, Xd, #16
+                    try self.emit32(@as(u32, 0xc8df_fc00) | (28 << 5) | rd);
+                    try self.emit32(@as(u32, 0xd350_fc00) | (@as(u32, rd) << 5) | rd);
+                } else {
+                    // LSR Xd, X28, #16
+                    try self.emit32(@as(u32, 0xd350_fc00) | (@as(u32, 28) << 5) | rd);
+                }
                 try self.pushItem(.{ .reg = rd });
             },
             .memory_grow => {
@@ -1902,9 +1942,11 @@ const OptCompiler = struct {
                 try self.asm_.movImmediate64(1, 0);
                 self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "memory_grow_fn")) catch return error.FrameTooLarge;
                 try self.asm_.branchLinkRegister(9);
-                // Refresh cached mem0_base/len in x27/x28!
-                self.asm_.load64(27, 19, @offsetOf(RuntimeContext, "mem0_base")) catch return error.FrameTooLarge;
-                self.asm_.load64(28, 19, @offsetOf(RuntimeContext, "mem0_len")) catch return error.FrameTooLarge;
+                // Refresh cached mem0_base/len for unshared memory (shared base/len_ptr are immutable!).
+                if (!self.mem0_shared) {
+                    self.asm_.load64(27, 19, @offsetOf(RuntimeContext, "mem0_base")) catch return error.FrameTooLarge;
+                    self.asm_.load64(28, 19, @offsetOf(RuntimeContext, "mem0_len")) catch return error.FrameTooLarge;
+                }
                 // Reserve x0 as the allocated result scratch register!
                 std.debug.assert((self.reg_used & 1) == 0);
                 self.reg_used |= 1;
@@ -2189,6 +2231,7 @@ const OptCompiler = struct {
             .i64_extend16_s => try self.emitUnaryInt(0x9340_3c00, true), // SXTH Xd, Xn
             .i64_extend32_s => try self.emitUnaryInt(0x9340_7c00, true), // SXTW Xd, Xn
             .simd => try opt_simd.compileSimd(self, instrs, pc),
+            .atomic => try opt_atomic.compileAtomic(self, instrs, pc),
             else => return error.Ineligible,
         }
     }
@@ -2776,6 +2819,7 @@ pub fn compileFunction(
         .has_v128 = elig.has_v128,
         .slot_stride = slot_stride,
         .uses_mem0 = elig.uses_mem0,
+        .mem0_shared = elig.mem0_shared,
         .frame_slots = min_slots,
         .has_calls = has_calls,
     };

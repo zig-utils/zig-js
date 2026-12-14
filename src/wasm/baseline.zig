@@ -3815,9 +3815,10 @@ test "wasm baseline: native AArch64 atomics, shared memory, traps, and 4-thread 
     try exec.invoke(native_inst, 3, &.{65536}, &nr, &diag);
     try std.testing.expectEqual(@as(u64, 0), nr[0]);
 
-    // Verify every single atomic function compiled natively with 0 rejections!
+    // Verify every single atomic/shared-memory function compiled via the optimizing tier with 0 rejections (#1158)!
     const stats = native_inst.nativeBaselineStats();
     try std.testing.expect(stats.compiled_functions >= 6);
+    try std.testing.expectEqual(stats.compiled_functions, stats.optimized_functions);
     try std.testing.expectEqual(@as(usize, 0), stats.rejected_functions);
 }
 
