@@ -129,6 +129,43 @@ static void throwNativeException(void)
     [NSException raise:NSInvalidArgumentException format:@"owned-dispatch-exception"];
 }
 
+typedef struct {
+    int8_t s0;
+    uint8_t s1;
+    int16_t s2;
+    int32_t s3;
+    uint64_t s4;
+    float fs0;
+    float fs1;
+    double fs2;
+    int8_t reg0;
+} SpilledNarrowObservation;
+
+static SpilledNarrowObservation spilledNarrowObservation;
+
+static uint64_t observeSpilledNarrowScalars(
+    int8_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+    uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7,
+    int8_t s0, uint8_t s1, int16_t s2, int32_t s3, uint64_t s4,
+    double f0, double f1, double f2, double f3,
+    double f4, double f5, double f6, double f7,
+    float fs0, float fs1, double fs2)
+{
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7;
+    (void)f0; (void)f1; (void)f2; (void)f3; (void)f4; (void)f5; (void)f6; (void)f7;
+    spilledNarrowObservation = (SpilledNarrowObservation){
+        s0, s1, s2, s3, s4, fs0, fs1, fs2, a0
+    };
+    return 0x1256cafeULL;
+}
+
+static uint64_t rangeAfterFiveIntegers(uint64_t a, uint64_t b, uint64_t c,
+                                       uint64_t d, uint64_t e, NSRange range,
+                                       uint64_t tail)
+{
+    return a + b + c + d + e + range.location + range.length + tail;
+}
+
 static int check(BOOL condition, int code)
 {
     if (!condition)
@@ -275,6 +312,68 @@ int main(void)
         invalid.scratchCapacity = sizeof(scratch);
         if (check(ZJSObjCNativeCall(&invalid) == ZJSNativeCallInvalidDescriptor, 13))
             return 13;
+
+        // Live Darwin ARM64 sub-8-byte stack packing + dirty union padding check (#1256):
+        ZJSNativeArgument narrow[24];
+        memset(narrow, 0xaa, sizeof(narrow));
+        narrow[0].kind = ZJSNativeSInt8; narrow[0].value.sint8 = -19;
+        for (NSUInteger i = 1; i < 8; ++i) {
+            narrow[i].kind = ZJSNativeUInt64;
+            narrow[i].value.uint64 = i;
+        }
+        narrow[8].kind = ZJSNativeSInt8; narrow[8].value.sint8 = -5;
+        narrow[9].kind = ZJSNativeUInt8; narrow[9].value.uint8 = 42;
+        narrow[10].kind = ZJSNativeSInt16; narrow[10].value.sint16 = -1234;
+        narrow[11].kind = ZJSNativeSInt32; narrow[11].value.sint32 = -99999;
+        narrow[12].kind = ZJSNativeUInt64; narrow[12].value.uint64 = 0x1122334455667788ULL;
+        for (NSUInteger i = 0; i < 8; ++i) {
+            narrow[13 + i].kind = ZJSNativeDouble;
+            narrow[13 + i].value.float64 = (double)i;
+        }
+        narrow[21].kind = ZJSNativeFloat; narrow[21].value.float32 = 1.5f;
+        narrow[22].kind = ZJSNativeFloat; narrow[22].value.float32 = 2.25f;
+        narrow[23].kind = ZJSNativeDouble; narrow[23].value.float64 = 9.75;
+        if (invoke((void *)observeSpilledNarrowScalars, ZJSNativeUInt64, narrow, 24,
+                   &result, scratch, sizeof(scratch)) != ZJSNativeCallOK ||
+            check(result.uint64 == 0x1256cafeULL &&
+                      spilledNarrowObservation.reg0 == -19 &&
+                      spilledNarrowObservation.s0 == -5 &&
+                      spilledNarrowObservation.s1 == 42 &&
+                      spilledNarrowObservation.s2 == -1234 &&
+                      spilledNarrowObservation.s3 == -99999 &&
+                      spilledNarrowObservation.s4 == 0x1122334455667788ULL &&
+                      spilledNarrowObservation.fs0 == 1.5f &&
+                      spilledNarrowObservation.fs1 == 2.25f &&
+                      spilledNarrowObservation.fs2 == 9.75,
+                  14))
+            return 14;
+
+        // Live NSRange after 5 integers + trailing integer (exercises x86-64 r9 revert & ARM64):
+        ZJSNativeArgument range5[7] = { 0 };
+        for (NSUInteger i = 0; i < 5; ++i) {
+            range5[i].kind = ZJSNativeUInt64;
+            range5[i].value.uint64 = i + 1;
+        }
+        range5[5].kind = ZJSNativeRange;
+        range5[5].value.range = NSMakeRange(100, 200);
+        range5[6].kind = ZJSNativeUInt64;
+        range5[6].value.uint64 = 999;
+        if (invoke((void *)rangeAfterFiveIntegers, ZJSNativeUInt64, range5, 7,
+                   &result, scratch, sizeof(scratch)) != ZJSNativeCallOK ||
+            check(result.uint64 == 1 + 2 + 3 + 4 + 5 + 100 + 200 + 999, 15))
+            return 15;
+
+        // Out-of-range ZJSNativeKind descriptor fails closed without UB:
+        ZJSNativeArgument badKind = { 0 };
+        badKind.kind = (ZJSNativeKind)999;
+        if (check(invoke((void *)addTwo, ZJSNativeUInt64, &badKind, 1,
+                         &result, scratch, sizeof(scratch)) == ZJSNativeCallInvalidDescriptor,
+                  16))
+            return 16;
+        if (check(invoke((void *)addTwo, (ZJSNativeKind)999, NULL, 0,
+                         &result, scratch, sizeof(scratch)) == ZJSNativeCallInvalidDescriptor,
+                  17))
+            return 17;
     }
     return 0;
 }
