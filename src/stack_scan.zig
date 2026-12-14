@@ -78,10 +78,11 @@ extern "c" fn pthread_get_stacksize_np(thread: std.c.pthread_t) usize;
 extern "c" fn pthread_getattr_np(thread: std.c.pthread_t, attr: *std.c.pthread_attr_t) c_int;
 extern "c" fn pthread_attr_getstack(attr: *const std.c.pthread_attr_t, addr: *?*anyopaque, size: *usize) c_int;
 extern "c" fn pthread_attr_destroy(attr: *std.c.pthread_attr_t) c_int;
+extern "kernel32" fn GetCurrentThreadStackLimits(low_limit: *usize, high_limit: *usize) callconv(.winapi) void;
 
 /// Query the running thread's OS stack bounds, or `null` if the platform does
 /// not expose them. Only the branch matching `builtin.os.tag` is compiled, so
-/// the Linux-only externs are never referenced on Darwin and vice versa.
+/// platform-specific externs are never referenced on other targets.
 fn queryOsBounds() ?StackBounds {
     switch (builtin.os.tag) {
         .macos, .ios, .tvos, .watchos, .visionos => {
@@ -103,6 +104,13 @@ fn queryOsBounds() ?StackBounds {
             const low = @intFromPtr(addr orelse return null);
             if (low == 0 or size == 0) return null;
             return .{ .base = low + size, .limit = low };
+        },
+        .windows => {
+            var low: usize = 0;
+            var high: usize = 0;
+            GetCurrentThreadStackLimits(&low, &high);
+            if (low == 0 or high <= low) return null;
+            return .{ .base = high, .limit = low };
         },
         else => return null,
     }
@@ -226,13 +234,14 @@ pub fn scanRecord(rec: *const ParkScan, v: anytype) void {
     v.markConservativeWords(@ptrFromInt(lo), words);
 }
 
-/// Callee-saved general-purpose registers per target. A live `Value`'s `*Object`
+/// Callee-saved general-purpose registers per target ABI. A live `Value`'s `*Object`
 /// word can sit in one of these across the collection call, where the ordinary
-/// stack scan would miss it; we spill them into a stack buffer (inside the
-/// scanned range) so the conservative pass picks them up.
-const spill_count: usize = switch (builtin.cpu.arch) {
+/// stack scan would miss it; we spill them into a buffer and explicitly mark
+/// them so the conservative pass picks them up on every ABI (including Win64's
+/// additional callee-saved `rdi`/`rsi` registers, #500 / #1252).
+pub const spill_count: usize = switch (builtin.cpu.arch) {
     .aarch64, .aarch64_be => 11, // x19–x28, x29 (fp)
-    .x86_64 => 6, // rbx, rbp, r12–r15
+    .x86_64 => if (builtin.os.tag == .windows) 8 else 6, // Win64 adds rdi, rsi to rbx, rbp, r12–r15
     else => 1,
 };
 
@@ -250,11 +259,8 @@ inline fn spillRegisters(buf: *[spill_count]usize) void {
             : .{ .memory = true }),
         // Spill each callee-saved register to a memory output (a per-register
         // `=m` slot, so the source registers are never clobbered mid-sequence),
-        // then copy into `buf`. Zig's inline-asm output grammar only accepts a
-        // plain identifier, and LLVM rejects the `off(%[b])` displacement-from-a-
-        // `"r"`-operand form, so a stack scalar per register is the portable way.
-        // This branch never compiled before (the engine had only been built on
-        // aarch64, where the comptime switch picks the branch above).
+        // then copy into `buf`. On Windows x64 (`builtin.os.tag == .windows`),
+        // `rdi` and `rsi` are also callee-saved and must be rooted (#500 / #1252).
         .x86_64 => {
             var r0: usize = undefined;
             var r1: usize = undefined;
@@ -262,27 +268,59 @@ inline fn spillRegisters(buf: *[spill_count]usize) void {
             var r3: usize = undefined;
             var r4: usize = undefined;
             var r5: usize = undefined;
-            asm volatile (
-                \\movq %%rbx, %[r0]
-                \\movq %%rbp, %[r1]
-                \\movq %%r12, %[r2]
-                \\movq %%r13, %[r3]
-                \\movq %%r14, %[r4]
-                \\movq %%r15, %[r5]
-                : [r0] "=m" (r0),
-                  [r1] "=m" (r1),
-                  [r2] "=m" (r2),
-                  [r3] "=m" (r3),
-                  [r4] "=m" (r4),
-                  [r5] "=m" (r5),
-                :
-                : .{ .memory = true });
-            buf[0] = r0;
-            buf[1] = r1;
-            buf[2] = r2;
-            buf[3] = r3;
-            buf[4] = r4;
-            buf[5] = r5;
+            if (comptime builtin.os.tag == .windows) {
+                var r6: usize = undefined;
+                var r7: usize = undefined;
+                asm volatile (
+                    \\movq %%rbx, %[r0]
+                    \\movq %%rbp, %[r1]
+                    \\movq %%r12, %[r2]
+                    \\movq %%r13, %[r3]
+                    \\movq %%r14, %[r4]
+                    \\movq %%r15, %[r5]
+                    \\movq %%rdi, %[r6]
+                    \\movq %%rsi, %[r7]
+                    : [r0] "=m" (r0),
+                      [r1] "=m" (r1),
+                      [r2] "=m" (r2),
+                      [r3] "=m" (r3),
+                      [r4] "=m" (r4),
+                      [r5] "=m" (r5),
+                      [r6] "=m" (r6),
+                      [r7] "=m" (r7),
+                    :
+                    : .{ .memory = true });
+                buf[0] = r0;
+                buf[1] = r1;
+                buf[2] = r2;
+                buf[3] = r3;
+                buf[4] = r4;
+                buf[5] = r5;
+                buf[6] = r6;
+                buf[7] = r7;
+            } else {
+                asm volatile (
+                    \\movq %%rbx, %[r0]
+                    \\movq %%rbp, %[r1]
+                    \\movq %%r12, %[r2]
+                    \\movq %%r13, %[r3]
+                    \\movq %%r14, %[r4]
+                    \\movq %%r15, %[r5]
+                    : [r0] "=m" (r0),
+                      [r1] "=m" (r1),
+                      [r2] "=m" (r2),
+                      [r3] "=m" (r3),
+                      [r4] "=m" (r4),
+                      [r5] "=m" (r5),
+                    :
+                    : .{ .memory = true });
+                buf[0] = r0;
+                buf[1] = r1;
+                buf[2] = r2;
+                buf[3] = r3;
+                buf[4] = r4;
+                buf[5] = r5;
+            }
         },
         else => buf[0] = 0,
     }
@@ -414,9 +452,12 @@ pub fn scan(v: anytype) bool {
     // back to quiescent-only behavior.
     if (stack_high == null and os_stack_base == 0) return false;
 
-    // Force callee-saved registers onto the stack inside the range we scan.
+    // Force callee-saved registers onto the stack and mark them directly
+    // (mirroring `scanRecord`), so even red-zone or frame-layout optimizations
+    // cannot skip a spilled callee-saved root.
     var regs: [spill_count]usize = undefined;
     spillRegisters(&regs);
+    for (regs) |word_val| v.markConservativeWord(word_val);
 
     // Real current stack pointer: the lowest live address. Everything from here
     // up to `high` is a live frame (downward-growing stacks: aarch64/x86_64).
@@ -506,4 +547,34 @@ test "stack_scan: park publishes a bounded, non-empty range" {
     try std.testing.expect(rec.lo >= os_stack_limit);
     try std.testing.expect(rec.high <= os_stack_base);
     try std.testing.expect(rec.high > rec.lo);
+}
+
+test "stack_scan: ABI spill_count covers every callee-saved GPR and scan marks spilled registers (#500 / #1252)" {
+    const expected_spills: usize = switch (builtin.cpu.arch) {
+        .aarch64, .aarch64_be => 11,
+        .x86_64 => if (builtin.os.tag == .windows) 8 else 6,
+        else => 1,
+    };
+    try std.testing.expectEqual(expected_spills, spill_count);
+
+    var anchor: usize = 0x1234_5678;
+    const saved = enter(@intFromPtr(&anchor));
+    defer leave(saved);
+
+    const Counter = struct {
+        reg_words: usize = 0,
+        stack_words: usize = 0,
+        pub fn markConservativeWord(self: *@This(), _: usize) void {
+            self.reg_words += 1;
+        }
+        pub fn markConservativeWords(self: *@This(), _: [*]const usize, count: usize) void {
+            self.stack_words += count;
+        }
+    };
+    var counter = Counter{};
+    const ran = scan(&counter);
+    if (supported) {
+        try std.testing.expect(ran);
+        try std.testing.expectEqual(spill_count, counter.reg_words);
+    }
 }
