@@ -15,6 +15,7 @@ const baseline_x86_64 = @import("baseline_x86_64.zig");
 const optimize = @import("optimize.zig");
 const aarch64 = @import("../jit/aarch64.zig");
 const executable_memory = @import("../jit/executable_memory.zig");
+const runtime_threads = @import("../runtime_threads.zig");
 pub const observability = @import("../jit/native_observability.zig");
 
 const Assembler = aarch64.Assembler;
@@ -72,6 +73,7 @@ pub const RejectionReason = enum(u8) {
     out_of_memory,
     code_budget_exceeded,
     policy_restricted,
+    scratch_budget_exceeded,
 };
 
 pub const Stats = struct {
@@ -521,44 +523,63 @@ pub const Store = struct {
         }
 
         var used_optimizer = false;
-        const opt_result: ?CompiledFunc = if (enable_optimize and builtin.cpu.arch == .aarch64) blk: {
-            break :blk optimize.compileFunction(self.gpa, mod, mem0_usable, def_idx, has_calls) catch |err| switch (err) {
-                error.OutOfMemory => {
+        const compiled_opt: ?CompiledFunc = compile_blk: {
+            var work = runtime_threads.beginInternalWork(.wasm_compilation);
+            defer work.end();
+            var scratch = runtime_threads.ScratchAllocator.init(.wasm_compilation, self.gpa);
+            defer scratch.deinit();
+            const scratch_alloc = scratch.allocator();
+            const denials_before = runtime_threads.snapshot().scratch.domain(.wasm_compilation).policy_rejections;
+
+            const opt_result: ?CompiledFunc = if (enable_optimize and builtin.cpu.arch == .aarch64) blk: {
+                break :blk optimize.compileFunction(scratch_alloc, mod, mem0_usable, def_idx, has_calls) catch |err| switch (err) {
+                    error.OutOfMemory => {
+                        if (runtime_threads.snapshot().scratch.domain(.wasm_compilation).policy_rejections > denials_before) {
+                            self.recordRejectionLocked(def_idx, .scratch_budget_exceeded);
+                            break :compile_blk null;
+                        }
+                        self.slots[def_idx] = .uncompiled;
+                        return error.OutOfMemory;
+                    },
+                    else => null,
+                };
+            } else null;
+
+            if (opt_result) |opt_c| {
+                used_optimizer = true;
+                break :compile_blk opt_c;
+            }
+            break :compile_blk (if (builtin.cpu.arch == .x86_64)
+                baseline_x86_64.compileFunction(scratch_alloc, mod, mem0_usable, def_idx, has_calls)
+            else
+                compileFunction(scratch_alloc, mod, mem0_usable, def_idx, has_calls)) catch |err| {
+                if (err == error.OutOfMemory) {
+                    if (runtime_threads.snapshot().scratch.domain(.wasm_compilation).policy_rejections > denials_before) {
+                        self.recordRejectionLocked(def_idx, .scratch_budget_exceeded);
+                        break :compile_blk null;
+                    }
                     self.slots[def_idx] = .uncompiled;
                     return error.OutOfMemory;
-                },
-                else => null,
+                }
+                const reason: RejectionReason = switch (err) {
+                    error.NonNumericSignature => .non_numeric_signature,
+                    error.NonNumericLocal => .non_numeric_local,
+                    error.UnsupportedOpcode => .unsupported_opcode,
+                    error.UnsupportedMemory => .unsupported_memory,
+                    error.UnsupportedGlobal => .unsupported_global,
+                    error.UnsupportedBlockType => .unsupported_block_type,
+                    error.UnsupportedCallTarget => .unsupported_call_target,
+                    error.FrameTooLarge => .frame_too_large,
+                    error.CodeTooLarge => .code_too_large,
+                    error.NoSpace => .out_of_memory,
+                    error.UnsupportedTarget => .unsupported_target,
+                    error.OutOfMemory => unreachable,
+                };
+                self.recordRejectionLocked(def_idx, reason);
+                break :compile_blk null;
             };
-        } else null;
-
-        var compiled: CompiledFunc = if (opt_result) |opt_c| blk: {
-            used_optimizer = true;
-            break :blk opt_c;
-        } else (if (builtin.cpu.arch == .x86_64)
-            baseline_x86_64.compileFunction(self.gpa, mod, mem0_usable, def_idx, has_calls)
-        else
-            compileFunction(self.gpa, mod, mem0_usable, def_idx, has_calls)) catch |err| {
-            if (err == error.OutOfMemory) {
-                self.slots[def_idx] = .uncompiled;
-                return error.OutOfMemory;
-            }
-            const reason: RejectionReason = switch (err) {
-                error.NonNumericSignature => .non_numeric_signature,
-                error.NonNumericLocal => .non_numeric_local,
-                error.UnsupportedOpcode => .unsupported_opcode,
-                error.UnsupportedMemory => .unsupported_memory,
-                error.UnsupportedGlobal => .unsupported_global,
-                error.UnsupportedBlockType => .unsupported_block_type,
-                error.UnsupportedCallTarget => .unsupported_call_target,
-                error.FrameTooLarge => .frame_too_large,
-                error.CodeTooLarge => .code_too_large,
-                error.NoSpace => .out_of_memory,
-                error.UnsupportedTarget => .unsupported_target,
-                error.OutOfMemory => unreachable,
-            };
-            self.recordRejectionLocked(def_idx, reason);
-            return null;
         };
+        var compiled = compiled_opt orelse return null;
         const fn_code_bytes = compiled.memory.executableBytes().len;
         if (self.stats.code_bytes + fn_code_bytes > self.max_code_bytes) {
             compiled.memory.deinit();
@@ -5550,4 +5571,58 @@ test "wasm optimizer: O(1) 300-entry br_table, bulk-memory ops, and O(1)-stack r
     try exec.invoke(rci_opt, 0, &.{ 5000, 0 }, &ro, &diag);
     try std.testing.expectEqual(@as(u64, 5000 * 5001 / 2), ro[0]);
     try std.testing.expectEqual(@as(usize, 1), rci_opt.nativeBaselineStats().optimized_functions);
+}
+
+test "wasm native compilation obeys runtime_threads internal-work and scratch budgets (#502 / #1173)" {
+    if (!supported) return;
+    const alloc = std.testing.allocator;
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const exec = @import("exec.zig");
+
+    const wasm_bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x06, 0x01, 0x60, 0x01, 0x7f, 0x01, 0x7f,
+        0x03, 0x02, 0x01, 0x00,
+        0x0a, 0x09, 0x01,
+        0x07, 0x00, 0x20, 0x00, 0x41, 0x05, 0x6a, 0x0b,
+    };
+    var diag = types.Diagnostic{};
+    const mod = try decode.decode(alloc, &wasm_bytes, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    // 1. Normal compilation accounts work completion + zero-leak scratch balance.
+    const snap_before = runtime_threads.snapshot();
+    {
+        const inst = try exec.instantiate(alloc, mod, .{}, &diag);
+        defer exec.destroyInstance(alloc, inst);
+        var out = [_]u64{0};
+        try exec.invoke(inst, 0, &.{37}, &out, &diag);
+        try std.testing.expectEqual(@as(u64, 42), out[0]);
+        try std.testing.expectEqual(@as(usize, 1), inst.nativeBaselineStats().compiled_functions);
+    }
+    const snap_mid = runtime_threads.snapshot();
+    try std.testing.expect(snap_mid.work(.wasm_compilation).completions >= snap_before.work(.wasm_compilation).completions + 1);
+    try std.testing.expect(snap_mid.scratch.domain(.wasm_compilation).admissions > snap_before.scratch.domain(.wasm_compilation).admissions);
+    try std.testing.expectEqual(snap_before.scratch.domain(.wasm_compilation).current_bytes, snap_mid.scratch.domain(.wasm_compilation).current_bytes);
+
+    // 2. Zero scratch budget cleanly falls back to interpreter with RejectionReason.scratch_budget_exceeded!
+    var denied_limits = runtime_threads.ScratchLimits{};
+    denied_limits.max_domain_bytes[@intFromEnum(runtime_threads.ScratchKind.wasm_compilation)] = 0;
+    const prev_limits = runtime_threads.setScratchLimits(denied_limits);
+    defer _ = runtime_threads.setScratchLimits(prev_limits);
+
+    const inst2 = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, inst2);
+    var out2 = [_]u64{0};
+    try exec.invoke(inst2, 0, &.{95}, &out2, &diag);
+    try std.testing.expectEqual(@as(u64, 100), out2[0]);
+    const st2 = inst2.nativeBaselineStats();
+    try std.testing.expectEqual(@as(usize, 0), st2.compiled_functions);
+    try std.testing.expectEqual(@as(usize, 1), st2.rejectionCount(.scratch_budget_exceeded));
+
+    const snap_after = runtime_threads.snapshot();
+    try std.testing.expect(snap_after.scratch.domain(.wasm_compilation).policy_rejections > snap_mid.scratch.domain(.wasm_compilation).policy_rejections);
+    try std.testing.expectEqual(snap_before.scratch.domain(.wasm_compilation).current_bytes, snap_after.scratch.domain(.wasm_compilation).current_bytes);
 }
