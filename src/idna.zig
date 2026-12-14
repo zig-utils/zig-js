@@ -32,9 +32,87 @@ fn adapt(delta_in: u64, numpoints: u64, firsttime: bool) u64 {
     return k + ((base - tmin + 1) * delta) / (delta + skew);
 }
 
+const puny_fast_threshold: usize = 64;
+
+/// 1-indexed Binary Indexed Tree (Fenwick tree) used to keep Punycode encoding
+/// and decoding O(N log N) instead of O(N^2) on long adversarial labels (#493 / #1233).
+const Fenwick = struct {
+    tree: []u32,
+
+    fn initZero(arena: std.mem.Allocator, len: usize) !Fenwick {
+        const tree = try arena.alloc(u32, len + 1);
+        @memset(tree, 0);
+        return .{ .tree = tree };
+    }
+
+    fn initOnes(arena: std.mem.Allocator, len: usize) !Fenwick {
+        const tree = try arena.alloc(u32, len + 1);
+        tree[0] = 0;
+        for (1..len + 1) |i| {
+            tree[i] = @intCast(i & (~i +% 1));
+        }
+        return .{ .tree = tree };
+    }
+
+    inline fn addOne(self: *Fenwick, pos: usize) void {
+        var idx = pos + 1;
+        while (idx < self.tree.len) : (idx += idx & (~idx +% 1)) {
+            self.tree[idx] += 1;
+        }
+    }
+
+    inline fn subOne(self: *Fenwick, pos: usize) void {
+        var idx = pos + 1;
+        while (idx < self.tree.len) : (idx += idx & (~idx +% 1)) {
+            self.tree[idx] -= 1;
+        }
+    }
+
+    /// Count of 1s in `[0, pos)`.
+    inline fn prefixBefore(self: *const Fenwick, pos: usize) u32 {
+        var sum: u32 = 0;
+        var idx = pos;
+        while (idx > 0) : (idx &= idx - 1) {
+            sum += self.tree[idx];
+        }
+        return sum;
+    }
+
+    /// 0-based index of the `k`-th (0-based) slot currently holding 1.
+    inline fn kthOne(self: *const Fenwick, k: usize) usize {
+        const n = self.tree.len - 1;
+        var step: usize = @as(usize, 1) << @intCast(std.math.log2_int(usize, n));
+        var idx: usize = 0;
+        var rem: usize = k;
+        while (step > 0) : (step >>= 1) {
+            const next = idx + step;
+            if (next <= n and self.tree[next] <= rem) {
+                rem -= self.tree[next];
+                idx = next;
+            }
+        }
+        return idx;
+    }
+};
+
+inline fn appendPunyVarint(arena: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), delta: u64, bias: u64) !void {
+    var q = delta;
+    var k: u64 = base;
+    while (true) : (k += base) {
+        const t: u64 = if (k <= bias) tmin else if (k >= bias + tmax) tmax else k - bias;
+        if (q < t) break;
+        try out.append(arena, digit(@intCast(t + (q - t) % (base - t))));
+        q = (q - t) / (base - t);
+    }
+    try out.append(arena, digit(@intCast(q)));
+}
+
 /// Punycode-encode a label's code points (RFC 3492), without the `xn--` prefix.
+/// Uses the direct loop for short labels (`<= 64`) and an O(N log N) sorted +
+/// Fenwick-tree algorithm for long labels so adversarial hosts cannot hit O(N^2).
 fn punyEncode(arena: std.mem.Allocator, cps: []const u21) !?[]const u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
+    try out.ensureTotalCapacity(arena, cps.len + 16);
     var n: u64 = initial_n;
     var delta: u64 = 0;
     var bias: u64 = initial_bias;
@@ -45,33 +123,77 @@ fn punyEncode(arena: std.mem.Allocator, cps: []const u21) !?[]const u8 {
     };
     var h = b;
     if (b > 0) try out.append(arena, '-');
-    while (h < cps.len) {
-        var m: u64 = 0x10FFFF + 1;
-        for (cps) |c| if (@as(u64, c) >= n and @as(u64, c) < m) {
-            m = c;
-        };
-        delta += (m - n) * (@as(u64, h) + 1);
-        n = m;
-        for (cps) |cc| {
-            const c: u64 = cc;
-            if (c < n) delta += 1;
-            if (c == n) {
-                var q = delta;
-                var k: u64 = base;
-                while (true) : (k += base) {
-                    const t: u64 = if (k <= bias) tmin else if (k >= bias + tmax) tmax else k - bias;
-                    if (q < t) break;
-                    try out.append(arena, digit(@intCast(t + (q - t) % (base - t))));
-                    q = (q - t) / (base - t);
+    if (h == cps.len) return out.items;
+
+    if (cps.len <= puny_fast_threshold) {
+        while (h < cps.len) {
+            var m: u64 = 0x10FFFF + 1;
+            for (cps) |c| if (@as(u64, c) >= n and @as(u64, c) < m) {
+                m = c;
+            };
+            const step = std.math.mul(u64, m - n, @as(u64, h) + 1) catch return null;
+            delta = std.math.add(u64, delta, step) catch return null;
+            n = m;
+            for (cps) |cc| {
+                const c: u64 = cc;
+                if (c < n) delta = std.math.add(u64, delta, 1) catch return null;
+                if (c == n) {
+                    try appendPunyVarint(arena, &out, delta, bias);
+                    bias = adapt(delta, @as(u64, h) + 1, h == b);
+                    delta = 0;
+                    h += 1;
                 }
-                try out.append(arena, digit(@intCast(q)));
-                bias = adapt(delta, @as(u64, h) + 1, h == b);
-                delta = 0;
-                h += 1;
             }
+            delta = std.math.add(u64, delta, 1) catch return null;
+            n += 1;
         }
-        delta += 1;
+        return out.items;
+    }
+
+    const Entry = struct {
+        cp: u21,
+        pos: u32,
+        fn lessThan(_: void, a: @This(), rhs: @This()) bool {
+            if (a.cp != rhs.cp) return a.cp < rhs.cp;
+            return a.pos < rhs.pos;
+        }
+    };
+    const non_ascii = try arena.alloc(Entry, cps.len - b);
+    var bit = try Fenwick.initZero(arena, cps.len);
+    var ni: usize = 0;
+    for (cps, 0..) |c, pos| {
+        if (c < 0x80) {
+            bit.addOne(pos);
+        } else {
+            non_ascii[ni] = .{ .cp = c, .pos = @intCast(pos) };
+            ni += 1;
+        }
+    }
+    std.mem.sortUnstable(Entry, non_ascii, {}, Entry.lessThan);
+
+    var gi: usize = 0;
+    while (gi < non_ascii.len) {
+        const m: u64 = non_ascii[gi].cp;
+        const step = std.math.mul(u64, m - n, @as(u64, h) + 1) catch return null;
+        delta = std.math.add(u64, delta, step) catch return null;
+        n = m;
+
+        const h_before: u64 = h;
+        var prev_less: u32 = 0;
+        const group_start = gi;
+        while (gi < non_ascii.len and non_ascii[gi].cp == non_ascii[group_start].cp) : (gi += 1) {
+            const cur_less = bit.prefixBefore(non_ascii[gi].pos);
+            delta = std.math.add(u64, delta, cur_less - prev_less) catch return null;
+            prev_less = cur_less;
+            try appendPunyVarint(arena, &out, delta, bias);
+            bias = adapt(delta, @as(u64, h) + 1, h == b);
+            delta = 0;
+            h += 1;
+        }
+        // Remaining indices after the last occurrence of `m` with code point < m, plus +1 per RFC 3492.
+        delta = std.math.add(u64, h_before - prev_less, 1) catch return null;
         n += 1;
+        for (non_ascii[group_start..gi]) |entry| bit.addOne(entry.pos);
     }
     return out.items;
 }
@@ -87,19 +209,23 @@ fn digitValue(c: u8) ?u32 {
 
 /// Punycode-decode `input` (the text after `xn--`) to code points (RFC 3492), or
 /// null on any malformation (bad digit, truncation, or overflow).
+/// Reconstructs long labels (`> 64`) in reverse with an order-statistic Fenwick
+/// tree in O(N log N) time instead of O(N^2) mid-array shifts.
 fn punyDecode(arena: std.mem.Allocator, input: []const u8) !?[]const u21 {
-    var out: std.ArrayListUnmanaged(u21) = .empty;
     var n: u64 = initial_n;
     var bias: u64 = initial_bias;
     // Basic code points: everything before the last hyphen.
+    var basic: []const u8 = &.{};
     var pos: usize = 0;
     if (std.mem.lastIndexOfScalar(u8, input, '-')) |last| {
-        for (input[0..last]) |c| {
-            if (c >= 0x80) return null;
-            try out.append(arena, c);
-        }
+        for (input[0..last]) |c| if (c >= 0x80) return null;
+        basic = input[0..last];
         pos = last + 1;
     }
+
+    const InsertOp = struct { pos: u32, cp: u21 };
+    var ops: std.ArrayListUnmanaged(InsertOp) = .empty;
+    var cur_len: usize = basic.len;
     var i: u64 = 0;
     while (pos < input.len) {
         const oldi = i;
@@ -116,16 +242,56 @@ fn punyDecode(arena: std.mem.Allocator, input: []const u8) !?[]const u21 {
             if (w > 0x7fffffff / (base - t)) return null;
             w *= (base - t);
         }
-        const out_len = out.items.len + 1;
+        const out_len = cur_len + 1;
         bias = adapt(i - oldi, out_len, oldi == 0);
         if (i / out_len > 0x10FFFF - n) return null;
         n += i / out_len;
         i %= out_len;
         if (n > 0x10FFFF or (n >= 0xD800 and n <= 0xDFFF)) return null;
-        try out.insert(arena, @intCast(i), @intCast(n));
+        try ops.append(arena, .{ .pos = @intCast(i), .cp = @intCast(n) });
+        cur_len = out_len;
         i += 1;
     }
-    return out.items;
+
+    if (cur_len == 0) return &.{};
+    const result = try arena.alloc(u21, cur_len);
+    if (ops.items.len == 0) {
+        for (basic, 0..) |c, idx| result[idx] = c;
+        return result;
+    }
+
+    if (cur_len <= puny_fast_threshold) {
+        for (basic, 0..) |c, idx| result[idx] = c;
+        var filled: usize = basic.len;
+        for (ops.items) |op| {
+            const p: usize = op.pos;
+            std.mem.copyBackwards(u21, result[p + 1 .. filled + 1], result[p..filled]);
+            result[p] = op.cp;
+            filled += 1;
+        }
+        return result;
+    }
+
+    const empty_sentinel: u21 = 0x1FFFFF;
+    @memset(result, empty_sentinel);
+    var bit = try Fenwick.initOnes(arena, cur_len);
+    var oi: usize = ops.items.len;
+    while (oi > 0) {
+        oi -= 1;
+        const op = ops.items[oi];
+        const slot = bit.kthOne(op.pos);
+        result[slot] = op.cp;
+        bit.subOne(slot);
+    }
+    var bi: usize = 0;
+    for (result) |*slot| {
+        if (slot.* == empty_sentinel) {
+            slot.* = basic[bi];
+            bi += 1;
+        }
+    }
+    std.debug.assert(bi == basic.len);
+    return result;
 }
 
 /// Validate an `xn--` label: it must be canonical Punycode — decode it, then
@@ -155,46 +321,55 @@ fn joinType(cp: u21) ?data.JoinType {
 /// UTS-46 label validity (the subset the URL host parser needs, CheckHyphens
 /// off): a label may not begin with a combining mark, and ZWJ/ZWNJ (CheckJoiners)
 /// are only valid in a virama / joining-type context (RFC 5892 A.1/A.2).
+/// Strict O(N) via single left-to-right and right-to-left joiner passes.
 fn validateLabel(cps: []const u21) bool {
     if (cps.len == 0) return true;
     if (isMark(cps[0])) return false;
     // Every code point must be "valid"/"deviation" (kept) — a mapped, ignored,
     // or disallowed code point means the label is not in canonical form. This is
     // what rejects a bogus `xn--` label that decodes to disallowed code points.
-    for (cps) |cp| switch (lookup(cp)) {
-        .keep => {},
-        else => return false,
-    };
+    var has_context_zwnj = false;
     for (cps, 0..) |cp, i| {
+        switch (lookup(cp)) {
+            .keep => {},
+            else => return false,
+        }
         if (cp == 0x200D) { // ZWJ: only immediately after a virama
             if (i == 0 or !isVirama(cps[i - 1])) return false;
         } else if (cp == 0x200C) { // ZWNJ (CheckJoiners, matching ICU)
             if (i == 0) return false;
-            if (isVirama(cps[i - 1])) continue;
-            // Before: skip {T,R}, require {L,D}. After: skip {T,L}, require {R,D}.
-            // (ICU is looser than strict RFC 5892, which forbids R before.)
-            var ok_before = false;
-            var b = i - 1;
-            while (true) {
-                const jt = joinType(cps[b]);
-                if (jt != .t and jt != .r) {
-                    ok_before = (jt == .l or jt == .d);
-                    break;
-                }
-                if (b == 0) break;
-                b -= 1;
-            }
-            if (!ok_before) return false;
-            var ok_after = false;
-            var f = i + 1;
-            while (f < cps.len) : (f += 1) {
-                const jt = joinType(cps[f]);
-                if (jt != .t and jt != .l) {
-                    ok_after = (jt == .r or jt == .d);
-                    break;
-                }
-            }
-            if (!ok_after) return false;
+            if (!isVirama(cps[i - 1])) has_context_zwnj = true;
+        }
+    }
+    if (!has_context_zwnj) return true;
+
+    // Before: skip {T,R}, require {L,D}. (ICU is looser than strict RFC 5892, which forbids R before.)
+    var before_ok = false;
+    for (cps, 0..) |cp, i| {
+        if (cp == 0x200C and !isVirama(cps[i - 1])) {
+            if (!before_ok) return false;
+        }
+        const jt = joinType(cp);
+        if (jt == .l or jt == .d) {
+            before_ok = true;
+        } else if (jt != .t and jt != .r) {
+            before_ok = false;
+        }
+    }
+    // After: skip {T,L}, require {R,D}.
+    var after_ok = false;
+    var i: usize = cps.len;
+    while (i > 0) {
+        i -= 1;
+        const cp = cps[i];
+        if (cp == 0x200C and !isVirama(cps[i - 1])) {
+            if (!after_ok) return false;
+        }
+        const jt = joinType(cp);
+        if (jt == .r or jt == .d) {
+            after_ok = true;
+        } else if (jt != .t and jt != .l) {
+            after_ok = false;
         }
     }
     return true;
@@ -478,4 +653,102 @@ test "IDNA domainToAscii handles ASCII, uppercase SIMD, forbidden bytes, xn-- la
     try std.testing.expectEqualStrings("xn--bcher-kva.example", (try domainToAscii(alloc, "Bücher.Example")).?);
     try std.testing.expectEqualStrings("xn--caf-dma.com", (try domainToAscii(alloc, "café.com")).?);
     try std.testing.expectEqualStrings("xn--wgv71a119e.jp", (try domainToAscii(alloc, "日本語.jp")).?);
+}
+
+test "IDNA O(N log N) Fenwick punyEncode/punyDecode matches naive RFC 3492 across thresholds (#1233)" {
+    const Reference = struct {
+        fn encodeNaive(arena: std.mem.Allocator, cps: []const u21) ![]const u8 {
+            var out: std.ArrayListUnmanaged(u8) = .empty;
+            var n: u64 = initial_n;
+            var delta: u64 = 0;
+            var bias: u64 = initial_bias;
+            var b: usize = 0;
+            for (cps) |c| if (c < 0x80) {
+                try out.append(arena, @intCast(c));
+                b += 1;
+            };
+            var h = b;
+            if (b > 0) try out.append(arena, '-');
+            while (h < cps.len) {
+                var m: u64 = 0x10FFFF + 1;
+                for (cps) |c| if (@as(u64, c) >= n and @as(u64, c) < m) {
+                    m = c;
+                };
+                delta += (m - n) * (@as(u64, h) + 1);
+                n = m;
+                for (cps) |cc| {
+                    const c: u64 = cc;
+                    if (c < n) delta += 1;
+                    if (c == n) {
+                        try appendPunyVarint(arena, &out, delta, bias);
+                        bias = adapt(delta, @as(u64, h) + 1, h == b);
+                        delta = 0;
+                        h += 1;
+                    }
+                }
+                delta += 1;
+                n += 1;
+            }
+            return out.items;
+        }
+    };
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // Test lengths spanning below, at, and well above puny_fast_threshold (64),
+    // covering mixed ASCII+duplicates, reverse-order CJK, all-non-ASCII, and supplementary plane.
+    for ([_]usize{ 1, 17, 63, 64, 65, 66, 128, 300 }) |len| {
+        const cps = try alloc.alloc(u21, len);
+        for (0..len) |i| {
+            cps[i] = switch (i % 5) {
+                0 => @intCast('a' + (i % 26)),
+                1 => 0x00E9, // repeated 'é'
+                2 => @intCast(0x4E00 + (len - i)), // descending CJK
+                3 => @intCast(0x4E00 + (i % 13)), // clustered duplicates
+                else => @intCast(0x1F600 + (i % 64)), // supplementary plane
+            };
+        }
+        const expected = try Reference.encodeNaive(alloc, cps);
+        const actual = (try punyEncode(alloc, cps)).?;
+        try std.testing.expectEqualStrings(expected, actual);
+
+        const decoded = (try punyDecode(alloc, actual)).?;
+        try std.testing.expectEqualSlices(u21, cps, decoded);
+
+        // Also test all-non-ASCII (no basic '-' delimiter).
+        for (0..len) |i| cps[i] = @intCast(0x3042 + ((i * 7) % 80));
+        const expected_no_ascii = try Reference.encodeNaive(alloc, cps);
+        const actual_no_ascii = (try punyEncode(alloc, cps)).?;
+        try std.testing.expectEqualStrings(expected_no_ascii, actual_no_ascii);
+        const decoded_no_ascii = (try punyDecode(alloc, actual_no_ascii)).?;
+        try std.testing.expectEqualSlices(u21, cps, decoded_no_ascii);
+    }
+
+    // Full domainToAscii -> xn-- round-trip on a 512-char Unicode label.
+    var long_utf8: std.ArrayListUnmanaged(u8) = .empty;
+    var enc_buf: [4]u8 = undefined;
+    for (0..512) |i| {
+        const cp: u21 = if ((i & 7) == 0) @intCast('a' + (i % 26)) else @intCast(0x4E00 + i);
+        const n = std.unicode.utf8Encode(cp, &enc_buf) catch unreachable;
+        try long_utf8.appendSlice(alloc, enc_buf[0..n]);
+    }
+    const xn = (try domainToAscii(alloc, long_utf8.items)).?;
+    try std.testing.expect(std.mem.startsWith(u8, xn, "xn--"));
+    const rt = (try domainToAscii(alloc, xn)).?;
+    try std.testing.expectEqualStrings(xn, rt);
+}
+
+test "IDNA linear validateLabel enforces ZWNJ/ZWJ context rules (#1233)" {
+    // Valid Arabic ZWNJ surrounded by dual-joining BEH (U+0628) and transparent marks (U+064B).
+    try std.testing.expect(validateLabel(&.{ 0x0628, 0x064B, 0x064B, 0x200C, 0x064B, 0x0628 }));
+    // Valid virama (Devanagari U+094D) + ZWNJ and virama + ZWJ.
+    try std.testing.expect(validateLabel(&.{ 0x0915, 0x094D, 0x200C, 0x0915 }));
+    try std.testing.expect(validateLabel(&.{ 0x0915, 0x094D, 0x200D, 0x0915 }));
+    // Invalid: ZWNJ at index 0, adjacent ZWNJs, non-joining Latin context, ZWJ without virama.
+    try std.testing.expect(!validateLabel(&.{ 0x200C, 0x0628 }));
+    try std.testing.expect(!validateLabel(&.{ 0x0628, 0x200C, 0x200C, 0x0628 }));
+    try std.testing.expect(!validateLabel(&.{ 'a', 0x200C, 'b' }));
+    try std.testing.expect(!validateLabel(&.{ 0x0628, 0x200D, 0x0628 }));
 }
