@@ -579,6 +579,8 @@ pub const Instance = struct {
     /// (and `enable_native_baseline` is true), eligible functions compile via
     /// the register-allocating optimizing tier with transparent baseline fallback.
     enable_native_optimize: bool = baseline.supported,
+    /// Per-instance executable code footprint ceiling in bytes (#480 / #1163).
+    native_code_budget_bytes: usize = baseline.default_code_budget_bytes,
     native_baseline: ?*baseline.Store = null,
     native_baseline_lock: std.atomic.Mutex = .unlocked,
 
@@ -606,7 +608,7 @@ pub const Instance = struct {
             break :blk ptrs;
         } else &.{};
         errdefer if (global_ptrs.len > 0) self.gpa.free(global_ptrs);
-        const store = try baseline.Store.init(self.gpa, self.module.funcs.len, global_ptrs);
+        const store = try baseline.Store.init(self.gpa, self.module.funcs.len, global_ptrs, self.native_code_budget_bytes);
         self.native_baseline = store;
         return store;
     }

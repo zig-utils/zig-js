@@ -69,6 +69,60 @@ pub fn setRuntimePolicy(policy: RuntimePolicy) void {
     global_runtime_policy.store(@intFromEnum(policy), .release);
 }
 
+/// Process-wide executable-memory accounting snapshot (#480 / #1163).
+/// Live counters return to their exact pre-test baseline once every `Memory`
+/// instance has been retired via `deinit`.
+pub const AccountingSnapshot = struct {
+    live_mappings: usize,
+    live_mapping_bytes: usize,
+    live_code_bytes: usize,
+    peak_mapping_bytes: usize,
+    total_publications: u64,
+    total_retirements: u64,
+    total_policy_rejections: u64,
+};
+
+var acct_live_mappings: std.atomic.Value(usize) = .init(0);
+var acct_live_mapping_bytes: std.atomic.Value(usize) = .init(0);
+var acct_live_code_bytes: std.atomic.Value(usize) = .init(0);
+var acct_peak_mapping_bytes: std.atomic.Value(usize) = .init(0);
+var acct_total_publications: std.atomic.Value(u64) = .init(0);
+var acct_total_retirements: std.atomic.Value(u64) = .init(0);
+var acct_total_policy_rejections: std.atomic.Value(u64) = .init(0);
+
+fn recordAllocation(mapping_bytes: usize) void {
+    _ = acct_live_mappings.fetchAdd(1, .acq_rel);
+    const live = acct_live_mapping_bytes.fetchAdd(mapping_bytes, .acq_rel) + mapping_bytes;
+    var peak = acct_peak_mapping_bytes.load(.acquire);
+    while (live > peak) {
+        peak = acct_peak_mapping_bytes.cmpxchgWeak(peak, live, .acq_rel, .acquire) orelse break;
+    }
+}
+
+fn recordPublication(code_bytes: usize) void {
+    _ = acct_live_code_bytes.fetchAdd(code_bytes, .acq_rel);
+    _ = acct_total_publications.fetchAdd(1, .acq_rel);
+}
+
+fn recordRetirement(mapping_bytes: usize, code_bytes: usize) void {
+    _ = acct_live_mappings.fetchSub(1, .acq_rel);
+    _ = acct_live_mapping_bytes.fetchSub(mapping_bytes, .acq_rel);
+    if (code_bytes > 0) _ = acct_live_code_bytes.fetchSub(code_bytes, .acq_rel);
+    _ = acct_total_retirements.fetchAdd(1, .acq_rel);
+}
+
+pub fn accountingSnapshot() AccountingSnapshot {
+    return .{
+        .live_mappings = acct_live_mappings.load(.acquire),
+        .live_mapping_bytes = acct_live_mapping_bytes.load(.acquire),
+        .live_code_bytes = acct_live_code_bytes.load(.acquire),
+        .peak_mapping_bytes = acct_peak_mapping_bytes.load(.acquire),
+        .total_publications = acct_total_publications.load(.acquire),
+        .total_retirements = acct_total_retirements.load(.acquire),
+        .total_policy_rejections = acct_total_policy_rejections.load(.acquire),
+    };
+}
+
 /// Deterministic target contract. Runtime mapping addresses are intentionally
 /// absent so identical target/options inputs select identical field values.
 pub const Profile = struct {
@@ -186,13 +240,17 @@ pub const Memory = struct {
     pub fn init(min_capacity: usize) InitError!Memory {
         const selected = comptime host_profile orelse return error.UnsupportedTarget;
         selected.verify() catch unreachable;
-        if (runtimePolicy() == .restricted_no_jit) return error.JitPolicyRestricted;
+        if (runtimePolicy() == .restricted_no_jit) {
+            _ = acct_total_policy_rejections.fetchAdd(1, .acq_rel);
+            return error.JitPolicyRestricted;
+        }
         if (min_capacity == 0) return error.InvalidCapacity;
         switch (comptime selected.backend) {
             .darwin_map_jit => {
                 if (min_capacity <= darwin_slab_max_suballoc) {
                     if (darwin_slab_pool.alloc(min_capacity)) |sub| {
                         enterDarwinJitWrite();
+                        recordAllocation(sub.slice.len);
                         return .{
                             .mapping = sub.slice,
                             .slab = sub.slab,
@@ -210,6 +268,7 @@ pub const Memory = struct {
                 // MAP_JIT write protection is thread-local. The compiling
                 // thread alone receives the writable view until publication.
                 enterDarwinJitWrite();
+                recordAllocation(result.len);
                 return .{ .mapping = result };
             },
             .posix_mprotect => {
@@ -222,12 +281,14 @@ pub const Memory = struct {
                     -1,
                     0,
                 );
+                recordAllocation(result.len);
                 return .{ .mapping = result };
             },
             .windows_virtual_protect => {
                 const capacity = alignedCapacity(min_capacity) catch return error.InvalidCapacity;
                 const raw = VirtualAlloc(null, capacity, 0x0000_3000, 0x04) orelse return error.OutOfMemory;
                 const ptr: [*]u8 = @ptrCast(raw);
+                recordAllocation(capacity);
                 return .{ .mapping = ptr[0..capacity] };
             },
         }
@@ -235,11 +296,14 @@ pub const Memory = struct {
 
     pub fn deinit(self: *Memory) void {
         if (comptime host_profile) |selected| {
+            const retired_mapping_bytes = self.mapping.len;
+            const retired_code_bytes = if (self.state == .executable) self.used else 0;
             switch (comptime selected.backend) {
                 .darwin_map_jit => {
                     if (self.state == .writable) leaveDarwinJitWrite();
                     if (self.slab) |slab| {
                         darwin_slab_pool.release(slab);
+                        recordRetirement(retired_mapping_bytes, retired_code_bytes);
                         self.* = undefined;
                         return;
                     }
@@ -254,6 +318,7 @@ pub const Memory = struct {
                     _ = VirtualFree(self.mapping.ptr, 0, 0x0000_8000);
                 },
             }
+            recordRetirement(retired_mapping_bytes, retired_code_bytes);
             self.* = undefined;
         } else unreachable;
     }
@@ -291,6 +356,7 @@ pub const Memory = struct {
             }
             self.used = used;
             self.state = .executable;
+            recordPublication(used);
         } else unreachable;
     }
 
@@ -481,14 +547,30 @@ test "executable memory target matrix separates mapping from tier support" {
 test "restricted-JIT runtime policy fails closed without touching OS memory" {
     if (!supported) return error.SkipZigTest;
     defer setRuntimePolicy(.allow_native);
+    const before = accountingSnapshot();
     setRuntimePolicy(.restricted_no_jit);
     try std.testing.expectEqual(RuntimePolicy.restricted_no_jit, runtimePolicy());
     try std.testing.expectError(error.JitPolicyRestricted, Memory.init(64));
     try std.testing.expectError(error.JitPolicyRestricted, Memory.initFromBytes(&.{ 0xc0, 0x03, 0x5f, 0xd6 }));
+    const rejected = accountingSnapshot();
+    try std.testing.expectEqual(before.live_mappings, rejected.live_mappings);
+    try std.testing.expectEqual(before.total_policy_rejections + 2, rejected.total_policy_rejections);
     setRuntimePolicy(.allow_native);
-    var mem = try Memory.initFromBytes(&.{ 0xc0, 0x03, 0x5f, 0xd6 });
-    defer mem.deinit();
-    try std.testing.expectEqual(@as(usize, 4), mem.executableBytes().len);
+    {
+        var mem = try Memory.initFromBytes(&.{ 0xc0, 0x03, 0x5f, 0xd6 });
+        defer mem.deinit();
+        try std.testing.expectEqual(@as(usize, 4), mem.executableBytes().len);
+        const live = accountingSnapshot();
+        try std.testing.expectEqual(before.live_mappings + 1, live.live_mappings);
+        try std.testing.expectEqual(before.live_code_bytes + 4, live.live_code_bytes);
+        try std.testing.expect(live.peak_mapping_bytes >= live.live_mapping_bytes);
+    }
+    const after = accountingSnapshot();
+    try std.testing.expectEqual(before.live_mappings, after.live_mappings);
+    try std.testing.expectEqual(before.live_mapping_bytes, after.live_mapping_bytes);
+    try std.testing.expectEqual(before.live_code_bytes, after.live_code_bytes);
+    try std.testing.expectEqual(before.total_publications + 1, after.total_publications);
+    try std.testing.expectEqual(before.total_retirements + 1, after.total_retirements);
 }
 
 test "executable memory profile verifier rejects mismatched policy" {

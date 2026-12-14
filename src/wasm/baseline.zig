@@ -54,6 +54,8 @@ pub const TrapCode = enum(u32) {
     }
 };
 
+pub const default_code_budget_bytes: usize = 32 * 1024 * 1024;
+
 pub const RejectionReason = enum(u8) {
     unsupported_target,
     non_numeric_signature,
@@ -66,6 +68,8 @@ pub const RejectionReason = enum(u8) {
     frame_too_large,
     code_too_large,
     out_of_memory,
+    code_budget_exceeded,
+    policy_restricted,
 };
 
 pub const Stats = struct {
@@ -199,9 +203,11 @@ pub const Store = struct {
     /// Stable pointer table indexed by global index (points to `g.value.numeric` or `g.value.vector`).
     global_ptrs: [*]*anyopaque,
     global_count: usize,
+    /// Per-instance upper bound on native executable code bytes (#480 / #1163).
+    max_code_bytes: usize = default_code_budget_bytes,
     stats: Stats = .{},
 
-    pub fn init(gpa: std.mem.Allocator, defined_func_count: usize, global_ptrs: []*anyopaque) error{OutOfMemory}!*Store {
+    pub fn init(gpa: std.mem.Allocator, defined_func_count: usize, global_ptrs: []*anyopaque, code_budget_bytes: usize) error{OutOfMemory}!*Store {
         const store = try gpa.create(Store);
         errdefer gpa.destroy(store);
         const slots = try gpa.alloc(FuncSlotState, defined_func_count);
@@ -220,6 +226,7 @@ pub const Store = struct {
             .call_entries_v128 = entries_v128,
             .global_ptrs = global_ptrs.ptr,
             .global_count = global_ptrs.len,
+            .max_code_bytes = code_budget_bytes,
         };
         return store;
     }
@@ -290,6 +297,14 @@ pub const Store = struct {
             self.recordRejectionLocked(def_idx, .unsupported_target);
             return null;
         }
+        if (executable_memory.runtimePolicy() == .restricted_no_jit) {
+            self.recordRejectionLocked(def_idx, .policy_restricted);
+            return null;
+        }
+        if (self.stats.code_bytes >= self.max_code_bytes) {
+            self.recordRejectionLocked(def_idx, .code_budget_exceeded);
+            return null;
+        }
         self.slots[def_idx] = .compiling;
 
         // Compile `def_idx` first and publish its `call_entries[def_idx]` slot
@@ -318,7 +333,7 @@ pub const Store = struct {
             };
         } else null;
 
-        const compiled: CompiledFunc = if (opt_result) |opt_c| blk: {
+        var compiled: CompiledFunc = if (opt_result) |opt_c| blk: {
             used_optimizer = true;
             break :blk opt_c;
         } else compileFunction(self.gpa, mod, mem0_usable, def_idx, has_calls) catch |err| {
@@ -343,6 +358,12 @@ pub const Store = struct {
             self.recordRejectionLocked(def_idx, reason);
             return null;
         };
+        const fn_code_bytes = compiled.memory.executableBytes().len;
+        if (self.stats.code_bytes + fn_code_bytes > self.max_code_bytes) {
+            compiled.memory.deinit();
+            self.recordRejectionLocked(def_idx, .code_budget_exceeded);
+            return null;
+        }
         self.slots[def_idx] = .{ .compiled = compiled };
         if (compiled.has_v128) {
             self.call_entries[def_idx] = 0;
@@ -353,7 +374,7 @@ pub const Store = struct {
         }
         self.stats.compiled_functions += 1;
         if (used_optimizer) self.stats.optimized_functions += 1;
-        self.stats.code_bytes += compiled.memory.executableBytes().len;
+        self.stats.code_bytes += fn_code_bytes;
 
         // Eagerly pre-compile direct defined callees (bounded depth) so
         // intra-module calls — including mutual recursion — hit native `BLR`
@@ -4964,4 +4985,71 @@ test "wasm aarch64 optimizing compiler SIMD: NEON v128 regalloc, FMA fusion, and
     try std.testing.expectEqual(@as(usize, 3), opt_stats.optimized_functions);
     try std.testing.expectEqual(@as(usize, 3), opt_stats.compiled_functions);
     try std.testing.expectEqual(@as(usize, 0), opt_stats.rejected_functions);
+}
+
+test "wasm native code budget, restricted-JIT policy fallback, and executable-memory accounting (#480 / #1163)" {
+    if (!supported) return;
+    const alloc = std.testing.allocator;
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const exec = @import("exec.zig");
+
+    // Simple 2-function module: f0(x)=x+1, f1(x)=x*3
+    const wasm_bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x06, 0x01, 0x60, 0x01, 0x7f, 0x01, 0x7f,
+        0x03, 0x03, 0x02, 0x00, 0x00,
+        0x0a, 0x11, 0x02,
+        0x07, 0x00, 0x20, 0x00, 0x41, 0x01, 0x6a, 0x0b,
+        0x07, 0x00, 0x20, 0x00, 0x41, 0x03, 0x6c, 0x0b,
+    };
+    var diag = types.Diagnostic{};
+    const mod = try decode.decode(alloc, &wasm_bytes, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    const acct_before = executable_memory.accountingSnapshot();
+
+    // 1. Tight code budget: enough for 1 function (~128 B), rejects the 2nd cleanly to interpreter!
+    {
+        const inst = try exec.instantiate(alloc, mod, .{}, &diag);
+        defer exec.destroyInstance(alloc, inst);
+        inst.native_code_budget_bytes = 160;
+
+        var out = [_]u64{0};
+        try exec.invoke(inst, 0, &.{41}, &out, &diag);
+        try std.testing.expectEqual(@as(u64, 42), out[0]);
+        try exec.invoke(inst, 1, &.{14}, &out, &diag);
+        try std.testing.expectEqual(@as(u64, 42), out[0]);
+
+        const st = inst.nativeBaselineStats();
+        try std.testing.expectEqual(@as(usize, 1), st.compiled_functions);
+        try std.testing.expectEqual(@as(usize, 1), st.rejectionCount(.code_budget_exceeded));
+        try std.testing.expect(st.code_bytes <= 160);
+
+        const acct_live = executable_memory.accountingSnapshot();
+        try std.testing.expectEqual(acct_before.live_mappings + 1, acct_live.live_mappings);
+        try std.testing.expectEqual(acct_before.live_code_bytes + st.code_bytes, acct_live.live_code_bytes);
+    }
+
+    // 2. Restricted-JIT policy: rejects native compilation cleanly and executes via portable interpreter!
+    {
+        defer executable_memory.setRuntimePolicy(.allow_native);
+        executable_memory.setRuntimePolicy(.restricted_no_jit);
+        const inst = try exec.instantiate(alloc, mod, .{}, &diag);
+        defer exec.destroyInstance(alloc, inst);
+
+        var out = [_]u64{0};
+        try exec.invoke(inst, 0, &.{99}, &out, &diag);
+        try std.testing.expectEqual(@as(u64, 100), out[0]);
+        const st = inst.nativeBaselineStats();
+        try std.testing.expectEqual(@as(usize, 0), st.compiled_functions);
+        try std.testing.expectEqual(@as(usize, 1), st.rejectionCount(.policy_restricted));
+    }
+
+    // Exact teardown reconciliation: zero leaked executable mappings or bytes!
+    const acct_after = executable_memory.accountingSnapshot();
+    try std.testing.expectEqual(acct_before.live_mappings, acct_after.live_mappings);
+    try std.testing.expectEqual(acct_before.live_mapping_bytes, acct_after.live_mapping_bytes);
+    try std.testing.expectEqual(acct_before.live_code_bytes, acct_after.live_code_bytes);
 }
