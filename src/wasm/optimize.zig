@@ -356,6 +356,11 @@ const CheckpointStub = struct {
 pub const host_has_lse: bool = builtin.cpu.arch == .aarch64 and
     (builtin.os.tag == .macos or std.Target.aarch64.featureSetHas(builtin.cpu.features, .lse));
 
+/// Whether the live host AArch64 CPU guarantees ARMv8.2-A DotProd (`SDOT`/`UDOT`).
+/// Every Apple Silicon (`darwin_aarch64`) host unconditionally supports DotProd.
+pub const host_has_dotprod: bool = builtin.cpu.arch == .aarch64 and
+    (builtin.os.tag == .macos or std.Target.aarch64.featureSetHas(builtin.cpu.features, .dotprod));
+
 const OptCompiler = struct {
     allocator: std.mem.Allocator,
     mod: *const types.Module,
@@ -375,6 +380,7 @@ const OptCompiler = struct {
     frame_slots: u32,
     has_calls: bool,
     has_lse: bool = false,
+    has_dotprod: bool = false,
     has_loops: bool = false,
     body_start_offset: usize = 0,
 
@@ -4039,6 +4045,19 @@ pub fn compileAArch64CodeWithLse(
     has_calls: bool,
     has_lse: bool,
 ) OptError!baseline.CompiledCode {
+    return compileAArch64CodeWithFeatures(gpa, mod, mem0_usable, def_idx, has_calls, has_lse, false);
+}
+
+/// Host-agnostic AArch64 optimizing Wasm codegen with explicit ISA extensions.
+pub fn compileAArch64CodeWithFeatures(
+    gpa: std.mem.Allocator,
+    mod: *const types.Module,
+    mem0_usable: bool,
+    def_idx: u32,
+    has_calls: bool,
+    has_lse: bool,
+    has_dotprod: bool,
+) OptError!baseline.CompiledCode {
     const elig = checkEligibility(mod, mem0_usable, def_idx) orelse return error.Ineligible;
     const fty = mod.funcTypeAt(mod.funcs[def_idx]).?;
     const body = &mod.code[def_idx];
@@ -4102,6 +4121,7 @@ pub fn compileAArch64CodeWithLse(
         .frame_slots = min_slots,
         .has_calls = has_calls,
         .has_lse = has_lse,
+        .has_dotprod = has_dotprod,
     };
     defer compiler.deinit();
     return try compiler.compile();
@@ -4118,7 +4138,7 @@ pub fn compileFunction(
     has_calls: bool,
 ) OptError!CompiledFunc {
     if (!baseline.supported) return error.UnsupportedTarget;
-    var cc = try compileAArch64CodeWithLse(gpa, mod, mem0_usable, def_idx, has_calls, host_has_lse);
+    var cc = try compileAArch64CodeWithFeatures(gpa, mod, mem0_usable, def_idx, has_calls, host_has_lse, host_has_dotprod);
     defer cc.deinit();
     const memory = executable_memory.Memory.initFromBytes(cc.code) catch |err| switch (err) {
         error.UnsupportedTarget => return error.UnsupportedTarget,

@@ -85,10 +85,10 @@ pub fn compileSimd(c: anytype, instrs: []const types.Instr, pc: *usize) !void {
             try c.emit32(@as(u32, 0xfc60_6800) | (9 << 16) | (@as(u32, base_reg) << 5) | vd); // LDR Dd, [Xbase, X9]
             if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
         },
-        .v128_load8_splat => try emitLoadSplat(c, instr.imm.simd_memarg.memarg, 1, 0x3860_6800, .b16, instrs, pc),
-        .v128_load16_splat => try emitLoadSplat(c, instr.imm.simd_memarg.memarg, 2, 0x7860_6800, .h8, instrs, pc),
-        .v128_load32_splat => try emitLoadSplat(c, instr.imm.simd_memarg.memarg, 4, 0xb860_6800, .s4, instrs, pc),
-        .v128_load64_splat => try emitLoadSplat(c, instr.imm.simd_memarg.memarg, 8, 0xf860_6800, .d2, instrs, pc),
+        .v128_load8_splat => try emitLoadSplat(c, instr.imm.simd_memarg.memarg, 1, 0, instrs, pc),
+        .v128_load16_splat => try emitLoadSplat(c, instr.imm.simd_memarg.memarg, 2, 1, instrs, pc),
+        .v128_load32_splat => try emitLoadSplat(c, instr.imm.simd_memarg.memarg, 4, 2, instrs, pc),
+        .v128_load64_splat => try emitLoadSplat(c, instr.imm.simd_memarg.memarg, 8, 3, instrs, pc),
         .v128_load8x8_s => try emitLoadExtend(c, instr.imm.simd_memarg.memarg, 0x0f08_a400, instrs, pc),
         .v128_load8x8_u => try emitLoadExtend(c, instr.imm.simd_memarg.memarg, 0x2f08_a400, instrs, pc),
         .v128_load16x4_s => try emitLoadExtend(c, instr.imm.simd_memarg.memarg, 0x0f10_a400, instrs, pc),
@@ -288,14 +288,12 @@ pub fn compileSimd(c: anytype, instrs: []const types.Instr, pc: *usize) !void {
             try c.emit32(@as(u32, 0x4f09_0400) | (@as(u32, vr.reg) << 5) | 28); // SSHR V28.16B, Vr, #7
             try emitLoadV128Const(c, 29, (@as(u128, 0x8040_2010_0804_0201) << 64) | 0x8040_2010_0804_0201);
             try c.emit32(@as(u32, 0x4e20_1c00) | (29 << 16) | (28 << 5) | 28); // AND V28, V28, V29
-            try c.emit32(@as(u32, 0x6e00_4000) | (28 << 16) | (28 << 5) | 30); // EXT V30, V28, V28, #8
-            try c.emit32(@as(u32, 0x0e31_b800) | (28 << 5) | 28); // ADDV B28, V28.8B
-            try c.emit32(@as(u32, 0x0e31_b800) | (30 << 5) | 30); // ADDV B30, V30.8B
-            try emitUmov(c, 9, 28, 0, .b16);
-            try emitUmov(c, 10, 30, 0, .b16);
+            // Three pairwise byte sums pack low-8 and high-8 bitmasks into V28.H[0] (1 single UMOV!).
+            try c.emit32(@as(u32, 0x4e20_bc00) | (28 << 16) | (28 << 5) | 28); // ADDP V28.16B, V28, V28
+            try c.emit32(@as(u32, 0x4e20_bc00) | (28 << 16) | (28 << 5) | 28);
+            try c.emit32(@as(u32, 0x4e20_bc00) | (28 << 16) | (28 << 5) | 28);
             const rd = try c.allocReg();
-            // ORR Wd, W9, W10, LSL #8
-            try c.emit32(@as(u32, 0x2a00_2000) | (10 << 16) | (9 << 5) | rd);
+            try emitUmov(c, rd, 28, 0, .h8);
             try c.pushItem(.{ .reg = rd });
         },
         .i16x8_bitmask => {
@@ -521,12 +519,35 @@ pub fn compileSimd(c: anytype, instrs: []const types.Instr, pc: *usize) !void {
             const ar = try c.materializeReadVec(a_item);
             const br = try c.materializeReadVec(b_item);
             const cr = try c.materializeReadVec(c_item);
+            const fused = try c.tryFuseDestVprLocal(instrs, pc.*);
+            if (c.has_dotprod) {
+                // ARMv8.2-A DotProd single-instruction SDOT Vd.4S, Va.16B, Vb.16B (#488 / #1201)!
+                const vd = if (fused) |k| c.pinnedVpr(k) else if (cr.owned) cr.reg else try c.allocVReg();
+                var areg = ar.reg;
+                var breg = br.reg;
+                if (vd != cr.reg) {
+                    if (vd == areg) {
+                        try emitMovVec(c, 28, areg);
+                        areg = 28;
+                    }
+                    if (vd == breg) {
+                        try emitMovVec(c, 29, breg);
+                        breg = 29;
+                    }
+                    try emitMovVec(c, vd, cr.reg);
+                }
+                try c.emit32(@as(u32, 0x4e80_9400) | (@as(u32, breg) << 16) | (@as(u32, areg) << 5) | vd);
+                if (ar.owned and ar.reg != vd) c.freeFReg(ar.reg);
+                if (br.owned and br.reg != vd) c.freeFReg(br.reg);
+                if (cr.owned and cr.reg != vd) c.freeFReg(cr.reg);
+                if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
+                return;
+            }
             try c.emit32(@as(u32, 0x0e20_c000) | (@as(u32, br.reg) << 16) | (@as(u32, ar.reg) << 5) | 28);
             try c.emit32(@as(u32, 0x4e20_c000) | (@as(u32, br.reg) << 16) | (@as(u32, ar.reg) << 5) | 29);
             try c.emit32(@as(u32, 0x4e60_2800) | (28 << 5) | 28);
             try c.emit32(@as(u32, 0x4e60_2800) | (29 << 5) | 29);
             try c.emit32(@as(u32, 0x4ea0_bc00) | (29 << 16) | (28 << 5) | 28);
-            const fused = try c.tryFuseDestVprLocal(instrs, pc.*);
             const vd = if (fused) |k| c.pinnedVpr(k) else if (cr.owned) cr.reg else if (ar.owned) ar.reg else if (br.owned) br.reg else try c.allocVReg();
             try c.emit32(@as(u32, 0x4ea0_8400) | (@as(u32, cr.reg) << 16) | (28 << 5) | vd);
             if (ar.owned and ar.reg != vd) c.freeFReg(ar.reg);
@@ -670,12 +691,13 @@ fn emitLoadV128Const(c: anytype, vd: u5, bits: u128) !void {
     }
 }
 
-fn emitLoadSplat(c: anytype, memarg: types.Instr.MemArg, width: u64, ldr_base: u32, elem: Elem, instrs: []const types.Instr, pc: *usize) !void {
+fn emitLoadSplat(c: anytype, memarg: types.Instr.MemArg, width: u64, size_enc: u32, instrs: []const types.Instr, pc: *usize) !void {
     const base_reg = try c.emitMemBoundsCheck(memarg, width);
-    try c.emit32(ldr_base | (9 << 16) | (@as(u32, base_reg) << 5) | 10); // LDR* {W10|X10}, [Xbase, X9]
     const fused = try c.tryFuseDestVprLocal(instrs, pc.*);
     const vd = if (fused) |k| c.pinnedVpr(k) else try c.allocVReg();
-    try emitDupGpr(c, vd, 10, elem);
+    // NEON-native load-and-replicate: ADD X9, Xbase, X9; LD1R {Vd.<T>}, [X9] (zero GPR->NEON crossing!).
+    try c.asm_.addRegister64(9, base_reg, 9);
+    try c.emit32(@as(u32, 0x4d40_c000) | (size_enc << 10) | (9 << 5) | vd);
     if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
 }
 
@@ -1363,4 +1385,163 @@ test "wasm optimize_simd aarch64: immediate shifts, 1-insn shuffles (DUP/EXT/REV
     try exec.callFuncInstSlots(opt_inst.funcs[3], &fp_args, &or_, &diag);
     try std.testing.expectEqual(rr[0].vector, or_[0].vector);
     try std.testing.expectEqual(@as(u32, 4), opt_inst.nativeBaselineStats().optimized_functions);
+}
+
+test "wasm optimize_simd aarch64: ARMv8.2-A SDOT, 1-UMOV ADDP bitmask, and LD1R load_splat (#488 / #1201)" {
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const exec = @import("exec.zig");
+    const baseline = @import("baseline.zig");
+    const alloc = std.testing.allocator;
+
+    const H = struct {
+        fn uleb(out: *std.ArrayList(u8), a: std.mem.Allocator, val: usize) !void {
+            var v = val;
+            while (true) {
+                var b: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) b |= 0x80;
+                try out.append(a, b);
+                if (v == 0) break;
+            }
+        }
+        fn simdOp(out: *std.ArrayList(u8), a: std.mem.Allocator, sub: usize) !void {
+            try out.append(a, 0xfd);
+            try uleb(out, a, sub);
+        }
+        fn sec(out: *std.ArrayList(u8), a: std.mem.Allocator, id: u8, payload: []const u8) !void {
+            try out.append(a, id);
+            try uleb(out, a, payload.len);
+            try out.appendSlice(a, payload);
+        }
+    };
+
+    var wasm: std.ArrayList(u8) = .empty;
+    defer wasm.deinit(alloc);
+    try wasm.appendSlice(alloc, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    // Type 0: (v128, v128, v128) -> v128; Type 1: (v128) -> i32; Type 2: (i32) -> v128
+    try H.sec(&wasm, alloc, 1, &.{
+        3,
+        0x60, 3, 0x7b, 0x7b, 0x7b, 1, 0x7b,
+        0x60, 1, 0x7b, 1, 0x7f,
+        0x60, 1, 0x7f, 1, 0x7b,
+    });
+    try H.sec(&wasm, alloc, 3, &.{ 3, 0, 1, 2 });
+    try H.sec(&wasm, alloc, 5, &.{ 1, 0x00, 1 });
+
+    // f0(a, b, c): SDOT normal + aliased (a, b, a) + aliased (a, b, b)
+    var b0: std.ArrayList(u8) = .empty;
+    defer b0.deinit(alloc);
+    try b0.appendSlice(alloc, &.{ 0, 0x20, 0, 0x20, 1, 0x20, 2 });
+    try H.simdOp(&b0, alloc, 0x113);
+    try b0.appendSlice(alloc, &.{ 0x21, 2 }); // fused local.set 2 (c == dst)
+    try b0.appendSlice(alloc, &.{ 0x20, 0, 0x20, 1, 0x20, 0 });
+    try H.simdOp(&b0, alloc, 0x113);
+    try b0.appendSlice(alloc, &.{ 0x20, 2 });
+    try H.simdOp(&b0, alloc, 174); // i32x4.add
+    try b0.append(alloc, 0x0b);
+
+    // f1(v): i8x16.bitmask
+    var b1: std.ArrayList(u8) = .empty;
+    defer b1.deinit(alloc);
+    try b1.appendSlice(alloc, &.{ 0, 0x20, 0 });
+    try H.simdOp(&b1, alloc, 100);
+    try b1.append(alloc, 0x0b);
+
+    // f2(addr): XOR of all 4 load*_splat widths (8, 16, 32, 64) via LD1R!
+    var b2: std.ArrayList(u8) = .empty;
+    defer b2.deinit(alloc);
+    try b2.appendSlice(alloc, &.{ 0, 0x20, 0 });
+    try H.simdOp(&b2, alloc, 7); // load8_splat
+    try b2.appendSlice(alloc, &.{ 0, 0, 0x20, 0 });
+    try H.simdOp(&b2, alloc, 8); // load16_splat
+    try b2.appendSlice(alloc, &.{ 1, 0 });
+    try H.simdOp(&b2, alloc, 81);
+    try b2.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.simdOp(&b2, alloc, 9); // load32_splat
+    try b2.appendSlice(alloc, &.{ 2, 0 });
+    try H.simdOp(&b2, alloc, 81);
+    try b2.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.simdOp(&b2, alloc, 10); // load64_splat
+    try b2.appendSlice(alloc, &.{ 3, 0 });
+    try H.simdOp(&b2, alloc, 81);
+    try b2.append(alloc, 0x0b);
+
+    var code_sec: std.ArrayList(u8) = .empty;
+    defer code_sec.deinit(alloc);
+    try code_sec.append(alloc, 3);
+    try H.uleb(&code_sec, alloc, b0.items.len);
+    try code_sec.appendSlice(alloc, b0.items);
+    try H.uleb(&code_sec, alloc, b1.items.len);
+    try code_sec.appendSlice(alloc, b1.items);
+    try H.uleb(&code_sec, alloc, b2.items.len);
+    try code_sec.appendSlice(alloc, b2.items);
+    try H.sec(&wasm, alloc, 10, code_sec.items);
+
+    var diag = types.Diagnostic{};
+    const mod = try decode.decodeWithFeatures(alloc, wasm.items, .{ .fixed_width_simd = true, .relaxed_simd = true }, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    // 1. Verify SDOT instruction emitted when has_dotprod=true and strictly smaller code!
+    var sdot_cc = try optimize.compileAArch64CodeWithFeatures(alloc, mod, true, 0, false, false, true);
+    defer sdot_cc.deinit();
+    var base_cc = try optimize.compileAArch64CodeWithFeatures(alloc, mod, true, 0, false, false, false);
+    defer base_cc.deinit();
+    try std.testing.expect(sdot_cc.code.len < base_cc.code.len);
+    var sdot_count: usize = 0;
+    var off: usize = 0;
+    while (off + 4 <= sdot_cc.code.len) : (off += 4) {
+        const insn = std.mem.readInt(u32, sdot_cc.code[off..][0..4], .little);
+        if ((insn & 0xffe0_fc00) == 0x4e80_9400) sdot_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), sdot_count);
+
+    if (!baseline.supported) return;
+
+    const ref_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, ref_inst);
+    ref_inst.enable_native_baseline = false;
+
+    const opt_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, opt_inst);
+    opt_inst.enable_native_baseline = true;
+    opt_inst.enable_native_optimize = true;
+
+    for (0..64) |k| {
+        const v: u8 = @truncate(k *% 31 +% 7);
+        ref_inst.mems[0].bytes()[k] = v;
+        opt_inst.mems[0].bytes()[k] = v;
+    }
+
+    // f0: SDOT differential (note: b has i7 lanes 0..127 so exact across all implementations!)
+    const va: u128 = 0x81f2_73e4_65d6_57c8_49ba_3bac_2d9e_1f80;
+    const vb: u128 = 0x7f01_4203_7015_2637_4859_6a7b_0c1d_2e3f;
+    const vc: u128 = 0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00;
+    var rr = [_]exec.ValueSlot{.{ .vector = 0 }};
+    var or_ = [_]exec.ValueSlot{.{ .vector = 0 }};
+    try exec.callFuncInstSlots(ref_inst.funcs[0], &.{ .{ .vector = va }, .{ .vector = vb }, .{ .vector = vc } }, &rr, &diag);
+    try exec.callFuncInstSlots(opt_inst.funcs[0], &.{ .{ .vector = va }, .{ .vector = vb }, .{ .vector = vc } }, &or_, &diag);
+    try std.testing.expectEqual(rr[0].vector, or_[0].vector);
+
+    // f1: i8x16.bitmask across all 16 single-lane high bits + mixed vector
+    for (0..16) |lane| {
+        var bytes_arr: [16]u8 = @splat(0x7f);
+        bytes_arr[lane] = 0x80;
+        const v: u128 = @bitCast(bytes_arr);
+        var r_i = [_]exec.ValueSlot{.{ .numeric = 0 }};
+        var o_i = [_]exec.ValueSlot{.{ .numeric = 0 }};
+        try exec.callFuncInstSlots(ref_inst.funcs[1], &.{.{ .vector = v }}, &r_i, &diag);
+        try exec.callFuncInstSlots(opt_inst.funcs[1], &.{.{ .vector = v }}, &o_i, &diag);
+        try std.testing.expectEqual(@as(u64, @as(u64, 1) << @intCast(lane)), o_i[0].numericBits());
+        try std.testing.expectEqual(r_i[0].numericBits(), o_i[0].numericBits());
+    }
+
+    // f2: LD1R load{8,16,32,64}_splat
+    for ([_]u64{ 0, 8, 24, 56 }) |addr| {
+        try exec.callFuncInstSlots(ref_inst.funcs[2], &.{.{ .numeric = addr }}, &rr, &diag);
+        try exec.callFuncInstSlots(opt_inst.funcs[2], &.{.{ .numeric = addr }}, &or_, &diag);
+        try std.testing.expectEqual(rr[0].vector, or_[0].vector);
+    }
+    try std.testing.expectEqual(@as(u32, 3), opt_inst.nativeBaselineStats().optimized_functions);
 }
