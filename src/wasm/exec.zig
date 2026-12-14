@@ -590,12 +590,13 @@ pub const Instance = struct {
         while (!self.native_baseline_lock.tryLock()) std.atomic.spinLoopHint();
         defer self.native_baseline_lock.unlock();
         if (self.native_baseline) |existing| return existing;
-        const global_ptrs: []*u64 = if (self.globals.len > 0) blk: {
-            const ptrs = try self.gpa.alloc(*u64, self.globals.len);
+        const global_ptrs: []*anyopaque = if (self.globals.len > 0) blk: {
+            const ptrs = try self.gpa.alloc(*anyopaque, self.globals.len);
             for (self.globals, 0..) |g, i| {
                 ptrs[i] = switch (g.value) {
-                    .numeric => &g.value.numeric,
-                    else => &native_dummy_global_slot,
+                    .numeric => @ptrCast(&g.value.numeric),
+                    .vector => @ptrCast(&g.value.vector),
+                    else => @ptrCast(&native_dummy_global_slot),
                 };
             }
             break :blk ptrs;
@@ -607,7 +608,7 @@ pub const Instance = struct {
     }
 };
 
-var native_dummy_global_slot: u64 = 0;
+var native_dummy_global_slot: u128 align(16) = 0;
 
 fn moduleHasGcTypes(mod: *const types.Module) bool {
     for (mod.types) |defined| {
@@ -2118,15 +2119,17 @@ const NativeExecBridge = struct {
         self: *NativeExecBridge,
         ctx: *baseline.RuntimeContext,
         target: *const FuncInst,
-        param_count: usize,
-        result_count: usize,
+        fty: types.FuncType,
         slots: [*]u64,
+        comptime is_v128: bool,
     ) u32 {
         if (target.* == .imported) {
             if (self.inst.root_hooks) |hooks| {
                 hooks.checkpoint(hooks.ctx, self.roots);
             }
         }
+        const param_count = fty.params.len;
+        const result_count = fty.results.len;
         const inline_cap = 16;
         var stack_args: [inline_cap]ValueSlot = undefined;
         var stack_res: [inline_cap]ValueSlot = undefined;
@@ -2147,7 +2150,14 @@ const NativeExecBridge = struct {
             };
         defer if (result_count > inline_cap) self.inst.gpa.free(res_slice);
 
-        for (args_slice, 0..) |*slot, i| slot.* = .{ .numeric = slots[i] };
+        if (is_v128) {
+            const slots128: [*]u128 = @ptrCast(@alignCast(slots));
+            for (args_slice, fty.params, 0..) |*slot, pty, i| {
+                slot.* = if (pty == .v128) .{ .vector = slots128[i] } else .{ .numeric = @truncate(slots128[i]) };
+            }
+        } else {
+            for (args_slice, 0..) |*slot, i| slot.* = .{ .numeric = slots[i] };
+        }
 
         const prev_depth = active_native_call_depth;
         active_native_call_depth = ctx.call_depth;
@@ -2157,19 +2167,34 @@ const NativeExecBridge = struct {
             self.pending_err = err;
             return @intFromEnum(baseline.TrapCode.external_error);
         };
-        for (res_slice, 0..) |slot, i| slots[i] = slot.numericBits();
+        if (is_v128) {
+            const slots128: [*]u128 = @ptrCast(@alignCast(slots));
+            for (res_slice, fty.results, 0..) |slot, rty, i| {
+                slots128[i] = if (rty == .v128) slot.vectorBits() else @as(u128, slot.numericBits());
+            }
+        } else {
+            for (res_slice, 0..) |slot, i| slots[i] = slot.numericBits();
+        }
         self.refreshMems(ctx);
         return @intFromEnum(baseline.TrapCode.ok);
     }
 
-    fn runtimeCallDirect(ctx: *baseline.RuntimeContext, func_idx: u32, slots: [*]u64) callconv(.c) u32 {
+    fn runtimeCallDirectImpl(ctx: *baseline.RuntimeContext, func_idx: u32, slots: [*]u64, comptime is_v128: bool) u32 {
         const self: *NativeExecBridge = @ptrCast(@alignCast(ctx.exec_bridge.?));
         const target = self.inst.funcs[func_idx];
         const fty: types.FuncType = switch (target.*) {
             .defined => |d| d.inst.module.funcTypeAt(d.inst.module.funcs[d.idx]).?,
             .imported => |imp| imp.type,
         };
-        return self.invokeViaBridge(ctx, target, fty.params.len, fty.results.len, slots);
+        return self.invokeViaBridge(ctx, target, fty, slots, is_v128);
+    }
+
+    fn runtimeCallDirect(ctx: *baseline.RuntimeContext, func_idx: u32, slots: [*]u64) callconv(.c) u32 {
+        return runtimeCallDirectImpl(ctx, func_idx, slots, false);
+    }
+
+    fn runtimeCallDirectV128(ctx: *baseline.RuntimeContext, func_idx: u32, slots: [*]u64) callconv(.c) u32 {
+        return runtimeCallDirectImpl(ctx, func_idx, slots, true);
     }
 
     fn resolveIndirectCallable(
@@ -2226,13 +2251,14 @@ const NativeExecBridge = struct {
         return callable;
     }
 
-    fn runtimeCallIndirect(
+    fn runtimeCallIndirectImpl(
         ctx: *baseline.RuntimeContext,
         table_idx: u32,
         type_idx: u32,
         raw_elem_idx: u64,
         slots: [*]u64,
-    ) callconv(.c) u32 {
+        comptime is_v128: bool,
+    ) u32 {
         const self: *NativeExecBridge = @ptrCast(@alignCast(ctx.exec_bridge.?));
         const callable = self.resolveIndirectCallable(table_idx, type_idx, raw_elem_idx) orelse
             return @intFromEnum(baseline.TrapCode.external_error);
@@ -2246,15 +2272,68 @@ const NativeExecBridge = struct {
                 return @intFromEnum(baseline.TrapCode.external_error);
             };
             if (compiled) |c| {
-                ctx.call_depth += 1;
-                defer ctx.call_depth -= 1;
-                return c.entry(ctx, slots);
+                if (c.has_v128 == is_v128) {
+                    ctx.call_depth += 1;
+                    defer ctx.call_depth -= 1;
+                    return c.entry(ctx, slots);
+                }
             }
         }
         const expected = inst.module.funcTypeAt(type_idx).?;
         ctx.call_depth += 1;
         defer ctx.call_depth -= 1;
-        return self.invokeViaBridge(ctx, callable, expected.params.len, expected.results.len, slots);
+        return self.invokeViaBridge(ctx, callable, expected, slots, is_v128);
+    }
+
+    fn runtimeCallIndirect(
+        ctx: *baseline.RuntimeContext,
+        table_idx: u32,
+        type_idx: u32,
+        raw_elem_idx: u64,
+        slots: [*]u64,
+    ) callconv(.c) u32 {
+        return runtimeCallIndirectImpl(ctx, table_idx, type_idx, raw_elem_idx, slots, false);
+    }
+
+    fn runtimeCallIndirectV128(
+        ctx: *baseline.RuntimeContext,
+        table_idx: u32,
+        type_idx: u32,
+        raw_elem_idx: u64,
+        slots: [*]u64,
+    ) callconv(.c) u32 {
+        return runtimeCallIndirectImpl(ctx, table_idx, type_idx, raw_elem_idx, slots, true);
+    }
+
+    fn runtimeResolveIndirectImpl(
+        ctx: *baseline.RuntimeContext,
+        table_idx: u32,
+        type_idx: u32,
+        raw_elem_idx: u64,
+        slots: [*]u64,
+        comptime is_v128: bool,
+    ) usize {
+        const self: *NativeExecBridge = @ptrCast(@alignCast(ctx.exec_bridge.?));
+        const callable = self.resolveIndirectCallable(table_idx, type_idx, raw_elem_idx) orelse return 0;
+        const inst = self.inst;
+        if (callable.* == .defined and callable.defined.inst == inst) {
+            const compiled = self.store.getOrCompile(inst.module, self.mem0_usable, callable.defined.idx) catch |err| {
+                self.pending_err = err;
+                return 0;
+            };
+            if (compiled) |c| {
+                if (c.has_v128 == is_v128) return @intFromPtr(c.entry);
+            }
+        }
+        const expected = inst.module.funcTypeAt(type_idx).?;
+        const rc = self.invokeViaBridge(ctx, callable, expected, slots, is_v128);
+        if (rc == @intFromEnum(baseline.TrapCode.ok)) return 1;
+        if (rc != @intFromEnum(baseline.TrapCode.external_error)) {
+            const trap: baseline.TrapCode = @enumFromInt(rc);
+            self.diag.set(types.Diagnostic.no_offset, "{s}", .{trap.diagnosticMessage()});
+            self.pending_err = error.Trap;
+        }
+        return 0;
     }
 
     fn runtimeResolveIndirect(
@@ -2264,25 +2343,17 @@ const NativeExecBridge = struct {
         raw_elem_idx: u64,
         slots: [*]u64,
     ) callconv(.c) usize {
-        const self: *NativeExecBridge = @ptrCast(@alignCast(ctx.exec_bridge.?));
-        const callable = self.resolveIndirectCallable(table_idx, type_idx, raw_elem_idx) orelse return 0;
-        const inst = self.inst;
-        if (callable.* == .defined and callable.defined.inst == inst) {
-            const compiled = self.store.getOrCompile(inst.module, self.mem0_usable, callable.defined.idx) catch |err| {
-                self.pending_err = err;
-                return 0;
-            };
-            if (compiled) |c| return @intFromPtr(c.entry);
-        }
-        const expected = inst.module.funcTypeAt(type_idx).?;
-        const rc = self.invokeViaBridge(ctx, callable, expected.params.len, expected.results.len, slots);
-        if (rc == @intFromEnum(baseline.TrapCode.ok)) return 1;
-        if (rc != @intFromEnum(baseline.TrapCode.external_error)) {
-            const trap: baseline.TrapCode = @enumFromInt(rc);
-            self.diag.set(types.Diagnostic.no_offset, "{s}", .{trap.diagnosticMessage()});
-            self.pending_err = error.Trap;
-        }
-        return 0;
+        return runtimeResolveIndirectImpl(ctx, table_idx, type_idx, raw_elem_idx, slots, false);
+    }
+
+    fn runtimeResolveIndirectV128(
+        ctx: *baseline.RuntimeContext,
+        table_idx: u32,
+        type_idx: u32,
+        raw_elem_idx: u64,
+        slots: [*]u64,
+    ) callconv(.c) usize {
+        return runtimeResolveIndirectImpl(ctx, table_idx, type_idx, raw_elem_idx, slots, true);
     }
 };
 
@@ -2341,35 +2412,65 @@ fn tryRunNativeBaseline(
         .roots = &roots,
     };
 
+    const fty = inst.module.funcTypeAt(inst.module.funcs[def_idx]).?;
     const inline_leaf_slots = 64;
     const inline_call_slots = 4096;
-    var leaf_buf: [inline_leaf_slots]u64 = undefined;
-    var call_buf: [inline_call_slots]u64 = undefined;
+    var leaf_buf: [inline_leaf_slots]u64 align(16) = undefined;
+    var call_buf: [inline_call_slots]u64 align(16) = undefined;
     var heap_buf: ?[]u64 = null;
     defer if (heap_buf) |b| inst.gpa.free(b);
+    var heap_buf_v128: ?[]align(16) u128 = null;
+    defer if (heap_buf_v128) |b| inst.gpa.free(b);
 
-    const buf: []u64 = if (!compiled.has_calls and compiled.frame_slots <= inline_leaf_slots)
-        leaf_buf[0..compiled.frame_slots]
-    else if (!compiled.has_calls) blk: {
-        const alloced = try inst.gpa.alloc(u64, compiled.frame_slots);
-        heap_buf = alloced;
-        break :blk alloced;
-    } else if (compiled.frame_slots <= 32)
-        call_buf[0..]
-    else blk: {
-        const alloced = try inst.gpa.alloc(u64, @max(@as(usize, compiled.frame_slots) * 64, 16384));
-        heap_buf = alloced;
-        break :blk alloced;
-    };
+    var frame_ptr: [*]u64 = undefined;
+    var stack_end_ptr: [*]u64 = undefined;
 
-    for (args, 0..) |slot, i| buf[i] = slot.numericBits();
+    if (compiled.has_v128) {
+        const v128_buf: []align(16) u128 = if (!compiled.has_calls and compiled.frame_slots <= inline_leaf_slots / 2) blk: {
+            const ptr: [*]align(16) u128 = @ptrCast(&leaf_buf);
+            break :blk ptr[0..compiled.frame_slots];
+        } else if (!compiled.has_calls) blk: {
+            const alloced = try inst.gpa.alignedAlloc(u128, .fromByteUnits(16), compiled.frame_slots);
+            heap_buf_v128 = alloced;
+            break :blk alloced;
+        } else if (compiled.frame_slots <= 32) blk: {
+            const ptr: [*]align(16) u128 = @ptrCast(&call_buf);
+            break :blk ptr[0 .. inline_call_slots / 2];
+        } else blk: {
+            const alloced = try inst.gpa.alignedAlloc(u128, .fromByteUnits(16), @max(@as(usize, compiled.frame_slots) * 64, 8192));
+            heap_buf_v128 = alloced;
+            break :blk alloced;
+        };
+        for (args, fty.params, 0..) |slot, pty, i| {
+            v128_buf[i] = if (pty == .v128) slot.vectorBits() else @as(u128, slot.numericBits());
+        }
+        frame_ptr = @ptrCast(v128_buf.ptr);
+        stack_end_ptr = @ptrCast(v128_buf.ptr + v128_buf.len);
+    } else {
+        const buf: []u64 = if (!compiled.has_calls and compiled.frame_slots <= inline_leaf_slots)
+            leaf_buf[0..compiled.frame_slots]
+        else if (!compiled.has_calls) blk: {
+            const alloced = try inst.gpa.alloc(u64, compiled.frame_slots);
+            heap_buf = alloced;
+            break :blk alloced;
+        } else if (compiled.frame_slots <= 32)
+            call_buf[0..]
+        else blk: {
+            const alloced = try inst.gpa.alloc(u64, @max(@as(usize, compiled.frame_slots) * 64, 16384));
+            heap_buf = alloced;
+            break :blk alloced;
+        };
+        for (args, 0..) |slot, i| buf[i] = slot.numericBits();
+        frame_ptr = buf.ptr;
+        stack_end_ptr = buf.ptr + buf.len;
+    }
 
     var ctx = baseline.RuntimeContext{
         .mem0_base = if (mem0_usable) inst.mems[0].bytes().ptr else null,
         .mem0_len = if (mem0_usable) inst.mems[0].bytes().len else 0,
-        .globals = if (store.global_ptrs.len > 0) store.global_ptrs.ptr else null,
+        .globals = if (store.global_count > 0) store.global_ptrs else null,
         .call_entries = if (store.call_entries.len > 0) store.call_entries.ptr else null,
-        .stack_end = buf.ptr + buf.len,
+        .stack_end = stack_end_ptr,
         .checkpoint_fn = if (entered_hooks) NativeCheckpointBridge.invoke else null,
         .checkpoint_ctx = if (entered_hooks) @ptrCast(&bridge) else null,
         .call_depth = active_native_call_depth,
@@ -2386,9 +2487,13 @@ fn tryRunNativeBaseline(
         .resolve_indirect_fn = NativeExecBridge.runtimeResolveIndirect,
         .atomic_notify_fn = NativeExecBridge.runtimeAtomicNotify,
         .atomic_wait_fn = NativeExecBridge.runtimeAtomicWait,
+        .call_entries_v128 = if (store.call_entries_v128.len > 0) store.call_entries_v128.ptr else null,
+        .call_direct_v128_fn = NativeExecBridge.runtimeCallDirectV128,
+        .call_indirect_v128_fn = NativeExecBridge.runtimeCallIndirectV128,
+        .resolve_indirect_v128_fn = NativeExecBridge.runtimeResolveIndirectV128,
     };
 
-    const raw_trap = compiled.entry(&ctx, buf.ptr);
+    const raw_trap = compiled.entry(&ctx, frame_ptr);
     const trap: baseline.TrapCode = @enumFromInt(raw_trap);
     store.recordExecution(trap);
     if (trap == .external_error) {
@@ -2398,7 +2503,14 @@ fn tryRunNativeBaseline(
         diag.set(types.Diagnostic.no_offset, "{s}", .{trap.diagnosticMessage()});
         return error.Trap;
     }
-    for (results, 0..) |*slot, i| slot.* = .{ .numeric = buf[i] };
+    if (compiled.has_v128) {
+        const res128: [*]align(16) u128 = @ptrCast(@alignCast(frame_ptr));
+        for (results, fty.results, 0..) |*slot, rty, i| {
+            slot.* = if (rty == .v128) .{ .vector = res128[i] } else .{ .numeric = @truncate(res128[i]) };
+        }
+    } else {
+        for (results, 0..) |*slot, i| slot.* = .{ .numeric = frame_ptr[i] };
+    }
     return true;
 }
 
