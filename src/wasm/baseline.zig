@@ -16,6 +16,7 @@ const optimize = @import("optimize.zig");
 const aarch64 = @import("../jit/aarch64.zig");
 const executable_memory = @import("../jit/executable_memory.zig");
 const runtime_threads = @import("../runtime_threads.zig");
+pub const tier_policy = @import("../jit/tier_policy.zig");
 pub const observability = @import("../jit/native_observability.zig");
 
 const Assembler = aarch64.Assembler;
@@ -80,6 +81,8 @@ pub const Stats = struct {
     compiled_functions: usize = 0,
     optimized_functions: usize = 0,
     aot_loaded_functions: usize = 0,
+    tier_upgrades: usize = 0,
+    retired_artifacts: usize = 0,
     rejected_functions: usize = 0,
     native_entries: usize = 0,
     native_traps: usize = 0,
@@ -249,6 +252,10 @@ pub const Store = struct {
     /// Optional external symbol/unwind publisher (e.g. GDB/LLDB JIT or perf jitdump).
     observability_publisher: ?observability.Publisher = null,
     next_artifact_id: u64 = 1,
+    /// Optional per-function adaptive tiering profiles (lazily allocated when adaptive tiering is enabled) (#481 / #1175).
+    profiles: ?[]tier_policy.FunctionProfile = null,
+    /// Superseded baseline artifacts retained until Store.deinit for UAF-free re-entrant execution (#481 / #1175).
+    retired_funcs: std.ArrayListUnmanaged(CompiledFunc) = .empty,
     stats: Stats = .{},
 
     pub fn init(gpa: std.mem.Allocator, defined_func_count: usize, global_ptrs: []*anyopaque, code_budget_bytes: usize) error{OutOfMemory}!*Store {
@@ -275,26 +282,33 @@ pub const Store = struct {
         return store;
     }
 
+    fn retireAndFreeCompiled(self: *Store, compiled: *CompiledFunc) void {
+        // Retire & unregister signal-safe metadata and external debugger/profiler
+        // publications BEFORE releasing executable memory (#501 / #1165).
+        if (compiled.obs) |obs| {
+            obs.node.retired.store(true, .release);
+            self.observability_registry.unregister(&obs.node);
+            if (obs.publication) |*pub_| pub_.deinit();
+            self.gpa.free(obs.symbol_name);
+            self.gpa.free(obs.function_name);
+            self.gpa.destroy(obs);
+            compiled.obs = null;
+        }
+        compiled.memory.deinit();
+    }
+
     pub fn deinit(self: *Store) void {
         for (self.slots) |*slot| {
             switch (slot.*) {
-                .compiled => |*compiled| {
-                    // Retire & unregister signal-safe metadata and external debugger/profiler
-                    // publications BEFORE releasing executable memory (#501 / #1165).
-                    if (compiled.obs) |obs| {
-                        obs.node.retired.store(true, .release);
-                        self.observability_registry.unregister(&obs.node);
-                        if (obs.publication) |*pub_| pub_.deinit();
-                        self.gpa.free(obs.symbol_name);
-                        self.gpa.free(obs.function_name);
-                        self.gpa.destroy(obs);
-                        compiled.obs = null;
-                    }
-                    compiled.memory.deinit();
-                },
+                .compiled => |*compiled| self.retireAndFreeCompiled(compiled),
                 else => {},
             }
         }
+        for (self.retired_funcs.items) |*retired| {
+            self.retireAndFreeCompiled(retired);
+        }
+        self.retired_funcs.deinit(self.gpa);
+        if (self.profiles) |p| self.gpa.free(p);
         self.gpa.free(self.slots);
         self.gpa.free(self.call_entries);
         self.gpa.free(self.call_entries_v128);
@@ -477,6 +491,148 @@ pub const Store = struct {
         self.acquireLock();
         defer self.unlock();
         return self.getOrCompileLocked(mod, mem0_usable, def_idx, 0, enable_optimize);
+    }
+
+    /// Adaptive 3-tier execution entry driven by `src/jit/tier_policy.zig` (#481 / #1175):
+    /// cold calls stay in the portable interpreter, warm calls promote to baseline,
+    /// and hot calls upgrade cleanly from baseline to the optimizing tier while
+    /// retiring the superseded artifact safely until Store.deinit().
+    pub fn getOrCompileAdaptive(
+        self: *Store,
+        mod: *const types.Module,
+        mem0_usable: bool,
+        def_idx: u32,
+        enable_optimize: bool,
+        cfg: tier_policy.Config,
+    ) error{OutOfMemory}!?*const CompiledFunc {
+        if (def_idx >= self.slots.len) return null;
+        self.acquireLock();
+        defer self.unlock();
+
+        const profiles = self.profiles orelse blk: {
+            const p = try self.gpa.alloc(tier_policy.FunctionProfile, self.slots.len);
+            for (p, 0..) |*slot_prof, i| {
+                const instr_bytes: u32 = if (i < mod.code.len)
+                    @intCast(@min(mod.code[i].instrs.len * 4, std.math.maxInt(u32)))
+                else
+                    0;
+                slot_prof.* = .{ .bytecode_size = instr_bytes };
+            }
+            self.profiles = p;
+            break :blk p;
+        };
+
+        const prof = &profiles[def_idx];
+        const budget = tier_policy.BudgetState{
+            .live_code_bytes = self.stats.code_bytes,
+            .max_code_bytes = self.max_code_bytes,
+            .policy = executable_memory.runtimePolicy(),
+        };
+        const decision = prof.onEntry(cfg, budget);
+
+        switch (self.slots[def_idx]) {
+            .uncompiled => {
+                switch (decision) {
+                    .stay => return null,
+                    .promote_vm => {
+                        prof.noteTierPromoted(.vm);
+                        return null;
+                    },
+                    .promote_baseline, .promote_optimizer, .osr_baseline, .osr_optimizer => {
+                        if (try self.getOrCompileLocked(mod, mem0_usable, def_idx, 0, false)) |compiled| {
+                            prof.noteTierPromoted(.baseline);
+                            return compiled;
+                        }
+                        _ = prof.recordFailure(.baseline, .unsupported_feature, cfg);
+                        return null;
+                    },
+                    else => return null,
+                }
+            },
+            .compiled => |*cur| {
+                if (enable_optimize and !cur.used_optimizer and
+                    (decision == .promote_optimizer or decision == .osr_optimizer) and
+                    builtin.cpu.arch == .aarch64)
+                {
+                    if (try self.tryUpgradeToOptimizerLocked(mod, mem0_usable, def_idx, prof, cfg)) |upgraded| {
+                        return upgraded;
+                    }
+                }
+                return &self.slots[def_idx].compiled;
+            },
+            .rejected, .compiling => return null,
+        }
+    }
+
+    fn tryUpgradeToOptimizerLocked(
+        self: *Store,
+        mod: *const types.Module,
+        mem0_usable: bool,
+        def_idx: u32,
+        prof: *tier_policy.FunctionProfile,
+        cfg: tier_policy.Config,
+    ) error{OutOfMemory}!?*const CompiledFunc {
+        if (!supported or executable_memory.runtimePolicy() == .restricted_no_jit) return null;
+        const body = &mod.code[def_idx];
+        var has_calls = false;
+        for (body.instrs) |instr| {
+            if (instr.op == .call or instr.op == .call_indirect or instr.op == .return_call or instr.op == .return_call_indirect) {
+                has_calls = true;
+                break;
+            }
+        }
+
+        const opt_compiled_maybe: ?CompiledFunc = opt_blk: {
+            var work = runtime_threads.beginInternalWork(.wasm_compilation);
+            defer work.end();
+            var scratch = runtime_threads.ScratchAllocator.init(.wasm_compilation, self.gpa);
+            defer scratch.deinit();
+            const denials_before = runtime_threads.snapshot().scratch.domain(.wasm_compilation).policy_rejections;
+            break :opt_blk optimize.compileFunction(scratch.allocator(), mod, mem0_usable, def_idx, has_calls) catch |err| switch (err) {
+                error.OutOfMemory => {
+                    if (runtime_threads.snapshot().scratch.domain(.wasm_compilation).policy_rejections > denials_before) {
+                        _ = prof.recordFailure(.optimizer, .code_budget_pressure, cfg);
+                        break :opt_blk null;
+                    }
+                    return error.OutOfMemory;
+                },
+                else => {
+                    _ = prof.recordFailure(.optimizer, .unsupported_feature, cfg);
+                    break :opt_blk null;
+                },
+            };
+        };
+        var opt_compiled = opt_compiled_maybe orelse return null;
+        const opt_bytes = opt_compiled.memory.executableBytes().len;
+        if (self.stats.code_bytes + opt_bytes > self.max_code_bytes) {
+            opt_compiled.memory.deinit();
+            _ = prof.recordFailure(.optimizer, .code_budget_pressure, cfg);
+            return null;
+        }
+        try self.retired_funcs.ensureUnusedCapacity(self.gpa, 1);
+        self.publishObservabilityLocked(mod, def_idx, &opt_compiled) catch |err| {
+            opt_compiled.memory.deinit();
+            return err;
+        };
+
+        const old = self.slots[def_idx].compiled;
+        if (old.obs) |old_obs| old_obs.node.retired.store(true, .release);
+        self.retired_funcs.appendAssumeCapacity(old);
+
+        self.slots[def_idx] = .{ .compiled = opt_compiled };
+        if (opt_compiled.has_v128) {
+            self.call_entries[def_idx] = 0;
+            self.call_entries_v128[def_idx] = @intFromPtr(opt_compiled.entry);
+        } else {
+            self.call_entries[def_idx] = @intFromPtr(opt_compiled.entry);
+            self.call_entries_v128[def_idx] = 0;
+        }
+        self.stats.optimized_functions += 1;
+        self.stats.tier_upgrades += 1;
+        self.stats.retired_artifacts += 1;
+        self.stats.code_bytes += opt_bytes;
+        prof.noteTierPromoted(.optimizer);
+        return &self.slots[def_idx].compiled;
     }
 
     fn getOrCompileLocked(
@@ -5625,4 +5781,92 @@ test "wasm native compilation obeys runtime_threads internal-work and scratch bu
     const snap_after = runtime_threads.snapshot();
     try std.testing.expect(snap_after.scratch.domain(.wasm_compilation).policy_rejections > snap_mid.scratch.domain(.wasm_compilation).policy_rejections);
     try std.testing.expectEqual(snap_before.scratch.domain(.wasm_compilation).current_bytes, snap_after.scratch.domain(.wasm_compilation).current_bytes);
+}
+
+test "wasm adaptive tiering: cold zero-compile -> warm baseline -> hot optimizer upgrade with safe retirement (#481 / #1175)" {
+    if (builtin.cpu.arch != .aarch64 or !supported) return;
+    const alloc = std.testing.allocator;
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const exec = @import("exec.zig");
+
+    // Simple function f0(x) = x * 3 + 7
+    const wasm_bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x06, 0x01, 0x60, 0x01, 0x7f, 0x01, 0x7f,
+        0x03, 0x02, 0x01, 0x00,
+        0x0a, 0x0c, 0x01,
+        0x0a, 0x00, 0x20, 0x00, 0x41, 0x03, 0x6c, 0x41, 0x07, 0x6a, 0x0b,
+    };
+    var diag = types.Diagnostic{};
+    const mod = try decode.decode(alloc, &wasm_bytes, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    const acct_before = executable_memory.accountingSnapshot();
+    {
+        const inst = try exec.instantiate(alloc, mod, .{}, &diag);
+        defer exec.destroyInstance(alloc, inst);
+        inst.enable_adaptive_tiering = true;
+
+        var out = [_]u64{0};
+        // Calls 1..7: cold -> stays in portable interpreter (ZERO compilations, ZERO code bytes!).
+        for (1..8) |i| {
+            try exec.invoke(inst, 0, &.{i}, &out, &diag);
+            try std.testing.expectEqual(@as(u64, i * 3 + 7), out[0]);
+        }
+        const st_cold = inst.nativeBaselineStats();
+        try std.testing.expectEqual(@as(usize, 0), st_cold.compiled_functions);
+        try std.testing.expectEqual(@as(usize, 0), st_cold.code_bytes);
+
+        // Call 8: heat crosses 128 -> promotes to native baseline!
+        try exec.invoke(inst, 0, &.{8}, &out, &diag);
+        try std.testing.expectEqual(@as(u64, 31), out[0]);
+        const st_base = inst.nativeBaselineStats();
+        try std.testing.expectEqual(@as(usize, 1), st_base.compiled_functions);
+        try std.testing.expectEqual(@as(usize, 0), st_base.optimized_functions);
+        try std.testing.expectEqual(@as(usize, 0), st_base.tier_upgrades);
+
+        const base_pc = inst.native_baseline.?.call_entries[0];
+        try std.testing.expect(base_pc != 0);
+
+        // Calls 9..64: call 64 crosses heat 1024 -> upgrades baseline -> optimizer!
+        for (9..65) |i| {
+            try exec.invoke(inst, 0, &.{i}, &out, &diag);
+            try std.testing.expectEqual(@as(u64, i * 3 + 7), out[0]);
+        }
+        const st_opt = inst.nativeBaselineStats();
+        try std.testing.expectEqual(@as(usize, 1), st_opt.compiled_functions);
+        try std.testing.expectEqual(@as(usize, 1), st_opt.optimized_functions);
+        try std.testing.expectEqual(@as(usize, 1), st_opt.tier_upgrades);
+        try std.testing.expectEqual(@as(usize, 1), st_opt.retired_artifacts);
+
+        const opt_pc = inst.native_baseline.?.call_entries[0];
+        try std.testing.expect(opt_pc != 0 and opt_pc != base_pc);
+
+        // Signal-safe PC lookup sees superseded baseline marked retired=true AND live optimizer retired=false!
+        var sym_buf: [128]u8 = undefined;
+        var fn_buf: [64]u8 = undefined;
+        var url_buf: [32]u8 = undefined;
+        const old_snap = (try inst.lookupNativePc(base_pc + 4, .{
+            .symbol_name = &sym_buf,
+            .function_name = &fn_buf,
+            .source_url = &url_buf,
+        })) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(observability.CodeKind.wasm_baseline, old_snap.kind);
+        try std.testing.expect(old_snap.retired);
+
+        const new_snap = (try inst.lookupNativePc(opt_pc + 4, .{
+            .symbol_name = &sym_buf,
+            .function_name = &fn_buf,
+            .source_url = &url_buf,
+        })) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(observability.CodeKind.wasm_optimizer, new_snap.kind);
+        try std.testing.expect(!new_snap.retired);
+    }
+
+    // Both active optimizer AND retired baseline mappings clean up cleanly to zero!
+    const acct_after = executable_memory.accountingSnapshot();
+    try std.testing.expectEqual(acct_before.live_mappings, acct_after.live_mappings);
+    try std.testing.expectEqual(acct_before.live_code_bytes, acct_after.live_code_bytes);
 }

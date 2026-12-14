@@ -579,6 +579,11 @@ pub const Instance = struct {
     /// (and `enable_native_baseline` is true), eligible functions compile via
     /// the register-allocating optimizing tier with transparent baseline fallback.
     enable_native_optimize: bool = baseline.supported,
+    /// Opt-in adaptive cost-benefit tiering (`interpreter -> baseline -> optimizer`)
+    /// driven by `src/jit/tier_policy.zig` (#481 / #1175). When false, hot/benchmark
+    /// callers compile eagerly on first entry.
+    enable_adaptive_tiering: bool = false,
+    tier_policy_config: baseline.tier_policy.Config = .{},
     /// Per-instance executable code footprint ceiling in bytes (#480 / #1163).
     native_code_budget_bytes: usize = baseline.default_code_budget_bytes,
     /// Optional external native symbol/unwind publisher (e.g. GDB/LLDB JIT or perf jitdump) (#501 / #1165).
@@ -2398,7 +2403,10 @@ fn tryRunNativeBaseline(
 ) ExecError!bool {
     const store = (try inst.ensureNativeBaseline()) orelse return false;
     const mem0_usable = inst.mems.len > 0 and inst.mems[0].address == .i32 and !inst.mems[0].isShared();
-    const compiled = (try store.getOrCompile(inst.module, mem0_usable, def_idx, inst.enable_native_optimize)) orelse return false;
+    const compiled = (if (inst.enable_adaptive_tiering)
+        try store.getOrCompileAdaptive(inst.module, mem0_usable, def_idx, inst.enable_native_optimize, inst.tier_policy_config)
+    else
+        try store.getOrCompile(inst.module, mem0_usable, def_idx, inst.enable_native_optimize)) orelse return false;
 
     if (active_native_call_depth >= baseline.max_call_frames) {
         diag.set(types.Diagnostic.no_offset, "call stack exhausted", .{});
