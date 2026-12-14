@@ -39,8 +39,9 @@ pub const TargetAbi = enum(u8) {
         return switch (self) {
             .darwin_aarch64 => executable_memory.profileFor(.macos, .aarch64),
             .linux_aarch64 => executable_memory.profileFor(.linux, .aarch64),
+            .darwin_x86_64 => executable_memory.profileFor(.macos, .x86_64),
             .linux_x86_64 => executable_memory.profileFor(.linux, .x86_64),
-            .darwin_x86_64, .windows_x86_64 => null,
+            .windows_x86_64 => executable_memory.profileFor(.windows, .x86_64),
         };
     }
 

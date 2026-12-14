@@ -14,6 +14,7 @@ pub const contract_version: u16 = 1;
 pub const TargetOs = enum(u8) {
     macos = 1,
     linux = 2,
+    windows = 3,
 };
 
 pub const Architecture = enum(u8) {
@@ -29,12 +30,16 @@ pub const Backend = enum(u8) {
     /// Anonymous POSIX pages begin RW and make one process-wide transition to
     /// RX through mprotect. They are never mapped or published RWX.
     posix_mprotect = 1,
+    /// Windows private pages begin PAGE_READWRITE via VirtualAlloc and make one
+    /// transition to PAGE_EXECUTE_READ via VirtualProtect (never RWX).
+    windows_virtual_protect = 2,
 };
 
 pub const CacheSynchronization = enum(u8) {
     coherent = 0,
     darwin_icache_invalidate = 1,
     compiler_rt_clear_cache = 2,
+    windows_flush_instruction_cache = 3,
 };
 
 pub const WriteProtection = enum(u8) {
@@ -45,6 +50,24 @@ pub const WriteProtection = enum(u8) {
 pub const Patching = enum(u8) {
     immutable_after_publish = 0,
 };
+
+/// Process-wide runtime JIT policy (#500 / #1161). Setting `.restricted_no_jit`
+/// forces all native executable allocations to fail closed with
+/// `error.JitPolicyRestricted` before touching any OS memory API.
+pub const RuntimePolicy = enum(u8) {
+    allow_native = 0,
+    restricted_no_jit = 1,
+};
+
+var global_runtime_policy: std.atomic.Value(u8) = .init(@intFromEnum(RuntimePolicy.allow_native));
+
+pub fn runtimePolicy() RuntimePolicy {
+    return @enumFromInt(global_runtime_policy.load(.acquire));
+}
+
+pub fn setRuntimePolicy(policy: RuntimePolicy) void {
+    global_runtime_policy.store(@intFromEnum(policy), .release);
+}
 
 /// Deterministic target contract. Runtime mapping addresses are intentionally
 /// absent so identical target/options inputs select identical field values.
@@ -69,15 +92,22 @@ pub const Profile = struct {
                     return error.InvalidExecutableMemoryProfile;
             },
             .posix_mprotect => {
-                if (self.os != .linux or
-                    (self.arch != .aarch64 and self.arch != .x86_64) or
-                    self.write_protection != .process_page_transition)
+                if (self.write_protection != .process_page_transition)
                     return error.InvalidExecutableMemoryProfile;
-                const expected_cache: CacheSynchronization = if (self.arch == .aarch64)
-                    .compiler_rt_clear_cache
-                else
-                    .coherent;
-                if (self.cache_synchronization != expected_cache)
+                if (self.os == .linux and self.arch == .aarch64) {
+                    if (self.cache_synchronization != .compiler_rt_clear_cache)
+                        return error.InvalidExecutableMemoryProfile;
+                } else if ((self.os == .linux or self.os == .macos) and self.arch == .x86_64) {
+                    if (self.cache_synchronization != .coherent)
+                        return error.InvalidExecutableMemoryProfile;
+                } else {
+                    return error.InvalidExecutableMemoryProfile;
+                }
+            },
+            .windows_virtual_protect => {
+                if (self.os != .windows or self.arch != .x86_64 or
+                    self.write_protection != .process_page_transition or
+                    self.cache_synchronization != .windows_flush_instruction_cache)
                     return error.InvalidExecutableMemoryProfile;
             },
         }
@@ -107,11 +137,25 @@ pub fn profileFor(os: std.Target.Os.Tag, arch: std.Target.Cpu.Arch) ?Profile {
         .cache_synchronization = .darwin_icache_invalidate,
         .write_protection = .thread_scoped_jit,
     };
+    if (os == .macos and arch == .x86_64) return .{
+        .os = .macos,
+        .arch = .x86_64,
+        .backend = .posix_mprotect,
+        .cache_synchronization = .coherent,
+        .write_protection = .process_page_transition,
+    };
     if (os == .linux and (arch == .aarch64 or arch == .x86_64)) return .{
         .os = .linux,
         .arch = if (arch == .aarch64) .aarch64 else .x86_64,
         .backend = .posix_mprotect,
         .cache_synchronization = if (arch == .aarch64) .compiler_rt_clear_cache else .coherent,
+        .write_protection = .process_page_transition,
+    };
+    if (os == .windows and arch == .x86_64) return .{
+        .os = .windows,
+        .arch = .x86_64,
+        .backend = .windows_virtual_protect,
+        .cache_synchronization = .windows_flush_instruction_cache,
         .write_protection = .process_page_transition,
     };
     return null;
@@ -133,12 +177,16 @@ pub const Memory = struct {
     state: State = .writable,
     slab: ?*DarwinJitSlab = null,
 
-    pub const InitError = std.posix.MMapError || error{ UnsupportedTarget, InvalidCapacity };
-    pub const PublishError = std.process.ProtectMemoryError || error{InvalidCodeSize};
+    const OsInitError = if (builtin.os.tag == .windows) error{OutOfMemory} else std.posix.MMapError;
+    const OsPublishError = if (builtin.os.tag == .windows) error{AccessDenied} else std.process.ProtectMemoryError;
+
+    pub const InitError = OsInitError || error{ UnsupportedTarget, InvalidCapacity, JitPolicyRestricted };
+    pub const PublishError = OsPublishError || error{InvalidCodeSize};
 
     pub fn init(min_capacity: usize) InitError!Memory {
         const selected = comptime host_profile orelse return error.UnsupportedTarget;
         selected.verify() catch unreachable;
+        if (runtimePolicy() == .restricted_no_jit) return error.JitPolicyRestricted;
         if (min_capacity == 0) return error.InvalidCapacity;
         switch (comptime selected.backend) {
             .darwin_map_jit => {
@@ -176,27 +224,36 @@ pub const Memory = struct {
                 );
                 return .{ .mapping = result };
             },
+            .windows_virtual_protect => {
+                const capacity = alignedCapacity(min_capacity) catch return error.InvalidCapacity;
+                const raw = VirtualAlloc(null, capacity, 0x0000_3000, 0x04) orelse return error.OutOfMemory;
+                const ptr: [*]u8 = @ptrCast(raw);
+                return .{ .mapping = ptr[0..capacity] };
+            },
         }
     }
 
     pub fn deinit(self: *Memory) void {
-        // `init` refuses unsupported targets, so no Memory can exist here and
-        // the trap can never fire at runtime - but it must BE a runtime trap.
-        // The previous `comptime host_profile orelse unreachable` folded
-        // during analysis, so merely cross-compiling a consumer for a
-        // profileless target (x86_64-windows, darwin-x86_64) failed the whole
-        // build even though this code was dead there.
         if (comptime host_profile) |selected| {
-            if (comptime selected.backend == .darwin_map_jit) {
-                if (self.state == .writable) leaveDarwinJitWrite();
-                if (self.slab) |slab| {
-                    darwin_slab_pool.release(slab);
-                    self.* = undefined;
-                    return;
-                }
+            switch (comptime selected.backend) {
+                .darwin_map_jit => {
+                    if (self.state == .writable) leaveDarwinJitWrite();
+                    if (self.slab) |slab| {
+                        darwin_slab_pool.release(slab);
+                        self.* = undefined;
+                        return;
+                    }
+                    const aligned: []align(std.heap.page_size_min) u8 = @alignCast(self.mapping);
+                    std.posix.munmap(aligned);
+                },
+                .posix_mprotect => {
+                    const aligned: []align(std.heap.page_size_min) u8 = @alignCast(self.mapping);
+                    std.posix.munmap(aligned);
+                },
+                .windows_virtual_protect => {
+                    _ = VirtualFree(self.mapping.ptr, 0, 0x0000_8000);
+                },
             }
-            const aligned: []align(std.heap.page_size_min) u8 = @alignCast(self.mapping);
-            std.posix.munmap(aligned);
             self.* = undefined;
         } else unreachable;
     }
@@ -225,6 +282,11 @@ pub const Memory = struct {
                         .read = true,
                         .execute = true,
                     });
+                },
+                .windows_virtual_protect => {
+                    var old_protect: u32 = 0;
+                    if (VirtualProtect(self.mapping.ptr, self.mapping.len, 0x20, &old_protect) == 0)
+                        return error.AccessDenied;
                 },
             }
             self.used = used;
@@ -369,6 +431,7 @@ fn synchronizeInstructionCache(start: [*]u8, len: usize) void {
             .coherent => {},
             .darwin_icache_invalidate => sys_icache_invalidate(start, len),
             .compiler_rt_clear_cache => __clear_cache(@intFromPtr(start), @intFromPtr(start) + len),
+            .windows_flush_instruction_cache => _ = FlushInstructionCache(GetCurrentProcess(), start, len),
         }
     } else unreachable;
 }
@@ -379,12 +442,22 @@ extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) callconv(.c) 
 // not declared from libc so freestanding embedders do not acquire a libc edge.
 extern fn __clear_cache(start: usize, end: usize) callconv(.c) void;
 
+extern "kernel32" fn VirtualAlloc(addr: ?*anyopaque, size: usize, alloc_type: u32, protect: u32) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn VirtualProtect(addr: *anyopaque, size: usize, new_protect: u32, old_protect: *u32) callconv(.winapi) i32;
+extern "kernel32" fn VirtualFree(addr: *anyopaque, size: usize, free_type: u32) callconv(.winapi) i32;
+extern "kernel32" fn GetCurrentProcess() callconv(.winapi) *anyopaque;
+extern "kernel32" fn FlushInstructionCache(process: *anyopaque, base: *const anyopaque, size: usize) callconv(.winapi) i32;
+
 test "executable memory target matrix separates mapping from tier support" {
     const mac_arm = profileFor(.macos, .aarch64).?;
     try mac_arm.verify();
     try std.testing.expectEqual(Backend.darwin_map_jit, mac_arm.backend);
     try std.testing.expectEqual(CacheSynchronization.darwin_icache_invalidate, mac_arm.cache_synchronization);
-    try std.testing.expect(profileFor(.macos, .x86_64) == null);
+    const mac_x64 = profileFor(.macos, .x86_64).?;
+    try mac_x64.verify();
+    try std.testing.expectEqual(Backend.posix_mprotect, mac_x64.backend);
+    try std.testing.expectEqual(CacheSynchronization.coherent, mac_x64.cache_synchronization);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0, 1, 2, 1, 0, 1, 0 }, &(try mac_x64.encode()));
     const linux_arm = profileFor(.linux, .aarch64).?;
     try linux_arm.verify();
     try std.testing.expectEqual(Backend.posix_mprotect, linux_arm.backend);
@@ -393,11 +466,29 @@ test "executable memory target matrix separates mapping from tier support" {
     const linux_x64 = profileFor(.linux, .x86_64).?;
     try linux_x64.verify();
     try std.testing.expectEqual(CacheSynchronization.coherent, linux_x64.cache_synchronization);
+    const win_x64 = profileFor(.windows, .x86_64).?;
+    try win_x64.verify();
+    try std.testing.expectEqual(Backend.windows_virtual_protect, win_x64.backend);
+    try std.testing.expectEqual(CacheSynchronization.windows_flush_instruction_cache, win_x64.cache_synchronization);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0, 3, 2, 2, 3, 1, 0 }, &(try win_x64.encode()));
+    // Restricted Darwin mobile targets & wasm32 remain explicitly unsupported.
     try std.testing.expect(profileFor(.ios, .aarch64) == null);
-    try std.testing.expect(profileFor(.windows, .x86_64) == null);
     try std.testing.expect(profileFor(.linux, .wasm32) == null);
     try std.testing.expectEqualSlices(u8, &.{ 1, 0, 1, 1, 0, 1, 0, 0 }, &(try mac_arm.encode()));
     try std.testing.expectEqualSlices(u8, &.{ 1, 0, 2, 2, 1, 0, 1, 0 }, &(try linux_x64.encode()));
+}
+
+test "restricted-JIT runtime policy fails closed without touching OS memory" {
+    if (!supported) return error.SkipZigTest;
+    defer setRuntimePolicy(.allow_native);
+    setRuntimePolicy(.restricted_no_jit);
+    try std.testing.expectEqual(RuntimePolicy.restricted_no_jit, runtimePolicy());
+    try std.testing.expectError(error.JitPolicyRestricted, Memory.init(64));
+    try std.testing.expectError(error.JitPolicyRestricted, Memory.initFromBytes(&.{ 0xc0, 0x03, 0x5f, 0xd6 }));
+    setRuntimePolicy(.allow_native);
+    var mem = try Memory.initFromBytes(&.{ 0xc0, 0x03, 0x5f, 0xd6 });
+    defer mem.deinit();
+    try std.testing.expectEqual(@as(usize, 4), mem.executableBytes().len);
 }
 
 test "executable memory profile verifier rejects mismatched policy" {
