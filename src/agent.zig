@@ -136,9 +136,7 @@ fn finishAgent(a: *Agent) void {
     group.mutex.unlock(io);
     // An async harvester waiting on "some agent might still notify me" must
     // re-evaluate now that this agent is gone.
-    waiters_mutex.lockUncancelable(io);
-    waiters_cond.broadcast(io);
-    waiters_mutex.unlock(io);
+    signalAsyncHarvesters(io);
 }
 
 /// Agent side of `receiveBroadcast`: park until a broadcast generation this
@@ -548,9 +546,9 @@ const WaiterIndex = std.HashMapUnmanaged(
     std.hash_map.default_max_load_percentage,
 );
 
-/// Process-global waiter-domain index. Every method is called with
-/// `waiters_mutex` held; the context is installed only after the first backing
-/// allocation succeeds, and all later operations use that exact context.
+/// Per-shard waiter-domain index. Every method is called with its owning
+/// `WaiterShard.mutex` held; the context is installed only after the first
+/// backing allocation succeeds, and all later operations use that exact context.
 const WaiterTable = struct {
     index: WaiterIndex = .empty,
     context: ?WaitKeyHashContext = null,
@@ -611,51 +609,123 @@ const WaiterTable = struct {
     }
 };
 
-var waiters: WaiterTable = .{};
-var waiters_mutex: std.Io.Mutex = .init;
-/// Signaled when an async ticket settles (notify or teardown), waking the
-/// owner's harvest loop.
-var waiters_cond: std.Io.Condition = .init;
-var waiters_used = std.atomic.Value(bool).init(false);
+const num_waiter_shards: usize = 64;
+
+/// Cache-line-isolated shard of the process-wide Atomics/Wasm waiter table
+/// (#490 / #482 / #1239). Disjoint `(storage, offset)` wait addresses hash to
+/// independent shards and mutexes with zero cross-shard contention or false
+/// sharing, while identical addresses always share one shard for exact FIFO
+/// linearizability across `wait`, `waitAsync`, and `notify`.
+const WaiterShard = struct {
+    mutex: std.Io.Mutex align(std.atomic.cache_line) = .init,
+    table: WaiterTable = .{},
+    /// Recycled empty `WaiterList` (`capacity <= waiter_ticket_reserve_granularity`)
+    /// eliminating per-handoff heap `create`/`destroy` churn on ping-pong loops.
+    cached_list: ?*WaiterList = null,
+    /// Active waiter-domain count currently in `table` (updated under `mutex`).
+    active_lists: std.atomic.Value(usize) = .init(0),
+    /// Active async-ticket count currently in `table` (updated under `mutex`).
+    async_tickets: std.atomic.Value(usize) = .init(0),
+};
+
+var waiter_shards: [num_waiter_shards]WaiterShard = @splat(.{});
+/// Dedicated async-harvester wakeup lock & condition. Lock hierarchy: NEVER
+/// hold two shard mutexes at once, and NEVER acquire a shard mutex while
+/// holding `async_notify_mutex`.
+var async_notify_mutex: std.Io.Mutex align(std.atomic.cache_line) = .init;
+var async_notify_cond: std.Io.Condition = .init;
+var async_epoch = std.atomic.Value(u64).init(0);
+var waiters_used: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(false);
 /// Agents whose threads are still running — an infinite-deadline async ticket
 /// can only ever settle if one of these (or a notify already in flight) exists.
-var live_agents = std.atomic.Value(usize).init(0);
+var live_agents: std.atomic.Value(usize) align(std.atomic.cache_line) = .init(0);
 
-/// The waiter list for (storage, offset), created on demand. Caller holds
-/// `waiters_mutex`. Null on allocation failure.
-fn listFor(key: WaitKey) ?*WaiterList {
-    return listForWithAllocator(key, alloc);
+fn shardIndex(key: WaitKey) usize {
+    const s: u64 = @intFromPtr(key.storage);
+    const o: u64 = @intCast(key.offset);
+    var h: u64 = ((s >> 4) *% 0x9e37_79b9_7f4a_7c15) ^ (o *% 0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h *%= 0x94d0_49bb_1331_11eb;
+    h ^= h >> 31;
+    return @intCast(h & (num_waiter_shards - 1));
 }
 
-fn listForWithAllocator(key: WaitKey, allocator: std.mem.Allocator) ?*WaiterList {
-    const gop = waiters.getOrPut(allocator, key) catch return null;
+fn shardForKey(key: WaitKey) *WaiterShard {
+    return &waiter_shards[shardIndex(key)];
+}
+
+fn signalAsyncHarvesters(io: std.Io) void {
+    async_notify_mutex.lockUncancelable(io);
+    _ = async_epoch.fetchAdd(1, .release);
+    async_notify_cond.broadcast(io);
+    async_notify_mutex.unlock(io);
+}
+
+fn totalWaiterDomainCount(io: std.Io) usize {
+    var total: usize = 0;
+    for (&waiter_shards) |*shard| {
+        if (shard.active_lists.load(.acquire) == 0) continue;
+        shard.mutex.lockUncancelable(io);
+        total += shard.table.count();
+        shard.mutex.unlock(io);
+    }
+    return total;
+}
+
+/// The waiter list for (storage, offset), created on demand. Caller holds
+/// `shard.mutex`. Null on allocation failure.
+fn listFor(shard: *WaiterShard, key: WaitKey) ?*WaiterList {
+    return listForWithAllocator(shard, key, alloc, false);
+}
+
+fn listForWithAllocator(
+    shard: *WaiterShard,
+    key: WaitKey,
+    allocator: std.mem.Allocator,
+    allow_cached: bool,
+) ?*WaiterList {
+    const gop = shard.table.getOrPut(allocator, key) catch return null;
     if (!gop.found_existing) {
-        gop.value_ptr.* = allocator.create(WaiterList) catch {
-            _ = waiters.remove(key);
-            return null;
-        };
-        gop.value_ptr.*.* = .{};
+        if (allow_cached and shard.cached_list != null) {
+            const reused = shard.cached_list.?;
+            shard.cached_list = null;
+            std.debug.assert(reused.tickets.items.len == 0);
+            gop.value_ptr.* = reused;
+        } else {
+            gop.value_ptr.* = allocator.create(WaiterList) catch {
+                _ = shard.table.remove(key);
+                return null;
+            };
+            gop.value_ptr.*.* = .{};
+        }
+        shard.active_lists.store(shard.table.count(), .release);
     }
     return gop.value_ptr.*;
 }
 
-fn removeListIfEmptyLocked(key: WaitKey, list: *WaiterList) void {
+fn removeListIfEmptyLocked(shard: *WaiterShard, key: WaitKey, list: *WaiterList) void {
     if (list.tickets.items.len != 0) return;
-    if (waiters.remove(key)) {
-        list.tickets.deinit(alloc);
-        alloc.destroy(list);
+    if (shard.table.remove(key)) {
+        shard.active_lists.store(shard.table.count(), .release);
+        if (shard.cached_list == null and list.tickets.capacity <= waiter_ticket_reserve_granularity) {
+            shard.cached_list = list;
+        } else {
+            list.tickets.deinit(alloc);
+            alloc.destroy(list);
+        }
     }
 }
 
 /// Allocation-free batched sweep used after operations that visit multiple
-/// lists. Collecting up to 32 empty keys per pass avoids O(N^2) iterator
-/// restarts during bulk teardown while keeping the map iterator valid.
-fn removeEmptyListsLocked() void {
+/// lists inside one shard. Collecting up to 32 empty keys per pass avoids
+/// O(N^2) iterator restarts during bulk teardown while keeping the map
+/// iterator valid.
+fn removeEmptyListsLocked(shard: *WaiterShard) void {
     const EmptyEntry = struct { key: WaitKey, list: *WaiterList };
     var batch: [32]EmptyEntry = undefined;
     while (true) {
         var count: usize = 0;
-        var it = waiters.iterator();
+        var it = shard.table.iterator();
         while (it.next()) |entry| {
             if (entry.value_ptr.*.tickets.items.len == 0) {
                 batch[count] = .{ .key = entry.key_ptr.*, .list = entry.value_ptr.* };
@@ -664,7 +734,7 @@ fn removeEmptyListsLocked() void {
             }
         }
         if (count == 0) return;
-        for (batch[0..count]) |item| removeListIfEmptyLocked(item.key, item.list);
+        for (batch[0..count]) |item| removeListIfEmptyLocked(shard, item.key, item.list);
         if (count < batch.len) return;
     }
 }
@@ -682,9 +752,10 @@ fn reserveTicketsWithAllocatorLocked(list: *WaiterList, additional: usize, alloc
     return true;
 }
 
-fn appendTicketLocked(list: *WaiterList, ticket: *Ticket) bool {
+fn appendTicketLocked(shard: *WaiterShard, list: *WaiterList, ticket: *Ticket) bool {
     if (!reserveTicketsLocked(list, 1)) return false;
     list.tickets.appendAssumeCapacity(ticket);
+    if (ticket.is_async) _ = shard.async_tickets.fetchAdd(1, .release);
     return true;
 }
 
@@ -706,34 +777,36 @@ pub fn wait(storage: *SharedBufferStorage, offset: usize, comptime T: type, expe
 /// fixed wake interval is needed, and unrelated waiter domains stay asleep.
 pub fn waitInterruptible(storage: *SharedBufferStorage, offset: usize, comptime T: type, expected: T, timeout_ns: ?u64, interrupt: ?WaitInterrupt) WaitOutcome {
     const io = engineIo();
-    waiters_used.store(true, .monotonic);
-    waiters_mutex.lockUncancelable(io);
-    // The spec's critical section: re-read the element after taking the list
+    if (!waiters_used.load(.monotonic)) waiters_used.store(true, .seq_cst);
+    const key = WaitKey{ .storage = storage, .offset = offset };
+    const shard = shardForKey(key);
+    shard.mutex.lockUncancelable(io);
+    // The spec's critical section: re-read the element after taking the shard
     // lock so a notify between the caller's load and our park can't be lost.
     const p: *T = @ptrCast(@alignCast(storage.slab + offset));
     if (@atomicLoad(T, p, .seq_cst) != expected) {
-        waiters_mutex.unlock(io);
+        shard.mutex.unlock(io);
         return .not_equal;
     }
     if (interrupt) |i| if (i.is_interrupted(i.ctx)) {
-        waiters_mutex.unlock(io);
+        shard.mutex.unlock(io);
         return .interrupted;
     };
     if (group.stopping.load(.acquire)) {
-        waiters_mutex.unlock(io);
+        shard.mutex.unlock(io);
         return .timed_out;
     }
-    const key = WaitKey{ .storage = storage, .offset = offset };
-    const list = listFor(key) orelse {
-        waiters_mutex.unlock(io);
+    const list = listForWithAllocator(shard, key, alloc, true) orelse {
+        shard.mutex.unlock(io);
         return .timed_out;
     };
     var ticket = Ticket{
         .interrupt_ctx = if (interrupt) |i| i.ctx else null,
         .interrupted_fn = if (interrupt) |i| i.is_interrupted else null,
     };
-    if (!appendTicketLocked(list, &ticket)) {
-        waiters_mutex.unlock(io);
+    if (!appendTicketLocked(shard, list, &ticket)) {
+        removeListIfEmptyLocked(shard, key, list);
+        shard.mutex.unlock(io);
         return .timed_out;
     }
     ticket.linked = true;
@@ -749,8 +822,8 @@ pub fn waitInterruptible(storage: *SharedBufferStorage, offset: usize, comptime 
         }
         {
             var blocking = runtime_threads.beginBlocking();
-            defer blocking.endWithMutex(&waiters_mutex, io);
-            io_compat.conditionWaitTimeout(&ticket.cond, io, &waiters_mutex, deadline) catch |err| switch (err) {
+            defer blocking.endWithMutex(&shard.mutex, io);
+            io_compat.conditionWaitTimeout(&ticket.cond, io, &shard.mutex, deadline) catch |err| switch (err) {
                 error.Timeout => {
                     if (!ticket.woken) outcome = .timed_out;
                     break;
@@ -763,9 +836,9 @@ pub fn waitInterruptible(storage: *SharedBufferStorage, offset: usize, comptime 
     // stack ticket before signaling us.
     if (ticket.linked) {
         unlinkTicket(list, &ticket);
-        removeListIfEmptyLocked(key, list);
+        removeListIfEmptyLocked(shard, key, list);
     }
-    waiters_mutex.unlock(io);
+    shard.mutex.unlock(io);
     return if (ticket.interrupted) .interrupted else outcome;
 }
 
@@ -789,74 +862,80 @@ fn unlinkTicket(list: *WaiterList, ticket: *Ticket) void {
 /// `Atomics.notify` core: wake up to `count` FIFO waiters (sync and async
 /// alike, in list order); returns the number actually woken.
 pub fn notify(storage: *SharedBufferStorage, offset: usize, count: usize) usize {
-    if (!waiters_used.load(.monotonic)) return 0;
+    if (!waiters_used.load(.acquire)) return 0;
     const io = engineIo();
-    waiters_mutex.lockUncancelable(io);
-    defer waiters_mutex.unlock(io);
     const key = WaitKey{ .storage = storage, .offset = offset };
-    const list = waiters.get(key) orelse return 0;
+    const shard = shardForKey(key);
     var n: usize = 0;
     var any_async = false;
-    var write: usize = 0;
-    for (list.tickets.items, 0..) |t, read| {
-        var keep = true;
-        if (n < count and !t.woken) {
-            t.woken = true;
-            if (t.is_async) {
-                any_async = true;
-            } else {
-                t.linked = false;
-                t.cond.signal(io);
-                keep = false;
+    {
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        const list = shard.table.get(key) orelse return 0;
+        var write: usize = 0;
+        for (list.tickets.items, 0..) |t, read| {
+            var keep = true;
+            if (n < count and !t.woken) {
+                t.woken = true;
+                if (t.is_async) {
+                    any_async = true;
+                } else {
+                    t.linked = false;
+                    t.cond.signal(io);
+                    keep = false;
+                }
+                n += 1;
             }
-            n += 1;
+            if (keep) {
+                if (write != read) list.tickets.items[write] = t;
+                write += 1;
+            }
         }
-        if (keep) {
-            if (write != read) list.tickets.items[write] = t;
-            write += 1;
-        }
+        if (write != list.tickets.items.len) list.tickets.shrinkRetainingCapacity(write);
+        removeListIfEmptyLocked(shard, key, list);
     }
-    if (write != list.tickets.items.len) list.tickets.shrinkRetainingCapacity(write);
-    removeListIfEmptyLocked(key, list);
-    if (any_async) waiters_cond.broadcast(io);
+    if (any_async) signalAsyncHarvesters(io);
     return n;
 }
 
 /// Wake only waiters whose host-published interruption predicate is true.
 /// Called after Worker/Context termination stores its stop word.
 pub fn interruptWaiters() void {
-    if (!waiters_used.load(.monotonic)) return;
+    if (!waiters_used.load(.acquire)) return;
     const io = engineIo();
-    waiters_mutex.lockUncancelable(io);
-    defer waiters_mutex.unlock(io);
-    var it = waiters.valueIterator();
-    while (it.next()) |list_ptr| {
-        const list = list_ptr.*;
-        var write: usize = 0;
-        for (list.tickets.items, 0..) |ticket, read| {
-            var keep = true;
-            if (!ticket.woken and ticket.interrupted_fn != null and
-                ticket.interrupted_fn.?(ticket.interrupt_ctx.?))
-            {
-                ticket.interrupted = true;
-                ticket.woken = true;
-                if (!ticket.is_async) {
-                    ticket.linked = false;
-                    ticket.cond.signal(io);
-                    keep = false;
+    for (&waiter_shards) |*shard| {
+        if (shard.active_lists.load(.acquire) == 0) continue;
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        var it = shard.table.valueIterator();
+        while (it.next()) |list_ptr| {
+            const list = list_ptr.*;
+            var write: usize = 0;
+            for (list.tickets.items, 0..) |ticket, read| {
+                var keep = true;
+                if (!ticket.woken and ticket.interrupted_fn != null and
+                    ticket.interrupted_fn.?(ticket.interrupt_ctx.?))
+                {
+                    ticket.interrupted = true;
+                    ticket.woken = true;
+                    if (!ticket.is_async) {
+                        ticket.linked = false;
+                        ticket.cond.signal(io);
+                        keep = false;
+                    }
+                }
+                if (keep) {
+                    if (write != read) list.tickets.items[write] = ticket;
+                    write += 1;
                 }
             }
-            if (keep) {
-                if (write != read) list.tickets.items[write] = ticket;
-                write += 1;
-            }
+            if (write != list.tickets.items.len) list.tickets.shrinkRetainingCapacity(write);
         }
-        if (write != list.tickets.items.len) list.tickets.shrinkRetainingCapacity(write);
+        removeEmptyListsLocked(shard);
     }
-    removeEmptyListsLocked();
     // Async harvesters park on the table-wide condition rather than a ticket
     // condition. The caller has already release-published its stop word.
-    waiters_cond.broadcast(io);
+    signalAsyncHarvesters(io);
 }
 
 // ---- Atomics.waitAsync ------------------------------------------------------
@@ -870,8 +949,8 @@ pub const Settled = struct { id: u64, outcome: WaitOutcome };
 var async_id_counter = std.atomic.Value(u64).init(1);
 var async_id_wrapped = std.atomic.Value(bool).init(false);
 
-fn asyncIdInUseLocked(id: u64) bool {
-    var it = waiters.valueIterator();
+fn asyncIdInUseOnShardLocked(shard: *WaiterShard, id: u64) bool {
+    var it = shard.table.valueIterator();
     while (it.next()) |listp| {
         for (listp.*.tickets.items) |t| {
             if (t.is_async and t.async_id == id) return true;
@@ -880,7 +959,18 @@ fn asyncIdInUseLocked(id: u64) bool {
     return false;
 }
 
-fn nextAsyncWaiterIdLocked() u64 {
+fn asyncIdInUseAnyShardUnlocked(io: std.Io, id: u64) bool {
+    for (&waiter_shards) |*shard| {
+        if (shard.async_tickets.load(.acquire) == 0) continue;
+        shard.mutex.lockUncancelable(io);
+        const used = asyncIdInUseOnShardLocked(shard, id);
+        shard.mutex.unlock(io);
+        if (used) return true;
+    }
+    return false;
+}
+
+fn nextAsyncWaiterIdLocked(held_shard: *WaiterShard) u64 {
     while (true) {
         const id = async_id_counter.fetchAdd(1, .monotonic);
         if (id == std.math.maxInt(u64)) async_id_wrapped.store(true, .monotonic);
@@ -890,7 +980,19 @@ fn nextAsyncWaiterIdLocked() u64 {
         }
         // Before 64-bit counter wraparound, every non-zero counter value is
         // globally unique without scanning the waiter table under lock.
-        if (!async_id_wrapped.load(.monotonic) or !asyncIdInUseLocked(id)) return id;
+        if (!async_id_wrapped.load(.monotonic) or !asyncIdInUseOnShardLocked(held_shard, id)) return id;
+    }
+}
+
+fn nextAsyncWaiterIdUnlocked(io: std.Io) u64 {
+    while (true) {
+        const id = async_id_counter.fetchAdd(1, .monotonic);
+        if (id == std.math.maxInt(u64)) async_id_wrapped.store(true, .monotonic);
+        if (id == 0) {
+            async_id_wrapped.store(true, .monotonic);
+            continue;
+        }
+        if (!async_id_wrapped.load(.monotonic) or !asyncIdInUseAnyShardUnlocked(io, id)) return id;
     }
 }
 
@@ -909,8 +1011,9 @@ fn asyncWaitCheckLocked(storage: *SharedBufferStorage, offset: usize, comptime T
 /// section that publishes the ticket, after the engine prepares its ownership.
 pub fn checkAsyncWait(storage: *SharedBufferStorage, offset: usize, comptime T: type, expected: T, timeout_ns: ?u64) AsyncWaitCheck {
     const io = engineIo();
-    waiters_mutex.lockUncancelable(io);
-    defer waiters_mutex.unlock(io);
+    const shard = shardForKey(.{ .storage = storage, .offset = offset });
+    shard.mutex.lockUncancelable(io);
+    defer shard.mutex.unlock(io);
     return asyncWaitCheckLocked(storage, offset, T, expected, timeout_ns);
 }
 
@@ -918,26 +1021,33 @@ pub fn checkAsyncWait(storage: *SharedBufferStorage, offset: usize, comptime T: 
 /// it (a stable pointer for the realm's lifetime). Returns `not_equal` /
 /// `timed_out` for the spec's synchronous early-outs.
 pub fn waitAsyncEnqueue(storage: *SharedBufferStorage, offset: usize, comptime T: type, expected: T, timeout_ns: ?u64, owner: *const anyopaque) error{OutOfMemory}!AsyncEnqueue {
-    return waitAsyncEnqueueWithAllocator(storage, offset, T, expected, timeout_ns, owner, alloc);
+    return waitAsyncEnqueueImpl(storage, offset, T, expected, timeout_ns, owner, alloc, true);
 }
 
 /// The allocator wraps `alloc`; admitted metadata is freed by its native owner.
 fn waitAsyncEnqueueWithAllocator(storage: *SharedBufferStorage, offset: usize, comptime T: type, expected: T, timeout_ns: ?u64, owner: *const anyopaque, allocator: std.mem.Allocator) error{OutOfMemory}!AsyncEnqueue {
+    return waitAsyncEnqueueImpl(storage, offset, T, expected, timeout_ns, owner, allocator, false);
+}
+
+fn waitAsyncEnqueueImpl(storage: *SharedBufferStorage, offset: usize, comptime T: type, expected: T, timeout_ns: ?u64, owner: *const anyopaque, allocator: std.mem.Allocator, use_cached: bool) error{OutOfMemory}!AsyncEnqueue {
     const io = engineIo();
-    waiters_used.store(true, .monotonic);
-    waiters_mutex.lockUncancelable(io);
-    defer waiters_mutex.unlock(io);
+    if (!waiters_used.load(.monotonic)) waiters_used.store(true, .seq_cst);
+    // If 64-bit wraparound ever occurred, resolve a globally unique ID before taking `shard.mutex`.
+    const pre_id: ?u64 = if (async_id_wrapped.load(.monotonic)) nextAsyncWaiterIdUnlocked(io) else null;
+    const key = WaitKey{ .storage = storage, .offset = offset };
+    const shard = shardForKey(key);
+    shard.mutex.lockUncancelable(io);
+    defer shard.mutex.unlock(io);
     switch (asyncWaitCheckLocked(storage, offset, T, expected, timeout_ns)) {
         .not_equal => return .not_equal,
         .timed_out => return .timed_out,
         .pending => {},
     }
-    const key = WaitKey{ .storage = storage, .offset = offset };
-    const list = listForWithAllocator(key, allocator) orelse return error.OutOfMemory;
-    errdefer removeListIfEmptyLocked(key, list);
+    const list = listForWithAllocator(shard, key, allocator, use_cached) orelse return error.OutOfMemory;
+    errdefer removeListIfEmptyLocked(shard, key, list);
     const t = try allocator.create(Ticket);
     errdefer allocator.destroy(t);
-    const id = nextAsyncWaiterIdLocked();
+    const id = pre_id orelse nextAsyncWaiterIdLocked(shard);
     const now = std.Io.Timestamp.now(io, .awake).nanoseconds;
     t.* = .{
         .linked = true,
@@ -948,6 +1058,7 @@ fn waitAsyncEnqueueWithAllocator(storage: *SharedBufferStorage, offset: usize, c
     };
     if (!reserveTicketsWithAllocatorLocked(list, 1, allocator)) return error.OutOfMemory;
     list.tickets.appendAssumeCapacity(t);
+    _ = shard.async_tickets.fetchAdd(1, .release);
     return .{ .enqueued = id };
 }
 
@@ -971,33 +1082,93 @@ pub fn harvestAsyncInterruptible(
     wait_for_infinite: bool,
     interrupt: ?WaitInterrupt,
 ) usize {
-    if (!waiters_used.load(.monotonic)) return 0;
+    if (!waiters_used.load(.acquire)) return 0;
     const io = engineIo();
-    waiters_mutex.lockUncancelable(io);
-    defer waiters_mutex.unlock(io);
     while (true) {
+        // Snapshot the async epoch BEFORE scanning shards so any notify or
+        // interruption that lands while we scan prevents a missed wakeup.
+        const start_epoch = async_epoch.load(.acquire);
         const now = std.Io.Timestamp.now(io, .awake).nanoseconds;
         var n: usize = 0;
         var outstanding: usize = 0;
         var nearest: ?i96 = null;
-        var it = waiters.valueIterator();
+        for (&waiter_shards) |*shard| {
+            if (shard.async_tickets.load(.acquire) == 0) continue;
+            shard.mutex.lockUncancelable(io);
+            defer shard.mutex.unlock(io);
+            var removed_async: usize = 0;
+            var it = shard.table.valueIterator();
+            while (it.next()) |listp| {
+                const list = listp.*;
+                var write: usize = 0;
+                for (list.tickets.items, 0..) |t, read| {
+                    var keep = true;
+                    if (t.is_async and t.owner == owner) {
+                        const expired = t.deadline_ns != null and t.deadline_ns.? <= now;
+                        if ((t.woken or expired or group.stopping.load(.acquire)) and n < out.len) {
+                            out[n] = .{ .id = t.async_id, .outcome = if (t.woken) .ok else .timed_out };
+                            n += 1;
+                            t.linked = false;
+                            alloc.destroy(t);
+                            removed_async += 1;
+                            keep = false;
+                        } else {
+                            outstanding += 1;
+                            if (t.deadline_ns) |d| nearest = if (nearest) |m| @min(m, d) else d;
+                        }
+                    }
+                    if (keep) {
+                        if (write != read) list.tickets.items[write] = t;
+                        write += 1;
+                    }
+                }
+                if (write != list.tickets.items.len) list.tickets.shrinkRetainingCapacity(write);
+            }
+            if (removed_async > 0) _ = shard.async_tickets.fetchSub(removed_async, .release);
+            removeEmptyListsLocked(shard);
+        }
+        if (n > 0 or outstanding == 0) return n;
+        if (interrupt) |i| if (i.is_interrupted(i.ctx)) return 0;
+        if (!wait_for_infinite and !group.stopping.load(.acquire) and nearest == null and live_agents.load(.monotonic) == 0) return 0;
+        const wait_timeout: std.Io.Timeout = if (nearest) |d| .{ .duration = .{
+            .raw = .fromNanoseconds(@intCast(@max(1, d - now))),
+            .clock = .awake,
+        } } else .none;
+        async_notify_mutex.lockUncancelable(io);
+        if (async_epoch.load(.acquire) == start_epoch and
+            !group.stopping.load(.acquire) and
+            (interrupt == null or !interrupt.?.is_interrupted(interrupt.?.ctx)))
+        {
+            var blocking = runtime_threads.beginBlocking();
+            defer blocking.endWithMutex(&async_notify_mutex, io);
+            io_compat.conditionWaitTimeout(&async_notify_cond, io, &async_notify_mutex, wait_timeout) catch {};
+        }
+        async_notify_mutex.unlock(io);
+    }
+}
+
+/// Drop every async ticket belonging to `owner` (its realm is done; the
+/// promises stay forever pending — the host's prerogative for unsettleable
+/// waits).
+pub fn abandonAsync(owner: *const anyopaque) void {
+    if (!waiters_used.load(.acquire)) return;
+    const io = engineIo();
+    for (&waiter_shards) |*shard| {
+        if (shard.async_tickets.load(.acquire) == 0) continue;
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        var removed_async: usize = 0;
+        var it = shard.table.valueIterator();
         while (it.next()) |listp| {
             const list = listp.*;
             var write: usize = 0;
             for (list.tickets.items, 0..) |t, read| {
                 var keep = true;
                 if (t.is_async and t.owner == owner) {
-                    const expired = t.deadline_ns != null and t.deadline_ns.? <= now;
-                    if ((t.woken or expired or group.stopping.load(.acquire)) and n < out.len) {
-                        out[n] = .{ .id = t.async_id, .outcome = if (t.woken) .ok else .timed_out };
-                        n += 1;
-                        t.linked = false;
-                        alloc.destroy(t);
-                        keep = false;
-                    } else {
-                        outstanding += 1;
-                        if (t.deadline_ns) |d| nearest = if (nearest) |m| @min(m, d) else d;
-                    }
+                    t.linked = false;
+                    alloc.destroy(t);
+                    removed_async += 1;
+                    keep = false;
                 }
                 if (keep) {
                     if (write != read) list.tickets.items[write] = t;
@@ -1006,76 +1177,39 @@ pub fn harvestAsyncInterruptible(
             }
             if (write != list.tickets.items.len) list.tickets.shrinkRetainingCapacity(write);
         }
-        removeEmptyListsLocked();
-        if (n > 0 or outstanding == 0) return n;
-        if (interrupt) |i| if (i.is_interrupted(i.ctx)) return 0;
-        if (!wait_for_infinite and !group.stopping.load(.acquire) and nearest == null and live_agents.load(.monotonic) == 0) return 0;
-        const wait_timeout: std.Io.Timeout = if (nearest) |d| .{ .duration = .{
-            .raw = .fromNanoseconds(@intCast(@max(1, d - now))),
-            .clock = .awake,
-        } } else .none;
-        {
-            var blocking = runtime_threads.beginBlocking();
-            defer blocking.endWithMutex(&waiters_mutex, io);
-            io_compat.conditionWaitTimeout(&waiters_cond, io, &waiters_mutex, wait_timeout) catch {};
-        }
+        if (removed_async > 0) _ = shard.async_tickets.fetchSub(removed_async, .release);
+        removeEmptyListsLocked(shard);
     }
-}
-
-/// Drop every async ticket belonging to `owner` (its realm is done; the
-/// promises stay forever pending — the host's prerogative for unsettleable
-/// waits).
-pub fn abandonAsync(owner: *const anyopaque) void {
-    if (!waiters_used.load(.monotonic)) return;
-    const io = engineIo();
-    waiters_mutex.lockUncancelable(io);
-    defer waiters_mutex.unlock(io);
-    var it = waiters.valueIterator();
-    while (it.next()) |listp| {
-        const list = listp.*;
-        var write: usize = 0;
-        for (list.tickets.items, 0..) |t, read| {
-            var keep = true;
-            if (t.is_async and t.owner == owner) {
-                t.linked = false;
-                alloc.destroy(t);
-                keep = false;
-            }
-            if (keep) {
-                if (write != read) list.tickets.items[write] = t;
-                write += 1;
-            }
-        }
-        if (write != list.tickets.items.len) list.tickets.shrinkRetainingCapacity(write);
-    }
-    removeEmptyListsLocked();
 }
 
 /// Teardown helper: wake every parked sync waiter (they observe
 /// `group.stopping`) and poke async harvesters (they collect under the same
 /// flag).
 fn wakeAllWaiters() void {
-    if (!waiters_used.load(.monotonic)) return;
+    if (!waiters_used.load(.acquire)) return;
     const io = engineIo();
-    waiters_mutex.lockUncancelable(io);
-    defer waiters_mutex.unlock(io);
-    var it = waiters.valueIterator();
-    while (it.next()) |list| {
-        var write: usize = 0;
-        for (list.*.tickets.items, 0..) |t, read| {
-            if (t.is_async) {
-                if (write != read) list.*.tickets.items[write] = t;
-                write += 1;
-                continue; // harvest sees group.stopping
+    for (&waiter_shards) |*shard| {
+        if (shard.active_lists.load(.acquire) == 0) continue;
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        var it = shard.table.valueIterator();
+        while (it.next()) |list| {
+            var write: usize = 0;
+            for (list.*.tickets.items, 0..) |t, read| {
+                if (t.is_async) {
+                    if (write != read) list.*.tickets.items[write] = t;
+                    write += 1;
+                    continue; // harvest sees group.stopping
+                }
+                t.woken = true;
+                t.linked = false;
+                t.cond.signal(io);
             }
-            t.woken = true;
-            t.linked = false;
-            t.cond.signal(io);
+            if (write != list.*.tickets.items.len) list.*.tickets.shrinkRetainingCapacity(write);
         }
-        if (write != list.*.tickets.items.len) list.*.tickets.shrinkRetainingCapacity(write);
+        removeEmptyListsLocked(shard);
     }
-    removeEmptyListsLocked();
-    waiters_cond.broadcast(io);
+    signalAsyncHarvesters(io);
 }
 
 test "waiter table disperses legacy collisions and publishes context atomically" {
@@ -1184,11 +1318,13 @@ test "waiter table host interruption unlinks a blocking ticket" {
         }
     };
     const thread = try std.Thread.spawn(.{}, Worker.run, .{ storage, &stop, &outcome, interrupted });
+    const key = WaitKey{ .storage = storage, .offset = 0 };
+    const shard = shardForKey(key);
     var attempts: usize = 0;
     while (attempts < 100_000) : (attempts += 1) {
-        waiters_mutex.lockUncancelable(engineIo());
-        const queued = if (waiters.get(.{ .storage = storage, .offset = 0 })) |list| list.tickets.items.len == 1 else false;
-        waiters_mutex.unlock(engineIo());
+        shard.mutex.lockUncancelable(engineIo());
+        const queued = if (shard.table.get(key)) |list| list.tickets.items.len == 1 else false;
+        shard.mutex.unlock(engineIo());
         if (queued) break;
         std.Thread.yield() catch {};
     }
@@ -1196,9 +1332,9 @@ test "waiter table host interruption unlinks a blocking ticket" {
     interruptWaiters();
     thread.join();
     try std.testing.expectEqual(WaitOutcome.interrupted, outcome);
-    waiters_mutex.lockUncancelable(engineIo());
-    defer waiters_mutex.unlock(engineIo());
-    if (waiters.get(.{ .storage = storage, .offset = 0 })) |list|
+    shard.mutex.lockUncancelable(engineIo());
+    defer shard.mutex.unlock(engineIo());
+    if (shard.table.get(key)) |list|
         try std.testing.expectEqual(@as(usize, 0), list.tickets.items.len);
 }
 
@@ -1357,65 +1493,74 @@ test "waitAsync ids skip zero and live collisions after wrap" {
     var live_id_one = Ticket{ .linked = true, .is_async = true, .owner = &owner, .async_id = 1 };
 
     async_id_counter.store(std.math.maxInt(u64), .monotonic);
-    defer async_id_counter.store(1, .monotonic);
+    defer {
+        async_id_counter.store(1, .monotonic);
+        async_id_wrapped.store(false, .monotonic);
+    }
 
     const io = engineIo();
-    waiters_used.store(true, .monotonic);
-    waiters_mutex.lockUncancelable(io);
-    const list = listFor(key) orelse {
-        waiters_mutex.unlock(io);
+    waiters_used.store(true, .release);
+    const shard = shardForKey(key);
+    shard.mutex.lockUncancelable(io);
+    const list = listFor(shard, key) orelse {
+        shard.mutex.unlock(io);
         return error.TestUnexpectedResult;
     };
     defer {
+        _ = shard.async_tickets.fetchSub(1, .release);
         list.tickets.deinit(alloc);
-        _ = waiters.remove(key);
+        _ = shard.table.remove(key);
+        shard.active_lists.store(shard.table.count(), .release);
         alloc.destroy(list);
-        waiters_mutex.unlock(io);
+        shard.mutex.unlock(io);
     }
-    try std.testing.expect(appendTicketLocked(list, &live_id_one));
+    try std.testing.expect(appendTicketLocked(shard, list, &live_id_one));
 
-    try std.testing.expectEqual(std.math.maxInt(u64), nextAsyncWaiterIdLocked());
-    try std.testing.expectEqual(@as(u64, 2), nextAsyncWaiterIdLocked());
+    try std.testing.expectEqual(std.math.maxInt(u64), nextAsyncWaiterIdLocked(shard));
+    try std.testing.expectEqual(@as(u64, 2), nextAsyncWaiterIdLocked(shard));
 }
 
 test "waiter table notify unlinks sync tickets and preserves async FIFO tail" {
     const s = try SharedBufferStorage.create(8, null);
     defer s.release();
     const key = WaitKey{ .storage = s, .offset = 4 };
+    const shard = shardForKey(key);
     var owner: u8 = 0;
     var sync1 = Ticket{ .linked = true };
     var async1 = Ticket{ .linked = true, .is_async = true, .owner = &owner, .async_id = 1 };
     var sync2 = Ticket{ .linked = true };
 
     const io = engineIo();
-    waiters_used.store(true, .monotonic);
-    waiters_mutex.lockUncancelable(io);
-    const list = listFor(key) orelse {
-        waiters_mutex.unlock(io);
+    waiters_used.store(true, .release);
+    shard.mutex.lockUncancelable(io);
+    const list = listFor(shard, key) orelse {
+        shard.mutex.unlock(io);
         return error.TestUnexpectedResult;
     };
-    if (!appendTicketLocked(list, &sync1)) {
-        waiters_mutex.unlock(io);
+    if (!appendTicketLocked(shard, list, &sync1)) {
+        shard.mutex.unlock(io);
         return error.OutOfMemory;
     }
-    if (!appendTicketLocked(list, &async1)) {
-        waiters_mutex.unlock(io);
+    if (!appendTicketLocked(shard, list, &async1)) {
+        shard.mutex.unlock(io);
         return error.OutOfMemory;
     }
-    if (!appendTicketLocked(list, &sync2)) {
-        waiters_mutex.unlock(io);
+    if (!appendTicketLocked(shard, list, &sync2)) {
+        shard.mutex.unlock(io);
         return error.OutOfMemory;
     }
-    waiters_mutex.unlock(io);
+    shard.mutex.unlock(io);
 
     try std.testing.expectEqual(@as(usize, 2), notify(s, key.offset, 2));
 
-    waiters_mutex.lockUncancelable(io);
-    defer waiters_mutex.unlock(io);
-    const kept = waiters.get(key) orelse return error.TestUnexpectedResult;
+    shard.mutex.lockUncancelable(io);
+    defer shard.mutex.unlock(io);
+    const kept = shard.table.get(key) orelse return error.TestUnexpectedResult;
     defer {
+        _ = shard.async_tickets.fetchSub(1, .release);
         kept.tickets.deinit(alloc);
-        _ = waiters.remove(key);
+        _ = shard.table.remove(key);
+        shard.active_lists.store(shard.table.count(), .release);
         alloc.destroy(kept);
     }
     try std.testing.expect(sync1.woken);
@@ -1433,6 +1578,7 @@ test "waiter table harvestAsync stable-compacts settled owner tickets" {
     const s = try SharedBufferStorage.create(8, null);
     defer s.release();
     const key = WaitKey{ .storage = s, .offset = 8 };
+    const shard = shardForKey(key);
     var owner: u8 = 0;
     var other_owner: u8 = 0;
     var sync_tail = Ticket{ .linked = true };
@@ -1448,33 +1594,33 @@ test "waiter table harvestAsync stable-compacts settled owner tickets" {
     expired.* = .{ .linked = true, .is_async = true, .owner = &owner, .async_id = 33, .deadline_ns = now - 1 };
     pending.* = .{ .linked = true, .is_async = true, .owner = &owner, .async_id = 44, .deadline_ns = now + std.time.ns_per_s };
 
-    waiters_used.store(true, .monotonic);
-    waiters_mutex.lockUncancelable(io);
-    const list = listFor(key) orelse {
-        waiters_mutex.unlock(io);
+    waiters_used.store(true, .release);
+    shard.mutex.lockUncancelable(io);
+    const list = listFor(shard, key) orelse {
+        shard.mutex.unlock(io);
         return error.TestUnexpectedResult;
     };
-    if (!appendTicketLocked(list, settled)) {
-        waiters_mutex.unlock(io);
+    if (!appendTicketLocked(shard, list, settled)) {
+        shard.mutex.unlock(io);
         return error.OutOfMemory;
     }
-    if (!appendTicketLocked(list, other)) {
-        waiters_mutex.unlock(io);
+    if (!appendTicketLocked(shard, list, other)) {
+        shard.mutex.unlock(io);
         return error.OutOfMemory;
     }
-    if (!appendTicketLocked(list, expired)) {
-        waiters_mutex.unlock(io);
+    if (!appendTicketLocked(shard, list, expired)) {
+        shard.mutex.unlock(io);
         return error.OutOfMemory;
     }
-    if (!appendTicketLocked(list, pending)) {
-        waiters_mutex.unlock(io);
+    if (!appendTicketLocked(shard, list, pending)) {
+        shard.mutex.unlock(io);
         return error.OutOfMemory;
     }
-    if (!appendTicketLocked(list, &sync_tail)) {
-        waiters_mutex.unlock(io);
+    if (!appendTicketLocked(shard, list, &sync_tail)) {
+        shard.mutex.unlock(io);
         return error.OutOfMemory;
     }
-    waiters_mutex.unlock(io);
+    shard.mutex.unlock(io);
 
     var out: [4]Settled = undefined;
     const n = harvestAsync(&owner, out[0..]);
@@ -1484,14 +1630,16 @@ test "waiter table harvestAsync stable-compacts settled owner tickets" {
     try std.testing.expectEqual(@as(u64, 33), out[1].id);
     try std.testing.expectEqual(WaitOutcome.timed_out, out[1].outcome);
 
-    waiters_mutex.lockUncancelable(io);
-    defer waiters_mutex.unlock(io);
-    const kept = waiters.get(key) orelse return error.TestUnexpectedResult;
+    shard.mutex.lockUncancelable(io);
+    defer shard.mutex.unlock(io);
+    const kept = shard.table.get(key) orelse return error.TestUnexpectedResult;
     defer {
+        _ = shard.async_tickets.fetchSub(2, .release);
         alloc.destroy(other);
         alloc.destroy(pending);
         kept.tickets.deinit(alloc);
-        _ = waiters.remove(key);
+        _ = shard.table.remove(key);
+        shard.active_lists.store(shard.table.count(), .release);
         alloc.destroy(kept);
     }
     try std.testing.expectEqual(@as(usize, 3), kept.tickets.items.len);
@@ -1506,25 +1654,27 @@ test "waiter table tickets reserve fixed-size capacity chunks" {
     const s = try SharedBufferStorage.create(8, null);
     defer s.release();
     const key = WaitKey{ .storage = s, .offset = 12 };
+    const shard = shardForKey(key);
 
     var first_ticket = Ticket{ .linked = true };
 
     const io = engineIo();
-    waiters_used.store(true, .monotonic);
-    waiters_mutex.lockUncancelable(io);
-    const list = listFor(key) orelse {
-        waiters_mutex.unlock(io);
+    waiters_used.store(true, .release);
+    shard.mutex.lockUncancelable(io);
+    const list = listFor(shard, key) orelse {
+        shard.mutex.unlock(io);
         return error.TestUnexpectedResult;
     };
     defer {
         list.tickets.deinit(alloc);
-        _ = waiters.remove(key);
+        _ = shard.table.remove(key);
+        shard.active_lists.store(shard.table.count(), .release);
         alloc.destroy(list);
-        waiters_mutex.unlock(io);
+        shard.mutex.unlock(io);
     }
 
     try std.testing.expectEqual(@as(usize, 0), list.tickets.capacity);
-    try std.testing.expect(appendTicketLocked(list, &first_ticket));
+    try std.testing.expect(appendTicketLocked(shard, list, &first_ticket));
     try std.testing.expect(list.tickets.capacity >= waiter_ticket_reserve_granularity);
     try std.testing.expectEqual(@as(usize, 1), list.tickets.items.len);
 
@@ -1535,12 +1685,12 @@ test "waiter table tickets reserve fixed-size capacity chunks" {
 
     var i: usize = 1;
     while (i < first_capacity) : (i += 1) {
-        try std.testing.expect(appendTicketLocked(list, &tickets[i - 1]));
+        try std.testing.expect(appendTicketLocked(shard, list, &tickets[i - 1]));
         try std.testing.expectEqual(first_capacity, list.tickets.capacity);
     }
     try std.testing.expectEqual(first_capacity, list.tickets.items.len);
 
-    try std.testing.expect(appendTicketLocked(list, &tickets[first_capacity - 1]));
+    try std.testing.expect(appendTicketLocked(shard, list, &tickets[first_capacity - 1]));
     try std.testing.expectEqual(first_capacity + 1, list.tickets.items.len);
     try std.testing.expect(list.tickets.capacity > first_capacity);
 }
@@ -1555,9 +1705,7 @@ test "waitAsync native admission OOM rolls back ticket publication without losin
     const first = try waitAsyncEnqueue(storage, 0, i32, 0, null, &first_owner);
     try std.testing.expect(first == .enqueued);
     const io = engineIo();
-    waiters_mutex.lockUncancelable(io);
-    const before = waiters.count();
-    waiters_mutex.unlock(io);
+    const before = totalWaiterDomainCount(io);
     var failures: usize = 0;
     var admitted: ?u64 = null;
     // This allocator forwards successful allocations to the waiter's actual
@@ -1573,9 +1721,7 @@ test "waitAsync native admission OOM rolls back ticket publication without losin
             try std.testing.expectEqual(error.OutOfMemory, err);
             try std.testing.expect(exhausted.has_induced_failure);
             failures += 1;
-            waiters_mutex.lockUncancelable(io);
-            const after = waiters.count();
-            waiters_mutex.unlock(io);
+            const after = totalWaiterDomainCount(io);
             try std.testing.expectEqual(before, after);
             try std.testing.expectEqual(@as(usize, 0), notify(storage, 4, 1));
         }
@@ -1593,4 +1739,73 @@ test "waitAsync native admission OOM rolls back ticket publication without losin
     try std.testing.expectEqual(WaitOutcome.ok, outcomes[0].outcome);
     try std.testing.expectEqual(@as(usize, 0), notify(storage, 0, 1));
     try std.testing.expectEqual(@as(usize, 0), notify(storage, 4, 1));
+}
+
+test "sharded waiter table disperses disjoint addresses and completes concurrent multi-pair handoffs race-free (#490 / #1239)" {
+    const storage = try SharedBufferStorage.create(4 * 128, null);
+    defer storage.release();
+
+    // 1. Verify disjoint offsets spread across multiple independent shards.
+    var seen_shards: [num_waiter_shards]bool = @splat(false);
+    var distinct: usize = 0;
+    for (0..64) |k| {
+        const s = shardIndex(.{ .storage = storage, .offset = k * 4 });
+        if (!seen_shards[s]) {
+            seen_shards[s] = true;
+            distinct += 1;
+        }
+    }
+    try std.testing.expect(distinct >= 32);
+
+    // 2. Run 4 concurrent ping-pong wait/notify pairs (8 threads) on disjoint cache lines.
+    const rounds: usize = 200;
+    var gate = std.atomic.Value(bool).init(false);
+    var total_sum = std.atomic.Value(u64).init(0);
+    const Ctx = struct {
+        storage: *SharedBufferStorage,
+        offset: usize,
+        gate: *std.atomic.Value(bool),
+        sum: *std.atomic.Value(u64),
+
+        fn sideA(c: @This()) void {
+            const word: *i32 = @ptrCast(@alignCast(c.storage.slab + c.offset));
+            while (!c.gate.load(.acquire)) std.atomic.spinLoopHint();
+            var acc: u64 = 0;
+            for (0..rounds) |r| {
+                const exp: i32 = @intCast(r * 2);
+                while (@atomicLoad(i32, word, .seq_cst) == exp) {
+                    _ = wait(c.storage, c.offset, i32, exp, null);
+                }
+                acc += @intCast(@atomicLoad(i32, word, .seq_cst));
+                @atomicStore(i32, word, @intCast(r * 2 + 2), .seq_cst);
+                _ = notify(c.storage, c.offset, 1);
+            }
+            _ = c.sum.fetchAdd(acc, .monotonic);
+        }
+
+        fn sideB(c: @This()) void {
+            const word: *i32 = @ptrCast(@alignCast(c.storage.slab + c.offset));
+            while (!c.gate.load(.acquire)) std.atomic.spinLoopHint();
+            for (0..rounds) |r| {
+                const next: i32 = @intCast(r * 2 + 1);
+                @atomicStore(i32, word, next, .seq_cst);
+                _ = notify(c.storage, c.offset, 1);
+                while (@atomicLoad(i32, word, .seq_cst) == next) {
+                    _ = wait(c.storage, c.offset, i32, next, null);
+                }
+            }
+        }
+    };
+
+    var threads: [8]std.Thread = undefined;
+    for (0..4) |p| {
+        const c = Ctx{ .storage = storage, .offset = p * 128, .gate = &gate, .sum = &total_sum };
+        threads[p * 2] = try std.Thread.spawn(.{}, Ctx.sideA, .{c});
+        threads[p * 2 + 1] = try std.Thread.spawn(.{}, Ctx.sideB, .{c});
+    }
+    gate.store(true, .release);
+    for (&threads) |*t| t.join();
+
+    // Each pair sums odd numbers 1, 3, ..., 2*rounds - 1 = rounds^2.
+    try std.testing.expectEqual(@as(u64, 4 * rounds * rounds), total_sum.load(.acquire));
 }
