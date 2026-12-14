@@ -1525,11 +1525,51 @@ pub const Lexer = struct {
         }
     }
 
+    const clinger_pow10 = [23]f64{
+        1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+        1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+        1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+    };
+
+    const hex_digit_table: [256]u8 = blk: {
+        var table: [256]u8 = @splat(0xff);
+        for ('0'..('9' + 1)) |b| table[b] = @intCast(b - '0');
+        for ('a'..('f' + 1)) |b| table[b] = @intCast(10 + (b - 'a'));
+        for ('A'..('F' + 1)) |b| table[b] = @intCast(10 + (b - 'A'));
+        break :blk table;
+    };
+
     fn lexNumber(self: *Lexer) LexError!Token {
         const start = self.i;
         // Radix prefixes: 0x / 0o / 0b (digits may use `_` separators).
         if (self.peek() == '0' and self.peek2() != 0) {
-            const radix: ?u8 = switch (self.peek2()) {
+            const p2 = self.peek2();
+            // Single-pass fast path for plain hex integer literals (`0x[0-9a-fA-F]+`)
+            // fitting in `u64` without separators or BigInt suffix.
+            if (p2 == 'x' or p2 == 'X') {
+                const ds = start + 2;
+                var j = ds;
+                var acc: u64 = 0;
+                var hex_ok = true;
+                while (j < self.src.len) {
+                    const d = hex_digit_table[self.src[j]];
+                    if (d == 0xff) break;
+                    if (acc > 0x0fff_ffff_ffff_ffff) {
+                        hex_ok = false;
+                        break;
+                    }
+                    acc = (acc << 4) | d;
+                    j += 1;
+                }
+                if (hex_ok and j > ds) {
+                    const tail: u8 = if (j < self.src.len) self.src[j] else 0;
+                    if (tail != '_' and tail != 'n') {
+                        self.i = j;
+                        return Token.fromNumber(self.src[start..j], start, @floatFromInt(acc), false);
+                    }
+                }
+            }
+            const radix: ?u8 = switch (p2) {
                 'x', 'X' => 16,
                 'o', 'O' => 8,
                 'b', 'B' => 2,
@@ -1564,29 +1604,122 @@ pub const Lexer = struct {
                 return Token.fromNumber(self.src[start..self.i], start, n, false);
             }
         }
-        // Single-pass fast path for plain decimal integers (0 or [1-9][0-9]{0,14})
-        // without separators, fraction, exponent, or BigInt suffix.
+        // Single-pass fast path for plain decimal integers (`0` or `[1-9][0-9]{0,14}`)
+        // and Clinger (1990) exact IEEE-754 decimal floats / exponents (`<= 15`
+        // significant digits, effective exponent in `-22..22`, or `23..37` when
+        // `mantissa * 10^(exp-22) < 10^15 < 2^53`). Both operands are exact in
+        // binary64, so a single hardware mul/div yields the exact IEEE-754 result.
         const first_ch = self.src[start];
-        if (first_ch >= '0' and first_ch <= '9') {
-            var acc: u64 = first_ch - '0';
-            var j = start + 1;
-            const non_zero_lead = first_ch != '0';
-            if (non_zero_lead) {
-                while (j < self.src.len and j - start < 15) {
+        if ((first_ch >= '0' and first_ch <= '9') or first_ch == '.') {
+            var j = start;
+            var mantissa: u64 = 0;
+            var sig_digits: u32 = 0;
+            var ok = true;
+
+            if (first_ch == '0') {
+                j = start + 1;
+                // Leading `0` followed by a digit is a legacy octal or non-octal-decimal
+                // literal; preserve exact slow-path semantics and strict-mode flags.
+                if (j < self.src.len and self.src[j] >= '0' and self.src[j] <= '9') {
+                    ok = false;
+                }
+            } else if (first_ch != '.') {
+                while (j < self.src.len) {
                     const ch = self.src[j];
                     if (ch < '0' or ch > '9') break;
-                    acc = acc * 10 + (ch - '0');
-                    j += 1;
+                    if (sig_digits < 15) {
+                        mantissa = mantissa * 10 + (ch - '0');
+                        sig_digits += 1;
+                        j += 1;
+                    } else {
+                        ok = false;
+                        break;
+                    }
                 }
             }
-            const next_ch: u8 = if (j < self.src.len) self.src[j] else 0;
-            const plain_done = switch (next_ch) {
-                '0'...'9', '_', '.', 'e', 'E', 'n' => false,
-                else => true,
-            };
-            if (plain_done) {
-                self.i = j;
-                return Token.fromNumber(self.src[start..j], start, @floatFromInt(acc), false);
+
+            if (ok) {
+                const after_int: u8 = if (j < self.src.len) self.src[j] else 0;
+                if (first_ch != '.' and after_int != '.' and after_int != 'e' and after_int != 'E' and after_int != '_' and after_int != 'n') {
+                    self.i = j;
+                    return Token.fromNumber(self.src[start..j], start, @floatFromInt(mantissa), false);
+                }
+
+                var frac_digits: i32 = 0;
+                if (j < self.src.len and self.src[j] == '.') {
+                    j += 1;
+                    while (j < self.src.len) {
+                        const ch = self.src[j];
+                        if (ch < '0' or ch > '9') break;
+                        if (frac_digits >= 1000) {
+                            ok = false;
+                            break;
+                        }
+                        if (mantissa == 0 and ch == '0') {
+                            frac_digits += 1;
+                            j += 1;
+                        } else if (sig_digits < 15) {
+                            mantissa = mantissa * 10 + (ch - '0');
+                            sig_digits += 1;
+                            frac_digits += 1;
+                            j += 1;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+
+                var exp_val: i32 = 0;
+                if (ok and j < self.src.len and (self.src[j] == 'e' or self.src[j] == 'E')) {
+                    j += 1;
+                    var exp_neg = false;
+                    if (j < self.src.len and (self.src[j] == '+' or self.src[j] == '-')) {
+                        exp_neg = self.src[j] == '-';
+                        j += 1;
+                    }
+                    const exp_start = j;
+                    while (j < self.src.len) {
+                        const ch = self.src[j];
+                        if (ch < '0' or ch > '9') break;
+                        if (exp_val < 1000) exp_val = exp_val * 10 + (ch - '0');
+                        j += 1;
+                    }
+                    if (j == exp_start) {
+                        ok = false;
+                    } else if (exp_neg) {
+                        exp_val = -exp_val;
+                    }
+                }
+
+                if (ok) {
+                    const tail: u8 = if (j < self.src.len) self.src[j] else 0;
+                    if (tail != '_' and tail != 'n') {
+                        const eff_exp = exp_val - frac_digits;
+                        if (mantissa == 0) {
+                            self.i = j;
+                            return Token.fromNumber(self.src[start..j], start, 0.0, false);
+                        } else if (eff_exp >= -22 and eff_exp <= 22) {
+                            const f: f64 = @floatFromInt(mantissa);
+                            const val: f64 = if (eff_exp == 0)
+                                f
+                            else if (eff_exp > 0)
+                                f * clinger_pow10[@intCast(eff_exp)]
+                            else
+                                f / clinger_pow10[@intCast(-eff_exp)];
+                            self.i = j;
+                            return Token.fromNumber(self.src[start..j], start, val, false);
+                        } else if (eff_exp > 22 and eff_exp <= 37) {
+                            const extra: u32 = @intCast(eff_exp - 22);
+                            if (sig_digits + extra <= 15) {
+                                const f: f64 = @floatFromInt(mantissa);
+                                const val: f64 = (f * clinger_pow10[extra]) * clinger_pow10[22];
+                                self.i = j;
+                                return Token.fromNumber(self.src[start..j], start, val, false);
+                            }
+                        }
+                    }
+                }
             }
         }
         while (self.i < self.src.len and (std.ascii.isDigit(self.src[self.i]) or self.src[self.i] == '_')) self.i += 1;
@@ -3147,4 +3280,119 @@ test "lexer single-line comments allow WTF-8 surrogate bytes" {
     try std.testing.expectEqual(TokenKind.lbrace, (try lx.next()).kind);
     try std.testing.expectEqual(TokenKind.rbrace, (try lx.next()).kind);
     try std.testing.expectEqual(TokenKind.eof, (try lx.next()).kind);
+}
+
+test "lexer Clinger float and hex fast paths match exact IEEE-754 and diagnostics" {
+    const decimal_cases = [_][]const u8{
+        "0",                       "0.0",                    ".0",
+        "0.",                      "1.",                     "1.e0",
+        "0.e5",                    "0.000000e9999",          "0.000000e-9999",
+        "0.5",                     ".5",                     ".25",
+        ".125e-2",                 "3.14159265358979",       "0.00000123456789",
+        "0.0000000000000000000001", "0.00000000000000000000001",
+        "1e22",                    "9e22",                   "9e36",
+        "9e37",                    "1.23456789012345e22",    "1.23456789012345e-22",
+        "1.23456789012345e+10",    "999999999999999",        "9999999999999999",
+        "999999999999999.0",       "123456789012345.",       "12345678901234.5e23",
+        "0.005e25",                "0.005e30",               "1e-05",
+        "1.5E+03",                 "5e-324",                 "1.7976931348623157e308",
+        "1_000.5",                 "1.2_3e+4_5",
+    };
+    for (decimal_cases) |src| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var lx = Lexer.init(arena.allocator(), src);
+        const t = try lx.next();
+        try std.testing.expectEqual(TokenKind.number, t.kind);
+        try std.testing.expect(!t.legacy_octal);
+        try std.testing.expectEqualStrings(src, t.text);
+        try std.testing.expectEqual(TokenKind.eof, (try lx.next()).kind);
+
+        // Compare bit-for-bit against std.fmt.parseFloat on separator-stripped text.
+        var cleaned: std.ArrayList(u8) = .empty;
+        for (src) |ch| if (ch != '_') try cleaned.append(arena.allocator(), ch);
+        const expected = try std.fmt.parseFloat(f64, cleaned.items);
+        try std.testing.expectEqual(@as(u64, @bitCast(expected)), @as(u64, @bitCast(t.numberValue())));
+    }
+
+    const hex_cases = [_]struct { src: []const u8, expected: f64 }{
+        .{ .src = "0x0", .expected = 0.0 },
+        .{ .src = "0x000000000000000000ff", .expected = 255.0 },
+        .{ .src = "0xdeadbeef", .expected = @floatFromInt(@as(u64, 0xdeadbeef)) },
+        .{ .src = "0X1F_FF", .expected = 0x1fff },
+        .{ .src = "0x1fffffffffffff", .expected = @floatFromInt(@as(u64, 0x1fffffffffffff)) },
+        .{ .src = "0xffffffffffffffff", .expected = @floatFromInt(@as(u64, 0xffffffffffffffff)) },
+        .{ .src = "0x10000000000000000", .expected = @floatFromInt(@as(u128, 0x10000000000000000)) },
+    };
+    for (hex_cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var lx = Lexer.init(arena.allocator(), case.src);
+        const t = try lx.next();
+        try std.testing.expectEqual(TokenKind.number, t.kind);
+        try std.testing.expectEqual(@as(u64, @bitCast(case.expected)), @as(u64, @bitCast(t.numberValue())));
+        try std.testing.expectEqual(TokenKind.eof, (try lx.next()).kind);
+    }
+
+    // Legacy octal / non-octal-decimal flags must remain preserved.
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var lx = Lexer.init(arena.allocator(), "010 08 01.5");
+        const t1 = try lx.next();
+        try std.testing.expect(t1.legacy_octal);
+        try std.testing.expectEqual(@as(f64, 8.0), t1.numberValue());
+        const t2 = try lx.next();
+        try std.testing.expect(t2.legacy_octal);
+        try std.testing.expectEqual(@as(f64, 8.0), t2.numberValue());
+        const t3 = try lx.next();
+        try std.testing.expect(t3.legacy_octal);
+        try std.testing.expectEqual(@as(f64, 1.5), t3.numberValue());
+    }
+
+    // BigInt literals must still route to BigInt tokens.
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var lx = Lexer.init(arena.allocator(), "0n 0xffn");
+        const b1 = try lx.next();
+        try std.testing.expect(b1.is_bigint);
+        try std.testing.expectEqual(@as(i128, 0), b1.bigintValue());
+        const b2 = try lx.next();
+        try std.testing.expect(b2.is_bigint);
+        try std.testing.expectEqual(@as(i128, 255), b2.bigintValue());
+    }
+
+    // Trailing dot / property access (`1..toString()`, `1.2.toString()`).
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var lx = Lexer.init(arena.allocator(), "1..toString");
+        const n = try lx.next();
+        try std.testing.expectEqual(@as(f64, 1.0), n.numberValue());
+        try std.testing.expectEqual(TokenKind.dot, (try lx.next()).kind);
+        try std.testing.expectEqualStrings("toString", (try lx.next()).text);
+    }
+
+    // Malformed numbers must keep exact error kinds and diagnostic reasons.
+    const bad_cases = [_]struct { src: []const u8, err: LexError, reason: DiagnosticReason }{
+        .{ .src = "1e", .err = LexError.InvalidNumber, .reason = .missing_exponent_digits },
+        .{ .src = "1.5e+", .err = LexError.InvalidNumber, .reason = .missing_exponent_digits },
+        .{ .src = "1.5e-", .err = LexError.InvalidNumber, .reason = .missing_exponent_digits },
+        .{ .src = "1.5e_2", .err = LexError.InvalidNumber, .reason = .missing_exponent_digits },
+        .{ .src = "0x", .err = LexError.InvalidNumber, .reason = .missing_hex_digits },
+        .{ .src = "0x_1", .err = LexError.InvalidNumber, .reason = .missing_hex_digits },
+        .{ .src = "1.5n", .err = LexError.InvalidNumber, .reason = .numeric_identifier },
+        .{ .src = "1e2n", .err = LexError.InvalidNumber, .reason = .numeric_identifier },
+        .{ .src = "0._5", .err = LexError.InvalidNumber, .reason = .numeric_identifier },
+        .{ .src = "1.5foo", .err = LexError.UnexpectedCharacter, .reason = .numeric_identifier },
+        .{ .src = "0x1g", .err = LexError.UnexpectedCharacter, .reason = .numeric_identifier },
+    };
+    for (bad_cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var lx = Lexer.init(arena.allocator(), case.src);
+        try std.testing.expectError(case.err, lx.next());
+        try std.testing.expectEqual(case.reason, lx.last_error_reason);
+    }
 }
