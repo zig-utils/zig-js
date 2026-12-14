@@ -1400,3 +1400,281 @@ test "wasm 5-tier CPU-feature differential fuzz: 40 seeded atomic (LSE vs LL/SC)
         }
     }
 }
+
+/// Build a seeded 4-function non-leaf v128 SIMD module combining direct v128 &
+/// scalar calls, call_indirect, self v128 return_call, local.tee of spilled
+/// v128 results, memory.fill + memory.copy + memory.grow, v128 lane load/store,
+/// shuffle, unsigned comparisons, extending multiplies, q15mulr, pairwise extadd,
+/// and relaxed SIMD ops (#491 / #489 / #488 / #1261).
+fn buildNonLeafSimdModule(alloc: std.mem.Allocator, seed: u64) ![]u8 {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+
+    var mod = WasmBuf.init(alloc);
+    defer mod.deinit();
+    try mod.slice(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+
+    // Types:
+    //  0: (v128, v128) -> v128
+    //  1: (i32) -> i32
+    //  2: (i32, v128) -> v128
+    //  3: (v128, v128) -> v128 (entry)
+    try mod.section(1, &.{
+        3,
+        0x60, 2, 0x7b, 0x7b, 1, 0x7b, // type 0: (v128, v128) -> v128
+        0x60, 1, 0x7f, 1, 0x7f, // type 1: (i32) -> i32
+        0x60, 2, 0x7f, 0x7b, 1, 0x7b, // type 2: (i32, v128) -> v128
+    });
+
+    // Functions:
+    //  0: entry(v128, v128) -> v128 (type 0: non-leaf SIMD caller with grow/bulk/calls)
+    //  1: simd_mix(v128, v128) -> v128 (type 0: randomized SIMD128 & relaxed SIMD ops)
+    //  2: scalar_helper(i32) -> i32 (type 1)
+    //  3: tail_acc(n: i32, acc: v128) -> v128 (type 2: self v128 return_call)
+    try mod.section(3, &.{ 4, 0, 0, 1, 2 });
+    // Table 0: funcref, min=1 (slot 0 = func 1)
+    try mod.section(4, &.{ 1, 0x70, 0x00, 1 });
+    // Memory 0: min=1, max=4
+    try mod.section(5, &.{ 1, 0x01, 1, 4 });
+    // Element section: table 0, offset 0 -> [func 1]
+    try mod.section(9, &.{ 1, 0x00, 0x41, 0x00, 0x0b, 1, 1 });
+
+    // Func 1: simd_mix(p0, p1) -> v128 with randomized newly-lowered SIMD ops!
+    var b1 = WasmBuf.init(alloc);
+    defer b1.deinit();
+    try b1.byte(0); // 0 locals
+    try b1.slice(&.{ 0x20, 0, 0x20, 1 });
+    const binary_ops = [_]u32{
+        0xae, // i32x4.add
+        0xb1, // i32x4.sub
+        0xb5, // i32x4.mul
+        0xd5, // i64x2.mul
+        0x26, // i8x16.lt_u
+        0x2a, // i8x16.le_u
+        0x30, // i16x8.lt_u
+        0x34, // i16x8.le_u
+        0x3a, // i32x4.lt_u
+        0x3e, // i32x4.le_u
+        0x9c, // i16x8.extmul_low_i8x16_s
+        0x9f, // i16x8.extmul_high_i8x16_u
+        0xbc, // i32x4.extmul_low_i16x8_s
+        0xbf, // i32x4.extmul_high_i16x8_u
+        0xdc, // i64x2.extmul_low_i32x4_s
+        0xdf, // i64x2.extmul_high_i32x4_u
+        0x82, // i16x8.q15mulr_sat_s
+    };
+    const steps: u32 = 2 + (rng.int(u32) % 4);
+    for (0..steps) |s| {
+        const pick = rng.int(u32) % 5;
+        if (pick == 0) {
+            // i8x16.shuffle with seeded lanes
+            try b1.simdOp(0x0d);
+            for (0..16) |lane| {
+                const mode = seed % 3;
+                const idx: u8 = if (mode == 0)
+                    @intCast(lane) // identity fast path
+                else if (mode == 1)
+                    @intCast((lane * 3 + rng.int(u8)) & 15) // single-source fast path
+                else
+                    rng.int(u8) & 31; // dual-source
+                try b1.byte(idx);
+            }
+        } else if (pick == 1) {
+            // i32x4.relaxed_laneselect(a, b, p0)
+            try b1.slice(&.{ 0x20, 0 });
+            try b1.simdOp(0x10b); // i32x4.relaxed_laneselect
+        } else if (pick == 2) {
+            // Pairwise extadd or i64x2.abs on lhs, then i32x4.add with rhs
+            const unary_ops = [_]u32{ 0x7c, 0x7d, 0x7e, 0x7f, 0xc0 }; // extadd_pairwise* & i64x2.abs
+            try b1.simdOp(unary_ops[rng.int(usize) % unary_ops.len]);
+            try b1.simdOp(0xae); // i32x4.add
+        } else {
+            try b1.simdOp(binary_ops[rng.int(usize) % binary_ops.len]);
+        }
+        if (s + 1 < steps) {
+            try b1.slice(&.{ 0x20, @intCast(s & 1) });
+        }
+    }
+    try b1.byte(0x0b);
+
+    // Func 2: scalar_helper(x: i32) -> i32
+    var b2 = WasmBuf.init(alloc);
+    defer b2.deinit();
+    try b2.byte(0);
+    try b2.slice(&.{ 0x20, 0, 0x41 });
+    try b2.sleb32(@as(i32, @intCast(3 + (rng.int(u8) & 7))));
+    try b2.slice(&.{ 0x6c, 0x41 });
+    try b2.sleb32(@as(i32, @intCast(rng.int(u8))));
+    try b2.slice(&.{ 0x6a, 0x0b });
+
+    // Func 3: tail_acc(n: i32, acc: v128) -> v128 (self return_call with v128!)
+    var b3 = WasmBuf.init(alloc);
+    defer b3.deinit();
+    try b3.byte(0);
+    try b3.slice(&.{
+        0x20, 0, 0x45, // i32.eqz(n)
+        0x04, 0x40,
+        0x20, 1, 0x0f, // return acc
+        0x0b,
+        0x20, 0, 0x41, 1, 0x6b, // n - 1
+        0x20, 1, 0x20, 0,
+    });
+    try b3.simdOp(0x11); // i32x4.splat(n)
+    try b3.simdOp(0xae); // i32x4.add
+    try b3.slice(&.{ 0x12, 3, 0x0b }); // return_call 3
+
+    // Func 0: entry(p0: v128, p1: v128) -> v128
+    var b0 = WasmBuf.init(alloc);
+    defer b0.deinit();
+    try b0.slice(&.{ 1, 2, 0x7b }); // local 2, 3: v128 (live across calls/grow/bulk!)
+
+    // local2 = call simd_mix(p0, p1)
+    try b0.slice(&.{ 0x20, 0, 0x20, 1, 0x10, 1, 0x21, 2 });
+    // s = call scalar_helper(i32x4.extract_lane 0 (local2))
+    try b0.slice(&.{ 0x20, 2 });
+    try b0.simdOp(0x1b); // i32x4.extract_lane
+    try b0.byte(0);
+    try b0.slice(&.{ 0x10, 2 });
+    try b0.simdOp(0x11); // i32x4.splat(s)
+    // local3 = local.tee 3 (call_indirect func 1 (splat(s), local2))
+    try b0.slice(&.{ 0x20, 2, 0x41, 0, 0x11, 0, 0, 0x22, 3 });
+    // memory.fill(0, seed & 0x7f, 32); memory.copy(64, 0, 32); memory.grow(1)
+    try b0.slice(&.{ 0x41, 0, 0x41 });
+    try b0.sleb32(@as(i32, @intCast(seed & 0x7f)));
+    try b0.slice(&.{ 0x41, 32, 0xfc, 11, 0 });
+    try b0.byte(0x41);
+    try b0.sleb32(64);
+    try b0.slice(&.{ 0x41, 0, 0x41, 32, 0xfc, 10, 0, 0 });
+    try b0.slice(&.{ 0x41, 1, 0x40, 0, 0x1a }); // drop memory.grow(1)
+    // v128.store(65536, local3); v128.store32_lane(65552, local2, lane=1)
+    try b0.byte(0x41);
+    try b0.sleb32(65536);
+    try b0.slice(&.{ 0x20, 3 });
+    try b0.simdOp(0x0b); // v128.store
+    try b0.slice(&.{ 0, 0 });
+    try b0.byte(0x41);
+    try b0.sleb32(65552);
+    try b0.slice(&.{ 0x20, 2 });
+    try b0.simdOp(0x5a); // v128.store32_lane
+    try b0.slice(&.{ 0, 0, 1 });
+    // load back from 65536, load32_lane from 65552 into lane 2, add v128.load(64)
+    try b0.byte(0x41);
+    try b0.sleb32(65552);
+    try b0.byte(0x41);
+    try b0.sleb32(65536);
+    try b0.simdOp(0x00); // v128.load
+    try b0.slice(&.{ 0, 0 });
+    try b0.simdOp(0x56); // v128.load32_lane
+    try b0.slice(&.{ 0, 0, 2 });
+    try b0.byte(0x41);
+    try b0.sleb32(64);
+    try b0.simdOp(0x00); // v128.load
+    try b0.slice(&.{ 0, 0 });
+    try b0.simdOp(0xae); // i32x4.add
+    // Combine with call_indirect result still on stack, then return_call tail_acc(6, acc)!
+    try b0.simdOp(0xae); // i32x4.add with local3 tee value
+    try b0.slice(&.{ 0x21, 3, 0x41 });
+    try b0.sleb32(@as(i32, @intCast(3 + (rng.int(u8) & 7))));
+    try b0.slice(&.{ 0x20, 3, 0x12, 3, 0x0b }); // return_call tail_acc
+
+    var code = WasmBuf.init(alloc);
+    defer code.deinit();
+    try code.uleb(4);
+    try code.emitBody(b0.out.items);
+    try code.emitBody(b1.out.items);
+    try code.emitBody(b2.out.items);
+    try code.emitBody(b3.out.items);
+    try mod.section(10, code.out.items);
+    return mod.out.toOwnedSlice(alloc);
+}
+
+test "wasm 4-tier + x86-64 3-ABI differential fuzz: 40 seeded non-leaf v128 SIMD + calls/tail-calls/grow/bulk-memory programs (#491 / #489 / #1261)" {
+    if (!baseline.supported) return;
+    const host_abi = backend_contract.TargetAbi.host() orelse return;
+    const host_features = aot.hostCpuFeatures();
+    const alloc = std.testing.allocator;
+    const features = types.Features{
+        .fixed_width_simd = true,
+        .relaxed_simd = true,
+        .bulk_memory = true,
+        .tail_calls = true,
+    };
+
+    for (0..40) |seed| {
+        const bytes = try buildNonLeafSimdModule(alloc, 0x1261_0000 + seed);
+        defer alloc.free(bytes);
+
+        var diag = types.Diagnostic{};
+        const mod = try decode.decodeWithFeatures(alloc, bytes, features, &diag);
+        defer decode.destroyModule(alloc, mod);
+        try validate.validate(mod, &diag);
+
+        // 1. Live 4-tier execution differential on host (interpreter, baseline, optimizing, ZJSB AOT).
+        const ii = try exec.instantiate(alloc, mod, .{}, &diag);
+        defer exec.destroyInstance(alloc, ii);
+        ii.enable_native_baseline = false;
+
+        const bi = try exec.instantiate(alloc, mod, .{}, &diag);
+        defer exec.destroyInstance(alloc, bi);
+        bi.enable_native_baseline = true;
+        bi.enable_native_optimize = false;
+
+        const oi = try exec.instantiate(alloc, mod, .{}, &diag);
+        defer exec.destroyInstance(alloc, oi);
+        oi.enable_native_baseline = true;
+        oi.enable_native_optimize = true;
+
+        const zjsb_host = try aot.compileModule(alloc, mod, .{
+            .target_abi = host_abi,
+            .cpu_features = host_features,
+            .enable_optimize = true,
+        });
+        defer alloc.free(zjsb_host);
+        const ai = try exec.instantiate(alloc, mod, .{}, &diag);
+        defer exec.destroyInstance(alloc, ai);
+        const load_rep = try aot.loadIntoInstance(alloc, ai, zjsb_host, host_features, .{});
+        try std.testing.expectEqual(@as(usize, 4), load_rep.loaded_functions);
+
+        const args = [_]exec.ValueSlot{
+            .{ .vector = (@as(u128, seed *% 0x0102_0304_0506_0708 +% 0x1357) << 64) | 0x8000_0001_7fff_fffe },
+            .{ .vector = (@as(u128, 0xdead_beef_cafe_babe ^ seed) << 64) | (seed *% 0x9e37_79b9_7f4a_7c15) },
+        };
+        var ir = [_]exec.ValueSlot{.{ .vector = 0 }};
+        var br = [_]exec.ValueSlot{.{ .vector = 0 }};
+        var or_ = [_]exec.ValueSlot{.{ .vector = 0 }};
+        var ar = [_]exec.ValueSlot{.{ .vector = 0 }};
+        var idiag = types.Diagnostic{};
+        var bdiag = types.Diagnostic{};
+        var odiag = types.Diagnostic{};
+        var adiag = types.Diagnostic{};
+
+        try exec.callFuncInstSlots(ii.funcs[0], &args, &ir, &idiag);
+        try exec.callFuncInstSlots(bi.funcs[0], &args, &br, &bdiag);
+        try exec.callFuncInstSlots(oi.funcs[0], &args, &or_, &odiag);
+        try exec.callFuncInstSlots(ai.funcs[0], &args, &ar, &adiag);
+
+        try std.testing.expectEqual(ir[0].vectorBits(), br[0].vectorBits());
+        try std.testing.expectEqual(ir[0].vectorBits(), or_[0].vectorBits());
+        try std.testing.expectEqual(ir[0].vectorBits(), ar[0].vectorBits());
+        try std.testing.expectEqual(ii.mems[0].bytes().len, oi.mems[0].bytes().len);
+        try std.testing.expectEqualSlices(u8, ii.mems[0].bytes()[65536..65568], oi.mems[0].bytes()[65536..65568]);
+        try std.testing.expectEqualSlices(u8, ii.mems[0].bytes()[65536..65568], ai.mems[0].bytes()[65536..65568]);
+        // Every non-leaf SIMD function MUST compile in the AArch64 optimizing tier!
+        try std.testing.expectEqual(@as(u32, 4), oi.nativeBaselineStats().optimized_functions);
+
+        // 2. Deterministic x86-64 optimizing tier + ZJSB AOT verification across all 3 x86-64 ABIs!
+        const x64_abis = [_]backend_contract.TargetAbi{ .linux_x86_64, .darwin_x86_64, .windows_x86_64 };
+        const abi = x64_abis[seed % x64_abis.len];
+        const z1 = try aot.compileModule(alloc, mod, .{
+            .target_abi = abi,
+            .enable_optimize = true,
+        });
+        defer alloc.free(z1);
+        const z2 = try aot.compileModule(alloc, mod, .{
+            .target_abi = abi,
+            .enable_optimize = true,
+        });
+        defer alloc.free(z2);
+        try std.testing.expectEqualSlices(u8, z1, z2);
+    }
+}
