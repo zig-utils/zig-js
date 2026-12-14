@@ -562,6 +562,8 @@ pub const Generator = struct {
         stack: bool = false,
         handlers: bool = false,
         requests: bool = false,
+        scratch: bool = false,
+        binding_references: bool = false,
     };
 
     backing_allocator: ?std.mem.Allocator = null,
@@ -724,6 +726,14 @@ pub const Generator = struct {
 
     pub fn handlersAllocator(self: *Generator, fallback: std.mem.Allocator) std.mem.Allocator {
         return self.backingFor(fallback, "handlers");
+    }
+
+    pub fn scratchAllocator(self: *Generator, fallback: std.mem.Allocator) std.mem.Allocator {
+        return self.backingFor(fallback, "scratch");
+    }
+
+    pub fn bindingReferencesAllocator(self: *Generator, fallback: std.mem.Allocator) std.mem.Allocator {
+        return self.backingFor(fallback, "binding_references");
     }
 
     pub fn requestsAllocator(self: *Generator, fallback: std.mem.Allocator) std.mem.Allocator {
@@ -8680,10 +8690,14 @@ fn tryRunNativeDirectCallMode(vm: *Interpreter, func: *Function, args: []const V
 /// non-null only when running a generator body, enabling the `gen_yield` opcode
 /// to snapshot `exec` and suspend. For a normal call `gen` is null and
 /// `gen_yield` never appears (the compiler emits it only into generator chunks).
-fn ensureBindingReferenceStorage(vm: *Interpreter, exec: *Exec, chunk: *const Chunk) EvalError!void {
+fn ensureBindingReferenceStorage(vm: *Interpreter, exec: *Exec, chunk: *const Chunk, gen: ?*Generator) EvalError!void {
     const count = chunk.binding_reference_plans.items.len;
     if (count == 0 or exec.binding_references.len >= count) return;
-    const references = try vm.arena.alloc(interp.BindingReference, count);
+    const alloc = if (gen) |g| g.bindingReferencesAllocator(vm.arena) else vm.arena;
+    const references = try alloc.alloc(interp.BindingReference, count);
+    if (gen != null and exec.binding_references.len > 0 and gen.?.backing_allocator != null) {
+        alloc.free(exec.binding_references);
+    }
     @memset(references, .empty);
     exec.binding_references = references;
 }
@@ -8799,11 +8813,15 @@ fn execLoop(vm: *Interpreter, exec: *Exec, chunk: *Chunk, frame: ?*Frame, gen: ?
     // existing array, and a fresh Exec (recursive/nested/parallel program run)
     // gets its own, so slots stay invocation-local.
     if (chunk.scratch_count > 0 and exec.scratch.len < chunk.scratch_count) {
-        const scratch = try vm.arena.alloc(Value, chunk.scratch_count);
+        const alloc = if (gen) |g| g.scratchAllocator(vm.arena) else vm.arena;
+        const scratch = try alloc.alloc(Value, chunk.scratch_count);
+        if (gen != null and exec.scratch.len > 0 and gen.?.backing_allocator != null) {
+            alloc.free(exec.scratch);
+        }
         @memset(scratch, Value.undef());
         exec.scratch = scratch;
     }
-    try ensureBindingReferenceStorage(vm, exec, chunk);
+    try ensureBindingReferenceStorage(vm, exec, chunk, gen);
     if (try tryRunNative(vm, exec, chunk, frame, gen)) |result| {
         optimizer_delta.observeValue(optimizerProfileKind(result));
         return result;
@@ -13793,7 +13811,10 @@ fn makeClosure(vm: *Interpreter, chunk: *const bc.Chunk, tmpl: *bc.FnTemplate, f
         .arrow_new_target = if (tmpl.is_arrow) vm.new_target else Value.undef(),
         .arrow_direct_eval_new_target_allowed = tmpl.is_arrow and vm.call_state.direct_eval_new_target_allowed,
         .arrow_in_derived_ctor = tmpl.is_arrow and vm.call_state.in_derived_ctor,
-        .this_cell = if (tmpl.is_arrow) vm.this_cell else null,
+        .this_cell = if (tmpl.is_arrow) blk: {
+            if (vm.this_cell) |cell| cell.retain();
+            break :blk vm.this_cell;
+        } else null,
         .home_object = if (tmpl.is_arrow) vm.call_state.home_object else null,
         .super_ctor = if (tmpl.is_arrow) vm.call_state.super_ctor else null,
         .derived_constructor = if (tmpl.is_arrow) derivedConstructorObject(vm) else null,
@@ -14189,6 +14210,7 @@ const Activation = struct {
     saved_debug_call_frame: ?*interp.DebugCallFrame,
     saved_stack_trace_call_frame: ?*interp.StackTraceCallFrame,
     saved_this_initialized: bool,
+    owned_this_cell: ?*interp.ThisCell = null,
     saved_cur_func_params: []const ast.Param,
     saved_cur_func_args_needed: bool,
     debug_call_frame: interp.DebugCallFrame = undefined,
@@ -14452,7 +14474,7 @@ fn buildActivation(vm: *Interpreter, func: *Function, fchunk: *Chunk, args: []co
     var provisional_registered = true;
     defer if (provisional_registered) vm.popExecRoot(&provisional);
     const act = try acquireActivation(vm, fchunk.local_count, &provisional);
-    ensureBindingReferenceStorage(vm, &act.exec, fchunk) catch |err| {
+    ensureBindingReferenceStorage(vm, &act.exec, fchunk, null) catch |err| {
         releaseActivation(vm, act);
         return err;
     };
@@ -14568,6 +14590,8 @@ fn buildActivation(vm: *Interpreter, func: *Function, fchunk: *Chunk, args: []co
     vm.call_state.pending_field_inits = if (func.is_derived_constructor or (func.is_arrow and func.arrow_in_derived_ctor)) func.field_inits else &.{};
     vm.call_state.pending_brand_names = if (func.is_derived_constructor or (func.is_arrow and func.arrow_in_derived_ctor)) func.private_brand_names else &.{};
     vm.this_value = try bindThisForCall(vm, func, this_val);
+    var owned_this_cell: ?*interp.ThisCell = null;
+    errdefer if (owned_this_cell) |cell| cell.release(gc_mod.temporaryAllocator(vm.arena));
     if (func.is_arrow) {
         vm.this_cell = func.this_cell;
         if (func.this_cell) |cell| {
@@ -14575,8 +14599,11 @@ fn buildActivation(vm: *Interpreter, func: *Function, fchunk: *Chunk, args: []co
             vm.this_initialized = cell.isInitialized();
         }
     } else if (func.is_derived_constructor) {
-        const cell = try vm.arena.create(interp.ThisCell);
-        cell.* = interp.ThisCell.init(vm.this_value, false);
+        const managed = gc_mod.allocationsAreManaged();
+        const cell_alloc = if (managed) gc_mod.temporaryAllocator(vm.arena) else vm.arena;
+        const cell = try cell_alloc.create(interp.ThisCell);
+        cell.* = interp.ThisCell.initOwned(vm.this_value, false, managed);
+        owned_this_cell = cell;
         vm.this_cell = cell;
         vm.this_initialized = false;
     } else {
@@ -14693,6 +14720,7 @@ fn buildActivation(vm: *Interpreter, func: *Function, fchunk: *Chunk, args: []co
         @memcpy(retained, args[argument_start..]);
         act.exec.parameter_rest_arguments = retained;
     };
+    act.owned_this_cell = owned_this_cell;
     return act;
 }
 
@@ -14709,6 +14737,10 @@ fn popActivation(vm: *Interpreter, act: *Activation) void {
     vm.stack_trace_call_frame = act.saved_stack_trace_call_frame;
     vm.this_initialized = act.saved_this_initialized;
     vm.this_cell = act.exec.saved_this_cell;
+    if (act.owned_this_cell) |cell| {
+        cell.release(gc_mod.temporaryAllocator(vm.arena));
+        act.owned_this_cell = null;
+    }
     vm.active_function = act.exec.saved_active_function;
     vm.cur_func_params = act.saved_cur_func_params;
     vm.cur_func_args_needed = act.saved_cur_func_args_needed;

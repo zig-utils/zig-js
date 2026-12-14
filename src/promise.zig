@@ -1135,6 +1135,9 @@ pub const Combine = struct {
     remaining: usize,
     settled: bool = false,
     kind: enum { all, all_settled, any, all_keyed, all_settled_keyed },
+    refs: std.atomic.Value(u32) = .init(1),
+    gc_owned: bool = false,
+    keys_owned: bool = false,
 
     pub fn lockState(self: *Combine) void {
         var spins: usize = 0;
@@ -1148,6 +1151,41 @@ pub const Combine = struct {
         gc_runtime.leaveTraceSensitiveLock();
         self.lock.unlock();
     }
+
+    pub fn retain(self: *Combine) void {
+        if (self.gc_owned) _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    pub fn release(self: *Combine, gpa: std.mem.Allocator) void {
+        if (!self.gc_owned) return;
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            if (self.keys_owned) {
+                if (self.keys) |ks| {
+                    for (ks) |k| gpa.free(k);
+                    gpa.free(ks);
+                }
+            }
+            gpa.destroy(self);
+        }
+    }
+};
+
+/// Shared [[AlreadyCalled]] guard for one combinator element's fulfill/reject
+/// reaction pair, refcounted when GC-owned so finalization in any order frees
+/// it exactly once (#1147).
+pub const AlreadyCalled = struct {
+    called: bool = false,
+    refs: std.atomic.Value(u32) = .init(1),
+    gc_owned: bool = false,
+
+    pub fn retain(self: *AlreadyCalled) void {
+        if (self.gc_owned) _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    pub fn release(self: *AlreadyCalled, gpa: std.mem.Allocator) void {
+        if (!self.gc_owned) return;
+        if (self.refs.fetchSub(1, .acq_rel) == 1) gpa.destroy(self);
+    }
 };
 
 /// A per-element reaction's captured context: which `Combine` it belongs to and
@@ -1160,7 +1198,7 @@ pub const Elem = struct {
     /// [[AlreadyCalled]] — shared between the resolve and reject element
     /// functions of one element, so the element settles at most once. Protected
     /// by `combine.lock`.
-    already: *bool,
+    already: *AlreadyCalled,
 };
 
 fn resolvingStateObject(fnobj: *Object) ?*Object {

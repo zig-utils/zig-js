@@ -2882,6 +2882,11 @@ pub const ObjectPrivateDataTag = enum(u8) {
     /// Auto-accessor getter/setter storage key (`*StringCell`). Strong GC edge
     /// traced and relocated through `interp.{trace,relocate}NativePrivateData`.
     auto_accessor_key,
+    /// GC-owned native closure payload (`FinallyData`, `CapCapture`,
+    /// `SrWrappedData`, `DynamicImportJob`, `AsyncFromSyncData`, `promise.Elem`)
+    /// allocated from the Context backing allocator and finalized in
+    /// `interp.finalizeNativePrivateData` (#1147).
+    owned_native_payload,
 };
 
 /// Type-erased bridge installed only on genuine engine-created AbortSignals.

@@ -2760,6 +2760,16 @@ fn finalizeGenerator(g: *vm.Generator, a: std.mem.Allocator, live: *usize) void 
         g.requests_head = 0;
         released += 1;
     }
+    if (flags.scratch) {
+        if (g.exec.scratch.len > 0) a.free(g.exec.scratch);
+        g.exec.scratch = &.{};
+        released += 1;
+    }
+    if (flags.binding_references) {
+        if (g.exec.binding_references.len > 0) a.free(g.exec.binding_references);
+        g.exec.binding_references = &.{};
+        released += 1;
+    }
     if (released > 0) {
         _ = @atomicRmw(usize, live, .Sub, released, .monotonic);
     }
@@ -5065,6 +5075,13 @@ pub const Binding = struct {
                         o.clearArrayBuffer();
                     }
                 }
+                if (o.jsFunction()) |erased| {
+                    const func: *interp.Function = @ptrCast(@alignCast(erased));
+                    if (func.this_cell) |tc| {
+                        tc.release(ctx.gpa);
+                        func.this_cell = null;
+                    }
+                }
                 const backing_flags = o.backingFlagsSnapshot();
                 if (hasObjectBacking(backing_flags) or o.privateBrands() != null or o.privateElements() != null) {
                     const released = finalizeObjectBacking(o, o.backingAllocatorIfActive() orelse ctx.gpa);
@@ -5095,6 +5112,21 @@ pub const Binding = struct {
                 string.setGcManaged(false);
             },
             .environment => finalizeEnv(@ptrCast(@alignCast(cell))),
+            .function => {
+                const func: *interp.Function = @ptrCast(@alignCast(cell));
+                if (func.this_cell) |tc| {
+                    tc.release(ctx.gpa);
+                    func.this_cell = null;
+                }
+            },
+            .bound_fn => {
+                const bf: *interp.Interpreter.BoundFn = @ptrCast(@alignCast(cell));
+                if (bf.gc_owned_args and bf.args.len > 0) {
+                    ctx.gpa.free(bf.args);
+                    bf.args = &.{};
+                    bf.gc_owned_args = false;
+                }
+            },
             .generator => finalizeGenerator(
                 @ptrCast(@alignCast(cell)),
                 ctx.gpa,

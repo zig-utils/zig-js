@@ -51356,3 +51356,97 @@ fn intlTemporalSetStringArenaFlat(allocator: std.mem.Allocator) anyerror!void {
         }
     }
 }
+
+test "Promise, for-await, BoundFn, ThisCell, and ShadowRealm payloads are GC-reclaimed (#1147)" {
+    try runAllocationHeavyWitness(promiseBoundThisCellShadowRealmArenaFlat);
+}
+
+fn promiseBoundThisCellShadowRealmArenaFlat(allocator: std.mem.Allocator) anyerror!void {
+    const Case = struct { name: []const u8, setup: []const u8, body: []const u8 };
+    const cases = [_]Case{
+        .{
+            .name = "Promise.all",
+            .setup = "var p1 = Promise.resolve(1); var p2 = Promise.resolve(2);",
+            .body = "Promise.all([p1, p2]);",
+        },
+        .{
+            .name = "Promise.allSettled",
+            .setup = "var p1 = Promise.resolve(1); var p2 = Promise.reject(2); p2.catch(function(){});",
+            .body = "Promise.allSettled([p1, p2]);",
+        },
+        .{
+            .name = "Promise.any",
+            .setup = "var p1 = Promise.resolve(1); var p2 = Promise.resolve(2);",
+            .body = "Promise.any([p1, p2]);",
+        },
+        .{
+            .name = "Promise.allKeyed + allSettledKeyed",
+            .setup = "var p1 = Promise.resolve(1); var p2 = Promise.resolve(2);",
+            .body = "Promise.allKeyed({ a: p1, b: p2 }); Promise.allSettledKeyed({ a: p1, b: p2 });",
+        },
+        .{
+            .name = "Promise.finally + withResolvers",
+            .setup = "var p1 = Promise.resolve(1); function noop() {}",
+            .body = "p1.finally(noop); var wr = Promise.withResolvers(); wr.resolve(1);",
+        },
+        .{
+            .name = "for await sync iterable",
+            .setup = "async function runSync() { var s = 0; for await (var x of [1, 2]) s += x; return s; }",
+            .body = "runSync();",
+        },
+        .{
+            .name = "fn.bind(null, 1, 2, 3)",
+            .setup = "function add(a, b, c) { return a + b + c; }",
+            .body = "var b = add.bind(null, 1, 2, 3); r += b();",
+        },
+        .{
+            .name = "ShadowRealm.evaluate + wrapped fn",
+            .setup = "var sr = new ShadowRealm();",
+            .body = "var f = sr.evaluate('(x) => x + 1'); r += f(1);",
+        },
+        .{
+            .name = "Derived class new B() + arrow super()",
+            .setup = "class A { constructor(x) { this.x = x; } } class B extends A { constructor(x) { super(x); } } class C extends A { constructor(x) { var f = () => super(x); f(); } }",
+            .body = "r += new B(1).x + new C(2).x;",
+        },
+    };
+
+    for ([_]interp.BytecodeExecutionMode{ .tree_walker, .required }) |mode| {
+        for (cases) |c| {
+            const ctx = try Context.createWith(allocator, .{ .enable_gc = true, .enable_jit = false, .heap_limit_bytes = 64 * 1024 * 1024 });
+            defer ctx.destroy();
+            ctx.bytecode_execution_mode = mode;
+            const src = try std.fmt.allocPrint(allocator,
+                \\var r = 0;
+                \\{s}
+                \\function round(count) {{ for (var i = 0; i < count; ++i) {{ {s} }} return r; }}
+                \\function frame() {{ return round(25); }}
+                \\frame.bind(null);
+            , .{ c.setup, c.body });
+            defer allocator.free(src);
+            const frame = try ctx.evaluateProtected(src);
+            defer std.debug.assert(ctx.unprotectValue(frame));
+            var used_after_warmup: usize = 0;
+            for (0..15) |call| {
+                if (call == 5) {
+                    ctx.collectGarbage();
+                    used_after_warmup = ctx.arena_state.queryUsed();
+                }
+                const res = try ctx.callProtected(frame, null, &.{});
+                defer std.debug.assert(ctx.unprotectValue(res));
+            }
+            ctx.collectGarbage();
+            const used_after = ctx.arena_state.queryUsed();
+            std.testing.expectEqual(used_after_warmup, used_after) catch |err| {
+                std.debug.print("payload arena grew during {s} ({s}): before={d}, after={d}, delta={d}\n", .{
+                    c.name,
+                    @tagName(mode),
+                    used_after_warmup,
+                    used_after,
+                    used_after - used_after_warmup,
+                });
+                return err;
+            };
+        }
+    }
+}

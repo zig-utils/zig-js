@@ -2946,12 +2946,32 @@ pub const ThisCell = struct {
     value_bits: std.atomic.Value(u64),
     /// 0 = uninitialized, 1 = a winning BindThisValue is publishing, 2 = bound.
     state: std.atomic.Value(u8),
+    refs: std.atomic.Value(u32) = .init(1),
+    gc_owned: bool = false,
 
     pub fn init(initial_value: Value, initialized: bool) ThisCell {
         return .{
             .value_bits = .init(initial_value.rawBits()),
             .state = .init(if (initialized) 2 else 0),
         };
+    }
+
+    pub fn initOwned(initial_value: Value, initialized: bool, gc_owned: bool) ThisCell {
+        return .{
+            .value_bits = .init(initial_value.rawBits()),
+            .state = .init(if (initialized) 2 else 0),
+            .refs = .init(1),
+            .gc_owned = gc_owned,
+        };
+    }
+
+    pub fn retain(self: *ThisCell) void {
+        if (self.gc_owned) _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    pub fn release(self: *ThisCell, gpa: std.mem.Allocator) void {
+        if (!self.gc_owned) return;
+        if (self.refs.fetchSub(1, .acq_rel) == 1) gpa.destroy(self);
     }
 
     pub fn isInitialized(self: *const ThisCell) bool {
@@ -8922,6 +8942,7 @@ pub const Interpreter = struct {
             func.arrow_direct_eval_new_target_allowed = self.call_state.direct_eval_new_target_allowed;
             func.arrow_in_derived_ctor = self.call_state.in_derived_ctor; // super()-legality is lexical
             func.this_cell = self.this_cell; // share the enclosing derived ctor's `this` binding
+            if (func.this_cell) |tc| tc.retain();
             func.field_init_ctx = self.call_state.in_field_initializer; // field-init eval restrictions are lexical
             if (self.active_function) |active_object| if (active_object.jsFunction()) |erased| {
                 const active: *Function = @ptrCast(@alignCast(erased));
@@ -11793,7 +11814,7 @@ pub const Interpreter = struct {
     }
 
     /// A bound function: target + the `this`/leading args fixed by `fn.bind`.
-    pub const BoundFn = struct { target: Value, this: Value, args: []const Value };
+    pub const BoundFn = struct { target: Value, this: Value, args: []const Value, gc_owned_args: bool = false };
 
     /// `fn.bind(this, ...bound)`: a new callable that prepends `bound` to its args.
     /// CreateListFromArrayLike: the argument list for `Function.prototype.apply`
@@ -11851,8 +11872,14 @@ pub const Interpreter = struct {
     }
 
     fn createBound(self: *Interpreter, target: *value.Object, this: Value, bound_args: []const Value) EvalError!*value.Object {
+        const managed = gc_mod.allocationsAreManaged();
+        const args_alloc = if (managed) gc_mod.temporaryAllocator(self.arena) else self.arena;
+        const duped_args: []const Value = if (bound_args.len > 0) try args_alloc.dupe(Value, bound_args) else &.{};
+        var args_handed_off = false;
+        errdefer if (managed and !args_handed_off and duped_args.len > 0) args_alloc.free(duped_args);
         const bf = try gc_mod.allocBoundFn(self.arena);
-        bf.* = .{ .target = Value.obj(target), .this = this, .args = try self.arena.dupe(Value, bound_args) };
+        bf.* = .{ .target = Value.obj(target), .this = this, .args = duped_args, .gc_owned_args = managed and duped_args.len > 0 };
+        args_handed_off = true;
         const obj = try gc_mod.allocObj(self.arena);
         const target_proto = if (target.proxyHandler() != null or target.proxy_revoked) blk: {
             const p = try self.proxyGetProto(target);
@@ -12284,6 +12311,8 @@ pub const Interpreter = struct {
         }
         const saved_pfi = self.call_state.pending_field_inits;
         const saved_pbn = self.call_state.pending_brand_names;
+        var owned_this_cell: ?*ThisCell = null;
+        defer if (owned_this_cell) |cell| cell.release(gc_mod.temporaryAllocator(self.arena));
         defer {
             self.env = roots.caller_environment;
             self.signal = saved_signal;
@@ -12410,8 +12439,11 @@ pub const Interpreter = struct {
                 self.this_initialized = c.isInitialized();
             }
         } else if (func.is_derived_constructor) {
-            const cell = try self.arena.create(ThisCell);
-            cell.* = ThisCell.init(self.this_value, false);
+            const managed = gc_mod.allocationsAreManaged();
+            const cell_alloc = if (managed) gc_mod.temporaryAllocator(self.arena) else self.arena;
+            const cell = try cell_alloc.create(ThisCell);
+            cell.* = ThisCell.initOwned(self.this_value, false, managed);
+            owned_this_cell = cell;
             self.this_cell = cell;
         } else {
             self.this_cell = null;
@@ -14518,6 +14550,7 @@ pub const Interpreter = struct {
         phase: []const u8,
         module_type: []const u8,
         promise: *promise.Promise,
+        specifier_owned: bool = false,
     };
 
     fn dynamicImportJobFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -14558,18 +14591,30 @@ pub const Interpreter = struct {
         // evaluation/coercion above is immediate, but the module graph itself
         // cannot preempt the currently evaluating module.
         if (self.dyn_import) |f| {
-            const data = try self.arena.create(DynamicImportJob);
+            const managed = gc_mod.allocationsAreManaged();
+            const payload_alloc = if (managed) gc_mod.temporaryAllocator(self.arena) else self.arena;
+            const owned_spec = if (managed) try payload_alloc.dupe(u8, spec) else spec;
+            var handed_off = false;
+            errdefer if (managed and !handed_off) payload_alloc.free(owned_spec);
+            const data = try payload_alloc.create(DynamicImportJob);
+            errdefer if (managed and !handed_off) payload_alloc.destroy(data);
             data.* = .{
                 .hook = f,
                 .hook_ctx = self.dyn_import_ctx.?,
                 .referrer = self.call_state.cur_module,
-                .specifier = spec,
+                .specifier = owned_spec,
                 .phase = phase,
                 .module_type = module_type,
                 .promise = p,
+                .specifier_owned = managed,
             };
             const job = try gc_mod.allocObj(self.arena);
-            job.* = .{ .native = dynamicImportJobFn, .private_data = @ptrCast(data) };
+            job.* = .{
+                .native = dynamicImportJobFn,
+                .private_data = @ptrCast(data),
+                .private_data_tag = if (managed) .owned_native_payload else .none,
+            };
+            handed_off = true;
             try installNativeProps(self.arena, self.root_shape, job, "", 1);
             const tick_obj = try promise.newPromise(self);
             const tick = promise.promiseOf(Value.obj(tick_obj)).?;
@@ -26220,6 +26265,7 @@ const AsyncFromSyncData = struct {
     promise: *promise.Promise,
     done: bool,
     close_on_rejection: bool,
+    refs: std.atomic.Value(u32) = .init(1),
 };
 
 fn asyncFromSyncContinuation(self: *Interpreter, sync_iter: Value, result: Value, close_on_rejection: bool) value.HostError!Value {
@@ -26239,13 +26285,40 @@ fn asyncFromSyncContinuation(self: *Interpreter, sync_iter: Value, result: Value
         try promise.reject(self, out_p, reason);
         return Value.obj(out);
     };
-    const data = try self.arena.create(AsyncFromSyncData);
-    data.* = .{ .sync_iter = sync_iter, .promise = out_p, .done = done, .close_on_rejection = close_on_rejection };
+    const managed = gc_mod.allocationsAreManaged();
+    const payload_alloc = if (managed) gc_mod.temporaryAllocator(self.arena) else self.arena;
+    const data = try payload_alloc.create(AsyncFromSyncData);
+    var onf_attached = false;
+    var onr_attached = false;
+    errdefer if (managed) {
+        if (!onf_attached) {
+            payload_alloc.destroy(data);
+        } else if (!onr_attached) {
+            if (data.refs.fetchSub(1, .acq_rel) == 1) payload_alloc.destroy(data);
+        }
+    };
+    data.* = .{
+        .sync_iter = sync_iter,
+        .promise = out_p,
+        .done = done,
+        .close_on_rejection = close_on_rejection,
+        .refs = .init(2),
+    };
     const onf = try gc_mod.allocObj(self.arena);
-    onf.* = .{ .native = asyncFromSyncFulfillFn, .private_data = @ptrCast(data) };
+    onf.* = .{
+        .native = asyncFromSyncFulfillFn,
+        .private_data = @ptrCast(data),
+        .private_data_tag = if (managed) .owned_native_payload else .none,
+    };
+    onf_attached = true;
     try installNativeProps(self.arena, self.root_shape, onf, "", 1);
     const onr = try gc_mod.allocObj(self.arena);
-    onr.* = .{ .native = asyncFromSyncRejectFn, .private_data = @ptrCast(data) };
+    onr.* = .{
+        .native = asyncFromSyncRejectFn,
+        .private_data = @ptrCast(data),
+        .private_data_tag = if (managed) .owned_native_payload else .none,
+    };
+    onr_attached = true;
     try installNativeProps(self.arena, self.root_shape, onr, "", 1);
     _ = try promise.then(self, promise.promiseOf(wrapped).?, Value.obj(onf), Value.obj(onr));
     return Value.obj(out);
@@ -26386,10 +26459,19 @@ fn finallyReactionFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     const wrapped = try promiseResolveForConstructor(self, d.ctor, result);
     // After onFinally's result settles, a thunk that ignores its argument and
     // reinstates the original completion.
-    const thunk = try gc_mod.allocObj(self.arena);
-    const td = try self.arena.create(FinallyData);
+    const managed = gc_mod.allocationsAreManaged();
+    const payload_alloc = if (managed) gc_mod.temporaryAllocator(self.arena) else self.arena;
+    const td = try payload_alloc.create(FinallyData);
+    var handed_off = false;
+    errdefer if (managed and !handed_off) payload_alloc.destroy(td);
     td.* = .{ .on_finally = Value.undef(), .captured = incoming, .is_catch = d.is_catch };
-    thunk.* = .{ .native = finallyThunkFn, .private_data = @ptrCast(td) };
+    const thunk = try gc_mod.allocObj(self.arena);
+    thunk.* = .{
+        .native = finallyThunkFn,
+        .private_data = @ptrCast(td),
+        .private_data_tag = if (managed) .owned_native_payload else .none,
+    };
+    handed_off = true;
     try installNativeProps(self.arena, self.root_shape, thunk, "", 0);
     return self.callMethod(wrapped, "then", &.{Value.obj(thunk)});
 }
@@ -26417,15 +26499,31 @@ fn promiseFinallyFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
     const cb = if (args.len > 0) args[0] else Value.undef();
     // A non-callable `onFinally` is used directly for both reactions (spec).
     if (!cb.isCallable()) return self.callMethod(this, "then", &.{ cb, cb });
-    const onf = try gc_mod.allocObj(self.arena);
-    const ond = try self.arena.create(FinallyData);
+    const managed = gc_mod.allocationsAreManaged();
+    const payload_alloc = if (managed) gc_mod.temporaryAllocator(self.arena) else self.arena;
+    const ond = try payload_alloc.create(FinallyData);
+    var onf_handed_off = false;
+    errdefer if (managed and !onf_handed_off) payload_alloc.destroy(ond);
     ond.* = .{ .on_finally = cb, .ctor = c, .is_catch = false };
-    onf.* = .{ .native = finallyReactionFn, .private_data = @ptrCast(ond) };
+    const onf = try gc_mod.allocObj(self.arena);
+    onf.* = .{
+        .native = finallyReactionFn,
+        .private_data = @ptrCast(ond),
+        .private_data_tag = if (managed) .owned_native_payload else .none,
+    };
+    onf_handed_off = true;
     try installNativeProps(self.arena, self.root_shape, onf, "", 1);
-    const onr = try gc_mod.allocObj(self.arena);
-    const ord = try self.arena.create(FinallyData);
+    const ord = try payload_alloc.create(FinallyData);
+    var onr_handed_off = false;
+    errdefer if (managed and !onr_handed_off) payload_alloc.destroy(ord);
     ord.* = .{ .on_finally = cb, .ctor = c, .is_catch = true };
-    onr.* = .{ .native = finallyReactionFn, .private_data = @ptrCast(ord) };
+    const onr = try gc_mod.allocObj(self.arena);
+    onr.* = .{
+        .native = finallyReactionFn,
+        .private_data = @ptrCast(ord),
+        .private_data_tag = if (managed) .owned_native_payload else .none,
+    };
+    onr_handed_off = true;
     try installNativeProps(self.arena, self.root_shape, onr, "", 1);
     return self.callMethod(this, "then", &.{ Value.obj(onf), Value.obj(onr) });
 }
@@ -26657,11 +26755,11 @@ fn combineElemFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
     };
     var action: Action = .none;
     c.lockState();
-    if (!e.already.* and !c.settled) {
+    if (!e.already.called and !c.settled) {
         // [[AlreadyCalled]]: a resolve/reject element function settles its
         // element at most once; subsequent calls are no-ops. The same lock also
         // guards `remaining` and the first-wins early-settlement state.
-        e.already.* = true;
+        e.already.called = true;
         switch (c.kind) {
             .all, .all_keyed => {
                 if (e.is_reject) {
@@ -26840,6 +26938,12 @@ pub fn traceNativePrivateData(o: *value.Object, v: anytype) void {
         const cap: *CapCapture = @ptrCast(@alignCast(pd));
         tracePrivateValue(v, cap.resolve);
         tracePrivateValue(v, cap.reject);
+        return;
+    }
+
+    if (nf == Interpreter.dynamicImportJobFn) {
+        const job: *Interpreter.DynamicImportJob = @ptrCast(@alignCast(pd));
+        v.mark(job.promise);
     }
 }
 
@@ -26856,6 +26960,42 @@ pub fn finalizeNativePrivateData(o: *value.Object, gpa: std.mem.Allocator) void 
         }
         owned.arena_state.deinit();
         gpa.destroy(owned);
+        return;
+    }
+    if (o.private_data_tag == .owned_native_payload) {
+        o.private_data = null;
+        o.private_data_tag = .none;
+        const nf = o.native orelse return;
+        if (nf == srWrappedCallFn) {
+            gpa.destroy(@as(*SrWrappedData, @ptrCast(@alignCast(pd))));
+            return;
+        }
+        if (nf == finallyReactionFn or nf == finallyThunkFn) {
+            gpa.destroy(@as(*FinallyData, @ptrCast(@alignCast(pd))));
+            return;
+        }
+        if (nf == capabilityExecutorFn) {
+            gpa.destroy(@as(*CapCapture, @ptrCast(@alignCast(pd))));
+            return;
+        }
+        if (nf == asyncFromSyncFulfillFn or nf == asyncFromSyncRejectFn) {
+            const data: *AsyncFromSyncData = @ptrCast(@alignCast(pd));
+            if (data.refs.fetchSub(1, .acq_rel) == 1) gpa.destroy(data);
+            return;
+        }
+        if (nf == combineElemFn) {
+            const elem: *promise.Elem = @ptrCast(@alignCast(pd));
+            elem.already.release(gpa);
+            elem.combine.release(gpa);
+            gpa.destroy(elem);
+            return;
+        }
+        if (nf == Interpreter.dynamicImportJobFn) {
+            const job: *Interpreter.DynamicImportJob = @ptrCast(@alignCast(pd));
+            if (job.specifier_owned) gpa.free(job.specifier);
+            gpa.destroy(job);
+            return;
+        }
     }
 }
 
@@ -26928,6 +27068,11 @@ pub fn relocateNativePrivateData(o: *value.Object, v: anytype) void {
         const capture: *CapCapture = @ptrCast(@alignCast(pd));
         gc_relocation.rewriteValueSlot(v, &capture.resolve);
         gc_relocation.rewriteValueSlot(v, &capture.reject);
+        return;
+    }
+    if (nf == Interpreter.dynamicImportJobFn) {
+        const job: *Interpreter.DynamicImportJob = @ptrCast(@alignCast(pd));
+        gc_relocation.rewriteRequiredSlot(v, promise.Promise, &job.promise);
     }
 }
 
@@ -26990,7 +27135,7 @@ test "interpreter native private relocation mirrors every traced payload" {
         .remaining = 1,
         .kind = .all,
     };
-    var already = false;
+    var already = promise.AlreadyCalled{};
     var elem = promise.Elem{
         .combine = &combine,
         .index = 0,
@@ -27123,12 +27268,23 @@ fn promiseTryFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
 fn newPromiseCapability(self: *Interpreter, c: Value) EvalError!Capability {
     if (!isConstructorValue(c)) return self.throwError("TypeError", "NewPromiseCapability called on a non-constructor");
     promise_profile.recordCapabilityExecutor();
-    const capture = try self.arena.create(CapCapture);
+    const managed = gc_mod.allocationsAreManaged();
+    const payload_alloc = if (managed) gc_mod.temporaryAllocator(self.arena) else self.arena;
+    const capture = try payload_alloc.create(CapCapture);
+    var handed_off = false;
+    errdefer if (managed and !handed_off) payload_alloc.destroy(capture);
     capture.* = .{};
     const executor = try gc_mod.allocObj(self.arena);
-    executor.* = .{ .native = capabilityExecutorFn, .private_data = @ptrCast(capture) };
-    try installNativeProps(self.arena, self.root_shape, executor, "", 2);
-    const p = try self.construct(c, &.{Value.obj(executor)});
+    executor.* = .{
+        .native = capabilityExecutorFn,
+        .private_data = @ptrCast(capture),
+        .private_data_tag = if (managed) .owned_native_payload else .none,
+    };
+    handed_off = true;
+    const exec_root = try self.pushTempRoot(Value.obj(executor));
+    defer self.restoreTempRoots(exec_root);
+    try installNativeProps(self.arena, self.root_shape, self.tempRoot(exec_root, Value.obj(executor)).asObj(), "", 2);
+    const p = try self.construct(c, &.{self.tempRoot(exec_root, Value.obj(executor))});
     if (!capture.resolve.isCallable() or !capture.reject.isCallable())
         return self.throwError("TypeError", "Promise capability resolve/reject is not callable");
     return .{ .promise = p, .resolve = capture.resolve, .reject = capture.reject };
@@ -27153,6 +27309,34 @@ fn elementPromise(self: *Interpreter, promise_resolve: Value, c: Value, el: Valu
     return promise.promiseOf(wrapped).?;
 }
 
+fn makeCombineElemFn(
+    self: *Interpreter,
+    payload_alloc: std.mem.Allocator,
+    managed: bool,
+    combine: *promise.Combine,
+    index: usize,
+    is_reject: bool,
+    already: *promise.AlreadyCalled,
+) EvalError!*value.Object {
+    const elem = try payload_alloc.create(promise.Elem);
+    var handed_off = false;
+    errdefer if (managed and !handed_off) payload_alloc.destroy(elem);
+    elem.* = .{ .combine = combine, .index = index, .is_reject = is_reject, .already = already };
+    const fn_obj = try gc_mod.allocObj(self.arena);
+    combine.retain();
+    already.retain();
+    fn_obj.* = .{
+        .native = combineElemFn,
+        .private_data = @ptrCast(elem),
+        .private_data_tag = if (managed) .owned_native_payload else .none,
+    };
+    handed_off = true;
+    const fn_root = try self.pushTempRoot(Value.obj(fn_obj));
+    defer self.restoreTempRoots(fn_root);
+    try installNativeProps(self.arena, self.root_shape, self.tempRoot(fn_root, Value.obj(fn_obj)).asObj(), "", 1);
+    return self.tempRoot(fn_root, Value.obj(fn_obj)).asObj();
+}
+
 fn setupCombinator(self: *Interpreter, this: Value, iterable: Value, kind: @TypeOf(@as(promise.Combine, undefined).kind)) value.HostError!Value {
     // NewPromiseCapability(C): C (the `this` value) must be a constructor. This
     // throws synchronously (it is before the IfAbruptRejectPromise region).
@@ -27168,12 +27352,23 @@ fn setupCombinator(self: *Interpreter, this: Value, iterable: Value, kind: @Type
     const next_root = try self.pushTempRoot(next_method);
     defer self.restoreTempRoots(next_root);
 
+    const managed = gc_mod.allocationsAreManaged();
+    const payload_alloc = if (managed) gc_mod.temporaryAllocator(self.arena) else self.arena;
     const values = (try self.newArray()).asObj();
-    const combine = try self.arena.create(promise.Combine);
+    const combine = try payload_alloc.create(promise.Combine);
     // `remaining` starts at 1 for the loop itself, so a synchronously-settling
     // input can't fire the final settle before the iteration completes; it is
     // decremented once the iterator is exhausted (PerformPromiseAll pattern).
-    combine.* = .{ .resolve = cap.resolve, .reject = cap.reject, .values = values, .remaining = 1, .kind = kind };
+    combine.* = .{
+        .resolve = cap.resolve,
+        .reject = cap.reject,
+        .values = values,
+        .remaining = 1,
+        .kind = kind,
+        .refs = .init(1),
+        .gc_owned = managed,
+    };
+    defer combine.release(payload_alloc);
     var index: usize = 0;
     while (true) {
         // IteratorStep/IteratorValue errors leave the iterator done → reject
@@ -27191,23 +27386,20 @@ fn setupCombinator(self: *Interpreter, this: Value, iterable: Value, kind: @Type
         const next = self.callValueWithThis(promise_resolve, &.{el}, this) catch |err| return closeAndReject(self, cap, self.tempRoot(iter_root, iter), err);
         // One [[AlreadyCalled]] record shared by this element's resolve & reject
         // functions — the element settles at most once.
-        const already = try self.arena.create(bool);
-        already.* = false;
-        const f = try gc_mod.allocObj(self.arena);
-        const fe = try self.arena.create(promise.Elem);
-        fe.* = .{ .combine = combine, .index = index, .is_reject = false, .already = already };
-        f.* = .{ .native = combineElemFn, .private_data = @ptrCast(fe) };
-        try installNativeProps(self.arena, self.root_shape, f, "", 1); // anonymous, length 1
-        const r = try gc_mod.allocObj(self.arena);
-        const re = try self.arena.create(promise.Elem);
-        re.* = .{ .combine = combine, .index = index, .is_reject = true, .already = already };
-        r.* = .{ .native = combineElemFn, .private_data = @ptrCast(re) };
-        try installNativeProps(self.arena, self.root_shape, r, "", 1);
+        const already = try payload_alloc.create(promise.AlreadyCalled);
+        already.* = .{ .called = false, .refs = .init(1), .gc_owned = managed };
+        defer already.release(payload_alloc);
+        const fulfill_element = if (kind == .any)
+            cap.resolve
+        else
+            Value.obj(try makeCombineElemFn(self, payload_alloc, managed, combine, index, false, already));
+        const reject_element = if (kind == .all)
+            cap.reject
+        else
+            Value.obj(try makeCombineElemFn(self, payload_alloc, managed, combine, index, true, already));
         // Invoke(nextPromise, "then", «resolveElement, rejectElement»): for a
         // native promise this is the native `then`; for a thenable it runs its
         // own `then` (which may settle synchronously).
-        const fulfill_element = if (kind == .any) cap.resolve else Value.obj(f);
-        const reject_element = if (kind == .all) cap.reject else Value.obj(r);
         _ = self.callMethod(next, "then", &.{ fulfill_element, reject_element }) catch |err| return closeAndReject(self, cap, self.tempRoot(iter_root, iter), err);
         index += 1;
     }
@@ -27217,6 +27409,8 @@ fn setupCombinator(self: *Interpreter, this: Value, iterable: Value, kind: @Type
 
 fn addCombineElement(
     self: *Interpreter,
+    payload_alloc: std.mem.Allocator,
+    managed: bool,
     cap: Capability,
     combine: *promise.Combine,
     promise_resolve: Value,
@@ -27230,19 +27424,14 @@ fn addCombineElement(
         _ = try rejectAbrupt(self, cap, err);
         return false;
     };
-    const already = try self.arena.create(bool);
-    already.* = false;
-    const f = try gc_mod.allocObj(self.arena);
-    const fe = try self.arena.create(promise.Elem);
-    fe.* = .{ .combine = combine, .index = index, .is_reject = false, .already = already };
-    f.* = .{ .native = combineElemFn, .private_data = @ptrCast(fe) };
-    try installNativeProps(self.arena, self.root_shape, f, "", 1);
-    const r = try gc_mod.allocObj(self.arena);
-    const re = try self.arena.create(promise.Elem);
-    re.* = .{ .combine = combine, .index = index, .is_reject = true, .already = already };
-    r.* = .{ .native = combineElemFn, .private_data = @ptrCast(re) };
-    try installNativeProps(self.arena, self.root_shape, r, "", 1);
-    const reject_element = if (combine.kind == .all_keyed) cap.reject else Value.obj(r);
+    const already = try payload_alloc.create(promise.AlreadyCalled);
+    already.* = .{ .called = false, .refs = .init(1), .gc_owned = managed };
+    defer already.release(payload_alloc);
+    const f = try makeCombineElemFn(self, payload_alloc, managed, combine, index, false, already);
+    const reject_element = if (combine.kind == .all_keyed)
+        cap.reject
+    else
+        Value.obj(try makeCombineElemFn(self, payload_alloc, managed, combine, index, true, already));
     _ = self.callMethod(next, "then", &.{ Value.obj(f), reject_element }) catch |err| {
         _ = try rejectAbrupt(self, cap, err);
         return false;
@@ -27261,21 +27450,41 @@ fn setupKeyedCombinator(self: *Interpreter, this: Value, promises: Value, kind: 
     var key_snapshot = self.objectOwnKeysList(source) catch |err| return rejectAbrupt(self, cap, err);
     defer key_snapshot.deinit();
     const all_keys = key_snapshot.items;
+    const managed = gc_mod.allocationsAreManaged();
+    const payload_alloc = if (managed) gc_mod.temporaryAllocator(self.arena) else self.arena;
     var kept_keys: std.ArrayListUnmanaged([]const u8) = .empty;
+    var keys_handed_off = false;
+    defer if (managed and !keys_handed_off) {
+        for (kept_keys.items) |k| payload_alloc.free(k);
+        kept_keys.deinit(payload_alloc);
+    };
     const values = (try self.newArray()).asObj();
-    const combine = try self.arena.create(promise.Combine);
-    combine.* = .{ .resolve = cap.resolve, .reject = cap.reject, .values = values, .remaining = 1, .kind = kind };
+    const combine = try payload_alloc.create(promise.Combine);
+    combine.* = .{
+        .resolve = cap.resolve,
+        .reject = cap.reject,
+        .values = values,
+        .remaining = 1,
+        .kind = kind,
+        .refs = .init(1),
+        .gc_owned = managed,
+    };
+    defer combine.release(payload_alloc);
     for (all_keys) |key| {
         const desc = builtins.objectGetOwnPropertyDescriptor(@ptrCast(self), Value.undef(), &.{ Value.obj(source), try self.keyToValue(key) }) catch |err| return rejectAbrupt(self, cap, err);
         if (desc.isUndefined()) continue;
         const enumerable = self.getProperty(desc, "enumerable") catch |err| return rejectAbrupt(self, cap, err);
         if (!enumerable.toBoolean()) continue;
-        try kept_keys.append(self.arena, try self.arena.dupe(u8, key));
+        const duped_key = try payload_alloc.dupe(u8, key);
+        errdefer if (managed) payload_alloc.free(duped_key);
+        try kept_keys.append(payload_alloc, duped_key);
         const next_value = self.getProperty(promises, key) catch |err| return rejectAbrupt(self, cap, err);
-        if (!try addCombineElement(self, cap, combine, promise_resolve, this, next_value, kept_keys.items.len - 1))
+        if (!try addCombineElement(self, payload_alloc, managed, cap, combine, promise_resolve, this, next_value, kept_keys.items.len - 1))
             return cap.promise;
     }
-    combine.keys = kept_keys.items;
+    combine.keys = try kept_keys.toOwnedSlice(payload_alloc);
+    combine.keys_owned = managed;
+    keys_handed_off = true;
     if (combineDropPending(combine)) try combineSettle(self, combine);
     return cap.promise;
 }
@@ -28641,15 +28850,21 @@ fn srWrapValue(self: *Interpreter, wrap_env: *Environment, error_env: *Environme
         defer self.restoreTempEnvRoots(saved_env_root);
         self.env = wrap_env;
         defer self.env = self.tempEnvRoot(saved_env_root, saved_env);
-        const w = (try self.newObject()).asObj();
-        w.native = srWrappedCallFn;
-        const data = try self.arena.create(SrWrappedData);
+        const managed = gc_mod.allocationsAreManaged();
+        const payload_alloc = if (managed) gc_mod.temporaryAllocator(self.arena) else self.arena;
+        const data = try payload_alloc.create(SrWrappedData);
+        var handed_off = false;
+        errdefer if (managed and !handed_off) payload_alloc.destroy(data);
         data.* = .{
             .target = o,
             .caller_env = wrap_env,
             .target_env = objectFunctionRealm(o) orelse wrap_env,
         };
+        const w = (try self.newObject()).asObj();
+        w.native = srWrappedCallFn;
         w.private_data = @ptrCast(data);
+        w.private_data_tag = if (managed) .owned_native_payload else .none;
+        handed_off = true;
         // The wrapper's [[Prototype]] is the realm receiving the wrapped value.
         if (wrap_env.get("Function")) |fc| if (fc.isObject()) {
             if (fc.asObj().getOwn("prototype")) |fp| if (fp.isObject()) {
@@ -28788,10 +29003,21 @@ fn shadowRealmEvaluateFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     const genv: *Environment = @ptrCast(@alignCast(this.asObj().private_data orelse return throwErrorInRealm(self, caller_env, "TypeError", "ShadowRealm has no realm")));
     const genv_root = try self.pushTempEnvRoot(genv);
     defer self.restoreTempEnvRoots(genv_root);
-    // A wrapped callable returned from this realm retains its parsed AST.
-    const source = try src.asWtf8Owned(self.arena);
+    // A wrapped callable returned from this realm retains its parsed AST via a
+    // GC-owned code arena so discarded ShadowRealm evaluations are reclaimed
+    // instead of growing `self.arena` (#1147).
+    const src_root = try self.pushTempRoot(src);
+    defer self.restoreTempRoots(src_root);
+    const sr_code_owner: ?*value.Object = if (gc_mod.allocationsAreManaged())
+        try self.allocDynamicSourceCodeArena(null)
+    else
+        null;
+    const sr_code_owner_root = if (sr_code_owner) |owner| try self.pushTempRoot(Value.obj(owner)) else null;
+    defer if (sr_code_owner_root) |root| self.restoreTempRoots(root);
+    const code_alloc: std.mem.Allocator = if (sr_code_owner) |owner| Interpreter.ownedCodeArenaOf(owner).allocator() else self.arena;
+    const source = try self.tempRoot(src_root, src).asWtf8Owned(code_alloc);
     var lex_diagnostic: ?parser_mod.SourceLocation = null;
-    var parser = Parser.initWithScratchDiagnostic(self.arena, self.scratch_allocator orelse self.arena, source, &lex_diagnostic) catch |err|
+    var parser = Parser.initWithScratchDiagnostic(code_alloc, self.scratch_allocator orelse code_alloc, source, &lex_diagnostic) catch |err|
         return self.throwParserSyntaxErrorAtInRealm(caller_env, lex_diagnostic orelse parser_mod.sourceLocationAt(source, 0), err);
     parser.useRealmHashKeys(self.root_shape);
     const prog = parser.parseProgram() catch |err| return self.throwParserSyntaxErrorInRealm(caller_env, &parser, err);
@@ -28803,7 +29029,9 @@ fn shadowRealmEvaluateFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     const s_this = self.this_value;
     const s_glob = self.global_object;
     const saved_global = if (s_glob) |global| Value.obj(global) else Value.undef();
-    const saved_values_root = try self.pushTempRootSlice(&.{ s_this, saved_global });
+    const s_code_owner = self.call_state.current_code_owner;
+    const saved_code_owner = if (s_code_owner) |owner| Value.obj(owner) else Value.undef();
+    const saved_values_root = try self.pushTempRootSlice(&.{ s_this, saved_global, saved_code_owner });
     defer self.restoreTempRoots(saved_values_root);
     const s_strict = self.strict;
     const s_deletable = self.eval_decl_deletable;
@@ -28813,11 +29041,17 @@ fn shadowRealmEvaluateFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     self.env = eval_env;
     self.strict = prog_strict;
     self.eval_decl_deletable = !prog_strict;
+    self.call_state.current_code_owner = if (sr_code_owner_root) |root|
+        self.tempRoot(root, Value.obj(sr_code_owner.?)).asObj()
+    else
+        null;
     errdefer {
         self.env = self.tempEnvRoot(saved_env_root, s_env);
         self.this_value = self.tempRoot(saved_values_root, s_this);
         const restored_global = self.tempRoot(saved_values_root + 1, saved_global);
         self.global_object = if (restored_global.isObject()) restored_global.asObj() else null;
+        const restored_code_owner = self.tempRoot(saved_values_root + 2, saved_code_owner);
+        self.call_state.current_code_owner = if (restored_code_owner.isObject()) restored_code_owner.asObj() else null;
         self.strict = s_strict;
         self.eval_decl_deletable = s_deletable;
     }
@@ -28838,6 +29072,8 @@ fn shadowRealmEvaluateFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     self.this_value = self.tempRoot(saved_values_root, s_this);
     const restored_global = self.tempRoot(saved_values_root + 1, saved_global);
     self.global_object = if (restored_global.isObject()) restored_global.asObj() else null;
+    const restored_code_owner = self.tempRoot(saved_values_root + 2, saved_code_owner);
+    self.call_state.current_code_owner = if (restored_code_owner.isObject()) restored_code_owner.asObj() else null;
     self.strict = s_strict;
     self.eval_decl_deletable = s_deletable;
     const result = eval_result catch |e| {
