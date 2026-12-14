@@ -2335,9 +2335,9 @@ const OptCompiler = struct {
             .i64_rotl => try self.emitIntBin64(.rotl, instrs, pc),
             .i64_rotr => try self.emitIntBin64(.rotr, instrs, pc),
 
-            // ---- Div / Rem (trapping) ----
-            .i32_div_s, .i32_div_u, .i32_rem_s, .i32_rem_u => try self.emitDivRem32(instr.op),
-            .i64_div_s, .i64_div_u, .i64_rem_s, .i64_rem_u => try self.emitDivRem64(instr.op),
+            // ---- Div / Rem (constant folding, strength reduction, trap elision, dest-local fusion) ----
+            .i32_div_s, .i32_div_u, .i32_rem_s, .i32_rem_u => try self.emitDivRem32(instr.op, instrs, pc),
+            .i64_div_s, .i64_div_u, .i64_rem_s, .i64_rem_u => try self.emitDivRem64(instr.op, instrs, pc),
 
             // ---- Unary bitops & conversions ----
             .i32_clz => try self.emitUnaryInt(0x5ac0_1000, false),
@@ -2819,12 +2819,204 @@ const OptCompiler = struct {
         }
     }
 
-    fn emitDivRem32(self: *OptCompiler, op: types.Op) OptError!void {
+    const MagicU32 = struct {
+        multiplier: u32,
+        shift: u6,
+        add_indicator: bool,
+    };
+
+    /// Granlund-Montgomery / Hacker's Delight (2nd ed., Fig. 10-2) exact unsigned
+    /// 32-bit reciprocal multiplier for any non-power-of-2 constant `d >= 3`.
+    fn computeMagicU32(d: u32) MagicU32 {
+        std.debug.assert(d >= 3 and !std.math.isPowerOfTwo(d));
+        const two32: u64 = 1 << 32;
+        const d64: u64 = d;
+        const nc: u64 = (two32 - 1) - (two32 % d64);
+        var p: u6 = 32;
+        while (true) : (p += 1) {
+            const two_p: u128 = @as(u128, 1) << p;
+            const rem: u128 = (two_p - 1) % d64;
+            const delta: u128 = d64 - 1 - rem;
+            if (two_p > @as(u128, nc) * delta) {
+                const m: u128 = (two_p + delta) / d64;
+                if (m < two32) {
+                    return .{
+                        .multiplier = @intCast(m),
+                        .shift = p,
+                        .add_indicator = false,
+                    };
+                }
+                return .{
+                    .multiplier = @intCast(m - two32),
+                    .shift = p - 32,
+                    .add_indicator = true,
+                };
+            }
+        }
+    }
+
+    fn emitDivRem32(self: *OptCompiler, op: types.Op, instrs: []const types.Instr, pc: *usize) OptError!void {
         const b = self.popItem();
         const a = self.popItem();
+
+        // Compile-time constant folding when safe (never fold trapping cases!).
+        if (a == .const_u64 and b == .const_u64) {
+            const av: u32 = @truncate(a.const_u64);
+            const bv: u32 = @truncate(b.const_u64);
+            if (bv != 0) {
+                const sa: i32 = @bitCast(av);
+                const sb: i32 = @bitCast(bv);
+                if (op == .i32_div_u) {
+                    try self.pushItem(.{ .const_u64 = av / bv });
+                    return;
+                } else if (op == .i32_rem_u) {
+                    try self.pushItem(.{ .const_u64 = av % bv });
+                    return;
+                } else if (op == .i32_div_s and !(sa == std.math.minInt(i32) and sb == -1)) {
+                    const res: u32 = @bitCast(@divTrunc(sa, sb));
+                    try self.pushItem(.{ .const_u64 = res });
+                    return;
+                } else if (op == .i32_rem_s) {
+                    const res: u32 = if (sa == std.math.minInt(i32) and sb == -1) 0 else @bitCast(@rem(sa, sb));
+                    try self.pushItem(.{ .const_u64 = res });
+                    return;
+                }
+            }
+        }
+
+        // Constant non-zero divisor strength reduction & trap elimination (#1190).
+        if (b == .const_u64) {
+            const bv: u32 = @truncate(b.const_u64);
+            const sb: i32 = @bitCast(bv);
+            if (bv == 1) {
+                if (op == .i32_div_u or op == .i32_div_s) {
+                    try self.pushItem(a);
+                } else {
+                    if (a == .reg) self.freeReg(a.reg) else if (a == .freg) self.freeFReg(a.freg);
+                    try self.pushItem(.{ .const_u64 = 0 });
+                }
+                return;
+            }
+            if (bv != 0) {
+                const ar = try self.materializeRead(a);
+                const fused_local = try self.tryFuseDestLocal(instrs, pc.*);
+                const dst = if (fused_local) |k|
+                    self.pinnedGpr(k)
+                else if (ar.owned)
+                    ar.reg
+                else
+                    try self.allocReg();
+
+                if ((op == .i32_div_u or op == .i32_rem_u) and std.math.isPowerOfTwo(bv)) {
+                    const k: u5 = @intCast(@ctz(bv));
+                    if (op == .i32_div_u) {
+                        // LSR Wd, Wa, #k (UBFM Wd, Wa, #k, #31)
+                        try self.emit32(0x5300_7c00 | (@as(u32, k) << 16) | (@as(u32, ar.reg) << 5) | dst);
+                    } else {
+                        // AND Wd, Wa, #(2^k - 1) (N=0, immr=0, imms=k-1)
+                        try self.emit32(0x1200_0000 | (@as(u32, k - 1) << 10) | (@as(u32, ar.reg) << 5) | dst);
+                    }
+                    if (ar.owned and ar.reg != dst) self.freeReg(ar.reg);
+                    if (fused_local != null) pc.* += 1 else try self.pushItem(.{ .reg = dst });
+                    return;
+                }
+
+                if ((op == .i32_div_u or op == .i32_rem_u) and bv >= 3) {
+                    // Granlund-Montgomery exact unsigned reciprocal multiply (0 branches, 0 UDIV!).
+                    const magic = computeMagicU32(bv);
+                    const q_reg: u5 = if (op == .i32_div_u) dst else 9;
+                    try self.asm_.movImmediate64(9, magic.multiplier);
+                    // UMULL X9, Wa, W9 (UMADDL X9, Wa, W9, XZR)
+                    try self.emit32(0x9ba0_7c00 | (9 << 16) | (@as(u32, ar.reg) << 5) | 9);
+                    if (!magic.add_indicator) {
+                        // LSR Xq, X9, #shift (32 <= shift <= 63 -> upper 32 bits zeroed)
+                        try self.emit32(0xd340_fc00 | (@as(u32, magic.shift) << 16) | (9 << 5) | q_reg);
+                    } else {
+                        // t = X9 >> 32; q = (t + ((a - t) >> 1)) >> (shift - 1)
+                        try self.emit32(0xd340_fc00 | (32 << 16) | (9 << 5) | 9); // LSR X9, X9, #32
+                        try self.emit32(0x4b00_0000 | (9 << 16) | (@as(u32, ar.reg) << 5) | 10); // SUB W10, Wa, W9
+                        try self.emit32(0x0b40_0000 | (10 << 16) | (1 << 10) | (9 << 5) | 9); // ADD W9, W9, W10, LSR #1
+                        if (magic.shift > 1) {
+                            const s: u5 = @intCast(magic.shift - 1);
+                            try self.emit32(0x5300_7c00 | (@as(u32, s) << 16) | (9 << 5) | q_reg); // LSR Wq, W9, #(shift-1)
+                        } else if (q_reg != 9) {
+                            try self.emitZeroExt32(q_reg, 9);
+                        }
+                    }
+                    if (op == .i32_rem_u) {
+                        try self.asm_.movImmediate64(10, bv);
+                        // MSUB Wd, W9, W10, Wa => Wa - q * d
+                        try self.emit32(0x1b00_8000 | (10 << 16) | (@as(u32, ar.reg) << 10) | (9 << 5) | dst);
+                    }
+                    if (ar.owned and ar.reg != dst) self.freeReg(ar.reg);
+                    if (fused_local != null) pc.* += 1 else try self.pushItem(.{ .reg = dst });
+                    return;
+                }
+
+                if ((op == .i32_div_s or op == .i32_rem_s) and sb > 1 and std.math.isPowerOfTwo(bv)) {
+                    // Exact branchless signed power-of-2 division / remainder (1 <= k <= 30).
+                    const k: u5 = @intCast(@ctz(bv));
+                    const lsr_amt: u5 = @intCast(32 - @as(u6, k));
+                    // ASR W9, Wa, #31 (0 if a >= 0, 0xFFFF_FFFF if a < 0)
+                    try self.emit32(0x1300_7c00 | (31 << 16) | (@as(u32, ar.reg) << 5) | 9);
+                    // ADD W9, Wa, W9, LSR #(32 - k) => a + (a < 0 ? 2^k - 1 : 0)
+                    try self.emit32(0x0b40_0000 | (9 << 16) | (@as(u32, lsr_amt) << 10) | (@as(u32, ar.reg) << 5) | 9);
+                    if (op == .i32_div_s) {
+                        // ASR Wd, W9, #k
+                        try self.emit32(0x1300_7c00 | (@as(u32, k) << 16) | (9 << 5) | dst);
+                    } else {
+                        // AND W9, W9, #-(2^k) (N=0, immr=32-k, imms=31-k)
+                        try self.emit32(0x1200_0000 | (@as(u32, lsr_amt) << 16) | (@as(u32, lsr_amt - 1) << 10) | (9 << 5) | 9);
+                        // SUB Wd, Wa, W9
+                        try self.emit32(0x4b00_0000 | (9 << 16) | (@as(u32, ar.reg) << 5) | dst);
+                    }
+                    if (ar.owned and ar.reg != dst) self.freeReg(ar.reg);
+                    if (fused_local != null) pc.* += 1 else try self.pushItem(.{ .reg = dst });
+                    return;
+                }
+
+                if ((op == .i32_div_s or op == .i32_rem_s) and sb != -1) {
+                    // Non-zero, non-(-1) signed constant: elide BOTH div-by-zero and INT_MIN/-1 guards!
+                    try self.asm_.movImmediate64(10, bv);
+                    if (op == .i32_div_s) {
+                        try self.emit32(0x1ac0_0c00 | (10 << 16) | (@as(u32, ar.reg) << 5) | dst); // SDIV Wd
+                    } else {
+                        try self.emit32(0x1ac0_0c00 | (10 << 16) | (@as(u32, ar.reg) << 5) | 9); // SDIV W9
+                        try self.emit32(0x1b00_8000 | (10 << 16) | (@as(u32, ar.reg) << 10) | (9 << 5) | dst); // MSUB Wd
+                    }
+                    if (ar.owned and ar.reg != dst) self.freeReg(ar.reg);
+                    if (fused_local != null) pc.* += 1 else try self.pushItem(.{ .reg = dst });
+                    return;
+                }
+
+                // Fall through for sb == -1 with already-materialized `ar`? Simply undo by handling sb == -1 directly:
+                if (op == .i32_div_s) {
+                    try self.asm_.movImmediate64(9, 0x8000_0000);
+                    try self.emitCmp32(ar.reg, 9);
+                    try self.emitTrapIfCond(.eq, .integer_overflow);
+                    // NEG Wd, Wa (SUB Wd, WZR, Wa)
+                    try self.emit32(0x4b00_0000 | (@as(u32, ar.reg) << 16) | (31 << 5) | dst);
+                } else {
+                    // a % -1 == 0 for ALL i32 (including INT32_MIN)!
+                    try self.asm_.movImmediate64(dst, 0);
+                }
+                if (ar.owned and ar.reg != dst) self.freeReg(ar.reg);
+                if (fused_local != null) pc.* += 1 else try self.pushItem(.{ .reg = dst });
+                return;
+            }
+        }
+
         const ar = try self.materializeRead(a);
         const br = try self.materializeRead(b);
-        const dst = if (ar.owned) ar.reg else if (br.owned) br.reg else try self.allocReg();
+        const fused_local = try self.tryFuseDestLocal(instrs, pc.*);
+        const dst = if (fused_local) |k|
+            self.pinnedGpr(k)
+        else if (ar.owned)
+            ar.reg
+        else if (br.owned)
+            br.reg
+        else
+            try self.allocReg();
         try self.emitTrapIfZero32(br.reg, .integer_divide_by_zero);
         if (op == .i32_div_s or op == .i32_rem_s) {
             try self.asm_.movImmediate64(9, 0x8000_0000);
@@ -2855,15 +3047,151 @@ const OptCompiler = struct {
         }
         if (ar.owned and ar.reg != dst) self.freeReg(ar.reg);
         if (br.owned and br.reg != dst) self.freeReg(br.reg);
-        try self.pushItem(.{ .reg = dst });
+        if (fused_local != null) pc.* += 1 else try self.pushItem(.{ .reg = dst });
     }
 
-    fn emitDivRem64(self: *OptCompiler, op: types.Op) OptError!void {
+    fn emitDivRem64(self: *OptCompiler, op: types.Op, instrs: []const types.Instr, pc: *usize) OptError!void {
         const b = self.popItem();
         const a = self.popItem();
+
+        // Compile-time constant folding when safe.
+        if (a == .const_u64 and b == .const_u64) {
+            const av = a.const_u64;
+            const bv = b.const_u64;
+            if (bv != 0) {
+                const sa: i64 = @bitCast(av);
+                const sb: i64 = @bitCast(bv);
+                if (op == .i64_div_u) {
+                    try self.pushItem(.{ .const_u64 = av / bv });
+                    return;
+                } else if (op == .i64_rem_u) {
+                    try self.pushItem(.{ .const_u64 = av % bv });
+                    return;
+                } else if (op == .i64_div_s and !(sa == std.math.minInt(i64) and sb == -1)) {
+                    try self.pushItem(.{ .const_u64 = @bitCast(@divTrunc(sa, sb)) });
+                    return;
+                } else if (op == .i64_rem_s) {
+                    const res: u64 = if (sa == std.math.minInt(i64) and sb == -1) 0 else @bitCast(@rem(sa, sb));
+                    try self.pushItem(.{ .const_u64 = res });
+                    return;
+                }
+            }
+        }
+
+        // Constant non-zero divisor strength reduction & trap elimination (#1190).
+        if (b == .const_u64) {
+            const bv = b.const_u64;
+            const sb: i64 = @bitCast(bv);
+            if (bv == 1) {
+                if (op == .i64_div_u or op == .i64_div_s) {
+                    try self.pushItem(a);
+                } else {
+                    if (a == .reg) self.freeReg(a.reg) else if (a == .freg) self.freeFReg(a.freg);
+                    try self.pushItem(.{ .const_u64 = 0 });
+                }
+                return;
+            }
+            if (bv != 0) {
+                const ar = try self.materializeRead(a);
+                const fused_local = try self.tryFuseDestLocal(instrs, pc.*);
+                const dst = if (fused_local) |k|
+                    self.pinnedGpr(k)
+                else if (ar.owned)
+                    ar.reg
+                else
+                    try self.allocReg();
+
+                if ((op == .i64_div_u or op == .i64_rem_u) and std.math.isPowerOfTwo(bv)) {
+                    const k: u6 = @intCast(@ctz(bv));
+                    if (op == .i64_div_u) {
+                        // LSR Xd, Xa, #k (UBFM Xd, Xa, #k, #63)
+                        try self.emit32(0xd340_fc00 | (@as(u32, k) << 16) | (@as(u32, ar.reg) << 5) | dst);
+                    } else {
+                        // AND Xd, Xa, #(2^k - 1) (N=1, immr=0, imms=k-1)
+                        try self.emit32(0x9240_0000 | (@as(u32, k - 1) << 10) | (@as(u32, ar.reg) << 5) | dst);
+                    }
+                    if (ar.owned and ar.reg != dst) self.freeReg(ar.reg);
+                    if (fused_local != null) pc.* += 1 else try self.pushItem(.{ .reg = dst });
+                    return;
+                }
+
+                if ((op == .i64_div_s or op == .i64_rem_s) and sb > 1 and std.math.isPowerOfTwo(bv)) {
+                    // Exact branchless 64-bit signed power-of-2 division / remainder (1 <= k <= 62).
+                    const k: u6 = @intCast(@ctz(bv));
+                    const lsr_amt: u6 = @intCast(64 - @as(u7, k));
+                    // ASR X9, Xa, #63
+                    try self.emit32(0x9340_fc00 | (63 << 16) | (@as(u32, ar.reg) << 5) | 9);
+                    // ADD X9, Xa, X9, LSR #(64 - k)
+                    try self.emit32(0x8b40_0000 | (9 << 16) | (@as(u32, lsr_amt) << 10) | (@as(u32, ar.reg) << 5) | 9);
+                    if (op == .i64_div_s) {
+                        // ASR Xd, X9, #k
+                        try self.emit32(0x9340_fc00 | (@as(u32, k) << 16) | (9 << 5) | dst);
+                    } else {
+                        // AND X9, X9, #-(2^k) (N=1, immr=64-k, imms=63-k)
+                        try self.emit32(0x9240_0000 | (@as(u32, lsr_amt) << 16) | (@as(u32, lsr_amt - 1) << 10) | (9 << 5) | 9);
+                        // SUB Xd, Xa, X9
+                        try self.emit32(0xcb00_0000 | (9 << 16) | (@as(u32, ar.reg) << 5) | dst);
+                    }
+                    if (ar.owned and ar.reg != dst) self.freeReg(ar.reg);
+                    if (fused_local != null) pc.* += 1 else try self.pushItem(.{ .reg = dst });
+                    return;
+                }
+
+                if (op == .i64_div_u or op == .i64_rem_u) {
+                    // Non-zero unsigned constant: elide CBZ guard.
+                    try self.asm_.movImmediate64(10, bv);
+                    if (op == .i64_div_u) {
+                        try self.emit32(0x9ac0_0800 | (10 << 16) | (@as(u32, ar.reg) << 5) | dst);
+                    } else {
+                        try self.emit32(0x9ac0_0800 | (10 << 16) | (@as(u32, ar.reg) << 5) | 9);
+                        try self.emit32(0x9b00_8000 | (10 << 16) | (@as(u32, ar.reg) << 10) | (9 << 5) | dst);
+                    }
+                    if (ar.owned and ar.reg != dst) self.freeReg(ar.reg);
+                    if (fused_local != null) pc.* += 1 else try self.pushItem(.{ .reg = dst });
+                    return;
+                }
+
+                if (sb != -1) {
+                    // Non-zero, non-(-1) signed constant: elide BOTH guards!
+                    try self.asm_.movImmediate64(10, bv);
+                    if (op == .i64_div_s) {
+                        try self.emit32(0x9ac0_0c00 | (10 << 16) | (@as(u32, ar.reg) << 5) | dst);
+                    } else {
+                        try self.emit32(0x9ac0_0c00 | (10 << 16) | (@as(u32, ar.reg) << 5) | 9);
+                        try self.emit32(0x9b00_8000 | (10 << 16) | (@as(u32, ar.reg) << 10) | (9 << 5) | dst);
+                    }
+                    if (ar.owned and ar.reg != dst) self.freeReg(ar.reg);
+                    if (fused_local != null) pc.* += 1 else try self.pushItem(.{ .reg = dst });
+                    return;
+                }
+
+                // sb == -1
+                if (op == .i64_div_s) {
+                    try self.asm_.movImmediate64(9, 0x8000_0000_0000_0000);
+                    try self.asm_.compareRegister64(ar.reg, 9);
+                    try self.emitTrapIfCond(.eq, .integer_overflow);
+                    // NEG Xd, Xa (SUB Xd, XZR, Xa)
+                    try self.emit32(0xcb00_0000 | (@as(u32, ar.reg) << 16) | (31 << 5) | dst);
+                } else {
+                    try self.asm_.movImmediate64(dst, 0);
+                }
+                if (ar.owned and ar.reg != dst) self.freeReg(ar.reg);
+                if (fused_local != null) pc.* += 1 else try self.pushItem(.{ .reg = dst });
+                return;
+            }
+        }
+
         const ar = try self.materializeRead(a);
         const br = try self.materializeRead(b);
-        const dst = if (ar.owned) ar.reg else if (br.owned) br.reg else try self.allocReg();
+        const fused_local = try self.tryFuseDestLocal(instrs, pc.*);
+        const dst = if (fused_local) |k|
+            self.pinnedGpr(k)
+        else if (ar.owned)
+            ar.reg
+        else if (br.owned)
+            br.reg
+        else
+            try self.allocReg();
         try self.emitTrapIfZero64(br.reg, .integer_divide_by_zero);
         if (op == .i64_div_s or op == .i64_rem_s) {
             try self.asm_.movImmediate64(9, 0x8000_0000_0000_0000);
@@ -2894,7 +3222,7 @@ const OptCompiler = struct {
         }
         if (ar.owned and ar.reg != dst) self.freeReg(ar.reg);
         if (br.owned and br.reg != dst) self.freeReg(br.reg);
-        try self.pushItem(.{ .reg = dst });
+        if (fused_local != null) pc.* += 1 else try self.pushItem(.{ .reg = dst });
     }
 
     fn emitUnaryInt(self: *OptCompiler, base: u32, is64: bool) OptError!void {

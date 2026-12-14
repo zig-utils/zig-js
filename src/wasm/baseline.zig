@@ -6110,3 +6110,181 @@ test "wasm optimizer: multi-memory and memory64 across scalar, bulk, SIMD128, an
     try std.testing.expectEqual(@as(usize, 6), stats.compiled_functions);
     try std.testing.expectEqual(@as(usize, 6), stats.optimized_functions);
 }
+
+test "wasm optimize: differential div/rem strength reduction, magic multiply, constant folding, and traps (#1190)" {
+    if (!supported or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const exec = @import("exec.zig");
+    const alloc = std.testing.allocator;
+
+    const H = struct {
+        fn appendUleb(out: *std.ArrayList(u8), gpa: std.mem.Allocator, val: usize) !void {
+            var v = val;
+            while (true) {
+                var b: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) b |= 0x80;
+                try out.append(gpa, b);
+                if (v == 0) break;
+            }
+        }
+        fn appendSleb(out: *std.ArrayList(u8), gpa: std.mem.Allocator, val: i64) !void {
+            var v = val;
+            while (true) {
+                var b: u8 = @intCast(@as(u64, @bitCast(v)) & 0x7f);
+                v >>= 7;
+                const done = (v == 0 and (b & 0x40) == 0) or (v == -1 and (b & 0x40) != 0);
+                if (!done) b |= 0x80;
+                try out.append(gpa, b);
+                if (done) break;
+            }
+        }
+        fn appendSection(out: *std.ArrayList(u8), gpa: std.mem.Allocator, id: u8, payload: []const u8) !void {
+            try out.append(gpa, id);
+            try appendUleb(out, gpa, payload.len);
+            try out.appendSlice(gpa, payload);
+        }
+        fn appendBody(out: *std.ArrayList(u8), gpa: std.mem.Allocator, body: []const u8) !void {
+            try appendUleb(out, gpa, body.len);
+            try out.appendSlice(gpa, body);
+        }
+    };
+
+    const d32_list = [_]i32{
+        1, -1, 2, 4, 8, 16, 1 << 30, @bitCast(@as(u32, 0x8000_0000)),
+        3, 5, 6, 7, 10, 11, 13, 60, 100, 1000, 0x7fff_ffff, -3, -7,
+    };
+    const ops32 = [_]u8{ 0x6d, 0x6e, 0x6f, 0x70 }; // div_s, div_u, rem_s, rem_u
+    const d64_list = [_]i64{
+        1, -1, 2, 8, 64, @as(i64, 1) << 62, @bitCast(@as(u64, 0x8000_0000_0000_0000)), 3, 10, -7,
+    };
+    const ops64 = [_]u8{ 0x7f, 0x80, 0x81, 0x82 }; // i64 div_s, div_u, rem_s, rem_u
+
+    const n32 = d32_list.len * ops32.len;
+    const n64 = d64_list.len * ops64.len;
+    const total_funcs = n32 + n64 + 2; // +2 for div-by-zero trap & constant-fold check
+
+    var wasm: std.ArrayList(u8) = .empty;
+    defer wasm.deinit(alloc);
+    try wasm.appendSlice(alloc, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    // Type 0: (i32) -> i32, Type 1: (i64) -> i64
+    try H.appendSection(&wasm, alloc, 1, &.{
+        2,
+        0x60, 1, 0x7f, 1, 0x7f,
+        0x60, 1, 0x7e, 1, 0x7e,
+    });
+    var func_sec: std.ArrayList(u8) = .empty;
+    defer func_sec.deinit(alloc);
+    try H.appendUleb(&func_sec, alloc, total_funcs);
+    for (0..n32) |_| try func_sec.append(alloc, 0);
+    for (0..n64) |_| try func_sec.append(alloc, 1);
+    try func_sec.append(alloc, 0); // trap div by 0
+    try func_sec.append(alloc, 0); // constant fold
+    try H.appendSection(&wasm, alloc, 3, func_sec.items);
+
+    var code_sec: std.ArrayList(u8) = .empty;
+    defer code_sec.deinit(alloc);
+    try H.appendUleb(&code_sec, alloc, total_funcs);
+
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    for (d32_list) |d| {
+        for (ops32) |op| {
+            body.clearRetainingCapacity();
+            try body.appendSlice(alloc, &.{ 0, 0x20, 0, 0x41 });
+            try H.appendSleb(&body, alloc, d);
+            try body.appendSlice(alloc, &.{ op, 0x0b });
+            try H.appendBody(&code_sec, alloc, body.items);
+        }
+    }
+    for (d64_list) |d| {
+        for (ops64) |op| {
+            body.clearRetainingCapacity();
+            try body.appendSlice(alloc, &.{ 0, 0x20, 0, 0x42 });
+            try H.appendSleb(&body, alloc, d);
+            try body.appendSlice(alloc, &.{ op, 0x0b });
+            try H.appendBody(&code_sec, alloc, body.items);
+        }
+    }
+    // Trap div by 0: (x /u 0)
+    try H.appendBody(&code_sec, alloc, &.{ 0, 0x20, 0, 0x41, 0, 0x6e, 0x0b });
+    // Constant fold: (100 /u 7) + (100 %u 7) + (-100 /s 7) + (-100 %s 7)
+    body.clearRetainingCapacity();
+    try body.appendSlice(alloc, &.{ 0, 0x41 });
+    try H.appendSleb(&body, alloc, 100);
+    try body.appendSlice(alloc, &.{ 0x41, 7, 0x6e, 0x41 });
+    try H.appendSleb(&body, alloc, 100);
+    try body.appendSlice(alloc, &.{ 0x41, 7, 0x70, 0x6a, 0x41 });
+    try H.appendSleb(&body, alloc, -100);
+    try body.appendSlice(alloc, &.{ 0x41, 7, 0x6d, 0x6a, 0x41 });
+    try H.appendSleb(&body, alloc, -100);
+    try body.appendSlice(alloc, &.{ 0x41, 7, 0x6f, 0x6a, 0x0b });
+    try H.appendBody(&code_sec, alloc, body.items);
+
+    try H.appendSection(&wasm, alloc, 10, code_sec.items);
+
+    var diag = types.Diagnostic{};
+    const mod = try decode.decode(alloc, wasm.items, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    const opt_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, opt_inst);
+    opt_inst.enable_native_baseline = true;
+    opt_inst.enable_native_optimize = true;
+
+    const int_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, int_inst);
+    int_inst.enable_native_baseline = false;
+
+    const a32_vals = [_]u64{
+        0, 1, 2, 6, 7, 8, 9, 10, 11, 99, 100, 101,
+        0x3fff_ffff, 0x4000_0000, 0x7fff_fffe, 0x7fff_ffff,
+        0x8000_0000, 0x8000_0001, 0xffff_fffe, 0xffff_ffff,
+    };
+    var opt_out = [_]u64{0};
+    var int_out = [_]u64{0};
+
+    for (0..n32) |fi| {
+        for (a32_vals) |a| {
+            const int_res = exec.invoke(int_inst, @intCast(fi), &.{a}, &int_out, &diag);
+            const opt_res = exec.invoke(opt_inst, @intCast(fi), &.{a}, &opt_out, &diag);
+            if (int_res) |_| {
+                try opt_res;
+                try std.testing.expectEqual(@as(u32, @truncate(int_out[0])), @as(u32, @truncate(opt_out[0])));
+            } else |_| {
+                try std.testing.expectError(error.Trap, opt_res);
+            }
+        }
+    }
+
+    const a64_vals = [_]u64{
+        0, 1, 7, 8, 63, 64, 65,
+        0x3fff_ffff_ffff_ffff, 0x4000_0000_0000_0000,
+        0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000,
+        0x8000_0000_0000_0001, 0xffff_ffff_ffff_fffe, 0xffff_ffff_ffff_ffff,
+    };
+    for (0..n64) |i| {
+        const fi: u32 = @intCast(n32 + i);
+        for (a64_vals) |a| {
+            const int_res = exec.invoke(int_inst, fi, &.{a}, &int_out, &diag);
+            const opt_res = exec.invoke(opt_inst, fi, &.{a}, &opt_out, &diag);
+            if (int_res) |_| {
+                try opt_res;
+                try std.testing.expectEqual(int_out[0], opt_out[0]);
+            } else |_| {
+                try std.testing.expectError(error.Trap, opt_res);
+            }
+        }
+    }
+
+    // Verify div-by-zero trap & constant fold
+    try std.testing.expectError(error.Trap, exec.invoke(opt_inst, @intCast(n32 + n64), &.{42}, &opt_out, &diag));
+    try exec.invoke(opt_inst, @intCast(n32 + n64 + 1), &.{0}, &opt_out, &diag);
+    try exec.invoke(int_inst, @intCast(n32 + n64 + 1), &.{0}, &int_out, &diag);
+    try std.testing.expectEqual(int_out[0], opt_out[0]);
+
+    const stats = opt_inst.nativeBaselineStats();
+    try std.testing.expectEqual(total_funcs, stats.optimized_functions);
+}
