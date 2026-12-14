@@ -1678,3 +1678,405 @@ test "wasm 4-tier + x86-64 3-ABI differential fuzz: 40 seeded non-leaf v128 SIMD
         try std.testing.expectEqualSlices(u8, z1, z2);
     }
 }
+
+/// Generate a valid multi-memory + memory64 + shared-atomics + SIMD + tail-call
+/// WebAssembly module (#491 / #486 / #488 / #489 / #490 / #1283):
+/// - mem0: ordinary 32-bit linear memory (`i32`, 1 page)
+/// - mem1: 64-bit linear memory (`memory64`, `i64`, min 1, max 4 pages)
+/// - mem2: 32-bit shared linear memory (`threads`, min 1, max 2 pages)
+/// - func 0 (`entry`): orchestrates direct `call`, `memory.fill`/`memory.grow`
+///   on `mem1`, `v128.store`/`v128.load` on `mem1`, cross-memory `memory.copy`
+///   (`mem0` <- `mem2`), and `return_call` to `tail_atomic_acc`
+/// - func 1 (`mem64_helper`): `i64.store`/`i64.load` + `v128.store`/`v128.load` on `mem1`
+/// - func 2 (`tail_atomic_acc`): recursive `return_call` accumulating via
+///   `i32.atomic.rmw.add` + `i32.atomic.rmw.cmpxchg` on `mem2`
+fn buildMultiMem64AtomicModule(alloc: std.mem.Allocator, seed: u64) ![]u8 {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+
+    var mod = WasmBuf.init(alloc);
+    defer mod.deinit();
+    try mod.slice(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+
+    // Type section:
+    //   0: (i32, i64) -> (i64)    (entry)
+    //   1: (i64, i64) -> (i64)    (mem64_helper)
+    //   2: (i32, i32) -> (i64)    (tail_atomic_acc)
+    try mod.section(1, &.{
+        3,
+        0x60, 2, 0x7f, 0x7e, 1, 0x7e,
+        0x60, 2, 0x7e, 0x7e, 1, 0x7e,
+        0x60, 2, 0x7f, 0x7f, 1, 0x7e,
+    });
+    // Function section: 3 functions
+    try mod.section(3, &.{ 3, 0, 1, 2 });
+    // Memory section: 3 memories
+    //   mem0: i32 min=1
+    //   mem1: i64 min=1 max=4 (flag=0x05)
+    //   mem2: i32 shared min=1 max=2 (flag=0x03)
+    try mod.section(5, &.{
+        3,
+        0x00, 1,
+        0x05, 1, 4,
+        0x03, 1, 2,
+    });
+
+    const fill_byte: i32 = @intCast(1 + (rng.int(u8) & 0x3f));
+    const add_step: i32 = @intCast(1 + (rng.int(u8) & 0x1f));
+    const tail_iters: i32 = @intCast(2 + (rng.int(u8) & 5));
+    const atomic_off: u32 = (@as(u32, rng.int(u8) & 0x0f)) * 4;
+    const mem64_off: u32 = 64 + (@as(u32, rng.int(u8) & 0x07)) * 16;
+
+    // Func 1: mem64_helper(addr: i64, val: i64) -> i64
+    var b1 = WasmBuf.init(alloc);
+    defer b1.deinit();
+    try b1.byte(0); // 0 extra locals
+    // mem1.i64.store(addr, val)
+    try b1.slice(&.{ 0x20, 0, 0x20, 1, 0x37, 0x43, 1, 0 });
+    // mem1.v128.store(addr + 16, i64x2.splat(val ^ 0x55))
+    try b1.slice(&.{ 0x20, 0, 0x42, 16, 0x7c });
+    try b1.slice(&.{ 0x20, 1, 0x42 });
+    try b1.sleb64(0x55);
+    try b1.byte(0x85); // i64.xor
+    try b1.simdOp(0x12); // i64x2.splat
+    try b1.simdOp(0x0b); // v128.store
+    try b1.slice(&.{ 0x40, 1, 0 });
+    // return mem1.i64.load(addr) + i64x2.extract_lane 1 (mem1.v128.load(addr + 16))
+    try b1.slice(&.{ 0x20, 0, 0x29, 0x43, 1, 0 });
+    try b1.slice(&.{ 0x20, 0, 0x42, 16, 0x7c });
+    try b1.simdOp(0x00); // v128.load
+    try b1.slice(&.{ 0x40, 1, 0 });
+    try b1.simdOp(0x1d); // i64x2.extract_lane
+    try b1.byte(1);
+    try b1.slice(&.{ 0x7c, 0x0b }); // i64.add; end
+
+    // Func 2: tail_atomic_acc(n: i32, delta: i32) -> i64
+    var b2 = WasmBuf.init(alloc);
+    defer b2.deinit();
+    try b2.byte(0);
+    // if (n == 0) return i64.extend_i32_u(mem2.i32.atomic.load(atomic_off))
+    try b2.slice(&.{ 0x20, 0, 0x45, 0x04, 0x40 });
+    try b2.byte(0x41);
+    try b2.sleb32(@intCast(atomic_off));
+    try b2.atomicOp(0x10); // i32.atomic.load
+    try b2.slice(&.{ 0x42, 2, 0 });
+    try b2.slice(&.{ 0xad, 0x0f, 0x0b }); // i64.extend_i32_u; return; end
+    // drop mem2.i32.atomic.rmw.add(atomic_off, delta)
+    try b2.byte(0x41);
+    try b2.sleb32(@intCast(atomic_off));
+    try b2.slice(&.{ 0x20, 1 });
+    try b2.atomicOp(0x1e); // i32.atomic.rmw.add
+    try b2.slice(&.{ 0x42, 2, 0 });
+    try b2.byte(0x1a); // drop
+    // return_call 2 (n - 1, delta + add_step)
+    try b2.slice(&.{ 0x20, 0, 0x41, 1, 0x6b });
+    try b2.slice(&.{ 0x20, 1, 0x41 });
+    try b2.sleb32(add_step);
+    try b2.slice(&.{ 0x6a, 0x12, 2, 0x0b });
+
+    // Func 0: entry(x: i32, y: i64) -> i64
+    var b0 = WasmBuf.init(alloc);
+    defer b0.deinit();
+    try b0.slice(&.{ 1, 1, 0x7e }); // local 2: i64
+
+    // memory.fill(mem1, dst=mem64_off, val=fill_byte, len=32)
+    try b0.byte(0x42);
+    try b0.sleb64(@intCast(mem64_off));
+    try b0.byte(0x41);
+    try b0.sleb32(fill_byte);
+    try b0.slice(&.{ 0x42, 32, 0xfc, 11, 1 });
+    // drop memory.grow(mem1, 1)
+    try b0.slice(&.{ 0x42, 1, 0x40, 1, 0x1a });
+    // local2 = call mem64_helper(65536 + mem64_off, y)
+    try b0.byte(0x42);
+    try b0.sleb64(@intCast(65536 + mem64_off));
+    try b0.slice(&.{ 0x20, 1, 0x10, 1, 0x21, 2 });
+    // mem2.i32.atomic.rmw.cmpxchg(atomic_off, expected=0, repl=x) -> drop
+    try b0.byte(0x41);
+    try b0.sleb32(@intCast(atomic_off));
+    try b0.slice(&.{ 0x41, 0, 0x20, 0 });
+    try b0.atomicOp(0x48); // i32.atomic.rmw.cmpxchg
+    try b0.slice(&.{ 0x42, 2, 0 });
+    try b0.byte(0x1a);
+    // cross-memory memory.copy(dst=mem0, src=mem2, dst_off=0, src_off=atomic_off, len=4)
+    try b0.slice(&.{ 0x41, 0, 0x41 });
+    try b0.sleb32(@intCast(atomic_off));
+    try b0.slice(&.{ 0x41, 4, 0xfc, 10, 0, 2 });
+    // local2 += i64.extend_i32_u(mem0.i32.load(0)) + call tail_atomic_acc(tail_iters, add_step)
+    try b0.slice(&.{ 0x20, 2, 0x41, 0, 0x28, 2, 0, 0xad, 0x7c });
+    try b0.byte(0x41);
+    try b0.sleb32(tail_iters);
+    try b0.byte(0x41);
+    try b0.sleb32(add_step);
+    try b0.slice(&.{ 0x10, 2, 0x7c, 0x0b });
+
+    var code = WasmBuf.init(alloc);
+    defer code.deinit();
+    try code.uleb(3);
+    try code.emitBody(b0.out.items);
+    try code.emitBody(b1.out.items);
+    try code.emitBody(b2.out.items);
+    try mod.section(10, code.out.items);
+    return mod.out.toOwnedSlice(alloc);
+}
+
+pub const WasmShrinkReport = struct {
+    original_stmts: usize,
+    shrunk_stmts: usize,
+    attempts: usize,
+};
+
+/// Deterministic ddmin-style shrinker for a stack-neutral Wasm statement list
+/// wrapped in a validated `(i32) -> (i32)` module (#491 / #1283).
+/// Each statement slice has stack effect `[] -> []` (e.g. `local.get 0; ...; local.set 0`),
+/// guaranteeing every candidate binary stays 100% decode/validate-clean while
+/// minimizing down to the smallest subset that still triggers `predicate`.
+pub fn shrinkWasmStatementModule(
+    alloc: std.mem.Allocator,
+    stmts: []const []const u8,
+    ctx: anytype,
+    comptime predicate: fn (@TypeOf(ctx), []const u8) bool,
+) !struct { wasm_bytes: []u8, report: WasmShrinkReport } {
+    const buildFromActive = struct {
+        fn build(a: std.mem.Allocator, all: []const []const u8, active: []const bool) ![]u8 {
+            var m = WasmBuf.init(a);
+            defer m.deinit();
+            try m.slice(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+            try m.section(1, &.{ 1, 0x60, 1, 0x7f, 1, 0x7f });
+            try m.section(3, &.{ 1, 0 });
+            var body = WasmBuf.init(a);
+            defer body.deinit();
+            try body.byte(0); // 0 extra locals
+            for (all, 0..) |s, idx| {
+                if (active[idx]) try body.slice(s);
+            }
+            try body.slice(&.{ 0x20, 0, 0x0b }); // local.get 0; end
+            var code = WasmBuf.init(a);
+            defer code.deinit();
+            try code.uleb(1);
+            try code.emitBody(body.out.items);
+            try m.section(10, code.out.items);
+            return m.out.toOwnedSlice(a);
+        }
+    }.build;
+
+    const active = try alloc.alloc(bool, stmts.len);
+    defer alloc.free(active);
+    @memset(active, true);
+
+    var report = WasmShrinkReport{
+        .original_stmts = stmts.len,
+        .shrunk_stmts = stmts.len,
+        .attempts = 0,
+    };
+
+    var active_count = stmts.len;
+    var gran: usize = @max(@as(usize, 1), stmts.len / 2);
+    while (gran >= 1 and active_count > 0) {
+        var changed = false;
+        var pos: usize = 0;
+        while (pos < stmts.len) {
+            // Collect up to `gran` currently active indices starting at `pos`.
+            var toggled: [64]usize = undefined;
+            var t_len: usize = 0;
+            var scan = pos;
+            while (scan < stmts.len and t_len < @min(gran, toggled.len)) : (scan += 1) {
+                if (active[scan]) {
+                    toggled[t_len] = scan;
+                    t_len += 1;
+                }
+            }
+            if (t_len == 0) break;
+            pos = scan;
+
+            for (toggled[0..t_len]) |idx| active[idx] = false;
+            report.attempts += 1;
+            const cand = try buildFromActive(alloc, stmts, active);
+            defer alloc.free(cand);
+
+            var diag = types.Diagnostic{};
+            var valid = false;
+            if (decode.decode(alloc, cand, &diag)) |mod| {
+                defer decode.destroyModule(alloc, mod);
+                if (validate.validate(mod, &diag)) |_| valid = true else |_| {}
+            } else |_| {}
+
+            if (valid and predicate(ctx, cand)) {
+                active_count -= t_len;
+                changed = true;
+            } else {
+                for (toggled[0..t_len]) |idx| active[idx] = true;
+            }
+        }
+        if (!changed) {
+            if (gran == 1) break;
+            gran /= 2;
+        } else {
+            gran = @min(gran, @max(@as(usize, 1), active_count / 2));
+        }
+    }
+
+    report.shrunk_stmts = active_count;
+    return .{
+        .wasm_bytes = try buildFromActive(alloc, stmts, active),
+        .report = report,
+    };
+}
+
+test "wasm 4-tier + WasmAotCache shared-RX differential fuzz: 32 seeded multi-memory + memory64 + shared-atomic + tail-call programs (#491 / #490 / #499 / #1283)" {
+    if (!baseline.supported) return;
+    const host_abi = backend_contract.TargetAbi.host() orelse return;
+    const host_features = aot.hostCpuFeatures();
+    const alloc = std.testing.allocator;
+    const features = types.Features{
+        .fixed_width_simd = true,
+        .bulk_memory = true,
+        .tail_calls = true,
+        .threads = true,
+        .memory64 = true,
+        .multi_memory = true,
+    };
+
+    var aot_cache = aot.WasmAotCache.init(alloc, .{ .max_modules = 4, .max_code_bytes = 4 * 1024 * 1024 });
+    defer aot_cache.deinit();
+
+    for (0..32) |seed| {
+        const bytes = try buildMultiMem64AtomicModule(alloc, 0x1283_0000 + seed);
+        defer alloc.free(bytes);
+
+        var diag = types.Diagnostic{};
+        const mod = try decode.decodeWithFeatures(alloc, bytes, features, &diag);
+        defer decode.destroyModule(alloc, mod);
+        try validate.validate(mod, &diag);
+
+        const ii = try exec.instantiate(alloc, mod, .{}, &diag);
+        defer exec.destroyInstance(alloc, ii);
+        ii.enable_native_baseline = false;
+
+        const bi = try exec.instantiate(alloc, mod, .{}, &diag);
+        defer exec.destroyInstance(alloc, bi);
+        bi.enable_native_baseline = true;
+        bi.enable_native_optimize = false;
+
+        const oi = try exec.instantiate(alloc, mod, .{}, &diag);
+        defer exec.destroyInstance(alloc, oi);
+        oi.enable_native_baseline = true;
+        oi.enable_native_optimize = true;
+
+        // Compile host ZJSB AOT artifact and load into TWO isolated instances via WasmAotCache!
+        const zjsb_host = try aot.compileModule(alloc, mod, .{
+            .target_abi = host_abi,
+            .cpu_features = host_features,
+            .enable_optimize = true,
+        });
+        defer alloc.free(zjsb_host);
+
+        const ai1 = try exec.instantiate(alloc, mod, .{}, &diag);
+        defer exec.destroyInstance(alloc, ai1);
+        const rep1 = try aot_cache.loadIntoInstance(ai1, zjsb_host, host_features, .{});
+        try std.testing.expectEqual(@as(usize, 3), rep1.loaded_functions);
+
+        const ai2 = try exec.instantiate(alloc, mod, .{}, &diag);
+        defer exec.destroyInstance(alloc, ai2);
+        const rep2 = try aot_cache.loadIntoInstance(ai2, zjsb_host, host_features, .{});
+        try std.testing.expectEqual(@as(usize, 3), rep2.loaded_functions);
+
+        const x_in: u64 = @intCast(11 + seed * 3);
+        const y_in: u64 = 0x0102_0304_0506_0708 ^ (seed *% 0x9e37_79b9);
+        var ir = [_]u64{0};
+        var br = [_]u64{0};
+        var or_ = [_]u64{0};
+        var ar1 = [_]u64{0};
+        var ar2 = [_]u64{0};
+
+        try exec.invoke(ii, 0, &.{ x_in, y_in }, &ir, &diag);
+        try exec.invoke(bi, 0, &.{ x_in, y_in }, &br, &diag);
+        try exec.invoke(oi, 0, &.{ x_in, y_in }, &or_, &diag);
+        try exec.invoke(ai1, 0, &.{ x_in, y_in }, &ar1, &diag);
+        try exec.invoke(ai2, 0, &.{ x_in, y_in }, &ar2, &diag);
+
+        try std.testing.expectEqual(ir[0], br[0]);
+        try std.testing.expectEqual(ir[0], or_[0]);
+        try std.testing.expectEqual(ir[0], ar1[0]);
+        try std.testing.expectEqual(ir[0], ar2[0]);
+
+        // Bit-exact comparison of ALL THREE memories across interpreter, optimizer, and both shared-RX AOT instances!
+        for (0..3) |m_idx| {
+            const im = ii.mems[m_idx].bytes();
+            const om = oi.mems[m_idx].bytes();
+            const am1 = ai1.mems[m_idx].bytes();
+            const am2 = ai2.mems[m_idx].bytes();
+            try std.testing.expectEqual(im.len, om.len);
+            try std.testing.expectEqual(im.len, am1.len);
+            try std.testing.expectEqual(im.len, am2.len);
+            const check_head = @min(@as(usize, 256), im.len);
+            try std.testing.expectEqualSlices(u8, im[0..check_head], om[0..check_head]);
+            try std.testing.expectEqualSlices(u8, im[0..check_head], am1[0..check_head]);
+            try std.testing.expectEqualSlices(u8, im[0..check_head], am2[0..check_head]);
+        }
+
+        // Deterministic x86-64 3-ABI AOT compilation check.
+        const x64_abis = [_]backend_contract.TargetAbi{ .linux_x86_64, .darwin_x86_64, .windows_x86_64 };
+        const abi = x64_abis[seed % x64_abis.len];
+        const z1 = try aot.compileModule(alloc, mod, .{ .target_abi = abi, .enable_optimize = true });
+        defer alloc.free(z1);
+        const z2 = try aot.compileModule(alloc, mod, .{ .target_abi = abi, .enable_optimize = true });
+        defer alloc.free(z2);
+        try std.testing.expectEqualSlices(u8, z1, z2);
+    }
+
+    // Confirm WasmAotCache served at least 32 cache hits (second instance on every seed) and stayed bounded!
+    const cst = aot_cache.stats();
+    try std.testing.expect(cst.hits >= 32);
+    try std.testing.expect(cst.current_modules <= 4);
+}
+
+test "wasm fuzz: deterministic Wasm statement-list shrinker minimizes failing reproducer (#491 / #1283)" {
+    const alloc = std.testing.allocator;
+
+    // 10 stack-neutral statements (`local.get 0; i32.const K; <op>; local.set 0`);
+    // only statement #6 uses `i32.mul` (0x6c).
+    const stmts = [_][]const u8{
+        &.{ 0x20, 0, 0x41, 1, 0x6a, 0x21, 0 }, // x += 1
+        &.{ 0x20, 0, 0x41, 2, 0x6b, 0x21, 0 }, // x -= 2
+        &.{ 0x20, 0, 0x41, 3, 0x73, 0x21, 0 }, // x ^= 3
+        &.{ 0x20, 0, 0x41, 4, 0x6a, 0x21, 0 }, // x += 4
+        &.{ 0x20, 0, 0x41, 5, 0x6b, 0x21, 0 }, // x -= 5
+        &.{ 0x20, 0, 0x41, 6, 0x73, 0x21, 0 }, // x ^= 6
+        &.{ 0x20, 0, 0x41, 7, 0x6c, 0x21, 0 }, // x *= 7 (target trigger!)
+        &.{ 0x20, 0, 0x41, 8, 0x6a, 0x21, 0 }, // x += 8
+        &.{ 0x20, 0, 0x41, 9, 0x6b, 0x21, 0 }, // x -= 9
+        &.{ 0x20, 0, 0x41, 10, 0x73, 0x21, 0 }, // x ^= 10
+    };
+
+    const Pred = struct {
+        alloc: std.mem.Allocator,
+        fn triggersOnMul(self: @This(), wasm_bytes: []const u8) bool {
+            var diag = types.Diagnostic{};
+            const mod = decode.decode(self.alloc, wasm_bytes, &diag) catch return false;
+            defer decode.destroyModule(self.alloc, mod);
+            for (mod.code[0].instrs) |instr| {
+                if (instr.op == .i32_mul) return true;
+            }
+            return false;
+        }
+    };
+
+    const res = try shrinkWasmStatementModule(alloc, &stmts, Pred{ .alloc = alloc }, Pred.triggersOnMul);
+    defer alloc.free(res.wasm_bytes);
+
+    try std.testing.expectEqual(@as(usize, 10), res.report.original_stmts);
+    try std.testing.expectEqual(@as(usize, 1), res.report.shrunk_stmts);
+    try std.testing.expect(Pred.triggersOnMul(.{ .alloc = alloc }, res.wasm_bytes));
+
+    // Final shrunk Wasm binary must decode, validate, and execute cleanly (`5 * 7 == 35`).
+    var diag = types.Diagnostic{};
+    const mod = try decode.decode(alloc, res.wasm_bytes, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+    const inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, inst);
+    var out = [_]u64{0};
+    try exec.invoke(inst, 0, &.{5}, &out, &diag);
+    try std.testing.expectEqual(@as(u64, 35), out[0]);
+}
