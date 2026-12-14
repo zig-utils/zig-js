@@ -269,7 +269,7 @@ pub fn compileModule(
                         .frame_slots = xo.frame_slots,
                         .has_calls = xo.has_calls,
                         .has_loops = xo.has_loops,
-                        .has_v128 = false,
+                        .has_v128 = xo.has_v128,
                         .used_optimizer = true,
                         .unwind = xo.unwind,
                     };

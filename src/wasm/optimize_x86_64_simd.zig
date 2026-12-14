@@ -1,0 +1,555 @@
+//! Native x86-64 SSE2/SSSE3/SSE4.1/SSE4.2 SIMD128 lowering for the x86-64
+//! optimizing WebAssembly compiler (`src/wasm/optimize_x86_64.zig`) (#488 / #489 / #484 / #1203).
+//!
+//! Operates strictly on volatile registers (`xmm0..xmm5`, `rax, rcx, rdx, r8..r11`
+//! + `rsi, rdi` on SysV) so `UnwindPlan.x86_64_frame_pointer` (`saved_gpr_count=5`,
+//! no callee-saved XMM spills) stays identical across `linux_x86_64` (with CET IBT),
+//! `darwin_x86_64`, and `windows_x86_64`.
+//!
+//! Hot vector operations (`v128.const`, `v128.load`/`store`/`load*_splat`/`load*_zero`,
+//! bitwise ops, integer/float vector arithmetic, splats, dot product, bitmasks,
+//! `v128.any_true` fused `PTEST + Jcc`, lane extract/replace) execute directly on
+//! virtual-stack XMM registers (`xmm0..xmm4`) with zero frame-slot spills and
+//! cached `mem0` (`r13`/`r14`). All remaining fixed-width and relaxed SIMD128
+//! opcodes delegate through `SimdFallbackAdapter` to `baseline_x86_64_simd.compileSimd`,
+//! inheriting full 256-opcode semantics and `OptX64`'s cached `mem0` / multi-memory /
+//! `memory64` / shared-memory bounds checks.
+
+const std = @import("std");
+const types = @import("types.zig");
+const simd = @import("simd.zig");
+const baseline_simd = @import("baseline_x86_64_simd.zig");
+const x64 = @import("../jit/x86_64.zig");
+
+const Assembler = x64.Assembler;
+const Reg = x64.Reg;
+const Xmm = x64.Xmm;
+const Mem = x64.Mem;
+
+const temp_gpr: Reg = .r11;
+const temp_xmm: Xmm = .xmm5;
+
+inline fn xmmBit(x: Xmm) u16 {
+    return @as(u16, 1) << @intFromEnum(x);
+}
+
+inline fn regBit(r: Reg) u16 {
+    return @as(u16, 1) << @intFromEnum(r);
+}
+
+/// Materialize a 128-bit immediate into `dst` using only `temp_gpr` (`r11`).
+pub fn emitLoadV128Imm(asm_: *Assembler, dst: Xmm, bits: u128) !void {
+    if (bits == 0) {
+        try asm_.pxor(dst, dst);
+        return;
+    }
+    if (bits == std.math.maxInt(u128)) {
+        try asm_.pcmpeqd(dst, dst);
+        return;
+    }
+    const lo: u64 = @truncate(bits);
+    const hi: u64 = @truncate(bits >> 64);
+    try asm_.movImm64(temp_gpr, lo);
+    try asm_.movqFromGpr(dst, temp_gpr);
+    if (hi == lo) {
+        try asm_.punpcklqdq(dst, dst);
+    } else if (hi != 0) {
+        try asm_.movImm64(temp_gpr, hi);
+        try asm_.pinsrq(dst, temp_gpr, 1);
+    }
+}
+
+/// Adapter letting `baseline_x86_64_simd.compileSimd` run directly over
+/// `optimize_x86_64`'s spilled virtual stack and cached `mem0` bounds checker.
+fn SimdFallbackAdapter(comptime CompilerPtr: type) type {
+    return struct {
+        c: CompilerPtr,
+        asm_: *Assembler,
+
+        pub fn popV128(self: *@This(), dst: Xmm) !void {
+            const v = self.c.popVVal();
+            try self.c.loadV128IntoExactXmm(v, dst);
+        }
+
+        pub fn pushV128(self: *@This(), src: Xmm) !void {
+            const dst: Xmm = if (src == temp_xmm) .xmm0 else src;
+            if (dst != src) try self.asm_.movdqa(dst, src);
+            self.c.xmm_used |= xmmBit(dst);
+            try self.c.vstack.append(self.c.allocator, .{ .v128_xmm = dst });
+        }
+
+        pub fn pop64(self: *@This(), dst: Reg) !void {
+            const v = self.c.popVVal();
+            try self.c.loadIntoExactGpr(v, dst);
+        }
+
+        pub fn push64(self: *@This(), src: Reg) !void {
+            const dst: Reg = if (src == temp_gpr) .rax else src;
+            if (dst != src) try self.asm_.movReg64(dst, src);
+            self.c.gpr_used |= regBit(dst);
+            try self.c.vstack.append(self.c.allocator, .{ .gpr = dst });
+        }
+
+        pub fn emitMemBoundsCheck(self: *@This(), memarg: types.Instr.MemArg, access_width: u64) !void {
+            const addr = self.c.popVVal();
+            const mb = try self.c.emitMemBoundsCheck(addr, memarg, access_width, 0);
+            const base_r = mb.base_reg orelse .r13;
+            if (mb.ea == .rcx and base_r == .rax) {
+                try self.asm_.movReg64(temp_gpr, mb.ea);
+                try self.asm_.movReg64(.rcx, base_r);
+                try self.asm_.movReg64(.rax, temp_gpr);
+            } else if (base_r == .rax) {
+                try self.asm_.movReg64(.rcx, base_r);
+                if (mb.ea != .rax) try self.asm_.movReg64(.rax, mb.ea);
+            } else {
+                if (mb.ea != .rax) try self.asm_.movReg64(.rax, mb.ea);
+                if (base_r != .rcx) try self.asm_.movReg64(.rcx, base_r);
+            }
+            self.c.releaseGpr(mb.ea);
+            if (mb.base_reg) |br| self.c.releaseGpr(br);
+        }
+    };
+}
+
+/// Check if a SIMD instruction is eligible for `optimize_x86_64`, updating
+/// `uses_mem0` for memory-accessing SIMD opcodes.
+pub fn checkSimdEligible(
+    mod: *const types.Module,
+    mem0_usable: bool,
+    instr: types.Instr,
+    uses_mem0: *bool,
+    checkMemFn: anytype,
+) bool {
+    switch (instr.imm) {
+        .simd, .simd_v128, .simd_shuffle, .simd_lane => return true,
+        .simd_memarg => |sm| return checkMemFn(mod, mem0_usable, sm.memarg.memory_index, uses_mem0),
+        .simd_memarg_lane => |sml| return checkMemFn(mod, mem0_usable, sml.memarg.memory_index, uses_mem0),
+        else => return false,
+    }
+}
+
+fn emitBinaryV128(c: anytype, op: simd.Op) !void {
+    const rhs_v = c.popVVal();
+    const lhs_v = c.popVVal();
+    const lhs = try c.materializeV128(lhs_v, 0);
+    const rhs = try c.materializeV128(rhs_v, xmmBit(lhs));
+    switch (op) {
+        .v128_and => try c.asm_.pand(lhs, rhs),
+        .v128_or => try c.asm_.por(lhs, rhs),
+        .v128_xor => try c.asm_.pxor(lhs, rhs),
+        .i8x16_add => try c.asm_.paddb(lhs, rhs),
+        .i8x16_sub => try c.asm_.psubb(lhs, rhs),
+        .i8x16_add_sat_s => try c.asm_.paddsb(lhs, rhs),
+        .i8x16_add_sat_u => try c.asm_.paddusb(lhs, rhs),
+        .i8x16_sub_sat_s => try c.asm_.psubsb(lhs, rhs),
+        .i8x16_sub_sat_u => try c.asm_.psubusb(lhs, rhs),
+        .i8x16_min_s => try c.asm_.pminsb(lhs, rhs),
+        .i8x16_min_u => try c.asm_.pminub(lhs, rhs),
+        .i8x16_max_s => try c.asm_.pmaxsb(lhs, rhs),
+        .i8x16_max_u => try c.asm_.pmaxub(lhs, rhs),
+        .i8x16_avgr_u => try c.asm_.pavgb(lhs, rhs),
+        .i8x16_eq => try c.asm_.pcmpeqb(lhs, rhs),
+        .i8x16_gt_s => try c.asm_.pcmpgtb(lhs, rhs),
+        .i16x8_add => try c.asm_.paddw(lhs, rhs),
+        .i16x8_sub => try c.asm_.psubw(lhs, rhs),
+        .i16x8_mul => try c.asm_.pmullw(lhs, rhs),
+        .i16x8_add_sat_s => try c.asm_.paddsw(lhs, rhs),
+        .i16x8_add_sat_u => try c.asm_.paddusw(lhs, rhs),
+        .i16x8_sub_sat_s => try c.asm_.psubsw(lhs, rhs),
+        .i16x8_sub_sat_u => try c.asm_.psubusw(lhs, rhs),
+        .i16x8_min_s => try c.asm_.pminsw(lhs, rhs),
+        .i16x8_min_u => try c.asm_.pminuw(lhs, rhs),
+        .i16x8_max_s => try c.asm_.pmaxsw(lhs, rhs),
+        .i16x8_max_u => try c.asm_.pmaxuw(lhs, rhs),
+        .i16x8_avgr_u => try c.asm_.pavgw(lhs, rhs),
+        .i16x8_eq => try c.asm_.pcmpeqw(lhs, rhs),
+        .i16x8_gt_s => try c.asm_.pcmpgtw(lhs, rhs),
+        .i32x4_add => try c.asm_.paddd(lhs, rhs),
+        .i32x4_sub => try c.asm_.psubd(lhs, rhs),
+        .i32x4_mul => try c.asm_.pmulld(lhs, rhs),
+        .i32x4_min_s => try c.asm_.pminsd(lhs, rhs),
+        .i32x4_min_u => try c.asm_.pminud(lhs, rhs),
+        .i32x4_max_s => try c.asm_.pmaxsd(lhs, rhs),
+        .i32x4_max_u => try c.asm_.pmaxud(lhs, rhs),
+        .i32x4_eq => try c.asm_.pcmpeqd(lhs, rhs),
+        .i32x4_gt_s => try c.asm_.pcmpgtd(lhs, rhs),
+        .i32x4_dot_i16x8_s => try c.asm_.pmaddwd(lhs, rhs),
+        .i64x2_add => try c.asm_.paddq(lhs, rhs),
+        .i64x2_sub => try c.asm_.psubq(lhs, rhs),
+        .i64x2_eq => try c.asm_.pcmpeqq(lhs, rhs),
+        .i64x2_gt_s => try c.asm_.pcmpgtq(lhs, rhs),
+        .f32x4_add => try c.asm_.addps(lhs, rhs),
+        .f32x4_sub => try c.asm_.subps(lhs, rhs),
+        .f32x4_mul => try c.asm_.mulps(lhs, rhs),
+        .f32x4_div => try c.asm_.divps(lhs, rhs),
+        .f64x2_add => try c.asm_.addpd(lhs, rhs),
+        .f64x2_sub => try c.asm_.subpd(lhs, rhs),
+        .f64x2_mul => try c.asm_.mulpd(lhs, rhs),
+        .f64x2_div => try c.asm_.divpd(lhs, rhs),
+        else => unreachable,
+    }
+    c.releaseXmm(rhs);
+    try c.vstack.append(c.allocator, .{ .v128_xmm = lhs });
+}
+
+/// Compile any WebAssembly fixed-width or relaxed SIMD128 instruction (`0xfd`).
+pub fn compileSimd(c: anytype, instr: types.Instr) !void {
+    const op: simd.Op = switch (instr.imm) {
+        .simd => |o| o,
+        .simd_memarg => |sm| sm.op,
+        .simd_v128 => |sv| sv.op,
+        .simd_shuffle => |ss| ss.op,
+        .simd_lane => |sl| sl.op,
+        .simd_memarg_lane => |sml| sml.op,
+        else => return error.Ineligible,
+    };
+
+    switch (op) {
+        // ---- Pure virtual constant (zero code emitted!) -------------------
+        .v128_const => {
+            try c.vstack.append(c.allocator, .{ .const_v128 = instr.imm.simd_v128.bits });
+        },
+
+        // ---- Register-allocated loads & stores (cached mem0 / multi-mem / mem64) --
+        .v128_load => {
+            const addr = c.popVVal();
+            const mb = try c.emitMemBoundsCheck(addr, instr.imm.simd_memarg.memarg, 16, 0);
+            try c.asm_.loadDqu(temp_xmm, mb.mem);
+            c.releaseGpr(mb.ea);
+            if (mb.base_reg) |br| c.releaseGpr(br);
+            const dst = try c.allocXmm();
+            try c.asm_.movdqa(dst, temp_xmm);
+            try c.vstack.append(c.allocator, .{ .v128_xmm = dst });
+        },
+        .v128_store => {
+            const val = c.popVVal();
+            const addr = c.popVVal();
+            const mb = try c.emitMemBoundsCheck(addr, instr.imm.simd_memarg.memarg, 16, 0);
+            try c.loadV128IntoExactXmm(val, temp_xmm);
+            try c.asm_.storeDqu(mb.mem, temp_xmm);
+            c.releaseGpr(mb.ea);
+            if (mb.base_reg) |br| c.releaseGpr(br);
+        },
+        .v128_load32_zero => {
+            const addr = c.popVVal();
+            const mb = try c.emitMemBoundsCheck(addr, instr.imm.simd_memarg.memarg, 4, 0);
+            try c.asm_.load32(temp_gpr, mb.mem);
+            c.releaseGpr(mb.ea);
+            if (mb.base_reg) |br| c.releaseGpr(br);
+            const dst = try c.allocXmm();
+            try c.asm_.movdFromGpr(dst, temp_gpr);
+            try c.vstack.append(c.allocator, .{ .v128_xmm = dst });
+        },
+        .v128_load64_zero => {
+            const addr = c.popVVal();
+            const mb = try c.emitMemBoundsCheck(addr, instr.imm.simd_memarg.memarg, 8, 0);
+            try c.asm_.load64(temp_gpr, mb.mem);
+            c.releaseGpr(mb.ea);
+            if (mb.base_reg) |br| c.releaseGpr(br);
+            const dst = try c.allocXmm();
+            try c.asm_.movqFromGpr(dst, temp_gpr);
+            try c.vstack.append(c.allocator, .{ .v128_xmm = dst });
+        },
+        .v128_load8_splat => {
+            const addr = c.popVVal();
+            const mb = try c.emitMemBoundsCheck(addr, instr.imm.simd_memarg.memarg, 1, 0);
+            try c.asm_.load8ZeroExt(temp_gpr, mb.mem);
+            c.releaseGpr(mb.ea);
+            if (mb.base_reg) |br| c.releaseGpr(br);
+            const dst = try c.allocXmm();
+            try c.asm_.movdFromGpr(dst, temp_gpr);
+            try c.asm_.pxor(temp_xmm, temp_xmm);
+            try c.asm_.pshufb(dst, temp_xmm);
+            try c.vstack.append(c.allocator, .{ .v128_xmm = dst });
+        },
+        .v128_load16_splat => {
+            const addr = c.popVVal();
+            const mb = try c.emitMemBoundsCheck(addr, instr.imm.simd_memarg.memarg, 2, 0);
+            try c.asm_.load16ZeroExt(temp_gpr, mb.mem);
+            c.releaseGpr(mb.ea);
+            if (mb.base_reg) |br| c.releaseGpr(br);
+            const dst = try c.allocXmm();
+            try c.asm_.movdFromGpr(dst, temp_gpr);
+            try c.asm_.pshuflw(dst, dst, 0);
+            try c.asm_.pshufd(dst, dst, 0);
+            try c.vstack.append(c.allocator, .{ .v128_xmm = dst });
+        },
+        .v128_load32_splat => {
+            const addr = c.popVVal();
+            const mb = try c.emitMemBoundsCheck(addr, instr.imm.simd_memarg.memarg, 4, 0);
+            try c.asm_.load32(temp_gpr, mb.mem);
+            c.releaseGpr(mb.ea);
+            if (mb.base_reg) |br| c.releaseGpr(br);
+            const dst = try c.allocXmm();
+            try c.asm_.movdFromGpr(dst, temp_gpr);
+            try c.asm_.pshufd(dst, dst, 0);
+            try c.vstack.append(c.allocator, .{ .v128_xmm = dst });
+        },
+        .v128_load64_splat => {
+            const addr = c.popVVal();
+            const mb = try c.emitMemBoundsCheck(addr, instr.imm.simd_memarg.memarg, 8, 0);
+            try c.asm_.load64(temp_gpr, mb.mem);
+            c.releaseGpr(mb.ea);
+            if (mb.base_reg) |br| c.releaseGpr(br);
+            const dst = try c.allocXmm();
+            try c.asm_.movqFromGpr(dst, temp_gpr);
+            try c.asm_.punpcklqdq(dst, dst);
+            try c.vstack.append(c.allocator, .{ .v128_xmm = dst });
+        },
+
+        // ---- Register-allocated bitwise & select ops ----------------------
+        .v128_not => {
+            const v = c.popVVal();
+            if (v == .const_v128) {
+                try c.vstack.append(c.allocator, .{ .const_v128 = ~v.const_v128 });
+                return;
+            }
+            const x = try c.materializeV128(v, 0);
+            try c.asm_.pcmpeqd(temp_xmm, temp_xmm);
+            try c.asm_.pxor(x, temp_xmm);
+            try c.vstack.append(c.allocator, .{ .v128_xmm = x });
+        },
+        .v128_andnot => {
+            const rhs_v = c.popVVal();
+            const lhs_v = c.popVVal();
+            const rhs = try c.materializeV128(rhs_v, 0);
+            const lhs = try c.materializeV128(lhs_v, xmmBit(rhs));
+            // x86 PANDN dst, src computes (~dst) & src => (~rhs) & lhs == lhs & ~rhs.
+            try c.asm_.pandn(rhs, lhs);
+            c.releaseXmm(lhs);
+            try c.vstack.append(c.allocator, .{ .v128_xmm = rhs });
+        },
+        .v128_bitselect => {
+            const c_v = c.popVVal();
+            const b_v = c.popVVal();
+            const a_v = c.popVVal();
+            const a = try c.materializeV128(a_v, 0);
+            const b = try c.materializeV128(b_v, xmmBit(a));
+            const mask = try c.materializeV128(c_v, xmmBit(a) | xmmBit(b));
+            try c.asm_.pand(a, mask);
+            try c.asm_.pandn(mask, b);
+            try c.asm_.por(a, mask);
+            c.releaseXmm(b);
+            c.releaseXmm(mask);
+            try c.vstack.append(c.allocator, .{ .v128_xmm = a });
+        },
+        .v128_any_true => {
+            const v = c.popVVal();
+            if (v == .const_v128) {
+                try c.vstack.append(c.allocator, .{ .const_i32 = if (v.const_v128 != 0) 1 else 0 });
+                return;
+            }
+            const x = try c.materializeV128(v, 0);
+            try c.materializeFlags();
+            try c.asm_.ptest(x, x);
+            c.releaseXmm(x);
+            try c.vstack.append(c.allocator, .{ .flags = .ne });
+        },
+
+        // ---- Register-allocated 2-operand vector ALU & FP ops -------------
+        .v128_and,
+        .v128_or,
+        .v128_xor,
+        .i8x16_add,
+        .i8x16_sub,
+        .i8x16_add_sat_s,
+        .i8x16_add_sat_u,
+        .i8x16_sub_sat_s,
+        .i8x16_sub_sat_u,
+        .i8x16_min_s,
+        .i8x16_min_u,
+        .i8x16_max_s,
+        .i8x16_max_u,
+        .i8x16_avgr_u,
+        .i8x16_eq,
+        .i8x16_gt_s,
+        .i16x8_add,
+        .i16x8_sub,
+        .i16x8_mul,
+        .i16x8_add_sat_s,
+        .i16x8_add_sat_u,
+        .i16x8_sub_sat_s,
+        .i16x8_sub_sat_u,
+        .i16x8_min_s,
+        .i16x8_min_u,
+        .i16x8_max_s,
+        .i16x8_max_u,
+        .i16x8_avgr_u,
+        .i16x8_eq,
+        .i16x8_gt_s,
+        .i32x4_add,
+        .i32x4_sub,
+        .i32x4_mul,
+        .i32x4_min_s,
+        .i32x4_min_u,
+        .i32x4_max_s,
+        .i32x4_max_u,
+        .i32x4_eq,
+        .i32x4_gt_s,
+        .i32x4_dot_i16x8_s,
+        .i64x2_add,
+        .i64x2_sub,
+        .i64x2_eq,
+        .i64x2_gt_s,
+        .f32x4_add,
+        .f32x4_sub,
+        .f32x4_mul,
+        .f32x4_div,
+        .f64x2_add,
+        .f64x2_sub,
+        .f64x2_mul,
+        .f64x2_div,
+        => try emitBinaryV128(c, op),
+
+        .f32x4_sqrt => {
+            const v = c.popVVal();
+            const x = try c.materializeV128(v, 0);
+            try c.asm_.sqrtps(x, x);
+            try c.vstack.append(c.allocator, .{ .v128_xmm = x });
+        },
+        .f64x2_sqrt => {
+            const v = c.popVVal();
+            const x = try c.materializeV128(v, 0);
+            try c.asm_.sqrtpd(x, x);
+            try c.vstack.append(c.allocator, .{ .v128_xmm = x });
+        },
+
+        // ---- Register-allocated splats ------------------------------------
+        .i8x16_splat => {
+            const v = c.popVVal();
+            const r = try c.readGpr(v, 0);
+            const dst = try c.allocXmm();
+            try c.asm_.movdFromGpr(dst, r.reg);
+            if (r.owned) c.releaseGpr(r.reg);
+            try c.asm_.pxor(temp_xmm, temp_xmm);
+            try c.asm_.pshufb(dst, temp_xmm);
+            try c.vstack.append(c.allocator, .{ .v128_xmm = dst });
+        },
+        .i16x8_splat => {
+            const v = c.popVVal();
+            const r = try c.readGpr(v, 0);
+            const dst = try c.allocXmm();
+            try c.asm_.movdFromGpr(dst, r.reg);
+            if (r.owned) c.releaseGpr(r.reg);
+            try c.asm_.pshuflw(dst, dst, 0);
+            try c.asm_.pshufd(dst, dst, 0);
+            try c.vstack.append(c.allocator, .{ .v128_xmm = dst });
+        },
+        .i32x4_splat => {
+            const v = c.popVVal();
+            const r = try c.readGpr(v, 0);
+            const dst = try c.allocXmm();
+            try c.asm_.movdFromGpr(dst, r.reg);
+            if (r.owned) c.releaseGpr(r.reg);
+            try c.asm_.pshufd(dst, dst, 0);
+            try c.vstack.append(c.allocator, .{ .v128_xmm = dst });
+        },
+        .i64x2_splat => {
+            const v = c.popVVal();
+            const r = try c.readGpr(v, 0);
+            const dst = try c.allocXmm();
+            try c.asm_.movqFromGpr(dst, r.reg);
+            if (r.owned) c.releaseGpr(r.reg);
+            try c.asm_.punpcklqdq(dst, dst);
+            try c.vstack.append(c.allocator, .{ .v128_xmm = dst });
+        },
+        .f32x4_splat => {
+            const v = c.popVVal();
+            const dst = try c.materializeXmm(v, false, 0);
+            try c.asm_.pshufd(dst, dst, 0);
+            try c.vstack.append(c.allocator, .{ .v128_xmm = dst });
+        },
+        .f64x2_splat => {
+            const v = c.popVVal();
+            const dst = try c.materializeXmm(v, true, 0);
+            try c.asm_.punpcklqdq(dst, dst);
+            try c.vstack.append(c.allocator, .{ .v128_xmm = dst });
+        },
+
+        // ---- Register-allocated bitmasks & lane extract/replace -----------
+        .i8x16_bitmask => {
+            const v = c.popVVal();
+            const x = try c.materializeV128(v, 0);
+            const dst = try c.allocGpr();
+            try c.asm_.pmovmskb(dst, x);
+            c.releaseXmm(x);
+            try c.vstack.append(c.allocator, .{ .gpr = dst });
+        },
+        .i32x4_bitmask => {
+            const v = c.popVVal();
+            const x = try c.materializeV128(v, 0);
+            const dst = try c.allocGpr();
+            try c.asm_.movmskps(dst, x);
+            c.releaseXmm(x);
+            try c.vstack.append(c.allocator, .{ .gpr = dst });
+        },
+        .i64x2_bitmask => {
+            const v = c.popVVal();
+            const x = try c.materializeV128(v, 0);
+            const dst = try c.allocGpr();
+            try c.asm_.movmskpd(dst, x);
+            c.releaseXmm(x);
+            try c.vstack.append(c.allocator, .{ .gpr = dst });
+        },
+        .i32x4_extract_lane => {
+            const v = c.popVVal();
+            const x = try c.materializeV128(v, 0);
+            const dst = try c.allocGpr();
+            const lane = instr.imm.simd_lane.lane;
+            if (lane == 0) {
+                try c.asm_.movdToGpr(dst, x);
+            } else {
+                try c.asm_.pextrd(dst, x, lane);
+            }
+            c.releaseXmm(x);
+            try c.vstack.append(c.allocator, .{ .gpr = dst });
+        },
+        .i64x2_extract_lane => {
+            const v = c.popVVal();
+            const x = try c.materializeV128(v, 0);
+            const dst = try c.allocGpr();
+            const lane = instr.imm.simd_lane.lane;
+            if (lane == 0) {
+                try c.asm_.movqToGpr(dst, x);
+            } else {
+                try c.asm_.pextrq(dst, x, lane);
+            }
+            c.releaseXmm(x);
+            try c.vstack.append(c.allocator, .{ .gpr = dst });
+        },
+        .i32x4_replace_lane => {
+            const scalar_v = c.popVVal();
+            const vec_v = c.popVVal();
+            const x = try c.materializeV128(vec_v, 0);
+            const r = try c.readGpr(scalar_v, 0);
+            try c.asm_.pinsrd(x, r.reg, instr.imm.simd_lane.lane);
+            if (r.owned) c.releaseGpr(r.reg);
+            try c.vstack.append(c.allocator, .{ .v128_xmm = x });
+        },
+        .i64x2_replace_lane => {
+            const scalar_v = c.popVVal();
+            const vec_v = c.popVVal();
+            const x = try c.materializeV128(vec_v, 0);
+            const r = try c.readGpr(scalar_v, 0);
+            try c.asm_.pinsrq(x, r.reg, instr.imm.simd_lane.lane);
+            if (r.owned) c.releaseGpr(r.reg);
+            try c.vstack.append(c.allocator, .{ .v128_xmm = x });
+        },
+
+        // ---- Full 256-opcode SIMD128 + Relaxed SIMD coverage --------------
+        else => {
+            try c.spillAll();
+            var adapter = SimdFallbackAdapter(@TypeOf(c)){
+                .c = c,
+                .asm_ = &c.asm_,
+            };
+            baseline_simd.compileSimd(&adapter, instr) catch |err| switch (err) {
+                error.UnsupportedOpcode => return error.Ineligible,
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NoSpace => return error.NoSpace,
+                error.CodeTooLarge => return error.CodeTooLarge,
+                else => return error.Ineligible,
+            };
+        },
+    }
+}

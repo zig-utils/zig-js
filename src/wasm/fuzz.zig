@@ -1043,7 +1043,7 @@ test "wasm x86-64 3-ABI fuzz: 60 seeded scalar, multi-memory64, atomic & SIMD128
 
         // mem0 is usable iff mem0 exists, is 32-bit, and is unshared.
         const mem0_usable = mod.mems.len > 0 and mod.mems[0].address == .i32 and !mod.mems[0].shared;
-        const opt_expected = kind != 3; // SIMD128 runs via baseline_x86_64_simd; scalar/mem64/atomic optimize 100%!
+        const opt_expected = true; // All 4 families (scalar, mem64, atomic, AND SIMD128) optimize 100%!
 
         for (x64_abis) |abi| {
             const mits: backend_contract.MitigationPolicy = if (abi == .linux_x86_64) .{ .x86_cet_ibt = true } else .{};

@@ -268,18 +268,18 @@ pub fn compileAtomic(c: anytype, instr: types.Instr) !void {
             try c.emitTrapIfCond(.ne, .unaligned_atomic);
             if (res.base_reg) |br| c.releaseGpr(br);
 
-            try c.asm_.store64(opt_x64.slotMem(tmp_base + 2), res.ea);
+            try c.asm_.store64(c.slotMem(tmp_base + 2), res.ea);
             c.releaseGpr(res.ea);
 
             const cnt_r = try c.materializeGpr(count_v, 0);
             try c.asm_.movReg32(cnt_r, cnt_r);
-            try c.asm_.store64(opt_x64.slotMem(tmp_base + 3), cnt_r);
+            try c.asm_.store64(c.slotMem(tmp_base + 3), cnt_r);
             c.releaseGpr(cnt_r);
 
             try c.spillAll();
-            try c.asm_.store64(opt_x64.slotMem(tmp_base + 0), .rbx);
+            try c.asm_.store64(c.slotMem(tmp_base + 0), .rbx);
             try c.asm_.movImm32(.rax, memarg.memory_index);
-            try c.asm_.store64(opt_x64.slotMem(tmp_base + 1), .rax);
+            try c.asm_.store64(c.slotMem(tmp_base + 1), .rax);
             try c.emitHostCallFromSlots("atomic_notify_fn", tmp_base, 4);
             try c.asm_.aluImm32(.cmp, .rax, -1);
             try c.emitTrapIfCond(.e, .external_error);
@@ -301,24 +301,24 @@ pub fn compileAtomic(c: anytype, instr: types.Instr) !void {
             try c.emitTrapIfCond(.ne, .unaligned_atomic);
             if (res.base_reg) |br| c.releaseGpr(br);
 
-            try c.asm_.store64(opt_x64.slotMem(tmp_base + 2), res.ea);
+            try c.asm_.store64(c.slotMem(tmp_base + 2), res.ea);
             c.releaseGpr(res.ea);
 
             const exp_r = try c.materializeGpr(exp_v, vvalGprMask(timeout_v));
             if (op.shape() == .wait32) try c.asm_.movReg32(exp_r, exp_r);
-            try c.asm_.store64(opt_x64.slotMem(tmp_base + 3), exp_r);
+            try c.asm_.store64(c.slotMem(tmp_base + 3), exp_r);
             c.releaseGpr(exp_r);
 
             const to_r = try c.materializeGpr(timeout_v, 0);
-            try c.asm_.store64(opt_x64.slotMem(tmp_base + 4), to_r);
+            try c.asm_.store64(c.slotMem(tmp_base + 4), to_r);
             c.releaseGpr(to_r);
 
             try c.spillAll();
-            try c.asm_.store64(opt_x64.slotMem(tmp_base + 0), .rbx);
+            try c.asm_.store64(c.slotMem(tmp_base + 0), .rbx);
             try c.asm_.movImm32(.rax, memarg.memory_index);
-            try c.asm_.store64(opt_x64.slotMem(tmp_base + 1), .rax);
+            try c.asm_.store64(c.slotMem(tmp_base + 1), .rax);
             try c.asm_.movImm32(.rax, if (op.shape() == .wait64) 1 else 0);
-            try c.asm_.store64(opt_x64.slotMem(tmp_base + 5), .rax);
+            try c.asm_.store64(c.slotMem(tmp_base + 5), .rax);
             try c.emitHostCallFromSlots("atomic_wait_fn", tmp_base, 6);
             try c.asm_.aluImm32(.cmp, .rax, 2);
             try c.emitTrapIfCond(.a, .external_error);
