@@ -1085,7 +1085,10 @@ pub const Assembler = struct {
     pub fn pmullw(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xd5, dst, src); }
     pub fn pmulld(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x40, dst, src); }
     pub fn pmuludq(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xf4, dst, src); }
+    pub fn pmuldq(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x28, dst, src); }
+    pub fn pmulhrsw(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x0b, dst, src); }
     pub fn pmaddwd(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xf5, dst, src); }
+    pub fn pmaddubsw(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x04, dst, src); }
     pub fn pminsb(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSse38RegReg(0x38, dst, src); }
     pub fn pminub(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xda, dst, src); }
     pub fn pminsw(self: *Assembler, dst: Xmm, src: Xmm) EmitError!void { try self.emitSseRegReg(0x66, 0xea, dst, src); }
@@ -1453,6 +1456,9 @@ test "x86-64: Intel SDM Vol. 2 byte-exact SSSE3/SSE4.1/SSE4.2 SIMD128 encodings 
     try a.cmpps(.xmm0, .xmm1, 1); // 0F C2 C1 01
     try a.roundps(.xmm0, .xmm1, .ceil); // 66 0F 3A 08 C1 0A
     try a.roundpd(.xmm2, .xmm3, .trunc); // 66 0F 3A 09 D3 0B
+    try a.pmaddubsw(.xmm0, .xmm1); // 66 0F 38 04 C1
+    try a.pmulhrsw(.xmm1, .xmm2); // 66 0F 38 0B CA
+    try a.pmuldq(.xmm2, .xmm3); // 66 0F 38 28 D3
 
     try std.testing.expectEqualSlices(u8, &.{
         0x66, 0x0f, 0x38, 0x00, 0xc1,
@@ -1472,5 +1478,8 @@ test "x86-64: Intel SDM Vol. 2 byte-exact SSSE3/SSE4.1/SSE4.2 SIMD128 encodings 
         0x0f, 0xc2, 0xc1, 0x01,
         0x66, 0x0f, 0x3a, 0x08, 0xc1, 0x0a,
         0x66, 0x0f, 0x3a, 0x09, 0xd3, 0x0b,
+        0x66, 0x0f, 0x38, 0x04, 0xc1,
+        0x66, 0x0f, 0x38, 0x0b, 0xca,
+        0x66, 0x0f, 0x38, 0x28, 0xd3,
     }, a.bytes());
 }

@@ -886,6 +886,435 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
             try c.asm_.cvtps2pd(.xmm0, .xmm0);
             try c.pushV128(.xmm0);
         },
-        else => return error.UnsupportedOpcode,
+
+        // ---- Remaining fixed-width SIMD128 ops (#1186) -------------------
+
+        // i8x16.popcnt via SSSE3 PSHUFB nibble lookup table.
+        .i8x16_popcnt => {
+            try c.popV128(.xmm0);
+            // Low-nibble popcnt LUT: [0,1,1,2, 1,2,2,3, 1,2,2,3, 2,3,3,4]
+            try emitLoadV128Imm(c, .xmm1, 0x0403_0302_0302_0201_0302_0201_0201_0100);
+            try emitSplatByteImm(c, .xmm2, 0x0f);
+            try c.asm_.movdqa(.xmm3, .xmm0);
+            try c.asm_.pand(.xmm3, .xmm2); // low nibbles
+            try c.asm_.psrlwImm(.xmm0, 4);
+            try c.asm_.pand(.xmm0, .xmm2); // high nibbles
+            try c.asm_.movdqa(.xmm4, .xmm1);
+            try c.asm_.pshufb(.xmm4, .xmm3); // popcnt(lo)
+            try c.asm_.pshufb(.xmm1, .xmm0); // popcnt(hi)
+            try c.asm_.paddb(.xmm1, .xmm4);
+            try c.pushV128(.xmm1);
+        },
+
+        // i8x16 shifts: split even/odd bytes into i16x8, shift, recombine.
+        .i8x16_shl => {
+            try c.pop64(.rax);
+            try c.asm_.aluImm32(.and_, .rax, 7);
+            try c.popV128(.xmm0);
+            try c.asm_.movqFromGpr(.xmm3, .rax);
+            // Even bytes (low byte of each i16)
+            try c.asm_.movdqa(.xmm1, .xmm0);
+            try c.asm_.psllwImm(.xmm1, 8);
+            try c.asm_.psrlwImm(.xmm1, 8);
+            try c.asm_.psllwReg(.xmm1, .xmm3);
+            try c.asm_.psllwImm(.xmm1, 8);
+            try c.asm_.psrlwImm(.xmm1, 8);
+            // Odd bytes (high byte of each i16)
+            try c.asm_.movdqa(.xmm2, .xmm0);
+            try c.asm_.psrlwImm(.xmm2, 8);
+            try c.asm_.psllwReg(.xmm2, .xmm3);
+            try c.asm_.psllwImm(.xmm2, 8);
+            try c.asm_.por(.xmm1, .xmm2);
+            try c.pushV128(.xmm1);
+        },
+        .i8x16_shr_u => {
+            try c.pop64(.rax);
+            try c.asm_.aluImm32(.and_, .rax, 7);
+            try c.popV128(.xmm0);
+            try c.asm_.movqFromGpr(.xmm3, .rax);
+            // Even bytes
+            try c.asm_.movdqa(.xmm1, .xmm0);
+            try c.asm_.psllwImm(.xmm1, 8);
+            try c.asm_.psrlwImm(.xmm1, 8);
+            try c.asm_.psrlwReg(.xmm1, .xmm3);
+            // Odd bytes
+            try c.asm_.movdqa(.xmm2, .xmm0);
+            try c.asm_.psrlwImm(.xmm2, 8);
+            try c.asm_.psrlwReg(.xmm2, .xmm3);
+            try c.asm_.psllwImm(.xmm2, 8);
+            try c.asm_.por(.xmm1, .xmm2);
+            try c.pushV128(.xmm1);
+        },
+        .i8x16_shr_s => {
+            try c.pop64(.rax);
+            try c.asm_.aluImm32(.and_, .rax, 7);
+            try c.popV128(.xmm0);
+            try c.asm_.movqFromGpr(.xmm3, .rax);
+            // Even bytes: sign-extend byte -> i16, arithmetic shift, mask low byte
+            try c.asm_.movdqa(.xmm1, .xmm0);
+            try c.asm_.psllwImm(.xmm1, 8);
+            try c.asm_.psrawImm(.xmm1, 8);
+            try c.asm_.psrawReg(.xmm1, .xmm3);
+            try c.asm_.psllwImm(.xmm1, 8);
+            try c.asm_.psrlwImm(.xmm1, 8);
+            // Odd bytes: sign-extend high byte -> i16, arithmetic shift, place in high byte
+            try c.asm_.movdqa(.xmm2, .xmm0);
+            try c.asm_.psrawImm(.xmm2, 8);
+            try c.asm_.psrawReg(.xmm2, .xmm3);
+            try c.asm_.psllwImm(.xmm2, 8);
+            try c.asm_.por(.xmm1, .xmm2);
+            try c.pushV128(.xmm1);
+        },
+
+        // i64x2.shr_s: SSE2 lacks PSRAQ; use scalar 64-bit SAR on both lanes.
+        .i64x2_shr_s => {
+            try c.pop64(.rcx);
+            try c.asm_.aluImm32(.and_, .rcx, 63);
+            try c.popV128(.xmm0);
+            try c.asm_.movqToGpr(.rax, .xmm0);
+            try c.asm_.pextrq(.rdx, .xmm0, 1);
+            try c.asm_.shiftCl64(.sar, .rax);
+            try c.asm_.shiftCl64(.sar, .rdx);
+            try c.asm_.movqFromGpr(.xmm0, .rax);
+            try c.asm_.pinsrq(.xmm0, .rdx, 1);
+            try c.pushV128(.xmm0);
+        },
+
+        // Pairwise extending integer adds
+        .i16x8_extadd_pairwise_i8x16_u => {
+            try c.popV128(.xmm0);
+            try emitSplatByteImm(c, .xmm1, 1);
+            try c.asm_.pmaddubsw(.xmm0, .xmm1);
+            try c.pushV128(.xmm0);
+        },
+        .i16x8_extadd_pairwise_i8x16_s => {
+            try c.popV128(.xmm0);
+            try emitSplatByteImm(c, .xmm1, 1);
+            try c.asm_.pmaddubsw(.xmm1, .xmm0);
+            try c.pushV128(.xmm1);
+        },
+        .i32x4_extadd_pairwise_i16x8_s => {
+            try c.popV128(.xmm0);
+            try emitSplat32Imm(c, .xmm1, 0x0001_0001);
+            try c.asm_.pmaddwd(.xmm0, .xmm1);
+            try c.pushV128(.xmm0);
+        },
+        .i32x4_extadd_pairwise_i16x8_u => {
+            // Bias unsigned i16 by 0x8000 -> signed i16, pmaddwd by 1, add 65536.
+            try c.popV128(.xmm0);
+            try emitSplat32Imm(c, .xmm1, 0x8000_8000);
+            try c.asm_.pxor(.xmm0, .xmm1);
+            try emitSplat32Imm(c, .xmm1, 0x0001_0001);
+            try c.asm_.pmaddwd(.xmm0, .xmm1);
+            try emitSplat32Imm(c, .xmm1, 0x0001_0000);
+            try c.asm_.paddd(.xmm0, .xmm1);
+            try c.pushV128(.xmm0);
+        },
+
+        // i16x8.q15mulr_sat_s: pmulhrsw produces 0x8000 iff both lanes are -32768;
+        // XORing 0x8000 with 0xFFFF saturates it to 0x7FFF.
+        .i16x8_q15mulr_sat_s => {
+            try c.popV128(.xmm1);
+            try c.popV128(.xmm0);
+            try c.asm_.pmulhrsw(.xmm0, .xmm1);
+            try emitSplat32Imm(c, .xmm2, 0x8000_8000);
+            try c.asm_.pcmpeqw(.xmm2, .xmm0);
+            try c.asm_.pxor(.xmm0, .xmm2);
+            try c.pushV128(.xmm0);
+        },
+
+        // Extending integer multiplies (12 variants)
+        .i16x8_extmul_low_i8x16_s,
+        .i16x8_extmul_high_i8x16_s,
+        .i16x8_extmul_low_i8x16_u,
+        .i16x8_extmul_high_i8x16_u,
+        => {
+            try c.popV128(.xmm1);
+            try c.popV128(.xmm0);
+            if (op == .i16x8_extmul_high_i8x16_s or op == .i16x8_extmul_high_i8x16_u) {
+                try c.asm_.psrldqImm(.xmm0, 8);
+                try c.asm_.psrldqImm(.xmm1, 8);
+            }
+            if (op == .i16x8_extmul_low_i8x16_s or op == .i16x8_extmul_high_i8x16_s) {
+                try c.asm_.pmovsxbw(.xmm0, .xmm0);
+                try c.asm_.pmovsxbw(.xmm1, .xmm1);
+            } else {
+                try c.asm_.pmovzxbw(.xmm0, .xmm0);
+                try c.asm_.pmovzxbw(.xmm1, .xmm1);
+            }
+            try c.asm_.pmullw(.xmm0, .xmm1);
+            try c.pushV128(.xmm0);
+        },
+        .i32x4_extmul_low_i16x8_s,
+        .i32x4_extmul_high_i16x8_s,
+        .i32x4_extmul_low_i16x8_u,
+        .i32x4_extmul_high_i16x8_u,
+        => {
+            try c.popV128(.xmm1);
+            try c.popV128(.xmm0);
+            if (op == .i32x4_extmul_high_i16x8_s or op == .i32x4_extmul_high_i16x8_u) {
+                try c.asm_.psrldqImm(.xmm0, 8);
+                try c.asm_.psrldqImm(.xmm1, 8);
+            }
+            if (op == .i32x4_extmul_low_i16x8_s or op == .i32x4_extmul_high_i16x8_s) {
+                try c.asm_.pmovsxwd(.xmm0, .xmm0);
+                try c.asm_.pmovsxwd(.xmm1, .xmm1);
+            } else {
+                try c.asm_.pmovzxwd(.xmm0, .xmm0);
+                try c.asm_.pmovzxwd(.xmm1, .xmm1);
+            }
+            try c.asm_.pmulld(.xmm0, .xmm1);
+            try c.pushV128(.xmm0);
+        },
+        .i64x2_extmul_low_i32x4_s,
+        .i64x2_extmul_high_i32x4_s,
+        .i64x2_extmul_low_i32x4_u,
+        .i64x2_extmul_high_i32x4_u,
+        => {
+            try c.popV128(.xmm1);
+            try c.popV128(.xmm0);
+            if (op == .i64x2_extmul_high_i32x4_s or op == .i64x2_extmul_high_i32x4_u) {
+                try c.asm_.psrldqImm(.xmm0, 8);
+                try c.asm_.psrldqImm(.xmm1, 8);
+            }
+            // Spread low two 32-bit lanes into even dword positions [0, 0, 1, 1] (0x50).
+            try c.asm_.pshufd(.xmm0, .xmm0, 0x50);
+            try c.asm_.pshufd(.xmm1, .xmm1, 0x50);
+            if (op == .i64x2_extmul_low_i32x4_s or op == .i64x2_extmul_high_i32x4_s) {
+                try c.asm_.pmuldq(.xmm0, .xmm1);
+            } else {
+                try c.asm_.pmuludq(.xmm0, .xmm1);
+            }
+            try c.pushV128(.xmm0);
+        },
+
+        // IEEE-754 Wasm f32x4.min/max & f64x2.min/max (exact -0/+0 and NaN propagation)
+        .f32x4_min, .f32x4_max => {
+            try c.popV128(.xmm1); // b
+            try c.popV128(.xmm0); // a
+            try c.asm_.movdqa(.xmm4, .xmm0);
+            try c.asm_.cmpps(.xmm4, .xmm1, 3); // UNORD mask: all-1s if either is NaN
+            try c.asm_.movdqa(.xmm2, .xmm0);
+            try c.asm_.movdqa(.xmm3, .xmm1);
+            if (op == .f32x4_min) {
+                try c.asm_.minps(.xmm2, .xmm1);
+                try c.asm_.minps(.xmm3, .xmm0);
+                try c.asm_.por(.xmm2, .xmm3); // min(-0,+0) = -0
+            } else {
+                try c.asm_.maxps(.xmm2, .xmm1);
+                try c.asm_.maxps(.xmm3, .xmm0);
+                try c.asm_.pand(.xmm2, .xmm3); // max(-0,+0) = +0
+            }
+            try emitSplat32Imm(c, .xmm5, 0x7fc0_0000); // canonical f32 qNaN
+            try c.asm_.pand(.xmm5, .xmm4);
+            try c.asm_.pandn(.xmm4, .xmm2);
+            try c.asm_.por(.xmm4, .xmm5);
+            try c.pushV128(.xmm4);
+        },
+        .f64x2_min, .f64x2_max => {
+            try c.popV128(.xmm1); // b
+            try c.popV128(.xmm0); // a
+            try c.asm_.movdqa(.xmm4, .xmm0);
+            try c.asm_.cmppd(.xmm4, .xmm1, 3); // UNORD mask
+            try c.asm_.movdqa(.xmm2, .xmm0);
+            try c.asm_.movdqa(.xmm3, .xmm1);
+            if (op == .f64x2_min) {
+                try c.asm_.minpd(.xmm2, .xmm1);
+                try c.asm_.minpd(.xmm3, .xmm0);
+                try c.asm_.por(.xmm2, .xmm3);
+            } else {
+                try c.asm_.maxpd(.xmm2, .xmm1);
+                try c.asm_.maxpd(.xmm3, .xmm0);
+                try c.asm_.pand(.xmm2, .xmm3);
+            }
+            try emitSplat64Imm(c, .xmm5, 0x7ff8_0000_0000_0000); // canonical f64 qNaN
+            try c.asm_.pand(.xmm5, .xmm4);
+            try c.asm_.pandn(.xmm4, .xmm2);
+            try c.asm_.por(.xmm4, .xmm5);
+            try c.pushV128(.xmm4);
+        },
+
+        // Saturating float -> int & unsigned int -> float conversions
+        .i32x4_trunc_sat_f32x4_s, .i32x4_relaxed_trunc_f32x4_s => {
+            try c.popV128(.xmm0);
+            try c.asm_.movdqa(.xmm1, .xmm0);
+            try c.asm_.cmpps(.xmm1, .xmm1, 0); // EQ: all-1s iff not NaN
+            try c.asm_.pand(.xmm0, .xmm1); // NaN -> +0.0
+            try emitSplat32Imm(c, .xmm2, 0x4f00_0000); // 2147483648.0f (2^31)
+            try c.asm_.movdqa(.xmm3, .xmm0);
+            try c.asm_.cmpps(.xmm3, .xmm2, 5); // NLT: all-1s iff x >= 2^31
+            try c.asm_.cvttps2dq(.xmm0, .xmm0);
+            try c.asm_.pxor(.xmm0, .xmm3); // 0x80000000 ^ 0xFFFFFFFF = INT32_MAX
+            try c.pushV128(.xmm0);
+        },
+        .i32x4_trunc_sat_f32x4_u, .i32x4_relaxed_trunc_f32x4_u => {
+            try c.popV128(.xmm0);
+            try c.asm_.pxor(.xmm1, .xmm1);
+            try c.asm_.maxps(.xmm0, .xmm1); // NaN & < 0 -> +0.0
+            try emitSplat32Imm(c, .xmm1, 0x4f00_0000); // 2^31
+            try emitSplat32Imm(c, .xmm2, 0x4f80_0000); // 2^32
+            try c.asm_.movdqa(.xmm3, .xmm0);
+            try c.asm_.cmpps(.xmm3, .xmm2, 5); // ovf: x >= 2^32
+            try c.asm_.movdqa(.xmm4, .xmm0);
+            try c.asm_.subps(.xmm4, .xmm1); // x - 2^31
+            try c.asm_.movdqa(.xmm5, .xmm0);
+            try c.asm_.cmpps(.xmm5, .xmm1, 5); // ge_2p31: x >= 2^31
+            try c.asm_.cvttps2dq(.xmm0, .xmm0);
+            try c.asm_.cvttps2dq(.xmm4, .xmm4);
+            try emitSplat32Imm(c, .xmm1, 0x8000_0000);
+            try c.asm_.pxor(.xmm4, .xmm1); // add 2^31 back
+            try c.asm_.pand(.xmm4, .xmm5);
+            try c.asm_.pandn(.xmm5, .xmm0);
+            try c.asm_.por(.xmm4, .xmm5);
+            try c.asm_.por(.xmm4, .xmm3); // saturate >= 2^32 to 0xFFFFFFFF
+            try c.pushV128(.xmm4);
+        },
+        .i32x4_trunc_sat_f64x2_s_zero, .i32x4_relaxed_trunc_f64x2_s_zero => {
+            try c.popV128(.xmm0);
+            try c.asm_.movdqa(.xmm1, .xmm0);
+            try c.asm_.cmppd(.xmm1, .xmm1, 0); // EQ: not NaN
+            try c.asm_.pand(.xmm0, .xmm1); // NaN -> +0.0
+            try emitSplat64Imm(c, .xmm2, 0x41df_ffff_ffc0_0000); // 2147483647.0
+            try c.asm_.minpd(.xmm0, .xmm2);
+            try emitSplat64Imm(c, .xmm2, 0xc1e0_0000_0000_0000); // -2147483648.0
+            try c.asm_.maxpd(.xmm0, .xmm2);
+            try c.asm_.cvttpd2dq(.xmm0, .xmm0); // automatically zeros upper 64 bits
+            try c.pushV128(.xmm0);
+        },
+        .i32x4_trunc_sat_f64x2_u_zero, .i32x4_relaxed_trunc_f64x2_u_zero => {
+            try c.popV128(.xmm0);
+            try c.asm_.pxor(.xmm1, .xmm1);
+            try c.asm_.maxpd(.xmm0, .xmm1); // NaN & < 0 -> +0.0
+            try emitSplat64Imm(c, .xmm2, 0x41ef_ffff_ffe0_0000); // 4294967295.0
+            try c.asm_.minpd(.xmm0, .xmm2);
+            try c.asm_.roundpd(.xmm0, .xmm0, .trunc);
+            try emitSplat64Imm(c, .xmm2, 0x41e0_0000_0000_0000); // 2147483648.0 (2^31)
+            try c.asm_.subpd(.xmm0, .xmm2); // in [-2^31, 2^31 - 1]
+            try c.asm_.cvttpd2dq(.xmm0, .xmm0); // upper 64 bits zeroed
+            try emitLoadV128Imm(c, .xmm1, 0x0000_0000_0000_0000_8000_0000_8000_0000);
+            try c.asm_.pxor(.xmm0, .xmm1); // unbias low two i32 lanes
+            try c.pushV128(.xmm0);
+        },
+        .f32x4_convert_i32x4_u => {
+            // Split u32 into exact 16-bit hi/lo halves so only one IEEE rounding occurs.
+            try c.popV128(.xmm0);
+            try c.asm_.movdqa(.xmm1, .xmm0);
+            try c.asm_.psrldImm(.xmm1, 16);
+            try emitSplat32Imm(c, .xmm2, 0x0000_ffff);
+            try c.asm_.pand(.xmm0, .xmm2);
+            try c.asm_.cvtdq2ps(.xmm0, .xmm0);
+            try c.asm_.cvtdq2ps(.xmm1, .xmm1);
+            try emitSplat32Imm(c, .xmm2, 0x4780_0000); // 65536.0f
+            try c.asm_.mulps(.xmm1, .xmm2);
+            try c.asm_.addps(.xmm0, .xmm1);
+            try c.pushV128(.xmm0);
+        },
+        .f64x2_convert_low_i32x4_u => {
+            // Exact 2^52 IEEE-754 double bias trick: (2^52 | u32) - 2^52.
+            try c.popV128(.xmm0);
+            try c.asm_.pmovzxdq(.xmm0, .xmm0);
+            try emitSplat64Imm(c, .xmm1, 0x4330_0000_0000_0000); // 2^52
+            try c.asm_.por(.xmm0, .xmm1);
+            try c.asm_.subpd(.xmm0, .xmm1);
+            try c.pushV128(.xmm0);
+        },
+
+        // ---- Relaxed SIMD ops (#1186) ------------------------------------
+        .i8x16_relaxed_swizzle => {
+            try c.popV128(.xmm1);
+            try c.popV128(.xmm0);
+            try c.asm_.pshufb(.xmm0, .xmm1);
+            try c.pushV128(.xmm0);
+        },
+        .f32x4_relaxed_madd => {
+            try c.popV128(.xmm2); // c
+            try c.popV128(.xmm1); // b
+            try c.popV128(.xmm0); // a
+            try c.asm_.mulps(.xmm0, .xmm1);
+            try c.asm_.addps(.xmm0, .xmm2);
+            try c.pushV128(.xmm0);
+        },
+        .f32x4_relaxed_nmadd => {
+            try c.popV128(.xmm2); // c
+            try c.popV128(.xmm1); // b
+            try c.popV128(.xmm0); // a
+            try c.asm_.mulps(.xmm0, .xmm1);
+            try c.asm_.subps(.xmm2, .xmm0);
+            try c.pushV128(.xmm2);
+        },
+        .f64x2_relaxed_madd => {
+            try c.popV128(.xmm2); // c
+            try c.popV128(.xmm1); // b
+            try c.popV128(.xmm0); // a
+            try c.asm_.mulpd(.xmm0, .xmm1);
+            try c.asm_.addpd(.xmm0, .xmm2);
+            try c.pushV128(.xmm0);
+        },
+        .f64x2_relaxed_nmadd => {
+            try c.popV128(.xmm2); // c
+            try c.popV128(.xmm1); // b
+            try c.popV128(.xmm0); // a
+            try c.asm_.mulpd(.xmm0, .xmm1);
+            try c.asm_.subpd(.xmm2, .xmm0);
+            try c.pushV128(.xmm2);
+        },
+        .i8x16_relaxed_laneselect,
+        .i16x8_relaxed_laneselect,
+        .i32x4_relaxed_laneselect,
+        .i64x2_relaxed_laneselect,
+        => {
+            // pblendvb uses implicit xmm0 byte-MSB mask: dst = (msb ? src : dst).
+            try c.popV128(.xmm0); // mask
+            try c.popV128(.xmm2); // right (selected when MSB == 0)
+            try c.popV128(.xmm1); // left (selected when MSB == 1)
+            try c.asm_.pblendvb(.xmm2, .xmm1);
+            try c.pushV128(.xmm2);
+        },
+        .f32x4_relaxed_min => {
+            try c.popV128(.xmm1);
+            try c.popV128(.xmm0);
+            try c.asm_.minps(.xmm0, .xmm1);
+            try c.pushV128(.xmm0);
+        },
+        .f32x4_relaxed_max => {
+            try c.popV128(.xmm1);
+            try c.popV128(.xmm0);
+            try c.asm_.maxps(.xmm0, .xmm1);
+            try c.pushV128(.xmm0);
+        },
+        .f64x2_relaxed_min => {
+            try c.popV128(.xmm1);
+            try c.popV128(.xmm0);
+            try c.asm_.minpd(.xmm0, .xmm1);
+            try c.pushV128(.xmm0);
+        },
+        .f64x2_relaxed_max => {
+            try c.popV128(.xmm1);
+            try c.popV128(.xmm0);
+            try c.asm_.maxpd(.xmm0, .xmm1);
+            try c.pushV128(.xmm0);
+        },
+        .i16x8_relaxed_q15mulr_s => {
+            try c.popV128(.xmm1);
+            try c.popV128(.xmm0);
+            try c.asm_.pmulhrsw(.xmm0, .xmm1);
+            try c.pushV128(.xmm0);
+        },
+        .i16x8_relaxed_dot_i8x16_i7x16_s => {
+            try c.popV128(.xmm1); // i7x16 (non-negative bytes -> unsigned operand)
+            try c.popV128(.xmm0); // i8x16 (signed operand)
+            try c.asm_.pmaddubsw(.xmm1, .xmm0);
+            try c.pushV128(.xmm1);
+        },
+        .i32x4_relaxed_dot_i8x16_i7x16_add_s => {
+            try c.popV128(.xmm2); // i32x4 accumulator
+            try c.popV128(.xmm1); // i7x16
+            try c.popV128(.xmm0); // i8x16
+            try c.asm_.pmaddubsw(.xmm1, .xmm0);
+            try emitSplat32Imm(c, .xmm3, 0x0001_0001);
+            try c.asm_.pmaddwd(.xmm1, .xmm3);
+            try c.asm_.paddd(.xmm1, .xmm2);
+            try c.pushV128(.xmm1);
+        },
     }
 }

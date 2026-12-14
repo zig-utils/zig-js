@@ -2767,3 +2767,171 @@ test "wasm baseline_x86_64: SIMD128 v128 lowering across 3 x86-64 ABIs and 5-tar
         try std.testing.expect(zjsb.len > 64);
     }
 }
+
+test "wasm baseline_x86_64: 100% fixed-width & relaxed SIMD128 parity across 3 x86-64 ABIs (#1186)" {
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const simd = @import("simd.zig");
+    const aot = @import("aot.zig");
+    const alloc = std.testing.allocator;
+
+    const H = struct {
+        fn appendUleb(out: *std.ArrayList(u8), gpa: std.mem.Allocator, val: usize) !void {
+            var v = val;
+            while (true) {
+                var b: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) b |= 0x80;
+                try out.append(gpa, b);
+                if (v == 0) break;
+            }
+        }
+        fn appendSection(out: *std.ArrayList(u8), gpa: std.mem.Allocator, id: u8, payload: []const u8) !void {
+            try out.append(gpa, id);
+            try appendUleb(out, gpa, payload.len);
+            try out.appendSlice(gpa, payload);
+        }
+        fn appendSimdOp(out: *std.ArrayList(u8), gpa: std.mem.Allocator, op: simd.Op) !void {
+            try out.append(gpa, 0xfd);
+            try appendUleb(out, gpa, @intFromEnum(op));
+        }
+    };
+
+    // Build a single (a: v128, b: v128, c: v128, shift: i32) -> v128 function
+    // exercising ALL 52 newly added fixed-width + relaxed SIMD128 opcodes!
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    try body.append(alloc, 0); // 0 extra locals
+    try body.appendSlice(alloc, &.{ 0x20, 0 }); // seed stack with a (v128)
+
+    // Unary v128 -> v128 ops (11 ops)
+    const unary_ops = [_]simd.Op{
+        .i8x16_popcnt,
+        .i16x8_extadd_pairwise_i8x16_s,
+        .i16x8_extadd_pairwise_i8x16_u,
+        .i32x4_extadd_pairwise_i16x8_s,
+        .i32x4_extadd_pairwise_i16x8_u,
+        .i32x4_trunc_sat_f32x4_s,
+        .i32x4_trunc_sat_f32x4_u,
+        .f32x4_convert_i32x4_u,
+        .i32x4_trunc_sat_f64x2_s_zero,
+        .i32x4_trunc_sat_f64x2_u_zero,
+        .f64x2_convert_low_i32x4_u,
+        .i32x4_relaxed_trunc_f32x4_s,
+        .i32x4_relaxed_trunc_f32x4_u,
+        .i32x4_relaxed_trunc_f64x2_s_zero,
+        .i32x4_relaxed_trunc_f64x2_u_zero,
+    };
+    for (unary_ops) |op| {
+        try H.appendSimdOp(&body, alloc, op);
+    }
+
+    // Shift (v128, i32) -> v128 ops (4 ops)
+    const shift_ops = [_]simd.Op{
+        .i8x16_shl,
+        .i8x16_shr_s,
+        .i8x16_shr_u,
+        .i64x2_shr_s,
+    };
+    for (shift_ops) |op| {
+        try body.appendSlice(alloc, &.{ 0x20, 3 }); // shift: i32
+        try H.appendSimdOp(&body, alloc, op);
+    }
+
+    // Binary (v128, v128) -> v128 ops (24 ops)
+    const binary_ops = [_]simd.Op{
+        .i16x8_q15mulr_sat_s,
+        .i16x8_extmul_low_i8x16_s,
+        .i16x8_extmul_high_i8x16_s,
+        .i16x8_extmul_low_i8x16_u,
+        .i16x8_extmul_high_i8x16_u,
+        .i32x4_extmul_low_i16x8_s,
+        .i32x4_extmul_high_i16x8_s,
+        .i32x4_extmul_low_i16x8_u,
+        .i32x4_extmul_high_i16x8_u,
+        .i64x2_extmul_low_i32x4_s,
+        .i64x2_extmul_high_i32x4_s,
+        .i64x2_extmul_low_i32x4_u,
+        .i64x2_extmul_high_i32x4_u,
+        .f32x4_min,
+        .f32x4_max,
+        .f64x2_min,
+        .f64x2_max,
+        .i8x16_relaxed_swizzle,
+        .f32x4_relaxed_min,
+        .f32x4_relaxed_max,
+        .f64x2_relaxed_min,
+        .f64x2_relaxed_max,
+        .i16x8_relaxed_q15mulr_s,
+        .i16x8_relaxed_dot_i8x16_i7x16_s,
+    };
+    for (binary_ops) |op| {
+        try body.appendSlice(alloc, &.{ 0x20, 1 }); // b: v128
+        try H.appendSimdOp(&body, alloc, op);
+    }
+
+    // Ternary (v128, v128, v128) -> v128 ops (9 ops)
+    const ternary_ops = [_]simd.Op{
+        .f32x4_relaxed_madd,
+        .f32x4_relaxed_nmadd,
+        .f64x2_relaxed_madd,
+        .f64x2_relaxed_nmadd,
+        .i8x16_relaxed_laneselect,
+        .i16x8_relaxed_laneselect,
+        .i32x4_relaxed_laneselect,
+        .i64x2_relaxed_laneselect,
+        .i32x4_relaxed_dot_i8x16_i7x16_add_s,
+    };
+    for (ternary_ops) |op| {
+        try body.appendSlice(alloc, &.{ 0x20, 1, 0x20, 2 }); // b, c: v128
+        try H.appendSimdOp(&body, alloc, op);
+    }
+    try body.append(alloc, 0x0b); // end
+
+    try std.testing.expectEqual(@as(usize, 52), unary_ops.len + shift_ops.len + binary_ops.len + ternary_ops.len);
+
+    var wasm: std.ArrayList(u8) = .empty;
+    defer wasm.deinit(alloc);
+    try wasm.appendSlice(alloc, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    // Type 0: (v128, v128, v128, i32) -> v128
+    try H.appendSection(&wasm, alloc, 1, &.{ 1, 0x60, 4, 0x7b, 0x7b, 0x7b, 0x7f, 1, 0x7b });
+    try H.appendSection(&wasm, alloc, 3, &.{ 1, 0 });
+    var code_sec: std.ArrayList(u8) = .empty;
+    defer code_sec.deinit(alloc);
+    try code_sec.append(alloc, 1);
+    try H.appendUleb(&code_sec, alloc, body.items.len);
+    try code_sec.appendSlice(alloc, body.items);
+    try H.appendSection(&wasm, alloc, 10, code_sec.items);
+
+    const feats = types.Features{ .fixed_width_simd = true, .relaxed_simd = true };
+    var diag = types.Diagnostic{};
+    const mod = try decode.decodeWithFeatures(alloc, wasm.items, feats, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    inline for (.{
+        backend_contract.TargetAbi.linux_x86_64,
+        backend_contract.TargetAbi.darwin_x86_64,
+        backend_contract.TargetAbi.windows_x86_64,
+    }) |abi| {
+        var cc = try compileCode(alloc, mod, false, 0, false, abi, .{});
+        defer cc.deinit();
+        try std.testing.expect(cc.has_v128);
+        try cc.envelope().verify();
+    }
+
+    inline for (.{
+        backend_contract.TargetAbi.darwin_aarch64,
+        backend_contract.TargetAbi.linux_aarch64,
+        backend_contract.TargetAbi.darwin_x86_64,
+        backend_contract.TargetAbi.linux_x86_64,
+        backend_contract.TargetAbi.windows_x86_64,
+    }) |abi| {
+        const zjsb = try aot.compileModule(alloc, mod, .{
+            .target_abi = abi,
+            .enable_optimize = true,
+        });
+        defer alloc.free(zjsb);
+        try std.testing.expect(zjsb.len > 64);
+    }
+}
