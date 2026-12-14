@@ -59,16 +59,24 @@ const DebugEntry = extern struct {
     discriminator: u32,
 };
 
+const CodeUnwindingInfo = extern struct {
+    header: RecordHeader,
+    unwinding_size: u64,
+    eh_frame_hdr_size: u64,
+    mapped_size: u64,
+};
+
 comptime {
     if (@sizeOf(FileHeader) != 40 or @sizeOf(RecordHeader) != 16 or
         @sizeOf(CodeLoad) != 56 or @sizeOf(DebugInfo) != 32 or
-        @sizeOf(DebugEntry) != 16)
+        @sizeOf(DebugEntry) != 16 or @sizeOf(CodeUnwindingInfo) != 40)
         @compileError("jitdump records do not match the perf ABI");
 }
 
 pub const Stats = struct {
     load_records: u64,
     debug_records: u64,
+    unwind_records: u64,
     bytes_written: u64,
     closed: bool,
     failed: bool,
@@ -86,6 +94,7 @@ pub const Writer = struct {
     next_code_index: u64 = 1,
     load_records: u64 = 0,
     debug_records: u64 = 0,
+    unwind_records: u64 = 0,
     bytes_written: u64 = @sizeOf(FileHeader),
     closed: bool = false,
     failed: bool = false,
@@ -149,6 +158,7 @@ pub const Writer = struct {
         return .{
             .load_records = self.load_records,
             .debug_records = self.debug_records,
+            .unwind_records = self.unwind_records,
             .bytes_written = self.bytes_written,
             .closed = self.closed,
             .failed = self.failed,
@@ -219,6 +229,7 @@ pub const Writer = struct {
         self.next_code_index = next_index;
         self.load_records +|= counts.loads;
         self.debug_records +|= counts.debugs;
+        self.unwind_records +|= counts.unwinds;
         self.bytes_written +|= encoded.items.len;
 
         // jitdump has no unload record. Later address reuse is disambiguated by
@@ -229,7 +240,7 @@ pub const Writer = struct {
     fn unpublish(_: ?*anyopaque, _: *anyopaque) void {}
 };
 
-const RecordCounts = struct { loads: u64 = 0, debugs: u64 = 0 };
+const RecordCounts = struct { loads: u64 = 0, debugs: u64 = 0, unwinds: u64 = 0 };
 
 fn appendArtifactRecords(
     output: *std.ArrayListUnmanaged(u8),
@@ -240,10 +251,44 @@ fn appendArtifactRecords(
     next_code_index: *u64,
     record_timestamp: u64,
 ) observability.PublishError!RecordCounts {
+    return appendArtifactRecordsForArch(output, allocator, builtin.cpu.arch, artifact, pid, tid, next_code_index, record_timestamp);
+}
+
+fn appendArtifactRecordsForArch(
+    output: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+    arch: std.Target.Cpu.Arch,
+    artifact: observability.Artifact,
+    pid: u32,
+    tid: u32,
+    next_code_index: *u64,
+    record_timestamp: u64,
+) observability.PublishError!RecordCounts {
     if (std.mem.indexOfScalar(u8, artifact.symbol_name, 0) != null or
         std.mem.indexOfScalar(u8, artifact.source_url, 0) != null)
         return error.NativeCodePublicationFailed;
     var counts = RecordCounts{};
+
+    // Emit JIT_CODE_UNWINDING_INFO ahead of JIT_CODE_LOAD per perf jitdump spec (#485 / #501 / #1174).
+    if (try observability.buildEhFrameForArch(allocator, arch, artifact)) |eh| {
+        defer allocator.free(eh.bytes);
+        const total_size = std.math.add(usize, @sizeOf(CodeUnwindingInfo), eh.bytes.len) catch
+            return error.NativeUnwindInfoTooLarge;
+        const unwind_rec: CodeUnwindingInfo = .{
+            .header = .{
+                .kind = .code_unwinding_info,
+                .total_size = std.math.cast(u32, total_size) orelse return error.NativeUnwindInfoTooLarge,
+                .timestamp = record_timestamp,
+            },
+            .unwinding_size = eh.bytes.len,
+            .eh_frame_hdr_size = 0,
+            .mapped_size = 0,
+        };
+        try output.appendSlice(allocator, std.mem.asBytes(&unwind_rec));
+        try output.appendSlice(allocator, eh.bytes);
+        counts.unwinds = 1;
+    }
+
     if (artifact.pc_locations.len == 0) {
         try appendLoad(output, allocator, artifact, pid, tid, next_code_index, record_timestamp, 0, artifact.code.len);
         counts.loads = 1;
@@ -560,4 +605,80 @@ test "perf jitdump Linux writer owns discovery and close lifecycle" {
     const after_close = writer.snapshot();
     try std.testing.expect(after_close.closed and !after_close.failed);
     try std.testing.expectEqual(before_close.bytes_written + @sizeOf(RecordHeader), after_close.bytes_written);
+}
+
+test "perf jitdump emits JIT_CODE_UNWINDING_INFO ahead of JIT_CODE_LOAD for AArch64 and x86-64 (#485 / #501 / #1174)" {
+    const alloc = std.testing.allocator;
+
+    // 1. AArch64 frame-pointer artifact
+    var arm_code = [_]u8{
+        0xfd, 0x7b, 0xbf, 0xa9,
+        0xfd, 0x03, 0x00, 0x91,
+        0x00, 0x00, 0x80, 0x52,
+        0xfd, 0x7b, 0xc1, 0xa8,
+        0xc0, 0x03, 0x5f, 0xd6,
+    };
+    const arm_art: observability.Artifact = .{
+        .kind = .wasm_optimizer,
+        .pc_start = @intFromPtr(&arm_code),
+        .code = &arm_code,
+        .symbol_name = "zig_js_wasm_opt_1_arm",
+        .function_name = "arm",
+        .function_identity = 1,
+        .script_id = 1,
+        .source_url = "wasm",
+        .source_byte_offset = 0,
+        .source_line = 1,
+        .source_column = 1,
+        .unwind = .{ .aarch64_frame_pointer = .{ .epilogue_offset = 12, .saved_gpr_count = 0 } },
+    };
+    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    defer bytes.deinit(alloc);
+    var next_idx: u64 = 1;
+    const arm_counts = try appendArtifactRecordsForArch(&bytes, alloc, .aarch64, arm_art, 10, 11, &next_idx, 55);
+    try std.testing.expectEqual(@as(u64, 1), arm_counts.unwinds);
+    try std.testing.expectEqual(@as(u64, 1), arm_counts.loads);
+
+    const uw1: *align(1) const CodeUnwindingInfo = @ptrCast(&bytes.items[0]);
+    try std.testing.expectEqual(RecordKind.code_unwinding_info, uw1.header.kind);
+    try std.testing.expect(uw1.unwinding_size > 24);
+    try std.testing.expectEqual(@as(u32, @intCast(@sizeOf(CodeUnwindingInfo) + uw1.unwinding_size)), uw1.header.total_size);
+    const ld1: *align(1) const CodeLoad = @ptrCast(&bytes.items[uw1.header.total_size]);
+    try std.testing.expectEqual(RecordKind.code_load, ld1.header.kind);
+    try std.testing.expectEqual(@as(u64, arm_code.len), ld1.code_size);
+    try std.testing.expectEqual(bytes.items.len, uw1.header.total_size + ld1.header.total_size);
+
+    // 2. x86-64 CET frame-pointer artifact
+    var x64_code = [_]u8{
+        0xf3, 0x0f, 0x1e, 0xfa, // endbr64
+        0x55, // push rbp
+        0x48, 0x89, 0xe5, // mov rbp, rsp
+        0x31, 0xc0, // xor eax, eax
+        0x5d, // pop rbp (epilogue_offset = 10)
+        0xc3, // ret
+    };
+    const x64_art: observability.Artifact = .{
+        .kind = .wasm_baseline,
+        .pc_start = @intFromPtr(&x64_code),
+        .code = &x64_code,
+        .symbol_name = "zig_js_wasm_base_2_x64",
+        .function_name = "x64",
+        .function_identity = 2,
+        .script_id = 1,
+        .source_url = "wasm",
+        .source_byte_offset = 0,
+        .source_line = 1,
+        .source_column = 1,
+        .unwind = .{ .x86_64_frame_pointer = .{ .epilogue_offset = 10, .saved_gpr_count = 0 } },
+    };
+    bytes.clearRetainingCapacity();
+    const x64_counts = try appendArtifactRecordsForArch(&bytes, alloc, .x86_64, x64_art, 10, 11, &next_idx, 56);
+    try std.testing.expectEqual(@as(u64, 1), x64_counts.unwinds);
+    try std.testing.expectEqual(@as(u64, 1), x64_counts.loads);
+    const uw2: *align(1) const CodeUnwindingInfo = @ptrCast(&bytes.items[0]);
+    try std.testing.expectEqual(RecordKind.code_unwinding_info, uw2.header.kind);
+    try std.testing.expectEqual(@as(u8, 0x10), bytes.items[@sizeOf(CodeUnwindingInfo) + 14]); // RIP column 16
+    const ld2: *align(1) const CodeLoad = @ptrCast(&bytes.items[uw2.header.total_size]);
+    try std.testing.expectEqual(RecordKind.code_load, ld2.header.kind);
+    try std.testing.expectEqual(bytes.items.len, uw2.header.total_size + ld2.header.total_size);
 }
