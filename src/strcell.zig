@@ -100,47 +100,85 @@ pub fn isFlatLatin1(h: u64) bool {
     return flat_storage_active and h & latin1_flag != 0 and h & ascii_flag == 0;
 }
 
-/// ASCII and latin1 classification as a separate dependency-free reduction so
-/// the compiler can vectorize it instead of extending a byte-serial recurrence:
-/// `high` accumulates the OR of every byte (no bit 0x80 ⇒ ASCII); `wide`
-/// accumulates whether any byte ≥ 0xC4 (none ⇒ every code unit ≤ 0xFF ⇒ latin1).
-/// Every StringCell construction path uses this so `isAscii()` / `isLatin1()`
-/// are O(1), even before an uninterned cell needs its content hash.
+/// ASCII and latin1 classification via a single vector `@max` (`UMAX`)
+/// reduction (#473 / #1222):
+/// - `max_byte < 0x80` iff every byte is ASCII;
+/// - `max_byte < 0xC4` iff every WTF-8 code unit is ≤ 0xFF (Latin-1).
+/// Accumulating into two independent 16-byte vectors eliminates per-chunk
+/// horizontal reductions and saturates dual-issue NEON/SSE2 pipelines.
 fn classificationBits(bytes: []const u8) u64 {
-    var high: u8 = 0;
-    var wide: u8 = 0;
-    const ClassificationVector = @Vector(16, u8);
-    var i: usize = 0;
-    while (bytes.len - i >= @sizeOf(ClassificationVector)) : (i += @sizeOf(ClassificationVector)) {
-        const block: ClassificationVector = bytes[i..][0..@sizeOf(ClassificationVector)].*;
-        high |= @reduce(.Or, block);
-        wide |= @intFromBool(@reduce(.Or, block >= @as(ClassificationVector, @splat(0xC4))));
-    }
-    for (bytes[i..]) |b| {
-        high |= b;
-        wide |= @intFromBool(b >= 0xC4);
+    var max_byte: u8 = 0;
+    if (@inComptime()) {
+        for (bytes) |b| {
+            if (b > max_byte) max_byte = b;
+        }
+    } else {
+        const Vec = @Vector(16, u8);
+        var acc0: Vec = @splat(0);
+        var acc1: Vec = @splat(0);
+        var i: usize = 0;
+        while (bytes.len - i >= 32) : (i += 32) {
+            const b0: Vec = bytes[i..][0..16].*;
+            const b1: Vec = bytes[i + 16 ..][0..16].*;
+            acc0 = @max(acc0, b0);
+            acc1 = @max(acc1, b1);
+        }
+        acc0 = @max(acc0, acc1);
+        if (bytes.len - i >= 16) {
+            const b0: Vec = bytes[i..][0..16].*;
+            acc0 = @max(acc0, b0);
+            i += 16;
+        }
+        max_byte = @reduce(.Max, acc0);
+        for (bytes[i..]) |b| {
+            if (b > max_byte) max_byte = b;
+        }
     }
     var bits: u64 = 0;
-    if (high & 0x80 == 0) bits |= ascii_flag;
-    if (wide == 0) bits |= latin1_flag;
+    if (max_byte < 0x80) bits |= ascii_flag;
+    if (max_byte < 0xC4) bits |= latin1_flag;
     return bits;
 }
 
 /// Exact UTF-16 length of canonical WTF-8 without decoding scalar values.
 /// Each continuation byte reduces the scalar count by one; each four-byte lead
 /// adds the second surrogate code unit represented by that scalar.
+/// Uses 255-iteration (4 KB) batched `@Vector(16, u8)` lane accumulators so
+/// horizontal reductions execute once per 4 KB instead of twice per 16 bytes
+/// (#473 / #1222).
 pub fn utf16LengthOfWtf8(bytes: []const u8) usize {
     var units = bytes.len;
-    var i: usize = 0;
+    if (@inComptime()) {
+        for (bytes) |byte| {
+            if (byte & 0xC0 == 0x80) {
+                units -= 1;
+            } else if (byte >= 0xF0) {
+                units += 1;
+            }
+        }
+        return units;
+    }
     const Vec = @Vector(16, u8);
+    const Vec16 = @Vector(16, u16);
     const mask_c0: Vec = @splat(0xC0);
     const val_80: Vec = @splat(0x80);
     const val_f0: Vec = @splat(0xF0);
-    while (bytes.len - i >= 16) : (i += 16) {
-        const block: Vec = bytes[i..][0..16].*;
-        const cont_bits: u16 = @bitCast((block & mask_c0) == val_80);
-        const astral_bits: u16 = @bitCast(block >= val_f0);
-        units = units - @popCount(cont_bits) + @popCount(astral_bits);
+    const ones: Vec = @splat(1);
+    const zeros: Vec = @splat(0);
+    var i: usize = 0;
+    while (bytes.len - i >= 16) {
+        var cont_acc: Vec = @splat(0);
+        var astral_acc: Vec = @splat(0);
+        const batch_chunks = @min((bytes.len - i) / 16, @as(usize, 255));
+        for (0..batch_chunks) |_| {
+            const block: Vec = bytes[i..][0..16].*;
+            cont_acc +%= @select(u8, (block & mask_c0) == val_80, ones, zeros);
+            astral_acc +%= @select(u8, block >= val_f0, ones, zeros);
+            i += 16;
+        }
+        const cont_sum: usize = @reduce(.Add, @as(Vec16, cont_acc));
+        const astral_sum: usize = @reduce(.Add, @as(Vec16, astral_acc));
+        units = units - cont_sum + astral_sum;
     }
     for (bytes[i..]) |byte| {
         if (byte & 0xC0 == 0x80) {
@@ -819,20 +857,66 @@ pub fn canonicalizeSurrogates(allocator: std.mem.Allocator, bytes: []const u8) s
 /// re-encode `Value.asWtf8` performs for a flat cell whose consumer needs WTF-8.
 /// Always allocates (a caller that wants to borrow-when-ASCII checks first).
 pub fn latin1FlatToWtf8(allocator: std.mem.Allocator, flat: []const u8) std.mem.Allocator.Error![]u8 {
+    const Vec = @Vector(16, u8);
+    const Vec16 = @Vector(16, u16);
+    const val_80: Vec = @splat(0x80);
+    const ones: Vec = @splat(1);
+    const zeros: Vec = @splat(0);
+
     var extra: usize = 0;
-    for (flat) |b| extra += @intFromBool(b >= 0x80);
+    var scan: usize = 0;
+    while (flat.len - scan >= 16) {
+        var acc: Vec = @splat(0);
+        const batch_chunks = @min((flat.len - scan) / 16, @as(usize, 255));
+        for (0..batch_chunks) |_| {
+            const block: Vec = flat[scan..][0..16].*;
+            acc +%= @select(u8, block >= val_80, ones, zeros);
+            scan += 16;
+        }
+        extra += @reduce(.Add, @as(Vec16, acc));
+    }
+    for (flat[scan..]) |b| extra += @intFromBool(b >= 0x80);
+
     const out = try allocator.alloc(u8, flat.len + extra);
+    if (extra == 0) {
+        @memcpy(out, flat);
+        return out;
+    }
+
+    var i: usize = 0;
     var j: usize = 0;
-    for (flat) |b| {
+    while (flat.len - i >= 16) {
+        const block: Vec = flat[i..][0..16].*;
+        if (@reduce(.Max, block) < 0x80) {
+            out[j..][0..16].* = block;
+            i += 16;
+            j += 16;
+            continue;
+        }
+        for (0..16) |k| {
+            const b = flat[i + k];
+            if (b < 0x80) {
+                out[j] = b;
+                j += 1;
+            } else {
+                out[j] = 0xC0 | (b >> 6); // 0xC2 or 0xC3
+                out[j + 1] = 0x80 | (b & 0x3F);
+                j += 2;
+            }
+        }
+        i += 16;
+    }
+    for (flat[i..]) |b| {
         if (b < 0x80) {
             out[j] = b;
             j += 1;
         } else {
-            out[j] = 0xC0 | (b >> 6); // 0xC2 or 0xC3
+            out[j] = 0xC0 | (b >> 6);
             out[j + 1] = 0x80 | (b & 0x3F);
             j += 2;
         }
     }
+    std.debug.assert(j == out.len);
     return out;
 }
 
@@ -845,17 +929,33 @@ pub fn latin1FlatToWtf8(allocator: std.mem.Allocator, flat: []const u8) std.mem.
 pub fn wtf8ToLatin1Flat(allocator: std.mem.Allocator, wtf8: []const u8) std.mem.Allocator.Error![]u8 {
     const out_len = utf16LengthOfWtf8(wtf8);
     const out = try allocator.alloc(u8, out_len);
+    if (out_len == wtf8.len) {
+        @memcpy(out, wtf8);
+        return out;
+    }
+    const Vec = @Vector(16, u8);
     var i: usize = 0;
     var j: usize = 0;
-    while (i < wtf8.len) : (j += 1) {
+    while (i < wtf8.len) {
+        if (wtf8.len - i >= 16) {
+            const block: Vec = wtf8[i..][0..16].*;
+            if (@reduce(.Max, block) < 0x80) {
+                out[j..][0..16].* = block;
+                i += 16;
+                j += 16;
+                continue;
+            }
+        }
         const b = wtf8[i];
         if (b < 0x80) {
             out[j] = b;
             i += 1;
+            j += 1;
         } else {
             std.debug.assert(b == 0xC2 or b == 0xC3);
             out[j] = (@as(u8, b & 0x1F) << 6) | (wtf8[i + 1] & 0x3F);
             i += 2;
+            j += 1;
         }
     }
     std.debug.assert(j == out_len);
@@ -2319,4 +2419,63 @@ test "strcell: StringCell stays a compact NaN-box payload target" {
     // cached hash, and immutable ownership classification for strict GC marks.
     try std.testing.expect(@sizeOf(StringCell) >= 2 * @sizeOf(usize) + @sizeOf(u64) + 1);
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(StringCell));
+}
+
+test "strcell: SIMD classification, 4KB-batched utf16LengthOfWtf8, and Latin-1 transcoding match scalar oracle across boundaries (#473 / #1222)" {
+    const alloc = std.testing.allocator;
+
+    // 1. Test classificationBits across 0..70 and 4096+ boundary lengths & positions.
+    const lengths = [_]usize{ 0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 4080, 4096, 4113, 8200 };
+    for (lengths) |n| {
+        const buf = try alloc.alloc(u8, n);
+        defer alloc.free(buf);
+        @memset(buf, 'a');
+        try std.testing.expectEqual(ascii_flag | latin1_flag, classificationBits(buf));
+        if (n > 0) {
+            buf[n - 1] = 0xC3;
+            try std.testing.expectEqual(latin1_flag, classificationBits(buf));
+            buf[n - 1] = 0xC4;
+            try std.testing.expectEqual(@as(u64, 0), classificationBits(buf));
+            buf[n - 1] = 'a';
+            buf[0] = 0x80;
+            try std.testing.expectEqual(latin1_flag, classificationBits(buf));
+        }
+    }
+
+    // 2. Test utf16LengthOfWtf8 across multi-4KB batches (exceeding 255-chunk u8 lane batch).
+    var utf8_list: std.ArrayListUnmanaged(u8) = .empty;
+    defer utf8_list.deinit(alloc);
+    var expected_units: usize = 0;
+    for (0..600) |k| {
+        try utf8_list.appendSlice(alloc, "abcdef0123456789"); // 16 ASCII -> 16 units
+        expected_units += 16;
+        if ((k & 1) == 0) {
+            try utf8_list.appendSlice(alloc, "\xc3\xa9"); // é -> 1 unit
+            expected_units += 1;
+        }
+        if ((k % 3) == 0) {
+            try utf8_list.appendSlice(alloc, "\xe4\xb8\xad"); // 中 -> 1 unit
+            expected_units += 1;
+        }
+        if ((k % 5) == 0) {
+            try utf8_list.appendSlice(alloc, "\xf0\x9f\x9a\x80"); // 🚀 -> 2 units
+            expected_units += 2;
+        }
+    }
+    try std.testing.expect(utf8_list.items.len > 10_000);
+    try std.testing.expectEqual(expected_units, utf16LengthOfWtf8(utf8_list.items));
+
+    // 3. Round-trip latin1FlatToWtf8 <-> wtf8ToLatin1Flat across all lengths & byte values 0x00..0xFF.
+    for (lengths) |n| {
+        const flat = try alloc.alloc(u8, n);
+        defer alloc.free(flat);
+        for (flat, 0..) |*b, i| {
+            b.* = if (i % 19 == 0) @intCast(0x80 + (i % 128)) else @intCast(i % 128);
+        }
+        const wtf8 = try latin1FlatToWtf8(alloc, flat);
+        defer alloc.free(wtf8);
+        const back = try wtf8ToLatin1Flat(alloc, wtf8);
+        defer alloc.free(back);
+        try std.testing.expectEqualSlices(u8, flat, back);
+    }
 }
