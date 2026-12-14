@@ -27,10 +27,11 @@ pub const TargetAbi = enum(u8) {
     darwin_x86_64 = 3,
     linux_x86_64 = 4,
     windows_x86_64 = 5,
+    windows_aarch64 = 6,
 
     pub fn isa(self: TargetAbi) Isa {
         return switch (self) {
-            .darwin_aarch64, .linux_aarch64 => .aarch64,
+            .darwin_aarch64, .linux_aarch64, .windows_aarch64 => .aarch64,
             .darwin_x86_64, .linux_x86_64, .windows_x86_64 => .x86_64,
         };
     }
@@ -42,6 +43,7 @@ pub const TargetAbi = enum(u8) {
             .darwin_x86_64 => executable_memory.profileFor(.macos, .x86_64),
             .linux_x86_64 => executable_memory.profileFor(.linux, .x86_64),
             .windows_x86_64 => executable_memory.profileFor(.windows, .x86_64),
+            .windows_aarch64 => executable_memory.profileFor(.windows, .aarch64),
         };
     }
 
@@ -59,6 +61,7 @@ pub const TargetAbi = enum(u8) {
             },
             .windows => switch (builtin.cpu.arch) {
                 .x86_64 => .windows_x86_64,
+                .aarch64 => .windows_aarch64,
                 else => null,
             },
             else => null,
@@ -80,7 +83,8 @@ pub const MitigationPolicy = packed struct(u8) {
         if (self._reserved != 0) return error.UnsupportedMitigation;
         switch (abi.isa()) {
             .aarch64 => {
-                if (self.x86_cet_ibt or self.windows_cfg) return error.UnsupportedMitigation;
+                if (self.x86_cet_ibt) return error.UnsupportedMitigation;
+                if (self.windows_cfg and abi != .windows_aarch64) return error.UnsupportedMitigation;
             },
             .x86_64 => {
                 if (self.aarch64_bti or self.aarch64_pac) return error.UnsupportedMitigation;
@@ -144,6 +148,7 @@ pub const VerificationError = error{
     OverlappingRelocation,
     InvalidStackMap,
     InvalidPcLocation,
+    InvalidInlineFrame,
     InvalidUnwindPlan,
     ProfileMismatch,
 };
@@ -157,6 +162,7 @@ pub const ArtifactEnvelope = struct {
     relocations: []const Relocation = &.{},
     stack_maps: []const StackMap = &.{},
     pc_locations: []const observability.PcLocation = &.{},
+    inline_frames: []const observability.InlineFrame = &.{},
     unwind: observability.UnwindPlan = .none,
 
     /// Fail-closed pre-publication structural verifier.
@@ -193,11 +199,22 @@ pub const ArtifactEnvelope = struct {
             if (idx > 0 and sm.native_offset <= self.stack_maps[idx - 1].native_offset) return error.InvalidStackMap;
         }
 
-        // Verify PC locations: strictly increasing native_offset, within code, ISA-aligned.
+        // Verify inline-frame table: acyclic topological parent order (`parent < idx`).
+        for (self.inline_frames, 0..) |frame, idx| {
+            if (frame.parent) |parent_idx| {
+                if (parent_idx >= idx) return error.InvalidInlineFrame;
+            }
+        }
+
+        // Verify PC locations: strictly increasing native_offset, within code, ISA-aligned,
+        // and any referenced `inline_frame_index` within `self.inline_frames`.
         for (self.pc_locations, 0..) |loc, idx| {
             if (loc.native_offset >= self.code.len) return error.InvalidPcLocation;
             if (isa == .aarch64 and (loc.native_offset % 4) != 0) return error.InvalidPcLocation;
             if (idx > 0 and loc.native_offset <= self.pc_locations[idx - 1].native_offset) return error.InvalidPcLocation;
+            if (loc.inline_frame_index) |inline_idx| {
+                if (inline_idx >= self.inline_frames.len) return error.InvalidInlineFrame;
+            }
         }
 
         // Verify unwind metadata matches ISA and code bounds.
@@ -269,6 +286,32 @@ pub const ArtifactEnvelope = struct {
             lbuf[4] = @intFromBool(loc.bytecode_offset != null);
             std.mem.writeInt(u32, lbuf[5..9], loc.bytecode_offset orelse 0, .little);
             hasher.update(&lbuf);
+            if (loc.inline_frame_index) |inline_idx| {
+                var ibuf: [5]u8 = undefined;
+                ibuf[0] = 1;
+                std.mem.writeInt(u32, ibuf[1..5], inline_idx, .little);
+                hasher.update(&ibuf);
+            }
+        }
+
+        if (self.inline_frames.len > 0) {
+            std.mem.writeInt(u64, &len_buf, self.inline_frames.len, .little);
+            hasher.update(&len_buf);
+            for (self.inline_frames) |frame| {
+                var fbuf: [18]u8 = undefined;
+                fbuf[0] = @intFromBool(frame.parent != null);
+                std.mem.writeInt(u32, fbuf[1..5], frame.parent orelse 0, .little);
+                std.mem.writeInt(u64, fbuf[5..13], frame.script_id, .little);
+                fbuf[13] = @intFromBool(frame.bytecode_offset != null);
+                std.mem.writeInt(u32, fbuf[14..18], frame.bytecode_offset orelse 0, .little);
+                hasher.update(&fbuf);
+                std.mem.writeInt(u64, &len_buf, frame.function_name.len, .little);
+                hasher.update(&len_buf);
+                hasher.update(frame.function_name);
+                std.mem.writeInt(u64, &len_buf, frame.source_url.len, .little);
+                hasher.update(&len_buf);
+                hasher.update(frame.source_url);
+            }
         }
 
         switch (self.unwind) {
@@ -308,6 +351,11 @@ pub const ArtifactEnvelope = struct {
         const mem = if (self.abi == .windows_x86_64 and self.unwind == .x86_64_frame_pointer) blk: {
             var unwind_buf: [24]u8 = undefined;
             const ui = (observability.encodeWindowsX64UnwindInfoBuf(&unwind_buf, self.code, self.unwind) catch
+                return error.InvalidUnwindPlan) orelse return error.InvalidUnwindPlan;
+            break :blk try executable_memory.Memory.initFromBytesWithWindowsUnwind(self.code, unwind_buf[0..ui.len]);
+        } else if (self.abi == .windows_aarch64 and (self.unwind == .aarch64_leaf or self.unwind == .aarch64_frame_pointer)) blk: {
+            var unwind_buf: [28]u8 = undefined;
+            const ui = (observability.encodeWindowsArm64UnwindInfoBuf(&unwind_buf, self.code, self.unwind) catch
                 return error.InvalidUnwindPlan) orelse return error.InvalidUnwindPlan;
             break :blk try executable_memory.Memory.initFromBytesWithWindowsUnwind(self.code, unwind_buf[0..ui.len]);
         } else try executable_memory.Memory.initFromBytes(self.code);
@@ -461,4 +509,57 @@ test "backend_contract: host W^X publishVerified round-trip and execution" {
         .unwind = .none,
     };
     try std.testing.expectError(error.ProfileMismatch, x64_env.publishVerified());
+}
+
+test "backend_contract: windows_aarch64 profile, CFG mitigation, and inline-frame verification (#500 / #501 / #1235)" {
+    const win_arm_profile = TargetAbi.windows_aarch64.executableProfile().?;
+    try win_arm_profile.verify();
+    try std.testing.expectEqual(Isa.aarch64, TargetAbi.windows_aarch64.isa());
+
+    const arm_code = [_]u8{
+        0xfd, 0x7b, 0xbf, 0xa9, // stp x29, x30, [sp, #-16]!
+        0xfd, 0x03, 0x00, 0x91, // mov x29, sp
+        0x40, 0x05, 0x80, 0xd2, // mov x0, #42
+        0xfd, 0x7b, 0xc1, 0xa8, // ldp x29, x30, [sp], #16
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+    };
+    const frames = [_]observability.InlineFrame{
+        .{ .parent = null, .function_name = "mid", .function_identity = 1, .script_id = 1, .source_url = "m.js", .bytecode_offset = 4 },
+        .{ .parent = 0, .function_name = "leaf", .function_identity = 2, .script_id = 1, .source_url = "l.js", .bytecode_offset = 0 },
+    };
+    const env = ArtifactEnvelope{
+        .abi = .windows_aarch64,
+        .mitigations = .{ .windows_cfg = true, .aarch64_bti = true },
+        .kind = .optimizer,
+        .code = &arm_code,
+        .pc_locations = &.{.{ .native_offset = 8, .bytecode_offset = 12, .inline_frame_index = 1 }},
+        .inline_frames = &frames,
+        .unwind = .{ .aarch64_frame_pointer = .{ .epilogue_offset = 12 } },
+    };
+    const d_with_inline = try env.deterministicDigest();
+
+    // Digest must distinguish artifacts with vs without inline frames.
+    var no_inline = env;
+    no_inline.inline_frames = &.{};
+    no_inline.pc_locations = &.{.{ .native_offset = 8, .bytecode_offset = 12 }};
+    const d_no_inline = try no_inline.deterministicDigest();
+    try std.testing.expect(!std.mem.eql(u8, &d_with_inline, &d_no_inline));
+
+    // CFG must still be rejected on non-Windows AArch64.
+    var darwin_cfg = env;
+    darwin_cfg.abi = .darwin_aarch64;
+    try std.testing.expectError(error.UnsupportedMitigation, darwin_cfg.verify());
+
+    // Fail closed on OOB inline_frame_index or non-topological parent.
+    var bad_ref = env;
+    bad_ref.pc_locations = &.{.{ .native_offset = 8, .inline_frame_index = 2 }};
+    try std.testing.expectError(error.InvalidInlineFrame, bad_ref.verify());
+
+    const bad_frames = [_]observability.InlineFrame{
+        .{ .parent = 0, .function_name = "self", .function_identity = 1, .script_id = 1, .source_url = "s.js" },
+    };
+    var bad_cycle = env;
+    bad_cycle.inline_frames = &bad_frames;
+    bad_cycle.pc_locations = &.{.{ .native_offset = 8, .inline_frame_index = 0 }};
+    try std.testing.expectError(error.InvalidInlineFrame, bad_cycle.verify());
 }

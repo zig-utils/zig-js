@@ -204,7 +204,7 @@ pub const Profile = struct {
                 }
             },
             .windows_virtual_protect => {
-                if (self.os != .windows or self.arch != .x86_64 or
+                if (self.os != .windows or (self.arch != .x86_64 and self.arch != .aarch64) or
                     self.write_protection != .process_page_transition or
                     self.cache_synchronization != .windows_flush_instruction_cache)
                     return error.InvalidExecutableMemoryProfile;
@@ -250,9 +250,9 @@ pub fn profileFor(os: std.Target.Os.Tag, arch: std.Target.Cpu.Arch) ?Profile {
         .cache_synchronization = if (arch == .aarch64) .compiler_rt_clear_cache else .coherent,
         .write_protection = .process_page_transition,
     };
-    if (os == .windows and arch == .x86_64) return .{
+    if (os == .windows and (arch == .x86_64 or arch == .aarch64)) return .{
         .os = .windows,
-        .arch = .x86_64,
+        .arch = if (arch == .aarch64) .aarch64 else .x86_64,
         .backend = .windows_virtual_protect,
         .cache_synchronization = .windows_flush_instruction_cache,
         .write_protection = .process_page_transition,
@@ -306,6 +306,37 @@ pub fn writeWindowsUnwindLayout(dst: []u8, code: []const u8, unwind_info: []cons
     std.mem.writeInt(u32, rf[0..4], 0, .little);
     std.mem.writeInt(u32, rf[4..8], @intCast(code.len), .little);
     std.mem.writeInt(u32, rf[8..12], layout.unwind_offset, .little);
+    return layout;
+}
+
+/// Compute the 4-byte-aligned layout placing `[code][.xdata][IMAGE_ARM64_RUNTIME_FUNCTION_ENTRY]`
+/// (8-byte `.pdata` entry) inside a single W^X mapping on Windows ARM64 (#500 / #1235).
+pub fn computeWindowsArm64UnwindLayout(code_len: usize, unwind_info_len: usize) error{InvalidCapacity}!WindowsUnwindLayout {
+    if (code_len == 0 or (code_len % 4) != 0 or unwind_info_len == 0) return error.InvalidCapacity;
+    const unwind_off = std.mem.alignForward(usize, code_len, 4);
+    const after_unwind = std.math.add(usize, unwind_off, unwind_info_len) catch return error.InvalidCapacity;
+    const rf_off = std.mem.alignForward(usize, after_unwind, 4);
+    const total = std.math.add(usize, rf_off, 8) catch return error.InvalidCapacity;
+    if (total > std.math.maxInt(u32)) return error.InvalidCapacity;
+    return .{
+        .unwind_offset = @intCast(unwind_off),
+        .runtime_fn_offset = @intCast(rf_off),
+        .total_bytes = total,
+    };
+}
+
+/// Populate `[code][.xdata][pad][IMAGE_ARM64_RUNTIME_FUNCTION_ENTRY]` into a writable mapping slice.
+pub fn writeWindowsArm64UnwindLayout(dst: []u8, code: []const u8, unwind_info: []const u8) error{InvalidCapacity}!WindowsUnwindLayout {
+    const layout = try computeWindowsArm64UnwindLayout(code.len, unwind_info.len);
+    if (layout.total_bytes > dst.len) return error.InvalidCapacity;
+    @memcpy(dst[0..code.len], code);
+    const unwind_end = layout.unwind_offset + unwind_info.len;
+    @memcpy(dst[layout.unwind_offset..unwind_end], unwind_info);
+    if (layout.runtime_fn_offset > unwind_end) @memset(dst[unwind_end..layout.runtime_fn_offset], 0);
+    // Microsoft ARM64 IMAGE_ARM64_RUNTIME_FUNCTION_ENTRY: { BeginAddress = 0, UnwindData = unwind_offset (Flag=0) }.
+    const rf = dst[layout.runtime_fn_offset..][0..8];
+    std.mem.writeInt(u32, rf[0..4], 0, .little);
+    std.mem.writeInt(u32, rf[4..8], layout.unwind_offset, .little);
     return layout;
 }
 
@@ -476,9 +507,9 @@ pub const Memory = struct {
         return memory;
     }
 
-    /// Publish immutable executable bytes and, on Windows x64, co-locate
-    /// `UNWIND_INFO` + `RUNTIME_FUNCTION` inside the same `PAGE_EXECUTE_READ`
-    /// mapping and register it via `RtlAddFunctionTable` (#500 / #501 / #1205).
+    /// Publish immutable executable bytes and, on Windows (x64 or ARM64), co-locate
+    /// unwind info + runtime function entry inside the same `PAGE_EXECUTE_READ`
+    /// mapping and register it via `RtlAddFunctionTable` (#500 / #501 / #1205 / #1235).
     /// Zero overhead on non-Windows targets.
     pub fn initFromBytesWithWindowsUnwind(
         code: []const u8,
@@ -489,10 +520,17 @@ pub const Memory = struct {
             return initFromBytes(code);
         }
         if (unwind_info.len == 0) return initFromBytes(code);
-        const layout = try computeWindowsUnwindLayout(code.len, unwind_info.len);
+        const layout = if (comptime selected.arch == .aarch64)
+            try computeWindowsArm64UnwindLayout(code.len, unwind_info.len)
+        else
+            try computeWindowsUnwindLayout(code.len, unwind_info.len);
         var memory = try Memory.init(layout.total_bytes);
         errdefer memory.deinit();
-        _ = try writeWindowsUnwindLayout(memory.writableBytes(), code, unwind_info);
+        if (comptime selected.arch == .aarch64) {
+            _ = try writeWindowsArm64UnwindLayout(memory.writableBytes(), code, unwind_info);
+        } else {
+            _ = try writeWindowsUnwindLayout(memory.writableBytes(), code, unwind_info);
+        }
         try memory.publish(code.len);
         const rf_ptr: *anyopaque = @ptrCast(memory.mapping.ptr + layout.runtime_fn_offset);
         if (RtlAddFunctionTable(rf_ptr, 1, @intCast(@intFromPtr(memory.mapping.ptr))) == 0) {
@@ -675,6 +713,11 @@ test "executable memory target matrix separates mapping from tier support" {
     try std.testing.expectEqual(Backend.windows_virtual_protect, win_x64.backend);
     try std.testing.expectEqual(CacheSynchronization.windows_flush_instruction_cache, win_x64.cache_synchronization);
     try std.testing.expectEqualSlices(u8, &.{ 1, 0, 3, 2, 2, 3, 1, 0 }, &(try win_x64.encode()));
+    const win_arm64 = profileFor(.windows, .aarch64).?;
+    try win_arm64.verify();
+    try std.testing.expectEqual(Backend.windows_virtual_protect, win_arm64.backend);
+    try std.testing.expectEqual(CacheSynchronization.windows_flush_instruction_cache, win_arm64.cache_synchronization);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0, 3, 1, 2, 3, 1, 0 }, &(try win_arm64.encode()));
     // Restricted Darwin mobile targets & wasm32 remain explicitly unsupported.
     try std.testing.expect(profileFor(.ios, .aarch64) == null);
     try std.testing.expect(profileFor(.linux, .wasm32) == null);
@@ -783,4 +826,22 @@ test "windows x64 SEH co-located UNWIND_INFO and RUNTIME_FUNCTION layout (#1205)
     try std.testing.expectEqual(@as(u32, 8), std.mem.readInt(u32, buf[24..28], .little));
     try std.testing.expectError(error.InvalidCapacity, computeWindowsUnwindLayout(0, 8));
     try std.testing.expectError(error.InvalidCapacity, computeWindowsUnwindLayout(6, 0));
+}
+
+test "windows ARM64 SEH co-located .xdata and .pdata layout (#500 / #1235)" {
+    const code = [_]u8{ 0x40, 0x05, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6 }; // 8 bytes (2 AArch64 insns)
+    const xdata = [_]u8{ 0x02, 0x00, 0x20, 0x08, 0xe4, 0xe4, 0xe4, 0xe4 }; // 8 bytes
+    const layout = try computeWindowsArm64UnwindLayout(code.len, xdata.len);
+    try std.testing.expectEqual(@as(u32, 8), layout.unwind_offset);
+    try std.testing.expectEqual(@as(u32, 16), layout.runtime_fn_offset);
+    try std.testing.expectEqual(@as(usize, 24), layout.total_bytes);
+
+    var buf: [28]u8 = @splat(0xbb);
+    _ = try writeWindowsArm64UnwindLayout(&buf, &code, &xdata);
+    try std.testing.expectEqualSlices(u8, &code, buf[0..8]);
+    try std.testing.expectEqualSlices(u8, &xdata, buf[8..16]);
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, buf[16..20], .little));
+    try std.testing.expectEqual(@as(u32, 8), std.mem.readInt(u32, buf[20..24], .little));
+    try std.testing.expectError(error.InvalidCapacity, computeWindowsArm64UnwindLayout(6, 8));
+    try std.testing.expectError(error.InvalidCapacity, computeWindowsArm64UnwindLayout(8, 0));
 }
