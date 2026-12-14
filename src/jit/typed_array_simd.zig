@@ -102,8 +102,33 @@ pub const KernelOp = enum(u8) {
     add_vec,
     sub_vec,
     mul_vec,
+    add_clamped,
+    sub_clamped,
+    bit_and,
+    bit_or,
+    bit_xor,
     scale_add,
     sum_i32,
+    sum_i64,
+    dot_i32,
+    min_i32,
+    max_i32,
+    min_u32,
+    max_u32,
+
+    pub fn isReduction(self: KernelOp) bool {
+        return switch (self) {
+            .sum_i32, .sum_i64, .dot_i32, .min_i32, .max_i32, .min_u32, .max_u32 => true,
+            else => false,
+        };
+    }
+
+    pub fn readsB(self: KernelOp) bool {
+        return switch (self) {
+            .add_vec, .sub_vec, .mul_vec, .add_clamped, .sub_clamped, .bit_and, .bit_or, .bit_xor, .dot_i32 => true,
+            else => false,
+        };
+    }
 };
 
 pub const Status = enum(u64) {
@@ -198,9 +223,14 @@ pub const PublishedKernel = struct {
 pub fn isSupportedKernel(op: KernelOp, elem: ElementKind) bool {
     return switch (op) {
         .fill, .copy => true,
-        .add_vec, .sub_vec, .mul_vec => elem == .i32 or elem == .f32 or elem == .f64,
+        .add_vec, .sub_vec => elem == .i32 or elem == .f32 or elem == .f64 or elem == .bigint64 or elem == .biguint64,
+        .mul_vec => elem == .i32 or elem == .f32 or elem == .f64,
+        .add_clamped, .sub_clamped => elem == .u8_clamped,
+        .bit_and, .bit_or, .bit_xor => !elem.isFloat() and elem != .u8_clamped,
         .scale_add => elem == .f32 or elem == .f64,
-        .sum_i32 => elem == .i32,
+        .sum_i32, .dot_i32, .min_i32, .max_i32 => elem == .i32,
+        .min_u32, .max_u32 => elem == .u32,
+        .sum_i64 => elem == .bigint64 or elem == .biguint64,
     };
 }
 
@@ -323,9 +353,9 @@ fn compileAarch64(
     try a.load64(7, 0, @offsetOf(KernelArgs, "imm1"));
 
     const shift = elem.log2Width();
-    const writes_dst = op != .sum_i32;
+    const writes_dst = !op.isReduction();
     const reads_a = op != .fill;
-    const reads_b = (op == .add_vec or op == .sub_vec or op == .mul_vec);
+    const reads_b = op.readsB();
 
     // Preheader bounds guards (overflow-free: len > (byte_len >> shift)).
     if (writes_dst) try emitAarch64BoundsGuard(&a, @offsetOf(KernelArgs, "dst_byte_len"), shift, &trap_oob, allocator);
@@ -334,7 +364,7 @@ fn compileAarch64(
 
     // Zero-length fast exit (after detach/bounds checks!).
     var zero_len_branch: ?usize = null;
-    if (op != .sum_i32) {
+    if (!op.isReduction()) {
         zero_len_branch = try a.branchZero64Placeholder(4);
     }
 
@@ -430,6 +460,11 @@ fn compileAarch64(
                     .mul_vec => 0x6e60_dc00, // FMUL V0.2D, V0.2D, V1.2D
                     else => unreachable,
                 },
+                .bigint64, .biguint64 => switch (op) {
+                    .add_vec => 0x4ee0_8400, // ADD V0.2D, V0.2D, V1.2D
+                    .sub_vec => 0x6ee0_8400, // SUB V0.2D, V0.2D, V1.2D
+                    else => unreachable,
+                },
                 else => unreachable,
             };
             try a.emit32(vec_op | (1 << 16) | (0 << 5) | 0);
@@ -476,9 +511,92 @@ fn compileAarch64(
                     }
                     try a.emit32(0xfc00_8400 | (1 << 5) | 0); // STR D0, [x1], #8
                 },
+                .bigint64, .biguint64 => {
+                    try a.emit32(0xf840_8400 | (2 << 5) | 9); // LDR X9, [x2], #8
+                    try a.emit32(0xf840_8400 | (3 << 5) | 10); // LDR X10, [x3], #8
+                    switch (op) {
+                        .add_vec => try a.emit32(0x8b00_0000 | (10 << 16) | (9 << 5) | 9),
+                        .sub_vec => try a.emit32(0xcb00_0000 | (10 << 16) | (9 << 5) | 9),
+                        else => unreachable,
+                    }
+                    try a.emit32(0xf800_8400 | (1 << 5) | 9); // STR X9, [x1], #8
+                },
                 else => unreachable,
             }
             try a.subtractImmediateSetFlags64(4, 4, 1);
+            const back_tail = try a.branchConditionPlaceholder(.ne);
+            try a.patchConditionBranch(back_tail, tail_loop);
+            try a.patchCompareBranch(skip_tail, a.position());
+        },
+        .add_clamped, .sub_clamped => {
+            // Uint8ClampedArray: 16-wide unsigned saturating NEON UQADD.16B / UQSUB.16B!
+            try a.compareImmediate64(4, 16);
+            const skip_vec = try a.branchConditionPlaceholder(.lo);
+            const vec_loop = a.position();
+            try a.emit32(0x3cc1_0400 | (2 << 5) | 0); // LDR Q0, [x2], #16
+            try a.emit32(0x3cc1_0400 | (3 << 5) | 1); // LDR Q1, [x3], #16
+            const sat_op: u32 = if (op == .add_clamped) 0x6e20_0c00 else 0x6e20_2c00;
+            try a.emit32(sat_op | (1 << 16) | (0 << 5) | 0);
+            try a.emit32(0x3c81_0400 | (1 << 5) | 0); // STR Q0, [x1], #16
+            try a.subtractImmediate64(4, 4, 16);
+            try a.compareImmediate64(4, 16);
+            const back_vec = try a.branchConditionPlaceholder(.hs);
+            try a.patchConditionBranch(back_vec, vec_loop);
+            try a.patchConditionBranch(skip_vec, a.position());
+
+            const skip_tail = try a.branchZero64Placeholder(4);
+            try a.movImmediate32(11, 255);
+            const tail_loop = a.position();
+            try a.emit32(0x3840_1400 | (2 << 5) | 9); // LDRB W9, [x2], #1
+            try a.emit32(0x3840_1400 | (3 << 5) | 10); // LDRB W10, [x3], #1
+            if (op == .add_clamped) {
+                try a.emit32(0x0b00_0000 | (10 << 16) | (9 << 5) | 9); // ADD W9, W9, W10
+                try a.emit32(0x7103_fc00 | (9 << 5) | 31); // CMP W9, #255
+                try a.emit32(0x1a89_8169); // CSEL W9, W11, W9, HI
+            } else {
+                try a.emit32(0x6b00_0000 | (10 << 16) | (9 << 5) | 9); // SUBS W9, W9, W10
+                try a.emit32(0x1a89_33e9); // CSEL W9, WZR, W9, LO
+            }
+            try a.emit32(0x3800_1400 | (1 << 5) | 9); // STRB W9, [x1], #1
+            try a.subtractImmediateSetFlags64(4, 4, 1);
+            const back_tail = try a.branchConditionPlaceholder(.ne);
+            try a.patchConditionBranch(back_tail, tail_loop);
+            try a.patchCompareBranch(skip_tail, a.position());
+        },
+        .bit_and, .bit_or, .bit_xor => {
+            // Byte-width-independent 16-byte NEON bitwise loop over total_bytes (x5) + byte tail!
+            try a.compareImmediate64(5, 16);
+            const skip_vec = try a.branchConditionPlaceholder(.lo);
+            const vec_loop = a.position();
+            try a.emit32(0x3cc1_0400 | (2 << 5) | 0); // LDR Q0, [x2], #16
+            try a.emit32(0x3cc1_0400 | (3 << 5) | 1); // LDR Q1, [x3], #16
+            const bit_vec_op: u32 = switch (op) {
+                .bit_and => 0x4e20_1c00, // AND V0.16B, V0.16B, V1.16B
+                .bit_or => 0x4ea0_1c00, // ORR V0.16B, V0.16B, V1.16B
+                .bit_xor => 0x6e20_1c00, // EOR V0.16B, V0.16B, V1.16B
+                else => unreachable,
+            };
+            try a.emit32(bit_vec_op | (1 << 16) | (0 << 5) | 0);
+            try a.emit32(0x3c81_0400 | (1 << 5) | 0); // STR Q0, [x1], #16
+            try a.subtractImmediate64(5, 5, 16);
+            try a.compareImmediate64(5, 16);
+            const back_vec = try a.branchConditionPlaceholder(.hs);
+            try a.patchConditionBranch(back_vec, vec_loop);
+            try a.patchConditionBranch(skip_vec, a.position());
+
+            const skip_tail = try a.branchZero64Placeholder(5);
+            const tail_loop = a.position();
+            try a.emit32(0x3840_1400 | (2 << 5) | 9); // LDRB W9, [x2], #1
+            try a.emit32(0x3840_1400 | (3 << 5) | 10); // LDRB W10, [x3], #1
+            const bit_scalar_op: u32 = switch (op) {
+                .bit_and => 0x8a00_0000, // AND X9, X9, X10
+                .bit_or => 0xaa00_0000, // ORR X9, X9, X10
+                .bit_xor => 0xca00_0000, // EOR X9, X9, X10
+                else => unreachable,
+            };
+            try a.emit32(bit_scalar_op | (10 << 16) | (9 << 5) | 9);
+            try a.emit32(0x3800_1400 | (1 << 5) | 9); // STRB W9, [x1], #1
+            try a.subtractImmediateSetFlags64(5, 5, 1);
             const back_tail = try a.branchConditionPlaceholder(.ne);
             try a.patchConditionBranch(back_tail, tail_loop);
             try a.patchCompareBranch(skip_tail, a.position());
@@ -551,6 +669,125 @@ fn compileAarch64(
             const tail_loop = a.position();
             try a.emit32(0xb840_4400 | (2 << 5) | 10); // LDR W10, [x2], #4
             try a.emit32(0x0b00_0000 | (10 << 16) | (9 << 5) | 9); // ADD W9, W9, W10
+            try a.subtractImmediateSetFlags64(4, 4, 1);
+            const back_tail = try a.branchConditionPlaceholder(.ne);
+            try a.patchConditionBranch(back_tail, tail_loop);
+            try a.patchCompareBranch(skip_tail, a.position());
+
+            try a.store64(9, 0, @offsetOf(KernelArgs, "out_result"));
+        },
+        .sum_i64 => {
+            try a.emit32(0x6e20_1c00 | (0 << 16) | (0 << 5) | 0); // EOR V0.16B, V0.16B, V0.16B
+            try a.compareImmediate64(4, 2);
+            const skip_vec = try a.branchConditionPlaceholder(.lo);
+            const vec_loop = a.position();
+            try a.emit32(0x3cc1_0400 | (2 << 5) | 1); // LDR Q1, [x2], #16
+            try a.emit32(0x4ee0_8400 | (1 << 16) | (0 << 5) | 0); // ADD V0.2D, V0.2D, V1.2D
+            try a.subtractImmediate64(4, 4, 2);
+            try a.compareImmediate64(4, 2);
+            const back_vec = try a.branchConditionPlaceholder(.hs);
+            try a.patchConditionBranch(back_vec, vec_loop);
+            try a.patchConditionBranch(skip_vec, a.position());
+
+            // ADDP D0, V0.2D; FMOV X9, D0
+            try a.emit32(0x5ef1_b800 | (0 << 5) | 0);
+            try a.emit32(0x9e66_0000 | (0 << 5) | 9);
+
+            const skip_tail = try a.branchZero64Placeholder(4);
+            const tail_loop = a.position();
+            try a.emit32(0xf840_8400 | (2 << 5) | 10); // LDR X10, [x2], #8
+            try a.emit32(0x8b00_0000 | (10 << 16) | (9 << 5) | 9); // ADD X9, X9, X10
+            try a.subtractImmediateSetFlags64(4, 4, 1);
+            const back_tail = try a.branchConditionPlaceholder(.ne);
+            try a.patchConditionBranch(back_tail, tail_loop);
+            try a.patchCompareBranch(skip_tail, a.position());
+
+            try a.store64(9, 0, @offsetOf(KernelArgs, "out_result"));
+        },
+        .dot_i32 => {
+            try a.emit32(0x6e20_1c00 | (0 << 16) | (0 << 5) | 0); // EOR V0.16B, V0.16B, V0.16B
+            try a.compareImmediate64(4, 4);
+            const skip_vec = try a.branchConditionPlaceholder(.lo);
+            const vec_loop = a.position();
+            try a.emit32(0x3cc1_0400 | (2 << 5) | 1); // LDR Q1, [x2], #16
+            try a.emit32(0x3cc1_0400 | (3 << 5) | 2); // LDR Q2, [x3], #16
+            try a.emit32(0x4ea0_9400 | (2 << 16) | (1 << 5) | 0); // MLA V0.4S, V1.4S, V2.4S
+            try a.subtractImmediate64(4, 4, 4);
+            try a.compareImmediate64(4, 4);
+            const back_vec = try a.branchConditionPlaceholder(.hs);
+            try a.patchConditionBranch(back_vec, vec_loop);
+            try a.patchConditionBranch(skip_vec, a.position());
+
+            // ADDV S0, V0.4S; UMOV W9, V0.S[0]
+            try a.emit32(0x4eb1_b800 | (0 << 5) | 0);
+            try a.emit32(0x0e04_3c00 | (0 << 5) | 9);
+
+            const skip_tail = try a.branchZero64Placeholder(4);
+            const tail_loop = a.position();
+            try a.emit32(0xb840_4400 | (2 << 5) | 10); // LDR W10, [x2], #4
+            try a.emit32(0xb840_4400 | (3 << 5) | 11); // LDR W11, [x3], #4
+            // MADD W9, W10, W11, W9: 0x1b00_0000 | (11<<16) | (9<<10) | (10<<5) | 9
+            try a.emit32(0x1b00_0000 | (11 << 16) | (9 << 10) | (10 << 5) | 9);
+            try a.subtractImmediateSetFlags64(4, 4, 1);
+            const back_tail = try a.branchConditionPlaceholder(.ne);
+            try a.patchConditionBranch(back_tail, tail_loop);
+            try a.patchCompareBranch(skip_tail, a.position());
+
+            try a.store64(9, 0, @offsetOf(KernelArgs, "out_result"));
+        },
+        .min_i32, .max_i32, .min_u32, .max_u32 => {
+            const identity: u32 = switch (op) {
+                .min_i32 => @bitCast(@as(i32, std.math.maxInt(i32))),
+                .max_i32 => @bitCast(@as(i32, std.math.minInt(i32))),
+                .min_u32 => std.math.maxInt(u32),
+                .max_u32 => 0,
+                else => unreachable,
+            };
+            try a.movImmediate32(9, @truncate(identity));
+            const hi16: u16 = @truncate(identity >> 16);
+            if (hi16 != 0) try a.emit32(0x72a0_0000 | (@as(u32, hi16) << 5) | 9); // MOVK W9, #hi16, LSL #16
+            try a.emit32(0x4e04_0c00 | (9 << 5) | 0); // DUP V0.4S, W9
+            try a.compareImmediate64(4, 4);
+            const skip_vec = try a.branchConditionPlaceholder(.lo);
+            const vec_loop = a.position();
+            try a.emit32(0x3cc1_0400 | (2 << 5) | 1); // LDR Q1, [x2], #16
+            const mm_vec_op: u32 = switch (op) {
+                .min_i32 => 0x4ea0_6c00, // SMIN V0.4S, V0.4S, V1.4S
+                .max_i32 => 0x4ea0_6400, // SMAX V0.4S, V0.4S, V1.4S
+                .min_u32 => 0x6ea0_6c00, // UMIN V0.4S, V0.4S, V1.4S
+                .max_u32 => 0x6ea0_6400, // UMAX V0.4S, V0.4S, V1.4S
+                else => unreachable,
+            };
+            try a.emit32(mm_vec_op | (1 << 16) | (0 << 5) | 0);
+            try a.subtractImmediate64(4, 4, 4);
+            try a.compareImmediate64(4, 4);
+            const back_vec = try a.branchConditionPlaceholder(.hs);
+            try a.patchConditionBranch(back_vec, vec_loop);
+            try a.patchConditionBranch(skip_vec, a.position());
+
+            // Across-lanes reduction -> W9
+            const mm_across: u32 = switch (op) {
+                .min_i32 => 0x4eb1_a800, // SMINV S0, V0.4S
+                .max_i32 => 0x4eb0_a800, // SMAXV S0, V0.4S
+                .min_u32 => 0x6eb1_a800, // UMINV S0, V0.4S
+                .max_u32 => 0x6eb0_a800, // UMAXV S0, V0.4S
+                else => unreachable,
+            };
+            try a.emit32(mm_across | (0 << 5) | 0);
+            try a.emit32(0x0e04_3c00 | (0 << 5) | 9); // UMOV W9, V0.S[0]
+
+            const skip_tail = try a.branchZero64Placeholder(4);
+            const tail_loop = a.position();
+            try a.emit32(0xb840_4400 | (2 << 5) | 10); // LDR W10, [x2], #4
+            try a.emit32(0x6b00_001f | (9 << 16) | (10 << 5)); // CMP W10, W9
+            const csel_cond: u32 = switch (op) {
+                .min_i32 => 0b1011, // LT
+                .max_i32 => 0b1100, // GT
+                .min_u32 => 0b0011, // LO
+                .max_u32 => 0b1000, // HI
+                else => unreachable,
+            };
+            try a.emit32(0x1a89_0149 | (csel_cond << 12)); // CSEL W9, W10, W9, cond
             try a.subtractImmediateSetFlags64(4, 4, 1);
             const back_tail = try a.branchConditionPlaceholder(.ne);
             try a.patchConditionBranch(back_tail, tail_loop);
@@ -701,16 +938,16 @@ fn compileX86_64(
     try asm_.load64(.rcx, argMem("len"));
 
     const shift = elem.log2Width();
-    const writes_dst = op != .sum_i32;
+    const writes_dst = !op.isReduction();
     const reads_a = op != .fill;
-    const reads_b = (op == .add_vec or op == .sub_vec or op == .mul_vec);
+    const reads_b = op.readsB();
 
     if (writes_dst) try emitX64BoundsGuard(&asm_, "dst_byte_len", shift, &trap_oob, allocator);
     if (reads_a) try emitX64BoundsGuard(&asm_, "src_a_byte_len", shift, &trap_oob, allocator);
     if (reads_b) try emitX64BoundsGuard(&asm_, "src_b_byte_len", shift, &trap_oob, allocator);
 
     var zero_len_branch: ?usize = null;
-    if (op != .sum_i32) {
+    if (!op.isReduction()) {
         try asm_.testReg64(.rcx, .rcx);
         zero_len_branch = try asm_.jccPlaceholder(.e);
     }
@@ -826,6 +1063,11 @@ fn compileX86_64(
                     .mul_vec => try asm_.mulpd(.xmm0, .xmm1),
                     else => unreachable,
                 },
+                .bigint64, .biguint64 => switch (op) {
+                    .add_vec => try asm_.paddq(.xmm0, .xmm1),
+                    .sub_vec => try asm_.psubq(.xmm0, .xmm1),
+                    else => unreachable,
+                },
                 else => unreachable,
             }
             try asm_.storeDqu(x86_64.Mem.baseDisp(.r8, 0), .xmm0);
@@ -875,12 +1117,105 @@ fn compileX86_64(
                     }
                     try asm_.storeSd(x86_64.Mem.baseDisp(.r8, 0), .xmm0);
                 },
+                .bigint64, .biguint64 => {
+                    try asm_.load64(.rax, x86_64.Mem.baseDisp(.r9, 0));
+                    try asm_.load64(.rdx, x86_64.Mem.baseDisp(.r10, 0));
+                    switch (op) {
+                        .add_vec => try asm_.aluReg64(.add, .rax, .rdx),
+                        .sub_vec => try asm_.aluReg64(.sub, .rax, .rdx),
+                        else => unreachable,
+                    }
+                    try asm_.store64(x86_64.Mem.baseDisp(.r8, 0), .rax);
+                },
                 else => unreachable,
             }
             try asm_.aluImm64(.add, .r9, elem.byteWidth());
             try asm_.aluImm64(.add, .r10, elem.byteWidth());
             try asm_.aluImm64(.add, .r8, elem.byteWidth());
             try asm_.aluImm64(.sub, .rcx, 1);
+            const back_tail = try asm_.jccPlaceholder(.ne);
+            try asm_.patchRel32(back_tail, tail_loop);
+            try asm_.patchRel32(skip_tail, asm_.position());
+        },
+        .add_clamped, .sub_clamped => {
+            try asm_.aluImm64(.cmp, .rcx, 16);
+            const skip_vec = try asm_.jccPlaceholder(.b);
+            const vec_loop = asm_.position();
+            try asm_.loadDqu(.xmm0, x86_64.Mem.baseDisp(.r9, 0));
+            try asm_.loadDqu(.xmm1, x86_64.Mem.baseDisp(.r10, 0));
+            if (op == .add_clamped) try asm_.paddusb(.xmm0, .xmm1) else try asm_.psubusb(.xmm0, .xmm1);
+            try asm_.storeDqu(x86_64.Mem.baseDisp(.r8, 0), .xmm0);
+            try asm_.aluImm64(.add, .r9, 16);
+            try asm_.aluImm64(.add, .r10, 16);
+            try asm_.aluImm64(.add, .r8, 16);
+            try asm_.aluImm64(.sub, .rcx, 16);
+            try asm_.aluImm64(.cmp, .rcx, 16);
+            const back_vec = try asm_.jccPlaceholder(.ae);
+            try asm_.patchRel32(back_vec, vec_loop);
+            try asm_.patchRel32(skip_vec, asm_.position());
+
+            try asm_.testReg64(.rcx, .rcx);
+            const skip_tail = try asm_.jccPlaceholder(.e);
+            const tail_loop = asm_.position();
+            try asm_.load8ZeroExt(.rax, x86_64.Mem.baseDisp(.r9, 0));
+            try asm_.load8ZeroExt(.rdx, x86_64.Mem.baseDisp(.r10, 0));
+            if (op == .add_clamped) {
+                try asm_.aluReg32(.add, .rax, .rdx);
+                try asm_.movImm32(.rdx, 255);
+                try asm_.aluImm64(.cmp, .rax, 255);
+                try asm_.cmovcc64(.a, .rax, .rdx);
+            } else {
+                try asm_.aluReg64(.sub, .rax, .rdx);
+                try asm_.movImm32(.rdx, 0);
+                try asm_.cmovcc64(.b, .rax, .rdx);
+            }
+            try asm_.store8(x86_64.Mem.baseDisp(.r8, 0), .rax);
+            try asm_.aluImm64(.add, .r9, 1);
+            try asm_.aluImm64(.add, .r10, 1);
+            try asm_.aluImm64(.add, .r8, 1);
+            try asm_.aluImm64(.sub, .rcx, 1);
+            const back_tail = try asm_.jccPlaceholder(.ne);
+            try asm_.patchRel32(back_tail, tail_loop);
+            try asm_.patchRel32(skip_tail, asm_.position());
+        },
+        .bit_and, .bit_or, .bit_xor => {
+            try asm_.aluImm64(.cmp, .rdx, 16);
+            const skip_vec = try asm_.jccPlaceholder(.b);
+            const vec_loop = asm_.position();
+            try asm_.loadDqu(.xmm0, x86_64.Mem.baseDisp(.r9, 0));
+            try asm_.loadDqu(.xmm1, x86_64.Mem.baseDisp(.r10, 0));
+            switch (op) {
+                .bit_and => try asm_.pand(.xmm0, .xmm1),
+                .bit_or => try asm_.por(.xmm0, .xmm1),
+                .bit_xor => try asm_.pxor(.xmm0, .xmm1),
+                else => unreachable,
+            }
+            try asm_.storeDqu(x86_64.Mem.baseDisp(.r8, 0), .xmm0);
+            try asm_.aluImm64(.add, .r9, 16);
+            try asm_.aluImm64(.add, .r10, 16);
+            try asm_.aluImm64(.add, .r8, 16);
+            try asm_.aluImm64(.sub, .rdx, 16);
+            try asm_.aluImm64(.cmp, .rdx, 16);
+            const back_vec = try asm_.jccPlaceholder(.ae);
+            try asm_.patchRel32(back_vec, vec_loop);
+            try asm_.patchRel32(skip_vec, asm_.position());
+
+            try asm_.testReg64(.rdx, .rdx);
+            const skip_tail = try asm_.jccPlaceholder(.e);
+            const tail_loop = asm_.position();
+            try asm_.load8ZeroExt(.rax, x86_64.Mem.baseDisp(.r9, 0));
+            try asm_.load8ZeroExt(.rcx, x86_64.Mem.baseDisp(.r10, 0));
+            switch (op) {
+                .bit_and => try asm_.aluReg32(.and_, .rax, .rcx),
+                .bit_or => try asm_.aluReg32(.or_, .rax, .rcx),
+                .bit_xor => try asm_.aluReg32(.xor_, .rax, .rcx),
+                else => unreachable,
+            }
+            try asm_.store8(x86_64.Mem.baseDisp(.r8, 0), .rax);
+            try asm_.aluImm64(.add, .r9, 1);
+            try asm_.aluImm64(.add, .r10, 1);
+            try asm_.aluImm64(.add, .r8, 1);
+            try asm_.aluImm64(.sub, .rdx, 1);
             const back_tail = try asm_.jccPlaceholder(.ne);
             try asm_.patchRel32(back_tail, tail_loop);
             try asm_.patchRel32(skip_tail, asm_.position());
@@ -977,6 +1312,143 @@ fn compileX86_64(
 
             try asm_.store64(argMem("out_result"), .rax);
         },
+        .sum_i64 => {
+            try asm_.pxor(.xmm0, .xmm0);
+            try asm_.aluImm64(.cmp, .rcx, 2);
+            const skip_vec = try asm_.jccPlaceholder(.b);
+            const vec_loop = asm_.position();
+            try asm_.loadDqu(.xmm1, x86_64.Mem.baseDisp(.r9, 0));
+            try asm_.paddq(.xmm0, .xmm1);
+            try asm_.aluImm64(.add, .r9, 16);
+            try asm_.aluImm64(.sub, .rcx, 2);
+            try asm_.aluImm64(.cmp, .rcx, 2);
+            const back_vec = try asm_.jccPlaceholder(.ae);
+            try asm_.patchRel32(back_vec, vec_loop);
+            try asm_.patchRel32(skip_vec, asm_.position());
+
+            try asm_.movdqa(.xmm1, .xmm0);
+            try asm_.psrldqImm(.xmm1, 8);
+            try asm_.paddq(.xmm0, .xmm1);
+            try asm_.movqToGpr(.rax, .xmm0);
+
+            try asm_.testReg64(.rcx, .rcx);
+            const skip_tail = try asm_.jccPlaceholder(.e);
+            const tail_loop = asm_.position();
+            try asm_.load64(.rdx, x86_64.Mem.baseDisp(.r9, 0));
+            try asm_.aluReg64(.add, .rax, .rdx);
+            try asm_.aluImm64(.add, .r9, 8);
+            try asm_.aluImm64(.sub, .rcx, 1);
+            const back_tail = try asm_.jccPlaceholder(.ne);
+            try asm_.patchRel32(back_tail, tail_loop);
+            try asm_.patchRel32(skip_tail, asm_.position());
+
+            try asm_.store64(argMem("out_result"), .rax);
+        },
+        .dot_i32 => {
+            try asm_.pxor(.xmm0, .xmm0);
+            try asm_.aluImm64(.cmp, .rcx, 4);
+            const skip_vec = try asm_.jccPlaceholder(.b);
+            const vec_loop = asm_.position();
+            try asm_.loadDqu(.xmm1, x86_64.Mem.baseDisp(.r9, 0));
+            try asm_.loadDqu(.xmm2, x86_64.Mem.baseDisp(.r10, 0));
+            try asm_.pmulld(.xmm1, .xmm2);
+            try asm_.paddd(.xmm0, .xmm1);
+            try asm_.aluImm64(.add, .r9, 16);
+            try asm_.aluImm64(.add, .r10, 16);
+            try asm_.aluImm64(.sub, .rcx, 4);
+            try asm_.aluImm64(.cmp, .rcx, 4);
+            const back_vec = try asm_.jccPlaceholder(.ae);
+            try asm_.patchRel32(back_vec, vec_loop);
+            try asm_.patchRel32(skip_vec, asm_.position());
+
+            try asm_.movdqa(.xmm1, .xmm0);
+            try asm_.psrldqImm(.xmm1, 8);
+            try asm_.paddd(.xmm0, .xmm1);
+            try asm_.movdqa(.xmm1, .xmm0);
+            try asm_.psrldqImm(.xmm1, 4);
+            try asm_.paddd(.xmm0, .xmm1);
+            try asm_.movdToGpr(.rax, .xmm0);
+
+            try asm_.testReg64(.rcx, .rcx);
+            const skip_tail = try asm_.jccPlaceholder(.e);
+            const tail_loop = asm_.position();
+            try asm_.load32(.rdx, x86_64.Mem.baseDisp(.r9, 0));
+            try asm_.load32(.r8, x86_64.Mem.baseDisp(.r10, 0));
+            try asm_.imulReg32(.rdx, .r8);
+            try asm_.aluReg32(.add, .rax, .rdx);
+            try asm_.aluImm64(.add, .r9, 4);
+            try asm_.aluImm64(.add, .r10, 4);
+            try asm_.aluImm64(.sub, .rcx, 1);
+            const back_tail = try asm_.jccPlaceholder(.ne);
+            try asm_.patchRel32(back_tail, tail_loop);
+            try asm_.patchRel32(skip_tail, asm_.position());
+
+            try asm_.store64(argMem("out_result"), .rax);
+        },
+        .min_i32, .max_i32, .min_u32, .max_u32 => {
+            const identity: u32 = switch (op) {
+                .min_i32 => @bitCast(@as(i32, std.math.maxInt(i32))),
+                .max_i32 => @bitCast(@as(i32, std.math.minInt(i32))),
+                .min_u32 => std.math.maxInt(u32),
+                .max_u32 => 0,
+                else => unreachable,
+            };
+            try asm_.movImm32(.rax, identity);
+            try asm_.movdFromGpr(.xmm0, .rax);
+            try asm_.pshufd(.xmm0, .xmm0, 0);
+            try asm_.aluImm64(.cmp, .rcx, 4);
+            const skip_vec = try asm_.jccPlaceholder(.b);
+            const vec_loop = asm_.position();
+            try asm_.loadDqu(.xmm1, x86_64.Mem.baseDisp(.r9, 0));
+            switch (op) {
+                .min_i32 => try asm_.pminsd(.xmm0, .xmm1),
+                .max_i32 => try asm_.pmaxsd(.xmm0, .xmm1),
+                .min_u32 => try asm_.pminud(.xmm0, .xmm1),
+                .max_u32 => try asm_.pmaxud(.xmm0, .xmm1),
+                else => unreachable,
+            }
+            try asm_.aluImm64(.add, .r9, 16);
+            try asm_.aluImm64(.sub, .rcx, 4);
+            try asm_.aluImm64(.cmp, .rcx, 4);
+            const back_vec = try asm_.jccPlaceholder(.ae);
+            try asm_.patchRel32(back_vec, vec_loop);
+            try asm_.patchRel32(skip_vec, asm_.position());
+
+            // Horizontal 4-lane reduction -> eax
+            inline for (.{ 8, 4 }) |sh| {
+                try asm_.movdqa(.xmm1, .xmm0);
+                try asm_.psrldqImm(.xmm1, sh);
+                switch (op) {
+                    .min_i32 => try asm_.pminsd(.xmm0, .xmm1),
+                    .max_i32 => try asm_.pmaxsd(.xmm0, .xmm1),
+                    .min_u32 => try asm_.pminud(.xmm0, .xmm1),
+                    .max_u32 => try asm_.pmaxud(.xmm0, .xmm1),
+                    else => unreachable,
+                }
+            }
+            try asm_.movdToGpr(.rax, .xmm0);
+
+            try asm_.testReg64(.rcx, .rcx);
+            const skip_tail = try asm_.jccPlaceholder(.e);
+            const tail_loop = asm_.position();
+            try asm_.load32(.rdx, x86_64.Mem.baseDisp(.r9, 0));
+            try asm_.aluReg32(.cmp, .rdx, .rax);
+            const cc: x86_64.Condition = switch (op) {
+                .min_i32 => .l,
+                .max_i32 => .g,
+                .min_u32 => .b,
+                .max_u32 => .a,
+                else => unreachable,
+            };
+            try asm_.cmovcc64(cc, .rax, .rdx);
+            try asm_.aluImm64(.add, .r9, 4);
+            try asm_.aluImm64(.sub, .rcx, 1);
+            const back_tail = try asm_.jccPlaceholder(.ne);
+            try asm_.patchRel32(back_tail, tail_loop);
+            try asm_.patchRel32(skip_tail, asm_.position());
+
+            try asm_.store64(argMem("out_result"), .rax);
+        },
     }
 
     if (zero_len_branch) |zb| try asm_.patchRel32(zb, asm_.position());
@@ -1019,6 +1491,385 @@ fn compileX86_64(
         .allocator = allocator,
         .op = op,
         .elem = elem,
+        .abi = abi,
+        .mitigations = mitigations,
+        .unwind = .{ .x86_64_frame_pointer = .{
+            .epilogue_offset = std.math.cast(u32, epilogue_offset) orelse return error.CodeTooLarge,
+            .saved_gpr_count = 0,
+        } },
+        .code = code,
+    };
+    try out.envelope().verify();
+    return out;
+}
+
+// ===========================================================================
+// Native DataView Endian-Aware Unaligned Load / Store Kernels (#472 / #1254)
+// ===========================================================================
+
+pub const DataViewOp = enum(u8) {
+    get,
+    set,
+};
+
+/// ABI-neutral single-pointer argument block for native `DataView` get/set:
+/// - `base`: pointer to the start of the `DataView` byte slice
+/// - `byte_offset`: unsigned byte offset inside the `DataView` (may be unaligned
+///   or arbitrarily large, e.g. `maxInt(u64)`; checked overflow-free!)
+/// - `byte_length`: current resizable/growable `DataView` byteLength
+/// - `flags`: `flag_detached` / `flag_shared_strict_atomic`
+/// - `value_bits`: input bit-pattern on `set`, output canonical bit-pattern on `get`
+///   (sign-extended to `i64` for signed ints; zero-extended for unsigned ints;
+///   exact IEEE-754 bits preserving NaN payloads for `f32`/`f64`).
+pub const DataViewArgs = extern struct {
+    base: usize = 0,
+    byte_offset: u64 = 0,
+    byte_length: u64 = 0,
+    flags: u64 = 0,
+    value_bits: u64 = 0,
+};
+
+pub const DataViewFn = *const fn (*DataViewArgs) callconv(.c) u64;
+
+pub const CompiledDataViewKernel = struct {
+    allocator: std.mem.Allocator,
+    op: DataViewOp,
+    elem: ElementKind,
+    little_endian: bool,
+    abi: TargetAbi,
+    mitigations: MitigationPolicy,
+    unwind: observability.UnwindPlan,
+    code: []u8,
+
+    pub fn deinit(self: *CompiledDataViewKernel) void {
+        self.allocator.free(self.code);
+        self.code = &.{};
+    }
+
+    pub fn envelope(self: *const CompiledDataViewKernel) backend_contract.ArtifactEnvelope {
+        return .{
+            .kind = .optimizer,
+            .abi = self.abi,
+            .mitigations = self.mitigations,
+            .code = self.code,
+            .unwind = self.unwind,
+        };
+    }
+
+    pub fn publishHost(self: *const CompiledDataViewKernel) !PublishedDataViewKernel {
+        const host = TargetAbi.host() orelse return error.UnsupportedTarget;
+        if (host != self.abi) return error.UnsupportedTarget;
+        const pub_art = try self.envelope().publishVerified();
+        return .{
+            .memory = pub_art.memory,
+            .entry = @ptrCast(@alignCast(pub_art.memory.executableBytes().ptr)),
+        };
+    }
+};
+
+pub const PublishedDataViewKernel = struct {
+    memory: executable_memory.Memory,
+    entry: DataViewFn,
+
+    pub fn deinit(self: *PublishedDataViewKernel) void {
+        self.memory.deinit();
+    }
+
+    pub fn call(self: *const PublishedDataViewKernel, args: *DataViewArgs) Status {
+        return @enumFromInt(self.entry(args));
+    }
+};
+
+pub fn isSupportedDataViewElement(elem: ElementKind) bool {
+    // ECMA-262 DataView supports all 10 non-clamped element kinds.
+    return elem != .u8_clamped;
+}
+
+pub fn compileDataView(
+    allocator: std.mem.Allocator,
+    op: DataViewOp,
+    elem: ElementKind,
+    little_endian: bool,
+    abi: TargetAbi,
+    mitigations: MitigationPolicy,
+) CompileError!CompiledDataViewKernel {
+    if (!isSupportedDataViewElement(elem)) return error.UnsupportedKernel;
+    try mitigations.verify(abi);
+    return switch (abi.isa()) {
+        .aarch64 => compileDataViewAarch64(allocator, op, elem, little_endian, abi, mitigations),
+        .x86_64 => compileDataViewX86_64(allocator, op, elem, little_endian, abi, mitigations),
+    };
+}
+
+fn compileDataViewAarch64(
+    allocator: std.mem.Allocator,
+    op: DataViewOp,
+    elem: ElementKind,
+    little_endian: bool,
+    abi: TargetAbi,
+    mitigations: MitigationPolicy,
+) CompileError!CompiledDataViewKernel {
+    var a = try aarch64.Assembler.initDynamic(allocator, 128);
+    defer a.deinit();
+
+    var ret_branches = aarch64.ReturnBranches.init(allocator);
+    defer ret_branches.deinit();
+    var trap_detached: std.ArrayListUnmanaged(usize) = .empty;
+    defer trap_detached.deinit(allocator);
+    var fallback_scalar: std.ArrayListUnmanaged(usize) = .empty;
+    defer fallback_scalar.deinit(allocator);
+    var trap_oob: std.ArrayListUnmanaged(usize) = .empty;
+    defer trap_oob.deinit(allocator);
+
+    if (mitigations.aarch64_bti) try a.emit32(0xd503_245f); // BTI c
+
+    // Guards: detached, strict shared-atomic, and overflow-free bounds check:
+    //   if (byte_length < width) trap_oob;
+    //   if (byte_offset > byte_length - width) trap_oob;
+    try a.load64(9, 0, @offsetOf(DataViewArgs, "flags"));
+    try emitTstImmBit64(&a, 9, 0);
+    try trap_detached.append(allocator, try a.branchConditionPlaceholder(.ne));
+    try emitTstImmBit64(&a, 9, 1);
+    try fallback_scalar.append(allocator, try a.branchConditionPlaceholder(.ne));
+
+    try a.load64(1, 0, @offsetOf(DataViewArgs, "base"));
+    try a.load64(2, 0, @offsetOf(DataViewArgs, "byte_offset"));
+    try a.load64(3, 0, @offsetOf(DataViewArgs, "byte_length"));
+
+    const width: u12 = elem.byteWidth();
+    try a.compareImmediate64(3, width);
+    try trap_oob.append(allocator, try a.branchConditionPlaceholder(.lo));
+    try a.subtractImmediate64(3, 3, width); // max_offset = byte_length - width (no underflow)
+    try a.compareRegister64(2, 3); // cmp byte_offset, max_offset
+    try trap_oob.append(allocator, try a.branchConditionPlaceholder(.hi));
+
+    // x1 = base + byte_offset (guaranteed in-bounds for `width` bytes, may be unaligned!)
+    try a.emit32(0x8b00_0000 | (2 << 16) | (1 << 5) | 1); // ADD X1, X1, X2
+
+    switch (op) {
+        .get => {
+            switch (elem.byteWidth()) {
+                1 => try a.emit32(0x3940_0000 | (1 << 5) | 9), // LDRB W9, [x1]
+                2 => try a.emit32(0x7940_0000 | (1 << 5) | 9), // LDRH W9, [x1]
+                4 => try a.emit32(0xb940_0000 | (1 << 5) | 9), // LDR  W9, [x1]
+                8 => try a.emit32(0xf940_0000 | (1 << 5) | 9), // LDR  X9, [x1]
+                else => unreachable,
+            }
+            if (!little_endian) {
+                switch (elem.byteWidth()) {
+                    1 => {},
+                    2 => try a.emit32(0x5ac0_0400 | (9 << 5) | 9), // REV16 W9, W9
+                    4 => try a.emit32(0x5ac0_0800 | (9 << 5) | 9), // REV   W9, W9
+                    8 => try a.emit32(0xdac0_0c00 | (9 << 5) | 9), // REV   X9, X9
+                    else => unreachable,
+                }
+            }
+            // Canonical sign-extension for signed integers (keeps unsigned/f32/f64 zero-extended).
+            switch (elem) {
+                .i8 => try a.emit32(0x9340_1c00 | (9 << 5) | 9), // SXTB X9, W9
+                .i16 => try a.emit32(0x9340_3c00 | (9 << 5) | 9), // SXTH X9, W9
+                .i32 => try a.emit32(0x9340_7c00 | (9 << 5) | 9), // SXTW X9, W9
+                else => {},
+            }
+            try a.store64(9, 0, @offsetOf(DataViewArgs, "value_bits"));
+        },
+        .set => {
+            try a.load64(9, 0, @offsetOf(DataViewArgs, "value_bits"));
+            if (!little_endian) {
+                switch (elem.byteWidth()) {
+                    1 => {},
+                    2 => try a.emit32(0x5ac0_0400 | (9 << 5) | 9), // REV16 W9, W9
+                    4 => try a.emit32(0x5ac0_0800 | (9 << 5) | 9), // REV   W9, W9
+                    8 => try a.emit32(0xdac0_0c00 | (9 << 5) | 9), // REV   X9, X9
+                    else => unreachable,
+                }
+            }
+            switch (elem.byteWidth()) {
+                1 => try a.emit32(0x3900_0000 | (1 << 5) | 9), // STRB W9, [x1]
+                2 => try a.emit32(0x7900_0000 | (1 << 5) | 9), // STRH W9, [x1]
+                4 => try a.emit32(0xb900_0000 | (1 << 5) | 9), // STR  W9, [x1]
+                8 => try a.emit32(0xf900_0000 | (1 << 5) | 9), // STR  X9, [x1]
+                else => unreachable,
+            }
+        },
+    }
+
+    try a.movImmediate32(0, @intCast(@intFromEnum(Status.ok)));
+    try ret_branches.emit(&a);
+
+    if (trap_detached.items.len > 0) {
+        const pos = a.position();
+        for (trap_detached.items) |br| try a.patchConditionBranch(br, pos);
+        try a.movImmediate32(0, @intCast(@intFromEnum(Status.trap_detached)));
+        try ret_branches.emit(&a);
+    }
+    if (fallback_scalar.items.len > 0) {
+        const pos = a.position();
+        for (fallback_scalar.items) |br| try a.patchConditionBranch(br, pos);
+        try a.movImmediate32(0, @intCast(@intFromEnum(Status.fallback_scalar)));
+        try ret_branches.emit(&a);
+    }
+    if (trap_oob.items.len > 0) {
+        const pos = a.position();
+        for (trap_oob.items) |br| try a.patchConditionBranch(br, pos);
+        try a.movImmediate32(0, @intCast(@intFromEnum(Status.trap_out_of_bounds)));
+        try ret_branches.emit(&a);
+    }
+
+    try ret_branches.patchAll(&a, a.position());
+    try a.ret();
+
+    const code = try allocator.dupe(u8, a.bytes());
+    errdefer allocator.free(code);
+    const out = CompiledDataViewKernel{
+        .allocator = allocator,
+        .op = op,
+        .elem = elem,
+        .little_endian = little_endian,
+        .abi = abi,
+        .mitigations = mitigations,
+        .unwind = .aarch64_leaf,
+        .code = code,
+    };
+    try out.envelope().verify();
+    return out;
+}
+
+fn dvArgMem(comptime field: []const u8) x86_64.Mem {
+    return x86_64.Mem.baseDisp(.r11, @intCast(@offsetOf(DataViewArgs, field)));
+}
+
+fn compileDataViewX86_64(
+    allocator: std.mem.Allocator,
+    op: DataViewOp,
+    elem: ElementKind,
+    little_endian: bool,
+    abi: TargetAbi,
+    mitigations: MitigationPolicy,
+) CompileError!CompiledDataViewKernel {
+    var asm_ = try x86_64.Assembler.initDynamic(allocator, 128);
+    defer asm_.deinit();
+
+    var ret_branches = x86_64.ReturnBranches.init(allocator);
+    defer ret_branches.deinit();
+    var trap_detached: std.ArrayListUnmanaged(usize) = .empty;
+    defer trap_detached.deinit(allocator);
+    var fallback_scalar: std.ArrayListUnmanaged(usize) = .empty;
+    defer fallback_scalar.deinit(allocator);
+    var trap_oob: std.ArrayListUnmanaged(usize) = .empty;
+    defer trap_oob.deinit(allocator);
+
+    if (mitigations.x86_cet_ibt) try asm_.endbr64();
+    try asm_.pushReg(.rbp);
+    try asm_.movReg64(.rbp, .rsp);
+
+    const arg0: x86_64.Reg = if (abi == .windows_x86_64) .rcx else .rdi;
+    try asm_.movReg64(.r11, arg0);
+
+    try asm_.load64(.rax, dvArgMem("flags"));
+    try asm_.aluImm64(.and_, .rax, flag_detached);
+    try asm_.testReg64(.rax, .rax);
+    try trap_detached.append(allocator, try asm_.jccPlaceholder(.ne));
+
+    try asm_.load64(.rax, dvArgMem("flags"));
+    try asm_.aluImm64(.and_, .rax, flag_shared_strict_atomic);
+    try asm_.testReg64(.rax, .rax);
+    try fallback_scalar.append(allocator, try asm_.jccPlaceholder(.ne));
+
+    try asm_.load64(.r8, dvArgMem("base"));
+    try asm_.load64(.rcx, dvArgMem("byte_offset"));
+    try asm_.load64(.rdx, dvArgMem("byte_length"));
+
+    const width: i32 = elem.byteWidth();
+    try asm_.aluImm64(.cmp, .rdx, width);
+    try trap_oob.append(allocator, try asm_.jccPlaceholder(.b));
+    try asm_.aluImm64(.sub, .rdx, width); // max_offset = byte_length - width
+    try asm_.aluReg64(.cmp, .rcx, .rdx); // cmp byte_offset, max_offset
+    try trap_oob.append(allocator, try asm_.jccPlaceholder(.a));
+
+    try asm_.aluReg64(.add, .r8, .rcx); // r8 = base + byte_offset
+
+    switch (op) {
+        .get => {
+            switch (elem.byteWidth()) {
+                1 => try asm_.load8ZeroExt(.rax, x86_64.Mem.baseDisp(.r8, 0)),
+                2 => try asm_.load16ZeroExt(.rax, x86_64.Mem.baseDisp(.r8, 0)),
+                4 => try asm_.load32(.rax, x86_64.Mem.baseDisp(.r8, 0)),
+                8 => try asm_.load64(.rax, x86_64.Mem.baseDisp(.r8, 0)),
+                else => unreachable,
+            }
+            if (!little_endian) {
+                switch (elem.byteWidth()) {
+                    1 => {},
+                    2 => try asm_.emitBytes(&.{ 0x66, 0xc1, 0xc0, 0x08 }), // rol ax, 8
+                    4 => try asm_.emitBytes(&.{ 0x0f, 0xc8 }), // bswap eax
+                    8 => try asm_.emitBytes(&.{ 0x48, 0x0f, 0xc8 }), // bswap rax
+                    else => unreachable,
+                }
+            }
+            switch (elem) {
+                .i8 => try asm_.emitBytes(&.{ 0x48, 0x0f, 0xbe, 0xc0 }), // movsx rax, al
+                .i16 => try asm_.emitBytes(&.{ 0x48, 0x0f, 0xbf, 0xc0 }), // movsx rax, ax
+                .i32 => try asm_.emitBytes(&.{ 0x48, 0x63, 0xc0 }), // movsxd rax, eax
+                else => {},
+            }
+            try asm_.store64(dvArgMem("value_bits"), .rax);
+        },
+        .set => {
+            try asm_.load64(.rax, dvArgMem("value_bits"));
+            if (!little_endian) {
+                switch (elem.byteWidth()) {
+                    1 => {},
+                    2 => try asm_.emitBytes(&.{ 0x66, 0xc1, 0xc0, 0x08 }), // rol ax, 8
+                    4 => try asm_.emitBytes(&.{ 0x0f, 0xc8 }), // bswap eax
+                    8 => try asm_.emitBytes(&.{ 0x48, 0x0f, 0xc8 }), // bswap rax
+                    else => unreachable,
+                }
+            }
+            switch (elem.byteWidth()) {
+                1 => try asm_.store8(x86_64.Mem.baseDisp(.r8, 0), .rax),
+                2 => try asm_.store16(x86_64.Mem.baseDisp(.r8, 0), .rax),
+                4 => try asm_.store32(x86_64.Mem.baseDisp(.r8, 0), .rax),
+                8 => try asm_.store64(x86_64.Mem.baseDisp(.r8, 0), .rax),
+                else => unreachable,
+            }
+        },
+    }
+
+    try asm_.movImm32(.rax, @intCast(@intFromEnum(Status.ok)));
+    try ret_branches.emit(&asm_);
+
+    if (trap_detached.items.len > 0) {
+        const pos = asm_.position();
+        for (trap_detached.items) |br| try asm_.patchRel32(br, pos);
+        try asm_.movImm32(.rax, @intCast(@intFromEnum(Status.trap_detached)));
+        try ret_branches.emit(&asm_);
+    }
+    if (fallback_scalar.items.len > 0) {
+        const pos = asm_.position();
+        for (fallback_scalar.items) |br| try asm_.patchRel32(br, pos);
+        try asm_.movImm32(.rax, @intCast(@intFromEnum(Status.fallback_scalar)));
+        try ret_branches.emit(&asm_);
+    }
+    if (trap_oob.items.len > 0) {
+        const pos = asm_.position();
+        for (trap_oob.items) |br| try asm_.patchRel32(br, pos);
+        try asm_.movImm32(.rax, @intCast(@intFromEnum(Status.trap_out_of_bounds)));
+        try ret_branches.emit(&asm_);
+    }
+
+    const epilogue_offset = asm_.position();
+    try ret_branches.patchAll(&asm_, epilogue_offset);
+    try asm_.popReg(.rbp);
+    try asm_.ret();
+
+    const code = try allocator.dupe(u8, asm_.bytes());
+    errdefer allocator.free(code);
+    const out = CompiledDataViewKernel{
+        .allocator = allocator,
+        .op = op,
+        .elem = elem,
+        .little_endian = little_endian,
         .abi = abi,
         .mitigations = mitigations,
         .unwind = .{ .x86_64_frame_pointer = .{
@@ -1303,5 +2154,387 @@ test "typed_array_simd: live native execution bit-exact differential vs scalar a
         ov_args.dst_byte_len = 32;
         try std.testing.expectEqual(Status.ok, k_copy.call(&ov_args));
         for (buf[32..64]) |b| try std.testing.expectEqual(@as(u8, 0xAB), b);
+    }
+}
+
+test "typed_array_simd: BigInt64, Uint8Clamped, bitwise, dot/min/max, and DataView compile & verify across all 6 ABIs (#472 / #1254)" {
+    const alloc = std.testing.allocator;
+    const all_abis = [_]TargetAbi{
+        .darwin_aarch64,
+        .linux_aarch64,
+        .windows_aarch64,
+        .darwin_x86_64,
+        .linux_x86_64,
+        .windows_x86_64,
+    };
+    const simd_specs = [_]struct { op: KernelOp, elem: ElementKind }{
+        .{ .op = .add_vec, .elem = .bigint64 },
+        .{ .op = .sub_vec, .elem = .biguint64 },
+        .{ .op = .add_clamped, .elem = .u8_clamped },
+        .{ .op = .sub_clamped, .elem = .u8_clamped },
+        .{ .op = .bit_and, .elem = .u8 },
+        .{ .op = .bit_or, .elem = .i32 },
+        .{ .op = .bit_xor, .elem = .bigint64 },
+        .{ .op = .sum_i64, .elem = .bigint64 },
+        .{ .op = .dot_i32, .elem = .i32 },
+        .{ .op = .min_i32, .elem = .i32 },
+        .{ .op = .max_i32, .elem = .i32 },
+        .{ .op = .min_u32, .elem = .u32 },
+        .{ .op = .max_u32, .elem = .u32 },
+    };
+    const dv_elems = [_]ElementKind{ .i8, .u8, .i16, .u16, .i32, .u32, .f32, .f64, .bigint64, .biguint64 };
+
+    for (all_abis) |abi| {
+        const mit: MitigationPolicy = switch (abi) {
+            .linux_x86_64 => .{ .x86_cet_ibt = true },
+            .linux_aarch64 => .{ .aarch64_bti = true },
+            else => .{},
+        };
+        for (simd_specs) |s| {
+            var k1 = try compile(alloc, s.op, s.elem, abi, mit);
+            defer k1.deinit();
+            var k2 = try compile(alloc, s.op, s.elem, abi, mit);
+            defer k2.deinit();
+            try std.testing.expectEqualSlices(u8, k1.code, k2.code);
+            try k1.envelope().verify();
+        }
+        for (dv_elems) |e| {
+            for ([_]DataViewOp{ .get, .set }) |op| {
+                for ([_]bool{ true, false }) |le| {
+                    var dv1 = try compileDataView(alloc, op, e, le, abi, mit);
+                    defer dv1.deinit();
+                    var dv2 = try compileDataView(alloc, op, e, le, abi, mit);
+                    defer dv2.deinit();
+                    try std.testing.expectEqualSlices(u8, dv1.code, dv2.code);
+                    try dv1.envelope().verify();
+                }
+            }
+        }
+        // u8_clamped is rejected for DataView fail-closed.
+        try std.testing.expectError(error.UnsupportedKernel, compileDataView(alloc, .get, .u8_clamped, true, abi, mit));
+    }
+}
+
+test "typed_array_simd: live native BigInt64, Uint8Clamped, bitwise, dot/min/max differentials across edge lengths (#472 / #491 / #1254)" {
+    if (comptime !executable_memory.supported) return;
+    const host_abi = TargetAbi.host() orelse return;
+    const alloc = std.testing.allocator;
+    const lengths = [_]usize{ 0, 1, 2, 3, 4, 5, 7, 15, 16, 17, 33, 64, 65, 257 };
+
+    // 1. BigInt64 add_vec, sub_vec, sum_i64 (wrapping 64-bit with MIN/MAX boundaries)
+    {
+        var kc_add = try compile(alloc, .add_vec, .bigint64, host_abi, .{});
+        defer kc_add.deinit();
+        var k_add = try kc_add.publishHost();
+        defer k_add.deinit();
+
+        var kc_sub = try compile(alloc, .sub_vec, .bigint64, host_abi, .{});
+        defer kc_sub.deinit();
+        var k_sub = try kc_sub.publishHost();
+        defer k_sub.deinit();
+
+        var kc_sum = try compile(alloc, .sum_i64, .bigint64, host_abi, .{});
+        defer kc_sum.deinit();
+        var k_sum = try kc_sum.publishHost();
+        defer k_sum.deinit();
+
+        for (lengths) |n| {
+            const a = try alloc.alloc(i64, @max(n, 1));
+            defer alloc.free(a);
+            const b = try alloc.alloc(i64, @max(n, 1));
+            defer alloc.free(b);
+            const dst = try alloc.alloc(i64, @max(n, 1));
+            defer alloc.free(dst);
+            const ref_add = try alloc.alloc(i64, @max(n, 1));
+            defer alloc.free(ref_add);
+            const ref_sub = try alloc.alloc(i64, @max(n, 1));
+            defer alloc.free(ref_sub);
+
+            var expected_sum: i64 = 0;
+            for (0..n) |i| {
+                a[i] = if (i % 5 == 0) std.math.minInt(i64) else if (i % 5 == 1) std.math.maxInt(i64) else @as(i64, @intCast(i)) *% 0x1000_0000_0003 -% 999_999;
+                b[i] = @as(i64, @intCast(i)) *% -0x2000_0000_0007 +% 42;
+                ref_add[i] = a[i] +% b[i];
+                ref_sub[i] = a[i] -% b[i];
+                expected_sum +%= a[i];
+            }
+            var args = KernelArgs{
+                .dst = @intFromPtr(dst.ptr),
+                .src_a = @intFromPtr(a.ptr),
+                .src_b = @intFromPtr(b.ptr),
+                .len = n,
+                .dst_byte_len = n * 8,
+                .src_a_byte_len = n * 8,
+                .src_b_byte_len = n * 8,
+            };
+            try std.testing.expectEqual(Status.ok, k_add.call(&args));
+            try std.testing.expectEqualSlices(i64, ref_add[0..n], dst[0..n]);
+
+            try std.testing.expectEqual(Status.ok, k_sub.call(&args));
+            try std.testing.expectEqualSlices(i64, ref_sub[0..n], dst[0..n]);
+
+            try std.testing.expectEqual(Status.ok, k_sum.call(&args));
+            try std.testing.expectEqual(@as(u64, @bitCast(expected_sum)), args.out_result);
+        }
+    }
+
+    // 2. Uint8ClampedArray saturating add_clamped & sub_clamped bit-exact vs ToUint8Clamp(a ± b)!
+    {
+        var kc_add = try compile(alloc, .add_clamped, .u8_clamped, host_abi, .{});
+        defer kc_add.deinit();
+        var k_add = try kc_add.publishHost();
+        defer k_add.deinit();
+
+        var kc_sub = try compile(alloc, .sub_clamped, .u8_clamped, host_abi, .{});
+        defer kc_sub.deinit();
+        var k_sub = try kc_sub.publishHost();
+        defer k_sub.deinit();
+
+        for (lengths) |n| {
+            const a = try alloc.alloc(u8, @max(n, 1));
+            defer alloc.free(a);
+            const b = try alloc.alloc(u8, @max(n, 1));
+            defer alloc.free(b);
+            const dst = try alloc.alloc(u8, @max(n, 1));
+            defer alloc.free(dst);
+            const ref_add = try alloc.alloc(u8, @max(n, 1));
+            defer alloc.free(ref_add);
+            const ref_sub = try alloc.alloc(u8, @max(n, 1));
+            defer alloc.free(ref_sub);
+
+            for (0..n) |i| {
+                a[i] = @intCast((i * 37 + 13) & 0xff);
+                b[i] = @intCast((i * 73 + 200) & 0xff);
+                ref_add[i] = toUint8Clamp(@as(f64, @floatFromInt(a[i])) + @as(f64, @floatFromInt(b[i])));
+                ref_sub[i] = toUint8Clamp(@as(f64, @floatFromInt(a[i])) - @as(f64, @floatFromInt(b[i])));
+            }
+            var args = KernelArgs{
+                .dst = @intFromPtr(dst.ptr),
+                .src_a = @intFromPtr(a.ptr),
+                .src_b = @intFromPtr(b.ptr),
+                .len = n,
+                .dst_byte_len = n,
+                .src_a_byte_len = n,
+                .src_b_byte_len = n,
+            };
+            try std.testing.expectEqual(Status.ok, k_add.call(&args));
+            try std.testing.expectEqualSlices(u8, ref_add[0..n], dst[0..n]);
+
+            try std.testing.expectEqual(Status.ok, k_sub.call(&args));
+            try std.testing.expectEqualSlices(u8, ref_sub[0..n], dst[0..n]);
+        }
+    }
+
+    // 3. Bitwise bit_and / bit_or / bit_xor on Int32 + dot_i32 / min_i32 / max_i32 / min_u32 / max_u32!
+    {
+        var kc_and = try compile(alloc, .bit_and, .i32, host_abi, .{});
+        defer kc_and.deinit();
+        var k_and = try kc_and.publishHost();
+        defer k_and.deinit();
+
+        var kc_or = try compile(alloc, .bit_or, .i32, host_abi, .{});
+        defer kc_or.deinit();
+        var k_or = try kc_or.publishHost();
+        defer k_or.deinit();
+
+        var kc_xor = try compile(alloc, .bit_xor, .i32, host_abi, .{});
+        defer kc_xor.deinit();
+        var k_xor = try kc_xor.publishHost();
+        defer k_xor.deinit();
+
+        var kc_dot = try compile(alloc, .dot_i32, .i32, host_abi, .{});
+        defer kc_dot.deinit();
+        var k_dot = try kc_dot.publishHost();
+        defer k_dot.deinit();
+
+        var kc_min_i = try compile(alloc, .min_i32, .i32, host_abi, .{});
+        defer kc_min_i.deinit();
+        var k_min_i = try kc_min_i.publishHost();
+        defer k_min_i.deinit();
+
+        var kc_max_i = try compile(alloc, .max_i32, .i32, host_abi, .{});
+        defer kc_max_i.deinit();
+        var k_max_i = try kc_max_i.publishHost();
+        defer k_max_i.deinit();
+
+        var kc_min_u = try compile(alloc, .min_u32, .u32, host_abi, .{});
+        defer kc_min_u.deinit();
+        var k_min_u = try kc_min_u.publishHost();
+        defer k_min_u.deinit();
+
+        var kc_max_u = try compile(alloc, .max_u32, .u32, host_abi, .{});
+        defer kc_max_u.deinit();
+        var k_max_u = try kc_max_u.publishHost();
+        defer k_max_u.deinit();
+
+        for (lengths) |n| {
+            const a = try alloc.alloc(i32, @max(n, 1));
+            defer alloc.free(a);
+            const b = try alloc.alloc(i32, @max(n, 1));
+            defer alloc.free(b);
+            const dst = try alloc.alloc(i32, @max(n, 1));
+            defer alloc.free(dst);
+            const ref = try alloc.alloc(i32, @max(n, 1));
+            defer alloc.free(ref);
+
+            var exp_dot: i32 = 0;
+            var exp_min_i: i32 = std.math.maxInt(i32);
+            var exp_max_i: i32 = std.math.minInt(i32);
+            var exp_min_u: u32 = std.math.maxInt(u32);
+            var exp_max_u: u32 = 0;
+            for (0..n) |i| {
+                a[i] = if (i == 3) std.math.minInt(i32) else if (i == 11) std.math.maxInt(i32) else @as(i32, @intCast(i * 199)) -% 4000;
+                b[i] = @as(i32, @intCast(i * 53)) -% 777;
+                exp_dot +%= a[i] *% b[i];
+                if (a[i] < exp_min_i) exp_min_i = a[i];
+                if (a[i] > exp_max_i) exp_max_i = a[i];
+                const ua: u32 = @bitCast(a[i]);
+                if (ua < exp_min_u) exp_min_u = ua;
+                if (ua > exp_max_u) exp_max_u = ua;
+            }
+            var args = KernelArgs{
+                .dst = @intFromPtr(dst.ptr),
+                .src_a = @intFromPtr(a.ptr),
+                .src_b = @intFromPtr(b.ptr),
+                .len = n,
+                .dst_byte_len = n * 4,
+                .src_a_byte_len = n * 4,
+                .src_b_byte_len = n * 4,
+            };
+
+            for (0..n) |i| ref[i] = a[i] & b[i];
+            try std.testing.expectEqual(Status.ok, k_and.call(&args));
+            try std.testing.expectEqualSlices(i32, ref[0..n], dst[0..n]);
+
+            for (0..n) |i| ref[i] = a[i] | b[i];
+            try std.testing.expectEqual(Status.ok, k_or.call(&args));
+            try std.testing.expectEqualSlices(i32, ref[0..n], dst[0..n]);
+
+            for (0..n) |i| ref[i] = a[i] ^ b[i];
+            try std.testing.expectEqual(Status.ok, k_xor.call(&args));
+            try std.testing.expectEqualSlices(i32, ref[0..n], dst[0..n]);
+
+            try std.testing.expectEqual(Status.ok, k_dot.call(&args));
+            try std.testing.expectEqual(@as(u32, @bitCast(exp_dot)), @as(u32, @truncate(args.out_result)));
+
+            try std.testing.expectEqual(Status.ok, k_min_i.call(&args));
+            try std.testing.expectEqual(@as(u32, @bitCast(exp_min_i)), @as(u32, @truncate(args.out_result)));
+
+            try std.testing.expectEqual(Status.ok, k_max_i.call(&args));
+            try std.testing.expectEqual(@as(u32, @bitCast(exp_max_i)), @as(u32, @truncate(args.out_result)));
+
+            try std.testing.expectEqual(Status.ok, k_min_u.call(&args));
+            try std.testing.expectEqual(exp_min_u, @as(u32, @truncate(args.out_result)));
+
+            try std.testing.expectEqual(Status.ok, k_max_u.call(&args));
+            try std.testing.expectEqual(exp_max_u, @as(u32, @truncate(args.out_result)));
+        }
+    }
+}
+
+test "typed_array_simd: live native DataView endianness, unaligned offsets, NaN payload parity, and overflow-free bounds guards (#472 / #491 / #1254)" {
+    if (comptime !executable_memory.supported) return;
+    const host_abi = TargetAbi.host() orelse return;
+    const alloc = std.testing.allocator;
+
+    const dv_elems = [_]ElementKind{ .i8, .u8, .i16, .u16, .i32, .u32, .f32, .f64, .bigint64, .biguint64 };
+    const unaligned_offsets = [_]u64{ 0, 1, 3, 5, 7 };
+
+    for (dv_elems) |elem| {
+        const width: usize = elem.byteWidth();
+        for ([_]bool{ true, false }) |le| {
+            var kc_set = try compileDataView(alloc, .set, elem, le, host_abi, .{});
+            defer kc_set.deinit();
+            var k_set = try kc_set.publishHost();
+            defer k_set.deinit();
+
+            var kc_get = try compileDataView(alloc, .get, elem, le, host_abi, .{});
+            defer kc_get.deinit();
+            var k_get = try kc_get.publishHost();
+            defer k_get.deinit();
+
+            // Pick a distinctive non-palindromic bit pattern per type (including
+            // negative signed values & custom signaling/quiet NaN payloads for f32/f64!).
+            const raw_val: u64 = switch (elem) {
+                .i8 => @bitCast(@as(i64, -77)), // 0xB3
+                .u8 => 0xE5,
+                .i16 => @bitCast(@as(i64, -12345)), // 0xCFC7
+                .u16 => 0xBEEF,
+                .i32 => @bitCast(@as(i64, -0x1234_5678)),
+                .u32 => 0xDEAD_BEEF,
+                .f32 => 0x7FC1_2345, // quiet NaN with non-canonical payload
+                .f64 => 0x7FF8_1234_5678_9ABC, // quiet NaN with payload
+                .bigint64 => @bitCast(@as(i64, -0x0123_4567_89AB_CDEF)),
+                .biguint64 => 0xFEDC_BA98_7654_3210,
+                .u8_clamped => unreachable,
+            };
+
+            for (unaligned_offsets) |off| {
+                var mem_native: [32]u8 = @splat(0x55);
+                var mem_ref: [32]u8 = @splat(0x55);
+
+                // Reference write via std.mem.writeInt:
+                const off_usize: usize = @intCast(off);
+                const endian: std.builtin.Endian = if (le) .little else .big;
+                switch (width) {
+                    1 => mem_ref[off_usize] = @truncate(raw_val),
+                    2 => std.mem.writeInt(u16, mem_ref[off_usize..][0..2], @truncate(raw_val), endian),
+                    4 => std.mem.writeInt(u32, mem_ref[off_usize..][0..4], @truncate(raw_val), endian),
+                    8 => std.mem.writeInt(u64, mem_ref[off_usize..][0..8], raw_val, endian),
+                    else => unreachable,
+                }
+
+                // Native set:
+                var set_args = DataViewArgs{
+                    .base = @intFromPtr(&mem_native),
+                    .byte_offset = off,
+                    .byte_length = mem_native.len,
+                    .value_bits = raw_val,
+                };
+                try std.testing.expectEqual(Status.ok, k_set.call(&set_args));
+                try std.testing.expectEqualSlices(u8, &mem_ref, &mem_native);
+
+                // Native get must reconstruct the exact canonical sign/zero-extended bits!
+                var get_args = DataViewArgs{
+                    .base = @intFromPtr(&mem_native),
+                    .byte_offset = off,
+                    .byte_length = mem_native.len,
+                };
+                try std.testing.expectEqual(Status.ok, k_get.call(&get_args));
+                try std.testing.expectEqual(raw_val, get_args.value_bits);
+            }
+
+            // Fail-closed guard tests:
+            var small_buf: [16]u8 = @splat(0);
+            // 1. Exact last valid offset succeeds; 1 byte past traps OOB!
+            var ok_last = DataViewArgs{
+                .base = @intFromPtr(&small_buf),
+                .byte_offset = small_buf.len - width,
+                .byte_length = small_buf.len,
+                .value_bits = 0x1234,
+            };
+            try std.testing.expectEqual(Status.ok, k_set.call(&ok_last));
+            ok_last.byte_offset = small_buf.len - width + 1;
+            try std.testing.expectEqual(Status.trap_out_of_bounds, k_set.call(&ok_last));
+
+            // 2. Overflow-wraparound resistance: byte_offset = maxInt(u64) MUST trap OOB!
+            ok_last.byte_offset = std.math.maxInt(u64);
+            try std.testing.expectEqual(Status.trap_out_of_bounds, k_get.call(&ok_last));
+
+            // 3. Buffer smaller than element width (resized down) MUST trap OOB!
+            if (width > 1) {
+                ok_last.byte_offset = 0;
+                ok_last.byte_length = width - 1;
+                try std.testing.expectEqual(Status.trap_out_of_bounds, k_get.call(&ok_last));
+            }
+
+            // 4. Detached & strict shared-atomic guards:
+            ok_last.byte_offset = 0;
+            ok_last.byte_length = small_buf.len;
+            ok_last.flags = flag_detached;
+            try std.testing.expectEqual(Status.trap_detached, k_get.call(&ok_last));
+            ok_last.flags = flag_shared_strict_atomic;
+            try std.testing.expectEqual(Status.fallback_scalar, k_get.call(&ok_last));
+        }
     }
 }
