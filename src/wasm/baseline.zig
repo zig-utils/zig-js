@@ -5870,3 +5870,234 @@ test "wasm adaptive tiering: cold zero-compile -> warm baseline -> hot optimizer
     try std.testing.expectEqual(acct_before.live_mappings, acct_after.live_mappings);
     try std.testing.expectEqual(acct_before.live_code_bytes, acct_after.live_code_bytes);
 }
+
+test "wasm optimizer: multi-memory and memory64 across scalar, bulk, SIMD128, and atomic ops (#1179)" {
+    if (!supported) return;
+    const alloc = std.testing.allocator;
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const exec = @import("exec.zig");
+
+    // Module with 2 memories:
+    //   mem0: i32 (min 1, max 2)
+    //   mem1: i64 memory64 (flags=0x05: has_max | memory64, min 1, max 2)
+    // Passive data segment 0: "WASM64!!" (8 bytes)
+    // Functions:
+    //   0: (i64, i32) -> i32  : mem1.i32.store(addr, offset=16, val); return mem1.i32.load(addr, offset=16)
+    //   1: () -> i32          : constant-overflow mem1.i32.load(0xffff_ffff_ffff_fff8, offset=16) -> OOB trap!
+    //   2: (i64) -> i64       : mem1.memory.grow(delta)
+    //   3: (i64, i32, i32) -> i32 : mem1.memory.init(seg=0, dst64, 0, 8); mem1.memory.fill(dst64+8, byte, 4);
+    //                               memory.copy(dst=mem0, src=mem1, dst0, dst64, 12); return mem0.i32.load(dst0) + mem0.i32.load(dst0+8)
+    //   4: (i64) -> i32       : SIMD128 on mem1 memory64: v128.load(mem1, addr) + v128.load(mem1, addr+16) -> v128.store(mem1, addr+32); i32x4.extract_lane 0
+    //   5: (i64, i32) -> i32  : Atomic on mem1 memory64: i32.atomic.rmw.add(mem1, addr, delta); drop; i32.atomic.load(mem1, addr)
+    const Helper = struct {
+        fn appendSection(out: *std.ArrayList(u8), gpa: std.mem.Allocator, id: u8, payload: []const u8) !void {
+            try out.append(gpa, id);
+            try appendUleb(out, gpa, payload.len);
+            try out.appendSlice(gpa, payload);
+        }
+        fn appendUleb(out: *std.ArrayList(u8), gpa: std.mem.Allocator, val: usize) !void {
+            var v = val;
+            while (true) {
+                var b: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) b |= 0x80;
+                try out.append(gpa, b);
+                if (v == 0) break;
+            }
+        }
+        fn appendBody(out: *std.ArrayList(u8), gpa: std.mem.Allocator, body: []const u8) !void {
+            try appendUleb(out, gpa, body.len);
+            try out.appendSlice(gpa, body);
+        }
+    };
+
+    var wasm: std.ArrayList(u8) = .empty;
+    defer wasm.deinit(alloc);
+    try wasm.appendSlice(alloc, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+
+    // Type section (6 types):
+    const types_sec = [_]u8{
+        6,
+        0x60, 2, 0x7e, 0x7f, 1, 0x7f, // 0: (i64, i32) -> i32
+        0x60, 0, 1, 0x7f, // 1: () -> i32
+        0x60, 1, 0x7e, 1, 0x7e, // 2: (i64) -> i64
+        0x60, 3, 0x7e, 0x7f, 0x7f, 1, 0x7f, // 3: (i64, i32, i32) -> i32
+        0x60, 1, 0x7e, 1, 0x7f, // 4: (i64) -> i32
+        0x60, 2, 0x7e, 0x7f, 1, 0x7f, // 5: (i64, i32) -> i32
+    };
+    try Helper.appendSection(&wasm, alloc, 1, &types_sec);
+
+    // Function section: 6 functions -> types 0..5
+    try Helper.appendSection(&wasm, alloc, 3, &.{ 6, 0, 1, 2, 3, 4, 5 });
+
+    // Memory section: 2 memories (mem0 i32 [1,2], mem1 memory64 [1,2])
+    try Helper.appendSection(&wasm, alloc, 5, &.{ 2, 0x01, 1, 2, 0x05, 1, 2 });
+
+    // DataCount section (section 12): 1 passive segment
+    try Helper.appendSection(&wasm, alloc, 12, &.{1});
+
+    // Code section (6 bodies)
+    var code_sec: std.ArrayList(u8) = .empty;
+    defer code_sec.deinit(alloc);
+    try code_sec.append(alloc, 6);
+
+    // Body 0: mem1 i32.store (align_flags=0x42, mem_idx=1, offset=16); mem1 i32.load (align_flags=0x42, mem_idx=1, offset=16)
+    try Helper.appendBody(&code_sec, alloc, &.{
+        0, // 0 locals
+        0x20, 0, // local.get 0 (addr i64)
+        0x20, 1, // local.get 1 (val i32)
+        0x36, 0x42, 1, 16, // i32.store mem=1 offset=16
+        0x20, 0, // local.get 0
+        0x28, 0x42, 1, 16, // i32.load mem=1 offset=16
+        0x0b,
+    });
+
+    // Body 1: i64.const -8; mem1 i32.load offset=16 (compile-time u64 wraparound trap!)
+    try Helper.appendBody(&code_sec, alloc, &.{
+        0,
+        0x42, 0x78, // i64.const -8 (0xffff_ffff_ffff_fff8)
+        0x28, 0x42, 1, 16, // i32.load mem=1 offset=16 -> overflows u64!
+        0x0b,
+    });
+
+    // Body 2: local.get 0; memory.grow mem=1
+    try Helper.appendBody(&code_sec, alloc, &.{
+        0,
+        0x20, 0,
+        0x40, 1, // memory.grow 1
+        0x0b,
+    });
+
+    // Body 3: (dst64: i64, fill_byte: i32, dst0: i32) -> i32
+    // memory.init seg=0 mem=1 (dst64, 0, 8);
+    // memory.fill mem=1 (dst64+8, fill_byte, 4);
+    // memory.copy dst=0 src=1 (dst0, dst64, 12);
+    // return mem0.i32.load(dst0) + mem0.i32.load(dst0+8)
+    try Helper.appendBody(&code_sec, alloc, &.{
+        0,
+        0x20, 0, 0x41, 0, 0x41, 8, 0xfc, 8, 0, 1, // memory.init seg=0 mem=1
+        0x20, 0, 0x42, 8, 0x7c, 0x20, 1, 0x42, 4, 0xfc, 11, 1, // memory.fill mem=1 (dst64+8, fill_byte, i64.const 4)
+        0x20, 2, 0x20, 0, 0x41, 12, 0xfc, 10, 0, 1, // memory.copy dst=mem0(i32) src=mem1(i64) len=i32(12)
+        0x20, 2, 0x28, 0x02, 0, // mem0 i32.load(dst0)
+        0x20, 2, 0x28, 0x02, 8, // mem0 i32.load(dst0+8)
+        0x6a, // i32.add
+        0x0b,
+    });
+
+    // Body 4: SIMD128 on mem1 memory64:
+    // v128.load(mem1, addr) + v128.load(mem1, addr+16) -> v128.store(mem1, addr+32); return i32x4.extract_lane 0 of stored
+    try Helper.appendBody(&code_sec, alloc, &.{
+        0,
+        0x20, 0, // dst addr for v128.store
+        0x20, 0, 0xfd, 0x00, 0x44, 1, 0, // v128.load mem=1 offset=0
+        0x20, 0, 0xfd, 0x00, 0x44, 1, 16, // v128.load mem=1 offset=16
+        0xfd, 0xae, 0x01, // i32x4.add (0xae = 174 -> leb128 0xae 0x01)
+        0xfd, 0x0b, 0x44, 1, 32, // v128.store mem=1 offset=32
+        0x20, 0, 0xfd, 0x00, 0x44, 1, 32, // v128.load mem=1 offset=32
+        0xfd, 0x1b, 0, // i32x4.extract_lane 0
+        0x0b,
+    });
+
+    // Body 5: Atomic on mem1 memory64:
+    // i32.atomic.rmw.add(mem1, addr, delta); drop; i32.atomic.load(mem1, addr)
+    try Helper.appendBody(&code_sec, alloc, &.{
+        0,
+        0x20, 0, // addr (i64)
+        0x20, 1, // delta (i32)
+        0xfe, 0x1e, 0x42, 1, 0, // i32.atomic.rmw.add mem=1 offset=0
+        0x1a, // drop
+        0x20, 0,
+        0xfe, 0x10, 0x42, 1, 0, // i32.atomic.load mem=1 offset=0
+        0x0b,
+    });
+
+    try Helper.appendSection(&wasm, alloc, 10, code_sec.items);
+
+    // Data section: 1 passive segment ("WASM64!!")
+    try Helper.appendSection(&wasm, alloc, 11, &.{ 1, 0x01, 8, 'W', 'A', 'S', 'M', '6', '4', '!', '!' });
+
+    const features = types.Features{
+        .bulk_memory = true,
+        .multi_memory = true,
+        .memory64 = true,
+        .fixed_width_simd = true,
+        .threads = true,
+    };
+    var diag = types.Diagnostic{};
+    const mod = try decode.decodeWithFeatures(alloc, wasm.items, features, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    const opt_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, opt_inst);
+    opt_inst.enable_native_baseline = true;
+
+    const interp_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, interp_inst);
+
+    var opt_out = [_]u64{0};
+    var int_out = [_]u64{0};
+
+    // 1. memory64 scalar load/store + dynamic u64 overflow trap
+    try exec.invoke(opt_inst, 0, &.{ 1024, 0x1234_5678 }, &opt_out, &diag);
+    try exec.invoke(interp_inst, 0, &.{ 1024, 0x1234_5678 }, &int_out, &diag);
+    try std.testing.expectEqual(int_out[0], opt_out[0]);
+    try std.testing.expectEqual(@as(u64, 0x1234_5678), opt_out[0]);
+
+    try std.testing.expectError(error.Trap, exec.invoke(opt_inst, 0, &.{ std.math.maxInt(u64) - 4, 1 }, &opt_out, &diag));
+    try std.testing.expectError(error.Trap, exec.invoke(interp_inst, 0, &.{ std.math.maxInt(u64) - 4, 1 }, &int_out, &diag));
+
+    // 2. memory64 compile-time constant u64 overflow trap
+    try std.testing.expectError(error.Trap, exec.invoke(opt_inst, 1, &.{}, &opt_out, &diag));
+    try std.testing.expectError(error.Trap, exec.invoke(interp_inst, 1, &.{}, &int_out, &diag));
+
+    // 3. memory64 memory.grow (1 page succeeds -> old=1; 1 more exceeds max=2 -> returns -1 u64 max)
+    try exec.invoke(opt_inst, 2, &.{1}, &opt_out, &diag);
+    try exec.invoke(interp_inst, 2, &.{1}, &int_out, &diag);
+    try std.testing.expectEqual(int_out[0], opt_out[0]);
+    try std.testing.expectEqual(@as(u64, 1), opt_out[0]);
+
+    try exec.invoke(opt_inst, 2, &.{1}, &opt_out, &diag);
+    try exec.invoke(interp_inst, 2, &.{1}, &int_out, &diag);
+    try std.testing.expectEqual(int_out[0], opt_out[0]);
+    try std.testing.expectEqual(std.math.maxInt(u64), opt_out[0]);
+
+    // Write into second page of memory64 mem1 (offset 65536 + 16)
+    try exec.invoke(opt_inst, 0, &.{ 65536, 0xCAFE_BABE }, &opt_out, &diag);
+    try exec.invoke(interp_inst, 0, &.{ 65536, 0xCAFE_BABE }, &int_out, &diag);
+    try std.testing.expectEqual(int_out[0], opt_out[0]);
+
+    // 4. Multi-memory bulk ops (mem1 init + mem1 fill + mem1->mem0 copy)
+    try exec.invoke(opt_inst, 3, &.{ 65600, 0x11, 256 }, &opt_out, &diag);
+    try exec.invoke(interp_inst, 3, &.{ 65600, 0x11, 256 }, &int_out, &diag);
+    try std.testing.expectEqual(int_out[0], opt_out[0]);
+
+    // 5. SIMD128 v128.load + i32x4.add + v128.store on memory64 mem1 (second page!)
+    std.mem.writeInt(u32, opt_inst.mems[1].bytes()[66000..66004], 100, .little);
+    std.mem.writeInt(u32, opt_inst.mems[1].bytes()[66016..66020], 234, .little);
+    std.mem.writeInt(u32, interp_inst.mems[1].bytes()[66000..66004], 100, .little);
+    std.mem.writeInt(u32, interp_inst.mems[1].bytes()[66016..66020], 234, .little);
+    try exec.invoke(opt_inst, 4, &.{66000}, &opt_out, &diag);
+    try exec.invoke(interp_inst, 4, &.{66000}, &int_out, &diag);
+    try std.testing.expectEqual(int_out[0], opt_out[0]);
+    try std.testing.expectEqual(@as(u64, 334), opt_out[0]);
+
+    // 6. Atomic RMW + load on memory64 mem1, plus unaligned & OOB traps
+    try exec.invoke(opt_inst, 5, &.{ 66100, 42 }, &opt_out, &diag);
+    try exec.invoke(interp_inst, 5, &.{ 66100, 42 }, &int_out, &diag);
+    try std.testing.expectEqual(int_out[0], opt_out[0]);
+    try std.testing.expectEqual(@as(u64, 42), opt_out[0]);
+    try exec.invoke(opt_inst, 5, &.{ 66100, 58 }, &opt_out, &diag);
+    try exec.invoke(interp_inst, 5, &.{ 66100, 58 }, &int_out, &diag);
+    try std.testing.expectEqual(@as(u64, 100), opt_out[0]);
+    // Unaligned atomic on memory64 must trap!
+    try std.testing.expectError(error.Trap, exec.invoke(opt_inst, 5, &.{ 66101, 1 }, &opt_out, &diag));
+    // OOB atomic on memory64 must trap!
+    try std.testing.expectError(error.Trap, exec.invoke(opt_inst, 5, &.{ 131072, 1 }, &opt_out, &diag));
+
+    // Verify ALL 6 functions compiled in the optimizing tier (not baseline fallback)!
+    const stats = opt_inst.nativeBaselineStats();
+    try std.testing.expectEqual(@as(usize, 6), stats.compiled_functions);
+    try std.testing.expectEqual(@as(usize, 6), stats.optimized_functions);
+}

@@ -16,8 +16,8 @@
 //! - O(1)-stack `return_call`, `br_table`, `call_indirect`, and `memory.grow`
 //! - Zero-store cooperative checkpoint fast path (`LDR checkpoint_fn; CBZ`)
 //!
-//! Functions outside the optimizing subset (e.g. `v128`, atomics, multi-memory,
-//! memory64, Wasm GC/reference types) transparently fall back to the baseline
+//! Functions outside the optimizing subset (e.g. Wasm GC/reference types,
+//! exception handling, non-leaf SIMD) transparently fall back to the baseline
 //! native compiler (`src/wasm/baseline.zig`) or portable interpreter
 //! (`src/wasm/exec.zig`), keeping identical `EntryFn` ABI and trap semantics.
 
@@ -139,17 +139,32 @@ const Eligibility = struct {
     has_v128: bool = false,
 };
 
-fn mem0IsShared32(mod: *const types.Module) bool {
-    if (mod.imported_mems > 0) {
+pub fn memTypeAt(mod: *const types.Module, mem_idx: u32) ?types.MemType {
+    if (mem_idx < mod.imported_mems) {
+        var seen: u32 = 0;
         for (mod.imports) |imp| {
             if (imp.desc == .mem) {
-                return imp.desc.mem.address == .i32 and imp.desc.mem.shared;
+                if (seen == mem_idx) return imp.desc.mem;
+                seen += 1;
             }
         }
-        return false;
+        return null;
     }
-    if (mod.mems.len == 0) return false;
-    return mod.mems[0].address == .i32 and mod.mems[0].shared;
+    const def = mem_idx - mod.imported_mems;
+    if (def >= mod.mems.len) return null;
+    return mod.mems[def];
+}
+
+pub fn checkMemEligible(mod: *const types.Module, mem0_usable: bool, mem_idx: u32, uses_mem0: *bool) bool {
+    const mt = memTypeAt(mod, mem_idx) orelse return false;
+    if (!mt.shared and mem_idx == 0 and mt.address == .i32 and !mem0_usable) return false;
+    if (mem_idx == 0 and mt.address == .i32) uses_mem0.* = true;
+    return true;
+}
+
+fn mem0IsShared32(mod: *const types.Module) bool {
+    const mt = memTypeAt(mod, 0) orelse return false;
+    return mt.address == .i32 and mt.shared;
 }
 
 /// Pre-scan eligibility so unsupported functions fall straight to baseline
@@ -158,7 +173,6 @@ fn checkEligibility(mod: *const types.Module, mem0_usable: bool, def_idx: u32) ?
     var elig = Eligibility{
         .mem0_shared = !mem0_usable and mem0IsShared32(mod),
     };
-    const mem0_ok = mem0_usable or elig.mem0_shared;
     const fty = mod.funcTypeAt(mod.funcs[def_idx]) orelse return null;
     if (!isNumericFuncType(fty, &elig.has_v128)) return null;
     const body = &mod.code[def_idx];
@@ -200,10 +214,10 @@ fn checkEligibility(mod: *const types.Module, mem0_usable: bool, def_idx: u32) ?
             => {},
             .simd => {
                 elig.has_v128 = true;
-                if (!opt_simd.isEligibleSimdOp(mem0_ok, instr, &elig.uses_mem0)) return null;
+                if (!opt_simd.isEligibleSimdOp(mod, mem0_usable, instr, &elig.uses_mem0)) return null;
             },
             .atomic => {
-                if (!opt_atomic.isEligibleAtomicOp(mem0_ok, instr, &elig.uses_mem0, &has_calls_or_grow)) return null;
+                if (!opt_atomic.isEligibleAtomicOp(mod, mem0_usable, instr, &elig.uses_mem0, &has_calls_or_grow)) return null;
             },
             .br_table => {
                 if (instr.imm.br_table.targets.len > 65536) return null;
@@ -227,34 +241,30 @@ fn checkEligibility(mod: *const types.Module, mem0_usable: bool, def_idx: u32) ?
             .i32_store, .i64_store, .f32_store, .f64_store,
             .i32_store8, .i32_store16, .i64_store8, .i64_store16, .i64_store32,
             => {
-                if (!mem0_ok or instr.imm.memarg.memory_index != 0) return null;
-                elig.uses_mem0 = true;
+                if (!checkMemEligible(mod, mem0_usable, instr.imm.memarg.memory_index, &elig.uses_mem0)) return null;
             },
             .memory_size => {
-                const mem_idx: u32 = if (mod.features.multi_memory) instr.imm.idx else 0;
-                if (!mem0_ok or mem_idx != 0) return null;
-                elig.uses_mem0 = true;
+                const mem_idx: u32 = if (mod.features.multi_memory and instr.imm == .idx) instr.imm.idx else 0;
+                if (!checkMemEligible(mod, mem0_usable, mem_idx, &elig.uses_mem0)) return null;
             },
             .memory_grow => {
-                const mem_idx: u32 = if (mod.features.multi_memory) instr.imm.idx else 0;
-                if (!mem0_ok or mem_idx != 0) return null;
-                elig.uses_mem0 = true;
+                const mem_idx: u32 = if (mod.features.multi_memory and instr.imm == .idx) instr.imm.idx else 0;
+                if (!checkMemEligible(mod, mem0_usable, mem_idx, &elig.uses_mem0)) return null;
                 has_calls_or_grow = true;
             },
             .memory_copy => {
                 const immediate = instr.imm.indices;
-                if (!mem0_ok or immediate.first != 0 or immediate.second != 0) return null;
-                elig.uses_mem0 = true;
+                if (!checkMemEligible(mod, mem0_usable, immediate.first, &elig.uses_mem0)) return null;
+                if (!checkMemEligible(mod, mem0_usable, immediate.second, &elig.uses_mem0)) return null;
                 has_calls_or_grow = true;
             },
             .memory_fill => {
-                if (!mem0_ok or instr.imm.idx != 0) return null;
-                elig.uses_mem0 = true;
+                const mem_idx: u32 = if (instr.imm == .idx) instr.imm.idx else 0;
+                if (!checkMemEligible(mod, mem0_usable, mem_idx, &elig.uses_mem0)) return null;
                 has_calls_or_grow = true;
             },
             .memory_init => {
-                if (!mem0_ok or instr.imm.indices.second != 0) return null;
-                elig.uses_mem0 = true;
+                if (!checkMemEligible(mod, mem0_usable, instr.imm.indices.second, &elig.uses_mem0)) return null;
                 has_calls_or_grow = true;
             },
             .data_drop => {
@@ -1063,86 +1073,168 @@ const OptCompiler = struct {
         return k;
     }
 
-    pub fn emitMem0BoundsCheck(self: *OptCompiler, memarg: types.Instr.MemArg, access_size: u64) OptError!void {
-        const addr_item = self.popItem();
-        if (memarg.offset > 0xFFFF_FFFF) {
-            if (addr_item == .reg) self.freeReg(addr_item.reg);
-            try self.emitTrap(.out_of_bounds_memory_access);
-            try self.asm_.movImmediate64(9, 0);
-            return;
-        }
-        // Compute eff_addr in x9 (scratch temp), eff_end in x10.
-        if (addr_item == .const_u64) {
-            const ea: u64 = @as(u64, @as(u32, @truncate(addr_item.const_u64))) + memarg.offset;
-            try self.asm_.movImmediate64(9, ea);
+    fn emitLoadMemLenFromViews(self: *OptCompiler, mem_idx: u32, mt: types.MemType, len_reg: u5) OptError!void {
+        self.asm_.load64(16, 19, @offsetOf(RuntimeContext, "mem_views")) catch return error.FrameTooLarge;
+        const view_off = @as(usize, mem_idx) * @sizeOf(baseline.MemoryView);
+        const len_field_off: usize = if (mt.shared) @offsetOf(baseline.MemoryView, "shared_len_ptr") else @offsetOf(baseline.MemoryView, "len");
+        if (view_off + 16 <= 32760) {
+            self.asm_.load64(len_reg, 16, @intCast(view_off + len_field_off)) catch return error.FrameTooLarge;
         } else {
-            try self.materializeInto(addr_item, 9);
-            try self.emitZeroExt32(9, 9);
-            if (memarg.offset != 0) {
-                if (memarg.offset <= 4095) {
-                    try self.asm_.addImmediate64(9, 9, @intCast(memarg.offset));
-                } else {
-                    try self.asm_.movImmediate64(10, memarg.offset);
-                    try self.asm_.addRegister64(9, 9, 10);
-                }
-            }
+            try self.asm_.movImmediate64(14, view_off);
+            try self.asm_.addRegister64(16, 16, 14);
+            self.asm_.load64(len_reg, 16, @intCast(len_field_off)) catch return error.FrameTooLarge;
         }
-        // x10 = eff_end = x9 + access_size
-        try self.asm_.addImmediate64(10, 9, @intCast(access_size));
-        if (self.mem0_shared) {
-            // Lock-free synchronized length read: LDAR X14, [X28]
-            try self.emit32(@as(u32, 0xc8df_fc00) | (28 << 5) | 14);
-            try self.asm_.compareRegister64(10, 14);
-        } else {
-            // Compare against cached mem0_len in x28!
-            try self.asm_.compareRegister64(10, 28);
+        if (mt.shared) {
+            // LDAR Xlen, [Xlen]
+            try self.emit32(@as(u32, 0xc8df_fc00) | (@as(u32, len_reg) << 5) | len_reg);
         }
-        try self.emitTrapIfCond(.hi, .out_of_bounds_memory_access);
     }
 
-    fn emitMem0Load(self: *OptCompiler, memarg: types.Instr.MemArg, access_size: u64, ldr_base: u32, instrs: []const types.Instr, pc: *usize) OptError!void {
-        try self.emitMem0BoundsCheck(memarg, access_size);
+    /// Perform linear-memory bounds check for any valid `memarg` (32-bit mem0,
+    /// multi-memory `mem_idx > 0`, or 64-bit `memory64`, shared or unshared).
+    /// Leaves the effective byte offset `ea` in `x9`, clobbers `x10`/`x14` (and
+    /// `x16` when loading from `ctx.mem_views`), and returns the register holding
+    /// the memory's base pointer (`x27` for cached 32-bit mem0, `x16` otherwise).
+    pub fn emitMemBoundsCheck(self: *OptCompiler, memarg: types.Instr.MemArg, access_size: u64) OptError!u5 {
+        const mt = memTypeAt(self.mod, memarg.memory_index) orelse return error.Ineligible;
+        const addr_item = self.popItem();
+        const use_cached_mem0 = memarg.memory_index == 0 and mt.address == .i32;
+
+        if (mt.address == .i32) {
+            if (memarg.offset > 0xFFFF_FFFF) {
+                if (addr_item == .reg) self.freeReg(addr_item.reg);
+                try self.emitTrap(.out_of_bounds_memory_access);
+                try self.asm_.movImmediate64(9, 0);
+                return if (use_cached_mem0) 27 else 16;
+            }
+            if (addr_item == .const_u64) {
+                const ea: u64 = @as(u64, @as(u32, @truncate(addr_item.const_u64))) + memarg.offset;
+                try self.asm_.movImmediate64(9, ea);
+            } else {
+                try self.materializeInto(addr_item, 9);
+                try self.emitZeroExt32(9, 9);
+                if (memarg.offset != 0) {
+                    if (memarg.offset <= 4095) {
+                        try self.asm_.addImmediate64(9, 9, @intCast(memarg.offset));
+                    } else {
+                        try self.asm_.movImmediate64(10, memarg.offset);
+                        try self.asm_.addRegister64(9, 9, 10);
+                    }
+                }
+            }
+            // x10 = eff_end = x9 + access_size
+            try self.asm_.addImmediate64(10, 9, @intCast(access_size));
+        } else {
+            // 64-bit address (`memory64`): trap on u64 overflow via ADDS + B.CS.
+            if (addr_item == .const_u64) {
+                const ea_ov = @addWithOverflow(addr_item.const_u64, memarg.offset);
+                const end_ov = @addWithOverflow(ea_ov[0], access_size);
+                if (ea_ov[1] != 0 or end_ov[1] != 0) {
+                    try self.emitTrap(.out_of_bounds_memory_access);
+                    try self.asm_.movImmediate64(9, 0);
+                    return 16;
+                }
+                try self.asm_.movImmediate64(9, ea_ov[0]);
+                try self.asm_.movImmediate64(10, end_ov[0]);
+            } else {
+                try self.materializeInto(addr_item, 9);
+                if (memarg.offset != 0) {
+                    if (memarg.offset <= 4095) {
+                        // ADDS X9, X9, #imm12
+                        try self.emit32(0xb100_0000 | (@as(u32, @intCast(memarg.offset)) << 10) | (9 << 5) | 9);
+                    } else {
+                        try self.asm_.movImmediate64(10, memarg.offset);
+                        // ADDS X9, X9, X10
+                        try self.emit32(0xab00_0000 | (10 << 16) | (9 << 5) | 9);
+                    }
+                    try self.emitTrapIfCond(.hs, .out_of_bounds_memory_access);
+                }
+                // ADDS X10, X9, #access_size
+                try self.emit32(0xb100_0000 | (@as(u32, @intCast(access_size)) << 10) | (9 << 5) | 10);
+                try self.emitTrapIfCond(.hs, .out_of_bounds_memory_access);
+            }
+        }
+
+        if (use_cached_mem0) {
+            if (self.mem0_shared) {
+                // Lock-free synchronized length read: LDAR X14, [X28]
+                try self.emit32(@as(u32, 0xc8df_fc00) | (28 << 5) | 14);
+                try self.asm_.compareRegister64(10, 14);
+            } else {
+                // Compare against cached mem0_len in x28!
+                try self.asm_.compareRegister64(10, 28);
+            }
+            try self.emitTrapIfCond(.hi, .out_of_bounds_memory_access);
+            return 27;
+        }
+
+        // Load base into x16 and length into x14 from ctx.mem_views[mem_idx].
+        self.asm_.load64(16, 19, @offsetOf(RuntimeContext, "mem_views")) catch return error.FrameTooLarge;
+        const view_off = @as(usize, memarg.memory_index) * @sizeOf(baseline.MemoryView);
+        const len_field_off: usize = if (mt.shared) @offsetOf(baseline.MemoryView, "shared_len_ptr") else @offsetOf(baseline.MemoryView, "len");
+        if (view_off + 16 <= 32760) {
+            self.asm_.load64(14, 16, @intCast(view_off + len_field_off)) catch return error.FrameTooLarge;
+            if (mt.shared) {
+                try self.emit32(@as(u32, 0xc8df_fc00) | (14 << 5) | 14);
+            }
+            self.asm_.load64(16, 16, @intCast(view_off + @offsetOf(baseline.MemoryView, "base"))) catch return error.FrameTooLarge;
+        } else {
+            try self.asm_.movImmediate64(14, view_off);
+            try self.asm_.addRegister64(16, 16, 14);
+            self.asm_.load64(14, 16, @intCast(len_field_off)) catch return error.FrameTooLarge;
+            if (mt.shared) {
+                try self.emit32(@as(u32, 0xc8df_fc00) | (14 << 5) | 14);
+            }
+            self.asm_.load64(16, 16, @offsetOf(baseline.MemoryView, "base")) catch return error.FrameTooLarge;
+        }
+        try self.asm_.compareRegister64(10, 14);
+        try self.emitTrapIfCond(.hi, .out_of_bounds_memory_access);
+        return 16;
+    }
+
+    fn emitMemLoad(self: *OptCompiler, memarg: types.Instr.MemArg, access_size: u64, ldr_base: u32, instrs: []const types.Instr, pc: *usize) OptError!void {
+        const base_reg = try self.emitMemBoundsCheck(memarg, access_size);
         if (try self.tryFuseDestLocal(instrs, pc.*)) |k| {
             const rd = self.pinnedGpr(k);
-            // LDR* {Wd|Xd}, [X27, X9]
-            try self.emit32(ldr_base | (9 << 16) | (27 << 5) | rd);
+            // LDR* {Wd|Xd}, [Xbase, X9]
+            try self.emit32(ldr_base | (9 << 16) | (@as(u32, base_reg) << 5) | rd);
             pc.* += 1;
             return;
         }
         const rd = try self.allocReg();
-        try self.emit32(ldr_base | (9 << 16) | (27 << 5) | rd);
+        try self.emit32(ldr_base | (9 << 16) | (@as(u32, base_reg) << 5) | rd);
         try self.pushItem(.{ .reg = rd });
     }
 
-    fn emitMem0FloatLoad(self: *OptCompiler, memarg: types.Instr.MemArg, access_size: u64, ldr_base: u32, instrs: []const types.Instr, pc: *usize) OptError!void {
-        try self.emitMem0BoundsCheck(memarg, access_size);
+    fn emitMemFloatLoad(self: *OptCompiler, memarg: types.Instr.MemArg, access_size: u64, ldr_base: u32, instrs: []const types.Instr, pc: *usize) OptError!void {
+        const base_reg = try self.emitMemBoundsCheck(memarg, access_size);
         if (try self.tryFuseDestFloatLocal(instrs, pc.*)) |k| {
             const fd = self.pinnedFpr(k);
-            try self.emit32(ldr_base | (9 << 16) | (27 << 5) | fd);
+            try self.emit32(ldr_base | (9 << 16) | (@as(u32, base_reg) << 5) | fd);
             pc.* += 1;
             return;
         }
         const fd = try self.allocFReg();
-        try self.emit32(ldr_base | (9 << 16) | (27 << 5) | fd);
+        try self.emit32(ldr_base | (9 << 16) | (@as(u32, base_reg) << 5) | fd);
         try self.pushItem(.{ .freg = fd });
     }
 
-    fn emitMem0Store(self: *OptCompiler, memarg: types.Instr.MemArg, access_size: u64, str_base: u32) OptError!void {
+    fn emitMemStore(self: *OptCompiler, memarg: types.Instr.MemArg, access_size: u64, str_base: u32) OptError!void {
         const val_item = self.popItem();
         const vr = try self.materializeRead(val_item);
         defer if (vr.owned) self.freeReg(vr.reg);
-        try self.emitMem0BoundsCheck(memarg, access_size);
-        // STR* {Wv|Xv}, [X27, X9]
-        try self.emit32(str_base | (9 << 16) | (27 << 5) | vr.reg);
+        const base_reg = try self.emitMemBoundsCheck(memarg, access_size);
+        // STR* {Wv|Xv}, [Xbase, X9]
+        try self.emit32(str_base | (9 << 16) | (@as(u32, base_reg) << 5) | vr.reg);
     }
 
-    fn emitMem0FloatStore(self: *OptCompiler, memarg: types.Instr.MemArg, access_size: u64, str_base: u32) OptError!void {
+    fn emitMemFloatStore(self: *OptCompiler, memarg: types.Instr.MemArg, access_size: u64, str_base: u32) OptError!void {
         const val_item = self.popItem();
         const vr = try self.materializeReadFloat(val_item);
         defer if (vr.owned) self.freeFReg(vr.reg);
-        try self.emitMem0BoundsCheck(memarg, access_size);
-        // STR {Sv|Dv}, [X27, X9]
-        try self.emit32(str_base | (9 << 16) | (27 << 5) | vr.reg);
+        const base_reg = try self.emitMemBoundsCheck(memarg, access_size);
+        // STR {Sv|Dv}, [Xbase, X9]
+        try self.emit32(str_base | (9 << 16) | (@as(u32, base_reg) << 5) | vr.reg);
     }
 
     fn emitRestoreCalleeSaved(self: *OptCompiler) OptError!void {
@@ -1869,6 +1961,7 @@ const OptCompiler = struct {
                 try self.shared_epilogue_branches.append(self.allocator, trap_br);
             },
             .memory_fill => {
+                const mem_idx: u32 = if (instr.imm == .idx) instr.imm.idx else 0;
                 try self.flushAll();
                 const len_item = self.popItem();
                 const val_item = self.popItem();
@@ -1877,7 +1970,7 @@ const OptCompiler = struct {
                 try self.materializeInto(val_item, 3);
                 try self.materializeInto(dst_item, 2);
                 try self.asm_.moveRegister64(0, 19);
-                try self.asm_.movImmediate64(1, instr.imm.idx);
+                try self.asm_.movImmediate64(1, mem_idx);
                 self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "memory_fill_fn")) catch return error.FrameTooLarge;
                 try self.asm_.branchLinkRegister(9);
                 const trap_br = try self.asm_.branchNotZero32Placeholder(0);
@@ -2118,50 +2211,62 @@ const OptCompiler = struct {
                 }
             },
 
-            // ---- Linear memory 0 (cached x27=base, x28=len!) ----
-            .i32_load => try self.emitMem0Load(instr.imm.memarg, 4, 0xb860_6800, instrs, pc),
-            .i64_load => try self.emitMem0Load(instr.imm.memarg, 8, 0xf860_6800, instrs, pc),
-            .f32_load => try self.emitMem0FloatLoad(instr.imm.memarg, 4, 0xbc60_6800, instrs, pc),
-            .f64_load => try self.emitMem0FloatLoad(instr.imm.memarg, 8, 0xfc60_6800, instrs, pc),
-            .i32_load8_s => try self.emitMem0Load(instr.imm.memarg, 1, 0x38e0_6800, instrs, pc),
-            .i32_load8_u => try self.emitMem0Load(instr.imm.memarg, 1, 0x3860_6800, instrs, pc),
-            .i32_load16_s => try self.emitMem0Load(instr.imm.memarg, 2, 0x78e0_6800, instrs, pc),
-            .i32_load16_u => try self.emitMem0Load(instr.imm.memarg, 2, 0x7860_6800, instrs, pc),
-            .i64_load8_s => try self.emitMem0Load(instr.imm.memarg, 1, 0x38a0_6800, instrs, pc),
-            .i64_load8_u => try self.emitMem0Load(instr.imm.memarg, 1, 0x3860_6800, instrs, pc),
-            .i64_load16_s => try self.emitMem0Load(instr.imm.memarg, 2, 0x78a0_6800, instrs, pc),
-            .i64_load16_u => try self.emitMem0Load(instr.imm.memarg, 2, 0x7860_6800, instrs, pc),
-            .i64_load32_s => try self.emitMem0Load(instr.imm.memarg, 4, 0xb8a0_6800, instrs, pc),
-            .i64_load32_u => try self.emitMem0Load(instr.imm.memarg, 4, 0xb860_6800, instrs, pc),
-            .i32_store, .i64_store32 => try self.emitMem0Store(instr.imm.memarg, 4, 0xb820_6800),
-            .i64_store => try self.emitMem0Store(instr.imm.memarg, 8, 0xf820_6800),
-            .f32_store => try self.emitMem0FloatStore(instr.imm.memarg, 4, 0xbc20_6800),
-            .f64_store => try self.emitMem0FloatStore(instr.imm.memarg, 8, 0xfc20_6800),
-            .i32_store8, .i64_store8 => try self.emitMem0Store(instr.imm.memarg, 1, 0x3820_6800),
-            .i32_store16, .i64_store16 => try self.emitMem0Store(instr.imm.memarg, 2, 0x7820_6800),
+            // ---- Linear memory (cached x27/x28 for 32-bit mem0, mem_views for multi-memory/memory64) ----
+            .i32_load => try self.emitMemLoad(instr.imm.memarg, 4, 0xb860_6800, instrs, pc),
+            .i64_load => try self.emitMemLoad(instr.imm.memarg, 8, 0xf860_6800, instrs, pc),
+            .f32_load => try self.emitMemFloatLoad(instr.imm.memarg, 4, 0xbc60_6800, instrs, pc),
+            .f64_load => try self.emitMemFloatLoad(instr.imm.memarg, 8, 0xfc60_6800, instrs, pc),
+            .i32_load8_s => try self.emitMemLoad(instr.imm.memarg, 1, 0x38e0_6800, instrs, pc),
+            .i32_load8_u => try self.emitMemLoad(instr.imm.memarg, 1, 0x3860_6800, instrs, pc),
+            .i32_load16_s => try self.emitMemLoad(instr.imm.memarg, 2, 0x78e0_6800, instrs, pc),
+            .i32_load16_u => try self.emitMemLoad(instr.imm.memarg, 2, 0x7860_6800, instrs, pc),
+            .i64_load8_s => try self.emitMemLoad(instr.imm.memarg, 1, 0x38a0_6800, instrs, pc),
+            .i64_load8_u => try self.emitMemLoad(instr.imm.memarg, 1, 0x3860_6800, instrs, pc),
+            .i64_load16_s => try self.emitMemLoad(instr.imm.memarg, 2, 0x78a0_6800, instrs, pc),
+            .i64_load16_u => try self.emitMemLoad(instr.imm.memarg, 2, 0x7860_6800, instrs, pc),
+            .i64_load32_s => try self.emitMemLoad(instr.imm.memarg, 4, 0xb8a0_6800, instrs, pc),
+            .i64_load32_u => try self.emitMemLoad(instr.imm.memarg, 4, 0xb860_6800, instrs, pc),
+            .i32_store, .i64_store32 => try self.emitMemStore(instr.imm.memarg, 4, 0xb820_6800),
+            .i64_store => try self.emitMemStore(instr.imm.memarg, 8, 0xf820_6800),
+            .f32_store => try self.emitMemFloatStore(instr.imm.memarg, 4, 0xbc20_6800),
+            .f64_store => try self.emitMemFloatStore(instr.imm.memarg, 8, 0xfc20_6800),
+            .i32_store8, .i64_store8 => try self.emitMemStore(instr.imm.memarg, 1, 0x3820_6800),
+            .i32_store16, .i64_store16 => try self.emitMemStore(instr.imm.memarg, 2, 0x7820_6800),
             .memory_size => {
+                const mem_idx: u32 = if (self.mod.features.multi_memory and instr.imm == .idx) instr.imm.idx else 0;
+                const mt = memTypeAt(self.mod, mem_idx) orelse return error.Ineligible;
                 const rd = try self.allocReg();
-                if (self.mem0_shared) {
-                    // LDAR Xd, [X28]; LSR Xd, Xd, #16
-                    try self.emit32(@as(u32, 0xc8df_fc00) | (28 << 5) | rd);
-                    try self.emit32(@as(u32, 0xd350_fc00) | (@as(u32, rd) << 5) | rd);
+                if (mem_idx == 0 and mt.address == .i32) {
+                    if (self.mem0_shared) {
+                        // LDAR Xd, [X28]; LSR Xd, Xd, #16
+                        try self.emit32(@as(u32, 0xc8df_fc00) | (28 << 5) | rd);
+                        try self.emit32(@as(u32, 0xd350_fc00) | (@as(u32, rd) << 5) | rd);
+                    } else {
+                        // LSR Xd, X28, #16
+                        try self.emit32(@as(u32, 0xd350_fc00) | (@as(u32, 28) << 5) | rd);
+                    }
                 } else {
-                    // LSR Xd, X28, #16
-                    try self.emit32(@as(u32, 0xd350_fc00) | (@as(u32, 28) << 5) | rd);
+                    try self.emitLoadMemLenFromViews(mem_idx, mt, rd);
+                    // LSR Xd, Xd, #16
+                    try self.emit32(@as(u32, 0xd350_fc00) | (@as(u32, rd) << 5) | rd);
                 }
                 try self.pushItem(.{ .reg = rd });
             },
             .memory_grow => {
+                const mem_idx: u32 = if (self.mod.features.multi_memory and instr.imm == .idx) instr.imm.idx else 0;
+                const mt = memTypeAt(self.mod, mem_idx) orelse return error.Ineligible;
                 // Flush scratch regs below delta before calling C runtime helper!
                 try self.flushPrefix(self.vstack.items.len - 1);
                 const delta = self.popItem();
                 try self.materializeInto(delta, 2);
+                if (mt.address == .i32) try self.emitZeroExt32(2, 2);
                 try self.asm_.moveRegister64(0, 19);
-                try self.asm_.movImmediate64(1, 0);
+                try self.asm_.movImmediate64(1, mem_idx);
                 self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "memory_grow_fn")) catch return error.FrameTooLarge;
                 try self.asm_.branchLinkRegister(9);
-                // Refresh cached mem0_base/len for unshared memory (shared base/len_ptr are immutable!).
-                if (!self.mem0_shared) {
+                if (mt.address == .i32) try self.emitZeroExt32(0, 0);
+                // Refresh cached mem0_base/len for unshared 32-bit mem0 (shared base/len_ptr are immutable!).
+                if (self.uses_mem0 and !self.mem0_shared) {
                     self.asm_.load64(27, 19, @offsetOf(RuntimeContext, "mem0_base")) catch return error.FrameTooLarge;
                     self.asm_.load64(28, 19, @offsetOf(RuntimeContext, "mem0_len")) catch return error.FrameTooLarge;
                 }

@@ -10,23 +10,16 @@
 const std = @import("std");
 const types = @import("types.zig");
 const simd = @import("simd.zig");
+const optimize = @import("optimize.zig");
 
 /// Validate whether a `.simd` instruction is eligible for the optimizing tier.
 /// All 256 fixed-width SIMD128 + relaxed SIMD opcodes are lowered directly in
-/// NEON registers; memory ops require linear memory 0 (`mem0_usable`).
-pub fn isEligibleSimdOp(mem0_usable: bool, instr: types.Instr, uses_mem0: *bool) bool {
+/// NEON registers across linear memory 0, multi-memory, and memory64.
+pub fn isEligibleSimdOp(mod: *const types.Module, mem0_usable: bool, instr: types.Instr, uses_mem0: *bool) bool {
     switch (instr.imm) {
         .simd, .simd_v128, .simd_shuffle, .simd_lane => return true,
-        .simd_memarg => |sm| {
-            if (!mem0_usable or sm.memarg.memory_index != 0) return false;
-            uses_mem0.* = true;
-            return true;
-        },
-        .simd_memarg_lane => |sml| {
-            if (!mem0_usable or sml.memarg.memory_index != 0) return false;
-            uses_mem0.* = true;
-            return true;
-        },
+        .simd_memarg => |sm| return optimize.checkMemEligible(mod, mem0_usable, sm.memarg.memory_index, uses_mem0),
+        .simd_memarg_lane => |sml| return optimize.checkMemEligible(mod, mem0_usable, sml.memarg.memory_index, uses_mem0),
         else => return false,
     }
 }
@@ -57,13 +50,13 @@ pub fn compileSimd(c: anytype, instrs: []const types.Instr, pc: *usize) !void {
             }
         },
 
-        // ---- Linear memory 0 loads & stores (cached x27=base, x28=len!) ---
+        // ---- Linear memory loads & stores (mem0 cached or mem_views) ------
         .v128_load => {
-            try c.emitMem0BoundsCheck(instr.imm.simd_memarg.memarg, 16);
+            const base_reg = try c.emitMemBoundsCheck(instr.imm.simd_memarg.memarg, 16);
             const fused = try c.tryFuseDestVprLocal(instrs, pc.*);
             const vd = if (fused) |k| c.pinnedVpr(k) else try c.allocVReg();
-            // LDR Qd, [X27, X9]
-            try c.emit32(@as(u32, 0x3ce0_6800) | (9 << 16) | (27 << 5) | vd);
+            // LDR Qd, [Xbase, X9]
+            try c.emit32(@as(u32, 0x3ce0_6800) | (9 << 16) | (@as(u32, base_reg) << 5) | vd);
             if (fused != null) {
                 pc.* += 1;
             } else {
@@ -74,22 +67,22 @@ pub fn compileSimd(c: anytype, instrs: []const types.Instr, pc: *usize) !void {
             const val_item = c.popItem();
             const vr = try c.materializeReadVec(val_item);
             defer if (vr.owned) c.freeFReg(vr.reg);
-            try c.emitMem0BoundsCheck(instr.imm.simd_memarg.memarg, 16);
-            // STR Qv, [X27, X9]
-            try c.emit32(@as(u32, 0x3ca0_6800) | (9 << 16) | (27 << 5) | vr.reg);
+            const base_reg = try c.emitMemBoundsCheck(instr.imm.simd_memarg.memarg, 16);
+            // STR Qv, [Xbase, X9]
+            try c.emit32(@as(u32, 0x3ca0_6800) | (9 << 16) | (@as(u32, base_reg) << 5) | vr.reg);
         },
         .v128_load32_zero => {
-            try c.emitMem0BoundsCheck(instr.imm.simd_memarg.memarg, 4);
+            const base_reg = try c.emitMemBoundsCheck(instr.imm.simd_memarg.memarg, 4);
             const fused = try c.tryFuseDestVprLocal(instrs, pc.*);
             const vd = if (fused) |k| c.pinnedVpr(k) else try c.allocVReg();
-            try c.emit32(@as(u32, 0xbc60_6800) | (9 << 16) | (27 << 5) | vd); // LDR Sd, [X27, X9]
+            try c.emit32(@as(u32, 0xbc60_6800) | (9 << 16) | (@as(u32, base_reg) << 5) | vd); // LDR Sd, [Xbase, X9]
             if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
         },
         .v128_load64_zero => {
-            try c.emitMem0BoundsCheck(instr.imm.simd_memarg.memarg, 8);
+            const base_reg = try c.emitMemBoundsCheck(instr.imm.simd_memarg.memarg, 8);
             const fused = try c.tryFuseDestVprLocal(instrs, pc.*);
             const vd = if (fused) |k| c.pinnedVpr(k) else try c.allocVReg();
-            try c.emit32(@as(u32, 0xfc60_6800) | (9 << 16) | (27 << 5) | vd); // LDR Dd, [X27, X9]
+            try c.emit32(@as(u32, 0xfc60_6800) | (9 << 16) | (@as(u32, base_reg) << 5) | vd); // LDR Dd, [Xbase, X9]
             if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
         },
         .v128_load8_splat => try emitLoadSplat(c, instr.imm.simd_memarg.memarg, 1, 0x3860_6800, .b16, instrs, pc),
@@ -127,8 +120,8 @@ pub fn compileSimd(c: anytype, instrs: []const types.Instr, pc: *usize) !void {
             };
             const vec_item = c.popItem();
             const vr = try c.materializeReadVec(vec_item);
-            try c.emitMem0BoundsCheck(sml.memarg, width);
-            try c.emit32(ldr_base | (9 << 16) | (27 << 5) | 10); // LDR* {W10|X10}, [X27, X9]
+            const base_reg = try c.emitMemBoundsCheck(sml.memarg, width);
+            try c.emit32(ldr_base | (9 << 16) | (@as(u32, base_reg) << 5) | 10); // LDR* {W10|X10}, [Xbase, X9]
             const fused = try c.tryFuseDestVprLocal(instrs, pc.*);
             const vd = if (fused) |k| c.pinnedVpr(k) else if (vr.owned) vr.reg else try c.allocVReg();
             if (vd != vr.reg) try emitMovVec(c, vd, vr.reg);
@@ -162,9 +155,9 @@ pub fn compileSimd(c: anytype, instrs: []const types.Instr, pc: *usize) !void {
             const vec_item = c.popItem();
             const vr = try c.materializeReadVec(vec_item);
             defer if (vr.owned) c.freeFReg(vr.reg);
-            try c.emitMem0BoundsCheck(sml.memarg, width);
+            const base_reg = try c.emitMemBoundsCheck(sml.memarg, width);
             try emitUmov(c, 10, vr.reg, sml.lane, elem);
-            try c.emit32(str_base | (9 << 16) | (27 << 5) | 10); // STR* {W10|X10}, [X27, X9]
+            try c.emit32(str_base | (9 << 16) | (@as(u32, base_reg) << 5) | 10); // STR* {W10|X10}, [Xbase, X9]
         },
 
         // ---- Splats, extract/replace lane, swizzle, shuffle ---------------
@@ -686,8 +679,8 @@ fn emitLoadV128Const(c: anytype, vd: u5, bits: u128) !void {
 }
 
 fn emitLoadSplat(c: anytype, memarg: types.Instr.MemArg, width: u64, ldr_base: u32, elem: Elem, instrs: []const types.Instr, pc: *usize) !void {
-    try c.emitMem0BoundsCheck(memarg, width);
-    try c.emit32(ldr_base | (9 << 16) | (27 << 5) | 10); // LDR* {W10|X10}, [X27, X9]
+    const base_reg = try c.emitMemBoundsCheck(memarg, width);
+    try c.emit32(ldr_base | (9 << 16) | (@as(u32, base_reg) << 5) | 10); // LDR* {W10|X10}, [Xbase, X9]
     const fused = try c.tryFuseDestVprLocal(instrs, pc.*);
     const vd = if (fused) |k| c.pinnedVpr(k) else try c.allocVReg();
     try emitDupGpr(c, vd, 10, elem);
@@ -695,10 +688,10 @@ fn emitLoadSplat(c: anytype, memarg: types.Instr.MemArg, width: u64, ldr_base: u
 }
 
 fn emitLoadExtend(c: anytype, memarg: types.Instr.MemArg, ext_base: u32, instrs: []const types.Instr, pc: *usize) !void {
-    try c.emitMem0BoundsCheck(memarg, 8);
+    const base_reg = try c.emitMemBoundsCheck(memarg, 8);
     const fused = try c.tryFuseDestVprLocal(instrs, pc.*);
     const vd = if (fused) |k| c.pinnedVpr(k) else try c.allocVReg();
-    try c.emit32(@as(u32, 0xfc60_6800) | (9 << 16) | (27 << 5) | vd); // LDR Dd, [X27, X9]
+    try c.emit32(@as(u32, 0xfc60_6800) | (9 << 16) | (@as(u32, base_reg) << 5) | vd); // LDR Dd, [Xbase, X9]
     try c.emit32(ext_base | (@as(u32, vd) << 5) | vd);
     if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
 }

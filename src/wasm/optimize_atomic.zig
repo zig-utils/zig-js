@@ -11,17 +11,17 @@ const std = @import("std");
 const types = @import("types.zig");
 const wasm_atomic = @import("atomic.zig");
 const baseline = @import("baseline.zig");
+const optimize = @import("optimize.zig");
 
 const RuntimeContext = baseline.RuntimeContext;
 const TrapCode = baseline.TrapCode;
 
 /// Validate whether an `.atomic` instruction is eligible for the optimizing tier.
-pub fn isEligibleAtomicOp(mem0_ok: bool, instr: types.Instr, uses_mem0: *bool, has_calls_or_grow: *bool) bool {
+pub fn isEligibleAtomicOp(mod: *const types.Module, mem0_usable: bool, instr: types.Instr, uses_mem0: *bool, has_calls_or_grow: *bool) bool {
     switch (instr.imm) {
         .atomic => |op| return op == .memory_atomic_fence,
         .atomic_memarg => |am| {
-            if (!mem0_ok or am.memarg.memory_index != 0) return false;
-            uses_mem0.* = true;
+            if (!optimize.checkMemEligible(mod, mem0_usable, am.memarg.memory_index, uses_mem0)) return false;
             switch (am.op.shape()) {
                 .notify, .wait32, .wait64 => has_calls_or_grow.* = true,
                 else => {},
@@ -32,10 +32,10 @@ pub fn isEligibleAtomicOp(mem0_ok: bool, instr: types.Instr, uses_mem0: *bool, h
     }
 }
 
-fn emitAtomicBoundsAndAlign(c: anytype, memarg: types.Instr.MemArg, width: u64) !void {
+fn emitAtomicBoundsAndAlign(c: anytype, memarg: types.Instr.MemArg, width: u64) !u5 {
     // Spec order: bounds check first ("out of bounds memory access"), then natural alignment ("unaligned atomic").
-    // Leaves effective address `ea` in x9.
-    try c.emitMem0BoundsCheck(memarg, width);
+    // Leaves effective address `ea` in x9 and returns base pointer register (`x27` or `x16`).
+    const base_reg = try c.emitMemBoundsCheck(memarg, width);
     switch (width) {
         1 => {},
         2 => {
@@ -55,6 +55,7 @@ fn emitAtomicBoundsAndAlign(c: anytype, memarg: types.Instr.MemArg, width: u64) 
         },
         else => unreachable,
     }
+    return base_reg;
 }
 
 /// Emit register-allocated AArch64 machine code for any `.atomic` instruction.
@@ -105,8 +106,8 @@ pub fn compileAtomic(c: anytype, instrs: []const types.Instr, pc: *usize) !void 
     switch (op.shape()) {
         .fence => unreachable,
         .load_i32, .load_i64 => {
-            try emitAtomicBoundsAndAlign(c, memarg, width);
-            try c.asm_.addRegister64(9, 27, 9); // x9 = mem0_base + ea
+            const base_reg = try emitAtomicBoundsAndAlign(c, memarg, width);
+            try c.asm_.addRegister64(9, base_reg, 9); // x9 = base + ea
             const fused = try c.tryFuseDestLocal(instrs, pc.*);
             const rd = if (fused) |k| c.pinnedGpr(k) else try c.allocReg();
             // LDAR{B|H|W|X} rd, [x9] (automatically zero-extends sub-64-bit widths)
@@ -117,16 +118,16 @@ pub fn compileAtomic(c: anytype, instrs: []const types.Instr, pc: *usize) !void 
             const val_item = c.popItem();
             const vr = try c.materializeRead(val_item);
             defer if (vr.owned) c.freeReg(vr.reg);
-            try emitAtomicBoundsAndAlign(c, memarg, width);
-            try c.asm_.addRegister64(9, 27, 9); // x9 = mem0_base + ea
+            const base_reg = try emitAtomicBoundsAndAlign(c, memarg, width);
+            try c.asm_.addRegister64(9, base_reg, 9); // x9 = base + ea
             // STLR{B|H|W|X} vr.reg, [x9]
             try c.emit32(stlr_base | (9 << 5) | vr.reg);
         },
         .rmw_i32, .rmw_i64 => {
             const val_item = c.popItem();
             const vr = try c.materializeRead(val_item);
-            try emitAtomicBoundsAndAlign(c, memarg, width);
-            try c.asm_.addRegister64(9, 27, 9); // x9 = mem0_base + ea
+            const base_reg = try emitAtomicBoundsAndAlign(c, memarg, width);
+            try c.asm_.addRegister64(9, base_reg, 9); // x9 = base + ea
             const fused = try c.tryFuseDestLocal(instrs, pc.*);
             const rd = if (fused) |k| c.pinnedGpr(k) else if (vr.owned) vr.reg else try c.allocReg();
             // Keep operand in x15 if rd aliases vr.reg so LL/SC retries never read clobbered value!
@@ -161,8 +162,8 @@ pub fn compileAtomic(c: anytype, instrs: []const types.Instr, pc: *usize) !void 
             const exp_item = c.popItem();
             const rep_r = try c.materializeRead(rep_item);
             const exp_r = try c.materializeRead(exp_item);
-            try emitAtomicBoundsAndAlign(c, memarg, width);
-            try c.asm_.addRegister64(9, 27, 9); // x9 = mem0_base + ea
+            const base_reg = try emitAtomicBoundsAndAlign(c, memarg, width);
+            try c.asm_.addRegister64(9, base_reg, 9); // x9 = base + ea
             // Copy replacement into x15 and masked expected into x10 so neither aliases rd across retries!
             try c.asm_.moveRegister64(15, rep_r.reg);
             switch (width) {
@@ -198,9 +199,9 @@ pub fn compileAtomic(c: anytype, instrs: []const types.Instr, pc: *usize) !void 
             try c.flushPrefix(c.vstack.items.len - 2);
             const count_item = c.popItem();
             try c.materializeInto(count_item, 15); // x15 = count (untouched by bounds+align)
-            try emitAtomicBoundsAndAlign(c, memarg, 4); // x9 = ea
+            _ = try emitAtomicBoundsAndAlign(c, memarg, 4); // x9 = ea
             try c.asm_.moveRegister64(0, 19); // x0 = ctx
-            try c.asm_.movImmediate64(1, 0); // w1 = mem_idx 0
+            try c.asm_.movImmediate64(1, memarg.memory_index); // w1 = mem_idx
             try c.asm_.moveRegister64(2, 9); // x2 = ea
             try c.asm_.moveRegister64(3, 15); // w3 = count
             c.asm_.load64(9, 19, @offsetOf(RuntimeContext, "atomic_notify_fn")) catch return error.FrameTooLarge;
@@ -218,9 +219,9 @@ pub fn compileAtomic(c: anytype, instrs: []const types.Instr, pc: *usize) !void 
             const exp_item = c.popItem();
             try c.materializeInto(timeout_item, 15); // x15 = timeout
             try c.materializeInto(exp_item, 4); // x4 = expected
-            try emitAtomicBoundsAndAlign(c, memarg, width); // x9 = ea
+            _ = try emitAtomicBoundsAndAlign(c, memarg, width); // x9 = ea
             try c.asm_.moveRegister64(0, 19); // x0 = ctx
-            try c.asm_.movImmediate64(1, 0); // w1 = mem_idx 0
+            try c.asm_.movImmediate64(1, memarg.memory_index); // w1 = mem_idx
             try c.asm_.moveRegister64(2, 9); // x2 = ea
             try c.asm_.moveRegister64(3, 4); // x3 = expected
             try c.asm_.moveRegister64(4, 15); // x4 = timeout
