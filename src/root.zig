@@ -87,6 +87,7 @@ pub const gc_survival_policy = @import("gc_survival_policy.zig");
 pub const intl_tz_cache = @import("intl_tz_cache.zig");
 pub const module_graph = @import("module_graph.zig");
 pub const realm_snapshot = @import("realm_snapshot.zig");
+pub const runtime_soak = @import("runtime_soak.zig");
 pub const Compiler = @import("compiler.zig").Compiler;
 pub const vm = @import("vm.zig");
 pub const jit = @import("jit.zig");
@@ -138,6 +139,7 @@ test {
     _ = @import("intl_tz_cache.zig");
     _ = @import("module_graph.zig");
     _ = @import("realm_snapshot.zig");
+    _ = @import("runtime_soak.zig");
     _ = @import("compiler.zig");
     _ = @import("vm.zig");
     _ = @import("jit.zig");
