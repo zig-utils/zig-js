@@ -22,6 +22,7 @@ const native_observability = @import("jit/native_observability.zig");
 pub const optimizer_fuzz = @import("jit/optimizer_fuzz.zig");
 pub const representation = @import("jit/representation.zig");
 pub const scalar_replacement = @import("jit/scalar_replacement.zig");
+pub const typed_array_simd = @import("jit/typed_array_simd.zig");
 
 pub const CodeCache = code_cache.CodeCache;
 pub const CodeCacheConfig = code_cache.Config;
@@ -82,6 +83,7 @@ test {
     _ = @import("jit/optimizer_x86_64.zig");
     _ = @import("jit/representation.zig");
     _ = @import("jit/scalar_replacement.zig");
+    _ = @import("jit/typed_array_simd.zig");
 }
 
 pub const ExecutableMemoryProfile = executable_memory.Profile;
