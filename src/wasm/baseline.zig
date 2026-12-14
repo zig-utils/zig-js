@@ -14,6 +14,7 @@ const baseline_simd = @import("baseline_simd.zig");
 const optimize = @import("optimize.zig");
 const aarch64 = @import("../jit/aarch64.zig");
 const executable_memory = @import("../jit/executable_memory.zig");
+pub const observability = @import("../jit/native_observability.zig");
 
 const Assembler = aarch64.Assembler;
 const Condition = aarch64.Condition;
@@ -79,6 +80,8 @@ pub const Stats = struct {
     native_entries: usize = 0,
     native_traps: usize = 0,
     code_bytes: usize = 0,
+    published_symbols: usize = 0,
+    external_publications: usize = 0,
     rejections: [std.enums.values(RejectionReason).len]usize = @splat(0),
 
     pub fn rejectionCount(self: *const Stats, reason: RejectionReason) usize {
@@ -172,6 +175,13 @@ pub const RuntimeContext = extern struct {
 
 pub const EntryFn = *const fn (*RuntimeContext, [*]u64) callconv(.c) u32;
 
+pub const ObservabilityRecord = struct {
+    symbol_name: []u8,
+    function_name: []u8,
+    node: observability.SignalSafeRegistryNode,
+    publication: ?observability.Publication = null,
+};
+
 pub const CompiledFunc = struct {
     memory: executable_memory.Memory,
     entry: EntryFn,
@@ -182,6 +192,9 @@ pub const CompiledFunc = struct {
     has_calls: bool,
     has_loops: bool,
     has_v128: bool,
+    used_optimizer: bool = false,
+    unwind: observability.UnwindPlan = .none,
+    obs: ?*ObservabilityRecord = null,
 };
 
 const FuncSlotState = union(enum) {
@@ -205,6 +218,11 @@ pub const Store = struct {
     global_count: usize,
     /// Per-instance upper bound on native executable code bytes (#480 / #1163).
     max_code_bytes: usize = default_code_budget_bytes,
+    /// Signal-safe PC lookup registry for every compiled Wasm function (#501 / #1165).
+    observability_registry: observability.SignalSafeRegistry = .{},
+    /// Optional external symbol/unwind publisher (e.g. GDB/LLDB JIT or perf jitdump).
+    observability_publisher: ?observability.Publisher = null,
+    next_artifact_id: u64 = 1,
     stats: Stats = .{},
 
     pub fn init(gpa: std.mem.Allocator, defined_func_count: usize, global_ptrs: []*anyopaque, code_budget_bytes: usize) error{OutOfMemory}!*Store {
@@ -234,7 +252,20 @@ pub const Store = struct {
     pub fn deinit(self: *Store) void {
         for (self.slots) |*slot| {
             switch (slot.*) {
-                .compiled => |*compiled| compiled.memory.deinit(),
+                .compiled => |*compiled| {
+                    // Retire & unregister signal-safe metadata and external debugger/profiler
+                    // publications BEFORE releasing executable memory (#501 / #1165).
+                    if (compiled.obs) |obs| {
+                        obs.node.retired.store(true, .release);
+                        self.observability_registry.unregister(&obs.node);
+                        if (obs.publication) |*pub_| pub_.deinit();
+                        self.gpa.free(obs.symbol_name);
+                        self.gpa.free(obs.function_name);
+                        self.gpa.destroy(obs);
+                        compiled.obs = null;
+                    }
+                    compiled.memory.deinit();
+                },
                 else => {},
             }
         }
@@ -243,6 +274,92 @@ pub const Store = struct {
         self.gpa.free(self.call_entries_v128);
         if (self.global_count > 0) self.gpa.free(self.global_ptrs[0..self.global_count]);
         self.gpa.destroy(self);
+    }
+
+    pub fn setObservabilityPublisher(self: *Store, publisher: ?observability.Publisher) void {
+        self.acquireLock();
+        defer self.unlock();
+        self.observability_publisher = publisher;
+    }
+
+    /// Lock-free, allocation-free signal-safe PC lookup across all live Wasm
+    /// native artifacts in this store (#501 / #1165).
+    pub fn lookupNativePc(
+        self: *Store,
+        pc: usize,
+        buffers: observability.SignalSafeBuffers,
+    ) observability.SignalSafeLookupError!?observability.SignalSafeSnapshot {
+        return self.observability_registry.lookup(pc, buffers);
+    }
+
+    fn resolveExportedFuncName(mod: *const types.Module, def_idx: u32) ?[]const u8 {
+        const abs_idx = mod.imported_funcs + def_idx;
+        for (mod.exports) |exp| {
+            if (exp.kind == .func and exp.index == abs_idx and exp.name.len > 0) {
+                return exp.name;
+            }
+        }
+        return null;
+    }
+
+    fn publishObservabilityLocked(
+        self: *Store,
+        mod: *const types.Module,
+        def_idx: u32,
+        compiled: *CompiledFunc,
+    ) error{OutOfMemory}!void {
+        const artifact_id = self.next_artifact_id;
+        self.next_artifact_id += 1;
+
+        const fn_name = if (resolveExportedFuncName(mod, def_idx)) |exp_name|
+            try self.gpa.dupe(u8, exp_name)
+        else
+            try std.fmt.allocPrint(self.gpa, "wasm_func_{d}", .{def_idx});
+        errdefer self.gpa.free(fn_name);
+
+        const kind: observability.CodeKind = if (compiled.used_optimizer) .wasm_optimizer else .wasm_baseline;
+        const prefix = if (compiled.used_optimizer) "wasm_opt" else "wasm_base";
+        const sym_name = try std.fmt.allocPrint(self.gpa, "zig_js_{s}_{d}_{s}", .{ prefix, artifact_id, fn_name });
+        errdefer self.gpa.free(sym_name);
+
+        const record = try self.gpa.create(ObservabilityRecord);
+        errdefer self.gpa.destroy(record);
+
+        const code = compiled.memory.executableBytes();
+        const artifact = observability.Artifact{
+            .kind = kind,
+            .pc_start = @intFromPtr(code.ptr),
+            .code = code,
+            .symbol_name = sym_name,
+            .function_name = fn_name,
+            .function_identity = def_idx,
+            .script_id = @intFromPtr(mod),
+            .source_url = "wasm",
+            .source_byte_offset = 0,
+            .source_line = 1,
+            .source_column = 1,
+            .unwind = compiled.unwind,
+        };
+        record.* = .{
+            .symbol_name = sym_name,
+            .function_name = fn_name,
+            .node = .{
+                .artifact_id = artifact_id,
+                .artifact = artifact,
+            },
+            .publication = null,
+        };
+
+        if (self.observability_publisher) |publisher| {
+            record.publication = publisher.publish(self.gpa, artifact) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
+        }
+        self.observability_registry.register(&record.node);
+        compiled.obs = record;
+        self.stats.published_symbols += 1;
+        if (record.publication != null) self.stats.external_publications += 1;
     }
 
     pub fn acquireLock(self: *Store) void {
@@ -364,6 +481,11 @@ pub const Store = struct {
             self.recordRejectionLocked(def_idx, .code_budget_exceeded);
             return null;
         }
+        self.publishObservabilityLocked(mod, def_idx, &compiled) catch |err| {
+            compiled.memory.deinit();
+            self.slots[def_idx] = .uncompiled;
+            return err;
+        };
         self.slots[def_idx] = .{ .compiled = compiled };
         if (compiled.has_v128) {
             self.call_entries[def_idx] = 0;
@@ -1218,20 +1340,22 @@ const Compiler = struct {
             self.asm_.patchBranch(br_at, ok_epilogue) catch return error.CodeTooLarge;
         }
         try self.asm_.movImmediate32(0, @intFromEnum(TrapCode.ok));
-        const shared_epilogue = self.asm_.position();
-        try self.asm_.popPair(19, 20);
-        try self.asm_.popPair(29, 30);
-        try self.asm_.ret();
+        const ok_to_epilogue: ?usize = if (self.trap_branches.items.len > 0)
+            try self.asm_.branchPlaceholder()
+        else
+            null;
 
-        // Emit one cold stub per distinct TrapCode referenced in the body.
+        // Emit one cold stub per distinct TrapCode BEFORE the sole final
+        // epilogue so `code.len - epilogue_offset == 8` holds for DWARF
+        // .eh_frame / LLDB / libunwind registration (#501 / #1165).
         var trap_offsets: [std.enums.values(TrapCode).len]?usize = @splat(null);
+        var trap_to_epilogue: [std.enums.values(TrapCode).len]?usize = @splat(null);
         for (self.trap_branches.items) |tb| {
             const idx = @intFromEnum(tb.code);
             const target = trap_offsets[idx] orelse blk: {
                 const pos = self.asm_.position();
                 try self.asm_.movImmediate32(0, @intCast(idx));
-                const to_ret = try self.asm_.branchPlaceholder();
-                self.asm_.patchBranch(to_ret, shared_epilogue) catch return error.CodeTooLarge;
+                trap_to_epilogue[idx] = try self.asm_.branchPlaceholder();
                 trap_offsets[idx] = pos;
                 break :blk pos;
             };
@@ -1241,6 +1365,20 @@ const Compiler = struct {
                 .compare => self.asm_.patchCompareBranch(tb.at, target) catch return error.CodeTooLarge,
             }
         }
+
+        const shared_epilogue = self.asm_.position();
+        if (ok_to_epilogue) |br_at| {
+            self.asm_.patchBranch(br_at, shared_epilogue) catch return error.CodeTooLarge;
+        }
+        for (trap_to_epilogue) |maybe_br| {
+            if (maybe_br) |br_at| {
+                self.asm_.patchBranch(br_at, shared_epilogue) catch return error.CodeTooLarge;
+            }
+        }
+        try self.asm_.popPair(19, 20);
+        const epilogue_offset: u32 = @intCast(self.asm_.position());
+        try self.asm_.popPair(29, 30);
+        try self.asm_.ret();
 
         const memory = executable_memory.Memory.initFromBytes(self.asm_.bytes()) catch |err| switch (err) {
             error.UnsupportedTarget => return error.UnsupportedTarget,
@@ -1257,6 +1395,12 @@ const Compiler = struct {
             .has_calls = self.has_calls,
             .has_loops = self.has_loops,
             .has_v128 = self.has_v128,
+            .used_optimizer = false,
+            .unwind = .{ .aarch64_frame_pointer = .{
+                .epilogue_offset = epilogue_offset,
+                .saved_gpr_count = 2,
+                .saved_float_count = 0,
+            } },
         };
     }
 
@@ -5052,4 +5196,101 @@ test "wasm native code budget, restricted-JIT policy fallback, and executable-me
     try std.testing.expectEqual(acct_before.live_mappings, acct_after.live_mappings);
     try std.testing.expectEqual(acct_before.live_mapping_bytes, acct_after.live_mapping_bytes);
     try std.testing.expectEqual(acct_before.live_code_bytes, acct_after.live_code_bytes);
+}
+
+test "wasm native observability: signal-safe PC lookup, backend_contract unwind verification, and gdb_jit lifecycle (#501 / #1165)" {
+    if (!supported) return;
+    const alloc = std.testing.allocator;
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const exec = @import("exec.zig");
+    const gdb_jit = @import("../jit/gdb_jit.zig");
+    const backend_contract = @import("../jit/backend_contract.zig");
+
+    // 2-function module exporting "add_one" (func 0) and "mul_three" (func 1).
+    const wasm_bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x06, 0x01, 0x60, 0x01, 0x7f, 0x01, 0x7f,
+        0x03, 0x03, 0x02, 0x00, 0x00,
+        // Export section: "add_one" -> func 0, "mul_three" -> func 1
+        0x07, 0x17, 0x02,
+        0x07, 'a', 'd', 'd', '_', 'o', 'n', 'e', 0x00, 0x00,
+        0x09, 'm', 'u', 'l', '_', 't', 'h', 'r', 'e', 'e', 0x00, 0x01,
+        0x0a, 0x11, 0x02,
+        0x07, 0x00, 0x20, 0x00, 0x41, 0x01, 0x6a, 0x0b,
+        0x07, 0x00, 0x20, 0x00, 0x41, 0x03, 0x6c, 0x0b,
+    };
+    var diag = types.Diagnostic{};
+    const mod = try decode.decode(alloc, &wasm_bytes, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    const gdb_before = gdb_jit.stats();
+    const host_abi = backend_contract.TargetAbi.host() orelse return;
+
+    // Exercise both optimizing and baseline tiers with real gdb_jit publication!
+    inline for (.{ true, false }) |use_opt| {
+        const inst = try exec.instantiate(alloc, mod, .{}, &diag);
+        defer exec.destroyInstance(alloc, inst);
+        inst.enable_native_optimize = use_opt;
+        inst.setNativeObservabilityPublisher(gdb_jit.publisher());
+
+        var out = [_]u64{0};
+        try exec.invoke(inst, 0, &.{41}, &out, &diag);
+        try std.testing.expectEqual(@as(u64, 42), out[0]);
+        try exec.invoke(inst, 1, &.{14}, &out, &diag);
+        try std.testing.expectEqual(@as(u64, 42), out[0]);
+
+        const st = inst.nativeBaselineStats();
+        try std.testing.expectEqual(@as(usize, 2), st.compiled_functions);
+        try std.testing.expectEqual(@as(usize, 2), st.published_symbols);
+        try std.testing.expectEqual(@as(usize, 2), st.external_publications);
+
+        const gdb_live = gdb_jit.stats();
+        try std.testing.expectEqual(gdb_before.live_registrations + 2, gdb_live.live_registrations);
+        try std.testing.expect(gdb_live.live_symfile_bytes > gdb_before.live_symfile_bytes);
+        try std.testing.expect(gdb_live.live_unwind_bytes > gdb_before.live_unwind_bytes);
+
+        // Verify signal-safe PC lookup + backend_contract unwind verification for both functions.
+        const store = inst.native_baseline.?;
+        const expected_kind: observability.CodeKind = if (use_opt) .wasm_optimizer else .wasm_baseline;
+        const expected_names = [_][]const u8{ "add_one", "mul_three" };
+        for (expected_names, 0..) |expected_name, idx| {
+            const compiled = switch (store.slots[idx]) {
+                .compiled => |*c| c,
+                else => return error.TestUnexpectedResult,
+            };
+            const code = compiled.memory.executableBytes();
+            const envelope = backend_contract.ArtifactEnvelope{
+                .abi = host_abi,
+                .kind = expected_kind,
+                .code = code,
+                .unwind = compiled.unwind,
+            };
+            try envelope.verify();
+
+            var sym_buf: [128]u8 = undefined;
+            var fn_buf: [64]u8 = undefined;
+            var url_buf: [32]u8 = undefined;
+            const snap = (try inst.lookupNativePc(@intFromPtr(code.ptr) + 8, .{
+                .symbol_name = &sym_buf,
+                .function_name = &fn_buf,
+                .source_url = &url_buf,
+            })) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(expected_kind, snap.kind);
+            try std.testing.expectEqual(@as(usize, 8), snap.native_offset);
+            try std.testing.expect(!snap.retired);
+            try std.testing.expectEqualStrings(expected_name, snap.function_name);
+            try std.testing.expectEqualStrings("wasm", snap.source_url);
+            try std.testing.expect(std.mem.indexOf(u8, snap.symbol_name, expected_name) != null);
+        }
+    }
+
+    // Teardown reconciliation: every GDB JIT registration, symfile byte, and unwind byte returns to baseline!
+    const gdb_after = gdb_jit.stats();
+    try std.testing.expectEqual(gdb_before.live_registrations, gdb_after.live_registrations);
+    try std.testing.expectEqual(gdb_before.live_symfile_bytes, gdb_after.live_symfile_bytes);
+    try std.testing.expectEqual(gdb_before.live_unwind_bytes, gdb_after.live_unwind_bytes);
+    try std.testing.expectEqual(gdb_before.registrations + 4, gdb_after.registrations);
+    try std.testing.expectEqual(gdb_before.unregistrations + 4, gdb_after.unregistrations);
 }

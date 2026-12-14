@@ -1262,25 +1262,22 @@ const OptCompiler = struct {
             self.asm_.patchBranch(br_at, ok_epilogue) catch return error.CodeTooLarge;
         }
         try self.asm_.movImmediate32(0, @intFromEnum(TrapCode.ok));
-        const shared_epilogue = self.asm_.position();
-        for (self.shared_epilogue_branches.items) |br_at| {
-            self.asm_.patchCompareBranch(br_at, shared_epilogue) catch return error.CodeTooLarge;
-        }
-        for (self.shared_epilogue_uncond_branches.items) |br_at| {
-            self.asm_.patchBranch(br_at, shared_epilogue) catch return error.CodeTooLarge;
-        }
-        try self.emitRestoreCalleeSaved();
-        try self.asm_.ret();
+        const ok_to_epilogue: ?usize = if (self.trap_branches.items.len > 0)
+            try self.asm_.branchPlaceholder()
+        else
+            null;
 
-        // Emit cold trap stubs jumping to shared_epilogue.
+        // Emit cold trap stubs BEFORE the sole final epilogue so
+        // `code.len - epilogue_offset == 8` holds for DWARF .eh_frame /
+        // LLDB / libunwind registration (#501 / #1165).
         var trap_offsets: [std.enums.values(TrapCode).len]?usize = @splat(null);
+        var trap_to_epilogue: [std.enums.values(TrapCode).len]?usize = @splat(null);
         for (self.trap_branches.items) |tb| {
             const t_idx = @intFromEnum(tb.code);
             const target = trap_offsets[t_idx] orelse blk: {
                 const pos = self.asm_.position();
                 try self.asm_.movImmediate32(0, @intCast(t_idx));
-                const to_ret = try self.asm_.branchPlaceholder();
-                self.asm_.patchBranch(to_ret, shared_epilogue) catch return error.CodeTooLarge;
+                trap_to_epilogue[t_idx] = try self.asm_.branchPlaceholder();
                 trap_offsets[t_idx] = pos;
                 break :blk pos;
             };
@@ -1290,6 +1287,47 @@ const OptCompiler = struct {
                 .compare => self.asm_.patchCompareBranch(tb.at, target) catch return error.CodeTooLarge,
             }
         }
+
+        const shared_epilogue = self.asm_.position();
+        if (ok_to_epilogue) |br_at| {
+            self.asm_.patchBranch(br_at, shared_epilogue) catch return error.CodeTooLarge;
+        }
+        for (trap_to_epilogue) |maybe_br| {
+            if (maybe_br) |br_at| {
+                self.asm_.patchBranch(br_at, shared_epilogue) catch return error.CodeTooLarge;
+            }
+        }
+        for (self.shared_epilogue_branches.items) |br_at| {
+            self.asm_.patchCompareBranch(br_at, shared_epilogue) catch return error.CodeTooLarge;
+        }
+        for (self.shared_epilogue_uncond_branches.items) |br_at| {
+            self.asm_.patchBranch(br_at, shared_epilogue) catch return error.CodeTooLarge;
+        }
+        try self.emitRestoreCalleeSaved();
+        // `emitRestoreCalleeSaved` ends with `ldp x29, x30, [sp], #16` (4 bytes),
+        // immediately followed by the function's sole `ret` (4 bytes).
+        const epilogue_offset: u32 = @intCast(self.asm_.position() - 4);
+        try self.asm_.ret();
+
+        // Compute exact DWARF unwind register counts. When `x27/x28` is pushed
+        // without all preceding pairs `x21..x26`, keep the frame-pointer chain
+        // exact with 0 declared callee-saved pairs so CFA slot offsets never lie.
+        const gprs_contiguous = !self.save_pair_27_28 or self.save_pair_25_26;
+        const saved_gpr_count: u8 = if (gprs_contiguous)
+            @as(u8, 2) +
+                (if (self.save_pair_21_22) @as(u8, 2) else 0) +
+                (if (self.save_pair_23_24) @as(u8, 2) else 0) +
+                (if (self.save_pair_25_26) @as(u8, 2) else 0) +
+                (if (self.save_pair_27_28) @as(u8, 2) else 0)
+        else
+            0;
+        const saved_float_count: u8 = if (gprs_contiguous)
+            (if (self.save_fpair_8_9) @as(u8, 2) else 0) +
+                (if (self.save_fpair_10_11) @as(u8, 2) else 0) +
+                (if (self.save_fpair_12_13) @as(u8, 2) else 0) +
+                (if (self.save_fpair_14_15) @as(u8, 2) else 0)
+        else
+            0;
 
         const memory = executable_memory.Memory.initFromBytes(self.asm_.bytes()) catch |err| switch (err) {
             error.UnsupportedTarget => return error.UnsupportedTarget,
@@ -1306,6 +1344,12 @@ const OptCompiler = struct {
             .has_calls = self.has_calls,
             .has_loops = self.has_loops,
             .has_v128 = self.has_v128,
+            .used_optimizer = true,
+            .unwind = .{ .aarch64_frame_pointer = .{
+                .epilogue_offset = epilogue_offset,
+                .saved_gpr_count = saved_gpr_count,
+                .saved_float_count = saved_float_count,
+            } },
         };
     }
 

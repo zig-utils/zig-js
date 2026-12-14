@@ -581,6 +581,8 @@ pub const Instance = struct {
     enable_native_optimize: bool = baseline.supported,
     /// Per-instance executable code footprint ceiling in bytes (#480 / #1163).
     native_code_budget_bytes: usize = baseline.default_code_budget_bytes,
+    /// Optional external native symbol/unwind publisher (e.g. GDB/LLDB JIT or perf jitdump) (#501 / #1165).
+    native_observability_publisher: ?baseline.observability.Publisher = null,
     native_baseline: ?*baseline.Store = null,
     native_baseline_lock: std.atomic.Mutex = .unlocked,
 
@@ -589,6 +591,25 @@ pub const Instance = struct {
         const store = self.native_baseline;
         self.native_baseline_lock.unlock();
         return if (store) |s| s.snapshotStats() else .{};
+    }
+
+    pub fn setNativeObservabilityPublisher(self: *Instance, publisher: ?baseline.observability.Publisher) void {
+        while (!self.native_baseline_lock.tryLock()) std.atomic.spinLoopHint();
+        self.native_observability_publisher = publisher;
+        const store = self.native_baseline;
+        self.native_baseline_lock.unlock();
+        if (store) |s| s.setObservabilityPublisher(publisher);
+    }
+
+    /// Lock-free, allocation-free signal-safe PC lookup across all live Wasm
+    /// native artifacts in this instance (#501 / #1165).
+    pub fn lookupNativePc(
+        self: *const Instance,
+        pc: usize,
+        buffers: baseline.observability.SignalSafeBuffers,
+    ) baseline.observability.SignalSafeLookupError!?baseline.observability.SignalSafeSnapshot {
+        const store = @atomicLoad(?*baseline.Store, &self.native_baseline, .acquire) orelse return null;
+        return store.lookupNativePc(pc, buffers);
     }
 
     fn ensureNativeBaseline(self: *Instance) error{OutOfMemory}!?*baseline.Store {
@@ -609,7 +630,8 @@ pub const Instance = struct {
         } else &.{};
         errdefer if (global_ptrs.len > 0) self.gpa.free(global_ptrs);
         const store = try baseline.Store.init(self.gpa, self.module.funcs.len, global_ptrs, self.native_code_budget_bytes);
-        self.native_baseline = store;
+        store.setObservabilityPublisher(self.native_observability_publisher);
+        @atomicStore(?*baseline.Store, &self.native_baseline, store, .release);
         return store;
     }
 };
