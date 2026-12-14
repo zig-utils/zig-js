@@ -1,0 +1,407 @@
+//! Deterministic cost-benefit tiering, OSR eligibility, and reason-classified
+//! exponential backoff policy (#481 / #480 / #500 / #1167).
+//!
+//! Governs interpreter -> VM -> baseline -> optimizer -> OSR promotion and
+//! demotion decisions without benchmark/source-name heuristics, magic global
+//! counters, or permanent JIT disablement on a single transient miss.
+
+const std = @import("std");
+const executable_memory = @import("executable_memory.zig");
+
+pub const Tier = enum(u8) {
+    interpreter = 0,
+    vm = 1,
+    baseline = 2,
+    optimizer = 3,
+
+    pub fn isNative(self: Tier) bool {
+        return self == .baseline or self == .optimizer;
+    }
+};
+
+pub const Decision = enum(u8) {
+    stay,
+    promote_vm,
+    promote_baseline,
+    promote_optimizer,
+    osr_baseline,
+    osr_optimizer,
+    demote_to_baseline,
+    demote_to_vm,
+};
+
+pub const BackoffReason = enum(u8) {
+    transient_deopt,
+    shape_invalidation,
+    polymorphic_site,
+    unsupported_feature,
+    code_budget_pressure,
+    policy_restricted,
+    compile_oom,
+};
+
+pub const Config = struct {
+    /// Heat weights per entry vs loop backedge.
+    entry_weight: u64 = 16,
+    backedge_weight: u64 = 4,
+
+    /// Base heat thresholds for a small function (<= `size_unit_bytes`).
+    vm_heat_threshold: u64 = 32,
+    baseline_heat_threshold: u64 = 128,
+    optimizer_heat_threshold: u64 = 1024,
+
+    /// Loop backedge thresholds for mid-invocation OSR.
+    osr_baseline_backedges: u32 = 64,
+    osr_optimizer_backedges: u32 = 512,
+
+    /// Functions larger than this scale compile thresholds linearly (clamped at 8x)
+    /// so giant one-shot scripts do not spend compile CPU/code memory.
+    size_unit_bytes: u32 = 256,
+    max_size_multiplier: u64 = 8,
+
+    /// Base cooldown in heat units on a transient deopt/invalidation (doubles per
+    /// consecutive failure via `backoff_shift`, capped at `max_backoff_shift`).
+    base_cooldown_heat: u64 = 128,
+    max_backoff_shift: u5 = 6, // up to 64x base cooldown
+
+    /// Consecutive optimizer deopts/invalidations before demoting & pinning to
+    /// baseline until `noteEvidenceChange()` observes new profiling evidence.
+    max_optimizer_deopts_before_pin: u16 = 4,
+    /// Polymorphic site penalty factor added to optimizer threshold (per site).
+    polymorphic_penalty_pct: u64 = 25,
+};
+
+pub const BudgetState = struct {
+    live_code_bytes: usize = 0,
+    max_code_bytes: usize = 32 * 1024 * 1024,
+    policy: executable_memory.RuntimePolicy = .allow_native,
+
+    pub fn fromProcess(max_code_bytes: usize) BudgetState {
+        const snap = executable_memory.accountingSnapshot();
+        return .{
+            .live_code_bytes = snap.live_code_bytes,
+            .max_code_bytes = max_code_bytes,
+            .policy = snap.runtime_policy,
+        };
+    }
+
+    /// Integer percentage [0..100] of the native executable code budget consumed.
+    pub fn pressurePercent(self: BudgetState) u8 {
+        if (self.max_code_bytes == 0) return 100;
+        if (self.live_code_bytes >= self.max_code_bytes) return 100;
+        return @intCast((self.live_code_bytes * 100) / self.max_code_bytes);
+    }
+
+    /// Threshold multiplier driven by executable-code memory pressure (#480):
+    /// <75% => 1x, 75..89% => 2x, 90..99% => 4x, 100% => null (block new native compiles).
+    pub fn nativeThresholdMultiplier(self: BudgetState) ?u64 {
+        if (self.policy == .restricted_no_jit) return null;
+        const pct = self.pressurePercent();
+        if (pct >= 100) return null;
+        if (pct >= 90) return 4;
+        if (pct >= 75) return 2;
+        return 1;
+    }
+};
+
+pub const FunctionProfile = struct {
+    bytecode_size: u32,
+    current_tier: Tier = .interpreter,
+    pinned_max_tier: Tier = .optimizer,
+    entries: u64 = 0,
+    backedges: u64 = 0,
+    polymorphic_sites: u16 = 0,
+    deopt_count: u16 = 0,
+    invalidation_count: u16 = 0,
+    reject_count: u16 = 0,
+    consecutive_failures: u16 = 0,
+    backoff_shift: u5 = 0,
+    cooldown_until_heat: u64 = 0,
+    evidence_epoch: u32 = 0,
+    last_reason: ?BackoffReason = null,
+
+    pub fn heat(self: *const FunctionProfile, cfg: Config) u64 {
+        const e = std.math.mul(u64, self.entries, cfg.entry_weight) catch std.math.maxInt(u64);
+        const b = std.math.mul(u64, self.backedges, cfg.backedge_weight) catch std.math.maxInt(u64);
+        return std.math.add(u64, e, b) catch std.math.maxInt(u64);
+    }
+
+    fn sizeMultiplier(self: *const FunctionProfile, cfg: Config) u64 {
+        if (cfg.size_unit_bytes == 0 or self.bytecode_size <= cfg.size_unit_bytes) return 1;
+        const units = (@as(u64, self.bytecode_size) + cfg.size_unit_bytes - 1) / cfg.size_unit_bytes;
+        return @min(units, cfg.max_size_multiplier);
+    }
+
+    fn effectiveThreshold(self: *const FunctionProfile, base: u64, cfg: Config, budget_mult: u64, apply_poly: bool) u64 {
+        var t = std.math.mul(u64, base, self.sizeMultiplier(cfg)) catch return std.math.maxInt(u64);
+        t = std.math.mul(u64, t, budget_mult) catch return std.math.maxInt(u64);
+        if (apply_poly and self.polymorphic_sites > 0) {
+            const pct = 100 + @as(u64, self.polymorphic_sites) * cfg.polymorphic_penalty_pct;
+            t = std.math.mul(u64, t, pct) catch return std.math.maxInt(u64);
+            t /= 100;
+        }
+        return t;
+    }
+
+    /// Record one function invocation and compute the next tiering decision.
+    pub fn onEntry(self: *FunctionProfile, cfg: Config, budget: BudgetState) Decision {
+        self.entries +|= 1;
+        return self.evaluate(cfg, budget);
+    }
+
+    /// Record loop backedges inside an invocation and check OSR eligibility.
+    pub fn onLoopBackedges(self: *FunctionProfile, delta: u32, cfg: Config, budget: BudgetState) Decision {
+        self.backedges +|= delta;
+        const h = self.heat(cfg);
+        if (h < self.cooldown_until_heat) return .stay;
+
+        const budget_mult = budget.nativeThresholdMultiplier() orelse {
+            // Restricted-JIT or full native code budget: VM promotion is still allowed.
+            if (self.current_tier == .interpreter and self.pinned_max_tier != .interpreter and
+                h >= self.effectiveThreshold(cfg.vm_heat_threshold, cfg, 1, false))
+            {
+                return .promote_vm;
+            }
+            return .stay;
+        };
+
+        const size_mult = self.sizeMultiplier(cfg);
+        if (self.current_tier != .optimizer and self.pinned_max_tier == .optimizer) {
+            const osr_opt_req = @as(u64, cfg.osr_optimizer_backedges) * size_mult * budget_mult;
+            if (self.backedges >= osr_opt_req) return .osr_optimizer;
+        }
+        if ((self.current_tier == .interpreter or self.current_tier == .vm) and
+            @intFromEnum(self.pinned_max_tier) >= @intFromEnum(Tier.baseline))
+        {
+            const osr_base_req = @as(u64, cfg.osr_baseline_backedges) * size_mult * budget_mult;
+            if (self.backedges >= osr_base_req) return .osr_baseline;
+        }
+        return .stay;
+    }
+
+    /// Evaluate the current profile without advancing counters.
+    pub fn evaluate(self: *const FunctionProfile, cfg: Config, budget: BudgetState) Decision {
+        const h = self.heat(cfg);
+        if (h < self.cooldown_until_heat) return .stay;
+
+        const maybe_budget_mult = budget.nativeThresholdMultiplier();
+
+        if (maybe_budget_mult) |budget_mult| {
+            if (self.current_tier == .baseline and self.pinned_max_tier == .optimizer) {
+                if (h >= self.effectiveThreshold(cfg.optimizer_heat_threshold, cfg, budget_mult, true)) {
+                    return .promote_optimizer;
+                }
+            }
+            if ((self.current_tier == .interpreter or self.current_tier == .vm) and
+                @intFromEnum(self.pinned_max_tier) >= @intFromEnum(Tier.baseline))
+            {
+                if (h >= self.effectiveThreshold(cfg.baseline_heat_threshold, cfg, budget_mult, false)) {
+                    return .promote_baseline;
+                }
+            }
+        }
+
+        if (self.current_tier == .interpreter and @intFromEnum(self.pinned_max_tier) >= @intFromEnum(Tier.vm)) {
+            if (h >= self.effectiveThreshold(cfg.vm_heat_threshold, cfg, 1, false)) {
+                return .promote_vm;
+            }
+        }
+        return .stay;
+    }
+
+    /// Commit a successful tier transition, resetting consecutive failure backoff.
+    pub fn noteTierPromoted(self: *FunctionProfile, new_tier: Tier) void {
+        self.current_tier = new_tier;
+        self.consecutive_failures = 0;
+        self.backoff_shift = 0;
+        self.cooldown_until_heat = 0;
+    }
+
+    /// Record a deoptimization, invalidation, or compilation rejection with
+    /// reason-classified exponential backoff and optional demotion.
+    pub fn recordFailure(self: *FunctionProfile, attempted_tier: Tier, reason: BackoffReason, cfg: Config) Decision {
+        self.last_reason = reason;
+        const h = self.heat(cfg);
+
+        switch (reason) {
+            .unsupported_feature => {
+                self.reject_count +|= 1;
+                // Do not retry an unsupported tier repeatedly; cap max tier strictly below it.
+                const cap: Tier = switch (attempted_tier) {
+                    .optimizer => .baseline,
+                    .baseline => .vm,
+                    .vm, .interpreter => .interpreter,
+                };
+                if (@intFromEnum(cap) < @intFromEnum(self.pinned_max_tier)) {
+                    self.pinned_max_tier = cap;
+                }
+                return if (@intFromEnum(self.current_tier) > @intFromEnum(cap))
+                    (if (cap == .baseline) .demote_to_baseline else .demote_to_vm)
+                else
+                    .stay;
+            },
+            .policy_restricted => {
+                self.reject_count +|= 1;
+                self.cooldown_until_heat = h +| cfg.base_cooldown_heat;
+                return if (self.current_tier.isNative()) .demote_to_vm else .stay;
+            },
+            .code_budget_pressure, .compile_oom => {
+                self.reject_count +|= 1;
+                self.consecutive_failures +|= 1;
+                const cooldown = cfg.base_cooldown_heat << self.backoff_shift;
+                self.cooldown_until_heat = h +| cooldown;
+                if (self.backoff_shift < cfg.max_backoff_shift) self.backoff_shift += 1;
+                return .stay;
+            },
+            .polymorphic_site => {
+                self.polymorphic_sites +|= 1;
+                self.deopt_count +|= 1;
+                self.consecutive_failures +|= 1;
+                const cooldown = (cfg.base_cooldown_heat << self.backoff_shift) *| 2;
+                self.cooldown_until_heat = h +| cooldown;
+                if (self.backoff_shift < cfg.max_backoff_shift) self.backoff_shift += 1;
+                if (self.current_tier == .optimizer) {
+                    self.current_tier = .baseline;
+                    return .demote_to_baseline;
+                }
+                return .stay;
+            },
+            .transient_deopt, .shape_invalidation => {
+                if (reason == .transient_deopt)
+                    self.deopt_count +|= 1
+                else
+                    self.invalidation_count +|= 1;
+                self.consecutive_failures +|= 1;
+                const cooldown = cfg.base_cooldown_heat << self.backoff_shift;
+                self.cooldown_until_heat = h +| cooldown;
+                if (self.backoff_shift < cfg.max_backoff_shift) self.backoff_shift += 1;
+
+                if (attempted_tier == .optimizer or self.current_tier == .optimizer) {
+                    if (self.consecutive_failures >= cfg.max_optimizer_deopts_before_pin) {
+                        self.pinned_max_tier = .baseline;
+                    }
+                    if (self.current_tier == .optimizer) {
+                        self.current_tier = .baseline;
+                        return .demote_to_baseline;
+                    }
+                }
+                return .stay;
+            },
+        }
+    }
+
+    /// Signal that new profiling evidence has arrived (e.g. settled shape feedback
+    /// or type profile stability), reopening optimizer eligibility after a
+    /// deopt/invalidation pin without permanently disabling JIT.
+    pub fn noteEvidenceChange(self: *FunctionProfile) void {
+        self.evidence_epoch +|= 1;
+        if (self.last_reason != .unsupported_feature) {
+            self.pinned_max_tier = .optimizer;
+            self.consecutive_failures = 0;
+            self.backoff_shift = 0;
+            self.cooldown_until_heat = 0;
+        }
+    }
+};
+
+// ===========================================================================
+// Deterministic policy state-machine & backoff tests (#481 / #1167)
+// ===========================================================================
+
+test "tier_policy: cold functions stay uncompiled and warm functions promote cleanly across all tiers" {
+    const cfg = Config{};
+    const budget = BudgetState{};
+    var prof = FunctionProfile{ .bytecode_size = 128 };
+
+    // 1st call: cold -> stays interpreter!
+    try std.testing.expectEqual(Decision.stay, prof.onEntry(cfg, budget));
+    // 2nd call: heat = 32 -> promotes to VM
+    try std.testing.expectEqual(Decision.promote_vm, prof.onEntry(cfg, budget));
+    prof.noteTierPromoted(.vm);
+
+    // Calls 3..7 stay in VM (heat 48..112 < 128)
+    for (0..5) |_| {
+        try std.testing.expectEqual(Decision.stay, prof.onEntry(cfg, budget));
+    }
+    // Call 8: heat = 128 -> promotes to baseline
+    try std.testing.expectEqual(Decision.promote_baseline, prof.onEntry(cfg, budget));
+    prof.noteTierPromoted(.baseline);
+
+    // Calls 9..63 stay in baseline (heat 144..1008 < 1024)
+    for (0..55) |_| {
+        try std.testing.expectEqual(Decision.stay, prof.onEntry(cfg, budget));
+    }
+    // Call 64: heat = 1024 -> promotes to optimizer!
+    try std.testing.expectEqual(Decision.promote_optimizer, prof.onEntry(cfg, budget));
+    prof.noteTierPromoted(.optimizer);
+    try std.testing.expectEqual(Decision.stay, prof.onEntry(cfg, budget));
+}
+
+test "tier_policy: size scaling, OSR loop promotion, budget pressure, and restricted-JIT policy" {
+    const cfg = Config{};
+
+    // Large function (1024 B = 4x size_unit_bytes) requires 4x heat for baseline (512 vs 128).
+    var large = FunctionProfile{ .bytecode_size = 1024, .current_tier = .vm };
+    for (0..31) |_| try std.testing.expectEqual(Decision.stay, large.onEntry(cfg, .{}));
+    try std.testing.expectEqual(Decision.promote_baseline, large.onEntry(cfg, .{}));
+
+    // Hot single-entry loop triggers mid-invocation OSR directly from VM -> baseline -> optimizer.
+    var loopy = FunctionProfile{ .bytecode_size = 128, .current_tier = .vm };
+    try std.testing.expectEqual(Decision.stay, loopy.onLoopBackedges(32, cfg, .{}));
+    try std.testing.expectEqual(Decision.osr_baseline, loopy.onLoopBackedges(32, cfg, .{}));
+    loopy.noteTierPromoted(.baseline);
+    try std.testing.expectEqual(Decision.osr_optimizer, loopy.onLoopBackedges(448, cfg, .{}));
+
+    // High code budget pressure (92% full => 4x threshold) holds back promotion; 100% blocks native.
+    var under_pressure = FunctionProfile{ .bytecode_size = 128, .current_tier = .vm, .entries = 8 };
+    const tight_92 = BudgetState{ .live_code_bytes = 92, .max_code_bytes = 100 };
+    try std.testing.expectEqual(Decision.stay, under_pressure.evaluate(cfg, tight_92));
+    under_pressure.entries = 32; // heat = 512 == 128 * 4
+    try std.testing.expectEqual(Decision.promote_baseline, under_pressure.evaluate(cfg, tight_92));
+
+    const full_100 = BudgetState{ .live_code_bytes = 100, .max_code_bytes = 100 };
+    try std.testing.expectEqual(Decision.stay, under_pressure.evaluate(cfg, full_100));
+
+    // Restricted-JIT blocks native tiers while still permitting VM tier!
+    var restricted_fn = FunctionProfile{ .bytecode_size = 128, .entries = 100 };
+    const restricted_budget = BudgetState{ .policy = .restricted_no_jit };
+    try std.testing.expectEqual(Decision.promote_vm, restricted_fn.evaluate(cfg, restricted_budget));
+    restricted_fn.noteTierPromoted(.vm);
+    try std.testing.expectEqual(Decision.stay, restricted_fn.evaluate(cfg, restricted_budget));
+}
+
+test "tier_policy: reason-classified exponential backoff, pin cap, and evidence-change recovery" {
+    const cfg = Config{};
+    const budget = BudgetState{};
+    var prof = FunctionProfile{ .bytecode_size = 128, .current_tier = .optimizer, .entries = 100 };
+
+    // Single transient deopt demotes to baseline and sets exponential cooldown (128 heat),
+    // but does NOT permanently disable optimizer!
+    try std.testing.expectEqual(Decision.demote_to_baseline, prof.recordFailure(.optimizer, .transient_deopt, cfg));
+    try std.testing.expectEqual(Tier.baseline, prof.current_tier);
+    try std.testing.expectEqual(Tier.optimizer, prof.pinned_max_tier);
+    try std.testing.expectEqual(Decision.stay, prof.evaluate(cfg, budget));
+
+    // After cooldown expires (8 more entries = 128 heat), optimizer retries cleanly!
+    prof.entries += 8;
+    try std.testing.expectEqual(Decision.promote_optimizer, prof.evaluate(cfg, budget));
+
+    // Repeated invalidations escalate backoff exponentially and pin to baseline at threshold (4).
+    for (0..3) |_| {
+        _ = prof.recordFailure(.optimizer, .shape_invalidation, cfg);
+    }
+    try std.testing.expectEqual(Tier.baseline, prof.pinned_max_tier);
+    prof.entries += 10_000;
+    try std.testing.expectEqual(Decision.stay, prof.evaluate(cfg, budget));
+
+    // New profiling evidence re-opens optimizer eligibility cleanly!
+    prof.noteEvidenceChange();
+    try std.testing.expectEqual(Tier.optimizer, prof.pinned_max_tier);
+    try std.testing.expectEqual(Decision.promote_optimizer, prof.evaluate(cfg, budget));
+
+    // Unsupported feature permanently pins below attempted tier even across evidence changes.
+    _ = prof.recordFailure(.optimizer, .unsupported_feature, cfg);
+    try std.testing.expectEqual(Tier.baseline, prof.pinned_max_tier);
+    prof.noteEvidenceChange();
+    try std.testing.expectEqual(Tier.baseline, prof.pinned_max_tier);
+}
