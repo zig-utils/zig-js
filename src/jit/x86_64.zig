@@ -418,6 +418,14 @@ pub const Assembler = struct {
         try self.emitModRmMem(dst.low(), mem);
     }
 
+    /// 32-bit `LEA r32, [mem]`: computes the 32-bit effective address and
+    /// zero-extends into the full 64-bit destination GPR without modifying flags.
+    pub fn lea32(self: *Assembler, dst: Reg, mem: Mem) EmitError!void {
+        try self.emitRexForMem(false, dst.isHigh(), mem);
+        try self.emit8(0x8d);
+        try self.emitModRmMem(dst.low(), mem);
+    }
+
     /// Emit `lea dst, [rip + disp32]` and return the offset of the rel32 slot
     /// for `patchRel32(site, target)`.
     pub fn leaRipRelPlaceholder(self: *Assembler, dst: Reg) EmitError!usize {
@@ -622,6 +630,35 @@ pub const Assembler = struct {
         try self.emitRex(true, false, false, src.isHigh());
         try self.emit8(0xf7);
         try self.emitModRmReg(5, src.low());
+    }
+
+    /// 3-operand 32-bit immediate multiply: `imul dst32, src32, imm8/imm32`
+    /// (zero-extends upper 32 bits of `dst`).
+    pub fn imulImm32(self: *Assembler, dst: Reg, src: Reg, imm: i32) EmitError!void {
+        try self.emitRex(false, dst.isHigh(), false, src.isHigh());
+        if (imm >= -128 and imm <= 127) {
+            try self.emit8(0x6b);
+            try self.emitModRmReg(dst.low(), src.low());
+            try self.emit8(@bitCast(@as(i8, @intCast(imm))));
+        } else {
+            try self.emit8(0x69);
+            try self.emitModRmReg(dst.low(), src.low());
+            try self.emit32(@bitCast(imm));
+        }
+    }
+
+    /// 3-operand 64-bit immediate multiply: `imul dst64, src64, sign_extended_imm8/imm32`.
+    pub fn imulImm64(self: *Assembler, dst: Reg, src: Reg, imm: i32) EmitError!void {
+        try self.emitRex(true, dst.isHigh(), false, src.isHigh());
+        if (imm >= -128 and imm <= 127) {
+            try self.emit8(0x6b);
+            try self.emitModRmReg(dst.low(), src.low());
+            try self.emit8(@bitCast(@as(i8, @intCast(imm))));
+        } else {
+            try self.emit8(0x69);
+            try self.emitModRmReg(dst.low(), src.low());
+            try self.emit32(@bitCast(imm));
+        }
     }
 
     pub fn idiv64(self: *Assembler, divisor: Reg) EmitError!void {
@@ -1525,5 +1562,25 @@ test "x86-64: Intel SDM Vol. 2 byte-exact SSSE3/SSE4.1/SSE4.2 SIMD128 encodings 
         0x4c, 0x8d, 0x1d, 0x00, 0x00, 0x00, 0x00,
         0x49, 0xf7, 0xe3,
         0x49, 0xf7, 0xeb,
+    }, a.bytes());
+}
+
+test "x86-64 lea32 and 3-operand imulImm32/imulImm64 exact encodings (#1220)" {
+    var buf: [64]u8 = undefined;
+    var a = Assembler.init(&buf);
+    try a.lea32(.rax, Mem.baseDisp(.rbx, 7)); // 8D 43 07
+    try a.lea32(.r8, Mem.indexed(.rbx, .rbx, .x4, 0)); // 44 8D 04 9B
+    try a.imulImm32(.rax, .rbx, 11); // 6B C3 0B
+    try a.imulImm32(.r9, .r10, 1000); // 45 69 CA E8 03 00 00
+    try a.imulImm64(.rcx, .rdx, -5); // 48 6B CA FB
+    try a.imulImm64(.r8, .rbx, 0x123456); // 4C 69 C3 56 34 12 00
+
+    try std.testing.expectEqualSlices(u8, &.{
+        0x8d, 0x43, 0x07,
+        0x44, 0x8d, 0x04, 0x9b,
+        0x6b, 0xc3, 0x0b,
+        0x45, 0x69, 0xca, 0xe8, 0x03, 0x00, 0x00,
+        0x48, 0x6b, 0xca, 0xfb,
+        0x4c, 0x69, 0xc3, 0x56, 0x34, 0x12, 0x00,
     }, a.bytes());
 }

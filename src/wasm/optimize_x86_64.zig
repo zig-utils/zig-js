@@ -3019,10 +3019,36 @@ const Compiler = struct {
                     try self.vstack.append(self.allocator, .{ .const_i32 = res });
                     return;
                 }
-                if (instr.op != .i32_sub and lhs_v == .const_i32 and rhs_v != .const_i32) {
-                    const tmp = lhs_v;
-                    lhs_v = rhs_v;
-                    rhs_v = tmp;
+                if (instr.op != .i32_sub) {
+                    if ((lhs_v == .const_i32 and rhs_v != .const_i32) or
+                        (lhs_v != .gpr and rhs_v == .gpr))
+                    {
+                        const tmp = lhs_v;
+                        lhs_v = rhs_v;
+                        rhs_v = tmp;
+                    }
+                }
+                // 3-operand LEA32 fast paths when `lhs_v` is a read-only pinned local (#1220).
+                if (lhs_v == .local_gpr) {
+                    const lreg = lhs_v.local_gpr.reg;
+                    if (instr.op == .i32_add and rhs_v == .const_i32) {
+                        const dst = try self.allocGpr();
+                        try self.asm_.lea32(dst, Mem.baseDisp(lreg, rhs_v.const_i32));
+                        try self.vstack.append(self.allocator, .{ .gpr = dst });
+                        return;
+                    }
+                    if (instr.op == .i32_sub and rhs_v == .const_i32 and rhs_v.const_i32 != std.math.minInt(i32)) {
+                        const dst = try self.allocGpr();
+                        try self.asm_.lea32(dst, Mem.baseDisp(lreg, -rhs_v.const_i32));
+                        try self.vstack.append(self.allocator, .{ .gpr = dst });
+                        return;
+                    }
+                    if (instr.op == .i32_add and rhs_v == .local_gpr) {
+                        const dst = try self.allocGpr();
+                        try self.asm_.lea32(dst, Mem.indexed(lreg, rhs_v.local_gpr.reg, .x1, 0));
+                        try self.vstack.append(self.allocator, .{ .gpr = dst });
+                        return;
+                    }
                 }
                 const alu: Assembler.AluOp = switch (instr.op) {
                     .i32_add => .add,
@@ -3053,7 +3079,9 @@ const Compiler = struct {
                     try self.vstack.append(self.allocator, .{ .const_i32 = lhs_v.const_i32 *% rhs_v.const_i32 });
                     return;
                 }
-                if (lhs_v == .const_i32 and rhs_v != .const_i32) {
+                if ((lhs_v == .const_i32 and rhs_v != .const_i32) or
+                    (lhs_v != .gpr and rhs_v == .gpr))
+                {
                     const tmp = lhs_v;
                     lhs_v = rhs_v;
                     rhs_v = tmp;
@@ -3076,18 +3104,24 @@ const Compiler = struct {
                         return;
                     }
                     if (k == 3 or k == 5 or k == 9) {
-                        const dst = try self.materializeGpr(lhs_v, 0);
+                        const src = try self.readGpr(lhs_v, 0);
+                        const dst = if (src.owned) src.reg else try self.allocGpr();
                         const scale: x64.Scale = switch (k) {
                             3 => .x2,
                             5 => .x4,
                             9 => .x8,
                             else => unreachable,
                         };
-                        try self.asm_.lea64(dst, Mem.indexed(dst, dst, scale, 0));
-                        try self.asm_.movReg32(dst, dst);
+                        try self.asm_.lea32(dst, Mem.indexed(src.reg, src.reg, scale, 0));
                         try self.vstack.append(self.allocator, .{ .gpr = dst });
                         return;
                     }
+                    // 3-operand `imul dst32, src32, imm8/imm32` (#1220).
+                    const src = try self.readGpr(lhs_v, 0);
+                    const dst = if (src.owned) src.reg else try self.allocGpr();
+                    try self.asm_.imulImm32(dst, src.reg, rhs_v.const_i32);
+                    try self.vstack.append(self.allocator, .{ .gpr = dst });
+                    return;
                 }
                 const dst = try self.materializeGpr(lhs_v, 0);
                 const rhs = try self.readGpr(rhs_v, regBit(dst));
@@ -3358,10 +3392,40 @@ const Compiler = struct {
                     try self.vstack.append(self.allocator, .{ .const_i64 = res });
                     return;
                 }
-                if (instr.op != .i64_sub and lhs_v == .const_i64 and rhs_v != .const_i64) {
-                    const tmp = lhs_v;
-                    lhs_v = rhs_v;
-                    rhs_v = tmp;
+                if (instr.op != .i64_sub) {
+                    if ((lhs_v == .const_i64 and rhs_v != .const_i64) or
+                        (lhs_v != .gpr and rhs_v == .gpr))
+                    {
+                        const tmp = lhs_v;
+                        lhs_v = rhs_v;
+                        rhs_v = tmp;
+                    }
+                }
+                // 3-operand LEA64 fast paths when `lhs_v` is a read-only pinned local (#1220).
+                if (lhs_v == .local_gpr) {
+                    const lreg = lhs_v.local_gpr.reg;
+                    if (instr.op == .i64_add and rhs_v == .const_i64 and
+                        rhs_v.const_i64 >= std.math.minInt(i32) and rhs_v.const_i64 <= std.math.maxInt(i32))
+                    {
+                        const dst = try self.allocGpr();
+                        try self.asm_.lea64(dst, Mem.baseDisp(lreg, @intCast(rhs_v.const_i64)));
+                        try self.vstack.append(self.allocator, .{ .gpr = dst });
+                        return;
+                    }
+                    if (instr.op == .i64_sub and rhs_v == .const_i64 and
+                        rhs_v.const_i64 > std.math.minInt(i32) and rhs_v.const_i64 <= std.math.maxInt(i32))
+                    {
+                        const dst = try self.allocGpr();
+                        try self.asm_.lea64(dst, Mem.baseDisp(lreg, @intCast(-rhs_v.const_i64)));
+                        try self.vstack.append(self.allocator, .{ .gpr = dst });
+                        return;
+                    }
+                    if (instr.op == .i64_add and rhs_v == .local_gpr) {
+                        const dst = try self.allocGpr();
+                        try self.asm_.lea64(dst, Mem.indexed(lreg, rhs_v.local_gpr.reg, .x1, 0));
+                        try self.vstack.append(self.allocator, .{ .gpr = dst });
+                        return;
+                    }
                 }
                 const alu: Assembler.AluOp = switch (instr.op) {
                     .i64_add => .add,
@@ -3390,7 +3454,9 @@ const Compiler = struct {
                     try self.vstack.append(self.allocator, .{ .const_i64 = lhs_v.const_i64 *% rhs_v.const_i64 });
                     return;
                 }
-                if (lhs_v == .const_i64 and rhs_v != .const_i64) {
+                if ((lhs_v == .const_i64 and rhs_v != .const_i64) or
+                    (lhs_v != .gpr and rhs_v == .gpr))
+                {
                     const tmp = lhs_v;
                     lhs_v = rhs_v;
                     rhs_v = tmp;
@@ -3413,14 +3479,23 @@ const Compiler = struct {
                         return;
                     }
                     if (k == 3 or k == 5 or k == 9) {
-                        const dst = try self.materializeGpr(lhs_v, 0);
+                        const src = try self.readGpr(lhs_v, 0);
+                        const dst = if (src.owned) src.reg else try self.allocGpr();
                         const scale: x64.Scale = switch (k) {
                             3 => .x2,
                             5 => .x4,
                             9 => .x8,
                             else => unreachable,
                         };
-                        try self.asm_.lea64(dst, Mem.indexed(dst, dst, scale, 0));
+                        try self.asm_.lea64(dst, Mem.indexed(src.reg, src.reg, scale, 0));
+                        try self.vstack.append(self.allocator, .{ .gpr = dst });
+                        return;
+                    }
+                    if (rhs_v.const_i64 >= std.math.minInt(i32) and rhs_v.const_i64 <= std.math.maxInt(i32)) {
+                        // 3-operand `imul dst64, src64, imm8/imm32` (#1220).
+                        const src = try self.readGpr(lhs_v, 0);
+                        const dst = if (src.owned) src.reg else try self.allocGpr();
+                        try self.asm_.imulImm64(dst, src.reg, @intCast(rhs_v.const_i64));
                         try self.vstack.append(self.allocator, .{ .gpr = dst });
                         return;
                     }
@@ -5165,5 +5240,77 @@ test "wasm optimize_x86_64: constant mem0 direct displacement, folded memarg.off
         try c3.envelope().verify();
         // `movsx r32, word ptr [r13 + ea + 16]` (`0f bf`)
         try std.testing.expect(H.containsBytes(c3.code, &.{ 0x0f, 0xbf }));
+    }
+}
+
+test "wasm optimize_x86_64: 3-operand LEA32/LEA64 and IMUL imm8/imm32 (#1220)" {
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const alloc = std.testing.allocator;
+    const H = struct {
+        fn appendUleb(out: *std.ArrayList(u8), gpa: std.mem.Allocator, val: usize) !void {
+            var v = val;
+            while (true) {
+                var byte: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) byte |= 0x80;
+                try out.append(gpa, byte);
+                if (v == 0) break;
+            }
+        }
+        fn appendSec(out: *std.ArrayList(u8), gpa: std.mem.Allocator, id: u8, payload: []const u8) !void {
+            try out.append(gpa, id);
+            try appendUleb(out, gpa, payload.len);
+            try out.appendSlice(gpa, payload);
+        }
+        fn hasByte(haystack: []const u8, b: u8) bool {
+            return std.mem.indexOfScalar(u8, haystack, b) != null;
+        }
+    };
+
+    var wasm: std.ArrayList(u8) = .empty;
+    defer wasm.deinit(alloc);
+    try wasm.appendSlice(alloc, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    try H.appendSec(&wasm, alloc, 1, &.{
+        2,
+        0x60, 2, 0x7f, 0x7f, 1, 0x7f, // (i32, i32) -> i32
+        0x60, 1, 0x7e, 1, 0x7e, // (i64) -> i64
+    });
+    try H.appendSec(&wasm, alloc, 3, &.{ 3, 0, 0, 1 });
+    const bodies = [_][]const u8{
+        // f0: (a, b) -> (a + 7) + (a + b) (uses 3-operand LEA32 `8d`)
+        &.{ 0, 0x20, 0, 0x41, 7, 0x6a, 0x20, 0, 0x20, 1, 0x6a, 0x6a, 0x0b },
+        // f1: (a, b) -> (a * 11) + (b * 5) (uses `imul imm8` `6b` and `lea32` `8d`)
+        &.{ 0, 0x20, 0, 0x41, 11, 0x6c, 0x20, 1, 0x41, 5, 0x6c, 0x6a, 0x0b },
+        // f2: (x: i64) -> (x * 13) + (x - 3) (uses 64-bit `imul imm8` `6b` and `lea64` `8d`)
+        &.{ 0, 0x20, 0, 0x42, 13, 0x7e, 0x20, 0, 0x42, 3, 0x7d, 0x7c, 0x0b },
+    };
+    var cs: std.ArrayList(u8) = .empty;
+    defer cs.deinit(alloc);
+    try cs.append(alloc, 3);
+    for (bodies) |b| {
+        try H.appendUleb(&cs, alloc, b.len);
+        try cs.appendSlice(alloc, b);
+    }
+    try H.appendSec(&wasm, alloc, 10, cs.items);
+
+    var diag = types.Diagnostic{};
+    const mod = try decode.decodeWithFeatures(alloc, wasm.items, .{}, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    inline for (.{
+        backend_contract.TargetAbi.linux_x86_64,
+        backend_contract.TargetAbi.darwin_x86_64,
+        backend_contract.TargetAbi.windows_x86_64,
+    }) |abi| {
+        const mits: backend_contract.MitigationPolicy = if (abi == .linux_x86_64) .{ .x86_cet_ibt = true } else .{};
+        for (0..3) |fi| {
+            var cc = try compileCode(alloc, mod, false, @intCast(fi), false, abi, mits);
+            defer cc.deinit();
+            try cc.envelope().verify();
+            try std.testing.expect(H.hasByte(cc.code, 0x8d)); // LEA32/LEA64
+            if (fi >= 1) try std.testing.expect(H.hasByte(cc.code, 0x6b)); // IMUL r, r, imm8
+        }
     }
 }
