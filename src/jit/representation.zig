@@ -395,66 +395,158 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
         }
     }
 
-    // 3. Forward RPO pass: join `block_argument` facts from all predecessor edges
-    //    and propagate through binary expressions.
-    for (rpo.items) |b| {
-        const edges_to_b = in_edges[in_off[b]..in_off[b + 1]];
-        for (blk_nodes[blk_node_off[b]..blk_node_off[b + 1]]) |id| {
-            const node = nodes[id];
-            var fact = entries[id].fact;
-            switch (node.kind) {
-                .block_argument => {
-                    if (!has_exceptional_in[b] and edges_to_b.len > 0) {
-                        const slot: usize = @intCast(node.immediate);
-                        var joined: ?optimizer.ValueFact = null;
-                        var valid = true;
-                        for (edges_to_b) |ei| {
-                            const e = graph.edges[ei];
-                            if (slot >= e.argument_count) {
-                                valid = false;
+    // 3. Monotone fixed-point invariant-phi origin table (handles single-pred
+    //    pass-throughs, unchanged diamond merges, and arbitrarily nested loops).
+    const inv_origin = try allocator.alloc(optimizer.ValueId, n_nodes);
+    defer allocator.free(inv_origin);
+    for (0..n_nodes) |i| inv_origin[i] = @intCast(i);
+
+    var origin_changed = true;
+    var origin_iter: usize = 0;
+    while (origin_changed and origin_iter < 16) : (origin_iter += 1) {
+        origin_changed = false;
+        for (rpo.items) |b| {
+            if (has_exceptional_in[b]) continue;
+            const edges_to_b = in_edges[in_off[b]..in_off[b + 1]];
+            if (edges_to_b.len == 0) continue;
+            for (blk_nodes[blk_node_off[b]..blk_node_off[b + 1]]) |id| {
+                const node = nodes[id];
+                if (node.kind != .block_argument) continue;
+                const slot: usize = @intCast(node.immediate);
+                var entry_origin: ?optimizer.ValueId = null;
+                var ok = true;
+                for (edges_to_b) |ei| {
+                    const e = graph.edges[ei];
+                    if (slot >= e.argument_count) {
+                        ok = false;
+                        break;
+                    }
+                    const src = graph.edge_arguments[e.first_argument + slot];
+                    const src_orig = inv_origin[src];
+                    if (e.from != none and e.from < n_blocks and rank[e.from] >= rank[b]) {
+                        if (src_orig != id and src_orig != inv_origin[id]) {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        if (entry_origin) |eo| {
+                            if (eo != src_orig) {
+                                ok = false;
                                 break;
                             }
-                            const src = graph.edge_arguments[e.first_argument + slot];
-                            if (e.from != none and e.from < n_blocks and rank[e.from] >= rank[b]) {
-                                // Backedge: preserve fact only if loop-invariant (`src == id`).
-                                if (src != id) {
-                                    valid = false;
-                                    break;
-                                }
-                                continue;
-                            }
-                            const sf = entries[src].fact;
-                            joined = if (joined) |acc| optimizer.ValueFact.join(acc, sf) else sf;
-                        }
-                        if (valid) {
-                            if (joined) |j| fact = j;
+                        } else {
+                            entry_origin = src_orig;
                         }
                     }
-                },
-                .add, .sub, .mul, .div, .mod, .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict => {
-                    if (node.lhs < n_nodes and node.rhs < n_nodes) {
-                        const fl = entries[node.lhs].fact;
-                        const fr = entries[node.rhs].fact;
-                        if (!node.may_have_effect or (fl.isNumber() and fr.isNumber())) {
-                            fact = optimizer.transferBinaryFact(node.kind, fl, fr);
+                }
+                if (ok) {
+                    if (entry_origin) |eo| {
+                        if (inv_origin[id] != eo) {
+                            inv_origin[id] = eo;
+                            origin_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Monotone forward RPO pass (up to 4 iterations): join `block_argument`
+    //    facts across loop-invariant phis and inductive numeric accumulators,
+    //    and propagate through binary expressions.
+    var fact_changed = true;
+    var fact_iter: usize = 0;
+    while (fact_changed and fact_iter < 4) : (fact_iter += 1) {
+        fact_changed = false;
+        for (rpo.items) |b| {
+            const edges_to_b = in_edges[in_off[b]..in_off[b + 1]];
+            for (blk_nodes[blk_node_off[b]..blk_node_off[b + 1]]) |id| {
+                const node = nodes[id];
+                const prev_fact = entries[id].fact;
+                var fact = prev_fact;
+                switch (node.kind) {
+                    .block_argument => {
+                        if (!has_exceptional_in[b] and edges_to_b.len > 0) {
+                            if (inv_origin[id] != id) {
+                                fact = entries[inv_origin[id]].fact;
+                            } else {
+                                const slot: usize = @intCast(node.immediate);
+                                var joined: ?optimizer.ValueFact = null;
+                                var all_entry_ok = true;
+                                var all_back_invariant = true;
+                                var all_back_numeric_inductive = true;
+                                for (edges_to_b) |ei| {
+                                    const e = graph.edges[ei];
+                                    if (slot >= e.argument_count) {
+                                        all_entry_ok = false;
+                                        break;
+                                    }
+                                    const src = graph.edge_arguments[e.first_argument + slot];
+                                    if (e.from != none and e.from < n_blocks and rank[e.from] >= rank[b]) {
+                                        const src_orig = inv_origin[src];
+                                        if (src_orig != id) {
+                                            all_back_invariant = false;
+                                            // Check inductive numeric update: `phi = phi <arith> num` (or `num <arith> phi`).
+                                            const sn = nodes[src];
+                                            const is_arith = switch (sn.kind) {
+                                                .add, .sub, .mul, .div, .mod => true,
+                                                else => false,
+                                            };
+                                            if (is_arith and sn.lhs < n_nodes and sn.rhs < n_nodes) {
+                                                const lo = inv_origin[sn.lhs];
+                                                const ro = inv_origin[sn.rhs];
+                                                const l_ok = (lo == id) or entries[sn.lhs].fact.isNumber();
+                                                const r_ok = (ro == id) or entries[sn.rhs].fact.isNumber();
+                                                if (!l_ok or !r_ok) all_back_numeric_inductive = false;
+                                            } else {
+                                                all_back_numeric_inductive = false;
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    const sf = entries[src].fact;
+                                    joined = if (joined) |acc| optimizer.ValueFact.join(acc, sf) else sf;
+                                }
+                                if (all_entry_ok) {
+                                    if (joined) |j| {
+                                        if (all_back_invariant) {
+                                            fact = j;
+                                        } else if (all_back_numeric_inductive and j.isNumber()) {
+                                            fact = .number_any;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .add, .sub, .mul, .div, .mod, .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict => {
+                        if (node.lhs < n_nodes and node.rhs < n_nodes) {
+                            const fl = entries[node.lhs].fact;
+                            const fr = entries[node.rhs].fact;
+                            if (!node.may_have_effect or (fl.isNumber() and fr.isNumber())) {
+                                fact = optimizer.transferBinaryFact(node.kind, fl, fr);
+                            } else if (mayProduceManaged(entries, node)) {
+                                fact = .unknown;
+                            }
                         } else if (mayProduceManaged(entries, node)) {
                             fact = .unknown;
                         }
-                    } else if (mayProduceManaged(entries, node)) {
-                        fact = .unknown;
-                    }
-                },
-                else => {
-                    if (mayProduceManaged(entries, node)) fact = .unknown;
-                },
+                    },
+                    else => {
+                        if (mayProduceManaged(entries, node)) fact = .unknown;
+                    },
+                }
+                const repr = selectForFact(fact);
+                if (!std.meta.eql(fact, prev_fact) or entries[id].repr != repr) {
+                    entries[id] = .{
+                        .fact = fact,
+                        .repr = repr,
+                        .reg_class = repr.registerClass(),
+                        .needs_gc_root = repr.needsGcRoot(),
+                    };
+                    fact_changed = true;
+                }
             }
-            const repr = selectForFact(fact);
-            entries[id] = .{
-                .fact = fact,
-                .repr = repr,
-                .reg_class = repr.registerClass(),
-                .needs_gc_root = repr.needsGcRoot(),
-            };
         }
     }
 

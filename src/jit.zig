@@ -14,6 +14,7 @@ pub const bounds_check = @import("jit/bounds_check.zig");
 const code_cache = @import("jit/code_cache.zig");
 pub const escape_analysis = @import("jit/escape_analysis.zig");
 const executable_memory = @import("jit/executable_memory.zig");
+pub const licm = @import("jit/licm.zig");
 const native_observability = @import("jit/native_observability.zig");
 pub const representation = @import("jit/representation.zig");
 
@@ -64,6 +65,7 @@ test {
     _ = @import("jit/escape_analysis.zig");
     _ = @import("jit/executable_memory.zig");
     _ = @import("jit/gdb_jit.zig");
+    _ = @import("jit/licm.zig");
     _ = @import("jit/perf_jitdump.zig");
     _ = @import("jit/compiler_x86_64.zig");
     _ = @import("jit/optimizer_x86_64.zig");
