@@ -1333,6 +1333,33 @@ const Compiler = struct {
         self.gpr_used &= ~regBit(target);
     }
 
+    pub fn evictXmm(self: *Compiler, target: Xmm, keep_mask: u16) OptError!void {
+        if ((self.xmm_used & xmmBit(target)) == 0) return;
+        for (self.vstack.items, 0..) |val, i| {
+            const matches = (val == .fpr and val.fpr.reg == target) or
+                (val == .v128_xmm and val.v128_xmm == target);
+            if (matches) {
+                for (xmm_pool) |cand| {
+                    const cb = xmmBit(cand);
+                    if ((self.xmm_used & cb) == 0 and (keep_mask & cb) == 0 and cand != target) {
+                        try self.asm_.movdqa(cand, target);
+                        self.xmm_used &= ~xmmBit(target);
+                        self.xmm_used |= cb;
+                        if (val == .fpr) {
+                            self.vstack.items[i] = .{ .fpr = .{ .reg = cand, .is_f64 = val.fpr.is_f64 } };
+                        } else {
+                            self.vstack.items[i] = .{ .v128_xmm = cand };
+                        }
+                        return;
+                    }
+                }
+                try self.spillEntryAt(i);
+                return;
+            }
+        }
+        self.xmm_used &= ~xmmBit(target);
+    }
+
     /// Write barrier before overwriting a pinned local register (GPR or XMM).
     fn writeBarrierLocal(self: *Compiler, local_idx: u32) OptError!void {
         for (self.vstack.items, 0..) |val, i| {
@@ -6160,6 +6187,230 @@ test "wasm optimize_x86_64: zero-spill XMM lowering for extended loads, shifts, 
     }
 
     // Verify deterministic ZJSB AOT compilation across all 3 ABIs!
+    for ([_]backend_contract.TargetAbi{ .linux_x86_64, .darwin_x86_64, .windows_x86_64 }) |abi| {
+        const z1 = try aot.compileModule(alloc, mod, .{ .target_abi = abi, .enable_optimize = true });
+        defer alloc.free(z1);
+        const z2 = try aot.compileModule(alloc, mod, .{ .target_abi = abi, .enable_optimize = true });
+        defer alloc.free(z2);
+        try std.testing.expectEqualSlices(u8, z1, z2);
+    }
+}
+
+test "wasm optimize_x86_64: zero-spill XMM lowering for shuffle, unsigned cmp, extmul, extadd, lane load/store, float lane ops, and relaxed FMA/laneselect (#488 / #1247)" {
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const aot = @import("aot.zig");
+    const alloc = std.testing.allocator;
+    const H = struct {
+        fn appendSec(w: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, id: u8, payload: []const u8) !void {
+            try w.append(a, id);
+            var v = payload.len;
+            while (true) {
+                var byte: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) byte |= 0x80;
+                try w.append(a, byte);
+                if (v == 0) break;
+            }
+            try w.appendSlice(a, payload);
+        }
+        fn emitUleb(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, val: u32) !void {
+            var v = val;
+            while (true) {
+                var byte: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) byte |= 0x80;
+                try out.append(a, byte);
+                if (v == 0) break;
+            }
+        }
+        fn emitSimd(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, simd_op: u32) !void {
+            try out.append(a, 0xfd);
+            try emitUleb(out, a, simd_op);
+        }
+    };
+
+    var wasm: std.ArrayListUnmanaged(u8) = .empty;
+    defer wasm.deinit(alloc);
+    try wasm.appendSlice(alloc, "\x00asm\x01\x00\x00\x00");
+    // Type 0: (i32) -> i32
+    try H.appendSec(&wasm, alloc, 1, &.{ 1, 0x60, 1, 0x7f, 1, 0x7f });
+    // 2 functions of type 0
+    try H.appendSec(&wasm, alloc, 3, &.{ 2, 0, 0 });
+    // Memory 0: 1 page
+    try H.appendSec(&wasm, alloc, 5, &.{ 1, 0x00, 1 });
+
+    // Func 0: shuffle (identity, single-source, dual-source), unsigned comparisons,
+    // extmul (i16x8, i32x4, i64x2 high), extadd_pairwise (u/s), i64x2.mul, i64x2.abs,
+    // i16x8.bitmask, i8x16/i16x8.extract_lane_s, lane load/store.
+    var f0: std.ArrayListUnmanaged(u8) = .empty;
+    defer f0.deinit(alloc);
+    try f0.append(alloc, 0); // 0 extra locals
+    try f0.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f0, alloc, 0x00); // v128.load [addr+0]
+    try f0.appendSlice(alloc, &.{ 0, 0 });
+    try f0.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f0, alloc, 0x00); // v128.load [addr+16]
+    try f0.appendSlice(alloc, &.{ 0, 16 });
+    // Single-source identity shuffle (lanes 0..15)
+    try H.emitSimd(&f0, alloc, 0x0D);
+    try f0.appendSlice(alloc, &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 });
+    // Single-source reverse shuffle (lanes 15..0)
+    try f0.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f0, alloc, 0x00);
+    try f0.appendSlice(alloc, &.{ 0, 16 });
+    try H.emitSimd(&f0, alloc, 0x0D);
+    try f0.appendSlice(alloc, &.{ 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 });
+    // Dual-source interleave shuffle
+    try f0.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f0, alloc, 0x00);
+    try f0.appendSlice(alloc, &.{ 0, 32 });
+    try H.emitSimd(&f0, alloc, 0x0D);
+    try f0.appendSlice(alloc, &.{ 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23 });
+    // Unsigned comparisons (le_u, gt_u, lt_u)
+    try f0.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f0, alloc, 0x00);
+    try f0.appendSlice(alloc, &.{ 0, 48 });
+    try H.emitSimd(&f0, alloc, 0x2A); // i8x16.le_u
+    try f0.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f0, alloc, 0x00);
+    try f0.appendSlice(alloc, &.{ 0, 64 });
+    try H.emitSimd(&f0, alloc, 0x32); // i16x8.gt_u
+    try f0.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f0, alloc, 0x00);
+    try f0.appendSlice(alloc, &.{ 0, 80 });
+    try H.emitSimd(&f0, alloc, 0x3A); // i32x4.lt_u
+    // extmul & extadd_pairwise & i64x2.mul & i64x2.abs
+    try H.emitSimd(&f0, alloc, 0x7C); // i16x8.extadd_pairwise_i8x16_s
+    try H.emitSimd(&f0, alloc, 0x7F); // i32x4.extadd_pairwise_i16x8_u
+    try f0.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f0, alloc, 0x00);
+    try f0.appendSlice(alloc, &.{ 0, 96 });
+    try H.emitSimd(&f0, alloc, 0xDD); // i64x2.extmul_high_i32x4_s
+    try f0.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f0, alloc, 0x00);
+    try f0.appendSlice(alloc, &.{ 0, 112 });
+    try H.emitSimd(&f0, alloc, 0xD5); // i64x2.mul
+    try H.emitSimd(&f0, alloc, 0xC0); // i64x2.abs
+    // Lane load: v128.load32_lane [addr+0] lane=1
+    try f0.appendSlice(alloc, &.{ 0x20, 0 });
+    try f0.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f0, alloc, 0x00);
+    try f0.appendSlice(alloc, &.{ 0, 0 });
+    try H.emitSimd(&f0, alloc, 0x56); // v128.load32_lane
+    try f0.appendSlice(alloc, &.{ 0, 0, 1 }); // align=0, offset=0, lane=1
+    try H.emitSimd(&f0, alloc, 0xCE); // i64x2.add
+    try H.emitSimd(&f0, alloc, 0x84); // i16x8.bitmask -> i32
+    // v128.store8_lane + i8x16.extract_lane_s + i16x8.extract_lane_s
+    try f0.appendSlice(alloc, &.{ 0x20, 0 });
+    try f0.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f0, alloc, 0x00);
+    try f0.appendSlice(alloc, &.{ 0, 0 });
+    try H.emitSimd(&f0, alloc, 0x58); // v128.store8_lane
+    try f0.appendSlice(alloc, &.{ 0, 4, 2 }); // align=0, offset=4, lane=2
+    try f0.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f0, alloc, 0x00);
+    try f0.appendSlice(alloc, &.{ 0, 0 });
+    try H.emitSimd(&f0, alloc, 0x15); // i8x16.extract_lane_s 3
+    try f0.append(alloc, 3);
+    try f0.append(alloc, 0x6a); // i32.add
+    try f0.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f0, alloc, 0x00);
+    try f0.appendSlice(alloc, &.{ 0, 0 });
+    try H.emitSimd(&f0, alloc, 0x18); // i16x8.extract_lane_s 5
+    try f0.append(alloc, 5);
+    try f0.append(alloc, 0x6a); // i32.add
+    try f0.append(alloc, 0x0b);
+
+    // Func 1: float lane extract/replace (f32x4 + f64x2) + relaxed FMA (madd/nmadd) +
+    // relaxed_laneselect (exercising evictXmm(.xmm0) + pblendvb) + relaxed dot-add.
+    var f1: std.ArrayListUnmanaged(u8) = .empty;
+    defer f1.deinit(alloc);
+    try f1.append(alloc, 0);
+    // Keep a live vector on vstack (occupying xmm0!) while computing relaxed_laneselect.
+    try f1.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f1, alloc, 0x00);
+    try f1.appendSlice(alloc, &.{ 0, 0 });
+    // Push a, b, c for f32x4.relaxed_madd
+    try f1.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f1, alloc, 0x00);
+    try f1.appendSlice(alloc, &.{ 0, 16 });
+    try f1.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f1, alloc, 0x00);
+    try f1.appendSlice(alloc, &.{ 0, 32 });
+    try f1.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f1, alloc, 0x00);
+    try f1.appendSlice(alloc, &.{ 0, 48 });
+    try H.emitSimd(&f1, alloc, 0x105); // f32x4.relaxed_madd
+    // f32x4.extract_lane 2 -> f32 -> f32x4.replace_lane 1
+    try f1.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f1, alloc, 0x00);
+    try f1.appendSlice(alloc, &.{ 0, 64 });
+    try H.emitSimd(&f1, alloc, 0x1F); // f32x4.extract_lane 2
+    try f1.append(alloc, 2);
+    try H.emitSimd(&f1, alloc, 0x20); // f32x4.replace_lane 1
+    try f1.append(alloc, 1);
+    // f64x2.extract_lane 1 -> f64 -> f64x2.replace_lane 0
+    try f1.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f1, alloc, 0x00);
+    try f1.appendSlice(alloc, &.{ 0, 80 });
+    try H.emitSimd(&f1, alloc, 0x21); // f64x2.extract_lane 1
+    try f1.append(alloc, 1);
+    try H.emitSimd(&f1, alloc, 0x22); // f64x2.replace_lane 0
+    try f1.append(alloc, 0);
+    // f64x2.relaxed_nmadd
+    try f1.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f1, alloc, 0x00);
+    try f1.appendSlice(alloc, &.{ 0, 96 });
+    try f1.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f1, alloc, 0x00);
+    try f1.appendSlice(alloc, &.{ 0, 112 });
+    try H.emitSimd(&f1, alloc, 0x108); // f64x2.relaxed_nmadd
+    // i32x4.relaxed_laneselect(left=v0, right=nmadd_res, mask=[addr+128])
+    try f1.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f1, alloc, 0x00);
+    try f1.appendSlice(alloc, &.{ 0, 128 });
+    try H.emitSimd(&f1, alloc, 0x10B); // i32x4.relaxed_laneselect
+    // i32x4.relaxed_dot_i8x16_i7x16_add_s
+    try f1.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f1, alloc, 0x00);
+    try f1.appendSlice(alloc, &.{ 0, 144 });
+    try f1.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f1, alloc, 0x00);
+    try f1.appendSlice(alloc, &.{ 0, 160 });
+    try H.emitSimd(&f1, alloc, 0x113); // i32x4.relaxed_dot_i8x16_i7x16_add_s
+    try H.emitSimd(&f1, alloc, 0x1B); // i32x4.extract_lane 0
+    try f1.append(alloc, 0);
+    try f1.append(alloc, 0x0b);
+
+    var cs: std.ArrayListUnmanaged(u8) = .empty;
+    defer cs.deinit(alloc);
+    try cs.append(alloc, 2);
+    for ([_][]const u8{ f0.items, f1.items }) |b| {
+        try H.emitUleb(&cs, alloc, @intCast(b.len));
+        try cs.appendSlice(alloc, b);
+    }
+    try H.appendSec(&wasm, alloc, 10, cs.items);
+
+    var diag = types.Diagnostic{};
+    const mod = try decode.decodeWithFeatures(alloc, wasm.items, .{ .fixed_width_simd = true, .relaxed_simd = true }, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    for (0..2) |fi| {
+        for ([_]backend_contract.TargetAbi{ .linux_x86_64, .darwin_x86_64, .windows_x86_64 }) |abi| {
+            var cc = try compileCode(alloc, mod, true, @intCast(fi), false, abi, .{
+                .x86_cet_ibt = abi == .linux_x86_64,
+            });
+            defer cc.deinit();
+            try cc.envelope().verify();
+            try std.testing.expect(cc.code.len > 48);
+            if (abi == .linux_x86_64) {
+                try std.testing.expectEqualSlices(u8, &.{ 0xf3, 0x0f, 0x1e, 0xfa }, cc.code[0..4]);
+            }
+        }
+    }
+
     for ([_]backend_contract.TargetAbi{ .linux_x86_64, .darwin_x86_64, .windows_x86_64 }) |abi| {
         const z1 = try aot.compileModule(alloc, mod, .{ .target_abi = abi, .enable_optimize = true });
         defer alloc.free(z1);
