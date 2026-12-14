@@ -12,6 +12,7 @@ const diagnostic_site = @import("diagnostic_site.zig");
 const aarch64 = @import("jit/aarch64.zig");
 pub const bounds_check = @import("jit/bounds_check.zig");
 const code_cache = @import("jit/code_cache.zig");
+pub const cost_model = @import("jit/cost_model.zig");
 pub const escape_analysis = @import("jit/escape_analysis.zig");
 const executable_memory = @import("jit/executable_memory.zig");
 pub const licm = @import("jit/licm.zig");
@@ -63,6 +64,7 @@ pub fn gdbJitStats() GdbJitStats {
 test {
     _ = @import("jit/bounds_check.zig");
     _ = @import("jit/code_cache.zig");
+    _ = @import("jit/cost_model.zig");
     _ = @import("jit/escape_analysis.zig");
     _ = @import("jit/executable_memory.zig");
     _ = @import("jit/gdb_jit.zig");
