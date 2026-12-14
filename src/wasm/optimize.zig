@@ -971,24 +971,29 @@ const OptCompiler = struct {
     /// Emit `CMP` for a binary comparison (or `CMP #0` for `eqz`), returning the
     /// AArch64 `Condition` that is TRUE when the Wasm comparison is true.
     fn emitCompareFlags(self: *OptCompiler, cmp_op: types.Op) OptError!Condition {
+        const arity = compareArity(cmp_op);
+        const b_item: VItem = if (arity == 2) self.popItem() else .{ .const_u64 = 0 };
+        const a_item = self.popItem();
+        return self.emitCompareFlagsFromItems(cmp_op, a_item, b_item);
+    }
+
+    fn emitCompareFlagsFromItems(self: *OptCompiler, cmp_op: types.Op, a_in: VItem, b_in: VItem) OptError!Condition {
         switch (cmp_op) {
             .i32_eqz => {
-                const a = self.popItem();
-                const ar = try self.materializeRead(a);
+                const ar = try self.materializeRead(a_in);
                 defer if (ar.owned) self.freeReg(ar.reg);
                 try self.asm_.compareImmediate32(ar.reg, 0);
                 return .eq;
             },
             .i64_eqz => {
-                const a = self.popItem();
-                const ar = try self.materializeRead(a);
+                const ar = try self.materializeRead(a_in);
                 defer if (ar.owned) self.freeReg(ar.reg);
                 try self.asm_.compareImmediate64(ar.reg, 0);
                 return .eq;
             },
             .i32_eq, .i32_ne, .i32_lt_s, .i32_lt_u, .i32_gt_s, .i32_gt_u, .i32_le_s, .i32_le_u, .i32_ge_s, .i32_ge_u => {
-                var b = self.popItem();
-                var a = self.popItem();
+                var b = b_in;
+                var a = a_in;
                 var eff_op = cmp_op;
                 if (a == .const_u64 and b != .const_u64) {
                     const tmp = a;
@@ -1043,8 +1048,8 @@ const OptCompiler = struct {
                 };
             },
             .i64_eq, .i64_ne, .i64_lt_s, .i64_lt_u, .i64_gt_s, .i64_gt_u, .i64_le_s, .i64_le_u, .i64_ge_s, .i64_ge_u => {
-                var b = self.popItem();
-                var a = self.popItem();
+                var b = b_in;
+                var a = a_in;
                 var eff_op = cmp_op;
                 if (a == .const_u64 and b != .const_u64) {
                     const tmp = a;
@@ -1099,11 +1104,9 @@ const OptCompiler = struct {
                 };
             },
             .f32_eq, .f32_ne, .f32_lt, .f32_gt, .f32_le, .f32_ge => {
-                const b = self.popItem();
-                const a = self.popItem();
-                const ar = try self.materializeReadFloat(a);
+                const ar = try self.materializeReadFloat(a_in);
                 defer if (ar.owned) self.freeFReg(ar.reg);
-                const br = try self.materializeReadFloat(b);
+                const br = try self.materializeReadFloat(b_in);
                 defer if (br.owned) self.freeFReg(br.reg);
                 try self.emitFcmp32(ar.reg, br.reg);
                 return switch (cmp_op) {
@@ -1117,11 +1120,9 @@ const OptCompiler = struct {
                 };
             },
             .f64_eq, .f64_ne, .f64_lt, .f64_gt, .f64_le, .f64_ge => {
-                const b = self.popItem();
-                const a = self.popItem();
-                const ar = try self.materializeReadFloat(a);
+                const ar = try self.materializeReadFloat(a_in);
                 defer if (ar.owned) self.freeFReg(ar.reg);
-                const br = try self.materializeReadFloat(b);
+                const br = try self.materializeReadFloat(b_in);
                 defer if (br.owned) self.freeFReg(br.reg);
                 try self.asm_.compareFloat64(ar.reg, br.reg);
                 return switch (cmp_op) {
@@ -1135,6 +1136,120 @@ const OptCompiler = struct {
                 };
             },
             else => unreachable,
+        }
+    }
+
+    const SelectCondSource = union(enum) {
+        value: VItem,
+        compare: struct { op: types.Op, lhs: VItem, rhs: VItem },
+    };
+
+    fn emitSelectCondFlags(self: *OptCompiler, src: SelectCondSource) OptError!Condition {
+        return switch (src) {
+            .value => |c_item| blk: {
+                const cr = try self.materializeRead(c_item);
+                defer if (cr.owned) self.freeReg(cr.reg);
+                try self.asm_.compareImmediate32(cr.reg, 0);
+                break :blk .ne;
+            },
+            .compare => |cmp| try self.emitCompareFlagsFromItems(cmp.op, cmp.lhs, cmp.rhs),
+        };
+    }
+
+    /// Lower `select` / `typed_select` (either standalone or fused with a preceding
+    /// comparison) into branchless `CSEL` (int), `FCSEL` (float), or NEON
+    /// `CSETM + DUP.2D + BSL` (`v128`), with optional trailing pinned `local.set` fusion (#1206).
+    fn emitSelectCommon(
+        self: *OptCompiler,
+        select_instr: types.Instr,
+        a_item: VItem,
+        b_item: VItem,
+        cond_src: SelectCondSource,
+        instrs: []const types.Instr,
+        pc: *usize,
+        select_pc: usize,
+    ) OptError!void {
+        const is_vec_select = (a_item == .vreg or a_item == .vlocal_reg or b_item == .vreg or b_item == .vlocal_reg) or
+            (select_instr.op == .typed_select and select_instr.imm.type == .v128) or
+            (self.has_v128 and a_item == .spill and b_item == .spill);
+        if (is_vec_select) {
+            const ar = try self.materializeReadVec(a_item);
+            const br = try self.materializeReadVec(b_item);
+            const fused = try self.tryFuseDestVprLocal(instrs, select_pc);
+            const dst = if (fused) |k|
+                self.pinnedVpr(k)
+            else if (ar.owned)
+                ar.reg
+            else if (br.owned)
+                br.reg
+            else
+                try self.allocVReg();
+            const cond = try self.emitSelectCondFlags(cond_src);
+            // Branchless NEON select: CSETM X9, cond -> DUP Vm.2D, X9 -> BSL Vm.16B, Va.16B, Vb.16B
+            try self.emit32(@as(u32, 0xda9f_03e0) | (@as(u32, @intFromEnum(invertCond(cond))) << 12) | 9);
+            if (dst != ar.reg and dst != br.reg) {
+                try self.emit32(@as(u32, 0x4e08_0c00) | (9 << 5) | dst); // DUP Vdst.2D, X9
+                try self.emit32(@as(u32, 0x6e60_1c00) | (@as(u32, br.reg) << 16) | (@as(u32, ar.reg) << 5) | dst); // BSL Vdst, Va, Vb
+            } else {
+                try self.emit32(@as(u32, 0x4e08_0c00) | (9 << 5) | 28); // DUP V28.2D, X9
+                try self.emit32(@as(u32, 0x6e60_1c00) | (@as(u32, br.reg) << 16) | (@as(u32, ar.reg) << 5) | 28); // BSL V28, Va, Vb
+                try opt_simd.emitMovVec(self, dst, 28);
+            }
+            if (ar.owned and ar.reg != dst) self.freeFReg(ar.reg);
+            if (br.owned and br.reg != dst) self.freeFReg(br.reg);
+            if (fused != null) {
+                pc.* = select_pc + 1;
+            } else {
+                pc.* = select_pc;
+                try self.pushItem(.{ .vreg = dst });
+            }
+            return;
+        }
+        const is_fp_select = (a_item == .freg or a_item == .flocal_reg or b_item == .freg or b_item == .flocal_reg);
+        if (is_fp_select) {
+            const ar = try self.materializeReadFloat(a_item);
+            const br = try self.materializeReadFloat(b_item);
+            const fused = try self.tryFuseDestFloatLocal(instrs, select_pc);
+            const dst = if (fused) |k|
+                self.pinnedFpr(k)
+            else if (ar.owned)
+                ar.reg
+            else if (br.owned)
+                br.reg
+            else
+                try self.allocFReg();
+            const cond = try self.emitSelectCondFlags(cond_src);
+            try self.emitFcsel64(dst, ar.reg, br.reg, cond);
+            if (ar.owned and ar.reg != dst) self.freeFReg(ar.reg);
+            if (br.owned and br.reg != dst) self.freeFReg(br.reg);
+            if (fused != null) {
+                pc.* = select_pc + 1;
+            } else {
+                pc.* = select_pc;
+                try self.pushItem(.{ .freg = dst });
+            }
+            return;
+        }
+        const ar = try self.materializeRead(a_item);
+        const br = try self.materializeRead(b_item);
+        const fused = try self.tryFuseDestLocal(instrs, select_pc);
+        const dst = if (fused) |k|
+            self.pinnedGpr(k)
+        else if (ar.owned)
+            ar.reg
+        else if (br.owned)
+            br.reg
+        else
+            try self.allocReg();
+        const cond = try self.emitSelectCondFlags(cond_src);
+        try self.emitCsel64(dst, ar.reg, br.reg, cond);
+        if (ar.owned and ar.reg != dst) self.freeReg(ar.reg);
+        if (br.owned and br.reg != dst) self.freeReg(br.reg);
+        if (fused != null) {
+            pc.* = select_pc + 1;
+        } else {
+            pc.* = select_pc;
+            try self.pushItem(.{ .reg = dst });
         }
     }
 
@@ -2157,48 +2272,7 @@ const OptCompiler = struct {
                     }
                     return;
                 }
-                const cr = try self.materializeRead(c_item);
-                defer if (cr.owned) self.freeReg(cr.reg);
-                const is_vec_select = (a_item == .vreg or a_item == .vlocal_reg or b_item == .vreg or b_item == .vlocal_reg) or
-                    (instr.op == .typed_select and instr.imm.type == .v128) or
-                    (self.has_v128 and a_item == .spill and b_item == .spill);
-                if (is_vec_select) {
-                    const ar = try self.materializeReadVec(a_item);
-                    const br = try self.materializeReadVec(b_item);
-                    const dst = if (ar.owned) ar.reg else if (br.owned) br.reg else try self.allocVReg();
-                    try self.asm_.compareImmediate32(cr.reg, 0);
-                    // CMEQ / branch select: if cond != 0 -> dst = ar, else dst = br (preserves all 128 bits!)
-                    const take_b = try self.asm_.branchConditionPlaceholder(.eq);
-                    if (dst != ar.reg) try opt_simd.emitMovVec(self, dst, ar.reg);
-                    const done = try self.asm_.branchPlaceholder();
-                    self.asm_.patchConditionBranch(take_b, self.asm_.position()) catch return error.CodeTooLarge;
-                    if (dst != br.reg) try opt_simd.emitMovVec(self, dst, br.reg);
-                    self.asm_.patchBranch(done, self.asm_.position()) catch return error.CodeTooLarge;
-                    if (ar.owned and ar.reg != dst) self.freeFReg(ar.reg);
-                    if (br.owned and br.reg != dst) self.freeFReg(br.reg);
-                    try self.pushItem(.{ .vreg = dst });
-                    return;
-                }
-                const both_fp = (a_item == .freg or a_item == .flocal_reg) and (b_item == .freg or b_item == .flocal_reg);
-                if (both_fp) {
-                    const ar = try self.materializeReadFloat(a_item);
-                    const br = try self.materializeReadFloat(b_item);
-                    try self.asm_.compareImmediate32(cr.reg, 0);
-                    const dst = if (ar.owned) ar.reg else if (br.owned) br.reg else try self.allocFReg();
-                    try self.emitFcsel64(dst, ar.reg, br.reg, .ne);
-                    if (ar.owned and ar.reg != dst) self.freeFReg(ar.reg);
-                    if (br.owned and br.reg != dst) self.freeFReg(br.reg);
-                    try self.pushItem(.{ .freg = dst });
-                } else {
-                    const ar = try self.materializeRead(a_item);
-                    const br = try self.materializeRead(b_item);
-                    try self.asm_.compareImmediate32(cr.reg, 0);
-                    const dst = if (ar.owned) ar.reg else if (br.owned) br.reg else try self.allocReg();
-                    try self.emitCsel64(dst, ar.reg, br.reg, .ne);
-                    if (ar.owned and ar.reg != dst) self.freeReg(ar.reg);
-                    if (br.owned and br.reg != dst) self.freeReg(br.reg);
-                    try self.pushItem(.{ .reg = dst });
-                }
+                try self.emitSelectCommon(instr, a_item, b_item, .{ .value = c_item }, instrs, pc, pc.*);
             },
             .local_get => {
                 const lidx = instr.imm.idx;
@@ -2409,7 +2483,7 @@ const OptCompiler = struct {
             .f32_const => try self.pushItem(.{ .const_u64 = @as(u32, @bitCast(instr.imm.f32)) }),
             .f64_const => try self.pushItem(.{ .const_u64 = @bitCast(instr.imm.f64) }),
 
-            // ---- Comparisons (non-fused fallback; constant-folded when both const!) ----
+            // ---- Comparisons (fused cmp+select, constant folding, dest-local fusion!) ----
             .i32_eqz, .i64_eqz => {
                 if (self.vstack.items[self.vstack.items.len - 1] == .const_u64) {
                     const v = self.popItem().const_u64;
@@ -2420,20 +2494,56 @@ const OptCompiler = struct {
                     try self.pushItem(.{ .const_u64 = is_zero });
                     return;
                 }
-                const cond = try self.emitCompareFlags(instr.op);
-                const rd = try self.allocReg();
+                if (pc.* + 1 < instrs.len and (instrs[pc.* + 1].op == .select or instrs[pc.* + 1].op == .typed_select)) {
+                    const cmp_a = self.popItem();
+                    const b_item = self.popItem();
+                    const a_item = self.popItem();
+                    try self.emitSelectCommon(
+                        instrs[pc.* + 1],
+                        a_item,
+                        b_item,
+                        .{ .compare = .{ .op = instr.op, .lhs = cmp_a, .rhs = .{ .const_u64 = 0 } } },
+                        instrs,
+                        pc,
+                        pc.* + 1,
+                    );
+                    return;
+                }
+                const cmp_a = self.popItem();
+                const fused = try self.tryFuseDestLocal(instrs, pc.*);
+                const cond = try self.emitCompareFlagsFromItems(instr.op, cmp_a, .{ .const_u64 = 0 });
+                const rd = if (fused) |k| self.pinnedGpr(k) else try self.allocReg();
                 try self.asm_.conditionalSet32(rd, cond);
-                try self.pushItem(.{ .reg = rd });
+                if (fused != null) pc.* += 1 else try self.pushItem(.{ .reg = rd });
             },
             .i32_eq, .i32_ne, .i32_lt_s, .i32_lt_u, .i32_gt_s, .i32_gt_u, .i32_le_s, .i32_le_u, .i32_ge_s, .i32_ge_u,
             .i64_eq, .i64_ne, .i64_lt_s, .i64_lt_u, .i64_gt_s, .i64_gt_u, .i64_le_s, .i64_le_u, .i64_ge_s, .i64_ge_u,
             .f32_eq, .f32_ne, .f32_lt, .f32_gt, .f32_le, .f32_ge,
             .f64_eq, .f64_ne, .f64_lt, .f64_gt, .f64_le, .f64_ge,
             => {
-                const cond = try self.emitCompareFlags(instr.op);
-                const rd = try self.allocReg();
+                if (pc.* + 1 < instrs.len and (instrs[pc.* + 1].op == .select or instrs[pc.* + 1].op == .typed_select)) {
+                    const cmp_b = self.popItem();
+                    const cmp_a = self.popItem();
+                    const b_item = self.popItem();
+                    const a_item = self.popItem();
+                    try self.emitSelectCommon(
+                        instrs[pc.* + 1],
+                        a_item,
+                        b_item,
+                        .{ .compare = .{ .op = instr.op, .lhs = cmp_a, .rhs = cmp_b } },
+                        instrs,
+                        pc,
+                        pc.* + 1,
+                    );
+                    return;
+                }
+                const cmp_b = self.popItem();
+                const cmp_a = self.popItem();
+                const fused = try self.tryFuseDestLocal(instrs, pc.*);
+                const cond = try self.emitCompareFlagsFromItems(instr.op, cmp_a, cmp_b);
+                const rd = if (fused) |k| self.pinnedGpr(k) else try self.allocReg();
                 try self.asm_.conditionalSet32(rd, cond);
-                try self.pushItem(.{ .reg = rd });
+                if (fused != null) pc.* += 1 else try self.pushItem(.{ .reg = rd });
             },
 
             // ---- i32 ALU (constant folding + immediate + strength reduction + dest-local fusion!) ----
@@ -4581,4 +4691,163 @@ test "wasm optimize aarch64: out-of-line checkpoint stubs, CMN/swapped compares,
         try std.testing.expectError(error.Trap, exec.invoke(opt_inst, 4, &.{addr}, &oo, &diag));
     }
     try std.testing.expectEqual(@as(u32, 5), opt_inst.nativeBaselineStats().optimized_functions);
+}
+
+test "wasm optimize AArch64: fused cmp+select+local.set and branchless NEON v128 select (#1206)" {
+    if (!baseline.supported or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const exec = @import("exec.zig");
+    const alloc = std.testing.allocator;
+
+    const H = struct {
+        fn appendUleb(out: *std.ArrayList(u8), gpa: std.mem.Allocator, val: usize) !void {
+            var v = val;
+            while (true) {
+                var byte: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) byte |= 0x80;
+                try out.append(gpa, byte);
+                if (v == 0) break;
+            }
+        }
+        fn appendSec(out: *std.ArrayList(u8), gpa: std.mem.Allocator, id: u8, payload: []const u8) !void {
+            try out.append(gpa, id);
+            try appendUleb(out, gpa, payload.len);
+            try out.appendSlice(gpa, payload);
+        }
+        fn hasCset(code: []const u8) bool {
+            var off: usize = 0;
+            while (off + 4 <= code.len) : (off += 4) {
+                const w = std.mem.readInt(u32, code[off..][0..4], .little);
+                // CSET Wd, cond == CSINC Wd, WZR, WZR, inv(cond): 0x1a9f_07e0 | (cond<<12) | rd
+                if ((w & 0x7fff_0fe0) == 0x1a9f_07e0) return true;
+            }
+            return false;
+        }
+        fn hasBsl(code: []const u8) bool {
+            var off: usize = 0;
+            while (off + 4 <= code.len) : (off += 4) {
+                const w = std.mem.readInt(u32, code[off..][0..4], .little);
+                if ((w & 0xffe0_fc00) == 0x6e60_1c00) return true; // BSL Vd.16B, Vn.16B, Vm.16B
+            }
+            return false;
+        }
+    };
+
+    var wasm: std.ArrayList(u8) = .empty;
+    defer wasm.deinit(alloc);
+    try wasm.appendSlice(alloc, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+
+    // Type 0: (i32, i32) -> i32; Type 1: (i64, i64) -> i64
+    // Type 2: (f64, f64) -> f64; Type 3: (i32, i32, i32) -> i32 (v128 select)
+    try H.appendSec(&wasm, alloc, 1, &.{
+        4,
+        0x60, 2, 0x7f, 0x7f, 1, 0x7f,
+        0x60, 2, 0x7e, 0x7e, 1, 0x7e,
+        0x60, 2, 0x7c, 0x7c, 1, 0x7c,
+        0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f,
+    });
+    try H.appendSec(&wasm, alloc, 3, &.{ 4, 0, 1, 2, 3 });
+
+    // Func 0: i32 clamp/min + eqz select with local.set fusion
+    const b0 = [_]u8{
+        1, 1, 0x7f, // local 2: i32
+        0x20, 0, 0x20, 1, 0x20, 0, 0x20, 1, 0x48, 0x1b, 0x21, 2, // l2 = select(a, b, a <s b)
+        0x20, 2, 0x20, 0, 0x20, 1, 0x45, 0x1b, // select(l2, a, i32.eqz(b))
+        0x0b,
+    };
+    // Func 1: i64 fused cmp+select
+    const b1 = [_]u8{
+        0,
+        0x20, 0, 0x20, 1, 0x20, 0, 0x20, 1, 0x55, 0x1b, // select(a, b, a >s b)
+        0x0b,
+    };
+    // Func 2: f64 fused cmp+select (incl. NaN ordering & const operand!)
+    const b2 = [_]u8{
+        1, 1, 0x7c, // local 2: f64
+        0x20, 0, 0x20, 1, 0x20, 0, 0x20, 1, 0x63, 0x1b, 0x21, 2, // l2 = select(a, b, a < b)
+        0x20, 2, 0x44, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f, 0x20, 0, 0x20, 1, 0x61, 0x1b, // select(l2, 1.0, a == b)
+        0x0b,
+    };
+    // Func 3: v128 branchless select (fused cmp + standalone select + local.set)
+    const b3 = [_]u8{
+        1, 1, 0x7b, // local 3: v128
+        0x20, 0, 0xfd, 17, // i32x4.splat(a)
+        0x20, 1, 0xfd, 17, // i32x4.splat(b)
+        0x20, 2, 0x41, 0, 0x48, // c <s 0
+        0x1b, 0x21, 3, // select; local.set 3
+        0x20, 3, 0x20, 1, 0xfd, 17, 0x20, 2, 0x1b, // standalone v128 select with cond=c
+        0xfd, 27, 0, // i32x4.extract_lane 0
+        0x0b,
+    };
+
+    var code_sec: std.ArrayList(u8) = .empty;
+    defer code_sec.deinit(alloc);
+    try code_sec.append(alloc, 4);
+    for ([_][]const u8{ &b0, &b1, &b2, &b3 }) |body| {
+        try H.appendUleb(&code_sec, alloc, body.len);
+        try code_sec.appendSlice(alloc, body);
+    }
+    try H.appendSec(&wasm, alloc, 10, code_sec.items);
+
+    var diag = types.Diagnostic{};
+    const mod = try decode.decodeWithFeatures(alloc, wasm.items, .{ .fixed_width_simd = true }, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    // Codegen assertions: 0 CSET in fused cmp+select functions, BSL present in v128 select!
+    for (0..4) |fi| {
+        var cc = try compileAArch64Code(alloc, mod, false, @intCast(fi), false);
+        defer cc.deinit();
+        try std.testing.expect(!H.hasCset(cc.code));
+        if (fi == 3) try std.testing.expect(H.hasBsl(cc.code));
+    }
+
+    const opt_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, opt_inst);
+    opt_inst.enable_native_baseline = true;
+    opt_inst.enable_native_optimize = true;
+
+    const ref_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, ref_inst);
+    ref_inst.enable_native_baseline = false;
+
+    var oo = [_]u64{0};
+    var ro = [_]u64{0};
+    const i32_vals = [_]i32{ std.math.minInt(i32), -5, -1, 0, 1, 42, std.math.maxInt(i32) };
+    for (i32_vals) |a| {
+        for (i32_vals) |b| {
+            const ua: u64 = @as(u32, @bitCast(a));
+            const ub: u64 = @as(u32, @bitCast(b));
+            try exec.invoke(ref_inst, 0, &.{ ua, ub }, &ro, &diag);
+            try exec.invoke(opt_inst, 0, &.{ ua, ub }, &oo, &diag);
+            try std.testing.expectEqual(@as(u32, @truncate(ro[0])), @as(u32, @truncate(oo[0])));
+
+            const sa: u64 = @bitCast(@as(i64, a) * 1_000_000_007);
+            const sb: u64 = @bitCast(@as(i64, b) * 1_000_000_007);
+            try exec.invoke(ref_inst, 1, &.{ sa, sb }, &ro, &diag);
+            try exec.invoke(opt_inst, 1, &.{ sa, sb }, &oo, &diag);
+            try std.testing.expectEqual(ro[0], oo[0]);
+
+            for ([_]i32{ -1, 0, 1 }) |c| {
+                const uc: u64 = @as(u32, @bitCast(c));
+                try exec.invoke(ref_inst, 3, &.{ ua, ub, uc }, &ro, &diag);
+                try exec.invoke(opt_inst, 3, &.{ ua, ub, uc }, &oo, &diag);
+                try std.testing.expectEqual(@as(u32, @truncate(ro[0])), @as(u32, @truncate(oo[0])));
+            }
+        }
+    }
+
+    const f64_vals = [_]f64{ -std.math.inf(f64), -1.5, -0.0, 0.0, 1.5, std.math.inf(f64), std.math.nan(f64) };
+    for (f64_vals) |a| {
+        for (f64_vals) |b| {
+            const ba: u64 = @bitCast(a);
+            const bb: u64 = @bitCast(b);
+            try exec.invoke(ref_inst, 2, &.{ ba, bb }, &ro, &diag);
+            try exec.invoke(opt_inst, 2, &.{ ba, bb }, &oo, &diag);
+            try std.testing.expectEqual(ro[0], oo[0]);
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 4), opt_inst.nativeBaselineStats().optimized_functions);
 }
