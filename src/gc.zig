@@ -1823,8 +1823,11 @@ fn finalizeObjectBacking(o: *Object, a: std.mem.Allocator) usize {
         released += 1;
     }
     if (flags.arg_map_names) {
-        a.free(o.coldState().?.arg_map_names);
-        o.coldState().?.arg_map_names = &.{};
+        const cold = o.coldState().?;
+        a.free(cold.arg_map_names);
+        if (cold.arg_map_names_text.len != 0) a.free(cold.arg_map_names_text);
+        cold.arg_map_names = &.{};
+        cold.arg_map_names_text = &.{};
         released += 1;
     }
     if (flags.arg_map_values) {
@@ -1858,6 +1861,7 @@ fn finalizeObjectBacking(o: *Object, a: std.mem.Allocator) usize {
         }
         if (cold.hasRare(.error_state) and cold.rare.error_state.stack_owned) {
             if (cold.rare.error_state.stack) |stack| {
+                if (stack.text_storage.len != 0) a.free(stack.text_storage);
                 if (stack.frames.len != 0) a.free(stack.frames);
                 a.destroy(stack);
             }
@@ -3378,6 +3382,10 @@ pub fn traceInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
         for (waiters.items) |aw| markValue(v, aw.promise);
     }
     if (machine.async_waiter_completion) |completion| markValue(v, completion.promise);
+    var stf_trace = machine.stack_trace_call_frame;
+    while (stf_trace) |frame| : (stf_trace = frame.caller) {
+        if (frame.code_owner) |owner| v.mark(owner);
+    }
     jsthread.tracePropAsyncRoots(machine.current_prop_async_roots, v);
     // NOTE: the shared realm `finalization_cleanup_jobs` is intentionally NOT
     // traced here. Unlike the per-thread lists above, every interpreter's
@@ -3530,6 +3538,10 @@ pub fn relocateInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
         for (waiters.items) |*waiter| gc_relocation.rewriteValueSlot(v, &waiter.promise);
     if (machine.async_waiter_completion) |*completion|
         gc_relocation.rewriteValueSlot(v, &completion.promise);
+    var stf_reloc = machine.stack_trace_call_frame;
+    while (stf_reloc) |frame| : (stf_reloc = frame.caller) {
+        gc_relocation.rewriteOptionalSlot(v, value.Object, &frame.code_owner);
+    }
     jsthread.relocatePropAsyncRoots(machine.current_prop_async_roots, v);
     for (machine.gc_env_roots.items) |*environment| {
         gc_relocation.rewriteRequiredSlot(v, Environment, environment);

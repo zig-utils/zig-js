@@ -1285,6 +1285,7 @@ pub const StackTraceCallFrame = struct {
     /// is stale until resolved.
     location_node: ?*const Node = null,
     definition_location: ?DebugStatementLocation = null,
+    code_owner: ?*value.Object = null,
     caller: ?*StackTraceCallFrame = null,
 };
 
@@ -4325,6 +4326,11 @@ pub const Interpreter = struct {
     debug_location_cache_misses: usize = 0,
     debug_script_ctx: ?*anyopaque = null,
     debug_script_hook: ?DebugScriptHook = null,
+    /// When true (inspector/debugger/profiler attached), dynamically parsed
+    /// scripts (`eval`, `new Function`) are published into the Context-wide
+    /// `debug_scripts` registry. Otherwise their statement locations live on
+    /// their GC-owned `OwnedCodeArena` and are reclaimed with it (#1143).
+    retain_dynamic_debug_scripts: bool = false,
     debug_dynamic_url_override: ?[]const u8 = null,
     debug_dynamic_start_line: usize = 1,
     debug_exception_ctx: ?*anyopaque = null,
@@ -7330,7 +7336,7 @@ pub const Interpreter = struct {
     pub fn resolveStackTraceFrameLocation(self: *Interpreter, frame: *StackTraceCallFrame) void {
         const node = frame.location_node orelse return;
         frame.location_node = null;
-        if (self.debugStatementLocation(node)) |location| frame.location = location;
+        if (self.debugStatementLocationWithOwner(node, frame.code_owner)) |location| frame.location = location;
     }
 
     /// Resolve every pending statement location on this interpreter's stack
@@ -7342,6 +7348,13 @@ pub const Interpreter = struct {
     }
 
     pub fn debugStatementLocation(self: *Interpreter, node: *const Node) ?DebugStatementLocation {
+        return self.debugStatementLocationWithOwner(node, self.call_state.current_code_owner);
+    }
+
+    pub fn debugStatementLocationWithOwner(self: *Interpreter, node: *const Node, code_owner: ?*value.Object) ?DebugStatementLocation {
+        if (activeSourceCodeOwnerFrom(code_owner)) |owner| {
+            if (ownedCodeArenaOf(owner).lookupDebugLocation(node)) |location| return location;
+        }
         const set_index = debugLocationCacheSetIndex(node);
         const set = &self.debug_location_cache[set_index];
         var first_empty: ?usize = null;
@@ -7413,13 +7426,33 @@ pub const Interpreter = struct {
         );
     }
 
-    pub fn registerParsedDynamicDebugScript(self: *Interpreter, source: []const u8, fallback_url: []const u8, start_line: usize, parser: *const Parser) EvalError!void {
-        return self.registerParsedDebugScript(
-            source,
-            self.debug_dynamic_url_override orelse dynamicDebugSourceUrl(source, fallback_url),
-            if (self.debug_dynamic_url_override != null) self.debug_dynamic_start_line else start_line,
-            parser,
-        );
+    pub fn registerParsedDynamicDebugScript(
+        self: *Interpreter,
+        code_owner: ?*value.Object,
+        source: []const u8,
+        fallback_url: []const u8,
+        start_line: usize,
+        parser: *const Parser,
+    ) EvalError!void {
+        const url = self.debug_dynamic_url_override orelse dynamicDebugSourceUrl(source, fallback_url);
+        const effective_start_line = if (self.debug_dynamic_url_override != null) self.debug_dynamic_start_line else start_line;
+        if (self.retain_dynamic_debug_scripts or
+            self.debug_statement_hook != null or
+            self.profile_statement_hook != null or
+            self.debug_dynamic_url_override != null)
+        {
+            return self.registerParsedDebugScript(source, url, effective_start_line, parser);
+        }
+        if (code_owner) |owner| {
+            try ownedCodeArenaOf(owner).registerDebugLocations(
+                url,
+                effective_start_line,
+                parser.statement_locations.items,
+                self.root_shape,
+            );
+            return;
+        }
+        return self.registerParsedDebugScript(source, url, effective_start_line, parser);
     }
 
     /// Evaluate debugger-authored source in a paused frame's live lexical
@@ -9507,17 +9540,112 @@ pub const Interpreter = struct {
     pub const OwnedCodeArena = struct {
         arena_state: std.heap.ArenaAllocator,
         /// Optional enclosing code owner kept alive as a strong GC edge (e.g. a
-        /// nested class evaluated inside an outer class's private environment).
+        /// nested class evaluated inside an outer class's private environment,
+        /// or a direct `eval` inside a class method).
         parent: ?*value.Object = null,
-        /// Serializes concurrent lazy compilation from multiple threads sharing
-        /// closures over this arena under `parallel_js`.
+        /// True when this arena owns parsed dynamic-code AST nodes (`eval`,
+        /// `new Function`, etc.), so node-keyed string/template/debug-location
+        /// caches belong here instead of the permanent Context tables (#1143).
+        /// False for per-evaluation class desugaring arenas whose method bodies
+        /// still refer to outer script AST nodes (#1140).
+        owns_source_nodes: bool = false,
+        /// Serializes concurrent lazy compilation and literal-cache updates
+        /// from multiple threads sharing closures over this arena under
+        /// `parallel_js`.
         lock: std.atomic.Mutex = .unlocked,
+        literal_hash_context: ?SecureIdentityHashContext = null,
+        strings: RealmLiteralCaches.Index = .empty,
+        templates: RealmLiteralCaches.Index = .empty,
+        debug_locations: DebugStatementLocationIndex = .{},
 
         fn acquire(self: *OwnedCodeArena) void {
             var spins: usize = 0;
             while (!self.lock.tryLock()) : (spins += 1) {
                 if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
             }
+        }
+
+        fn literalIndex(self: *OwnedCodeArena, kind: RealmLiteralCaches.Kind) *RealmLiteralCaches.Index {
+            return switch (kind) {
+                .string => &self.strings,
+                .template => &self.templates,
+            };
+        }
+
+        fn getLiteral(self: *OwnedCodeArena, kind: RealmLiteralCaches.Kind, identity: usize) ?Value {
+            self.acquire();
+            defer self.lock.unlock();
+            const context = self.literal_hash_context orelse return null;
+            return self.literalIndex(kind).getContext(identity, context);
+        }
+
+        fn publishLiteral(
+            self: *OwnedCodeArena,
+            owner: *value.Object,
+            kind: RealmLiteralCaches.Kind,
+            interpreter: *Interpreter,
+            identity: usize,
+            candidate: Value,
+        ) EvalError!Value {
+            const seed: ?u64 = blk: {
+                self.acquire();
+                defer self.lock.unlock();
+                break :blk if (self.literal_hash_context == null) null else 0;
+            };
+            const derived_seed: ?u64 = if (seed == null) try interpreter.newSecureHashSeed() else null;
+            self.acquire();
+            defer self.lock.unlock();
+            const context = self.literal_hash_context orelse
+                SecureIdentityHashContext{ .seed = derived_seed.? };
+            const entry = try self.literalIndex(kind).getOrPutContext(self.arena_state.allocator(), identity, context);
+            if (self.literal_hash_context == null) self.literal_hash_context = context;
+            if (!entry.found_existing) {
+                entry.value_ptr.* = candidate;
+                gc_mod.barrierValueFrom(owner, candidate);
+            }
+            return entry.value_ptr.*;
+        }
+
+        fn registerDebugLocations(
+            self: *OwnedCodeArena,
+            source_url: []const u8,
+            start_line: usize,
+            locations: []const parser_mod.StatementLocation,
+            root_shape: *Shape,
+        ) EvalError!void {
+            if (locations.len == 0) return;
+            self.acquire();
+            defer self.lock.unlock();
+            const alloc = self.arena_state.allocator();
+            const owned_url = try alloc.dupe(u8, source_url);
+            const effective_start_line = @max(start_line, 1);
+            const additional = std.math.cast(u32, locations.len) orelse return error.OutOfMemory;
+            try self.debug_locations.ensureUnusedCapacity(alloc, additional, root_shape);
+            for (locations) |entry| {
+                self.debug_locations.putAssumeCapacity(entry.node, .{
+                    .script_id = 0,
+                    .location = .{
+                        .byte_offset = entry.location.byte_offset,
+                        .line = entry.location.line + effective_start_line - 1,
+                        .column = entry.location.column,
+                    },
+                    .source_url = owned_url,
+                    .debugger_statement = entry.debugger_statement,
+                });
+            }
+        }
+
+        fn lookupDebugLocation(self: *OwnedCodeArena, node: *const Node) ?DebugStatementLocation {
+            var cur: ?*OwnedCodeArena = self;
+            while (cur) |arena_state| {
+                arena_state.acquire();
+                const found = arena_state.debug_locations.get(node);
+                const parent_obj = arena_state.parent;
+                arena_state.lock.unlock();
+                if (found) |loc| return loc;
+                cur = if (parent_obj) |p| ownedCodeArenaOf(p) else null;
+            }
+            return null;
         }
 
         pub fn allocator(self: *OwnedCodeArena) std.mem.Allocator {
@@ -9568,7 +9696,25 @@ pub const Interpreter = struct {
         return @ptrCast(@alignCast(owner.private_data.?));
     }
 
+    pub fn activeSourceCodeOwnerFrom(owner: ?*value.Object) ?*value.Object {
+        var cur = owner;
+        while (cur) |o| {
+            const state = ownedCodeArenaOf(o);
+            if (state.owns_source_nodes) return o;
+            cur = state.parent;
+        }
+        return null;
+    }
+
     pub fn allocOwnedCodeArena(self: *Interpreter, parent: ?*value.Object) EvalError!*value.Object {
+        return self.allocOwnedCodeArenaWithKind(parent, false);
+    }
+
+    pub fn allocDynamicSourceCodeArena(self: *Interpreter, parent: ?*value.Object) EvalError!*value.Object {
+        return self.allocOwnedCodeArenaWithKind(parent, true);
+    }
+
+    fn allocOwnedCodeArenaWithKind(self: *Interpreter, parent: ?*value.Object, owns_source_nodes: bool) EvalError!*value.Object {
         const parent_root = if (parent) |p| try self.pushTempRoot(Value.obj(p)) else null;
         defer if (parent_root) |root| self.restoreTempRoots(root);
         const backing = gc_mod.temporaryAllocator(self.arena);
@@ -9577,6 +9723,7 @@ pub const Interpreter = struct {
         state.* = .{
             .arena_state = std.heap.ArenaAllocator.init(backing),
             .parent = null,
+            .owns_source_nodes = owns_source_nodes,
         };
         errdefer state.arena_state.deinit();
         const owner = try gc_mod.allocObj(self.arena);
@@ -10263,7 +10410,7 @@ pub const Interpreter = struct {
         else if (needs_owned_code)
             try self.allocOwnedCodeArena(self.call_state.current_code_owner)
         else
-            null;
+            self.call_state.current_code_owner;
         const owned_code_state: ?*OwnedCodeArena = if (initial_owner) |owner| ownedCodeArenaOf(owner) else null;
         const code_owner_root = if (initial_owner) |owner| try self.pushTempRoot(Value.obj(owner)) else null;
         defer if (code_owner_root) |root| self.restoreTempRoots(root);
@@ -11277,6 +11424,9 @@ pub const Interpreter = struct {
 
     fn cachedLiteral(self: *Interpreter, kind: RealmLiteralCaches.Kind, node: *const Node) ?Value {
         const identity = @intFromPtr(node);
+        if (activeSourceCodeOwnerFrom(self.call_state.current_code_owner)) |owner| {
+            return ownedCodeArenaOf(owner).getLiteral(kind, identity);
+        }
         if (self.realm_literal_caches) |caches| {
             self.lockRealm();
             defer self.unlockRealm();
@@ -11290,6 +11440,9 @@ pub const Interpreter = struct {
 
     fn publishLiteral(self: *Interpreter, kind: RealmLiteralCaches.Kind, node: *const Node, candidate: Value) EvalError!Value {
         const identity = @intFromPtr(node);
+        if (activeSourceCodeOwnerFrom(self.call_state.current_code_owner)) |owner| {
+            return ownedCodeArenaOf(owner).publishLiteral(owner, kind, self, identity, candidate);
+        }
         if (self.realm_literal_caches) |caches| {
             self.lockRealm();
             defer self.unlockRealm();
@@ -11385,7 +11538,8 @@ pub const Interpreter = struct {
     fn freezeTemplateArray(self: *Interpreter, obj: *value.Object) EvalError!void {
         var i: usize = 0;
         while (i < obj.elementsLen()) : (i += 1) {
-            const key = try std.fmt.allocPrint(self.arena, "{d}", .{i});
+            var buf: [24]u8 = undefined;
+            const key = std.fmt.bufPrint(&buf, "{d}", .{i}) catch unreachable;
             try obj.setAttr(self.arena, key, .{ .writable = false, .enumerable = true, .configurable = false });
         }
         try obj.setAttr(self.arena, "length", .{ .writable = false, .enumerable = false, .configurable = false });
@@ -12058,6 +12212,7 @@ pub const Interpreter = struct {
             .function_name = func.name,
             .function_identity = @intFromPtr(func),
             .definition_location = func.definition_location,
+            .code_owner = func.code_owner,
             .code_type = if (!new_target.isUndefined() or func.is_class_constructor) .constructor else .function,
             .is_async = func.is_async,
             .caller = saved_stack_trace_call_frame,
@@ -12488,11 +12643,31 @@ pub const Interpreter = struct {
                             break;
                         };
                     }
+                    // When the function's AST lives in a reclaimable code arena,
+                    // copy the mapped parameter names into the arguments object's
+                    // own backing so an escaping `arguments` never dangles (#1143).
+                    var names_text: []u8 = &.{};
+                    if (func.code_owner != null) {
+                        var total_name_bytes: usize = 0;
+                        for (names) |nm| total_name_bytes += nm.len;
+                        if (total_name_bytes != 0) {
+                            names_text = try names_allocator.alloc(u8, total_name_bytes);
+                            var cursor: usize = 0;
+                            for (names) |*nm| {
+                                if (nm.len == 0) continue;
+                                const dst = names_text[cursor .. cursor + nm.len];
+                                @memcpy(dst, nm.*);
+                                nm.* = dst;
+                                cursor += nm.len;
+                            }
+                        }
+                    }
                     // A mapped arguments object may outlive the call and
                     // continues to alias Environment-backed parameters.
                     call_env.markCaptured();
                     cold.arg_map_env = @ptrCast(call_env);
                     cold.arg_map_names = names;
+                    cold.arg_map_names_text = names_text;
                     cold.arg_map_severed = severed;
                 },
                 .frame => |frame| {
@@ -25689,10 +25864,19 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (args.len == 0) return Value.undef();
     if (!args[0].isString()) return args[0]; // eval of a non-string is the identity
+    const src_arg_root = try self.pushTempRoot(args[0]);
+    defer self.restoreTempRoots(src_arg_root);
     // Parsed functions/classes retain AST slices into the source after eval
-    // returns. Own canonical WTF-8 in the Context arena just as top-level Script
-    // evaluation does; borrowing a movable StringCell leaves dangling names.
-    const src = try args[0].asWtf8Owned(self.arena);
+    // returns. Under GC, parse each dynamic evaluation into its own GC-owned
+    // code arena so unreachable evals are reclaimed instead of growing the
+    // Context execution arena (#1143).
+    const eval_code_owner: ?*value.Object = if (gc_mod.allocationsAreManaged())
+        try self.allocDynamicSourceCodeArena(if (self.direct_eval_call) self.call_state.current_code_owner else null)
+    else
+        null;
+    const eval_code_owner_root = if (eval_code_owner) |owner| try self.pushTempRoot(Value.obj(owner)) else null;
+    const code_alloc: std.mem.Allocator = if (eval_code_owner) |owner| Interpreter.ownedCodeArenaOf(owner).allocator() else self.arena;
+    const src = try self.tempRoot(src_arg_root, args[0]).asWtf8Owned(code_alloc);
     if (sourceOnlyEmptyBlocks(src)) return Value.undef();
     // An INDIRECT eval runs global code, which has no new.target binding. The
     // caller's permission has to be cleared for the whole evaluation, not just
@@ -25704,7 +25888,7 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
     defer self.call_state.direct_eval_new_target_allowed = saved_eval_new_target;
     if (!self.direct_eval_call) self.call_state.direct_eval_new_target_allowed = false;
     var lex_diagnostic: ?parser_mod.SourceLocation = null;
-    var parser = Parser.initWithScratchDiagnostic(self.arena, self.scratch_allocator orelse self.arena, src, &lex_diagnostic) catch |err|
+    var parser = Parser.initWithScratchDiagnostic(code_alloc, self.scratch_allocator orelse code_alloc, src, &lex_diagnostic) catch |err|
         return self.throwParserSyntaxErrorAt(lex_diagnostic orelse parser_mod.sourceLocationAt(src, 0), err);
     parser.useRealmHashKeys(self.root_shape);
     // Direct eval inherits the caller's strictness for early errors; indirect
@@ -25720,7 +25904,12 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
         parser.eval_private_names = self.call_state.current_private_map;
     }
     const prog = parser.parseProgram() catch |err| return self.throwParserSyntaxError(&parser, err);
+    const live_eval_code_owner: ?*value.Object = if (eval_code_owner_root) |root|
+        self.tempRoot(root, Value.obj(eval_code_owner.?)).asObj()
+    else
+        null;
     try self.registerParsedDynamicDebugScript(
+        live_eval_code_owner,
         src,
         if (self.direct_eval_call) "direct-eval" else "indirect-eval",
         1,
@@ -25799,7 +25988,6 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
         // PerformEval gives indirect eval a null PrivateEnvironment, including
         // functions created by that eval while its caller is inside a class.
         self.call_state.current_private_map = null;
-        self.call_state.current_code_owner = null;
         self.call_state.in_field_initializer = false;
         const fnobj = self.active_native orelse return Value.undef();
         const genv: *Environment = @ptrCast(@alignCast(fnobj.private_data orelse return Value.undef()));
@@ -25809,6 +25997,12 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
             self.global_object = global;
         }
     }
+    self.call_state.current_code_owner = if (eval_code_owner_root) |root|
+        self.tempRoot(root, Value.obj(eval_code_owner.?)).asObj()
+    else if (!self.direct_eval_call)
+        null
+    else
+        self.call_state.current_code_owner;
 
     const eval_env = try gc_mod.allocEnv(self.arena);
     // Eval's lexical environment holds the eval'd code's let/const/class. In
@@ -26419,7 +26613,13 @@ pub fn traceNativePrivateData(o: *value.Object, v: anytype) void {
     const pd = o.private_data orelse return;
     if (o.private_data_tag == .owned_code_arena) {
         const owned: *Interpreter.OwnedCodeArena = @ptrCast(@alignCast(pd));
+        owned.acquire();
+        defer owned.lock.unlock();
         if (owned.parent) |parent| v.mark(parent);
+        var strings = owned.strings.valueIterator();
+        while (strings.next()) |val| tracePrivateValue(v, val.*);
+        var templates = owned.templates.valueIterator();
+        while (templates.next()) |val| tracePrivateValue(v, val.*);
         return;
     }
     if (o.private_data_tag == .auto_accessor_key) {
@@ -26504,6 +26704,10 @@ pub fn relocateNativePrivateData(o: *value.Object, v: anytype) void {
     if (o.private_data_tag == .owned_code_arena) {
         const owned: *Interpreter.OwnedCodeArena = @ptrCast(@alignCast(pd));
         gc_relocation.rewriteOptionalSlot(v, value.Object, &owned.parent);
+        var strings = owned.strings.valueIterator();
+        while (strings.next()) |val| gc_relocation.rewriteValueSlot(v, val);
+        var templates = owned.templates.valueIterator();
+        while (templates.next()) |val| gc_relocation.rewriteValueSlot(v, val);
         return;
     }
     if (o.private_data_tag == .auto_accessor_key) {
@@ -30791,6 +30995,9 @@ fn dynamicFunctionFn(comptime kind: DynFnKind) value.NativeFn {
             const saved_env_root = try self.pushTempEnvRoot(saved_env);
             defer self.restoreTempEnvRoots(saved_env_root);
             defer self.env = self.tempEnvRoot(saved_env_root, saved_env);
+            var scratch = self.stringScratch();
+            defer scratch.deinit();
+            const tmp = scratch.allocator();
             var params: std.ArrayListUnmanaged(u8) = .empty;
             var body: []const u8 = "";
             // The body text is borrowed until the source is assembled below.
@@ -30800,13 +31007,13 @@ fn dynamicFunctionFn(comptime kind: DynFnKind) value.NativeFn {
             if (args.len > 0) {
                 var i: usize = 0;
                 while (i + 1 < args.len) : (i += 1) {
-                    if (i != 0) try params.append(self.arena, ',');
+                    if (i != 0) try params.append(tmp, ',');
                     var text_root: OperandFrame(1) = .{};
                     text_root.enter(self);
                     defer text_root.leave(self);
-                    try params.appendSlice(self.arena, try self.toStringWtf8Rooted(self.tempRoot(roots + i, args[i]), text_root.slot(0)));
+                    try params.appendSlice(tmp, try self.toStringWtf8RootedIn(tmp, self.tempRoot(roots + i, args[i]), text_root.slot(0)));
                 }
-                body = try self.toStringWtf8Rooted(self.tempRoot(roots + args.len - 1, args[args.len - 1]), body_root.slot(0));
+                body = try self.toStringWtf8RootedIn(tmp, self.tempRoot(roots + args.len - 1, args[args.len - 1]), body_root.slot(0));
             }
             // CreateDynamicFunction parses in the constructor's realm, so
             // SyntaxError instances are from that realm too.
@@ -30829,7 +31036,7 @@ fn dynamicFunctionFn(comptime kind: DynFnKind) value.NativeFn {
                 if (callee.nativeRealm()) |realm| self.env = @ptrCast(@alignCast(realm));
             }
             if (kind == .generator or kind == .async_generator) {
-                const has_yield = dynamicGeneratorParamsContainYield(self.arena, params.items) catch |err| switch (err) {
+                const has_yield = dynamicGeneratorParamsContainYield(tmp, params.items) catch |err| switch (err) {
                     // Resource limits, not grammar errors (#936).
                     error.StackExhausted => return self.throwUncatchableError("RangeError", "Maximum call stack size exceeded."),
                     error.OutOfMemory => return error.OutOfMemory,
@@ -30839,9 +31046,9 @@ fn dynamicFunctionFn(comptime kind: DynFnKind) value.NativeFn {
             }
             // `)` on its own line (matching the assembled source below) so a
             // trailing Annex B HTML-open-comment param doesn't comment out the `)`.
-            const param_source = try std.fmt.allocPrint(self.arena, "({s}\n)", .{params.items});
+            const param_source = try std.fmt.allocPrint(tmp, "({s}\n)", .{params.items});
             var param_lex_diagnostic: ?parser_mod.SourceLocation = null;
-            var param_parser = Parser.initWithScratchDiagnostic(self.arena, self.scratch_allocator orelse self.arena, param_source, &param_lex_diagnostic) catch |err|
+            var param_parser = Parser.initWithScratchDiagnostic(tmp, self.scratch_allocator orelse tmp, param_source, &param_lex_diagnostic) catch |err|
                 return self.throwParserSyntaxErrorAt(param_lex_diagnostic orelse parser_mod.sourceLocationAt(param_source, 0), err);
             param_parser.useRealmHashKeys(self.root_shape);
             param_parser.parseDynamicFunctionParams(kind == .generator or kind == .async_generator, kind == .async_fn or kind == .async_generator) catch |err|
@@ -30851,9 +31058,15 @@ fn dynamicFunctionFn(comptime kind: DynFnKind) value.NativeFn {
                 .async_fn => "async function anonymous",
                 .async_generator => "async function* anonymous",
             };
-            const source = try std.fmt.allocPrint(self.arena, "({s}({s}\n) {{\n{s}\n}})", .{ prefix, params.items, body });
+            const fn_code_owner: ?*value.Object = if (gc_mod.allocationsAreManaged())
+                try self.allocDynamicSourceCodeArena(null)
+            else
+                null;
+            const fn_code_owner_root = if (fn_code_owner) |owner| try self.pushTempRoot(Value.obj(owner)) else null;
+            const code_alloc: std.mem.Allocator = if (fn_code_owner) |owner| Interpreter.ownedCodeArenaOf(owner).allocator() else self.arena;
+            const source = try std.fmt.allocPrint(code_alloc, "({s}({s}\n) {{\n{s}\n}})", .{ prefix, params.items, body });
             var lex_diagnostic: ?parser_mod.SourceLocation = null;
-            var parser = Parser.initWithScratchDiagnostic(self.arena, self.scratch_allocator orelse self.arena, source, &lex_diagnostic) catch |err|
+            var parser = Parser.initWithScratchDiagnostic(code_alloc, self.scratch_allocator orelse tmp, source, &lex_diagnostic) catch |err|
                 return self.throwParserSyntaxErrorAt(lex_diagnostic orelse parser_mod.sourceLocationAt(source, 0), err);
             parser.useRealmHashKeys(self.root_shape);
             const synthetic_suffix_start = source.len - 3;
@@ -30870,7 +31083,12 @@ fn dynamicFunctionFn(comptime kind: DynFnKind) value.NativeFn {
                 .async_fn => "AsyncFunction",
                 .async_generator => "AsyncGeneratorFunction",
             };
-            try self.registerParsedDynamicDebugScript(source, fallback_url, 1, &parser);
+            const live_code_owner: ?*value.Object = if (fn_code_owner_root) |root|
+                self.tempRoot(root, Value.obj(fn_code_owner.?)).asObj()
+            else
+                null;
+            try self.registerParsedDynamicDebugScript(live_code_owner, source, fallback_url, 1, &parser);
+            self.call_state.current_code_owner = live_code_owner;
             var fnval = try self.eval(prog);
             const function_root = try self.pushTempRoot(fnval);
             // GetPrototypeFromConstructor: a real new.target subclass overrides

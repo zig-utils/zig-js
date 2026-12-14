@@ -2450,6 +2450,7 @@ pub const PackedDenseStorageSnapshot = struct {
 
 const ErrorStack = struct {
     frames: []const ErrorStackFrame,
+    text_storage: []u8 = &.{},
 };
 
 pub const SparseArrayIndexHashContext = struct {
@@ -2713,6 +2714,7 @@ pub const ObjectColdState = struct {
     key_order_has_conversion: bool = false,
     arg_map_env: ?*anyopaque = null,
     arg_map_names: [][]const u8 = &.{},
+    arg_map_names_text: []u8 = &.{},
     /// Sloppy VM-frame parameter cells. The owning arguments object and any
     /// live/captured frame both address these atomic Value words; severing an
     /// arguments index removes only the object's [[ParameterMap]] edge.
@@ -4541,12 +4543,10 @@ pub const Object = struct {
         state.ctor = name;
     }
 
-    /// Record an error object's structured stack. The frames are copied into
-    /// the object's own backing, which the collector releases with the object;
-    /// the caller keeps ownership of `frames`. Stored in the execution arena,
-    /// the record and frames of every error ever created (each thrown
-    /// TypeError included) stayed allocated until the Context was destroyed
-    /// (#1135). The strings a frame names stay borrowed, as before.
+    /// Record an error object's structured stack. The frames and their frame
+    /// strings are copied into the object's own backing, which the collector
+    /// releases with the object; the caller keeps ownership of `frames` and any
+    /// source/function slices they point to (#1135, #1143).
     pub fn setErrorStackFrames(self: *Object, fallback: std.mem.Allocator, frames: []const ErrorStackFrame) std.mem.Allocator.Error!void {
         const state = try self.ensureRare(fallback, .error_state, .{});
         // No record means no frames to every reader, so an empty capture
@@ -4556,8 +4556,32 @@ pub const Object = struct {
         const owned = self.backingAllocatorIfActive() != null;
         const stack = try backing.create(ErrorStack);
         errdefer if (owned) backing.destroy(stack);
-        stack.* = .{ .frames = if (frames.len == 0) &.{} else try backing.dupe(ErrorStackFrame, frames) };
+        const copied_frames: []ErrorStackFrame = if (frames.len == 0) &.{} else try backing.dupe(ErrorStackFrame, frames);
+        errdefer if (owned and copied_frames.len != 0) backing.free(copied_frames);
+        var total_text: usize = 0;
+        for (frames) |frame| {
+            total_text += frame.function_name.len + frame.source_url.len;
+        }
+        const text_storage: []u8 = if (total_text == 0) &.{} else try backing.alloc(u8, total_text);
+        errdefer if (owned and text_storage.len != 0) backing.free(text_storage);
+        var cursor: usize = 0;
+        for (copied_frames) |*frame| {
+            if (frame.function_name.len != 0) {
+                const dst = text_storage[cursor .. cursor + frame.function_name.len];
+                @memcpy(dst, frame.function_name);
+                frame.function_name = dst;
+                cursor += frame.function_name.len;
+            }
+            if (frame.source_url.len != 0) {
+                const dst = text_storage[cursor .. cursor + frame.source_url.len];
+                @memcpy(dst, frame.source_url);
+                frame.source_url = dst;
+                cursor += frame.source_url.len;
+            }
+        }
+        stack.* = .{ .frames = copied_frames, .text_storage = text_storage };
         if (state.stack_owned) if (state.stack) |previous| {
+            if (previous.text_storage.len != 0) backing.free(previous.text_storage);
             if (previous.frames.len != 0) backing.free(previous.frames);
             backing.destroy(previous);
         };

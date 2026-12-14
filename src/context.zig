@@ -6138,6 +6138,7 @@ pub const Context = struct {
             .debug_registry_lock = if (self.parallel_js) &self.debug_registry_lock else null,
             .debug_script_ctx = self,
             .debug_script_hook = registerInterpreterDebugScript,
+            .retain_dynamic_debug_scripts = self.c_api_inspectable or self.debug_script_notify_hook != null,
             .debug_exception_ctx = self.debug_statement_ctx,
             .debug_exception_hook = self.debug_exception_hook,
             .global_object = self.global_object,
@@ -25835,6 +25836,7 @@ test "parallel: shared closure read across threads via the real Thread entry res
 test "parallel: debug registry publishes dynamic scripts atomically" {
     const ctx = try Context.createWith(std.testing.allocator, .{ .enable_threads = true });
     defer ctx.destroy();
+    ctx.c_api_inspectable = true;
     const workers = 8;
     const scripts_per_worker = 64;
     const result = try ctx.evaluate(
@@ -51046,5 +51048,109 @@ fn webApiExecutionArenaFlat(allocator: std.mem.Allocator) anyerror!void {
         );
         try std.testing.expect(ok.isBoolean() and ok.asBool());
         try std.testing.expect(ctx.runtimeHeapAccounting().collections > collections_before);
+    }
+}
+
+test "dynamic code (eval, new Function) stays in GC-owned code arenas (#1143)" {
+    try runAllocationHeavyWitness(dynamicCodeOwnedArenasWitness);
+}
+
+fn dynamicCodeOwnedArenasWitness(allocator: std.mem.Allocator) anyerror!void {
+    const Case = struct { name: []const u8, body: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "new Function", .body = "r = new Function('a', 'return a + 1')(i);" },
+        .{ .name = "direct eval", .body = "r = eval('1 + ' + i);" },
+        .{ .name = "indirect eval", .body = "r = (0, eval)('1 + ' + i);" },
+        .{ .name = "eval tagged template", .body = "r = eval('((s, v) => s[0].length + v)`hi${' + i + '}!`;');" },
+        .{ .name = "eval class", .body = "r = eval('class C { x = 1; #p = 2; m() { return this.x + this.#p; } }; new C().m();');" },
+        .{ .name = "AsyncFunction", .body = "r = typeof new AsyncFunction('a', 'return a + 1');" },
+        .{ .name = "GeneratorFunction", .body = "r = new GeneratorFunction('a', 'yield a + 1')(i).next().value;" },
+        .{ .name = "AsyncGeneratorFunction", .body = "r = typeof new AsyncGeneratorFunction('a', 'yield a + 1');" },
+    };
+
+    for ([_]interp.BytecodeExecutionMode{ .tree_walker, .required }) |mode| {
+        for (cases) |c| {
+            const ctx = try Context.createWith(allocator, .{
+                .enable_gc = true,
+                .enable_jit = false,
+                .heap_limit_bytes = 64 * 1024 * 1024,
+            });
+            defer ctx.destroy();
+            ctx.bytecode_execution_mode = mode;
+            const src = try std.fmt.allocPrint(allocator,
+                \\var AsyncFunction = (async function () {{}}).constructor;
+                \\var GeneratorFunction = (function* () {{}}).constructor;
+                \\var AsyncGeneratorFunction = (async function* () {{}}).constructor;
+                \\var next = 0, r = 0;
+                \\function round(start, count) {{ for (var i = start; i < start + count; ++i) {{ {s} }} return r; }}
+                \\function frame() {{ var out = round(next, 50); next += 50; return out; }}
+                \\frame.bind(null);
+            , .{c.body});
+            defer allocator.free(src);
+            const frame = try ctx.evaluateProtected(src);
+            defer std.debug.assert(ctx.unprotectValue(frame));
+            var used_after_warmup: usize = 0;
+            var debug_scripts_after_warmup: usize = 0;
+            for (0..40) |call| {
+                if (call == 15) {
+                    used_after_warmup = ctx.arena_state.queryUsed();
+                    debug_scripts_after_warmup = ctx.debug_scripts.items.len;
+                }
+                const res = try ctx.callProtected(frame, null, &.{});
+                defer std.debug.assert(ctx.unprotectValue(res));
+            }
+            const used_after = ctx.arena_state.queryUsed();
+            std.testing.expectEqual(used_after_warmup, used_after) catch |err| {
+                std.debug.print("dynamic code arena grew during {s} ({s}): before={d}, after={d}, delta={d}\n", .{
+                    c.name,
+                    @tagName(mode),
+                    used_after_warmup,
+                    used_after,
+                    used_after - used_after_warmup,
+                });
+                return err;
+            };
+            try std.testing.expectEqual(debug_scripts_after_warmup, ctx.debug_scripts.items.len);
+        }
+    }
+
+    // Verify escaping closures, mapped `arguments`, tagged-template identity,
+    // and `Error.stack` survive across collection & moving GC after the
+    // creating dynamic evaluation returns.
+    {
+        const ctx = try Context.createWith(allocator, .{ .enable_gc = true, .enable_jit = false, .heap_limit_bytes = 32 * 1024 * 1024 });
+        defer ctx.destroy();
+        const harness = try ctx.evaluateProtected(
+            \\var fnFromNew = new Function('x', 'return function inner(y) { return x + y; };')(40);
+            \\var fnFromEval = eval('(function () { function tag(s) { return s; } return function () { return tag`ab`; }; })()');
+            \\var mappedArgs = new Function('alpha', 'beta', 'return arguments;')(10, 20);
+            \\var errFromEval = eval('(function boom() { return new Error("kaboom"); })()');
+            \\var errStackBefore = errFromEval.stack;
+            \\// Churn transient dynamic code so GC collects dead OwnedCodeArenas.
+            \\for (var k = 0; k < 200; ++k) {
+            \\  eval('1 + ' + k);
+            \\  new Function('a', 'return a + ' + k)(k);
+            \\}
+            \\function verify() {
+            \\  mappedArgs[0] = 99;
+            \\  var t1 = fnFromEval();
+            \\  var t2 = fnFromEval();
+            \\  return fnFromNew(2) === 42 &&
+            \\    t1 === t2 && t1[0] === 'ab' &&
+            \\    mappedArgs[0] === 99 && mappedArgs[1] === 20 &&
+            \\    errFromEval.message === 'kaboom' &&
+            \\    errFromEval.stack === errStackBefore &&
+            \\    errStackBefore.indexOf('boom') >= 0;
+            \\}
+            \\verify;
+        );
+        defer std.debug.assert(ctx.unprotectValue(harness));
+        for (0..4) |_| {
+            ctx.collectGarbage();
+            _ = ctx.compactGarbage();
+            const ok = try ctx.callProtected(harness, null, &.{});
+            defer std.debug.assert(ctx.unprotectValue(ok));
+            try std.testing.expect(ok.get().isBoolean() and ok.get().asBool());
+        }
     }
 }

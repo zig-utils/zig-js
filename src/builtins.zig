@@ -134,6 +134,9 @@ pub fn functionConstructor(ctx: *anyopaque, this: Value, args: []const Value) Ho
     const saved_env_root = try self.pushTempEnvRoot(saved_env);
     defer self.restoreTempEnvRoots(saved_env_root);
     defer self.env = self.tempEnvRoot(saved_env_root, saved_env);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
     var params: std.ArrayListUnmanaged(u8) = .empty;
     var body: []const u8 = "";
     // The body text is borrowed until the source is assembled below.
@@ -143,36 +146,53 @@ pub fn functionConstructor(ctx: *anyopaque, this: Value, args: []const Value) Ho
     if (args.len > 0) {
         var i: usize = 0;
         while (i + 1 < args.len) : (i += 1) {
-            if (i != 0) try params.append(self.arena, ',');
+            if (i != 0) try params.append(tmp, ',');
             var text_root: interpreter.OperandFrame(1) = .{};
             text_root.enter(self);
             defer text_root.leave(self);
-            try params.appendSlice(self.arena, try self.toStringWtf8Rooted(self.tempRoot(roots + i, args[i]), text_root.slot(0)));
+            try params.appendSlice(tmp, try self.toStringWtf8RootedIn(tmp, self.tempRoot(roots + i, args[i]), text_root.slot(0)));
         }
-        body = try self.toStringWtf8Rooted(self.tempRoot(roots + args.len - 1, args[args.len - 1]), body_root.slot(0));
+        body = try self.toStringWtf8RootedIn(tmp, self.tempRoot(roots + args.len - 1, args[args.len - 1]), body_root.slot(0));
     }
     // CreateDynamicFunction uses the constructor's realm for parsing and for
     // any SyntaxError it creates, not the caller's current realm.
     // CreateDynamicFunction never captures the caller's PrivateEnvironment.
     const saved_private_map = self.call_state.current_private_map;
+    const saved_code_owner = self.call_state.current_code_owner;
+    const saved_code_owner_root = if (saved_code_owner) |owner| try self.pushTempRoot(Value.obj(owner)) else null;
     self.call_state.current_private_map = null;
-    defer self.call_state.current_private_map = saved_private_map;
+    self.call_state.current_code_owner = null;
+    defer {
+        self.call_state.current_private_map = saved_private_map;
+        if (saved_code_owner_root) |root| {
+            self.call_state.current_code_owner = self.tempRoot(root, Value.obj(saved_code_owner.?)).asObj();
+            self.restoreTempRoots(root);
+        } else {
+            self.call_state.current_code_owner = null;
+        }
+    }
     if (self.active_native) |callee| {
         if (callee.nativeRealm()) |realm| self.env = @ptrCast(@alignCast(realm));
     }
     // The `)` goes on its OWN line (matching the assembled source below): a
     // trailing Annex B HTML-open-comment param (`Function("<!--", "")`) comments
     // out to end-of-line, so without the newline it would swallow the `)`.
-    const param_source = try std.fmt.allocPrint(self.arena, "({s}\n)", .{params.items});
+    const param_source = try std.fmt.allocPrint(tmp, "({s}\n)", .{params.items});
     var param_lex_diagnostic: ?parser_mod.SourceLocation = null;
-    var param_parser = Parser.initWithDiagnostic(self.arena, param_source, &param_lex_diagnostic) catch |err|
+    var param_parser = Parser.initWithScratchDiagnostic(tmp, self.scratch_allocator orelse tmp, param_source, &param_lex_diagnostic) catch |err|
         return self.throwParserSyntaxErrorAt(param_lex_diagnostic orelse parser_mod.sourceLocationAt(param_source, 0), err);
     param_parser.useRealmHashKeys(self.root_shape);
     param_parser.parseDynamicFunctionParams(false, false) catch |err|
         return self.throwParserSyntaxError(&param_parser, err);
-    const source = try std.fmt.allocPrint(self.arena, "(function({s}\n) {{\n{s}\n}})", .{ params.items, body });
+    const fn_code_owner: ?*value.Object = if (gc_mod.allocationsAreManaged())
+        try self.allocDynamicSourceCodeArena(null)
+    else
+        null;
+    const fn_code_owner_root = if (fn_code_owner) |owner| try self.pushTempRoot(Value.obj(owner)) else null;
+    const code_alloc: std.mem.Allocator = if (fn_code_owner) |owner| Interpreter.ownedCodeArenaOf(owner).allocator() else self.arena;
+    const source = try std.fmt.allocPrint(code_alloc, "(function({s}\n) {{\n{s}\n}})", .{ params.items, body });
     var lex_diagnostic: ?parser_mod.SourceLocation = null;
-    var parser = Parser.initWithDiagnostic(self.arena, source, &lex_diagnostic) catch |err|
+    var parser = Parser.initWithScratchDiagnostic(code_alloc, self.scratch_allocator orelse tmp, source, &lex_diagnostic) catch |err|
         return self.throwParserSyntaxErrorAt(lex_diagnostic orelse parser_mod.sourceLocationAt(source, 0), err);
     parser.useRealmHashKeys(self.root_shape);
     const synthetic_suffix_start = source.len - 3;
@@ -184,7 +204,12 @@ pub fn functionConstructor(ctx: *anyopaque, this: Value, args: []const Value) Ho
         parser.classifySyntheticSuffixAsEndOfScript(synthetic_suffix_start, err);
         return self.throwParserSyntaxError(&parser, err);
     };
-    try self.registerParsedDynamicDebugScript(source, "Function", 1, &parser);
+    const live_code_owner: ?*value.Object = if (fn_code_owner_root) |root|
+        self.tempRoot(root, Value.obj(fn_code_owner.?)).asObj()
+    else
+        null;
+    try self.registerParsedDynamicDebugScript(live_code_owner, source, "Function", 1, &parser);
+    self.call_state.current_code_owner = live_code_owner;
     // Create the function in the Function constructor's own realm (so its
     // closure — and thus [[Realm]] — is that realm).
     var fn_v = try self.eval(prog);
@@ -193,7 +218,7 @@ pub fn functionConstructor(ctx: *anyopaque, this: Value, args: []const Value) Ho
         try fn_v.asObj().setOwnWithAttr(self.arena, self.root_shape, "name", Value.str("anonymous"), .{ .writable = false, .enumerable = false, .configurable = true });
         if (Interpreter.funcOf(fn_v)) |f| {
             f.name = "anonymous";
-            f.source = try std.fmt.allocPrint(self.arena, "function anonymous({s}\n) {{\n{s}\n}}", .{ params.items, body });
+            f.source = try std.fmt.allocPrint(code_alloc, "function anonymous({s}\n) {{\n{s}\n}}", .{ params.items, body });
         }
         const nt = self.tempRoot(target_root, target);
         if (nt.isObject()) {
