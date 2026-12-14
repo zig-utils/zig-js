@@ -204,6 +204,9 @@ pub const Keyword = enum(u8) {
 /// token is lexed. Returns `.none` for ordinary identifiers without scanning a
 /// string table.
 pub fn classifyKeyword(text: []const u8) Keyword {
+    if (text.len < 2 or text.len > 10) return .none;
+    const c0 = text[0];
+    if (c0 < 'a' or c0 > 'y') return .none;
     switch (text.len) {
         2 => switch (text[0]) {
             'a' => if (text[1] == 's') return .as,
@@ -475,7 +478,7 @@ pub const Lexer = struct {
     /// Previous significant token, used to disambiguate `/` (division vs the
     /// start of a regex literal).
     prev_kind: TokenKind = .eof,
-    prev_text: []const u8 = "",
+    prev_keyword: Keyword = .none,
     prev_identifier_context: u8 = 0,
     last_update_postfix: bool = false,
     /// Set while trivia before the next token is consumed. This lets `++` and
@@ -685,73 +688,152 @@ pub const Lexer = struct {
         return if (self.i + 1 < self.src.len) self.src[self.i + 1] else 0;
     }
 
+    const TriviaClass = enum(u8) {
+        none,
+        space_tab,
+        newline,
+        vt_ff,
+        slash,
+        html_punct,
+        non_ascii,
+    };
+
+    const trivia_class_table: [256]TriviaClass = blk: {
+        var table: [256]TriviaClass = @splat(.none);
+        table[' '] = .space_tab;
+        table['\t'] = .space_tab;
+        table['\n'] = .newline;
+        table['\r'] = .newline;
+        table[0x0B] = .vt_ff;
+        table[0x0C] = .vt_ff;
+        table['/'] = .slash;
+        table['<'] = .html_punct;
+        table['-'] = .html_punct;
+        for (128..256) |b| table[b] = .non_ascii;
+        break :blk table;
+    };
+
+    const IdentPartClass = enum(u8) {
+        stop_ascii,
+        ident_ascii,
+        escape_or_non_ascii,
+    };
+
+    const ident_part_table: [256]IdentPartClass = blk: {
+        var table: [256]IdentPartClass = @splat(.stop_ascii);
+        for ('a'..('z' + 1)) |b| table[b] = .ident_ascii;
+        for ('A'..('Z' + 1)) |b| table[b] = .ident_ascii;
+        for ('0'..('9' + 1)) |b| table[b] = .ident_ascii;
+        table['_'] = .ident_ascii;
+        table['$'] = .ident_ascii;
+        table['\\'] = .escape_or_non_ascii;
+        for (128..256) |b| table[b] = .escape_or_non_ascii;
+        break :blk table;
+    };
+
     fn skipTrivia(self: *Lexer) LexError!void {
+        const src = self.src;
+        var pos = self.i;
+        if (pos >= src.len) return;
+        if (trivia_class_table[src[pos]] == .none) return;
+
         const Vec = @Vector(16, u8);
         const spaces: Vec = @splat(' ');
         const tabs: Vec = @splat('\t');
-        while (self.i < self.src.len) {
-            const c = self.src[self.i];
-            // ASCII whitespace incl. vertical tab (0x0B) and form feed (0x0C).
-            if (c == ' ' or c == '\t') {
-                self.i += 1;
-                while (self.i + 16 <= self.src.len) {
-                    const chunk: Vec = self.src[self.i..][0..16].*;
-                    const ws = (chunk == spaces) | (chunk == tabs);
-                    const non_ws: u16 = @bitCast(~ws);
-                    if (non_ws != 0) {
-                        self.i += @ctz(non_ws);
-                        break;
+        while (pos < src.len) {
+            const c = src[pos];
+            switch (trivia_class_table[c]) {
+                .none => break,
+                .space_tab => {
+                    pos += 1;
+                    // Fast scalar check for 1-3 inter-token spaces/tabs (avoids
+                    // AArch64 NEON movemask emulation overhead on single spaces).
+                    if (pos < src.len and (src[pos] == ' ' or src[pos] == '\t')) {
+                        pos += 1;
+                        if (pos < src.len and (src[pos] == ' ' or src[pos] == '\t')) {
+                            pos += 1;
+                            if (pos < src.len and (src[pos] == ' ' or src[pos] == '\t')) {
+                                pos += 1;
+                                while (pos + 16 <= src.len) {
+                                    const chunk: Vec = src[pos..][0..16].*;
+                                    const ws = (chunk == spaces) | (chunk == tabs);
+                                    const non_ws: u16 = @bitCast(~ws);
+                                    if (non_ws != 0) {
+                                        pos += @ctz(non_ws);
+                                        break;
+                                    }
+                                    pos += 16;
+                                }
+                                while (pos < src.len and (src[pos] == ' ' or src[pos] == '\t')) pos += 1;
+                            }
+                        }
                     }
-                    self.i += 16;
-                }
-            } else if (c == '\r' or c == '\n') {
-                self.i += 1;
-                self.at_line_start = true; // a `-->` after this is an HTML close comment
-                self.line_terminator_before_token = true;
-            } else if (c == 0x0B or c == 0x0C) {
-                self.i += 1;
-            } else if (c == '/' and self.peek2() == '/') {
-                self.i += 2;
-                self.skipSingleLineCommentBody();
-            } else if (c == '/' and self.peek2() == '*') {
-                const comment_start = self.i;
-                const had_nl = self.skipBlockComment() catch return self.failAt(LexError.UnterminatedComment, .unterminated_comment, comment_start, comment_start);
-                // A block comment containing a line terminator counts as a
-                // LineTerminatorSequence for the purpose of a following `-->`.
-                if (had_nl) {
-                    self.at_line_start = true;
+                },
+                .newline => {
+                    pos += 1;
+                    self.at_line_start = true; // a `-->` after this is an HTML close comment
                     self.line_terminator_before_token = true;
-                }
-            } else if (self.html_comments and c == '<' and self.peek2() == '!' and
-                self.i + 3 < self.src.len and self.src[self.i + 2] == '-' and self.src[self.i + 3] == '-')
-            {
-                // SingleLineHTMLOpenComment `<!--` — always a line comment.
-                if (self.first_html_comment_offset == null) self.first_html_comment_offset = self.i;
-                self.i += 4;
-                self.skipSingleLineCommentBody();
-            } else if (self.html_comments and self.at_line_start and c == '-' and self.peek2() == '-' and
-                self.i + 2 < self.src.len and self.src[self.i + 2] == '>')
-            {
-                // SingleLineHTMLCloseComment `-->` — a line comment only when it
-                // is the first non-trivia content of a line (or of the input).
-                if (self.first_html_comment_offset == null) self.first_html_comment_offset = self.i;
-                self.i += 3;
-                self.skipSingleLineCommentBody();
-            } else if (c >= 0x80) {
-                // Unicode whitespace (NBSP, U+2000–200A, …) or line terminators
-                // (U+2028/U+2029) and the BOM are all trivia between tokens.
-                const len = std.unicode.utf8ByteSequenceLength(c) catch break;
-                if (self.i + len > self.src.len) break;
-                const cp = std.unicode.utf8Decode(self.src[self.i .. self.i + len]) catch break;
-                if (isLineTermCp(cp)) {
-                    self.i += len;
-                    self.at_line_start = true;
-                    self.line_terminator_before_token = true;
-                } else if (isSpaceCp(cp)) {
-                    self.i += len;
-                } else break;
-            } else break;
+                },
+                .vt_ff => {
+                    pos += 1;
+                },
+                .slash => {
+                    if (pos + 1 >= src.len) break;
+                    const c2 = src[pos + 1];
+                    if (c2 == '/') {
+                        self.i = pos + 2;
+                        self.skipSingleLineCommentBody();
+                        pos = self.i;
+                    } else if (c2 == '*') {
+                        self.i = pos;
+                        const comment_start = pos;
+                        const had_nl = self.skipBlockComment() catch return self.failAt(LexError.UnterminatedComment, .unterminated_comment, comment_start, comment_start);
+                        pos = self.i;
+                        // A block comment containing a line terminator counts as a
+                        // LineTerminatorSequence for the purpose of a following `-->`.
+                        if (had_nl) {
+                            self.at_line_start = true;
+                            self.line_terminator_before_token = true;
+                        }
+                    } else break;
+                },
+                .html_punct => {
+                    if (self.html_comments and c == '<' and pos + 3 < src.len and
+                        src[pos + 1] == '!' and src[pos + 2] == '-' and src[pos + 3] == '-')
+                    {
+                        // SingleLineHTMLOpenComment `<!--` — always a line comment.
+                        if (self.first_html_comment_offset == null) self.first_html_comment_offset = pos;
+                        self.i = pos + 4;
+                        self.skipSingleLineCommentBody();
+                        pos = self.i;
+                    } else if (self.html_comments and self.at_line_start and c == '-' and
+                        pos + 2 < src.len and src[pos + 1] == '-' and src[pos + 2] == '>')
+                    {
+                        // SingleLineHTMLCloseComment `-->` — a line comment only when it
+                        // is the first non-trivia content of a line (or of the input).
+                        if (self.first_html_comment_offset == null) self.first_html_comment_offset = pos;
+                        self.i = pos + 3;
+                        self.skipSingleLineCommentBody();
+                        pos = self.i;
+                    } else break;
+                },
+                .non_ascii => {
+                    // Unicode whitespace (NBSP, U+2000–200A, …) or line terminators
+                    // (U+2028/U+2029) and the BOM are all trivia between tokens.
+                    const len = std.unicode.utf8ByteSequenceLength(c) catch break;
+                    if (pos + len > src.len) break;
+                    const cp = std.unicode.utf8Decode(src[pos .. pos + len]) catch break;
+                    if (isLineTermCp(cp)) {
+                        pos += len;
+                        self.at_line_start = true;
+                        self.line_terminator_before_token = true;
+                    } else if (isSpaceCp(cp)) {
+                        pos += len;
+                    } else break;
+                },
+            }
         }
+        self.i = pos;
     }
 
     /// Skip a `/* … */` block comment (cursor at the opening `/`). Returns whether
@@ -949,42 +1031,32 @@ pub const Lexer = struct {
         return cursor;
     }
 
-    /// Advance across ASCII IdentifierPart bytes using 8-byte SIMD vectors.
-    /// Uses `@ctz` on the first mismatch mask so short 1..7-byte identifiers
-    /// finish in a single vector step without re-scanning in a scalar loop.
-    inline fn consumeAsciiIdentPart(self: *Lexer) void {
-        const Block = @Vector(8, u8);
-        const lanes = @typeInfo(Block).vector.len;
-        const lower_a: Block = @splat('a');
-        const lower_z: Block = @splat('z');
-        const upper_a: Block = @splat('A');
-        const upper_z: Block = @splat('Z');
-        const digit_0: Block = @splat('0');
-        const digit_9: Block = @splat('9');
-        const underscore: Block = @splat('_');
-        const dollar: Block = @splat('$');
-        while (self.src.len - self.i >= lanes) {
-            const bytes: Block = self.src[self.i..][0..lanes].*;
-            const valid = ((bytes >= lower_a) & (bytes <= lower_z)) |
-                ((bytes >= upper_a) & (bytes <= upper_z)) |
-                ((bytes >= digit_0) & (bytes <= digit_9)) |
-                (bytes == underscore) | (bytes == dollar);
-            const valid_bits: u8 = @bitCast(valid);
-            const invalid_bits: u8 = ~valid_bits;
-            if (invalid_bits != 0) {
-                self.i += @ctz(invalid_bits);
-                return;
-            }
-            self.i += lanes;
-        }
-        while (self.i < self.src.len and isIdentPart(self.src[self.i])) self.i += 1;
-    }
-
     /// `owned_prefix` participates only when an escape requires owned storage.
     /// Private names pass `#` so their decoder builds the complete token once;
     /// the ordinary source-backed path still returns only the identifier span.
     /// A non-zero `validated_start_len` consumes the already checked ASCII or
     /// Unicode start exactly once; zero leaves the leading escape for decoding.
+    fn lexIdentNameTail(self: *Lexer, start: usize, owned_prefix: []const u8) LexError![]const u8 {
+        const src = self.src;
+        while (self.i < src.len) {
+            const c = src[self.i];
+            switch (ident_part_table[c]) {
+                .ident_ascii => self.i += 1,
+                .stop_ascii => break,
+                .escape_or_non_ascii => {
+                    if (c == '\\') return self.lexEscapedIdentName(start, false, owned_prefix);
+                    const len = std.unicode.utf8ByteSequenceLength(c) catch break;
+                    if (self.i + len > src.len) break;
+                    const cp = std.unicode.utf8Decode(src[self.i .. self.i + len]) catch break;
+                    if (!isIdContinueCp(cp)) break;
+                    self.i += len;
+                },
+            }
+        }
+        self.last_identifier_escaped = false;
+        return src[start..self.i];
+    }
+
     fn lexIdentNameWithOwnedPrefix(self: *Lexer, owned_prefix: []const u8, validated_start_len: usize) LexError![]const u8 {
         const start = self.i;
         if (validated_start_len == 0) {
@@ -995,23 +1067,7 @@ pub const Lexer = struct {
             return self.lexEscapedIdentName(start, true, owned_prefix);
         }
         self.i += validated_start_len;
-        while (self.i < self.src.len) {
-            const c = self.src[self.i];
-            if (c == '\\') return self.lexEscapedIdentName(start, false, owned_prefix);
-            if (c < 0x80) {
-                const before = self.i;
-                self.consumeAsciiIdentPart();
-                if (self.i == before) break;
-            } else {
-                const len = std.unicode.utf8ByteSequenceLength(c) catch break;
-                if (self.i + len > self.src.len) break;
-                const cp = std.unicode.utf8Decode(self.src[self.i .. self.i + len]) catch break;
-                if (!isIdContinueCp(cp)) break;
-                self.i += len;
-            }
-        }
-        self.last_identifier_escaped = false;
-        return self.src[start..self.i];
+        return self.lexIdentNameTail(start, owned_prefix);
     }
 
     /// Continue an IdentifierName scan after its first escape. The ordinary
@@ -1098,7 +1154,7 @@ pub const Lexer = struct {
 
     pub fn nextWithGoal(self: *Lexer, goal: LexicalGoal) LexError!Token {
         const prev = self.prev_kind;
-        const prev_text = self.prev_text;
+        const prev_kw = self.prev_keyword;
         const prev_identifier_context = self.prev_identifier_context;
         self.line_terminator_before_token = false;
         var t = self.nextRaw(goal) catch |err| {
@@ -1122,61 +1178,69 @@ pub const Lexer = struct {
                 depth.* -= 1;
             }
         }
-        if (t.kind == .lbrace) {
-            if (self.brace_top < max_brace_obj_depth) {
-                const function_expr_body = self.pending_function_expr and prev == .rparen;
-                self.setBraceObj(self.brace_top, function_expr_body or bracePosIsObject(prev, prev_text));
-                self.brace_top += 1;
-                if (function_expr_body) self.pending_function_expr = false;
-            }
-        } else if (t.kind == .rbrace) {
-            self.last_rbrace_object = if (self.brace_top > 0) blk: {
-                self.brace_top -= 1;
-                break :blk self.getBraceObj(self.brace_top);
-            } else false;
-        } else if (t.kind == .identifier) {
-            if (t.keyword == .function)
-                self.pending_function_expr = functionExprAllowed(prev, prev_text);
-            var identifier_context: u8 = 0;
-            if (prev == .dot or prev == .question_dot)
-                identifier_context |= identifier_property;
-            if (t.escaped_identifier) identifier_context |= identifier_escaped;
-            if (!t.escaped_identifier and t.keyword == .await and
-                prev == .identifier and prev_identifier_context == 0 and
-                std.mem.eql(u8, prev_text, "for"))
-                identifier_context |= identifier_for_await;
-            if (identifier_context != 0 or self.prev_identifier_context != 0)
-                self.prev_identifier_context = identifier_context;
-        } else if (t.kind == .lparen) {
-            self.paren_depth += 1;
-            if (controlHeadBeforeParen(prev, prev_text, prev_identifier_context)) {
-                if (self.control_paren_depth != 0)
-                    try self.outer_control_paren_depths.append(self.arena, self.control_paren_depth);
-                self.control_paren_depth = self.paren_depth;
-            }
-        } else if (t.kind == .rparen) {
-            self.last_rparen_control = false;
-            if (self.paren_depth != 0) {
-                if (self.control_paren_depth == self.paren_depth) {
-                    self.last_rparen_control = true;
-                    self.control_paren_depth = self.outer_control_paren_depths.pop() orelse 0;
+        switch (t.kind) {
+            .identifier => {
+                if (t.keyword == .function)
+                    self.pending_function_expr = functionExprAllowed(prev, prev_kw);
+                var identifier_context: u8 = 0;
+                if (prev == .dot or prev == .question_dot)
+                    identifier_context |= identifier_property;
+                if (t.escaped_identifier) identifier_context |= identifier_escaped;
+                if (!t.escaped_identifier and t.keyword == .await and
+                    prev == .identifier and prev_identifier_context == 0 and
+                    prev_kw == .@"for")
+                    identifier_context |= identifier_for_await;
+                if (identifier_context != 0 or self.prev_identifier_context != 0)
+                    self.prev_identifier_context = identifier_context;
+            },
+            .lbrace => {
+                if (self.brace_top < max_brace_obj_depth) {
+                    const function_expr_body = self.pending_function_expr and prev == .rparen;
+                    self.setBraceObj(self.brace_top, function_expr_body or bracePosIsObject(prev, prev_kw));
+                    self.brace_top += 1;
+                    if (function_expr_body) self.pending_function_expr = false;
                 }
-                self.paren_depth -= 1;
-            }
-        } else if (self.pending_function_expr and (t.kind == .semicolon or t.kind == .colon or t.kind == .eof)) {
-            self.pending_function_expr = false;
-        }
-        if (t.kind == .plus_plus or t.kind == .minus_minus) {
-            self.last_update_postfix = !self.line_terminator_before_token and tokenEndsExpression(
-                prev,
-                prev_text,
-                prev_identifier_context,
-                self.last_rbrace_object,
-                self.last_rparen_control,
-            );
+            },
+            .rbrace => {
+                self.last_rbrace_object = if (self.brace_top > 0) blk: {
+                    self.brace_top -= 1;
+                    break :blk self.getBraceObj(self.brace_top);
+                } else false;
+            },
+            .lparen => {
+                self.paren_depth += 1;
+                if (controlHeadBeforeParen(prev, prev_kw, prev_identifier_context)) {
+                    if (self.control_paren_depth != 0)
+                        try self.outer_control_paren_depths.append(self.arena, self.control_paren_depth);
+                    self.control_paren_depth = self.paren_depth;
+                }
+            },
+            .rparen => {
+                self.last_rparen_control = false;
+                if (self.paren_depth != 0) {
+                    if (self.control_paren_depth == self.paren_depth) {
+                        self.last_rparen_control = true;
+                        self.control_paren_depth = self.outer_control_paren_depths.pop() orelse 0;
+                    }
+                    self.paren_depth -= 1;
+                }
+            },
+            .plus_plus, .minus_minus => {
+                self.last_update_postfix = !self.line_terminator_before_token and tokenEndsExpression(
+                    prev,
+                    prev_kw,
+                    prev_identifier_context,
+                    self.last_rbrace_object,
+                    self.last_rparen_control,
+                );
+            },
+            .semicolon, .colon, .eof => {
+                if (self.pending_function_expr) self.pending_function_expr = false;
+            },
+            else => {},
         }
         self.prev_kind = t.kind;
-        self.prev_text = t.text;
+        self.prev_keyword = t.keyword;
         return t;
     }
 
@@ -1205,7 +1269,7 @@ pub const Lexer = struct {
             // `return /re/` starts a literal, while `x / y` and
             // `object.return / y` use division.
             .identifier => (self.prev_identifier_context & identifier_expression_flags) == 0 and
-                isOperandKeyword(self.prev_text),
+                isOperandKeywordTag(self.prev_keyword),
             else => true,
         };
     }
@@ -1250,13 +1314,45 @@ pub const Lexer = struct {
         const c = self.src[self.i];
         switch (first_byte_table[c]) {
             .ident_ascii => {
-                const name = try self.lexIdentName(1);
+                const src = self.src;
+                var pos = start + 1;
+                while (pos < src.len) {
+                    switch (ident_part_table[src[pos]]) {
+                        .ident_ascii => pos += 1,
+                        .stop_ascii => {
+                            self.i = pos;
+                            self.last_identifier_escaped = false;
+                            const name = src[start..pos];
+                            return .{
+                                .kind = .identifier,
+                                .text = name,
+                                .pos = start,
+                                .keyword = classifyKeyword(name),
+                                .escaped_identifier = false,
+                            };
+                        },
+                        .escape_or_non_ascii => {
+                            self.i = pos;
+                            const name = try self.lexIdentNameTail(start, "");
+                            return .{
+                                .kind = .identifier,
+                                .text = name,
+                                .pos = start,
+                                .keyword = classifyKeyword(name),
+                                .escaped_identifier = self.last_identifier_escaped,
+                            };
+                        },
+                    }
+                }
+                self.i = pos;
+                self.last_identifier_escaped = false;
+                const name = src[start..pos];
                 return .{
                     .kind = .identifier,
                     .text = name,
                     .pos = start,
                     .keyword = classifyKeyword(name),
-                    .escaped_identifier = self.last_identifier_escaped,
+                    .escaped_identifier = false,
                 };
             },
             .digit => {
@@ -1814,15 +1910,24 @@ pub const Lexer = struct {
         const lfs: Vec = @splat('\n');
         const crs: Vec = @splat('\r');
         while (cursor < self.src.len) {
-            while (cursor + 16 <= self.src.len) {
-                const chunk: Vec = self.src[cursor..][0..16].*;
-                const stop = (chunk == quotes) | (chunk == slashes) | (chunk == lfs) | (chunk == crs);
-                const mask: u16 = @bitCast(stop);
-                if (mask != 0) {
-                    cursor += @ctz(mask);
-                    break;
+            // Fast scalar scan for short strings (most JS strings are <= 12B);
+            // avoids AArch64 NEON movemask emulation overhead on short literals.
+            const scalar_limit = @min(cursor + 12, self.src.len);
+            while (cursor < scalar_limit) : (cursor += 1) {
+                const sc = self.src[cursor];
+                if (sc == quote or sc == '\\' or sc == '\n' or sc == '\r') break;
+            }
+            if (cursor == scalar_limit) {
+                while (cursor + 16 <= self.src.len) {
+                    const chunk: Vec = self.src[cursor..][0..16].*;
+                    const stop = (chunk == quotes) | (chunk == slashes) | (chunk == lfs) | (chunk == crs);
+                    const mask: u16 = @bitCast(stop);
+                    if (mask != 0) {
+                        cursor += @ctz(mask);
+                        break;
+                    }
+                    cursor += 16;
                 }
-                cursor += 16;
             }
             if (cursor >= self.src.len) break;
             const ch = self.src[cursor];
@@ -2413,7 +2518,7 @@ fn radixDigitsToDecimal(arena: std.mem.Allocator, digits: []const u8, radix: u8)
 /// (expression position) rather than a block. Used only to disambiguate a later
 /// `}`-then-`/`; an imperfect heuristic is fine since it only affects regex-vs-
 /// division at a `}`.
-fn bracePosIsObject(prev_kind: TokenKind, prev_text: []const u8) bool {
+fn bracePosIsObject(prev_kind: TokenKind, prev_keyword: Keyword) bool {
     return switch (prev_kind) {
         .lparen,
         .lbracket,
@@ -2464,14 +2569,15 @@ fn bracePosIsObject(prev_kind: TokenKind, prev_text: []const u8) bool {
         => true,
         // Expression-introducing keywords (but NOT do/else/case/default, which
         // introduce a block/clause body).
-        .identifier => isOperandKeyword(prev_text) and
-            !std.mem.eql(u8, prev_text, "do") and !std.mem.eql(u8, prev_text, "else") and
-            !std.mem.eql(u8, prev_text, "case") and !std.mem.eql(u8, prev_text, "default"),
+        .identifier => switch (prev_keyword) {
+            .@"return", .typeof, .instanceof, .in, .new, .delete, .void, .throw => true,
+            else => false,
+        },
         else => false,
     };
 }
 
-fn functionExprAllowed(prev_kind: TokenKind, prev_text: []const u8) bool {
+fn functionExprAllowed(prev_kind: TokenKind, prev_keyword: Keyword) bool {
     return switch (prev_kind) {
         .lparen,
         .lbracket,
@@ -2520,14 +2626,14 @@ fn functionExprAllowed(prev_kind: TokenKind, prev_text: []const u8) bool {
         .shr,
         .ushr,
         => true,
-        .identifier => isOperandKeyword(prev_text),
+        .identifier => isOperandKeywordTag(prev_keyword),
         else => false,
     };
 }
 
 fn tokenEndsExpression(
     kind: TokenKind,
-    text: []const u8,
+    keyword: Keyword,
     identifier_context: u8,
     rbrace_is_object: bool,
     rparen_is_control: bool,
@@ -2544,36 +2650,46 @@ fn tokenEndsExpression(
         .rparen => !rparen_is_control,
         .rbrace => rbrace_is_object,
         .identifier => (identifier_context & identifier_expression_flags) != 0 or
-            !isOperandKeyword(text),
+            !isOperandKeywordTag(keyword),
         else => false,
     };
 }
 
 fn controlHeadBeforeParen(
     prev_kind: TokenKind,
-    prev_text: []const u8,
+    prev_keyword: Keyword,
     prev_identifier_context: u8,
 ) bool {
     if (prev_kind != .identifier or
         (prev_identifier_context & identifier_expression_flags) != 0) return false;
-    if (std.mem.eql(u8, prev_text, "if") or
-        std.mem.eql(u8, prev_text, "while") or
-        std.mem.eql(u8, prev_text, "for") or
-        std.mem.eql(u8, prev_text, "with")) return true;
-    return std.mem.eql(u8, prev_text, "await") and
-        (prev_identifier_context & identifier_for_await) != 0;
+    return switch (prev_keyword) {
+        .@"if", .@"while", .@"for", .with => true,
+        .await => (prev_identifier_context & identifier_for_await) != 0,
+        else => false,
+    };
+}
+
+pub inline fn isOperandKeywordTag(kw: Keyword) bool {
+    return switch (kw) {
+        .@"return",
+        .typeof,
+        .instanceof,
+        .in,
+        .new,
+        .delete,
+        .void,
+        .throw,
+        .case,
+        .do,
+        .@"else",
+        .default,
+        => true,
+        else => false,
+    };
 }
 
 pub fn isOperandKeyword(text: []const u8) bool {
-    const words = [_][]const u8{
-        "return", "typeof",  "instanceof", "in",   "new",
-        "delete", "void",    "throw",      "case", "do",
-        "else",   "default",
-    };
-    for (words) |w| {
-        if (std.mem.eql(u8, text, w)) return true;
-    }
-    return false;
+    return isOperandKeywordTag(classifyKeyword(text));
 }
 
 // ---------------------------------------------------------------------------

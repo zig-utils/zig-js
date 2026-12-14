@@ -4992,7 +4992,7 @@ pub const Parser = struct {
         return switch (prev.kind) {
             .number, .string, .template_no_substitution, .template_tail, .regex, .private_name, .rbracket, .rbrace, .plus_plus, .minus_minus => false,
             .rparen => rparen_closed_control,
-            .identifier => !prev.escaped_identifier and lex.isOperandKeyword(prev.text) and
+            .identifier => !prev.escaped_identifier and lex.isOperandKeywordTag(prev.keyword) and
                 !(if (before) |token| token.kind == .dot or token.kind == .question_dot else false),
             else => true,
         };
@@ -5018,14 +5018,10 @@ pub const Parser = struct {
             // Words that can stand before an expression would read a RegExp.
             // `break`, `continue` and `debugger` end a statement at a line
             // break, so a slash on the next line starts a RegExp.
-            .identifier => !prev.escaped_identifier and !lex.isOperandKeyword(prev.text) and
-                !std.mem.eql(u8, prev.text, "break") and
-                !std.mem.eql(u8, prev.text, "continue") and
-                !std.mem.eql(u8, prev.text, "debugger") and
-                !std.mem.eql(u8, prev.text, "yield") and
-                !std.mem.eql(u8, prev.text, "await") and
-                !std.mem.eql(u8, prev.text, "of") and
-                !std.mem.eql(u8, prev.text, "extends"),
+            .identifier => !prev.escaped_identifier and !lex.isOperandKeywordTag(prev.keyword) and switch (prev.keyword) {
+                .@"break", .@"continue", .debugger, .yield, .await, .of, .extends => false,
+                else => true,
+            },
             else => false,
         };
     }
