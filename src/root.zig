@@ -83,6 +83,7 @@ pub const bytecode_artifact = @import("bytecode_artifact.zig");
 pub const bytecode_superops = @import("bytecode_superops.zig");
 pub const gc_parallel_sweep = @import("gc_parallel_sweep.zig");
 pub const gc_survival_policy = @import("gc_survival_policy.zig");
+pub const intl_tz_cache = @import("intl_tz_cache.zig");
 pub const realm_snapshot = @import("realm_snapshot.zig");
 pub const Compiler = @import("compiler.zig").Compiler;
 pub const vm = @import("vm.zig");
@@ -131,6 +132,7 @@ test {
     _ = @import("bytecode_superops.zig");
     _ = @import("gc_parallel_sweep.zig");
     _ = @import("gc_survival_policy.zig");
+    _ = @import("intl_tz_cache.zig");
     _ = @import("realm_snapshot.zig");
     _ = @import("compiler.zig");
     _ = @import("vm.zig");
