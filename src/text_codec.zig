@@ -7,6 +7,64 @@
 const std = @import("std");
 const tables = @import("text_codec_tables.zig");
 
+const SimdVec = @Vector(16, u8);
+const SimdMask = @Vector(16, bool);
+const ascii_high_bit: SimdVec = @splat(0x80);
+const zero_vec: SimdVec = @splat(0);
+
+/// Returns the length of the leading pure-ASCII (`< 0x80`) prefix using
+/// 16-byte SIMD chunks before finishing any tail bytes scalar.
+fn asciiPrefixLen(slice: []const u8) usize {
+    var i: usize = 0;
+    while (i + 16 <= slice.len) : (i += 16) {
+        const chunk: SimdVec = slice[i..][0..16].*;
+        const non_ascii: SimdMask = (chunk & ascii_high_bit) != zero_vec;
+        const mask: u16 = @bitCast(non_ascii);
+        if (mask != 0) return i + @ctz(mask);
+    }
+    while (i < slice.len and slice[i] < 0x80) : (i += 1) {}
+    return i;
+}
+
+/// Counts bytes with the high bit set (`>= 0x80`) using 16-byte SIMD chunks.
+fn countNonAscii(slice: []const u8) usize {
+    var i: usize = 0;
+    var count: usize = 0;
+    while (i + 16 <= slice.len) : (i += 16) {
+        const chunk: SimdVec = slice[i..][0..16].*;
+        const non_ascii: SimdMask = (chunk & ascii_high_bit) != zero_vec;
+        const mask: u16 = @bitCast(non_ascii);
+        count += @popCount(mask);
+    }
+    while (i < slice.len) : (i += 1) {
+        if (slice[i] >= 0x80) count += 1;
+    }
+    return count;
+}
+
+/// Returns the length of the leading ISO-2022-JP `.ascii`-state pass-through
+/// run: bytes `< 0x80` excluding ESC (`0x1b`), SO (`0x0e`), and SI (`0x0f`).
+fn iso2022AsciiRunLen(slice: []const u8) usize {
+    const esc_vec: SimdVec = @splat(0x1b);
+    const so_vec: SimdVec = @splat(0x0e);
+    const si_vec: SimdVec = @splat(0x0f);
+    var i: usize = 0;
+    while (i + 16 <= slice.len) : (i += 16) {
+        const chunk: SimdVec = slice[i..][0..16].*;
+        const m_hi: u16 = @bitCast((chunk & ascii_high_bit) != zero_vec);
+        const m_esc: u16 = @bitCast(chunk == esc_vec);
+        const m_so: u16 = @bitCast(chunk == so_vec);
+        const m_si: u16 = @bitCast(chunk == si_vec);
+        const mask = m_hi | m_esc | m_so | m_si;
+        if (mask != 0) return i + @ctz(mask);
+    }
+    while (i < slice.len) : (i += 1) {
+        const b = slice[i];
+        if (b >= 0x80 or b == 0x1b or b == 0x0e or b == 0x0f) break;
+    }
+    return i;
+}
+
 pub const Encoding = enum {
     x_user_defined,
     replacement,
@@ -171,19 +229,38 @@ pub const Codec = struct {
         data: []const u8,
     ) error{OutOfMemory}!DecodeResult {
         _ = self;
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(allocator);
-        try out.ensureTotalCapacity(allocator, data.len *| 3);
-        for (data) |byte| {
+        if (data.len == 0) return .{ .bytes = &.{}, .saw_error = false };
+        const prefix = asciiPrefixLen(data);
+        if (prefix == data.len) {
+            return .{ .bytes = try allocator.dupe(u8, data), .saw_error = false };
+        }
+        // Every non-ASCII byte maps to U+F780..U+F7FF, which is always 3 UTF-8 bytes.
+        const non_ascii = countNonAscii(data[prefix..]);
+        const extra = std.math.mul(usize, non_ascii, 2) catch return error.OutOfMemory;
+        const out_len = std.math.add(usize, data.len, extra) catch return error.OutOfMemory;
+        const buf = try allocator.alloc(u8, out_len);
+        @memcpy(buf[0..prefix], data[0..prefix]);
+        var i: usize = prefix;
+        var w: usize = prefix;
+        while (i < data.len) {
+            const byte = data[i];
             if (byte < 0x80) {
-                out.appendAssumeCapacity(byte);
+                const run = asciiPrefixLen(data[i..]);
+                @memcpy(buf[w .. w + run], data[i .. i + run]);
+                w += run;
+                i += run;
             } else {
-                var encoded: [3]u8 = undefined;
-                const count = std.unicode.utf8Encode(@as(u21, 0xf700) | byte, &encoded) catch unreachable;
-                out.appendSliceAssumeCapacity(encoded[0..count]);
+                // Direct UTF-8 encoding of 0xF700 | byte (0x80..0xFF):
+                // 1110_1111 1001_11xx 10xx_xxxx where high 2 bits of byte are 10 or 11.
+                buf[w] = 0xef;
+                buf[w + 1] = 0x9c | (byte >> 6);
+                buf[w + 2] = 0x80 | (byte & 0x3f);
+                w += 3;
+                i += 1;
             }
         }
-        return finish(&out, allocator, false);
+        std.debug.assert(w == out_len);
+        return .{ .bytes = buf, .saw_error = false };
     }
 
     fn decodeReplacement(
@@ -199,10 +276,33 @@ pub const Codec = struct {
         return .{ .bytes = try out.toOwnedSlice(allocator), .saw_error = saw_error };
     }
 
+    inline fn appendCodePointAssumeCapacity(out: *std.ArrayList(u8), code_point: u21) void {
+        if (code_point < 0x80) {
+            out.appendAssumeCapacity(@intCast(code_point));
+        } else if (code_point < 0x800) {
+            out.appendSliceAssumeCapacity(&.{
+                @intCast(0xc0 | (code_point >> 6)),
+                @intCast(0x80 | (code_point & 0x3f)),
+            });
+        } else if (code_point < 0x10000) {
+            out.appendSliceAssumeCapacity(&.{
+                @intCast(0xe0 | (code_point >> 12)),
+                @intCast(0x80 | ((code_point >> 6) & 0x3f)),
+                @intCast(0x80 | (code_point & 0x3f)),
+            });
+        } else {
+            out.appendSliceAssumeCapacity(&.{
+                @intCast(0xf0 | (code_point >> 18)),
+                @intCast(0x80 | ((code_point >> 12) & 0x3f)),
+                @intCast(0x80 | ((code_point >> 6) & 0x3f)),
+                @intCast(0x80 | (code_point & 0x3f)),
+            });
+        }
+    }
+
     fn appendCodePoint(out: *std.ArrayList(u8), allocator: std.mem.Allocator, code_point: u21) error{OutOfMemory}!void {
-        var encoded: [4]u8 = undefined;
-        const count = std.unicode.utf8Encode(code_point, &encoded) catch unreachable;
-        try out.appendSlice(allocator, encoded[0..count]);
+        try out.ensureUnusedCapacity(allocator, 4);
+        appendCodePointAssumeCapacity(out, code_point);
     }
 
     fn appendReplacement(out: *std.ArrayList(u8), allocator: std.mem.Allocator) error{OutOfMemory}!void {
@@ -231,17 +331,65 @@ pub const Codec = struct {
         data: []const u8,
         stop_on_error: bool,
     ) error{OutOfMemory}!DecodeResult {
+        if (data.len == 0) return .{ .bytes = &.{}, .saw_error = false };
+        const prefix = asciiPrefixLen(data);
+        if (prefix == data.len) {
+            return .{ .bytes = try allocator.dupe(u8, data), .saw_error = false };
+        }
+        const table = self.singleByteTable();
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
-        try out.ensureTotalCapacity(allocator, data.len *| 3);
+        if (!stop_on_error) {
+            // Every table entry is a BMP u16, so each non-ASCII byte adds at most 2 bytes over input length.
+            const non_ascii = countNonAscii(data[prefix..]);
+            const extra = std.math.mul(usize, non_ascii, 2) catch return error.OutOfMemory;
+            const cap = std.math.add(usize, data.len, extra) catch return error.OutOfMemory;
+            try out.ensureTotalCapacityPrecise(allocator, cap);
+            out.appendSliceAssumeCapacity(data[0..prefix]);
+            var saw_error = false;
+            var i: usize = prefix;
+            while (i < data.len) {
+                const byte = data[i];
+                if (byte < 0x80) {
+                    const run = asciiPrefixLen(data[i..]);
+                    out.appendSliceAssumeCapacity(data[i .. i + run]);
+                    i += run;
+                } else {
+                    const code_point: u21 = tables.singleByte(table, byte);
+                    if (code_point == 0xfffd) saw_error = true;
+                    appendCodePointAssumeCapacity(&out, code_point);
+                    i += 1;
+                }
+            }
+            return finish(&out, allocator, saw_error);
+        }
+
+        // In stop_on_error mode, avoid allocating for bytes after an early invalid byte.
+        const initial_cap = @min(data.len, prefix +| 64);
+        try out.ensureTotalCapacityPrecise(allocator, initial_cap);
+        out.appendSliceAssumeCapacity(data[0..prefix]);
         var saw_error = false;
-        for (data) |byte| {
-            const code_point: u21 = if (byte < 0x80) byte else tables.singleByte(self.singleByteTable(), byte);
-            if (code_point == 0xfffd) saw_error = true;
-            try appendCodePoint(&out, allocator, code_point);
-            if (saw_error and stop_on_error) break;
+        var i: usize = prefix;
+        while (i < data.len) {
+            const byte = data[i];
+            if (byte < 0x80) {
+                const run = asciiPrefixLen(data[i..]);
+                try out.appendSlice(allocator, data[i .. i + run]);
+                i += run;
+            } else {
+                const code_point: u21 = tables.singleByte(table, byte);
+                if (code_point == 0xfffd) saw_error = true;
+                try appendCodePoint(&out, allocator, code_point);
+                i += 1;
+                if (saw_error) break;
+            }
         }
         return finish(&out, allocator, saw_error);
+    }
+
+    inline fn isCommonGroundState(self: *const Codec) bool {
+        return self.lead == 0 and self.prepended == null and
+            self.gb_first == 0 and self.gb_second == 0 and self.gb_third == 0;
     }
 
     fn parseCommonByte(
@@ -286,11 +434,23 @@ pub const Codec = struct {
         stop_on_error: bool,
         saw_error: *bool,
     ) error{OutOfMemory}!bool {
+        if (!stop_on_error and data.len > 0) {
+            try out.ensureTotalCapacityPrecise(allocator, data.len);
+        }
         if (self.prepended) |prepended| {
             self.prepended = null;
             if (try self.processCommonByte(out, allocator, prepended, stop_on_error, saw_error)) return true;
         }
-        for (data) |byte| {
+        var i: usize = 0;
+        while (i < data.len) {
+            if (self.isCommonGroundState() and data[i] < 0x80) {
+                const run = asciiPrefixLen(data[i..]);
+                try out.appendSlice(allocator, data[i .. i + run]);
+                i += run;
+                continue;
+            }
+            const byte = data[i];
+            i += 1;
             if (try self.processCommonByte(out, allocator, byte, stop_on_error, saw_error)) return true;
             if (self.prepended) |prepended| {
                 self.prepended = null;
@@ -312,6 +472,12 @@ pub const Codec = struct {
         flush: bool,
         stop_on_error: bool,
     ) error{OutOfMemory}!DecodeResult {
+        if (self.isCommonGroundState()) {
+            if (data.len == 0) return .{ .bytes = &.{}, .saw_error = false };
+            if (asciiPrefixLen(data) == data.len) {
+                return .{ .bytes = try allocator.dupe(u8, data), .saw_error = false };
+            }
+        }
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
         var saw_error = false;
@@ -561,6 +727,12 @@ pub const Codec = struct {
         flush: bool,
         stop_on_error: bool,
     ) error{OutOfMemory}!DecodeResult {
+        if (self.isCommonGroundState()) {
+            if (data.len == 0) return .{ .bytes = &.{}, .saw_error = false };
+            if (asciiPrefixLen(data) == data.len) {
+                return .{ .bytes = try allocator.dupe(u8, data), .saw_error = false };
+            }
+        }
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
         var saw_error = false;
@@ -712,8 +884,18 @@ pub const Codec = struct {
         flush: bool,
         stop_on_error: bool,
     ) error{OutOfMemory}!DecodeResult {
+        if (self.iso_state == .ascii and self.prepended == null and self.iso_second_prepended == null) {
+            if (data.len == 0) return .{ .bytes = &.{}, .saw_error = false };
+            if (iso2022AsciiRunLen(data) == data.len) {
+                self.iso_output = false;
+                return .{ .bytes = try allocator.dupe(u8, data), .saw_error = false };
+            }
+        }
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
+        if (!stop_on_error and data.len > 0) {
+            try out.ensureTotalCapacityPrecise(allocator, data.len);
+        }
         var saw_error = false;
 
         if (self.prepended) |byte| {
@@ -729,7 +911,19 @@ pub const Codec = struct {
                 return finish(&out, allocator, saw_error);
             }
         }
-        for (data) |byte| {
+        var i: usize = 0;
+        while (i < data.len) {
+            if (self.iso_state == .ascii and self.prepended == null and self.iso_second_prepended == null) {
+                const run = iso2022AsciiRunLen(data[i..]);
+                if (run > 0) {
+                    self.iso_output = false;
+                    try out.appendSlice(allocator, data[i .. i + run]);
+                    i += run;
+                    continue;
+                }
+            }
+            const byte = data[i];
+            i += 1;
             if (try self.parseIso2022Jp(&out, allocator, byte) and
                 try self.isoError(&out, allocator, stop_on_error, &saw_error))
                 return finish(&out, allocator, saw_error);
@@ -881,4 +1075,144 @@ test "TextCodec CJK decoder retains split sequences and flushes errors" {
     defer split.deinit(allocator);
     try std.testing.expectEqualStrings("\u{fffd}", split.bytes);
     try std.testing.expect(split.saw_error);
+}
+
+test "TextCodec SIMD fast paths match 1-byte streaming across all encodings and alignments" {
+    const allocator = std.testing.allocator;
+    const all_encodings = std.enums.values(Encoding);
+
+    // Pure ASCII lengths 0..35 cover 0, <16, 16, 17..31, 32, and >32 SIMD boundaries.
+    var ascii_buf: [35]u8 = undefined;
+    for (&ascii_buf, 0..) |*b, idx| b.* = @intCast('A' + (idx % 26));
+
+    for (all_encodings) |enc| {
+        for (0..ascii_buf.len + 1) |len| {
+            const input = ascii_buf[0..len];
+            var whole = Codec.init(enc);
+            const whole_res = try whole.decode(allocator, input, true, false);
+            defer whole_res.deinit(allocator);
+
+            var streamed = Codec.init(enc);
+            var stream_out: std.ArrayList(u8) = .empty;
+            defer stream_out.deinit(allocator);
+            var stream_err = false;
+            for (input) |byte| {
+                const chunk = try streamed.decode(allocator, &.{byte}, false, false);
+                defer chunk.deinit(allocator);
+                stream_err = stream_err or chunk.saw_error;
+                try stream_out.appendSlice(allocator, chunk.bytes);
+            }
+            const tail = try streamed.decode(allocator, &.{}, true, false);
+            defer tail.deinit(allocator);
+            stream_err = stream_err or tail.saw_error;
+            try stream_out.appendSlice(allocator, tail.bytes);
+
+            try std.testing.expectEqualStrings(stream_out.items, whole_res.bytes);
+            try std.testing.expectEqual(stream_err, whole_res.saw_error);
+        }
+    }
+
+    // Mixed ASCII + non-ASCII + control/escape/invalid bytes at every 16-byte lane offset.
+    const mixed_payloads = [_][]const u8{
+        &.{ 0x82, 0xa0, 'x', 'y', 0xff, 'z' },
+        &.{ 0x81, 0x30, 0x81, 0x30, 0x80, 0xc1 },
+        &.{ 0x1b, 0x24, 0x42, 0x24, 0x22, 0x1b, 0x28, 0x42, 'A', 0x0e, 'B', 0x0f, 'C' },
+        &.{ 0xa4, 0x40, 0x81, 0x40, 0xa5, 0x8f, 0xa1, 0xa1 },
+    };
+
+    for (all_encodings) |enc| {
+        for (mixed_payloads) |payload| {
+            for ([_]usize{ 0, 1, 15, 16, 17, 31, 32, 33 }) |prefix_len| {
+                var buf: [96]u8 = undefined;
+                @memset(buf[0..prefix_len], 'a');
+                @memcpy(buf[prefix_len .. prefix_len + payload.len], payload);
+                const suffix_start = prefix_len + payload.len;
+                const suffix_len: usize = 19;
+                @memset(buf[suffix_start .. suffix_start + suffix_len], 'b');
+                const input = buf[0 .. suffix_start + suffix_len];
+
+                for ([_]bool{ false, true }) |stop_on_error| {
+                    var whole = Codec.init(enc);
+                    const whole_res = try whole.decode(allocator, input, true, stop_on_error);
+                    defer whole_res.deinit(allocator);
+
+                    var streamed = Codec.init(enc);
+                    var stream_out: std.ArrayList(u8) = .empty;
+                    defer stream_out.deinit(allocator);
+                    var stream_err = false;
+                    for (input) |byte| {
+                        const chunk = try streamed.decode(allocator, &.{byte}, false, stop_on_error);
+                        defer chunk.deinit(allocator);
+                        try stream_out.appendSlice(allocator, chunk.bytes);
+                        if (chunk.saw_error) {
+                            stream_err = true;
+                            if (stop_on_error) break;
+                        }
+                    }
+                    if (!(stop_on_error and stream_err)) {
+                        const tail = try streamed.decode(allocator, &.{}, true, stop_on_error);
+                        defer tail.deinit(allocator);
+                        stream_err = stream_err or tail.saw_error;
+                        try stream_out.appendSlice(allocator, tail.bytes);
+                    }
+
+                    try std.testing.expectEqualStrings(stream_out.items, whole_res.bytes);
+                    try std.testing.expectEqual(stream_err, whole_res.saw_error);
+                }
+            }
+        }
+    }
+}
+
+test "TextCodec ISO-2022-JP SIMD ASCII fast path clears iso_output flag" {
+    const allocator = std.testing.allocator;
+    // ESC ( B sets iso_output = true; a pure-ASCII chunk clears it so a
+    // subsequent ESC ( B is NOT treated as a repeated empty escape sequence.
+    var codec = Codec.init(.iso_2022_jp);
+    const r1 = try codec.decode(allocator, &.{ 0x1b, 0x28, 0x42 }, false, false);
+    defer r1.deinit(allocator);
+    try std.testing.expect(!r1.saw_error);
+    try std.testing.expectEqual(@as(usize, 0), r1.bytes.len);
+
+    const ascii = "0123456789abcdef0123456789abcdef";
+    const r2 = try codec.decode(allocator, ascii, false, false);
+    defer r2.deinit(allocator);
+    try std.testing.expect(!r2.saw_error);
+    try std.testing.expectEqualStrings(ascii, r2.bytes);
+
+    const r3 = try codec.decode(allocator, &.{ 0x1b, 0x28, 0x42 }, true, false);
+    defer r3.deinit(allocator);
+    try std.testing.expect(!r3.saw_error);
+    try std.testing.expectEqual(@as(usize, 0), r3.bytes.len);
+
+    // An empty chunk between two ESC ( B sequences must preserve iso_output = true.
+    var repeated = Codec.init(.iso_2022_jp);
+    const a1 = try repeated.decode(allocator, &.{ 0x1b, 0x28, 0x42 }, false, false);
+    defer a1.deinit(allocator);
+    const a2 = try repeated.decode(allocator, &.{}, false, false);
+    defer a2.deinit(allocator);
+    const a3 = try repeated.decode(allocator, &.{ 0x1b, 0x28, 0x42 }, true, false);
+    defer a3.deinit(allocator);
+    try std.testing.expect(a3.saw_error);
+    try std.testing.expectEqualStrings("\u{fffd}", a3.bytes);
+}
+
+test "TextCodec SIMD fast paths are OOM safe with zero leaks" {
+    const OomCase = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            const encodings = [_]Encoding{ .x_user_defined, .windows_1253, .shift_jis, .gb18030, .iso_2022_jp };
+            const pure_ascii = "0123456789abcdef0123456789abcdefXYZ";
+            const mixed = "0123456789abcdef01\x82\xa00123456789abcdef01\x1b$B$\"\x1b(B0123456789abcdef";
+            for (encodings) |enc| {
+                var c1 = Codec.init(enc);
+                const r1 = try c1.decode(allocator, pure_ascii, true, false);
+                r1.deinit(allocator);
+
+                var c2 = Codec.init(enc);
+                const r2 = try c2.decode(allocator, mixed, true, false);
+                r2.deinit(allocator);
+            }
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, OomCase.run, .{});
 }
