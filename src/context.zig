@@ -8595,10 +8595,24 @@ pub const Context = struct {
     }
 
     pub fn pushActiveInterpreter(self: *Context, machine: *interp.Interpreter) !void {
+        const assign_root_allocator = machine.gc_root_allocator == null and
+            machine.gc_execs.capacity == 0 and
+            machine.gc_wasm_roots.capacity == 0 and
+            machine.gc_temp_roots.capacity == 0 and
+            machine.gc_binding_reference_roots.capacity == 0 and
+            machine.gc_temp_promise_roots.capacity == 0 and
+            machine.gc_object_reserve.capacity == 0 and
+            machine.gc_string_reserve.capacity == 0 and
+            machine.gc_env_roots.capacity == 0 and
+            machine.symbols.capacity() == 0 and
+            machine.current_labels.capacity == 0 and
+            machine.tree_tail_args.capacity == 0 and
+            machine.vm_activation_free == null;
         if (!self.gc_cooperative_enabled) {
             self.lockActiveInterpreters();
             defer self.unlockActiveInterpreters();
             try self.reserveActiveInterpretersLocked(1);
+            if (assign_root_allocator) machine.gc_root_allocator = self.gpa;
             self.active_interpreters.appendAssumeCapacity(machine);
             return;
         }
@@ -8613,6 +8627,7 @@ pub const Context = struct {
                 self.unlockActiveInterpreters();
                 return err;
             };
+            if (assign_root_allocator) machine.gc_root_allocator = self.gpa;
             self.active_interpreters.appendAssumeCapacity(machine);
             self.unlockActiveInterpreters();
             return;
@@ -51448,5 +51463,141 @@ fn promiseBoundThisCellShadowRealmArenaFlat(allocator: std.mem.Allocator) anyerr
                 return err;
             };
         }
+    }
+}
+
+test "vm AsyncDisposeCompletion, Generator/Exec backing, and Interpreter transient caches plateau (#1148)" {
+    const allocator = std.testing.allocator;
+    const Case = struct {
+        name: []const u8,
+        setup: []const u8,
+        body: []const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .name = "async fn annexB block fn",
+            .setup = "async function g() { { function f() { return 1; } } return f(); }",
+            .body = "g();",
+        },
+        .{
+            .name = "gen fn annexB block fn",
+            .setup = "function* g() { { function f() { return 1; } } yield f(); }",
+            .body = "r += g().next().value;",
+        },
+        .{
+            .name = "async fn await using sync dispose",
+            .setup = "async function g() { await using x = { [Symbol.asyncDispose]() {} }; return 1; }",
+            .body = "g();",
+        },
+        .{
+            .name = "async fn await using async dispose",
+            .setup = "async function g() { await using x = { [Symbol.asyncDispose]() { return Promise.resolve(); } }; return 1; }",
+            .body = "g();",
+        },
+        .{
+            .name = "async fn await using throw+suppress",
+            .setup = "async function g() { await using x = { [Symbol.asyncDispose]() { return Promise.reject(1); } }; throw 2; }",
+            .body = "g().catch(function(){});",
+        },
+        .{
+            .name = "async gen await using async dispose",
+            .setup = "async function* g() { await using x = { [Symbol.asyncDispose]() { return Promise.resolve(); } }; yield 1; }",
+            .body = "var it = g(); it.next(); it.next();",
+        },
+        .{
+            .name = "computed symbol property (Interpreter.symbols)",
+            .setup = "",
+            .body = "var o = { [Symbol.asyncDispose]: 1 };",
+        },
+        .{
+            .name = "labeled loop (Interpreter.current_labels)",
+            .setup = "",
+            .body = "outer: for (var j = 0; j < 2; ++j) { break outer; }",
+        },
+        .{
+            .name = "strict eval tail call (Interpreter.tree_tail_args)",
+            .setup = "'use strict'; function t(n, a) { if (false) eval(''); if (n <= 0) return a; return t(n - 1, a + 1); }",
+            .body = "r += t(3, 0);",
+        },
+        .{
+            .name = "computed numeric key (toPropertyKeyValue)",
+            .setup = "var k = 123456;",
+            .body = "var o = { [k]() {} };",
+        },
+    };
+
+    for ([_]interp.BytecodeExecutionMode{ .tree_walker, .required }) |mode| {
+        for (cases) |c| {
+            const ctx = try Context.createWith(allocator, .{ .enable_gc = true, .enable_jit = false, .heap_limit_bytes = 64 * 1024 * 1024 });
+            defer ctx.destroy();
+            ctx.bytecode_execution_mode = mode;
+            const src = try std.fmt.allocPrint(allocator,
+                \\var r = 0;
+                \\{s}
+                \\function round(count) {{ for (var i = 0; i < count; ++i) {{ {s} }} return r; }}
+                \\function frame() {{ return round(10); }}
+                \\frame.bind(null);
+            , .{ c.setup, c.body });
+            defer allocator.free(src);
+            const frame = try ctx.evaluateProtected(src);
+            defer std.debug.assert(ctx.unprotectValue(frame));
+            var used_after_warmup: usize = 0;
+            for (0..15) |call| {
+                if (call == 5) {
+                    ctx.collectGarbage();
+                    used_after_warmup = ctx.arena_state.queryUsed();
+                }
+                const res = try ctx.callProtected(frame, null, &.{});
+                defer std.debug.assert(ctx.unprotectValue(res));
+            }
+            ctx.collectGarbage();
+            const used_after = ctx.arena_state.queryUsed();
+            std.testing.expectEqual(used_after_warmup, used_after) catch |err| {
+                std.debug.print("vm/interp arena grew during {s} ({s}): before={d}, after={d}, delta={d}\n", .{
+                    c.name,
+                    @tagName(mode),
+                    used_after_warmup,
+                    used_after,
+                    used_after - used_after_warmup,
+                });
+                return err;
+            };
+        }
+    }
+
+    // Threaded contexts use private per-interpreter activation pools
+    // (`vm_activation_pool == null`); verify repeated calls with deep recursion,
+    // >8 sloppy args, and deferred rest args reclaim private Activation storage
+    // on Interpreter.deinit() with zero Context arena growth.
+    {
+        const ctx = try Context.createWith(allocator, .{ .enable_gc = true, .enable_jit = false, .enable_threads = true });
+        defer ctx.destroy();
+        ctx.bytecode_execution_mode = .required;
+        _ = try ctx.evaluate(
+            \\function rec(n) { return n <= 0 ? 0 : 1 + rec(n - 1); }
+            \\function wide(a, b, c, d, e, f, g, h, i, j) { return a + j; }
+            \\function restFn(a = 1, ...xs) { return a + xs.length; }
+            \\function driver() { return rec(24) + wide(1,2,3,4,5,6,7,8,9,10) + restFn(undefined, 1, 2, 3, 4); }
+        );
+        const driver_val = ctx.global_object.getOwn("driver").?;
+        var used_after_warmup: usize = 0;
+        for (0..15) |call| {
+            if (call == 5) {
+                ctx.collectGarbage();
+                used_after_warmup = ctx.arena_state.queryUsed();
+            }
+            const gc_saved = gc_mod.setActiveContext(ctx);
+            defer gc_mod.restoreActiveContext(gc_saved);
+            const sa_saved = strcell.setActiveArena(ctx.arena());
+            defer _ = strcell.setActiveArena(sa_saved);
+            var machine = ctx.interpreter();
+            try ctx.pushActiveInterpreter(&machine);
+            defer ctx.popActiveInterpreter(&machine);
+            const res = try machine.callValueWithThis(driver_val, &.{}, Value.undef());
+            try std.testing.expectEqual(@as(f64, 40), res.asNum());
+        }
+        ctx.collectGarbage();
+        const used_after = ctx.arena_state.queryUsed();
+        try std.testing.expectEqual(used_after_warmup, used_after);
     }
 }

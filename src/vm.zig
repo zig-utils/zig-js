@@ -400,6 +400,30 @@ pub const Exec = struct {
     /// distinguishes a pending empty tail from an activation with no deferred
     /// rest work; `gc.zig` traces and relocates every retained Value.
     parameter_rest_arguments: ?[]Value = null,
+    /// Optional reclaimable allocator for invocation-local buffers (`vm.run()`
+    /// and private per-interpreter activations when `vm_activation_pool == null`).
+    /// Freed via `deinitTemp` on return / `Interpreter.deinit`.
+    temp_allocator: ?std.mem.Allocator = null,
+
+    fn deinitTemp(self: *Exec) void {
+        const alloc = self.temp_allocator orelse return;
+        self.stack.deinit(alloc);
+        self.stack = .empty;
+        self.handlers.deinit(alloc);
+        self.handlers = .empty;
+        if (self.scratch.len > 0) {
+            alloc.free(self.scratch);
+            self.scratch = &.{};
+        }
+        if (self.binding_references.len > 0) {
+            alloc.free(self.binding_references);
+            self.binding_references = &.{};
+        }
+        if (self.annex_b_enabled.len > 0) {
+            alloc.free(self.annex_b_enabled);
+            self.annex_b_enabled = &.{};
+        }
+    }
 };
 
 /// A live try handler: where to resume on a throw and the operand-stack depth
@@ -498,7 +522,7 @@ fn completionKindBelowTop(stack: *const OperandStack) ?Completion {
 /// re-propagates it. Returns the finally's PC, or null if none remains (the
 /// caller performs the terminal action: return / jump-to-target / re-throw).
 fn unwindToFinally(vm: *Interpreter, gen: ?*Generator, exec: *Exec, cval: Value, kind: Completion) !?u32 {
-    const stack_alloc = generatorStackAllocator(vm, gen);
+    const stack_alloc = generatorStackAllocator(vm, gen, exec);
     while (exec.handlers.items.len > 0) {
         const h = exec.handlers.pop().?;
         restoreHandlerEnvironment(vm, gen, exec, h);
@@ -521,7 +545,7 @@ fn unwindToFinally(vm: *Interpreter, gen: ?*Generator, exec: *Exec, cval: Value,
 /// can resume the same bounded unwind. Returns the finally's PC, or null once
 /// every counted handler is gone.
 fn unwindHandlersBounded(vm: *Interpreter, gen: ?*Generator, exec: *Exec, target_pc: u32, kind: Completion, remaining_in: u32) !?u32 {
-    const stack_alloc = generatorStackAllocator(vm, gen);
+    const stack_alloc = generatorStackAllocator(vm, gen, exec);
     var remaining = remaining_in;
     while (remaining > 0 and exec.handlers.items.len > 0) {
         const h = exec.handlers.pop().?;
@@ -564,6 +588,7 @@ pub const Generator = struct {
         requests: bool = false,
         scratch: bool = false,
         binding_references: bool = false,
+        annex_b_enabled: bool = false,
     };
 
     backing_allocator: ?std.mem.Allocator = null,
@@ -734,6 +759,10 @@ pub const Generator = struct {
 
     pub fn bindingReferencesAllocator(self: *Generator, fallback: std.mem.Allocator) std.mem.Allocator {
         return self.backingFor(fallback, "binding_references");
+    }
+
+    pub fn annexBEnabledAllocator(self: *Generator, fallback: std.mem.Allocator) std.mem.Allocator {
+        return self.backingFor(fallback, "annex_b_enabled");
     }
 
     pub fn requestsAllocator(self: *Generator, fallback: std.mem.Allocator) std.mem.Allocator {
@@ -5517,7 +5546,7 @@ fn nativeOperationDispatch(frame: *jit.NativeFrame, operation_id: u32) callconv(
             else => {},
         }
         const instruction = bc.Inst{ .op = op, .a = descriptor.operand_a, .b = descriptor.operand_b };
-        const loaded = executeEnvironmentBinding(vm, active, chunk, instruction, if (inputs.len == 1) Value.fromRawBits(inputs[0]) else Value.undef()) catch |err|
+        const loaded = executeEnvironmentBinding(vm, active, null, chunk, instruction, if (inputs.len == 1) Value.fromRawBits(inputs[0]) else Value.undef()) catch |err|
             return finishNativeOperation(frame, vm, operation_id, err);
         frame.operation_base_bits = loaded.with_base.rawBits();
         return finishNativeOperation(frame, vm, operation_id, loaded.value);
@@ -5828,12 +5857,12 @@ fn nativeMovingSafepoint(frame: *jit.NativeFrame) callconv(.c) void {
     vm.serviceGcSafepoint();
 }
 
-fn generatorStackAllocator(vm: *Interpreter, gen: ?*Generator) std.mem.Allocator {
-    return if (gen) |g| g.stackAllocator(vm.arena) else vm.arena;
+fn generatorStackAllocator(vm: *Interpreter, gen: ?*Generator, exec: *const Exec) std.mem.Allocator {
+    return if (gen) |g| g.stackAllocator(vm.arena) else exec.temp_allocator orelse vm.arena;
 }
 
-fn generatorHandlersAllocator(vm: *Interpreter, gen: ?*Generator) std.mem.Allocator {
-    return if (gen) |g| g.handlersAllocator(vm.arena) else vm.arena;
+fn generatorHandlersAllocator(vm: *Interpreter, gen: ?*Generator, exec: *const Exec) std.mem.Allocator {
+    return if (gen) |g| g.handlersAllocator(vm.arena) else exec.temp_allocator orelse vm.arena;
 }
 
 fn optimizerProfileKind(observed: Value) jit.ProfileValueKind {
@@ -7917,7 +7946,8 @@ pub fn run(vm: *Interpreter, chunk: *Chunk, frame: ?*Frame) EvalError!Value {
             if (execution) |*lease| lease.release();
         }
     }
-    var exec = Exec{};
+    var exec = Exec{ .temp_allocator = vm.gc_root_allocator };
+    defer exec.deinitTemp();
     // This entry cannot suspend. An escaping throw/OOM may bypass lexical
     // exit bytecodes, but must not leave the host in an inner environment.
     // Follow the live, GC-updated chain; cleanup requires no saved raw pointer
@@ -8693,10 +8723,14 @@ fn tryRunNativeDirectCallMode(vm: *Interpreter, func: *Function, args: []const V
 fn ensureBindingReferenceStorage(vm: *Interpreter, exec: *Exec, chunk: *const Chunk, gen: ?*Generator) EvalError!void {
     const count = chunk.binding_reference_plans.items.len;
     if (count == 0 or exec.binding_references.len >= count) return;
-    const alloc = if (gen) |g| g.bindingReferencesAllocator(vm.arena) else vm.arena;
+    const alloc = if (gen) |g| g.bindingReferencesAllocator(vm.arena) else exec.temp_allocator orelse vm.arena;
     const references = try alloc.alloc(interp.BindingReference, count);
-    if (gen != null and exec.binding_references.len > 0 and gen.?.backing_allocator != null) {
-        alloc.free(exec.binding_references);
+    if (exec.binding_references.len > 0) {
+        if (gen) |g| {
+            if (g.backing_allocator != null) alloc.free(exec.binding_references);
+        } else if (exec.temp_allocator) |ta| {
+            ta.free(exec.binding_references);
+        }
     }
     @memset(references, .empty);
     exec.binding_references = references;
@@ -8813,10 +8847,14 @@ fn execLoop(vm: *Interpreter, exec: *Exec, chunk: *Chunk, frame: ?*Frame, gen: ?
     // existing array, and a fresh Exec (recursive/nested/parallel program run)
     // gets its own, so slots stay invocation-local.
     if (chunk.scratch_count > 0 and exec.scratch.len < chunk.scratch_count) {
-        const alloc = if (gen) |g| g.scratchAllocator(vm.arena) else vm.arena;
+        const alloc = if (gen) |g| g.scratchAllocator(vm.arena) else exec.temp_allocator orelse vm.arena;
         const scratch = try alloc.alloc(Value, chunk.scratch_count);
-        if (gen != null and exec.scratch.len > 0 and gen.?.backing_allocator != null) {
-            alloc.free(exec.scratch);
+        if (exec.scratch.len > 0) {
+            if (gen) |g| {
+                if (g.backing_allocator != null) alloc.free(exec.scratch);
+            } else if (exec.temp_allocator) |ta| {
+                ta.free(exec.scratch);
+            }
         }
         @memset(scratch, Value.undef());
         exec.scratch = scratch;
@@ -8837,7 +8875,7 @@ fn execLoop(vm: *Interpreter, exec: *Exec, chunk: *Chunk, frame: ?*Frame, gen: ?
             // reserved error as `error.OutOfMemory` (Context.escapedHostError).
             const abrupt = if (exec.handlers.items.len > 0) vm.catchableOutOfMemory(e) else e;
             if (abrupt == error.Throw and exec.handlers.items.len > 0) {
-                const stack_alloc = generatorStackAllocator(vm, gen);
+                const stack_alloc = generatorStackAllocator(vm, gen, exec);
                 const h = exec.handlers.pop().?;
                 restoreHandlerEnvironment(vm, gen, exec, h);
                 exec.stack.shrinkRetainingCapacity(h.stack_depth);
@@ -9069,6 +9107,7 @@ fn executeLocalBinding(vm: *Interpreter, frame: *Frame, chunk: *const Chunk, ins
 fn executeEnvironmentBinding(
     vm: *Interpreter,
     exec: *Exec,
+    gen: ?*Generator,
     chunk: *const Chunk,
     inst: bc.Inst,
     stored: Value,
@@ -9095,9 +9134,22 @@ fn executeEnvironmentBinding(
         },
         .init_declarations => {
             const plan = chunk.environment_declarations;
-            exec.annex_b_enabled = try vm.arena.alloc(bool, plan.annex_b.len);
-            @memset(exec.annex_b_enabled, false);
-            try vm.instantiateEnvironmentDeclarations(plan, exec.annex_b_enabled);
+            if (plan.annex_b.len > 0) {
+                if (exec.annex_b_enabled.len < plan.annex_b.len) {
+                    const alloc = if (gen) |g| g.annexBEnabledAllocator(vm.arena) else exec.temp_allocator orelse vm.arena;
+                    const enabled = try alloc.alloc(bool, plan.annex_b.len);
+                    if (exec.annex_b_enabled.len > 0) {
+                        if (gen) |g| {
+                            if (g.backing_allocator != null) alloc.free(exec.annex_b_enabled);
+                        } else if (exec.temp_allocator) |ta| {
+                            ta.free(exec.annex_b_enabled);
+                        }
+                    }
+                    exec.annex_b_enabled = enabled;
+                }
+                @memset(exec.annex_b_enabled[0..plan.annex_b.len], false);
+            }
+            try vm.instantiateEnvironmentDeclarations(plan, exec.annex_b_enabled[0..plan.annex_b.len]);
         },
         .copy_annex_b => if (exec.annex_b_enabled[inst.a]) try vm.copyAnnexBEnvironmentBinding(chunk.environment_declarations.annex_b[inst.a].name),
         .resolve_binding_ref => {
@@ -9320,8 +9372,8 @@ fn runChunk(
 ) EvalError!Value {
     @setEvalBranchQuota(10_000);
     const stack = &exec.stack;
-    const stack_alloc = generatorStackAllocator(vm, gen);
-    const handlers_alloc = generatorHandlersAllocator(vm, gen);
+    const stack_alloc = generatorStackAllocator(vm, gen, exec);
+    const handlers_alloc = generatorHandlersAllocator(vm, gen, exec);
     var acc: Value = exec.acc;
     var ip: usize = exec.ip;
     const code = chunk.code.items;
@@ -9428,15 +9480,15 @@ fn runChunk(
                 continue :sw inst.op;
             },
             .load_local_mapped => try stack.append(stack_alloc, try executeLocalBinding(vm, frame.?, chunk, inst.*, Value.undef(), parallel_sync)),
-            .load_var_or_undef => try stack.append(stack_alloc, (try executeEnvironmentBinding(vm, exec, chunk, inst.*, Value.undef())).value),
+            .load_var_or_undef => try stack.append(stack_alloc, (try executeEnvironmentBinding(vm, exec, gen, chunk, inst.*, Value.undef())).value),
             .store_var => {
-                _ = try executeEnvironmentBinding(vm, exec, chunk, inst.*, stack.items[stack.items.len - 1]);
+                _ = try executeEnvironmentBinding(vm, exec, gen, chunk, inst.*, stack.items[stack.items.len - 1]);
             },
             .init_declarations, .copy_annex_b => {
-                _ = try executeEnvironmentBinding(vm, exec, chunk, inst.*, Value.undef());
+                _ = try executeEnvironmentBinding(vm, exec, gen, chunk, inst.*, Value.undef());
             },
             .def_var, .def_lex => {
-                _ = try executeEnvironmentBinding(vm, exec, chunk, inst.*, stack.pop().?);
+                _ = try executeEnvironmentBinding(vm, exec, gen, chunk, inst.*, stack.pop().?);
             },
             .bind_pattern => {
                 // Reuse the tree-walker's destructuring over the live env (a=pattern
@@ -9446,15 +9498,15 @@ fn runChunk(
                 try vm.bindPatternVM(pat, v, inst.b);
             },
             .resolve_binding_ref, .clear_binding_ref => {
-                _ = try executeEnvironmentBinding(vm, exec, chunk, inst.*, Value.undef());
+                _ = try executeEnvironmentBinding(vm, exec, gen, chunk, inst.*, Value.undef());
             },
             .load_binding_ref => {
-                const loaded = try executeEnvironmentBinding(vm, exec, chunk, inst.*, Value.undef());
+                const loaded = try executeEnvironmentBinding(vm, exec, gen, chunk, inst.*, Value.undef());
                 if (inst.b & bc.binding_ref_load_with_base != 0) try stack.append(stack_alloc, loaded.with_base);
                 try stack.append(stack_alloc, loaded.value);
             },
             .store_binding_ref => {
-                _ = try executeEnvironmentBinding(vm, exec, chunk, inst.*, stack.pop().?);
+                _ = try executeEnvironmentBinding(vm, exec, gen, chunk, inst.*, stack.pop().?);
             },
 
             .init_local_lexical => {
@@ -11944,8 +11996,23 @@ const AsyncDisposeCompletion = struct {
     index: usize,
     pending: ?Value,
     result_value: Value,
+    refs: std.atomic.Value(usize) = .init(0),
+    gc_owned: bool = false,
 
     const Values = struct { pending: ?Value, result: Value };
+
+    fn retain(self: *AsyncDisposeCompletion) void {
+        if (!self.gc_owned) return;
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    fn release(self: *AsyncDisposeCompletion, allocator: std.mem.Allocator) void {
+        if (!self.gc_owned) return;
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            if (self.disposables.len > 0) allocator.free(self.disposables);
+            allocator.destroy(self);
+        }
+    }
 
     fn lockState(self: *AsyncDisposeCompletion) void {
         var spins: usize = 0;
@@ -11997,6 +12064,8 @@ fn asyncDisposeResumeFulfilled(ctx: *anyopaque, this: Value, args: []const Value
     _ = args;
     const vm: *Interpreter = @ptrCast(@alignCast(ctx));
     const state: *AsyncDisposeCompletion = @ptrCast(@alignCast(vm.active_native.?.private_data.?));
+    state.retain();
+    defer state.release(gc_mod.temporaryAllocator(vm.arena));
     state.gen.retainAsyncAddress();
     defer state.gen.releaseAsyncAddress();
     var active_generator_root: interp.ActiveGeneratorRoot = undefined;
@@ -12012,6 +12081,8 @@ fn asyncDisposeResumeRejected(ctx: *anyopaque, this: Value, args: []const Value)
     _ = this;
     const vm: *Interpreter = @ptrCast(@alignCast(ctx));
     const state: *AsyncDisposeCompletion = @ptrCast(@alignCast(vm.active_native.?.private_data.?));
+    state.retain();
+    defer state.release(gc_mod.temporaryAllocator(vm.arena));
     state.gen.retainAsyncAddress();
     defer state.gen.releaseAsyncAddress();
     var active_generator_root: interp.ActiveGeneratorRoot = undefined;
@@ -12051,14 +12122,24 @@ fn scheduleAsyncDisposeContinuation(vm: *Interpreter, state: *AsyncDisposeComple
     const current_result = vm.tempRoot(roots + 2, snapshot.result);
     state.publishValues(current_pending, current_result);
     const onf = try gc_mod.allocObj(vm.arena);
-    onf.* = .{ .native = asyncDisposeResumeFulfilled, .private_data = @ptrCast(state) };
+    state.retain();
+    onf.* = .{
+        .native = asyncDisposeResumeFulfilled,
+        .private_data = @ptrCast(state),
+        .private_data_tag = if (state.gc_owned) .owned_native_payload else .none,
+    };
     vm.setTempRoot(roots + 3, Value.obj(onf));
     state.publishValues(
         if (snapshot.pending) |value_v| vm.tempRoot(roots + 1, value_v) else null,
         vm.tempRoot(roots + 2, snapshot.result),
     );
     const onr = try gc_mod.allocObj(vm.arena);
-    onr.* = .{ .native = asyncDisposeResumeRejected, .private_data = @ptrCast(state) };
+    state.retain();
+    onr.* = .{
+        .native = asyncDisposeResumeRejected,
+        .private_data = @ptrCast(state),
+        .private_data_tag = if (state.gc_owned) .owned_native_payload else .none,
+    };
     vm.setTempRoot(roots + 4, Value.obj(onr));
     const wrapped_promise: *promise.Promise = @ptrCast(@alignCast(vm.tempRoot(roots + 5, wrapped).asObj().promiseData().?));
     _ = try promise.then(
@@ -12188,16 +12269,22 @@ fn completeAsyncWithDisposal(vm: *Interpreter, g: *Generator, result_value: Valu
         vm.setTempRoot(roots + 1, combined_pending.?);
     }
     const disposable_count = g.env.disposables.items.len;
-    const disposables = try vm.arena.alloc(interp.Disposable, disposable_count);
-    std.mem.copyForwards(interp.Disposable, disposables, g.env.disposables.items);
-    const state = try vm.arena.create(AsyncDisposeCompletion);
+    const alloc = gc_mod.temporaryAllocator(vm.arena);
+    const gc_owned = gc_mod.allocationsAreManaged();
+    const disposables: []interp.Disposable = if (disposable_count > 0) try alloc.alloc(interp.Disposable, disposable_count) else &.{};
+    errdefer if (gc_owned and disposables.len > 0) alloc.free(disposables);
+    if (disposable_count > 0) std.mem.copyForwards(interp.Disposable, disposables, g.env.disposables.items);
+    const state = try alloc.create(AsyncDisposeCompletion);
     state.* = .{
         .gen = g,
         .disposables = disposables,
         .index = disposable_count,
         .pending = if (combined_pending) |value_v| vm.tempRoot(roots + 1, value_v) else null,
         .result_value = vm.tempRoot(roots, result_value),
+        .refs = .init(1),
+        .gc_owned = gc_owned,
     };
+    defer state.release(alloc);
     clearDisposables(g.env);
     try continueAsyncDisposal(vm, state, null);
 }
@@ -12982,6 +13069,18 @@ pub fn relocateNativePrivateData(o: *value.Object, v: anytype) void {
         nf == agDoneReturnFulfill or nf == agDoneReturnReject)
     {
         gc_relocation.rewriteOptionalSlot(v, anyopaque, &o.private_data);
+    }
+}
+
+pub fn finalizeNativePrivateData(o: *value.Object, gpa: std.mem.Allocator) void {
+    if (o.private_data_tag != .owned_native_payload) return;
+    const nf = o.native orelse return;
+    const pd = o.private_data orelse return;
+    if (nf == asyncDisposeResumeFulfilled or nf == asyncDisposeResumeRejected) {
+        const state: *AsyncDisposeCompletion = @ptrCast(@alignCast(pd));
+        o.private_data = null;
+        o.private_data_tag = .none;
+        state.release(gpa);
     }
 }
 
@@ -14321,6 +14420,20 @@ pub fn trimActivationPoolFrames(first: ?*anyopaque) void {
     }
 }
 
+pub fn deinitPrivateActivationPool(first: ?*anyopaque) void {
+    var next = first;
+    while (next) |raw| {
+        const act: *Activation = @ptrCast(@alignCast(raw));
+        next = act.next_free;
+        if (act.exec.temp_allocator) |alloc| {
+            act.exec.deinitTemp();
+            if (act.legacy_argument_storage.len > 0) alloc.free(act.legacy_argument_storage);
+            if (act.rest_argument_storage.len > 0) alloc.free(act.rest_argument_storage);
+            alloc.destroy(act);
+        }
+    }
+}
+
 fn acquireActivation(vm: *Interpreter, local_count: usize, root: *Exec) EvalError!*Activation {
     const pool = activationPool(vm);
     if (pool.*) |raw| {
@@ -14342,11 +14455,16 @@ fn acquireActivation(vm: *Interpreter, local_count: usize, root: *Exec) EvalErro
         return act;
     }
 
-    // Allocate arena metadata before the managed cell. Publish the initialized
-    // cell through the already registered provisional Exec before any later
-    // allocation can invoke recovery.
-    const act = try vm.arena.create(Activation);
+    // Allocate activation metadata before the managed cell. Publish the
+    // initialized cell through the already registered provisional Exec before
+    // any later allocation can invoke recovery. Private per-interpreter pools
+    // (thread-capable / parallel contexts where `vm_activation_pool == null`)
+    // use `gc_root_allocator` so `Interpreter.deinit` reclaims them instead of
+    // stranding one activation per evaluation in the Context arena.
+    const private_temp_alloc = if (vm.vm_activation_pool == null) vm.gc_root_allocator else null;
+    const act = try (private_temp_alloc orelse vm.arena).create(Activation);
     act.* = .{
+        .exec = .{ .temp_allocator = private_temp_alloc },
         .chunk = undefined,
         .frame = null,
         .slot_storage = &.{},
@@ -14545,8 +14663,12 @@ fn buildActivation(vm: *Interpreter, func: *Function, fchunk: *Chunk, args: []co
             const retained = if (args.len <= act.legacy_inline_arguments.len)
                 act.legacy_inline_arguments[0..args.len]
             else retained: {
-                if (act.legacy_argument_storage.len < args.len)
-                    act.legacy_argument_storage = try vm.arena.alloc(Value, args.len);
+                if (act.legacy_argument_storage.len < args.len) {
+                    const storage_alloc = act.exec.temp_allocator orelse vm.arena;
+                    const grown = try storage_alloc.alloc(Value, args.len);
+                    if (act.exec.temp_allocator) |ta| if (act.legacy_argument_storage.len > 0) ta.free(act.legacy_argument_storage);
+                    act.legacy_argument_storage = grown;
+                }
                 break :retained act.legacy_argument_storage[0..args.len];
             };
             @memcpy(retained, args);
@@ -14714,7 +14836,10 @@ fn buildActivation(vm: *Interpreter, func: *Function, fchunk: *Chunk, args: []co
         const argument_start = @min(layout.index, args.len);
         const argument_count = args.len - argument_start;
         if (act.rest_argument_storage.len < argument_count) {
-            act.rest_argument_storage = try vm.arena.alloc(Value, argument_count);
+            const storage_alloc = act.exec.temp_allocator orelse vm.arena;
+            const grown = try storage_alloc.alloc(Value, argument_count);
+            if (act.exec.temp_allocator) |ta| if (act.rest_argument_storage.len > 0) ta.free(act.rest_argument_storage);
+            act.rest_argument_storage = grown;
         }
         const retained = act.rest_argument_storage[0..argument_count];
         @memcpy(retained, args[argument_start..]);

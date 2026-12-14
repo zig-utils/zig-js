@@ -7268,7 +7268,7 @@ pub const Interpreter = struct {
             .labeled_stmt => |l| blk: {
                 const saved_labels_len = self.current_labels.items.len;
                 const saved_labels_consumed = self.labels_consumed;
-                if (try self.labeledStatementTargetsIteration(l.body)) try self.current_labels.append(self.arena, l.label);
+                if (try self.labeledStatementTargetsIteration(l.body)) try self.current_labels.append(self.gcRootAllocator(), l.label);
                 defer {
                     self.current_labels.items.len = saved_labels_len;
                     self.labels_consumed = saved_labels_consumed;
@@ -11267,7 +11267,7 @@ pub const Interpreter = struct {
 
     fn holdPendingTailArgs(self: *Interpreter, args: []const Value) EvalError![]const Value {
         self.tree_tail_args.clearRetainingCapacity();
-        try self.tree_tail_args.appendSlice(self.arena, args);
+        try self.tree_tail_args.appendSlice(self.gcRootAllocator(), args);
         return self.tree_tail_args.items;
     }
 
@@ -13381,8 +13381,10 @@ pub const Interpreter = struct {
         else
             k;
         if (primitive.isObject() and primitive.asObj().is_symbol) return primitive;
-        if (primitive.isString()) return try Value.strAlloc(self.arena, try primitive.asWtf8(self.arena));
-        return try Value.strAlloc(self.arena, try primitive.toString(self.arena));
+        var scratch = self.stringScratch();
+        defer scratch.deinit();
+        if (primitive.isString()) return try Value.strAlloc(self.arena, try primitive.asWtf8(scratch.allocator()));
+        return try Value.strAlloc(self.arena, try primitive.toString(scratch.allocator()));
     }
 
     pub fn keyOfIn(self: *Interpreter, allocator: std.mem.Allocator, k: Value) EvalError![]const u8 {
@@ -13416,7 +13418,7 @@ pub const Interpreter = struct {
     fn cacheSymbol(self: *Interpreter, key: []const u8, symbol: *value.Object) std.mem.Allocator.Error!void {
         const hash_context = self.symbol_index_hash_context orelse
             SymbolIndexHashContext{ .seed = try self.root_shape.deriveSecureHashSeed() };
-        try self.symbols.putContext(self.arena, key, symbol, hash_context);
+        try self.symbols.putContext(self.gcRootAllocator(), key, symbol, hash_context);
         if (self.symbol_index_hash_context == null) self.symbol_index_hash_context = hash_context;
     }
 
@@ -13428,18 +13430,22 @@ pub const Interpreter = struct {
     /// that key back into this Symbol. A symbol whose key is never requested
     /// is registered nowhere and is reclaimed like any other value (#1139).
     pub fn registerSymbol(self: *Interpreter, sym: *value.Object) std.mem.Allocator.Error![]const u8 {
+        const key = sym.symbolKey();
+        if (self.cachedSymbol(key) != null) return key;
         // The returned bytes live in the symbol's own sidecar, so they are
         // only handed out once something keeps the symbol alive: a failed
         // registration is an allocation failure for the caller, never a key
         // whose symbol can be collected underneath it.
-        try self.cacheSymbol(sym.symbolKey(), sym);
         if (self.symbolIdentityRegistry()) |symbol_registry| {
             var snapshot = OwnKeySnapshot.init(self);
             defer snapshot.deinit();
-            const storage_key = try std.fmt.allocPrint(snapshot.arena.allocator(), "\x00r{s}", .{sym.symbolKey()});
-            try symbol_registry.setOwn(self.arena, self.root_shape, storage_key, Value.obj(sym));
+            const storage_key = try std.fmt.allocPrint(snapshot.arena.allocator(), "\x00r{s}", .{key});
+            if (symbol_registry.getOwn(storage_key) == null) {
+                try symbol_registry.setOwn(self.arena, self.root_shape, storage_key, Value.obj(sym));
+            }
         }
-        return sym.symbolKey();
+        try self.cacheSymbol(key, sym);
+        return key;
     }
 
     fn symbolRegistryStorageKey(_: *Interpreter, allocator: std.mem.Allocator, key: []const u8) EvalError![]const u8 {
@@ -15224,6 +15230,17 @@ pub const Interpreter = struct {
                 const roots = &@field(self, field);
                 roots.deinit(allocator);
                 roots.* = .empty;
+            }
+            self.symbols.deinit(allocator);
+            self.symbols = .empty;
+            self.symbol_index_hash_context = null;
+            self.current_labels.deinit(allocator);
+            self.current_labels = .empty;
+            self.tree_tail_args.deinit(allocator);
+            self.tree_tail_args = .empty;
+            if (self.vm_activation_free) |private_pool| {
+                vm.deinitPrivateActivationPool(private_pool);
+                self.vm_activation_free = null;
             }
         }
         if (self.array_join_active) |active| {
@@ -26963,27 +26980,35 @@ pub fn finalizeNativePrivateData(o: *value.Object, gpa: std.mem.Allocator) void 
         return;
     }
     if (o.private_data_tag == .owned_native_payload) {
-        o.private_data = null;
-        o.private_data_tag = .none;
         const nf = o.native orelse return;
         if (nf == srWrappedCallFn) {
+            o.private_data = null;
+            o.private_data_tag = .none;
             gpa.destroy(@as(*SrWrappedData, @ptrCast(@alignCast(pd))));
             return;
         }
         if (nf == finallyReactionFn or nf == finallyThunkFn) {
+            o.private_data = null;
+            o.private_data_tag = .none;
             gpa.destroy(@as(*FinallyData, @ptrCast(@alignCast(pd))));
             return;
         }
         if (nf == capabilityExecutorFn) {
+            o.private_data = null;
+            o.private_data_tag = .none;
             gpa.destroy(@as(*CapCapture, @ptrCast(@alignCast(pd))));
             return;
         }
         if (nf == asyncFromSyncFulfillFn or nf == asyncFromSyncRejectFn) {
+            o.private_data = null;
+            o.private_data_tag = .none;
             const data: *AsyncFromSyncData = @ptrCast(@alignCast(pd));
             if (data.refs.fetchSub(1, .acq_rel) == 1) gpa.destroy(data);
             return;
         }
         if (nf == combineElemFn) {
+            o.private_data = null;
+            o.private_data_tag = .none;
             const elem: *promise.Elem = @ptrCast(@alignCast(pd));
             elem.already.release(gpa);
             elem.combine.release(gpa);
@@ -26991,6 +27016,8 @@ pub fn finalizeNativePrivateData(o: *value.Object, gpa: std.mem.Allocator) void 
             return;
         }
         if (nf == Interpreter.dynamicImportJobFn) {
+            o.private_data = null;
+            o.private_data_tag = .none;
             const job: *Interpreter.DynamicImportJob = @ptrCast(@alignCast(pd));
             if (job.specifier_owned) gpa.free(job.specifier);
             gpa.destroy(job);

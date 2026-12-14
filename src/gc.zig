@@ -2770,6 +2770,11 @@ fn finalizeGenerator(g: *vm.Generator, a: std.mem.Allocator, live: *usize) void 
         g.exec.binding_references = &.{};
         released += 1;
     }
+    if (flags.annex_b_enabled) {
+        if (g.exec.annex_b_enabled.len > 0) a.free(g.exec.annex_b_enabled);
+        g.exec.annex_b_enabled = &.{};
+        released += 1;
+    }
     if (released > 0) {
         _ = @atomicRmw(usize, live, .Sub, released, .monotonic);
     }
@@ -5039,6 +5044,7 @@ pub const Binding = struct {
                 if (o.private_data != null) {
                     jsthread.finalizeNativePrivateData(o, ctx.gpa);
                     interp.finalizeNativePrivateData(o, ctx.gpa);
+                    vm.finalizeNativePrivateData(o, ctx.gpa);
                 }
                 if (o.wasmGcReference()) |state| {
                     if (state.root) |root| if (state.release) |release| release(root, o);
