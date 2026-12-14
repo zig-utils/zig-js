@@ -12,6 +12,7 @@ pub const baseline = @import("wasm/baseline.zig");
 pub const baseline_x86_64 = @import("wasm/baseline_x86_64.zig");
 pub const aot = @import("wasm/aot.zig");
 pub const fuzz = @import("wasm/fuzz.zig");
+pub const soak = @import("wasm/soak.zig");
 
 test {
     _ = types;
@@ -22,4 +23,5 @@ test {
     _ = baseline_x86_64;
     _ = aot;
     _ = fuzz;
+    _ = soak;
 }
