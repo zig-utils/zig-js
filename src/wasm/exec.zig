@@ -1955,6 +1955,187 @@ const NativeCheckpointBridge = struct {
     }
 };
 
+threadlocal var active_native_call_depth: u32 = 0;
+
+const NativeExecBridge = struct {
+    inst: *Instance,
+    store: *baseline.Store,
+    mem0_usable: bool,
+    diag: *types.Diagnostic,
+    roots: *js_value.WasmExecutionRoots,
+    pending_err: ?ExecError = null,
+
+    fn refreshMem0(self: *const NativeExecBridge, ctx: *baseline.RuntimeContext) void {
+        if (self.mem0_usable) {
+            const data = self.inst.mems[0].bytes();
+            ctx.mem0_base = data.ptr;
+            ctx.mem0_len = data.len;
+        }
+    }
+
+    fn runtimeMemoryGrow(ctx: *baseline.RuntimeContext, delta_pages: u32) callconv(.c) u32 {
+        const self: *NativeExecBridge = @ptrCast(@alignCast(ctx.exec_bridge.?));
+        if (self.inst.root_hooks) |hooks| {
+            hooks.checkpoint(hooks.ctx, self.roots);
+        }
+        const old_pages = memoryGrowAddressed(self.inst.mems[0], delta_pages);
+        self.refreshMem0(ctx);
+        return if (old_pages) |p| @truncate(p) else 0xffff_ffff;
+    }
+
+    fn runtimeMemoryCopy(ctx: *baseline.RuntimeContext, dst: u32, src: u32, count: u32) callconv(.c) u32 {
+        const self: *NativeExecBridge = @ptrCast(@alignCast(ctx.exec_bridge.?));
+        const mem = self.inst.mems[0];
+        const len = mem.bytes().len;
+        const src_range = checkedRange(src, count, len) orelse
+            return @intFromEnum(baseline.TrapCode.out_of_bounds_memory_access);
+        const dst_range = checkedRange(dst, count, len) orelse
+            return @intFromEnum(baseline.TrapCode.out_of_bounds_memory_access);
+        copyMemoryUnordered(mem, dst_range.start, mem, src_range.start, dst_range.end - dst_range.start);
+        return @intFromEnum(baseline.TrapCode.ok);
+    }
+
+    fn runtimeMemoryFill(ctx: *baseline.RuntimeContext, dst: u32, val: u32, count: u32) callconv(.c) u32 {
+        const self: *NativeExecBridge = @ptrCast(@alignCast(ctx.exec_bridge.?));
+        const mem = self.inst.mems[0];
+        const range = checkedRange(dst, count, mem.bytes().len) orelse
+            return @intFromEnum(baseline.TrapCode.out_of_bounds_memory_access);
+        mem.fillUnordered(range.start, range.end - range.start, @truncate(val));
+        return @intFromEnum(baseline.TrapCode.ok);
+    }
+
+    fn invokeViaBridge(
+        self: *NativeExecBridge,
+        ctx: *baseline.RuntimeContext,
+        target: *const FuncInst,
+        param_count: usize,
+        result_count: usize,
+        slots: [*]u64,
+    ) u32 {
+        if (target.* == .imported) {
+            if (self.inst.root_hooks) |hooks| {
+                hooks.checkpoint(hooks.ctx, self.roots);
+            }
+        }
+        const inline_cap = 16;
+        var stack_args: [inline_cap]ValueSlot = undefined;
+        var stack_res: [inline_cap]ValueSlot = undefined;
+        const args_slice: []ValueSlot = if (param_count <= inline_cap)
+            stack_args[0..param_count]
+        else
+            self.inst.gpa.alloc(ValueSlot, param_count) catch {
+                self.pending_err = error.OutOfMemory;
+                return @intFromEnum(baseline.TrapCode.external_error);
+            };
+        defer if (param_count > inline_cap) self.inst.gpa.free(args_slice);
+        const res_slice: []ValueSlot = if (result_count <= inline_cap)
+            stack_res[0..result_count]
+        else
+            self.inst.gpa.alloc(ValueSlot, result_count) catch {
+                self.pending_err = error.OutOfMemory;
+                return @intFromEnum(baseline.TrapCode.external_error);
+            };
+        defer if (result_count > inline_cap) self.inst.gpa.free(res_slice);
+
+        for (args_slice, 0..) |*slot, i| slot.* = .{ .numeric = slots[i] };
+
+        const prev_depth = active_native_call_depth;
+        active_native_call_depth = ctx.call_depth;
+        defer active_native_call_depth = prev_depth;
+
+        callFuncInstSlots(target, args_slice, res_slice, self.diag) catch |err| {
+            self.pending_err = err;
+            return @intFromEnum(baseline.TrapCode.external_error);
+        };
+        for (res_slice, 0..) |slot, i| slots[i] = slot.numericBits();
+        self.refreshMem0(ctx);
+        return @intFromEnum(baseline.TrapCode.ok);
+    }
+
+    fn runtimeCallDirect(ctx: *baseline.RuntimeContext, func_idx: u32, slots: [*]u64) callconv(.c) u32 {
+        const self: *NativeExecBridge = @ptrCast(@alignCast(ctx.exec_bridge.?));
+        const target = self.inst.funcs[func_idx];
+        const fty: types.FuncType = switch (target.*) {
+            .defined => |d| d.inst.module.funcTypeAt(d.inst.module.funcs[d.idx]).?,
+            .imported => |imp| imp.type,
+        };
+        return self.invokeViaBridge(ctx, target, fty.params.len, fty.results.len, slots);
+    }
+
+    fn runtimeCallIndirect(
+        ctx: *baseline.RuntimeContext,
+        table_idx: u32,
+        type_idx: u32,
+        raw_elem_idx: u64,
+        slots: [*]u64,
+    ) callconv(.c) u32 {
+        const self: *NativeExecBridge = @ptrCast(@alignCast(ctx.exec_bridge.?));
+        const inst = self.inst;
+        const tab = inst.tables[table_idx];
+        const i: u64 = if (tab.address == .i32) @as(u32, @truncate(raw_elem_idx)) else raw_elem_idx;
+        tab.lockTable();
+        const in_bounds = i < tab.elems.len;
+        const target = if (in_bounds) funcFromSlot(tab.elems[@intCast(i)]) else null;
+        tab.unlockTable();
+        if (!in_bounds) {
+            self.diag.set(types.Diagnostic.no_offset, "undefined element", .{});
+            self.pending_err = error.Trap;
+            return @intFromEnum(baseline.TrapCode.external_error);
+        }
+        const callable = target orelse {
+            self.diag.set(types.Diagnostic.no_offset, "uninitialized element {d}", .{i});
+            self.pending_err = error.Trap;
+            return @intFromEnum(baseline.TrapCode.external_error);
+        };
+        const expected = inst.module.funcTypeAt(type_idx).?;
+        const compatible = switch (callable.*) {
+            .defined => |defined| blk: {
+                const actual_idx = defined.inst.module.funcs[defined.idx];
+                if (defined.inst.module == inst.module and actual_idx == type_idx) break :blk true;
+                break :blk validate.heapTypeMatchesAcross(
+                    defined.inst.module,
+                    types.HeapType.concrete(actual_idx),
+                    inst.module,
+                    types.HeapType.concrete(type_idx),
+                );
+            },
+            .imported => |imported| if (imported.nominal_type_owner) |actual_mod| blk: {
+                const actual_idx = imported.nominal_type_index orelse break :blk false;
+                if (actual_mod == inst.module and actual_idx == type_idx) break :blk true;
+                break :blk validate.heapTypeMatchesAcross(
+                    actual_mod,
+                    .concrete(actual_idx),
+                    inst.module,
+                    .concrete(type_idx),
+                );
+            } else types.funcTypeEql(expected, imported.type),
+        };
+        if (!compatible) {
+            self.diag.set(types.Diagnostic.no_offset, "indirect call type mismatch", .{});
+            self.pending_err = error.Trap;
+            return @intFromEnum(baseline.TrapCode.external_error);
+        }
+        if (ctx.call_depth >= baseline.max_call_frames) {
+            return @intFromEnum(baseline.TrapCode.call_stack_exhausted);
+        }
+        // Fast path: same-instance defined target compiled natively.
+        if (callable.* == .defined and callable.defined.inst == inst) {
+            const compiled = self.store.getOrCompile(inst.module, self.mem0_usable, callable.defined.idx) catch |err| {
+                self.pending_err = err;
+                return @intFromEnum(baseline.TrapCode.external_error);
+            };
+            if (compiled) |c| {
+                ctx.call_depth += 1;
+                defer ctx.call_depth -= 1;
+                return c.entry(ctx, slots);
+            }
+        }
+        ctx.call_depth += 1;
+        defer ctx.call_depth -= 1;
+        return self.invokeViaBridge(ctx, callable, expected.params.len, expected.results.len, slots);
+    }
+};
+
 fn tryRunNativeBaseline(
     inst: *Instance,
     def_idx: u32,
@@ -1966,6 +2147,11 @@ fn tryRunNativeBaseline(
     const mem0_usable = inst.mems.len > 0 and inst.mems[0].address == .i32 and !inst.mems[0].isShared();
     const compiled = (try store.getOrCompile(inst.module, mem0_usable, def_idx)) orelse return false;
 
+    if (active_native_call_depth >= baseline.max_call_frames) {
+        diag.set(types.Diagnostic.no_offset, "call stack exhausted", .{});
+        return error.Trap;
+    }
+
     var roots: js_value.WasmExecutionRoots = .{};
     var bridge: NativeCheckpointBridge = undefined;
     var entered_hooks = false;
@@ -1975,6 +2161,14 @@ fn tryRunNativeBaseline(
         bridge = .{ .hooks = hooks, .roots = &roots };
     }
     defer if (entered_hooks) inst.root_hooks.?.leave(inst.root_hooks.?.ctx, &roots);
+
+    var exec_bridge = NativeExecBridge{
+        .inst = inst,
+        .store = store,
+        .mem0_usable = mem0_usable,
+        .diag = diag,
+        .roots = &roots,
+    };
 
     const inline_leaf_slots = 64;
     const inline_call_slots = 4096;
@@ -2007,13 +2201,22 @@ fn tryRunNativeBaseline(
         .stack_end = buf.ptr + buf.len,
         .checkpoint_fn = if (entered_hooks) NativeCheckpointBridge.invoke else null,
         .checkpoint_ctx = if (entered_hooks) @ptrCast(&bridge) else null,
-        .call_depth = 0,
+        .call_depth = active_native_call_depth,
         .checkpoint_countdown = if (inst.root_hooks) |h| @max(h.checkpoint_interval, 1) else std.math.maxInt(u32),
+        .exec_bridge = @ptrCast(&exec_bridge),
+        .memory_grow_fn = NativeExecBridge.runtimeMemoryGrow,
+        .memory_copy_fn = NativeExecBridge.runtimeMemoryCopy,
+        .memory_fill_fn = NativeExecBridge.runtimeMemoryFill,
+        .call_direct_fn = NativeExecBridge.runtimeCallDirect,
+        .call_indirect_fn = NativeExecBridge.runtimeCallIndirect,
     };
 
     const raw_trap = compiled.entry(&ctx, buf.ptr);
     const trap: baseline.TrapCode = @enumFromInt(raw_trap);
     store.recordExecution(trap);
+    if (trap == .external_error) {
+        return exec_bridge.pending_err orelse error.Trap;
+    }
     if (trap != .ok) {
         diag.set(types.Diagnostic.no_offset, "{s}", .{trap.diagnosticMessage()});
         return error.Trap;

@@ -31,10 +31,13 @@ pub const TrapCode = enum(u32) {
     out_of_bounds_memory_access = 5,
     call_stack_exhausted = 6,
     interrupted = 7,
+    /// Sentinel indicating a runtime helper populated `diag` / `pending_err`
+    /// (e.g. `call_indirect` table/type trap, imported host error, exception, or OOM).
+    external_error = 8,
 
     pub fn diagnosticMessage(self: TrapCode) []const u8 {
         return switch (self) {
-            .ok => "",
+            .ok, .external_error => "",
             .unreachable_trap => "unreachable",
             .integer_divide_by_zero => "integer divide by zero",
             .integer_overflow => "integer overflow",
@@ -74,6 +77,11 @@ pub const Stats = struct {
 };
 
 pub const CheckpointCallback = *const fn (?*anyopaque) callconv(.c) u32;
+pub const MemoryGrowCallback = *const fn (*RuntimeContext, u32) callconv(.c) u32;
+pub const MemoryCopyCallback = *const fn (*RuntimeContext, u32, u32, u32) callconv(.c) u32;
+pub const MemoryFillCallback = *const fn (*RuntimeContext, u32, u32, u32) callconv(.c) u32;
+pub const CallDirectCallback = *const fn (*RuntimeContext, u32, [*]u64) callconv(.c) u32;
+pub const CallIndirectCallback = *const fn (*RuntimeContext, u32, u32, u64, [*]u64) callconv(.c) u32;
 
 /// Fixed-layout execution context passed in `x19` to every compiled function.
 pub const RuntimeContext = extern struct {
@@ -86,6 +94,12 @@ pub const RuntimeContext = extern struct {
     checkpoint_ctx: ?*anyopaque = null,
     call_depth: u32 = 0,
     checkpoint_countdown: u32 = checkpoint_interval_default,
+    exec_bridge: ?*anyopaque = null,
+    memory_grow_fn: ?MemoryGrowCallback = null,
+    memory_copy_fn: ?MemoryCopyCallback = null,
+    memory_fill_fn: ?MemoryFillCallback = null,
+    call_direct_fn: ?CallDirectCallback = null,
+    call_indirect_fn: ?CallIndirectCallback = null,
 
     comptime {
         std.debug.assert(@offsetOf(RuntimeContext, "mem0_base") == 0);
@@ -97,6 +111,12 @@ pub const RuntimeContext = extern struct {
         std.debug.assert(@offsetOf(RuntimeContext, "checkpoint_ctx") == 48);
         std.debug.assert(@offsetOf(RuntimeContext, "call_depth") == 56);
         std.debug.assert(@offsetOf(RuntimeContext, "checkpoint_countdown") == 60);
+        std.debug.assert(@offsetOf(RuntimeContext, "exec_bridge") == 64);
+        std.debug.assert(@offsetOf(RuntimeContext, "memory_grow_fn") == 72);
+        std.debug.assert(@offsetOf(RuntimeContext, "memory_copy_fn") == 80);
+        std.debug.assert(@offsetOf(RuntimeContext, "memory_fill_fn") == 88);
+        std.debug.assert(@offsetOf(RuntimeContext, "call_direct_fn") == 96);
+        std.debug.assert(@offsetOf(RuntimeContext, "call_indirect_fn") == 104);
     }
 };
 
@@ -214,48 +234,18 @@ pub const Store = struct {
         }
         self.slots[def_idx] = .compiling;
 
-        // Pre-compile direct defined callees (bounded depth) so intra-module
-        // calls resolve directly to native entries before emitting this body.
+        // Compile `def_idx` first and publish its `call_entries[def_idx]` slot
+        // before pre-compiling direct defined callees. Because cross-function
+        // calls dispatch dynamically through `ctx.call_entries[callee_def]`
+        // (falling back to `ctx.call_direct_fn` if zero), mutually-recursive
+        // call cycles compile cleanly to direct native-to-native calls while
+        // calls to imports or uncompiled helpers remain supported transparently.
         const body = &mod.code[def_idx];
         var has_calls = false;
-        if (recursion_depth < 16) {
-            for (body.instrs) |instr| {
-                if (instr.op == .call) {
-                    has_calls = true;
-                    const target_idx = instr.imm.idx;
-                    if (target_idx < mod.imported_funcs) {
-                        self.recordRejectionLocked(def_idx, .unsupported_call_target);
-                        return null;
-                    }
-                    const callee_def = target_idx - mod.imported_funcs;
-                    if (callee_def != def_idx) {
-                        switch (self.slots[callee_def]) {
-                            .compiled => {},
-                            .uncompiled => {
-                                const callee_compiled = self.getOrCompileLocked(mod, mem0_usable, callee_def, recursion_depth + 1) catch |err| {
-                                    self.slots[def_idx] = .uncompiled;
-                                    return err;
-                                };
-                                if (callee_compiled == null) {
-                                    self.recordRejectionLocked(def_idx, .unsupported_call_target);
-                                    return null;
-                                }
-                            },
-                            // Mutual recursion requires a two-pass link table; fall back cleanly for now.
-                            .compiling, .rejected => {
-                                self.recordRejectionLocked(def_idx, .unsupported_call_target);
-                                return null;
-                            },
-                        }
-                    }
-                }
-            }
-        } else {
-            for (body.instrs) |instr| {
-                if (instr.op == .call) {
-                    self.recordRejectionLocked(def_idx, .unsupported_call_target);
-                    return null;
-                }
+        for (body.instrs) |instr| {
+            if (instr.op == .call or instr.op == .call_indirect) {
+                has_calls = true;
+                break;
             }
         }
 
@@ -285,6 +275,22 @@ pub const Store = struct {
         self.call_entries[def_idx] = @intFromPtr(compiled.entry);
         self.stats.compiled_functions += 1;
         self.stats.code_bytes += compiled.memory.executableBytes().len;
+
+        // Eagerly pre-compile direct defined callees (bounded depth) so
+        // intra-module calls — including mutual recursion — hit native `BLR`
+        // immediately on first execution instead of bouncing through the helper.
+        if (has_calls and recursion_depth < 16) {
+            for (body.instrs) |instr| {
+                if (instr.op == .call) {
+                    const target_idx = instr.imm.idx;
+                    if (target_idx < mod.imported_funcs) continue;
+                    const callee_def = target_idx - mod.imported_funcs;
+                    if (callee_def < self.slots.len and self.slots[callee_def] == .uncompiled) {
+                        _ = try self.getOrCompileLocked(mod, mem0_usable, callee_def, recursion_depth + 1);
+                    }
+                }
+            }
+        }
         return &self.slots[def_idx].compiled;
     }
 
@@ -316,6 +322,28 @@ fn isNumericValType(vt: types.ValType) bool {
         .i32, .i64, .f32, .f64 => true,
         else => false,
     };
+}
+
+fn isNumericFuncType(fty: types.FuncType) bool {
+    for (fty.params) |p| if (!isNumericValType(p)) return false;
+    for (fty.results) |r| if (!isNumericValType(r)) return false;
+    return true;
+}
+
+fn funcTypeAtIndex(mod: *const types.Module, func_idx: u32) ?types.FuncType {
+    if (func_idx < mod.imported_funcs) {
+        var seen: u32 = 0;
+        for (mod.imports) |imp| {
+            if (imp.desc == .func) {
+                if (seen == func_idx) return mod.funcTypeAt(imp.desc.func);
+                seen += 1;
+            }
+        }
+        return null;
+    }
+    const def = func_idx - mod.imported_funcs;
+    if (def >= mod.funcs.len) return null;
+    return mod.funcTypeAt(mod.funcs[def]);
 }
 
 fn globalValType(mod: *const types.Module, global_idx: u32) ?types.ValType {
@@ -797,7 +825,7 @@ const Compiler = struct {
         try self.asm_.ret();
 
         // Emit one cold stub per distinct TrapCode referenced in the body.
-        var trap_offsets: [8]?usize = @splat(null);
+        var trap_offsets: [std.enums.values(TrapCode).len]?usize = @splat(null);
         for (self.trap_branches.items) |tb| {
             const idx = @intFromEnum(tb.code);
             const target = trap_offsets[idx] orelse blk: {
@@ -830,6 +858,24 @@ const Compiler = struct {
             .has_calls = self.has_calls,
             .has_loops = self.has_loops,
         };
+    }
+
+    fn emitPropagateTrapInW0(self: *Compiler) CompileError!void {
+        const call_ok = try self.asm_.branchZero32Placeholder(0);
+        try self.asm_.popPair(19, 20);
+        try self.asm_.popPair(29, 30);
+        try self.asm_.ret();
+        self.asm_.patchCompareBranch(call_ok, self.asm_.position()) catch return error.CodeTooLarge;
+    }
+
+    fn emitSlotPtrInReg(self: *Compiler, dst: u5, stack_slot: u32) CompileError!void {
+        const arg_byte_off: u64 = @as(u64, self.total_locals + stack_slot) * 8;
+        if (arg_byte_off <= 4095) {
+            try self.asm_.addImmediate64(dst, 20, @intCast(arg_byte_off));
+        } else {
+            try self.asm_.movImmediate64(dst, arg_byte_off);
+            try self.asm_.addRegister64(dst, 20, dst);
+        }
     }
 
     fn currentFrame(self: *Compiler) *ControlFrame {
@@ -969,9 +1015,8 @@ const Compiler = struct {
             },
             .call => {
                 const target_idx = instr.imm.idx;
-                if (target_idx < self.mod.imported_funcs) return error.UnsupportedCallTarget;
-                const callee_def = target_idx - self.mod.imported_funcs;
-                const callee_ty = self.mod.funcTypeAt(self.mod.funcs[callee_def]) orelse return error.UnsupportedCallTarget;
+                const callee_ty = funcTypeAtIndex(self.mod, target_idx) orelse return error.UnsupportedCallTarget;
+                if (!isNumericFuncType(callee_ty)) return error.UnsupportedCallTarget;
                 const callee_params: u32 = @intCast(callee_ty.params.len);
                 const callee_results: u32 = @intCast(callee_ty.results.len);
                 const arg_base = self.sp - callee_params;
@@ -985,33 +1030,49 @@ const Compiler = struct {
                 try self.emit32(0x1100_0400 | (9 << 5) | 9); // ADD W9, W9, #1
                 try self.storeCtxU32(9, @offsetOf(RuntimeContext, "call_depth"));
 
-                // x0 = ctx (x19), x1 = &locals_and_stack[total_locals + arg_base]
-                try self.asm_.moveRegister64(0, 19);
-                const arg_byte_off: u64 = @as(u64, self.total_locals + arg_base) * 8;
-                if (arg_byte_off <= 4095) {
-                    try self.asm_.addImmediate64(1, 20, @intCast(arg_byte_off));
-                } else {
-                    try self.asm_.movImmediate64(1, arg_byte_off);
-                    try self.asm_.addRegister64(1, 20, 1);
-                }
-
-                // Load callee entry pointer from ctx.call_entries[callee_def].
-                if (callee_def == self.def_idx) {
-                    // Direct PC-relative self-recursion (`BL` to offset 0)!
-                    const bl_at = self.asm_.position();
-                    const disp_bytes: isize = -@as(isize, @intCast(bl_at));
-                    const disp_words: i32 = @intCast(@divExact(disp_bytes, 4));
-                    try self.emit32(0x9400_0000 | (@as(u32, @bitCast(disp_words)) & 0x03ff_ffff));
-                } else {
-                    self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "call_entries")) catch return error.FrameTooLarge;
-                    const entry_off = @as(usize, callee_def) * 8;
-                    if (entry_off <= 32760) {
-                        self.asm_.load64(9, 9, @intCast(entry_off)) catch return error.FrameTooLarge;
+                if (target_idx >= self.mod.imported_funcs) {
+                    const callee_def = target_idx - self.mod.imported_funcs;
+                    if (callee_def == self.def_idx) {
+                        // Direct PC-relative self-recursion (`BL` to offset 0).
+                        try self.asm_.moveRegister64(0, 19);
+                        try self.emitSlotPtrInReg(1, arg_base);
+                        const bl_at = self.asm_.position();
+                        const disp_bytes: isize = -@as(isize, @intCast(bl_at));
+                        const disp_words: i32 = @intCast(@divExact(disp_bytes, 4));
+                        try self.emit32(0x9400_0000 | (@as(u32, @bitCast(disp_words)) & 0x03ff_ffff));
                     } else {
-                        try self.asm_.movImmediate64(10, entry_off);
-                        try self.asm_.addRegister64(9, 9, 10);
-                        self.asm_.load64(9, 9, 0) catch return error.FrameTooLarge;
+                        // Fast path: dynamic native dispatch via ctx.call_entries[callee_def]
+                        // (supports mutual recursion). Slow path: ctx.call_direct_fn when entry == 0.
+                        self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "call_entries")) catch return error.FrameTooLarge;
+                        const entry_off = @as(usize, callee_def) * 8;
+                        if (entry_off <= 32760) {
+                            self.asm_.load64(9, 9, @intCast(entry_off)) catch return error.FrameTooLarge;
+                        } else {
+                            try self.asm_.movImmediate64(10, entry_off);
+                            try self.asm_.addRegister64(9, 9, 10);
+                            self.asm_.load64(9, 9, 0) catch return error.FrameTooLarge;
+                        }
+                        const slow_br = try self.asm_.branchZero64Placeholder(9);
+                        try self.asm_.moveRegister64(0, 19);
+                        try self.emitSlotPtrInReg(1, arg_base);
+                        try self.asm_.branchLinkRegister(9);
+                        const done_br = try self.asm_.branchPlaceholder();
+
+                        self.asm_.patchCompareBranch(slow_br, self.asm_.position()) catch return error.CodeTooLarge;
+                        try self.asm_.moveRegister64(0, 19);
+                        try self.asm_.movImmediate64(1, target_idx);
+                        try self.emitSlotPtrInReg(2, arg_base);
+                        self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "call_direct_fn")) catch return error.FrameTooLarge;
+                        try self.asm_.branchLinkRegister(9);
+
+                        self.asm_.patchBranch(done_br, self.asm_.position()) catch return error.CodeTooLarge;
                     }
+                } else {
+                    // Imported function with numeric signature via runtime helper.
+                    try self.asm_.moveRegister64(0, 19);
+                    try self.asm_.movImmediate64(1, target_idx);
+                    try self.emitSlotPtrInReg(2, arg_base);
+                    self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "call_direct_fn")) catch return error.FrameTooLarge;
                     try self.asm_.branchLinkRegister(9);
                 }
 
@@ -1020,12 +1081,32 @@ const Compiler = struct {
                 try self.asm_.subtractImmediate32(9, 9, 1);
                 try self.storeCtxU32(9, @offsetOf(RuntimeContext, "call_depth"));
 
-                // Propagate trap code in w0 if non-zero.
-                const call_ok = try self.asm_.branchZero32Placeholder(0);
-                try self.asm_.popPair(19, 20);
-                try self.asm_.popPair(29, 30);
-                try self.asm_.ret();
-                self.asm_.patchCompareBranch(call_ok, self.asm_.position()) catch return error.CodeTooLarge;
+                try self.emitPropagateTrapInW0();
+
+                self.sp = arg_base + callee_results;
+                if (self.total_locals + self.sp > self.frame_slots) return error.FrameTooLarge;
+            },
+            .call_indirect => {
+                const ci = instr.imm.call_indirect;
+                const callee_ty = self.mod.funcTypeAt(ci.type_index) orelse return error.UnsupportedCallTarget;
+                if (!isNumericFuncType(callee_ty)) return error.UnsupportedCallTarget;
+                const callee_params: u32 = @intCast(callee_ty.params.len);
+                const callee_results: u32 = @intCast(callee_ty.results.len);
+
+                // Checkpoint before popping elem_idx so elem_idx stays on stack.
+                try self.emitCheckpointCheck();
+                try self.pop64(3); // x3 = raw elem_idx
+                const arg_base = self.sp - callee_params;
+
+                // x0 = ctx, w1 = table_index, w2 = type_index, x3 = elem_idx, x4 = slots_ptr
+                try self.asm_.moveRegister64(0, 19);
+                try self.asm_.movImmediate64(1, ci.table_index);
+                try self.asm_.movImmediate64(2, ci.type_index);
+                try self.emitSlotPtrInReg(4, arg_base);
+                self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "call_indirect_fn")) catch return error.FrameTooLarge;
+                try self.asm_.branchLinkRegister(9);
+
+                try self.emitPropagateTrapInW0();
 
                 self.sp = arg_base + callee_results;
                 if (self.total_locals + self.sp > self.frame_slots) return error.FrameTooLarge;
@@ -1111,6 +1192,37 @@ const Compiler = struct {
                 // LSR X0, X0, #16 (UBFM X0, X0, #16, #63)
                 try self.emit32(0xd350_fc00);
                 try self.push64(0);
+            },
+            .memory_grow => {
+                const mem_idx: u32 = if (self.mod.features.multi_memory) instr.imm.idx else 0;
+                if (!self.mem0_usable or mem_idx != 0) return error.UnsupportedMemory;
+                try self.pop64(1); // w1 = delta_pages
+                try self.asm_.moveRegister64(0, 19); // x0 = ctx
+                self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "memory_grow_fn")) catch return error.FrameTooLarge;
+                try self.asm_.branchLinkRegister(9);
+                try self.emitZeroExt32(0, 0);
+                try self.push64(0);
+            },
+            .memory_copy => {
+                const immediate = instr.imm.indices;
+                if (!self.mem0_usable or immediate.first != 0 or immediate.second != 0) return error.UnsupportedMemory;
+                try self.pop64(3); // w3 = len
+                try self.pop64(2); // w2 = src
+                try self.pop64(1); // w1 = dst
+                try self.asm_.moveRegister64(0, 19); // x0 = ctx
+                self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "memory_copy_fn")) catch return error.FrameTooLarge;
+                try self.asm_.branchLinkRegister(9);
+                try self.emitPropagateTrapInW0();
+            },
+            .memory_fill => {
+                if (!self.mem0_usable or instr.imm.idx != 0) return error.UnsupportedMemory;
+                try self.pop64(3); // w3 = len
+                try self.pop64(2); // w2 = val
+                try self.pop64(1); // w1 = dst
+                try self.asm_.moveRegister64(0, 19); // x0 = ctx
+                self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "memory_fill_fn")) catch return error.FrameTooLarge;
+                try self.asm_.branchLinkRegister(9);
+                try self.emitPropagateTrapInW0();
             },
             // Constants
             .i32_const => {
@@ -1745,12 +1857,24 @@ const Compiler = struct {
             => {
                 if (!self.mem0_usable or instr.imm.memarg.memory_index != 0) return error.UnsupportedMemory;
             },
-            .memory_size => {
+            .memory_size, .memory_grow => {
                 const mem_idx: u32 = if (self.mod.features.multi_memory) instr.imm.idx else 0;
                 if (!self.mem0_usable or mem_idx != 0) return error.UnsupportedMemory;
             },
+            .memory_copy => {
+                const immediate = instr.imm.indices;
+                if (!self.mem0_usable or immediate.first != 0 or immediate.second != 0) return error.UnsupportedMemory;
+            },
+            .memory_fill => {
+                if (!self.mem0_usable or instr.imm.idx != 0) return error.UnsupportedMemory;
+            },
             .call => {
-                if (instr.imm.idx < self.mod.imported_funcs) return error.UnsupportedCallTarget;
+                const callee_ty = funcTypeAtIndex(self.mod, instr.imm.idx) orelse return error.UnsupportedCallTarget;
+                if (!isNumericFuncType(callee_ty)) return error.UnsupportedCallTarget;
+            },
+            .call_indirect => {
+                const callee_ty = self.mod.funcTypeAt(instr.imm.call_indirect.type_index) orelse return error.UnsupportedCallTarget;
+                if (!isNumericFuncType(callee_ty)) return error.UnsupportedCallTarget;
             },
             else => return error.UnsupportedOpcode,
         }
@@ -2116,4 +2240,321 @@ test "wasm baseline: scalar, control, memory, global, and recursive call differe
     try std.testing.expectEqual(@as(usize, 5), stats.native_traps);
     try std.testing.expect(stats.code_bytes > 0);
     try std.testing.expectEqual(@as(usize, 0), interp_inst.nativeBaselineStats().compiled_functions);
+}
+
+test "wasm baseline: mutual recursion, memory.grow, bulk memory, call_indirect, and host imports (#1151)" {
+    if (!supported) return error.SkipZigTest;
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const exec = @import("exec.zig");
+    const alloc = std.testing.allocator;
+
+    const WasmBuilder = struct {
+        out: std.ArrayListUnmanaged(u8) = .empty,
+        a: std.mem.Allocator,
+
+        fn init(a: std.mem.Allocator) @This() {
+            return .{ .a = a };
+        }
+        fn deinit(self: *@This()) void {
+            self.out.deinit(self.a);
+        }
+        fn byte(self: *@This(), b: u8) !void {
+            try self.out.append(self.a, b);
+        }
+        fn slice(self: *@This(), s: []const u8) !void {
+            try self.out.appendSlice(self.a, s);
+        }
+        fn uleb(self: *@This(), v_in: u32) !void {
+            var v = v_in;
+            while (true) {
+                var b: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) b |= 0x80;
+                try self.byte(b);
+                if (v == 0) break;
+            }
+        }
+        fn section(self: *@This(), id: u8, payload: []const u8) !void {
+            try self.byte(id);
+            try self.uleb(@intCast(payload.len));
+            try self.slice(payload);
+        }
+    };
+
+    const emitBody = struct {
+        fn run(sec: *WasmBuilder, code: []const u8) !void {
+            try sec.uleb(@intCast(code.len));
+            try sec.slice(code);
+        }
+    }.run;
+
+    // Module layout:
+    //   Types:
+    //     0: (i32) -> (i32)
+    //     1: (i32, i32, i32) -> ()
+    //     2: (i32, i32) -> (i32)
+    //   Imports:
+    //     func 0: env.host_add(i32) -> i32  (type 0)
+    //   Defined funcs (func indices 1..7):
+    //     func 1 (def 0): even(n) -> n == 0 ? 1 : odd(n - 1)   (mutual recursion)
+    //     func 2 (def 1): odd(n)  -> n == 0 ? 0 : even(n - 1)  (mutual recursion)
+    //     func 3 (def 2): grow_and_rw(delta) -> grow(delta); if prev != -1 store+load at prev*65536; return prev
+    //     func 4 (def 3): fill_mem(dst, val, len) -> memory.fill 0
+    //     func 5 (def 4): copy_mem(dst, src, len) -> memory.copy 0 0
+    //     func 6 (def 5): dispatch(slot, arg) -> call_indirect table 0 type 0
+    //     func 7 (def 6): call_host(x) -> host_add(x) + 10
+    //     func 8 (def 7): load_byte(addr) -> i32.load8_u addr
+    //   Table 0: funcref min 4 max 4
+    //     elem[0] = func 1 (even, type 0)
+    //     elem[1] = func 0 (host_add, type 0)
+    //     elem[2] = func 4 (fill_mem, type 1 -> type mismatch when called as type 0!)
+    //     elem[3] = null (uninitialized element)
+    //   Memory 0: min 1, max 2
+    var mod_buf = WasmBuilder.init(alloc);
+    defer mod_buf.deinit();
+    try mod_buf.slice(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+
+    // Section 1: Types
+    var types_sec = WasmBuilder.init(alloc);
+    defer types_sec.deinit();
+    try types_sec.uleb(3);
+    try types_sec.slice(&.{ 0x60, 1, 0x7f, 1, 0x7f });
+    try types_sec.slice(&.{ 0x60, 3, 0x7f, 0x7f, 0x7f, 0 });
+    try types_sec.slice(&.{ 0x60, 2, 0x7f, 0x7f, 1, 0x7f });
+    try mod_buf.section(1, types_sec.out.items);
+
+    // Section 2: Import env.host_add (func type 0)
+    var imp_sec = WasmBuilder.init(alloc);
+    defer imp_sec.deinit();
+    try imp_sec.uleb(1);
+    try imp_sec.uleb(3);
+    try imp_sec.slice("env");
+    try imp_sec.uleb(8);
+    try imp_sec.slice("host_add");
+    try imp_sec.byte(0x00); // func
+    try imp_sec.uleb(0); // type 0
+    try mod_buf.section(2, imp_sec.out.items);
+
+    // Section 3: Functions (8 defined funcs)
+    var func_sec = WasmBuilder.init(alloc);
+    defer func_sec.deinit();
+    try func_sec.uleb(8);
+    try func_sec.slice(&.{ 0, 0, 0, 1, 1, 2, 0, 0 });
+    try mod_buf.section(3, func_sec.out.items);
+
+    // Section 4: Table 0 (funcref, min=4, max=4)
+    try mod_buf.section(4, &.{ 1, 0x70, 0x01, 4, 4 });
+
+    // Section 5: Memory 0 (min=1, max=2)
+    try mod_buf.section(5, &.{ 1, 0x01, 1, 2 });
+
+    // Section 9: Elem segment populating table[0..3] = [func 1, func 0, func 4]
+    try mod_buf.section(9, &.{ 1, 0, 0x41, 0, 0x0b, 3, 1, 0, 4 });
+
+    // Section 10: Code
+    var code_sec = WasmBuilder.init(alloc);
+    defer code_sec.deinit();
+    try code_sec.uleb(8);
+
+    // def 0 (func 1): even(n) = n == 0 ? 1 : odd(n - 1)
+    try emitBody(&code_sec, &.{
+        0,
+        0x20, 0, 0x45, // local.get 0; i32.eqz
+        0x04, 0x7f,
+        0x41, 1,
+        0x05,
+        0x20, 0, 0x41, 1, 0x6b, 0x10, 2, // call func 2 (odd)
+        0x0b,
+        0x0b,
+    });
+
+    // def 1 (func 2): odd(n) = n == 0 ? 0 : even(n - 1)
+    try emitBody(&code_sec, &.{
+        0,
+        0x20, 0, 0x45,
+        0x04, 0x7f,
+        0x41, 0,
+        0x05,
+        0x20, 0, 0x41, 1, 0x6b, 0x10, 1, // call func 1 (even)
+        0x0b,
+        0x0b,
+    });
+
+    // def 2 (func 3): grow_and_rw(delta) -> grow(delta); if prev >= 0 write+read at prev*65536
+    // local 1: prev
+    try emitBody(&code_sec, &.{
+        1, 1, 0x7f,
+        0x20, 0, 0x40, 0x00, // memory.grow 0
+        0x22, 1, // local.tee 1
+        0x41, 0x7f, // i32.const -1
+        0x47, // i32.ne
+        0x04, 0x40,
+        // store 77 at prev * 65536
+        0x20, 1, 0x41, 16, 0x74, // prev << 16
+        0x41, 0xcd, 0x00, // i32.const 77
+        0x36, 0x02, 0, // i32.store
+        // load back and verify via add to prev (returns prev + 77)
+        0x20, 1,
+        0x20, 1, 0x41, 16, 0x74,
+        0x28, 0x02, 0, // i32.load
+        0x6a,
+        0x21, 1,
+        0x0b,
+        0x20, 1,
+        0x0b,
+    });
+
+    // def 3 (func 4): fill_mem(dst, val, len)
+    try emitBody(&code_sec, &.{
+        0,
+        0x20, 0, 0x20, 1, 0x20, 2,
+        0xfc, 11, 0, // memory.fill 0
+        0x0b,
+    });
+
+    // def 4 (func 5): copy_mem(dst, src, len)
+    try emitBody(&code_sec, &.{
+        0,
+        0x20, 0, 0x20, 1, 0x20, 2,
+        0xfc, 10, 0, 0, // memory.copy 0 0
+        0x0b,
+    });
+
+    // def 5 (func 6): dispatch(slot, arg) -> call_indirect type 0 table 0 (arg, slot)
+    try emitBody(&code_sec, &.{
+        0,
+        0x20, 1, // arg
+        0x20, 0, // elem_idx
+        0x11, 0, 0, // call_indirect type 0 table 0
+        0x0b,
+    });
+
+    // def 6 (func 7): call_host(x) -> host_add(x) + 10
+    try emitBody(&code_sec, &.{
+        0,
+        0x20, 0,
+        0x10, 0, // call func 0 (imported host_add)
+        0x41, 10, 0x6a,
+        0x0b,
+    });
+
+    // def 7 (func 8): load_byte(addr) -> i32.load8_u addr
+    try emitBody(&code_sec, &.{
+        0,
+        0x20, 0, 0x2d, 0x00, 0x00,
+        0x0b,
+    });
+
+    try mod_buf.section(10, code_sec.out.items);
+
+    var diag = types.Diagnostic{};
+    const mod = try decode.decodeWithFeatures(alloc, mod_buf.out.items, .{ .bulk_memory = true }, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    const HostState = struct {
+        calls: usize = 0,
+        bias: u32 = 100,
+        fn hostAdd(raw: *anyopaque, args: []const u64, results: []u64, _: *types.Diagnostic) exec.ImportCallError!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            const x: u32 = @truncate(args[0]);
+            results[0] = x +% self.bias;
+        }
+    };
+    var host_interp = HostState{};
+    var host_native = HostState{};
+    const host_params = [_]types.ValType{.i32};
+    const host_results = [_]types.ValType{.i32};
+    const imp_interp = exec.ImportFunc{
+        .ctx = @ptrCast(&host_interp),
+        .type = .{ .params = &host_params, .results = &host_results },
+        .call = HostState.hostAdd,
+    };
+    const imp_native = exec.ImportFunc{
+        .ctx = @ptrCast(&host_native),
+        .type = .{ .params = &host_params, .results = &host_results },
+        .call = HostState.hostAdd,
+    };
+
+    const interp_inst = try exec.instantiate(alloc, mod, .{ .funcs = &.{imp_interp} }, &diag);
+    defer exec.destroyInstance(alloc, interp_inst);
+    interp_inst.enable_native_baseline = false;
+
+    const native_inst = try exec.instantiate(alloc, mod, .{ .funcs = &.{imp_native} }, &diag);
+    defer exec.destroyInstance(alloc, native_inst);
+    native_inst.enable_native_baseline = true;
+
+    const check1 = struct {
+        fn run(ii: *exec.Instance, ni: *exec.Instance, fidx: u32, a0: u64, d: *types.Diagnostic) !u64 {
+            var ir = [_]u64{0};
+            var nr = [_]u64{0};
+            try exec.invoke(ii, fidx, &.{a0}, &ir, d);
+            try exec.invoke(ni, fidx, &.{a0}, &nr, d);
+            try std.testing.expectEqual(ir[0], nr[0]);
+            return nr[0];
+        }
+    }.run;
+
+    const check2 = struct {
+        fn run(ii: *exec.Instance, ni: *exec.Instance, fidx: u32, a0: u64, a1: u64, d: *types.Diagnostic) !u64 {
+            var ir = [_]u64{0};
+            var nr = [_]u64{0};
+            try exec.invoke(ii, fidx, &.{ a0, a1 }, &ir, d);
+            try exec.invoke(ni, fidx, &.{ a0, a1 }, &nr, d);
+            try std.testing.expectEqual(ir[0], nr[0]);
+            return nr[0];
+        }
+    }.run;
+
+    // 1. Mutual recursion: even(42) == 1, even(43) == 0, odd(43) == 1
+    try std.testing.expectEqual(@as(u64, 1), try check1(interp_inst, native_inst, 1, 42, &diag));
+    try std.testing.expectEqual(@as(u64, 0), try check1(interp_inst, native_inst, 1, 43, &diag));
+    try std.testing.expectEqual(@as(u64, 1), try check1(interp_inst, native_inst, 2, 43, &diag));
+
+    // 2. memory.grow: 1 -> 2 pages succeeds (returns 1 + 77 == 78), growing again exceeds max=2 (returns -1)
+    try std.testing.expectEqual(@as(u64, 78), try check1(interp_inst, native_inst, 3, 1, &diag));
+    try std.testing.expectEqual(@as(u64, 0xffff_ffff), try check1(interp_inst, native_inst, 3, 1, &diag));
+
+    // 3. Bulk memory: memory.fill + overlapping memory.copy + OOB traps
+    try exec.invoke(interp_inst, 4, &.{ 10, 0xab, 4 }, &.{}, &diag);
+    try exec.invoke(native_inst, 4, &.{ 10, 0xab, 4 }, &.{}, &diag);
+    try exec.invoke(interp_inst, 4, &.{ 14, 0xcd, 2 }, &.{}, &diag);
+    try exec.invoke(native_inst, 4, &.{ 14, 0xcd, 2 }, &.{}, &diag);
+    // Overlapping copy forward: [10..16) -> [12..18)
+    try exec.invoke(interp_inst, 5, &.{ 12, 10, 6 }, &.{}, &diag);
+    try exec.invoke(native_inst, 5, &.{ 12, 10, 6 }, &.{}, &diag);
+    try std.testing.expectEqual(@as(u64, 0xab), try check1(interp_inst, native_inst, 8, 12, &diag));
+    try std.testing.expectEqual(@as(u64, 0xab), try check1(interp_inst, native_inst, 8, 15, &diag));
+    try std.testing.expectEqual(@as(u64, 0xcd), try check1(interp_inst, native_inst, 8, 16, &diag));
+    try std.testing.expectEqual(@as(u64, 0xcd), try check1(interp_inst, native_inst, 8, 17, &diag));
+    // Bulk memory OOB traps
+    try std.testing.expectError(error.Trap, exec.invoke(native_inst, 4, &.{ 2 * 65536 - 2, 1, 4 }, &.{}, &diag));
+    try std.testing.expectEqualStrings("out of bounds memory access", diag.message());
+    try std.testing.expectError(error.Trap, exec.invoke(native_inst, 5, &.{ 0, 2 * 65536 - 2, 4 }, &.{}, &diag));
+    try std.testing.expectEqualStrings("out of bounds memory access", diag.message());
+
+    // 4. call_indirect: native defined target (slot 0 = even), imported host target (slot 1 = host_add)
+    try std.testing.expectEqual(@as(u64, 1), try check2(interp_inst, native_inst, 6, 0, 10, &diag));
+    try std.testing.expectEqual(@as(u64, 123), try check2(interp_inst, native_inst, 6, 1, 23, &diag));
+    // call_indirect traps: type mismatch (slot 2), uninitialized (slot 3), OOB (slot 99)
+    var tr = [_]u64{0};
+    try std.testing.expectError(error.Trap, exec.invoke(native_inst, 6, &.{ 2, 5 }, &tr, &diag));
+    try std.testing.expectEqualStrings("indirect call type mismatch", diag.message());
+    try std.testing.expectError(error.Trap, exec.invoke(native_inst, 6, &.{ 3, 5 }, &tr, &diag));
+    try std.testing.expectEqualStrings("uninitialized element 3", diag.message());
+    try std.testing.expectError(error.Trap, exec.invoke(native_inst, 6, &.{ 99, 5 }, &tr, &diag));
+    try std.testing.expectEqualStrings("undefined element", diag.message());
+
+    // 5. Direct call to imported host function
+    try std.testing.expectEqual(@as(u64, 117), try check1(interp_inst, native_inst, 7, 7, &diag));
+    try std.testing.expectEqual(host_interp.calls, host_native.calls);
+    try std.testing.expectEqual(@as(usize, 2), host_native.calls);
+
+    // Verify every single defined function (all 8) compiled natively with 0 rejections!
+    const stats = native_inst.nativeBaselineStats();
+    try std.testing.expectEqual(@as(usize, 8), stats.compiled_functions);
+    try std.testing.expectEqual(@as(usize, 0), stats.rejected_functions);
+    try std.testing.expect(stats.code_bytes > 0);
 }
