@@ -116,16 +116,63 @@ fn supportsMachOObject() bool {
     };
 }
 
+fn supportsElf64Object() bool {
+    return builtin.os.tag == .linux and switch (builtin.cpu.arch) {
+        .aarch64, .x86_64 => true,
+        else => false,
+    };
+}
+
 fn publish(
     _: ?*anyopaque,
     allocator: std.mem.Allocator,
     artifact: observability.Artifact,
 ) observability.PublishError!?*anyopaque {
-    // Keep the Mach-O implementation lazily analyzed. An ordinary runtime
-    // early return still leaves its unwind-provider references link-visible in
-    // Debug builds on Zig dev.1818, even though this publisher is unsupported.
+    // Keep platform implementations lazily analyzed so macOS-only __register_frame
+    // references are not link-visible on targets without libunwind/libgcc_s.
     if (comptime supportsMachOObject()) return publishMachO(allocator, artifact);
+    if (comptime supportsElf64Object()) return publishElf64(allocator, artifact);
     return null;
+}
+
+fn publishElf64(
+    allocator: std.mem.Allocator,
+    artifact: observability.Artifact,
+) observability.PublishError!?*anyopaque {
+    if (artifact.code.len == 0 or artifact.pc_start != @intFromPtr(artifact.code.ptr))
+        return error.NativeCodePublicationFailed;
+
+    const registration = try allocator.create(Registration);
+    errdefer allocator.destroy(registration);
+    const symfile = try createElf64ObjectForArch(allocator, builtin.cpu.arch, artifact);
+    errdefer allocator.free(symfile);
+    registration.* = .{
+        .allocator = allocator,
+        .symfile = symfile,
+        .unwind = null,
+        .entry = .{
+            .next_entry = null,
+            .prev_entry = null,
+            .symfile_addr = symfile.ptr,
+            .symfile_size = symfile.len,
+        },
+    };
+
+    lockProtocol();
+    defer protocol_lock.unlock();
+    const entry = &registration.entry;
+    entry.next_entry = __jit_debug_descriptor.first_entry;
+    if (entry.next_entry) |next| next.prev_entry = entry;
+    __jit_debug_descriptor.first_entry = entry;
+    __jit_debug_descriptor.relevant_entry = entry;
+    __jit_debug_descriptor.action_flag = .register;
+    _ = accounting.live_registrations.fetchAdd(1, .release);
+    _ = accounting.live_symfile_bytes.fetchAdd(symfile.len, .release);
+    _ = accounting.registrations.fetchAdd(1, .release);
+    @call(.never_inline, __jit_debug_register_code, .{});
+    __jit_debug_descriptor.action_flag = .no_action;
+    __jit_debug_descriptor.relevant_entry = null;
+    return registration;
 }
 
 fn publishMachO(
@@ -175,7 +222,34 @@ fn publishMachO(
 
 fn unpublish(_: ?*anyopaque, opaque_registration: *anyopaque) void {
     if (comptime supportsMachOObject()) return unpublishMachO(opaque_registration);
+    if (comptime supportsElf64Object()) return unpublishElf64(opaque_registration);
     unreachable;
+}
+
+fn unpublishElf64(opaque_registration: *anyopaque) void {
+    const registration: *Registration = @ptrCast(@alignCast(opaque_registration));
+    lockProtocol();
+    const entry = &registration.entry;
+    if (entry.prev_entry) |previous| {
+        previous.next_entry = entry.next_entry;
+    } else {
+        std.debug.assert(__jit_debug_descriptor.first_entry == entry);
+        __jit_debug_descriptor.first_entry = entry.next_entry;
+    }
+    if (entry.next_entry) |next| next.prev_entry = entry.prev_entry;
+    __jit_debug_descriptor.relevant_entry = entry;
+    __jit_debug_descriptor.action_flag = .unregister;
+    @call(.never_inline, __jit_debug_register_code, .{});
+    __jit_debug_descriptor.action_flag = .no_action;
+    __jit_debug_descriptor.relevant_entry = null;
+    _ = accounting.live_registrations.fetchSub(1, .release);
+    _ = accounting.live_symfile_bytes.fetchSub(registration.symfile.len, .release);
+    _ = accounting.unregistrations.fetchAdd(1, .release);
+    protocol_lock.unlock();
+
+    const allocator = registration.allocator;
+    allocator.free(registration.symfile);
+    allocator.destroy(registration);
 }
 
 fn unpublishMachO(opaque_registration: *anyopaque) void {
@@ -278,27 +352,55 @@ fn createEhFrame(
     artifact: observability.Artifact,
 ) observability.PublishError!?UnwindRegistration {
     if (artifact.unwind == .none) return null;
-    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64)
+    if (builtin.os.tag != .macos or (builtin.cpu.arch != .aarch64 and builtin.cpu.arch != .x86_64))
         return error.NativeCodePublicationFailed;
+    return createEhFrameForArch(allocator, builtin.cpu.arch, artifact);
+}
 
-    // Darwin's dynamic-FDE API requires PC-relative function addressing. This
-    // is the canonical clang CIE for AArch64: zR, code alignment 1, data
-    // alignment -8, LR column 30, pcrel native-pointer FDE locations, and an
-    // initial CFA of WSP+0.
-    const cie = [_]u8{
-        0x10, 0x00, 0x00, 0x00, // record length
+fn createEhFrameForArch(
+    allocator: std.mem.Allocator,
+    arch: std.Target.Cpu.Arch,
+    artifact: observability.Artifact,
+) observability.PublishError!?UnwindRegistration {
+    if (artifact.unwind == .none) return null;
+
+    // Canonical DWARF CIEs (`zR`, code align 1, data align -8, DW_EH_PE_pcrel|absptr):
+    // - AArch64: RA column 30 (LR), initial CFA = WSP+0 (20 bytes).
+    // - x86-64:  RA column 16 (RIP), initial CFA = RSP+8, RIP at CFA-8 (24 bytes).
+    const aarch64_cie = [_]u8{
+        0x10, 0x00, 0x00, 0x00, // record length (16)
         0x00, 0x00, 0x00, 0x00, // CIE id
         0x01, 'z', 'R', 0x00, // version and augmentation
-        0x01, 0x78, 0x1e, // code alignment, -8 data alignment, LR
-        0x01, 0x10, // augmentation length and DW_EH_PE_pcrel|absptr
+        0x01, 0x78, 0x1e, // code alignment 1, data alignment -8, LR (30)
+        0x01, 0x10, // augmentation length 1, DW_EH_PE_pcrel|absptr
         0x0c, 0x1f, 0x00, // DW_CFA_def_cfa WSP+0
     };
+    const x86_64_cie = [_]u8{
+        0x14, 0x00, 0x00, 0x00, // record length (20)
+        0x00, 0x00, 0x00, 0x00, // CIE id
+        0x01, 'z', 'R', 0x00, // version and augmentation
+        0x01, 0x78, 0x10, // code alignment 1, data alignment -8, RIP (16)
+        0x01, 0x10, // augmentation length 1, DW_EH_PE_pcrel|absptr
+        0x0c, 0x07, 0x08, // DW_CFA_def_cfa RSP+8
+        0x90, 0x01, // DW_CFA_offset RIP(16) at CFA-8
+        0x00, 0x00, // DW_CFA_nop padding to 8-byte alignment
+    };
+
+    const cie: []const u8 = switch (arch) {
+        .aarch64 => &aarch64_cie,
+        .x86_64 => &x86_64_cie,
+        else => return error.NativeCodePublicationFailed,
+    };
+
     var cfi_storage: [160]u8 = undefined;
     var cfi_len: usize = 0;
     switch (artifact.unwind) {
         .none => unreachable,
-        .aarch64_leaf => {},
+        .aarch64_leaf => {
+            if (arch != .aarch64) return error.NativeCodePublicationFailed;
+        },
         .aarch64_frame_pointer => |frame| {
+            if (arch != .aarch64) return error.NativeCodePublicationFailed;
             const epilogue_offset: usize = frame.epilogue_offset;
             if (epilogue_offset < 8 or epilogue_offset > artifact.code.len or
                 artifact.code.len - epilogue_offset != 8 or
@@ -358,7 +460,37 @@ fn createEhFrame(
             for (0..frame.saved_float_count) |index|
                 try writeCfiSameValue(&cfi_storage, &cfi_len, @intCast(72 + index));
         },
-        .x86_64_frame_pointer => return error.NativeCodePublicationFailed,
+        .x86_64_frame_pointer => |frame| {
+            if (arch != .x86_64) return error.NativeCodePublicationFailed;
+            const has_cet = artifact.code.len >= 4 and
+                std.mem.eql(u8, artifact.code[0..4], &.{ 0xf3, 0x0f, 0x1e, 0xfa });
+            const prologue_base: u32 = if (has_cet) 4 else 0;
+            const epilogue_offset: usize = frame.epilogue_offset;
+            if (epilogue_offset < prologue_base + 4 or epilogue_offset > artifact.code.len or
+                artifact.code.len - epilogue_offset != 2 or frame.saved_gpr_count > 5)
+                return error.NativeCodePublicationFailed;
+            // After `[endbr64;] push rbp`: CFA = RSP+16, RBP(6) saved at CFA-16.
+            try writeCfiAdvance(&cfi_storage, &cfi_len, prologue_base + 1);
+            try writeCfiByte(&cfi_storage, &cfi_len, 0x0e); // DW_CFA_def_cfa_offset
+            try writeCfiUleb(&cfi_storage, &cfi_len, 16);
+            try writeCfiOffset(&cfi_storage, &cfi_len, 6, 2); // RBP at CFA-16
+            // After `mov rbp, rsp` (3 bytes): CFA = RBP+16.
+            try writeCfiAdvance(&cfi_storage, &cfi_len, 3);
+            try writeCfiByte(&cfi_storage, &cfi_len, 0x0d); // DW_CFA_def_cfa_register
+            try writeCfiUleb(&cfi_storage, &cfi_len, 6); // RBP
+            const current_pc: u32 = prologue_base + 4;
+            // After `pop rbp` (1 byte at epilogue_offset): CFA = RSP+8, RBP restored.
+            const return_offset = std.math.add(usize, epilogue_offset, 1) catch
+                return error.NativeUnwindInfoTooLarge;
+            if (return_offset < current_pc) return error.NativeCodePublicationFailed;
+            const advance = std.math.cast(u32, return_offset - current_pc) orelse
+                return error.NativeUnwindInfoTooLarge;
+            try writeCfiAdvance(&cfi_storage, &cfi_len, advance);
+            try writeCfiByte(&cfi_storage, &cfi_len, 0x0c); // DW_CFA_def_cfa
+            try writeCfiUleb(&cfi_storage, &cfi_len, 7); // RSP
+            try writeCfiUleb(&cfi_storage, &cfi_len, 8);
+            try writeCfiSameValue(&cfi_storage, &cfi_len, 6); // RBP
+        },
     }
 
     const fde_offset = cie.len;
@@ -368,7 +500,7 @@ fn createEhFrame(
     const bytes = try allocator.alignedAlloc(u8, .@"8", total_size);
     errdefer allocator.free(bytes);
     @memset(bytes, 0); // trailing zero bytes are DW_CFA_nop padding
-    @memcpy(bytes[0..cie.len], &cie);
+    @memcpy(bytes[0..cie.len], cie);
 
     const fde_length = total_size - fde_offset - 4;
     std.mem.writeInt(u32, bytes[fde_offset..][0..4], try u32Offset(fde_length), .little);
@@ -805,6 +937,270 @@ fn createMachOObject(
     return bytes;
 }
 
+/// Build an in-memory ELF64 symbol/DWARF/unwind object for Linux GDB/LLDB JIT
+/// registration (`aarch64` / `x86_64`) (#485 / #501 / #1172).
+fn createElf64ObjectForArch(
+    allocator: std.mem.Allocator,
+    arch: std.Target.Cpu.Arch,
+    artifact: observability.Artifact,
+) observability.PublishError![]u8 {
+    const elf = std.elf;
+    const machine: elf.EM = switch (arch) {
+        .aarch64 => .AARCH64,
+        .x86_64 => .X86_64,
+        else => return error.NativeCodePublicationFailed,
+    };
+
+    var dwarf = try createDwarfSections(allocator, artifact);
+    defer if (dwarf) |*sections| sections.deinit();
+    const eh = try createEhFrameForArch(allocator, arch, artifact);
+    defer if (eh) |info| allocator.free(info.bytes);
+
+    // Build .shstrtab dynamically so section indices and name offsets stay exact.
+    var shstrtab: std.ArrayListUnmanaged(u8) = .empty;
+    defer shstrtab.deinit(allocator);
+    try shstrtab.append(allocator, 0); // index 0 = ""
+    const name_text: u32 = @intCast(shstrtab.items.len);
+    try shstrtab.appendSlice(allocator, ".text\x00");
+    const name_symtab: u32 = @intCast(shstrtab.items.len);
+    try shstrtab.appendSlice(allocator, ".symtab\x00");
+    const name_strtab: u32 = @intCast(shstrtab.items.len);
+    try shstrtab.appendSlice(allocator, ".strtab\x00");
+    const name_shstrtab: u32 = @intCast(shstrtab.items.len);
+    try shstrtab.appendSlice(allocator, ".shstrtab\x00");
+    var name_eh_frame: u32 = 0;
+    if (eh != null) {
+        name_eh_frame = @intCast(shstrtab.items.len);
+        try shstrtab.appendSlice(allocator, ".eh_frame\x00");
+    }
+    var name_abbrev: u32 = 0;
+    var name_info: u32 = 0;
+    var name_line: u32 = 0;
+    if (dwarf != null) {
+        name_abbrev = @intCast(shstrtab.items.len);
+        try shstrtab.appendSlice(allocator, ".debug_abbrev\x00");
+        name_info = @intCast(shstrtab.items.len);
+        try shstrtab.appendSlice(allocator, ".debug_info\x00");
+        name_line = @intCast(shstrtab.items.len);
+        try shstrtab.appendSlice(allocator, ".debug_line\x00");
+    }
+
+    // Section indices:
+    //   0: NULL, 1: .text, 2: .symtab, 3: .strtab, 4: .shstrtab
+    //   optional: .eh_frame, .debug_abbrev, .debug_info, .debug_line
+    const sh_count: usize = 5 + (if (eh != null) @as(usize, 1) else 0) + (if (dwarf != null) @as(usize, 3) else 0);
+    const shstrndx: u16 = 4;
+
+    const strtab_size = try addSize(2, artifact.symbol_name.len); // "\0<name>\0"
+    const symtab_size = 2 * @sizeOf(elf.Elf64_Sym); // null sym + 1 global func sym
+
+    var cursor: usize = @sizeOf(elf.Elf64_Ehdr);
+    const text_off = try alignSize(cursor, 16);
+    cursor = try addSize(text_off, artifact.code.len);
+    const symtab_off = try alignSize(cursor, 8);
+    cursor = try addSize(symtab_off, symtab_size);
+    const strtab_off = cursor;
+    cursor = try addSize(strtab_off, strtab_size);
+    const shstrtab_off = cursor;
+    cursor = try addSize(shstrtab_off, shstrtab.items.len);
+
+    var eh_off: usize = 0;
+    if (eh) |info| {
+        eh_off = try alignSize(cursor, 8);
+        cursor = try addSize(eh_off, info.bytes.len);
+    }
+    var abbrev_off: usize = 0;
+    var info_off: usize = 0;
+    var line_off: usize = 0;
+    if (dwarf) |sections| {
+        abbrev_off = cursor;
+        cursor = try addSize(abbrev_off, sections.abbrev.len);
+        info_off = cursor;
+        cursor = try addSize(info_off, sections.info.len);
+        line_off = cursor;
+        cursor = try addSize(line_off, sections.line.len);
+    }
+
+    const shdr_off = try alignSize(cursor, 8);
+    const total_size = try addSize(shdr_off, sh_count * @sizeOf(elf.Elf64_Shdr));
+    _ = try u32Offset(total_size);
+
+    const bytes = try allocator.alloc(u8, total_size);
+    errdefer allocator.free(bytes);
+    @memset(bytes, 0);
+
+    var ehdr = std.mem.zeroes(elf.Elf64_Ehdr);
+    ehdr.e_ident = .{
+        elf.MAGIC[0],
+        elf.MAGIC[1],
+        elf.MAGIC[2],
+        elf.MAGIC[3],
+        elf.ELFCLASS64,
+        elf.ELFDATA2LSB,
+        1, // EV_CURRENT
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    };
+    ehdr.e_type = .REL;
+    ehdr.e_machine = machine;
+    ehdr.e_version = 1;
+    ehdr.e_shoff = shdr_off;
+    ehdr.e_ehsize = @sizeOf(elf.Elf64_Ehdr);
+    ehdr.e_shentsize = @sizeOf(elf.Elf64_Shdr);
+    ehdr.e_shnum = @intCast(sh_count);
+    ehdr.e_shstrndx = shstrndx;
+    writeStruct(bytes, 0, ehdr);
+
+    // Payload sections
+    @memcpy(bytes[text_off..][0..artifact.code.len], artifact.code);
+    const func_sym = elf.Elf64_Sym{
+        .st_name = 1,
+        .st_info = (@as(u8, elf.STB_GLOBAL) << 4) | elf.STT_FUNC,
+        .st_other = 0,
+        .st_shndx = 1, // .text
+        .st_value = artifact.pc_start,
+        .st_size = artifact.code.len,
+    };
+    writeStruct(bytes, symtab_off + @sizeOf(elf.Elf64_Sym), func_sym);
+    bytes[strtab_off] = 0;
+    @memcpy(bytes[strtab_off + 1 ..][0..artifact.symbol_name.len], artifact.symbol_name);
+    @memcpy(bytes[shstrtab_off..][0..shstrtab.items.len], shstrtab.items);
+    if (eh) |info| {
+        @memcpy(bytes[eh_off..][0..info.bytes.len], info.bytes);
+        // Rebase the FDE initial_location pc-relative displacement relative to
+        // its final address inside `bytes`.
+        const init_loc_off = eh_off + info.fde_offset + 8;
+        const init_loc_addr = @intFromPtr(&bytes[init_loc_off]);
+        const pc_delta = @as(i128, @intCast(artifact.pc_start)) - @as(i128, @intCast(init_loc_addr));
+        const pc_rel = std.math.cast(i64, pc_delta) orelse return error.NativeUnwindInfoTooLarge;
+        std.mem.writeInt(i64, bytes[init_loc_off..][0..8], pc_rel, .little);
+    }
+    if (dwarf) |sections| {
+        @memcpy(bytes[abbrev_off..][0..sections.abbrev.len], sections.abbrev);
+        @memcpy(bytes[info_off..][0..sections.info.len], sections.info);
+        @memcpy(bytes[line_off..][0..sections.line.len], sections.line);
+    }
+
+    // Section header table
+    var sh_idx: usize = 1; // 0 is SHT_NULL (already zeroed)
+    const writeShdr = struct {
+        fn put(buf: []u8, base: usize, idx: *usize, sh: elf.Elf64_Shdr) void {
+            writeStruct(buf, base + idx.* * @sizeOf(elf.Elf64_Shdr), sh);
+            idx.* += 1;
+        }
+    }.put;
+
+    writeShdr(bytes, shdr_off, &sh_idx, .{
+        .sh_name = name_text,
+        .sh_type = elf.SHT_PROGBITS,
+        .sh_flags = elf.SHF_ALLOC | elf.SHF_EXECINSTR,
+        .sh_addr = artifact.pc_start,
+        .sh_offset = text_off,
+        .sh_size = artifact.code.len,
+        .sh_link = 0,
+        .sh_info = 0,
+        .sh_addralign = if (arch == .aarch64) 4 else 16,
+        .sh_entsize = 0,
+    });
+    writeShdr(bytes, shdr_off, &sh_idx, .{
+        .sh_name = name_symtab,
+        .sh_type = elf.SHT_SYMTAB,
+        .sh_flags = 0,
+        .sh_addr = 0,
+        .sh_offset = symtab_off,
+        .sh_size = symtab_size,
+        .sh_link = 3, // .strtab
+        .sh_info = 1, // first non-local symbol index
+        .sh_addralign = 8,
+        .sh_entsize = @sizeOf(elf.Elf64_Sym),
+    });
+    writeShdr(bytes, shdr_off, &sh_idx, .{
+        .sh_name = name_strtab,
+        .sh_type = elf.SHT_STRTAB,
+        .sh_flags = 0,
+        .sh_addr = 0,
+        .sh_offset = strtab_off,
+        .sh_size = strtab_size,
+        .sh_link = 0,
+        .sh_info = 0,
+        .sh_addralign = 1,
+        .sh_entsize = 0,
+    });
+    writeShdr(bytes, shdr_off, &sh_idx, .{
+        .sh_name = name_shstrtab,
+        .sh_type = elf.SHT_STRTAB,
+        .sh_flags = 0,
+        .sh_addr = 0,
+        .sh_offset = shstrtab_off,
+        .sh_size = shstrtab.items.len,
+        .sh_link = 0,
+        .sh_info = 0,
+        .sh_addralign = 1,
+        .sh_entsize = 0,
+    });
+    if (eh) |info| {
+        writeShdr(bytes, shdr_off, &sh_idx, .{
+            .sh_name = name_eh_frame,
+            .sh_type = elf.SHT_PROGBITS,
+            .sh_flags = elf.SHF_ALLOC,
+            .sh_addr = @intFromPtr(&bytes[eh_off]),
+            .sh_offset = eh_off,
+            .sh_size = info.bytes.len,
+            .sh_link = 0,
+            .sh_info = 0,
+            .sh_addralign = 8,
+            .sh_entsize = 0,
+        });
+    }
+    if (dwarf) |sections| {
+        writeShdr(bytes, shdr_off, &sh_idx, .{
+            .sh_name = name_abbrev,
+            .sh_type = elf.SHT_PROGBITS,
+            .sh_flags = 0,
+            .sh_addr = 0,
+            .sh_offset = abbrev_off,
+            .sh_size = sections.abbrev.len,
+            .sh_link = 0,
+            .sh_info = 0,
+            .sh_addralign = 1,
+            .sh_entsize = 0,
+        });
+        writeShdr(bytes, shdr_off, &sh_idx, .{
+            .sh_name = name_info,
+            .sh_type = elf.SHT_PROGBITS,
+            .sh_flags = 0,
+            .sh_addr = 0,
+            .sh_offset = info_off,
+            .sh_size = sections.info.len,
+            .sh_link = 0,
+            .sh_info = 0,
+            .sh_addralign = 1,
+            .sh_entsize = 0,
+        });
+        writeShdr(bytes, shdr_off, &sh_idx, .{
+            .sh_name = name_line,
+            .sh_type = elf.SHT_PROGBITS,
+            .sh_flags = 0,
+            .sh_addr = 0,
+            .sh_offset = line_off,
+            .sh_size = sections.line.len,
+            .sh_link = 0,
+            .sh_info = 0,
+            .sh_addralign = 1,
+            .sh_entsize = 0,
+        });
+    }
+    std.debug.assert(sh_idx == sh_count);
+    return bytes;
+}
+
 test "Mach-O publication registers exact executable section and stable symbol" {
     if (!supportsMachOObject()) return error.SkipZigTest;
     const code = [_]u8{ 0xc0, 0x03, 0x5f, 0xd6 };
@@ -1129,4 +1525,96 @@ test "Mach-O publication list serializes concurrent register and unregister" {
     try std.testing.expectEqual(before.unregistrations + 256, after.unregistrations);
     try std.testing.expect(__jit_debug_descriptor.first_entry == null);
     try std.testing.expectEqual(Action.no_action, __jit_debug_descriptor.action_flag);
+}
+
+test "ELF64 publication object emits valid AArch64 and x86-64 symbols, DWARF lines, and .eh_frame (#485 / #501 / #1172)" {
+    const elf = std.elf;
+    const alloc = std.testing.allocator;
+
+    // 1. x86-64 CET endbr64 + push rbp; mov rbp, rsp; xor eax, eax; pop rbp; ret
+    const x64_code = [_]u8{
+        0xf3, 0x0f, 0x1e, 0xfa, // endbr64
+        0x55, // push rbp
+        0x48, 0x89, 0xe5, // mov rbp, rsp
+        0x31, 0xc0, // xor eax, eax
+        0x5d, // pop rbp (epilogue_offset = 10)
+        0xc3, // ret
+    };
+    const locs = [_]observability.PcLocation{
+        .{ .native_offset = 4, .bytecode_offset = 0, .source = .{ .byte_offset = 0, .line = 3, .column = 2 } },
+    };
+    const x64_artifact = observability.Artifact{
+        .kind = .wasm_baseline,
+        .pc_start = @intFromPtr(&x64_code),
+        .code = &x64_code,
+        .symbol_name = "zig_js_wasm_base_1_x64fn",
+        .function_name = "x64fn",
+        .function_identity = 1,
+        .script_id = 1,
+        .source_url = "module.wasm",
+        .source_byte_offset = 0,
+        .source_line = 1,
+        .source_column = 1,
+        .pc_locations = &locs,
+        .unwind = .{ .x86_64_frame_pointer = .{ .epilogue_offset = 10, .saved_gpr_count = 0 } },
+    };
+
+    // Verify exact x86-64 .eh_frame CIE + CET-aware FDE CFI bytes.
+    const eh = (try createEhFrameForArch(alloc, .x86_64, x64_artifact)) orelse return error.TestUnexpectedResult;
+    defer alloc.free(eh.bytes);
+    try std.testing.expectEqual(@as(usize, 24), eh.fde_offset);
+    try std.testing.expectEqual(@as(u8, 0x10), eh.bytes[14]); // RA column = RIP (16)
+    const cfi = eh.bytes[eh.fde_offset + 25 ..];
+    // advance 5 (endbr64 + push rbp), CFA offset 16, rbp at CFA-16, advance 3 (mov rbp,rsp), CFA reg rbp,
+    // advance 3 (xor + pop rbp), CFA rsp+8, same_value rbp
+    const expected_cfi = [_]u8{
+        0x45, 0x0e, 0x10, 0x86, 0x02,
+        0x43, 0x0d, 0x06,
+        0x43, 0x0c, 0x07, 0x08, 0x08, 0x06,
+    };
+    try std.testing.expectEqualSlices(u8, &expected_cfi, cfi[0..expected_cfi.len]);
+
+    // Verify complete ELF64 object for x86-64 (NULL + .text + .symtab + .strtab + .shstrtab + .eh_frame + 3 DWARF = 9 sections).
+    const elf_x64 = try createElf64ObjectForArch(alloc, .x86_64, x64_artifact);
+    defer alloc.free(elf_x64);
+    const ehdr = std.mem.bytesToValue(elf.Elf64_Ehdr, elf_x64[0..@sizeOf(elf.Elf64_Ehdr)]);
+    try std.testing.expectEqualSlices(u8, elf.MAGIC, ehdr.e_ident[0..4]);
+    try std.testing.expectEqual(@as(u8, elf.ELFCLASS64), ehdr.e_ident[4]);
+    try std.testing.expectEqual(elf.EM.X86_64, ehdr.e_machine);
+    try std.testing.expectEqual(@as(u16, 9), ehdr.e_shnum);
+    const sh_text = std.mem.bytesToValue(elf.Elf64_Shdr, elf_x64[@intCast(ehdr.e_shoff + @sizeOf(elf.Elf64_Shdr))..][0..@sizeOf(elf.Elf64_Shdr)]);
+    try std.testing.expectEqual(@as(u64, @intFromPtr(&x64_code)), sh_text.sh_addr);
+    try std.testing.expectEqual(@as(u64, x64_code.len), sh_text.sh_size);
+    const sh_sym = std.mem.bytesToValue(elf.Elf64_Shdr, elf_x64[@intCast(ehdr.e_shoff + 2 * @sizeOf(elf.Elf64_Shdr))..][0..@sizeOf(elf.Elf64_Shdr)]);
+    const sym = std.mem.bytesToValue(elf.Elf64_Sym, elf_x64[@intCast(sh_sym.sh_offset + @sizeOf(elf.Elf64_Sym))..][0..@sizeOf(elf.Elf64_Sym)]);
+    try std.testing.expectEqual(@as(u64, @intFromPtr(&x64_code)), sym.st_value);
+    try std.testing.expectEqual(@as(u64, x64_code.len), sym.st_size);
+
+    // 2. Verify AArch64 Linux ELF64 object (EM_AARCH64, with .eh_frame, no DWARF = 6 sections).
+    const arm_code = [_]u8{
+        0xfd, 0x7b, 0xbf, 0xa9, // stp x29, x30, [sp, #-16]!
+        0xfd, 0x03, 0x00, 0x91, // mov x29, sp
+        0x00, 0x00, 0x80, 0x52, // mov w0, #0
+        0xfd, 0x7b, 0xc1, 0xa8, // ldp x29, x30, [sp], #16 (epilogue_offset = 12)
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+    };
+    const arm_artifact = observability.Artifact{
+        .kind = .wasm_optimizer,
+        .pc_start = @intFromPtr(&arm_code),
+        .code = &arm_code,
+        .symbol_name = "zig_js_wasm_opt_2_armfn",
+        .function_name = "armfn",
+        .function_identity = 2,
+        .script_id = 1,
+        .source_url = "",
+        .source_byte_offset = 0,
+        .source_line = 1,
+        .source_column = 1,
+        .unwind = .{ .aarch64_frame_pointer = .{ .epilogue_offset = 12 } },
+    };
+    const elf_arm = try createElf64ObjectForArch(alloc, .aarch64, arm_artifact);
+    defer alloc.free(elf_arm);
+    const arm_ehdr = std.mem.bytesToValue(elf.Elf64_Ehdr, elf_arm[0..@sizeOf(elf.Elf64_Ehdr)]);
+    try std.testing.expectEqual(elf.EM.AARCH64, arm_ehdr.e_machine);
+    try std.testing.expectEqual(@as(u16, 6), arm_ehdr.e_shnum);
 }
