@@ -2559,11 +2559,75 @@ const OptCompiler = struct {
         }
     }
 
+    const LogicalImm = struct {
+        n: u1,
+        immr: u6,
+        imms: u6,
+    };
+
+    /// Encode a 32-bit or 64-bit ARMv8-A logical bitmask immediate (`AND`/`ORR`/`EOR`).
+    fn encodeLogicalImm(val_in: u64, comptime reg_bits: u7) ?LogicalImm {
+        const full_mask: u64 = if (reg_bits == 64) std.math.maxInt(u64) else std.math.maxInt(u32);
+        var val = val_in & full_mask;
+        if (val == 0 or val == full_mask) return null;
+
+        var size: u7 = reg_bits;
+        while (size > 2) {
+            const half: u6 = @intCast(size / 2);
+            const half_mask: u64 = (@as(u64, 1) << half) - 1;
+            const lo = val & half_mask;
+            const hi = (val >> half) & half_mask;
+            if (lo == hi) {
+                val = lo;
+                size = half;
+            } else break;
+        }
+
+        const mask: u64 = if (size == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(size)) - 1;
+        const elem = val & mask;
+        var start: u7 = 0;
+        var norm: u64 = 0;
+        if ((elem & 1) == 0) {
+            start = @intCast(@ctz(elem));
+            norm = elem >> @intCast(start);
+        } else {
+            const inv = (~elem) & mask;
+            const first_zero: u7 = @intCast(@ctz(inv));
+            const rest = elem >> @intCast(first_zero);
+            if (rest == 0) {
+                start = 0;
+                norm = elem;
+            } else {
+                const next_one: u7 = @intCast(@ctz(rest));
+                start = first_zero + next_one;
+                const sh_r: u6 = @intCast(start);
+                const sh_l: u6 = @intCast(size - start);
+                norm = ((elem >> sh_r) | (elem << sh_l)) & mask;
+            }
+        }
+        if ((norm & (norm +% 1)) != 0) return null;
+        const ones: u7 = @intCast(@popCount(norm));
+        const immr: u6 = @intCast((size - start) % size);
+        const n: u1 = if (size == 64) 1 else 0;
+        const imms: u6 = if (size == 64)
+            @intCast(ones - 1)
+        else
+            @as(u6, @truncate(~(@as(u8, size) * 2 - 1))) | @as(u6, @intCast(ones - 1));
+        return .{ .n = n, .immr = immr, .imms = imms };
+    }
+
     const BinOp = enum { add, sub, mul, bit_and, bit_or, bit_xor, shl, shr_s, shr_u, rotl, rotr };
 
+    fn isCommutative(comptime op: BinOp) bool {
+        return switch (op) {
+            .add, .mul, .bit_and, .bit_or, .bit_xor => true,
+            else => false,
+        };
+    }
+
     fn emitIntBin32(self: *OptCompiler, comptime op: BinOp, instrs: []const types.Instr, pc: *usize) OptError!void {
-        const b = self.popItem();
-        const a = self.popItem();
+        var b = self.popItem();
+        var a = self.popItem();
 
         // Constant folding when both operands are compile-time constants!
         if (a == .const_u64 and b == .const_u64) {
@@ -2587,6 +2651,56 @@ const OptCompiler = struct {
             return;
         }
 
+        // Canonicalize commutative ops so any single constant sits on RHS `b`.
+        if (comptime isCommutative(op)) {
+            if (a == .const_u64 and b != .const_u64) {
+                const tmp = a;
+                a = b;
+                b = tmp;
+            }
+        }
+
+        // Fused multiply-add / multiply-subtract (`c + a * b` -> MADD, `c - a * b` -> MSUB)
+        // when neither operand is a strength-reducible power-of-2 / 2^k+1 constant.
+        if (op == .mul and pc.* + 1 < instrs.len and self.vstack.items.len > self.control.items[self.control.items.len - 1].base_sp) {
+            const next_op = instrs[pc.* + 1].op;
+            const is_madd = next_op == .i32_add;
+            const is_msub = next_op == .i32_sub;
+            if ((is_madd or is_msub) and !(b == .const_u64 and blk: {
+                const imm32: u32 = @truncate(b.const_u64);
+                break :blk imm32 == 0 or (imm32 & (imm32 - 1)) == 0 or (imm32 > 2 and std.math.isPowerOfTwo(imm32 - 1));
+            })) {
+                const c = self.popItem();
+                const ar = try self.materializeRead(a);
+                const br = try self.materializeRead(b);
+                const cr = try self.materializeRead(c);
+                const fused_local = try self.tryFuseDestLocal(instrs, pc.* + 1);
+                const dst: u5 = if (fused_local) |k|
+                    self.pinnedGpr(k)
+                else if (cr.owned)
+                    cr.reg
+                else if (ar.owned)
+                    ar.reg
+                else if (br.owned)
+                    br.reg
+                else
+                    try self.allocReg();
+                // MADD Wd, Wa, Wb, Wc (0x1b00_0000) / MSUB Wd, Wa, Wb, Wc (0x1b00_8000)
+                const base: u32 = if (is_madd) 0x1b00_0000 else 0x1b00_8000;
+                try self.emit32(base | (@as(u32, br.reg) << 16) | (@as(u32, cr.reg) << 10) | (@as(u32, ar.reg) << 5) | dst);
+                if (ar.owned and ar.reg != dst) self.freeReg(ar.reg);
+                if (br.owned and br.reg != dst) self.freeReg(br.reg);
+                if (cr.owned and cr.reg != dst) self.freeReg(cr.reg);
+                if (fused_local != null) {
+                    pc.* += 2;
+                } else {
+                    pc.* += 1;
+                    try self.pushItem(.{ .reg = dst });
+                }
+                return;
+            }
+        }
+
         // Check destination fusion (`op; local.set k` for pinned k < 6).
         const fused_local = try self.tryFuseDestLocal(instrs, pc.*);
 
@@ -2603,21 +2717,29 @@ const OptCompiler = struct {
         // Immediate & strength-reduction fast paths when `b` is a constant!
         if (b == .const_u64) {
             const imm32: u32 = @truncate(b.const_u64);
+            const neg32: u32 = 0 -% imm32;
             const sh: u5 = @truncate(imm32);
             var handled = true;
             switch (op) {
                 .add => {
                     if (imm32 <= 4095) {
                         try self.emit32(0x1100_0000 | (@as(u32, imm32) << 10) | (@as(u32, ar.reg) << 5) | dst);
+                    } else if (neg32 <= 4095) {
+                        // Countdown loop pattern `i + (-k)` -> single SUB Wd, Wa, #k!
+                        try self.emit32(0x5100_0000 | (@as(u32, neg32) << 10) | (@as(u32, ar.reg) << 5) | dst);
                     } else handled = false;
                 },
                 .sub => {
                     if (imm32 <= 4095) {
                         try self.emit32(0x5100_0000 | (@as(u32, imm32) << 10) | (@as(u32, ar.reg) << 5) | dst);
+                    } else if (neg32 <= 4095) {
+                        try self.emit32(0x1100_0000 | (@as(u32, neg32) << 10) | (@as(u32, ar.reg) << 5) | dst);
                     } else handled = false;
                 },
                 .mul => {
-                    if (imm32 != 0 and (imm32 & (imm32 - 1)) == 0) {
+                    if (imm32 == 0) {
+                        try self.asm_.movImmediate64(dst, 0);
+                    } else if ((imm32 & (imm32 - 1)) == 0) {
                         const pow: u5 = @intCast(@ctz(imm32));
                         if (pow == 0) {
                             try self.emitZeroExt32(dst, ar.reg);
@@ -2627,6 +2749,38 @@ const OptCompiler = struct {
                             const imms: u32 = @as(u32, 31) - pow;
                             try self.emit32(0x5300_0000 | (immr << 16) | (imms << 10) | (@as(u32, ar.reg) << 5) | dst);
                         }
+                    } else if (imm32 > 2 and std.math.isPowerOfTwo(imm32 - 1)) {
+                        // `a * (2^k + 1)` (*3, *5, *9, *17, ...) -> single-cycle ADD Wd, Wa, Wa, LSL #k!
+                        const pow: u5 = @intCast(@ctz(imm32 - 1));
+                        try self.emit32(0x0b00_0000 | (@as(u32, ar.reg) << 16) | (@as(u32, pow) << 10) | (@as(u32, ar.reg) << 5) | dst);
+                    } else handled = false;
+                },
+                .bit_and => {
+                    if (imm32 == 0) {
+                        try self.asm_.movImmediate64(dst, 0);
+                    } else if (imm32 == std.math.maxInt(u32)) {
+                        try self.emitZeroExt32(dst, ar.reg);
+                    } else if (encodeLogicalImm(imm32, 32)) |enc| {
+                        try self.emit32(0x1200_0000 | (@as(u32, enc.immr) << 16) | (@as(u32, enc.imms) << 10) | (@as(u32, ar.reg) << 5) | dst);
+                    } else handled = false;
+                },
+                .bit_or => {
+                    if (imm32 == 0) {
+                        try self.emitZeroExt32(dst, ar.reg);
+                    } else if (imm32 == std.math.maxInt(u32)) {
+                        try self.asm_.movImmediate64(dst, std.math.maxInt(u32));
+                    } else if (encodeLogicalImm(imm32, 32)) |enc| {
+                        try self.emit32(0x3200_0000 | (@as(u32, enc.immr) << 16) | (@as(u32, enc.imms) << 10) | (@as(u32, ar.reg) << 5) | dst);
+                    } else handled = false;
+                },
+                .bit_xor => {
+                    if (imm32 == 0) {
+                        try self.emitZeroExt32(dst, ar.reg);
+                    } else if (imm32 == std.math.maxInt(u32)) {
+                        // MVN Wd, Wa (ORN Wd, WZR, Wa)
+                        try self.emit32(0x2a20_03e0 | (@as(u32, ar.reg) << 16) | dst);
+                    } else if (encodeLogicalImm(imm32, 32)) |enc| {
+                        try self.emit32(0x5200_0000 | (@as(u32, enc.immr) << 16) | (@as(u32, enc.imms) << 10) | (@as(u32, ar.reg) << 5) | dst);
                     } else handled = false;
                 },
                 .shl => {
@@ -2654,7 +2808,6 @@ const OptCompiler = struct {
                     const rsh: u5 = @truncate(@as(u32, 32) -% sh);
                     try self.emit32(0x1380_0000 | (@as(u32, ar.reg) << 16) | (@as(u32, rsh) << 10) | (@as(u32, ar.reg) << 5) | dst);
                 },
-                else => handled = false,
             }
             if (handled) {
                 if (ar.owned and ar.reg != dst) self.freeReg(ar.reg);
@@ -2695,8 +2848,8 @@ const OptCompiler = struct {
     }
 
     fn emitIntBin64(self: *OptCompiler, comptime op: BinOp, instrs: []const types.Instr, pc: *usize) OptError!void {
-        const b = self.popItem();
-        const a = self.popItem();
+        var b = self.popItem();
+        var a = self.popItem();
 
         if (a == .const_u64 and b == .const_u64) {
             const av = a.const_u64;
@@ -2719,6 +2872,53 @@ const OptCompiler = struct {
             return;
         }
 
+        if (comptime isCommutative(op)) {
+            if (a == .const_u64 and b != .const_u64) {
+                const tmp = a;
+                a = b;
+                b = tmp;
+            }
+        }
+
+        // Fused 64-bit MADD / MSUB (`c + a * b`, `c - a * b`)
+        if (op == .mul and pc.* + 1 < instrs.len and self.vstack.items.len > self.control.items[self.control.items.len - 1].base_sp) {
+            const next_op = instrs[pc.* + 1].op;
+            const is_madd = next_op == .i64_add;
+            const is_msub = next_op == .i64_sub;
+            if ((is_madd or is_msub) and !(b == .const_u64 and blk: {
+                const imm = b.const_u64;
+                break :blk imm == 0 or (imm & (imm - 1)) == 0 or (imm > 2 and std.math.isPowerOfTwo(imm - 1));
+            })) {
+                const c = self.popItem();
+                const ar = try self.materializeRead(a);
+                const br = try self.materializeRead(b);
+                const cr = try self.materializeRead(c);
+                const fused_local = try self.tryFuseDestLocal(instrs, pc.* + 1);
+                const dst: u5 = if (fused_local) |k|
+                    self.pinnedGpr(k)
+                else if (cr.owned)
+                    cr.reg
+                else if (ar.owned)
+                    ar.reg
+                else if (br.owned)
+                    br.reg
+                else
+                    try self.allocReg();
+                const base: u32 = if (is_madd) 0x9b00_0000 else 0x9b00_8000;
+                try self.emit32(base | (@as(u32, br.reg) << 16) | (@as(u32, cr.reg) << 10) | (@as(u32, ar.reg) << 5) | dst);
+                if (ar.owned and ar.reg != dst) self.freeReg(ar.reg);
+                if (br.owned and br.reg != dst) self.freeReg(br.reg);
+                if (cr.owned and cr.reg != dst) self.freeReg(cr.reg);
+                if (fused_local != null) {
+                    pc.* += 2;
+                } else {
+                    pc.* += 1;
+                    try self.pushItem(.{ .reg = dst });
+                }
+                return;
+            }
+        }
+
         const fused_local = try self.tryFuseDestLocal(instrs, pc.*);
 
         const ar = try self.materializeRead(a);
@@ -2733,21 +2933,28 @@ const OptCompiler = struct {
 
         if (b == .const_u64) {
             const imm = b.const_u64;
+            const neg = 0 -% imm;
             const sh: u6 = @truncate(imm);
             var handled = true;
             switch (op) {
                 .add => {
                     if (imm <= 4095) {
                         try self.asm_.addImmediate64(dst, ar.reg, @intCast(imm));
+                    } else if (neg <= 4095) {
+                        try self.asm_.subtractImmediate64(dst, ar.reg, @intCast(neg));
                     } else handled = false;
                 },
                 .sub => {
                     if (imm <= 4095) {
                         try self.asm_.subtractImmediate64(dst, ar.reg, @intCast(imm));
+                    } else if (neg <= 4095) {
+                        try self.asm_.addImmediate64(dst, ar.reg, @intCast(neg));
                     } else handled = false;
                 },
                 .mul => {
-                    if (imm != 0 and (imm & (imm - 1)) == 0) {
+                    if (imm == 0) {
+                        try self.asm_.movImmediate64(dst, 0);
+                    } else if ((imm & (imm - 1)) == 0) {
                         const pow: u6 = @intCast(@ctz(imm));
                         if (pow == 0) {
                             if (dst != ar.reg) try self.asm_.moveRegister64(dst, ar.reg);
@@ -2756,6 +2963,37 @@ const OptCompiler = struct {
                             const imms: u32 = @as(u32, 63) - pow;
                             try self.emit32(0xd340_0000 | (immr << 16) | (imms << 10) | (@as(u32, ar.reg) << 5) | dst);
                         }
+                    } else if (imm > 2 and std.math.isPowerOfTwo(imm - 1)) {
+                        const pow: u6 = @intCast(@ctz(imm - 1));
+                        try self.emit32(0x8b00_0000 | (@as(u32, ar.reg) << 16) | (@as(u32, pow) << 10) | (@as(u32, ar.reg) << 5) | dst);
+                    } else handled = false;
+                },
+                .bit_and => {
+                    if (imm == 0) {
+                        try self.asm_.movImmediate64(dst, 0);
+                    } else if (imm == std.math.maxInt(u64)) {
+                        if (dst != ar.reg) try self.asm_.moveRegister64(dst, ar.reg);
+                    } else if (encodeLogicalImm(imm, 64)) |enc| {
+                        try self.emit32(0x9200_0000 | (@as(u32, enc.n) << 22) | (@as(u32, enc.immr) << 16) | (@as(u32, enc.imms) << 10) | (@as(u32, ar.reg) << 5) | dst);
+                    } else handled = false;
+                },
+                .bit_or => {
+                    if (imm == 0) {
+                        if (dst != ar.reg) try self.asm_.moveRegister64(dst, ar.reg);
+                    } else if (imm == std.math.maxInt(u64)) {
+                        try self.asm_.movImmediate64(dst, std.math.maxInt(u64));
+                    } else if (encodeLogicalImm(imm, 64)) |enc| {
+                        try self.emit32(0xb200_0000 | (@as(u32, enc.n) << 22) | (@as(u32, enc.immr) << 16) | (@as(u32, enc.imms) << 10) | (@as(u32, ar.reg) << 5) | dst);
+                    } else handled = false;
+                },
+                .bit_xor => {
+                    if (imm == 0) {
+                        if (dst != ar.reg) try self.asm_.moveRegister64(dst, ar.reg);
+                    } else if (imm == std.math.maxInt(u64)) {
+                        // MVN Xd, Xa (ORN Xd, XZR, Xa)
+                        try self.emit32(0xaa20_03e0 | (@as(u32, ar.reg) << 16) | dst);
+                    } else if (encodeLogicalImm(imm, 64)) |enc| {
+                        try self.emit32(0xd200_0000 | (@as(u32, enc.n) << 22) | (@as(u32, enc.immr) << 16) | (@as(u32, enc.imms) << 10) | (@as(u32, ar.reg) << 5) | dst);
                     } else handled = false;
                 },
                 .shl => {
@@ -2780,7 +3018,6 @@ const OptCompiler = struct {
                     const rsh: u6 = @truncate(@as(u64, 64) -% sh);
                     try self.emit32(0x93c0_0000 | (@as(u32, ar.reg) << 16) | (@as(u32, rsh) << 10) | (@as(u32, ar.reg) << 5) | dst);
                 },
-                else => handled = false,
             }
             if (handled) {
                 if (ar.owned and ar.reg != dst) self.freeReg(ar.reg);

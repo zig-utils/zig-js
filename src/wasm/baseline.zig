@@ -6288,3 +6288,176 @@ test "wasm optimize: differential div/rem strength reduction, magic multiply, co
     const stats = opt_inst.nativeBaselineStats();
     try std.testing.expectEqual(total_funcs, stats.optimized_functions);
 }
+
+test "wasm optimize: differential MADD/MSUB, negative add/sub imm, ARMv8 logical imm, and 2^k+1 mul (#1191)" {
+    if (!supported or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const exec = @import("exec.zig");
+    const alloc = std.testing.allocator;
+
+    const H = struct {
+        fn appendUleb(out: *std.ArrayList(u8), gpa: std.mem.Allocator, val: usize) !void {
+            var v = val;
+            while (true) {
+                var b: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) b |= 0x80;
+                try out.append(gpa, b);
+                if (v == 0) break;
+            }
+        }
+        fn appendSleb(out: *std.ArrayList(u8), gpa: std.mem.Allocator, val: i64) !void {
+            var v = val;
+            while (true) {
+                var b: u8 = @intCast(@as(u64, @bitCast(v)) & 0x7f);
+                v >>= 7;
+                const done = (v == 0 and (b & 0x40) == 0) or (v == -1 and (b & 0x40) != 0);
+                if (!done) b |= 0x80;
+                try out.append(gpa, b);
+                if (done) break;
+            }
+        }
+        fn appendSection(out: *std.ArrayList(u8), gpa: std.mem.Allocator, id: u8, payload: []const u8) !void {
+            try out.append(gpa, id);
+            try appendUleb(out, gpa, payload.len);
+            try out.appendSlice(gpa, payload);
+        }
+        fn appendBody(out: *std.ArrayList(u8), gpa: std.mem.Allocator, body: []const u8) !void {
+            try appendUleb(out, gpa, body.len);
+            try out.appendSlice(gpa, body);
+        }
+    };
+
+    var wasm: std.ArrayList(u8) = .empty;
+    defer wasm.deinit(alloc);
+    try wasm.appendSlice(alloc, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    // Type 0: (i32, i32, i32) -> i32, Type 1: (i64, i64, i64) -> i64
+    try H.appendSection(&wasm, alloc, 1, &.{
+        2,
+        0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f,
+        0x60, 3, 0x7e, 0x7e, 0x7e, 1, 0x7e,
+    });
+    try H.appendSection(&wasm, alloc, 3, &.{ 4, 0, 0, 1, 1 });
+
+    var code_sec: std.ArrayList(u8) = .empty;
+    defer code_sec.deinit(alloc);
+    try code_sec.append(alloc, 4);
+
+    // func 0 (i32, i32, i32) -> i32: MADD + MSUB + negative add/sub imm + 2^k+1 mul + commutative LHS const
+    var b: std.ArrayList(u8) = .empty;
+    defer b.deinit(alloc);
+    try b.appendSlice(alloc, &.{ 0 });
+    try b.appendSlice(alloc, &.{ 0x20, 0, 0x20, 1, 0x20, 2, 0x6c, 0x6a }); // a + b * c (MADD)
+    try b.appendSlice(alloc, &.{ 0x20, 1, 0x20, 0, 0x6c, 0x6b }); // - b * a (MSUB)
+    try b.appendSlice(alloc, &.{ 0x41 });
+    try H.appendSleb(&b, alloc, -4095);
+    try b.appendSlice(alloc, &.{ 0x6a, 0x41 }); // + (-4095) -> SUB #4095
+    try H.appendSleb(&b, alloc, -17);
+    try b.appendSlice(alloc, &.{ 0x6b }); // - (-17) -> ADD #17
+    try b.appendSlice(alloc, &.{ 0x41, 5, 0x20, 1, 0x6c, 0x6a }); // + (5 * b)
+    try b.appendSlice(alloc, &.{ 0x20, 2, 0x41, 9, 0x6c, 0x6a }); // + (c * 9)
+    try b.appendSlice(alloc, &.{ 0x20, 0, 0x41, 0, 0x6c, 0x6a, 0x0b }); // + (a * 0)
+    try H.appendBody(&code_sec, alloc, b.items);
+
+    // func 1 (i32, i32, i32) -> i32: ARMv8 32-bit logical immediates (repeating, wrapped, edge, non-encodable)
+    b.clearRetainingCapacity();
+    try b.append(alloc, 0);
+    const masks32 = [_]i32{
+        0x0000_00ff, 0x0000_ffff, 0x5555_5555, 0x0f0f_0f0f,
+        @bitCast(@as(u32, 0x8000_0001)), @bitCast(@as(u32, 0xffff_00ff)),
+        @bitCast(@as(u32, 0xffff_ffff)), 0, 0x1234_5678,
+    };
+    try b.appendSlice(alloc, &.{ 0x20, 0 });
+    for (masks32, 0..) |m, i| {
+        try b.appendSlice(alloc, &.{ 0x20, @intCast(i % 3), 0x41 });
+        try H.appendSleb(&b, alloc, m);
+        const op: u8 = switch (i % 3) {
+            0 => 0x71, // and
+            1 => 0x72, // or
+            else => 0x73, // xor
+        };
+        try b.appendSlice(alloc, &.{ op, 0x6a });
+    }
+    try b.append(alloc, 0x0b);
+    try H.appendBody(&code_sec, alloc, b.items);
+
+    // func 2 (i64, i64, i64) -> i64: 64-bit MADD + MSUB + negative add/sub imm + 2^k+1 mul
+    b.clearRetainingCapacity();
+    try b.append(alloc, 0);
+    try b.appendSlice(alloc, &.{ 0x20, 0, 0x20, 1, 0x20, 2, 0x7e, 0x7c }); // MADD X
+    try b.appendSlice(alloc, &.{ 0x20, 2, 0x20, 0, 0x7e, 0x7d }); // MSUB X
+    try b.appendSlice(alloc, &.{ 0x42 });
+    try H.appendSleb(&b, alloc, -4095);
+    try b.appendSlice(alloc, &.{ 0x7c, 0x42 });
+    try H.appendSleb(&b, alloc, -1);
+    try b.appendSlice(alloc, &.{ 0x7d });
+    try b.appendSlice(alloc, &.{ 0x20, 1, 0x42, 17, 0x7e, 0x7c, 0x0b }); // + b * 17
+    try H.appendBody(&code_sec, alloc, b.items);
+
+    // func 3 (i64, i64, i64) -> i64: ARMv8 64-bit logical immediates
+    b.clearRetainingCapacity();
+    try b.append(alloc, 0);
+    const masks64 = [_]i64{
+        0x00ff_00ff_00ff_00ff,
+        0x0000_0000_ffff_ffff,
+        @bitCast(@as(u64, 0x8000_0000_0000_0001)),
+        @bitCast(@as(u64, 0xffff_ffff_0000_ffff)),
+        @bitCast(@as(u64, 0x5555_5555_5555_5555)),
+        -1,
+        0,
+        0x1234_5678_9abc_def0,
+    };
+    try b.appendSlice(alloc, &.{ 0x20, 0 });
+    for (masks64, 0..) |m, i| {
+        try b.appendSlice(alloc, &.{ 0x20, @intCast(i % 3), 0x42 });
+        try H.appendSleb(&b, alloc, m);
+        const op: u8 = switch (i % 3) {
+            0 => 0x83, // i64.and
+            1 => 0x84, // i64.or
+            else => 0x85, // i64.xor
+        };
+        try b.appendSlice(alloc, &.{ op, 0x7c });
+    }
+    try b.append(alloc, 0x0b);
+    try H.appendBody(&code_sec, alloc, b.items);
+
+    try H.appendSection(&wasm, alloc, 10, code_sec.items);
+
+    var diag = types.Diagnostic{};
+    const mod = try decode.decode(alloc, wasm.items, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    const opt_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, opt_inst);
+    opt_inst.enable_native_baseline = true;
+    opt_inst.enable_native_optimize = true;
+
+    const int_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, int_inst);
+    int_inst.enable_native_baseline = false;
+
+    const samples = [_][3]u64{
+        .{ 0, 0, 0 },
+        .{ 1, 2, 3 },
+        .{ 0x7fff_ffff, 0x8000_0000, 0xffff_ffff },
+        .{ 0xdead_beef, 0xcafe_babe, 0x1357_9bdf },
+        .{ 0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210, 0x8000_0000_0000_0001 },
+    };
+    var opt_out = [_]u64{0};
+    var int_out = [_]u64{0};
+    for (0..4) |fi| {
+        for (samples) |s| {
+            try exec.invoke(opt_inst, @intCast(fi), &s, &opt_out, &diag);
+            try exec.invoke(int_inst, @intCast(fi), &s, &int_out, &diag);
+            if (fi < 2) {
+                try std.testing.expectEqual(@as(u32, @truncate(int_out[0])), @as(u32, @truncate(opt_out[0])));
+            } else {
+                try std.testing.expectEqual(int_out[0], opt_out[0]);
+            }
+        }
+    }
+    const stats = opt_inst.nativeBaselineStats();
+    try std.testing.expectEqual(@as(usize, 4), stats.optimized_functions);
+}
