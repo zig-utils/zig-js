@@ -79,6 +79,7 @@ pub const jsthread = @import("jsthread.zig");
 
 // Bytecode pipeline (tier-1 VM): compiler lowers the AST, vm executes it.
 pub const bytecode = @import("bytecode.zig");
+pub const bytecode_artifact = @import("bytecode_artifact.zig");
 pub const Compiler = @import("compiler.zig").Compiler;
 pub const vm = @import("vm.zig");
 pub const jit = @import("jit.zig");
@@ -122,6 +123,7 @@ test {
     _ = @import("unicode_normalize.zig");
     _ = @import("bytecode.zig");
     _ = @import("artifact_format.zig");
+    _ = @import("bytecode_artifact.zig");
     _ = @import("compiler.zig");
     _ = @import("vm.zig");
     _ = @import("jit.zig");
