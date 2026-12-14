@@ -2485,6 +2485,7 @@ pub const ObjectRareState = union(ObjectRareTag) {
     primitive: ObjectPrimitiveState,
     error_state: struct {
         name: []const u8 = "",
+        name_owned: bool = false,
         ctor: ?[]const u8 = null,
         stack: ?*ErrorStack = null,
         /// The stack record and its frame slice belong to the object's own
@@ -4518,7 +4519,21 @@ pub const Object = struct {
 
     pub fn setErrorName(self: *Object, fallback: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error!void {
         const state = try self.ensureRare(fallback, .error_state, .{});
+        if (state.name_owned and state.name.len != 0) {
+            self.backingFor(fallback, "cold").free(state.name);
+            state.name_owned = false;
+        }
         state.name = name;
+    }
+
+    pub fn setErrorNameOwned(self: *Object, fallback: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error!void {
+        const state = try self.ensureRare(fallback, .error_state, .{});
+        const backing = self.backingFor(fallback, "cold");
+        const owned = self.backingAllocatorIfActive() != null;
+        const copy = if (name.len == 0) "" else try backing.dupe(u8, name);
+        if (state.name_owned and state.name.len != 0) backing.free(state.name);
+        state.name = copy;
+        state.name_owned = owned and copy.len != 0;
     }
 
     pub fn setErrorCtor(self: *Object, fallback: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error!void {

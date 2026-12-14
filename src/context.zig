@@ -50969,3 +50969,82 @@ fn regexpReplaceKeepsValuesRooted(allocator: std.mem.Allocator) anyerror!void {
     try std.testing.expectEqualStrings("truetruetrue", result.asStr());
     try std.testing.expect(ctx.runtimeHeapAccounting().collections > collections_before);
 }
+
+test "Web API constructors and helpers keep execution arena flat (#1144)" {
+    try runAllocationHeavyWitness(webApiExecutionArenaFlat);
+}
+
+fn webApiExecutionArenaFlat(allocator: std.mem.Allocator) anyerror!void {
+    const Case = struct { name: []const u8, body: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "Blob(parts, type)", .body = "r = new Blob([{ toString() { return 'caf\\u00e9-' + i + '\\uD800'; } }, 'world'], { type: 'Text/Plain' }).size;" },
+        .{ .name = "Blob.slice(type)", .body = "r = baseBlob.slice(0, 5, 'Application/Octet-Stream').size;" },
+        .{ .name = "File(parts, name, type)", .body = "r = new File(['payload-' + i + '\\uD800'], 'caf\\u00e9-' + i + '\\uD800.txt', { type: 'Text/Plain' }).size;" },
+        .{ .name = "FormData.append(Blob)", .body = "var fd = new FormData(); fd.append('f\\uD800', baseBlob, 'up-' + i + '\\uD800.bin'); r = fd.get('f\\uFFFD').size;" },
+        .{ .name = "Response(text)", .body = "r = new Response('body-' + i + '\\uD800', { status: 201, statusText: 'OK' }).status;" },
+        .{ .name = "Response(USP)", .body = "r = new Response(baseUsp).status;" },
+        .{ .name = "Response.json", .body = "r = Response.json({ a: i, s: 'caf\\u00e9\\uD800' }).status;" },
+        .{ .name = "Response.redirect", .body = "r = Response.redirect('https://example.com/r/' + i, 302).status;" },
+        .{ .name = "Response.clone", .body = "r = baseResp.clone().status;" },
+        .{ .name = "Request(url, init)", .body = "r = new Request('https://example.com/p/' + i, { method: 'post', body: 'hi-' + i + '\\uD800', referrer: 'https://example.com/ref/' + i, integrity: 'sha256-' + i }).url.length;" },
+        .{ .name = "Request(Request)", .body = "r = new Request(baseReq, { method: 'PUT' }).url.length;" },
+        .{ .name = "URL.canParse", .body = "r = URL.canParse('https://example.com/path/' + i + '?q=' + i) ? 1 : 0;" },
+        .{ .name = "URL setters", .body = "baseUrl.href = 'https://example.com/a/' + i; baseUrl.pathname = '/b/' + i; baseUrl.search = 'k=' + i; baseUrl.hostname = 'sub' + (i & 7) + '.example.com'; baseUrl.port = '8080'; baseUrl.username = 'u' + i; baseUrl.password = 'p' + i; r = baseUrl.href.length;" },
+        .{ .name = "AbortController.abort", .body = "var c = new AbortController(); var dep = AbortSignal.any([c.signal]); c.abort(); r = dep.aborted ? 1 : 0;" },
+        .{ .name = "DOMException", .body = "r = new DOMException('msg-' + i, 'CustomErr' + i).name.length;" },
+    };
+
+    for (cases) |c| {
+        const ctx = try Context.createWith(allocator, .{ .enable_gc = true, .enable_jit = false, .heap_limit_bytes = 64 * 1024 * 1024 });
+        defer ctx.destroy();
+        const src = try std.fmt.allocPrint(allocator,
+            \\var next = 0, r = 0;
+            \\var baseBlob = new Blob(['abcdefghij'], {{ type: 'text/plain' }});
+            \\var baseUsp = new URLSearchParams('a=1&b=two');
+            \\var baseResp = new Response('hello', {{ status: 200, statusText: 'OK' }});
+            \\var baseReq = new Request('https://example.com/base', {{ method: 'GET' }});
+            \\var baseUrl = new URL('https://example.com/start');
+            \\function round(start, count) {{ for (var i = start; i < start + count; ++i) {{ {s} }} return r; }}
+            \\function frame() {{ var out = round(next, 100); next += 100; return out; }}
+            \\frame.bind(null);
+        , .{c.body});
+        defer allocator.free(src);
+        const frame = try ctx.evaluateProtected(src);
+        defer std.debug.assert(ctx.unprotectValue(frame));
+        var used_after_warmup: usize = 0;
+        for (0..60) |call| {
+            if (call == 20) used_after_warmup = ctx.arena_state.queryUsed();
+            const res = try ctx.callProtected(frame, null, &.{});
+            defer std.debug.assert(ctx.unprotectValue(res));
+            try std.testing.expect(res.get().isNumber() and res.get().asNum() > 0);
+        }
+        std.testing.expectEqual(used_after_warmup, ctx.arena_state.queryUsed()) catch |err| {
+            std.debug.print("Web API arena grew during {s}: before={d}, after={d}, delta={d}\n", .{
+                c.name,
+                used_after_warmup,
+                ctx.arena_state.queryUsed(),
+                ctx.arena_state.queryUsed() - used_after_warmup,
+            });
+            return err;
+        };
+    }
+
+    // #1137 Comment 2 witness: looping `new Blob([{ toString }])` under a 4 MiB
+    // heap limit must collect transient Blob backing stores rather than OOM.
+    {
+        const ctx = try Context.createWith(allocator, .{ .enable_gc = true, .enable_jit = false, .heap_limit_bytes = 4 * 1024 * 1024 });
+        defer ctx.destroy();
+        const collections_before = ctx.runtimeHeapAccounting().collections;
+        const ok = try ctx.evaluate(
+            \\var total = 0;
+            \\var chunk = 'x'.repeat(512);
+            \\for (var i = 0; i < 15000; i++) {
+            \\  var b = new Blob([{ toString() { return chunk; } }], { type: 'Text/Plain' });
+            \\  total += b.size;
+            \\}
+            \\total === 15000 * 512;
+        );
+        try std.testing.expect(ok.isBoolean() and ok.asBool());
+        try std.testing.expect(ctx.runtimeHeapAccounting().collections > collections_before);
+    }
+}

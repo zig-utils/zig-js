@@ -6432,7 +6432,7 @@ pub const Interpreter = struct {
     pub fn makeDOMException(self: *Interpreter, name: []const u8, message: []const u8) EvalError!Value {
         const obj = try gc_mod.allocObj(self.arena);
         obj.* = .{ .behavior = .{ .is_error = true } };
-        try obj.setErrorName(self.arena, try self.arena.dupe(u8, name));
+        try obj.setErrorNameOwned(self.arena, name);
         try self.captureErrorStack(obj);
         if (self.env.get("DOMException")) |ctor_v| if (ctor_v.isObject()) {
             if (ctor_v.asObj().getOwn("prototype")) |p| if (p.isObject()) obj.setProtoAtomic(p.asObj());
@@ -13107,7 +13107,7 @@ pub const Interpreter = struct {
         return try Value.strAlloc(self.arena, try primitive.toString(self.arena));
     }
 
-    pub fn keyOf(self: *Interpreter, k: Value) EvalError![]const u8 {
+    pub fn keyOfIn(self: *Interpreter, allocator: std.mem.Allocator, k: Value) EvalError![]const u8 {
         if (k.isObject() and k.asObj().is_symbol) return try self.registerSymbol(k.asObj());
         // ToPropertyKey: an object key is first ToPrimitive(key, string) — running
         // its `[Symbol.toPrimitive]`/`toString`/`valueOf` (a TypeError if none
@@ -13117,11 +13117,15 @@ pub const Interpreter = struct {
             if (prim.isObject() and prim.asObj().is_symbol) return try self.registerSymbol(prim.asObj());
             // Property keys are canonical WTF-8 (compared by bytes, read by JSON /
             // enumeration), so re-encode a flat-latin1 string key.
-            if (prim.isString()) return value.encodeStringKey(self.arena, try prim.asWtf8(self.arena));
-            return value.encodeStringKey(self.arena, try prim.toString(self.arena));
+            if (prim.isString()) return value.encodeStringKey(allocator, try prim.asWtf8(allocator));
+            return value.encodeStringKey(allocator, try prim.toString(allocator));
         }
-        if (k.isString()) return value.encodeStringKey(self.arena, try k.asWtf8(self.arena));
-        return value.encodeStringKey(self.arena, try k.toString(self.arena));
+        if (k.isString()) return value.encodeStringKey(allocator, try k.asWtf8(allocator));
+        return value.encodeStringKey(allocator, try k.toString(allocator));
+    }
+
+    pub fn keyOf(self: *Interpreter, k: Value) EvalError![]const u8 {
+        return self.keyOfIn(self.arena, k);
     }
 
     fn cachedSymbol(self: *const Interpreter, key: []const u8) ?*value.Object {
@@ -53708,8 +53712,11 @@ fn domExceptionConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) 
     var dom_roots = OperandRoots{ .values = &dom_roots_buf, .previous = self.gc_operand_roots };
     self.gc_operand_roots = &dom_roots;
     defer self.gc_operand_roots = dom_roots.previous;
-    const message = if (args.len > 0 and !args[0].isUndefined()) try self.toStringWtf8Rooted(args[0], &dom_roots_buf[0]) else "";
-    const name = if (args.len > 1 and !args[1].isUndefined()) try self.toStringWtf8Rooted(args[1], &dom_roots_buf[1]) else "Error";
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    const message = if (args.len > 0 and !args[0].isUndefined()) try self.toStringWtf8RootedIn(tmp, args[0], &dom_roots_buf[0]) else "";
+    const name = if (args.len > 1 and !args[1].isUndefined()) try self.toStringWtf8RootedIn(tmp, args[1], &dom_roots_buf[1]) else "Error";
     return self.makeDOMException(name, message);
 }
 
@@ -54824,13 +54831,13 @@ fn urlConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
     var url_roots = OperandRoots{ .values = &url_roots_buf, .previous = self.gc_operand_roots };
     self.gc_operand_roots = &url_roots;
     defer self.gc_operand_roots = url_roots.previous;
-    const input = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), &url_roots_buf[0]);
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const scratch_alloc = scratch.allocator();
+    const input = try self.toStringWtf8RootedIn(scratch_alloc, if (args.len > 0) args[0] else Value.undef(), &url_roots_buf[0]);
     var base: ?UrlParts = null;
     if (args.len > 1 and !args[1].isUndefined()) {
-        const bs = try self.toStringWtf8Rooted(args[1], &url_roots_buf[1]);
+        const bs = try self.toStringWtf8RootedIn(scratch_alloc, args[1], &url_roots_buf[1]);
         base = (try urlParse(scratch_alloc, bs, null)) orelse return self.throwError("TypeError", "Invalid base URL");
     }
     const parts = (try urlParse(scratch_alloc, input, base)) orelse return self.throwError("TypeError", "Invalid URL");
@@ -54919,10 +54926,10 @@ fn urlHashSetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
     var v_root: OperandFrame(1) = .{};
     v_root.enter(self);
     defer v_root.leave(self);
-    var v = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), v_root.slot(0));
-    if (v.len > 0 and v[0] == '#') v = v[1..];
     var scratch = self.stringScratch();
     defer scratch.deinit();
+    var v = try self.toStringWtf8RootedIn(scratch.allocator(), if (args.len > 0) args[0] else Value.undef(), v_root.slot(0));
+    if (v.len > 0 and v[0] == '#') v = v[1..];
     if (v.len == 0) {
         p.fragment = null;
     } else {
@@ -54964,17 +54971,20 @@ fn urlSetter(comptime which: []const u8) value.NativeFn {
             var val_root: OperandFrame(1) = .{};
             val_root.enter(self);
             defer val_root.leave(self);
-            const val = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), val_root.slot(0));
+            var scratch = self.stringScratch();
+            defer scratch.deinit();
+            const tmp = scratch.allocator();
+            const val = try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), val_root.slot(0));
             const special = urlIsSpecialScheme(p.scheme);
             const enc = struct {
-                fn f(s: *Interpreter, in: []const u8, set: UrlEncSet) EvalError![]const u8 {
+                fn f(allocator: std.mem.Allocator, in: []const u8, set: UrlEncSet) EvalError![]const u8 {
                     var b: std.ArrayListUnmanaged(u8) = .empty;
-                    try urlPercentEncode(s.arena, &b, in, set);
+                    try urlPercentEncode(allocator, &b, in, set);
                     return b.items;
                 }
             }.f;
             if (comptime std.mem.eql(u8, which, "href")) {
-                const np = (try urlParse(self.arena, val, null)) orelse return self.throwError("TypeError", "Invalid URL");
+                const np = (try urlParse(tmp, val, null)) orelse return self.throwError("TypeError", "Invalid URL");
                 try urlStore(self, o, np);
                 try urlRefreshSearchParams(self, o, np.query);
                 return Value.undef();
@@ -54986,7 +54996,7 @@ fn urlSetter(comptime which: []const u8) value.NativeFn {
                 var sb: std.ArrayListUnmanaged(u8) = .empty;
                 for (s) |c| {
                     if (!(std.ascii.isAlphanumeric(c) or c == '+' or c == '-' or c == '.')) return Value.undef();
-                    try sb.append(self.arena, std.ascii.toLower(c));
+                    try sb.append(tmp, std.ascii.toLower(c));
                 }
                 // WHATWG forbids toggling the special/non-special class of a scheme.
                 if (urlIsSpecialScheme(sb.items) != special) return Value.undef();
@@ -54999,9 +55009,9 @@ fn urlSetter(comptime which: []const u8) value.NativeFn {
                 std.mem.eql(u8, which, "host") or std.mem.eql(u8, which, "hostname") or std.mem.eql(u8, which, "port"));
             if (authority_setter and (p.host == null or p.opaque_path)) return Value.undef();
             if (comptime std.mem.eql(u8, which, "username")) {
-                p.username = try enc(self, val, .userinfo);
+                p.username = try enc(tmp, val, .userinfo);
             } else if (comptime std.mem.eql(u8, which, "password")) {
-                p.password = try enc(self, val, .userinfo);
+                p.password = try enc(tmp, val, .userinfo);
             } else if (comptime std.mem.eql(u8, which, "port")) {
                 if (val.len == 0) {
                     p.port = "";
@@ -55009,35 +55019,35 @@ fn urlSetter(comptime which: []const u8) value.NativeFn {
                     var end: usize = 0;
                     while (end < val.len and std.ascii.isDigit(val[end])) end += 1;
                     if (end == 0) return Value.undef();
-                    p.port = (try urlNormalizePort(self.arena, p.scheme, val[0..end])) orelse return Value.undef();
+                    p.port = (try urlNormalizePort(tmp, p.scheme, val[0..end])) orelse return Value.undef();
                 }
             } else if (comptime std.mem.eql(u8, which, "hostname")) {
                 if (val.len == 0 and special) return Value.undef();
-                p.host = if (val.len == 0) "" else (try urlCanonHost(self.arena, p.scheme, val)) orelse return Value.undef();
+                p.host = if (val.len == 0) "" else (try urlCanonHost(tmp, p.scheme, val)) orelse return Value.undef();
             } else if (comptime std.mem.eql(u8, which, "host")) {
                 var hs = val;
                 var new_port: ?[]const u8 = null;
                 if (hs.len > 0 and hs[0] == '[') {
                     const close = std.mem.indexOfScalar(u8, hs, ']') orelse return Value.undef();
                     const tail = hs[close + 1 ..];
-                    if (tail.len > 0 and tail[0] == ':') new_port = (try urlNormalizePort(self.arena, p.scheme, tail[1..])) orelse return Value.undef();
+                    if (tail.len > 0 and tail[0] == ':') new_port = (try urlNormalizePort(tmp, p.scheme, tail[1..])) orelse return Value.undef();
                     hs = hs[0 .. close + 1];
                 } else if (std.mem.lastIndexOfScalar(u8, hs, ':')) |colon| {
-                    new_port = (try urlNormalizePort(self.arena, p.scheme, hs[colon + 1 ..])) orelse return Value.undef();
+                    new_port = (try urlNormalizePort(tmp, p.scheme, hs[colon + 1 ..])) orelse return Value.undef();
                     hs = hs[0..colon];
                 }
                 if (hs.len == 0 and special) return Value.undef();
-                p.host = (try urlCanonHost(self.arena, p.scheme, hs)) orelse return Value.undef();
+                p.host = (try urlCanonHost(tmp, p.scheme, hs)) orelse return Value.undef();
                 if (new_port) |np| p.port = np;
             } else if (comptime std.mem.eql(u8, which, "pathname")) {
                 if (p.opaque_path) return Value.undef();
                 var pb: std.ArrayListUnmanaged(u8) = .empty;
-                try urlEncodeNormalizePath(self.arena, &pb, val, special);
+                try urlEncodeNormalizePath(tmp, &pb, val, special);
                 p.path = pb.items;
             } else if (comptime std.mem.eql(u8, which, "search")) {
                 var s = val;
                 if (s.len > 0 and s[0] == '?') s = s[1..];
-                p.query = if (s.len == 0) null else try enc(self, s, if (special) .special_query else .query);
+                p.query = if (s.len == 0) null else try enc(tmp, s, if (special) .special_query else .query);
                 try urlStore(self, o, p);
                 try urlRefreshSearchParams(self, o, p.query);
                 return Value.undef();
@@ -55054,12 +55064,15 @@ fn urlCanParseFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
     var url_roots = OperandRoots{ .values = &url_roots_buf, .previous = self.gc_operand_roots };
     self.gc_operand_roots = &url_roots;
     defer self.gc_operand_roots = url_roots.previous;
-    const input = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), &url_roots_buf[0]);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    const input = try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), &url_roots_buf[0]);
     var base: ?UrlParts = null;
     if (args.len > 1 and !args[1].isUndefined()) {
-        base = (try urlParse(self.arena, try self.toStringWtf8Rooted(args[1], &url_roots_buf[1]), null)) orelse return Value.boolVal(false);
+        base = (try urlParse(tmp, try self.toStringWtf8RootedIn(tmp, args[1], &url_roots_buf[1]), null)) orelse return Value.boolVal(false);
     }
-    return Value.boolVal((try urlParse(self.arena, input, base)) != null);
+    return Value.boolVal((try urlParse(tmp, input, base)) != null);
 }
 
 // ===== process EventEmitter =========================================
@@ -55079,7 +55092,9 @@ fn processListeners(self: *Interpreter, process_obj: *value.Object) EvalError!*v
 }
 
 fn processEventKey(self: *Interpreter, event: Value) EvalError!Value {
-    return Value.strOwned(self.arena, try self.arena.dupe(u8, try self.keyOf(event)));
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    return Value.strAlloc(self.arena, try self.keyOfIn(scratch.allocator(), event));
 }
 
 fn processListenerMatches(rec: Value, event_key: Value, listener: ?Value) bool {
@@ -55801,7 +55816,10 @@ fn abortSignalHasJsObservation(self: *Interpreter, sig: *value.Object) EvalError
     }
     const listeners = sig.getOwn("\x00etl") orelse return false;
     if (!listeners.isObject()) return false;
-    for (try listeners.asObj().internalElementsSnapshot(self.arena)) |record| {
+    const tmp = gc_mod.temporaryAllocator(self.arena);
+    const snapshot = try listeners.asObj().internalElementsSnapshot(tmp);
+    defer tmp.free(snapshot);
+    for (snapshot) |record| {
         if (!record.isObject()) continue;
         const item = record.asObj();
         const event_type = item.getOwn("\x00Lt") orelse continue;
@@ -55850,42 +55868,68 @@ fn dispatchNamedEvent(self: *Interpreter, target: *value.Object, name: []const u
     try ev.setOwn(self.arena, rs, "\x00Ets", Value.num(0));
     _ = try etDispatchFn(self, Value.obj(target), &.{Value.obj(ev)});
 }
-fn markAbortSignal(self: *Interpreter, sig: *value.Object, reason: Value, ordered: *std.ArrayListUnmanaged(*value.Object)) EvalError!void {
+const OrderedAbortSignal = struct { root: usize, fallback: Value };
+
+fn markAbortSignal(self: *Interpreter, sig: *value.Object, reason_root: usize, reason_fallback: Value, ordered: *std.ArrayListUnmanaged(OrderedAbortSignal)) EvalError!void {
     if (evBool(sig, "\x00ASaborted")) return;
-    try sig.setOwn(self.arena, self.root_shape, "\x00ASreason", reason);
-    try sig.setOwn(self.arena, self.root_shape, "\x00ASaborted", Value.boolVal(true));
-    try ordered.append(self.arena, sig);
-    if (sig.getOwn("\x00ASdeps")) |dv| if (dv.isObject()) {
-        for (try dv.asObj().internalElementsSnapshot(self.arena)) |dep| {
-            if (dep.isObject()) try markAbortSignal(self, dep.asObj(), reason, ordered);
+    const tmp = gc_mod.temporaryAllocator(self.arena);
+    const sig_root = try self.pushTempRoot(Value.obj(sig));
+    try ordered.append(tmp, .{ .root = sig_root, .fallback = Value.obj(sig) });
+    try sig.setOwn(self.arena, self.root_shape, "\x00ASreason", self.tempRoot(reason_root, reason_fallback));
+    try self.tempRoot(sig_root, Value.obj(sig)).asObj().setOwn(self.arena, self.root_shape, "\x00ASaborted", Value.boolVal(true));
+    if (self.tempRoot(sig_root, Value.obj(sig)).asObj().getOwn("\x00ASdeps")) |dv| if (dv.isObject()) {
+        const deps = try dv.asObj().internalElementsSnapshot(tmp);
+        defer tmp.free(deps);
+        const deps_root = try self.pushTempRootSlice(deps);
+        for (deps, 0..) |dep_init, idx| {
+            const dep = self.tempRoot(deps_root + idx, dep_init);
+            if (dep.isObject()) try markAbortSignal(self, dep.asObj(), reason_root, reason_fallback, ordered);
         }
     };
 }
 
 fn runAbortSignalSteps(self: *Interpreter, sig: *value.Object, reason: Value) EvalError!void {
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const sig_root = try self.pushTempRoot(Value.obj(sig));
+    const reason_root = try self.pushTempRoot(reason);
     if (abortSignalNativeState(sig)) |native| {
         if (native.cancel_timeout) |cancel| cancel(native);
-        if (native.run_abort_steps) |run| run(native.owner, reason);
+        if (native.run_abort_steps) |run| run(native.owner, self.tempRoot(reason_root, reason));
     }
     // Remove listeners that were added with this signal (addEventListener signal
     // option) before firing, so they do not run for the abort event.
-    if (sig.getOwn("\x00ASremovals")) |rv| if (rv.isObject()) {
-        for (try rv.asObj().internalElementsSnapshot(self.arena)) |e| {
+    if (self.tempRoot(sig_root, Value.obj(sig)).asObj().getOwn("\x00ASremovals")) |rv| if (rv.isObject()) {
+        const tmp = gc_mod.temporaryAllocator(self.arena);
+        const removals = try rv.asObj().internalElementsSnapshot(tmp);
+        defer tmp.free(removals);
+        const rem_root = try self.pushTempRootSlice(removals);
+        for (removals, 0..) |e_init, idx| {
+            const e = self.tempRoot(rem_root + idx, e_init);
             if (!e.isObject()) continue;
             const tgt = e.asObj().getOwn("\x00SRtgt") orelse continue;
             const rec = e.asObj().getOwn("\x00SRrec") orelse continue;
             if (tgt.isObject() and rec.isObject()) try etRemoveRecord(self, tgt.asObj(), rec.asObj());
         }
     };
-    try dispatchNamedEvent(self, sig, "abort");
+    try dispatchNamedEvent(self, self.tempRoot(sig_root, Value.obj(sig)).asObj(), "abort");
 }
 
 pub fn signalAbort(self: *Interpreter, sig: *value.Object, reason: Value) EvalError!void {
     if (!sig.behavior.is_abort_signal or evBool(sig, "\x00ASaborted")) return;
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const sig_root = try self.pushTempRoot(Value.obj(sig));
     const r = if (reason.isUndefined()) try self.makeDOMException("AbortError", "This operation was aborted") else reason;
-    var ordered: std.ArrayListUnmanaged(*value.Object) = .empty;
-    try markAbortSignal(self, sig, r, &ordered);
-    for (ordered.items) |item| try runAbortSignalSteps(self, item, r);
+    const r_root = try self.pushTempRoot(r);
+    const tmp = gc_mod.temporaryAllocator(self.arena);
+    var ordered: std.ArrayListUnmanaged(OrderedAbortSignal) = .empty;
+    defer ordered.deinit(tmp);
+    try markAbortSignal(self, self.tempRoot(sig_root, Value.obj(sig)).asObj(), r_root, r, &ordered);
+    for (ordered.items) |entry| {
+        const item = self.tempRoot(entry.root, entry.fallback);
+        if (item.isObject()) try runAbortSignalSteps(self, item.asObj(), self.tempRoot(r_root, r));
+    }
 }
 
 /// DOM's dependent-signal operation for the single-source case used by
@@ -57282,14 +57326,17 @@ pub fn formDataCreateFromURLQuery(self: *Interpreter, query: []const u8) EvalErr
     const allocation = try fdAllocate(self);
     const input = query;
     if (input.len != 0) {
+        var scratch = self.stringScratch();
+        defer scratch.deinit();
+        const tmp = scratch.allocator();
         var segments = std.mem.splitScalar(u8, input, '&');
         while (segments.next()) |segment| {
             if (segment.len == 0) continue;
             const equal = std.mem.indexOfScalar(u8, segment, '=');
             const raw_name = if (equal) |index| segment[0..index] else segment;
             const raw_value = if (equal) |index| segment[index + 1 ..] else "";
-            const name = try formUrlDecode(self, raw_name);
-            const string = try formUrlDecode(self, raw_value);
+            const name = try formUrlDecodeIn(tmp, raw_name);
+            const string = try formUrlDecodeIn(tmp, raw_value);
             try fdPushString(self, allocation.list, name, string);
         }
     }
@@ -57297,8 +57344,11 @@ pub fn formDataCreateFromURLQuery(self: *Interpreter, query: []const u8) EvalErr
 }
 
 pub fn formDataAppendString(self: *Interpreter, form: Value, name: []const u8, string: []const u8) EvalError!void {
-    const normalized_name = try wtf8ToUtf8Bytes(self.arena, name);
-    const normalized_string = try wtf8ToUtf8Bytes(self.arena, string);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    const normalized_name = try wtf8ToUtf8Bytes(tmp, name);
+    const normalized_string = try wtf8ToUtf8Bytes(tmp, string);
     try fdPushString(self, try fdList(self, form), normalized_name, normalized_string);
 }
 
@@ -57310,8 +57360,11 @@ pub fn formDataAppendNativeBlob(
     filename: []const u8,
     source: ?Value,
 ) EvalError!void {
-    const normalized_name = try wtf8ToUtf8Bytes(self.arena, name);
-    const normalized_filename = try wtf8ToUtf8Bytes(self.arena, filename);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    const normalized_name = try wtf8ToUtf8Bytes(tmp, name);
+    const normalized_filename = try wtf8ToUtf8Bytes(tmp, filename);
     const file = if (source) |blob|
         try blobCloneAsFile(self, blob.asObj(), normalized_filename)
     else
@@ -57322,7 +57375,10 @@ pub fn formDataAppendNativeBlob(
 }
 
 pub fn formDataCount(self: *Interpreter, form: Value) EvalError!usize {
-    return (try (try fdList(self, form)).internalElementsSnapshot(self.arena)).len;
+    const tmp = gc_mod.temporaryAllocator(self.arena);
+    const snap = try (try fdList(self, form)).internalElementsSnapshot(tmp);
+    defer tmp.free(snap);
+    return snap.len;
 }
 
 pub fn formDataEntries(self: *Interpreter, form: Value) EvalError![]FormDataEntry {
@@ -57422,13 +57478,13 @@ fn blobBytesOf(o: *value.Object) []const u8 {
     return &.{};
 }
 /// Valid Blob/File type: all chars in U+0020..U+007E; lowercased, else "".
-fn blobNormalizeType(self: *Interpreter, t: []const u8) EvalError![]const u8 {
+fn blobNormalizeTypeIn(allocator: std.mem.Allocator, t: []const u8) EvalError![]const u8 {
     for (t) |c| if (c < 0x20 or c > 0x7E) return "";
-    const buf = try self.arena.alloc(u8, t.len);
+    const buf = try allocator.alloc(u8, t.len);
     for (t, 0..) |c, i| buf[i] = std.ascii.toLower(c);
     return buf;
 }
-fn blobConcatParts(self: *Interpreter, parts_v: Value) EvalError![]u8 {
+fn blobConcatPartsIn(self: *Interpreter, allocator: std.mem.Allocator, parts_v: Value) EvalError![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     if (parts_v.isUndefined()) return out.items;
     // WebIDL sequence conversion requires an object; a primitive (e.g. a bare
@@ -57441,14 +57497,17 @@ fn blobConcatParts(self: *Interpreter, parts_v: Value) EvalError![]u8 {
         const part = parts[i];
         if (blobIsBlob(part)) {
             if (!blobHasBytes(part.asObj())) return self.throwError("TypeError", "Native Blob data is unavailable");
-            try out.appendSlice(self.arena, blobBytesOf(part.asObj()));
+            try out.appendSlice(allocator, blobBytesOf(part.asObj()));
         } else if (bufferSourceBytes(part)) |b| {
-            try out.appendSlice(self.arena, b);
+            try out.appendSlice(allocator, b);
         } else {
             var text_root: OperandFrame(1) = .{};
             text_root.enter(self);
             defer text_root.leave(self);
-            try out.appendSlice(self.arena, try wtf8ToUtf8Bytes(self.arena, try self.toStringWtf8Rooted(part, text_root.slot(0))));
+            var part_scratch = self.stringScratch();
+            defer part_scratch.deinit();
+            const part_tmp = part_scratch.allocator();
+            try out.appendSlice(allocator, try wtf8ToUtf8Bytes(part_tmp, try self.toStringWtf8RootedIn(part_tmp, part, text_root.slot(0))));
         }
     }
     return out.items;
@@ -57485,7 +57544,9 @@ fn blobMakeNativeFile(self: *Interpreter, raw_blob: *anyopaque, filename: []cons
     return obj;
 }
 fn blobCloneAsFile(self: *Interpreter, source: *value.Object, filename: []const u8) EvalError!*value.Object {
-    const normalized_name = try wtf8ToUtf8Bytes(self.arena, filename);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const normalized_name = try wtf8ToUtf8Bytes(scratch.allocator(), filename);
     if (!blobHasBytes(source)) {
         const raw = source.private_data orelse return self.throwError("TypeError", "Native Blob identity is unavailable");
         return blobMakeNativeFile(self, raw, normalized_name);
@@ -57506,11 +57567,19 @@ fn blobConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'Blob': Please use the 'new' operator");
-    const bytes = try blobConcatParts(self, if (args.len > 0) args[0] else Value.undef());
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    const bytes = try blobConcatPartsIn(self, tmp, if (args.len > 0) args[0] else Value.undef());
     var ty: []const u8 = "";
     if (args.len > 1 and args[1].isObject()) {
         const tv = try self.getProperty(args[1], "type");
-        if (!tv.isUndefined()) ty = try blobNormalizeType(self, try self.toStringV(tv));
+        if (!tv.isUndefined()) {
+            var ty_root: OperandFrame(1) = .{};
+            ty_root.enter(self);
+            defer ty_root.leave(self);
+            ty = try blobNormalizeTypeIn(tmp, try self.toStringWtf8RootedIn(tmp, tv, ty_root.slot(0)));
+        }
     }
     return Value.obj(try blobMake(self, "Blob", bytes, ty));
 }
@@ -57546,8 +57615,16 @@ fn blobSliceFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErro
     const start: usize = if (args.len > 0 and !args[0].isUndefined()) blobClampIndex(try self.toNumberV(args[0]), len) else 0;
     const end: usize = if (args.len > 1 and !args[1].isUndefined()) blobClampIndex(try self.toNumberV(args[1]), len) else len;
     const span: []const u8 = if (end > start) bytes[start..end] else &.{};
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
     var ty: []const u8 = "";
-    if (args.len > 2 and !args[2].isUndefined()) ty = try blobNormalizeType(self, try self.toStringV(args[2]));
+    if (args.len > 2 and !args[2].isUndefined()) {
+        var ty_root: OperandFrame(1) = .{};
+        ty_root.enter(self);
+        defer ty_root.leave(self);
+        ty = try blobNormalizeTypeIn(tmp, try self.toStringWtf8RootedIn(tmp, args[2], ty_root.slot(0)));
+    }
     return Value.obj(try blobMake(self, "Blob", span, ty));
 }
 fn blobTextFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -57584,16 +57661,19 @@ fn fileConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'File': Please use the 'new' operator");
     if (args.len < 2) return self.throwError("TypeError", "Failed to construct 'File': 2 arguments required");
-    const bytes = try blobConcatParts(self, args[0]);
-    var name_root: OperandFrame(1) = .{};
-    name_root.enter(self);
-    defer name_root.leave(self);
-    const name = try wtf8ToUtf8Bytes(self.arena, try self.toStringWtf8Rooted(args[1], name_root.slot(0)));
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    const bytes = try blobConcatPartsIn(self, tmp, args[0]);
+    var text_roots: OperandFrame(2) = .{};
+    text_roots.enter(self);
+    defer text_roots.leave(self);
+    const name = try wtf8ToUtf8Bytes(tmp, try self.toStringWtf8RootedIn(tmp, args[1], text_roots.slot(0)));
     var ty: []const u8 = "";
     var last_mod: f64 = 0;
     if (args.len > 2 and args[2].isObject()) {
         const tv = try self.getProperty(args[2], "type");
-        if (!tv.isUndefined()) ty = try blobNormalizeType(self, try self.toStringV(tv));
+        if (!tv.isUndefined()) ty = try blobNormalizeTypeIn(tmp, try self.toStringWtf8RootedIn(tmp, tv, text_roots.slot(1)));
         const lm = try self.getProperty(args[2], "lastModified");
         if (!lm.isUndefined()) last_mod = try self.toNumberV(lm);
     }
@@ -58617,7 +58697,7 @@ fn rscParseMultipart(self: *Interpreter, bytes: []const u8, content_type: []cons
         const body = bytes[body_start..body_end];
         if (rscDispositionParameter(disposition, "filename")) |filename| {
             const raw_type = rscHeaderValue(headers, "content-type") orelse "application/octet-stream";
-            const normalized_type = try blobNormalizeType(self, raw_type);
+            const normalized_type = try blobNormalizeTypeIn(tmp, raw_type);
             const file = try blobMake(self, "File", body, normalized_type);
             try file.setOwn(self.arena, self.root_shape, "\x00filename", try Value.strAlloc(self.arena, try utf8DecodeReplacingIn(tmp, filename)));
             try file.setOwn(self.arena, self.root_shape, "\x00filemod", Value.num(0));
@@ -58661,7 +58741,7 @@ fn rscFinalize(self: *Interpreter, state: *value.Object) EvalError!Value {
         const buffer = try self.makeArrayBuffer(try rscMeasureBytes(self, chunks));
         try rscWriteBytes(self, chunks, buffer.arrayBuffer().?.bytes());
         const content_type = try rscContentTypeIn(self, tmp, rscStateValue(state, "\x00rscContentType"));
-        return Value.obj(try blobMakeWithBuffer(self, "Blob", buffer, try blobNormalizeType(self, content_type)));
+        return Value.obj(try blobMakeWithBuffer(self, "Blob", buffer, try blobNormalizeTypeIn(tmp, content_type)));
     }
     const bytes = try rscCollectBytesIn(self, tmp, chunks);
     if (std.mem.eql(u8, kind_name, "form_data")) {
@@ -58701,7 +58781,10 @@ fn rscReadFulfilled(self: *Interpreter, result: Value, state: *value.Object) Eva
     }
     const chunk = try rscNormalizeChunk(self, try self.getProperty(result, "value"));
     if (rscByteSink(state)) |sink| {
-        const bytes = if (chunk.isString()) try wtf8ToUtf8Bytes(self.arena, try chunk.asWtf8(self.arena)) else bufferSourceBytes(chunk) orelse
+        var scratch = self.stringScratch();
+        defer scratch.deinit();
+        const tmp = scratch.allocator();
+        const bytes = if (chunk.isString()) try wtf8ToUtf8Bytes(tmp, try chunk.asWtf8(tmp)) else bufferSourceBytes(chunk) orelse
             return self.throwError("TypeError", "ReadableStream produced an invalid chunk");
         try sink.write(sink.context, self, bytes);
         try rscStep(self, state);
@@ -58808,10 +58891,11 @@ fn readableStreamConsumeInner(
 // Rbody(ArrayBuffer|ReadableStream|null)/RbodyUsed. Request state: \x00Qurl/Qmethod/Qheaders/
 // Qbody/QbodyUsed + the request-init string slots (cache/credentials/…).
 const BodyExtract = struct { bytes: ?[]const u8, stream: ?Value = null, ctype: ?[]const u8 };
-/// A String body is returned as bytes borrowed from the coerced String cell;
-/// `text_slot` is the caller's operand-root slot that keeps the cell alive
-/// until the caller has stored the body.
-fn fetchExtractBody(self: *Interpreter, body_v: Value, text_slot: *Value) EvalError!BodyExtract {
+/// A String body is returned as bytes borrowed from the coerced String cell or
+/// transcoded into `allocator`; `text_slot` is the caller's operand-root slot
+/// that keeps the coerced String cell alive until the caller has stored the
+/// body.
+fn fetchExtractBody(self: *Interpreter, allocator: std.mem.Allocator, body_v: Value, text_slot: *Value) EvalError!BodyExtract {
     if (body_v.isUndefined() or body_v.isNull()) return .{ .bytes = null, .ctype = null };
     if (rsIsStream(body_v)) return .{ .bytes = null, .stream = body_v, .ctype = null };
     if (blobIsBlob(body_v)) {
@@ -58821,10 +58905,10 @@ fn fetchExtractBody(self: *Interpreter, body_v: Value, text_slot: *Value) EvalEr
         return .{ .bytes = blobBytesOf(body_v.asObj()), .ctype = ct };
     }
     if (body_v.isObject() and body_v.asObj().getOwn("\x00usp") != null) {
-        return .{ .bytes = try uspToString(self, body_v), .ctype = "application/x-www-form-urlencoded;charset=UTF-8" };
+        return .{ .bytes = try uspToStringIn(self, allocator, body_v), .ctype = "application/x-www-form-urlencoded;charset=UTF-8" };
     }
     if (bufferSourceBytes(body_v)) |b| return .{ .bytes = b, .ctype = null };
-    return .{ .bytes = try wtf8ToUtf8Bytes(self.arena, try self.toStringWtf8Rooted(body_v, text_slot)), .ctype = "text/plain;charset=UTF-8" };
+    return .{ .bytes = try wtf8ToUtf8Bytes(allocator, try self.toStringWtf8RootedIn(allocator, body_v, text_slot)), .ctype = "text/plain;charset=UTF-8" };
 }
 fn fetchMakeHeaders(self: *Interpreter, init_v: Value, guard: fetch_headers.Guard) EvalError!*value.Object {
     const created = try fetchHeadersCreateEmptyGuarded(self, guard);
@@ -58868,7 +58952,9 @@ fn fetchBodyContentType(self: *Interpreter, object: *value.Object) EvalError!Val
     const headers_value = object.getOwn("\x00Rheaders") orelse object.getOwn("\x00Qheaders") orelse return Value.str("");
     if (!headers_value.isObject()) return Value.str("");
     const record = try headersRecord(self, headers_value);
-    const content_type = (record.getCopy(self.arena, "content-type") catch |err| return headersThrow(self, err)) orelse "";
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const content_type = (record.getCopy(scratch.allocator(), "content-type") catch |err| return headersThrow(self, err)) orelse "";
     return headersStringValue(self, content_type);
 }
 fn fetchEnsureBodyStream(self: *Interpreter, object: *value.Object) EvalError!?*value.Object {
@@ -59011,18 +59097,21 @@ fn responseConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     var text_roots: OperandFrame(2) = .{};
     text_roots.enter(self);
     defer text_roots.leave(self);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
     var headers_init: Value = Value.undef();
     if (args.len > 1 and args[1].isObject()) {
         const sv = try self.getProperty(args[1], "status");
         if (!sv.isUndefined()) status = try self.toNumberV(sv);
         const stv = try self.getProperty(args[1], "statusText");
-        if (!stv.isUndefined()) status_text = try self.toStringWtf8Rooted(stv, text_roots.slot(0));
+        if (!stv.isUndefined()) status_text = try self.toStringWtf8RootedIn(tmp, stv, text_roots.slot(0));
         headers_init = try self.getProperty(args[1], "headers");
     }
     if (status < 200 or status > 599) return self.throwError("RangeError", "Failed to construct 'Response': The status provided is outside the range [200, 599].");
     const st: u32 = @intFromFloat(status);
     const headers = try fetchMakeHeaders(self, headers_init, .response);
-    const be = try fetchExtractBody(self, body_v, text_roots.slot(1));
+    const be = try fetchExtractBody(self, tmp, body_v, text_roots.slot(1));
     if ((be.bytes != null or be.stream != null) and (st == 204 or st == 205 or st == 304))
         return self.throwError("TypeError", "Response with null body status cannot have body");
     try responseApplyBodyCT(self, headers, be);
@@ -59076,10 +59165,13 @@ fn responseCloneFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     const response_type = source.getOwn("\x00Rtype") orelse Value.str("default");
     const url = source.getOwn("\x00Rurl") orelse Value.str("");
     const redirected = source.getOwn("\x00Rredirected") orelse Value.boolVal(false);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
     return Value.obj(try responseMake(
         self,
         status,
-        if (status_text.isString()) try status_text.asWtf8(self.arena) else "",
+        if (status_text.isString()) try status_text.asWtf8(tmp) else "",
         headers,
         try fetchCloneBody(self, source),
         if (response_type.isString()) response_type.asStr() else "default",
@@ -59100,10 +59192,13 @@ fn responseJsonStaticFn(ctx: *anyopaque, this: Value, args: []const Value) value
     const stringify = try self.getProperty(json, "stringify");
     const jstr = try self.callValue(stringify, &.{if (args.len > 0) args[0] else Value.undef()});
     if (jstr.isUndefined()) return self.throwError("TypeError", "The data is not JSON serializable");
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
     var bytes_root: OperandFrame(1) = .{};
     bytes_root.enter(self);
     defer bytes_root.leave(self);
-    const bytes = try wtf8ToUtf8Bytes(self.arena, try self.toStringWtf8Rooted(jstr, bytes_root.slot(0)));
+    const bytes = try wtf8ToUtf8Bytes(tmp, try self.toStringWtf8RootedIn(tmp, jstr, bytes_root.slot(0)));
     var status: u32 = 200;
     var status_text: []const u8 = "";
     var status_text_root: OperandFrame(1) = .{};
@@ -59114,7 +59209,7 @@ fn responseJsonStaticFn(ctx: *anyopaque, this: Value, args: []const Value) value
         const sv = try self.getProperty(args[1], "status");
         if (!sv.isUndefined()) status = @intFromFloat(try self.toNumberV(sv));
         const stv = try self.getProperty(args[1], "statusText");
-        if (!stv.isUndefined()) status_text = try self.toStringWtf8Rooted(stv, status_text_root.slot(0));
+        if (!stv.isUndefined()) status_text = try self.toStringWtf8RootedIn(tmp, stv, status_text_root.slot(0));
         headers_init = try self.getProperty(args[1], "headers");
     }
     const headers = try fetchMakeHeaders(self, headers_init, .response);
@@ -59125,12 +59220,15 @@ fn responseJsonStaticFn(ctx: *anyopaque, this: Value, args: []const Value) value
 fn responseRedirectStaticFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
     var url_raw_root: OperandFrame(1) = .{};
     url_raw_root.enter(self);
     defer url_raw_root.leave(self);
-    const url_raw = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), url_raw_root.slot(0));
-    const parsed = (try urlParse(self.arena, url_raw, null)) orelse return self.throwError("TypeError", "Failed to execute 'redirect' on 'Response': Invalid URL");
-    const url = try urlSerialize(self.arena, parsed, false);
+    const url_raw = try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), url_raw_root.slot(0));
+    const parsed = (try urlParse(tmp, url_raw, null)) orelse return self.throwError("TypeError", "Failed to execute 'redirect' on 'Response': Invalid URL");
+    const url = try urlSerialize(tmp, parsed, false);
     var status: u32 = 302;
     if (args.len > 1 and !args[1].isUndefined()) status = @intFromFloat(try self.toNumberV(args[1]));
     if (status != 301 and status != 302 and status != 303 and status != 307 and status != 308)
@@ -59140,18 +59238,24 @@ fn responseRedirectStaticFn(ctx: *anyopaque, this: Value, args: []const Value) v
     return Value.obj(try responseMake(self, status, "", headers, .{ .bytes = null, .ctype = null }, "default", "", false));
 }
 // ---- Request --------------------------------------------------------
-fn requestByteString(self: *Interpreter, input: Value) EvalError![]const u8 {
+fn requestByteStringIn(self: *Interpreter, allocator: std.mem.Allocator, input: Value) EvalError![]const u8 {
+    var string_root: OperandFrame(1) = .{};
+    string_root.enter(self);
+    defer string_root.leave(self);
     const string = try self.toStringValue(input);
+    string_root.slot(0).* = string;
     var units = Interpreter.StringCodeUnitIterator.initValue(string);
     while (units.next()) |unit| if (unit.unit > 0xff)
         return self.throwError("TypeError", "Request method is not a ByteString");
-    return string.asWtf8(self.arena);
+    return try allocator.dupe(u8, try string.asWtf8(allocator));
 }
 fn requestEnum(self: *Interpreter, input: Value, comptime member: []const u8, comptime allowed: anytype) EvalError![]const u8 {
     var string_root: OperandFrame(1) = .{};
     string_root.enter(self);
     defer string_root.leave(self);
-    const string = try self.toStringWtf8Rooted(input, string_root.slot(0));
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const string = try self.toStringWtf8RootedIn(scratch.allocator(), input, string_root.slot(0));
     inline for (allowed) |candidate| if (std.mem.eql(u8, string, candidate)) return candidate;
     return self.throwError("TypeError", "Invalid RequestInit " ++ member);
 }
@@ -59163,28 +59267,28 @@ fn requestValidateMethod(self: *Interpreter, method: []const u8) EvalError![]con
     for (known) |candidate| if (std.ascii.eqlIgnoreCase(method, candidate)) return candidate;
     return method;
 }
-fn requestStoredString(self: *Interpreter, source: *value.Object, slot: []const u8, fallback: []const u8) EvalError![]const u8 {
+fn requestStoredStringIn(allocator: std.mem.Allocator, source: *value.Object, slot: []const u8, fallback: []const u8) EvalError![]const u8 {
     const stored = source.getOwn(slot) orelse return fallback;
-    return if (stored.isString()) stored.asWtf8(self.arena) else fallback;
+    return if (stored.isString()) stored.asWtf8(allocator) else fallback;
 }
-fn requestParseReferrer(self: *Interpreter, input: []const u8, request_url: []const u8) EvalError![]const u8 {
+fn requestParseReferrerIn(self: *Interpreter, allocator: std.mem.Allocator, input: []const u8, request_url: []const u8) EvalError![]const u8 {
     if (input.len == 0) return "";
     // This standalone engine has no implicit document base URL. Relative
     // referrers therefore fail closed; embedders must supply an absolute URL.
-    const parsed = (try urlParse(self.arena, input, null)) orelse
+    const parsed = (try urlParse(allocator, input, null)) orelse
         return self.throwError("TypeError", "Invalid Request referrer URL");
     if (std.mem.eql(u8, parsed.scheme, "about") and std.mem.eql(u8, parsed.path, "client"))
         return "about:client";
     // A standalone realm has no ambient browsing-context origin. Bind its
     // synthetic Fetch settings to the Request URL's tuple origin and fail
     // closed for opaque or cross-origin referrers.
-    const target = (try urlParse(self.arena, request_url, null)) orelse return "about:client";
-    const referrer_origin = try urlOrigin(self.arena, parsed);
-    const target_origin = try urlOrigin(self.arena, target);
+    const target = (try urlParse(allocator, request_url, null)) orelse return "about:client";
+    const referrer_origin = try urlOrigin(allocator, parsed);
+    const target_origin = try urlOrigin(allocator, target);
     if (std.mem.eql(u8, referrer_origin, "null") or
         std.mem.eql(u8, target_origin, "null") or
         !std.mem.eql(u8, referrer_origin, target_origin)) return "about:client";
-    return urlSerialize(self.arena, parsed, false);
+    return urlSerialize(allocator, parsed, false);
 }
 fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
@@ -59192,6 +59296,9 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'Request': Please use the 'new' operator");
     if (args.len == 0 or args[0].isUndefined()) return self.throwError("TypeError", "Failed to construct 'Request': 1 argument required");
     const input = args[0];
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
     var url: []const u8 = "";
     var method: []const u8 = "GET";
     var cache: []const u8 = "default";
@@ -59199,9 +59306,10 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
     var mode: []const u8 = "cors";
     var redirect: []const u8 = "follow";
     var integrity: []const u8 = "";
-    // Slot 0 owns a coerced `integrity` String, slot 1 a String body, until
+    // Slot 0 owns a coerced `integrity` String, slot 1 a String body, slot 2
+    // the raw `body` property value (e.g. a fresh Blob or TypedArray) until
     // the Request below has copied them.
-    var request_text_roots: OperandFrame(2) = .{};
+    var request_text_roots: OperandFrame(3) = .{};
     request_text_roots.enter(self);
     defer request_text_roots.leave(self);
     var keepalive = false;
@@ -59218,17 +59326,17 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
     if (input.isObject() and input.asObj().getOwn("\x00Qurl") != null) {
         // Copy from an existing Request.
         const src = input.asObj();
-        url = try requestStoredString(self, src, "\x00Qurl", "");
-        method = try requestStoredString(self, src, "\x00Qmethod", "GET");
-        cache = try requestStoredString(self, src, "\x00Qcache", "default");
-        credentials = try requestStoredString(self, src, "\x00Qcredentials", "same-origin");
-        mode = try requestStoredString(self, src, "\x00Qmode", "cors");
-        redirect = try requestStoredString(self, src, "\x00Qredirect", "follow");
-        integrity = try requestStoredString(self, src, "\x00Qintegrity", "");
+        url = try requestStoredStringIn(tmp, src, "\x00Qurl", "");
+        method = try requestStoredStringIn(tmp, src, "\x00Qmethod", "GET");
+        cache = try requestStoredStringIn(tmp, src, "\x00Qcache", "default");
+        credentials = try requestStoredStringIn(tmp, src, "\x00Qcredentials", "same-origin");
+        mode = try requestStoredStringIn(tmp, src, "\x00Qmode", "cors");
+        redirect = try requestStoredStringIn(tmp, src, "\x00Qredirect", "follow");
+        integrity = try requestStoredStringIn(tmp, src, "\x00Qintegrity", "");
         keepalive = if (src.getOwn("\x00Qkeepalive")) |stored| stored.toBoolean() else false;
-        referrer = try requestStoredString(self, src, "\x00Qreferrer", "about:client");
-        referrer_policy = try requestStoredString(self, src, "\x00QreferrerPolicy", "");
-        priority = try requestStoredString(self, src, "\x00Qpriority", "auto");
+        referrer = try requestStoredStringIn(tmp, src, "\x00Qreferrer", "about:client");
+        referrer_policy = try requestStoredStringIn(tmp, src, "\x00QreferrerPolicy", "");
+        priority = try requestStoredStringIn(tmp, src, "\x00Qpriority", "auto");
         if (src.getOwn("\x00Qsignal")) |stored| {
             if (abortIsSignal(stored)) signal_source = stored.asObj();
         }
@@ -59238,7 +59346,7 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
     } else {
         // RequestInfo is converted before RequestInit, but URL parsing belongs
         // to the constructor algorithm after both arguments are converted.
-        input_url = try fdUSVString(self, input);
+        input_url = try fdUSVStringIn(self, tmp, input);
     }
     const init = if (args.len > 1) args[1] else Value.undef();
     if (!init.isUndefined() and !init.isNull() and !builtins.isRealObject(init))
@@ -59255,7 +59363,8 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
         const bv = try self.getProperty(init, "body");
         if (!bv.isUndefined()) {
             init_nonempty = true;
-            if (!bv.isNull()) body_override = try fetchExtractBody(self, bv, request_text_roots.slot(1));
+            request_text_roots.slot(2).* = bv;
+            if (!bv.isNull()) body_override = try fetchExtractBody(self, tmp, bv, request_text_roots.slot(1));
         }
         const cv = try self.getProperty(init, "cache");
         if (!cv.isUndefined()) {
@@ -59283,7 +59392,7 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
         const iv = try self.getProperty(init, "integrity");
         if (!iv.isUndefined()) {
             init_nonempty = true;
-            integrity = try self.toStringWtf8Rooted(iv, request_text_roots.slot(0));
+            integrity = try self.toStringWtf8RootedIn(tmp, iv, request_text_roots.slot(0));
         }
         const kv = try self.getProperty(init, "keepalive");
         if (!kv.isUndefined()) {
@@ -59293,7 +59402,7 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
         const mv = try self.getProperty(init, "method");
         if (!mv.isUndefined()) {
             init_nonempty = true;
-            method = try requestByteString(self, mv);
+            method = try requestByteStringIn(self, tmp, mv);
         }
         const mdv = try self.getProperty(init, "mode");
         if (!mdv.isUndefined()) {
@@ -59313,7 +59422,7 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
         const rv = try self.getProperty(init, "referrer");
         if (!rv.isUndefined()) {
             init_nonempty = true;
-            referrer_override = try fdUSVString(self, rv);
+            referrer_override = try fdUSVStringIn(self, tmp, rv);
         }
         const rpv = try self.getProperty(init, "referrerPolicy");
         if (!rpv.isUndefined()) {
@@ -59349,9 +59458,9 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
         }
     }
     if (input_url) |raw| {
-        const parsed = (try urlParse(self.arena, raw, null)) orelse
+        const parsed = (try urlParse(tmp, raw, null)) orelse
             return self.throwError("TypeError", "Failed to construct 'Request': Invalid URL");
-        url = try urlSerialize(self.arena, parsed, false);
+        url = try urlSerialize(tmp, parsed, false);
     }
     if (window_present and !window_value.isNull())
         return self.throwError("TypeError", "RequestInit window must be null");
@@ -59359,7 +59468,7 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
         referrer = "about:client";
         referrer_policy = "";
     }
-    if (referrer_override) |configured| referrer = try requestParseReferrer(self, configured, url);
+    if (referrer_override) |configured| referrer = try requestParseReferrerIn(self, tmp, configured, url);
     if (referrer_policy_override) |configured| referrer_policy = configured;
     // Fetch Request constructor steps 17, 21, 25, and 32 retain their specified
     // error order after Web IDL has converted the complete dictionary.
@@ -59390,8 +59499,8 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
         return self.throwError("TypeError", "Request with GET/HEAD method cannot have body");
     const using_inherited_body = body_override == null and !inherited_body.isUndefined() and !inherited_body.isNull();
     const be = if (body_override) |configured| configured else if (!inherited_body.isUndefined()) blk: {
-        break :blk try fetchExtractBody(self, inherited_body, request_text_roots.slot(1));
-    } else try fetchExtractBody(self, Value.undef(), request_text_roots.slot(1));
+        break :blk try fetchExtractBody(self, tmp, inherited_body, request_text_roots.slot(1));
+    } else try fetchExtractBody(self, tmp, Value.undef(), request_text_roots.slot(1));
     if (body_override != null and be.stream != null) {
         const stream = be.stream.?.asObj();
         if (keepalive) return self.throwError("TypeError", "keepalive Request cannot use a ReadableStream body");

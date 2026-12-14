@@ -1851,6 +1851,11 @@ fn finalizeObjectBacking(o: *Object, a: std.mem.Allocator) usize {
             cold.rare.primitive.symbol.description = .{};
             cold.rare.primitive.symbol.description_owned = false;
         }
+        if (cold.hasRare(.error_state) and cold.rare.error_state.name_owned) {
+            if (cold.rare.error_state.name.len != 0) a.free(cold.rare.error_state.name);
+            cold.rare.error_state.name = "";
+            cold.rare.error_state.name_owned = false;
+        }
         if (cold.hasRare(.error_state) and cold.rare.error_state.stack_owned) {
             if (cold.rare.error_state.stack) |stack| {
                 if (stack.frames.len != 0) a.free(stack.frames);
