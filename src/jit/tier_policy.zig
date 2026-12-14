@@ -81,7 +81,7 @@ pub const BudgetState = struct {
         return .{
             .live_code_bytes = snap.live_code_bytes,
             .max_code_bytes = max_code_bytes,
-            .policy = snap.runtime_policy,
+            .policy = executable_memory.runtimePolicy(),
         };
     }
 
@@ -404,4 +404,11 @@ test "tier_policy: reason-classified exponential backoff, pin cap, and evidence-
     try std.testing.expectEqual(Tier.baseline, prof.pinned_max_tier);
     prof.noteEvidenceChange();
     try std.testing.expectEqual(Tier.baseline, prof.pinned_max_tier);
+}
+
+test "tier_policy: BudgetState.fromProcess tracks live executable memory and runtime policy" {
+    const budget = BudgetState.fromProcess(1024 * 1024);
+    try std.testing.expectEqual(@as(usize, 1024 * 1024), budget.max_code_bytes);
+    try std.testing.expectEqual(executable_memory.runtimePolicy(), budget.policy);
+    try std.testing.expectEqual(executable_memory.accountingSnapshot().live_code_bytes, budget.live_code_bytes);
 }
