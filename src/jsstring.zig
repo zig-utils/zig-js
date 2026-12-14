@@ -110,8 +110,16 @@ pub const JsString = struct {
 
         const buf = try self.gpa.alloc(u16, self.utf16_len);
         if (self.utf16_len == self.bytes.len) {
-            // Pure ASCII: zero-extend bytes directly.
-            for (self.bytes, buf) |b, *dst| dst.* = b;
+            // Pure ASCII: SIMD 16-wide zero-extension directly into UTF-16 (#473 / #1176).
+            const Vec8 = @Vector(16, u8);
+            const Vec16 = @Vector(16, u16);
+            var i: usize = 0;
+            while (i + 16 <= self.bytes.len) : (i += 16) {
+                const v8: Vec8 = self.bytes[i..][0..16].*;
+                const v16: Vec16 = v8;
+                buf[i..][0..16].* = v16;
+            }
+            while (i < self.bytes.len) : (i += 1) buf[i] = self.bytes[i];
         } else {
             const written = std.unicode.utf8ToUtf16Le(buf, self.bytes) catch unreachable;
             std.debug.assert(written == self.utf16_len);
@@ -217,39 +225,123 @@ fn wtf8ToUtf16Alloc(gpa: std.mem.Allocator, wtf8: []const u8) ![]u16 {
     return units.toOwnedSlice(gpa);
 }
 
+fn narrowAsciiUtf16ToUtf8(dst: []u8, src: []const u16) void {
+    std.debug.assert(dst.len == src.len);
+    const Vec16 = @Vector(16, u16);
+    const Vec8 = @Vector(16, u8);
+    var i: usize = 0;
+    while (i + 16 <= src.len) : (i += 16) {
+        const v16: Vec16 = src[i..][0..16].*;
+        const v8: Vec8 = @truncate(v16);
+        dst[i..][0..16].* = v8;
+    }
+    while (i < src.len) : (i += 1) dst[i] = @truncate(src[i]);
+}
+
+/// Convert UTF-16 code units to UTF-8 replacing unpaired surrogates with U+FFFD
+/// in a single exact-sized allocation (#473 / #495 / #1176).
 fn utf16ToUtf8ReplacingUnpaired(gpa: std.mem.Allocator, units: []const u16, has_unpaired: *bool) ![]u8 {
     has_unpaired.* = false;
-    const max_len = try std.math.mul(usize, units.len, 3);
-    const scratch = try gpa.alloc(u8, max_len);
-    defer gpa.free(scratch);
+    if (units.len == 0) return try gpa.alloc(u8, 0);
 
-    var input: usize = 0;
-    var output: usize = 0;
+    // 1. SIMD 16-wide scan for pure-ASCII prefix.
+    const Vec16 = @Vector(16, u16);
+    const non_ascii_mask: Vec16 = @splat(0xff80);
+    const zero: Vec16 = @splat(0);
+    var ascii_prefix: usize = 0;
+    while (ascii_prefix + 16 <= units.len) : (ascii_prefix += 16) {
+        const chunk: Vec16 = units[ascii_prefix..][0..16].*;
+        if (@reduce(.Or, (chunk & non_ascii_mask) != zero)) break;
+    }
+    while (ascii_prefix < units.len and units[ascii_prefix] < 0x80) : (ascii_prefix += 1) {}
+
+    // Pure-ASCII fast path: 1 exact allocation, SIMD narrow, zero scratch.
+    if (ascii_prefix == units.len) {
+        const out = try gpa.alloc(u8, units.len);
+        narrowAsciiUtf16ToUtf8(out, units);
+        return out;
+    }
+
+    // 2. Non-ASCII path: exact UTF-8 byte-length pass, then single exact allocation.
+    var utf8_len: usize = ascii_prefix;
+    var scan: usize = ascii_prefix;
+    while (scan < units.len) {
+        const u = units[scan];
+        if (u < 0x80) {
+            utf8_len += 1;
+            scan += 1;
+        } else if (u < 0x800) {
+            utf8_len += 2;
+            scan += 1;
+        } else if (u >= 0xD800 and u <= 0xDBFF) {
+            if (scan + 1 < units.len and units[scan + 1] >= 0xDC00 and units[scan + 1] <= 0xDFFF) {
+                utf8_len += 4;
+                scan += 2;
+            } else {
+                has_unpaired.* = true;
+                utf8_len += 3; // U+FFFD
+                scan += 1;
+            }
+        } else if (u >= 0xDC00 and u <= 0xDFFF) {
+            has_unpaired.* = true;
+            utf8_len += 3; // U+FFFD
+            scan += 1;
+        } else {
+            utf8_len += 3;
+            scan += 1;
+        }
+    }
+
+    const out = try gpa.alloc(u8, utf8_len);
+    if (ascii_prefix > 0) narrowAsciiUtf16ToUtf8(out[0..ascii_prefix], units[0..ascii_prefix]);
+
+    var input: usize = ascii_prefix;
+    var output: usize = ascii_prefix;
     while (input < units.len) {
         const first = units[input];
-        var codepoint: u21 = first;
-        if (first >= 0xD800 and first <= 0xDBFF) {
+        if (first < 0x80) {
+            out[output] = @truncate(first);
+            output += 1;
+            input += 1;
+        } else if (first < 0x800) {
+            out[output] = @intCast(0xC0 | (first >> 6));
+            out[output + 1] = @intCast(0x80 | (first & 0x3F));
+            output += 2;
+            input += 1;
+        } else if (first >= 0xD800 and first <= 0xDBFF) {
             if (input + 1 < units.len and units[input + 1] >= 0xDC00 and units[input + 1] <= 0xDFFF) {
                 const high: u32 = first - 0xD800;
                 const low: u32 = units[input + 1] - 0xDC00;
-                codepoint = @intCast(0x10000 + (high << 10) + low);
-                input += 1;
+                const cp: u32 = 0x10000 + (high << 10) + low;
+                out[output] = @intCast(0xF0 | (cp >> 18));
+                out[output + 1] = @intCast(0x80 | ((cp >> 12) & 0x3F));
+                out[output + 2] = @intCast(0x80 | ((cp >> 6) & 0x3F));
+                out[output + 3] = @intCast(0x80 | (cp & 0x3F));
+                output += 4;
+                input += 2;
             } else {
-                has_unpaired.* = true;
-                codepoint = 0xFFFD;
+                out[output] = 0xEF;
+                out[output + 1] = 0xBF;
+                out[output + 2] = 0xBD;
+                output += 3;
+                input += 1;
             }
         } else if (first >= 0xDC00 and first <= 0xDFFF) {
-            has_unpaired.* = true;
-            codepoint = 0xFFFD;
+            out[output] = 0xEF;
+            out[output + 1] = 0xBF;
+            out[output + 2] = 0xBD;
+            output += 3;
+            input += 1;
+        } else {
+            out[output] = @intCast(0xE0 | (first >> 12));
+            out[output + 1] = @intCast(0x80 | ((first >> 6) & 0x3F));
+            out[output + 2] = @intCast(0x80 | (first & 0x3F));
+            output += 3;
+            input += 1;
         }
-
-        var encoded: [4]u8 = undefined;
-        const encoded_len = std.unicode.utf8Encode(codepoint, &encoded) catch unreachable;
-        @memcpy(scratch[output .. output + encoded_len], encoded[0..encoded_len]);
-        output += encoded_len;
-        input += 1;
     }
-    return gpa.dupe(u8, scratch[0..output]);
+    std.debug.assert(output == utf8_len);
+    return out;
 }
 
 test "JSString retain/release is atomic across threads" {
@@ -319,4 +411,60 @@ test "JSString WTF-8 ingress keeps astral pairs and rejects malformed bytes" {
 
     try std.testing.expectError(error.InvalidUtf8, JsString.create(std.testing.allocator, "\xed\xa0"));
     try std.testing.expectError(error.InvalidUtf8, JsString.create(std.testing.allocator, "\xed\xa0\x41"));
+}
+
+test "JSString SIMD ASCII and mixed UTF-16 transcoding across edge lengths and OOM (#473 / #1176)" {
+    const alloc = std.testing.allocator;
+
+    // Pure ASCII across SIMD boundary lengths (0, 1, 15, 16, 17, 31, 32, 33, 131).
+    const lengths = [_]usize{ 0, 1, 15, 16, 17, 31, 32, 33, 131 };
+    for (lengths) |n| {
+        const u16_in = try alloc.alloc(u16, n);
+        defer alloc.free(u16_in);
+        const u8_exp = try alloc.alloc(u8, n);
+        defer alloc.free(u8_exp);
+        for (0..n) |i| {
+            const ch: u8 = @intCast(0x20 + (i % 95));
+            u16_in[i] = ch;
+            u8_exp[i] = ch;
+        }
+        const s1 = try JsString.createUtf16(alloc, u16_in);
+        defer s1.release();
+        try std.testing.expect(!s1.has_unpaired_surrogate);
+        try std.testing.expectEqualStrings(u8_exp, s1.bytes);
+        try std.testing.expectEqualSlices(u16, u16_in, try s1.utf16Slice());
+
+        const s2 = try JsString.create(alloc, u8_exp);
+        defer s2.release();
+        try std.testing.expectEqualSlices(u16, u16_in, try s2.utf16Slice());
+        try std.testing.expect(s1.equals(s2));
+    }
+
+    // Long ASCII prefix (>16) followed by 2-byte, 3-byte, surrogate pair, high-high-low, trailing lone high, lone low.
+    const complex = [_]u16{
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h',
+        0x00e9, // é
+        0x4e2d, // 中
+        0xD83D, 0xDE80, // 🚀
+        0xD800, 0xD83D, 0xDE00, // lone high + 😀
+        0xDC00, // lone low
+        0xD801, // trailing lone high
+    };
+    const sc = try JsString.createUtf16(alloc, &complex);
+    defer sc.release();
+    try std.testing.expect(sc.has_unpaired_surrogate);
+    try std.testing.expectEqualSlices(u16, &complex, try sc.utf16Slice());
+    try std.testing.expectEqualStrings("0123456789abcdefghé中🚀\u{FFFD}😀\u{FFFD}\u{FFFD}", sc.bytes);
+
+    // Exhaustive OOM safety across createUtf16 + create + utf16Slice.
+    const OomCheck = struct {
+        fn run(a: std.mem.Allocator, u16s: []const u16) !void {
+            const a1 = try JsString.createUtf16(a, u16s);
+            defer a1.release();
+            const a2 = try JsString.create(a, "0123456789abcdefghijk");
+            defer a2.release();
+            _ = try a2.utf16Slice();
+        }
+    };
+    try std.testing.checkAllAllocationFailures(alloc, OomCheck.run, .{&complex});
 }
