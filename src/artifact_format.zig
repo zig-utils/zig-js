@@ -5,7 +5,7 @@
 //! Layout (all multi-byte integers little-endian, canonical order):
 //!   [0..4]    magic: "ZJSB"
 //!   [4..6]    format_version: u16 (= 1)
-//!   [6]       kind: ArtifactKind (1=js_bytecode, 2=realm_template, 3=wasm_aot)
+//!   [6]       kind: ArtifactKind (1=js_bytecode, 2=realm_template, 3=wasm_aot, 4=js_module)
 //!   [7]       target_abi: u8 (0=portable, or backend_contract.TargetAbi ordinal)
 //!   [8..12]   engine_semantics_version: u32
 //!   [12..20]  feature_flags: u64
@@ -39,6 +39,7 @@ pub const ArtifactKind = enum(u8) {
     js_bytecode = 1,
     realm_template = 2,
     wasm_aot = 3,
+    js_module = 4,
 };
 
 /// Exact compatibility key verified before trusting any artifact payload.

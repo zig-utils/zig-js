@@ -41,6 +41,11 @@ pub const BytecodeArtifactError = artifact_format.CodecError || error{
     InvalidOperandIndex,
     InvalidSlotMetadata,
     InvalidSiteTable,
+    InvalidSourceLoc,
+    InvalidModuleMetadata,
+    InvalidModuleRequestIndex,
+    DuplicateExportName,
+    DuplicateImportBinding,
     StringMaterializerRequired,
 };
 
@@ -204,8 +209,49 @@ pub fn encodeChunk(
     compat: artifact_format.CompatibilityKey,
     limits: artifact_format.ResourceLimits,
 ) BytecodeArtifactError![]u8 {
+    return encodeChunkWithSourceMap(allocator, chunk, &.{}, compat, limits);
+}
+
+/// Validate a portable source-location table against `code_len`: PCs must be
+/// strictly increasing and `< code_len`, and 1-based `line` / `column` must be
+/// non-zero.
+pub fn validateSourceLocs(source_locs: []const artifact_format.SourceLoc, code_len: usize) BytecodeArtifactError!void {
+    for (source_locs, 0..) |loc, i| {
+        if (loc.pc >= code_len or loc.line == 0 or loc.column == 0) return error.InvalidSourceLoc;
+        if (i != 0 and source_locs[i - 1].pc >= loc.pc) return error.InvalidSourceLoc;
+    }
+}
+
+/// Binary-search a validated sorted `source_locs` table for the latest entry with
+/// `entry.pc <= pc` (standard stack-trace / debugger line-map lookup in O(log N)).
+pub fn lookupSourceLoc(source_locs: []const artifact_format.SourceLoc, pc: u32) ?artifact_format.SourceLoc {
+    if (source_locs.len == 0) return null;
+    var lo: usize = 0;
+    var hi: usize = source_locs.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (source_locs[mid].pc <= pc) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return if (lo == 0) null else source_locs[lo - 1];
+}
+
+/// Encode a portable `bc.Chunk` together with a validated sorted `SourceLoc`
+/// table into a deterministic, SHA-256-protected `ZJSB` (`.js_bytecode`) blob.
+pub fn encodeChunkWithSourceMap(
+    allocator: std.mem.Allocator,
+    chunk: *const bc.Chunk,
+    source_locs: []const artifact_format.SourceLoc,
+    compat: artifact_format.CompatibilityKey,
+    limits: artifact_format.ResourceLimits,
+) BytecodeArtifactError![]u8 {
     if (compat.target_abi != null or compat.cpu_features != 0)
         return error.NonPortableCompatibilityKey;
+
+    try validateSourceLocs(source_locs, chunk.code.items.len);
 
     // Never serialize raw AST pointers or nested AST-bound function templates.
     if (chunk.fns.items.len != 0 or chunk.patterns.items.len != 0 or
@@ -360,6 +406,7 @@ pub fn encodeChunk(
         .strings = pool.list.items,
         .constants = consts,
         .code = payload.items,
+        .source_locs = source_locs,
     }, limits);
 }
 
@@ -516,6 +563,15 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
     }
 }
 
+pub const DecodedChunkWithSourceMap = struct {
+    chunk: bc.Chunk,
+    source_locs: []const artifact_format.SourceLoc,
+
+    pub fn lookupSourceLoc(self: *const DecodedChunkWithSourceMap, pc: u32) ?artifact_format.SourceLoc {
+        return @import("bytecode_artifact.zig").lookupSourceLoc(self.source_locs, pc);
+    }
+};
+
 /// Fail-closed decoder: verifies `ZJSB` container integrity, `CompatibilityKey`,
 /// UTF-8, and `ResourceLimits` BEFORE allocating `bc.Chunk` tables into
 /// `chunk_arena`, validates every opcode/operand/jump/slot invariant, and calls
@@ -528,6 +584,20 @@ pub fn decodeChunk(
     limits: artifact_format.ResourceLimits,
     string_materializer: ?StringMaterializer,
 ) BytecodeArtifactError!bc.Chunk {
+    const res = try decodeChunkWithSourceMap(scratch_allocator, chunk_arena, bytes, expected_compat, limits, string_materializer);
+    return res.chunk;
+}
+
+/// Fail-closed decoder returning both the finalized `bc.Chunk` and its
+/// validated portable `SourceLoc` table allocated in `chunk_arena`.
+pub fn decodeChunkWithSourceMap(
+    scratch_allocator: std.mem.Allocator,
+    chunk_arena: std.mem.Allocator,
+    bytes: []const u8,
+    expected_compat: artifact_format.CompatibilityKey,
+    limits: artifact_format.ResourceLimits,
+    string_materializer: ?StringMaterializer,
+) BytecodeArtifactError!DecodedChunkWithSourceMap {
     if (expected_compat.target_abi != null or expected_compat.cpu_features != 0)
         return error.NonPortableCompatibilityKey;
 
@@ -783,8 +853,480 @@ pub fn decodeChunk(
     }
 
     try validateChunk(&chunk);
+    try validateSourceLocs(decoded.source_locs, chunk.code.items.len);
+    const source_locs = if (decoded.source_locs.len == 0)
+        &[_]artifact_format.SourceLoc{}
+    else
+        try chunk_arena.dupe(artifact_format.SourceLoc, decoded.source_locs);
     try chunk.finalize();
-    return chunk;
+    return .{
+        .chunk = chunk,
+        .source_locs = source_locs,
+    };
+}
+
+// ============================================================================
+// Portable ES Module Artifact & Compile-Once / Load-Many Codec (#499 / #1242)
+// ============================================================================
+
+pub const module_payload_version: u16 = 1;
+
+pub const ImportAttribute = struct {
+    key: []const u8,
+    value: []const u8,
+};
+
+pub const ModuleRequest = struct {
+    specifier: []const u8,
+    attributes: []const ImportAttribute = &.{},
+};
+
+pub const ImportKind = enum(u8) {
+    named = 0,
+    default = 1,
+    namespace = 2,
+};
+
+pub const ImportEntry = struct {
+    module_request_index: u32,
+    kind: ImportKind,
+    /// Imported binding name for `.named`; ignored/empty for `.default` and `.namespace`.
+    import_name: []const u8 = "",
+    local_name: []const u8,
+};
+
+pub const LocalExportEntry = struct {
+    export_name: []const u8,
+    local_name: []const u8,
+};
+
+pub const IndirectExportEntry = struct {
+    module_request_index: u32,
+    /// Imported binding name (or `"default"`); never `"*"`.
+    import_name: []const u8,
+    export_name: []const u8,
+};
+
+pub const ModuleMetadata = struct {
+    specifier: []const u8,
+    is_async: bool = false,
+    requested_modules: []const ModuleRequest = &.{},
+    import_entries: []const ImportEntry = &.{},
+    local_exports: []const LocalExportEntry = &.{},
+    indirect_exports: []const IndirectExportEntry = &.{},
+    star_exports: []const u32 = &.{},
+    source_locs: []const artifact_format.SourceLoc = &.{},
+};
+
+pub const MaterializedModule = struct {
+    specifier: []const u8,
+    is_async: bool,
+    chunk: bc.Chunk,
+    source_locs: []const artifact_format.SourceLoc,
+
+    pub fn lookupSourceLoc(self: *const MaterializedModule, pc: u32) ?artifact_format.SourceLoc {
+        return @import("bytecode_artifact.zig").lookupSourceLoc(self.source_locs, pc);
+    }
+};
+
+/// Immutable, shareable, already-verified ES module artifact (`ZJSB` `.js_module`).
+/// Safe to hold read-only across repeated `materializeIntoRealm(...)` calls
+/// (compile-once, load-many) with zero shared mutable inline-cache or GC state.
+pub const DecodedModuleArtifact = struct {
+    allocator: std.mem.Allocator,
+    compat: artifact_format.CompatibilityKey,
+    sha256: [32]u8,
+    specifier: []const u8,
+    is_async: bool,
+    requested_modules: []ModuleRequest,
+    import_entries: []ImportEntry,
+    local_exports: []LocalExportEntry,
+    indirect_exports: []IndirectExportEntry,
+    star_exports: []u32,
+    source_locs: []artifact_format.SourceLoc,
+    /// Verified embedded `.js_bytecode` ZJSB blob materialized fresh per realm.
+    embedded_chunk_zjsb: []u8,
+    /// Backing UTF-8 strings owned by this artifact (sliced by metadata tables).
+    owned_strings: [][]u8,
+    owned_attr_slices: [][]ImportAttribute,
+
+    pub fn deinit(self: *DecodedModuleArtifact) void {
+        for (self.owned_attr_slices) |s| self.allocator.free(s);
+        self.allocator.free(self.owned_attr_slices);
+        for (self.owned_strings) |s| self.allocator.free(s);
+        self.allocator.free(self.owned_strings);
+        self.allocator.free(self.requested_modules);
+        self.allocator.free(self.import_entries);
+        self.allocator.free(self.local_exports);
+        self.allocator.free(self.indirect_exports);
+        self.allocator.free(self.star_exports);
+        self.allocator.free(self.source_locs);
+        self.allocator.free(self.embedded_chunk_zjsb);
+        self.* = undefined;
+    }
+
+    pub fn lookupSourceLoc(self: *const DecodedModuleArtifact, pc: u32) ?artifact_format.SourceLoc {
+        return @import("bytecode_artifact.zig").lookupSourceLoc(self.source_locs, pc);
+    }
+
+    /// Materialize a fresh, realm-isolated `bc.Chunk` (with fresh `InlineCache`
+    /// and `OptimizerBinaryProfile` tables) + `source_locs` into `realm_arena`.
+    pub fn materializeIntoRealm(
+        self: *const DecodedModuleArtifact,
+        scratch_allocator: std.mem.Allocator,
+        realm_arena: std.mem.Allocator,
+        limits: artifact_format.ResourceLimits,
+        string_materializer: ?StringMaterializer,
+    ) BytecodeArtifactError!MaterializedModule {
+        const dec = try decodeChunkWithSourceMap(
+            scratch_allocator,
+            realm_arena,
+            self.embedded_chunk_zjsb,
+            self.compat,
+            limits,
+            string_materializer,
+        );
+        return .{
+            .specifier = try dupeStr(realm_arena, self.specifier),
+            .is_async = self.is_async,
+            .chunk = dec.chunk,
+            .source_locs = dec.source_locs,
+        };
+    }
+};
+
+fn validateModuleMetadata(
+    allocator: std.mem.Allocator,
+    meta: ModuleMetadata,
+    code_len: usize,
+) BytecodeArtifactError!void {
+    if (meta.specifier.len == 0 or !std.unicode.utf8ValidateSlice(meta.specifier))
+        return error.InvalidModuleMetadata;
+    try validateSourceLocs(meta.source_locs, code_len);
+
+    // Requested modules + duplicate attribute-key check per request.
+    var attr_keys: std.StringHashMapUnmanaged(void) = .empty;
+    defer attr_keys.deinit(allocator);
+    for (meta.requested_modules) |req| {
+        if (req.specifier.len == 0 or !std.unicode.utf8ValidateSlice(req.specifier))
+            return error.InvalidModuleMetadata;
+        attr_keys.clearRetainingCapacity();
+        for (req.attributes) |attr| {
+            if (attr.key.len == 0 or !std.unicode.utf8ValidateSlice(attr.key) or !std.unicode.utf8ValidateSlice(attr.value))
+                return error.InvalidModuleMetadata;
+            const gop = try attr_keys.getOrPut(allocator, attr.key);
+            if (gop.found_existing) return error.InvalidModuleMetadata;
+        }
+    }
+
+    // Import entries: valid module request index + unique local bindings.
+    var import_locals: std.StringHashMapUnmanaged(void) = .empty;
+    defer import_locals.deinit(allocator);
+    for (meta.import_entries) |imp| {
+        if (imp.module_request_index >= meta.requested_modules.len)
+            return error.InvalidModuleRequestIndex;
+        if (imp.local_name.len == 0 or !std.unicode.utf8ValidateSlice(imp.local_name))
+            return error.InvalidModuleMetadata;
+        switch (imp.kind) {
+            .named => {
+                if (imp.import_name.len == 0 or !std.unicode.utf8ValidateSlice(imp.import_name))
+                    return error.InvalidModuleMetadata;
+            },
+            .default, .namespace => {
+                if (imp.import_name.len != 0) return error.InvalidModuleMetadata;
+            },
+        }
+        const gop = try import_locals.getOrPut(allocator, imp.local_name);
+        if (gop.found_existing) return error.DuplicateImportBinding;
+    }
+
+    // Exports: unique export names across local_exports and indirect_exports (ECMA-262 16.2.1.1).
+    var export_names: std.StringHashMapUnmanaged(void) = .empty;
+    defer export_names.deinit(allocator);
+    for (meta.local_exports) |exp| {
+        if (exp.export_name.len == 0 or exp.local_name.len == 0 or
+            !std.unicode.utf8ValidateSlice(exp.export_name) or !std.unicode.utf8ValidateSlice(exp.local_name))
+            return error.InvalidModuleMetadata;
+        const gop = try export_names.getOrPut(allocator, exp.export_name);
+        if (gop.found_existing) return error.DuplicateExportName;
+    }
+    for (meta.indirect_exports) |exp| {
+        if (exp.module_request_index >= meta.requested_modules.len)
+            return error.InvalidModuleRequestIndex;
+        if (exp.export_name.len == 0 or exp.import_name.len == 0 or
+            !std.unicode.utf8ValidateSlice(exp.export_name) or !std.unicode.utf8ValidateSlice(exp.import_name))
+            return error.InvalidModuleMetadata;
+        const gop = try export_names.getOrPut(allocator, exp.export_name);
+        if (gop.found_existing) return error.DuplicateExportName;
+    }
+    for (meta.star_exports) |req_idx| {
+        if (req_idx >= meta.requested_modules.len) return error.InvalidModuleRequestIndex;
+    }
+}
+
+/// Deterministically encode a validated ES module (metadata + portable source
+/// map + embedded `.js_bytecode` chunk) into a SHA-256-protected `ZJSB`
+/// (`.js_module`) artifact owned by `allocator`.
+pub fn encodeModuleArtifact(
+    allocator: std.mem.Allocator,
+    chunk: *const bc.Chunk,
+    meta: ModuleMetadata,
+    compat: artifact_format.CompatibilityKey,
+    limits: artifact_format.ResourceLimits,
+) BytecodeArtifactError![]u8 {
+    if (compat.target_abi != null or compat.cpu_features != 0)
+        return error.NonPortableCompatibilityKey;
+
+    try validateModuleMetadata(allocator, meta, chunk.code.items.len);
+
+    // Encode embedded chunk + source map first (validates AST-free & constant rules).
+    const chunk_zjsb = try encodeChunkWithSourceMap(allocator, chunk, meta.source_locs, compat, limits);
+    defer allocator.free(chunk_zjsb);
+
+    var pool = StringPoolBuilder{ .allocator = allocator };
+    defer pool.deinit();
+
+    var payload: std.ArrayListUnmanaged(u8) = .empty;
+    defer payload.deinit(allocator);
+
+    try writeU16(&payload, allocator, module_payload_version);
+    try writeU8(&payload, allocator, @intFromBool(meta.is_async));
+    try writeU8(&payload, allocator, 0); // reserved
+    try writeU32(&payload, allocator, try pool.intern(meta.specifier));
+
+    // Requested modules + attributes
+    try writeU32(&payload, allocator, std.math.cast(u32, meta.requested_modules.len) orelse return error.ResourceLimitExceeded);
+    for (meta.requested_modules) |req| {
+        try writeU32(&payload, allocator, try pool.intern(req.specifier));
+        try writeU32(&payload, allocator, std.math.cast(u32, req.attributes.len) orelse return error.ResourceLimitExceeded);
+        for (req.attributes) |attr| {
+            try writeU32(&payload, allocator, try pool.intern(attr.key));
+            try writeU32(&payload, allocator, try pool.intern(attr.value));
+        }
+    }
+
+    // Import entries
+    try writeU32(&payload, allocator, std.math.cast(u32, meta.import_entries.len) orelse return error.ResourceLimitExceeded);
+    for (meta.import_entries) |imp| {
+        try writeU32(&payload, allocator, imp.module_request_index);
+        try writeU8(&payload, allocator, @intFromEnum(imp.kind));
+        try writeU32(&payload, allocator, try pool.intern(imp.import_name));
+        try writeU32(&payload, allocator, try pool.intern(imp.local_name));
+    }
+
+    // Local exports
+    try writeU32(&payload, allocator, std.math.cast(u32, meta.local_exports.len) orelse return error.ResourceLimitExceeded);
+    for (meta.local_exports) |exp| {
+        try writeU32(&payload, allocator, try pool.intern(exp.export_name));
+        try writeU32(&payload, allocator, try pool.intern(exp.local_name));
+    }
+
+    // Indirect exports
+    try writeU32(&payload, allocator, std.math.cast(u32, meta.indirect_exports.len) orelse return error.ResourceLimitExceeded);
+    for (meta.indirect_exports) |exp| {
+        try writeU32(&payload, allocator, exp.module_request_index);
+        try writeU32(&payload, allocator, try pool.intern(exp.import_name));
+        try writeU32(&payload, allocator, try pool.intern(exp.export_name));
+    }
+
+    // Star exports
+    try writeU32Slice(&payload, allocator, meta.star_exports);
+
+    // Embedded validated `.js_bytecode` ZJSB blob
+    try writeU32(&payload, allocator, std.math.cast(u32, chunk_zjsb.len) orelse return error.ResourceLimitExceeded);
+    try payload.appendSlice(allocator, chunk_zjsb);
+
+    return try artifact_format.encode(allocator, .{
+        .kind = .js_module,
+        .compat = compat,
+        .strings = pool.list.items,
+        .code = payload.items,
+        .source_locs = meta.source_locs,
+    }, limits);
+}
+
+/// Fail-closed decoder for `ZJSB` `.js_module` artifacts. Verifies container
+/// SHA-256, `CompatibilityKey`, `ResourceLimits`, module import/export graph
+/// invariants, source-location monotonicity & PC bounds, AND embedded bytecode
+/// validity before returning an immutable shareable `DecodedModuleArtifact`.
+pub fn decodeModuleArtifact(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    expected_compat: artifact_format.CompatibilityKey,
+    limits: artifact_format.ResourceLimits,
+) BytecodeArtifactError!DecodedModuleArtifact {
+    if (expected_compat.target_abi != null or expected_compat.cpu_features != 0)
+        return error.NonPortableCompatibilityKey;
+
+    var decoded = try artifact_format.decodeVerified(allocator, bytes, expected_compat, limits);
+    defer decoded.deinit();
+
+    if (decoded.kind != .js_module) return error.InvalidArtifactKind;
+
+    var r = Reader{ .data = decoded.code };
+    const mver = try r.readU16();
+    if (mver != module_payload_version) return error.UnsupportedFormatVersion;
+    const is_async = try r.readBool();
+    const reserved = try r.readU8();
+    if (reserved != 0) return error.MalformedBytecodePayload;
+
+    const spec_idx = try r.readU32();
+    if (spec_idx >= decoded.strings.len) return error.InvalidOperandIndex;
+
+    // Duplicate string pool so the returned `DecodedModuleArtifact` owns its strings cleanly.
+    const owned_strings = try allocator.alloc([]u8, decoded.strings.len);
+    var duped_str_count: usize = 0;
+    errdefer {
+        for (owned_strings[0..duped_str_count]) |s| allocator.free(s);
+        allocator.free(owned_strings);
+    }
+    for (decoded.strings, 0..) |s, i| {
+        owned_strings[i] = try allocator.dupe(u8, s);
+        duped_str_count = i + 1;
+    }
+
+    const specifier = owned_strings[spec_idx];
+
+    // Requested modules + attributes
+    const req_count = try r.readU32();
+    if (req_count > limits.max_strings or @as(usize, req_count) * 8 > r.data.len - r.pos)
+        return error.MalformedBytecodePayload;
+    const requested_modules = try allocator.alloc(ModuleRequest, req_count);
+    errdefer allocator.free(requested_modules);
+    var owned_attr_slices: std.ArrayListUnmanaged([]ImportAttribute) = .empty;
+    errdefer {
+        for (owned_attr_slices.items) |s| allocator.free(s);
+        owned_attr_slices.deinit(allocator);
+    }
+    for (requested_modules) |*req| {
+        const s_idx = try r.readU32();
+        if (s_idx >= owned_strings.len) return error.InvalidOperandIndex;
+        const attr_count = try r.readU32();
+        if (attr_count > limits.max_strings or @as(usize, attr_count) * 8 > r.data.len - r.pos)
+            return error.MalformedBytecodePayload;
+        if (attr_count == 0) {
+            req.* = .{ .specifier = owned_strings[s_idx], .attributes = &.{} };
+        } else {
+            const attrs = try allocator.alloc(ImportAttribute, attr_count);
+            errdefer allocator.free(attrs);
+            for (attrs) |*a| {
+                const k_idx = try r.readU32();
+                const v_idx = try r.readU32();
+                if (k_idx >= owned_strings.len or v_idx >= owned_strings.len) return error.InvalidOperandIndex;
+                a.* = .{ .key = owned_strings[k_idx], .value = owned_strings[v_idx] };
+            }
+            try owned_attr_slices.append(allocator, attrs);
+            req.* = .{ .specifier = owned_strings[s_idx], .attributes = attrs };
+        }
+    }
+
+    // Import entries
+    const imp_count = try r.readU32();
+    if (imp_count > limits.max_strings or @as(usize, imp_count) * 13 > r.data.len - r.pos)
+        return error.MalformedBytecodePayload;
+    const import_entries = try allocator.alloc(ImportEntry, imp_count);
+    errdefer allocator.free(import_entries);
+    for (import_entries) |*imp| {
+        const req_idx = try r.readU32();
+        const kind = std.enums.fromInt(ImportKind, try r.readU8()) orelse return error.InvalidModuleMetadata;
+        const iname_idx = try r.readU32();
+        const lname_idx = try r.readU32();
+        if (iname_idx >= owned_strings.len or lname_idx >= owned_strings.len) return error.InvalidOperandIndex;
+        imp.* = .{
+            .module_request_index = req_idx,
+            .kind = kind,
+            .import_name = owned_strings[iname_idx],
+            .local_name = owned_strings[lname_idx],
+        };
+    }
+
+    // Local exports
+    const lexp_count = try r.readU32();
+    if (lexp_count > limits.max_strings or @as(usize, lexp_count) * 8 > r.data.len - r.pos)
+        return error.MalformedBytecodePayload;
+    const local_exports = try allocator.alloc(LocalExportEntry, lexp_count);
+    errdefer allocator.free(local_exports);
+    for (local_exports) |*exp| {
+        const ename_idx = try r.readU32();
+        const lname_idx = try r.readU32();
+        if (ename_idx >= owned_strings.len or lname_idx >= owned_strings.len) return error.InvalidOperandIndex;
+        exp.* = .{ .export_name = owned_strings[ename_idx], .local_name = owned_strings[lname_idx] };
+    }
+
+    // Indirect exports
+    const iexp_count = try r.readU32();
+    if (iexp_count > limits.max_strings or @as(usize, iexp_count) * 12 > r.data.len - r.pos)
+        return error.MalformedBytecodePayload;
+    const indirect_exports = try allocator.alloc(IndirectExportEntry, iexp_count);
+    errdefer allocator.free(indirect_exports);
+    for (indirect_exports) |*exp| {
+        const req_idx = try r.readU32();
+        const iname_idx = try r.readU32();
+        const ename_idx = try r.readU32();
+        if (iname_idx >= owned_strings.len or ename_idx >= owned_strings.len) return error.InvalidOperandIndex;
+        exp.* = .{
+            .module_request_index = req_idx,
+            .import_name = owned_strings[iname_idx],
+            .export_name = owned_strings[ename_idx],
+        };
+    }
+
+    // Star exports
+    const sexp_count = try r.readU32();
+    if (sexp_count > limits.max_strings or @as(usize, sexp_count) * 4 > r.data.len - r.pos)
+        return error.MalformedBytecodePayload;
+    const star_exports = try allocator.alloc(u32, sexp_count);
+    errdefer allocator.free(star_exports);
+    for (star_exports) |*req_idx| req_idx.* = try r.readU32();
+
+    // Embedded `.js_bytecode` ZJSB blob
+    const blob_len = try r.readU32();
+    if (blob_len == 0 or blob_len != r.data.len - r.pos) return error.MalformedBytecodePayload;
+    const embedded_chunk_zjsb = try allocator.dupe(u8, r.data[r.pos .. r.pos + blob_len]);
+    errdefer allocator.free(embedded_chunk_zjsb);
+
+    // Pre-validate the embedded bytecode chunk in a disposable scratch arena BEFORE publishing!
+    var verify_arena = std.heap.ArenaAllocator.init(allocator);
+    defer verify_arena.deinit();
+    const verified_chunk = try decodeChunkWithSourceMap(
+        allocator,
+        verify_arena.allocator(),
+        embedded_chunk_zjsb,
+        expected_compat,
+        limits,
+        null,
+    );
+
+    const source_locs = try allocator.dupe(artifact_format.SourceLoc, decoded.source_locs);
+    errdefer allocator.free(source_locs);
+
+    try validateModuleMetadata(allocator, .{
+        .specifier = specifier,
+        .is_async = is_async,
+        .requested_modules = requested_modules,
+        .import_entries = import_entries,
+        .local_exports = local_exports,
+        .indirect_exports = indirect_exports,
+        .star_exports = star_exports,
+        .source_locs = source_locs,
+    }, verified_chunk.chunk.code.items.len);
+
+    return .{
+        .allocator = allocator,
+        .compat = decoded.compat,
+        .sha256 = decoded.sha256,
+        .specifier = specifier,
+        .is_async = is_async,
+        .requested_modules = requested_modules,
+        .import_entries = import_entries,
+        .local_exports = local_exports,
+        .indirect_exports = indirect_exports,
+        .star_exports = star_exports,
+        .source_locs = source_locs,
+        .embedded_chunk_zjsb = embedded_chunk_zjsb,
+        .owned_strings = owned_strings,
+        .owned_attr_slices = try owned_attr_slices.toOwnedSlice(allocator),
+    };
 }
 
 test "bytecode_artifact: deterministic ZJSB round-trip, realm isolation, and full metadata fidelity (#499 / #1218)" {
@@ -952,4 +1494,183 @@ test "bytecode_artifact: hostile decoder fails closed on corruption, mismatches,
     const bad_local_bytes = try encodeChunk(alloc, &bad_local, compat, .{});
     defer alloc.free(bad_local_bytes);
     try std.testing.expectError(error.InvalidOperandIndex, decodeChunk(alloc, dec_arena.allocator(), bad_local_bytes, compat, .{}, null));
+}
+
+test "bytecode_artifact: portable source-location map round-trip, O(log N) lookup, and fail-closed validation (#499 / #1242)" {
+    const alloc = std.testing.allocator;
+    var src_arena = std.heap.ArenaAllocator.init(alloc);
+    defer src_arena.deinit();
+    const sa = src_arena.allocator();
+
+    var chunk = bc.Chunk.init(sa);
+    chunk.local_count = 1;
+    const k1 = try chunk.addConst(Value.num(10));
+    const k2 = try chunk.addConst(Value.num(20));
+    _ = try chunk.emit(.load_const, k1); // pc 0
+    _ = try chunk.emit(.load_const, k2); // pc 1
+    _ = try chunk.emit(.add, 0); // pc 2
+    _ = try chunk.emit(.store_local, 0); // pc 3
+    _ = try chunk.emit(.ret, 0); // pc 4
+
+    const locs = [_]artifact_format.SourceLoc{
+        .{ .pc = 1, .byte_offset = 12, .line = 2, .column = 5 },
+        .{ .pc = 3, .byte_offset = 28, .line = 3, .column = 1 },
+        .{ .pc = 4, .byte_offset = 40, .line = 4, .column = 3 },
+    };
+    const compat = defaultCompatibilityKey(0x1234);
+    const bytes = try encodeChunkWithSourceMap(alloc, &chunk, &locs, compat, .{});
+    defer alloc.free(bytes);
+
+    var dec_arena = std.heap.ArenaAllocator.init(alloc);
+    defer dec_arena.deinit();
+    const dec = try decodeChunkWithSourceMap(alloc, dec_arena.allocator(), bytes, compat, .{}, null);
+
+    try std.testing.expectEqual(@as(usize, 3), dec.source_locs.len);
+    try std.testing.expect(dec.lookupSourceLoc(0) == null);
+    try std.testing.expectEqual(@as(u32, 2), dec.lookupSourceLoc(1).?.line);
+    try std.testing.expectEqual(@as(u32, 2), dec.lookupSourceLoc(2).?.line);
+    try std.testing.expectEqual(@as(u32, 3), dec.lookupSourceLoc(3).?.line);
+    try std.testing.expectEqual(@as(u32, 4), dec.lookupSourceLoc(4).?.line);
+    try std.testing.expectEqual(@as(u32, 4), dec.lookupSourceLoc(99).?.line);
+
+    // Reject out-of-bounds PC, non-monotonic PC, and zero line/column.
+    const oob_locs = [_]artifact_format.SourceLoc{.{ .pc = 5, .byte_offset = 0, .line = 1, .column = 1 }};
+    try std.testing.expectError(error.InvalidSourceLoc, encodeChunkWithSourceMap(alloc, &chunk, &oob_locs, compat, .{}));
+
+    const unsorted_locs = [_]artifact_format.SourceLoc{
+        .{ .pc = 2, .byte_offset = 10, .line = 2, .column = 1 },
+        .{ .pc = 2, .byte_offset = 14, .line = 3, .column = 1 },
+    };
+    try std.testing.expectError(error.InvalidSourceLoc, encodeChunkWithSourceMap(alloc, &chunk, &unsorted_locs, compat, .{}));
+
+    const zero_line = [_]artifact_format.SourceLoc{.{ .pc = 0, .byte_offset = 0, .line = 0, .column = 1 }};
+    try std.testing.expectError(error.InvalidSourceLoc, encodeChunkWithSourceMap(alloc, &chunk, &zero_line, compat, .{}));
+}
+
+test "bytecode_artifact: deterministic ES module round-trip, compile-once/load-many isolation, and hostile rejection (#499 / #1242)" {
+    const alloc = std.testing.allocator;
+    var src_arena = std.heap.ArenaAllocator.init(alloc);
+    defer src_arena.deinit();
+    const sa = src_arena.allocator();
+
+    var chunk = bc.Chunk.init(sa);
+    chunk.local_count = 2;
+    const k_msg = try chunk.addConst(try Value.strAlloc(sa, "module-ok"));
+    const n_val = try chunk.addName("value");
+    _ = try chunk.emit(.load_const, k_msg);
+    _ = try chunk.emit(.load_local, 0);
+    _ = try chunk.emit(.get_prop, n_val);
+    _ = try chunk.emit(.pop, 0);
+    _ = try chunk.emit(.ret, 0);
+
+    const attrs = [_]ImportAttribute{.{ .key = "type", .value = "json" }};
+    const reqs = [_]ModuleRequest{
+        .{ .specifier = "./dep.js" },
+        .{ .specifier = "./config.json", .attributes = &attrs },
+    };
+    const imps = [_]ImportEntry{
+        .{ .module_request_index = 0, .kind = .named, .import_name = "foo", .local_name = "localFoo" },
+        .{ .module_request_index = 1, .kind = .default, .local_name = "cfg" },
+        .{ .module_request_index = 0, .kind = .namespace, .local_name = "depNs" },
+    };
+    const lexps = [_]LocalExportEntry{
+        .{ .export_name = "default", .local_name = "localFoo" },
+    };
+    const iexps = [_]IndirectExportEntry{
+        .{ .module_request_index = 0, .import_name = "bar", .export_name = "reexportedBar" },
+    };
+    const sexps = [_]u32{0};
+    const locs = [_]artifact_format.SourceLoc{
+        .{ .pc = 0, .byte_offset = 0, .line = 1, .column = 1 },
+        .{ .pc = 2, .byte_offset = 24, .line = 3, .column = 7 },
+    };
+
+    const meta = ModuleMetadata{
+        .specifier = "app/entry.mjs",
+        .is_async = true,
+        .requested_modules = &reqs,
+        .import_entries = &imps,
+        .local_exports = &lexps,
+        .indirect_exports = &iexps,
+        .star_exports = &sexps,
+        .source_locs = &locs,
+    };
+
+    const compat = defaultCompatibilityKey(0x77);
+    const mod_bytes1 = try encodeModuleArtifact(alloc, &chunk, meta, compat, .{});
+    defer alloc.free(mod_bytes1);
+    const mod_bytes2 = try encodeModuleArtifact(alloc, &chunk, meta, compat, .{});
+    defer alloc.free(mod_bytes2);
+    try std.testing.expectEqualSlices(u8, mod_bytes1, mod_bytes2);
+
+    // Compile-once: decode one shared immutable DecodedModuleArtifact.
+    var shared = try decodeModuleArtifact(alloc, mod_bytes1, compat, .{});
+    defer shared.deinit();
+
+    try std.testing.expectEqualStrings("app/entry.mjs", shared.specifier);
+    try std.testing.expect(shared.is_async);
+    try std.testing.expectEqual(@as(usize, 2), shared.requested_modules.len);
+    try std.testing.expectEqualStrings("json", shared.requested_modules[1].attributes[0].value);
+    try std.testing.expectEqual(@as(usize, 3), shared.import_entries.len);
+    try std.testing.expectEqual(ImportKind.namespace, shared.import_entries[2].kind);
+    try std.testing.expectEqual(@as(usize, 1), shared.local_exports.len);
+    try std.testing.expectEqual(@as(usize, 1), shared.indirect_exports.len);
+    try std.testing.expectEqual(@as(usize, 1), shared.star_exports.len);
+    try std.testing.expectEqual(@as(u32, 3), shared.lookupSourceLoc(2).?.line);
+
+    // Load-many: materialize into two independent realm arenas and prove IC isolation.
+    var realm_a = std.heap.ArenaAllocator.init(alloc);
+    defer realm_a.deinit();
+    var realm_b = std.heap.ArenaAllocator.init(alloc);
+    defer realm_b.deinit();
+
+    const mat_a = try shared.materializeIntoRealm(alloc, realm_a.allocator(), .{}, null);
+    const mat_b = try shared.materializeIntoRealm(alloc, realm_b.allocator(), .{}, null);
+    try std.testing.expectEqualStrings("app/entry.mjs", mat_a.specifier);
+    try std.testing.expect(mat_a.chunk.ics.len == 1 and mat_b.chunk.ics.len == 1);
+    try std.testing.expect(@intFromPtr(mat_a.chunk.ics.ptr) != @intFromPtr(mat_b.chunk.ics.ptr));
+    mat_a.chunk.ics[0].slot = 99;
+    try std.testing.expectEqual(@as(u32, 0), mat_b.chunk.ics[0].slot);
+
+    // Cross-kind rejection: `.js_module` rejected by `decodeChunk` and `.js_bytecode` rejected by `decodeModuleArtifact`.
+    try std.testing.expectError(error.InvalidArtifactKind, decodeChunk(alloc, realm_a.allocator(), mod_bytes1, compat, .{}, null));
+    const plain_bytes = try encodeChunk(alloc, &chunk, compat, .{});
+    defer alloc.free(plain_bytes);
+    try std.testing.expectError(error.InvalidArtifactKind, decodeModuleArtifact(alloc, plain_bytes, compat, .{}));
+
+    // Bit-flipped SHA-256 rejection.
+    const corrupt = try alloc.dupe(u8, mod_bytes1);
+    defer alloc.free(corrupt);
+    corrupt[corrupt.len - 1] ^= 0x80;
+    try std.testing.expectError(error.IntegrityCheckFailed, decodeModuleArtifact(alloc, corrupt, compat, .{}));
+
+    // Duplicate export name across local + indirect exports -> DuplicateExportName.
+    var dup_exp = meta;
+    const dup_indirect = [_]IndirectExportEntry{
+        .{ .module_request_index = 0, .import_name = "x", .export_name = "default" },
+    };
+    dup_exp.indirect_exports = &dup_indirect;
+    try std.testing.expectError(error.DuplicateExportName, encodeModuleArtifact(alloc, &chunk, dup_exp, compat, .{}));
+
+    // Duplicate import local binding -> DuplicateImportBinding.
+    var dup_imp = meta;
+    const dup_imports = [_]ImportEntry{
+        .{ .module_request_index = 0, .kind = .named, .import_name = "a", .local_name = "dup" },
+        .{ .module_request_index = 0, .kind = .named, .import_name = "b", .local_name = "dup" },
+    };
+    dup_imp.import_entries = &dup_imports;
+    try std.testing.expectError(error.DuplicateImportBinding, encodeModuleArtifact(alloc, &chunk, dup_imp, compat, .{}));
+
+    // Out-of-bounds module_request_index -> InvalidModuleRequestIndex.
+    var oob_req = meta;
+    const bad_star = [_]u32{5};
+    oob_req.star_exports = &bad_star;
+    try std.testing.expectError(error.InvalidModuleRequestIndex, encodeModuleArtifact(alloc, &chunk, oob_req, compat, .{}));
+
+    // Hostile OOB jump embedded inside module chunk -> rejected at decodeModuleArtifact time!
+    var bad_chunk = bc.Chunk.init(sa);
+    _ = try bad_chunk.emit(.jump, 999);
+    const bad_mod = try encodeModuleArtifact(alloc, &bad_chunk, .{ .specifier = "bad.mjs" }, compat, .{});
+    defer alloc.free(bad_mod);
+    try std.testing.expectError(error.InvalidJumpTarget, decodeModuleArtifact(alloc, bad_mod, compat, .{}));
 }
