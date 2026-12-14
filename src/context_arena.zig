@@ -65,7 +65,10 @@ const BoundedArena = struct {
     child: std.mem.Allocator,
     budget: GrowthBudget,
     head: ?*Block = null,
+    last_block: ?*Block = null,
     capacity: usize = 0,
+    used: usize = 0,
+    growth_basis: usize = 0,
 
     fn deinit(self: *BoundedArena) void {
         var block = self.head;
@@ -74,40 +77,49 @@ const BoundedArena = struct {
             self.child.rawFree(@as([*]u8, @ptrCast(current))[0..current.size], .of(Block), @returnAddress());
         }
         self.head = null;
+        self.last_block = null;
         self.capacity = 0;
+        self.used = 0;
+        self.growth_basis = 0;
     }
 
     fn queryCapacity(self: *BoundedArena) usize {
         return self.capacity;
     }
     fn queryUsed(self: *BoundedArena) usize {
-        var used: usize = 0;
-        var block = self.head;
-        while (block) |current| : (block = current.next) used += current.used;
-        return used;
+        return self.used;
     }
     fn allocator(self: *BoundedArena) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
-    fn fit(block: *Block, len: usize, alignment: std.mem.Alignment) ?[*]u8 {
+    fn fit(self: *BoundedArena, block: *Block, len: usize, alignment: std.mem.Alignment) ?[*]u8 {
         const capacity = block.size - @sizeOf(Block);
         const cursor = @intFromPtr(block) + @sizeOf(Block) + block.used;
         const mask = alignment.toByteUnits() - 1;
         const padding = (0 -% cursor) & mask;
         if (padding > capacity - block.used or len > capacity - block.used - padding) return null;
-        block.used += padding + len;
+        const delta = padding + len;
+        block.used += delta;
+        self.used += delta;
+        self.last_block = block;
         return @ptrFromInt(cursor + padding);
     }
 
     fn alloc(raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *BoundedArena = @ptrCast(@alignCast(raw));
-        if (self.head) |head| if (fit(head, len, alignment)) |memory| return memory;
+        if (self.head) |head| if (self.fit(head, len, alignment)) |memory| return memory;
         const payload = std.math.add(usize, len, alignment.toByteUnits() - 1) catch return null;
         const minimum = std.math.add(usize, @sizeOf(Block), payload) catch return null;
-        const previous = if (self.head) |head| head.size - @sizeOf(Block) else 0;
-        const growth = std.math.add(usize, previous, previous / 2) catch minimum;
-        var size = @max(minimum, if (self.head == null) @as(usize, 4096) else growth);
+        const normal_target = if (self.head == null)
+            @as(usize, 4096)
+        else
+            std.math.add(usize, self.growth_basis, self.growth_basis / 2) catch minimum;
+        // One-off oversized allocations get an exact-sized dedicated block and
+        // never ratchet `growth_basis` or displace an active `head` block that
+        // still holds reusable slack (#1113 / #1255).
+        const is_oversized = minimum > normal_target;
+        var size = if (is_oversized) minimum else normal_target;
         // The hint can race with other Context allocations. It is never an
         // admission check: the child owns the hard cap and recovery collection.
         // Avoid spending the last quota bytes on unused geometric capacity.
@@ -122,28 +134,42 @@ const BoundedArena = struct {
         }
         const allocated = memory orelse return null;
         const block: *Block = @ptrCast(@alignCast(allocated));
-        block.* = .{ .next = self.head, .size = size, .used = 0 };
-        self.head = block;
+        if (is_oversized and self.head != null) {
+            const head = self.head.?;
+            block.* = .{ .next = head.next, .size = size, .used = 0 };
+            head.next = block;
+        } else {
+            block.* = .{ .next = self.head, .size = size, .used = 0 };
+            self.head = block;
+            if (!is_oversized) {
+                self.growth_basis = @max(self.growth_basis, size - @sizeOf(Block));
+            } else if (self.growth_basis == 0) {
+                self.growth_basis = 4096;
+            }
+        }
         self.capacity += size - @sizeOf(Block);
         // The complete minimum includes alignment padding regardless of the
         // backing address, so publication cannot be followed by a failed fit.
-        return fit(block, len, alignment).?;
+        return self.fit(block, len, alignment).?;
     }
 
     fn tail(self: *BoundedArena, memory: []u8) ?*Block {
-        const head = self.head orelse return null;
-        const start = @intFromPtr(head) + @sizeOf(Block);
+        const block = self.last_block orelse return null;
+        const start = @intFromPtr(block) + @sizeOf(Block);
         const address = @intFromPtr(memory.ptr);
-        if (address < start or address > start + head.used or memory.len != start + head.used - address) return null;
-        return head;
+        if (address < start or address > start + block.used or memory.len != start + block.used - address) return null;
+        return block;
     }
 
     fn resize(raw: *anyopaque, memory: []u8, _: std.mem.Alignment, new_len: usize, _: usize) bool {
         const self: *BoundedArena = @ptrCast(@alignCast(raw));
-        if (self.tail(memory)) |head| {
-            const offset = @intFromPtr(memory.ptr) - @intFromPtr(head) - @sizeOf(Block);
-            if (new_len > head.size - @sizeOf(Block) - offset) return false;
-            head.used = offset + new_len;
+        if (self.tail(memory)) |block| {
+            const offset = @intFromPtr(memory.ptr) - @intFromPtr(block) - @sizeOf(Block);
+            if (new_len > block.size - @sizeOf(Block) - offset) return false;
+            const old_used = block.used;
+            const new_used = offset + new_len;
+            block.used = new_used;
+            self.used = self.used - old_used + new_used;
             return true;
         }
         // Shrinking an older allocation remains valid but cannot reclaim
@@ -157,7 +183,10 @@ const BoundedArena = struct {
 
     fn free(raw: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
         const self: *BoundedArena = @ptrCast(@alignCast(raw));
-        if (self.tail(memory)) |head| head.used -= memory.len;
+        if (self.tail(memory)) |block| {
+            block.used -= memory.len;
+            self.used -= memory.len;
+        }
     }
 
     const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
@@ -383,4 +412,66 @@ test "Context arena: used bytes move with every allocation, capacity only with a
         try std.testing.expect(arena.queryUsed() >= used + 16 + 3 * capacity);
         try std.testing.expect(arena.queryUsed() <= arena.queryCapacity());
     }
+}
+
+test "Context arena: oversized allocation preserves active-block slack and does not ratchet speculative growth (#1113 / #1255)" {
+    var backing: TestBacking = .{ .limit = 512 * 1024 };
+    {
+        var arena = ContextArena.init(backing.allocator(), backing.budget());
+        defer arena.deinit();
+        const allocator = arena.allocator();
+
+        // 1. Open the normal 4 KiB head block with ~3.8 KiB free slack.
+        const first = try allocator.alloc(u8, 200);
+        @memset(first, 0x11);
+        const cap_after_first = arena.queryCapacity();
+
+        // 2. Allocate a 64 KiB oversized one-off buffer.
+        const big = try allocator.alloc(u8, 64 * 1024);
+        @memset(big, 0x22);
+        const cap_after_big = arena.queryCapacity();
+        try std.testing.expect(cap_after_big >= cap_after_first + 64 * 1024);
+
+        // 3. Subsequent small allocations MUST reuse the 4 KiB head block's slack
+        //    with ZERO new backing allocation!
+        const small = try allocator.alloc(u8, 2000);
+        @memset(small, 0x33);
+        try std.testing.expectEqual(cap_after_big, arena.queryCapacity());
+
+        // 4. Exhausting the 4 KiB head block MUST grow from the ~4 KiB normal
+        //    basis (~6 KiB), NOT 1.5x the 64 KiB oversized block (~96 KiB)!
+        const spill_small = try allocator.alloc(u8, 3000);
+        @memset(spill_small, 0x44);
+        const growth_delta = arena.queryCapacity() - cap_after_big;
+        try std.testing.expect(growth_delta < 16 * 1024);
+
+        // 5. Verify exact contents and O(1) queryUsed() parity with block sum.
+        try std.testing.expectEqual(@as(u8, 0x11), first[0]);
+        try std.testing.expectEqual(@as(u8, 0x22), big[big.len - 1]);
+        try std.testing.expectEqual(@as(u8, 0x33), small[small.len - 1]);
+        try std.testing.expectEqual(@as(u8, 0x44), spill_small[spill_small.len - 1]);
+        var walked_used: usize = 0;
+        var cur = arena.bounded.head;
+        while (cur) |b| : (cur = b.next) walked_used += b.used;
+        try std.testing.expectEqual(walked_used, arena.queryUsed());
+    }
+    try std.testing.expectEqual(@as(usize, 0), backing.used);
+}
+
+test "Context arena: oversized tail free/resize and O(1) used counter stay exact (#1113 / #1255)" {
+    var backing: TestBacking = .{ .limit = 256 * 1024 };
+    var arena = ContextArena.init(backing.allocator(), backing.budget());
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    _ = try allocator.alloc(u8, 128);
+    const used_before = arena.queryUsed();
+    const big = try allocator.alloc(u8, 32 * 1024);
+    try std.testing.expectEqual(used_before + 32 * 1024, arena.queryUsed());
+
+    // Tail resize shrink & free on oversized block keep O(1) used exact.
+    try std.testing.expect(allocator.resize(big, 16 * 1024));
+    try std.testing.expectEqual(used_before + 16 * 1024, arena.queryUsed());
+    allocator.free(big[0 .. 16 * 1024]);
+    try std.testing.expectEqual(used_before, arena.queryUsed());
 }
