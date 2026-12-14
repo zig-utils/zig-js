@@ -15215,15 +15215,20 @@ pub const Interpreter = struct {
         // data property (writable). source/flags/global/… resolve via the
         // RegExp.prototype accessor getters.
         const regex_state = try o.ensureRegexState(self.arena);
-        const regex_alloc = o.regexBackingAllocator(self.arena);
-        const owned_regex = o.backingAllocatorIfActive() != null;
-        const dup_source = if (source.len == 0) "" else try regex_alloc.dupe(u8, source);
-        errdefer if (owned_regex and dup_source.len > 0) regex_alloc.free(dup_source);
-        const dup_flags = if (flags.len == 0) "" else try regex_alloc.dupe(u8, flags);
-        errdefer if (owned_regex and dup_flags.len > 0) regex_alloc.free(dup_flags);
-        regex_state.source = dup_source;
-        regex_state.flags = dup_flags;
-        regex_state.owned = owned_regex;
+        {
+            // The copies belong to the object once installed: the errdefers
+            // must not outlive this block, or a later throw would free slices
+            // the object still holds and its finalizer would free them again.
+            const regex_alloc = o.regexBackingAllocator(self.arena);
+            const owned_regex = o.backingAllocatorIfActive() != null;
+            const dup_source = if (source.len == 0) "" else try regex_alloc.dupe(u8, source);
+            errdefer if (owned_regex and dup_source.len > 0) regex_alloc.free(dup_source);
+            const dup_flags = if (flags.len == 0) "" else try regex_alloc.dupe(u8, flags);
+            errdefer if (owned_regex and dup_flags.len > 0) regex_alloc.free(dup_flags);
+            regex_state.source = dup_source;
+            regex_state.flags = dup_flags;
+            regex_state.owned = owned_regex;
+        }
         try self.setProp(o, "lastIndex", Value.num(0));
         try o.setAttr(self.arena, "lastIndex", .{ .writable = true, .enumerable = false, .configurable = false });
         if (constructor_target) |target| {
@@ -15413,26 +15418,36 @@ pub const Interpreter = struct {
             const old_source = o.regexSource();
             const old_flags = o.regexFlags();
             const regex_state = try o.ensureRegexState(self.arena);
-            const old_owned = regex_state.owned;
-            const regex_alloc = o.regexBackingAllocator(self.arena);
-            const owned_regex = o.backingAllocatorIfActive() != null;
-            const new_source = if (source.len == 0) "" else try regex_alloc.dupe(u8, source);
-            errdefer if (owned_regex and new_source.len > 0) regex_alloc.free(new_source);
-            const new_flags = if (flags.len == 0) "" else try regex_alloc.dupe(u8, flags);
-            errdefer if (owned_regex and new_flags.len > 0) regex_alloc.free(new_flags);
-            regex_state.source = new_source;
-            regex_state.flags = new_flags;
-            regex_state.owned = owned_regex;
-            var program = self.compileRegex(o) catch |err| {
-                regex_state.source = old_source;
-                regex_state.flags = old_flags;
-                regex_state.owned = old_owned;
-                return err;
-            };
-            program.release();
-            if (old_owned) {
-                if (old_source.len > 0) regex_alloc.free(old_source);
-                if (old_flags.len > 0) regex_alloc.free(old_flags);
+            {
+                // Once compileRegex accepts the new pattern the object owns the
+                // copies, so the errdefers end with this block. Annex B
+                // RegExp.prototype.compile step 4 (RegExpInitialize) then sets
+                // lastIndex, which throws for a non-writable lastIndex after
+                // [[OriginalSource]] already changed
+                // (annexB/.../compile/pattern-regexp-immutable-lastindex.js):
+                // freeing them there left the object holding freed slices that
+                // its finalizer freed again under parallel_js.
+                const old_owned = regex_state.owned;
+                const regex_alloc = o.regexBackingAllocator(self.arena);
+                const owned_regex = o.backingAllocatorIfActive() != null;
+                const new_source = if (source.len == 0) "" else try regex_alloc.dupe(u8, source);
+                errdefer if (owned_regex and new_source.len > 0) regex_alloc.free(new_source);
+                const new_flags = if (flags.len == 0) "" else try regex_alloc.dupe(u8, flags);
+                errdefer if (owned_regex and new_flags.len > 0) regex_alloc.free(new_flags);
+                regex_state.source = new_source;
+                regex_state.flags = new_flags;
+                regex_state.owned = owned_regex;
+                var program = self.compileRegex(o) catch |err| {
+                    regex_state.source = old_source;
+                    regex_state.flags = old_flags;
+                    regex_state.owned = old_owned;
+                    return err;
+                };
+                program.release();
+                if (old_owned) {
+                    if (old_source.len > 0) regex_alloc.free(old_source);
+                    if (old_flags.len > 0) regex_alloc.free(old_flags);
+                }
             }
             try self.setRegExpLastIndex(o, 0);
             return Value.obj(o);

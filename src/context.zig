@@ -13930,6 +13930,32 @@ test "parallel_js generic Array index keys remain invocation local" {
     try std.testing.expectEqual(@as(f64, 264192), result.asNum());
 }
 
+test "parallel_js: RegExp compile that throws on lastIndex keeps the new source alive" {
+    // Annex B RegExp.prototype.compile replaces [[OriginalSource]] before
+    // setting lastIndex; a non-writable lastIndex then throws. Under
+    // parallel_js the pattern copies come from the object's backing
+    // allocator, and an errdefer still in scope freed them while the object
+    // held them, so Context teardown freed them a second time.
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{
+        .enable_gc = true,
+        .parallel_gc = true,
+        .enable_threads = true,
+        .parallel_js = true,
+    });
+    defer ctx.destroy();
+    const result = try ctx.evaluate(
+        \\var subject = /initial/;
+        \\Object.defineProperty(subject, 'lastIndex', { value: 45, writable: false });
+        \\var threw = false;
+        \\try { subject.compile(/updated/gi); } catch (e) { threw = e instanceof TypeError; }
+        \\var again = new RegExp(subject);
+        \\threw + '|' + subject.source + '|' + subject.flags + '|' + subject.lastIndex + '|' + again.source + '|' + 'xUPDATEDx'.replace(again, '-');
+    );
+    try std.testing.expectEqualStrings("true|updated|gi|45|updated|x-x", result.asStr());
+    ctx.collectGarbage();
+}
+
 test "parallel_js: sparse Array hole index serializes disjoint deletion and fill" {
     if (builtin.single_threaded) return error.SkipZigTest;
     const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{
