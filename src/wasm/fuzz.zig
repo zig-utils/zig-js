@@ -113,19 +113,29 @@ fn emitI32Expr(b: *WasmBuf, rng: std.Random, depth: u8, num_i32_locals: u32, num
                 try b.slice(&.{ 0x23, 0 }); // global.get 0 (i32)
             },
             else => {
-                // Bounded linear memory 0 load (mostly in-bounds, occasionally OOB!)
-                const addr: i32 = if (rng.uintLessThan(u8, 25) == 0) 65534 else @intCast(rng.uintLessThan(u32, 240));
-                try b.byte(0x41);
-                try b.sleb32(addr);
+                // Bounded linear memory 0 load (mostly in-bounds with non-zero memarg.offset, occasionally OOB!)
+                const is_oob = rng.uintLessThan(u8, 25) == 0;
+                const off: u32 = if (is_oob) 0 else rng.uintLessThan(u32, 5) * 4;
+                const addr: i32 = if (is_oob) 65534 else @intCast(rng.uintLessThan(u32, 220));
+                if (!is_oob and rng.boolean()) {
+                    // Dynamic base local masked into [0..192] + non-zero memarg.offset
+                    try b.byte(0x20);
+                    try b.uleb(rng.uintLessThan(u32, num_i32_locals));
+                    try b.slice(&.{ 0x41, 0x7c, 0x71 }); // & 124
+                } else {
+                    try b.byte(0x41);
+                    try b.sleb32(addr);
+                }
                 const load_ops = [_]u8{ 0x28, 0x2c, 0x2d, 0x2e, 0x2f };
                 try b.byte(load_ops[rng.uintLessThan(usize, load_ops.len)]);
-                try b.slice(&.{ 0, 0 });
+                try b.byte(0);
+                try b.uleb(off);
             },
         }
         return;
     }
 
-    switch (rng.uintLessThan(u8, 12)) {
+    switch (rng.uintLessThan(u8, 14)) {
         0...3 => {
             // Binary i32 ALU (including occasional div/rem for real trap coverage)
             try emitI32Expr(b, rng, depth - 1, num_i32_locals, num_i64_locals, num_f64_locals);
@@ -137,6 +147,25 @@ fn emitI32Expr(b: *WasmBuf, rng: std.Random, depth: u8, num_i32_locals: u32, num
                 0x6d, 0x6e, 0x6f, 0x70, // div_s, div_u, rem_s, rem_u
             };
             try b.byte(ops[rng.uintLessThan(usize, ops.len)]);
+        },
+        12 => {
+            // Constant non-power-of-2 i32 div/rem (exercises Granlund-Montgomery constant division!)
+            try emitI32Expr(b, rng, depth - 1, num_i32_locals, num_i64_locals, num_f64_locals);
+            const cdivs = [_]i32{ 3, 5, 7, -7, 10, -10, 13, 100, -100 };
+            try b.byte(0x41);
+            try b.sleb32(cdivs[rng.uintLessThan(usize, cdivs.len)]);
+            const dops = [_]u8{ 0x6d, 0x6e, 0x6f, 0x70 };
+            try b.byte(dops[rng.uintLessThan(usize, dops.len)]);
+        },
+        13 => {
+            // Fused compare + select (and typed_select)
+            try emitI32Expr(b, rng, depth - 1, num_i32_locals, num_i64_locals, num_f64_locals);
+            try emitI32Expr(b, rng, depth - 1, num_i32_locals, num_i64_locals, num_f64_locals);
+            try emitI32Expr(b, rng, depth - 1, num_i32_locals, num_i64_locals, num_f64_locals);
+            try emitI32Expr(b, rng, depth - 1, num_i32_locals, num_i64_locals, num_f64_locals);
+            const cmps = [_]u8{ 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f };
+            try b.byte(cmps[rng.uintLessThan(usize, cmps.len)]);
+            try b.byte(0x1b); // select
         },
         4 => {
             // i32 comparison
@@ -181,14 +210,22 @@ fn emitI32Expr(b: *WasmBuf, rng: std.Random, depth: u8, num_i32_locals: u32, num
             try b.byte(0x0b);
         },
         9 => {
-            // i64 computation wrapped to i32 (i64 locals live at indices 8..10)
+            // i64 computation (including constant div/rem) wrapped to i32 (i64 locals live at indices 8..10)
             const l64 = 8 + rng.uintLessThan(u32, num_i64_locals);
             try b.byte(0x20);
             try b.uleb(l64);
-            try emitI32Expr(b, rng, depth - 1, num_i32_locals, num_i64_locals, num_f64_locals);
-            try b.byte(if (rng.boolean()) 0xac else 0xad); // i64.extend_i32_s / u
-            const ops64 = [_]u8{ 0x7c, 0x7d, 0x7e, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a };
-            try b.byte(ops64[rng.uintLessThan(usize, ops64.len)]);
+            if (rng.uintLessThan(u8, 3) == 0) {
+                const cdivs64 = [_]i64{ 3, 5, 7, -7, 10, -10, 100 };
+                try b.byte(0x42);
+                try b.sleb64(cdivs64[rng.uintLessThan(usize, cdivs64.len)]);
+                const dops64 = [_]u8{ 0x7f, 0x80, 0x81, 0x82 }; // div_s, div_u, rem_s, rem_u
+                try b.byte(dops64[rng.uintLessThan(usize, dops64.len)]);
+            } else {
+                try emitI32Expr(b, rng, depth - 1, num_i32_locals, num_i64_locals, num_f64_locals);
+                try b.byte(if (rng.boolean()) 0xac else 0xad); // i64.extend_i32_s / u
+                const ops64 = [_]u8{ 0x7c, 0x7d, 0x7e, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a };
+                try b.byte(ops64[rng.uintLessThan(usize, ops64.len)]);
+            }
             try b.byte(0x22); // local.tee l64
             try b.uleb(l64);
             try b.byte(0xa7); // i32.wrap_i64
@@ -227,6 +264,8 @@ fn buildScalarModule(alloc: std.mem.Allocator, seed: u64) ![]u8 {
     try mod.section(1, &.{ 1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f });
     // 2 functions: 0 = entry, 1 = helper (both type 0)
     try mod.section(3, &.{ 2, 0, 0 });
+    // 1 funcref table of size 2 for return_call_indirect fuzzing
+    try mod.section(4, &.{ 1, 0x70, 0x01, 2, 2 });
     // 1 memory: 1 page
     try mod.section(5, &.{ 1, 0x00, 1 });
     // 2 mutable globals: g0: i32 = 7, g1: f64 = 1.5
@@ -235,6 +274,8 @@ fn buildScalarModule(alloc: std.mem.Allocator, seed: u64) ![]u8 {
         0x7f, 0x01, 0x41, 7, 0x0b,
         0x7c, 0x01, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x3f, 0x0b,
     });
+    // Active elem segment: table 0[0..2] = [func 1, func 1]
+    try mod.section(9, &.{ 1, 0x00, 0x41, 0, 0x0b, 2, 1, 1 });
 
     var code = WasmBuf.init(alloc);
     defer code.deinit();
@@ -251,11 +292,13 @@ fn buildScalarModule(alloc: std.mem.Allocator, seed: u64) ![]u8 {
         for (0..n_stmts) |_| {
             switch (rng.uintLessThan(u8, 5)) {
                 0 => {
-                    // i32.store in mem[0..200]
+                    // i32.store in mem[0..200] with non-zero memarg.offset
+                    const off: u32 = rng.uintLessThan(u32, 4) * 4;
                     try b.byte(0x41);
-                    try b.sleb32(@intCast(rng.uintLessThan(u32, 50) * 4));
+                    try b.sleb32(@intCast(rng.uintLessThan(u32, 46) * 4));
                     try emitI32Expr(&b, rng, 2, 8, 3, 9);
-                    try b.slice(&.{ 0x36, 2, 0 });
+                    try b.slice(&.{ 0x36, 2 });
+                    try b.uleb(off);
                 },
                 1 => {
                     // global.set 0
@@ -301,22 +344,36 @@ fn buildScalarModule(alloc: std.mem.Allocator, seed: u64) ![]u8 {
         try code.emitBody(b.out.items);
     }
 
-    // Func 1: helper(a, b) -> i32 (occasionally uses O(1) self return_call!)
+    // Func 1: helper(a, b) -> i32 (exercises self return_call, return_call_indirect, and straight-line!)
     {
         var b = WasmBuf.init(alloc);
         defer b.deinit();
         try b.byte(0);
-        if (rng.boolean()) {
-            // Bounded self tail recursion: if (b <= 0) return a; return_call 1(a ^ b, b - 1)
-            try b.slice(&.{
-                0x20, 1, 0x41, 0x07, 0x71, 0x21, 1, // clamp b = b & 7
-                0x20, 1, 0x45, 0x04, 0x40, 0x20, 0, 0x0f, 0x0b,
-                0x20, 0, 0x20, 1, 0x73,
-                0x20, 1, 0x41, 1, 0x6b,
-                0x12, 1, 0x0b,
-            });
-        } else {
-            try b.slice(&.{ 0x20, 0, 0x41, 5, 0x6c, 0x20, 1, 0x6a, 0x41, 13, 0x73, 0x0b });
+        switch (rng.uintLessThan(u8, 3)) {
+            0 => {
+                // Bounded self tail recursion: if (b <= 0) return a; return_call 1(a ^ b, b - 1)
+                try b.slice(&.{
+                    0x20, 1, 0x41, 0x07, 0x71, 0x21, 1, // clamp b = b & 7
+                    0x20, 1, 0x45, 0x04, 0x40, 0x20, 0, 0x0f, 0x0b,
+                    0x20, 0, 0x20, 1, 0x73,
+                    0x20, 1, 0x41, 1, 0x6b,
+                    0x12, 1, 0x0b,
+                });
+            },
+            1 => {
+                // Bounded indirect tail recursion via table 0: return_call_indirect type=0 table=0
+                try b.slice(&.{
+                    0x20, 1, 0x41, 0x07, 0x71, 0x21, 1, // clamp b = b & 7
+                    0x20, 1, 0x45, 0x04, 0x40, 0x20, 0, 0x0f, 0x0b,
+                    0x20, 0, 0x20, 1, 0x6a,
+                    0x20, 1, 0x41, 1, 0x6b,
+                    0x20, 1, 0x41, 1, 0x71, // table idx = b & 1 (both slots point to func 1)
+                    0x13, 0, 0, 0x0b,
+                });
+            },
+            else => {
+                try b.slice(&.{ 0x20, 0, 0x41, 5, 0x6c, 0x20, 1, 0x6a, 0x41, 13, 0x73, 0x0b });
+            },
         }
         try code.emitBody(b.out.items);
     }
@@ -1080,4 +1137,266 @@ test "wasm x86-64 3-ABI fuzz: 60 seeded scalar, multi-memory64, atomic & SIMD128
 
     try std.testing.expect(total_base_funcs >= 180);
     try std.testing.expect(total_opt_funcs >= 135);
+}
+
+/// Build a leaf function with a 40-iteration loop repeatedly consuming 4+ hot
+/// float/SIMD loop-invariant constants (exercising AArch64 `q24..q27` constant
+/// hoisting + cooperative checkpoint register preservation, #1209 / #1217).
+fn buildHoistedFloatLoopModule(alloc: std.mem.Allocator, seed: u64) ![]u8 {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+
+    var mod = WasmBuf.init(alloc);
+    defer mod.deinit();
+    try mod.slice(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    // Type 0: (v128, v128) -> (v128)
+    try mod.section(1, &.{ 1, 0x60, 2, 0x7b, 0x7b, 1, 0x7b });
+    try mod.section(3, &.{ 1, 0 });
+    try mod.section(5, &.{ 1, 0x00, 1 });
+
+    var b = WasmBuf.init(alloc);
+    defer b.deinit();
+    // Locals: 2 params (v128) + 1 i32 counter (local 2) + 2 f64 accs (locals 3, 4) + 1 f32 acc (local 5)
+    try b.slice(&.{ 3, 1, 0x7f, 2, 0x7c, 1, 0x7d });
+
+    // Pick 4 deterministic non-trivial constants (repeated inside loop so they hoist into q24..q27!)
+    var c_v0: [16]u8 = undefined;
+    var c_v1: [16]u8 = undefined;
+    for (0..4) |lane| {
+        const f0: f32 = @as(f32, @floatFromInt(1 + rng.uintLessThan(u32, 7))) * 0.25;
+        const f1: f32 = @as(f32, @floatFromInt(1 + rng.uintLessThan(u32, 7))) * -0.125;
+        std.mem.writeInt(u32, c_v0[lane * 4 ..][0..4], @bitCast(f0), .little);
+        std.mem.writeInt(u32, c_v1[lane * 4 ..][0..4], @bitCast(f1), .little);
+    }
+    const c_f64: f64 = @as(f64, @floatFromInt(3 + rng.uintLessThan(u32, 13))) / 17.0;
+    const c_f32: f32 = @as(f32, @floatFromInt(5 + rng.uintLessThan(u32, 11))) / 13.0;
+    var f64_bytes: [8]u8 = undefined;
+    std.mem.writeInt(u64, &f64_bytes, @bitCast(c_f64), .little);
+    var f32_bytes: [4]u8 = undefined;
+    std.mem.writeInt(u32, &f32_bytes, @bitCast(c_f32), .little);
+
+    // counter = 600 (triggers >= 3 live cooperative checkpoint callbacks mid-loop!)
+    try b.byte(0x41);
+    try b.sleb32(600);
+    try b.slice(&.{ 0x21, 2 });
+    // loop
+    try b.slice(&.{ 0x03, 0x40 });
+    // local0 = f32x4.add(f32x4.mul(local0, c_v0), c_v1)
+    try b.slice(&.{ 0x20, 0 });
+    try b.simdOp(0x0c);
+    try b.slice(&c_v0);
+    try b.simdOp(0xe6); // f32x4.mul
+    try b.simdOp(0x0c);
+    try b.slice(&c_v1);
+    try b.simdOp(0xe4); // f32x4.add
+    try b.slice(&.{ 0x21, 0 });
+    // local1 = f32x4.add(local1, f32x4.splat(c_f32))
+    try b.slice(&.{ 0x20, 1 });
+    try b.byte(0x43);
+    try b.slice(&f32_bytes);
+    try b.simdOp(0x13); // f32x4.splat
+    try b.simdOp(0xe4); // f32x4.add
+    try b.slice(&.{ 0x21, 1 });
+    // local3 = f64.add(local3, c_f64); local5 = f32.add(local5, c_f32)
+    try b.slice(&.{ 0x20, 3, 0x44 });
+    try b.slice(&f64_bytes);
+    try b.slice(&.{ 0xa0, 0x21, 3 });
+    try b.slice(&.{ 0x20, 5, 0x43 });
+    try b.slice(&f32_bytes);
+    try b.slice(&.{ 0x92, 0x21, 5 });
+    // counter -= 1; br_if 0
+    try b.slice(&.{ 0x20, 2, 0x41, 1, 0x6b, 0x22, 2, 0x0d, 0, 0x0b });
+    // Mix scalar accumulators into final v128 result so any clobber is observable!
+    try b.slice(&.{ 0x20, 0, 0x20, 1 });
+    try b.simdOp(0xe4); // f32x4.add
+    try b.slice(&.{ 0x20, 5 });
+    try b.simdOp(0x13); // f32x4.splat
+    try b.simdOp(0xe4); // f32x4.add
+    try b.slice(&.{ 0x20, 3, 0xb6 }); // f32.demote_f64
+    try b.simdOp(0x13); // f32x4.splat
+    try b.simdOp(0xe4); // f32x4.add
+    try b.byte(0x0b);
+
+    var code = WasmBuf.init(alloc);
+    defer code.deinit();
+    try code.uleb(1);
+    try code.emitBody(b.out.items);
+    try mod.section(10, code.out.items);
+    return mod.out.toOwnedSlice(alloc);
+}
+
+test "wasm 3-tier differential fuzz: 40 seeded leaf float/SIMD loop constant-hoisting + live checkpoint programs (#491 / #1217)" {
+    if (!baseline.supported) return;
+    const alloc = std.testing.allocator;
+    const HookState = struct {
+        hits: usize = 0,
+        fn enter(_: *anyopaque, _: *@import("../value.zig").WasmExecutionRoots) error{OutOfMemory}!void {}
+        fn leave(_: *anyopaque, _: *@import("../value.zig").WasmExecutionRoots) void {}
+        fn cb(ctx: *anyopaque, _: *@import("../value.zig").WasmExecutionRoots) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.hits += 1;
+        }
+    };
+
+    for (0..40) |seed| {
+        const bytes = try buildHoistedFloatLoopModule(alloc, 0x9247_0000 + seed);
+        defer alloc.free(bytes);
+        var diag = types.Diagnostic{};
+        const mod = try decode.decodeWithFeatures(alloc, bytes, .{ .fixed_width_simd = true }, &diag);
+        defer decode.destroyModule(alloc, mod);
+        try validate.validate(mod, &diag);
+
+        const ii = try exec.instantiate(alloc, mod, .{}, &diag);
+        defer exec.destroyInstance(alloc, ii);
+        ii.enable_native_baseline = false;
+
+        const bi = try exec.instantiate(alloc, mod, .{}, &diag);
+        defer exec.destroyInstance(alloc, bi);
+        bi.enable_native_baseline = true;
+        bi.enable_native_optimize = false;
+
+        var hook_state = HookState{};
+        const oi = try exec.instantiate(alloc, mod, .{}, &diag);
+        defer exec.destroyInstance(alloc, oi);
+        oi.enable_native_baseline = true;
+        oi.enable_native_optimize = true;
+        oi.root_hooks = .{
+            .ctx = &hook_state,
+            .enter = HookState.enter,
+            .leave = HookState.leave,
+            .checkpoint = HookState.cb,
+            .checkpoint_interval = 4,
+        };
+
+        const v0: u128 = (@as(u128, 0x3f80_0000_3f00_0000) << 64) | 0x4000_0000_3e80_0000;
+        const v1: u128 = (@as(u128, 0xbf00_0000_3f40_0000) << 64) | 0x3f80_0000_bf80_0000;
+        const args = [_]exec.ValueSlot{ .{ .vector = v0 }, .{ .vector = v1 } };
+        var ir = [_]exec.ValueSlot{.{ .vector = 0 }};
+        var br = [_]exec.ValueSlot{.{ .vector = 0 }};
+        var or_ = [_]exec.ValueSlot{.{ .vector = 0 }};
+        var idiag = types.Diagnostic{};
+        var bdiag = types.Diagnostic{};
+        var odiag = types.Diagnostic{};
+
+        try exec.callFuncInstSlots(ii.funcs[0], &args, &ir, &idiag);
+        try exec.callFuncInstSlots(bi.funcs[0], &args, &br, &bdiag);
+        try exec.callFuncInstSlots(oi.funcs[0], &args, &or_, &odiag);
+
+        try std.testing.expectEqual(ir[0].vectorBits(), br[0].vectorBits());
+        try std.testing.expectEqual(ir[0].vectorBits(), or_[0].vectorBits());
+        try std.testing.expect(hook_state.hits >= 3);
+        try std.testing.expectEqual(@as(usize, 1), oi.nativeBaselineStats().optimized_functions);
+    }
+}
+
+test "wasm 5-tier CPU-feature differential fuzz: 40 seeded atomic (LSE vs LL/SC) & SIMD (DotProd vs scalar) programs (#491 / #1217)" {
+    if (!baseline.supported) return;
+    const host_abi = backend_contract.TargetAbi.host() orelse return;
+    const host_features = aot.hostCpuFeatures();
+    const alloc = std.testing.allocator;
+
+    for (0..40) |seed| {
+        const is_simd = (seed & 1) == 1;
+        const bytes = if (is_simd)
+            try buildSimdModule(alloc, 0xfee7_0000 + seed)
+        else
+            try buildAtomicModule(alloc, 0xfee7_1000 + seed);
+        defer alloc.free(bytes);
+
+        const features: types.Features = if (is_simd) .{
+            .fixed_width_simd = true,
+            .relaxed_simd = true,
+            .reference_types = true,
+        } else .{
+            .threads = true,
+        };
+
+        var diag = types.Diagnostic{};
+        const mod = try decode.decodeWithFeatures(alloc, bytes, features, &diag);
+        defer decode.destroyModule(alloc, mod);
+        try validate.validate(mod, &diag);
+
+        // Compile BOTH portable ISA (cpu_features=0: LL/SC atomics & scalar dot)
+        // AND host ISA (cpu_features=host_features: LSE atomics & SDOT on Apple Silicon).
+        const zjsb_portable = try aot.compileModule(alloc, mod, .{
+            .target_abi = host_abi,
+            .cpu_features = 0,
+            .enable_optimize = true,
+        });
+        defer alloc.free(zjsb_portable);
+
+        const zjsb_host = try aot.compileModule(alloc, mod, .{
+            .target_abi = host_abi,
+            .cpu_features = host_features,
+            .enable_optimize = true,
+        });
+        defer alloc.free(zjsb_host);
+
+        const ii = try exec.instantiate(alloc, mod, .{}, &diag);
+        defer exec.destroyInstance(alloc, ii);
+        ii.enable_native_baseline = false;
+
+        const pi = try exec.instantiate(alloc, mod, .{}, &diag);
+        defer exec.destroyInstance(alloc, pi);
+        const rep_p = try aot.loadIntoInstance(alloc, pi, zjsb_portable, 0, .{});
+        try std.testing.expectEqual(mod.funcs.len, rep_p.loaded_functions);
+
+        const hi = try exec.instantiate(alloc, mod, .{}, &diag);
+        defer exec.destroyInstance(alloc, hi);
+        const rep_h = try aot.loadIntoInstance(alloc, hi, zjsb_host, host_features, .{});
+        try std.testing.expectEqual(mod.funcs.len, rep_h.loaded_functions);
+
+        for (ii.mems, pi.mems, hi.mems, 0..) |im, pm, hm, mem_idx| {
+            const init_len = @min(@as(usize, 512), im.bytes().len);
+            for (0..init_len) |k| {
+                const v: u8 = @truncate(seed +% k * 19 +% mem_idx * 53 +% 7);
+                im.bytes()[k] = v;
+                pm.bytes()[k] = v;
+                hm.bytes()[k] = v;
+            }
+        }
+
+        const args_vec = [_]exec.ValueSlot{
+            .{ .vector = (@as(u128, seed *% 0x0102_0304_0506_0708) << 64) | 0x3f80_0000_4000_0000 },
+            .{ .vector = (@as(u128, 0xbf00_0000_3f00_0000) << 64) | (seed *% 0x1122_3344_5566_7788) },
+        };
+        const args_num = [_]exec.ValueSlot{
+            .{ .numeric = @as(u32, @truncate(seed *% 29 +% 11)) },
+            .{ .numeric = @as(u32, @truncate(seed *% 13 +% 2)) },
+        };
+        const args: []const exec.ValueSlot = if (is_simd) &args_vec else &args_num;
+        var ir = [_]exec.ValueSlot{if (is_simd) .{ .vector = 0 } else .{ .numeric = 0 }};
+        var pr = [_]exec.ValueSlot{if (is_simd) .{ .vector = 0 } else .{ .numeric = 0 }};
+        var hr = [_]exec.ValueSlot{if (is_simd) .{ .vector = 0 } else .{ .numeric = 0 }};
+        var idiag = types.Diagnostic{};
+        var pdiag = types.Diagnostic{};
+        var hdiag = types.Diagnostic{};
+
+        const res_i = exec.callFuncInstSlots(ii.funcs[0], args, &ir, &idiag);
+        const res_p = exec.callFuncInstSlots(pi.funcs[0], args, &pr, &pdiag);
+        const res_h = exec.callFuncInstSlots(hi.funcs[0], args, &hr, &hdiag);
+
+        if (res_i) |_| {
+            try res_p;
+            try res_h;
+            if (is_simd) {
+                try std.testing.expectEqual(ir[0].vectorBits(), pr[0].vectorBits());
+                try std.testing.expectEqual(ir[0].vectorBits(), hr[0].vectorBits());
+            } else {
+                try std.testing.expectEqual(ir[0].numericBits(), pr[0].numericBits());
+                try std.testing.expectEqual(ir[0].numericBits(), hr[0].numericBits());
+            }
+        } else |ierr| {
+            try std.testing.expectError(ierr, res_p);
+            try std.testing.expectError(ierr, res_h);
+            try std.testing.expectEqualStrings(idiag.message(), pdiag.message());
+            try std.testing.expectEqualStrings(idiag.message(), hdiag.message());
+        }
+
+        for (ii.mems, pi.mems, hi.mems) |im, pm, hm| {
+            const cmp_len = @min(@as(usize, 512), im.bytes().len);
+            try std.testing.expectEqualSlices(u8, im.bytes()[0..cmp_len], pm.bytes()[0..cmp_len]);
+            try std.testing.expectEqualSlices(u8, im.bytes()[0..cmp_len], hm.bytes()[0..cmp_len]);
+        }
+    }
 }
