@@ -24,6 +24,7 @@
 const std = @import("std");
 const types = @import("types.zig");
 const baseline = @import("baseline.zig");
+const opt_atomic = @import("optimize_x86_64_atomic.zig");
 const x64 = @import("../jit/x86_64.zig");
 const backend_contract = @import("../jit/backend_contract.zig");
 const executable_memory = @import("../jit/executable_memory.zig");
@@ -157,14 +158,21 @@ fn memTypeAt(mod: *const types.Module, mem_idx: u32) ?types.MemType {
     return mod.mems[def];
 }
 
-fn isUsableMem0(mod: *const types.Module, mem0_usable: bool, mem_idx: u32) bool {
-    if (!mem0_usable or mem_idx != 0) return false;
+pub fn checkMemEligible(mod: *const types.Module, mem0_usable: bool, mem_idx: u32, uses_mem0: *bool) bool {
+    const mt = memTypeAt(mod, mem_idx) orelse return false;
+    if (!mt.shared and mem_idx == 0 and mt.address == .i32 and !mem0_usable) return false;
+    if (mem_idx == 0 and mt.address == .i32) uses_mem0.* = true;
+    return true;
+}
+
+fn mem0IsShared32(mod: *const types.Module) bool {
     const mt = memTypeAt(mod, 0) orelse return false;
-    return !mt.shared and mt.address == .i32;
+    return mt.address == .i32 and mt.shared;
 }
 
 const Eligibility = struct {
     uses_mem0: bool = false,
+    mem0_shared: bool = false,
 };
 
 fn checkEligibility(
@@ -172,7 +180,9 @@ fn checkEligibility(
     mem0_usable: bool,
     body: *const types.FuncBody,
 ) ?Eligibility {
-    var info = Eligibility{};
+    var info = Eligibility{
+        .mem0_shared = !mem0_usable and mem0IsShared32(mod),
+    };
     for (body.instrs) |instr| {
         switch (instr.op) {
             .unreachable_,
@@ -352,19 +362,16 @@ fn checkEligibility(
             },
             .memory_size, .memory_grow, .memory_fill => {
                 const mem_idx: u32 = if (instr.imm == .idx) instr.imm.idx else 0;
-                if (!isUsableMem0(mod, mem0_usable, mem_idx)) return null;
-                info.uses_mem0 = true;
+                if (!checkMemEligible(mod, mem0_usable, mem_idx, &info.uses_mem0)) return null;
             },
             .memory_copy => {
                 const imm = instr.imm.indices;
-                if (!isUsableMem0(mod, mem0_usable, imm.first)) return null;
-                if (!isUsableMem0(mod, mem0_usable, imm.second)) return null;
-                info.uses_mem0 = true;
+                if (!checkMemEligible(mod, mem0_usable, imm.first, &info.uses_mem0)) return null;
+                if (!checkMemEligible(mod, mem0_usable, imm.second, &info.uses_mem0)) return null;
             },
             .memory_init => {
                 const imm = instr.imm.indices;
-                if (!isUsableMem0(mod, mem0_usable, imm.second)) return null;
-                info.uses_mem0 = true;
+                if (!checkMemEligible(mod, mem0_usable, imm.second, &info.uses_mem0)) return null;
             },
             .data_drop => {},
             .i32_load,
@@ -391,8 +398,10 @@ fn checkEligibility(
             .i64_store16,
             .i64_store32,
             => {
-                if (!isUsableMem0(mod, mem0_usable, instr.imm.memarg.memory_index)) return null;
-                info.uses_mem0 = true;
+                if (!checkMemEligible(mod, mem0_usable, instr.imm.memarg.memory_index, &info.uses_mem0)) return null;
+            },
+            .atomic => {
+                if (!opt_atomic.isEligibleAtomicOp(mod, mem0_usable, instr, &info.uses_mem0)) return null;
             },
             else => return null,
         }
@@ -400,7 +409,47 @@ fn checkEligibility(
     return info;
 }
 
-const VVal = union(enum) {
+const MagicU32 = struct {
+    multiplier: u32,
+    shift: u6,
+    add_indicator: bool,
+};
+
+/// Granlund-Montgomery / Hacker's Delight (2nd ed., Fig. 10-2) exact unsigned
+/// 32-bit reciprocal multiplier for any non-power-of-2 constant `d >= 3`.
+fn computeMagicU32(d: u32) MagicU32 {
+    std.debug.assert(d >= 3 and !std.math.isPowerOfTwo(d));
+    const two32: u64 = 1 << 32;
+    const d64: u64 = d;
+    const nc: u64 = (two32 - 1) - (two32 % d64);
+    var p: u7 = 32;
+    while (true) : (p += 1) {
+        const two_p: u128 = @as(u128, 1) << p;
+        const rem: u128 = (two_p - 1) % d64;
+        const delta: u128 = d64 - 1 - rem;
+        if (two_p > @as(u128, nc) * delta) {
+            const m: u128 = (two_p + delta) / d64;
+            if (m < two32) {
+                return .{
+                    .multiplier = @intCast(m),
+                    .shift = @intCast(p),
+                    .add_indicator = false,
+                };
+            }
+            return .{
+                .multiplier = @intCast(m - two32),
+                .shift = @intCast(p - 32),
+                .add_indicator = true,
+            };
+        }
+    }
+}
+
+pub inline fn slotMem(slot: u32) Mem {
+    return Mem.baseDisp(.r12, @intCast(@as(i64, slot) * 8));
+}
+
+pub const VVal = union(enum) {
     const_i32: i32,
     const_i64: i64,
     const_f32: u32,
@@ -487,6 +536,8 @@ const Compiler = struct {
     total_locals: u32,
     frame_slots: u32,
     uses_mem0: bool,
+    mem0_usable: bool,
+    mem0_shared: bool,
     has_calls: bool,
     has_loops: bool = false,
     body_init_offset: usize = 0,
@@ -510,6 +561,8 @@ const Compiler = struct {
         ft: types.FuncType,
         body: *const types.FuncBody,
         uses_mem0: bool,
+        mem0_usable: bool,
+        mem0_shared: bool,
         has_calls: bool,
     ) OptError!Compiler {
         const param_count: u32 = @intCast(ft.params.len);
@@ -594,6 +647,8 @@ const Compiler = struct {
             .total_locals = total_locals,
             .frame_slots = frame_slots,
             .uses_mem0 = uses_mem0,
+            .mem0_usable = mem0_usable,
+            .mem0_shared = mem0_shared,
             .has_calls = has_calls,
             .local_pins = pins,
         };
@@ -618,11 +673,15 @@ const Compiler = struct {
         return if (self.isWin64()) &win64_gpr_pool else &sysv_gpr_pool;
     }
 
-    inline fn slotMem(slot: u32) Mem {
-        return Mem.baseDisp(.r12, @intCast(@as(i64, slot) * 8));
+    pub inline fn claimGpr(self: *Compiler, r: Reg) void {
+        self.gpr_used |= regBit(r);
     }
 
-    inline fn currentSp(self: *const Compiler) u32 {
+    pub inline fn releaseGpr(self: *Compiler, r: Reg) void {
+        self.gpr_used &= ~regBit(r);
+    }
+
+    pub inline fn currentSp(self: *const Compiler) u32 {
         return @intCast(self.vstack.items.len);
     }
 
@@ -631,23 +690,29 @@ const Compiler = struct {
         return self.control.items[self.control.items.len - 1].unreachable_stack;
     }
 
-    fn emitTrap(self: *Compiler, code: TrapCode) OptError!void {
+    pub fn emitTrap(self: *Compiler, code: TrapCode) OptError!void {
         const site = try self.asm_.jmpPlaceholder();
         try self.trap_branches.append(self.allocator, .{ .site = site, .code = code });
     }
 
-    fn emitTrapIfCond(self: *Compiler, cond: Condition, code: TrapCode) OptError!void {
+    pub fn emitTrapIfCond(self: *Compiler, cond: Condition, code: TrapCode) OptError!void {
         const site = try self.asm_.jccPlaceholder(cond);
         try self.trap_branches.append(self.allocator, .{ .site = site, .code = code });
     }
 
     fn emitReloadMem0(self: *Compiler) OptError!void {
         if (!self.uses_mem0) return;
-        try self.asm_.load64(.r13, ctxMem("mem0_base"));
-        try self.asm_.load64(.r14, ctxMem("mem0_len"));
+        if (self.mem0_shared) {
+            try self.asm_.load64(temp_gpr, ctxMem("mem_views"));
+            try self.asm_.load64(.r13, Mem.baseDisp(temp_gpr, @offsetOf(baseline.MemoryView, "base")));
+            try self.asm_.load64(.r14, Mem.baseDisp(temp_gpr, @offsetOf(baseline.MemoryView, "shared_len_ptr")));
+        } else {
+            try self.asm_.load64(.r13, ctxMem("mem0_base"));
+            try self.asm_.load64(.r14, ctxMem("mem0_len"));
+        }
     }
 
-    fn emitHostCallFromSlots(
+    pub fn emitHostCallFromSlots(
         self: *Compiler,
         comptime fn_field: []const u8,
         arg_slot_base: u32,
@@ -749,7 +814,7 @@ const Compiler = struct {
         self.vstack.items[idx] = .{ .slot = slot };
     }
 
-    fn materializeFlags(self: *Compiler) OptError!void {
+    pub fn materializeFlags(self: *Compiler) OptError!void {
         for (self.vstack.items, 0..) |val, idx| {
             if (val == .flags) {
                 const cond = val.flags;
@@ -778,7 +843,7 @@ const Compiler = struct {
         }
     }
 
-    fn spillAll(self: *Compiler) OptError!void {
+    pub fn spillAll(self: *Compiler) OptError!void {
         // Materialize flags FIRST so no xor/movImm(0) during spill clobbers RFLAGS.
         try self.materializeFlags();
         for (0..self.vstack.items.len) |i| {
@@ -788,7 +853,7 @@ const Compiler = struct {
         self.xmm_used = 0;
     }
 
-    fn allocGprExcluding(self: *Compiler, forbidden_mask: u16) OptError!Reg {
+    pub fn allocGprExcluding(self: *Compiler, forbidden_mask: u16) OptError!Reg {
         try self.materializeFlags();
         const pool = self.gprPool();
         for (pool) |r| {
@@ -860,7 +925,7 @@ const Compiler = struct {
         }
     }
 
-    fn evictGpr(self: *Compiler, target: Reg, keep_mask: u16) OptError!void {
+    pub fn evictGpr(self: *Compiler, target: Reg, keep_mask: u16) OptError!void {
         if ((self.gpr_used & regBit(target)) == 0) return;
         for (self.vstack.items, 0..) |val, i| {
             if (val == .gpr and val.gpr == target) {
@@ -892,12 +957,12 @@ const Compiler = struct {
         }
     }
 
-    fn popVVal(self: *Compiler) VVal {
+    pub fn popVVal(self: *Compiler) VVal {
         return self.vstack.pop().?;
     }
 
     /// Materialize a popped VVal into a freshly-owned writable scratch GPR.
-    fn materializeGpr(self: *Compiler, val: VVal, forbidden_mask: u16) OptError!Reg {
+    pub fn materializeGpr(self: *Compiler, val: VVal, forbidden_mask: u16) OptError!Reg {
         switch (val) {
             .gpr => |r| {
                 if ((forbidden_mask & regBit(r)) == 0) return r;
@@ -970,7 +1035,7 @@ const Compiler = struct {
 
     /// Read a popped VVal into a GPR (may return a pinned local directly, read-only!).
     /// Returns `(reg, is_owned_scratch)`.
-    fn readGpr(self: *Compiler, val: VVal, forbidden_mask: u16) OptError!struct { reg: Reg, owned: bool } {
+    pub fn readGpr(self: *Compiler, val: VVal, forbidden_mask: u16) OptError!struct { reg: Reg, owned: bool } {
         if (val == .local_gpr and (forbidden_mask & regBit(val.local_gpr.reg)) == 0) {
             return .{ .reg = val.local_gpr.reg, .owned = false };
         }
@@ -978,7 +1043,7 @@ const Compiler = struct {
     }
 
     /// Load a popped VVal into an explicit target GPR (clobbers `dst`).
-    fn loadIntoExactGpr(self: *Compiler, val: VVal, dst: Reg) OptError!void {
+    pub fn loadIntoExactGpr(self: *Compiler, val: VVal, dst: Reg) OptError!void {
         switch (val) {
             .gpr => |r| {
                 if (r != dst) try self.asm_.movReg64(dst, r);
@@ -1063,45 +1128,133 @@ const Compiler = struct {
         }
     }
 
-    // ---- Memory bounds check (cached r13=mem0_base, r14=mem0_len) ---------
+    // ---- Memory bounds check (cached mem0, multi-memory, memory64, shared) -
 
-    /// Computes effective address into `dst_ea` (clobbers `temp_gpr`) and traps
-    /// on OOB using cached `r14` (`mem0_len`). Returns `Mem.indexed(.r13, dst_ea, .x1, 0)`.
-    fn emitMem0BoundsCheck(self: *Compiler, addr: VVal, memarg: types.Instr.MemArg, access_width: u64) OptError!struct { ea: Reg, mem: Mem } {
-        const total_off: u64 = memarg.offset +| access_width;
-        if (addr == .const_i32) {
-            const base_u32: u64 = @as(u32, @bitCast(addr.const_i32));
-            const end_pos = std.math.add(u64, base_u32, total_off) catch {
+    pub const MemBoundsResult = struct {
+        ea: Reg,
+        base_reg: ?Reg,
+        mem: Mem,
+    };
+
+    /// Computes effective address into `ea`, verifies `[ea, ea + access_width) <= len`
+    /// (including 64-bit address overflow checks for `memory64` and TSO acquire
+    /// length loads for shared memories), and returns the `Mem` operand plus an
+    /// optional owned `base_reg` (null when using cached `.r13`).
+    pub fn emitMemBoundsCheck(
+        self: *Compiler,
+        addr: VVal,
+        memarg: types.Instr.MemArg,
+        access_width: u64,
+        extra_forbidden: u16,
+    ) OptError!MemBoundsResult {
+        try self.materializeFlags();
+        const mt = memTypeAt(self.mod, memarg.memory_index) orelse return error.Ineligible;
+        const is_cached_mem0 = memarg.memory_index == 0 and mt.address == .i32 and (self.mem0_usable or self.mem0_shared);
+
+        if (is_cached_mem0) {
+            if (memarg.offset > 0xFFFF_FFFF) {
+                self.freeVVal(addr);
                 try self.emitTrap(.out_of_bounds_memory_access);
-                const ea = try self.allocGpr();
-                return .{ .ea = ea, .mem = Mem.indexed(.r13, ea, .x1, 0) };
-            };
-            try self.asm_.movImm64(temp_gpr, end_pos);
-            try self.asm_.aluReg64(.cmp, temp_gpr, .r14);
+                const ea = try self.allocGprExcluding(extra_forbidden);
+                return .{ .ea = ea, .base_reg = null, .mem = Mem.indexed(.r13, ea, .x1, 0) };
+            }
+            const total_off: u64 = memarg.offset +| access_width;
+            if (addr == .const_i32) {
+                const base_u32: u64 = @as(u32, @bitCast(addr.const_i32));
+                const end_pos = std.math.add(u64, base_u32, total_off) catch {
+                    try self.emitTrap(.out_of_bounds_memory_access);
+                    const ea = try self.allocGprExcluding(extra_forbidden);
+                    return .{ .ea = ea, .base_reg = null, .mem = Mem.indexed(.r13, ea, .x1, 0) };
+                };
+                try self.asm_.movImm64(temp_gpr, end_pos);
+                if (mt.shared) {
+                    const len_r = try self.allocGprExcluding(extra_forbidden);
+                    try self.asm_.load64(len_r, Mem.baseDisp(.r14, 0));
+                    try self.asm_.aluReg64(.cmp, temp_gpr, len_r);
+                    self.releaseGpr(len_r);
+                } else {
+                    try self.asm_.aluReg64(.cmp, temp_gpr, .r14);
+                }
+                try self.emitTrapIfCond(.a, .out_of_bounds_memory_access);
+                const ea_val = base_u32 + memarg.offset;
+                const ea = try self.allocGprExcluding(extra_forbidden);
+                try self.asm_.movImm64(ea, ea_val);
+                return .{ .ea = ea, .base_reg = null, .mem = Mem.indexed(.r13, ea, .x1, 0) };
+            }
+
+            const ea = try self.materializeGpr(addr, extra_forbidden);
+            try self.asm_.movReg32(ea, ea);
+            if (memarg.offset != 0) {
+                if (memarg.offset <= std.math.maxInt(i32)) {
+                    try self.asm_.aluImm64(.add, ea, @intCast(memarg.offset));
+                } else {
+                    try self.asm_.movImm64(temp_gpr, memarg.offset);
+                    try self.asm_.aluReg64(.add, ea, temp_gpr);
+                }
+            }
+            try self.asm_.lea64(temp_gpr, Mem.baseDisp(ea, @intCast(access_width)));
+            if (mt.shared) {
+                const len_r = try self.allocGprExcluding(regBit(ea) | extra_forbidden);
+                try self.asm_.load64(len_r, Mem.baseDisp(.r14, 0));
+                try self.asm_.aluReg64(.cmp, temp_gpr, len_r);
+                self.releaseGpr(len_r);
+            } else {
+                try self.asm_.aluReg64(.cmp, temp_gpr, .r14);
+            }
             try self.emitTrapIfCond(.a, .out_of_bounds_memory_access);
-            const ea_val = base_u32 + memarg.offset;
-            const ea = try self.allocGpr();
-            try self.asm_.movImm64(ea, ea_val);
-            return .{ .ea = ea, .mem = Mem.indexed(.r13, ea, .x1, 0) };
+            return .{ .ea = ea, .base_reg = null, .mem = Mem.indexed(.r13, ea, .x1, 0) };
         }
 
-        const ea = try self.materializeGpr(addr, 0);
-        // Zero-extend 32-bit Wasm address to 64-bit.
-        try self.asm_.movReg32(ea, ea);
-        if (memarg.offset != 0) {
-            if (memarg.offset <= std.math.maxInt(i32)) {
-                try self.asm_.aluImm64(.add, ea, @intCast(memarg.offset));
-            } else {
+        // General `ctx.mem_views[mem_idx]` path for multi-memory (`mem_idx > 0`) and `memory64`.
+        const ea = try self.materializeGpr(addr, extra_forbidden);
+        const end_r = try self.allocGprExcluding(regBit(ea) | extra_forbidden);
+        if (mt.address == .i32) {
+            try self.asm_.movReg32(ea, ea);
+            if (memarg.offset > 0xFFFF_FFFF) {
+                try self.emitTrap(.out_of_bounds_memory_access);
+            } else if (memarg.offset != 0) {
+                if (memarg.offset <= std.math.maxInt(i32)) {
+                    try self.asm_.aluImm64(.add, ea, @intCast(memarg.offset));
+                } else {
+                    try self.asm_.movImm64(temp_gpr, memarg.offset);
+                    try self.asm_.aluReg64(.add, ea, temp_gpr);
+                }
+            }
+            try self.asm_.lea64(end_r, Mem.baseDisp(ea, @intCast(access_width)));
+        } else {
+            // `memory64`: trap on u64 addition overflow via CF=1 (JB/JC).
+            if (memarg.offset != 0) {
                 try self.asm_.movImm64(temp_gpr, memarg.offset);
                 try self.asm_.aluReg64(.add, ea, temp_gpr);
+                try self.emitTrapIfCond(.b, .out_of_bounds_memory_access);
             }
+            try self.asm_.movReg64(end_r, ea);
+            try self.asm_.aluImm64(.add, end_r, @intCast(access_width));
+            try self.emitTrapIfCond(.b, .out_of_bounds_memory_access);
         }
-        // Check `ea + access_width <= r14` (u64 addition cannot overflow 64-bit
-        // since ea <= 2^32 - 1 + 2^32 - 1 < 2^33 for 32-bit mem0).
-        try self.asm_.lea64(temp_gpr, Mem.baseDisp(ea, @intCast(access_width)));
-        try self.asm_.aluReg64(.cmp, temp_gpr, .r14);
-        try self.emitTrapIfCond(.a, .out_of_bounds_memory_access);
-        return .{ .ea = ea, .mem = Mem.indexed(.r13, ea, .x1, 0) };
+
+        const base_r = try self.allocGprExcluding(regBit(ea) | regBit(end_r) | extra_forbidden);
+        try self.asm_.load64(temp_gpr, ctxMem("mem_views"));
+        const view_off = @as(usize, memarg.memory_index) * @sizeOf(baseline.MemoryView);
+        const len_off: usize = if (mt.shared) @offsetOf(baseline.MemoryView, "shared_len_ptr") else @offsetOf(baseline.MemoryView, "len");
+        const base_off: usize = @offsetOf(baseline.MemoryView, "base");
+        if (view_off + 24 <= std.math.maxInt(i32)) {
+            try self.asm_.load64(base_r, Mem.baseDisp(temp_gpr, @intCast(view_off + len_off)));
+            if (mt.shared) try self.asm_.load64(base_r, Mem.baseDisp(base_r, 0));
+            try self.asm_.aluReg64(.cmp, end_r, base_r);
+            try self.emitTrapIfCond(.a, .out_of_bounds_memory_access);
+            try self.asm_.load64(base_r, Mem.baseDisp(temp_gpr, @intCast(view_off + base_off)));
+        } else {
+            try self.asm_.movImm64(base_r, view_off);
+            try self.asm_.aluReg64(.add, temp_gpr, base_r);
+            try self.asm_.load64(base_r, Mem.baseDisp(temp_gpr, @intCast(len_off)));
+            if (mt.shared) try self.asm_.load64(base_r, Mem.baseDisp(base_r, 0));
+            try self.asm_.aluReg64(.cmp, end_r, base_r);
+            try self.emitTrapIfCond(.a, .out_of_bounds_memory_access);
+            try self.asm_.load64(base_r, Mem.baseDisp(temp_gpr, @intCast(base_off)));
+        }
+        self.releaseGpr(end_r);
+        return .{ .ea = ea, .base_reg = base_r, .mem = Mem.indexed(base_r, ea, .x1, 0) };
     }
 
     // ---- Control flow & branch helpers ------------------------------------
@@ -2000,31 +2153,57 @@ const Compiler = struct {
             .f32_const => try self.vstack.append(self.allocator, .{ .const_f32 = instr.imm.f32 }),
             .f64_const => try self.vstack.append(self.allocator, .{ .const_f64 = instr.imm.f64 }),
 
-            // ---- Linear memory 0 loads, stores, size, grow ----------------
+            // ---- Linear memory loads, stores, size, grow, bulk ops --------
             .memory_size => {
+                const mem_idx: u32 = if (instr.imm == .idx) instr.imm.idx else 0;
+                const mt = memTypeAt(self.mod, mem_idx) orelse return error.Ineligible;
                 const dst = try self.allocGpr();
-                try self.asm_.movReg64(dst, .r14);
+                if (mem_idx == 0 and mt.address == .i32 and (self.mem0_usable or self.mem0_shared)) {
+                    if (mt.shared) {
+                        try self.asm_.load64(dst, Mem.baseDisp(.r14, 0));
+                    } else {
+                        try self.asm_.movReg64(dst, .r14);
+                    }
+                } else {
+                    try self.asm_.load64(temp_gpr, ctxMem("mem_views"));
+                    const view_off = @as(usize, mem_idx) * @sizeOf(baseline.MemoryView);
+                    const len_off: usize = if (mt.shared) @offsetOf(baseline.MemoryView, "shared_len_ptr") else @offsetOf(baseline.MemoryView, "len");
+                    if (view_off + 24 <= std.math.maxInt(i32)) {
+                        try self.asm_.load64(dst, Mem.baseDisp(temp_gpr, @intCast(view_off + len_off)));
+                    } else {
+                        try self.asm_.movImm64(dst, view_off);
+                        try self.asm_.aluReg64(.add, temp_gpr, dst);
+                        try self.asm_.load64(dst, Mem.baseDisp(temp_gpr, @intCast(len_off)));
+                    }
+                    if (mt.shared) try self.asm_.load64(dst, Mem.baseDisp(dst, 0));
+                }
                 try self.asm_.shiftImm64(.shr, dst, 16);
                 try self.vstack.append(self.allocator, .{ .gpr = dst });
             },
             .memory_grow => {
+                const mem_idx: u32 = if (instr.imm == .idx) instr.imm.idx else 0;
+                const mt = memTypeAt(self.mod, mem_idx) orelse return error.Ineligible;
                 const delta_v = self.popVVal();
                 const delta_r = try self.materializeGpr(delta_v, 0);
-                try self.asm_.movReg32(temp_gpr, delta_r);
+                if (mt.address == .i32) {
+                    try self.asm_.movReg32(temp_gpr, delta_r);
+                } else {
+                    try self.asm_.movReg64(temp_gpr, delta_r);
+                }
                 self.gpr_used &= ~regBit(delta_r);
                 try self.spillAll();
 
                 if (self.isWin64()) {
                     try self.asm_.aluImm64(.sub, .rsp, 32);
                     try self.asm_.movReg64(.rcx, .rbx);
-                    try self.asm_.movImm32(.rdx, 0); // mem_idx = 0
+                    try self.asm_.movImm32(.rdx, mem_idx);
                     try self.asm_.movReg64(.r8, temp_gpr); // delta
                     try self.asm_.load64(.r10, ctxMem("memory_grow_fn"));
                     try self.asm_.callReg(.r10);
                     try self.asm_.aluImm64(.add, .rsp, 32);
                 } else {
                     try self.asm_.movReg64(.rdi, .rbx);
-                    try self.asm_.movImm32(.rsi, 0);
+                    try self.asm_.movImm32(.rsi, mem_idx);
                     try self.asm_.movReg64(.rdx, temp_gpr);
                     try self.asm_.load64(.r10, ctxMem("memory_grow_fn"));
                     try self.asm_.callReg(.r10);
@@ -2034,6 +2213,10 @@ const Compiler = struct {
                 try self.vstack.append(self.allocator, .{ .gpr = .rax });
             },
             .memory_copy => {
+                const imm = instr.imm.indices;
+                const dst_mt = memTypeAt(self.mod, imm.first) orelse return error.Ineligible;
+                const src_mt = memTypeAt(self.mod, imm.second) orelse return error.Ineligible;
+                const len_is_i32 = dst_mt.address == .i32 or src_mt.address == .i32;
                 const len_v = self.popVVal();
                 const src_v = self.popVVal();
                 const dst_v = self.popVVal();
@@ -2042,22 +2225,23 @@ const Compiler = struct {
                 if (tmp_base + 6 > self.frame_slots) return error.FrameTooLarge;
 
                 const d_r = try self.materializeGpr(dst_v, 0);
-                try self.asm_.movReg32(d_r, d_r);
+                if (dst_mt.address == .i32) try self.asm_.movReg32(d_r, d_r);
                 try self.asm_.store64(slotMem(tmp_base + 3), d_r);
                 self.gpr_used &= ~regBit(d_r);
                 const s_r = try self.materializeGpr(src_v, 0);
-                try self.asm_.movReg32(s_r, s_r);
+                if (src_mt.address == .i32) try self.asm_.movReg32(s_r, s_r);
                 try self.asm_.store64(slotMem(tmp_base + 4), s_r);
                 self.gpr_used &= ~regBit(s_r);
                 const l_r = try self.materializeGpr(len_v, 0);
-                try self.asm_.movReg32(l_r, l_r);
+                if (len_is_i32) try self.asm_.movReg32(l_r, l_r);
                 try self.asm_.store64(slotMem(tmp_base + 5), l_r);
                 self.gpr_used &= ~regBit(l_r);
 
                 try self.spillAll();
                 try self.asm_.store64(slotMem(tmp_base + 0), .rbx);
-                try self.asm_.movImm32(.rax, 0);
+                try self.asm_.movImm32(.rax, imm.first);
                 try self.asm_.store64(slotMem(tmp_base + 1), .rax);
+                try self.asm_.movImm32(.rax, imm.second);
                 try self.asm_.store64(slotMem(tmp_base + 2), .rax);
                 try self.emitHostCallFromSlots("memory_copy_fn", tmp_base, 6);
                 try self.asm_.testReg32(.rax, .rax);
@@ -2065,6 +2249,8 @@ const Compiler = struct {
                 try self.shared_epilogue_branches.append(self.allocator, trap_br);
             },
             .memory_fill => {
+                const mem_idx: u32 = if (instr.imm == .idx) instr.imm.idx else 0;
+                const mt = memTypeAt(self.mod, mem_idx) orelse return error.Ineligible;
                 const len_v = self.popVVal();
                 const val_v = self.popVVal();
                 const dst_v = self.popVVal();
@@ -2073,7 +2259,7 @@ const Compiler = struct {
                 if (tmp_base + 5 > self.frame_slots) return error.FrameTooLarge;
 
                 const d_r = try self.materializeGpr(dst_v, 0);
-                try self.asm_.movReg32(d_r, d_r);
+                if (mt.address == .i32) try self.asm_.movReg32(d_r, d_r);
                 try self.asm_.store64(slotMem(tmp_base + 2), d_r);
                 self.gpr_used &= ~regBit(d_r);
                 const v_r = try self.materializeGpr(val_v, 0);
@@ -2081,13 +2267,13 @@ const Compiler = struct {
                 try self.asm_.store64(slotMem(tmp_base + 3), v_r);
                 self.gpr_used &= ~regBit(v_r);
                 const l_r = try self.materializeGpr(len_v, 0);
-                try self.asm_.movReg32(l_r, l_r);
+                if (mt.address == .i32) try self.asm_.movReg32(l_r, l_r);
                 try self.asm_.store64(slotMem(tmp_base + 4), l_r);
                 self.gpr_used &= ~regBit(l_r);
 
                 try self.spillAll();
                 try self.asm_.store64(slotMem(tmp_base + 0), .rbx);
-                try self.asm_.movImm32(.rax, 0);
+                try self.asm_.movImm32(.rax, mem_idx);
                 try self.asm_.store64(slotMem(tmp_base + 1), .rax);
                 try self.emitHostCallFromSlots("memory_fill_fn", tmp_base, 5);
                 try self.asm_.testReg32(.rax, .rax);
@@ -2096,6 +2282,7 @@ const Compiler = struct {
             },
             .memory_init => {
                 const imm = instr.imm.indices;
+                const mt = memTypeAt(self.mod, imm.second) orelse return error.Ineligible;
                 const len_v = self.popVVal();
                 const src_v = self.popVVal();
                 const dst_v = self.popVVal();
@@ -2104,7 +2291,7 @@ const Compiler = struct {
                 if (tmp_base + 6 > self.frame_slots) return error.FrameTooLarge;
 
                 const d_r = try self.materializeGpr(dst_v, 0);
-                try self.asm_.movReg32(d_r, d_r);
+                if (mt.address == .i32) try self.asm_.movReg32(d_r, d_r);
                 try self.asm_.store64(slotMem(tmp_base + 3), d_r);
                 self.gpr_used &= ~regBit(d_r);
                 const s_r = try self.materializeGpr(src_v, 0);
@@ -2120,7 +2307,7 @@ const Compiler = struct {
                 try self.asm_.store64(slotMem(tmp_base + 0), .rbx);
                 try self.asm_.movImm32(.rax, imm.first);
                 try self.asm_.store64(slotMem(tmp_base + 1), .rax);
-                try self.asm_.movImm32(.rax, 0);
+                try self.asm_.movImm32(.rax, imm.second);
                 try self.asm_.store64(slotMem(tmp_base + 2), .rax);
                 try self.emitHostCallFromSlots("memory_init_fn", tmp_base, 6);
                 try self.asm_.testReg32(.rax, .rax);
@@ -2166,11 +2353,12 @@ const Compiler = struct {
                     else => unreachable,
                 };
                 const addr_v = self.popVVal();
-                const res = try self.emitMem0BoundsCheck(addr_v, instr.imm.memarg, width);
+                const res = try self.emitMemBoundsCheck(addr_v, instr.imm.memarg, width, 0);
                 if (instr.op == .f32_load or instr.op == .f64_load) {
                     const dst = try self.allocXmm();
                     if (instr.op == .f64_load) try self.asm_.loadSd(dst, res.mem) else try self.asm_.loadSs(dst, res.mem);
                     self.gpr_used &= ~regBit(res.ea);
+                    if (res.base_reg) |br| self.gpr_used &= ~regBit(br);
                     try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = dst, .is_f64 = instr.op == .f64_load } });
                 } else {
                     const dst = res.ea; // reuse ea register in place!
@@ -2192,6 +2380,7 @@ const Compiler = struct {
                         .i64_load32_s => try self.asm_.load32SignExt64(dst, res.mem),
                         else => unreachable,
                     }
+                    if (res.base_reg) |br| self.gpr_used &= ~regBit(br);
                     try self.vstack.append(self.allocator, .{ .gpr = dst });
                 }
             },
@@ -2214,13 +2403,18 @@ const Compiler = struct {
                 };
                 const val_v = self.popVVal();
                 const addr_v = self.popVVal();
-                const res = try self.emitMem0BoundsCheck(addr_v, instr.imm.memarg, width);
+                const val_mask: u16 = switch (val_v) {
+                    .gpr => |r| regBit(r),
+                    else => 0,
+                };
+                const res = try self.emitMemBoundsCheck(addr_v, instr.imm.memarg, width, val_mask);
+                const addr_mask: u16 = regBit(res.ea) | (if (res.base_reg) |br| regBit(br) else 0);
                 if (instr.op == .f32_store or instr.op == .f64_store) {
                     const xsrc = try self.materializeXmm(val_v, instr.op == .f64_store, 0);
                     if (instr.op == .f64_store) try self.asm_.storeSd(res.mem, xsrc) else try self.asm_.storeSs(res.mem, xsrc);
                     self.xmm_used &= ~xmmBit(xsrc);
                 } else {
-                    const vr = try self.readGpr(val_v, regBit(res.ea));
+                    const vr = try self.readGpr(val_v, addr_mask);
                     switch (instr.op) {
                         .i32_store8, .i64_store8 => try self.asm_.store8(res.mem, vr.reg),
                         .i32_store16, .i64_store16 => try self.asm_.store16(res.mem, vr.reg),
@@ -2230,7 +2424,7 @@ const Compiler = struct {
                     }
                     if (vr.owned) self.gpr_used &= ~regBit(vr.reg);
                 }
-                self.gpr_used &= ~regBit(res.ea);
+                self.gpr_used &= ~addr_mask;
             },
 
             // ---- Integer comparisons (with constant folding + fused flags!) -
@@ -2631,6 +2825,7 @@ const Compiler = struct {
                         return;
                     }
                     if ((instr.op == .i32_div_u or instr.op == .i32_rem_u) and std.math.isPowerOfTwo(ub)) {
+                        try self.materializeFlags();
                         const dst = try self.materializeGpr(lhs_v, 0);
                         if (instr.op == .i32_div_u) {
                             try self.asm_.shiftImm32(.shr, dst, @intCast(@ctz(ub)));
@@ -2640,7 +2835,48 @@ const Compiler = struct {
                         try self.vstack.append(self.allocator, .{ .gpr = dst });
                         return;
                     }
+                    if ((instr.op == .i32_div_u or instr.op == .i32_rem_u) and ub >= 3) {
+                        // Granlund-Montgomery exact unsigned 32-bit reciprocal multiply
+                        // via 64-bit IMUL (0 DIV, 0 branches, 0 RAX/RDX clobber!).
+                        try self.materializeFlags();
+                        const magic = computeMagicU32(ub);
+                        const dst = try self.materializeGpr(lhs_v, 0);
+                        try self.asm_.movReg32(dst, dst); // zero-extend u32 -> u64
+                        const need_orig = magic.add_indicator or instr.op == .i32_rem_u;
+                        const orig: ?Reg = if (need_orig) blk: {
+                            const r = try self.allocGprExcluding(regBit(dst));
+                            try self.asm_.movReg32(r, dst);
+                            break :blk r;
+                        } else null;
+                        try self.asm_.movImm64(temp_gpr, magic.multiplier);
+                        try self.asm_.imulReg64(dst, temp_gpr);
+                        if (!magic.add_indicator) {
+                            try self.asm_.shiftImm64(.shr, dst, magic.shift);
+                        } else {
+                            try self.asm_.shiftImm64(.shr, dst, 32); // t = (a * m) >> 32
+                            try self.asm_.movReg32(temp_gpr, orig.?);
+                            try self.asm_.aluReg32(.sub, temp_gpr, dst); // a - t
+                            try self.asm_.shiftImm32(.shr, temp_gpr, 1); // (a - t) >> 1
+                            try self.asm_.aluReg32(.add, dst, temp_gpr); // t + ((a - t) >> 1)
+                            if (magic.shift > 1) {
+                                try self.asm_.shiftImm32(.shr, dst, @intCast(magic.shift - 1));
+                            }
+                        }
+                        if (instr.op == .i32_rem_u) {
+                            const a_reg = orig.?;
+                            try self.asm_.movImm32(temp_gpr, ub);
+                            try self.asm_.imulReg32(dst, temp_gpr);
+                            try self.asm_.aluReg32(.sub, a_reg, dst);
+                            self.releaseGpr(dst);
+                            try self.vstack.append(self.allocator, .{ .gpr = a_reg });
+                        } else {
+                            if (orig) |a_reg| self.releaseGpr(a_reg);
+                            try self.vstack.append(self.allocator, .{ .gpr = dst });
+                        }
+                        return;
+                    }
                     if ((instr.op == .i32_div_s or instr.op == .i32_rem_s) and sb > 1 and std.math.isPowerOfTwo(ub)) {
+                        try self.materializeFlags();
                         const k: u5 = @intCast(@ctz(ub));
                         const dst = try self.materializeGpr(lhs_v, 0);
                         try self.asm_.movReg32(temp_gpr, dst);
@@ -3364,6 +3600,7 @@ const Compiler = struct {
                 const dst = try self.materializeXmm(v, true, 0);
                 try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = dst, .is_f64 = true } });
             },
+            .atomic => try opt_atomic.compileAtomic(self, instr),
             else => return error.Ineligible,
         }
 
@@ -3547,6 +3784,8 @@ pub fn compileCode(
         ft,
         body,
         elig.uses_mem0,
+        mem0_usable,
+        elig.mem0_shared,
         has_calls,
     );
     defer compiler.deinit();
@@ -3784,5 +4023,229 @@ test "wasm optimize_x86_64: imported call/mem0, call_indirect, tail calls, and b
             defer cc.deinit();
             try cc.envelope().verify();
         }
+    }
+}
+
+test "wasm optimize_x86_64: multi-memory, memory64, shared memory, all 67 atomics, and Granlund-Montgomery div_u/rem_u across 3 ABIs (#1194)" {
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const aot = @import("aot.zig");
+    const wasm_atomic = @import("atomic.zig");
+    const alloc = std.testing.allocator;
+
+    // 1. Verify Granlund-Montgomery computeMagicU32 exactness over edge divisors & dividends.
+    const divisors = [_]u32{ 3, 5, 6, 7, 9, 10, 11, 13, 17, 100, 1000, 65537, 0x7fff_ffff, 0xffff_fffe, 0xffff_ffff };
+    const dividends = [_]u32{ 0, 1, 2, 3, 6, 7, 9, 10, 99, 100, 1000, 65536, 0x7fff_fffe, 0x7fff_ffff, 0x8000_0000, 0xffff_fffe, 0xffff_ffff };
+    for (divisors) |d| {
+        const m = computeMagicU32(d);
+        for (dividends) |a| {
+            const prod: u64 = @as(u64, a) * @as(u64, m.multiplier);
+            const q: u32 = if (!m.add_indicator)
+                @truncate(prod >> m.shift)
+            else blk: {
+                const t: u32 = @truncate(prod >> 32);
+                const sum: u32 = t +% ((a -% t) >> 1);
+                break :blk if (m.shift > 1) sum >> @intCast(m.shift - 1) else sum;
+            };
+            try std.testing.expectEqual(a / d, q);
+            try std.testing.expectEqual(a % d, a -% q *% d);
+        }
+    }
+
+    const H = struct {
+        fn appendUleb(out: *std.ArrayList(u8), gpa: std.mem.Allocator, val: usize) !void {
+            var v = val;
+            while (true) {
+                var b: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) b |= 0x80;
+                try out.append(gpa, b);
+                if (v == 0) break;
+            }
+        }
+        fn appendSection(out: *std.ArrayList(u8), gpa: std.mem.Allocator, id: u8, payload: []const u8) !void {
+            try out.append(gpa, id);
+            try appendUleb(out, gpa, payload.len);
+            try out.appendSlice(gpa, payload);
+        }
+    };
+
+    // 2. Module with shared mem0 (32-bit), multi-memory mem1 (32-bit), and memory64 mem2 (64-bit),
+    // exercising ALL 67 WebAssembly atomic opcodes + multi-memory/memory64 loads/stores/bulk ops
+    // + Granlund-Montgomery constant div_u/rem_u (both add_indicator=false and add_indicator=true).
+    var wasm: std.ArrayList(u8) = .empty;
+    defer wasm.deinit(alloc);
+    try wasm.appendSlice(alloc, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    // Type 0: (i32, i64) -> i32
+    try H.appendSection(&wasm, alloc, 1, &.{ 1, 0x60, 2, 0x7f, 0x7e, 1, 0x7f });
+    // 3 defined funcs of type 0
+    try H.appendSection(&wasm, alloc, 3, &.{ 3, 0, 0, 0 });
+    // 3 memories:
+    //   mem0: shared 32-bit (flags=0x03, min=1, max=4)
+    //   mem1: unshared 32-bit (flags=0x00, min=1)
+    //   mem2: unshared 64-bit memory64 (flags=0x04, min=1)
+    try H.appendSection(&wasm, alloc, 5, &.{
+        3,
+        0x03, 1, 4,
+        0x00, 1,
+        0x04, 1,
+    });
+
+    // Body 0: ALL 67 atomic opcodes on shared mem0!
+    var body0: std.ArrayList(u8) = .empty;
+    defer body0.deinit(alloc);
+    try body0.append(alloc, 0); // 0 extra locals
+    var atomic_count: usize = 0;
+    for (std.enums.values(wasm_atomic.Op)) |op| {
+        atomic_count += 1;
+        const align_log2: u8 = @intCast(op.naturalAlignment() orelse 0);
+        switch (op.shape()) {
+            .fence => {
+                try body0.appendSlice(alloc, &.{ 0xfe, @intFromEnum(op), 0x00 });
+            },
+            .load_i32, .load_i64 => {
+                try body0.appendSlice(alloc, &.{ 0x20, 0 }); // addr = local 0
+                try body0.append(alloc, 0xfe);
+                try H.appendUleb(&body0, alloc, @intFromEnum(op));
+                try body0.appendSlice(alloc, &.{ align_log2, 0 }); // align, offset=0
+                try body0.append(alloc, 0x1a); // drop
+            },
+            .store_i32 => {
+                try body0.appendSlice(alloc, &.{ 0x20, 0, 0x20, 0 }); // addr, i32 val
+                try body0.append(alloc, 0xfe);
+                try H.appendUleb(&body0, alloc, @intFromEnum(op));
+                try body0.appendSlice(alloc, &.{ align_log2, 0 });
+            },
+            .store_i64 => {
+                try body0.appendSlice(alloc, &.{ 0x20, 0, 0x20, 1 }); // addr, i64 val
+                try body0.append(alloc, 0xfe);
+                try H.appendUleb(&body0, alloc, @intFromEnum(op));
+                try body0.appendSlice(alloc, &.{ align_log2, 0 });
+            },
+            .rmw_i32 => {
+                try body0.appendSlice(alloc, &.{ 0x20, 0, 0x41, 1 });
+                try body0.append(alloc, 0xfe);
+                try H.appendUleb(&body0, alloc, @intFromEnum(op));
+                try body0.appendSlice(alloc, &.{ align_log2, 0 });
+                try body0.append(alloc, 0x1a);
+            },
+            .rmw_i64 => {
+                try body0.appendSlice(alloc, &.{ 0x20, 0, 0x20, 1 });
+                try body0.append(alloc, 0xfe);
+                try H.appendUleb(&body0, alloc, @intFromEnum(op));
+                try body0.appendSlice(alloc, &.{ align_log2, 0 });
+                try body0.append(alloc, 0x1a);
+            },
+            .cmpxchg_i32 => {
+                try body0.appendSlice(alloc, &.{ 0x20, 0, 0x41, 1, 0x41, 2 });
+                try body0.append(alloc, 0xfe);
+                try H.appendUleb(&body0, alloc, @intFromEnum(op));
+                try body0.appendSlice(alloc, &.{ align_log2, 0 });
+                try body0.append(alloc, 0x1a);
+            },
+            .cmpxchg_i64 => {
+                try body0.appendSlice(alloc, &.{ 0x20, 0, 0x20, 1, 0x20, 1 });
+                try body0.append(alloc, 0xfe);
+                try H.appendUleb(&body0, alloc, @intFromEnum(op));
+                try body0.appendSlice(alloc, &.{ align_log2, 0 });
+                try body0.append(alloc, 0x1a);
+            },
+            .notify => {
+                try body0.appendSlice(alloc, &.{ 0x20, 0, 0x41, 1 });
+                try body0.append(alloc, 0xfe);
+                try H.appendUleb(&body0, alloc, @intFromEnum(op));
+                try body0.appendSlice(alloc, &.{ 2, 0 });
+                try body0.append(alloc, 0x1a);
+            },
+            .wait32 => {
+                try body0.appendSlice(alloc, &.{ 0x20, 0, 0x41, 0, 0x20, 1 });
+                try body0.append(alloc, 0xfe);
+                try H.appendUleb(&body0, alloc, @intFromEnum(op));
+                try body0.appendSlice(alloc, &.{ 2, 0 });
+                try body0.append(alloc, 0x1a);
+            },
+            .wait64 => {
+                try body0.appendSlice(alloc, &.{ 0x20, 0, 0x20, 1, 0x20, 1 });
+                try body0.append(alloc, 0xfe);
+                try H.appendUleb(&body0, alloc, @intFromEnum(op));
+                try body0.appendSlice(alloc, &.{ 3, 0 });
+                try body0.append(alloc, 0x1a);
+            },
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 67), atomic_count);
+    try body0.appendSlice(alloc, &.{ 0x3f, 0, 0x0b }); // memory.size mem0; end
+
+    // Body 1: multi-memory (mem1) + memory64 (mem2) loads/stores/size/grow/fill/copy
+    const body1 = [_]u8{
+        0,
+        // mem1 (32-bit multi-memory): store & load with memidx bit 0x40 in align
+        0x20, 0, 0x41, 42, 0x36, 0x42, 1, 0, // i32.store mem1 offset=0
+        0x20, 0, 0x28, 0x42, 1, 0, // i32.load mem1 offset=0
+        0x1a,
+        // mem2 (64-bit memory64): store & load + memory.size + memory.grow + memory.fill + memory.copy(mem2, mem1)
+        0x20, 1, 0x20, 1, 0x37, 0x43, 2, 8, // i64.store mem2 offset=8
+        0x20, 1, 0x29, 0x43, 2, 8, // i64.load mem2 offset=8
+        0x1a,
+        0x3f, 2, 0x1a, // memory.size mem2 (i64)
+        0x42, 1, 0x40, 2, 0x1a, // i64.const 1; memory.grow mem2 (i64)
+        0x42, 0, 0x41, 7, 0x42, 16, 0xfc, 11, 2, // memory.fill mem2
+        0x42, 0, 0x41, 0, 0x41, 16, 0xfc, 10, 2, 1, // memory.copy dst=mem2(i64) src=mem1(i32) len(i32)
+        0x3f, 1, // memory.size mem1 -> i32
+        0x0b,
+    };
+
+    // Body 2: Granlund-Montgomery constant div_u/rem_u (d=10 add_indicator=false, d=7 add_indicator=true)
+    const body2 = [_]u8{
+        0,
+        0x20, 0, 0x41, 10, 0x6e, // x /u 10
+        0x20, 0, 0x41, 7, 0x70, // x %u 7
+        0x6a, // add
+        0x0b,
+    };
+
+    var code_sec: std.ArrayList(u8) = .empty;
+    defer code_sec.deinit(alloc);
+    try code_sec.append(alloc, 3);
+    try H.appendUleb(&code_sec, alloc, body0.items.len);
+    try code_sec.appendSlice(alloc, body0.items);
+    try H.appendUleb(&code_sec, alloc, body1.len);
+    try code_sec.appendSlice(alloc, &body1);
+    try H.appendUleb(&code_sec, alloc, body2.len);
+    try code_sec.appendSlice(alloc, &body2);
+    try H.appendSection(&wasm, alloc, 10, code_sec.items);
+
+    const feats = types.Features{
+        .bulk_memory = true,
+        .multi_memory = true,
+        .memory64 = true,
+        .threads = true,
+    };
+    var diag = types.Diagnostic{};
+    const mod = try decode.decodeWithFeatures(alloc, wasm.items, feats, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    inline for (.{
+        backend_contract.TargetAbi.linux_x86_64,
+        backend_contract.TargetAbi.darwin_x86_64,
+        backend_contract.TargetAbi.windows_x86_64,
+    }) |abi| {
+        const mits: backend_contract.MitigationPolicy = if (abi == .linux_x86_64) .{ .x86_cet_ibt = true } else .{};
+        for (0..3) |i| {
+            // Pass mem0_usable=false because mem0 is shared!
+            var cc = try compileCode(alloc, mod, false, @intCast(i), true, abi, mits);
+            defer cc.deinit();
+            try cc.envelope().verify();
+            if (abi == .linux_x86_64) {
+                try std.testing.expect(std.mem.startsWith(u8, cc.code, &.{ 0xf3, 0x0f, 0x1e, 0xfa })); // endbr64
+            }
+        }
+        // Verify deterministic ZJSB .wasm_aot serialization across all 3 functions & 3 ABIs.
+        const z1 = try aot.compileModule(alloc, mod, .{ .target_abi = abi, .enable_optimize = true });
+        defer alloc.free(z1);
+        const z2 = try aot.compileModule(alloc, mod, .{ .target_abi = abi, .enable_optimize = true });
+        defer alloc.free(z2);
+        try std.testing.expectEqualSlices(u8, z1, z2);
     }
 }

@@ -3062,7 +3062,7 @@ const OptCompiler = struct {
         const two32: u64 = 1 << 32;
         const d64: u64 = d;
         const nc: u64 = (two32 - 1) - (two32 % d64);
-        var p: u6 = 32;
+        var p: u7 = 32;
         while (true) : (p += 1) {
             const two_p: u128 = @as(u128, 1) << p;
             const rem: u128 = (two_p - 1) % d64;
@@ -3072,13 +3072,13 @@ const OptCompiler = struct {
                 if (m < two32) {
                     return .{
                         .multiplier = @intCast(m),
-                        .shift = p,
+                        .shift = @intCast(p),
                         .add_indicator = false,
                     };
                 }
                 return .{
                     .multiplier = @intCast(m - two32),
-                    .shift = p - 32,
+                    .shift = @intCast(p - 32),
                     .add_indicator = true,
                 };
             }
