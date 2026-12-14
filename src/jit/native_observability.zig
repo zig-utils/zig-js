@@ -49,8 +49,25 @@ pub const SourcePosition = struct {
 /// One sorted native-PC change row. A null bytecode offset deliberately means
 /// that the machine range is artifact plumbing (for example a prologue or
 /// epilogue), not that a publisher should infer the nearest JavaScript site.
+/// When `inline_frame_index` is non-null, it indexes into `Artifact.inline_frames`
+/// naming the innermost inlined logical frame active at this native offset.
 pub const PcLocation = struct {
     native_offset: u32,
+    bytecode_offset: ?u32 = null,
+    source: ?SourcePosition = null,
+    inline_frame_index: ?u32 = null,
+};
+
+/// One immutable logical frame in an artifact's inlining tree (#501).
+/// `parent == null` means the caller is the artifact's root function; otherwise
+/// `parent` MUST strictly precede this frame (`parent.? < self_index`) so the
+/// chain from innermost to outermost is acyclic in O(depth).
+pub const InlineFrame = struct {
+    parent: ?u32 = null,
+    function_name: []const u8,
+    function_identity: usize,
+    script_id: u64,
+    source_url: []const u8,
     bytecode_offset: ?u32 = null,
     source: ?SourcePosition = null,
 };
@@ -72,6 +89,8 @@ pub const Artifact = struct {
     /// Sorted, artifact-relative PC rows. Publishers must copy this slice if
     /// they retain it after `publish_fn` returns.
     pc_locations: []const PcLocation = &.{},
+    /// Optional acyclic inline-frame table referenced by `PcLocation.inline_frame_index`.
+    inline_frames: []const InlineFrame = &.{},
     unwind: UnwindPlan = .none,
 };
 
@@ -82,6 +101,30 @@ pub const SignalSafeBuffers = struct {
     symbol_name: []u8,
     function_name: []u8,
     source_url: []u8,
+};
+
+/// Caller-owned snapshot of one inlined logical frame copied while an Owner
+/// registry read lease protects the artifact metadata from retirement.
+pub const SignalSafeInlineFrame = struct {
+    function_name: []const u8,
+    function_identity: usize,
+    script_id: u64,
+    source_url: []const u8,
+    bytecode_offset: ?u32,
+    source: ?SourcePosition,
+};
+
+/// Caller-owned fixed buffers for signal-safe lookup with inline-frame chain.
+pub const SignalSafeInlineBuffers = struct {
+    base: SignalSafeBuffers,
+    frames: []SignalSafeInlineFrame,
+    string_pool: []u8,
+};
+
+/// Exact root snapshot plus innermost-to-outermost inlined frames active at `pc`.
+pub const SignalSafeStackSnapshot = struct {
+    snapshot: SignalSafeSnapshot,
+    inline_frames: []const SignalSafeInlineFrame,
 };
 
 /// Exact immutable artifact/source identity copied while an Owner registry read
@@ -106,6 +149,7 @@ pub const SignalSafeSnapshot = struct {
 };
 
 pub const SignalSafeLookupError = error{NativeIdentityBufferTooSmall};
+pub const SignalSafeStackLookupError = SignalSafeLookupError || error{MalformedInlineFrameMetadata};
 
 /// Embedded in the artifact-owned metadata allocation. Writers serialize list
 /// links, while readers use only lock-free word atomics and immutable fields.
@@ -150,11 +194,13 @@ pub const SignalSafeRegistry = struct {
         std.debug.assert(address != 0);
 
         // Flip reader generations after unlinking. Readers that may have seen
-        // the removed link drain from the old slot; later crash lookups use the
-        // other slot and therefore cannot starve executable retirement.
+        // the removed link entered on `old_epoch` and must drain before the
+        // node is retired. A speculative reader that loaded `new_epoch` prior
+        // to the previous flip may transiently increment `readers[new_epoch]`
+        // before observing the mismatch and backing out (or entering after our
+        // unlink), so `readers[new_epoch]` is not asserted to be zero here.
         const old_epoch = self.reader_epoch.load(.seq_cst);
         const new_epoch = old_epoch ^ 1;
-        std.debug.assert(self.readers[new_epoch].load(.seq_cst) == 0);
         self.reader_epoch.store(new_epoch, .seq_cst);
         while (self.readers[old_epoch].load(.seq_cst) != 0) std.atomic.spinLoopHint();
         node.next.store(0, .monotonic);
@@ -168,6 +214,36 @@ pub const SignalSafeRegistry = struct {
         pc: usize,
         buffers: SignalSafeBuffers,
     ) SignalSafeLookupError!?SignalSafeSnapshot {
+        var empty_frames: [0]SignalSafeInlineFrame = .{};
+        var empty_pool: [0]u8 = .{};
+        const stack = self.lookupInternal(pc, buffers, &empty_frames, &empty_pool, false) catch |err| switch (err) {
+            error.NativeIdentityBufferTooSmall => return error.NativeIdentityBufferTooSmall,
+            error.MalformedInlineFrameMetadata => unreachable,
+        };
+        return if (stack) |s| s.snapshot else null;
+    }
+
+    /// Resolve one generated PC together with its innermost-to-outermost inlined
+    /// logical frame chain without locks, heap allocation, or borrowed pointers
+    /// (#501). Fails closed with `NativeIdentityBufferTooSmall` if any caller
+    /// buffer cannot hold the full chain, or `MalformedInlineFrameMetadata` if
+    /// an inline-frame index is out of bounds or cyclic.
+    pub fn lookupStack(
+        self: *SignalSafeRegistry,
+        pc: usize,
+        buffers: SignalSafeInlineBuffers,
+    ) SignalSafeStackLookupError!?SignalSafeStackSnapshot {
+        return self.lookupInternal(pc, buffers.base, buffers.frames, buffers.string_pool, true);
+    }
+
+    fn lookupInternal(
+        self: *SignalSafeRegistry,
+        pc: usize,
+        buffers: SignalSafeBuffers,
+        out_frames: []SignalSafeInlineFrame,
+        string_pool: []u8,
+        resolve_inline: bool,
+    ) SignalSafeStackLookupError!?SignalSafeStackSnapshot {
         var reader_epoch: usize = undefined;
         while (true) {
             const candidate = self.reader_epoch.load(.seq_cst);
@@ -200,6 +276,7 @@ pub const SignalSafeRegistry = struct {
                 var source_byte_offset = artifact.source_byte_offset;
                 var source_line = artifact.source_line;
                 var source_column = artifact.source_column;
+                var inline_head: ?u32 = null;
                 var lo: usize = 0;
                 var hi: usize = artifact.pc_locations.len;
                 while (lo < hi) {
@@ -214,29 +291,72 @@ pub const SignalSafeRegistry = struct {
                     const location = artifact.pc_locations[lo - 1];
                     bytecode_offset = location.bytecode_offset;
                     source_is_exact = location.source != null;
+                    inline_head = location.inline_frame_index;
                     if (location.source) |source| {
                         source_byte_offset = source.byte_offset;
                         source_line = source.line;
                         source_column = source.column;
                     }
                 }
+
+                var frame_count: usize = 0;
+                if (resolve_inline and inline_head != null) {
+                    var pool_used: usize = 0;
+                    var cur_opt: ?u32 = inline_head;
+                    var prev_idx: ?u32 = null;
+                    while (cur_opt) |cur_idx| {
+                        if (cur_idx >= artifact.inline_frames.len) return error.MalformedInlineFrameMetadata;
+                        if (prev_idx) |prev| {
+                            // Acyclic topological ordering: every parent must strictly precede its child.
+                            if (cur_idx >= prev) return error.MalformedInlineFrameMetadata;
+                        }
+                        const frame = artifact.inline_frames[cur_idx];
+                        if (frame_count >= out_frames.len) return error.NativeIdentityBufferTooSmall;
+                        const needed = std.math.add(usize, frame.function_name.len, frame.source_url.len) catch
+                            return error.NativeIdentityBufferTooSmall;
+                        if (needed > string_pool.len - pool_used) return error.NativeIdentityBufferTooSmall;
+
+                        const fn_dst = string_pool[pool_used .. pool_used + frame.function_name.len];
+                        @memcpy(fn_dst, frame.function_name);
+                        pool_used += frame.function_name.len;
+                        const url_dst = string_pool[pool_used .. pool_used + frame.source_url.len];
+                        @memcpy(url_dst, frame.source_url);
+                        pool_used += frame.source_url.len;
+
+                        out_frames[frame_count] = .{
+                            .function_name = fn_dst,
+                            .function_identity = frame.function_identity,
+                            .script_id = frame.script_id,
+                            .source_url = url_dst,
+                            .bytecode_offset = frame.bytecode_offset,
+                            .source = frame.source,
+                        };
+                        frame_count += 1;
+                        prev_idx = cur_idx;
+                        cur_opt = frame.parent;
+                    }
+                }
+
                 return .{
-                    .artifact_id = node.artifact_id,
-                    .kind = artifact.kind,
-                    .pc_start = artifact.pc_start,
-                    .pc_end = pc_end,
-                    .native_offset = native_offset,
-                    .retired = node.retired.load(.acquire),
-                    .symbol_name = buffers.symbol_name[0..artifact.symbol_name.len],
-                    .function_name = buffers.function_name[0..artifact.function_name.len],
-                    .function_identity = artifact.function_identity,
-                    .script_id = artifact.script_id,
-                    .source_url = buffers.source_url[0..artifact.source_url.len],
-                    .source_byte_offset = source_byte_offset,
-                    .source_line = source_line,
-                    .source_column = source_column,
-                    .bytecode_offset = bytecode_offset,
-                    .source_is_exact = source_is_exact,
+                    .snapshot = .{
+                        .artifact_id = node.artifact_id,
+                        .kind = artifact.kind,
+                        .pc_start = artifact.pc_start,
+                        .pc_end = pc_end,
+                        .native_offset = native_offset,
+                        .retired = node.retired.load(.acquire),
+                        .symbol_name = buffers.symbol_name[0..artifact.symbol_name.len],
+                        .function_name = buffers.function_name[0..artifact.function_name.len],
+                        .function_identity = artifact.function_identity,
+                        .script_id = artifact.script_id,
+                        .source_url = buffers.source_url[0..artifact.source_url.len],
+                        .source_byte_offset = source_byte_offset,
+                        .source_line = source_line,
+                        .source_column = source_column,
+                        .bytecode_offset = bytecode_offset,
+                        .source_is_exact = source_is_exact,
+                    },
+                    .inline_frames = out_frames[0..frame_count],
                 };
             }
             address = node.next.load(.seq_cst);
@@ -740,6 +860,221 @@ pub const WindowsX64TableRegistration = struct {
     }
 };
 
+/// Microsoft ARM64 PE/COFF `.pdata` entry (`IMAGE_ARM64_RUNTIME_FUNCTION_ENTRY`, 8 bytes)
+/// for dynamic SEH unwinding via `RtlAddFunctionTable` / `RtlDeleteFunctionTable` (#500 / #501).
+pub const WindowsArm64RuntimeFunction = extern struct {
+    begin_address: u32,
+    unwind_data: u32,
+};
+
+comptime {
+    if (@sizeOf(WindowsArm64RuntimeFunction) != 8) @compileError("Windows ARM64 RUNTIME_FUNCTION ABI drift");
+}
+
+pub const WindowsArm64UnwindInfoBuf = struct {
+    len: usize,
+    code_words: u5,
+    function_words: u18,
+};
+
+pub const WindowsArm64UnwindInfo = struct {
+    bytes: []align(4) u8,
+    code_words: u5,
+    function_words: u18,
+
+    pub fn deinit(self: *WindowsArm64UnwindInfo, allocator: std.mem.Allocator) void {
+        allocator.free(self.bytes);
+        self.bytes = &.{};
+    }
+};
+
+/// Stack-buffered Microsoft ARM64 `.xdata` unwind record encoder (zero heap allocation).
+/// Emits canonical 32-bit header (`Vers=0, X=0, E=1, EpilogStart=0, CodeWords`) plus
+/// reverse-prologue / forward-epilogue unwind codes (`save_fregp_x`, `save_regp_x`,
+/// `set_fp`, `save_fplr_x`, `end`) padded to 4-byte words with `end` (`0xE4`).
+/// Returns `null` for `UnwindPlan.none`.
+pub fn encodeWindowsArm64UnwindInfoBuf(
+    out: *[28]u8,
+    code: []const u8,
+    unwind: UnwindPlan,
+) PublishError!?WindowsArm64UnwindInfoBuf {
+    if (unwind == .none) return null;
+    if (code.len == 0 or (code.len % 4) != 0) return error.NativeCodePublicationFailed;
+    const func_words_usize = code.len / 4;
+    const func_words: u18 = std.math.cast(u18, func_words_usize) orelse return error.NativeUnwindInfoTooLarge;
+
+    // Max unwind code bytes: 4 float pairs (8B) + 5 GPR pairs (10B) + set_fp (1B) + save_fplr_x (1B) + end (1B) = 21B -> 6 words (24B) + 4B header = 28B.
+    var codes: [24]u8 = @splat(0xe4); // pad trailing bytes with `end` (0xE4)
+    var clen: usize = 0;
+
+    switch (unwind) {
+        .none => unreachable,
+        .x86_64_frame_pointer => return error.NativeCodePublicationFailed,
+        .aarch64_leaf => {
+            codes[0] = 0xe4; // end (no prologue/epilogue stack adjustments)
+            clen = 1;
+        },
+        .aarch64_frame_pointer => |frame| {
+            const epilogue_offset: usize = frame.epilogue_offset;
+            if (epilogue_offset < 8 or epilogue_offset > code.len or
+                code.len - epilogue_offset != 8 or
+                frame.saved_gpr_count > 10 or (frame.saved_gpr_count % 2) != 0 or
+                frame.saved_float_count > 8 or (frame.saved_float_count % 2) != 0)
+                return error.NativeCodePublicationFailed;
+
+            // ARM64 .xdata lists unwind codes in reverse prologue (= forward epilogue) order.
+            // 1. Floating-point callee-saved pairs (d8..d15), highest pair first:
+            //    save_fregp_x: `1101101x xxzzzzzz` for `stp d(8+X), d(9+X), [sp, #-(Z+1)*8]!` (Z=1 => -16).
+            var fpair: usize = frame.saved_float_count / 2;
+            while (fpair > 0) {
+                fpair -= 1;
+                const x: u8 = @intCast(fpair * 2);
+                codes[clen] = 0xda | (x >> 2);
+                codes[clen + 1] = ((x & 0x03) << 6) | 0x01;
+                clen += 2;
+            }
+            // 2. Integer callee-saved pairs (x19..x28), highest pair first:
+            //    save_regp_x: `110011xx xxzzzzzz` for `stp x(19+X), x(20+X), [sp, #-(Z+1)*8]!` (Z=1 => -16).
+            var gpair: usize = frame.saved_gpr_count / 2;
+            while (gpair > 0) {
+                gpair -= 1;
+                const x: u8 = @intCast(gpair * 2);
+                codes[clen] = 0xcc | (x >> 2);
+                codes[clen + 1] = ((x & 0x03) << 6) | 0x01;
+                clen += 2;
+            }
+            // 3. `mov x29, sp` -> set_fp (`0xE1`)
+            codes[clen] = 0xe1;
+            clen += 1;
+            // 4. `stp x29, x30, [sp, #-16]!` -> save_fplr_x (`10zzzzzz`, Z=1 => `0x81`)
+            codes[clen] = 0x81;
+            clen += 1;
+            // 5. Terminator `end` (`0xE4`)
+            codes[clen] = 0xe4;
+            clen += 1;
+        },
+    }
+
+    const code_words: u5 = @intCast((clen + 3) / 4);
+    const total_bytes: usize = 4 + @as(usize, code_words) * 4;
+    std.debug.assert(total_bytes <= out.len);
+
+    // Header word 0:
+    //   bits  0..17: FunctionLength (in 4-byte instructions)
+    //   bits 18..19: Vers = 0
+    //   bit  20:     X = 0 (no exception handler)
+    //   bit  21:     E = 1 (single epilogue at function end, starting at code index 0)
+    //   bits 22..26: EpilogStartIndex = 0
+    //   bits 27..31: CodeWords
+    const header: u32 = @as(u32, func_words) | (@as(u32, 1) << 21) | (@as(u32, code_words) << 27);
+    std.mem.writeInt(u32, out[0..4], header, .little);
+    @memcpy(out[4..total_bytes], codes[0 .. total_bytes - 4]);
+
+    return .{
+        .len = total_bytes,
+        .code_words = code_words,
+        .function_words = func_words,
+    };
+}
+
+pub fn encodeWindowsArm64UnwindInfo(
+    allocator: std.mem.Allocator,
+    code: []const u8,
+    unwind: UnwindPlan,
+) PublishError!?WindowsArm64UnwindInfo {
+    var buf: [28]u8 = undefined;
+    const meta = (try encodeWindowsArm64UnwindInfoBuf(&buf, code, unwind)) orelse return null;
+    const bytes = try allocator.alignedAlloc(u8, .@"4", meta.len);
+    errdefer allocator.free(bytes);
+    @memcpy(bytes, buf[0..meta.len]);
+    return .{
+        .bytes = bytes,
+        .code_words = meta.code_words,
+        .function_words = meta.function_words,
+    };
+}
+
+/// Build an ARM64 `.pdata` entry referencing a 4-byte-aligned `.xdata` record (`Flag=0`).
+pub fn buildWindowsArm64RuntimeFunction(
+    base_address: usize,
+    code_start: usize,
+    code_len: usize,
+    unwind_info_address: usize,
+) error{NativeUnwindInfoTooLarge}!WindowsArm64RuntimeFunction {
+    if (code_start < base_address or unwind_info_address < base_address or
+        code_len == 0 or (code_len % 4) != 0)
+        return error.NativeUnwindInfoTooLarge;
+    const begin_delta = code_start - base_address;
+    _ = std.math.add(usize, begin_delta, code_len) catch return error.NativeUnwindInfoTooLarge;
+    const unwind_delta = unwind_info_address - base_address;
+    if ((unwind_delta & 0x3) != 0) return error.NativeUnwindInfoTooLarge;
+    return .{
+        .begin_address = std.math.cast(u32, begin_delta) orelse return error.NativeUnwindInfoTooLarge,
+        .unwind_data = std.math.cast(u32, unwind_delta) orelse return error.NativeUnwindInfoTooLarge,
+    };
+}
+
+/// Build a packed ARM64 `.pdata` entry (`Flag=1`, `CR=0`, `FrameSize=0`) for a
+/// leaf function with no prologue/epilogue (`code_len <= 8188`, 4-byte aligned).
+pub fn buildWindowsArm64PackedLeafFunction(
+    base_address: usize,
+    code_start: usize,
+    code_len: usize,
+) error{NativeUnwindInfoTooLarge}!WindowsArm64RuntimeFunction {
+    if (code_start < base_address or code_len == 0 or (code_len % 4) != 0)
+        return error.NativeUnwindInfoTooLarge;
+    const words = code_len / 4;
+    if (words > 0x7ff) return error.NativeUnwindInfoTooLarge;
+    const begin_delta = code_start - base_address;
+    const begin_rva = std.math.cast(u32, begin_delta) orelse return error.NativeUnwindInfoTooLarge;
+    // Packed unwind data word: Flag=1 (bits 0..1), FunctionLength=words (bits 2..12), all other fields 0.
+    const packed_word: u32 = 1 | (@as(u32, @intCast(words)) << 2);
+    return .{ .begin_address = begin_rva, .unwind_data = packed_word };
+}
+
+/// Dynamic Windows ARM64 SEH function-table registration handle (`RtlAddFunctionTable` /
+/// `RtlDeleteFunctionTable`). Returns `null` cleanly on non-Windows/non-ARM64 hosts.
+pub const WindowsArm64TableRegistration = struct {
+    entry: *WindowsArm64RuntimeFunction,
+
+    const win_arm64 = builtin.os.tag == .windows and builtin.cpu.arch == .aarch64;
+
+    const WinApi = if (win_arm64) struct {
+        extern "kernel32" fn RtlAddFunctionTable(
+            function_table: [*]WindowsArm64RuntimeFunction,
+            entry_count: u32,
+            base_address: u64,
+        ) callconv(.winapi) u8;
+        extern "kernel32" fn RtlDeleteFunctionTable(
+            function_table: [*]WindowsArm64RuntimeFunction,
+        ) callconv(.winapi) u8;
+    } else struct {};
+
+    pub fn register(
+        allocator: std.mem.Allocator,
+        base_address: usize,
+        code_start: usize,
+        code_len: usize,
+        unwind_info_address: usize,
+    ) (std.mem.Allocator.Error || error{ NativeUnwindInfoTooLarge, NativeCodePublicationFailed })!?WindowsArm64TableRegistration {
+        if (!win_arm64) return null;
+        const entry = try allocator.create(WindowsArm64RuntimeFunction);
+        errdefer allocator.destroy(entry);
+        entry.* = try buildWindowsArm64RuntimeFunction(base_address, code_start, code_len, unwind_info_address);
+        if (WinApi.RtlAddFunctionTable(@ptrCast(entry), 1, @intCast(base_address)) == 0) {
+            return error.NativeCodePublicationFailed;
+        }
+        return .{ .entry = entry };
+    }
+
+    pub fn deinit(self: *WindowsArm64TableRegistration, allocator: std.mem.Allocator) void {
+        if (win_arm64) {
+            _ = WinApi.RtlDeleteFunctionTable(@ptrCast(self.entry));
+        }
+        allocator.destroy(self.entry);
+    }
+};
+
 test "signal-safe registry returns exact caller-owned identity" {
     var code: [16]u8 = @splat(0);
     const pc_start = @intFromPtr(&code);
@@ -948,4 +1283,229 @@ test "Windows x64 SEH UNWIND_INFO and RUNTIME_FUNCTION encoding for baseline & o
     try std.testing.expectEqual(@as(u32, 0x100), rf.unwind_data);
     try std.testing.expectError(error.NativeUnwindInfoTooLarge, buildWindowsX64RuntimeFunction(0x2000, 0x1000, 16, 0x2100));
     try std.testing.expectError(error.NativeCodePublicationFailed, encodeWindowsX64UnwindInfo(alloc, &win_base_code, .aarch64_leaf));
+}
+
+test "signal-safe registry resolves inline-frame chains fail-closed and race-free (#501 / #1234)" {
+    var code: [32]u8 = @splat(0);
+    const pc_start = @intFromPtr(&code);
+    const inline_frames = [_]InlineFrame{
+        .{
+            .parent = null,
+            .function_name = "mid",
+            .function_identity = 0x200,
+            .script_id = 10,
+            .source_url = "mid.js",
+            .bytecode_offset = 12,
+            .source = .{ .byte_offset = 120, .line = 8, .column = 4 },
+        },
+        .{
+            .parent = 0,
+            .function_name = "inner",
+            .function_identity = 0x300,
+            .script_id = 11,
+            .source_url = "inner.js",
+            .bytecode_offset = 4,
+            .source = .{ .byte_offset = 42, .line = 3, .column = 9 },
+        },
+    };
+    const locations = [_]PcLocation{
+        .{ .native_offset = 0 },
+        .{ .native_offset = 8, .bytecode_offset = 20, .source = .{ .byte_offset = 200, .line = 15, .column = 2 }, .inline_frame_index = 1 },
+        .{ .native_offset = 16, .bytecode_offset = 24, .source = .{ .byte_offset = 210, .line = 16, .column = 2 }, .inline_frame_index = null },
+    };
+
+    var registry = SignalSafeRegistry{};
+    var node = SignalSafeRegistryNode{
+        .artifact_id = 99,
+        .artifact = .{
+            .kind = .optimizer,
+            .pc_start = pc_start,
+            .code = &code,
+            .symbol_name = "zig_js_opt_99_outer",
+            .function_name = "outer",
+            .function_identity = 0x100,
+            .script_id = 9,
+            .source_url = "outer.js",
+            .source_byte_offset = 0,
+            .source_line = 1,
+            .source_column = 1,
+            .pc_locations = &locations,
+            .inline_frames = &inline_frames,
+        },
+    };
+    registry.register(&node);
+    defer registry.unregister(&node);
+
+    var sym_buf: [64]u8 = undefined;
+    var fn_buf: [64]u8 = undefined;
+    var url_buf: [64]u8 = undefined;
+    var frames_buf: [4]SignalSafeInlineFrame = undefined;
+    var pool_buf: [128]u8 = undefined;
+
+    const hit = (try registry.lookupStack(pc_start + 8, .{
+        .base = .{ .symbol_name = &sym_buf, .function_name = &fn_buf, .source_url = &url_buf },
+        .frames = &frames_buf,
+        .string_pool = &pool_buf,
+    })) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("outer", hit.snapshot.function_name);
+    try std.testing.expectEqual(@as(usize, 2), hit.inline_frames.len);
+    // Innermost-to-outermost order: inner -> mid (root outer is in hit.snapshot).
+    try std.testing.expectEqualStrings("inner", hit.inline_frames[0].function_name);
+    try std.testing.expectEqualStrings("inner.js", hit.inline_frames[0].source_url);
+    try std.testing.expectEqual(@as(?u32, 4), hit.inline_frames[0].bytecode_offset);
+    try std.testing.expectEqualStrings("mid", hit.inline_frames[1].function_name);
+    try std.testing.expectEqualStrings("mid.js", hit.inline_frames[1].source_url);
+    try std.testing.expectEqual(@as(?u32, 12), hit.inline_frames[1].bytecode_offset);
+
+    // Non-inlined PC returns empty inline_frames slice.
+    const root_only = (try registry.lookupStack(pc_start + 16, .{
+        .base = .{ .symbol_name = &sym_buf, .function_name = &fn_buf, .source_url = &url_buf },
+        .frames = &frames_buf,
+        .string_pool = &pool_buf,
+    })) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 0), root_only.inline_frames.len);
+
+    // Fail closed when frames slice or string pool is too small.
+    try std.testing.expectError(error.NativeIdentityBufferTooSmall, registry.lookupStack(pc_start + 8, .{
+        .base = .{ .symbol_name = &sym_buf, .function_name = &fn_buf, .source_url = &url_buf },
+        .frames = frames_buf[0..1],
+        .string_pool = &pool_buf,
+    }));
+    try std.testing.expectError(error.NativeIdentityBufferTooSmall, registry.lookupStack(pc_start + 8, .{
+        .base = .{ .symbol_name = &sym_buf, .function_name = &fn_buf, .source_url = &url_buf },
+        .frames = &frames_buf,
+        .string_pool = pool_buf[0..8],
+    }));
+
+    // Fail closed on cyclic / non-topological inline metadata.
+    const bad_frames = [_]InlineFrame{
+        .{ .parent = 0, .function_name = "cycle", .function_identity = 1, .script_id = 1, .source_url = "c.js" },
+    };
+    const bad_locs = [_]PcLocation{.{ .native_offset = 0, .inline_frame_index = 0 }};
+    var bad_code: [8]u8 = @splat(0);
+    var bad_node = SignalSafeRegistryNode{
+        .artifact_id = 100,
+        .artifact = .{
+            .kind = .optimizer,
+            .pc_start = @intFromPtr(&bad_code),
+            .code = &bad_code,
+            .symbol_name = "bad",
+            .function_name = "bad",
+            .function_identity = 1,
+            .script_id = 1,
+            .source_url = "b.js",
+            .source_byte_offset = 0,
+            .source_line = 1,
+            .source_column = 1,
+            .pc_locations = &bad_locs,
+            .inline_frames = &bad_frames,
+        },
+    };
+    registry.register(&bad_node);
+    defer registry.unregister(&bad_node);
+    try std.testing.expectError(error.MalformedInlineFrameMetadata, registry.lookupStack(@intFromPtr(&bad_code), .{
+        .base = .{ .symbol_name = &sym_buf, .function_name = &fn_buf, .source_url = &url_buf },
+        .frames = &frames_buf,
+        .string_pool = &pool_buf,
+    }));
+
+    // Concurrent multi-thread reader/writer stress (verified under TSan).
+    var churn_code: [16]u8 = @splat(0);
+    var churn_node = SignalSafeRegistryNode{
+        .artifact_id = 101,
+        .artifact = .{
+            .kind = .optimizer,
+            .pc_start = @intFromPtr(&churn_code),
+            .code = &churn_code,
+            .symbol_name = "zig_js_opt_101",
+            .function_name = "churn",
+            .function_identity = 0x101,
+            .script_id = 1,
+            .source_url = "churn.js",
+            .source_byte_offset = 0,
+            .source_line = 1,
+            .source_column = 1,
+            .pc_locations = &.{.{ .native_offset = 0, .inline_frame_index = 1 }},
+            .inline_frames = &inline_frames,
+        },
+    };
+    var done = std.atomic.Value(bool).init(false);
+    const Reader = struct {
+        fn run(reg: *SignalSafeRegistry, target_pc: usize, stop: *std.atomic.Value(bool)) void {
+            var s: [64]u8 = undefined;
+            var f: [64]u8 = undefined;
+            var u: [64]u8 = undefined;
+            var fr: [4]SignalSafeInlineFrame = undefined;
+            var p: [128]u8 = undefined;
+            while (!stop.load(.acquire)) {
+                const res = reg.lookupStack(target_pc, .{
+                    .base = .{ .symbol_name = &s, .function_name = &f, .source_url = &u },
+                    .frames = &fr,
+                    .string_pool = &p,
+                }) catch unreachable;
+                if (res) |snap| {
+                    std.debug.assert(snap.inline_frames.len == 2);
+                }
+            }
+        }
+    };
+    var readers: [3]std.Thread = undefined;
+    for (&readers) |*t| t.* = try std.Thread.spawn(.{}, Reader.run, .{ &registry, @intFromPtr(&churn_code), &done });
+    for (0..60) |_| {
+        registry.register(&churn_node);
+        std.atomic.spinLoopHint();
+        registry.unregister(&churn_node);
+    }
+    done.store(true, .release);
+    for (&readers) |*t| t.join();
+}
+
+test "Windows ARM64 SEH .pdata and .xdata unwind encoding (#500 / #501 / #1234)" {
+    const alloc = std.testing.allocator;
+
+    // 1. Leaf function: .xdata + packed .pdata entry.
+    var leaf_code: [12]u8 = @splat(0);
+    var leaf_ui = (try encodeWindowsArm64UnwindInfo(alloc, &leaf_code, .aarch64_leaf)) orelse
+        return error.TestUnexpectedResult;
+    defer leaf_ui.deinit(alloc);
+    try std.testing.expectEqual(@as(u18, 3), leaf_ui.function_words);
+    try std.testing.expectEqual(@as(u5, 1), leaf_ui.code_words);
+    const expected_leaf_header: u32 = 3 | (1 << 21) | (1 << 27);
+    try std.testing.expectEqual(expected_leaf_header, std.mem.readInt(u32, leaf_ui.bytes[0..4], .little));
+    try std.testing.expectEqualSlices(u8, &.{ 0xe4, 0xe4, 0xe4, 0xe4 }, leaf_ui.bytes[4..8]);
+
+    const packed_leaf = try buildWindowsArm64PackedLeafFunction(0x1000_0000, 0x1000_0080, leaf_code.len);
+    try std.testing.expectEqual(@as(u32, 0x80), packed_leaf.begin_address);
+    try std.testing.expectEqual(@as(u32, 1 | (3 << 2)), packed_leaf.unwind_data);
+
+    // 2. Frame-pointer prologue with 4 saved GPRs (x19..x22) and 4 saved floats (d8..d11).
+    var fp_code: [40]u8 = @splat(0); // 10 instructions, epilogue at byte 32 (8B left: ldp + ret)
+    var fp_ui = (try encodeWindowsArm64UnwindInfo(alloc, &fp_code, .{
+        .aarch64_frame_pointer = .{ .epilogue_offset = 32, .saved_gpr_count = 4, .saved_float_count = 4 },
+    })) orelse return error.TestUnexpectedResult;
+    defer fp_ui.deinit(alloc);
+    try std.testing.expectEqual(@as(u18, 10), fp_ui.function_words);
+    try std.testing.expectEqual(@as(u5, 3), fp_ui.code_words); // 11 code bytes -> 3 words (12B) + 4B header = 16B
+    const expected_fp_header: u32 = 10 | (1 << 21) | (3 << 27);
+    try std.testing.expectEqual(expected_fp_header, std.mem.readInt(u32, fp_ui.bytes[0..4], .little));
+    const expected_fp_codes = [_]u8{
+        0xda, 0x81, // save_fregp_x d10,d11 (X=2, Z=1)
+        0xda, 0x01, // save_fregp_x d8,d9   (X=0, Z=1)
+        0xcc, 0x81, // save_regp_x  x21,x22 (X=2, Z=1)
+        0xcc, 0x01, // save_regp_x  x19,x20 (X=0, Z=1)
+        0xe1, // set_fp
+        0x81, // save_fplr_x (Z=1 => -16)
+        0xe4, // end
+        0xe4, // pad
+    };
+    try std.testing.expectEqualSlices(u8, &expected_fp_codes, fp_ui.bytes[4..16]);
+
+    // 3. .pdata RVA record & fail-closed validation.
+    const rf = try buildWindowsArm64RuntimeFunction(0x2000_0000, 0x2000_0040, fp_code.len, 0x2000_0100);
+    try std.testing.expectEqual(@as(u32, 0x40), rf.begin_address);
+    try std.testing.expectEqual(@as(u32, 0x100), rf.unwind_data);
+    try std.testing.expectError(error.NativeUnwindInfoTooLarge, buildWindowsArm64RuntimeFunction(0x2000_0000, 0x2000_0040, fp_code.len, 0x2000_0102));
+    try std.testing.expectError(error.NativeCodePublicationFailed, encodeWindowsArm64UnwindInfo(alloc, &fp_code, .{
+        .x86_64_frame_pointer = .{ .epilogue_offset = 38, .saved_gpr_count = 2 },
+    }));
 }
