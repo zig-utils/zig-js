@@ -52,30 +52,49 @@ const PromiseCounters = struct {
     microtask_batch_grows: std.atomic.Value(u64) = .init(0),
 };
 
-var counters: PromiseCounters = .{};
+const counter_stripes = 16;
+
+const PaddedPromiseCounters = struct {
+    counters: PromiseCounters align(std.atomic.cache_line) = .{},
+};
+
+var stripes: [counter_stripes]PaddedPromiseCounters = @splat(.{});
 var enabled: std.atomic.Value(bool) = .init(false);
+var next_stripe: std.atomic.Value(u32) = .init(0);
+threadlocal var tls_stripe: u8 = 0xff;
+
+inline fn currentStripe() *PromiseCounters {
+    const cached = tls_stripe;
+    if (cached < counter_stripes) return &stripes[cached].counters;
+    const assigned: u8 = @intCast(next_stripe.fetchAdd(1, .monotonic) & (counter_stripes - 1));
+    tls_stripe = assigned;
+    return &stripes[assigned].counters;
+}
 
 pub fn resetPromiseStats() void {
     enabled.store(false, .release);
-    counters.microtask_enqueues.store(0, .release);
-    counters.microtask_pops.store(0, .release);
-    counters.microtask_lock_acquires.store(0, .release);
-    counters.microtask_lock_yields.store(0, .release);
-    counters.promise_lock_acquires.store(0, .release);
-    counters.promise_lock_yields.store(0, .release);
-    counters.reaction_jobs_enqueued.store(0, .release);
-    counters.thenable_jobs_enqueued.store(0, .release);
-    counters.reaction_jobs_run.store(0, .release);
-    counters.thenable_jobs_run.store(0, .release);
-    counters.resolving_function_pairs.store(0, .release);
-    counters.capability_executors.store(0, .release);
-    counters.promises_created.store(0, .release);
-    counters.promise_state_cells.store(0, .release);
-    counters.promise_wrapper_objects.store(0, .release);
-    counters.resolving_function_objects.store(0, .release);
-    counters.reaction_list_grows.store(0, .release);
-    counters.microtask_queue_grows.store(0, .release);
-    counters.microtask_batch_grows.store(0, .release);
+    for (&stripes) |*slot| {
+        const c = &slot.counters;
+        c.microtask_enqueues.store(0, .release);
+        c.microtask_pops.store(0, .release);
+        c.microtask_lock_acquires.store(0, .release);
+        c.microtask_lock_yields.store(0, .release);
+        c.promise_lock_acquires.store(0, .release);
+        c.promise_lock_yields.store(0, .release);
+        c.reaction_jobs_enqueued.store(0, .release);
+        c.thenable_jobs_enqueued.store(0, .release);
+        c.reaction_jobs_run.store(0, .release);
+        c.thenable_jobs_run.store(0, .release);
+        c.resolving_function_pairs.store(0, .release);
+        c.capability_executors.store(0, .release);
+        c.promises_created.store(0, .release);
+        c.promise_state_cells.store(0, .release);
+        c.promise_wrapper_objects.store(0, .release);
+        c.resolving_function_objects.store(0, .release);
+        c.reaction_list_grows.store(0, .release);
+        c.microtask_queue_grows.store(0, .release);
+        c.microtask_batch_grows.store(0, .release);
+    }
     enabled.store(true, .release);
 }
 
@@ -84,37 +103,46 @@ pub fn disablePromiseStats() void {
 }
 
 pub fn promiseStats() PromiseStats {
-    return .{
-        .microtask_enqueues = counters.microtask_enqueues.load(.acquire),
-        .microtask_pops = counters.microtask_pops.load(.acquire),
-        .microtask_lock_acquires = counters.microtask_lock_acquires.load(.acquire),
-        .microtask_lock_yields = counters.microtask_lock_yields.load(.acquire),
-        .promise_lock_acquires = counters.promise_lock_acquires.load(.acquire),
-        .promise_lock_yields = counters.promise_lock_yields.load(.acquire),
-        .reaction_jobs_enqueued = counters.reaction_jobs_enqueued.load(.acquire),
-        .thenable_jobs_enqueued = counters.thenable_jobs_enqueued.load(.acquire),
-        .reaction_jobs_run = counters.reaction_jobs_run.load(.acquire),
-        .thenable_jobs_run = counters.thenable_jobs_run.load(.acquire),
-        .resolving_function_pairs = counters.resolving_function_pairs.load(.acquire),
-        .capability_executors = counters.capability_executors.load(.acquire),
-        .promises_created = counters.promises_created.load(.acquire),
-        .promise_state_cells = counters.promise_state_cells.load(.acquire),
-        .promise_wrapper_objects = counters.promise_wrapper_objects.load(.acquire),
-        .resolving_function_objects = counters.resolving_function_objects.load(.acquire),
-        .reaction_list_grows = counters.reaction_list_grows.load(.acquire),
-        .microtask_queue_grows = counters.microtask_queue_grows.load(.acquire),
-        .microtask_batch_grows = counters.microtask_batch_grows.load(.acquire),
-    };
+    var out: PromiseStats = .{};
+    for (&stripes) |*slot| {
+        const c = &slot.counters;
+        out.microtask_enqueues += c.microtask_enqueues.load(.acquire);
+        out.microtask_pops += c.microtask_pops.load(.acquire);
+        out.microtask_lock_acquires += c.microtask_lock_acquires.load(.acquire);
+        out.microtask_lock_yields += c.microtask_lock_yields.load(.acquire);
+        out.promise_lock_acquires += c.promise_lock_acquires.load(.acquire);
+        out.promise_lock_yields += c.promise_lock_yields.load(.acquire);
+        out.reaction_jobs_enqueued += c.reaction_jobs_enqueued.load(.acquire);
+        out.thenable_jobs_enqueued += c.thenable_jobs_enqueued.load(.acquire);
+        out.reaction_jobs_run += c.reaction_jobs_run.load(.acquire);
+        out.thenable_jobs_run += c.thenable_jobs_run.load(.acquire);
+        out.resolving_function_pairs += c.resolving_function_pairs.load(.acquire);
+        out.capability_executors += c.capability_executors.load(.acquire);
+        out.promises_created += c.promises_created.load(.acquire);
+        out.promise_state_cells += c.promise_state_cells.load(.acquire);
+        out.promise_wrapper_objects += c.promise_wrapper_objects.load(.acquire);
+        out.resolving_function_objects += c.resolving_function_objects.load(.acquire);
+        out.reaction_list_grows += c.reaction_list_grows.load(.acquire);
+        out.microtask_queue_grows += c.microtask_queue_grows.load(.acquire);
+        out.microtask_batch_grows += c.microtask_batch_grows.load(.acquire);
+    }
+    return out;
 }
 
 inline fn bump(comptime field: []const u8) void {
     if (!enabled.load(.monotonic)) return;
-    _ = @field(counters, field).fetchAdd(1, .monotonic);
+    _ = @field(currentStripe(), field).fetchAdd(1, .monotonic);
 }
 
 pub inline fn recordMicrotaskEnqueue(thenable: bool) void {
-    bump("microtask_enqueues");
-    if (thenable) bump("thenable_jobs_enqueued") else bump("reaction_jobs_enqueued");
+    if (!enabled.load(.monotonic)) return;
+    const c = currentStripe();
+    _ = c.microtask_enqueues.fetchAdd(1, .monotonic);
+    if (thenable) {
+        _ = c.thenable_jobs_enqueued.fetchAdd(1, .monotonic);
+    } else {
+        _ = c.reaction_jobs_enqueued.fetchAdd(1, .monotonic);
+    }
 }
 
 pub inline fn recordMicrotaskPop() void {
@@ -123,7 +151,7 @@ pub inline fn recordMicrotaskPop() void {
 
 pub inline fn recordMicrotaskPops(count: usize) void {
     if (count == 0 or !enabled.load(.monotonic)) return;
-    _ = counters.microtask_pops.fetchAdd(@intCast(count), .monotonic);
+    _ = currentStripe().microtask_pops.fetchAdd(@intCast(count), .monotonic);
 }
 
 pub inline fn recordMicrotaskLockAcquire() void {
@@ -226,4 +254,31 @@ test "promise profile stats reset and snapshot" {
     try std.testing.expectEqual(@as(u64, 1), stats.reaction_list_grows);
     try std.testing.expectEqual(@as(u64, 1), stats.microtask_queue_grows);
     try std.testing.expectEqual(@as(u64, 1), stats.microtask_batch_grows);
+}
+
+test "promise_profile: 8-thread concurrent striped counters are exact and TSan-clean (#461 / #474 / #1260)" {
+    resetPromiseStats();
+    defer disablePromiseStats();
+
+    const Worker = struct {
+        fn run() void {
+            for (0..150) |i| {
+                recordMicrotaskEnqueue((i & 1) == 1);
+                recordMicrotaskPops(2);
+                recordPromiseCreated();
+                recordPromiseLockAcquire();
+            }
+        }
+    };
+    var threads: [8]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Worker.run, .{});
+    for (threads) |t| t.join();
+
+    const st = promiseStats();
+    try std.testing.expectEqual(@as(u64, 8 * 150), st.microtask_enqueues);
+    try std.testing.expectEqual(@as(u64, 8 * 75), st.reaction_jobs_enqueued);
+    try std.testing.expectEqual(@as(u64, 8 * 75), st.thenable_jobs_enqueued);
+    try std.testing.expectEqual(@as(u64, 8 * 300), st.microtask_pops);
+    try std.testing.expectEqual(@as(u64, 8 * 150), st.promises_created);
+    try std.testing.expectEqual(@as(u64, 8 * 150), st.promise_lock_acquires);
 }
