@@ -8,6 +8,8 @@ const decode = @import("decode.zig");
 const validate = @import("validate.zig");
 const exec = @import("exec.zig");
 const baseline = @import("baseline.zig");
+const baseline_x86_64 = @import("baseline_x86_64.zig");
+const optimize_x86_64 = @import("optimize_x86_64.zig");
 const aot = @import("aot.zig");
 const backend_contract = @import("../jit/backend_contract.zig");
 const executable_memory = @import("../jit/executable_memory.zig");
@@ -166,6 +168,31 @@ test "wasm adversarial complexity: linear scaling across chain length, nested bl
         }
         // 4096 entries * 4 bytes/entry = 16,384 B + small O(1) prologue/stubs (< 20 KiB total!).
         try std.testing.expect(table_code_bytes[2] < 20 * 1024);
+    }
+
+    // 4. Cross-ABI x86-64 O(1) br_table jump-table scaling (4096 targets < 20 KiB on all 3 ABIs, #1192).
+    {
+        const wasm_bytes = try buildBrTableModule(alloc, 4096);
+        defer alloc.free(wasm_bytes);
+        const mod = try decode.decode(alloc, wasm_bytes, &diag);
+        defer decode.destroyModule(alloc, mod);
+        try validate.validate(mod, &diag);
+
+        inline for (.{
+            backend_contract.TargetAbi.linux_x86_64,
+            backend_contract.TargetAbi.darwin_x86_64,
+            backend_contract.TargetAbi.windows_x86_64,
+        }) |abi| {
+            var bcc = try baseline_x86_64.compileCode(alloc, mod, false, 0, false, abi, .{});
+            defer bcc.deinit();
+            try bcc.envelope().verify();
+            try std.testing.expect(bcc.code.len < 20 * 1024);
+
+            var occ = try optimize_x86_64.compileCode(alloc, mod, false, 0, false, abi, .{ .x86_cet_ibt = true });
+            defer occ.deinit();
+            try occ.envelope().verify();
+            try std.testing.expect(occ.code.len < 20 * 1024);
+        }
     }
 }
 

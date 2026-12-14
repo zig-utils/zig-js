@@ -1576,15 +1576,51 @@ const Compiler = struct {
                 self.gpr_used &= ~regBit(idx_r);
                 try self.spillAll();
 
-                // Save index in rax (free after spillAll), compare against each target.
+                // Save zero-extended index in rax (free after spillAll).
                 try self.asm_.movReg32(.rax, temp_gpr);
-                for (bt.targets, 0..) |t_depth, ti| {
-                    try self.asm_.aluImm32(.cmp, .rax, @intCast(ti));
-                    const next_br = try self.asm_.jccPlaceholder(.ne);
-                    try self.emitBranchTransferAndJump(t_depth);
-                    self.asm_.patchRel32(next_br, self.asm_.position()) catch return error.CodeTooLarge;
+                if (bt.targets.len <= 8) {
+                    for (bt.targets, 0..) |t_depth, ti| {
+                        try self.asm_.aluImm32(.cmp, .rax, @intCast(ti));
+                        const next_br = try self.asm_.jccPlaceholder(.ne);
+                        try self.emitBranchTransferAndJump(t_depth);
+                        self.asm_.patchRel32(next_br, self.asm_.position()) catch return error.CodeTooLarge;
+                    }
+                    try self.emitBranchTransferAndJump(bt.default);
+                } else {
+                    // O(1) RIP-relative jump table with deduplicated per-depth stubs (#484 / #493 / #1192).
+                    if (bt.targets.len > 65536) return error.CodeTooLarge;
+                    try self.asm_.aluImm32(.cmp, .rax, @intCast(bt.targets.len));
+                    const default_br = try self.asm_.jccPlaceholder(.ae);
+                    const tbl_lea = try self.asm_.leaRipRelPlaceholder(.r11);
+                    try self.asm_.load32SignExt64(.rcx, Mem.indexed(.r11, .rax, .x4, 0));
+                    try self.asm_.aluReg64(.add, .r11, .rcx);
+                    try self.asm_.jmpReg(.r11);
+
+                    const tbl_start = self.asm_.position();
+                    self.asm_.patchRel32(tbl_lea, tbl_start) catch return error.CodeTooLarge;
+                    for (0..bt.targets.len) |_| try self.asm_.emit32(0);
+
+                    self.asm_.patchRel32(default_br, self.asm_.position()) catch return error.CodeTooLarge;
+                    try self.emitBranchTransferAndJump(bt.default);
+
+                    const depth_limit = self.control.items.len;
+                    const stub_offsets = try self.allocator.alloc(?usize, depth_limit);
+                    defer self.allocator.free(stub_offsets);
+                    @memset(stub_offsets, null);
+
+                    for (bt.targets, 0..) |t_depth, ti| {
+                        const stub_pos = stub_offsets[t_depth] orelse blk: {
+                            const pos = self.asm_.position();
+                            if (self.mitigations.x86_cet_ibt) try self.asm_.endbr64();
+                            try self.emitBranchTransferAndJump(t_depth);
+                            stub_offsets[t_depth] = pos;
+                            break :blk pos;
+                        };
+                        const delta: i32 = std.math.cast(i32, @as(isize, @intCast(stub_pos)) - @as(isize, @intCast(tbl_start))) orelse
+                            return error.CodeTooLarge;
+                        std.mem.writeInt(i32, self.asm_.buffer[tbl_start + ti * 4 ..][0..4], delta, .little);
+                    }
                 }
-                try self.emitBranchTransferAndJump(bt.default);
                 self.control.items[self.control.items.len - 1].unreachable_stack = true;
             },
             .return_ => {
@@ -2427,8 +2463,8 @@ const Compiler = struct {
 
             // ---- i32 ALU / mul / shifts (constant folding + imm + strength red.) -
             .i32_add, .i32_sub, .i32_and, .i32_or, .i32_xor => {
-                const rhs_v = self.popVVal();
-                const lhs_v = self.popVVal();
+                var rhs_v = self.popVVal();
+                var lhs_v = self.popVVal();
                 if (lhs_v == .const_i32 and rhs_v == .const_i32) {
                     const a = lhs_v.const_i32;
                     const b = rhs_v.const_i32;
@@ -2442,6 +2478,11 @@ const Compiler = struct {
                     };
                     try self.vstack.append(self.allocator, .{ .const_i32 = res });
                     return;
+                }
+                if (instr.op != .i32_sub and lhs_v == .const_i32 and rhs_v != .const_i32) {
+                    const tmp = lhs_v;
+                    lhs_v = rhs_v;
+                    rhs_v = tmp;
                 }
                 const alu: Assembler.AluOp = switch (instr.op) {
                     .i32_add => .add,
@@ -2466,11 +2507,16 @@ const Compiler = struct {
                 try self.vstack.append(self.allocator, .{ .gpr = dst });
             },
             .i32_mul => {
-                const rhs_v = self.popVVal();
-                const lhs_v = self.popVVal();
+                var rhs_v = self.popVVal();
+                var lhs_v = self.popVVal();
                 if (lhs_v == .const_i32 and rhs_v == .const_i32) {
                     try self.vstack.append(self.allocator, .{ .const_i32 = lhs_v.const_i32 *% rhs_v.const_i32 });
                     return;
+                }
+                if (lhs_v == .const_i32 and rhs_v != .const_i32) {
+                    const tmp = lhs_v;
+                    lhs_v = rhs_v;
+                    rhs_v = tmp;
                 }
                 if (rhs_v == .const_i32) {
                     const k: u32 = @bitCast(rhs_v.const_i32);
@@ -2486,6 +2532,19 @@ const Compiler = struct {
                     if (std.math.isPowerOfTwo(k)) {
                         const dst = try self.materializeGpr(lhs_v, 0);
                         try self.asm_.shiftImm32(.shl, dst, @intCast(@ctz(k)));
+                        try self.vstack.append(self.allocator, .{ .gpr = dst });
+                        return;
+                    }
+                    if (k == 3 or k == 5 or k == 9) {
+                        const dst = try self.materializeGpr(lhs_v, 0);
+                        const scale: x64.Scale = switch (k) {
+                            3 => .x2,
+                            5 => .x4,
+                            9 => .x8,
+                            else => unreachable,
+                        };
+                        try self.asm_.lea64(dst, Mem.indexed(dst, dst, scale, 0));
+                        try self.asm_.movReg32(dst, dst);
                         try self.vstack.append(self.allocator, .{ .gpr = dst });
                         return;
                     }
@@ -2537,6 +2596,69 @@ const Compiler = struct {
             .i32_div_s, .i32_div_u, .i32_rem_s, .i32_rem_u => {
                 const rhs_v = self.popVVal();
                 const lhs_v = self.popVVal();
+                if (lhs_v == .const_i32 and rhs_v == .const_i32) {
+                    const sb = rhs_v.const_i32;
+                    if (sb != 0) {
+                        const sa = lhs_v.const_i32;
+                        const ua: u32 = @bitCast(sa);
+                        const ub: u32 = @bitCast(sb);
+                        if (instr.op == .i32_div_u) {
+                            try self.vstack.append(self.allocator, .{ .const_i32 = @bitCast(ua / ub) });
+                            return;
+                        } else if (instr.op == .i32_rem_u) {
+                            try self.vstack.append(self.allocator, .{ .const_i32 = @bitCast(ua % ub) });
+                            return;
+                        } else if (instr.op == .i32_div_s and !(sa == std.math.minInt(i32) and sb == -1)) {
+                            try self.vstack.append(self.allocator, .{ .const_i32 = @divTrunc(sa, sb) });
+                            return;
+                        } else if (instr.op == .i32_rem_s) {
+                            const res: i32 = if (sa == std.math.minInt(i32) and sb == -1) 0 else @rem(sa, sb);
+                            try self.vstack.append(self.allocator, .{ .const_i32 = res });
+                            return;
+                        }
+                    }
+                }
+                if (rhs_v == .const_i32 and rhs_v.const_i32 != 0) {
+                    const sb = rhs_v.const_i32;
+                    const ub: u32 = @bitCast(sb);
+                    if (ub == 1) {
+                        if (instr.op == .i32_div_s or instr.op == .i32_div_u) {
+                            try self.vstack.append(self.allocator, lhs_v);
+                        } else {
+                            self.freeVVal(lhs_v);
+                            try self.vstack.append(self.allocator, .{ .const_i32 = 0 });
+                        }
+                        return;
+                    }
+                    if ((instr.op == .i32_div_u or instr.op == .i32_rem_u) and std.math.isPowerOfTwo(ub)) {
+                        const dst = try self.materializeGpr(lhs_v, 0);
+                        if (instr.op == .i32_div_u) {
+                            try self.asm_.shiftImm32(.shr, dst, @intCast(@ctz(ub)));
+                        } else {
+                            try self.asm_.aluImm32(.and_, dst, @bitCast(ub - 1));
+                        }
+                        try self.vstack.append(self.allocator, .{ .gpr = dst });
+                        return;
+                    }
+                    if ((instr.op == .i32_div_s or instr.op == .i32_rem_s) and sb > 1 and std.math.isPowerOfTwo(ub)) {
+                        const k: u5 = @intCast(@ctz(ub));
+                        const dst = try self.materializeGpr(lhs_v, 0);
+                        try self.asm_.movReg32(temp_gpr, dst);
+                        try self.asm_.shiftImm32(.sar, temp_gpr, 31);
+                        try self.asm_.shiftImm32(.shr, temp_gpr, @intCast(32 - @as(u6, k)));
+                        if (instr.op == .i32_div_s) {
+                            try self.asm_.aluReg32(.add, dst, temp_gpr);
+                            try self.asm_.shiftImm32(.sar, dst, k);
+                        } else {
+                            try self.asm_.aluReg32(.add, temp_gpr, dst);
+                            try self.asm_.aluImm32(.and_, temp_gpr, @bitCast(~(ub - 1)));
+                            try self.asm_.aluReg32(.sub, dst, temp_gpr);
+                        }
+                        try self.vstack.append(self.allocator, .{ .gpr = dst });
+                        return;
+                    }
+                }
+
                 try self.materializeFlags();
                 try self.evictGpr(.rax, 0);
                 try self.evictGpr(.rdx, regBit(.rax));
@@ -2545,31 +2667,39 @@ const Compiler = struct {
                 // Move divisor into temp_gpr so rhs doesn't alias anything.
                 try self.asm_.movReg32(temp_gpr, rhs.reg);
                 if (rhs.owned) self.gpr_used &= ~regBit(rhs.reg);
-                try self.asm_.testReg32(temp_gpr, temp_gpr);
-                try self.emitTrapIfCond(.e, .integer_divide_by_zero);
+                const known_nonzero = rhs_v == .const_i32 and rhs_v.const_i32 != 0;
+                if (!known_nonzero) {
+                    try self.asm_.testReg32(temp_gpr, temp_gpr);
+                    try self.emitTrapIfCond(.e, .integer_divide_by_zero);
+                }
 
                 if (instr.op == .i32_div_s or instr.op == .i32_rem_s) {
-                    try self.asm_.aluImm32(.cmp, temp_gpr, -1);
-                    const normal_br = try self.asm_.jccPlaceholder(.ne);
-                    try self.asm_.aluImm32(.cmp, .rax, @bitCast(@as(u32, 0x8000_0000)));
-                    if (instr.op == .i32_div_s) {
-                        try self.emitTrapIfCond(.e, .integer_overflow);
-                    } else {
-                        const not_min = try self.asm_.jccPlaceholder(.ne);
-                        try self.asm_.movImm32(.rdx, 0);
-                        const rem_done = try self.asm_.jmpPlaceholder();
-                        self.asm_.patchRel32(normal_br, self.asm_.position()) catch return error.CodeTooLarge;
-                        self.asm_.patchRel32(not_min, self.asm_.position()) catch return error.CodeTooLarge;
+                    if (rhs_v == .const_i32 and rhs_v.const_i32 != -1 and rhs_v.const_i32 != 0) {
                         try self.asm_.cdq();
                         try self.asm_.idiv32(temp_gpr);
-                        self.asm_.patchRel32(rem_done, self.asm_.position()) catch return error.CodeTooLarge;
-                        self.gpr_used |= regBit(.rdx);
-                        try self.vstack.append(self.allocator, .{ .gpr = .rdx });
-                        return;
+                    } else {
+                        try self.asm_.aluImm32(.cmp, temp_gpr, -1);
+                        const normal_br = try self.asm_.jccPlaceholder(.ne);
+                        try self.asm_.aluImm32(.cmp, .rax, @bitCast(@as(u32, 0x8000_0000)));
+                        if (instr.op == .i32_div_s) {
+                            try self.emitTrapIfCond(.e, .integer_overflow);
+                        } else {
+                            const not_min = try self.asm_.jccPlaceholder(.ne);
+                            try self.asm_.movImm32(.rdx, 0);
+                            const rem_done = try self.asm_.jmpPlaceholder();
+                            self.asm_.patchRel32(normal_br, self.asm_.position()) catch return error.CodeTooLarge;
+                            self.asm_.patchRel32(not_min, self.asm_.position()) catch return error.CodeTooLarge;
+                            try self.asm_.cdq();
+                            try self.asm_.idiv32(temp_gpr);
+                            self.asm_.patchRel32(rem_done, self.asm_.position()) catch return error.CodeTooLarge;
+                            self.gpr_used |= regBit(.rdx);
+                            try self.vstack.append(self.allocator, .{ .gpr = .rdx });
+                            return;
+                        }
+                        self.asm_.patchRel32(normal_br, self.asm_.position()) catch return error.CodeTooLarge;
+                        try self.asm_.cdq();
+                        try self.asm_.idiv32(temp_gpr);
                     }
-                    self.asm_.patchRel32(normal_br, self.asm_.position()) catch return error.CodeTooLarge;
-                    try self.asm_.cdq();
-                    try self.asm_.idiv32(temp_gpr);
                 } else {
                     try self.asm_.movImm32(.rdx, 0);
                     try self.asm_.div32(temp_gpr);
@@ -2581,8 +2711,8 @@ const Compiler = struct {
 
             // ---- i64 ALU / mul / shifts / div / rem -----------------------
             .i64_add, .i64_sub, .i64_and, .i64_or, .i64_xor => {
-                const rhs_v = self.popVVal();
-                const lhs_v = self.popVVal();
+                var rhs_v = self.popVVal();
+                var lhs_v = self.popVVal();
                 if (lhs_v == .const_i64 and rhs_v == .const_i64) {
                     const a = lhs_v.const_i64;
                     const b = rhs_v.const_i64;
@@ -2596,6 +2726,11 @@ const Compiler = struct {
                     };
                     try self.vstack.append(self.allocator, .{ .const_i64 = res });
                     return;
+                }
+                if (instr.op != .i64_sub and lhs_v == .const_i64 and rhs_v != .const_i64) {
+                    const tmp = lhs_v;
+                    lhs_v = rhs_v;
+                    rhs_v = tmp;
                 }
                 const alu: Assembler.AluOp = switch (instr.op) {
                     .i64_add => .add,
@@ -2618,11 +2753,16 @@ const Compiler = struct {
                 try self.vstack.append(self.allocator, .{ .gpr = dst });
             },
             .i64_mul => {
-                const rhs_v = self.popVVal();
-                const lhs_v = self.popVVal();
+                var rhs_v = self.popVVal();
+                var lhs_v = self.popVVal();
                 if (lhs_v == .const_i64 and rhs_v == .const_i64) {
                     try self.vstack.append(self.allocator, .{ .const_i64 = lhs_v.const_i64 *% rhs_v.const_i64 });
                     return;
+                }
+                if (lhs_v == .const_i64 and rhs_v != .const_i64) {
+                    const tmp = lhs_v;
+                    lhs_v = rhs_v;
+                    rhs_v = tmp;
                 }
                 if (rhs_v == .const_i64) {
                     const k: u64 = @bitCast(rhs_v.const_i64);
@@ -2638,6 +2778,18 @@ const Compiler = struct {
                     if (std.math.isPowerOfTwo(k)) {
                         const dst = try self.materializeGpr(lhs_v, 0);
                         try self.asm_.shiftImm64(.shl, dst, @intCast(@ctz(k)));
+                        try self.vstack.append(self.allocator, .{ .gpr = dst });
+                        return;
+                    }
+                    if (k == 3 or k == 5 or k == 9) {
+                        const dst = try self.materializeGpr(lhs_v, 0);
+                        const scale: x64.Scale = switch (k) {
+                            3 => .x2,
+                            5 => .x4,
+                            9 => .x8,
+                            else => unreachable,
+                        };
+                        try self.asm_.lea64(dst, Mem.indexed(dst, dst, scale, 0));
                         try self.vstack.append(self.allocator, .{ .gpr = dst });
                         return;
                     }
@@ -2689,6 +2841,71 @@ const Compiler = struct {
             .i64_div_s, .i64_div_u, .i64_rem_s, .i64_rem_u => {
                 const rhs_v = self.popVVal();
                 const lhs_v = self.popVVal();
+                if (lhs_v == .const_i64 and rhs_v == .const_i64) {
+                    const sb = rhs_v.const_i64;
+                    if (sb != 0) {
+                        const sa = lhs_v.const_i64;
+                        const ua: u64 = @bitCast(sa);
+                        const ub: u64 = @bitCast(sb);
+                        if (instr.op == .i64_div_u) {
+                            try self.vstack.append(self.allocator, .{ .const_i64 = @bitCast(ua / ub) });
+                            return;
+                        } else if (instr.op == .i64_rem_u) {
+                            try self.vstack.append(self.allocator, .{ .const_i64 = @bitCast(ua % ub) });
+                            return;
+                        } else if (instr.op == .i64_div_s and !(sa == std.math.minInt(i64) and sb == -1)) {
+                            try self.vstack.append(self.allocator, .{ .const_i64 = @divTrunc(sa, sb) });
+                            return;
+                        } else if (instr.op == .i64_rem_s) {
+                            const res: i64 = if (sa == std.math.minInt(i64) and sb == -1) 0 else @rem(sa, sb);
+                            try self.vstack.append(self.allocator, .{ .const_i64 = res });
+                            return;
+                        }
+                    }
+                }
+                if (rhs_v == .const_i64 and rhs_v.const_i64 != 0) {
+                    const sb = rhs_v.const_i64;
+                    const ub: u64 = @bitCast(sb);
+                    if (ub == 1) {
+                        if (instr.op == .i64_div_s or instr.op == .i64_div_u) {
+                            try self.vstack.append(self.allocator, lhs_v);
+                        } else {
+                            self.freeVVal(lhs_v);
+                            try self.vstack.append(self.allocator, .{ .const_i64 = 0 });
+                        }
+                        return;
+                    }
+                    if (instr.op == .i64_div_u and std.math.isPowerOfTwo(ub)) {
+                        const dst = try self.materializeGpr(lhs_v, 0);
+                        try self.asm_.shiftImm64(.shr, dst, @intCast(@ctz(ub)));
+                        try self.vstack.append(self.allocator, .{ .gpr = dst });
+                        return;
+                    }
+                    if (instr.op == .i64_rem_u and std.math.isPowerOfTwo(ub)) {
+                        const dst = try self.materializeGpr(lhs_v, 0);
+                        const mask = ub - 1;
+                        if (mask <= std.math.maxInt(i32)) {
+                            try self.asm_.aluImm64(.and_, dst, @intCast(mask));
+                        } else {
+                            try self.asm_.movImm64(temp_gpr, mask);
+                            try self.asm_.aluReg64(.and_, dst, temp_gpr);
+                        }
+                        try self.vstack.append(self.allocator, .{ .gpr = dst });
+                        return;
+                    }
+                    if (instr.op == .i64_div_s and sb > 1 and std.math.isPowerOfTwo(ub)) {
+                        const k: u6 = @intCast(@ctz(ub));
+                        const dst = try self.materializeGpr(lhs_v, 0);
+                        try self.asm_.movReg64(temp_gpr, dst);
+                        try self.asm_.shiftImm64(.sar, temp_gpr, 63);
+                        try self.asm_.shiftImm64(.shr, temp_gpr, @intCast(64 - @as(u7, k)));
+                        try self.asm_.aluReg64(.add, dst, temp_gpr);
+                        try self.asm_.shiftImm64(.sar, dst, k);
+                        try self.vstack.append(self.allocator, .{ .gpr = dst });
+                        return;
+                    }
+                }
+
                 try self.materializeFlags();
                 try self.evictGpr(.rax, 0);
                 try self.evictGpr(.rdx, regBit(.rax));
@@ -2696,32 +2913,40 @@ const Compiler = struct {
                 try self.loadIntoExactGpr(lhs_v, .rax);
                 try self.asm_.movReg64(temp_gpr, rhs.reg);
                 if (rhs.owned) self.gpr_used &= ~regBit(rhs.reg);
-                try self.asm_.testReg64(temp_gpr, temp_gpr);
-                try self.emitTrapIfCond(.e, .integer_divide_by_zero);
+                const known_nonzero = rhs_v == .const_i64 and rhs_v.const_i64 != 0;
+                if (!known_nonzero) {
+                    try self.asm_.testReg64(temp_gpr, temp_gpr);
+                    try self.emitTrapIfCond(.e, .integer_divide_by_zero);
+                }
 
                 if (instr.op == .i64_div_s or instr.op == .i64_rem_s) {
-                    try self.asm_.aluImm64(.cmp, temp_gpr, -1);
-                    const normal_br = try self.asm_.jccPlaceholder(.ne);
-                    try self.asm_.movImm64(.rdx, 0x8000_0000_0000_0000);
-                    try self.asm_.aluReg64(.cmp, .rax, .rdx);
-                    if (instr.op == .i64_div_s) {
-                        try self.emitTrapIfCond(.e, .integer_overflow);
-                    } else {
-                        const not_min = try self.asm_.jccPlaceholder(.ne);
-                        try self.asm_.movImm32(.rdx, 0);
-                        const rem_done = try self.asm_.jmpPlaceholder();
-                        self.asm_.patchRel32(normal_br, self.asm_.position()) catch return error.CodeTooLarge;
-                        self.asm_.patchRel32(not_min, self.asm_.position()) catch return error.CodeTooLarge;
+                    if (rhs_v == .const_i64 and rhs_v.const_i64 != -1 and rhs_v.const_i64 != 0) {
                         try self.asm_.cqo();
                         try self.asm_.idiv64(temp_gpr);
-                        self.asm_.patchRel32(rem_done, self.asm_.position()) catch return error.CodeTooLarge;
-                        self.gpr_used |= regBit(.rdx);
-                        try self.vstack.append(self.allocator, .{ .gpr = .rdx });
-                        return;
+                    } else {
+                        try self.asm_.aluImm64(.cmp, temp_gpr, -1);
+                        const normal_br = try self.asm_.jccPlaceholder(.ne);
+                        try self.asm_.movImm64(.rdx, 0x8000_0000_0000_0000);
+                        try self.asm_.aluReg64(.cmp, .rax, .rdx);
+                        if (instr.op == .i64_div_s) {
+                            try self.emitTrapIfCond(.e, .integer_overflow);
+                        } else {
+                            const not_min = try self.asm_.jccPlaceholder(.ne);
+                            try self.asm_.movImm32(.rdx, 0);
+                            const rem_done = try self.asm_.jmpPlaceholder();
+                            self.asm_.patchRel32(normal_br, self.asm_.position()) catch return error.CodeTooLarge;
+                            self.asm_.patchRel32(not_min, self.asm_.position()) catch return error.CodeTooLarge;
+                            try self.asm_.cqo();
+                            try self.asm_.idiv64(temp_gpr);
+                            self.asm_.patchRel32(rem_done, self.asm_.position()) catch return error.CodeTooLarge;
+                            self.gpr_used |= regBit(.rdx);
+                            try self.vstack.append(self.allocator, .{ .gpr = .rdx });
+                            return;
+                        }
+                        self.asm_.patchRel32(normal_br, self.asm_.position()) catch return error.CodeTooLarge;
+                        try self.asm_.cqo();
+                        try self.asm_.idiv64(temp_gpr);
                     }
-                    self.asm_.patchRel32(normal_br, self.asm_.position()) catch return error.CodeTooLarge;
-                    try self.asm_.cqo();
-                    try self.asm_.idiv64(temp_gpr);
                 } else {
                     try self.asm_.movImm32(.rdx, 0);
                     try self.asm_.div64(temp_gpr);

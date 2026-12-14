@@ -1024,14 +1024,54 @@ const Compiler = struct {
                 const bt = instr.imm.br_table;
                 try self.pop64(.r9);
                 try self.asm_.movReg32(.r9, .r9);
-                for (bt.targets, 0..) |lbl, idx| {
-                    try self.asm_.movImm32(.r10, @intCast(idx));
+                if (bt.targets.len <= 8) {
+                    for (bt.targets, 0..) |lbl, idx| {
+                        try self.asm_.movImm32(.r10, @intCast(idx));
+                        try self.asm_.aluReg32(.cmp, .r9, .r10);
+                        const next_case = try self.asm_.jccPlaceholder(.ne);
+                        try self.emitBranchTo(lbl);
+                        self.asm_.patchRel32(next_case, self.asm_.position()) catch return error.CodeTooLarge;
+                    }
+                    try self.emitBranchTo(bt.default);
+                } else {
+                    // O(1) RIP-relative jump table with deduplicated per-depth stubs (#484 / #493 / #1192).
+                    if (bt.targets.len > 65536) return error.CodeTooLarge;
+                    try self.asm_.movImm32(.r10, @intCast(bt.targets.len));
                     try self.asm_.aluReg32(.cmp, .r9, .r10);
-                    const next_case = try self.asm_.jccPlaceholder(.ne);
-                    try self.emitBranchTo(lbl);
-                    self.asm_.patchRel32(next_case, self.asm_.position()) catch return error.CodeTooLarge;
+                    const default_br = try self.asm_.jccPlaceholder(.ae);
+                    const tbl_lea = try self.asm_.leaRipRelPlaceholder(.r11);
+                    try self.asm_.load32SignExt64(.r10, Mem.indexed(.r11, .r9, .x4, 0));
+                    try self.asm_.aluReg64(.add, .r11, .r10);
+                    try self.asm_.jmpReg(.r11);
+
+                    // Emit inline i32 table of relative offsets from `tbl_start` to each depth stub.
+                    const tbl_start = self.asm_.position();
+                    self.asm_.patchRel32(tbl_lea, tbl_start) catch return error.CodeTooLarge;
+                    for (0..bt.targets.len) |_| try self.asm_.emit32(0);
+
+                    // Default branch stub.
+                    self.asm_.patchRel32(default_br, self.asm_.position()) catch return error.CodeTooLarge;
+                    try self.emitBranchTo(bt.default);
+
+                    // Emit one deduplicated stub per distinct target depth.
+                    const depth_limit = self.control.items.len;
+                    const stub_offsets = try self.allocator.alloc(?usize, depth_limit);
+                    defer self.allocator.free(stub_offsets);
+                    @memset(stub_offsets, null);
+
+                    for (bt.targets, 0..) |lbl, ti| {
+                        const stub_pos = stub_offsets[lbl] orelse blk: {
+                            const pos = self.asm_.position();
+                            if (self.mitigations.x86_cet_ibt) try self.asm_.endbr64();
+                            try self.emitBranchTo(lbl);
+                            stub_offsets[lbl] = pos;
+                            break :blk pos;
+                        };
+                        const delta: i32 = std.math.cast(i32, @as(isize, @intCast(stub_pos)) - @as(isize, @intCast(tbl_start))) orelse
+                            return error.CodeTooLarge;
+                        std.mem.writeInt(i32, self.asm_.buffer[tbl_start + ti * 4 ..][0..4], delta, .little);
+                    }
                 }
-                try self.emitBranchTo(bt.default);
                 self.currentFrame().is_unreachable = true;
             },
             .return_ => {

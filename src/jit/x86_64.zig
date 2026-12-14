@@ -418,6 +418,17 @@ pub const Assembler = struct {
         try self.emitModRmMem(dst.low(), mem);
     }
 
+    /// Emit `lea dst, [rip + disp32]` and return the offset of the rel32 slot
+    /// for `patchRel32(site, target)`.
+    pub fn leaRipRelPlaceholder(self: *Assembler, dst: Reg) EmitError!usize {
+        try self.emitRex(true, dst.isHigh(), false, false);
+        try self.emit8(0x8d);
+        try self.emit8((@as(u8, dst.low()) << 3) | 5);
+        const site = self.position();
+        try self.emit32(0);
+        return site;
+    }
+
     pub fn load64(self: *Assembler, dst: Reg, mem: Mem) EmitError!void {
         try self.emitRexForMem(true, dst.isHigh(), mem);
         try self.emit8(0x8b);
@@ -1459,6 +1470,8 @@ test "x86-64: Intel SDM Vol. 2 byte-exact SSSE3/SSE4.1/SSE4.2 SIMD128 encodings 
     try a.pmaddubsw(.xmm0, .xmm1); // 66 0F 38 04 C1
     try a.pmulhrsw(.xmm1, .xmm2); // 66 0F 38 0B CA
     try a.pmuldq(.xmm2, .xmm3); // 66 0F 38 28 D3
+    const rip_site = try a.leaRipRelPlaceholder(.r11); // 4C 8D 1D 00 00 00 00
+    try a.patchRel32(rip_site, a.position()); // disp32 = 0
 
     try std.testing.expectEqualSlices(u8, &.{
         0x66, 0x0f, 0x38, 0x00, 0xc1,
@@ -1481,5 +1494,6 @@ test "x86-64: Intel SDM Vol. 2 byte-exact SSSE3/SSE4.1/SSE4.2 SIMD128 encodings 
         0x66, 0x0f, 0x38, 0x04, 0xc1,
         0x66, 0x0f, 0x38, 0x0b, 0xca,
         0x66, 0x0f, 0x38, 0x28, 0xd3,
+        0x4c, 0x8d, 0x1d, 0x00, 0x00, 0x00, 0x00,
     }, a.bytes());
 }
