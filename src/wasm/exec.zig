@@ -575,6 +575,10 @@ pub const Instance = struct {
     /// Owned AArch64 native baseline compiler toggle (#487 / #1150). Set false
     /// to force the portable interpreter as a differential oracle.
     enable_native_baseline: bool = baseline.supported,
+    /// Owned AArch64 optimizing Wasm compiler toggle (#489 / #1155). When true
+    /// (and `enable_native_baseline` is true), eligible functions compile via
+    /// the register-allocating optimizing tier with transparent baseline fallback.
+    enable_native_optimize: bool = baseline.supported,
     native_baseline: ?*baseline.Store = null,
     native_baseline_lock: std.atomic.Mutex = .unlocked,
 
@@ -2267,7 +2271,7 @@ const NativeExecBridge = struct {
         }
         const inst = self.inst;
         if (callable.* == .defined and callable.defined.inst == inst) {
-            const compiled = self.store.getOrCompile(inst.module, self.mem0_usable, callable.defined.idx) catch |err| {
+            const compiled = self.store.getOrCompile(inst.module, self.mem0_usable, callable.defined.idx, inst.enable_native_optimize) catch |err| {
                 self.pending_err = err;
                 return @intFromEnum(baseline.TrapCode.external_error);
             };
@@ -2317,7 +2321,7 @@ const NativeExecBridge = struct {
         const callable = self.resolveIndirectCallable(table_idx, type_idx, raw_elem_idx) orelse return 0;
         const inst = self.inst;
         if (callable.* == .defined and callable.defined.inst == inst) {
-            const compiled = self.store.getOrCompile(inst.module, self.mem0_usable, callable.defined.idx) catch |err| {
+            const compiled = self.store.getOrCompile(inst.module, self.mem0_usable, callable.defined.idx, inst.enable_native_optimize) catch |err| {
                 self.pending_err = err;
                 return 0;
             };
@@ -2366,7 +2370,7 @@ fn tryRunNativeBaseline(
 ) ExecError!bool {
     const store = (try inst.ensureNativeBaseline()) orelse return false;
     const mem0_usable = inst.mems.len > 0 and inst.mems[0].address == .i32 and !inst.mems[0].isShared();
-    const compiled = (try store.getOrCompile(inst.module, mem0_usable, def_idx)) orelse return false;
+    const compiled = (try store.getOrCompile(inst.module, mem0_usable, def_idx, inst.enable_native_optimize)) orelse return false;
 
     if (active_native_call_depth >= baseline.max_call_frames) {
         diag.set(types.Diagnostic.no_offset, "call stack exhausted", .{});
