@@ -598,6 +598,18 @@ pub const Assembler = struct {
         try self.emitBytes(&.{ 0x48, 0x99 });
     }
 
+    pub fn mul64(self: *Assembler, src: Reg) EmitError!void {
+        try self.emitRex(true, false, false, src.isHigh());
+        try self.emit8(0xf7);
+        try self.emitModRmReg(4, src.low());
+    }
+
+    pub fn imulWide64(self: *Assembler, src: Reg) EmitError!void {
+        try self.emitRex(true, false, false, src.isHigh());
+        try self.emit8(0xf7);
+        try self.emitModRmReg(5, src.low());
+    }
+
     pub fn idiv64(self: *Assembler, divisor: Reg) EmitError!void {
         try self.emitRex(true, false, false, divisor.isHigh());
         try self.emit8(0xf7);
@@ -1472,6 +1484,8 @@ test "x86-64: Intel SDM Vol. 2 byte-exact SSSE3/SSE4.1/SSE4.2 SIMD128 encodings 
     try a.pmuldq(.xmm2, .xmm3); // 66 0F 38 28 D3
     const rip_site = try a.leaRipRelPlaceholder(.r11); // 4C 8D 1D 00 00 00 00
     try a.patchRel32(rip_site, a.position()); // disp32 = 0
+    try a.mul64(.r11); // 49 F7 E3
+    try a.imulWide64(.r11); // 49 F7 EB
 
     try std.testing.expectEqualSlices(u8, &.{
         0x66, 0x0f, 0x38, 0x00, 0xc1,
@@ -1495,5 +1509,7 @@ test "x86-64: Intel SDM Vol. 2 byte-exact SSSE3/SSE4.1/SSE4.2 SIMD128 encodings 
         0x66, 0x0f, 0x38, 0x0b, 0xca,
         0x66, 0x0f, 0x38, 0x28, 0xd3,
         0x4c, 0x8d, 0x1d, 0x00, 0x00, 0x00, 0x00,
+        0x49, 0xf7, 0xe3,
+        0x49, 0xf7, 0xeb,
     }, a.bytes());
 }

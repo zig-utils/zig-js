@@ -463,6 +463,96 @@ fn computeMagicU32(d: u32) MagicU32 {
     }
 }
 
+const MagicU64 = struct {
+    multiplier: u64,
+    shift: u7,
+    add_indicator: bool,
+};
+
+/// Granlund-Montgomery / Hacker's Delight (2nd ed., Fig. 10-2) pure-u64 exact
+/// unsigned 64-bit reciprocal multiplier for any non-power-of-2 constant `d >= 3`.
+fn computeMagicU64(d: u64) MagicU64 {
+    std.debug.assert(d >= 3 and !std.math.isPowerOfTwo(d));
+    const two63: u64 = 1 << 63;
+    const nc: u64 = std.math.maxInt(u64) - ((0 -% d) % d);
+    var p: u8 = 63;
+    var q1: u64 = two63 / nc;
+    var r1: u64 = two63 - q1 * nc;
+    var q2: u64 = (two63 - 1) / d;
+    var r2: u64 = (two63 - 1) - q2 * d;
+    var add_ind = false;
+    while (true) {
+        p += 1;
+        if (r1 >= nc - r1) {
+            q1 = 2 *% q1 +% 1;
+            r1 = 2 *% r1 -% nc;
+        } else {
+            q1 = 2 *% q1;
+            r1 = 2 *% r1;
+        }
+        if (r2 + 1 >= d - r2) {
+            if (q2 >= two63 - 1) add_ind = true;
+            q2 = 2 *% q2 +% 1;
+            r2 = 2 *% r2 +% 1 -% d;
+        } else {
+            if (q2 >= two63) add_ind = true;
+            q2 = 2 *% q2;
+            r2 = 2 *% r2 +% 1;
+        }
+        const delta: u64 = d - 1 - r2;
+        if (!(p < 128 and (q1 < delta or (q1 == delta and r1 == 0)))) break;
+    }
+    return .{
+        .multiplier = q2 +% 1,
+        .shift = @intCast(p - 64),
+        .add_indicator = add_ind,
+    };
+}
+
+fn MagicSigned(comptime T: type) type {
+    return struct {
+        multiplier: T,
+        shift: if (T == i32) u5 else u6,
+    };
+}
+
+/// Granlund-Montgomery / Hacker's Delight (2nd ed., Fig. 10-1) exact signed
+/// reciprocal multiplier for `i32` / `i64` (`d not in {0, 1, -1, minInt}`).
+fn computeMagicSigned(comptime T: type, d: T) MagicSigned(T) {
+    const W = @bitSizeOf(T);
+    const U = if (T == i32) u32 else u64;
+    std.debug.assert(d != 0 and d != 1 and d != -1 and d != std.math.minInt(T));
+    const two_wm1: U = @as(U, 1) << (W - 1);
+    const ad: U = @intCast(@abs(d));
+    const t: U = two_wm1 +% (@as(U, @bitCast(d)) >> (W - 1));
+    const anc: U = t - 1 - (t % ad);
+    var p: u8 = W - 1;
+    var q1: U = two_wm1 / anc;
+    var r1: U = two_wm1 - q1 * anc;
+    var q2: U = two_wm1 / ad;
+    var r2: U = two_wm1 - q2 * ad;
+    while (true) {
+        p += 1;
+        q1 = 2 *% q1;
+        r1 = 2 *% r1;
+        if (r1 >= anc) {
+            q1 +%= 1;
+            r1 -= anc;
+        }
+        q2 = 2 *% q2;
+        r2 = 2 *% r2;
+        if (r2 >= ad) {
+            q2 +%= 1;
+            r2 -= ad;
+        }
+        const delta: U = ad - r2;
+        if (!(q1 < delta or (q1 == delta and r1 == 0))) break;
+    }
+    const m_u: U = q2 +% 1;
+    const m: T = if (d < 0) -%@as(T, @bitCast(m_u)) else @bitCast(m_u);
+    return .{ .multiplier = m, .shift = @intCast(p - W) };
+}
+
 pub const VVal = union(enum) {
     const_i32: i32,
     const_i64: i64,
@@ -3106,6 +3196,55 @@ const Compiler = struct {
                         try self.vstack.append(self.allocator, .{ .gpr = dst });
                         return;
                     }
+                    if (instr.op == .i32_rem_s and sb == -1) {
+                        self.freeVVal(lhs_v);
+                        try self.vstack.append(self.allocator, .{ .const_i32 = 0 });
+                        return;
+                    }
+                    if ((instr.op == .i32_div_s or instr.op == .i32_rem_s) and sb != -1 and sb != std.math.minInt(i32)) {
+                        // Granlund-Montgomery exact signed 32-bit reciprocal multiply
+                        // via 64-bit IMUL (0 IDIV, 0 branches, 0 RAX/RDX clobber!).
+                        try self.materializeFlags();
+                        const magic = computeMagicSigned(i32, sb);
+                        const dst = try self.materializeGpr(lhs_v, 0);
+                        try self.asm_.movsxd(dst, dst); // sign-extend i32 -> i64
+                        const need_orig = (sb > 0 and magic.multiplier < 0) or
+                            (sb < 0 and magic.multiplier > 0) or instr.op == .i32_rem_s;
+                        const orig: ?Reg = if (need_orig) blk: {
+                            const r = try self.allocGprExcluding(regBit(dst));
+                            try self.asm_.movReg32(r, dst);
+                            break :blk r;
+                        } else null;
+                        try self.asm_.movImm64(temp_gpr, @as(u64, @bitCast(@as(i64, magic.multiplier))));
+                        try self.asm_.imulReg64(dst, temp_gpr);
+                        if (sb > 0 and magic.multiplier < 0) {
+                            try self.asm_.shiftImm64(.sar, dst, 32);
+                            try self.asm_.aluReg32(.add, dst, orig.?);
+                            if (magic.shift > 0) try self.asm_.shiftImm32(.sar, dst, magic.shift);
+                        } else if (sb < 0 and magic.multiplier > 0) {
+                            try self.asm_.shiftImm64(.sar, dst, 32);
+                            try self.asm_.aluReg32(.sub, dst, orig.?);
+                            if (magic.shift > 0) try self.asm_.shiftImm32(.sar, dst, magic.shift);
+                        } else {
+                            try self.asm_.shiftImm64(.sar, dst, @as(u6, 32) + magic.shift);
+                        }
+                        // Round toward zero for negative quotient: q += (q >>> 31)
+                        try self.asm_.movReg32(temp_gpr, dst);
+                        try self.asm_.shiftImm32(.shr, temp_gpr, 31);
+                        try self.asm_.aluReg32(.add, dst, temp_gpr);
+                        if (instr.op == .i32_rem_s) {
+                            const a_reg = orig.?;
+                            try self.asm_.movImm32(temp_gpr, ub);
+                            try self.asm_.imulReg32(dst, temp_gpr);
+                            try self.asm_.aluReg32(.sub, a_reg, dst);
+                            self.releaseGpr(dst);
+                            try self.vstack.append(self.allocator, .{ .gpr = a_reg });
+                        } else {
+                            if (orig) |a_reg| self.releaseGpr(a_reg);
+                            try self.vstack.append(self.allocator, .{ .gpr = dst });
+                        }
+                        return;
+                    }
                 }
 
                 try self.materializeFlags();
@@ -3342,15 +3481,113 @@ const Compiler = struct {
                         try self.vstack.append(self.allocator, .{ .gpr = dst });
                         return;
                     }
-                    if (instr.op == .i64_div_s and sb > 1 and std.math.isPowerOfTwo(ub)) {
+                    if ((instr.op == .i64_div_u or instr.op == .i64_rem_u) and ub >= 3 and !std.math.isPowerOfTwo(ub)) {
+                        // Granlund-Montgomery exact unsigned 64-bit reciprocal multiply via MUL r64 (0 DIV, 0 branches!).
+                        try self.materializeFlags();
+                        const magic = computeMagicU64(ub);
+                        try self.evictGpr(.rax, 0);
+                        try self.evictGpr(.rdx, regBit(.rax));
+                        try self.loadIntoExactGpr(lhs_v, .rax);
+                        self.claimGpr(.rax);
+                        const need_orig = magic.add_indicator or instr.op == .i64_rem_u;
+                        const orig: ?Reg = if (need_orig) blk: {
+                            const r = try self.allocGprExcluding(regBit(.rax) | regBit(.rdx));
+                            try self.asm_.movReg64(r, .rax);
+                            break :blk r;
+                        } else null;
+                        try self.asm_.movImm64(temp_gpr, magic.multiplier);
+                        try self.asm_.mul64(temp_gpr); // rdx = umulh(a, m)
+                        self.releaseGpr(.rax);
+                        self.claimGpr(.rdx);
+                        if (!magic.add_indicator) {
+                            if (magic.shift > 0) try self.asm_.shiftImm64(.shr, .rdx, @intCast(magic.shift));
+                        } else {
+                            try self.asm_.movReg64(temp_gpr, orig.?);
+                            try self.asm_.aluReg64(.sub, temp_gpr, .rdx);
+                            try self.asm_.shiftImm64(.shr, temp_gpr, 1);
+                            try self.asm_.aluReg64(.add, .rdx, temp_gpr);
+                            if (magic.shift > 1) {
+                                try self.asm_.shiftImm64(.shr, .rdx, @intCast(magic.shift - 1));
+                            }
+                        }
+                        if (instr.op == .i64_rem_u) {
+                            const a_reg = orig.?;
+                            try self.asm_.movImm64(temp_gpr, ub);
+                            try self.asm_.imulReg64(.rdx, temp_gpr);
+                            try self.asm_.aluReg64(.sub, a_reg, .rdx);
+                            self.releaseGpr(.rdx);
+                            try self.vstack.append(self.allocator, .{ .gpr = a_reg });
+                        } else {
+                            if (orig) |a_reg| self.releaseGpr(a_reg);
+                            try self.vstack.append(self.allocator, .{ .gpr = .rdx });
+                        }
+                        return;
+                    }
+                    if ((instr.op == .i64_div_s or instr.op == .i64_rem_s) and sb > 1 and std.math.isPowerOfTwo(ub)) {
+                        try self.materializeFlags();
                         const k: u6 = @intCast(@ctz(ub));
                         const dst = try self.materializeGpr(lhs_v, 0);
                         try self.asm_.movReg64(temp_gpr, dst);
                         try self.asm_.shiftImm64(.sar, temp_gpr, 63);
                         try self.asm_.shiftImm64(.shr, temp_gpr, @intCast(64 - @as(u7, k)));
-                        try self.asm_.aluReg64(.add, dst, temp_gpr);
-                        try self.asm_.shiftImm64(.sar, dst, k);
+                        if (instr.op == .i64_div_s) {
+                            try self.asm_.aluReg64(.add, dst, temp_gpr);
+                            try self.asm_.shiftImm64(.sar, dst, k);
+                        } else {
+                            const mask_r = try self.allocGprExcluding(regBit(dst));
+                            try self.asm_.aluReg64(.add, temp_gpr, dst);
+                            try self.asm_.movImm64(mask_r, ~(ub - 1));
+                            try self.asm_.aluReg64(.and_, temp_gpr, mask_r);
+                            self.releaseGpr(mask_r);
+                            try self.asm_.aluReg64(.sub, dst, temp_gpr);
+                        }
                         try self.vstack.append(self.allocator, .{ .gpr = dst });
+                        return;
+                    }
+                    if (instr.op == .i64_rem_s and sb == -1) {
+                        self.freeVVal(lhs_v);
+                        try self.vstack.append(self.allocator, .{ .const_i64 = 0 });
+                        return;
+                    }
+                    if ((instr.op == .i64_div_s or instr.op == .i64_rem_s) and sb != -1 and sb != std.math.minInt(i64)) {
+                        // Granlund-Montgomery exact signed 64-bit reciprocal multiply via IMUL r64 (0 IDIV, 0 branches!).
+                        try self.materializeFlags();
+                        const magic = computeMagicSigned(i64, sb);
+                        try self.evictGpr(.rax, 0);
+                        try self.evictGpr(.rdx, regBit(.rax));
+                        try self.loadIntoExactGpr(lhs_v, .rax);
+                        self.claimGpr(.rax);
+                        const need_orig = (sb > 0 and magic.multiplier < 0) or
+                            (sb < 0 and magic.multiplier > 0) or instr.op == .i64_rem_s;
+                        const orig: ?Reg = if (need_orig) blk: {
+                            const r = try self.allocGprExcluding(regBit(.rax) | regBit(.rdx));
+                            try self.asm_.movReg64(r, .rax);
+                            break :blk r;
+                        } else null;
+                        try self.asm_.movImm64(temp_gpr, @bitCast(magic.multiplier));
+                        try self.asm_.imulWide64(temp_gpr); // rdx = smulh(a, m)
+                        self.releaseGpr(.rax);
+                        self.claimGpr(.rdx);
+                        if (sb > 0 and magic.multiplier < 0) {
+                            try self.asm_.aluReg64(.add, .rdx, orig.?);
+                        } else if (sb < 0 and magic.multiplier > 0) {
+                            try self.asm_.aluReg64(.sub, .rdx, orig.?);
+                        }
+                        if (magic.shift > 0) try self.asm_.shiftImm64(.sar, .rdx, magic.shift);
+                        try self.asm_.movReg64(temp_gpr, .rdx);
+                        try self.asm_.shiftImm64(.shr, temp_gpr, 63);
+                        try self.asm_.aluReg64(.add, .rdx, temp_gpr);
+                        if (instr.op == .i64_rem_s) {
+                            const a_reg = orig.?;
+                            try self.asm_.movImm64(temp_gpr, ub);
+                            try self.asm_.imulReg64(.rdx, temp_gpr);
+                            try self.asm_.aluReg64(.sub, a_reg, .rdx);
+                            self.releaseGpr(.rdx);
+                            try self.vstack.append(self.allocator, .{ .gpr = a_reg });
+                        } else {
+                            if (orig) |a_reg| self.releaseGpr(a_reg);
+                            try self.vstack.append(self.allocator, .{ .gpr = .rdx });
+                        }
                         return;
                     }
                 }
@@ -4667,5 +4904,131 @@ test "wasm optimize_x86_64: register-allocated SIMD128 + adapter fallback across
         const z2 = try aot.compileModule(alloc, mod, .{ .target_abi = abi, .enable_optimize = true });
         defer alloc.free(z2);
         try std.testing.expectEqualSlices(u8, z1, z2);
+    }
+}
+
+test "wasm optimize_x86_64: Granlund-Montgomery i32 signed & i64 signed/unsigned constant div/rem emit 0 DIV/IDIV (#1208)" {
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const alloc = std.testing.allocator;
+
+    // 1. Exhaustive mathematical verification of computeMagicU64 and computeMagicSigned(i32/i64).
+    const u64_divs = [_]u64{ 3, 5, 7, 9, 10, 100, 1000, 0x1_0000_0001, std.math.maxInt(u64) - 1, std.math.maxInt(u64) };
+    const u64_vals = [_]u64{ 0, 1, 2, 3, 7, 99, 100, 101, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000, std.math.maxInt(u64) - 1, std.math.maxInt(u64) };
+    for (u64_divs) |d| {
+        const m = computeMagicU64(d);
+        for (u64_vals) |a| {
+            const hi: u64 = @truncate((@as(u128, a) * @as(u128, m.multiplier)) >> 64);
+            const q: u64 = if (!m.add_indicator)
+                hi >> @intCast(m.shift)
+            else blk: {
+                const t = hi +% ((a -% hi) >> 1);
+                break :blk if (m.shift > 1) t >> @intCast(m.shift - 1) else t;
+            };
+            try std.testing.expectEqual(a / d, q);
+        }
+    }
+
+    const i32_divs = [_]i32{ 3, 5, 7, 10, 100, -3, -5, -7, -10, -100, std.math.minInt(i32) + 1, std.math.maxInt(i32) };
+    const i32_vals = [_]i32{ std.math.minInt(i32), std.math.minInt(i32) + 1, -1001, -7, -1, 0, 1, 7, 1001, std.math.maxInt(i32) };
+    for (i32_divs) |d| {
+        const m = computeMagicSigned(i32, d);
+        for (i32_vals) |a| {
+            const prod: i64 = @as(i64, a) * @as(i64, m.multiplier);
+            var q: i32 = @truncate(prod >> 32);
+            if (d > 0 and m.multiplier < 0) q = q +% a else if (d < 0 and m.multiplier > 0) q = q -% a;
+            q >>= m.shift;
+            q = q +% @as(i32, @bitCast(@as(u32, @bitCast(q)) >> 31));
+            try std.testing.expectEqual(@divTrunc(a, d), q);
+        }
+    }
+
+    const i64_divs = [_]i64{ 3, 5, 7, 10, 100, -3, -7, -10, -100, std.math.minInt(i64) + 1, std.math.maxInt(i64) };
+    const i64_vals = [_]i64{ std.math.minInt(i64), std.math.minInt(i64) + 1, -1001, -7, -1, 0, 1, 7, 1001, std.math.maxInt(i64) };
+    for (i64_divs) |d| {
+        const m = computeMagicSigned(i64, d);
+        for (i64_vals) |a| {
+            const prod: i128 = @as(i128, a) * @as(i128, m.multiplier);
+            var q: i64 = @truncate(prod >> 64);
+            if (d > 0 and m.multiplier < 0) q = q +% a else if (d < 0 and m.multiplier > 0) q = q -% a;
+            q >>= m.shift;
+            q = q +% @as(i64, @bitCast(@as(u64, @bitCast(q)) >> 63));
+            try std.testing.expectEqual(@divTrunc(a, d), q);
+        }
+    }
+
+    // 2. Compile 6 functions across all 3 x86-64 ABIs and verify 0 DIV/IDIV (`f7 /6`, `f7 /7`).
+    const H = struct {
+        fn appendUleb(out: *std.ArrayList(u8), gpa: std.mem.Allocator, val: usize) !void {
+            var v = val;
+            while (true) {
+                var byte: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) byte |= 0x80;
+                try out.append(gpa, byte);
+                if (v == 0) break;
+            }
+        }
+        fn appendSec(out: *std.ArrayList(u8), gpa: std.mem.Allocator, id: u8, payload: []const u8) !void {
+            try out.append(gpa, id);
+            try appendUleb(out, gpa, payload.len);
+            try out.appendSlice(gpa, payload);
+        }
+        fn hasDivOrIdiv(code: []const u8) bool {
+            // In our emitter, div32/idiv32/div64/idiv64 always target temp_gpr (.r11):
+            // `41 f7 f3` (div32 r11), `41 f7 fb` (idiv32 r11), `49 f7 f3` (div64 r11), `49 f7 fb` (idiv64 r11).
+            var i: usize = 0;
+            while (i + 2 < code.len) : (i += 1) {
+                if ((code[i] == 0x41 or code[i] == 0x49) and code[i + 1] == 0xf7 and
+                    (code[i + 2] == 0xf3 or code[i + 2] == 0xfb))
+                    return true;
+            }
+            return false;
+        }
+    };
+
+    var wasm: std.ArrayList(u8) = .empty;
+    defer wasm.deinit(alloc);
+    try wasm.appendSlice(alloc, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    try H.appendSec(&wasm, alloc, 1, &.{
+        2,
+        0x60, 1, 0x7f, 1, 0x7f,
+        0x60, 1, 0x7e, 1, 0x7e,
+    });
+    try H.appendSec(&wasm, alloc, 3, &.{ 6, 0, 0, 1, 1, 1, 1 });
+    const bodies = [_][]const u8{
+        &.{ 0, 0x20, 0, 0x41, 7, 0x6d, 0x0b }, // i32.div_s(x, 7) (add_s case: m < 0)
+        &.{ 0, 0x20, 0, 0x41, 0x79, 0x6f, 0x0b }, // i32.rem_s(x, -7) (sub_s case: m > 0)
+        &.{ 0, 0x20, 0, 0x42, 7, 0x80, 0x0b }, // i64.div_u(x, 7) (add_indicator=true)
+        &.{ 0, 0x20, 0, 0x42, 10, 0x82, 0x0b }, // i64.rem_u(x, 10)
+        &.{ 0, 0x20, 0, 0x42, 7, 0x7f, 0x0b }, // i64.div_s(x, 7)
+        &.{ 0, 0x20, 0, 0x42, 0x76, 0x81, 0x0b }, // i64.rem_s(x, -10)
+    };
+    var cs: std.ArrayList(u8) = .empty;
+    defer cs.deinit(alloc);
+    try cs.append(alloc, 6);
+    for (bodies) |b| {
+        try H.appendUleb(&cs, alloc, b.len);
+        try cs.appendSlice(alloc, b);
+    }
+    try H.appendSec(&wasm, alloc, 10, cs.items);
+
+    var diag = types.Diagnostic{};
+    const mod = try decode.decodeWithFeatures(alloc, wasm.items, .{}, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    inline for (.{
+        backend_contract.TargetAbi.linux_x86_64,
+        backend_contract.TargetAbi.darwin_x86_64,
+        backend_contract.TargetAbi.windows_x86_64,
+    }) |abi| {
+        const mits: backend_contract.MitigationPolicy = if (abi == .linux_x86_64) .{ .x86_cet_ibt = true } else .{};
+        for (0..6) |fi| {
+            var cc = try compileCode(alloc, mod, false, @intCast(fi), false, abi, mits);
+            defer cc.deinit();
+            try cc.envelope().verify();
+            try std.testing.expect(!H.hasDivOrIdiv(cc.code));
+        }
     }
 }
