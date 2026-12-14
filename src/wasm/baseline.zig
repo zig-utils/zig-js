@@ -76,12 +76,26 @@ pub const Stats = struct {
     }
 };
 
+pub const MemoryView = extern struct {
+    base: ?[*]u8 = null,
+    len: u64 = 0,
+
+    comptime {
+        std.debug.assert(@offsetOf(MemoryView, "base") == 0);
+        std.debug.assert(@offsetOf(MemoryView, "len") == 8);
+        std.debug.assert(@sizeOf(MemoryView) == 16);
+    }
+};
+
 pub const CheckpointCallback = *const fn (?*anyopaque) callconv(.c) u32;
-pub const MemoryGrowCallback = *const fn (*RuntimeContext, u32) callconv(.c) u32;
-pub const MemoryCopyCallback = *const fn (*RuntimeContext, u32, u32, u32) callconv(.c) u32;
-pub const MemoryFillCallback = *const fn (*RuntimeContext, u32, u32, u32) callconv(.c) u32;
+pub const MemoryGrowCallback = *const fn (*RuntimeContext, u32, u64) callconv(.c) u64;
+pub const MemoryCopyCallback = *const fn (*RuntimeContext, u32, u32, u64, u64, u64) callconv(.c) u32;
+pub const MemoryFillCallback = *const fn (*RuntimeContext, u32, u64, u32, u64) callconv(.c) u32;
+pub const MemoryInitCallback = *const fn (*RuntimeContext, u32, u32, u64, u32, u32) callconv(.c) u32;
+pub const DataDropCallback = *const fn (*RuntimeContext, u32) callconv(.c) void;
 pub const CallDirectCallback = *const fn (*RuntimeContext, u32, [*]u64) callconv(.c) u32;
 pub const CallIndirectCallback = *const fn (*RuntimeContext, u32, u32, u64, [*]u64) callconv(.c) u32;
+pub const ResolveIndirectCallback = *const fn (*RuntimeContext, u32, u32, u64, [*]u64) callconv(.c) usize;
 
 /// Fixed-layout execution context passed in `x19` to every compiled function.
 pub const RuntimeContext = extern struct {
@@ -100,6 +114,10 @@ pub const RuntimeContext = extern struct {
     memory_fill_fn: ?MemoryFillCallback = null,
     call_direct_fn: ?CallDirectCallback = null,
     call_indirect_fn: ?CallIndirectCallback = null,
+    mem_views: ?[*]MemoryView = null,
+    memory_init_fn: ?MemoryInitCallback = null,
+    data_drop_fn: ?DataDropCallback = null,
+    resolve_indirect_fn: ?ResolveIndirectCallback = null,
 
     comptime {
         std.debug.assert(@offsetOf(RuntimeContext, "mem0_base") == 0);
@@ -117,6 +135,10 @@ pub const RuntimeContext = extern struct {
         std.debug.assert(@offsetOf(RuntimeContext, "memory_fill_fn") == 88);
         std.debug.assert(@offsetOf(RuntimeContext, "call_direct_fn") == 96);
         std.debug.assert(@offsetOf(RuntimeContext, "call_indirect_fn") == 104);
+        std.debug.assert(@offsetOf(RuntimeContext, "mem_views") == 112);
+        std.debug.assert(@offsetOf(RuntimeContext, "memory_init_fn") == 120);
+        std.debug.assert(@offsetOf(RuntimeContext, "data_drop_fn") == 128);
+        std.debug.assert(@offsetOf(RuntimeContext, "resolve_indirect_fn") == 136);
     }
 };
 
@@ -243,7 +265,7 @@ pub const Store = struct {
         const body = &mod.code[def_idx];
         var has_calls = false;
         for (body.instrs) |instr| {
-            if (instr.op == .call or instr.op == .call_indirect) {
+            if (instr.op == .call or instr.op == .call_indirect or instr.op == .return_call or instr.op == .return_call_indirect) {
                 has_calls = true;
                 break;
             }
@@ -281,7 +303,7 @@ pub const Store = struct {
         // immediately on first execution instead of bouncing through the helper.
         if (has_calls and recursion_depth < 16) {
             for (body.instrs) |instr| {
-                if (instr.op == .call) {
+                if (instr.op == .call or instr.op == .return_call) {
                     const target_idx = instr.imm.idx;
                     if (target_idx < mod.imported_funcs) continue;
                     const callee_def = target_idx - mod.imported_funcs;
@@ -360,6 +382,22 @@ fn globalValType(mod: *const types.Module, global_idx: u32) ?types.ValType {
     const def = global_idx - mod.imported_globals;
     if (def >= mod.globals.len) return null;
     return mod.globals[def].type.val;
+}
+
+fn memTypeAt(mod: *const types.Module, mem_idx: u32) ?types.MemType {
+    if (mem_idx < mod.imported_mems) {
+        var seen: u32 = 0;
+        for (mod.imports) |imp| {
+            if (imp.desc == .mem) {
+                if (seen == mem_idx) return imp.desc.mem;
+                seen += 1;
+            }
+        }
+        return null;
+    }
+    const def = mem_idx - mod.imported_mems;
+    if (def >= mod.mems.len) return null;
+    return mod.mems[def];
 }
 
 const BlockKind = enum { function, block, loop, if_ };
@@ -669,34 +707,92 @@ const Compiler = struct {
 
     // ---- Memory helpers ---------------------------------------------------
 
-    fn emitMemBoundsCheck(self: *Compiler, memarg: types.Instr.MemArg, access_size: u64) CompileError!void {
-        if (!self.mem0_usable or memarg.memory_index != 0) return error.UnsupportedMemory;
-        // Pop i32 address into x0 (zero-extended 64-bit).
-        try self.pop64(0);
-        try self.emitZeroExt32(0, 0);
-        // Any offset > 0xFFFF_FFFF on 32-bit memory guarantees OOB (max memory is 4 GiB).
-        if (memarg.offset > 0xFFFF_FFFF) {
-            try self.emitTrap(.out_of_bounds_memory_access);
+    fn checkMemUsable(self: *const Compiler, mem_idx: u32) CompileError!types.MemType {
+        const mt = memTypeAt(self.mod, mem_idx) orelse return error.UnsupportedMemory;
+        if (mt.shared) return error.UnsupportedMemory;
+        if (mem_idx == 0 and mt.address == .i32 and !self.mem0_usable) return error.UnsupportedMemory;
+        return mt;
+    }
+
+    fn emitLoadMemBaseAndLen(self: *Compiler, mem_idx: u32, mt: types.MemType, base_reg: u5, len_reg: u5) CompileError!void {
+        if (mem_idx == 0 and mt.address == .i32 and self.mem0_usable) {
+            self.asm_.load64(len_reg, 19, @offsetOf(RuntimeContext, "mem0_len")) catch return error.FrameTooLarge;
+            if (base_reg != len_reg) {
+                self.asm_.load64(base_reg, 19, @offsetOf(RuntimeContext, "mem0_base")) catch return error.FrameTooLarge;
+            }
             return;
         }
-        // x0 = addr + offset (cannot overflow u64 since addr <= 2^32-1, offset <= 2^32-1)
-        if (memarg.offset != 0) {
-            if (memarg.offset <= 4095) {
-                try self.asm_.addImmediate64(0, 0, @intCast(memarg.offset));
-            } else {
-                try self.asm_.movImmediate64(1, memarg.offset);
-                try self.asm_.addRegister64(0, 0, 1);
+        self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "mem_views")) catch return error.FrameTooLarge;
+        const view_off = @as(usize, mem_idx) * @sizeOf(MemoryView);
+        if (view_off + 8 <= 32760) {
+            self.asm_.load64(len_reg, 9, @intCast(view_off + @offsetOf(MemoryView, "len"))) catch return error.FrameTooLarge;
+            if (base_reg != len_reg) {
+                self.asm_.load64(base_reg, 9, @intCast(view_off + @offsetOf(MemoryView, "base"))) catch return error.FrameTooLarge;
+            }
+        } else {
+            try self.asm_.movImmediate64(10, view_off);
+            try self.asm_.addRegister64(9, 9, 10);
+            self.asm_.load64(len_reg, 9, @offsetOf(MemoryView, "len")) catch return error.FrameTooLarge;
+            if (base_reg != len_reg) {
+                self.asm_.load64(base_reg, 9, @offsetOf(MemoryView, "base")) catch return error.FrameTooLarge;
             }
         }
-        // x1 = eff_end = x0 + access_size
-        try self.asm_.addImmediate64(1, 0, @intCast(access_size));
-        // x2 = ctx.mem0_len
-        self.asm_.load64(2, 19, @offsetOf(RuntimeContext, "mem0_len")) catch return error.FrameTooLarge;
-        // if (eff_end > mem0_len) trap OOB
+    }
+
+    fn emitMemBoundsCheck(self: *Compiler, memarg: types.Instr.MemArg, access_size: u64) CompileError!void {
+        const mt = try self.checkMemUsable(memarg.memory_index);
+        try self.pop64(0);
+        if (mt.address == .i32) {
+            // 32-bit address zero-extended into x0.
+            try self.emitZeroExt32(0, 0);
+            if (memarg.offset > 0xFFFF_FFFF) {
+                try self.emitTrap(.out_of_bounds_memory_access);
+                return;
+            }
+            if (memarg.offset != 0) {
+                if (memarg.offset <= 4095) {
+                    try self.asm_.addImmediate64(0, 0, @intCast(memarg.offset));
+                } else {
+                    try self.asm_.movImmediate64(1, memarg.offset);
+                    try self.asm_.addRegister64(0, 0, 1);
+                }
+            }
+            try self.asm_.addImmediate64(1, 0, @intCast(access_size));
+        } else {
+            // 64-bit address (`memory64`): use ADDS + B.CS to trap on u64 overflow.
+            if (memarg.offset != 0) {
+                if (memarg.offset <= 4095) {
+                    // ADDS X0, X0, #imm12
+                    try self.emit32(0xb100_0000 | (@as(u32, @intCast(memarg.offset)) << 10) | (0 << 5) | 0);
+                } else {
+                    try self.asm_.movImmediate64(1, memarg.offset);
+                    // ADDS X0, X0, X1
+                    try self.emit32(0xab00_0000 | (1 << 16) | (0 << 5) | 0);
+                }
+                try self.emitTrapIfCond(.hs, .out_of_bounds_memory_access);
+            }
+            // ADDS X1, X0, #access_size
+            try self.emit32(0xb100_0000 | (@as(u32, @intCast(access_size)) << 10) | (0 << 5) | 1);
+            try self.emitTrapIfCond(.hs, .out_of_bounds_memory_access);
+        }
+        // Load mem len into x2 and compare eff_end (x1) > len (x2).
+        try self.emitLoadMemBaseAndLen(memarg.memory_index, mt, 2, 2);
         try self.asm_.compareRegister64(1, 2);
         try self.emitTrapIfCond(.hi, .out_of_bounds_memory_access);
-        // x2 = ctx.mem0_base
-        self.asm_.load64(2, 19, @offsetOf(RuntimeContext, "mem0_base")) catch return error.FrameTooLarge;
+        // Load mem base into x2.
+        if (memarg.memory_index == 0 and mt.address == .i32 and self.mem0_usable) {
+            self.asm_.load64(2, 19, @offsetOf(RuntimeContext, "mem0_base")) catch return error.FrameTooLarge;
+        } else {
+            self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "mem_views")) catch return error.FrameTooLarge;
+            const view_off = @as(usize, memarg.memory_index) * @sizeOf(MemoryView);
+            if (view_off <= 32760) {
+                self.asm_.load64(2, 9, @intCast(view_off + @offsetOf(MemoryView, "base"))) catch return error.FrameTooLarge;
+            } else {
+                try self.asm_.movImmediate64(10, view_off);
+                try self.asm_.addRegister64(9, 9, 10);
+                self.asm_.load64(2, 9, @offsetOf(MemoryView, "base")) catch return error.FrameTooLarge;
+            }
+        }
     }
 
     fn emitMemLoad(self: *Compiler, memarg: types.Instr.MemArg, access_size: u64, ldr_base: u32) CompileError!void {
@@ -707,7 +803,7 @@ const Compiler = struct {
     }
 
     fn emitMemStore(self: *Compiler, memarg: types.Instr.MemArg, access_size: u64, str_base: u32) CompileError!void {
-        if (!self.mem0_usable or memarg.memory_index != 0) return error.UnsupportedMemory;
+        _ = try self.checkMemUsable(memarg.memory_index);
         // Pop value into x3, then bounds check address into x0, base into x2.
         try self.pop64(3);
         try self.emitMemBoundsCheck(memarg, access_size);
@@ -789,6 +885,9 @@ const Compiler = struct {
         try self.asm_.compareRegister64(9, 10);
         try self.emitTrapIfCond(.hi, .call_stack_exhausted);
 
+        // Record post-prologue target for O(1)-stack self tail calls (`return_call`).
+        self.body_start_offset = self.asm_.position();
+
         // Zero-initialize non-parameter locals.
         if (self.total_locals > self.param_count) {
             try self.asm_.movImmediate64(9, 0);
@@ -797,9 +896,6 @@ const Compiler = struct {
                 try self.storeLocal64(9, idx);
             }
         }
-
-        // Record entry offset for direct self-recursion (`bl` target? No, self-call uses full entry for prologue stack check!).
-        self.body_start_offset = 0;
 
         // Push root function control frame.
         try self.control.append(self.allocator, .{
@@ -1111,6 +1207,125 @@ const Compiler = struct {
                 self.sp = arg_base + callee_results;
                 if (self.total_locals + self.sp > self.frame_slots) return error.FrameTooLarge;
             },
+            .return_call => {
+                const target_idx = instr.imm.idx;
+                const callee_ty = funcTypeAtIndex(self.mod, target_idx) orelse return error.UnsupportedCallTarget;
+                if (!isNumericFuncType(callee_ty)) return error.UnsupportedCallTarget;
+                const callee_params: u32 = @intCast(callee_ty.params.len);
+                const arg_base = self.sp - callee_params;
+
+                // Cooperative checkpoint so infinite tail recursion stays interruptible.
+                try self.emitCheckpointCheck();
+
+                // Copy arguments into current frame base [0 .. callee_params).
+                // Low-to-high is always overlap-safe because total_locals + arg_base >= 0.
+                var i: u32 = 0;
+                while (i < callee_params) : (i += 1) {
+                    try self.loadStack64(0, arg_base + i);
+                    try self.storeLocal64(0, i);
+                }
+
+                if (target_idx >= self.mod.imported_funcs) {
+                    const callee_def = target_idx - self.mod.imported_funcs;
+                    if (callee_def == self.def_idx) {
+                        // O(1) self tail-recursion: jump directly to post-prologue local init.
+                        const br_at = try self.asm_.branchPlaceholder();
+                        self.asm_.patchBranch(br_at, self.body_start_offset) catch return error.CodeTooLarge;
+                    } else {
+                        // O(1) mutual/cross-function tail call via BR x9 when native entry exists.
+                        self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "call_entries")) catch return error.FrameTooLarge;
+                        const entry_off = @as(usize, callee_def) * 8;
+                        if (entry_off <= 32760) {
+                            self.asm_.load64(9, 9, @intCast(entry_off)) catch return error.FrameTooLarge;
+                        } else {
+                            try self.asm_.movImmediate64(10, entry_off);
+                            try self.asm_.addRegister64(9, 9, 10);
+                            self.asm_.load64(9, 9, 0) catch return error.FrameTooLarge;
+                        }
+                        const slow_br = try self.asm_.branchZero64Placeholder(9);
+                        try self.asm_.moveRegister64(0, 19);
+                        try self.asm_.moveRegister64(1, 20);
+                        try self.asm_.popPair(19, 20);
+                        try self.asm_.popPair(29, 30);
+                        // BR X9
+                        try self.emit32(0xd61f_0000 | (9 << 5));
+
+                        self.asm_.patchCompareBranch(slow_br, self.asm_.position()) catch return error.CodeTooLarge;
+                        try self.asm_.moveRegister64(0, 19);
+                        try self.asm_.movImmediate64(1, target_idx);
+                        try self.asm_.moveRegister64(2, 20);
+                        self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "call_direct_fn")) catch return error.FrameTooLarge;
+                        try self.asm_.branchLinkRegister(9);
+                        try self.asm_.popPair(19, 20);
+                        try self.asm_.popPair(29, 30);
+                        try self.asm_.ret();
+                    }
+                } else {
+                    // Tail call to imported function via call_direct_fn.
+                    try self.asm_.moveRegister64(0, 19);
+                    try self.asm_.movImmediate64(1, target_idx);
+                    try self.asm_.moveRegister64(2, 20);
+                    self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "call_direct_fn")) catch return error.FrameTooLarge;
+                    try self.asm_.branchLinkRegister(9);
+                    try self.asm_.popPair(19, 20);
+                    try self.asm_.popPair(29, 30);
+                    try self.asm_.ret();
+                }
+                self.currentFrame().is_unreachable = true;
+            },
+            .return_call_indirect => {
+                const ci = instr.imm.call_indirect;
+                const callee_ty = self.mod.funcTypeAt(ci.type_index) orelse return error.UnsupportedCallTarget;
+                if (!isNumericFuncType(callee_ty)) return error.UnsupportedCallTarget;
+                const callee_params: u32 = @intCast(callee_ty.params.len);
+
+                try self.emitCheckpointCheck();
+                try self.pop64(11); // x11 = elem_idx (preserved across arg copy)
+                const arg_base = self.sp - callee_params;
+                var i: u32 = 0;
+                while (i < callee_params) : (i += 1) {
+                    try self.loadStack64(0, arg_base + i);
+                    try self.storeLocal64(0, i);
+                }
+
+                // Resolve via runtimeResolveIndirect(ctx, table_idx, type_idx, elem_idx, x20) -> usize
+                //   0 => trap/error in bridge (return TrapCode.external_error)
+                //   1 => executed via bridge cleanly (return TrapCode.ok)
+                //  >1 => aligned native EntryFn pointer -> O(1) tail-jump via BR x9!
+                try self.asm_.moveRegister64(0, 19);
+                try self.asm_.movImmediate64(1, ci.table_index);
+                try self.asm_.movImmediate64(2, ci.type_index);
+                try self.asm_.moveRegister64(3, 11);
+                try self.asm_.moveRegister64(4, 20);
+                self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "resolve_indirect_fn")) catch return error.FrameTooLarge;
+                try self.asm_.branchLinkRegister(9);
+
+                // If x0 == 0 -> external_error
+                const non_zero = try self.asm_.branchNotZero64Placeholder(0);
+                try self.asm_.movImmediate32(0, @intFromEnum(TrapCode.external_error));
+                try self.asm_.popPair(19, 20);
+                try self.asm_.popPair(29, 30);
+                try self.asm_.ret();
+                self.asm_.patchCompareBranch(non_zero, self.asm_.position()) catch return error.CodeTooLarge;
+
+                // If x0 == 1 -> already completed ok
+                try self.asm_.compareImmediate64(0, 1);
+                const is_native = try self.asm_.branchConditionPlaceholder(.ne);
+                try self.asm_.movImmediate32(0, @intFromEnum(TrapCode.ok));
+                try self.asm_.popPair(19, 20);
+                try self.asm_.popPair(29, 30);
+                try self.asm_.ret();
+                self.asm_.patchConditionBranch(is_native, self.asm_.position()) catch return error.CodeTooLarge;
+
+                // Native EntryFn in x0 -> O(1) tail jump!
+                try self.asm_.moveRegister64(9, 0);
+                try self.asm_.moveRegister64(0, 19);
+                try self.asm_.moveRegister64(1, 20);
+                try self.asm_.popPair(19, 20);
+                try self.asm_.popPair(29, 30);
+                try self.emit32(0xd61f_0000 | (9 << 5)); // BR X9
+                self.currentFrame().is_unreachable = true;
+            },
             .drop => {
                 std.debug.assert(self.sp > 0);
                 self.sp -= 1;
@@ -1187,42 +1402,68 @@ const Compiler = struct {
             .i32_store16, .i64_store16 => try self.emitMemStore(instr.imm.memarg, 2, 0x7820_6800),
             .memory_size => {
                 const mem_idx: u32 = if (self.mod.features.multi_memory) instr.imm.idx else 0;
-                if (!self.mem0_usable or mem_idx != 0) return error.UnsupportedMemory;
-                self.asm_.load64(0, 19, @offsetOf(RuntimeContext, "mem0_len")) catch return error.FrameTooLarge;
+                const mt = try self.checkMemUsable(mem_idx);
+                try self.emitLoadMemBaseAndLen(mem_idx, mt, 0, 0);
                 // LSR X0, X0, #16 (UBFM X0, X0, #16, #63)
                 try self.emit32(0xd350_fc00);
                 try self.push64(0);
             },
             .memory_grow => {
                 const mem_idx: u32 = if (self.mod.features.multi_memory) instr.imm.idx else 0;
-                if (!self.mem0_usable or mem_idx != 0) return error.UnsupportedMemory;
-                try self.pop64(1); // w1 = delta_pages
+                const mt = try self.checkMemUsable(mem_idx);
+                try self.pop64(2); // x2 = delta_pages
+                if (mt.address == .i32) try self.emitZeroExt32(2, 2);
                 try self.asm_.moveRegister64(0, 19); // x0 = ctx
+                try self.asm_.movImmediate64(1, mem_idx); // w1 = mem_idx
                 self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "memory_grow_fn")) catch return error.FrameTooLarge;
                 try self.asm_.branchLinkRegister(9);
-                try self.emitZeroExt32(0, 0);
+                if (mt.address == .i32) try self.emitZeroExt32(0, 0);
                 try self.push64(0);
             },
             .memory_copy => {
                 const immediate = instr.imm.indices;
-                if (!self.mem0_usable or immediate.first != 0 or immediate.second != 0) return error.UnsupportedMemory;
-                try self.pop64(3); // w3 = len
-                try self.pop64(2); // w2 = src
-                try self.pop64(1); // w1 = dst
+                _ = try self.checkMemUsable(immediate.first);
+                _ = try self.checkMemUsable(immediate.second);
+                try self.pop64(5); // x5 = len
+                try self.pop64(4); // x4 = src
+                try self.pop64(3); // x3 = dst
                 try self.asm_.moveRegister64(0, 19); // x0 = ctx
+                try self.asm_.movImmediate64(1, immediate.first); // w1 = dst_mem
+                try self.asm_.movImmediate64(2, immediate.second); // w2 = src_mem
                 self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "memory_copy_fn")) catch return error.FrameTooLarge;
                 try self.asm_.branchLinkRegister(9);
                 try self.emitPropagateTrapInW0();
             },
             .memory_fill => {
-                if (!self.mem0_usable or instr.imm.idx != 0) return error.UnsupportedMemory;
-                try self.pop64(3); // w3 = len
-                try self.pop64(2); // w2 = val
-                try self.pop64(1); // w1 = dst
+                const mem_idx = instr.imm.idx;
+                _ = try self.checkMemUsable(mem_idx);
+                try self.pop64(4); // x4 = len
+                try self.pop64(3); // w3 = val
+                try self.pop64(2); // x2 = dst
                 try self.asm_.moveRegister64(0, 19); // x0 = ctx
+                try self.asm_.movImmediate64(1, mem_idx); // w1 = mem_idx
                 self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "memory_fill_fn")) catch return error.FrameTooLarge;
                 try self.asm_.branchLinkRegister(9);
                 try self.emitPropagateTrapInW0();
+            },
+            .memory_init => {
+                const immediate = instr.imm.indices; // first = seg_idx, second = mem_idx
+                _ = try self.checkMemUsable(immediate.second);
+                try self.pop64(5); // w5 = count
+                try self.pop64(4); // w4 = source offset in data segment
+                try self.pop64(3); // x3 = dest offset in memory
+                try self.asm_.moveRegister64(0, 19); // x0 = ctx
+                try self.asm_.movImmediate64(1, immediate.first); // w1 = seg_idx
+                try self.asm_.movImmediate64(2, immediate.second); // w2 = mem_idx
+                self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "memory_init_fn")) catch return error.FrameTooLarge;
+                try self.asm_.branchLinkRegister(9);
+                try self.emitPropagateTrapInW0();
+            },
+            .data_drop => {
+                try self.asm_.moveRegister64(0, 19); // x0 = ctx
+                try self.asm_.movImmediate64(1, instr.imm.idx); // w1 = seg_idx
+                self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "data_drop_fn")) catch return error.FrameTooLarge;
+                try self.asm_.branchLinkRegister(9);
             },
             // Constants
             .i32_const => {
@@ -1855,24 +2096,29 @@ const Compiler = struct {
             .i32_store, .i64_store, .f32_store, .f64_store,
             .i32_store8, .i32_store16, .i64_store8, .i64_store16, .i64_store32,
             => {
-                if (!self.mem0_usable or instr.imm.memarg.memory_index != 0) return error.UnsupportedMemory;
+                _ = try self.checkMemUsable(instr.imm.memarg.memory_index);
             },
             .memory_size, .memory_grow => {
                 const mem_idx: u32 = if (self.mod.features.multi_memory) instr.imm.idx else 0;
-                if (!self.mem0_usable or mem_idx != 0) return error.UnsupportedMemory;
+                _ = try self.checkMemUsable(mem_idx);
             },
             .memory_copy => {
                 const immediate = instr.imm.indices;
-                if (!self.mem0_usable or immediate.first != 0 or immediate.second != 0) return error.UnsupportedMemory;
+                _ = try self.checkMemUsable(immediate.first);
+                _ = try self.checkMemUsable(immediate.second);
             },
             .memory_fill => {
-                if (!self.mem0_usable or instr.imm.idx != 0) return error.UnsupportedMemory;
+                _ = try self.checkMemUsable(instr.imm.idx);
             },
-            .call => {
+            .memory_init => {
+                _ = try self.checkMemUsable(instr.imm.indices.second);
+            },
+            .data_drop => {},
+            .call, .return_call => {
                 const callee_ty = funcTypeAtIndex(self.mod, instr.imm.idx) orelse return error.UnsupportedCallTarget;
                 if (!isNumericFuncType(callee_ty)) return error.UnsupportedCallTarget;
             },
-            .call_indirect => {
+            .call_indirect, .return_call_indirect => {
                 const callee_ty = self.mod.funcTypeAt(instr.imm.call_indirect.type_index) orelse return error.UnsupportedCallTarget;
                 if (!isNumericFuncType(callee_ty)) return error.UnsupportedCallTarget;
             },
@@ -2557,4 +2803,280 @@ test "wasm baseline: mutual recursion, memory.grow, bulk memory, call_indirect, 
     try std.testing.expectEqual(@as(usize, 8), stats.compiled_functions);
     try std.testing.expectEqual(@as(usize, 0), stats.rejected_functions);
     try std.testing.expect(stats.code_bytes > 0);
+}
+
+test "wasm baseline: O(1) tail calls, memory.init/data.drop, multi-memory, and memory64 (#1152)" {
+    if (!supported) return error.SkipZigTest;
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const exec = @import("exec.zig");
+    const alloc = std.testing.allocator;
+
+    const WasmBuilder = struct {
+        out: std.ArrayListUnmanaged(u8) = .empty,
+        a: std.mem.Allocator,
+
+        fn init(a: std.mem.Allocator) @This() {
+            return .{ .a = a };
+        }
+        fn deinit(self: *@This()) void {
+            self.out.deinit(self.a);
+        }
+        fn byte(self: *@This(), b: u8) !void {
+            try self.out.append(self.a, b);
+        }
+        fn slice(self: *@This(), s: []const u8) !void {
+            try self.out.appendSlice(self.a, s);
+        }
+        fn uleb(self: *@This(), v_in: u32) !void {
+            var v = v_in;
+            while (true) {
+                var b: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) b |= 0x80;
+                try self.byte(b);
+                if (v == 0) break;
+            }
+        }
+        fn section(self: *@This(), id: u8, payload: []const u8) !void {
+            try self.byte(id);
+            try self.uleb(@intCast(payload.len));
+            try self.slice(payload);
+        }
+    };
+
+    const emitBody = struct {
+        fn run(sec: *WasmBuilder, code: []const u8) !void {
+            try sec.uleb(@intCast(code.len));
+            try sec.slice(code);
+        }
+    }.run;
+
+    var mod_buf = WasmBuilder.init(alloc);
+    defer mod_buf.deinit();
+    try mod_buf.slice(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+
+    // Types:
+    //   0: (i32, i32) -> (i32)
+    //   1: (i32) -> (i32)
+    //   2: (i32, i32, i32) -> ()
+    //   3: () -> ()
+    //   4: (i64, i32) -> (i32)
+    //   5: (i64) -> (i64)
+    var types_sec = WasmBuilder.init(alloc);
+    defer types_sec.deinit();
+    try types_sec.uleb(6);
+    try types_sec.slice(&.{ 0x60, 2, 0x7f, 0x7f, 1, 0x7f });
+    try types_sec.slice(&.{ 0x60, 1, 0x7f, 1, 0x7f });
+    try types_sec.slice(&.{ 0x60, 3, 0x7f, 0x7f, 0x7f, 0 });
+    try types_sec.slice(&.{ 0x60, 0, 0 });
+    try types_sec.slice(&.{ 0x60, 2, 0x7e, 0x7f, 1, 0x7f });
+    try types_sec.slice(&.{ 0x60, 1, 0x7e, 1, 0x7e });
+    try mod_buf.section(1, types_sec.out.items);
+
+    // 9 functions:
+    //   0: sum_tail(n, acc) -> self return_call (type 0)
+    //   1: even_tail(n) -> mutual return_call odd_tail (type 1)
+    //   2: odd_tail(n) -> mutual return_call even_tail (type 1)
+    //   3: indirect_tail(n, acc) -> return_call_indirect table[0] (type 0)
+    //   4: init_mem0(dst, src, len) -> memory.init seg=0 mem=0 (type 2)
+    //   5: drop_seg0() -> data.drop 0 (type 3)
+    //   6: mem1_rw64(addr64, val) -> i32.store mem1 offset=16; i32.load mem1 offset=16 (type 4)
+    //   7: mem1_grow64(delta64) -> memory.grow 1 (type 5)
+    //   8: copy_0_to_1_and_read(len) -> memory.copy dst=mem1 src=mem0 (0, 0, len); i32.load8_u mem1(0) (type 1)
+    try mod_buf.section(3, &.{ 9, 0, 1, 1, 0, 2, 3, 4, 5, 1 });
+
+    // Table 0: funcref min 1 max 1, elem[0] = func 3 (indirect_tail)
+    try mod_buf.section(4, &.{ 1, 0x70, 0x01, 1, 1 });
+
+    // 2 memories: mem0 = i32 (min 1, max 2), mem1 = i64 memory64 (flags=0x05: has_max|memory64, min 1, max 2)
+    try mod_buf.section(5, &.{ 2, 0x01, 1, 2, 0x05, 1, 2 });
+
+    // Elem section: table[0] = func 3
+    try mod_buf.section(9, &.{ 1, 0, 0x41, 0, 0x0b, 1, 3 });
+
+    // DataCount section (id 12) required for memory.init / data.drop: 1 passive segment
+    try mod_buf.section(12, &.{1});
+
+    // Code section
+    var code_sec = WasmBuilder.init(alloc);
+    defer code_sec.deinit();
+    try code_sec.uleb(9);
+
+    // 0: sum_tail(n, acc): if (n == 0) return acc; return_call sum_tail(n - 1, acc + n)
+    try emitBody(&code_sec, &.{
+        0,
+        0x20, 0, 0x45,
+        0x04, 0x40,
+        0x20, 1, 0x0f,
+        0x0b,
+        0x20, 0, 0x41, 1, 0x6b,
+        0x20, 1, 0x20, 0, 0x6a,
+        0x12, 0, // return_call 0
+        0x0b,
+    });
+
+    // 1: even_tail(n): if (n == 0) return 1; return_call odd_tail(n - 1)
+    try emitBody(&code_sec, &.{
+        0,
+        0x20, 0, 0x45,
+        0x04, 0x40,
+        0x41, 1, 0x0f,
+        0x0b,
+        0x20, 0, 0x41, 1, 0x6b,
+        0x12, 2, // return_call 2
+        0x0b,
+    });
+
+    // 2: odd_tail(n): if (n == 0) return 0; return_call even_tail(n - 1)
+    try emitBody(&code_sec, &.{
+        0,
+        0x20, 0, 0x45,
+        0x04, 0x40,
+        0x41, 0, 0x0f,
+        0x0b,
+        0x20, 0, 0x41, 1, 0x6b,
+        0x12, 1, // return_call 1
+        0x0b,
+    });
+
+    // 3: indirect_tail(n, acc): if (n == 0) return acc; return_call_indirect type 0 table 0 (n - 1, acc + 3, 0)
+    try emitBody(&code_sec, &.{
+        0,
+        0x20, 0, 0x45,
+        0x04, 0x40,
+        0x20, 1, 0x0f,
+        0x0b,
+        0x20, 0, 0x41, 1, 0x6b,
+        0x20, 1, 0x41, 3, 0x6a,
+        0x41, 0, // elem_idx = 0
+        0x13, 0, 0, // return_call_indirect type 0 table 0
+        0x0b,
+    });
+
+    // 4: init_mem0(dst, src, len): memory.init seg=0 mem=0
+    try emitBody(&code_sec, &.{
+        0,
+        0x20, 0, 0x20, 1, 0x20, 2,
+        0xfc, 8, 0, 0, // memory.init seg=0 mem=0
+        0x0b,
+    });
+
+    // 5: drop_seg0(): data.drop 0
+    try emitBody(&code_sec, &.{
+        0,
+        0xfc, 9, 0, // data.drop 0
+        0x0b,
+    });
+
+    // 6: mem1_rw64(addr64, val): store val at mem1[addr64 + 16], load back
+    // multi-memory memarg: align_flags = 0x42 (bit 6 set => memory_index follows), mem_idx = 1, offset = 16
+    try emitBody(&code_sec, &.{
+        0,
+        0x20, 0, 0x20, 1,
+        0x36, 0x42, 1, 16, // i32.store mem=1 align=2 offset=16
+        0x20, 0,
+        0x28, 0x42, 1, 16, // i32.load mem=1 align=2 offset=16
+        0x0b,
+    });
+
+    // 7: mem1_grow64(delta64): memory.grow 1
+    try emitBody(&code_sec, &.{
+        0,
+        0x20, 0,
+        0x40, 1, // memory.grow mem=1
+        0x0b,
+    });
+
+    // 8: copy_0_to_1_and_read(len): copy mem0[0..len] -> mem1[0..len], return mem1[0] as u8
+    try emitBody(&code_sec, &.{
+        0,
+        0x42, 0, // dst = i64.const 0 (mem1 is i64)
+        0x41, 0, // src = i32.const 0 (mem0 is i32)
+        0x20, 0, // len = i32 (min(i64, i32) == i32)
+        0xfc, 10, 1, 0, // memory.copy dst_mem=1 src_mem=0
+        0x42, 0,
+        0x2d, 0x40, 1, 0, // i32.load8_u mem=1 align=0 offset=0
+        0x0b,
+    });
+
+    try mod_buf.section(10, code_sec.out.items);
+
+    // Data section (id 11): 1 passive segment (flag=1) containing "ZIGJS!"
+    try mod_buf.section(11, &.{ 1, 1, 6, 'Z', 'I', 'G', 'J', 'S', '!' });
+
+    var diag = types.Diagnostic{};
+    const features: types.Features = .{
+        .bulk_memory = true,
+        .tail_calls = true,
+        .multi_memory = true,
+        .memory64 = true,
+    };
+    const mod = try decode.decodeWithFeatures(alloc, mod_buf.out.items, features, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    const interp_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, interp_inst);
+    interp_inst.enable_native_baseline = false;
+
+    const native_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, native_inst);
+    native_inst.enable_native_baseline = true;
+
+    const check1 = struct {
+        fn run(ii: *exec.Instance, ni: *exec.Instance, fidx: u32, a0: u64, d: *types.Diagnostic) !u64 {
+            var ir = [_]u64{0};
+            var nr = [_]u64{0};
+            try exec.invoke(ii, fidx, &.{a0}, &ir, d);
+            try exec.invoke(ni, fidx, &.{a0}, &nr, d);
+            try std.testing.expectEqual(ir[0], nr[0]);
+            return nr[0];
+        }
+    }.run;
+
+    const check2 = struct {
+        fn run(ii: *exec.Instance, ni: *exec.Instance, fidx: u32, a0: u64, a1: u64, d: *types.Diagnostic) !u64 {
+            var ir = [_]u64{0};
+            var nr = [_]u64{0};
+            try exec.invoke(ii, fidx, &.{ a0, a1 }, &ir, d);
+            try exec.invoke(ni, fidx, &.{ a0, a1 }, &nr, d);
+            try std.testing.expectEqual(ir[0], nr[0]);
+            return nr[0];
+        }
+    }.run;
+
+    // 1. Deep O(1)-stack tail calls (20,000 >> max_call_frames=1024!)
+    try std.testing.expectEqual(@as(u64, 200_010_000), try check2(interp_inst, native_inst, 0, 20_000, 0, &diag));
+    try std.testing.expectEqual(@as(u64, 1), try check1(interp_inst, native_inst, 1, 20_000, &diag));
+    try std.testing.expectEqual(@as(u64, 0), try check1(interp_inst, native_inst, 1, 20_001, &diag));
+    try std.testing.expectEqual(@as(u64, 60_000), try check2(interp_inst, native_inst, 3, 20_000, 0, &diag));
+
+    // 2. memory.init + cross-memory memory.copy (mem0 -> mem1) + data.drop
+    try exec.invoke(interp_inst, 4, &.{ 0, 0, 6 }, &.{}, &diag);
+    try exec.invoke(native_inst, 4, &.{ 0, 0, 6 }, &.{}, &diag);
+    try std.testing.expectEqual(@as(u64, 'Z'), try check1(interp_inst, native_inst, 8, 6, &diag));
+    try exec.invoke(interp_inst, 5, &.{}, &.{}, &diag);
+    try exec.invoke(native_inst, 5, &.{}, &.{}, &diag);
+    // After data.drop: 0-length init succeeds, 1-byte init traps OOB
+    try exec.invoke(native_inst, 4, &.{ 0, 0, 0 }, &.{}, &diag);
+    try std.testing.expectError(error.Trap, exec.invoke(native_inst, 4, &.{ 0, 0, 1 }, &.{}, &diag));
+    try std.testing.expectEqualStrings("out of bounds memory access", diag.message());
+
+    // 3. memory64 load/store, u64 wraparound overflow trap, and i64 memory.grow (-1 == u64 max)
+    try std.testing.expectEqual(@as(u64, 0x1234_5678), try check2(interp_inst, native_inst, 6, 32, 0x1234_5678, &diag));
+    var tr = [_]u64{0};
+    // addr = u64 max - 7, offset = 16 => u64 addition overflows -> MUST trap OOB!
+    try std.testing.expectError(error.Trap, exec.invoke(native_inst, 6, &.{ 0xffff_ffff_ffff_fff8, 1 }, &tr, &diag));
+    try std.testing.expectEqualStrings("out of bounds memory access", diag.message());
+    // Grow mem1 from 1 -> 2 pages succeeds (returns 1), second grow fails (returns u64 max)
+    try std.testing.expectEqual(@as(u64, 1), try check1(interp_inst, native_inst, 7, 1, &diag));
+    try std.testing.expectEqual(@as(u64, 0xffff_ffff_ffff_ffff), try check1(interp_inst, native_inst, 7, 1, &diag));
+    // Write into second page of memory64 mem1
+    try std.testing.expectEqual(@as(u64, 0x55aa), try check2(interp_inst, native_inst, 6, 65536, 0x55aa, &diag));
+
+    // Verify all 9 functions compiled natively with 0 rejections!
+    const stats = native_inst.nativeBaselineStats();
+    try std.testing.expectEqual(@as(usize, 9), stats.compiled_functions);
+    try std.testing.expectEqual(@as(usize, 0), stats.rejected_functions);
 }

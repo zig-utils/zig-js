@@ -1961,47 +1961,103 @@ const NativeExecBridge = struct {
     inst: *Instance,
     store: *baseline.Store,
     mem0_usable: bool,
+    mem_views: []baseline.MemoryView,
     diag: *types.Diagnostic,
     roots: *js_value.WasmExecutionRoots,
     pending_err: ?ExecError = null,
 
-    fn refreshMem0(self: *const NativeExecBridge, ctx: *baseline.RuntimeContext) void {
+    fn refreshMems(self: *const NativeExecBridge, ctx: *baseline.RuntimeContext) void {
         if (self.mem0_usable) {
             const data = self.inst.mems[0].bytes();
             ctx.mem0_base = data.ptr;
             ctx.mem0_len = data.len;
         }
+        for (self.inst.mems, 0..) |mem, idx| {
+            const data = mem.bytes();
+            self.mem_views[idx] = .{ .base = data.ptr, .len = data.len };
+        }
     }
 
-    fn runtimeMemoryGrow(ctx: *baseline.RuntimeContext, delta_pages: u32) callconv(.c) u32 {
+    inline fn maskAddr(addr_type: types.AddressType, raw: u64) u64 {
+        return if (addr_type == .i32) @as(u32, @truncate(raw)) else raw;
+    }
+
+    fn runtimeMemoryGrow(ctx: *baseline.RuntimeContext, mem_idx: u32, raw_delta: u64) callconv(.c) u64 {
         const self: *NativeExecBridge = @ptrCast(@alignCast(ctx.exec_bridge.?));
         if (self.inst.root_hooks) |hooks| {
             hooks.checkpoint(hooks.ctx, self.roots);
         }
-        const old_pages = memoryGrowAddressed(self.inst.mems[0], delta_pages);
-        self.refreshMem0(ctx);
-        return if (old_pages) |p| @truncate(p) else 0xffff_ffff;
+        const mem = self.inst.mems[mem_idx];
+        const delta = maskAddr(mem.address, raw_delta);
+        const old_pages = memoryGrowAddressed(mem, delta);
+        self.refreshMems(ctx);
+        if (old_pages) |p| return p;
+        return if (mem.address == .i32) 0xffff_ffff else 0xffff_ffff_ffff_ffff;
     }
 
-    fn runtimeMemoryCopy(ctx: *baseline.RuntimeContext, dst: u32, src: u32, count: u32) callconv(.c) u32 {
+    fn runtimeMemoryCopy(
+        ctx: *baseline.RuntimeContext,
+        dst_mem_idx: u32,
+        src_mem_idx: u32,
+        raw_dst: u64,
+        raw_src: u64,
+        raw_count: u64,
+    ) callconv(.c) u32 {
         const self: *NativeExecBridge = @ptrCast(@alignCast(ctx.exec_bridge.?));
-        const mem = self.inst.mems[0];
-        const len = mem.bytes().len;
-        const src_range = checkedRange(src, count, len) orelse
+        const dst_mem = self.inst.mems[dst_mem_idx];
+        const src_mem = self.inst.mems[src_mem_idx];
+        const dst = maskAddr(dst_mem.address, raw_dst);
+        const src = maskAddr(src_mem.address, raw_src);
+        const count = maskAddr(types.AddressType.min(dst_mem.address, src_mem.address), raw_count);
+        const src_range = checkedRange(src, count, src_mem.bytes().len) orelse
             return @intFromEnum(baseline.TrapCode.out_of_bounds_memory_access);
-        const dst_range = checkedRange(dst, count, len) orelse
+        const dst_range = checkedRange(dst, count, dst_mem.bytes().len) orelse
             return @intFromEnum(baseline.TrapCode.out_of_bounds_memory_access);
-        copyMemoryUnordered(mem, dst_range.start, mem, src_range.start, dst_range.end - dst_range.start);
+        copyMemoryUnordered(dst_mem, dst_range.start, src_mem, src_range.start, dst_range.end - dst_range.start);
         return @intFromEnum(baseline.TrapCode.ok);
     }
 
-    fn runtimeMemoryFill(ctx: *baseline.RuntimeContext, dst: u32, val: u32, count: u32) callconv(.c) u32 {
+    fn runtimeMemoryFill(
+        ctx: *baseline.RuntimeContext,
+        mem_idx: u32,
+        raw_dst: u64,
+        val: u32,
+        raw_count: u64,
+    ) callconv(.c) u32 {
         const self: *NativeExecBridge = @ptrCast(@alignCast(ctx.exec_bridge.?));
-        const mem = self.inst.mems[0];
+        const mem = self.inst.mems[mem_idx];
+        const dst = maskAddr(mem.address, raw_dst);
+        const count = maskAddr(mem.address, raw_count);
         const range = checkedRange(dst, count, mem.bytes().len) orelse
             return @intFromEnum(baseline.TrapCode.out_of_bounds_memory_access);
         mem.fillUnordered(range.start, range.end - range.start, @truncate(val));
         return @intFromEnum(baseline.TrapCode.ok);
+    }
+
+    fn runtimeMemoryInit(
+        ctx: *baseline.RuntimeContext,
+        seg_idx: u32,
+        mem_idx: u32,
+        raw_dst: u64,
+        src: u32,
+        count: u32,
+    ) callconv(.c) u32 {
+        const self: *NativeExecBridge = @ptrCast(@alignCast(ctx.exec_bridge.?));
+        const mem = self.inst.mems[mem_idx];
+        const dst = maskAddr(mem.address, raw_dst);
+        const segment = &self.inst.data_segments[seg_idx];
+        const bytes = if (segment.dropped) &.{} else segment.bytes;
+        const src_range = checkedRange(src, count, bytes.len) orelse
+            return @intFromEnum(baseline.TrapCode.out_of_bounds_memory_access);
+        const dst_range = checkedRange(dst, count, mem.bytes().len) orelse
+            return @intFromEnum(baseline.TrapCode.out_of_bounds_memory_access);
+        mem.writeSliceUnordered(dst_range.start, bytes[src_range.start..src_range.end]);
+        return @intFromEnum(baseline.TrapCode.ok);
+    }
+
+    fn runtimeDataDrop(ctx: *baseline.RuntimeContext, seg_idx: u32) callconv(.c) void {
+        const self: *NativeExecBridge = @ptrCast(@alignCast(ctx.exec_bridge.?));
+        self.inst.data_segments[seg_idx].dropped = true;
     }
 
     fn invokeViaBridge(
@@ -2048,7 +2104,7 @@ const NativeExecBridge = struct {
             return @intFromEnum(baseline.TrapCode.external_error);
         };
         for (res_slice, 0..) |slot, i| slots[i] = slot.numericBits();
-        self.refreshMem0(ctx);
+        self.refreshMems(ctx);
         return @intFromEnum(baseline.TrapCode.ok);
     }
 
@@ -2062,14 +2118,12 @@ const NativeExecBridge = struct {
         return self.invokeViaBridge(ctx, target, fty.params.len, fty.results.len, slots);
     }
 
-    fn runtimeCallIndirect(
-        ctx: *baseline.RuntimeContext,
+    fn resolveIndirectCallable(
+        self: *NativeExecBridge,
         table_idx: u32,
         type_idx: u32,
         raw_elem_idx: u64,
-        slots: [*]u64,
-    ) callconv(.c) u32 {
-        const self: *NativeExecBridge = @ptrCast(@alignCast(ctx.exec_bridge.?));
+    ) ?*const FuncInst {
         const inst = self.inst;
         const tab = inst.tables[table_idx];
         const i: u64 = if (tab.address == .i32) @as(u32, @truncate(raw_elem_idx)) else raw_elem_idx;
@@ -2080,12 +2134,12 @@ const NativeExecBridge = struct {
         if (!in_bounds) {
             self.diag.set(types.Diagnostic.no_offset, "undefined element", .{});
             self.pending_err = error.Trap;
-            return @intFromEnum(baseline.TrapCode.external_error);
+            return null;
         }
         const callable = target orelse {
             self.diag.set(types.Diagnostic.no_offset, "uninitialized element {d}", .{i});
             self.pending_err = error.Trap;
-            return @intFromEnum(baseline.TrapCode.external_error);
+            return null;
         };
         const expected = inst.module.funcTypeAt(type_idx).?;
         const compatible = switch (callable.*) {
@@ -2113,12 +2167,25 @@ const NativeExecBridge = struct {
         if (!compatible) {
             self.diag.set(types.Diagnostic.no_offset, "indirect call type mismatch", .{});
             self.pending_err = error.Trap;
-            return @intFromEnum(baseline.TrapCode.external_error);
+            return null;
         }
+        return callable;
+    }
+
+    fn runtimeCallIndirect(
+        ctx: *baseline.RuntimeContext,
+        table_idx: u32,
+        type_idx: u32,
+        raw_elem_idx: u64,
+        slots: [*]u64,
+    ) callconv(.c) u32 {
+        const self: *NativeExecBridge = @ptrCast(@alignCast(ctx.exec_bridge.?));
+        const callable = self.resolveIndirectCallable(table_idx, type_idx, raw_elem_idx) orelse
+            return @intFromEnum(baseline.TrapCode.external_error);
         if (ctx.call_depth >= baseline.max_call_frames) {
             return @intFromEnum(baseline.TrapCode.call_stack_exhausted);
         }
-        // Fast path: same-instance defined target compiled natively.
+        const inst = self.inst;
         if (callable.* == .defined and callable.defined.inst == inst) {
             const compiled = self.store.getOrCompile(inst.module, self.mem0_usable, callable.defined.idx) catch |err| {
                 self.pending_err = err;
@@ -2130,9 +2197,38 @@ const NativeExecBridge = struct {
                 return c.entry(ctx, slots);
             }
         }
+        const expected = inst.module.funcTypeAt(type_idx).?;
         ctx.call_depth += 1;
         defer ctx.call_depth -= 1;
         return self.invokeViaBridge(ctx, callable, expected.params.len, expected.results.len, slots);
+    }
+
+    fn runtimeResolveIndirect(
+        ctx: *baseline.RuntimeContext,
+        table_idx: u32,
+        type_idx: u32,
+        raw_elem_idx: u64,
+        slots: [*]u64,
+    ) callconv(.c) usize {
+        const self: *NativeExecBridge = @ptrCast(@alignCast(ctx.exec_bridge.?));
+        const callable = self.resolveIndirectCallable(table_idx, type_idx, raw_elem_idx) orelse return 0;
+        const inst = self.inst;
+        if (callable.* == .defined and callable.defined.inst == inst) {
+            const compiled = self.store.getOrCompile(inst.module, self.mem0_usable, callable.defined.idx) catch |err| {
+                self.pending_err = err;
+                return 0;
+            };
+            if (compiled) |c| return @intFromPtr(c.entry);
+        }
+        const expected = inst.module.funcTypeAt(type_idx).?;
+        const rc = self.invokeViaBridge(ctx, callable, expected.params.len, expected.results.len, slots);
+        if (rc == @intFromEnum(baseline.TrapCode.ok)) return 1;
+        if (rc != @intFromEnum(baseline.TrapCode.external_error)) {
+            const trap: baseline.TrapCode = @enumFromInt(rc);
+            self.diag.set(types.Diagnostic.no_offset, "{s}", .{trap.diagnosticMessage()});
+            self.pending_err = error.Trap;
+        }
+        return 0;
     }
 };
 
@@ -2162,10 +2258,27 @@ fn tryRunNativeBaseline(
     }
     defer if (entered_hooks) inst.root_hooks.?.leave(inst.root_hooks.?.ctx, &roots);
 
+    const inline_mem_views = 8;
+    var mem_view_stack: [inline_mem_views]baseline.MemoryView = undefined;
+    var mem_view_heap: ?[]baseline.MemoryView = null;
+    defer if (mem_view_heap) |v| inst.gpa.free(v);
+    const mem_views: []baseline.MemoryView = if (inst.mems.len <= inline_mem_views)
+        mem_view_stack[0..inst.mems.len]
+    else blk: {
+        const alloced = try inst.gpa.alloc(baseline.MemoryView, inst.mems.len);
+        mem_view_heap = alloced;
+        break :blk alloced;
+    };
+    for (inst.mems, 0..) |mem, idx| {
+        const data = mem.bytes();
+        mem_views[idx] = .{ .base = data.ptr, .len = data.len };
+    }
+
     var exec_bridge = NativeExecBridge{
         .inst = inst,
         .store = store,
         .mem0_usable = mem0_usable,
+        .mem_views = mem_views,
         .diag = diag,
         .roots = &roots,
     };
@@ -2209,6 +2322,10 @@ fn tryRunNativeBaseline(
         .memory_fill_fn = NativeExecBridge.runtimeMemoryFill,
         .call_direct_fn = NativeExecBridge.runtimeCallDirect,
         .call_indirect_fn = NativeExecBridge.runtimeCallIndirect,
+        .mem_views = if (mem_views.len > 0) mem_views.ptr else null,
+        .memory_init_fn = NativeExecBridge.runtimeMemoryInit,
+        .data_drop_fn = NativeExecBridge.runtimeDataDrop,
+        .resolve_indirect_fn = NativeExecBridge.runtimeResolveIndirect,
     };
 
     const raw_trap = compiled.entry(&ctx, buf.ptr);
