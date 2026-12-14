@@ -22,6 +22,7 @@
 //! (`src/wasm/exec.zig`), keeping identical `EntryFn` ABI and trap semantics.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const types = @import("types.zig");
 const baseline = @import("baseline.zig");
 const opt_simd = @import("optimize_simd.zig");
@@ -349,6 +350,12 @@ const CheckpointStub = struct {
     resume_target: usize,
 };
 
+/// Whether the live host AArch64 CPU guarantees ARMv8.1-A LSE single-instruction
+/// atomics (`LDADDAL`/`LDCLRAL`/`LDEORAL`/`LDSETAL`/`SWPAL`/`CASAL`). Every
+/// Apple Silicon (`darwin_aarch64`) host unconditionally supports LSE.
+pub const host_has_lse: bool = builtin.cpu.arch == .aarch64 and
+    (builtin.os.tag == .macos or std.Target.aarch64.featureSetHas(builtin.cpu.features, .lse));
+
 const OptCompiler = struct {
     allocator: std.mem.Allocator,
     mod: *const types.Module,
@@ -367,6 +374,7 @@ const OptCompiler = struct {
     mem0_shared: bool,
     frame_slots: u32,
     has_calls: bool,
+    has_lse: bool = false,
     has_loops: bool = false,
     body_start_offset: usize = 0,
 
@@ -4009,14 +4017,27 @@ const OptCompiler = struct {
     }
 };
 
-/// Host-agnostic AArch64 optimizing Wasm codegen (produces raw machine code
-/// without mapping executable memory; safe for offline cross-target AOT).
+/// Host-agnostic AArch64 optimizing Wasm codegen (produces portable ARMv8.0-A
+/// raw machine code without mapping executable memory; safe for offline AOT).
 pub fn compileAArch64Code(
     gpa: std.mem.Allocator,
     mod: *const types.Module,
     mem0_usable: bool,
     def_idx: u32,
     has_calls: bool,
+) OptError!baseline.CompiledCode {
+    return compileAArch64CodeWithLse(gpa, mod, mem0_usable, def_idx, has_calls, false);
+}
+
+/// Host-agnostic AArch64 optimizing Wasm codegen with explicit ARMv8.1-A LSE
+/// hardware atomic selection (`has_lse = true` emits `LDADDAL`/`SWPAL`/`CASAL`).
+pub fn compileAArch64CodeWithLse(
+    gpa: std.mem.Allocator,
+    mod: *const types.Module,
+    mem0_usable: bool,
+    def_idx: u32,
+    has_calls: bool,
+    has_lse: bool,
 ) OptError!baseline.CompiledCode {
     const elig = checkEligibility(mod, mem0_usable, def_idx) orelse return error.Ineligible;
     const fty = mod.funcTypeAt(mod.funcs[def_idx]).?;
@@ -4080,6 +4101,7 @@ pub fn compileAArch64Code(
         .mem0_shared = elig.mem0_shared,
         .frame_slots = min_slots,
         .has_calls = has_calls,
+        .has_lse = has_lse,
     };
     defer compiler.deinit();
     return try compiler.compile();
@@ -4096,7 +4118,7 @@ pub fn compileFunction(
     has_calls: bool,
 ) OptError!CompiledFunc {
     if (!baseline.supported) return error.UnsupportedTarget;
-    var cc = try compileAArch64Code(gpa, mod, mem0_usable, def_idx, has_calls);
+    var cc = try compileAArch64CodeWithLse(gpa, mod, mem0_usable, def_idx, has_calls, host_has_lse);
     defer cc.deinit();
     const memory = executable_memory.Memory.initFromBytes(cc.code) catch |err| switch (err) {
         error.UnsupportedTarget => return error.UnsupportedTarget,
