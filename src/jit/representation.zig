@@ -486,19 +486,31 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
                                         const src_orig = inv_origin[src];
                                         if (src_orig != id) {
                                             all_back_invariant = false;
-                                            // Check inductive numeric update: `phi = phi <arith> num` (or `num <arith> phi`).
-                                            const sn = nodes[src];
-                                            const is_arith = switch (sn.kind) {
-                                                .add, .sub, .mul, .div, .mod => true,
-                                                else => false,
+                                            // Check inductive numeric update tree (up to depth 4):
+                                            // e.g. `sum = (sum + (i * stride + base)) + (base * inv)`.
+                                            const Induct = struct {
+                                                fn ok(
+                                                    ns: []const optimizer.ValueNode,
+                                                    ents: []const ValueEntry,
+                                                    origs: []const optimizer.ValueId,
+                                                    phi_id: optimizer.ValueId,
+                                                    expr: optimizer.ValueId,
+                                                    depth: u8,
+                                                ) bool {
+                                                    if (expr >= ns.len) return false;
+                                                    if (origs[expr] == phi_id or ents[expr].fact.isNumber()) return true;
+                                                    if (depth >= 4) return false;
+                                                    const en = ns[expr];
+                                                    const is_arith = switch (en.kind) {
+                                                        .add, .sub, .mul, .div, .mod => true,
+                                                        else => false,
+                                                    };
+                                                    if (!is_arith) return false;
+                                                    return ok(ns, ents, origs, phi_id, en.lhs, depth + 1) and
+                                                        ok(ns, ents, origs, phi_id, en.rhs, depth + 1);
+                                                }
                                             };
-                                            if (is_arith and sn.lhs < n_nodes and sn.rhs < n_nodes) {
-                                                const lo = inv_origin[sn.lhs];
-                                                const ro = inv_origin[sn.rhs];
-                                                const l_ok = (lo == id) or entries[sn.lhs].fact.isNumber();
-                                                const r_ok = (ro == id) or entries[sn.rhs].fact.isNumber();
-                                                if (!l_ok or !r_ok) all_back_numeric_inductive = false;
-                                            } else {
+                                            if (!Induct.ok(nodes, entries, inv_origin, id, src, 0)) {
                                                 all_back_numeric_inductive = false;
                                             }
                                         }
