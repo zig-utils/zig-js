@@ -7,7 +7,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const program_verification = @import("optimizer_program_verify.zig");
+const ir = @import("optimizer_ir.zig");
+const optimizer_x86_64 = @import("optimizer_x86_64.zig");
 const bc = @import("../bytecode.zig");
 const jit = @import("../jit.zig");
 const optimizer = @import("optimizer.zig");
@@ -25,213 +26,25 @@ const strcell = @import("../strcell.zig");
 const StringCell = strcell.StringCell;
 const moving_safepoint_backedge_interval: u32 = 32;
 
-pub const OperationKind = enum {
-    copy,
-    argument,
-    frame_slot,
-    constant,
-    add,
-    sub,
-    mul,
-    div,
-    mod,
-    lt,
-    le,
-    gt,
-    ge,
-    eq,
-    neq,
-    runtime_operation,
-    runtime_result,
-    runtime_base,
-    branch_predicate,
-};
-
-pub const Operation = struct {
-    kind: OperationKind,
-    destination: u8,
-    block: u32,
-    lhs: u8 = 0,
-    rhs: u8 = 0,
-    immediate: u64 = 0,
-    /// Exact originating bytecode, or null for synthetic edge/register moves.
-    origin: ?u32 = null,
-};
+pub const OperationKind = ir.OperationKind;
+pub const Operation = ir.Operation;
 
 const CopyPair = struct {
     destination: u8,
     source: u8,
 };
 
-pub const BranchSelection = struct {
-    condition: u8,
-    false_result: u8,
-    true_result: u8,
-    false_block: u32,
-    true_block: u32,
-    origin: u32,
-    false_return_origin: u32,
-    true_return_origin: u32,
-    merge_block: ?u32 = null,
-    entry_steps: u12 = 0,
-    false_steps: u12 = 0,
-    true_steps: u12 = 0,
-    merge_steps: u12 = 0,
-    per_arm_steps: bool = false,
-};
-
-pub const SideExitBranch = struct {
-    condition: u8,
-    entry_deopt_index: ?u16 = null,
-    false_deopt_index: u16,
-    true_deopt_index: u16,
-    false_steps: u12,
-    true_steps: u12,
-    backedge_steps: u12 = 0,
-    loop_prefix_steps: u12 = 0,
-    true_block: ?u32 = null,
-    origin: u32,
-};
-
-pub const SideExit = struct {
-    deopt_index: u16,
-    steps: u12,
-};
-
-pub const LoopBranch = struct {
-    entry_block: u32,
-    condition: u8,
-    false_block: u32,
-    true_block: u32,
-    /// Shared join, or null when both arms independently backedge.
-    merge_block: ?u32,
-    /// Emit the shared join in each selected arm. False when the join is the
-    /// next branch entry and therefore executes once after the machine join.
-    emit_merge: bool,
-    terminal: bool,
-    false_steps: u12,
-    true_steps: u12,
-    origin: u32,
-};
-
-pub const LoopExitGuard = struct {
-    entry_block: u32,
-    condition: u8,
-    exit_block: u32,
-    exit_from: u32,
-    exit_on_true: bool,
-    exit_deopt_index: u16 = 0,
-    exit_steps: u12,
-    origin: u32,
-};
-
-pub const LoopLatchGuard = struct {
-    entry_block: u32,
-    condition: u8,
-    latch_block: u32,
-    latch_from: u32,
-    operations_block: u32,
-    backedge_on_true: bool,
-    backedge_steps: u12,
-    origin: u32,
-};
-
-pub const LoopRegionTargetKind = enum(u8) { block, header, exit };
-
-pub const LoopRegionTarget = struct {
-    kind: LoopRegionTargetKind,
-    block: u32,
-    operations_block: u32 = optimizer.Block.none,
-    deopt_index: u16 = 0,
-    moving_safepoint: bool = false,
-    safepoint_deopt_index: u16 = 0,
-};
-
-pub const LoopRegionBlock = struct {
-    block: u32,
-    condition: u8 = 0,
-    successor_count: u8,
-    steps: u12,
-    runtime_steps: u12 = 0,
-    entry_deopt_index: u16 = 0,
-    condition_origin: ?u32 = null,
-    successors: [2]LoopRegionTarget = @splat(.{ .kind = .block, .block = optimizer.Block.none }),
-};
-
-pub const FinallyDispatch = struct {
-    deopt_index: u16,
-    completion_value: u8,
-    completion_kind: u8,
-    steps: u12,
-};
-
-pub const Program = struct {
-    allocator: std.mem.Allocator,
-    operations: []Operation,
-    result: u8,
-    completion_origin: ?u32 = null,
-    branch: ?BranchSelection,
-    side_exit: ?SideExit,
-    side_exit_branch: ?SideExitBranch,
-    finally_dispatch: ?FinallyDispatch = null,
-    loop_exit_guards: []LoopExitGuard = &.{},
-    loop_latch_guards: []LoopLatchGuard = &.{},
-    loop_branches: []LoopBranch = &.{},
-    loop_region_blocks: []LoopRegionBlock = &.{},
-    loop_region_entry_operations_block: u32 = optimizer.Block.none,
-    loop_region_header_steps: u12 = 0,
-    loop_region_header_runtime_steps: u12 = 0,
-    loop_region_dynamic_checks: bool = false,
-    scratch_slots: u8,
-    frame_slots: u32,
-    canonical_locals: bool = false,
-    required_numeric_slots: u64,
-    bytecode_steps: u32,
-    deopt_points: []jit.DeoptPoint,
-    deopt_values: []jit.RecoveryValue,
-    deopt_handlers: []jit.RecoveryHandler,
-    stack_maps: []jit.StackMap,
-    native_operations: []jit.NativeOperationDescriptor = &.{},
-    native_exceptional_targets: []jit.NativeExceptionalTarget = &.{},
-    native_operation_names: []?[]const u8 = &.{},
-    native_property_caches: []jit.NativePropertyCache = &.{},
-    native_call_sites: []bc.CallSiteSpan = &.{},
-    native_evaluation_sites: []bc.EvaluationSiteSpan = &.{},
-    osr: ?*jit.OsrMetadata = null,
-    execution_block: u32 = 0,
-    entry_enabled: bool = true,
-    observe_loop_backedges: bool = false,
-    deterministic_path: bool = false,
-
-    pub fn verify(self: *const Program) program_verification.Error!void {
-        return program_verification.verify(self);
-    }
-
-    fn verifyForTesting(self: *const Program) void {
-        if (builtin.is_test) self.verify() catch |err|
-            std.debug.panic("optimizer native metadata verification failed: {s}", .{@errorName(err)});
-    }
-
-    pub fn deinit(self: *Program) void {
-        self.allocator.free(self.operations);
-        self.allocator.free(self.deopt_points);
-        self.allocator.free(self.deopt_values);
-        self.allocator.free(self.deopt_handlers);
-        self.allocator.free(self.stack_maps);
-        if (self.native_operations.len != 0) self.allocator.free(self.native_operations);
-        if (self.native_exceptional_targets.len != 0) self.allocator.free(self.native_exceptional_targets);
-        if (self.native_operation_names.len != 0) self.allocator.free(self.native_operation_names);
-        if (self.native_property_caches.len != 0) self.allocator.free(self.native_property_caches);
-        if (self.native_call_sites.len != 0) self.allocator.free(self.native_call_sites);
-        if (self.native_evaluation_sites.len != 0) self.allocator.free(self.native_evaluation_sites);
-        if (self.loop_exit_guards.len != 0) self.allocator.free(self.loop_exit_guards);
-        if (self.loop_latch_guards.len != 0) self.allocator.free(self.loop_latch_guards);
-        if (self.loop_branches.len != 0) self.allocator.free(self.loop_branches);
-        if (self.loop_region_blocks.len != 0) self.allocator.free(self.loop_region_blocks);
-        if (self.osr) |metadata| metadata.destroy();
-        self.* = undefined;
-    }
-};
+pub const BranchSelection = ir.BranchSelection;
+pub const SideExitBranch = ir.SideExitBranch;
+pub const SideExit = ir.SideExit;
+pub const LoopBranch = ir.LoopBranch;
+pub const LoopExitGuard = ir.LoopExitGuard;
+pub const LoopLatchGuard = ir.LoopLatchGuard;
+pub const LoopRegionTargetKind = ir.LoopRegionTargetKind;
+pub const LoopRegionTarget = ir.LoopRegionTarget;
+pub const LoopRegionBlock = ir.LoopRegionBlock;
+pub const FinallyDispatch = ir.FinallyDispatch;
+pub const Program = ir.Program;
 
 fn collectNativeCallSites(
     chunk: *const bc.Chunk,
@@ -3841,7 +3654,10 @@ fn compileWithObservability(
         else => return err,
     };
     defer program.deinit();
-    var code = try compileAarch64WithAllocator(&program, native_observability, scratch_allocator);
+    var code = if (builtin.cpu.arch == .x86_64)
+        try optimizer_x86_64.compileWithAllocator(&program, native_observability, scratch_allocator)
+    else
+        try compileAarch64WithAllocator(&program, native_observability, scratch_allocator);
     if (program.canonical_locals) code.canonical_chunk = chunk;
     return code;
 }
@@ -9869,4 +9685,202 @@ test "optimizer canonical frame lowering cleans up every allocation failure" {
         }
     };
     try std.testing.checkAllAllocationFailures(allocationFailureBackingForTesting(), Probe.run, .{});
+}
+
+fn verifierBoxedProgramForTesting(allocator: std.mem.Allocator, caught: bool) !Program {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var chunk = bc.Chunk.init(arena.allocator());
+    chunk.param_count = 1;
+    chunk.local_count = 1;
+    const key = try chunk.addName("value");
+    if (caught) _ = try chunk.emitAB(.push_handler, 6, std.math.maxInt(u32));
+    _ = try chunk.emit(.load_local, 0);
+    _ = try chunk.emit(.get_prop, key);
+    _ = try chunk.emit(.ret, 0);
+    if (caught) {
+        _ = try chunk.emit(.ret_undef, 0);
+        _ = try chunk.emit(.ret_undef, 0);
+        _ = try chunk.emit(.ret, 0);
+    }
+    var plan = try optimizer.build(&chunk, allocator);
+    defer plan.deinit();
+    return lower(&chunk, &plan, allocator);
+}
+
+test "optimizer native metadata verifier rejects invalid dimensions recovery and callback spans" {
+    var program = try verifierBoxedProgramForTesting(std.testing.allocator, false);
+    defer program.deinit();
+    try program.verify();
+    const frame_slots = program.frame_slots;
+    program.frame_slots = 65;
+    try std.testing.expectError(error.InvalidDimensions, program.verify());
+    program.frame_slots = frame_slots;
+    const scratch_slots = program.scratch_slots;
+    program.scratch_slots = 129;
+    try std.testing.expectError(error.InvalidDimensions, program.verify());
+    program.scratch_slots = scratch_slots;
+    const maps = program.stack_maps;
+    program.stack_maps = maps[0 .. maps.len - 1];
+    try std.testing.expectError(error.InvalidStackMap, program.verify());
+    program.stack_maps = maps;
+    const original_point = program.deopt_points[0];
+    program.deopt_points[0].first_value = @intCast(program.deopt_values.len + 1);
+    try std.testing.expectError(error.InvalidRecovery, program.verify());
+    program.deopt_points[0] = original_point;
+    const original_descriptor = program.native_operations[0];
+    program.native_operations[0].first_input = scratch_slots;
+    program.native_operations[0].input_count = 1;
+    try std.testing.expectError(error.InvalidDescriptor, program.verify());
+    program.native_operations[0] = original_descriptor;
+    const original_operation = program.operations[0];
+    program.operations[0].destination = scratch_slots;
+    try std.testing.expectError(error.InvalidOperation, program.verify());
+    program.operations[0] = original_operation;
+    try program.verify();
+}
+
+test "optimizer native metadata verifier roots boxed scratch recovery and callback inputs" {
+    var program = try verifierBoxedProgramForTesting(std.testing.allocator, false);
+    defer program.deinit();
+    var scratch_point: ?usize = null;
+    var scratch_index: u8 = 0;
+    for (program.deopt_points, 0..) |entry, index| {
+        if (entry.kind != .return_) continue;
+        const count: usize = @as(usize, entry.local_count) + entry.stack_count;
+        for (program.deopt_values[entry.first_value .. entry.first_value + count]) |v| {
+            if (v.source != .scratch_slot) continue;
+            scratch_point = index;
+            scratch_index = v.index;
+        }
+    }
+    const index = scratch_point orelse return error.TestUnexpectedResult;
+    const scratch_bit = @as(u128, 1) << @intCast(scratch_index);
+    try std.testing.expect(program.stack_maps[index].scratch_pointer_slots & scratch_bit != 0);
+    const map = program.stack_maps[index];
+    program.stack_maps[index].scratch_pointer_slots &= ~scratch_bit;
+    try std.testing.expectError(error.MissingRoot, program.verify());
+    program.stack_maps[index] = map;
+    const descriptor = program.native_operations[0];
+    const input_map = program.stack_maps[descriptor.deopt_index];
+    program.stack_maps[descriptor.deopt_index].scratch_pointer_slots &= ~(@as(u128, 1) << @intCast(descriptor.first_input));
+    try std.testing.expectError(error.MissingRoot, program.verify());
+    program.stack_maps[descriptor.deopt_index] = input_map;
+    const entry_map = program.stack_maps[0];
+    program.stack_maps[0].frame_pointer_slots = 0;
+    try std.testing.expectError(error.MissingRoot, program.verify());
+    program.stack_maps[0] = entry_map;
+    try program.verify();
+}
+
+test "optimizer native metadata verifier rejects unsafe constants and exceptional target shape" {
+    var program = try verifierBoxedProgramForTesting(std.testing.allocator, true);
+    defer program.deinit();
+    try program.verify();
+    var object: @import("../value.zig").Object = .{};
+    const saved = program.deopt_points[0].accumulator;
+    program.deopt_points[0].accumulator = .{ .source = .constant, .bits = Value.obj(&object).rawBits() };
+    try std.testing.expectError(error.InvalidRecovery, program.verify());
+    program.deopt_points[0].accumulator = saved;
+    const target = program.native_exceptional_targets[0];
+    program.native_exceptional_targets[0].target_stack_depth += 1;
+    try std.testing.expectError(error.InvalidHandler, program.verify());
+    program.native_exceptional_targets[0] = target;
+    const descriptor = program.native_operations[0];
+    program.native_operations[0].deopt_index = @intCast(program.deopt_points.len);
+    try std.testing.expectError(error.InvalidDescriptor, program.verify());
+    program.native_operations[0] = descriptor;
+    try program.verify();
+}
+
+test "optimizer native metadata verifier lowering allocation failures free owned tables" {
+    const Probe = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var program = try verifierBoxedProgramForTesting(allocator, false);
+            defer program.deinit();
+            try program.verify();
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Probe.run, .{});
+}
+
+test "optimizer native metadata verifier rejects OSR imports and control references" {
+    var program = try verifierBoxedProgramForTesting(std.testing.allocator, false);
+    defer program.deinit();
+    const metadata = try jit.OsrMetadata.create(std.testing.allocator, &.{.{
+        .entry_ip = 0,
+        .first_import = 0,
+        .local_count = 1,
+        .stack_count = 0,
+        .accumulator_bits = Value.undef().rawBits(),
+    }}, &.{.{ .source = .frame_slot, .source_index = 0, .destination = 0 }});
+    program.osr = metadata;
+    try program.verify();
+    const entry = metadata.entries[0];
+    metadata.entries[0].first_import = 2;
+    try std.testing.expectError(error.InvalidOsr, program.verify());
+    metadata.entries[0] = entry;
+    const import = metadata.imports[0];
+    metadata.imports[0].destination = program.scratch_slots;
+    try std.testing.expectError(error.InvalidOsr, program.verify());
+    metadata.imports[0] = import;
+    metadata.imports[0].source_index = 1;
+    try std.testing.expectError(error.InvalidOsr, program.verify());
+    metadata.imports[0] = import;
+    const exit = program.side_exit;
+    program.side_exit = .{ .deopt_index = @intCast(program.deopt_points.len), .steps = 1 };
+    try std.testing.expectError(error.InvalidControl, program.verify());
+    program.side_exit = exit;
+    try program.verify();
+}
+
+test "optimizer native metadata verifier validates completed effect continuations" {
+    var program = try verifierBoxedProgramForTesting(std.testing.allocator, false);
+    defer program.deinit();
+    try program.verify();
+    const descriptor = program.native_operations[0];
+    try std.testing.expect(descriptor.continuation_deopt_index != jit.NativeOperationDescriptor.none);
+    program.native_operations[0].continuation_deopt_index = @intCast(program.deopt_points.len);
+    try std.testing.expectError(error.InvalidDescriptor, program.verify());
+    program.native_operations[0] = descriptor;
+    const index = descriptor.continuation_deopt_index;
+    const original = program.deopt_points[index];
+    program.deopt_points[index].exit_ip += 1;
+    try std.testing.expectError(error.InvalidDescriptor, program.verify());
+    program.deopt_points[index] = original;
+    program.deopt_points[index].stack_count -= 1;
+    try std.testing.expectError(error.InvalidDescriptor, program.verify());
+    program.deopt_points[index] = original;
+    program.native_operations[0].continuation_steps = program.bytecode_steps + 1;
+    try std.testing.expectError(error.InvalidDescriptor, program.verify());
+    program.native_operations[0] = descriptor;
+    try program.verify();
+}
+
+test "optimizer native metadata verifier requires exact enumeration transport roots" {
+    for ([_]bc.Op{ .enum_keys, .enum_next }) |op| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var chunk = bc.Chunk.init(arena.allocator());
+        const count: u32 = if (op == .enum_keys) 1 else 3;
+        chunk.param_count = count;
+        chunk.local_count = count;
+        for (0..count) |argument_index| _ = try chunk.emit(.load_local, @intCast(argument_index));
+        _ = try chunk.emit(op, 0);
+        _ = try chunk.emit(.ret, 0);
+        var plan = try optimizer.build(&chunk, std.testing.allocator);
+        defer plan.deinit();
+        var program = try lower(&chunk, &plan, std.testing.allocator);
+        defer program.deinit();
+        const descriptor = program.native_operations[0];
+        const original = program.stack_maps[descriptor.deopt_index];
+        try std.testing.expectEqual(@as(u4, if (op == .enum_keys) 7 else 15), original.operation_result_pointer_slots);
+        program.stack_maps[descriptor.deopt_index].operation_result_pointer_slots &= ~@as(u4, 2);
+        try std.testing.expectError(error.MissingRoot, program.verify());
+        program.stack_maps[descriptor.deopt_index] = original;
+        program.native_operations[0].result_count = 1;
+        try std.testing.expectError(error.InvalidDescriptor, program.verify());
+        program.native_operations[0] = descriptor;
+        try program.verify();
+    }
 }

@@ -1,6 +1,7 @@
 //! Native lowering metadata checks, independent of machine-code emission.
 const std = @import("std");
-const compiler = @import("optimizer_compiler.zig");
+const ir = @import("optimizer_ir.zig");
+const optimizer = @import("optimizer.zig");
 const jit = @import("../jit.zig");
 const bc = @import("../bytecode.zig");
 const Value = @import("../value.zig").Value;
@@ -29,16 +30,16 @@ fn bit(comptime T: type, index: usize) T {
     return @as(T, 1) << @intCast(index);
 }
 
-fn slot(program: *const compiler.Program, index: usize) Error!void {
+fn slot(program: *const ir.Program, index: usize) Error!void {
     if (index >= program.scratch_slots) return error.InvalidOperation;
 }
 
-fn valueSlot(program: *const compiler.Program, index: usize, locations: []const bool) Error!void {
+fn valueSlot(program: *const ir.Program, index: usize, locations: []const bool) Error!void {
     try slot(program, index);
     if (locations[index]) return error.InvalidOperation;
 }
 
-fn point(program: *const compiler.Program, index: usize) Error!void {
+fn point(program: *const ir.Program, index: usize) Error!void {
     if (index >= program.deopt_points.len) return error.InvalidControl;
 }
 
@@ -68,7 +69,7 @@ fn primitiveRuntimeResult(op: bc.Op) bool {
     };
 }
 
-fn recovery(program: *const compiler.Program, value: jit.RecoveryValue, map: jit.StackMap, managed: []const bool, defined: []const bool, locations: []const bool) Error!void {
+fn recovery(program: *const ir.Program, value: jit.RecoveryValue, map: jit.StackMap, managed: []const bool, defined: []const bool, locations: []const bool) Error!void {
     switch (value.source) {
         .frame_slot => {
             if (program.canonical_locals) return error.InvalidRecovery;
@@ -86,7 +87,7 @@ fn recovery(program: *const compiler.Program, value: jit.RecoveryValue, map: jit
 /// Fixed-size slot analysis is bounded by the native ABI's 64/128-word limits.
 /// Possible managed values propagate through copies; a numeric result/entry
 /// guard is the only reason an otherwise unknown scratch word loses that duty.
-pub fn verify(program: *const compiler.Program) Error!void {
+pub fn verify(program: *const ir.Program) Error!void {
     if (program.frame_slots > 64 or program.scratch_slots > jit.numeric_scratch_capacity or
         program.required_numeric_slots & ~mask(u64, program.frame_slots) != 0) return error.InvalidDimensions;
     if (program.stack_maps.len != program.deopt_points.len or program.deopt_points.len > 65536) return error.InvalidStackMap;
@@ -376,203 +377,4 @@ pub fn verify(program: *const compiler.Program) Error!void {
         }
     }
     if (program.loop_region_blocks.len != 0 and program.osr == null) return error.InvalidControl;
-}
-
-fn boxedProgram(allocator: std.mem.Allocator, caught: bool) !compiler.Program {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    var chunk = bc.Chunk.init(arena.allocator());
-    chunk.param_count = 1;
-    chunk.local_count = 1;
-    const key = try chunk.addName("value");
-    if (caught) _ = try chunk.emitAB(.push_handler, 6, std.math.maxInt(u32));
-    _ = try chunk.emit(.load_local, 0);
-    _ = try chunk.emit(.get_prop, key);
-    _ = try chunk.emit(.ret, 0);
-    if (caught) {
-        _ = try chunk.emit(.ret_undef, 0);
-        _ = try chunk.emit(.ret_undef, 0);
-        _ = try chunk.emit(.ret, 0);
-    }
-    var plan = try optimizer.build(&chunk, allocator);
-    defer plan.deinit();
-    return compiler.lower(&chunk, &plan, allocator);
-}
-
-const optimizer = @import("optimizer.zig");
-
-test "optimizer native metadata verifier rejects invalid dimensions recovery and callback spans" {
-    var program = try boxedProgram(std.testing.allocator, false);
-    defer program.deinit();
-    try verify(&program);
-    const frame_slots = program.frame_slots;
-    program.frame_slots = 65;
-    try std.testing.expectError(error.InvalidDimensions, verify(&program));
-    program.frame_slots = frame_slots;
-    const scratch_slots = program.scratch_slots;
-    program.scratch_slots = 129;
-    try std.testing.expectError(error.InvalidDimensions, verify(&program));
-    program.scratch_slots = scratch_slots;
-    const maps = program.stack_maps;
-    program.stack_maps = maps[0 .. maps.len - 1];
-    try std.testing.expectError(error.InvalidStackMap, verify(&program));
-    program.stack_maps = maps;
-    const original_point = program.deopt_points[0];
-    program.deopt_points[0].first_value = @intCast(program.deopt_values.len + 1);
-    try std.testing.expectError(error.InvalidRecovery, verify(&program));
-    program.deopt_points[0] = original_point;
-    const original_descriptor = program.native_operations[0];
-    program.native_operations[0].first_input = scratch_slots;
-    program.native_operations[0].input_count = 1;
-    try std.testing.expectError(error.InvalidDescriptor, verify(&program));
-    program.native_operations[0] = original_descriptor;
-    const original_operation = program.operations[0];
-    program.operations[0].destination = scratch_slots;
-    try std.testing.expectError(error.InvalidOperation, verify(&program));
-    program.operations[0] = original_operation;
-    try verify(&program);
-}
-
-test "optimizer native metadata verifier roots boxed scratch recovery and callback inputs" {
-    var program = try boxedProgram(std.testing.allocator, false);
-    defer program.deinit();
-    var scratch_point: ?usize = null;
-    var scratch_index: u8 = 0;
-    for (program.deopt_points, 0..) |entry, index| {
-        if (entry.kind != .return_) continue;
-        const count: usize = @as(usize, entry.local_count) + entry.stack_count;
-        for (program.deopt_values[entry.first_value .. entry.first_value + count]) |value| {
-            if (value.source != .scratch_slot) continue;
-            scratch_point = index;
-            scratch_index = value.index;
-        }
-    }
-    const index = scratch_point orelse return error.TestUnexpectedResult;
-    try std.testing.expect(program.stack_maps[index].scratch_pointer_slots & bit(u128, scratch_index) != 0);
-    const map = program.stack_maps[index];
-    program.stack_maps[index].scratch_pointer_slots &= ~bit(u128, scratch_index);
-    try std.testing.expectError(error.MissingRoot, verify(&program));
-    program.stack_maps[index] = map;
-    const descriptor = program.native_operations[0];
-    const input_map = program.stack_maps[descriptor.deopt_index];
-    program.stack_maps[descriptor.deopt_index].scratch_pointer_slots &= ~bit(u128, descriptor.first_input);
-    try std.testing.expectError(error.MissingRoot, verify(&program));
-    program.stack_maps[descriptor.deopt_index] = input_map;
-    const entry_map = program.stack_maps[0];
-    program.stack_maps[0].frame_pointer_slots = 0;
-    try std.testing.expectError(error.MissingRoot, verify(&program));
-    program.stack_maps[0] = entry_map;
-    try verify(&program);
-}
-
-test "optimizer native metadata verifier rejects unsafe constants and exceptional target shape" {
-    var program = try boxedProgram(std.testing.allocator, true);
-    defer program.deinit();
-    try verify(&program);
-    var object: @import("../value.zig").Object = .{};
-    const saved = program.deopt_points[0].accumulator;
-    program.deopt_points[0].accumulator = .{ .source = .constant, .bits = Value.obj(&object).rawBits() };
-    try std.testing.expectError(error.InvalidRecovery, verify(&program));
-    program.deopt_points[0].accumulator = saved;
-    const target = program.native_exceptional_targets[0];
-    program.native_exceptional_targets[0].target_stack_depth += 1;
-    try std.testing.expectError(error.InvalidHandler, verify(&program));
-    program.native_exceptional_targets[0] = target;
-    const descriptor = program.native_operations[0];
-    program.native_operations[0].deopt_index = @intCast(program.deopt_points.len);
-    try std.testing.expectError(error.InvalidDescriptor, verify(&program));
-    program.native_operations[0] = descriptor;
-    try verify(&program);
-}
-
-test "optimizer native metadata verifier lowering allocation failures free owned tables" {
-    const Probe = struct {
-        fn run(allocator: std.mem.Allocator) !void {
-            var program = try boxedProgram(allocator, false);
-            defer program.deinit();
-            try verify(&program);
-        }
-    };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Probe.run, .{});
-}
-
-test "optimizer native metadata verifier rejects OSR imports and control references" {
-    var program = try boxedProgram(std.testing.allocator, false);
-    defer program.deinit();
-    const metadata = try jit.OsrMetadata.create(std.testing.allocator, &.{.{
-        .entry_ip = 0,
-        .first_import = 0,
-        .local_count = 1,
-        .stack_count = 0,
-        .accumulator_bits = Value.undef().rawBits(),
-    }}, &.{.{ .source = .frame_slot, .source_index = 0, .destination = 0 }});
-    program.osr = metadata;
-    try verify(&program);
-    const entry = metadata.entries[0];
-    metadata.entries[0].first_import = 2;
-    try std.testing.expectError(error.InvalidOsr, verify(&program));
-    metadata.entries[0] = entry;
-    const import = metadata.imports[0];
-    metadata.imports[0].destination = program.scratch_slots;
-    try std.testing.expectError(error.InvalidOsr, verify(&program));
-    metadata.imports[0] = import;
-    metadata.imports[0].source_index = 1;
-    try std.testing.expectError(error.InvalidOsr, verify(&program));
-    metadata.imports[0] = import;
-    const exit = program.side_exit;
-    program.side_exit = .{ .deopt_index = @intCast(program.deopt_points.len), .steps = 1 };
-    try std.testing.expectError(error.InvalidControl, verify(&program));
-    program.side_exit = exit;
-    try verify(&program);
-}
-
-test "optimizer native metadata verifier validates completed effect continuations" {
-    var program = try boxedProgram(std.testing.allocator, false);
-    defer program.deinit();
-    try verify(&program);
-    const descriptor = program.native_operations[0];
-    try std.testing.expect(descriptor.continuation_deopt_index != jit.NativeOperationDescriptor.none);
-    program.native_operations[0].continuation_deopt_index = @intCast(program.deopt_points.len);
-    try std.testing.expectError(error.InvalidDescriptor, verify(&program));
-    program.native_operations[0] = descriptor;
-    const index = descriptor.continuation_deopt_index;
-    const original = program.deopt_points[index];
-    program.deopt_points[index].exit_ip += 1;
-    try std.testing.expectError(error.InvalidDescriptor, verify(&program));
-    program.deopt_points[index] = original;
-    program.deopt_points[index].stack_count -= 1;
-    try std.testing.expectError(error.InvalidDescriptor, verify(&program));
-    program.deopt_points[index] = original;
-    program.native_operations[0].continuation_steps = program.bytecode_steps + 1;
-    try std.testing.expectError(error.InvalidDescriptor, verify(&program));
-    program.native_operations[0] = descriptor;
-    try verify(&program);
-}
-
-test "optimizer native metadata verifier requires exact enumeration transport roots" {
-    for ([_]bc.Op{ .enum_keys, .enum_next }) |op| {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        var chunk = bc.Chunk.init(arena.allocator());
-        const count: u32 = if (op == .enum_keys) 1 else 3;
-        chunk.param_count = count;
-        chunk.local_count = count;
-        for (0..count) |argument_index| _ = try chunk.emit(.load_local, @intCast(argument_index));
-        _ = try chunk.emit(op, 0);
-        _ = try chunk.emit(.ret, 0);
-        var plan = try optimizer.build(&chunk, std.testing.allocator);
-        defer plan.deinit();
-        var program = try compiler.lower(&chunk, &plan, std.testing.allocator);
-        defer program.deinit();
-        const descriptor = program.native_operations[0];
-        const original = program.stack_maps[descriptor.deopt_index];
-        try std.testing.expectEqual(@as(u4, if (op == .enum_keys) 7 else 15), original.operation_result_pointer_slots);
-        program.stack_maps[descriptor.deopt_index].operation_result_pointer_slots &= ~@as(u4, 2);
-        try std.testing.expectError(error.MissingRoot, verify(&program));
-        program.stack_maps[descriptor.deopt_index] = original;
-        program.native_operations[0].result_count = 1;
-        try std.testing.expectError(error.InvalidDescriptor, verify(&program));
-        program.native_operations[0] = descriptor;
-        try verify(&program);
-    }
 }

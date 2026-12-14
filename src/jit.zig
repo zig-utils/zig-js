@@ -49,6 +49,7 @@ test {
     _ = @import("jit/gdb_jit.zig");
     _ = @import("jit/perf_jitdump.zig");
     _ = @import("jit/compiler_x86_64.zig");
+    _ = @import("jit/optimizer_x86_64.zig");
 }
 
 pub const ExecutableMemoryProfile = executable_memory.Profile;

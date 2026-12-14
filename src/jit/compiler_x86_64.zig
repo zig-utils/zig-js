@@ -849,7 +849,9 @@ pub fn compileNumericCode(
                 try asm_.load64(.rcx, stackMem(slot));
                 try emitIntegerAsNumber(&asm_, .rax, .rcx);
             } else {
-                try asm_.load64(.rax, stackMem(slot));
+                // Canonicalize x86-64 negative qNaN (0xFFF8...) before publishing to GC-scanned scratch.
+                try asm_.loadSd(.xmm0, stackMem(slot));
+                try emitCanonicalNumber(&asm_, .rax, .xmm0);
             }
             try asm_.store64(scratchSlotMem(slot), .rax);
         };
