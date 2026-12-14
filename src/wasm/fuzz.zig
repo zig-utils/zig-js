@@ -25,6 +25,8 @@ const decode = @import("decode.zig");
 const validate = @import("validate.zig");
 const exec = @import("exec.zig");
 const baseline = @import("baseline.zig");
+const baseline_x86_64 = @import("baseline_x86_64.zig");
+const optimize_x86_64 = @import("optimize_x86_64.zig");
 const aot = @import("aot.zig");
 const backend_contract = @import("../jit/backend_contract.zig");
 
@@ -939,14 +941,21 @@ test "wasm 4-tier AOT + x86-64 3-ABI differential fuzz: 40 seeded scalar & multi
         defer decode.destroyModule(alloc, mod);
         try validate.validate(mod, &diag);
 
-        // 1. Offline AOT compile + ZJSB verification across ALL 3 x86-64 ABIs!
+        // 1. Offline AOT compile + ZJSB verification across ALL 3 x86-64 ABIs (both baseline & optimizer)!
         for (x64_abis) |abi| {
-            const x64_zjsb = try aot.compileModule(alloc, mod, .{
+            const x64_base = try aot.compileModule(alloc, mod, .{
                 .target_abi = abi,
                 .enable_optimize = false,
             });
-            defer alloc.free(x64_zjsb);
-            try std.testing.expect(x64_zjsb.len > 64);
+            defer alloc.free(x64_base);
+            try std.testing.expect(x64_base.len > 64);
+
+            const x64_opt = try aot.compileModule(alloc, mod, .{
+                .target_abi = abi,
+                .enable_optimize = true,
+            });
+            defer alloc.free(x64_opt);
+            try std.testing.expect(x64_opt.len > 64);
         }
 
         // 2. Host AOT compile -> ZJSB -> loadIntoInstance -> differential execution vs portable interpreter!
@@ -997,4 +1006,78 @@ test "wasm 4-tier AOT + x86-64 3-ABI differential fuzz: 40 seeded scalar & multi
             try std.testing.expectEqualSlices(u8, im.bytes()[0..cmp_len], am.bytes()[0..cmp_len]);
         }
     }
+}
+
+test "wasm x86-64 3-ABI fuzz: 60 seeded scalar, multi-memory64, atomic & SIMD128 programs across baseline, optimizer & ZJSB AOT (#491 / #1197)" {
+    const alloc = std.testing.allocator;
+    const x64_abis = [_]backend_contract.TargetAbi{
+        .linux_x86_64,
+        .darwin_x86_64,
+        .windows_x86_64,
+    };
+
+    var total_base_funcs: usize = 0;
+    var total_opt_funcs: usize = 0;
+
+    for (0..60) |seed| {
+        const kind = seed % 4;
+        const bytes = switch (kind) {
+            0 => try buildScalarModule(alloc, 0x8664_0000 + seed),
+            1 => try buildMultiMem64Module(alloc, 0x8664_1000 + seed),
+            2 => try buildAtomicModule(alloc, 0x8664_2000 + seed),
+            else => try buildSimdModule(alloc, 0x8664_3000 + seed),
+        };
+        defer alloc.free(bytes);
+
+        const features: types.Features = switch (kind) {
+            0 => .{ .tail_calls = true, .nontrapping_float_to_int = true, .sign_extension_ops = true },
+            1 => .{ .bulk_memory = true, .multi_memory = true, .memory64 = true, .threads = true },
+            2 => .{ .threads = true },
+            else => .{ .fixed_width_simd = true, .relaxed_simd = true, .reference_types = true },
+        };
+
+        var diag = types.Diagnostic{};
+        const mod = try decode.decodeWithFeatures(alloc, bytes, features, &diag);
+        defer decode.destroyModule(alloc, mod);
+        try validate.validate(mod, &diag);
+
+        // mem0 is usable iff mem0 exists, is 32-bit, and is unshared.
+        const mem0_usable = mod.mems.len > 0 and mod.mems[0].address == .i32 and !mod.mems[0].shared;
+        const opt_expected = kind != 3; // SIMD128 runs via baseline_x86_64_simd; scalar/mem64/atomic optimize 100%!
+
+        for (x64_abis) |abi| {
+            const mits: backend_contract.MitigationPolicy = if (abi == .linux_x86_64) .{ .x86_cet_ibt = true } else .{};
+            for (0..mod.funcs.len) |def_idx| {
+                var base_cc = try baseline_x86_64.compileCode(alloc, mod, mem0_usable, @intCast(def_idx), true, abi, mits);
+                defer base_cc.deinit();
+                try base_cc.envelope().verify();
+                if (abi == .linux_x86_64) {
+                    try std.testing.expect(std.mem.startsWith(u8, base_cc.code, &.{ 0xf3, 0x0f, 0x1e, 0xfa }));
+                }
+                total_base_funcs += 1;
+
+                if (opt_expected) {
+                    var opt_cc = try optimize_x86_64.compileCode(alloc, mod, mem0_usable, @intCast(def_idx), true, abi, mits);
+                    defer opt_cc.deinit();
+                    try opt_cc.envelope().verify();
+                    if (abi == .linux_x86_64) {
+                        try std.testing.expect(std.mem.startsWith(u8, opt_cc.code, &.{ 0xf3, 0x0f, 0x1e, 0xfa }));
+                    }
+                    total_opt_funcs += 1;
+                }
+            }
+
+            // Deterministic ZJSB .wasm_aot round-trip across all 3 ABIs on every 5th seed.
+            if (seed % 5 == 0) {
+                const z1 = try aot.compileModule(alloc, mod, .{ .target_abi = abi, .enable_optimize = true });
+                defer alloc.free(z1);
+                const z2 = try aot.compileModule(alloc, mod, .{ .target_abi = abi, .enable_optimize = true });
+                defer alloc.free(z2);
+                try std.testing.expectEqualSlices(u8, z1, z2);
+            }
+        }
+    }
+
+    try std.testing.expect(total_base_funcs >= 180);
+    try std.testing.expect(total_opt_funcs >= 135);
 }
