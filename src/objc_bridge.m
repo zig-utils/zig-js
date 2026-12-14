@@ -470,6 +470,104 @@ static JSValue *ZJSValueFromFFIReturn(JSContext *context, const char *rawType,
     return nil;
 }
 
+static void ZJSPrepareFFIArgumentByPlan(JSValue *value, ZJSNativeKind kind, uint8_t typeChar,
+                                        ZJSNativeStorage *storage,
+                                        NSMutableArray *retainedObjects)
+{
+    switch (typeChar) {
+    case 'c': storage->sint8 = (int8_t)value.toInt32; return;
+    case 'C': storage->uint8 = (uint8_t)value.toUInt32; return;
+    case 's': storage->sint16 = (int16_t)value.toInt32; return;
+    case 'S': storage->uint16 = (uint16_t)value.toUInt32; return;
+    case 'i': storage->sint32 = value.toInt32; return;
+    case 'I': storage->uint32 = value.toUInt32; return;
+    case 'l':
+    case 'q': storage->sint64 = value.toInt64; return;
+    case 'L':
+    case 'Q': storage->uint64 = value.toUInt64; return;
+    case 'f': storage->float32 = (float)value.toDouble; return;
+    case 'd': storage->float64 = value.toDouble; return;
+    case 'B': storage->uint8 = value.toBool; return;
+    case '@':
+    case '#': {
+        id object = value.toObject;
+        if (object)
+            [retainedObjects addObject:object];
+        storage->pointer = (__bridge void *)object;
+        return;
+    }
+    case ':': {
+        NSString *selectorName = value.toString;
+        storage->pointer = NSSelectorFromString(selectorName);
+        return;
+    }
+    case '^':
+        storage->pointer = (void *)(uintptr_t)value.toUInt64;
+        return;
+    case '*': {
+        NSString *string = value.toString;
+        if (string)
+            [retainedObjects addObject:string];
+        storage->pointer = (void *)string.UTF8String;
+        return;
+    }
+    case '{':
+        switch (kind) {
+        case ZJSNativePoint: storage->point = value.toPoint; return;
+        case ZJSNativeSize: storage->size = value.toSize; return;
+        case ZJSNativeRect: storage->rect = value.toRect; return;
+        case ZJSNativeRange: storage->range = value.toRange; return;
+        default: break;
+        }
+        break;
+    }
+    [NSException raise:NSInvalidArgumentException
+                format:@"Unsupported Objective-C block argument encoding %c", typeChar];
+}
+
+static JSValue *ZJSValueFromFFIReturnByPlan(JSContext *context, ZJSNativeKind kind, uint8_t typeChar,
+                                            const ZJSNativeStorage *storage)
+{
+    switch (typeChar) {
+    case 'v': return [JSValue valueWithUndefinedInContext:context];
+    case 'c': return [JSValue valueWithInt32:storage->sint8 inContext:context];
+    case 'C': return [JSValue valueWithUInt32:storage->uint8 inContext:context];
+    case 's': return [JSValue valueWithInt32:storage->sint16 inContext:context];
+    case 'S': return [JSValue valueWithUInt32:storage->uint16 inContext:context];
+    case 'i': return [JSValue valueWithInt32:storage->sint32 inContext:context];
+    case 'I': return [JSValue valueWithUInt32:storage->uint32 inContext:context];
+    case 'l':
+    case 'q': return [JSValue valueWithDouble:(double)storage->sint64 inContext:context];
+    case 'L':
+    case 'Q': return [JSValue valueWithDouble:(double)storage->uint64 inContext:context];
+    case 'f': return [JSValue valueWithDouble:storage->float32 inContext:context];
+    case 'd': return [JSValue valueWithDouble:storage->float64 inContext:context];
+    case 'B': return [JSValue valueWithBool:storage->uint8 inContext:context];
+    case '@':
+    case '#': return [JSValue valueWithObject:(__bridge id)storage->pointer inContext:context];
+    case ':': return [JSValue valueWithObject:NSStringFromSelector((SEL)storage->pointer)
+                                     inContext:context];
+    case '^': return [JSValue valueWithDouble:(double)(uintptr_t)storage->pointer
+                                     inContext:context];
+    case '*': return [JSValue valueWithObject:storage->pointer
+                         ? [NSString stringWithUTF8String:storage->pointer]
+                         : nil
+                                     inContext:context];
+    case '{':
+        switch (kind) {
+        case ZJSNativePoint: return [JSValue valueWithPoint:storage->point inContext:context];
+        case ZJSNativeSize: return [JSValue valueWithSize:storage->size inContext:context];
+        case ZJSNativeRect: return [JSValue valueWithRect:storage->rect inContext:context];
+        case ZJSNativeRange: return [JSValue valueWithRange:storage->range inContext:context];
+        default: break;
+        }
+        break;
+    }
+    [NSException raise:NSInvalidArgumentException
+                format:@"Unsupported Objective-C block return encoding %c", typeChar];
+    return nil;
+}
+
 static JSValueRef ZJSBlockCall(JSContextRef contextRef, JSObjectRef functionRef,
                                JSObjectRef thisRef, size_t argumentCount,
                                const JSValueRef arguments[], JSValueRef *exception)
@@ -482,21 +580,27 @@ static JSValueRef ZJSBlockCall(JSContextRef contextRef, JSObjectRef functionRef,
     if (!signatureText)
         return NULL;
 
-    NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:signatureText];
-    NSUInteger nativeCount = signature.numberOfArguments;
+    // Fast path (#1273): owned zero-Foundation signature parser + bounded 64-slot
+    // plan cache avoids per-call NSMethodSignature heap allocation and strcmp
+    // classification for <= 16 argument blocks, falling back cleanly otherwise.
+    ZJSNativeSignaturePlan cachedPlan;
+    BOOL useCachedPlan = (ZJSObjCParseSignature(signatureText, &cachedPlan) == ZJSNativeCallOK);
+    NSMethodSignature *signature = useCachedPlan
+        ? nil
+        : [NSMethodSignature signatureWithObjCTypes:signatureText];
+    NSUInteger nativeCount = useCachedPlan ? cachedPlan.argumentCount : signature.numberOfArguments;
     if (nativeCount > (SIZE_MAX - 16) / (64 + sizeof(ZJSNativeArgument)))
         return NULL;
     size_t scratchCapacity = nativeCount * 64 + 16;
-    ZJSNativeArgument stackArguments[8];
-    _Alignas(16) uint8_t stackScratch[8 * 64 + 16];
-    BOOL heapAllocated = nativeCount > 8;
+    ZJSNativeArgument stackArguments[16];
+    _Alignas(16) uint8_t stackScratch[16 * 64 + 16];
+    BOOL heapAllocated = nativeCount > 16;
     ZJSNativeArgument *nativeArguments = NULL;
     void *scratch = NULL;
     if (!heapAllocated) {
         if (ZJSBridgeShouldFail())
             return NULL;
         memset(stackArguments, 0, nativeCount * sizeof(ZJSNativeArgument));
-        memset(stackScratch, 0, scratchCapacity);
         nativeArguments = stackArguments;
         scratch = stackScratch;
     } else {
@@ -507,7 +611,9 @@ static JSValueRef ZJSBlockCall(JSContextRef contextRef, JSObjectRef functionRef,
         scratch = nativeArguments + nativeCount;
     }
 
-    NSMutableArray *retainedObjects = [NSMutableArray array];
+    NSMutableArray *retainedObjects = (!useCachedPlan || cachedPlan.needsRetainedObjects)
+        ? [NSMutableArray array]
+        : nil;
     NSMutableArray<JSValue *> *callbackArguments = [NSMutableArray array];
     JSValue *previousException = context.exception;
     ZJSCallbackState *previousState = ZJSCurrentCallbackState();
@@ -516,22 +622,36 @@ static JSValueRef ZJSBlockCall(JSContextRef contextRef, JSObjectRef functionRef,
     @try {
         nativeArguments[0].kind = ZJSNativePointer;
         nativeArguments[0].value.pointer = (__bridge void *)block;
-        for (NSUInteger index = 1; index < nativeCount; ++index) {
-            JSValue *value = index - 1 < argumentCount
-                ? [JSValue valueWithJSValueRef:arguments[index - 1] inContext:context]
-                : [JSValue valueWithUndefinedInContext:context];
-            [callbackArguments addObject:value];
-            const char *type = [signature getArgumentTypeAtIndex:index];
-            if (!ZJSNativeKindForType(type, &nativeArguments[index].kind))
-                [NSException raise:NSInvalidArgumentException
-                            format:@"Unsupported Objective-C block argument encoding %s", type];
-            ZJSPrepareFFIArgument(value, type, &nativeArguments[index].value, retainedObjects);
-        }
         ZJSNativeKind returnKind;
-        if (!ZJSNativeKindForType(signature.methodReturnType, &returnKind))
-            [NSException raise:NSInvalidArgumentException
-                        format:@"Unsupported Objective-C block return encoding %s",
-                               signature.methodReturnType];
+        if (useCachedPlan) {
+            for (NSUInteger index = 1; index < nativeCount; ++index) {
+                JSValue *value = index - 1 < argumentCount
+                    ? [JSValue valueWithJSValueRef:arguments[index - 1] inContext:context]
+                    : [JSValue valueWithUndefinedInContext:context];
+                [callbackArguments addObject:value];
+                nativeArguments[index].kind = cachedPlan.argKinds[index];
+                ZJSPrepareFFIArgumentByPlan(value, cachedPlan.argKinds[index],
+                                            cachedPlan.argTypeChars[index],
+                                            &nativeArguments[index].value, retainedObjects);
+            }
+            returnKind = cachedPlan.returnKind;
+        } else {
+            for (NSUInteger index = 1; index < nativeCount; ++index) {
+                JSValue *value = index - 1 < argumentCount
+                    ? [JSValue valueWithJSValueRef:arguments[index - 1] inContext:context]
+                    : [JSValue valueWithUndefinedInContext:context];
+                [callbackArguments addObject:value];
+                const char *type = [signature getArgumentTypeAtIndex:index];
+                if (!ZJSNativeKindForType(type, &nativeArguments[index].kind))
+                    [NSException raise:NSInvalidArgumentException
+                                format:@"Unsupported Objective-C block argument encoding %s", type];
+                ZJSPrepareFFIArgument(value, type, &nativeArguments[index].value, retainedObjects);
+            }
+            if (!ZJSNativeKindForType(signature.methodReturnType, &returnKind))
+                [NSException raise:NSInvalidArgumentException
+                            format:@"Unsupported Objective-C block return encoding %s",
+                                   signature.methodReturnType];
+        }
 
         ZJSCallbackState *callbackState = [ZJSCallbackState new];
         callbackState.context = context;
@@ -562,8 +682,10 @@ static JSValueRef ZJSBlockCall(JSContextRef contextRef, JSObjectRef functionRef,
             if (exception)
                 *exception = context.exception.JSValueRef;
         } else {
-            result = ZJSValueFromFFIReturn(context, signature.methodReturnType,
-                                           &returnStorage);
+            result = useCachedPlan
+                ? ZJSValueFromFFIReturnByPlan(context, cachedPlan.returnKind,
+                                              cachedPlan.returnTypeChar, &returnStorage)
+                : ZJSValueFromFFIReturn(context, signature.methodReturnType, &returnStorage);
         }
     } @catch (NSException *nativeException) {
         JSValue *error = [JSValue valueWithNewErrorFromMessage:nativeException.reason

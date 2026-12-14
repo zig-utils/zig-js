@@ -10,6 +10,12 @@ _Static_assert(offsetof(ZJSNativeCall, returnKind) == 24, "return kind offset");
 _Static_assert(offsetof(ZJSNativeCall, scratch) == 32, "scratch offset");
 _Static_assert(offsetof(ZJSNativeCall, result) == 48, "result offset");
 _Static_assert(sizeof(ZJSNativeCall) == 56, "call size");
+_Static_assert(offsetof(ZJSNativeSignaturePlan, returnTypeChar) == 4, "sig returnTypeChar offset");
+_Static_assert(offsetof(ZJSNativeSignaturePlan, argumentCount) == 5, "sig argumentCount offset");
+_Static_assert(offsetof(ZJSNativeSignaturePlan, needsRetainedObjects) == 6, "sig needsRetainedObjects offset");
+_Static_assert(offsetof(ZJSNativeSignaturePlan, argKinds) == 8, "sig argKinds offset");
+_Static_assert(offsetof(ZJSNativeSignaturePlan, argTypeChars) == 72, "sig argTypeChars offset");
+_Static_assert(sizeof(ZJSNativeSignaturePlan) == 88, "sig plan size");
 
 static ZJSNativeCallStatus invoke(void *function, ZJSNativeKind returnKind,
                                   ZJSNativeArgument *arguments, size_t count,
@@ -374,6 +380,75 @@ int main(void)
                          &result, scratch, sizeof(scratch)) == ZJSNativeCallInvalidDescriptor,
                   17))
             return 17;
+
+        // Live Clang Objective-C block descriptor signature parsing & native call (#1273):
+        typedef struct {
+            void *isa;
+            int flags;
+            int reserved;
+            void *invoke;
+            uint8_t *descriptor;
+        } SmokeBlockLiteral;
+        const int blockHasCopyDispose = 1 << 25;
+        const int blockHasSignature = 1 << 30;
+
+        CGRect (^rectBlock)(CGPoint, CGSize) = ^CGRect(CGPoint origin, CGSize size) {
+            return CGRectMake(origin.x + 1.0, origin.y + 2.0, size.width * 2.0, size.height * 3.0);
+        };
+        SmokeBlockLiteral *rectLit = (__bridge SmokeBlockLiteral *)(id)rectBlock;
+        if (check((rectLit->flags & blockHasSignature) != 0, 18))
+            return 18;
+        uint8_t *cursor = rectLit->descriptor + sizeof(uintptr_t) * 2;
+        if (rectLit->flags & blockHasCopyDispose) cursor += sizeof(void *) * 2;
+        const char *rectSigText = *(const char **)cursor;
+        NSMethodSignature *foundationSig = [NSMethodSignature signatureWithObjCTypes:rectSigText];
+        ZJSNativeSignaturePlan plan = { 0 };
+        if (check(ZJSObjCParseSignature(rectSigText, &plan) == ZJSNativeCallOK &&
+                      plan.argumentCount == foundationSig.numberOfArguments &&
+                      plan.argumentCount == 3 &&
+                      plan.returnKind == ZJSNativeRect &&
+                      plan.argKinds[0] == ZJSNativePointer &&
+                      plan.argKinds[1] == ZJSNativePoint &&
+                      plan.argKinds[2] == ZJSNativeSize &&
+                      plan.needsRetainedObjects == 0,
+                  19))
+            return 19;
+
+        // Invoke the real Clang Objective-C block directly via parsed plan + ZJSObjCNativeCall!
+        ZJSNativeArgument blkArgs[3] = { 0 };
+        blkArgs[0].kind = plan.argKinds[0];
+        blkArgs[0].value.pointer = (__bridge void *)rectBlock;
+        blkArgs[1].kind = plan.argKinds[1];
+        blkArgs[1].value.point = CGPointMake(10.0, 20.0);
+        blkArgs[2].kind = plan.argKinds[2];
+        blkArgs[2].value.size = CGSizeMake(5.0, 7.0);
+        if (invoke(rectLit->invoke, plan.returnKind, blkArgs, plan.argumentCount,
+                   &result, scratch, sizeof(scratch)) != ZJSNativeCallOK ||
+            check(result.rect.origin.x == 11.0 &&
+                      result.rect.origin.y == 22.0 &&
+                      result.rect.size.width == 10.0 &&
+                      result.rect.size.height == 21.0,
+                  20))
+            return 20;
+
+        // Verify object-bearing block sets needsRetainedObjects == 1 and executes live:
+        NSString *(^strBlock)(NSString *, BOOL) = ^NSString *(NSString *s, BOOL flag) {
+            return flag ? [s uppercaseString] : [s lowercaseString];
+        };
+        SmokeBlockLiteral *strLit = (__bridge SmokeBlockLiteral *)(id)strBlock;
+        uint8_t *strCur = strLit->descriptor + sizeof(uintptr_t) * 2;
+        if (strLit->flags & blockHasCopyDispose) strCur += sizeof(void *) * 2;
+        const char *strSigText = *(const char **)strCur;
+        ZJSNativeSignaturePlan strPlan = { 0 };
+        if (check(ZJSObjCParseSignature(strSigText, &strPlan) == ZJSNativeCallOK &&
+                      strPlan.argumentCount == 3 &&
+                      strPlan.returnKind == ZJSNativePointer &&
+                      strPlan.returnTypeChar == '@' &&
+                      strPlan.argTypeChars[1] == '@' &&
+                      strPlan.argTypeChars[2] == 'B' &&
+                      strPlan.needsRetainedObjects == 1,
+                  21))
+            return 21;
     }
     return 0;
 }

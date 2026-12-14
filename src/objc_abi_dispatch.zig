@@ -473,3 +473,438 @@ test "objc_abi_dispatch: fail-closed validation rejects out-of-range Kind enums 
     try std.testing.expect(parseKind(999) == null);
     try std.testing.expect(parseKind(@intFromEnum(Kind.range)) == .range);
 }
+
+// ===========================================================================
+// Owned Objective-C Type-Encoding Parser & Bounded 64-Slot Plan Cache (#1273)
+// ===========================================================================
+
+pub const max_signature_args: usize = 16;
+
+pub const SignaturePlan = extern struct {
+    return_kind: u32 = 0,
+    return_type_char: u8 = 0,
+    argument_count: u8 = 0,
+    needs_retained_objects: u8 = 0,
+    _reserved: u8 = 0,
+    arg_kinds: [max_signature_args]u32 = @splat(0),
+    arg_type_chars: [max_signature_args]u8 = @splat(0),
+};
+
+comptime {
+    if (@offsetOf(SignaturePlan, "return_type_char") != 4 or
+        @offsetOf(SignaturePlan, "argument_count") != 5 or
+        @offsetOf(SignaturePlan, "needs_retained_objects") != 6 or
+        @offsetOf(SignaturePlan, "arg_kinds") != 8 or
+        @offsetOf(SignaturePlan, "arg_type_chars") != 72 or
+        @sizeOf(SignaturePlan) != 88)
+        @compileError("Objective-C SignaturePlan ABI drift");
+}
+
+fn isTypeQualifier(c: u8) bool {
+    return switch (c) {
+        'r', 'n', 'N', 'o', 'O', 'R', 'V', 'A' => true,
+        else => false,
+    };
+}
+
+fn skipQualifiers(s: []const u8, pos: *usize) void {
+    while (pos.* < s.len and isTypeQualifier(s[pos.*])) : (pos.* += 1) {}
+}
+
+fn skipDigits(s: []const u8, pos: *usize) void {
+    while (pos.* < s.len and s[pos.*] >= '0' and s[pos.*] <= '9') : (pos.* += 1) {}
+}
+
+fn skipQuoted(s: []const u8, pos: *usize) bool {
+    if (pos.* >= s.len or s[pos.*] != '"') return false;
+    pos.* += 1;
+    while (pos.* < s.len) : (pos.* += 1) {
+        if (s[pos.*] == '"') {
+            pos.* += 1;
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Skip a balanced `{...}` or `(...)` or `[...]` encoding cleanly.
+fn skipBalanced(s: []const u8, pos: *usize, open: u8, close: u8, depth: u8) bool {
+    if (depth > 8 or pos.* >= s.len or s[pos.*] != open) return false;
+    var level: usize = 0;
+    while (pos.* < s.len) {
+        const c = s[pos.*];
+        if (c == '"') {
+            if (!skipQuoted(s, pos)) return false;
+            continue;
+        }
+        pos.* += 1;
+        if (c == open) {
+            level += 1;
+        } else if (c == close) {
+            level -= 1;
+            if (level == 0) return true;
+        }
+    }
+    return false;
+}
+
+/// Skip any syntactically well-formed pointee type after `^` (bounded depth).
+fn skipPointeeType(s: []const u8, pos: *usize, depth: u8) bool {
+    if (depth > 8) return false;
+    skipQualifiers(s, pos);
+    if (pos.* >= s.len) return false;
+    const c = s[pos.*];
+    switch (c) {
+        'v', 'c', 'C', 's', 'S', 'i', 'I', 'l', 'L', 'q', 'Q', 'f', 'd', 'B', '#', ':', '*', '?' => {
+            pos.* += 1;
+            return true;
+        },
+        '@' => {
+            pos.* += 1;
+            if (pos.* < s.len and s[pos.*] == '?') {
+                pos.* += 1;
+            } else if (pos.* < s.len and s[pos.*] == '"') {
+                if (!skipQuoted(s, pos)) return false;
+            }
+            return true;
+        },
+        '^' => {
+            pos.* += 1;
+            return skipPointeeType(s, pos, depth + 1);
+        },
+        '{' => return skipBalanced(s, pos, '{', '}', depth + 1),
+        '(' => return skipBalanced(s, pos, '(', ')', depth + 1),
+        '[' => return skipBalanced(s, pos, '[', ']', depth + 1),
+        else => return false,
+    }
+}
+
+fn matchFieldType(body: []const u8, pos: *usize, expected: u8) bool {
+    if (pos.* < body.len and body[pos.*] == '"') {
+        if (!skipQuoted(body, pos)) return false;
+    }
+    skipQualifiers(body, pos);
+    if (pos.* >= body.len or body[pos.*] != expected) return false;
+    pos.* += 1;
+    return true;
+}
+
+fn matchTwoFieldStruct(body: []const u8, f0: u8, f1: u8) bool {
+    var pos: usize = 0;
+    if (!matchFieldType(body, &pos, f0)) return false;
+    if (!matchFieldType(body, &pos, f1)) return false;
+    return pos == body.len;
+}
+
+fn classifyStructEncoding(raw: []const u8) ?Kind {
+    if (raw.len < 4 or raw[0] != '{' or raw[raw.len - 1] != '}') return null;
+    const inner = raw[1 .. raw.len - 1];
+    const eq_idx = std.mem.indexOfScalar(u8, inner, '=') orelse return null;
+    const name = inner[0..eq_idx];
+    const body = inner[eq_idx + 1 ..];
+
+    if (std.mem.eql(u8, name, "CGPoint") or std.mem.eql(u8, name, "_CGPoint")) {
+        return if (matchTwoFieldStruct(body, 'd', 'd')) .point else null;
+    }
+    if (std.mem.eql(u8, name, "CGSize") or std.mem.eql(u8, name, "_CGSize")) {
+        return if (matchTwoFieldStruct(body, 'd', 'd')) .size else null;
+    }
+    if (std.mem.eql(u8, name, "_NSRange") or std.mem.eql(u8, name, "NSRange")) {
+        return if (matchTwoFieldStruct(body, 'Q', 'Q')) .range else null;
+    }
+    if (std.mem.eql(u8, name, "CGRect") or std.mem.eql(u8, name, "_CGRect")) {
+        // Expect two nested structs: CGPoint + CGSize (with optional field names).
+        var pos: usize = 0;
+        if (pos < body.len and body[pos] == '"') {
+            if (!skipQuoted(body, &pos)) return null;
+        }
+        const s0_start = pos;
+        if (!skipBalanced(body, &pos, '{', '}', 0)) return null;
+        if (classifyStructEncoding(body[s0_start..pos]) != .point) return null;
+
+        if (pos < body.len and body[pos] == '"') {
+            if (!skipQuoted(body, &pos)) return null;
+        }
+        const s1_start = pos;
+        if (!skipBalanced(body, &pos, '{', '}', 0)) return null;
+        if (classifyStructEncoding(body[s1_start..pos]) != .size) return null;
+
+        return if (pos == body.len) .rect else null;
+    }
+    return null;
+}
+
+const ParsedType = struct {
+    kind: Kind,
+    type_char: u8,
+};
+
+fn parseOneType(s: []const u8, pos: *usize, allow_void: bool) ?ParsedType {
+    skipQualifiers(s, pos);
+    if (pos.* >= s.len) return null;
+    const c = s[pos.*];
+    switch (c) {
+        'v' => {
+            if (!allow_void) return null;
+            pos.* += 1;
+            return .{ .kind = .void, .type_char = 'v' };
+        },
+        'c' => {
+            pos.* += 1;
+            return .{ .kind = .sint8, .type_char = 'c' };
+        },
+        'C' => {
+            pos.* += 1;
+            return .{ .kind = .uint8, .type_char = 'C' };
+        },
+        's' => {
+            pos.* += 1;
+            return .{ .kind = .sint16, .type_char = 's' };
+        },
+        'S' => {
+            pos.* += 1;
+            return .{ .kind = .uint16, .type_char = 'S' };
+        },
+        'i' => {
+            pos.* += 1;
+            return .{ .kind = .sint32, .type_char = 'i' };
+        },
+        'I' => {
+            pos.* += 1;
+            return .{ .kind = .uint32, .type_char = 'I' };
+        },
+        'l' => {
+            pos.* += 1;
+            return .{ .kind = if (@sizeOf(c_long) == 8) .sint64 else .sint32, .type_char = 'l' };
+        },
+        'L' => {
+            pos.* += 1;
+            return .{ .kind = if (@sizeOf(c_ulong) == 8) .uint64 else .uint32, .type_char = 'L' };
+        },
+        'q' => {
+            pos.* += 1;
+            return .{ .kind = .sint64, .type_char = 'q' };
+        },
+        'Q' => {
+            pos.* += 1;
+            return .{ .kind = .uint64, .type_char = 'Q' };
+        },
+        'f' => {
+            pos.* += 1;
+            return .{ .kind = .float, .type_char = 'f' };
+        },
+        'd' => {
+            pos.* += 1;
+            return .{ .kind = .double, .type_char = 'd' };
+        },
+        'B' => {
+            pos.* += 1;
+            return .{ .kind = .uint8, .type_char = 'B' };
+        },
+        '@' => {
+            pos.* += 1;
+            if (pos.* < s.len and s[pos.*] == '?') {
+                pos.* += 1;
+            } else if (pos.* < s.len and s[pos.*] == '"') {
+                if (!skipQuoted(s, pos)) return null;
+            }
+            return .{ .kind = .pointer, .type_char = '@' };
+        },
+        '#' => {
+            pos.* += 1;
+            return .{ .kind = .pointer, .type_char = '#' };
+        },
+        ':' => {
+            pos.* += 1;
+            return .{ .kind = .pointer, .type_char = ':' };
+        },
+        '*' => {
+            pos.* += 1;
+            return .{ .kind = .pointer, .type_char = '*' };
+        },
+        '^' => {
+            pos.* += 1;
+            if (!skipPointeeType(s, pos, 0)) return null;
+            return .{ .kind = .pointer, .type_char = '^' };
+        },
+        '{' => {
+            const start = pos.*;
+            if (!skipBalanced(s, pos, '{', '}', 0)) return null;
+            const k = classifyStructEncoding(s[start..pos.*]) orelse return null;
+            return .{ .kind = k, .type_char = '{' };
+        },
+        else => return null,
+    }
+}
+
+pub fn parseSignatureSlice(encoding: []const u8) ?SignaturePlan {
+    if (encoding.len == 0) return null;
+    var pos: usize = 0;
+    const ret = parseOneType(encoding, &pos, true) orelse return null;
+    skipDigits(encoding, &pos);
+
+    var plan = SignaturePlan{
+        .return_kind = @intFromEnum(ret.kind),
+        .return_type_char = ret.type_char,
+    };
+    var count: usize = 0;
+    var needs_retain: bool = false;
+    while (pos < encoding.len) {
+        if (count >= max_signature_args) return null;
+        const arg = parseOneType(encoding, &pos, false) orelse return null;
+        skipDigits(encoding, &pos);
+        plan.arg_kinds[count] = @intFromEnum(arg.kind);
+        plan.arg_type_chars[count] = arg.type_char;
+        if (count >= 1 and (arg.type_char == '@' or arg.type_char == '#' or arg.type_char == '*')) {
+            needs_retain = true;
+        }
+        count += 1;
+    }
+    if (count == 0) return null;
+    plan.argument_count = @intCast(count);
+    plan.needs_retained_objects = if (needs_retain) 1 else 0;
+    return plan;
+}
+
+const signature_cache_slots: usize = 64;
+const signature_cache_max_key_bytes: usize = 128;
+
+const SignatureCacheSlot = struct {
+    lock: std.atomic.Mutex align(std.atomic.cache_line) = .unlocked,
+    valid: bool = false,
+    key_len: u8 = 0,
+    key_bytes: [signature_cache_max_key_bytes]u8 = @splat(0),
+    plan: SignaturePlan = .{},
+};
+
+var signature_cache: [signature_cache_slots]SignatureCacheSlot = @splat(.{});
+
+fn signatureCacheLookupOrParse(encoding: []const u8) ?SignaturePlan {
+    if (encoding.len == 0) return null;
+    if (encoding.len > signature_cache_max_key_bytes) return parseSignatureSlice(encoding);
+
+    const h = std.hash.Wyhash.hash(0x4f42_4a43_5349_4700, encoding);
+    const slot = &signature_cache[@intCast(h & (signature_cache_slots - 1))];
+    while (!slot.lock.tryLock()) std.atomic.spinLoopHint();
+    defer slot.lock.unlock();
+
+    if (slot.valid and slot.key_len == encoding.len and
+        std.mem.eql(u8, slot.key_bytes[0..slot.key_len], encoding))
+    {
+        return slot.plan;
+    }
+    const parsed = parseSignatureSlice(encoding) orelse return null;
+    @memcpy(slot.key_bytes[0..encoding.len], encoding);
+    slot.key_len = @intCast(encoding.len);
+    slot.plan = parsed;
+    slot.valid = true;
+    return parsed;
+}
+
+pub export fn ZJSObjCParseSignature(
+    encoding_opt: ?[*:0]const u8,
+    out_plan_opt: ?*SignaturePlan,
+) callconv(.c) Status {
+    const encoding_z = encoding_opt orelse return .invalid_descriptor;
+    const out_plan = out_plan_opt orelse return .invalid_descriptor;
+    const encoding = std.mem.span(encoding_z);
+    const parsed = signatureCacheLookupOrParse(encoding) orelse return .invalid_descriptor;
+    out_plan.* = parsed;
+    return .ok;
+}
+
+test "objc_abi_dispatch: ZJSObjCParseSignature parses block/method encodings, structs, qualifiers, and rejects malformed inputs (#1273)" {
+    // 1. Numeric double(double, double) block: "d24@?0d8d16"
+    {
+        var plan: SignaturePlan = .{};
+        try std.testing.expectEqual(Status.ok, ZJSObjCParseSignature("d24@?0d8d16", &plan));
+        try std.testing.expectEqual(@intFromEnum(Kind.double), plan.return_kind);
+        try std.testing.expectEqual(@as(u8, 'd'), plan.return_type_char);
+        try std.testing.expectEqual(@as(u8, 3), plan.argument_count);
+        try std.testing.expectEqual(@as(u8, 0), plan.needs_retained_objects);
+        try std.testing.expectEqual(@intFromEnum(Kind.pointer), plan.arg_kinds[0]);
+        try std.testing.expectEqual(@intFromEnum(Kind.double), plan.arg_kinds[1]);
+        try std.testing.expectEqual(@intFromEnum(Kind.double), plan.arg_kinds[2]);
+    }
+
+    // 2. Foundation structs with field names: CGRect(CGPoint, CGSize)
+    {
+        const sig = "{CGRect=\"origin\"{CGPoint=\"x\"d\"y\"d}\"size\"{CGSize=\"width\"d\"height\"d}}40@?0{CGPoint=dd}8{CGSize=dd}24";
+        var plan: SignaturePlan = .{};
+        try std.testing.expectEqual(Status.ok, ZJSObjCParseSignature(sig, &plan));
+        try std.testing.expectEqual(@intFromEnum(Kind.rect), plan.return_kind);
+        try std.testing.expectEqual(@as(u8, 3), plan.argument_count);
+        try std.testing.expectEqual(@as(u8, 0), plan.needs_retained_objects);
+        try std.testing.expectEqual(@intFromEnum(Kind.point), plan.arg_kinds[1]);
+        try std.testing.expectEqual(@intFromEnum(Kind.size), plan.arg_kinds[2]);
+    }
+
+    // 3. NSRange + object/BOOL/const char*/SEL/pointer annotations
+    {
+        const sig = "@\"NSString\"48@?0{_NSRange=QQ}8@\"NSString\"24B32r*36:40^v48";
+        var plan: SignaturePlan = .{};
+        try std.testing.expectEqual(Status.ok, ZJSObjCParseSignature(sig, &plan));
+        try std.testing.expectEqual(@intFromEnum(Kind.pointer), plan.return_kind);
+        try std.testing.expectEqual(@as(u8, '@'), plan.return_type_char);
+        try std.testing.expectEqual(@as(u8, 7), plan.argument_count);
+        try std.testing.expectEqual(@as(u8, 1), plan.needs_retained_objects);
+        try std.testing.expectEqual(@intFromEnum(Kind.range), plan.arg_kinds[1]);
+        try std.testing.expectEqual(@as(u8, '@'), plan.arg_type_chars[2]);
+        try std.testing.expectEqual(@as(u8, 'B'), plan.arg_type_chars[3]);
+        try std.testing.expectEqual(@as(u8, '*'), plan.arg_type_chars[4]);
+        try std.testing.expectEqual(@as(u8, ':'), plan.arg_type_chars[5]);
+        try std.testing.expectEqual(@as(u8, '^'), plan.arg_type_chars[6]);
+    }
+
+    // 4. Fail-closed rejection: null, empty, void arg, unknown struct, unbalanced, >16 args.
+    var bad: SignaturePlan = .{};
+    try std.testing.expectEqual(Status.invalid_descriptor, ZJSObjCParseSignature(null, &bad));
+    try std.testing.expectEqual(Status.invalid_descriptor, ZJSObjCParseSignature("v@?", null));
+    try std.testing.expectEqual(Status.invalid_descriptor, ZJSObjCParseSignature("", &bad));
+    try std.testing.expectEqual(Status.invalid_descriptor, ZJSObjCParseSignature("v", &bad)); // 0 args
+    try std.testing.expectEqual(Status.invalid_descriptor, ZJSObjCParseSignature("v@?v", &bad)); // void arg
+    try std.testing.expectEqual(Status.invalid_descriptor, ZJSObjCParseSignature("v@?{Unknown=dd}", &bad));
+    try std.testing.expectEqual(Status.invalid_descriptor, ZJSObjCParseSignature("v@?{CGPoint=d}", &bad));
+    try std.testing.expectEqual(Status.invalid_descriptor, ZJSObjCParseSignature("v@?@\"Unterminated", &bad));
+    try std.testing.expectEqual(Status.invalid_descriptor, ZJSObjCParseSignature("v@?iiiiiiiiiiiiiiii", &bad)); // 17 args > 16
+}
+
+test "objc_abi_dispatch: bounded 64-slot signature cache is immune to stack-buffer aliasing and TSan-clean (#1273)" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const sigs = [_][:0]const u8{
+        "d24@?0d8d16",
+        "q24@?0q8q16",
+        "v16@?0B8",
+        "{_NSRange=QQ}32@?0{_NSRange=QQ}8q24",
+    };
+
+    // Stack-buffer reuse at identical address must NEVER return stale cached plan!
+    var stack_buf: [64]u8 = @splat(0);
+    @memcpy(stack_buf[0..sigs[0].len], sigs[0]);
+    stack_buf[sigs[0].len] = 0;
+    var p1: SignaturePlan = .{};
+    try std.testing.expectEqual(Status.ok, ZJSObjCParseSignature(@ptrCast(&stack_buf), &p1));
+    try std.testing.expectEqual(@intFromEnum(Kind.double), p1.return_kind);
+
+    @memcpy(stack_buf[0..sigs[1].len], sigs[1]);
+    stack_buf[sigs[1].len] = 0;
+    var p2: SignaturePlan = .{};
+    try std.testing.expectEqual(Status.ok, ZJSObjCParseSignature(@ptrCast(&stack_buf), &p2));
+    try std.testing.expectEqual(@intFromEnum(Kind.sint64), p2.return_kind);
+
+    // 4-thread concurrent cache contention under TSan.
+    const Worker = struct {
+        fn run(lane: usize) void {
+            for (0..256) |i| {
+                const idx = (lane + i) % sigs.len;
+                var plan: SignaturePlan = .{};
+                const st = ZJSObjCParseSignature(sigs[idx].ptr, &plan);
+                std.debug.assert(st == .ok);
+                std.debug.assert(plan.argument_count == 3 or plan.argument_count == 2);
+            }
+        }
+    };
+    var threads: [4]std.Thread = undefined;
+    for (0..4) |lane| threads[lane] = try std.Thread.spawn(.{}, Worker.run, .{lane});
+    for (&threads) |*th| th.join();
+}

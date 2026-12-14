@@ -65,4 +65,20 @@ typedef NS_ENUM(int32_t, ZJSNativeCallStatus) {
 
 FOUNDATION_EXPORT ZJSNativeCallStatus ZJSObjCNativeCall(ZJSNativeCall *call);
 
+#define ZJS_NATIVE_SIGNATURE_MAX_ARGS 16
+
+typedef struct {
+    ZJSNativeKind returnKind;
+    uint8_t returnTypeChar;
+    uint8_t argumentCount;
+    uint8_t needsRetainedObjects;
+    uint8_t _reserved;
+    ZJSNativeKind argKinds[ZJS_NATIVE_SIGNATURE_MAX_ARGS];
+    uint8_t argTypeChars[ZJS_NATIVE_SIGNATURE_MAX_ARGS];
+} ZJSNativeSignaturePlan;
+
+FOUNDATION_EXPORT ZJSNativeCallStatus ZJSObjCParseSignature(
+    const char *encoding,
+    ZJSNativeSignaturePlan *outPlan);
+
 #endif
