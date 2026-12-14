@@ -141,6 +141,28 @@ fn globalValType(mod: *const types.Module, global_idx: u32) ?types.ValType {
     return mod.globals[def].type.val;
 }
 
+fn memTypeAt(mod: *const types.Module, mem_idx: u32) ?types.MemType {
+    if (mem_idx < mod.imported_mems) {
+        var seen: u32 = 0;
+        for (mod.imports) |imp| {
+            if (imp.desc == .mem) {
+                if (seen == mem_idx) return imp.desc.mem;
+                seen += 1;
+            }
+        }
+        return null;
+    }
+    const def = mem_idx - mod.imported_mems;
+    if (def >= mod.mems.len) return null;
+    return mod.mems[def];
+}
+
+fn isUsableMem0(mod: *const types.Module, mem0_usable: bool, mem_idx: u32) bool {
+    if (!mem0_usable or mem_idx != 0) return false;
+    const mt = memTypeAt(mod, 0) orelse return false;
+    return !mt.shared and mt.address == .i32;
+}
+
 const Eligibility = struct {
     uses_mem0: bool = false,
 };
@@ -318,18 +340,33 @@ fn checkEligibility(
                 const gvt = globalValType(mod, instr.imm.idx) orelse return null;
                 if (!isScalarValType(gvt)) return null;
             },
-            .call => {
+            .call, .return_call => {
                 const callee_idx = instr.imm.idx;
-                if (callee_idx < mod.imported_funcs) return null;
                 const ft = funcTypeAtIndex(mod, callee_idx) orelse return null;
                 if (!isScalarFuncType(ft)) return null;
             },
-            .memory_size, .memory_grow => {
-                if (!mem0_usable) return null;
-                if (instr.imm == .idx and instr.imm.idx != 0) return null;
-                if (mod.mems.len == 0 or mod.mems[0].shared or mod.mems[0].address != .i32) return null;
+            .call_indirect, .return_call_indirect => {
+                const ci = instr.imm.call_indirect;
+                const ft = mod.funcTypeAt(ci.type_index) orelse return null;
+                if (!isScalarFuncType(ft)) return null;
+            },
+            .memory_size, .memory_grow, .memory_fill => {
+                const mem_idx: u32 = if (instr.imm == .idx) instr.imm.idx else 0;
+                if (!isUsableMem0(mod, mem0_usable, mem_idx)) return null;
                 info.uses_mem0 = true;
             },
+            .memory_copy => {
+                const imm = instr.imm.indices;
+                if (!isUsableMem0(mod, mem0_usable, imm.first)) return null;
+                if (!isUsableMem0(mod, mem0_usable, imm.second)) return null;
+                info.uses_mem0 = true;
+            },
+            .memory_init => {
+                const imm = instr.imm.indices;
+                if (!isUsableMem0(mod, mem0_usable, imm.second)) return null;
+                info.uses_mem0 = true;
+            },
+            .data_drop => {},
             .i32_load,
             .i64_load,
             .f32_load,
@@ -354,9 +391,7 @@ fn checkEligibility(
             .i64_store16,
             .i64_store32,
             => {
-                if (!mem0_usable) return null;
-                if (instr.imm.memarg.memory_index != 0) return null;
-                if (mod.mems.len == 0 or mod.mems[0].shared or mod.mems[0].address != .i32) return null;
+                if (!isUsableMem0(mod, mem0_usable, instr.imm.memarg.memory_index)) return null;
                 info.uses_mem0 = true;
             },
             else => return null,
@@ -446,6 +481,7 @@ const Compiler = struct {
     mitigations: backend_contract.MitigationPolicy,
     asm_: Assembler,
 
+    def_idx: u32,
     param_count: u32,
     result_count: u32,
     total_locals: u32,
@@ -453,6 +489,7 @@ const Compiler = struct {
     uses_mem0: bool,
     has_calls: bool,
     has_loops: bool = false,
+    body_init_offset: usize = 0,
 
     local_pins: []LocalPin,
     vstack: std.ArrayListUnmanaged(VVal) = .empty,
@@ -551,6 +588,7 @@ const Compiler = struct {
             .abi = abi,
             .mitigations = mitigations,
             .asm_ = asm_,
+            .def_idx = def_idx,
             .param_count = param_count,
             .result_count = result_count,
             .total_locals = total_locals,
@@ -607,6 +645,55 @@ const Compiler = struct {
         if (!self.uses_mem0) return;
         try self.asm_.load64(.r13, ctxMem("mem0_base"));
         try self.asm_.load64(.r14, ctxMem("mem0_len"));
+    }
+
+    fn emitHostCallFromSlots(
+        self: *Compiler,
+        comptime fn_field: []const u8,
+        arg_slot_base: u32,
+        argc: usize,
+    ) OptError!void {
+        if (self.isWin64()) {
+            const stack_alloc: i32 = if (argc > 4) 48 else 32;
+            try self.asm_.aluImm64(.sub, .rsp, stack_alloc);
+            if (argc >= 6) {
+                try self.asm_.load64(.rax, slotMem(arg_slot_base + 5));
+                try self.asm_.store64(Mem.baseDisp(.rsp, 40), .rax);
+            }
+            if (argc >= 5) {
+                try self.asm_.load64(.rax, slotMem(arg_slot_base + 4));
+                try self.asm_.store64(Mem.baseDisp(.rsp, 32), .rax);
+            }
+            const win_regs = [_]Reg{ .rcx, .rdx, .r8, .r9 };
+            for (0..@min(argc, 4)) |i| {
+                try self.asm_.load64(win_regs[i], slotMem(arg_slot_base + @as(u32, @intCast(i))));
+            }
+            try self.asm_.load64(.r10, ctxMem(fn_field));
+            try self.asm_.callReg(.r10);
+            try self.asm_.aluImm64(.add, .rsp, stack_alloc);
+        } else {
+            const sysv_regs = [_]Reg{ .rdi, .rsi, .rdx, .rcx, .r8, .r9 };
+            for (0..argc) |i| {
+                try self.asm_.load64(sysv_regs[i], slotMem(arg_slot_base + @as(u32, @intCast(i))));
+            }
+            try self.asm_.load64(.r10, ctxMem(fn_field));
+            try self.asm_.callReg(.r10);
+        }
+    }
+
+    fn emitTailJumpReg(self: *Compiler, target_reg: Reg) OptError!void {
+        const arg0: Reg = if (self.isWin64()) .rcx else .rdi;
+        const arg1: Reg = if (self.isWin64()) .rdx else .rsi;
+        try self.asm_.movReg64(arg0, .rbx);
+        try self.asm_.movReg64(arg1, .r12);
+        try self.asm_.aluImm64(.add, .rsp, 8);
+        try self.asm_.popReg(.r15);
+        try self.asm_.popReg(.r14);
+        try self.asm_.popReg(.r13);
+        try self.asm_.popReg(.r12);
+        try self.asm_.popReg(.rbx);
+        try self.asm_.popReg(.rbp);
+        try self.asm_.jmpReg(target_reg);
     }
 
     // ---- Register allocation & virtual stack management -------------------
@@ -1507,10 +1594,9 @@ const Compiler = struct {
                 self.control.items[self.control.items.len - 1].unreachable_stack = true;
             },
 
-            // ---- Direct calls ---------------------------------------------
+            // ---- Direct, indirect, and tail calls -------------------------
             .call => {
                 const callee_idx = instr.imm.idx;
-                const def_idx = callee_idx - self.mod.imported_funcs;
                 const ft = funcTypeAtIndex(self.mod, callee_idx).?;
                 const pc: u32 = @intCast(ft.params.len);
                 const rc: u32 = @intCast(ft.results.len);
@@ -1525,45 +1611,63 @@ const Compiler = struct {
                 try self.emitTrapIfCond(.a, .call_stack_exhausted);
                 try self.asm_.store32(ctxMem("call_depth"), .rax);
 
-                // Look up compiled entry pointer in ctx.call_entries[def_idx].
-                try self.asm_.load64(.rax, ctxMem("call_entries"));
-                try self.asm_.load64(.r10, Mem.baseDisp(.rax, @intCast(@as(i64, def_idx) * 8)));
-                try self.asm_.testReg64(.r10, .r10);
-                const slow_br = try self.asm_.jccPlaceholder(.e);
+                if (callee_idx >= self.mod.imported_funcs) {
+                    const callee_def = callee_idx - self.mod.imported_funcs;
+                    try self.asm_.load64(.rax, ctxMem("call_entries"));
+                    try self.asm_.load64(.r10, Mem.baseDisp(.rax, @intCast(@as(i64, callee_def) * 8)));
+                    try self.asm_.testReg64(.r10, .r10);
+                    const slow_br = try self.asm_.jccPlaceholder(.e);
 
-                // Direct native call: entry(ctx, &locals_and_stack[arg_base])
-                if (self.isWin64()) {
-                    try self.asm_.aluImm64(.sub, .rsp, 32);
-                    try self.asm_.movReg64(.rcx, .rbx);
-                    try self.asm_.lea64(.rdx, slotMem(arg_base));
-                    try self.asm_.callReg(.r10);
-                    try self.asm_.aluImm64(.add, .rsp, 32);
+                    // Direct native call: entry(ctx, &locals_and_stack[arg_base])
+                    if (self.isWin64()) {
+                        try self.asm_.aluImm64(.sub, .rsp, 32);
+                        try self.asm_.movReg64(.rcx, .rbx);
+                        try self.asm_.lea64(.rdx, slotMem(arg_base));
+                        try self.asm_.callReg(.r10);
+                        try self.asm_.aluImm64(.add, .rsp, 32);
+                    } else {
+                        try self.asm_.movReg64(.rdi, .rbx);
+                        try self.asm_.lea64(.rsi, slotMem(arg_base));
+                        try self.asm_.callReg(.r10);
+                    }
+                    const after_call = try self.asm_.jmpPlaceholder();
+
+                    // Slow fallback: ctx.call_direct_fn(ctx, callee_idx, &frame[arg_base])
+                    self.asm_.patchRel32(slow_br, self.asm_.position()) catch return error.CodeTooLarge;
+                    if (self.isWin64()) {
+                        try self.asm_.aluImm64(.sub, .rsp, 32);
+                        try self.asm_.movReg64(.rcx, .rbx);
+                        try self.asm_.movImm32(.rdx, callee_idx);
+                        try self.asm_.lea64(.r8, slotMem(arg_base));
+                        try self.asm_.load64(.r10, ctxMem("call_direct_fn"));
+                        try self.asm_.callReg(.r10);
+                        try self.asm_.aluImm64(.add, .rsp, 32);
+                    } else {
+                        try self.asm_.movReg64(.rdi, .rbx);
+                        try self.asm_.movImm32(.rsi, callee_idx);
+                        try self.asm_.lea64(.rdx, slotMem(arg_base));
+                        try self.asm_.load64(.r10, ctxMem("call_direct_fn"));
+                        try self.asm_.callReg(.r10);
+                    }
+                    self.asm_.patchRel32(after_call, self.asm_.position()) catch return error.CodeTooLarge;
                 } else {
-                    try self.asm_.movReg64(.rdi, .rbx);
-                    try self.asm_.lea64(.rsi, slotMem(arg_base));
-                    try self.asm_.callReg(.r10);
-                }
-                const after_call = try self.asm_.jmpPlaceholder();
-
-                // Slow fallback: ctx.call_direct_fn(ctx, callee_idx, &frame[arg_base])
-                self.asm_.patchRel32(slow_br, self.asm_.position()) catch return error.CodeTooLarge;
-                if (self.isWin64()) {
-                    try self.asm_.aluImm64(.sub, .rsp, 32);
-                    try self.asm_.movReg64(.rcx, .rbx);
-                    try self.asm_.movImm32(.rdx, callee_idx);
-                    try self.asm_.lea64(.r8, slotMem(arg_base));
-                    try self.asm_.load64(.r10, ctxMem("call_direct_fn"));
-                    try self.asm_.callReg(.r10);
-                    try self.asm_.aluImm64(.add, .rsp, 32);
-                } else {
-                    try self.asm_.movReg64(.rdi, .rbx);
-                    try self.asm_.movImm32(.rsi, callee_idx);
-                    try self.asm_.lea64(.rdx, slotMem(arg_base));
-                    try self.asm_.load64(.r10, ctxMem("call_direct_fn"));
-                    try self.asm_.callReg(.r10);
+                    if (self.isWin64()) {
+                        try self.asm_.aluImm64(.sub, .rsp, 32);
+                        try self.asm_.movReg64(.rcx, .rbx);
+                        try self.asm_.movImm32(.rdx, callee_idx);
+                        try self.asm_.lea64(.r8, slotMem(arg_base));
+                        try self.asm_.load64(.r10, ctxMem("call_direct_fn"));
+                        try self.asm_.callReg(.r10);
+                        try self.asm_.aluImm64(.add, .rsp, 32);
+                    } else {
+                        try self.asm_.movReg64(.rdi, .rbx);
+                        try self.asm_.movImm32(.rsi, callee_idx);
+                        try self.asm_.lea64(.rdx, slotMem(arg_base));
+                        try self.asm_.load64(.r10, ctxMem("call_direct_fn"));
+                        try self.asm_.callReg(.r10);
+                    }
                 }
 
-                self.asm_.patchRel32(after_call, self.asm_.position()) catch return error.CodeTooLarge;
                 // Decrement call_depth preserving trap code in eax.
                 try self.asm_.load32(.rcx, ctxMem("call_depth"));
                 try self.asm_.aluImm32(.sub, .rcx, 1);
@@ -1580,6 +1684,159 @@ const Compiler = struct {
                 while (i < rc) : (i += 1) {
                     try self.vstack.append(self.allocator, .{ .slot = arg_base + i });
                 }
+            },
+            .call_indirect => {
+                const ci = instr.imm.call_indirect;
+                const ft = self.mod.funcTypeAt(ci.type_index).?;
+                const pc: u32 = @intCast(ft.params.len);
+                const rc: u32 = @intCast(ft.results.len);
+
+                const elem_v = self.popVVal();
+                const elem_r = try self.materializeGpr(elem_v, 0);
+                try self.asm_.movReg32(temp_gpr, elem_r);
+                self.gpr_used &= ~regBit(elem_r);
+                try self.spillAll();
+
+                const sp_before = self.currentSp();
+                const arg_base = self.total_locals + (sp_before - pc);
+                const tmp_base = self.total_locals + sp_before;
+                if (tmp_base + 5 > self.frame_slots) return error.FrameTooLarge;
+
+                try self.asm_.store64(slotMem(tmp_base + 3), temp_gpr);
+                try self.emitLoopCheckpoint();
+
+                try self.asm_.store64(slotMem(tmp_base + 0), .rbx);
+                try self.asm_.movImm32(.rax, ci.table_index);
+                try self.asm_.store64(slotMem(tmp_base + 1), .rax);
+                try self.asm_.movImm32(.rax, ci.type_index);
+                try self.asm_.store64(slotMem(tmp_base + 2), .rax);
+                try self.asm_.lea64(.rax, slotMem(arg_base));
+                try self.asm_.store64(slotMem(tmp_base + 4), .rax);
+                try self.emitHostCallFromSlots("call_indirect_fn", tmp_base, 5);
+                try self.asm_.testReg32(.rax, .rax);
+                const trap_br = try self.asm_.jccPlaceholder(.ne);
+                try self.shared_epilogue_branches.append(self.allocator, trap_br);
+
+                try self.emitReloadMem0();
+                self.vstack.shrinkRetainingCapacity(sp_before - pc);
+                var i: u32 = 0;
+                while (i < rc) : (i += 1) {
+                    try self.vstack.append(self.allocator, .{ .slot = arg_base + i });
+                }
+            },
+            .return_call => {
+                const callee_idx = instr.imm.idx;
+                const ft = funcTypeAtIndex(self.mod, callee_idx).?;
+                const pc: u32 = @intCast(ft.params.len);
+
+                try self.spillAll();
+                const arg_base = self.total_locals + (self.currentSp() - pc);
+                try self.emitLoopCheckpoint();
+
+                // Move arguments into callee frame slots 0..pc.
+                var i: u32 = 0;
+                while (i < pc) : (i += 1) {
+                    try self.asm_.load64(temp_gpr, slotMem(arg_base + i));
+                    try self.asm_.store64(slotMem(i), temp_gpr);
+                }
+
+                if (callee_idx >= self.mod.imported_funcs and (callee_idx - self.mod.imported_funcs) == self.def_idx) {
+                    // Self-tail-call: jump back to local/mem0 init at O(1) stack!
+                    const br = try self.asm_.jmpPlaceholder();
+                    self.asm_.patchRel32(br, self.body_init_offset) catch return error.CodeTooLarge;
+                } else if (callee_idx >= self.mod.imported_funcs) {
+                    const callee_def = callee_idx - self.mod.imported_funcs;
+                    try self.asm_.load64(.r10, ctxMem("call_entries"));
+                    try self.asm_.load64(.r10, Mem.baseDisp(.r10, @intCast(@as(i64, callee_def) * 8)));
+                    try self.asm_.testReg64(.r10, .r10);
+                    const slow_br = try self.asm_.jccPlaceholder(.e);
+
+                    try self.emitTailJumpReg(.r10);
+
+                    self.asm_.patchRel32(slow_br, self.asm_.position()) catch return error.CodeTooLarge;
+                    if (self.isWin64()) {
+                        try self.asm_.aluImm64(.sub, .rsp, 32);
+                        try self.asm_.movReg64(.rcx, .rbx);
+                        try self.asm_.movImm32(.rdx, callee_idx);
+                        try self.asm_.movReg64(.r8, .r12);
+                        try self.asm_.load64(.r10, ctxMem("call_direct_fn"));
+                        try self.asm_.callReg(.r10);
+                        try self.asm_.aluImm64(.add, .rsp, 32);
+                    } else {
+                        try self.asm_.movReg64(.rdi, .rbx);
+                        try self.asm_.movImm32(.rsi, callee_idx);
+                        try self.asm_.movReg64(.rdx, .r12);
+                        try self.asm_.load64(.r10, ctxMem("call_direct_fn"));
+                        try self.asm_.callReg(.r10);
+                    }
+                    const done = try self.asm_.jmpPlaceholder();
+                    try self.shared_epilogue_branches.append(self.allocator, done);
+                } else {
+                    if (self.isWin64()) {
+                        try self.asm_.aluImm64(.sub, .rsp, 32);
+                        try self.asm_.movReg64(.rcx, .rbx);
+                        try self.asm_.movImm32(.rdx, callee_idx);
+                        try self.asm_.movReg64(.r8, .r12);
+                        try self.asm_.load64(.r10, ctxMem("call_direct_fn"));
+                        try self.asm_.callReg(.r10);
+                        try self.asm_.aluImm64(.add, .rsp, 32);
+                    } else {
+                        try self.asm_.movReg64(.rdi, .rbx);
+                        try self.asm_.movImm32(.rsi, callee_idx);
+                        try self.asm_.movReg64(.rdx, .r12);
+                        try self.asm_.load64(.r10, ctxMem("call_direct_fn"));
+                        try self.asm_.callReg(.r10);
+                    }
+                    const done = try self.asm_.jmpPlaceholder();
+                    try self.shared_epilogue_branches.append(self.allocator, done);
+                }
+                self.control.items[self.control.items.len - 1].unreachable_stack = true;
+            },
+            .return_call_indirect => {
+                const ci = instr.imm.call_indirect;
+                const ft = self.mod.funcTypeAt(ci.type_index).?;
+                const pc: u32 = @intCast(ft.params.len);
+
+                const elem_v = self.popVVal();
+                const elem_r = try self.materializeGpr(elem_v, 0);
+                try self.asm_.movReg32(temp_gpr, elem_r);
+                self.gpr_used &= ~regBit(elem_r);
+                try self.spillAll();
+
+                const sp_before = self.currentSp();
+                const arg_base = self.total_locals + (sp_before - pc);
+                const tmp_base = self.total_locals + sp_before;
+                if (tmp_base + 5 > self.frame_slots) return error.FrameTooLarge;
+
+                try self.asm_.store64(slotMem(tmp_base + 3), temp_gpr);
+                try self.emitLoopCheckpoint();
+
+                var i: u32 = 0;
+                while (i < pc) : (i += 1) {
+                    try self.asm_.load64(temp_gpr, slotMem(arg_base + i));
+                    try self.asm_.store64(slotMem(i), temp_gpr);
+                }
+
+                try self.asm_.store64(slotMem(tmp_base + 0), .rbx);
+                try self.asm_.movImm32(.rax, ci.table_index);
+                try self.asm_.store64(slotMem(tmp_base + 1), .rax);
+                try self.asm_.movImm32(.rax, ci.type_index);
+                try self.asm_.store64(slotMem(tmp_base + 2), .rax);
+                try self.asm_.store64(slotMem(tmp_base + 4), .r12);
+                try self.emitHostCallFromSlots("resolve_indirect_fn", tmp_base, 5);
+
+                try self.asm_.testReg64(.rax, .rax);
+                try self.emitTrapIfCond(.e, .external_error);
+                try self.asm_.aluImm64(.cmp, .rax, 1);
+                const is_native = try self.asm_.jccPlaceholder(.ne);
+                try self.asm_.movImm32(.rax, @intFromEnum(TrapCode.ok));
+                const ok_done = try self.asm_.jmpPlaceholder();
+                try self.shared_epilogue_branches.append(self.allocator, ok_done);
+
+                self.asm_.patchRel32(is_native, self.asm_.position()) catch return error.CodeTooLarge;
+                try self.asm_.movReg64(.r10, .rax);
+                try self.emitTailJumpReg(.r10);
+                self.control.items[self.control.items.len - 1].unreachable_stack = true;
             },
 
             // ---- Locals & Globals -----------------------------------------
@@ -1739,6 +1996,116 @@ const Compiler = struct {
                 try self.emitReloadMem0();
                 self.gpr_used |= regBit(.rax);
                 try self.vstack.append(self.allocator, .{ .gpr = .rax });
+            },
+            .memory_copy => {
+                const len_v = self.popVVal();
+                const src_v = self.popVVal();
+                const dst_v = self.popVVal();
+                const sp_after = self.currentSp();
+                const tmp_base = self.total_locals + sp_after;
+                if (tmp_base + 6 > self.frame_slots) return error.FrameTooLarge;
+
+                const d_r = try self.materializeGpr(dst_v, 0);
+                try self.asm_.movReg32(d_r, d_r);
+                try self.asm_.store64(slotMem(tmp_base + 3), d_r);
+                self.gpr_used &= ~regBit(d_r);
+                const s_r = try self.materializeGpr(src_v, 0);
+                try self.asm_.movReg32(s_r, s_r);
+                try self.asm_.store64(slotMem(tmp_base + 4), s_r);
+                self.gpr_used &= ~regBit(s_r);
+                const l_r = try self.materializeGpr(len_v, 0);
+                try self.asm_.movReg32(l_r, l_r);
+                try self.asm_.store64(slotMem(tmp_base + 5), l_r);
+                self.gpr_used &= ~regBit(l_r);
+
+                try self.spillAll();
+                try self.asm_.store64(slotMem(tmp_base + 0), .rbx);
+                try self.asm_.movImm32(.rax, 0);
+                try self.asm_.store64(slotMem(tmp_base + 1), .rax);
+                try self.asm_.store64(slotMem(tmp_base + 2), .rax);
+                try self.emitHostCallFromSlots("memory_copy_fn", tmp_base, 6);
+                try self.asm_.testReg32(.rax, .rax);
+                const trap_br = try self.asm_.jccPlaceholder(.ne);
+                try self.shared_epilogue_branches.append(self.allocator, trap_br);
+            },
+            .memory_fill => {
+                const len_v = self.popVVal();
+                const val_v = self.popVVal();
+                const dst_v = self.popVVal();
+                const sp_after = self.currentSp();
+                const tmp_base = self.total_locals + sp_after;
+                if (tmp_base + 5 > self.frame_slots) return error.FrameTooLarge;
+
+                const d_r = try self.materializeGpr(dst_v, 0);
+                try self.asm_.movReg32(d_r, d_r);
+                try self.asm_.store64(slotMem(tmp_base + 2), d_r);
+                self.gpr_used &= ~regBit(d_r);
+                const v_r = try self.materializeGpr(val_v, 0);
+                try self.asm_.movReg32(v_r, v_r);
+                try self.asm_.store64(slotMem(tmp_base + 3), v_r);
+                self.gpr_used &= ~regBit(v_r);
+                const l_r = try self.materializeGpr(len_v, 0);
+                try self.asm_.movReg32(l_r, l_r);
+                try self.asm_.store64(slotMem(tmp_base + 4), l_r);
+                self.gpr_used &= ~regBit(l_r);
+
+                try self.spillAll();
+                try self.asm_.store64(slotMem(tmp_base + 0), .rbx);
+                try self.asm_.movImm32(.rax, 0);
+                try self.asm_.store64(slotMem(tmp_base + 1), .rax);
+                try self.emitHostCallFromSlots("memory_fill_fn", tmp_base, 5);
+                try self.asm_.testReg32(.rax, .rax);
+                const trap_br = try self.asm_.jccPlaceholder(.ne);
+                try self.shared_epilogue_branches.append(self.allocator, trap_br);
+            },
+            .memory_init => {
+                const imm = instr.imm.indices;
+                const len_v = self.popVVal();
+                const src_v = self.popVVal();
+                const dst_v = self.popVVal();
+                const sp_after = self.currentSp();
+                const tmp_base = self.total_locals + sp_after;
+                if (tmp_base + 6 > self.frame_slots) return error.FrameTooLarge;
+
+                const d_r = try self.materializeGpr(dst_v, 0);
+                try self.asm_.movReg32(d_r, d_r);
+                try self.asm_.store64(slotMem(tmp_base + 3), d_r);
+                self.gpr_used &= ~regBit(d_r);
+                const s_r = try self.materializeGpr(src_v, 0);
+                try self.asm_.movReg32(s_r, s_r);
+                try self.asm_.store64(slotMem(tmp_base + 4), s_r);
+                self.gpr_used &= ~regBit(s_r);
+                const l_r = try self.materializeGpr(len_v, 0);
+                try self.asm_.movReg32(l_r, l_r);
+                try self.asm_.store64(slotMem(tmp_base + 5), l_r);
+                self.gpr_used &= ~regBit(l_r);
+
+                try self.spillAll();
+                try self.asm_.store64(slotMem(tmp_base + 0), .rbx);
+                try self.asm_.movImm32(.rax, imm.first);
+                try self.asm_.store64(slotMem(tmp_base + 1), .rax);
+                try self.asm_.movImm32(.rax, 0);
+                try self.asm_.store64(slotMem(tmp_base + 2), .rax);
+                try self.emitHostCallFromSlots("memory_init_fn", tmp_base, 6);
+                try self.asm_.testReg32(.rax, .rax);
+                const trap_br = try self.asm_.jccPlaceholder(.ne);
+                try self.shared_epilogue_branches.append(self.allocator, trap_br);
+            },
+            .data_drop => {
+                try self.spillAll();
+                if (self.isWin64()) {
+                    try self.asm_.aluImm64(.sub, .rsp, 32);
+                    try self.asm_.movReg64(.rcx, .rbx);
+                    try self.asm_.movImm32(.rdx, instr.imm.idx);
+                    try self.asm_.load64(.r10, ctxMem("data_drop_fn"));
+                    try self.asm_.callReg(.r10);
+                    try self.asm_.aluImm64(.add, .rsp, 32);
+                } else {
+                    try self.asm_.movReg64(.rdi, .rbx);
+                    try self.asm_.movImm32(.rsi, instr.imm.idx);
+                    try self.asm_.load64(.r10, ctxMem("data_drop_fn"));
+                    try self.asm_.callReg(.r10);
+                }
             },
             .i32_load,
             .i64_load,
@@ -2809,6 +3176,8 @@ const Compiler = struct {
         try self.asm_.aluReg64(.cmp, .rax, .rcx);
         try self.emitTrapIfCond(.a, .call_stack_exhausted);
 
+        self.body_init_offset = self.asm_.position();
+
         // Load pinned parameter locals into their callee-saved registers.
         for (0..self.param_count) |i| {
             if (self.local_pins[i].reg) |preg| {
@@ -3091,5 +3460,104 @@ test "wasm optimize_x86_64: register-allocated loop, constant folding, and ZJSB 
         const z2 = try aot.compileModule(alloc, mod, .{ .target_abi = abi, .enable_optimize = true });
         defer alloc.free(z2);
         try std.testing.expectEqualSlices(u8, z1, z2);
+    }
+}
+
+test "wasm optimize_x86_64: imported call/mem0, call_indirect, tail calls, and bulk memory across 3 ABIs (#1189)" {
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const alloc = std.testing.allocator;
+
+    const H = struct {
+        fn appendUleb(out: *std.ArrayList(u8), gpa: std.mem.Allocator, val: usize) !void {
+            var v = val;
+            while (true) {
+                var b: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) b |= 0x80;
+                try out.append(gpa, b);
+                if (v == 0) break;
+            }
+        }
+        fn appendSection(out: *std.ArrayList(u8), gpa: std.mem.Allocator, id: u8, payload: []const u8) !void {
+            try out.append(gpa, id);
+            try appendUleb(out, gpa, payload.len);
+            try out.appendSlice(gpa, payload);
+        }
+    };
+
+    var wasm: std.ArrayList(u8) = .empty;
+    defer wasm.deinit(alloc);
+    try wasm.appendSlice(alloc, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    // Type 0: (i32) -> i32
+    try H.appendSection(&wasm, alloc, 1, &.{ 1, 0x60, 1, 0x7f, 1, 0x7f });
+    // Imports: func 0 ("env"."imp": type 0), mem 0 ("env"."mem": min 1)
+    try H.appendSection(&wasm, alloc, 2, &.{
+        2,
+        3, 'e', 'n', 'v', 3, 'i', 'm', 'p', 0x00, 0,
+        3, 'e', 'n', 'v', 3, 'm', 'e', 'm', 0x02, 0x00, 1,
+    });
+    // 3 defined funcs (indices 1, 2, 3), all type 0
+    try H.appendSection(&wasm, alloc, 3, &.{ 3, 0, 0, 0 });
+    // Table 0: funcref min 2
+    try H.appendSection(&wasm, alloc, 4, &.{ 1, 0x70, 0x00, 2 });
+    // Data count section (1 passive segment)
+    try H.appendSection(&wasm, alloc, 12, &.{1});
+
+    // Defined func 0 (idx 1): imported call + call_indirect + bulk memory (fill, copy, init, data.drop)
+    const body0 = [_]u8{
+        0,
+        0x20, 0, 0x10, 0, // call 0 (imported!)
+        0x20, 0, 0x11, 0, 0, // call_indirect type 0 table 0
+        0x41, 0, 0x41, 0x2a, 0x41, 16, 0xfc, 11, 0, // memory.fill mem0
+        0x41, 16, 0x41, 0, 0x41, 16, 0xfc, 10, 0, 0, // memory.copy mem0 <- mem0
+        0x41, 32, 0x41, 0, 0x41, 4, 0xfc, 8, 0, 0, // memory.init seg 0 mem 0
+        0xfc, 9, 0, // data.drop 0
+        0x0b,
+    };
+    // Defined func 1 (idx 2): self return_call
+    const body1 = [_]u8{
+        0,
+        0x20, 0, 0x41, 1, 0x6b, // x - 1
+        0x12, 2, // return_call self (idx 2)
+        0x0b,
+    };
+    // Defined func 2 (idx 3): return_call_indirect
+    const body2 = [_]u8{
+        0,
+        0x20, 0, 0x20, 0,
+        0x13, 0, 0, // return_call_indirect type 0 table 0
+        0x0b,
+    };
+
+    var code_sec: std.ArrayList(u8) = .empty;
+    defer code_sec.deinit(alloc);
+    try code_sec.append(alloc, 3);
+    try H.appendUleb(&code_sec, alloc, body0.len);
+    try code_sec.appendSlice(alloc, &body0);
+    try H.appendUleb(&code_sec, alloc, body1.len);
+    try code_sec.appendSlice(alloc, &body1);
+    try H.appendUleb(&code_sec, alloc, body2.len);
+    try code_sec.appendSlice(alloc, &body2);
+    try H.appendSection(&wasm, alloc, 10, code_sec.items);
+    // Passive data segment 0 ("abcd")
+    try H.appendSection(&wasm, alloc, 11, &.{ 1, 0x01, 4, 'a', 'b', 'c', 'd' });
+
+    const feats = types.Features{ .bulk_memory = true, .tail_calls = true };
+    var diag = types.Diagnostic{};
+    const mod = try decode.decodeWithFeatures(alloc, wasm.items, feats, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    inline for (.{
+        backend_contract.TargetAbi.linux_x86_64,
+        backend_contract.TargetAbi.darwin_x86_64,
+        backend_contract.TargetAbi.windows_x86_64,
+    }) |abi| {
+        for (0..3) |i| {
+            var cc = try compileCode(alloc, mod, true, @intCast(i), true, abi, .{});
+            defer cc.deinit();
+            try cc.envelope().verify();
+        }
     }
 }
