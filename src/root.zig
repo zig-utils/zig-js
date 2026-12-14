@@ -124,6 +124,7 @@ test {
     _ = @import("compiler.zig");
     _ = @import("vm.zig");
     _ = @import("jit.zig");
+    _ = @import("jit/x86_64.zig");
     _ = @import("jit/optimizer.zig");
     _ = @import("jit/optimizer_compiler.zig");
     _ = @import("context.zig");
