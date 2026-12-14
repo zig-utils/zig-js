@@ -344,6 +344,11 @@ const TrapBranch = struct {
     code: TrapCode,
 };
 
+const CheckpointStub = struct {
+    at: usize,
+    resume_target: usize,
+};
+
 const OptCompiler = struct {
     allocator: std.mem.Allocator,
     mod: *const types.Module,
@@ -370,6 +375,7 @@ const OptCompiler = struct {
     freg_used: u32 = 0,
     control: std.ArrayListUnmanaged(ControlFrame) = .empty,
     trap_branches: std.ArrayListUnmanaged(TrapBranch) = .empty,
+    checkpoint_stubs: std.ArrayListUnmanaged(CheckpointStub) = .empty,
     return_branches: std.ArrayListUnmanaged(usize) = .empty,
     shared_epilogue_branches: std.ArrayListUnmanaged(usize) = .empty,
     shared_epilogue_uncond_branches: std.ArrayListUnmanaged(usize) = .empty,
@@ -388,6 +394,7 @@ const OptCompiler = struct {
         self.control.deinit(self.allocator);
         self.vstack.deinit(self.allocator);
         self.trap_branches.deinit(self.allocator);
+        self.checkpoint_stubs.deinit(self.allocator);
         self.return_branches.deinit(self.allocator);
         self.shared_epilogue_branches.deinit(self.allocator);
         self.shared_epilogue_uncond_branches.deinit(self.allocator);
@@ -595,19 +602,38 @@ const OptCompiler = struct {
         try self.trap_branches.append(self.allocator, .{ .at = at, .kind = .compare, .code = code });
     }
 
-    /// Zero-store fast path: when `ctx.checkpoint_fn == null`, skips the
-    /// countdown decrement/store completely (eliminating store-forwarding stalls
-    /// on every loop iteration). When attached, behaves identically to baseline.
+    /// Out-of-line checkpoint check: hot path is 2 instructions (`LDR; CBNZ`)
+    /// with 0 taken branches and 0 cold code polluting the hot loop I-cache.
     fn emitCheckpointCheck(self: *OptCompiler) OptError!void {
+        std.debug.assert(self.reg_used == 0 and self.freg_used == 0);
         self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "checkpoint_fn")) catch return error.FrameTooLarge;
-        const no_hook = try self.asm_.branchZero64Placeholder(9);
+        const at = try self.asm_.branchNotZero64Placeholder(9);
+        const resume_pos = self.asm_.position();
+        try self.checkpoint_stubs.append(self.allocator, .{ .at = at, .resume_target = resume_pos });
+    }
+
+    /// Out-of-line loop back-edge checkpoint + branch: hot path is 3
+    /// instructions (`LDR; CBNZ cold_stub; B loop_start`) with only 1 taken
+    /// branch per iteration instead of 2 taken branches + ~18 inline cold ops.
+    fn emitLoopBackEdge(self: *OptCompiler, loop_start: usize) OptError!void {
+        std.debug.assert(self.reg_used == 0 and self.freg_used == 0);
+        self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "checkpoint_fn")) catch return error.FrameTooLarge;
+        const at = try self.asm_.branchNotZero64Placeholder(9);
+        try self.checkpoint_stubs.append(self.allocator, .{ .at = at, .resume_target = loop_start });
+        const br_at = try self.asm_.branchPlaceholder();
+        self.asm_.patchBranch(br_at, loop_start) catch return error.CodeTooLarge;
+    }
+
+    /// Emit one shared cold checkpoint handler + 2-instruction per-site stubs
+    /// before the trap stubs so `.interrupted` shares the cold trap table.
+    fn emitCheckpointColdTail(self: *OptCompiler) OptError!void {
+        if (self.checkpoint_stubs.items.len == 0) return;
+        const helper_pos = self.asm_.position();
         try self.loadCtxU32(10, @offsetOf(RuntimeContext, "checkpoint_countdown"));
         try self.asm_.subtractImmediate32(10, 10, 1);
         try self.storeCtxU32(10, @offsetOf(RuntimeContext, "checkpoint_countdown"));
         const skip_call = try self.asm_.branchNotZero32Placeholder(10);
-        // Cold path: caller must only invoke emitCheckpointCheck when scratch regs are empty.
-        std.debug.assert(self.reg_used == 0 and self.freg_used == 0);
-        // Preserve caller-saved pinned v128 locals (q16..q23) ONLY on this cold callback path!
+        // Preserve caller-saved pinned v128 locals (q16..q23) and resume PC (x14) across C callback.
         const save_q16_17 = self.pinned_vpr_count >= 1;
         const save_q18_19 = self.pinned_vpr_count >= 3;
         const save_q20_21 = self.pinned_vpr_count >= 5;
@@ -616,19 +642,35 @@ const OptCompiler = struct {
         if (save_q18_19) try self.emit32(@as(u32, 0xadbf_03e0) | (19 << 10) | 18);
         if (save_q20_21) try self.emit32(@as(u32, 0xadbf_03e0) | (21 << 10) | 20);
         if (save_q22_23) try self.emit32(@as(u32, 0xadbf_03e0) | (23 << 10) | 22);
+        try self.asm_.pushPair(14, 15);
         try self.asm_.movImmediate32(10, 256);
         try self.storeCtxU32(10, @offsetOf(RuntimeContext, "checkpoint_countdown"));
         self.asm_.load64(0, 19, @offsetOf(RuntimeContext, "checkpoint_ctx")) catch return error.FrameTooLarge;
         try self.asm_.branchLinkRegister(9);
+        try self.asm_.popPair(14, 15);
         if (save_q22_23) try self.emit32(@as(u32, 0xacc1_03e0) | (23 << 10) | 22); // LDP Q22, Q23, [SP], #32
         if (save_q20_21) try self.emit32(@as(u32, 0xacc1_03e0) | (21 << 10) | 20);
         if (save_q18_19) try self.emit32(@as(u32, 0xacc1_03e0) | (19 << 10) | 18);
         if (save_q16_17) try self.emit32(@as(u32, 0xacc1_03e0) | (17 << 10) | 16);
         try self.asm_.compareImmediate32(0, 0);
         try self.emitTrapIfCond(.ne, .interrupted);
-        const after = self.asm_.position();
-        self.asm_.patchCompareBranch(no_hook, after) catch return error.CodeTooLarge;
-        self.asm_.patchCompareBranch(skip_call, after) catch return error.CodeTooLarge;
+        const done_pos = self.asm_.position();
+        self.asm_.patchCompareBranch(skip_call, done_pos) catch return error.CodeTooLarge;
+        try self.emit32(0xd61f_0000 | (14 << 5)); // BR X14
+
+        for (self.checkpoint_stubs.items) |stub| {
+            const stub_pos = self.asm_.position();
+            self.asm_.patchCompareBranch(stub.at, stub_pos) catch return error.CodeTooLarge;
+            // ADR X14, stub.resume_target
+            const delta: isize = @as(isize, @intCast(stub.resume_target)) - @as(isize, @intCast(stub_pos));
+            const imm21 = std.math.cast(i21, delta) orelse return error.CodeTooLarge;
+            const bits: u21 = @bitCast(imm21);
+            const immlo: u32 = bits & 0x3;
+            const immhi: u32 = bits >> 2;
+            try self.emit32(0x1000_0000 | (immlo << 29) | (immhi << 5) | 14);
+            const br_at = try self.asm_.branchPlaceholder();
+            self.asm_.patchBranch(br_at, helper_pos) catch return error.CodeTooLarge;
+        }
     }
 
     /// Ensure no item on `vstack` lazily references pinned local `local_idx`
@@ -905,9 +947,7 @@ const OptCompiler = struct {
             // Release all live regs before checkpoint check (we are unconditionally jumping!).
             self.reg_used = 0;
             self.freg_used = 0;
-            try self.emitCheckpointCheck();
-            const br_at = try self.asm_.branchPlaceholder();
-            self.asm_.patchBranch(br_at, target.loop_start) catch return error.CodeTooLarge;
+            try self.emitLoopBackEdge(target.loop_start);
         } else {
             const br_at = try self.asm_.branchPlaceholder();
             try self.control.items[target_idx].end_branches.append(self.allocator, br_at);
@@ -933,18 +973,48 @@ const OptCompiler = struct {
                 return .eq;
             },
             .i32_eq, .i32_ne, .i32_lt_s, .i32_lt_u, .i32_gt_s, .i32_gt_u, .i32_le_s, .i32_le_u, .i32_ge_s, .i32_ge_u => {
-                const b = self.popItem();
-                const a = self.popItem();
+                var b = self.popItem();
+                var a = self.popItem();
+                var eff_op = cmp_op;
+                if (a == .const_u64 and b != .const_u64) {
+                    const tmp = a;
+                    a = b;
+                    b = tmp;
+                    eff_op = switch (cmp_op) {
+                        .i32_eq => .i32_eq,
+                        .i32_ne => .i32_ne,
+                        .i32_lt_s => .i32_gt_s,
+                        .i32_gt_s => .i32_lt_s,
+                        .i32_le_s => .i32_ge_s,
+                        .i32_ge_s => .i32_le_s,
+                        .i32_lt_u => .i32_gt_u,
+                        .i32_gt_u => .i32_lt_u,
+                        .i32_le_u => .i32_ge_u,
+                        .i32_ge_u => .i32_le_u,
+                        else => unreachable,
+                    };
+                }
                 const ar = try self.materializeRead(a);
                 defer if (ar.owned) self.freeReg(ar.reg);
-                if (b == .const_u64 and (@as(u32, @truncate(b.const_u64)) <= 4095)) {
-                    try self.asm_.compareImmediate32(ar.reg, @intCast(@as(u32, @truncate(b.const_u64))));
+                if (b == .const_u64) {
+                    const bv: u32 = @truncate(b.const_u64);
+                    const neg: u32 = 0 -% bv;
+                    if (bv <= 4095) {
+                        try self.asm_.compareImmediate32(ar.reg, @intCast(bv));
+                    } else if (neg <= 4095) {
+                        // CMN Wa, #neg (ADDS WZR, Wa, #neg — identical N/Z/C/V to CMP Wa, #-neg for 1..4095)
+                        try self.emit32(@as(u32, 0x3100_001f) | (@as(u32, neg) << 10) | (@as(u32, ar.reg) << 5));
+                    } else {
+                        const br = try self.materializeRead(b);
+                        defer if (br.owned) self.freeReg(br.reg);
+                        try self.emitCmp32(ar.reg, br.reg);
+                    }
                 } else {
                     const br = try self.materializeRead(b);
                     defer if (br.owned) self.freeReg(br.reg);
                     try self.emitCmp32(ar.reg, br.reg);
                 }
-                return switch (cmp_op) {
+                return switch (eff_op) {
                     .i32_eq => .eq,
                     .i32_ne => .ne,
                     .i32_lt_s => .lt,
@@ -959,18 +1029,48 @@ const OptCompiler = struct {
                 };
             },
             .i64_eq, .i64_ne, .i64_lt_s, .i64_lt_u, .i64_gt_s, .i64_gt_u, .i64_le_s, .i64_le_u, .i64_ge_s, .i64_ge_u => {
-                const b = self.popItem();
-                const a = self.popItem();
+                var b = self.popItem();
+                var a = self.popItem();
+                var eff_op = cmp_op;
+                if (a == .const_u64 and b != .const_u64) {
+                    const tmp = a;
+                    a = b;
+                    b = tmp;
+                    eff_op = switch (cmp_op) {
+                        .i64_eq => .i64_eq,
+                        .i64_ne => .i64_ne,
+                        .i64_lt_s => .i64_gt_s,
+                        .i64_gt_s => .i64_lt_s,
+                        .i64_le_s => .i64_ge_s,
+                        .i64_ge_s => .i64_le_s,
+                        .i64_lt_u => .i64_gt_u,
+                        .i64_gt_u => .i64_lt_u,
+                        .i64_le_u => .i64_ge_u,
+                        .i64_ge_u => .i64_le_u,
+                        else => unreachable,
+                    };
+                }
                 const ar = try self.materializeRead(a);
                 defer if (ar.owned) self.freeReg(ar.reg);
-                if (b == .const_u64 and b.const_u64 <= 4095) {
-                    try self.asm_.compareImmediate64(ar.reg, @intCast(b.const_u64));
+                if (b == .const_u64) {
+                    const bv = b.const_u64;
+                    const neg = 0 -% bv;
+                    if (bv <= 4095) {
+                        try self.asm_.compareImmediate64(ar.reg, @intCast(bv));
+                    } else if (neg <= 4095) {
+                        // CMN Xa, #neg (ADDS XZR, Xa, #neg)
+                        try self.emit32(@as(u32, 0xb100_001f) | (@as(u32, @intCast(neg)) << 10) | (@as(u32, ar.reg) << 5));
+                    } else {
+                        const br = try self.materializeRead(b);
+                        defer if (br.owned) self.freeReg(br.reg);
+                        try self.asm_.compareRegister64(ar.reg, br.reg);
+                    }
                 } else {
                     const br = try self.materializeRead(b);
                     defer if (br.owned) self.freeReg(br.reg);
                     try self.asm_.compareRegister64(ar.reg, br.reg);
                 }
-                return switch (cmp_op) {
+                return switch (eff_op) {
                     .i64_eq => .eq,
                     .i64_ne => .ne,
                     .i64_lt_s => .lt,
@@ -1100,6 +1200,7 @@ const OptCompiler = struct {
         const addr_item = self.popItem();
         const use_cached_mem0 = memarg.memory_index == 0 and mt.address == .i32;
 
+        const byte_fast = mt.address == .i32 and access_size == 1;
         if (mt.address == .i32) {
             if (memarg.offset > 0xFFFF_FFFF) {
                 if (addr_item == .reg) self.freeReg(addr_item.reg);
@@ -1111,8 +1212,19 @@ const OptCompiler = struct {
                 const ea: u64 = @as(u64, @as(u32, @truncate(addr_item.const_u64))) + memarg.offset;
                 try self.asm_.movImmediate64(9, ea);
             } else {
-                try self.materializeInto(addr_item, 9);
-                try self.emitZeroExt32(9, 9);
+                switch (addr_item) {
+                    .reg => |r| {
+                        try self.emitZeroExt32(9, r);
+                        self.freeReg(r);
+                    },
+                    .local_reg => |idx| {
+                        try self.emitZeroExt32(9, self.pinnedGpr(idx));
+                    },
+                    else => {
+                        try self.materializeInto(addr_item, 9);
+                        try self.emitZeroExt32(9, 9);
+                    },
+                }
                 if (memarg.offset != 0) {
                     if (memarg.offset <= 4095) {
                         try self.asm_.addImmediate64(9, 9, @intCast(memarg.offset));
@@ -1122,8 +1234,12 @@ const OptCompiler = struct {
                     }
                 }
             }
-            // x10 = eff_end = x9 + access_size
-            try self.asm_.addImmediate64(10, 9, @intCast(access_size));
+            // For access_size == 1, `ea + 1 <= len` is identical to `ea < len` (CMP X9, len; B.HS trap),
+            // saving the `ADD X10, X9, #1` instruction on every byte load/store!
+            if (!byte_fast) {
+                // x10 = eff_end = x9 + access_size
+                try self.asm_.addImmediate64(10, 9, @intCast(access_size));
+            }
         } else {
             // 64-bit address (`memory64`): trap on u64 overflow via ADDS + B.CS.
             if (addr_item == .const_u64) {
@@ -1155,16 +1271,18 @@ const OptCompiler = struct {
             }
         }
 
+        const cmp_reg: u5 = if (byte_fast) 9 else 10;
+        const oob_cond: Condition = if (byte_fast) .hs else .hi;
         if (use_cached_mem0) {
             if (self.mem0_shared) {
                 // Lock-free synchronized length read: LDAR X14, [X28]
                 try self.emit32(@as(u32, 0xc8df_fc00) | (28 << 5) | 14);
-                try self.asm_.compareRegister64(10, 14);
+                try self.asm_.compareRegister64(cmp_reg, 14);
             } else {
                 // Compare against cached mem0_len in x28!
-                try self.asm_.compareRegister64(10, 28);
+                try self.asm_.compareRegister64(cmp_reg, 28);
             }
-            try self.emitTrapIfCond(.hi, .out_of_bounds_memory_access);
+            try self.emitTrapIfCond(oob_cond, .out_of_bounds_memory_access);
             return 27;
         }
 
@@ -1187,8 +1305,8 @@ const OptCompiler = struct {
             }
             self.asm_.load64(16, 16, @offsetOf(baseline.MemoryView, "base")) catch return error.FrameTooLarge;
         }
-        try self.asm_.compareRegister64(10, 14);
-        try self.emitTrapIfCond(.hi, .out_of_bounds_memory_access);
+        try self.asm_.compareRegister64(cmp_reg, 14);
+        try self.emitTrapIfCond(oob_cond, .out_of_bounds_memory_access);
         return 16;
     }
 
@@ -1373,10 +1491,14 @@ const OptCompiler = struct {
             self.asm_.patchBranch(br_at, ok_epilogue) catch return error.CodeTooLarge;
         }
         try self.asm_.movImmediate32(0, @intFromEnum(TrapCode.ok));
-        const ok_to_epilogue: ?usize = if (self.trap_branches.items.len > 0)
+        const ok_to_epilogue: ?usize = if (self.trap_branches.items.len > 0 or self.checkpoint_stubs.items.len > 0)
             try self.asm_.branchPlaceholder()
         else
             null;
+
+        // Emit cold out-of-line checkpoint handler + stubs BEFORE trap stubs so
+        // its `.interrupted` trap joins the deduplicated trap table.
+        try self.emitCheckpointColdTail();
 
         // Emit cold trap stubs BEFORE the sole final epilogue so
         // `code.len - epilogue_offset == 8` holds for DWARF .eh_frame /
@@ -1540,9 +1662,7 @@ const OptCompiler = struct {
                     std.debug.assert(self.reg_used == 0 and self.freg_used == 0);
                     const skip = try self.asm_.branchConditionPlaceholder(invertCond(cond));
                     if (target.kind == .loop) {
-                        try self.emitCheckpointCheck();
-                        const br_at = try self.asm_.branchPlaceholder();
-                        self.asm_.patchBranch(br_at, target.loop_start) catch return error.CodeTooLarge;
+                        try self.emitLoopBackEdge(target.loop_start);
                     } else if (target.kind == .function) {
                         const br_at = try self.asm_.branchPlaceholder();
                         try self.return_branches.append(self.allocator, br_at);
@@ -2694,6 +2814,50 @@ const OptCompiler = struct {
             }
         }
 
+        // Fused 32-bit shifted-register ALU: `c <op> (a <shift> #k)` -> 1 instruction!
+        if ((op == .shl or op == .shr_u or op == .shr_s) and b == .const_u64 and pc.* + 1 < instrs.len and self.vstack.items.len > self.control.items[self.control.items.len - 1].base_sp) {
+            const sh: u5 = @truncate(b.const_u64);
+            const next_op = instrs[pc.* + 1].op;
+            const alu_base: ?u32 = switch (next_op) {
+                .i32_add => 0x0b00_0000,
+                .i32_sub => 0x4b00_0000,
+                .i32_and => 0x0a00_0000,
+                .i32_or => 0x2a00_0000,
+                .i32_xor => 0x4a00_0000,
+                else => null,
+            };
+            if (alu_base) |base| {
+                const c = self.popItem();
+                const ar = try self.materializeRead(a);
+                const cr = try self.materializeRead(c);
+                const fused_local = try self.tryFuseDestLocal(instrs, pc.* + 1);
+                const dst: u5 = if (fused_local) |k|
+                    self.pinnedGpr(k)
+                else if (cr.owned)
+                    cr.reg
+                else if (ar.owned)
+                    ar.reg
+                else
+                    try self.allocReg();
+                const shift_code: u32 = switch (op) {
+                    .shl => 0,
+                    .shr_u => 1,
+                    .shr_s => 2,
+                    else => unreachable,
+                };
+                try self.emit32(base | (shift_code << 22) | (@as(u32, ar.reg) << 16) | (@as(u32, sh) << 10) | (@as(u32, cr.reg) << 5) | dst);
+                if (ar.owned and ar.reg != dst) self.freeReg(ar.reg);
+                if (cr.owned and cr.reg != dst) self.freeReg(cr.reg);
+                if (fused_local != null) {
+                    pc.* += 2;
+                } else {
+                    pc.* += 1;
+                    try self.pushItem(.{ .reg = dst });
+                }
+                return;
+            }
+        }
+
         // Check destination fusion (`op; local.set k` for pinned k < 6).
         const fused_local = try self.tryFuseDestLocal(instrs, pc.*);
 
@@ -2901,6 +3065,50 @@ const OptCompiler = struct {
                 try self.emit32(base | (@as(u32, br.reg) << 16) | (@as(u32, cr.reg) << 10) | (@as(u32, ar.reg) << 5) | dst);
                 if (ar.owned and ar.reg != dst) self.freeReg(ar.reg);
                 if (br.owned and br.reg != dst) self.freeReg(br.reg);
+                if (cr.owned and cr.reg != dst) self.freeReg(cr.reg);
+                if (fused_local != null) {
+                    pc.* += 2;
+                } else {
+                    pc.* += 1;
+                    try self.pushItem(.{ .reg = dst });
+                }
+                return;
+            }
+        }
+
+        // Fused 64-bit shifted-register ALU: `c <op> (a <shift> #k)` -> 1 instruction!
+        if ((op == .shl or op == .shr_u or op == .shr_s) and b == .const_u64 and pc.* + 1 < instrs.len and self.vstack.items.len > self.control.items[self.control.items.len - 1].base_sp) {
+            const sh: u6 = @truncate(b.const_u64);
+            const next_op = instrs[pc.* + 1].op;
+            const alu_base: ?u32 = switch (next_op) {
+                .i64_add => 0x8b00_0000,
+                .i64_sub => 0xcb00_0000,
+                .i64_and => 0x8a00_0000,
+                .i64_or => 0xaa00_0000,
+                .i64_xor => 0xca00_0000,
+                else => null,
+            };
+            if (alu_base) |base| {
+                const c = self.popItem();
+                const ar = try self.materializeRead(a);
+                const cr = try self.materializeRead(c);
+                const fused_local = try self.tryFuseDestLocal(instrs, pc.* + 1);
+                const dst: u5 = if (fused_local) |k|
+                    self.pinnedGpr(k)
+                else if (cr.owned)
+                    cr.reg
+                else if (ar.owned)
+                    ar.reg
+                else
+                    try self.allocReg();
+                const shift_code: u32 = switch (op) {
+                    .shl => 0,
+                    .shr_u => 1,
+                    .shr_s => 2,
+                    else => unreachable,
+                };
+                try self.emit32(base | (shift_code << 22) | (@as(u32, ar.reg) << 16) | (@as(u32, sh) << 10) | (@as(u32, cr.reg) << 5) | dst);
+                if (ar.owned and ar.reg != dst) self.freeReg(ar.reg);
                 if (cr.owned and cr.reg != dst) self.freeReg(cr.reg);
                 if (fused_local != null) {
                     pc.* += 2;
@@ -4102,4 +4310,233 @@ test "wasm optimize aarch64: 64-bit UMULH unsigned & 32/64-bit SMULL/SMULH signe
         fi += 1;
     }
     try std.testing.expectEqual(@as(u32, @intCast(total_funcs)), opt_inst.nativeBaselineStats().optimized_functions);
+}
+
+test "wasm optimize aarch64: out-of-line checkpoint stubs, CMN/swapped compares, shifted-reg ALU, and byte mem0 bounds (#1196)" {
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const exec = @import("exec.zig");
+    const alloc = std.testing.allocator;
+
+    const H = struct {
+        fn uleb(out: *std.ArrayList(u8), a: std.mem.Allocator, val: usize) !void {
+            var v = val;
+            while (true) {
+                var b: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) b |= 0x80;
+                try out.append(a, b);
+                if (v == 0) break;
+            }
+        }
+        fn sleb32(out: *std.ArrayList(u8), a: std.mem.Allocator, val: i32) !void {
+            var v = val;
+            while (true) {
+                var b: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                const done = (v == 0 and (b & 0x40) == 0) or (v == -1 and (b & 0x40) != 0);
+                if (!done) b |= 0x80;
+                try out.append(a, b);
+                if (done) break;
+            }
+        }
+        fn sec(out: *std.ArrayList(u8), a: std.mem.Allocator, id: u8, payload: []const u8) !void {
+            try out.append(a, id);
+            try uleb(out, a, payload.len);
+            try out.appendSlice(a, payload);
+        }
+    };
+
+    var wasm: std.ArrayList(u8) = .empty;
+    defer wasm.deinit(alloc);
+    try wasm.appendSlice(alloc, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    // Type 0: (i32) -> i32; Type 1: (i32, i32) -> i32; Type 2: (i64, i64) -> i64
+    try H.sec(&wasm, alloc, 1, &.{
+        3,
+        0x60, 1, 0x7f, 1, 0x7f,
+        0x60, 2, 0x7f, 0x7f, 1, 0x7f,
+        0x60, 2, 0x7e, 0x7e, 1, 0x7e,
+    });
+    // 5 funcs: f0(t0)=loop+cmn, f1(t0)=cmn+swapped cmp bitmask, f2(t1)=shifted32, f3(t2)=shifted64, f4(t0)=byte load
+    try H.sec(&wasm, alloc, 3, &.{ 5, 0, 0, 1, 2, 0 });
+    // 1 memory: 1 page (64 KiB)
+    try H.sec(&wasm, alloc, 5, &.{ 1, 0x00, 1 });
+
+    // f0(n): loop counting down to -1 with CMN (`n != -1`)
+    const b0 = [_]u8{
+        1, 1, 0x7f, // local 1 = count
+        0x03, 0x40,
+        0x20, 1, 0x41, 1, 0x6a, 0x21, 1, // count += 1
+        0x20, 0, 0x41, 1, 0x6b, 0x22, 0, // n -= 1
+        0x41, 0x7f, 0x47, 0x0d, 0, // n != -1 -> br_if 0
+        0x0b,
+        0x20, 1, 0x0b,
+    };
+
+    // f1(x): pack 10 comparisons (CMN with -1 & -4095, plus constant-on-LHS swapped compares) into a bitmask
+    var b1: std.ArrayList(u8) = .empty;
+    defer b1.deinit(alloc);
+    try b1.appendSlice(alloc, &.{ 1, 1, 0x7f }); // local 1 = mask
+    const ops = [_]u8{ 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f };
+    for (ops, 0..) |op_b, idx| {
+        // if (x <op> -1) mask |= (1 << idx)
+        try b1.appendSlice(alloc, &.{ 0x20, 0, 0x41, 0x7f, op_b, 0x04, 0x40 });
+        try b1.appendSlice(alloc, &.{ 0x20, 1, 0x41 });
+        try H.sleb32(&b1, alloc, @as(i32, 1) << @intCast(idx));
+        try b1.appendSlice(alloc, &.{ 0x72, 0x21, 1, 0x0b });
+        // if (-4095 <op> x) mask |= (1 << (idx + 10))
+        try b1.appendSlice(alloc, &.{ 0x41 });
+        try H.sleb32(&b1, alloc, -4095);
+        try b1.appendSlice(alloc, &.{ 0x20, 0, op_b, 0x04, 0x40 });
+        try b1.appendSlice(alloc, &.{ 0x20, 1, 0x41 });
+        try H.sleb32(&b1, alloc, @as(i32, 1) << @intCast(idx + 10));
+        try b1.appendSlice(alloc, &.{ 0x72, 0x21, 1, 0x0b });
+    }
+    try b1.appendSlice(alloc, &.{ 0x20, 1, 0x0b });
+
+    // f2(a, b): 32-bit shifted-register add/sub/and/or/xor with shl/shr_u/shr_s
+    const b2 = [_]u8{
+        0,
+        0x20, 0, 0x20, 1, 0x41, 2, 0x74, 0x6a, // a + (b << 2)
+        0x20, 1, 0x41, 3, 0x76, 0x6b, // - (b >>u 3)
+        0x20, 0, 0x41, 5, 0x75, 0x73, // ^ (a >>s 5)
+        0x20, 1, 0x41, 7, 0x74, 0x72, // | (b << 7)
+        0x20, 0, 0x41, 1, 0x76, 0x71, // & (a >>u 1)
+        0x0b,
+    };
+
+    // f3(a, b): 64-bit shifted-register add/sub/and/or/xor with shl/shr_u/shr_s
+    const b3 = [_]u8{
+        0,
+        0x20, 0, 0x20, 1, 0x42, 3, 0x86, 0x7c, // a + (b << 3)
+        0x20, 1, 0x42, 17, 0x88, 0x7d, // - (b >>u 17)
+        0x20, 0, 0x42, 13, 0x87, 0x85, // ^ (a >>s 13)
+        0x20, 1, 0x42, 35, 0x86, 0x84, // | (b << 35)
+        0x20, 0, 0x42, 9, 0x88, 0x83, // & (a >>u 9)
+        0x0b,
+    };
+
+    // f4(addr): byte load from mem0
+    const b4 = [_]u8{
+        0,
+        0x20, 0, 0x2d, 0, 0, // i32.load8_u offset=0
+        0x0b,
+    };
+
+    var code_sec: std.ArrayList(u8) = .empty;
+    defer code_sec.deinit(alloc);
+    try code_sec.append(alloc, 5);
+    try H.uleb(&code_sec, alloc, b0.len);
+    try code_sec.appendSlice(alloc, &b0);
+    try H.uleb(&code_sec, alloc, b1.items.len);
+    try code_sec.appendSlice(alloc, b1.items);
+    try H.uleb(&code_sec, alloc, b2.len);
+    try code_sec.appendSlice(alloc, &b2);
+    try H.uleb(&code_sec, alloc, b3.len);
+    try code_sec.appendSlice(alloc, &b3);
+    try H.uleb(&code_sec, alloc, b4.len);
+    try code_sec.appendSlice(alloc, &b4);
+    try H.sec(&wasm, alloc, 10, code_sec.items);
+
+    var diag = types.Diagnostic{};
+    const mod = try decode.decode(alloc, wasm.items, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    if (!baseline.supported) return;
+
+    const ref_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, ref_inst);
+    ref_inst.enable_native_baseline = false;
+
+    const opt_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, opt_inst);
+    opt_inst.enable_native_baseline = true;
+    opt_inst.enable_native_optimize = true;
+
+    ref_inst.mems[0].bytes()[0] = 0x5a;
+    opt_inst.mems[0].bytes()[0] = 0x5a;
+    ref_inst.mems[0].bytes()[65535] = 0xc3;
+    opt_inst.mems[0].bytes()[65535] = 0xc3;
+
+    var ro = [_]u64{0};
+    var oo = [_]u64{0};
+
+    // 1. Hot loop + out-of-line checkpoint normal completion & interrupt trap!
+    try exec.invoke(ref_inst, 0, &.{1000}, &ro, &diag);
+    try exec.invoke(opt_inst, 0, &.{1000}, &oo, &diag);
+    try std.testing.expectEqual(ro[0], oo[0]);
+
+    const ChkState = struct {
+        calls: u32 = 0,
+        stop_at: u32 = 2,
+        fn cb(ctx_ptr: ?*anyopaque) callconv(.c) u32 {
+            const st: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
+            st.calls += 1;
+            return if (st.calls >= st.stop_at) 1 else 0;
+        }
+    };
+    var compiled_loop = try compileFunction(alloc, mod, true, 0, false);
+    defer compiled_loop.memory.deinit();
+    var chk = ChkState{ .stop_at = 2 };
+    var frame_buf: [32]u64 = @splat(0);
+    frame_buf[0] = 100_000;
+    var rctx = baseline.RuntimeContext{
+        .mem0_base = opt_inst.mems[0].bytes().ptr,
+        .mem0_len = opt_inst.mems[0].bytes().len,
+        .stack_end = frame_buf[0..].ptr + frame_buf.len,
+        .checkpoint_fn = &ChkState.cb,
+        .checkpoint_ctx = @ptrCast(&chk),
+        .checkpoint_countdown = 16,
+    };
+    const trap_code = compiled_loop.entry(&rctx, &frame_buf);
+    try std.testing.expectEqual(@intFromEnum(TrapCode.interrupted), trap_code);
+    try std.testing.expectEqual(@as(u32, 2), chk.calls);
+
+    // Also verify out-of-line checkpoint runs cleanly to completion when callback returns 0!
+    chk = .{ .stop_at = 9999 };
+    frame_buf = @splat(0);
+    frame_buf[0] = 600;
+    rctx.checkpoint_countdown = 16;
+    const ok_code = compiled_loop.entry(&rctx, &frame_buf);
+    try std.testing.expectEqual(@intFromEnum(TrapCode.ok), ok_code);
+    try std.testing.expectEqual(@as(u64, 601), frame_buf[0]);
+    try std.testing.expect(chk.calls >= 3);
+
+    // 2. CMN & swapped compares across edge values
+    const cmp_vals = [_]i32{
+        std.math.minInt(i32), -4096, -4095, -4094, -2, -1, 0, 1, 4095, 4096, std.math.maxInt(i32),
+    };
+    for (cmp_vals) |v| {
+        const arg: u64 = @as(u32, @bitCast(v));
+        try exec.invoke(ref_inst, 1, &.{arg}, &ro, &diag);
+        try exec.invoke(opt_inst, 1, &.{arg}, &oo, &diag);
+        try std.testing.expectEqual(ro[0], oo[0]);
+    }
+
+    // 3. Shifted-register 32-bit & 64-bit ALU fusion
+    for ([_]u64{ 0, 1, 0x1234_5678, 0x8000_0000, 0xffff_ffff }) |a| {
+        for ([_]u64{ 0, 7, 0x9abc_def0, 0xffff_ffff }) |b| {
+            try exec.invoke(ref_inst, 2, &.{ a, b }, &ro, &diag);
+            try exec.invoke(opt_inst, 2, &.{ a, b }, &oo, &diag);
+            try std.testing.expectEqual(ro[0], oo[0]);
+
+            const a64 = (a << 32) | b;
+            const b64 = (b << 32) | a;
+            try exec.invoke(ref_inst, 3, &.{ a64, b64 }, &ro, &diag);
+            try exec.invoke(opt_inst, 3, &.{ a64, b64 }, &oo, &diag);
+            try std.testing.expectEqual(ro[0], oo[0]);
+        }
+    }
+
+    // 4. Byte mem0 bounds fast path: 0 & 65535 succeed; 65536 & 0xffff_ffff trap OOB
+    for ([_]u64{ 0, 65535 }) |addr| {
+        try exec.invoke(ref_inst, 4, &.{addr}, &ro, &diag);
+        try exec.invoke(opt_inst, 4, &.{addr}, &oo, &diag);
+        try std.testing.expectEqual(ro[0], oo[0]);
+    }
+    for ([_]u64{ 65536, 0xffff_ffff }) |addr| {
+        try std.testing.expectError(error.Trap, exec.invoke(opt_inst, 4, &.{addr}, &oo, &diag));
+    }
+    try std.testing.expectEqual(@as(u32, 5), opt_inst.nativeBaselineStats().optimized_functions);
 }
