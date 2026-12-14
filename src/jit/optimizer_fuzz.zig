@@ -28,6 +28,8 @@ const licm = @import("licm.zig");
 const load_store_forwarding = @import("load_store_forwarding.zig");
 const cost_model = @import("cost_model.zig");
 const regalloc = @import("regalloc.zig");
+const inlining = @import("inlining.zig");
+const bytecode_superops = @import("../bytecode_superops.zig");
 const bc = @import("../bytecode.zig");
 const RuntimeValue = @import("../value.zig").Value;
 
@@ -57,6 +59,10 @@ pub const FuzzSummary = struct {
     total_ra_intervals: u32 = 0,
     total_ra_safepoints: u32 = 0,
     total_ra_edge_moves: u32 = 0,
+    total_superops_matched: u32 = 0,
+    total_superop_diff_checks: u32 = 0,
+    total_inlining_summaries: u32 = 0,
+    total_inlining_plans_verified: u32 = 0,
 };
 
 fn emitStorePop(chunk: *bc.Chunk, slot: u32) !void {
@@ -792,13 +798,72 @@ pub fn runSeededSweep(allocator: std.mem.Allocator, base_seed: u64, iterations: 
         defer lsf_nogil.deinit();
         try lsf_nogil.verify(&plan, &chunk, allocator);
 
-        const abis = [_]regalloc.TargetAbi{ .darwin_aarch64, .linux_x86_64, .windows_x86_64 };
+        const abis = [_]regalloc.TargetAbi{
+            .darwin_aarch64,
+            .linux_aarch64,
+            .windows_aarch64,
+            .darwin_x86_64,
+            .linux_x86_64,
+            .windows_x86_64,
+        };
         var ra = try regalloc.allocate(&plan, &rep, &cm, &sra, abis[i % abis.len], allocator);
         defer ra.deinit();
         try ra.verify(&plan, &rep, allocator);
 
+        // Stage 11: bounded bytecode superinstruction planner (#498 / #1269).
+        var superop_budget = bytecode_superops.SuperOpBudget{ .max_bytes = 256 * 1024 };
+        var superop_plan = try bytecode_superops.build(allocator, &chunk, .{ .budget = &superop_budget });
+        defer {
+            superop_plan.deinit();
+            std.debug.assert(superop_budget.live_bytes.load(.acquire) == 0);
+        }
+
+        // Stage 12: interprocedural callee summary + guarded call inlining (#468 / #1249).
+        const caller_id: u64 = @as(u64, i) + 1;
+        _ = try inlining.analyzeCallee(allocator, caller_id, &chunk);
+        summary.total_inlining_summaries += 1;
+
+        // When the chunk contains a `.call` site, also exercise `planInlining`
+        // + `InliningPlan.verify` with a clean helper callee (or self-recursion).
+        var call_pc_opt: ?u32 = null;
+        for (chunk.code.items, 0..) |inst, pc_idx| {
+            if (inst.op == .call) {
+                call_pc_opt = @intCast(pc_idx);
+                break;
+            }
+        }
+        if (call_pc_opt) |call_pc| {
+            var helper_chunk = bc.Chunk.init(chunk_arena.allocator());
+            helper_chunk.param_count = 1;
+            helper_chunk.local_count = 1;
+            const k1 = try helper_chunk.addConst(RuntimeValue.num(1));
+            _ = try helper_chunk.emit(.load_local, 0);
+            _ = try helper_chunk.emit(.load_const, k1);
+            _ = try helper_chunk.emit(.add, 0);
+            _ = try helper_chunk.emit(.ret, 0);
+            const is_helper = (i & 1) == 0;
+            const helper_id: u64 = if (is_helper) 999_000 + @as(u64, i) else caller_id;
+            const target_chunk: *const bc.Chunk = if (is_helper) &helper_chunk else &chunk;
+            const targets = [_]inlining.CalleeTarget{.{
+                .callee_id = helper_id,
+                .chunk = target_chunk,
+                .function_name = if (is_helper) "fuzz_helper" else "fuzz_self",
+                .realm_id = 1,
+                .call_count = 100,
+            }};
+            const profiles = [_]inlining.CallSiteProfile{.{
+                .caller_id = caller_id,
+                .origin = call_pc,
+                .targets = &targets,
+            }};
+            var iplan = try inlining.planInlining(allocator, caller_id, 1, &plan, &chunk, &profiles, .{});
+            defer iplan.deinit();
+            try iplan.verify(&plan);
+            summary.total_inlining_plans_verified += 1;
+        }
+
         summary.programs_tested += 1;
-        summary.verifications_passed += 10;
+        summary.verifications_passed += 12;
         summary.total_constants_folded += cm.report.constants_folded;
         summary.total_gvn_eliminated += cm.report.gvn_eliminated;
         summary.total_gc_roots_elided += cm.report.gc_roots_elided;
@@ -813,9 +878,26 @@ pub fn runSeededSweep(allocator: std.mem.Allocator, base_seed: u64, iterations: 
         summary.total_ra_intervals += ra.stats.intervals_allocated;
         summary.total_ra_safepoints += ra.stats.safepoint_count;
         summary.total_ra_edge_moves += ra.stats.edge_moves_emitted;
+        summary.total_superops_matched += @intCast(superop_plan.inventory.fused_sites);
 
         // Differential runtime execution verification on executable families!
         switch (family) {
+            .diamond_arith_throw => {
+                // Verify unfused bytecode vs superop plan across unlimited and tight step budgets!
+                var base_locals = [_]RuntimeValue{ RuntimeValue.num(10), RuntimeValue.num(3), RuntimeValue.boolVal(false), RuntimeValue.undef(), RuntimeValue.undef(), RuntimeValue.undef() };
+                var opt_locals = base_locals;
+                for ([_]u64{ 10_000, 7 }) |budget_steps| {
+                    base_locals = .{ RuntimeValue.num(10), RuntimeValue.num(3), RuntimeValue.boolVal(false), RuntimeValue.undef(), RuntimeValue.undef(), RuntimeValue.undef() };
+                    opt_locals = base_locals;
+                    const r_base = bytecode_superops.executeReference(&chunk, &base_locals, null, budget_steps);
+                    const r_opt = bytecode_superops.executeReference(&chunk, &opt_locals, &superop_plan, budget_steps);
+                    if (r_base.status != r_opt.status or r_base.steps != r_opt.steps or r_base.final_pc != r_opt.final_pc)
+                        return error.SuperOpDifferentialMismatch;
+                    if (r_base.status == .returned and r_base.value.rawBits() != r_opt.value.rawBits())
+                        return error.SuperOpDifferentialMismatch;
+                    summary.total_superop_diff_checks += 1;
+                }
+            },
             .counted_loop_bce_licm => {
                 const elems = [_]f64{ 3.0, 5.0, 7.0, 11.0, 13.0 };
                 const locals = [_]RefEval.Val{ .{ .arr = 0 }, .{ .num = 4.0 }, .undef };
@@ -831,6 +913,21 @@ pub fn runSeededSweep(allocator: std.mem.Allocator, base_seed: u64, iterations: 
                 const locals = [_]RefEval.Val{ .{ .num = 4.0 }, .{ .num = 3.0 }, .{ .num = 9.0 }, .{ .num = 6.0 } };
                 _ = try RefEval.runAndVerify(allocator, &chunk, &plan, &sra, &bce, &licm_plan, &locals, &.{});
                 summary.differential_execs_checked += 1;
+
+                // Also verify superop differential parity on nested loops!
+                var base_l: [16]RuntimeValue = @splat(RuntimeValue.undef());
+                base_l[0] = RuntimeValue.num(4);
+                base_l[1] = RuntimeValue.num(3);
+                base_l[2] = RuntimeValue.num(9);
+                base_l[3] = RuntimeValue.num(6);
+                var opt_l = base_l;
+                const r_base = bytecode_superops.executeReference(&chunk, base_l[0..chunk.local_count], null, 100_000);
+                const r_opt = bytecode_superops.executeReference(&chunk, opt_l[0..chunk.local_count], &superop_plan, 100_000);
+                if (r_base.status != r_opt.status or r_base.steps != r_opt.steps or r_base.final_pc != r_opt.final_pc)
+                    return error.SuperOpDifferentialMismatch;
+                if (r_base.status == .returned and r_base.value.rawBits() != r_opt.value.rawBits())
+                    return error.SuperOpDifferentialMismatch;
+                summary.total_superop_diff_checks += 1;
             },
             else => {},
         }
@@ -839,18 +936,189 @@ pub fn runSeededSweep(allocator: std.mem.Allocator, base_seed: u64, iterations: 
     return summary;
 }
 
+pub const ShrinkReport = struct {
+    original_inst_count: usize,
+    shrunk_inst_count: usize,
+    constants_simplified: usize,
+    spans_removed: usize,
+    attempts: usize,
+};
+
+fn isJumpOp(op: bc.Op) bool {
+    return switch (op) {
+        .jump,
+        .jump_env,
+        .jump_if_false,
+        .jump_if_true_peek,
+        .jump_if_false_peek,
+        .jump_if_nullish_peek,
+        .jump_if_not_nullish_peek,
+        .abrupt_break,
+        .abrupt_continue,
+        => true,
+        else => false,
+    };
+}
+
+fn isHandlerPushOp(op: bc.Op) bool {
+    return switch (op) {
+        .push_handler, .push_handler_catch, .push_handler_outer => true,
+        else => false,
+    };
+}
+
+/// Compact out all `.nop` instructions from `src` while remapping every jump
+/// and exception-handler PC target accurately.
+fn compactChunkWithoutNops(arena: std.mem.Allocator, scratch: std.mem.Allocator, src: *const bc.Chunk) !bc.Chunk {
+    const n = src.code.items.len;
+    const pc_map = try scratch.alloc(u32, n + 1);
+    defer scratch.free(pc_map);
+
+    var out_pc: u32 = 0;
+    for (src.code.items, 0..) |inst, i| {
+        pc_map[i] = out_pc;
+        if (inst.op != .nop) out_pc += 1;
+    }
+    pc_map[n] = out_pc;
+
+    var dst = bc.Chunk.init(arena);
+    dst.param_count = src.param_count;
+    dst.local_count = src.local_count;
+    dst.scratch_count = src.scratch_count;
+    try dst.consts.appendSlice(arena, src.consts.items);
+    try dst.names.appendSlice(arena, src.names.items);
+    try dst.code.ensureTotalCapacity(arena, out_pc);
+
+    const handler_none = std.math.maxInt(u32);
+    for (src.code.items) |inst| {
+        if (inst.op == .nop) continue;
+        var copy = inst;
+        if (isJumpOp(copy.op) and copy.a <= n) {
+            copy.a = pc_map[copy.a];
+        } else if (isHandlerPushOp(copy.op)) {
+            if (copy.a != handler_none and copy.a <= n) copy.a = pc_map[copy.a];
+            if (copy.b != handler_none and copy.b <= n) copy.b = pc_map[copy.b];
+        }
+        dst.code.appendAssumeCapacity(copy);
+    }
+    return dst;
+}
+
+/// Deterministic delta-debugging bytecode shrinker (#491 / #492 / #1282).
+///
+/// Given an initial failing `bc.Chunk` and a deterministic `predicate(ctx,
+/// candidate)` that returns `true` when the failure still reproduces, reduces
+/// the instruction stream by iteratively deleting contiguous instruction spans
+/// (via `.nop` replacement + PC-remapped compaction) and simplifying numeric
+/// constants toward `0`/`1`, guaranteeing every accepted candidate remains
+/// `optimizer.build`-valid and still triggers `predicate`.
+pub fn shrinkFailingChunk(
+    allocator: std.mem.Allocator,
+    out_arena: std.mem.Allocator,
+    initial: *const bc.Chunk,
+    ctx: anytype,
+    comptime predicate: fn (@TypeOf(ctx), *const bc.Chunk) bool,
+) !struct { chunk: bc.Chunk, report: ShrinkReport } {
+    var report = ShrinkReport{
+        .original_inst_count = initial.code.items.len,
+        .shrunk_inst_count = initial.code.items.len,
+        .constants_simplified = 0,
+        .spans_removed = 0,
+        .attempts = 0,
+    };
+
+    var best_arena = std.heap.ArenaAllocator.init(allocator);
+    defer best_arena.deinit();
+    var best = try compactChunkWithoutNops(best_arena.allocator(), allocator, initial);
+
+    // Phase 1: ddmin-style descending span removal (granularity halving down to 1).
+    var span: usize = @max(@as(usize, 1), best.code.items.len / 2);
+    while (span >= 1) {
+        var changed = false;
+        var pos: usize = 0;
+        while (pos < best.code.items.len) {
+            const end = @min(pos + span, best.code.items.len);
+            if (end <= pos) break;
+            report.attempts += 1;
+
+            var cand_arena = std.heap.ArenaAllocator.init(allocator);
+            defer cand_arena.deinit();
+            var masked = try compactChunkWithoutNops(cand_arena.allocator(), allocator, &best);
+            for (pos..end) |k| masked.code.items[k] = .{ .op = .nop };
+
+            var compact_arena = std.heap.ArenaAllocator.init(allocator);
+            const compacted = compactChunkWithoutNops(compact_arena.allocator(), allocator, &masked) catch {
+                compact_arena.deinit();
+                pos += 1;
+                continue;
+            };
+
+            // Candidate must stay structurally valid for `optimizer.build` AND reproduce the failure.
+            var valid = false;
+            if (compacted.code.items.len > 0) {
+                if (optimizer.build(&compacted, allocator)) |*p| {
+                    var plan_mut = p.*;
+                    defer plan_mut.deinit();
+                    if (plan_mut.verifyForTesting(.function)) |_| {
+                        valid = true;
+                    } else |_| {}
+                } else |_| {}
+            }
+
+            if (valid and predicate(ctx, &compacted)) {
+                best_arena.deinit();
+                best_arena = compact_arena;
+                best = compacted;
+                report.spans_removed += 1;
+                changed = true;
+                // Stay at `pos` to greedily shrink the next span.
+                continue;
+            }
+            compact_arena.deinit();
+            pos += 1;
+        }
+        if (!changed) {
+            if (span == 1) break;
+            span /= 2;
+        } else {
+            span = @min(span, @max(@as(usize, 1), best.code.items.len / 2));
+        }
+    }
+
+    // Phase 2: simplify numeric constants toward 0 or 1.
+    for (0..best.consts.items.len) |ci| {
+        const cur_v = best.consts.items[ci];
+        if (!cur_v.isNumber()) continue;
+        for ([_]f64{ 0.0, 1.0 }) |simple_num| {
+            if (cur_v.asNum() == simple_num) break;
+            report.attempts += 1;
+            const saved = best.consts.items[ci];
+            best.consts.items[ci] = RuntimeValue.num(simple_num);
+            if (predicate(ctx, &best)) {
+                report.constants_simplified += 1;
+                break;
+            }
+            best.consts.items[ci] = saved;
+        }
+    }
+
+    const final_chunk = try compactChunkWithoutNops(out_arena, allocator, &best);
+    report.shrunk_inst_count = final_chunk.code.items.len;
+    return .{ .chunk = final_chunk, .report = report };
+}
+
 // ---- Tests ------------------------------------------------------------------
 
-test "optimizer_fuzz: 150-program deterministic seeded sweep verifies all 7 optimizer passes and differential execution (#491 / #1244)" {
+test "optimizer_fuzz: 150-program deterministic seeded sweep verifies all 12 optimizer/inlining/superop passes across 6 ABIs (#491 / #1244 / #1282)" {
     const allocator = std.testing.allocator;
     const s1 = try runSeededSweep(allocator, 0x2026_1214_0491_1244, 150);
     // Determinism check: identical seed produces identical summary counts.
     const s2 = try runSeededSweep(allocator, 0x2026_1214_0491_1244, 150);
     try std.testing.expectEqual(s1, s2);
 
-    // Non-zero denominator & active firing checks across EVERY optimizer pass!
+    // Non-zero denominator & active firing checks across EVERY pass!
     try std.testing.expectEqual(@as(u32, 150), s1.programs_tested);
-    try std.testing.expectEqual(@as(u32, 150 * 10), s1.verifications_passed);
+    try std.testing.expectEqual(@as(u32, 150 * 12), s1.verifications_passed);
     try std.testing.expectEqual(@as(u32, 90), s1.differential_execs_checked);
     try std.testing.expect(s1.total_constants_folded > 0);
     try std.testing.expect(s1.total_gvn_eliminated > 0);
@@ -866,4 +1134,42 @@ test "optimizer_fuzz: 150-program deterministic seeded sweep verifies all 7 opti
     try std.testing.expect(s1.total_ra_intervals > 0);
     try std.testing.expect(s1.total_ra_safepoints > 0);
     try std.testing.expect(s1.total_ra_edge_moves > 0);
+    try std.testing.expect(s1.total_superops_matched > 0);
+    try std.testing.expect(s1.total_superop_diff_checks >= 90);
+    try std.testing.expectEqual(@as(u32, 150), s1.total_inlining_summaries);
+    try std.testing.expect(s1.total_inlining_plans_verified > 0);
+}
+
+test "optimizer_fuzz: deterministic bytecode shrinker minimizes failing reproducer while preserving validity (#491 / #492 / #1282)" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    // Generate a real 30+ instruction diamond_arith_throw chunk.
+    const original = try generateChunk(arena.allocator(), 0x1234_5678_9abc_def0, .diamond_arith_throw);
+    try std.testing.expect(original.code.items.len >= 20);
+
+    // Simulated bug predicate: triggers whenever the chunk contains a `.mul`
+    // instruction. The shrinker must strip unrelated arithmetic/branches down
+    // to a tiny valid reproducer containing `.mul` and simplify constants!
+    const Pred = struct {
+        fn hasMul(_: @This(), chunk: *const bc.Chunk) bool {
+            for (chunk.code.items) |inst| {
+                if (inst.op == .mul) return true;
+            }
+            return false;
+        }
+    };
+
+    const res = try shrinkFailingChunk(allocator, arena.allocator(), &original, Pred{}, Pred.hasMul);
+    try std.testing.expect(Pred.hasMul(.{}, &res.chunk));
+    try std.testing.expect(res.report.shrunk_inst_count <= 6);
+    try std.testing.expect(res.report.shrunk_inst_count < res.report.original_inst_count / 3);
+    try std.testing.expect(res.report.spans_removed > 0);
+    try std.testing.expect(res.report.constants_simplified > 0);
+
+    // Final shrunk reproducer must remain valid through `optimizer.build` + `verify`.
+    var plan = try optimizer.build(&res.chunk, allocator);
+    defer plan.deinit();
+    try plan.verifyForTesting(.function);
 }
