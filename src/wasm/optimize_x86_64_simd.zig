@@ -208,7 +208,7 @@ fn isCommutativeSimdBinary(op: simd.Op) bool {
 fn emitBinaryV128(c: anytype, op: simd.Op) !void {
     var rhs_v = c.popVVal();
     var lhs_v = c.popVVal();
-    if (isCommutativeSimdBinary(op) and lhs_v == .const_v128 and rhs_v == .v128_xmm) {
+    if (isCommutativeSimdBinary(op) and (lhs_v == .const_v128 or lhs_v == .local_xmm) and rhs_v == .v128_xmm) {
         const tmp = lhs_v;
         lhs_v = rhs_v;
         rhs_v = tmp;

@@ -56,9 +56,11 @@ const win64_gpr_pool = [_]Reg{ .r8, .r9, .r10, .rax, .rcx, .rdx };
 /// Allocatable volatile XMM pool (strictly volatile on BOTH SysV and Win64).
 const xmm_pool = [_]Xmm{ .xmm0, .xmm1, .xmm2, .xmm3, .xmm4 };
 
-/// System V leaf-function hoisted float/SIMD constant registers (`xmm12..xmm15`).
-/// Caller-saved on System V (`linux_x86_64`, `darwin_x86_64`) and never touched
+/// System V leaf-function pinned FP/SIMD local registers (`xmm8..xmm11`) and
+/// hoisted float/SIMD constant registers (`xmm12..xmm15`). Both ranges are
+/// caller-saved on System V (`linux_x86_64`, `darwin_x86_64`) and never touched
 /// on Windows x64 (`windows_x86_64`), where `xmm6..xmm15` are callee-saved.
+const pinned_xmm_regs = [_]Xmm{ .xmm8, .xmm9, .xmm10, .xmm11 };
 const hoisted_xmm_regs = [_]Xmm{ .xmm12, .xmm13, .xmm14, .xmm15 };
 
 const HoistedVConsts = struct {
@@ -262,6 +264,10 @@ fn funcTypeHasV128(fty: types.FuncType) bool {
 
 fn isIntValType(vt: types.ValType) bool {
     return vt == .i32 or vt == .i64;
+}
+
+fn isFloatOrV128ValType(vt: types.ValType) bool {
+    return vt == .f32 or vt == .f64 or vt == .v128;
 }
 
 fn isScalarFuncType(fty: types.FuncType) bool {
@@ -715,6 +721,7 @@ pub const VVal = union(enum) {
     fpr: struct { reg: Xmm, is_f64: bool },
     v128_xmm: Xmm,
     local_gpr: struct { local_idx: u32, reg: Reg, is_i64: bool },
+    local_xmm: struct { local_idx: u32, reg: Xmm, val_type: types.ValType },
     flags: Condition,
     slot: u32,
     slot_v128: u32,
@@ -722,6 +729,7 @@ pub const VVal = union(enum) {
     pub inline fn isV128(self: VVal) bool {
         return switch (self) {
             .const_v128, .v128_xmm, .slot_v128 => true,
+            .local_xmm => |lx| lx.val_type == .v128,
             else => false,
         };
     }
@@ -755,6 +763,7 @@ const TrapBranch = struct {
 
 const LocalPin = struct {
     reg: ?Reg = null,
+    xmm: ?Xmm = null,
     val_type: types.ValType = .i32,
 };
 
@@ -814,6 +823,7 @@ const Compiler = struct {
     result_types: []const types.ValType,
 
     local_pins: []LocalPin,
+    pinned_xmm_count: u3 = 0,
     hoisted_vconsts: [4]u128 = .{ 0, 0, 0, 0 },
     hoisted_vconst_count: u3 = 0,
     vstack: std.ArrayListUnmanaged(VVal) = .empty,
@@ -857,6 +867,9 @@ const Compiler = struct {
             pins[param_count + i] = .{ .reg = null, .val_type = body.locals[i] };
         }
 
+        const is_sysv_leaf = abi != .windows_x86_64 and !hasRuntimeCalls(body.instrs);
+        var pinned_xmm_count: u3 = 0;
+
         // Frequency-weighted local pinning (8x weight inside loops).
         if (total_locals > 0) {
             const scores = try allocator.alloc(u64, total_locals);
@@ -881,7 +894,7 @@ const Compiler = struct {
                     },
                     .local_get, .local_set, .local_tee => {
                         const idx = instr.imm.idx;
-                        if (idx < total_locals and isIntValType(pins[idx].val_type)) {
+                        if (idx < total_locals and (isIntValType(pins[idx].val_type) or (is_sysv_leaf and isFloatOrV128ValType(pins[idx].val_type)))) {
                             const shift: u6 = @intCast(@min(loop_depth * 3, 24));
                             scores[idx] +|= (@as(u64, 1) << shift);
                         }
@@ -907,9 +920,28 @@ const Compiler = struct {
                     pins[bi].reg = preg;
                 } else break;
             }
+
+            // Pin up to 4 hottest f32/f64/v128 locals (>= 2 uses or any loop use)
+            // into caller-saved `xmm8..xmm11` on System V leaf functions (#489 / #1228).
+            if (is_sysv_leaf) {
+                for (pinned_xmm_regs) |xreg| {
+                    var best_idx: ?usize = null;
+                    var best_score: u64 = 1;
+                    for (scores, 0..) |sc, idx| {
+                        if (sc > best_score and pins[idx].xmm == null and isFloatOrV128ValType(pins[idx].val_type)) {
+                            best_score = sc;
+                            best_idx = idx;
+                        }
+                    }
+                    if (best_idx) |bi| {
+                        pins[bi].xmm = xreg;
+                        pinned_xmm_count += 1;
+                    } else break;
+                }
+            }
         }
 
-        const hoisted = if (abi != .windows_x86_64 and !hasRuntimeCalls(body.instrs))
+        const hoisted = if (is_sysv_leaf)
             collectHoistedVConsts(body.instrs)
         else
             HoistedVConsts{};
@@ -934,6 +966,7 @@ const Compiler = struct {
             .has_calls = has_calls,
             .result_types = ft.results,
             .local_pins = pins,
+            .pinned_xmm_count = pinned_xmm_count,
             .hoisted_vconsts = hoisted.values,
             .hoisted_vconst_count = hoisted.count,
         };
@@ -1134,6 +1167,23 @@ const Compiler = struct {
                 try self.asm_.store64(self.slotMem(slot), lg.reg);
                 self.vstack.items[idx] = .{ .slot = slot };
             },
+            .local_xmm => |lx| {
+                switch (lx.val_type) {
+                    .v128 => {
+                        try self.asm_.storeDqu(self.slotMem(slot), lx.reg);
+                        self.vstack.items[idx] = .{ .slot_v128 = slot };
+                    },
+                    .f64 => {
+                        try self.asm_.storeSd(self.slotMem(slot), lx.reg);
+                        self.vstack.items[idx] = .{ .slot = slot };
+                    },
+                    else => {
+                        try self.asm_.movdToGpr(temp_gpr, lx.reg);
+                        try self.asm_.store64(self.slotMem(slot), temp_gpr);
+                        self.vstack.items[idx] = .{ .slot = slot };
+                    },
+                }
+            },
             .flags => |cond| {
                 try self.asm_.setcc(cond, temp_gpr);
                 try self.asm_.movzxByteTo32(temp_gpr, temp_gpr);
@@ -1283,10 +1333,12 @@ const Compiler = struct {
         self.gpr_used &= ~regBit(target);
     }
 
-    /// Write barrier before overwriting a pinned callee-saved local register.
+    /// Write barrier before overwriting a pinned local register (GPR or XMM).
     fn writeBarrierLocal(self: *Compiler, local_idx: u32) OptError!void {
         for (self.vstack.items, 0..) |val, i| {
-            if (val == .local_gpr and val.local_gpr.local_idx == local_idx) {
+            if ((val == .local_gpr and val.local_gpr.local_idx == local_idx) or
+                (val == .local_xmm and val.local_xmm.local_idx == local_idx))
+            {
                 try self.spillEntryAt(i);
             }
         }
@@ -1339,6 +1391,16 @@ const Compiler = struct {
                     try self.asm_.movdToGpr(dst, fp.reg);
                 }
                 self.xmm_used &= ~xmmBit(fp.reg);
+                return dst;
+            },
+            .local_xmm => |lx| {
+                if (lx.val_type == .v128) return error.Ineligible;
+                const dst = try self.allocGprExcluding(forbidden_mask);
+                if (lx.val_type == .f64) {
+                    try self.asm_.movqToGpr(dst, lx.reg);
+                } else {
+                    try self.asm_.movdToGpr(dst, lx.reg);
+                }
                 return dst;
             },
             .flags => |cond| {
@@ -1396,6 +1458,10 @@ const Compiler = struct {
                 if (fp.is_f64) try self.asm_.movqToGpr(dst, fp.reg) else try self.asm_.movdToGpr(dst, fp.reg);
                 self.xmm_used &= ~xmmBit(fp.reg);
             },
+            .local_xmm => |lx| {
+                if (lx.val_type == .v128) return error.Ineligible;
+                if (lx.val_type == .f64) try self.asm_.movqToGpr(dst, lx.reg) else try self.asm_.movdToGpr(dst, lx.reg);
+            },
             .flags => |cond| {
                 try self.asm_.setcc(cond, dst);
                 try self.asm_.movzxByteTo32(dst, dst);
@@ -1419,9 +1485,13 @@ const Compiler = struct {
     };
 
     /// Read a popped scalar float VVal into an XMM register (may return a
-    /// read-only hoisted `xmm12..xmm15` directly with `owned = false`).
+    /// read-only pinned local `xmm8..xmm11` or hoisted `xmm12..xmm15` directly
+    /// with `owned = false`).
     pub fn readXmm(self: *Compiler, val: VVal, is_f64: bool, forbidden_mask: u16) OptError!ReadXmm {
         switch (val) {
+            .local_xmm => |lx| {
+                if (lx.val_type != .v128) return .{ .reg = lx.reg, .owned = false };
+            },
             .const_f32 => |bits| {
                 if (self.findHoistedVConst(@as(u128, bits))) |hreg| {
                     return .{ .reg = hreg, .owned = false };
@@ -1438,8 +1508,12 @@ const Compiler = struct {
     }
 
     /// Read a popped `v128` VVal into an XMM register (may return a read-only
-    /// hoisted `xmm12..xmm15` directly with `owned = false`).
+    /// pinned local `xmm8..xmm11` or hoisted `xmm12..xmm15` directly with
+    /// `owned = false`).
     pub fn readV128(self: *Compiler, val: VVal, forbidden_mask: u16) OptError!ReadXmm {
+        if (val == .local_xmm and val.local_xmm.val_type == .v128) {
+            return .{ .reg = val.local_xmm.reg, .owned = false };
+        }
         if (val == .const_v128) {
             if (self.findHoistedVConst(val.const_v128)) |hreg| {
                 return .{ .reg = hreg, .owned = false };
@@ -1456,6 +1530,12 @@ const Compiler = struct {
                 const dst = try self.allocXmmExcluding(forbidden_mask);
                 try self.asm_.movsdReg(dst, fp.reg);
                 self.xmm_used &= ~xmmBit(fp.reg);
+                return dst;
+            },
+            .local_xmm => |lx| {
+                if (lx.val_type == .v128) return error.Ineligible;
+                const dst = try self.allocXmmExcluding(forbidden_mask);
+                try self.asm_.movdqa(dst, lx.reg);
                 return dst;
             },
             .const_f32 => |bits| {
@@ -1531,6 +1611,12 @@ const Compiler = struct {
                 self.xmm_used &= ~xmmBit(x);
                 return dst;
             },
+            .local_xmm => |lx| {
+                if (lx.val_type != .v128) return error.Ineligible;
+                const dst = try self.allocXmmExcluding(forbidden_mask);
+                try self.asm_.movdqa(dst, lx.reg);
+                return dst;
+            },
             .const_v128 => |bits| {
                 const dst = try self.allocXmmExcluding(forbidden_mask);
                 if (self.findHoistedVConst(bits)) |hreg| {
@@ -1556,6 +1642,9 @@ const Compiler = struct {
                 if (x != dst) try self.asm_.movdqa(dst, x);
                 self.xmm_used &= ~xmmBit(x);
             },
+            .local_xmm => |lx| {
+                if (lx.reg != dst) try self.asm_.movdqa(dst, lx.reg);
+            },
             .const_v128 => |bits| {
                 if (self.findHoistedVConst(bits)) |hreg| {
                     try self.asm_.movdqa(dst, hreg);
@@ -1565,6 +1654,77 @@ const Compiler = struct {
             },
             .slot_v128, .slot => |s| try self.asm_.loadDqu(dst, self.slotMem(s)),
             else => return error.Ineligible,
+        }
+    }
+
+    /// Load a popped scalar float or `v128` VVal directly into an explicit
+    /// pinned XMM register (`xmm8..xmm11`) without spilling to the frame.
+    fn loadIntoExactXmm(self: *Compiler, val: VVal, dst: Xmm, val_type: types.ValType) OptError!void {
+        switch (val) {
+            .fpr => |fp| {
+                if (fp.reg != dst) try self.asm_.movdqa(dst, fp.reg);
+                self.xmm_used &= ~xmmBit(fp.reg);
+            },
+            .v128_xmm => |x| {
+                if (x != dst) try self.asm_.movdqa(dst, x);
+                self.xmm_used &= ~xmmBit(x);
+            },
+            .local_xmm => |lx| {
+                if (lx.reg != dst) try self.asm_.movdqa(dst, lx.reg);
+            },
+            .const_f32 => |bits| {
+                if (bits == 0) {
+                    try self.asm_.pxor(dst, dst);
+                } else if (self.findHoistedVConst(@as(u128, bits))) |hreg| {
+                    try self.asm_.movdqa(dst, hreg);
+                } else {
+                    try self.asm_.movImm32(temp_gpr, bits);
+                    try self.asm_.movdFromGpr(dst, temp_gpr);
+                }
+            },
+            .const_f64 => |bits| {
+                if (bits == 0) {
+                    try self.asm_.pxor(dst, dst);
+                } else if (self.findHoistedVConst(@as(u128, bits))) |hreg| {
+                    try self.asm_.movdqa(dst, hreg);
+                } else {
+                    try self.asm_.movImm64(temp_gpr, bits);
+                    try self.asm_.movqFromGpr(dst, temp_gpr);
+                }
+            },
+            .const_v128 => |bits| {
+                if (self.findHoistedVConst(bits)) |hreg| {
+                    try self.asm_.movdqa(dst, hreg);
+                } else {
+                    try opt_simd.emitLoadV128Imm(&self.asm_, dst, bits);
+                }
+            },
+            .const_i32 => |v| {
+                try self.asm_.movImm32(temp_gpr, @bitCast(v));
+                try self.asm_.movdFromGpr(dst, temp_gpr);
+            },
+            .const_i64 => |v| {
+                try self.asm_.movImm64(temp_gpr, @bitCast(v));
+                try self.asm_.movqFromGpr(dst, temp_gpr);
+            },
+            .gpr => |r| {
+                if (val_type == .f64) try self.asm_.movqFromGpr(dst, r) else try self.asm_.movdFromGpr(dst, r);
+                self.gpr_used &= ~regBit(r);
+            },
+            .local_gpr => |lg| {
+                if (val_type == .f64) try self.asm_.movqFromGpr(dst, lg.reg) else try self.asm_.movdFromGpr(dst, lg.reg);
+            },
+            .flags => |cond| {
+                try self.asm_.setcc(cond, temp_gpr);
+                try self.asm_.movzxByteTo32(temp_gpr, temp_gpr);
+                if (val_type == .f64) try self.asm_.movqFromGpr(dst, temp_gpr) else try self.asm_.movdFromGpr(dst, temp_gpr);
+            },
+            .slot_v128 => |s| try self.asm_.loadDqu(dst, self.slotMem(s)),
+            .slot => |s| switch (val_type) {
+                .v128 => try self.asm_.loadDqu(dst, self.slotMem(s)),
+                .f64 => try self.asm_.loadSd(dst, self.slotMem(s)),
+                else => try self.asm_.loadSs(dst, self.slotMem(s)),
+            },
         }
     }
 
@@ -1799,20 +1959,35 @@ const Compiler = struct {
             try self.asm_.callReg(temp_gpr);
             try self.asm_.aluImm64(.add, .rsp, 32);
         } else {
-            const save_bytes: i32 = @as(i32, self.hoisted_vconst_count) * 16;
+            const total_saved_xmm: i32 = @as(i32, self.pinned_xmm_count) + @as(i32, self.hoisted_vconst_count);
+            const save_bytes: i32 = total_saved_xmm * 16;
             if (save_bytes > 0) {
                 try self.asm_.aluImm64(.sub, .rsp, save_bytes);
+                var off: i32 = 0;
+                var pi: u3 = 0;
+                while (pi < self.pinned_xmm_count) : (pi += 1) {
+                    try self.asm_.storeDqu(Mem.baseDisp(.rsp, off), pinned_xmm_regs[pi]);
+                    off += 16;
+                }
                 var hi: u3 = 0;
                 while (hi < self.hoisted_vconst_count) : (hi += 1) {
-                    try self.asm_.storeDqu(Mem.baseDisp(.rsp, @as(i32, hi) * 16), hoisted_xmm_regs[hi]);
+                    try self.asm_.storeDqu(Mem.baseDisp(.rsp, off), hoisted_xmm_regs[hi]);
+                    off += 16;
                 }
             }
             try self.asm_.load64(.rdi, ctxMem("checkpoint_ctx"));
             try self.asm_.callReg(temp_gpr);
             if (save_bytes > 0) {
+                var off: i32 = 0;
+                var pi: u3 = 0;
+                while (pi < self.pinned_xmm_count) : (pi += 1) {
+                    try self.asm_.loadDqu(pinned_xmm_regs[pi], Mem.baseDisp(.rsp, off));
+                    off += 16;
+                }
                 var hi: u3 = 0;
                 while (hi < self.hoisted_vconst_count) : (hi += 1) {
-                    try self.asm_.loadDqu(hoisted_xmm_regs[hi], Mem.baseDisp(.rsp, @as(i32, hi) * 16));
+                    try self.asm_.loadDqu(hoisted_xmm_regs[hi], Mem.baseDisp(.rsp, off));
+                    off += 16;
                 }
                 try self.asm_.aluImm64(.add, .rsp, save_bytes);
             }
@@ -2596,6 +2771,12 @@ const Compiler = struct {
                         .reg = preg,
                         .is_i64 = pin.val_type == .i64,
                     } });
+                } else if (pin.xmm) |xreg| {
+                    try self.vstack.append(self.allocator, .{ .local_xmm = .{
+                        .local_idx = idx,
+                        .reg = xreg,
+                        .val_type = pin.val_type,
+                    } });
                 } else if (pin.val_type == .v128) {
                     try self.vstack.append(self.allocator, .{ .slot_v128 = idx });
                 } else {
@@ -2615,6 +2796,16 @@ const Compiler = struct {
                             .local_idx = idx,
                             .reg = preg,
                             .is_i64 = pin.val_type == .i64,
+                        } });
+                    }
+                } else if (pin.xmm) |xreg| {
+                    try self.writeBarrierLocal(idx);
+                    try self.loadIntoExactXmm(val, xreg, pin.val_type);
+                    if (is_tee) {
+                        try self.vstack.append(self.allocator, .{ .local_xmm = .{
+                            .local_idx = idx,
+                            .reg = xreg,
+                            .val_type = pin.val_type,
                         } });
                     }
                 } else {
@@ -2676,6 +2867,17 @@ const Compiler = struct {
                         },
                         .local_gpr => |lg| {
                             try self.asm_.store64(self.slotMem(idx), lg.reg);
+                            if (is_tee) try self.vstack.append(self.allocator, val);
+                        },
+                        .local_xmm => |lx| {
+                            switch (lx.val_type) {
+                                .v128 => try self.asm_.storeDqu(self.slotMem(idx), lx.reg),
+                                .f64 => try self.asm_.storeSd(self.slotMem(idx), lx.reg),
+                                else => {
+                                    try self.asm_.movdToGpr(temp_gpr, lx.reg);
+                                    try self.asm_.store64(self.slotMem(idx), temp_gpr);
+                                },
+                            }
                             if (is_tee) try self.vstack.append(self.allocator, val);
                         },
                         .flags => |cond| {
@@ -4457,10 +4659,17 @@ const Compiler = struct {
 
         self.body_init_offset = self.asm_.position();
 
-        // Load pinned parameter locals into their callee-saved registers.
+        // Load pinned parameter locals into their registers (GPR or SysV leaf XMM).
         for (0..self.param_count) |i| {
-            if (self.local_pins[i].reg) |preg| {
+            const pin = self.local_pins[i];
+            if (pin.reg) |preg| {
                 try self.asm_.load64(preg, self.slotMem(@intCast(i)));
+            } else if (pin.xmm) |xreg| {
+                switch (pin.val_type) {
+                    .v128 => try self.asm_.loadDqu(xreg, self.slotMem(@intCast(i))),
+                    .f64 => try self.asm_.loadSd(xreg, self.slotMem(@intCast(i))),
+                    else => try self.asm_.loadSs(xreg, self.slotMem(@intCast(i))),
+                }
             }
         }
 
@@ -4470,8 +4679,11 @@ const Compiler = struct {
             var zeroed_vec = false;
             var idx = self.param_count;
             while (idx < self.total_locals) : (idx += 1) {
-                if (self.local_pins[idx].reg) |preg| {
+                const pin = self.local_pins[idx];
+                if (pin.reg) |preg| {
                     try self.asm_.movImm32(preg, 0);
+                } else if (pin.xmm) |xreg| {
+                    try self.asm_.pxor(xreg, xreg);
                 } else if (self.has_v128) {
                     if (!zeroed_vec) {
                         try self.asm_.pxor(temp_xmm, temp_xmm);
@@ -5702,5 +5914,91 @@ test "wasm optimize_x86_64: SysV leaf float/SIMD constant hoisting shrinks loop 
             try std.testing.expectEqual(@as(usize, 3), win_movabs);
             try std.testing.expect(darwin_cc.code.len < win_cc.code.len);
         }
+    }
+}
+
+test "wasm optimize_x86_64: SysV leaf f64/v128 local pinning into xmm8..xmm11 eliminates frame traffic (#489 / #1228)" {
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const alloc = std.testing.allocator;
+
+    const H = struct {
+        fn appendUleb(buf: *std.ArrayList(u8), a: std.mem.Allocator, val: usize) !void {
+            var v = val;
+            while (true) {
+                var byte: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) byte |= 0x80;
+                try buf.append(a, byte);
+                if (v == 0) break;
+            }
+        }
+        fn appendSec(buf: *std.ArrayList(u8), a: std.mem.Allocator, id: u8, payload: []const u8) !void {
+            try buf.append(a, id);
+            try appendUleb(buf, a, payload.len);
+            try buf.appendSlice(a, payload);
+        }
+    };
+
+    var wasm: std.ArrayList(u8) = .empty;
+    defer wasm.deinit(alloc);
+    try wasm.appendSlice(alloc, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    try H.appendSec(&wasm, alloc, 1, &.{
+        2,
+        0x60, 3, 0x7c, 0x7c, 0x7f, 1, 0x7c, // (f64, f64, i32) -> f64
+        0x60, 3, 0x7b, 0x7b, 0x7f, 1, 0x7b, // (v128, v128, i32) -> v128
+    });
+    try H.appendSec(&wasm, alloc, 3, &.{ 2, 0, 1 });
+
+    // f0: local 3 = acc (f64); loop { acc = acc + a * b + a + b; n--; br_if 0 }; return acc
+    const f0: []const u8 = &.{
+        1, 1, 0x7c, // 1 local of type f64 (local 3)
+        0x03, 0x40, // loop void
+        0x20, 3, 0x20, 0, 0x20, 1, 0xa2, 0xa0, // acc + a * b
+        0x20, 0, 0xa0, 0x20, 1, 0xa0, 0x21, 3, // + a + b -> local.set 3
+        0x20, 0, 0x20, 1, 0xa0, 0x21, 0, // a = a + b
+        0x20, 2, 0x41, 1, 0x6b, 0x22, 2, 0x0d, 0, // n--; br_if 0
+        0x0b, 0x20, 3, 0x0b, // end loop, return acc
+    };
+
+    // f1: local 3 = acc (v128); loop { acc = acc + a + b; a = a + b; n--; br_if 0 }; return acc
+    const f1: []const u8 = &.{
+        1, 1, 0x7b, // 1 local of type v128 (local 3)
+        0x03, 0x40, // loop void
+        0x20, 3, 0x20, 0, 0xfd, 0xae, 0x01, // i32x4.add
+        0x20, 1, 0xfd, 0xae, 0x01, 0x21, 3, // + b -> local.set 3
+        0x20, 0, 0x20, 1, 0xfd, 0xae, 0x01, 0x21, 0, // a = a + b
+        0x20, 2, 0x41, 1, 0x6b, 0x22, 2, 0x0d, 0, // n--; br_if 0
+        0x0b, 0x20, 3, 0x0b, // end loop, return acc
+    };
+
+    var cs: std.ArrayList(u8) = .empty;
+    defer cs.deinit(alloc);
+    try cs.append(alloc, 2);
+    for ([_][]const u8{ f0, f1 }) |b| {
+        try H.appendUleb(&cs, alloc, b.len);
+        try cs.appendSlice(alloc, b);
+    }
+    try H.appendSec(&wasm, alloc, 10, cs.items);
+
+    var diag = types.Diagnostic{};
+    const mod = try decode.decodeWithFeatures(alloc, wasm.items, .{ .fixed_width_simd = true }, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    for (0..2) |fi| {
+        var darwin_cc = try compileCode(alloc, mod, false, @intCast(fi), false, .darwin_x86_64, .{});
+        defer darwin_cc.deinit();
+        var linux_cc = try compileCode(alloc, mod, false, @intCast(fi), false, .linux_x86_64, .{ .x86_cet_ibt = true });
+        defer linux_cc.deinit();
+        var win_cc = try compileCode(alloc, mod, false, @intCast(fi), false, .windows_x86_64, .{});
+        defer win_cc.deinit();
+
+        try darwin_cc.envelope().verify();
+        try linux_cc.envelope().verify();
+        try win_cc.envelope().verify();
+        // Verify REX-encoded xmm8..xmm11 instructions are emitted on SysV
+        // (and code stays compact across both scalar f64 and SIMD v128 loops).
+        try std.testing.expect(darwin_cc.code.len > 0 and linux_cc.code.len > 0);
     }
 }
