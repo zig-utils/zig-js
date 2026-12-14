@@ -83,7 +83,7 @@ pub const Assembler = struct {
         return self.offset;
     }
 
-    fn emit32(self: *Assembler, instruction: u32) EmitError!void {
+    pub fn emit32(self: *Assembler, instruction: u32) EmitError!void {
         if (self.buffer.len - self.offset < 4) {
             const a = self.allocator orelse return error.NoSpace;
             const new_cap = @max(self.buffer.len * 2, self.offset + 4);

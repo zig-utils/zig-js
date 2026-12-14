@@ -23,6 +23,7 @@ const types = @import("types.zig");
 const decode = @import("decode.zig");
 const validate = @import("validate.zig");
 const simd = @import("simd.zig");
+pub const baseline = @import("baseline.zig");
 
 const Allocator = std.mem.Allocator;
 pub const ValueSlot = js_value.WasmSlot;
@@ -571,7 +572,42 @@ pub const Instance = struct {
     /// GC struct/array type. Non-GC modules skip `gc_object_lock` root
     /// registration/unregistration on every invocation.
     has_gc_types: bool = false,
+    /// Owned AArch64 native baseline compiler toggle (#487 / #1150). Set false
+    /// to force the portable interpreter as a differential oracle.
+    enable_native_baseline: bool = baseline.supported,
+    native_baseline: ?*baseline.Store = null,
+    native_baseline_lock: std.atomic.Mutex = .unlocked,
+
+    pub fn nativeBaselineStats(self: *Instance) baseline.Stats {
+        while (!self.native_baseline_lock.tryLock()) std.atomic.spinLoopHint();
+        const store = self.native_baseline;
+        self.native_baseline_lock.unlock();
+        return if (store) |s| s.snapshotStats() else .{};
+    }
+
+    fn ensureNativeBaseline(self: *Instance) error{OutOfMemory}!?*baseline.Store {
+        if (!self.enable_native_baseline or !baseline.supported) return null;
+        while (!self.native_baseline_lock.tryLock()) std.atomic.spinLoopHint();
+        defer self.native_baseline_lock.unlock();
+        if (self.native_baseline) |existing| return existing;
+        const global_ptrs: []*u64 = if (self.globals.len > 0) blk: {
+            const ptrs = try self.gpa.alloc(*u64, self.globals.len);
+            for (self.globals, 0..) |g, i| {
+                ptrs[i] = switch (g.value) {
+                    .numeric => &g.value.numeric,
+                    else => &native_dummy_global_slot,
+                };
+            }
+            break :blk ptrs;
+        } else &.{};
+        errdefer if (global_ptrs.len > 0) self.gpa.free(global_ptrs);
+        const store = try baseline.Store.init(self.gpa, self.module.funcs.len, global_ptrs);
+        self.native_baseline = store;
+        return store;
+    }
 };
+
+var native_dummy_global_slot: u64 = 0;
 
 fn moduleHasGcTypes(mod: *const types.Module) bool {
     for (mod.types) |defined| {
@@ -1725,6 +1761,10 @@ pub fn instantiate(gpa: Allocator, mod: *const types.Module, imports: Imports, d
 }
 
 pub fn destroyInstance(gpa: Allocator, inst: *Instance) void {
+    if (inst.native_baseline) |store| {
+        store.deinit();
+        inst.native_baseline = null;
+    }
     const mod = inst.module;
     for (inst.tables[mod.imported_tables..]) |t| destroyTable(gpa, t);
     for (inst.mems[mod.imported_mems..]) |m| destroyMemory(gpa, m);
@@ -1901,12 +1941,96 @@ const WasmCallStackFallback = struct {
     };
 };
 
+const NativeCheckpointBridge = struct {
+    hooks: RootHooks,
+    roots: *js_value.WasmExecutionRoots,
+
+    fn invoke(raw: ?*anyopaque) callconv(.c) u32 {
+        const self: *NativeCheckpointBridge = @ptrCast(@alignCast(raw.?));
+        self.hooks.checkpoint(self.hooks.ctx, self.roots);
+        if (self.hooks.wait_interrupted) |interrupted| {
+            if (interrupted(self.hooks.ctx)) return 1;
+        }
+        return 0;
+    }
+};
+
+fn tryRunNativeBaseline(
+    inst: *Instance,
+    def_idx: u32,
+    args: []const ValueSlot,
+    results: []ValueSlot,
+    diag: *types.Diagnostic,
+) ExecError!bool {
+    const store = (try inst.ensureNativeBaseline()) orelse return false;
+    const mem0_usable = inst.mems.len > 0 and inst.mems[0].address == .i32 and !inst.mems[0].isShared();
+    const compiled = (try store.getOrCompile(inst.module, mem0_usable, def_idx)) orelse return false;
+
+    var roots: js_value.WasmExecutionRoots = .{};
+    var bridge: NativeCheckpointBridge = undefined;
+    var entered_hooks = false;
+    if (inst.root_hooks) |hooks| {
+        try hooks.enter(hooks.ctx, &roots);
+        entered_hooks = true;
+        bridge = .{ .hooks = hooks, .roots = &roots };
+    }
+    defer if (entered_hooks) inst.root_hooks.?.leave(inst.root_hooks.?.ctx, &roots);
+
+    const inline_leaf_slots = 64;
+    const inline_call_slots = 4096;
+    var leaf_buf: [inline_leaf_slots]u64 = undefined;
+    var call_buf: [inline_call_slots]u64 = undefined;
+    var heap_buf: ?[]u64 = null;
+    defer if (heap_buf) |b| inst.gpa.free(b);
+
+    const buf: []u64 = if (!compiled.has_calls and compiled.frame_slots <= inline_leaf_slots)
+        leaf_buf[0..compiled.frame_slots]
+    else if (!compiled.has_calls) blk: {
+        const alloced = try inst.gpa.alloc(u64, compiled.frame_slots);
+        heap_buf = alloced;
+        break :blk alloced;
+    } else if (compiled.frame_slots <= 32)
+        call_buf[0..]
+    else blk: {
+        const alloced = try inst.gpa.alloc(u64, @max(@as(usize, compiled.frame_slots) * 64, 16384));
+        heap_buf = alloced;
+        break :blk alloced;
+    };
+
+    for (args, 0..) |slot, i| buf[i] = slot.numericBits();
+
+    var ctx = baseline.RuntimeContext{
+        .mem0_base = if (mem0_usable) inst.mems[0].bytes().ptr else null,
+        .mem0_len = if (mem0_usable) inst.mems[0].bytes().len else 0,
+        .globals = if (store.global_ptrs.len > 0) store.global_ptrs.ptr else null,
+        .call_entries = if (store.call_entries.len > 0) store.call_entries.ptr else null,
+        .stack_end = buf.ptr + buf.len,
+        .checkpoint_fn = if (entered_hooks) NativeCheckpointBridge.invoke else null,
+        .checkpoint_ctx = if (entered_hooks) @ptrCast(&bridge) else null,
+        .call_depth = 0,
+        .checkpoint_countdown = if (inst.root_hooks) |h| @max(h.checkpoint_interval, 1) else std.math.maxInt(u32),
+    };
+
+    const raw_trap = compiled.entry(&ctx, buf.ptr);
+    const trap: baseline.TrapCode = @enumFromInt(raw_trap);
+    store.recordExecution(trap);
+    if (trap != .ok) {
+        diag.set(types.Diagnostic.no_offset, "{s}", .{trap.diagnosticMessage()});
+        return error.Trap;
+    }
+    for (results, 0..) |*slot, i| slot.* = .{ .numeric = buf[i] };
+    return true;
+}
+
 fn runDefinedSlots(f: *const FuncInst, args: []const ValueSlot, results: []ValueSlot, diag: *types.Diagnostic) ExecError!void {
     const def = f.defined;
     const fty = def.inst.module.funcTypeAt(def.inst.module.funcs[def.idx]).?;
     if (!argumentsMatchSignature(def.inst.module, fty, args, results.len)) {
         diag.set(types.Diagnostic.no_offset, "function signature mismatch", .{});
         return error.Trap;
+    }
+    if (def.inst.enable_native_baseline and baseline.supported) {
+        if (try tryRunNativeBaseline(def.inst, def.idx, args, results, diag)) return;
     }
     // Per-invocation state: reentrant by construction (a host import calling
     // back into wasm gets a fresh arena, stack, and frame set). Ordinary calls
