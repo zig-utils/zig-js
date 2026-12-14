@@ -51154,3 +51154,86 @@ fn dynamicCodeOwnedArenasWitness(allocator: std.mem.Allocator) anyerror!void {
         }
     }
 }
+
+test "core JS operations keep execution arena flat (#1145)" {
+    try runAllocationHeavyWitness(coreJsExecutionArenaFlat);
+}
+
+fn coreJsExecutionArenaFlat(allocator: std.mem.Allocator) anyerror!void {
+    const Case = struct { name: []const u8, body: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "Uint16Array.sort", .body = "u16[0]=3; u16[1]=1; u16[2]=2; u16.sort(); r = u16[0];" },
+        .{ .name = "Int32Array.sort", .body = "i32[0]=3; i32[1]=1; i32.sort(); r = i32[0];" },
+        .{ .name = "BigInt64Array.sort", .body = "bi64[0]=3n; bi64[1]=1n; bi64.sort(); r = Number(bi64[0]);" },
+        .{ .name = "Int32Array.sort(cmp)", .body = "i32[0]=3; i32[1]=1; i32.sort((a,b)=>a-b); r = i32[0];" },
+        .{ .name = "bound call", .body = "r = boundFn(3, 4);" },
+        .{ .name = "chained bound call", .body = "r = chainedBound(4);" },
+        .{ .name = "object rest", .body = "var { a, ...rest } = srcObj; r = a + rest.b;" },
+        .{ .name = "string object spread", .body = "var o = { ...'abcdef' }; r = o[0].length;" },
+        .{ .name = "Array.splice", .body = "var a = [1,2,3,4]; a.splice(1, 1, 10, 20, 30); r = a.length;" },
+        .{ .name = "String.concat(9 args)", .body = "r = 'a'.concat('b','c','d','e','f','g','h','i','j').length;" },
+        .{ .name = "Array.from(arrayLike)", .body = "r = Array.from(arrLike).length;" },
+        .{ .name = "ShadowRealm wrapped call", .body = "r = srAdd(1, 2);" },
+    };
+
+    for ([_]interp.BytecodeExecutionMode{ .tree_walker, .required }) |mode| {
+        for (cases) |c| {
+            const ctx = try Context.createWith(allocator, .{ .enable_gc = true, .enable_jit = false, .heap_limit_bytes = 64 * 1024 * 1024 });
+            defer ctx.destroy();
+            ctx.bytecode_execution_mode = mode;
+            const src = try std.fmt.allocPrint(allocator,
+                \\var r = 0;
+                \\var u16 = new Uint16Array(64);
+                \\var i32 = new Int32Array(64);
+                \\var bi64 = new BigInt64Array(64);
+                \\function add4(a, b, c, d) {{ return a + b + c + d; }}
+                \\var boundFn = add4.bind(null, 1, 2);
+                \\var chainedBound = add4.bind(null, 1).bind(null, 2).bind(null, 3);
+                \\var srcObj = {{ a: 1, b: 2, c: 3 }};
+                \\var arrLike = {{ length: 8, 0: 1, 1: 2, 2: 3, 3: 4, 4: 5, 5: 6, 6: 7, 7: 8 }};
+                \\var sr = new ShadowRealm();
+                \\var srAdd = sr.evaluate('(a, b) => a + b');
+                \\function round(count) {{ for (var i = 0; i < count; ++i) {{ {s} }} return r; }}
+                \\function frame() {{ return round(25); }}
+                \\frame.bind(null);
+            , .{c.body});
+            defer allocator.free(src);
+            const frame = try ctx.evaluateProtected(src);
+            defer std.debug.assert(ctx.unprotectValue(frame));
+            var used_after_warmup: usize = 0;
+            for (0..25) |call| {
+                if (call == 5) used_after_warmup = ctx.arena_state.queryUsed();
+                const res = try ctx.callProtected(frame, null, &.{});
+                defer std.debug.assert(ctx.unprotectValue(res));
+            }
+            const used_after = ctx.arena_state.queryUsed();
+            std.testing.expectEqual(used_after_warmup, used_after) catch |err| {
+                std.debug.print("core JS arena grew during {s} ({s}): before={d}, after={d}, delta={d}\n", .{
+                    c.name,
+                    @tagName(mode),
+                    used_after_warmup,
+                    used_after,
+                    used_after - used_after_warmup,
+                });
+                return err;
+            };
+        }
+    }
+
+    // Bounded-heap witness: 500 calls of Uint16Array.prototype.sort() used to
+    // allocate 500 * 512 KiB = 256 MiB in the execution arena and OOM a 64 MiB
+    // context after ~120 sorts; it must survive easily under a 4 MiB limit.
+    {
+        const ctx = try Context.createWith(allocator, .{ .enable_gc = true, .enable_jit = false, .heap_limit_bytes = 4 * 1024 * 1024 });
+        defer ctx.destroy();
+        const ok = try ctx.evaluate(
+            \\var u16 = new Uint16Array(64);
+            \\for (var i = 0; i < 500; i++) {
+            \\  u16[0] = 65535 - i; u16[1] = i; u16[2] = 42;
+            \\  u16.sort();
+            \\}
+            \\u16[0] === 42 && u16[63] === 65535;
+        );
+        try std.testing.expect(ok.isBoolean() and ok.asBool());
+    }
+}

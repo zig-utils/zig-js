@@ -1224,7 +1224,8 @@ fn createDataIndexOrThrow(self: *Interpreter, target: Value, k: usize, v: Value)
         // does the next-index check and append under `elements_lock`.
         if (try target.asObj().appendDataIndexIfDense(self.arena, k, v)) return;
     }
-    const key = try std.fmt.allocPrint(self.arena, "{d}", .{k});
+    var key_buf: [24]u8 = undefined;
+    const key = std.fmt.bufPrint(&key_buf, "{d}", .{k}) catch unreachable;
     if (!target.isObject()) return self.throwError("TypeError", "Cannot create property on non-object");
     if (!try defineDescriptorResult(self, target.asObj(), key, .data(v)))
         return self.throwError("TypeError", "Cannot create property");
@@ -1326,7 +1327,8 @@ pub fn arrayFrom(ctx: *anyopaque, this: Value, args: []const Value) HostError!Va
     const result_root = try self.pushTempRoot(result);
     var i: usize = 0;
     while (i < len) : (i += 1) {
-        const key = try std.fmt.allocPrint(self.arena, "{d}", .{i});
+        var key_buf: [24]u8 = undefined;
+        const key = std.fmt.bufPrint(&key_buf, "{d}", .{i}) catch unreachable;
         const v = try self.getProperty(self.tempRoot(array_like_root, Value.obj(array_like)), key);
         const mapped: Value = if (mapping) try self.callValueWithThis(self.tempRoot(map_root, map_fn), &.{ v, Value.num(@floatFromInt(i)) }, self.tempRoot(this_root, this_arg)) else v;
         try createDataIndexOrThrow(self, self.tempRoot(result_root, result), i, mapped);
@@ -1460,7 +1462,8 @@ fn arrayFromAsyncImpl(self: *Interpreter, out_promise: Value, C: Value, items: V
     const result: Value = if (use_ctor) try self.construct(C, &.{Value.num(to_length)}) else try self.newArray();
     var i: usize = 0;
     while (i < len) : (i += 1) {
-        const key = try std.fmt.allocPrint(self.arena, "{d}", .{i});
+        var key_buf: [24]u8 = undefined;
+        const key = std.fmt.bufPrint(&key_buf, "{d}", .{i}) catch unreachable;
         const v = try self.awaitValue(try self.getProperty(Value.obj(array_like), key));
         const mapped: Value = if (mapping) try self.awaitValue(try self.callValueWithThis(mapfn, &.{ v, Value.num(@floatFromInt(i)) }, this_arg)) else v;
         try createDataIndexOrThrow(self, result, i, mapped);

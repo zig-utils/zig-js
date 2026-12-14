@@ -10973,6 +10973,22 @@ pub const Interpreter = struct {
             }
         }
 
+        fn prepare(buf: *RootedArgBuffer, self: *Interpreter, len: usize) EvalError![]Value {
+            buf.begin(self);
+            if (len <= buf.stack.len) {
+                const dest = buf.stack[0..len];
+                @memset(dest, Value.undef());
+                buf.roots.values = dest;
+                return dest;
+            }
+            const alloc = gc_mod.temporaryAllocator(self.arena);
+            buf.heap_alloc = alloc;
+            try buf.heap.resize(alloc, len);
+            @memset(buf.heap.items, Value.undef());
+            buf.roots.values = buf.heap.items;
+            return buf.heap.items;
+        }
+
         fn slice(buf: *const RootedArgBuffer) []const Value {
             return buf.roots.values;
         }
@@ -11603,20 +11619,41 @@ pub const Interpreter = struct {
             // Walk the chain instead of recursing per link: [[Call]] on a bound
             // function only prepends its arguments and swaps `this`, none of it
             // observable, so a 200,000-link chain must not cost 200,000 native
-            // frames (#940). Each link's arguments go in front of the ones
-            // collected so far, and the innermost bound `this` is the one used.
-            var bf: *BoundFn = @ptrCast(@alignCast(erased));
-            var target = bf.target;
-            var call_args = try self.concatArgs(bf.args, args);
-            var bound_this = bf.this;
+            // frames (#940). Pass 1 sums total bound arguments and resolves the
+            // innermost target/`this`; pass 2 fills one O(N) rooted buffer
+            // without touching the execution arena (#1145).
+            const first_bf: *BoundFn = @ptrCast(@alignCast(erased));
+            var target = first_bf.target;
+            var bound_this = first_bf.this;
+            var total_bound: usize = first_bf.args.len;
             while (target.isObject()) {
                 const next = target.asObj().boundFunction() orelse break;
-                bf = @ptrCast(@alignCast(next));
-                call_args = try self.concatArgs(bf.args, call_args);
-                bound_this = bf.this;
-                target = bf.target;
+                const next_bf: *BoundFn = @ptrCast(@alignCast(next));
+                total_bound += next_bf.args.len;
+                bound_this = next_bf.this;
+                target = next_bf.target;
             }
-            return self.callValueWithThisAtSite(target, call_args, bound_this, site);
+            if (total_bound == 0) {
+                return self.callValueWithThisAtSite(target, args, bound_this, site);
+            }
+            const total_len = total_bound + args.len;
+            var arg_buf: RootedArgBuffer = .{};
+            defer arg_buf.deinit(self);
+            const dest = try arg_buf.prepare(self, total_len);
+            if (args.len != 0) @memcpy(dest[total_bound..], args);
+            var write_end: usize = total_bound;
+            var cur_bf = first_bf;
+            while (true) {
+                const n = cur_bf.args.len;
+                if (n != 0) {
+                    write_end -= n;
+                    @memcpy(dest[write_end .. write_end + n], cur_bf.args);
+                }
+                if (!cur_bf.target.isObject()) break;
+                const next = cur_bf.target.asObj().boundFunction() orelse break;
+                cur_bf = @ptrCast(@alignCast(next));
+            }
+            return self.callValueWithThisAtSite(target, arg_buf.slice(), bound_this, site);
         }
         if (obj.errorCtor()) |name| return self.callErrorConstructor(obj, name, args, callee);
         if (obj.hostClassHooks()) |hooks| if (hooks.call) |call| {
@@ -11862,16 +11899,6 @@ pub const Interpreter = struct {
         try obj.setOwn(self.arena, self.root_shape, "name", try Value.boundName(self.arena, base_name));
         try obj.setAttr(self.arena, "name", ro_attr);
         return Value.obj(obj);
-    }
-
-    /// Concatenate bound args with call args (for invoking a bound function).
-    fn concatArgs(self: *Interpreter, a: []const Value, b: []const Value) EvalError![]const Value {
-        if (a.len == 0) return b;
-        if (b.len == 0) return a;
-        const out = try self.arena.alloc(Value, a.len + b.len);
-        @memcpy(out[0..a.len], a);
-        @memcpy(out[a.len..], b);
-        return out;
     }
 
     pub fn makeErrorWithArgs(self: *Interpreter, name: []const u8, args: []const Value) EvalError!Value {
@@ -12889,20 +12916,40 @@ pub const Interpreter = struct {
             // Walked rather than recursed, for the same reason as [[Call]]
             // (#940); step 4 of 10.4.1.2 applies once per link, so newTarget
             // follows the chain whenever it still names the link being unwrapped.
-            var bf: *BoundFn = @ptrCast(@alignCast(erased));
+            const first_bf: *BoundFn = @ptrCast(@alignCast(erased));
             var current = callee;
-            var target = bf.target;
-            var ctor_args = try self.concatArgs(bf.args, args);
+            var target = first_bf.target;
+            var total_bound: usize = first_bf.args.len;
             var nt = if (std.meta.eql(new_target, current)) target else new_target;
             while (target.isObject()) {
                 const next = target.asObj().boundFunction() orelse break;
                 current = target;
-                bf = @ptrCast(@alignCast(next));
-                ctor_args = try self.concatArgs(bf.args, ctor_args);
-                if (std.meta.eql(nt, current)) nt = bf.target;
-                target = bf.target;
+                const next_bf: *BoundFn = @ptrCast(@alignCast(next));
+                total_bound += next_bf.args.len;
+                if (std.meta.eql(nt, current)) nt = next_bf.target;
+                target = next_bf.target;
             }
-            return self.constructNTAtSite(target, ctor_args, nt, site);
+            if (total_bound == 0) {
+                return self.constructNTAtSite(target, args, nt, site);
+            }
+            const total_len = total_bound + args.len;
+            var arg_buf: RootedArgBuffer = .{};
+            defer arg_buf.deinit(self);
+            const dest = try arg_buf.prepare(self, total_len);
+            if (args.len != 0) @memcpy(dest[total_bound..], args);
+            var write_end: usize = total_bound;
+            var cur_bf = first_bf;
+            while (true) {
+                const n = cur_bf.args.len;
+                if (n != 0) {
+                    write_end -= n;
+                    @memcpy(dest[write_end .. write_end + n], cur_bf.args);
+                }
+                if (!cur_bf.target.isObject()) break;
+                const next = cur_bf.target.asObj().boundFunction() orelse break;
+                cur_bf = @ptrCast(@alignCast(next));
+            }
+            return self.constructNTAtSite(target, arg_buf.slice(), nt, site);
         }
         if (obj.errorCtor()) |name| return self.callErrorConstructor(obj, name, args, new_target);
         if (obj.hostClassHooks()) |hooks| if (hooks.construct) |construct_callback| {
@@ -14906,8 +14953,11 @@ pub const Interpreter = struct {
             .string => {
                 var code_units = StringCodeUnitIterator.initValue(src);
                 var i: usize = 0;
-                while (code_units.next()) |cu| : (i += 1)
-                    try self.defineLiteralDataProp(self.tempRoot(target_root, target).asObj(), try std.fmt.allocPrint(self.arena, "{d}", .{i}), try self.stringValueFromCodeUnit(cu.unit));
+                while (code_units.next()) |cu| : (i += 1) {
+                    var idx_buf: [24]u8 = undefined;
+                    const idx_key = std.fmt.bufPrint(&idx_buf, "{d}", .{i}) catch unreachable;
+                    try self.defineLiteralDataProp(self.tempRoot(target_root, target).asObj(), idx_key, try self.stringValueFromCodeUnit(cu.unit));
+                }
             },
             else => {}, // null/undefined/number/boolean spread → no own enumerable props
         }
@@ -19210,6 +19260,9 @@ pub const Interpreter = struct {
             return self.throwDestructureError(if (props.len != 0 and props[0].key_expr == null) props[0].key else null);
         const source_root = try self.pushTempRoot(val);
         defer self.restoreTempRoots(source_root);
+        var scratch = self.stringScratch();
+        defer scratch.deinit();
+        const tmp = scratch.allocator();
         var consumed: std.ArrayListUnmanaged([]const u8) = .empty;
         for (props) |prop| {
             const key = if (prop.key_expr) |ke| key: {
@@ -19217,9 +19270,9 @@ pub const Interpreter = struct {
                 // Excluded keys stay live through later getters and rest-copy.
                 // StringCell payload storage stays stable when its cell moves.
                 _ = try self.pushTempRoot(primitive);
-                break :key try self.keyOf(primitive);
-            } else try value.encodeStringKey(self.arena, prop.key);
-            try consumed.append(self.arena, key);
+                break :key try self.keyOfIn(tmp, primitive);
+            } else try value.encodeStringKey(tmp, prop.key);
+            if (rest != null) try consumed.append(tmp, key);
             // KeyedDestructuringAssignmentEvaluation: when the target is a plain
             // member reference (assignment form), its reference (base, then the key
             // EXPRESSION) is evaluated BEFORE GetV(value, key) — and ToPropertyKey of
@@ -19327,7 +19380,8 @@ pub const Interpreter = struct {
             var code_units = StringCodeUnitIterator.initValue(val);
             var i: usize = 0;
             outer_str: while (code_units.next()) |cu| : (i += 1) {
-                const k = try std.fmt.allocPrint(self.arena, "{d}", .{i});
+                var idx_buf: [24]u8 = undefined;
+                const k = std.fmt.bufPrint(&idx_buf, "{d}", .{i}) catch unreachable;
                 for (excluded) |excluded_key| {
                     if (std.mem.eql(u8, excluded_key, k)) continue :outer_str;
                 }
@@ -19338,8 +19392,11 @@ pub const Interpreter = struct {
     }
 
     pub fn objectRestVM(self: *Interpreter, val: Value, excluded_values: []const Value) EvalError!Value {
+        var scratch = self.stringScratch();
+        defer scratch.deinit();
+        const tmp = scratch.allocator();
         var excluded: std.ArrayListUnmanaged([]const u8) = .empty;
-        for (excluded_values) |key| try excluded.append(self.arena, try self.keyOf(key));
+        for (excluded_values) |key| try excluded.append(tmp, try self.keyOfIn(tmp, key));
         return self.copyObjectRest(val, excluded.items);
     }
 
@@ -22945,7 +23002,11 @@ pub const Interpreter = struct {
                 }
             }
             try self.arraySetLengthThrowing(self.tempRoot(removed_root, removed).asObj(), del);
-            const dense_inserts = try self.arena.alloc(Value, item_count);
+            var inline_inserts: [8]Value = undefined;
+            const insert_tmp = gc_mod.temporaryAllocator(self.arena);
+            const heap_inserts: ?[]Value = if (item_count > inline_inserts.len) try insert_tmp.alloc(Value, item_count) else null;
+            defer if (heap_inserts) |buf| insert_tmp.free(buf);
+            const dense_inserts = if (heap_inserts) |buf| buf else inline_inserts[0..item_count];
             for (dense_inserts, 0..) |*insert, index|
                 insert.* = self.arrayMethodArgument(roots, args, index + 2);
             // Dense fast path: an ordinary array with no holes/accessors/sparse
@@ -23587,17 +23648,16 @@ pub const Interpreter = struct {
 
         const string = if (receiver_is_string) receiver else try self.toStringValue(receiver);
         // Keep ordinary short calls metadata-allocation-free. Larger calls use
-        // one exact compile-time-independent slice so each observable ToString
-        // runs once and its immutable result survives until final construction.
-        var inline_pieces: [8]Value = undefined;
-        const pieces = if (piece_count <= inline_pieces.len)
-            inline_pieces[0..piece_count]
-        else
-            try self.arena.alloc(Value, piece_count);
+        // one rooted scratch slice so each observable ToString runs once and
+        // its result stays rooted until final construction (#1145).
+        var piece_buf: RootedArgBuffer = .{};
+        defer piece_buf.deinit(self);
+        const pieces = try piece_buf.prepare(self, piece_count);
+        @memset(pieces, Value.undef());
         pieces[0] = string;
         for (args, 1..) |argument, index|
             pieces[index] = try self.toStringValue(argument);
-        return self.concatStringSequence(pieces);
+        return self.concatStringSequence(piece_buf.slice());
     }
 
     fn stringConcatValue(self: *Interpreter, string: Value, args: []const Value) EvalError!Value {
@@ -28551,11 +28611,14 @@ fn srWrappedCallFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const fnobj = self.active_native orelse return Value.undef();
     const data: *SrWrappedData = @ptrCast(@alignCast(fnobj.private_data orelse return Value.undef()));
-    const wargs = try self.arena.alloc(Value, args.len);
+    var wargs_buf: Interpreter.RootedArgBuffer = .{};
+    defer wargs_buf.deinit(self);
+    const wargs = try wargs_buf.prepare(self, args.len);
+    @memset(wargs, Value.undef());
     for (args, 0..) |arg_v, i| wargs[i] = try srWrapValue(self, data.target_env, data.caller_env, arg_v);
     // WrappedFunction [[Call]]: a normal completion is wrapped outward; an abrupt
     // one is re-thrown as a TypeError in the *calling* realm.
-    const r = self.callValueWithThis(Value.obj(data.target), wargs, Value.undef()) catch |e| {
+    const r = self.callValueWithThis(Value.obj(data.target), wargs_buf.slice(), Value.undef()) catch |e| {
         if (e == error.Throw) return throwErrorInRealm(self, data.caller_env, "TypeError", "WrappedFunction: the wrapped target threw");
         return e;
     };
@@ -32448,8 +32511,10 @@ fn taSortDefault(self: *Interpreter, src: *const value.TypedArrayData, dst: *val
         return;
     }
     if (try taSortDefaultTwoByte(self, src, dst, len)) return;
+    const tmp = gc_mod.temporaryAllocator(self.arena);
     if (src.kind.isBigInt()) {
-        var items = try self.arena.alloc(i128, len);
+        const items = try tmp.alloc(i128, len);
+        defer tmp.free(items);
         var i: usize = 0;
         while (i < len) : (i += 1) items[i] = value.taReadBig(src, i);
         std.sort.block(i128, items, {}, struct {
@@ -32462,7 +32527,8 @@ fn taSortDefault(self: *Interpreter, src: *const value.TypedArrayData, dst: *val
         return;
     }
 
-    var items = try self.arena.alloc(f64, len);
+    const items = try tmp.alloc(f64, len);
+    defer tmp.free(items);
     var i: usize = 0;
     while (i < len) : (i += 1) items[i] = value.taRead(src, i).asNum();
     std.sort.block(f64, items, {}, taDefaultNumberLess);
@@ -32476,7 +32542,9 @@ fn taSortDefaultTwoByte(self: *Interpreter, src: *const value.TypedArrayData, ds
         else => return false,
     }
 
-    const counts = try self.arena.alloc(usize, 65536);
+    const tmp = gc_mod.temporaryAllocator(self.arena);
+    const counts = try tmp.alloc(usize, 65536);
+    defer tmp.free(counts);
     @memset(counts, 0);
     var i: usize = 0;
     while (i < len) : (i += 1) counts[taReadRawU16(src, i)] += 1;
@@ -32565,7 +32633,16 @@ fn taDefaultNumberLess(_: void, a: f64, b: f64) bool {
 
 fn taSort(self: *Interpreter, buf: []Value, cmp: Value) EvalError!void {
     if (buf.len < 2) return;
-    const tmp = try self.arena.alloc(Value, buf.len);
+    const sort_alloc = gc_mod.temporaryAllocator(self.arena);
+    const tmp = try sort_alloc.alloc(Value, buf.len);
+    defer sort_alloc.free(tmp);
+    @memset(tmp, Value.undef());
+    var buf_roots = OperandRoots{ .values = buf, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &buf_roots;
+    defer self.gc_operand_roots = buf_roots.previous;
+    var tmp_roots = OperandRoots{ .values = tmp, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &tmp_roots;
+    defer self.gc_operand_roots = tmp_roots.previous;
     var from = buf;
     var to = tmp;
     var width: usize = 1;
