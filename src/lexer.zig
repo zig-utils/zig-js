@@ -200,122 +200,121 @@ pub const Keyword = enum(u8) {
     }
 };
 
-/// O(1) length-and-first-byte keyword classifier run once when an identifier
+inline fn kw2(s: *const [2]u8) u16 {
+    return @bitCast(s.*);
+}
+inline fn kw3(s: *const [3]u8) u32 {
+    return @as(u32, @as(u16, @bitCast(s[0..2].*))) | (@as(u32, s[2]) << 16);
+}
+inline fn kw4(s: *const [4]u8) u32 {
+    return @bitCast(s.*);
+}
+inline fn kw567(comptime n: usize, s: *const [n]u8) u64 {
+    const lo: u32 = @bitCast(s[0..4].*);
+    const hi: u32 = @bitCast(s[n - 4 .. n].*);
+    return @as(u64, lo) | (@as(u64, hi) << 32);
+}
+inline fn kw8(s: *const [8]u8) u64 {
+    return @bitCast(s.*);
+}
+
+/// O(1) length-and-word-packed keyword classifier run once when an identifier
 /// token is lexed. Returns `.none` for ordinary identifiers without scanning a
-/// string table.
+/// string table or calling `mem.eql` (#496 / #1224).
 pub fn classifyKeyword(text: []const u8) Keyword {
     if (text.len < 2 or text.len > 10) return .none;
     const c0 = text[0];
     if (c0 < 'a' or c0 > 'y') return .none;
-    switch (text.len) {
-        2 => switch (text[0]) {
-            'a' => if (text[1] == 's') return .as,
-            'd' => if (text[1] == 'o') return .do,
-            'i' => {
-                if (text[1] == 'f') return .@"if";
-                if (text[1] == 'n') return .in;
-            },
-            'o' => if (text[1] == 'f') return .of,
-            else => {},
+    return switch (text.len) {
+        2 => switch (kw2(text[0..2])) {
+            comptime kw2("as") => .as,
+            comptime kw2("do") => .do,
+            comptime kw2("if") => .@"if",
+            comptime kw2("in") => .in,
+            comptime kw2("of") => .of,
+            else => .none,
         },
-        3 => switch (text[0]) {
-            'f' => if (text[1] == 'o' and text[2] == 'r') return .@"for",
-            'g' => if (text[1] == 'e' and text[2] == 't') return .get,
-            'l' => if (text[1] == 'e' and text[2] == 't') return .let,
-            'n' => if (text[1] == 'e' and text[2] == 'w') return .new,
-            's' => if (text[1] == 'e' and text[2] == 't') return .set,
-            't' => if (text[1] == 'r' and text[2] == 'y') return .@"try",
-            'v' => if (text[1] == 'a' and text[2] == 'r') return .@"var",
-            else => {},
+        3 => switch (kw3(text[0..3])) {
+            comptime kw3("for") => .@"for",
+            comptime kw3("get") => .get,
+            comptime kw3("let") => .let,
+            comptime kw3("new") => .new,
+            comptime kw3("set") => .set,
+            comptime kw3("try") => .@"try",
+            comptime kw3("var") => .@"var",
+            else => .none,
         },
-        4 => switch (text[0]) {
-            'c' => if (std.mem.eql(u8, text, "case")) return .case,
-            'e' => {
-                if (std.mem.eql(u8, text, "else")) return .@"else";
-                if (std.mem.eql(u8, text, "enum")) return .@"enum";
-                if (std.mem.eql(u8, text, "eval")) return .eval;
-            },
-            'f' => if (std.mem.eql(u8, text, "from")) return .from,
-            'm' => if (std.mem.eql(u8, text, "meta")) return .meta,
-            'n' => if (std.mem.eql(u8, text, "null")) return .@"null",
-            't' => {
-                if (std.mem.eql(u8, text, "this")) return .this;
-                if (std.mem.eql(u8, text, "true")) return .@"true";
-            },
-            'v' => if (std.mem.eql(u8, text, "void")) return .void,
-            'w' => if (std.mem.eql(u8, text, "with")) return .with,
-            else => {},
+        4 => switch (kw4(text[0..4])) {
+            comptime kw4("case") => .case,
+            comptime kw4("else") => .@"else",
+            comptime kw4("enum") => .@"enum",
+            comptime kw4("eval") => .eval,
+            comptime kw4("from") => .from,
+            comptime kw4("meta") => .meta,
+            comptime kw4("null") => .@"null",
+            comptime kw4("this") => .this,
+            comptime kw4("true") => .@"true",
+            comptime kw4("void") => .void,
+            comptime kw4("with") => .with,
+            else => .none,
         },
-        5 => switch (text[0]) {
-            'a' => {
-                if (std.mem.eql(u8, text, "async")) return .async;
-                if (std.mem.eql(u8, text, "await")) return .await;
-            },
-            'b' => if (std.mem.eql(u8, text, "break")) return .@"break",
-            'c' => {
-                if (std.mem.eql(u8, text, "const")) return .@"const";
-                if (std.mem.eql(u8, text, "class")) return .class;
-                if (std.mem.eql(u8, text, "catch")) return .@"catch";
-            },
-            'd' => if (std.mem.eql(u8, text, "defer")) return .@"defer",
-            'f' => if (std.mem.eql(u8, text, "false")) return .@"false",
-            's' => if (std.mem.eql(u8, text, "super")) return .super,
-            't' => if (std.mem.eql(u8, text, "throw")) return .throw,
-            'u' => if (std.mem.eql(u8, text, "using")) return .using,
-            'w' => if (std.mem.eql(u8, text, "while")) return .@"while",
-            'y' => if (std.mem.eql(u8, text, "yield")) return .yield,
-            else => {},
+        5 => switch (kw567(5, text[0..5])) {
+            comptime kw567(5, "async") => .async,
+            comptime kw567(5, "await") => .await,
+            comptime kw567(5, "break") => .@"break",
+            comptime kw567(5, "catch") => .@"catch",
+            comptime kw567(5, "class") => .class,
+            comptime kw567(5, "const") => .@"const",
+            comptime kw567(5, "defer") => .@"defer",
+            comptime kw567(5, "false") => .@"false",
+            comptime kw567(5, "super") => .super,
+            comptime kw567(5, "throw") => .throw,
+            comptime kw567(5, "using") => .using,
+            comptime kw567(5, "while") => .@"while",
+            comptime kw567(5, "yield") => .yield,
+            else => .none,
         },
-        6 => switch (text[0]) {
-            'd' => if (std.mem.eql(u8, text, "delete")) return .delete,
-            'e' => if (std.mem.eql(u8, text, "export")) return .@"export",
-            'i' => if (std.mem.eql(u8, text, "import")) return .import,
-            'p' => if (std.mem.eql(u8, text, "public")) return .public,
-            'r' => if (std.mem.eql(u8, text, "return")) return .@"return",
-            's' => {
-                if (std.mem.eql(u8, text, "switch")) return .@"switch";
-                if (std.mem.eql(u8, text, "static")) return .static;
-                if (std.mem.eql(u8, text, "source")) return .source;
-            },
-            't' => {
-                if (std.mem.eql(u8, text, "typeof")) return .typeof;
-                if (std.mem.eql(u8, text, "target")) return .target;
-            },
-            else => {},
+        6 => switch (kw567(6, text[0..6])) {
+            comptime kw567(6, "delete") => .delete,
+            comptime kw567(6, "export") => .@"export",
+            comptime kw567(6, "import") => .import,
+            comptime kw567(6, "public") => .public,
+            comptime kw567(6, "return") => .@"return",
+            comptime kw567(6, "source") => .source,
+            comptime kw567(6, "static") => .static,
+            comptime kw567(6, "switch") => .@"switch",
+            comptime kw567(6, "target") => .target,
+            comptime kw567(6, "typeof") => .typeof,
+            else => .none,
         },
-        7 => switch (text[0]) {
-            'd' => if (std.mem.eql(u8, text, "default")) return .default,
-            'e' => if (std.mem.eql(u8, text, "extends")) return .extends,
-            'f' => if (std.mem.eql(u8, text, "finally")) return .finally,
-            'p' => {
-                if (std.mem.eql(u8, text, "private")) return .private;
-                if (std.mem.eql(u8, text, "package")) return .package;
-            },
-            else => {},
+        7 => switch (kw567(7, text[0..7])) {
+            comptime kw567(7, "default") => .default,
+            comptime kw567(7, "extends") => .extends,
+            comptime kw567(7, "finally") => .finally,
+            comptime kw567(7, "package") => .package,
+            comptime kw567(7, "private") => .private,
+            else => .none,
         },
-        8 => switch (text[0]) {
-            'a' => if (std.mem.eql(u8, text, "accessor")) return .accessor,
-            'c' => if (std.mem.eql(u8, text, "continue")) return .@"continue",
-            'd' => if (std.mem.eql(u8, text, "debugger")) return .debugger,
-            'f' => if (std.mem.eql(u8, text, "function")) return .function,
-            else => {},
+        8 => switch (kw8(text[0..8])) {
+            comptime kw8("accessor") => .accessor,
+            comptime kw8("continue") => .@"continue",
+            comptime kw8("debugger") => .debugger,
+            comptime kw8("function") => .function,
+            else => .none,
         },
-        9 => switch (text[0]) {
-            'a' => if (std.mem.eql(u8, text, "arguments")) return .arguments,
-            'i' => if (std.mem.eql(u8, text, "interface")) return .interface,
-            'p' => if (std.mem.eql(u8, text, "protected")) return .protected,
-            else => {},
+        9 => switch (kw8(text[0..8])) {
+            comptime kw8("argument") => if (text[8] == 's') .arguments else .none,
+            comptime kw8("interfac") => if (text[8] == 'e') .interface else .none,
+            comptime kw8("protecte") => if (text[8] == 'd') .protected else .none,
+            else => .none,
         },
-        10 => switch (text[0]) {
-            'i' => {
-                if (std.mem.eql(u8, text, "instanceof")) return .instanceof;
-                if (std.mem.eql(u8, text, "implements")) return .implements;
-            },
-            else => {},
+        10 => switch (kw8(text[0..8])) {
+            comptime kw8("instance") => if (kw2(text[8..10]) == comptime kw2("of")) .instanceof else .none,
+            comptime kw8("implemen") => if (kw2(text[8..10]) == comptime kw2("ts")) .implements else .none,
+            else => .none,
         },
-        else => {},
-    }
-    return .none;
+        else => .none,
+    };
 }
 
 pub const Token = struct {
@@ -1288,6 +1287,7 @@ pub const Lexer = struct {
 
     const FirstByteClass = enum(u8) {
         punct,
+        single_punct,
         ident_ascii,
         digit,
         quote,
@@ -1297,8 +1297,31 @@ pub const Lexer = struct {
         backslash_or_non_ascii,
     };
 
+    const single_char_token_table: [256]TokenKind = blk: {
+        var table: [256]TokenKind = @splat(.eof);
+        table['('] = .lparen;
+        table[')'] = .rparen;
+        table['{'] = .lbrace;
+        table['['] = .lbracket;
+        table[']'] = .rbracket;
+        table[';'] = .semicolon;
+        table[','] = .comma;
+        table[':'] = .colon;
+        table['~'] = .tilde;
+        break :blk table;
+    };
+
     const first_byte_table: [256]FirstByteClass = blk: {
         var table: [256]FirstByteClass = @splat(.punct);
+        table['('] = .single_punct;
+        table[')'] = .single_punct;
+        table['{'] = .single_punct;
+        table['['] = .single_punct;
+        table[']'] = .single_punct;
+        table[';'] = .single_punct;
+        table[','] = .single_punct;
+        table[':'] = .single_punct;
+        table['~'] = .single_punct;
         for ('a'..('z' + 1)) |b| table[b] = .ident_ascii;
         for ('A'..('Z' + 1)) |b| table[b] = .ident_ascii;
         table['_'] = .ident_ascii;
@@ -1325,6 +1348,10 @@ pub const Lexer = struct {
 
         const c = self.src[self.i];
         switch (first_byte_table[c]) {
+            .single_punct => {
+                self.i = start + 1;
+                return tok(single_char_token_table[c], self.src[start .. start + 1], start);
+            },
             .ident_ascii => {
                 const src = self.src;
                 var pos = start + 1;

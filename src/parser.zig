@@ -1003,11 +1003,13 @@ pub const Parser = struct {
     /// bodies. Consumers copy these entries into their context-owned registry
     /// before the parser value leaves scope.
     statement_locations: std.ArrayListUnmanaged(StatementLocation) = .empty,
-    /// Offsets of every `super` and `#` in the source, found on first use, so
-    /// per-function "does this text contain it" checks cost a binary search
-    /// instead of a scan of the function text at every nesting level.
-    super_offsets: ?[]const u32 = null,
+    /// Offsets of every `#` in the source, found on first use, so per-function
+    /// private-name checks cost a binary search instead of rescanning.
     hash_offsets: ?[]const u32 = null,
+    /// Monotonic count of `.super_call` / `.super_member` AST nodes parsed so
+    /// far. Lets `forbidSuperInFunction` skip AST walks in O(1) whenever a
+    /// function's parameters and body parsed zero `super` expressions (#496 / #1224).
+    super_node_count: u32 = 0,
     /// Set while an arrow lookahead may hand its tokens to the committed parse.
     adoption: ?*LookaheadAdoption = null,
     /// Tokens below this index came from an adopted lookahead, whose scanner
@@ -1060,6 +1062,10 @@ pub const Parser = struct {
             .html_comment_offset = lx.htmlCommentOffset(),
             .stack_floor = stack_scan.nestingStackFloor(),
         };
+        if (source.len >= 64) {
+            const initial_cap = @min(source.len / 4 + 16, 32768);
+            parser.tokens.ensureTotalCapacity(arena, initial_cap) catch {};
+        }
         parser.fillTokenRun(.div);
         if (parser.tokens.items.len != 0) parser.current_token = &parser.tokens.items[0];
         return parser;
@@ -1120,10 +1126,6 @@ pub const Parser = struct {
         self.continue_labels = .empty;
         self.node_scratch.deinit(a);
         self.node_scratch = .empty;
-        if (self.super_offsets) |offsets| {
-            a.free(offsets);
-            self.super_offsets = null;
-        }
         if (self.hash_offsets) |offsets| {
             a.free(offsets);
             self.hash_offsets = null;
@@ -1273,11 +1275,17 @@ pub const Parser = struct {
                     self.lex_error_offset = self.lexer.errorOffset();
                     break;
                 };
-                self.tokens.append(self.token_allocator, token) catch {
-                    self.lex_error = error.OutOfMemory;
-                    self.lex_error_offset = token.pos;
-                    break;
-                };
+                if (self.tokens.items.len == self.tokens.capacity) {
+                    const grow = @max(@min(self.tokens.capacity, 8192), 256);
+                    self.tokens.ensureUnusedCapacity(self.token_allocator, grow) catch {
+                        self.tokens.ensureUnusedCapacity(self.token_allocator, 1) catch {
+                            self.lex_error = error.OutOfMemory;
+                            self.lex_error_offset = token.pos;
+                            break;
+                        };
+                    };
+                }
+                self.tokens.appendAssumeCapacity(token);
                 switch (token.kind) {
                     .eof, .slash, .slash_eq => break,
                     else => goal = .div,
@@ -4472,12 +4480,12 @@ pub const Parser = struct {
     /// inside a nested arrow, which inherits the absent binding — is an early
     /// SyntaxError (`arguments` stays legal). The scan stops at nested ordinary
     /// functions/classes/methods, which establish their own `super`.
-    fn forbidSuperInFunction(self: *Parser, body: *Node, params: []const ast.Param, start_token: usize) ParseError!void {
+    fn forbidSuperInFunction(self: *Parser, body: *Node, params: []const ast.Param, super_before: u32) ParseError!void {
         // With arguments allowed and no suspension query active, the scan can
-        // only object to a SuperCall or SuperProperty, and each comes from an
-        // unescaped `super` in the function's own source text.
+        // only object to a SuperCall or SuperProperty; if `parseSuper` never
+        // ran inside this function's parameters or body, none exist.
         if (!self.scan_forbid_yield and !self.scan_forbid_await and !self.scan_static_block_await and
-            !(try self.sourceSpanContains(&self.super_offsets, "super", self.sourceFrom(start_token)))) return;
+            self.super_node_count == super_before) return;
         const saved_args = self.scan_allow_arguments;
         const saved_prop = self.scan_forbid_super_property;
         self.scan_allow_arguments = true;
@@ -4492,6 +4500,7 @@ pub const Parser = struct {
 
     fn parseFunctionDecl(self: *Parser, is_async: bool) ParseError!*Node {
         const start = self.pos;
+        const super_before = self.super_node_count;
         if (is_async) _ = self.advance(); // async
         _ = self.advance(); // function
         const is_gen = self.match(.star); // `function*` / `async function*`
@@ -4525,7 +4534,7 @@ pub const Parser = struct {
         if (fn_strict and (isStrictReservedBinding(name_tok.text) or isEvalOrArguments(name_tok.text)))
             return self.failWithToken(.strict_function_name, name_tok);
         if (fn_strict) try self.validateStrictParams(params, own_use_strict);
-        try self.forbidSuperInFunction(body, params, start);
+        try self.forbidSuperInFunction(body, params, super_before);
         // Every non-simple FormalParameters list (default/rest/destructuring)
         // requires unique BoundNames. A sloppy simple list permits duplicates in
         // ordinary, generator, async, and async-generator functions alike;
@@ -4541,6 +4550,7 @@ pub const Parser = struct {
     /// `function [name](params) { body }` in expression position.
     fn parseFunctionExpr(self: *Parser, is_async: bool) ParseError!*Node {
         const start = self.pos;
+        const super_before = self.super_node_count;
         if (is_async) _ = self.advance(); // async
         _ = self.advance(); // function
         const is_gen = self.match(.star); // `function*` / `async function*`
@@ -4589,7 +4599,7 @@ pub const Parser = struct {
         if (fn_strict and name.len > 0 and (isStrictReservedBinding(name) or isEvalOrArguments(name)))
             return self.failWithToken(.strict_function_name, name_token.?);
         if (fn_strict) try self.validateStrictParams(params, own_use_strict);
-        try self.forbidSuperInFunction(body, params, start);
+        try self.forbidSuperInFunction(body, params, super_before);
         // Every non-simple FormalParameters list (default/rest/destructuring)
         // requires unique BoundNames. A sloppy simple list permits duplicates in
         // ordinary, generator, async, and async-generator functions alike;
@@ -6306,6 +6316,7 @@ pub const Parser = struct {
     /// super_member that the enclosing member-tail turns into a call.)
     fn parseSuper(self: *Parser) ParseError!*Node {
         const super_token = self.advance();
+        self.super_node_count += 1;
         if (self.check(.lparen)) {
             const call_offset = self.cur().pos;
             const args = try self.parseArgs();
