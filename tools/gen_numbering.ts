@@ -115,9 +115,29 @@ pub const names = blk: {
     break :blk arr;
 };
 
+comptime {
+    @setEvalBranchQuota(10_000);
+    for (1..table.len) |i| {
+        if (std.mem.order(u8, table[i - 1].name, table[i].name) != .lt) {
+            @compileError("numbering_systems.table must remain strictly sorted for binary search");
+        }
+    }
+}
+
 /// The ten-digit string for a numbering system, or null if unknown/unsupported.
 pub fn digits(name: []const u8) ?[]const u8 {
-    for (table) |row| if (std.mem.eql(u8, row.name, name)) return row.digits;
+    // O(1) fast path for the default Latin numbering system.
+    if (std.mem.eql(u8, name, "latn")) return "0123456789";
+    var lo: usize = 0;
+    var hi: usize = table.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        switch (std.mem.order(u8, table[mid].name, name)) {
+            .lt => lo = mid + 1,
+            .gt => hi = mid,
+            .eq => return table[mid].digits,
+        }
+    }
     return null;
 }
 

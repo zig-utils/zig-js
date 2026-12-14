@@ -384,18 +384,26 @@ fn readCompactPattern(pos: usize) CompactPattern {
 
 fn compactIn(rows: SliceRange, magnitude: usize, category: []const u8, exact_one: bool) CompactPattern {
     if (rows.len == 0) return .{};
-    const first_mag = blob[compact_rows_off + @as(usize, rows.start) * 34 + 30];
+    const base: usize = rows.start;
+    const first_mag = blob[compact_rows_off + base * 34 + 30];
     if (magnitude < @as(usize, first_mag)) return .{};
-    var selected_magnitude: u8 = first_mag;
-    for (0..rows.len) |i| {
-        const mag = blob[compact_rows_off + (@as(usize, rows.start) + i) * 34 + 30];
-        if (@as(usize, mag) > magnitude) break;
-        selected_magnitude = mag;
+    // Binary search upper bound for the last row with row.mag <= magnitude.
+    var lo: usize = 0;
+    var hi: usize = rows.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const mag = blob[compact_rows_off + (base + mid) * 34 + 30];
+        if (@as(usize, mag) <= magnitude) lo = mid + 1 else hi = mid;
     }
+    if (lo == 0) return .{};
+    const end = lo;
+    const selected_magnitude = blob[compact_rows_off + (base + end - 1) * 34 + 30];
+    // Walk back across the small (1..6) plural-category rows sharing `selected_magnitude`.
+    var start = end - 1;
+    while (start > 0 and blob[compact_rows_off + (base + start - 1) * 34 + 30] == selected_magnitude) : (start -= 1) {}
     var fallback: ?CompactPattern = null;
-    for (0..rows.len) |i| {
-        const pos = compact_rows_off + (@as(usize, rows.start) + i) * 34;
-        if (blob[pos + 30] != selected_magnitude) continue;
+    for (start..end) |i| {
+        const pos = compact_rows_off + (base + i) * 34;
         const row_cat = readStr(pos);
         if (exact_one and std.mem.eql(u8, row_cat, "1")) return readCompactPattern(pos);
         if (std.mem.eql(u8, row_cat, category)) return readCompactPattern(pos);
@@ -499,4 +507,60 @@ pub fn currency(locale: []const u8, code: []const u8, category: []const u8) Curr
     }
     const pattern = selected_pattern orelse currencyPatternIn(.{ .start = 0, .len = 0 }, category);
     return .{ .name = code, .plural_sensitive = false, .name_prefix = pattern.name_prefix, .name_suffix = pattern.name_suffix, .number_first = pattern.number_first, .leading_literal = pattern.leading_literal, .between_literal = pattern.between_literal, .trailing_literal = pattern.trailing_literal };
+}
+
+test "cldr_numbers: binary-searched compactIn matches linear reference across every locale and magnitude (#1188)" {
+    const LinearRef = struct {
+        fn run(rows: SliceRange, magnitude: usize, category: []const u8, exact_one: bool) CompactPattern {
+            if (rows.len == 0) return .{};
+            const first_mag = blob[compact_rows_off + @as(usize, rows.start) * 34 + 30];
+            if (magnitude < @as(usize, first_mag)) return .{};
+            var selected_magnitude: u8 = first_mag;
+            for (0..rows.len) |i| {
+                const mag = blob[compact_rows_off + (@as(usize, rows.start) + i) * 34 + 30];
+                if (@as(usize, mag) > magnitude) break;
+                selected_magnitude = mag;
+            }
+            var fallback: ?CompactPattern = null;
+            for (0..rows.len) |i| {
+                const pos = compact_rows_off + (@as(usize, rows.start) + i) * 34;
+                if (blob[pos + 30] != selected_magnitude) continue;
+                const row_cat = readStr(pos);
+                if (exact_one and std.mem.eql(u8, row_cat, "1")) return readCompactPattern(pos);
+                if (std.mem.eql(u8, row_cat, category)) return readCompactPattern(pos);
+                if (std.mem.eql(u8, row_cat, "other")) fallback = readCompactPattern(pos);
+            }
+            return fallback orelse .{};
+        }
+    };
+
+    const cats = [_][]const u8{ "zero", "one", "two", "few", "many", "other" };
+    for (0..compact_locale_count) |li| {
+        const pos = compact_locales_off + li * 22;
+        const short_rows = SliceRange{ .start = readU32(pos + 6), .len = readU32(pos + 10) };
+        const long_rows = SliceRange{ .start = readU32(pos + 14), .len = readU32(pos + 18) };
+        for ([_]SliceRange{ short_rows, long_rows }) |rows| {
+            // Verify non-decreasing magnitudes per locale.
+            for (1..rows.len) |i| {
+                const prev = blob[compact_rows_off + (@as(usize, rows.start) + i - 1) * 34 + 30];
+                const cur = blob[compact_rows_off + (@as(usize, rows.start) + i) * 34 + 30];
+                try std.testing.expect(prev <= cur);
+            }
+            for (0..18) |mag| {
+                for (cats) |cat| {
+                    for ([_]bool{ false, true }) |exact_one| {
+                        const got = compactIn(rows, mag, cat, exact_one);
+                        const exp = LinearRef.run(rows, mag, cat, exact_one);
+                        try std.testing.expectEqual(exp.exponent, got.exponent);
+                        try std.testing.expectEqualStrings(exp.prefix, got.prefix);
+                        try std.testing.expectEqualStrings(exp.prefix_literal, got.prefix_literal);
+                        try std.testing.expectEqualStrings(exp.suffix_literal, got.suffix_literal);
+                        try std.testing.expectEqualStrings(exp.suffix, got.suffix);
+                        try std.testing.expectEqual(exp.show_number, got.show_number);
+                        try std.testing.expectEqual(exp.plural_sensitive, got.plural_sensitive);
+                    }
+                }
+            }
+        }
+    }
 }

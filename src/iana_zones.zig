@@ -454,8 +454,37 @@ pub const ids = [_][]const u8{
     "UTC",
 };
 
+comptime {
+    @setEvalBranchQuota(50_000);
+    for (1..ids.len) |i| {
+        if (std.mem.order(u8, ids[i - 1], ids[i]) != .lt) {
+            @compileError("iana_zones.ids must remain strictly sorted for binary search");
+        }
+    }
+}
+
 /// True if `name` is one of the canonical zone identifiers (exact, case-sensitive).
 pub fn isCanonical(name: []const u8) bool {
-    for (ids) |z| if (std.mem.eql(u8, z, name)) return true;
+    var lo: usize = 0;
+    var hi: usize = ids.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        switch (std.mem.order(u8, ids[mid], name)) {
+            .lt => lo = mid + 1,
+            .gt => hi = mid,
+            .eq => return true,
+        }
+    }
     return false;
+}
+
+test "iana_zones: binary search matches every canonical zone and rejects non-canonical inputs (#1188)" {
+    for (ids) |z| {
+        try std.testing.expect(isCanonical(z));
+    }
+    try std.testing.expect(!isCanonical(""));
+    try std.testing.expect(!isCanonical("utc"));
+    try std.testing.expect(!isCanonical("America/new_york"));
+    try std.testing.expect(!isCanonical("Mars/Olympus_Mons"));
+    try std.testing.expect(!isCanonical("ZZZ/Nonexistent"));
 }

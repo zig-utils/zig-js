@@ -93,9 +93,29 @@ pub const names = blk: {
     break :blk arr;
 };
 
+comptime {
+    @setEvalBranchQuota(10_000);
+    for (1..table.len) |i| {
+        if (std.mem.order(u8, table[i - 1].name, table[i].name) != .lt) {
+            @compileError("numbering_systems.table must remain strictly sorted for binary search");
+        }
+    }
+}
+
 /// The ten-digit string for a numbering system, or null if unknown/unsupported.
 pub fn digits(name: []const u8) ?[]const u8 {
-    for (table) |row| if (std.mem.eql(u8, row.name, name)) return row.digits;
+    // O(1) fast path for the default Latin numbering system.
+    if (std.mem.eql(u8, name, "latn")) return "0123456789";
+    var lo: usize = 0;
+    var hi: usize = table.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        switch (std.mem.order(u8, table[mid].name, name)) {
+            .lt => lo = mid + 1,
+            .gt => hi = mid,
+            .eq => return table[mid].digits,
+        }
+    }
     return null;
 }
 
@@ -103,4 +123,14 @@ pub fn digits(name: []const u8) ?[]const u8 {
 pub fn nth(ds: []const u8, d: u8) []const u8 {
     const w = ds.len / 10;
     return ds[d * w .. (d + 1) * w];
+}
+
+test "numbering_systems: binary search and latn fast path match every entry (#1188)" {
+    for (table) |row| {
+        try std.testing.expectEqualStrings(row.digits, digits(row.name).?);
+    }
+    try std.testing.expect(digits("") == null);
+    try std.testing.expect(digits("LATN") == null);
+    try std.testing.expect(digits("unknown") == null);
+    try std.testing.expect(digits("zzzz") == null);
 }
