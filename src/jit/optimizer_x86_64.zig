@@ -540,6 +540,108 @@ fn emitDirectNamedPropertyValueLoad(
     }
 }
 
+/// Loads an external slot at dynamic byte offset `cache.slot_byte_offset` into `.rax`
+/// with null and bounds guards (`(slot_byte_offset >> 3) < slots.len`).
+fn emitDirectDynamicExternalPropertyValueLoad(
+    asm_: *x86_64.Assembler,
+    direct: *DirectAccess,
+    obj_reg: Reg,
+    cache_reg: Reg,
+) !void {
+    try asm_.load64(.r10, try objectMem(obj_reg, "storage"));
+    try asm_.testReg64(.r10, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.e));
+    try asm_.load64(.r10, try objectStorageMem(.r10, "slots"));
+    try asm_.testReg64(.r10, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.e));
+    const slot_off = std.math.cast(i32, @offsetOf(jit.NativeGlobalBindingCache, "slot_byte_offset")) orelse
+        return error.UnsupportedChunk;
+    try asm_.load64(.r11, Mem.baseDisp(cache_reg, slot_off));
+    // Verify `(slot_byte_offset >> 3) < slots.len` before indexing `slots.items`.
+    try asm_.movReg64(.rax, .r11);
+    try asm_.shiftImm64(.shr, .rax, 3);
+    try asm_.load64(.rcx, try objectSlotsMem(.r10, "len"));
+    try asm_.aluReg64(.cmp, .rax, .rcx);
+    try direct.addFallback(try asm_.jccPlaceholder(.ae));
+    try asm_.load64(.r10, try objectSlotsMem(.r10, "items"));
+    try asm_.aluReg64(.add, .r10, .r11);
+    try asm_.load64(.rax, Mem.baseDisp(.r10, 0));
+}
+
+/// Direct root-global binding read (`bc.Op.load_var`) backed by
+/// `NativeGlobalBindingCache`, matching AArch64 `emitDirectGlobalBindingRead`.
+fn emitDirectGlobalBindingRead(
+    asm_: *x86_64.Assembler,
+    program: *const Program,
+    operation: Operation,
+    descriptor: jit.NativeOperationDescriptor,
+) !?DirectAccess {
+    if (descriptor.bytecode_op != @backingInt(bc.Op.load_var) or descriptor.input_count != 0)
+        return null;
+    const layout = program.global_binding_layout orelse return null;
+    if (layout.interpreter_env_offset < 0 or
+        layout.interpreter_global_object_offset < 0 or
+        layout.environment_realm_global_offset < 0)
+        return error.UnsupportedChunk;
+    const cache_offset = std.math.mul(usize, operation.immediate, @sizeOf(jit.NativeGlobalBindingCache)) catch
+        return error.UnsupportedChunk;
+
+    var direct = DirectAccess{};
+    // Shared-realm execution never warms this cache and must not consume an
+    // isolated observation after the Context changes mode.
+    try asm_.movImm64(.r10, @intFromPtr(&bc.ic_seqlock_enabled));
+    try asm_.load8ZeroExt(.r10, Mem.baseDisp(.r10, 0));
+    try asm_.testReg32(.r10, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.ne));
+
+    try asm_.load64(.rdx, frameMem("global_binding_caches"));
+    try asm_.testReg64(.rdx, .rdx);
+    try direct.addFallback(try asm_.jccPlaceholder(.e));
+    if (cache_offset != 0) {
+        if (std.math.cast(i32, cache_offset)) |off32| {
+            try asm_.aluImm64(.add, .rdx, off32);
+        } else {
+            try asm_.movImm64(.rax, cache_offset);
+            try asm_.aluReg64(.add, .rdx, .rax);
+        }
+    }
+
+    // x86-64 TSO guarantees acquire ordering on aligned 64-bit MOV loads.
+    const env_tok_off = std.math.cast(i32, @offsetOf(jit.NativeGlobalBindingCache, "environment_token")) orelse
+        return error.UnsupportedChunk;
+    try asm_.load64(.r11, Mem.baseDisp(.rdx, env_tok_off));
+    try asm_.testReg64(.r11, .r11);
+    try direct.addFallback(try asm_.jccPlaceholder(.e));
+
+    // Rejects uninitialized (0), in-flight `publishing_token` (1), and foreign environments.
+    try asm_.load64(.r8, frameMem("runtime_context"));
+    try asm_.testReg64(.r8, .r8);
+    try direct.addFallback(try asm_.jccPlaceholder(.e));
+    try asm_.load64(.r10, Mem.baseDisp(.r8, layout.interpreter_env_offset));
+    try asm_.aluReg64(.cmp, .r10, .r11);
+    try direct.addFallback(try asm_.jccPlaceholder(.ne));
+
+    try asm_.load64(.r8, Mem.baseDisp(.r8, layout.interpreter_global_object_offset));
+    try asm_.testReg64(.r8, .r8);
+    try direct.addFallback(try asm_.jccPlaceholder(.e));
+    try asm_.load64(.r10, Mem.baseDisp(.r11, layout.environment_realm_global_offset));
+    try asm_.aluReg64(.cmp, .r8, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.ne));
+
+    // Preserves `.rdx` (cache pointer); validates `.r8` (global_object) and sets `.r9` (shape).
+    try emitDirectOrdinaryObjectReadGuards(asm_, &direct, .r8, .r9);
+    const shape_tok_off = std.math.cast(i32, @offsetOf(jit.NativeGlobalBindingCache, "shape_token")) orelse
+        return error.UnsupportedChunk;
+    try asm_.load64(.r10, Mem.baseDisp(.rdx, shape_tok_off));
+    try asm_.aluReg64(.cmp, .r9, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.ne));
+
+    try emitDirectDynamicExternalPropertyValueLoad(asm_, &direct, .r8, .rdx);
+    try asm_.store64(try slotMem(.r13, operation.destination), .rax);
+    try direct.addCompletion(try asm_.jmpPlaceholder());
+    return direct;
+}
+
 fn emitDirectNamedPropertyRead(
     asm_: *x86_64.Assembler,
     program: *const Program,
@@ -1373,7 +1475,8 @@ fn emitRuntimeOperation(
 
     const numeric_result = descriptor.flags & jit.NativeOperationDescriptor.numeric_result != 0;
     if (numeric_result) {
-        const fast = (try emitDirectNamedPropertyRead(asm_, program, operation, descriptor)) orelse
+        const fast = (try emitDirectGlobalBindingRead(asm_, program, operation, descriptor)) orelse
+            (try emitDirectNamedPropertyRead(asm_, program, operation, descriptor)) orelse
             (try emitDirectStringOrDenseArrayLengthRead(asm_, program, operation, descriptor)) orelse
             (try emitDirectDenseArrayRead(asm_, operation, descriptor)) orelse
             (try emitDirectNumberUnary(asm_, operation, descriptor)) orelse
@@ -1435,7 +1538,8 @@ fn emitRuntimeOperation(
 
     // Pure leaf fast paths never invoke C callbacks or GC, so they run before
     // publishing NativeFrame exit/deopt/continuation metadata.
-    var direct_runtime_access = (try emitDirectNamedPropertyRead(asm_, program, operation, descriptor)) orelse
+    var direct_runtime_access = (try emitDirectGlobalBindingRead(asm_, program, operation, descriptor)) orelse
+        (try emitDirectNamedPropertyRead(asm_, program, operation, descriptor)) orelse
         (try emitDirectStringOrDenseArrayLengthRead(asm_, program, operation, descriptor)) orelse
         (try emitDirectDenseArrayRead(asm_, operation, descriptor)) orelse
         (try emitDirectNumberUnary(asm_, operation, descriptor)) orelse
@@ -2924,4 +3028,96 @@ test "jit optimizer_x86_64: inline direct fast paths lower property IC, dense ar
             try std.testing.expect(uw.code_count >= 7);
         }
     }
+}
+
+test "jit optimizer_x86_64: direct global binding reads (load_var) lower with 0 unlowered ops across all 3 ABIs (#1265)" {
+    const alloc = std.testing.allocator;
+    const acc_undef: jit.RecoveryValue = .{ .source = .constant, .bits = Value.undef().rawBits() };
+    var dv = [_]jit.RecoveryValue{
+        .{ .source = .frame_slot, .index = 0 },
+    };
+    var ops = [_]Operation{
+        .{ .kind = .argument, .destination = 0, .block = 0, .immediate = 0, .origin = 0 },
+        // op 0: general `load_var`
+        .{ .kind = .runtime_operation, .destination = 1, .block = 0, .lhs = 0, .immediate = 0, .origin = 1 },
+        // op 1: numeric_result `load_var`
+        .{ .kind = .runtime_operation, .destination = 2, .block = 0, .lhs = 0, .immediate = 1, .origin = 2 },
+    };
+    var nat_ops = [_]jit.NativeOperationDescriptor{
+        .{ .bytecode_op = @intFromEnum(bc.Op.load_var), .first_input = 0, .input_count = 0, .deopt_index = 0, .step_delta = 1, .origin = 1 },
+        .{
+            .bytecode_op = @intFromEnum(bc.Op.load_var),
+            .first_input = 0,
+            .input_count = 0,
+            .deopt_index = 1,
+            .step_delta = 1,
+            .flags = jit.NativeOperationDescriptor.numeric_result,
+            .origin = 2,
+        },
+    };
+    var op_names = [_]?[]const u8{ "globalCounter", "globalNum" };
+    var dps: [3]jit.DeoptPoint = undefined;
+    var sms: [3]jit.StackMap = undefined;
+    for (0..3) |i| {
+        dps[i] = .{
+            .kind = if (i == 2) .edge else .effect,
+            .exit_ip = @intCast(i + 1),
+            .first_value = 0,
+            .local_count = 1,
+            .stack_count = 0,
+            .accumulator = acc_undef,
+        };
+        sms[i] = .{
+            .deopt_index = @intCast(i),
+            .frame_pointer_slots = 0b1,
+            .scratch_pointer_slots = 0b111,
+        };
+    }
+
+    var program = Program{
+        .allocator = alloc,
+        .operations = &ops,
+        .result = 2,
+        .completion_origin = 3,
+        .branch = null,
+        .side_exit = .{ .deopt_index = 2, .steps = 3 },
+        .side_exit_branch = null,
+        .global_binding_layout = .{
+            .interpreter_env_offset = 64,
+            .interpreter_global_object_offset = 128,
+            .environment_realm_global_offset = 48,
+        },
+        .scratch_slots = 3,
+        .frame_slots = 1,
+        .required_numeric_slots = 0,
+        .bytecode_steps = 3,
+        .deopt_points = &dps,
+        .deopt_values = &dv,
+        .deopt_handlers = &.{},
+        .stack_maps = &sms,
+        .native_operations = &nat_ops,
+        .native_operation_names = &op_names,
+    };
+    try program.verify();
+
+    inline for (.{
+        TargetAbi.linux_x86_64,
+        TargetAbi.darwin_x86_64,
+        TargetAbi.windows_x86_64,
+    }) |abi| {
+        const mits: MitigationPolicy = if (abi == .linux_x86_64) .{ .x86_cet_ibt = true } else .{};
+        var o1 = try compileProgramCode(alloc, &program, true, abi, mits);
+        defer o1.deinit();
+        var o2 = try compileProgramCode(alloc, &program, true, abi, mits);
+        defer o2.deinit();
+        try std.testing.expectEqual(@as(u32, 0), o1.unlowered_runtime_operations);
+        try std.testing.expectEqualSlices(u8, o1.code, o2.code);
+        try std.testing.expectEqual(try o1.envelope().deterministicDigest(), try o2.envelope().deterministicDigest());
+    }
+
+    // Fail closed cleanly when global_binding_layout is absent (both ops fall back safely).
+    program.global_binding_layout = null;
+    var fallback = try compileProgramCode(alloc, &program, false, .linux_x86_64, .{});
+    defer fallback.deinit();
+    try std.testing.expectEqual(@as(u32, 2), fallback.unlowered_runtime_operations);
 }

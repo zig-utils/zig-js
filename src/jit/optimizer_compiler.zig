@@ -3654,6 +3654,11 @@ fn compileWithObservability(
         else => return err,
     };
     defer program.deinit();
+    program.global_binding_layout = .{
+        .interpreter_env_offset = @intCast(@offsetOf(Interpreter, "env")),
+        .interpreter_global_object_offset = @intCast(@offsetOf(Interpreter, "global_object")),
+        .environment_realm_global_offset = @intCast(@offsetOf(Environment, "realm_global")),
+    };
     var code = if (builtin.cpu.arch == .x86_64)
         try optimizer_x86_64.compileWithAllocator(&program, native_observability, scratch_allocator)
     else

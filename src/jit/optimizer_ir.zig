@@ -140,6 +140,14 @@ pub const LoopRegionBlock = struct {
     successors: [2]LoopRegionTarget = @splat(.{ .kind = .block, .block = optimizer.Block.none }),
 };
 
+/// Byte offsets required by backend-neutral direct global-binding cache reads
+/// (`bc.Op.load_var`) without forcing x86-64 codegen to import `interpreter.zig`.
+pub const GlobalBindingLayout = struct {
+    interpreter_env_offset: i32,
+    interpreter_global_object_offset: i32,
+    environment_realm_global_offset: i32,
+};
+
 pub const FinallyDispatch = struct {
     deopt_index: u16,
     completion_value: u8,
@@ -156,6 +164,7 @@ pub const Program = struct {
     side_exit: ?SideExit,
     side_exit_branch: ?SideExitBranch,
     finally_dispatch: ?FinallyDispatch = null,
+    global_binding_layout: ?GlobalBindingLayout = null,
     loop_exit_guards: []LoopExitGuard = &.{},
     loop_latch_guards: []LoopLatchGuard = &.{},
     loop_branches: []LoopBranch = &.{},
