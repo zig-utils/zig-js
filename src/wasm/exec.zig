@@ -1974,7 +1974,11 @@ const NativeExecBridge = struct {
         }
         for (self.inst.mems, 0..) |mem, idx| {
             const data = mem.bytes();
-            self.mem_views[idx] = .{ .base = data.ptr, .len = data.len };
+            self.mem_views[idx] = .{
+                .base = data.ptr,
+                .len = data.len,
+                .shared_len_ptr = if (mem.shared_storage) |st| &st.byte_len.raw else null,
+            };
         }
     }
 
@@ -2058,6 +2062,56 @@ const NativeExecBridge = struct {
     fn runtimeDataDrop(ctx: *baseline.RuntimeContext, seg_idx: u32) callconv(.c) void {
         const self: *NativeExecBridge = @ptrCast(@alignCast(ctx.exec_bridge.?));
         self.inst.data_segments[seg_idx].dropped = true;
+    }
+
+    fn runtimeAtomicNotify(ctx: *baseline.RuntimeContext, mem_idx: u32, ea: u64, count: u32) callconv(.c) u32 {
+        const self: *NativeExecBridge = @ptrCast(@alignCast(ctx.exec_bridge.?));
+        const mem = self.inst.mems[mem_idx];
+        const storage = mem.shared_storage orelse return 0;
+        return @intCast(agent.notify(storage, @intCast(ea), count));
+    }
+
+    fn runtimeAtomicWait(
+        ctx: *baseline.RuntimeContext,
+        mem_idx: u32,
+        ea: u64,
+        expected: u64,
+        timeout: i64,
+        is_wait64: u32,
+    ) callconv(.c) u32 {
+        const self: *NativeExecBridge = @ptrCast(@alignCast(ctx.exec_bridge.?));
+        const mem = self.inst.mems[mem_idx];
+        const storage = mem.shared_storage orelse {
+            self.diag.set(types.Diagnostic.no_offset, "expected shared memory", .{});
+            self.pending_err = error.Trap;
+            return 0xffff_ffff;
+        };
+        if (self.inst.root_hooks) |hooks| {
+            hooks.checkpoint(hooks.ctx, self.roots);
+            if (hooks.begin_wait) |begin| begin(hooks.ctx);
+        }
+        defer if (self.inst.root_hooks) |hooks| {
+            if (hooks.end_wait) |end| end(hooks.ctx);
+        };
+        const timeout_ns: ?u64 = if (timeout < 0) null else @intCast(timeout);
+        const interrupt: ?agent.WaitInterrupt = if (self.inst.root_hooks) |hooks|
+            if (hooks.wait_interrupted) |is_interrupted| .{ .ctx = hooks.ctx, .is_interrupted = is_interrupted } else null
+        else
+            null;
+        const outcome = if (is_wait64 != 0)
+            agent.waitInterruptible(storage, @intCast(ea), i64, @bitCast(expected), timeout_ns, interrupt)
+        else
+            agent.waitInterruptible(storage, @intCast(ea), i32, @bitCast(@as(u32, @truncate(expected))), timeout_ns, interrupt);
+        return switch (outcome) {
+            .ok => 0,
+            .not_equal => 1,
+            .timed_out => 2,
+            .interrupted => {
+                self.diag.set(types.Diagnostic.no_offset, "WebAssembly execution interrupted", .{});
+                self.pending_err = error.Trap;
+                return 0xffff_ffff;
+            },
+        };
     }
 
     fn invokeViaBridge(
@@ -2271,7 +2325,11 @@ fn tryRunNativeBaseline(
     };
     for (inst.mems, 0..) |mem, idx| {
         const data = mem.bytes();
-        mem_views[idx] = .{ .base = data.ptr, .len = data.len };
+        mem_views[idx] = .{
+            .base = data.ptr,
+            .len = data.len,
+            .shared_len_ptr = if (mem.shared_storage) |st| &st.byte_len.raw else null,
+        };
     }
 
     var exec_bridge = NativeExecBridge{
@@ -2326,6 +2384,8 @@ fn tryRunNativeBaseline(
         .memory_init_fn = NativeExecBridge.runtimeMemoryInit,
         .data_drop_fn = NativeExecBridge.runtimeDataDrop,
         .resolve_indirect_fn = NativeExecBridge.runtimeResolveIndirect,
+        .atomic_notify_fn = NativeExecBridge.runtimeAtomicNotify,
+        .atomic_wait_fn = NativeExecBridge.runtimeAtomicWait,
     };
 
     const raw_trap = compiled.entry(&ctx, buf.ptr);

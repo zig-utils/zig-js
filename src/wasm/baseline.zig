@@ -9,6 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("types.zig");
+const wasm_atomic = @import("atomic.zig");
 const aarch64 = @import("../jit/aarch64.zig");
 const executable_memory = @import("../jit/executable_memory.zig");
 
@@ -34,6 +35,7 @@ pub const TrapCode = enum(u32) {
     /// Sentinel indicating a runtime helper populated `diag` / `pending_err`
     /// (e.g. `call_indirect` table/type trap, imported host error, exception, or OOM).
     external_error = 8,
+    unaligned_atomic = 9,
 
     pub fn diagnosticMessage(self: TrapCode) []const u8 {
         return switch (self) {
@@ -45,6 +47,7 @@ pub const TrapCode = enum(u32) {
             .out_of_bounds_memory_access => "out of bounds memory access",
             .call_stack_exhausted => "call stack exhausted",
             .interrupted => "execution interrupted",
+            .unaligned_atomic => "unaligned atomic",
         };
     }
 };
@@ -79,11 +82,15 @@ pub const Stats = struct {
 pub const MemoryView = extern struct {
     base: ?[*]u8 = null,
     len: u64 = 0,
+    /// Non-null for shared memories: points directly to `SharedBufferStorage.byte_len.raw`
+    /// so native code reads the live grown length with hardware `LDAR` (acquire).
+    shared_len_ptr: ?*const usize = null,
 
     comptime {
         std.debug.assert(@offsetOf(MemoryView, "base") == 0);
         std.debug.assert(@offsetOf(MemoryView, "len") == 8);
-        std.debug.assert(@sizeOf(MemoryView) == 16);
+        std.debug.assert(@offsetOf(MemoryView, "shared_len_ptr") == 16);
+        std.debug.assert(@sizeOf(MemoryView) == 24);
     }
 };
 
@@ -96,6 +103,8 @@ pub const DataDropCallback = *const fn (*RuntimeContext, u32) callconv(.c) void;
 pub const CallDirectCallback = *const fn (*RuntimeContext, u32, [*]u64) callconv(.c) u32;
 pub const CallIndirectCallback = *const fn (*RuntimeContext, u32, u32, u64, [*]u64) callconv(.c) u32;
 pub const ResolveIndirectCallback = *const fn (*RuntimeContext, u32, u32, u64, [*]u64) callconv(.c) usize;
+pub const AtomicNotifyCallback = *const fn (*RuntimeContext, u32, u64, u32) callconv(.c) u32;
+pub const AtomicWaitCallback = *const fn (*RuntimeContext, u32, u64, u64, i64, u32) callconv(.c) u32;
 
 /// Fixed-layout execution context passed in `x19` to every compiled function.
 pub const RuntimeContext = extern struct {
@@ -118,6 +127,8 @@ pub const RuntimeContext = extern struct {
     memory_init_fn: ?MemoryInitCallback = null,
     data_drop_fn: ?DataDropCallback = null,
     resolve_indirect_fn: ?ResolveIndirectCallback = null,
+    atomic_notify_fn: ?AtomicNotifyCallback = null,
+    atomic_wait_fn: ?AtomicWaitCallback = null,
 
     comptime {
         std.debug.assert(@offsetOf(RuntimeContext, "mem0_base") == 0);
@@ -139,6 +150,8 @@ pub const RuntimeContext = extern struct {
         std.debug.assert(@offsetOf(RuntimeContext, "memory_init_fn") == 120);
         std.debug.assert(@offsetOf(RuntimeContext, "data_drop_fn") == 128);
         std.debug.assert(@offsetOf(RuntimeContext, "resolve_indirect_fn") == 136);
+        std.debug.assert(@offsetOf(RuntimeContext, "atomic_notify_fn") == 144);
+        std.debug.assert(@offsetOf(RuntimeContext, "atomic_wait_fn") == 152);
     }
 };
 
@@ -709,13 +722,12 @@ const Compiler = struct {
 
     fn checkMemUsable(self: *const Compiler, mem_idx: u32) CompileError!types.MemType {
         const mt = memTypeAt(self.mod, mem_idx) orelse return error.UnsupportedMemory;
-        if (mt.shared) return error.UnsupportedMemory;
-        if (mem_idx == 0 and mt.address == .i32 and !self.mem0_usable) return error.UnsupportedMemory;
+        if (!mt.shared and mem_idx == 0 and mt.address == .i32 and !self.mem0_usable) return error.UnsupportedMemory;
         return mt;
     }
 
     fn emitLoadMemBaseAndLen(self: *Compiler, mem_idx: u32, mt: types.MemType, base_reg: u5, len_reg: u5) CompileError!void {
-        if (mem_idx == 0 and mt.address == .i32 and self.mem0_usable) {
+        if (!mt.shared and mem_idx == 0 and mt.address == .i32 and self.mem0_usable) {
             self.asm_.load64(len_reg, 19, @offsetOf(RuntimeContext, "mem0_len")) catch return error.FrameTooLarge;
             if (base_reg != len_reg) {
                 self.asm_.load64(base_reg, 19, @offsetOf(RuntimeContext, "mem0_base")) catch return error.FrameTooLarge;
@@ -724,15 +736,23 @@ const Compiler = struct {
         }
         self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "mem_views")) catch return error.FrameTooLarge;
         const view_off = @as(usize, mem_idx) * @sizeOf(MemoryView);
-        if (view_off + 8 <= 32760) {
-            self.asm_.load64(len_reg, 9, @intCast(view_off + @offsetOf(MemoryView, "len"))) catch return error.FrameTooLarge;
+        const len_field_off: usize = if (mt.shared) @offsetOf(MemoryView, "shared_len_ptr") else @offsetOf(MemoryView, "len");
+        if (view_off + 16 <= 32760) {
+            self.asm_.load64(len_reg, 9, @intCast(view_off + len_field_off)) catch return error.FrameTooLarge;
+            if (mt.shared) {
+                // LDAR X_len, [X_len] (acquire load of SharedBufferStorage.byte_len)
+                try self.emit32(0xc8df_fc00 | (@as(u32, len_reg) << 5) | len_reg);
+            }
             if (base_reg != len_reg) {
                 self.asm_.load64(base_reg, 9, @intCast(view_off + @offsetOf(MemoryView, "base"))) catch return error.FrameTooLarge;
             }
         } else {
             try self.asm_.movImmediate64(10, view_off);
             try self.asm_.addRegister64(9, 9, 10);
-            self.asm_.load64(len_reg, 9, @offsetOf(MemoryView, "len")) catch return error.FrameTooLarge;
+            self.asm_.load64(len_reg, 9, @intCast(len_field_off)) catch return error.FrameTooLarge;
+            if (mt.shared) {
+                try self.emit32(0xc8df_fc00 | (@as(u32, len_reg) << 5) | len_reg);
+            }
             if (base_reg != len_reg) {
                 self.asm_.load64(base_reg, 9, @offsetOf(MemoryView, "base")) catch return error.FrameTooLarge;
             }
@@ -780,7 +800,7 @@ const Compiler = struct {
         try self.asm_.compareRegister64(1, 2);
         try self.emitTrapIfCond(.hi, .out_of_bounds_memory_access);
         // Load mem base into x2.
-        if (memarg.memory_index == 0 and mt.address == .i32 and self.mem0_usable) {
+        if (!mt.shared and memarg.memory_index == 0 and mt.address == .i32 and self.mem0_usable) {
             self.asm_.load64(2, 19, @offsetOf(RuntimeContext, "mem0_base")) catch return error.FrameTooLarge;
         } else {
             self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "mem_views")) catch return error.FrameTooLarge;
@@ -792,6 +812,176 @@ const Compiler = struct {
                 try self.asm_.addRegister64(9, 9, 10);
                 self.asm_.load64(2, 9, @offsetOf(MemoryView, "base")) catch return error.FrameTooLarge;
             }
+        }
+    }
+
+    fn emitAtomicBoundsAndAlign(self: *Compiler, memarg: types.Instr.MemArg, width: u64) CompileError!void {
+        // Spec order: bounds check first ("out of bounds memory access"), then natural alignment ("unaligned atomic").
+        try self.emitMemBoundsCheck(memarg, width);
+        switch (width) {
+            1 => {},
+            2 => {
+                // TST X0, #1
+                try self.emit32(0xf240_001f);
+                try self.emitTrapIfCond(.ne, .unaligned_atomic);
+            },
+            4 => {
+                // TST X0, #3
+                try self.emit32(0xf240_041f);
+                try self.emitTrapIfCond(.ne, .unaligned_atomic);
+            },
+            8 => {
+                // TST X0, #7
+                try self.emit32(0xf240_081f);
+                try self.emitTrapIfCond(.ne, .unaligned_atomic);
+            },
+            else => unreachable,
+        }
+    }
+
+    fn compileAtomic(self: *Compiler, instr: types.Instr) CompileError!void {
+        const op: wasm_atomic.Op = switch (instr.imm) {
+            .atomic => |a| a,
+            .atomic_memarg => |am| am.op,
+            else => return error.UnsupportedOpcode,
+        };
+        if (op == .memory_atomic_fence) {
+            // DMB ISH
+            try self.emit32(0xd503_3bbf);
+            return;
+        }
+        const memarg = instr.imm.atomic_memarg.memarg;
+        const width: u64 = @as(u64, 1) << @intCast(op.naturalAlignment().?);
+        const ldar_base: u32 = switch (width) {
+            1 => 0x08df_fc00,
+            2 => 0x48df_fc00,
+            4 => 0x88df_fc00,
+            8 => 0xc8df_fc00,
+            else => unreachable,
+        };
+        const stlr_base: u32 = switch (width) {
+            1 => 0x089f_fc00,
+            2 => 0x489f_fc00,
+            4 => 0x889f_fc00,
+            8 => 0xc89f_fc00,
+            else => unreachable,
+        };
+        const ldaxr_base: u32 = switch (width) {
+            1 => 0x085f_fc00,
+            2 => 0x485f_fc00,
+            4 => 0x885f_fc00,
+            8 => 0xc85f_fc00,
+            else => unreachable,
+        };
+        const stlxr_base: u32 = switch (width) {
+            1 => 0x0800_fc00,
+            2 => 0x4800_fc00,
+            4 => 0x8800_fc00,
+            8 => 0xc800_fc00,
+            else => unreachable,
+        };
+
+        switch (op.shape()) {
+            .fence => unreachable,
+            .load_i32, .load_i64 => {
+                try self.emitAtomicBoundsAndAlign(memarg, width);
+                try self.asm_.addRegister64(2, 2, 0); // x2 = base + ea
+                // LDAR{B|H|W|X} x0, [x2] (automatically zero-extends sub-64-bit loads)
+                try self.emit32(ldar_base | (2 << 5) | 0);
+                try self.push64(0);
+            },
+            .store_i32, .store_i64 => {
+                try self.pop64(3); // x3 = value (preserved across bounds+align check)
+                try self.emitAtomicBoundsAndAlign(memarg, width);
+                try self.asm_.addRegister64(2, 2, 0); // x2 = base + ea
+                // STLR{B|H|W|X} x3, [x2]
+                try self.emit32(stlr_base | (2 << 5) | 3);
+            },
+            .rmw_i32, .rmw_i64 => {
+                try self.pop64(3); // x3 = operand (preserved across bounds+align check)
+                try self.emitAtomicBoundsAndAlign(memarg, width);
+                try self.asm_.addRegister64(2, 2, 0); // x2 = base + ea
+                const group = (@intFromEnum(op) - 0x1e) / 7;
+                const loop_pos = self.asm_.position();
+                // LDAXR{B|H|W|X} x0, [x2] (zero-extended old value in x0)
+                try self.emit32(ldaxr_base | (2 << 5) | 0);
+                // Compute new value in x4 from x0 (old) and x3 (operand)
+                switch (group) {
+                    0 => try self.asm_.addRegister64(4, 0, 3), // add
+                    1 => try self.asm_.subtractRegister64(4, 0, 3), // sub
+                    2 => try self.emit32(0x8a00_0000 | (3 << 16) | (0 << 5) | 4), // AND X4, X0, X3
+                    3 => try self.emit32(0xaa00_0000 | (3 << 16) | (0 << 5) | 4), // ORR X4, X0, X3
+                    4 => try self.emit32(0xca00_0000 | (3 << 16) | (0 << 5) | 4), // EOR X4, X0, X3
+                    5 => try self.asm_.moveRegister64(4, 3), // xchg
+                    else => unreachable,
+                }
+                // STLXR{B|H|W|X} w5, x4, [x2] (w5 != x4 and w5 != x2)
+                try self.emit32(stlxr_base | (5 << 16) | (2 << 5) | 4);
+                const retry = try self.asm_.branchNotZero32Placeholder(5);
+                self.asm_.patchCompareBranch(retry, loop_pos) catch return error.CodeTooLarge;
+                try self.push64(0);
+            },
+            .cmpxchg_i32, .cmpxchg_i64 => {
+                try self.pop64(3); // x3 = replacement (preserved across bounds+align check)
+                try self.pop64(4); // x4 = expected (preserved across bounds+align check)
+                try self.emitAtomicBoundsAndAlign(memarg, width);
+                try self.asm_.addRegister64(2, 2, 0); // x2 = base + ea
+                // Mask expected (x4) to natural width to match LDAXR zero-extension.
+                switch (width) {
+                    1 => try self.emit32(0x5300_1c00 | (4 << 5) | 4), // UXTB W4, W4
+                    2 => try self.emit32(0x5300_3c00 | (4 << 5) | 4), // UXTH W4, W4
+                    4 => try self.emitZeroExt32(4, 4),
+                    8 => {},
+                    else => unreachable,
+                }
+                const loop_pos = self.asm_.position();
+                // LDAXR{B|H|W|X} x0, [x2]
+                try self.emit32(ldaxr_base | (2 << 5) | 0);
+                try self.asm_.compareRegister64(0, 4);
+                const ne_br = try self.asm_.branchConditionPlaceholder(.ne);
+                // STLXR{B|H|W|X} w5, x3, [x2]
+                try self.emit32(stlxr_base | (5 << 16) | (2 << 5) | 3);
+                const retry = try self.asm_.branchNotZero32Placeholder(5);
+                self.asm_.patchCompareBranch(retry, loop_pos) catch return error.CodeTooLarge;
+                const done_br = try self.asm_.branchPlaceholder();
+                self.asm_.patchConditionBranch(ne_br, self.asm_.position()) catch return error.CodeTooLarge;
+                try self.emit32(0xd503_3f5f); // CLREX
+                try self.emit32(0xd503_3bbf); // DMB ISH
+                self.asm_.patchBranch(done_br, self.asm_.position()) catch return error.CodeTooLarge;
+                try self.push64(0);
+            },
+            .notify => {
+                try self.pop64(3); // w3 = count
+                try self.emitAtomicBoundsAndAlign(memarg, 4); // x0 = ea
+                try self.asm_.moveRegister64(2, 0); // x2 = ea
+                try self.asm_.moveRegister64(0, 19); // x0 = ctx
+                try self.asm_.movImmediate64(1, memarg.memory_index); // w1 = mem_idx
+                self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "atomic_notify_fn")) catch return error.FrameTooLarge;
+                try self.asm_.branchLinkRegister(9);
+                try self.emitZeroExt32(0, 0);
+                try self.push64(0);
+            },
+            .wait32, .wait64 => {
+                try self.pop64(4); // x4 = timeout (i64)
+                try self.pop64(3); // x3 = expected (i32 or i64)
+                try self.emitAtomicBoundsAndAlign(memarg, width); // x0 = ea
+                try self.asm_.moveRegister64(2, 0); // x2 = ea
+                try self.asm_.moveRegister64(0, 19); // x0 = ctx
+                try self.asm_.movImmediate64(1, memarg.memory_index); // w1 = mem_idx
+                try self.asm_.movImmediate64(5, if (op.shape() == .wait64) 1 else 0); // w5 = is_wait64
+                self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "atomic_wait_fn")) catch return error.FrameTooLarge;
+                try self.asm_.branchLinkRegister(9);
+                // Return value 0..2 is normal; 0xffff_ffff means trap/interrupt in bridge.
+                try self.asm_.compareImmediate32(0, 2);
+                const ok_br = try self.asm_.branchConditionPlaceholder(.ls);
+                try self.asm_.movImmediate32(0, @intFromEnum(TrapCode.external_error));
+                try self.asm_.popPair(19, 20);
+                try self.asm_.popPair(29, 30);
+                try self.asm_.ret();
+                self.asm_.patchConditionBranch(ok_br, self.asm_.position()) catch return error.CodeTooLarge;
+                try self.emitZeroExt32(0, 0);
+                try self.push64(0);
+            },
         }
     }
 
@@ -1465,6 +1655,7 @@ const Compiler = struct {
                 self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "data_drop_fn")) catch return error.FrameTooLarge;
                 try self.asm_.branchLinkRegister(9);
             },
+            .atomic => try self.compileAtomic(instr),
             // Constants
             .i32_const => {
                 try self.asm_.movImmediate64(0, @as(u32, @bitCast(instr.imm.i32)));
@@ -2114,6 +2305,13 @@ const Compiler = struct {
                 _ = try self.checkMemUsable(instr.imm.indices.second);
             },
             .data_drop => {},
+            .atomic => {
+                switch (instr.imm) {
+                    .atomic => |op| if (op != .memory_atomic_fence) return error.UnsupportedOpcode,
+                    .atomic_memarg => |am| _ = try self.checkMemUsable(am.memarg.memory_index),
+                    else => return error.UnsupportedOpcode,
+                }
+            },
             .call, .return_call => {
                 const callee_ty = funcTypeAtIndex(self.mod, instr.imm.idx) orelse return error.UnsupportedCallTarget;
                 if (!isNumericFuncType(callee_ty)) return error.UnsupportedCallTarget;
@@ -3078,5 +3276,323 @@ test "wasm baseline: O(1) tail calls, memory.init/data.drop, multi-memory, and m
     // Verify all 9 functions compiled natively with 0 rejections!
     const stats = native_inst.nativeBaselineStats();
     try std.testing.expectEqual(@as(usize, 9), stats.compiled_functions);
+    try std.testing.expectEqual(@as(usize, 0), stats.rejected_functions);
+}
+
+test "wasm baseline: native AArch64 atomics, shared memory, traps, and 4-thread contention (#1153)" {
+    if (!supported) return error.SkipZigTest;
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const exec = @import("exec.zig");
+    const alloc = std.testing.allocator;
+
+    const WasmBuilder = struct {
+        out: std.ArrayListUnmanaged(u8) = .empty,
+        a: std.mem.Allocator,
+
+        fn init(a: std.mem.Allocator) @This() {
+            return .{ .a = a };
+        }
+        fn deinit(self: *@This()) void {
+            self.out.deinit(self.a);
+        }
+        fn byte(self: *@This(), b: u8) !void {
+            try self.out.append(self.a, b);
+        }
+        fn slice(self: *@This(), s: []const u8) !void {
+            try self.out.appendSlice(self.a, s);
+        }
+        fn uleb(self: *@This(), v_in: u32) !void {
+            var v = v_in;
+            while (true) {
+                var b: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) b |= 0x80;
+                try self.byte(b);
+                if (v == 0) break;
+            }
+        }
+        fn section(self: *@This(), id: u8, payload: []const u8) !void {
+            try self.byte(id);
+            try self.uleb(@intCast(payload.len));
+            try self.slice(payload);
+        }
+    };
+
+    const emitBody = struct {
+        fn run(sec: *WasmBuilder, code: []const u8) !void {
+            try sec.uleb(@intCast(code.len));
+            try sec.slice(code);
+        }
+    }.run;
+
+    // Shared-memory module importing env.mem (shared, min=1, max=2):
+    //   Types:
+    //     0: (i32, i32) -> (i32)
+    //     1: (i32) -> (i32)
+    //     2: (i32, i32, i32) -> (i32)
+    //     3: (i32, i64, i64) -> (i64)
+    //     4: (i32, i32, i64) -> (i32)
+    //     5: () -> (i32)
+    //   Funcs:
+    //     0: rmw_suite(addr, x) -> fence; store x; add 5; sub 2; or 0x10; and 0xff; xor 0x0f; xchg 0xab; load (type 0)
+    //     1: cmpxchg8(addr, exp, rep) -> i32.atomic.rmw8.cmpxchg_u (type 2)
+    //     2: cmpxchg64(addr, exp, rep) -> i64.atomic.rmw.cmpxchg (type 3)
+    //     3: load32(addr) -> i32.atomic.load (type 1)
+    //     4: wait32(addr, exp, timeout) -> memory.atomic.wait32 (type 4)
+    //     5: notify(addr, count) -> memory.atomic.notify (type 0)
+    //     6: atomic_add_loop(addr, iters) -> loop iters times: i32.atomic.rmw.add(addr, 1) (type 0)
+    //     7: cas64_add_loop(addr, iters) -> loop iters times: CAS loop adding 1 to i64 at addr (type 0)
+    //     8: mem_size() -> memory.size (type 5)
+    var mod_buf = WasmBuilder.init(alloc);
+    defer mod_buf.deinit();
+    try mod_buf.slice(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+
+    var types_sec = WasmBuilder.init(alloc);
+    defer types_sec.deinit();
+    try types_sec.uleb(6);
+    try types_sec.slice(&.{ 0x60, 2, 0x7f, 0x7f, 1, 0x7f });
+    try types_sec.slice(&.{ 0x60, 1, 0x7f, 1, 0x7f });
+    try types_sec.slice(&.{ 0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f });
+    try types_sec.slice(&.{ 0x60, 3, 0x7f, 0x7e, 0x7e, 1, 0x7e });
+    try types_sec.slice(&.{ 0x60, 3, 0x7f, 0x7f, 0x7e, 1, 0x7f });
+    try types_sec.slice(&.{ 0x60, 0, 1, 0x7f });
+    try mod_buf.section(1, types_sec.out.items);
+
+    // Import env.mem (memory, flags=0x03 has_max|shared, min=1, max=2)
+    var imp_sec = WasmBuilder.init(alloc);
+    defer imp_sec.deinit();
+    try imp_sec.uleb(1);
+    try imp_sec.uleb(3);
+    try imp_sec.slice("env");
+    try imp_sec.uleb(3);
+    try imp_sec.slice("mem");
+    try imp_sec.slice(&.{ 0x02, 0x03, 1, 2 });
+    try mod_buf.section(2, imp_sec.out.items);
+
+    // 9 functions
+    try mod_buf.section(3, &.{ 9, 0, 2, 3, 1, 4, 0, 0, 0, 5 });
+
+    var code_sec = WasmBuilder.init(alloc);
+    defer code_sec.deinit();
+    try code_sec.uleb(9);
+
+    // 0: rmw_suite(addr, x)
+    try emitBody(&code_sec, &.{
+        0,
+        0xfe, 0x03, 0x00, // memory.atomic.fence
+        0x20, 0, 0x20, 1, 0xfe, 0x17, 2, 0, // i32.atomic.store
+        0x20, 0, 0x41, 5, 0xfe, 0x1e, 2, 0, 0x1a, // add 5; drop
+        0x20, 0, 0x41, 2, 0xfe, 0x25, 2, 0, 0x1a, // sub 2; drop
+        0x20, 0, 0x41, 0x10, 0xfe, 0x33, 2, 0, 0x1a, // or 0x10; drop
+        0x20, 0, 0x41, 0xff, 0x01, 0xfe, 0x2c, 2, 0, 0x1a, // and 0xff; drop
+        0x20, 0, 0x41, 0x0f, 0xfe, 0x3a, 2, 0, 0x1a, // xor 0x0f; drop
+        0x20, 0, 0x41, 0xab, 0x01, 0xfe, 0x41, 2, 0, // xchg 0xab -> prev on stack
+        0x20, 0, 0xfe, 0x10, 2, 0, // load (0xab)
+        0x6a, // return prev + 0xab
+        0x0b,
+    });
+
+    // 1: cmpxchg8(addr, exp, rep)
+    try emitBody(&code_sec, &.{
+        0,
+        0x20, 0, 0x20, 1, 0x20, 2,
+        0xfe, 0x4a, 0, 0, // i32.atomic.rmw8.cmpxchg_u align=0 offset=0
+        0x0b,
+    });
+
+    // 2: cmpxchg64(addr, exp, rep)
+    try emitBody(&code_sec, &.{
+        0,
+        0x20, 0, 0x20, 1, 0x20, 2,
+        0xfe, 0x49, 3, 0, // i64.atomic.rmw.cmpxchg align=3 offset=0
+        0x0b,
+    });
+
+    // 3: load32(addr)
+    try emitBody(&code_sec, &.{
+        0,
+        0x20, 0, 0xfe, 0x10, 2, 0,
+        0x0b,
+    });
+
+    // 4: wait32(addr, exp, timeout)
+    try emitBody(&code_sec, &.{
+        0,
+        0x20, 0, 0x20, 1, 0x20, 2,
+        0xfe, 0x01, 2, 0, // memory.atomic.wait32
+        0x0b,
+    });
+
+    // 5: notify(addr, count)
+    try emitBody(&code_sec, &.{
+        0,
+        0x20, 0, 0x20, 1,
+        0xfe, 0x00, 2, 0, // memory.atomic.notify
+        0x0b,
+    });
+
+    // 6: atomic_add_loop(addr, iters): local 2 = i
+    try emitBody(&code_sec, &.{
+        1, 1, 0x7f,
+        0x03, 0x40,
+        0x20, 2, 0x20, 1, 0x48, // i < iters
+        0x04, 0x40,
+        0x20, 0, 0x41, 1, 0xfe, 0x1e, 2, 0, 0x1a, // atomic.rmw.add(addr, 1); drop
+        0x20, 2, 0x41, 1, 0x6a, 0x21, 2,
+        0x0c, 1,
+        0x0b,
+        0x0b,
+        0x20, 0, 0xfe, 0x10, 2, 0,
+        0x0b,
+    });
+
+    // 7: cas64_add_loop(addr, iters): local 2 = i (i32), local 3 = cur (i64)
+    try emitBody(&code_sec, &.{
+        2,
+        1, 0x7f,
+        1, 0x7e,
+        0x03, 0x40,
+        0x20, 2, 0x20, 1, 0x48,
+        0x04, 0x40,
+        // inner CAS loop
+        0x03, 0x40,
+        0x20, 0, 0xfe, 0x11, 3, 0, 0x22, 3, // cur = i64.atomic.load(addr)
+        0x20, 0, 0x20, 3, 0x20, 3, 0x42, 1, 0x7c, 0xfe, 0x49, 3, 0, // cmpxchg(addr, cur, cur+1)
+        0x52, // i64.ne (actual != cur)
+        0x0d, 0, // br_if 0 (retry CAS)
+        0x0b,
+        0x20, 2, 0x41, 1, 0x6a, 0x21, 2,
+        0x0c, 1,
+        0x0b,
+        0x0b,
+        0x20, 0, 0xfe, 0x11, 3, 0, 0xa7, // return i32.wrap_i64(load(addr))
+        0x0b,
+    });
+
+    // 8: mem_size() -> memory.size
+    try emitBody(&code_sec, &.{
+        0,
+        0x3f, 0x00,
+        0x0b,
+    });
+
+    try mod_buf.section(10, code_sec.out.items);
+
+    var diag = types.Diagnostic{};
+    const mod = try decode.decodeWithFeatures(alloc, mod_buf.out.items, .{ .threads = true }, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    const mem_interp = try exec.createMemoryTyped(alloc, 1, 2, true);
+    defer exec.destroyMemory(alloc, mem_interp);
+    const interp_inst = try exec.instantiate(alloc, mod, .{ .mems = &.{mem_interp} }, &diag);
+    defer exec.destroyInstance(alloc, interp_inst);
+    interp_inst.enable_native_baseline = false;
+
+    const mem_native = try exec.createMemoryTyped(alloc, 1, 2, true);
+    defer exec.destroyMemory(alloc, mem_native);
+    const native_inst = try exec.instantiate(alloc, mod, .{ .mems = &.{mem_native} }, &diag);
+    defer exec.destroyInstance(alloc, native_inst);
+    native_inst.enable_native_baseline = true;
+
+    // 1. Differential RMW suite (fence + store + add + sub + or + and + xor + xchg + load)
+    var ir = [_]u64{0};
+    var nr = [_]u64{0};
+    try exec.invoke(interp_inst, 0, &.{ 64, 0x24 }, &ir, &diag);
+    try exec.invoke(native_inst, 0, &.{ 64, 0x24 }, &nr, &diag);
+    try std.testing.expectEqual(ir[0], nr[0]);
+
+    // 2. Sub-width cmpxchg8 expected truncation: mem[64] is 0xab; pass expected=0xdead_00ab -> MUST match!
+    try exec.invoke(interp_inst, 1, &.{ 64, 0xdead_00ab, 0x55 }, &ir, &diag);
+    try exec.invoke(native_inst, 1, &.{ 64, 0xdead_00ab, 0x55 }, &nr, &diag);
+    try std.testing.expectEqual(@as(u64, 0xab), nr[0]);
+    try std.testing.expectEqual(ir[0], nr[0]);
+    // Miss case: mem[64] is now 0x55; pass expected=0x11 -> returns 0x55 unchanged
+    try exec.invoke(interp_inst, 1, &.{ 64, 0x11, 0x99 }, &ir, &diag);
+    try exec.invoke(native_inst, 1, &.{ 64, 0x11, 0x99 }, &nr, &diag);
+    try std.testing.expectEqual(@as(u64, 0x55), nr[0]);
+    try std.testing.expectEqual(ir[0], nr[0]);
+
+    // 3. 64-bit cmpxchg hit + miss
+    try exec.invoke(interp_inst, 2, &.{ 128, 0, 0x1122_3344_5566_7788 }, &ir, &diag);
+    try exec.invoke(native_inst, 2, &.{ 128, 0, 0x1122_3344_5566_7788 }, &nr, &diag);
+    try std.testing.expectEqual(@as(u64, 0), nr[0]);
+    try exec.invoke(native_inst, 2, &.{ 128, 0x99, 0x0 }, &nr, &diag);
+    try std.testing.expectEqual(@as(u64, 0x1122_3344_5566_7788), nr[0]);
+
+    // 4. Traps: unaligned atomic, and OOB beats unaligned
+    try std.testing.expectError(error.Trap, exec.invoke(native_inst, 3, &.{2}, &nr, &diag));
+    try std.testing.expectEqualStrings("unaligned atomic", diag.message());
+    try std.testing.expectError(error.Trap, exec.invoke(native_inst, 3, &.{65536 - 2}, &nr, &diag));
+    try std.testing.expectEqualStrings("out of bounds memory access", diag.message());
+
+    // 5. wait32 (not_equal=1, timed_out=2) and notify (0 waiters)
+    try exec.invoke(native_inst, 4, &.{ 256, 999, 0 }, &nr, &diag);
+    try std.testing.expectEqual(@as(u64, 1), nr[0]); // not_equal
+    try exec.invoke(native_inst, 4, &.{ 256, 0, 1000 }, &nr, &diag);
+    try std.testing.expectEqual(@as(u64, 2), nr[0]); // timed_out
+    try exec.invoke(native_inst, 5, &.{ 256, 1 }, &nr, &diag);
+    try std.testing.expectEqual(@as(u64, 0), nr[0]);
+
+    // 6. Real 4-thread OS contention: contended atomic.rmw.add + contended CAS64 + concurrent memory.grow!
+    const WorkerCtx = struct {
+        mod: *const types.Module,
+        mem: *exec.MemoryInst,
+        iters: u32,
+        grow: bool,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            var d = types.Diagnostic{};
+            const inst = exec.instantiate(std.heap.c_allocator, self.mod, .{ .mems = &.{self.mem} }, &d) catch |e| {
+                self.err = e;
+                return;
+            };
+            defer exec.destroyInstance(std.heap.c_allocator, inst);
+            inst.enable_native_baseline = true;
+            var out = [_]u64{0};
+            exec.invoke(inst, 6, &.{ 512, self.iters }, &out, &d) catch |e| {
+                self.err = e;
+                return;
+            };
+            exec.invoke(inst, 7, &.{ 520, self.iters }, &out, &d) catch |e| {
+                self.err = e;
+                return;
+            };
+            if (self.grow) {
+                _ = exec.memoryGrowAddressed(self.mem, 1);
+            }
+            exec.invoke(inst, 8, &.{}, &out, &d) catch |e| {
+                self.err = e;
+                return;
+            };
+        }
+    };
+
+    var ctxs: [4]WorkerCtx = undefined;
+    var threads: [4]std.Thread = undefined;
+    for (&ctxs, 0..) |*c, i| {
+        c.* = .{ .mod = mod, .mem = mem_native, .iters = 25_000, .grow = (i == 0) };
+        threads[i] = try std.Thread.spawn(.{}, WorkerCtx.run, .{c});
+    }
+    for (&threads) |*t| t.join();
+    for (&ctxs) |c| if (c.err) |e| return e;
+
+    // Exact contended totals across all 4 threads: 4 * 25,000 == 100,000!
+    try exec.invoke(native_inst, 3, &.{512}, &nr, &diag);
+    try std.testing.expectEqual(@as(u64, 100_000), nr[0]);
+    try exec.invoke(native_inst, 2, &.{ 520, 0, 0 }, &nr, &diag);
+    try std.testing.expectEqual(@as(u64, 100_000), nr[0]);
+    // Live grown length observed via LDAR!
+    try exec.invoke(native_inst, 8, &.{}, &nr, &diag);
+    try std.testing.expectEqual(@as(u64, 2), nr[0]);
+    // Read into second page (newly grown by worker 0)!
+    try exec.invoke(native_inst, 3, &.{65536}, &nr, &diag);
+    try std.testing.expectEqual(@as(u64, 0), nr[0]);
+
+    // Verify every single atomic function compiled natively with 0 rejections!
+    const stats = native_inst.nativeBaselineStats();
+    try std.testing.expect(stats.compiled_functions >= 6);
     try std.testing.expectEqual(@as(usize, 0), stats.rejected_functions);
 }
