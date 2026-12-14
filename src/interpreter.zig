@@ -5267,8 +5267,10 @@ pub const Interpreter = struct {
                 return self.throwError("TypeError", "cannot declare global function (existing property is not configurable)");
         };
         if (!g.isExtensible()) {
+            const tmp = gc_mod.temporaryAllocator(self.arena);
             var vars: std.ArrayListUnmanaged([]const u8) = .empty;
-            try self.collectEvalVarNames(stmts, &vars);
+            defer vars.deinit(tmp);
+            try self.collectEvalVarNames(tmp, stmts, &vars);
             for (vars.items) |nm| {
                 if (g.getOwn(nm) == null and !self.env.varScope().hasOwnBinding(nm))
                     return self.throwError("TypeError", "cannot declare global variable (global object is not extensible)");
@@ -5289,8 +5291,10 @@ pub const Interpreter = struct {
     /// over them) and are skipped. At the global variable environment, a global
     /// lexical (in the root bindings but not an own global property) still conflicts.
     fn checkEvalLexicalConflicts(self: *Interpreter, stmts: []*Node) EvalError!void {
+        const tmp = gc_mod.temporaryAllocator(self.arena);
         var vars: std.ArrayListUnmanaged([]const u8) = .empty;
-        try self.collectEvalVarNames(stmts, &vars);
+        defer vars.deinit(tmp);
+        try self.collectEvalVarNames(tmp, stmts, &vars);
         if (vars.items.len == 0) return;
         const var_env = self.env.varScope();
         // A direct eval inside a parameter default: the parameter environment is
@@ -5339,12 +5343,14 @@ pub const Interpreter = struct {
         if (self.env.parent != null) return; // only a Script's global scope
         const g = self.global_object orelse return;
         const root = self.env;
+        const tmp = gc_mod.temporaryAllocator(self.arena);
 
         // lexNames: the script's top-level LexicallyDeclaredNames (let/const/class).
         // Each must not collide with an existing var or lexical binding, nor name a
         // restricted (non-configurable) global property.
         var lex_names: std.ArrayListUnmanaged([]const u8) = .empty;
-        try self.collectTopLexNames(stmts, &lex_names);
+        defer lex_names.deinit(tmp);
+        try self.collectTopLexNames(tmp, stmts, &lex_names);
         for (lex_names.items) |n| {
             // HasLexicalDeclaration(n): in root `vars` but not an own global
             // property (a global `var`/function lives in both).
@@ -5360,9 +5366,10 @@ pub const Interpreter = struct {
         // declaredVarNames: the script's VarDeclaredNames (nested `var` + top-level
         // function declarations). None may collide with an existing lexical binding.
         var vars: std.ArrayListUnmanaged([]const u8) = .empty;
-        try self.collectEvalVarNames(stmts, &vars);
+        defer vars.deinit(tmp);
+        try self.collectEvalVarNames(tmp, stmts, &vars);
         for (stmts) |s| if (s.* == .func_decl and s.func_decl.name.len > 0)
-            try vars.append(self.arena, s.func_decl.name);
+            try vars.append(tmp, s.func_decl.name);
         for (vars.items) |n| {
             // HasLexicalDeclaration(n): in root `vars` but not an own global property.
             if (root.hasOwnBinding(n) and !objectHasOwn(g, n))
@@ -5373,71 +5380,71 @@ pub const Interpreter = struct {
     /// The top-level (statement-list-level) lexical names of a program: `let`/
     /// `const`/`class` declarations, including those wrapped in a `decl_group` or
     /// `export`. Block-nested lexicals are not part of LexicallyDeclaredNames.
-    fn collectTopLexNames(self: *Interpreter, stmts: []const *Node, out: *std.ArrayListUnmanaged([]const u8)) EvalError!void {
-        for (stmts) |s| try self.collectTopLexNamesNode(s, out);
+    fn collectTopLexNames(self: *Interpreter, alloc: std.mem.Allocator, stmts: []const *Node, out: *std.ArrayListUnmanaged([]const u8)) EvalError!void {
+        for (stmts) |s| try self.collectTopLexNamesNode(alloc, s, out);
     }
 
-    fn collectTopLexNamesNode(self: *Interpreter, node: *Node, out: *std.ArrayListUnmanaged([]const u8)) EvalError!void {
+    fn collectTopLexNamesNode(self: *Interpreter, alloc: std.mem.Allocator, node: *Node, out: *std.ArrayListUnmanaged([]const u8)) EvalError!void {
         try self.checkNesting();
         switch (node.*) {
-            .var_decl => |d| if (d.kind != .@"var" and d.name.len > 0) try out.append(self.arena, d.name),
-            .destructure_decl => |d| if (d.kind != .@"var") try self.evalPatternVarNames(d.pattern, out),
-            .class_expr => |c| if (c.name.len > 0) try out.append(self.arena, c.name),
-            .decl_group => |g| for (g) |d2| try self.collectTopLexNamesNode(d2, out),
-            .export_decl => |e| if (e.declaration) |d| try self.collectTopLexNamesNode(d, out),
+            .var_decl => |d| if (d.kind != .@"var" and d.name.len > 0) try out.append(alloc, d.name),
+            .destructure_decl => |d| if (d.kind != .@"var") try self.evalPatternVarNames(alloc, d.pattern, out),
+            .class_expr => |c| if (c.name.len > 0) try out.append(alloc, c.name),
+            .decl_group => |g| for (g) |d2| try self.collectTopLexNamesNode(alloc, d2, out),
+            .export_decl => |e| if (e.declaration) |d| try self.collectTopLexNamesNode(alloc, d, out),
             else => {},
         }
     }
 
     /// Collect top-level + block-nested `var` names of an eval program (does not
     /// cross function boundaries).
-    fn collectEvalVarNames(self: *Interpreter, stmts: []const *Node, out: *std.ArrayListUnmanaged([]const u8)) EvalError!void {
-        for (stmts) |s| try self.collectEvalVarNamesNode(s, out);
+    fn collectEvalVarNames(self: *Interpreter, alloc: std.mem.Allocator, stmts: []const *Node, out: *std.ArrayListUnmanaged([]const u8)) EvalError!void {
+        for (stmts) |s| try self.collectEvalVarNamesNode(alloc, s, out);
     }
 
-    fn collectEvalVarNamesNode(self: *Interpreter, node: *Node, out: *std.ArrayListUnmanaged([]const u8)) EvalError!void {
+    fn collectEvalVarNamesNode(self: *Interpreter, alloc: std.mem.Allocator, node: *Node, out: *std.ArrayListUnmanaged([]const u8)) EvalError!void {
         try self.checkNesting();
         switch (node.*) {
-            .var_decl => |d| if (d.kind == .@"var" and d.name.len > 0) try out.append(self.arena, d.name),
-            .destructure_decl => |d| if (d.kind == .@"var") try self.evalPatternVarNames(d.pattern, out),
-            .decl_group => |g| for (g) |d2| try self.collectEvalVarNamesNode(d2, out),
-            .block => |b| for (b) |s| try self.collectEvalVarNamesNode(s, out),
+            .var_decl => |d| if (d.kind == .@"var" and d.name.len > 0) try out.append(alloc, d.name),
+            .destructure_decl => |d| if (d.kind == .@"var") try self.evalPatternVarNames(alloc, d.pattern, out),
+            .decl_group => |g| for (g) |d2| try self.collectEvalVarNamesNode(alloc, d2, out),
+            .block => |b| for (b) |s| try self.collectEvalVarNamesNode(alloc, s, out),
             .if_stmt => |i| {
-                try self.collectEvalVarNamesNode(i.consequent, out);
-                if (i.alternate) |a| try self.collectEvalVarNamesNode(a, out);
+                try self.collectEvalVarNamesNode(alloc, i.consequent, out);
+                if (i.alternate) |a| try self.collectEvalVarNamesNode(alloc, a, out);
             },
-            .while_stmt => |w| try self.collectEvalVarNamesNode(w.body, out),
-            .do_while_stmt => |w| try self.collectEvalVarNamesNode(w.body, out),
+            .while_stmt => |w| try self.collectEvalVarNamesNode(alloc, w.body, out),
+            .do_while_stmt => |w| try self.collectEvalVarNamesNode(alloc, w.body, out),
             .for_stmt => |f| {
-                if (f.init) |ini| try self.collectEvalVarNamesNode(ini, out);
-                try self.collectEvalVarNamesNode(f.body, out);
+                if (f.init) |ini| try self.collectEvalVarNamesNode(alloc, ini, out);
+                try self.collectEvalVarNamesNode(alloc, f.body, out);
             },
             .for_in => |f| {
-                if (f.decl_kind) |k| if (k == .@"var") try self.evalPatternVarNames(f.target, out);
-                try self.collectEvalVarNamesNode(f.body, out);
+                if (f.decl_kind) |k| if (k == .@"var") try self.evalPatternVarNames(alloc, f.target, out);
+                try self.collectEvalVarNamesNode(alloc, f.body, out);
             },
-            .labeled_stmt => |l| try self.collectEvalVarNamesNode(l.body, out),
+            .labeled_stmt => |l| try self.collectEvalVarNamesNode(alloc, l.body, out),
             .try_stmt => |t| {
-                try self.collectEvalVarNamesNode(t.block, out);
-                if (t.catch_block) |c| try self.collectEvalVarNamesNode(c, out);
-                if (t.finally_block) |fb| try self.collectEvalVarNamesNode(fb, out);
+                try self.collectEvalVarNamesNode(alloc, t.block, out);
+                if (t.catch_block) |c| try self.collectEvalVarNamesNode(alloc, c, out);
+                if (t.finally_block) |fb| try self.collectEvalVarNamesNode(alloc, fb, out);
             },
-            .switch_stmt => |sw| for (sw.cases) |cs| for (cs.body) |s| try self.collectEvalVarNamesNode(s, out),
+            .switch_stmt => |sw| for (sw.cases) |cs| for (cs.body) |s| try self.collectEvalVarNamesNode(alloc, s, out),
             else => {},
         }
     }
 
-    fn evalPatternVarNames(self: *Interpreter, node: *Node, out: *std.ArrayListUnmanaged([]const u8)) EvalError!void {
+    fn evalPatternVarNames(self: *Interpreter, alloc: std.mem.Allocator, node: *Node, out: *std.ArrayListUnmanaged([]const u8)) EvalError!void {
         try self.checkNesting();
         switch (node.*) {
-            .identifier => |n| try out.append(self.arena, n),
+            .identifier => |n| try out.append(alloc, n),
             .obj_pattern => |p| {
-                for (p.props) |prop| try self.evalPatternVarNames(prop.target, out);
-                if (p.rest) |r| if (r.* == .identifier) try out.append(self.arena, r.identifier);
+                for (p.props) |prop| try self.evalPatternVarNames(alloc, prop.target, out);
+                if (p.rest) |r| if (r.* == .identifier) try out.append(alloc, r.identifier);
             },
             .arr_pattern => |p| {
-                for (p.elems) |elem| if (elem.target) |t| try self.evalPatternVarNames(t, out);
-                if (p.rest) |r| try self.evalPatternVarNames(r, out);
+                for (p.elems) |elem| if (elem.target) |t| try self.evalPatternVarNames(alloc, t, out);
+                if (p.rest) |r| try self.evalPatternVarNames(alloc, r, out);
             },
             else => {},
         }
@@ -15619,10 +15626,16 @@ pub const Interpreter = struct {
         return stringCodeUnitAt(s, index);
     }
 
-    fn stringFromCodeUnit(self: *Interpreter, unit: u16) EvalError![]const u8 {
-        var buf: std.ArrayListUnmanaged(u8) = .empty;
-        try appendCodeUnitWtf8(&buf, self.arena, unit);
-        return buf.toOwnedSlice(self.arena);
+    fn codeUnitWtf8Buf(buf: *[4]u8, unit: u16) []const u8 {
+        if (unit >= 0xD800 and unit <= 0xDFFF) {
+            const cp: u21 = unit;
+            buf[0] = @intCast(0xE0 | (cp >> 12));
+            buf[1] = @intCast(0x80 | ((cp >> 6) & 0x3F));
+            buf[2] = @intCast(0x80 | (cp & 0x3F));
+            return buf[0..3];
+        }
+        const n = std.unicode.utf8Encode(@intCast(unit), buf) catch 1;
+        return buf[0..n];
     }
 
     /// Append one UTF-16 code unit as canonical WTF-8: a lone surrogate takes
@@ -17088,7 +17101,9 @@ pub const Interpreter = struct {
             const locs = try rootedLocaleList(self, if (args.len > 0) args[0] else Value.undef());
             defer self.restoreTempRoots(locs.root);
             const loc = localeListFirstOr(locs.object(), "en");
-            const r = try dtfProcessOptionsKind(self, if (args.len > 1) args[1] else Value.undef(), required, defaults);
+            var dtf_scratch = self.stringScratch();
+            defer dtf_scratch.deinit();
+            const r = try dtfProcessOptionsKindIn(self, dtf_scratch.allocator(), if (args.len > 1) args[1] else Value.undef(), required, defaults);
             const dtf = try self.newObject();
             const dtf_root = try self.pushTempRoot(dtf);
             defer self.restoreTempRoots(dtf_root);
@@ -17837,18 +17852,26 @@ pub const Interpreter = struct {
             if (eq(name, "union")) {
                 var other_iter: Value = Value.undef();
                 var other_next: Value = Value.undef();
-                const other_keys = if (rec.is_set) try self.collectSetKeys(rec) else blk: {
+                var other_keys = TempValueList.init(self);
+                other_keys.enter(self);
+                defer other_keys.deinit(self);
+                if (rec.is_set) {
+                    try self.collectSetKeysInto(rec, &other_keys);
+                } else {
                     other_iter = try self.callValueWithThis(rec.keys, &.{}, Value.obj(rec.obj));
                     if (!builtins.isRealObject(other_iter)) return self.throwError("TypeError", "iterator.next() did not return an object");
                     other_next = try self.getProperty(other_iter, "next");
-                    break :blk &[_]Value{};
-                };
+                }
                 const result = (try self.makeSet(Value.undef())).asObj();
-                for (try self.collectLiveSetEntries(o)) |entry| {
+                var live = TempValueList.init(self);
+                live.enter(self);
+                defer live.deinit(self);
+                try self.collectLiveSetEntriesInto(o, &live);
+                for (live.list.items) |entry| {
                     _ = try self.setMethod(result, "add", &.{entry});
                 }
                 if (rec.is_set) {
-                    for (other_keys) |k| _ = try self.setMethod(result, "add", &.{k});
+                    for (other_keys.list.items) |k| _ = try self.setMethod(result, "add", &.{k});
                 } else {
                     while (true) {
                         const r = try self.callValueWithThis(other_next, &.{}, other_iter);
@@ -17872,7 +17895,11 @@ pub const Interpreter = struct {
                 } else {
                     // Smaller other: walk the other set's keys, keep those in this.
                     if (rec.is_set) {
-                        for (try self.collectSetKeys(rec)) |k| {
+                        var other_keys = TempValueList.init(self);
+                        other_keys.enter(self);
+                        defer other_keys.deinit(self);
+                        try self.collectSetKeysInto(rec, &other_keys);
+                        for (other_keys.list.items) |k| {
                             if (setContains(o, k)) _ = try self.setMethod(result, "add", &.{k});
                         }
                     } else {
@@ -17892,8 +17919,14 @@ pub const Interpreter = struct {
             if (eq(name, "difference")) {
                 // result starts as a copy of this; the smaller operand drives the walk.
                 const result = (try self.makeSet(Value.undef())).asObj();
-                for (try self.collectLiveSetEntries(o)) |entry| {
-                    _ = try self.setMethod(result, "add", &.{entry});
+                {
+                    var live = TempValueList.init(self);
+                    live.enter(self);
+                    defer live.deinit(self);
+                    try self.collectLiveSetEntriesInto(o, &live);
+                    for (live.list.items) |entry| {
+                        _ = try self.setMethod(result, "add", &.{entry});
+                    }
                 }
                 if (this_size <= rec.size) {
                     var i: usize = 0;
@@ -17902,7 +17935,11 @@ pub const Interpreter = struct {
                         if (try self.recordHas(rec, entry)) _ = try self.setMethod(result, "delete", &.{entry});
                     }
                 } else {
-                    for (try self.collectSetKeys(rec)) |k| {
+                    var other_keys = TempValueList.init(self);
+                    other_keys.enter(self);
+                    defer other_keys.deinit(self);
+                    try self.collectSetKeysInto(rec, &other_keys);
+                    for (other_keys.list.items) |k| {
                         _ = try self.setMethod(result, "delete", &.{k});
                     }
                 }
@@ -17911,18 +17948,28 @@ pub const Interpreter = struct {
             if (eq(name, "symmetricDifference")) {
                 var other_iter: Value = Value.undef();
                 var other_next: Value = Value.undef();
-                const other_keys = if (rec.is_set) try self.collectSetKeys(rec) else blk: {
+                var other_keys = TempValueList.init(self);
+                other_keys.enter(self);
+                defer other_keys.deinit(self);
+                if (rec.is_set) {
+                    try self.collectSetKeysInto(rec, &other_keys);
+                } else {
                     other_iter = try self.callValueWithThis(rec.keys, &.{}, Value.obj(rec.obj));
                     if (!builtins.isRealObject(other_iter)) return self.throwError("TypeError", "iterator.next() did not return an object");
                     other_next = try self.getProperty(other_iter, "next");
-                    break :blk &[_]Value{};
-                };
+                }
                 const result = (try self.makeSet(Value.undef())).asObj();
-                for (try self.collectLiveSetEntries(o)) |entry| {
-                    _ = try self.setMethod(result, "add", &.{entry});
+                {
+                    var live = TempValueList.init(self);
+                    live.enter(self);
+                    defer live.deinit(self);
+                    try self.collectLiveSetEntriesInto(o, &live);
+                    for (live.list.items) |entry| {
+                        _ = try self.setMethod(result, "add", &.{entry});
+                    }
                 }
                 if (rec.is_set) {
-                    for (other_keys) |k| {
+                    for (other_keys.list.items) |k| {
                         if (setContains(o, k))
                             _ = try self.setMethod(result, "delete", &.{k})
                         else if (!setContains(result, k))
@@ -18008,7 +18055,11 @@ pub const Interpreter = struct {
     /// are exhausted without a match, `false` (no close — the iterator finished).
     fn setKeysAny(self: *Interpreter, rec: SetRecord, o: *value.Object, want: bool) EvalError!bool {
         if (rec.is_set) {
-            for (try self.collectSetKeys(rec)) |entry| if (setContains(o, entry) == want) return true;
+            var other_keys = TempValueList.init(self);
+            other_keys.enter(self);
+            defer other_keys.deinit(self);
+            try self.collectSetKeysInto(rec, &other_keys);
+            for (other_keys.list.items) |entry| if (setContains(o, entry) == want) return true;
             return false;
         }
         const iter = try self.callValueWithThis(rec.keys, &.{}, Value.obj(rec.obj));
@@ -18052,37 +18103,62 @@ pub const Interpreter = struct {
         return (try self.callValueWithThis(rec.has, &.{elem}, Value.obj(rec.obj))).toBoolean();
     }
 
-    /// The set-like's elements (a native Set's `elements`, else its `keys()`).
-    fn collectSetKeys(self: *Interpreter, rec: SetRecord) EvalError![]Value {
+    const TempValueList = struct {
+        list: std.ArrayListUnmanaged(Value) = .empty,
+        alloc: std.mem.Allocator,
+        roots: OperandRoots = .{ .previous = null, .values = &.{} },
+
+        fn init(self_interp: *Interpreter) TempValueList {
+            return .{ .alloc = gc_mod.temporaryAllocator(self_interp.arena) };
+        }
+
+        fn enter(self: *TempValueList, self_interp: *Interpreter) void {
+            self.roots = .{ .previous = self_interp.gc_operand_roots, .values = self.list.items };
+            self_interp.gc_operand_roots = &self.roots;
+        }
+
+        fn append(self: *TempValueList, v: Value) std.mem.Allocator.Error!void {
+            try self.list.append(self.alloc, v);
+            self.roots.values = self.list.items;
+        }
+
+        fn deinit(self: *TempValueList, self_interp: *Interpreter) void {
+            std.debug.assert(self_interp.gc_operand_roots == &self.roots);
+            self_interp.gc_operand_roots = self.roots.previous;
+            self.list.deinit(self.alloc);
+        }
+    };
+
+    /// The set-like's elements (a native Set's `elements`, else its `keys()`),
+    /// buffered in temporary GC-rooted storage so Set operations never leak
+    /// into `self.arena` (#1146).
+    fn collectSetKeysInto(self: *Interpreter, rec: SetRecord, out: *TempValueList) EvalError!void {
         if (rec.is_set) {
-            return self.collectLiveSetEntries(rec.obj);
+            return self.collectLiveSetEntriesInto(rec.obj, out);
         }
         const iter = try self.callValueWithThis(rec.keys, &.{}, Value.obj(rec.obj));
         // GetIteratorDirect: capture `next` ONCE, then call it each step (the
         // spec does not re-read the `next` property on every iteration).
         const next_method = try self.getProperty(iter, "next");
-        var list: std.ArrayListUnmanaged(Value) = .empty;
         while (true) {
             const r = try self.callValueWithThis(next_method, &.{}, iter);
             if (!r.isObject()) return self.throwError("TypeError", "iterator.next() did not return an object");
             if ((try self.getProperty(r, "done")).toBoolean()) break;
-            try list.append(self.arena, try self.getProperty(r, "value"));
+            try out.append(try self.getProperty(r, "value"));
         }
-        return list.items;
     }
 
     /// Snapshot a native Set's live [[SetData]] entries under its element lock.
     /// The returned slice is used before running user code or mutating other
     /// collections, so callers never hold `elements_lock` across re-entrant JS.
-    fn collectLiveSetEntries(self: *Interpreter, o: *value.Object) EvalError![]Value {
-        var list: std.ArrayListUnmanaged(Value) = .empty;
+    fn collectLiveSetEntriesInto(self: *Interpreter, o: *value.Object, out: *TempValueList) EvalError!void {
+        _ = self;
         const elements_locked_13 = o.lockElements();
         defer o.unlockElements(elements_locked_13);
         for (o.elementsItems()) |e| {
             const entry = liveSetEntry(e) orelse continue;
-            try list.append(self.arena, entry);
+            try out.append(entry);
         }
-        return list.items;
     }
 
     fn evalArrayLit(self: *Interpreter, elems: []*Node) EvalError!Value {
@@ -23786,7 +23862,8 @@ pub const Interpreter = struct {
         if (eq(name, "charAt")) {
             const pos = try self.stringPosition(s, arg0(args), s_ascii, s_cell) orelse return Value.str("");
             const cu = try self.stringCodeUnitAtAccess(s, pos, s_ascii, s_cell) orelse return Value.str("");
-            return try Value.strAlloc(self.arena, try self.stringFromCodeUnit(cu.unit));
+            var unit_buf: [4]u8 = undefined;
+            return try Value.strAlloc(self.arena, codeUnitWtf8Buf(&unit_buf, cu.unit));
         }
         if (eq(name, "charCodeAt")) {
             const pos = try self.stringPosition(s, arg0(args), s_ascii, s_cell) orelse return Value.num(std.math.nan(f64));
@@ -23911,7 +23988,7 @@ pub const Interpreter = struct {
             if (args.len == 0 or args[0].isUndefined()) {
                 const lim: usize = if (args.len > 1 and !args[1].isUndefined()) value.Value.uint32FromF64(try self.toNumberV(args[1])) else std.math.maxInt(u32);
                 if (lim == 0) return out.value();
-                try out.append(try Value.strOwned(self.arena, try self.arena.dupe(u8, s)));
+                try out.append(try Value.strAlloc(self.arena, s));
                 return out.value();
             }
             // `limit` (ToUint32; absent -> effectively unbounded) is converted
@@ -24029,7 +24106,8 @@ pub const Interpreter = struct {
             const idx: i64 = if (fl < 0) @as(i64, @intCast(slen)) + @as(i64, @intFromFloat(fl)) else @intFromFloat(fl);
             if (idx < 0 or idx >= slen) return Value.undef();
             const cu = try self.stringCodeUnitAtAccess(s, @intCast(idx), s_ascii, s_cell) orelse return Value.undef();
-            return try Value.strAlloc(self.arena, try self.stringFromCodeUnit(cu.unit));
+            var unit_buf: [4]u8 = undefined;
+            return try Value.strAlloc(self.arena, codeUnitWtf8Buf(&unit_buf, cu.unit));
         }
         if (eq(name, "trimStart")) return if (s_ascii) try self.trimmedFixedWidthValue(s, s_cell, s_flat, true, false) else try Value.strAlloc(self.arena, jsTrim(s, true, false));
         if (eq(name, "trimEnd")) return if (s_ascii) try self.trimmedFixedWidthValue(s, s_cell, s_flat, false, true) else try Value.strAlloc(self.arena, jsTrim(s, false, true));
@@ -28919,10 +28997,14 @@ fn bigIntToLocaleStringFn(ctx: *anyopaque, this: Value, args: []const Value) val
     const ro = Value.obj(try nfProcessOptions(self, if (args.len > 1) args[1] else Value.undef()));
     const ro_root = try self.pushTempRoot(ro);
     defer self.restoreTempRoots(ro_root);
-    const data = try nfResolvedData(self, loc, self.tempRoot(ro_root, ro).asObj());
-    var output = NfOutput{ .mode = .text };
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const out_alloc = gc_mod.temporaryAllocator(self.arena);
+    const data = try nfResolvedData(self, scratch.allocator(), loc, self.tempRoot(ro_root, ro).asObj());
+    var output = NfOutput{ .mode = .text, .scratch = scratch.allocator(), .text_allocator = out_alloc };
+    errdefer output.text.deinit(out_alloc);
     try nfBuildOutputResolved(self, Value.obj(big), &data, &output, null);
-    return try Value.strOwned(self.arena, try output.text.toOwnedSlice(self.arena));
+    return try Value.strOwned(out_alloc, try output.text.toOwnedSlice(out_alloc));
 }
 
 /// `BigInt.prototype.toString(radix)` — the BigInt rendered in `radix` (2..36).
@@ -34537,7 +34619,7 @@ fn localeSubtagValid(kind: LocaleOptKind, s: []const u8) bool {
 /// (language/script/region/type) the value is validated against its Unicode
 /// production (RangeError otherwise) and returned lowercased for canonicalization.
 /// Returns null if absent/undefined.
-fn localeStringOption(self: *Interpreter, opts: Value, key: []const u8, kind: LocaleOptKind, allowed: []const []const u8) EvalError!?[]const u8 {
+fn localeStringOption(self: *Interpreter, alloc: std.mem.Allocator, opts: Value, key: []const u8, kind: LocaleOptKind, allowed: []const []const u8) EvalError!?[]const u8 {
     const v = try self.getProperty(opts, key);
     if (v.isUndefined()) return null;
     const raw = try self.toStringV(v);
@@ -34545,7 +34627,7 @@ fn localeStringOption(self: *Interpreter, opts: Value, key: []const u8, kind: Lo
         for (allowed) |a| if (std.mem.eql(u8, raw, a)) return a;
         return self.throwError("RangeError", "invalid Intl.Locale option");
     }
-    const low = try std.ascii.allocLowerString(self.arena, raw);
+    const low = try std.ascii.allocLowerString(alloc, raw);
     if (!localeSubtagValid(kind, low)) return self.throwError("RangeError", "invalid Intl.Locale option");
     return low;
 }
@@ -34567,33 +34649,36 @@ fn intlLocaleConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) va
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Constructor Intl.Locale requires 'new'");
     const tagv = if (args.len > 0) args[0] else Value.undef();
     if (!tagv.isString() and !tagv.isObject()) return self.throwError("TypeError", "First argument to Intl.Locale must be a string or an object");
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const a = scratch.allocator();
     const tag_raw = intlLocaleTag(tagv) orelse try self.toStringV(tagv);
-    var canon = try canonicalizeLocaleTagForIntl(self, self.arena, tag_raw);
+    var canon = try canonicalizeLocaleTagForIntl(self, a, tag_raw);
 
     // Apply the options bag (ApplyOptionsToTag + per-keyword -u- options).
     const optsv = if (args.len > 1) args[1] else Value.undef();
     if (!optsv.isUndefined()) {
         const opts = Value.obj(try self.toObject(optsv));
         // ApplyOptionsToTag reads language, script, region, variants in order.
-        const language = try localeStringOption(self, opts, "language", .language, &.{});
-        const script = try localeStringOption(self, opts, "script", .script, &.{});
-        const region = try localeStringOption(self, opts, "region", .region, &.{});
-        const variants_opt = try localeStringOption(self, opts, "variants", .variants, &.{});
+        const language = try localeStringOption(self, a, opts, "language", .language, &.{});
+        const script = try localeStringOption(self, a, opts, "script", .script, &.{});
+        const region = try localeStringOption(self, a, opts, "region", .region, &.{});
+        const variants_opt = try localeStringOption(self, a, opts, "variants", .variants, &.{});
         // -u- keyword options.
-        const ca = try localeStringOption(self, opts, "calendar", .type, &.{});
-        const co = try localeStringOption(self, opts, "collation", .type, &.{});
-        const hc = try localeStringOption(self, opts, "hourCycle", .set, &.{ "h11", "h12", "h23", "h24" });
-        const kf = try localeStringOption(self, opts, "caseFirst", .set, &.{ "upper", "lower", "false" });
+        const ca = try localeStringOption(self, a, opts, "calendar", .type, &.{});
+        const co = try localeStringOption(self, a, opts, "collation", .type, &.{});
+        const hc = try localeStringOption(self, a, opts, "hourCycle", .set, &.{ "h11", "h12", "h23", "h24" });
+        const kf = try localeStringOption(self, a, opts, "caseFirst", .set, &.{ "upper", "lower", "false" });
         // numeric is read before numberingSystem (GetOption order).
         const numeric_v = try self.getProperty(opts, "numeric");
         const kn: ?[]const u8 = if (numeric_v.isUndefined()) null else if (numeric_v.toBoolean()) "true" else "false";
-        const nu = try localeStringOption(self, opts, "numberingSystem", .type, &.{});
+        const nu = try localeStringOption(self, a, opts, "numberingSystem", .type, &.{});
         // firstDayOfWeek → -u-fw- (numeric weekday mapped, then validated as a type).
         const fw_v = try self.getProperty(opts, "firstDayOfWeek");
         const fw: ?[]const u8 = if (fw_v.isUndefined()) null else blk: {
             const mapped = weekdayToString(try self.toStringV(fw_v));
             if (!localeSubtagValid(.type, mapped)) return self.throwError("RangeError", "invalid firstDayOfWeek");
-            break :blk mapped;
+            break :blk try a.dupe(u8, mapped);
         };
 
         // Rebuild: base subtags (with overrides), then sorted -u- keywords. The
@@ -34627,28 +34712,28 @@ fn intlLocaleConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) va
                     orig_region = part;
                     hr = true;
                 } else {
-                    if (orig_variants.items.len > 0) try orig_variants.append(self.arena, '-');
-                    try orig_variants.appendSlice(self.arena, part);
+                    if (orig_variants.items.len > 0) try orig_variants.append(a, '-');
+                    try orig_variants.appendSlice(a, part);
                 }
             }
         }
         var buf: std.ArrayListUnmanaged(u8) = .empty;
-        try buf.appendSlice(self.arena, if (language) |l| l else orig_lang);
+        try buf.appendSlice(a, if (language) |l| l else orig_lang);
         const use_script = if (script) |s| s else orig_script;
         const use_region = if (region) |r| r else orig_region;
         if (use_script.len > 0) {
-            try buf.append(self.arena, '-');
-            try buf.appendSlice(self.arena, use_script);
+            try buf.append(a, '-');
+            try buf.appendSlice(a, use_script);
         }
         if (use_region.len > 0) {
-            try buf.append(self.arena, '-');
-            try buf.appendSlice(self.arena, use_region);
+            try buf.append(a, '-');
+            try buf.appendSlice(a, use_region);
         }
         // Variants: the option replaces the tag's variants; else keep the tag's.
         const use_variants = if (variants_opt) |v| v else orig_variants.items;
         if (use_variants.len > 0) {
-            try buf.append(self.arena, '-');
-            try buf.appendSlice(self.arena, use_variants);
+            try buf.append(a, '-');
+            try buf.appendSlice(a, use_variants);
         }
         // Merge -u- keywords (option overrides input tag), emit in key order.
         const keys = [_]struct { k: []const u8, v: ?[]const u8 }{
@@ -34660,20 +34745,20 @@ fn intlLocaleConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) va
         for (keys) |kv| {
             const val: ?[]const u8 = if (kv.v) |v| v else localeUValue(canon, kv.k);
             if (val) |v| {
-                try u_buf.append(self.arena, '-');
-                try u_buf.appendSlice(self.arena, kv.k);
+                try u_buf.append(a, '-');
+                try u_buf.appendSlice(a, kv.k);
                 // "kn" with value "true" serializes as a bare "-u-kn".
                 if (!(std.mem.eql(u8, kv.k, "kn") and std.mem.eql(u8, v, "true")) and v.len > 0) {
-                    try u_buf.append(self.arena, '-');
-                    try u_buf.appendSlice(self.arena, v);
+                    try u_buf.append(a, '-');
+                    try u_buf.appendSlice(a, v);
                 }
             }
         }
         if (u_buf.items.len > 0) {
-            try buf.appendSlice(self.arena, "-u");
-            try buf.appendSlice(self.arena, u_buf.items);
+            try buf.appendSlice(a, "-u");
+            try buf.appendSlice(a, u_buf.items);
         }
-        canon = try canonicalizeLocaleTagForIntl(self, self.arena, buf.items);
+        canon = try canonicalizeLocaleTagForIntl(self, a, buf.items);
     }
 
     const o = (try self.newObject()).asObj();
@@ -34724,7 +34809,9 @@ fn intlLocaleTransformFn(comptime kind: enum { max, min }) value.NativeFn {
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             if (!this.isObject()) return self.throwError("TypeError", "Intl.Locale.prototype method on incompatible receiver");
             const data = this.asObj().intlLocaleData() orelse return self.throwError("TypeError", "Intl.Locale.prototype method on incompatible receiver");
-            const a = self.arena;
+            var scratch = self.stringScratch();
+            defer scratch.deinit();
+            const a = scratch.allocator();
             const tag = data.locale.asStr();
             const tail = tag[data.base_name.end..]; // "-u-…" etc. (leading '-' or empty)
             // Likely-subtags data is lowercase; cached ranges avoid reparsing
@@ -34778,9 +34865,11 @@ fn intlLocaleListFn(comptime which: enum { calendars, collations, hour_cycles, n
             const arr = (try self.newArray()).asObj();
             // The region drives calendar/hour-cycle preferences (maximize when the
             // tag has no region).
+            var scratch = self.stringScratch();
+            defer scratch.deinit();
             var tri = intlLocaleTriple(data);
             if ((which == .calendars or which == .hour_cycles) and tri.r.len == 0)
-                if (try cldrMaximize(self.arena, tri)) |m| {
+                if (try cldrMaximize(scratch.allocator(), tri)) |m| {
                     tri = m;
                 };
             switch (which) {
@@ -34819,8 +34908,10 @@ fn intlLocaleTextInfoFn(ctx: *anyopaque, this: Value, args: []const Value) value
     if (!this.isObject()) return self.throwError("TypeError", "Intl.Locale.prototype.getTextInfo on incompatible receiver");
     const data = this.asObj().intlLocaleData() orelse return self.throwError("TypeError", "Intl.Locale.prototype.getTextInfo on incompatible receiver");
     const o = (try self.newObject()).asObj();
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
     var tri = intlLocaleTriple(data);
-    if (tri.s.len == 0) if (try cldrMaximize(self.arena, tri)) |m| {
+    if (tri.s.len == 0) if (try cldrMaximize(scratch.allocator(), tri)) |m| {
         tri = m;
     };
     const rtl_scripts = [_][]const u8{ "Arab", "Hebr", "Syrc", "Thaa", "Nkoo", "Rohg", "Mand", "Mend", "Adlm", "Yezi", "Ougr", "Phlp", "Samr", "Armi", "Sarb" };
@@ -34840,8 +34931,10 @@ fn intlLocaleWeekInfoFn(ctx: *anyopaque, this: Value, args: []const Value) value
     const tag = data.locale.asStr();
     const o = (try self.newObject()).asObj();
     // Region drives the CLDR week data; maximize when the tag has no region.
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
     var tri = intlLocaleTriple(data);
-    if (tri.r.len == 0) if (try cldrMaximize(self.arena, tri)) |m| {
+    if (tri.r.len == 0) if (try cldrMaximize(scratch.allocator(), tri)) |m| {
         tri = m;
     };
     // firstDay: the -u-fw- keyword overrides; else the region default.
@@ -34919,15 +35012,18 @@ fn intlBadOptionValue(
     allowed: []const []const u8,
     either: bool,
 ) EvalError {
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const alloc = scratch.allocator();
     var list: std.ArrayListUnmanaged(u8) = .empty;
     for (allowed, 0..) |a, i| {
         if (i != 0) {
-            if (allowed.len > 2) try list.appendSlice(self.arena, ",");
-            try list.appendSlice(self.arena, if (i + 1 == allowed.len) " or " else " ");
+            if (allowed.len > 2) try list.appendSlice(alloc, ",");
+            try list.appendSlice(alloc, if (i + 1 == allowed.len) " or " else " ");
         }
-        try list.appendSlice(self.arena, "\"");
-        try list.appendSlice(self.arena, a);
-        try list.appendSlice(self.arena, "\"");
+        try list.appendSlice(alloc, "\"");
+        try list.appendSlice(alloc, a);
+        try list.appendSlice(alloc, "\"");
     }
     return self.throwErrorFmt("RangeError", "{s} must be {s}{s}", .{
         name,
@@ -34966,7 +35062,7 @@ fn dtfGetStrPlain(self: *Interpreter, opts: Value, name: []const u8, allowed: []
 
 /// GetOption for a free-form Unicode type value (calendar/numberingSystem):
 /// ToString then well-formedness check.
-fn dtfGetType(self: *Interpreter, opts: Value, name: []const u8) EvalError!?[]const u8 {
+fn dtfGetType(self: *Interpreter, alloc: std.mem.Allocator, opts: Value, name: []const u8) EvalError!?[]const u8 {
     const v = try self.getProperty(opts, name);
     if (v.isUndefined()) return null;
     var s_root: OperandFrame(1) = .{};
@@ -34979,10 +35075,10 @@ fn dtfGetType(self: *Interpreter, opts: Value, name: []const u8) EvalError!?[]co
         name,
         if (std.mem.eql(u8, name, "numberingSystem")) "numbering system" else name,
     });
-    return try std.ascii.allocLowerString(self.arena, s);
+    return try std.ascii.allocLowerString(alloc, s);
 }
 
-fn dtfCanonOffsetTimeZone(self: *Interpreter, s: []const u8) EvalError!?[]const u8 {
+fn dtfCanonOffsetTimeZoneIn(self: *Interpreter, alloc: std.mem.Allocator, s: []const u8) EvalError!?[]const u8 {
     if (s.len != 3 and s.len != 5 and s.len != 6) return null;
     if (s[0] != '+' and s[0] != '-') return null;
     if (!std.ascii.isDigit(s[1]) or !std.ascii.isDigit(s[2])) return null;
@@ -34992,10 +35088,10 @@ fn dtfCanonOffsetTimeZone(self: *Interpreter, s: []const u8) EvalError!?[]const 
     const mm = if (s.len == 5) std.fmt.parseInt(u8, s[3..5], 10) catch return null else if (s.len == 6) std.fmt.parseInt(u8, s[4..6], 10) catch return null else 0;
     if (hh > 23 or mm > 59) return self.throwErrorFmt("RangeError", "invalid time zone: {s}", .{s});
     const sign: u8 = if (hh == 0 and mm == 0) '+' else s[0];
-    return try std.fmt.allocPrint(self.arena, "{c}{d:0>2}:{d:0>2}", .{ sign, hh, mm });
+    return try std.fmt.allocPrint(alloc, "{c}{d:0>2}:{d:0>2}", .{ sign, hh, mm });
 }
 
-fn dtfCanonNamedTimeZone(self: *Interpreter, s: []const u8) EvalError!?[]const u8 {
+fn dtfCanonNamedTimeZoneIn(self: *Interpreter, alloc: std.mem.Allocator, s: []const u8) EvalError!?[]const u8 {
     for (s) |c| if (c >= 0x80 or !(std.ascii.isAlphanumeric(c) or c == '/' or c == '_' or c == '-' or c == '+')) {
         return self.throwErrorFmt("RangeError", "invalid time zone: {s}", .{s});
     };
@@ -35049,30 +35145,51 @@ fn dtfCanonNamedTimeZone(self: *Interpreter, s: []const u8) EvalError!?[]const u
     };
     for (exact_case) |z| if (std.ascii.eqlIgnoreCase(s, z)) return z;
     if (std.mem.indexOfScalar(u8, s, '/') == null) return null;
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var stack_buf: [64]u8 = undefined;
+    var heap_out: std.ArrayListUnmanaged(u8) = .empty;
+    var candidate: []const u8 = undefined;
     var word_start = true;
-    for (s) |c| {
-        if (std.ascii.isAlphabetic(c)) {
-            try out.append(self.arena, if (word_start) std.ascii.toUpper(c) else std.ascii.toLower(c));
-            word_start = false;
-        } else {
-            try out.append(self.arena, c);
-            word_start = (c == '/' or c == '_' or c == '-');
+    if (s.len <= stack_buf.len) {
+        for (s, 0..) |c, i| {
+            if (std.ascii.isAlphabetic(c)) {
+                stack_buf[i] = if (word_start) std.ascii.toUpper(c) else std.ascii.toLower(c);
+                word_start = false;
+            } else {
+                stack_buf[i] = c;
+                word_start = (c == '/' or c == '_' or c == '-');
+            }
         }
+        candidate = stack_buf[0..s.len];
+    } else {
+        for (s) |c| {
+            if (std.ascii.isAlphabetic(c)) {
+                try heap_out.append(alloc, if (word_start) std.ascii.toUpper(c) else std.ascii.toLower(c));
+                word_start = false;
+            } else {
+                try heap_out.append(alloc, c);
+                word_start = (c == '/' or c == '_' or c == '-');
+            }
+        }
+        candidate = heap_out.items;
     }
-    const candidate = try out.toOwnedSlice(self.arena);
+    // Primary IANA zones and known aliases are returned straight from static
+    // tables with zero heap allocation (#1146).
+    for (iana_zones.ids) |z| if (std.mem.eql(u8, z, candidate)) return z;
+    if (findStaticTimeZoneAlias(candidate)) |alias| {
+        if (iana_zones.isCanonical(alias.canonical)) return alias.alias;
+    }
     // A well-formed `Region/City` string is only a valid time zone if it names a
     // real IANA zone (after alias resolution). Without this, "Bogus/Nowhere" was
     // silently accepted; the Intl constructors must throw a RangeError instead.
     if (!iana_zones.isCanonical(canonicalTimeZoneName(candidate))) return null;
-    return candidate;
+    return if (s.len <= stack_buf.len) try alloc.dupe(u8, candidate) else candidate;
 }
 
-fn dtfCanonTimeZone(self: *Interpreter, s: []const u8) EvalError![]const u8 {
-    if (try dtfCanonOffsetTimeZone(self, s)) |z| return z;
+fn dtfCanonTimeZoneIn(self: *Interpreter, alloc: std.mem.Allocator, s: []const u8) EvalError![]const u8 {
+    if (try dtfCanonOffsetTimeZoneIn(self, alloc, s)) |z| return z;
     if (s.len > 0 and (s[0] == '+' or s[0] == '-' or s[0] >= 0x80))
         return self.throwErrorFmt("RangeError", "invalid time zone: {s}", .{s});
-    if (try dtfCanonNamedTimeZone(self, s)) |z| return z;
+    if (try dtfCanonNamedTimeZoneIn(self, alloc, s)) |z| return z;
     return self.throwErrorFmt("RangeError", "invalid time zone: {s}", .{s});
 }
 
@@ -35141,14 +35258,18 @@ const DtfRequired = enum { any, date, time };
 
 fn dtfProcessOptions(self: *Interpreter, raw: Value) EvalError!DtfOptions {
     // Intl.DateTimeFormat: required = "any", defaults = "date".
-    return dtfProcessOptionsKind(self, raw, .any, .date);
+    return dtfProcessOptionsKindIn(self, self.arena, raw, .any, .date);
 }
 
-fn dtfProcessOptionsKind(self: *Interpreter, raw_in: Value, required: DtfRequired, defaults: DtfDefaults) EvalError!DtfOptions {
+fn dtfProcessOptionsIn(self: *Interpreter, scratch_alloc: std.mem.Allocator, raw: Value) EvalError!DtfOptions {
+    return dtfProcessOptionsKindIn(self, scratch_alloc, raw, .any, .date);
+}
+
+fn dtfProcessOptionsKindIn(self: *Interpreter, scratch_alloc: std.mem.Allocator, raw_in: Value, required: DtfRequired, defaults: DtfDefaults) EvalError!DtfOptions {
     // CoerceOptionsToObject: undefined -> none; null -> TypeError; primitive -> boxed.
     const raw: Value = if (raw_in.isUndefined()) Value.undef() else Value.obj(try self.toObject(raw_in));
     var r = DtfOptions{ .time_zone = defaultTimeZoneName() };
-    // `timeZone` is borrowed from its coerced String until `dtfCanonTimeZone`
+    // `timeZone` is borrowed from its coerced String until `dtfCanonTimeZoneIn`
     // below replaces it with a canonical name the String does not own.
     var time_zone_root: OperandFrame(1) = .{};
     time_zone_root.enter(self);
@@ -35160,8 +35281,8 @@ fn dtfProcessOptionsKind(self: *Interpreter, raw_in: Value, required: DtfRequire
         const style3 = [_][]const u8{ "narrow", "short", "long" };
         const numeric2 = [_][]const u8{ "2-digit", "numeric" };
         _ = try dtfGetStr(self, raw, "localeMatcher", &.{ "lookup", "best fit" }, "best fit");
-        if (try dtfGetType(self, raw, "calendar")) |c| r.calendar = c;
-        if (try dtfGetType(self, raw, "numberingSystem")) |c| r.numbering_system = c;
+        if (try dtfGetType(self, scratch_alloc, raw, "calendar")) |c| r.calendar = c;
+        if (try dtfGetType(self, scratch_alloc, raw, "numberingSystem")) |c| r.numbering_system = c;
         const h12v = try self.getProperty(raw, "hour12");
         if (!h12v.isUndefined()) r.hour12 = h12v.toBoolean();
         if (try dtfGetStrPlain(self, raw, "hourCycle", &.{ "h11", "h12", "h23", "h24" }, null)) |c| r.hour_cycle = c;
@@ -35189,7 +35310,7 @@ fn dtfProcessOptionsKind(self: *Interpreter, raw_in: Value, required: DtfRequire
     }
     // Canonicalize the time zone and map the deprecated "islamic"/"islamic-rgsa"
     // calendars to a concrete available fallback.
-    r.time_zone = try dtfCanonTimeZone(self, r.time_zone);
+    r.time_zone = try dtfCanonTimeZoneIn(self, scratch_alloc, r.time_zone);
     if (r.calendar.len > 0) r.calendar = dtfCanonCalendar(r.calendar);
 
     // dateStyle/timeStyle cannot be combined with explicit component options.
@@ -35228,10 +35349,12 @@ fn dtfProcessOptionsKind(self: *Interpreter, raw_in: Value, required: DtfRequire
 /// hourCycle option or the locale's -u-hc keyword; else the territory default.
 /// `locale` is the resolved BCP-47 tag; opt_hc/opt_h12 come from the options.
 fn dtfResolveHourCycle(self: *Interpreter, locale: []const u8, opt_hc: []const u8, opt_h12: ?bool) EvalError![]const u8 {
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
     const t = parseTriple(locale);
     var region: []const u8 = t.r;
     if (region.len == 0) {
-        if (try cldrMaximize(self.arena, t)) |m| region = m.r;
+        if (try cldrMaximize(scratch.allocator(), t)) |m| region = m.r;
     }
     if (region.len == 0) region = "001";
     var rbuf: [8]u8 = undefined;
@@ -35253,7 +35376,7 @@ fn localeDefaultNumberingSystem(locale: []const u8) []const u8 {
 /// replace it with a different supported value. Returns the rebuilt locale plus
 /// the resolved calendar and numbering system.
 fn dtfResolveLocaleExt(
-    self: *Interpreter,
+    alloc: std.mem.Allocator,
     tag: []const u8,
     opt_ca: []const u8,
     raw_hc: []const u8,
@@ -35289,26 +35412,29 @@ fn dtfResolveLocaleExt(
     const keep_nu = ext_nu_ok and std.mem.eql(u8, ext_nu.?, nu_val);
 
     const base = if (std.mem.indexOf(u8, tag, "-u-")) |u| tag[0..u] else tag;
+    if (!keep_ca and !keep_hc and !keep_nu) {
+        return .{ .loc = base, .calendar = ca_val, .numbering_system = nu_val };
+    }
     var buf: std.ArrayListUnmanaged(u8) = .empty;
-    try buf.appendSlice(self.arena, base);
+    try buf.appendSlice(alloc, base);
     var any_kw = false;
     // Canonical -u- key order is alphabetical: ca, hc, nu.
     if (keep_ca) {
-        try buf.appendSlice(self.arena, if (any_kw) "-ca-" else "-u-ca-");
-        try buf.appendSlice(self.arena, ext_ca.?);
+        try buf.appendSlice(alloc, if (any_kw) "-ca-" else "-u-ca-");
+        try buf.appendSlice(alloc, ext_ca.?);
         any_kw = true;
     }
     if (keep_hc) {
-        try buf.appendSlice(self.arena, if (any_kw) "-hc-" else "-u-hc-");
-        try buf.appendSlice(self.arena, ext_hc.?);
+        try buf.appendSlice(alloc, if (any_kw) "-hc-" else "-u-hc-");
+        try buf.appendSlice(alloc, ext_hc.?);
         any_kw = true;
     }
     if (keep_nu) {
-        try buf.appendSlice(self.arena, if (any_kw) "-nu-" else "-u-nu-");
-        try buf.appendSlice(self.arena, nu_val);
+        try buf.appendSlice(alloc, if (any_kw) "-nu-" else "-u-nu-");
+        try buf.appendSlice(alloc, nu_val);
         any_kw = true;
     }
-    return .{ .loc = try buf.toOwnedSlice(self.arena), .calendar = ca_val, .numbering_system = nu_val };
+    return .{ .loc = buf.items, .calendar = ca_val, .numbering_system = nu_val };
 }
 
 /// Resolve and publish the immutable native DateTimeFormat record. The user
@@ -35316,9 +35442,11 @@ fn dtfResolveLocaleExt(
 /// internal record is needed after this point.
 fn dtfStoreOptions(self: *Interpreter, o: *value.Object, tag: []const u8, r_in: DtfOptions, allow_temporal_zoned_date_time: bool) EvalError!void {
     var r = r_in;
+    var ext_scratch = self.stringScratch();
+    defer ext_scratch.deinit();
     // Resolve the ca/hc/nu locale extensions (rebuilds the resolved locale and
     // fixes the effective calendar / numbering system).
-    const ext = try dtfResolveLocaleExt(self, tag, r.calendar, r.hour_cycle, r.hour12, r.numbering_system);
+    const ext = try dtfResolveLocaleExt(ext_scratch.allocator(), tag, r.calendar, r.hour_cycle, r.hour12, r.numbering_system);
     r.calendar = ext.calendar;
     r.numbering_system = ext.numbering_system;
     // Resolve the hour cycle whenever the pattern carries an hour (an explicit
@@ -35561,7 +35689,9 @@ fn nfProcessOptions(self: *Interpreter, raw_in: Value) EvalError!*value.Object {
         var ns_root: OperandFrame(1) = .{};
         ns_root.enter(self);
         defer ns_root.leave(self);
-        const ns = try std.ascii.allocLowerString(self.arena, try self.toStringWtf8Rooted(nsv, ns_root.slot(0)));
+        var ns_scratch = self.stringScratch();
+        defer ns_scratch.deinit();
+        const ns = try std.ascii.allocLowerString(ns_scratch.allocator(), try self.toStringWtf8Rooted(nsv, ns_root.slot(0)));
         if (!dtfWellFormedType(ns)) return self.throwError("RangeError", "numberingSystem is not a well-formed numbering system value");
         try ro.set("numberingSystem", try Value.strAlloc(self.arena, ns));
     }
@@ -35591,7 +35721,9 @@ fn nfProcessOptions(self: *Interpreter, raw_in: Value) EvalError!*value.Object {
     if (std.mem.eql(u8, style, "currency") and cur_code == null) return self.throwError("TypeError", "currency must be a string");
     if (unit) |u| if (!isWellFormedUnitIdentifier(u)) return self.throwError("RangeError", "unit is not a well-formed unit identifier");
     if (std.mem.eql(u8, style, "currency")) {
-        try ro.set("currency", try Value.strOwned(self.arena, try std.ascii.allocUpperString(self.arena, cur_code.?)));
+        var upper: [3]u8 = undefined;
+        _ = std.ascii.upperString(&upper, cur_code.?);
+        try ro.set("currency", try Value.strAlloc(self.arena, &upper));
         if (cdisp == null) try ro.set("currencyDisplay", Value.str("symbol"));
         if (csign == null) try ro.set("currencySign", Value.str("standard"));
     } else if (std.mem.eql(u8, style, "unit")) {
@@ -35688,7 +35820,8 @@ fn nfStaticOptionName(name: []const u8) []const u8 {
     unreachable;
 }
 
-fn nfResolvedData(self: *Interpreter, locale: []const u8, ro: *value.Object) EvalError!value.IntlNumberFormatData {
+fn nfResolvedData(self: *Interpreter, scratch_alloc: std.mem.Allocator, locale: []const u8, ro: *value.Object) EvalError!value.IntlNumberFormatData {
+    _ = self;
     const str = struct {
         fn get(opts: *value.Object, key: []const u8, fallback: []const u8) []const u8 {
             const v = opts.getOwn(key) orelse return fallback;
@@ -35781,14 +35914,16 @@ fn nfResolvedData(self: *Interpreter, locale: []const u8, ro: *value.Object) Eva
     const keep_extension = extension_supported and std.mem.eql(u8, extension_ns.?, data.numbering_system);
     const base = if (std.mem.indexOf(u8, locale, "-u-")) |index| locale[0..index] else locale;
     data.resolved_locale = if (keep_extension)
-        try std.fmt.allocPrint(self.arena, "{s}-u-nu-{s}", .{ base, data.numbering_system })
+        try std.fmt.allocPrint(scratch_alloc, "{s}-u-nu-{s}", .{ base, data.numbering_system })
     else
         base;
     return data;
 }
 
 fn installNumberFormatData(self: *Interpreter, formatter: *value.Object, locale: []const u8, ro: *value.Object) EvalError!void {
-    const resolved = try nfResolvedData(self, locale, ro);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const resolved = try nfResolvedData(self, scratch.allocator(), locale, ro);
     const allocator = try formatter.intlNumberFormatAllocator(self.arena);
     const data = try allocator.create(value.IntlNumberFormatData);
     var installed = false;
@@ -35964,7 +36099,7 @@ fn resolveDurationUnitOptions(options: *DurationFormatOptions) bool {
 
 /// Observe and validate every InitializeDurationFormat option in spec order,
 /// retaining only native temporary state until the complete record is valid.
-fn durationFormatProcessOptions(self: *Interpreter, raw: Value) EvalError!DurationFormatOptions {
+fn durationFormatProcessOptions(self: *Interpreter, scratch_alloc: std.mem.Allocator, raw: Value) EvalError!DurationFormatOptions {
     if (!raw.isUndefined() and !(raw.isObject() and !raw.asObj().is_symbol and !raw.asObj().is_bigint))
         return self.throwError("TypeError", "options must be an object");
     var options = DurationFormatOptions{
@@ -35975,7 +36110,7 @@ fn durationFormatProcessOptions(self: *Interpreter, raw: Value) EvalError!Durati
     };
     if (raw.isObject()) {
         _ = try dtfGetStr(self, raw, "localeMatcher", &.{ "lookup", "best fit" }, "best fit");
-        options.numbering_system = try dtfGetType(self, raw, "numberingSystem");
+        options.numbering_system = try dtfGetType(self, scratch_alloc, raw, "numberingSystem");
         options.style = .fromString((try dtfGetStr(self, raw, "style", &.{ "long", "short", "narrow", "digital" }, "short")).?);
         inline for (duration_units, 0..) |unit, index| {
             const is_time = index >= 4 and index <= 6;
@@ -36066,7 +36201,9 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
             // ordinary brand, locale, or raw-options record is authoritative.
             if (comptime std.mem.eql(u8, service, "DateTimeFormat")) {
                 const raw = if (args.len > 1) args[1] else Value.undef();
-                const r = try dtfProcessOptions(self, raw);
+                var dtf_scratch = self.stringScratch();
+                defer dtf_scratch.deinit();
+                const r = try dtfProcessOptionsIn(self, dtf_scratch.allocator(), raw);
                 try dtfStoreOptions(self, self.tempRoot(instance_root, instance).asObj(), resolved, r, false);
             } else if (comptime std.mem.eql(u8, service, "NumberFormat")) {
                 const raw = if (args.len > 1) args[1] else Value.undef();
@@ -36082,12 +36219,14 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
                 const raw: Value = if (raw_arg.isUndefined()) Value.undef() else Value.obj(try self.toObject(raw_arg));
                 const raw_root = try self.pushTempRoot(raw);
                 defer self.restoreTempRoots(raw_root);
+                var rtf_scratch = self.stringScratch();
+                defer rtf_scratch.deinit();
                 var numbering_system: ?[]const u8 = null;
                 var style: []const u8 = "long";
                 var numeric: []const u8 = "always";
                 if (raw.isObject()) {
                     _ = try dtfGetStr(self, raw, "localeMatcher", &.{ "lookup", "best fit" }, "best fit");
-                    numbering_system = try dtfGetType(self, raw, "numberingSystem");
+                    numbering_system = try dtfGetType(self, rtf_scratch.allocator(), raw, "numberingSystem");
                     style = (try dtfGetStr(self, raw, "style", &.{ "long", "short", "narrow" }, "long")).?;
                     numeric = (try dtfGetStr(self, raw, "numeric", &.{ "always", "auto" }, "always")).?;
                 }
@@ -36144,7 +36283,9 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
                         var cstr_root: OperandFrame(1) = .{};
                         cstr_root.enter(self);
                         defer cstr_root.leave(self);
-                        const cstr = try std.ascii.allocLowerString(self.arena, try self.toStringWtf8Rooted(cov, cstr_root.slot(0)));
+                        var cstr_scratch = self.stringScratch();
+                        defer cstr_scratch.deinit();
+                        const cstr = try std.ascii.allocLowerString(cstr_scratch.allocator(), try self.toStringWtf8Rooted(cov, cstr_root.slot(0)));
                         if (!dtfWellFormedType(cstr)) return self.throwError("RangeError", "collation is not a well-formed collation value");
                         try ro.set("collation", try Value.strAlloc(self.arena, cstr));
                     }
@@ -36158,7 +36299,9 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
                 try installCollatorData(self, self.tempRoot(instance_root, instance).asObj(), resolved, ro.value().asObj());
             } else if (comptime std.mem.eql(u8, service, "DurationFormat")) {
                 const raw = if (args.len > 1) args[1] else Value.undef();
-                const options = try durationFormatProcessOptions(self, raw);
+                var df_scratch = self.stringScratch();
+                defer df_scratch.deinit();
+                const options = try durationFormatProcessOptions(self, df_scratch.allocator(), raw);
                 try installDurationFormatData(self, self.tempRoot(instance_root, instance).asObj(), resolved, &options);
             } else if (comptime std.mem.eql(u8, service, "PluralRules")) {
                 const raw = if (args.len > 1) args[1] else Value.undef();
@@ -37510,8 +37653,8 @@ fn nfDecimalMod(digits: []const u8, modulus: u64) u64 {
 /// Add a small signed delta to a non-negative decimal integer. Work is linear in
 /// the changed suffix (not the increment), so even a maximum-width BigInt with
 /// roundingIncrement:5000 cannot amplify CPU use through repeated adjustment.
-fn nfDecimalAdjust(self: *Interpreter, digits_in: []const u8, delta: i64) EvalError![]const u8 {
-    var digits = try self.arena.dupe(u8, digits_in);
+fn nfDecimalAdjust(alloc: std.mem.Allocator, digits_in: []const u8, delta: i64) EvalError![]const u8 {
+    var digits = try alloc.dupe(u8, digits_in);
     if (delta > 0) {
         var carry: u64 = @intCast(delta);
         var index = digits.len;
@@ -37523,11 +37666,12 @@ fn nfDecimalAdjust(self: *Interpreter, digits_in: []const u8, delta: i64) EvalEr
             carry += sum / 10;
         }
         if (carry > 0) {
-            const prefix = try std.fmt.allocPrint(self.arena, "{d}", .{carry});
+            var prefix_buf: [24]u8 = undefined;
+            const prefix = std.fmt.bufPrint(&prefix_buf, "{d}", .{carry}) catch unreachable;
             var carried: std.ArrayListUnmanaged(u8) = .empty;
-            try carried.appendSlice(self.arena, prefix);
-            try carried.appendSlice(self.arena, digits);
-            digits = try carried.toOwnedSlice(self.arena);
+            try carried.appendSlice(alloc, prefix);
+            try carried.appendSlice(alloc, digits);
+            digits = carried.items;
         }
     } else if (delta < 0) {
         var remaining: u64 = @intCast(-delta);
@@ -37552,11 +37696,11 @@ fn nfDecimalAdjust(self: *Interpreter, digits_in: []const u8, delta: i64) EvalEr
     return digits[first..];
 }
 
-fn nfExactFromCoefficient(self: *Interpreter, coefficient: []const u8, scale: isize, min_int: usize, min_frac: usize) EvalError!NfRound {
+fn nfExactFromCoefficient(alloc: std.mem.Allocator, coefficient: []const u8, scale: isize, min_int: usize, min_frac: usize) EvalError!NfRound {
     const decimal_pos = @as(isize, @intCast(coefficient.len)) + scale;
     const natural_int_len: usize = if (decimal_pos > 0) @intCast(decimal_pos) else 1;
     const int_len = @max(natural_int_len, min_int);
-    var int_str = try self.arena.alloc(u8, int_len);
+    var int_str = try alloc.alloc(u8, int_len);
     @memset(int_str, '0');
     if (decimal_pos <= 0) {
         int_str[int_len - 1] = '0';
@@ -37572,7 +37716,7 @@ fn nfExactFromCoefficient(self: *Interpreter, coefficient: []const u8, scale: is
     else
         0;
     const frac_capacity = @max(natural_frac_len, min_frac);
-    var frac_str = try self.arena.alloc(u8, frac_capacity);
+    var frac_str = try alloc.alloc(u8, frac_capacity);
     @memset(frac_str, '0');
     if (natural_frac_len > 0) {
         if (decimal_pos <= 0) {
@@ -37592,7 +37736,7 @@ fn nfExactFromCoefficient(self: *Interpreter, coefficient: []const u8, scale: is
 /// Format an exact positive decimal coefficient whose decimal point is after
 /// `decimal_pos` digits. This is the arbitrary-precision counterpart of
 /// `nfRound`; it never converts the source mathematical value through f64.
-fn nfRoundExact(self: *Interpreter, coefficient: []const u8, decimal_pos: usize, neg: bool, min_int: usize, min_frac: usize, max_frac: usize, min_sig: ?usize, max_sig: ?usize, frac_set: bool, priority: []const u8, rinc: u64, mode: []const u8) EvalError!NfRound {
+fn nfRoundExact(alloc: std.mem.Allocator, coefficient: []const u8, decimal_pos: usize, neg: bool, min_int: usize, min_frac: usize, max_frac: usize, min_sig: ?usize, max_sig: ?usize, frac_set: bool, priority: []const u8, rinc: u64, mode: []const u8) EvalError!NfRound {
     const zero = !nfDigitsNonzero(coefficient);
     const order: isize = if (zero) 0 else @as(isize, @intCast(decimal_pos)) - 1;
     const use_sig = blk: {
@@ -37609,7 +37753,7 @@ fn nfRoundExact(self: *Interpreter, coefficient: []const u8, decimal_pos: usize,
     if (use_sig) {
         const hi = max_sig.?;
         const lo = min_sig orelse 1;
-        if (zero) return nfExactFromCoefficient(self, "0", 0, min_int, lo - 1);
+        if (zero) return nfExactFromCoefficient(alloc, "0", 0, min_int, lo - 1);
         const kept_len = @min(coefficient.len, hi);
         var kept = coefficient[0..kept_len];
         const scale = @as(isize, @intCast(decimal_pos)) - @as(isize, @intCast(kept_len));
@@ -37617,16 +37761,16 @@ fn nfRoundExact(self: *Interpreter, coefficient: []const u8, decimal_pos: usize,
             const tail = coefficient[kept_len..];
             const lower_odd = ((kept[kept.len - 1] - '0') & 1) != 0;
             if (nfExactRoundUp(neg, mode, nfDigitsNonzero(tail), nfExactHalfCmp(tail), lower_odd)) {
-                kept = try nfDecimalAdjust(self, kept, 1);
+                kept = try nfDecimalAdjust(alloc, kept, 1);
             }
         }
-        var result = try nfExactFromCoefficient(self, kept, scale, min_int, 0);
+        var result = try nfExactFromCoefficient(alloc, kept, scale, min_int, 0);
         var first_nonzero: usize = 0;
         while (first_nonzero < result.int_str.len and result.int_str[first_nonzero] == '0') first_nonzero += 1;
         const integer_significant = if (first_nonzero < result.int_str.len) result.int_str.len - first_nonzero else 1;
         const required_frac = if (integer_significant < lo) lo - integer_significant else 0;
         if (result.frac_str.len < required_frac) {
-            var padded = try self.arena.alloc(u8, required_frac);
+            var padded = try alloc.alloc(u8, required_frac);
             @memcpy(padded[0..result.frac_str.len], result.frac_str);
             @memset(padded[result.frac_str.len..], '0');
             result.frac_str = padded;
@@ -37637,14 +37781,14 @@ fn nfRoundExact(self: *Interpreter, coefficient: []const u8, decimal_pos: usize,
     const cut = decimal_pos + max_frac;
     if (rinc == 1 and cut >= coefficient.len) {
         return nfExactFromCoefficient(
-            self,
+            alloc,
             coefficient,
             @as(isize, @intCast(decimal_pos)) - @as(isize, @intCast(coefficient.len)),
             min_int,
             min_frac,
         );
     }
-    var quantized_buf = try self.arena.alloc(u8, @max(cut, 1));
+    var quantized_buf = try alloc.alloc(u8, @max(cut, 1));
     @memset(quantized_buf, '0');
     const copied = @min(cut, coefficient.len);
     if (copied > 0) @memcpy(quantized_buf[0..copied], coefficient[0..copied]);
@@ -37668,8 +37812,8 @@ fn nfRoundExact(self: *Interpreter, coefficient: []const u8, decimal_pos: usize,
         @intCast(rinc - remainder)
     else
         -@as(i64, @intCast(remainder));
-    if (delta != 0) quantized = try nfDecimalAdjust(self, quantized, delta);
-    return nfExactFromCoefficient(self, quantized, -@as(isize, @intCast(max_frac)), min_int, min_frac);
+    if (delta != 0) quantized = try nfDecimalAdjust(alloc, quantized, delta);
+    return nfExactFromCoefficient(alloc, quantized, -@as(isize, @intCast(max_frac)), min_int, min_frac);
 }
 
 const IntlResolvedNumbering = struct {
@@ -37681,7 +37825,7 @@ const IntlResolvedNumbering = struct {
 /// options. A supported option wins, then a supported `-u-nu-` extension, then
 /// the locale's generated CLDR default. Retain the extension spelling only
 /// when that extension selected the final system.
-fn intlResolvedNumbering(self: *Interpreter, tag: []const u8, opt_ns: ?[]const u8) EvalError!IntlResolvedNumbering {
+fn intlResolvedNumbering(alloc: std.mem.Allocator, tag: []const u8, opt_ns: ?[]const u8) EvalError!IntlResolvedNumbering {
     const ext_ns = localeUValue(tag, "nu");
     const ext_ok = if (ext_ns) |e| numbering_systems.digits(e) != null else false;
     const opt_ok = if (opt_ns) |p| numbering_systems.digits(p) != null else false;
@@ -37689,7 +37833,7 @@ fn intlResolvedNumbering(self: *Interpreter, tag: []const u8, opt_ns: ?[]const u
     const keep_ext = ext_ok and std.mem.eql(u8, ext_ns.?, ns);
     const lang_base = if (std.mem.indexOf(u8, tag, "-u-")) |u| tag[0..u] else tag;
     const rloc: []const u8 = if (keep_ext)
-        try std.fmt.allocPrint(self.arena, "{s}-u-nu-{s}", .{ lang_base, ns })
+        try std.fmt.allocPrint(alloc, "{s}-u-nu-{s}", .{ lang_base, ns })
     else
         lang_base;
     return .{ .locale = rloc, .numbering_system = ns };
@@ -37697,7 +37841,9 @@ fn intlResolvedNumbering(self: *Interpreter, tag: []const u8, opt_ns: ?[]const u
 
 /// Set `locale` and `numberingSystem` on an Intl `resolvedOptions` result.
 fn intlResolveNumbering(self: *Interpreter, out: *value.Object, tag: []const u8, opt_ns: ?[]const u8) value.HostError!void {
-    const resolved = try intlResolvedNumbering(self, tag, opt_ns);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const resolved = try intlResolvedNumbering(scratch.allocator(), tag, opt_ns);
     try self.setProp(out, "locale", try Value.strAlloc(self.arena, resolved.locale));
     try self.setProp(out, "numberingSystem", try Value.strAlloc(self.arena, resolved.numbering_system));
 }
@@ -37708,7 +37854,9 @@ fn installDurationFormatData(
     locale: []const u8,
     options: *const DurationFormatOptions,
 ) EvalError!void {
-    const resolved = try intlResolvedNumbering(self, locale, options.numbering_system);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const resolved = try intlResolvedNumbering(scratch.allocator(), locale, options.numbering_system);
     const allocator = try formatter.intlDurationFormatAllocator(self.arena);
     const data = try allocator.create(value.IntlDurationFormatData);
     data.* = .{
@@ -37738,7 +37886,9 @@ fn installRelativeTimeFormatData(
     style: []const u8,
     numeric: []const u8,
 ) EvalError!void {
-    const resolved = try intlResolvedNumbering(self, locale, option_numbering_system);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const resolved = try intlResolvedNumbering(scratch.allocator(), locale, option_numbering_system);
 
     const allocator = try formatter.intlRelativeTimeFormatAllocator(self.arena);
     const data = try allocator.create(value.IntlRelativeTimeFormatData);
@@ -37906,7 +38056,9 @@ fn collatorOptionsFrom(self: *Interpreter, locales: Value, options: Value) EvalE
             var cstr_root: OperandFrame(1) = .{};
             cstr_root.enter(self);
             defer cstr_root.leave(self);
-            const cstr = try std.ascii.allocLowerString(self.arena, try self.toStringWtf8Rooted(collation, cstr_root.slot(0)));
+            var cstr_scratch = self.stringScratch();
+            defer cstr_scratch.deinit();
+            const cstr = try std.ascii.allocLowerString(cstr_scratch.allocator(), try self.toStringWtf8Rooted(collation, cstr_root.slot(0)));
             if (!dtfWellFormedType(cstr)) return self.throwError("RangeError", "collation is not a well-formed collation value");
             if (collatorCollationSupported(locale, cstr)) opts.collation = .fromString(cstr);
         }
@@ -38388,15 +38540,24 @@ const NfOutput = struct {
     mode: enum { text, parts },
     text: std.ArrayListUnmanaged(u8) = .empty,
     parts: std.ArrayListUnmanaged(NfPart) = .empty,
-    /// Structural output is invocation-local. Callers keep this allocator alive
-    /// until every part value has been copied into its managed JS result.
+    /// Bump-arena scratch for invocation-local temporaries (BigInt decimal
+    /// strings, exact rounding buffers, currency/unit strings, parts). Callers
+    /// keep this allocator alive until the final JS result is materialized.
     scratch: ?std.mem.Allocator = null,
+    /// Separate allocator for the returned `.text` buffer so `nfBuildTextIn`
+    /// can hand off `output.text.toOwnedSlice(text_allocator)` to `Value.strOwned`
+    /// while freeing all formatting scratch via `scratch.deinit()` (#1146).
+    text_allocator: ?std.mem.Allocator = null,
     numbering_system: []const u8 = "latn",
     currency_plural_category: []const u8 = "other",
     currency_display: ?cldr_numbers.CurrencyDisplay = null,
 
     fn storageAllocator(self: *const NfOutput, interpreter: *Interpreter) std.mem.Allocator {
         return self.scratch orelse interpreter.arena;
+    }
+
+    fn textAllocator(self: *const NfOutput, interpreter: *Interpreter) std.mem.Allocator {
+        return self.text_allocator orelse self.storageAllocator(interpreter);
     }
 
     fn push(self: *NfOutput, interpreter: *Interpreter, typ: NfPartType, bytes: []const u8) EvalError!void {
@@ -38406,7 +38567,7 @@ const NfOutput = struct {
             null;
         switch (self.mode) {
             .text => {
-                const alloc = self.storageAllocator(interpreter);
+                const alloc = self.textAllocator(interpreter);
                 if (digit_set) |digits| {
                     for (bytes) |byte| {
                         if (byte >= '0' and byte <= '9')
@@ -38534,7 +38695,7 @@ fn nfBuildOutputResolved(self: *Interpreter, input: Value, data: *const value.In
         // en cardinal plural: singular only for an exact magnitude of 1.
         const plural = if (big != null) !std.mem.eql(u8, big_digits, "1") else !(@abs(n) == 1.0);
         if (std.ascii.eqlIgnoreCase(unit_lang, "en") and unit_prefix.len == 0) {
-            if (try numberFormatUnitNameEn(self, unit, ud, plural)) |suf| {
+            if (try numberFormatUnitNameEn(output.storageAllocator(self), unit, ud, plural)) |suf| {
                 unit_suffix = suf; // spacing is baked into the CLDR pattern
                 unit_space = false;
             }
@@ -38547,7 +38708,7 @@ fn nfBuildOutputResolved(self: *Interpreter, input: Value, data: *const value.In
                     true
                 else
                     !std.mem.eql(u8, ud, "narrow");
-            unit_suffix = try numberFormatUnitName(self, unit_locale, unit, ud, plural);
+            unit_suffix = try numberFormatUnitName(output.storageAllocator(self), unit_locale, unit, ud, plural);
         }
     }
 
@@ -38575,11 +38736,12 @@ fn nfBuildOutputResolved(self: *Interpreter, input: Value, data: *const value.In
         // ECMA-402's mathematical-value path: retain the complete BigInt
         // coefficient and move only its decimal point for percent/notation.
         const base_decimal_pos = big_digits.len + @as(usize, if (is_percent) 2 else 0);
+        const exact_alloc = output.storageAllocator(self);
         if (sci) {
             const order = base_decimal_pos - 1;
             const mantissa_pos: usize = if (std.mem.eql(u8, notation, "engineering")) order % 3 + 1 else 1;
             exponent = @as(isize, @intCast(order)) - @as(isize, @intCast(mantissa_pos - 1));
-            const r = try nfRoundExact(self, big_digits, mantissa_pos, neg, min_int, min_frac, max_frac, min_sig, max_sig, frac_set, rounding_priority, rounding_increment, rounding_mode);
+            const r = try nfRoundExact(exact_alloc, big_digits, mantissa_pos, neg, min_int, min_frac, max_frac, min_sig, max_sig, frac_set, rounding_priority, rounding_increment, rounding_mode);
             digits = r.int_str;
             frac_str = r.frac_str;
             is_zero = r.is_zero;
@@ -38592,7 +38754,7 @@ fn nfBuildOutputResolved(self: *Interpreter, input: Value, data: *const value.In
             const exact_min_sig: ?usize = if (explicit_precision) min_sig else 1;
             const exact_max_sig: ?usize = if (explicit_precision) max_sig else @max(2, scaled_pos);
             const exact_frac_set = if (explicit_precision) (frac_set or !std.mem.eql(u8, rounding_priority, "auto")) else false;
-            var r = try nfRoundExact(self, big_digits, scaled_pos, neg, min_int, min_frac, max_frac, exact_min_sig, exact_max_sig, exact_frac_set, rounding_priority, rounding_increment, rounding_mode);
+            var r = try nfRoundExact(exact_alloc, big_digits, scaled_pos, neg, min_int, min_frac, max_frac, exact_min_sig, exact_max_sig, exact_frac_set, rounding_priority, rounding_increment, rounding_mode);
             if (order <= 12) if (nfRoundedMagnitude(r)) |rounded_order| {
                 if (rounded_order != @as(i32, @intCast(scaled_pos - 1))) {
                     const next = nfCompactPattern(locale, compact_display, order + 1, "other", false);
@@ -38601,7 +38763,7 @@ fn nfBuildOutputResolved(self: *Interpreter, input: Value, data: *const value.In
                         compact_magnitude = order + 1;
                         scaled_pos = base_decimal_pos - @as(usize, @intCast(compact.exponent));
                         const next_max_sig: ?usize = if (explicit_precision) max_sig else @max(2, scaled_pos);
-                        r = try nfRoundExact(self, big_digits, scaled_pos, neg, min_int, min_frac, max_frac, exact_min_sig, next_max_sig, exact_frac_set, rounding_priority, rounding_increment, rounding_mode);
+                        r = try nfRoundExact(exact_alloc, big_digits, scaled_pos, neg, min_int, min_frac, max_frac, exact_min_sig, next_max_sig, exact_frac_set, rounding_priority, rounding_increment, rounding_mode);
                     }
                 }
             };
@@ -38610,7 +38772,7 @@ fn nfBuildOutputResolved(self: *Interpreter, input: Value, data: *const value.In
             is_zero = r.is_zero;
             compact_pattern = nfResolvedCompactPattern(locale, compact_display, compact_magnitude, compact, digits, frac_str);
         } else {
-            const r = try nfRoundExact(self, big_digits, base_decimal_pos, neg, min_int, min_frac, max_frac, min_sig, max_sig, frac_set, rounding_priority, rounding_increment, rounding_mode);
+            const r = try nfRoundExact(exact_alloc, big_digits, base_decimal_pos, neg, min_int, min_frac, max_frac, min_sig, max_sig, frac_set, rounding_priority, rounding_increment, rounding_mode);
             digits = r.int_str;
             frac_str = r.frac_str;
             is_zero = r.is_zero;
@@ -38871,7 +39033,9 @@ fn nfBuildParts(self: *Interpreter, this: Value, args: []const Value, scratch: s
 }
 
 fn nfBuildTextIn(self: *Interpreter, allocator: std.mem.Allocator, this: Value, args: []const Value) value.HostError![]u8 {
-    var output = NfOutput{ .mode = .text, .scratch = allocator };
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    var output = NfOutput{ .mode = .text, .scratch = scratch.allocator(), .text_allocator = allocator };
     errdefer output.text.deinit(allocator);
     try nfBuildOutput(self, this, args, &output);
     return output.text.toOwnedSlice(allocator);
@@ -38902,23 +39066,23 @@ fn unitPerSuffix(u: units_data.Unit, display: []const u8) []const u8 {
 }
 /// English CLDR unit suffix for Intl.NumberFormat style:"unit" (spacing baked in;
 /// caller sets unit_space=false). Handles compound "A-per-B". Null if unknown.
-fn numberFormatUnitNameEn(self: *Interpreter, unit: []const u8, display: []const u8, plural: bool) value.HostError!?[]const u8 {
+fn numberFormatUnitNameEn(alloc: std.mem.Allocator, unit: []const u8, display: []const u8, plural: bool) value.HostError!?[]const u8 {
     if (std.mem.indexOf(u8, unit, "-per-")) |p| {
         const a = unitDataFind(unit[0..p]) orelse return null;
         const b = unitDataFind(unit[p + 5 ..]) orelse return null;
         const a_suf = unitSuffix(a, display, plural);
         const per = unitPerSuffix(b, display);
-        if (per.len > 0) return try std.mem.concat(self.arena, u8, &.{ a_suf, per });
+        if (per.len > 0) return try std.mem.concat(alloc, u8, &.{ a_suf, per });
         // No denominator per-pattern: join names with the compound pattern.
         var b_name = unitSuffix(b, display, false);
         while (b_name.len > 0 and b_name[0] == ' ') b_name = b_name[1..];
         const sep: []const u8 = if (std.mem.eql(u8, display, "long")) " per " else "/";
-        return try std.mem.concat(self.arena, u8, &.{ a_suf, sep, b_name });
+        return try std.mem.concat(alloc, u8, &.{ a_suf, sep, b_name });
     }
     const u = unitDataFind(unit) orelse return null;
     return unitSuffix(u, display, plural);
 }
-fn numberFormatUnitName(self: *Interpreter, locale: []const u8, unit: []const u8, display: []const u8, plural: bool) value.HostError![]const u8 {
+fn numberFormatUnitName(alloc: std.mem.Allocator, locale: []const u8, unit: []const u8, display: []const u8, plural: bool) value.HostError![]const u8 {
     const long = std.mem.eql(u8, display, "long");
     if (std.mem.eql(u8, unit, "percent")) return "%";
     if (std.mem.eql(u8, unit, "kilometer-per-hour") and long and std.ascii.eqlIgnoreCase(parseTriple(locale).l, "de"))
@@ -38939,7 +39103,7 @@ fn numberFormatUnitName(self: *Interpreter, locale: []const u8, unit: []const u8
     // Fallback: the identifier itself, pluralized with "s" for the en "other"
     // category (year->years, day->days, second->seconds, ...). Non-empty, so the
     // formatted result differs from the bare number.
-    if (plural and unit.len > 0) return std.fmt.allocPrint(self.arena, "{s}s", .{unit});
+    if (plural and unit.len > 0) return std.fmt.allocPrint(alloc, "{s}s", .{unit});
     return unit;
 }
 
@@ -46392,7 +46556,8 @@ fn temporalMonthCodeGetter(ctx: *anyopaque, this: Value, args: []const Value) va
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().temporalData() == null) return self.throwError("TypeError", "non-Temporal");
     const t = this.asObj().temporalData().?;
-    return try Value.strAlloc(self.arena, try calMonthCode(self, t.calendar, t.year, t.month));
+    var buf: [8]u8 = undefined;
+    return try Value.strAlloc(self.arena, calMonthCodeBuf(&buf, t.calendar, t.year, t.month));
 }
 fn temporalCalendarIdGetter(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
@@ -46415,18 +46580,20 @@ fn isKnownCalendar(id: []const u8) bool {
 }
 
 /// Normalize a calendar identifier to its canonical (lowercase) form, mapping
-/// the common aliases. Unknown ids are returned lowercased as-is (the engine
-/// treats most calendars' date math as ISO, while preserving the calendar id for
-/// calendar-sensitive accessors and round-tripping.
+/// the common aliases. Returns static literals with zero heap allocation (#1146).
 fn canonCalendarId(self: *Interpreter, id: []const u8) []const u8 {
-    const low = std.ascii.allocLowerString(self.arena, id) catch return "iso8601";
-    if (std.mem.eql(u8, low, "gregory") or std.mem.eql(u8, low, "gregorian")) return "gregory";
-    if (std.mem.eql(u8, low, "buddhist")) return "buddhist";
-    if (std.mem.eql(u8, low, "roc") or std.mem.eql(u8, low, "minguo")) return "roc";
-    if (std.mem.eql(u8, low, "japanese")) return "japanese";
-    if (std.mem.eql(u8, low, "islamicc")) return "islamic-civil";
-    if (std.mem.eql(u8, low, "ethiopic-amete-alem")) return "ethioaa";
-    if (isKnownCalendar(low)) return low;
+    _ = self;
+    if (asciiEqlIgnoreCase(id, "gregory") or asciiEqlIgnoreCase(id, "gregorian")) return "gregory";
+    if (asciiEqlIgnoreCase(id, "buddhist")) return "buddhist";
+    if (asciiEqlIgnoreCase(id, "roc") or asciiEqlIgnoreCase(id, "minguo")) return "roc";
+    if (asciiEqlIgnoreCase(id, "japanese")) return "japanese";
+    if (asciiEqlIgnoreCase(id, "islamicc") or asciiEqlIgnoreCase(id, "islamic-civil")) return "islamic-civil";
+    if (asciiEqlIgnoreCase(id, "ethiopic-amete-alem") or asciiEqlIgnoreCase(id, "ethioaa")) return "ethioaa";
+    const known = [_][]const u8{
+        "iso8601", "persian", "indian", "islamic-tbla", "islamic-umalqura",
+        "hebrew",  "ethiopic", "coptic", "chinese", "dangi",
+    };
+    for (known) |k| if (asciiEqlIgnoreCase(id, k)) return k;
     return "iso8601";
 }
 
@@ -47325,13 +47492,13 @@ fn calLeapMonth(cal: []const u8, year: i64) u8 {
     return 0;
 }
 
-fn calMonthCode(self: *Interpreter, cal: []const u8, year: i64, month: u8) EvalError![]const u8 {
+fn calMonthCodeBuf(buf: *[8]u8, cal: []const u8, year: i64, month: u8) []const u8 {
     const leap_month = calLeapMonth(cal, year);
     if (leap_month != 0) {
-        if (month == leap_month) return std.fmt.allocPrint(self.arena, "M{d:0>2}L", .{month - 1});
-        if (month > leap_month) return std.fmt.allocPrint(self.arena, "M{d:0>2}", .{month - 1});
+        if (month == leap_month) return std.fmt.bufPrint(buf, "M{d:0>2}L", .{month - 1}) catch unreachable;
+        if (month > leap_month) return std.fmt.bufPrint(buf, "M{d:0>2}", .{month - 1}) catch unreachable;
     }
-    return std.fmt.allocPrint(self.arena, "M{d:0>2}", .{month});
+    return std.fmt.bufPrint(buf, "M{d:0>2}", .{month}) catch unreachable;
 }
 
 fn calMonthCodeInfo(cal: []const u8, year: i64, month: u8) MonthCodeInfo {
@@ -49500,7 +49667,10 @@ fn temporalMonthDayGetter(comptime f: MonthDayField) value.NativeFn {
             const t = this.asObj().temporalData().?;
             const cd = calendarDateFromIso(t.calendar, t.year, t.month, t.day);
             return switch (f) {
-                .month_code => try Value.strAlloc(self.arena, try calMonthCode(self, t.calendar, cd.y, cd.m)),
+                .month_code => blk: {
+                    var mc_buf: [8]u8 = undefined;
+                    break :blk try Value.strAlloc(self.arena, calMonthCodeBuf(&mc_buf, t.calendar, cd.y, cd.m));
+                },
                 .day => Value.num(@floatFromInt(cd.d)),
             };
         }
@@ -49711,7 +49881,8 @@ fn constrainedChineseLikeLeapMonthDay(self: *Interpreter, cal: []const u8, mc: M
 fn monthDayFromIsoStringDate(self: *Interpreter, cal: []const u8, y: i64, m: u8, d: u8) EvalError!IsoMD {
     if (std.mem.eql(u8, cal, "iso8601")) return .{ .y = 1972, .m = m, .d = d, .cal = cal };
     const cd = calendarDateFromIso(cal, y, m, d);
-    const mc = try readMonthCodeInfo(self, try Value.strAlloc(self.arena, try calMonthCode(self, cal, cd.y, cd.m)));
+    var mc_buf: [8]u8 = undefined;
+    const mc = try readMonthCodeInfo(self, try Value.strAlloc(self.arena, calMonthCodeBuf(&mc_buf, cal, cd.y, cd.m)));
     var out = (try monthDayReferenceIso(self, cal, mc, cd.m, cd.d)).iso;
     out.cal = cal;
     return out;
@@ -50245,6 +50416,9 @@ fn durationDayTimeNs(dur: [10]f64) i128 {
 
 fn decimalRatio(self: *Interpreter, numerator: i128, denominator: i128, frac_digits: usize) EvalError!f64 {
     if (denominator == 1) return @floatFromInt(numerator);
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const alloc = scratch.allocator();
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     var n = numerator;
     var d = denominator;
@@ -50253,24 +50427,24 @@ fn decimalRatio(self: *Interpreter, numerator: i128, denominator: i128, frac_dig
         d = -d;
     }
     if (n < 0) {
-        try buf.append(self.arena, '-');
+        try buf.append(alloc, '-');
         n = -n;
     }
     const whole = @divTrunc(n, d);
     const frac = @rem(n, d);
-    try buf.print(self.arena, "{d}", .{whole});
+    try buf.print(alloc, "{d}", .{whole});
     if (frac_digits != 0 and frac != 0) {
-        try buf.append(self.arena, '.');
+        try buf.append(alloc, '.');
         var rem = frac;
         for (0..frac_digits) |_| {
             rem *= 10;
             const digit = @divTrunc(rem, d);
-            try buf.append(self.arena, @intCast('0' + digit));
+            try buf.append(alloc, @intCast('0' + digit));
             rem = @rem(rem, d);
             if (rem == 0) break;
         }
     }
-    return std.fmt.parseFloat(f64, try buf.toOwnedSlice(self.arena)) catch self.throwError("RangeError", "duration total out of range");
+    return std.fmt.parseFloat(f64, buf.items) catch self.throwError("RangeError", "duration total out of range");
 }
 
 fn decimalTotalFromNs(self: *Interpreter, total_ns: i128, per: i128, frac_digits: usize) EvalError!f64 {
@@ -51464,7 +51638,9 @@ fn makeDurationFormatForLocaleString(self: *Interpreter, locales: Value, options
     const locs = try rootedLocaleList(self, locales);
     defer self.restoreTempRoots(locs.root);
     const resolved = localeListFirstSupportedOr(locs.object(), "en");
-    const normalized = try durationFormatProcessOptions(self, options);
+    var df_scratch = self.stringScratch();
+    defer df_scratch.deinit();
+    const normalized = try durationFormatProcessOptions(self, df_scratch.allocator(), options);
     const formatter = try self.newObject();
     const formatter_root = try self.pushTempRoot(formatter);
     defer self.restoreTempRoots(formatter_root);
@@ -51489,9 +51665,11 @@ fn temporalToLocaleStringFn(ctx: *anyopaque, this: Value, args: []const Value) v
             if (!(try self.getProperty(raw, "timeZone")).isUndefined())
                 return self.throwError("TypeError", "Temporal.ZonedDateTime.prototype.toLocaleString does not accept a timeZone option");
         }
-        var r = try dtfProcessOptionsKind(self, if (args.len > 1) args[1] else Value.undef(), .any, .all);
+        var dtf_scratch = self.stringScratch();
+        defer dtf_scratch.deinit();
+        var r = try dtfProcessOptionsKindIn(self, dtf_scratch.allocator(), if (args.len > 1) args[1] else Value.undef(), .any, .all);
         const effective_calendar = blk: {
-            const ext = try dtfResolveLocaleExt(self, loc, r.calendar, r.hour_cycle, r.hour12, r.numbering_system);
+            const ext = try dtfResolveLocaleExt(dtf_scratch.allocator(), loc, r.calendar, r.hour_cycle, r.hour12, r.numbering_system);
             break :blk ext.calendar;
         };
         if (t.kind == .plain_date or t.kind == .plain_month_day or t.kind == .plain_year_month) {
@@ -52267,138 +52445,170 @@ pub fn validCanonicalTimeZoneName(name: []const u8, buf: []u8) ?[]const u8 {
     return canonical;
 }
 
+const TimeZoneAlias = struct { alias: []const u8, canonical: []const u8 };
+
+const time_zone_aliases = [_]TimeZoneAlias{
+    .{ .alias = "Africa/Asmera", .canonical = "Africa/Asmara" },
+    .{ .alias = "Africa/Timbuktu", .canonical = "Africa/Bamako" },
+    .{ .alias = "America/Argentina/ComodRivadavia", .canonical = "America/Argentina/Catamarca" },
+    .{ .alias = "America/Atka", .canonical = "America/Adak" },
+    .{ .alias = "America/Buenos_Aires", .canonical = "America/Argentina/Buenos_Aires" },
+    .{ .alias = "America/Catamarca", .canonical = "America/Argentina/Catamarca" },
+    .{ .alias = "America/Coral_Harbour", .canonical = "America/Atikokan" },
+    .{ .alias = "America/Cordoba", .canonical = "America/Argentina/Cordoba" },
+    .{ .alias = "America/Ensenada", .canonical = "America/Tijuana" },
+    .{ .alias = "America/Fort_Wayne", .canonical = "America/Indiana/Indianapolis" },
+    .{ .alias = "America/Godthab", .canonical = "America/Nuuk" },
+    .{ .alias = "America/Indianapolis", .canonical = "America/Indiana/Indianapolis" },
+    .{ .alias = "America/Jujuy", .canonical = "America/Argentina/Jujuy" },
+    .{ .alias = "America/Knox_IN", .canonical = "America/Indiana/Knox" },
+    .{ .alias = "America/Louisville", .canonical = "America/Kentucky/Louisville" },
+    .{ .alias = "America/Mendoza", .canonical = "America/Argentina/Mendoza" },
+    .{ .alias = "America/Montreal", .canonical = "America/Toronto" },
+    .{ .alias = "America/Nipigon", .canonical = "America/Toronto" },
+    .{ .alias = "America/Thunder_Bay", .canonical = "America/Toronto" },
+    .{ .alias = "America/Pangnirtung", .canonical = "America/Iqaluit" },
+    .{ .alias = "America/Porto_Acre", .canonical = "America/Rio_Branco" },
+    .{ .alias = "America/Rainy_River", .canonical = "America/Winnipeg" },
+    .{ .alias = "America/Rosario", .canonical = "America/Argentina/Cordoba" },
+    .{ .alias = "America/Santa_Isabel", .canonical = "America/Tijuana" },
+    .{ .alias = "America/Shiprock", .canonical = "America/Denver" },
+    .{ .alias = "America/Virgin", .canonical = "America/St_Thomas" },
+    .{ .alias = "America/Yellowknife", .canonical = "America/Edmonton" },
+    .{ .alias = "Antarctica/South_Pole", .canonical = "Antarctica/McMurdo" },
+    .{ .alias = "Australia/ACT", .canonical = "Australia/Sydney" },
+    .{ .alias = "Australia/Canberra", .canonical = "Australia/Sydney" },
+    .{ .alias = "Australia/NSW", .canonical = "Australia/Sydney" },
+    .{ .alias = "Australia/Currie", .canonical = "Australia/Hobart" },
+    .{ .alias = "Australia/LHI", .canonical = "Australia/Lord_Howe" },
+    .{ .alias = "Australia/North", .canonical = "Australia/Darwin" },
+    .{ .alias = "Australia/Queensland", .canonical = "Australia/Brisbane" },
+    .{ .alias = "Australia/South", .canonical = "Australia/Adelaide" },
+    .{ .alias = "Australia/Tasmania", .canonical = "Australia/Hobart" },
+    .{ .alias = "Australia/Victoria", .canonical = "Australia/Melbourne" },
+    .{ .alias = "Australia/West", .canonical = "Australia/Perth" },
+    .{ .alias = "Australia/Yancowinna", .canonical = "Australia/Broken_Hill" },
+    .{ .alias = "Asia/Ashkhabad", .canonical = "Asia/Ashgabat" },
+    .{ .alias = "Asia/Calcutta", .canonical = "Asia/Kolkata" },
+    .{ .alias = "Asia/Choibalsan", .canonical = "Asia/Ulaanbaatar" },
+    .{ .alias = "Asia/Chongqing", .canonical = "Asia/Shanghai" },
+    .{ .alias = "Asia/Chungking", .canonical = "Asia/Shanghai" },
+    .{ .alias = "Asia/Harbin", .canonical = "Asia/Shanghai" },
+    .{ .alias = "Asia/Dacca", .canonical = "Asia/Dhaka" },
+    .{ .alias = "Asia/Istanbul", .canonical = "Europe/Istanbul" },
+    .{ .alias = "Asia/Kashgar", .canonical = "Asia/Urumqi" },
+    .{ .alias = "Asia/Katmandu", .canonical = "Asia/Kathmandu" },
+    .{ .alias = "Europe/Nicosia", .canonical = "Asia/Nicosia" },
+    .{ .alias = "Asia/Macao", .canonical = "Asia/Macau" },
+    .{ .alias = "Asia/Rangoon", .canonical = "Asia/Yangon" },
+    .{ .alias = "Asia/Saigon", .canonical = "Asia/Ho_Chi_Minh" },
+    .{ .alias = "Asia/Tel_Aviv", .canonical = "Asia/Jerusalem" },
+    .{ .alias = "Asia/Thimbu", .canonical = "Asia/Thimphu" },
+    .{ .alias = "Asia/Ujung_Pandang", .canonical = "Asia/Makassar" },
+    .{ .alias = "Asia/Ulan_Bator", .canonical = "Asia/Ulaanbaatar" },
+    .{ .alias = "Atlantic/Jan_Mayen", .canonical = "Arctic/Longyearbyen" },
+    .{ .alias = "Atlantic/Faeroe", .canonical = "Atlantic/Faroe" },
+    .{ .alias = "Brazil/Acre", .canonical = "America/Rio_Branco" },
+    .{ .alias = "Brazil/DeNoronha", .canonical = "America/Noronha" },
+    .{ .alias = "Brazil/East", .canonical = "America/Sao_Paulo" },
+    .{ .alias = "Brazil/West", .canonical = "America/Manaus" },
+    .{ .alias = "Canada/Atlantic", .canonical = "America/Halifax" },
+    .{ .alias = "Canada/Central", .canonical = "America/Winnipeg" },
+    .{ .alias = "Canada/Eastern", .canonical = "America/Toronto" },
+    .{ .alias = "Canada/Mountain", .canonical = "America/Edmonton" },
+    .{ .alias = "Canada/Newfoundland", .canonical = "America/St_Johns" },
+    .{ .alias = "Canada/Pacific", .canonical = "America/Vancouver" },
+    .{ .alias = "Canada/Saskatchewan", .canonical = "America/Regina" },
+    .{ .alias = "Canada/Yukon", .canonical = "America/Whitehorse" },
+    .{ .alias = "Chile/Continental", .canonical = "America/Santiago" },
+    .{ .alias = "Chile/EasterIsland", .canonical = "Pacific/Easter" },
+    .{ .alias = "Cuba", .canonical = "America/Havana" },
+    .{ .alias = "Egypt", .canonical = "Africa/Cairo" },
+    .{ .alias = "Eire", .canonical = "Europe/Dublin" },
+    .{ .alias = "EET", .canonical = "Europe/Athens" },
+    .{ .alias = "EST", .canonical = "America/Panama" },
+    .{ .alias = "EST5EDT", .canonical = "America/New_York" },
+    .{ .alias = "Europe/Belfast", .canonical = "Europe/London" },
+    .{ .alias = "Europe/Kiev", .canonical = "Europe/Kyiv" },
+    .{ .alias = "Europe/Uzhgorod", .canonical = "Europe/Kyiv" },
+    .{ .alias = "Europe/Zaporozhye", .canonical = "Europe/Kyiv" },
+    .{ .alias = "Europe/Tiraspol", .canonical = "Europe/Chisinau" },
+    .{ .alias = "GB", .canonical = "Europe/London" },
+    .{ .alias = "GB-Eire", .canonical = "Europe/London" },
+    .{ .alias = "Greenwich", .canonical = "UTC" },
+    .{ .alias = "HST", .canonical = "Pacific/Honolulu" },
+    .{ .alias = "Hongkong", .canonical = "Asia/Hong_Kong" },
+    .{ .alias = "Iceland", .canonical = "Atlantic/Reykjavik" },
+    .{ .alias = "Iran", .canonical = "Asia/Tehran" },
+    .{ .alias = "Israel", .canonical = "Asia/Jerusalem" },
+    .{ .alias = "Jamaica", .canonical = "America/Jamaica" },
+    .{ .alias = "Japan", .canonical = "Asia/Tokyo" },
+    .{ .alias = "Kwajalein", .canonical = "Pacific/Kwajalein" },
+    .{ .alias = "Libya", .canonical = "Africa/Tripoli" },
+    .{ .alias = "Mexico/BajaNorte", .canonical = "America/Tijuana" },
+    .{ .alias = "Mexico/BajaSur", .canonical = "America/Mazatlan" },
+    .{ .alias = "Mexico/General", .canonical = "America/Mexico_City" },
+    .{ .alias = "NZ", .canonical = "Pacific/Auckland" },
+    .{ .alias = "NZ-CHAT", .canonical = "Pacific/Chatham" },
+    .{ .alias = "Navajo", .canonical = "America/Denver" },
+    .{ .alias = "Pacific/Truk", .canonical = "Pacific/Chuuk" },
+    .{ .alias = "Pacific/Enderbury", .canonical = "Pacific/Kanton" },
+    .{ .alias = "Pacific/Johnston", .canonical = "Pacific/Honolulu" },
+    .{ .alias = "Pacific/Ponape", .canonical = "Pacific/Pohnpei" },
+    .{ .alias = "Pacific/Samoa", .canonical = "Pacific/Pago_Pago" },
+    .{ .alias = "Pacific/Yap", .canonical = "Pacific/Chuuk" },
+    .{ .alias = "Poland", .canonical = "Europe/Warsaw" },
+    .{ .alias = "Portugal", .canonical = "Europe/Lisbon" },
+    .{ .alias = "PRC", .canonical = "Asia/Shanghai" },
+    .{ .alias = "ROC", .canonical = "Asia/Taipei" },
+    .{ .alias = "ROK", .canonical = "Asia/Seoul" },
+    .{ .alias = "Singapore", .canonical = "Asia/Singapore" },
+    .{ .alias = "Turkey", .canonical = "Europe/Istanbul" },
+    .{ .alias = "W-SU", .canonical = "Europe/Moscow" },
+    .{ .alias = "WET", .canonical = "Europe/Lisbon" },
+    .{ .alias = "US/Alaska", .canonical = "America/Anchorage" },
+    .{ .alias = "US/Aleutian", .canonical = "America/Adak" },
+    .{ .alias = "US/Arizona", .canonical = "America/Phoenix" },
+    .{ .alias = "US/Central", .canonical = "America/Chicago" },
+    .{ .alias = "CST6CDT", .canonical = "America/Chicago" },
+    .{ .alias = "US/East-Indiana", .canonical = "America/Indiana/Indianapolis" },
+    .{ .alias = "US/Eastern", .canonical = "America/New_York" },
+    .{ .alias = "US/Hawaii", .canonical = "Pacific/Honolulu" },
+    .{ .alias = "US/Indiana-Starke", .canonical = "America/Indiana/Knox" },
+    .{ .alias = "US/Michigan", .canonical = "America/Detroit" },
+    .{ .alias = "US/Mountain", .canonical = "America/Denver" },
+    .{ .alias = "MST7MDT", .canonical = "America/Denver" },
+    .{ .alias = "US/Pacific", .canonical = "America/Los_Angeles" },
+    .{ .alias = "PST8PDT", .canonical = "America/Los_Angeles" },
+    .{ .alias = "US/Samoa", .canonical = "Pacific/Pago_Pago" },
+    .{ .alias = "Etc/UTC", .canonical = "UTC" },
+    .{ .alias = "Etc/UCT", .canonical = "UTC" },
+    .{ .alias = "Etc/GMT", .canonical = "UTC" },
+    .{ .alias = "Etc/GMT0", .canonical = "UTC" },
+    .{ .alias = "GMT+0", .canonical = "UTC" },
+    .{ .alias = "GMT-0", .canonical = "UTC" },
+    .{ .alias = "GMT0", .canonical = "UTC" },
+    .{ .alias = "Etc/GMT+0", .canonical = "UTC" },
+    .{ .alias = "Etc/GMT-0", .canonical = "UTC" },
+    .{ .alias = "Etc/Greenwich", .canonical = "UTC" },
+    .{ .alias = "Etc/Universal", .canonical = "UTC" },
+    .{ .alias = "Etc/Zulu", .canonical = "UTC" },
+    .{ .alias = "UCT", .canonical = "UTC" },
+    .{ .alias = "Universal", .canonical = "UTC" },
+    .{ .alias = "Zulu", .canonical = "UTC" },
+    .{ .alias = "CET", .canonical = "Europe/Brussels" },
+    .{ .alias = "MET", .canonical = "Europe/Brussels" },
+    .{ .alias = "MST", .canonical = "America/Phoenix" },
+};
+
+fn findStaticTimeZoneAlias(name: []const u8) ?TimeZoneAlias {
+    for (time_zone_aliases) |entry| if (std.mem.eql(u8, name, entry.alias)) return entry;
+    return null;
+}
+
 fn canonicalTimeZoneName(name: []const u8) []const u8 {
-    if (std.mem.eql(u8, name, "Africa/Asmera")) return "Africa/Asmara";
-    if (std.mem.eql(u8, name, "Africa/Timbuktu")) return "Africa/Bamako";
-    if (std.mem.eql(u8, name, "America/Argentina/ComodRivadavia")) return "America/Argentina/Catamarca";
-    if (std.mem.eql(u8, name, "America/Atka")) return "America/Adak";
-    if (std.mem.eql(u8, name, "America/Buenos_Aires")) return "America/Argentina/Buenos_Aires";
-    if (std.mem.eql(u8, name, "America/Catamarca")) return "America/Argentina/Catamarca";
-    if (std.mem.eql(u8, name, "America/Coral_Harbour")) return "America/Atikokan";
-    if (std.mem.eql(u8, name, "America/Cordoba")) return "America/Argentina/Cordoba";
-    if (std.mem.eql(u8, name, "America/Ensenada")) return "America/Tijuana";
-    if (std.mem.eql(u8, name, "America/Fort_Wayne")) return "America/Indiana/Indianapolis";
-    if (std.mem.eql(u8, name, "America/Godthab")) return "America/Nuuk";
-    if (std.mem.eql(u8, name, "America/Indianapolis")) return "America/Indiana/Indianapolis";
-    if (std.mem.eql(u8, name, "America/Jujuy")) return "America/Argentina/Jujuy";
-    if (std.mem.eql(u8, name, "America/Knox_IN")) return "America/Indiana/Knox";
-    if (std.mem.eql(u8, name, "America/Louisville")) return "America/Kentucky/Louisville";
-    if (std.mem.eql(u8, name, "America/Mendoza")) return "America/Argentina/Mendoza";
-    if (std.mem.eql(u8, name, "America/Montreal") or std.mem.eql(u8, name, "America/Nipigon") or std.mem.eql(u8, name, "America/Thunder_Bay")) return "America/Toronto";
-    if (std.mem.eql(u8, name, "America/Pangnirtung")) return "America/Iqaluit";
-    if (std.mem.eql(u8, name, "America/Porto_Acre")) return "America/Rio_Branco";
-    if (std.mem.eql(u8, name, "America/Rainy_River")) return "America/Winnipeg";
-    if (std.mem.eql(u8, name, "America/Rosario")) return "America/Argentina/Cordoba";
-    if (std.mem.eql(u8, name, "America/Santa_Isabel")) return "America/Tijuana";
-    if (std.mem.eql(u8, name, "America/Shiprock")) return "America/Denver";
-    if (std.mem.eql(u8, name, "America/Virgin")) return "America/St_Thomas";
-    if (std.mem.eql(u8, name, "America/Yellowknife")) return "America/Edmonton";
-    if (std.mem.eql(u8, name, "Antarctica/South_Pole")) return "Antarctica/McMurdo";
-    if (std.mem.eql(u8, name, "Australia/ACT") or std.mem.eql(u8, name, "Australia/Canberra") or std.mem.eql(u8, name, "Australia/NSW")) return "Australia/Sydney";
-    if (std.mem.eql(u8, name, "Australia/Currie")) return "Australia/Hobart";
-    if (std.mem.eql(u8, name, "Australia/LHI")) return "Australia/Lord_Howe";
-    if (std.mem.eql(u8, name, "Australia/North")) return "Australia/Darwin";
-    if (std.mem.eql(u8, name, "Australia/Queensland")) return "Australia/Brisbane";
-    if (std.mem.eql(u8, name, "Australia/South")) return "Australia/Adelaide";
-    if (std.mem.eql(u8, name, "Australia/Tasmania")) return "Australia/Hobart";
-    if (std.mem.eql(u8, name, "Australia/Victoria")) return "Australia/Melbourne";
-    if (std.mem.eql(u8, name, "Australia/West")) return "Australia/Perth";
-    if (std.mem.eql(u8, name, "Australia/Yancowinna")) return "Australia/Broken_Hill";
-    if (std.mem.eql(u8, name, "Asia/Ashkhabad")) return "Asia/Ashgabat";
-    if (std.mem.eql(u8, name, "Asia/Calcutta")) return "Asia/Kolkata";
-    if (std.mem.eql(u8, name, "Asia/Choibalsan")) return "Asia/Ulaanbaatar";
-    if (std.mem.eql(u8, name, "Asia/Chongqing") or std.mem.eql(u8, name, "Asia/Chungking") or std.mem.eql(u8, name, "Asia/Harbin")) return "Asia/Shanghai";
-    if (std.mem.eql(u8, name, "Asia/Dacca")) return "Asia/Dhaka";
-    if (std.mem.eql(u8, name, "Asia/Istanbul")) return "Europe/Istanbul";
-    if (std.mem.eql(u8, name, "Asia/Kashgar")) return "Asia/Urumqi";
-    if (std.mem.eql(u8, name, "Asia/Katmandu")) return "Asia/Kathmandu";
-    if (std.mem.eql(u8, name, "Europe/Nicosia")) return "Asia/Nicosia";
-    if (std.mem.eql(u8, name, "Asia/Macao")) return "Asia/Macau";
-    if (std.mem.eql(u8, name, "Asia/Rangoon")) return "Asia/Yangon";
-    if (std.mem.eql(u8, name, "Asia/Saigon")) return "Asia/Ho_Chi_Minh";
-    if (std.mem.eql(u8, name, "Asia/Tel_Aviv")) return "Asia/Jerusalem";
-    if (std.mem.eql(u8, name, "Asia/Thimbu")) return "Asia/Thimphu";
-    if (std.mem.eql(u8, name, "Asia/Ujung_Pandang")) return "Asia/Makassar";
-    if (std.mem.eql(u8, name, "Asia/Ulan_Bator")) return "Asia/Ulaanbaatar";
-    if (std.mem.eql(u8, name, "Atlantic/Jan_Mayen")) return "Arctic/Longyearbyen";
-    if (std.mem.eql(u8, name, "Atlantic/Faeroe")) return "Atlantic/Faroe";
-    if (std.mem.eql(u8, name, "Brazil/Acre")) return "America/Rio_Branco";
-    if (std.mem.eql(u8, name, "Brazil/DeNoronha")) return "America/Noronha";
-    if (std.mem.eql(u8, name, "Brazil/East")) return "America/Sao_Paulo";
-    if (std.mem.eql(u8, name, "Brazil/West")) return "America/Manaus";
-    if (std.mem.eql(u8, name, "Canada/Atlantic")) return "America/Halifax";
-    if (std.mem.eql(u8, name, "Canada/Central")) return "America/Winnipeg";
-    if (std.mem.eql(u8, name, "Canada/Eastern")) return "America/Toronto";
-    if (std.mem.eql(u8, name, "Canada/Mountain")) return "America/Edmonton";
-    if (std.mem.eql(u8, name, "Canada/Newfoundland")) return "America/St_Johns";
-    if (std.mem.eql(u8, name, "Canada/Pacific")) return "America/Vancouver";
-    if (std.mem.eql(u8, name, "Canada/Saskatchewan")) return "America/Regina";
-    if (std.mem.eql(u8, name, "Canada/Yukon")) return "America/Whitehorse";
-    if (std.mem.eql(u8, name, "Chile/Continental")) return "America/Santiago";
-    if (std.mem.eql(u8, name, "Chile/EasterIsland")) return "Pacific/Easter";
-    if (std.mem.eql(u8, name, "Cuba")) return "America/Havana";
-    if (std.mem.eql(u8, name, "Egypt")) return "Africa/Cairo";
-    if (std.mem.eql(u8, name, "Eire")) return "Europe/Dublin";
-    if (std.mem.eql(u8, name, "EET")) return "Europe/Athens";
-    if (std.mem.eql(u8, name, "EST")) return "America/Panama";
-    if (std.mem.eql(u8, name, "EST5EDT")) return "America/New_York";
-    if (std.mem.eql(u8, name, "Europe/Belfast")) return "Europe/London";
-    if (std.mem.eql(u8, name, "Europe/Kiev") or std.mem.eql(u8, name, "Europe/Uzhgorod") or std.mem.eql(u8, name, "Europe/Zaporozhye")) return "Europe/Kyiv";
-    if (std.mem.eql(u8, name, "Europe/Tiraspol")) return "Europe/Chisinau";
-    if (std.mem.eql(u8, name, "GB") or std.mem.eql(u8, name, "GB-Eire")) return "Europe/London";
-    if (std.mem.eql(u8, name, "Greenwich")) return "UTC";
-    if (std.mem.eql(u8, name, "HST")) return "Pacific/Honolulu";
-    if (std.mem.eql(u8, name, "Hongkong")) return "Asia/Hong_Kong";
-    if (std.mem.eql(u8, name, "Iceland")) return "Atlantic/Reykjavik";
-    if (std.mem.eql(u8, name, "Iran")) return "Asia/Tehran";
-    if (std.mem.eql(u8, name, "Israel")) return "Asia/Jerusalem";
-    if (std.mem.eql(u8, name, "Jamaica")) return "America/Jamaica";
-    if (std.mem.eql(u8, name, "Japan")) return "Asia/Tokyo";
-    if (std.mem.eql(u8, name, "Kwajalein")) return "Pacific/Kwajalein";
-    if (std.mem.eql(u8, name, "Libya")) return "Africa/Tripoli";
-    if (std.mem.eql(u8, name, "Mexico/BajaNorte")) return "America/Tijuana";
-    if (std.mem.eql(u8, name, "Mexico/BajaSur")) return "America/Mazatlan";
-    if (std.mem.eql(u8, name, "Mexico/General")) return "America/Mexico_City";
-    if (std.mem.eql(u8, name, "NZ")) return "Pacific/Auckland";
-    if (std.mem.eql(u8, name, "NZ-CHAT")) return "Pacific/Chatham";
-    if (std.mem.eql(u8, name, "Navajo")) return "America/Denver";
-    if (std.mem.eql(u8, name, "Pacific/Truk")) return "Pacific/Chuuk";
-    if (std.mem.eql(u8, name, "Pacific/Enderbury")) return "Pacific/Kanton";
-    if (std.mem.eql(u8, name, "Pacific/Johnston")) return "Pacific/Honolulu";
-    if (std.mem.eql(u8, name, "Pacific/Ponape")) return "Pacific/Pohnpei";
-    if (std.mem.eql(u8, name, "Pacific/Samoa")) return "Pacific/Pago_Pago";
-    if (std.mem.eql(u8, name, "Pacific/Yap")) return "Pacific/Chuuk";
-    if (std.mem.eql(u8, name, "Poland")) return "Europe/Warsaw";
-    if (std.mem.eql(u8, name, "Portugal")) return "Europe/Lisbon";
-    if (std.mem.eql(u8, name, "PRC")) return "Asia/Shanghai";
-    if (std.mem.eql(u8, name, "ROC")) return "Asia/Taipei";
-    if (std.mem.eql(u8, name, "ROK")) return "Asia/Seoul";
-    if (std.mem.eql(u8, name, "Singapore")) return "Asia/Singapore";
-    if (std.mem.eql(u8, name, "Turkey")) return "Europe/Istanbul";
-    if (std.mem.eql(u8, name, "W-SU")) return "Europe/Moscow";
-    if (std.mem.eql(u8, name, "WET")) return "Europe/Lisbon";
-    if (std.mem.eql(u8, name, "US/Alaska")) return "America/Anchorage";
-    if (std.mem.eql(u8, name, "US/Aleutian")) return "America/Adak";
-    if (std.mem.eql(u8, name, "US/Arizona")) return "America/Phoenix";
-    if (std.mem.eql(u8, name, "US/Central") or std.mem.eql(u8, name, "CST6CDT")) return "America/Chicago";
-    if (std.mem.eql(u8, name, "US/East-Indiana")) return "America/Indiana/Indianapolis";
-    if (std.mem.eql(u8, name, "US/Eastern")) return "America/New_York";
-    if (std.mem.eql(u8, name, "US/Hawaii")) return "Pacific/Honolulu";
-    if (std.mem.eql(u8, name, "US/Indiana-Starke")) return "America/Indiana/Knox";
-    if (std.mem.eql(u8, name, "US/Michigan")) return "America/Detroit";
-    if (std.mem.eql(u8, name, "US/Mountain") or std.mem.eql(u8, name, "MST7MDT")) return "America/Denver";
-    if (std.mem.eql(u8, name, "US/Pacific") or std.mem.eql(u8, name, "PST8PDT")) return "America/Los_Angeles";
-    if (std.mem.eql(u8, name, "US/Samoa")) return "Pacific/Pago_Pago";
-    if (std.mem.eql(u8, name, "Etc/UTC") or std.mem.eql(u8, name, "Etc/UCT") or
-        std.mem.eql(u8, name, "Etc/GMT") or std.mem.eql(u8, name, "Etc/GMT0") or
-        std.mem.eql(u8, name, "GMT+0") or std.mem.eql(u8, name, "GMT-0") or std.mem.eql(u8, name, "GMT0") or
-        std.mem.eql(u8, name, "Etc/GMT+0") or std.mem.eql(u8, name, "Etc/GMT-0") or
-        std.mem.eql(u8, name, "Etc/Greenwich") or std.mem.eql(u8, name, "Etc/Universal") or std.mem.eql(u8, name, "Etc/Zulu") or
-        std.mem.eql(u8, name, "UCT") or std.mem.eql(u8, name, "Universal") or std.mem.eql(u8, name, "Zulu") or
-        std.ascii.eqlIgnoreCase(name, "utc") or std.ascii.eqlIgnoreCase(name, "gmt"))
-        return "UTC";
-    if (std.mem.eql(u8, name, "CET") or std.mem.eql(u8, name, "MET")) return "Europe/Brussels";
-    if (std.mem.eql(u8, name, "MST")) return "America/Phoenix";
+    if (findStaticTimeZoneAlias(name)) |entry| return entry.canonical;
+    if (std.ascii.eqlIgnoreCase(name, "utc") or std.ascii.eqlIgnoreCase(name, "gmt")) return "UTC";
     return name;
 }
 
@@ -52579,7 +52789,7 @@ fn parseTimeZone(self: *Interpreter, s: []const u8) EvalError!TimeZone {
         if (b.has_offset) {
             if (b.offset_has_seconds) return self.throwError("RangeError", "sub-minute time zone offsets are not valid");
             const off: i64 = @intCast(b.off_ns);
-            return .{ .name = offsetNsToString(self, off) catch "+00:00", .offset_ns = off };
+            return .{ .name = staticOffsetTzName(off) orelse "+00:00", .offset_ns = off };
         }
         if (b.z) return .{ .name = "UTC", .offset_ns = 0 };
         return self.throwError("RangeError", "date-time string carries no time zone");
@@ -52629,13 +52839,14 @@ fn parseTimeZoneBare(self: *Interpreter, s: []const u8) EvalError!TimeZone {
         if (oh > 23 or om > 59) return self.throwError("RangeError", "offset out of range");
         var off: i64 = @as(i64, oh) * 3_600_000_000_000 + @as(i64, om) * 60_000_000_000;
         if (neg) off = -off;
-        const name = offsetNsToString(self, off) catch "+00:00";
+        const name = staticOffsetTzName(off) orelse "+00:00";
         return .{ .name = name, .offset_ns = off };
     }
     // IANA/legacy name: accept the DateTimeFormat-supported set (offset 0 — no
     // DST data), storing the canonical casing that Temporal exposes through
-    // timeZoneId and equality.
-    const name = try dtfCanonTimeZone(self, s);
+    // timeZoneId and equality. Every valid IANA zone or alias resolves to a
+    // static literal in `dtfCanonTimeZoneIn` (#1146).
+    const name = try dtfCanonTimeZoneIn(self, self.arena, s);
     const off: i64 =
         if (std.mem.eql(u8, name, "Europe/Berlin") or std.mem.eql(u8, name, "Europe/Vienna"))
             3_600_000_000_000
@@ -52870,11 +53081,55 @@ fn appendOffsetNsIn(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u
     }
 }
 
-/// Render a UTC offset (ns) as "±HH:MM" or "±HH:MM:SS".
-fn offsetNsToString(self: *Interpreter, off: i64) EvalError![]const u8 {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    try appendOffsetNsIn(self.arena, &buf, off);
-    return buf.toOwnedSlice(self.arena);
+/// Static table of every whole-minute UTC offset `±HH:MM` (`-23:59`..`+23:59`)
+/// so fixed-offset Temporal time zones return static slices with zero heap
+/// allocation (#1146).
+const static_offset_tz_table: [2 * 24 * 60][6]u8 = blk: {
+    @setEvalBranchQuota(20000);
+    var table: [2 * 24 * 60][6]u8 = undefined;
+    for (0..2) |sign_idx| {
+        const sign: u8 = if (sign_idx == 0) '+' else '-';
+        for (0..24) |hh| {
+            for (0..60) |mm| {
+                const idx = sign_idx * 24 * 60 + hh * 60 + mm;
+                table[idx] = .{
+                    sign,
+                    @intCast('0' + hh / 10),
+                    @intCast('0' + hh % 10),
+                    ':',
+                    @intCast('0' + mm / 10),
+                    @intCast('0' + mm % 10),
+                };
+            }
+        }
+    }
+    break :blk table;
+};
+
+fn staticOffsetTzName(off_ns: i64) ?[]const u8 {
+    const ns_per_min: i64 = 60_000_000_000;
+    if (@rem(off_ns, ns_per_min) != 0) return null;
+    const neg = off_ns < 0;
+    const abs_min: u64 = @intCast(@divTrunc(if (neg) -off_ns else off_ns, ns_per_min));
+    if (abs_min >= 24 * 60) return null;
+    const sign_idx: usize = if (neg and abs_min != 0) 1 else 0;
+    return &static_offset_tz_table[sign_idx * 24 * 60 + @as(usize, @intCast(abs_min))];
+}
+
+/// Render a UTC offset (ns) as "±HH:MM" or "±HH:MM:SS" into a stack buffer.
+fn offsetNsToBuf(buf: *[16]u8, off: i64) []const u8 {
+    const neg = off < 0;
+    var v: u64 = @intCast(if (neg) -off else off);
+    const hh = v / 3_600_000_000_000;
+    v %= 3_600_000_000_000;
+    const mm = v / 60_000_000_000;
+    v %= 60_000_000_000;
+    const ss = v / 1_000_000_000;
+    const sign: u8 = if (neg) '-' else '+';
+    if (ss != 0) {
+        return std.fmt.bufPrint(buf, "{c}{d:0>2}:{d:0>2}:{d:0>2}", .{ sign, hh, mm, ss }) catch unreachable;
+    }
+    return std.fmt.bufPrint(buf, "{c}{d:0>2}:{d:0>2}", .{ sign, hh, mm }) catch unreachable;
 }
 
 fn tIsZdt(this: Value) bool {
@@ -52996,7 +53251,8 @@ fn temporalZdtMonthCodeGetter(ctx: *anyopaque, this: Value, args: []const Value)
     if (!tIsZdt(this)) return self.throwError("TypeError", "non-ZonedDateTime");
     const t = this.asObj().temporalData().?;
     const l = zdtLocal(this.asObj().temporalData().?);
-    return try Value.strAlloc(self.arena, try calMonthCode(self, t.calendar, l.year, l.month));
+    var mc_buf: [8]u8 = undefined;
+    return try Value.strAlloc(self.arena, calMonthCodeBuf(&mc_buf, t.calendar, l.year, l.month));
 }
 
 fn temporalZdtEpochGetter(comptime ms: bool) value.NativeFn {
@@ -53023,7 +53279,8 @@ fn temporalZdtOffsetGetter(ctx: *anyopaque, this: Value, args: []const Value) va
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsZdt(this)) return self.throwError("TypeError", "non-ZonedDateTime");
-    return try Value.strAlloc(self.arena, try offsetNsToString(self, zdtOffsetAt(this.asObj().temporalData().?)));
+    var buf: [16]u8 = undefined;
+    return try Value.strAlloc(self.arena, offsetNsToBuf(&buf, zdtOffsetAt(this.asObj().temporalData().?)));
 }
 
 const ZdtToStringOptions = struct {
@@ -65992,7 +66249,7 @@ test "Intl.NumberFormat sink emission is OOM-safe" {
             try nfAppendPartValues(machine.arena, &joined, parts.parts.items);
             try std.testing.expectEqualStrings(text.text.items, joined.items);
 
-            const exact = try nfRoundExact(&machine, "1234567890123456789012345678901234567890", 1, false, 1, 0, 3, null, null, true, "auto", 1, "halfExpand");
+            const exact = try nfRoundExact(machine.arena, "1234567890123456789012345678901234567890", 1, false, 1, 0, 3, null, null, true, "auto", 1, "halfExpand");
             try std.testing.expectEqualStrings("1", exact.int_str);
             try std.testing.expectEqualStrings("235", exact.frac_str);
             const currency = cldr_numbers.currency("ro", "RON", "other");

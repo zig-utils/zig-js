@@ -51237,3 +51237,122 @@ fn coreJsExecutionArenaFlat(allocator: std.mem.Allocator) anyerror!void {
         try std.testing.expect(ok.isBoolean() and ok.asBool());
     }
 }
+
+test "Intl, Temporal, Set, String, and eval scratch keep execution arena flat (#1146)" {
+    try runAllocationHeavyWitness(intlTemporalSetStringArenaFlat);
+}
+
+fn intlTemporalSetStringArenaFlat(allocator: std.mem.Allocator) anyerror!void {
+    const Case = struct { name: []const u8, setup: []const u8, body: []const u8 };
+    const cases = [_]Case{
+        .{
+            .name = "Intl.Locale ctor + options",
+            .setup = "",
+            .body = "r += new Intl.Locale('en-US', { calendar: 'gregory', region: 'GB', numeric: true }).toString().length;",
+        },
+        .{
+            .name = "Intl.Locale maximize/minimize",
+            .setup = "var loc = new Intl.Locale('en-u-ca-gregory');",
+            .body = "r += loc.maximize().minimize().toString().length;",
+        },
+        .{
+            .name = "Intl.DateTimeFormat ctor + options",
+            .setup = "",
+            .body = "r += new Intl.DateTimeFormat('en-US-u-ca-gregory-nu-latn', { timeZone: '+05:30', calendar: 'gregory', numberingSystem: 'latn', hour: '2-digit' }).resolvedOptions().timeZone.length;",
+        },
+        .{
+            .name = "Intl.DateTimeFormat named TZ ctor",
+            .setup = "",
+            .body = "r += new Intl.DateTimeFormat('en-US', { timeZone: 'america/new_york' }).resolvedOptions().timeZone.length;",
+        },
+        .{
+            .name = "Intl.NumberFormat ctor + currency + nu",
+            .setup = "",
+            .body = "r += new Intl.NumberFormat('en-US-u-nu-arab', { style: 'currency', currency: 'usd', numberingSystem: 'arab' }).format(1234.5).length;",
+        },
+        .{
+            .name = "Intl.NumberFormat BigInt + currency code/name",
+            .setup = "var nf = new Intl.NumberFormat('en-US', { maximumFractionDigits: 3, roundingIncrement: 5 }); var nfCode = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', currencyDisplay: 'code' }); var nfName = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', currencyDisplay: 'name' });",
+            .body = "r += nf.format(1234567890123456789012345n).length + nfCode.format(42).length + nfName.format(42).length;",
+        },
+        .{
+            .name = "Intl.NumberFormat unit compound + fallback",
+            .setup = "var nf1 = new Intl.NumberFormat('en-US', { style: 'unit', unit: 'meter-per-second', unitDisplay: 'long' }); var nf2 = new Intl.NumberFormat('de-DE', { style: 'unit', unit: 'day', unitDisplay: 'long' });",
+            .body = "r += nf1.format(5).length + nf2.format(5).length;",
+        },
+        .{
+            .name = "BigInt.prototype.toLocaleString",
+            .setup = "",
+            .body = "r += (12345678901234567890n).toLocaleString('en-US').length;",
+        },
+        .{
+            .name = "Intl.Collator + DurationFormat + RelativeTimeFormat",
+            .setup = "",
+            .body = "r += new Intl.Collator('en-US', { collation: 'Emoji' }).compare('a', 'b') + new Intl.DurationFormat('ar-EG-u-nu-arab').resolvedOptions().locale.length + new Intl.RelativeTimeFormat('ar-EG-u-nu-arab').resolvedOptions().locale.length;",
+        },
+        .{
+            .name = "Intl bad option RangeError",
+            .setup = "",
+            .body = "try { new Intl.DateTimeFormat('en', { dateStyle: 'bogus' }); } catch (e) { r += e.name.length; }",
+        },
+        .{
+            .name = "Temporal PlainDate + Duration.total + ZonedDateTime",
+            .setup = "var dur = Temporal.Duration.from({ hours: 1, minutes: 30, seconds: 45 });",
+            .body = "r += new Temporal.PlainDate(2024, 5, 15, 'gregory').monthCode.length + dur.total({ unit: 'hours' }) + Temporal.ZonedDateTime.from('2024-01-01T00:00:00+05:30[+05:30]').offset.length + Temporal.ZonedDateTime.from('2024-01-01T00:00:00-05:00[america/new_york]').timeZoneId.length;",
+        },
+        .{
+            .name = "Set ES2024 operations",
+            .setup = "var sa = new Set([1, 2, 3, 4]); var sb = new Set([3, 4, 5, 6]);",
+            .body = "r += sa.union(sb).size + sa.intersection(sb).size + sa.difference(sb).size + sa.symmetricDifference(sb).size + (sa.isSupersetOf(sb) ? 1 : 0);",
+        },
+        .{
+            .name = "String charAt/at non-ASCII + split() + String(Symbol)",
+            .setup = "var s = 'héllo🌍'; var sym = Symbol('hello-world');",
+            .body = "r += s.charAt(1).length + s.at(5).length + s.split()[0].length + String(sym).length;",
+        },
+        .{
+            .name = "eval var hoisting check",
+            .setup = "var g_x = 0;",
+            .body = "r += eval('var g_x = 1; g_x');",
+        },
+    };
+
+    for ([_]interp.BytecodeExecutionMode{ .tree_walker, .required }) |mode| {
+        for (cases) |c| {
+            const ctx = try Context.createWith(allocator, .{ .enable_gc = true, .enable_jit = false, .heap_limit_bytes = 64 * 1024 * 1024 });
+            defer ctx.destroy();
+            ctx.bytecode_execution_mode = mode;
+            const src = try std.fmt.allocPrint(allocator,
+                \\var r = 0;
+                \\{s}
+                \\function round(count) {{ for (var i = 0; i < count; ++i) {{ {s} }} return r; }}
+                \\function frame() {{ return round(25); }}
+                \\frame.bind(null);
+            , .{ c.setup, c.body });
+            defer allocator.free(src);
+            const frame = try ctx.evaluateProtected(src);
+            defer std.debug.assert(ctx.unprotectValue(frame));
+            var used_after_warmup: usize = 0;
+            for (0..15) |call| {
+                if (call == 5) {
+                    ctx.collectGarbage();
+                    used_after_warmup = ctx.arena_state.queryUsed();
+                }
+                const res = try ctx.callProtected(frame, null, &.{});
+                defer std.debug.assert(ctx.unprotectValue(res));
+            }
+            ctx.collectGarbage();
+            const used_after = ctx.arena_state.queryUsed();
+            std.testing.expectEqual(used_after_warmup, used_after) catch |err| {
+                std.debug.print("scratch arena grew during {s} ({s}): before={d}, after={d}, delta={d}\n", .{
+                    c.name,
+                    @tagName(mode),
+                    used_after_warmup,
+                    used_after,
+                    used_after - used_after_warmup,
+                });
+                return err;
+            };
+        }
+    }
+}

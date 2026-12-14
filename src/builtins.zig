@@ -82,7 +82,16 @@ pub fn stringFn(ctx: *anyopaque, this: Value, args: []const Value) HostError!Val
         // any other case ToString (toStringV, running @@toPrimitive/toString/
         // valueOf and throwing for a Symbol under `new String(sym)`).
         if (ip.new_target.isUndefined() and args[0].isObject() and args[0].asObj().is_symbol) {
-            const description = try std.fmt.allocPrint(ip.arena, "Symbol({s})", .{args[0].asObj().symbolDescription() orelse ""});
+            const sym_desc = args[0].asObj().symbolDescription() orelse "";
+            var stack_buf: [128]u8 = undefined;
+            const total_len = "Symbol(".len + sym_desc.len + ")".len;
+            if (total_len <= stack_buf.len) {
+                const description = std.fmt.bufPrint(&stack_buf, "Symbol({s})", .{sym_desc}) catch unreachable;
+                break :blk try Value.strAlloc(ip.arena, description);
+            }
+            var scratch = ip.stringScratch();
+            defer scratch.deinit();
+            const description = try std.fmt.allocPrint(scratch.allocator(), "Symbol({s})", .{sym_desc});
             break :blk try Value.strAlloc(ip.arena, description);
         }
         break :blk try ip.toStringValue(args[0]);

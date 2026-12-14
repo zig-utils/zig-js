@@ -14100,7 +14100,9 @@ fn finishDerivedConstructor(vm: *Interpreter, exec: *Exec, result: Value) EvalEr
         // JSC names the class when it has one; `activeFunction` is the running
         // constructor, which is what the tree-walker reports here too.
         if (activeFunction(vm)) |func| if (func.name.len != 0) {
-            const message = try std.fmt.allocPrint(vm.arena, "Cannot return a non-object type in the constructor of a derived class {s}.", .{func.name});
+            var scratch = vm.stringScratch();
+            defer scratch.deinit();
+            const message = try std.fmt.allocPrint(scratch.allocator(), "Cannot return a non-object type in the constructor of a derived class {s}.", .{func.name});
             return throwInCallerRealm(vm, exec, "TypeError", message);
         };
         return throwInCallerRealm(vm, exec, "TypeError", "Cannot return a non-object type in the constructor of a derived class.");
