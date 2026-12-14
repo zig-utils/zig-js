@@ -74,6 +74,7 @@ pub const agent = @import("agent.zig");
 // Worker agents: one Context per OS thread, postMessage over the
 // structured-clone wire format, cooperative terminate.
 pub const Worker = @import("worker.zig").Worker;
+pub const worker_channel = @import("worker_channel.zig");
 // Shared-realm Thread API internals.
 pub const jsthread = @import("jsthread.zig");
 
@@ -117,6 +118,7 @@ test {
     _ = @import("agent.zig");
     _ = @import("structured_clone.zig");
     _ = @import("worker.zig");
+    _ = @import("worker_channel.zig");
     _ = @import("gil.zig");
     _ = @import("jsthread.zig");
     _ = @import("promise_profile.zig");
