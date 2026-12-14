@@ -24,6 +24,8 @@ const Assembler = aarch64.Assembler;
 const Condition = aarch64.Condition;
 
 pub const supported: bool = (builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .x86_64) and executable_memory.supported;
+pub const host_has_lse: bool = builtin.cpu.arch == .aarch64 and
+    std.Target.aarch64.featureSetHas(builtin.cpu.features, .lse);
 
 pub const max_call_frames: u32 = 1024;
 const max_frame_slots: usize = 3840; // keeps slot byte offsets within AArch64 LDR/STR u12*8 range (32760 B)
@@ -922,6 +924,7 @@ const Compiler = struct {
     has_calls: bool = false,
     has_loops: bool = false,
     has_v128: bool = false,
+    use_lse: bool = false,
     slot_stride: u32 = 8,
     body_start_offset: usize = 0,
     control: std.ArrayListUnmanaged(ControlFrame) = .empty,
@@ -1398,6 +1401,39 @@ const Compiler = struct {
                 try self.emitAtomicBoundsAndAlign(memarg, width);
                 try self.asm_.addRegister64(2, 2, 0); // x2 = base + ea
                 const group = (@intFromEnum(op) - 0x1e) / 7;
+                if (self.use_lse) {
+                    // ARMv8.1-A LSE single-instruction acquire-release atomics (#487 / #490 / #1204):
+                    // LDADDAL (add, sub via NEG), LDCLRAL (and via MVN), LDSETAL (or),
+                    // LDEORAL (xor), SWPAL (xchg). Automatically zero-extends B/H/W into X0.
+                    const size: u32 = switch (width) {
+                        1 => 0,
+                        2 => 1,
+                        4 => 2,
+                        8 => 3,
+                        else => unreachable,
+                    };
+                    var rs: u32 = 3;
+                    if (group == 1) {
+                        // NEG X4, X3 (SUB X4, XZR, X3)
+                        try self.emit32(@as(u32, 0xcb00_03e0) | (3 << 16) | 4);
+                        rs = 4;
+                    } else if (group == 2) {
+                        // MVN X4, X3 (ORN X4, XZR, X3)
+                        try self.emit32(@as(u32, 0xaa20_03e0) | (3 << 16) | 4);
+                        rs = 4;
+                    }
+                    const lse_opc: u32 = switch (group) {
+                        0, 1 => 0x38e0_0000, // LDADDAL
+                        2 => 0x38e0_1000, // LDCLRAL
+                        3 => 0x38e0_3000, // LDSETAL
+                        4 => 0x38e0_2000, // LDEORAL
+                        5 => 0x38e0_8000, // SWPAL
+                        else => unreachable,
+                    };
+                    try self.emit32(lse_opc | (size << 30) | (rs << 16) | (2 << 5) | 0);
+                    try self.push64(0);
+                    return;
+                }
                 const loop_pos = self.asm_.position();
                 // LDAXR{B|H|W|X} x0, [x2] (zero-extended old value in x0)
                 try self.emit32(ldaxr_base | (2 << 5) | 0);
@@ -1422,6 +1458,21 @@ const Compiler = struct {
                 try self.pop64(4); // x4 = expected (preserved across bounds+align check)
                 try self.emitAtomicBoundsAndAlign(memarg, width);
                 try self.asm_.addRegister64(2, 2, 0); // x2 = base + ea
+                if (self.use_lse) {
+                    // ARMv8.1-A LSE single-instruction CASAL{B,H,,X} X4, X3, [X2]:
+                    // compares low width bits of X4 against [X2], stores X3 on match,
+                    // and writes ZeroExtend(old) into X4.
+                    const size: u32 = switch (width) {
+                        1 => 0,
+                        2 => 1,
+                        4 => 2,
+                        8 => 3,
+                        else => unreachable,
+                    };
+                    try self.emit32(@as(u32, 0x08e0_fc00) | (size << 30) | (4 << 16) | (2 << 5) | 3);
+                    try self.push64(4);
+                    return;
+                }
                 // Mask expected (x4) to natural width to match LDAXR zero-extension.
                 switch (width) {
                     1 => try self.emit32(0x5300_1c00 | (4 << 5) | 4), // UXTB W4, W4
@@ -2984,14 +3035,26 @@ const Compiler = struct {
     }
 };
 
-/// Host-agnostic AArch64 Wasm baseline codegen (produces raw machine code
-/// without mapping executable memory; safe for offline cross-target AOT).
+/// Host-agnostic AArch64 Wasm baseline codegen (produces portable ARMv8.0-A
+/// raw machine code without mapping executable memory; safe for offline AOT).
 pub fn compileAArch64Code(
     gpa: std.mem.Allocator,
     mod: *const types.Module,
     mem0_usable: bool,
     def_idx: u32,
     has_calls: bool,
+) CompileError!CompiledCode {
+    return compileAArch64CodeWithLse(gpa, mod, mem0_usable, def_idx, has_calls, false);
+}
+
+/// Host-agnostic AArch64 Wasm baseline codegen with explicit ARMv8.1-A LSE selection.
+pub fn compileAArch64CodeWithLse(
+    gpa: std.mem.Allocator,
+    mod: *const types.Module,
+    mem0_usable: bool,
+    def_idx: u32,
+    has_calls: bool,
+    use_lse: bool,
 ) CompileError!CompiledCode {
     const fty = mod.funcTypeAt(mod.funcs[def_idx]) orelse return error.NonNumericSignature;
     var has_v128 = false;
@@ -3078,6 +3141,7 @@ pub fn compileAArch64Code(
         .frame_slots = min_slots,
         .has_calls = has_calls,
         .has_v128 = has_v128,
+        .use_lse = use_lse,
         .slot_stride = if (has_v128) 16 else 8,
     };
     defer compiler.deinit();
@@ -3092,7 +3156,7 @@ fn compileFunction(
     has_calls: bool,
 ) CompileError!CompiledFunc {
     if (!supported) return error.UnsupportedTarget;
-    var cc = try compileAArch64Code(gpa, mod, mem0_usable, def_idx, has_calls);
+    var cc = try compileAArch64CodeWithLse(gpa, mod, mem0_usable, def_idx, has_calls, host_has_lse);
     defer cc.deinit();
     const memory = executable_memory.Memory.initFromBytes(cc.code) catch |err| switch (err) {
         error.UnsupportedTarget => return error.UnsupportedTarget,
@@ -6500,4 +6564,148 @@ test "wasm optimize: differential MADD/MSUB, negative add/sub imm, ARMv8 logical
     }
     const stats = opt_inst.nativeBaselineStats();
     try std.testing.expectEqual(@as(usize, 4), stats.optimized_functions);
+}
+
+test "wasm baseline AArch64: ARMv8.1-A LSE atomics (all 42 RMW + 7 cmpxchg) match interpreter (#1204)" {
+    if (!supported or !host_has_lse) return error.SkipZigTest;
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const exec = @import("exec.zig");
+    const alloc = std.testing.allocator;
+
+    const H = struct {
+        fn appendUleb(out: *std.ArrayList(u8), gpa: std.mem.Allocator, val: usize) !void {
+            var v = val;
+            while (true) {
+                var byte: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) byte |= 0x80;
+                try out.append(gpa, byte);
+                if (v == 0) break;
+            }
+        }
+        fn appendSec(out: *std.ArrayList(u8), gpa: std.mem.Allocator, id: u8, payload: []const u8) !void {
+            try out.append(gpa, id);
+            try appendUleb(out, gpa, payload.len);
+            try out.appendSlice(gpa, payload);
+        }
+        fn containsExclusive(code: []const u8) bool {
+            var off: usize = 0;
+            while (off + 4 <= code.len) : (off += 4) {
+                const w = std.mem.readInt(u32, code[off..][0..4], .little);
+                if ((w & 0x3fff_fc00) == 0x085f_fc00) return true; // LDAXR{B,H,W,X}
+                if ((w & 0x3fe0_fc00) == 0x0800_fc00) return true; // STLXR{B,H,W,X}
+            }
+            return false;
+        }
+    };
+
+    var wasm: std.ArrayList(u8) = .empty;
+    defer wasm.deinit(alloc);
+    try wasm.appendSlice(alloc, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+
+    // Type 0: (i32, i32) -> i32; Type 1: (i32, i64) -> i64
+    // Type 2: (i32, i32, i32) -> i32; Type 3: (i32, i64, i64) -> i64
+    try H.appendSec(&wasm, alloc, 1, &.{
+        4,
+        0x60, 2, 0x7f, 0x7f, 1, 0x7f,
+        0x60, 2, 0x7f, 0x7e, 1, 0x7e,
+        0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f,
+        0x60, 3, 0x7f, 0x7e, 0x7e, 1, 0x7e,
+    });
+
+    // 42 RMW ops (0x1e..0x47) + 7 cmpxchg ops (0x48..0x4e) = 49 functions.
+    var func_sec: std.ArrayList(u8) = .empty;
+    defer func_sec.deinit(alloc);
+    try func_sec.append(alloc, 49);
+    var code_sec: std.ArrayList(u8) = .empty;
+    defer code_sec.deinit(alloc);
+    try code_sec.append(alloc, 49);
+
+    var op_byte: u8 = 0x1e;
+    while (op_byte <= 0x4e) : (op_byte += 1) {
+        const op: wasm_atomic.Op = @enumFromInt(op_byte);
+        const align_log: u8 = @intCast(op.naturalAlignment().?);
+        const is_cmpxchg = op_byte >= 0x48;
+        const is_i64 = switch (op.shape()) {
+            .rmw_i64, .cmpxchg_i64 => true,
+            else => false,
+        };
+        const type_idx: u8 = if (is_cmpxchg) (if (is_i64) 3 else 2) else (if (is_i64) 1 else 0);
+        try func_sec.append(alloc, type_idx);
+
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(alloc);
+        try body.append(alloc, 0); // 0 locals
+        try body.appendSlice(alloc, &.{ 0x20, 0, 0x20, 1 });
+        if (is_cmpxchg) try body.appendSlice(alloc, &.{ 0x20, 2 });
+        try body.appendSlice(alloc, &.{ 0xfe, op_byte, align_log, 0, 0x0b });
+        try H.appendUleb(&code_sec, alloc, body.items.len);
+        try code_sec.appendSlice(alloc, body.items);
+    }
+    try H.appendSec(&wasm, alloc, 3, func_sec.items);
+    try H.appendSec(&wasm, alloc, 5, &.{ 1, 0x03, 1, 2 }); // shared memory (1..2 pages)
+    try H.appendSec(&wasm, alloc, 10, code_sec.items);
+
+    var diag = types.Diagnostic{};
+    const mod = try decode.decodeWithFeatures(alloc, wasm.items, .{ .threads = true }, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    // Verify LSE codegen emits ZERO LDAXR/STLXR instructions while portable emits them.
+    for (0..49) |fi| {
+        var cc_lse = try compileAArch64CodeWithLse(alloc, mod, false, @intCast(fi), false, true);
+        defer cc_lse.deinit();
+        try std.testing.expect(!H.containsExclusive(cc_lse.code));
+
+        var cc_llsc = try compileAArch64CodeWithLse(alloc, mod, false, @intCast(fi), false, false);
+        defer cc_llsc.deinit();
+        try std.testing.expect(H.containsExclusive(cc_llsc.code));
+    }
+
+    // Live differential execution: baseline tier ONLY (enable_native_optimize=false) vs interpreter!
+    const base_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, base_inst);
+    base_inst.enable_native_baseline = true;
+    base_inst.enable_native_optimize = false;
+
+    const int_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, int_inst);
+    int_inst.enable_native_baseline = false;
+
+    // Seed both shared memories identically.
+    for (0..64) |b| {
+        const val: u8 = @truncate(b * 37 +% 0x5a);
+        base_inst.mems[0].bytes()[b] = val;
+        int_inst.mems[0].bytes()[b] = val;
+    }
+
+    var base_out = [_]u64{0};
+    var int_out = [_]u64{0};
+    for (0..49) |fi| {
+        const addr: u64 = (@as(u64, fi) % 7) * 8;
+        if (fi < 42) {
+            const rhs: u64 = 0x1234_5678_9abc_def1 ^ (@as(u64, fi) * 0x0101_0101);
+            try exec.invoke(base_inst, @intCast(fi), &.{ addr, rhs }, &base_out, &diag);
+            try exec.invoke(int_inst, @intCast(fi), &.{ addr, rhs }, &int_out, &diag);
+            try std.testing.expectEqual(int_out[0], base_out[0]);
+        } else {
+            // Test both miss and hit (including dirty upper bits on narrow cmpxchg).
+            const cur = std.mem.readInt(u64, int_inst.mems[0].bytes()[@intCast(addr)..][0..8], .little);
+            const dirty_exp = cur ^ 0xffff_ff00_0000_0000;
+            const rep: u64 = 0xfeed_face_cafe_babe;
+            try exec.invoke(base_inst, @intCast(fi), &.{ addr, dirty_exp, rep }, &base_out, &diag);
+            try exec.invoke(int_inst, @intCast(fi), &.{ addr, dirty_exp, rep }, &int_out, &diag);
+            try std.testing.expectEqual(int_out[0], base_out[0]);
+
+            const cur2 = std.mem.readInt(u64, int_inst.mems[0].bytes()[@intCast(addr)..][0..8], .little);
+            try exec.invoke(base_inst, @intCast(fi), &.{ addr, cur2, rep ^ 0x5555 }, &base_out, &diag);
+            try exec.invoke(int_inst, @intCast(fi), &.{ addr, cur2, rep ^ 0x5555 }, &int_out, &diag);
+            try std.testing.expectEqual(int_out[0], base_out[0]);
+        }
+    }
+    try std.testing.expectEqualSlices(u8, int_inst.mems[0].bytes()[0..64], base_inst.mems[0].bytes()[0..64]);
+    const st = base_inst.nativeBaselineStats();
+    try std.testing.expectEqual(@as(usize, 49), st.compiled_functions);
+    try std.testing.expectEqual(@as(usize, 0), st.optimized_functions);
 }

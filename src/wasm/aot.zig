@@ -28,6 +28,22 @@ const observability = @import("../jit/native_observability.zig");
 
 pub const semantics_version: u32 = 1;
 
+/// Stable wire CPU feature bitmask encoded into `CompatibilityKey.cpu_features`
+/// so AOT artifacts can opt into ISA extensions (ARMv8.1-A LSE atomics,
+/// ARMv8.2-A DotProd `SDOT`) and fail closed on hosts lacking them (#499 / #1204).
+pub const CpuFeature = struct {
+    pub const aarch64_lse: u64 = 1 << 0;
+    pub const aarch64_dotprod: u64 = 1 << 1;
+};
+
+/// Returns the `CpuFeature` bitmask supported by the current host CPU.
+pub fn hostCpuFeatures() u64 {
+    var mask: u64 = 0;
+    if (optimize.host_has_lse) mask |= CpuFeature.aarch64_lse;
+    if (optimize.host_has_dotprod) mask |= CpuFeature.aarch64_dotprod;
+    return mask;
+}
+
 const fields_per_func: usize = 11;
 
 pub const CompileOptions = struct {
@@ -191,7 +207,7 @@ fn moduleMem0Usable(mod: *const types.Module) bool {
     if (mod.imported_mems > 0) return false;
     if (mod.mems.len == 0) return false;
     const m0 = mod.mems[0];
-    return m0.address == .i32;
+    return m0.address == .i32 and !m0.shared;
 }
 
 fn funcHasCalls(body: *const types.FuncBody) bool {
@@ -233,14 +249,31 @@ pub fn compileModule(
 
         var maybe_cc: ?baseline.CompiledCode = null;
         if (isa == .aarch64) {
+            const use_lse = (opts.cpu_features & CpuFeature.aarch64_lse) != 0;
+            const use_dotprod = (opts.cpu_features & CpuFeature.aarch64_dotprod) != 0;
             if (opts.enable_optimize) {
-                maybe_cc = optimize.compileAArch64Code(allocator, mod, mem0_usable, def_idx, has_calls) catch |err| switch (err) {
+                maybe_cc = optimize.compileAArch64CodeWithFeatures(
+                    allocator,
+                    mod,
+                    mem0_usable,
+                    def_idx,
+                    has_calls,
+                    use_lse,
+                    use_dotprod,
+                ) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => null,
                 };
             }
             if (maybe_cc == null) {
-                maybe_cc = baseline.compileAArch64Code(allocator, mod, mem0_usable, def_idx, has_calls) catch |err| switch (err) {
+                maybe_cc = baseline.compileAArch64CodeWithLse(
+                    allocator,
+                    mod,
+                    mem0_usable,
+                    def_idx,
+                    has_calls,
+                    use_lse,
+                ) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => null,
                 };
@@ -685,4 +718,117 @@ test "wasm aot: host round-trip zero-compile execution, differential oracle, and
     const acct_after = executable_memory.accountingSnapshot();
     try std.testing.expectEqual(acct_before.live_mappings, acct_after.live_mappings);
     try std.testing.expectEqual(acct_before.live_code_bytes, acct_after.live_code_bytes);
+}
+
+test "wasm aot: AArch64 LSE + DotProd CPU feature propagation and fail-closed gating (#1204)" {
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const alloc = std.testing.allocator;
+
+    const H = struct {
+        fn appendUleb(out: *std.ArrayList(u8), gpa: std.mem.Allocator, val: usize) !void {
+            var v = val;
+            while (true) {
+                var byte: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) byte |= 0x80;
+                try out.append(gpa, byte);
+                if (v == 0) break;
+            }
+        }
+        fn appendSec(out: *std.ArrayList(u8), gpa: std.mem.Allocator, id: u8, payload: []const u8) !void {
+            try out.append(gpa, id);
+            try appendUleb(out, gpa, payload.len);
+            try out.appendSlice(gpa, payload);
+        }
+    };
+
+    var wasm: std.ArrayList(u8) = .empty;
+    defer wasm.deinit(alloc);
+    try wasm.appendSlice(alloc, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    // Type 0: (i32, i32) -> i32 (atomic rmw add); Type 1: (v128, v128, v128) -> v128 (relaxed dot add)
+    try H.appendSec(&wasm, alloc, 1, &.{
+        2,
+        0x60, 2, 0x7f, 0x7f, 1, 0x7f,
+        0x60, 3, 0x7b, 0x7b, 0x7b, 1, 0x7b,
+    });
+    try H.appendSec(&wasm, alloc, 3, &.{ 2, 0, 1 });
+    try H.appendSec(&wasm, alloc, 5, &.{ 1, 0x03, 1, 2 }); // shared memory
+
+    // Body 0: i32.atomic.rmw.add(addr, delta)
+    const b0 = [_]u8{ 0, 0x20, 0, 0x20, 1, 0xfe, 0x1e, 2, 0, 0x0b };
+    // Body 1: i32x4.relaxed_dot_i8x16_i7x16_add_s(a, b, acc) (subop 275 = 0x93, 0x02)
+    const b1 = [_]u8{ 0, 0x20, 0, 0x20, 1, 0x20, 2, 0xfd, 0x93, 0x02, 0x0b };
+    var code_sec: std.ArrayList(u8) = .empty;
+    defer code_sec.deinit(alloc);
+    try code_sec.append(alloc, 2);
+    try H.appendUleb(&code_sec, alloc, b0.len);
+    try code_sec.appendSlice(alloc, &b0);
+    try H.appendUleb(&code_sec, alloc, b1.len);
+    try code_sec.appendSlice(alloc, &b1);
+    try H.appendSec(&wasm, alloc, 10, code_sec.items);
+
+    var diag = types.Diagnostic{};
+    const feats = types.Features{ .threads = true, .fixed_width_simd = true, .relaxed_simd = true };
+    const mod = try decode.decodeWithFeatures(alloc, wasm.items, feats, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    const portable = try compileModule(alloc, mod, .{
+        .target_abi = .darwin_aarch64,
+        .cpu_features = 0,
+        .enable_optimize = true,
+    });
+    defer alloc.free(portable);
+
+    const lse_dotprod = try compileModule(alloc, mod, .{
+        .target_abi = .darwin_aarch64,
+        .cpu_features = CpuFeature.aarch64_lse | CpuFeature.aarch64_dotprod,
+        .enable_optimize = true,
+    });
+    defer alloc.free(lse_dotprod);
+
+    // LSE + SDOT artifact must be strictly smaller than portable LL/SC + SMLAL2 artifact!
+    try std.testing.expect(lse_dotprod.len < portable.len);
+
+    // Live host execution & fail-closed feature gating on AArch64 hosts.
+    const host_abi = backend_contract.TargetAbi.host() orelse return;
+    if (host_abi != .darwin_aarch64 and host_abi != .linux_aarch64) return;
+    const host_feats = hostCpuFeatures();
+
+    const host_feat_bytes = try compileModule(alloc, mod, .{
+        .target_abi = host_abi,
+        .cpu_features = host_feats,
+        .enable_optimize = true,
+    });
+    defer alloc.free(host_feat_bytes);
+
+    const aot_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, aot_inst);
+    const int_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, int_inst);
+    int_inst.enable_native_baseline = false;
+
+    // If host supports LSE or DotProd, loading with host_cpu_features=0 must fail closed!
+    if (host_feats != 0) {
+        try std.testing.expectError(
+            error.CpuFeaturesUnsupported,
+            loadIntoInstance(alloc, aot_inst, host_feat_bytes, 0, .{}),
+        );
+    }
+
+    const rep = try loadIntoInstance(alloc, aot_inst, host_feat_bytes, host_feats, .{});
+    try std.testing.expectEqual(@as(usize, 2), rep.loaded_functions);
+    try std.testing.expectEqual(@as(usize, 2), rep.optimized_functions);
+
+    // Execute atomic rmw add live via AOT-loaded LSE code vs interpreter!
+    var out_aot = [_]u64{0};
+    var out_int = [_]u64{0};
+    try exec.invoke(aot_inst, 0, &.{ 0, 42 }, &out_aot, &diag);
+    try exec.invoke(int_inst, 0, &.{ 0, 42 }, &out_int, &diag);
+    try std.testing.expectEqual(out_int[0], out_aot[0]);
+    try exec.invoke(aot_inst, 0, &.{ 0, 99 }, &out_aot, &diag);
+    try exec.invoke(int_inst, 0, &.{ 0, 99 }, &out_int, &diag);
+    try std.testing.expectEqual(@as(u64, 42), out_aot[0]);
+    try std.testing.expectEqual(out_int[0], out_aot[0]);
 }
