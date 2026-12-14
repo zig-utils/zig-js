@@ -1805,18 +1805,58 @@ const Compiler = struct {
             .br_table => {
                 const bt = instr.imm.br_table;
                 try self.pop64(11); // selector index in w11
-                for (bt.targets, 0..) |target_depth, idx| {
-                    if (idx <= 4095) {
+                if (bt.targets.len <= 8) {
+                    for (bt.targets, 0..) |target_depth, idx| {
                         try self.asm_.compareImmediate32(11, @intCast(idx));
+                        const next_arm = try self.asm_.branchConditionPlaceholder(.ne);
+                        try self.emitBranchToDepth(target_depth);
+                        self.asm_.patchConditionBranch(next_arm, self.asm_.position()) catch return error.CodeTooLarge;
+                    }
+                    try self.emitBranchToDepth(bt.default);
+                } else {
+                    // O(1) PC-relative jump table with O(T) depth-indexed deduplicated stubs (#487 / #493 / #1193).
+                    if (bt.targets.len > 65536) return error.CodeTooLarge;
+                    const len_u32: u32 = @intCast(bt.targets.len);
+                    if (len_u32 <= 4095) {
+                        try self.asm_.compareImmediate32(11, @intCast(len_u32));
                     } else {
-                        try self.asm_.movImmediate64(12, idx);
+                        try self.asm_.movImmediate64(12, len_u32);
                         try self.emitCmp32(11, 12);
                     }
-                    const next_arm = try self.asm_.branchConditionPlaceholder(.ne);
-                    try self.emitBranchToDepth(target_depth);
-                    self.asm_.patchConditionBranch(next_arm, self.asm_.position()) catch return error.CodeTooLarge;
+                    const default_br = try self.asm_.branchConditionPlaceholder(.hs);
+                    // ADR X12, .+16 (points directly at table_base right after BR X12)
+                    try self.emit32(0x1000_0000 | (4 << 5) | 12);
+                    // LDRSW X13, [X12, W11, UXTW #2]
+                    try self.emit32(0xb8a0_5800 | (11 << 16) | (12 << 5) | 13);
+                    try self.asm_.addRegister64(12, 12, 13);
+                    try self.emit32(0xd61f_0000 | (12 << 5)); // BR X12
+
+                    const table_base = self.asm_.position();
+                    const table_bytes = bt.targets.len * 4;
+                    if (table_base + table_bytes > max_code_bytes) return error.CodeTooLarge;
+                    for (0..bt.targets.len) |_| try self.emit32(0);
+
+                    const stub_offsets = try self.allocator.alloc(?usize, self.control.items.len);
+                    defer self.allocator.free(stub_offsets);
+                    @memset(stub_offsets, null);
+
+                    const default_pos = self.asm_.position();
+                    self.asm_.patchConditionBranch(default_br, default_pos) catch return error.CodeTooLarge;
+                    stub_offsets[bt.default] = default_pos;
+                    try self.emitBranchToDepth(bt.default);
+
+                    for (bt.targets, 0..) |target_depth, ti| {
+                        const stub_pos = stub_offsets[target_depth] orelse blk: {
+                            const pos = self.asm_.position();
+                            stub_offsets[target_depth] = pos;
+                            try self.emitBranchToDepth(target_depth);
+                            break :blk pos;
+                        };
+                        const rel_bytes: isize = @as(isize, @intCast(stub_pos)) - @as(isize, @intCast(table_base));
+                        const rel_i32 = std.math.cast(i32, rel_bytes) orelse return error.CodeTooLarge;
+                        std.mem.writeInt(i32, self.asm_.buffer[table_base + ti * 4 ..][0..4], rel_i32, .little);
+                    }
                 }
-                try self.emitBranchToDepth(bt.default);
                 self.currentFrame().is_unreachable = true;
             },
             .return_ => {

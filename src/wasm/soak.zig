@@ -168,6 +168,26 @@ test "wasm adversarial complexity: linear scaling across chain length, nested bl
         }
         // 4096 entries * 4 bytes/entry = 16,384 B + small O(1) prologue/stubs (< 20 KiB total!).
         try std.testing.expect(table_code_bytes[2] < 20 * 1024);
+
+        // Also verify AArch64 baseline tier (enable_native_optimize = false) uses O(1) jump table (#1193).
+        const base_wasm = try buildBrTableModule(alloc, 4096);
+        defer alloc.free(base_wasm);
+        const base_mod = try decode.decode(alloc, base_wasm, &diag);
+        defer decode.destroyModule(alloc, base_mod);
+        try validate.validate(base_mod, &diag);
+
+        const base_inst = try exec.instantiate(alloc, base_mod, .{}, &diag);
+        defer exec.destroyInstance(alloc, base_inst);
+        base_inst.enable_native_baseline = true;
+        base_inst.enable_native_optimize = false;
+        var base_out = [_]u64{0};
+        try exec.invoke(base_inst, 0, &.{4095}, &base_out, &diag);
+        try std.testing.expectEqual(@as(u64, (4095 % 4) + 1), base_out[0]);
+        try exec.invoke(base_inst, 0, &.{5000}, &base_out, &diag);
+        try std.testing.expectEqual(@as(u64, 4), base_out[0]);
+        const bst = base_inst.nativeBaselineStats();
+        try std.testing.expectEqual(@as(usize, 0), bst.optimized_functions);
+        try std.testing.expect(bst.code_bytes < 20 * 1024);
     }
 
     // 4. Cross-ABI x86-64 O(1) br_table jump-table scaling (4096 targets < 20 KiB on all 3 ABIs, #1192).

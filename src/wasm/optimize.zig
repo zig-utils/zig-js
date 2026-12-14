@@ -1667,27 +1667,20 @@ const OptCompiler = struct {
                     if (table_base + table_bytes > max_code_bytes) return error.CodeTooLarge;
                     for (0..bt.targets.len) |_| try self.emit32(0);
 
-                    // Emit default stub first and deduplicate distinct target depths.
-                    const StubEntry = struct { depth: u32, pos: usize };
-                    var stubs: std.ArrayListUnmanaged(StubEntry) = .empty;
-                    defer stubs.deinit(self.allocator);
+                    // Emit default stub first and deduplicate distinct target depths in O(T).
+                    const stub_offsets = try self.allocator.alloc(?usize, self.control.items.len);
+                    defer self.allocator.free(stub_offsets);
+                    @memset(stub_offsets, null);
 
                     const default_pos = self.asm_.position();
                     self.asm_.patchConditionBranch(default_br, default_pos) catch return error.CodeTooLarge;
-                    try stubs.append(self.allocator, .{ .depth = bt.default, .pos = default_pos });
+                    stub_offsets[bt.default] = default_pos;
                     try self.emitBranchValuesAndJump(bt.default);
 
                     for (bt.targets, 0..) |label_depth, ti| {
-                        var found_pos: ?usize = null;
-                        for (stubs.items) |s| {
-                            if (s.depth == label_depth) {
-                                found_pos = s.pos;
-                                break;
-                            }
-                        }
-                        const stub_pos = found_pos orelse blk: {
+                        const stub_pos = stub_offsets[label_depth] orelse blk: {
                             const pos = self.asm_.position();
-                            try stubs.append(self.allocator, .{ .depth = label_depth, .pos = pos });
+                            stub_offsets[label_depth] = pos;
                             try self.emitBranchValuesAndJump(label_depth);
                             break :blk pos;
                         };
