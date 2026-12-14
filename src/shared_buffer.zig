@@ -28,6 +28,7 @@ const std = @import("std");
 /// naturally aligned for its size).
 const global_alloc = std.heap.page_allocator;
 const retain_list_reserve_granularity: usize = 64;
+const retain_list_index_threshold: usize = 32;
 
 pub const SharedBufferStorage = struct {
     /// The reserved slab: `capacity` bytes, zero-initialized, fixed address.
@@ -159,9 +160,21 @@ pub const SharedBufferStorage = struct {
 /// per-object destructors). Owned by `Context` (and by each agent realm);
 /// the interpreter reaches it the same way it reaches the microtask queue.
 pub const RetainList = struct {
+    const no_slot: u32 = std.math.maxInt(u32);
+    const SlotLink = struct {
+        prev: u32 = no_slot,
+        next: u32 = no_slot,
+    };
+
     gpa: std.mem.Allocator,
     lock: std.atomic.Mutex = .unlocked,
     items: std.ArrayListUnmanaged(*SharedBufferStorage) = .empty,
+    /// Lazily promoted O(1) index (`storage -> head slot in items`) plus
+    /// intrusive doubly-linked duplicate chains once `items.items.len >= 32`,
+    /// keeping GC sweep `releaseTracked` O(1) instead of O(N) (#493 / #1236).
+    indexed: bool = false,
+    index: std.AutoHashMapUnmanaged(*SharedBufferStorage, u32) = .empty,
+    links: std.ArrayListUnmanaged(SlotLink) = .empty,
 
     fn lockList(self: *RetainList) void {
         var spins: usize = 0;
@@ -185,16 +198,82 @@ pub const RetainList = struct {
         try self.items.ensureTotalCapacity(self.gpa, self.items.items.len + extra);
     }
 
+    fn promoteIndexLocked(self: *RetainList) error{OutOfMemory}!void {
+        if (self.indexed) return;
+        const count = self.items.items.len;
+        if (count >= no_slot) return;
+        var map: std.AutoHashMapUnmanaged(*SharedBufferStorage, u32) = .empty;
+        errdefer map.deinit(self.gpa);
+        var links: std.ArrayListUnmanaged(SlotLink) = .empty;
+        errdefer links.deinit(self.gpa);
+        try map.ensureTotalCapacity(self.gpa, @intCast(count));
+        try links.ensureTotalCapacity(self.gpa, self.items.capacity);
+        links.items.len = count;
+        for (self.items.items, 0..) |s, slot_usize| {
+            const slot: u32 = @intCast(slot_usize);
+            const gop = map.getOrPutAssumeCapacity(s);
+            if (gop.found_existing) {
+                const old_head = gop.value_ptr.*;
+                links.items[slot] = .{ .prev = no_slot, .next = old_head };
+                links.items[old_head].prev = slot;
+                gop.value_ptr.* = slot;
+            } else {
+                links.items[slot] = .{};
+                gop.value_ptr.* = slot;
+            }
+        }
+        self.index = map;
+        self.links = links;
+        self.indexed = true;
+    }
+
+    fn linkNewSlotLocked(self: *RetainList, s: *SharedBufferStorage, slot: u32) void {
+        const gop = self.index.getOrPutAssumeCapacity(s);
+        if (gop.found_existing) {
+            const old_head = gop.value_ptr.*;
+            self.links.appendAssumeCapacity(.{ .prev = no_slot, .next = old_head });
+            self.links.items[old_head].prev = slot;
+            gop.value_ptr.* = slot;
+        } else {
+            self.links.appendAssumeCapacity(.{});
+            gop.value_ptr.* = slot;
+        }
+    }
+
     /// Record a reference owned by this realm. On OOM the reference is
     /// released immediately and the error propagated.
     pub fn track(self: *RetainList, s: *SharedBufferStorage) error{OutOfMemory}!void {
         self.lockList();
         defer self.unlockList();
+        if (self.indexed) {
+            if (self.items.items.len >= no_slot) {
+                s.release();
+                return error.OutOfMemory;
+            }
+            const reserve_ok = blk: {
+                self.ensureCapacityLocked(1) catch break :blk false;
+                self.links.ensureUnusedCapacity(self.gpa, 1) catch break :blk false;
+                self.index.ensureUnusedCapacity(self.gpa, 1) catch break :blk false;
+                break :blk true;
+            };
+            if (!reserve_ok) {
+                s.release();
+                return error.OutOfMemory;
+            }
+            const slot: u32 = @intCast(self.items.items.len);
+            self.items.appendAssumeCapacity(s);
+            self.linkNewSlotLocked(s, slot);
+            return;
+        }
         self.ensureCapacityLocked(1) catch |err| {
             s.release();
             return err;
         };
         self.items.appendAssumeCapacity(s);
+        if (self.items.items.len >= retain_list_index_threshold) {
+            // Best-effort promotion: on transient OOM linear fallback stays exact.
+            self.promoteIndexLocked() catch {};
+        }
     }
 
     /// Release exactly one realm-owned reference. Multiple wrappers may point
@@ -203,6 +282,37 @@ pub const RetainList = struct {
     pub fn releaseTracked(self: *RetainList, s: *SharedBufferStorage) bool {
         self.lockList();
         defer self.unlockList();
+        if (self.indexed) {
+            const entry = self.index.getEntry(s) orelse return false;
+            const slot: usize = entry.value_ptr.*;
+            std.debug.assert(self.items.items[slot] == s);
+            const next = self.links.items[slot].next;
+            if (next == no_slot) {
+                self.index.removeByPtr(entry.key_ptr);
+            } else {
+                self.links.items[next].prev = no_slot;
+                entry.value_ptr.* = next;
+            }
+            const last = self.items.items.len - 1;
+            if (slot != last) {
+                const moved = self.items.items[last];
+                const moved_link = self.links.items[last];
+                self.items.items[slot] = moved;
+                self.links.items[slot] = moved_link;
+                if (moved_link.prev != no_slot) {
+                    self.links.items[moved_link.prev].next = @intCast(slot);
+                } else {
+                    self.index.getPtr(moved).?.* = @intCast(slot);
+                }
+                if (moved_link.next != no_slot) {
+                    self.links.items[moved_link.next].prev = @intCast(slot);
+                }
+            }
+            self.items.items.len = last;
+            self.links.items.len = last;
+            s.release();
+            return true;
+        }
         for (self.items.items, 0..) |tracked, i| {
             if (tracked == s) {
                 _ = self.items.swapRemove(i);
@@ -216,6 +326,11 @@ pub const RetainList = struct {
     pub fn deinit(self: *RetainList) void {
         self.lockList();
         defer self.unlockList();
+        if (self.indexed) {
+            self.index.deinit(self.gpa);
+            self.links.deinit(self.gpa);
+            self.indexed = false;
+        }
         for (self.items.items) |s| s.release();
         self.items.deinit(self.gpa);
     }
@@ -307,4 +422,122 @@ test "SharedBufferStorage retain refuses refcount overflow" {
     try std.testing.expect(s.tryRetain() == null);
     try std.testing.expectEqual(std.math.maxInt(usize), s.refcount.load(.acquire));
     s.refcount.store(1, .release);
+}
+
+test "RetainList lazy O(1) index handles duplicates, swapRemove edge cases, and OOM (#1236)" {
+    const a = std.testing.allocator;
+    var storages: [40]*SharedBufferStorage = undefined;
+    for (&storages) |*slot| slot.* = try SharedBufferStorage.create(16, null);
+    defer for (storages) |s| s.release();
+
+    var list = RetainList{ .gpa = a };
+    defer list.deinit();
+
+    // Below threshold (< 32): no hash index allocated.
+    for (0..retain_list_index_threshold - 1) |i| {
+        try list.track(storages[i].retain());
+    }
+    try std.testing.expect(!list.indexed);
+
+    // Crossing threshold promotes lazily; also track duplicate references to storages[0] & storages[5].
+    for (retain_list_index_threshold - 1..storages.len) |i| {
+        try list.track(storages[i].retain());
+    }
+    try std.testing.expect(list.indexed);
+    try list.track(storages[0].retain());
+    try list.track(storages[0].retain());
+    try list.track(storages[5].retain());
+    try std.testing.expectEqual(@as(usize, 43), list.items.items.len);
+    try std.testing.expectEqual(@as(usize, 4), storages[0].retainCount());
+    try std.testing.expectEqual(@as(usize, 3), storages[5].retainCount());
+
+    // Release storages[0] three times (including when its duplicate sits at `last`),
+    // then verify a 4th release returns false and refcount returns to 1 (test owner).
+    try std.testing.expect(list.releaseTracked(storages[0]));
+    try std.testing.expect(list.releaseTracked(storages[0]));
+    try std.testing.expect(list.releaseTracked(storages[0]));
+    try std.testing.expect(!list.releaseTracked(storages[0]));
+    try std.testing.expectEqual(@as(usize, 1), storages[0].retainCount());
+
+    // Release remaining storages in alternating front/back order to hammer swapRemove link updates.
+    for (1..storages.len) |i| {
+        const idx = if ((i & 1) == 0) i else storages.len - i;
+        _ = list.releaseTracked(storages[idx]);
+    }
+    // Release any remaining duplicates + odd-index misses cleanly.
+    for (1..storages.len) |i| {
+        while (list.releaseTracked(storages[i])) {}
+        try std.testing.expectEqual(@as(usize, 1), storages[i].retainCount());
+    }
+    try std.testing.expectEqual(@as(usize, 0), list.items.items.len);
+    try std.testing.expectEqual(@as(usize, 0), list.index.count());
+
+    // Re-tracking after draining works cleanly.
+    try list.track(storages[0].retain());
+    try std.testing.expectEqual(@as(usize, 1), list.items.items.len);
+    try std.testing.expect(list.releaseTracked(storages[0]));
+
+    // OOM safety:
+    // (a) OOM during best-effort promotion falls back cleanly to linear scan without leaking.
+    {
+        var failing = std.testing.FailingAllocator.init(a, .{});
+        var rl = RetainList{ .gpa = failing.allocator() };
+        defer rl.deinit();
+        for (0..retain_list_index_threshold - 1) |i| try rl.track(storages[i].retain());
+        failing.fail_index = failing.alloc_index; // fail first promotion alloc
+        try rl.track(storages[retain_list_index_threshold - 1].retain());
+        try std.testing.expect(!rl.indexed);
+        try std.testing.expectEqual(retain_list_index_threshold, rl.items.items.len);
+        for (0..retain_list_index_threshold) |i| try std.testing.expect(rl.releaseTracked(storages[i]));
+    }
+    // (b) OOM after promotion fails atomically: releases `s`, keeps state consistent, leaks 0 bytes.
+    {
+        var failing = std.testing.FailingAllocator.init(a, .{});
+        var rl = RetainList{ .gpa = failing.allocator() };
+        defer rl.deinit();
+        for (storages) |s| try rl.track(s.retain());
+        try std.testing.expect(rl.indexed);
+        // Trigger index/items growth beyond current capacity with failing allocator.
+        failing.fail_index = failing.alloc_index;
+        var saw_oom = false;
+        for (0..256) |k| {
+            rl.track(storages[k % storages.len].retain()) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                saw_oom = true;
+                break;
+            };
+        }
+        try std.testing.expect(saw_oom);
+    }
+    for (storages) |s| try std.testing.expectEqual(@as(usize, 1), s.retainCount());
+}
+
+test "RetainList concurrent indexed track and releaseTracked are race-free (#1236)" {
+    const a = std.testing.allocator;
+    var storages: [48]*SharedBufferStorage = undefined;
+    for (&storages) |*slot| slot.* = try SharedBufferStorage.create(16, null);
+    defer for (storages) |s| s.release();
+
+    var list = RetainList{ .gpa = a };
+    defer list.deinit();
+
+    const Worker = struct {
+        fn run(rl: *RetainList, slice: []const *SharedBufferStorage) void {
+            for (0..8) |_| {
+                for (slice) |s| rl.track(s.retain()) catch return;
+                var i: usize = slice.len;
+                while (i > 0) {
+                    i -= 1;
+                    _ = rl.releaseTracked(slice[i]);
+                }
+            }
+        }
+    };
+    var threads: [4]std.Thread = undefined;
+    for (&threads, 0..) |*t, tid| {
+        t.* = try std.Thread.spawn(.{}, Worker.run, .{ &list, storages[tid * 12 .. (tid + 1) * 12] });
+    }
+    for (&threads) |*t| t.join();
+    try std.testing.expectEqual(@as(usize, 0), list.items.items.len);
+    for (storages) |s| try std.testing.expectEqual(@as(usize, 1), s.retainCount());
 }
