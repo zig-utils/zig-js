@@ -345,6 +345,13 @@ pub const Token = struct {
     has_bigint_text: bool = false,
     /// True when an IdentifierName token contained at least one `\u` escape.
     escaped_identifier: bool = false,
+    /// True when at least one ECMAScript LineTerminator appeared in the trivia
+    /// immediately preceding this token (including inside a `/* ... */` comment).
+    line_terminator_before: bool = false,
+
+    comptime {
+        std.debug.assert(@sizeOf(Token) == 56);
+    }
 
     pub inline fn numberValue(self: Token) f64 {
         return @bitCast(self.extra_lo);
@@ -1166,6 +1173,7 @@ pub const Lexer = struct {
         // comment once a fresh line terminator (set in skipTrivia) precedes it.
         self.at_line_start = false;
         t.end = self.i;
+        t.line_terminator_before = self.line_terminator_before_token;
         if (self.template_brace_depths.items.len != 0) {
             const depth = &self.template_brace_depths.items[self.template_brace_depths.items.len - 1];
             if (t.kind == .lbrace) {
@@ -1252,8 +1260,12 @@ pub const Lexer = struct {
     pub fn reinterpretSlashAsRegex(self: *Lexer, slash: Token) LexError!Token {
         std.debug.assert(slash.kind == .slash or slash.kind == .slash_eq);
         std.debug.assert(self.i == slash.end);
+        const had_lt = slash.line_terminator_before;
         self.i = slash.pos;
-        return self.nextWithGoal(.regexp);
+        var t = try self.nextWithGoal(.regexp);
+        t.line_terminator_before = had_lt;
+        self.line_terminator_before_token = had_lt;
+        return t;
     }
 
     /// True when a `/` here begins a regex literal rather than division — i.e.
@@ -3511,4 +3523,35 @@ test "lexer Clinger float and hex fast paths match exact IEEE-754 and diagnostic
         try std.testing.expectError(case.err, lx.next());
         try std.testing.expectEqual(case.reason, lx.last_error_reason);
     }
+}
+
+test "lexer caches exact line_terminator_before across all line terminators, comments, and regex reinterpretation (#1211)" {
+    try std.testing.expectEqual(@as(usize, 56), @sizeOf(Token));
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const src = "a b\nc\rd\r\ne/*same*/f/*\n*/g//cmt\nh\u{2028}i\u{2029}j\n/re/g";
+    var lx = Lexer.init(arena.allocator(), src);
+    const expected = [_]struct { text: []const u8, lt: bool }{
+        .{ .text = "a", .lt = false },
+        .{ .text = "b", .lt = false },
+        .{ .text = "c", .lt = true },
+        .{ .text = "d", .lt = true },
+        .{ .text = "e", .lt = true },
+        .{ .text = "f", .lt = false },
+        .{ .text = "g", .lt = true },
+        .{ .text = "h", .lt = true },
+        .{ .text = "i", .lt = true },
+        .{ .text = "j", .lt = true },
+    };
+    for (expected) |exp| {
+        const tok_item = try lx.nextWithGoal(.div);
+        try std.testing.expectEqualStrings(exp.text, tok_item.text);
+        try std.testing.expectEqual(exp.lt, tok_item.line_terminator_before);
+    }
+    const slash = try lx.nextWithGoal(.div);
+    try std.testing.expectEqual(TokenKind.slash, slash.kind);
+    try std.testing.expect(slash.line_terminator_before);
+    const re = try lx.reinterpretSlashAsRegex(slash);
+    try std.testing.expectEqual(TokenKind.regex, re.kind);
+    try std.testing.expect(re.line_terminator_before);
 }

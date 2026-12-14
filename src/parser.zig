@@ -559,10 +559,22 @@ const binding_keyword_entries = .{
     .{ "protected", strict_only },     .{ "public", strict_only },
     .{ "static", strict_only },
 };
-const binding_keyword_classes = std.StaticStringMap(BindingKeywordClass).initComptime(binding_keyword_entries);
+const binding_keyword_by_tag: [256]BindingKeywordClass = blk: {
+    var table: [256]BindingKeywordClass = @splat(.{});
+    for (binding_keyword_entries) |entry| {
+        const kw = lex.classifyKeyword(entry[0]);
+        if (kw == .none) @compileError("binding_keyword_entries word missing from lex.Keyword: " ++ entry[0]);
+        table[@intFromEnum(kw)] = entry[1];
+    }
+    break :blk table;
+};
+
+inline fn bindingKeywordClassForTag(kw: lex.Keyword) BindingKeywordClass {
+    return binding_keyword_by_tag[@intFromEnum(kw)];
+}
 
 inline fn bindingKeywordClass(text: []const u8) BindingKeywordClass {
-    return binding_keyword_classes.get(text) orelse .{};
+    return bindingKeywordClassForTag(lex.classifyKeyword(text));
 }
 
 const SecureStringHashContext = struct {
@@ -1243,6 +1255,30 @@ pub const Parser = struct {
     /// slash-free source keeps the eager lexer's tight linear loop instead of
     /// paying a parser/allocator round trip per token.
     fn fillTokenRun(self: *Parser, first_goal: lex.LexicalGoal) void {
+        if (self.adoption == null) {
+            if (self.lex_error != null) return;
+            if (self.tokens.items.len != 0 and self.tokens.items[self.tokens.items.len - 1].kind == .eof) return;
+            var goal = first_goal;
+            while (true) {
+                const token = self.lexer.nextWithGoal(goal) catch |err| {
+                    self.lex_error = err;
+                    self.lex_error_offset = self.lexer.errorOffset();
+                    break;
+                };
+                self.tokens.append(self.token_allocator, token) catch {
+                    self.lex_error = error.OutOfMemory;
+                    self.lex_error_offset = token.pos;
+                    break;
+                };
+                switch (token.kind) {
+                    .eof, .slash, .slash_eq => break,
+                    else => goal = .div,
+                }
+            }
+            if (self.pos < self.tokens.items.len) self.current_token = &self.tokens.items[self.pos];
+            self.html_comment_offset = self.lexer.htmlCommentOffset();
+            return;
+        }
         self.appendNextToken(first_goal);
         scan: while (self.lex_error == null and self.tokens.items.len != 0) {
             switch (self.tokens.items[self.tokens.items.len - 1].kind) {
@@ -1290,25 +1326,16 @@ pub const Parser = struct {
         }
         return self.current_token.*;
     }
-    fn containsLineTerminator(bytes: []const u8) bool {
-        if (std.mem.indexOfScalar(u8, bytes, '\n') != null) return true;
-        if (std.mem.indexOfScalar(u8, bytes, '\r') != null) return true;
-        var i: usize = 0;
-        while (i + 2 < bytes.len) : (i += 1) {
-            if (bytes[i] == 0xe2 and bytes[i + 1] == 0x80 and
-                (bytes[i + 2] == 0xa8 or bytes[i + 2] == 0xa9))
-                return true;
+    inline fn hasLineTerminatorBefore(self: *Parser, ahead: usize) bool {
+        if (ahead == 0) {
+            if (self.pos == 0 or self.pos >= self.tokens.items.len) return false;
+            return self.current_token.line_terminator_before;
         }
-        return false;
-    }
-
-    fn hasLineTerminatorBefore(self: *Parser, ahead: usize) bool {
         const idx = self.pos + ahead;
         if (idx == 0) return false;
         const current = self.tokenAt(idx);
         if (idx >= self.tokens.items.len) return false;
-        const gap = self.source[self.tokenAt(idx - 1).end..current.pos];
-        return containsLineTerminator(gap);
+        return current.line_terminator_before;
     }
 
     fn fail(self: *Parser, err: ParseError) ParseError {
@@ -1556,14 +1583,51 @@ pub const Parser = struct {
 
         var location = self.statement_location_cursor;
         var cursor = location.byte_offset;
+        const src = self.source;
+        const Vec = @Vector(16, u8);
+        const lfs: Vec = @splat('\n');
+        const crs: Vec = @splat('\r');
+        const high_bit: Vec = @splat(0x80);
+        const zero: Vec = @splat(0);
         while (cursor < offset) {
-            if (lex.lineTerminatorLen(self.source, cursor)) |len| {
-                // A token cannot start inside a multi-byte line terminator. Keep
-                // that lexer/parser contract executable in release builds.
+            if (cursor + 16 <= offset) {
+                const chunk: Vec = src[cursor..][0..16].*;
+                const stop = (chunk == lfs) | (chunk == crs) | ((chunk & high_bit) != zero);
+                const mask: u16 = @bitCast(stop);
+                if (mask == 0) {
+                    cursor += 16;
+                    location.column += 16;
+                    continue;
+                }
+                const run: usize = @ctz(mask);
+                if (run != 0) {
+                    cursor += run;
+                    location.column += @intCast(run);
+                }
+            }
+            const c = src[cursor];
+            if (c == '\n') {
+                cursor += 1;
+                location.line += 1;
+                location.column = 1;
+            } else if (c == '\r') {
+                const len: usize = if (cursor + 1 < src.len and src[cursor + 1] == '\n') 2 else 1;
                 if (len > offset - cursor) return self.fail(ParseError.UnexpectedToken);
                 cursor += len;
                 location.line += 1;
                 location.column = 1;
+            } else if (c >= 0x80) {
+                if (lex.lineTerminatorLen(src, cursor)) |len| {
+                    // A token cannot start inside a multi-byte line terminator. Keep
+                    // that lexer/parser contract executable in release builds.
+                    if (len > offset - cursor) return self.fail(ParseError.UnexpectedToken);
+                    cursor += len;
+                    location.line += 1;
+                    location.column = 1;
+                } else {
+                    cursor += 1;
+                    location.column += 1;
+                }
             } else {
                 cursor += 1;
                 location.column += 1;
@@ -1633,7 +1697,9 @@ pub const Parser = struct {
         if (!self.match(kind)) return self.failWithTokenReason(reason);
     }
 
-    fn isKeyword(t: Token, word: []const u8) bool {
+    inline fn isKeyword(t: Token, comptime word: []const u8) bool {
+        const kw = comptime lex.classifyKeyword(word);
+        if (kw != .none) return t.kind == .identifier and t.keyword == kw;
         return t.kind == .identifier and std.mem.eql(u8, t.text, word);
     }
 
@@ -1641,15 +1707,15 @@ pub const Parser = struct {
     /// A contextual keyword written with a Unicode escape (`from`) is never
     /// the keyword — it is an ordinary identifier — so an escaped form never
     /// matches (e.g. `import {} from "x"` is a SyntaxError).
-    fn isContextual(self: *Parser, word: []const u8) bool {
+    inline fn isContextual(self: *Parser, comptime word: []const u8) bool {
         return !self.cur().escaped_identifier and isKeyword(self.cur(), word);
     }
     /// Alias of `isContextual` for readability at peek sites.
-    fn checkContextual(self: *Parser, word: []const u8) bool {
+    inline fn checkContextual(self: *Parser, comptime word: []const u8) bool {
         return self.isContextual(word);
     }
     /// Consume a contextual keyword `word` or fail.
-    fn expectContextual(self: *Parser, word: []const u8) ParseError!void {
+    fn expectContextual(self: *Parser, comptime word: []const u8) ParseError!void {
         if (!self.isContextual(word)) return self.fail(ParseError.UnexpectedToken);
         _ = self.advance();
     }
@@ -1662,7 +1728,7 @@ pub const Parser = struct {
     /// A label after `break`/`continue` on the same logical line.
     fn optionalLabel(self: *Parser) ?[]const u8 {
         if (self.hasLineTerminatorBefore(0)) return null;
-        if (self.check(.identifier) and !self.isForbiddenLabelName(self.cur().text)) {
+        if (self.check(.identifier) and !self.isForbiddenLabelTag(self.cur().keyword)) {
             return self.advance().text;
         }
         return null;
@@ -1728,7 +1794,7 @@ pub const Parser = struct {
             .@"while", .do, .@"for" => return true,
             else => {},
         }
-        return self.peekKind(1) == .colon and !self.isForbiddenLabelName(t.text);
+        return self.peekKind(1) == .colon and !self.isForbiddenLabelTag(t.keyword);
     }
 
     /// Keywords that can NEVER be a binding identifier, in any mode (the
@@ -1748,20 +1814,30 @@ pub const Parser = struct {
         return bindingKeywordClass(text).strict_reserved;
     }
 
+    inline fn isForbiddenBindingTag(self: *const Parser, kw: lex.Keyword) bool {
+        if (kw == .none) return false;
+        const cls = bindingKeywordClassForTag(kw);
+        return cls.always_reserved or
+            ((self.module or self.in_async) and kw == .await) or
+            (self.in_generator and kw == .yield) or
+            (self.strict and (cls.strict_reserved or kw == .eval or kw == .arguments));
+    }
+
     fn isForbiddenBindingName(self: *Parser, text: []const u8) bool {
-        const keyword = bindingKeywordClass(text);
-        return keyword.always_reserved or
-            ((self.module or self.in_async) and std.mem.eql(u8, text, "await")) or
-            (self.in_generator and std.mem.eql(u8, text, "yield")) or
-            (self.strict and (keyword.strict_reserved or isEvalOrArguments(text)));
+        return self.isForbiddenBindingTag(lex.classifyKeyword(text));
+    }
+
+    inline fn isForbiddenLabelTag(self: *const Parser, kw: lex.Keyword) bool {
+        if (kw == .none) return false;
+        const cls = bindingKeywordClassForTag(kw);
+        return cls.always_reserved or
+            ((self.module or self.in_async) and kw == .await) or
+            (self.in_generator and kw == .yield) or
+            (self.strict and cls.strict_reserved);
     }
 
     fn isForbiddenLabelName(self: *Parser, text: []const u8) bool {
-        const keyword = bindingKeywordClass(text);
-        return keyword.always_reserved or
-            ((self.module or self.in_async) and std.mem.eql(u8, text, "await")) or
-            (self.in_generator and std.mem.eql(u8, text, "yield")) or
-            (self.strict and keyword.strict_reserved);
+        return self.isForbiddenLabelTag(lex.classifyKeyword(text));
     }
 
     fn isEscapedReservedWord(self: *Parser, t: Token) bool {
@@ -1783,9 +1859,9 @@ pub const Parser = struct {
             // is a declaration — not `let` the identifier followed by an operator
             // keyword (`let in x`, `let instanceof X`), which stays an expression.
             .identifier => blk: {
-                const t1 = self.tokenAt(self.pos + 1).text;
-                break :blk !isReservedWord(t1) or std.mem.eql(u8, t1, "let") or
-                    std.mem.eql(u8, t1, "yield") or std.mem.eql(u8, t1, "await");
+                const kw1 = self.tokenAt(self.pos + 1).keyword;
+                break :blk !bindingKeywordClassForTag(kw1).grammar_reserved or
+                    kw1 == .let or kw1 == .yield or kw1 == .await;
             },
             else => false,
         };
@@ -4814,9 +4890,9 @@ pub const Parser = struct {
 
     /// True if the token `ahead` of the cursor is an identifier with text `word`
     /// (i.e. one of the contextual keywords the lexer emits as identifiers).
-    fn peekIsKeyword(self: *Parser, ahead: usize, word: []const u8) bool {
+    inline fn peekIsKeyword(self: *Parser, ahead: usize, comptime word: []const u8) bool {
         const t = self.tokenAt(self.pos + ahead);
-        return t.kind == .identifier and std.mem.eql(u8, t.text, word);
+        return isKeyword(t, word);
     }
 
     /// True when an `async` modifier begins a method/property: `async name(...)`,
@@ -6781,9 +6857,10 @@ pub const Parser = struct {
     fn asyncArrowAwaitReportsOperand(token: Token) bool {
         return switch (token.kind) {
             .plus, .minus, .bang, .tilde, .lparen => false,
-            .identifier => !std.mem.eql(u8, token.text, "delete") and
-                !std.mem.eql(u8, token.text, "void") and
-                !std.mem.eql(u8, token.text, "typeof"),
+            .identifier => switch (token.keyword) {
+                .delete, .void, .typeof => false,
+                else => true,
+            },
             else => true,
         };
     }
