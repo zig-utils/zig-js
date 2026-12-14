@@ -3098,7 +3098,12 @@ pub fn jsonStringify(ctx: *anyopaque, this: Value, args: []const Value) HostErro
     // fallback remains exact for wide objects, deletion histories, and accessors.
     var key_snapshot_storage: [4096]u8 align(@alignOf(usize)) = undefined;
     var key_snapshot_backing = JsonSnapshotBacking.init(&key_snapshot_storage, temporary_allocator);
-    var key_snapshot_arena: ?std.heap.ArenaAllocator = if (temporary_allocator.ptr == a.ptr and temporary_allocator.vtable == a.vtable)
+    const allocators_equal = temporary_allocator.vtable == a.vtable and
+        (temporary_allocator.vtable == std.heap.smp_allocator.vtable or
+            temporary_allocator.vtable == std.heap.page_allocator.vtable or
+            (@import("builtin").link_libc and temporary_allocator.vtable == std.heap.c_allocator.vtable) or
+            temporary_allocator.ptr == a.ptr);
+    var key_snapshot_arena: ?std.heap.ArenaAllocator = if (allocators_equal)
         null
     else
         std.heap.ArenaAllocator.init(key_snapshot_backing.allocator());

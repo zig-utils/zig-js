@@ -5870,6 +5870,14 @@ fn allocManagedString(
     return finishManagedString(heap, bytes);
 }
 
+fn allocatorsEqual(a: std.mem.Allocator, b: std.mem.Allocator) bool {
+    if (a.vtable != b.vtable) return false;
+    if (a.vtable == std.heap.smp_allocator.vtable) return true;
+    if (a.vtable == std.heap.page_allocator.vtable) return true;
+    if (builtin.link_libc and a.vtable == std.heap.c_allocator.vtable) return true;
+    return a.ptr == b.ptr;
+}
+
 fn allocManagedStringOwned(
     raw: *anyopaque,
     source_allocator: std.mem.Allocator,
@@ -5878,8 +5886,7 @@ fn allocManagedStringOwned(
     const heap: *Heap = @ptrCast(@alignCast(raw));
     const realm = active_realm_context orelse heap.ctx.context;
     const target_allocator = realm.gpa;
-    if (source_allocator.ptr == target_allocator.ptr and
-        source_allocator.vtable == target_allocator.vtable and
+    if (allocatorsEqual(source_allocator, target_allocator) and
         std.mem.indexOfScalar(u8, source, 0xED) == null)
     {
         return finishManagedString(heap, source);

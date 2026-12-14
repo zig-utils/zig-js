@@ -1197,6 +1197,17 @@ pub const NativePcMapMetadata = struct {
     }
 };
 
+/// Compare two allocators without reading `.ptr` on stateless global stdlib
+/// allocators (`smp_allocator`, `page_allocator`, `c_allocator`), whose `.ptr`
+/// is initialized to `undefined` (#1266).
+pub fn allocatorsEqual(a: std.mem.Allocator, b: std.mem.Allocator) bool {
+    if (a.vtable != b.vtable) return false;
+    if (a.vtable == std.heap.smp_allocator.vtable) return true;
+    if (a.vtable == std.heap.page_allocator.vtable) return true;
+    if (builtin.link_libc and a.vtable == std.heap.c_allocator.vtable) return true;
+    return a.ptr == b.ptr;
+}
+
 /// Compilation-local builder for sorted PC-change rows. Callers leave it
 /// disabled unless the owning Context opted into native observability.
 pub const NativePcMapBuilder = struct {
@@ -1250,8 +1261,7 @@ pub const NativePcMapBuilder = struct {
         if (!self.enabled or self.entries.items.len == 0) return null;
         const metadata = try persistent_allocator.create(NativePcMapMetadata);
         errdefer persistent_allocator.destroy(metadata);
-        const entries = if (self.allocator.ptr == persistent_allocator.ptr and
-            self.allocator.vtable == persistent_allocator.vtable)
+        const entries = if (allocatorsEqual(self.allocator, persistent_allocator))
             try self.entries.toOwnedSlice(self.allocator)
         else
             try persistent_allocator.dupe(native_observability.PcLocation, self.entries.items);
@@ -3780,4 +3790,39 @@ test "CodeMemory publishes and executes native code" {
     const NativeFn = *const fn () callconv(.c) u32;
     const entry: NativeFn = @ptrCast(@alignCast(memory.executableBytes().ptr));
     try std.testing.expectEqual(@as(u32, 42), entry());
+}
+
+test "NativePcMapBuilder.finishWithAllocator handles stateless allocators without UB (#1266)" {
+    // Stateful builder -> stateless persistent allocator (`smp_allocator`).
+    {
+        var builder = NativePcMapBuilder.init(std.testing.allocator, true);
+        defer builder.deinit();
+        try builder.mark(0, null);
+        try builder.mark(16, 4);
+        try builder.mark(32, 8);
+        const meta = (try builder.finishWithAllocator(std.heap.smp_allocator)) orelse
+            return error.TestUnexpectedResult;
+        defer meta.destroy();
+        try std.testing.expectEqual(@as(usize, 3), meta.entries.len);
+        try std.testing.expectEqual(@as(?u32, 4), meta.entries[1].bytecode_offset);
+    }
+
+    // Stateless builder -> same stateless persistent allocator (`smp_allocator` == `smp_allocator`).
+    {
+        var builder = NativePcMapBuilder.init(std.heap.smp_allocator, true);
+        defer builder.deinit();
+        try builder.mark(0, null);
+        try builder.mark(12, 2);
+        const meta = (try builder.finishWithAllocator(std.heap.smp_allocator)) orelse
+            return error.TestUnexpectedResult;
+        defer meta.destroy();
+        try std.testing.expectEqual(@as(usize, 2), meta.entries.len);
+        try std.testing.expectEqual(@as(?u32, 2), meta.entries[1].bytecode_offset);
+    }
+
+    try std.testing.expect(allocatorsEqual(std.heap.smp_allocator, std.heap.smp_allocator));
+    try std.testing.expect(allocatorsEqual(std.heap.page_allocator, std.heap.page_allocator));
+    try std.testing.expect(!allocatorsEqual(std.testing.allocator, std.heap.smp_allocator));
+    try std.testing.expect(!allocatorsEqual(std.heap.smp_allocator, std.heap.page_allocator));
+    try std.testing.expect(allocatorsEqual(std.testing.allocator, std.testing.allocator));
 }
