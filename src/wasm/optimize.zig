@@ -84,12 +84,6 @@ fn isFloatValType(vt: types.ValType) bool {
     return vt == .f32 or vt == .f64;
 }
 
-fn isScalarFuncType(fty: types.FuncType) bool {
-    for (fty.params) |p| if (!isScalarValType(p)) return false;
-    for (fty.results) |r| if (!isScalarValType(r)) return false;
-    return true;
-}
-
 fn isNumericFuncType(fty: types.FuncType, has_v128: *bool) bool {
     for (fty.params) |p| {
         if (!isNumericValType(p)) return false;
@@ -274,20 +268,17 @@ fn checkEligibility(mod: *const types.Module, mem0_usable: bool, def_idx: u32) ?
             },
             .call, .return_call => {
                 const cty = funcTypeAtIndex(mod, instr.imm.idx) orelse return null;
-                if (!isScalarFuncType(cty)) return null;
+                if (!isNumericFuncType(cty, &elig.has_v128)) return null;
                 has_calls_or_grow = true;
             },
             .call_indirect, .return_call_indirect => {
                 const cty = mod.funcTypeAt(instr.imm.call_indirect.type_index) orelse return null;
-                if (!isScalarFuncType(cty)) return null;
+                if (!isNumericFuncType(cty, &elig.has_v128)) return null;
                 has_calls_or_grow = true;
             },
             else => return null,
         }
     }
-    // Pinning v128 locals in caller-saved q16..q23 requires leaf SIMD kernels
-    // (no call / memory.grow / wait / notify); non-leaf SIMD functions fall back to baseline.
-    if (elig.has_v128 and has_calls_or_grow) return null;
     elig.has_calls_or_grow = has_calls_or_grow;
     return elig;
 }
@@ -2227,7 +2218,9 @@ const OptCompiler = struct {
                 try self.emit32(0x1100_0400 | (9 << 5) | 9); // ADD W9, W9, #1
                 try self.storeCtxU32(9, @offsetOf(RuntimeContext, "call_depth"));
 
-                const arg_byte_off: u64 = @as(u64, self.total_locals + arg_base) * 8;
+                const arg_byte_off: u64 = @as(u64, self.total_locals + arg_base) * self.slot_stride;
+                const entries_off: u15 = if (self.has_v128) @offsetOf(RuntimeContext, "call_entries_v128") else @offsetOf(RuntimeContext, "call_entries");
+                const direct_fn_off: u15 = if (self.has_v128) @offsetOf(RuntimeContext, "call_direct_v128_fn") else @offsetOf(RuntimeContext, "call_direct_fn");
                 if (target_idx >= self.mod.imported_funcs) {
                     const callee_def = target_idx - self.mod.imported_funcs;
                     if (callee_def == self.def_idx) {
@@ -2238,7 +2231,7 @@ const OptCompiler = struct {
                         const disp_words: i32 = @intCast(@divExact(disp_bytes, 4));
                         try self.emit32(0x9400_0000 | (@as(u32, @bitCast(disp_words)) & 0x03ff_ffff));
                     } else {
-                        self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "call_entries")) catch return error.FrameTooLarge;
+                        self.asm_.load64(9, 19, entries_off) catch return error.FrameTooLarge;
                         const entry_off = @as(usize, callee_def) * 8;
                         if (entry_off <= 32760) {
                             self.asm_.load64(9, 9, @intCast(entry_off)) catch return error.FrameTooLarge;
@@ -2257,7 +2250,7 @@ const OptCompiler = struct {
                         try self.asm_.moveRegister64(0, 19);
                         try self.asm_.movImmediate64(1, target_idx);
                         try self.emitSlotPtr(2, arg_byte_off);
-                        self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "call_direct_fn")) catch return error.FrameTooLarge;
+                        self.asm_.load64(9, 19, direct_fn_off) catch return error.FrameTooLarge;
                         try self.asm_.branchLinkRegister(9);
 
                         self.asm_.patchBranch(done_br, self.asm_.position()) catch return error.CodeTooLarge;
@@ -2266,7 +2259,7 @@ const OptCompiler = struct {
                     try self.asm_.moveRegister64(0, 19);
                     try self.asm_.movImmediate64(1, target_idx);
                     try self.emitSlotPtr(2, arg_byte_off);
-                    self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "call_direct_fn")) catch return error.FrameTooLarge;
+                    self.asm_.load64(9, 19, direct_fn_off) catch return error.FrameTooLarge;
                     try self.asm_.branchLinkRegister(9);
                 }
 
@@ -2309,12 +2302,13 @@ const OptCompiler = struct {
                 try self.emitCheckpointCheck();
                 try self.loadFrameSlot(3, self.total_locals + arg_base + callee_params);
 
-                const arg_byte_off: u64 = @as(u64, self.total_locals + arg_base) * 8;
+                const arg_byte_off: u64 = @as(u64, self.total_locals + arg_base) * self.slot_stride;
+                const indirect_fn_off: u15 = if (self.has_v128) @offsetOf(RuntimeContext, "call_indirect_v128_fn") else @offsetOf(RuntimeContext, "call_indirect_fn");
                 try self.asm_.moveRegister64(0, 19);
                 try self.asm_.movImmediate64(1, ci.table_index);
                 try self.asm_.movImmediate64(2, ci.type_index);
                 try self.emitSlotPtr(4, arg_byte_off);
-                self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "call_indirect_fn")) catch return error.FrameTooLarge;
+                self.asm_.load64(9, 19, indirect_fn_off) catch return error.FrameTooLarge;
                 try self.asm_.branchLinkRegister(9);
 
                 const trap_br = try self.asm_.branchNotZero32Placeholder(0);
@@ -2342,17 +2336,24 @@ const OptCompiler = struct {
                 // Copy args into current frame base [0 .. callee_params) (overlap-safe low-to-high).
                 var i: u32 = 0;
                 while (i < callee_params) : (i += 1) {
-                    try self.loadFrameSlot(9, self.total_locals + arg_base + i);
-                    try self.storeFrameSlot(9, i);
+                    if (self.has_v128) {
+                        try self.loadFrameVec128(28, self.total_locals + arg_base + i);
+                        try self.storeFrameVec128(28, i);
+                    } else {
+                        try self.loadFrameSlot(9, self.total_locals + arg_base + i);
+                        try self.storeFrameSlot(9, i);
+                    }
                 }
 
+                const entries_off: u15 = if (self.has_v128) @offsetOf(RuntimeContext, "call_entries_v128") else @offsetOf(RuntimeContext, "call_entries");
+                const direct_fn_off: u15 = if (self.has_v128) @offsetOf(RuntimeContext, "call_direct_v128_fn") else @offsetOf(RuntimeContext, "call_direct_fn");
                 if (target_idx >= self.mod.imported_funcs) {
                     const callee_def = target_idx - self.mod.imported_funcs;
                     if (callee_def == self.def_idx) {
                         const br_at = try self.asm_.branchPlaceholder();
                         self.asm_.patchBranch(br_at, self.body_start_offset) catch return error.CodeTooLarge;
                     } else {
-                        self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "call_entries")) catch return error.FrameTooLarge;
+                        self.asm_.load64(9, 19, entries_off) catch return error.FrameTooLarge;
                         const entry_off = @as(usize, callee_def) * 8;
                         if (entry_off <= 32760) {
                             self.asm_.load64(9, 9, @intCast(entry_off)) catch return error.FrameTooLarge;
@@ -2371,7 +2372,7 @@ const OptCompiler = struct {
                         try self.asm_.moveRegister64(0, 19);
                         try self.asm_.movImmediate64(1, target_idx);
                         try self.asm_.moveRegister64(2, 20);
-                        self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "call_direct_fn")) catch return error.FrameTooLarge;
+                        self.asm_.load64(9, 19, direct_fn_off) catch return error.FrameTooLarge;
                         try self.asm_.branchLinkRegister(9);
                         const done_br = try self.asm_.branchPlaceholder();
                         try self.shared_epilogue_uncond_branches.append(self.allocator, done_br);
@@ -2380,7 +2381,7 @@ const OptCompiler = struct {
                     try self.asm_.moveRegister64(0, 19);
                     try self.asm_.movImmediate64(1, target_idx);
                     try self.asm_.moveRegister64(2, 20);
-                    self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "call_direct_fn")) catch return error.FrameTooLarge;
+                    self.asm_.load64(9, 19, direct_fn_off) catch return error.FrameTooLarge;
                     try self.asm_.branchLinkRegister(9);
                     const done_br = try self.asm_.branchPlaceholder();
                     try self.shared_epilogue_uncond_branches.append(self.allocator, done_br);
@@ -2407,20 +2408,26 @@ const OptCompiler = struct {
                 // Copy args into current frame base [0 .. callee_params).
                 var i: u32 = 0;
                 while (i < callee_params) : (i += 1) {
-                    try self.loadFrameSlot(9, self.total_locals + arg_base + i);
-                    try self.storeFrameSlot(9, i);
+                    if (self.has_v128) {
+                        try self.loadFrameVec128(28, self.total_locals + arg_base + i);
+                        try self.storeFrameVec128(28, i);
+                    } else {
+                        try self.loadFrameSlot(9, self.total_locals + arg_base + i);
+                        try self.storeFrameSlot(9, i);
+                    }
                 }
 
-                // Resolve via runtimeResolveIndirect(ctx, table_idx, type_idx, elem_idx, x20) -> usize
+                // Resolve via runtimeResolveIndirect[_v128](ctx, table_idx, type_idx, elem_idx, x20) -> usize
                 //   0 => trap/error in bridge (return TrapCode.external_error)
                 //   1 => executed via bridge cleanly (return TrapCode.ok)
                 //  >1 => aligned native EntryFn pointer -> O(1) tail jump via BR X9
+                const resolve_off: u15 = if (self.has_v128) @offsetOf(RuntimeContext, "resolve_indirect_v128_fn") else @offsetOf(RuntimeContext, "resolve_indirect_fn");
                 try self.asm_.moveRegister64(0, 19);
                 try self.asm_.movImmediate64(1, ci.table_index);
                 try self.asm_.movImmediate64(2, ci.type_index);
                 try self.loadFrameSlot(3, elem_slot);
                 try self.asm_.moveRegister64(4, 20);
-                self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "resolve_indirect_fn")) catch return error.FrameTooLarge;
+                self.asm_.load64(9, 19, resolve_off) catch return error.FrameTooLarge;
                 try self.asm_.branchLinkRegister(9);
 
                 const non_zero = try self.asm_.branchNotZero64Placeholder(0);
@@ -2600,14 +2607,19 @@ const OptCompiler = struct {
                         try self.pushItem(.{ .vlocal_reg = lidx });
                     },
                     .frame => {
-                        if (val == .vconst_reg) {
-                            try self.storeFrameVec128(val.vconst_reg, lidx);
-                            try self.pushItem(val);
-                        } else if (val == .vreg or val == .vlocal_reg) {
-                            const vr = try self.allocVReg();
-                            try self.materializeIntoVec(val, vr);
-                            try self.storeFrameVec128(vr, lidx);
-                            try self.pushItem(.{ .vreg = vr });
+                        const fty = self.mod.funcTypeAt(self.mod.funcs[self.def_idx]).?;
+                        const body = &self.mod.code[self.def_idx];
+                        const vt = if (lidx < self.param_count) fty.params[lidx] else body.locals[lidx - self.param_count];
+                        if (vt == .v128 or val == .vconst_reg or val == .vreg or val == .vlocal_reg) {
+                            if (val == .vconst_reg) {
+                                try self.storeFrameVec128(val.vconst_reg, lidx);
+                                try self.pushItem(val);
+                            } else {
+                                const vr = try self.allocVReg();
+                                try self.materializeIntoVec(val, vr);
+                                try self.storeFrameVec128(vr, lidx);
+                                try self.pushItem(.{ .vreg = vr });
+                            }
                         } else if (val == .freg or val == .flocal_reg) {
                             const fr = try self.allocFReg();
                             try self.materializeIntoFloat(val, fr);
@@ -4454,7 +4466,10 @@ pub fn compileAArch64CodeWithFeatures(
     for (0..total_locals) |i| {
         const vt: types.ValType = if (i < param_count) fty.params[i] else body.locals[i - param_count];
         if (vt == .v128) {
-            if (pinned_vpr < max_pinned_vpr_locals) {
+            // Pin v128 locals in caller-saved q16..q23 only for leaf functions;
+            // non-leaf SIMD functions keep v128 locals in 16-byte frame slots so
+            // they survive calls, memory.grow, bulk-memory, and atomic wait/notify (#1258).
+            if (!elig.has_calls_or_grow and pinned_vpr < max_pinned_vpr_locals) {
                 local_locs[i] = .{ .vpr = @intCast(16 + pinned_vpr) };
                 pinned_vpr += 1;
             } else {
@@ -5119,4 +5134,191 @@ test "wasm optimize AArch64: fused cmp+select+local.set and branchless NEON v128
         }
     }
     try std.testing.expectEqual(@as(u32, 4), opt_inst.nativeBaselineStats().optimized_functions);
+}
+
+test "wasm optimize aarch64: non-leaf v128 SIMD with call, call_indirect, return_call, memory.grow, and bulk memory (#489 / #488 / #1258)" {
+    if (!baseline.supported) return;
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const exec = @import("exec.zig");
+    const alloc = std.testing.allocator;
+
+    const H = struct {
+        fn appendUleb(out: *std.ArrayList(u8), a: std.mem.Allocator, v_in: usize) !void {
+            var v = v_in;
+            while (true) {
+                var byte: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) byte |= 0x80;
+                try out.append(a, byte);
+                if (v == 0) break;
+            }
+        }
+        fn appendSec(out: *std.ArrayList(u8), a: std.mem.Allocator, id: u8, payload: []const u8) !void {
+            try out.append(a, id);
+            try appendUleb(out, a, payload.len);
+            try out.appendSlice(a, payload);
+        }
+    };
+
+    var wasm: std.ArrayList(u8) = .empty;
+    defer wasm.deinit(alloc);
+    try wasm.appendSlice(alloc, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+
+    // Types:
+    //  0: (v128, v128) -> v128
+    //  1: (i32) -> i32
+    //  2: (i32, v128) -> v128
+    //  3: (i32, i32) -> i32
+    try H.appendSec(&wasm, alloc, 1, &.{
+        4,
+        0x60, 2, 0x7b, 0x7b, 1, 0x7b, // type 0: (v128, v128) -> v128
+        0x60, 1, 0x7f, 1, 0x7f, // type 1: (i32) -> i32
+        0x60, 2, 0x7f, 0x7b, 1, 0x7b, // type 2: (i32, v128) -> v128
+        0x60, 2, 0x7f, 0x7f, 1, 0x7f, // type 3: (i32, i32) -> i32
+    });
+
+    // Functions:
+    //  0: v128_add(v128, v128) -> v128 (type 0, leaf v128 helper)
+    //  1: scalar_mul3(i32) -> i32 (type 1, scalar helper)
+    //  2: v128_tail_acc(n: i32, acc: v128) -> v128 (type 2, self return_call with v128!)
+    //  3: v128_caller(a: i32, b: i32) -> i32 (type 3: calls func 0, func 1, call_indirect[0], return_call func 2 via wrapper!)
+    //  4: v128_tail_indirect_wrap(a: i32, b: i32) -> i32 (type 3: tests return_call_indirect + v128)
+    //  5: v128_mem_grow_bulk(a: i32, b: i32) -> i32 (type 3: v128 + memory.grow + memory.fill + memory.copy!)
+    try H.appendSec(&wasm, alloc, 3, &.{ 6, 0, 1, 2, 3, 3, 3 });
+
+    // Table 0: funcref, min=2 (slot 0 = func 0, slot 1 = func 3)
+    try H.appendSec(&wasm, alloc, 4, &.{ 1, 0x70, 0x00, 2 });
+    // Memory 0: min=1, max=4
+    try H.appendSec(&wasm, alloc, 5, &.{ 1, 0x01, 1, 4 });
+    // Element section: table 0, offset 0 -> [func 0, func 3]
+    try H.appendSec(&wasm, alloc, 9, &.{ 1, 0x00, 0x41, 0x00, 0x0b, 2, 0, 3 });
+
+    // Func 0: (v128, v128) -> v128: i32x4.add(p0, p1)
+    const b0 = [_]u8{
+        0,
+        0x20, 0, 0x20, 1, 0xfd, 0xae, 0x01, // i32x4.add
+        0x0b,
+    };
+    // Func 1: (i32) -> i32: p0 * 3 + 7
+    const b1 = [_]u8{
+        0,
+        0x20, 0, 0x41, 3, 0x6c, 0x41, 7, 0x6a,
+        0x0b,
+    };
+    // Func 2: (n: i32, acc: v128) -> v128: if n <= 0 return acc else return_call self(n - 1, i32x4.add(acc, splat(n)))
+    const b2 = [_]u8{
+        0,
+        0x20, 0, 0x45, // i32.eqz(n)
+        0x04, 0x40,
+        0x20, 1, 0x0f, // return acc
+        0x0b,
+        0x20, 0, 0x41, 1, 0x6b, // n - 1
+        0x20, 1, 0x20, 0, 0xfd, 17, // acc, i32x4.splat(n)
+        0xfd, 0xae, 0x01, // i32x4.add
+        0x12, 2, // return_call 2 (self v128 tail call!)
+        0x0b,
+    };
+    // Func 3: (a: i32, b: i32) -> i32
+    // Exercises: live v128 local across scalar call + v128 call + local.tee of returned v128 + call_indirect(v128) + call(v128_tail_acc)!
+    const b3 = [_]u8{
+        1, 2, 0x7b, // local 2, 3: v128
+        0x20, 0, 0xfd, 17, 0x21, 2, // l2 = i32x4.splat(a)
+        0x20, 1, 0x10, 1, // s = call scalar_mul3(b)  (l2 MUST survive across scalar call!)
+        0xfd, 17, // i32x4.splat(s)
+        0x20, 2, // push l2
+        0x10, 0, // call v128_add(splat(s), l2)
+        0x22, 3, // local.tee 3 (tests spilled v128 -> .frame local.tee!)
+        0x20, 2, // arg1 = l2
+        0x41, 0, // table elem 0 = func 0
+        0x11, 0, 0, // call_indirect type 0, table 0 -> v128
+        0x20, 3, // push l3
+        0xfd, 0xae, 0x01, // i32x4.add
+        0x21, 3, // l3 = sum
+        0x41, 10, // n = 10
+        0x20, 3, // acc = l3
+        0x10, 2, // call v128_tail_acc(10, l3)
+        0xfd, 27, 0, // i32x4.extract_lane 0
+        0x0b,
+    };
+    // Func 4: (a: i32, b: i32) -> i32: computes v128 lane then return_call_indirect func 3!
+    const b4 = [_]u8{
+        1, 1, 0x7b, // local 2: v128
+        0x20, 0, 0xfd, 17, 0x21, 2, // l2 = splat(a)
+        0x20, 2, 0xfd, 27, 1, // a' = lane 1
+        0x20, 1, 0x41, 1, 0x6a, // b + 1
+        0x41, 1, // table elem 1 = func 3
+        0x13, 3, 0, // return_call_indirect type 3, table 0
+        0x0b,
+    };
+    // Func 5: (a: i32, b: i32) -> i32: v128 + memory.fill + memory.copy + memory.grow + v128.load from new page!
+    const b5 = [_]u8{
+        1, 1, 0x7b, // local 2: v128
+        0x20, 0, 0xfd, 17, 0x21, 2, // l2 = splat(a) (must survive grow/fill/copy!)
+        // memory.fill(0, b & 0xff, 32)
+        0x41, 0, 0x20, 1, 0x41, 32, 0xfc, 11, 0,
+        // memory.copy(64, 0, 32)  (SLEB128(64) = 0xc0, 0x00)
+        0x41, 0xc0, 0x00, 0x41, 0, 0x41, 32, 0xfc, 10, 0, 0,
+        // old_pages = memory.grow(1) (refreshes mem0_base & mem0_len!)
+        0x41, 1, 0x40, 0, 0x1a, // drop old_pages
+        // store l2 into new page at byte offset 65536 (0x10000 = SLEB 0x80 0x80 0x04)
+        0x41, 0x80, 0x80, 0x04, 0x20, 2, 0xfd, 11, 0, 0, // v128.store align=0 offset=0
+        // load back from 65536 and add v128.load(64)
+        0x41, 0x80, 0x80, 0x04, 0xfd, 0, 0, 0, // v128.load
+        0x41, 0xc0, 0x00, 0xfd, 0, 0, 0, // v128.load(64)
+        0xfd, 0xae, 0x01, // i32x4.add
+        0xfd, 27, 0, // i32x4.extract_lane 0
+        0x0b,
+    };
+
+    var code_sec: std.ArrayList(u8) = .empty;
+    defer code_sec.deinit(alloc);
+    try code_sec.append(alloc, 6);
+    for ([_][]const u8{ &b0, &b1, &b2, &b3, &b4, &b5 }) |body| {
+        try H.appendUleb(&code_sec, alloc, body.len);
+        try code_sec.appendSlice(alloc, body);
+    }
+    try H.appendSec(&wasm, alloc, 10, code_sec.items);
+
+    var diag = types.Diagnostic{};
+    const mod = try decode.decodeWithFeatures(alloc, wasm.items, .{
+        .fixed_width_simd = true,
+        .tail_calls = true,
+        .bulk_memory = true,
+    }, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    const opt_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, opt_inst);
+    opt_inst.enable_native_baseline = true;
+    opt_inst.enable_native_optimize = true;
+
+    const ref_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, ref_inst);
+    ref_inst.enable_native_baseline = false;
+
+    var oo = [_]u64{0};
+    var ro = [_]u64{0};
+    for ([_]i32{ -7, 0, 5, 42 }) |a| {
+        for ([_]i32{ 1, 9 }) |b| {
+            const ua: u64 = @as(u32, @bitCast(a));
+            const ub: u64 = @as(u32, @bitCast(b));
+            // Func 3: v128 direct calls + call_indirect + local.tee + v128 tail-call
+            try exec.invoke(ref_inst, 3, &.{ ua, ub }, &ro, &diag);
+            try exec.invoke(opt_inst, 3, &.{ ua, ub }, &oo, &diag);
+            try std.testing.expectEqual(@as(u32, @truncate(ro[0])), @as(u32, @truncate(oo[0])));
+            // Func 4: v128 + return_call_indirect
+            try exec.invoke(ref_inst, 4, &.{ ua, ub }, &ro, &diag);
+            try exec.invoke(opt_inst, 4, &.{ ua, ub }, &oo, &diag);
+            try std.testing.expectEqual(@as(u32, @truncate(ro[0])), @as(u32, @truncate(oo[0])));
+        }
+    }
+    // Func 5: v128 + memory.fill + memory.copy + memory.grow + new-page v128.store/load
+    try exec.invoke(ref_inst, 5, &.{ 1234, 0x11 }, &ro, &diag);
+    try exec.invoke(opt_inst, 5, &.{ 1234, 0x11 }, &oo, &diag);
+    try std.testing.expectEqual(@as(u32, @truncate(ro[0])), @as(u32, @truncate(oo[0])));
+
+    // ALL 6 functions (including non-leaf v128 callers, tail-callers, and grow/bulk SIMD!) MUST be optimized!
+    try std.testing.expectEqual(@as(u32, 6), opt_inst.nativeBaselineStats().optimized_functions);
 }
