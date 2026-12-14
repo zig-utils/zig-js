@@ -138,6 +138,7 @@ const Eligibility = struct {
     uses_mem0: bool = false,
     mem0_shared: bool = false,
     has_v128: bool = false,
+    has_calls_or_grow: bool = false,
 };
 
 pub fn memTypeAt(mod: *const types.Module, mem_idx: u32) ?types.MemType {
@@ -287,7 +288,152 @@ fn checkEligibility(mod: *const types.Module, mem0_usable: bool, def_idx: u32) ?
     // Pinning v128 locals in caller-saved q16..q23 requires leaf SIMD kernels
     // (no call / memory.grow / wait / notify); non-leaf SIMD functions fall back to baseline.
     if (elig.has_v128 and has_calls_or_grow) return null;
+    elig.has_calls_or_grow = has_calls_or_grow;
     return elig;
+}
+
+const HoistedVConsts = struct {
+    values: [4]u128 = .{ 0, 0, 0, 0 },
+    count: u3 = 0,
+};
+
+fn isCheapScalarOrVecConst(bits: u128, is_vec: bool, is_f64: bool) bool {
+    if (bits == 0) return true;
+    if (!is_vec) {
+        if (!is_f64) return opt_simd.encodeFmovImm8F32(@truncate(bits)) != null;
+        return opt_simd.encodeFmovImm8F64(@truncate(bits)) != null;
+    }
+    const b0: u8 = @truncate(bits);
+    if (bits == @as(u128, b0) * 0x0101_0101_0101_0101_0101_0101_0101_0101) return true;
+    const lo: u64 = @truncate(bits);
+    const hi: u64 = @truncate(bits >> 64);
+    if (hi != lo) return false;
+    const w0: u32 = @truncate(lo);
+    if (lo == (@as(u64, w0) | (@as(u64, w0) << 32))) {
+        const h0: u16 = @truncate(w0);
+        if (w0 == (@as(u32, h0) | (@as(u32, h0) << 16)) and h0 <= 255) return true;
+        if (w0 <= 255) return true;
+        return opt_simd.encodeFmovImm8F32(w0) != null;
+    }
+    return opt_simd.encodeFmovImm8F64(lo) != null;
+}
+
+/// Frequency/loop-weighted pre-pass selecting up to 4 hot float/SIMD constants
+/// to hoist once into unused caller-saved NEON registers `q24..q27` in leaf
+/// functions (#1209). Multi-instruction constants outrank 1-inst immediates so
+/// expensive constants (e.g. `f32x4.splat(0.99975)` / `f32.const 0.99975`) win
+/// registers first, while remaining free slots absorb cheaper loop constants.
+fn collectHoistedVConsts(instrs: []const types.Instr) HoistedVConsts {
+    const Cand = struct { bits: u128, score: u32 };
+    var cands: [24]Cand = undefined;
+    var cand_len: usize = 0;
+
+    var is_loop_stack: [64]bool = undefined;
+    var depth: usize = 0;
+    var loop_depth: u32 = 0;
+
+    var i: usize = 0;
+    while (i < instrs.len) : (i += 1) {
+        const instr = instrs[i];
+        switch (instr.op) {
+            .block, .if_ => {
+                if (depth < is_loop_stack.len) is_loop_stack[depth] = false;
+                depth += 1;
+            },
+            .loop => {
+                if (depth < is_loop_stack.len) is_loop_stack[depth] = true;
+                depth += 1;
+                loop_depth += 1;
+            },
+            .end => {
+                if (depth > 0) {
+                    depth -= 1;
+                    if (depth < is_loop_stack.len and is_loop_stack[depth] and loop_depth > 0) {
+                        loop_depth -= 1;
+                    }
+                }
+            },
+            else => {},
+        }
+
+        var cand_bits: ?u128 = null;
+        var is_vec = false;
+        var is_f64 = false;
+        // Recognize `const; *splat` pairs first so we hoist the exact 128-bit splat vector.
+        if ((instr.op == .i32_const or instr.op == .i64_const or instr.op == .f32_const or instr.op == .f64_const) and
+            i + 1 < instrs.len and instrs[i + 1].op == .simd and instrs[i + 1].imm == .simd)
+        {
+            const raw: u64 = switch (instr.op) {
+                .i32_const => @as(u32, @bitCast(instr.imm.i32)),
+                .i64_const => @bitCast(instr.imm.i64),
+                .f32_const => @as(u32, @bitCast(instr.imm.f32)),
+                .f64_const => @bitCast(instr.imm.f64),
+                else => unreachable,
+            };
+            if (opt_simd.splatBitsForSimdOp(instrs[i + 1].imm.simd, raw)) |bits| {
+                cand_bits = bits;
+                is_vec = true;
+                i += 1; // consume the splat so the scalar const isn't double-counted
+            }
+        }
+        if (cand_bits == null) {
+            switch (instr.op) {
+                .f32_const => {
+                    cand_bits = @as(u32, @bitCast(instr.imm.f32));
+                    is_vec = false;
+                    is_f64 = false;
+                },
+                .f64_const => {
+                    cand_bits = @as(u64, @bitCast(instr.imm.f64));
+                    is_vec = false;
+                    is_f64 = true;
+                },
+                .simd => {
+                    if (instr.imm == .simd_v128) {
+                        cand_bits = instr.imm.simd_v128.bits;
+                        is_vec = true;
+                    }
+                },
+                else => {},
+            }
+        }
+        if (cand_bits) |bits| {
+            const loop_mult: u32 = if (loop_depth > 0) @as(u32, 16) << @intCast(@min(loop_depth - 1, 3)) else 1;
+            const cost: u32 = if (isCheapScalarOrVecConst(bits, is_vec, is_f64)) 1 else 4;
+            const add_score = loop_mult * cost;
+            var found = false;
+            for (cands[0..cand_len]) |*c| {
+                if (c.bits == bits) {
+                    c.score +|= add_score;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found and cand_len < cands.len) {
+                cands[cand_len] = .{ .bits = bits, .score = add_score };
+                cand_len += 1;
+            }
+        }
+    }
+
+    var out = HoistedVConsts{};
+    // Pick up to 4 highest-scoring constants with score >= 8 (any loop use, or >=2 expensive uses).
+    var picked: [24]bool = @splat(false);
+    while (out.count < 4) {
+        var best_idx: ?usize = null;
+        var best_score: u32 = 7;
+        for (cands[0..cand_len], 0..) |c, idx| {
+            if (!picked[idx] and c.score > best_score) {
+                best_score = c.score;
+                best_idx = idx;
+            }
+        }
+        const bi = best_idx orelse break;
+        picked[bi] = true;
+        out.values[out.count] = cands[bi].bits;
+        out.count += 1;
+    }
+    return out;
 }
 
 const LocalLoc = union(enum) {
@@ -311,6 +457,8 @@ const VItem = union(enum) {
     freg: u5,
     /// Allocated 128-bit vector scratch register from `vscratch_pool` (`q0..q7`).
     vreg: u5,
+    /// Hoisted read-only 128-bit vector constant in `q24..q27` (never freed or overwritten).
+    vconst_reg: u5,
     /// Value residing in frame slot `total_locals + slot`.
     spill: u32,
 };
@@ -382,6 +530,8 @@ const OptCompiler = struct {
     has_lse: bool = false,
     has_dotprod: bool = false,
     has_loops: bool = false,
+    hoisted_vconsts: [4]u128 = .{ 0, 0, 0, 0 },
+    hoisted_vconst_count: u3 = 0,
     body_start_offset: usize = 0,
 
     vstack: std.ArrayListUnmanaged(VItem) = .empty,
@@ -418,6 +568,14 @@ const OptCompiler = struct {
     pub inline fn emit32(self: *OptCompiler, inst: u32) OptError!void {
         if (self.asm_.offset >= max_code_bytes) return error.CodeTooLarge;
         try self.asm_.emit32(inst);
+    }
+
+    pub fn findHoistedVConst(self: *const OptCompiler, bits: u128) ?u5 {
+        var i: u3 = 0;
+        while (i < self.hoisted_vconst_count) : (i += 1) {
+            if (self.hoisted_vconsts[i] == bits) return @as(u5, 24) + i;
+        }
+        return null;
     }
 
     pub inline fn pinnedGpr(self: *const OptCompiler, local_idx: u32) u5 {
@@ -647,21 +805,28 @@ const OptCompiler = struct {
         try self.asm_.subtractImmediate32(10, 10, 1);
         try self.storeCtxU32(10, @offsetOf(RuntimeContext, "checkpoint_countdown"));
         const skip_call = try self.asm_.branchNotZero32Placeholder(10);
-        // Preserve caller-saved pinned v128 locals (q16..q23) and resume PC (x14) across C callback.
+        // Preserve caller-saved pinned v128 locals (q16..q23), hoisted constants (q24..q27),
+        // and resume PC (x14) across C callback.
         const save_q16_17 = self.pinned_vpr_count >= 1;
         const save_q18_19 = self.pinned_vpr_count >= 3;
         const save_q20_21 = self.pinned_vpr_count >= 5;
         const save_q22_23 = self.pinned_vpr_count >= 7;
+        const save_q24_25 = self.hoisted_vconst_count >= 1;
+        const save_q26_27 = self.hoisted_vconst_count >= 3;
         if (save_q16_17) try self.emit32(@as(u32, 0xadbf_03e0) | (17 << 10) | 16); // STP Q16, Q17, [SP, #-32]!
         if (save_q18_19) try self.emit32(@as(u32, 0xadbf_03e0) | (19 << 10) | 18);
         if (save_q20_21) try self.emit32(@as(u32, 0xadbf_03e0) | (21 << 10) | 20);
         if (save_q22_23) try self.emit32(@as(u32, 0xadbf_03e0) | (23 << 10) | 22);
+        if (save_q24_25) try self.emit32(@as(u32, 0xadbf_03e0) | (25 << 10) | 24); // STP Q24, Q25, [SP, #-32]!
+        if (save_q26_27) try self.emit32(@as(u32, 0xadbf_03e0) | (27 << 10) | 26); // STP Q26, Q27, [SP, #-32]!
         try self.asm_.pushPair(14, 15);
         try self.asm_.movImmediate32(10, 256);
         try self.storeCtxU32(10, @offsetOf(RuntimeContext, "checkpoint_countdown"));
         self.asm_.load64(0, 19, @offsetOf(RuntimeContext, "checkpoint_ctx")) catch return error.FrameTooLarge;
         try self.asm_.branchLinkRegister(9);
         try self.asm_.popPair(14, 15);
+        if (save_q26_27) try self.emit32(@as(u32, 0xacc1_03e0) | (27 << 10) | 26); // LDP Q26, Q27, [SP], #32
+        if (save_q24_25) try self.emit32(@as(u32, 0xacc1_03e0) | (25 << 10) | 24); // LDP Q24, Q25, [SP], #32
         if (save_q22_23) try self.emit32(@as(u32, 0xacc1_03e0) | (23 << 10) | 22); // LDP Q22, Q23, [SP], #32
         if (save_q20_21) try self.emit32(@as(u32, 0xacc1_03e0) | (21 << 10) | 20);
         if (save_q18_19) try self.emit32(@as(u32, 0xacc1_03e0) | (19 << 10) | 18);
@@ -723,7 +888,7 @@ const OptCompiler = struct {
                 try self.asm_.moveRegisterFromFloat64(r, self.pinnedFpr(idx));
                 break :blk .{ .reg = r, .owned = true };
             },
-            .vreg, .vlocal_reg => return error.Ineligible,
+            .vreg, .vlocal_reg, .vconst_reg => return error.Ineligible,
             .const_u64 => |val| blk: {
                 const r = try self.allocReg();
                 try self.asm_.movImmediate64(r, val);
@@ -737,8 +902,14 @@ const OptCompiler = struct {
         };
     }
 
+    const ReadReg = struct { reg: u5, owned: bool };
+
     /// Materialize any `VItem` into a readable FPR (`owned == true` -> caller calls `freeFReg`).
-    fn materializeReadFloat(self: *OptCompiler, item: VItem) OptError!struct { reg: u5, owned: bool } {
+    fn materializeReadFloat(self: *OptCompiler, item: VItem) OptError!ReadReg {
+        return self.materializeReadFloatTyped(item, null);
+    }
+
+    fn materializeReadFloatTyped(self: *OptCompiler, item: VItem, is_f64: ?bool) OptError!ReadReg {
         return switch (item) {
             .freg => |fr| .{ .reg = fr, .owned = true },
             .flocal_reg => |idx| .{ .reg = self.pinnedFpr(idx), .owned = false },
@@ -753,11 +924,28 @@ const OptCompiler = struct {
                 try self.asm_.moveFloatFromRegister64(fr, self.pinnedGpr(idx));
                 break :blk .{ .reg = fr, .owned = true };
             },
-            .vreg, .vlocal_reg => return error.Ineligible,
+            .vreg, .vlocal_reg, .vconst_reg => return error.Ineligible,
             .const_u64 => |val| blk: {
+                if (self.findHoistedVConst(@as(u128, val))) |vr| {
+                    break :blk .{ .reg = vr, .owned = false };
+                }
                 const fr = try self.allocFReg();
                 if (val == 0) {
                     try self.emit32(@as(u32, 0x9e67_03e0) | fr);
+                } else if (is_f64 == false) {
+                    if (opt_simd.encodeFmovImm8F32(@truncate(val))) |imm8| {
+                        try self.emit32(@as(u32, 0x1e20_1000) | (@as(u32, imm8) << 13) | fr); // FMOV Sd, #imm8
+                    } else {
+                        try self.asm_.movImmediate64(9, @as(u32, @truncate(val)));
+                        try self.emitFmovSFromW(fr, 9);
+                    }
+                } else if (is_f64 == true) {
+                    if (opt_simd.encodeFmovImm8F64(val)) |imm8| {
+                        try self.emit32(@as(u32, 0x1e60_1000) | (@as(u32, imm8) << 13) | fr); // FMOV Dd, #imm8
+                    } else {
+                        try self.asm_.movImmediate64(9, val);
+                        try self.asm_.moveFloatFromRegister64(fr, 9);
+                    }
                 } else {
                     try self.asm_.movImmediate64(9, val);
                     try self.asm_.moveFloatFromRegister64(fr, 9);
@@ -777,6 +965,7 @@ const OptCompiler = struct {
         return switch (item) {
             .vreg => |vr| .{ .reg = vr, .owned = true },
             .vlocal_reg => |idx| .{ .reg = self.pinnedVpr(idx), .owned = false },
+            .vconst_reg => |vr| .{ .reg = vr, .owned = false },
             .spill => |slot| blk: {
                 const vr = try self.allocVReg();
                 try self.loadFrameVec128(vr, self.total_locals + slot);
@@ -794,6 +983,7 @@ const OptCompiler = struct {
                 self.freeFReg(vr);
             },
             .vlocal_reg => |idx| try opt_simd.emitMovVec(self, dst, self.pinnedVpr(idx)),
+            .vconst_reg => |vr| try opt_simd.emitMovVec(self, dst, vr),
             .spill => |slot| try self.loadFrameVec128(dst, self.total_locals + slot),
             else => return error.Ineligible,
         }
@@ -817,7 +1007,7 @@ const OptCompiler = struct {
             .flocal_reg => |idx| {
                 try self.asm_.moveRegisterFromFloat64(dst, self.pinnedFpr(idx));
             },
-            .vreg, .vlocal_reg => return error.Ineligible,
+            .vreg, .vlocal_reg, .vconst_reg => return error.Ineligible,
             .const_u64 => |val| try self.asm_.movImmediate64(dst, val),
             .spill => |slot| try self.loadFrameSlot(dst, self.total_locals + slot),
         }
@@ -841,9 +1031,11 @@ const OptCompiler = struct {
             .local_reg => |idx| {
                 try self.asm_.moveFloatFromRegister64(dst, self.pinnedGpr(idx));
             },
-            .vreg, .vlocal_reg => return error.Ineligible,
+            .vreg, .vlocal_reg, .vconst_reg => return error.Ineligible,
             .const_u64 => |val| {
-                if (val == 0) {
+                if (self.findHoistedVConst(@as(u128, val))) |vr| {
+                    try self.emitFmovD(dst, vr);
+                } else if (val == 0) {
                     try self.emit32(@as(u32, 0x9e67_03e0) | dst);
                 } else {
                     try self.asm_.movImmediate64(9, val);
@@ -885,6 +1077,7 @@ const OptCompiler = struct {
                 self.freeFReg(vr);
             },
             .vlocal_reg => |lidx| try self.storeFrameVec128(self.pinnedVpr(lidx), dst_slot),
+            .vconst_reg => |vr| try self.storeFrameVec128(vr, dst_slot),
             .const_u64 => |val| {
                 try self.asm_.movImmediate64(9, val);
                 try self.storeFrameSlot(9, dst_slot);
@@ -1169,7 +1362,8 @@ const OptCompiler = struct {
         pc: *usize,
         select_pc: usize,
     ) OptError!void {
-        const is_vec_select = (a_item == .vreg or a_item == .vlocal_reg or b_item == .vreg or b_item == .vlocal_reg) or
+        const is_vec_select = (a_item == .vreg or a_item == .vlocal_reg or a_item == .vconst_reg or
+            b_item == .vreg or b_item == .vlocal_reg or b_item == .vconst_reg) or
             (select_instr.op == .typed_select and select_instr.imm.type == .v128) or
             (self.has_v128 and a_item == .spill and b_item == .spill);
         if (is_vec_select) {
@@ -1587,6 +1781,31 @@ const OptCompiler = struct {
             } else {
                 self.asm_.load64(27, 19, @offsetOf(RuntimeContext, "mem0_base")) catch return error.FrameTooLarge;
                 self.asm_.load64(28, 19, @offsetOf(RuntimeContext, "mem0_len")) catch return error.FrameTooLarge;
+            }
+        }
+
+        // Materialize leaf-function loop-invariant float/SIMD constants once into q24..q27 (#1209).
+        if (self.hoisted_vconst_count > 0) {
+            var hi: u3 = 0;
+            while (hi < self.hoisted_vconst_count) : (hi += 1) {
+                const reg: u5 = @as(u5, 24) + hi;
+                const bits = self.hoisted_vconsts[hi];
+                if (bits <= std.math.maxInt(u64)) {
+                    const v64: u64 = @truncate(bits);
+                    if (v64 == 0) {
+                        try self.emit32(@as(u32, 0x9e67_03e0) | reg); // FMOV Dd, XZR (zeroes all 128b)
+                    } else if (v64 <= std.math.maxInt(u32) and opt_simd.encodeFmovImm8F32(@truncate(v64)) != null) {
+                        const imm8 = opt_simd.encodeFmovImm8F32(@truncate(v64)).?;
+                        try self.emit32(@as(u32, 0x1e20_1000) | (@as(u32, imm8) << 13) | reg); // FMOV Sd, #imm8 (zeroes [127:32])
+                    } else if (opt_simd.encodeFmovImm8F64(v64)) |imm8| {
+                        try self.emit32(@as(u32, 0x1e60_1000) | (@as(u32, imm8) << 13) | reg); // FMOV Dd, #imm8 (zeroes [127:64])
+                    } else {
+                        try self.asm_.movImmediate64(9, v64);
+                        try self.asm_.moveFloatFromRegister64(reg, 9);
+                    }
+                } else {
+                    try opt_simd.emitLoadV128Const(self, reg, bits);
+                }
             }
         }
 
@@ -2381,7 +2600,10 @@ const OptCompiler = struct {
                         try self.pushItem(.{ .vlocal_reg = lidx });
                     },
                     .frame => {
-                        if (val == .vreg or val == .vlocal_reg) {
+                        if (val == .vconst_reg) {
+                            try self.storeFrameVec128(val.vconst_reg, lidx);
+                            try self.pushItem(val);
+                        } else if (val == .vreg or val == .vlocal_reg) {
                             const vr = try self.allocVReg();
                             try self.materializeIntoVec(val, vr);
                             try self.storeFrameVec128(vr, lidx);
@@ -4031,8 +4253,9 @@ const OptCompiler = struct {
     fn emitFloatBin(self: *OptCompiler, base: u32, instrs: []const types.Instr, pc: *usize) OptError!void {
         const b = self.popItem();
         const a = self.popItem();
-        const ar = try self.materializeReadFloat(a);
-        const br = try self.materializeReadFloat(b);
+        const is_f64 = (base & (1 << 22)) != 0;
+        const ar = try self.materializeReadFloatTyped(a, is_f64);
+        const br = try self.materializeReadFloatTyped(b, is_f64);
         const fused_local = try self.tryFuseDestFloatLocal(instrs, pc.*);
         const dst = if (fused_local) |k|
             self.pinnedFpr(k)
@@ -4254,6 +4477,8 @@ pub fn compileAArch64CodeWithFeatures(
         }
     }
 
+    const hoisted = if (!elig.has_calls_or_grow) collectHoistedVConsts(body.instrs) else HoistedVConsts{};
+
     var compiler = OptCompiler{
         .allocator = gpa,
         .mod = mod,
@@ -4274,6 +4499,8 @@ pub fn compileAArch64CodeWithFeatures(
         .has_calls = has_calls,
         .has_lse = has_lse,
         .has_dotprod = has_dotprod,
+        .hoisted_vconsts = hoisted.values,
+        .hoisted_vconst_count = hoisted.count,
     };
     defer compiler.deinit();
     return try compiler.compile();

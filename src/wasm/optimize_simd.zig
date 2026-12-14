@@ -40,9 +40,19 @@ pub fn compileSimd(c: anytype, instrs: []const types.Instr, pc: *usize) !void {
     switch (op) {
         // ---- Constants ----------------------------------------------------
         .v128_const => {
+            const bits = instr.imm.simd_v128.bits;
             const fused = try c.tryFuseDestVprLocal(instrs, pc.*);
+            if (c.findHoistedVConst(bits)) |vr| {
+                if (fused) |k| {
+                    try emitMovVec(c, c.pinnedVpr(k), vr);
+                    pc.* += 1;
+                } else {
+                    try c.pushItem(.{ .vconst_reg = vr });
+                }
+                return;
+            }
             const vd = if (fused) |k| c.pinnedVpr(k) else try c.allocVReg();
-            try emitLoadV128Const(c, vd, instr.imm.simd_v128.bits);
+            try emitLoadV128Const(c, vd, bits);
             if (fused != null) {
                 pc.* += 1;
             } else {
@@ -667,7 +677,26 @@ fn emitSmov(c: anytype, rd: u5, vn: u5, lane: u8, elem: Elem) !void {
     try c.emit32(@as(u32, 0x0e00_2c00) | (elemImm5(elem, lane) << 16) | (@as(u32, vn) << 5) | rd);
 }
 
-fn emitLoadV128Const(c: anytype, vd: u5, bits: u128) !void {
+pub fn splatConstBits(elem: Elem, raw: u64) u128 {
+    return switch (elem) {
+        .b16 => @as(u128, @as(u8, @truncate(raw))) * 0x0101_0101_0101_0101_0101_0101_0101_0101,
+        .h8 => @as(u128, @as(u16, @truncate(raw))) * 0x0001_0001_0001_0001_0001_0001_0001_0001,
+        .s4 => @as(u128, @as(u32, @truncate(raw))) * 0x0000_0001_0000_0001_0000_0001_0000_0001,
+        .d2 => @as(u128, raw) | (@as(u128, raw) << 64),
+    };
+}
+
+pub fn splatBitsForSimdOp(op: simd.Op, raw: u64) ?u128 {
+    return switch (op) {
+        .i8x16_splat => splatConstBits(.b16, raw),
+        .i16x8_splat => splatConstBits(.h8, raw),
+        .i32x4_splat, .f32x4_splat => splatConstBits(.s4, raw),
+        .i64x2_splat, .f64x2_splat => splatConstBits(.d2, raw),
+        else => null,
+    };
+}
+
+pub fn emitLoadV128Const(c: anytype, vd: u5, bits: u128) !void {
     if (bits == 0) {
         try emitZeroVec(c, vd);
         return;
@@ -676,17 +705,40 @@ fn emitLoadV128Const(c: anytype, vd: u5, bits: u128) !void {
     const b0: u8 = @truncate(bits);
     const rep16: u128 = @as(u128, b0) * 0x0101_0101_0101_0101_0101_0101_0101_0101;
     if (bits == rep16) {
-        const abc: u32 = b0 >> 5;
-        const defgh: u32 = b0 & 0x1f;
-        try c.emit32(@as(u32, 0x4f00_e400) | (abc << 16) | (defgh << 5) | vd);
+        try emitAdvSimdImm8(c, 0x4f00_e400, vd, b0);
         return;
     }
     const lo: u64 = @truncate(bits);
     const hi: u64 = @truncate(bits >> 64);
-    try c.asm_.movImmediate64(9, lo);
     if (hi == lo) {
+        // Check single-instruction repeated-16b/32b/64b MOVI / FMOV immediates!
+        const w0: u32 = @truncate(lo);
+        if (lo == (@as(u64, w0) | (@as(u64, w0) << 32))) {
+            const h0: u16 = @truncate(w0);
+            if (w0 == (@as(u32, h0) | (@as(u32, h0) << 16)) and h0 <= 255) {
+                try emitAdvSimdImm8(c, 0x4f00_8400, vd, @intCast(h0)); // MOVI Vd.8H, #imm8
+                return;
+            }
+            if (w0 <= 255) {
+                try emitAdvSimdImm8(c, 0x4f00_0400, vd, @intCast(w0)); // MOVI Vd.4S, #imm8
+                return;
+            }
+            if (encodeFmovImm8F32(w0)) |imm8| {
+                try emitAdvSimdImm8(c, 0x4f00_f400, vd, imm8); // FMOV Vd.4S, #imm8
+                return;
+            }
+            try c.asm_.movImmediate64(9, w0);
+            try emitDupGpr(c, vd, 9, .s4);
+            return;
+        }
+        if (encodeFmovImm8F64(lo)) |imm8| {
+            try emitAdvSimdImm8(c, 0x6f00_f400, vd, imm8); // FMOV Vd.2D, #imm8
+            return;
+        }
+        try c.asm_.movImmediate64(9, lo);
         try emitDupGpr(c, vd, 9, .d2);
     } else {
+        try c.asm_.movImmediate64(9, lo);
         try emitInsGpr(c, vd, 0, 9, .d2);
         try c.asm_.movImmediate64(9, hi);
         try emitInsGpr(c, vd, 1, 9, .d2);
@@ -712,7 +764,7 @@ fn emitLoadExtend(c: anytype, memarg: types.Instr.MemArg, ext_base: u32, instrs:
     if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
 }
 
-fn encodeFmovImm8F32(bits: u32) ?u8 {
+pub fn encodeFmovImm8F32(bits: u32) ?u8 {
     // ARM64 VFPExpandImm(imm8, 32): sign=a, exp=NOT(b):bbbbb:cd (124..131), frac=efgh:0^19
     if ((bits & 0x7_ffff) != 0) return null;
     const exp: u32 = (bits >> 23) & 0xff;
@@ -724,7 +776,7 @@ fn encodeFmovImm8F32(bits: u32) ?u8 {
     return (a << 7) | (b << 6) | (cd << 4) | efgh;
 }
 
-fn encodeFmovImm8F64(bits: u64) ?u8 {
+pub fn encodeFmovImm8F64(bits: u64) ?u8 {
     // ARM64 VFPExpandImm(imm8, 64): sign=a, exp=NOT(b):bbbbbbbb:cd (1020..1027), frac=efgh:0^48
     if ((bits & 0xffff_ffff_ffff) != 0) return null;
     const exp: u64 = (bits >> 52) & 0x7ff;
@@ -744,11 +796,21 @@ fn emitAdvSimdImm8(c: anytype, base: u32, vd: u5, imm8: u8) !void {
 
 fn emitSplat(c: anytype, elem: Elem, is_float: bool, instrs: []const types.Instr, pc: *usize) !void {
     const val_item = c.popItem();
-    // Single-instruction NEON MOVI / FMOV fast path for compile-time constant splats (#1207):
-    // avoids GPR MOVZ + cross-domain GPR->NEON DUP latency!
+    // Hoisted constant hit (#1209) + single-instruction NEON MOVI/FMOV fast path (#1207):
+    // avoids GPR MOVZ/MOVK + cross-domain GPR->NEON DUP latency inside loops!
     if (val_item == .const_u64) {
         const raw = val_item.const_u64;
+        const bits = splatConstBits(elem, raw);
         const fused = try c.tryFuseDestVprLocal(instrs, pc.*);
+        if (c.findHoistedVConst(bits)) |vr| {
+            if (fused) |k| {
+                try emitMovVec(c, c.pinnedVpr(k), vr);
+                pc.* += 1;
+            } else {
+                try c.pushItem(.{ .vconst_reg = vr });
+            }
+            return;
+        }
         const vd = if (fused) |k| c.pinnedVpr(k) else try c.allocVReg();
         if (is_float and elem == .s4) {
             const b32: u32 = @truncate(raw);
@@ -757,9 +819,8 @@ fn emitSplat(c: anytype, elem: Elem, is_float: bool, instrs: []const types.Instr
             } else if (encodeFmovImm8F32(b32)) |imm8| {
                 try emitAdvSimdImm8(c, 0x4f00_f400, vd, imm8); // FMOV Vd.4S, #imm8
             } else {
-                const rep64: u64 = @as(u64, b32) | (@as(u64, b32) << 32);
-                try c.asm_.movImmediate64(9, rep64);
-                try emitDupGpr(c, vd, 9, .d2);
+                try c.asm_.movImmediate64(9, b32);
+                try emitDupGpr(c, vd, 9, .s4);
             }
             if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
             return;
@@ -1815,4 +1876,168 @@ test "wasm optimize AArch64: MOVI/FMOV constant splats, const-addr mem0 LDR/STR,
     try std.testing.expectEqual(@as(u64, 5), oi[0]);
     try std.testing.expectEqual(ri[0], oi[0]);
     try std.testing.expectEqual(@as(u32, 4), opt_inst.nativeBaselineStats().optimized_functions);
+}
+
+test "wasm optimize aarch64: leaf loop-invariant float/SIMD constant hoisting into q24..q27 + checkpoint preservation (#1209)" {
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const exec = @import("exec.zig");
+    const alloc = std.testing.allocator;
+
+    const H = struct {
+        fn appendUleb(out: *std.ArrayList(u8), gpa: std.mem.Allocator, val: usize) !void {
+            var v = val;
+            while (true) {
+                var byte: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) byte |= 0x80;
+                try out.append(gpa, byte);
+                if (v == 0) break;
+            }
+        }
+        fn appendSec(out: *std.ArrayList(u8), gpa: std.mem.Allocator, id: u8, payload: []const u8) !void {
+            try out.append(gpa, id);
+            try appendUleb(out, gpa, payload.len);
+            try out.appendSlice(gpa, payload);
+        }
+        fn appendF32(out: *std.ArrayList(u8), gpa: std.mem.Allocator, v: f32) !void {
+            var b: [4]u8 = undefined;
+            std.mem.writeInt(u32, &b, @bitCast(v), .little);
+            try out.append(gpa, 0x43);
+            try out.appendSlice(gpa, &b);
+        }
+        fn enterCb(_: *anyopaque, _: *@import("../value.zig").WasmExecutionRoots) error{OutOfMemory}!void {}
+        fn leaveCb(_: *anyopaque, _: *@import("../value.zig").WasmExecutionRoots) void {}
+        fn checkpointCb(ctx_raw: *anyopaque, _: *@import("../value.zig").WasmExecutionRoots) void {
+            const count_ptr: *u32 = @ptrCast(@alignCast(ctx_raw));
+            count_ptr.* += 1;
+            // Perform FP/SIMD math inside C/Zig callback to exercise caller-saved q24..q27 preservation.
+            var acc: @Vector(4, f32) = .{ 1.1, 2.2, 3.3, 4.4 };
+            const mul: @Vector(4, f32) = .{ 0.5, 1.5, 2.5, 3.5 };
+            acc = acc * mul + acc;
+            std.mem.doNotOptimizeAway(&acc);
+        }
+    };
+
+    var wasm: std.ArrayList(u8) = .empty;
+    defer wasm.deinit(alloc);
+    try wasm.appendSlice(alloc, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    try H.appendSec(&wasm, alloc, 1, &.{ 1, 0x60, 1, 0x7f, 1, 0x7f });
+    try H.appendSec(&wasm, alloc, 3, &.{ 2, 0, 0 });
+
+    // f0: float_simd loop using f32x4.splat(0.25) and f32x4.splat(0.99975)
+    var b0: std.ArrayList(u8) = .empty;
+    defer b0.deinit(alloc);
+    try b0.appendSlice(alloc, &.{ 2, 1, 0x7f, 1, 0x7b });
+    try b0.appendSlice(alloc, &.{ 0xfd, 12 });
+    for ([_]f32{ 1, 2, 3, 4 }) |fv| {
+        var tb: [4]u8 = undefined;
+        std.mem.writeInt(u32, &tb, @bitCast(fv), .little);
+        try b0.appendSlice(alloc, &tb);
+    }
+    try b0.appendSlice(alloc, &.{ 0x21, 2, 0x02, 0x40, 0x03, 0x40 });
+    try b0.appendSlice(alloc, &.{ 0x20, 1, 0x20, 0, 0x4f, 0x0d, 1 });
+    try b0.appendSlice(alloc, &.{ 0x20, 2 });
+    try H.appendF32(&b0, alloc, 0.25);
+    try b0.appendSlice(alloc, &.{ 0xfd, 19, 0xfd, 0xe4, 0x01 });
+    try H.appendF32(&b0, alloc, 0.99975);
+    try b0.appendSlice(alloc, &.{ 0xfd, 19, 0xfd, 0xe6, 0x01, 0x21, 2 });
+    try b0.appendSlice(alloc, &.{ 0x20, 1, 0x41, 1, 0x6a, 0x21, 1, 0x0c, 0, 0x0b, 0x0b });
+    try b0.appendSlice(alloc, &.{ 0x20, 2, 0xfd, 31, 0, 0xfc, 0, 0x0b });
+
+    // f1: float_scalar loop using f32.const 0.25 and f32.const 0.99975 across 4 lanes
+    var b1: std.ArrayList(u8) = .empty;
+    defer b1.deinit(alloc);
+    try b1.appendSlice(alloc, &.{ 2, 1, 0x7f, 4, 0x7d });
+    try H.appendF32(&b1, alloc, 1);
+    try b1.appendSlice(alloc, &.{ 0x21, 2 });
+    try H.appendF32(&b1, alloc, 2);
+    try b1.appendSlice(alloc, &.{ 0x21, 3 });
+    try H.appendF32(&b1, alloc, 3);
+    try b1.appendSlice(alloc, &.{ 0x21, 4 });
+    try H.appendF32(&b1, alloc, 4);
+    try b1.appendSlice(alloc, &.{ 0x21, 5 });
+    try b1.appendSlice(alloc, &.{ 0x02, 0x40, 0x03, 0x40 });
+    try b1.appendSlice(alloc, &.{ 0x20, 1, 0x20, 0, 0x4f, 0x0d, 1 });
+    for ([_]u8{ 2, 3, 4, 5 }) |loc| {
+        try b1.appendSlice(alloc, &.{ 0x20, loc });
+        try H.appendF32(&b1, alloc, 0.25);
+        try b1.append(alloc, 0x92);
+        try H.appendF32(&b1, alloc, 0.99975);
+        try b1.appendSlice(alloc, &.{ 0x94, 0x21, loc });
+    }
+    try b1.appendSlice(alloc, &.{ 0x20, 1, 0x41, 1, 0x6a, 0x21, 1, 0x0c, 0, 0x0b, 0x0b });
+    try b1.appendSlice(alloc, &.{
+        0x20, 2, 0xfc, 0, 0x20, 3, 0xfc, 0, 0x6a,
+        0x20, 4, 0xfc, 0, 0x20, 5, 0xfc, 0, 0x6a, 0x6a, 0x0b,
+    });
+
+    var cs: std.ArrayList(u8) = .empty;
+    defer cs.deinit(alloc);
+    try cs.append(alloc, 2);
+    for ([_][]const u8{ b0.items, b1.items }) |b| {
+        try H.appendUleb(&cs, alloc, b.len);
+        try cs.appendSlice(alloc, b);
+    }
+    try H.appendSec(&wasm, alloc, 10, cs.items);
+
+    var diag = types.Diagnostic{};
+    const mod = try decode.decodeWithFeatures(alloc, wasm.items, .{
+        .fixed_width_simd = true,
+        .nontrapping_float_to_int = true,
+    }, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    // Codegen verification: both f0 (float_simd) and f1 (float_scalar) hoist into q24 & q25
+    // and emit STP Q24, Q25 in the cold checkpoint tail.
+    for ([_]u32{ 0, 1 }) |fi| {
+        var cc = try optimize.compileAArch64Code(alloc, mod, false, fi, false);
+        defer cc.deinit();
+        var saw_stp_q24_25 = false;
+        var saw_q24_use = false;
+        var off: usize = 0;
+        while (off + 4 <= cc.code.len) : (off += 4) {
+            const w = std.mem.readInt(u32, cc.code[off..][0..4], .little);
+            if (w == (@as(u32, 0xadbf_03e0) | (25 << 10) | 24)) saw_stp_q24_25 = true;
+            // FADD/FMUL scalar or vector with Rm == 24
+            const rm = (w >> 16) & 0x1f;
+            if (rm == 24 and ((w & 0xff20_fc00) == 0x1e20_2800 or (w & 0xff20_fc00) == 0x1e20_0800 or
+                (w & 0xffe0_fc00) == 0x4e20_d400 or (w & 0xffe0_fc00) == 0x6e20_dc00))
+            {
+                saw_q24_use = true;
+            }
+        }
+        try std.testing.expect(saw_stp_q24_25);
+        try std.testing.expect(saw_q24_use);
+    }
+
+    const ref_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, ref_inst);
+    ref_inst.enable_native_baseline = false;
+
+    const opt_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, opt_inst);
+    opt_inst.enable_native_baseline = true;
+    opt_inst.enable_native_optimize = true;
+
+    // Install a live cooperative checkpoint callback to verify q24..q27 survive callbacks!
+    var cb_hits: u32 = 0;
+    opt_inst.root_hooks = .{
+        .ctx = &cb_hits,
+        .enter = H.enterCb,
+        .leave = H.leaveCb,
+        .checkpoint = H.checkpointCb,
+        .checkpoint_interval = 64,
+    };
+
+    for ([_]u32{ 0, 1 }) |fi| {
+        var ri = [_]u64{0};
+        var oi = [_]u64{0};
+        try exec.invoke(ref_inst, fi, &.{2000}, &ri, &diag);
+        try exec.invoke(opt_inst, fi, &.{2000}, &oi, &diag);
+        try std.testing.expectEqual(ri[0], oi[0]);
+    }
+    try std.testing.expect(cb_hits >= 10);
+    try std.testing.expectEqual(@as(u32, 2), opt_inst.nativeBaselineStats().optimized_functions);
 }
