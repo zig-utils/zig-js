@@ -255,6 +255,17 @@ pub fn traceObject(o: *Object, v: anytype) void {
             v.mark(a.descriptor_cell);
         }
     }
+    if (o.privateElements()) |pe| {
+        var it = pe.valueIterator();
+        while (it.next()) |elem| switch (elem.*) {
+            .field => |val| markValue(v, val),
+            .method => |val| markValue(v, val),
+            .accessor => |a| {
+                markValueOpt(v, a.get);
+                markValueOpt(v, a.set);
+            },
+        };
+    }
     if (o.cApiObjectOwner()) |owner| {
         var it = owner.custom_accessor_cells.valueIterator();
         while (it.next()) |cell| v.mark(cell.*);
@@ -369,6 +380,17 @@ pub fn relocateObjectProperties(o: *Object, v: anytype) void {
             gc_relocation.rewriteOptionalValueSlot(v, &accessor.set);
             gc_relocation.rewriteOptionalSlot(v, Object, &accessor.descriptor_cell);
         }
+    }
+    if (o.privateElements()) |elements| {
+        var it = elements.valueIterator();
+        while (it.next()) |elem| switch (elem.*) {
+            .field => |*val| gc_relocation.rewriteValueSlot(v, val),
+            .method => |*val| gc_relocation.rewriteValueSlot(v, val),
+            .accessor => |*a| {
+                gc_relocation.rewriteOptionalValueSlot(v, &a.get);
+                gc_relocation.rewriteOptionalValueSlot(v, &a.set);
+            },
+        };
     }
     if (o.cApiObjectOwner()) |owner| {
         var it = owner.custom_accessor_cells.valueIterator();
@@ -1251,6 +1273,7 @@ pub fn traceEnv(e: *Environment, v: anytype) void {
     }
     if (e.parent) |p| markManaged(v, p);
     if (e.with_object) |o| v.mark(o);
+    if (e.class_outer_code_owner) |o| v.mark(o);
     if (concurrent) e.unlockBindingsForTrace();
 }
 
@@ -1291,6 +1314,7 @@ pub fn relocateEnv(e: *Environment, v: anytype) void {
     }
     gc_relocation.rewriteOptionalSlot(v, Environment, &e.parent);
     gc_relocation.rewriteOptionalSlot(v, Object, &e.with_object);
+    gc_relocation.rewriteOptionalSlot(v, Object, &e.class_outer_code_owner);
 }
 
 test "realm error intrinsics trace and relocate every private identity" {
@@ -1619,15 +1643,22 @@ fn finalizeObjectBacking(o: *Object, a: std.mem.Allocator) usize {
         }
         released += 1;
     }
-    // `private_brands` reuses the "accessors" backing (see Object.addPrivateBrand)
-    // but is a separate map pointer the finalizer must also release, or a GC-
-    // collected branded object leaks its table + struct. Its keys are borrowed
-    // private-name slices (put without copying), so unlike attrs/accessors we do
-    // not free the keys.
+    // `private_brands` and `private_elements` reuse the "accessors" backing
+    // (see Object.addPrivateBrand / putPrivateElementUnlocked) with owned key
+    // copies so branded instances stay valid after a class code arena dies.
     if (o.privateBrands()) |pb| {
+        var it = pb.keyIterator();
+        while (it.next()) |key| a.free(key.*);
         pb.deinit(a);
         a.destroy(pb);
         o.clearPrivateBrands();
+    }
+    if (o.privateElements()) |pe| {
+        var it = pe.keyIterator();
+        while (it.next()) |key| a.free(key.*);
+        pe.deinit(a);
+        a.destroy(pe);
+        o.clearPrivateElements();
     }
     if (flags.key_order) {
         if (o.keyOrder()) |ord| {
@@ -2099,10 +2130,12 @@ pub fn traceFunction(f: *interp.Function, v: anytype) void {
     v.mark(f.home_object);
     v.mark(f.super_ctor);
     v.mark(f.derived_constructor);
+    v.mark(f.code_owner);
     v.mark(f.obj);
     if (f.import_meta_slot) |slot| if (slot.load()) |o| v.mark(o);
     markValue(v, f.arrow_this);
     markValue(v, f.arrow_new_target);
+    markValue(v, f.name_owner);
     if (f.this_cell) |cell| markValue(v, cell.value());
     for (f.with_stack) |object| v.mark(object);
     traceCapturedFrame(f.frame, v);
@@ -2123,11 +2156,13 @@ pub fn relocateFunction(f: *interp.Function, v: anytype) void {
     gc_relocation.rewriteOptionalSlot(v, Object, &f.home_object);
     gc_relocation.rewriteOptionalSlot(v, Object, &f.super_ctor);
     gc_relocation.rewriteOptionalSlot(v, Object, &f.derived_constructor);
+    gc_relocation.rewriteOptionalSlot(v, Object, &f.code_owner);
     gc_relocation.rewriteOptionalSlot(v, Object, &f.obj);
     if (f.import_meta_slot) |slot|
         gc_relocation.rewriteAtomicOptionalSlot(v, Object, &slot.obj);
     gc_relocation.rewriteValueSlot(v, &f.arrow_this);
     gc_relocation.rewriteValueSlot(v, &f.arrow_new_target);
+    gc_relocation.rewriteValueSlot(v, &f.name_owner);
     if (f.this_cell) |cell| gc_relocation.rewriteAtomicValueSlot(v, &cell.value_bits);
     for (f.with_stack) |*object|
         gc_relocation.rewriteRequiredSlot(v, Object, object);
@@ -2631,8 +2666,10 @@ pub fn traceGenerator(g: *vm.Generator, v: anytype) void {
         .with_object, .global_object => |object| v.mark(object),
         .empty, .static, .unresolvable => {},
     };
-    for (g.exec.handlers.items) |handler|
+    for (g.exec.handlers.items) |handler| {
         if (handler.environment) |environment| markManaged(v, environment);
+        v.mark(handler.code_owner);
+    }
     var frame = g.exec.frame;
     while (frame) |current| : (frame = current.parent) {
         markManaged(v, current);
@@ -2645,6 +2682,7 @@ pub fn traceGenerator(g: *vm.Generator, v: anytype) void {
     markValue(v, g.this_value);
     v.mark(g.home_object);
     v.mark(g.super_ctor);
+    v.mark(g.code_owner);
     if (g.import_meta_slot) |slot| v.mark(slot.load());
     v.mark(g.result);
     if (g.async_parent_promise) |parent| markManaged(v, parent);
@@ -2666,8 +2704,10 @@ pub fn relocateGenerator(g: *vm.Generator, v: anytype) void {
         .with_object, .global_object => |*object| gc_relocation.rewriteRequiredSlot(v, Object, object),
         .empty, .static, .unresolvable => {},
     };
-    for (g.exec.handlers.items) |*handler|
+    for (g.exec.handlers.items) |*handler| {
         gc_relocation.rewriteOptionalSlot(v, interp.Environment, &handler.environment);
+        gc_relocation.rewriteOptionalSlot(v, Object, &handler.code_owner);
+    }
     var frame = g.exec.frame;
     while (frame) |current| : (frame = current.parent) {
         gc_relocation.rewriteOptionalSlot(v, Environment, &current.closure_environment);
@@ -2679,6 +2719,7 @@ pub fn relocateGenerator(g: *vm.Generator, v: anytype) void {
     gc_relocation.rewriteValueSlot(v, &g.this_value);
     gc_relocation.rewriteOptionalSlot(v, Object, &g.home_object);
     gc_relocation.rewriteOptionalSlot(v, Object, &g.super_ctor);
+    gc_relocation.rewriteOptionalSlot(v, Object, &g.code_owner);
     if (g.import_meta_slot) |slot|
         gc_relocation.rewriteAtomicOptionalSlot(v, Object, &slot.obj);
     gc_relocation.rewriteOptionalSlot(v, Object, &g.result);
@@ -3098,10 +3139,13 @@ fn traceExecRoots(exec: *vm.Exec, v: anytype) void {
         .with_object, .global_object => |object| v.mark(object),
         .empty, .static, .unresolvable => {},
     };
-    for (exec.handlers.items) |handler|
+    for (exec.handlers.items) |handler| {
         if (handler.environment) |environment| markManaged(v, environment);
+        v.mark(handler.code_owner);
+    }
     v.mark(exec.saved_call_state.home_object);
     v.mark(exec.saved_call_state.super_ctor);
+    v.mark(exec.saved_call_state.current_code_owner);
     markValue(v, exec.saved_this);
     markValue(v, exec.saved_nt);
     v.mark(exec.saved_global);
@@ -3178,10 +3222,13 @@ fn relocateExecRoots(exec: *vm.Exec, v: anytype) void {
         .with_object, .global_object => |*object| gc_relocation.rewriteRequiredSlot(v, Object, object),
         .empty, .static, .unresolvable => {},
     };
-    for (exec.handlers.items) |*handler|
+    for (exec.handlers.items) |*handler| {
         gc_relocation.rewriteOptionalSlot(v, interp.Environment, &handler.environment);
+        gc_relocation.rewriteOptionalSlot(v, Object, &handler.code_owner);
+    }
     gc_relocation.rewriteOptionalSlot(v, Object, &exec.saved_call_state.home_object);
     gc_relocation.rewriteOptionalSlot(v, Object, &exec.saved_call_state.super_ctor);
+    gc_relocation.rewriteOptionalSlot(v, Object, &exec.saved_call_state.current_code_owner);
     gc_relocation.rewriteValueSlot(v, &exec.saved_this);
     gc_relocation.rewriteValueSlot(v, &exec.saved_nt);
     gc_relocation.rewriteOptionalSlot(v, Object, &exec.saved_global);
@@ -3264,6 +3311,7 @@ pub fn traceInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
         v.mark(call.caller_global);
         v.mark(call.caller_import_meta);
         v.mark(call.caller_function);
+        v.mark(call.caller_code_owner);
         if (call.caller_this_cell) |cell| markValue(v, cell.value());
     }
     var operand_roots = machine.gc_operand_roots;
@@ -3361,6 +3409,7 @@ pub fn traceInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
     if (machine.call_state.import_meta_slot) |slot| {
         if (slot.load()) |o| v.mark(o);
     } else if (machine.call_state.import_meta_obj) |o| v.mark(o);
+    v.mark(machine.call_state.current_code_owner);
     markValue(v, machine.ret_value);
     markValue(v, machine.this_value);
     markValue(v, machine.exception);
@@ -3427,6 +3476,7 @@ pub fn relocateInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
         gc_relocation.rewriteOptionalSlot(v, Object, &call.caller_global);
         gc_relocation.rewriteOptionalSlot(v, Object, &call.caller_import_meta);
         gc_relocation.rewriteOptionalSlot(v, Object, &call.caller_function);
+        gc_relocation.rewriteOptionalSlot(v, Object, &call.caller_code_owner);
         if (call.caller_this_cell) |cell| gc_relocation.rewriteAtomicValueSlot(v, &cell.value_bits);
     }
     var operand_roots = machine.gc_operand_roots;
@@ -3509,6 +3559,7 @@ pub fn relocateInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
     } else {
         gc_relocation.rewriteOptionalSlot(v, Object, &machine.call_state.import_meta_obj);
     }
+    gc_relocation.rewriteOptionalSlot(v, Object, &machine.call_state.current_code_owner);
     gc_relocation.rewriteValueSlot(v, &machine.ret_value);
     gc_relocation.rewriteValueSlot(v, &machine.this_value);
     gc_relocation.rewriteValueSlot(v, &machine.exception);
@@ -4956,7 +5007,10 @@ pub const Binding = struct {
             .object => {
                 const o: *Object = @ptrCast(@alignCast(cell));
                 if (o.cApiObjectOwner()) |owner| ctx.queueCApiObjectFinish(owner);
-                if (o.private_data != null) jsthread.finalizeNativePrivateData(o, ctx.gpa);
+                if (o.private_data != null) {
+                    jsthread.finalizeNativePrivateData(o, ctx.gpa);
+                    interp.finalizeNativePrivateData(o, ctx.gpa);
+                }
                 if (o.wasmGcReference()) |state| {
                     if (state.root) |root| if (state.release) |release| release(root, o);
                     state.root = null;
@@ -4993,7 +5047,7 @@ pub const Binding = struct {
                     }
                 }
                 const backing_flags = o.backingFlagsSnapshot();
-                if (hasObjectBacking(backing_flags) or o.privateBrands() != null) {
+                if (hasObjectBacking(backing_flags) or o.privateBrands() != null or o.privateElements() != null) {
                     const released = finalizeObjectBacking(o, o.backingAllocatorIfActive() orelse ctx.gpa);
                     if (released > 0) {
                         if (ctx.gc_finalizer_stats_out) |stats| stats.object_backing_releases += released;

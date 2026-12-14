@@ -1647,7 +1647,9 @@ pub const Environment = struct {
     /// only after heritage has completed. The class lexical Environment owns the
     /// exact outer map needed when its computed names finish or unwind.
     class_outer_private_map: ?*const PrivateNameMap = null,
+    class_outer_code_owner: ?*value.Object = null,
     class_private_environment_active: bool = false,
+    class_owns_code_arena: bool = false,
     /// True only when this Environment itself was allocated as a GC cell. The
     /// root realm Environment is embedded in Context and remains false. This is
     /// immutable after initialization, allowing precise Environment edges to
@@ -3467,6 +3469,9 @@ pub const Function = struct {
     /// `globalThis` property through the closure environment.
     realm_global: ?*value.Object = null,
     name: []const u8 = "",
+    /// Keeps a dynamically assigned `Function.name` StringCell alive even if JS
+    /// deletes the own `"name"` property, avoiding execution-arena copies.
+    name_owner: Value = Value.undef(),
     /// Fixed source location captured when the function value is created.
     /// Sampling positions advance through the body independently.
     definition_location: ?DebugStatementLocation = null,
@@ -3515,8 +3520,12 @@ pub const Function = struct {
     /// key). A direct eval inside this function's body resolves the private names it
     /// references through this map (`getWithEval(){ return eval("this.#x") }`).
     /// Captured lexically by every function, including arrows and nested functions.
-    /// The map and its storage-key strings are immutable Context-arena metadata.
+    /// Owned by `code_owner` when that cell is present, else Context-arena metadata.
     private_map: ?*const PrivateNameMap = null,
+    /// Optional GC-managed owner cell (`ObjectPrivateDataTag.owned_code_arena`)
+    /// keeping this function's per-evaluation desugared AST, private-name map,
+    /// and compiled chunks alive until the last referencing closure is collected.
+    code_owner: ?*value.Object = null,
     /// Arrow functions capture `this` lexically at creation (like `home_object`
     /// and `super_ctor`); every call uses this captured value and ignores any
     /// provided `this` (a `.call`/`.apply`/`.bind` thisArg, or the receiver of a
@@ -3665,6 +3674,7 @@ pub const TreeCallRoots = struct {
     caller_import_meta: ?*value.Object,
     caller_this_cell: ?*ThisCell,
     caller_function: ?*value.Object,
+    caller_code_owner: ?*value.Object = null,
 };
 
 /// Operands a shared native operator helper keeps live in its own Zig frame.
@@ -4194,6 +4204,9 @@ pub const CallerState = struct {
     /// currently executing (see Function.private_map). A direct eval uses it to
     /// rewrite the private names in the eval'd code to the right storage keys.
     current_private_map: ?*const PrivateNameMap = null,
+    /// Active GC-managed owner cell (`OwnedCodeArena`) for dynamically desugared
+    /// class/eval storage currently in scope. Propagated to newly created closures.
+    current_code_owner: ?*value.Object = null,
     /// True while a class field initializer (or static block) is executing, so a
     /// direct eval inside it inherits the field-initializer early errors:
     /// `super()` and `arguments` are forbidden (`super.prop` stays legal).
@@ -5499,19 +5512,16 @@ pub const Interpreter = struct {
     pub fn addPrivateMethodOrAccessorChecked(self: *Interpreter, o: *value.Object, home: ?*value.Object, name: []const u8) EvalError!void {
         try self.addPrivateBrandChecked(o, name);
         const h = home orelse return;
-        if (h.getAccessor(name)) |acc| {
-            try o.setAccessor(self.arena, name, acc.get, acc.set);
-            try o.setAttr(self.arena, name, .{ .enumerable = false, .configurable = false });
-        } else if (h.getOwn(name)) |v| {
-            try o.setOwn(self.arena, self.root_shape, name, v);
-            try o.setAttr(self.arena, name, .{ .writable = false, .enumerable = false, .configurable = false });
-        }
+        if (h.getPrivateElement(name)) |elem| switch (elem) {
+            .accessor => |acc| try o.setPrivateAccessor(self.arena, name, acc.get, acc.set),
+            .method => |v| try o.setPrivateMethod(self.arena, name, v),
+            .field => |v| try o.setPrivateField(self.arena, name, v),
+        };
     }
 
     pub fn initializePrivateClassField(self: *Interpreter, o: *value.Object, name: []const u8, field_value: Value) EvalError!void {
         try self.addPrivateBrandChecked(o, name);
-        try o.setOwn(self.arena, self.root_shape, name, field_value);
-        try o.setAttr(self.arena, name, .{ .writable = true, .enumerable = false, .configurable = false });
+        try o.setPrivateField(self.arena, name, field_value);
     }
 
     pub fn initializePublicClassField(self: *Interpreter, receiver: Value, key: []const u8, field_value: Value) EvalError!void {
@@ -8855,6 +8865,7 @@ pub const Interpreter = struct {
             .import_meta_slot = self.call_state.import_meta_slot,
             .module_referrer = self.call_state.cur_module,
             .private_map = self.call_state.current_private_map,
+            .code_owner = self.call_state.current_code_owner,
         };
         try obj.setJsFunction(self.arena, @ptrCast(func));
         // A `with` block's object Environment Record is part of the lexical chain
@@ -8884,36 +8895,40 @@ pub const Interpreter = struct {
         // generator throws a clear TypeError rather than running incorrectly.
         var admission_reason: BytecodeAdmissionReason = undefined;
         var admission_deferred = false;
-        compiler_mod.SharedFunctionCode.noteInstantiation(fnode);
-        const shared_code = compiler_mod.SharedFunctionCode.of(fnode);
+        const owned_code = if (func.code_owner) |owner| ownedCodeArenaOf(owner) else null;
+        if (owned_code == null) compiler_mod.SharedFunctionCode.noteInstantiation(fnode);
+        const shared_code = if (owned_code == null) compiler_mod.SharedFunctionCode.of(fnode) else null;
+        const compile_arena = if (owned_code) |owned| owned.allocator() else self.arena;
         if (fnode.is_generator) {
             const admission = if (shared_code) |shared|
                 shared.generator
             else
-                Compiler.admitGenerator(self.arena, fnode, true) catch |err| return self.compileAdmissionFailed(err);
+                Compiler.admitGenerator(compile_arena, fnode, true) catch |err| return self.compileAdmissionFailed(err);
             switch (admission) {
                 .compiled => |chunk| {
+                    if (owned_code != null) compiler_mod.LazyFunction.markChunkReclaimable(chunk);
                     func.gen_chunk = chunk;
                     admission_reason = .generator_compiled;
                 },
                 .rejected => |reason| admission_reason = generatorRejectionAdmission(reason),
             }
-            if (shared_code == null) self.publishFunctionCode(fnode, .{ .generator = admission });
+            if (owned_code == null and shared_code == null) self.publishFunctionCode(fnode, .{ .generator = admission });
         } else if (fnode.is_async) {
             // A plain async function compiles to a suspendable body (await is a
             // suspend point); null on unsupported syntax → tree-walk fallback.
             const admission = if (shared_code) |shared|
                 shared.async_function
             else
-                Compiler.admitAsync(self.arena, fnode, true) catch |err| return self.compileAdmissionFailed(err);
+                Compiler.admitAsync(compile_arena, fnode, true) catch |err| return self.compileAdmissionFailed(err);
             switch (admission) {
                 .compiled => |chunk| {
+                    if (owned_code != null) compiler_mod.LazyFunction.markChunkReclaimable(chunk);
                     func.async_chunk = chunk;
                     admission_reason = .async_compiled;
                 },
                 .rejected => |reason| admission_reason = asyncRejectionAdmission(reason),
             }
-            if (shared_code == null) self.publishFunctionCode(fnode, .{ .async_function = admission });
+            if (owned_code == null and shared_code == null) self.publishFunctionCode(fnode, .{ .async_function = admission });
         } else if (fnode.defer_plain_bytecode_compilation) {
             admission_reason = .synthetic;
             admission_deferred = true;
@@ -8947,6 +8962,7 @@ pub const Interpreter = struct {
         gc_mod.rememberFunction(func);
         if (func.compiledChunk()) |chunk| gc_mod.barrierChunkConstants(chunk);
         gc_mod.barrierFunctionEdge(func, fproto);
+        gc_mod.barrierFunctionEdge(func, func.code_owner);
         try installFunctionProps(self.arena, self.root_shape, obj, fnode.params, func.name);
         return Value.obj(obj);
     }
@@ -9013,6 +9029,15 @@ pub const Interpreter = struct {
     /// installed in `func`: the node's shared code when it has some, a fresh
     /// compilation otherwise.
     fn admitPlainFunctionInto(self: *Interpreter, func: *Function, fnode: *const ast.FunctionNode) EvalError!Compiler.PlainFunctionAdmission {
+        if (func.code_owner) |owner| {
+            const owned = ownedCodeArenaOf(owner);
+            const admission = Compiler.admitPlainFunction(owned.allocator(), fnode) catch |err| return self.compileAdmissionFailed(err);
+            if (admission == .compiled) {
+                compiler_mod.LazyFunction.markChunkReclaimable(admission.compiled.chunk);
+                @atomicStore(?*bc.Chunk, &func.chunk, admission.compiled.chunk, .release);
+            }
+            return admission;
+        }
         if (compiler_mod.SharedFunctionCode.of(fnode)) |shared| {
             const admission = shared.plain;
             if (admission == .compiled) @atomicStore(?*bc.Chunk, &func.chunk, admission.compiled.chunk, .release);
@@ -9316,14 +9341,35 @@ pub const Interpreter = struct {
     /// parser-assigned bare name.
     fn nameAccessor(self: *Interpreter, fnv: Value, prefix: []const u8, name_str: []const u8) EvalError!void {
         if (!fnv.isObject() or !fnv.asObj().isCallableObject()) return;
+        const fn_root = try self.pushTempRoot(fnv);
+        defer self.restoreTempRoots(fn_root);
         // A literal key's accessor already carries this name from the parser;
-        // reuse those bytes rather than leaving a fresh copy in the execution
-        // arena on every evaluation (#1142). Computed keys still format here.
-        const nm = if (funcOf(fnv)) |f| (if (isPrefixedName(f.name, prefix, name_str)) f.name else null) else null;
-        const name_bytes = nm orelse try std.fmt.allocPrint(self.arena, "{s} {s}", .{ prefix, name_str });
-        try fnv.asObj().setOwn(self.arena, self.root_shape, "name", try Value.strAlloc(self.arena, name_bytes));
-        try fnv.asObj().setAttr(self.arena, "name", .{ .writable = false, .enumerable = false, .configurable = true });
-        if (funcOf(fnv)) |f| f.name = name_bytes;
+        // reuse those bytes rather than formatting again (#1142). Computed keys
+        // format in scratch storage and keep ownership in the GC StringCell.
+        const existing_nm = if (funcOf(fnv)) |f| (if (isPrefixedName(f.name, prefix, name_str)) f.name else null) else null;
+        const scratch = gc_mod.temporaryAllocator(self.arena);
+        const formatted = if (existing_nm == null)
+            try std.fmt.allocPrint(scratch, "{s} {s}", .{ prefix, name_str })
+        else
+            null;
+        defer if (formatted) |buf| scratch.free(buf);
+        const name_bytes = existing_nm orelse formatted.?;
+        const name_val = try Value.strAlloc(self.arena, name_bytes);
+        const name_root = try self.pushTempRoot(name_val);
+        const rooted_fnv = self.tempRoot(fn_root, fnv);
+        try rooted_fnv.asObj().setOwn(self.arena, self.root_shape, "name", name_val);
+        try rooted_fnv.asObj().setAttr(self.arena, "name", .{ .writable = false, .enumerable = false, .configurable = true });
+        const final_fnv = self.tempRoot(fn_root, fnv);
+        const final_name = self.tempRoot(name_root, name_val);
+        if (funcOf(final_fnv)) |f| {
+            if (existing_nm) |nm| {
+                f.name = nm;
+            } else {
+                f.name_owner = final_name;
+                f.name = final_name.asStringCell().bytes;
+                gc_mod.barrierValueFromManaged(gc_mod.functionCell(f), final_name);
+            }
+        }
     }
 
     /// Whether `name` is exactly `<prefix> <key>`.
@@ -9337,6 +9383,37 @@ pub const Interpreter = struct {
     /// The function-name string a property key contributes (PropertyName's name):
     /// a string key as-is, a symbol as `[description]` (or `""` when undescribed),
     /// else ToString. Used to name concise methods/accessors from their key.
+    pub const TempKeyDisplayName = struct {
+        bytes: []const u8,
+        owned: bool = false,
+    };
+
+    /// Like `keyDisplayName`, allocating any formatted/coerced bytes in `alloc`
+    /// instead of the execution arena so callers can reclaim them immediately.
+    pub fn keyDisplayNameInto(self: *Interpreter, alloc: std.mem.Allocator, kv: Value) EvalError!TempKeyDisplayName {
+        if (kv.isObject() and kv.asObj().is_symbol) {
+            if (kv.asObj().symbolDescription()) |d| {
+                return .{ .bytes = try std.fmt.allocPrint(alloc, "[{s}]", .{d}), .owned = true };
+            }
+            return .{ .bytes = "", .owned = false };
+        }
+        if (kv.isString()) {
+            const cell = kv.asStringCell();
+            const bytes = try kv.asWtf8(alloc);
+            return .{ .bytes = bytes, .owned = bytes.len > 0 and bytes.ptr != cell.bytes.ptr };
+        }
+        if (!kv.isObject()) {
+            const bytes = try kv.toString(alloc);
+            // Primitive numbers/bigints allocate; static bool/null/undefined do not.
+            const owned = kv.isNumber();
+            return .{ .bytes = bytes, .owned = owned };
+        }
+        var name_root: OperandFrame(1) = .{};
+        name_root.enter(self);
+        defer name_root.leave(self);
+        return .{ .bytes = try alloc.dupe(u8, try self.toStringWtf8Rooted(kv, name_root.slot(0))), .owned = true };
+    }
+
     pub fn keyDisplayName(self: *Interpreter, kv: Value) EvalError![]const u8 {
         if (kv.isObject() and kv.asObj().is_symbol)
             return if (kv.asObj().symbolDescription()) |d| try std.fmt.allocPrint(self.arena, "[{s}]", .{d}) else "";
@@ -9379,7 +9456,13 @@ pub const Interpreter = struct {
     /// evaluated ToPropertyKey. No conversion callback may run during naming.
     pub fn nameAnonValueForKey(self: *Interpreter, val: Value, key: Value) EvalError!void {
         std.debug.assert(key.isString() or (key.isObject() and key.asObj().is_symbol));
-        try self.nameAnonValue(val, try self.keyDisplayName(key));
+        const val_root = try self.pushTempRoot(val);
+        defer self.restoreTempRoots(val_root);
+        const key_root = try self.pushTempRoot(key);
+        const scratch = gc_mod.temporaryAllocator(self.arena);
+        const display = try self.keyDisplayNameInto(scratch, self.tempRoot(key_root, key));
+        defer if (display.owned) scratch.free(display.bytes);
+        try self.nameAnonValue(self.tempRoot(val_root, val), display.bytes);
     }
 
     /// The naming step of NamedEvaluation, without the syntactic isAnonFnDef gate.
@@ -9389,30 +9472,137 @@ pub const Interpreter = struct {
     pub fn nameAnonValue(self: *Interpreter, val: Value, name: []const u8) EvalError!void {
         if (name.len == 0) return;
         if (!val.isObject() or !val.asObj().isCallableObject()) return;
-        const o = val.asObj();
-        if (o.getOwn("name")) |c| {
+        const val_root = try self.pushTempRoot(val);
+        defer self.restoreTempRoots(val_root);
+        const o0 = val.asObj();
+        if (o0.getOwn("name")) |c| {
             // Already has a meaningful own `name`: a non-empty string, or — for a
             // class with an explicit `static name(){}`/field — a non-string value.
             // Only an empty-string placeholder (a freshly-built anonymous class)
             // is overridable.
             if (!c.isString() or c.asStr().len != 0) return;
         }
-        // Function.name is unmanaged diagnostic metadata, unlike the public
-        // String Value. A computed key may borrow a movable String cell, and
-        // deleting the public name must not release the internal name's bytes.
-        const function = funcOf(val);
-        const retained_name = if (function != null) try self.arena.dupe(u8, name) else name;
-        try o.setOwn(self.arena, self.root_shape, "name", try Value.strAlloc(self.arena, name));
+        // Keep the diagnostic Function.name owned by the GC StringCell created
+        // for the own `"name"` property (rather than copying into the execution
+        // arena), so deleting `fn.name` leaves `f.name` valid until `fn` dies.
+        const name_val = try Value.strAlloc(self.arena, name);
+        const name_root = try self.pushTempRoot(name_val);
+        const o = self.tempRoot(val_root, val).asObj();
+        try o.setOwn(self.arena, self.root_shape, "name", name_val);
         try o.setAttr(self.arena, "name", .{ .writable = false, .enumerable = false, .configurable = true });
-        if (function) |f| f.name = retained_name;
+        const final_val = self.tempRoot(val_root, val);
+        const final_name = self.tempRoot(name_root, name_val);
+        if (funcOf(final_val)) |f| {
+            f.name_owner = final_name;
+            f.name = final_name.asStringCell().bytes;
+            gc_mod.barrierValueFromManaged(gc_mod.functionCell(f), final_name);
+        }
+    }
+
+    /// GC-owned arena backing per-evaluation class desugaring (private names,
+    /// auto-accessors, computed instance fields, dynamic inferred names) and
+    /// dynamic code. Wrapped in an `.object` cell tagged `.owned_code_arena`;
+    /// when the last referencing closure is collected, `finalizeNativePrivateData`
+    /// releases the arena back to the realm's backing allocator.
+    pub const OwnedCodeArena = struct {
+        arena_state: std.heap.ArenaAllocator,
+        /// Optional enclosing code owner kept alive as a strong GC edge (e.g. a
+        /// nested class evaluated inside an outer class's private environment).
+        parent: ?*value.Object = null,
+        /// Serializes concurrent lazy compilation from multiple threads sharing
+        /// closures over this arena under `parallel_js`.
+        lock: std.atomic.Mutex = .unlocked,
+
+        fn acquire(self: *OwnedCodeArena) void {
+            var spins: usize = 0;
+            while (!self.lock.tryLock()) : (spins += 1) {
+                if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            }
+        }
+
+        pub fn allocator(self: *OwnedCodeArena) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &vtable,
+            };
+        }
+
+        const vtable = std.mem.Allocator.VTable{
+            .alloc = allocLocked,
+            .resize = resizeLocked,
+            .remap = remapLocked,
+            .free = freeLocked,
+        };
+
+        fn allocLocked(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *OwnedCodeArena = @ptrCast(@alignCast(ctx));
+            self.acquire();
+            defer self.lock.unlock();
+            return self.arena_state.allocator().rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resizeLocked(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *OwnedCodeArena = @ptrCast(@alignCast(ctx));
+            self.acquire();
+            defer self.lock.unlock();
+            return self.arena_state.allocator().rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remapLocked(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *OwnedCodeArena = @ptrCast(@alignCast(ctx));
+            self.acquire();
+            defer self.lock.unlock();
+            return self.arena_state.allocator().rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn freeLocked(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *OwnedCodeArena = @ptrCast(@alignCast(ctx));
+            self.acquire();
+            defer self.lock.unlock();
+            self.arena_state.allocator().rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    pub fn ownedCodeArenaOf(owner: *value.Object) *OwnedCodeArena {
+        std.debug.assert(owner.private_data_tag == .owned_code_arena);
+        return @ptrCast(@alignCast(owner.private_data.?));
+    }
+
+    pub fn allocOwnedCodeArena(self: *Interpreter, parent: ?*value.Object) EvalError!*value.Object {
+        const parent_root = if (parent) |p| try self.pushTempRoot(Value.obj(p)) else null;
+        defer if (parent_root) |root| self.restoreTempRoots(root);
+        const backing = gc_mod.temporaryAllocator(self.arena);
+        const state = try backing.create(OwnedCodeArena);
+        errdefer backing.destroy(state);
+        state.* = .{
+            .arena_state = std.heap.ArenaAllocator.init(backing),
+            .parent = null,
+        };
+        errdefer state.arena_state.deinit();
+        const owner = try gc_mod.allocObj(self.arena);
+        const rooted_parent: ?*value.Object = if (parent_root) |root|
+            self.tempRoot(root, Value.obj(parent.?)).asObj()
+        else
+            null;
+        state.parent = rooted_parent;
+        owner.* = .{
+            .private_data = @ptrCast(state),
+            .private_data_tag = .owned_code_arena,
+        };
+        if (rooted_parent) |p| gc_mod.barrierCellFrom(owner, p);
+        return owner;
     }
 
     fn nextPrivateStorageKey(self: *Interpreter, name: []const u8) ![]const u8 {
+        return self.nextPrivateStorageKeyInto(self.arena, name);
+    }
+
+    fn nextPrivateStorageKeyInto(self: *Interpreter, alloc: std.mem.Allocator, name: []const u8) ![]const u8 {
         const id = if (self.private_name_serial) |serial|
             try mintUniqueAtomicSerial(u64, serial)
         else
             try mintUniqueLocalSerial(u64, &self.private_name_serial_local);
-        return std.fmt.allocPrint(self.arena, "{s}\x00{d}", .{ name, id });
+        return std.fmt.allocPrint(alloc, "{s}\x00{d}", .{ name, id });
     }
 
     fn remapPrivateName(map: *const PrivateNameMap, name: []const u8) []const u8 {
@@ -9597,41 +9787,57 @@ pub const Interpreter = struct {
     // directly, and works for nested classes / async / the VM) unchanged.
 
     fn deepCopyNodes(self: *Interpreter, nodes: []const *Node) EvalError![]*Node {
-        const out = try self.arena.alloc(*Node, nodes.len);
-        for (nodes, 0..) |n, i| out[i] = try self.deepCopyNode(n);
+        return self.deepCopyNodesInto(self.arena, nodes);
+    }
+
+    fn deepCopyNodesInto(self: *Interpreter, alloc: std.mem.Allocator, nodes: []const *Node) EvalError![]*Node {
+        const out = try alloc.alloc(*Node, nodes.len);
+        for (nodes, 0..) |n, i| out[i] = try self.deepCopyNodeInto(alloc, n);
         return out;
     }
 
     fn deepCopyOpt(self: *Interpreter, n: ?*Node) EvalError!?*Node {
-        return if (n) |x| try self.deepCopyNode(x) else null;
+        return self.deepCopyOptInto(self.arena, n);
+    }
+
+    fn deepCopyOptInto(self: *Interpreter, alloc: std.mem.Allocator, n: ?*Node) EvalError!?*Node {
+        return if (n) |x| try self.deepCopyNodeInto(alloc, x) else null;
     }
 
     fn deepCopyFunction(self: *Interpreter, f: *const ast.FunctionNode) EvalError!*ast.FunctionNode {
-        const nf = try self.arena.create(ast.FunctionNode);
+        return self.deepCopyFunctionInto(self.arena, f);
+    }
+
+    fn deepCopyFunctionInto(self: *Interpreter, alloc: std.mem.Allocator, f: *const ast.FunctionNode) EvalError!*ast.FunctionNode {
+        const nf = try alloc.create(ast.FunctionNode);
         nf.* = f.*; // scalars + flags
         // The copy is a different node: it has made no function yet, and its
         // body is about to be rewritten, so the original's code is not its code.
         nf.shared_code = .{};
-        const params = try self.arena.alloc(ast.Param, f.params.len);
+        const params = try alloc.alloc(ast.Param, f.params.len);
         for (f.params, 0..) |p, i| params[i] = .{
             .name = p.name,
-            .default = try self.deepCopyOpt(p.default),
+            .default = try self.deepCopyOptInto(alloc, p.default),
             .is_rest = p.is_rest,
-            .pattern = try self.deepCopyOpt(p.pattern),
+            .pattern = try self.deepCopyOptInto(alloc, p.pattern),
         };
         nf.params = params;
-        nf.body = try self.deepCopyNode(f.body);
+        nf.body = try self.deepCopyNodeInto(alloc, f.body);
         return nf;
     }
 
     fn deepCopyClassMembers(self: *Interpreter, members: []const ast.ClassMember) EvalError![]ast.ClassMember {
-        const out = try self.arena.alloc(ast.ClassMember, members.len);
+        return self.deepCopyClassMembersInto(self.arena, members);
+    }
+
+    fn deepCopyClassMembersInto(self: *Interpreter, alloc: std.mem.Allocator, members: []const ast.ClassMember) EvalError![]ast.ClassMember {
+        const out = try alloc.alloc(ast.ClassMember, members.len);
         for (members, 0..) |m, i| {
             out[i] = m; // scalars (key, flags, accessor/auto-accessor)
-            out[i].key_expr = try self.deepCopyOpt(m.key_expr);
-            out[i].func = try self.deepCopyOpt(m.func);
-            out[i].field_init = try self.deepCopyOpt(m.field_init);
-            out[i].static_block = try self.deepCopyOpt(m.static_block);
+            out[i].key_expr = try self.deepCopyOptInto(alloc, m.key_expr);
+            out[i].func = try self.deepCopyOptInto(alloc, m.func);
+            out[i].field_init = try self.deepCopyOptInto(alloc, m.field_init);
+            out[i].static_block = try self.deepCopyOptInto(alloc, m.static_block);
         }
         return out;
     }
@@ -9643,14 +9849,14 @@ pub const Interpreter = struct {
     /// copied in the recursive form's order -- the leftmost operand, then each
     /// link's right operand bottom-up -- and each link's copy is built once
     /// both of its operands exist.
-    noinline fn deepCopyChain(self: *Interpreter, top: *const Node) EvalError!*Node {
+    noinline fn deepCopyChainInto(self: *Interpreter, alloc: std.mem.Allocator, top: *const Node) EvalError!*Node {
         const scratch = self.scratch_allocator orelse self.arena;
         var spine: ast.ChainSpine(*const Node) = .{};
         defer spine.deinit(scratch);
-        var copy = try self.deepCopyNode(try spine.collect(scratch, top));
+        var copy = try self.deepCopyNodeInto(alloc, try spine.collect(scratch, top));
         while (spine.pop()) |link| {
-            const right = try self.deepCopyNode(ast.chainRight(link));
-            const n = try self.arena.create(Node);
+            const right = try self.deepCopyNodeInto(alloc, ast.chainRight(link));
+            const n = try alloc.create(Node);
             n.* = switch (link.*) {
                 .binary => |b| .{ .binary = .{ .op = b.op, .left = copy, .right = right } },
                 .logical => |l| .{ .logical = .{ .op = l.op, .left = copy, .right = right } },
@@ -9663,89 +9869,93 @@ pub const Interpreter = struct {
     }
 
     fn deepCopyNode(self: *Interpreter, node: *const Node) EvalError!*Node {
+        return self.deepCopyNodeInto(self.arena, node);
+    }
+
+    fn deepCopyNodeInto(self: *Interpreter, alloc: std.mem.Allocator, node: *const Node) EvalError!*Node {
         try self.checkNesting();
-        if (ast.isChainLink(node)) return self.deepCopyChain(node);
-        const n = try self.arena.create(Node);
+        if (ast.isChainLink(node)) return self.deepCopyChainInto(alloc, node);
+        const n = try alloc.create(Node);
         n.* = switch (node.*) {
             .number, .bigint_lit, .string, .boolean, .null_lit, .undefined_lit, .elision, .this_expr, .new_target_expr, .regex_literal, .identifier, .private_identifier, .break_stmt, .continue_stmt, .import_decl, .import_meta => node.*,
-            .unary => |u| .{ .unary = .{ .op = u.op, .operand = try self.deepCopyNode(u.operand) } },
-            .delete_expr => |x| .{ .delete_expr = try self.deepCopyNode(x) },
-            .update => |u| .{ .update = .{ .inc = u.inc, .prefix = u.prefix, .target = try self.deepCopyNode(u.target) } },
-            .binary, .logical, .sequence => unreachable, // copied by deepCopyChain
-            .assign => |a| .{ .assign = .{ .target = try self.deepCopyNode(a.target), .value = try self.deepCopyNode(a.value) } },
-            .op_assign => |a| .{ .op_assign = .{ .target = try self.deepCopyNode(a.target), .op = a.op, .value = try self.deepCopyNode(a.value) } },
-            .logical_assign => |a| .{ .logical_assign = .{ .target = try self.deepCopyNode(a.target), .op = a.op, .value = try self.deepCopyNode(a.value) } },
-            .conditional => |c| .{ .conditional = .{ .cond = try self.deepCopyNode(c.cond), .consequent = try self.deepCopyNode(c.consequent), .alternate = try self.deepCopyNode(c.alternate) } },
-            .function => |f| .{ .function = try self.deepCopyFunction(f) },
-            .yield_expr => |y| .{ .yield_expr = .{ .argument = try self.deepCopyOpt(y.argument), .delegate = y.delegate, .offset = y.offset } },
-            .await_expr => |a| .{ .await_expr = .{ .argument = try self.deepCopyNode(a.argument), .offset = a.offset } },
+            .unary => |u| .{ .unary = .{ .op = u.op, .operand = try self.deepCopyNodeInto(alloc, u.operand) } },
+            .delete_expr => |x| .{ .delete_expr = try self.deepCopyNodeInto(alloc, x) },
+            .update => |u| .{ .update = .{ .inc = u.inc, .prefix = u.prefix, .target = try self.deepCopyNodeInto(alloc, u.target) } },
+            .binary, .logical, .sequence => unreachable, // copied by deepCopyChainInto
+            .assign => |a| .{ .assign = .{ .target = try self.deepCopyNodeInto(alloc, a.target), .value = try self.deepCopyNodeInto(alloc, a.value) } },
+            .op_assign => |a| .{ .op_assign = .{ .target = try self.deepCopyNodeInto(alloc, a.target), .op = a.op, .value = try self.deepCopyNodeInto(alloc, a.value) } },
+            .logical_assign => |a| .{ .logical_assign = .{ .target = try self.deepCopyNodeInto(alloc, a.target), .op = a.op, .value = try self.deepCopyNodeInto(alloc, a.value) } },
+            .conditional => |c| .{ .conditional = .{ .cond = try self.deepCopyNodeInto(alloc, c.cond), .consequent = try self.deepCopyNodeInto(alloc, c.consequent), .alternate = try self.deepCopyNodeInto(alloc, c.alternate) } },
+            .function => |f| .{ .function = try self.deepCopyFunctionInto(alloc, f) },
+            .yield_expr => |y| .{ .yield_expr = .{ .argument = try self.deepCopyOptInto(alloc, y.argument), .delegate = y.delegate, .offset = y.offset } },
+            .await_expr => |a| .{ .await_expr = .{ .argument = try self.deepCopyNodeInto(alloc, a.argument), .offset = a.offset } },
             // A nested class owns a later ClassDefinitionEvaluation. Its parent
             // copy never rewrites across this boundary, so sharing the immutable
             // subtree lets that evaluation copy only its own body (#927).
             .class_expr => node.*,
-            .super_call => |call| .{ .super_call = .{ .args = try self.deepCopyNodes(call.args), .super_offset = call.super_offset, .call_offset = call.call_offset } },
-            .super_member => |sm| .{ .super_member = .{ .property = sm.property, .computed = try self.deepCopyOpt(sm.computed), .super_offset = sm.super_offset } },
-            .call => |c| .{ .call = .{ .callee = try self.deepCopyNode(c.callee), .args = try self.deepCopyNodes(c.args), .optional = c.optional, .source = c.source, .callee_len = c.callee_len } },
-            .new_expr => |x| .{ .new_expr = .{ .callee = try self.deepCopyNode(x.callee), .args = try self.deepCopyNodes(x.args), .source = x.source } },
+            .super_call => |call| .{ .super_call = .{ .args = try self.deepCopyNodesInto(alloc, call.args), .super_offset = call.super_offset, .call_offset = call.call_offset } },
+            .super_member => |sm| .{ .super_member = .{ .property = sm.property, .computed = try self.deepCopyOptInto(alloc, sm.computed), .super_offset = sm.super_offset } },
+            .call => |c| .{ .call = .{ .callee = try self.deepCopyNodeInto(alloc, c.callee), .args = try self.deepCopyNodesInto(alloc, c.args), .optional = c.optional, .source = c.source, .callee_len = c.callee_len } },
+            .new_expr => |x| .{ .new_expr = .{ .callee = try self.deepCopyNodeInto(alloc, x.callee), .args = try self.deepCopyNodesInto(alloc, x.args), .source = x.source } },
             .tagged_template => |t| blk: {
-                const nt = try self.arena.create(ast.TaggedTemplate);
-                nt.* = .{ .tag = try self.deepCopyNode(t.tag), .cooked = t.cooked, .raw = t.raw, .exprs = try self.deepCopyNodes(t.exprs), .source = t.source };
+                const nt = try alloc.create(ast.TaggedTemplate);
+                nt.* = .{ .tag = try self.deepCopyNodeInto(alloc, t.tag), .cooked = t.cooked, .raw = t.raw, .exprs = try self.deepCopyNodesInto(alloc, t.exprs), .source = t.source };
                 break :blk .{ .tagged_template = nt };
             },
-            .member => |m| .{ .member = .{ .object = try self.deepCopyNode(m.object), .property = m.property, .property_offset = m.property_offset, .computed = try self.deepCopyOpt(m.computed), .optional = m.optional, .source = m.source } },
-            .optional_chain => |x| .{ .optional_chain = try self.deepCopyNode(x) },
-            .field_init_value => |x| .{ .field_init_value = .{ .expression = try self.deepCopyNode(x.expression), .name = x.name } },
-            .private_field_def => |d| .{ .private_field_def = .{ .name = d.name, .value = try self.deepCopyNode(d.value) } },
+            .member => |m| .{ .member = .{ .object = try self.deepCopyNodeInto(alloc, m.object), .property = m.property, .property_offset = m.property_offset, .computed = try self.deepCopyOptInto(alloc, m.computed), .optional = m.optional, .source = m.source } },
+            .optional_chain => |x| .{ .optional_chain = try self.deepCopyNodeInto(alloc, x) },
+            .field_init_value => |x| .{ .field_init_value = .{ .expression = try self.deepCopyNodeInto(alloc, x.expression), .name = x.name } },
+            .private_field_def => |d| .{ .private_field_def = .{ .name = d.name, .value = try self.deepCopyNodeInto(alloc, d.value) } },
             .object_lit => |props| blk: {
-                const out = try self.arena.alloc(ast.Property, props.len);
-                for (props, 0..) |p, i| out[i] = .{ .key = p.key, .key_expr = try self.deepCopyOpt(p.key_expr), .value = try self.deepCopyNode(p.value), .accessor = p.accessor, .is_spread = p.is_spread, .proto_setter = p.proto_setter };
+                const out = try alloc.alloc(ast.Property, props.len);
+                for (props, 0..) |p, i| out[i] = .{ .key = p.key, .key_expr = try self.deepCopyOptInto(alloc, p.key_expr), .value = try self.deepCopyNodeInto(alloc, p.value), .accessor = p.accessor, .is_spread = p.is_spread, .proto_setter = p.proto_setter };
                 break :blk .{ .object_lit = out };
             },
-            .array_lit => |items| .{ .array_lit = try self.deepCopyNodes(items) },
-            .spread => |x| .{ .spread = try self.deepCopyNode(x) },
+            .array_lit => |items| .{ .array_lit = try self.deepCopyNodesInto(alloc, items) },
+            .spread => |x| .{ .spread = try self.deepCopyNodeInto(alloc, x) },
             .obj_pattern => |pat| blk: {
-                const props = try self.arena.alloc(ast.ObjPatProp, pat.props.len);
-                for (pat.props, 0..) |p, i| props[i] = .{ .key = p.key, .key_expr = try self.deepCopyOpt(p.key_expr), .target = try self.deepCopyNode(p.target), .default = try self.deepCopyOpt(p.default) };
-                break :blk .{ .obj_pattern = .{ .props = props, .rest = try self.deepCopyOpt(pat.rest) } };
+                const props = try alloc.alloc(ast.ObjPatProp, pat.props.len);
+                for (pat.props, 0..) |p, i| props[i] = .{ .key = p.key, .key_expr = try self.deepCopyOptInto(alloc, p.key_expr), .target = try self.deepCopyNodeInto(alloc, p.target), .default = try self.deepCopyOptInto(alloc, p.default) };
+                break :blk .{ .obj_pattern = .{ .props = props, .rest = try self.deepCopyOptInto(alloc, pat.rest) } };
             },
             .arr_pattern => |pat| blk: {
-                const elems = try self.arena.alloc(ast.ArrPatElem, pat.elems.len);
-                for (pat.elems, 0..) |el, i| elems[i] = .{ .target = try self.deepCopyOpt(el.target), .default = try self.deepCopyOpt(el.default) };
-                break :blk .{ .arr_pattern = .{ .elems = elems, .rest = try self.deepCopyOpt(pat.rest) } };
+                const elems = try alloc.alloc(ast.ArrPatElem, pat.elems.len);
+                for (pat.elems, 0..) |el, i| elems[i] = .{ .target = try self.deepCopyOptInto(alloc, el.target), .default = try self.deepCopyOptInto(alloc, el.default) };
+                break :blk .{ .arr_pattern = .{ .elems = elems, .rest = try self.deepCopyOptInto(alloc, pat.rest) } };
             },
-            .var_decl => |vd| .{ .var_decl = .{ .kind = vd.kind, .name = vd.name, .init = try self.deepCopyOpt(vd.init), .dispose = vd.dispose, .await_offset = vd.await_offset } },
-            .destructure_decl => |dd| .{ .destructure_decl = .{ .kind = dd.kind, .pattern = try self.deepCopyNode(dd.pattern), .init = try self.deepCopyNode(dd.init) } },
-            .func_decl => |f| .{ .func_decl = try self.deepCopyFunction(f) },
-            .return_stmt => |x| .{ .return_stmt = try self.deepCopyOpt(x) },
-            .throw_stmt => |x| .{ .throw_stmt = try self.deepCopyNode(x) },
+            .var_decl => |vd| .{ .var_decl = .{ .kind = vd.kind, .name = vd.name, .init = try self.deepCopyOptInto(alloc, vd.init), .dispose = vd.dispose, .await_offset = vd.await_offset } },
+            .destructure_decl => |dd| .{ .destructure_decl = .{ .kind = dd.kind, .pattern = try self.deepCopyNodeInto(alloc, dd.pattern), .init = try self.deepCopyNodeInto(alloc, dd.init) } },
+            .func_decl => |f| .{ .func_decl = try self.deepCopyFunctionInto(alloc, f) },
+            .return_stmt => |x| .{ .return_stmt = try self.deepCopyOptInto(alloc, x) },
+            .throw_stmt => |x| .{ .throw_stmt = try self.deepCopyNodeInto(alloc, x) },
             .try_stmt => |t| blk: {
-                const nt = try self.arena.create(ast.TryNode);
-                nt.* = .{ .block = try self.deepCopyNode(t.block), .catch_param = try self.deepCopyOpt(t.catch_param), .catch_block = try self.deepCopyOpt(t.catch_block), .finally_block = try self.deepCopyOpt(t.finally_block) };
+                const nt = try alloc.create(ast.TryNode);
+                nt.* = .{ .block = try self.deepCopyNodeInto(alloc, t.block), .catch_param = try self.deepCopyOptInto(alloc, t.catch_param), .catch_block = try self.deepCopyOptInto(alloc, t.catch_block), .finally_block = try self.deepCopyOptInto(alloc, t.finally_block) };
                 break :blk .{ .try_stmt = nt };
             },
-            .labeled_stmt => |l| .{ .labeled_stmt = .{ .label = l.label, .body = try self.deepCopyNode(l.body) } },
-            .expr_stmt => |x| .{ .expr_stmt = try self.deepCopyNode(x) },
-            .block => |stmts| .{ .block = try self.deepCopyNodes(stmts) },
+            .labeled_stmt => |l| .{ .labeled_stmt = .{ .label = l.label, .body = try self.deepCopyNodeInto(alloc, l.body) } },
+            .expr_stmt => |x| .{ .expr_stmt = try self.deepCopyNodeInto(alloc, x) },
+            .block => |stmts| .{ .block = try self.deepCopyNodesInto(alloc, stmts) },
             .debugger_stmt => .debugger_stmt,
-            .decl_group => |stmts| .{ .decl_group = try self.deepCopyNodes(stmts) },
-            .if_stmt => |i| .{ .if_stmt = .{ .cond = try self.deepCopyNode(i.cond), .consequent = try self.deepCopyNode(i.consequent), .alternate = try self.deepCopyOpt(i.alternate) } },
-            .while_stmt => |w| .{ .while_stmt = .{ .cond = try self.deepCopyNode(w.cond), .body = try self.deepCopyNode(w.body) } },
-            .do_while_stmt => |d| .{ .do_while_stmt = .{ .body = try self.deepCopyNode(d.body), .cond = try self.deepCopyNode(d.cond) } },
-            .for_stmt => |f| .{ .for_stmt = .{ .init = try self.deepCopyOpt(f.init), .cond = try self.deepCopyOpt(f.cond), .update = try self.deepCopyOpt(f.update), .body = try self.deepCopyNode(f.body) } },
+            .decl_group => |stmts| .{ .decl_group = try self.deepCopyNodesInto(alloc, stmts) },
+            .if_stmt => |i| .{ .if_stmt = .{ .cond = try self.deepCopyNodeInto(alloc, i.cond), .consequent = try self.deepCopyNodeInto(alloc, i.consequent), .alternate = try self.deepCopyOptInto(alloc, i.alternate) } },
+            .while_stmt => |w| .{ .while_stmt = .{ .cond = try self.deepCopyNodeInto(alloc, w.cond), .body = try self.deepCopyNodeInto(alloc, w.body) } },
+            .do_while_stmt => |d| .{ .do_while_stmt = .{ .body = try self.deepCopyNodeInto(alloc, d.body), .cond = try self.deepCopyNodeInto(alloc, d.cond) } },
+            .for_stmt => |f| .{ .for_stmt = .{ .init = try self.deepCopyOptInto(alloc, f.init), .cond = try self.deepCopyOptInto(alloc, f.cond), .update = try self.deepCopyOptInto(alloc, f.update), .body = try self.deepCopyNodeInto(alloc, f.body) } },
             .for_in => |f| blk: {
-                const nf = try self.arena.create(ast.ForIn);
-                nf.* = .{ .decl_kind = f.decl_kind, .target = try self.deepCopyNode(f.target), .var_init = try self.deepCopyOpt(f.var_init), .iterable = try self.deepCopyNode(f.iterable), .body = try self.deepCopyNode(f.body), .is_of = f.is_of, .is_await = f.is_await, .dispose = f.dispose, .await_offset = f.await_offset };
+                const nf = try alloc.create(ast.ForIn);
+                nf.* = .{ .decl_kind = f.decl_kind, .target = try self.deepCopyNodeInto(alloc, f.target), .var_init = try self.deepCopyOptInto(alloc, f.var_init), .iterable = try self.deepCopyNodeInto(alloc, f.iterable), .body = try self.deepCopyNodeInto(alloc, f.body), .is_of = f.is_of, .is_await = f.is_await, .dispose = f.dispose, .await_offset = f.await_offset };
                 break :blk .{ .for_in = nf };
             },
             .switch_stmt => |s| blk: {
-                const cases = try self.arena.alloc(ast.SwitchCase, s.cases.len);
-                for (s.cases, 0..) |c, i| cases[i] = .{ .@"test" = try self.deepCopyOpt(c.@"test"), .body = try self.deepCopyNodes(c.body) };
-                break :blk .{ .switch_stmt = .{ .disc = try self.deepCopyNode(s.disc), .cases = cases } };
+                const cases = try alloc.alloc(ast.SwitchCase, s.cases.len);
+                for (s.cases, 0..) |c, i| cases[i] = .{ .@"test" = try self.deepCopyOptInto(alloc, c.@"test"), .body = try self.deepCopyNodesInto(alloc, c.body) };
+                break :blk .{ .switch_stmt = .{ .disc = try self.deepCopyNodeInto(alloc, s.disc), .cases = cases } };
             },
-            .with_stmt => |w| .{ .with_stmt = .{ .obj = try self.deepCopyNode(w.obj), .body = try self.deepCopyNode(w.body) } },
+            .with_stmt => |w| .{ .with_stmt = .{ .obj = try self.deepCopyNodeInto(alloc, w.obj), .body = try self.deepCopyNodeInto(alloc, w.body) } },
             .export_decl => node.*, // exports never appear inside a class body
-            .import_call => |ic| .{ .import_call = .{ .specifier = try self.deepCopyNode(ic.specifier), .options = try self.deepCopyOpt(ic.options), .phase = ic.phase } },
-            .program => |stmts| .{ .program = try self.deepCopyNodes(stmts) },
+            .import_call => |ic| .{ .import_call = .{ .specifier = try self.deepCopyNodeInto(alloc, ic.specifier), .options = try self.deepCopyOptInto(alloc, ic.options), .phase = ic.phase } },
+            .program => |stmts| .{ .program = try self.deepCopyNodesInto(alloc, stmts) },
         };
         return n;
     }
@@ -9755,28 +9965,40 @@ pub const Interpreter = struct {
     /// immutable once returned and must be reused by class construction: closures
     /// created while evaluating a computed name capture these exact identities.
     pub fn prepareClassPrivateEnvironment(self: *Interpreter, members: []const ast.ClassMember) EvalError!?*const PrivateNameMap {
+        return (try self.prepareClassPrivateEnvironmentWithOwner(members)).map;
+    }
+
+    pub fn prepareClassPrivateEnvironmentWithOwner(self: *Interpreter, members: []const ast.ClassMember) EvalError!PreparedPrivateEnvironment {
         var has_private_bound_name = false;
         for (members) |member| if (member.key_expr == null and value.isRawPrivateName(member.key)) {
             has_private_bound_name = true;
             break;
         };
-        if (!has_private_bound_name) return self.call_state.current_private_map;
+        if (!has_private_bound_name) return .{
+            .map = self.call_state.current_private_map,
+            .code_owner = null,
+        };
 
         // The root Shape owns the realm's atomic hash-key domain, so parallel
         // class evaluations derive independent contexts without sharing the
         // Interpreter's invocation-local PRNG state.
         const seed = try self.root_shape.deriveSecureHashSeed();
-        const map = try self.arena.create(PrivateNameMap);
+        const code_owner: ?*value.Object = if (gc_mod.allocationsAreManaged())
+            try self.allocOwnedCodeArena(self.call_state.current_code_owner)
+        else
+            null;
+        const alloc = if (code_owner) |owner| ownedCodeArenaOf(owner).allocator() else self.arena;
+        const map = try alloc.create(PrivateNameMap);
         map.* = PrivateNameMap.initChild(seed, self.call_state.current_private_map);
         for (members) |m| {
             if (m.key_expr != null or !value.isRawPrivateName(m.key) or map.containsOwn(m.key)) continue;
-            try map.put(self.arena, m.key, .{
-                .storage_key = try self.nextPrivateStorageKey(m.key),
+            try map.put(alloc, m.key, .{
+                .storage_key = try self.nextPrivateStorageKeyInto(alloc, m.key),
                 .kind = if (m.is_field and !m.is_auto_accessor) .field else .method_or_accessor,
             });
         }
         std.debug.assert(map.ownCount() != 0);
-        return map;
+        return .{ .map = map, .code_owner = code_owner };
     }
 
     /// Rewrite this class's private names (`#x` → a unique storage key) in member
@@ -9856,12 +10078,28 @@ pub const Interpreter = struct {
             // evaluated before this class creates its own PrivateEnvironment, so
             // resolve a private, evaluation-local copy against the active outer
             // one now; the source AST remains reusable by another evaluation.
-            const heritage = if (self.call_state.current_private_map) |map| heritage: {
-                const copy = try self.deepCopyNode(sc);
+            if (self.call_state.current_private_map) |map| {
+                const saved_owner = self.call_state.current_code_owner;
+                const saved_owner_root = if (saved_owner) |o| try self.pushTempRoot(Value.obj(o)) else null;
+                defer {
+                    if (saved_owner_root) |root| {
+                        self.call_state.current_code_owner = self.tempRoot(root, Value.obj(saved_owner.?)).asObj();
+                        self.restoreTempRoots(root);
+                    } else {
+                        self.call_state.current_code_owner = null;
+                    }
+                }
+                const heritage_owner: ?*value.Object = if (gc_mod.allocationsAreManaged())
+                    try self.allocOwnedCodeArena(self.call_state.current_code_owner)
+                else
+                    null;
+                const heritage_alloc = if (heritage_owner) |owner| ownedCodeArenaOf(owner).allocator() else self.arena;
+                if (heritage_owner) |owner| self.call_state.current_code_owner = owner;
+                const copy = try self.deepCopyNodeInto(heritage_alloc, sc);
                 try self.rewritePrivateNamesInNode(copy, map);
-                break :heritage copy;
-            } else sc;
-            break :blk try self.prepareClassHeritage(try self.eval(heritage));
+                break :blk try self.prepareClassHeritage(try self.eval(copy));
+            }
+            break :blk try self.prepareClassHeritage(try self.eval(sc));
         } else null;
         return self.buildClass(
             name,
@@ -9905,13 +10143,14 @@ pub const Interpreter = struct {
             heritage != null,
             self.env,
             computed_keys,
-            .{ .map = private_map },
+            .{ .map = private_map, .code_owner = if (self.env.class_owns_code_arena) self.call_state.current_code_owner else null },
             desugaring,
         );
     }
 
-    const PreparedPrivateEnvironment = struct {
-        map: ?*const PrivateNameMap,
+    pub const PreparedPrivateEnvironment = struct {
+        map: ?*const PrivateNameMap = null,
+        code_owner: ?*value.Object = null,
     };
 
     /// The synthesized constructor of a class node whose desugaring does not
@@ -9980,11 +10219,60 @@ pub const Interpreter = struct {
                 break;
             }
         }
-        const private_map = if (prepared_private) |prepared|
-            prepared.map
+        const prepared_priv = if (prepared_private) |prepared|
+            prepared
         else
-            try self.prepareClassPrivateEnvironment(members_arg);
-        const members = if (private_map != null) try self.deepCopyClassMembers(members_arg) else members_arg;
+            try self.prepareClassPrivateEnvironmentWithOwner(members_arg);
+        const private_map = prepared_priv.map;
+        const display_name = if (inferred_name.len > 0) inferred_name else name;
+        // The constructor this class desugars to is the same tree on every
+        // evaluation unless the evaluation itself contributes to it: a private
+        // environment (members are copied and rewritten per evaluation), an
+        // auto-accessor (a fresh storage key), or a computed instance field
+        // name (evaluated once, then written into the initializer). Without
+        // those it is built once per class node and reused (#1140), which also
+        // lets every evaluation's constructor share one compiled chunk.
+        const stable_desugaring = private_map == null and for (members_arg) |m| {
+            if (m.is_auto_accessor or (m.is_field and !m.is_static and m.key_expr != null)) break false;
+        } else true;
+        const reused_constructor: ?*const ast.FunctionNode = if (stable_desugaring)
+            ClassDesugaring.find(desugaring, display_name)
+        else
+            null;
+        const publish_stable_desugaring = stable_desugaring and reused_constructor == null and
+            desugaring != null and desugaring.?.load() == 0 and self.mayAnnotateSyntax();
+        const needs_owned_code = (!stable_desugaring or (reused_constructor == null and !publish_stable_desugaring)) and
+            gc_mod.allocationsAreManaged();
+
+        // In GC mode, non-shared per-evaluation class storage (private-name map,
+        // deep-copied members, synthesized constructor, field-init nodes, brand
+        // slices, and chunks compiled from them) lives in one GC-owned arena
+        // released once the last function created from this evaluation dies (#1140).
+        const saved_code_owner = self.call_state.current_code_owner;
+        const saved_code_owner_root = if (saved_code_owner) |o| try self.pushTempRoot(Value.obj(o)) else null;
+        defer {
+            if (saved_code_owner_root) |root| {
+                self.call_state.current_code_owner = self.tempRoot(root, Value.obj(saved_code_owner.?)).asObj();
+                self.restoreTempRoots(root);
+            } else {
+                self.call_state.current_code_owner = null;
+            }
+        }
+        const initial_owner: ?*value.Object = if (prepared_priv.code_owner) |existing|
+            existing
+        else if (needs_owned_code)
+            try self.allocOwnedCodeArena(self.call_state.current_code_owner)
+        else
+            null;
+        const owned_code_state: ?*OwnedCodeArena = if (initial_owner) |owner| ownedCodeArenaOf(owner) else null;
+        const code_owner_root = if (initial_owner) |owner| try self.pushTempRoot(Value.obj(owner)) else null;
+        defer if (code_owner_root) |root| self.restoreTempRoots(root);
+        const code_alloc: std.mem.Allocator = if (owned_code_state) |state| state.allocator() else self.arena;
+        if (code_owner_root) |root| {
+            self.call_state.current_code_owner = self.tempRoot(root, Value.obj(initial_owner.?)).asObj();
+        }
+
+        const members = if (private_map != null) try self.deepCopyClassMembersInto(code_alloc, members_arg) else members_arg;
         if (prepared_private == null) {
             if (private_map) |map| try self.rewriteClassPrivateNamesWithMap(members, map);
         } else {
@@ -10014,21 +10302,6 @@ pub const Interpreter = struct {
         for (members) |m| {
             if (m.is_ctor) ctor_node = m.func.?.function;
         }
-        const display_name = if (inferred_name.len > 0) inferred_name else name;
-        // The constructor this class desugars to is the same tree on every
-        // evaluation unless the evaluation itself contributes to it: a private
-        // environment (members are copied and rewritten per evaluation), an
-        // auto-accessor (a fresh storage key), or a computed instance field
-        // name (evaluated once, then written into the initializer). Without
-        // those it is built once per class node and reused (#1140), which also
-        // lets every evaluation's constructor share one compiled chunk.
-        const stable_desugaring = private_map == null and for (members) |m| {
-            if (m.is_auto_accessor or (m.is_field and !m.is_static and m.key_expr != null)) break false;
-        } else true;
-        const reused_constructor: ?*const ast.FunctionNode = if (stable_desugaring)
-            ClassDesugaring.find(desugaring, display_name)
-        else
-            null;
 
         // Per-member working tables, needed only while this class is built.
         const table_allocator = gc_mod.temporaryAllocator(self.arena);
@@ -10038,7 +10311,7 @@ pub const Interpreter = struct {
         defer table_allocator.free(auto_storage_keys);
         for (members, 0..) |m, i| {
             auto_storage_keys[i] = if (m.is_auto_accessor)
-                try self.nextPrivateStorageKey("#<auto-accessor>")
+                try self.nextPrivateStorageKeyInto(code_alloc, "#<auto-accessor>")
             else
                 "";
         }
@@ -10056,13 +10329,13 @@ pub const Interpreter = struct {
         for (members, 0..) |m, i| {
             if (reused_constructor != null) break;
             if (!m.is_field or m.is_static) continue;
-            const this_node = try self.arena.create(Node);
+            const this_node = try code_alloc.create(Node);
             this_node.* = .this_expr;
-            const member_node = try self.arena.create(Node);
+            const member_node = try code_alloc.create(Node);
             member_node.* = .{ .member = .{ .object = this_node, .property = m.key, .computed = m.key_expr } };
             if (m.key_expr != null) field_member_nodes[i] = member_node;
             const raw_value = m.field_init orelse blk: {
-                const u = try self.arena.create(Node);
+                const u = try code_alloc.create(Node);
                 u.* = .undefined_lit;
                 break :blk u;
             };
@@ -10072,7 +10345,7 @@ pub const Interpreter = struct {
             // with `undefined`; retain the wrapper so it cannot fall through to
             // ordinary assignment semantics (notably for Symbol keys and an
             // inherited setter).
-            const value_node = try self.arena.create(Node);
+            const value_node = try code_alloc.create(Node);
             // A stable tree is shared by later evaluations as soon as it is
             // published, so it gets its final name here; the member loop below
             // names only the per-evaluation wrappers.
@@ -10081,7 +10354,7 @@ pub const Interpreter = struct {
                 .name = if (stable_desugaring and !value.isPrivateKey(m.key)) m.key else std.mem.sliceTo(m.key, 0),
             } };
             if (!stable_desugaring) field_value_nodes[i] = value_node;
-            const stmt = try self.arena.create(Node);
+            const stmt = try code_alloc.create(Node);
             // A private field is *defined* (PrivateFieldAdd) on `this`, not
             // assigned via PrivateSet; a public field is an ordinary assignment.
             if (m.is_auto_accessor) {
@@ -10089,11 +10362,11 @@ pub const Interpreter = struct {
             } else if (m.key_expr == null and value.isPrivateKey(m.key)) {
                 stmt.* = .{ .private_field_def = .{ .name = m.key, .value = value_node } };
             } else {
-                const assign_node = try self.arena.create(Node);
+                const assign_node = try code_alloc.create(Node);
                 assign_node.* = .{ .assign = .{ .target = member_node, .value = value_node } };
                 stmt.* = .{ .expr_stmt = assign_node };
             }
-            try field_inits.append(self.arena, stmt);
+            try field_inits.append(code_alloc, stmt);
         }
 
         // For a derived class with no explicit constructor, synthesize
@@ -10101,17 +10374,17 @@ pub const Interpreter = struct {
         var default_params: []const ast.Param = &.{};
         var default_super: []*Node = &.{};
         if (reused_constructor == null and ctor_node == null and derived) {
-            const args_id = try self.arena.create(Node);
+            const args_id = try code_alloc.create(Node);
             args_id.* = .{ .identifier = "args" };
-            const spread_node = try self.arena.create(Node);
+            const spread_node = try code_alloc.create(Node);
             spread_node.* = .{ .spread = args_id };
-            const super_args = try self.arena.dupe(*Node, &.{spread_node});
-            const super_node = try self.arena.create(Node);
+            const super_args = try code_alloc.dupe(*Node, &.{spread_node});
+            const super_node = try code_alloc.create(Node);
             super_node.* = .{ .super_call = .{ .args = super_args, .super_offset = 0, .call_offset = 0 } };
-            const stmt = try self.arena.create(Node);
+            const stmt = try code_alloc.create(Node);
             stmt.* = .{ .expr_stmt = super_node };
-            default_super = try self.arena.dupe(*Node, &.{stmt});
-            default_params = try self.arena.dupe(ast.Param, &.{.{ .name = "args", .is_rest = true }});
+            default_super = try code_alloc.dupe(*Node, &.{stmt});
+            default_params = try code_alloc.dupe(ast.Param, &.{.{ .name = "args", .is_rest = true }});
         }
         const fnode: *const ast.FunctionNode = reused_constructor orelse synthesized: {
             const orig: []*Node = if (ctor_node) |cf| cf.body.block else default_super;
@@ -10119,11 +10392,15 @@ pub const Interpreter = struct {
             // class initializes them before parameter default evaluation; a derived
             // class initializes them when `super()` returns.
             const body_stmts = orig;
-            const body = try self.arena.create(Node);
+            const body = try code_alloc.create(Node);
             body.* = .{ .block = body_stmts };
-            const constructor = try self.arena.create(ast.FunctionNode);
+            const retained_display_name = if (inferred_name.len > 0)
+                try code_alloc.dupe(u8, display_name)
+            else
+                display_name;
+            const constructor = try code_alloc.create(ast.FunctionNode);
             constructor.* = .{
-                .name = display_name,
+                .name = retained_display_name,
                 .params = if (ctor_node) |cf| cf.params else default_params,
                 .body = body,
                 .source = source,
@@ -10144,7 +10421,7 @@ pub const Interpreter = struct {
                 // rather than the legacy sloppy `null`).
                 .is_strict = true,
             };
-            if (stable_desugaring) self.publishClassDesugaring(desugaring, display_name, constructor);
+            if (publish_stable_desugaring) self.publishClassDesugaring(desugaring, retained_display_name, constructor);
             break :synthesized constructor;
         };
         var class_val = try self.makeFunction(fnode, self.env);
@@ -10194,7 +10471,7 @@ pub const Interpreter = struct {
             var brand_names: std.ArrayListUnmanaged([]const u8) = .empty;
             for (members) |m| {
                 if (m.key_expr != null or m.static_block != null or m.key.len == 0 or m.key[0] != '#') continue;
-                if (m.is_field) continue; // fields brand at their initializer
+                if (m.is_field and !m.is_auto_accessor) continue; // plain fields brand at their initializer
                 if (m.is_static) {
                     try class_obj.addPrivateBrand(self.arena, m.key);
                 } else {
@@ -10205,7 +10482,7 @@ pub const Interpreter = struct {
                         dup = true;
                         break;
                     };
-                    if (!dup) try brand_names.append(self.arena, m.key);
+                    if (!dup) try brand_names.append(code_alloc, m.key);
                 }
             }
             cf.private_brand_names = brand_names.items;
@@ -10214,9 +10491,26 @@ pub const Interpreter = struct {
         // ClassDefinitionEvaluation splits into two source-order passes. Pass 1
         // (this loop) is step 28: evaluate EVERY computed element name and define
         // methods/accessors; field names are evaluated here but their initializers
-        // are deferred. Static field names/displaynames are stashed for pass 2.
-        const static_keys = try self.arena.alloc([]const u8, members.len);
-        const static_names = try self.arena.alloc([]const u8, members.len);
+        // are deferred. Static field names/displaynames are stashed for pass 2
+        // in temporary storage freed when this class definition completes.
+        const static_keys = try table_allocator.alloc([]const u8, members.len);
+        defer table_allocator.free(static_keys);
+        @memset(static_keys, "");
+        const static_names = try table_allocator.alloc([]const u8, members.len);
+        defer table_allocator.free(static_names);
+        @memset(static_names, "");
+        const static_keys_owned = try table_allocator.alloc(bool, members.len);
+        defer {
+            for (static_keys, static_keys_owned) |k, owned| if (owned) table_allocator.free(k);
+            table_allocator.free(static_keys_owned);
+        }
+        @memset(static_keys_owned, false);
+        const static_names_owned = try table_allocator.alloc(bool, members.len);
+        defer {
+            for (static_names, static_names_owned) |n, owned| if (owned) table_allocator.free(n);
+            table_allocator.free(static_names_owned);
+        }
+        @memset(static_names_owned, false);
         var computed_i: usize = 0;
         for (members, 0..) |m, i| {
             // A `static { ... }` block has no name to evaluate; it runs in pass 2
@@ -10241,23 +10535,27 @@ pub const Interpreter = struct {
             class_val = self.tempRoot(class_root, class_val);
             class_obj = class_val.asObj();
             proto = self.tempRoot(proto_root, Value.obj(proto)).asObj();
-            const key = if (kv) |k| try self.keyOf(k) else try value.encodeStringKey(self.arena, m.key);
+            const encoded_key_owned = kv == null and m.key.len > 0 and m.key[0] == 0;
+            const key = if (kv) |k| try self.keyOf(k) else try value.encodeStringKey(table_allocator, m.key);
+            defer if (encoded_key_owned) table_allocator.free(key);
             // The name an anonymous field/method initializer takes from this key.
             // A private name (`#x`) was rewritten to the `#x\x00<serial>` storage
             // key, but its function name is the source form `#x` (the part before
             // the NUL marker).
-            const name_str = if (kv) |k|
-                try self.keyDisplayName(k)
+            const temp_display: TempKeyDisplayName = if (kv) |k|
+                try self.keyDisplayNameInto(table_allocator, k)
             else if (value.isPrivateKey(m.key))
-                std.mem.sliceTo(m.key, 0)
+                .{ .bytes = std.mem.sliceTo(m.key, 0), .owned = false }
             else
-                m.key;
+                .{ .bytes = m.key, .owned = false };
+            defer if (temp_display.owned) table_allocator.free(temp_display.bytes);
+            const name_str = temp_display.bytes;
             if (field_value_nodes[i]) |initializer| {
                 // DefineField's NamedEvaluation uses the public/private display
                 // name, never the encoded storage key. This immutable wrapper
                 // belongs to this evaluation, including auto-accessor backing fields.
                 initializer.field_init_value.name = if (kv != null and isAnonFnDef(initializer.field_init_value.expression))
-                    try self.arena.dupe(u8, name_str)
+                    try code_alloc.dupe(u8, name_str)
                 else if (kv == null)
                     name_str
                 else
@@ -10271,10 +10569,10 @@ pub const Interpreter = struct {
                 if (field_member_nodes[i]) |mn| {
                     // `key` may be a slice owned by a temporary StringCell. The
                     // initializer AST and its deferred bytecode chunk outlive
-                    // that cell and are not relocation slots, so retain an
-                    // arena-owned encoded key before a moving collection can
+                    // that cell and are not relocation slots, so retain a
+                    // code-arena-owned encoded key before a moving collection can
                     // invalidate the borrowed bytes.
-                    mn.member.property = try self.arena.dupe(u8, key);
+                    mn.member.property = try code_alloc.dupe(u8, key);
                     mn.member.computed = null;
                 }
             }
@@ -10288,14 +10586,30 @@ pub const Interpreter = struct {
                 if (m.is_auto_accessor) {
                     const home = if (m.is_static) class_obj else proto;
                     try self.defineAutoAccessor(home, key, auto_storage_keys[i], name_str);
-                    try home.setAttr(self.arena, key, .{ .writable = false, .enumerable = false, .configurable = true });
+                    if (!value.isPrivateKey(key)) {
+                        class_val = self.tempRoot(class_root, class_val);
+                        class_obj = class_val.asObj();
+                        proto = self.tempRoot(proto_root, Value.obj(proto)).asObj();
+                        const refreshed_home = if (m.is_static) class_obj else proto;
+                        try refreshed_home.setAttr(self.arena, key, .{ .writable = false, .enumerable = false, .configurable = true });
+                    }
                 }
                 // A static field's name is now resolved; its initializer (DefineField)
                 // is deferred to pass 2 so every element's name is evaluated first.
                 if (m.is_static) {
                     // Later computed names may collect the transient key cell.
-                    static_keys[i] = if (kv != null) try self.arena.dupe(u8, key) else key;
-                    static_names[i] = if (kv != null) try self.arena.dupe(u8, name_str) else name_str;
+                    if (kv != null or encoded_key_owned) {
+                        static_keys[i] = try table_allocator.dupe(u8, key);
+                        static_keys_owned[i] = true;
+                    } else {
+                        static_keys[i] = key;
+                    }
+                    if (kv != null) {
+                        static_names[i] = try table_allocator.dupe(u8, name_str);
+                        static_names_owned[i] = true;
+                    } else {
+                        static_names[i] = name_str;
+                    }
                 }
                 continue;
             }
@@ -10318,28 +10632,42 @@ pub const Interpreter = struct {
                     // Name a computed/symbol-keyed method ("[desc]"); a plain
                     // `m(){}` already carries its parser-assigned name.
                     try self.maybeNameAnon(fv, m.func.?, name_str);
-                    if (!value.isPrivateKey(key)) switch (try home.deleteAccessorOwnPreserveOrder(self.arena, key)) {
-                        .absent, .deleted, .removed_continue => {},
-                        .blocked => return self.throwError("TypeError", "Cannot redefine class element"),
-                    };
-                    try self.setProp(home, key, fv);
+                    if (value.isPrivateKey(key)) {
+                        try home.setPrivateMethod(self.arena, key, fv);
+                    } else {
+                        switch (try home.deleteAccessorOwnPreserveOrder(self.arena, key)) {
+                            .absent, .deleted, .removed_continue => {},
+                            .blocked => return self.throwError("TypeError", "Cannot redefine class element"),
+                        }
+                        try self.setProp(home, key, fv);
+                    }
                 },
                 .get => {
                     try self.nameAccessor(fv, "get", name_str);
-                    if (!value.isPrivateKey(key) and !(try home.deleteNamedDataOwnPreserveOrder(self.arena, self.root_shape, key)))
-                        return self.throwError("TypeError", "Cannot redefine class element");
-                    try self.defineAccessor(home, key, fv, null);
+                    if (value.isPrivateKey(key)) {
+                        try home.setPrivateAccessor(self.arena, key, fv, null);
+                    } else {
+                        if (!(try home.deleteNamedDataOwnPreserveOrder(self.arena, self.root_shape, key)))
+                            return self.throwError("TypeError", "Cannot redefine class element");
+                        try self.defineAccessor(home, key, fv, null);
+                    }
                 },
                 .set => {
                     try self.nameAccessor(fv, "set", name_str);
-                    if (!value.isPrivateKey(key) and !(try home.deleteNamedDataOwnPreserveOrder(self.arena, self.root_shape, key)))
-                        return self.throwError("TypeError", "Cannot redefine class element");
-                    try self.defineAccessor(home, key, null, fv);
+                    if (value.isPrivateKey(key)) {
+                        try home.setPrivateAccessor(self.arena, key, null, fv);
+                    } else {
+                        if (!(try home.deleteNamedDataOwnPreserveOrder(self.arena, self.root_shape, key)))
+                            return self.throwError("TypeError", "Cannot redefine class element");
+                        try self.defineAccessor(home, key, null, fv);
+                    }
                 },
             }
             // Class methods/accessors are non-enumerable (writable + configurable),
-            // unlike object-literal properties.
-            try home.setAttr(self.arena, key, .{ .writable = !(value.isPrivateKey(key) and m.accessor == .none), .enumerable = false, .configurable = true });
+            // unlike object-literal properties. Private elements carry their own
+            // fixed semantics in `private_elements` without touching `Shape`/`attrs`.
+            if (!value.isPrivateKey(key))
+                try home.setAttr(self.arena, key, .{ .writable = true, .enumerable = false, .configurable = true });
         }
         if (computed_keys) |keys| if (computed_i != keys.len)
             return self.throwError("TypeError", "too many computed class names");
@@ -10443,10 +10771,11 @@ pub const Interpreter = struct {
             if (m.is_auto_accessor) {
                 const storage_key = auto_storage_keys[i];
                 try self.addPrivateBrandChecked(class_obj, storage_key);
-                try class_obj.setOwn(self.arena, self.root_shape, storage_key, fv2);
-                try class_obj.setAttr(self.arena, storage_key, .{ .writable = true, .enumerable = false, .configurable = false });
+                try class_obj.setPrivateField(self.arena, storage_key, fv2);
+            } else if (value.isPrivateKey(key)) {
+                try self.addPrivateBrandChecked(class_obj, key);
+                try class_obj.setPrivateField(self.arena, key, fv2);
             } else {
-                if (value.isPrivateKey(key)) try self.addPrivateBrandChecked(class_obj, key);
                 try self.setProp(class_obj, key, fv2);
             }
         }
@@ -11677,6 +12006,7 @@ pub const Interpreter = struct {
             .caller_import_meta = self.call_state.import_meta_obj,
             .caller_this_cell = self.this_cell,
             .caller_function = self.active_function,
+            .caller_code_owner = self.call_state.current_code_owner,
         };
         self.gc_tree_call_roots = &roots;
         defer self.gc_tree_call_roots = roots.previous;
@@ -11735,6 +12065,7 @@ pub const Interpreter = struct {
         self.stack_trace_call_frame = &stack_trace_call_frame;
         if (self.debug_statement_hook != null or self.host_statement_hook != null) self.debug_call_frame = &debug_call_frame;
         self.call_state.current_private_map = func.private_map; // PrepareForOrdinaryCall uses the lexical [[PrivateEnvironment]]
+        self.call_state.current_code_owner = func.code_owner;
         if (!func.is_arrow) {
             self.active_function = func.obj;
             if (func.obj) |fo| {
@@ -11782,6 +12113,7 @@ pub const Interpreter = struct {
             self.call_state.in_derived_ctor = saved_idc;
             self.call_state.in_default_ctor = saved_dfc;
             self.call_state.current_private_map = saved_pm;
+            self.call_state.current_code_owner = roots.caller_code_owner;
             self.call_state.pending_field_inits = saved_pfi;
             self.call_state.pending_brand_names = saved_pbn;
         }
@@ -12192,13 +12524,22 @@ pub const Interpreter = struct {
         // when a suspendable function binds its parameters before body entry.
         const saved_strict = self.strict;
         const saved_private_map = self.call_state.current_private_map;
+        const saved_code_owner = self.call_state.current_code_owner;
+        const saved_code_owner_root = if (saved_code_owner) |owner| try self.pushTempRoot(Value.obj(owner)) else null;
         const saved_field_initializer = self.call_state.in_field_initializer;
         self.strict = func.is_strict;
         self.call_state.current_private_map = func.private_map;
+        self.call_state.current_code_owner = func.code_owner;
         self.call_state.in_field_initializer = func.is_arrow and func.field_init_ctx;
         defer {
             self.strict = saved_strict;
             self.call_state.current_private_map = saved_private_map;
+            if (saved_code_owner_root) |root| {
+                self.call_state.current_code_owner = self.tempRoot(root, Value.obj(saved_code_owner.?)).asObj();
+                self.restoreTempRoots(root);
+            } else {
+                self.call_state.current_code_owner = null;
+            }
             self.call_state.in_field_initializer = saved_field_initializer;
         }
         try self.bindParams2(func.params, args, func.is_arrow);
@@ -14379,17 +14720,27 @@ pub const Interpreter = struct {
     /// Install an object-literal getter/setter (the VM `init_getter`/`init_setter`
     /// ops). Mirrors the `.get`/`.set` arms of `evalObjectLit`.
     pub fn vmInitAccessor(self: *Interpreter, obj: Value, key: Value, fn_val: Value, is_get: bool) EvalError!void {
-        const k = try self.keyOf(key);
-        const name = try self.keyDisplayName(key);
-        if (funcOf(fn_val)) |f| {
-            f.home_object = obj.asObj();
-            gc_mod.barrierFunctionEdge(f, obj.asObj());
+        const obj_root = try self.pushTempRoot(obj);
+        defer self.restoreTempRoots(obj_root);
+        const key_root = try self.pushTempRoot(key);
+        const fn_root = try self.pushTempRoot(fn_val);
+        const k = try self.keyOf(self.tempRoot(key_root, key));
+        const scratch = gc_mod.temporaryAllocator(self.arena);
+        const display = try self.keyDisplayNameInto(scratch, self.tempRoot(key_root, key));
+        defer if (display.owned) scratch.free(display.bytes);
+        const cur_obj = self.tempRoot(obj_root, obj).asObj();
+        const cur_fn = self.tempRoot(fn_root, fn_val);
+        if (funcOf(cur_fn)) |f| {
+            f.home_object = cur_obj;
+            gc_mod.barrierFunctionEdge(f, cur_obj);
         }
-        try self.nameAccessor(fn_val, if (is_get) "get" else "set", name);
+        try self.nameAccessor(cur_fn, if (is_get) "get" else "set", display.bytes);
+        const final_obj = self.tempRoot(obj_root, obj).asObj();
+        const final_fn = self.tempRoot(fn_root, fn_val);
         if (is_get)
-            try self.defineAccessor(obj.asObj(), k, fn_val, null)
+            try self.defineAccessor(final_obj, k, final_fn, null)
         else
-            try self.defineAccessor(obj.asObj(), k, null, fn_val);
+            try self.defineAccessor(final_obj, k, null, final_fn);
     }
 
     fn evalObjectLit(self: *Interpreter, props: []ast.Property) EvalError!Value {
@@ -14408,22 +14759,40 @@ pub const Interpreter = struct {
             const kv: ?Value = if (p.key_expr) |ke| try self.toPropertyKeyValue(try self.eval(ke)) else null;
             const key_root = if (kv) |key| try self.pushTempRoot(key) else null;
             defer if (key_root) |root| self.restoreTempRoots(root);
+            const scratch = gc_mod.temporaryAllocator(self.arena);
             const named_class = p.accessor == .none and !p.proto_setter and
                 p.value.* == .class_expr and p.value.class_expr.name.len == 0;
-            const pv = if (named_class)
+            const pv = if (named_class) blk: {
                 // A computed key's display name can borrow the key String's
-                // bytes, which the class's own evaluation may move.
-                try self.evalNamed(p.value, if (kv) |k| try self.arena.dupe(u8, try self.keyDisplayName(k)) else p.key)
-            else
-                try self.eval(p.value);
+                // bytes, which the class's own evaluation may move. Keep the
+                // temporary copy in reclaimable scratch storage; `buildClass`
+                // retains its own copy when synthesizing a constructor (#1140).
+                if (kv) |k| {
+                    const disp = try self.keyDisplayNameInto(scratch, k);
+                    defer if (disp.owned) scratch.free(disp.bytes);
+                    const owned_copy = if (disp.owned) null else try scratch.dupe(u8, disp.bytes);
+                    defer if (owned_copy) |buf| scratch.free(buf);
+                    break :blk try self.evalNamed(p.value, owned_copy orelse disp.bytes);
+                }
+                break :blk try self.evalNamed(p.value, p.key);
+            } else try self.eval(p.value);
             const object = self.tempRoot(object_root, v).asObj();
             // ToPropertyKey precedes value evaluation, but its retained primitive
             // (and any borrowed string bytes) may move while evaluating the value.
             const current_key = if (key_root) |root| self.tempRoot(root, kv.?) else null;
-            const key = if (current_key) |k| try self.keyOf(k) else try value.encodeStringKey(self.arena, p.key);
+            const encoded_key_owned = current_key == null and p.key.len > 0 and p.key[0] == 0;
+            const key = if (current_key) |k| try self.keyOf(k) else try value.encodeStringKey(scratch, p.key);
+            defer if (encoded_key_owned) scratch.free(key);
             // The name a method/accessor takes from this key (a symbol shows as
             // `[description]`, not its internal key).
-            const name_str = if (p.value.* == .class_expr) "" else if (current_key) |k| try self.keyDisplayName(k) else p.key;
+            const temp_name: TempKeyDisplayName = if (p.value.* == .class_expr)
+                .{ .bytes = "", .owned = false }
+            else if (current_key) |k|
+                try self.keyDisplayNameInto(scratch, k)
+            else
+                .{ .bytes = p.key, .owned = false };
+            defer if (temp_name.owned) scratch.free(temp_name.bytes);
+            const name_str = temp_name.bytes;
             switch (p.accessor) {
                 .none => {
                     if (p.proto_setter) { // only the `__proto__: value` colon form
@@ -18212,11 +18581,14 @@ pub const Interpreter = struct {
             return self.throwInvalidPrivateAccess(key, site);
         var cur: ?*value.Object = recv.asObj();
         while (cur) |c| {
-            if (c.getAccessor(key)) |acc| {
-                if (acc.get) |g| if (!g.isUndefined()) return self.callValueWithThis(g, &.{}, recv);
-                return self.throwError("TypeError", "Trying to access an undefined private getter");
-            }
-            if (c.getOwn(key)) |v| return v; // private field (own) or method (on home)
+            if (c.getPrivateElement(key)) |elem| switch (elem) {
+                .accessor => |acc| {
+                    if (acc.get) |g| if (!g.isUndefined()) return self.callValueWithThis(g, &.{}, recv);
+                    return self.throwError("TypeError", "Trying to access an undefined private getter");
+                },
+                .field => |v| return v,
+                .method => |v| return v,
+            };
             // A private method lives on the declaring class's prototype; when the
             // instance is a Proxy (a base that `return`ed `new Proxy(this, …)`), the
             // method is reached through the proxy's target chain, not the proxy's
@@ -18239,25 +18611,27 @@ pub const Interpreter = struct {
         const o = recv.asObj();
         var cur: ?*value.Object = o;
         while (cur) |c| {
-            if (c.getAccessor(key)) |acc| {
-                if (acc.set) |s| if (!s.isUndefined()) {
-                    _ = try self.callValueWithThis(s, &.{v}, recv);
-                    return;
-                };
-                return self.throwError("TypeError", "Trying to access an undefined private setter");
-            }
-            if (c.getOwn(key)) |_| {
-                // A private field is an own, writable property of the instance; an
-                // inherited (home-object) private data element is a method, which
-                // is read-only.
-                if (c == o and c.getAttr(key).writable) {
-                    try o.setOwn(self.arena, self.root_shape, key, v);
-                    return;
-                }
-                // JavaScriptCore deliberately uses the missing-setter diagnostic
-                // for writes to private methods as well as getter-only accessors.
-                return self.throwError("TypeError", "Trying to access an undefined private setter");
-            }
+            if (c.getPrivateElement(key)) |elem| switch (elem) {
+                .accessor => |acc| {
+                    if (acc.set) |s| if (!s.isUndefined()) {
+                        _ = try self.callValueWithThis(s, &.{v}, recv);
+                        return;
+                    };
+                    return self.throwError("TypeError", "Trying to access an undefined private setter");
+                },
+                .field => {
+                    if (c == o) {
+                        try o.setPrivateField(self.arena, key, v);
+                        return;
+                    }
+                    return self.throwError("TypeError", "Trying to access an undefined private setter");
+                },
+                .method => {
+                    // JavaScriptCore deliberately uses the missing-setter diagnostic
+                    // for writes to private methods as well as getter-only accessors.
+                    return self.throwError("TypeError", "Trying to access an undefined private setter");
+                },
+            };
             // See privateGet: reach a Proxy instance's private accessor (on the
             // declaring class's prototype) through the proxy's target chain.
             cur = if (c.proxyHandler() != null) (c.proxyTarget() orelse c.protoAtomic()) else c.protoAtomic();
@@ -18265,8 +18639,7 @@ pub const Interpreter = struct {
         // Branded, but the field's own slot has not been materialized yet (a field
         // written before its own initializer ran, e.g. `#a = (this.#b = 1)`).
         // Define it now.
-        try o.setOwn(self.arena, self.root_shape, key, v);
-        try o.setAttr(self.arena, key, .{ .writable = true, .enumerable = false, .configurable = false });
+        try o.setPrivateField(self.arena, key, v);
     }
 
     /// Ordinary [[Get]] with the receiver kept separate from the object where
@@ -19707,37 +20080,63 @@ pub const Interpreter = struct {
         try obj.setAccessor(self.arena, name, get, set);
     }
 
-    const AutoAccessorData = struct { storage_key: []const u8 };
-
     fn autoAccessorGetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
         _ = args;
         const self: *Interpreter = @ptrCast(@alignCast(ctx));
         const fnobj = self.active_native orelse return Value.undef();
-        const data: *AutoAccessorData = @ptrCast(@alignCast(fnobj.private_data.?));
-        return self.privateGet(this, data.storage_key);
+        const key_cell: *const @import("strcell.zig").StringCell = @ptrCast(@alignCast(fnobj.private_data.?));
+        return self.privateGet(this, key_cell.bytes);
     }
 
     fn autoAccessorSetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
         const self: *Interpreter = @ptrCast(@alignCast(ctx));
         const fnobj = self.active_native orelse return Value.undef();
-        const data: *AutoAccessorData = @ptrCast(@alignCast(fnobj.private_data.?));
-        try self.privateSet(this, data.storage_key, if (args.len > 0) args[0] else Value.undef());
+        const key_cell: *const @import("strcell.zig").StringCell = @ptrCast(@alignCast(fnobj.private_data.?));
+        try self.privateSet(this, key_cell.bytes, if (args.len > 0) args[0] else Value.undef());
         return Value.undef();
     }
 
     fn defineAutoAccessor(self: *Interpreter, obj: *value.Object, name: []const u8, storage_key: []const u8, display: []const u8) EvalError!void {
-        const data = try self.arena.create(AutoAccessorData);
-        data.* = .{ .storage_key = storage_key };
+        const obj_root = try self.pushTempRoot(Value.obj(obj));
+        defer self.restoreTempRoots(obj_root);
+        const key_val = try Value.strAlloc(self.arena, storage_key);
+        const key_root = try self.pushTempRoot(key_val);
+        const scratch = gc_mod.temporaryAllocator(self.arena);
+        const get_name = try std.fmt.allocPrint(scratch, "get {s}", .{display});
+        defer scratch.free(get_name);
+        const set_name = try std.fmt.allocPrint(scratch, "set {s}", .{display});
+        defer scratch.free(set_name);
 
         const getter = try gc_mod.allocObj(self.arena);
-        getter.* = .{ .native = autoAccessorGetFn, .private_data = @ptrCast(data) };
-        try installNativeProps(self.arena, self.root_shape, getter, try std.fmt.allocPrint(self.arena, "get {s}", .{display}), 0);
+        const rooted_key_for_get = self.tempRoot(key_root, key_val);
+        getter.* = .{
+            .native = autoAccessorGetFn,
+            .private_data = @constCast(rooted_key_for_get.asStringCell()),
+            .private_data_tag = .auto_accessor_key,
+        };
+        gc_mod.barrierValueFromManaged(getter, rooted_key_for_get);
+        const getter_root = try self.pushTempRoot(Value.obj(getter));
+        try installNativeProps(self.arena, self.root_shape, getter, get_name, 0);
 
         const setter = try gc_mod.allocObj(self.arena);
-        setter.* = .{ .native = autoAccessorSetFn, .private_data = @ptrCast(data) };
-        try installNativeProps(self.arena, self.root_shape, setter, try std.fmt.allocPrint(self.arena, "set {s}", .{display}), 1);
+        const rooted_key_for_set = self.tempRoot(key_root, key_val);
+        setter.* = .{
+            .native = autoAccessorSetFn,
+            .private_data = @constCast(rooted_key_for_set.asStringCell()),
+            .private_data_tag = .auto_accessor_key,
+        };
+        gc_mod.barrierValueFromManaged(setter, rooted_key_for_set);
+        const setter_root = try self.pushTempRoot(Value.obj(setter));
+        try installNativeProps(self.arena, self.root_shape, setter, set_name, 1);
 
-        try obj.setAccessor(self.arena, name, Value.obj(getter), Value.obj(setter));
+        const target = self.tempRoot(obj_root, Value.obj(obj)).asObj();
+        const rooted_getter = self.tempRoot(getter_root, Value.obj(getter));
+        const rooted_setter = self.tempRoot(setter_root, Value.obj(setter));
+        if (value.isPrivateKey(name)) {
+            try target.setPrivateAccessor(self.arena, name, rooted_getter, rooted_setter);
+        } else {
+            try target.setAccessor(self.arena, name, rooted_getter, rooted_setter);
+        }
     }
 
     /// Call `recv[name](args)` with `this = recv`. Dispatches the builtin
@@ -24479,15 +24878,7 @@ pub const Interpreter = struct {
     pub fn privateIn(self: *Interpreter, key: []const u8, robj: Value) EvalError!bool {
         if (!robj.isObject())
             return self.throwError("TypeError", "Cannot use 'in' to search for a private name in a non-object");
-        // Private elements are hidden from ordinary reflection, so look them up
-        // directly. A field is an own data slot; a method/accessor lives on the
-        // class prototype, so walk the prototype chain too.
-        var cur: ?*value.Object = robj.asObj();
-        while (cur) |c| {
-            if (c.getOwn(key) != null or c.getAccessor(key) != null) return true;
-            cur = c.protoAtomic();
-        }
-        return false;
+        return robj.asObj().hasPrivateBrand(key);
     }
 
     /// Apply a binary operator to two already-evaluated operands. Shared by the
@@ -25388,18 +25779,23 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
     const saved_this = self.this_value;
     const saved_glob = self.global_object;
     const saved_glob_value = if (saved_glob) |global| Value.obj(global) else Value.undef();
-    const saved_values_root = try self.pushTempRootSlice(&.{ saved_this, saved_glob_value });
+    const saved_code_owner = self.call_state.current_code_owner;
+    const saved_code_owner_val = if (saved_code_owner) |owner| Value.obj(owner) else Value.undef();
+    const saved_values_root = try self.pushTempRootSlice(&.{ saved_this, saved_glob_value, saved_code_owner_val });
     defer self.restoreTempRoots(saved_values_root);
     const saved_private_map = self.call_state.current_private_map;
     const saved_field_initializer = self.call_state.in_field_initializer;
     defer {
         self.call_state.current_private_map = saved_private_map;
+        const restored_owner = self.tempRoot(saved_values_root + 2, saved_code_owner_val);
+        self.call_state.current_code_owner = if (restored_owner.isObject()) restored_owner.asObj() else null;
         self.call_state.in_field_initializer = saved_field_initializer;
     }
     if (!self.direct_eval_call) {
         // PerformEval gives indirect eval a null PrivateEnvironment, including
         // functions created by that eval while its caller is inside a class.
         self.call_state.current_private_map = null;
+        self.call_state.current_code_owner = null;
         self.call_state.in_field_initializer = false;
         const fnobj = self.active_native orelse return Value.undef();
         const genv: *Environment = @ptrCast(@alignCast(fnobj.private_data orelse return Value.undef()));
@@ -26017,6 +26413,16 @@ inline fn tracePrivateValue(v: anytype, val: Value) void {
 /// hook keeps type-erased side records from hiding GC-managed Values/Objects.
 pub fn traceNativePrivateData(o: *value.Object, v: anytype) void {
     const pd = o.private_data orelse return;
+    if (o.private_data_tag == .owned_code_arena) {
+        const owned: *Interpreter.OwnedCodeArena = @ptrCast(@alignCast(pd));
+        if (owned.parent) |parent| v.mark(parent);
+        return;
+    }
+    if (o.private_data_tag == .auto_accessor_key) {
+        const cell: *@import("strcell.zig").StringCell = @ptrCast(@alignCast(pd));
+        if (cell.isGcManaged()) v.mark(cell);
+        return;
+    }
     if (o.private_data_tag == .native_realm) {
         const realm: *Environment = @ptrCast(@alignCast(pd));
         if (realm.gc_managed) v.mark(realm);
@@ -26078,8 +26484,29 @@ pub fn traceNativePrivateData(o: *value.Object, v: anytype) void {
     }
 }
 
+pub fn finalizeNativePrivateData(o: *value.Object, gpa: std.mem.Allocator) void {
+    const pd = o.private_data orelse return;
+    if (o.private_data_tag == .owned_code_arena) {
+        const owned: *Interpreter.OwnedCodeArena = @ptrCast(@alignCast(pd));
+        o.private_data = null;
+        o.private_data_tag = .none;
+        owned.arena_state.deinit();
+        gpa.destroy(owned);
+    }
+}
+
 pub fn relocateNativePrivateData(o: *value.Object, v: anytype) void {
     const pd = o.private_data orelse return;
+    if (o.private_data_tag == .owned_code_arena) {
+        const owned: *Interpreter.OwnedCodeArena = @ptrCast(@alignCast(pd));
+        gc_relocation.rewriteOptionalSlot(v, value.Object, &owned.parent);
+        return;
+    }
+    if (o.private_data_tag == .auto_accessor_key) {
+        const cell: *@import("strcell.zig").StringCell = @ptrCast(@alignCast(pd));
+        if (cell.isGcManaged()) gc_relocation.rewriteOptionalSlot(v, anyopaque, &o.private_data);
+        return;
+    }
     if (o.private_data_tag == .native_realm) {
         const realm: *Environment = @ptrCast(@alignCast(pd));
         if (realm.gc_managed) gc_relocation.rewriteOptionalSlot(v, anyopaque, &o.private_data);
@@ -30381,8 +30808,19 @@ fn dynamicFunctionFn(comptime kind: DynFnKind) value.NativeFn {
             // SyntaxError instances are from that realm too.
             // CreateDynamicFunction does not close over the caller's private names.
             const saved_private_map = self.call_state.current_private_map;
+            const saved_code_owner = self.call_state.current_code_owner;
+            const saved_code_owner_root = if (saved_code_owner) |owner| try self.pushTempRoot(Value.obj(owner)) else null;
             self.call_state.current_private_map = null;
-            defer self.call_state.current_private_map = saved_private_map;
+            self.call_state.current_code_owner = null;
+            defer {
+                self.call_state.current_private_map = saved_private_map;
+                if (saved_code_owner_root) |root| {
+                    self.call_state.current_code_owner = self.tempRoot(root, Value.obj(saved_code_owner.?)).asObj();
+                    self.restoreTempRoots(root);
+                } else {
+                    self.call_state.current_code_owner = null;
+                }
+            }
             if (self.active_native) |callee| {
                 if (callee.nativeRealm()) |realm| self.env = @ptrCast(@alignCast(realm));
             }

@@ -418,6 +418,7 @@ pub const Handler = struct {
     environment_depth: u32 = 0,
     class_strict_depth: u32 = 0,
     private_map: ?*const PrivateNameMap = null,
+    code_owner: ?*value.Object = null,
 
     pub const none: u32 = std.math.maxInt(u32);
 };
@@ -430,7 +431,12 @@ fn restoreHandlerEnvironment(vm: *Interpreter, gen: ?*Generator, exec: *Exec, ha
     exec.environment_depth = handler.environment_depth;
     exec.class_strict_depth = handler.class_strict_depth;
     vm.call_state.current_private_map = handler.private_map;
-    if (gen) |activation| activation.private_map = handler.private_map;
+    vm.call_state.current_code_owner = handler.code_owner;
+    if (gen) |activation| {
+        activation.private_map = handler.private_map;
+        activation.code_owner = handler.code_owner;
+        gc_mod.barrierCellFrom(activation, handler.code_owner);
+    }
     vm.strict = if (exec.class_strict_depth > 0) true else exec.class_strict_base;
 }
 
@@ -439,6 +445,8 @@ fn restoreSuspendedGeneratorHandlerEnvironment(generator: *Generator, handler: H
     generator.exec.environment_depth = handler.environment_depth;
     generator.exec.class_strict_depth = handler.class_strict_depth;
     generator.private_map = handler.private_map;
+    generator.code_owner = handler.code_owner;
+    gc_mod.barrierCellFrom(generator, handler.code_owner);
 }
 
 fn activateExecStrict(vm: *Interpreter, exec: *Exec, gen: ?*Generator) void {
@@ -454,7 +462,12 @@ fn unwindEnvironmentToDepth(vm: *Interpreter, gen: ?*Generator, exec: *Exec, tar
     while (exec.environment_depth > target_depth) {
         if (vm.env.class_private_environment_active) {
             vm.call_state.current_private_map = vm.env.class_outer_private_map;
-            if (gen) |activation| activation.private_map = vm.call_state.current_private_map;
+            vm.call_state.current_code_owner = vm.env.class_outer_code_owner;
+            if (gen) |activation| {
+                activation.private_map = vm.call_state.current_private_map;
+                activation.code_owner = vm.call_state.current_code_owner;
+                gc_mod.barrierCellFrom(activation, activation.code_owner);
+            }
         }
         vm.env = vm.env.parent.?;
         exec.environment_depth -= 1;
@@ -565,8 +578,9 @@ pub const Generator = struct {
     definition_location: ?interp.DebugStatementLocation = null,
     strict: bool = false,
     // Immutable lexical metadata published with the activation. The map and
-    // its strings are Context-arena-owned, not moving GC cells.
+    // its strings are Context-arena-owned or owned by `code_owner`.
     private_map: ?*const PrivateNameMap = null,
+    code_owner: ?*value.Object = null,
     field_init_ctx: bool = false,
     exec: Exec = .{},
     env: *Environment,
@@ -2894,8 +2908,10 @@ fn nativeEnterBlock(vm: *Interpreter, exec: *Exec, flags: u32) EvalError!Value {
 fn nativeExitBlock(vm: *Interpreter, exec: *Exec, flags: u32) EvalError!Value {
     if (exec.environment_depth == 0) return vm.throwError("InternalError", "class block environment underflow");
     if (vm.env.parent == null) return vm.throwError("InternalError", "class block environment has no parent");
-    if (vm.env.class_private_environment_active)
+    if (vm.env.class_private_environment_active) {
         vm.call_state.current_private_map = vm.env.class_outer_private_map;
+        vm.call_state.current_code_owner = vm.env.class_outer_code_owner;
+    }
     vm.env = vm.env.parent.?;
     exec.environment_depth -= 1;
     if (flags & bc.block_environment_class != 0) {
@@ -2910,10 +2926,21 @@ fn nativePrepareClassPrivateEnvironment(vm: *Interpreter, exec: *Exec, template:
     if (vm.env.class_private_environment_active)
         return vm.throwError("InternalError", "class PrivateEnvironment was prepared twice");
     const outer_private_map = vm.call_state.current_private_map;
-    const private_map = try vm.prepareClassPrivateEnvironment(template.node.class_expr.members);
+    const outer_code_owner = vm.call_state.current_code_owner;
+    const outer_owner_root = if (outer_code_owner) |o| try vm.pushTempRoot(Value.obj(o)) else null;
+    defer if (outer_owner_root) |root| vm.restoreTempRoots(root);
+    const prepared = try vm.prepareClassPrivateEnvironmentWithOwner(template.node.class_expr.members);
+    const rooted_outer_owner: ?*value.Object = if (outer_owner_root) |root|
+        vm.tempRoot(root, Value.obj(outer_code_owner.?)).asObj()
+    else
+        null;
     vm.env.class_outer_private_map = outer_private_map;
+    vm.env.class_outer_code_owner = rooted_outer_owner;
+    if (rooted_outer_owner) |o| gc_mod.barrierCellFrom(vm.env, o);
     vm.env.class_private_environment_active = true;
-    vm.call_state.current_private_map = private_map;
+    vm.env.class_owns_code_arena = prepared.code_owner != null;
+    vm.call_state.current_private_map = prepared.map;
+    if (prepared.code_owner) |owner| vm.call_state.current_code_owner = owner;
     _ = exec;
     return Value.undef();
 }
@@ -3572,17 +3599,22 @@ fn materializeDirectEvalEnvironment(
         };
     };
 
+    const scratch = gc_mod.temporaryAllocator(vm.arena);
     const frame_count = std.math.add(usize, @intCast(selected_depth), 1) catch
         return vm.throwError("InternalError", "direct-eval frame depth overflow");
-    const frames = try vm.arena.alloc(*Frame, frame_count);
+    const frames = try scratch.alloc(*Frame, frame_count);
+    defer scratch.free(frames);
     frames[0] = current_frame;
     for (1..frames.len) |depth|
         frames[depth] = frames[depth - 1].parent.?;
 
     const current_segment_index = plan.frame_boundaries.len;
-    const boundary_offsets = try vm.arena.alloc(usize, plan.frame_boundaries.len + 2);
-    const boundary_target_fallbacks = try vm.arena.alloc(*Environment, total_boundary_environments);
-    const boundary_target_roots = try vm.arena.alloc(usize, total_boundary_environments);
+    const boundary_offsets = try scratch.alloc(usize, plan.frame_boundaries.len + 2);
+    defer scratch.free(boundary_offsets);
+    const boundary_target_fallbacks = try scratch.alloc(*Environment, total_boundary_environments);
+    defer scratch.free(boundary_target_fallbacks);
+    const boundary_target_roots = try scratch.alloc(usize, total_boundary_environments);
+    defer scratch.free(boundary_target_roots);
     var boundary_roots_mark: ?usize = null;
     defer if (boundary_roots_mark) |mark| vm.restoreTempEnvRoots(mark);
     var boundary_target_index: usize = 0;
@@ -3653,10 +3685,14 @@ fn materializeDirectEvalEnvironment(
     const function_root = try vm.pushTempEnvRoot(vm.tempEnvRoot(base_root, base_environment));
     const scope_roots_mark = try vm.pushTempEnvRoot(vm.tempEnvRoot(base_root, base_environment));
     defer vm.restoreTempEnvRoots(scope_roots_mark);
-    const scope_environments = try vm.arena.alloc(?*Environment, plan.scopes.len);
-    const scope_root_indices = try vm.arena.alloc(usize, plan.scopes.len);
-    const scope_child_fallbacks = try vm.arena.alloc(?*Environment, plan.scopes.len);
-    const scope_child_root_indices = try vm.arena.alloc(?usize, plan.scopes.len);
+    const scope_environments = try scratch.alloc(?*Environment, plan.scopes.len);
+    defer scratch.free(scope_environments);
+    const scope_root_indices = try scratch.alloc(usize, plan.scopes.len);
+    defer scratch.free(scope_root_indices);
+    const scope_child_fallbacks = try scratch.alloc(?*Environment, plan.scopes.len);
+    defer scratch.free(scope_child_fallbacks);
+    const scope_child_root_indices = try scratch.alloc(?usize, plan.scopes.len);
+    defer scratch.free(scope_child_root_indices);
     @memset(scope_environments, null);
     @memset(scope_child_fallbacks, null);
     @memset(scope_child_root_indices, null);
@@ -8003,6 +8039,7 @@ fn loadOrCompileOptimizer(
     // slower; do not replace a proven whole-loop tier merely because the later
     // profiling threshold was crossed. Effect/property chunks that baseline
     // cannot compile still reach the optimizer normally.
+    if (chunk.reclaimable) return null;
     if (prefer_managed_baseline)
         if (chunk.tier.loadCode()) |baseline| if (baseline.manages_steps) return null;
     // A destructuring formal is initialized by a bytecode ENTRY PROLOGUE that
@@ -8033,6 +8070,7 @@ fn loadOrCompileOptimizerForOsr(
     prefer_managed_baseline: bool,
     origin: jit.NativeCodeOrigin,
 ) ?*const jit.CompiledCode {
+    if (chunk.reclaimable) return null;
     if (prefer_managed_baseline)
         if (chunk.tier.loadCode()) |baseline| if (baseline.manages_steps) return null;
     if (chunk.destructuring_parameter_indices.len != 0) return null;
@@ -8239,6 +8277,7 @@ fn finishChunkResult(vm: *Interpreter, exec: *Exec, chunk: *const Chunk, result:
 }
 
 fn tryRunNative(vm: *Interpreter, exec: *Exec, chunk: *Chunk, frame: ?*Frame, gen: ?*Generator) EvalError!?Value {
+    if (chunk.reclaimable) return null;
     if (gen != null or exec.ip != 0 or exec.stack.items.len != 0 or exec.handlers.items.len != 0 or
         statementHooksRequireBytecode(vm)) return null;
     // A chunk both of whose tiers refused it never runs natively again.
@@ -8633,15 +8672,27 @@ fn ensureBindingReferenceStorage(vm: *Interpreter, exec: *Exec, chunk: *const Ch
 
 fn execLoop(vm: *Interpreter, exec: *Exec, chunk: *Chunk, frame: ?*Frame, gen: ?*Generator, exec_rooted: bool) EvalError!Value {
     const saved_private_map = vm.call_state.current_private_map;
+    const saved_code_owner = vm.call_state.current_code_owner;
+    const saved_code_owner_root = if (gen != null and saved_code_owner != null)
+        try vm.pushTempRoot(Value.obj(saved_code_owner.?))
+    else
+        null;
     const saved_field_initializer = vm.call_state.in_field_initializer;
     if (gen) |activation| {
         // The suspended execution context owns its PrivateEnvironment and
         // lexical field-initializer restriction (ECMA-262 PerformEval).
         vm.call_state.current_private_map = activation.private_map;
+        vm.call_state.current_code_owner = activation.code_owner;
         vm.call_state.in_field_initializer = activation.field_init_ctx;
     }
     defer {
         vm.call_state.current_private_map = saved_private_map;
+        if (saved_code_owner_root) |root| {
+            vm.call_state.current_code_owner = vm.tempRoot(root, Value.obj(saved_code_owner.?)).asObj();
+            vm.restoreTempRoots(root);
+        } else if (gen != null) {
+            vm.call_state.current_code_owner = null;
+        }
         vm.call_state.in_field_initializer = saved_field_initializer;
     }
     const saved_param_expr = vm.call_state.in_param_expr;
@@ -9982,7 +10033,12 @@ fn runChunk(
             .exit_block => {
                 if (vm.env.class_private_environment_active) {
                     vm.call_state.current_private_map = vm.env.class_outer_private_map;
-                    if (gen) |activation| activation.private_map = vm.call_state.current_private_map;
+                    vm.call_state.current_code_owner = vm.env.class_outer_code_owner;
+                    if (gen) |activation| {
+                        activation.private_map = vm.call_state.current_private_map;
+                        activation.code_owner = vm.call_state.current_code_owner;
+                        gc_mod.barrierCellFrom(activation, activation.code_owner);
+                    }
                 }
                 vm.env = vm.env.parent.?;
                 if (gen) |g| g.env = vm.env;
@@ -10992,11 +11048,26 @@ fn runChunk(
                 if (vm.env.class_private_environment_active)
                     return vm.throwError("InternalError", "class PrivateEnvironment was prepared twice");
                 const outer_private_map = vm.call_state.current_private_map;
-                const private_map = try vm.prepareClassPrivateEnvironment(template.node.class_expr.members);
+                const outer_code_owner = vm.call_state.current_code_owner;
+                const outer_owner_root = if (outer_code_owner) |o| try vm.pushTempRoot(Value.obj(o)) else null;
+                defer if (outer_owner_root) |root| vm.restoreTempRoots(root);
+                const prepared = try vm.prepareClassPrivateEnvironmentWithOwner(template.node.class_expr.members);
+                const rooted_outer_owner: ?*value.Object = if (outer_owner_root) |root|
+                    vm.tempRoot(root, Value.obj(outer_code_owner.?)).asObj()
+                else
+                    null;
                 vm.env.class_outer_private_map = outer_private_map;
+                vm.env.class_outer_code_owner = rooted_outer_owner;
+                if (rooted_outer_owner) |o| gc_mod.barrierCellFrom(vm.env, o);
                 vm.env.class_private_environment_active = true;
-                vm.call_state.current_private_map = private_map;
-                if (gen) |activation| activation.private_map = private_map;
+                vm.env.class_owns_code_arena = prepared.code_owner != null;
+                vm.call_state.current_private_map = prepared.map;
+                if (prepared.code_owner) |owner| vm.call_state.current_code_owner = owner;
+                if (gen) |activation| {
+                    activation.private_map = prepared.map;
+                    activation.code_owner = vm.call_state.current_code_owner;
+                    gc_mod.barrierCellFrom(activation, activation.code_owner);
+                }
             },
             .scratch_store => {
                 // #706: the slot index is chunk-declared and bounds-checked at
@@ -11058,6 +11129,7 @@ fn runChunk(
                     .environment_depth = if (outer) exec.environment_depth - 1 else exec.environment_depth,
                     .class_strict_depth = exec.class_strict_depth,
                     .private_map = vm.call_state.current_private_map,
+                    .code_owner = vm.call_state.current_code_owner,
                 });
             },
             .pop_handler => _ = exec.handlers.pop(),
@@ -11248,6 +11320,7 @@ pub fn makeGenerator(vm: *Interpreter, func: *Function, args: []const Value, thi
         .definition_location = func.definition_location,
         .strict = func.is_strict,
         .private_map = func.private_map,
+        .code_owner = func.code_owner,
         .field_init_ctx = func.is_arrow and func.field_init_ctx,
         .env = lexical_env,
         .this_value = bound_this,
@@ -11807,6 +11880,7 @@ pub fn runAsync(vm: *Interpreter, func: *Function, args: []const Value, this_val
         .definition_location = func.definition_location,
         .strict = func.is_strict,
         .private_map = func.private_map,
+        .code_owner = func.code_owner,
         .field_init_ctx = func.is_arrow and func.field_init_ctx,
         .env = lexical_env,
         .this_value = bound_this,
@@ -12277,6 +12351,7 @@ pub fn makeAsyncGenerator(vm: *Interpreter, func: *Function, args: []const Value
         .definition_location = func.definition_location,
         .strict = func.is_strict,
         .private_map = func.private_map,
+        .code_owner = func.code_owner,
         .field_init_ctx = func.is_arrow and func.field_init_ctx,
         .env = lexical_env,
         .this_value = bound_this,
@@ -13001,10 +13076,17 @@ fn resolveActivePrivateName(vm: *Interpreter, raw_name: []const u8) EvalError![]
 }
 
 fn evalClassTemplate(vm: *Interpreter, template: *const bc.ClassTemplate, frame: ?*Frame, heritage: ?Interpreter.PreparedClassHeritage, keys: []const Value, name_key: ?Value) EvalError!Value {
-    // The canonical key may be a movable String. Constructor diagnostics and
-    // static effects need an owned name before construction can call user code.
-    const inferred_name = if (name_key) |key|
-        try vm.arena.dupe(u8, try vm.keyDisplayName(key))
+    // The canonical key may be a movable String. Copy it into temporary storage
+    // rather than the execution arena; `buildClass` retains a copy in its own
+    // code arena (or once in `ClassDesugaring`) only when it synthesizes a tree.
+    const scratch = gc_mod.temporaryAllocator(vm.arena);
+    const temp_inferred: ?Interpreter.TempKeyDisplayName = if (name_key) |key|
+        try vm.keyDisplayNameInto(scratch, key)
+    else
+        null;
+    defer if (temp_inferred) |t| if (t.owned) scratch.free(t.bytes);
+    const inferred_name = if (temp_inferred) |t|
+        t.bytes
     else
         template.inferred_name orelse template.node.class_expr.inferred_name;
     const saved_environment = vm.env;
@@ -13678,6 +13760,7 @@ fn makeClosure(vm: *Interpreter, chunk: *const bc.Chunk, tmpl: *bc.FnTemplate, f
         .import_meta_slot = vm.call_state.import_meta_slot,
         .module_referrer = vm.call_state.cur_module,
         .private_map = vm.call_state.current_private_map,
+        .code_owner = vm.call_state.current_code_owner,
         .chunk = if (tmpl.is_generator or tmpl.is_async) null else plain_chunk,
         .lazy_template = if (tmpl.lazy != null and plain_chunk == null) tmpl else null,
         .gen_chunk = if (tmpl.is_generator) template.chunk else null,
@@ -14434,6 +14517,7 @@ fn buildActivation(vm: *Interpreter, func: *Function, fchunk: *Chunk, args: []co
         vm.active_call_frame = &act.legacy_call_frame;
     };
     vm.call_state.current_private_map = func.private_map; // PrepareForOrdinaryCall's lexical [[PrivateEnvironment]]
+    vm.call_state.current_code_owner = func.code_owner;
     vm.strict = func.is_strict;
     vm.call_state.home_object = func.home_object;
     // GetSuperConstructor observes a class constructor's current [[Prototype]];
@@ -20904,7 +20988,8 @@ test "vm: optimizer native private-in preserves the class brand" {
     try interp.installGlobals(&env, root_shape);
     var machine = try initTestInterpreter(.{ .arena = allocator, .env = &env, .root_shape = root_shape });
     var branded = value.Object{};
-    try branded.setOwn(allocator, root_shape, "#value", Value.undef());
+    try branded.addPrivateBrand(allocator, "#value");
+    try branded.setPrivateField(allocator, "#value", Value.undef());
     var plain = value.Object{};
     var slots = [_]Value{Value.obj(&branded)};
 

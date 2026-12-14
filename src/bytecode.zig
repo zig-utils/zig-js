@@ -1057,6 +1057,10 @@ pub const Chunk = struct {
     /// Minor-GC trace stamp (see `gc.claimMinorTrace`). Every closure of a
     /// template shares this chunk; one visit per minor cycle marks its pool.
     gc_minor_trace_epoch: u64 = 0,
+    /// True when this chunk lives in a GC-reclaimable code arena rather than
+    /// the Context's permanent execution arena. Such chunks stay on bytecode
+    /// so `jit.Owner` never holds dangling pointers into freed chunk tiers.
+    reclaimable: bool = false,
 
     pub fn init(arena: std.mem.Allocator) Chunk {
         return .{ .arena = arena };

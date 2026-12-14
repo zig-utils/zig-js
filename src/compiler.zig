@@ -718,6 +718,7 @@ pub const LazyProgram = struct {
     arena: std.mem.Allocator,
     hash_state: *CompileHashState,
     lock: std.atomic.Mutex = .unlocked,
+    reclaimable: bool = false,
 
     fn acquire(self: *LazyProgram) void {
         var spins: usize = 0;
@@ -820,10 +821,22 @@ pub const LazyFunction = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.StackExhausted => return error.StackExhausted,
         };
+        if (self.program.reclaimable) markChunkReclaimable(compiled);
         tmpl.local_count = scope.count;
         tmpl.chunk = compiled;
         self.state.store(.compiled, .release);
         return compiled;
+    }
+
+    /// Mark a chunk (and every nested template or lazy program it reaches) as
+    /// living in a GC-reclaimable code arena.
+    pub fn markChunkReclaimable(chunk: *Chunk) void {
+        if (chunk.reclaimable) return;
+        chunk.reclaimable = true;
+        for (chunk.fns.items) |tmpl| {
+            if (LazyFunction.of(tmpl)) |lazy| lazy.program.reclaimable = true;
+            if (tmpl.chunk) |nested| markChunkReclaimable(nested);
+        }
     }
 
     /// Called with the program lock held.

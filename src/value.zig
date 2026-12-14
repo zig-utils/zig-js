@@ -2687,6 +2687,7 @@ pub const ObjectColdState = struct {
     /// atomic RMW. Date is the only rare payload mutated after publication.
     date_ms_bits: std.atomic.Value(u64) = .init(0),
     private_brands: ?*ObjectNameMapUnmanaged(void) = null,
+    private_elements: ?*ObjectNameMapUnmanaged(Object.PrivateElement) = null,
     /// Accessor-property writers remain behind `property_lock`; exact read
     /// snapshots additionally enter `accessor_gate`, which lets
     /// unrelated-name prototype probes run together while map grow/delete and
@@ -2870,6 +2871,12 @@ pub const ObjectPrivateDataTag = enum(u8) {
     /// A built-in closure's defining Environment. Unlike arbitrary host data,
     /// this is a strong GC edge and must be rewritten by moving collections.
     native_realm,
+    /// GC-owned arena holding per-evaluation class desugaring or dynamic code
+    /// (`OwnedCodeArena`). Finalized when the last referencing function dies.
+    owned_code_arena,
+    /// Auto-accessor getter/setter storage key (`*StringCell`). Strong GC edge
+    /// traced and relocated through `interp.{trace,relocate}NativePrivateData`.
+    auto_accessor_key,
 };
 
 /// Type-erased bridge installed only on genuine engine-created AbortSignals.
@@ -4485,6 +4492,12 @@ pub const Object = struct {
         state.ptr = function;
     }
 
+    pub const PrivateElement = union(enum) {
+        field: Value,
+        method: Value,
+        accessor: Accessor,
+    };
+
     pub inline fn privateBrands(self: *const Object) ?*ObjectNameMapUnmanaged(void) {
         const cold = self.coldState() orelse return null;
         return cold.private_brands;
@@ -4492,6 +4505,15 @@ pub const Object = struct {
 
     pub fn clearPrivateBrands(self: *Object) void {
         if (self.coldState()) |cold| cold.private_brands = null;
+    }
+
+    pub inline fn privateElements(self: *const Object) ?*ObjectNameMapUnmanaged(PrivateElement) {
+        const cold = self.coldState() orelse return null;
+        return cold.private_elements;
+    }
+
+    pub fn clearPrivateElements(self: *Object) void {
+        if (self.coldState()) |cold| cold.private_elements = null;
     }
 
     pub fn setErrorName(self: *Object, fallback: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error!void {
@@ -6432,6 +6454,8 @@ pub const Object = struct {
     /// PrivateMethodOrAccessorAdd record-keeping). Funneled through
     /// `property_lock` (see `hasPrivateBrand`) so concurrent brand-adds on a
     /// shared object can't race the lazy-init or the `StringHashMap` grow.
+    /// Copies `name` into the object's backing allocator so a branded instance
+    /// remains valid after its declaring class's code arena is collected.
     pub fn addPrivateBrand(self: *Object, arena: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error!void {
         self.lockProperties();
         defer self.unlockProperties();
@@ -6443,7 +6467,102 @@ pub const Object = struct {
         }
         if (cold.private_brands.?.contains(self.installedNameHashContext(), name)) return;
         const hash_context = try self.candidateNameHashContext();
-        try cold.private_brands.?.put(alloc, name, {}, hash_context);
+        const owned_name = try alloc.dupe(u8, name);
+        errdefer alloc.free(owned_name);
+        try cold.private_brands.?.put(alloc, owned_name, {}, hash_context);
+        self.publishNameHashContext(hash_context);
+    }
+
+    pub fn getPrivateElement(self: *const Object, name: []const u8) ?PrivateElement {
+        @constCast(self).lockProperties();
+        defer @constCast(self).unlockProperties();
+        const m = self.privateElements() orelse return null;
+        return m.get(self.installedNameHashContext(), name);
+    }
+
+    pub fn setPrivateField(self: *Object, arena: std.mem.Allocator, name: []const u8, v: Value) std.mem.Allocator.Error!void {
+        self.lockProperties();
+        defer self.unlockProperties();
+        try self.putPrivateElementUnlocked(arena, name, .{ .field = v });
+    }
+
+    pub fn setPrivateMethod(self: *Object, arena: std.mem.Allocator, name: []const u8, v: Value) std.mem.Allocator.Error!void {
+        self.lockProperties();
+        defer self.unlockProperties();
+        try self.putPrivateElementUnlocked(arena, name, .{ .method = v });
+    }
+
+    pub fn setPrivateAccessor(self: *Object, arena: std.mem.Allocator, name: []const u8, get: ?Value, set: ?Value) std.mem.Allocator.Error!void {
+        self.lockProperties();
+        defer self.unlockProperties();
+        const cold = try self.ensureCold(arena);
+        const alloc = try self.accessorsAllocator(arena);
+        if (cold.private_elements == null) {
+            cold.private_elements = try alloc.create(ObjectNameMapUnmanaged(PrivateElement));
+            cold.private_elements.?.* = .{};
+        }
+        const elements = cold.private_elements.?;
+        if (elements.getPtr(self.installedNameHashContext(), name)) |existing| {
+            switch (existing.*) {
+                .accessor => |*acc| {
+                    if (get) |g| {
+                        gcBarrier(self, g);
+                        acc.get = g;
+                    }
+                    if (set) |s| {
+                        gcBarrier(self, s);
+                        acc.set = s;
+                    }
+                    return;
+                },
+                else => {},
+            }
+            if (get) |g| gcBarrier(self, g);
+            if (set) |s| gcBarrier(self, s);
+            existing.* = .{ .accessor = .{ .get = get, .set = set } };
+            return;
+        }
+        const hash_context = try self.candidateNameHashContext();
+        const owned_name = try alloc.dupe(u8, name);
+        errdefer alloc.free(owned_name);
+        if (get) |g| gcBarrier(self, g);
+        if (set) |s| gcBarrier(self, s);
+        try elements.put(alloc, owned_name, .{ .accessor = .{ .get = get, .set = set } }, hash_context);
+        self.publishNameHashContext(hash_context);
+    }
+
+    fn putPrivateElementUnlocked(self: *Object, arena: std.mem.Allocator, name: []const u8, elem: PrivateElement) std.mem.Allocator.Error!void {
+        const cold = try self.ensureCold(arena);
+        const alloc = try self.accessorsAllocator(arena);
+        if (cold.private_elements == null) {
+            cold.private_elements = try alloc.create(ObjectNameMapUnmanaged(PrivateElement));
+            cold.private_elements.?.* = .{};
+        }
+        const elements = cold.private_elements.?;
+        if (elements.getPtr(self.installedNameHashContext(), name)) |existing| {
+            switch (elem) {
+                .field => |v| gcBarrier(self, v),
+                .method => |v| gcBarrier(self, v),
+                .accessor => |acc| {
+                    if (acc.get) |g| gcBarrier(self, g);
+                    if (acc.set) |s| gcBarrier(self, s);
+                },
+            }
+            existing.* = elem;
+            return;
+        }
+        const hash_context = try self.candidateNameHashContext();
+        const owned_name = try alloc.dupe(u8, name);
+        errdefer alloc.free(owned_name);
+        switch (elem) {
+            .field => |v| gcBarrier(self, v),
+            .method => |v| gcBarrier(self, v),
+            .accessor => |acc| {
+                if (acc.get) |g| gcBarrier(self, g);
+                if (acc.set) |s| gcBarrier(self, s);
+            },
+        }
+        try elements.put(alloc, owned_name, elem, hash_context);
         self.publishNameHashContext(hash_context);
     }
 
@@ -8371,6 +8490,8 @@ test "Object named metadata competing first writers share one context" {
             allocator.destroy(attrs);
         }
         if (object.privateBrands()) |brands| {
+            var keys = brands.keyIterator();
+            while (keys.next()) |key| allocator.free(key.*);
             brands.deinit(allocator);
             allocator.destroy(brands);
         }

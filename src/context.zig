@@ -28154,6 +28154,121 @@ test "calling a function with a string literal keeps nothing in the execution ar
     }
 }
 
+test "class definitions keep nothing in the execution arena across all shapes (#1140)" {
+    try runAllocationHeavyWitness(struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            const shapes = [_]struct { label: []const u8, body: []const u8 }{
+                .{ .label = "empty", .body = "last = (class Named {});" },
+                .{ .label = "fields_methods_static", .body = "last = (class Named { a = 1; m() { return this.a; } static t() { return 2; } });" },
+                .{ .label = "derived_default", .body = "last = (class Named extends Object {});" },
+                .{ .label = "derived_explicit_ctor", .body = "last = (class Named extends Object { constructor(x) { super(); this.x = x; } });" },
+                .{ .label = "private_members", .body = "last = (class Named { #a = 1; #m() { return this.#a; } get #g() { return this.#a; } set #g(v) { this.#a = v; } static #s = 2; read() { return this.#m() + this.#g + Named.#s; } });" },
+                .{ .label = "accessors", .body = "last = (class Named { get a() { return 1; } set a(v) {} static get b() { return 2; } });" },
+                .{ .label = "auto_accessors", .body = "last = (class Named { accessor a = 1; static accessor b = 2; accessor #p = 3; });" },
+                .{ .label = "computed_keys", .body = "var k = 'f' + (i & 3); last = (class Named { [k] = i; static [k + 's'] = i; [k + 'm']() { return this[k]; } get [k + 'g']() { return 1; } });" },
+                .{ .label = "static_blocks", .body = "last = (class Named { static x = 0; static { this.x += 1; } });" },
+                .{ .label = "dynamic_inferred_name", .body = "var k = 'dyn' + (i & 3); last = ({ [k]: class {} })[k];" },
+            };
+            for ([_]interp.BytecodeExecutionMode{ .tree_walker, .required }) |mode| {
+                for (shapes) |shape| {
+                    errdefer std.debug.print("class arena leak: {s} ({s})\n", .{ shape.label, @tagName(mode) });
+                    const ctx = try Context.createWithTestingOptions(allocator, .{
+                        .enable_gc = true,
+                        .enable_jit = false,
+                        .bytecode_execution_mode = mode,
+                        .heap_limit_bytes = 64 * 1024 * 1024,
+                    });
+                    defer ctx.destroy();
+                    const source = try std.fmt.allocPrint(
+                        allocator,
+                        "(function () {{ var last; for (var i = 0; i < 100; i++) {{ {s} }} return typeof last; }})",
+                        .{shape.body},
+                    );
+                    defer allocator.free(source);
+                    const callback = try ctx.evaluateProtected(source);
+                    defer std.debug.assert(ctx.unprotectValue(callback));
+                    var before: usize = 0;
+                    for (0..90) |call| {
+                        if (call == 30) before = ctx.arena_state.queryUsed();
+                        const result = try ctx.callProtected(callback, null, &.{});
+                        defer std.debug.assert(ctx.unprotectValue(result));
+                        try std.testing.expectEqualStrings("function", result.get().asStr());
+                    }
+                    const growth = ctx.arena_state.queryUsed() - before;
+                    errdefer std.debug.print("  arena growth over 6,000 evaluations: {d} bytes\n", .{growth});
+                    try std.testing.expectEqual(@as(usize, 0), growth);
+                }
+            }
+        }
+    }.run);
+}
+
+test "detached class members survive constructor collection and moving GC (#1140)" {
+    for ([_]interp.BytecodeExecutionMode{ .tree_walker, .required }) |mode| {
+        errdefer std.debug.print("detached class members ({s})\n", .{@tagName(mode)});
+        const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{
+            .enable_gc = true,
+            .enable_jit = false,
+            .bytecode_execution_mode = mode,
+        });
+        defer ctx.destroy();
+        _ = try ctx.evaluate(
+            \\var inst, methodFn, staticFn, accGet, accSet, autoGet, autoSet, initClosure, privEval;
+            \\(function () {
+            \\  var k = "dynField";
+            \\  class Box {
+            \\    #v = 10;
+            \\    [k] = 7;
+            \\    accessor a = 5;
+            \\    initFn = () => this.#v + this[k];
+            \\    #helper() { return this.#v * 2; }
+            \\    read() { return this.#helper() + this.#v; }
+            \\    get g() { return this.#v; }
+            \\    set g(x) { this.#v = x; }
+            \\    evalRead() { return eval("this.#v"); }
+            \\    static makeStatic() { return Box.#s; }
+            \\    static #s = 99;
+            \\  }
+            \\  inst = new Box();
+            \\  methodFn = Box.prototype.read;
+            \\  staticFn = Box.makeStatic;
+            \\  var descG = Object.getOwnPropertyDescriptor(Box.prototype, "g");
+            \\  accGet = descG.get;
+            \\  accSet = descG.set;
+            \\  var descA = Object.getOwnPropertyDescriptor(Box.prototype, "a");
+            \\  autoGet = descA.get;
+            \\  autoSet = descA.set;
+            \\  initClosure = inst.initFn;
+            \\  privEval = Box.prototype.evalRead;
+            \\})();
+        );
+        // Constructor `Box` is now unreachable; trigger multiple collections
+        // (including moving GC) and allocate string/object churn before calling
+        // every detached member.
+        for (0..4) |_| {
+            _ = try ctx.evaluate("for (var i = 0; i < 200; i++) ({ s: 'churn' + i });");
+            ctx.collectGarbage();
+        }
+        const out = try ctx.evaluate(
+            \\accSet.call(inst, 21);
+            \\autoSet.call(inst, 33);
+            \\[
+            \\  methodFn.call(inst),
+            \\  accGet.call(inst),
+            \\  autoGet.call(inst),
+            \\  initClosure(),
+            \\  privEval.call(inst),
+            \\  staticFn(),
+            \\].join(",")
+        );
+        try std.testing.expectEqualStrings("63,21,33,28,21,99", out.asStr());
+        // Now drop all detached references and collect so the OwnedCodeArena
+        // finalizer runs before teardown.
+        _ = try ctx.evaluate("inst = methodFn = staticFn = accGet = accSet = autoGet = autoSet = initClosure = privEval = undefined;");
+        for (0..3) |_| ctx.collectGarbage();
+    }
+}
+
 test "accessor names follow SetFunctionName for every key form" {
     const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{ .enable_gc = true, .enable_jit = false });
     defer ctx.destroy();

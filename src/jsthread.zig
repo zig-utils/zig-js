@@ -2339,7 +2339,7 @@ pub fn traceNativePrivateData(o: *value.Object, v: anytype) void {
                 traceLockRecordRoots(lock, v);
             }
         },
-        .jsthread_thread, .abort_signal, .form_data_native_blob, .fetch_headers, .promise, .temporal, .native_realm, .host, .none => {},
+        .jsthread_thread, .abort_signal, .form_data_native_blob, .fetch_headers, .promise, .temporal, .native_realm, .owned_code_arena, .auto_accessor_key, .host, .none => {},
     }
 }
 
@@ -2438,7 +2438,7 @@ pub fn relocateNativePrivateData(o: *value.Object, v: anytype) void {
             const tok: *UnlockTokenRecord = @ptrCast(@alignCast(pd));
             if (tok.lock) |lock| relocateLockRecordRoots(lock, v);
         },
-        .jsthread_thread, .abort_signal, .form_data_native_blob, .fetch_headers, .promise, .temporal, .native_realm, .host, .none => {},
+        .jsthread_thread, .abort_signal, .form_data_native_blob, .fetch_headers, .promise, .temporal, .native_realm, .owned_code_arena, .auto_accessor_key, .host, .none => {},
     }
 }
 
