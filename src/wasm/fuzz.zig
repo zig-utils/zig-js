@@ -25,6 +25,8 @@ const decode = @import("decode.zig");
 const validate = @import("validate.zig");
 const exec = @import("exec.zig");
 const baseline = @import("baseline.zig");
+const aot = @import("aot.zig");
+const backend_contract = @import("../jit/backend_contract.zig");
 
 const WasmBuf = struct {
     out: std.ArrayListUnmanaged(u8) = .empty,
@@ -607,13 +609,14 @@ fn verify3Tier(
     oi.enable_native_baseline = true;
     oi.enable_native_optimize = true;
 
-    // Seed linear memory identically across all 3 instances
-    if (ii.mems.len > 0) {
-        for (0..512) |k| {
-            const v: u8 = @truncate(seed +% k * 19 +% 7);
-            ii.mems[0].bytes()[k] = v;
-            bi.mems[0].bytes()[k] = v;
-            oi.mems[0].bytes()[k] = v;
+    // Seed ALL linear memories identically across all 3 instances
+    for (ii.mems, bi.mems, oi.mems, 0..) |im, bm, om, mem_idx| {
+        const init_len = @min(@as(usize, 512), im.bytes().len);
+        for (0..init_len) |k| {
+            const v: u8 = @truncate(seed +% k * 19 +% mem_idx * 53 +% 7);
+            im.bytes()[k] = v;
+            bm.bytes()[k] = v;
+            om.bytes()[k] = v;
         }
     }
 
@@ -645,10 +648,13 @@ fn verify3Tier(
         try std.testing.expectEqualStrings(idiag.message(), odiag.message());
     }
 
-    // Verify exact final linear memory bytes & globals match across all 3 tiers!
-    if (ii.mems.len > 0) {
-        try std.testing.expectEqualSlices(u8, ii.mems[0].bytes()[0..512], bi.mems[0].bytes()[0..512]);
-        try std.testing.expectEqualSlices(u8, ii.mems[0].bytes()[0..512], oi.mems[0].bytes()[0..512]);
+    // Verify exact final linear memory sizes & bytes & globals match across all 3 tiers!
+    for (ii.mems, bi.mems, oi.mems) |im, bm, om| {
+        try std.testing.expectEqual(im.bytes().len, bm.bytes().len);
+        try std.testing.expectEqual(im.bytes().len, om.bytes().len);
+        const cmp_len = @min(@as(usize, 512), im.bytes().len);
+        try std.testing.expectEqualSlices(u8, im.bytes()[0..cmp_len], bm.bytes()[0..cmp_len]);
+        try std.testing.expectEqualSlices(u8, im.bytes()[0..cmp_len], om.bytes()[0..cmp_len]);
     }
     for (ii.globals, bi.globals, oi.globals) |ig, bg, og| {
         if (ig.type.val == .v128) {
@@ -727,4 +733,268 @@ test "wasm 3-tier differential fuzz: 60 seeded shared-memory atomic programs (#4
     }
     try std.testing.expectEqual(@as(usize, 60), total_base);
     try std.testing.expectEqual(@as(usize, 60), total_opt);
+}
+
+/// Build a seeded multi-memory + memory64 + bulk-memory + atomic module:
+/// - mem0: i32 (min 1, max 2)
+/// - mem1: i64 memory64 (min 1, max 2)
+/// - passive data segment 0 (16 bytes)
+/// - func 0: (i64, i32) -> i32 combining memory64 loads/stores, wraparound/OOB traps,
+///   memory.size, memory.grow, memory.init, memory.fill, cross-memory memory.copy,
+///   and memory64 hardware atomics.
+fn buildMultiMem64Module(alloc: std.mem.Allocator, seed: u64) ![]u8 {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+
+    var mod = WasmBuf.init(alloc);
+    defer mod.deinit();
+    try mod.slice(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+
+    // Type 0: (i64, i32) -> i32
+    try mod.section(1, &.{ 1, 0x60, 2, 0x7e, 0x7f, 1, 0x7f });
+    // Func 0 -> type 0
+    try mod.section(3, &.{ 1, 0 });
+    // 2 memories: mem0 i32 [1,2], mem1 memory64 [1,2]
+    try mod.section(5, &.{ 2, 0x01, 1, 2, 0x05, 1, 2 });
+    // DataCount section: 1 passive segment
+    try mod.section(12, &.{1});
+
+    var body = WasmBuf.init(alloc);
+    defer body.deinit();
+    // 1 extra i32 accumulator local (local 2)
+    try body.slice(&.{ 1, 1, 0x7f });
+
+    const ops_count: usize = 6 + rng.uintLessThan(usize, 8);
+    for (0..ops_count) |_| {
+        switch (rng.uintLessThan(u8, 8)) {
+            0 => {
+                // memory64 store + load on mem1 (occasional u64 wraparound or OOB trap!)
+                const kind = rng.uintLessThan(u8, 12);
+                const addr: i64 = if (kind == 0) -4 else if (kind == 1) 65535 else @intCast((rng.uintLessThan(u32, 60)) * 4);
+                const off: u32 = if (kind == 0) 16 else rng.uintLessThan(u32, 16);
+                try body.byte(0x42); // i64.const addr
+                try body.sleb64(addr);
+                try body.slice(&.{ 0x20, 1 }); // local.get 1
+                try body.slice(&.{ 0x36, 0x42, 1 }); // i32.store mem=1
+                try body.uleb(off);
+
+                try body.byte(0x42);
+                try body.sleb64(addr);
+                try body.slice(&.{ 0x28, 0x42, 1 }); // i32.load mem=1
+                try body.uleb(off);
+                try body.slice(&.{ 0x20, 2, 0x6a, 0x21, 2 }); // acc += loaded
+            },
+            1 => {
+                // Dynamic memory64 load from local 0 (masked or occasional full-range)
+                try body.slice(&.{ 0x20, 0 }); // local.get 0 (i64)
+                if (rng.uintLessThan(u8, 10) != 0) {
+                    try body.slice(&.{ 0x42, 0x7c, 0x83 }); // i64.const 124; i64.and
+                }
+                try body.slice(&.{ 0x28, 0x42, 1, 8 }); // i32.load mem=1 offset=8
+                try body.slice(&.{ 0x20, 2, 0x73, 0x21, 2 }); // acc ^= loaded
+            },
+            2 => {
+                // memory.size on mem0 (i32) and mem1 (i64 -> wrap_i64)
+                try body.slice(&.{ 0x3f, 0 }); // memory.size 0
+                try body.slice(&.{ 0x3f, 1, 0xa7 }); // memory.size 1; i32.wrap_i64
+                try body.slice(&.{ 0x6a, 0x20, 2, 0x6a, 0x21, 2 });
+            },
+            3 => {
+                // memory.grow on mem1 (delta 0, 1, or 2 -> tests success and -1 u64 max)
+                const delta: i64 = @intCast(rng.uintLessThan(u8, 3));
+                try body.byte(0x42);
+                try body.sleb64(delta);
+                try body.slice(&.{ 0x40, 1, 0xa7 }); // memory.grow 1; i32.wrap_i64
+                try body.slice(&.{ 0x20, 2, 0x6a, 0x21, 2 });
+            },
+            4 => {
+                // memory.init seg=0 -> mem1, then read back
+                const dst: i64 = @intCast(rng.uintLessThan(u32, 200));
+                try body.byte(0x42);
+                try body.sleb64(dst);
+                try body.slice(&.{ 0x41, 0, 0x41, 8, 0xfc, 8, 0, 1 }); // memory.init seg=0 mem=1
+                try body.byte(0x42);
+                try body.sleb64(dst);
+                try body.slice(&.{ 0x28, 0x42, 1, 0, 0x20, 2, 0x6a, 0x21, 2 });
+            },
+            5 => {
+                // memory.fill on mem1 + cross-memory memory.copy (mem1 -> mem0)
+                const dst1: i64 = @intCast(rng.uintLessThan(u32, 200));
+                const dst0: i32 = @intCast(rng.uintLessThan(u32, 200));
+                try body.byte(0x42);
+                try body.sleb64(dst1);
+                try body.slice(&.{ 0x20, 1, 0x42, 8, 0xfc, 11, 1 }); // memory.fill mem=1
+                try body.byte(0x41);
+                try body.sleb32(dst0);
+                try body.byte(0x42);
+                try body.sleb64(dst1);
+                try body.slice(&.{ 0x41, 8, 0xfc, 10, 0, 1 }); // memory.copy dst=0 src=1 len=8
+                try body.byte(0x41);
+                try body.sleb32(dst0);
+                try body.slice(&.{ 0x28, 0x02, 0, 0x20, 2, 0x6a, 0x21, 2 });
+            },
+            6 => {
+                // Cross-memory copy mem0 -> mem1 + mem1 load
+                const dst1: i64 = @intCast(rng.uintLessThan(u32, 200));
+                const src0: i32 = @intCast(rng.uintLessThan(u32, 200));
+                try body.byte(0x42);
+                try body.sleb64(dst1);
+                try body.byte(0x41);
+                try body.sleb32(src0);
+                try body.slice(&.{ 0x41, 8, 0xfc, 10, 1, 0 }); // memory.copy dst=1 src=0 len=8
+                try body.byte(0x42);
+                try body.sleb64(dst1);
+                try body.slice(&.{ 0x28, 0x42, 1, 0, 0x20, 2, 0x73, 0x21, 2 });
+            },
+            else => {
+                // Atomic RMW/cmpxchg on mem1 (memory64), occasional unaligned or OOB trap
+                const kind = rng.uintLessThan(u8, 12);
+                const addr: i64 = if (kind == 0) 65533 else if (kind == 1) 13 else @intCast((rng.uintLessThan(u32, 60)) * 4);
+                try body.byte(0x42);
+                try body.sleb64(addr);
+                if (rng.boolean()) {
+                    try body.slice(&.{ 0x20, 1 });
+                    try body.atomicOp(0x1e); // i32.atomic.rmw.add
+                    try body.slice(&.{ 0x42, 1, 0 }); // mem=1 offset=0
+                } else {
+                    try body.slice(&.{ 0x20, 2, 0x20, 1 });
+                    try body.atomicOp(0x48); // i32.atomic.rmw.cmpxchg
+                    try body.slice(&.{ 0x42, 1, 0 }); // mem=1 offset=0
+                }
+                try body.slice(&.{ 0x20, 2, 0x6a, 0x21, 2 });
+            },
+        }
+    }
+
+    try body.slice(&.{ 0x20, 2, 0x0b });
+
+    var code_sec = WasmBuf.init(alloc);
+    defer code_sec.deinit();
+    try code_sec.uleb(1);
+    try code_sec.emitBody(body.out.items);
+    try mod.section(10, code_sec.out.items);
+
+    // Passive data segment 0: 16 deterministic bytes
+    try mod.section(11, &.{ 1, 0x01, 16, 0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f });
+
+    return mod.out.toOwnedSlice(alloc);
+}
+
+test "wasm 3-tier differential fuzz: 60 seeded multi-memory, memory64, bulk & atomic programs (#491 / #1184)" {
+    if (!baseline.supported) return;
+    const alloc = std.testing.allocator;
+    const features = types.Features{
+        .bulk_memory = true,
+        .multi_memory = true,
+        .memory64 = true,
+        .threads = true,
+    };
+    var total_base: usize = 0;
+    var total_opt: usize = 0;
+    for (0..60) |seed| {
+        const bytes = try buildMultiMem64Module(alloc, 0x6464_0000 + seed);
+        defer alloc.free(bytes);
+        const a0: u64 = if (seed % 11 == 0) std.math.maxInt(u64) - 2 else (seed *% 16) % 256;
+        const a1: u64 = @as(u32, @truncate(seed *% 37 +% 9));
+        const counts = try verify3Tier(alloc, bytes, features, &.{ .{ .numeric = a0 }, .{ .numeric = a1 } }, false, seed);
+        total_base += counts.base_compiled;
+        total_opt += counts.opt_compiled;
+    }
+    try std.testing.expectEqual(@as(usize, 60), total_base);
+    try std.testing.expectEqual(@as(usize, 60), total_opt);
+}
+
+test "wasm 4-tier AOT + x86-64 3-ABI differential fuzz: 40 seeded scalar & multi-memory64 programs (#491 / #1184)" {
+    if (!baseline.supported) return;
+    const host_abi = backend_contract.TargetAbi.host() orelse return;
+    const alloc = std.testing.allocator;
+
+    const x64_abis = [_]backend_contract.TargetAbi{
+        .linux_x86_64,
+        .darwin_x86_64,
+        .windows_x86_64,
+    };
+
+    for (0..40) |seed| {
+        const is_mem64 = (seed & 1) == 1;
+        const bytes = if (is_mem64)
+            try buildMultiMem64Module(alloc, 0xa070_0000 + seed)
+        else
+            try buildScalarModule(alloc, 0xa070_0000 + seed);
+        defer alloc.free(bytes);
+
+        const features: types.Features = if (is_mem64) .{
+            .bulk_memory = true,
+            .multi_memory = true,
+            .memory64 = true,
+            .threads = true,
+        } else .{
+            .tail_calls = true,
+            .nontrapping_float_to_int = true,
+            .sign_extension_ops = true,
+        };
+
+        var diag = types.Diagnostic{};
+        const mod = try decode.decodeWithFeatures(alloc, bytes, features, &diag);
+        defer decode.destroyModule(alloc, mod);
+        try validate.validate(mod, &diag);
+
+        // 1. Offline AOT compile + ZJSB verification across ALL 3 x86-64 ABIs!
+        for (x64_abis) |abi| {
+            const x64_zjsb = try aot.compileModule(alloc, mod, .{
+                .target_abi = abi,
+                .enable_optimize = false,
+            });
+            defer alloc.free(x64_zjsb);
+            try std.testing.expect(x64_zjsb.len > 64);
+        }
+
+        // 2. Host AOT compile -> ZJSB -> loadIntoInstance -> differential execution vs portable interpreter!
+        const host_zjsb = try aot.compileModule(alloc, mod, .{
+            .target_abi = host_abi,
+            .enable_optimize = true,
+        });
+        defer alloc.free(host_zjsb);
+
+        const ii = try exec.instantiate(alloc, mod, .{}, &diag);
+        defer exec.destroyInstance(alloc, ii);
+        ii.enable_native_baseline = false;
+
+        const ai = try exec.instantiate(alloc, mod, .{}, &diag);
+        defer exec.destroyInstance(alloc, ai);
+        const report = try aot.loadIntoInstance(alloc, ai, host_zjsb, 0, .{});
+        try std.testing.expectEqual(mod.funcs.len, report.loaded_functions);
+
+        for (ii.mems, ai.mems, 0..) |im, am, mem_idx| {
+            const init_len = @min(@as(usize, 512), im.bytes().len);
+            for (0..init_len) |k| {
+                const v: u8 = @truncate(seed +% k * 19 +% mem_idx * 53 +% 7);
+                im.bytes()[k] = v;
+                am.bytes()[k] = v;
+            }
+        }
+
+        const a0: u64 = if (is_mem64) (seed *% 16) % 256 else @as(u32, @truncate(seed *% 73 +% 5));
+        const a1: u64 = @as(u32, @truncate(seed *% 19 +% 3));
+        const args = [_]exec.ValueSlot{ .{ .numeric = a0 }, .{ .numeric = a1 } };
+        var ir = [_]exec.ValueSlot{.{ .numeric = 0 }};
+        var ar = [_]exec.ValueSlot{.{ .numeric = 0 }};
+        var idiag = types.Diagnostic{};
+        var adiag = types.Diagnostic{};
+
+        const res_i = exec.callFuncInstSlots(ii.funcs[0], &args, &ir, &idiag);
+        const res_a = exec.callFuncInstSlots(ai.funcs[0], &args, &ar, &adiag);
+        if (res_i) |_| {
+            try res_a;
+            try std.testing.expectEqual(ir[0].numericBits(), ar[0].numericBits());
+        } else |ierr| {
+            try std.testing.expectError(ierr, res_a);
+            try std.testing.expectEqualStrings(idiag.message(), adiag.message());
+        }
+        for (ii.mems, ai.mems) |im, am| {
+            try std.testing.expectEqual(im.bytes().len, am.bytes().len);
+            const cmp_len = @min(@as(usize, 512), im.bytes().len);
+            try std.testing.expectEqualSlices(u8, im.bytes()[0..cmp_len], am.bytes()[0..cmp_len]);
+        }
+    }
 }
