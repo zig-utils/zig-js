@@ -1,0 +1,730 @@
+//! Owned seeded 3-tier WebAssembly semantic differential fuzzer (#491 / #1162).
+//!
+//! Deterministically generates valid WebAssembly binary modules covering:
+//! - Scalar (`i32`/`i64`/`f32`/`f64`) arithmetic, conversions, register-spill
+//!   stress (>6 GPR locals, >8 FPR locals, deep expression trees), local alias
+//!   write-barriers, structured control (`block`, `if`/`else`, bounded `loop`,
+//!   `br_if`, `br_table`, `select`), globals, linear memory 0, direct `call`,
+//!   and `return_call`.
+//! - Fixed-width SIMD128 & relaxed SIMD (`v128` locals >8, loads/stores, FMA,
+//!   dot, swizzle, shuffle, bitselect, shifts, narrow/extend, bitmasks, loops).
+//! - Shared linear memory 0 + atomic loads, stores, RMW (`add`/`sub`/`and`/
+//!   `or`/`xor`/`xchg`), `cmpxchg`, `fence`, `memory.size`, and exact
+//!   OOB-vs-unaligned trap precedence.
+//!
+//! Every generated module is executed in lockstep across all three tiers:
+//! 1. Portable interpreter (`enable_native_baseline = false`)
+//! 2. Native baseline only (`enable_native_baseline = true, enable_native_optimize = false`)
+//! 3. Native optimizing tier (`enable_native_baseline = true, enable_native_optimize = true`)
+//! comparing return values, traps & diagnostic messages, final linear memory
+//! bytes, and final global values bit-for-bit.
+
+const std = @import("std");
+const types = @import("types.zig");
+const decode = @import("decode.zig");
+const validate = @import("validate.zig");
+const exec = @import("exec.zig");
+const baseline = @import("baseline.zig");
+
+const WasmBuf = struct {
+    out: std.ArrayListUnmanaged(u8) = .empty,
+    alloc: std.mem.Allocator,
+
+    fn init(alloc: std.mem.Allocator) WasmBuf {
+        return .{ .alloc = alloc };
+    }
+    fn deinit(self: *WasmBuf) void {
+        self.out.deinit(self.alloc);
+    }
+    fn byte(self: *WasmBuf, b: u8) !void {
+        try self.out.append(self.alloc, b);
+    }
+    fn slice(self: *WasmBuf, s: []const u8) !void {
+        try self.out.appendSlice(self.alloc, s);
+    }
+    fn uleb(self: *WasmBuf, v_in: u32) !void {
+        var v = v_in;
+        while (true) {
+            var b: u8 = @intCast(v & 0x7f);
+            v >>= 7;
+            if (v != 0) b |= 0x80;
+            try self.byte(b);
+            if (v == 0) break;
+        }
+    }
+    fn sleb32(self: *WasmBuf, v_in: i32) !void {
+        var v = v_in;
+        while (true) {
+            var b: u8 = @intCast(v & 0x7f);
+            v >>= 7;
+            const done = (v == 0 and (b & 0x40) == 0) or (v == -1 and (b & 0x40) != 0);
+            if (!done) b |= 0x80;
+            try self.byte(b);
+            if (done) break;
+        }
+    }
+    fn sleb64(self: *WasmBuf, v_in: i64) !void {
+        var v = v_in;
+        while (true) {
+            var b: u8 = @intCast(v & 0x7f);
+            v >>= 7;
+            const done = (v == 0 and (b & 0x40) == 0) or (v == -1 and (b & 0x40) != 0);
+            if (!done) b |= 0x80;
+            try self.byte(b);
+            if (done) break;
+        }
+    }
+    fn simdOp(self: *WasmBuf, subop: u32) !void {
+        try self.byte(0xfd);
+        try self.uleb(subop);
+    }
+    fn atomicOp(self: *WasmBuf, subop: u32) !void {
+        try self.byte(0xfe);
+        try self.uleb(subop);
+    }
+    fn section(self: *WasmBuf, id: u8, payload: []const u8) !void {
+        try self.byte(id);
+        try self.uleb(@intCast(payload.len));
+        try self.slice(payload);
+    }
+    fn emitBody(self: *WasmBuf, body: []const u8) !void {
+        try self.uleb(@intCast(body.len));
+        try self.slice(body);
+    }
+};
+
+fn emitI32Expr(b: *WasmBuf, rng: std.Random, depth: u8, num_i32_locals: u32, num_i64_locals: u32, num_f64_locals: u32) !void {
+    if (depth == 0) {
+        switch (rng.uintLessThan(u8, 4)) {
+            0 => {
+                try b.byte(0x20); // local.get
+                try b.uleb(rng.uintLessThan(u32, num_i32_locals));
+            },
+            1 => {
+                try b.byte(0x41); // i32.const
+                const choices = [_]i32{ 0, 1, -1, 2, 4, 8, 16, 42, -17, 1024, 0x7fff_ffff, -2147483648 };
+                try b.sleb32(choices[rng.uintLessThan(usize, choices.len)]);
+            },
+            2 => {
+                try b.slice(&.{ 0x23, 0 }); // global.get 0 (i32)
+            },
+            else => {
+                // Bounded linear memory 0 load (mostly in-bounds, occasionally OOB!)
+                const addr: i32 = if (rng.uintLessThan(u8, 25) == 0) 65534 else @intCast(rng.uintLessThan(u32, 240));
+                try b.byte(0x41);
+                try b.sleb32(addr);
+                const load_ops = [_]u8{ 0x28, 0x2c, 0x2d, 0x2e, 0x2f };
+                try b.byte(load_ops[rng.uintLessThan(usize, load_ops.len)]);
+                try b.slice(&.{ 0, 0 });
+            },
+        }
+        return;
+    }
+
+    switch (rng.uintLessThan(u8, 12)) {
+        0...3 => {
+            // Binary i32 ALU (including occasional div/rem for real trap coverage)
+            try emitI32Expr(b, rng, depth - 1, num_i32_locals, num_i64_locals, num_f64_locals);
+            try emitI32Expr(b, rng, depth - 1, num_i32_locals, num_i64_locals, num_f64_locals);
+            const ops = [_]u8{
+                0x6a, 0x6b, 0x6c, // add, sub, mul
+                0x71, 0x72, 0x73, // and, or, xor
+                0x74, 0x75, 0x76, 0x77, 0x78, // shl, shr_s, shr_u, rotl, rotr
+                0x6d, 0x6e, 0x6f, 0x70, // div_s, div_u, rem_s, rem_u
+            };
+            try b.byte(ops[rng.uintLessThan(usize, ops.len)]);
+        },
+        4 => {
+            // i32 comparison
+            try emitI32Expr(b, rng, depth - 1, num_i32_locals, num_i64_locals, num_f64_locals);
+            try emitI32Expr(b, rng, depth - 1, num_i32_locals, num_i64_locals, num_f64_locals);
+            const cmps = [_]u8{ 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f };
+            try b.byte(cmps[rng.uintLessThan(usize, cmps.len)]);
+        },
+        5 => {
+            // Unary i32 bitops + sign extensions
+            try emitI32Expr(b, rng, depth - 1, num_i32_locals, num_i64_locals, num_f64_locals);
+            const uops = [_]u8{ 0x45, 0x67, 0x68, 0x69, 0xc0, 0xc1 };
+            try b.byte(uops[rng.uintLessThan(usize, uops.len)]);
+        },
+        6 => {
+            // Alias write-barrier stress: push local.get k, mutate local k, combine!
+            const lidx = rng.uintLessThan(u32, num_i32_locals);
+            try b.byte(0x20);
+            try b.uleb(lidx);
+            try emitI32Expr(b, rng, depth - 1, num_i32_locals, num_i64_locals, num_f64_locals);
+            try b.byte(0x22); // local.tee
+            try b.uleb(lidx);
+            try b.byte(0x6b); // sub (order-sensitive!)
+        },
+        7 => {
+            // select(a, b, cond)
+            try emitI32Expr(b, rng, depth - 1, num_i32_locals, num_i64_locals, num_f64_locals);
+            try emitI32Expr(b, rng, depth - 1, num_i32_locals, num_i64_locals, num_f64_locals);
+            try emitI32Expr(b, rng, depth - 1, num_i32_locals, num_i64_locals, num_f64_locals);
+            try b.byte(0x1b);
+        },
+        8 => {
+            // Fused compare + if (i32) else end
+            try emitI32Expr(b, rng, depth - 1, num_i32_locals, num_i64_locals, num_f64_locals);
+            try emitI32Expr(b, rng, depth - 1, num_i32_locals, num_i64_locals, num_f64_locals);
+            const cmps = [_]u8{ 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4e };
+            try b.byte(cmps[rng.uintLessThan(usize, cmps.len)]);
+            try b.slice(&.{ 0x04, 0x7f });
+            try emitI32Expr(b, rng, depth - 1, num_i32_locals, num_i64_locals, num_f64_locals);
+            try b.byte(0x05);
+            try emitI32Expr(b, rng, depth - 1, num_i32_locals, num_i64_locals, num_f64_locals);
+            try b.byte(0x0b);
+        },
+        9 => {
+            // i64 computation wrapped to i32 (i64 locals live at indices 8..10)
+            const l64 = 8 + rng.uintLessThan(u32, num_i64_locals);
+            try b.byte(0x20);
+            try b.uleb(l64);
+            try emitI32Expr(b, rng, depth - 1, num_i32_locals, num_i64_locals, num_f64_locals);
+            try b.byte(if (rng.boolean()) 0xac else 0xad); // i64.extend_i32_s / u
+            const ops64 = [_]u8{ 0x7c, 0x7d, 0x7e, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a };
+            try b.byte(ops64[rng.uintLessThan(usize, ops64.len)]);
+            try b.byte(0x22); // local.tee l64
+            try b.uleb(l64);
+            try b.byte(0xa7); // i32.wrap_i64
+        },
+        10 => {
+            // f64 computation + comparison / trunc_sat into i32 (f64 locals live at indices 11..19)
+            const lf = 11 + rng.uintLessThan(u32, num_f64_locals);
+            try b.byte(0x20);
+            try b.uleb(lf);
+            try emitI32Expr(b, rng, depth - 1, num_i32_locals, num_i64_locals, num_f64_locals);
+            try b.byte(0xb7); // f64.convert_i32_s
+            const fops = [_]u8{ 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6 };
+            try b.byte(fops[rng.uintLessThan(usize, fops.len)]);
+            try b.byte(0x22); // local.tee lf
+            try b.uleb(lf);
+            try b.slice(&.{ 0xfc, 0x02 }); // i32.trunc_sat_f64_s
+        },
+        else => {
+            // Direct helper call (func 1: (i32, i32) -> (i32))
+            try emitI32Expr(b, rng, depth - 1, num_i32_locals, num_i64_locals, num_f64_locals);
+            try emitI32Expr(b, rng, depth - 1, num_i32_locals, num_i64_locals, num_f64_locals);
+            try b.slice(&.{ 0x10, 1 });
+        },
+    }
+}
+
+fn buildScalarModule(alloc: std.mem.Allocator, seed: u64) ![]u8 {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+
+    var mod = WasmBuf.init(alloc);
+    errdefer mod.deinit();
+    try mod.slice(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+
+    // Types: 0: (i32, i32) -> (i32)
+    try mod.section(1, &.{ 1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f });
+    // 2 functions: 0 = entry, 1 = helper (both type 0)
+    try mod.section(3, &.{ 2, 0, 0 });
+    // 1 memory: 1 page
+    try mod.section(5, &.{ 1, 0x00, 1 });
+    // 2 mutable globals: g0: i32 = 7, g1: f64 = 1.5
+    try mod.section(6, &.{
+        2,
+        0x7f, 0x01, 0x41, 7, 0x0b,
+        0x7c, 0x01, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x3f, 0x0b,
+    });
+
+    var code = WasmBuf.init(alloc);
+    defer code.deinit();
+    try code.uleb(2);
+
+    // Func 0: 8 i32 locals (2 params + 6), 3 i64 locals, 9 f64 locals (stresses BOTH GPR & FPR spilling!)
+    {
+        var b = WasmBuf.init(alloc);
+        defer b.deinit();
+        try b.slice(&.{ 3, 6, 0x7f, 3, 0x7e, 9, 0x7c });
+
+        // Initialize a couple of memory stores and globals + bounded loop (<= 8 iters) + br_table
+        const n_stmts: usize = 3 + rng.uintLessThan(usize, 5);
+        for (0..n_stmts) |_| {
+            switch (rng.uintLessThan(u8, 5)) {
+                0 => {
+                    // i32.store in mem[0..200]
+                    try b.byte(0x41);
+                    try b.sleb32(@intCast(rng.uintLessThan(u32, 50) * 4));
+                    try emitI32Expr(&b, rng, 2, 8, 3, 9);
+                    try b.slice(&.{ 0x36, 2, 0 });
+                },
+                1 => {
+                    // global.set 0
+                    try emitI32Expr(&b, rng, 2, 8, 3, 9);
+                    try b.slice(&.{ 0x24, 0 });
+                },
+                2 => {
+                    // bounded loop using local 7 as counter (max 6 iterations)
+                    try b.slice(&.{ 0x41, 0, 0x21, 7 });
+                    try b.slice(&.{ 0x03, 0x40 });
+                    try emitI32Expr(&b, rng, 1, 7, 3, 9);
+                    try b.byte(0x21);
+                    try b.uleb(2 + rng.uintLessThan(u32, 5));
+                    try b.slice(&.{ 0x20, 7, 0x41, 1, 0x6a, 0x22, 7, 0x41, 6, 0x48, 0x0d, 0, 0x0b });
+                },
+                3 => {
+                    // br_table over 3 cases updating local 3
+                    try b.slice(&.{ 0x02, 0x40, 0x02, 0x40, 0x02, 0x40, 0x02, 0x40 });
+                    try emitI32Expr(&b, rng, 1, 8, 3, 9);
+                    try b.slice(&.{ 0x41, 3, 0x71 }); // & 3
+                    try b.slice(&.{ 0x0e, 2, 0, 1, 2 });
+                    try b.slice(&.{ 0x0b, 0x20, 3, 0x41, 11, 0x6a, 0x21, 3, 0x0c, 2 });
+                    try b.slice(&.{ 0x0b, 0x20, 3, 0x41, 23, 0x73, 0x21, 3, 0x0c, 1 });
+                    try b.slice(&.{ 0x0b, 0x20, 3, 0x41, 37, 0x6b, 0x21, 3, 0x0b });
+                },
+                else => {
+                    // f64.store + f64.load + global.set 1
+                    const foff: i32 = @intCast(256 + rng.uintLessThan(u32, 16) * 8);
+                    try b.byte(0x41);
+                    try b.sleb32(foff);
+                    try b.byte(0x20);
+                    try b.uleb(11 + rng.uintLessThan(u32, 9));
+                    try b.slice(&.{ 0x23, 1, 0xa0 }); // + g1
+                    try b.slice(&.{ 0x39, 3, 0 }); // f64.store
+                    try b.byte(0x41);
+                    try b.sleb32(foff);
+                    try b.slice(&.{ 0x2b, 3, 0, 0x24, 1 }); // f64.load -> g1
+                },
+            }
+        }
+        try emitI32Expr(&b, rng, 3, 8, 3, 9);
+        try b.byte(0x0b);
+        try code.emitBody(b.out.items);
+    }
+
+    // Func 1: helper(a, b) -> i32 (occasionally uses O(1) self return_call!)
+    {
+        var b = WasmBuf.init(alloc);
+        defer b.deinit();
+        try b.byte(0);
+        if (rng.boolean()) {
+            // Bounded self tail recursion: if (b <= 0) return a; return_call 1(a ^ b, b - 1)
+            try b.slice(&.{
+                0x20, 1, 0x41, 0x07, 0x71, 0x21, 1, // clamp b = b & 7
+                0x20, 1, 0x45, 0x04, 0x40, 0x20, 0, 0x0f, 0x0b,
+                0x20, 0, 0x20, 1, 0x73,
+                0x20, 1, 0x41, 1, 0x6b,
+                0x12, 1, 0x0b,
+            });
+        } else {
+            try b.slice(&.{ 0x20, 0, 0x41, 5, 0x6c, 0x20, 1, 0x6a, 0x41, 13, 0x73, 0x0b });
+        }
+        try code.emitBody(b.out.items);
+    }
+
+    try mod.section(10, code.out.items);
+    return mod.out.toOwnedSlice(alloc);
+}
+
+fn buildSimdModule(alloc: std.mem.Allocator, seed: u64) ![]u8 {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+
+    var mod = WasmBuf.init(alloc);
+    errdefer mod.deinit();
+    try mod.slice(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    // Type 0: (v128, v128) -> (v128)
+    try mod.section(1, &.{ 1, 0x60, 2, 0x7b, 0x7b, 1, 0x7b });
+    try mod.section(3, &.{ 1, 0 });
+    try mod.section(5, &.{ 1, 0x00, 1 });
+    {
+        var g = WasmBuf.init(alloc);
+        defer g.deinit();
+        try g.slice(&.{ 1, 0x7b, 0x01 });
+        try g.simdOp(0x0c);
+        const z: [16]u8 = @splat(0);
+        try g.slice(&z);
+        try g.byte(0x0b);
+        try mod.section(6, g.out.items);
+    }
+
+    var code = WasmBuf.init(alloc);
+    defer code.deinit();
+    try code.uleb(1);
+
+    // 10 v128 locals (2 params + 8 -> stresses q16..q23 pinned + spilled v128 locals!) + 1 i32 loop counter (local 10)
+    var b = WasmBuf.init(alloc);
+    defer b.deinit();
+    try b.slice(&.{ 2, 8, 0x7b, 1, 0x7f });
+
+    // Seed locals 2..9 from params/const
+    for (2..10) |li| {
+        if (rng.boolean()) {
+            try b.simdOp(0x0c);
+            var bytes16: [16]u8 = undefined;
+            rng.bytes(&bytes16);
+            try b.slice(&bytes16);
+        } else {
+            try b.slice(&.{ 0x20, @intCast(li & 1) });
+        }
+        try b.byte(0x21);
+        try b.uleb(@intCast(li));
+    }
+
+    const bin_ops = [_]u32{
+        0x4e, 0x4f, 0x50, 0x51, // and, andnot, or, xor
+        0x0e, // i8x16.swizzle
+        0x6e, 0x71, 0x6f, 0x70, // i8x16 add, sub, add_sat_s/u
+        0x8e, 0x91, 0x95, // i16x8 add, sub, mul
+        0xae, 0xb1, 0xb5, 0xba, // i32x4 add, sub, mul, dot_i16x8_s
+        0xce, 0xd1, 0xd5, // i64x2 add, sub, mul
+        0x65, 0x66, 0x85, 0x86, // narrow
+        0x9c, 0x9d, 0xbc, 0xbd, // extmul
+        0x23, 0x24, 0x37, 0x38, // eq, ne
+        0xe4, 0xe5, 0xe6, 0xea, 0xeb, // f32x4 add, sub, mul, pmin, pmax
+    };
+    const unary_ops = [_]u32{
+        0x4d, // v128.not
+        0x60, 0x61, 0x62, // i8x16 abs, neg, popcnt
+        0x80, 0x81, 0xa0, 0xa1, 0xc0, 0xc1, // abs, neg
+        0x87, 0x88, 0xa7, 0xa8, 0xc7, 0xc8, // extend
+        0x7c, 0x7d, 0x9c - 0x9c + 0x7e, // extadd_pairwise
+        0xe0, 0xe1, // f32x4 abs, neg
+    };
+
+    // Bounded loop of 4 iterations doing random SIMD ops + memory + FMA + bitselect + shuffle
+    try b.slice(&.{ 0x41, 0, 0x21, 10, 0x03, 0x40 });
+    const n_ops: usize = 5 + rng.uintLessThan(usize, 6);
+    for (0..n_ops) |_| {
+        const dst = rng.uintLessThan(u32, 10);
+        const s1 = rng.uintLessThan(u32, 10);
+        const s2 = rng.uintLessThan(u32, 10);
+        const s3 = rng.uintLessThan(u32, 10);
+        switch (rng.uintLessThan(u8, 8)) {
+            0...2 => {
+                try b.byte(0x20);
+                try b.uleb(s1);
+                try b.byte(0x20);
+                try b.uleb(s2);
+                try b.simdOp(bin_ops[rng.uintLessThan(usize, bin_ops.len)]);
+                try b.byte(0x21);
+                try b.uleb(dst);
+            },
+            3 => {
+                try b.byte(0x20);
+                try b.uleb(s1);
+                try b.simdOp(unary_ops[rng.uintLessThan(usize, unary_ops.len)]);
+                try b.byte(0x21);
+                try b.uleb(dst);
+            },
+            4 => {
+                // bitselect or relaxed_madd (tests 3-operand register aliasing!)
+                try b.byte(0x20);
+                try b.uleb(s1);
+                try b.byte(0x20);
+                try b.uleb(s2);
+                try b.byte(0x20);
+                try b.uleb(s3);
+                try b.simdOp(if (rng.boolean()) 0x52 else 0x105);
+                try b.byte(0x21);
+                try b.uleb(dst);
+            },
+            5 => {
+                // i8x16.shuffle
+                try b.byte(0x20);
+                try b.uleb(s1);
+                try b.byte(0x20);
+                try b.uleb(s2);
+                try b.simdOp(0x0d);
+                for (0..16) |_| try b.byte(rng.uintLessThan(u8, 32));
+                try b.byte(0x21);
+                try b.uleb(dst);
+            },
+            6 => {
+                // v128.store + v128.load + global.set/get
+                const off: i32 = @intCast(rng.uintLessThan(u32, 16) * 16);
+                try b.byte(0x41);
+                try b.sleb32(off);
+                try b.byte(0x20);
+                try b.uleb(s1);
+                try b.simdOp(0x0b); // v128.store
+                try b.slice(&.{ 0, 0 });
+                try b.byte(0x41);
+                try b.sleb32(off);
+                try b.simdOp(0x00); // v128.load
+                try b.slice(&.{ 0, 0 });
+                try b.slice(&.{ 0x24, 0, 0x23, 0 });
+                try b.byte(0x21);
+                try b.uleb(dst);
+            },
+            else => {
+                // shift + typed_select v128 + bitmask
+                try b.byte(0x20);
+                try b.uleb(s1);
+                try b.byte(0x20);
+                try b.uleb(s2);
+                try b.byte(0x20);
+                try b.uleb(s3);
+                try b.simdOp(0x64); // i8x16.bitmask -> i32 cond
+                try b.slice(&.{ 0x1c, 1, 0x7b }); // typed_select v128
+                try b.byte(0x41);
+                try b.sleb32(@intCast(rng.uintLessThan(u32, 16)));
+                try b.simdOp(0xab); // i32x4.shl
+                try b.byte(0x21);
+                try b.uleb(dst);
+            },
+        }
+    }
+    try b.slice(&.{ 0x20, 10, 0x41, 1, 0x6a, 0x22, 10, 0x41, 4, 0x48, 0x0d, 0, 0x0b });
+    // Combine locals 0, 2, 8 (pinned + spilled) via xor
+    try b.slice(&.{ 0x20, 0, 0x20, 2 });
+    try b.simdOp(0x51);
+    try b.slice(&.{ 0x20, 8 });
+    try b.simdOp(0x51);
+    try b.byte(0x0b);
+
+    try code.emitBody(b.out.items);
+    try mod.section(10, code.out.items);
+    return mod.out.toOwnedSlice(alloc);
+}
+
+fn buildAtomicModule(alloc: std.mem.Allocator, seed: u64) ![]u8 {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+
+    var mod = WasmBuf.init(alloc);
+    errdefer mod.deinit();
+    try mod.slice(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    try mod.section(1, &.{ 1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f });
+    try mod.section(3, &.{ 1, 0 });
+    // Shared memory 0: min=1, max=2 (flags=0x03)
+    try mod.section(5, &.{ 1, 0x03, 1, 2 });
+
+    var code = WasmBuf.init(alloc);
+    defer code.deinit();
+    try code.uleb(1);
+
+    var b = WasmBuf.init(alloc);
+    defer b.deinit();
+    // locals: 2..5 = i32, 6 = i64
+    try b.slice(&.{ 2, 4, 0x7f, 1, 0x7e });
+
+    const n_ops: usize = 5 + rng.uintLessThan(usize, 6);
+    for (0..n_ops) |_| {
+        // Occasionally inject unaligned or OOB address to test exact trap precedence!
+        const addr: i32 = switch (rng.uintLessThan(u8, 20)) {
+            0 => 65535, // OOB + unaligned -> MUST trap "out of bounds memory access"!
+            1 => 3, // in-bounds unaligned -> MUST trap "unaligned atomic"!
+            else => @intCast(rng.uintLessThan(u32, 32) * 8),
+        };
+        const val: i32 = @intCast(rng.uintLessThan(u32, 100));
+        switch (rng.uintLessThan(u8, 6)) {
+            0 => {
+                // i32.atomic.rmw.{add,sub,and,or,xor,xchg}
+                const rmw_ops = [_]u32{ 0x1e, 0x25, 0x2c, 0x33, 0x3a, 0x41 };
+                try b.byte(0x41);
+                try b.sleb32(addr);
+                try b.byte(0x41);
+                try b.sleb32(val);
+                try b.atomicOp(rmw_ops[rng.uintLessThan(usize, rmw_ops.len)]);
+                try b.slice(&.{ 2, 0 });
+                try b.slice(&.{ 0x20, 2, 0x6a, 0x21, 2 });
+            },
+            1 => {
+                // i32.atomic.rmw.cmpxchg (aliases local 2 -> stresses retry register preservation!)
+                try b.byte(0x41);
+                try b.sleb32(addr);
+                try b.slice(&.{ 0x20, 2, 0x41 });
+                try b.sleb32(val);
+                try b.atomicOp(0x48);
+                try b.slice(&.{ 2, 0, 0x21, 2 });
+            },
+            2 => {
+                // i32.atomic.store + i32.atomic.load
+                try b.byte(0x41);
+                try b.sleb32(addr);
+                try b.slice(&.{ 0x20, 0, 0x41 });
+                try b.sleb32(val);
+                try b.byte(0x6a);
+                try b.atomicOp(0x17);
+                try b.slice(&.{ 2, 0 });
+                try b.byte(0x41);
+                try b.sleb32(addr);
+                try b.atomicOp(0x10);
+                try b.slice(&.{ 2, 0, 0x20, 3, 0x73, 0x21, 3 });
+            },
+            3 => {
+                // i64.atomic.rmw.add + i64.atomic.rmw.cmpxchg
+                try b.byte(0x41);
+                try b.sleb32(addr);
+                try b.byte(0x42);
+                try b.sleb64(val);
+                try b.atomicOp(0x1f);
+                try b.slice(&.{ 3, 0, 0x22, 6, 0xa7, 0x20, 2, 0x6a, 0x21, 2 });
+            },
+            4 => {
+                // sub-width i32.atomic.rmw8.add_u / cmpxchg16_u
+                try b.byte(0x41);
+                try b.sleb32(addr);
+                try b.byte(0x41);
+                try b.sleb32(val);
+                try b.atomicOp(0x20); // rmw8.add_u
+                try b.slice(&.{ 0, 0, 0x20, 2, 0x6a, 0x21, 2 });
+            },
+            else => {
+                // atomic.fence + memory.size
+                try b.atomicOp(0x03);
+                try b.byte(0x00);
+                try b.slice(&.{ 0x3f, 0, 0x20, 2, 0x6a, 0x21, 2 });
+            },
+        }
+    }
+    try b.slice(&.{ 0x20, 2, 0x20, 3, 0x6a, 0x0b });
+    try code.emitBody(b.out.items);
+    try mod.section(10, code.out.items);
+    return mod.out.toOwnedSlice(alloc);
+}
+
+fn verify3Tier(
+    alloc: std.mem.Allocator,
+    wasm_bytes: []const u8,
+    features: types.Features,
+    args: []const exec.ValueSlot,
+    is_vec_result: bool,
+    seed: u64,
+) !struct { base_compiled: usize, opt_compiled: usize } {
+    var diag = types.Diagnostic{};
+    const mod = try decode.decodeWithFeatures(alloc, wasm_bytes, features, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    const ii = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, ii);
+    ii.enable_native_baseline = false;
+
+    const bi = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, bi);
+    bi.enable_native_baseline = true;
+    bi.enable_native_optimize = false;
+
+    const oi = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, oi);
+    oi.enable_native_baseline = true;
+    oi.enable_native_optimize = true;
+
+    // Seed linear memory identically across all 3 instances
+    if (ii.mems.len > 0) {
+        for (0..512) |k| {
+            const v: u8 = @truncate(seed +% k * 19 +% 7);
+            ii.mems[0].bytes()[k] = v;
+            bi.mems[0].bytes()[k] = v;
+            oi.mems[0].bytes()[k] = v;
+        }
+    }
+
+    var ir = [_]exec.ValueSlot{if (is_vec_result) .{ .vector = 0 } else .{ .numeric = 0 }};
+    var br = [_]exec.ValueSlot{if (is_vec_result) .{ .vector = 0 } else .{ .numeric = 0 }};
+    var or_ = [_]exec.ValueSlot{if (is_vec_result) .{ .vector = 0 } else .{ .numeric = 0 }};
+    var idiag = types.Diagnostic{};
+    var bdiag = types.Diagnostic{};
+    var odiag = types.Diagnostic{};
+
+    const res_i = exec.callFuncInstSlots(ii.funcs[0], args, &ir, &idiag);
+    const res_b = exec.callFuncInstSlots(bi.funcs[0], args, &br, &bdiag);
+    const res_o = exec.callFuncInstSlots(oi.funcs[0], args, &or_, &odiag);
+
+    if (res_i) |_| {
+        try res_b;
+        try res_o;
+        if (is_vec_result) {
+            try std.testing.expectEqual(ir[0].vectorBits(), br[0].vectorBits());
+            try std.testing.expectEqual(ir[0].vectorBits(), or_[0].vectorBits());
+        } else {
+            try std.testing.expectEqual(ir[0].numericBits(), br[0].numericBits());
+            try std.testing.expectEqual(ir[0].numericBits(), or_[0].numericBits());
+        }
+    } else |ierr| {
+        try std.testing.expectError(ierr, res_b);
+        try std.testing.expectError(ierr, res_o);
+        try std.testing.expectEqualStrings(idiag.message(), bdiag.message());
+        try std.testing.expectEqualStrings(idiag.message(), odiag.message());
+    }
+
+    // Verify exact final linear memory bytes & globals match across all 3 tiers!
+    if (ii.mems.len > 0) {
+        try std.testing.expectEqualSlices(u8, ii.mems[0].bytes()[0..512], bi.mems[0].bytes()[0..512]);
+        try std.testing.expectEqualSlices(u8, ii.mems[0].bytes()[0..512], oi.mems[0].bytes()[0..512]);
+    }
+    for (ii.globals, bi.globals, oi.globals) |ig, bg, og| {
+        if (ig.type.val == .v128) {
+            try std.testing.expectEqual(ig.value.vectorBits(), bg.value.vectorBits());
+            try std.testing.expectEqual(ig.value.vectorBits(), og.value.vectorBits());
+        } else {
+            try std.testing.expectEqual(ig.value.numericBits(), bg.value.numericBits());
+            try std.testing.expectEqual(ig.value.numericBits(), og.value.numericBits());
+        }
+    }
+
+    const bs = bi.nativeBaselineStats();
+    const os = oi.nativeBaselineStats();
+    try std.testing.expectEqual(@as(usize, 0), bs.rejected_functions);
+    try std.testing.expectEqual(@as(usize, 0), os.rejected_functions);
+    return .{ .base_compiled = bs.compiled_functions, .opt_compiled = os.optimized_functions };
+}
+
+test "wasm 3-tier differential fuzz: 120 seeded scalar/FP/control/spill/call programs (#491 / #1162)" {
+    if (!baseline.supported) return;
+    const alloc = std.testing.allocator;
+    var total_base: usize = 0;
+    var total_opt: usize = 0;
+    for (0..120) |seed| {
+        const bytes = try buildScalarModule(alloc, 0x51a1_0000 + seed);
+        defer alloc.free(bytes);
+        const a0: u64 = @as(u32, @truncate(seed *% 73 +% 5));
+        const a1: u64 = @as(u32, @truncate(seed *% 19 +% 3));
+        const counts = try verify3Tier(alloc, bytes, .{
+            .tail_calls = true,
+            .nontrapping_float_to_int = true,
+            .sign_extension_ops = true,
+        }, &.{ .{ .numeric = a0 }, .{ .numeric = a1 } }, false, seed);
+        total_base += counts.base_compiled;
+        total_opt += counts.opt_compiled;
+    }
+    try std.testing.expect(total_base >= 120);
+    try std.testing.expect(total_opt >= 120);
+}
+
+test "wasm 3-tier differential fuzz: 80 seeded SIMD128 & relaxed SIMD programs (#491 / #1162)" {
+    if (!baseline.supported) return;
+    const alloc = std.testing.allocator;
+    var total_base: usize = 0;
+    var total_opt: usize = 0;
+    for (0..80) |seed| {
+        const bytes = try buildSimdModule(alloc, 0x51ad_0000 + seed);
+        defer alloc.free(bytes);
+        const v0: u128 = (@as(u128, seed *% 0x0102_0304_0506_0708) << 64) | 0x3f80_0000_4000_0000;
+        const v1: u128 = (@as(u128, 0xbf00_0000_3f00_0000) << 64) | (seed *% 0x1122_3344_5566_7788);
+        const counts = try verify3Tier(alloc, bytes, .{
+            .fixed_width_simd = true,
+            .relaxed_simd = true,
+            .reference_types = true,
+        }, &.{ .{ .vector = v0 }, .{ .vector = v1 } }, true, seed);
+        total_base += counts.base_compiled;
+        total_opt += counts.opt_compiled;
+    }
+    try std.testing.expectEqual(@as(usize, 80), total_base);
+    try std.testing.expectEqual(@as(usize, 80), total_opt);
+}
+
+test "wasm 3-tier differential fuzz: 60 seeded shared-memory atomic programs (#491 / #1162)" {
+    if (!baseline.supported) return;
+    const alloc = std.testing.allocator;
+    var total_base: usize = 0;
+    var total_opt: usize = 0;
+    for (0..60) |seed| {
+        const bytes = try buildAtomicModule(alloc, 0xa70c_0000 + seed);
+        defer alloc.free(bytes);
+        const a0: u64 = @as(u32, @truncate(seed *% 29 +% 11));
+        const a1: u64 = @as(u32, @truncate(seed *% 13 +% 2));
+        const counts = try verify3Tier(alloc, bytes, .{ .threads = true }, &.{ .{ .numeric = a0 }, .{ .numeric = a1 } }, false, seed);
+        total_base += counts.base_compiled;
+        total_opt += counts.opt_compiled;
+    }
+    try std.testing.expectEqual(@as(usize, 60), total_base);
+    try std.testing.expectEqual(@as(usize, 60), total_opt);
+}

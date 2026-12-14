@@ -144,6 +144,7 @@ test {
     _ = @import("wasm/decode.zig");
     _ = @import("wasm/exec.zig");
     _ = @import("wasm/baseline.zig");
+    _ = @import("wasm/fuzz.zig");
     _ = @import("wasm/types.zig");
     _ = @import("wasm/validate.zig");
     _ = @import("wasm/api.zig");
