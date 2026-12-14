@@ -1051,7 +1051,8 @@ pub const Parser = struct {
 
     pub fn initWithScratchDiagnostic(arena: std.mem.Allocator, scratch_allocator: std.mem.Allocator, source: []const u8, diagnostic: *?SourceLocation) ParseError!Parser {
         diagnostic.* = null;
-        const lx = lex.Lexer.init(arena, source);
+        var lx = lex.Lexer.init(arena, source);
+        lx.lazy_regex_context = true;
         var parser: Parser = .{
             .tokens = .empty,
             .arena = arena,
@@ -1079,7 +1080,8 @@ pub const Parser = struct {
     /// keep, and regrow by copying, for the life of the realm).
     pub fn initForScript(arena: std.mem.Allocator, scratch_allocator: std.mem.Allocator, source: []const u8, diagnostic: *?SourceLocation) ParseError!Parser {
         diagnostic.* = null;
-        const lx = lex.Lexer.init(arena, source);
+        var lx = lex.Lexer.init(arena, source);
+        lx.lazy_regex_context = true;
         var parser: Parser = .{
             .tokens = .empty,
             .arena = arena,
@@ -1218,6 +1220,13 @@ pub const Parser = struct {
     fn appendNextToken(self: *Parser, goal: lex.LexicalGoal) void {
         if (self.lex_error != null) return;
         if (self.tokens.items.len != 0 and self.tokens.items[self.tokens.items.len - 1].kind == .eof) return;
+        if (goal == .automatic) {
+            self.lexer.syncRegexContext(self.tokens.items) catch |err| {
+                self.lex_error = err;
+                self.lex_error_offset = self.lexer.errorOffset();
+                return;
+            };
+        }
         if (self.adoption) |adoption| if (adoption.cutoff == null) {
             if (goal != .automatic) {
                 self.cutAdoption(adoption, self.lexer, self.tokens.items.len);
@@ -1268,29 +1277,10 @@ pub const Parser = struct {
         if (self.adoption == null) {
             if (self.lex_error != null) return;
             if (self.tokens.items.len != 0 and self.tokens.items[self.tokens.items.len - 1].kind == .eof) return;
-            var goal = first_goal;
-            while (true) {
-                const token = self.lexer.nextWithGoal(goal) catch |err| {
-                    self.lex_error = err;
-                    self.lex_error_offset = self.lexer.errorOffset();
-                    break;
-                };
-                if (self.tokens.items.len == self.tokens.capacity) {
-                    const grow = @max(@min(self.tokens.capacity, 8192), 256);
-                    self.tokens.ensureUnusedCapacity(self.token_allocator, grow) catch {
-                        self.tokens.ensureUnusedCapacity(self.token_allocator, 1) catch {
-                            self.lex_error = error.OutOfMemory;
-                            self.lex_error_offset = token.pos;
-                            break;
-                        };
-                    };
-                }
-                self.tokens.appendAssumeCapacity(token);
-                switch (token.kind) {
-                    .eof, .slash, .slash_eq => break,
-                    else => goal = .div,
-                }
-            }
+            self.lexer.fillDivRun(&self.tokens, self.token_allocator, first_goal) catch |err| {
+                self.lex_error = err;
+                self.lex_error_offset = self.lexer.errorOffset();
+            };
             if (self.pos < self.tokens.items.len) self.current_token = &self.tokens.items[self.pos];
             self.html_comment_offset = self.lexer.htmlCommentOffset();
             return;
@@ -1343,6 +1333,10 @@ pub const Parser = struct {
                 return self.tokenAt(self.pos);
             };
             self.tokens.items[self.pos] = token;
+            if (self.lexer.regex_context_synced >= self.tokens.items.len) {
+                self.lexer.prev_kind = .regex;
+                self.lexer.prev_keyword = .none;
+            }
             self.current_token = &self.tokens.items[self.pos];
         }
         return self.current_token.*;
@@ -5021,12 +5015,24 @@ pub const Parser = struct {
             if (saved_token_len >= start + 2) {
                 const last = self.tokens.items[saved_token_len - 1];
                 const before = if (saved_token_len >= 3) self.tokens.items[saved_token_len - 3] else null;
+                const prev_tok = self.tokens.items[saved_token_len - 2];
+                const rparen_control = if ((last.kind == .slash or last.kind == .slash_eq) and prev_tok.kind == .rparen) blk: {
+                    self.lexer.syncRegexContext(self.tokens.items[0 .. saved_token_len - 1]) catch {
+                        adoption.discard = true;
+                        break :blk false;
+                    };
+                    break :blk self.lexer.last_rparen_control;
+                } else false;
                 if ((last.kind == .slash or last.kind == .slash_eq) and
-                    slashBeginsRegex(self.tokens.items[saved_token_len - 2], before, saved_lexer.last_rparen_control))
+                    slashBeginsRegex(prev_tok, before, rparen_control))
                 {
                     if (self.lexer.reinterpretSlashAsRegex(last)) |literal| {
                         relexed = last;
                         self.tokens.items[saved_token_len - 1] = literal;
+                        if (self.lexer.regex_context_synced >= saved_token_len) {
+                            self.lexer.prev_kind = .regex;
+                            self.lexer.prev_keyword = .none;
+                        }
                     } else |_| {
                         self.lex_error = error.UnexpectedCharacter;
                         adoption.discard = true;

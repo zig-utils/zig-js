@@ -530,6 +530,14 @@ pub const Lexer = struct {
     /// without one cannot reference a private name, so the parser skips its
     /// whole-tree private-name check.
     saw_private_name: bool = false,
+    /// When true (set by `Parser`), `.div` and `.regexp` scans defer
+    /// automatic-goal regex-heuristic bookkeeping (`brace_top`, `paren_depth`,
+    /// `control_paren_depth`, `prev_identifier_context`, etc.) until
+    /// `syncRegexContext` is called before an `.automatic` lookahead (#496 / #1225).
+    lazy_regex_context: bool = false,
+    /// Number of tokens in the parser's token buffer whose automatic-goal
+    /// regex context has already been folded into this `Lexer` snapshot.
+    regex_context_synced: usize = 0,
 
     const max_brace_obj_depth: usize = 512;
 
@@ -1158,33 +1166,10 @@ pub const Lexer = struct {
         return self.nextWithGoal(.automatic);
     }
 
-    pub fn nextWithGoal(self: *Lexer, goal: LexicalGoal) LexError!Token {
+    fn updateRegexContext(self: *Lexer, t: Token) LexError!void {
         const prev = self.prev_kind;
         const prev_kw = self.prev_keyword;
         const prev_identifier_context = self.prev_identifier_context;
-        self.line_terminator_before_token = false;
-        var t = self.nextRaw(goal) catch |err| {
-            if (self.last_error_offset == std.math.maxInt(usize))
-                self.last_error_offset = @min(self.i, self.src.len);
-            return err;
-        };
-        // A real token has been scanned: a subsequent `-->` is only an HTML close
-        // comment once a fresh line terminator (set in skipTrivia) precedes it.
-        self.at_line_start = false;
-        t.end = self.i;
-        t.line_terminator_before = self.line_terminator_before_token;
-        if (self.template_brace_depths.items.len != 0) {
-            const depth = &self.template_brace_depths.items[self.template_brace_depths.items.len - 1];
-            if (t.kind == .lbrace) {
-                depth.* += 1;
-            } else if (t.kind == .rbrace) {
-                // A zero-depth `}` was consumed above as a template
-                // continuation, so every ordinary `}` here closes a nested
-                // brace inside the substitution.
-                std.debug.assert(depth.* != 0);
-                depth.* -= 1;
-            }
-        }
         switch (t.kind) {
             .identifier => {
                 if (t.keyword == .function)
@@ -1233,7 +1218,7 @@ pub const Lexer = struct {
                 }
             },
             .plus_plus, .minus_minus => {
-                self.last_update_postfix = !self.line_terminator_before_token and tokenEndsExpression(
+                self.last_update_postfix = !t.line_terminator_before and tokenEndsExpression(
                     prev,
                     prev_kw,
                     prev_identifier_context,
@@ -1248,6 +1233,98 @@ pub const Lexer = struct {
         }
         self.prev_kind = t.kind;
         self.prev_keyword = t.keyword;
+    }
+
+    /// Lazily catch up automatic-goal regex-vs-division context from the
+    /// already-lexed token prefix before running `.automatic` lookahead.
+    pub fn syncRegexContext(self: *Lexer, tokens: []const Token) LexError!void {
+        if (!self.lazy_regex_context) return;
+        while (self.regex_context_synced < tokens.len) : (self.regex_context_synced += 1) {
+            try self.updateRegexContext(tokens[self.regex_context_synced]);
+        }
+    }
+
+    /// Batch-lex an InputElementDiv run directly into `tokens` (stopping after
+    /// `.eof`, `.slash`, or `.slash_eq`). Writes each 56-byte `Token` directly
+    /// into its destination slot and defers regex-heuristic bookkeeping when
+    /// `self.lazy_regex_context` is true (#496 / #1225).
+    pub fn fillDivRun(
+        self: *Lexer,
+        tokens: *std.ArrayListUnmanaged(Token),
+        allocator: std.mem.Allocator,
+        first_goal: LexicalGoal,
+    ) LexError!void {
+        var goal = first_goal;
+        while (true) {
+            if (tokens.items.len == tokens.capacity) {
+                const grow = @max(@min(tokens.capacity, 8192), 256);
+                tokens.ensureUnusedCapacity(allocator, grow) catch {
+                    tokens.ensureUnusedCapacity(allocator, 1) catch {
+                        if (self.last_error_offset == std.math.maxInt(usize))
+                            self.last_error_offset = @min(self.i, self.src.len);
+                        return error.OutOfMemory;
+                    };
+                };
+            }
+            const slot = tokens.addOneAssumeCapacity();
+            self.line_terminator_before_token = false;
+            const tok_val = self.nextRaw(goal) catch |err| {
+                tokens.items.len -= 1;
+                if (self.last_error_offset == std.math.maxInt(usize))
+                    self.last_error_offset = @min(self.i, self.src.len);
+                return err;
+            };
+            self.at_line_start = false;
+            slot.* = tok_val;
+            slot.end = self.i;
+            slot.line_terminator_before = self.line_terminator_before_token;
+            if (self.template_brace_depths.items.len != 0) {
+                const depth = &self.template_brace_depths.items[self.template_brace_depths.items.len - 1];
+                if (slot.kind == .lbrace) {
+                    depth.* += 1;
+                } else if (slot.kind == .rbrace) {
+                    std.debug.assert(depth.* != 0);
+                    depth.* -= 1;
+                }
+            }
+            if (!self.lazy_regex_context) {
+                try self.updateRegexContext(slot.*);
+            }
+            switch (slot.kind) {
+                .eof, .slash, .slash_eq => return,
+                else => goal = .div,
+            }
+        }
+    }
+
+    pub fn nextWithGoal(self: *Lexer, goal: LexicalGoal) LexError!Token {
+        self.line_terminator_before_token = false;
+        var t = self.nextRaw(goal) catch |err| {
+            if (self.last_error_offset == std.math.maxInt(usize))
+                self.last_error_offset = @min(self.i, self.src.len);
+            return err;
+        };
+        // A real token has been scanned: a subsequent `-->` is only an HTML close
+        // comment once a fresh line terminator (set in skipTrivia) precedes it.
+        self.at_line_start = false;
+        t.end = self.i;
+        t.line_terminator_before = self.line_terminator_before_token;
+        if (self.template_brace_depths.items.len != 0) {
+            const depth = &self.template_brace_depths.items[self.template_brace_depths.items.len - 1];
+            if (t.kind == .lbrace) {
+                depth.* += 1;
+            } else if (t.kind == .rbrace) {
+                // A zero-depth `}` was consumed above as a template
+                // continuation, so every ordinary `}` here closes a nested
+                // brace inside the substitution.
+                std.debug.assert(depth.* != 0);
+                depth.* -= 1;
+            }
+        }
+        if (!self.lazy_regex_context or goal == .automatic) {
+            try self.updateRegexContext(t);
+            if (self.lazy_regex_context) self.regex_context_synced += 1;
+        }
         return t;
     }
 
