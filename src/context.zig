@@ -4443,6 +4443,7 @@ pub const Context = struct {
     /// public embedding surfaces preserve parser prose and source metadata
     /// without widening the compact `RunError` error set.
     last_evaluation_diagnostic: ?EvaluationDiagnostic = null,
+    last_evaluation_diagnostic_owned: ?[]u8 = null,
     env: interp.Environment,
     global_object: *value.Object,
     /// Intrinsic constructors used by the public C convenience APIs. JavaScriptCore
@@ -6965,6 +6966,7 @@ pub const Context = struct {
         }
         self.c_api_class_prototypes.deinit(self.gpa);
         self.shared_function_code.deinit(self.gpa);
+        self.clearEvaluationDiagnostic();
         for (self.external_buffer_owners.items) |owner| {
             _ = owner.release();
             self.gpa.destroy(owner);
@@ -7046,6 +7048,7 @@ pub const Context = struct {
         }
         self.c_api_class_prototypes.deinit(self.gpa);
         self.shared_function_code.deinit(self.gpa);
+        self.clearEvaluationDiagnostic();
         for (self.external_buffer_owners.items) |owner| {
             _ = owner.release();
             self.gpa.destroy(owner);
@@ -8292,7 +8295,7 @@ pub const Context = struct {
     }
 
     fn invokeHostValue(self: *Context, machine: *interp.Interpreter, call: HostCall) HostError!Value {
-        self.last_evaluation_diagnostic = null;
+        self.clearEvaluationDiagnostic();
         try machine.pollAbortSignalTimeouts();
         try machine.pollTimers();
         const arguments = try self.gpa.alloc(Value, call.arguments.len);
@@ -10639,12 +10642,25 @@ pub const Context = struct {
         return self.evaluateWithThis(source, Value.obj(self.global_object));
     }
 
+    fn clearEvaluationDiagnostic(self: *Context) void {
+        if (self.last_evaluation_diagnostic_owned) |buf| {
+            self.gpa.free(buf);
+            self.last_evaluation_diagnostic_owned = null;
+        }
+        self.last_evaluation_diagnostic = null;
+    }
+
     fn recordEvaluationDiagnostic(self: *Context, parser: ?*const Parser, location: parser_mod.SourceLocation, err: anyerror) error{OutOfMemory}!void {
-        const message = if (parser) |p|
-            try p.diagnosticMessageForError(self.arena(), err)
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        const raw_message = if (parser) |p|
+            try p.diagnosticMessageForError(scratch.allocator(), err)
         else
             parser_mod.fallbackSyntaxErrorMessage(err);
-        self.last_evaluation_diagnostic = .{ .location = location, .message = message };
+        const owned_message = try self.gpa.dupe(u8, raw_message);
+        self.clearEvaluationDiagnostic();
+        self.last_evaluation_diagnostic_owned = owned_message;
+        self.last_evaluation_diagnostic = .{ .location = location, .message = owned_message };
     }
 
     /// Parse global Script source and apply the same early-error scan as
@@ -10658,9 +10674,13 @@ pub const Context = struct {
         const sa_saved = strcell.setActiveArena(self.arena());
         defer _ = strcell.setActiveArena(sa_saved);
 
-        const a = self.arena();
+        // checkScriptSyntax discards the parsed tree immediately; allocate
+        // source and AST in a temporary arena instead of Context.arena (#1149).
+        var parse_arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer parse_arena.deinit();
+        const a = parse_arena.allocator();
         const owned_source = try a.dupe(u8, source);
-        self.last_evaluation_diagnostic = null;
+        self.clearEvaluationDiagnostic();
         var lex_diagnostic: ?parser_mod.SourceLocation = null;
         var parser = Parser.initForScript(a, self.gpa, owned_source, &lex_diagnostic) catch |err| {
             try self.recordEvaluationDiagnostic(null, lex_diagnostic orelse parser_mod.sourceLocationAt(owned_source, 0), err);
@@ -10710,7 +10730,7 @@ pub const Context = struct {
         self.collectRequestedGarbage();
         const a = self.arena();
         const owned_source = try a.dupe(u8, source);
-        self.last_evaluation_diagnostic = null;
+        self.clearEvaluationDiagnostic();
         // A script cache entry stands for the whole parse, including the
         // early-error scan below: only scripts that passed it are stored.
         const cache_dir: ?[]const u8 = if (owned_source.len >= script_cache.min_source_len) self.script_cache_dir else null;
@@ -51599,5 +51619,87 @@ test "vm AsyncDisposeCompletion, Generator/Exec backing, and Interpreter transie
         ctx.collectGarbage();
         const used_after = ctx.arena_state.queryUsed();
         try std.testing.expectEqual(used_after_warmup, used_after);
+    }
+}
+
+test "checkScriptSyntax, $262.evalScript, and dynamic SharedFunctionCode stay bounded (#1149)" {
+    const allocator = std.testing.allocator;
+
+    // 1. Repeated checkScriptSyntax (both valid and syntax-error scripts) must
+    //    not grow Context.arena or leak diagnostic buffers.
+    {
+        const ctx = try Context.createWith(allocator, .{ .enable_gc = true, .enable_jit = false });
+        defer ctx.destroy();
+        try ctx.checkScriptSyntax("function warm(a, b) { return a + b; } warm(1, 2);");
+        _ = ctx.checkScriptSyntax("function broken( {") catch {};
+        const before = ctx.arena_state.queryUsed();
+        for (0..50) |_| {
+            try ctx.checkScriptSyntax("class Foo { #x = 1; method(a, b) { return this.#x + a + b; } }");
+            try std.testing.expect(ctx.last_evaluation_diagnostic == null);
+            try std.testing.expectError(error.ExpectedToken, ctx.checkScriptSyntax("function broken( {"));
+            try std.testing.expect(ctx.last_evaluation_diagnostic != null);
+        }
+        try std.testing.expectEqual(before, ctx.arena_state.queryUsed());
+    }
+
+    // 2. Repeated $262.evalScript under GC must reclaim unreachable scripts.
+    {
+        const ctx = try Context.createWith(allocator, .{ .enable_gc = true, .enable_jit = false });
+        defer ctx.destroy();
+        const frame = try ctx.evaluateProtected(
+            \\function round() {
+            \\  var sum = 0;
+            \\  for (var i = 0; i < 10; i++) {
+            \\    sum += $262.evalScript("(function(x){ return x + 1; })(" + i + ")");
+            \\  }
+            \\  return sum;
+            \\}
+            \\round.bind(null);
+        );
+        defer std.debug.assert(ctx.unprotectValue(frame));
+        var before: usize = 0;
+        for (0..15) |call| {
+            if (call == 5) {
+                ctx.collectGarbage();
+                before = ctx.arena_state.queryUsed();
+            }
+            const res = try ctx.callProtected(frame, null, &.{});
+            defer std.debug.assert(ctx.unprotectValue(res));
+            try std.testing.expectEqual(@as(f64, 55), (try ctx.hostRecord(res)).value.asNum());
+        }
+        ctx.collectGarbage();
+        try std.testing.expectEqual(before, ctx.arena_state.queryUsed());
+    }
+
+    // 3. Dynamic eval() shares compiled SharedFunctionCode inside its
+    //    OwnedCodeArena across repeated instantiations, survives GC relocation,
+    //    and reclaims cleanly when unreachable.
+    {
+        const ctx = try Context.createWith(allocator, .{ .enable_gc = true, .enable_jit = false });
+        defer ctx.destroy();
+        ctx.bytecode_execution_mode = .tree_walker;
+        _ = try ctx.evaluate(
+            \\globalThis.dynMake = eval("(function() { return function make() { return function*() { yield 'dynamic shared constant string'; }; }; })()");
+        );
+        const first_val = try ctx.evaluate("globalThis.d1 = dynMake()");
+        const second_val = try ctx.evaluate("globalThis.d2 = dynMake()");
+        const first_chunk = interp.Interpreter.funcOf(first_val).?.gen_chunk.?;
+        const second_chunk = interp.Interpreter.funcOf(second_val).?.gen_chunk.?;
+        try std.testing.expect(first_chunk != second_chunk);
+        const third_val = try ctx.evaluate("globalThis.d3 = dynMake()");
+        const third_chunk = interp.Interpreter.funcOf(third_val).?.gen_chunk.?;
+        try std.testing.expectEqual(second_chunk, third_chunk);
+        // 64 more closures reuse the same shared chunk without recompiling.
+        _ = try ctx.evaluate("for (var i = 0; i < 64; i++) globalThis.d3 = dynMake();");
+        try std.testing.expectEqual(second_chunk, interp.Interpreter.funcOf(ctx.global_object.getOwn("d3").?).?.gen_chunk.?);
+        // Drop closures and collect/compact: OwnedCodeArena.shared_codes keeps
+        // the chunk constants alive while dynMake still references the arena.
+        _ = try ctx.evaluate("d1 = d2 = d3 = undefined;");
+        _ = ctx.relieveMemoryPressure();
+        const after_gc = try ctx.evaluate("dynMake()().next().value");
+        try std.testing.expectEqualStrings("dynamic shared constant string", after_gc.asStr());
+        // Drop dynMake too: the OwnedCodeArena and its shared_codes reclaim cleanly.
+        _ = try ctx.evaluate("dynMake = undefined;");
+        ctx.collectGarbage();
     }
 }

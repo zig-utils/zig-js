@@ -1930,7 +1930,7 @@ inline fn setVisitorYoungEdge(v: anytype, young: bool) void {
 /// and object-valued constants still belong to the managed heap. Nested function
 /// templates are not cells yet, so their chunks must be reached through the
 /// owning chunk as well.
-fn traceChunk(chunk: *const bytecode.Chunk, v: anytype) void {
+pub fn traceChunk(chunk: *const bytecode.Chunk, v: anytype) void {
     const stamp: *u64 = @constCast(&chunk.gc_minor_trace_epoch);
     const epoch = minorTraceEpoch(v);
     if (epoch == 0) {
@@ -1955,7 +1955,7 @@ fn traceChunk(chunk: *const bytecode.Chunk, v: anytype) void {
     setVisitorYoungEdge(v, outer_young or young);
 }
 
-fn relocateChunk(chunk: *bytecode.Chunk, v: anytype) void {
+pub fn relocateChunk(chunk: *bytecode.Chunk, v: anytype) void {
     for (chunk.consts.items) |*constant|
         gc_relocation.rewriteValueSlot(v, constant);
     for (chunk.fns.items) |template|
@@ -2089,6 +2089,13 @@ pub fn barrierChunkConstants(chunk: *const bytecode.Chunk) void {
     for (chunk.fns.items) |template|
         if (@import("compiler.zig").templateSnapshot(template).chunk) |nested|
             barrierChunkConstants(nested);
+}
+
+pub fn barrierChunkConstantsFrom(owner: *Object, chunk: *const bytecode.Chunk) void {
+    for (chunk.consts.items) |constant| barrierValueFrom(owner, constant);
+    for (chunk.fns.items) |template|
+        if (@import("compiler.zig").templateSnapshot(template).chunk) |nested|
+            barrierChunkConstantsFrom(owner, nested);
 }
 
 /// Relocation runs after every realm mutator has parked, so the same captured

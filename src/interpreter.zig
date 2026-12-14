@@ -8957,9 +8957,16 @@ pub const Interpreter = struct {
         var admission_reason: BytecodeAdmissionReason = undefined;
         var admission_deferred = false;
         const owned_code = if (func.code_owner) |owner| ownedCodeArenaOf(owner) else null;
-        if (owned_code == null) compiler_mod.SharedFunctionCode.noteInstantiation(fnode);
-        const shared_code = if (owned_code == null) compiler_mod.SharedFunctionCode.of(fnode) else null;
-        const compile_arena = if (owned_code) |owned| owned.allocator() else self.arena;
+        const source_owner = activeSourceCodeOwnerFrom(func.code_owner);
+        const can_share_code = owned_code == null or source_owner != null;
+        if (can_share_code) compiler_mod.SharedFunctionCode.noteInstantiation(fnode);
+        const shared_code = if (can_share_code) compiler_mod.SharedFunctionCode.of(fnode) else null;
+        const compile_arena = if (source_owner) |owner|
+            ownedCodeArenaOf(owner).allocator()
+        else if (owned_code) |owned|
+            owned.allocator()
+        else
+            self.arena;
         if (fnode.is_generator) {
             const admission = if (shared_code) |shared|
                 shared.generator
@@ -8967,13 +8974,19 @@ pub const Interpreter = struct {
                 Compiler.admitGenerator(compile_arena, fnode, true) catch |err| return self.compileAdmissionFailed(err);
             switch (admission) {
                 .compiled => |chunk| {
-                    if (owned_code != null) compiler_mod.LazyFunction.markChunkReclaimable(chunk);
+                    if (owned_code != null or source_owner != null) compiler_mod.LazyFunction.markChunkReclaimable(chunk);
                     func.gen_chunk = chunk;
                     admission_reason = .generator_compiled;
                 },
                 .rejected => |reason| admission_reason = generatorRejectionAdmission(reason),
             }
-            if (owned_code == null and shared_code == null) self.publishFunctionCode(fnode, .{ .generator = admission });
+            if (shared_code == null) {
+                if (source_owner) |owner| {
+                    ownedCodeArenaOf(owner).publishSharedFunctionCode(owner, fnode, .{ .generator = admission });
+                } else if (owned_code == null) {
+                    self.publishFunctionCode(fnode, .{ .generator = admission });
+                }
+            }
         } else if (fnode.is_async) {
             // A plain async function compiles to a suspendable body (await is a
             // suspend point); null on unsupported syntax → tree-walk fallback.
@@ -8983,13 +8996,19 @@ pub const Interpreter = struct {
                 Compiler.admitAsync(compile_arena, fnode, true) catch |err| return self.compileAdmissionFailed(err);
             switch (admission) {
                 .compiled => |chunk| {
-                    if (owned_code != null) compiler_mod.LazyFunction.markChunkReclaimable(chunk);
+                    if (owned_code != null or source_owner != null) compiler_mod.LazyFunction.markChunkReclaimable(chunk);
                     func.async_chunk = chunk;
                     admission_reason = .async_compiled;
                 },
                 .rejected => |reason| admission_reason = asyncRejectionAdmission(reason),
             }
-            if (owned_code == null and shared_code == null) self.publishFunctionCode(fnode, .{ .async_function = admission });
+            if (shared_code == null) {
+                if (source_owner) |owner| {
+                    ownedCodeArenaOf(owner).publishSharedFunctionCode(owner, fnode, .{ .async_function = admission });
+                } else if (owned_code == null) {
+                    self.publishFunctionCode(fnode, .{ .async_function = admission });
+                }
+            }
         } else if (fnode.defer_plain_bytecode_compilation) {
             admission_reason = .synthetic;
             admission_deferred = true;
@@ -9091,11 +9110,23 @@ pub const Interpreter = struct {
     /// compilation otherwise.
     fn admitPlainFunctionInto(self: *Interpreter, func: *Function, fnode: *const ast.FunctionNode) EvalError!Compiler.PlainFunctionAdmission {
         if (func.code_owner) |owner| {
-            const owned = ownedCodeArenaOf(owner);
+            const source_owner = activeSourceCodeOwnerFrom(owner);
+            if (source_owner != null) {
+                if (compiler_mod.SharedFunctionCode.of(fnode)) |shared| {
+                    const admission = shared.plain;
+                    if (admission == .compiled) @atomicStore(?*bc.Chunk, &func.chunk, admission.compiled.chunk, .release);
+                    return admission;
+                }
+            }
+            const compile_owner = source_owner orelse owner;
+            const owned = ownedCodeArenaOf(compile_owner);
             const admission = Compiler.admitPlainFunction(owned.allocator(), fnode) catch |err| return self.compileAdmissionFailed(err);
             if (admission == .compiled) {
                 compiler_mod.LazyFunction.markChunkReclaimable(admission.compiled.chunk);
                 @atomicStore(?*bc.Chunk, &func.chunk, admission.compiled.chunk, .release);
+            }
+            if (source_owner) |src_owner| {
+                owned.publishSharedFunctionCode(src_owner, fnode, .{ .plain = admission });
             }
             return admission;
         }
@@ -9590,6 +9621,30 @@ pub const Interpreter = struct {
         /// code before freeing the arena (#1143).
         jit_owner: ?*jit.Owner = null,
         jit_chunks: std.ArrayListUnmanaged(*bc.Chunk) = .empty,
+        /// Shared function code records published for AST nodes owned by this
+        /// arena (`owns_source_nodes == true`), traced and relocated while this
+        /// arena stays alive (#1149).
+        shared_codes: std.ArrayListUnmanaged(*const compiler_mod.SharedFunctionCode) = .empty,
+
+        pub fn publishSharedFunctionCode(
+            self: *OwnedCodeArena,
+            owner_obj: *value.Object,
+            fnode: *const ast.FunctionNode,
+            code: compiler_mod.SharedFunctionCode,
+        ) void {
+            if (!self.owns_source_nodes or !compiler_mod.SharedFunctionCode.wanted(fnode)) return;
+            self.acquire();
+            defer self.lock.unlock();
+            const alloc = self.arena_state.allocator();
+            const record = alloc.create(compiler_mod.SharedFunctionCode) catch return;
+            record.* = code;
+            self.shared_codes.append(alloc, record) catch return;
+            if (!compiler_mod.SharedFunctionCode.publish(fnode, record)) {
+                _ = self.shared_codes.pop();
+                return;
+            }
+            if (code.chunk()) |chunk| gc_mod.barrierChunkConstantsFrom(owner_obj, chunk);
+        }
 
         pub fn trackJitChunk(self: *OwnedCodeArena, owner: *jit.Owner, chunk: *bc.Chunk) bool {
             self.acquire();
@@ -26890,6 +26945,8 @@ pub fn traceNativePrivateData(o: *value.Object, v: anytype) void {
         while (strings.next()) |val| tracePrivateValue(v, val.*);
         var templates = owned.templates.valueIterator();
         while (templates.next()) |val| tracePrivateValue(v, val.*);
+        for (owned.shared_codes.items) |code|
+            if (code.chunk()) |chunk| gc_mod.traceChunk(chunk, v);
         return;
     }
     if (o.private_data_tag == .auto_accessor_key) {
@@ -27035,6 +27092,8 @@ pub fn relocateNativePrivateData(o: *value.Object, v: anytype) void {
         while (strings.next()) |val| gc_relocation.rewriteValueSlot(v, val);
         var templates = owned.templates.valueIterator();
         while (templates.next()) |val| gc_relocation.rewriteValueSlot(v, val);
+        for (owned.shared_codes.items) |code|
+            if (code.chunk()) |chunk| gc_mod.relocateChunk(chunk, v);
         return;
     }
     if (o.private_data_tag == .auto_accessor_key) {
@@ -28684,14 +28743,29 @@ fn host262EvalScriptFn(ctx: *anyopaque, this: Value, args: []const Value) value.
     const target_env_root = try self.pushTempEnvRoot(genv);
     defer self.restoreTempEnvRoots(target_env_root);
     if (args.len == 0 or !args[0].isString()) return if (args.len > 0) args[0] else Value.undef();
-    // evalScript-created functions may escape into the target realm.
-    const src = try args[0].asWtf8Owned(self.arena);
+    const src_arg_root = try self.pushTempRoot(args[0]);
+    defer self.restoreTempRoots(src_arg_root);
+    // evalScript-created functions may escape into the target realm; under GC
+    // own their source and AST in a collectible dynamic code arena (#1149).
+    const eval_code_owner: ?*value.Object = if (gc_mod.allocationsAreManaged())
+        try self.allocDynamicSourceCodeArena(null)
+    else
+        null;
+    const eval_code_owner_root = if (eval_code_owner) |owner| try self.pushTempRoot(Value.obj(owner)) else null;
+    const code_alloc: std.mem.Allocator = if (eval_code_owner) |owner| Interpreter.ownedCodeArenaOf(owner).allocator() else self.arena;
+    const src = try self.tempRoot(src_arg_root, args[0]).asWtf8Owned(code_alloc);
     var lex_diagnostic: ?parser_mod.SourceLocation = null;
-    var parser = Parser.initWithScratchDiagnostic(self.arena, self.scratch_allocator orelse self.arena, src, &lex_diagnostic) catch |err|
+    var parser = Parser.initWithScratchDiagnostic(code_alloc, self.scratch_allocator orelse code_alloc, src, &lex_diagnostic) catch |err|
         return self.throwParserSyntaxErrorAt(lex_diagnostic orelse parser_mod.sourceLocationAt(src, 0), err);
+    defer parser.deinit();
     parser.useRealmHashKeys(self.root_shape);
     const prog = parser.parseProgram() catch |err| return self.throwParserSyntaxError(&parser, err);
     const prog_strict = parser.strict;
+    const live_eval_code_owner: ?*value.Object = if (eval_code_owner_root) |root|
+        self.tempRoot(root, Value.obj(eval_code_owner.?)).asObj()
+    else
+        null;
+    try self.registerParsedDynamicDebugScript(live_eval_code_owner, src, "evalScript", 1, &parser);
     const gobj = functionRealmGlobal(self.tempEnvRoot(target_env_root, genv), null);
     const s_env = self.env;
     const saved_env_root = try self.pushTempEnvRoot(s_env);
@@ -28699,11 +28773,21 @@ fn host262EvalScriptFn(ctx: *anyopaque, this: Value, args: []const Value) value.
     const s_this = self.this_value;
     const s_glob = self.global_object;
     const saved_global = if (s_glob) |global| Value.obj(global) else Value.undef();
-    const saved_values_root = try self.pushTempRootSlice(&.{ s_this, saved_global });
+    const saved_code_owner = self.call_state.current_code_owner;
+    const saved_code_owner_val = if (saved_code_owner) |owner| Value.obj(owner) else Value.undef();
+    const saved_values_root = try self.pushTempRootSlice(&.{ s_this, saved_global, saved_code_owner_val });
     defer self.restoreTempRoots(saved_values_root);
     const s_strict = self.strict;
+    const saved_private_map = self.call_state.current_private_map;
+    const saved_field_initializer = self.call_state.in_field_initializer;
     self.env = self.tempEnvRoot(target_env_root, genv);
     self.strict = prog_strict;
+    self.call_state.current_private_map = null;
+    self.call_state.in_field_initializer = false;
+    self.call_state.current_code_owner = if (eval_code_owner_root) |root|
+        self.tempRoot(root, Value.obj(eval_code_owner.?)).asObj()
+    else
+        null;
     if (gobj) |go| {
         self.this_value = Value.obj(go);
         self.global_object = go;
@@ -28713,6 +28797,10 @@ fn host262EvalScriptFn(ctx: *anyopaque, this: Value, args: []const Value) value.
         self.this_value = self.tempRoot(saved_values_root, s_this);
         const restored_global = self.tempRoot(saved_values_root + 1, saved_global);
         self.global_object = if (restored_global.isObject()) restored_global.asObj() else null;
+        const restored_owner = self.tempRoot(saved_values_root + 2, saved_code_owner_val);
+        self.call_state.current_code_owner = if (restored_owner.isObject()) restored_owner.asObj() else null;
+        self.call_state.current_private_map = saved_private_map;
+        self.call_state.in_field_initializer = saved_field_initializer;
         self.strict = s_strict;
     }
     return self.eval(prog);
