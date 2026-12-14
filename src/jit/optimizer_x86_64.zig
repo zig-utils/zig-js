@@ -34,8 +34,16 @@ const x86_64 = @import("x86_64.zig");
 const backend_contract = @import("backend_contract.zig");
 const observability = @import("native_observability.zig");
 const value = @import("../value.zig");
+const strcell = @import("../strcell.zig");
 
 const Value = value.Value;
+const Object = value.Object;
+const ObjectStorageState = value.ObjectStorageState;
+const ObjectSlotsState = value.ObjectSlotsState;
+const ObjectElementsState = value.ObjectElementsState;
+const ObjectColdState = value.ObjectColdState;
+const StringCell = strcell.StringCell;
+const DenseList = std.ArrayListUnmanaged(Value);
 const Reg = x86_64.Reg;
 const Xmm = x86_64.Xmm;
 const Mem = x86_64.Mem;
@@ -50,12 +58,20 @@ const FinallyDispatch = ir.FinallyDispatch;
 const moving_safepoint_backedge_interval: u32 = 32;
 
 /// Frame bytes reserved after `push rbp` (8B) + 5 callee-saved GPRs (40B):
-/// `sub rsp, 40` gives `rsp % 16 == 0` with 32B Win64 shadow space `[rsp+0..31]`
-/// and 8B moving-safepoint counter at `[rbp - 48]`.
-const frame_alloc_bytes: i32 = 40;
+/// `sub rsp, 72` gives `rsp % 16 == 0` with 32B Win64 shadow space `[rsp+0..31]`,
+/// 8B moving-safepoint counter at `[rbp - 48]`, and 4 fixed 8B spill slots at
+/// `[rbp - 56 .. -80]` for preserving volatile state across C helper calls
+/// (`property_write_barrier`, `array_append_guard`) without perturbing `rsp`
+/// or Windows x64 SEH `UNWIND_INFO` (`UWOP_ALLOC_SMALL` supports <= 128B).
+const frame_alloc_bytes: i32 = 72;
 
 inline fn safepointCounterMem() Mem {
     return Mem.baseDisp(.rbp, -48);
+}
+
+inline fn spillMem(comptime index: u8) Mem {
+    comptime std.debug.assert(index < 4);
+    return Mem.baseDisp(.rbp, -56 - @as(i32, index) * 8);
 }
 
 inline fn frameMem(comptime field_name: []const u8) Mem {
@@ -81,16 +97,53 @@ inline fn arg1Reg(abi: TargetAbi) Reg {
     return if (abi == .windows_x86_64) .rdx else .rsi;
 }
 
+inline fn arg2Reg(abi: TargetAbi) Reg {
+    return if (abi == .windows_x86_64) .r8 else .rdx;
+}
+
+inline fn arg3Reg(abi: TargetAbi) Reg {
+    return if (abi == .windows_x86_64) .r9 else .rcx;
+}
+
+fn denseListWordOffset(comptime field: []const u8) usize {
+    if (comptime std.mem.eql(u8, field, "items")) return @offsetOf(DenseList, "items");
+    if (comptime std.mem.eql(u8, field, "len")) return @offsetOf(DenseList, "items") + @sizeOf([*]Value);
+    if (comptime std.mem.eql(u8, field, "capacity")) return @offsetOf(DenseList, "capacity");
+    @compileError("not a word the JIT reads: " ++ field);
+}
+
+inline fn objectMem(base: Reg, comptime field: []const u8) !Mem {
+    return Mem.baseDisp(base, std.math.cast(i32, @offsetOf(Object, field)) orelse return error.UnsupportedChunk);
+}
+
+inline fn objectStorageMem(base: Reg, comptime field: []const u8) !Mem {
+    return Mem.baseDisp(base, std.math.cast(i32, @offsetOf(ObjectStorageState, field)) orelse return error.UnsupportedChunk);
+}
+
+inline fn objectColdMem(base: Reg, comptime field: []const u8) !Mem {
+    return Mem.baseDisp(base, std.math.cast(i32, @offsetOf(ObjectColdState, field)) orelse return error.UnsupportedChunk);
+}
+
+inline fn objectSlotsMem(base: Reg, comptime field: []const u8) !Mem {
+    return Mem.baseDisp(base, std.math.cast(i32, @offsetOf(ObjectSlotsState, "list") + denseListWordOffset(field)) orelse return error.UnsupportedChunk);
+}
+
+inline fn objectElementsMem(base: Reg, comptime field: []const u8) !Mem {
+    return Mem.baseDisp(base, std.math.cast(i32, @offsetOf(ObjectElementsState, "list") + denseListWordOffset(field)) orelse return error.UnsupportedChunk);
+}
+
 const LoopRegionPatch = struct {
     at: usize,
     target_block: u32,
 };
 
 const DirectAccess = struct {
-    fallbacks: [16]usize = undefined,
+    fallbacks: [48]usize = undefined,
     fallback_count: usize = 0,
-    completions: [4]usize = undefined,
+    completions: [8]usize = undefined,
     completion_count: usize = 0,
+    statuses: [4]usize = undefined,
+    status_count: usize = 0,
 
     fn addFallback(self: *DirectAccess, br: usize) !void {
         if (self.fallback_count >= self.fallbacks.len) return error.UnsupportedChunk;
@@ -104,12 +157,22 @@ const DirectAccess = struct {
         self.completion_count += 1;
     }
 
+    fn addStatus(self: *DirectAccess, br: usize) !void {
+        if (self.status_count >= self.statuses.len) return error.UnsupportedChunk;
+        self.statuses[self.status_count] = br;
+        self.status_count += 1;
+    }
+
     fn patchFallbacks(self: DirectAccess, asm_: *x86_64.Assembler, target: usize) !void {
         for (self.fallbacks[0..self.fallback_count]) |br| try asm_.patchRel32(br, target);
     }
 
     fn patchCompletions(self: DirectAccess, asm_: *x86_64.Assembler, target: usize) !void {
         for (self.completions[0..self.completion_count]) |br| try asm_.patchRel32(br, target);
+    }
+
+    fn patchStatuses(self: DirectAccess, asm_: *x86_64.Assembler, target: usize) !void {
+        for (self.statuses[0..self.status_count]) |br| try asm_.patchRel32(br, target);
     }
 };
 
@@ -288,11 +351,787 @@ fn emitExactInt32Operand(
     try asm_.aluReg64(.cmp, .r10, .r9);
     try direct.addFallback(try asm_.jccPlaceholder(.e));
     try asm_.movqFromGpr(.xmm0, .r8);
-    try asm_.cvttsd2si32(dst, .xmm0);
-    try asm_.cvtsi2sd32(.xmm1, dst);
+    // Admit exact integers in [-2^31, 2^32-1] (union of signed i32 and unsigned u32)
+    // and -0.0; low 32 bits of `dst` hold the exact JS ToInt32 bit pattern.
+    try asm_.cvttsd2si64(dst, .xmm0);
+    try asm_.cvtsi2sd64(.xmm1, dst);
     try asm_.ucomisd(.xmm0, .xmm1);
     try direct.addFallback(try asm_.jccPlaceholder(.p));
     try direct.addFallback(try asm_.jccPlaceholder(.ne));
+    try asm_.movImm64(.r9, 0x8000_0000);
+    try asm_.movReg64(.r10, dst);
+    try asm_.aluReg64(.add, .r10, .r9);
+    try asm_.movImm64(.r9, 0x1_7FFF_FFFF);
+    try asm_.aluReg64(.cmp, .r10, .r9);
+    try direct.addFallback(try asm_.jccPlaceholder(.a));
+}
+
+fn emitZeroByteObjectGuard(
+    asm_: *x86_64.Assembler,
+    direct: *DirectAccess,
+    obj_reg: Reg,
+    comptime field: []const u8,
+) !void {
+    try asm_.load8ZeroExt(.r10, try objectMem(obj_reg, field));
+    try asm_.testReg32(.r10, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.ne));
+}
+
+fn emitDirectReadableStorageGuards(
+    asm_: *x86_64.Assembler,
+    direct: *DirectAccess,
+    obj_reg: Reg,
+) !void {
+    try asm_.load64(.r10, try objectMem(obj_reg, "storage"));
+    try asm_.testReg64(.r10, .r10);
+    const no_storage = try asm_.jccPlaceholder(.e);
+
+    try asm_.load64(.r11, try objectStorageMem(.r10, "c_api_object_owner"));
+    try asm_.testReg64(.r11, .r11);
+    try direct.addFallback(try asm_.jccPlaceholder(.ne));
+    try asm_.load64(.r10, try objectStorageMem(.r10, "cold"));
+    try asm_.testReg64(.r10, .r10);
+    const no_cold = try asm_.jccPlaceholder(.e);
+
+    try asm_.load8ZeroExt(.r11, try objectColdMem(.r10, "rare_tag"));
+    try asm_.testReg32(.r11, .r11);
+    try direct.addFallback(try asm_.jccPlaceholder(.ne));
+    try asm_.load64(.r11, try objectColdMem(.r10, "accessors"));
+    try asm_.testReg64(.r11, .r11);
+    try direct.addFallback(try asm_.jccPlaceholder(.ne));
+    try asm_.load64(.r11, try objectColdMem(.r10, "restricted_to"));
+    try asm_.testReg64(.r11, .r11);
+    try direct.addFallback(try asm_.jccPlaceholder(.ne));
+
+    const done = asm_.position();
+    try asm_.patchRel32(no_storage, done);
+    try asm_.patchRel32(no_cold, done);
+}
+
+fn emitDirectOrdinaryObjectReadGuards(
+    asm_: *x86_64.Assembler,
+    direct: *DirectAccess,
+    obj_reg: Reg,
+    shape_dst: Reg,
+) !void {
+    try emitDirectReadableStorageGuards(asm_, direct, obj_reg);
+    try asm_.load16ZeroExt(.r10, try objectMem(obj_reg, "behavior"));
+    try asm_.testReg32(.r10, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.ne));
+    try emitZeroByteObjectGuard(asm_, direct, obj_reg, "is_symbol");
+    try emitZeroByteObjectGuard(asm_, direct, obj_reg, "is_bigint");
+    try emitZeroByteObjectGuard(asm_, direct, obj_reg, "is_array");
+    try emitZeroByteObjectGuard(asm_, direct, obj_reg, "is_arguments");
+    try emitZeroByteObjectGuard(asm_, direct, obj_reg, "proxy_revoked");
+    try asm_.load64(.r10, try objectMem(obj_reg, "private_data"));
+    try asm_.testReg64(.r10, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.ne));
+    try asm_.load64(shape_dst, try objectMem(obj_reg, "shape"));
+}
+
+const DirectNamedPropertyAccess = enum { read, write };
+
+/// Validates `bc.ic_seqlock_enabled == 0`, checks `slot[first_input]` is an
+/// ordinary `Object`, unboxes it into `obj_reg` (`.r8`), verifies all read or
+/// write invariants, and loads `obj.shape` into `shape_dst` (`.r9`).
+fn emitDirectPropertyGuards(
+    asm_: *x86_64.Assembler,
+    direct: *DirectAccess,
+    descriptor: jit.NativeOperationDescriptor,
+    comptime access: DirectNamedPropertyAccess,
+) !void {
+    try asm_.movImm64(.r10, @intFromPtr(&bc.ic_seqlock_enabled));
+    try asm_.load8ZeroExt(.r10, Mem.baseDisp(.r10, 0));
+    try asm_.testReg32(.r10, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.ne));
+
+    try asm_.load64(.r8, try slotMem(.r13, descriptor.first_input));
+    try asm_.movImm64(.r10, Value.boxed_kind_mask);
+    try asm_.movReg64(.r11, .r8);
+    try asm_.aluReg64(.and_, .r11, .r10);
+    try asm_.movImm64(.r10, Value.object_kind_bits);
+    try asm_.aluReg64(.cmp, .r11, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.ne));
+    try asm_.movImm64(.r10, Value.boxed_payload_mask);
+    try asm_.aluReg64(.and_, .r8, .r10);
+
+    if (access == .read) {
+        try emitDirectOrdinaryObjectReadGuards(asm_, direct, .r8, .r9);
+        return;
+    }
+
+    // Writes must consult attribute overrides (writable) and accessors in
+    // `storage.cold` plus C-API hooks in `storage.c_api_object_owner`.
+    try asm_.load64(.r10, try objectMem(.r8, "storage"));
+    try asm_.testReg64(.r10, .r10);
+    const no_storage = try asm_.jccPlaceholder(.e);
+    try asm_.load64(.r11, try objectStorageMem(.r10, "c_api_object_owner"));
+    try asm_.testReg64(.r11, .r11);
+    try direct.addFallback(try asm_.jccPlaceholder(.ne));
+    try asm_.load64(.r11, try objectStorageMem(.r10, "cold"));
+    try asm_.testReg64(.r11, .r11);
+    try direct.addFallback(try asm_.jccPlaceholder(.ne));
+    try asm_.patchRel32(no_storage, asm_.position());
+
+    try asm_.load16ZeroExt(.r10, try objectMem(.r8, "behavior"));
+    try asm_.testReg32(.r10, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.ne));
+    try emitZeroByteObjectGuard(asm_, direct, .r8, "is_symbol");
+    try emitZeroByteObjectGuard(asm_, direct, .r8, "is_bigint");
+    try emitZeroByteObjectGuard(asm_, direct, .r8, "is_array");
+    try emitZeroByteObjectGuard(asm_, direct, .r8, "is_arguments");
+    try emitZeroByteObjectGuard(asm_, direct, .r8, "proxy_revoked");
+    try asm_.load64(.r10, try objectMem(.r8, "private_data"));
+    try asm_.testReg64(.r10, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.ne));
+    try asm_.load64(.r9, try objectMem(.r8, "shape"));
+}
+
+/// Loads `obj[slot]` (inline or external) into `.rax`.
+fn emitDirectNamedPropertyValueLoad(
+    asm_: *x86_64.Assembler,
+    direct: *DirectAccess,
+    obj_reg: Reg,
+    slot: u32,
+) !void {
+    const byte_offset = @as(usize, slot) * @sizeOf(Value);
+    if (slot < Object.inline_slot_capacity) {
+        try asm_.load64(.r10, try objectMem(obj_reg, "storage"));
+        try asm_.testReg64(.r10, .r10);
+        const no_storage = try asm_.jccPlaceholder(.e);
+        try asm_.load64(.r10, try objectStorageMem(.r10, "slots"));
+        try asm_.testReg64(.r10, .r10);
+        const no_slots = try asm_.jccPlaceholder(.e);
+        try asm_.load64(.r10, try objectSlotsMem(.r10, "items"));
+        try asm_.load64(.rax, Mem.baseDisp(.r10, @intCast(byte_offset)));
+        const loaded = try asm_.jmpPlaceholder();
+
+        const inline_path = asm_.position();
+        try asm_.patchRel32(no_storage, inline_path);
+        try asm_.patchRel32(no_slots, inline_path);
+        const inline_off = std.math.cast(i32, @offsetOf(Object, "inline_slots") + byte_offset) orelse
+            return error.UnsupportedChunk;
+        try asm_.load64(.rax, Mem.baseDisp(obj_reg, inline_off));
+        try asm_.patchRel32(loaded, asm_.position());
+        return;
+    }
+
+    try asm_.load64(.r10, try objectMem(obj_reg, "storage"));
+    try asm_.testReg64(.r10, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.e));
+    try asm_.load64(.r10, try objectStorageMem(.r10, "slots"));
+    try asm_.testReg64(.r10, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.e));
+    try asm_.load64(.r11, try objectSlotsMem(.r10, "len"));
+    if (std.math.cast(i32, slot)) |slot_imm| {
+        try asm_.aluImm64(.cmp, .r11, slot_imm);
+    } else {
+        try asm_.movImm64(.rax, slot);
+        try asm_.aluReg64(.cmp, .r11, .rax);
+    }
+    try direct.addFallback(try asm_.jccPlaceholder(.be));
+    try asm_.load64(.r10, try objectSlotsMem(.r10, "items"));
+    if (std.math.cast(i32, byte_offset)) |disp| {
+        try asm_.load64(.rax, Mem.baseDisp(.r10, disp));
+    } else {
+        try asm_.movImm64(.r11, byte_offset);
+        try asm_.aluReg64(.add, .r10, .r11);
+        try asm_.load64(.rax, Mem.baseDisp(.r10, 0));
+    }
+}
+
+fn emitDirectNamedPropertyRead(
+    asm_: *x86_64.Assembler,
+    program: *const Program,
+    operation: Operation,
+    descriptor: jit.NativeOperationDescriptor,
+) !?DirectAccess {
+    if (descriptor.bytecode_op != @backingInt(bc.Op.get_prop) or descriptor.input_count != 1 or
+        program.native_property_caches.len != program.native_operations.len)
+        return null;
+    const cache = program.native_property_caches[operation.immediate];
+    var usable_entries: usize = 0;
+    for (cache.shape_tokens) |shape_token| if (shape_token != 0) {
+        usable_entries += 1;
+    };
+    const inherited_usable = cache.inherited_receiver_shape_token != 0 and
+        cache.inherited_holder_shape_token != 0;
+    if (usable_entries == 0 and !inherited_usable) return null;
+
+    var direct = DirectAccess{};
+    try emitDirectPropertyGuards(asm_, &direct, descriptor, .read);
+    for (cache.shape_tokens, cache.slots) |shape_token, slot| {
+        if (shape_token == 0) continue;
+        try asm_.movImm64(.r10, shape_token);
+        try asm_.aluReg64(.cmp, .r9, .r10);
+        const next_shape = try asm_.jccPlaceholder(.ne);
+        try emitDirectNamedPropertyValueLoad(asm_, &direct, .r8, slot);
+        try asm_.store64(try slotMem(.r13, operation.destination), .rax);
+        try direct.addCompletion(try asm_.jmpPlaceholder());
+        try asm_.patchRel32(next_shape, asm_.position());
+    }
+    if (inherited_usable) {
+        if (cache.inherited_receiver_shape_token == jit.NativePropertyCache.empty_receiver_shape_token) {
+            try asm_.testReg64(.r9, .r9);
+        } else {
+            try asm_.movImm64(.r10, cache.inherited_receiver_shape_token);
+            try asm_.aluReg64(.cmp, .r9, .r10);
+        }
+        try direct.addFallback(try asm_.jccPlaceholder(.ne));
+        try asm_.load64(.r8, try objectMem(.r8, "proto"));
+        try asm_.testReg64(.r8, .r8);
+        try direct.addFallback(try asm_.jccPlaceholder(.e));
+        try emitDirectOrdinaryObjectReadGuards(asm_, &direct, .r8, .r9);
+        try asm_.movImm64(.r10, cache.inherited_holder_shape_token);
+        try asm_.aluReg64(.cmp, .r9, .r10);
+        try direct.addFallback(try asm_.jccPlaceholder(.ne));
+        try emitDirectNamedPropertyValueLoad(asm_, &direct, .r8, cache.inherited_slot);
+        try asm_.store64(try slotMem(.r13, operation.destination), .rax);
+        try direct.addCompletion(try asm_.jmpPlaceholder());
+    }
+    return direct;
+}
+
+fn emitDirectNamedPropertyWrite(
+    asm_: *x86_64.Assembler,
+    abi: TargetAbi,
+    program: *const Program,
+    operation: Operation,
+    descriptor: jit.NativeOperationDescriptor,
+) !?DirectAccess {
+    if (descriptor.bytecode_op != @backingInt(bc.Op.set_prop) or descriptor.input_count != 2 or
+        program.native_property_caches.len != program.native_operations.len)
+        return null;
+    const cache = program.native_property_caches[operation.immediate];
+    var usable_entries: usize = 0;
+    for (cache.shape_tokens) |shape_token| if (shape_token != 0) {
+        usable_entries += 1;
+    };
+    if (usable_entries == 0) return null;
+
+    var direct = DirectAccess{};
+    try emitDirectPropertyGuards(asm_, &direct, descriptor, .write);
+    for (cache.shape_tokens, cache.slots) |shape_token, slot| {
+        if (shape_token == 0) continue;
+        try asm_.movImm64(.r10, shape_token);
+        try asm_.aluReg64(.cmp, .r9, .r10);
+        const next_shape = try asm_.jccPlaceholder(.ne);
+        if (slot >= Object.inline_slot_capacity) {
+            try asm_.load64(.r10, try objectMem(.r8, "storage"));
+            try asm_.testReg64(.r10, .r10);
+            try direct.addFallback(try asm_.jccPlaceholder(.e));
+            try asm_.load64(.r10, try objectStorageMem(.r10, "slots"));
+            try asm_.testReg64(.r10, .r10);
+            try direct.addFallback(try asm_.jccPlaceholder(.e));
+            try asm_.load64(.r11, try objectSlotsMem(.r10, "len"));
+            if (std.math.cast(i32, slot)) |slot_imm| {
+                try asm_.aluImm64(.cmp, .r11, slot_imm);
+            } else {
+                try asm_.movImm64(.rax, slot);
+                try asm_.aluReg64(.cmp, .r11, .rax);
+            }
+            try direct.addFallback(try asm_.jccPlaceholder(.be));
+        }
+        try asm_.load64(.r10, frameMem("property_write_barrier"));
+        try asm_.testReg64(.r10, .r10);
+        try direct.addFallback(try asm_.jccPlaceholder(.e));
+
+        // Elide the C write-barrier call when storing an unboxed IEEE-754 Number.
+        try asm_.load64(.rax, try slotMem(.r13, descriptor.first_input + 1));
+        try asm_.movImm64(.r11, Value.number_box_mask);
+        try asm_.aluReg64(.and_, .rax, .r11);
+        try asm_.aluReg64(.cmp, .rax, .r11);
+        const skip_barrier = try asm_.jccPlaceholder(.ne);
+
+        try asm_.load64(arg0Reg(abi), try slotMem(.r13, descriptor.first_input));
+        try asm_.load64(arg1Reg(abi), try slotMem(.r13, descriptor.first_input + 1));
+        try asm_.callReg(.r10);
+        try asm_.patchRel32(skip_barrier, asm_.position());
+
+        try asm_.load64(.r8, try slotMem(.r13, descriptor.first_input));
+        try asm_.movImm64(.r10, Value.boxed_payload_mask);
+        try asm_.aluReg64(.and_, .r8, .r10);
+        try asm_.load64(.rax, try slotMem(.r13, descriptor.first_input + 1));
+        const byte_offset = @as(usize, slot) * @sizeOf(Value);
+        if (slot < Object.inline_slot_capacity) {
+            try asm_.load64(.r10, try objectMem(.r8, "storage"));
+            try asm_.testReg64(.r10, .r10);
+            const no_storage = try asm_.jccPlaceholder(.e);
+            try asm_.load64(.r10, try objectStorageMem(.r10, "slots"));
+            try asm_.testReg64(.r10, .r10);
+            const no_slots = try asm_.jccPlaceholder(.e);
+            try asm_.load64(.r10, try objectSlotsMem(.r10, "items"));
+            try asm_.store64(Mem.baseDisp(.r10, @intCast(byte_offset)), .rax);
+            const stored = try asm_.jmpPlaceholder();
+
+            const inline_path = asm_.position();
+            try asm_.patchRel32(no_storage, inline_path);
+            try asm_.patchRel32(no_slots, inline_path);
+            const inline_off = std.math.cast(i32, @offsetOf(Object, "inline_slots") + byte_offset) orelse
+                return error.UnsupportedChunk;
+            try asm_.store64(Mem.baseDisp(.r8, inline_off), .rax);
+            try asm_.patchRel32(stored, asm_.position());
+        } else {
+            try asm_.load64(.r10, try objectMem(.r8, "storage"));
+            try asm_.load64(.r10, try objectStorageMem(.r10, "slots"));
+            try asm_.load64(.r10, try objectSlotsMem(.r10, "items"));
+            if (std.math.cast(i32, byte_offset)) |disp| {
+                try asm_.store64(Mem.baseDisp(.r10, disp), .rax);
+            } else {
+                try asm_.movImm64(.r11, byte_offset);
+                try asm_.aluReg64(.add, .r10, .r11);
+                try asm_.store64(Mem.baseDisp(.r10, 0), .rax);
+            }
+        }
+        try asm_.store64(try slotMem(.r13, operation.destination), .rax);
+        try direct.addCompletion(try asm_.jmpPlaceholder());
+        try asm_.patchRel32(next_shape, asm_.position());
+    }
+    return direct;
+}
+
+/// Validates dense-array invariants:
+/// - Output `.r8` = unboxed `*Object`
+/// - Output `.r9` = `*ObjectElementsState` (`storage.elements`)
+/// - When `has_index`: Output `.rcx` = validated `u32` array index `< 2^32 - 1`.
+fn emitDirectDenseArrayGuards(
+    asm_: *x86_64.Assembler,
+    direct: *DirectAccess,
+    descriptor: jit.NativeOperationDescriptor,
+    receiver_input: u16,
+    comptime has_index: bool,
+) !void {
+    comptime {
+        std.debug.assert(@sizeOf([]Value) == 2 * @sizeOf(usize));
+        std.debug.assert(@sizeOf(Value) == 8);
+        std.debug.assert(denseListWordOffset("capacity") + @sizeOf(usize) <= @sizeOf(DenseList));
+    }
+
+    try asm_.movImm64(.r10, @intFromPtr(&bc.ic_seqlock_enabled));
+    try asm_.load8ZeroExt(.r10, Mem.baseDisp(.r10, 0));
+    try asm_.testReg32(.r10, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.ne));
+
+    if (has_index) {
+        // Exact uint32 `< 2^32 - 1` round-trip check via signed 64-bit cvttsd2si:
+        // unsigned `>= 0xFFFF_FFFF` rejects negatives, NaN (`INT64_MIN`), +/-Inf,
+        // `2^32 - 1`, and >= `2^32` in one comparison.
+        try asm_.load64(.rax, try slotMem(.r13, descriptor.first_input + 1));
+        try asm_.movImm64(.r10, Value.number_box_mask);
+        try asm_.movReg64(.r11, .rax);
+        try asm_.aluReg64(.and_, .r11, .r10);
+        try asm_.aluReg64(.cmp, .r11, .r10);
+        try direct.addFallback(try asm_.jccPlaceholder(.e));
+        try asm_.movqFromGpr(.xmm0, .rax);
+        try asm_.cvttsd2si64(.rcx, .xmm0);
+        try asm_.movImm64(.r10, std.math.maxInt(u32));
+        try asm_.aluReg64(.cmp, .rcx, .r10);
+        try direct.addFallback(try asm_.jccPlaceholder(.ae));
+        try asm_.cvtsi2sd64(.xmm1, .rcx);
+        try asm_.ucomisd(.xmm0, .xmm1);
+        try direct.addFallback(try asm_.jccPlaceholder(.p));
+        try direct.addFallback(try asm_.jccPlaceholder(.ne));
+    }
+
+    try asm_.load64(.r8, try slotMem(.r13, receiver_input));
+    try asm_.movImm64(.r10, Value.boxed_kind_mask);
+    try asm_.movReg64(.r11, .r8);
+    try asm_.aluReg64(.and_, .r11, .r10);
+    try asm_.movImm64(.r10, Value.object_kind_bits);
+    try asm_.aluReg64(.cmp, .r11, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.ne));
+    try asm_.movImm64(.r10, Value.boxed_payload_mask);
+    try asm_.aluReg64(.and_, .r8, .r10);
+
+    try asm_.load8ZeroExt(.r10, try objectMem(.r8, "is_array"));
+    try asm_.testReg32(.r10, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.e));
+    try asm_.load16ZeroExt(.r10, try objectMem(.r8, "behavior"));
+    try asm_.testReg32(.r10, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.ne));
+    try emitZeroByteObjectGuard(asm_, direct, .r8, "is_symbol");
+    try emitZeroByteObjectGuard(asm_, direct, .r8, "is_bigint");
+    try emitZeroByteObjectGuard(asm_, direct, .r8, "is_arguments");
+    try emitZeroByteObjectGuard(asm_, direct, .r8, "proxy_revoked");
+    try emitZeroByteObjectGuard(asm_, direct, .r8, "has_indexed_property");
+    try asm_.load64(.r10, try objectMem(.r8, "private_data"));
+    try asm_.testReg64(.r10, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.ne));
+
+    try asm_.load64(.r10, try objectMem(.r8, "storage"));
+    try asm_.testReg64(.r10, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.e));
+    try asm_.load64(.r11, try objectStorageMem(.r10, "cold"));
+    try asm_.testReg64(.r11, .r11);
+    try direct.addFallback(try asm_.jccPlaceholder(.ne));
+    try asm_.load64(.r9, try objectStorageMem(.r10, "elements"));
+    try asm_.testReg64(.r9, .r9);
+    try direct.addFallback(try asm_.jccPlaceholder(.e));
+}
+
+fn emitDirectDenseArrayRead(
+    asm_: *x86_64.Assembler,
+    operation: Operation,
+    descriptor: jit.NativeOperationDescriptor,
+) !?DirectAccess {
+    if (descriptor.bytecode_op != @backingInt(bc.Op.get_index) or descriptor.input_count != 2)
+        return null;
+    var direct = DirectAccess{};
+    try emitDirectDenseArrayGuards(asm_, &direct, descriptor, descriptor.first_input, true);
+    try asm_.load64(.r10, try objectElementsMem(.r9, "len"));
+    try asm_.aluReg64(.cmp, .rcx, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.ae));
+    try asm_.load64(.r10, try objectElementsMem(.r9, "items"));
+    try asm_.load64(.rax, Mem.indexed(.r10, .rcx, .x8, 0));
+    try asm_.store64(try slotMem(.r13, operation.destination), .rax);
+    try direct.addCompletion(try asm_.jmpPlaceholder());
+    return direct;
+}
+
+fn emitDirectStringOrDenseArrayLengthRead(
+    asm_: *x86_64.Assembler,
+    program: *const Program,
+    operation: Operation,
+    descriptor: jit.NativeOperationDescriptor,
+) !?DirectAccess {
+    comptime std.debug.assert(strcell.utf16_length_mask <= std.math.maxInt(i63));
+    if (descriptor.bytecode_op != @backingInt(bc.Op.get_prop) or descriptor.input_count != 1 or
+        operation.immediate >= program.native_operation_names.len)
+        return null;
+    const name = program.native_operation_names[operation.immediate] orelse return null;
+    if (!std.mem.eql(u8, name, "length")) return null;
+
+    var direct = DirectAccess{};
+    try asm_.load64(.r8, try slotMem(.r13, descriptor.first_input));
+    try asm_.movImm64(.r10, Value.boxed_kind_mask);
+    try asm_.movReg64(.r11, .r8);
+    try asm_.aluReg64(.and_, .r11, .r10);
+    try asm_.movImm64(.r10, Value.string_kind_bits);
+    try asm_.aluReg64(.cmp, .r11, .r10);
+    const not_string = try asm_.jccPlaceholder(.ne);
+    try asm_.movImm64(.r10, Value.boxed_payload_mask);
+    try asm_.aluReg64(.and_, .r8, .r10);
+    // x86-64 TSO: aligned 64-bit load of `StringCell.hash` provides acquire semantics.
+    const hash_off = std.math.cast(i32, @offsetOf(StringCell, "hash")) orelse return error.UnsupportedChunk;
+    try asm_.load64(.rax, Mem.baseDisp(.r8, hash_off));
+    try asm_.movImm64(.r10, strcell.utf16_length_mask);
+    try asm_.aluReg64(.and_, .rax, .r10);
+    try asm_.movImm64(.r10, strcell.utf16_length_unknown);
+    try asm_.aluReg64(.cmp, .rax, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.e));
+    try asm_.cvtsi2sd64(.xmm0, .rax);
+    try asm_.storeSd(try slotMem(.r13, operation.destination), .xmm0);
+    try direct.addCompletion(try asm_.jmpPlaceholder());
+    try asm_.patchRel32(not_string, asm_.position());
+
+    try emitDirectDenseArrayGuards(asm_, &direct, descriptor, descriptor.first_input, false);
+    try asm_.load64(.rax, try objectElementsMem(.r9, "len"));
+    try asm_.cvtsi2sd64(.xmm0, .rax);
+    try asm_.storeSd(try slotMem(.r13, operation.destination), .xmm0);
+    try direct.addCompletion(try asm_.jmpPlaceholder());
+    return direct;
+}
+
+/// Preserves `.r8` (`obj`), `.r9` (`elements`), and `preserve_reg` (`.rcx` or `.rdx`)
+/// across `property_write_barrier` using fixed frame spill slots `[rbp - 56 .. -72]`.
+fn emitDenseArrayWriteBarrier(
+    asm_: *x86_64.Assembler,
+    direct: *DirectAccess,
+    abi: TargetAbi,
+    object_input: u16,
+    value_input: u16,
+    preserve_reg: Reg,
+) !void {
+    try asm_.load64(.r10, frameMem("property_write_barrier"));
+    try asm_.testReg64(.r10, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.e));
+
+    // Elide the C write-barrier call when storing an unboxed IEEE-754 Number.
+    try asm_.load64(.rax, try slotMem(.r13, value_input));
+    try asm_.movImm64(.r11, Value.number_box_mask);
+    try asm_.aluReg64(.and_, .rax, .r11);
+    try asm_.aluReg64(.cmp, .rax, .r11);
+    const skip_barrier = try asm_.jccPlaceholder(.ne);
+
+    try asm_.store64(spillMem(0), .r8);
+    try asm_.store64(spillMem(1), .r9);
+    try asm_.store64(spillMem(2), preserve_reg);
+    try asm_.load64(arg0Reg(abi), try slotMem(.r13, object_input));
+    try asm_.load64(arg1Reg(abi), try slotMem(.r13, value_input));
+    try asm_.callReg(.r10);
+    try asm_.load64(preserve_reg, spillMem(2));
+    try asm_.load64(.r9, spillMem(1));
+    try asm_.load64(.r8, spillMem(0));
+    try asm_.patchRel32(skip_barrier, asm_.position());
+}
+
+const DenseAppendResult = enum { target, value, length };
+
+/// Invokes `array_append_guard(runtime_context, object_bits, callee_bits, value_count)`
+/// preserving `.r8` (`obj`), `.r9` (`elements`), and `.rdx` (`len`) across the call.
+fn emitDenseArrayAppendSemanticGuard(
+    asm_: *x86_64.Assembler,
+    direct: *DirectAccess,
+    abi: TargetAbi,
+    object_input: u16,
+    callee_input: ?u16,
+    value_count: u16,
+    preserve_len: bool,
+) !void {
+    try asm_.load64(.r10, frameMem("array_append_guard"));
+    try asm_.testReg64(.r10, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.e));
+    // Prove the barrier exists before the semantic guard records a direct hit.
+    try asm_.load64(.r11, frameMem("property_write_barrier"));
+    try asm_.testReg64(.r11, .r11);
+    try direct.addFallback(try asm_.jccPlaceholder(.e));
+
+    try asm_.store64(spillMem(0), .r8);
+    try asm_.store64(spillMem(1), .r9);
+    if (preserve_len) try asm_.store64(spillMem(2), .rdx);
+
+    try asm_.load64(arg0Reg(abi), frameMem("runtime_context"));
+    try asm_.load64(arg1Reg(abi), try slotMem(.r13, object_input));
+    if (callee_input) |input| {
+        try asm_.load64(arg2Reg(abi), try slotMem(.r13, input));
+    } else {
+        try asm_.movImm64(arg2Reg(abi), Value.undef().rawBits());
+    }
+    try asm_.movImm64(arg3Reg(abi), value_count);
+    try asm_.callReg(.r10);
+
+    if (preserve_len) try asm_.load64(.rdx, spillMem(2));
+    try asm_.load64(.r9, spillMem(1));
+    try asm_.load64(.r8, spillMem(0));
+    try asm_.testReg32(.rax, .rax);
+    try direct.addFallback(try asm_.jccPlaceholder(.e));
+}
+
+/// Appends `value_count` values starting at `value_first` using `.r8` (`obj`),
+/// `.r9` (`elements`), and `.rdx` (`len`).
+fn emitDenseArrayAppendValues(
+    asm_: *x86_64.Assembler,
+    direct: *DirectAccess,
+    abi: TargetAbi,
+    operation: Operation,
+    object_input: u16,
+    value_first: u16,
+    value_count: u16,
+    result_kind: DenseAppendResult,
+) !void {
+    for (0..value_count) |index|
+        try emitDenseArrayWriteBarrier(asm_, direct, abi, object_input, value_first + @as(u16, @intCast(index)), .rdx);
+
+    if (value_count != 0) {
+        try asm_.load64(.r10, try objectElementsMem(.r9, "items"));
+        for (0..value_count) |index| {
+            try asm_.load64(.rax, try slotMem(.r13, value_first + @as(u16, @intCast(index))));
+            const disp = std.math.cast(i32, index * @sizeOf(Value)) orelse return error.UnsupportedChunk;
+            try asm_.store64(Mem.indexed(.r10, .rdx, .x8, disp), .rax);
+        }
+        try asm_.aluImm64(.add, .rdx, @intCast(value_count));
+        try asm_.store64(try objectElementsMem(.r9, "len"), .rdx);
+        // x86-64 TSO: plain byte store provides store-release semantics.
+        try asm_.movImm32(.rax, 1);
+        try asm_.store8(try objectMem(.r8, "indexed_own_seen"), .rax);
+    }
+    switch (result_kind) {
+        .target => {
+            try asm_.load64(.rax, try slotMem(.r13, object_input));
+            try asm_.store64(try slotMem(.r13, operation.destination), .rax);
+        },
+        .value => {
+            try asm_.load64(.rax, try slotMem(.r13, value_first));
+            try asm_.store64(try slotMem(.r13, operation.destination), .rax);
+        },
+        .length => {
+            try asm_.cvtsi2sd64(.xmm0, .rdx);
+            try asm_.storeSd(try slotMem(.r13, operation.destination), .xmm0);
+        },
+    }
+    try direct.addCompletion(try asm_.jmpPlaceholder());
+}
+
+fn emitDirectDenseArrayWrite(
+    asm_: *x86_64.Assembler,
+    abi: TargetAbi,
+    operation: Operation,
+    descriptor: jit.NativeOperationDescriptor,
+) !?DirectAccess {
+    if (descriptor.bytecode_op != @backingInt(bc.Op.set_index) or descriptor.input_count != 3)
+        return null;
+    var direct = DirectAccess{};
+    try emitDirectDenseArrayGuards(asm_, &direct, descriptor, descriptor.first_input, true);
+    try asm_.load64(.rdx, try objectElementsMem(.r9, "len"));
+    try asm_.aluReg64(.cmp, .rcx, .rdx);
+    const existing = try asm_.jccPlaceholder(.b);
+    try direct.addFallback(try asm_.jccPlaceholder(.ne));
+    try asm_.load64(.r10, try objectElementsMem(.r9, "capacity"));
+    try asm_.aluReg64(.cmp, .rdx, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.ae));
+    try emitDenseArrayAppendSemanticGuard(asm_, &direct, abi, descriptor.first_input, null, 1, true);
+    try emitDenseArrayAppendValues(asm_, &direct, abi, operation, descriptor.first_input, descriptor.first_input + 2, 1, .value);
+
+    try asm_.patchRel32(existing, asm_.position());
+    try emitDenseArrayWriteBarrier(asm_, &direct, abi, descriptor.first_input, descriptor.first_input + 2, .rcx);
+    try asm_.load64(.r10, try objectElementsMem(.r9, "items"));
+    try asm_.load64(.rax, try slotMem(.r13, descriptor.first_input + 2));
+    try asm_.store64(Mem.indexed(.r10, .rcx, .x8, 0), .rax);
+    try asm_.store64(try slotMem(.r13, operation.destination), .rax);
+    try direct.addCompletion(try asm_.jmpPlaceholder());
+    return direct;
+}
+
+fn emitDirectDenseArrayAppend(
+    asm_: *x86_64.Assembler,
+    abi: TargetAbi,
+    operation: Operation,
+    descriptor: jit.NativeOperationDescriptor,
+) !?DirectAccess {
+    if (descriptor.bytecode_op != @backingInt(bc.Op.array_append) or descriptor.input_count != 2)
+        return null;
+    var direct = DirectAccess{};
+    try emitDirectDenseArrayGuards(asm_, &direct, descriptor, descriptor.first_input, false);
+    try asm_.load64(.rdx, try objectElementsMem(.r9, "len"));
+    try asm_.load64(.r10, try objectElementsMem(.r9, "capacity"));
+    try asm_.aluReg64(.cmp, .rdx, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.ae));
+    try emitDenseArrayAppendSemanticGuard(asm_, &direct, abi, descriptor.first_input, null, 1, true);
+    try emitDenseArrayAppendValues(asm_, &direct, abi, operation, descriptor.first_input, descriptor.first_input + 1, 1, .target);
+    return direct;
+}
+
+fn emitDirectDenseArrayPush(
+    asm_: *x86_64.Assembler,
+    returns: *x86_64.ReturnBranches,
+    abi: TargetAbi,
+    operation: Operation,
+    descriptor: jit.NativeOperationDescriptor,
+) !?DirectAccess {
+    if (descriptor.bytecode_op != @backingInt(bc.Op.call_with_this) or descriptor.input_count < 2)
+        return null;
+    const receiver_input = descriptor.first_input + 1;
+    const value_count = descriptor.input_count - 2;
+    var direct = DirectAccess{};
+    try emitDirectDenseArrayGuards(asm_, &direct, descriptor, receiver_input, false);
+    try emitDenseArrayAppendSemanticGuard(asm_, &direct, abi, receiver_input, descriptor.first_input, value_count, false);
+
+    try asm_.load64(.rdx, try objectElementsMem(.r9, "len"));
+    try asm_.lea64(.rax, Mem.baseDisp(.rdx, std.math.cast(i32, value_count) orelse return error.UnsupportedChunk));
+    try asm_.movImm64(.r10, std.math.maxInt(u32));
+    try asm_.aluReg64(.cmp, .rax, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.a));
+
+    var needs_narrow: ?usize = null;
+    if (value_count <= jit.native_direct_append_limit) {
+        try asm_.load64(.r10, try objectElementsMem(.r9, "capacity"));
+        try asm_.aluReg64(.cmp, .rax, .r10);
+        needs_narrow = try asm_.jccPlaceholder(.a);
+        try emitDenseArrayAppendValues(asm_, &direct, abi, operation, receiver_input, descriptor.first_input + 2, value_count, .length);
+    }
+
+    if (needs_narrow) |br| try asm_.patchRel32(br, asm_.position());
+    try asm_.load64(.r10, frameMem("array_push_grow"));
+    try asm_.testReg64(.r10, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.e));
+    try asm_.movReg64(arg0Reg(abi), .rbx);
+    try asm_.movImm32(arg1Reg(abi), @intCast(operation.immediate));
+    try asm_.callReg(.r10);
+
+    try asm_.aluImm32(.cmp, .rax, @backingInt(jit.NativeOperationStatus.value));
+    const non_value = try asm_.jccPlaceholder(.ne);
+    try asm_.load64(.rax, frameMem("operation_value_bits"));
+    try asm_.store64(try slotMem(.r13, operation.destination), .rax);
+    try direct.addCompletion(try asm_.jmpPlaceholder());
+
+    try asm_.patchRel32(non_value, asm_.position());
+    try asm_.aluImm32(.cmp, .rax, @backingInt(jit.NativeOperationStatus.out_of_memory));
+    const trap = try asm_.jccPlaceholder(.ne);
+    try asm_.movImm32(.rax, @backingInt(jit.ExitStatus.stop));
+    try returns.emit(asm_);
+    try asm_.patchRel32(trap, asm_.position());
+    try asm_.movImm32(.rax, @backingInt(jit.ExitStatus.operation_trap));
+    try returns.emit(asm_);
+    return direct;
+}
+
+fn emitDirectNativeBuiltinCall(
+    asm_: *x86_64.Assembler,
+    abi: TargetAbi,
+    operation: Operation,
+    descriptor: jit.NativeOperationDescriptor,
+) !?DirectAccess {
+    if (descriptor.bytecode_op != @backingInt(bc.Op.call_with_this) or descriptor.input_count < 2)
+        return null;
+    const link_offset = std.math.add(
+        usize,
+        std.math.mul(usize, operation.immediate, @sizeOf(jit.NativeCallLink)) catch
+            return error.UnsupportedChunk,
+        @offsetOf(jit.NativeCallLink, "native_target"),
+    ) catch return error.UnsupportedChunk;
+
+    var direct = DirectAccess{};
+    try asm_.movImm64(.r10, @intFromPtr(&bc.ic_seqlock_enabled));
+    try asm_.load8ZeroExt(.r10, Mem.baseDisp(.r10, 0));
+    try asm_.testReg32(.r10, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.ne));
+
+    try asm_.load64(.r10, frameMem("call_links"));
+    try asm_.testReg64(.r10, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.e));
+    if (std.math.cast(i32, link_offset)) |disp| {
+        try asm_.load64(.r10, Mem.baseDisp(.r10, disp));
+    } else {
+        try asm_.movImm64(.r11, link_offset);
+        try asm_.aluReg64(.add, .r10, .r11);
+        try asm_.load64(.r10, Mem.baseDisp(.r10, 0));
+    }
+    try asm_.testReg64(.r10, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.e));
+
+    try asm_.load64(.r10, frameMem("native_builtin_call"));
+    try asm_.testReg64(.r10, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.e));
+    try asm_.movReg64(arg0Reg(abi), .rbx);
+    try asm_.movImm32(arg1Reg(abi), @intCast(operation.immediate));
+    try asm_.callReg(.r10);
+
+    try asm_.aluImm32(.cmp, .rax, @backingInt(jit.NativeOperationStatus.fallback));
+    try direct.addFallback(try asm_.jccPlaceholder(.e));
+    try direct.addStatus(try asm_.jmpPlaceholder());
+    return direct;
+}
+
+fn emitDirectNumericDataAccess(
+    asm_: *x86_64.Assembler,
+    abi: TargetAbi,
+    operation: Operation,
+    descriptor: jit.NativeOperationDescriptor,
+) !?DirectAccess {
+    const op: bc.Op = @fromBackingInt(@intCast(descriptor.bytecode_op));
+    if (op != .get_prop and op != .load_binding_ref and op != .load_local and op != .load_local_mapped and
+        op != .load_local_lexical and op != .store_local and op != .store_local_mapped and op != .store_local_lexical and
+        op != .load_upval and op != .load_upval_mapped and op != .load_upval_lexical and
+        op != .store_upval and op != .store_upval_mapped and op != .store_upval_lexical)
+        return null;
+    var direct = DirectAccess{};
+    try asm_.load64(.r10, frameMem("numeric_data_access"));
+    try asm_.testReg64(.r10, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.e));
+    // Publish exact origin and deopt_index before invoking the callback (#1136).
+    try asm_.movImm64(.rax, descriptor.origin);
+    try asm_.store64(frameMem("exit_ip"), .rax);
+    try asm_.movImm64(.rax, descriptor.deopt_index);
+    try asm_.store64(frameMem("deopt_index"), .rax);
+    try asm_.movReg64(arg0Reg(abi), .rbx);
+    try asm_.movImm32(arg1Reg(abi), @intCast(operation.immediate));
+    try asm_.callReg(.r10);
+    try asm_.testReg32(.rax, .rax);
+    try direct.addFallback(try asm_.jccPlaceholder(.e));
+    try asm_.load64(.rax, frameMem("operation_value_bits"));
+    try asm_.store64(try slotMem(.r13, operation.destination), .rax);
+    try direct.addCompletion(try asm_.jmpPlaceholder());
+    return direct;
 }
 
 fn emitDirectNumberUnary(
@@ -354,6 +1193,53 @@ fn emitDirectNumberUnary(
             try asm_.not64(.rax);
             try asm_.cvtsi2sd32(.xmm0, .rax);
             try asm_.storeSd(try slotMem(.r13, operation.destination), .xmm0);
+            try direct.addCompletion(try asm_.jmpPlaceholder());
+            return direct;
+        },
+        .not => {
+            if (descriptor.flags & jit.NativeOperationDescriptor.numeric_result != 0) return null;
+            var direct = DirectAccess{};
+            try asm_.load64(.rax, try slotMem(.r13, descriptor.first_input));
+            try asm_.movImm64(.rcx, Value.number_box_mask);
+            try asm_.movReg64(.rdx, .rax);
+            try asm_.aluReg64(.and_, .rdx, .rcx);
+            try asm_.aluReg64(.cmp, .rdx, .rcx);
+            const not_number = try asm_.jccPlaceholder(.e);
+            try asm_.movqFromGpr(.xmm0, .rax);
+            try asm_.pxor(.xmm1, .xmm1);
+            try asm_.ucomisd(.xmm0, .xmm1);
+            const num_nan = try asm_.jccPlaceholder(.p);
+            const num_zero = try asm_.jccPlaceholder(.e);
+            try asm_.movImm64(.rax, Value.boolVal(false).rawBits());
+            try asm_.store64(try slotMem(.r13, operation.destination), .rax);
+            try direct.addCompletion(try asm_.jmpPlaceholder());
+
+            try asm_.patchRel32(not_number, asm_.position());
+            try asm_.movImm64(.rcx, Value.boolVal(false).rawBits());
+            try asm_.aluReg64(.cmp, .rax, .rcx);
+            const is_false = try asm_.jccPlaceholder(.e);
+            try asm_.movImm64(.rcx, Value.boolVal(true).rawBits());
+            try asm_.aluReg64(.cmp, .rax, .rcx);
+            const is_true = try asm_.jccPlaceholder(.e);
+            try asm_.movImm64(.rcx, Value.undef().rawBits());
+            try asm_.aluReg64(.cmp, .rax, .rcx);
+            const is_undef = try asm_.jccPlaceholder(.e);
+            try asm_.movImm64(.rcx, Value.nul().rawBits());
+            try asm_.aluReg64(.cmp, .rax, .rcx);
+            try direct.addFallback(try asm_.jccPlaceholder(.ne));
+
+            const emit_true = asm_.position();
+            try asm_.patchRel32(num_nan, emit_true);
+            try asm_.patchRel32(num_zero, emit_true);
+            try asm_.patchRel32(is_false, emit_true);
+            try asm_.patchRel32(is_undef, emit_true);
+            try asm_.movImm64(.rax, Value.boolVal(true).rawBits());
+            try asm_.store64(try slotMem(.r13, operation.destination), .rax);
+            try direct.addCompletion(try asm_.jmpPlaceholder());
+
+            try asm_.patchRel32(is_true, asm_.position());
+            try asm_.movImm64(.rax, Value.boolVal(false).rawBits());
+            try asm_.store64(try slotMem(.r13, operation.destination), .rax);
             try direct.addCompletion(try asm_.jmpPlaceholder());
             return direct;
         },
@@ -487,10 +1373,37 @@ fn emitRuntimeOperation(
 
     const numeric_result = descriptor.flags & jit.NativeOperationDescriptor.numeric_result != 0;
     if (numeric_result) {
-        const direct_opt = (try emitDirectNumberUnary(asm_, operation, descriptor)) orelse
+        const fast = (try emitDirectNamedPropertyRead(asm_, program, operation, descriptor)) orelse
+            (try emitDirectStringOrDenseArrayLengthRead(asm_, program, operation, descriptor)) orelse
+            (try emitDirectDenseArrayRead(asm_, operation, descriptor)) orelse
+            (try emitDirectNumberUnary(asm_, operation, descriptor)) orelse
             try emitDirectBitwiseBinary(asm_, operation, descriptor);
-        if (direct_opt) |direct| {
+        const synchronized_position = asm_.position();
+        const synchronized = try emitDirectNumericDataAccess(asm_, abi, operation, descriptor);
+        var direct_opt: ?DirectAccess = null;
+        if (synchronized) |guarded| {
+            var merged = guarded;
+            if (fast) |specialized| {
+                try specialized.patchFallbacks(asm_, synchronized_position);
+                for (specialized.completions[0..specialized.completion_count]) |br| try merged.addCompletion(br);
+            }
+            direct_opt = merged;
+        } else {
+            direct_opt = fast;
+        }
+        if (direct_opt) |*direct| {
             try direct.patchCompletions(asm_, asm_.position());
+            const guaranteed_number = switch (@as(bc.Op, @fromBackingInt(@intCast(descriptor.bytecode_op)))) {
+                .to_numeric, .pos, .inc, .dec, .neg, .bit_not, .bit_and, .bit_or, .bit_xor, .shl, .shr, .ushr => true,
+                else => false,
+            };
+            if (!guaranteed_number) {
+                try asm_.load64(.rax, try slotMem(.r13, operation.destination));
+                try asm_.movImm64(.rcx, Value.number_box_mask);
+                try asm_.aluReg64(.and_, .rax, .rcx);
+                try asm_.aluReg64(.cmp, .rax, .rcx);
+                try direct.addFallback(try asm_.jccPlaceholder(.e));
+            }
             try emitStepIncrement(asm_, std.math.cast(u12, descriptor.step_delta) orelse return error.UnsupportedChunk);
             const completed = try asm_.jmpPlaceholder();
             try direct.patchFallbacks(asm_, asm_.position());
@@ -505,7 +1418,7 @@ fn emitRuntimeOperation(
             try asm_.patchRel32(completed, asm_.position());
             return;
         }
-        // Unspecialized numeric_result op (e.g. direct property/array IC): fail closed to side-exit.
+        // Unspecialized numeric_result op (e.g. root global binding read): fail closed to side-exit.
         unlowered_runtime_ops.* +|= 1;
         try asm_.movImm64(.rax, descriptor.origin);
         try asm_.store64(frameMem("exit_ip"), .rax);
@@ -520,12 +1433,16 @@ fn emitRuntimeOperation(
 
     try emitStepIncrement(asm_, std.math.cast(u12, descriptor.step_delta) orelse return error.UnsupportedChunk);
 
-    const direct_leaf = (try emitDirectNumberUnary(asm_, operation, descriptor)) orelse
+    // Pure leaf fast paths never invoke C callbacks or GC, so they run before
+    // publishing NativeFrame exit/deopt/continuation metadata.
+    var direct_runtime_access = (try emitDirectNamedPropertyRead(asm_, program, operation, descriptor)) orelse
+        (try emitDirectStringOrDenseArrayLengthRead(asm_, program, operation, descriptor)) orelse
+        (try emitDirectDenseArrayRead(asm_, operation, descriptor)) orelse
+        (try emitDirectNumberUnary(asm_, operation, descriptor)) orelse
         try emitDirectBitwiseBinary(asm_, operation, descriptor);
-    if (direct_leaf) |direct| {
-        try direct.patchFallbacks(asm_, asm_.position());
-    } else {
-        unlowered_runtime_ops.* +|= 1;
+    const pure_leaf_fast_path = direct_runtime_access != null;
+    if (pure_leaf_fast_path) {
+        try direct_runtime_access.?.patchFallbacks(asm_, asm_.position());
     }
 
     if (descriptor.result_count > 1) {
@@ -551,12 +1468,42 @@ fn emitRuntimeOperation(
         try asm_.store64(frameMem("operation_entry_steps"), .rcx);
     }
 
+    var secondary_runtime_access: ?DirectAccess = null;
+    if (!pure_leaf_fast_path) {
+        direct_runtime_access = (try emitDirectNamedPropertyWrite(asm_, abi, program, operation, descriptor)) orelse
+            (try emitDirectDenseArrayWrite(asm_, abi, operation, descriptor)) orelse
+            try emitDirectDenseArrayAppend(asm_, abi, operation, descriptor);
+        if (direct_runtime_access == null) {
+            direct_runtime_access = try emitDirectDenseArrayPush(asm_, returns, abi, operation, descriptor);
+            if (direct_runtime_access != null) {
+                const secondary_position = asm_.position();
+                try direct_runtime_access.?.patchFallbacks(asm_, secondary_position);
+                secondary_runtime_access = try emitDirectNativeBuiltinCall(asm_, abi, operation, descriptor);
+            } else {
+                direct_runtime_access = try emitDirectNativeBuiltinCall(asm_, abi, operation, descriptor);
+            }
+        }
+    }
+    if (direct_runtime_access == null and secondary_runtime_access == null) {
+        unlowered_runtime_ops.* +|= 1;
+    }
+    const callback_position = asm_.position();
+    if (secondary_runtime_access) |direct|
+        try direct.patchFallbacks(asm_, callback_position)
+    else if (!pure_leaf_fast_path)
+        if (direct_runtime_access) |direct|
+            try direct.patchFallbacks(asm_, callback_position);
+
     try asm_.load64(.r10, frameMem("operation"));
     try asm_.testReg64(.r10, .r10);
     const absent = try asm_.jccPlaceholder(.e);
     try asm_.movReg64(arg0Reg(abi), .rbx);
     try asm_.movImm32(arg1Reg(abi), @intCast(operation.immediate));
     try asm_.callReg(.r10);
+
+    const status_position = asm_.position();
+    if (secondary_runtime_access) |direct| try direct.patchStatuses(asm_, status_position);
+    if (direct_runtime_access) |direct| try direct.patchStatuses(asm_, status_position);
 
     try asm_.aluImm32(.cmp, .rax, @backingInt(jit.NativeOperationStatus.value));
     const non_value = try asm_.jccPlaceholder(.ne);
@@ -661,7 +1608,8 @@ fn emitRuntimeOperation(
 
     const completion_pos = asm_.position();
     try asm_.patchRel32(done, completion_pos);
-    if (direct_leaf) |direct| try direct.patchCompletions(asm_, completion_pos);
+    if (direct_runtime_access) |direct| try direct.patchCompletions(asm_, completion_pos);
+    if (secondary_runtime_access) |direct| try direct.patchCompletions(asm_, completion_pos);
 }
 
 fn emitOperation(
@@ -1825,6 +2773,155 @@ test "jit optimizer_x86_64: lowers straight-line, branch, side-exit, finally, an
                 const uw = (try observability.encodeWindowsX64UnwindInfoBuf(&uw_buf, o1.code, o1.unwind)).?;
                 try std.testing.expect(uw.code_count >= 7);
             }
+        }
+    }
+}
+
+test "jit optimizer_x86_64: inline direct fast paths lower property IC, dense array, length, !, push/builtin, and numeric_data_access with 0 unlowered ops (#1216)" {
+    const alloc = std.testing.allocator;
+    const acc_undef: jit.RecoveryValue = .{ .source = .constant, .bits = Value.undef().rawBits() };
+    var dv = [_]jit.RecoveryValue{
+        .{ .source = .frame_slot, .index = 0 },
+        .{ .source = .frame_slot, .index = 1 },
+        .{ .source = .frame_slot, .index = 2 },
+    };
+
+    var ops = [_]Operation{
+        .{ .kind = .argument, .destination = 0, .block = 0, .immediate = 0, .origin = 0 },
+        .{ .kind = .argument, .destination = 1, .block = 0, .immediate = 1, .origin = 1 },
+        .{ .kind = .argument, .destination = 2, .block = 0, .immediate = 2, .origin = 2 },
+        // op 0: `!arg0`
+        .{ .kind = .runtime_operation, .destination = 3, .block = 0, .lhs = 0, .immediate = 0, .origin = 3 },
+        // op 1: polymorphic + inherited `get_prop` (inline slot 1, external slot 6, inherited slot 2)
+        .{ .kind = .runtime_operation, .destination = 4, .block = 0, .lhs = 0, .immediate = 1, .origin = 4 },
+        // op 2: `set_prop` (inline slot 0 + external slot 7)
+        .{ .kind = .runtime_operation, .destination = 5, .block = 0, .lhs = 0, .immediate = 2, .origin = 5 },
+        // op 3: `get_prop "length"` (StringCell + dense Array length)
+        .{ .kind = .runtime_operation, .destination = 6, .block = 0, .lhs = 0, .immediate = 3, .origin = 6 },
+        // op 4: dense `get_index`
+        .{ .kind = .runtime_operation, .destination = 7, .block = 0, .lhs = 0, .immediate = 4, .origin = 7 },
+        // op 5: dense `set_index`
+        .{ .kind = .runtime_operation, .destination = 8, .block = 0, .lhs = 0, .immediate = 5, .origin = 8 },
+        // op 6: dense `array_append`
+        .{ .kind = .runtime_operation, .destination = 9, .block = 0, .lhs = 0, .immediate = 6, .origin = 9 },
+        // op 7: `call_with_this` (dense array push + native builtin call fallback)
+        .{ .kind = .runtime_operation, .destination = 10, .block = 0, .lhs = 0, .immediate = 7, .origin = 10 },
+        // op 8: numeric_result `get_prop` (monomorphic IC + `numeric_data_access` synchronized fallback)
+        .{ .kind = .runtime_operation, .destination = 11, .block = 0, .lhs = 0, .immediate = 8, .origin = 11 },
+    };
+
+    var nat_ops = [_]jit.NativeOperationDescriptor{
+        .{ .bytecode_op = @intFromEnum(bc.Op.not), .first_input = 0, .input_count = 1, .deopt_index = 0, .step_delta = 1, .origin = 3 },
+        .{ .bytecode_op = @intFromEnum(bc.Op.get_prop), .first_input = 0, .input_count = 1, .deopt_index = 1, .step_delta = 1, .origin = 4 },
+        .{ .bytecode_op = @intFromEnum(bc.Op.set_prop), .first_input = 0, .input_count = 2, .deopt_index = 2, .step_delta = 1, .origin = 5 },
+        .{ .bytecode_op = @intFromEnum(bc.Op.get_prop), .first_input = 0, .input_count = 1, .deopt_index = 3, .step_delta = 1, .origin = 6 },
+        .{ .bytecode_op = @intFromEnum(bc.Op.get_index), .first_input = 0, .input_count = 2, .deopt_index = 4, .step_delta = 1, .origin = 7 },
+        .{ .bytecode_op = @intFromEnum(bc.Op.set_index), .first_input = 0, .input_count = 3, .deopt_index = 5, .step_delta = 1, .origin = 8 },
+        .{ .bytecode_op = @intFromEnum(bc.Op.array_append), .first_input = 0, .input_count = 2, .deopt_index = 6, .step_delta = 1, .origin = 9 },
+        .{ .bytecode_op = @intFromEnum(bc.Op.call_with_this), .first_input = 0, .input_count = 3, .deopt_index = 7, .step_delta = 1, .origin = 10, .operand_a = 1 },
+        .{
+            .bytecode_op = @intFromEnum(bc.Op.get_prop),
+            .first_input = 0,
+            .input_count = 1,
+            .deopt_index = 8,
+            .step_delta = 1,
+            .flags = jit.NativeOperationDescriptor.numeric_result,
+            .origin = 11,
+        },
+    };
+    var op_names = [_]?[]const u8{
+        null,
+        "x",
+        "x",
+        "length",
+        null,
+        null,
+        null,
+        null,
+        "n",
+    };
+    var prop_caches = [_]jit.NativePropertyCache{
+        .{},
+        .{
+            .shape_tokens = .{ 0x1001, 0x1002, 0, 0 },
+            .slots = .{ 1, 6, 0, 0 },
+            .inherited_receiver_shape_token = jit.NativePropertyCache.empty_receiver_shape_token,
+            .inherited_holder_shape_token = 0x2001,
+            .inherited_slot = 2,
+        },
+        .{
+            .shape_tokens = .{ 0x1001, 0x1003, 0, 0 },
+            .slots = .{ 0, 7, 0, 0 },
+        },
+        .{},
+        .{},
+        .{},
+        .{},
+        .{},
+        .{
+            .shape_tokens = .{ 0x3001, 0, 0, 0 },
+            .slots = .{ 0, 0, 0, 0 },
+        },
+    };
+    var dps: [10]jit.DeoptPoint = undefined;
+    var sms: [10]jit.StackMap = undefined;
+    for (0..10) |i| {
+        dps[i] = .{
+            .kind = if (i == 9) .edge else .effect,
+            .exit_ip = @intCast(i + 3),
+            .first_value = 0,
+            .local_count = 3,
+            .stack_count = 0,
+            .accumulator = acc_undef,
+        };
+        sms[i] = .{
+            .deopt_index = @intCast(i),
+            .frame_pointer_slots = 0b111,
+            .scratch_pointer_slots = 0b1111_1111_1111,
+        };
+    }
+
+    const program = Program{
+        .allocator = alloc,
+        .operations = &ops,
+        .result = 11,
+        .completion_origin = 12,
+        .branch = null,
+        .side_exit = .{ .deopt_index = 9, .steps = 12 },
+        .side_exit_branch = null,
+        .scratch_slots = 12,
+        .frame_slots = 3,
+        .required_numeric_slots = 0,
+        .bytecode_steps = 12,
+        .deopt_points = &dps,
+        .deopt_values = &dv,
+        .deopt_handlers = &.{},
+        .stack_maps = &sms,
+        .native_operations = &nat_ops,
+        .native_operation_names = &op_names,
+        .native_property_caches = &prop_caches,
+    };
+    try program.verify();
+
+    inline for (.{
+        TargetAbi.linux_x86_64,
+        TargetAbi.darwin_x86_64,
+        TargetAbi.windows_x86_64,
+    }) |abi| {
+        const mits: MitigationPolicy = if (abi == .linux_x86_64) .{ .x86_cet_ibt = true } else .{};
+        var o1 = try compileProgramCode(alloc, &program, true, abi, mits);
+        defer o1.deinit();
+        var o2 = try compileProgramCode(alloc, &program, true, abi, mits);
+        defer o2.deinit();
+
+        try std.testing.expectEqual(@as(u32, 0), o1.unlowered_runtime_operations);
+        try std.testing.expectEqualSlices(u8, o1.code, o2.code);
+        try std.testing.expectEqual(try o1.envelope().deterministicDigest(), try o2.envelope().deterministicDigest());
+
+        if (abi == .windows_x86_64) {
+            var uw_buf: [24]u8 = undefined;
+            const uw = (try observability.encodeWindowsX64UnwindInfoBuf(&uw_buf, o1.code, o1.unwind)).?;
+            try std.testing.expect(uw.code_count >= 7);
         }
     }
 }
