@@ -56,6 +56,158 @@ const win64_gpr_pool = [_]Reg{ .r8, .r9, .r10, .rax, .rcx, .rdx };
 /// Allocatable volatile XMM pool (strictly volatile on BOTH SysV and Win64).
 const xmm_pool = [_]Xmm{ .xmm0, .xmm1, .xmm2, .xmm3, .xmm4 };
 
+/// System V leaf-function hoisted float/SIMD constant registers (`xmm12..xmm15`).
+/// Caller-saved on System V (`linux_x86_64`, `darwin_x86_64`) and never touched
+/// on Windows x64 (`windows_x86_64`), where `xmm6..xmm15` are callee-saved.
+const hoisted_xmm_regs = [_]Xmm{ .xmm12, .xmm13, .xmm14, .xmm15 };
+
+const HoistedVConsts = struct {
+    values: [4]u128 = .{ 0, 0, 0, 0 },
+    count: u3 = 0,
+};
+
+fn hasRuntimeCalls(instrs: []const types.Instr) bool {
+    for (instrs) |instr| {
+        switch (instr.op) {
+            .call,
+            .call_indirect,
+            .return_call,
+            .return_call_indirect,
+            .memory_grow,
+            .memory_copy,
+            .memory_fill,
+            .memory_init,
+            .data_drop,
+            => return true,
+            .atomic => switch (instr.imm) {
+                .atomic_memarg => |am| switch (am.op) {
+                    .memory_atomic_notify,
+                    .memory_atomic_wait32,
+                    .memory_atomic_wait64,
+                    => return true,
+                    else => {},
+                },
+                else => {},
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// Frequency/loop-weighted pre-pass selecting up to 4 hot non-zero float/SIMD
+/// constants (including `const; *splat` pairs) to hoist once into unused
+/// caller-saved `xmm12..xmm15` in System V leaf functions (#489 / #1226).
+fn collectHoistedVConsts(instrs: []const types.Instr) HoistedVConsts {
+    const Cand = struct { bits: u128, score: u32 };
+    var cands: [24]Cand = undefined;
+    var cand_len: usize = 0;
+
+    var is_loop_stack: [64]bool = undefined;
+    var depth: usize = 0;
+    var loop_depth: u32 = 0;
+
+    var i: usize = 0;
+    while (i < instrs.len) : (i += 1) {
+        const instr = instrs[i];
+        switch (instr.op) {
+            .block, .if_ => {
+                if (depth < is_loop_stack.len) is_loop_stack[depth] = false;
+                depth += 1;
+            },
+            .loop => {
+                if (depth < is_loop_stack.len) is_loop_stack[depth] = true;
+                depth += 1;
+                loop_depth += 1;
+            },
+            .end => {
+                if (depth > 0) {
+                    depth -= 1;
+                    if (depth < is_loop_stack.len and is_loop_stack[depth] and loop_depth > 0) {
+                        loop_depth -= 1;
+                    }
+                }
+            },
+            else => {},
+        }
+
+        var cand_bits: ?u128 = null;
+        var is_vec = false;
+        if ((instr.op == .i32_const or instr.op == .i64_const or instr.op == .f32_const or instr.op == .f64_const) and
+            i + 1 < instrs.len and instrs[i + 1].op == .simd and instrs[i + 1].imm == .simd)
+        {
+            const raw: u64 = switch (instr.op) {
+                .i32_const => @as(u32, @bitCast(instr.imm.i32)),
+                .i64_const => @bitCast(instr.imm.i64),
+                .f32_const => @as(u32, @bitCast(instr.imm.f32)),
+                .f64_const => @bitCast(instr.imm.f64),
+                else => unreachable,
+            };
+            if (opt_simd.splatBitsForSimdOp(instrs[i + 1].imm.simd, raw)) |bits| {
+                cand_bits = bits;
+                is_vec = true;
+                i += 1;
+            }
+        }
+        if (cand_bits == null) {
+            switch (instr.op) {
+                .f32_const => {
+                    cand_bits = @as(u32, @bitCast(instr.imm.f32));
+                },
+                .f64_const => {
+                    cand_bits = @as(u64, @bitCast(instr.imm.f64));
+                },
+                .simd => {
+                    if (instr.imm == .simd_v128) {
+                        cand_bits = instr.imm.simd_v128.bits;
+                        is_vec = true;
+                    }
+                },
+                else => {},
+            }
+        }
+        if (cand_bits) |bits| {
+            // Skip zero (`pxor` 3B) and all-ones v128 (`pcmpeqd` 4B).
+            if (bits == 0 or (is_vec and bits == std.math.maxInt(u128))) continue;
+            const loop_mult: u32 = if (loop_depth > 0) @as(u32, 16) << @intCast(@min(loop_depth - 1, 3)) else 1;
+            const cost: u32 = if (is_vec or bits > std.math.maxInt(u32)) 4 else 2;
+            const add_score = loop_mult * cost;
+            var found = false;
+            for (cands[0..cand_len]) |*c| {
+                if (c.bits == bits) {
+                    c.score +|= add_score;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found and cand_len < cands.len) {
+                cands[cand_len] = .{ .bits = bits, .score = add_score };
+                cand_len += 1;
+            }
+        }
+    }
+
+    var out = HoistedVConsts{};
+    // Pick up to 4 highest-scoring constants with score >= 8 (any loop use,
+    // >= 2 f64/v128 uses, or >= 4 f32 uses).
+    var picked: [24]bool = @splat(false);
+    while (out.count < 4) {
+        var best_idx: ?usize = null;
+        var best_score: u32 = 7;
+        for (cands[0..cand_len], 0..) |c, idx| {
+            if (!picked[idx] and c.score > best_score) {
+                best_score = c.score;
+                best_idx = idx;
+            }
+        }
+        const bi = best_idx orelse break;
+        picked[bi] = true;
+        out.values[out.count] = cands[bi].bits;
+        out.count += 1;
+    }
+    return out;
+}
+
 pub const OptError = error{
     Ineligible,
     FrameTooLarge,
@@ -662,6 +814,8 @@ const Compiler = struct {
     result_types: []const types.ValType,
 
     local_pins: []LocalPin,
+    hoisted_vconsts: [4]u128 = .{ 0, 0, 0, 0 },
+    hoisted_vconst_count: u3 = 0,
     vstack: std.ArrayListUnmanaged(VVal) = .empty,
     gpr_used: u16 = 0,
     xmm_used: u16 = 0,
@@ -755,6 +909,11 @@ const Compiler = struct {
             }
         }
 
+        const hoisted = if (abi != .windows_x86_64 and !hasRuntimeCalls(body.instrs))
+            collectHoistedVConsts(body.instrs)
+        else
+            HoistedVConsts{};
+
         const asm_ = try Assembler.initDynamic(allocator, 512);
         return .{
             .allocator = allocator,
@@ -775,6 +934,8 @@ const Compiler = struct {
             .has_calls = has_calls,
             .result_types = ft.results,
             .local_pins = pins,
+            .hoisted_vconsts = hoisted.values,
+            .hoisted_vconst_count = hoisted.count,
         };
     }
 
@@ -1244,6 +1405,49 @@ const Compiler = struct {
         }
     }
 
+    pub fn findHoistedVConst(self: *const Compiler, bits: u128) ?Xmm {
+        var i: u3 = 0;
+        while (i < self.hoisted_vconst_count) : (i += 1) {
+            if (self.hoisted_vconsts[i] == bits) return hoisted_xmm_regs[i];
+        }
+        return null;
+    }
+
+    pub const ReadXmm = struct {
+        reg: Xmm,
+        owned: bool,
+    };
+
+    /// Read a popped scalar float VVal into an XMM register (may return a
+    /// read-only hoisted `xmm12..xmm15` directly with `owned = false`).
+    pub fn readXmm(self: *Compiler, val: VVal, is_f64: bool, forbidden_mask: u16) OptError!ReadXmm {
+        switch (val) {
+            .const_f32 => |bits| {
+                if (self.findHoistedVConst(@as(u128, bits))) |hreg| {
+                    return .{ .reg = hreg, .owned = false };
+                }
+            },
+            .const_f64 => |bits| {
+                if (self.findHoistedVConst(@as(u128, bits))) |hreg| {
+                    return .{ .reg = hreg, .owned = false };
+                }
+            },
+            else => {},
+        }
+        return .{ .reg = try self.materializeXmm(val, is_f64, forbidden_mask), .owned = true };
+    }
+
+    /// Read a popped `v128` VVal into an XMM register (may return a read-only
+    /// hoisted `xmm12..xmm15` directly with `owned = false`).
+    pub fn readV128(self: *Compiler, val: VVal, forbidden_mask: u16) OptError!ReadXmm {
+        if (val == .const_v128) {
+            if (self.findHoistedVConst(val.const_v128)) |hreg| {
+                return .{ .reg = hreg, .owned = false };
+            }
+        }
+        return .{ .reg = try self.materializeV128(val, forbidden_mask), .owned = true };
+    }
+
     /// Materialize a popped VVal into an owned volatile XMM register.
     pub fn materializeXmm(self: *Compiler, val: VVal, is_f64: bool, forbidden_mask: u16) OptError!Xmm {
         switch (val) {
@@ -1256,14 +1460,26 @@ const Compiler = struct {
             },
             .const_f32 => |bits| {
                 const dst = try self.allocXmmExcluding(forbidden_mask);
-                try self.asm_.movImm32(temp_gpr, bits);
-                try self.asm_.movdFromGpr(dst, temp_gpr);
+                if (bits == 0) {
+                    try self.asm_.pxor(dst, dst);
+                } else if (self.findHoistedVConst(@as(u128, bits))) |hreg| {
+                    try self.asm_.movdqa(dst, hreg);
+                } else {
+                    try self.asm_.movImm32(temp_gpr, bits);
+                    try self.asm_.movdFromGpr(dst, temp_gpr);
+                }
                 return dst;
             },
             .const_f64 => |bits| {
                 const dst = try self.allocXmmExcluding(forbidden_mask);
-                try self.asm_.movImm64(temp_gpr, bits);
-                try self.asm_.movqFromGpr(dst, temp_gpr);
+                if (bits == 0) {
+                    try self.asm_.pxor(dst, dst);
+                } else if (self.findHoistedVConst(@as(u128, bits))) |hreg| {
+                    try self.asm_.movdqa(dst, hreg);
+                } else {
+                    try self.asm_.movImm64(temp_gpr, bits);
+                    try self.asm_.movqFromGpr(dst, temp_gpr);
+                }
                 return dst;
             },
             .const_i32 => |v| {
@@ -1317,7 +1533,11 @@ const Compiler = struct {
             },
             .const_v128 => |bits| {
                 const dst = try self.allocXmmExcluding(forbidden_mask);
-                try opt_simd.emitLoadV128Imm(&self.asm_, dst, bits);
+                if (self.findHoistedVConst(bits)) |hreg| {
+                    try self.asm_.movdqa(dst, hreg);
+                } else {
+                    try opt_simd.emitLoadV128Imm(&self.asm_, dst, bits);
+                }
                 return dst;
             },
             .slot_v128, .slot => |s| {
@@ -1336,7 +1556,13 @@ const Compiler = struct {
                 if (x != dst) try self.asm_.movdqa(dst, x);
                 self.xmm_used &= ~xmmBit(x);
             },
-            .const_v128 => |bits| try opt_simd.emitLoadV128Imm(&self.asm_, dst, bits),
+            .const_v128 => |bits| {
+                if (self.findHoistedVConst(bits)) |hreg| {
+                    try self.asm_.movdqa(dst, hreg);
+                } else {
+                    try opt_simd.emitLoadV128Imm(&self.asm_, dst, bits);
+                }
+            },
             .slot_v128, .slot => |s| try self.asm_.loadDqu(dst, self.slotMem(s)),
             else => return error.Ineligible,
         }
@@ -1573,8 +1799,23 @@ const Compiler = struct {
             try self.asm_.callReg(temp_gpr);
             try self.asm_.aluImm64(.add, .rsp, 32);
         } else {
+            const save_bytes: i32 = @as(i32, self.hoisted_vconst_count) * 16;
+            if (save_bytes > 0) {
+                try self.asm_.aluImm64(.sub, .rsp, save_bytes);
+                var hi: u3 = 0;
+                while (hi < self.hoisted_vconst_count) : (hi += 1) {
+                    try self.asm_.storeDqu(Mem.baseDisp(.rsp, @as(i32, hi) * 16), hoisted_xmm_regs[hi]);
+                }
+            }
             try self.asm_.load64(.rdi, ctxMem("checkpoint_ctx"));
             try self.asm_.callReg(temp_gpr);
+            if (save_bytes > 0) {
+                var hi: u3 = 0;
+                while (hi < self.hoisted_vconst_count) : (hi += 1) {
+                    try self.asm_.loadDqu(hoisted_xmm_regs[hi], Mem.baseDisp(.rsp, @as(i32, hi) * 16));
+                }
+                try self.asm_.aluImm64(.add, .rsp, save_bytes);
+            }
         }
         try self.asm_.testReg32(.rax, .rax);
         const trap_br = try self.asm_.jccPlaceholder(.ne);
@@ -2756,9 +2997,9 @@ const Compiler = struct {
                 const res = try self.emitMemBoundsCheck(addr_v, instr.imm.memarg, width, val_mask);
                 const addr_mask: u16 = (if (res.ea) |ea| regBit(ea) else 0) | (if (res.base_reg) |br| regBit(br) else 0);
                 if (instr.op == .f32_store or instr.op == .f64_store) {
-                    const xsrc = try self.materializeXmm(val_v, instr.op == .f64_store, 0);
-                    if (instr.op == .f64_store) try self.asm_.storeSd(res.mem, xsrc) else try self.asm_.storeSs(res.mem, xsrc);
-                    self.xmm_used &= ~xmmBit(xsrc);
+                    const xr = try self.readXmm(val_v, instr.op == .f64_store, 0);
+                    if (instr.op == .f64_store) try self.asm_.storeSd(res.mem, xr.reg) else try self.asm_.storeSs(res.mem, xr.reg);
+                    if (xr.owned) self.xmm_used &= ~xmmBit(xr.reg);
                 } else {
                     const vr = try self.readGpr(val_v, addr_mask);
                     switch (instr.op) {
@@ -3770,13 +4011,15 @@ const Compiler = struct {
                 };
                 const rhs_v = self.popVVal();
                 const lhs_v = self.popVVal();
-                const lhs = try self.materializeXmm(lhs_v, is_f64, 0);
-                const rhs = try self.materializeXmm(rhs_v, is_f64, xmmBit(lhs));
+                const lhs_r = try self.readXmm(lhs_v, is_f64, 0);
+                const rhs_r = try self.readXmm(rhs_v, is_f64, if (lhs_r.owned) xmmBit(lhs_r.reg) else 0);
+                const lhs = lhs_r.reg;
+                const rhs = rhs_r.reg;
                 const dst = try self.allocGpr();
 
-                if (is_f64) try self.asm_.ucomisd(lhs, rhs) else try self.asm_.ucomiss(lhs, rhs);
                 switch (instr.op) {
                     .f32_eq, .f64_eq => {
+                        if (is_f64) try self.asm_.ucomisd(lhs, rhs) else try self.asm_.ucomiss(lhs, rhs);
                         // Ordered & equal: ZF=1 && PF=0
                         try self.asm_.setcc(.e, dst);
                         try self.asm_.setcc(.np, temp_gpr);
@@ -3784,6 +4027,7 @@ const Compiler = struct {
                         try self.asm_.movzxByteTo32(dst, dst);
                     },
                     .f32_ne, .f64_ne => {
+                        if (is_f64) try self.asm_.ucomisd(lhs, rhs) else try self.asm_.ucomiss(lhs, rhs);
                         // Unordered or not equal: ZF=0 || PF=1
                         try self.asm_.setcc(.ne, dst);
                         try self.asm_.setcc(.p, temp_gpr);
@@ -3791,10 +4035,12 @@ const Compiler = struct {
                         try self.asm_.movzxByteTo32(dst, dst);
                     },
                     .f32_gt, .f64_gt => {
+                        if (is_f64) try self.asm_.ucomisd(lhs, rhs) else try self.asm_.ucomiss(lhs, rhs);
                         try self.asm_.setcc(.a, dst);
                         try self.asm_.movzxByteTo32(dst, dst);
                     },
                     .f32_ge, .f64_ge => {
+                        if (is_f64) try self.asm_.ucomisd(lhs, rhs) else try self.asm_.ucomiss(lhs, rhs);
                         try self.asm_.setcc(.ae, dst);
                         try self.asm_.movzxByteTo32(dst, dst);
                     },
@@ -3811,8 +4057,8 @@ const Compiler = struct {
                     },
                     else => unreachable,
                 }
-                self.xmm_used &= ~xmmBit(lhs);
-                self.xmm_used &= ~xmmBit(rhs);
+                if (lhs_r.owned) self.xmm_used &= ~xmmBit(lhs);
+                if (rhs_r.owned) self.xmm_used &= ~xmmBit(rhs);
                 try self.vstack.append(self.allocator, .{ .gpr = dst });
             },
 
@@ -3821,7 +4067,8 @@ const Compiler = struct {
                 const rhs_v = self.popVVal();
                 const lhs_v = self.popVVal();
                 const lhs = try self.materializeXmm(lhs_v, false, 0);
-                const rhs = try self.materializeXmm(rhs_v, false, xmmBit(lhs));
+                const rhs_r = try self.readXmm(rhs_v, false, xmmBit(lhs));
+                const rhs = rhs_r.reg;
                 switch (instr.op) {
                     .f32_add => try self.asm_.addss(lhs, rhs),
                     .f32_sub => try self.asm_.subss(lhs, rhs),
@@ -3829,14 +4076,15 @@ const Compiler = struct {
                     .f32_div => try self.asm_.divss(lhs, rhs),
                     else => unreachable,
                 }
-                self.xmm_used &= ~xmmBit(rhs);
+                if (rhs_r.owned) self.xmm_used &= ~xmmBit(rhs);
                 try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = lhs, .is_f64 = false } });
             },
             .f64_add, .f64_sub, .f64_mul, .f64_div => {
                 const rhs_v = self.popVVal();
                 const lhs_v = self.popVVal();
                 const lhs = try self.materializeXmm(lhs_v, true, 0);
-                const rhs = try self.materializeXmm(rhs_v, true, xmmBit(lhs));
+                const rhs_r = try self.readXmm(rhs_v, true, xmmBit(lhs));
+                const rhs = rhs_r.reg;
                 switch (instr.op) {
                     .f64_add => try self.asm_.addsd(lhs, rhs),
                     .f64_sub => try self.asm_.subsd(lhs, rhs),
@@ -3844,7 +4092,7 @@ const Compiler = struct {
                     .f64_div => try self.asm_.divsd(lhs, rhs),
                     else => unreachable,
                 }
-                self.xmm_used &= ~xmmBit(rhs);
+                if (rhs_r.owned) self.xmm_used &= ~xmmBit(rhs);
                 try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = lhs, .is_f64 = true } });
             },
             .f32_min => try self.emitFloatMinMax(false, false),
@@ -4242,6 +4490,15 @@ const Compiler = struct {
 
         // Cache mem0 base (`r13`) and byte length (`r14`) when function touches mem0.
         try self.emitReloadMem0();
+
+        // Hoist up to 4 hottest non-zero float/SIMD constants into `xmm12..xmm15`
+        // once in the prologue of System V leaf functions (#489 / #1226).
+        if (self.hoisted_vconst_count > 0) {
+            var hi: u3 = 0;
+            while (hi < self.hoisted_vconst_count) : (hi += 1) {
+                try opt_simd.emitLoadV128Imm(&self.asm_, hoisted_xmm_regs[hi], self.hoisted_vconsts[hi]);
+            }
+        }
 
         try self.control.append(self.allocator, .{
             .kind = .function,
@@ -5311,6 +5568,139 @@ test "wasm optimize_x86_64: 3-operand LEA32/LEA64 and IMUL imm8/imm32 (#1220)" {
             try cc.envelope().verify();
             try std.testing.expect(H.hasByte(cc.code, 0x8d)); // LEA32/LEA64
             if (fi >= 1) try std.testing.expect(H.hasByte(cc.code, 0x6b)); // IMUL r, r, imm8
+        }
+    }
+}
+
+test "wasm optimize_x86_64: SysV leaf float/SIMD constant hoisting shrinks loop code and keeps Win64 xmm6..xmm15 untouched (#489 / #1226)" {
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const alloc = std.testing.allocator;
+
+    const H = struct {
+        fn appendUleb(buf: *std.ArrayList(u8), a: std.mem.Allocator, val: usize) !void {
+            var v = val;
+            while (true) {
+                var byte: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) byte |= 0x80;
+                try buf.append(a, byte);
+                if (v == 0) break;
+            }
+        }
+        fn appendSec(buf: *std.ArrayList(u8), a: std.mem.Allocator, id: u8, payload: []const u8) !void {
+            try buf.append(a, id);
+            try appendUleb(buf, a, payload.len);
+            try buf.appendSlice(a, payload);
+        }
+        fn appendF64Const(buf: *std.ArrayList(u8), a: std.mem.Allocator, f: f64) !void {
+            try buf.append(a, 0x44);
+            const bits: u64 = @bitCast(f);
+            try buf.appendSlice(a, &@as([8]u8, @bitCast(bits)));
+        }
+        fn appendF32Const(buf: *std.ArrayList(u8), a: std.mem.Allocator, f: f32) !void {
+            try buf.append(a, 0x43);
+            const bits: u32 = @bitCast(f);
+            try buf.appendSlice(a, &@as([4]u8, @bitCast(bits)));
+        }
+    };
+
+    var wasm: std.ArrayList(u8) = .empty;
+    defer wasm.deinit(alloc);
+    try wasm.appendSlice(alloc, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    try H.appendSec(&wasm, alloc, 1, &.{
+        2,
+        0x60, 2, 0x7c, 0x7f, 1, 0x7c, // (f64, i32) -> f64
+        0x60, 2, 0x7b, 0x7f, 1, 0x7b, // (v128, i32) -> v128
+    });
+    try H.appendSec(&wasm, alloc, 3, &.{ 2, 0, 1 });
+
+    // f0: loop computing `x = x * 1.5 + 0.25 + x * 1.5 - 0.25; n--; br_if 0`
+    var f0: std.ArrayList(u8) = .empty;
+    defer f0.deinit(alloc);
+    try f0.appendSlice(alloc, &.{ 0, 0x03, 0x40 }); // 0 locals, loop void
+    try f0.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.appendF64Const(&f0, alloc, 1.5);
+    try f0.append(alloc, 0xa2); // f64.mul
+    try H.appendF64Const(&f0, alloc, 0.25);
+    try f0.append(alloc, 0xa0); // f64.add
+    try f0.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.appendF64Const(&f0, alloc, 1.5);
+    try f0.append(alloc, 0xa2); // f64.mul
+    try f0.append(alloc, 0xa0); // f64.add
+    try H.appendF64Const(&f0, alloc, 0.25);
+    try f0.append(alloc, 0xa1); // f64.sub
+    try f0.appendSlice(alloc, &.{ 0x21, 0 }); // local.set 0
+    try f0.appendSlice(alloc, &.{ 0x20, 1, 0x41, 1, 0x6b, 0x22, 1, 0x0d, 0 }); // n = n - 1; br_if 0
+    try f0.appendSlice(alloc, &.{ 0x0b, 0x20, 0, 0x0b }); // end loop, local.get 0, end
+
+    // f1: SIMD loop with `f32.const 0.75; f32x4.splat` repeated inside loop
+    var f1: std.ArrayList(u8) = .empty;
+    defer f1.deinit(alloc);
+    try f1.appendSlice(alloc, &.{ 0, 0x03, 0x40 }); // loop void
+    try f1.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.appendF32Const(&f1, alloc, 0.75);
+    try f1.appendSlice(alloc, &.{ 0xfd, 0x13 }); // f32x4.splat
+    try f1.appendSlice(alloc, &.{ 0xfd, 0xe6, 0x01 }); // f32x4.mul (0xe6)
+    try H.appendF32Const(&f1, alloc, 0.75);
+    try f1.appendSlice(alloc, &.{ 0xfd, 0x13 }); // f32x4.splat
+    try f1.appendSlice(alloc, &.{ 0xfd, 0xe4, 0x01 }); // f32x4.add (0xe4)
+    try H.appendF32Const(&f1, alloc, 0.75);
+    try f1.appendSlice(alloc, &.{ 0xfd, 0x13 }); // f32x4.splat
+    try f1.appendSlice(alloc, &.{ 0xfd, 0xe6, 0x01 }); // f32x4.mul
+    try f1.appendSlice(alloc, &.{ 0x21, 0 });
+    try f1.appendSlice(alloc, &.{ 0x20, 1, 0x41, 1, 0x6b, 0x22, 1, 0x0d, 0 });
+    try f1.appendSlice(alloc, &.{ 0x0b, 0x20, 0, 0x0b });
+
+    var cs: std.ArrayList(u8) = .empty;
+    defer cs.deinit(alloc);
+    try cs.append(alloc, 2);
+    for ([_][]const u8{ f0.items, f1.items }) |b| {
+        try H.appendUleb(&cs, alloc, b.len);
+        try cs.appendSlice(alloc, b);
+    }
+    try H.appendSec(&wasm, alloc, 10, cs.items);
+
+    var diag = types.Diagnostic{};
+    const mod = try decode.decodeWithFeatures(alloc, wasm.items, .{ .fixed_width_simd = true }, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    for (0..2) |fi| {
+        var darwin_cc = try compileCode(alloc, mod, false, @intCast(fi), false, .darwin_x86_64, .{});
+        defer darwin_cc.deinit();
+        var linux_cc = try compileCode(alloc, mod, false, @intCast(fi), false, .linux_x86_64, .{ .x86_cet_ibt = true });
+        defer linux_cc.deinit();
+        var win_cc = try compileCode(alloc, mod, false, @intCast(fi), false, .windows_x86_64, .{});
+        defer win_cc.deinit();
+
+        try darwin_cc.envelope().verify();
+        try linux_cc.envelope().verify();
+        try win_cc.envelope().verify();
+        // Count `movabs r11, imm64` (`49 bb`) instructions: SysV hoists repeated
+        // loop constants ONCE into `xmm12..xmm15` in the prologue, whereas Win64
+        // must re-materialize them at every use in the loop body.
+        var darwin_movabs: usize = 0;
+        var win_movabs: usize = 0;
+        var j: usize = 0;
+        while (j + 1 < darwin_cc.code.len) : (j += 1) {
+            if (darwin_cc.code[j] == 0x49 and darwin_cc.code[j + 1] == 0xbb) darwin_movabs += 1;
+        }
+        j = 0;
+        while (j + 1 < win_cc.code.len) : (j += 1) {
+            if (win_cc.code[j] == 0x49 and win_cc.code[j + 1] == 0xbb) win_movabs += 1;
+        }
+        if (fi == 0) {
+            // f0 has 2 distinct f64 constants used 4 times total: SysV loads each
+            // once in prologue (2 movabs), Win64 loads all 4 times in loop body (4 movabs).
+            try std.testing.expectEqual(@as(usize, 2), darwin_movabs);
+            try std.testing.expectEqual(@as(usize, 4), win_movabs);
+        } else {
+            // f1 has 1 splatted f32x4 constant used 3 times: SysV loads once in
+            // prologue (1 movabs), Win64 loads 3 times in loop body (3 movabs).
+            try std.testing.expectEqual(@as(usize, 1), darwin_movabs);
+            try std.testing.expectEqual(@as(usize, 3), win_movabs);
+            try std.testing.expect(darwin_cc.code.len < win_cc.code.len);
         }
     }
 }

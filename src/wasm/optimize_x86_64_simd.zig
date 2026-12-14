@@ -37,6 +37,30 @@ inline fn regBit(r: Reg) u16 {
     return @as(u16, 1) << @intFromEnum(r);
 }
 
+/// Replicate a scalar constant `raw` into the exact 128-bit vector produced by
+/// `op`, or `null` if `op` is not a splat opcode (#489 / #1226).
+pub fn splatBitsForSimdOp(op: simd.Op, raw: u64) ?u128 {
+    return switch (op) {
+        .i8x16_splat => blk: {
+            const b: u128 = @as(u8, @truncate(raw));
+            break :blk b * 0x0101_0101_0101_0101_0101_0101_0101_0101;
+        },
+        .i16x8_splat => blk: {
+            const h: u128 = @as(u16, @truncate(raw));
+            break :blk h * 0x0001_0001_0001_0001_0001_0001_0001_0001;
+        },
+        .i32x4_splat, .f32x4_splat => blk: {
+            const w: u128 = @as(u32, @truncate(raw));
+            break :blk w * 0x0000_0001_0000_0001_0000_0001_0000_0001;
+        },
+        .i64x2_splat, .f64x2_splat => blk: {
+            const d: u128 = raw;
+            break :blk d | (d << 64);
+        },
+        else => null,
+    };
+}
+
 /// Materialize a 128-bit immediate into `dst` using only `temp_gpr` (`r11`).
 pub fn emitLoadV128Imm(asm_: *Assembler, dst: Xmm, bits: u128) !void {
     if (bits == 0) {
@@ -49,6 +73,11 @@ pub fn emitLoadV128Imm(asm_: *Assembler, dst: Xmm, bits: u128) !void {
     }
     const lo: u64 = @truncate(bits);
     const hi: u64 = @truncate(bits >> 64);
+    if (hi == 0 and lo <= std.math.maxInt(u32)) {
+        try asm_.movImm32(temp_gpr, @intCast(lo));
+        try asm_.movdFromGpr(dst, temp_gpr);
+        return;
+    }
     try asm_.movImm64(temp_gpr, lo);
     try asm_.movqFromGpr(dst, temp_gpr);
     if (hi == lo) {
@@ -134,11 +163,59 @@ pub fn checkSimdEligible(
     }
 }
 
+fn isCommutativeSimdBinary(op: simd.Op) bool {
+    return switch (op) {
+        .v128_and,
+        .v128_or,
+        .v128_xor,
+        .i8x16_add,
+        .i8x16_add_sat_s,
+        .i8x16_add_sat_u,
+        .i8x16_min_s,
+        .i8x16_min_u,
+        .i8x16_max_s,
+        .i8x16_max_u,
+        .i8x16_avgr_u,
+        .i8x16_eq,
+        .i16x8_add,
+        .i16x8_mul,
+        .i16x8_add_sat_s,
+        .i16x8_add_sat_u,
+        .i16x8_min_s,
+        .i16x8_min_u,
+        .i16x8_max_s,
+        .i16x8_max_u,
+        .i16x8_avgr_u,
+        .i16x8_eq,
+        .i32x4_add,
+        .i32x4_mul,
+        .i32x4_min_s,
+        .i32x4_min_u,
+        .i32x4_max_s,
+        .i32x4_max_u,
+        .i32x4_eq,
+        .i32x4_dot_i16x8_s,
+        .i64x2_add,
+        .i64x2_eq,
+        => true,
+        // Note: `f32x4_add`/`f32x4_mul`/`f64x2_add`/`f64x2_mul` are NOT swapped
+        // on x86-64 SSE because NaN payload selection prefers the destination
+        // operand; swapping is reserved for bit-exact integer/bitwise ops.
+        else => false,
+    };
+}
+
 fn emitBinaryV128(c: anytype, op: simd.Op) !void {
-    const rhs_v = c.popVVal();
-    const lhs_v = c.popVVal();
+    var rhs_v = c.popVVal();
+    var lhs_v = c.popVVal();
+    if (isCommutativeSimdBinary(op) and lhs_v == .const_v128 and rhs_v == .v128_xmm) {
+        const tmp = lhs_v;
+        lhs_v = rhs_v;
+        rhs_v = tmp;
+    }
     const lhs = try c.materializeV128(lhs_v, 0);
-    const rhs = try c.materializeV128(rhs_v, xmmBit(lhs));
+    const rhs_r = try c.readV128(rhs_v, xmmBit(lhs));
+    const rhs = rhs_r.reg;
     switch (op) {
         .v128_and => try c.asm_.pand(lhs, rhs),
         .v128_or => try c.asm_.por(lhs, rhs),
@@ -194,7 +271,7 @@ fn emitBinaryV128(c: anytype, op: simd.Op) !void {
         .f64x2_div => try c.asm_.divpd(lhs, rhs),
         else => unreachable,
     }
-    c.releaseXmm(rhs);
+    if (rhs_r.owned) c.releaseXmm(rhs);
     try c.vstack.append(c.allocator, .{ .v128_xmm = lhs });
 }
 
@@ -231,8 +308,9 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
             const val = c.popVVal();
             const addr = c.popVVal();
             const mb = try c.emitMemBoundsCheck(addr, instr.imm.simd_memarg.memarg, 16, 0);
-            try c.loadV128IntoExactXmm(val, temp_xmm);
-            try c.asm_.storeDqu(mb.mem, temp_xmm);
+            const vr = try c.readV128(val, 0);
+            try c.asm_.storeDqu(mb.mem, vr.reg);
+            if (vr.owned) c.releaseXmm(vr.reg);
             if (mb.ea) |ea| c.releaseGpr(ea);
             if (mb.base_reg) |br| c.releaseGpr(br);
         },
@@ -420,9 +498,13 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
             try c.vstack.append(c.allocator, .{ .v128_xmm = x });
         },
 
-        // ---- Register-allocated splats ------------------------------------
+        // ---- Register-allocated splats (constant-folding scalar constants) --
         .i8x16_splat => {
             const v = c.popVVal();
+            if (v == .const_i32) {
+                try c.vstack.append(c.allocator, .{ .const_v128 = splatBitsForSimdOp(.i8x16_splat, @as(u32, @bitCast(v.const_i32))).? });
+                return;
+            }
             const r = try c.readGpr(v, 0);
             const dst = try c.allocXmm();
             try c.asm_.movdFromGpr(dst, r.reg);
@@ -433,6 +515,10 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
         },
         .i16x8_splat => {
             const v = c.popVVal();
+            if (v == .const_i32) {
+                try c.vstack.append(c.allocator, .{ .const_v128 = splatBitsForSimdOp(.i16x8_splat, @as(u32, @bitCast(v.const_i32))).? });
+                return;
+            }
             const r = try c.readGpr(v, 0);
             const dst = try c.allocXmm();
             try c.asm_.movdFromGpr(dst, r.reg);
@@ -443,6 +529,10 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
         },
         .i32x4_splat => {
             const v = c.popVVal();
+            if (v == .const_i32) {
+                try c.vstack.append(c.allocator, .{ .const_v128 = splatBitsForSimdOp(.i32x4_splat, @as(u32, @bitCast(v.const_i32))).? });
+                return;
+            }
             const r = try c.readGpr(v, 0);
             const dst = try c.allocXmm();
             try c.asm_.movdFromGpr(dst, r.reg);
@@ -452,6 +542,10 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
         },
         .i64x2_splat => {
             const v = c.popVVal();
+            if (v == .const_i64) {
+                try c.vstack.append(c.allocator, .{ .const_v128 = splatBitsForSimdOp(.i64x2_splat, @bitCast(v.const_i64)).? });
+                return;
+            }
             const r = try c.readGpr(v, 0);
             const dst = try c.allocXmm();
             try c.asm_.movqFromGpr(dst, r.reg);
@@ -461,12 +555,20 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
         },
         .f32x4_splat => {
             const v = c.popVVal();
+            if (v == .const_f32) {
+                try c.vstack.append(c.allocator, .{ .const_v128 = splatBitsForSimdOp(.f32x4_splat, v.const_f32).? });
+                return;
+            }
             const dst = try c.materializeXmm(v, false, 0);
             try c.asm_.pshufd(dst, dst, 0);
             try c.vstack.append(c.allocator, .{ .v128_xmm = dst });
         },
         .f64x2_splat => {
             const v = c.popVVal();
+            if (v == .const_f64) {
+                try c.vstack.append(c.allocator, .{ .const_v128 = splatBitsForSimdOp(.f64x2_splat, v.const_f64).? });
+                return;
+            }
             const dst = try c.materializeXmm(v, true, 0);
             try c.asm_.punpcklqdq(dst, dst);
             try c.vstack.append(c.allocator, .{ .v128_xmm = dst });
