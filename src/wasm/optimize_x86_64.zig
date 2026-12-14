@@ -6002,3 +6002,169 @@ test "wasm optimize_x86_64: SysV leaf f64/v128 local pinning into xmm8..xmm11 el
         try std.testing.expect(darwin_cc.code.len > 0 and linux_cc.code.len > 0);
     }
 }
+
+test "wasm optimize_x86_64: zero-spill XMM lowering for extended loads, shifts, comparisons, rounding, swizzle, narrow/widen, and fused all_true (#488 / #1245)" {
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const aot = @import("aot.zig");
+    const alloc = std.testing.allocator;
+    const H = struct {
+        fn appendSec(w: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, id: u8, payload: []const u8) !void {
+            try w.append(a, id);
+            var v = payload.len;
+            while (true) {
+                var byte: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) byte |= 0x80;
+                try w.append(a, byte);
+                if (v == 0) break;
+            }
+            try w.appendSlice(a, payload);
+        }
+        fn emitUleb(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, val: u32) !void {
+            var v = val;
+            while (true) {
+                var byte: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) byte |= 0x80;
+                try out.append(a, byte);
+                if (v == 0) break;
+            }
+        }
+        fn emitSimd(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, simd_op: u32) !void {
+            try out.append(a, 0xfd);
+            try emitUleb(out, a, simd_op);
+        }
+    };
+
+    var wasm: std.ArrayListUnmanaged(u8) = .empty;
+    defer wasm.deinit(alloc);
+    try wasm.appendSlice(alloc, "\x00asm\x01\x00\x00\x00");
+    // Type 0: (i32, i32) -> i32
+    try H.appendSec(&wasm, alloc, 1, &.{ 1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f });
+    // 2 functions of type 0
+    try H.appendSec(&wasm, alloc, 3, &.{ 2, 0, 0 });
+    // Memory 0: 1 page
+    try H.appendSec(&wasm, alloc, 5, &.{ 1, 0x00, 1 });
+
+    // Func 0: Integer SIMD pipeline — v128.load8x8_s, i16x8.abs, i16x8.neg,
+    // i16x8.shl (const 3), i16x8.shr_s (dynamic local 1), i16x8.lt_s, i16x8.ne,
+    // i8x16.narrow_i16x8_s, i8x16.swizzle, i8x16.relaxed_swizzle, i8x16.replace_lane,
+    // i8x16.all_true -> br_if, i8x16.extract_lane_u.
+    var f0: std.ArrayListUnmanaged(u8) = .empty;
+    defer f0.deinit(alloc);
+    try f0.append(alloc, 0); // 0 extra locals
+    // block $done (result i32)
+    try f0.appendSlice(alloc, &.{ 0x02, 0x7f });
+    try f0.appendSlice(alloc, &.{ 0x20, 0 }); // local.get 0 (addr)
+    try H.emitSimd(&f0, alloc, 1); // v128.load8x8_s
+    try f0.appendSlice(alloc, &.{ 0, 0 }); // align=0, offset=0
+    try H.emitSimd(&f0, alloc, 128); // i16x8.abs
+    try H.emitSimd(&f0, alloc, 129); // i16x8.neg
+    try f0.appendSlice(alloc, &.{ 0x41, 3 }); // i32.const 3
+    try H.emitSimd(&f0, alloc, 139); // i16x8.shl (const imm!)
+    try f0.appendSlice(alloc, &.{ 0x20, 1 }); // local.get 1 (dynamic shift)
+    try H.emitSimd(&f0, alloc, 140); // i16x8.shr_s (dynamic!)
+    try f0.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f0, alloc, 2); // v128.load8x8_u
+    try f0.appendSlice(alloc, &.{ 0, 8 });
+    try H.emitSimd(&f0, alloc, 47); // i16x8.lt_s
+    try f0.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f0, alloc, 1); // v128.load8x8_s
+    try f0.appendSlice(alloc, &.{ 0, 16 });
+    try H.emitSimd(&f0, alloc, 101); // i8x16.narrow_i16x8_s
+    try f0.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f0, alloc, 0); // v128.load
+    try f0.appendSlice(alloc, &.{ 0, 32 });
+    try H.emitSimd(&f0, alloc, 14); // i8x16.swizzle
+    try f0.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f0, alloc, 0); // v128.load
+    try f0.appendSlice(alloc, &.{ 0, 48 });
+    try H.emitSimd(&f0, alloc, 0x100); // i8x16.relaxed_swizzle
+    try f0.appendSlice(alloc, &.{ 0x20, 1 });
+    try H.emitSimd(&f0, alloc, 23); // i8x16.replace_lane 2
+    try f0.append(alloc, 2);
+    try H.emitSimd(&f0, alloc, 22); // i8x16.extract_lane_u 2
+    try f0.append(alloc, 2);
+    // Fused all_true + br_if
+    try f0.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f0, alloc, 0);
+    try f0.appendSlice(alloc, &.{ 0, 0 });
+    try H.emitSimd(&f0, alloc, 99); // i8x16.all_true
+    try f0.appendSlice(alloc, &.{ 0x0d, 0 }); // br_if 0
+    try f0.append(alloc, 0x0b); // end block
+    try f0.append(alloc, 0x0b); // end func
+
+    // Func 1: Float & widen/convert SIMD pipeline — v128.load16x4_s, i32x4.extend_low_i16x8_s,
+    // f32x4.convert_i32x4_s, f32x4.abs, f32x4.neg, f32x4.ceil, f32x4.floor, f32x4.trunc,
+    // f32x4.nearest, f32x4.pmin, f32x4.pmax, f32x4.lt, f32x4.ge, f64x2.promote_low_f32x4,
+    // f64x2.ceil, f64x2.relaxed_max, f32x4.demote_f64x2_zero, i32x4.extract_lane 0.
+    var f1: std.ArrayListUnmanaged(u8) = .empty;
+    defer f1.deinit(alloc);
+    try f1.append(alloc, 0);
+    try f1.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f1, alloc, 3); // v128.load16x4_s
+    try f1.appendSlice(alloc, &.{ 0, 0 });
+    try H.emitSimd(&f1, alloc, 250); // f32x4.convert_i32x4_s
+    try H.emitSimd(&f1, alloc, 224); // f32x4.abs
+    try H.emitSimd(&f1, alloc, 225); // f32x4.neg
+    try H.emitSimd(&f1, alloc, 103); // f32x4.ceil
+    try H.emitSimd(&f1, alloc, 104); // f32x4.floor
+    try H.emitSimd(&f1, alloc, 105); // f32x4.trunc
+    try H.emitSimd(&f1, alloc, 106); // f32x4.nearest
+    try f1.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f1, alloc, 0);
+    try f1.appendSlice(alloc, &.{ 0, 16 });
+    try H.emitSimd(&f1, alloc, 234); // f32x4.pmin
+    try f1.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f1, alloc, 0);
+    try f1.appendSlice(alloc, &.{ 0, 32 });
+    try H.emitSimd(&f1, alloc, 235); // f32x4.pmax
+    try H.emitSimd(&f1, alloc, 95); // f64x2.promote_low_f32x4
+    try H.emitSimd(&f1, alloc, 116); // f64x2.ceil
+    try f1.appendSlice(alloc, &.{ 0x20, 0 });
+    try H.emitSimd(&f1, alloc, 0);
+    try f1.appendSlice(alloc, &.{ 0, 48 });
+    try H.emitSimd(&f1, alloc, 0x10e); // f64x2.relaxed_max
+    try H.emitSimd(&f1, alloc, 94); // f32x4.demote_f64x2_zero
+    try H.emitSimd(&f1, alloc, 27); // i32x4.extract_lane 0
+    try f1.append(alloc, 0);
+    try f1.append(alloc, 0x0b);
+
+    var cs: std.ArrayListUnmanaged(u8) = .empty;
+    defer cs.deinit(alloc);
+    try cs.append(alloc, 2);
+    for ([_][]const u8{ f0.items, f1.items }) |b| {
+        try H.emitUleb(&cs, alloc, @intCast(b.len));
+        try cs.appendSlice(alloc, b);
+    }
+    try H.appendSec(&wasm, alloc, 10, cs.items);
+
+    var diag = types.Diagnostic{};
+    const mod = try decode.decodeWithFeatures(alloc, wasm.items, .{ .fixed_width_simd = true, .relaxed_simd = true }, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    for (0..2) |fi| {
+        for ([_]backend_contract.TargetAbi{ .linux_x86_64, .darwin_x86_64, .windows_x86_64 }) |abi| {
+            var cc = try compileCode(alloc, mod, true, @intCast(fi), false, abi, .{
+                .x86_cet_ibt = abi == .linux_x86_64,
+            });
+            defer cc.deinit();
+            try cc.envelope().verify();
+            try std.testing.expect(cc.code.len > 32);
+            if (abi == .linux_x86_64) {
+                try std.testing.expectEqualSlices(u8, &.{ 0xf3, 0x0f, 0x1e, 0xfa }, cc.code[0..4]);
+            }
+        }
+    }
+
+    // Verify deterministic ZJSB AOT compilation across all 3 ABIs!
+    for ([_]backend_contract.TargetAbi{ .linux_x86_64, .darwin_x86_64, .windows_x86_64 }) |abi| {
+        const z1 = try aot.compileModule(alloc, mod, .{ .target_abi = abi, .enable_optimize = true });
+        defer alloc.free(z1);
+        const z2 = try aot.compileModule(alloc, mod, .{ .target_abi = abi, .enable_optimize = true });
+        defer alloc.free(z2);
+        try std.testing.expectEqualSlices(u8, z1, z2);
+    }
+}

@@ -269,6 +269,130 @@ fn emitBinaryV128(c: anytype, op: simd.Op) !void {
         .f64x2_sub => try c.asm_.subpd(lhs, rhs),
         .f64x2_mul => try c.asm_.mulpd(lhs, rhs),
         .f64x2_div => try c.asm_.divpd(lhs, rhs),
+        // Inverted / swapped integer comparisons in virtual-stack XMMs (#488 / #1245)
+        .i8x16_ne => {
+            try c.asm_.pcmpeqb(lhs, rhs);
+            try c.asm_.pcmpeqd(temp_xmm, temp_xmm);
+            try c.asm_.pxor(lhs, temp_xmm);
+        },
+        .i16x8_ne => {
+            try c.asm_.pcmpeqw(lhs, rhs);
+            try c.asm_.pcmpeqd(temp_xmm, temp_xmm);
+            try c.asm_.pxor(lhs, temp_xmm);
+        },
+        .i32x4_ne => {
+            try c.asm_.pcmpeqd(lhs, rhs);
+            try c.asm_.pcmpeqd(temp_xmm, temp_xmm);
+            try c.asm_.pxor(lhs, temp_xmm);
+        },
+        .i64x2_ne => {
+            try c.asm_.pcmpeqq(lhs, rhs);
+            try c.asm_.pcmpeqd(temp_xmm, temp_xmm);
+            try c.asm_.pxor(lhs, temp_xmm);
+        },
+        .i8x16_lt_s => {
+            try c.asm_.movdqa(temp_xmm, rhs);
+            try c.asm_.pcmpgtb(temp_xmm, lhs);
+            try c.asm_.movdqa(lhs, temp_xmm);
+        },
+        .i16x8_lt_s => {
+            try c.asm_.movdqa(temp_xmm, rhs);
+            try c.asm_.pcmpgtw(temp_xmm, lhs);
+            try c.asm_.movdqa(lhs, temp_xmm);
+        },
+        .i32x4_lt_s => {
+            try c.asm_.movdqa(temp_xmm, rhs);
+            try c.asm_.pcmpgtd(temp_xmm, lhs);
+            try c.asm_.movdqa(lhs, temp_xmm);
+        },
+        .i64x2_lt_s => {
+            try c.asm_.movdqa(temp_xmm, rhs);
+            try c.asm_.pcmpgtq(temp_xmm, lhs);
+            try c.asm_.movdqa(lhs, temp_xmm);
+        },
+        .i8x16_le_s => {
+            try c.asm_.pcmpgtb(lhs, rhs);
+            try c.asm_.pcmpeqd(temp_xmm, temp_xmm);
+            try c.asm_.pxor(lhs, temp_xmm);
+        },
+        .i16x8_le_s => {
+            try c.asm_.pcmpgtw(lhs, rhs);
+            try c.asm_.pcmpeqd(temp_xmm, temp_xmm);
+            try c.asm_.pxor(lhs, temp_xmm);
+        },
+        .i32x4_le_s => {
+            try c.asm_.pcmpgtd(lhs, rhs);
+            try c.asm_.pcmpeqd(temp_xmm, temp_xmm);
+            try c.asm_.pxor(lhs, temp_xmm);
+        },
+        .i64x2_le_s => {
+            try c.asm_.pcmpgtq(lhs, rhs);
+            try c.asm_.pcmpeqd(temp_xmm, temp_xmm);
+            try c.asm_.pxor(lhs, temp_xmm);
+        },
+        .i8x16_ge_s => {
+            try c.asm_.movdqa(temp_xmm, rhs);
+            try c.asm_.pcmpgtb(temp_xmm, lhs);
+            try c.asm_.pcmpeqd(lhs, lhs);
+            try c.asm_.pxor(lhs, temp_xmm);
+        },
+        .i16x8_ge_s => {
+            try c.asm_.movdqa(temp_xmm, rhs);
+            try c.asm_.pcmpgtw(temp_xmm, lhs);
+            try c.asm_.pcmpeqd(lhs, lhs);
+            try c.asm_.pxor(lhs, temp_xmm);
+        },
+        .i32x4_ge_s => {
+            try c.asm_.movdqa(temp_xmm, rhs);
+            try c.asm_.pcmpgtd(temp_xmm, lhs);
+            try c.asm_.pcmpeqd(lhs, lhs);
+            try c.asm_.pxor(lhs, temp_xmm);
+        },
+        .i64x2_ge_s => {
+            try c.asm_.movdqa(temp_xmm, rhs);
+            try c.asm_.pcmpgtq(temp_xmm, lhs);
+            try c.asm_.pcmpeqd(lhs, lhs);
+            try c.asm_.pxor(lhs, temp_xmm);
+        },
+        // Packed float comparisons & relaxed min/max
+        .f32x4_eq => try c.asm_.cmpps(lhs, rhs, 0),
+        .f32x4_lt => try c.asm_.cmpps(lhs, rhs, 1),
+        .f32x4_le => try c.asm_.cmpps(lhs, rhs, 2),
+        .f32x4_ne => try c.asm_.cmpps(lhs, rhs, 4),
+        .f32x4_gt => {
+            try c.asm_.movdqa(temp_xmm, rhs);
+            try c.asm_.cmpps(temp_xmm, lhs, 1);
+            try c.asm_.movdqa(lhs, temp_xmm);
+        },
+        .f32x4_ge => {
+            try c.asm_.movdqa(temp_xmm, rhs);
+            try c.asm_.cmpps(temp_xmm, lhs, 2);
+            try c.asm_.movdqa(lhs, temp_xmm);
+        },
+        .f64x2_eq => try c.asm_.cmppd(lhs, rhs, 0),
+        .f64x2_lt => try c.asm_.cmppd(lhs, rhs, 1),
+        .f64x2_le => try c.asm_.cmppd(lhs, rhs, 2),
+        .f64x2_ne => try c.asm_.cmppd(lhs, rhs, 4),
+        .f64x2_gt => {
+            try c.asm_.movdqa(temp_xmm, rhs);
+            try c.asm_.cmppd(temp_xmm, lhs, 1);
+            try c.asm_.movdqa(lhs, temp_xmm);
+        },
+        .f64x2_ge => {
+            try c.asm_.movdqa(temp_xmm, rhs);
+            try c.asm_.cmppd(temp_xmm, lhs, 2);
+            try c.asm_.movdqa(lhs, temp_xmm);
+        },
+        .f32x4_relaxed_min => try c.asm_.minps(lhs, rhs),
+        .f32x4_relaxed_max => try c.asm_.maxps(lhs, rhs),
+        .f64x2_relaxed_min => try c.asm_.minpd(lhs, rhs),
+        .f64x2_relaxed_max => try c.asm_.maxpd(lhs, rhs),
+        // Narrowing & relaxed swizzle
+        .i8x16_narrow_i16x8_s => try c.asm_.packsswb(lhs, rhs),
+        .i8x16_narrow_i16x8_u => try c.asm_.packuswb(lhs, rhs),
+        .i16x8_narrow_i32x4_s => try c.asm_.packssdw(lhs, rhs),
+        .i16x8_narrow_i32x4_u => try c.asm_.packusdw(lhs, rhs),
+        .i8x16_relaxed_swizzle => try c.asm_.pshufb(lhs, rhs),
         else => unreachable,
     }
     if (rhs_r.owned) c.releaseXmm(rhs);
@@ -380,6 +504,31 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
             try c.asm_.punpcklqdq(dst, dst);
             try c.vstack.append(c.allocator, .{ .v128_xmm = dst });
         },
+        .v128_load8x8_s,
+        .v128_load8x8_u,
+        .v128_load16x4_s,
+        .v128_load16x4_u,
+        .v128_load32x2_s,
+        .v128_load32x2_u,
+        => {
+            const addr = c.popVVal();
+            const mb = try c.emitMemBoundsCheck(addr, instr.imm.simd_memarg.memarg, 8, 0);
+            try c.asm_.load64(temp_gpr, mb.mem);
+            if (mb.ea) |ea| c.releaseGpr(ea);
+            if (mb.base_reg) |br| c.releaseGpr(br);
+            const dst = try c.allocXmm();
+            try c.asm_.movqFromGpr(dst, temp_gpr);
+            switch (op) {
+                .v128_load8x8_s => try c.asm_.pmovsxbw(dst, dst),
+                .v128_load8x8_u => try c.asm_.pmovzxbw(dst, dst),
+                .v128_load16x4_s => try c.asm_.pmovsxwd(dst, dst),
+                .v128_load16x4_u => try c.asm_.pmovzxwd(dst, dst),
+                .v128_load32x2_s => try c.asm_.pmovsxdq(dst, dst),
+                .v128_load32x2_u => try c.asm_.pmovzxdq(dst, dst),
+                else => unreachable,
+            }
+            try c.vstack.append(c.allocator, .{ .v128_xmm = dst });
+        },
 
         // ---- Register-allocated bitwise & select ops ----------------------
         .v128_not => {
@@ -483,19 +632,278 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
         .f64x2_sub,
         .f64x2_mul,
         .f64x2_div,
+        .i8x16_ne,
+        .i16x8_ne,
+        .i32x4_ne,
+        .i64x2_ne,
+        .i8x16_lt_s,
+        .i16x8_lt_s,
+        .i32x4_lt_s,
+        .i64x2_lt_s,
+        .i8x16_le_s,
+        .i16x8_le_s,
+        .i32x4_le_s,
+        .i64x2_le_s,
+        .i8x16_ge_s,
+        .i16x8_ge_s,
+        .i32x4_ge_s,
+        .i64x2_ge_s,
+        .f32x4_eq,
+        .f32x4_lt,
+        .f32x4_le,
+        .f32x4_ne,
+        .f32x4_gt,
+        .f32x4_ge,
+        .f64x2_eq,
+        .f64x2_lt,
+        .f64x2_le,
+        .f64x2_ne,
+        .f64x2_gt,
+        .f64x2_ge,
+        .f32x4_relaxed_min,
+        .f32x4_relaxed_max,
+        .f64x2_relaxed_min,
+        .f64x2_relaxed_max,
+        .i8x16_narrow_i16x8_s,
+        .i8x16_narrow_i16x8_u,
+        .i16x8_narrow_i32x4_s,
+        .i16x8_narrow_i32x4_u,
+        .i8x16_relaxed_swizzle,
         => try emitBinaryV128(c, op),
 
-        .f32x4_sqrt => {
+        // Wasm pmin(a,b) = (b < a) ? b : a == x86 MINP{S,D}(b, a);
+        // Wasm pmax(a,b) = (a < b) ? b : a == x86 MAXP{S,D}(b, a).
+        .f32x4_pmin, .f32x4_pmax, .f64x2_pmin, .f64x2_pmax => {
+            const rhs_v = c.popVVal();
+            const lhs_v = c.popVVal();
+            const b = try c.materializeV128(rhs_v, 0);
+            const a_r = try c.readV128(lhs_v, xmmBit(b));
+            switch (op) {
+                .f32x4_pmin => try c.asm_.minps(b, a_r.reg),
+                .f32x4_pmax => try c.asm_.maxps(b, a_r.reg),
+                .f64x2_pmin => try c.asm_.minpd(b, a_r.reg),
+                .f64x2_pmax => try c.asm_.maxpd(b, a_r.reg),
+                else => unreachable,
+            }
+            if (a_r.owned) c.releaseXmm(a_r.reg);
+            try c.vstack.append(c.allocator, .{ .v128_xmm = b });
+        },
+
+        .i8x16_swizzle => {
+            const idx_v = c.popVVal();
+            const val_v = c.popVVal();
+            const idx = try c.materializeV128(idx_v, 0);
+            const val = try c.materializeV128(val_v, xmmBit(idx));
+            // Saturating unsigned add of 0x70 turns 16..255 into 0x80..0xFF (zeroed by PSHUFB)
+            // while preserving low 4 bits of 0..15 unchanged (0x70..0x7F).
+            try emitLoadV128Imm(&c.asm_, temp_xmm, 0x7070_7070_7070_7070_7070_7070_7070_7070);
+            try c.asm_.paddusb(idx, temp_xmm);
+            try c.asm_.pshufb(val, idx);
+            c.releaseXmm(idx);
+            try c.vstack.append(c.allocator, .{ .v128_xmm = val });
+        },
+
+        // ---- Register-allocated integer/float unary, rounding, widen, convert --
+        .i8x16_abs,
+        .i16x8_abs,
+        .i32x4_abs,
+        .i8x16_neg,
+        .i16x8_neg,
+        .i32x4_neg,
+        .i64x2_neg,
+        .f32x4_abs,
+        .f32x4_neg,
+        .f64x2_abs,
+        .f64x2_neg,
+        .f32x4_sqrt,
+        .f64x2_sqrt,
+        .f32x4_ceil,
+        .f32x4_floor,
+        .f32x4_trunc,
+        .f32x4_nearest,
+        .f64x2_ceil,
+        .f64x2_floor,
+        .f64x2_trunc,
+        .f64x2_nearest,
+        .i16x8_extend_low_i8x16_s,
+        .i16x8_extend_low_i8x16_u,
+        .i16x8_extend_high_i8x16_s,
+        .i16x8_extend_high_i8x16_u,
+        .i32x4_extend_low_i16x8_s,
+        .i32x4_extend_low_i16x8_u,
+        .i32x4_extend_high_i16x8_s,
+        .i32x4_extend_high_i16x8_u,
+        .i64x2_extend_low_i32x4_s,
+        .i64x2_extend_low_i32x4_u,
+        .i64x2_extend_high_i32x4_s,
+        .i64x2_extend_high_i32x4_u,
+        .f32x4_convert_i32x4_s,
+        .f64x2_convert_low_i32x4_s,
+        .f64x2_promote_low_f32x4,
+        .f32x4_demote_f64x2_zero,
+        => {
             const v = c.popVVal();
             const x = try c.materializeV128(v, 0);
-            try c.asm_.sqrtps(x, x);
+            switch (op) {
+                .i8x16_abs => try c.asm_.pabsb(x, x),
+                .i16x8_abs => try c.asm_.pabsw(x, x),
+                .i32x4_abs => try c.asm_.pabsd(x, x),
+                .i8x16_neg => {
+                    try c.asm_.pxor(temp_xmm, temp_xmm);
+                    try c.asm_.psubb(temp_xmm, x);
+                    try c.asm_.movdqa(x, temp_xmm);
+                },
+                .i16x8_neg => {
+                    try c.asm_.pxor(temp_xmm, temp_xmm);
+                    try c.asm_.psubw(temp_xmm, x);
+                    try c.asm_.movdqa(x, temp_xmm);
+                },
+                .i32x4_neg => {
+                    try c.asm_.pxor(temp_xmm, temp_xmm);
+                    try c.asm_.psubd(temp_xmm, x);
+                    try c.asm_.movdqa(x, temp_xmm);
+                },
+                .i64x2_neg => {
+                    try c.asm_.pxor(temp_xmm, temp_xmm);
+                    try c.asm_.psubq(temp_xmm, x);
+                    try c.asm_.movdqa(x, temp_xmm);
+                },
+                .f32x4_abs => {
+                    try emitLoadV128Imm(&c.asm_, temp_xmm, 0x7fff_ffff_7fff_ffff_7fff_ffff_7fff_ffff);
+                    try c.asm_.pand(x, temp_xmm);
+                },
+                .f32x4_neg => {
+                    try emitLoadV128Imm(&c.asm_, temp_xmm, 0x8000_0000_8000_0000_8000_0000_8000_0000);
+                    try c.asm_.pxor(x, temp_xmm);
+                },
+                .f64x2_abs => {
+                    try emitLoadV128Imm(&c.asm_, temp_xmm, 0x7fff_ffff_ffff_ffff_7fff_ffff_ffff_ffff);
+                    try c.asm_.pand(x, temp_xmm);
+                },
+                .f64x2_neg => {
+                    try emitLoadV128Imm(&c.asm_, temp_xmm, 0x8000_0000_0000_0000_8000_0000_0000_0000);
+                    try c.asm_.pxor(x, temp_xmm);
+                },
+                .f32x4_sqrt => try c.asm_.sqrtps(x, x),
+                .f64x2_sqrt => try c.asm_.sqrtpd(x, x),
+                .f32x4_ceil => try c.asm_.roundps(x, x, .ceil),
+                .f32x4_floor => try c.asm_.roundps(x, x, .floor),
+                .f32x4_trunc => try c.asm_.roundps(x, x, .trunc),
+                .f32x4_nearest => try c.asm_.roundps(x, x, .nearest),
+                .f64x2_ceil => try c.asm_.roundpd(x, x, .ceil),
+                .f64x2_floor => try c.asm_.roundpd(x, x, .floor),
+                .f64x2_trunc => try c.asm_.roundpd(x, x, .trunc),
+                .f64x2_nearest => try c.asm_.roundpd(x, x, .nearest),
+                .i16x8_extend_low_i8x16_s => try c.asm_.pmovsxbw(x, x),
+                .i16x8_extend_low_i8x16_u => try c.asm_.pmovzxbw(x, x),
+                .i16x8_extend_high_i8x16_s => {
+                    try c.asm_.psrldqImm(x, 8);
+                    try c.asm_.pmovsxbw(x, x);
+                },
+                .i16x8_extend_high_i8x16_u => {
+                    try c.asm_.psrldqImm(x, 8);
+                    try c.asm_.pmovzxbw(x, x);
+                },
+                .i32x4_extend_low_i16x8_s => try c.asm_.pmovsxwd(x, x),
+                .i32x4_extend_low_i16x8_u => try c.asm_.pmovzxwd(x, x),
+                .i32x4_extend_high_i16x8_s => {
+                    try c.asm_.psrldqImm(x, 8);
+                    try c.asm_.pmovsxwd(x, x);
+                },
+                .i32x4_extend_high_i16x8_u => {
+                    try c.asm_.psrldqImm(x, 8);
+                    try c.asm_.pmovzxwd(x, x);
+                },
+                .i64x2_extend_low_i32x4_s => try c.asm_.pmovsxdq(x, x),
+                .i64x2_extend_low_i32x4_u => try c.asm_.pmovzxdq(x, x),
+                .i64x2_extend_high_i32x4_s => {
+                    try c.asm_.psrldqImm(x, 8);
+                    try c.asm_.pmovsxdq(x, x);
+                },
+                .i64x2_extend_high_i32x4_u => {
+                    try c.asm_.psrldqImm(x, 8);
+                    try c.asm_.pmovzxdq(x, x);
+                },
+                .f32x4_convert_i32x4_s => try c.asm_.cvtdq2ps(x, x),
+                .f64x2_convert_low_i32x4_s => try c.asm_.cvtdq2pd(x, x),
+                .f64x2_promote_low_f32x4 => try c.asm_.cvtps2pd(x, x),
+                .f32x4_demote_f64x2_zero => try c.asm_.cvtpd2ps(x, x),
+                else => unreachable,
+            }
             try c.vstack.append(c.allocator, .{ .v128_xmm = x });
         },
-        .f64x2_sqrt => {
-            const v = c.popVVal();
-            const x = try c.materializeV128(v, 0);
-            try c.asm_.sqrtpd(x, x);
+
+        // ---- Register-allocated immediate & dynamic vector shifts ---------
+        .i16x8_shl,
+        .i16x8_shr_s,
+        .i16x8_shr_u,
+        .i32x4_shl,
+        .i32x4_shr_s,
+        .i32x4_shr_u,
+        .i64x2_shl,
+        .i64x2_shr_u,
+        => {
+            const cnt_v = c.popVVal();
+            const vec_v = c.popVVal();
+            const x = try c.materializeV128(vec_v, 0);
+            const mask: u8 = switch (op) {
+                .i16x8_shl, .i16x8_shr_s, .i16x8_shr_u => 15,
+                .i32x4_shl, .i32x4_shr_s, .i32x4_shr_u => 31,
+                .i64x2_shl, .i64x2_shr_u => 63,
+                else => unreachable,
+            };
+            if (cnt_v == .const_i32) {
+                const shift: u8 = @as(u8, @truncate(@as(u32, @bitCast(cnt_v.const_i32)))) & mask;
+                if (shift != 0) {
+                    switch (op) {
+                        .i16x8_shl => try c.asm_.psllwImm(x, shift),
+                        .i16x8_shr_s => try c.asm_.psrawImm(x, shift),
+                        .i16x8_shr_u => try c.asm_.psrlwImm(x, shift),
+                        .i32x4_shl => try c.asm_.pslldImm(x, shift),
+                        .i32x4_shr_s => try c.asm_.psradImm(x, shift),
+                        .i32x4_shr_u => try c.asm_.psrldImm(x, shift),
+                        .i64x2_shl => try c.asm_.psllqImm(x, shift),
+                        .i64x2_shr_u => try c.asm_.psrlqImm(x, shift),
+                        else => unreachable,
+                    }
+                }
+            } else {
+                const r = try c.readGpr(cnt_v, 0);
+                try c.asm_.movReg32(temp_gpr, r.reg);
+                if (r.owned) c.releaseGpr(r.reg);
+                try c.asm_.aluImm32(.and_, temp_gpr, mask);
+                try c.asm_.movdFromGpr(temp_xmm, temp_gpr);
+                switch (op) {
+                    .i16x8_shl => try c.asm_.psllwReg(x, temp_xmm),
+                    .i16x8_shr_s => try c.asm_.psrawReg(x, temp_xmm),
+                    .i16x8_shr_u => try c.asm_.psrlwReg(x, temp_xmm),
+                    .i32x4_shl => try c.asm_.pslldReg(x, temp_xmm),
+                    .i32x4_shr_s => try c.asm_.psradReg(x, temp_xmm),
+                    .i32x4_shr_u => try c.asm_.psrldReg(x, temp_xmm),
+                    .i64x2_shl => try c.asm_.psllqReg(x, temp_xmm),
+                    .i64x2_shr_u => try c.asm_.psrlqReg(x, temp_xmm),
+                    else => unreachable,
+                }
+            }
             try c.vstack.append(c.allocator, .{ .v128_xmm = x });
+        },
+
+        // ---- Fused `all_true` -> .flags (zero GPR materialization before br_if!) --
+        .i8x16_all_true, .i16x8_all_true, .i32x4_all_true, .i64x2_all_true => {
+            const v = c.popVVal();
+            const xr = try c.readV128(v, 0);
+            try c.materializeFlags();
+            try c.asm_.pxor(temp_xmm, temp_xmm);
+            switch (op) {
+                .i8x16_all_true => try c.asm_.pcmpeqb(temp_xmm, xr.reg),
+                .i16x8_all_true => try c.asm_.pcmpeqw(temp_xmm, xr.reg),
+                .i32x4_all_true => try c.asm_.pcmpeqd(temp_xmm, xr.reg),
+                .i64x2_all_true => try c.asm_.pcmpeqq(temp_xmm, xr.reg),
+                else => unreachable,
+            }
+            try c.asm_.ptest(temp_xmm, temp_xmm);
+            if (xr.owned) c.releaseXmm(xr.reg);
+            try c.vstack.append(c.allocator, .{ .flags = .e });
         },
 
         // ---- Register-allocated splats (constant-folding scalar constants) --
@@ -598,6 +1006,40 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
             try c.asm_.movmskpd(dst, x);
             c.releaseXmm(x);
             try c.vstack.append(c.allocator, .{ .gpr = dst });
+        },
+        .i8x16_extract_lane_u => {
+            const v = c.popVVal();
+            const xr = try c.readV128(v, 0);
+            const dst = try c.allocGpr();
+            try c.asm_.pextrb(dst, xr.reg, instr.imm.simd_lane.lane);
+            if (xr.owned) c.releaseXmm(xr.reg);
+            try c.vstack.append(c.allocator, .{ .gpr = dst });
+        },
+        .i16x8_extract_lane_u => {
+            const v = c.popVVal();
+            const xr = try c.readV128(v, 0);
+            const dst = try c.allocGpr();
+            try c.asm_.pextrw(dst, xr.reg, instr.imm.simd_lane.lane);
+            if (xr.owned) c.releaseXmm(xr.reg);
+            try c.vstack.append(c.allocator, .{ .gpr = dst });
+        },
+        .i8x16_replace_lane => {
+            const scalar_v = c.popVVal();
+            const vec_v = c.popVVal();
+            const x = try c.materializeV128(vec_v, 0);
+            const r = try c.readGpr(scalar_v, 0);
+            try c.asm_.pinsrb(x, r.reg, instr.imm.simd_lane.lane);
+            if (r.owned) c.releaseGpr(r.reg);
+            try c.vstack.append(c.allocator, .{ .v128_xmm = x });
+        },
+        .i16x8_replace_lane => {
+            const scalar_v = c.popVVal();
+            const vec_v = c.popVVal();
+            const x = try c.materializeV128(vec_v, 0);
+            const r = try c.readGpr(scalar_v, 0);
+            try c.asm_.pinsrw(x, r.reg, instr.imm.simd_lane.lane);
+            if (r.owned) c.releaseGpr(r.reg);
+            try c.vstack.append(c.allocator, .{ .v128_xmm = x });
         },
         .i32x4_extract_lane => {
             const v = c.popVVal();
