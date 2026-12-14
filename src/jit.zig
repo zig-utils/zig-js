@@ -12,6 +12,7 @@ const diagnostic_site = @import("diagnostic_site.zig");
 const aarch64 = @import("jit/aarch64.zig");
 pub const bounds_check = @import("jit/bounds_check.zig");
 const code_cache = @import("jit/code_cache.zig");
+pub const compile_queue = @import("jit/compile_queue.zig");
 pub const cost_model = @import("jit/cost_model.zig");
 pub const escape_analysis = @import("jit/escape_analysis.zig");
 const executable_memory = @import("jit/executable_memory.zig");
@@ -23,6 +24,7 @@ pub const optimizer_fuzz = @import("jit/optimizer_fuzz.zig");
 pub const regalloc = @import("jit/regalloc.zig");
 pub const representation = @import("jit/representation.zig");
 pub const scalar_replacement = @import("jit/scalar_replacement.zig");
+pub const tier_policy = @import("jit/tier_policy.zig");
 pub const typed_array_simd = @import("jit/typed_array_simd.zig");
 
 pub const CodeCache = code_cache.CodeCache;
@@ -71,6 +73,7 @@ pub fn gdbJitStats() GdbJitStats {
 test {
     _ = @import("jit/bounds_check.zig");
     _ = @import("jit/code_cache.zig");
+    _ = @import("jit/compile_queue.zig");
     _ = @import("jit/cost_model.zig");
     _ = @import("jit/escape_analysis.zig");
     _ = @import("jit/executable_memory.zig");
@@ -85,6 +88,7 @@ test {
     _ = @import("jit/regalloc.zig");
     _ = @import("jit/representation.zig");
     _ = @import("jit/scalar_replacement.zig");
+    _ = @import("jit/tier_policy.zig");
     _ = @import("jit/typed_array_simd.zig");
 }
 

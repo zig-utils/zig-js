@@ -304,6 +304,134 @@ pub const FunctionProfile = struct {
     }
 };
 
+/// Race-safe atomic function tiering profile for shared-realm no-GIL execution
+/// (#481 / #502 / #470 / #1257). Hot mutator paths (`onEntry`, `onLoopBackedges`)
+/// perform only lock-free atomic updates; background compilation commits are
+/// fenced by `evidence_epoch` so stale artifacts can never promote an invalidated
+/// function.
+pub const SharedFunctionProfile = struct {
+    bytecode_size: u32,
+    current_tier: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(Tier.interpreter)),
+    pinned_max_tier: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(Tier.optimizer)),
+    entries: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    backedges: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    polymorphic_sites: std.atomic.Value(u16) = std.atomic.Value(u16).init(0),
+    deopt_count: std.atomic.Value(u16) = std.atomic.Value(u16).init(0),
+    invalidation_count: std.atomic.Value(u16) = std.atomic.Value(u16).init(0),
+    reject_count: std.atomic.Value(u16) = std.atomic.Value(u16).init(0),
+    consecutive_failures: std.atomic.Value(u16) = std.atomic.Value(u16).init(0),
+    backoff_shift: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+    cooldown_until_heat: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    evidence_epoch: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    last_reason: std.atomic.Value(u8) = std.atomic.Value(u8).init(0xff),
+
+    pub fn init(bytecode_size: u32) SharedFunctionProfile {
+        return .{ .bytecode_size = bytecode_size };
+    }
+
+    pub fn epoch(self: *const SharedFunctionProfile) u32 {
+        return self.evidence_epoch.load(.acquire);
+    }
+
+    pub fn currentTier(self: *const SharedFunctionProfile) Tier {
+        return @enumFromInt(self.current_tier.load(.acquire));
+    }
+
+    pub fn snapshot(self: *const SharedFunctionProfile) FunctionProfile {
+        const raw_reason = self.last_reason.load(.acquire);
+        return .{
+            .bytecode_size = self.bytecode_size,
+            .current_tier = @enumFromInt(self.current_tier.load(.acquire)),
+            .pinned_max_tier = @enumFromInt(self.pinned_max_tier.load(.acquire)),
+            .entries = self.entries.load(.monotonic),
+            .backedges = self.backedges.load(.monotonic),
+            .polymorphic_sites = self.polymorphic_sites.load(.monotonic),
+            .deopt_count = self.deopt_count.load(.monotonic),
+            .invalidation_count = self.invalidation_count.load(.monotonic),
+            .reject_count = self.reject_count.load(.monotonic),
+            .consecutive_failures = self.consecutive_failures.load(.monotonic),
+            .backoff_shift = @intCast(@min(self.backoff_shift.load(.monotonic), 31)),
+            .cooldown_until_heat = self.cooldown_until_heat.load(.acquire),
+            .evidence_epoch = self.evidence_epoch.load(.acquire),
+            .last_reason = if (raw_reason == 0xff) null else @enumFromInt(raw_reason),
+        };
+    }
+
+    /// Lock-free hot entry counter increment + tier decision.
+    pub fn onEntry(self: *SharedFunctionProfile, cfg: Config, budget: BudgetState) Decision {
+        _ = self.entries.fetchAdd(1, .monotonic);
+        const snap = self.snapshot();
+        return snap.evaluate(cfg, budget);
+    }
+
+    /// Lock-free hot loop backedge increment + OSR eligibility check.
+    pub fn onLoopBackedges(self: *SharedFunctionProfile, delta: u32, cfg: Config, budget: BudgetState) Decision {
+        _ = self.backedges.fetchAdd(delta, .monotonic);
+        var snap = self.snapshot();
+        // `onLoopBackedges` on `FunctionProfile` adds `delta` again, so pass 0
+        // to evaluate with the already-updated atomic `backedges` snapshot.
+        return snap.onLoopBackedges(0, cfg, budget);
+    }
+
+    /// Epoch-fenced promotion commit: returns `false` if `evidence_epoch` has
+    /// changed since compilation started or if `new_tier` exceeds `pinned_max_tier`.
+    pub fn tryCommitTierPromotion(self: *SharedFunctionProfile, new_tier: Tier, expected_epoch: u32) bool {
+        if (self.evidence_epoch.load(.acquire) != expected_epoch) return false;
+        const max_tier: Tier = @enumFromInt(self.pinned_max_tier.load(.acquire));
+        if (@intFromEnum(new_tier) > @intFromEnum(max_tier)) return false;
+        // Advance current_tier monotonically while preserving epoch check.
+        var cur = self.current_tier.load(.acquire);
+        while (cur < @intFromEnum(new_tier)) {
+            if (self.evidence_epoch.load(.acquire) != expected_epoch) return false;
+            if (self.current_tier.cmpxchgWeak(cur, @intFromEnum(new_tier), .acq_rel, .acquire)) |actual| {
+                cur = actual;
+            } else {
+                self.consecutive_failures.store(0, .release);
+                self.backoff_shift.store(0, .release);
+                self.cooldown_until_heat.store(0, .release);
+                return true;
+            }
+        }
+        return true;
+    }
+
+    /// Record a deopt, invalidation, or compilation failure atomically, advancing
+    /// `evidence_epoch` on deopts/invalidations so any in-flight compile for the
+    /// prior epoch is rejected at commit time.
+    pub fn recordFailure(self: *SharedFunctionProfile, attempted_tier: Tier, reason: BackoffReason, cfg: Config) Decision {
+        self.last_reason.store(@intFromEnum(reason), .release);
+        var snap = self.snapshot();
+        const decision = snap.recordFailure(attempted_tier, reason, cfg);
+        self.pinned_max_tier.store(@intFromEnum(snap.pinned_max_tier), .release);
+        self.current_tier.store(@intFromEnum(snap.current_tier), .release);
+        self.polymorphic_sites.store(snap.polymorphic_sites, .monotonic);
+        self.deopt_count.store(snap.deopt_count, .monotonic);
+        self.invalidation_count.store(snap.invalidation_count, .monotonic);
+        self.reject_count.store(snap.reject_count, .monotonic);
+        self.consecutive_failures.store(snap.consecutive_failures, .monotonic);
+        self.backoff_shift.store(snap.backoff_shift, .monotonic);
+        self.cooldown_until_heat.store(snap.cooldown_until_heat, .release);
+        if (reason == .transient_deopt or reason == .shape_invalidation or reason == .polymorphic_site or reason == .unsupported_feature) {
+            _ = self.evidence_epoch.fetchAdd(1, .acq_rel);
+        }
+        return decision;
+    }
+
+    /// Advance evidence epoch and reopen optimizer eligibility unless permanently
+    /// capped by `.unsupported_feature`.
+    pub fn noteEvidenceChange(self: *SharedFunctionProfile) u32 {
+        const next_epoch = self.evidence_epoch.fetchAdd(1, .acq_rel) +% 1;
+        const raw_reason = self.last_reason.load(.acquire);
+        if (raw_reason != @intFromEnum(BackoffReason.unsupported_feature)) {
+            self.pinned_max_tier.store(@intFromEnum(Tier.optimizer), .release);
+            self.consecutive_failures.store(0, .release);
+            self.backoff_shift.store(0, .release);
+            self.cooldown_until_heat.store(0, .release);
+        }
+        return next_epoch;
+    }
+};
+
 // ===========================================================================
 // Deterministic policy state-machine & backoff tests (#481 / #1167)
 // ===========================================================================
