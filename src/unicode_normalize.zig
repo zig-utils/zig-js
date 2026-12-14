@@ -24,7 +24,9 @@ const t_count: Codepoint = 28;
 const n_count: Codepoint = v_count * t_count; // 588
 const s_count: Codepoint = l_count * n_count; // 11172
 
-fn canonicalCombiningClass(cp: Codepoint) u8 {
+inline fn canonicalCombiningClass(cp: Codepoint) u8 {
+    // Lowest code point in Unicode with non-zero CCC is U+0300.
+    if (cp < 0x300) return 0;
     return data.canonicalCombiningClass(cp);
 }
 
@@ -48,6 +50,11 @@ fn composePair(a: Codepoint, b: Codepoint) ?Codepoint {
 }
 
 fn appendDecomposed(out: *std.ArrayListUnmanaged(Codepoint), alloc: std.mem.Allocator, cp: Codepoint, compat: bool) !void {
+    // ASCII (< 0x80) never decomposes in any UAX #15 form.
+    if (cp < 0x80) {
+        try out.append(alloc, cp);
+        return;
+    }
     // Hangul syllables decompose algorithmically into L, V (, T) jamo.
     if (cp >= s_base and cp < s_base + s_count) {
         const si = cp - s_base;
@@ -65,23 +72,79 @@ fn appendDecomposed(out: *std.ArrayListUnmanaged(Codepoint), alloc: std.mem.Allo
     }
 }
 
-fn reorderCanonical(cps: []Codepoint) void {
-    var i: usize = 1;
-    while (i < cps.len) : (i += 1) {
-        const ccc = canonicalCombiningClass(cps[i]);
-        if (ccc == 0) continue;
-        var j = i;
-        while (j > 0) : (j -= 1) {
-            const prev_ccc = canonicalCombiningClass(cps[j - 1]);
-            if (prev_ccc == 0 or prev_ccc <= ccc) break;
-            const tmp = cps[j - 1];
-            cps[j - 1] = cps[j];
-            cps[j] = tmp;
+/// Stable UAX #15 Canonical Ordering Algorithm in strict O(N) time (#493 / #1177).
+/// Short runs of non-starters (< 16) use a cached-CCC insertion sort on the
+/// stack; long runs (>= 16) use a stable 256-bucket counting sort so adversarial
+/// combining-mark runs never degrade to O(K^2).
+fn reorderCanonical(alloc: std.mem.Allocator, cps: []Codepoint) !void {
+    var i: usize = 0;
+    while (i < cps.len) {
+        const first_ccc = canonicalCombiningClass(cps[i]);
+        if (first_ccc == 0) {
+            i += 1;
+            continue;
         }
+        const run_start = i;
+        var run_end = i + 1;
+        var sorted = true;
+        var prev_ccc = first_ccc;
+        while (run_end < cps.len) : (run_end += 1) {
+            const c = canonicalCombiningClass(cps[run_end]);
+            if (c == 0) break;
+            if (c < prev_ccc) sorted = false;
+            prev_ccc = c;
+        }
+        const run_len = run_end - run_start;
+        if (!sorted and run_len > 1) {
+            const run = cps[run_start..run_end];
+            if (run_len <= 16) {
+                var cccs: [16]u8 = undefined;
+                for (run, 0..) |cp, k| cccs[k] = canonicalCombiningClass(cp);
+                var a: usize = 1;
+                while (a < run_len) : (a += 1) {
+                    const key_cp = run[a];
+                    const key_ccc = cccs[a];
+                    var j = a;
+                    while (j > 0 and cccs[j - 1] > key_ccc) : (j -= 1) {
+                        run[j] = run[j - 1];
+                        cccs[j] = cccs[j - 1];
+                    }
+                    run[j] = key_cp;
+                    cccs[j] = key_ccc;
+                }
+            } else {
+                const cccs = try alloc.alloc(u8, run_len);
+                defer alloc.free(cccs);
+                const tmp = try alloc.alloc(Codepoint, run_len);
+                defer alloc.free(tmp);
+
+                var counts: [256]usize = @splat(0);
+                for (run, 0..) |cp, k| {
+                    const c = canonicalCombiningClass(cp);
+                    cccs[k] = c;
+                    counts[c] += 1;
+                }
+                var offsets: [256]usize = undefined;
+                var total: usize = 0;
+                for (0..256) |b| {
+                    offsets[b] = total;
+                    total += counts[b];
+                }
+                for (run, 0..) |cp, k| {
+                    const b = cccs[k];
+                    tmp[offsets[b]] = cp;
+                    offsets[b] += 1;
+                }
+                @memcpy(run, tmp);
+            }
+        }
+        i = run_end;
     }
 }
 
-fn compose(out: *std.ArrayListUnmanaged(Codepoint), alloc: std.mem.Allocator, cps: []const Codepoint) !void {
+/// In-place UAX #15 Canonical Composition (`result_len <= cps.len`, zero extra allocation).
+fn composeInPlace(cps: []Codepoint) usize {
+    var write_len: usize = 0;
     var starter_index: ?usize = null;
     // Combining class of the last character appended after the active starter
     // (0 = nothing yet). Because `cps` is already canonically ordered, this is the
@@ -93,49 +156,86 @@ fn compose(out: *std.ArrayListUnmanaged(Codepoint), alloc: std.mem.Allocator, cp
         const ccc = canonicalCombiningClass(cp);
         if (starter_index) |si| {
             if (prev_ccc == 0 or prev_ccc < ccc) {
-                if (composePair(out.items[si], cp)) |composed| {
-                    out.items[si] = composed;
+                if (composePair(cps[si], cp)) |composed| {
+                    cps[si] = composed;
                     continue; // starter absorbed the character; prev_ccc unchanged
                 }
             }
         }
-        try out.append(alloc, cp);
+        cps[write_len] = cp;
+        write_len += 1;
         if (ccc == 0) {
-            starter_index = out.items.len - 1;
+            starter_index = write_len - 1;
             prev_ccc = 0;
         } else {
             prev_ccc = ccc;
         }
     }
+    return write_len;
+}
+
+fn findAsciiPrefix(s: []const u8) usize {
+    const Vec = @Vector(16, u8);
+    const high_bit: Vec = @splat(0x80);
+    const zero: Vec = @splat(0);
+    var i: usize = 0;
+    while (i + 16 <= s.len) : (i += 16) {
+        const chunk: Vec = s[i..][0..16].*;
+        if (@reduce(.Or, (chunk & high_bit) != zero)) break;
+    }
+    while (i < s.len and s[i] < 0x80) : (i += 1) {}
+    return i;
 }
 
 fn appendUtf8(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, cp: Codepoint) !void {
+    if (cp < 0x80) {
+        try out.append(alloc, @truncate(cp));
+        return;
+    }
     var buf: [4]u8 = undefined;
     const n = std.unicode.utf8Encode(cp, &buf) catch return;
     try out.appendSlice(alloc, buf[0..n]);
 }
 
 pub fn normalize(alloc: std.mem.Allocator, s: []const u8, form: Form) ![]u8 {
+    // Fast SIMD ASCII check: pure ASCII is already normalized in all 4 UAX #15 forms (#473 / #1177).
+    const ascii_prefix = findAsciiPrefix(s);
+    if (ascii_prefix == s.len) return try alloc.dupe(u8, s);
+
+    // Every ASCII byte is a starter (`ccc == 0`), so bytes before the last ASCII
+    // character preceding the first non-ASCII byte can never reorder or compose
+    // with the tail. Preserve the final ASCII byte (`ascii_prefix - 1`) in the
+    // normalized tail so sequences like `e + U+0301` compose cleanly.
+    const safe_prefix: usize = if (ascii_prefix > 1) ascii_prefix - 1 else 0;
+    const tail = s[safe_prefix..];
+
     const compat = form == .nfkc or form == .nfkd;
     const do_compose = form == .nfc or form == .nfkc;
 
     var decomposed: std.ArrayListUnmanaged(Codepoint) = .empty;
     defer decomposed.deinit(alloc);
+    try decomposed.ensureTotalCapacity(alloc, tail.len);
 
     var i: usize = 0;
-    while (i < s.len) {
-        const seq = std.unicode.utf8ByteSequenceLength(s[i]) catch {
-            try decomposed.append(alloc, s[i]);
-            i += 1;
-            continue;
-        };
-        if (i + seq > s.len) {
-            try decomposed.append(alloc, s[i]);
+    while (i < tail.len) {
+        const b0 = tail[i];
+        if (b0 < 0x80) {
+            try decomposed.append(alloc, b0);
             i += 1;
             continue;
         }
-        const cp = std.unicode.utf8Decode(s[i .. i + seq]) catch {
-            try decomposed.append(alloc, s[i]);
+        const seq = std.unicode.utf8ByteSequenceLength(b0) catch {
+            try decomposed.append(alloc, b0);
+            i += 1;
+            continue;
+        };
+        if (i + seq > tail.len) {
+            try decomposed.append(alloc, b0);
+            i += 1;
+            continue;
+        }
+        const cp = std.unicode.utf8Decode(tail[i .. i + seq]) catch {
+            try decomposed.append(alloc, b0);
             i += 1;
             continue;
         };
@@ -143,19 +243,15 @@ pub fn normalize(alloc: std.mem.Allocator, s: []const u8, form: Form) ![]u8 {
         i += seq;
     }
 
-    reorderCanonical(decomposed.items);
+    try reorderCanonical(alloc, decomposed.items);
 
-    var normalized: std.ArrayListUnmanaged(Codepoint) = .empty;
-    defer normalized.deinit(alloc);
-    if (do_compose) {
-        try compose(&normalized, alloc, decomposed.items);
-    } else {
-        try normalized.appendSlice(alloc, decomposed.items);
-    }
+    const final_len = if (do_compose) composeInPlace(decomposed.items) else decomposed.items.len;
 
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
     errdefer bytes.deinit(alloc);
-    for (normalized.items) |cp| try appendUtf8(&bytes, alloc, cp);
+    try bytes.ensureTotalCapacity(alloc, safe_prefix + final_len);
+    if (safe_prefix > 0) try bytes.appendSlice(alloc, s[0..safe_prefix]);
+    for (decomposed.items[0..final_len]) |cp| try appendUtf8(&bytes, alloc, cp);
     return bytes.toOwnedSlice(alloc);
 }
 
@@ -197,4 +293,65 @@ test "nfd canonical equivalence samples" {
     const u_right = try normalize(a, "u\u{0323}\u{031B}", .nfd);
     defer a.free(u_right);
     try std.testing.expectEqualStrings(u_left, u_right);
+}
+
+test "unicode_normalize: UCD table invariants, SIMD ASCII prefix + combining boundary, O(K) stable sort, and OOM (#473 / #493 / #1177)" {
+    const a = std.testing.allocator;
+
+    // 1. Prove UCD table invariants behind our fast short-circuits.
+    for (0..0x300) |cp| {
+        try std.testing.expectEqual(@as(u8, 0), data.canonicalCombiningClass(@intCast(cp)));
+    }
+    for (0..0x80) |cp| {
+        try std.testing.expect(data.lookupCanonDecomp(@intCast(cp)) == null);
+        try std.testing.expect(data.lookupCompatDecomp(@intCast(cp)) == null);
+    }
+
+    // 2. Pure ASCII across SIMD boundaries in all 4 forms.
+    const ascii_in = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_!";
+    for ([_]Form{ .nfc, .nfd, .nfkc, .nfkd }) |form| {
+        const res = try normalize(a, ascii_in, form);
+        defer a.free(res);
+        try std.testing.expectEqualStrings(ascii_in, res);
+    }
+
+    // 3. Long ASCII prefix immediately followed by combining acute accent composes the final ASCII starter!
+    const prefixed = "0123456789abcdefghijklmnopqre\u{0301}";
+    const prefixed_nfc = try normalize(a, prefixed, .nfc);
+    defer a.free(prefixed_nfc);
+    try std.testing.expectEqualStrings("0123456789abcdefghijklmnopqr\u{00E9}", prefixed_nfc);
+
+    // 4. Long combining-mark run (>= 16 triggers O(K) stable counting sort):
+    // verify canonical order AND stability of equal-CCC marks (U+0300 & U+0301 both CCC=230!).
+    var run_in: std.ArrayListUnmanaged(u8) = .empty;
+    defer run_in.deinit(a);
+    try run_in.append(a, 'x');
+    for (0..40) |k| {
+        try run_in.appendSlice(a, if (k % 2 == 0) "\u{0300}" else "\u{0301}"); // CCC 230
+        try run_in.appendSlice(a, "\u{0323}"); // CCC 220
+        try run_in.appendSlice(a, "\u{031B}"); // CCC 216
+    }
+    const run_nfd = try normalize(a, run_in.items, .nfd);
+    defer a.free(run_nfd);
+    // Expected: 'x', 40x U+031B (216), 40x U+0323 (220), alternating U+0300/U+0301 (230, stable!).
+    var run_exp: std.ArrayListUnmanaged(u8) = .empty;
+    defer run_exp.deinit(a);
+    try run_exp.append(a, 'x');
+    for (0..40) |_| try run_exp.appendSlice(a, "\u{031B}");
+    for (0..40) |_| try run_exp.appendSlice(a, "\u{0323}");
+    for (0..40) |k| try run_exp.appendSlice(a, if (k % 2 == 0) "\u{0300}" else "\u{0301}");
+    try std.testing.expectEqualStrings(run_exp.items, run_nfd);
+
+    // 5. OOM safety across pure ASCII, prefixed combining, and long counting-sort run.
+    const OomCheck = struct {
+        fn run(alloc: std.mem.Allocator, p: []const u8, r: []const u8) !void {
+            const x1 = try normalize(alloc, "0123456789abcdefXYZ", .nfc);
+            defer alloc.free(x1);
+            const x2 = try normalize(alloc, p, .nfc);
+            defer alloc.free(x2);
+            const x3 = try normalize(alloc, r, .nfd);
+            defer alloc.free(x3);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, OomCheck.run, .{ prefixed, run_in.items });
 }
