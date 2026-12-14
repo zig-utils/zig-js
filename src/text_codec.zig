@@ -141,17 +141,84 @@ const alias_groups = [_]AliasGroup{
     .{ .encoding = .ibm866, .aliases = &.{ "IBM866", "866", "cp866", "csibm866" } },
 };
 
+const AliasSlot = struct {
+    key: []const u8 = "",
+    encoding: Encoding = .x_user_defined,
+};
+
+const alias_table_len: usize = 512;
+const alias_table_mask: usize = alias_table_len - 1;
+
+const alias_bounds = blk: {
+    @setEvalBranchQuota(20000);
+    var min_len: usize = std.math.maxInt(usize);
+    var max_len: usize = 0;
+    for (alias_groups) |group| {
+        for (group.aliases) |alias| {
+            min_len = @min(min_len, alias.len);
+            max_len = @max(max_len, alias.len);
+        }
+    }
+    break :blk .{ .min = min_len, .max = max_len };
+};
+
+inline fn fnv1aLower(bytes: []const u8) u32 {
+    var h: u32 = 2166136261;
+    for (bytes) |b| {
+        h = (h ^ b) *% 16777619;
+    }
+    return h;
+}
+
+const alias_table: [alias_table_len]AliasSlot = blk: {
+    @setEvalBranchQuota(100000);
+    var table: [alias_table_len]AliasSlot = @splat(.{});
+    var count: usize = 0;
+    for (alias_groups) |group| {
+        for (group.aliases) |alias| {
+            var lower_buf: [alias.len]u8 = undefined;
+            for (alias, 0..) |ch, k| {
+                if (!std.ascii.isAscii(ch)) @compileError("non-ASCII alias in text_codec");
+                lower_buf[k] = std.ascii.toLower(ch);
+            }
+            const lower_key = lower_buf;
+            const key_slice: []const u8 = &lower_key;
+            var idx: usize = fnv1aLower(key_slice) & alias_table_mask;
+            while (table[idx].key.len != 0) : (idx = (idx + 1) & alias_table_mask) {
+                if (std.mem.eql(u8, table[idx].key, key_slice)) {
+                    @compileError("duplicate alias in text_codec alias_groups");
+                }
+            }
+            table[idx] = .{ .key = key_slice, .encoding = group.encoding };
+            count += 1;
+        }
+    }
+    if (count * 2 >= alias_table_len) @compileError("text_codec alias_table load factor >= 50%");
+    break :blk table;
+};
+
 /// The pinned registry rejects empty/non-ASCII labels and caps labels at 63
 /// bytes before performing ASCII-only case folding. It does not trim input.
 pub fn canonicalEncoding(label: []const u8) ?Encoding {
-    if (label.len == 0 or label.len > 63) return null;
-    for (label) |byte| if (!std.ascii.isAscii(byte)) return null;
-    for (alias_groups) |group| {
-        for (group.aliases) |alias| {
-            if (std.ascii.eqlIgnoreCase(label, alias)) return group.encoding;
-        }
+    if (label.len < alias_bounds.min or label.len > alias_bounds.max) return null;
+    var lower: [alias_bounds.max]u8 = undefined;
+    var h: u32 = 2166136261;
+    for (label, 0..) |byte, k| {
+        if ((byte & 0x80) != 0) return null;
+        const folded = if (byte >= 'A' and byte <= 'Z') byte | 0x20 else byte;
+        lower[k] = folded;
+        h = (h ^ folded) *% 16777619;
     }
-    return null;
+    const needle = lower[0..label.len];
+    var idx: usize = h & alias_table_mask;
+    while (true) {
+        const slot = alias_table[idx];
+        if (slot.key.len == 0) return null;
+        if (slot.key.len == needle.len and std.mem.eql(u8, slot.key, needle)) {
+            return slot.encoding;
+        }
+        idx = (idx + 1) & alias_table_mask;
+    }
 }
 
 pub const DecodeResult = struct {
@@ -392,14 +459,15 @@ pub const Codec = struct {
             self.gb_first == 0 and self.gb_second == 0 and self.gb_third == 0;
     }
 
-    fn parseCommonByte(
+    inline fn parseCommonByteFor(
         self: *Codec,
+        comptime enc: Encoding,
         out: *std.ArrayList(u8),
         allocator: std.mem.Allocator,
         byte: u8,
         saw_error: *bool,
     ) error{OutOfMemory}!bool {
-        return switch (self.encoding) {
+        return switch (enc) {
             .euc_jp => self.parseEucJp(out, allocator, byte),
             .shift_jis => self.parseShiftJis(out, allocator, byte),
             .euc_kr => self.parseEucKr(out, allocator, byte),
@@ -409,20 +477,133 @@ pub const Codec = struct {
         };
     }
 
-    fn processCommonByte(
+    inline fn processCommonByteFor(
         self: *Codec,
+        comptime enc: Encoding,
         out: *std.ArrayList(u8),
         allocator: std.mem.Allocator,
         byte: u8,
         stop_on_error: bool,
         saw_error: *bool,
     ) error{OutOfMemory}!bool {
-        if (!try self.parseCommonByte(out, allocator, byte, saw_error)) return false;
+        if (!try self.parseCommonByteFor(enc, out, allocator, byte, saw_error)) return false;
         saw_error.* = true;
         try appendReplacement(out, allocator);
         if (!stop_on_error) return false;
         self.lead = 0;
         return true;
+    }
+
+    inline fn tryDecodeGroundPair(self: *const Codec, comptime enc: Encoding, b0: u8, b1: u8) ?u21 {
+        switch (enc) {
+            .shift_jis => {
+                if ((b0 >= 0x81 and b0 <= 0x9f) or (b0 >= 0xe0 and b0 <= 0xfc)) {
+                    if ((b1 >= 0x40 and b1 <= 0x7e) or (b1 >= 0x80 and b1 <= 0xfc)) {
+                        const offset: u8 = if (b1 < 0x7f) 0x40 else 0x41;
+                        const lead_offset: u8 = if (b0 < 0xa0) 0x81 else 0xc1;
+                        const pointer: u16 = (@as(u16, b0) - lead_offset) * 188 + b1 - offset;
+                        if (pointer >= 8836 and pointer <= 10715) return 0xe000 - 8836 + pointer;
+                        return tables.jis0208(pointer);
+                    }
+                }
+                return null;
+            },
+            .euc_jp => {
+                if (!self.jis0212 and b0 >= 0xa1 and b0 <= 0xfe and b1 >= 0xa1 and b1 <= 0xfe) {
+                    const pointer: u16 = (@as(u16, b0) - 0xa1) * 94 + b1 - 0xa1;
+                    return tables.jis0208(pointer);
+                }
+                return null;
+            },
+            .euc_kr => {
+                if (b0 >= 0x81 and b0 <= 0xfe and b1 >= 0x41 and b1 <= 0xfe) {
+                    const pointer: u16 = (@as(u16, b0) - 0x81) * 190 + b1 - 0x41;
+                    return tables.eucKr(pointer);
+                }
+                return null;
+            },
+            .big5 => {
+                if (b0 >= 0x81 and b0 <= 0xfe and ((b1 >= 0x40 and b1 <= 0x7e) or (b1 >= 0xa1 and b1 <= 0xfe))) {
+                    const offset: u8 = if (b1 < 0x7f) 0x40 else 0x62;
+                    const pointer: u16 = (@as(u16, b0) - 0x81) * 157 + b1 - offset;
+                    if (pointer == 1133 or pointer == 1135 or pointer == 1164 or pointer == 1166) return null;
+                    return tables.big5(pointer);
+                }
+                return null;
+            },
+            .gbk, .gb18030 => {
+                if (b0 >= 0x81 and b0 <= 0xfe and ((b1 >= 0x40 and b1 <= 0x7e) or (b1 >= 0x80 and b1 <= 0xfe))) {
+                    const offset: u8 = if (b1 < 0x7f) 0x40 else 0x41;
+                    const pointer: u16 = (@as(u16, b0) - 0x81) * 190 + b1 - offset;
+                    if (pointer < 23940) return tables.gb18030(pointer);
+                }
+                return null;
+            },
+            else => unreachable,
+        }
+    }
+
+    fn processCommonFor(
+        self: *Codec,
+        comptime enc: Encoding,
+        out: *std.ArrayList(u8),
+        allocator: std.mem.Allocator,
+        data: []const u8,
+        flush: bool,
+        stop_on_error: bool,
+        saw_error: *bool,
+    ) error{OutOfMemory}!bool {
+        if (!stop_on_error and data.len > 0) {
+            // 2-byte CJK sequences expand by +1 byte (2 -> 3 UTF-8 bytes).
+            // Pre-sizing avoids repeated reallocations on dense CJK payloads.
+            const non_ascii = countNonAscii(data);
+            const extra = if (enc == .euc_jp) (non_ascii + 1) / 2 else non_ascii;
+            const est = std.math.add(usize, data.len, extra) catch data.len;
+            try out.ensureTotalCapacityPrecise(allocator, est);
+        }
+        if (self.prepended) |prepended| {
+            self.prepended = null;
+            if (try self.processCommonByteFor(enc, out, allocator, prepended, stop_on_error, saw_error)) return true;
+        }
+        var i: usize = 0;
+        while (i < data.len) {
+            if (self.isCommonGroundState()) {
+                const b0 = data[i];
+                if (b0 < 0x80) {
+                    if (i + 1 >= data.len or data[i + 1] >= 0x80) {
+                        if (out.capacity == out.items.len) try out.ensureUnusedCapacity(allocator, 1);
+                        out.appendAssumeCapacity(b0);
+                        i += 1;
+                    } else {
+                        const run = asciiPrefixLen(data[i..]);
+                        try out.appendSlice(allocator, data[i .. i + run]);
+                        i += run;
+                    }
+                    continue;
+                }
+                if (i + 1 < data.len) {
+                    if (self.tryDecodeGroundPair(enc, b0, data[i + 1])) |cp| {
+                        if (out.capacity - out.items.len < 4) try out.ensureUnusedCapacity(allocator, 4);
+                        appendCodePointAssumeCapacity(out, cp);
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+            const byte = data[i];
+            i += 1;
+            if (try self.processCommonByteFor(enc, out, allocator, byte, stop_on_error, saw_error)) return true;
+            if (self.prepended) |prepended| {
+                self.prepended = null;
+                if (try self.processCommonByteFor(enc, out, allocator, prepended, stop_on_error, saw_error)) return true;
+            }
+        }
+        if (flush and self.lead != 0) {
+            self.lead = 0;
+            saw_error.* = true;
+            try appendReplacement(out, allocator);
+        }
+        return false;
     }
 
     fn processCommon(
@@ -434,35 +615,14 @@ pub const Codec = struct {
         stop_on_error: bool,
         saw_error: *bool,
     ) error{OutOfMemory}!bool {
-        if (!stop_on_error and data.len > 0) {
-            try out.ensureTotalCapacityPrecise(allocator, data.len);
-        }
-        if (self.prepended) |prepended| {
-            self.prepended = null;
-            if (try self.processCommonByte(out, allocator, prepended, stop_on_error, saw_error)) return true;
-        }
-        var i: usize = 0;
-        while (i < data.len) {
-            if (self.isCommonGroundState() and data[i] < 0x80) {
-                const run = asciiPrefixLen(data[i..]);
-                try out.appendSlice(allocator, data[i .. i + run]);
-                i += run;
-                continue;
-            }
-            const byte = data[i];
-            i += 1;
-            if (try self.processCommonByte(out, allocator, byte, stop_on_error, saw_error)) return true;
-            if (self.prepended) |prepended| {
-                self.prepended = null;
-                if (try self.processCommonByte(out, allocator, prepended, stop_on_error, saw_error)) return true;
-            }
-        }
-        if (flush and self.lead != 0) {
-            self.lead = 0;
-            saw_error.* = true;
-            try appendReplacement(out, allocator);
-        }
-        return false;
+        return switch (self.encoding) {
+            .euc_jp => self.processCommonFor(.euc_jp, out, allocator, data, flush, stop_on_error, saw_error),
+            .shift_jis => self.processCommonFor(.shift_jis, out, allocator, data, flush, stop_on_error, saw_error),
+            .euc_kr => self.processCommonFor(.euc_kr, out, allocator, data, flush, stop_on_error, saw_error),
+            .big5 => self.processCommonFor(.big5, out, allocator, data, flush, stop_on_error, saw_error),
+            .gbk, .gb18030 => self.processCommonFor(.gb18030, out, allocator, data, flush, stop_on_error, saw_error),
+            else => unreachable,
+        };
     }
 
     fn decodeCommon(
@@ -1215,4 +1375,69 @@ test "TextCodec SIMD fast paths are OOM safe with zero leaks" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, OomCase.run, .{});
+}
+
+test "TextCodec comptime alias table and specialized CJK pair fast paths (#1232)" {
+    const allocator = std.testing.allocator;
+
+    // 1. Exhaustive case-folding check for every alias plus boundary rejections.
+    var buf: [64]u8 = undefined;
+    for (alias_groups) |group| {
+        for (group.aliases) |alias| {
+            try std.testing.expectEqual(group.encoding, canonicalEncoding(alias).?);
+            for (alias, 0..) |c, k| buf[k] = std.ascii.toUpper(c);
+            try std.testing.expectEqual(group.encoding, canonicalEncoding(buf[0..alias.len]).?);
+            for (alias, 0..) |c, k| buf[k] = if ((k & 1) == 0) std.ascii.toUpper(c) else std.ascii.toLower(c);
+            try std.testing.expectEqual(group.encoding, canonicalEncoding(buf[0..alias.len]).?);
+            // Corrupting any single byte to non-ASCII must reject.
+            buf[0] = 0x80;
+            try std.testing.expect(canonicalEncoding(buf[0..alias.len]) == null);
+        }
+    }
+    try std.testing.expect(canonicalEncoding("") == null);
+    try std.testing.expect(canonicalEncoding("a") == null);
+    try std.testing.expect(canonicalEncoding("cseucpkdfmtjapanesex") == null);
+    try std.testing.expect(canonicalEncoding("utf-8") == null);
+    try std.testing.expect(canonicalEncoding("windows-1252") == null);
+
+    // 2. Specialized CJK pair fast paths match 1-byte streaming across edge cases
+    //    (Shift_JIS PUA + halfwidth, Big5 dual-codepoint pointers, EUC-JP JIS0212,
+    //    GB18030 2-byte + 4-byte + Euro + invalid rewind).
+    const edge_cases = [_]struct { enc: Encoding, bytes: []const u8 }{
+        .{ .enc = .shift_jis, .bytes = &.{ 'A', 0x82, 0xa0, 0xf0, 0x40, 0xb1, 0x82, 0x20, 0x80, 'Z' } },
+        .{ .enc = .euc_jp, .bytes = &.{ 'A', 0xa4, 0xa2, 0x8e, 0xb1, 0x8f, 0xa2, 0xaf, 0xa4, 0x20, 'Z' } },
+        .{ .enc = .euc_kr, .bytes = &.{ 'A', 0xb0, 0xa1, 0x81, 0x41, 0x81, 0x20, 'Z' } },
+        // Big5 pointers 1133 (0x88 0x62), 1135 (0x88 0x64), 1164 (0x88 0xa3), 1166 (0x88 0xa5)
+        .{ .enc = .big5, .bytes = &.{ 'A', 0xa4, 0x40, 0x88, 0x62, 0x88, 0x64, 0x88, 0xa3, 0x88, 0xa5, 0xa4, 0x20, 'Z' } },
+        .{ .enc = .gb18030, .bytes = &.{ 'A', 0xd2, 0xbb, 0x80, 0x81, 0x30, 0x81, 0x30, 0x81, 0x30, 0x81, '!', 0x81, 0x20, 'Z' } },
+    };
+    for (edge_cases) |case| {
+        for ([_]bool{ false, true }) |stop_on_error| {
+            var whole = Codec.init(case.enc);
+            const whole_res = try whole.decode(allocator, case.bytes, true, stop_on_error);
+            defer whole_res.deinit(allocator);
+
+            var streamed = Codec.init(case.enc);
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(allocator);
+            var err = false;
+            for (case.bytes) |b| {
+                const c = try streamed.decode(allocator, &.{b}, false, stop_on_error);
+                defer c.deinit(allocator);
+                try out.appendSlice(allocator, c.bytes);
+                if (c.saw_error) {
+                    err = true;
+                    if (stop_on_error) break;
+                }
+            }
+            if (!(stop_on_error and err)) {
+                const tail = try streamed.decode(allocator, &.{}, true, stop_on_error);
+                defer tail.deinit(allocator);
+                err = err or tail.saw_error;
+                try out.appendSlice(allocator, tail.bytes);
+            }
+            try std.testing.expectEqualStrings(out.items, whole_res.bytes);
+            try std.testing.expectEqual(err, whole_res.saw_error);
+        }
+    }
 }
