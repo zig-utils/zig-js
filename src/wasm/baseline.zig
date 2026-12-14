@@ -228,6 +228,40 @@ pub const CompiledFunc = struct {
     used_optimizer: bool = false,
     unwind: observability.UnwindPlan = .none,
     obs: ?*ObservabilityRecord = null,
+    /// When false, `memory` is a placeholder and `shared_code` is a borrowed
+    /// subslice inside a shared packed RX mapping owned by
+    /// `Store.shared_code_owners` (#480 / #499 / #1275).
+    owns_memory: bool = true,
+    shared_code: []const u8 = &.{},
+
+    pub fn codeBytes(self: *const CompiledFunc) []const u8 {
+        return if (self.owns_memory) self.memory.executableBytes() else self.shared_code;
+    }
+};
+
+pub const SharedCodeOwner = struct {
+    ctx: *anyopaque,
+    release: *const fn (*anyopaque) void,
+};
+
+pub const SharedPrecompiledEntry = struct {
+    def_idx: u32,
+    code_slice: []const u8,
+    param_count: u32,
+    result_count: u32,
+    total_locals: u32,
+    frame_slots: u32,
+    has_calls: bool,
+    has_loops: bool,
+    has_v128: bool,
+    used_optimizer: bool,
+    unwind: observability.UnwindPlan,
+};
+
+pub const SharedInstallReport = struct {
+    loaded_functions: usize,
+    optimized_functions: usize,
+    code_bytes: usize,
 };
 
 const FuncSlotState = union(enum) {
@@ -260,6 +294,9 @@ pub const Store = struct {
     profiles: ?[]tier_policy.FunctionProfile = null,
     /// Superseded baseline artifacts retained until Store.deinit for UAF-free re-entrant execution (#481 / #1175).
     retired_funcs: std.ArrayListUnmanaged(CompiledFunc) = .empty,
+    /// Refcounted shared packed RX AOT owners retained until all observability
+    /// nodes and function slots are torn down in Store.deinit (#480 / #499 / #1275).
+    shared_code_owners: std.ArrayListUnmanaged(SharedCodeOwner) = .empty,
     stats: Stats = .{},
 
     pub fn init(gpa: std.mem.Allocator, defined_func_count: usize, global_ptrs: []*anyopaque, code_budget_bytes: usize) error{OutOfMemory}!*Store {
@@ -298,7 +335,9 @@ pub const Store = struct {
             self.gpa.destroy(obs);
             compiled.obs = null;
         }
-        compiled.memory.deinit();
+        if (compiled.owns_memory) {
+            compiled.memory.deinit();
+        }
     }
 
     pub fn deinit(self: *Store) void {
@@ -312,6 +351,12 @@ pub const Store = struct {
             self.retireAndFreeCompiled(retired);
         }
         self.retired_funcs.deinit(self.gpa);
+        // Release shared RX code owners AFTER every observability node and slot
+        // referencing their bytes has been retired (#501 / #1275).
+        for (self.shared_code_owners.items) |owner| {
+            owner.release(owner.ctx);
+        }
+        self.shared_code_owners.deinit(self.gpa);
         if (self.profiles) |p| self.gpa.free(p);
         self.gpa.free(self.slots);
         self.gpa.free(self.call_entries);
@@ -392,6 +437,126 @@ pub const Store = struct {
         self.stats.code_bytes += cc.code.len;
     }
 
+    /// Transactionally install a batch of pre-verified functions whose machine
+    /// code lives inside a shared refcounted RX code segment (#480 / #499 / #1275).
+    ///
+    /// Ownership contract: on success, `Store` adopts `owner` (if non-null) and
+    /// releases it in `Store.deinit()` AFTER unregistering all observability
+    /// records. On error, `Store` leaves all slots untouched and does NOT adopt
+    /// `owner` (the caller must release its reference).
+    pub fn installSharedPrecompiledBatch(
+        self: *Store,
+        mod: *const types.Module,
+        entries: []const SharedPrecompiledEntry,
+        owner: ?SharedCodeOwner,
+    ) error{ OutOfMemory, UnsupportedTarget, PolicyRestricted, CodeBudgetExceeded }!SharedInstallReport {
+        if (!supported) return error.UnsupportedTarget;
+        if (executable_memory.runtimePolicy() == .restricted_no_jit) return error.PolicyRestricted;
+
+        self.acquireLock();
+        defer self.unlock();
+
+        // Phase 1: pre-flight validation of every slot index and cumulative
+        // per-instance code budget before mutating any Store state.
+        var pending_bytes: usize = 0;
+        var pending_count: usize = 0;
+        for (entries) |e| {
+            if (e.def_idx >= self.slots.len) return error.UnsupportedTarget;
+            if (e.code_slice.len == 0) return error.UnsupportedTarget;
+            switch (self.slots[e.def_idx]) {
+                .compiled => continue,
+                else => {
+                    pending_bytes = std.math.add(usize, pending_bytes, e.code_slice.len) catch return error.CodeBudgetExceeded;
+                    pending_count += 1;
+                },
+            }
+        }
+        const projected = std.math.add(usize, self.stats.code_bytes, pending_bytes) catch return error.CodeBudgetExceeded;
+        if (projected > self.max_code_bytes) return error.CodeBudgetExceeded;
+
+        if (pending_count == 0) {
+            // Nothing new to install; release adopted owner cleanly if supplied.
+            if (owner) |o| o.release(o.ctx);
+            return .{ .loaded_functions = 0, .optimized_functions = 0, .code_bytes = 0 };
+        }
+
+        if (owner != null) {
+            try self.shared_code_owners.ensureUnusedCapacity(self.gpa, 1);
+        }
+
+        // Phase 2: install each entry, rolling back completely if observability
+        // publication hits OOM mid-batch.
+        const installed_indices = try self.gpa.alloc(u32, pending_count);
+        defer self.gpa.free(installed_indices);
+        var installed_len: usize = 0;
+        errdefer {
+            for (installed_indices[0..installed_len]) |idx| {
+                switch (self.slots[idx]) {
+                    .compiled => |*compiled| {
+                        self.retireAndFreeCompiled(compiled);
+                    },
+                    else => {},
+                }
+                self.slots[idx] = .uncompiled;
+                self.call_entries[idx] = 0;
+                self.call_entries_v128[idx] = 0;
+            }
+        }
+
+        var loaded: usize = 0;
+        var optimized: usize = 0;
+        var installed_bytes: usize = 0;
+        for (entries) |e| {
+            switch (self.slots[e.def_idx]) {
+                .compiled => continue,
+                else => {},
+            }
+            const entry_fn: EntryFn = @ptrCast(@alignCast(e.code_slice.ptr));
+            var compiled = CompiledFunc{
+                .memory = .{ .mapping = &.{} },
+                .entry = entry_fn,
+                .param_count = e.param_count,
+                .result_count = e.result_count,
+                .total_locals = e.total_locals,
+                .frame_slots = e.frame_slots,
+                .has_calls = e.has_calls,
+                .has_loops = e.has_loops,
+                .has_v128 = e.has_v128,
+                .used_optimizer = e.used_optimizer,
+                .unwind = e.unwind,
+                .owns_memory = false,
+                .shared_code = e.code_slice,
+            };
+            try self.publishObservabilityLocked(mod, e.def_idx, &compiled);
+            self.slots[e.def_idx] = .{ .compiled = compiled };
+            if (compiled.has_v128) {
+                self.call_entries[e.def_idx] = 0;
+                self.call_entries_v128[e.def_idx] = @intFromPtr(compiled.entry);
+            } else {
+                self.call_entries[e.def_idx] = @intFromPtr(compiled.entry);
+                self.call_entries_v128[e.def_idx] = 0;
+            }
+            installed_indices[installed_len] = e.def_idx;
+            installed_len += 1;
+            loaded += 1;
+            if (compiled.used_optimizer) optimized += 1;
+            installed_bytes += e.code_slice.len;
+        }
+
+        if (owner) |o| {
+            self.shared_code_owners.appendAssumeCapacity(o);
+        }
+        self.stats.compiled_functions += loaded;
+        self.stats.aot_loaded_functions += loaded;
+        self.stats.optimized_functions += optimized;
+        self.stats.code_bytes += installed_bytes;
+        return .{
+            .loaded_functions = loaded,
+            .optimized_functions = optimized,
+            .code_bytes = installed_bytes,
+        };
+    }
+
     /// Lock-free, allocation-free signal-safe PC lookup across all live Wasm
     /// native artifacts in this store (#501 / #1165).
     pub fn lookupNativePc(
@@ -435,7 +600,7 @@ pub const Store = struct {
         const record = try self.gpa.create(ObservabilityRecord);
         errdefer self.gpa.destroy(record);
 
-        const code = compiled.memory.executableBytes();
+        const code = compiled.codeBytes();
         const artifact = observability.Artifact{
             .kind = kind,
             .pc_start = @intFromPtr(code.ptr),
@@ -5670,7 +5835,7 @@ test "wasm native observability: signal-safe PC lookup, backend_contract unwind 
                 .compiled => |*c| c,
                 else => return error.TestUnexpectedResult,
             };
-            const code = compiled.memory.executableBytes();
+            const code = compiled.codeBytes();
             const envelope = backend_contract.ArtifactEnvelope{
                 .abi = host_abi,
                 .kind = expected_kind,

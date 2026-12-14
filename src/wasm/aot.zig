@@ -15,6 +15,7 @@
 //! W^X executable memory or installing into `wasm.Instance`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const types = @import("types.zig");
 const exec = @import("exec.zig");
 const baseline = @import("baseline.zig");
@@ -422,100 +423,185 @@ fn readConstU32(c: artifact_format.Constant) AotError!u32 {
     };
 }
 
-/// Fail-closed AOT loader: verifies container integrity, compatibility key,
-/// module fingerprint, host ABI, CPU features, and every function's
-/// `ArtifactEnvelope` BEFORE mapping any W^X executable memory, then installs
-/// every function into `inst` for zero-compile native execution.
-pub fn loadIntoInstance(
+fn computeCompatDigest(compat: artifact_format.CompatibilityKey) [32]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var u32_buf: [4]u8 = undefined;
+    var u64_buf: [8]u8 = undefined;
+    std.mem.writeInt(u32, &u32_buf, compat.engine_semantics_version, .little);
+    hasher.update(&u32_buf);
+    std.mem.writeInt(u64, &u64_buf, compat.feature_flags, .little);
+    hasher.update(&u64_buf);
+    if (compat.target_abi) |abi| {
+        hasher.update(&.{1});
+        std.mem.writeInt(u32, &u32_buf, @intFromEnum(abi), .little);
+        hasher.update(&u32_buf);
+    } else {
+        hasher.update(&.{0});
+    }
+    std.mem.writeInt(u64, &u64_buf, compat.cpu_features, .little);
+    hasher.update(&u64_buf);
+    hasher.update(&compat.deps_fingerprint);
+    return hasher.finalResult();
+}
+
+const PackedFuncMeta = struct {
+    def_idx: u32,
+    code_off: u32,
+    code_len: u32,
+    param_count: u32,
+    result_count: u32,
+    total_locals: u32,
+    frame_slots: u32,
+    has_calls: bool,
+    has_loops: bool,
+    has_v128: bool,
+    used_optimizer: bool,
+    unwind: observability.UnwindPlan,
+};
+
+/// Refcounted, verified, read-only executable Wasm AOT code module shared
+/// across any number of isolated `wasm.Instance`s (#480 / #499 / #1275).
+///
+/// On macOS and Linux, all functions in the artifact are packed into ONE
+/// contiguous W^X executable mapping (1 `mmap` + 1 W^X transition + 1 icache
+/// flush regardless of function count). On Windows, each function is published
+/// via `ArtifactEnvelope.publishVerified()` so Windows SEH `RUNTIME_FUNCTION`
+/// unwind tables remain registered per function, while still sharing those
+/// mappings across all `Instance`s.
+pub const SharedAotModule = struct {
     allocator: std.mem.Allocator,
-    inst: *exec.Instance,
-    bytes: []const u8,
-    host_cpu_features: u64,
-    limits: artifact_format.ResourceLimits,
-) AotError!LoadReport {
-    const host_abi = backend_contract.TargetAbi.host() orelse return error.TargetMismatch;
-    if (!baseline.supported) return error.UnsupportedTarget;
-    if (executable_memory.runtimePolicy() == .restricted_no_jit) return error.PolicyRestricted;
+    compat_digest: [32]u8,
+    raw_sha256: [32]u8,
+    payload_sha256: [32]u8,
+    /// Single packed RX mapping on macOS/Linux (`null` when `funcs.len == 0`
+    /// or on Windows where `per_func_memories` holds SEH-registered mappings).
+    packed_memory: ?executable_memory.Memory = null,
+    /// Per-function SEH-registered RX mappings on Windows (`&.{}` elsewhere).
+    per_func_memories: []executable_memory.Memory = &.{},
+    funcs: []PackedFuncMeta,
+    code_bytes: usize,
+    refcount: std.atomic.Value(usize),
 
-    const expected = artifact_format.CompatibilityKey{
-        .engine_semantics_version = semantics_version,
-        .feature_flags = featureFlags(inst.module.features),
-        .target_abi = host_abi,
-        .cpu_features = host_cpu_features,
-        .deps_fingerprint = moduleFingerprint(inst.module),
-    };
-    var decoded = try artifact_format.decodeVerified(allocator, bytes, expected, limits);
-    defer decoded.deinit();
-    if (decoded.kind != .wasm_aot) return error.InvalidArtifactKind;
-    if ((decoded.constants.len % fields_per_func) != 0) return error.MalformedAotMetadata;
+    fn retain(self: *SharedAotModule) void {
+        const prev = self.refcount.fetchAdd(1, .acq_rel);
+        std.debug.assert(prev > 0);
+    }
 
-    const fn_count = decoded.constants.len / fields_per_func;
-    const ParsedFn = struct {
-        def_idx: u32,
-        code_off: u32,
-        code_len: u32,
-        cc: baseline.CompiledCode,
-    };
-    var parsed = try allocator.alloc(ParsedFn, fn_count);
-    defer allocator.free(parsed);
+    fn release(self: *SharedAotModule) void {
+        if (self.refcount.fetchSub(1, .acq_rel) == 1) {
+            const alloc = self.allocator;
+            if (self.packed_memory) |*mem| mem.deinit();
+            for (self.per_func_memories) |*mem| mem.deinit();
+            if (self.per_func_memories.len != 0) alloc.free(self.per_func_memories);
+            alloc.free(self.funcs);
+            alloc.destroy(self);
+        }
+    }
 
-    // Phase 1: validate ALL descriptors, code slices, and backend contracts
-    // BEFORE touching executable memory or mutating Instance state!
-    var prev_def: ?u32 = null;
-    var total_code_bytes: usize = 0;
-    for (0..fn_count) |idx| {
-        const base = idx * fields_per_func;
-        const def_idx = try readConstU32(decoded.constants[base + 0]);
-        const code_off = try readConstU32(decoded.constants[base + 1]);
-        const code_len = try readConstU32(decoded.constants[base + 2]);
-        const param_count = try readConstU32(decoded.constants[base + 3]);
-        const result_count = try readConstU32(decoded.constants[base + 4]);
-        const total_locals = try readConstU32(decoded.constants[base + 5]);
-        const frame_slots = try readConstU32(decoded.constants[base + 6]);
-        const flags_bits = try readConstU32(decoded.constants[base + 7]);
-        const unwind_kind = try readConstU32(decoded.constants[base + 8]);
-        const epilogue_off = try readConstU32(decoded.constants[base + 9]);
-        const saved_packed = try readConstU32(decoded.constants[base + 10]);
+    fn releaseErased(raw: *anyopaque) void {
+        const self: *SharedAotModule = @ptrCast(@alignCast(raw));
+        self.release();
+    }
 
-        if (def_idx >= inst.module.funcs.len) return error.MalformedAotMetadata;
-        if (prev_def) |p| if (def_idx <= p) return error.MalformedAotMetadata;
-        prev_def = def_idx;
+    fn codeSliceAt(self: *const SharedAotModule, idx: usize) []const u8 {
+        const f = self.funcs[idx];
+        if (self.packed_memory) |*mem| {
+            return mem.executableBytes()[f.code_off .. f.code_off + f.code_len];
+        }
+        return self.per_func_memories[idx].executableBytes();
+    }
 
-        const end_off = std.math.add(usize, code_off, code_len) catch return error.MalformedAotMetadata;
-        if (end_off > decoded.code.len or code_len == 0) return error.MalformedAotMetadata;
-        const fn_code = decoded.code[code_off..end_off];
+    /// Fail-closed verifier and W^X publisher: validates SHA-256 integrity,
+    /// `CompatibilityKey`, module fingerprint, host ABI, CPU features, code
+    /// budget, and every function's `ArtifactEnvelope` BEFORE mapping any W^X
+    /// executable memory.
+    pub fn publishFromBytes(
+        allocator: std.mem.Allocator,
+        mod: *const types.Module,
+        bytes: []const u8,
+        host_cpu_features: u64,
+        limits: artifact_format.ResourceLimits,
+        max_code_bytes: ?usize,
+    ) AotError!*SharedAotModule {
+        const host_abi = backend_contract.TargetAbi.host() orelse return error.TargetMismatch;
+        if (!baseline.supported) return error.UnsupportedTarget;
+        if (executable_memory.runtimePolicy() == .restricted_no_jit) return error.PolicyRestricted;
 
-        const unwind: observability.UnwindPlan = switch (unwind_kind) {
-            1 => .{ .aarch64_frame_pointer = .{
-                .epilogue_offset = epilogue_off,
-                .saved_gpr_count = @truncate(saved_packed & 0xff),
-                .saved_float_count = @truncate((saved_packed >> 8) & 0xff),
-            } },
-            2 => .{ .x86_64_frame_pointer = .{
-                .epilogue_offset = epilogue_off,
-                .saved_gpr_count = @truncate(saved_packed & 0xff),
-            } },
-            else => return error.MalformedAotMetadata,
+        const expected = artifact_format.CompatibilityKey{
+            .engine_semantics_version = semantics_version,
+            .feature_flags = featureFlags(mod.features),
+            .target_abi = host_abi,
+            .cpu_features = host_cpu_features,
+            .deps_fingerprint = moduleFingerprint(mod),
         };
-        const used_opt = (flags_bits & 8) != 0;
-        const env = backend_contract.ArtifactEnvelope{
-            .abi = host_abi,
-            .kind = if (used_opt) .wasm_optimizer else .wasm_baseline,
-            .code = fn_code,
-            .unwind = unwind,
-        };
-        env.verify() catch return error.MalformedAotMetadata;
+        var decoded = try artifact_format.decodeVerified(allocator, bytes, expected, limits);
+        defer decoded.deinit();
+        if (decoded.kind != .wasm_aot) return error.InvalidArtifactKind;
+        if ((decoded.constants.len % fields_per_func) != 0) return error.MalformedAotMetadata;
 
-        total_code_bytes = std.math.add(usize, total_code_bytes, code_len) catch return error.CodeBudgetExceeded;
-        if (total_code_bytes > inst.native_code_budget_bytes) return error.CodeBudgetExceeded;
+        const fn_count = decoded.constants.len / fields_per_func;
+        const funcs = try allocator.alloc(PackedFuncMeta, fn_count);
+        errdefer allocator.free(funcs);
 
-        parsed[idx] = .{
-            .def_idx = def_idx,
-            .code_off = code_off,
-            .code_len = code_len,
-            .cc = .{
-                .allocator = allocator,
+        // Phase 1: validate ALL descriptors, code bounds, alignment, and
+        // backend contracts BEFORE touching executable memory!
+        var prev_def: ?u32 = null;
+        var prev_end_off: usize = 0;
+        var total_code_bytes: usize = 0;
+        for (0..fn_count) |idx| {
+            const base = idx * fields_per_func;
+            const def_idx = try readConstU32(decoded.constants[base + 0]);
+            const code_off = try readConstU32(decoded.constants[base + 1]);
+            const code_len = try readConstU32(decoded.constants[base + 2]);
+            const param_count = try readConstU32(decoded.constants[base + 3]);
+            const result_count = try readConstU32(decoded.constants[base + 4]);
+            const total_locals = try readConstU32(decoded.constants[base + 5]);
+            const frame_slots = try readConstU32(decoded.constants[base + 6]);
+            const flags_bits = try readConstU32(decoded.constants[base + 7]);
+            const unwind_kind = try readConstU32(decoded.constants[base + 8]);
+            const epilogue_off = try readConstU32(decoded.constants[base + 9]);
+            const saved_packed = try readConstU32(decoded.constants[base + 10]);
+
+            if (def_idx >= mod.funcs.len) return error.MalformedAotMetadata;
+            if (prev_def) |p| if (def_idx <= p) return error.MalformedAotMetadata;
+            prev_def = def_idx;
+
+            if (code_off < prev_end_off or (code_off % 16) != 0) return error.MalformedAotMetadata;
+            const end_off = std.math.add(usize, code_off, code_len) catch return error.MalformedAotMetadata;
+            if (end_off > decoded.code.len or code_len == 0) return error.MalformedAotMetadata;
+            prev_end_off = end_off;
+            const fn_code = decoded.code[code_off..end_off];
+
+            const unwind: observability.UnwindPlan = switch (unwind_kind) {
+                1 => .{ .aarch64_frame_pointer = .{
+                    .epilogue_offset = epilogue_off,
+                    .saved_gpr_count = @truncate(saved_packed & 0xff),
+                    .saved_float_count = @truncate((saved_packed >> 8) & 0xff),
+                } },
+                2 => .{ .x86_64_frame_pointer = .{
+                    .epilogue_offset = epilogue_off,
+                    .saved_gpr_count = @truncate(saved_packed & 0xff),
+                } },
+                else => return error.MalformedAotMetadata,
+            };
+            const used_opt = (flags_bits & 8) != 0;
+            const env = backend_contract.ArtifactEnvelope{
+                .abi = host_abi,
+                .kind = if (used_opt) .wasm_optimizer else .wasm_baseline,
                 .code = fn_code,
+                .unwind = unwind,
+            };
+            env.verify() catch return error.MalformedAotMetadata;
+
+            total_code_bytes = std.math.add(usize, total_code_bytes, code_len) catch return error.CodeBudgetExceeded;
+            if (max_code_bytes) |cap| {
+                if (total_code_bytes > cap) return error.CodeBudgetExceeded;
+            }
+
+            funcs[idx] = .{
+                .def_idx = def_idx,
+                .code_off = code_off,
+                .code_len = code_len,
                 .param_count = param_count,
                 .result_count = result_count,
                 .total_locals = total_locals,
@@ -525,28 +611,418 @@ pub fn loadIntoInstance(
                 .has_v128 = (flags_bits & 4) != 0,
                 .used_optimizer = used_opt,
                 .unwind = unwind,
-            },
+            };
+        }
+
+        // Phase 2: publish verified machine code into W^X executable memory.
+        var packed_mem: ?executable_memory.Memory = null;
+        errdefer if (packed_mem) |*m| m.deinit();
+        var per_func_mems: []executable_memory.Memory = &.{};
+        var per_func_init: usize = 0;
+        errdefer {
+            for (per_func_mems[0..per_func_init]) |*m| m.deinit();
+            if (per_func_mems.len != 0) allocator.free(per_func_mems);
+        }
+
+        if (fn_count > 0) {
+            if (comptime builtin.os.tag == .windows) {
+                per_func_mems = try allocator.alloc(executable_memory.Memory, fn_count);
+                for (funcs, 0..) |f, idx| {
+                    const fn_code = decoded.code[f.code_off .. f.code_off + f.code_len];
+                    const env = backend_contract.ArtifactEnvelope{
+                        .abi = host_abi,
+                        .kind = if (f.used_optimizer) .wasm_optimizer else .wasm_baseline,
+                        .code = fn_code,
+                        .unwind = f.unwind,
+                    };
+                    const pub_res = env.publishVerified() catch |err| switch (err) {
+                        error.UnsupportedTarget, error.ProfileMismatch => return error.UnsupportedTarget,
+                        error.JitPolicyRestricted => return error.PolicyRestricted,
+                        error.CodeBudgetExceeded => return error.CodeBudgetExceeded,
+                        else => return error.OutOfMemory,
+                    };
+                    per_func_mems[idx] = pub_res.memory;
+                    per_func_init += 1;
+                }
+            } else {
+                var mem = executable_memory.Memory.init(decoded.code.len) catch |err| switch (err) {
+                    error.UnsupportedTarget => return error.UnsupportedTarget,
+                    error.JitPolicyRestricted => return error.PolicyRestricted,
+                    error.CodeBudgetExceeded => return error.CodeBudgetExceeded,
+                    else => return error.OutOfMemory,
+                };
+                errdefer mem.deinit();
+                @memcpy(mem.writableBytes()[0..decoded.code.len], decoded.code);
+                mem.publish(decoded.code.len) catch return error.OutOfMemory;
+                packed_mem = mem;
+            }
+        }
+
+        var raw_sha256: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &raw_sha256, .{});
+
+        const shared = try allocator.create(SharedAotModule);
+        shared.* = .{
+            .allocator = allocator,
+            .compat_digest = computeCompatDigest(expected),
+            .raw_sha256 = raw_sha256,
+            .payload_sha256 = decoded.sha256,
+            .packed_memory = packed_mem,
+            .per_func_memories = per_func_mems,
+            .funcs = funcs,
+            .code_bytes = total_code_bytes,
+            .refcount = .init(1),
+        };
+        return shared;
+    }
+
+    pub fn installIntoInstance(
+        self: *SharedAotModule,
+        allocator: std.mem.Allocator,
+        inst: *exec.Instance,
+    ) AotError!LoadReport {
+        if (!baseline.supported) return error.UnsupportedTarget;
+        if (executable_memory.runtimePolicy() == .restricted_no_jit) return error.PolicyRestricted;
+
+        const store = (try inst.ensureNativeBaselineStore()) orelse return error.UnsupportedTarget;
+        const entries = try allocator.alloc(baseline.SharedPrecompiledEntry, self.funcs.len);
+        defer allocator.free(entries);
+
+        for (self.funcs, 0..) |f, idx| {
+            entries[idx] = .{
+                .def_idx = f.def_idx,
+                .code_slice = self.codeSliceAt(idx),
+                .param_count = f.param_count,
+                .result_count = f.result_count,
+                .total_locals = f.total_locals,
+                .frame_slots = f.frame_slots,
+                .has_calls = f.has_calls,
+                .has_loops = f.has_loops,
+                .has_v128 = f.has_v128,
+                .used_optimizer = f.used_optimizer,
+                .unwind = f.unwind,
+            };
+        }
+
+        // Retain one reference for `store`; if `installSharedPrecompiledBatch`
+        // fails, release that reference immediately (errdefer).
+        self.retain();
+        errdefer self.release();
+        const owner = baseline.SharedCodeOwner{
+            .ctx = @ptrCast(self),
+            .release = releaseErased,
+        };
+        const rep = try store.installSharedPrecompiledBatch(inst.module, entries, owner);
+        return .{
+            .loaded_functions = rep.loaded_functions,
+            .optimized_functions = rep.optimized_functions,
+            .code_bytes = rep.code_bytes,
+            .sha256 = self.payload_sha256,
+        };
+    }
+};
+
+/// Refcounted handle to a verified, already-published `SharedAotModule`.
+/// Safe to hold, share across threads, and install into isolated `wasm.Instance`s
+/// even after the originating `WasmAotCache` evicts the entry or calls `deinit()`.
+pub const SharedAotHandle = struct {
+    module: *SharedAotModule,
+
+    pub fn retain(self: SharedAotHandle) SharedAotHandle {
+        self.module.retain();
+        return self;
+    }
+
+    pub fn release(self: SharedAotHandle) void {
+        self.module.release();
+    }
+
+    pub fn codeBytes(self: SharedAotHandle) usize {
+        return self.module.code_bytes;
+    }
+
+    pub fn functionCount(self: SharedAotHandle) usize {
+        return self.module.funcs.len;
+    }
+
+    pub fn sha256(self: SharedAotHandle) [32]u8 {
+        return self.module.payload_sha256;
+    }
+
+    pub fn installIntoInstance(
+        self: SharedAotHandle,
+        allocator: std.mem.Allocator,
+        inst: *exec.Instance,
+    ) AotError!LoadReport {
+        return self.module.installIntoInstance(allocator, inst);
+    }
+};
+
+/// Configuration for the bounded process-shared `WasmAotCache` (#480 / #499 / #1275).
+pub const CacheConfig = struct {
+    max_modules: usize = 16,
+    max_code_bytes: usize = 32 * 1024 * 1024,
+};
+
+pub const CacheStats = struct {
+    hits: u64 = 0,
+    misses: u64 = 0,
+    evictions: u64 = 0,
+    uncached_oversize: u64 = 0,
+    current_modules: usize = 0,
+    current_code_bytes: usize = 0,
+    peak_code_bytes: usize = 0,
+    installations: u64 = 0,
+};
+
+/// Bounded, LRU-evicted, executable-byte-budgeted, thread-safe, refcounted
+/// cache of packed `SharedAotModule`s (#480 / #486 / #499 / #1275).
+///
+/// Synchronization ruling (`docs/threads/bindings.md`):
+/// - `entries`, `current_code_bytes`, `peak_code_bytes`, `hits`, `misses`,
+///   `evictions`, and `uncached_oversize` are strictly protected by `mutex`.
+/// - Artifact verification, W^X publication, and unmapping happen OUTSIDE
+///   `mutex` so concurrent cold loads never serialize and hostile inputs never
+///   pollute or hold the cache.
+pub const WasmAotCache = struct {
+    allocator: std.mem.Allocator,
+    config: CacheConfig,
+    mutex: std.atomic.Mutex = .unlocked,
+    /// Ordered MRU (index 0) to LRU (index `len - 1`).
+    entries: std.ArrayListUnmanaged(*SharedAotModule) = .empty,
+    current_code_bytes: usize = 0,
+    peak_code_bytes: usize = 0,
+    hits: u64 = 0,
+    misses: u64 = 0,
+    evictions: u64 = 0,
+    uncached_oversize: u64 = 0,
+    installations: std.atomic.Value(u64) = .init(0),
+
+    pub fn init(allocator: std.mem.Allocator, config: CacheConfig) WasmAotCache {
+        return .{
+            .allocator = allocator,
+            .config = config,
         };
     }
 
-    // Phase 2: install every verified function into Instance's baseline.Store.
-    const store = (try inst.ensureNativeBaselineStore()) orelse return error.UnsupportedTarget;
-    var loaded: usize = 0;
-    var optimized: usize = 0;
-    var installed_bytes: usize = 0;
-    for (parsed) |*p| {
-        try store.installPrecompiled(inst.module, p.def_idx, &p.cc);
-        loaded += 1;
-        if (p.cc.used_optimizer) optimized += 1;
-        installed_bytes += p.code_len;
+    fn lock(self: *WasmAotCache) void {
+        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
     }
 
-    return .{
-        .loaded_functions = loaded,
-        .optimized_functions = optimized,
-        .code_bytes = installed_bytes,
-        .sha256 = decoded.sha256,
-    };
+    fn unlock(self: *WasmAotCache) void {
+        self.mutex.unlock();
+    }
+
+    fn promoteToMruLocked(self: *WasmAotCache, idx: usize) void {
+        if (idx == 0) return;
+        const entry = self.entries.items[idx];
+        var i = idx;
+        while (i > 0) : (i -= 1) {
+            self.entries.items[i] = self.entries.items[i - 1];
+        }
+        self.entries.items[0] = entry;
+    }
+
+    pub fn clear(self: *WasmAotCache) void {
+        while (true) {
+            var batch: [32]*SharedAotModule = undefined;
+            var batch_len: usize = 0;
+
+            self.lock();
+            while (self.entries.items.len > 0 and batch_len < batch.len) {
+                const entry = self.entries.pop().?;
+                self.current_code_bytes -= entry.code_bytes;
+                batch[batch_len] = entry;
+                batch_len += 1;
+            }
+            self.unlock();
+
+            for (batch[0..batch_len]) |entry| entry.release();
+            if (batch_len == 0) break;
+        }
+    }
+
+    pub fn deinit(self: *WasmAotCache) void {
+        self.clear();
+        self.lock();
+        self.entries.deinit(self.allocator);
+        self.unlock();
+    }
+
+    pub fn stats(self: *WasmAotCache) CacheStats {
+        self.lock();
+        defer self.unlock();
+        return .{
+            .hits = self.hits,
+            .misses = self.misses,
+            .evictions = self.evictions,
+            .uncached_oversize = self.uncached_oversize,
+            .current_modules = self.entries.items.len,
+            .current_code_bytes = self.current_code_bytes,
+            .peak_code_bytes = self.peak_code_bytes,
+            .installations = self.installations.load(.monotonic),
+        };
+    }
+
+    /// Acquire a verified, already-published `SharedAotHandle` for `bytes`.
+    pub fn getOrPublish(
+        self: *WasmAotCache,
+        mod: *const types.Module,
+        bytes: []const u8,
+        host_cpu_features: u64,
+        limits: artifact_format.ResourceLimits,
+    ) AotError!SharedAotHandle {
+        const host_abi = backend_contract.TargetAbi.host() orelse return error.TargetMismatch;
+        if (!baseline.supported) return error.UnsupportedTarget;
+        if (executable_memory.runtimePolicy() == .restricted_no_jit) return error.PolicyRestricted;
+
+        const expected = artifact_format.CompatibilityKey{
+            .engine_semantics_version = semantics_version,
+            .feature_flags = featureFlags(mod.features),
+            .target_abi = host_abi,
+            .cpu_features = host_cpu_features,
+            .deps_fingerprint = moduleFingerprint(mod),
+        };
+        const compat_digest = computeCompatDigest(expected);
+        var raw_sha256: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &raw_sha256, .{});
+
+        // Fast path: check cache under lock.
+        {
+            self.lock();
+            defer self.unlock();
+            for (self.entries.items, 0..) |entry, idx| {
+                if (std.mem.eql(u8, &entry.compat_digest, &compat_digest) and
+                    std.mem.eql(u8, &entry.raw_sha256, &raw_sha256))
+                {
+                    if (bytes.len > limits.max_artifact_bytes or entry.code_bytes > limits.max_code_bytes)
+                        return error.ResourceLimitExceeded;
+                    self.promoteToMruLocked(idx);
+                    entry.retain();
+                    self.hits += 1;
+                    return .{ .module = entry };
+                }
+            }
+        }
+
+        // Slow path: verify & publish outside lock.
+        const published = try SharedAotModule.publishFromBytes(
+            self.allocator,
+            mod,
+            bytes,
+            host_cpu_features,
+            limits,
+            null,
+        );
+
+        var evicted_batch: [32]*SharedAotModule = undefined;
+        var evicted_len: usize = 0;
+        var duplicate_to_drop: ?*SharedAotModule = null;
+        var result: *SharedAotModule = published;
+
+        {
+            self.lock();
+            defer self.unlock();
+            self.misses += 1;
+
+            var found_existing: ?usize = null;
+            for (self.entries.items, 0..) |entry, idx| {
+                if (std.mem.eql(u8, &entry.compat_digest, &compat_digest) and
+                    std.mem.eql(u8, &entry.raw_sha256, &raw_sha256))
+                {
+                    found_existing = idx;
+                    break;
+                }
+            }
+
+            if (found_existing) |idx| {
+                const existing = self.entries.items[idx];
+                self.promoteToMruLocked(idx);
+                existing.retain();
+                result = existing;
+                duplicate_to_drop = published;
+            } else if (self.config.max_modules == 0 or published.code_bytes > self.config.max_code_bytes) {
+                self.uncached_oversize += 1;
+            } else {
+                if (self.entries.ensureTotalCapacity(self.allocator, @min(self.config.max_modules, self.entries.items.len + 1))) |_| {
+                    while (self.entries.items.len > 0 and
+                        (self.entries.items.len >= self.config.max_modules or
+                            self.current_code_bytes + published.code_bytes > self.config.max_code_bytes))
+                    {
+                        const victim = self.entries.pop().?;
+                        self.current_code_bytes -= victim.code_bytes;
+                        self.evictions += 1;
+                        if (evicted_len < evicted_batch.len) {
+                            evicted_batch[evicted_len] = victim;
+                            evicted_len += 1;
+                        } else {
+                            victim.release();
+                        }
+                    }
+
+                    self.entries.appendAssumeCapacity(published);
+                    var i: usize = self.entries.items.len - 1;
+                    while (i > 0) : (i -= 1) {
+                        self.entries.items[i] = self.entries.items[i - 1];
+                    }
+                    self.entries.items[0] = published;
+
+                    published.retain(); // 1 for cache + 1 for caller
+                    self.current_code_bytes += published.code_bytes;
+                    if (self.current_code_bytes > self.peak_code_bytes) {
+                        self.peak_code_bytes = self.current_code_bytes;
+                    }
+                } else |_| {
+                    self.uncached_oversize += 1;
+                }
+            }
+        }
+
+        if (duplicate_to_drop) |dup| dup.release();
+        for (evicted_batch[0..evicted_len]) |victim| victim.release();
+
+        return .{ .module = result };
+    }
+
+    /// Load a cached or freshly published `SharedAotModule` into `inst`,
+    /// sharing one RX mapping across all instances of the same artifact.
+    pub fn loadIntoInstance(
+        self: *WasmAotCache,
+        inst: *exec.Instance,
+        bytes: []const u8,
+        host_cpu_features: u64,
+        limits: artifact_format.ResourceLimits,
+    ) AotError!LoadReport {
+        const handle = try self.getOrPublish(inst.module, bytes, host_cpu_features, limits);
+        defer handle.release();
+        const rep = try handle.installIntoInstance(self.allocator, inst);
+        _ = self.installations.fetchAdd(1, .monotonic);
+        return rep;
+    }
+};
+
+/// Fail-closed AOT loader: verifies container integrity, compatibility key,
+/// module fingerprint, host ABI, CPU features, code budget, and every
+/// function's `ArtifactEnvelope` BEFORE mapping any W^X executable memory,
+/// then packs all functions into ONE shared RX mapping (macOS/Linux) and
+/// installs them into `inst` for zero-compile native execution.
+pub fn loadIntoInstance(
+    allocator: std.mem.Allocator,
+    inst: *exec.Instance,
+    bytes: []const u8,
+    host_cpu_features: u64,
+    limits: artifact_format.ResourceLimits,
+) AotError!LoadReport {
+    const shared = try SharedAotModule.publishFromBytes(
+        allocator,
+        inst.module,
+        bytes,
+        host_cpu_features,
+        limits,
+        inst.native_code_budget_bytes,
+    );
+    defer shared.release();
+    return shared.installIntoInstance(allocator, inst);
 }
 
 // ===========================================================================
@@ -831,4 +1307,295 @@ test "wasm aot: AArch64 LSE + DotProd CPU feature propagation and fail-closed ga
     try exec.invoke(int_inst, 0, &.{ 0, 99 }, &out_int, &diag);
     try std.testing.expectEqual(@as(u64, 42), out_aot[0]);
     try std.testing.expectEqual(out_int[0], out_aot[0]);
+}
+
+fn buildFourFuncTestModule(alloc: std.mem.Allocator, k_mul: u8, k_add: u8) !*types.Module {
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    // 4-function module:
+    //   f0(x) = x * k_mul
+    //   f1(x) = x + k_add
+    //   f2(x) = x ^ 0x55
+    //   f3(x) = (x * k_mul) + k_add
+    const wasm_bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        // Type section: 1 type (i32) -> (i32)
+        0x01, 0x06, 0x01, 0x60, 0x01, 0x7f, 0x01, 0x7f,
+        // Function section: 4 functions of type 0
+        0x03, 0x05, 0x04, 0x00, 0x00, 0x00, 0x00,
+        // Export section: f0..f3
+        0x07, 0x15, 0x04,
+        0x02, 'f',  '0',  0x00, 0x00,
+        0x02, 'f',  '1',  0x00, 0x01,
+        0x02, 'f',  '2',  0x00, 0x02,
+        0x02, 'f',  '3',  0x00, 0x03,
+        // Code section: 4 bodies
+        0x0a, 0x24, 0x04,
+        // f0: local.get 0; i32.const k_mul; i32.mul; end (7 bytes)
+        0x07, 0x00, 0x20, 0x00, 0x41, k_mul, 0x6c, 0x0b,
+        // f1: local.get 0; i32.const k_add; i32.add; end (7 bytes)
+        0x07, 0x00, 0x20, 0x00, 0x41, k_add, 0x6a, 0x0b,
+        // f2: local.get 0; i32.const 0x25; i32.xor; end (7 bytes)
+        0x07, 0x00, 0x20, 0x00, 0x41, 0x25, 0x73, 0x0b,
+        // f3: local.get 0; i32.const k_mul; i32.mul; i32.const k_add; i32.add; end (10 bytes)
+        0x0a, 0x00, 0x20, 0x00, 0x41, k_mul, 0x6c, 0x41, k_add, 0x6a, 0x0b,
+    };
+    var diag = types.Diagnostic{};
+    const mod = try decode.decode(alloc, &wasm_bytes, &diag);
+    errdefer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+    return mod;
+}
+
+test "wasm aot: single packed RX mapping per module with per-function observability PC lookup (#480 / #501 / #1275)" {
+    if (!baseline.supported) return;
+    const host_abi = backend_contract.TargetAbi.host() orelse return;
+    const alloc = std.testing.allocator;
+    const decode = @import("decode.zig");
+
+    const mod = try buildFourFuncTestModule(alloc, 5, 11);
+    defer decode.destroyModule(alloc, mod);
+
+    const aot_bytes = try compileModule(alloc, mod, .{
+        .target_abi = host_abi,
+        .cpu_features = hostCpuFeatures(),
+        .enable_optimize = true,
+    });
+    defer alloc.free(aot_bytes);
+
+    const acct_before = executable_memory.accountingSnapshot();
+    {
+        var diag = types.Diagnostic{};
+        const aot_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+        defer exec.destroyInstance(alloc, aot_inst);
+        const int_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+        defer exec.destroyInstance(alloc, int_inst);
+        int_inst.enable_native_baseline = false;
+
+        const rep = try loadIntoInstance(alloc, aot_inst, aot_bytes, hostCpuFeatures(), .{});
+        try std.testing.expectEqual(@as(usize, 4), rep.loaded_functions);
+
+        // On macOS/Linux, all 4 functions share ONE packed W^X mapping!
+        const acct_loaded = executable_memory.accountingSnapshot();
+        if (builtin.os.tag != .windows) {
+            try std.testing.expectEqual(acct_before.live_mappings + 1, acct_loaded.live_mappings);
+            try std.testing.expectEqual(acct_before.total_publications + 1, acct_loaded.total_publications);
+        }
+
+        // Verify exact live execution parity across all 4 packed functions.
+        const store = (try aot_inst.ensureNativeBaselineStore()).?;
+        const expected_names = [_][]const u8{ "f0", "f1", "f2", "f3" };
+        for (0..4) |fn_idx| {
+            var out_aot = [_]u64{0};
+            var out_int = [_]u64{0};
+            try exec.invoke(aot_inst, @intCast(fn_idx), &.{17}, &out_aot, &diag);
+            try exec.invoke(int_inst, @intCast(fn_idx), &.{17}, &out_int, &diag);
+            try std.testing.expectEqual(out_int[0], out_aot[0]);
+
+            // Signal-safe observability registry must resolve each individual
+            // function's PC inside the shared packed RX segment (#501).
+            const pc = store.call_entries[fn_idx];
+            try std.testing.expect(pc != 0);
+            var sym_buf: [128]u8 = undefined;
+            var fn_buf: [64]u8 = undefined;
+            var url_buf: [32]u8 = undefined;
+            const snap = (try store.lookupNativePc(pc, .{
+                .symbol_name = &sym_buf,
+                .function_name = &fn_buf,
+                .source_url = &url_buf,
+            })) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(expected_names[fn_idx], snap.function_name);
+        }
+    }
+    const acct_after = executable_memory.accountingSnapshot();
+    try std.testing.expectEqual(acct_before.live_mappings, acct_after.live_mappings);
+    try std.testing.expectEqual(acct_before.live_mapping_bytes, acct_after.live_mapping_bytes);
+}
+
+test "wasm aot: WasmAotCache shares one RX mapping across instances, enforces LRU & oversize bypass, and survives cache.deinit (#480 / #499 / #1275)" {
+    if (!baseline.supported) return;
+    const host_abi = backend_contract.TargetAbi.host() orelse return;
+    const alloc = std.testing.allocator;
+    const decode = @import("decode.zig");
+    const host_feats = hostCpuFeatures();
+
+    const mod_a = try buildFourFuncTestModule(alloc, 3, 7);
+    defer decode.destroyModule(alloc, mod_a);
+    const mod_b = try buildFourFuncTestModule(alloc, 5, 9);
+    defer decode.destroyModule(alloc, mod_b);
+    const mod_c = try buildFourFuncTestModule(alloc, 7, 13);
+    defer decode.destroyModule(alloc, mod_c);
+
+    const aot_a = try compileModule(alloc, mod_a, .{ .target_abi = host_abi, .cpu_features = host_feats });
+    defer alloc.free(aot_a);
+    const aot_b = try compileModule(alloc, mod_b, .{ .target_abi = host_abi, .cpu_features = host_feats });
+    defer alloc.free(aot_b);
+    const aot_c = try compileModule(alloc, mod_c, .{ .target_abi = host_abi, .cpu_features = host_feats });
+    defer alloc.free(aot_c);
+
+    const acct_before = executable_memory.accountingSnapshot();
+    {
+        var cache = WasmAotCache.init(alloc, .{ .max_modules = 2, .max_code_bytes = 4 * 1024 * 1024 });
+        var diag = types.Diagnostic{};
+
+        // Load mod_a into 4 independent instances -> ONLY 1 RX mapping published!
+        var insts: [4]*exec.Instance = undefined;
+        var insts_init: usize = 0;
+        defer for (insts[0..insts_init]) |inst| exec.destroyInstance(alloc, inst);
+
+        for (0..4) |i| {
+            insts[i] = try exec.instantiate(alloc, mod_a, .{}, &diag);
+            insts_init += 1;
+            const rep = try cache.loadIntoInstance(insts[i], aot_a, host_feats, .{});
+            try std.testing.expectEqual(@as(usize, 4), rep.loaded_functions);
+        }
+        if (builtin.os.tag != .windows) {
+            const acct_4 = executable_memory.accountingSnapshot();
+            try std.testing.expectEqual(acct_before.live_mappings + 1, acct_4.live_mappings);
+            try std.testing.expectEqual(acct_before.total_publications + 1, acct_4.total_publications);
+        }
+        try std.testing.expectEqual(@as(u64, 1), cache.stats().misses);
+        try std.testing.expectEqual(@as(u64, 3), cache.stats().hits);
+
+        // Insert mod_b, then hit mod_a (retaining a detached handle across cache.deinit),
+        // then insert mod_c -> must evict mod_b (LRU).
+        const hb = try cache.getOrPublish(mod_b, aot_b, host_feats, .{});
+        hb.release();
+        const detached_a = try cache.getOrPublish(mod_a, aot_a, host_feats, .{});
+        defer detached_a.release();
+        const hc = try cache.getOrPublish(mod_c, aot_c, host_feats, .{});
+        hc.release();
+
+        const st = cache.stats();
+        try std.testing.expectEqual(@as(usize, 2), st.current_modules);
+        try std.testing.expectEqual(@as(u64, 1), st.evictions);
+        try std.testing.expectEqual(@as(u64, 4), st.installations);
+
+        // Destroy cache while all 4 instances and `detached_a` are still alive!
+        cache.deinit();
+
+        // All 4 surviving instances must still execute live via shared RX code.
+        for (insts) |inst| {
+            var out = [_]u64{0};
+            try exec.invoke(inst, 3, &.{10}, &out, &diag);
+            try std.testing.expectEqual(@as(u64, 37), out[0]); // 10*3 + 7
+        }
+
+        // Detached handle must still install into a fresh 5th instance and run!
+        const inst5 = try exec.instantiate(alloc, mod_a, .{}, &diag);
+        defer exec.destroyInstance(alloc, inst5);
+        _ = try detached_a.installIntoInstance(alloc, inst5);
+        var out5 = [_]u64{0};
+        try exec.invoke(inst5, 3, &.{12}, &out5, &diag);
+        try std.testing.expectEqual(@as(u64, 43), out5[0]); // 12*3 + 7
+
+        // Oversize bypass: tiny max_code_bytes must succeed without polluting cache.
+        var tiny = WasmAotCache.init(alloc, .{ .max_modules = 4, .max_code_bytes = 8 });
+        defer tiny.deinit();
+        const over_inst = try exec.instantiate(alloc, mod_a, .{}, &diag);
+        defer exec.destroyInstance(alloc, over_inst);
+        const over_rep = try tiny.loadIntoInstance(over_inst, aot_a, host_feats, .{});
+        try std.testing.expectEqual(@as(usize, 4), over_rep.loaded_functions);
+        try std.testing.expectEqual(@as(usize, 0), tiny.stats().current_modules);
+        try std.testing.expectEqual(@as(u64, 1), tiny.stats().uncached_oversize);
+    }
+
+    // All shared RX mappings must be cleanly retired once instances + handles + cache exit.
+    const acct_after = executable_memory.accountingSnapshot();
+    try std.testing.expectEqual(acct_before.live_mappings, acct_after.live_mappings);
+    try std.testing.expectEqual(acct_before.live_mapping_bytes, acct_after.live_mapping_bytes);
+}
+
+test "wasm aot: concurrent multi-threaded WasmAotCache loading, eviction, and live native execution (#480 / #486 / #1275)" {
+    if (!baseline.supported) return;
+    const host_abi = backend_contract.TargetAbi.host() orelse return;
+    const alloc = std.testing.allocator;
+    const decode = @import("decode.zig");
+    const host_feats = hostCpuFeatures();
+
+    const mods = [3]*types.Module{
+        try buildFourFuncTestModule(alloc, 3, 5),
+        try buildFourFuncTestModule(alloc, 7, 11),
+        try buildFourFuncTestModule(alloc, 9, 13),
+    };
+    defer for (mods) |m| decode.destroyModule(alloc, m);
+
+    const aots = [3][]u8{
+        try compileModule(alloc, mods[0], .{ .target_abi = host_abi, .cpu_features = host_feats }),
+        try compileModule(alloc, mods[1], .{ .target_abi = host_abi, .cpu_features = host_feats }),
+        try compileModule(alloc, mods[2], .{ .target_abi = host_abi, .cpu_features = host_feats }),
+    };
+    defer for (aots) |b| alloc.free(b);
+
+    const expected_muls = [3]u64{ 3, 7, 9 };
+    const expected_adds = [3]u64{ 5, 11, 13 };
+
+    const acct_before = executable_memory.accountingSnapshot();
+    {
+        // Tight cap (2 for 3 modules) forces continuous concurrent hits,
+        // misses, deduplication races, and LRU evictions while threads execute
+        // live shared RX code under TSan.
+        var cache = WasmAotCache.init(alloc, .{ .max_modules = 2, .max_code_bytes = 4 * 1024 * 1024 });
+        defer cache.deinit();
+
+        const WorkerCtx = struct {
+            cache: *WasmAotCache,
+            mods: *const [3]*types.Module,
+            aots: *const [3][]u8,
+            host_feats: u64,
+            tid: usize,
+            failed: std.atomic.Value(bool) = .init(false),
+
+            fn run(ctx: *@This()) void {
+                const t_alloc = std.heap.page_allocator;
+                var diag = types.Diagnostic{};
+                for (0..12) |iter| {
+                    const idx = (ctx.tid + iter) % 3;
+                    const inst = exec.instantiate(t_alloc, ctx.mods[idx], .{}, &diag) catch {
+                        ctx.failed.store(true, .release);
+                        return;
+                    };
+                    defer exec.destroyInstance(t_alloc, inst);
+
+                    _ = ctx.cache.loadIntoInstance(inst, ctx.aots[idx], ctx.host_feats, .{}) catch {
+                        ctx.failed.store(true, .release);
+                        return;
+                    };
+                    var out = [_]u64{0};
+                    const x: u64 = @intCast(ctx.tid * 10 + iter + 1);
+                    exec.invoke(inst, 3, &.{x}, &out, &diag) catch {
+                        ctx.failed.store(true, .release);
+                        return;
+                    };
+                    const want = x * expected_muls[idx] + expected_adds[idx];
+                    if (out[0] != want) {
+                        ctx.failed.store(true, .release);
+                        return;
+                    }
+                }
+            }
+        };
+
+        var ctxs: [4]WorkerCtx = undefined;
+        var threads: [4]std.Thread = undefined;
+        for (0..4) |t| {
+            ctxs[t] = .{
+                .cache = &cache,
+                .mods = &mods,
+                .aots = &aots,
+                .host_feats = host_feats,
+                .tid = t,
+            };
+            threads[t] = try std.Thread.spawn(.{}, WorkerCtx.run, .{&ctxs[t]});
+        }
+        for (&threads) |t| t.join();
+        for (&ctxs) |*c_item| try std.testing.expect(!c_item.failed.load(.acquire));
+
+        try std.testing.expectEqual(@as(u64, 4 * 12), cache.stats().installations);
+        try std.testing.expect(cache.stats().current_modules <= 2);
+    }
+
+    const acct_after = executable_memory.accountingSnapshot();
+    try std.testing.expectEqual(acct_before.live_mappings, acct_after.live_mappings);
+    try std.testing.expectEqual(acct_before.live_mapping_bytes, acct_after.live_mapping_bytes);
 }
