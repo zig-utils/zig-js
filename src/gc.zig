@@ -1824,10 +1824,12 @@ fn finalizeObjectBacking(o: *Object, a: std.mem.Allocator) usize {
     }
     if (flags.arg_map_names) {
         const cold = o.coldState().?;
+        if (cold.arg_map_names_owned_strings) {
+            for (cold.arg_map_names) |nm| if (nm.len != 0) a.free(nm);
+            cold.arg_map_names_owned_strings = false;
+        }
         a.free(cold.arg_map_names);
-        if (cold.arg_map_names_text.len != 0) a.free(cold.arg_map_names_text);
         cold.arg_map_names = &.{};
-        cold.arg_map_names_text = &.{};
         released += 1;
     }
     if (flags.arg_map_values) {

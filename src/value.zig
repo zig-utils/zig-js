@@ -2712,9 +2712,11 @@ pub const ObjectColdState = struct {
     /// its key_order slot; when false, live membership in `key_order` is simply
     /// `shape ∪ accessors`, avoiding an O(N) linear scan per property insertion.
     key_order_has_conversion: bool = false,
+    /// True when each non-empty slice in `arg_map_names` was duplicated into
+    /// the object's backing allocator (dynamic-code functions, #1143).
+    arg_map_names_owned_strings: bool = false,
     arg_map_env: ?*anyopaque = null,
     arg_map_names: [][]const u8 = &.{},
-    arg_map_names_text: []u8 = &.{},
     /// Sloppy VM-frame parameter cells. The owning arguments object and any
     /// live/captured frame both address these atomic Value words; severing an
     /// arguments index removes only the object's [[ParameterMap]] edge.

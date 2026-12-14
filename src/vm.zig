@@ -4870,6 +4870,7 @@ const OptimizerCallTarget = struct {
 
 fn optimizerCallTarget(function: *Function) ?OptimizerCallTarget {
     const chunk = function.compiledChunk() orelse return null;
+    if (chunk.reclaimable) return null;
     const generation = chunk.optimizer_tier.generation.load(.acquire);
     const artifact = chunk.optimizer_tier.loadArtifact(jit.CompiledCode) orelse return null;
     if (chunk.optimizer_tier.generation.load(.acquire) != generation) return null;
@@ -8026,6 +8027,12 @@ fn optimizerArtifactProfitable(chunk: *const Chunk, compiled: *const jit.Compile
     return @as(usize, compiled.unlowered_runtime_operations) * 100 <= chunk.code.items.len * optimizer_max_runtime_operation_percent;
 }
 
+fn trackReclaimableJitChunk(vm: *Interpreter, owner: *jit.Owner, chunk: *Chunk) bool {
+    if (!chunk.reclaimable) return true;
+    const code_owner = vm.call_state.current_code_owner orelse return false;
+    return Interpreter.ownedCodeArenaOf(code_owner).trackJitChunk(owner, chunk);
+}
+
 fn loadOrCompileOptimizer(
     vm: *Interpreter,
     owner: *jit.Owner,
@@ -8039,7 +8046,6 @@ fn loadOrCompileOptimizer(
     // slower; do not replace a proven whole-loop tier merely because the later
     // profiling threshold was crossed. Effect/property chunks that baseline
     // cannot compile still reach the optimizer normally.
-    if (chunk.reclaimable) return null;
     if (prefer_managed_baseline)
         if (chunk.tier.loadCode()) |baseline| if (baseline.manages_steps) return null;
     // A destructuring formal is initialized by a bytecode ENTRY PROLOGUE that
@@ -8070,7 +8076,6 @@ fn loadOrCompileOptimizerForOsr(
     prefer_managed_baseline: bool,
     origin: jit.NativeCodeOrigin,
 ) ?*const jit.CompiledCode {
-    if (chunk.reclaimable) return null;
     if (prefer_managed_baseline)
         if (chunk.tier.loadCode()) |baseline| if (baseline.manages_steps) return null;
     if (chunk.destructuring_parameter_indices.len != 0) return null;
@@ -8125,6 +8130,13 @@ fn compileAndPublishOptimizerClaim(
         recordOptimizerTierUp(vm, tier_up_started_ns, false);
         compiled.deinit();
         _ = chunk.optimizer_tier.publishRejected(claim.claim);
+        claim.release();
+        return;
+    }
+    if (!trackReclaimableJitChunk(vm, owner, chunk)) {
+        recordOptimizerTierUp(vm, tier_up_started_ns, false);
+        compiled.deinit();
+        chunk.optimizer_tier.invalidate();
         claim.release();
         return;
     }
@@ -8277,7 +8289,6 @@ fn finishChunkResult(vm: *Interpreter, exec: *Exec, chunk: *const Chunk, result:
 }
 
 fn tryRunNative(vm: *Interpreter, exec: *Exec, chunk: *Chunk, frame: ?*Frame, gen: ?*Generator) EvalError!?Value {
-    if (chunk.reclaimable) return null;
     if (gen != null or exec.ip != 0 or exec.stack.items.len != 0 or exec.handlers.items.len != 0 or
         statementHooksRequireBytecode(vm)) return null;
     // A chunk both of whose tiers refused it never runs natively again.
@@ -8334,6 +8345,13 @@ fn tryRunNative(vm: *Interpreter, exec: *Exec, chunk: *Chunk, frame: ?*Frame, ge
             claim.release();
             return null;
         };
+        if (!trackReclaimableJitChunk(vm, owner, chunk)) {
+            recordBaselineTierUp(vm, tier_up_started_ns, false);
+            compiled.deinit();
+            chunk.tier.invalidate();
+            claim.release();
+            return null;
+        }
         _ = owner.adoptAndPublishObserved(&chunk.tier, compiled, nativeCodeOrigin(vm, owner, chunk)) catch |err| {
             recordBaselineTierUp(vm, tier_up_started_ns, false);
             compiled.deinit();
@@ -17256,7 +17274,9 @@ test "vm: optimizer asymmetric branch resumes without restarting" {
     const first_steps = machine.steps;
     const function_chunk = root.fns.items[0].chunk.?;
     const artifact = function_chunk.optimizer_tier.loadArtifact(jit.CompiledCode) orelse return error.TestUnexpectedResult;
-    try std.testing.expect(artifact.has_side_exits);
+    // W2-55 (633beebd): asymmetric numeric branches execute both arms natively
+    // via per-arm step accounting instead of side-exiting.
+    try std.testing.expect(!artifact.has_side_exits);
     try std.testing.expect(artifact.manages_steps);
     try std.testing.expectEqual(@as(u64, 1), function_chunk.optimizer_tier.compileCount());
     try std.testing.expect(optimizer_native_attempts.load(.monotonic) > attempts_before);
@@ -17301,7 +17321,9 @@ test "vm: optimizer side exit restores an active catch handler" {
     const first_steps = machine.steps;
     const function_chunk = root.fns.items[0].chunk.?;
     const artifact = function_chunk.optimizer_tier.loadArtifact(jit.CompiledCode) orelse return error.TestUnexpectedResult;
-    try std.testing.expect(artifact.has_side_exits);
+    // W2-55 (633beebd): asymmetric numeric branches under an active catch
+    // execute natively while retaining exact deopt catch-handler metadata.
+    try std.testing.expect(!artifact.has_side_exits);
     try std.testing.expect(artifact.deopt.?.handlers.len != 0);
     var saw_active_handler = false;
     for (artifact.deopt.?.points) |point| if (point.handler_count != 0) {

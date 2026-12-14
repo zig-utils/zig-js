@@ -2124,6 +2124,74 @@ pub const Owner = struct {
         return true;
     }
 
+    /// Unregister and reclaim any baseline/optimizer artifacts belonging to a
+    /// GC-collected dynamic-code `Chunk` (`OwnedCodeArena` finalizer, #1143).
+    /// Safe only once the owning chunk is unreachable from every live thread,
+    /// closure, activation, and call link.
+    pub fn reclaimDetachedChunkTiers(self: *Owner, baseline_tier: *Tier, optimizer_tier: *OptimizerTier) void {
+        const allocator = self.allocator orelse return;
+        self.acquireLock();
+        defer self.lock.unlock();
+
+        var kept_tiers: usize = 0;
+        for (self.tiers.items) |tier| {
+            if (tier != baseline_tier) {
+                self.tiers.items[kept_tiers] = tier;
+                kept_tiers += 1;
+            }
+        }
+        self.tiers.items.len = kept_tiers;
+
+        var kept_opt_tiers: usize = 0;
+        for (self.optimizer_tiers.items) |tier| {
+            if (tier != optimizer_tier) {
+                self.optimizer_tiers.items[kept_opt_tiers] = tier;
+                kept_opt_tiers += 1;
+            }
+        }
+        self.optimizer_tiers.items.len = kept_opt_tiers;
+
+        var kept_codes: usize = 0;
+        var removed_count: usize = 0;
+        var removed_bytes: usize = 0;
+        for (self.codes.items) |code| {
+            if (code.baseline_tier == baseline_tier or code.optimizer_tier == optimizer_tier) {
+                code.baseline_tier = null;
+                code.optimizer_tier = null;
+                removed_count += 1;
+                removed_bytes += code.memory.mapping.len;
+                code.deinit();
+                allocator.destroy(code);
+            } else {
+                self.codes.items[kept_codes] = code;
+                kept_codes += 1;
+            }
+        }
+        self.codes.items.len = kept_codes;
+
+        // Scrub stale tier pointers on any retired artifacts awaiting epoch
+        // reclamation so `clear`/`deinit` never dereference freed chunk memory.
+        for (self.initial_execution_epoch.codes.items) |code| {
+            if (code.baseline_tier == baseline_tier) code.baseline_tier = null;
+            if (code.optimizer_tier == optimizer_tier) code.optimizer_tier = null;
+        }
+        for (self.execution_epochs.items) |epoch| {
+            for (epoch.codes.items) |code| {
+                if (code.baseline_tier == baseline_tier) code.baseline_tier = null;
+                if (code.optimizer_tier == optimizer_tier) code.optimizer_tier = null;
+            }
+        }
+
+        if (removed_count != 0) {
+            _ = self.live_artifacts.fetchSub(removed_count, .monotonic);
+            _ = self.live_bytes.fetchSub(removed_bytes, .monotonic);
+            _ = self.reclaimed_artifacts.fetchAdd(removed_count, .monotonic);
+            _ = self.reclaimed_bytes.fetchAdd(removed_bytes, .monotonic);
+            self.clearWatchedShapes();
+            for (self.codes.items) |code| self.watchPublishedShapes(code);
+        }
+    }
+
     pub fn deinit(self: *Owner) void {
         const allocator = self.allocator orelse return;
         self.beginInvalidation();

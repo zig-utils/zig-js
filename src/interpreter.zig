@@ -9557,6 +9557,26 @@ pub const Interpreter = struct {
         strings: RealmLiteralCaches.Index = .empty,
         templates: RealmLiteralCaches.Index = .empty,
         debug_locations: DebugStatementLocationIndex = .{},
+        /// JIT owner and chunks compiled from this reclaimable arena so
+        /// `finalizeNativePrivateData` unregisters and reclaims their native
+        /// code before freeing the arena (#1143).
+        jit_owner: ?*jit.Owner = null,
+        jit_chunks: std.ArrayListUnmanaged(*bc.Chunk) = .empty,
+
+        pub fn trackJitChunk(self: *OwnedCodeArena, owner: *jit.Owner, chunk: *bc.Chunk) bool {
+            self.acquire();
+            defer self.lock.unlock();
+            if (self.jit_owner) |existing| {
+                if (existing != owner) return false;
+            } else {
+                self.jit_owner = owner;
+            }
+            for (self.jit_chunks.items) |existing| {
+                if (existing == chunk) return true;
+            }
+            self.jit_chunks.append(self.arena_state.allocator(), chunk) catch return false;
+            return true;
+        }
 
         fn acquire(self: *OwnedCodeArena) void {
             var spins: usize = 0;
@@ -12644,22 +12664,19 @@ pub const Interpreter = struct {
                         };
                     }
                     // When the function's AST lives in a reclaimable code arena,
-                    // copy the mapped parameter names into the arguments object's
-                    // own backing so an escaping `arguments` never dangles (#1143).
-                    var names_text: []u8 = &.{};
+                    // duplicate each mapped parameter name into the arguments
+                    // object's own backing so an escaping `arguments` never
+                    // dangles without expanding `ObjectColdState` (#1143).
+                    var owned_name_strings = false;
+                    var duped_count: usize = 0;
+                    errdefer if (owned_name_strings) {
+                        for (names[0..duped_count]) |nm| if (nm.len != 0) names_allocator.free(nm);
+                    };
                     if (func.code_owner != null) {
-                        var total_name_bytes: usize = 0;
-                        for (names) |nm| total_name_bytes += nm.len;
-                        if (total_name_bytes != 0) {
-                            names_text = try names_allocator.alloc(u8, total_name_bytes);
-                            var cursor: usize = 0;
-                            for (names) |*nm| {
-                                if (nm.len == 0) continue;
-                                const dst = names_text[cursor .. cursor + nm.len];
-                                @memcpy(dst, nm.*);
-                                nm.* = dst;
-                                cursor += nm.len;
-                            }
+                        owned_name_strings = true;
+                        for (names, 0..) |*nm, idx| {
+                            if (nm.len != 0) nm.* = try names_allocator.dupe(u8, nm.*);
+                            duped_count = idx + 1;
                         }
                     }
                     // A mapped arguments object may outlive the call and
@@ -12667,7 +12684,7 @@ pub const Interpreter = struct {
                     call_env.markCaptured();
                     cold.arg_map_env = @ptrCast(call_env);
                     cold.arg_map_names = names;
-                    cold.arg_map_names_text = names_text;
+                    cold.arg_map_names_owned_strings = owned_name_strings;
                     cold.arg_map_severed = severed;
                 },
                 .frame => |frame| {
@@ -26694,6 +26711,11 @@ pub fn finalizeNativePrivateData(o: *value.Object, gpa: std.mem.Allocator) void 
         const owned: *Interpreter.OwnedCodeArena = @ptrCast(@alignCast(pd));
         o.private_data = null;
         o.private_data_tag = .none;
+        if (owned.jit_owner) |jit_owner| {
+            for (owned.jit_chunks.items) |chunk| {
+                jit_owner.reclaimDetachedChunkTiers(&chunk.tier, &chunk.optimizer_tier);
+            }
+        }
         owned.arena_state.deinit();
         gpa.destroy(owned);
     }
