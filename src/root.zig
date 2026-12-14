@@ -147,6 +147,7 @@ test {
     _ = @import("wasm/exec.zig");
     _ = @import("wasm/baseline.zig");
     _ = @import("wasm/baseline_x86_64.zig");
+    _ = @import("wasm/aot.zig");
     _ = @import("wasm/fuzz.zig");
     _ = @import("wasm/types.zig");
     _ = @import("wasm/validate.zig");

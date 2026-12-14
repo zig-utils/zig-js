@@ -77,6 +77,7 @@ pub const RejectionReason = enum(u8) {
 pub const Stats = struct {
     compiled_functions: usize = 0,
     optimized_functions: usize = 0,
+    aot_loaded_functions: usize = 0,
     rejected_functions: usize = 0,
     native_entries: usize = 0,
     native_traps: usize = 0,
@@ -175,6 +176,28 @@ pub const RuntimeContext = extern struct {
 };
 
 pub const EntryFn = *const fn (*RuntimeContext, [*]u64) callconv(.c) u32;
+
+/// Host-agnostic raw machine code and metadata produced by a Wasm native
+/// compiler before W^X executable publication (used both by JIT compilation
+/// and offline cross-target AOT packaging in `src/wasm/aot.zig`).
+pub const CompiledCode = struct {
+    allocator: std.mem.Allocator,
+    code: []u8,
+    param_count: u32,
+    result_count: u32,
+    total_locals: u32,
+    frame_slots: u32,
+    has_calls: bool,
+    has_loops: bool,
+    has_v128: bool,
+    used_optimizer: bool,
+    unwind: observability.UnwindPlan,
+
+    pub fn deinit(self: *CompiledCode) void {
+        self.allocator.free(self.code);
+        self.* = undefined;
+    }
+};
 
 pub const ObservabilityRecord = struct {
     symbol_name: []u8,
@@ -281,6 +304,63 @@ pub const Store = struct {
         self.acquireLock();
         defer self.unlock();
         self.observability_publisher = publisher;
+    }
+
+    /// Install a pre-verified AOT-compiled function into `slots[def_idx]`
+    /// without invoking any runtime compiler (#499 / #1168).
+    pub fn installPrecompiled(
+        self: *Store,
+        mod: *const types.Module,
+        def_idx: u32,
+        cc: *const CompiledCode,
+    ) error{ OutOfMemory, UnsupportedTarget, PolicyRestricted, CodeBudgetExceeded }!void {
+        if (def_idx >= self.slots.len) return error.UnsupportedTarget;
+        if (!supported) return error.UnsupportedTarget;
+        if (executable_memory.runtimePolicy() == .restricted_no_jit) return error.PolicyRestricted;
+
+        self.acquireLock();
+        defer self.unlock();
+        switch (self.slots[def_idx]) {
+            .compiled => return, // already installed
+            else => {},
+        }
+        if (self.stats.code_bytes + cc.code.len > self.max_code_bytes) {
+            return error.CodeBudgetExceeded;
+        }
+        const memory = executable_memory.Memory.initFromBytes(cc.code) catch |err| switch (err) {
+            error.UnsupportedTarget => return error.UnsupportedTarget,
+            else => return error.OutOfMemory,
+        };
+        const entry: EntryFn = @ptrCast(@alignCast(memory.executableBytes().ptr));
+        var compiled = CompiledFunc{
+            .memory = memory,
+            .entry = entry,
+            .param_count = cc.param_count,
+            .result_count = cc.result_count,
+            .total_locals = cc.total_locals,
+            .frame_slots = cc.frame_slots,
+            .has_calls = cc.has_calls,
+            .has_loops = cc.has_loops,
+            .has_v128 = cc.has_v128,
+            .used_optimizer = cc.used_optimizer,
+            .unwind = cc.unwind,
+        };
+        self.publishObservabilityLocked(mod, def_idx, &compiled) catch |err| {
+            compiled.memory.deinit();
+            return err;
+        };
+        self.slots[def_idx] = .{ .compiled = compiled };
+        if (compiled.has_v128) {
+            self.call_entries[def_idx] = 0;
+            self.call_entries_v128[def_idx] = @intFromPtr(compiled.entry);
+        } else {
+            self.call_entries[def_idx] = @intFromPtr(compiled.entry);
+            self.call_entries_v128[def_idx] = 0;
+        }
+        self.stats.compiled_functions += 1;
+        self.stats.aot_loaded_functions += 1;
+        if (compiled.used_optimizer) self.stats.optimized_functions += 1;
+        self.stats.code_bytes += cc.code.len;
     }
 
     /// Lock-free, allocation-free signal-safe PC lookup across all live Wasm
@@ -1283,7 +1363,7 @@ const Compiler = struct {
 
     // ---- Main instruction compilation -------------------------------------
 
-    fn compile(self: *Compiler) CompileError!CompiledFunc {
+    fn compile(self: *Compiler) CompileError!CompiledCode {
         const body = &self.mod.code[self.def_idx];
 
         // Prologue: save fp/lr and callee-saved x19 (ctx), x20 (frame_base).
@@ -1384,14 +1464,10 @@ const Compiler = struct {
         try self.asm_.popPair(29, 30);
         try self.asm_.ret();
 
-        const memory = executable_memory.Memory.initFromBytes(self.asm_.bytes()) catch |err| switch (err) {
-            error.UnsupportedTarget => return error.UnsupportedTarget,
-            else => return error.OutOfMemory,
-        };
-        const entry: EntryFn = @ptrCast(@alignCast(memory.executableBytes().ptr));
+        const code = try self.allocator.dupe(u8, self.asm_.bytes());
         return .{
-            .memory = memory,
-            .entry = entry,
+            .allocator = self.allocator,
+            .code = code,
             .param_count = self.param_count,
             .result_count = self.result_count,
             .total_locals = self.total_locals,
@@ -2682,14 +2758,15 @@ const Compiler = struct {
     }
 };
 
-fn compileFunction(
+/// Host-agnostic AArch64 Wasm baseline codegen (produces raw machine code
+/// without mapping executable memory; safe for offline cross-target AOT).
+pub fn compileAArch64Code(
     gpa: std.mem.Allocator,
     mod: *const types.Module,
     mem0_usable: bool,
     def_idx: u32,
     has_calls: bool,
-) CompileError!CompiledFunc {
-    if (!supported) return error.UnsupportedTarget;
+) CompileError!CompiledCode {
     const fty = mod.funcTypeAt(mod.funcs[def_idx]) orelse return error.NonNumericSignature;
     var has_v128 = false;
     for (fty.params) |p| {
@@ -2779,6 +2856,36 @@ fn compileFunction(
     };
     defer compiler.deinit();
     return try compiler.compile();
+}
+
+fn compileFunction(
+    gpa: std.mem.Allocator,
+    mod: *const types.Module,
+    mem0_usable: bool,
+    def_idx: u32,
+    has_calls: bool,
+) CompileError!CompiledFunc {
+    if (!supported) return error.UnsupportedTarget;
+    var cc = try compileAArch64Code(gpa, mod, mem0_usable, def_idx, has_calls);
+    defer cc.deinit();
+    const memory = executable_memory.Memory.initFromBytes(cc.code) catch |err| switch (err) {
+        error.UnsupportedTarget => return error.UnsupportedTarget,
+        else => return error.OutOfMemory,
+    };
+    const entry: EntryFn = @ptrCast(@alignCast(memory.executableBytes().ptr));
+    return .{
+        .memory = memory,
+        .entry = entry,
+        .param_count = cc.param_count,
+        .result_count = cc.result_count,
+        .total_locals = cc.total_locals,
+        .frame_slots = cc.frame_slots,
+        .has_calls = cc.has_calls,
+        .has_loops = cc.has_loops,
+        .has_v128 = cc.has_v128,
+        .used_optimizer = cc.used_optimizer,
+        .unwind = cc.unwind,
+    };
 }
 
 // ---------------------------------------------------------------------------

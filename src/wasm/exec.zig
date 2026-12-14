@@ -612,6 +612,10 @@ pub const Instance = struct {
         return store.lookupNativePc(pc, buffers);
     }
 
+    pub fn ensureNativeBaselineStore(self: *Instance) error{OutOfMemory}!?*baseline.Store {
+        return self.ensureNativeBaseline();
+    }
+
     fn ensureNativeBaseline(self: *Instance) error{OutOfMemory}!?*baseline.Store {
         if (!self.enable_native_baseline or !baseline.supported) return null;
         while (!self.native_baseline_lock.tryLock()) std.atomic.spinLoopHint();

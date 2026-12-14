@@ -1139,7 +1139,7 @@ const OptCompiler = struct {
         try self.asm_.popPair(29, 30);
     }
 
-    fn compile(self: *OptCompiler) OptError!CompiledFunc {
+    fn compile(self: *OptCompiler) OptError!baseline.CompiledCode {
         const body = &self.mod.code[self.def_idx];
         self.save_pair_21_22 = self.pinned_gpr_count >= 1;
         self.save_pair_23_24 = self.pinned_gpr_count >= 3;
@@ -1329,14 +1329,10 @@ const OptCompiler = struct {
         else
             0;
 
-        const memory = executable_memory.Memory.initFromBytes(self.asm_.bytes()) catch |err| switch (err) {
-            error.UnsupportedTarget => return error.UnsupportedTarget,
-            else => return error.OutOfMemory,
-        };
-        const entry: EntryFn = @ptrCast(@alignCast(memory.executableBytes().ptr));
+        const code = try self.allocator.dupe(u8, self.asm_.bytes());
         return .{
-            .memory = memory,
-            .entry = entry,
+            .allocator = self.allocator,
+            .code = code,
             .param_count = self.param_count,
             .result_count = self.result_count,
             .total_locals = self.total_locals,
@@ -2793,17 +2789,15 @@ const OptCompiler = struct {
     }
 };
 
-/// Attempt to compile `def_idx` through the AArch64 optimizing compiler.
-/// Returns `error.Ineligible` if the function uses features outside the
-/// optimizing subset so the caller can cleanly compile via baseline.
-pub fn compileFunction(
+/// Host-agnostic AArch64 optimizing Wasm codegen (produces raw machine code
+/// without mapping executable memory; safe for offline cross-target AOT).
+pub fn compileAArch64Code(
     gpa: std.mem.Allocator,
     mod: *const types.Module,
     mem0_usable: bool,
     def_idx: u32,
     has_calls: bool,
-) OptError!CompiledFunc {
-    if (!baseline.supported) return error.UnsupportedTarget;
+) OptError!baseline.CompiledCode {
     const elig = checkEligibility(mod, mem0_usable, def_idx) orelse return error.Ineligible;
     const fty = mod.funcTypeAt(mod.funcs[def_idx]).?;
     const body = &mod.code[def_idx];
@@ -2869,4 +2863,37 @@ pub fn compileFunction(
     };
     defer compiler.deinit();
     return try compiler.compile();
+}
+
+/// Attempt to compile and publish `def_idx` through the AArch64 optimizing compiler.
+/// Returns `error.Ineligible` if the function uses features outside the
+/// optimizing subset so the caller can cleanly compile via baseline.
+pub fn compileFunction(
+    gpa: std.mem.Allocator,
+    mod: *const types.Module,
+    mem0_usable: bool,
+    def_idx: u32,
+    has_calls: bool,
+) OptError!CompiledFunc {
+    if (!baseline.supported) return error.UnsupportedTarget;
+    var cc = try compileAArch64Code(gpa, mod, mem0_usable, def_idx, has_calls);
+    defer cc.deinit();
+    const memory = executable_memory.Memory.initFromBytes(cc.code) catch |err| switch (err) {
+        error.UnsupportedTarget => return error.UnsupportedTarget,
+        else => return error.OutOfMemory,
+    };
+    const entry: EntryFn = @ptrCast(@alignCast(memory.executableBytes().ptr));
+    return .{
+        .memory = memory,
+        .entry = entry,
+        .param_count = cc.param_count,
+        .result_count = cc.result_count,
+        .total_locals = cc.total_locals,
+        .frame_slots = cc.frame_slots,
+        .has_calls = cc.has_calls,
+        .has_loops = cc.has_loops,
+        .has_v128 = cc.has_v128,
+        .used_optimizer = cc.used_optimizer,
+        .unwind = cc.unwind,
+    };
 }
