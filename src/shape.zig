@@ -32,15 +32,33 @@ const ShapeCounters = struct {
     transition_lock_yields: std.atomic.Value(u64) = .init(0),
 };
 
-var shape_counters: ShapeCounters = .{};
+const shape_counter_stripes = 16;
+
+const PaddedShapeCounters = struct {
+    counters: ShapeCounters align(std.atomic.cache_line) = .{},
+};
+
+var shape_counters: [shape_counter_stripes]PaddedShapeCounters = @splat(.{});
 var shape_stats_enabled: std.atomic.Value(bool) = .init(false);
+var next_shape_stat_stripe: std.atomic.Value(u32) = .init(0);
+threadlocal var tls_shape_stat_stripe: u8 = 0xff;
+
+inline fn currentStatStripe() usize {
+    const cached = tls_shape_stat_stripe;
+    if (cached < shape_counter_stripes) return cached;
+    const assigned: u8 = @intCast(next_shape_stat_stripe.fetchAdd(1, .monotonic) & (shape_counter_stripes - 1));
+    tls_shape_stat_stripe = assigned;
+    return assigned;
+}
 
 pub fn resetShapeStats() void {
     shape_stats_enabled.store(false, .release);
-    shape_counters.transition_requests.store(0, .release);
-    shape_counters.transition_hits.store(0, .release);
-    shape_counters.transition_misses.store(0, .release);
-    shape_counters.transition_lock_yields.store(0, .release);
+    for (&shape_counters) |*stripe| {
+        stripe.counters.transition_requests.store(0, .release);
+        stripe.counters.transition_hits.store(0, .release);
+        stripe.counters.transition_misses.store(0, .release);
+        stripe.counters.transition_lock_yields.store(0, .release);
+    }
     shape_stats_enabled.store(true, .release);
 }
 
@@ -49,17 +67,19 @@ pub fn disableShapeStats() void {
 }
 
 pub fn shapeStats() ShapeStats {
-    return .{
-        .transition_requests = shape_counters.transition_requests.load(.acquire),
-        .transition_hits = shape_counters.transition_hits.load(.acquire),
-        .transition_misses = shape_counters.transition_misses.load(.acquire),
-        .transition_lock_yields = shape_counters.transition_lock_yields.load(.acquire),
-    };
+    var out: ShapeStats = .{};
+    for (&shape_counters) |*stripe| {
+        out.transition_requests += stripe.counters.transition_requests.load(.acquire);
+        out.transition_hits += stripe.counters.transition_hits.load(.acquire);
+        out.transition_misses += stripe.counters.transition_misses.load(.acquire);
+        out.transition_lock_yields += stripe.counters.transition_lock_yields.load(.acquire);
+    }
+    return out;
 }
 
 inline fn bumpShapeStat(comptime field: []const u8) void {
     if (!shape_stats_enabled.load(.monotonic)) return;
-    _ = @field(shape_counters, field).fetchAdd(1, .monotonic);
+    _ = @field(shape_counters[currentStatStripe()].counters, field).fetchAdd(1, .monotonic);
 }
 
 /// Immutable collision-free string map. Every update path-copies an AVL spine,
@@ -220,15 +240,27 @@ fn ConcurrentStringSkipList(comptime ValueType: type) type {
             return links;
         }
 
+        pub fn initHead(head: *Head, seed: [SipHash.key_length]u8) void {
+            head.* = .{ .next = emptyLinks(), .seed = seed };
+        }
+
         pub fn createHead(arena: std.mem.Allocator, seed: [SipHash.key_length]u8) std.mem.Allocator.Error!*Head {
             const head = try arena.create(Head);
-            head.* = .{ .next = emptyLinks(), .seed = seed };
+            initHead(head, seed);
             return head;
         }
 
-        fn nodeHeight(head: *const Head, key: []const u8) u8 {
-            const hash = SipHash.toInt(key, &head.seed);
+        pub fn nodeHeightWithSeed(seed: *const [SipHash.key_length]u8, key: []const u8) u8 {
+            const hash = SipHash.toInt(key, seed);
             return @intCast(@min(@as(usize, @ctz(hash)) + 1, max_level));
+        }
+
+        pub fn nodeHeight(head: *const Head, key: []const u8) u8 {
+            return nodeHeightWithSeed(&head.seed, key);
+        }
+
+        pub fn nodeByteSize(height: u8) usize {
+            return @sizeOf(Node) + @as(usize, height) * @sizeOf(Link);
         }
 
         pub fn get(head: ?*const Head, key: []const u8) ?ValueType {
@@ -255,15 +287,16 @@ fn ConcurrentStringSkipList(comptime ValueType: type) type {
             return null;
         }
 
-        /// Insert while the owning Shape's writer lock is held. No fallible work
-        /// occurs after the node allocation, so allocation failure publishes no
-        /// partial edge.
-        pub fn put(
-            arena: std.mem.Allocator,
+        /// Infallibly publish a pre-allocated skip-list node while the owning
+        /// Shape's writer lock is held. Used by single-allocation transition
+        /// coalescing (#531 / #1259).
+        pub fn insertPreallocated(
             head: *Head,
+            node: *Node,
+            height: u8,
             key: []const u8,
             list_value: ValueType,
-        ) std.mem.Allocator.Error!void {
+        ) void {
             var predecessors: [max_level]*Link = undefined;
             var predecessor: ?*const Node = null;
             const current_height: usize = head.height.load(.monotonic);
@@ -271,16 +304,16 @@ fn ConcurrentStringSkipList(comptime ValueType: type) type {
             var level = current_height;
             while (level > 0) {
                 level -= 1;
-                var link: *Link = if (predecessor) |node|
-                    @constCast(&node.nextConst()[level])
+                var link: *Link = if (predecessor) |n|
+                    @constCast(&n.nextConst()[level])
                 else
                     &head.next[level];
                 var cursor = link.load(.acquire);
-                while (cursor) |node| {
-                    switch (std.mem.order(u8, node.key, key)) {
+                while (cursor) |n| {
+                    switch (std.mem.order(u8, n.key, key)) {
                         .lt => {
-                            predecessor = node;
-                            link = @constCast(&node.nextConst()[level]);
+                            predecessor = n;
+                            link = @constCast(&n.nextConst()[level]);
                             cursor = link.load(.acquire);
                         },
                         .eq => return,
@@ -290,20 +323,28 @@ fn ConcurrentStringSkipList(comptime ValueType: type) type {
                 predecessors[level] = link;
             }
 
-            const height = nodeHeight(head, key);
-            const node_align = comptime std.mem.Alignment.fromByteUnits(@max(@alignOf(Node), @alignOf(Link)));
-            const total_bytes = @sizeOf(Node) + @as(usize, height) * @sizeOf(Link);
-            const raw = try arena.alignedAlloc(u8, node_align, total_bytes);
-            const node: *Node = @ptrCast(@alignCast(raw.ptr));
             node.* = .{ .key = key, .value = list_value, .height = height };
             const links = node.nextMut();
             for (0..height) |index|
                 links[index] = .init(predecessors[index].load(.monotonic));
-            // Level zero makes the node reachable to every reader. Higher-level
-            // links are accelerators and may appear afterward without affecting
-            // exactness.
             for (0..height) |index| predecessors[index].store(node, .release);
             if (height > head.height.load(.monotonic)) head.height.store(height, .release);
+        }
+
+        /// Insert while the owning Shape's writer lock is held. No fallible work
+        /// occurs after the node allocation, so allocation failure publishes no
+        /// partial edge.
+        pub fn put(
+            arena: std.mem.Allocator,
+            head: *Head,
+            key: []const u8,
+            list_value: ValueType,
+        ) std.mem.Allocator.Error!void {
+            const height = nodeHeight(head, key);
+            const node_align = comptime std.mem.Alignment.fromByteUnits(@max(@alignOf(Node), @alignOf(Link)));
+            const raw = try arena.alignedAlloc(u8, node_align, nodeByteSize(height));
+            const node: *Node = @ptrCast(@alignCast(raw.ptr));
+            insertPreallocated(head, node, height, key, list_value);
         }
 
         pub fn getComparisonCount(head: ?*const Head, key: []const u8) usize {
@@ -594,28 +635,13 @@ pub const Shape = struct {
             return child;
         }
         bumpShapeStat("transition_misses");
-        const arena = self.owner.arena;
-        const owned = try arena.dupe(u8, name);
-        const child = try arena.create(Shape);
         const slot = switch (state) {
             .deleted => |deleted_slot| deleted_slot,
             .absent => self.count,
             .present => unreachable,
         };
-        const lookup_root = try self.nextLookupRoot(owned, slot, false);
-        child.* = .{
-            .parent = self,
-            .name = owned,
-            .slot = slot,
-            .deleted = false,
-            .count = if (state == .absent) self.count + 1 else self.count,
-            .live_count = self.live_count + 1,
-            .depth = self.depth + 1,
-            .lookup_root = lookup_root,
-            .owner = self.owner,
-        };
-        try self.publishTransition(child);
-        return child;
+        const next_count = if (state == .absent) self.count + 1 else self.count;
+        return self.createAndPublishChildLocked(name, slot, false, next_count, self.live_count + 1);
     }
 
     /// Complete a transition after an exact cache miss. The writer acquisition
@@ -640,28 +666,13 @@ pub const Shape = struct {
             return child;
         }
         bumpShapeStat("transition_misses");
-        const arena = self.owner.arena;
-        const owned = try arena.dupe(u8, name);
-        const child = try arena.create(Shape);
         const slot = switch (state) {
             .deleted => |deleted_slot| deleted_slot,
             .absent => self.count,
             .present => unreachable,
         };
-        const lookup_root = try self.nextLookupRoot(owned, slot, false);
-        child.* = .{
-            .parent = self,
-            .name = owned,
-            .slot = slot,
-            .deleted = false,
-            .count = if (state == .absent) self.count + 1 else self.count,
-            .live_count = self.live_count + 1,
-            .depth = self.depth + 1,
-            .lookup_root = lookup_root,
-            .owner = self.owner,
-        };
-        try self.publishTransition(child);
-        return child;
+        const next_count = if (state == .absent) self.count + 1 else self.count;
+        return self.createAndPublishChildLocked(name, slot, false, next_count, self.live_count + 1);
     }
 
     /// Shape token for removing a present property while retaining its stable
@@ -683,22 +694,117 @@ pub const Shape = struct {
         defer self.transition_lock.unlock();
         if (self.findTransitionCached(name)) |child| return child;
 
+        return try self.createAndPublishChildLocked(name, slot, true, self.count, self.live_count - 1);
+    }
+
+    /// Coalesce the child `Shape`, its owned property name, and any required
+    /// `TransitionList` structures (`Head` / `Node`s) into ONE contiguous arena
+    /// allocation while `self.transition_lock` is held (#531 / #1259).
+    /// Reduces shared `LockedArena` acquisitions per unique edge from 2–5 down
+    /// to 1 and keeps shallow-shape OOM rollback allocation-atomic.
+    fn createAndPublishChildLocked(
+        self: *Shape,
+        name: []const u8,
+        slot: u32,
+        deleted: bool,
+        next_count: u32,
+        next_live_count: u32,
+    ) std.mem.Allocator.Error!*Shape {
         const arena = self.owner.arena;
-        const owned = try arena.dupe(u8, name);
-        const child = try arena.create(Shape);
-        const lookup_root = try self.nextLookupRoot(owned, slot, true);
+        const slab_align = comptime std.mem.Alignment.fromByteUnits(
+            @max(@alignOf(Shape), @max(@alignOf(TransitionList.Head), @max(@alignOf(TransitionList.Node), @alignOf(TransitionList.Link)))),
+        );
+        const node_align_bytes = comptime @max(@alignOf(TransitionList.Node), @alignOf(TransitionList.Link));
+
+        if (self.transition_head.load(.monotonic)) |head| {
+            // Steady-state fanout: [ Shape | Node + links | name ] in 1 allocation.
+            const h = TransitionList.nodeHeight(head, name);
+            const node_off = std.mem.alignForward(usize, @sizeOf(Shape), node_align_bytes);
+            const name_off = std.math.add(usize, node_off, TransitionList.nodeByteSize(h)) catch return error.OutOfMemory;
+            const total_bytes = std.math.add(usize, name_off, name.len) catch return error.OutOfMemory;
+            const raw = try arena.alignedAlloc(u8, slab_align, total_bytes);
+            const owned = raw[name_off .. name_off + name.len];
+            @memcpy(owned, name);
+            const lookup_root = try self.nextLookupRoot(owned, slot, deleted);
+            const child: *Shape = @ptrCast(@alignCast(raw.ptr));
+            child.* = .{
+                .parent = self,
+                .name = owned,
+                .slot = slot,
+                .deleted = deleted,
+                .count = next_count,
+                .live_count = next_live_count,
+                .depth = self.depth + 1,
+                .lookup_root = lookup_root,
+                .owner = self.owner,
+            };
+            const node: *TransitionList.Node = @ptrCast(@alignCast(raw.ptr + node_off));
+            TransitionList.insertPreallocated(head, node, h, owned, child);
+            _ = self.transition_count.fetchAdd(1, .release);
+            return child;
+        }
+
+        if (self.single_transition.load(.monotonic)) |first| {
+            // Fanout-1 -> fanout-2 promotion: [ Shape | Head | Node(first) | Node(child) | name ] in 1 allocation.
+            const seed = try self.owner.transition_keys.derive();
+            const h1 = TransitionList.nodeHeightWithSeed(&seed, first.name.?);
+            const h2 = TransitionList.nodeHeightWithSeed(&seed, name);
+            const head_off = std.mem.alignForward(usize, @sizeOf(Shape), @alignOf(TransitionList.Head));
+            const n1_off = std.mem.alignForward(usize, head_off + @sizeOf(TransitionList.Head), node_align_bytes);
+            const n2_off = std.mem.alignForward(usize, n1_off + TransitionList.nodeByteSize(h1), node_align_bytes);
+            const name_off = std.math.add(usize, n2_off, TransitionList.nodeByteSize(h2)) catch return error.OutOfMemory;
+            const total_bytes = std.math.add(usize, name_off, name.len) catch return error.OutOfMemory;
+            const raw = try arena.alignedAlloc(u8, slab_align, total_bytes);
+            const owned = raw[name_off .. name_off + name.len];
+            @memcpy(owned, name);
+            const lookup_root = try self.nextLookupRoot(owned, slot, deleted);
+            const child: *Shape = @ptrCast(@alignCast(raw.ptr));
+            child.* = .{
+                .parent = self,
+                .name = owned,
+                .slot = slot,
+                .deleted = deleted,
+                .count = next_count,
+                .live_count = next_live_count,
+                .depth = self.depth + 1,
+                .lookup_root = lookup_root,
+                .owner = self.owner,
+            };
+            const head: *TransitionList.Head = @ptrCast(@alignCast(raw.ptr + head_off));
+            TransitionList.initHead(head, seed);
+            const n1: *TransitionList.Node = @ptrCast(@alignCast(raw.ptr + n1_off));
+            const n2: *TransitionList.Node = @ptrCast(@alignCast(raw.ptr + n2_off));
+            TransitionList.insertPreallocated(head, n1, h1, first.name.?, first);
+            TransitionList.insertPreallocated(head, n2, h2, owned, child);
+            self.transition_head.store(head, .release);
+            self.recent_transitions[1].store(first, .release);
+            self.recent_transitions[0].store(child, .release);
+            _ = self.transition_count.fetchAdd(1, .release);
+            return child;
+        }
+
+        // Fanout-1 linear chain: [ Shape | name ] in 1 allocation.
+        const name_off = @sizeOf(Shape);
+        const total_bytes = std.math.add(usize, name_off, name.len) catch return error.OutOfMemory;
+        const raw = try arena.alignedAlloc(u8, slab_align, total_bytes);
+        const owned = raw[name_off .. name_off + name.len];
+        @memcpy(owned, name);
+        const lookup_root = try self.nextLookupRoot(owned, slot, deleted);
+        const child: *Shape = @ptrCast(@alignCast(raw.ptr));
         child.* = .{
             .parent = self,
             .name = owned,
             .slot = slot,
-            .deleted = true,
-            .count = self.count,
-            .live_count = self.live_count - 1,
+            .deleted = deleted,
+            .count = next_count,
+            .live_count = next_live_count,
             .depth = self.depth + 1,
             .lookup_root = lookup_root,
             .owner = self.owner,
         };
-        try self.publishTransition(child);
+        self.single_transition.store(child, .release);
+        self.recent_transitions[0].store(child, .release);
+        _ = self.transition_count.fetchAdd(1, .release);
         return child;
     }
 
@@ -1198,4 +1304,137 @@ test "fan-out-1 linear shape chains avoid TransitionList.Head allocation until s
     try std.testing.expectEqual(@as(usize, 2), root.transitionCount());
     try std.testing.expectEqual(a_child, try root.transition("a"));
     try std.testing.expectEqual(z_child, try root.transition("z"));
+}
+
+test "shape transitions coalesce into a single arena allocation per unique edge across linear, promotion, and steady-state fanout (#531 / #1259)" {
+    const CountingAllocator = struct {
+        child: std.mem.Allocator,
+        alloc_calls: usize = 0,
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.alloc_calls += 1;
+            return self.child.rawAlloc(len, alignment, ret_addr);
+        }
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawResize(memory, alignment, new_len, ret_addr);
+        }
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.child.rawFree(memory, alignment, ret_addr);
+        }
+        const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var counter = CountingAllocator{ .child = arena.allocator() };
+    const root = try Shape.createRoot(counter.allocator());
+
+    // 1. Linear fanout-1 edge: exactly 1 allocation!
+    counter.alloc_calls = 0;
+    const s0 = try root.transition("edge_0");
+    try std.testing.expectEqual(@as(usize, 1), counter.alloc_calls);
+
+    // 2. Fanout-1 -> fanout-2 promotion (Shape + Head + 2 SkipList nodes + name): exactly 1 allocation!
+    counter.alloc_calls = 0;
+    const s1 = try root.transition("edge_1");
+    try std.testing.expectEqual(@as(usize, 1), counter.alloc_calls);
+    try std.testing.expect(root.transition_head.load(.acquire) != null);
+
+    // 3. Steady-state fanout edges (Shape + SkipList node + name): exactly 1 allocation each!
+    var key_buf: [32]u8 = undefined;
+    for (2..32) |i| {
+        const k = try std.fmt.bufPrint(&key_buf, "edge_{d}", .{i});
+        counter.alloc_calls = 0;
+        const child = try root.transition(k);
+        try std.testing.expectEqual(@as(usize, 1), counter.alloc_calls);
+        try std.testing.expectEqual(@as(?u32, 0), child.lookup(k));
+    }
+    try std.testing.expectEqual(s0, try root.transition("edge_0"));
+    try std.testing.expectEqual(s1, try root.transition("edge_1"));
+}
+
+test "shape 8-lane partitioned and contended fanout with striped stats is TSan-clean (#531 / #1259)" {
+    const LockedArena = struct {
+        lock: std.atomic.Mutex = .unlocked,
+        inner: std.heap.ArenaAllocator,
+
+        fn acquire(self: *@This()) void {
+            var spins: u32 = 0;
+            while (!self.lock.tryLock()) : (spins +|= 1) {
+                std.atomic.spinLoopHint();
+                if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {};
+            }
+        }
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.acquire();
+            defer self.lock.unlock();
+            return self.inner.allocator().rawAlloc(len, alignment, ret_addr);
+        }
+        fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+            return false;
+        }
+        fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+            return null;
+        }
+        fn free(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize) void {}
+        const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    var locked = LockedArena{ .inner = std.heap.ArenaAllocator.init(std.testing.allocator) };
+    defer locked.inner.deinit();
+    const root = try Shape.createRoot(locked.allocator());
+
+    // Prepare 8 independent lane parent shapes + 1 contended shared parent.
+    var lane_bases: [8]*Shape = undefined;
+    var name_buf: [32]u8 = undefined;
+    for (0..8) |i| {
+        const k = try std.fmt.bufPrint(&name_buf, "lane_base_{d}", .{i});
+        lane_bases[i] = try root.transition(k);
+    }
+    const contended = try root.transition("contended_parent");
+
+    resetShapeStats();
+    defer disableShapeStats();
+
+    const Worker = struct {
+        fn run(base: *Shape, shared_parent: *Shape, tid: usize) void {
+            var buf: [32]u8 = undefined;
+            for (0..64) |i| {
+                const uk = std.fmt.bufPrint(&buf, "u_{d}_{d}", .{ tid, i }) catch unreachable;
+                const child = base.transition(uk) catch @panic("partitioned transition OOM");
+                const back = (child.deleteTransition(uk) catch @panic("delete OOM")).?;
+                if (back != base) @panic("undo mismatch");
+
+                const sk = std.fmt.bufPrint(&buf, "shared_{d}", .{i}) catch unreachable;
+                _ = shared_parent.transition(sk) catch @panic("contended transition OOM");
+            }
+        }
+    };
+
+    var threads: [8]std.Thread = undefined;
+    for (0..8) |i| {
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{ lane_bases[i], contended, i });
+    }
+    for (threads) |t| t.join();
+
+    // Every partitioned parent has exactly 64 unique edges; contended parent converged to exactly 64 edges!
+    for (lane_bases) |b| try std.testing.expectEqual(@as(usize, 64), b.transitionCount());
+    try std.testing.expectEqual(@as(usize, 64), contended.transitionCount());
+    const st = shapeStats();
+    try std.testing.expectEqual(@as(u64, 8 * 64 * 2), st.transition_requests);
+    try std.testing.expectEqual(@as(u64, 8 * 64 + 64), st.transition_misses);
 }
