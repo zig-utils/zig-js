@@ -53,11 +53,13 @@ fn lookupFull(table: []const data.Full, cp: Codepoint) ?data.Full {
 
 /// Simple (1:1) uppercase mapping. Returns cp unchanged when uncased.
 pub fn simpleUpper(cp: Codepoint) Codepoint {
+    if (cp < 0x80) return asciiMapped(@intCast(cp), .upper);
     return lookupPair(&data.simple_upper, cp) orelse cp;
 }
 
 /// Simple (1:1) lowercase mapping. Returns cp unchanged when uncased.
 pub fn simpleLower(cp: Codepoint) Codepoint {
+    if (cp < 0x80) return asciiMapped(@intCast(cp), .lower);
     return lookupPair(&data.simple_lower, cp) orelse cp;
 }
 
@@ -125,19 +127,75 @@ inline fn asciiMapped(b: u8, comptime which: Case) u8 {
     };
 }
 
-fn mapAlloc(alloc: std.mem.Allocator, s: []const u8, comptime which: Case) ![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer out.deinit(alloc);
-    // Most case mappings neither grow nor shrink, so reserve the input's length
-    // once instead of growing the list repeatedly.
-    try out.ensureTotalCapacityPrecise(alloc, s.len);
-    var buf: [4]u8 = undefined;
+const SimdVec = @Vector(16, u8);
+const simd_hi_bit: SimdVec = @splat(0x80);
+const simd_zero: SimdVec = @splat(0);
+const simd_case_bit: SimdVec = @splat(0x20);
 
+/// Map a 16-byte pure-ASCII chunk to upper or lower case in a single SIMD step.
+inline fn mapAsciiChunk16(chunk: SimdVec, comptime which: Case) SimdVec {
+    const lo_bound: SimdVec = @splat(if (which == .upper) 'a' else 'A');
+    const hi_bound: SimdVec = @splat(if (which == .upper) 'z' else 'Z');
+    const in_range = (chunk >= lo_bound) & (chunk <= hi_bound);
+    const delta = @select(u8, in_range, simd_case_bit, simd_zero);
+    return chunk ^ delta;
+}
+
+fn mapAlloc(alloc: std.mem.Allocator, s: []const u8, comptime which: Case) ![]u8 {
+    if (s.len == 0) return &.{};
+
+    // Fast path: allocate exact `s.len` once and convert pure-ASCII prefixes
+    // 16 bytes at a time. If the entire input is ASCII we return `buf` directly
+    // with zero ArrayList overhead; on the first non-ASCII byte we hand `buf`
+    // off into `ArrayListUnmanaged` with zero copying of the mapped prefix.
+    const buf = try alloc.alloc(u8, s.len);
     var i: usize = 0;
+    while (i + 16 <= s.len) {
+        const chunk: SimdVec = s[i..][0..16].*;
+        const non_ascii_mask: u16 = @bitCast((chunk & simd_hi_bit) != simd_zero);
+        if (non_ascii_mask != 0) {
+            const prefix = @ctz(non_ascii_mask);
+            for (0..prefix) |k| buf[i + k] = asciiMapped(s[i + k], which);
+            i += prefix;
+            break;
+        }
+        buf[i..][0..16].* = mapAsciiChunk16(chunk, which);
+        i += 16;
+    } else {
+        while (i < s.len and s[i] < 0x80) : (i += 1) {
+            buf[i] = asciiMapped(s[i], which);
+        }
+        if (i == s.len) return buf;
+    }
+
+    var out: std.ArrayListUnmanaged(u8) = .fromOwnedSlice(buf);
+    out.items.len = i;
+    errdefer out.deinit(alloc);
+    var enc_buf: [4]u8 = undefined;
+
     while (i < s.len) {
         if (s[i] < 0x80) {
-            try out.append(alloc, asciiMapped(s[i], which));
-            i += 1;
+            // Bulk-map contiguous ASCII runs inside mixed UTF-8 strings using 16-byte SIMD.
+            while (i + 16 <= s.len) {
+                const chunk: SimdVec = s[i..][0..16].*;
+                const non_ascii_mask: u16 = @bitCast((chunk & simd_hi_bit) != simd_zero);
+                if (non_ascii_mask != 0) {
+                    const prefix = @ctz(non_ascii_mask);
+                    if (prefix > 0) {
+                        try out.ensureUnusedCapacity(alloc, prefix);
+                        const dst = out.addManyAsSliceAssumeCapacity(prefix);
+                        for (0..prefix) |k| dst[k] = asciiMapped(s[i + k], which);
+                        i += prefix;
+                    }
+                    break;
+                }
+                try out.ensureUnusedCapacity(alloc, 16);
+                out.addManyAsArrayAssumeCapacity(16).* = mapAsciiChunk16(chunk, which);
+                i += 16;
+            }
+            while (i < s.len and s[i] < 0x80) : (i += 1) {
+                try out.append(alloc, asciiMapped(s[i], which));
+            }
             continue;
         }
         const seq = std.unicode.utf8ByteSequenceLength(s[i]) catch {
@@ -160,25 +218,25 @@ fn mapAlloc(alloc: std.mem.Allocator, s: []const u8, comptime which: Case) ![]u8
             .upper => {
                 const m = fullUpper(cp);
                 for (m.cps[0..m.len]) |mc| {
-                    const n = std.unicode.utf8Encode(@intCast(mc), &buf) catch 0;
-                    try out.appendSlice(alloc, buf[0..n]);
+                    const n = std.unicode.utf8Encode(@intCast(mc), &enc_buf) catch 0;
+                    try out.appendSlice(alloc, enc_buf[0..n]);
                 }
             },
             .lower => {
                 if (cp == 0x3A3) {
                     // Σ: Final_Sigma is the only conditional lower mapping kept.
                     const mc = finalSigma(s, i, i + seq);
-                    const n = std.unicode.utf8Encode(@intCast(mc), &buf) catch 0;
-                    try out.appendSlice(alloc, buf[0..n]);
+                    const n = std.unicode.utf8Encode(@intCast(mc), &enc_buf) catch 0;
+                    try out.appendSlice(alloc, enc_buf[0..n]);
                 } else if (lookupFull(&data.full_lower, cp)) |f| {
                     const seq3 = [_]Codepoint{ f.a, f.b, f.c };
                     for (seq3[0..f.len]) |mc| {
-                        const n = std.unicode.utf8Encode(@intCast(mc), &buf) catch 0;
-                        try out.appendSlice(alloc, buf[0..n]);
+                        const n = std.unicode.utf8Encode(@intCast(mc), &enc_buf) catch 0;
+                        try out.appendSlice(alloc, enc_buf[0..n]);
                     }
                 } else {
-                    const n = std.unicode.utf8Encode(@intCast(simpleLower(cp)), &buf) catch 0;
-                    try out.appendSlice(alloc, buf[0..n]);
+                    const n = std.unicode.utf8Encode(@intCast(simpleLower(cp)), &enc_buf) catch 0;
+                    try out.appendSlice(alloc, enc_buf[0..n]);
                 }
             },
         }
@@ -315,4 +373,79 @@ test "greek and cyrillic simple" {
     const u = try toUpper(a, "αβ привет");
     defer a.free(u);
     try std.testing.expectEqualStrings("ΑΒ ПРИВЕТ", u);
+}
+
+test "SIMD ASCII case mapping matches scalar across all 128 ASCII bytes, alignments, mixed UTF-8, and OOM (#1181)" {
+    const a = std.testing.allocator;
+
+    // 1. Verify simpleUpper/simpleLower match lookup tables for all 128 ASCII code points.
+    for (0..128) |b| {
+        const cp: Codepoint = @intCast(b);
+        try std.testing.expectEqual(lookupPair(&data.simple_upper, cp) orelse cp, simpleUpper(cp));
+        try std.testing.expectEqual(lookupPair(&data.simple_lower, cp) orelse cp, simpleLower(cp));
+    }
+
+    // 2. Pure ASCII lengths 0..67 exercising 0, <16, 16, 32, 48, 64, and tails, including
+    //    boundary bytes around 'A'-1 ('@'), 'Z'+1 ('['), 'a'-1 ('`'), 'z'+1 ('{'), 0x00, 0x7f.
+    var all_ascii: [128]u8 = undefined;
+    for (&all_ascii, 0..) |*slot, idx| slot.* = @intCast(idx);
+    for (0..68) |len| {
+        const slice = all_ascii[32 .. 32 + len];
+        const u = try toUpper(a, slice);
+        defer a.free(u);
+        const l = try toLower(a, slice);
+        defer a.free(l);
+        try std.testing.expectEqual(len, u.len);
+        try std.testing.expectEqual(len, l.len);
+        for (slice, 0..) |ch, k| {
+            try std.testing.expectEqual(asciiMapped(ch, .upper), u[k]);
+            try std.testing.expectEqual(asciiMapped(ch, .lower), l[k]);
+        }
+    }
+    const full_u = try toUpper(a, &all_ascii);
+    defer a.free(full_u);
+    const full_l = try toLower(a, &all_ascii);
+    defer a.free(full_l);
+    for (all_ascii, 0..) |ch, k| {
+        try std.testing.expectEqual(asciiMapped(ch, .upper), full_u[k]);
+        try std.testing.expectEqual(asciiMapped(ch, .lower), full_l[k]);
+    }
+
+    // 3. Mixed ASCII + expanding Unicode (ß, ﬃ) + Final_Sigma + malformed UTF-8 across every lane offset.
+    for ([_]usize{ 0, 1, 15, 16, 17, 31, 32, 33 }) |prefix_len| {
+        var input: std.ArrayListUnmanaged(u8) = .empty;
+        defer input.deinit(a);
+        for (0..prefix_len) |k| try input.append(a, @intCast(if (k % 2 == 0) 'a' + (k % 26) else 'A' + (k % 26)));
+        try input.appendSlice(a, "straße ΟΔΟΣ ");
+        try input.append(a, 0xff); // invalid UTF-8 preserved byte-for-byte
+        try input.appendSlice(a, "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789 \u{FB03}");
+
+        const u = try toUpper(a, input.items);
+        defer a.free(u);
+        const l = try toLower(a, input.items);
+        defer a.free(l);
+
+        // Verify prefix and suffix mapped accurately alongside Unicode expansion & Final_Sigma.
+        for (0..prefix_len) |k| {
+            try std.testing.expectEqual(asciiMapped(input.items[k], .upper), u[k]);
+            try std.testing.expectEqual(asciiMapped(input.items[k], .lower), l[k]);
+        }
+        try std.testing.expect(std.mem.indexOf(u8, u, "STRASSE ΟΔΟΣ \xffABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 FFI") != null);
+        try std.testing.expect(std.mem.indexOf(u8, l, "straße οδος \xffabcdefghijklmnopqrstuvwxyz0123456789 \u{FB03}") != null);
+    }
+
+    // 4. OOM failure sweep guarantees zero leaks on both pure-ASCII and mixed handoff paths.
+    const OomCase = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            const up1 = try toUpper(allocator, "0123456789abcdef0123456789abcdefXYZ");
+            allocator.free(up1);
+            const lo1 = try toLower(allocator, "0123456789ABCDEF0123456789ABCDEFxyz");
+            allocator.free(lo1);
+            const up2 = try toUpper(allocator, "0123456789abcdef01straße0123456789abcdef01\u{FB03}");
+            allocator.free(up2);
+            const lo2 = try toLower(allocator, "0123456789ABCDEF01ΟΔΟΣ0123456789ABCDEF01\u{0130}");
+            allocator.free(lo2);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, OomCase.run, .{});
 }
