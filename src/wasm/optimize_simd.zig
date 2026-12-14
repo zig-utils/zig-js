@@ -208,24 +208,7 @@ pub fn compileSimd(c: anytype, instrs: []const types.Instr, pc: *usize) !void {
             if (ir.owned and ir.reg != vd) c.freeFReg(ir.reg);
             if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
         },
-        .i8x16_shuffle => {
-            const b_item = c.popItem();
-            const a_item = c.popItem();
-            const ar = try c.materializeReadVec(a_item);
-            const br = try c.materializeReadVec(b_item);
-            // 2-register TBL requires consecutive table regs: copy into (V28, V29) and mask into V30.
-            try emitMovVec(c, 28, ar.reg);
-            try emitMovVec(c, 29, br.reg);
-            if (ar.owned) c.freeFReg(ar.reg);
-            if (br.owned) c.freeFReg(br.reg);
-            const lane_bits: u128 = @bitCast(instr.imm.simd_shuffle.lanes);
-            try emitLoadV128Const(c, 30, lane_bits);
-            const fused = try c.tryFuseDestVprLocal(instrs, pc.*);
-            const vd = if (fused) |k| c.pinnedVpr(k) else try c.allocVReg();
-            // TBL Vd.16B, {V28.16B, V29.16B}, V30.16B
-            try c.emit32(@as(u32, 0x4e00_2000) | (30 << 16) | (28 << 5) | vd);
-            if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
-        },
+        .i8x16_shuffle => try emitShuffle(c, instr.imm.simd_shuffle.lanes, instrs, pc),
 
         // ---- Bitwise & lane select ----------------------------------------
         .v128_not => try emitUnarySimd(c, 0x6e20_5800, instrs, pc),
@@ -432,8 +415,8 @@ pub fn compileSimd(c: anytype, instrs: []const types.Instr, pc: *usize) !void {
         .i16x8_sub_sat_s => try emitBinSimd(c, 0x4e60_2c00, instrs, pc),
         .i8x16_sub_sat_u => try emitBinSimd(c, 0x6e20_2c00, instrs, pc),
         .i16x8_sub_sat_u => try emitBinSimd(c, 0x6e60_2c00, instrs, pc),
-        .i16x8_mul => try emitBinSimd(c, 0x4e60_9c00, instrs, pc),
-        .i32x4_mul => try emitBinSimd(c, 0x4ea0_9c00, instrs, pc),
+        .i16x8_mul => try emitIntMulSimd(c, 0x4e60_9c00, 0x4e60_9400, 0x6e60_9400, .i16x8_add, .i16x8_sub, instrs, pc),
+        .i32x4_mul => try emitIntMulSimd(c, 0x4ea0_9c00, 0x4ea0_9400, 0x6ea0_9400, .i32x4_add, .i32x4_sub, instrs, pc),
         .i64x2_mul => {
             const b_item = c.popItem();
             const a_item = c.popItem();
@@ -666,13 +649,22 @@ fn emitLoadV128Const(c: anytype, vd: u5, bits: u128) !void {
         try emitZeroVec(c, vd);
         return;
     }
+    // Single-instruction 1-cycle `MOVI Vd.16B, #imm8` for any repeated-byte vector!
+    const b0: u8 = @truncate(bits);
+    const rep16: u128 = @as(u128, b0) * 0x0101_0101_0101_0101_0101_0101_0101_0101;
+    if (bits == rep16) {
+        const abc: u32 = b0 >> 5;
+        const defgh: u32 = b0 & 0x1f;
+        try c.emit32(@as(u32, 0x4f00_e400) | (abc << 16) | (defgh << 5) | vd);
+        return;
+    }
     const lo: u64 = @truncate(bits);
     const hi: u64 = @truncate(bits >> 64);
     try c.asm_.movImmediate64(9, lo);
-    try emitInsGpr(c, vd, 0, 9, .d2);
     if (hi == lo) {
-        try emitInsGpr(c, vd, 1, 9, .d2);
+        try emitDupGpr(c, vd, 9, .d2);
     } else {
+        try emitInsGpr(c, vd, 0, 9, .d2);
         try c.asm_.movImmediate64(9, hi);
         try emitInsGpr(c, vd, 1, 9, .d2);
     }
@@ -698,6 +690,18 @@ fn emitLoadExtend(c: anytype, memarg: types.Instr.MemArg, ext_base: u32, instrs:
 
 fn emitSplat(c: anytype, elem: Elem, instrs: []const types.Instr, pc: *usize) !void {
     const val_item = c.popItem();
+    // FP-native fast path: avoid NEON->GPR->NEON cross-domain round-trip when scalar is already in FPR!
+    if ((elem == .s4 or elem == .d2) and (val_item == .freg or val_item == .flocal_reg)) {
+        const src_reg: u5 = if (val_item == .freg) val_item.freg else c.pinnedFpr(val_item.flocal_reg);
+        const owned = val_item == .freg;
+        const fused = try c.tryFuseDestVprLocal(instrs, pc.*);
+        const vd = if (fused) |k| c.pinnedVpr(k) else if (owned) src_reg else try c.allocVReg();
+        // DUP Vd.{4S|2D}, Vsrc.{S|D}[0]
+        try c.emit32(@as(u32, 0x4e00_0400) | (elemImm5(elem, 0) << 16) | (@as(u32, src_reg) << 5) | vd);
+        if (owned and src_reg != vd) c.freeFReg(src_reg);
+        if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
+        return;
+    }
     try c.materializeInto(val_item, 9);
     const fused = try c.tryFuseDestVprLocal(instrs, pc.*);
     const vd = if (fused) |k| c.pinnedVpr(k) else try c.allocVReg();
@@ -870,21 +874,300 @@ fn emitFma(c: anytype, base: u32, instrs: []const types.Instr, pc: *usize) !void
     if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
 }
 
+fn emitIntMulSimd(
+    c: anytype,
+    mul_base: u32,
+    mla_base: u32,
+    mls_base: u32,
+    add_op: simd.Op,
+    sub_op: simd.Op,
+    instrs: []const types.Instr,
+    pc: *usize,
+) !void {
+    // Fuse `c + a * b` -> MLA / `c - a * b` -> MLS (exact 2's-complement wraparound!).
+    if (pc.* + 1 < instrs.len and instrs[pc.* + 1].op == .simd and instrs[pc.* + 1].imm == .simd and
+        c.vstack.items.len > c.control.items[c.control.items.len - 1].base_sp + 2)
+    {
+        const next_simd = instrs[pc.* + 1].imm.simd;
+        if (next_simd == add_op or next_simd == sub_op) {
+            const b_item = c.popItem();
+            const a_item = c.popItem();
+            const c_item = c.popItem();
+            const ar = try c.materializeReadVec(a_item);
+            const br = try c.materializeReadVec(b_item);
+            const cr = try c.materializeReadVec(c_item);
+            const fused = try c.tryFuseDestVprLocal(instrs, pc.* + 1);
+            const vd = if (fused) |k| c.pinnedVpr(k) else if (cr.owned) cr.reg else try c.allocVReg();
+            var areg = ar.reg;
+            var breg = br.reg;
+            if (vd != cr.reg) {
+                if (vd == areg) {
+                    try emitMovVec(c, 28, areg);
+                    areg = 28;
+                }
+                if (vd == breg) {
+                    try emitMovVec(c, 29, breg);
+                    breg = 29;
+                }
+                try emitMovVec(c, vd, cr.reg);
+            }
+            const base = if (next_simd == add_op) mla_base else mls_base;
+            try c.emit32(base | (@as(u32, breg) << 16) | (@as(u32, areg) << 5) | vd);
+            if (ar.owned and ar.reg != vd) c.freeFReg(ar.reg);
+            if (br.owned and br.reg != vd) c.freeFReg(br.reg);
+            if (cr.owned and cr.reg != vd) c.freeFReg(cr.reg);
+            if (fused != null) {
+                pc.* += 2;
+            } else {
+                pc.* += 1;
+                try c.pushItem(.{ .vreg = vd });
+            }
+            return;
+        }
+    }
+    try emitBinSimd(c, mul_base, instrs, pc);
+}
+
+fn matchPermute(lanes: [16]u8, comptime kind: enum { uzp1, uzp2, trn1, trn2, zip1, zip2 }, size: u2, s0: u8, s1: u8) bool {
+    const elem_bytes: usize = @as(usize, 1) << size;
+    const num_elems: usize = 16 / elem_bytes;
+    const half: usize = num_elems / 2;
+    var expected: [16]u8 = undefined;
+    for (0..num_elems) |e| {
+        const src_base: u8 = switch (kind) {
+            .uzp1 => if (e < half) s0 + @as(u8, @intCast((2 * e) * elem_bytes)) else s1 + @as(u8, @intCast((2 * (e - half)) * elem_bytes)),
+            .uzp2 => if (e < half) s0 + @as(u8, @intCast((2 * e + 1) * elem_bytes)) else s1 + @as(u8, @intCast((2 * (e - half) + 1) * elem_bytes)),
+            .trn1 => if ((e & 1) == 0) s0 + @as(u8, @intCast(e * elem_bytes)) else s1 + @as(u8, @intCast((e - 1) * elem_bytes)),
+            .trn2 => if ((e & 1) == 0) s0 + @as(u8, @intCast((e + 1) * elem_bytes)) else s1 + @as(u8, @intCast(e * elem_bytes)),
+            .zip1 => if ((e & 1) == 0) s0 + @as(u8, @intCast((e / 2) * elem_bytes)) else s1 + @as(u8, @intCast((e / 2) * elem_bytes)),
+            .zip2 => if ((e & 1) == 0) s0 + @as(u8, @intCast((half + e / 2) * elem_bytes)) else s1 + @as(u8, @intCast((half + e / 2) * elem_bytes)),
+        };
+        for (0..elem_bytes) |bi| {
+            expected[e * elem_bytes + bi] = src_base + @as(u8, @intCast(bi));
+        }
+    }
+    return std.mem.eql(u8, &lanes, &expected);
+}
+
+fn emitShuffle(c: anytype, lanes: [16]u8, instrs: []const types.Instr, pc: *usize) !void {
+    const b_item = c.popItem();
+    const a_item = c.popItem();
+    const ar = try c.materializeReadVec(a_item);
+    const br = try c.materializeReadVec(b_item);
+    const fused = try c.tryFuseDestVprLocal(instrs, pc.*);
+    const vd = if (fused) |k| c.pinnedVpr(k) else if (ar.owned) ar.reg else if (br.owned) br.reg else try c.allocVReg();
+
+    // 1. Identity (`0..15` -> Va, `16..31` -> Vb)
+    var is_id_a = true;
+    var is_id_b = true;
+    var all_a = true;
+    var all_b = true;
+    for (lanes, 0..) |l, i| {
+        if (l != i) is_id_a = false;
+        if (l != i + 16) is_id_b = false;
+        if (l >= 16) all_a = false else all_b = false;
+    }
+    if (is_id_a or is_id_b) {
+        try emitMovVec(c, vd, if (is_id_a) ar.reg else br.reg);
+        if (ar.owned and ar.reg != vd) c.freeFReg(ar.reg);
+        if (br.owned and br.reg != vd) c.freeFReg(br.reg);
+        if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
+        return;
+    }
+
+    // 2. Lane splat (`DUP Vd.{16B|8H|4S|2D}, Vsrc.{B|H|S|D}[lane]`)
+    inline for (.{
+        .{ .elem = Elem.b16, .width = @as(u8, 1) },
+        .{ .elem = Elem.h8, .width = @as(u8, 2) },
+        .{ .elem = Elem.s4, .width = @as(u8, 4) },
+        .{ .elem = Elem.d2, .width = @as(u8, 8) },
+    }) |spec| {
+        const base_l = lanes[0];
+        if ((base_l % spec.width) == 0) {
+            var ok = true;
+            for (lanes, 0..) |l, i| {
+                if (l != base_l + @as(u8, @intCast(i % spec.width))) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                const src = if (base_l < 16) ar.reg else br.reg;
+                const lane_idx: u8 = (base_l % 16) / spec.width;
+                try c.emit32(@as(u32, 0x4e00_0400) | (elemImm5(spec.elem, lane_idx) << 16) | (@as(u32, src) << 5) | vd);
+                if (ar.owned and ar.reg != vd) c.freeFReg(ar.reg);
+                if (br.owned and br.reg != vd) c.freeFReg(br.reg);
+                if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
+                return;
+            }
+        }
+    }
+
+    // 3. Contiguous extract / rotate (`EXT Vd.16B, Vn.16B, Vm.16B, #imm4`)
+    const start0 = lanes[0];
+    if (start0 >= 1 and start0 <= 15) {
+        var ext_ab = true;
+        var ext_aa = true;
+        for (lanes, 0..) |l, i| {
+            const idx: u8 = @intCast(i);
+            if (l != start0 + idx) ext_ab = false;
+            if (l != (start0 + idx) % 16) ext_aa = false;
+        }
+        if (ext_ab or ext_aa) {
+            const vm = if (ext_ab) br.reg else ar.reg;
+            try c.emit32(@as(u32, 0x6e00_0000) | (@as(u32, vm) << 16) | (@as(u32, start0) << 11) | (@as(u32, ar.reg) << 5) | vd);
+            if (ar.owned and ar.reg != vd) c.freeFReg(ar.reg);
+            if (br.owned and br.reg != vd) c.freeFReg(br.reg);
+            if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
+            return;
+        }
+    } else if (start0 >= 17 and start0 <= 31) {
+        const imm4: u8 = start0 - 16;
+        var ext_ba = true;
+        var ext_bb = true;
+        for (lanes, 0..) |l, i| {
+            const idx: u8 = @intCast(i);
+            if (l != (start0 + idx) % 32) ext_ba = false;
+            if (l != 16 + ((imm4 + idx) % 16)) ext_bb = false;
+        }
+        if (ext_ba or ext_bb) {
+            const vm = if (ext_ba) ar.reg else br.reg;
+            try c.emit32(@as(u32, 0x6e00_0000) | (@as(u32, vm) << 16) | (@as(u32, imm4) << 11) | (@as(u32, br.reg) << 5) | vd);
+            if (ar.owned and ar.reg != vd) c.freeFReg(ar.reg);
+            if (br.owned and br.reg != vd) c.freeFReg(br.reg);
+            if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
+            return;
+        }
+    }
+
+    // 4. Single-source element reverses (`REV64` / `REV32` / `REV16`)
+    if (all_a or all_b) {
+        const src = if (all_a) ar.reg else br.reg;
+        const off: u8 = if (all_a) 0 else 16;
+        const rev_specs = [_]struct { xor_mask: u8, enc: u32 }{
+            .{ .xor_mask = 7, .enc = 0x4e20_0800 }, // REV64 .16B
+            .{ .xor_mask = 3, .enc = 0x6e20_0800 }, // REV32 .16B
+            .{ .xor_mask = 1, .enc = 0x4e20_1800 }, // REV16 .16B
+            .{ .xor_mask = 4, .enc = 0x4ea0_0800 }, // REV64 .4S
+            .{ .xor_mask = 6, .enc = 0x4e60_0800 }, // REV64 .8H
+            .{ .xor_mask = 2, .enc = 0x6e60_0800 }, // REV32 .8H
+        };
+        for (rev_specs) |rs| {
+            var ok = true;
+            for (lanes, 0..) |l, i| {
+                if (l != off + (@as(u8, @intCast(i)) ^ rs.xor_mask)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                try c.emit32(rs.enc | (@as(u32, src) << 5) | vd);
+                if (ar.owned and ar.reg != vd) c.freeFReg(ar.reg);
+                if (br.owned and br.reg != vd) c.freeFReg(br.reg);
+                if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
+                return;
+            }
+        }
+    }
+
+    // 5. 1-instruction permutes: ZIP1/ZIP2/UZP1/UZP2/TRN1/TRN2 across 8/16/32/64-bit lanes!
+    const pairs = [_]struct { s0: u8, s1: u8, vn: u5, vm: u5 }{
+        .{ .s0 = 0, .s1 = 16, .vn = ar.reg, .vm = br.reg },
+        .{ .s0 = 16, .s1 = 0, .vn = br.reg, .vm = ar.reg },
+        .{ .s0 = 0, .s1 = 0, .vn = ar.reg, .vm = ar.reg },
+        .{ .s0 = 16, .s1 = 16, .vn = br.reg, .vm = br.reg },
+    };
+    inline for (.{
+        .{ .kind = .zip1, .base = @as(u32, 0x4e00_3800) },
+        .{ .kind = .zip2, .base = @as(u32, 0x4e00_7800) },
+        .{ .kind = .uzp1, .base = @as(u32, 0x4e00_1800) },
+        .{ .kind = .uzp2, .base = @as(u32, 0x4e00_5800) },
+        .{ .kind = .trn1, .base = @as(u32, 0x4e00_2800) },
+        .{ .kind = .trn2, .base = @as(u32, 0x4e00_6800) },
+    }) |pk| {
+        inline for (.{ @as(u2, 0), @as(u2, 1), @as(u2, 2), @as(u2, 3) }) |sz| {
+            for (pairs) |pr| {
+                if (matchPermute(lanes, pk.kind, sz, pr.s0, pr.s1)) {
+                    try c.emit32(pk.base | (@as(u32, sz) << 22) | (@as(u32, pr.vm) << 16) | (@as(u32, pr.vn) << 5) | vd);
+                    if (ar.owned and ar.reg != vd) c.freeFReg(ar.reg);
+                    if (br.owned and br.reg != vd) c.freeFReg(br.reg);
+                    if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
+                    return;
+                }
+            }
+        }
+    }
+
+    // 6. Single-source general TBL (saves 2 vector moves vs 2-register TBL)
+    if (all_a or all_b) {
+        const src = if (all_a) ar.reg else br.reg;
+        var adj: [16]u8 = lanes;
+        if (all_b) for (&adj) |*x| {
+            x.* -= 16;
+        };
+        const lane_bits: u128 = @bitCast(adj);
+        try emitLoadV128Const(c, 30, lane_bits);
+        // TBL Vd.16B, {Vsrc.16B}, V30.16B
+        try c.emit32(@as(u32, 0x4e00_0000) | (30 << 16) | (@as(u32, src) << 5) | vd);
+        if (ar.owned and ar.reg != vd) c.freeFReg(ar.reg);
+        if (br.owned and br.reg != vd) c.freeFReg(br.reg);
+        if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
+        return;
+    }
+
+    // 7. General 2-source TBL fallback
+    try emitMovVec(c, 28, ar.reg);
+    try emitMovVec(c, 29, br.reg);
+    if (ar.owned and ar.reg != vd) c.freeFReg(ar.reg);
+    if (br.owned and br.reg != vd) c.freeFReg(br.reg);
+    const lane_bits: u128 = @bitCast(lanes);
+    try emitLoadV128Const(c, 30, lane_bits);
+    // TBL Vd.16B, {V28.16B, V29.16B}, V30.16B
+    try c.emit32(@as(u32, 0x4e00_2000) | (30 << 16) | (28 << 5) | vd);
+    if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
+}
+
 fn emitShiftSimd(c: anytype, elem: Elem, mask: u64, is_right: bool, is_signed: bool, instrs: []const types.Instr, pc: *usize) !void {
     const sh_item = c.popItem();
     const v_item = c.popItem();
     const vr = try c.materializeReadVec(v_item);
+    const fused = try c.tryFuseDestVprLocal(instrs, pc.*);
+    const vd = if (fused) |k| c.pinnedVpr(k) else if (vr.owned) vr.reg else try c.allocVReg();
+
+    // 1-instruction NEON immediate shift (`SHL` / `USHR` / `SSHR`) for constant counts!
     if (sh_item == .const_u64) {
-        const sh_amt: u64 = sh_item.const_u64 & mask;
-        const signed_amt: u64 = if (is_right) (0 -% sh_amt) else sh_amt;
-        try c.asm_.movImmediate64(9, signed_amt);
-    } else {
-        try c.materializeInto(sh_item, 9);
-        try c.asm_.movImmediate64(10, mask);
-        try c.asm_.andRegister64(9, 9, 10);
-        if (is_right) {
-            try c.emit32(@as(u32, 0xcb00_03e0) | (9 << 16) | 9); // NEG X9, X9
+        const sh_amt: u32 = @intCast(sh_item.const_u64 & mask);
+        if (sh_amt == 0) {
+            try emitMovVec(c, vd, vr.reg);
+        } else if (!is_right) {
+            const immh_immb: u32 = switch (elem) {
+                .b16 => 8 + sh_amt,
+                .h8 => 16 + sh_amt,
+                .s4 => 32 + sh_amt,
+                .d2 => 64 + sh_amt,
+            };
+            // SHL Vd.<T>, Vn.<T>, #shift
+            try c.emit32(@as(u32, 0x4f00_5400) | (immh_immb << 16) | (@as(u32, vr.reg) << 5) | vd);
+        } else {
+            const immh_immb: u32 = switch (elem) {
+                .b16 => 16 - sh_amt,
+                .h8 => 32 - sh_amt,
+                .s4 => 64 - sh_amt,
+                .d2 => 128 - sh_amt,
+            };
+            const base: u32 = if (is_signed) 0x4f00_0400 else 0x6f00_0400; // SSHR / USHR
+            try c.emit32(base | (immh_immb << 16) | (@as(u32, vr.reg) << 5) | vd);
         }
+        if (vr.owned and vr.reg != vd) c.freeFReg(vr.reg);
+        if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
+        return;
+    }
+
+    try c.materializeInto(sh_item, 9);
+    try c.asm_.movImmediate64(10, mask);
+    try c.asm_.andRegister64(9, 9, 10);
+    if (is_right) {
+        try c.emit32(@as(u32, 0xcb00_03e0) | (9 << 16) | 9); // NEG X9, X9
     }
     try emitDupGpr(c, 28, 9, elem);
     const base: u32 = switch (elem) {
@@ -893,9 +1176,191 @@ fn emitShiftSimd(c: anytype, elem: Elem, mask: u64, is_right: bool, is_signed: b
         .s4 => if (is_signed) 0x4ea0_4400 else 0x6ea0_4400,
         .d2 => if (is_signed) 0x4ee0_4400 else 0x6ee0_4400,
     };
-    const fused = try c.tryFuseDestVprLocal(instrs, pc.*);
-    const vd = if (fused) |k| c.pinnedVpr(k) else if (vr.owned) vr.reg else try c.allocVReg();
     try c.emit32(base | (28 << 16) | (@as(u32, vr.reg) << 5) | vd);
     if (vr.owned and vr.reg != vd) c.freeFReg(vr.reg);
     if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
+}
+
+test "wasm optimize_simd aarch64: immediate shifts, 1-insn shuffles (DUP/EXT/REV/ZIP/UZP/TRN), MOVI consts, FP splat, and MLA/MLS (#1199)" {
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const exec = @import("exec.zig");
+    const baseline = @import("baseline.zig");
+    const alloc = std.testing.allocator;
+
+    const H = struct {
+        fn uleb(out: *std.ArrayList(u8), a: std.mem.Allocator, val: usize) !void {
+            var v = val;
+            while (true) {
+                var b: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) b |= 0x80;
+                try out.append(a, b);
+                if (v == 0) break;
+            }
+        }
+        fn simdOp(out: *std.ArrayList(u8), a: std.mem.Allocator, sub: usize) !void {
+            try out.append(a, 0xfd);
+            try uleb(out, a, sub);
+        }
+        fn sec(out: *std.ArrayList(u8), a: std.mem.Allocator, id: u8, payload: []const u8) !void {
+            try out.append(a, id);
+            try uleb(out, a, payload.len);
+            try out.appendSlice(a, payload);
+        }
+    };
+
+    var wasm: std.ArrayList(u8) = .empty;
+    defer wasm.deinit(alloc);
+    try wasm.appendSlice(alloc, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    // Type 0: (v128, v128) -> v128; Type 1: (f32, f64) -> v128
+    try H.sec(&wasm, alloc, 1, &.{
+        2,
+        0x60, 2, 0x7b, 0x7b, 1, 0x7b,
+        0x60, 2, 0x7d, 0x7c, 1, 0x7b,
+    });
+    // 4 funcs: f0=all 12 immediate shifts, f1=shuffles (id/DUP/EXT/REV/ZIP/UZP/TRN/1-src/2-src), f2=MLA/MLS + MOVI consts, f3=FP splats
+    try H.sec(&wasm, alloc, 3, &.{ 4, 0, 0, 0, 1 });
+
+    // f0(a, b): exercise all 12 SIMD shift ops with counts 0, 1, mid, max, wrapped!
+    var b0: std.ArrayList(u8) = .empty;
+    defer b0.deinit(alloc);
+    try b0.appendSlice(alloc, &.{ 0, 0x20, 0 }); // start with a
+    const shift_ops = [_]struct { sub: usize, amt: u8 }{
+        .{ .sub = 107, .amt = 0 }, .{ .sub = 107, .amt = 3 }, .{ .sub = 107, .amt = 11 }, // i8x16.shl
+        .{ .sub = 108, .amt = 7 }, .{ .sub = 109, .amt = 4 }, // i8x16.shr_s, shr_u
+        .{ .sub = 139, .amt = 5 }, .{ .sub = 140, .amt = 15 }, .{ .sub = 141, .amt = 9 }, // i16x8
+        .{ .sub = 171, .amt = 13 }, .{ .sub = 172, .amt = 31 }, .{ .sub = 173, .amt = 17 }, // i32x4
+        .{ .sub = 203, .amt = 21 }, .{ .sub = 204, .amt = 63 }, .{ .sub = 205, .amt = 37 }, // i64x2
+    };
+    for (shift_ops) |so| {
+        try b0.appendSlice(alloc, &.{ 0x20, 1, 0x41, so.amt });
+        try H.simdOp(&b0, alloc, so.sub);
+        try H.simdOp(&b0, alloc, 81); // v128.xor into acc
+    }
+    try b0.append(alloc, 0x0b);
+
+    // f1(a, b): exercise EVERY shuffle specialization!
+    var b1: std.ArrayList(u8) = .empty;
+    defer b1.deinit(alloc);
+    try b1.appendSlice(alloc, &.{ 0, 0x20, 0 });
+    const shuffles = [_][16]u8{
+        .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 }, // id A
+        .{ 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31 }, // id B
+        .{ 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5 }, // DUP.16B from A
+        .{ 18, 19, 18, 19, 18, 19, 18, 19, 18, 19, 18, 19, 18, 19, 18, 19 }, // DUP.8H from B
+        .{ 8, 9, 10, 11, 8, 9, 10, 11, 8, 9, 10, 11, 8, 9, 10, 11 }, // DUP.4S from A
+        .{ 24, 25, 26, 27, 28, 29, 30, 31, 24, 25, 26, 27, 28, 29, 30, 31 }, // DUP.2D from B
+        .{ 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18 }, // EXT(A,B,3)
+        .{ 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 0, 1, 2, 3 }, // EXT(B,A,4)
+        .{ 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6 }, // EXT(A,A,7)
+        .{ 7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8 }, // REV64.16B
+        .{ 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12 }, // REV32.16B
+        .{ 17, 16, 19, 18, 21, 20, 23, 22, 25, 24, 27, 26, 29, 28, 31, 30 }, // REV16.16B from B
+        .{ 0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23 }, // ZIP1.4S
+        .{ 8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31 }, // ZIP2.4S
+        .{ 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30 }, // UZP1.16B
+        .{ 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31 }, // UZP2.16B
+        .{ 0, 1, 16, 17, 4, 5, 20, 21, 8, 9, 24, 25, 12, 13, 28, 29 }, // TRN1.8H
+        .{ 2, 3, 18, 19, 6, 7, 22, 23, 10, 11, 26, 27, 14, 15, 30, 31 }, // TRN2.8H
+        .{ 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23 }, // ZIP1.2D
+        .{ 15, 0, 14, 1, 13, 2, 12, 3, 11, 4, 10, 5, 9, 6, 8, 7 }, // 1-source TBL
+        .{ 31, 0, 15, 16, 29, 2, 13, 18, 27, 4, 11, 20, 25, 6, 9, 22 }, // 2-source TBL
+    };
+    for (shuffles) |mask| {
+        try b1.appendSlice(alloc, &.{ 0x20, 0, 0x20, 1 });
+        try H.simdOp(&b1, alloc, 13);
+        try b1.appendSlice(alloc, &mask);
+        try H.simdOp(&b1, alloc, 174); // i32x4.add into acc
+    }
+    try b1.append(alloc, 0x0b);
+
+    // f2(a, b): MLA/MLS (i16x8 & i32x4, incl. self-alias local.set) + MOVI/DUP.2D consts
+    var b2: std.ArrayList(u8) = .empty;
+    defer b2.deinit(alloc);
+    try b2.appendSlice(alloc, &.{ 1, 1, 0x7b }); // local 2 = acc
+    try H.simdOp(&b2, alloc, 12); // repeated byte 0x5a -> MOVI
+    try b2.appendSlice(alloc, &@as([16]u8, @splat(0x5a)));
+    try b2.appendSlice(alloc, &.{ 0x21, 2 });
+    // acc = acc + a * b (i32x4 MLA)
+    try b2.appendSlice(alloc, &.{ 0x20, 2, 0x20, 0, 0x20, 1 });
+    try H.simdOp(&b2, alloc, 181);
+    try H.simdOp(&b2, alloc, 174);
+    try b2.appendSlice(alloc, &.{ 0x21, 2 });
+    // acc = acc - a * acc (i32x4 MLS with alias!)
+    try b2.appendSlice(alloc, &.{ 0x20, 2, 0x20, 0, 0x20, 2 });
+    try H.simdOp(&b2, alloc, 181);
+    try H.simdOp(&b2, alloc, 177);
+    try b2.appendSlice(alloc, &.{ 0x21, 2 });
+    // acc = acc + a * b (i16x8 MLA) - a * b (i16x8 MLS) + hi==lo const
+    try b2.appendSlice(alloc, &.{ 0x20, 2, 0x20, 0, 0x20, 1 });
+    try H.simdOp(&b2, alloc, 149); // i16x8.mul
+    try H.simdOp(&b2, alloc, 142); // i16x8.add
+    try b2.appendSlice(alloc, &.{ 0x20, 1, 0x20, 0 });
+    try H.simdOp(&b2, alloc, 149);
+    try H.simdOp(&b2, alloc, 145); // i16x8.sub
+    try H.simdOp(&b2, alloc, 12); // hi == lo -> DUP.2D
+    try b2.appendSlice(alloc, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8 });
+    try H.simdOp(&b2, alloc, 81); // xor
+    try b2.append(alloc, 0x0b);
+
+    // f3(f32, f64): FP-native splats from live FPRs
+    var b3: std.ArrayList(u8) = .empty;
+    defer b3.deinit(alloc);
+    try b3.appendSlice(alloc, &.{ 0, 0x20, 0 });
+    try H.simdOp(&b3, alloc, 19); // f32x4.splat
+    try b3.appendSlice(alloc, &.{ 0x20, 1 });
+    try H.simdOp(&b3, alloc, 20); // f64x2.splat
+    try H.simdOp(&b3, alloc, 81); // v128.xor
+    try b3.append(alloc, 0x0b);
+
+    var code_sec: std.ArrayList(u8) = .empty;
+    defer code_sec.deinit(alloc);
+    try code_sec.append(alloc, 4);
+    try H.uleb(&code_sec, alloc, b0.items.len);
+    try code_sec.appendSlice(alloc, b0.items);
+    try H.uleb(&code_sec, alloc, b1.items.len);
+    try code_sec.appendSlice(alloc, b1.items);
+    try H.uleb(&code_sec, alloc, b2.items.len);
+    try code_sec.appendSlice(alloc, b2.items);
+    try H.uleb(&code_sec, alloc, b3.items.len);
+    try code_sec.appendSlice(alloc, b3.items);
+    try H.sec(&wasm, alloc, 10, code_sec.items);
+
+    var diag = types.Diagnostic{};
+    const mod = try decode.decodeWithFeatures(alloc, wasm.items, .{ .fixed_width_simd = true }, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    if (!baseline.supported) return;
+
+    const ref_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, ref_inst);
+    ref_inst.enable_native_baseline = false;
+
+    const opt_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, opt_inst);
+    opt_inst.enable_native_baseline = true;
+    opt_inst.enable_native_optimize = true;
+
+    const v0: u128 = 0x80f1_7e6d_5c4b_3a29_1807_f6e5_d4c3_b2a1;
+    const v1: u128 = 0x1324_3546_5768_798a_9bac_bdce_dfe0_f102;
+    const v_args = [_]exec.ValueSlot{ .{ .vector = v0 }, .{ .vector = v1 } };
+    var rr = [_]exec.ValueSlot{.{ .vector = 0 }};
+    var or_ = [_]exec.ValueSlot{.{ .vector = 0 }};
+
+    for (0..3) |fi| {
+        try exec.callFuncInstSlots(ref_inst.funcs[fi], &v_args, &rr, &diag);
+        try exec.callFuncInstSlots(opt_inst.funcs[fi], &v_args, &or_, &diag);
+        try std.testing.expectEqual(rr[0].vector, or_[0].vector);
+    }
+
+    const fp_args = [_]exec.ValueSlot{
+        .{ .numeric = @as(u32, @bitCast(@as(f32, -3.25))) },
+        .{ .numeric = @bitCast(@as(f64, 42.625)) },
+    };
+    try exec.callFuncInstSlots(ref_inst.funcs[3], &fp_args, &rr, &diag);
+    try exec.callFuncInstSlots(opt_inst.funcs[3], &fp_args, &or_, &diag);
+    try std.testing.expectEqual(rr[0].vector, or_[0].vector);
+    try std.testing.expectEqual(@as(u32, 4), opt_inst.nativeBaselineStats().optimized_functions);
 }

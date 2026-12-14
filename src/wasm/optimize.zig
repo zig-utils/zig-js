@@ -410,7 +410,7 @@ const OptCompiler = struct {
         return self.local_locs[local_idx].gpr;
     }
 
-    inline fn pinnedFpr(self: *const OptCompiler, local_idx: u32) u5 {
+    pub inline fn pinnedFpr(self: *const OptCompiler, local_idx: u32) u5 {
         return self.local_locs[local_idx].fpr;
     }
 
