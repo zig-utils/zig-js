@@ -32,6 +32,47 @@ pub fn isEligibleAtomicOp(mod: *const types.Module, mem0_usable: bool, instr: ty
     }
 }
 
+/// Spec-ordered bounds check + natural alignment check, returning the register
+/// holding the final host address (`x27` directly when `const_ea == 0`, else `x9`).
+fn emitAtomicPtr(c: anytype, memarg: types.Instr.MemArg, width: u64) !u5 {
+    const check = try c.emitMemBoundsCheckFast(memarg, width);
+    if (check.const_ea) |ea| {
+        if ((ea & (width - 1)) != 0) {
+            try c.emitTrap(.unaligned_atomic);
+            return check.base_reg;
+        }
+        if (ea == 0) return check.base_reg;
+        if (ea <= 4095) {
+            try c.asm_.addImmediate64(9, check.base_reg, @intCast(ea));
+        } else {
+            try c.asm_.movImmediate64(9, ea);
+            try c.asm_.addRegister64(9, check.base_reg, 9);
+        }
+        return 9;
+    }
+    switch (width) {
+        1 => {},
+        2 => {
+            // TST X9, #1
+            try c.emit32(0xf240_013f);
+            try c.emitTrapIfCond(.ne, .unaligned_atomic);
+        },
+        4 => {
+            // TST X9, #3
+            try c.emit32(0xf240_053f);
+            try c.emitTrapIfCond(.ne, .unaligned_atomic);
+        },
+        8 => {
+            // TST X9, #7
+            try c.emit32(0xf240_093f);
+            try c.emitTrapIfCond(.ne, .unaligned_atomic);
+        },
+        else => unreachable,
+    }
+    try c.asm_.addRegister64(9, check.base_reg, 9); // x9 = base + ea
+    return 9;
+}
+
 fn emitAtomicBoundsAndAlign(c: anytype, memarg: types.Instr.MemArg, width: u64) !u5 {
     // Spec order: bounds check first ("out of bounds memory access"), then natural alignment ("unaligned atomic").
     // Leaves effective address `ea` in x9 and returns base pointer register (`x27` or `x16`).
@@ -106,35 +147,40 @@ pub fn compileAtomic(c: anytype, instrs: []const types.Instr, pc: *usize) !void 
     switch (op.shape()) {
         .fence => unreachable,
         .load_i32, .load_i64 => {
-            const base_reg = try emitAtomicBoundsAndAlign(c, memarg, width);
-            try c.asm_.addRegister64(9, base_reg, 9); // x9 = base + ea
+            const ptr_reg = try emitAtomicPtr(c, memarg, width);
             const fused = try c.tryFuseDestLocal(instrs, pc.*);
             const rd = if (fused) |k| c.pinnedGpr(k) else try c.allocReg();
-            // LDAR{B|H|W|X} rd, [x9] (automatically zero-extends sub-64-bit widths)
-            try c.emit32(ldar_base | (9 << 5) | rd);
+            // LDAR{B|H|W|X} rd, [ptr_reg] (automatically zero-extends sub-64-bit widths)
+            try c.emit32(ldar_base | (@as(u32, ptr_reg) << 5) | rd);
             if (fused != null) pc.* += 1 else try c.pushItem(.{ .reg = rd });
         },
         .store_i32, .store_i64 => {
             const val_item = c.popItem();
             const vr = try c.materializeRead(val_item);
             defer if (vr.owned) c.freeReg(vr.reg);
-            const base_reg = try emitAtomicBoundsAndAlign(c, memarg, width);
-            try c.asm_.addRegister64(9, base_reg, 9); // x9 = base + ea
-            // STLR{B|H|W|X} vr.reg, [x9]
-            try c.emit32(stlr_base | (9 << 5) | vr.reg);
+            const ptr_reg = try emitAtomicPtr(c, memarg, width);
+            // STLR{B|H|W|X} vr.reg, [ptr_reg]
+            try c.emit32(stlr_base | (@as(u32, ptr_reg) << 5) | vr.reg);
         },
         .rmw_i32, .rmw_i64 => {
             const val_item = c.popItem();
             const vr = try c.materializeRead(val_item);
-            const base_reg = try emitAtomicBoundsAndAlign(c, memarg, width);
-            try c.asm_.addRegister64(9, base_reg, 9); // x9 = base + ea
-            const fused = try c.tryFuseDestLocal(instrs, pc.*);
-            const rd = if (fused) |k| c.pinnedGpr(k) else if (vr.owned) vr.reg else try c.allocReg();
+            const ptr_reg = try emitAtomicPtr(c, memarg, width);
             const group = (@intFromEnum(op) - 0x1e) / 7;
             if (c.has_lse) {
-                // ARMv8.1-A LSE single-instruction acquire-release atomics (#490 / #1200):
+                // ARMv8.1-A LSE single-instruction acquire-release atomics (#490 / #1200 / #1207):
                 // LDADDAL (add, sub via NEG), LDCLRAL (and via MVN), LDSETAL (or),
-                // LDEORAL (xor), SWPAL (xchg). Automatically zero-extends B/H/W widths.
+                // LDEORAL (xor), SWPAL (xchg). Fuse trailing `drop` to Rt=XZR (31)!
+                const is_dropped = pc.* + 1 < instrs.len and instrs[pc.* + 1].op == .drop;
+                const fused = if (is_dropped) null else try c.tryFuseDestLocal(instrs, pc.*);
+                const rd: u5 = if (is_dropped)
+                    31
+                else if (fused) |k|
+                    c.pinnedGpr(k)
+                else if (vr.owned)
+                    vr.reg
+                else
+                    try c.allocReg();
                 const size: u32 = switch (width) {
                     1 => 0,
                     2 => 1,
@@ -160,11 +206,13 @@ pub fn compileAtomic(c: anytype, instrs: []const types.Instr, pc: *usize) !void 
                     5 => 0x38e0_8000, // SWPAL
                     else => unreachable,
                 };
-                try c.emit32(lse_opc | (size << 30) | (@as(u32, rs) << 16) | (9 << 5) | rd);
-                if (vr.owned and vr.reg != rd) c.freeReg(vr.reg);
-                if (fused != null) pc.* += 1 else try c.pushItem(.{ .reg = rd });
+                try c.emit32(lse_opc | (size << 30) | (@as(u32, rs) << 16) | (@as(u32, ptr_reg) << 5) | rd);
+                if (vr.owned and (is_dropped or vr.reg != rd)) c.freeReg(vr.reg);
+                if (is_dropped or fused != null) pc.* += 1 else try c.pushItem(.{ .reg = rd });
                 return;
             }
+            const fused = try c.tryFuseDestLocal(instrs, pc.*);
+            const rd = if (fused) |k| c.pinnedGpr(k) else if (vr.owned) vr.reg else try c.allocReg();
             // ARMv8.0-A LL/SC fallback: keep operand in x15 if rd aliases vr.reg so retries never read clobbered value!
             var op_reg = vr.reg;
             if (rd == op_reg) {
@@ -172,8 +220,8 @@ pub fn compileAtomic(c: anytype, instrs: []const types.Instr, pc: *usize) !void 
                 op_reg = 15;
             }
             const loop_pos = c.asm_.position();
-            // LDAXR{B|H|W|X} rd, [x9]
-            try c.emit32(ldaxr_base | (9 << 5) | rd);
+            // LDAXR{B|H|W|X} rd, [ptr_reg]
+            try c.emit32(ldaxr_base | (@as(u32, ptr_reg) << 5) | rd);
             // Compute new value in x10 from rd (old) and op_reg (operand)
             switch (group) {
                 0 => try c.asm_.addRegister64(10, rd, op_reg), // add
@@ -184,8 +232,8 @@ pub fn compileAtomic(c: anytype, instrs: []const types.Instr, pc: *usize) !void 
                 5 => try c.asm_.moveRegister64(10, op_reg), // xchg
                 else => unreachable,
             }
-            // STLXR{B|H|W|X} w14, x10, [x9] (w14 != x10 and w14 != x9)
-            try c.emit32(stlxr_base | (14 << 16) | (9 << 5) | 10);
+            // STLXR{B|H|W|X} w14, x10, [ptr_reg] (w14 != x10 and w14 != ptr_reg)
+            try c.emit32(stlxr_base | (14 << 16) | (@as(u32, ptr_reg) << 5) | 10);
             const retry = try c.asm_.branchNotZero32Placeholder(14);
             c.asm_.patchCompareBranch(retry, loop_pos) catch return error.CodeTooLarge;
             if (vr.owned and vr.reg != rd) c.freeReg(vr.reg);
@@ -196,11 +244,10 @@ pub fn compileAtomic(c: anytype, instrs: []const types.Instr, pc: *usize) !void 
             const exp_item = c.popItem();
             const rep_r = try c.materializeRead(rep_item);
             const exp_r = try c.materializeRead(exp_item);
-            const base_reg = try emitAtomicBoundsAndAlign(c, memarg, width);
-            try c.asm_.addRegister64(9, base_reg, 9); // x9 = base + ea
+            const ptr_reg = try emitAtomicPtr(c, memarg, width);
             if (c.has_lse) {
                 // ARMv8.1-A LSE single-instruction CASAL{B,H,,X} Rs, Rt, [Xn]:
-                // compares low width bits of Rs (expected) against [x9], stores Rt
+                // compares low width bits of Rs (expected) against [ptr_reg], stores Rt
                 // (replacement) on match, and writes ZeroExtend(old) into Rs!
                 const fused = try c.tryFuseDestLocal(instrs, pc.*);
                 const rd = if (fused) |k|
@@ -226,7 +273,7 @@ pub fn compileAtomic(c: anytype, instrs: []const types.Instr, pc: *usize) !void 
                     8 => 3,
                     else => unreachable,
                 };
-                try c.emit32(@as(u32, 0x08e0_fc00) | (size << 30) | (@as(u32, rd) << 16) | (9 << 5) | rep_reg);
+                try c.emit32(@as(u32, 0x08e0_fc00) | (size << 30) | (@as(u32, rd) << 16) | (@as(u32, ptr_reg) << 5) | rep_reg);
                 if (exp_r.owned and exp_r.reg != rd) c.freeReg(exp_r.reg);
                 if (rep_r.owned and rep_r.reg != rd) c.freeReg(rep_r.reg);
                 if (fused != null) pc.* += 1 else try c.pushItem(.{ .reg = rd });
@@ -247,12 +294,12 @@ pub fn compileAtomic(c: anytype, instrs: []const types.Instr, pc: *usize) !void 
             const fused = try c.tryFuseDestLocal(instrs, pc.*);
             const rd = if (fused) |k| c.pinnedGpr(k) else try c.allocReg();
             const loop_pos = c.asm_.position();
-            // LDAXR{B|H|W|X} rd, [x9]
-            try c.emit32(ldaxr_base | (9 << 5) | rd);
+            // LDAXR{B|H|W|X} rd, [ptr_reg]
+            try c.emit32(ldaxr_base | (@as(u32, ptr_reg) << 5) | rd);
             try c.asm_.compareRegister64(rd, 10);
             const ne_br = try c.asm_.branchConditionPlaceholder(.ne);
-            // STLXR{B|H|W|X} w14, x15, [x9]
-            try c.emit32(stlxr_base | (14 << 16) | (9 << 5) | 15);
+            // STLXR{B|H|W|X} w14, x15, [ptr_reg]
+            try c.emit32(stlxr_base | (14 << 16) | (@as(u32, ptr_reg) << 5) | 15);
             const retry = try c.asm_.branchNotZero32Placeholder(14);
             c.asm_.patchCompareBranch(retry, loop_pos) catch return error.CodeTooLarge;
             const done_br = try c.asm_.branchPlaceholder();

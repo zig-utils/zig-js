@@ -55,7 +55,7 @@ pub fn compileSimd(c: anytype, instrs: []const types.Instr, pc: *usize) !void {
             const base_reg = try c.emitMemBoundsCheck(instr.imm.simd_memarg.memarg, 16);
             const fused = try c.tryFuseDestVprLocal(instrs, pc.*);
             const vd = if (fused) |k| c.pinnedVpr(k) else try c.allocVReg();
-            // LDR Qd, [Xbase, X9]
+            // LDR Qd, [Xbase, X9] (keeps Apple Silicon 128-bit STLF replay-free in tight loops!)
             try c.emit32(@as(u32, 0x3ce0_6800) | (9 << 16) | (@as(u32, base_reg) << 5) | vd);
             if (fused != null) {
                 pc.* += 1;
@@ -161,10 +161,12 @@ pub fn compileSimd(c: anytype, instrs: []const types.Instr, pc: *usize) !void {
         },
 
         // ---- Splats, extract/replace lane, swizzle, shuffle ---------------
-        .i8x16_splat => try emitSplat(c, .b16, instrs, pc),
-        .i16x8_splat => try emitSplat(c, .h8, instrs, pc),
-        .i32x4_splat, .f32x4_splat => try emitSplat(c, .s4, instrs, pc),
-        .i64x2_splat, .f64x2_splat => try emitSplat(c, .d2, instrs, pc),
+        .i8x16_splat => try emitSplat(c, .b16, false, instrs, pc),
+        .i16x8_splat => try emitSplat(c, .h8, false, instrs, pc),
+        .i32x4_splat => try emitSplat(c, .s4, false, instrs, pc),
+        .f32x4_splat => try emitSplat(c, .s4, true, instrs, pc),
+        .i64x2_splat => try emitSplat(c, .d2, false, instrs, pc),
+        .f64x2_splat => try emitSplat(c, .d2, true, instrs, pc),
         .i8x16_extract_lane_s => try emitExtractInt(c, instr.imm.simd_lane.lane, .b16, true),
         .i8x16_extract_lane_u => try emitExtractInt(c, instr.imm.simd_lane.lane, .b16, false),
         .i16x8_extract_lane_s => try emitExtractInt(c, instr.imm.simd_lane.lane, .h8, true),
@@ -710,8 +712,109 @@ fn emitLoadExtend(c: anytype, memarg: types.Instr.MemArg, ext_base: u32, instrs:
     if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
 }
 
-fn emitSplat(c: anytype, elem: Elem, instrs: []const types.Instr, pc: *usize) !void {
+fn encodeFmovImm8F32(bits: u32) ?u8 {
+    // ARM64 VFPExpandImm(imm8, 32): sign=a, exp=NOT(b):bbbbb:cd (124..131), frac=efgh:0^19
+    if ((bits & 0x7_ffff) != 0) return null;
+    const exp: u32 = (bits >> 23) & 0xff;
+    if (exp < 124 or exp > 131) return null;
+    const a: u8 = @intCast((bits >> 31) & 1);
+    const b: u8 = @intCast(((exp >> 7) & 1) ^ 1);
+    const cd: u8 = @intCast(exp & 3);
+    const efgh: u8 = @intCast((bits >> 19) & 0xf);
+    return (a << 7) | (b << 6) | (cd << 4) | efgh;
+}
+
+fn encodeFmovImm8F64(bits: u64) ?u8 {
+    // ARM64 VFPExpandImm(imm8, 64): sign=a, exp=NOT(b):bbbbbbbb:cd (1020..1027), frac=efgh:0^48
+    if ((bits & 0xffff_ffff_ffff) != 0) return null;
+    const exp: u64 = (bits >> 52) & 0x7ff;
+    if (exp < 1020 or exp > 1027) return null;
+    const a: u8 = @intCast((bits >> 63) & 1);
+    const b: u8 = @intCast(((exp >> 10) & 1) ^ 1);
+    const cd: u8 = @intCast(exp & 3);
+    const efgh: u8 = @intCast((bits >> 48) & 0xf);
+    return (a << 7) | (b << 6) | (cd << 4) | efgh;
+}
+
+fn emitAdvSimdImm8(c: anytype, base: u32, vd: u5, imm8: u8) !void {
+    const abc: u32 = (imm8 >> 5) & 7;
+    const defgh: u32 = imm8 & 0x1f;
+    try c.emit32(base | (abc << 16) | (defgh << 5) | vd);
+}
+
+fn emitSplat(c: anytype, elem: Elem, is_float: bool, instrs: []const types.Instr, pc: *usize) !void {
     const val_item = c.popItem();
+    // Single-instruction NEON MOVI / FMOV fast path for compile-time constant splats (#1207):
+    // avoids GPR MOVZ + cross-domain GPR->NEON DUP latency!
+    if (val_item == .const_u64) {
+        const raw = val_item.const_u64;
+        const fused = try c.tryFuseDestVprLocal(instrs, pc.*);
+        const vd = if (fused) |k| c.pinnedVpr(k) else try c.allocVReg();
+        if (is_float and elem == .s4) {
+            const b32: u32 = @truncate(raw);
+            if (b32 == 0) {
+                try emitAdvSimdImm8(c, 0x4f00_0400, vd, 0); // MOVI Vd.4S, #0
+            } else if (encodeFmovImm8F32(b32)) |imm8| {
+                try emitAdvSimdImm8(c, 0x4f00_f400, vd, imm8); // FMOV Vd.4S, #imm8
+            } else {
+                const rep64: u64 = @as(u64, b32) | (@as(u64, b32) << 32);
+                try c.asm_.movImmediate64(9, rep64);
+                try emitDupGpr(c, vd, 9, .d2);
+            }
+            if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
+            return;
+        }
+        if (is_float and elem == .d2) {
+            if (raw == 0) {
+                try emitAdvSimdImm8(c, 0x4f00_e400, vd, 0); // MOVI Vd.16B, #0
+            } else if (encodeFmovImm8F64(raw)) |imm8| {
+                try emitAdvSimdImm8(c, 0x6f00_f400, vd, imm8); // FMOV Vd.2D, #imm8
+            } else {
+                try c.asm_.movImmediate64(9, raw);
+                try emitDupGpr(c, vd, 9, .d2);
+            }
+            if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
+            return;
+        }
+        switch (elem) {
+            .b16 => {
+                try emitAdvSimdImm8(c, 0x4f00_e400, vd, @truncate(raw)); // MOVI Vd.16B, #imm8
+                if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
+                return;
+            },
+            .h8 => {
+                const v16: u16 = @truncate(raw);
+                if (v16 <= 255) {
+                    try emitAdvSimdImm8(c, 0x4f00_8400, vd, @intCast(v16)); // MOVI Vd.8H, #imm8
+                    if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
+                    return;
+                }
+            },
+            .s4 => {
+                const v32: u32 = @truncate(raw);
+                if (v32 <= 255) {
+                    try emitAdvSimdImm8(c, 0x4f00_0400, vd, @intCast(v32)); // MOVI Vd.4S, #imm8
+                    if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
+                    return;
+                }
+            },
+            .d2 => {
+                if (raw == 0) {
+                    try emitAdvSimdImm8(c, 0x4f00_e400, vd, 0); // MOVI Vd.16B, #0
+                    if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
+                    return;
+                } else if (raw == std.math.maxInt(u64)) {
+                    try emitAdvSimdImm8(c, 0x4f00_e400, vd, 0xff); // MOVI Vd.16B, #0xff
+                    if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
+                    return;
+                }
+            },
+        }
+        try c.asm_.movImmediate64(9, raw);
+        try emitDupGpr(c, vd, 9, elem);
+        if (fused != null) pc.* += 1 else try c.pushItem(.{ .vreg = vd });
+        return;
+    }
     // FP-native fast path: avoid NEON->GPR->NEON cross-domain round-trip when scalar is already in FPR!
     if ((elem == .s4 or elem == .d2) and (val_item == .freg or val_item == .flocal_reg)) {
         const src_reg: u5 = if (val_item == .freg) val_item.freg else c.pinnedFpr(val_item.flocal_reg);
@@ -1544,4 +1647,172 @@ test "wasm optimize_simd aarch64: ARMv8.2-A SDOT, 1-UMOV ADDP bitmask, and LD1R 
         try std.testing.expectEqual(rr[0].vector, or_[0].vector);
     }
     try std.testing.expectEqual(@as(u32, 3), opt_inst.nativeBaselineStats().optimized_functions);
+}
+
+test "wasm optimize AArch64: MOVI/FMOV constant splats, const-addr mem0 LDR/STR, and dropped LSE RMW (#1207)" {
+    const builtin = @import("builtin");
+    const baseline = @import("baseline.zig");
+    if (!baseline.supported or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const exec = @import("exec.zig");
+    const alloc = std.testing.allocator;
+
+    // Verify encodeFmovImm8F32 / encodeFmovImm8F64 round-trip exactness on key values + rejects.
+    try std.testing.expectEqual(@as(?u8, 0x50), encodeFmovImm8F32(@bitCast(@as(f32, 0.25))));
+    try std.testing.expectEqual(@as(?u8, 0x70), encodeFmovImm8F32(@bitCast(@as(f32, 1.0))));
+    try std.testing.expectEqual(@as(?u8, 0x00), encodeFmovImm8F32(@bitCast(@as(f32, 2.0))));
+    try std.testing.expectEqual(@as(?u8, 0xf0), encodeFmovImm8F32(@bitCast(@as(f32, -1.0))));
+    try std.testing.expectEqual(@as(?u8, null), encodeFmovImm8F32(@bitCast(@as(f32, 0.99975))));
+    try std.testing.expectEqual(@as(?u8, null), encodeFmovImm8F32(@bitCast(@as(f32, 0.0))));
+    try std.testing.expectEqual(@as(?u8, null), encodeFmovImm8F32(@bitCast(@as(f32, -0.0))));
+    try std.testing.expectEqual(@as(?u8, 0x50), encodeFmovImm8F64(@bitCast(@as(f64, 0.25))));
+    try std.testing.expectEqual(@as(?u8, 0x70), encodeFmovImm8F64(@bitCast(@as(f64, 1.0))));
+    try std.testing.expectEqual(@as(?u8, 0x00), encodeFmovImm8F64(@bitCast(@as(f64, 2.0))));
+    try std.testing.expectEqual(@as(?u8, null), encodeFmovImm8F64(@bitCast(@as(f64, 0.1))));
+
+    const H = struct {
+        fn appendUleb(out: *std.ArrayList(u8), gpa: std.mem.Allocator, val: usize) !void {
+            var v = val;
+            while (true) {
+                var byte: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) byte |= 0x80;
+                try out.append(gpa, byte);
+                if (v == 0) break;
+            }
+        }
+        fn appendSec(out: *std.ArrayList(u8), gpa: std.mem.Allocator, id: u8, payload: []const u8) !void {
+            try out.append(gpa, id);
+            try appendUleb(out, gpa, payload.len);
+            try out.appendSlice(gpa, payload);
+        }
+        fn appendF32(out: *std.ArrayList(u8), gpa: std.mem.Allocator, v: f32) !void {
+            var b: [4]u8 = undefined;
+            std.mem.writeInt(u32, &b, @bitCast(v), .little);
+            try out.append(gpa, 0x43);
+            try out.appendSlice(gpa, &b);
+        }
+        fn appendF64(out: *std.ArrayList(u8), gpa: std.mem.Allocator, v: f64) !void {
+            var b: [8]u8 = undefined;
+            std.mem.writeInt(u64, &b, @bitCast(v), .little);
+            try out.append(gpa, 0x44);
+            try out.appendSlice(gpa, &b);
+        }
+    };
+
+    var wasm: std.ArrayList(u8) = .empty;
+    defer wasm.deinit(alloc);
+    try wasm.appendSlice(alloc, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    // Type 0: () -> v128; Type 1: () -> i32
+    try H.appendSec(&wasm, alloc, 1, &.{
+        2,
+        0x60, 0, 1, 0x7b,
+        0x60, 0, 1, 0x7f,
+    });
+    // 4 functions: f0=f32x4 FMOV+fallback splats, f1=f64x2 FMOV+MOVI splats, f2=const-addr v128+scalar mem0, f3=dropped LSE atomic at 0
+    try H.appendSec(&wasm, alloc, 3, &.{ 4, 0, 0, 1, 1 });
+    try H.appendSec(&wasm, alloc, 5, &.{ 1, 0x03, 1, 2 }); // shared memory (exercises shared const-addr too!)
+
+    // f0: f32x4.add(f32x4.splat(0.25), f32x4.mul(f32x4.splat(-1.5), f32x4.splat(0.99975)))
+    var b0: std.ArrayList(u8) = .empty;
+    defer b0.deinit(alloc);
+    try b0.append(alloc, 0);
+    try H.appendF32(&b0, alloc, 0.25);
+    try b0.appendSlice(alloc, &.{ 0xfd, 19 });
+    try H.appendF32(&b0, alloc, -1.5);
+    try b0.appendSlice(alloc, &.{ 0xfd, 19 });
+    try H.appendF32(&b0, alloc, 0.99975);
+    try b0.appendSlice(alloc, &.{ 0xfd, 19, 0xfd, 0xe6, 0x01, 0xfd, 0xe4, 0x01, 0x0b });
+
+    // f1: f64x2.add(f64x2.splat(2.0), f64x2.splat(-0.25)) XOR i32x4.splat(42) XOR i16x8.splat(7) XOR i8x16.splat(0x5a)
+    var b1: std.ArrayList(u8) = .empty;
+    defer b1.deinit(alloc);
+    try b1.append(alloc, 0);
+    try H.appendF64(&b1, alloc, 2.0);
+    try b1.appendSlice(alloc, &.{ 0xfd, 20 });
+    try H.appendF64(&b1, alloc, -0.25);
+    try b1.appendSlice(alloc, &.{ 0xfd, 20, 0xfd, 0xf0, 0x01 }); // f64x2.add (240)
+    try b1.appendSlice(alloc, &.{ 0x41, 42, 0xfd, 17, 0xfd, 81 }); // i32x4.splat(42); v128.xor
+    try b1.appendSlice(alloc, &.{ 0x41, 7, 0xfd, 16, 0xfd, 81 }); // i16x8.splat(7); v128.xor
+    try b1.appendSlice(alloc, &.{ 0x41, 0xda, 0x00, 0xfd, 15, 0xfd, 81, 0x0b }); // i8x16.splat(0x5a); v128.xor
+
+    // f2: aligned const-addr v128.store(32), v128.load(32), aligned i32.store(48), unaligned i32.load(35)
+    const b2 = [_]u8{
+        0,
+        0x41, 32, 0x41, 11, 0xfd, 17, 0xfd, 11, 4, 0, // v128.store(32, i32x4.splat(11))
+        0x41, 48, 0x41, 32, 0xfd, 0, 4, 0, 0xfd, 27, 0, 0x36, 2, 0, // i32.store(48, lane0(v128.load(32)))
+        0x41, 48, 0x28, 2, 0, // i32.load(48) (aligned imm)
+        0x41, 35, 0x28, 0, 0, // i32.load(35) (unaligned fallback)
+        0x6a, 0x0b,
+    };
+
+    // f3: drop(i32.atomic.rmw.add(0, 5)); i32.atomic.load(0)
+    const b3 = [_]u8{
+        0,
+        0x41, 0, 0x41, 5, 0xfe, 0x1e, 2, 0, 0x1a, // drop(i32.atomic.rmw.add(0, 5))
+        0x41, 0, 0xfe, 0x10, 2, 0, // i32.atomic.load(0)
+        0x0b,
+    };
+
+    var cs: std.ArrayList(u8) = .empty;
+    defer cs.deinit(alloc);
+    try cs.append(alloc, 4);
+    for ([_][]const u8{ b0.items, b1.items, &b2, &b3 }) |body| {
+        try H.appendUleb(&cs, alloc, body.len);
+        try cs.appendSlice(alloc, body);
+    }
+    try H.appendSec(&wasm, alloc, 10, cs.items);
+
+    var diag = types.Diagnostic{};
+    const mod = try decode.decodeWithFeatures(alloc, wasm.items, .{ .fixed_width_simd = true, .threads = true }, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    // Codegen check on f3 with LSE: LDADDAL with Rt=XZR (31) and Rn=X27!
+    if (optimize.host_has_lse) {
+        var cc = try optimize.compileAArch64CodeWithLse(alloc, mod, false, 3, false, true);
+        defer cc.deinit();
+        var found_dropped_lse_x27 = false;
+        var off: usize = 0;
+        while (off + 4 <= cc.code.len) : (off += 4) {
+            const w = std.mem.readInt(u32, cc.code[off..][0..4], .little);
+            // LDADDAL Ws, WZR(31), [X27]: (w & 0xffe0_ffff) == (0xb8e0_0000 | (27 << 5) | 31)
+            if ((w & 0xffe0_ffff) == (0xb8e0_0000 | (27 << 5) | 31)) {
+                found_dropped_lse_x27 = true;
+            }
+        }
+        try std.testing.expect(found_dropped_lse_x27);
+    }
+
+    const ref_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, ref_inst);
+    ref_inst.enable_native_baseline = false;
+
+    const opt_inst = try exec.instantiate(alloc, mod, .{}, &diag);
+    defer exec.destroyInstance(alloc, opt_inst);
+    opt_inst.enable_native_baseline = true;
+    opt_inst.enable_native_optimize = true;
+
+    var rv = [_]exec.ValueSlot{.{ .vector = 0 }};
+    var ov = [_]exec.ValueSlot{.{ .vector = 0 }};
+    try exec.callFuncInstSlots(ref_inst.funcs[0], &.{}, &rv, &diag);
+    try exec.callFuncInstSlots(opt_inst.funcs[0], &.{}, &ov, &diag);
+    try std.testing.expectEqual(rv[0].vector, ov[0].vector);
+
+    try exec.callFuncInstSlots(ref_inst.funcs[1], &.{}, &rv, &diag);
+    try exec.callFuncInstSlots(opt_inst.funcs[1], &.{}, &ov, &diag);
+    try std.testing.expectEqual(rv[0].vector, ov[0].vector);
+
+    var ri = [_]u64{0};
+    var oi = [_]u64{0};
+    try exec.invoke(ref_inst, 2, &.{}, &ri, &diag);
+    try exec.invoke(opt_inst, 2, &.{}, &oi, &diag);
+    try std.testing.expectEqual(ri[0], oi[0]);
+
+    try exec.invoke(ref_inst, 3, &.{}, &ri, &diag);
+    try exec.invoke(opt_inst, 3, &.{}, &oi, &diag);
+    try std.testing.expectEqual(@as(u64, 5), oi[0]);
+    try std.testing.expectEqual(ri[0], oi[0]);
+    try std.testing.expectEqual(@as(u32, 4), opt_inst.nativeBaselineStats().optimized_functions);
 }

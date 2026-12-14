@@ -596,7 +596,7 @@ const OptCompiler = struct {
         try self.emit32(0x9a80_0000 | (@as(u32, rm) << 16) | (@as(u32, @intFromEnum(cond)) << 12) | (@as(u32, rn) << 5) | rd);
     }
 
-    fn emitTrap(self: *OptCompiler, code: TrapCode) OptError!void {
+    pub fn emitTrap(self: *OptCompiler, code: TrapCode) OptError!void {
         const at = try self.asm_.branchPlaceholder();
         try self.trap_branches.append(self.allocator, .{ .at = at, .kind = .unconditional, .code = code });
     }
@@ -1324,10 +1324,36 @@ const OptCompiler = struct {
     /// Leaves the effective byte offset `ea` in `x9`, clobbers `x10`/`x14` (and
     /// `x16` when loading from `ctx.mem_views`), and returns the register holding
     /// the memory's base pointer (`x27` for cached 32-bit mem0, `x16` otherwise).
-    pub fn emitMemBoundsCheck(self: *OptCompiler, memarg: types.Instr.MemArg, access_size: u64) OptError!u5 {
+    pub const MemCheckResult = struct {
+        base_reg: u5,
+        /// When non-null, `x9` was NOT materialized because `ea` is a compile-time
+        /// constant already validated against `mem0_len` via immediate `CMP`.
+        const_ea: ?u64 = null,
+    };
+
+    /// Emit linear-memory bounds check; when `addr` is a compile-time constant
+    /// on cached 32-bit `mem0` with `ea + access_size <= 4095`, validates via
+    /// immediate `CMP mem0_len, #end_pos; B.LO trap` without touching `x9`/`x10`.
+    pub fn emitMemBoundsCheckFast(self: *OptCompiler, memarg: types.Instr.MemArg, access_size: u64) OptError!MemCheckResult {
         const mt = memTypeAt(self.mod, memarg.memory_index) orelse return error.Ineligible;
         const addr_item = self.popItem();
         const use_cached_mem0 = memarg.memory_index == 0 and mt.address == .i32;
+
+        if (mt.address == .i32 and use_cached_mem0 and addr_item == .const_u64 and memarg.offset <= 0xFFFF_FFFF) {
+            const ea: u64 = @as(u64, @as(u32, @truncate(addr_item.const_u64))) + memarg.offset;
+            const end_pos: u64 = ea + access_size;
+            if (end_pos <= 4095) {
+                if (self.mem0_shared) {
+                    // Lock-free synchronized length read: LDAR X14, [X28]
+                    try self.emit32(@as(u32, 0xc8df_fc00) | (28 << 5) | 14);
+                    try self.asm_.compareImmediate64(14, @intCast(end_pos));
+                } else {
+                    try self.asm_.compareImmediate64(28, @intCast(end_pos));
+                }
+                try self.emitTrapIfCond(.lo, .out_of_bounds_memory_access);
+                return .{ .base_reg = 27, .const_ea = ea };
+            }
+        }
 
         const byte_fast = mt.address == .i32 and access_size == 1;
         if (mt.address == .i32) {
@@ -1335,7 +1361,7 @@ const OptCompiler = struct {
                 if (addr_item == .reg) self.freeReg(addr_item.reg);
                 try self.emitTrap(.out_of_bounds_memory_access);
                 try self.asm_.movImmediate64(9, 0);
-                return if (use_cached_mem0) 27 else 16;
+                return .{ .base_reg = if (use_cached_mem0) 27 else 16 };
             }
             if (addr_item == .const_u64) {
                 const ea: u64 = @as(u64, @as(u32, @truncate(addr_item.const_u64))) + memarg.offset;
@@ -1377,7 +1403,7 @@ const OptCompiler = struct {
                 if (ea_ov[1] != 0 or end_ov[1] != 0) {
                     try self.emitTrap(.out_of_bounds_memory_access);
                     try self.asm_.movImmediate64(9, 0);
-                    return 16;
+                    return .{ .base_reg = 16 };
                 }
                 try self.asm_.movImmediate64(9, ea_ov[0]);
                 try self.asm_.movImmediate64(10, end_ov[0]);
@@ -1412,7 +1438,7 @@ const OptCompiler = struct {
                 try self.asm_.compareRegister64(cmp_reg, 28);
             }
             try self.emitTrapIfCond(oob_cond, .out_of_bounds_memory_access);
-            return 27;
+            return .{ .base_reg = 27 };
         }
 
         // Load base into x16 and length into x14 from ctx.mem_views[mem_idx].
@@ -1436,33 +1462,51 @@ const OptCompiler = struct {
         }
         try self.asm_.compareRegister64(cmp_reg, 14);
         try self.emitTrapIfCond(oob_cond, .out_of_bounds_memory_access);
-        return 16;
+        return .{ .base_reg = 16 };
+    }
+
+    pub fn emitMemBoundsCheck(self: *OptCompiler, memarg: types.Instr.MemArg, access_size: u64) OptError!u5 {
+        const res = try self.emitMemBoundsCheckFast(memarg, access_size);
+        if (res.const_ea) |ea| try self.asm_.movImmediate64(9, ea);
+        return res.base_reg;
+    }
+
+    fn emitMemAccess(self: *OptCompiler, check: MemCheckResult, access_size: u64, reg_base: u32, rt: u5) OptError!void {
+        if (check.const_ea) |ea| {
+            if ((ea % access_size) == 0 and (ea / access_size) <= 4095) {
+                const imm12: u32 = @intCast(ea / access_size);
+                const imm_base: u32 = (reg_base & 0xffc0_0000) | 0x0100_0000;
+                try self.emit32(imm_base | (imm12 << 10) | (@as(u32, check.base_reg) << 5) | rt);
+                return;
+            }
+            try self.asm_.movImmediate64(9, ea);
+        }
+        try self.emit32(reg_base | (9 << 16) | (@as(u32, check.base_reg) << 5) | rt);
     }
 
     fn emitMemLoad(self: *OptCompiler, memarg: types.Instr.MemArg, access_size: u64, ldr_base: u32, instrs: []const types.Instr, pc: *usize) OptError!void {
-        const base_reg = try self.emitMemBoundsCheck(memarg, access_size);
+        const check = try self.emitMemBoundsCheckFast(memarg, access_size);
         if (try self.tryFuseDestLocal(instrs, pc.*)) |k| {
             const rd = self.pinnedGpr(k);
-            // LDR* {Wd|Xd}, [Xbase, X9]
-            try self.emit32(ldr_base | (9 << 16) | (@as(u32, base_reg) << 5) | rd);
+            try self.emitMemAccess(check, access_size, ldr_base, rd);
             pc.* += 1;
             return;
         }
         const rd = try self.allocReg();
-        try self.emit32(ldr_base | (9 << 16) | (@as(u32, base_reg) << 5) | rd);
+        try self.emitMemAccess(check, access_size, ldr_base, rd);
         try self.pushItem(.{ .reg = rd });
     }
 
     fn emitMemFloatLoad(self: *OptCompiler, memarg: types.Instr.MemArg, access_size: u64, ldr_base: u32, instrs: []const types.Instr, pc: *usize) OptError!void {
-        const base_reg = try self.emitMemBoundsCheck(memarg, access_size);
+        const check = try self.emitMemBoundsCheckFast(memarg, access_size);
         if (try self.tryFuseDestFloatLocal(instrs, pc.*)) |k| {
             const fd = self.pinnedFpr(k);
-            try self.emit32(ldr_base | (9 << 16) | (@as(u32, base_reg) << 5) | fd);
+            try self.emitMemAccess(check, access_size, ldr_base, fd);
             pc.* += 1;
             return;
         }
         const fd = try self.allocFReg();
-        try self.emit32(ldr_base | (9 << 16) | (@as(u32, base_reg) << 5) | fd);
+        try self.emitMemAccess(check, access_size, ldr_base, fd);
         try self.pushItem(.{ .freg = fd });
     }
 
@@ -1470,18 +1514,16 @@ const OptCompiler = struct {
         const val_item = self.popItem();
         const vr = try self.materializeRead(val_item);
         defer if (vr.owned) self.freeReg(vr.reg);
-        const base_reg = try self.emitMemBoundsCheck(memarg, access_size);
-        // STR* {Wv|Xv}, [Xbase, X9]
-        try self.emit32(str_base | (9 << 16) | (@as(u32, base_reg) << 5) | vr.reg);
+        const check = try self.emitMemBoundsCheckFast(memarg, access_size);
+        try self.emitMemAccess(check, access_size, str_base, vr.reg);
     }
 
     fn emitMemFloatStore(self: *OptCompiler, memarg: types.Instr.MemArg, access_size: u64, str_base: u32) OptError!void {
         const val_item = self.popItem();
         const vr = try self.materializeReadFloat(val_item);
         defer if (vr.owned) self.freeFReg(vr.reg);
-        const base_reg = try self.emitMemBoundsCheck(memarg, access_size);
-        // STR {Sv|Dv}, [Xbase, X9]
-        try self.emit32(str_base | (9 << 16) | (@as(u32, base_reg) << 5) | vr.reg);
+        const check = try self.emitMemBoundsCheckFast(memarg, access_size);
+        try self.emitMemAccess(check, access_size, str_base, vr.reg);
     }
 
     fn emitRestoreCalleeSaved(self: *OptCompiler) OptError!void {
