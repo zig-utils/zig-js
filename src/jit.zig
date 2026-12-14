@@ -26,6 +26,7 @@ pub const regalloc = @import("jit/regalloc.zig");
 pub const representation = @import("jit/representation.zig");
 pub const scalar_replacement = @import("jit/scalar_replacement.zig");
 pub const soak = @import("jit/soak.zig");
+pub const string_simd = @import("jit/string_simd.zig");
 pub const tier_policy = @import("jit/tier_policy.zig");
 pub const typed_array_simd = @import("jit/typed_array_simd.zig");
 
@@ -92,6 +93,7 @@ test {
     _ = @import("jit/representation.zig");
     _ = @import("jit/scalar_replacement.zig");
     _ = @import("jit/soak.zig");
+    _ = @import("jit/string_simd.zig");
     _ = @import("jit/tier_policy.zig");
     _ = @import("jit/typed_array_simd.zig");
 }
