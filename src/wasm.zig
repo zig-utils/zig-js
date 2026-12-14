@@ -9,6 +9,7 @@ pub const simd = @import("wasm/simd.zig");
 pub const atomic = @import("wasm/atomic.zig");
 pub const exec = @import("wasm/exec.zig");
 pub const baseline = @import("wasm/baseline.zig");
+pub const baseline_x86_64 = @import("wasm/baseline_x86_64.zig");
 pub const fuzz = @import("wasm/fuzz.zig");
 
 test {
@@ -17,5 +18,6 @@ test {
     _ = validate;
     _ = exec;
     _ = baseline;
+    _ = baseline_x86_64;
     _ = fuzz;
 }

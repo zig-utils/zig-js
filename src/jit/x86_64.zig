@@ -683,6 +683,18 @@ pub const Assembler = struct {
         try self.emitModRmReg(dst.low(), src.low());
     }
 
+    pub fn movsxByteTo64(self: *Assembler, dst: Reg, src: Reg) EmitError!void {
+        try self.emitRex(true, dst.isHigh(), false, src.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0xbe });
+        try self.emitModRmReg(dst.low(), src.low());
+    }
+
+    pub fn movsxWordTo64(self: *Assembler, dst: Reg, src: Reg) EmitError!void {
+        try self.emitRex(true, dst.isHigh(), false, src.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0xbf });
+        try self.emitModRmReg(dst.low(), src.low());
+    }
+
     pub fn popcnt64(self: *Assembler, dst: Reg, src: Reg) EmitError!void {
         try self.emit8(0xf3);
         try self.emitRex(true, dst.isHigh(), false, src.isHigh());
@@ -779,6 +791,20 @@ pub const Assembler = struct {
     pub fn movqToGpr(self: *Assembler, dst: Reg, src: Xmm) EmitError!void {
         try self.emit8(0x66);
         try self.emitRex(true, src.isHigh(), false, dst.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0x7e });
+        try self.emitModRmReg(src.low(), dst.low());
+    }
+
+    pub fn movdFromGpr(self: *Assembler, dst: Xmm, src: Reg) EmitError!void {
+        try self.emit8(0x66);
+        try self.emitRex(false, dst.isHigh(), false, src.isHigh());
+        try self.emitBytes(&.{ 0x0f, 0x6e });
+        try self.emitModRmReg(dst.low(), src.low());
+    }
+
+    pub fn movdToGpr(self: *Assembler, dst: Reg, src: Xmm) EmitError!void {
+        try self.emit8(0x66);
+        try self.emitRex(false, src.isHigh(), false, dst.isHigh());
         try self.emitBytes(&.{ 0x0f, 0x7e });
         try self.emitModRmReg(src.low(), dst.low());
     }

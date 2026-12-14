@@ -11,6 +11,7 @@ const builtin = @import("builtin");
 const types = @import("types.zig");
 const wasm_atomic = @import("atomic.zig");
 const baseline_simd = @import("baseline_simd.zig");
+const baseline_x86_64 = @import("baseline_x86_64.zig");
 const optimize = @import("optimize.zig");
 const aarch64 = @import("../jit/aarch64.zig");
 const executable_memory = @import("../jit/executable_memory.zig");
@@ -19,7 +20,7 @@ pub const observability = @import("../jit/native_observability.zig");
 const Assembler = aarch64.Assembler;
 const Condition = aarch64.Condition;
 
-pub const supported: bool = builtin.cpu.arch == .aarch64 and executable_memory.supported;
+pub const supported: bool = (builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .x86_64) and executable_memory.supported;
 
 pub const max_call_frames: u32 = 1024;
 const max_frame_slots: usize = 3840; // keeps slot byte offsets within AArch64 LDR/STR u12*8 range (32760 B)
@@ -440,7 +441,7 @@ pub const Store = struct {
         }
 
         var used_optimizer = false;
-        const opt_result: ?CompiledFunc = if (enable_optimize) blk: {
+        const opt_result: ?CompiledFunc = if (enable_optimize and builtin.cpu.arch == .aarch64) blk: {
             break :blk optimize.compileFunction(self.gpa, mod, mem0_usable, def_idx, has_calls) catch |err| switch (err) {
                 error.OutOfMemory => {
                     self.slots[def_idx] = .uncompiled;
@@ -453,7 +454,10 @@ pub const Store = struct {
         var compiled: CompiledFunc = if (opt_result) |opt_c| blk: {
             used_optimizer = true;
             break :blk opt_c;
-        } else compileFunction(self.gpa, mod, mem0_usable, def_idx, has_calls) catch |err| {
+        } else (if (builtin.cpu.arch == .x86_64)
+            baseline_x86_64.compileFunction(self.gpa, mod, mem0_usable, def_idx, has_calls)
+        else
+            compileFunction(self.gpa, mod, mem0_usable, def_idx, has_calls)) catch |err| {
             if (err == error.OutOfMemory) {
                 self.slots[def_idx] = .uncompiled;
                 return error.OutOfMemory;
