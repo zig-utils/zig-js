@@ -622,8 +622,13 @@ const WaiterShard = struct {
     /// Recycled empty `WaiterList` (`capacity <= waiter_ticket_reserve_granularity`)
     /// eliminating per-handoff heap `create`/`destroy` churn on ping-pong loops.
     cached_list: ?*WaiterList = null,
-    /// Active waiter-domain count currently in `table` (updated under `mutex`).
+    /// Active waiter-domain count currently in `table` (updated under `mutex`
+    /// with `.seq_cst` to pair with `entering_waiters` in `notify()`).
     active_lists: std.atomic.Value(usize) = .init(0),
+    /// Waiters currently between acquiring `shard.mutex` / reading the target
+    /// atomic word and publishing `active_lists >= 1`. Enables the Dekker-fenced
+    /// lock-free `notify()` fast path without lost wakeups (#482 / #490 / #1281).
+    entering_waiters: std.atomic.Value(usize) = .init(0),
     /// Active async-ticket count currently in `table` (updated under `mutex`).
     async_tickets: std.atomic.Value(usize) = .init(0),
 };
@@ -698,7 +703,7 @@ fn listForWithAllocator(
             };
             gop.value_ptr.*.* = .{};
         }
-        shard.active_lists.store(shard.table.count(), .release);
+        shard.active_lists.store(shard.table.count(), .seq_cst);
     }
     return gop.value_ptr.*;
 }
@@ -706,7 +711,7 @@ fn listForWithAllocator(
 fn removeListIfEmptyLocked(shard: *WaiterShard, key: WaitKey, list: *WaiterList) void {
     if (list.tickets.items.len != 0) return;
     if (shard.table.remove(key)) {
-        shard.active_lists.store(shard.table.count(), .release);
+        shard.active_lists.store(shard.table.count(), .seq_cst);
         if (shard.cached_list == null and list.tickets.capacity <= waiter_ticket_reserve_granularity) {
             shard.cached_list = list;
         } else {
@@ -776,14 +781,27 @@ pub fn wait(storage: *SharedBufferStorage, offset: usize, comptime T: type, expe
 /// calls `interruptWaiters` after publishing its stop word; no polling or
 /// fixed wake interval is needed, and unrelated waiter domains stay asleep.
 pub fn waitInterruptible(storage: *SharedBufferStorage, offset: usize, comptime T: type, expected: T, timeout_ns: ?u64, interrupt: ?WaitInterrupt) WaitOutcome {
+    // Lock-free fast `.not_equal` check (#482 / #490 / #1281): if the target
+    // cell already differs from `expected`, linearize immediately without
+    // acquiring `shard.mutex`.
+    const p: *T = @ptrCast(@alignCast(storage.slab + offset));
+    if (@atomicLoad(T, p, .seq_cst) != expected) return .not_equal;
+
     const io = engineIo();
     if (!waiters_used.load(.monotonic)) waiters_used.store(true, .seq_cst);
     const key = WaitKey{ .storage = storage, .offset = offset };
     const shard = shardForKey(key);
     shard.mutex.lockUncancelable(io);
+    // Dekker Store-Load fence (#1281): publish `entering_waiters += 1`
+    // (`.seq_cst`) BEFORE re-reading `p` (`.seq_cst`), and release it ONLY
+    // AFTER `active_lists >= 1` is published (or on early return).
+    _ = shard.entering_waiters.fetchAdd(1, .seq_cst);
+    var entering = true;
+    defer if (entering) {
+        _ = shard.entering_waiters.fetchSub(1, .seq_cst);
+    };
     // The spec's critical section: re-read the element after taking the shard
     // lock so a notify between the caller's load and our park can't be lost.
-    const p: *T = @ptrCast(@alignCast(storage.slab + offset));
     if (@atomicLoad(T, p, .seq_cst) != expected) {
         shard.mutex.unlock(io);
         return .not_equal;
@@ -810,6 +828,10 @@ pub fn waitInterruptible(storage: *SharedBufferStorage, offset: usize, comptime 
         return .timed_out;
     }
     ticket.linked = true;
+    // `active_lists` is now >= 1 (`.seq_cst` published by `listForWithAllocator`);
+    // release `entering_waiters` before parking so empty-shard notifies remain fast.
+    entering = false;
+    _ = shard.entering_waiters.fetchSub(1, .seq_cst);
     const deadline: std.Io.Timeout = if (timeout_ns) |ns| (std.Io.Timeout{ .duration = .{
         .raw = .fromNanoseconds(ns),
         .clock = .awake,
@@ -862,10 +884,15 @@ fn unlinkTicket(list: *WaiterList, ticket: *Ticket) void {
 /// `Atomics.notify` core: wake up to `count` FIFO waiters (sync and async
 /// alike, in list order); returns the number actually woken.
 pub fn notify(storage: *SharedBufferStorage, offset: usize, count: usize) usize {
+    if (count == 0) return 0;
     if (!waiters_used.load(.acquire)) return 0;
-    const io = engineIo();
     const key = WaitKey{ .storage = storage, .offset = offset };
     const shard = shardForKey(key);
+    // Dekker-fenced lock-free fast path (#482 / #490 / #1281): when zero
+    // waiters are entering this shard and zero waiter lists are active on it,
+    // return 0 without acquiring `shard.mutex`.
+    if (shard.entering_waiters.load(.seq_cst) == 0 and shard.active_lists.load(.seq_cst) == 0) return 0;
+    const io = engineIo();
     var n: usize = 0;
     var any_async = false;
     {
@@ -1010,10 +1037,6 @@ fn asyncWaitCheckLocked(storage: *SharedBufferStorage, offset: usize, comptime T
 /// A pending result is only a probe: enqueue rechecks inside the same critical
 /// section that publishes the ticket, after the engine prepares its ownership.
 pub fn checkAsyncWait(storage: *SharedBufferStorage, offset: usize, comptime T: type, expected: T, timeout_ns: ?u64) AsyncWaitCheck {
-    const io = engineIo();
-    const shard = shardForKey(.{ .storage = storage, .offset = offset });
-    shard.mutex.lockUncancelable(io);
-    defer shard.mutex.unlock(io);
     return asyncWaitCheckLocked(storage, offset, T, expected, timeout_ns);
 }
 
@@ -1038,6 +1061,8 @@ fn waitAsyncEnqueueImpl(storage: *SharedBufferStorage, offset: usize, comptime T
     const shard = shardForKey(key);
     shard.mutex.lockUncancelable(io);
     defer shard.mutex.unlock(io);
+    _ = shard.entering_waiters.fetchAdd(1, .seq_cst);
+    defer _ = shard.entering_waiters.fetchSub(1, .seq_cst);
     switch (asyncWaitCheckLocked(storage, offset, T, expected, timeout_ns)) {
         .not_equal => return .not_equal,
         .timed_out => return .timed_out,
@@ -1808,4 +1833,115 @@ test "sharded waiter table disperses disjoint addresses and completes concurrent
 
     // Each pair sums odd numbers 1, 3, ..., 2*rounds - 1 = rounds^2.
     try std.testing.expectEqual(@as(u64, 4 * rounds * rounds), total_sum.load(.acquire));
+}
+
+test "waiter table Dekker-fenced notify fast path and waitAsync zero-lost-wakeup stress (#482 / #490 / #1281)" {
+    const storage = try SharedBufferStorage.create(512, null);
+    defer storage.release();
+    @memset(storage.slab[0..512], 0);
+
+    // 1. Lock-free fast-path probes: count == 0, empty shard notify, fast not_equal, lock-free checkAsyncWait.
+    const word0: *i32 = @ptrCast(@alignCast(storage.slab));
+    @atomicStore(i32, word0, 7, .seq_cst);
+    try std.testing.expectEqual(@as(usize, 0), notify(storage, 0, 0));
+    try std.testing.expectEqual(@as(usize, 0), notify(storage, 0, 1));
+    try std.testing.expectEqual(WaitOutcome.not_equal, wait(storage, 0, i32, 99, null));
+    try std.testing.expectEqual(AsyncWaitCheck.not_equal, checkAsyncWait(storage, 0, i32, 99, null));
+    try std.testing.expectEqual(AsyncWaitCheck.timed_out, checkAsyncWait(storage, 0, i32, 7, 0));
+    try std.testing.expectEqual(AsyncWaitCheck.pending, checkAsyncWait(storage, 0, i32, 7, 1_000_000));
+
+    // 2. Dekker race stress: notifier thread rapidly flips word + calls notify()
+    //    (exercising empty-shard fast path vs entering_waiters slow path) while
+    //    waiter thread races wait() + waitAsyncEnqueue() with ZERO lost wakeups!
+    const rounds: usize = 400;
+    const sync_off: usize = 64;
+    const async_off: usize = 128;
+    const sync_word: *i32 = @ptrCast(@alignCast(storage.slab + sync_off));
+    const async_word: *i32 = @ptrCast(@alignCast(storage.slab + async_off));
+    @atomicStore(i32, sync_word, 0, .seq_cst);
+    @atomicStore(i32, async_word, 0, .seq_cst);
+
+    var gate: std.atomic.Value(bool) = .init(false);
+    var async_owner: u8 = 0;
+
+    const AsyncRace = struct {
+        storage: *SharedBufferStorage,
+        gate: *std.atomic.Value(bool),
+        owner: *const anyopaque,
+        failed: std.atomic.Value(bool) = .init(false),
+
+        fn notifier(self: *@This()) void {
+            const sw: *i32 = @ptrCast(@alignCast(self.storage.slab + sync_off));
+            const aw: *i32 = @ptrCast(@alignCast(self.storage.slab + async_off));
+            while (!self.gate.load(.acquire)) std.atomic.spinLoopHint();
+            for (0..rounds) |r| {
+                const target: i32 = @intCast(r + 1);
+                @atomicStore(i32, sw, target, .seq_cst);
+                _ = notify(self.storage, sync_off, 1);
+                @atomicStore(i32, aw, target, .seq_cst);
+                _ = notify(self.storage, async_off, 1);
+                // Wait for waiter to acknowledge round completion on sync_off.
+                while (@atomicLoad(i32, sw, .seq_cst) == target) {
+                    _ = wait(self.storage, sync_off, i32, target, null);
+                }
+            }
+        }
+
+        fn waiter(self: *@This()) void {
+            const sw: *i32 = @ptrCast(@alignCast(self.storage.slab + sync_off));
+            const aw: *i32 = @ptrCast(@alignCast(self.storage.slab + async_off));
+            while (!self.gate.load(.acquire)) std.atomic.spinLoopHint();
+            var settled: [4]Settled = undefined;
+            for (0..rounds) |r| {
+                const prev: i32 = @intCast(r);
+                const target: i32 = @intCast(r + 1);
+                while (@atomicLoad(i32, sw, .seq_cst) == prev) {
+                    _ = wait(self.storage, sync_off, i32, prev, null);
+                }
+                const enq = waitAsyncEnqueue(self.storage, async_off, i32, prev, null, self.owner) catch {
+                    self.failed.store(true, .release);
+                    return;
+                };
+                switch (enq) {
+                    .not_equal => {},
+                    .timed_out => {
+                        self.failed.store(true, .release);
+                        return;
+                    },
+                    .enqueued => |id| {
+                        var got_it = false;
+                        while (!got_it) {
+                            const n = harvestAsyncInterruptible(self.owner, &settled, true, null);
+                            for (settled[0..n]) |item| {
+                                if (item.id == id and item.outcome == .ok) got_it = true;
+                            }
+                        }
+                    },
+                }
+                if (@atomicLoad(i32, aw, .seq_cst) != target) {
+                    self.failed.store(true, .release);
+                    return;
+                }
+                // Acknowledge round completion back to notifier.
+                @atomicStore(i32, sw, -target, .seq_cst);
+                _ = notify(self.storage, sync_off, 1);
+            }
+        }
+    };
+
+    var ctx = AsyncRace{ .storage = storage, .gate = &gate, .owner = &async_owner };
+    const t_not = try std.Thread.spawn(.{}, AsyncRace.notifier, .{&ctx});
+    const t_wai = try std.Thread.spawn(.{}, AsyncRace.waiter, .{&ctx});
+    gate.store(true, .release);
+    t_not.join();
+    t_wai.join();
+
+    try std.testing.expect(!ctx.failed.load(.acquire));
+    // Verify shard entering_waiters and active_lists returned cleanly to 0!
+    const sh_sync = shardForKey(.{ .storage = storage, .offset = sync_off });
+    const sh_async = shardForKey(.{ .storage = storage, .offset = async_off });
+    try std.testing.expectEqual(@as(usize, 0), sh_sync.entering_waiters.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 0), sh_sync.active_lists.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 0), sh_async.entering_waiters.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 0), sh_async.active_lists.load(.seq_cst));
 }
