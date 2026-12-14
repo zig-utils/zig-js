@@ -443,25 +443,14 @@ const Compiler = struct {
     }
 
     fn emitAtomicBoundsAndAlign(self: *Compiler, memarg: types.Instr.MemArg, access_size: u64) CompileError!void {
-        if (memarg.memory_index != 0 or !self.mem0_usable) return error.UnsupportedMemory;
-        try self.pop64(.rax);
-        try self.asm_.movReg32(.rax, .rax);
-        if (memarg.offset != 0) {
-            try self.asm_.movImm64(.rcx, memarg.offset);
-            try self.asm_.aluReg64(.add, .rax, .rcx);
-            try self.emitTrapIfCond(.b, .out_of_bounds_memory_access);
-        }
+        // Spec order: bounds check strictly BEFORE alignment check ("out of bounds
+        // memory access" takes precedence over "unaligned atomic").
+        // Leaves `rax = ea` and `rcx = base + ea`; preserves `r9` and `r11`.
+        try self.emitMemBoundsCheck(memarg, access_size);
         if (access_size > 1) {
             try self.asm_.testImm32(.rax, @intCast(access_size - 1));
             try self.emitTrapIfCond(.ne, .unaligned_atomic);
         }
-        try self.asm_.movReg64(.rdx, .rax);
-        try self.asm_.aluImm64(.add, .rdx, @intCast(access_size));
-        try self.emitTrapIfCond(.b, .out_of_bounds_memory_access);
-        try self.asm_.load64(.r8, ctxMem("mem0_len"));
-        try self.asm_.aluReg64(.cmp, .rdx, .r8);
-        try self.emitTrapIfCond(.a, .out_of_bounds_memory_access);
-        try self.asm_.load64(.rcx, ctxMem("mem0_base"));
         try self.asm_.aluReg64(.add, .rcx, .rax); // rcx = exact element address
     }
 
@@ -577,41 +566,39 @@ const Compiler = struct {
                 try self.push64(.rax);
             },
             .cmpxchg_i32, .cmpxchg_i64 => {
-                try self.pop64(.rdx); // replacement
+                // Use r11 (not rdx) for replacement so emitAtomicBoundsAndAlign never clobbers it!
+                try self.pop64(.r11); // replacement
                 try self.pop64(.r9); // expected
                 try self.emitAtomicBoundsAndAlign(memarg, width);
                 const m = Mem.baseDisp(.rcx, 0);
                 try self.asm_.movReg64(.rax, .r9);
                 switch (width) {
                     1 => {
-                        try self.asm_.lockCmpxchg8(m, .rdx);
+                        try self.asm_.lockCmpxchg8(m, .r11);
                         try self.asm_.movzxByteTo32(.rax, .rax);
                     },
                     2 => {
-                        try self.asm_.lockCmpxchg16(m, .rdx);
+                        try self.asm_.lockCmpxchg16(m, .r11);
                         try self.asm_.aluImm32(.and_, .rax, 0xffff);
                     },
                     4 => {
-                        try self.asm_.lockCmpxchg32(m, .rdx);
+                        try self.asm_.lockCmpxchg32(m, .r11);
                         try self.asm_.movReg32(.rax, .rax);
                     },
-                    8 => try self.asm_.lockCmpxchg64(m, .rdx),
+                    8 => try self.asm_.lockCmpxchg64(m, .r11),
                     else => unreachable,
                 }
                 try self.push64(.rax);
             },
             .notify => {
                 try self.pop64(.r9); // count
-                try self.emitAtomicBoundsAndAlign(memarg, 4);
-                // Recompute byte offset ea = rcx - mem0_base.
-                try self.asm_.load64(.rax, ctxMem("mem0_base"));
-                try self.asm_.aluReg64(.sub, .rcx, .rax);
+                try self.emitAtomicBoundsAndAlign(memarg, 4); // rax = ea, r9 preserved
                 const tmp_base = self.total_locals + self.sp;
                 if (tmp_base + 4 > self.frame_slots) return error.FrameTooLarge;
                 try self.asm_.store64(self.slotMem(tmp_base + 0), .rbx);
+                try self.asm_.store64(self.slotMem(tmp_base + 2), .rax);
                 try self.asm_.movImm32(.rax, memarg.memory_index);
                 try self.asm_.store64(self.slotMem(tmp_base + 1), .rax);
-                try self.asm_.store64(self.slotMem(tmp_base + 2), .rcx);
                 try self.asm_.store64(self.slotMem(tmp_base + 3), .r9);
                 try self.emitHostCallFromSlots("atomic_notify_fn", tmp_base, 4);
                 try self.asm_.aluImm32(.cmp, .rax, -1);
@@ -622,15 +609,13 @@ const Compiler = struct {
             .wait32, .wait64 => {
                 try self.pop64(.r11); // timeout
                 try self.pop64(.r9); // expected
-                try self.emitAtomicBoundsAndAlign(memarg, width);
-                try self.asm_.load64(.rax, ctxMem("mem0_base"));
-                try self.asm_.aluReg64(.sub, .rcx, .rax); // rcx = ea
+                try self.emitAtomicBoundsAndAlign(memarg, width); // rax = ea, r9 & r11 preserved
                 const tmp_base = self.total_locals + self.sp;
                 if (tmp_base + 6 > self.frame_slots) return error.FrameTooLarge;
                 try self.asm_.store64(self.slotMem(tmp_base + 0), .rbx);
+                try self.asm_.store64(self.slotMem(tmp_base + 2), .rax);
                 try self.asm_.movImm32(.rax, memarg.memory_index);
                 try self.asm_.store64(self.slotMem(tmp_base + 1), .rax);
-                try self.asm_.store64(self.slotMem(tmp_base + 2), .rcx);
                 try self.asm_.store64(self.slotMem(tmp_base + 3), .r9);
                 try self.asm_.store64(self.slotMem(tmp_base + 4), .r11);
                 try self.asm_.movImm32(.rax, if (op.shape() == .wait64) 1 else 0);
@@ -671,25 +656,93 @@ const Compiler = struct {
         self.asm_.patchRel32(no_cb, after) catch return error.CodeTooLarge;
     }
 
-    /// Compute effective address in `rax` and verify `[ea, ea + size) <= mem0_len`.
-    /// Leaves `rcx = mem0_base` and `rax = ea` on success.
-    fn emitMem0BoundsCheck(self: *Compiler, memarg: types.Instr.MemArg, access_size: u64) CompileError!void {
-        if (memarg.memory_index != 0 or !self.mem0_usable) return error.UnsupportedMemory;
-        try self.pop64(.rax);
-        try self.asm_.movReg32(.rax, .rax); // zero-extend i32 index to u64
-        if (memarg.offset != 0) {
-            try self.asm_.movImm64(.rcx, memarg.offset);
-            try self.asm_.aluReg64(.add, .rax, .rcx);
-            try self.emitTrapIfCond(.b, .out_of_bounds_memory_access); // CF=1 => u64 overflow
+    fn memTypeAt(self: *const Compiler, mem_idx: u32) ?types.MemType {
+        if (mem_idx < self.mod.imported_mems) {
+            var seen: u32 = 0;
+            for (self.mod.imports) |imp| {
+                if (imp.desc == .mem) {
+                    if (seen == mem_idx) return imp.desc.mem;
+                    seen += 1;
+                }
+            }
+            return null;
         }
-        try self.asm_.movReg64(.rdx, .rax);
-        try self.asm_.aluImm64(.add, .rdx, @intCast(access_size));
-        try self.emitTrapIfCond(.b, .out_of_bounds_memory_access);
-        // cmp rdx, [rbx + mem0_len] -> load into r8 and cmp rdx, r8
-        try self.asm_.load64(.r8, ctxMem("mem0_len"));
+        const def = mem_idx - self.mod.imported_mems;
+        if (def >= self.mod.mems.len) return null;
+        return self.mod.mems[def];
+    }
+
+    fn checkMemUsable(self: *const Compiler, mem_idx: u32) CompileError!types.MemType {
+        const mt = self.memTypeAt(mem_idx) orelse return error.UnsupportedMemory;
+        if (!mt.shared and mem_idx == 0 and mt.address == .i32 and !self.mem0_usable) return error.UnsupportedMemory;
+        return mt;
+    }
+
+    /// Load memory length into `len_reg` and (when `load_base`) base pointer into `rcx`.
+    /// Preserves `rax`, `rdx`, `r9`, and `r11`.
+    fn emitLoadMemBaseAndLen(self: *Compiler, mem_idx: u32, mt: types.MemType, load_base: bool, len_reg: Reg) CompileError!void {
+        if (!mt.shared and mem_idx == 0 and mt.address == .i32 and self.mem0_usable) {
+            try self.asm_.load64(len_reg, ctxMem("mem0_len"));
+            if (load_base) try self.asm_.load64(.rcx, ctxMem("mem0_base"));
+            return;
+        }
+        try self.asm_.load64(.rcx, ctxMem("mem_views"));
+        const view_off = @as(usize, mem_idx) * @sizeOf(baseline.MemoryView);
+        const len_field_off: usize = if (mt.shared) @offsetOf(baseline.MemoryView, "shared_len_ptr") else @offsetOf(baseline.MemoryView, "len");
+        if (view_off + 24 <= std.math.maxInt(i32)) {
+            try self.asm_.load64(len_reg, Mem.baseDisp(.rcx, @intCast(view_off + len_field_off)));
+            if (mt.shared) {
+                // On x86-64 TSO, an aligned 64-bit load provides acquire semantics.
+                try self.asm_.load64(len_reg, Mem.baseDisp(len_reg, 0));
+            }
+            if (load_base) {
+                try self.asm_.load64(.rcx, Mem.baseDisp(.rcx, @intCast(view_off + @offsetOf(baseline.MemoryView, "base"))));
+            }
+        } else {
+            try self.asm_.movImm64(len_reg, view_off);
+            try self.asm_.aluReg64(.add, .rcx, len_reg);
+            try self.asm_.load64(len_reg, Mem.baseDisp(.rcx, @intCast(len_field_off)));
+            if (mt.shared) {
+                try self.asm_.load64(len_reg, Mem.baseDisp(len_reg, 0));
+            }
+            if (load_base) {
+                try self.asm_.load64(.rcx, Mem.baseDisp(.rcx, @offsetOf(baseline.MemoryView, "base")));
+            }
+        }
+    }
+
+    /// Compute effective address in `rax` and verify `[ea, ea + size) <= mem_len`
+    /// across 32-bit mem0, multi-memory (`mem_idx > 0`), `memory64`, and shared memories.
+    /// Leaves `rcx = mem_base` and `rax = ea` on success; preserves `r9` and `r11`.
+    fn emitMemBoundsCheck(self: *Compiler, memarg: types.Instr.MemArg, access_size: u64) CompileError!void {
+        const mt = try self.checkMemUsable(memarg.memory_index);
+        try self.pop64(.rax);
+        if (mt.address == .i32) {
+            try self.asm_.movReg32(.rax, .rax); // zero-extend i32 index to u64
+            if (memarg.offset > 0xFFFF_FFFF) {
+                try self.emitTrap(.out_of_bounds_memory_access);
+                return;
+            }
+            if (memarg.offset != 0) {
+                try self.asm_.movImm64(.rcx, memarg.offset);
+                try self.asm_.aluReg64(.add, .rax, .rcx);
+            }
+            try self.asm_.movReg64(.rdx, .rax);
+            try self.asm_.aluImm64(.add, .rdx, @intCast(access_size));
+        } else {
+            // 64-bit address (`memory64`): trap on u64 overflow via CF=1 (JB/JC).
+            if (memarg.offset != 0) {
+                try self.asm_.movImm64(.rcx, memarg.offset);
+                try self.asm_.aluReg64(.add, .rax, .rcx);
+                try self.emitTrapIfCond(.b, .out_of_bounds_memory_access);
+            }
+            try self.asm_.movReg64(.rdx, .rax);
+            try self.asm_.aluImm64(.add, .rdx, @intCast(access_size));
+            try self.emitTrapIfCond(.b, .out_of_bounds_memory_access);
+        }
+        try self.emitLoadMemBaseAndLen(memarg.memory_index, mt, true, .r8);
         try self.asm_.aluReg64(.cmp, .rdx, .r8);
         try self.emitTrapIfCond(.a, .out_of_bounds_memory_access);
-        try self.asm_.load64(.rcx, ctxMem("mem0_base"));
     }
 
     fn resolveBlockArity(self: *const Compiler, bt: types.BlockType) CompileError!struct { params: u32, results: u32 } {
@@ -1183,102 +1236,108 @@ const Compiler = struct {
 
             // ---- Linear memory 0 loads/stores/size ------------------------
             .i32_load, .f32_load => {
-                try self.emitMem0BoundsCheck(instr.imm.memarg, 4);
+                try self.emitMemBoundsCheck(instr.imm.memarg, 4);
                 try self.asm_.load32(.rax, Mem.indexed(.rcx, .rax, .x1, 0));
                 try self.push64(.rax);
             },
             .i64_load, .f64_load => {
-                try self.emitMem0BoundsCheck(instr.imm.memarg, 8);
+                try self.emitMemBoundsCheck(instr.imm.memarg, 8);
                 try self.asm_.load64(.rax, Mem.indexed(.rcx, .rax, .x1, 0));
                 try self.push64(.rax);
             },
             .i32_load8_s => {
-                try self.emitMem0BoundsCheck(instr.imm.memarg, 1);
+                try self.emitMemBoundsCheck(instr.imm.memarg, 1);
                 try self.asm_.load8SignExt64(.rax, Mem.indexed(.rcx, .rax, .x1, 0));
                 try self.asm_.movReg32(.rax, .rax);
                 try self.push64(.rax);
             },
             .i32_load8_u, .i64_load8_u => {
-                try self.emitMem0BoundsCheck(instr.imm.memarg, 1);
+                try self.emitMemBoundsCheck(instr.imm.memarg, 1);
                 try self.asm_.load8ZeroExt(.rax, Mem.indexed(.rcx, .rax, .x1, 0));
                 try self.push64(.rax);
             },
             .i32_load16_s => {
-                try self.emitMem0BoundsCheck(instr.imm.memarg, 2);
+                try self.emitMemBoundsCheck(instr.imm.memarg, 2);
                 try self.asm_.load16SignExt64(.rax, Mem.indexed(.rcx, .rax, .x1, 0));
                 try self.asm_.movReg32(.rax, .rax);
                 try self.push64(.rax);
             },
             .i32_load16_u, .i64_load16_u => {
-                try self.emitMem0BoundsCheck(instr.imm.memarg, 2);
+                try self.emitMemBoundsCheck(instr.imm.memarg, 2);
                 try self.asm_.load16ZeroExt(.rax, Mem.indexed(.rcx, .rax, .x1, 0));
                 try self.push64(.rax);
             },
             .i64_load8_s => {
-                try self.emitMem0BoundsCheck(instr.imm.memarg, 1);
+                try self.emitMemBoundsCheck(instr.imm.memarg, 1);
                 try self.asm_.load8SignExt64(.rax, Mem.indexed(.rcx, .rax, .x1, 0));
                 try self.push64(.rax);
             },
             .i64_load16_s => {
-                try self.emitMem0BoundsCheck(instr.imm.memarg, 2);
+                try self.emitMemBoundsCheck(instr.imm.memarg, 2);
                 try self.asm_.load16SignExt64(.rax, Mem.indexed(.rcx, .rax, .x1, 0));
                 try self.push64(.rax);
             },
             .i64_load32_s => {
-                try self.emitMem0BoundsCheck(instr.imm.memarg, 4);
+                try self.emitMemBoundsCheck(instr.imm.memarg, 4);
                 try self.asm_.load32SignExt64(.rax, Mem.indexed(.rcx, .rax, .x1, 0));
                 try self.push64(.rax);
             },
             .i64_load32_u => {
-                try self.emitMem0BoundsCheck(instr.imm.memarg, 4);
+                try self.emitMemBoundsCheck(instr.imm.memarg, 4);
                 try self.asm_.load32(.rax, Mem.indexed(.rcx, .rax, .x1, 0));
                 try self.push64(.rax);
             },
             .i32_store, .f32_store, .i64_store32 => {
                 try self.pop64(.r9);
-                try self.emitMem0BoundsCheck(instr.imm.memarg, 4);
+                try self.emitMemBoundsCheck(instr.imm.memarg, 4);
                 try self.asm_.store32(Mem.indexed(.rcx, .rax, .x1, 0), .r9);
             },
             .i64_store, .f64_store => {
                 try self.pop64(.r9);
-                try self.emitMem0BoundsCheck(instr.imm.memarg, 8);
+                try self.emitMemBoundsCheck(instr.imm.memarg, 8);
                 try self.asm_.store64(Mem.indexed(.rcx, .rax, .x1, 0), .r9);
             },
             .i32_store8, .i64_store8 => {
                 try self.pop64(.r9);
-                try self.emitMem0BoundsCheck(instr.imm.memarg, 1);
+                try self.emitMemBoundsCheck(instr.imm.memarg, 1);
                 try self.asm_.store8(Mem.indexed(.rcx, .rax, .x1, 0), .r9);
             },
             .i32_store16, .i64_store16 => {
                 try self.pop64(.r9);
-                try self.emitMem0BoundsCheck(instr.imm.memarg, 2);
+                try self.emitMemBoundsCheck(instr.imm.memarg, 2);
                 try self.asm_.store16(Mem.indexed(.rcx, .rax, .x1, 0), .r9);
             },
             .memory_size => {
                 const mem_idx: u32 = if (instr.imm == .idx) instr.imm.idx else 0;
-                if (mem_idx != 0 or !self.mem0_usable) return error.UnsupportedMemory;
-                try self.asm_.load64(.rax, ctxMem("mem0_len"));
+                const mt = try self.checkMemUsable(mem_idx);
+                try self.emitLoadMemBaseAndLen(mem_idx, mt, false, .rax);
                 try self.asm_.shiftImm64(.shr, .rax, 16);
                 try self.push64(.rax);
             },
             .memory_grow => {
                 const mem_idx: u32 = if (instr.imm == .idx) instr.imm.idx else 0;
-                if (mem_idx != 0 or !self.mem0_usable) return error.UnsupportedMemory;
+                const mt = try self.checkMemUsable(mem_idx);
                 try self.pop64(.r9);
                 const arg0: Reg = if (self.isWin64()) .rcx else .rdi;
                 const arg1: Reg = if (self.isWin64()) .rdx else .rsi;
                 const arg2: Reg = if (self.isWin64()) .r8 else .rdx;
                 try self.asm_.movReg64(arg0, .rbx);
                 try self.asm_.movImm32(arg1, mem_idx);
-                try self.asm_.movReg32(arg2, .r9);
+                if (mt.address == .i32) {
+                    try self.asm_.movReg32(arg2, .r9);
+                } else {
+                    try self.asm_.movReg64(arg2, .r9);
+                }
                 try self.asm_.load64(.r10, ctxMem("memory_grow_fn"));
                 try self.emitHostCallReg(.r10);
-                try self.asm_.movReg32(.rax, .rax);
+                if (mt.address == .i32) try self.asm_.movReg32(.rax, .rax);
                 try self.push64(.rax);
             },
             .memory_copy => {
                 const imm = instr.imm.indices;
-                if (!self.mem0_usable or imm.first != 0 or imm.second != 0) return error.UnsupportedMemory;
+                const dst_mt = try self.checkMemUsable(imm.first);
+                const src_mt = try self.checkMemUsable(imm.second);
+                const len_is_i32 = dst_mt.address == .i32 or src_mt.address == .i32;
                 try self.pop64(.r11); // len
                 try self.pop64(.r9); // src
                 try self.pop64(.rax); // dst
@@ -1289,18 +1348,18 @@ const Compiler = struct {
                 try self.asm_.store64(self.slotMem(tmp_base + 1), .rcx);
                 try self.asm_.movImm32(.rcx, imm.second);
                 try self.asm_.store64(self.slotMem(tmp_base + 2), .rcx);
-                try self.asm_.movReg32(.rax, .rax);
+                if (dst_mt.address == .i32) try self.asm_.movReg32(.rax, .rax);
                 try self.asm_.store64(self.slotMem(tmp_base + 3), .rax);
-                try self.asm_.movReg32(.r9, .r9);
+                if (src_mt.address == .i32) try self.asm_.movReg32(.r9, .r9);
                 try self.asm_.store64(self.slotMem(tmp_base + 4), .r9);
-                try self.asm_.movReg32(.r11, .r11);
+                if (len_is_i32) try self.asm_.movReg32(.r11, .r11);
                 try self.asm_.store64(self.slotMem(tmp_base + 5), .r11);
                 try self.emitHostCallFromSlots("memory_copy_fn", tmp_base, 6);
                 try self.emitPropagateTrapInEax();
             },
             .memory_fill => {
                 const mem_idx: u32 = if (instr.imm == .idx) instr.imm.idx else 0;
-                if (!self.mem0_usable or mem_idx != 0) return error.UnsupportedMemory;
+                const mt = try self.checkMemUsable(mem_idx);
                 try self.pop64(.r11); // len
                 try self.pop64(.r9); // val
                 try self.pop64(.rax); // dst
@@ -1309,21 +1368,21 @@ const Compiler = struct {
                 try self.asm_.store64(self.slotMem(tmp_base + 0), .rbx);
                 try self.asm_.movImm32(.rcx, mem_idx);
                 try self.asm_.store64(self.slotMem(tmp_base + 1), .rcx);
-                try self.asm_.movReg32(.rax, .rax);
+                if (mt.address == .i32) try self.asm_.movReg32(.rax, .rax);
                 try self.asm_.store64(self.slotMem(tmp_base + 2), .rax);
                 try self.asm_.movReg32(.r9, .r9);
                 try self.asm_.store64(self.slotMem(tmp_base + 3), .r9);
-                try self.asm_.movReg32(.r11, .r11);
+                if (mt.address == .i32) try self.asm_.movReg32(.r11, .r11);
                 try self.asm_.store64(self.slotMem(tmp_base + 4), .r11);
                 try self.emitHostCallFromSlots("memory_fill_fn", tmp_base, 5);
                 try self.emitPropagateTrapInEax();
             },
             .memory_init => {
                 const imm = instr.imm.indices;
-                if (!self.mem0_usable or imm.second != 0) return error.UnsupportedMemory;
-                try self.pop64(.r11); // len
-                try self.pop64(.r9); // src
-                try self.pop64(.rax); // dst
+                const mt = try self.checkMemUsable(imm.second);
+                try self.pop64(.r11); // len (u32)
+                try self.pop64(.r9); // src (u32)
+                try self.pop64(.rax); // dst (i32 or i64)
                 const tmp_base = self.total_locals + self.sp;
                 if (tmp_base + 6 > self.frame_slots) return error.FrameTooLarge;
                 try self.asm_.store64(self.slotMem(tmp_base + 0), .rbx);
@@ -1331,7 +1390,7 @@ const Compiler = struct {
                 try self.asm_.store64(self.slotMem(tmp_base + 1), .rcx);
                 try self.asm_.movImm32(.rcx, imm.second);
                 try self.asm_.store64(self.slotMem(tmp_base + 2), .rcx);
-                try self.asm_.movReg32(.rax, .rax);
+                if (mt.address == .i32) try self.asm_.movReg32(.rax, .rax);
                 try self.asm_.store64(self.slotMem(tmp_base + 3), .rax);
                 try self.asm_.movReg32(.r9, .r9);
                 try self.asm_.store64(self.slotMem(tmp_base + 4), .r9);
@@ -2365,6 +2424,116 @@ test "wasm baseline_x86_64: bitops, float min/max/round/trunc_sat, bulk memory, 
     }) |abi| {
         for (0..3) |i| {
             var cc = try compileCode(alloc, mod, true, @intCast(i), i == 2, abi, .{});
+            defer cc.deinit();
+            try cc.envelope().verify();
+        }
+    }
+}
+
+test "wasm baseline_x86_64: multi-memory, memory64, shared-memory, and atomic cmpxchg/wait/notify across 3 ABIs (#1180)" {
+    const alloc = std.testing.allocator;
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+
+    const Helper = struct {
+        fn appendSection(out: *std.ArrayList(u8), gpa: std.mem.Allocator, id: u8, payload: []const u8) !void {
+            try out.append(gpa, id);
+            try appendUleb(out, gpa, payload.len);
+            try out.appendSlice(gpa, payload);
+        }
+        fn appendUleb(out: *std.ArrayList(u8), gpa: std.mem.Allocator, val: usize) !void {
+            var v = val;
+            while (true) {
+                var b: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) b |= 0x80;
+                try out.append(gpa, b);
+                if (v == 0) break;
+            }
+        }
+        fn appendBody(out: *std.ArrayList(u8), gpa: std.mem.Allocator, body: []const u8) !void {
+            try appendUleb(out, gpa, body.len);
+            try out.appendSlice(gpa, body);
+        }
+    };
+
+    var wasm: std.ArrayList(u8) = .empty;
+    defer wasm.deinit(alloc);
+    try wasm.appendSlice(alloc, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+
+    // Types:
+    //  0: (i64, i32) -> i32  (memory64 store+load + memory.size + memory.grow)
+    //  1: (i64, i32, i32) -> i32 (multi-memory init + fill + copy mem1->mem0)
+    //  2: (i32, i32, i32) -> i32 (shared mem2 atomic cmpxchg + wait32 + notify)
+    try Helper.appendSection(&wasm, alloc, 1, &.{
+        3,
+        0x60, 2, 0x7e, 0x7f, 1, 0x7f,
+        0x60, 3, 0x7e, 0x7f, 0x7f, 1, 0x7f,
+        0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f,
+    });
+    try Helper.appendSection(&wasm, alloc, 3, &.{ 3, 0, 1, 2 });
+    // 3 memories: mem0 i32 [1,2], mem1 memory64 [1,2], mem2 shared i32 [1,2]
+    try Helper.appendSection(&wasm, alloc, 5, &.{ 3, 0x01, 1, 2, 0x05, 1, 2, 0x03, 1, 2 });
+    try Helper.appendSection(&wasm, alloc, 12, &.{1});
+
+    var code_sec: std.ArrayList(u8) = .empty;
+    defer code_sec.deinit(alloc);
+    try code_sec.append(alloc, 3);
+
+    // Body 0: mem1 (memory64) store/load + size + grow
+    try Helper.appendBody(&code_sec, alloc, &.{
+        0,
+        0x20, 0, 0x20, 1, 0x36, 0x42, 1, 16, // i32.store mem=1 offset=16
+        0x42, 1, 0x40, 1, 0x1a, // memory.grow mem=1; drop
+        0x3f, 1, 0xa7, // memory.size mem=1; i32.wrap_i64
+        0x20, 0, 0x28, 0x42, 1, 16, // i32.load mem=1 offset=16
+        0x6a, // i32.add
+        0x0b,
+    });
+
+    // Body 1: multi-memory init + fill + copy mem1(i64) -> mem0(i32)
+    try Helper.appendBody(&code_sec, alloc, &.{
+        0,
+        0x20, 0, 0x41, 0, 0x41, 4, 0xfc, 8, 0, 1, // memory.init seg=0 mem=1
+        0x20, 0, 0x20, 1, 0x42, 4, 0xfc, 11, 1, // memory.fill mem=1
+        0x20, 2, 0x20, 0, 0x41, 4, 0xfc, 10, 0, 1, // memory.copy dst=0 src=1
+        0x20, 2, 0x28, 0x02, 0, // mem0 i32.load
+        0x0b,
+    });
+
+    // Body 2: shared mem2 atomic cmpxchg + wait32 + notify
+    try Helper.appendBody(&code_sec, alloc, &.{
+        0,
+        0x20, 0, 0x20, 1, 0x20, 2, 0xfe, 0x48, 0x42, 2, 0, // i32.atomic.rmw.cmpxchg mem=2
+        0x20, 0, 0x20, 1, 0x42, 0, 0xfe, 0x01, 0x42, 2, 0, // memory.atomic.wait32 mem=2
+        0x6a,
+        0x20, 0, 0x41, 1, 0xfe, 0x00, 0x42, 2, 0, // memory.atomic.notify mem=2
+        0x6a,
+        0x0b,
+    });
+
+    try Helper.appendSection(&wasm, alloc, 10, code_sec.items);
+    try Helper.appendSection(&wasm, alloc, 11, &.{ 1, 0x01, 4, 'X', '6', '4', '!' });
+
+    const feats = types.Features{
+        .bulk_memory = true,
+        .multi_memory = true,
+        .memory64 = true,
+        .threads = true,
+    };
+    var diag = types.Diagnostic{};
+    const mod = try decode.decodeWithFeatures(alloc, wasm.items, feats, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    inline for (.{
+        backend_contract.TargetAbi.linux_x86_64,
+        backend_contract.TargetAbi.darwin_x86_64,
+        backend_contract.TargetAbi.windows_x86_64,
+    }) |abi| {
+        for (0..3) |i| {
+            // Note: pass mem0_usable=false on shared/memory64 paths too to verify mem_views fallback!
+            var cc = try compileCode(alloc, mod, i == 1, @intCast(i), true, abi, .{});
             defer cc.deinit();
             try cc.envelope().verify();
         }
