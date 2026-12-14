@@ -24,6 +24,7 @@ const opt_x64 = @import("optimize_x86_64.zig");
 const Reg = x64.Reg;
 const Mem = x64.Mem;
 const VVal = opt_x64.VVal;
+const temp_gpr: Reg = .r11;
 
 inline fn regBit(r: Reg) u16 {
     return @as(u16, 1) << @intFromEnum(r);
@@ -62,21 +63,32 @@ fn emitAtomicPtr(
 ) !Reg {
     const res = try c.emitMemBoundsCheck(addr_v, memarg, width, forbidden_mask);
     // Spec order: OOB trap strictly before natural alignment trap.
-    if (width > 1) {
-        try c.asm_.testImm32(res.ea, @intCast(width - 1));
-        try c.emitTrapIfCond(.ne, .unaligned_atomic);
-    }
-    const base_reg: Reg = res.base_reg orelse .r13;
-    try c.asm_.aluReg64(.add, res.ea, base_reg);
-    if (res.base_reg) |br| c.releaseGpr(br);
+    if (res.ea) |ea| {
+        if (res.ea_disp != 0) try c.asm_.lea64(ea, Mem.baseDisp(ea, @intCast(res.ea_disp)));
+        if (width > 1) {
+            try c.asm_.testImm32(ea, @intCast(width - 1));
+            try c.emitTrapIfCond(.ne, .unaligned_atomic);
+        }
+        const base_reg: Reg = res.base_reg orelse .r13;
+        try c.asm_.aluReg64(.add, ea, base_reg);
+        if (res.base_reg) |br| c.releaseGpr(br);
 
-    if ((forbidden_mask & regBit(res.ea)) != 0) {
-        const ptr = try c.allocGprExcluding(forbidden_mask);
-        try c.asm_.movReg64(ptr, res.ea);
-        c.releaseGpr(res.ea);
-        return ptr;
+        if ((forbidden_mask & regBit(ea)) != 0) {
+            const ptr = try c.allocGprExcluding(forbidden_mask);
+            try c.asm_.movReg64(ptr, ea);
+            c.releaseGpr(ea);
+            return ptr;
+        }
+        return ea;
     }
-    return res.ea;
+    // Constant effective address: static alignment check + single `LEA ptr, [base + ea_disp]` (#1215).
+    if (width > 1 and (res.ea_disp & (width - 1)) != 0) {
+        try c.emitTrap(.unaligned_atomic);
+    }
+    const ptr = try c.allocGprExcluding(forbidden_mask);
+    try c.asm_.lea64(ptr, res.mem);
+    if (res.base_reg) |br| c.releaseGpr(br);
+    return ptr;
 }
 
 /// Emit register-allocated x86-64 machine code for any `.atomic` instruction.
@@ -264,12 +276,18 @@ pub fn compileAtomic(c: anytype, instr: types.Instr) !void {
             if (tmp_base + 4 > c.frame_slots) return error.FrameTooLarge;
 
             const res = try c.emitMemBoundsCheck(addr_v, memarg, 4, vvalGprMask(count_v));
-            try c.asm_.testImm32(res.ea, 3);
-            try c.emitTrapIfCond(.ne, .unaligned_atomic);
             if (res.base_reg) |br| c.releaseGpr(br);
-
-            try c.asm_.store64(c.slotMem(tmp_base + 2), res.ea);
-            c.releaseGpr(res.ea);
+            if (res.ea) |ea| {
+                if (res.ea_disp != 0) try c.asm_.lea64(ea, Mem.baseDisp(ea, @intCast(res.ea_disp)));
+                try c.asm_.testImm32(ea, 3);
+                try c.emitTrapIfCond(.ne, .unaligned_atomic);
+                try c.asm_.store64(c.slotMem(tmp_base + 2), ea);
+                c.releaseGpr(ea);
+            } else {
+                if ((res.ea_disp & 3) != 0) try c.emitTrap(.unaligned_atomic);
+                try c.asm_.movImm64(temp_gpr, res.ea_disp);
+                try c.asm_.store64(c.slotMem(tmp_base + 2), temp_gpr);
+            }
 
             const cnt_r = try c.materializeGpr(count_v, 0);
             try c.asm_.movReg32(cnt_r, cnt_r);
@@ -297,12 +315,18 @@ pub fn compileAtomic(c: anytype, instr: types.Instr) !void {
 
             const live_mask = vvalGprMask(timeout_v) | vvalGprMask(exp_v);
             const res = try c.emitMemBoundsCheck(addr_v, memarg, width, live_mask);
-            try c.asm_.testImm32(res.ea, @intCast(width - 1));
-            try c.emitTrapIfCond(.ne, .unaligned_atomic);
             if (res.base_reg) |br| c.releaseGpr(br);
-
-            try c.asm_.store64(c.slotMem(tmp_base + 2), res.ea);
-            c.releaseGpr(res.ea);
+            if (res.ea) |ea| {
+                if (res.ea_disp != 0) try c.asm_.lea64(ea, Mem.baseDisp(ea, @intCast(res.ea_disp)));
+                try c.asm_.testImm32(ea, @intCast(width - 1));
+                try c.emitTrapIfCond(.ne, .unaligned_atomic);
+                try c.asm_.store64(c.slotMem(tmp_base + 2), ea);
+                c.releaseGpr(ea);
+            } else {
+                if ((res.ea_disp & (width - 1)) != 0) try c.emitTrap(.unaligned_atomic);
+                try c.asm_.movImm64(temp_gpr, res.ea_disp);
+                try c.asm_.store64(c.slotMem(tmp_base + 2), temp_gpr);
+            }
 
             const exp_r = try c.materializeGpr(exp_v, vvalGprMask(timeout_v));
             if (op.shape() == .wait32) try c.asm_.movReg32(exp_r, exp_r);

@@ -94,18 +94,24 @@ fn SimdFallbackAdapter(comptime CompilerPtr: type) type {
             const addr = self.c.popVVal();
             const mb = try self.c.emitMemBoundsCheck(addr, memarg, access_width, 0);
             const base_r = mb.base_reg orelse .r13;
-            if (mb.ea == .rcx and base_r == .rax) {
-                try self.asm_.movReg64(temp_gpr, mb.ea);
-                try self.asm_.movReg64(.rcx, base_r);
-                try self.asm_.movReg64(.rax, temp_gpr);
-            } else if (base_r == .rax) {
-                try self.asm_.movReg64(.rcx, base_r);
-                if (mb.ea != .rax) try self.asm_.movReg64(.rax, mb.ea);
+            if (mb.ea) |ea| {
+                if (ea == .rcx and base_r == .rax) {
+                    try self.asm_.movReg64(temp_gpr, ea);
+                    try self.asm_.movReg64(.rcx, base_r);
+                    try self.asm_.movReg64(.rax, temp_gpr);
+                } else if (base_r == .rax) {
+                    try self.asm_.movReg64(.rcx, base_r);
+                    if (ea != .rax) try self.asm_.movReg64(.rax, ea);
+                } else {
+                    if (ea != .rax) try self.asm_.movReg64(.rax, ea);
+                    if (base_r != .rcx) try self.asm_.movReg64(.rcx, base_r);
+                }
+                if (mb.ea_disp != 0) try self.asm_.aluImm64(.add, .rax, @intCast(mb.ea_disp));
+                self.c.releaseGpr(ea);
             } else {
-                if (mb.ea != .rax) try self.asm_.movReg64(.rax, mb.ea);
                 if (base_r != .rcx) try self.asm_.movReg64(.rcx, base_r);
+                try self.asm_.movImm64(.rax, mb.ea_disp);
             }
-            self.c.releaseGpr(mb.ea);
             if (mb.base_reg) |br| self.c.releaseGpr(br);
         }
     };
@@ -215,7 +221,7 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
             const addr = c.popVVal();
             const mb = try c.emitMemBoundsCheck(addr, instr.imm.simd_memarg.memarg, 16, 0);
             try c.asm_.loadDqu(temp_xmm, mb.mem);
-            c.releaseGpr(mb.ea);
+            if (mb.ea) |ea| c.releaseGpr(ea);
             if (mb.base_reg) |br| c.releaseGpr(br);
             const dst = try c.allocXmm();
             try c.asm_.movdqa(dst, temp_xmm);
@@ -227,14 +233,14 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
             const mb = try c.emitMemBoundsCheck(addr, instr.imm.simd_memarg.memarg, 16, 0);
             try c.loadV128IntoExactXmm(val, temp_xmm);
             try c.asm_.storeDqu(mb.mem, temp_xmm);
-            c.releaseGpr(mb.ea);
+            if (mb.ea) |ea| c.releaseGpr(ea);
             if (mb.base_reg) |br| c.releaseGpr(br);
         },
         .v128_load32_zero => {
             const addr = c.popVVal();
             const mb = try c.emitMemBoundsCheck(addr, instr.imm.simd_memarg.memarg, 4, 0);
             try c.asm_.load32(temp_gpr, mb.mem);
-            c.releaseGpr(mb.ea);
+            if (mb.ea) |ea| c.releaseGpr(ea);
             if (mb.base_reg) |br| c.releaseGpr(br);
             const dst = try c.allocXmm();
             try c.asm_.movdFromGpr(dst, temp_gpr);
@@ -244,7 +250,7 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
             const addr = c.popVVal();
             const mb = try c.emitMemBoundsCheck(addr, instr.imm.simd_memarg.memarg, 8, 0);
             try c.asm_.load64(temp_gpr, mb.mem);
-            c.releaseGpr(mb.ea);
+            if (mb.ea) |ea| c.releaseGpr(ea);
             if (mb.base_reg) |br| c.releaseGpr(br);
             const dst = try c.allocXmm();
             try c.asm_.movqFromGpr(dst, temp_gpr);
@@ -254,7 +260,7 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
             const addr = c.popVVal();
             const mb = try c.emitMemBoundsCheck(addr, instr.imm.simd_memarg.memarg, 1, 0);
             try c.asm_.load8ZeroExt(temp_gpr, mb.mem);
-            c.releaseGpr(mb.ea);
+            if (mb.ea) |ea| c.releaseGpr(ea);
             if (mb.base_reg) |br| c.releaseGpr(br);
             const dst = try c.allocXmm();
             try c.asm_.movdFromGpr(dst, temp_gpr);
@@ -266,7 +272,7 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
             const addr = c.popVVal();
             const mb = try c.emitMemBoundsCheck(addr, instr.imm.simd_memarg.memarg, 2, 0);
             try c.asm_.load16ZeroExt(temp_gpr, mb.mem);
-            c.releaseGpr(mb.ea);
+            if (mb.ea) |ea| c.releaseGpr(ea);
             if (mb.base_reg) |br| c.releaseGpr(br);
             const dst = try c.allocXmm();
             try c.asm_.movdFromGpr(dst, temp_gpr);
@@ -278,7 +284,7 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
             const addr = c.popVVal();
             const mb = try c.emitMemBoundsCheck(addr, instr.imm.simd_memarg.memarg, 4, 0);
             try c.asm_.load32(temp_gpr, mb.mem);
-            c.releaseGpr(mb.ea);
+            if (mb.ea) |ea| c.releaseGpr(ea);
             if (mb.base_reg) |br| c.releaseGpr(br);
             const dst = try c.allocXmm();
             try c.asm_.movdFromGpr(dst, temp_gpr);
@@ -289,7 +295,7 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
             const addr = c.popVVal();
             const mb = try c.emitMemBoundsCheck(addr, instr.imm.simd_memarg.memarg, 8, 0);
             try c.asm_.load64(temp_gpr, mb.mem);
-            c.releaseGpr(mb.ea);
+            if (mb.ea) |ea| c.releaseGpr(ea);
             if (mb.base_reg) |br| c.releaseGpr(br);
             const dst = try c.allocXmm();
             try c.asm_.movqFromGpr(dst, temp_gpr);

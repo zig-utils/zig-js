@@ -1345,15 +1345,22 @@ const Compiler = struct {
     // ---- Memory bounds check (cached mem0, multi-memory, memory64, shared) -
 
     pub const MemBoundsResult = struct {
-        ea: Reg,
+        /// Owned GPR holding the dynamic effective-address index, or `null` when
+        /// `mem` already encodes a constant displacement `[base + ea_disp]` (#1215).
+        ea: ?Reg,
         base_reg: ?Reg,
         mem: Mem,
+        /// Constant displacement already folded into `mem` (`ea_val` when
+        /// `ea == null`, or `memarg.offset` when folded into `[base + ea + disp]`).
+        ea_disp: u64 = 0,
     };
 
-    /// Computes effective address into `ea`, verifies `[ea, ea + access_width) <= len`
-    /// (including 64-bit address overflow checks for `memory64` and TSO acquire
-    /// length loads for shared memories), and returns the `Mem` operand plus an
-    /// optional owned `base_reg` (null when using cached `.r13`).
+    /// Computes effective address into `ea` (or folds constant addresses / small
+    /// `memarg.offset` directly into `Mem` displacement), verifies
+    /// `[ea, ea + access_width) <= len` (including 64-bit address overflow checks
+    /// for `memory64` and TSO acquire length loads for shared memories), and
+    /// returns the `Mem` operand plus an optional owned `base_reg` (null when
+    /// using cached `.r13`).
     pub fn emitMemBoundsCheck(
         self: *Compiler,
         addr: VVal,
@@ -1369,44 +1376,69 @@ const Compiler = struct {
             if (memarg.offset > 0xFFFF_FFFF) {
                 self.freeVVal(addr);
                 try self.emitTrap(.out_of_bounds_memory_access);
-                const ea = try self.allocGprExcluding(extra_forbidden);
-                return .{ .ea = ea, .base_reg = null, .mem = Mem.indexed(.r13, ea, .x1, 0) };
+                return .{ .ea = null, .base_reg = null, .mem = Mem.baseDisp(.r13, 0), .ea_disp = 0 };
             }
             const total_off: u64 = memarg.offset +| access_width;
             if (addr == .const_i32) {
                 const base_u32: u64 = @as(u32, @bitCast(addr.const_i32));
                 const end_pos = std.math.add(u64, base_u32, total_off) catch {
                     try self.emitTrap(.out_of_bounds_memory_access);
-                    const ea = try self.allocGprExcluding(extra_forbidden);
-                    return .{ .ea = ea, .base_reg = null, .mem = Mem.indexed(.r13, ea, .x1, 0) };
+                    return .{ .ea = null, .base_reg = null, .mem = Mem.baseDisp(.r13, 0), .ea_disp = 0 };
                 };
-                try self.asm_.movImm64(temp_gpr, end_pos);
-                if (mt.shared) {
-                    const len_r = try self.allocGprExcluding(extra_forbidden);
-                    try self.asm_.load64(len_r, Mem.baseDisp(.r14, 0));
-                    try self.asm_.aluReg64(.cmp, temp_gpr, len_r);
-                    self.releaseGpr(len_r);
+                if (end_pos <= std.math.maxInt(i32)) {
+                    // Direct `CMP len, imm8/imm32; JB trap` (#1215): saves MOV r11, imm64.
+                    if (mt.shared) {
+                        try self.asm_.load64(temp_gpr, Mem.baseDisp(.r14, 0));
+                        try self.asm_.aluImm64(.cmp, temp_gpr, @intCast(end_pos));
+                    } else {
+                        try self.asm_.aluImm64(.cmp, .r14, @intCast(end_pos));
+                    }
+                    try self.emitTrapIfCond(.b, .out_of_bounds_memory_access);
                 } else {
-                    try self.asm_.aluReg64(.cmp, temp_gpr, .r14);
+                    try self.asm_.movImm64(temp_gpr, end_pos);
+                    if (mt.shared) {
+                        const len_r = try self.allocGprExcluding(extra_forbidden);
+                        try self.asm_.load64(len_r, Mem.baseDisp(.r14, 0));
+                        try self.asm_.aluReg64(.cmp, temp_gpr, len_r);
+                        self.releaseGpr(len_r);
+                    } else {
+                        try self.asm_.aluReg64(.cmp, temp_gpr, .r14);
+                    }
+                    try self.emitTrapIfCond(.a, .out_of_bounds_memory_access);
                 }
-                try self.emitTrapIfCond(.a, .out_of_bounds_memory_access);
                 const ea_val = base_u32 + memarg.offset;
+                if (ea_val <= std.math.maxInt(i32)) {
+                    // Zero-GPR direct displacement `[r13 + ea_val]` (#1215).
+                    return .{
+                        .ea = null,
+                        .base_reg = null,
+                        .mem = Mem.baseDisp(.r13, @intCast(ea_val)),
+                        .ea_disp = ea_val,
+                    };
+                }
                 const ea = try self.allocGprExcluding(extra_forbidden);
                 try self.asm_.movImm64(ea, ea_val);
-                return .{ .ea = ea, .base_reg = null, .mem = Mem.indexed(.r13, ea, .x1, 0) };
+                return .{ .ea = ea, .base_reg = null, .mem = Mem.indexed(.r13, ea, .x1, 0), .ea_disp = 0 };
             }
 
             const ea = try self.materializeGpr(addr, extra_forbidden);
             try self.asm_.movReg32(ea, ea);
-            if (memarg.offset != 0) {
-                if (memarg.offset <= std.math.maxInt(i32)) {
-                    try self.asm_.aluImm64(.add, ea, @intCast(memarg.offset));
-                } else {
-                    try self.asm_.movImm64(temp_gpr, memarg.offset);
-                    try self.asm_.aluReg64(.add, ea, temp_gpr);
+            var folded_disp: u64 = 0;
+            if (memarg.offset != 0 and memarg.offset + access_width <= std.math.maxInt(i32)) {
+                // Fold `memarg.offset` directly into LEA + SIB displacement `[r13 + ea + offset]` (#1215).
+                try self.asm_.lea64(temp_gpr, Mem.baseDisp(ea, @intCast(memarg.offset + access_width)));
+                folded_disp = memarg.offset;
+            } else {
+                if (memarg.offset != 0) {
+                    if (memarg.offset <= std.math.maxInt(i32)) {
+                        try self.asm_.aluImm64(.add, ea, @intCast(memarg.offset));
+                    } else {
+                        try self.asm_.movImm64(temp_gpr, memarg.offset);
+                        try self.asm_.aluReg64(.add, ea, temp_gpr);
+                    }
                 }
+                try self.asm_.lea64(temp_gpr, Mem.baseDisp(ea, @intCast(access_width)));
             }
-            try self.asm_.lea64(temp_gpr, Mem.baseDisp(ea, @intCast(access_width)));
             if (mt.shared) {
                 const len_r = try self.allocGprExcluding(regBit(ea) | extra_forbidden);
                 try self.asm_.load64(len_r, Mem.baseDisp(.r14, 0));
@@ -1416,25 +1448,37 @@ const Compiler = struct {
                 try self.asm_.aluReg64(.cmp, temp_gpr, .r14);
             }
             try self.emitTrapIfCond(.a, .out_of_bounds_memory_access);
-            return .{ .ea = ea, .base_reg = null, .mem = Mem.indexed(.r13, ea, .x1, 0) };
+            return .{
+                .ea = ea,
+                .base_reg = null,
+                .mem = Mem.indexed(.r13, ea, .x1, @intCast(folded_disp)),
+                .ea_disp = folded_disp,
+            };
         }
 
         // General `ctx.mem_views[mem_idx]` path for multi-memory (`mem_idx > 0`) and `memory64`.
         const ea = try self.materializeGpr(addr, extra_forbidden);
         const end_r = try self.allocGprExcluding(regBit(ea) | extra_forbidden);
+        var folded_disp: u64 = 0;
         if (mt.address == .i32) {
             try self.asm_.movReg32(ea, ea);
             if (memarg.offset > 0xFFFF_FFFF) {
                 try self.emitTrap(.out_of_bounds_memory_access);
-            } else if (memarg.offset != 0) {
-                if (memarg.offset <= std.math.maxInt(i32)) {
-                    try self.asm_.aluImm64(.add, ea, @intCast(memarg.offset));
-                } else {
-                    try self.asm_.movImm64(temp_gpr, memarg.offset);
-                    try self.asm_.aluReg64(.add, ea, temp_gpr);
+                try self.asm_.lea64(end_r, Mem.baseDisp(ea, @intCast(access_width)));
+            } else if (memarg.offset != 0 and memarg.offset + access_width <= std.math.maxInt(i32)) {
+                try self.asm_.lea64(end_r, Mem.baseDisp(ea, @intCast(memarg.offset + access_width)));
+                folded_disp = memarg.offset;
+            } else {
+                if (memarg.offset != 0) {
+                    if (memarg.offset <= std.math.maxInt(i32)) {
+                        try self.asm_.aluImm64(.add, ea, @intCast(memarg.offset));
+                    } else {
+                        try self.asm_.movImm64(temp_gpr, memarg.offset);
+                        try self.asm_.aluReg64(.add, ea, temp_gpr);
+                    }
                 }
+                try self.asm_.lea64(end_r, Mem.baseDisp(ea, @intCast(access_width)));
             }
-            try self.asm_.lea64(end_r, Mem.baseDisp(ea, @intCast(access_width)));
         } else {
             // `memory64`: trap on u64 addition overflow via CF=1 (JB/JC).
             if (memarg.offset != 0) {
@@ -1468,7 +1512,12 @@ const Compiler = struct {
             try self.asm_.load64(base_r, Mem.baseDisp(temp_gpr, @intCast(base_off)));
         }
         self.releaseGpr(end_r);
-        return .{ .ea = ea, .base_reg = base_r, .mem = Mem.indexed(base_r, ea, .x1, 0) };
+        return .{
+            .ea = ea,
+            .base_reg = base_r,
+            .mem = Mem.indexed(base_r, ea, .x1, @intCast(folded_disp)),
+            .ea_disp = folded_disp,
+        };
     }
 
     // ---- Control flow & branch helpers ------------------------------------
@@ -2660,25 +2709,19 @@ const Compiler = struct {
                 if (instr.op == .f32_load or instr.op == .f64_load) {
                     const dst = try self.allocXmm();
                     if (instr.op == .f64_load) try self.asm_.loadSd(dst, res.mem) else try self.asm_.loadSs(dst, res.mem);
-                    self.gpr_used &= ~regBit(res.ea);
+                    if (res.ea) |ea| self.gpr_used &= ~regBit(ea);
                     if (res.base_reg) |br| self.gpr_used &= ~regBit(br);
                     try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = dst, .is_f64 = instr.op == .f64_load } });
                 } else {
-                    const dst = res.ea; // reuse ea register in place!
+                    const dst = res.ea orelse try self.allocGpr(); // reuse ea register in place when dynamic
                     switch (instr.op) {
                         .i32_load, .i64_load32_u => try self.asm_.load32(dst, res.mem),
                         .i64_load => try self.asm_.load64(dst, res.mem),
                         .i32_load8_u, .i64_load8_u => try self.asm_.load8ZeroExt(dst, res.mem),
-                        .i32_load8_s => {
-                            try self.asm_.load8SignExt64(dst, res.mem);
-                            try self.asm_.movReg32(dst, dst);
-                        },
+                        .i32_load8_s => try self.asm_.load8SignExt32(dst, res.mem),
                         .i64_load8_s => try self.asm_.load8SignExt64(dst, res.mem),
                         .i32_load16_u, .i64_load16_u => try self.asm_.load16ZeroExt(dst, res.mem),
-                        .i32_load16_s => {
-                            try self.asm_.load16SignExt64(dst, res.mem);
-                            try self.asm_.movReg32(dst, dst);
-                        },
+                        .i32_load16_s => try self.asm_.load16SignExt32(dst, res.mem),
                         .i64_load16_s => try self.asm_.load16SignExt64(dst, res.mem),
                         .i64_load32_s => try self.asm_.load32SignExt64(dst, res.mem),
                         else => unreachable,
@@ -2711,7 +2754,7 @@ const Compiler = struct {
                     else => 0,
                 };
                 const res = try self.emitMemBoundsCheck(addr_v, instr.imm.memarg, width, val_mask);
-                const addr_mask: u16 = regBit(res.ea) | (if (res.base_reg) |br| regBit(br) else 0);
+                const addr_mask: u16 = (if (res.ea) |ea| regBit(ea) else 0) | (if (res.base_reg) |br| regBit(br) else 0);
                 if (instr.op == .f32_store or instr.op == .f64_store) {
                     const xsrc = try self.materializeXmm(val_v, instr.op == .f64_store, 0);
                     if (instr.op == .f64_store) try self.asm_.storeSd(res.mem, xsrc) else try self.asm_.storeSs(res.mem, xsrc);
@@ -5030,5 +5073,97 @@ test "wasm optimize_x86_64: Granlund-Montgomery i32 signed & i64 signed/unsigned
             try cc.envelope().verify();
             try std.testing.expect(!H.hasDivOrIdiv(cc.code));
         }
+    }
+}
+
+test "wasm optimize_x86_64: constant mem0 direct displacement, folded memarg.offset, and MOVSX r32 (#1215)" {
+    const decode = @import("decode.zig");
+    const validate = @import("validate.zig");
+    const alloc = std.testing.allocator;
+    const H = struct {
+        fn appendUleb(out: *std.ArrayList(u8), gpa: std.mem.Allocator, val: usize) !void {
+            var v = val;
+            while (true) {
+                var byte: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                if (v != 0) byte |= 0x80;
+                try out.append(gpa, byte);
+                if (v == 0) break;
+            }
+        }
+        fn appendSec(out: *std.ArrayList(u8), gpa: std.mem.Allocator, id: u8, payload: []const u8) !void {
+            try out.append(gpa, id);
+            try appendUleb(out, gpa, payload.len);
+            try out.appendSlice(gpa, payload);
+        }
+        fn containsBytes(haystack: []const u8, needle: []const u8) bool {
+            return std.mem.indexOf(u8, haystack, needle) != null;
+        }
+    };
+
+    var wasm: std.ArrayList(u8) = .empty;
+    defer wasm.deinit(alloc);
+    try wasm.appendSlice(alloc, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    try H.appendSec(&wasm, alloc, 1, &.{
+        3,
+        0x60, 0, 1, 0x7f, // () -> i32
+        0x60, 1, 0x7f, 1, 0x7f, // (i32) -> i32
+        0x60, 1, 0x7f, 0, // (i32) -> ()
+    });
+    try H.appendSec(&wasm, alloc, 3, &.{ 4, 0, 1, 2, 1 });
+    try H.appendSec(&wasm, alloc, 5, &.{ 1, 0x00, 1 }); // memory 1 page
+    const bodies = [_][]const u8{
+        // f0: () -> i32: i32.const 16; i32.load offset=8 (end_pos=28 -> `cmp r14, 28` = 49 83 fe 1c)
+        &.{ 0, 0x41, 16, 0x28, 2, 8, 0x0b },
+        // f1: (p0: i32) -> i32: local.get 0; i32.load8_s offset=12 (`0f be` without REX.W)
+        &.{ 0, 0x20, 0, 0x2c, 0, 12, 0x0b },
+        // f2: (p0: i32) -> (): i32.const 4; local.get 0; i32.store offset=4 (end_pos=12 -> `cmp r14, 12` = 49 83 fe 0c)
+        &.{ 0, 0x41, 4, 0x20, 0, 0x36, 2, 4, 0x0b },
+        // f3: (p0: i32) -> i32: local.get 0; i32.load16_s offset=16 (`0f bf` without REX.W)
+        &.{ 0, 0x20, 0, 0x2e, 1, 16, 0x0b },
+    };
+    var cs: std.ArrayList(u8) = .empty;
+    defer cs.deinit(alloc);
+    try cs.append(alloc, 4);
+    for (bodies) |b| {
+        try H.appendUleb(&cs, alloc, b.len);
+        try cs.appendSlice(alloc, b);
+    }
+    try H.appendSec(&wasm, alloc, 10, cs.items);
+
+    var diag = types.Diagnostic{};
+    const mod = try decode.decodeWithFeatures(alloc, wasm.items, .{}, &diag);
+    defer decode.destroyModule(alloc, mod);
+    try validate.validate(mod, &diag);
+
+    inline for (.{
+        backend_contract.TargetAbi.linux_x86_64,
+        backend_contract.TargetAbi.darwin_x86_64,
+        backend_contract.TargetAbi.windows_x86_64,
+    }) |abi| {
+        const mits: backend_contract.MitigationPolicy = if (abi == .linux_x86_64) .{ .x86_cet_ibt = true } else .{};
+        var c0 = try compileCode(alloc, mod, true, 0, false, abi, mits);
+        defer c0.deinit();
+        try c0.envelope().verify();
+        // `cmp r14, 28` (49 83 fe 1c)
+        try std.testing.expect(H.containsBytes(c0.code, &.{ 0x49, 0x83, 0xfe, 28 }));
+
+        var c1 = try compileCode(alloc, mod, true, 1, false, abi, mits);
+        defer c1.deinit();
+        try c1.envelope().verify();
+        // `movsx r32, byte ptr [r13 + ea + 12]` (`0f be`)
+        try std.testing.expect(H.containsBytes(c1.code, &.{ 0x0f, 0xbe }));
+
+        var c2 = try compileCode(alloc, mod, true, 2, false, abi, mits);
+        defer c2.deinit();
+        try c2.envelope().verify();
+        // `cmp r14, 12` (49 83 fe 0c)
+        try std.testing.expect(H.containsBytes(c2.code, &.{ 0x49, 0x83, 0xfe, 12 }));
+
+        var c3 = try compileCode(alloc, mod, true, 3, false, abi, mits);
+        defer c3.deinit();
+        try c3.envelope().verify();
+        // `movsx r32, word ptr [r13 + ea + 16]` (`0f bf`)
+        try std.testing.expect(H.containsBytes(c3.code, &.{ 0x0f, 0xbf }));
     }
 }

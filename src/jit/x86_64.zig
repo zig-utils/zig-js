@@ -459,6 +459,13 @@ pub const Assembler = struct {
         try self.emitModRmMem(dst.low(), mem);
     }
 
+    /// Sign-extends m16 to r32 and zero-extends the upper 32 bits of the GPR.
+    pub fn load16SignExt32(self: *Assembler, dst: Reg, mem: Mem) EmitError!void {
+        try self.emitRexForMem(false, dst.isHigh(), mem);
+        try self.emitBytes(&.{ 0x0f, 0xbf }); // MOVSX r32, m16
+        try self.emitModRmMem(dst.low(), mem);
+    }
+
     pub fn load8ZeroExt(self: *Assembler, dst: Reg, mem: Mem) EmitError!void {
         try self.emitRexForMem(false, dst.isHigh(), mem);
         try self.emitBytes(&.{ 0x0f, 0xb6 }); // MOVZX r32, m8
@@ -468,6 +475,13 @@ pub const Assembler = struct {
     pub fn load8SignExt64(self: *Assembler, dst: Reg, mem: Mem) EmitError!void {
         try self.emitRexForMem(true, dst.isHigh(), mem);
         try self.emitBytes(&.{ 0x0f, 0xbe }); // MOVSX r64, m8
+        try self.emitModRmMem(dst.low(), mem);
+    }
+
+    /// Sign-extends m8 to r32 and zero-extends the upper 32 bits of the GPR.
+    pub fn load8SignExt32(self: *Assembler, dst: Reg, mem: Mem) EmitError!void {
+        try self.emitRexForMem(false, dst.isHigh(), mem);
+        try self.emitBytes(&.{ 0x0f, 0xbe }); // MOVSX r32, m8
         try self.emitModRmMem(dst.low(), mem);
     }
 
