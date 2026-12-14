@@ -280,6 +280,15 @@ pub const EdgeState = struct {
     handler_count: u32,
 };
 
+pub const OptimizationStats = struct {
+    constants_folded: u32 = 0,
+    identities_simplified: u32 = 0,
+    range_comparisons_folded: u32 = 0,
+    gvn_eliminated: u32 = 0,
+    phi_aliases_resolved: u32 = 0,
+    dead_nodes_eliminated: u32 = 0,
+};
+
 pub const ValueGraph = struct {
     allocator: std.mem.Allocator,
     nodes: []ValueNode,
@@ -293,6 +302,7 @@ pub const ValueGraph = struct {
     edge_states: []EdgeState,
     exceptional_targets: []ExceptionalTarget,
     canonical_locals: bool = false,
+    optimization_stats: OptimizationStats = .{},
 
     pub fn deinit(self: *ValueGraph) void {
         self.allocator.free(self.nodes);
@@ -829,6 +839,7 @@ const GraphBuilder = struct {
     exceptional_targets: std.ArrayListUnmanaged(ExceptionalTarget) = .empty,
     leaf_map: std.AutoHashMapUnmanaged(LeafKey, ValueId) = .empty,
     binary_cse: std.AutoHashMapUnmanaged(BinaryCseKey, ValueId) = .empty,
+    stats: OptimizationStats = .{},
 
     fn deinit(self: *GraphBuilder) void {
         self.nodes.deinit(self.allocator);
@@ -951,11 +962,13 @@ const GraphBuilder = struct {
                 const rv = RuntimeValue.fromRawBits(rhs_node.immediate);
                 if (lv.isNumber() and rv.isNumber()) {
                     if (foldNumericBinary(kind, lv.asNum(), rv.asNum())) |folded| {
+                        self.stats.constants_folded += 1;
                         return self.internLeaf(block, origin, folded.kind, folded.immediate);
                     }
                 }
             }
             if (simplifyNumericIdentity(kind, lhs, rhs, lhs_node, rhs_node)) |identity_id| {
+                self.stats.identities_simplified += 1;
                 return identity_id;
             }
             // Canonicalize commutative operand order so `a * b` and `b * a`
@@ -2194,12 +2207,337 @@ fn isLeafKind(kind: ValueKind) bool {
     };
 }
 
-/// Dominator-tree Global Value Numbering (GVN) over pure SSA binary nodes (#469 / #1221).
-///
-/// Reuses identical pure binary expressions from dominating blocks within the
-/// same loop region (never crossing a loop-header boundary so OSR selected-loop
-/// regions remain self-contained), resolving single-predecessor trivial
-/// `block_argument` aliases so dominated branches share canonical operand IDs.
+const max_safe_int: i64 = (1 << 53) - 1;
+const min_safe_int: i64 = -max_safe_int;
+
+const IntRange = struct {
+    min: i64,
+    max: i64,
+    /// True when IEEE-754 `-0.0` is a possible runtime value (only meaningful
+    /// when `min <= 0 and max >= 0`).
+    may_be_neg_zero: bool = false,
+
+    fn exact(v: i64, neg_zero: bool) IntRange {
+        return .{ .min = v, .max = v, .may_be_neg_zero = neg_zero and v == 0 };
+    }
+
+    fn intersect(a: IntRange, b: IntRange) ?IntRange {
+        const lo = @max(a.min, b.min);
+        const hi = @min(a.max, b.max);
+        if (lo > hi) return null;
+        return .{
+            .min = lo,
+            .max = hi,
+            .may_be_neg_zero = (a.may_be_neg_zero and b.may_be_neg_zero) and (lo <= 0 and hi >= 0),
+        };
+    }
+
+    fn join(a: IntRange, b: IntRange) IntRange {
+        const lo = @min(a.min, b.min);
+        const hi = @max(a.max, b.max);
+        return .{
+            .min = lo,
+            .max = hi,
+            .may_be_neg_zero = (a.may_be_neg_zero or b.may_be_neg_zero) and (lo <= 0 and hi >= 0),
+        };
+    }
+};
+
+const ValueFact = union(enum) {
+    unknown,
+    /// Exact ECMAScript safe integer interval in `[-2^53+1, 2^53-1]` (guaranteed
+    /// finite Number, never NaN).
+    int_range: IntRange,
+    /// Proven Number that is guaranteed non-NaN (finite non-integer or +/-Inf).
+    number_non_nan,
+    /// Proven Number (may be NaN).
+    number_any,
+    /// Proven Boolean (`?bool` is non-null when exact constant).
+    boolean: ?bool,
+    null_val,
+    undefined_val,
+
+    fn isProvenPrimitive(self: ValueFact) bool {
+        return self != .unknown;
+    }
+
+    fn isNumber(self: ValueFact) bool {
+        return switch (self) {
+            .int_range, .number_non_nan, .number_any => true,
+            else => false,
+        };
+    }
+
+    fn isNonNaN(self: ValueFact) bool {
+        return switch (self) {
+            .int_range, .number_non_nan, .boolean, .null_val, .undefined_val => true,
+            .number_any, .unknown => false,
+        };
+    }
+
+    fn exactSafeInt(self: ValueFact) ?i64 {
+        return switch (self) {
+            .int_range => |r| if (r.min == r.max and !r.may_be_neg_zero) r.min else null,
+            else => null,
+        };
+    }
+
+    fn fromNode(node: ValueNode) ValueFact {
+        return switch (node.kind) {
+            .constant => blk: {
+                const v = RuntimeValue.fromRawBits(node.immediate);
+                break :blk switch (v.kind()) {
+                    .number => num_blk: {
+                        const f = v.asNum();
+                        if (std.math.isNan(f)) break :num_blk .number_any;
+                        const max_f: f64 = @floatFromInt(max_safe_int);
+                        if (std.math.isFinite(f) and @trunc(f) == f and f >= -max_f and f <= max_f) {
+                            const iv: i64 = @intFromFloat(f);
+                            const is_neg_zero = @as(u64, @bitCast(f)) == @as(u64, @bitCast(@as(f64, -0.0)));
+                            break :num_blk .{ .int_range = IntRange.exact(iv, is_neg_zero) };
+                        }
+                        break :num_blk .number_non_nan;
+                    },
+                    .boolean => .{ .boolean = v.asBool() },
+                    .null => .null_val,
+                    .undefined => .undefined_val,
+                    else => .unknown,
+                };
+            },
+            .true => .{ .boolean = true },
+            .false => .{ .boolean = false },
+            .null => .null_val,
+            .undefined => .undefined_val,
+            .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict, .not, .in_op, .instance_of, .private_in => .{ .boolean = null },
+            .sub, .mul, .div, .mod => .number_any,
+            .add => if (!node.may_have_effect) .number_any else .unknown,
+            else => .unknown,
+        };
+    }
+
+    fn join(a: ValueFact, b: ValueFact) ValueFact {
+        return switch (a) {
+            .unknown => .unknown,
+            .int_range => |ra| switch (b) {
+                .int_range => |rb| .{ .int_range = IntRange.join(ra, rb) },
+                .number_non_nan => .number_non_nan,
+                .number_any => .number_any,
+                else => .unknown,
+            },
+            .number_non_nan => switch (b) {
+                .int_range, .number_non_nan => .number_non_nan,
+                .number_any => .number_any,
+                else => .unknown,
+            },
+            .number_any => if (b.isNumber()) .number_any else .unknown,
+            .boolean => |ba| switch (b) {
+                .boolean => |bb| .{ .boolean = if (ba != null and bb != null and ba.? == bb.?) ba.? else null },
+                else => .unknown,
+            },
+            .null_val => if (b == .null_val) .null_val else .unknown,
+            .undefined_val => if (b == .undefined_val) .undefined_val else .unknown,
+        };
+    }
+
+    fn refine(base: ValueFact, constraint: ValueFact) ValueFact {
+        return switch (constraint) {
+            .unknown => base,
+            .int_range => |rc| switch (base) {
+                .int_range => |rb| if (IntRange.intersect(rb, rc)) |inter|
+                    .{ .int_range = inter }
+                else
+                    base,
+                // Strict-equality constraint (`x === c`) proves `x` is in `rc` even
+                // when `base` was `.unknown` or `.number_any`.
+                else => .{ .int_range = rc },
+            },
+            else => if (base == .unknown) constraint else base,
+        };
+    }
+};
+
+fn transferBinaryFact(kind: ValueKind, fl: ValueFact, fr: ValueFact) ValueFact {
+    switch (kind) {
+        .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict => return .{ .boolean = null },
+        .add => {
+            if (fl == .int_range and fr == .int_range) {
+                const ra = fl.int_range;
+                const rb = fr.int_range;
+                const lo: i128 = @as(i128, ra.min) + @as(i128, rb.min);
+                const hi: i128 = @as(i128, ra.max) + @as(i128, rb.max);
+                if (lo >= min_safe_int and hi <= max_safe_int) {
+                    const neg_zero = (lo <= 0 and hi >= 0) and ra.may_be_neg_zero and rb.may_be_neg_zero;
+                    return .{ .int_range = .{ .min = @intCast(lo), .max = @intCast(hi), .may_be_neg_zero = neg_zero } };
+                }
+                return .number_non_nan;
+            }
+            if (fl.isNumber() and fr.isNumber()) return .number_any;
+            return .unknown;
+        },
+        .sub => {
+            if (fl == .int_range and fr == .int_range) {
+                const ra = fl.int_range;
+                const rb = fr.int_range;
+                const lo: i128 = @as(i128, ra.min) - @as(i128, rb.max);
+                const hi: i128 = @as(i128, ra.max) - @as(i128, rb.min);
+                if (lo >= min_safe_int and hi <= max_safe_int) {
+                    const neg_zero = (lo <= 0 and hi >= 0) and ra.may_be_neg_zero and (rb.min <= 0 and rb.max >= 0);
+                    return .{ .int_range = .{ .min = @intCast(lo), .max = @intCast(hi), .may_be_neg_zero = neg_zero } };
+                }
+                return .number_non_nan;
+            }
+            return .number_any;
+        },
+        .mul => {
+            if (fl == .int_range and fr == .int_range) {
+                const ra = fl.int_range;
+                const rb = fr.int_range;
+                const c0: i128 = @as(i128, ra.min) * @as(i128, rb.min);
+                const c1: i128 = @as(i128, ra.min) * @as(i128, rb.max);
+                const c2: i128 = @as(i128, ra.max) * @as(i128, rb.min);
+                const c3: i128 = @as(i128, ra.max) * @as(i128, rb.max);
+                const lo = @min(@min(c0, c1), @min(c2, c3));
+                const hi = @max(@max(c0, c1), @max(c2, c3));
+                if (lo >= min_safe_int and hi <= max_safe_int) {
+                    const a_has_zero = ra.min <= 0 and ra.max >= 0;
+                    const b_has_zero = rb.min <= 0 and rb.max >= 0;
+                    const neg_zero = (lo <= 0 and hi >= 0) and
+                        (ra.may_be_neg_zero or rb.may_be_neg_zero or
+                        (ra.min < 0 and b_has_zero) or (rb.min < 0 and a_has_zero));
+                    return .{ .int_range = .{ .min = @intCast(lo), .max = @intCast(hi), .may_be_neg_zero = neg_zero } };
+                }
+                return .number_non_nan;
+            }
+            return .number_any;
+        },
+        .mod => {
+            if (fl == .int_range and fr == .int_range) {
+                const ra = fl.int_range;
+                const rb = fr.int_range;
+                if (rb.min > 0) {
+                    const bound = rb.max - 1;
+                    const lo: i64 = if (ra.min >= 0) 0 else @max(ra.min, -bound);
+                    const hi: i64 = if (ra.max <= 0) 0 else @min(ra.max, bound);
+                    const neg_zero = (lo <= 0 and hi >= 0) and (ra.min < 0 or ra.may_be_neg_zero);
+                    return .{ .int_range = .{ .min = lo, .max = hi, .may_be_neg_zero = neg_zero } };
+                }
+            }
+            return .number_any;
+        },
+        .div => return .number_any,
+        else => return .unknown,
+    }
+}
+
+fn exactNumberForFact(node: ValueNode, fact: ValueFact) ?f64 {
+    if (node.kind == .constant) {
+        const v = RuntimeValue.fromRawBits(node.immediate);
+        if (v.isNumber()) return v.asNum();
+    }
+    if (fact.exactSafeInt()) |iv| return @floatFromInt(iv);
+    return null;
+}
+
+const FoldedLeaf = struct { kind: ValueKind, immediate: u64 };
+
+fn foldBoolResult(v: bool) FoldedLeaf {
+    return .{ .kind = if (v) .true else .false, .immediate = 0 };
+}
+
+/// Sound comparison/equality folding driven by safe-integer intervals,
+/// reflexive non-NaN identity, and disjoint primitive types (#469 / #1223).
+fn foldFactComparison(kind: ValueKind, norm_lhs: ValueId, norm_rhs: ValueId, fl: ValueFact, fr: ValueFact) ?FoldedLeaf {
+    // 1. Safe-integer range comparisons (both operands guaranteed finite non-NaN Numbers).
+    if (fl == .int_range and fr == .int_range) {
+        const ra = fl.int_range;
+        const rb = fr.int_range;
+        switch (kind) {
+            .lt => {
+                if (ra.max < rb.min) return foldBoolResult(true);
+                if (ra.min >= rb.max) return foldBoolResult(false);
+            },
+            .le => {
+                if (ra.max <= rb.min) return foldBoolResult(true);
+                if (ra.min > rb.max) return foldBoolResult(false);
+            },
+            .gt => {
+                if (ra.min > rb.max) return foldBoolResult(true);
+                if (ra.max <= rb.min) return foldBoolResult(false);
+            },
+            .ge => {
+                if (ra.min >= rb.max) return foldBoolResult(true);
+                if (ra.max < rb.min) return foldBoolResult(false);
+            },
+            .eq, .eq_strict => {
+                if (ra.max < rb.min or ra.min > rb.max) return foldBoolResult(false);
+                if (ra.min == ra.max and rb.min == rb.max and ra.min == rb.min) return foldBoolResult(true);
+            },
+            .neq, .neq_strict => {
+                if (ra.max < rb.min or ra.min > rb.max) return foldBoolResult(true);
+                if (ra.min == ra.max and rb.min == rb.max and ra.min == rb.min) return foldBoolResult(false);
+            },
+            else => {},
+        }
+    }
+
+    // 2. Reflexive same-operand comparisons when proven non-NaN.
+    if (norm_lhs == norm_rhs and fl.isNonNaN()) {
+        return switch (kind) {
+            .eq, .eq_strict, .le, .ge => foldBoolResult(true),
+            .neq, .neq_strict, .lt, .gt => foldBoolResult(false),
+            else => null,
+        };
+    }
+
+    // 3. Exact boolean / null / undefined equalities and disjoint primitive types.
+    switch (kind) {
+        .eq_strict, .neq_strict => {
+            const invert = kind == .neq_strict;
+            if (fl == .boolean and fr == .boolean) {
+                if (fl.boolean != null and fr.boolean != null) {
+                    return foldBoolResult((fl.boolean.? == fr.boolean.?) != invert);
+                }
+                return null;
+            }
+            if ((fl == .null_val and fr == .null_val) or (fl == .undefined_val and fr == .undefined_val)) {
+                return foldBoolResult(true != invert);
+            }
+            // Disjoint primitive types are never strictly equal.
+            const fl_tag: u8 = if (fl.isNumber()) 1 else if (fl == .boolean) 2 else if (fl == .null_val) 3 else if (fl == .undefined_val) 4 else 0;
+            const fr_tag: u8 = if (fr.isNumber()) 1 else if (fr == .boolean) 2 else if (fr == .null_val) 3 else if (fr == .undefined_val) 4 else 0;
+            if (fl_tag != 0 and fr_tag != 0 and fl_tag != fr_tag) {
+                return foldBoolResult(false != invert);
+            }
+        },
+        .eq, .neq => {
+            const invert = kind == .neq;
+            if (fl == .boolean and fr == .boolean) {
+                if (fl.boolean != null and fr.boolean != null) {
+                    return foldBoolResult((fl.boolean.? == fr.boolean.?) != invert);
+                }
+                return null;
+            }
+            const fl_nullish = fl == .null_val or fl == .undefined_val;
+            const fr_nullish = fr == .null_val or fr == .undefined_val;
+            if (fl_nullish and fr_nullish) {
+                // ECMA-262 7.2.13: null == undefined, null == null, undefined == undefined.
+                return foldBoolResult(true != invert);
+            }
+            if ((fl_nullish and (fr.isNumber() or fr == .boolean)) or
+                (fr_nullish and (fl.isNumber() or fl == .boolean)))
+            {
+                // null/undefined are never loosely equal to Numbers or Booleans.
+                return foldBoolResult(false != invert);
+            }
+        },
+        else => {},
+    }
+    return null;
+}
+
+/// Dominator-tree Global Value Numbering (GVN), cross-block constant/identity
+/// folding, safe-integer range analysis with dominating branch narrowing, and
+/// reflexive/disjoint-type comparison folding (#469 / #1221 / #1223).
 fn optimizeValueGraph(
     chunk: *const bc.Chunk,
     builder: *GraphBuilder,
@@ -2211,7 +2549,7 @@ fn optimizeValueGraph(
     allocator: std.mem.Allocator,
 ) std.mem.Allocator.Error!void {
     const n_blocks = blocks.len;
-    if (n_blocks <= 1 or builder.nodes.items.len == 0) return;
+    if (n_blocks == 0 or builder.nodes.items.len == 0) return;
 
     const none = Block.none;
     const root: u32 = @intCast(n_blocks);
@@ -2388,13 +2726,16 @@ fn optimizeValueGraph(
                 if (isLeafKind(rnode.kind) or
                     (rnode.block < n_blocks and DomHelper.sameLoopDominates(idom, is_loop_header, root, rnode.block, b)))
                 {
-                    phi_alias[phi_id] = resolved;
+                    if (phi_alias[phi_id] != resolved) {
+                        phi_alias[phi_id] = resolved;
+                        builder.stats.phi_aliases_resolved += 1;
+                    }
                 }
             }
         }
     }
 
-    // 4. Collect non-runtime binary nodes per block and run dominator-order GVN.
+    // 4. Collect non-runtime binary nodes per block and map each block's branch.
     const node_counts = try allocator.alloc(usize, n_blocks + 1);
     defer allocator.free(node_counts);
     @memset(node_counts, 0);
@@ -2421,9 +2762,204 @@ fn optimizeValueGraph(
         }
     }
 
+    const branch_by_block = try allocator.alloc(u32, n_blocks);
+    defer allocator.free(branch_by_block);
+    @memset(branch_by_block, none);
+    for (builder.branches.items, 0..) |br, bi| {
+        if (br.block < n_blocks) branch_by_block[br.block] = @intCast(bi);
+    }
+
+    const has_exceptional_in = try allocator.alloc(bool, n_blocks);
+    defer allocator.free(has_exceptional_in);
+    @memset(has_exceptional_in, false);
+    for (builder.exceptional_targets.items) |t| {
+        if (t.target < n_blocks) has_exceptional_in[t.target] = true;
+    }
+
+    // Index incoming normal edges per block for O(1) merge-block ValueFact joins.
+    const in_edge_off = try allocator.alloc(usize, n_blocks + 1);
+    defer allocator.free(in_edge_off);
+    @memset(in_edge_off, 0);
+    for (builder.edges.items) |edge| {
+        if (edge.to < n_blocks) in_edge_off[edge.to + 1] += 1;
+    }
+    for (1..n_blocks + 1) |i| in_edge_off[i] += in_edge_off[i - 1];
+    const in_edges = try allocator.alloc(u32, in_edge_off[n_blocks]);
+    defer allocator.free(in_edges);
+    const iec = try allocator.dupe(usize, in_edge_off[0..n_blocks]);
+    defer allocator.free(iec);
+    for (builder.edges.items, 0..) |edge, ei| {
+        if (edge.to < n_blocks) {
+            in_edges[iec[edge.to]] = @intCast(ei);
+            iec[edge.to] += 1;
+        }
+    }
+
     const replace = try allocator.alloc(ValueId, n_nodes);
     defer allocator.free(replace);
     for (0..n_nodes) |i| replace[i] = @intCast(i);
+
+    const facts = try allocator.alloc(ValueFact, n_nodes);
+    defer allocator.free(facts);
+    for (builder.nodes.items, 0..) |node, i| facts[i] = ValueFact.fromNode(node);
+
+    const BlockRefinement = struct { val: ValueId, fact: ValueFact };
+    const block_refinements = try allocator.alloc(?BlockRefinement, n_blocks);
+    defer allocator.free(block_refinements);
+    @memset(block_refinements, null);
+
+    const FactHelper = struct {
+        fn resolveRep(rep: []const ValueId, id: ValueId) ValueId {
+            var cur = id;
+            while (rep[cur] != cur) cur = rep[cur];
+            return cur;
+        }
+
+        fn resolveCanon(rep: []const ValueId, alias: []const ValueId, id: ValueId) ValueId {
+            return resolveRep(rep, alias[resolveRep(rep, id)]);
+        }
+
+        fn effectiveFact(
+            base_facts: []const ValueFact,
+            refs: []const ?BlockRefinement,
+            dom: []const u32,
+            loop_hdr: []const bool,
+            r: u32,
+            val: ValueId,
+            blk: u32,
+        ) ValueFact {
+            var result = base_facts[val];
+            var cur = blk;
+            while (cur != r and cur != none) {
+                if (refs[cur]) |ref| {
+                    if (ref.val == val) result = ValueFact.refine(result, ref.fact);
+                }
+                if (loop_hdr[cur]) break;
+                cur = dom[cur];
+            }
+            return result;
+        }
+
+        fn flipCmp(kind: ValueKind) ValueKind {
+            return switch (kind) {
+                .lt => .gt,
+                .le => .ge,
+                .gt => .lt,
+                .ge => .le,
+                else => kind,
+            };
+        }
+
+        fn narrowIntRange(kind: ValueKind, is_true: bool, base: IntRange, c: i64) ?IntRange {
+            const eff_kind: ValueKind = if (is_true) kind else switch (kind) {
+                .lt => .ge,
+                .le => .gt,
+                .gt => .le,
+                .ge => .lt,
+                .eq, .eq_strict => .neq_strict,
+                .neq, .neq_strict => .eq_strict,
+                else => return null,
+            };
+            return switch (eff_kind) {
+                .lt => if (c <= min_safe_int) null else IntRange.intersect(base, .{
+                    .min = min_safe_int,
+                    .max = c - 1,
+                    .may_be_neg_zero = base.may_be_neg_zero,
+                }),
+                .le => IntRange.intersect(base, .{
+                    .min = min_safe_int,
+                    .max = c,
+                    .may_be_neg_zero = base.may_be_neg_zero,
+                }),
+                .gt => if (c >= max_safe_int) null else IntRange.intersect(base, .{
+                    .min = c + 1,
+                    .max = max_safe_int,
+                    .may_be_neg_zero = base.may_be_neg_zero,
+                }),
+                .ge => IntRange.intersect(base, .{
+                    .min = c,
+                    .max = max_safe_int,
+                    .may_be_neg_zero = base.may_be_neg_zero,
+                }),
+                .eq, .eq_strict => IntRange.intersect(base, IntRange.exact(c, c == 0 and base.may_be_neg_zero)),
+                .neq, .neq_strict => blk: {
+                    if (c == base.min and c < max_safe_int) {
+                        break :blk IntRange.intersect(base, .{
+                            .min = c + 1,
+                            .max = base.max,
+                            .may_be_neg_zero = base.may_be_neg_zero,
+                        });
+                    }
+                    if (c == base.max and c > min_safe_int) {
+                        break :blk IntRange.intersect(base, .{
+                            .min = base.min,
+                            .max = c - 1,
+                            .may_be_neg_zero = base.may_be_neg_zero,
+                        });
+                    }
+                    break :blk null;
+                },
+                else => null,
+            };
+        }
+
+        fn deriveBranchRefinement(
+            nodes: []const ValueNode,
+            rep: []const ValueId,
+            alias: []const ValueId,
+            base_facts: []const ValueFact,
+            refs: []const ?BlockRefinement,
+            dom: []const u32,
+            loop_hdr: []const bool,
+            r: u32,
+            br: BranchValue,
+            target_blk: u32,
+        ) ?BlockRefinement {
+            if (br.true_block == br.false_block) return null;
+            const is_true = if (target_blk == br.true_block)
+                true
+            else if (target_blk == br.false_block)
+                false
+            else
+                return null;
+            const cond_id = resolveCanon(rep, alias, br.condition);
+            const cond_node = nodes[cond_id];
+            switch (cond_node.kind) {
+                .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict => {},
+                else => return null,
+            }
+            const cl = resolveCanon(rep, alias, cond_node.lhs);
+            const cr = resolveCanon(rep, alias, cond_node.rhs);
+            const fl = effectiveFact(base_facts, refs, dom, loop_hdr, r, cl, br.block);
+            const fr = effectiveFact(base_facts, refs, dom, loop_hdr, r, cr, br.block);
+
+            const Side = struct { v: ValueId, vf: ValueFact, cf: ValueFact, op: ValueKind };
+            const sides = [2]Side{
+                .{ .v = cl, .vf = fl, .cf = fr, .op = cond_node.kind },
+                .{ .v = cr, .vf = fr, .cf = fl, .op = flipCmp(cond_node.kind) },
+            };
+            for (sides) |s| {
+                if (s.cf != .int_range or s.cf.int_range.min != s.cf.int_range.max) continue;
+                const c = s.cf.int_range.min;
+                // Strict equality (`x === c` on true arm, or `x !== c` on false arm)
+                // proves `x` is Number `c` even when `x` was previously unknown.
+                if ((s.op == .eq_strict and is_true) or (s.op == .neq_strict and !is_true)) {
+                    const refined = if (s.vf == .int_range)
+                        (IntRange.intersect(s.vf.int_range, IntRange.exact(c, c == 0 and s.vf.int_range.may_be_neg_zero)) orelse
+                            IntRange.exact(c, c == 0))
+                    else
+                        IntRange.exact(c, c == 0);
+                    return .{ .val = s.v, .fact = .{ .int_range = refined } };
+                }
+                if (s.vf == .int_range) {
+                    if (narrowIntRange(s.op, is_true, s.vf.int_range, c)) |narrowed| {
+                        return .{ .val = s.v, .fact = .{ .int_range = narrowed } };
+                    }
+                }
+            }
+            return null;
+        }
+    };
 
     const GvnKey = struct { block: u32, kind: ValueKind, lhs: ValueId, rhs: ValueId };
     var gvn_table = std.AutoHashMapUnmanaged(GvnKey, ValueId).empty;
@@ -2432,58 +2968,237 @@ fn optimizeValueGraph(
 
     for (rpo.items[1..]) |b| {
         if (b >= n_blocks) continue;
+
+        // 4a. Derive dominating branch refinement for single-predecessor blocks.
+        if (!is_loop_header[b] and incoming_edge_count[b] == 1 and single_edge_index[b] != none) {
+            const edge = builder.edges.items[single_edge_index[b]];
+            if (edge.from != none and edge.from < n_blocks and branch_by_block[edge.from] != none) {
+                const br = builder.branches.items[branch_by_block[edge.from]];
+                block_refinements[b] = FactHelper.deriveBranchRefinement(
+                    builder.nodes.items,
+                    replace,
+                    phi_alias,
+                    facts,
+                    block_refinements,
+                    idom,
+                    is_loop_header,
+                    root,
+                    br,
+                    b,
+                );
+            }
+        }
+
+        // 4b. Propagate ValueFacts into this block's `block_argument`s.
+        if (!has_exceptional_in[b] and in_edge_off[b + 1] > in_edge_off[b]) {
+            const target_entry = entry_values[entry_starts[b] .. entry_starts[b] + entry_counts[b]];
+            const edges_to_b = in_edges[in_edge_off[b]..in_edge_off[b + 1]];
+            if (!is_loop_header[b] and incoming_edge_count[b] == 1) {
+                const edge = builder.edges.items[single_edge_index[b]];
+                if (edge.from != none) {
+                    for (target_entry, 0..) |phi_id, slot| {
+                        const src = builder.edge_arguments.items[edge.first_argument + slot];
+                        const canon_src = FactHelper.resolveCanon(replace, phi_alias, src);
+                        facts[phi_id] = FactHelper.effectiveFact(facts, block_refinements, idom, is_loop_header, root, canon_src, b);
+                    }
+                }
+            } else if (!is_loop_header[b]) {
+                var all_preceding = true;
+                for (edges_to_b) |ei| {
+                    const edge = builder.edges.items[ei];
+                    if (edge.from == none or edge.from >= n_blocks or rank[edge.from] >= rank[b]) {
+                        all_preceding = false;
+                        break;
+                    }
+                }
+                if (all_preceding) {
+                    for (target_entry, 0..) |phi_id, slot| {
+                        var joined: ?ValueFact = null;
+                        for (edges_to_b) |ei| {
+                            const edge = builder.edges.items[ei];
+                            const src = builder.edge_arguments.items[edge.first_argument + slot];
+                            const canon_src = FactHelper.resolveCanon(replace, phi_alias, src);
+                            const f = FactHelper.effectiveFact(facts, block_refinements, idom, is_loop_header, root, canon_src, edge.from);
+                            joined = if (joined) |acc| ValueFact.join(acc, f) else f;
+                        }
+                        if (joined) |j| facts[phi_id] = j;
+                    }
+                }
+            } else {
+                // Loop header: propagate facts for loop-invariant block arguments
+                // whose backedges pass the header block_argument itself.
+                for (target_entry, 0..) |phi_id, slot| {
+                    var invariant = true;
+                    var joined: ?ValueFact = null;
+                    for (edges_to_b) |ei| {
+                        const edge = builder.edges.items[ei];
+                        const src = builder.edge_arguments.items[edge.first_argument + slot];
+                        if (edge.from != none and edge.from < n_blocks and rank[edge.from] >= rank[b]) {
+                            if (FactHelper.resolveCanon(replace, phi_alias, src) != phi_id) {
+                                invariant = false;
+                                break;
+                            }
+                        } else if (edge.from != none and edge.from < n_blocks) {
+                            const canon_src = FactHelper.resolveCanon(replace, phi_alias, src);
+                            const f = FactHelper.effectiveFact(facts, block_refinements, idom, is_loop_header, root, canon_src, edge.from);
+                            joined = if (joined) |acc| ValueFact.join(acc, f) else f;
+                        } else {
+                            invariant = false;
+                            break;
+                        }
+                    }
+                    if (invariant) {
+                        if (joined) |j| facts[phi_id] = j;
+                    }
+                }
+            }
+        }
+
+        // 4c. Constant folding, range/type/reflexive comparison folding,
+        //     algebraic identity simplification, and dominator-tree GVN.
         for (block_nodes[node_counts[b]..node_counts[b + 1]]) |id| {
             const node = builder.nodes.items[id];
-            const raw_lhs = replace[node.lhs];
-            const raw_rhs = replace[node.rhs];
-            const norm_lhs = replace[phi_alias[raw_lhs]];
-            const norm_rhs = replace[phi_alias[raw_rhs]];
-            if (!knownSafePrimitive(builder.nodes.items, norm_lhs) or
-                !knownSafePrimitive(builder.nodes.items, norm_rhs))
-                continue;
+            const norm_lhs = FactHelper.resolveCanon(replace, phi_alias, node.lhs);
+            const norm_rhs = FactHelper.resolveCanon(replace, phi_alias, node.rhs);
             const ln = builder.nodes.items[norm_lhs];
             const rn = builder.nodes.items[norm_rhs];
-            const commutative = switch (node.kind) {
-                .mul, .eq, .neq, .eq_strict, .neq_strict => true,
-                .add => GraphBuilder.isKnownNumeric(ln) and GraphBuilder.isKnownNumeric(rn),
-                else => false,
-            };
-            const k_lhs = if (commutative and norm_lhs > norm_rhs) norm_rhs else norm_lhs;
-            const k_rhs = if (commutative and norm_lhs > norm_rhs) norm_lhs else norm_rhs;
+            const fl = FactHelper.effectiveFact(facts, block_refinements, idom, is_loop_header, root, norm_lhs, b);
+            const fr = FactHelper.effectiveFact(facts, block_refinements, idom, is_loop_header, root, norm_rhs, b);
 
-            // Walk dominator chain inside the same loop region.
-            var found: ?ValueId = null;
-            var cur = b;
-            while (cur != root and cur != none) {
-                if (gvn_table.get(.{ .block = cur, .kind = node.kind, .lhs = k_lhs, .rhs = k_rhs })) |existing| {
-                    found = existing;
-                    break;
+            const applyFold = struct {
+                fn run(
+                    bld: *GraphBuilder,
+                    alloc: std.mem.Allocator,
+                    rep: []ValueId,
+                    f_arr: []ValueFact,
+                    any_rep: *bool,
+                    target_id: ValueId,
+                    origin: u32,
+                    folded: FoldedLeaf,
+                ) std.mem.Allocator.Error!void {
+                    const key: GraphBuilder.LeafKey = .{ .kind = folded.kind, .immediate = folded.immediate };
+                    if (bld.leaf_map.get(key)) |existing_leaf| {
+                        if (existing_leaf < target_id) {
+                            rep[target_id] = existing_leaf;
+                            f_arr[target_id] = f_arr[existing_leaf];
+                            any_rep.* = true;
+                            return;
+                        }
+                    }
+                    bld.nodes.items[target_id] = .{
+                        .id = target_id,
+                        .block = Block.none,
+                        .origin = origin,
+                        .kind = folded.kind,
+                        .lhs = ValueNode.none,
+                        .rhs = ValueNode.none,
+                        .third = ValueNode.none,
+                        .immediate = folded.immediate,
+                        .may_have_effect = false,
+                    };
+                    f_arr[target_id] = ValueFact.fromNode(bld.nodes.items[target_id]);
+                    try bld.leaf_map.put(alloc, key, target_id);
                 }
-                if (is_loop_header[cur]) break;
-                cur = idom[cur];
+            }.run;
+
+            // (1) Cross-block exact constant folding (constants or exact safe-int facts).
+            if (exactNumberForFact(ln, fl)) |a_num| {
+                if (exactNumberForFact(rn, fr)) |b_num| {
+                    if (GraphBuilder.foldNumericBinary(node.kind, a_num, b_num)) |folded| {
+                        try applyFold(builder, allocator, replace, facts, &any_replaced, id, node.origin, .{
+                            .kind = folded.kind,
+                            .immediate = folded.immediate,
+                        });
+                        builder.stats.constants_folded += 1;
+                        continue;
+                    }
+                }
             }
-            if (found) |dom_id| {
-                replace[id] = dom_id;
-                any_replaced = true;
-            } else if (!node.may_have_effect) {
-                try gvn_table.put(allocator, .{ .block = b, .kind = node.kind, .lhs = k_lhs, .rhs = k_rhs }, id);
+
+            // (2) Safe-integer range transfer & exact-point fold (e.g., `(-0.0) + 1 => 1`).
+            const out_fact = transferBinaryFact(node.kind, fl, fr);
+            facts[id] = out_fact;
+            if (fl.isProvenPrimitive() and fr.isProvenPrimitive()) {
+                if (out_fact.exactSafeInt()) |exact_iv| {
+                    try applyFold(builder, allocator, replace, facts, &any_replaced, id, node.origin, .{
+                        .kind = .constant,
+                        .immediate = RuntimeValue.num(@floatFromInt(exact_iv)).rawBits(),
+                    });
+                    builder.stats.constants_folded += 1;
+                    continue;
+                }
+                if (foldFactComparison(node.kind, norm_lhs, norm_rhs, fl, fr)) |folded| {
+                    try applyFold(builder, allocator, replace, facts, &any_replaced, id, node.origin, folded);
+                    builder.stats.range_comparisons_folded += 1;
+                    continue;
+                }
+            }
+
+            // (3) Cross-block bit-exact algebraic identity simplification.
+            if (knownSafePrimitive(builder.nodes.items, norm_lhs) and
+                knownSafePrimitive(builder.nodes.items, norm_rhs))
+            {
+                if (GraphBuilder.simplifyNumericIdentity(node.kind, norm_lhs, norm_rhs, ln, rn)) |ident_id| {
+                    const ident_node = builder.nodes.items[ident_id];
+                    const can_reuse = ident_id < id and
+                        !(canonical and (ident_node.kind == .frame_slot or ident_node.kind == .block_argument)) and
+                        (isLeafKind(ident_node.kind) or
+                        (ident_node.block < n_blocks and DomHelper.sameLoopDominates(idom, is_loop_header, root, ident_node.block, b)));
+                    if (can_reuse) {
+                        replace[id] = ident_id;
+                        facts[id] = facts[ident_id];
+                        any_replaced = true;
+                        builder.stats.identities_simplified += 1;
+                        continue;
+                    }
+                }
+
+                // (4) Dominator-tree GVN within the same loop region.
+                const commutative = switch (node.kind) {
+                    .mul, .eq, .neq, .eq_strict, .neq_strict => true,
+                    .add => GraphBuilder.isKnownNumeric(ln) and GraphBuilder.isKnownNumeric(rn),
+                    else => false,
+                };
+                const k_lhs = if (commutative and norm_lhs > norm_rhs) norm_rhs else norm_lhs;
+                const k_rhs = if (commutative and norm_lhs > norm_rhs) norm_lhs else norm_rhs;
+
+                var found: ?ValueId = null;
+                var cur = b;
+                while (cur != root and cur != none) {
+                    if (gvn_table.get(.{ .block = cur, .kind = node.kind, .lhs = k_lhs, .rhs = k_rhs })) |existing| {
+                        if (existing < id) {
+                            found = existing;
+                            break;
+                        }
+                    }
+                    if (is_loop_header[cur]) break;
+                    cur = idom[cur];
+                }
+                if (found) |dom_id| {
+                    replace[id] = dom_id;
+                    facts[id] = facts[dom_id];
+                    any_replaced = true;
+                    builder.stats.gvn_eliminated += 1;
+                } else if (!node.may_have_effect) {
+                    try gvn_table.put(allocator, .{ .block = b, .kind = node.kind, .lhs = k_lhs, .rhs = k_rhs }, id);
+                }
             }
         }
     }
 
     if (!any_replaced) return;
 
-    // 5. Rewrite all uses of replaced pure binary nodes.
+    // 5. Rewrite all uses of replaced pure binary nodes (flattening multi-hop chains).
     for (builder.nodes.items) |*node| {
-        if (node.lhs != ValueNode.none) node.lhs = replace[node.lhs];
-        if (node.rhs != ValueNode.none) node.rhs = replace[node.rhs];
-        if (node.third != ValueNode.none) node.third = replace[node.third];
+        if (node.lhs != ValueNode.none) node.lhs = FactHelper.resolveRep(replace, node.lhs);
+        if (node.rhs != ValueNode.none) node.rhs = FactHelper.resolveRep(replace, node.rhs);
+        if (node.third != ValueNode.none) node.third = FactHelper.resolveRep(replace, node.third);
     }
-    for (builder.edge_arguments.items) |*arg| arg.* = replace[arg.*];
-    for (builder.returns.items) |*ret| ret.value = replace[ret.value];
-    for (builder.branches.items) |*br| br.condition = replace[br.condition];
-    for (builder.frame_state_values.items) |*v| v.* = replace[v.*];
-    for (builder.roots.items) |*r| r.* = replace[r.*];
+    for (builder.edge_arguments.items) |*arg| arg.* = FactHelper.resolveRep(replace, arg.*);
+    for (builder.returns.items) |*ret| ret.value = FactHelper.resolveRep(replace, ret.value);
+    for (builder.branches.items) |*br| br.condition = FactHelper.resolveRep(replace, br.condition);
+    for (builder.frame_state_values.items) |*v| v.* = FactHelper.resolveRep(replace, v.*);
+    for (builder.roots.items) |*r| r.* = FactHelper.resolveRep(replace, r.*);
 }
 
 fn compactValueGraph(
@@ -2610,6 +3325,8 @@ fn compactValueGraph(
             .handler_count = target.handler_count,
         };
     }
+    var stats = builder.stats;
+    stats.dead_nodes_eliminated = @intCast(builder.nodes.items.len - node_count);
     return .{
         .allocator = allocator,
         .nodes = nodes,
@@ -2622,6 +3339,7 @@ fn compactValueGraph(
         .handler_states = handler_states,
         .edge_states = edge_states,
         .exceptional_targets = exceptional_targets,
+        .optimization_stats = stats,
     };
 }
 
@@ -3283,7 +4001,8 @@ test "optimizer canonicalizes pure values and removes dead SSA" {
     try std.testing.expectEqual(RuntimeValue.num(6).rawBits(), plan.graph.nodes[0].immediate);
 
     // Commutative CSE merges `((a < 0) === (b < 0))` and `((b < 0) === (a < 0))`
-    // because comparison results are known safe primitives.
+    // into one boolean node `eq`, and reflexive non-NaN folding then collapses
+    // `eq === eq` to `.true` (DCE drops the unused `eq` node).
     var cse_chunk = bc.Chunk.init(a);
     cse_chunk.param_count = 2;
     cse_chunk.local_count = 2;
@@ -3308,11 +4027,45 @@ test "optimizer canonicalizes pure values and removes dead SSA" {
     _ = try cse_chunk.emit(.ret, 0);
     var cse_plan = try build(&cse_chunk, std.testing.allocator);
     defer cse_plan.deinit();
+    try cse_plan.verify(.function);
     var eqs: usize = 0;
     for (cse_plan.graph.nodes) |node| {
         if (node.kind == .eq_strict) eqs += 1;
     }
-    try std.testing.expectEqual(@as(usize, 2), eqs);
+    try std.testing.expectEqual(@as(usize, 0), eqs);
+    try std.testing.expectEqual(ValueKind.true, cse_plan.graph.nodes[cse_plan.graph.returns[0].value].kind);
+
+    // Non-reflexive commutative CSE: `(x * y) + (y * x)` retains exactly 1 `.mul`.
+    var mul_cse = bc.Chunk.init(a);
+    mul_cse.param_count = 2;
+    mul_cse.local_count = 2;
+    const k1 = try mul_cse.addConst(RuntimeValue.num(1));
+    _ = try mul_cse.emit(.load_local, 0);
+    _ = try mul_cse.emit(.load_const, k1);
+    _ = try mul_cse.emit(.sub, 0);
+    _ = try mul_cse.emit(.store_local, 0);
+    _ = try mul_cse.emit(.pop, 0);
+    _ = try mul_cse.emit(.load_local, 1);
+    _ = try mul_cse.emit(.load_const, k1);
+    _ = try mul_cse.emit(.sub, 0);
+    _ = try mul_cse.emit(.store_local, 1);
+    _ = try mul_cse.emit(.pop, 0);
+    _ = try mul_cse.emit(.load_local, 0);
+    _ = try mul_cse.emit(.load_local, 1);
+    _ = try mul_cse.emit(.mul, 0);
+    _ = try mul_cse.emit(.load_local, 1);
+    _ = try mul_cse.emit(.load_local, 0);
+    _ = try mul_cse.emit(.mul, 0);
+    _ = try mul_cse.emit(.add, 0);
+    _ = try mul_cse.emit(.ret, 0);
+    var mul_plan = try build(&mul_cse, std.testing.allocator);
+    defer mul_plan.deinit();
+    try mul_plan.verify(.function);
+    var muls: usize = 0;
+    for (mul_plan.graph.nodes) |node| {
+        if (node.kind == .mul) muls += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), muls);
 }
 
 test "optimizer rejects unsupported bytecode and invalid control flow" {
@@ -3528,4 +4281,213 @@ test "optimizer dominator-tree GVN eliminates redundant pure binary expressions 
         if (node.kind == .mul) mul_count += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), mul_count);
+    try std.testing.expect(plan.graph.optimization_stats.gvn_eliminated >= 2);
+}
+
+test "optimizer safe-integer range merge, dominating branch narrowing, and OptimizationStats (#469 / #1223)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Diamond range join: `if (p0) x = 10; else x = 20; return x < 30;`
+    //    `x` at merge has IntRange [10, 20], so `x < 30` folds to `.true`
+    //    and `(x % 4) < 4` also folds to `.true`.
+    {
+        var chunk = bc.Chunk.init(a);
+        chunk.param_count = 1;
+        chunk.local_count = 2;
+        const k10 = try chunk.addConst(RuntimeValue.num(10));
+        const k20 = try chunk.addConst(RuntimeValue.num(20));
+        const k30 = try chunk.addConst(RuntimeValue.num(30));
+        _ = try chunk.emit(.load_local, 0);
+        const j_else = try chunk.emit(.jump_if_false, 0);
+        _ = try chunk.emit(.load_const, k10);
+        _ = try chunk.emit(.store_local, 1);
+        _ = try chunk.emit(.pop, 0);
+        const j_end = try chunk.emit(.jump, 0);
+        chunk.code.items[j_else].a = @intCast(chunk.code.items.len);
+        _ = try chunk.emit(.load_const, k20);
+        _ = try chunk.emit(.store_local, 1);
+        _ = try chunk.emit(.pop, 0);
+        chunk.code.items[j_end].a = @intCast(chunk.code.items.len);
+        _ = try chunk.emit(.load_local, 1);
+        _ = try chunk.emit(.load_const, k30);
+        _ = try chunk.emit(.lt, 0);
+        _ = try chunk.emit(.ret, 0);
+
+        var plan = try build(&chunk, std.testing.allocator);
+        defer plan.deinit();
+        try plan.verify(.function);
+        const ret_node = plan.graph.nodes[plan.graph.returns[0].value];
+        try std.testing.expectEqual(ValueKind.true, ret_node.kind);
+        try std.testing.expect(plan.graph.optimization_stats.range_comparisons_folded >= 1);
+    }
+
+    // 2. Positive-divisor modulo range: `if (p0) x = 10; else x = 25; return (x % 4) < 4;`
+    //    `x in [10, 25]` => `x % 4 in [0, 3]` => `< 4` folds to `.true`.
+    {
+        var chunk = bc.Chunk.init(a);
+        chunk.param_count = 1;
+        chunk.local_count = 2;
+        const k10 = try chunk.addConst(RuntimeValue.num(10));
+        const k25 = try chunk.addConst(RuntimeValue.num(25));
+        const k4 = try chunk.addConst(RuntimeValue.num(4));
+        _ = try chunk.emit(.load_local, 0);
+        const j_else = try chunk.emit(.jump_if_false, 0);
+        _ = try chunk.emit(.load_const, k10);
+        _ = try chunk.emit(.store_local, 1);
+        _ = try chunk.emit(.pop, 0);
+        const j_end = try chunk.emit(.jump, 0);
+        chunk.code.items[j_else].a = @intCast(chunk.code.items.len);
+        _ = try chunk.emit(.load_const, k25);
+        _ = try chunk.emit(.store_local, 1);
+        _ = try chunk.emit(.pop, 0);
+        chunk.code.items[j_end].a = @intCast(chunk.code.items.len);
+        _ = try chunk.emit(.load_local, 1);
+        _ = try chunk.emit(.load_const, k4);
+        _ = try chunk.emit(.mod, 0);
+        _ = try chunk.emit(.load_const, k4);
+        _ = try chunk.emit(.lt, 0);
+        _ = try chunk.emit(.ret, 0);
+
+        var plan = try build(&chunk, std.testing.allocator);
+        defer plan.deinit();
+        try plan.verify(.function);
+        const ret_node = plan.graph.nodes[plan.graph.returns[0].value];
+        try std.testing.expectEqual(ValueKind.true, ret_node.kind);
+    }
+
+    // 3. Dominating branch narrowing: `if (p0 === 5) return p0 + 1; return 0;`
+    //    `p0 === 5` narrows `p0` to exact 5 on the true arm, folding `p0 + 1` to 6.
+    {
+        var chunk = bc.Chunk.init(a);
+        chunk.param_count = 1;
+        chunk.local_count = 1;
+        const k5 = try chunk.addConst(RuntimeValue.num(5));
+        const k1 = try chunk.addConst(RuntimeValue.num(1));
+        const k0 = try chunk.addConst(RuntimeValue.num(0));
+        _ = try chunk.emit(.load_local, 0);
+        _ = try chunk.emit(.load_const, k5);
+        _ = try chunk.emit(.eq_strict, 0);
+        const j_else = try chunk.emit(.jump_if_false, 0);
+        _ = try chunk.emit(.load_local, 0);
+        _ = try chunk.emit(.load_const, k1);
+        _ = try chunk.emit(.add, 0);
+        _ = try chunk.emit(.ret, 0);
+        chunk.code.items[j_else].a = @intCast(chunk.code.items.len);
+        _ = try chunk.emit(.load_const, k0);
+        _ = try chunk.emit(.ret, 0);
+
+        var plan = try build(&chunk, std.testing.allocator);
+        defer plan.deinit();
+        try plan.verify(.function);
+        // Return in true arm (returns[0]) must fold to constant 6.0.
+        const ret_true = plan.graph.nodes[plan.graph.returns[0].value];
+        try std.testing.expectEqual(ValueKind.constant, ret_true.kind);
+        try std.testing.expectEqual(@as(f64, 6.0), RuntimeValue.fromRawBits(ret_true.immediate).asNum());
+        try std.testing.expect(plan.graph.optimization_stats.constants_folded >= 1);
+    }
+
+    // 4. Negative-zero discipline on `if (p0 === 0)`:
+    //    `p0 + 1` folds to `1.0` (exact for both +0 and -0),
+    //    while `p0 * 5` MUST NOT fold (because `(-0.0) * 5 === -0.0`).
+    {
+        var chunk = bc.Chunk.init(a);
+        chunk.param_count = 1;
+        chunk.local_count = 1;
+        const k0 = try chunk.addConst(RuntimeValue.num(0));
+        const k1 = try chunk.addConst(RuntimeValue.num(1));
+        const k5 = try chunk.addConst(RuntimeValue.num(5));
+        _ = try chunk.emit(.load_local, 0);
+        _ = try chunk.emit(.load_const, k0);
+        _ = try chunk.emit(.eq_strict, 0);
+        const j_else = try chunk.emit(.jump_if_false, 0);
+        _ = try chunk.emit(.load_local, 0);
+        _ = try chunk.emit(.load_const, k5);
+        _ = try chunk.emit(.mul, 0);
+        _ = try chunk.emit(.ret, 0);
+        chunk.code.items[j_else].a = @intCast(chunk.code.items.len);
+        _ = try chunk.emit(.load_const, k1);
+        _ = try chunk.emit(.ret, 0);
+
+        var plan = try build(&chunk, std.testing.allocator);
+        defer plan.deinit();
+        try plan.verify(.function);
+        const ret_true = plan.graph.nodes[plan.graph.returns[0].value];
+        try std.testing.expectEqual(ValueKind.mul, ret_true.kind);
+    }
+
+    // 5. Disjoint-type and reflexive comparisons + negative controls (NaN, `bool == num`).
+    {
+        // (p0 < 10) === 5 -> `.false` (Boolean === Number)
+        var chunk = bc.Chunk.init(a);
+        chunk.param_count = 1;
+        chunk.local_count = 1;
+        const k10 = try chunk.addConst(RuntimeValue.num(10));
+        const k5 = try chunk.addConst(RuntimeValue.num(5));
+        _ = try chunk.emit(.load_local, 0);
+        _ = try chunk.emit(.load_const, k10);
+        _ = try chunk.emit(.lt, 0);
+        _ = try chunk.emit(.load_const, k5);
+        _ = try chunk.emit(.eq_strict, 0);
+        _ = try chunk.emit(.ret, 0);
+        var plan = try build(&chunk, std.testing.allocator);
+        defer plan.deinit();
+        try plan.verify(.function);
+        try std.testing.expectEqual(ValueKind.false, plan.graph.nodes[plan.graph.returns[0].value].kind);
+    }
+    {
+        // Negative control: `(p0 < 10) == 1` MUST NOT fold (`true == 1` is true, `false == 1` is false).
+        var chunk = bc.Chunk.init(a);
+        chunk.param_count = 1;
+        chunk.local_count = 1;
+        const k10 = try chunk.addConst(RuntimeValue.num(10));
+        const k1 = try chunk.addConst(RuntimeValue.num(1));
+        _ = try chunk.emit(.load_local, 0);
+        _ = try chunk.emit(.load_const, k10);
+        _ = try chunk.emit(.lt, 0);
+        _ = try chunk.emit(.load_const, k1);
+        _ = try chunk.emit(.eq, 0);
+        _ = try chunk.emit(.ret, 0);
+        var plan = try build(&chunk, std.testing.allocator);
+        defer plan.deinit();
+        try plan.verify(.function);
+        try std.testing.expectEqual(ValueKind.eq, plan.graph.nodes[plan.graph.returns[0].value].kind);
+    }
+    {
+        // Negative control: `(p0 - 1) === (p0 - 1)` MUST NOT fold (may be NaN!).
+        var chunk = bc.Chunk.init(a);
+        chunk.param_count = 1;
+        chunk.local_count = 2;
+        const k1 = try chunk.addConst(RuntimeValue.num(1));
+        _ = try chunk.emit(.load_local, 0);
+        _ = try chunk.emit(.load_const, k1);
+        _ = try chunk.emit(.sub, 0);
+        _ = try chunk.emit(.store_local, 1);
+        _ = try chunk.emit(.load_local, 1);
+        _ = try chunk.emit(.eq_strict, 0);
+        _ = try chunk.emit(.ret, 0);
+        var plan = try build(&chunk, std.testing.allocator);
+        defer plan.deinit();
+        try plan.verify(.function);
+        try std.testing.expectEqual(ValueKind.eq_strict, plan.graph.nodes[plan.graph.returns[0].value].kind);
+    }
+    {
+        // Positive reflexive control: `(p0 < 10) === (p0 < 10)` folds to `.true` (Boolean is non-NaN!).
+        var chunk = bc.Chunk.init(a);
+        chunk.param_count = 1;
+        chunk.local_count = 2;
+        const k10 = try chunk.addConst(RuntimeValue.num(10));
+        _ = try chunk.emit(.load_local, 0);
+        _ = try chunk.emit(.load_const, k10);
+        _ = try chunk.emit(.lt, 0);
+        _ = try chunk.emit(.store_local, 1);
+        _ = try chunk.emit(.load_local, 1);
+        _ = try chunk.emit(.eq_strict, 0);
+        _ = try chunk.emit(.ret, 0);
+        var plan = try build(&chunk, std.testing.allocator);
+        defer plan.deinit();
+        try plan.verify(.function);
+        try std.testing.expectEqual(ValueKind.true, plan.graph.nodes[plan.graph.returns[0].value].kind);
+    }
 }
