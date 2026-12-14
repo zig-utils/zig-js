@@ -5,6 +5,12 @@ const std = @import("std");
 /// Context arena), JSStrings have an explicit retain/release lifecycle because
 /// the C API hands ownership across the boundary.
 pub const JsString = struct {
+    /// Inline small-string buffer capacity. Heap-pinned `JsString` instances
+    /// (`JSStringRef`) store strings `<= inline_byte_cap` UTF-8 bytes inline,
+    /// cutting `create()` from 2 -> 1 allocation and valid `createUtf16()`
+    /// from 3 -> 1 allocation (#495 / #473 / #1280).
+    pub const inline_byte_cap: usize = 32;
+
     bytes: []u8,
     /// Lazily materialized UTF-16 storage for JSStringGetCharactersPtr.
     /// Published via acquire/release CAS so the borrowed pointer remains valid
@@ -16,8 +22,12 @@ pub const JsString = struct {
     /// True when constructed from UTF-16/WTF-8 that may contain lone surrogates
     /// (in which case `bytes` substitutes U+FFFD and equality must compare UTF-16).
     has_unpaired_surrogate: bool = false,
+    /// True when `bytes` is a separate heap allocation that must be freed on
+    /// `release()`; false when `bytes` slices `inline_bytes`.
+    owns_heap_bytes: bool = false,
     refcount: std.atomic.Value(usize),
     gpa: std.mem.Allocator,
+    inline_bytes: [inline_byte_cap]u8 = undefined,
 
     /// Create from engine bytes, which are **WTF-8**: a lone surrogate is a legal
     /// three-byte `ED xx xx` sequence there, and strict UTF-8 validation rejects
@@ -34,36 +44,59 @@ pub const JsString = struct {
         };
         const self = try gpa.create(JsString);
         errdefer gpa.destroy(self);
-        const buf = try gpa.dupe(u8, wtf8);
         self.* = .{
-            .bytes = buf,
+            .bytes = &.{},
             .utf16_ptr = .init(null),
             .utf16_len = utf16_len,
             .has_unpaired_surrogate = false,
+            .owns_heap_bytes = false,
             .refcount = .init(1),
             .gpa = gpa,
         };
+        if (wtf8.len <= inline_byte_cap) {
+            if (wtf8.len != 0) @memcpy(self.inline_bytes[0..wtf8.len], wtf8);
+            self.bytes = self.inline_bytes[0..wtf8.len];
+        } else {
+            self.bytes = try gpa.dupe(u8, wtf8);
+            self.owns_heap_bytes = true;
+        }
         return self;
     }
 
     /// Create from raw UTF-16 code units. JavaScript strings may contain lone
-    /// surrogates, so retain the original units exactly; the UTF-8 view uses
-    /// U+FFFD for those units when a C caller requests UTF-8 conversion.
+    /// surrogates, so retain the original units eagerly when unpaired surrogates
+    /// are present; well-formed UTF-16 defers UTF-16 backing to `utf16Slice()`
+    /// and stores short UTF-8 inline (#495 / #473 / #1280).
     pub fn createUtf16(gpa: std.mem.Allocator, units: []const u16) !*JsString {
+        const scan = scanUtf16ForUtf8(units);
         const self = try gpa.create(JsString);
         errdefer gpa.destroy(self);
-        const utf16: ?[]u16 = if (units.len > 0) try gpa.dupe(u16, units) else null;
-        errdefer if (utf16) |slice| gpa.free(slice);
-        var has_unpaired = false;
-        const bytes = try utf16ToUtf8ReplacingUnpaired(gpa, units, &has_unpaired);
+
+        const utf16_slice: ?[]u16 = if (scan.has_unpaired and units.len > 0)
+            try gpa.dupe(u16, units)
+        else
+            null;
+        errdefer if (utf16_slice) |slice| gpa.free(slice);
+
         self.* = .{
-            .bytes = bytes,
-            .utf16_ptr = .init(if (utf16) |slice| slice.ptr else null),
+            .bytes = &.{},
+            .utf16_ptr = .init(if (utf16_slice) |slice| slice.ptr else null),
             .utf16_len = units.len,
-            .has_unpaired_surrogate = has_unpaired,
+            .has_unpaired_surrogate = scan.has_unpaired,
+            .owns_heap_bytes = false,
             .refcount = .init(1),
             .gpa = gpa,
         };
+        if (scan.utf8_len <= inline_byte_cap) {
+            const dst = self.inline_bytes[0..scan.utf8_len];
+            encodeUtf16ToUtf8Into(dst, units, scan.ascii_prefix);
+            self.bytes = dst;
+        } else {
+            const out = try gpa.alloc(u8, scan.utf8_len);
+            encodeUtf16ToUtf8Into(out, units, scan.ascii_prefix);
+            self.bytes = out;
+            self.owns_heap_bytes = true;
+        }
         return self;
     }
 
@@ -88,7 +121,7 @@ pub const JsString = struct {
         std.debug.assert(prev > 0);
         if (prev == 1) {
             _ = self.refcount.load(.acquire);
-            self.gpa.free(self.bytes);
+            if (self.owns_heap_bytes) self.gpa.free(self.bytes);
             if (self.utf16_ptr.load(.monotonic)) |ptr| {
                 self.gpa.free(ptr[0..self.utf16_len]);
             }
@@ -238,13 +271,17 @@ fn narrowAsciiUtf16ToUtf8(dst: []u8, src: []const u16) void {
     while (i < src.len) : (i += 1) dst[i] = @truncate(src[i]);
 }
 
-/// Convert UTF-16 code units to UTF-8 replacing unpaired surrogates with U+FFFD
-/// in a single exact-sized allocation (#473 / #495 / #1176).
-fn utf16ToUtf8ReplacingUnpaired(gpa: std.mem.Allocator, units: []const u16, has_unpaired: *bool) ![]u8 {
-    has_unpaired.* = false;
-    if (units.len == 0) return try gpa.alloc(u8, 0);
+const Utf16ScanInfo = struct {
+    ascii_prefix: usize,
+    utf8_len: usize,
+    has_unpaired: bool,
+};
 
-    // 1. SIMD 16-wide scan for pure-ASCII prefix.
+/// Single-pass SIMD ASCII prefix + exact UTF-8 byte-length and lone-surrogate
+/// scanner over UTF-16 code units (#473 / #495 / #1280).
+fn scanUtf16ForUtf8(units: []const u16) Utf16ScanInfo {
+    if (units.len == 0) return .{ .ascii_prefix = 0, .utf8_len = 0, .has_unpaired = false };
+
     const Vec16 = @Vector(16, u16);
     const non_ascii_mask: Vec16 = @splat(0xff80);
     const zero: Vec16 = @splat(0);
@@ -254,16 +291,12 @@ fn utf16ToUtf8ReplacingUnpaired(gpa: std.mem.Allocator, units: []const u16, has_
         if (@reduce(.Or, (chunk & non_ascii_mask) != zero)) break;
     }
     while (ascii_prefix < units.len and units[ascii_prefix] < 0x80) : (ascii_prefix += 1) {}
-
-    // Pure-ASCII fast path: 1 exact allocation, SIMD narrow, zero scratch.
     if (ascii_prefix == units.len) {
-        const out = try gpa.alloc(u8, units.len);
-        narrowAsciiUtf16ToUtf8(out, units);
-        return out;
+        return .{ .ascii_prefix = units.len, .utf8_len = units.len, .has_unpaired = false };
     }
 
-    // 2. Non-ASCII path: exact UTF-8 byte-length pass, then single exact allocation.
     var utf8_len: usize = ascii_prefix;
+    var has_unpaired = false;
     var scan: usize = ascii_prefix;
     while (scan < units.len) {
         const u = units[scan];
@@ -278,12 +311,12 @@ fn utf16ToUtf8ReplacingUnpaired(gpa: std.mem.Allocator, units: []const u16, has_
                 utf8_len += 4;
                 scan += 2;
             } else {
-                has_unpaired.* = true;
+                has_unpaired = true;
                 utf8_len += 3; // U+FFFD
                 scan += 1;
             }
         } else if (u >= 0xDC00 and u <= 0xDFFF) {
-            has_unpaired.* = true;
+            has_unpaired = true;
             utf8_len += 3; // U+FFFD
             scan += 1;
         } else {
@@ -291,8 +324,17 @@ fn utf16ToUtf8ReplacingUnpaired(gpa: std.mem.Allocator, units: []const u16, has_
             scan += 1;
         }
     }
+    return .{ .ascii_prefix = ascii_prefix, .utf8_len = utf8_len, .has_unpaired = has_unpaired };
+}
 
-    const out = try gpa.alloc(u8, utf8_len);
+/// Encode `units` into an exact-sized `out` buffer (either inline or heap),
+/// replacing unpaired surrogates with U+FFFD (#473 / #495 / #1280).
+fn encodeUtf16ToUtf8Into(out: []u8, units: []const u16, ascii_prefix: usize) void {
+    if (units.len == 0) return;
+    if (ascii_prefix == units.len) {
+        narrowAsciiUtf16ToUtf8(out, units);
+        return;
+    }
     if (ascii_prefix > 0) narrowAsciiUtf16ToUtf8(out[0..ascii_prefix], units[0..ascii_prefix]);
 
     var input: usize = ascii_prefix;
@@ -340,8 +382,7 @@ fn utf16ToUtf8ReplacingUnpaired(gpa: std.mem.Allocator, units: []const u16, has_
             input += 1;
         }
     }
-    std.debug.assert(output == utf8_len);
-    return out;
+    std.debug.assert(output == out.len);
 }
 
 test "JSString retain/release is atomic across threads" {
@@ -467,4 +508,123 @@ test "JSString SIMD ASCII and mixed UTF-16 transcoding across edge lengths and O
         }
     };
     try std.testing.checkAllAllocationFailures(alloc, OomCheck.run, .{&complex});
+}
+
+test "JSString inline SSO reduces create() to 1 alloc and valid createUtf16() to 1 alloc, with TSan lazy UTF-16 (#495 / #1280)" {
+    const Counter = struct {
+        child: std.mem.Allocator,
+        allocs: std.atomic.Value(usize) = .init(0),
+        frees: std.atomic.Value(usize) = .init(0),
+
+        fn rawAlloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const ptr = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+            _ = self.allocs.fetchAdd(1, .acq_rel);
+            return ptr;
+        }
+        fn rawResize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawResize(memory, alignment, new_len, ret_addr);
+        }
+        fn rawRemap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+        fn rawFree(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.child.rawFree(memory, alignment, ret_addr);
+            _ = self.frees.fetchAdd(1, .acq_rel);
+        }
+        const vtable: std.mem.Allocator.VTable = .{
+            .alloc = rawAlloc,
+            .resize = rawResize,
+            .remap = rawRemap,
+            .free = rawFree,
+        };
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    var cnt = Counter{ .child = std.testing.allocator };
+    const a = cnt.allocator();
+
+    // 1. Short UTF-8 (<=32B): 1 alloc (was 2), 1 free (was 2).
+    {
+        const s = try JsString.create(a, "prototype");
+        defer s.release();
+        try std.testing.expectEqual(@as(usize, 1), cnt.allocs.load(.acquire));
+        try std.testing.expect(!s.owns_heap_bytes);
+        try std.testing.expectEqualStrings("prototype", s.bytes);
+        try std.testing.expectEqual(@as(usize, 9), s.utf16Len());
+    }
+    try std.testing.expectEqual(@as(usize, 1), cnt.frees.load(.acquire));
+
+    // 2. Short valid UTF-16 (<=32 UTF-8 bytes, no lone surrogates): 1 alloc (was 3)!
+    cnt.allocs.store(0, .release);
+    cnt.frees.store(0, .release);
+    {
+        const u16_prop = [_]u16{ 'l', 'e', 'n', 'g', 't', 'h' };
+        const s = try JsString.createUtf16(a, &u16_prop);
+        defer s.release();
+        try std.testing.expectEqual(@as(usize, 1), cnt.allocs.load(.acquire));
+        try std.testing.expect(!s.owns_heap_bytes);
+        try std.testing.expect(s.utf16_ptr.load(.acquire) == null);
+        try std.testing.expectEqualStrings("length", s.bytes);
+
+        // Concurrent lazy utf16Slice() materialization across 4 threads (TSan check).
+        const Worker = struct {
+            str: *JsString,
+            failed: std.atomic.Value(bool) = .init(false),
+            fn run(self: *@This()) void {
+                const slice = self.str.utf16Slice() catch {
+                    self.failed.store(true, .release);
+                    return;
+                };
+                if (!std.mem.eql(u16, slice, &[_]u16{ 'l', 'e', 'n', 'g', 't', 'h' })) {
+                    self.failed.store(true, .release);
+                }
+            }
+        };
+        var ws: [4]Worker = undefined;
+        var ts: [4]std.Thread = undefined;
+        for (0..4) |t| {
+            ws[t] = .{ .str = s };
+            ts[t] = try std.Thread.spawn(.{}, Worker.run, .{&ws[t]});
+        }
+        for (&ts) |t| t.join();
+        for (&ws) |*w| try std.testing.expect(!w.failed.load(.acquire));
+    }
+    try std.testing.expectEqual(cnt.allocs.load(.acquire), cnt.frees.load(.acquire));
+
+    // 3. Short lone-surrogate UTF-16: 2 allocs (struct + exact UTF-16), inline UTF-8!
+    cnt.allocs.store(0, .release);
+    cnt.frees.store(0, .release);
+    {
+        const lone = [_]u16{ 'a', 0xD800, 'b' };
+        const s = try JsString.createUtf16(a, &lone);
+        defer s.release();
+        try std.testing.expectEqual(@as(usize, 2), cnt.allocs.load(.acquire));
+        try std.testing.expect(!s.owns_heap_bytes);
+        try std.testing.expect(s.has_unpaired_surrogate);
+        try std.testing.expectEqualSlices(u16, &lone, try s.utf16Slice());
+    }
+    try std.testing.expectEqual(@as(usize, 2), cnt.frees.load(.acquire));
+
+    // 4. Boundary 32B inline vs 33B heap.
+    cnt.allocs.store(0, .release);
+    cnt.frees.store(0, .release);
+    {
+        const s32 = try JsString.create(a, "01234567890123456789012345678901");
+        defer s32.release();
+        try std.testing.expectEqual(@as(usize, 1), cnt.allocs.load(.acquire));
+        try std.testing.expect(!s32.owns_heap_bytes);
+
+        const s33 = try JsString.create(a, "012345678901234567890123456789012");
+        defer s33.release();
+        try std.testing.expectEqual(@as(usize, 3), cnt.allocs.load(.acquire)); // +2 for heap-backed 33B string
+        try std.testing.expect(s33.owns_heap_bytes);
+        try std.testing.expectEqualStrings("012345678901234567890123456789012", s33.bytes);
+    }
+    try std.testing.expectEqual(cnt.allocs.load(.acquire), cnt.frees.load(.acquire));
 }
