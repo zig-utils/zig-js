@@ -69366,13 +69366,21 @@ test "Function arguments snapshot allocation failures restore roots and realms" 
             machine.active_call_frame = &frame;
             const environment = machine.env;
             const global = machine.global_object;
+            // Materialization allocates both from the execution arena (the
+            // arguments object) and, since #1148, from the interpreter's root
+            // allocator (the temporary root vectors). Fail each in turn at the
+            // same request index so recovery is exercised on both paths.
             var fault = std.testing.FailingAllocator.init(ctx.arena(), .{ .fail_index = fail_index, .resize_fail_index = 0 });
+            var root_fault = std.testing.FailingAllocator.init(machine.gcRootAllocator(), .{ .fail_index = fail_index, .resize_fail_index = 0 });
+            const saved_root_allocator = machine.gc_root_allocator;
             machine.arena = fault.allocator();
+            machine.gc_root_allocator = root_fault.allocator();
             _ = machine.materializeLegacyArguments(&frame) catch |err| {
                 try std.testing.expectEqual(error.OutOfMemory, err);
                 failures += 1;
             };
             machine.arena = ctx.arena();
+            machine.gc_root_allocator = saved_root_allocator;
             try std.testing.expectEqual(@as(usize, 0), machine.gc_temp_roots.items.len);
             try std.testing.expectEqual(@as(usize, 0), machine.gc_env_roots.items.len);
             try std.testing.expectEqual(environment, machine.env);
