@@ -4471,10 +4471,9 @@ pub const Context = struct {
     /// The realm's string-literal and template-object caches (see
     /// `interp.RealmLiteralCaches`), synchronized with `realm_lock` under
     /// `parallel_js` and traced/relocated as Context roots.
-    realm_literal_caches: interp.RealmLiteralCaches = .{
-        .allocator_owner = undefined,
-        .allocator_fn = undefined,
-    },
+    /// Set once by each initializer, before any thread can build an
+    /// interpreter, so building one never writes this shared struct.
+    realm_literal_caches: interp.RealmLiteralCaches,
     /// The value inherited by callbacks wrapped through Bun/Home's private
     /// AsyncContextFrame ABI. `undefined` is the exact inactive sentinel used
     /// by JSC. This realm-local slot is a precise root because a callback can
@@ -5614,6 +5613,7 @@ pub const Context = struct {
         const self = try allocator.create(Context);
         errdefer allocator.destroy(self);
         self.* = .{
+            .realm_literal_caches = realmLiteralCachesFor(self),
             .host_gpa = primary.host_gpa,
             .gpa = allocator,
             .arena_state = primary.arena_state,
@@ -5809,6 +5809,7 @@ pub const Context = struct {
         const self = try context_gpa.create(Context);
         errdefer context_gpa.destroy(self);
         self.* = .{
+            .realm_literal_caches = realmLiteralCachesFor(self),
             .host_gpa = gpa,
             .gpa = context_gpa,
             .host_allocator_lock = host_allocator_lock,
@@ -6146,7 +6147,7 @@ pub const Context = struct {
             .this_value = Value.obj(self.global_object),
             .root_shape = self.root_shape,
             .re_legacy_storage = &self.re_legacy,
-            .realm_literal_caches = self.realmLiteralCaches(),
+            .realm_literal_caches = &self.realm_literal_caches,
             .microtasks = &self.microtasks,
             .next_ticks = &self.next_ticks,
             .unhandled_rejections = &self.unhandled_rejections,
@@ -8380,10 +8381,8 @@ pub const Context = struct {
         return self.arena_state.allocator();
     }
 
-    fn realmLiteralCaches(self: *Context) *interp.RealmLiteralCaches {
-        self.realm_literal_caches.allocator_owner = self;
-        self.realm_literal_caches.allocator_fn = realmLiteralAllocator;
-        return &self.realm_literal_caches;
+    fn realmLiteralCachesFor(self: *Context) interp.RealmLiteralCaches {
+        return .{ .allocator_owner = self, .allocator_fn = realmLiteralAllocator };
     }
 
     fn realmLiteralAllocator(raw: *anyopaque) std.mem.Allocator {
