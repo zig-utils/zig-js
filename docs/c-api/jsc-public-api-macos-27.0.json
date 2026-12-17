@@ -166,6 +166,7 @@
     "ZJSValueProtect", "ZJSValueUnprotect",
     "ZJSValueIsPromise", "ZJSValueIsProxy",
     "ZJSContextGetCollectionEpoch", "ZJSValueIsReachable",
+    "ZJSContextSetStepBudget", "ZJSContextGetStepBudget",
     "ZJSContextTakeUnhandledRejection",
     "ZJSContextGetAsyncContext", "ZJSContextSwapAsyncContext",
     "ZJSContextSetScriptCacheDirectory", "ZJSContextStartCPUProfile",
