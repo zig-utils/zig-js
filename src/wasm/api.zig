@@ -3174,13 +3174,25 @@ test "wasm api corpus harness invokes float functions bit-exactly" {
     const hidden = try ordinary.evaluate("typeof __wasmSpecInvokeBits === 'undefined'");
     try std.testing.expect(hidden.isBoolean() and hidden.asBool());
 
+    const executable_memory = @import("../jit/executable_memory.zig");
+    const policy = executable_memory.runtimePolicy();
+    const native = @import("baseline.zig").supported and policy == .allow_native;
+    try expectBitExactFloatCalls(native);
+    if (native) {
+        defer executable_memory.setRuntimePolicy(policy);
+        executable_memory.setRuntimePolicy(.restricted_no_jit);
+        try expectBitExactFloatCalls(false);
+    }
+}
+
+fn expectBitExactFloatCalls(native: bool) !void {
     const store = try context.Context.createWithTestingOptions(std.testing.allocator, .{
         .wasm_spec_bit_exact = true,
         .profile_execution_tiers = true,
     });
     defer store.destroy();
     const work_before = runtime_threads.snapshot().work(.wasm_compilation);
-    const result = try store.evaluate(
+    _ = try store.evaluate(
         \\var bytes = new Uint8Array([
         \\  0,97,115,109,1,0,0,0,
         \\  1,11,2,96,1,125,1,125,96,1,124,1,124,
@@ -3189,17 +3201,33 @@ test "wasm api corpus harness invokes float functions bit-exactly" {
         \\  10,11,2,4,0,32,0,11,4,0,32,0,11
         \\]);
         \\var exports = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
-        \\__wasmSpecInvokeBits(exports.f32, '2143289345') === '2143289345' &&
-        \\__wasmSpecInvokeBits(exports.f64, '9221120237041090561') === '9221120237041090561';
     );
-    try std.testing.expect(result.isBoolean() and result.asBool());
-    try std.testing.expectEqual(@as(u64, 2), store.tierAttributionSnapshot().execution.count(.wasm_dispatches));
+    try expectWasmCompilationWork(work_before, 1);
+
+    // Adaptive tiering is opt-in. By default each native function compiles
+    // on first entry (#1173, #1175), then reuses its code on the next call.
+    const calls = [_][]const u8{
+        "__wasmSpecInvokeBits(exports.f32, '2143289345') === '2143289345'",
+        "__wasmSpecInvokeBits(exports.f64, '9221120237041090561') === '9221120237041090561'",
+    };
+    for (calls) |call| {
+        for ([_]u64{ @intFromBool(native), 0 }) |expected| {
+            const before = runtime_threads.snapshot().work(.wasm_compilation);
+            const result = try store.evaluate(call);
+            try std.testing.expect(result.isBoolean() and result.asBool());
+            try expectWasmCompilationWork(before, expected);
+        }
+    }
+    try std.testing.expectEqual(@as(u64, 4), store.tierAttributionSnapshot().execution.count(.wasm_dispatches));
+}
+
+fn expectWasmCompilationWork(work_before: runtime_threads.InternalWorkSnapshot, expected: u64) !void {
     const work_after = runtime_threads.snapshot().work(.wasm_compilation);
-    try std.testing.expectEqual(work_before.starts + 1, work_after.starts);
-    try std.testing.expectEqual(work_before.completions + 1, work_after.completions);
+    try std.testing.expectEqual(work_before.starts + expected, work_after.starts);
+    try std.testing.expectEqual(work_before.completions + expected, work_after.completions);
     try std.testing.expectEqual(work_before.active, work_after.active);
     try std.testing.expectEqual(
-        @as(u64, 1),
+        expected,
         work_after.host_reserved_admissions - work_before.host_reserved_admissions +
             work_after.general_slot_admissions - work_before.general_slot_admissions,
     );
