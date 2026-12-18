@@ -1438,15 +1438,26 @@ test "Thread asyncJoin commits exact OOM for every pending capability before set
         var pending = publishThreadCompletion(&record, phase == 3, threadResult(&record));
         defer pending.deinit(ctx.arena());
         try std.testing.expect(!record.joins_settled and !threadJoinReadyLocked(&record));
+        // Settlement allocates from the arena and, since #1148, its root
+        // vectors from the interpreter's root allocator; exhaust both.
         const arena = machine.arena;
+        const root_allocator = machine.gc_root_allocator;
         var exhausted = std.testing.FailingAllocator.init(arena, .{ .fail_index = if (phase == 1) 1 else 0, .resize_fail_index = 0 });
-        if (phase != 2) machine.arena = exhausted.allocator();
+        var root_exhausted = std.testing.FailingAllocator.init(machine.gcRootAllocator(), .{ .fail_index = if (phase == 1) 1 else 0, .resize_fail_index = 0 });
+        if (phase != 2) {
+            machine.arena = exhausted.allocator();
+            machine.gc_root_allocator = root_exhausted.allocator();
+        }
         settleThreadJoins(&record, &machine, pending.items, phase == 3);
         machine.arena = arena;
+        machine.gc_root_allocator = root_allocator;
         try std.testing.expect(!record.joins_settled);
         try std.testing.expectEqual(@as(usize, if (phase == 2) count else 0), getter.calls);
-        if (phase < 2) try std.testing.expect(exhausted.has_induced_failure);
-        if (phase == 3) try std.testing.expectEqual(@as(usize, 0), exhausted.alloc_index);
+        if (phase < 2) try std.testing.expect(exhausted.has_induced_failure or root_exhausted.has_induced_failure);
+        if (phase == 3) {
+            try std.testing.expectEqual(@as(usize, 0), exhausted.alloc_index);
+            try std.testing.expectEqual(@as(usize, 0), root_exhausted.alloc_index);
+        }
         const reason = if (phase == 3) threadResult(&record) else outOfMemoryCompletionValue(ctx);
         for (pending.items) |item| {
             const pp = promise.promiseOf(Value.obj(item.promise)).?;
@@ -5799,10 +5810,16 @@ test "property waitAsync completion survives exhausted temporary-root storage" {
     const saved_promise_roots = machine.gc_temp_promise_roots;
     machine.gc_temp_roots = .empty;
     machine.gc_temp_promise_roots = .empty;
-    defer {
+    // Restore only if the explicit restore below did not run: restoring again
+    // after `drainMicrotasks` would drop the vectors it grew, which since #1148
+    // come from the interpreter's freeable root allocator, not the arena.
+    var roots_restored = false;
+    defer if (!roots_restored) {
+        machine.gc_temp_roots.deinit(machine.gcRootAllocator());
+        machine.gc_temp_promise_roots.deinit(machine.gcRootAllocator());
         machine.gc_temp_roots = saved_roots;
         machine.gc_temp_promise_roots = saved_promise_roots;
-    }
+    };
     machine.arena = exhausted.allocator();
     drainPropAsyncBatch(&machine, &detached, Value.str("ok"));
     try std.testing.expectEqual(@as(usize, 0), detached.len);
@@ -5811,8 +5828,11 @@ test "property waitAsync completion survives exhausted temporary-root storage" {
     try std.testing.expectEqual(promise.State.pending, dependent_pp.state);
     try std.testing.expectEqual(@as(usize, 1), ctx.microtasks.pendingLen());
     machine.arena = ctx.arena();
+    machine.gc_temp_roots.deinit(machine.gcRootAllocator());
+    machine.gc_temp_promise_roots.deinit(machine.gcRootAllocator());
     machine.gc_temp_roots = saved_roots;
     machine.gc_temp_promise_roots = saved_promise_roots;
+    roots_restored = true;
     try machine.drainMicrotasks();
     try std.testing.expectEqual(promise.State.fulfilled, dependent_pp.state);
     try std.testing.expectEqualStrings("ok", dependent_pp.value.asStr());
@@ -5913,6 +5933,13 @@ test "property waitAsync admission OOM preserves prior ticket and notification o
                 .fail_index = fail_index,
                 .resize_fail_index = 0,
             });
+            // The fresh root vector grows from the interpreter's root
+            // allocator since #1148, so the managed sweep exhausts it too.
+            var root_exhausted = std.testing.FailingAllocator.init(machine.gcRootAllocator(), .{
+                .fail_index = fail_index,
+                .resize_fail_index = 0,
+            });
+            const saved_root_allocator = machine.gc_root_allocator;
             const saved_roots = machine.gc_temp_roots;
             if (metadata) {
                 g.prop_alloc = exhausted.allocator();
@@ -5922,13 +5949,15 @@ test "property waitAsync admission OOM preserves prior ticket and notification o
                 // so this sweep always reaches admission's first failure point.
                 machine.gc_temp_roots = .empty;
                 machine.arena = exhausted.allocator();
+                machine.gc_root_allocator = root_exhausted.allocator();
             }
             const attempt = propWaitAsync(&machine, &args, null);
             machine.arena = ctx.arena();
+            machine.gc_root_allocator = saved_root_allocator;
             g.prop_alloc = native_alloc;
             const remaining_roots = machine.gc_temp_roots.items.len;
             if (!metadata) {
-                machine.gc_temp_roots.deinit(ctx.arena());
+                machine.gc_temp_roots.deinit(machine.gcRootAllocator());
                 machine.gc_temp_roots = saved_roots;
             }
             try std.testing.expectEqual(before_roots, remaining_roots);
@@ -5938,7 +5967,7 @@ test "property waitAsync admission OOM preserves prior ticket and notification o
                 break;
             } else |err| {
                 try std.testing.expectEqual(error.OutOfMemory, err);
-                try std.testing.expect(exhausted.has_induced_failure);
+                try std.testing.expect(exhausted.has_induced_failure or root_exhausted.has_induced_failure);
                 failures += 1;
                 try std.testing.expectEqual(@as(usize, 1), g.prop_async.items.len);
                 try std.testing.expectEqual(@as(usize, 1), ctx.microtasks.reservations);

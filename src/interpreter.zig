@@ -69048,9 +69048,15 @@ test "shared-buffer waitAsync completion survives exhausted temporary-root stora
     try std.testing.expect(!completion.slot.active);
     try std.testing.expectEqual(@as(usize, 1), ctx.async_waiters.items.len);
 
+    // Temporary-root storage is the interpreter's root allocator since #1148;
+    // exhaust it with the arena so the completion's root publication fails.
     var exhausted = std.testing.FailingAllocator.init(ctx.arena(), .{ .fail_index = 0, .resize_fail_index = 0 });
+    var root_exhausted = std.testing.FailingAllocator.init(machine.gcRootAllocator(), .{ .fail_index = 0, .resize_fail_index = 0 });
+    const saved_root_allocator = machine.gc_root_allocator;
     machine.arena = exhausted.allocator();
+    machine.gc_root_allocator = root_exhausted.allocator();
     try std.testing.expectError(error.OutOfMemory, machine.settleAsyncWaiters());
+    machine.gc_root_allocator = saved_root_allocator;
     try std.testing.expectEqual(promise.State.fulfilled, pp.state);
     try std.testing.expectEqualStrings("timed-out", pp.value.asStr());
     try std.testing.expect(machine.async_waiter_completion == null);

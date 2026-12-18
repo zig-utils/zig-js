@@ -5857,6 +5857,17 @@ fn nativeMovingSafepoint(frame: *jit.NativeFrame) callconv(.c) void {
     vm.serviceGcSafepoint();
 }
 
+/// The allocator owning a non-generator Exec's operand stack and handler list.
+/// Since #1148 a `vm.run()` Exec and a private-pool Activation own those lists
+/// through `temp_allocator` and free them with it in `deinitTemp`, so growing
+/// either list from `vm.arena` strands the old buffer (a leak) and later hands
+/// an arena buffer to the freeable allocator (an invalid free). Native entry
+/// (`tryRunNative`, `tryRunLoopOsr`) refuses generator frames, so deopt and
+/// activation-loop paths never see a generator's separately backed lists.
+fn execListAllocator(vm: *Interpreter, exec: *const Exec) std.mem.Allocator {
+    return exec.temp_allocator orelse vm.arena;
+}
+
 fn generatorStackAllocator(vm: *Interpreter, gen: ?*Generator, exec: *const Exec) std.mem.Allocator {
     return if (gen) |g| g.stackAllocator(vm.arena) else exec.temp_allocator orelse vm.arena;
 }
@@ -6043,7 +6054,7 @@ fn resumeNativeFinallyDispatch(
     recovery_started_ns: i96,
 ) EvalError!NativeRunOutcome {
     const metadata = native.deopt orelse return error.OutOfMemory;
-    if (!try reconstructNativeSideExit(metadata, native_frame, slots, scratch, exec, vm.arena))
+    if (!try reconstructNativeSideExit(metadata, native_frame, slots, scratch, exec, execListAllocator(vm, exec)))
         return error.OutOfMemory;
     if (native_frame.deopt_index >= metadata.points.len or
         metadata.points[native_frame.deopt_index].kind != .finally_dispatch or exec.stack.items.len < 2)
@@ -6074,11 +6085,11 @@ fn resumeNativeFinallyDispatch(
                 restoreHandlerEnvironment(vm, null, exec, handler);
                 exec.stack.shrinkRetainingCapacity(handler.stack_depth);
                 if (handler.catch_pc != Handler.none) {
-                    try exec.stack.append(vm.arena, completion_value);
+                    try exec.stack.append(execListAllocator(vm, exec), completion_value);
                     exec.ip = handler.catch_pc;
                 } else {
-                    try exec.stack.append(vm.arena, completion_value);
-                    try exec.stack.append(vm.arena, Value.num(@floatFromInt(@backingInt(Completion.throw))));
+                    try exec.stack.append(execListAllocator(vm, exec), completion_value);
+                    try exec.stack.append(execListAllocator(vm, exec), Value.num(@floatFromInt(@backingInt(Completion.throw))));
                     exec.ip = handler.finally_pc;
                 }
                 recordDeoptimization(vm, recovery_started_ns);
@@ -7778,7 +7789,7 @@ fn tryRunManagedNativeWithProfileContext(
                 live_slots,
                 &scratch,
                 target,
-                vm.arena,
+                execListAllocator(vm, target),
             )) return error.OutOfMemory;
             recordDeoptimization(vm, recovery_started_ns);
             break :operation_exception .deoptimized;
@@ -7791,7 +7802,7 @@ fn tryRunManagedNativeWithProfileContext(
             std.debug.assert(native.has_side_exits);
             const target = exec orelse break :side_exit .miss;
             const metadata = native.deopt orelse return error.OutOfMemory;
-            if (!try reconstructNativeSideExit(metadata, &native_frame, live_slots, &scratch, target, vm.arena))
+            if (!try reconstructNativeSideExit(metadata, &native_frame, live_slots, &scratch, target, execListAllocator(vm, target)))
                 return error.OutOfMemory;
             recordDeoptimization(vm, recovery_started_ns);
             break :side_exit .deoptimized;
@@ -7876,7 +7887,7 @@ fn tryRunOsrNative(
                 slots,
                 &scratch,
                 exec,
-                vm.arena,
+                execListAllocator(vm, exec),
             )) return error.OutOfMemory;
             recordDeoptimization(vm, recovery_started_ns);
             break :operation_exception .deoptimized;
@@ -7886,7 +7897,7 @@ fn tryRunOsrNative(
         },
         .side_exit => side_exit: {
             const deopt = native.deopt orelse return error.OutOfMemory;
-            if (!try reconstructNativeSideExit(deopt, &native_frame, slots, &scratch, exec, vm.arena))
+            if (!try reconstructNativeSideExit(deopt, &native_frame, slots, &scratch, exec, execListAllocator(vm, exec)))
                 return error.OutOfMemory;
             recordDeoptimization(vm, recovery_started_ns);
             break :side_exit .deoptimized;
@@ -15005,12 +15016,12 @@ fn unwindThrow(vm: *Interpreter, acts: *ActivationStack) EvalError!bool {
             const h = cur.exec.handlers.pop().?;
             restoreHandlerEnvironment(vm, null, &cur.exec, h);
             cur.exec.stack.shrinkRetainingCapacity(h.stack_depth);
-            try cur.exec.stack.append(vm.arena, vm.exception); // bind target for the catch
+            try cur.exec.stack.append(execListAllocator(vm, &cur.exec), vm.exception); // bind target for the catch
             if (h.catch_pc != Handler.none) {
                 cur.exec.ip = h.catch_pc;
             } else {
                 // No catch: run the finally carrying a "throw" completion.
-                try cur.exec.stack.append(vm.arena, Value.num(@floatFromInt(@backingInt(Completion.throw))));
+                try cur.exec.stack.append(execListAllocator(vm, &cur.exec), Value.num(@floatFromInt(@backingInt(Completion.throw))));
                 cur.exec.ip = h.finally_pc;
             }
             return true;
@@ -15135,7 +15146,7 @@ fn runDriver(vm: *Interpreter, initial: *Activation) EvalError!Value {
         if (acts.items.len == 0) return rv; // initial returned; runFunction owns its depth
         vm.depth -= 1; // a nested activation completed
         const caller = acts.items[acts.items.len - 1];
-        try caller.exec.stack.append(vm.arena, rv); // deliver result to the caller's operand stack
+        try caller.exec.stack.append(execListAllocator(vm, &caller.exec), rv); // deliver result to the caller's operand stack
         // loop: resume `caller` at its flushed ip with `rv` on its stack
     }
     unreachable;
@@ -29003,7 +29014,9 @@ test "vm: optimizer environment binding retained reference moves before native c
     var references = [_]interp.BindingReference{.{ .with_object = before }};
     var exec = Exec{ .chunk = &chunk, .binding_references = &references };
     const roots = machine.gc_execs.items.len;
-    try machine.gc_execs.append(machine.arena, &exec);
+    // The interpreter is registered, so its root vectors belong to its root
+    // allocator (#1148) and `popActiveInterpreter` frees them with it.
+    try machine.gc_execs.append(machine.gcRootAllocator(), &exec);
     defer machine.gc_execs.items.len = roots;
     const heap = ctx.gc.?;
     heap.nursery_threshold_bytes = 1;

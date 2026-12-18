@@ -2782,14 +2782,17 @@ test "Promise job preparation OOM rejects its target and keeps the untouched suf
     try ctx.microtasks.append(ctx.arena(), Microtask.initNativeCallback(&calls, Calls.suffix));
     // The batch copy succeeds; resolving-function root storage cannot grow
     // after the first job has left the queue. Its native then body never runs.
-    var exhausted = std.testing.FailingAllocator.init(ctx.arena(), .{ .fail_index = 1, .resize_fail_index = 0 });
-    machine.arena = exhausted.allocator();
+    // Since #1148 both the batch copy and that root storage come from the
+    // interpreter's root allocator, so its second request is the one that fails.
+    var root_exhausted = std.testing.FailingAllocator.init(machine.gcRootAllocator(), .{ .fail_index = 1, .resize_fail_index = 0 });
+    const saved_root_allocator = machine.gc_root_allocator;
+    machine.gc_root_allocator = root_exhausted.allocator();
     var failure: ?EvalError = null;
     machine.drainMicrotasks() catch |err| {
         failure = err;
     };
-    machine.arena = ctx.arena();
-    try std.testing.expect(exhausted.has_induced_failure);
+    machine.gc_root_allocator = saved_root_allocator;
+    try std.testing.expect(root_exhausted.has_induced_failure);
     const target = promiseOf(ctx.global_object.getOwn("jobTarget").?).?;
     try std.testing.expectEqual(State.rejected, target.state);
     try std.testing.expectEqual(ctx.reserved_thread_oom_error.?.asObj(), target.value.asObj());
