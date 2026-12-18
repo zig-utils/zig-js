@@ -8580,6 +8580,10 @@ pub const Context = struct {
                 // Initialize after any GC gate wait: an unregistered stack
                 // interpreter cannot have its captured realm pointers relocated.
                 machine.* = ctx.interpreter();
+                // Like pushActiveInterpreter, give this invocation reclaimable
+                // roots and a private VM pool. A fresh interpreter has no
+                // borrowed buffers, and assigning the allocator cannot fail.
+                machine.gc_root_allocator = ctx.gpa;
                 ctx.active_interpreters.appendAssumeCapacity(machine);
                 slot.active = false;
                 ctx.unlockActiveInterpreters();
@@ -25408,6 +25412,29 @@ test "Thread asyncJoin of a completed thenable retains the calling worker queue"
         );
         try std.testing.expect(result.asBool());
         try std.testing.expectEqual(@as(usize, 0), ctx.microtasks.reservations);
+    }
+}
+
+test "Thread startup registry reservation releases temporary roots at thread exit" {
+    for ([_]bool{ false, true }) |gil| {
+        const ctx = try Context.createWith(std.testing.allocator, .{ .enable_threads = true, .enable_gc = true, .gil = gil });
+        defer ctx.destroy();
+        var reserved = try ctx.prepareActiveInterpreter();
+        defer reserved.cancel();
+        var machine: interp.Interpreter = undefined;
+        reserved.activate(&machine);
+        const before = ctx.arena_state.queryUsed();
+        {
+            defer ctx.popActiveInterpreter(&machine);
+            // Exceed the thread-local chunk's small-allocation cutoff so
+            // queryUsed sees the backing bytes even with spare chunk space.
+            const values: [LockedArena.local_max_alloc / @sizeOf(Value) + 1]Value = @splat(Value.obj(ctx.global_object));
+            const mark = try machine.pushTempRootSlice(&values);
+            defer machine.restoreTempRoots(mark);
+            try std.testing.expectEqual(values.len, machine.gc_temp_roots.items.len);
+        }
+        try std.testing.expectEqual(before, ctx.arena_state.queryUsed());
+        try std.testing.expectEqual(@as(usize, 0), machine.gc_temp_roots.capacity);
     }
 }
 
