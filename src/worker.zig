@@ -1549,6 +1549,39 @@ test "worker preserves fixed WebAssembly shared-memory buffer views" {
     )).asBool());
 }
 
+test "worker termination interrupts typed-array Atomics.wait" {
+    const host = try Context.create(std.testing.allocator);
+    defer host.destroy();
+    var machine = host.interpreter();
+    inline for (.{ "Int32Array", "BigInt64Array" }) |array_type| {
+        const before = runtime_threads.snapshot().resource(.script_worker);
+        // The finite deadline bounds a missed wake. A normal timeout would
+        // post a second message, whereas termination must interrupt the call.
+        const w = try Worker.spawn(
+            "const view = new " ++ array_type ++ "(new SharedArrayBuffer(8));" ++
+                "postMessage('ready'); postMessage(Atomics.wait(view, 0, view[0], 2000));",
+        );
+        defer {
+            if (w.thread != null) {
+                w.terminate();
+                w.join();
+            }
+            w.destroy();
+        }
+        const ready = (try w.receive(&machine, 10_000)) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(ready.isString() and std.mem.eql(u8, ready.asStr(), "ready"));
+        const deadline = std.Io.Timestamp.now(agent.engineIo(), .awake).nanoseconds + std.time.ns_per_s;
+        while (runtime_threads.snapshot().resource(.script_worker).blocked == before.blocked) {
+            if (std.Io.Timestamp.now(agent.engineIo(), .awake).nanoseconds >= deadline)
+                return error.TestUnexpectedResult;
+            std.Thread.yield() catch {};
+        }
+        w.terminate();
+        w.join();
+        try std.testing.expect((try w.receive(&machine, 0)) == null);
+    }
+}
+
 test "worker termination interrupts WebAssembly atomic wait" {
     const host = try Context.create(std.testing.allocator);
     defer host.destroy();

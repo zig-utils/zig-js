@@ -928,12 +928,14 @@ pub fn notify(storage: *SharedBufferStorage, offset: usize, count: usize) usize 
 /// Wake only waiters whose host-published interruption predicate is true.
 /// Called after Worker/Context termination stores its stop word.
 pub fn interruptWaiters() void {
-    if (!waiters_used.load(.acquire)) return;
     const io = engineIo();
     for (&waiter_shards) |*shard| {
-        if (shard.active_lists.load(.acquire) == 0) continue;
+        // A waiter can have read the old stop word under this mutex without
+        // publishing its first list yet. Even on an empty shard, synchronize
+        // with registration so either we see its ticket or it sees the stop.
         shard.mutex.lockUncancelable(io);
         defer shard.mutex.unlock(io);
+        if (shard.table.count() == 0) continue;
         var it = shard.table.valueIterator();
         while (it.next()) |list_ptr| {
             const list = list_ptr.*;
@@ -1211,12 +1213,12 @@ pub fn abandonAsync(owner: *const anyopaque) void {
 /// `group.stopping`) and poke async harvesters (they collect under the same
 /// flag).
 fn wakeAllWaiters() void {
-    if (!waiters_used.load(.acquire)) return;
     const io = engineIo();
     for (&waiter_shards) |*shard| {
-        if (shard.active_lists.load(.acquire) == 0) continue;
+        // Pair group.stopping with registration just as in interruptWaiters.
         shard.mutex.lockUncancelable(io);
         defer shard.mutex.unlock(io);
+        if (shard.table.count() == 0) continue;
         var it = shard.table.valueIterator();
         while (it.next()) |list| {
             var write: usize = 0;
@@ -1319,6 +1321,46 @@ test "waiter table: wait blocks until notify; not-equal early-out" {
     const t = try std.Thread.spawn(.{}, Waker.run, .{s});
     try std.testing.expectEqual(WaitOutcome.ok, wait(s, 0, i32, 7, 2 * std.time.ns_per_s));
     t.join();
+}
+
+test "waiter table host interruption cannot pass a waiter entering an empty shard" {
+    const storage = try SharedBufferStorage.create(8, null);
+    defer storage.release();
+    @atomicStore(i32, @as(*i32, @ptrCast(@alignCast(storage.slab))), 0, .seq_cst);
+    const Race = struct {
+        shard: *WaiterShard,
+        checked: std.atomic.Value(bool) = .init(false),
+        stop: std.atomic.Value(bool) = .init(false),
+        finished: std.atomic.Value(bool) = .init(false),
+
+        fn check(raw: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.stop.load(.acquire)) return true;
+            // Freeze the first predicate read under the shard lock. Let the
+            // stop scan either contend on that lock or miss the waiter.
+            self.checked.store(true, .release);
+            while (!self.finished.load(.acquire) and self.shard.mutex.state.load(.acquire) != .contended)
+                std.Thread.yield() catch {};
+            return false;
+        }
+
+        fn terminate(self: *@This()) void {
+            while (!self.checked.load(.acquire)) std.Thread.yield() catch {};
+            self.stop.store(true, .release);
+            interruptWaiters();
+            self.finished.store(true, .release);
+        }
+    };
+    var race = Race{ .shard = shardForKey(.{ .storage = storage, .offset = 0 }) };
+    try std.testing.expectEqual(@as(usize, 0), race.shard.active_lists.load(.acquire));
+    const thread = try std.Thread.spawn(.{}, Race.terminate, .{&race});
+    const outcome = waitInterruptible(storage, 0, i32, 0, std.time.ns_per_s, .{
+        .ctx = &race,
+        .is_interrupted = Race.check,
+    });
+    thread.join();
+    try std.testing.expectEqual(WaitOutcome.interrupted, outcome);
+    try std.testing.expectEqual(@as(usize, 0), race.shard.active_lists.load(.acquire));
 }
 
 test "waiter table host interruption unlinks a blocking ticket" {

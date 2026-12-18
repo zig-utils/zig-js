@@ -42506,6 +42506,13 @@ fn atomicsIsLockFreeFn(ctx: *anyopaque, this: Value, args: []const Value) value.
     const sz = @trunc(n);
     return Value.boolVal(sz == 1 or sz == 2 or sz == 4 or sz == 8);
 }
+fn atomicsWaitInterrupted(raw: *anyopaque) bool {
+    const self: *const Interpreter = @ptrCast(@alignCast(raw));
+    if (self.stop_flag) |flag| if (flag.load(.acquire)) return true;
+    if (self.termination_request_flag) |flag| if (flag.load(.acquire)) return true;
+    return false;
+}
+
 fn atomicsWaitFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
@@ -42537,20 +42544,24 @@ fn atomicsWaitFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
     // it to run. Publish a conservative scan range first so a mid-script
     // collection on another thread can root this parked stack (defers run LIFO:
     // reacquire the GIL, then mark unparked).
-    const park_with_gil = self.use_thread_gil and self.gil != null;
-    if (park_with_gil) stack_scan.beginPark();
-    defer if (park_with_gil) stack_scan.endPark();
-    if (park_with_gil) self.gil.?.release();
-    defer if (park_with_gil) self.gil.?.acquire();
-    const outcome = if (vd.ta.kind == .i64)
-        agent.wait(storage, offset, i64, @bitCast(expected_raw), timeout_ns)
-    else
-        agent.wait(storage, offset, i32, @bitCast(@as(u32, @truncate(expected_raw))), timeout_ns);
+    const interrupt = agent.WaitInterrupt{ .ctx = self, .is_interrupted = atomicsWaitInterrupted };
+    const outcome = wait: {
+        const park_with_gil = self.use_thread_gil and self.gil != null;
+        if (park_with_gil) stack_scan.beginPark();
+        defer if (park_with_gil) stack_scan.endPark();
+        if (park_with_gil) self.gil.?.release();
+        defer if (park_with_gil) self.gil.?.acquire();
+        break :wait if (vd.ta.kind == .i64)
+            agent.waitInterruptible(storage, offset, i64, @bitCast(expected_raw), timeout_ns, interrupt)
+        else
+            agent.waitInterruptible(storage, offset, i32, @bitCast(@as(u32, @truncate(expected_raw))), timeout_ns, interrupt);
+    };
     return switch (outcome) {
         .ok => Value.str("ok"),
         .not_equal => Value.str("not-equal"),
         .timed_out => Value.str("timed-out"),
-        .interrupted => Value.str("timed-out"), // plain Atomics.wait has no interrupt source
+        // Construct the exception only after restoring the GIL and GC state.
+        .interrupted => self.throwError("Error", "worker terminated"),
     };
 }
 /// `Atomics.pause(N)` — a microarchitectural pause hint. `N`, if present, must
