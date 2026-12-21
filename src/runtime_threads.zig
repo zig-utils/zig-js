@@ -1435,7 +1435,41 @@ pub fn beginInternalWork(kind: InternalWorkKind) InternalWorkScope {
 
 fn ignoreStartCancellation() void {}
 
-fn spawnImpl(
+/// A constructor that must publish GC roots before starting a thread can
+/// claim the runtime quota first. Preparation failure and OS spawn failure
+/// both retire the same in-flight attempt, exactly once.
+pub fn SpawnReservation(comptime kind: Kind) type {
+    return struct {
+        config: std.Thread.SpawnConfig,
+        active: bool = true,
+
+        pub fn reserve(config: std.Thread.SpawnConfig) error{ThreadQuotaExceeded}!@This() {
+            if (!tryAdmit(kind, config.stack_size)) return error.ThreadQuotaExceeded;
+            return .{ .config = config };
+        }
+
+        pub fn cancel(self: *@This()) void {
+            std.debug.assert(self.active);
+            self.active = false;
+            recordFailure(kind, self.config.stack_size);
+        }
+
+        pub fn start(
+            self: *@This(),
+            cancellation: ?*StartCancellation,
+            comptime function: anytype,
+            args: anytype,
+            comptime cancel_function: anytype,
+            cancel_args: anytype,
+        ) !std.Thread {
+            std.debug.assert(self.active);
+            self.active = false;
+            return spawnAdmitted(kind, self.config, cancellation, function, args, cancel_function, cancel_args);
+        }
+    };
+}
+
+fn spawnAdmitted(
     comptime kind: Kind,
     config: std.Thread.SpawnConfig,
     cancellation: ?*StartCancellation,
@@ -1444,7 +1478,6 @@ fn spawnImpl(
     comptime cancel_function: anytype,
     cancel_args: anytype,
 ) !std.Thread {
-    if (!tryAdmit(kind, config.stack_size)) return error.ThreadQuotaExceeded;
     const Runner = struct {
         fn run(
             call_args: @TypeOf(args),
@@ -1480,7 +1513,8 @@ pub fn spawn(
     comptime function: anytype,
     args: anytype,
 ) !std.Thread {
-    return spawnImpl(kind, config, null, function, args, ignoreStartCancellation, .{});
+    var reservation = try SpawnReservation(kind).reserve(config);
+    return reservation.start(null, function, args, ignoreStartCancellation, .{});
 }
 
 /// Spawn a typed thread whose owner can cancel it while it is queued for its
@@ -1496,7 +1530,8 @@ pub fn spawnCancelable(
     comptime cancel_function: anytype,
     cancel_args: anytype,
 ) !std.Thread {
-    return spawnImpl(kind, config, cancellation, function, args, cancel_function, cancel_args);
+    var reservation = try SpawnReservation(kind).reserve(config);
+    return reservation.start(cancellation, function, args, cancel_function, cancel_args);
 }
 
 test "runtime thread telemetry is coherent across concurrent starts and exits" {
@@ -2560,12 +2595,12 @@ test "runtime scheduler bounds runnable slots and wakes policy waiters" {
 
 test "runtime thread telemetry distinguishes failed and in-flight attempts" {
     const before = snapshot().resource(.module_worker);
-    try std.testing.expect(tryAdmit(.module_worker, std.Thread.SpawnConfig.default_stack_size));
+    var reservation = try SpawnReservation(.module_worker).reserve(.{});
     const pending = snapshot().resource(.module_worker);
     try std.testing.expectEqual(before.attempts + 1, pending.attempts);
     try std.testing.expectEqual(before.in_flight_attempts + 1, pending.in_flight_attempts);
     try std.testing.expectEqual(pending.attempts, pending.starts + pending.spawn_failures + pending.admission_rejections + pending.in_flight_attempts);
-    recordFailure(.module_worker, std.Thread.SpawnConfig.default_stack_size);
+    reservation.cancel();
     const after = snapshot().resource(.module_worker);
     try std.testing.expectEqual(before.in_flight_attempts, after.in_flight_attempts);
     try std.testing.expectEqual(before.spawn_failures + 1, after.spawn_failures);

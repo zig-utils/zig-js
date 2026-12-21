@@ -838,8 +838,9 @@ fn threadCtorFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.Hos
     // must not both pass the live cap or claim the same `next_thread_id`. The
     // API lock serializes this independently of the execution GIL. No JS runs
     // inside, so there is no reentrancy back into the lock.
-    // Release the spinlock `api_lock` BEFORE `spawnCancelable` (`pthread_create`)
+    // Release the spinlock `api_lock` BEFORE starting the OS thread
     // so no spinlock is ever held across OS thread creation.
+    var spawn: runtime_threads.SpawnReservation(.javascript_thread) = undefined;
     const rec = blk: {
         g.lockApi();
         defer g.unlockApi();
@@ -853,6 +854,11 @@ fn threadCtorFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.Hos
         if (g.next_thread_id > 0x7ffe)
             return self.throwError("RangeError", "too many live Threads (or thread-ID space exhausted)");
 
+        // A quota refusal never runs the native cancellation callback. Check
+        // before allocating a permanent record or claiming its ID and roots.
+        spawn = @TypeOf(spawn).reserve(.{ .stack_size = 64 << 20 }) catch
+            return self.throwError("Error", "Thread: could not spawn OS thread");
+        errdefer spawn.cancel();
         const a = ctx.arena();
         try ctx.reserveJsThreadsLocked(1);
         const r = try a.create(ThreadRecord);
@@ -880,23 +886,16 @@ fn threadCtorFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.Hos
         break :blk r;
     };
 
-    const spawned = runtime_threads.spawnCancelable(
-        .javascript_thread,
-        .{ .stack_size = 64 << 20 },
+    const spawned = spawn.start(
         &rec.start_cancellation,
         threadMain,
         .{rec},
         threadStartCanceled,
         .{rec},
     ) catch {
-        g.lockApi();
-        rec.done = true;
-        rec.exited = true;
-        rec.entry_function = Value.undef();
-        rec.entry_args = &.{};
-        if (rec.microtasks) |q| q.deinit();
-        rec.microtasks = null;
-        g.unlockApi();
+        // A peer may already be waiting on this published record. Preserve
+        // its position and signal exit through the normal join protocol.
+        threadSpawnFailed(rec);
         return self.throwError("Error", "Thread: could not spawn OS thread");
     };
     g.lockApi();
@@ -1088,7 +1087,7 @@ fn threadMain(rec: *ThreadRecord) void {
     microtasks.deinit();
 }
 
-fn threadStartCanceled(rec: *ThreadRecord) void {
+fn cancelStartupReservations(rec: *ThreadRecord) void {
     cancelUnusedThreadTransfer(rec);
     if (rec.interpreter_registration) |*reservation| {
         reservation.cancel();
@@ -1098,6 +1097,23 @@ fn threadStartCanceled(rec: *ThreadRecord) void {
     if (rec.microtasks) |q| q.deinit();
     rec.microtasks = null;
     rootThreadResult(rec, Value.undef());
+}
+
+fn threadSpawnFailed(rec: *ThreadRecord) void {
+    cancelStartupReservations(rec);
+    const io = agent.engineIo();
+    rec.join_mutex.lockUncancelable(io);
+    defer rec.join_mutex.unlock(io);
+    // The constructor never returned the wrapper, so no join can be pending.
+    std.debug.assert(rec.pending_joins.items.len == 0);
+    rec.js_obj = null;
+    rec.done = true;
+    rec.exited = true;
+    rec.done_cond.broadcast(io);
+}
+
+fn threadStartCanceled(rec: *ThreadRecord) void {
+    cancelStartupReservations(rec);
     var pending = publishThreadCompletion(rec, false, Value.undef());
     var machine = rec.ctx.interpreter();
     for (pending.items) |*join| join.settlement.cancel(&machine);
@@ -5727,6 +5743,72 @@ test "runtime scheduler one slot hands off finite property waitAsync notificatio
         try std.testing.expect(resources.scheduler.active_slots <= 1);
         try std.testing.expectEqual(resources.scheduler.active_slots, resources.runnableTotal());
     }
+}
+
+test "Thread startup quota rejections leave IDs and constructor reservations untouched" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |gil| {
+        const ctx = try Context.createWith(std.testing.allocator, .{
+            .enable_threads = true,
+            .enable_gc = true,
+            .gil = gil,
+        });
+        defer ctx.destroy();
+        const id = ctx.gil.?.next_thread_id;
+        const records = ctx.js_threads.items.len;
+        const slots = ctx.microtasks.reservations;
+        const registrations = ctx.active_interpreter_reservations;
+        const before = runtime_threads.snapshot().resource(.javascript_thread);
+        {
+            const previous = runtime_threads.setLimits(.javascript_thread, .{ .max_threads = 0 });
+            defer _ = runtime_threads.setLimits(.javascript_thread, previous);
+            const refused = try ctx.evaluate(
+                \\var runs = 0, refused = 0;
+                \\for (let i = 0; i < 16; i++) {
+                \\  try { new Thread(x => runs += x, 1); }
+                \\  catch (e) { if (e.message === "Thread: could not spawn OS thread") refused++; }
+                \\}
+                \\refused;
+            );
+            try std.testing.expectEqual(@as(f64, 16), refused.asNum());
+        }
+        const after = runtime_threads.snapshot().resource(.javascript_thread);
+        try std.testing.expectEqual(before.admission_rejections + 16, after.admission_rejections);
+        try std.testing.expectEqual(before.in_flight_attempts, after.in_flight_attempts);
+        try std.testing.expectEqual(before.admitted_threads, after.admitted_threads);
+        try std.testing.expectEqual(before.admitted_stack_bytes, after.admitted_stack_bytes);
+        try std.testing.expectEqual(slots, ctx.microtasks.reservations);
+        try std.testing.expectEqual(registrations, ctx.active_interpreter_reservations);
+        try std.testing.expectEqual(id, ctx.gil.?.next_thread_id);
+        try std.testing.expectEqual(records, ctx.js_threads.items.len);
+        try std.testing.expectEqual(@as(f64, 42), (try ctx.evaluate("new Thread(x => x + 1, 41).join() + runs")).asNum());
+    }
+}
+
+test "Thread startup OS failure retires published roots and both reservations" {
+    const ctx = try Context.createWith(std.testing.allocator, .{ .enable_threads = true, .enable_gc = true });
+    defer ctx.destroy();
+    const slots = ctx.microtasks.reservations;
+    const registrations = ctx.active_interpreter_reservations;
+    var queue: promise.MicrotaskQueue = .{};
+    var args = [_]Value{Value.num(42)};
+    var rec = ThreadRecord{
+        .id = 1,
+        .gil = ctx.gil.?,
+        .ctx = ctx,
+        .microtasks = &queue,
+        .js_obj = ctx.env.get("Thread").?.asObj(),
+        .entry_function = ctx.env.get("Thread").?,
+        .entry_args = &args,
+        .interpreter_registration = try ctx.prepareActiveInterpreter(),
+    };
+    try ctx.microtasks.prepareTransfer(ctx.gpa, &rec.microtask_transfer);
+    threadSpawnFailed(&rec);
+    try std.testing.expect(threadJoinReadyLocked(&rec));
+    try std.testing.expect(rec.microtasks == null and rec.interpreter_registration == null);
+    try std.testing.expect(rec.js_obj == null and rec.entry_function.isUndefined() and rec.entry_args.len == 0);
+    try std.testing.expectEqual(slots, ctx.microtasks.reservations);
+    try std.testing.expectEqual(registrations, ctx.active_interpreter_reservations);
 }
 
 test "Thread capped admission refuses without consuming IDs and admits after completion" {
