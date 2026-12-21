@@ -1474,6 +1474,17 @@ pub fn main(init: std.process.Init) !void {
             };
             defer ctx.destroy();
 
+            // An explicit optimizer warmup directive requests tier coverage.
+            // Use the same policy as the VM's optimizer tests: keep zig-js's
+            // own hotness thresholds, but allow callback-heavy chunks to
+            // compile. The shell still counts only installed artifacts.
+            if (options.enable_jit and std.mem.startsWith(u8, directive, "//@ requireOptions(") and
+                std.mem.indexOf(u8, directive, "\"--thresholdForOptimizeAfterWarmUp=") != null)
+            {
+                ctx.jit_profitability_gate = false;
+                std.debug.print("        optimizer: explicit warmup requested, profitability gate off\n", .{});
+            }
+
             const case_source = if (require_bytecode) required: {
                 _ = ctx.evaluate(buf.items[0..case_source_offset]) catch |eval_err| {
                     const case_ms = elapsedMs(case_started_ns, nowNs(io));
