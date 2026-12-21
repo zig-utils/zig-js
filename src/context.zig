@@ -8417,6 +8417,16 @@ pub const Context = struct {
         return rec.exited;
     }
 
+    /// Keepalive must see children added by a Thread while its parent is
+    /// running. Only the arena-owned record survives a registry resize. Take
+    /// the bounds check and pointer together, then park without the API lock.
+    fn keepaliveThreadAt(self: *Context, index: usize) ?*jsthread.ThreadRecord {
+        const g = self.gil.?;
+        g.lockApi();
+        defer g.unlockApi();
+        return if (index < self.js_threads.items.len) self.js_threads.items[index] else null;
+    }
+
     pub fn lockActiveInterpreters(self: *Context) void {
         while (self.active_interp_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
         // The parallel tracer takes this lock before walking the interpreter
@@ -10940,8 +10950,7 @@ pub const Context = struct {
                 agent.interruptWaiters();
             }
             var i: usize = 0;
-            while (i < self.js_threads.items.len) : (i += 1) {
-                const rec = self.js_threads.items[i];
+            while (self.keepaliveThreadAt(i)) |rec| : (i += 1) {
                 if (self.parallel_js) {
                     const io = agent.engineIo();
                     // A child may already be exited by the time teardown reaches
@@ -25656,6 +25665,30 @@ test "memory model: spawned thread drains its FIFO microtasks before completion"
         \\mmMicrotaskThread.join().join(",")
     );
     try std.testing.expectEqualStrings("body,first,nested,second", result.asStr());
+}
+
+test "parallel_js: Thread keepalive follows nested starts across registry growth" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const ctx = try Context.createWith(std.testing.allocator, .{ .enable_threads = true, .enable_gc = true });
+    defer ctx.destroy();
+    const capacity = ctx.js_threads.capacity;
+    // Release the parents at the host boundary. No explicit join should
+    // order the host's first registry lookup after the nested appends.
+    _ = try ctx.evaluate(
+        \\var gate = { n: 0, go: 0 };
+        \\function child() { Atomics.add(gate, "n", 1); }
+        \\function parent() {
+        \\  while (!Atomics.load(gate, "go")) Atomics.wait(gate, "go", 0, 2);
+        \\  for (let i = 0; i < 10; i++) new Thread(child);
+        \\}
+        \\for (let i = 0; i < 4; i++) new Thread(parent);
+        \\Atomics.store(gate, "go", 1);
+        \\Atomics.notify(gate, "go");
+    );
+    try std.testing.expect(ctx.js_threads.capacity > capacity);
+    try std.testing.expectEqual(@as(usize, 45), ctx.js_threads.items.len);
+    for (ctx.js_threads.items) |rec| try std.testing.expect(Context.threadRecordExited(rec));
+    try std.testing.expectEqual(@as(f64, 40), (try ctx.evaluate("Atomics.load(gate, 'n')")).asNum());
 }
 
 test "Thread API reserves thread record capacity chunks" {
