@@ -22232,6 +22232,18 @@ test "String.prototype.trim strips the full WhiteSpace + LineTerminator set" {
     try expectEvalStr("abc", "'abc\\u00A0\\u3000\\u2028'.trimEnd()");
 }
 
+test "Array.prototype.splice respects non-extensible dense arrays (#1288)" {
+    try expectEvalStr("TypeError:1,2|TypeError:1,2|TypeError:1,8|1:9,2|1:2",
+        \\function probe(start, del, items) {
+        \\    var a = Object.preventExtensions([1, 2]);
+        \\    try { return a.splice(start, del, ...items) + ":" + a; }
+        \\    catch (e) { return e.name + ":" + a; }
+        \\}
+        \\[probe(0, 0, [9]), probe(2, 0, [9]), probe(1, 1, [8, 9]),
+        \\ probe(0, 1, [9]), probe(0, 1, [])].join("|")
+    );
+}
+
 test "Array.prototype.concat honors Symbol.isConcatSpreadable" {
     // A real array spreads; a plain object is appended whole.
     try expectEvalStr("1,2,3,4", "[1, 2].concat([3, 4]).join(',')");

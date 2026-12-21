@@ -6064,10 +6064,13 @@ pub const Object = struct {
         defer self.unlockElements(elements_locked_44);
         const cur_len = self.elementsItems().len;
         if (self.holesMap() != null or self.arrayLengthFloor() > cur_len) return false;
-        for (inserts) |v| gcBarrier(self, v);
-        if (inserts.len != 0) self.indexed_own_seen.store(true, .release);
         const clamped_start = @min(start, cur_len);
         const actual_delete = @min(delete_count, cur_len - clamped_start);
+        // Array.prototype.splice must perform each Set in order. An overwrite
+        // can succeed before adding the first new index throws.
+        if (inserts.len > actual_delete and !self.isExtensible()) return false;
+        for (inserts) |v| gcBarrier(self, v);
+        if (inserts.len != 0) self.indexed_own_seen.store(true, .release);
         if (actual_delete != 0 or inserts.len != 0) {
             const elements = try self.ensureElementsList(arena);
             const alloc = self.elementsAllocator(arena);
