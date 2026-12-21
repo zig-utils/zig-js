@@ -22222,6 +22222,20 @@ pub const Interpreter = struct {
         return self.tempRoot(roots + 1 + index, arg(args, index));
     }
 
+    // pushArrayMethodOperands publishes the receiver followed by the arguments.
+    // Borrow the relocated values only for the callback-free packed edit.
+    fn arrayMethodArguments(self: *Interpreter, roots: usize, args: []const Value) []const Value {
+        if (self.gc == null) return args;
+        return self.gc_temp_roots.items[roots + 1 ..][0..args.len];
+    }
+
+    fn tryPackedArrayEdit(self: *Interpreter, o: *value.Object, len: usize, start: usize, del: usize, inserts: []const Value) EvalError!?Value {
+        // The contiguous-array guard excludes all indexed descriptors and
+        // non-writable length. Check storage and growth under the element lock.
+        if (!self.canExposeContiguousArray(o)) return null;
+        return o.editPackedDenseElements(self.arena, len, start, del, inserts);
+    }
+
     inline fn arrayMethodReceiver(self: *Interpreter, callback_roots: ?usize, operand_roots: ?usize, fallback: Value) Value {
         if (callback_roots) |roots| return self.tempRoot(roots, fallback);
         if (operand_roots) |roots| return self.tempRoot(roots, fallback);
@@ -22379,6 +22393,8 @@ pub const Interpreter = struct {
                 try self.arraySetLengthThrowing(self.tempRoot(roots, receiver).asObj(), 0);
                 return Value.undef();
             }
+            if (try self.tryPackedArrayEdit(self.tempRoot(roots, receiver).asObj(), ilen, 0, 1, &.{})) |first|
+                return first;
             const first = try self.getProperty(self.tempRoot(roots, receiver), "0"); // fires accessor on a hole
             const first_root = try self.pushTempRoot(first);
             defer self.restoreTempRoots(first_root);
@@ -22419,6 +22435,9 @@ pub const Interpreter = struct {
             if (args.len > 0 and len > max_safe_len - args.len)
                 return self.throwError("TypeError", "unshift would exceed the maximum array length 2**53-1");
             if (args.len > 0) {
+                const inserts = self.arrayMethodArguments(roots, args);
+                if (try self.tryPackedArrayEdit(self.tempRoot(roots, receiver).asObj(), len, 0, 0, inserts) != null)
+                    return Value.num(@floatFromInt(len + args.len));
                 // Shift each existing element up by argCount (high to low, via
                 // [[Get]]/[[Set]]/[[Delete]] so holes move and inherited accessors
                 // fire), then place the new arguments at the front.
@@ -23210,22 +23229,9 @@ pub const Interpreter = struct {
                 }
             }
             try self.arraySetLengthThrowing(self.tempRoot(removed_root, removed).asObj(), del);
-            var inline_inserts: [8]Value = undefined;
-            const insert_tmp = gc_mod.temporaryAllocator(self.arena);
-            const heap_inserts: ?[]Value = if (item_count > inline_inserts.len) try insert_tmp.alloc(Value, item_count) else null;
-            defer if (heap_inserts) |buf| insert_tmp.free(buf);
-            const dense_inserts = if (heap_inserts) |buf| buf else inline_inserts[0..item_count];
-            for (dense_inserts, 0..) |*insert, index|
-                insert.* = self.arrayMethodArgument(roots, args, index + 2);
-            // Dense fast path: an ordinary array with no holes/accessors/sparse
-            // tail can splice its contiguous value store directly.
-            const dense_receiver = self.tempRoot(roots, receiver).asObj();
-            if (dense_receiver.is_array and arrayLenWritable(dense_receiver) and dense_receiver.accessorsMap() == null and dense_receiver.attrsMap() == null and
-                !dense_receiver.has_indexed_property.load(.monotonic) and self.arrayProtoChainCleanForIndexedSet(dense_receiver) and
-                try dense_receiver.splicePackedDenseElements(self.arena, start, del, dense_inserts))
-            {
+            const inserts = self.arrayMethodArguments(roots, args)[args.len - item_count ..];
+            if (try self.tryPackedArrayEdit(self.tempRoot(roots, receiver).asObj(), len, start, del, inserts) != null)
                 return self.tempRoot(removed_root, removed);
-            }
             // Generic Array.prototype.splice: shift the tail through [[Get]]/[[Set]]/
             // [[Delete]] (so holes move and an array-like `this` is updated), then
             // SetLength. Honour deletion failures (non-configurable) with a throw.

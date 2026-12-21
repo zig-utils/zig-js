@@ -6060,24 +6060,44 @@ pub const Object = struct {
         delete_count: usize,
         inserts: []const Value,
     ) std.mem.Allocator.Error!bool {
+        return try self.editPackedDenseElements(arena, null, start, delete_count, inserts) != null;
+    }
+
+    /// Null requests the observable algorithm. On success return the first
+    /// removed value (undefined for insertion) so shift reads and removes the
+    /// same slot under one element lock.
+    pub fn editPackedDenseElements(
+        self: *Object,
+        arena: std.mem.Allocator,
+        expected_len: ?usize,
+        requested_start: usize,
+        requested_delete: usize,
+        inserts: []const Value,
+    ) std.mem.Allocator.Error!?Value {
         const elements_locked_44 = self.lockElements();
         defer self.unlockElements(elements_locked_44);
         const cur_len = self.elementsItems().len;
-        if (self.holesMap() != null or self.arrayLengthFloor() > cur_len) return false;
-        const clamped_start = @min(start, cur_len);
-        const actual_delete = @min(delete_count, cur_len - clamped_start);
+        // Argument coercion, species construction or a peer may have resized
+        // the receiver since LengthOfArrayLike. Never clamp to a different tail.
+        if (expected_len) |len| if (len != cur_len) return null;
+        if (self.holesMap() != null or self.arrayLengthFloor() > cur_len) return null;
+        const start = @min(requested_start, cur_len);
+        const delete_count = @min(requested_delete, cur_len - start);
         // Array.prototype.splice must perform each Set in order. An overwrite
         // can succeed before adding the first new index throws.
-        if (inserts.len > actual_delete and !self.isExtensible()) return false;
+        if (inserts.len > delete_count and !self.isExtensible()) return null;
+        const new_len = std.math.add(usize, cur_len - delete_count, inserts.len) catch return null;
+        if (new_len > std.math.maxInt(u32)) return null;
+        if (delete_count == 0 and inserts.len == 0) return Value.undef();
+
+        const elements = try self.ensureElementsList(arena);
+        try elements.ensureTotalCapacity(self.elementsAllocator(arena), new_len);
+        const first = if (delete_count != 0) elements.items[start] else Value.undef();
         for (inserts) |v| gcBarrier(self, v);
+        elements.replaceRangeAssumeCapacity(start, delete_count, inserts);
         if (inserts.len != 0) self.indexed_own_seen.store(true, .release);
-        if (actual_delete != 0 or inserts.len != 0) {
-            const elements = try self.ensureElementsList(arena);
-            const alloc = self.elementsAllocator(arena);
-            try elements.replaceRange(alloc, clamped_start, actual_delete, inserts);
-        }
         if (self.coldState()) |cold| cold.array_len = 0;
-        return true;
+        return first;
     }
 
     pub fn resetSlotsForRebuild(self: *Object) void {

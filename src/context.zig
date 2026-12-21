@@ -22232,6 +22232,40 @@ test "String.prototype.trim strips the full WhiteSpace + LineTerminator set" {
     try expectEvalStr("abc", "'abc\\u00A0\\u3000\\u2028'.trimEnd()");
 }
 
+test "packed array edits preserve splice length across argument coercion" {
+    try expectEvalStr("2|1,8,3|1|9,,|3",
+        \\var a = [1, 2, 3], b = [1, 2, 3];
+        \\var x = a.splice({valueOf() { a.push(4); return 1; }}, 1, 8);
+        \\var y = b.splice({valueOf() { b.length = 1; return 0; }}, 1, 9);
+        \\[x, a, y, b, b.length].join("|")
+    );
+}
+
+test "packed array edits preserve identity, holes and inherited index operations" {
+    try expectEvalStr("true|10|0,1,2,3,4,5,6,7,8,9|1|7,3|1|2|TypeError|2|3|9,1,",
+        \\var obj = {}, a = [obj, 9];
+        \\var first = a.shift(), size = a.unshift(0,1,2,3,4,5,6,7,8);
+        \\var holey = [1,,3], p = Object.create(Array.prototype);
+        \\p[1] = 7;
+        \\Object.setPrototypeOf(holey, p);
+        \\var head = holey.shift();
+        \\var fixed = Object.preventExtensions([1,2]), item = fixed.shift(), err;
+        \\try { fixed.unshift(8); } catch (e) { err = e.name; }
+        \\var b = [1,2], proto = Object.create(Array.prototype), log = "";
+        \\Object.defineProperty(proto, "2", {set(v) { log += v; }});
+        \\Object.setPrototypeOf(b, proto);
+        \\var n = b.unshift(9);
+        \\[first === obj, size, a, head, holey, item, fixed, err, log, n, b].join("|")
+    );
+}
+
+test "packed array edits retain a young object across a moving collection" {
+    try expectProxyMetadataMoving(
+        "var input = [7];",
+        "(function(){input.unshift(proxySubject);proxyMovingLoop(20000);return input.shift()===proxySubject&&input.length===1&&input[0]===7;})()",
+    );
+}
+
 test "Array.prototype.splice respects non-extensible dense arrays (#1288)" {
     try expectEvalStr("TypeError:1,2|TypeError:1,2|TypeError:1,8|1:9,2|1:2",
         \\function probe(start, del, items) {
@@ -44137,6 +44171,57 @@ test "parallel_gc (M3 GIL-removal bring-up): shared closure upvalue mutated in p
     const final = try ctx.evaluate("shared.bump()");
     try std.testing.expect(final.isNumber());
     try std.testing.expect(final.asNum() >= 1 and final.asNum() <= nthreads * per + 1);
+}
+
+test "packed array edits remove distinct heads under contention" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{ .enable_gc = true, .parallel_gc = true });
+    defer ctx.destroy();
+    const saved = gc_mod.setActiveHeap(ctx.gc);
+    defer _ = gc_mod.setActiveHeap(saved);
+    const shared = try gc_mod.allocObj(ctx.arena());
+    shared.* = .{ .is_array = true };
+    const count = 256;
+    for (0..count - 1) |i| try shared.appendElement(ctx.arena(), Value.num(@floatFromInt(i)));
+    // The public Zig helper clamps its range to the live array. The JS
+    // algorithm must instead decline a stale LengthOfArrayLike snapshot.
+    try std.testing.expect(try shared.splicePackedDenseElements(ctx.arena(), count + 1, 2, &.{Value.num(count - 1)}));
+    try std.testing.expect(try shared.editPackedDenseElements(ctx.arena(), count - 1, 0, 1, &.{}) == null);
+    try std.testing.expectEqual(@as(usize, count), shared.arrayLength());
+
+    const Worker = struct {
+        arr: *value.Object,
+        arena: std.mem.Allocator,
+        seen: [count]bool = @splat(false),
+        failed: bool = false,
+
+        fn run(worker: *@This()) void {
+            while (true) {
+                const len = worker.arr.arrayLength();
+                if (len == 0) return;
+                // A peer can win between the snapshot and the locked edit.
+                const first = worker.arr.editPackedDenseElements(worker.arena, len, 0, 1, &.{}) catch {
+                    worker.failed = true;
+                    return;
+                } orelse {
+                    if (worker.arr.arrayLength() < len) continue;
+                    worker.failed = true;
+                    return;
+                };
+                const index: usize = @intFromFloat(first.asNum());
+                if (worker.seen[index]) worker.failed = true;
+                worker.seen[index] = true;
+            }
+        }
+    };
+    var left = Worker{ .arr = shared, .arena = ctx.arena() };
+    var right = left;
+    const peer = try std.Thread.spawn(.{}, Worker.run, .{&left});
+    right.run();
+    peer.join();
+    try std.testing.expect(!left.failed and !right.failed);
+    for (left.seen, right.seen) |a, b| try std.testing.expect(a != b);
+    try std.testing.expectEqual(@as(usize, 0), shared.arrayLength());
 }
 
 test "parallel_gc (M3 GIL-removal bring-up): contended parallel appends to a shared array lose nothing" {
