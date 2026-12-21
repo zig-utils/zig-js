@@ -1253,7 +1253,7 @@ fn finishThreadJoinSettlement(rec: *ThreadRecord) void {
 }
 
 fn threadJoinReadyLocked(rec: *const ThreadRecord) bool {
-    // Synchronous join is a thread-lifetime boundary, not merely a result
+    // Blocking join is a thread-lifetime boundary, not merely a result
     // publication boundary. In particular, Context collection must not run
     // while the worker still owns an active interpreter or native stack.
     return rec.done and rec.joins_settled and rec.exited;
@@ -1654,25 +1654,25 @@ fn markThreadExited(rec: *ThreadRecord) void {
     rec.join_mutex.unlock(io);
 }
 
-/// `Thread.prototype.join()` — park (GIL released) until the thread's fn has
-/// returned, its queues have drained, and its interpreter/native stack have
-/// left the realm; return its value or rethrow its exception object.
+/// `Thread.prototype.join()` returns the published value or rethrows the
+/// original exception. Blocking callers also wait for native cleanup (#839).
 fn threadJoinFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx_ptr));
     const rec = recordOf(self, this) orelse return self.throwError("TypeError", "Thread.prototype.join called on incompatible receiver");
     if (rec == currentThreadRecord(self)) return self.throwError("Error", "Thread cannot join itself");
-    // The gate guards the BLOCK, not the call: joining a finished thread is
-    // always allowed.
+    // PR-249 §5.1 F5 tests the published phase before the G11 blocking
+    // gate. An asyncJoin reaction can already observe that result while
+    // the finisher is still retiring its interpreter and native stack.
     const io = agent.engineIo();
     rec.join_mutex.lockUncancelable(io);
-    if (!threadJoinReadyLocked(rec) and !self.main_can_block) {
+    if (!rec.done and !self.main_can_block) {
         rec.join_mutex.unlock(io);
         return self.throwError("TypeError", "Thread.prototype.join cannot block the current thread");
     }
     var join_mutex_locked = true;
     errdefer if (join_mutex_locked) rec.join_mutex.unlock(io);
-    while (!threadJoinReadyLocked(rec)) try parkPumpThreadJoin(self, rec);
+    while (self.main_can_block and !threadJoinReadyLocked(rec)) try parkPumpThreadJoin(self, rec);
     const threw = rec.threw;
     rec.join_mutex.unlock(io);
     join_mutex_locked = false;
@@ -1689,6 +1689,41 @@ fn threadJoinFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.Hos
         return error.Throw;
     }
     return result;
+}
+
+test "Thread nonblocking join observes published results before native exit" {
+    const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{
+        .enable_threads = true,
+        .enable_gc = true,
+        .parallel_gc = true,
+        .parallel_js = true,
+        .main_can_block = false,
+    });
+    defer ctx.destroy();
+    var machine = ctx.interpreter();
+    defer machine.deinit();
+    const token = Value.obj(ctx.global_object);
+    for ([_]bool{ false, true }) |threw| {
+        var rec = ThreadRecord{ .id = 1, .gil = ctx.gil.?, .ctx = ctx };
+        const wrapper = Value.obj(try makeWrapper(ctx, &rec));
+        try std.testing.expectError(error.Throw, threadJoinFn(&machine, wrapper, &.{}));
+        try std.testing.expectEqualStrings("TypeError", machine.exception.asObj().errorName());
+        machine.exception = Value.undef();
+
+        // Pin the gap between publication and markThreadExited without
+        // racing a short-lived OS thread. A blocking join still cannot pass.
+        const pending = publishThreadCompletion(&rec, threw, token);
+        try std.testing.expectEqual(@as(usize, 0), pending.items.len);
+        try std.testing.expect(!threadJoinReadyLocked(&rec));
+        if (threw) {
+            try std.testing.expectError(error.Throw, threadJoinFn(&machine, wrapper, &.{}));
+            try std.testing.expectEqual(token.asObj(), machine.exception.asObj());
+        } else {
+            const result = try threadJoinFn(&machine, wrapper, &.{});
+            try std.testing.expectEqual(token.asObj(), result.asObj());
+        }
+        try std.testing.expect(!rec.exited);
+    }
 }
 
 fn threadIdGetter(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
