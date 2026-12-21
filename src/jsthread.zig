@@ -1055,7 +1055,7 @@ fn threadMain(rec: *ThreadRecord) void {
     var pending_joins = publishThreadCompletion(rec, threw, threadResult(rec));
     defer {
         finishThreadJoinSettlement(rec);
-        pending_joins.deinit(rec.ctx.arena());
+        pending_joins.deinit(rec.ctx.gpa);
     }
     // `rec.result` and `rec.settling_joins` remain the authoritative precise
     // roots. Reload each result after earlier settlements may have moved it.
@@ -1103,7 +1103,7 @@ fn threadStartCanceled(rec: *ThreadRecord) void {
     for (pending.items) |*join| join.settlement.cancel(&machine);
     machine.deinit();
     finishThreadJoinSettlement(rec);
-    pending.deinit(rec.ctx.arena());
+    pending.deinit(rec.ctx.gpa);
     markThreadExited(rec);
 }
 
@@ -1230,10 +1230,12 @@ fn appendPreparedJoinLocked(rec: *ThreadRecord, self: *Interpreter, wrapper: *va
     var settlement = try promise.PreparedSettlement.prepare(self, queue);
     errdefer settlement.cancel(self);
     gc_mod.barrierValue(Value.obj(wrapper));
-    try appendPendingJoinLocked(rec, self.arena, .{ .promise = wrapper, .settlement = settlement });
+    // The joining interpreter can exit before this record settles. The
+    // Context owns the backing until finishThreadJoinSettlement drops its root.
+    try appendPendingJoinLocked(rec, rec.ctx.gpa, .{ .promise = wrapper, .settlement = settlement });
 }
 
-fn appendPendingJoinLocked(rec: *ThreadRecord, arena: std.mem.Allocator, pending: PendingJoin) !void {
+fn appendPendingJoinLocked(rec: *ThreadRecord, allocator: std.mem.Allocator, pending: PendingJoin) !void {
     const spare = rec.pending_joins.capacity - rec.pending_joins.items.len;
     if (spare == 0) {
         // The parallel tracer takes `join_mutex` to find pending promise roots.
@@ -1241,7 +1243,7 @@ fn appendPendingJoinLocked(rec: *ThreadRecord, arena: std.mem.Allocator, pending
         // collect back into it.
         gc_runtime.enterTraceSensitiveLock();
         defer gc_runtime.leaveTraceSensitiveLock();
-        try rec.pending_joins.ensureTotalCapacity(arena, rec.pending_joins.items.len + pending_join_reserve_granularity);
+        try rec.pending_joins.ensureTotalCapacity(allocator, rec.pending_joins.items.len + pending_join_reserve_granularity);
     }
     rec.pending_joins.appendAssumeCapacity(pending);
 }
@@ -1540,6 +1542,26 @@ test "Thread startup entry roots retain and relocate the callable and arguments 
     try std.testing.expect(record.entry_function.isUndefined() and record.entry_args.len == 0);
     heap.collect();
     try std.testing.expectEqual(baseline, heap.live_cells);
+}
+
+test "Thread asyncJoin pending storage stays out of the shared execution arena" {
+    const ctx = try Context.createWith(std.testing.allocator, .{ .enable_gc = true, .enable_threads = true });
+    defer ctx.destroy();
+    var machine = ctx.interpreter();
+    defer machine.deinit();
+    var record = ThreadRecord{ .id = 1, .gil = ctx.gil.?, .ctx = ctx };
+    const wrapper = try promise.newPromise(&machine);
+    const before = ctx.arena_state.queryUsed();
+    // Cross the local chunk cutoff and several capacity boundaries. Pending
+    // joins are read by the collector until the settlement snapshot retires.
+    for (0..512) |_| try appendPreparedJoinLocked(&record, &machine, wrapper, &ctx.microtasks);
+    var snapshot = publishThreadCompletion(&record, false, Value.undef());
+    const added = ctx.arena_state.queryUsed() - before;
+    for (snapshot.items) |*pending| pending.settlement.cancel(&machine);
+    finishThreadJoinSettlement(&record);
+    snapshot.deinit(ctx.gpa);
+    try std.testing.expectEqual(@as(usize, 0), ctx.microtasks.reservations);
+    try std.testing.expectEqual(@as(usize, 0), added);
 }
 
 test "Thread asyncJoin pending growth and synchronous join settlement gate" {
