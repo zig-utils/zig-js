@@ -49,6 +49,7 @@ pub const ThreadRecord = struct {
     /// Precisely rooted before spawn and through the body call. An OS thread
     /// waiting to register its interpreter has no scanned argument stack yet.
     entry_function: Value = Value.undef(),
+    /// Owned by ctx.gpa until the first result replaces these startup roots.
     entry_args: []Value = &.{},
     /// Guards completion state independently from the context GIL. Shipping
     /// GIL-mode joiners still release the GIL while parked, but `parallel_js`
@@ -861,11 +862,13 @@ fn threadCtorFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.Hos
         errdefer spawn.cancel();
         const a = ctx.arena();
         try ctx.reserveJsThreadsLocked(1);
+        const entry_args = try ctx.gpa.dupe(Value, args[1..]);
+        errdefer ctx.gpa.free(entry_args);
         const r = try a.create(ThreadRecord);
         r.* = .{ .id = g.next_thread_id, .gil = g, .ctx = ctx };
         r.js_obj = makeWrapper(ctx, r) catch return error.OutOfMemory;
         r.entry_function = fn_v;
-        r.entry_args = try a.dupe(Value, if (args.len > 1) args[1..] else &.{});
+        r.entry_args = entry_args;
         r.microtasks = try a.create(promise.MicrotaskQueue);
         r.microtasks.?.* = .{};
         r.interpreter_registration = try ctx.prepareActiveInterpreter();
@@ -1164,11 +1167,15 @@ fn rootThreadResult(rec: *ThreadRecord, result: Value) void {
     gc_mod.barrierValue(result);
     const io = agent.engineIo();
     rec.join_mutex.lockUncancelable(io);
-    defer rec.join_mutex.unlock(io);
     std.debug.assert(!rec.done);
     rec.result = result;
     rec.entry_function = Value.undef();
+    // The parallel tracer borrows the slice under this same mutex. Detach
+    // before freeing it, including when a checkpoint replaces a first result.
+    const args = rec.entry_args;
     rec.entry_args = &.{};
+    rec.join_mutex.unlock(io);
+    rec.ctx.gpa.free(args);
 }
 
 fn threadResult(rec: *ThreadRecord) Value {
@@ -1536,9 +1543,8 @@ test "Thread startup entry roots retain and relocate the callable and arguments 
     const argument = try gc_mod.allocObj(ctx.arena());
     try function.setOwn(ctx.arena(), ctx.root_shape, "captured", Value.obj(captured));
     try argument.setOwn(ctx.arena(), ctx.root_shape, "marker", Value.num(887));
-    var args = [_]Value{Value.obj(argument)};
     record.entry_function = Value.obj(function);
-    record.entry_args = &args;
+    record.entry_args = try ctx.gpa.dupe(Value, &.{Value.obj(argument)});
     heap.collect();
     try std.testing.expectEqual(baseline + 3, heap.live_cells);
     try std.testing.expectEqual(@as(f64, 887), record.entry_args[0].asObj().getOwn("marker").?.asNum());
@@ -5745,6 +5751,50 @@ test "runtime scheduler one slot hands off finite property waitAsync notificatio
     }
 }
 
+test "Thread startup argument copy OOM releases runtime quota before retry" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const ctx = try Context.createWith(std.testing.allocator, .{ .enable_threads = true, .enable_gc = true });
+    defer ctx.destroy();
+    const previous = runtime_threads.setLimits(.javascript_thread, .{ .max_threads = 1 });
+    defer _ = runtime_threads.setLimits(.javascript_thread, previous);
+    const before = runtime_threads.snapshot().resource(.javascript_thread);
+    const id = ctx.gil.?.next_thread_id;
+    const records = ctx.js_threads.items.len;
+    // Ensure the first backing allocation is the argument copy.
+    {
+        ctx.gil.?.lockApi();
+        defer ctx.gil.?.unlockApi();
+        try ctx.reserveJsThreadsLocked(1);
+    }
+    {
+        var machine = ctx.interpreter();
+        defer machine.deinit();
+        machine.active_native = ctx.env.get("Thread").?.asObj();
+        machine.new_target = Value.obj(machine.active_native.?);
+        const saved = ctx.gpa;
+        var exhausted = std.testing.FailingAllocator.init(saved, .{ .fail_index = 0, .resize_fail_index = 0 });
+        ctx.gpa = exhausted.allocator();
+        defer ctx.gpa = saved;
+        try std.testing.expectError(error.OutOfMemory, threadCtorFn(&machine, Value.undef(), &.{
+            ctx.env.get("isFinite").?, Value.num(42),
+        }));
+        try std.testing.expect(exhausted.has_induced_failure);
+    }
+    const after = runtime_threads.snapshot().resource(.javascript_thread);
+    try std.testing.expectEqual(before.spawn_failures + 1, after.spawn_failures);
+    try std.testing.expectEqual(before.admitted_threads, after.admitted_threads);
+    try std.testing.expectEqual(before.admitted_stack_bytes, after.admitted_stack_bytes);
+    try std.testing.expectEqual(before.in_flight_attempts, after.in_flight_attempts);
+    try std.testing.expectEqual(id, ctx.gil.?.next_thread_id);
+    try std.testing.expectEqual(records, ctx.js_threads.items.len);
+    const result = try ctx.evaluate(
+        \\const token = { value: 42 };
+        \\const savedArgs = new Thread(function () { return arguments; }, token, 9).join();
+        \\savedArgs.length === 2 && savedArgs[0] === token && savedArgs[1] === 9;
+    );
+    try std.testing.expect(result.asBool());
+}
+
 test "Thread startup quota rejections leave IDs and constructor reservations untouched" {
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     for ([_]bool{ false, true }) |gil| {
@@ -5791,7 +5841,6 @@ test "Thread startup OS failure retires published roots and both reservations" {
     const slots = ctx.microtasks.reservations;
     const registrations = ctx.active_interpreter_reservations;
     var queue: promise.MicrotaskQueue = .{};
-    var args = [_]Value{Value.num(42)};
     var rec = ThreadRecord{
         .id = 1,
         .gil = ctx.gil.?,
@@ -5799,7 +5848,7 @@ test "Thread startup OS failure retires published roots and both reservations" {
         .microtasks = &queue,
         .js_obj = ctx.env.get("Thread").?.asObj(),
         .entry_function = ctx.env.get("Thread").?,
-        .entry_args = &args,
+        .entry_args = try ctx.gpa.dupe(Value, &.{Value.num(42)}),
         .interpreter_registration = try ctx.prepareActiveInterpreter(),
     };
     try ctx.microtasks.prepareTransfer(ctx.gpa, &rec.microtask_transfer);
