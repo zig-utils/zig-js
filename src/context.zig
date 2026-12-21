@@ -20118,6 +20118,27 @@ test "Math.f16round rounds to binary16" {
     try std.testing.expectEqual(@as(f64, 1.3369140625), (try evalIn("Math.f16round(1.337)")).asNum());
 }
 
+test "Number::exponentiate handles NaN exponents in both tiers (#1287)" {
+    for ([_]interp.BytecodeExecutionMode{ .tree_walker, .required }) |mode| {
+        const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{
+            .enable_jit = false,
+            .bytecode_execution_mode = mode,
+        });
+        defer ctx.destroy();
+        const result = try ctx.evaluate(
+            \\function power(x) {
+            \\    var one = 1;
+            \\    one **= x;
+            \\    return Number.isNaN(1 ** x) && Number.isNaN(one) &&
+            \\        Number.isNaN(1 ** "z") && Number.isNaN((-1) ** Infinity) &&
+            \\        NaN ** 0 === 1 && 2 ** 3 === 8;
+            \\}
+            \\power(NaN)
+        );
+        try std.testing.expect(result.asBool());
+    }
+}
+
 test "Math: signed-zero, pow/hypot edge cases, prototype + toStringTag" {
     // max prefers +0, min prefers -0.
     try std.testing.expect((try evalIn("1 / Math.max(-0, 0)")).asNum() == std.math.inf(f64));

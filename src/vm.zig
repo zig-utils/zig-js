@@ -18,6 +18,7 @@ const gc_mod = @import("gc.zig");
 const gc_relocation = @import("gc_relocation.zig");
 const ast = @import("ast.zig");
 const bc = @import("bytecode.zig");
+const builtins = @import("builtins.zig");
 const value = @import("value.zig");
 const interp = @import("interpreter.zig");
 const promise = @import("promise.zig");
@@ -1017,10 +1018,7 @@ inline fn quickNumberBinary(op: bc.Op, lhs: Value, rhs: Value) ?Value {
         .mul => Value.num(a * b),
         .div => Value.num(a / b),
         .mod => Value.num(numberRemainder(a, b)),
-        .pow => if (std.math.isInf(b) and @abs(a) == 1)
-            Value.num(std.math.nan(f64))
-        else
-            Value.num(std.math.pow(f64, a, b)),
+        .pow => Value.num(builtins.operationMathPow(a, b)),
         .lt => Value.boolVal(a < b),
         .le => Value.boolVal(a <= b),
         .gt => Value.boolVal(a > b),
