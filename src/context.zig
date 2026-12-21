@@ -25499,6 +25499,41 @@ test "Thread asyncJoin retains throwing getter identity through reentrant late j
     }
 }
 
+test "Thread asyncJoin then getter publishes waitAsync to the host queue" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |gil| {
+        const ctx = try Context.createWith(std.testing.allocator, .{
+            .enable_threads = true,
+            .enable_gc = true,
+            .gil = gil,
+        });
+        defer ctx.destroy();
+        // Hold completion until asyncJoin has reserved its host slot. The
+        // getter runs on the finisher after its local settlement checkpoint.
+        _ = try ctx.evaluate(
+            \\var gate = { go: 0 }, view = new Int32Array(new SharedArrayBuffer(4));
+            \\var notified = 0, delivered = 0, joined = 0;
+            \\var result = { get then() {
+            \\  const waiter = Atomics.waitAsync(view, 0, 0, 2000);
+            \\  waiter.value.then(v => { delivered += v === "ok" ? 1 : 100; });
+            \\  notified += Atomics.notify(view, 0);
+            \\} };
+            \\var t = new Thread(function() {
+            \\  while (!Atomics.load(gate, "go")) Atomics.wait(gate, "go", 0, 1000);
+            \\  return result;
+            \\});
+            \\t.asyncJoin().then(v => { joined += v === result ? 1 : 100; });
+            \\Atomics.store(gate, "go", 1);
+            \\Atomics.notify(gate, "go");
+            \\t.join();
+        );
+        try std.testing.expectEqual(@as(usize, 0), ctx.microtasks.reservations);
+        try std.testing.expectEqual(@as(usize, 0), ctx.async_waiters.items.len);
+        const ok = try ctx.evaluate("notified === 1 && delivered === 1 && joined === 1");
+        try std.testing.expect(ok.asBool());
+    }
+}
+
 test "Thread asyncJoin of a completed thenable retains the calling worker queue" {
     for ([_]bool{ false, true }) |gil| {
         const ctx = try Context.createWith(std.testing.allocator, .{ .enable_threads = true, .gil = gil });

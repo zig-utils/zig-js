@@ -4431,6 +4431,9 @@ pub const Interpreter = struct {
     /// token in the waiter table; `settleAsyncWaiters` resolves entries as
     /// their tickets settle.
     async_waiters: ?*std.ArrayListUnmanaged(AsyncWaiterEntry) = null,
+    /// After a Thread finishes its last local checkpoint, callbacks during
+    /// asyncJoin settlement and the final flush must reserve on the host.
+    async_waiter_exit_queue: ?*promise.MicrotaskQueue = null,
     /// A harvested waiter stays a precise root until its prepared primitive
     /// completion commits. It has left the shared list, but not this owner.
     async_waiter_completion: ?AsyncWaiterEntry = null,
@@ -14007,12 +14010,13 @@ pub const Interpreter = struct {
     }
 
     fn enqueueAsyncWaiter(self: *Interpreter, storage: *shared_buffer.SharedBufferStorage, offset: usize, comptime T: type, expected: T, timeout_ns: ?u64, result: Value, completion: *promise.PreparedSettlement) !agent.AsyncEnqueue {
-        const listp = self.async_waiters orelse return error.OutOfMemory;
+        const destination = jsthread.asyncWaiterDestination(self, completion.slot.queue.?) orelse return error.OutOfMemory;
+        const listp = destination.entries;
         self.lockRealm();
         defer self.unlockRealm();
         const spare = listp.capacity - listp.items.len;
         if (spare == 0) {
-            try listp.ensureTotalCapacity(self.arena, listp.items.len + async_waiter_reserve_granularity);
+            try listp.ensureTotalCapacity(destination.allocator, listp.items.len + async_waiter_reserve_granularity);
         }
         // Realm capacity precedes native publication. The waiter-table lock
         // never calls back into the realm; publication has no fallible tail.
@@ -14041,16 +14045,28 @@ pub const Interpreter = struct {
     }
 
     pub fn abandonAsyncWaiters(self: *Interpreter) void {
-        const listp = self.async_waiters orelse return;
+        _ = self.abandonAsyncWaitersIfCount(null);
+    }
+
+    fn abandonAsyncWaitersIfCount(self: *Interpreter, expected: ?usize) bool {
+        const listp = self.async_waiters orelse return true;
+        // Match enqueue's realm -> waiter-table order. A peer resolving
+        // asyncJoin may append host entries while we cancel the old slots.
+        self.lockRealm();
+        defer self.unlockRealm();
+        if (expected) |count| if (count != listp.items.len) return false;
         agent.abandonAsync(@ptrCast(listp));
-        while (true) {
-            self.lockRealm();
-            var entry = listp.pop();
+        var remaining = listp.items.len;
+        while (remaining > 0) {
+            remaining -= 1;
+            var entry = listp.swapRemove(remaining);
             self.unlockRealm();
             // Cancellation takes the queue lock; never nest it inside the
             // realm lock, which would invert Promise rejection publication.
-            if (entry) |*waiter| waiter.completion.cancel(self) else break;
+            entry.completion.cancel(self);
+            self.lockRealm();
         }
+        return true;
     }
 
     fn serviceRequestedGcCheckpoint(self: *Interpreter) void {
@@ -14536,7 +14552,8 @@ pub const Interpreter = struct {
             }
         }
         const listp = self.async_waiters orelse return;
-        if (self.asyncWaiterCount(listp) == 0) return;
+        var pending = self.asyncWaiterCount(listp);
+        if (pending == 0) return;
         const owner: *const anyopaque = @ptrCast(listp);
         const interrupt: ?agent.WaitInterrupt = if (wait_for_infinite) blk: {
             const flag = self.stop_flag orelse {
@@ -14549,7 +14566,9 @@ pub const Interpreter = struct {
             };
         } else null;
         var buf: [16]agent.Settled = undefined;
-        while (self.asyncWaiterCount(listp) > 0) {
+        // Stop at an empty list without abandoning a new host wait that a
+        // peer can publish after the check.
+        while (pending > 0) : (pending = self.asyncWaiterCount(listp)) {
             // harvestAsync blocks; under a GIL the notifier needs the VM lock.
             if (park_with_gil) self.gil.?.release();
             const n = agent.harvestAsyncInterruptible(owner, &buf, wait_for_infinite, interrupt);
@@ -14559,7 +14578,10 @@ pub const Interpreter = struct {
                     self.abandonAsyncWaiters();
                     return self.throwError("Error", "worker terminated");
                 };
-                break;
+                // Only this owner consumes the list. A changed count means
+                // another producer published during the unlocked harvest.
+                if (self.abandonAsyncWaitersIfCount(pending)) return;
+                continue;
             }
             for (buf[0..n]) |s| {
                 if (self.takeAsyncWaiter(listp, s.id)) |e| {
@@ -14571,7 +14593,6 @@ pub const Interpreter = struct {
             }
             try self.drainHostMicrotasks();
         }
-        self.abandonAsyncWaiters();
     }
 
     fn evalAwait(self: *Interpreter, arg_node: *Node) EvalError!Value {
@@ -42654,7 +42675,7 @@ fn atomicsWaitAsyncFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
     }
     if (self.async_waiters == null)
         return self.throwError("Error", "Atomics.waitAsync requires an async-waiter queue");
-    const queue = self.microtasks orelse
+    const queue = self.async_waiter_exit_queue orelse self.microtasks orelse
         return self.throwError("Error", "Atomics.waitAsync requires a microtask queue");
     const promise_value = Value.obj(try promise.newPromise(self));
     self.setTempRoot(roots + 1, promise_value);
@@ -69089,6 +69110,35 @@ test "shared-buffer waitAsync completion survives exhausted temporary-root stora
     try std.testing.expectEqual(promise.State.fulfilled, dependent_pp.state);
     try std.testing.expectEqualStrings("timed-out", dependent_pp.value.asStr());
     try std.testing.expect(ctx.microtasks.isEmpty());
+}
+
+test "shared-buffer waitAsync preserves host admissions after an idle harvest" {
+    const Context = @import("context.zig").Context;
+    const ctx = try Context.create(std.testing.allocator);
+    defer ctx.destroy();
+    var machine = ctx.interpreter();
+    const storage = try shared_buffer.SharedBufferStorage.create(4, null);
+    defer storage.release();
+    var promises: [2]Value = undefined;
+    for (&promises, 0..) |*slot, index| {
+        slot.* = Value.obj(try promise.newPromise(&machine));
+        var completion = try promise.PreparedSettlement.prepare(&machine, &ctx.microtasks);
+        defer completion.cancel(&machine);
+        const result = try machine.enqueueAsyncWaiter(storage, 0, i32, 0, null, slot.*, &completion);
+        try std.testing.expect(result == .enqueued);
+        if (index == 0) {
+            var settled: [1]agent.Settled = undefined;
+            try std.testing.expectEqual(@as(usize, 0), agent.harvestAsync(&ctx.async_waiters, &settled));
+        }
+    }
+    // Model the second admission between the host's empty harvest and
+    // cancellation. Both reservations must remain live for the next pass.
+    try std.testing.expect(!machine.abandonAsyncWaitersIfCount(1));
+    try std.testing.expectEqual(@as(usize, 2), ctx.microtasks.reservations);
+    try std.testing.expectEqual(@as(usize, 2), agent.notify(storage, 0, 2));
+    try machine.settleAsyncWaiters();
+    for (promises) |p| try std.testing.expectEqualStrings("ok", promise.promiseOf(p).?.value.asStr());
+    try std.testing.expectEqual(@as(usize, 0), ctx.microtasks.reservations);
 }
 
 test "shared-buffer waitAsync admission OOM preserves an existing native waiter" {

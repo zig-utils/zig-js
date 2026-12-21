@@ -534,6 +534,24 @@ pub fn isRealmHostThread(self: *const Interpreter) bool {
     return currentThreadId(self) == 0;
 }
 
+/// Resolving a pending asyncJoin runs the result's then getter on the
+/// finishing Thread, but reserves jobs on the host queue. Its waitAsync
+/// tickets must outlive this Thread and be harvested by that same host.
+pub fn asyncWaiterDestination(self: *const Interpreter, queue: *promise.MicrotaskQueue) ?struct {
+    entries: *std.ArrayListUnmanaged(interp.AsyncWaiterEntry),
+    allocator: std.mem.Allocator,
+} {
+    const entries = self.async_waiters orelse return null;
+    if (currentThreadRecord(self)) |rec| {
+        if (rec.id != 0 and entries != &rec.ctx.async_waiters) {
+            if (queue == &rec.ctx.microtasks)
+                return .{ .entries = &rec.ctx.async_waiters, .allocator = self.arena };
+            return .{ .entries = entries, .allocator = rec.ctx.gpa };
+        }
+    }
+    return .{ .entries = entries, .allocator = self.arena };
+}
+
 test "jsthread contention stats reset and snapshot" {
     disableContentionStats();
     bumpContention("lock_contentions");
@@ -974,6 +992,8 @@ fn threadMain(rec: *ThreadRecord) void {
     // startup OOM. The entry callable/arguments stay rooted in the ThreadRecord.
     const microtasks = rec.microtasks.?;
     var async_waiters: std.ArrayListUnmanaged(interp.AsyncWaiterEntry) = .empty;
+    // The collector borrows this list until popActiveInterpreter completes.
+    defer async_waiters.deinit(rec.ctx.gpa);
     var machine: Interpreter = undefined;
     rec.interpreter_registration.?.activate(&machine);
     defer rec.ctx.popActiveInterpreter(&machine);
@@ -1030,6 +1050,8 @@ fn threadMain(rec: *ThreadRecord) void {
     // pending join list under `join_mutex`; JS/promise work runs after release.
     if (rec.ctx.parallel_js) acquireGilForTeardown(&machine, g);
     defer if (rec.ctx.parallel_js) g.release();
+    std.debug.assert(async_waiters.items.len == 0);
+    machine.async_waiter_exit_queue = &rec.ctx.microtasks;
     var pending_joins = publishThreadCompletion(rec, threw, threadResult(rec));
     defer {
         finishThreadJoinSettlement(rec);
