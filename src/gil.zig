@@ -73,6 +73,9 @@ pub const Gil = struct {
     /// Per-realm Thread-id allocator: ids in [1, 0x7ffe], monotonically
     /// fresh (no reuse before a rebias lands), main = 0.
     next_thread_id: u32 = 1,
+    /// Protected by api_lock. Teardown freezes the registry before walking
+    /// cancellation handles, including starts that have no OS handle yet.
+    thread_starts_closed: bool = false,
     /// Conservative-scan park records for every thread that runs JS in this
     /// realm (the main thread plus each spawned `Thread`). A thread registers
     /// its threadlocal record on entry and unregisters on exit, both under the

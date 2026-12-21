@@ -848,6 +848,8 @@ fn threadCtorFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.Hos
 
         // Live cap and id-space checks come BEFORE the id is consumed — a
         // refused spawn must not burn a TID or leak a live entry (I17).
+        if (g.thread_starts_closed)
+            return self.throwError("Error", "worker terminated");
         if (ctx.max_js_threads) |cap| {
             if (liveThreadCountLocked(ctx.js_threads.items) >= cap)
                 return self.throwError("RangeError", "too many live Threads (or thread-ID space exhausted)");
@@ -910,8 +912,16 @@ fn threadCtorFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.Hos
 /// Context teardown cancels only Threads that have not won their initial
 /// runnable slot. Running Threads retain the ordinary stop/checkpoint path.
 pub fn cancelQueuedThreadStarts(ctx: *Context) void {
+    // Close admission in the constructor's critical section. The array is
+    // now stable, but a parent may still be publishing a child's OS handle.
+    // Cancel through the record's pre-spawn token without reading the handle
+    // or taking the scheduler mutex under the API lock.
+    const g = ctx.gil.?;
+    g.lockApi();
+    g.thread_starts_closed = true;
+    g.unlockApi();
     for (ctx.js_threads.items) |rec| {
-        if (rec.thread != null) _ = rec.start_cancellation.cancel();
+        if (rec.id != 0) _ = rec.start_cancellation.cancel();
     }
 }
 
@@ -1116,6 +1126,10 @@ fn threadSpawnFailed(rec: *ThreadRecord) void {
 }
 
 fn threadStartCanceled(rec: *ThreadRecord) void {
+    // The scheduler invokes this instead of threadMain. Serialized realms
+    // rely on the GIL for queue reservations and completion notifications.
+    if (!rec.ctx.parallel_js) rec.gil.acquire();
+    defer if (!rec.ctx.parallel_js) rec.gil.release();
     cancelStartupReservations(rec);
     var pending = publishThreadCompletion(rec, false, Value.undef());
     var machine = rec.ctx.interpreter();
@@ -5629,6 +5643,12 @@ test "Context teardown exits while a JavaScript Thread start is scheduler-paused
 
 test "canceled JavaScript Thread start releases constructor reservations" {
     if (@import("builtin").single_threaded) return error.SkipZigTest;
+    try checkCanceledThreadStarts(false, 1);
+    try checkCanceledThreadStarts(false, 16);
+    try checkCanceledThreadStarts(true, 16);
+}
+
+fn checkCanceledThreadStarts(parallel: bool, count: usize) !void {
     const previous = runtime_threads.setSchedulerLimits(.{});
     var restored = false;
     defer if (!restored) {
@@ -5638,6 +5658,7 @@ test "canceled JavaScript Thread start releases constructor reservations" {
         .enable_threads = true,
         .enable_gc = true,
         .parallel_gc = true,
+        .parallel_js = parallel,
         .enable_jit = false,
     });
     defer ctx.destroy();
@@ -5650,8 +5671,8 @@ test "canceled JavaScript Thread start releases constructor reservations" {
     const Callback = struct {
         fn run(raw: *anyopaque, _: Value, _: []const Value) value.HostError!Value {
             const self: *Interpreter = @ptrCast(@alignCast(raw));
-            const count: *std.atomic.Value(u64) = @ptrCast(@alignCast(self.active_native.?.private_data.?));
-            _ = count.fetchAdd(1, .release);
+            const counter: *std.atomic.Value(u64) = @ptrCast(@alignCast(self.active_native.?.private_data.?));
+            _ = counter.fetchAdd(1, .release);
             return Value.undef();
         }
     };
@@ -5659,45 +5680,50 @@ test "canceled JavaScript Thread start releases constructor reservations" {
     var machine = ctx.interpreter();
     machine.active_native = ctx.env.get("Thread").?.asObj();
     machine.new_target = Value.obj(machine.active_native.?);
-    _ = try threadCtorFn(&machine, Value.undef(), &.{Value.obj(&callable)});
+    const first = ctx.js_threads.items.len;
+    for (0..count) |_| {
+        _ = try threadCtorFn(&machine, Value.undef(), &.{ Value.obj(&callable), Value.num(42) });
+    }
     machine.deinit();
-    const rec = ctx.js_threads.items[ctx.js_threads.items.len - 1];
+    const records = ctx.js_threads.items[first..];
+    try std.testing.expectEqual(count, records.len);
 
     const io = agent.engineIo();
     const queued_deadline = std.Io.Timestamp.now(io, .awake).nanoseconds + 10 * std.time.ns_per_s;
-    while (runtime_threads.snapshot().scheduler.slot_waiters == before.scheduler.slot_waiters and
+    while (runtime_threads.snapshot().scheduler.slot_waiters < before.scheduler.slot_waiters + count and
         std.Io.Timestamp.now(io, .awake).nanoseconds < queued_deadline)
         std.Thread.yield() catch {};
-    try std.testing.expectEqual(before.scheduler.slot_waiters + 1, runtime_threads.snapshot().scheduler.slot_waiters);
-    try std.testing.expectEqual(interpreter_reservations + 1, ctx.active_interpreter_reservations);
-    try std.testing.expectEqual(microtask_reservations + 1, ctx.microtasks.reservations);
+    try std.testing.expectEqual(before.scheduler.slot_waiters + count, runtime_threads.snapshot().scheduler.slot_waiters);
+    try std.testing.expectEqual(interpreter_reservations + count, ctx.active_interpreter_reservations);
+    try std.testing.expectEqual(microtask_reservations + count, ctx.microtasks.reservations);
 
     cancelQueuedThreadStarts(ctx);
     const exit_deadline = std.Io.Timestamp.now(io, .awake).nanoseconds + 10 * std.time.ns_per_s;
-    while (true) {
-        rec.join_mutex.lockUncancelable(io);
-        const exited = rec.exited;
-        rec.join_mutex.unlock(io);
-        if (exited) break;
-        if (std.Io.Timestamp.now(io, .awake).nanoseconds >= exit_deadline)
-            return error.TestUnexpectedResult;
-        std.Thread.yield() catch {};
+    for (records) |rec| {
+        while (true) {
+            rec.join_mutex.lockUncancelable(io);
+            const exited = rec.exited;
+            const complete = threadJoinReadyLocked(rec);
+            rec.join_mutex.unlock(io);
+            if (exited) {
+                try std.testing.expect(complete);
+                break;
+            }
+            if (std.Io.Timestamp.now(io, .awake).nanoseconds >= exit_deadline)
+                return error.TestUnexpectedResult;
+            std.Thread.yield() catch {};
+        }
+        try std.testing.expect(rec.interpreter_registration == null);
+        try std.testing.expect(rec.microtasks == null);
+        try std.testing.expect(rec.entry_function.isUndefined());
+        try std.testing.expectEqual(@as(usize, 0), rec.entry_args.len);
     }
-
     try std.testing.expectEqual(@as(u64, 0), body_runs.load(.acquire));
     try std.testing.expectEqual(interpreter_reservations, ctx.active_interpreter_reservations);
     try std.testing.expectEqual(microtask_reservations, ctx.microtasks.reservations);
-    try std.testing.expect(rec.interpreter_registration == null);
-    try std.testing.expect(rec.microtasks == null);
-    try std.testing.expect(rec.entry_function.isUndefined());
-    try std.testing.expectEqual(@as(usize, 0), rec.entry_args.len);
-    rec.join_mutex.lockUncancelable(io);
-    const complete = rec.done and rec.joins_settled and rec.exited;
-    rec.join_mutex.unlock(io);
-    try std.testing.expect(complete);
     const after = runtime_threads.snapshot();
     try std.testing.expectEqual(
-        before.resource(.javascript_thread).start_cancellations + 1,
+        before.resource(.javascript_thread).start_cancellations + count,
         after.resource(.javascript_thread).start_cancellations,
     );
     try std.testing.expectEqual(before.scheduler.slot_waiters, after.scheduler.slot_waiters);
@@ -5852,12 +5878,24 @@ test "Thread startup OS failure retires published roots and both reservations" {
         .interpreter_registration = try ctx.prepareActiveInterpreter(),
     };
     try ctx.microtasks.prepareTransfer(ctx.gpa, &rec.microtask_transfer);
+    try ctx.js_threads.append(ctx.gpa, &rec);
+    defer _ = ctx.js_threads.pop();
+    // Teardown can arrive between registry publication and OS handle return.
+    cancelQueuedThreadStarts(ctx);
+    try std.testing.expect(rec.start_cancellation.canceled);
     threadSpawnFailed(&rec);
     try std.testing.expect(threadJoinReadyLocked(&rec));
     try std.testing.expect(rec.microtasks == null and rec.interpreter_registration == null);
     try std.testing.expect(rec.js_obj == null and rec.entry_function.isUndefined() and rec.entry_args.len == 0);
     try std.testing.expectEqual(slots, ctx.microtasks.reservations);
     try std.testing.expectEqual(registrations, ctx.active_interpreter_reservations);
+    var machine = ctx.interpreter();
+    defer machine.deinit();
+    machine.active_native = ctx.env.get("Thread").?.asObj();
+    machine.new_target = Value.obj(machine.active_native.?);
+    const count = ctx.js_threads.items.len;
+    try std.testing.expectError(error.Throw, threadCtorFn(&machine, Value.undef(), &.{ctx.env.get("isFinite").?}));
+    try std.testing.expectEqual(count, ctx.js_threads.items.len);
 }
 
 test "Thread capped admission refuses without consuming IDs and admits after completion" {
