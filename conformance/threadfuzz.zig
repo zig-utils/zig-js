@@ -5565,8 +5565,8 @@ fn runMixedWaiterRaceLifecycleInterleaving(gpa: std.mem.Allocator, seed: u64) !b
     const src = try std.fmt.allocPrint(
         gpa,
         \\(() => {{
-        \\  globalThis.__waitRaceNormalScore = 0;
-        \\  globalThis.__waitRaceNormalCount = 0;
+        \\  const normal = {{ score: 0, count: 0, seen: 0, failed: 0 }};
+        \\  globalThis.__waitRaceNormal = normal;
         \\  globalThis.__waitRaceExpectedThrow = 0;
         \\  const gate = {{ ready: 0, propAbandonSettled: 0, typedAbandonSettled: 0 }};
         \\  const sab = new SharedArrayBuffer({d} * 4);
@@ -5581,11 +5581,23 @@ fn runMixedWaiterRaceLifecycleInterleaving(gpa: std.mem.Allocator, seed: u64) !b
         \\    Atomics.add(gate, 'ready', 1);
         \\    Atomics.notify(gate, 'ready');
         \\  }}
-        \\  function observeNormal(t) {{
+        \\  function observeNormal(t, marker) {{
+        \\    // At most four groups of four. Pending joins can react on different
+        \\    // settling threads, so publish count only after recording this result.
+        \\    const bit = 1 << globalThis.__waitRaceNormalThreads.length;
         \\    globalThis.__waitRaceNormalThreads.push(t);
         \\    t.asyncJoin().then(
-        \\      (v) => {{ globalThis.__waitRaceNormalScore += v; globalThis.__waitRaceNormalCount++; }},
-        \\      () => {{ globalThis.__waitRaceNormalScore = -1000000; }});
+        \\      (v) => {{
+        \\        if (v !== marker || (Atomics.or(normal, 'seen', bit) & bit) !== 0)
+        \\          Atomics.store(normal, 'failed', 1);
+        \\        else
+        \\          Atomics.add(normal, 'score', v);
+        \\        Atomics.add(normal, 'count', 1);
+        \\      }},
+        \\      () => {{
+        \\        Atomics.store(normal, 'failed', 1);
+        \\        Atomics.add(normal, 'count', 1);
+        \\      }});
         \\  }}
         \\  function observeAbandon(t) {{
         \\    globalThis.__waitRaceAbandonedThreads.push(t);
@@ -5604,7 +5616,7 @@ fn runMixedWaiterRaceLifecycleInterleaving(gpa: std.mem.Allocator, seed: u64) !b
         \\        if (v !== 'ok') throw new Error('property notify waitAsync got ' + v);
         \\        return marker;
         \\      }});
-        \\    }}, gate, key, marker));
+        \\    }}, gate, key, marker), marker);
         \\  }}
         \\  for (let i = 0; i < {d}; i++) {{
         \\    const key = 'pt' + i;
@@ -5619,7 +5631,7 @@ fn runMixedWaiterRaceLifecycleInterleaving(gpa: std.mem.Allocator, seed: u64) !b
         \\        if (v !== 'timed-out') throw new Error('property timeout waitAsync got ' + v);
         \\        return marker;
         \\      }});
-        \\    }}, gate, key, marker, {d}));
+        \\    }}, gate, key, marker, {d}), marker);
         \\  }}
         \\  for (let i = 0; i < {d}; i++) {{
         \\    const key = 'pa' + i;
@@ -5651,7 +5663,7 @@ fn runMixedWaiterRaceLifecycleInterleaving(gpa: std.mem.Allocator, seed: u64) !b
         \\        if (v !== 'ok') throw new Error('typed notify waitAsync got ' + v);
         \\        return marker;
         \\      }});
-        \\    }}, sab, slot, marker));
+        \\    }}, sab, slot, marker), marker);
         \\  }}
         \\  for (let i = 0; i < {d}; i++) {{
         \\    const slot = {d} + i;
@@ -5666,7 +5678,7 @@ fn runMixedWaiterRaceLifecycleInterleaving(gpa: std.mem.Allocator, seed: u64) !b
         \\        if (v !== 'timed-out') throw new Error('typed timeout waitAsync got ' + v);
         \\        return marker;
         \\      }});
-        \\    }}, sab, slot, marker, {d}));
+        \\    }}, sab, slot, marker, {d}), marker);
         \\  }}
         \\  for (let i = 0; i < {d}; i++) {{
         \\    const slot = {d} + {d} + i;
@@ -5697,32 +5709,37 @@ fn runMixedWaiterRaceLifecycleInterleaving(gpa: std.mem.Allocator, seed: u64) !b
         \\    if (Atomics.notify(view, i, 1) !== 1)
         \\      throw new Error('typed notify woke wrong count ' + i);
         \\  }}
-        \\  for (let spin = 0; globalThis.__waitRaceNormalCount < {d} && spin < 4000; spin++) {{
+        \\  for (let spin = 0; Atomics.load(normal, 'count') < {d} && spin < 4000; spin++) {{
         \\    $drainRunLoop();
         \\    drainMicrotasks();
         \\    Atomics.wait(gate, 'ready', {d}, 1);
         \\  }}
-        \\  if (globalThis.__waitRaceNormalCount < {d}) {{
+        \\  if (Atomics.load(normal, 'count') < {d}) {{
         \\    for (const t of globalThis.__waitRaceNormalThreads) {{
         \\      try {{
         \\        t.join();
         \\      }} catch (e) {{
-        \\        globalThis.__waitRaceNormalScore = -1000000;
+        \\        Atomics.store(normal, 'failed', 1);
         \\        break;
         \\      }}
         \\      $drainRunLoop();
         \\      drainMicrotasks();
         \\    }}
-        \\    for (let spin = 0; globalThis.__waitRaceNormalCount < {d} && spin < 4000; spin++) {{
+        \\    for (let spin = 0; Atomics.load(normal, 'count') < {d} && spin < 4000; spin++) {{
         \\      $drainRunLoop();
         \\      drainMicrotasks();
         \\      Atomics.wait(gate, 'ready', {d}, 1);
         \\    }}
         \\  }}
-        \\  if (globalThis.__waitRaceNormalScore !== {d})
-        \\    throw new Error('bad mixed waiter normal score ' + globalThis.__waitRaceNormalScore + '/{d}');
-        \\  if (globalThis.__waitRaceNormalCount !== {d})
-        \\    throw new Error('bad mixed waiter normal count ' + globalThis.__waitRaceNormalCount + '/{d}');
+        \\  const expectedMask = (1 << globalThis.__waitRaceNormalThreads.length) - 1;
+        \\  const seen = Atomics.load(normal, 'seen');
+        \\  if (Atomics.load(normal, 'failed') || seen !== expectedMask)
+        \\    throw new Error('mixed waiter invalid join delivery, seen=' + seen + '/' + expectedMask +
+        \\                    ' count=' + Atomics.load(normal, 'count') + ' score=' + Atomics.load(normal, 'score'));
+        \\  if (Atomics.load(normal, 'score') !== {d})
+        \\    throw new Error('bad mixed waiter normal score ' + Atomics.load(normal, 'score') + '/{d}');
+        \\  if (Atomics.load(normal, 'count') !== {d})
+        \\    throw new Error('bad mixed waiter normal count ' + Atomics.load(normal, 'count') + '/{d}');
         \\  if (Atomics.load(gate, 'propAbandonSettled') !== 0)
         \\    throw new Error('property abandon waiter settled before teardown');
         \\  if (Atomics.load(gate, 'typedAbandonSettled') !== 0)
@@ -5790,16 +5807,19 @@ fn runMixedWaiterRaceLifecycleInterleaving(gpa: std.mem.Allocator, seed: u64) !b
         \\(() => {{
         \\  if (globalThis.__waitRaceExpectedThrow !== 1)
         \\    throw new Error('mixed waiter race threw before expected teardown point');
+        \\  const normal = globalThis.__waitRaceNormal;
         \\  let joinThrew = 0;
         \\  for (const t of globalThis.__waitRaceAbandonedThreads) {{
         \\    try {{ t.join(); }} catch (e) {{ if (e) joinThrew++; }}
         \\  }}
         \\  if (joinThrew !== {d})
         \\    throw new Error('mixed waiter abandoned joins threw ' + joinThrew + '/{d}');
-        \\  if (globalThis.__waitRaceNormalScore !== {d})
-        \\    throw new Error('bad mixed waiter post-teardown normal score ' + globalThis.__waitRaceNormalScore + '/{d}');
-        \\  if (globalThis.__waitRaceNormalCount !== {d})
-        \\    throw new Error('bad mixed waiter post-teardown normal count ' + globalThis.__waitRaceNormalCount + '/{d}');
+        \\  if (Atomics.load(normal, 'failed'))
+        \\    throw new Error('mixed waiter failed join after teardown');
+        \\  if (Atomics.load(normal, 'score') !== {d})
+        \\    throw new Error('bad mixed waiter post-teardown normal score ' + Atomics.load(normal, 'score') + '/{d}');
+        \\  if (Atomics.load(normal, 'count') !== {d})
+        \\    throw new Error('bad mixed waiter post-teardown normal count ' + Atomics.load(normal, 'count') + '/{d}');
         \\  let propLeaked = 0;
         \\  for (const key of globalThis.__waitRacePropAbandonKeys)
         \\    propLeaked += Atomics.notify(globalThis.__waitRaceGate, key);
