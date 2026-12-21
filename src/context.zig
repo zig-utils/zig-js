@@ -13354,6 +13354,46 @@ test "host timers stay on their shared-realm event loop" {
     }
 }
 
+test "host timers and Thread timers settle chained waitAsync reactions before exit" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |gil| {
+        const ctx = try Context.createWith(std.testing.allocator, .{
+            .enable_threads = true,
+            .enable_gc = true,
+            .gil = gil,
+        });
+        defer ctx.destroy();
+        _ = try ctx.evaluate(
+            \\var view = new Int32Array(new SharedArrayBuffer(4)), score = 0;
+            \\function start() {
+            \\  function step(n) {
+            \\    setTimeout(function() {
+            \\      const waiter = Atomics.waitAsync(view, 0, 0, 2);
+            \\      waiter.value.then(function(result) {
+            \\        score += result === "timed-out" ? 1 : 100;
+            \\        if (n > 1) step(n - 1);
+            \\      });
+            \\    }, 20);
+            \\  }
+            \\  step(3);
+            \\  return 17;
+            \\}
+            \\start();
+        );
+        try std.testing.expectEqual(@as(usize, 0), ctx.async_waiters.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ctx.microtasks.reservations);
+        const result = try ctx.evaluate(
+            \\const hostScore = score;
+            \\score = 0;
+            \\const t = new Thread(start);
+            \\hostScore === 3 && t.join() === 17 && score === 3 && Atomics.notify(view, 0) === 0;
+        );
+        try std.testing.expect(result.asBool());
+        try std.testing.expectEqual(@as(usize, 0), ctx.timers.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ctx.microtasks.reservations);
+    }
+}
+
 test "host timer exceptions use the process uncaught exception policy" {
     const ctx = try Context.create(std.testing.allocator);
     defer ctx.destroy();

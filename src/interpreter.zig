@@ -13823,13 +13823,25 @@ pub const Interpreter = struct {
         try self.drainFinalizationCleanupJobs();
         try self.drainHostMicrotasks();
         try self.settleAsyncWaiters();
-        if (keepalive) try self.keepaliveTimers();
+        if (keepalive) try self.drainTimerWaiters(false);
     }
 
     pub fn drainAgentCheckpoint(self: *Interpreter) EvalError!void {
         try self.drainHostMicrotasks();
         try self.settleAsyncWaitersMode(true);
-        try self.keepaliveTimers();
+        try self.drainTimerWaiters(true);
+    }
+
+    fn drainTimerWaiters(self: *Interpreter, wait_for_infinite: bool) EvalError!void {
+        // A timer can register a shared-buffer wait after the ordinary
+        // settlement pass. Its reaction can in turn schedule another timer.
+        // A Thread must finish both before handing off its local queue.
+        while (true) {
+            try self.keepaliveTimers();
+            const waiters = self.async_waiters orelse return;
+            if (self.asyncWaiterCount(waiters) == 0) return;
+            try self.settleAsyncWaitersMode(wait_for_infinite);
+        }
     }
 
     /// Move each pending burst out under its queue lock, then execute unlocked.
