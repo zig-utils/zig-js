@@ -37025,6 +37025,14 @@ fn dtfChineseYearName(allocator: std.mem.Allocator, year: i64) EvalError![]const
     return std.fmt.allocPrint(allocator, "{s}{s}", .{ stems[@intCast(@mod(offset, 10))], branches[@intCast(@mod(offset, 12))] });
 }
 
+fn dtfUsesIsoNumericDate(locale: []const u8) bool {
+    const t = parseTriple(locale);
+    if (std.mem.eql(u8, t.l, "sv") or std.mem.eql(u8, t.l, "lt")) return true;
+    if ((std.mem.eql(u8, t.l, "en") or std.mem.eql(u8, t.l, "fr")) and
+        std.ascii.eqlIgnoreCase(t.r, "CA")) return true;
+    return false;
+}
+
 fn dtfAppendYearPart(self: *Interpreter, output: *DtfOutput, cal: []const u8, display_year: i64, fmt: []const u8) EvalError!void {
     const two = std.mem.eql(u8, fmt, "2-digit");
     if (std.mem.eql(u8, cal, "chinese") or std.mem.eql(u8, cal, "dangi")) {
@@ -37321,6 +37329,23 @@ fn dtfBuildOutput(self: *Interpreter, this: Value, args: []const Value, output: 
                 // "Month Day, Year" but "Month Year" when there is no day.
                 try P.lit(self, output, if (o_day.len > 0) ", " else " ");
                 try dtfAppendYearPart(self, output, part_calendar, display_year, o_year);
+            }
+        } else if (dtfUsesIsoNumericDate(dtf_locale)) {
+            // CLDR ISO-ordered numeric dates (en-CA, fr-CA, sv, sv-SE, lt): YYYY-MM-DD.
+            var first = true;
+            if (o_year.len > 0) {
+                try dtfAppendYearPart(self, output, part_calendar, display_year, o_year);
+                first = false;
+            }
+            if (o_month.len > 0) {
+                if (!first) try P.lit(self, output, "-");
+                first = false;
+                try dtfAppendMonthPart(self, output, part_calendar, civ.y, civ.m, "2-digit");
+            }
+            if (o_day.len > 0) {
+                if (!first) try P.lit(self, output, "-");
+                first = false;
+                try P.num(self, output, .day, civ.d, true);
             }
         } else if (std.mem.eql(u8, parseTriple(dtf_locale).l, "de")) {
             // German numeric dates are day.month.year, and ECMA-402 internal
@@ -57412,43 +57437,93 @@ fn urlSearchParamsConstructorFn(ctx: *anyopaque, this: Value, args: []const Valu
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const allocation = try uspAllocate(self);
-    const pairs = allocation.pairs;
+    const alloc_root = try self.pushTempRoot(Value.obj(allocation.obj));
+    defer self.restoreTempRoots(alloc_root);
     const init = if (args.len > 0) args[0] else Value.undef();
+    const init_root = try self.pushTempRoot(init);
+    defer self.restoreTempRoots(init_root);
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const tmp = scratch.allocator();
-    if (init.isObject() and init.asObj().is_array) {
-        var pair_roots_buf = [_]Value{ Value.undef(), Value.undef() };
-        var pair_roots = OperandRoots{ .values = &pair_roots_buf, .previous = self.gc_operand_roots };
-        self.gc_operand_roots = &pair_roots;
-        defer self.gc_operand_roots = pair_roots.previous;
-        for (try init.asObj().internalElementsSnapshot(tmp)) |entry| {
-            if (!entry.isObject()) return self.throwError("TypeError", "URLSearchParams init sequence entry must be a pair");
-            const k = try self.toStringWtf8RootedIn(tmp, if (entry.asObj().elementAt(0)) |x| x else Value.undef(), &pair_roots_buf[0]);
-            const v = try self.toStringWtf8RootedIn(tmp, if (entry.asObj().elementAt(1)) |x| x else Value.undef(), &pair_roots_buf[1]);
-            try uspPush(self, pairs, value.decodeStringKey(k), v);
-        }
-    } else if (init.isObject() and !init.asObj().is_symbol) {
-        var key_snapshot = try self.objectOwnKeysList(init.asObj());
-        defer key_snapshot.deinit();
-        var val_slot: Value = Value.undef();
-        var val_roots = OperandRoots{ .values = (&val_slot)[0..1], .previous = self.gc_operand_roots };
-        self.gc_operand_roots = &val_roots;
-        defer self.gc_operand_roots = val_roots.previous;
-        for (key_snapshot.items) |k| {
-            if (value.isRealSymbolKey(k) or value.isHiddenInternalKey(k) or value.isPrivateKey(k)) continue;
-            if (!objectHasOwn(init.asObj(), k) or !init.asObj().getAttr(k).enumerable) continue;
-            const v = try self.toStringWtf8RootedIn(tmp, try self.getProperty(init, k), &val_slot);
-            try uspPush(self, pairs, k, v);
+    if (init.isObject() and !init.asObj().is_symbol and !init.asObj().is_bigint) {
+        const iter_method = blk: {
+            const sym_iter = self.symbolIteratorKey() orelse break :blk Value.undef();
+            break :blk try self.getProperty(self.tempRoot(init_root, init), sym_iter);
+        };
+        if (!iter_method.isUndefined() and !iter_method.isNull()) {
+            if (!iter_method.isCallable()) {
+                return self.throwError("TypeError", "Symbol.iterator property should be callable");
+            }
+            const iterator = try self.requireIteratorObject(
+                try self.callValueWithThis(iter_method, &.{}, self.tempRoot(init_root, init)),
+            );
+            const iter_root = try self.pushTempRoot(iterator);
+            defer self.restoreTempRoots(iter_root);
+            const next_method = try self.getProperty(self.tempRoot(iter_root, iterator), "next");
+            const next_root = try self.pushTempRoot(next_method);
+            defer self.restoreTempRoots(next_root);
+
+            var pair_roots_buf = [_]Value{ Value.undef(), Value.undef() };
+            var pair_roots = OperandRoots{ .values = &pair_roots_buf, .previous = self.gc_operand_roots };
+            self.gc_operand_roots = &pair_roots;
+            defer self.gc_operand_roots = pair_roots.previous;
+
+            while (true) {
+                const step = try self.callValueWithThis(
+                    self.tempRoot(next_root, next_method),
+                    &.{},
+                    self.tempRoot(iter_root, iterator),
+                );
+                if (!builtins.isRealObject(step)) {
+                    return self.throwError("TypeError", "Iterator result interface is not an object");
+                }
+                const step_root = try self.pushTempRoot(step);
+                defer self.restoreTempRoots(step_root);
+                if ((try self.getProperty(self.tempRoot(step_root, step), "done")).toBoolean()) break;
+                const entry = try self.getProperty(self.tempRoot(step_root, step), "value");
+                if (!entry.isObject() or entry.asObj().is_symbol or entry.asObj().is_bigint) {
+                    return self.throwError("TypeError", "URLSearchParams init sequence entry must be a pair");
+                }
+                const entry_root = try self.pushTempRoot(entry);
+                defer self.restoreTempRoots(entry_root);
+                const pair_arr = try self.iterableToArray(self.tempRoot(entry_root, entry));
+                const pair_arr_root = try self.pushTempRoot(pair_arr);
+                defer self.restoreTempRoots(pair_arr_root);
+                const elems = try self.tempRoot(pair_arr_root, pair_arr).asObj().internalElementsSnapshot(tmp);
+                if (elems.len != 2) {
+                    return self.throwError("TypeError", "URLSearchParams init sequence entry must be a pair");
+                }
+                const k = try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, elems[0], &pair_roots_buf[0]));
+                const v = try self.toStringWtf8RootedIn(tmp, elems[1], &pair_roots_buf[1]);
+                const live_pairs = try uspPairs(self, self.tempRoot(alloc_root, Value.obj(allocation.obj)));
+                try uspPush(self, live_pairs, value.decodeStringKey(k), v);
+            }
+        } else {
+            var key_snapshot = try self.objectOwnKeysList(self.tempRoot(init_root, init).asObj());
+            defer key_snapshot.deinit();
+            var val_slot: Value = Value.undef();
+            var val_roots = OperandRoots{ .values = (&val_slot)[0..1], .previous = self.gc_operand_roots };
+            self.gc_operand_roots = &val_roots;
+            defer self.gc_operand_roots = val_roots.previous;
+            for (key_snapshot.items) |k| {
+                if (value.isRealSymbolKey(k) or value.isHiddenInternalKey(k) or value.isPrivateKey(k)) continue;
+                const init_obj = self.tempRoot(init_root, init).asObj();
+                if (!objectHasOwn(init_obj, k) or !init_obj.getAttr(k).enumerable) continue;
+                const v = try self.toStringWtf8RootedIn(tmp, try self.getProperty(self.tempRoot(init_root, init), k), &val_slot);
+                const live_pairs = try uspPairs(self, self.tempRoot(alloc_root, Value.obj(allocation.obj)));
+                try uspPush(self, live_pairs, k, v);
+            }
         }
     } else if (!init.isUndefined()) {
         var init_slot: Value = Value.undef();
         var init_roots = OperandRoots{ .values = (&init_slot)[0..1], .previous = self.gc_operand_roots };
         self.gc_operand_roots = &init_roots;
         defer self.gc_operand_roots = init_roots.previous;
-        try uspParseString(self, pairs, try self.toStringWtf8RootedIn(tmp, init, &init_slot));
+        const parsed = try self.toStringWtf8RootedIn(tmp, self.tempRoot(init_root, init), &init_slot);
+        const live_pairs = try uspPairs(self, self.tempRoot(alloc_root, Value.obj(allocation.obj)));
+        try uspParseString(self, live_pairs, parsed);
     }
-    return Value.obj(allocation.obj);
+    return self.tempRoot(alloc_root, Value.obj(allocation.obj));
 }
 fn uspToStringIn(self: *Interpreter, allocator: std.mem.Allocator, this: Value) EvalError![]const u8 {
     const pairs = try uspPairs(self, this);
