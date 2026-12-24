@@ -7576,6 +7576,8 @@ pub const Interpreter = struct {
             iter = try self.eval(iterable);
         }
         var last: Value = Value.undef();
+        const last_root = try self.pushTempRoot(last);
+        defer self.restoreTempRoots(last_root);
         if (is_of) {
             // Generic iterator protocol: obtain the iterator (generators are
             // their own; arrays/strings get an index cursor; a user object's
@@ -7589,23 +7591,27 @@ pub const Interpreter = struct {
             // GetIterator reads the iterator's `next` method exactly ONCE (it
             // becomes the Iterator Record's [[NextMethod]]); IteratorNext reuses
             // it. A `next` accessor must therefore not be re-read per iteration.
-            const next_method = if (sync_record) |record| record.next_method else try self.getProperty(iter_obj, "next");
+            const next_method = if (sync_record) |record| record.next_method else try self.getProperty(self.tempRoot(iter_root, iter_obj), "next");
             const next_root = try self.pushTempRoot(next_method);
             defer self.restoreTempRoots(next_root);
             var ienv: IterEnvState = .{};
             const iter_env_mark = self.gc_env_roots.items.len;
             defer self.gc_env_roots.shrinkRetainingCapacity(iter_env_mark);
             while (true) {
-                const res0 = try self.callValueWithThis(next_method, &.{}, iter_obj);
+                const res0 = try self.callValueWithThis(
+                    self.tempRoot(next_root, next_method),
+                    &.{},
+                    self.tempRoot(iter_root, iter_obj),
+                );
                 const res0_root = try self.pushTempRoot(res0);
                 defer self.restoreTempRoots(res0_root);
-                const res = if (is_await) try self.awaitValue(res0) else res0;
+                const res = if (is_await) try self.awaitValue(self.tempRoot(res0_root, res0)) else res0;
                 const res_root = try self.pushTempRoot(res);
                 defer self.restoreTempRoots(res_root);
                 // IteratorNext: the result of `next()` must be an Object (a Symbol
                 // or BigInt is object-tagged here but is not an Object per Type()).
-                if (!builtins.isRealObject(res)) return self.throwError("TypeError", "Iterator result interface is not an object");
-                if ((try self.getProperty(res, "done")).toBoolean()) break; // exhausted — no close
+                if (!builtins.isRealObject(self.tempRoot(res_root, res))) return self.throwError("TypeError", "Iterator result interface is not an object");
+                if ((try self.getProperty(self.tempRoot(res_root, res), "done")).toBoolean()) break; // exhausted — no close
                 const saved_env = self.tempEnvRoot(outer_env_root, outer_env);
                 defer self.env = self.tempEnvRoot(outer_env_root, outer_env);
                 // The per-iteration env also holds a `for (using x of …)` resource,
@@ -7626,15 +7632,19 @@ pub const Interpreter = struct {
                 // (e.g. a setter on `for (x.attr of it)`), IteratorClose runs
                 // before the error propagates. (IteratorValue itself — the
                 // `.value` get — does NOT close, so it stays outside the catch.)
-                const next_value = try self.getProperty(res, "value");
-                self.bindLoopTarget(decl_kind, target, next_value, .for_of) catch |e| {
-                    if (is_await) self.asyncIteratorCloseKeepingThrow(iter_obj) else self.iteratorCloseKeepingThrow(iter_obj);
+                const next_value = try self.getProperty(self.tempRoot(res_root, res), "value");
+                const next_value_root = try self.pushTempRoot(next_value);
+                defer self.restoreTempRoots(next_value_root);
+                self.bindLoopTarget(decl_kind, target, self.tempRoot(next_value_root, next_value), .for_of) catch |e| {
+                    const cur_iter = self.tempRoot(iter_root, iter_obj);
+                    if (is_await) self.asyncIteratorCloseKeepingThrow(cur_iter) else self.iteratorCloseKeepingThrow(cur_iter);
                     return e;
                 };
                 // `for (using/await using x of …)`: register the bound resource for
                 // disposal at the end of this iteration.
-                if (dispose != 0) self.addDisposable(next_value, dispose == 2) catch |e| {
-                    if (is_await) self.asyncIteratorCloseKeepingThrow(iter_obj) else self.iteratorCloseKeepingThrow(iter_obj);
+                if (dispose != 0) self.addDisposable(self.tempRoot(next_value_root, next_value), dispose == 2) catch |e| {
+                    const cur_iter = self.tempRoot(iter_root, iter_obj);
+                    if (is_await) self.asyncIteratorCloseKeepingThrow(cur_iter) else self.iteratorCloseKeepingThrow(cur_iter);
                     return e;
                 };
                 // A throw in the body closes the iterator before propagating. On a
@@ -7645,18 +7655,25 @@ pub const Interpreter = struct {
                     if (e == error.Throw) if (iter_env) |ie_fallback| if (self.tempEnvRoot(iter_env_root.?, ie_fallback).disposables.items.len > 0) {
                         const ie = self.tempEnvRoot(iter_env_root.?, ie_fallback);
                         const body_err = self.exception;
-                        if (self.disposeScope(ie, body_err) catch null) |de| self.exception = de;
+                        const de_opt = self.disposeScope(ie, body_err) catch |de_err| blk: {
+                            if (de_err != error.Throw) return de_err;
+                            break :blk null;
+                        };
+                        if (de_opt) |de| self.exception = de;
                     };
-                    if (is_await) self.asyncIteratorCloseKeepingThrow(iter_obj) else self.iteratorCloseKeepingThrow(iter_obj);
+                    const cur_iter = self.tempRoot(iter_root, iter_obj);
+                    if (is_await) self.asyncIteratorCloseKeepingThrow(cur_iter) else self.iteratorCloseKeepingThrow(cur_iter);
                     return e;
                 };
+                self.setTempRoot(last_root, last);
                 // DisposeResources at the end of a normal iteration; a disposal error
                 // is a throw completion that also closes the iterator.
                 if (iter_env) |ie_fallback| if (self.tempEnvRoot(iter_env_root.?, ie_fallback).disposables.items.len > 0) {
                     const ie = self.tempEnvRoot(iter_env_root.?, ie_fallback);
                     if (try self.disposeScope(ie, null)) |de| {
                         self.exception = de;
-                        if (is_await) self.asyncIteratorCloseKeepingThrow(iter_obj) else self.iteratorCloseKeepingThrow(iter_obj);
+                        const cur_iter = self.tempRoot(iter_root, iter_obj);
+                        if (is_await) self.asyncIteratorCloseKeepingThrow(cur_iter) else self.iteratorCloseKeepingThrow(cur_iter);
                         return error.Throw;
                     }
                 };
@@ -7668,13 +7685,17 @@ pub const Interpreter = struct {
                 if (self.loopSignal(my_labels)) |stop| if (stop) {
                     const ss = self.signal;
                     const sr = self.ret_value;
+                    const sr_root = try self.pushTempRoot(sr);
+                    defer self.restoreTempRoots(sr_root);
                     self.signal = .none;
-                    if (is_await) try self.asyncIteratorClose(iter_obj) else try self.iteratorClose(iter_obj);
+                    const cur_iter = self.tempRoot(iter_root, iter_obj);
+                    if (is_await) try self.asyncIteratorClose(cur_iter) else try self.iteratorClose(cur_iter);
                     self.signal = ss;
-                    self.ret_value = sr;
+                    self.ret_value = self.tempRoot(sr_root, sr);
                     break;
                 };
             }
+            last = self.tempRoot(last_root, last);
         } else {
             // for-in: enumerate keys (skip null/undefined per spec, ToObject any
             // other primitive — e.g. a string's character indices).
@@ -7897,6 +7918,8 @@ pub const Interpreter = struct {
         // in any case is block-scoped to the switch (and case-test expressions
         // evaluate within it).
         const disc = try self.eval(disc_node);
+        const disc_root = try self.pushTempRoot(disc);
+        defer self.restoreTempRoots(disc_root);
         // The CaseBlock is its own lexical environment only if some case declares a
         // block-scoped binding (let/const/class/function/using). When none does,
         // the cases run in the enclosing scope with no per-switch env allocation
@@ -7942,7 +7965,8 @@ pub const Interpreter = struct {
         var start: ?usize = null;
         for (cases, 0..) |c, i| {
             if (c.@"test") |t| {
-                if (value.strictEquals(disc, try self.eval(t))) {
+                const test_val = try self.eval(t);
+                if (value.strictEquals(self.tempRoot(disc_root, disc), test_val)) {
                     start = i;
                     break;
                 }
@@ -7957,38 +7981,64 @@ pub const Interpreter = struct {
             }
         }
         var last: Value = Value.undef();
+        const last_root = try self.pushTempRoot(last);
+        defer self.restoreTempRoots(last_root);
+        var body_err: ?Value = null;
+        var body_err_root: ?usize = null;
+        defer if (body_err_root) |root| self.restoreTempRoots(root);
         if (start) |si| {
             var i = si;
             outer: while (i < cases.len) : (i += 1) {
                 for (cases[i].body) |stmt| {
                     if (try self.evalHoistedFunctionDecl(stmt)) continue; // lexical function was hoisted above; Annex B update runs now
-                    const r = try self.eval(stmt);
+                    const r = self.eval(stmt) catch |err| {
+                        if (err == error.Throw and block_env != null and
+                            self.tempEnvRoot(block_env_root.?, block_env.?).disposables.items.len != 0)
+                        {
+                            body_err = self.exception;
+                            self.exception = Value.undef();
+                            body_err_root = try self.pushTempRoot(body_err.?);
+                            break :outer;
+                        }
+                        return err;
+                    };
                     if (self.signal != .none) {
                         // UpdateEmpty: a raw break/continue is empty (keep `last`);
                         // a compound statement carries its own folded value.
-                        if (!abruptCompletionEmpty(stmt)) last = r;
+                        if (!abruptCompletionEmpty(stmt)) {
+                            last = r;
+                            self.setTempRoot(last_root, last);
+                        }
                         break :outer;
                     }
                     // UpdateEmpty: an empty statement completion (declarations,
                     // empty statement/block) does not replace the case block's value.
-                    if (!self.stmtCompletionEmpty(stmt)) last = r;
+                    if (!self.stmtCompletionEmpty(stmt)) {
+                        last = r;
+                        self.setTempRoot(last_root, last);
+                    }
                 }
             }
             // An unlabeled `break` exits the switch; a labeled one targets an
             // enclosing loop and must keep propagating.
-            if (self.signal == .brk and self.signal_label == null) self.signal = .none;
+            if (body_err == null and self.signal == .brk and self.signal_label == null) self.signal = .none;
         }
         if (block_env) |be_fallback| if (self.tempEnvRoot(block_env_root.?, be_fallback).disposables.items.len != 0) {
             const be = self.tempEnvRoot(block_env_root.?, be_fallback);
-            if (try self.disposeScope(be, null)) |err| {
+            const pending_err = if (body_err) |err_val| self.tempRoot(body_err_root.?, err_val) else null;
+            if (try self.disposeScope(be, pending_err)) |err| {
                 self.exception = err;
                 return error.Throw;
             }
         };
+        if (body_err) |err_val| {
+            self.exception = self.tempRoot(body_err_root.?, err_val);
+            return error.Throw;
+        }
         // CaseBlockEvaluation returns NormalCompletion(undefined) when no case
         // statement produced a value — a concrete value, never an empty completion.
         self.completion_empty = false;
-        return last;
+        return self.tempRoot(last_root, last);
     }
 
     fn evalWhile(self: *Interpreter, cond: *Node, body: *Node) EvalError!Value {
@@ -11265,18 +11315,21 @@ pub const Interpreter = struct {
     fn deletePropertyValueAtSite(self: *Interpreter, obj: Value, key_ref: DeletePropertyKey, strict: bool, site: EvaluationSite) EvalError!bool {
         if (obj.isNull() or obj.isUndefined())
             return throwNotAnObject(self, obj, site);
+        const obj_root = try self.pushTempRoot(obj);
+        defer self.restoreTempRoots(obj_root);
         if (!obj.isObject()) {
             // ToObject succeeds for every remaining primitive. Its ordinary
             // [[Delete]] still receives a PropertyKey even when the wrapper has
             // no own properties, so object-key coercion remains observable for
             // Number/Boolean as well as String values.
             const key = try key_ref.resolve(self);
-            if (obj.isString()) {
+            const cur_obj = self.tempRoot(obj_root, obj);
+            if (cur_obj.isString()) {
                 if (std.mem.eql(u8, key, "length")) {
                     if (strict) return self.throwError("TypeError", "Unable to delete property.");
                     return false;
                 }
-                if (arrayIndex(key)) |i| if (i < utf16LenOfValue(obj)) {
+                if (arrayIndex(key)) |i| if (i < utf16LenOfValue(cur_obj)) {
                     if (strict) return self.throwError("TypeError", "Unable to delete property.");
                     return false;
                 };
@@ -11284,7 +11337,7 @@ pub const Interpreter = struct {
             return true;
         }
         const key = try key_ref.resolve(self);
-        const ok = try self.deleteOwn(obj.asObj(), key);
+        const ok = try self.deleteOwn(self.tempRoot(obj_root, obj).asObj(), key);
         // Strict mode: a failed delete (a non-configurable property) is a
         // TypeError rather than a `false` result.
         if (!ok and strict) return self.throwError("TypeError", "Unable to delete property.");
@@ -19783,18 +19836,20 @@ pub const Interpreter = struct {
     /// ECMA-262 IteratorClose step 7 requires semantic Object, excluding the
     /// primitive Symbol/BigInt cells that also use the object representation tag.
     pub fn iteratorClose(self: *Interpreter, iter: Value) EvalError!void {
+        const iter_root = try self.pushTempRoot(iter);
+        defer self.restoreTempRoots(iter_root);
         if (iter.isObject() and iter.asObj().generator() != null) {
-            const r = try self.callMethod(iter, "return", &.{});
+            const r = try self.callMethod(self.tempRoot(iter_root, iter), "return", &.{});
             if (!builtins.isRealObject(r)) return self.throwError("TypeError", "iterator 'return' did not return an object");
             return;
         }
         // GetMethod(iterator, "return"): absent (undefined/null) → no close; a
         // present-but-non-callable `return` is a TypeError. A normal-completion
         // close also requires `return()` to return an object.
-        const ret = try self.getProperty(iter, "return");
+        const ret = try self.getProperty(self.tempRoot(iter_root, iter), "return");
         if (ret.isUndefined() or ret.isNull()) return;
         if (!ret.isCallable()) return self.throwError("TypeError", "iterator 'return' is not a function");
-        const r = try self.callValueWithThis(ret, &.{}, iter);
+        const r = try self.callValueWithThis(ret, &.{}, self.tempRoot(iter_root, iter));
         if (!builtins.isRealObject(r)) return self.throwError("TypeError", "iterator 'return' did not return an object");
     }
 
@@ -19802,19 +19857,24 @@ pub const Interpreter = struct {
     /// pending exception (a throw from `return()` is discarded — the original
     /// completion wins). Used when an iterator-helper callback throws.
     pub fn iteratorCloseKeepingThrow(self: *Interpreter, iter: Value) void {
-        const saved = self.exception;
+        var slots = [_]Value{self.exception};
+        var roots = OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
+        self.gc_operand_roots = &roots;
+        defer self.gc_operand_roots = roots.previous;
         self.iteratorClose(iter) catch {};
-        self.exception = saved;
+        self.exception = slots[0];
     }
 
     /// AsyncIteratorClose: invoke and await `iterator.return()` if present. Used
     /// by `for await` for normal/break/return completions, where close errors
     /// replace the original completion.
     fn asyncIteratorClose(self: *Interpreter, iter: Value) EvalError!void {
-        const ret = try self.getProperty(iter, "return");
+        const iter_root = try self.pushTempRoot(iter);
+        defer self.restoreTempRoots(iter_root);
+        const ret = try self.getProperty(self.tempRoot(iter_root, iter), "return");
         if (ret.isUndefined() or ret.isNull()) return;
         if (!ret.isCallable()) return self.throwError("TypeError", "async iterator 'return' is not a function");
-        const r = try self.awaitValue(try self.callValueWithThis(ret, &.{}, iter));
+        const r = try self.awaitValue(try self.callValueWithThis(ret, &.{}, self.tempRoot(iter_root, iter)));
         if (!builtins.isRealObject(r)) return self.throwError("TypeError", "async iterator 'return' did not return an object");
     }
 
@@ -19822,9 +19882,12 @@ pub const Interpreter = struct {
     /// failure (including return lookup, call, await rejection, or result-shape
     /// error) and restore the original thrown value.
     fn asyncIteratorCloseKeepingThrow(self: *Interpreter, iter: Value) void {
-        const saved = self.exception;
+        var slots = [_]Value{self.exception};
+        var roots = OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
+        self.gc_operand_roots = &roots;
+        defer self.gc_operand_roots = roots.previous;
         self.asyncIteratorClose(iter) catch {};
-        self.exception = saved;
+        self.exception = slots[0];
     }
 
     /// Close every iterator in `list` in reverse list order while preserving the
@@ -19832,12 +19895,15 @@ pub const Interpreter = struct {
     /// `return()` raises is discarded. Mirrors IteratorCloseAll over a Throw
     /// completion for the `Iterator.zip` setup phase.
     pub fn closeListKeepingThrow(self: *Interpreter, list: []const Value) void {
-        const saved = self.exception;
+        var slots = [_]Value{self.exception};
+        var roots = OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
+        self.gc_operand_roots = &roots;
+        defer self.gc_operand_roots = roots.previous;
         var i: usize = list.len;
         while (i > 0) {
             i -= 1;
             self.iteratorClose(list[i]) catch {};
-            self.exception = saved;
+            self.exception = slots[0];
         }
     }
 
@@ -30587,24 +30653,45 @@ fn iterProtoDisposeFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
 fn asyncIterProtoDisposeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    const this_root = try self.pushTempRoot(this);
+    defer self.restoreTempRoots(this_root);
     const pobj = try promise.newPromise(self);
-    const p = promise.promiseOf(Value.obj(pobj)).?;
-    const ret = self.getProperty(this, "return") catch {
-        promise.reject(self, p, self.exception) catch {};
-        return Value.obj(pobj);
+    const pobj_root = try self.pushTempRoot(Value.obj(pobj));
+    defer self.restoreTempRoots(pobj_root);
+    const p = promise.promiseOf(self.tempRoot(pobj_root, Value.obj(pobj))).?;
+    const p_root = try self.pushTempPromiseRoot(p);
+    defer self.restoreTempPromiseRoots(p_root);
+
+    const ret = self.getProperty(self.tempRoot(this_root, this), "return") catch |err| {
+        if (err != error.Throw) return err;
+        const reason = self.exception;
+        self.exception = Value.undef();
+        try promise.reject(self, self.tempPromiseRoot(p_root, p), reason);
+        return self.tempRoot(pobj_root, Value.obj(pobj));
     };
-    if (ret.isObject() and ret.asObj().isCallableObject()) {
-        const r = self.callValueWithThis(ret, &.{}, this) catch {
-            promise.reject(self, p, self.exception) catch {};
-            return Value.obj(pobj);
+    if (!ret.isUndefined() and !ret.isNull()) {
+        if (!ret.isCallable()) {
+            const type_err = try self.makeError("TypeError", "async iterator 'return' is not a function");
+            try promise.reject(self, self.tempPromiseRoot(p_root, p), type_err);
+            return self.tempRoot(pobj_root, Value.obj(pobj));
+        }
+        const r = self.callValueWithThis(ret, &.{}, self.tempRoot(this_root, this)) catch |err| {
+            if (err != error.Throw) return err;
+            const reason = self.exception;
+            self.exception = Value.undef();
+            try promise.reject(self, self.tempPromiseRoot(p_root, p), reason);
+            return self.tempRoot(pobj_root, Value.obj(pobj));
         };
-        _ = self.awaitValue(r) catch {
-            promise.reject(self, p, self.exception) catch {};
-            return Value.obj(pobj);
+        _ = self.awaitValue(r) catch |err| {
+            if (err != error.Throw) return err;
+            const reason = self.exception;
+            self.exception = Value.undef();
+            try promise.reject(self, self.tempPromiseRoot(p_root, p), reason);
+            return self.tempRoot(pobj_root, Value.obj(pobj));
         };
     }
-    promise.resolve(self, p, Value.undef()) catch {};
-    return Value.obj(pobj);
+    try promise.resolve(self, self.tempPromiseRoot(p_root, p), Value.undef());
+    return self.tempRoot(pobj_root, Value.obj(pobj));
 }
 
 /// Install a well-known-symbol-keyed method whose `name` is the spec display

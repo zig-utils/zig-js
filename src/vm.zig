@@ -9977,9 +9977,12 @@ fn runChunk(
                 const obj = stack.items[stack.items.len - 1]; // leave object on stack
                 // Only an Object or null sets [[Prototype]]; a Symbol/BigInt (also
                 // object-tagged) or any other value is discarded.
-                if (v.isObject() and !v.asObj().is_symbol and !v.asObj().is_bigint)
-                    obj.asObj().proto = v.asObj()
-                else if (v.isNull()) obj.asObj().proto = null;
+                if (v.isObject() and !v.asObj().is_symbol and !v.asObj().is_bigint) {
+                    obj.asObj().setProtoAtomic(v.asObj());
+                    gc_mod.barrierCellFrom(obj.asObj(), v.asObj());
+                } else if (v.isNull()) {
+                    obj.asObj().setProtoAtomic(null);
+                }
             },
             .init_prop_computed => {
                 // The key was already ToPropertyKey'd by `to_property_key` (emitted
@@ -10212,7 +10215,9 @@ fn runChunk(
                 const kind_index = stack.items.len - 1;
                 const kind: Completion = @fromBackingInt(@intCast(@as(u8, @intFromFloat(stack.items[kind_index].asNum()))));
                 if (kind == .throw) {
-                    vm.env.dispose_pending = stack.items[kind_index - 1];
+                    const thrown = stack.items[kind_index - 1];
+                    vm.env.dispose_pending = thrown;
+                    gc_mod.barrierValueFrom(vm.env, thrown);
                     stack.items[kind_index - 1] = Value.undef();
                     stack.items[kind_index] = Value.num(@floatFromInt(@backingInt(Completion.normal)));
                 }
@@ -10222,10 +10227,21 @@ fn runChunk(
                 // throw): chain it into the pending error the way DisposeResources
                 // does — the newer error wraps the older one in a SuppressedError.
                 const this_err = stack.pop().?;
-                vm.env.dispose_pending = if (vm.env.dispose_pending) |prev|
-                    (vm.makeErrorWithArgs("SuppressedError", &.{ this_err, prev }) catch this_err)
-                else
-                    this_err;
+                const err_root = try vm.pushTempRoot(this_err);
+                defer vm.restoreTempRoots(err_root);
+                const chained = if (vm.env.dispose_pending) |prev| blk: {
+                    const prev_root = try vm.pushTempRoot(prev);
+                    defer vm.restoreTempRoots(prev_root);
+                    break :blk vm.makeErrorWithArgs("SuppressedError", &.{
+                        vm.tempRoot(err_root, this_err),
+                        vm.tempRoot(prev_root, prev),
+                    }) catch |err| switch (err) {
+                        error.OutOfMemory, error.StackExhausted => return err,
+                        else => vm.tempRoot(err_root, this_err),
+                    };
+                } else vm.tempRoot(err_root, this_err);
+                vm.env.dispose_pending = chained;
+                gc_mod.barrierValueFrom(vm.env, chained);
             },
             .enter_with => {
                 // `with (obj)`: push an object Environment Record. ToObject(obj)
@@ -11126,8 +11142,10 @@ fn runChunk(
             },
             .async_iter_close, .async_iter_close_completion => {
                 const it = stack.pop().?;
+                const it_root = try vm.pushTempRoot(it);
+                defer vm.restoreTempRoots(it_root);
                 const is_throw = inst.op == .async_iter_close_completion and completionKindBelowTop(stack) == .throw;
-                const ret = vm.getProperty(it, "return") catch |e| {
+                const ret = vm.getProperty(vm.tempRoot(it_root, it), "return") catch |e| {
                     if (!is_throw or e != error.Throw) return e;
                     vm.exception = stack.items[stack.items.len - 2];
                     try stack.append(stack_alloc, Value.undef());
@@ -11148,7 +11166,7 @@ fn runChunk(
                     }
                     return vm.throwError("TypeError", "async iterator 'return' is not a function");
                 }
-                const r = vm.callValueWithThis(ret, &.{}, it) catch |e| {
+                const r = vm.callValueWithThis(ret, &.{}, vm.tempRoot(it_root, it)) catch |e| {
                     if (!is_throw or e != error.Throw) return e;
                     vm.exception = stack.items[stack.items.len - 2];
                     try stack.append(stack_alloc, Value.undef());
@@ -11454,6 +11472,10 @@ pub fn makeGenerator(vm: *Interpreter, func: *Function, args: []const Value, thi
     const obj = try gc_mod.allocObj(vm.arena);
     obj.* = .{};
     try obj.setGenerator(vm.arena, @ptrCast(g));
+    const obj_root = try vm.pushTempRoot(Value.obj(obj));
+    defer vm.restoreTempRoots(obj_root);
+    const fobj_root: ?usize = if (func.obj) |fobj| try vm.pushTempRoot(Value.obj(fobj)) else null;
+    defer if (fobj_root) |root| vm.restoreTempRoots(root);
     // The instance's [[Prototype]] is the generator function's own `.prototype`
     // object (whose own [[Prototype]] is %GeneratorPrototype%), per
     // OrdinaryCreateFromConstructor. Falls back to %GeneratorPrototype% directly
@@ -11461,17 +11483,25 @@ pub fn makeGenerator(vm: *Interpreter, func: *Function, args: []const Value, thi
     // using the callMethod fast path.
     set_proto: {
         if (func.obj) |fobj| {
-            const fp = try vm.getProperty(Value.obj(fobj), "prototype");
+            const fp = try vm.getProperty(vm.tempRoot(fobj_root.?, Value.obj(fobj)), "prototype");
+            const cur_obj = vm.tempRoot(obj_root, Value.obj(obj)).asObj();
             // GetPrototypeFromConstructor: only an *Object* `.prototype` is used;
             // a Symbol/BigInt (object-tagged here) is "not Object" and falls back.
             if (fp.isObject() and !fp.asObj().is_symbol and !fp.asObj().is_bigint) {
-                obj.proto = fp.asObj();
+                cur_obj.setProtoAtomic(fp.asObj());
+                gc_mod.barrierCellFrom(cur_obj, fp.asObj());
                 break :set_proto;
             }
         }
-        if (func.obj) |fobj| obj.proto = try vm.functionRealmIntrinsicObject(fobj, "\x00GenProto");
+        if (func.obj) |fobj| {
+            const cur_fobj = vm.tempRoot(fobj_root.?, Value.obj(fobj)).asObj();
+            const gen_proto = try vm.functionRealmIntrinsicObject(cur_fobj, "\x00GenProto");
+            const cur_obj = vm.tempRoot(obj_root, Value.obj(obj)).asObj();
+            cur_obj.setProtoAtomic(gen_proto);
+            gc_mod.barrierCellFrom(cur_obj, gen_proto);
+        }
     }
-    return Value.obj(obj);
+    return vm.tempRoot(obj_root, Value.obj(obj));
 }
 
 /// How a generator is being resumed: a normal `.next(v)`, a `.throw(e)` that
