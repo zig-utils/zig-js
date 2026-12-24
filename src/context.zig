@@ -14180,6 +14180,47 @@ test "internal iterator factories bypass Array @@iterator dispatch" {
     )).asBool());
 }
 
+test "URLSearchParams constructor copies URLSearchParams and generic iterables" {
+    try std.testing.expect((try evalIn(
+        \\var src = new URLSearchParams("grant_type=authorization_code&a=1&a=2");
+        \\var copy = new URLSearchParams(src);
+        \\src.set("grant_type", "mutated");
+        \\var fromMap = new URLSearchParams(new Map([["x", "10"], ["y", "20"]]));
+        \\var fromGen = new URLSearchParams((function*() { yield ["k", "v"]; yield ["k", "v2"]; })());
+        \\var fromObj = new URLSearchParams({ alpha: "1", beta: "2" });
+        \\var bad1 = false;
+        \\try { new URLSearchParams([["only_one"]]); } catch (e) { bad1 = e instanceof TypeError; }
+        \\var bad3 = false;
+        \\try { new URLSearchParams([["a", "b", "c"]]); } catch (e) { bad3 = e instanceof TypeError; }
+        \\var badPrim = false;
+        \\try { new URLSearchParams([123]); } catch (e) { badPrim = e instanceof TypeError; }
+        \\copy.get("grant_type") === "authorization_code" &&
+        \\copy.toString() === "grant_type=authorization_code&a=1&a=2" &&
+        \\fromMap.toString() === "x=10&y=20" &&
+        \\fromGen.toString() === "k=v&k=v2" &&
+        \\fromObj.toString() === "alpha=1&beta=2" &&
+        \\bad1 && bad3 && badPrim
+    )).asBool());
+}
+
+test "Intl.DateTimeFormat uses YYYY-MM-DD for CLDR ISO numeric date locales" {
+    try expectEvalStr(
+        "2026-01-05 ; 2026-01-05 ; 2026-10-25 ; 2026-01-05 ; 2026-01-05 ; 2026-01-05 ; 01/05/2026 ; 05.01.2026 ; year:2026|literal:-|month:01|literal:-|day:05",
+        \\var d = Date.UTC(2026, 0, 5, 12);
+        \\var d2 = Date.UTC(2026, 9, 25, 8);
+        \\var ca = new Intl.DateTimeFormat("en-CA", { timeZone: "UTC", year: "numeric", month: "2-digit", day: "2-digit" });
+        \\var caDef = new Intl.DateTimeFormat("en-CA", { timeZone: "UTC" });
+        \\var caLA = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Los_Angeles", year: "numeric", month: "2-digit", day: "2-digit" });
+        \\var frCa = new Intl.DateTimeFormat("fr-CA", { timeZone: "UTC" });
+        \\var sv = new Intl.DateTimeFormat("sv-SE", { timeZone: "UTC" });
+        \\var lt = new Intl.DateTimeFormat("lt", { timeZone: "UTC" });
+        \\var us = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", year: "numeric", month: "2-digit", day: "2-digit" });
+        \\var de = new Intl.DateTimeFormat("de-DE", { timeZone: "UTC", year: "numeric", month: "2-digit", day: "2-digit" });
+        \\var parts = ca.formatToParts(d).map(function(p) { return p.type + ":" + p.value; }).join("|");
+        \\[ca.format(d), caDef.format(d), caLA.format(d2), frCa.format(d), sv.format(d), lt.format(d), us.format(d), de.format(d), parts].join(" ; ")
+    );
+}
+
 test "spread syntax requires and captures an iterator record" {
     try std.testing.expect((try evalIn(
         \\var manualNextCalls = 0;
