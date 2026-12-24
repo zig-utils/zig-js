@@ -365,7 +365,9 @@ pub const Memory = struct {
         if (min_capacity == 0) return error.InvalidCapacity;
         switch (comptime selected.backend) {
             .darwin_map_jit => {
-                if (min_capacity <= darwin_slab_max_suballoc) {
+                const max_cap = maxMappingBytes();
+                const slab_fits_budget = max_cap == 0 or darwin_slab_size <= max_cap;
+                if (min_capacity <= darwin_slab_max_suballoc and slab_fits_budget) {
                     const sub_size = std.mem.alignForward(usize, min_capacity, darwin_suballoc_align);
                     if (!tryReserveMappingBytes(sub_size)) return error.CodeBudgetExceeded;
                     if (darwin_slab_pool.alloc(min_capacity)) |sub| {
@@ -491,6 +493,11 @@ pub const Memory = struct {
 
     pub fn executableBytes(self: *const Memory) []const u8 {
         std.debug.assert(self.state == .executable);
+        if (comptime host_profile) |selected| {
+            if (comptime selected.backend == .darwin_map_jit) {
+                std.debug.assert(darwin_jit_write_depth == 0);
+            }
+        }
         return self.mapping[0..self.used];
     }
 

@@ -947,6 +947,10 @@ pub const NativeFrame = extern struct {
     operation_base_bits: u64 = 0,
     /// Owning execution for retained References and declaration eligibility.
     bytecode_execution: ?*anyopaque = null,
+    /// Relocatable pointers for cross-target/AOT-safe codegen (avoids baking
+    /// process-local virtual addresses directly into generated machine code).
+    ic_seqlock_enabled: *const anyopaque = @ptrCast(&@import("bytecode.zig").ic_seqlock_enabled),
+    evaluate_branch_predicate: *const fn (u64, u64) callconv(.c) u64 = &evaluateBranchPredicate,
 };
 
 /// Pure ToBoolean/IsNullish for tagged branch operands. It neither allocates

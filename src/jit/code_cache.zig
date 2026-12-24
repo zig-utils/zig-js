@@ -241,6 +241,10 @@ pub const Entry = struct {
     active_readers: std.atomic.Value(usize),
     retired: std.atomic.Value(bool),
     symbol_record: ?*SymbolRecord = null,
+    /// Intrusive list link for deferred retirement while readers drain.
+    /// Infallible and allocation-free so `retireEntryLocked` can never OOM or
+    /// spin while holding `CodeCache.lock`.
+    next_retired: ?*Entry = null,
     /// Intrusive list link used exclusively after an entry has been unlinked
     /// with `active_readers == 0` to tear down observability & executable pages
     /// outside `CodeCache.lock`.
@@ -282,7 +286,8 @@ pub const CodeCache = struct {
 
     live: std.ArrayListUnmanaged(*Entry) = .empty,
     id_to_index: std.AutoHashMapUnmanaged(u64, usize) = .empty,
-    retired: std.ArrayListUnmanaged(*Entry) = .empty,
+    retired_head: ?*Entry = null,
+    retired_entries: usize = 0,
 
     next_id: std.atomic.Value(u64) = .init(1),
     epoch: u64 = 1,
@@ -318,14 +323,18 @@ pub const CodeCache = struct {
                 entry.next_destroy = destroy_head;
                 destroy_head = entry;
             }
-            for (self.retired.items) |entry| {
+            var cur_retired = self.retired_head;
+            while (cur_retired) |entry| {
+                cur_retired = entry.next_retired;
+                entry.next_retired = null;
                 std.debug.assert(entry.active_readers.load(.acquire) == 0);
                 entry.next_destroy = destroy_head;
                 destroy_head = entry;
             }
             self.live.deinit(self.allocator);
             self.id_to_index.deinit(self.allocator);
-            self.retired.deinit(self.allocator);
+            self.retired_head = null;
+            self.retired_entries = 0;
             self.live_code_bytes = 0;
             self.live_metadata_bytes = 0;
             self.live_symbol_registrations = 0;
@@ -383,7 +392,7 @@ pub const CodeCache = struct {
             .live_entries = self.live.items.len,
             .live_code_bytes = self.live_code_bytes,
             .live_metadata_bytes = self.live_metadata_bytes,
-            .retired_entries = self.retired.items.len,
+            .retired_entries = self.retired_entries,
             .retired_code_bytes = self.retired_code_bytes,
             .peak_code_bytes = self.peak_code_bytes,
             .total_insertions = self.total_insertions,
@@ -559,7 +568,7 @@ pub const CodeCache = struct {
             self.epoch += 1;
             _ = self.reclaimRetiredLocked(&destroy_head);
             report = self.evictLocked(target_code_bytes, self.config.max_entries, force_young, &destroy_head);
-            empty_after = (self.live.items.len == 0 and self.retired.items.len == 0);
+            empty_after = (self.live.items.len == 0 and self.retired_entries == 0);
         }
         self.destroyChain(destroy_head);
         if (empty_after) {
@@ -577,7 +586,7 @@ pub const CodeCache = struct {
             self.acquireLock();
             defer self.lock.unlock();
             reclaimed = self.reclaimRetiredLocked(&destroy_head);
-            empty_after = (self.live.items.len == 0 and self.retired.items.len == 0);
+            empty_after = (self.live.items.len == 0 and self.retired_entries == 0);
         }
         self.destroyChain(destroy_head);
         if (empty_after) {
@@ -608,17 +617,11 @@ pub const CodeCache = struct {
             self.total_reclamations += 1;
             return;
         }
-        // In-flight readers exist: defer unmap & symbol deregistration until
-        // `reclaimRetired`. If `retired` append OOMs, wait for readers to drain.
-        self.retired.append(self.allocator, entry) catch {
-            while (entry.active_readers.load(.acquire) != 0) {
-                std.atomic.spinLoopHint();
-            }
-            entry.next_destroy = destroy_head.*;
-            destroy_head.* = entry;
-            self.total_reclamations += 1;
-            return;
-        };
+        // In-flight readers exist: push onto the intrusive retired list without
+        // allocating, so `CodeCache.lock` never spins waiting on readers.
+        entry.next_retired = self.retired_head;
+        self.retired_head = entry;
+        self.retired_entries += 1;
         self.retired_code_bytes += entry.code_bytes;
         if (entry.symbol_record != null) self.retired_symbol_registrations += 1;
         self.total_deferred_retirements += 1;
@@ -626,11 +629,12 @@ pub const CodeCache = struct {
 
     fn reclaimRetiredLocked(self: *CodeCache, destroy_head: *?*Entry) usize {
         var reclaimed: usize = 0;
-        var i: usize = 0;
-        while (i < self.retired.items.len) {
-            const entry = self.retired.items[i];
+        var prev_ptr: *?*Entry = &self.retired_head;
+        while (prev_ptr.*) |entry| {
             if (entry.active_readers.load(.acquire) == 0) {
-                _ = self.retired.swapRemove(i);
+                prev_ptr.* = entry.next_retired;
+                entry.next_retired = null;
+                self.retired_entries -= 1;
                 self.retired_code_bytes -= entry.code_bytes;
                 if (entry.symbol_record != null) self.retired_symbol_registrations -= 1;
                 entry.next_destroy = destroy_head.*;
@@ -638,7 +642,7 @@ pub const CodeCache = struct {
                 self.total_reclamations += 1;
                 reclaimed += 1;
             } else {
-                i += 1;
+                prev_ptr = &entry.next_retired;
             }
         }
         return reclaimed;

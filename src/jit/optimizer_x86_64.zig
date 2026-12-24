@@ -440,7 +440,7 @@ fn emitDirectPropertyGuards(
     descriptor: jit.NativeOperationDescriptor,
     comptime access: DirectNamedPropertyAccess,
 ) !void {
-    try asm_.movImm64(.r10, @intFromPtr(&bc.ic_seqlock_enabled));
+    try asm_.load64(.r10, frameMem("ic_seqlock_enabled"));
     try asm_.load8ZeroExt(.r10, Mem.baseDisp(.r10, 0));
     try asm_.testReg32(.r10, .r10);
     try direct.addFallback(try asm_.jccPlaceholder(.ne));
@@ -589,7 +589,7 @@ fn emitDirectGlobalBindingRead(
     var direct = DirectAccess{};
     // Shared-realm execution never warms this cache and must not consume an
     // isolated observation after the Context changes mode.
-    try asm_.movImm64(.r10, @intFromPtr(&bc.ic_seqlock_enabled));
+    try asm_.load64(.r10, frameMem("ic_seqlock_enabled"));
     try asm_.load8ZeroExt(.r10, Mem.baseDisp(.r10, 0));
     try asm_.testReg32(.r10, .r10);
     try direct.addFallback(try asm_.jccPlaceholder(.ne));
@@ -809,7 +809,7 @@ fn emitDirectDenseArrayGuards(
         std.debug.assert(denseListWordOffset("capacity") + @sizeOf(usize) <= @sizeOf(DenseList));
     }
 
-    try asm_.movImm64(.r10, @intFromPtr(&bc.ic_seqlock_enabled));
+    try asm_.load64(.r10, frameMem("ic_seqlock_enabled"));
     try asm_.load8ZeroExt(.r10, Mem.baseDisp(.r10, 0));
     try asm_.testReg32(.r10, .r10);
     try direct.addFallback(try asm_.jccPlaceholder(.ne));
@@ -1173,7 +1173,7 @@ fn emitDirectNativeBuiltinCall(
     ) catch return error.UnsupportedChunk;
 
     var direct = DirectAccess{};
-    try asm_.movImm64(.r10, @intFromPtr(&bc.ic_seqlock_enabled));
+    try asm_.load64(.r10, frameMem("ic_seqlock_enabled"));
     try asm_.load8ZeroExt(.r10, Mem.baseDisp(.r10, 0));
     try asm_.testReg32(.r10, .r10);
     try direct.addFallback(try asm_.jccPlaceholder(.ne));
@@ -1902,7 +1902,7 @@ fn emitOperation(
 
                 try asm_.movReg64(arg0Reg(abi), .rax);
                 try asm_.movImm32(arg1Reg(abi), 0);
-                try asm_.movImm64(.r10, @intFromPtr(&jit.evaluateBranchPredicate));
+                try asm_.load64(.r10, frameMem("evaluate_branch_predicate"));
                 try asm_.callReg(.r10);
                 const slow_done = try asm_.jmpPlaceholder();
 
