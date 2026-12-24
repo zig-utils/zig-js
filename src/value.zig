@@ -2523,8 +2523,8 @@ pub const ObjectRareState = union(ObjectRareTag) {
         context: Value = Value.undef(),
     },
     proxy: struct {
-        target: ?*Object = null,
-        handler: ?*Object = null,
+        target: std.atomic.Value(?*Object) = .init(null),
+        handler: std.atomic.Value(?*Object) = .init(null),
         /// ProxyCreate (10.5.14) gives the proxy a [[Construct]] exactly when
         /// its target is a constructor. Fixed at creation and kept after
         /// revocation, like `ObjectBehaviorFlags.proxy_callable`.
@@ -2711,7 +2711,7 @@ pub const ObjectColdState = struct {
     /// True once a data↔accessor conversion deleted a property while preserving
     /// its key_order slot; when false, live membership in `key_order` is simply
     /// `shape ∪ accessors`, avoiding an O(N) linear scan per property insertion.
-    key_order_has_conversion: bool = false,
+    key_order_pending_conversions: u32 = 0,
     /// True when each non-empty slice in `arg_map_names` was duplicated into
     /// the object's backing allocator (dynamic-code functions, #1143).
     arg_map_names_owned_strings: bool = false,
@@ -2765,6 +2765,9 @@ pub const ObjectPrimitiveState = extern union {
     },
     bigint: extern struct {
         value: i128 = 0,
+        /// `text` was copied into the object's own backing and is released
+        /// with it on GC finalization (see `setBigIntText`).
+        text_owned: bool = false,
         text: ObjectOptionalBytes = .{},
     },
 };
@@ -3713,7 +3716,10 @@ pub const Object = struct {
             .boxed_primitive = self.boxedPrimitive(),
             .async_context_callback = if (self.asyncContextFrame()) |frame| frame.callback else null,
             .async_context = if (self.asyncContextFrame()) |frame| frame.context else null,
-            .weak_ref_target_slot = if (self.behavior.is_weak_ref) self.weakRefTargetSlot() else null,
+            .weak_ref_target_slot = if (self.behavior.is_weak_ref and cold != null and cold.?.hasRare(.weak_ref))
+                &cold.?.rare.weak_ref.target
+            else
+                null,
             .js_function = self.jsFunction(),
             .bound_function = self.boundFunction(),
             .promise_data = self.promiseData(),
@@ -3819,6 +3825,14 @@ pub const Object = struct {
         return cold.rare.primitive.bigint.text.get();
     }
 
+    pub fn setBigIntText(self: *Object, fallback: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!void {
+        _ = try self.ensureRare(fallback, .primitive, .{ .bigint = .{} });
+        const backing = self.backingFor(fallback, "cold");
+        const bigint = &self.coldState().?.rare.primitive.bigint;
+        bigint.text = .init(try backing.dupe(u8, text));
+        bigint.text_owned = self.backingAllocatorIfActive() != null;
+    }
+
     pub fn setPrimitiveState(self: *Object, fallback: std.mem.Allocator, primitive: ObjectPrimitiveState) std.mem.Allocator.Error!void {
         const state = try self.ensureRare(fallback, .primitive, primitive);
         state.* = primitive;
@@ -3891,8 +3905,13 @@ pub const Object = struct {
     }
 
     pub fn setModuleNs(self: *Object, fallback: std.mem.Allocator, module_ns: *anyopaque) std.mem.Allocator.Error!void {
-        const state = try self.ensureRare(fallback, .module_ns, .{});
-        state.ptr = module_ns;
+        gc_runtime.barrierFrom(@ptrCast(self), module_ns);
+        const state = try self.ensureRare(fallback, .module_ns, .{ .ptr = module_ns });
+        if (state.ptr != module_ns) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.ptr = module_ns;
+        }
     }
 
     pub inline fn weakRefTarget(self: *const Object) ?*Object {
@@ -3902,8 +3921,12 @@ pub const Object = struct {
     }
 
     pub fn setWeakRefTarget(self: *Object, fallback: std.mem.Allocator, target: *Object) std.mem.Allocator.Error!void {
-        const state = try self.ensureRare(fallback, .weak_ref, .{});
-        state.target = target;
+        const state = try self.ensureRare(fallback, .weak_ref, .{ .target = target });
+        if (state.target != target) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.target = target;
+        }
     }
 
     pub inline fn weakRefTargetSlot(self: *Object) *?*Object {
@@ -3928,9 +3951,16 @@ pub const Object = struct {
         callback: HostCallback,
         context: *anyopaque,
     ) std.mem.Allocator.Error!void {
-        const state = try self.ensureRare(fallback, .host_callback, .{});
-        state.callback = callback;
-        state.context = context;
+        const state = try self.ensureRare(fallback, .host_callback, .{
+            .callback = callback,
+            .context = context,
+        });
+        if (state.callback != callback or state.context != context) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.callback = callback;
+            state.context = context;
+        }
     }
 
     pub inline fn boxedPrimitive(self: *const Object) ?Value {
@@ -3940,8 +3970,13 @@ pub const Object = struct {
     }
 
     pub fn setBoxedPrimitive(self: *Object, fallback: std.mem.Allocator, primitive: Value) std.mem.Allocator.Error!void {
-        const state = try self.ensureRare(fallback, .boxed_primitive, .{});
-        state.value = primitive;
+        gcBarrier(self, primitive);
+        const state = try self.ensureRare(fallback, .boxed_primitive, .{ .value = primitive });
+        if (state.value.bits != primitive.bits) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.value = primitive;
+        }
     }
 
     pub inline fn generator(self: *const Object) ?*anyopaque {
@@ -3951,8 +3986,13 @@ pub const Object = struct {
     }
 
     pub fn setGenerator(self: *Object, fallback: std.mem.Allocator, raw_generator: *anyopaque) std.mem.Allocator.Error!void {
-        const state = try self.ensureRare(fallback, .generator, .{});
-        state.ptr = raw_generator;
+        gc_runtime.barrierFrom(@ptrCast(self), raw_generator);
+        const state = try self.ensureRare(fallback, .generator, .{ .ptr = raw_generator });
+        if (state.ptr != raw_generator) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.ptr = raw_generator;
+        }
     }
 
     pub inline fn iteratorHelper(self: *const Object) ?*IterHelper {
@@ -3962,8 +4002,13 @@ pub const Object = struct {
     }
 
     pub fn setIteratorHelper(self: *Object, fallback: std.mem.Allocator, helper: *IterHelper) std.mem.Allocator.Error!void {
-        const state = try self.ensureRare(fallback, .iter_helper, .{});
-        state.ptr = helper;
+        gc_runtime.barrierFrom(@ptrCast(self), helper);
+        const state = try self.ensureRare(fallback, .iter_helper, .{ .ptr = helper });
+        if (state.ptr != helper) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.ptr = helper;
+        }
     }
 
     pub inline fn boundFunction(self: *const Object) ?*anyopaque {
@@ -3973,8 +4018,13 @@ pub const Object = struct {
     }
 
     pub fn setBoundFunction(self: *Object, fallback: std.mem.Allocator, bound_function: *anyopaque) std.mem.Allocator.Error!void {
-        const state = try self.ensureRare(fallback, .bound_function, .{});
-        state.ptr = bound_function;
+        gc_runtime.barrierFrom(@ptrCast(self), bound_function);
+        const state = try self.ensureRare(fallback, .bound_function, .{ .ptr = bound_function });
+        if (state.ptr != bound_function) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.ptr = bound_function;
+        }
     }
 
     pub inline fn asyncContextFrame(self: *const Object) ?*@FieldType(ObjectRareState, "async_context_frame") {
@@ -3989,21 +4039,30 @@ pub const Object = struct {
         callback: Value,
         context: Value,
     ) std.mem.Allocator.Error!void {
-        const state = try self.ensureRare(fallback, .async_context_frame, .{});
-        state.callback = callback;
-        state.context = context;
+        gcBarrier(self, callback);
+        gcBarrier(self, context);
+        const state = try self.ensureRare(fallback, .async_context_frame, .{
+            .callback = callback,
+            .context = context,
+        });
+        if (state.callback.bits != callback.bits or state.context.bits != context.bits) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.callback = callback;
+            state.context = context;
+        }
     }
 
     pub inline fn proxyTarget(self: *const Object) ?*Object {
         const cold = self.coldState() orelse return null;
         if (!cold.hasRare(.proxy)) return null;
-        return cold.rare.proxy.target;
+        return cold.rare.proxy.target.load(.acquire);
     }
 
     pub inline fn proxyHandler(self: *const Object) ?*Object {
         const cold = self.coldState() orelse return null;
         if (!cold.hasRare(.proxy)) return null;
-        return cold.rare.proxy.handler;
+        return cold.rare.proxy.handler.load(.acquire);
     }
 
     pub fn setProxyState(
@@ -4013,9 +4072,15 @@ pub const Object = struct {
         handler: *Object,
         constructor: bool,
     ) std.mem.Allocator.Error!void {
-        const state = try self.ensureRare(fallback, .proxy, .{});
-        state.target = target;
-        state.handler = handler;
+        gcBarrier(self, Value.obj(target));
+        gcBarrier(self, Value.obj(handler));
+        const state = try self.ensureRare(fallback, .proxy, .{
+            .target = .init(target),
+            .handler = .init(handler),
+            .constructor = constructor,
+        });
+        state.target.store(target, .release);
+        state.handler.store(handler, .release);
         state.constructor = constructor;
     }
 
@@ -4029,8 +4094,8 @@ pub const Object = struct {
     pub fn clearProxyState(self: *Object) void {
         const cold = self.coldState() orelse return;
         if (!cold.hasRare(.proxy)) return;
-        cold.rare.proxy.target = null;
-        cold.rare.proxy.handler = null;
+        cold.rare.proxy.target.store(null, .release);
+        cold.rare.proxy.handler.store(null, .release);
     }
 
     pub inline fn arrayBuffer(self: *const Object) ?*ArrayBufferData {
@@ -4056,18 +4121,32 @@ pub const Object = struct {
     }
 
     pub fn setArrayBuffer(self: *Object, fallback: std.mem.Allocator, data: *ArrayBufferData) std.mem.Allocator.Error!void {
-        const state = try self.bufferViewState(fallback);
-        state.array_buffer = data;
+        const state = try self.ensureRare(fallback, .buffer_view, .{ .array_buffer = data });
+        if (state.array_buffer != data) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.array_buffer = data;
+        }
     }
 
     pub fn setTypedArray(self: *Object, fallback: std.mem.Allocator, data: *TypedArrayData) std.mem.Allocator.Error!void {
-        const state = try self.bufferViewState(fallback);
-        state.typed_array = data;
+        gcBarrier(self, Value.obj(data.buffer));
+        const state = try self.ensureRare(fallback, .buffer_view, .{ .typed_array = data });
+        if (state.typed_array != data) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.typed_array = data;
+        }
     }
 
     pub fn setDataView(self: *Object, fallback: std.mem.Allocator, data: *DataViewData) std.mem.Allocator.Error!void {
-        const state = try self.bufferViewState(fallback);
-        state.data_view = data;
+        gcBarrier(self, Value.obj(data.buffer));
+        const state = try self.ensureRare(fallback, .buffer_view, .{ .data_view = data });
+        if (state.data_view != data) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.data_view = data;
+        }
     }
 
     pub fn clearArrayBuffer(self: *Object) void {
@@ -4243,8 +4322,12 @@ pub const Object = struct {
         // record. Shade it before sidecar publication so an incremental mark
         // cannot observe the owner first and collect the newly installed tag.
         gcBarrier(self, data.locale);
-        const state = try self.ensureRare(fallback, .intl_locale, .{});
-        state.ptr = data;
+        const state = try self.ensureRare(fallback, .intl_locale, .{ .ptr = data });
+        if (state.ptr != data) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.ptr = data;
+        }
     }
 
     pub fn clearIntlLocaleData(self: *Object) void {
@@ -4431,6 +4514,7 @@ pub const Object = struct {
     }
 
     pub fn setPromiseData(self: *Object, fallback: std.mem.Allocator, data: *anyopaque) std.mem.Allocator.Error!void {
+        gc_runtime.barrierFrom(@ptrCast(self), data);
         // A Promise wrapper is created unpublished with no native/host payload.
         // Reuse that hot word instead of allocating ObjectStorageState plus the
         // full exotic sidecar for one pointer on every Promise allocation.
@@ -4439,8 +4523,12 @@ pub const Object = struct {
             self.private_data_tag = .promise;
             return;
         }
-        const state = try self.ensureRare(fallback, .promise, .{});
-        state.ptr = data;
+        const state = try self.ensureRare(fallback, .promise, .{ .ptr = data });
+        if (state.ptr != data) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.ptr = data;
+        }
     }
 
     /// Preserve the intrinsic Promise edge before `private_data` is transferred
@@ -4448,8 +4536,13 @@ pub const Object = struct {
     pub fn spillPromiseData(self: *Object, fallback: std.mem.Allocator) std.mem.Allocator.Error!void {
         if (self.private_data_tag != .promise) return;
         const data = self.private_data orelse return;
-        const state = try self.ensureRare(fallback, .promise, .{});
-        state.ptr = data;
+        gc_runtime.barrierFrom(@ptrCast(self), data);
+        const state = try self.ensureRare(fallback, .promise, .{ .ptr = data });
+        if (state.ptr != data) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.ptr = data;
+        }
         self.private_data = null;
         self.private_data_tag = .none;
     }
@@ -4461,8 +4554,13 @@ pub const Object = struct {
     }
 
     pub fn setCtorRef(self: *Object, fallback: std.mem.Allocator, ctor: *Object) std.mem.Allocator.Error!void {
-        const state = try self.ensureRare(fallback, .constructor, .{});
-        state.ptr = ctor;
+        gcBarrier(self, Value.obj(ctor));
+        const state = try self.ensureRare(fallback, .constructor, .{ .ptr = ctor });
+        if (state.ptr != ctor) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.ptr = ctor;
+        }
     }
 
     pub inline fn holesMap(self: *const Object) ?*SparseArrayHoleState {
@@ -6768,7 +6866,8 @@ pub const Object = struct {
             try self.ensureKeyOrderUnlocked(arena);
             const order = self.keyOrder().?;
             const cold_state = self.coldState().?;
-            const needs_add = if (cold_state.key_order_has_conversion)
+            const consumed_conversion = cold_state.key_order_pending_conversions > 0;
+            const needs_add = if (consumed_conversion)
                 keyOrderNeedsAdd(order, name)
             else
                 self.shape == null or self.shape.?.lookup(name) == null;
@@ -6796,6 +6895,8 @@ pub const Object = struct {
             if (pending_order_key) |owned| {
                 order.appendAssumeCapacity(.{ .key = owned });
                 pending_order_key = null;
+            } else if (consumed_conversion and cold_state.key_order_pending_conversions > 0) {
+                cold_state.key_order_pending_conversions -= 1;
             }
             inserted = true;
             break :entry gop.value_ptr;
@@ -7303,14 +7404,17 @@ pub const Object = struct {
         };
         const child = transition.shape;
         var pending_order_key: ?[]const u8 = null;
+        var consumed_conversion = false;
         if (self.keyOrder()) |order| {
             const cold_state = self.coldState().?;
-            const should_append = if (cold_state.key_order_has_conversion)
+            const has_pending_conversion = cold_state.key_order_pending_conversions > 0;
+            const should_append = if (has_pending_conversion)
                 keyOrderNeedsAdd(order, name)
             else if (self.accessorsMap()) |acc|
                 !acc.contains(self.installedNameHashContext(), name)
             else
                 true;
+            if (has_pending_conversion and !should_append) consumed_conversion = true;
             if (should_append) {
                 const alloc = try self.keyOrderAllocator(arena);
                 try order.ensureUnusedCapacity(alloc, 1);
@@ -7332,6 +7436,12 @@ pub const Object = struct {
             try self.appendSlot(arena, v);
         }
         self.publishShapeUnlocked(child);
+        if (consumed_conversion) {
+            if (self.coldState()) |cold_state| {
+                if (cold_state.key_order_pending_conversions > 0)
+                    cold_state.key_order_pending_conversions -= 1;
+            }
+        }
         if (canonicalIndex(name) != null) {
             self.has_indexed_property.store(true, .monotonic);
             self.indexed_own_seen.store(true, .release);
@@ -7491,7 +7601,7 @@ pub const Object = struct {
         var pending_order_allocator: ?std.mem.Allocator = null;
         errdefer if (pending_order_key) |owned| pending_order_allocator.?.free(owned);
         if (preserve_order) {
-            if (self.coldState()) |cold| cold.key_order_has_conversion = true;
+            if (self.coldState()) |cold| cold.key_order_pending_conversions +|= 1;
         } else {
             try self.ensureKeyOrderUnlocked(arena);
             const order = self.keyOrder().?;
@@ -7604,7 +7714,7 @@ pub const Object = struct {
         var pending_order_key: ?[]const u8 = null;
         const next = (try current.deleteTransition(key)) orelse return true;
         if (preserve_order) {
-            if (self.coldState()) |cold| cold.key_order_has_conversion = true;
+            if (self.coldState()) |cold| cold.key_order_pending_conversions +|= 1;
         } else {
             const order = self.keyOrder().?;
             const alloc = try self.keyOrderAllocator(arena);
@@ -7663,6 +7773,7 @@ pub const Object = struct {
         const scratch = scratch_state.allocator();
         const live = self.ownKeysUnlockedWithScratch(scratch, scratch) catch return;
         self.replaceKeyOrderUnlocked(arena, live) catch return;
+        if (self.coldState()) |cold| cold.key_order_pending_conversions = 0;
     }
 
     fn maybeCompactNamedDataUnlocked(self: *Object, arena: std.mem.Allocator, root: *Shape) void {
@@ -7680,8 +7791,8 @@ pub const Object = struct {
     /// until every fallible allocation has succeeded.
     fn compactNamedDataUnlocked(self: *Object, arena: std.mem.Allocator, root: *Shape) std.mem.Allocator.Error!void {
         const current = self.shape orelse return;
-        const slot_alloc = self.slotsAllocator(arena);
-        var scratch_state = std.heap.ArenaAllocator.init(slot_alloc);
+        const scratch_backing = self.backingAllocatorIfActive() orelse arena;
+        var scratch_state = std.heap.ArenaAllocator.init(scratch_backing);
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
         const Entry = struct { name: []const u8, value: Value };
@@ -7706,7 +7817,13 @@ pub const Object = struct {
             compact_shape = try compact_shape.transitionFromState(entry.name, .absent);
 
         var replacement: ?*ObjectSlotsState = null;
+        var slots_backing_activated = false;
+        var slot_alloc: std.mem.Allocator = scratch_backing;
         if (entries.items.len > inline_slot_capacity) {
+            const backing = self.backingForTracked(arena, "slots");
+            slots_backing_activated = backing.activated;
+            slot_alloc = backing.allocator;
+            errdefer if (slots_backing_activated) self.deactivateBacking("slots");
             const state = try slot_alloc.create(ObjectSlotsState);
             state.* = .{};
             errdefer slot_alloc.destroy(state);
@@ -7717,18 +7834,18 @@ pub const Object = struct {
         }
 
         for (entries.items) |entry| gcBarrier(self, entry.value);
-        const storage = self.storageState().?;
         const old_slots = self.slotsState();
         if (replacement) |state| {
-            storage.slots.store(state, .release);
+            self.storageState().?.slots.store(state, .release);
         } else {
             for (entries.items, 0..) |entry, index| self.inline_slots[index] = entry.value;
-            storage.slots.store(null, .release);
+            if (self.storageState()) |storage| storage.slots.store(null, .release);
         }
         self.publishShapeUnlocked(compact_shape);
         if (old_slots) |state| {
-            state.list.deinit(slot_alloc);
-            slot_alloc.destroy(state);
+            const free_alloc = self.backingAllocatorIfActive() orelse arena;
+            state.list.deinit(free_alloc);
+            free_alloc.destroy(state);
         }
         if (replacement == null) self.deactivateBacking("slots");
     }
@@ -7888,6 +8005,7 @@ pub const Value = extern struct {
     pub const Kind = enum { undefined, null, boolean, number, string, object };
 
     inline fn boxed(tag: u3, payload: u64) Value {
+        std.debug.assert(payload & ~payload_mask == 0);
         return .{ .bits = box_mask | (@as(u64, tag) << tag_shift) | payload };
     }
     inline fn boxedTag(self: Value) u3 {

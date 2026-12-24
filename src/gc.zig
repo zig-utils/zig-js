@@ -438,8 +438,8 @@ pub fn relocateObjectRareStrong(o: *Object, v: anytype) void {
             gc_relocation.rewriteValueSlot(v, &cold.rare.async_context_frame.context);
         },
         .proxy => {
-            gc_relocation.rewriteOptionalSlot(v, Object, &cold.rare.proxy.target);
-            gc_relocation.rewriteOptionalSlot(v, Object, &cold.rare.proxy.handler);
+            gc_relocation.rewriteAtomicOptionalSlot(v, Object, &cold.rare.proxy.target);
+            gc_relocation.rewriteAtomicOptionalSlot(v, Object, &cold.rare.proxy.handler);
         },
         .buffer_view => {
             if (cold.rare.buffer_view.typed_array) |typed|
@@ -1617,10 +1617,11 @@ fn finalizeObjectBacking(o: *Object, a: std.mem.Allocator) usize {
     const flags = storage.backing_flags;
 
     if (flags.slots) {
-        const state = o.slotsState().?;
-        state.list.deinit(a);
-        a.destroy(state);
-        storage.slots.store(null, .release);
+        if (o.slotsState()) |state| {
+            state.list.deinit(a);
+            a.destroy(state);
+            storage.slots.store(null, .release);
+        }
         released += 1;
     }
     if (flags.elements) {
@@ -1855,6 +1856,11 @@ fn finalizeObjectBacking(o: *Object, a: std.mem.Allocator) usize {
             if (cold.rare.primitive.symbol.description.get()) |description| a.free(description);
             cold.rare.primitive.symbol.description = .{};
             cold.rare.primitive.symbol.description_owned = false;
+        }
+        if (o.is_bigint and cold.hasRare(.primitive) and cold.rare.primitive.bigint.text_owned) {
+            if (cold.rare.primitive.bigint.text.get()) |text| a.free(text);
+            cold.rare.primitive.bigint.text = .{};
+            cold.rare.primitive.bigint.text_owned = false;
         }
         if (cold.hasRare(.error_state) and cold.rare.error_state.name_owned) {
             if (cold.rare.error_state.name.len != 0) a.free(cold.rare.error_state.name);

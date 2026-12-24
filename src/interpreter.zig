@@ -14853,13 +14853,15 @@ pub const Interpreter = struct {
         if (std.fmt.parseInt(i128, s, 10)) |v| return self.makeBigInt(v) else |_| {}
         const o = try gc_mod.allocObj(self.arena);
         o.* = .{ .is_bigint = true };
-        try o.setPrimitiveState(self.arena, .{ .bigint = .{ .text = .init(s) } });
+        try o.setBigIntText(self.arena, s);
         try self.finishBigInt(o);
         return Value.obj(o);
     }
 
     pub fn makeBigIntFromNumber(self: *Interpreter, n: f64) EvalError!Value {
-        var managed = try std.math.big.int.Managed.init(self.arena);
+        const scratch = gc_mod.temporaryAllocator(self.arena);
+        var managed = try std.math.big.int.Managed.init(scratch);
+        defer managed.deinit();
         const limb_bits = @bitSizeOf(std.math.big.Limb);
         try managed.ensureCapacity((1076 + limb_bits - 1) / limb_bits);
         var mutable = managed.toMutable();
@@ -29513,7 +29515,9 @@ pub fn orderBigIntObjectAgainstInteger(
         return std.math.order(big.bigIntValue(), @as(i128, number));
     }
     var lhs = try managedBigIntFromObject(arena, big);
+    defer lhs.deinit();
     var rhs = try std.math.big.int.Managed.initSet(arena, number);
+    defer rhs.deinit();
     return lhs.toConst().order(rhs.toConst());
 }
 
@@ -29526,6 +29530,7 @@ pub fn orderBigIntObjectAgainstDouble(
     if (number == std.math.inf(f64)) return .lt;
     if (number == -std.math.inf(f64)) return .gt;
     var lhs = try managedBigIntFromObject(arena, big);
+    defer lhs.deinit();
     return bigVsFiniteF64(arena, &lhs, number);
 }
 
@@ -29535,7 +29540,9 @@ pub fn orderBigIntObjects(
     rhs_object: *value.Object,
 ) error{OutOfMemory}!std.math.Order {
     var lhs = try managedBigIntFromObject(arena, lhs_object);
+    defer lhs.deinit();
     var rhs = try managedBigIntFromObject(arena, rhs_object);
+    defer rhs.deinit();
     return lhs.toConst().order(rhs.toConst());
 }
 
@@ -29543,44 +29550,62 @@ fn makeBigIntFromManaged(self: *Interpreter, managed: *const std.math.big.int.Ma
     if (managed.toInt(i128)) |small| {
         return self.makeBigInt(small);
     } else |_| {}
-    const text = managed.toString(self.arena, 10, .lower) catch |err| switch (err) {
+    const scratch = gc_mod.temporaryAllocator(self.arena);
+    const text = managed.toString(scratch, 10, .lower) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => unreachable,
     };
+    defer scratch.free(text);
     return self.makeBigIntText(text);
 }
 
 pub fn addBigIntObjects(self: *Interpreter, lhs_object: *value.Object, rhs_object: *value.Object) EvalError!Value {
-    var lhs = try managedBigIntFromObject(self.arena, lhs_object);
-    var rhs = try managedBigIntFromObject(self.arena, rhs_object);
-    var result = try std.math.big.int.Managed.init(self.arena);
+    const scratch = gc_mod.temporaryAllocator(self.arena);
+    var lhs = try managedBigIntFromObject(scratch, lhs_object);
+    defer lhs.deinit();
+    var rhs = try managedBigIntFromObject(scratch, rhs_object);
+    defer rhs.deinit();
+    var result = try std.math.big.int.Managed.init(scratch);
+    defer result.deinit();
     try result.add(&lhs, &rhs);
     return makeBigIntFromManaged(self, &result);
 }
 
 pub fn makeTimevalBigInt(self: *Interpreter, nsec: i64, sec: i64) EvalError!Value {
-    var big_nsec = try std.math.big.int.Managed.initSet(self.arena, nsec);
-    var big_sec = try std.math.big.int.Managed.initSet(self.arena, sec);
-    var million = try std.math.big.int.Managed.initSet(self.arena, 1_000_000);
-    var product = try std.math.big.int.Managed.init(self.arena);
-    var result = try std.math.big.int.Managed.init(self.arena);
+    const scratch = gc_mod.temporaryAllocator(self.arena);
+    var big_nsec = try std.math.big.int.Managed.initSet(scratch, nsec);
+    defer big_nsec.deinit();
+    var big_sec = try std.math.big.int.Managed.initSet(scratch, sec);
+    defer big_sec.deinit();
+    var million = try std.math.big.int.Managed.initSet(scratch, 1_000_000);
+    defer million.deinit();
+    var product = try std.math.big.int.Managed.init(scratch);
+    defer product.deinit();
+    var result = try std.math.big.int.Managed.init(scratch);
+    defer result.deinit();
     try product.mul(&big_sec, &million);
     try result.add(&product, &big_nsec);
     return makeBigIntFromManaged(self, &result);
 }
 
 pub fn negateBigIntObject(self: *Interpreter, big: *value.Object) EvalError!Value {
-    if (big.bigIntText() == null) return self.makeBigInt(-%big.bigIntValue());
-    var input = try managedBigIntFromObject(self.arena, big);
+    if (big.bigIntText() == null and big.bigIntValue() != std.math.minInt(i128))
+        return self.makeBigInt(-big.bigIntValue());
+    const scratch = gc_mod.temporaryAllocator(self.arena);
+    var input = try managedBigIntFromObject(scratch, big);
+    defer input.deinit();
     input.negate();
     return makeBigIntFromManaged(self, &input);
 }
 
 pub fn bitNotBigIntObject(self: *Interpreter, big: *value.Object) EvalError!Value {
     if (big.bigIntText() == null) return self.makeBigInt(~big.bigIntValue());
-    var input = try managedBigIntFromObject(self.arena, big);
+    const scratch = gc_mod.temporaryAllocator(self.arena);
+    var input = try managedBigIntFromObject(scratch, big);
+    defer input.deinit();
     input.negate();
-    var out = try std.math.big.int.Managed.init(self.arena);
+    var out = try std.math.big.int.Managed.init(scratch);
+    defer out.deinit();
     try out.addScalar(&input, -1);
     return makeBigIntFromManaged(self, &out);
 }
@@ -31766,8 +31791,8 @@ fn weakRefConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
     if (!canBeHeldWeakly(target)) return self.throwError("TypeError", "First argument to WeakRef should be an object or a non-registered symbol");
     self.noteWeakWork();
     const o = (try self.newObject()).asObj();
-    o.behavior.is_weak_ref = true;
     try o.setWeakRefTarget(self.arena, target.asObj());
+    o.behavior.is_weak_ref = true;
     gc_mod.barrierWeak(o);
     if (try self.protoFromCtor("WeakRef")) |pr| o.setProtoAtomic(pr);
     return Value.obj(o);
@@ -31778,6 +31803,9 @@ fn weakRefDerefFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or !this.asObj().behavior.is_weak_ref) return self.throwError("TypeError", "WeakRef.prototype.deref called on a non-WeakRef");
     const target = this.asObj().weakRefTarget() orelse return Value.undef();
+    // Shade the weakly held target on deref so an active concurrent/incremental
+    // mark cannot sweep it after handing a strong reference back to JS.
+    gc_mod.barrierCell(target);
     return Value.obj(target);
 }
 
