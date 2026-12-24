@@ -315,6 +315,9 @@ pub const CachePolicy = struct {
     max_entries: usize = 256,
     /// Maximum aggregate bytes across all `.zjsast` files in one directory (0 = unlimited).
     max_total_bytes: u64 = 128 * 1024 * 1024,
+    /// Minimum age before an abandoned `.tmp` file may be unlinked during pruning,
+    /// protecting concurrent writers' in-flight temp files before `rename`.
+    tmp_grace_ns: i96 = 60 * std.time.ns_per_s,
 };
 
 pub const default_policy: CachePolicy = .{};
@@ -593,10 +596,15 @@ pub fn pruneDirectory(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, polic
         tmp_names.deinit(gpa);
     }
 
+    const now_ns: i96 = if (policy.tmp_grace_ns > 0) std.Io.Timestamp.now(io, .real).nanoseconds else 0;
     var it = handle.iterate();
     while (it.next(io) catch null) |item| {
         if (item.kind != .file) continue;
         if (std.mem.endsWith(u8, item.name, ".tmp")) {
+            if (policy.tmp_grace_ns > 0) {
+                const tmp_stat = handle.statFile(io, item.name, .{}) catch continue;
+                if (now_ns - tmp_stat.mtime.nanoseconds < policy.tmp_grace_ns) continue;
+            }
             try tmp_names.append(gpa, try gpa.dupe(u8, item.name));
             continue;
         }
@@ -817,7 +825,8 @@ test "script_cache: bounded CachePolicy evicts oldest entries and removes orphan
     try std.testing.expectEqual(@as(usize, 0), report.removed_tmp_files); // already cleaned by storeWithPolicy!
 
     // Also verify tight byte-budget eviction reduces entries to <= 1.
-    const byte_report = try pruneDirectory(alloc, io, dir, .{ .max_entries = 10, .max_total_bytes = 1 });
+    const byte_report = try pruneDirectory(alloc, io, dir, .{ .max_entries = 10, .max_total_bytes = 1, .tmp_grace_ns = 0 });
     try std.testing.expectEqual(@as(usize, 0), byte_report.entries_after);
     try std.testing.expectEqual(@as(usize, 2), byte_report.evicted_entries);
+    try std.testing.expectEqual(@as(usize, 1), byte_report.removed_tmp_files);
 }

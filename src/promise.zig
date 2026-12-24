@@ -1599,7 +1599,7 @@ const LockedSettlement = struct {
                 } else {
                     jobs.appendAssumeCapacity(task);
                 }
-                for (0..pair_count) |_| promise_profile.recordMicrotaskEnqueue(false);
+                promise_profile.recordMicrotaskEnqueues(pair_count, false);
             } else if (reservation) |slot| {
                 jobs.cancelTransactionSlot();
                 slot.active = false;
