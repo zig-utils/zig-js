@@ -3990,7 +3990,7 @@ pub const Parser = struct {
                     continue;
                 }
                 if (c == '`') {
-                    state.offset = scanTemplateSource(self.source, state.offset) orelse break;
+                    state.offset = (try scanTemplateSource(self.scratch_allocator, self.source, state.offset)) orelse break;
                     continue;
                 }
                 if (c == '/' and state.offset + 1 < self.source.len and self.source[state.offset + 1] == '/') {
@@ -5166,6 +5166,10 @@ pub const Parser = struct {
         defer pending.deinit(self.scratch_allocator);
         var visited = std.AutoHashMapUnmanaged(ParenScanState, void).empty;
         defer visited.deinit(self.scratch_allocator);
+        var open_offsets: std.ArrayListUnmanaged(usize) = .empty;
+        defer open_offsets.deinit(self.scratch_allocator);
+        var forked_ambiguity = false;
+        try open_offsets.append(self.scratch_allocator, open_offset);
         try pending.append(self.scratch_allocator, .{ .offset = open_offset + 1, .depth = 1 });
 
         while (pending.pop()) |initial| {
@@ -5180,7 +5184,7 @@ pub const Parser = struct {
                     continue;
                 }
                 if (c == '`') {
-                    state.offset = scanTemplateSource(self.source, state.offset) orelse break;
+                    state.offset = (try scanTemplateSource(self.scratch_allocator, self.source, state.offset)) orelse break;
                     continue;
                 }
                 if (c == '/' and state.offset + 1 < self.source.len and self.source[state.offset + 1] == '/') {
@@ -5194,19 +5198,29 @@ pub const Parser = struct {
                     continue;
                 }
                 if (c == '/') {
-                    if (scanRegexSource(self.source, state.offset)) |regex_end|
+                    if (scanRegexSource(self.source, state.offset)) |regex_end| {
+                        forked_ambiguity = true;
+                        open_offsets.clearRetainingCapacity();
                         try pending.append(self.scratch_allocator, .{ .offset = regex_end, .depth = state.depth });
+                    }
                     state.offset += if (state.offset + 1 < self.source.len and self.source[state.offset + 1] == '=') 2 else 1;
                     continue;
                 }
                 if (c == '(') {
                     state.depth += 1;
+                    if (!forked_ambiguity) try open_offsets.append(self.scratch_allocator, state.offset);
                 } else if (c == ')') {
                     state.depth -= 1;
-                    if (state.depth == 0) {
-                        var after = state.offset + 1;
-                        while (after < self.source.len and std.ascii.isWhitespace(self.source[after])) after += 1;
-                        if (after + 1 < self.source.len and self.source[after] == '=' and self.source[after + 1] == '>') return true;
+                    if (!forked_ambiguity and open_offsets.items.len > 0) {
+                        const matched_open = open_offsets.pop().?;
+                        const is_arrow = followedByArrowOnSameLine(self.source, state.offset + 1);
+                        try self.arrow_lookahead.put(self.token_allocator, matched_open, is_arrow);
+                        if (state.depth == 0) {
+                            if (is_arrow) return true;
+                            break;
+                        }
+                    } else if (state.depth == 0) {
+                        if (followedByArrowOnSameLine(self.source, state.offset + 1)) return true;
                         break;
                     }
                 }
@@ -5216,11 +5230,46 @@ pub const Parser = struct {
         return false;
     }
 
+    fn followedByArrowOnSameLine(source: []const u8, start: usize) bool {
+        var i = start;
+        while (i < source.len) {
+            if (lex.lineTerminatorLen(source, i) != null) return false;
+            const c = source[i];
+            if (c == ' ' or c == '\t' or c == 0x0b or c == 0x0c) {
+                i += 1;
+                continue;
+            }
+            if (c == 0xc2 and i + 1 < source.len and source[i + 1] == 0xa0) {
+                i += 2;
+                continue;
+            }
+            if (c == 0xef and i + 2 < source.len and source[i + 1] == 0xbb and source[i + 2] == 0xbf) {
+                i += 3;
+                continue;
+            }
+            if (c == '/' and i + 1 < source.len and source[i + 1] == '*') {
+                const end = std.mem.indexOfPos(u8, source, i + 2, "*/") orelse return false;
+                var k = i + 2;
+                while (k < end) : (k += 1) {
+                    if (lex.lineTerminatorLen(source, k) != null) return false;
+                }
+                i = end + 2;
+                continue;
+            }
+            break;
+        }
+        return i + 1 < source.len and source[i] == '=' and source[i + 1] == '>';
+    }
+
     fn scanQuotedSource(source: []const u8, start: usize, quote: u8) ?usize {
         var i = start + 1;
         while (i < source.len) {
             if (source[i] == '\\') {
-                i += 2;
+                if (i + 2 < source.len and source[i + 1] == '\r' and source[i + 2] == '\n') {
+                    i += 3;
+                } else {
+                    i += 2;
+                }
                 continue;
             }
             if (source[i] == quote) return i + 1;
@@ -5230,55 +5279,72 @@ pub const Parser = struct {
         return null;
     }
 
-    fn scanTemplateSource(source: []const u8, start: usize) ?usize {
+    /// Iterative template scanner (no mutual recursion on nested `${`...`}`).
+    fn scanTemplateSource(scratch: std.mem.Allocator, source: []const u8, start: usize) std.mem.Allocator.Error!?usize {
+        var brace_depths: std.ArrayListUnmanaged(usize) = .empty;
+        defer brace_depths.deinit(scratch);
+        var in_template = true;
         var i = start + 1;
         while (i < source.len) {
-            if (source[i] == '\\') {
-                i += 2;
-                continue;
+            if (in_template) {
+                if (source[i] == '\\') {
+                    if (i + 2 < source.len and source[i + 1] == '\r' and source[i + 2] == '\n') {
+                        i += 3;
+                    } else {
+                        i += 2;
+                    }
+                    continue;
+                }
+                if (source[i] == '`') {
+                    i += 1;
+                    if (brace_depths.items.len == 0) return i;
+                    in_template = false;
+                    continue;
+                }
+                if (source[i] == '$' and i + 1 < source.len and source[i + 1] == '{') {
+                    try brace_depths.append(scratch, 0);
+                    i += 2;
+                    in_template = false;
+                    continue;
+                }
+                i += 1;
+            } else {
+                const c = source[i];
+                if (c == '\'' or c == '"') {
+                    i = scanQuotedSource(source, i, c) orelse return null;
+                    continue;
+                }
+                if (c == '`') {
+                    i += 1;
+                    in_template = true;
+                    continue;
+                }
+                if (c == '/' and i + 1 < source.len and source[i + 1] == '/') {
+                    i += 2;
+                    while (i < source.len and lex.lineTerminatorLen(source, i) == null) i += 1;
+                    continue;
+                }
+                if (c == '/' and i + 1 < source.len and source[i + 1] == '*') {
+                    const end = std.mem.indexOfPos(u8, source, i + 2, "*/") orelse return null;
+                    i = end + 2;
+                    continue;
+                }
+                switch (c) {
+                    '{' => brace_depths.items[brace_depths.items.len - 1] += 1,
+                    '}' => {
+                        const top = &brace_depths.items[brace_depths.items.len - 1];
+                        if (top.* == 0) {
+                            _ = brace_depths.pop();
+                            i += 1;
+                            in_template = true;
+                            continue;
+                        }
+                        top.* -= 1;
+                    },
+                    else => {},
+                }
+                i += 1;
             }
-            if (source[i] == '`') return i + 1;
-            if (source[i] == '$' and i + 1 < source.len and source[i + 1] == '{') {
-                i = scanTemplateSubstitutionSource(source, i + 2) orelse return null;
-                continue;
-            }
-            i += 1;
-        }
-        return null;
-    }
-
-    fn scanTemplateSubstitutionSource(source: []const u8, start: usize) ?usize {
-        var i = start;
-        var brace_depth: usize = 0;
-        while (i < source.len) {
-            const c = source[i];
-            if (c == '\'' or c == '"') {
-                i = scanQuotedSource(source, i, c) orelse return null;
-                continue;
-            }
-            if (c == '`') {
-                i = scanTemplateSource(source, i) orelse return null;
-                continue;
-            }
-            if (c == '/' and i + 1 < source.len and source[i + 1] == '/') {
-                i += 2;
-                while (i < source.len and lex.lineTerminatorLen(source, i) == null) i += 1;
-                continue;
-            }
-            if (c == '/' and i + 1 < source.len and source[i + 1] == '*') {
-                const end = std.mem.indexOfPos(u8, source, i + 2, "*/") orelse return null;
-                i = end + 2;
-                continue;
-            }
-            switch (c) {
-                '{' => brace_depth += 1,
-                '}' => {
-                    if (brace_depth == 0) return i + 1;
-                    brace_depth -= 1;
-                },
-                else => {},
-            }
-            i += 1;
         }
         return null;
     }

@@ -1473,13 +1473,17 @@ pub const Lexer = struct {
             },
             .digit => {
                 const num = try self.lexNumber();
-                if (self.i < self.src.len) if (self.identStartLen()) |identifier_start_len| {
-                    if (identifier_start_len == 0) {
-                        const identifier_start = self.i;
-                        return self.fail(LexError.UnexpectedCharacter, .numeric_escaped_identifier, identifier_start);
+                if (self.i < self.src.len) {
+                    if (std.ascii.isDigit(self.src[self.i]))
+                        return self.fail(LexError.UnexpectedCharacter, .numeric_identifier, start);
+                    if (self.identStartLen()) |identifier_start_len| {
+                        if (identifier_start_len == 0) {
+                            const identifier_start = self.i;
+                            return self.fail(LexError.UnexpectedCharacter, .numeric_escaped_identifier, identifier_start);
+                        }
+                        return self.fail(LexError.UnexpectedCharacter, .numeric_identifier, start);
                     }
-                    return self.fail(LexError.UnexpectedCharacter, .numeric_identifier, start);
-                };
+                }
                 return num;
             },
             .quote => return self.lexString(),
@@ -1487,13 +1491,17 @@ pub const Lexer = struct {
             .dot => {
                 if (std.ascii.isDigit(self.peek2())) {
                     const num = try self.lexNumber();
-                    if (self.i < self.src.len) if (self.identStartLen()) |identifier_start_len| {
-                        if (identifier_start_len == 0) {
-                            const identifier_start = self.i;
-                            return self.fail(LexError.UnexpectedCharacter, .numeric_escaped_identifier, identifier_start);
+                    if (self.i < self.src.len) {
+                        if (std.ascii.isDigit(self.src[self.i]))
+                            return self.fail(LexError.UnexpectedCharacter, .numeric_identifier, start);
+                        if (self.identStartLen()) |identifier_start_len| {
+                            if (identifier_start_len == 0) {
+                                const identifier_start = self.i;
+                                return self.fail(LexError.UnexpectedCharacter, .numeric_escaped_identifier, identifier_start);
+                            }
+                            return self.fail(LexError.UnexpectedCharacter, .numeric_identifier, start);
                         }
-                        return self.fail(LexError.UnexpectedCharacter, .numeric_identifier, start);
-                    };
+                    }
                     return num;
                 }
             },
@@ -1894,7 +1902,11 @@ pub const Lexer = struct {
                     while (j < self.src.len) {
                         const ch = self.src[j];
                         if (ch < '0' or ch > '9') break;
-                        if (exp_val < 1000) exp_val = exp_val * 10 + (ch - '0');
+                        if (exp_val >= 1000) {
+                            ok = false;
+                            break;
+                        }
+                        exp_val = exp_val * 10 + (ch - '0');
                         j += 1;
                     }
                     if (j == exp_start) {
@@ -1934,15 +1946,31 @@ pub const Lexer = struct {
                 }
             }
         }
+        const int_start = self.i;
         while (self.i < self.src.len and (std.ascii.isDigit(self.src[self.i]) or self.src[self.i] == '_')) self.i += 1;
-        if (self.peek() == '.') {
-            self.i += 1;
-            while (self.i < self.src.len and (std.ascii.isDigit(self.src[self.i]) or self.src[self.i] == '_')) self.i += 1;
-        }
-        if (self.peek() == 'e' or self.peek() == 'E') {
-            self.i += 1;
-            if (self.peek() == '+' or self.peek() == '-') self.i += 1;
-            while (self.i < self.src.len and (std.ascii.isDigit(self.src[self.i]) or self.src[self.i] == '_')) self.i += 1;
+        const int_end = self.i;
+        // ECMA-262 12.9.3 + B.1.1: a LegacyOctalIntegerLiteral (`0` followed
+        // strictly by octal digits `0`-`7`) terminates before `.` or `e`/`E`
+        // (so `012.toString()` accesses property `.toString` on `10`, while
+        // `012.5` and `012e2` are SyntaxErrors). A NonOctalDecimalIntegerLiteral
+        // containing `8` or `9` (e.g. `08.5`, `09e2`) still accepts `.` / `e`.
+        const is_legacy_octal_int = blk: {
+            if (int_end - int_start <= 1 or self.src[int_start] != '0') break :blk false;
+            for (self.src[int_start..int_end]) |c| {
+                if (c < '0' or c > '7') break :blk false;
+            }
+            break :blk true;
+        };
+        if (!is_legacy_octal_int) {
+            if (self.peek() == '.') {
+                self.i += 1;
+                while (self.i < self.src.len and (std.ascii.isDigit(self.src[self.i]) or self.src[self.i] == '_')) self.i += 1;
+            }
+            if (self.peek() == 'e' or self.peek() == 'E') {
+                self.i += 1;
+                if (self.peek() == '+' or self.peek() == '-') self.i += 1;
+                while (self.i < self.src.len and (std.ascii.isDigit(self.src[self.i]) or self.src[self.i] == '_')) self.i += 1;
+            }
         }
         // Decimal separators must sit between two decimal digits — `.`, `e`,
         // signs, and the `n` suffix are not digits, so e.g. `1_.5`, `1_e3`, `1_n`
