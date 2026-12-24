@@ -14994,6 +14994,87 @@ export fn ZJSContextStopCPUProfile(ctx: JSContextRef) callconv(.c) JSStringRef {
     return @ptrCast(string);
 }
 
+/// Mirrors `ZJSHeapStatistics` in `include/zig-js/Extensions.h`.
+pub const ZJSHeapStatistics = extern struct {
+    live_bytes: usize,
+    last_full_collection_bytes: usize,
+    external_bytes: usize,
+    array_buffer_bytes: usize,
+    live_cells: usize,
+    protected_values: usize,
+    global_objects: usize,
+    collections: usize,
+    full_collections: usize,
+};
+
+/// Heap accounting of a context's group, without collecting or tracing.
+export fn ZJSContextGetHeapStatistics(ctx: JSContextRef, statistics: ?*ZJSHeapStatistics) callconv(.c) bool {
+    const out = statistics orelse return false;
+    const context = ctxFrom(ctx) orelse return false;
+    const group = privateGroupFromVM(JSC__JSGlobalObject__vm(ctx)) orelse return false;
+    const accounting = group.primary.runtimeHeapAccounting();
+    const array_buffers = privateVMExternalMemory(group);
+    // The hidden owner of a precise group is not a realm the host created.
+    var protected: usize = group.primary.c_api_handles.items.len;
+    var globals: usize = 0;
+    var primary_listed = false;
+    for (group.contexts.items) |realm| {
+        globals += 1;
+        if (realm == group.primary) primary_listed = true else protected += realm.c_api_handles.items.len;
+    }
+    if (!primary_listed and context == group.primary) globals += 1;
+    out.* = .{
+        .live_bytes = accounting.live_bytes,
+        .last_full_collection_bytes = accounting.last_full_collection_bytes,
+        .external_bytes = privateSaturatingAdd(array_buffers, group.reported_extra_memory.load(.acquire)),
+        .array_buffer_bytes = array_buffers,
+        .live_cells = if (group.primary.gc) |heap| heap.accounting().live_cells else 0,
+        .protected_values = protected,
+        .global_objects = globals,
+        .collections = accounting.collections,
+        .full_collections = accounting.full_collections,
+    };
+    return true;
+}
+
+/// The reachable graph as V8 `.heapsnapshot` JSON, or null when it could not
+/// be built. Release the string with JSStringRelease.
+export fn ZJSContextCreateHeapSnapshot(ctx: JSContextRef) callconv(.c) JSStringRef {
+    _ = ctxFrom(ctx) orelse return null;
+    const group = privateGroupFromVM(JSC__JSGlobalObject__vm(ctx)) orelse return null;
+    const json = privateGenerateHeapSnapshotV8(group, gpa) catch return null;
+    defer gpa.free(json);
+    return @ptrCast(JsString.create(gpa, json) catch return null);
+}
+
+/// Complete one full collection before returning, also from a native function
+/// that JavaScript called: unlike JSGarbageCollect, which requires that no
+/// JavaScript is executing, this scans the native stack while an interpreter is
+/// active. Returns whether a collection ran.
+export fn ZJSContextCollectGarbage(ctx: JSContextRef) callconv(.c) bool {
+    const context = ctxFrom(ctx) orelse return false;
+    if (context.gc == null) return false;
+    context.lockActiveInterpreters();
+    const active = context.active_interpreters.items.len;
+    const machine = if (active == 0) null else context.active_interpreters.items[active - 1];
+    context.unlockActiveInterpreters();
+    if (machine == null) {
+        const before = context.runtimeHeapAccounting().full_collections;
+        JSGarbageCollect(ctx);
+        return context.runtimeHeapAccounting().full_collections != before;
+    }
+    const group: ?*CContextGroup = if (context.c_api_group) |opaque_group| @ptrCast(@alignCast(opaque_group)) else null;
+    if (group) |owner| if (owner.gc_defer_depth.load(.acquire) != 0) {
+        privateQueueCollection(owner);
+        return false;
+    };
+    if (!context.collectForAllocationFailure(machine)) return false;
+    if (group) |owner| {
+        if (owner.collection_epoch != std.math.maxInt(u64)) owner.collection_epoch += 1;
+    }
+    return true;
+}
+
 /// Start (or restart) a clean per-VM session. Restarting intentionally discards
 /// unconsumed samples; it never appends a second timeline onto the first.
 export fn Bun__startCPUProfiler(vm_ref: ?*anyopaque) callconv(.c) void {
@@ -25208,6 +25289,75 @@ test "C-API: a context's CPU profile names the functions that ran" {
     try std.testing.expect(std.mem.indexOf(u8, json, "busyProfiledWork") != null);
     // Stopped: a second stop has nothing to give.
     try std.testing.expect(ZJSContextStopCPUProfile(ctx) == null);
+}
+
+fn testCollectFromNative(
+    ctx: JSContextRef,
+    _: JSObjectRef,
+    _: JSObjectRef,
+    _: usize,
+    _: [*c]const JSValueRef,
+    _: ExceptionRef,
+) callconv(.c) JSValueRef {
+    return JSValueMakeBoolean(ctx, ZJSContextCollectGarbage(ctx));
+}
+
+test "C-API: heap statistics, snapshot, and a collection inside running JavaScript" {
+    const ctx = ZJSGlobalContextCreateGarbageCollected(false) orelse return error.JSCInitFailed;
+    defer JSGlobalContextRelease(ctx);
+    const name = JSStringCreateWithUTF8CString("collectNow") orelse return error.StringInitFailed;
+    defer JSStringRelease(name);
+    const collect = JSObjectMakeFunctionWithCallback(ctx, name, testCollectFromNative) orelse return error.FunctionInitFailed;
+    var exception: JSValueRef = null;
+    JSObjectSetProperty(ctx, JSContextGetGlobalObject(ctx), name, @ptrCast(collect), 0, &exception);
+    try std.testing.expect(exception == null);
+
+    var before: ZJSHeapStatistics = undefined;
+    try std.testing.expect(ZJSContextGetHeapStatistics(ctx, &before));
+    try std.testing.expect(!ZJSContextGetHeapStatistics(ctx, null));
+    try std.testing.expect(before.live_bytes > 0 and before.live_cells > 0);
+    try std.testing.expect(before.global_objects >= 1);
+    JSValueProtect(ctx, @ptrCast(collect));
+    var protected: ZJSHeapStatistics = undefined;
+    try std.testing.expect(ZJSContextGetHeapStatistics(ctx, &protected));
+    try std.testing.expectEqual(before.protected_values + 1, protected.protected_values);
+    JSValueUnprotect(ctx, @ptrCast(collect));
+
+    // Everything live at the call is held only by locals, arguments, closures
+    // and half-evaluated expressions.
+    const script = JSStringCreateWithUTF8CString(
+        \\class SnapshotMarker { constructor(n) { this.n = n } }
+        \\globalThis.kept = new SnapshotMarker(1);
+        \\(function run(argument) {
+        \\  const local = [new SnapshotMarker(2), { text: 'a' + argument.n }];
+        \\  const closure = () => local[0].n;
+        \\  let garbage = 0;
+        \\  for (let i = 0; i < 20000; i++) garbage += [i, { i }].length;
+        \\  const sums = [{ v: 1 }.v + (collectNow() ? 10 : 0) + { v: 5 }.v];
+        \\  for (let i = 0; i < 20000; i++) garbage += [i, { i }].length;
+        \\  return sums[0] === 16 && closure() === 2 && local[1].text === 'a7' && garbage === 80000 && kept.n === 1;
+        \\})({ n: 7 })
+    ) orelse return error.StringInitFailed;
+    defer JSStringRelease(script);
+    const result = JSEvaluateScript(ctx, script, null, null, 1, &exception);
+    try std.testing.expect(exception == null);
+    try std.testing.expect(JSValueToBoolean(ctx, result));
+    var after: ZJSHeapStatistics = undefined;
+    try std.testing.expect(ZJSContextGetHeapStatistics(ctx, &after));
+    try std.testing.expect(after.full_collections > before.full_collections);
+
+    const snapshot = ZJSContextCreateHeapSnapshot(ctx) orelse return error.NoSnapshot;
+    defer JSStringRelease(snapshot);
+    const capacity = JSStringGetMaximumUTF8CStringSize(snapshot);
+    const buffer = try std.testing.allocator.alloc(u8, capacity);
+    defer std.testing.allocator.free(buffer);
+    const json = buffer[0 .. JSStringGetUTF8CString(snapshot, buffer.ptr, capacity) - 1];
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("nodes").?.array.items.len > 7);
+
+    // Quiescent use takes the ordinary path.
+    try std.testing.expect(ZJSContextCollectGarbage(ctx));
 }
 
 test "C-API: create + release context, round-trip a number" {

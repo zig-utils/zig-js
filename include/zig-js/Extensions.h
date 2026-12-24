@@ -40,6 +40,26 @@ JS_EXPORT ZJSGCCompactionStatus ZJSContextCompactGarbage(
 JS_EXPORT bool ZJSContextStartCPUProfile(JSContextRef ctx, uint32_t intervalMicroseconds);
 JS_EXPORT JSStringRef ZJSContextStopCPUProfile(JSContextRef ctx);
 
+/* Heap accounting of a context's group. Reading it neither collects nor traces. */
+typedef struct ZJSHeapStatistics {
+    size_t liveBytes;
+    size_t lastFullCollectionBytes;
+    size_t externalBytes;
+    size_t arrayBufferBytes;
+    size_t liveCells;
+    size_t protectedValues;
+    size_t globalObjects;
+    size_t collections;
+    size_t fullCollections;
+} ZJSHeapStatistics;
+JS_EXPORT bool ZJSContextGetHeapStatistics(JSContextRef ctx, ZJSHeapStatistics* statistics);
+/* The reachable graph as V8 .heapsnapshot JSON; release with JSStringRelease. */
+JS_EXPORT JSStringRef ZJSContextCreateHeapSnapshot(JSContextRef ctx);
+/* Complete a full collection before returning, also from a native function that
+ * JavaScript called (JSGarbageCollect requires that no JavaScript is running).
+ * Protect values that only native memory other than the stack refers to. */
+JS_EXPORT bool ZJSContextCollectGarbage(JSContextRef ctx);
+
 /* Keep the parsed trees of large scripts (32 KB and up) this context evaluates
  * in the directory `path` (created when missing; NULL turns it off), so the next
  * evaluation of the same source, here or in a later process, skips parsing.
