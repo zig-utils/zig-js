@@ -31224,6 +31224,41 @@ test "enable_gc nursery: owner barriers preserve old object, environment, and pr
     try std.testing.expectEqualStrings("promise-7", promise_text.asStr());
 }
 
+test "enable_gc nursery: literals of a lazily compiled nested callback outlive its first closure" {
+    // A nested function compiles on its first call and its chunk is kept on the
+    // enclosing function's template. Here the encloser runs over an empty list
+    // first, so it is compiled and tenured before the callback ever runs. The
+    // chunk's literals are then young cells behind an old function, and the only
+    // young closure over them dies with the call. BugHQ's Mac app lost
+    // `i.level === 'error'` this way once a refresh had run.
+    const ctx = try Context.createWith(std.testing.allocator, .{ .enable_gc = true, .enable_jit = false });
+    defer ctx.destroy();
+    _ = try ctx.evaluate(
+        \\globalThis.issues = [];
+        \\globalThis.api = (() => ({
+        \\  count() { return issues.map(i => (i.level === 'error') + ':' + 'literal').join(); },
+        \\  nested() { return issues.map(i => [i].map(j => (j.level === 'error') + ':' + 'inner')[0]).join(); }
+        \\}))();
+        \\api.count() + api.nested();
+    );
+    ctx.collectGarbage();
+    for (0..runtime_gc_tenuring_age) |_| ctx.gc.?.collectYoung();
+
+    _ = try ctx.evaluate("issues.push({ level: ['er', 'ror'].join('') });");
+    const calls = "api.count() + ',' + api.nested()";
+    const expected = "true:literal,true:inner";
+    try std.testing.expectEqualStrings(expected, (try ctx.evaluate(calls)).asStr());
+    // One cycle per age, so the literals are checked while young and once tenured.
+    for (0..runtime_gc_tenuring_age + 1) |_| {
+        ctx.gc.?.collectYoung();
+        // Reuse any slot the cycle freed before reading the literals again.
+        _ = try ctx.evaluate("for (let i = 0; i < 256; i++) ({ filler: 'filler' + i });");
+        try std.testing.expectEqualStrings(expected, (try ctx.evaluate(calls)).asStr());
+    }
+    ctx.collectGarbage();
+    try std.testing.expectEqualStrings(expected, (try ctx.evaluate(calls)).asStr());
+}
+
 test "enable_gc nursery: a Set's delete tombstone survives behind an old set" {
     // Long-lived sets that keep gaining and losing members across minor
     // collections, as a UI's subscriber sets do. A delete stores a new
