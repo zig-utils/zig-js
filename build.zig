@@ -175,6 +175,8 @@ pub fn build(b: *std.Build) void {
     const mod = b.addModule("js", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
+        // Number formatting and the C allocator call libc directly.
+        .link_libc = true,
         .imports = &.{
             .{ .name = "regex", .module = regex_mod },
             .{ .name = "gc", .module = gc_mod },
