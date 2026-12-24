@@ -877,6 +877,7 @@ pub fn build(b: *std.Build) void {
         .{ "call-checkpoint-gc", "c_api_call_checkpoint_gc.c", "Verify C call completion roots during real checkpoint GC" },
         .{ "reentrant-scripts", "c_api_reentrant_scripts.c", "Verify nested public Script completion, job order and scope" },
         .{ "reentrant-timers", "c_api_reentrant_timers.c", "Verify nested Script timer checkpoint ownership" },
+        .{ "suspendable-relocation", "c_api_suspendable_relocation.c", "Verify scopes suspended under user code survive a moving collection" },
     }) |fixture_spec| {
         const fixture = b.addExecutable(.{
             .name = "c-api-" ++ fixture_spec[0],

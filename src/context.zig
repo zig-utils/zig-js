@@ -11997,11 +11997,20 @@ pub const Context = struct {
 
     fn evalModuleBody(self: *Context, machine: *interp.Interpreter, m: *Module) interp.EvalError!void {
         if (m.evaluated or m.async_suspended) return;
+        // The module body runs user code, so the importer's state is restored
+        // from rooted slots that a relocating checkpoint can rewrite.
         const saved_env = machine.env;
+        const saved_env_root = try machine.pushTempEnvRoot(saved_env);
+        defer machine.restoreTempEnvRoots(saved_env_root);
         const saved_this = machine.this_value;
         const saved_mod = machine.call_state.cur_module;
         const saved_import_meta_slot = machine.call_state.import_meta_slot;
         const saved_import_meta_obj = machine.call_state.import_meta_obj;
+        const saved_value_roots = try machine.pushTempRootSlice(&.{
+            saved_this,
+            if (saved_import_meta_obj) |object| Value.obj(object) else Value.undef(),
+        });
+        defer machine.restoreTempRoots(saved_value_roots);
         const saved_stack_trace_call_frame = machine.stack_trace_call_frame;
         var stack_trace_call_frame = interp.StackTraceCallFrame{
             .function_identity = @intFromPtr(m),
@@ -12015,11 +12024,14 @@ pub const Context = struct {
         machine.call_state.import_meta_obj = m.import_meta_slot.load();
         machine.stack_trace_call_frame = &stack_trace_call_frame;
         defer {
-            machine.env = saved_env;
-            machine.this_value = saved_this;
+            machine.env = machine.tempEnvRoot(saved_env_root, saved_env);
+            machine.this_value = machine.tempRoot(saved_value_roots, saved_this);
             machine.call_state.cur_module = saved_mod;
             machine.call_state.import_meta_slot = saved_import_meta_slot;
-            machine.call_state.import_meta_obj = saved_import_meta_obj;
+            machine.call_state.import_meta_obj = if (saved_import_meta_obj) |object|
+                machine.tempRoot(saved_value_roots + 1, Value.obj(object)).asObj()
+            else
+                null;
             machine.stack_trace_call_frame = saved_stack_trace_call_frame;
         }
         if (!m.body_hoisted) {

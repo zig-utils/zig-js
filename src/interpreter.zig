@@ -5971,27 +5971,31 @@ pub const Interpreter = struct {
     /// Register a `using`/`await using` resource on the current scope. Validates
     /// it has a [Symbol.dispose] / [Symbol.asyncDispose] method (null/undefined is
     /// a permitted no-op resource).
-    pub fn addDisposable(self: *Interpreter, val: Value, is_async: bool) EvalError!void {
-        if (val.isNull() or val.isUndefined()) {
+    pub fn addDisposable(self: *Interpreter, initial_val: Value, is_async: bool) EvalError!void {
+        if (initial_val.isNull() or initial_val.isUndefined()) {
             if (!is_async) return;
             const locked = self.env.lockBindingsForWrite(); // traceEnv reads disposables; serialize the append
             defer self.env.unlockBindingsForWrite(locked);
             try self.env.disposables.append(self.env.bindingAllocator(), .{ .value = Value.undef(), .method = Value.undef(), .is_async = true, .await_result = true });
             return;
         }
-        if (!val.isObject()) return self.throwError("TypeError", "a 'using' declaration value must be an object or null/undefined");
+        if (!initial_val.isObject()) return self.throwError("TypeError", "a 'using' declaration value must be an object or null/undefined");
+        // The disposer lookups below can run user getters that relocate `val`.
+        const val_root = try self.pushTempRoot(initial_val);
+        defer self.restoreTempRoots(val_root);
         var method: Value = Value.undef();
         var await_result = false;
         if (is_async) {
-            if (self.wellKnownSymbolKey("asyncDispose")) |k| method = try self.getProperty(val, k);
+            if (self.wellKnownSymbolKey("asyncDispose")) |k| method = try self.getProperty(self.tempRoot(val_root, initial_val), k);
             await_result = !(method.isUndefined() or method.isNull());
             if (method.isUndefined() or method.isNull()) {
-                if (self.wellKnownSymbolKey("dispose")) |k| method = try self.getProperty(val, k);
+                if (self.wellKnownSymbolKey("dispose")) |k| method = try self.getProperty(self.tempRoot(val_root, initial_val), k);
             }
         } else if (self.wellKnownSymbolKey("dispose")) |k| {
-            method = try self.getProperty(val, k);
+            method = try self.getProperty(self.tempRoot(val_root, initial_val), k);
         }
         if (!method.isCallable()) return self.throwError("TypeError", "a 'using' declaration value must have a [Symbol.dispose] method");
+        const val = self.tempRoot(val_root, initial_val);
         self.env.barrierStoredValue(val);
         self.env.barrierStoredValue(method);
         const locked = self.env.lockBindingsForWrite(); // traceEnv reads disposables; serialize the append
@@ -6003,13 +6007,19 @@ pub const Interpreter = struct {
     /// `body_err` (the scope body's thrown value, if any). A disposal error
     /// becomes the pending completion, wrapping any earlier one in a
     /// SuppressedError. Returns the value to re-throw, or null on clean exit.
-    pub fn disposeScope(self: *Interpreter, env: *Environment, body_err: ?Value) EvalError!?Value {
+    pub fn disposeScope(self: *Interpreter, initial_env: *Environment, body_err: ?Value) EvalError!?Value {
+        var env = initial_env;
         var pending = body_err orelse env.dispose_pending;
         env.dispose_pending = null;
+        const env_root = try self.pushTempEnvRoot(initial_env);
+        defer self.restoreTempEnvRoots(env_root);
+        const pending_root = try self.pushTempRoot(pending orelse Value.undef());
+        defer self.restoreTempRoots(pending_root);
         var i = env.disposables.items.len;
         while (i > 0) {
             i -= 1;
             const d = env.disposables.items[i];
+            if (pending) |prev| self.setTempRoot(pending_root, prev);
             var dispose_err: ?Value = null;
             if (d.method.isUndefined()) {
                 if (d.is_async) {
@@ -6033,6 +6043,9 @@ pub const Interpreter = struct {
                 dispose_err = self.exception;
                 self.exception = Value.undef();
             }
+            // The disposer ran user code, which may have relocated both.
+            env = self.tempEnvRoot(env_root, env);
+            if (pending) |prev| pending = self.tempRoot(pending_root, prev);
             if (dispose_err) |this_err| {
                 pending = if (pending) |prev|
                     (self.makeErrorWithArgs("SuppressedError", &.{ this_err, prev }) catch this_err)
@@ -6049,13 +6062,19 @@ pub const Interpreter = struct {
         return pending;
     }
 
-    pub fn disposeScopeAsyncStep(self: *Interpreter, env: *Environment) EvalError!?Value {
+    pub fn disposeScopeAsyncStep(self: *Interpreter, initial_env: *Environment) EvalError!?Value {
+        var env = initial_env;
         var pending: ?Value = env.dispose_pending;
         env.dispose_pending = null;
+        const env_root = try self.pushTempEnvRoot(initial_env);
+        defer self.restoreTempEnvRoots(env_root);
+        const pending_root = try self.pushTempRoot(pending orelse Value.undef());
+        defer self.restoreTempRoots(pending_root);
         while (env.disposables.items.len > 0) {
             const idx = env.disposables.items.len - 1;
             const d = env.disposables.items[idx];
             env.disposables.shrinkRetainingCapacity(idx);
+            if (pending) |prev| self.setTempRoot(pending_root, prev);
             var dispose_err: ?Value = null;
             // The caller awaits the returned value and resumes with another
             // step; the error accumulated so far must already be back on the
@@ -6067,7 +6086,8 @@ pub const Interpreter = struct {
                 }
             } else if (self.callValueWithThis(d.method, &.{}, d.value)) |rv| {
                 if (d.is_async and d.await_result) {
-                    env.dispose_pending = pending;
+                    env = self.tempEnvRoot(env_root, env);
+                    env.dispose_pending = if (pending) |prev| self.tempRoot(pending_root, prev) else null;
                     return rv;
                 }
             } else |e| {
@@ -6075,6 +6095,9 @@ pub const Interpreter = struct {
                 dispose_err = self.exception;
                 self.exception = Value.undef();
             }
+            // The disposer ran user code, which may have relocated both.
+            env = self.tempEnvRoot(env_root, env);
+            if (pending) |prev| pending = self.tempRoot(pending_root, prev);
             if (dispose_err) |this_err| {
                 pending = if (pending) |prev|
                     (self.makeErrorWithArgs("SuppressedError", &.{ this_err, prev }) catch this_err)
@@ -26662,15 +26685,18 @@ fn promiseResolveForConstructor(self: *Interpreter, c: Value, v: Value) EvalErro
 /// promise whose observable `constructor` is the intrinsic Promise, else a fresh
 /// native promise fulfilled with `v` (adopting a thenable).
 pub fn promiseResolveValue(self: *Interpreter, v: Value) EvalError!Value {
+    // Reading `constructor` can run a user getter that relocates `v`.
+    const v_root = try self.pushTempRoot(v);
+    defer self.restoreTempRoots(v_root);
     if (promise.promiseOf(v) != null) {
-        if (self.env.get("Promise")) |pc| if (pc.isObject()) {
-            const ctor = try self.getProperty(v, "constructor");
-            if (ctor.isObject() and ctor.asObj() == pc.asObj()) return v;
-        };
+        // Await and PromiseResolve compare with the intrinsic %Promise%, never
+        // with whatever `Promise` names in the running scope.
+        const ctor = try self.getProperty(v, "constructor");
+        if (isIntrinsicPromiseConstructor(self, ctor)) return self.tempRoot(v_root, v);
     }
     if (!v.isObject()) return Value.obj(try promise.newSettledPromise(self, .fulfilled, v));
     const pobj = try promise.newPromise(self);
-    try promise.resolve(self, @ptrCast(@alignCast(pobj.promiseData().?)), v);
+    try promise.resolve(self, @ptrCast(@alignCast(pobj.promiseData().?)), self.tempRoot(v_root, v));
     return Value.obj(pobj);
 }
 

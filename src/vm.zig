@@ -10246,8 +10246,12 @@ fn runChunk(
                     var levels = inst.b;
                     while (levels > 0) : (levels -= 1) target = target.parent orelse
                         return vm.throwError("InternalError", "using registration scope is unavailable");
+                    // Reading the disposer can run a user getter, which may
+                    // relocate the suspended scope.
+                    const current_root = try vm.pushTempEnvRoot(current);
+                    defer vm.restoreTempEnvRoots(current_root);
                     vm.env = target;
-                    defer vm.env = current;
+                    defer vm.env = vm.tempEnvRoot(current_root, current);
                     try vm.addDisposable(resource, inst.a == 1);
                 }
             },
@@ -11347,59 +11351,96 @@ fn paramsBodyVarEnv(vm: *Interpreter, func: *Function, param_env: *Environment) 
     return be;
 }
 
+/// Interpreter state hidden while a suspendable call binds its parameters and,
+/// for an async function, runs up to its first `await`. Both run user code, and
+/// a native loop checkpoint inside it may relocate every managed cell, so the
+/// callee, its scope and the caller's state are published through the
+/// `TreeCallRoots` chain and must be read back from there. `roots.function`
+/// replaces the raw callee pointer after any such step, `vm.env` the callee
+/// scope and `vm.this_value` the bound receiver.
+///
+/// The record is linked by address: declare it, then call `enter` in place.
+const SuspendableStart = struct {
+    roots: interp.TreeCallRoots,
+    this_initialized: bool,
+    direct_eval_new_target_allowed: bool,
+    import_meta_slot: ?*interp.ImportMetaSlot,
+    module_referrer: []const u8,
+
+    fn enter(self: *SuspendableStart, vm: *Interpreter, func: *Function, environment: *Environment, bound_this: Value) void {
+        self.* = .{
+            .roots = .{
+                .previous = vm.gc_tree_call_roots,
+                .function = func,
+                .environment = environment,
+                .caller_environment = vm.env,
+                .caller_return = vm.ret_value,
+                .caller_this = vm.this_value,
+                .caller_home = vm.call_state.home_object,
+                .caller_super = vm.call_state.super_ctor,
+                .caller_new_target = vm.new_target,
+                .caller_global = vm.global_object,
+                .caller_import_meta = vm.call_state.import_meta_obj,
+                .caller_this_cell = null,
+                .caller_function = null,
+            },
+            .this_initialized = vm.this_initialized,
+            .direct_eval_new_target_allowed = vm.call_state.direct_eval_new_target_allowed,
+            .import_meta_slot = vm.call_state.import_meta_slot,
+            .module_referrer = vm.call_state.cur_module,
+        };
+        vm.gc_tree_call_roots = &self.roots;
+        vm.env = environment;
+        vm.this_value = bound_this;
+        vm.call_state.home_object = func.home_object;
+        vm.call_state.super_ctor = func.super_ctor;
+        vm.this_initialized = true;
+        vm.new_target = Value.undef();
+        vm.call_state.direct_eval_new_target_allowed = true;
+        vm.call_state.import_meta_slot = func.import_meta_slot;
+        vm.call_state.import_meta_obj = if (func.import_meta_slot) |slot| slot.load() else null;
+        vm.call_state.cur_module = func.module_referrer;
+    }
+
+    fn leave(self: *SuspendableStart, vm: *Interpreter) void {
+        vm.env = self.roots.caller_environment;
+        vm.this_value = self.roots.caller_this;
+        vm.call_state.home_object = self.roots.caller_home;
+        vm.call_state.super_ctor = self.roots.caller_super;
+        vm.this_initialized = self.this_initialized;
+        vm.new_target = self.roots.caller_new_target;
+        vm.call_state.direct_eval_new_target_allowed = self.direct_eval_new_target_allowed;
+        vm.call_state.import_meta_slot = self.import_meta_slot;
+        vm.call_state.import_meta_obj = self.roots.caller_import_meta;
+        vm.call_state.cur_module = self.module_referrer;
+        vm.gc_tree_call_roots = self.roots.previous;
+    }
+};
+
 /// Build the generator object produced by calling a `function*`. The body is
 /// not run yet; it runs lazily on the first `.next()`.
-pub fn makeGenerator(vm: *Interpreter, func: *Function, args: []const Value, this_val: Value) EvalError!Value {
-    const chunk = func.gen_chunk orelse
+pub fn makeGenerator(vm: *Interpreter, initial_func: *Function, args: []const Value, this_val: Value) EvalError!Value {
+    const chunk = initial_func.gen_chunk orelse
         return vm.throwError("TypeError", "generator body uses syntax not yet supported by the VM");
 
     // The generator's scope: a child of the closure, so free variables resolve
     // outward while params/locals live here and persist across yields.
     const genv = try gc_mod.allocEnv(vm.arena);
-    vm.initEnvironment(genv, func.closure, true);
+    vm.initEnvironment(genv, initial_func.closure, true);
 
-    try genv.put("arguments", try vm.createArgumentsObject(func, args, genv));
+    try genv.put("arguments", try vm.createArgumentsObject(initial_func, args, genv));
 
-    const bound_this = try bindThisForCall(vm, func, this_val);
+    const bound_this = try bindThisForCall(vm, initial_func, this_val);
 
     // Bind params into the generator's environment (handles default/rest/
     // destructuring). `bindParams` binds into `vm.env`, so point it at `genv`
     // for the duration. Defaults evaluate in the callee's this/super context, so
     // a generator method parameter can read `super.x`. Restore the caller state
     // afterward.
-    const saved_env = vm.env;
-    const saved_this = vm.this_value;
-    const saved_home = vm.call_state.home_object;
-    const saved_super = vm.call_state.super_ctor;
-    const saved_this_initialized = vm.this_initialized;
-    const saved_nt = vm.new_target;
-    const saved_eval_nt = vm.call_state.direct_eval_new_target_allowed;
-    const saved_import_meta_slot = vm.call_state.import_meta_slot;
-    const saved_import_meta_obj = vm.call_state.import_meta_obj;
-    const saved_cur_module = vm.call_state.cur_module;
-    vm.env = genv;
-    vm.this_value = bound_this;
-    vm.call_state.home_object = func.home_object;
-    vm.call_state.super_ctor = func.super_ctor;
-    vm.this_initialized = true;
-    vm.new_target = Value.undef();
-    vm.call_state.direct_eval_new_target_allowed = true;
-    vm.call_state.import_meta_slot = func.import_meta_slot;
-    vm.call_state.import_meta_obj = if (func.import_meta_slot) |slot| slot.load() else null;
-    vm.call_state.cur_module = func.module_referrer;
-    defer {
-        vm.env = saved_env;
-        vm.this_value = saved_this;
-        vm.call_state.home_object = saved_home;
-        vm.call_state.super_ctor = saved_super;
-        vm.this_initialized = saved_this_initialized;
-        vm.new_target = saved_nt;
-        vm.call_state.direct_eval_new_target_allowed = saved_eval_nt;
-        vm.call_state.import_meta_slot = saved_import_meta_slot;
-        vm.call_state.import_meta_obj = saved_import_meta_obj;
-        vm.call_state.cur_module = saved_cur_module;
-    }
-    try vm.bindFunctionParams(func, args);
+    var start: SuspendableStart = undefined;
+    start.enter(vm, initial_func, genv, bound_this);
+    defer start.leave(vm);
+    try vm.bindFunctionParams(initial_func, args);
 
     // A generator whose parameter list contains an expression (a default value)
     // gets a body variable environment distinct from the parameter environment, so
@@ -11407,7 +11448,8 @@ pub fn makeGenerator(vm: *Interpreter, func: *Function, args: []const Value, thi
     // vice-versa). Body `var`s hoist into `body_env`; a body `var` naming a simple
     // parameter inherits that parameter's bound value. Mirrors `callPlain`. With no
     // default, params and body share `genv`.
-    const body_env = try paramsBodyVarEnv(vm, func, genv);
+    const func = start.roots.function;
+    const body_env = try paramsBodyVarEnv(vm, func, vm.env);
     const lexical_env = try bodyLexicalEnv(vm, body_env);
 
     const g = try gc_mod.allocGenerator(vm.arena);
@@ -11421,7 +11463,7 @@ pub fn makeGenerator(vm: *Interpreter, func: *Function, args: []const Value, thi
         .code_owner = func.code_owner,
         .field_init_ctx = func.is_arrow and func.field_init_ctx,
         .env = lexical_env,
-        .this_value = bound_this,
+        .this_value = vm.this_value,
         .home_object = func.home_object,
         .super_ctor = func.super_ctor,
         .import_meta_slot = func.import_meta_slot,
@@ -11907,11 +11949,11 @@ fn injectThrowAt(vm: *Interpreter, g: *Generator, e: Value) EvalError!bool {
 
 /// Call a VM-compiled async function: build the activation, start it, and
 /// return its result promise.
-pub fn runAsync(vm: *Interpreter, func: *Function, args: []const Value, this_val: Value) EvalError!Value {
-    const chunk = func.async_chunk.?;
+pub fn runAsync(vm: *Interpreter, initial_func: *Function, args: []const Value, this_val: Value) EvalError!Value {
+    const chunk = initial_func.async_chunk.?;
     const genv = try gc_mod.allocEnv(vm.arena);
-    vm.initEnvironment(genv, func.closure, true);
-    const bound_this = bindThisForCall(vm, func, this_val) catch |err| {
+    vm.initEnvironment(genv, initial_func.closure, true);
+    const bound_this = bindThisForCall(vm, initial_func, this_val) catch |err| {
         if (err != error.Throw) return err;
         const result = try promise.newPromise(vm);
         const rp: *promise.Promise = @ptrCast(@alignCast(result.promiseData().?));
@@ -11920,54 +11962,27 @@ pub fn runAsync(vm: *Interpreter, func: *Function, args: []const Value, this_val
         try promise.reject(vm, rp, reason);
         return Value.obj(result);
     };
-    const saved_env = vm.env;
-    const saved_this = vm.this_value;
-    const saved_home = vm.call_state.home_object;
-    const saved_super = vm.call_state.super_ctor;
-    const saved_this_initialized = vm.this_initialized;
-    const saved_nt = vm.new_target;
-    const saved_eval_nt = vm.call_state.direct_eval_new_target_allowed;
-    const saved_import_meta_slot = vm.call_state.import_meta_slot;
-    const saved_import_meta_obj = vm.call_state.import_meta_obj;
-    const saved_cur_module = vm.call_state.cur_module;
-    vm.env = genv;
-    vm.this_value = bound_this;
-    vm.call_state.home_object = func.home_object;
-    vm.call_state.super_ctor = func.super_ctor;
-    vm.this_initialized = true;
-    vm.new_target = Value.undef();
-    vm.call_state.direct_eval_new_target_allowed = true;
-    vm.call_state.import_meta_slot = func.import_meta_slot;
-    vm.call_state.import_meta_obj = if (func.import_meta_slot) |slot| slot.load() else null;
-    vm.call_state.cur_module = func.module_referrer;
-    defer {
-        vm.env = saved_env;
-        vm.this_value = saved_this;
-        vm.call_state.home_object = saved_home;
-        vm.call_state.super_ctor = saved_super;
-        vm.this_initialized = saved_this_initialized;
-        vm.new_target = saved_nt;
-        vm.call_state.direct_eval_new_target_allowed = saved_eval_nt;
-        vm.call_state.import_meta_slot = saved_import_meta_slot;
-        vm.call_state.import_meta_obj = saved_import_meta_obj;
-        vm.call_state.cur_module = saved_cur_module;
-    }
+    var start: SuspendableStart = undefined;
+    start.enter(vm, initial_func, genv, bound_this);
+    defer start.leave(vm);
     // An error thrown synchronously while evaluating parameter defaults (or
     // binding `this`) of an async function must settle the result promise as a
     // rejection, not propagate out of the call.
-    const result = try promise.newPromise(vm);
-    const rp: *promise.Promise = @ptrCast(@alignCast(result.promiseData().?));
-    if (!func.is_arrow) try genv.put("arguments", try vm.createArgumentsObject(func, args, genv));
-    vm.bindFunctionParams(func, args) catch |err| {
+    const initial_result = Value.obj(try promise.newPromise(vm));
+    const result_root = try vm.pushTempRoot(initial_result);
+    defer vm.restoreTempRoots(result_root);
+    if (!initial_func.is_arrow) try genv.put("arguments", try vm.createArgumentsObject(initial_func, args, genv));
+    vm.bindFunctionParams(initial_func, args) catch |err| {
         if (err != error.Throw) return err;
         const reason = vm.exception;
         vm.exception = Value.undef();
-        try promise.reject(vm, rp, reason);
-        return Value.obj(result);
+        try promise.reject(vm, promise.promiseOf(vm.tempRoot(result_root, initial_result)).?, reason);
+        return vm.tempRoot(result_root, initial_result);
     };
     // Separate body var-env + body-var hoisting (see makeGenerator); without the
     // hoist a `with` in the body resolves a not-yet-declared `var` to an outer scope.
-    const body_env = try paramsBodyVarEnv(vm, func, genv);
+    const func = start.roots.function;
+    const body_env = try paramsBodyVarEnv(vm, func, vm.env);
     const lexical_env = try bodyLexicalEnv(vm, body_env);
 
     const g = try gc_mod.allocGenerator(vm.arena);
@@ -11981,13 +11996,13 @@ pub fn runAsync(vm: *Interpreter, func: *Function, args: []const Value, this_val
         .code_owner = func.code_owner,
         .field_init_ctx = func.is_arrow and func.field_init_ctx,
         .env = lexical_env,
-        .this_value = bound_this,
+        .this_value = vm.this_value,
         .home_object = func.home_object,
         .super_ctor = func.super_ctor,
         .import_meta_slot = func.import_meta_slot,
         .module_referrer = func.module_referrer,
         .is_async = true,
-        .result = result,
+        .result = vm.tempRoot(result_root, initial_result).asObj(),
     };
     gc_mod.initGeneratorBacking(g);
     try asyncDrive(vm, g, .send, Value.undef());
@@ -12432,48 +12447,20 @@ fn asyncOnReject(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
 // ---------------------------------------------------------------------------
 
 /// Build the async-generator object produced by calling an `async function*`.
-pub fn makeAsyncGenerator(vm: *Interpreter, func: *Function, args: []const Value, this_val: Value) EvalError!Value {
-    const chunk = func.gen_chunk orelse
+pub fn makeAsyncGenerator(vm: *Interpreter, initial_func: *Function, args: []const Value, this_val: Value) EvalError!Value {
+    const chunk = initial_func.gen_chunk orelse
         return vm.throwError("TypeError", "async generator body uses syntax not yet supported by the VM");
     const genv = try gc_mod.allocEnv(vm.arena);
-    vm.initEnvironment(genv, func.closure, true);
-    try genv.put("arguments", try vm.createArgumentsObject(func, args, genv));
-    const bound_this = try bindThisForCall(vm, func, this_val);
-    const saved_env = vm.env;
-    const saved_this = vm.this_value;
-    const saved_home = vm.call_state.home_object;
-    const saved_super = vm.call_state.super_ctor;
-    const saved_this_initialized = vm.this_initialized;
-    const saved_nt = vm.new_target;
-    const saved_eval_nt = vm.call_state.direct_eval_new_target_allowed;
-    const saved_import_meta_slot = vm.call_state.import_meta_slot;
-    const saved_import_meta_obj = vm.call_state.import_meta_obj;
-    const saved_cur_module = vm.call_state.cur_module;
-    vm.env = genv;
-    vm.this_value = bound_this;
-    vm.call_state.home_object = func.home_object;
-    vm.call_state.super_ctor = func.super_ctor;
-    vm.this_initialized = true;
-    vm.new_target = Value.undef();
-    vm.call_state.direct_eval_new_target_allowed = true;
-    vm.call_state.import_meta_slot = func.import_meta_slot;
-    vm.call_state.import_meta_obj = if (func.import_meta_slot) |slot| slot.load() else null;
-    vm.call_state.cur_module = func.module_referrer;
-    defer {
-        vm.env = saved_env;
-        vm.this_value = saved_this;
-        vm.call_state.home_object = saved_home;
-        vm.call_state.super_ctor = saved_super;
-        vm.this_initialized = saved_this_initialized;
-        vm.new_target = saved_nt;
-        vm.call_state.direct_eval_new_target_allowed = saved_eval_nt;
-        vm.call_state.import_meta_slot = saved_import_meta_slot;
-        vm.call_state.import_meta_obj = saved_import_meta_obj;
-        vm.call_state.cur_module = saved_cur_module;
-    }
-    try vm.bindFunctionParams(func, args);
+    vm.initEnvironment(genv, initial_func.closure, true);
+    try genv.put("arguments", try vm.createArgumentsObject(initial_func, args, genv));
+    const bound_this = try bindThisForCall(vm, initial_func, this_val);
+    var start: SuspendableStart = undefined;
+    start.enter(vm, initial_func, genv, bound_this);
+    defer start.leave(vm);
+    try vm.bindFunctionParams(initial_func, args);
     // Separate body var-env when the params contain a default (see makeGenerator).
-    const body_env = try paramsBodyVarEnv(vm, func, genv);
+    const func = start.roots.function;
+    const body_env = try paramsBodyVarEnv(vm, func, vm.env);
     const lexical_env = try bodyLexicalEnv(vm, body_env);
 
     const g = try gc_mod.allocGenerator(vm.arena);
@@ -12487,7 +12474,7 @@ pub fn makeAsyncGenerator(vm: *Interpreter, func: *Function, args: []const Value
         .code_owner = func.code_owner,
         .field_init_ctx = func.is_arrow and func.field_init_ctx,
         .env = lexical_env,
-        .this_value = bound_this,
+        .this_value = vm.this_value,
         .home_object = func.home_object,
         .super_ctor = func.super_ctor,
         .import_meta_slot = func.import_meta_slot,
