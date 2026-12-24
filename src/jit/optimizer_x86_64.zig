@@ -1005,7 +1005,7 @@ fn emitDenseArrayAppendSemanticGuard(
     if (preserve_len) try asm_.load64(.rdx, spillMem(2));
     try asm_.load64(.r9, spillMem(1));
     try asm_.load64(.r8, spillMem(0));
-    try asm_.testReg32(.rax, .rax);
+    try asm_.testImm32(.rax, 0xff);
     try direct.addFallback(try asm_.jccPlaceholder(.e));
 }
 
@@ -1228,7 +1228,7 @@ fn emitDirectNumericDataAccess(
     try asm_.movReg64(arg0Reg(abi), .rbx);
     try asm_.movImm32(arg1Reg(abi), @intCast(operation.immediate));
     try asm_.callReg(.r10);
-    try asm_.testReg32(.rax, .rax);
+    try asm_.testImm32(.rax, 0xff);
     try direct.addFallback(try asm_.jccPlaceholder(.e));
     try asm_.load64(.rax, frameMem("operation_value_bits"));
     try asm_.store64(try slotMem(.r13, operation.destination), .rax);
@@ -1424,7 +1424,7 @@ fn emitContinuationCheckpoint(
     try asm_.movReg64(arg0Reg(abi), .rbx);
     try asm_.movImm32(arg1Reg(abi), @intCast(operation.immediate));
     try asm_.callReg(.r10);
-    try asm_.testReg32(.rax, .rax);
+    try asm_.testImm32(.rax, 0xff);
     const resume_branch = try asm_.jccPlaceholder(.e);
     if (program.osr != null) {
         try asm_.load64(.r14, frameMem("steps_until_checkpoint"));

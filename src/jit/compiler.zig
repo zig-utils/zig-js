@@ -568,8 +568,13 @@ fn operandUpperBound(operand: RangeOperand) ?i64 {
 
 fn refineOperand(state: *State, operand: RangeOperand, minimum: ?i64, maximum: ?i64) void {
     const slot = operand.local orelse return;
+    if (state.locals[slot] != .number) return;
     var lower = operandLowerBound(operand);
     var upper = operandUpperBound(operand);
+    if (state.local_ranges[slot].isKnown()) {
+        lower = if (lower) |current| @max(current, state.local_ranges[slot].min) else state.local_ranges[slot].min;
+        upper = if (upper) |current| @min(current, state.local_ranges[slot].max) else state.local_ranges[slot].max;
+    }
     if (minimum) |bound| lower = if (lower) |current| @max(current, bound) else bound;
     if (maximum) |bound| upper = if (upper) |current| @min(current, bound) else bound;
     if (lower == null or upper == null or lower.? > upper.?) return;
@@ -716,6 +721,16 @@ pub fn analyzeNumeric(chunk: *const Chunk, integer_parameters: bool, allocator: 
                 state.locals[inst.a] = state.stack[state.depth - 1];
                 state.local_integers[inst.a] = state.stack_integers[state.depth - 1];
                 state.local_ranges[inst.a] = state.stack_ranges[state.depth - 1];
+                // Invalidate any pre-assignment local aliases or comparison
+                // conditions still on the operand stack referencing `inst.a`.
+                const written_slot: u8 = @intCast(inst.a);
+                for (0..state.depth) |s| {
+                    if (state.stack_locals[s] == written_slot) state.stack_locals[s] = null;
+                    if (state.stack_conditions[s]) |cond| {
+                        if (cond.lhs.local == written_slot or cond.rhs.local == written_slot)
+                            state.stack_conditions[s] = null;
+                    }
+                }
             },
             .add, .sub, .mul, .div, .mod => {
                 const rhs = try state.pop();
@@ -1322,7 +1337,11 @@ fn emitOperation(
         .jump => return .{ .branch = .{ .at = try assembler.branchPlaceholder(), .target = inst.a } },
         .jump_if_false => {
             try assembler.load64(9, 20, try slotOffset(state.depth - 1));
-            return .{ .test_zero = .{ .at = try assembler.testBitZeroPlaceholder(9, 0), .target = inst.a } };
+            // Inverted tbnz over an unconditional ±128 MiB branch avoids tbz's ±32 KiB limit.
+            const skip_jump = try assembler.testBitNotZeroPlaceholder(9, 0);
+            const jump_at = try assembler.branchPlaceholder();
+            try assembler.patchTestBranch(skip_jump, assembler.position());
+            return .{ .branch = .{ .at = jump_at, .target = inst.a } };
         },
         .ret => {
             const result_slot = state.depth - 1;
@@ -1596,7 +1615,7 @@ fn compileNumeric(
             try assembler.subtractImmediateSetFlags64(25, 25, 1);
             budget_fixups[ip] = try assembler.branchConditionPlaceholder(.lo);
             try assembler.subtractImmediateSetFlags64(24, 24, 1);
-            checkpoint_fixups[ip] = try assembler.branchConditionPlaceholder(.eq);
+            checkpoint_fixups[ip] = try assembler.branchConditionPlaceholder(.ls);
             operation_offsets[ip] = assembler.position();
             slow_control_fixups[ip] = try emitOperation(
                 &assembler,
@@ -1650,7 +1669,7 @@ fn compileNumeric(
             if (stackIsInteger(representation, slot))
                 try emitIntegerAsNumber(&assembler, 9, try integerStackRegister(slot))
             else
-                try assembler.moveRegisterFromFloat64(9, try numericRegister(slot));
+                try emitCanonicalNumber(&assembler, 9, try numericRegister(slot));
             try assembler.store64(9, 20, try slotOffset(slot));
         };
         try assembler.load64(9, 21, frameOffset("steps"));

@@ -381,7 +381,7 @@ pub const OptimizerTier = struct {
 pub const Tier = struct {
     state: std.atomic.Value(TierState) = .init(.cold),
     entries: std.atomic.Value(u32) = .init(0),
-    code: ?*CompiledCode = null,
+    code: std.atomic.Value(usize) = .init(0),
 
     pub fn observeEntry(self: *Tier, threshold: u32) bool {
         std.debug.assert(threshold > 0);
@@ -397,13 +397,15 @@ pub const Tier = struct {
 
     pub fn publishReady(self: *Tier, code: *CompiledCode) void {
         std.debug.assert(self.state.load(.monotonic) == .compiling);
-        self.code = code;
+        self.code.store(@intFromPtr(code), .release);
         self.state.store(.ready, .release);
     }
 
     pub fn loadCode(self: *const Tier) ?*const CompiledCode {
         if (self.state.load(.acquire) != .ready) return null;
-        return self.code.?;
+        const addr = self.code.load(.acquire);
+        if (addr == 0) return null;
+        return @ptrFromInt(addr);
     }
 
     pub fn publishRejected(self: *Tier) void {
@@ -411,14 +413,12 @@ pub const Tier = struct {
         self.state.store(.rejected, .release);
     }
 
-    /// Return this tier to bytecode-only cold state. The owning executable-code
-    /// registry calls this only while new native leases are blocked and every
-    /// prior lease has retired, so clearing the non-atomic code pointer cannot
-    /// race a native entrant.
+    /// Return this tier to bytecode-only cold state. Setting `state` to `.cold`
+    /// and clearing the atomic `code` pointer avoids racing concurrent entrants.
     pub fn invalidate(self: *Tier) void {
-        self.code = null;
-        self.entries.store(0, .monotonic);
         self.state.store(.cold, .release);
+        self.code.store(0, .release);
+        self.entries.store(0, .monotonic);
     }
 };
 

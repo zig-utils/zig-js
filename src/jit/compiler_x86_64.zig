@@ -794,7 +794,7 @@ pub fn compileNumericCode(
             try asm_.aluImm64(.sub, .r14, 1);
             budget_fixups[ip] = try asm_.jccPlaceholder(.b);
             try asm_.aluImm64(.sub, .r13, 1);
-            checkpoint_fixups[ip] = try asm_.jccPlaceholder(.e);
+            checkpoint_fixups[ip] = try asm_.jccPlaceholder(.be);
             operation_offsets[ip] = asm_.position();
             slow_control_fixups[ip] = try emitOperation(
                 &asm_,

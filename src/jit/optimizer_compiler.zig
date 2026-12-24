@@ -4656,7 +4656,7 @@ fn emitDirectPropertyGuards(
     comptime access: DirectNamedPropertyAccess,
 ) !void {
     try assembler.movImmediate64(10, @intFromPtr(&bc.ic_seqlock_enabled));
-    try assembler.load8(10, 10, 0);
+    try assembler.loadAcquire8(10, 10);
     try direct.addFallback(try assembler.branchNotZero32Placeholder(10), true);
 
     try assembler.load64(9, 21, try slotOffset(descriptor.first_input));
@@ -4712,7 +4712,7 @@ fn emitDirectGlobalBindingRead(
     // Shared-realm execution never warms this cache and must not consume an
     // isolated observation after the Context changes mode.
     try assembler.movImmediate64(10, @intFromPtr(&bc.ic_seqlock_enabled));
-    try assembler.load8(10, 10, 0);
+    try assembler.loadAcquire8(10, 10);
     try direct.addFallback(try assembler.branchNotZero32Placeholder(10), true);
 
     try assembler.load64(17, 19, frameOffset("global_binding_caches"));
@@ -4979,7 +4979,7 @@ fn emitDirectDenseArrayGuards(
     // that selects seqlock IC publication therefore keeps this unlocked native
     // path isolated; shared arrays enter the canonical callback instead.
     try assembler.movImmediate64(10, @intFromPtr(&bc.ic_seqlock_enabled));
-    try assembler.load8(10, 10, 0);
+    try assembler.loadAcquire8(10, 10);
     try direct.addFallback(try assembler.branchNotZero32Placeholder(10), true);
 
     if (has_index) {
@@ -5351,6 +5351,7 @@ fn emitDenseArrayAppendSemanticGuard(
     try assembler.branchLinkRegister(17);
     try assembler.popPair(9, 10);
     try assembler.popPair(16, 17);
+    try assembler.zeroExtend8(0, 0);
     try direct.addFallback(try assembler.branchZero32Placeholder(0), true);
 }
 
@@ -5557,7 +5558,7 @@ fn emitDirectNativeBuiltinCall(
 
     var direct = DirectRuntimeAccess{};
     try assembler.movImmediate64(10, @intFromPtr(&bc.ic_seqlock_enabled));
-    try assembler.load8(10, 10, 0);
+    try assembler.loadAcquire8(10, 10);
     try direct.addFallback(try assembler.branchNotZero32Placeholder(10), true);
     try assembler.load64(17, 19, frameOffset("call_links"));
     try direct.addFallback(try assembler.branchZero64Placeholder(17), true);
@@ -5602,6 +5603,7 @@ fn emitDirectNumericDataAccess(
     try assembler.moveRegister64(0, 19);
     try assembler.movImmediate32(1, @intCast(operation.immediate));
     try assembler.branchLinkRegister(17);
+    try assembler.zeroExtend8(0, 0);
     try assembler.compareImmediate64(0, 0);
     try direct.addFallback(try assembler.branchConditionPlaceholder(.eq), false);
     try assembler.load64(9, 19, frameOffset("operation_value_bits"));
@@ -5903,6 +5905,7 @@ fn emitContinuationCheckpoint(
     try assembler.moveRegister64(0, 19);
     try assembler.movImmediate32(1, @intCast(operation.immediate));
     try assembler.branchLinkRegister(17);
+    try assembler.zeroExtend8(0, 0);
     try assembler.compareImmediate64(0, 0);
     const resume_branch = try assembler.branchConditionPlaceholder(.eq);
     if (program.osr != null) {
@@ -5934,7 +5937,7 @@ fn emitInvalidationPoll(assembler: *aarch64.Assembler, returns: *aarch64.ReturnB
     try assembler.load64(9, 19, frameOffset("invalidation_generation"));
     try assembler.compareImmediate64(9, 0);
     const no_owner = try assembler.branchConditionPlaceholder(.eq);
-    try assembler.load64(10, 9, 0);
+    try assembler.loadAcquire64(10, 9);
     try assembler.load64(11, 19, frameOffset("expected_invalidation_generation"));
     try assembler.compareRegister64(10, 11);
     const current = try assembler.branchConditionPlaceholder(.eq);
@@ -5948,7 +5951,7 @@ fn emitInvalidationSideExitPoll(assembler: *aarch64.Assembler) !usize {
     try assembler.load64(9, 19, frameOffset("invalidation_generation"));
     try assembler.compareImmediate64(9, 0);
     const no_owner = try assembler.branchConditionPlaceholder(.eq);
-    try assembler.load64(10, 9, 0);
+    try assembler.loadAcquire64(10, 9);
     try assembler.load64(11, 19, frameOffset("expected_invalidation_generation"));
     try assembler.compareRegister64(10, 11);
     const invalidated = try assembler.branchConditionPlaceholder(.ne);

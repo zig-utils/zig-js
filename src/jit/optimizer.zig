@@ -901,7 +901,7 @@ const GraphBuilder = struct {
                 else if (std.math.isInf(b))
                     a
                 else
-                    std.math.rem(f64, a, b) catch std.math.nan(f64);
+                    @rem(a, b);
                 break :blk .{ .kind = .constant, .immediate = RuntimeValue.num(res).rawBits() };
             },
             .lt => .{ .kind = if (a < b) .true else .false, .immediate = 0 },

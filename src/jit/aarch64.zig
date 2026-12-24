@@ -267,6 +267,17 @@ pub const Assembler = struct {
         try self.emit32(0xc8df_fc00 | (@as(u32, xn) << 5) | xt);
     }
 
+    /// `ldarb wt, [xn]`, acquiring an 8-bit atomically-published value.
+    pub fn loadAcquire8(self: *Assembler, wt: u5, xn: u5) EmitError!void {
+        try self.emit32(0x08df_fc00 | (@as(u32, xn) << 5) | wt);
+    }
+
+    /// `uxtb wd, wn` (alias of `ubfm wd, wn, #0, #7`), zero-extending bits 7..0
+    /// of a C `bool` return value to all 64 bits.
+    pub fn zeroExtend8(self: *Assembler, wd: u5, wn: u5) EmitError!void {
+        try self.emit32(0x5300_1c00 | (@as(u32, wn) << 5) | wd);
+    }
+
     /// `str xt, [xn, #byte_offset]`, using AArch64's unsigned scaled form.
     pub fn store64(self: *Assembler, xt: u5, xn: u5, byte_offset: u15) (EmitError || error{InvalidOffset})!void {
         if ((byte_offset & 7) != 0) return error.InvalidOffset;
