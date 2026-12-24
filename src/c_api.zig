@@ -15047,6 +15047,48 @@ export fn ZJSContextCreateHeapSnapshot(ctx: JSContextRef) callconv(.c) JSStringR
     return @ptrCast(JsString.create(gpa, json) catch return null);
 }
 
+/// How many values of each class the embedder keeps protected, as a JSON object
+/// from class name to count, or null when it could not be built. Repeated
+/// protection of one value counts once. Release with JSStringRelease.
+export fn ZJSContextCreateProtectedTypeCounts(ctx: JSContextRef) callconv(.c) JSStringRef {
+    _ = ctxFrom(ctx) orelse return null;
+    const group = privateGroupFromVM(JSC__JSGlobalObject__vm(ctx)) orelse return null;
+    const json = protectedTypeCountsJSON(group, gpa) catch return null;
+    defer gpa.free(json);
+    return @ptrCast(JsString.create(gpa, json) catch return null);
+}
+
+fn protectedTypeCountsJSON(group: *CContextGroup, allocator: std.mem.Allocator) ![]u8 {
+    var counts: std.StringArrayHashMapUnmanaged(usize) = .empty;
+    defer counts.deinit(allocator);
+    try countProtectedTypes(group.primary, allocator, &counts);
+    for (group.contexts.items) |realm| if (realm != group.primary) try countProtectedTypes(realm, allocator, &counts);
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.append(allocator, '{');
+    for (counts.keys(), counts.values(), 0..) |name, count, i| {
+        if (i != 0) try out.append(allocator, ',');
+        try privateSnapshotAppendJsonValue(&out, allocator, name);
+        var buffer: [32]u8 = undefined;
+        try out.appendSlice(allocator, try std.fmt.bufPrint(&buffer, ":{d}", .{count}));
+    }
+    try out.append(allocator, '}');
+    return out.toOwnedSlice(allocator);
+}
+
+fn countProtectedTypes(context: *Context, allocator: std.mem.Allocator, counts: *std.StringArrayHashMapUnmanaged(usize)) !void {
+    context.realmLock();
+    defer context.realmUnlock();
+    for (context.c_api_handles.items) |handle| {
+        const boxed: *const Boxed = @ptrCast(@alignCast(handle.ref));
+        const name = if (boxed.value.isObject())
+            privateHeapSnapshotObjectName(boxed.value.asObj())
+        else if (boxed.value.isString()) "string" else continue;
+        const entry = try counts.getOrPutValue(allocator, name, 0);
+        entry.value_ptr.* += 1;
+    }
+}
+
 /// Complete one full collection before returning, also from a native function
 /// that JavaScript called: unlike JSGarbageCollect, which requires that no
 /// JavaScript is executing, this scans the native stack while an interpreter is
@@ -20917,6 +20959,31 @@ export fn ZJSIteratorPreview(ctx: JSContextRef, v: JSValueRef, is_key_value: ?*b
     return boxResult(c, exception, preview.entries);
 }
 
+/// A new Uint8Array holding a Blob's or File's bytes, read synchronously; null
+/// (and no exception) for any other value and for a Blob whose bytes the
+/// embedder holds.
+export fn ZJSBlobCopyBytes(ctx: JSContextRef, v: JSValueRef, exception: ExceptionRef) callconv(.c) JSValueRef {
+    const c = ctxFrom(ctx) orelse return null;
+    const uv = valueFromContext(c, v) orelse return null;
+    const gc_saved = gc_mod.setActiveContext(c);
+    defer gc_mod.restoreActiveContext(gc_saved);
+    const sa_saved = strcell.setActiveArena(c.arena());
+    defer _ = strcell.setActiveArena(sa_saved);
+    var machine = c.interpreter();
+    c.pushActiveInterpreter(&machine) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    defer c.popActiveInterpreter(&machine);
+    const bytes = (interp.blobBytesCopy(&machine, uv) catch |err| {
+        if (err == error.Throw) {
+            if (exception != null) exception[0] = box(c, machine.exception);
+        } else setException(c, exception, @errorName(err));
+        return null;
+    }) orelse return null;
+    return boxResult(c, exception, bytes);
+}
+
 export fn JSValueGetTypedArrayType(ctx: JSContextRef, v: JSValueRef, exception: ExceptionRef) callconv(.c) JSTypedArrayType {
     const c = ctxFrom(ctx) orelse return .none;
     const uv = valueFromContext(c, v) orelse {
@@ -25469,6 +25536,15 @@ test "C-API: heap statistics, snapshot, and a collection inside running JavaScri
     var protected: ZJSHeapStatistics = undefined;
     try std.testing.expect(ZJSContextGetHeapStatistics(ctx, &protected));
     try std.testing.expectEqual(before.protected_values + 1, protected.protected_values);
+    {
+        const counts = ZJSContextCreateProtectedTypeCounts(ctx) orelse return error.NoCounts;
+        defer JSStringRelease(counts);
+        var buffer: [256]u8 = undefined;
+        const json = buffer[0 .. JSStringGetUTF8CString(counts, &buffer, buffer.len) - 1];
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("Function").?.integer);
+    }
     JSValueUnprotect(ctx, @ptrCast(collect));
 
     // Everything live at the call is held only by locals, arguments, closures
@@ -25506,6 +25582,23 @@ test "C-API: heap statistics, snapshot, and a collection inside running JavaScri
 
     // Quiescent use takes the ordinary path.
     try std.testing.expect(ZJSContextCollectGarbage(ctx));
+}
+
+test "C-API: Blob bytes are copied synchronously" {
+    const ctx = ZJSGlobalContextCreateGarbageCollected(false) orelse return error.JSCInitFailed;
+    defer JSGlobalContextRelease(ctx);
+    var exception: JSValueRef = null;
+    const script = JSStringCreateWithUTF8CString("new File(['h\\u00e9', new Uint8Array([33])], 'a.txt').slice(1)") orelse return error.StringInitFailed;
+    defer JSStringRelease(script);
+    const blob = JSEvaluateScript(ctx, script, null, null, 1, &exception);
+    const bytes = ZJSBlobCopyBytes(ctx, blob, &exception) orelse return error.NoBytes;
+    try std.testing.expect(exception == null);
+    const object = JSValueToObject(ctx, bytes, &exception) orelse return error.NotAnObject;
+    try std.testing.expectEqual(@as(usize, 3), JSObjectGetTypedArrayByteLength(ctx, object, &exception));
+    const data: [*]const u8 = @ptrCast(JSObjectGetTypedArrayBytesPtr(ctx, object, &exception).?);
+    try std.testing.expectEqualSlices(u8, "\xc3\xa9!", data[0..3]);
+    try std.testing.expect(ZJSBlobCopyBytes(ctx, bytes, &exception) == null);
+    try std.testing.expect(exception == null);
 }
 
 test "C-API: promise, proxy and iterator inspection has no side effects" {

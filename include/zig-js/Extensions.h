@@ -28,7 +28,9 @@ JS_EXPORT bool ZJSValueIsProxy(JSContextRef ctx, JSValueRef value);
  * revoked; false when `value` is not a Proxy.
  * ZJSIteratorPreview: an array of what a Map or Set iterator has yet to
  * produce, without advancing it, or NULL for any other value. An entries()
- * iterator sets `isKeyValue` and lists key, value, key, value... */
+ * iterator sets `isKeyValue` and lists key, value, key, value...
+ * ZJSBlobCopyBytes: a new Uint8Array with a Blob's or File's bytes, or NULL for
+ * any other value. */
 typedef enum ZJSValueBrand {
     kZJSValueBrandNone = 0,
     kZJSValueBrandProxy = 1,
@@ -73,6 +75,7 @@ JS_EXPORT ZJSValueBrand ZJSValueGetBrand(JSContextRef ctx, JSValueRef value);
 JS_EXPORT int ZJSPromiseGetState(JSContextRef ctx, JSValueRef value, JSValueRef* result);
 JS_EXPORT bool ZJSProxyGetDetails(JSContextRef ctx, JSValueRef value, JSValueRef* target, JSValueRef* handler);
 JS_EXPORT JSValueRef ZJSIteratorPreview(JSContextRef ctx, JSValueRef value, bool* isKeyValue, JSValueRef* exception);
+JS_EXPORT JSValueRef ZJSBlobCopyBytes(JSContextRef ctx, JSValueRef value, JSValueRef* exception);
 
 /* Standalone precise-GC context and explicit quiescent compaction. The current
  * pointer-free baseline JIT may remain enabled; live native frames fail closed. */
@@ -108,6 +111,8 @@ typedef struct ZJSHeapStatistics {
     size_t fullCollections;
 } ZJSHeapStatistics;
 JS_EXPORT bool ZJSContextGetHeapStatistics(JSContextRef ctx, ZJSHeapStatistics* statistics);
+/* Protected values by class, as a JSON object; release with JSStringRelease. */
+JS_EXPORT JSStringRef ZJSContextCreateProtectedTypeCounts(JSContextRef ctx);
 /* The reachable graph as V8 .heapsnapshot JSON; release with JSStringRelease. */
 JS_EXPORT JSStringRef ZJSContextCreateHeapSnapshot(JSContextRef ctx);
 /* Complete a full collection before returning, also from a native function that

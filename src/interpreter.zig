@@ -58872,6 +58872,17 @@ fn blobArrayBufferFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     if (bytes.len > 0) @memcpy(buf.arrayBuffer().?.bytes()[0..bytes.len], bytes);
     return try promiseResolveValue(self, Value.obj(buf));
 }
+/// A Uint8Array copy of a Blob's bytes, or null when `v` is not a Blob or its
+/// bytes are held by the embedder.
+pub fn blobBytesCopy(self: *Interpreter, v: Value) EvalError!?Value {
+    if (!blobIsBlob(v) or !blobHasBytes(v.asObj())) return null;
+    const root = try self.pushTempRoot(v);
+    defer self.restoreTempRoots(root);
+    const ta = try newTypedArray(self, .u8, blobBytesOf(v.asObj()).len);
+    const bytes = blobBytesOf(self.tempRoot(root, v).asObj());
+    if (bytes.len > 0) @memcpy(ta.typedArray().?.buffer.arrayBuffer().?.bytes()[0..bytes.len], bytes);
+    return Value.obj(ta);
+}
 fn blobBytesFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
