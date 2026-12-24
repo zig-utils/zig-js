@@ -380,8 +380,6 @@ pub const Exec = struct {
     class_strict_depth: u32 = 0,
     class_strict_base: bool = false,
     strict_initialized: bool = false,
-    /// Target depth for a break/continue completion travelling through finally.
-    abrupt_environment_depth: u32 = 0,
     /// #706 activation-local scratch for program chunks: compiler temporaries
     /// (resolved member references) that must survive observable calls. Owned
     /// by this Exec, so recursive/nested-eval/parallel executions of one
@@ -545,16 +543,25 @@ fn unwindToFinally(vm: *Interpreter, gen: ?*Generator, exec: *Exec, cval: Value,
 /// the completion value's high bits (see `abruptJumpTarget`) so `end_finally`
 /// can resume the same bounded unwind. Returns the finally's PC, or null once
 /// every counted handler is gone.
-fn unwindHandlersBounded(vm: *Interpreter, gen: ?*Generator, exec: *Exec, target_pc: u32, kind: Completion, remaining_in: u32) !?u32 {
+fn unwindHandlersBounded(
+    vm: *Interpreter,
+    gen: ?*Generator,
+    exec: *Exec,
+    target_pc: u32,
+    kind: Completion,
+    remaining_in: u32,
+    env_depth: u32,
+    drop_records: u32,
+) !?u32 {
     const stack_alloc = generatorStackAllocator(vm, gen, exec);
     var remaining = remaining_in;
     while (remaining > 0 and exec.handlers.items.len > 0) {
         const h = exec.handlers.pop().?;
         remaining -= 1;
         restoreHandlerEnvironment(vm, gen, exec, h);
+        exec.stack.shrinkRetainingCapacity(h.stack_depth);
         if (h.finally_pc != Handler.none) {
-            exec.stack.shrinkRetainingCapacity(h.stack_depth);
-            try exec.stack.append(stack_alloc, abruptJumpCompletionValue(target_pc, remaining));
+            try exec.stack.append(stack_alloc, abruptJumpCompletionValue(target_pc, remaining, env_depth, drop_records));
             try exec.stack.append(stack_alloc, Value.num(@floatFromInt(@backingInt(kind))));
             return h.finally_pc;
         }
@@ -562,20 +569,30 @@ fn unwindHandlersBounded(vm: *Interpreter, gen: ?*Generator, exec: *Exec, target
     return null;
 }
 
-/// A break/continue completion value packs the jump target with the number of
-/// handlers the unwind still has to pop: `target + remaining * 2^32`, exact in
-/// an f64 for any chunk. `end_finally` decodes it with `abruptJumpTarget`.
-const abrupt_jump_remaining_scale: f64 = 4294967296.0;
-
-fn abruptJumpCompletionValue(target_pc: u32, remaining: u32) Value {
-    return Value.num(@as(f64, @floatFromInt(target_pc)) + @as(f64, @floatFromInt(remaining)) * abrupt_jump_remaining_scale);
+/// A break/continue completion value packs all four jump parameters into 52
+/// exact integer bits of an f64 (bits 0..19: target_pc, 20..30: remaining,
+/// 31..41: env_depth, 42..51: enclosing finally records to drop on arrival).
+/// Carrying `env_depth` and `drop_records` in the per-completion value keeps
+/// nested abrupt jumps inside `finally` blocks from clobbering outer state.
+fn abruptJumpCompletionValue(target_pc: u32, remaining: u32, env_depth: u32, drop_records: u32) Value {
+    std.debug.assert(target_pc < (1 << 20));
+    std.debug.assert(remaining < (1 << 11));
+    std.debug.assert(env_depth < (1 << 11));
+    std.debug.assert(drop_records < (1 << 10));
+    const packed_bits: u64 = @as(u64, target_pc) |
+        (@as(u64, remaining) << 20) |
+        (@as(u64, env_depth) << 31) |
+        (@as(u64, drop_records) << 42);
+    return Value.num(@floatFromInt(packed_bits));
 }
 
-fn abruptJumpTarget(cval: Value) struct { pc: u32, remaining: u32 } {
-    const raw = cval.asNum();
+fn abruptJumpTarget(cval: Value) struct { pc: u32, remaining: u32, env_depth: u32, drop_records: u32 } {
+    const packed_bits: u64 = @intFromFloat(cval.asNum());
     return .{
-        .pc = @intFromFloat(@mod(raw, abrupt_jump_remaining_scale)),
-        .remaining = @intFromFloat(@floor(raw / abrupt_jump_remaining_scale)),
+        .pc = @intCast(packed_bits & ((1 << 20) - 1)),
+        .remaining = @intCast((packed_bits >> 20) & ((1 << 11) - 1)),
+        .env_depth = @intCast((packed_bits >> 31) & ((1 << 11) - 1)),
+        .drop_records = @intCast((packed_bits >> 42) & ((1 << 10) - 1)),
     };
 }
 
@@ -6104,18 +6121,21 @@ fn resumeNativeFinallyDispatch(
             return .{ .complete = completion_value };
         },
         .break_, .continue_ => {
-            if (try unwindToFinally(vm, null, exec, completion_value, kind)) |finally_ip| {
+            if (!completion_value.isNumber()) return error.OutOfMemory;
+            const raw = completion_value.asNum();
+            if (!std.math.isFinite(raw) or @trunc(raw) != raw or raw < 0 or
+                raw >= @as(f64, @floatFromInt(@as(u64, 1) << 53)))
+                return error.OutOfMemory;
+            const jump = abruptJumpTarget(completion_value);
+            if (try unwindHandlersBounded(vm, null, exec, jump.pc, kind, jump.remaining, jump.env_depth, jump.drop_records)) |finally_ip| {
                 exec.ip = finally_ip;
                 recordDeoptimization(vm, recovery_started_ns);
                 return .deoptimized;
             }
-            if (!completion_value.isNumber()) return error.OutOfMemory;
-            const target = completion_value.asNum();
-            if (!std.math.isFinite(target) or @trunc(target) != target or target < 0 or
-                target > @as(f64, @floatFromInt(std.math.maxInt(usize))))
-                return error.OutOfMemory;
-            unwindEnvironmentToDepth(vm, null, exec, exec.abrupt_environment_depth);
-            exec.ip = @intFromFloat(target);
+            const drop_words = @as(usize, jump.drop_records) * 2;
+            exec.stack.shrinkRetainingCapacity(exec.stack.items.len - drop_words);
+            unwindEnvironmentToDepth(vm, null, exec, jump.env_depth);
+            exec.ip = jump.pc;
             recordDeoptimization(vm, recovery_started_ns);
             return .deoptimized;
         },
@@ -10907,18 +10927,20 @@ fn runChunk(
             },
             .abrupt_break, .abrupt_continue => {
                 // A break/continue that exits at least one handler: pop exactly
-                // the handlers pushed since the target was entered (operand b's
-                // high half), running each finally among them first, then jump to
-                // the (patched) target. Any completion record of a finally body
-                // the jump is issued from has already been discarded by the
-                // compiler, so the operand stack is the target's on arrival.
+                // `to_pop` handlers (bits 21..31), running each finally among
+                // them first, then discard any remaining enclosing finally
+                // records (bits 0..9), unwind environments (bits 10..20), and
+                // jump to `inst.a`.
                 const kind: Completion = if (inst.op == .abrupt_break) .break_ else .continue_;
-                const to_pop: u32 = inst.b >> 16;
-                exec.abrupt_environment_depth = inst.b & 0xffff;
-                if (try unwindHandlersBounded(vm, gen, exec, inst.a, kind, to_pop)) |fpc| {
+                const to_pop: u32 = inst.b >> 21;
+                const env_depth: u32 = (inst.b >> 10) & ((1 << 11) - 1);
+                const drop_records: u32 = inst.b & ((1 << 10) - 1);
+                if (try unwindHandlersBounded(vm, gen, exec, inst.a, kind, to_pop, env_depth, drop_records)) |fpc| {
                     ip = fpc;
                 } else {
-                    unwindEnvironmentToDepth(vm, gen, exec, exec.abrupt_environment_depth);
+                    const drop_words = @as(usize, drop_records) * 2;
+                    exec.stack.shrinkRetainingCapacity(exec.stack.items.len - drop_words);
+                    unwindEnvironmentToDepth(vm, gen, exec, env_depth);
                     ip = inst.a;
                 }
             },
@@ -11264,10 +11286,12 @@ fn runChunk(
                         // Resume the bounded unwind: only the handlers the jump
                         // still owes (packed into cval) may run their finally.
                         const jump = abruptJumpTarget(cval);
-                        if (try unwindHandlersBounded(vm, gen, exec, jump.pc, kind, jump.remaining)) |fpc|
+                        if (try unwindHandlersBounded(vm, gen, exec, jump.pc, kind, jump.remaining, jump.env_depth, jump.drop_records)) |fpc|
                             ip = fpc
                         else {
-                            unwindEnvironmentToDepth(vm, gen, exec, exec.abrupt_environment_depth);
+                            const drop_words = @as(usize, jump.drop_records) * 2;
+                            exec.stack.shrinkRetainingCapacity(exec.stack.items.len - drop_words);
+                            unwindEnvironmentToDepth(vm, gen, exec, jump.env_depth);
                             ip = jump.pc;
                         }
                     },
@@ -14352,7 +14376,6 @@ fn releaseActivation(vm: *Interpreter, act: *Activation) void {
     // `buildActivation` rewrites saved caller fields before publishing the Exec.
     act.exec.debug_environment = null;
     act.exec.environment_depth = 0;
-    act.exec.abrupt_environment_depth = 0;
     act.exec.class_strict_depth = 0;
     act.exec.class_strict_base = false;
     act.exec.strict_initialized = false;

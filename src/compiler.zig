@@ -254,6 +254,13 @@ const Loop = struct {
     /// one — and no more, so it never enters the target's own for-in/for-of
     /// close handler or a try/finally that lexically encloses the target.
     handler_depth: u32 = 0,
+    /// `active_finally` captured at each live `emitPushHandler` (parallel to
+    /// `handler_depth`). When an abrupt break/continue pops `to_pop > 0`
+    /// handlers, unwinding shrinks `exec.stack` to the outermost popped
+    /// handler's `stack_depth`, leaving `handler_active_finally[loop.handler_depth] - loop.active_finally`
+    /// enclosing finally records on the stack to drop once unwinding finishes.
+    handler_active_finally: std.ArrayListUnmanaged(u32) = .empty,
+    has_abrupt_jump: bool = false,
     /// `active_finally` at the target. A break/continue issued from inside
     /// `current - this` finally bodies leaves that many [value, kind] completion
     /// records on the operand stack, which it discards before jumping.
@@ -2413,6 +2420,13 @@ pub const Compiler = struct {
     /// straight-line code. A catch or finally body runs with its own try's
     /// handler already popped, which the structured emission mirrors.
     handler_depth: u32 = 0,
+    /// `active_finally` captured at each live `emitPushHandler` (parallel to
+    /// `handler_depth`). When an abrupt break/continue pops `to_pop > 0`
+    /// handlers, unwinding shrinks `exec.stack` to the outermost popped
+    /// handler's `stack_depth`, leaving `handler_active_finally[loop.handler_depth] - loop.active_finally`
+    /// enclosing finally records on the stack to drop once unwinding finishes.
+    handler_active_finally: std.ArrayListUnmanaged(u32) = .empty,
+    has_abrupt_jump: bool = false,
     /// How many Environment Records above the current one a `using`
     /// declaration registers its resource in. Zero everywhere except while a
     /// `for` head runs under a captured lexical head environment, whose record
@@ -2554,6 +2568,7 @@ pub const Compiler = struct {
         try c.compileEnvironmentBody(program.program);
         _ = try chunk.emit(.halt, 0);
         chunk.scratch_count = c.scratch_count;
+        if (c.has_abrupt_jump and chunk.code.items.len >= (1 << 20)) return error.Unsupported;
         try chunk.finalize();
         return chunk;
     }
@@ -2612,6 +2627,7 @@ pub const Compiler = struct {
         try c.planEnvironmentDeclarations(fnode.body.block, fnode.params, !fnode.is_arrow);
         try c.compileStmt(fnode.body); // body is a block
         _ = try chunk.emit(.ret_undef, 0);
+        if (c.has_abrupt_jump and chunk.code.items.len >= (1 << 20)) return error.Unsupported;
         try chunk.finalize();
         return chunk;
     }
@@ -2665,6 +2681,7 @@ pub const Compiler = struct {
             try c.compileStmt(fnode.body);
             _ = try chunk.emit(.ret_undef, 0);
         }
+        if (c.has_abrupt_jump and chunk.code.items.len >= (1 << 20)) return error.Unsupported;
         try chunk.finalize();
         return chunk;
     }
@@ -3288,6 +3305,7 @@ pub const Compiler = struct {
         chunk.lexical_slots = scope.lexical_slots.items;
         try c.finalizeFrameCaptureLayout();
         try retainDebugLocalNames(arena, chunk, scope);
+        if (c.has_abrupt_jump and chunk.code.items.len >= (1 << 20)) return error.Unsupported;
         try chunk.finalize();
         return .{ .chunk = chunk, .local_count = scope.count };
     }
@@ -4561,14 +4579,12 @@ pub const Compiler = struct {
                 // Every handler pushed since the target was entered belongs to a
                 // construct this jump exits, so it is popped, and each one that
                 // carries a finally runs first: `abrupt_*` unwinds exactly that
-                // many handlers, then jumps to the (patched) target. The bound is
-                // what keeps it out of the target's own for-in/for-of close
-                // handler and out of a try/finally that lexically encloses the
-                // target. With no handler to pop, a direct jump suffices; one
-                // crossing a repeated-body environment unwinds to the target's
-                // activation-local environment depth first.
-                try self.emitDiscardActiveFinallyRecords(loop);
+                // many handlers, then jumps to the (patched) target. Only discard
+                // active finally records inline when `to_pop == 0`; when inner
+                // handlers remain, popping early would shrink `exec.stack` below
+                // the inner handler's `stack_depth`.
                 const to_pop = self.handler_depth - loop.handler_depth;
+                if (to_pop == 0) try self.emitDiscardActiveFinallyRecords(loop);
                 const op: bc.Op = if (to_pop > 0)
                     (if (is_break) .abrupt_break else .abrupt_continue)
                 else if (self.environment_depth > loop.environment_depth)
@@ -7830,6 +7846,7 @@ pub const Compiler = struct {
     /// incoming exception; it is still one handler.
     fn emitPushHandler(self: *Compiler, op: bc.Op, catch_pc: u32, finally_pc: u32) CompileError!usize {
         const at = try self.chunk.emitAB(op, catch_pc, finally_pc);
+        try self.handler_active_finally.append(self.arena, self.active_finally);
         self.handler_depth += 1;
         return at;
     }
@@ -7837,17 +7854,25 @@ pub const Compiler = struct {
     fn emitPopHandler(self: *Compiler) CompileError!void {
         std.debug.assert(self.handler_depth > 0);
         _ = try self.chunk.emit(.pop_handler, 0);
+        _ = self.handler_active_finally.pop();
         self.handler_depth -= 1;
     }
 
-    /// The operand of an `abrupt_break`/`abrupt_continue`: the target's
-    /// environment depth in the low half and the number of handlers to pop in
-    /// the high half. Both are activation-local nesting counts, far below the
-    /// split; a program that somehow exceeds it tree-walks instead.
+    /// The operand of an `abrupt_break`/`abrupt_continue`:
+    /// - bits 21..31 (11 bits): `to_pop` handlers to unwind
+    /// - bits 10..20 (11 bits): target lexical environment depth
+    /// - bits  0..9  (10 bits): enclosing finally `[cval, kind]` records still
+    ///   above the target's stack depth after the outermost popped handler
+    ///   restores its `stack_depth`.
     fn abruptJumpOperand(self: *Compiler, loop: *const Loop) CompileError!u32 {
         const to_pop = self.handler_depth - loop.handler_depth;
-        if (to_pop > std.math.maxInt(u16) or loop.environment_depth > std.math.maxInt(u16)) return error.Unsupported;
-        return loop.environment_depth | (to_pop << 16);
+        const outermost_af = self.handler_active_finally.items[loop.handler_depth];
+        std.debug.assert(outermost_af >= loop.active_finally);
+        const drop_records = outermost_af - loop.active_finally;
+        if (to_pop >= (1 << 11) or loop.environment_depth >= (1 << 11) or drop_records >= (1 << 10))
+            return error.Unsupported;
+        self.has_abrupt_jump = true;
+        return (to_pop << 21) | (loop.environment_depth << 10) | drop_records;
     }
 
     /// A break/continue issued from inside a finally body overrides that
