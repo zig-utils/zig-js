@@ -211,6 +211,13 @@ fn nodeTaintsLoop(kind: optimizer.ValueKind) bool {
         .store_var,
         .store_capture,
         .store_binding_ref,
+        .load_var,
+        .load_var_or_undef,
+        .load_binding_ref,
+        .array_append,
+        .array_append_hole,
+        .enum_keys,
+        .enum_next,
         .def_var,
         .def_lex,
         .init_declarations,
@@ -455,7 +462,7 @@ fn resolveAlias(
     while (hops < 32 and cur < graph.nodes.len) : (hops += 1) {
         const node = graph.nodes[cur];
         if (node.kind != .block_argument) break;
-        const slot: usize = @intCast(node.immediate);
+        const slot = graph.blockArgumentOrdinal(cur) orelse break;
         if (node.block == header) {
             // Header phi is invariant if every backedge passes `cur` itself and all entry edges agree.
             var invariant = true;
@@ -508,7 +515,7 @@ fn resolveAlias(
 fn singlePredArg(graph: *const optimizer.ValueGraph, phi_id: optimizer.ValueId) ?optimizer.ValueId {
     const node = graph.nodes[phi_id];
     if (node.kind != .block_argument) return null;
-    const slot: usize = @intCast(node.immediate);
+    const slot = graph.blockArgumentOrdinal(phi_id) orelse return null;
     var found: ?optimizer.ValueId = null;
     for (graph.edges) |edge| {
         if (edge.to != node.block) continue;
@@ -779,9 +786,11 @@ pub fn analyze(
 
         // 2. Discover counted induction variables in `header`.
         const iv_start = induction_vars.items.len;
+        var header_phi_ordinal: usize = 0;
         for (graph.nodes) |node| {
             if (node.block != header or node.kind != .block_argument) continue;
-            const slot: usize = @intCast(node.immediate);
+            const slot = header_phi_ordinal;
+            header_phi_ordinal += 1;
 
             var entry_arg: ?optimizer.ValueId = null;
             var entry_ok = true;

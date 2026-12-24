@@ -299,10 +299,12 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
     // 3. Block-argument edges propagate escape bidirectionally between incoming
     //    edge arguments and the target `block_argument`.
     for (graph.edges) |edge| {
+        var ordinal: usize = 0;
         for (nodes) |phi| {
             if (phi.kind != .block_argument or phi.block != edge.to) continue;
-            const slot: usize = @intCast(phi.immediate);
-            if (slot >= edge.argument_count) continue;
+            const slot = ordinal;
+            ordinal += 1;
+            if (slot >= edge.argument_count) break;
             const src = graph.edge_arguments[edge.first_argument + slot];
             if (src < n_nodes) {
                 const csrc = canonical_id[src];
@@ -405,6 +407,24 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
                     {
                         try fields.append(allocator, .{ .key_index = elem_idx, .value = use_node.rhs });
                         elem_idx += 1;
+                    } else if (use_node.kind == .set_index and
+                        use_node.lhs < n_nodes and canonical_id[use_node.lhs] == id and
+                        use_node.third < n_nodes)
+                    {
+                        if (constantArrayIndex(nodes, use_node.rhs)) |const_idx| {
+                            const key_idx: u32 = @intCast(const_idx);
+                            var updated = false;
+                            for (fields.items[first_field..]) |*f| {
+                                if (f.key_index == key_idx) {
+                                    f.value = use_node.third;
+                                    updated = true;
+                                    break;
+                                }
+                            }
+                            if (!updated) {
+                                try fields.append(allocator, .{ .key_index = key_idx, .value = use_node.third });
+                            }
+                        }
                     }
                 }
             }

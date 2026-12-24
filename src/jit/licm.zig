@@ -633,8 +633,7 @@ const CfgAnalysis = struct {
                 if (b >= n_blocks or has_exceptional_entry[b]) continue;
                 const edges_to_b = in_edges[in_edge_off[b]..in_edge_off[b + 1]];
                 if (edges_to_b.len == 0) continue;
-                for (blk_phis[blk_node_off[b]..blk_node_off[b + 1]]) |id| {
-                    const slot: usize = @intCast(plan.graph.nodes[id].immediate);
+                for (blk_phis[blk_node_off[b]..blk_node_off[b + 1]], 0..) |id, slot| {
                     var entry_origin: ?optimizer.ValueId = null;
                     var ok = true;
                     for (edges_to_b) |ei| {
@@ -714,7 +713,7 @@ fn constantSafeInt(nodes: []const optimizer.ValueNode, id: optimizer.ValueId) ?i
 fn singlePredArg(graph: *const optimizer.ValueGraph, phi_id: optimizer.ValueId) ?optimizer.ValueId {
     const node = graph.nodes[phi_id];
     if (node.kind != .block_argument) return null;
-    const slot: usize = @intCast(node.immediate);
+    const slot = graph.blockArgumentOrdinal(phi_id) orelse return null;
     var src: ?optimizer.ValueId = null;
     for (graph.edges) |edge| {
         if (edge.to != node.block or slot >= edge.argument_count) continue;

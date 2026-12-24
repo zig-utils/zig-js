@@ -207,9 +207,9 @@ pub const LoadStorePlan = struct {
                                 {
                                     return error.InterveningBarrierOrKill;
                                 }
-                            } else if (we.changes_length and
-                                isLengthProp(chunk, @truncate(load_node.immediate)) and
-                                mayAlias(nodes, &esc, we.receiver, fl.receiver_id))
+                            } else if (mayAlias(nodes, &esc, we.receiver, fl.receiver_id) and
+                                ((we.changes_length and isLengthProp(chunk, @truncate(load_node.immediate))) or
+                                    (we.index_id != optimizer.ValueNode.none and constIntIndex(nodes, we.index_id) == null)))
                             {
                                 return error.InterveningBarrierOrKill;
                             }

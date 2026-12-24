@@ -522,7 +522,7 @@ fn buildCanonicalAllocMap(plan: *const optimizer.Plan, allocator: std.mem.Alloca
         changed = false;
         for (nodes, 0..) |node, i| {
             if (node.kind != .block_argument) continue;
-            const slot: usize = @intCast(node.immediate);
+            const slot = graph.blockArgumentOrdinal(@intCast(i)) orelse continue;
             var unified: ?optimizer.ValueId = null;
             var ok = true;
             for (graph.edges) |e| {

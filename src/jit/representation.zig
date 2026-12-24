@@ -409,10 +409,12 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
             if (has_exceptional_in[b]) continue;
             const edges_to_b = in_edges[in_off[b]..in_off[b + 1]];
             if (edges_to_b.len == 0) continue;
+            var phi_ordinal: usize = 0;
             for (blk_nodes[blk_node_off[b]..blk_node_off[b + 1]]) |id| {
                 const node = nodes[id];
                 if (node.kind != .block_argument) continue;
-                const slot: usize = @intCast(node.immediate);
+                const slot = phi_ordinal;
+                phi_ordinal += 1;
                 var entry_origin: ?optimizer.ValueId = null;
                 var ok = true;
                 for (edges_to_b) |ei| {
@@ -460,17 +462,19 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
         fact_changed = false;
         for (rpo.items) |b| {
             const edges_to_b = in_edges[in_off[b]..in_off[b + 1]];
+            var fact_phi_ordinal: usize = 0;
             for (blk_nodes[blk_node_off[b]..blk_node_off[b + 1]]) |id| {
                 const node = nodes[id];
                 const prev_fact = entries[id].fact;
                 var fact = prev_fact;
                 switch (node.kind) {
                     .block_argument => {
+                        const slot = fact_phi_ordinal;
+                        fact_phi_ordinal += 1;
                         if (!has_exceptional_in[b] and edges_to_b.len > 0) {
                             if (inv_origin[id] != id) {
                                 fact = entries[inv_origin[id]].fact;
                             } else {
-                                const slot: usize = @intCast(node.immediate);
                                 var joined: ?optimizer.ValueFact = null;
                                 var all_entry_ok = true;
                                 var all_back_invariant = true;

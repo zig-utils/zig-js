@@ -317,6 +317,21 @@ pub const ValueGraph = struct {
         self.allocator.free(self.exceptional_targets);
         self.* = undefined;
     }
+
+    /// Return the compacted `edge_arguments` ordinal for `phi_id` (a
+    /// `.block_argument` node in `self.nodes`). After `compactValueGraph` drops
+    /// dead block arguments, `node.immediate` retains the original slot index
+    /// while `edge_arguments` packs surviving arguments densely in node order.
+    pub fn blockArgumentOrdinal(self: *const ValueGraph, phi_id: ValueId) ?usize {
+        if (phi_id >= self.nodes.len) return null;
+        const target = self.nodes[phi_id];
+        if (target.kind != .block_argument) return null;
+        var ordinal: usize = 0;
+        for (self.nodes[0..phi_id]) |node| {
+            if (node.kind == .block_argument and node.block == target.block) ordinal += 1;
+        }
+        return ordinal;
+    }
 };
 
 pub const Block = struct {

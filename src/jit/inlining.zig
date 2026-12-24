@@ -301,10 +301,12 @@ pub fn analyzeCallee(
     while (mask_changed) {
         mask_changed = false;
         for (graph.edges) |edge| {
+            var ordinal: usize = 0;
             for (nodes) |phi| {
                 if (phi.kind != .block_argument or phi.block != edge.to) continue;
-                const slot: usize = @intCast(phi.immediate);
-                if (slot >= edge.argument_count) continue;
+                const slot = ordinal;
+                ordinal += 1;
+                if (slot >= edge.argument_count) break;
                 const src = graph.edge_arguments[edge.first_argument + slot];
                 if (src < n_nodes) {
                     const merged = param_mask[phi.id] | param_mask[src];

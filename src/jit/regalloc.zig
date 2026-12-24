@@ -441,6 +441,10 @@ pub fn isSafepointNode(node: optimizer.ValueNode) bool {
     return switch (node.kind) {
         .new_object,
         .new_array,
+        .make_closure,
+        .init_prop,
+        .array_append,
+        .array_append_hole,
         .get_prop,
         .set_prop,
         .get_index,
@@ -769,6 +773,36 @@ pub fn allocate(
         for (args) |arg| setBit(edge_uses, words, n_blocks, edge.from, arg);
     }
 
+    // Pre-index outgoing normal + exceptional edges per block (CSC) so the
+    // liveness fixpoint avoids O(E) inner scans and preserves values live into
+    // catch/finally handlers.
+    const out_off = try allocator.alloc(usize, n_blocks + 1);
+    defer allocator.free(out_off);
+    @memset(out_off, 0);
+    for (plan.graph.edges) |edge| {
+        if (edge.from < n_blocks and edge.to < n_blocks) out_off[edge.from + 1] += 1;
+    }
+    for (plan.graph.exceptional_targets) |et| {
+        if (et.block < n_blocks and et.target < n_blocks) out_off[et.block + 1] += 1;
+    }
+    for (1..n_blocks + 1) |i| out_off[i] += out_off[i - 1];
+    const out_succs = try allocator.alloc(u32, out_off[n_blocks]);
+    defer allocator.free(out_succs);
+    const out_cur = try allocator.dupe(usize, out_off[0..n_blocks]);
+    defer allocator.free(out_cur);
+    for (plan.graph.edges) |edge| {
+        if (edge.from < n_blocks and edge.to < n_blocks) {
+            out_succs[out_cur[edge.from]] = edge.to;
+            out_cur[edge.from] += 1;
+        }
+    }
+    for (plan.graph.exceptional_targets) |et| {
+        if (et.block < n_blocks and et.target < n_blocks) {
+            out_succs[out_cur[et.block]] = et.target;
+            out_cur[et.block] += 1;
+        }
+    }
+
     var changed = true;
     while (changed) {
         changed = false;
@@ -777,6 +811,7 @@ pub fn allocate(
             ri -= 1;
             const b = rpo_order[ri];
             const b_off = @as(usize, b) * words;
+            const extra_succs = out_succs[out_off[b]..out_off[b + 1]];
 
             // live_out[b] = edge_uses[b] U union_{succ} (live_in[succ] \ phi_defs[succ])
             for (0..words) |w| {
@@ -788,9 +823,8 @@ pub fn allocate(
                     const s_off = @as(usize, succ) * words;
                     out_w |= live_in[s_off + w] & ~phi_defs[s_off + w];
                 }
-                for (plan.graph.edges) |edge| {
-                    if (edge.from != b or edge.to >= n_blocks) continue;
-                    const s_off = @as(usize, edge.to) * words;
+                for (extra_succs) |succ| {
+                    const s_off = @as(usize, succ) * words;
                     out_w |= live_in[s_off + w] & ~phi_defs[s_off + w];
                 }
                 if (out_w != live_out[b_off + w]) {
