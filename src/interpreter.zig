@@ -66998,6 +66998,20 @@ test "RegExp constructor treats escaped class hyphen as literal" {
     )).asBool());
 }
 
+test "RegExp negated ASCII character class matches whole UTF-8 code points without splitting WTF-8" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expect((try evalSource(a,
+        \\'a\u2014b'.replace(/[^a-z]/g, '') === 'ab' &&
+        \\'a\u2014b\u2192c\u2022d'.replace(/[^a-z]/g, '-') === 'a-b-c-d' &&
+        \\'a\u2014b'.match(/[^a-z]/g).join(',') === '\u2014' &&
+        \\'a\u2014B'.replace(/[^a-z]/gi, '') === 'aB' &&
+        \\'x\u00e2z'.replace(/[^a-z]/g, '') === 'xz' &&
+        \\'a\uD83D\uDE00b'.replace(/[^a-z]/g, '') === 'ab'
+    )).asBool());
+}
+
 test "environment declarations restore a for-of TDZ after allocation failure" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
