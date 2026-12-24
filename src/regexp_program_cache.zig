@@ -49,6 +49,8 @@ pub const Cache = struct {
         result_arena: std.heap.ArenaAllocator,
         backing_allocator: std.mem.Allocator,
         regex: ?*Regex = null,
+        default_backtrack_max_steps: usize = 0,
+        scaled_backtrack_steps: bool = false,
         // A result may outlive its lease or another search on that lease.
         // Reclaim its storage and permit eviction only after the last retires.
         live_results: usize = 0,
@@ -72,6 +74,8 @@ pub const Cache = struct {
         pub fn publish(self: *OwnedProgram, compiled: *Regex) void {
             std.debug.assert(self.regex == null);
             self.regex = compiled;
+            self.default_backtrack_max_steps = if (compiled.backtrack_engine) |engine| engine.max_steps else 0;
+            self.scaled_backtrack_steps = false;
         }
 
         fn setRuntimeAllocator(self: *OwnedProgram, allocator: std.mem.Allocator) void {
@@ -80,13 +84,30 @@ pub const Cache = struct {
             if (compiled.backtrack_engine) |*engine| engine.allocator = allocator;
         }
 
-        fn beginMatch(self: *OwnedProgram) std.mem.Allocator {
+        fn beginMatch(self: *OwnedProgram, input_len: usize) std.mem.Allocator {
             const allocator = self.result_arena.allocator();
             self.setRuntimeAllocator(allocator);
+            if (self.regex) |compiled| {
+                if (compiled.backtrack_engine) |*engine| {
+                    const base = self.default_backtrack_max_steps;
+                    if (base != 0 and engine.max_steps == base) {
+                        engine.max_steps = @min(@as(usize, 100_000_000), @max(base, input_len *| 64));
+                        self.scaled_backtrack_steps = engine.max_steps != base;
+                    }
+                }
+            }
             return allocator;
         }
 
         fn finishMatchAttempt(self: *OwnedProgram, matched: bool) void {
+            if (self.scaled_backtrack_steps) {
+                self.scaled_backtrack_steps = false;
+                if (self.regex) |compiled| {
+                    if (compiled.backtrack_engine) |*engine| {
+                        engine.max_steps = self.default_backtrack_max_steps;
+                    }
+                }
+            }
             if (matched) {
                 self.live_results += 1;
             } else if (self.live_results == 0) self.resetResults();
@@ -110,6 +131,8 @@ pub const Cache = struct {
             _ = self.matcher_arena.reset(.{ .retain_with_limit = max_retained_matcher_bytes });
             self.resetResults();
             self.regex = null;
+            self.default_backtrack_max_steps = 0;
+            self.scaled_backtrack_steps = false;
         }
 
         fn retainedBytes(self: *const OwnedProgram) usize {
@@ -221,7 +244,7 @@ pub const Cache = struct {
 
         pub fn find(self: *Lease, input: []const u8) !?OwnedMatch {
             const owned_program = self.owned();
-            const allocator = owned_program.beginMatch();
+            const allocator = owned_program.beginMatch(input.len);
             errdefer owned_program.finishMatchAttempt(false);
             const found = try (try self.matcher()).find(input);
             owned_program.finishMatchAttempt(found != null);
@@ -234,7 +257,7 @@ pub const Cache = struct {
 
         pub fn findFrom(self: *Lease, input: []const u8, start: usize) !?OwnedMatch {
             const owned_program = self.owned();
-            const allocator = owned_program.beginMatch();
+            const allocator = owned_program.beginMatch(input.len);
             errdefer owned_program.finishMatchAttempt(false);
             const found = try (try self.matcher()).findFrom(input, start);
             owned_program.finishMatchAttempt(found != null);
@@ -796,4 +819,34 @@ test "RegExp program cache per-cache seed defeats Wyhash(0) flooding, O(1) unlin
     big.reset();
     try std.testing.expect(big.compile_arena.queryCapacity() <= 64 * 1024);
     try std.testing.expect(big.matcher_arena.queryCapacity() <= 64 * 1024);
+}
+
+test "RegExp program cache scales default backtrack budget with large inputs and restores short-input bound" {
+    const allocator = std.testing.allocator;
+    var cache = Cache.init(allocator);
+    defer cache.deinit();
+
+    // Backreference forces the backtracking engine.
+    const pattern = "(?:x|y)(z)\\1";
+    const owned = try compileOwned(allocator, pattern);
+    const default_max = owned.default_backtrack_max_steps;
+    try std.testing.expect(default_max > 0);
+
+    var lease = cache.adopt(pattern, "", owned);
+    defer lease.release();
+
+    // Large buffer whose proportional budget (len * 64) exceeds default_max,
+    // enabling linear multi-megabyte scans while restoring default_max after.
+    const large_len = @max(default_max / 16, 200_000);
+    const large = try allocator.alloc(u8, large_len);
+    defer allocator.free(large);
+    @memset(large, 'a');
+    @memcpy(large[large.len - 3 ..], "xzz");
+
+    var matched = (try lease.find(large)).?;
+    try std.testing.expectEqualStrings("xzz", matched.value.slice);
+    matched.deinit();
+
+    // Short-input ReDoS guard must be restored back to default_max afterwards.
+    try std.testing.expectEqual(default_max, lease.program().backtrack_engine.?.max_steps);
 }

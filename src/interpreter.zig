@@ -58813,6 +58813,14 @@ fn rsRejectStoredPromise(self: *Interpreter, promise_value: Value, reason: Value
     try promise.reject(self, target, reason);
 }
 
+fn rsRejectStoredPromiseHandled(self: *Interpreter, promise_value: Value, reason: Value) EvalError!void {
+    const target = promise.promiseOf(promise_value) orelse return;
+    target.lockState();
+    target.rejection_tracker.is_handled = true;
+    target.unlockState();
+    try promise.reject(self, target, reason);
+}
+
 fn rsReader(stream: *value.Object) ?*value.Object {
     const slot = stream.getOwn("\x00rsReader") orelse return null;
     return if (slot.isObject()) slot.asObj() else null;
@@ -59070,7 +59078,7 @@ fn rsReaderReleaseFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     if (rsPendingCount(stream, "\x00rsRequests", "\x00rsRequestsHead") != 0)
         return self.throwError("TypeError", "Cannot release a reader with pending read requests");
     const released = try self.makeError("TypeError", "ReadableStreamDefaultReader was released");
-    if (rsReaderClosedPromise(this.asObj())) |closed| try rsRejectStoredPromise(self, closed, released);
+    if (rsReaderClosedPromise(this.asObj())) |closed| try rsRejectStoredPromiseHandled(self, closed, released);
     try stream.setOwn(self.arena, self.root_shape, "\x00rsReader", Value.undef());
     try this.asObj().setOwn(self.arena, self.root_shape, "\x00rrStream", Value.undef());
     return Value.undef();
@@ -59094,7 +59102,12 @@ fn rsCreateReader(self: *Interpreter, stream: *value.Object) EvalError!*value.Ob
     const closed = switch (rsState(stream)) {
         .readable => Value.obj(try promise.newPromise(self)),
         .closed => try rsPromiseValue(self, .fulfilled, Value.undef()),
-        .errored => Value.obj(try promise.newRejectedPromise(self, stream.getOwn("\x00rsError") orelse Value.undef())),
+        .errored => blk: {
+            const p_obj = try promise.newPromise(self);
+            const p_val = Value.obj(p_obj);
+            try rsRejectStoredPromiseHandled(self, p_val, stream.getOwn("\x00rsError") orelse Value.undef());
+            break :blk p_val;
+        },
     };
     try reader.setOwn(self.arena, self.root_shape, "\x00rrStream", Value.obj(stream));
     try reader.setOwn(self.arena, self.root_shape, "\x00rrClosed", closed);

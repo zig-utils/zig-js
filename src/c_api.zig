@@ -20539,6 +20539,24 @@ export fn ZJSContextSwapAsyncContext(ctx: JSContextRef, next: JSValueRef, except
     return previous;
 }
 
+/// Configure the per-evaluation runaway-step ceiling for `ctx`. Passing `0`
+/// restores zig-js's default `Interpreter.max_steps` guard.
+export fn ZJSContextSetStepBudget(ctx: JSContextRef, step_budget: u64) callconv(.c) void {
+    const c = ctxFrom(ctx) orelse return;
+    const resolved = if (step_budget == 0) interp.max_steps else step_budget;
+    c.step_budget = resolved;
+    if (gc_mod.currentInterpreter()) |machine| {
+        if (machine.gc_realm_context == @as(*anyopaque, @ptrCast(c))) {
+            machine.step_budget = resolved;
+        }
+    }
+}
+
+export fn ZJSContextGetStepBudget(ctx: JSContextRef) callconv(.c) u64 {
+    const c = ctxFrom(ctx) orelse return 0;
+    return c.step_budget;
+}
+
 /// Opt-in host checkpoint over the existing rejection tracker. Reserve both
 /// handles before removing a notification, so OOM never silently consumes it.
 export fn ZJSContextTakeUnhandledRejection(
@@ -37700,4 +37718,44 @@ test "C-API callback roots arguments across GC and JSValueMakeString preserves l
     const ok = JSEvaluateScript(ctx, check_script, null, null, 1, &exc) orelse return error.TestUnexpectedResult;
     try std.testing.expect(exc == null);
     try std.testing.expect(JSValueToBoolean(ctx, ok));
+}
+
+test "C API ZJSContextSetStepBudget configures realm runaway guard and ReadableStream releaseLock marks closed handled" {
+    const ctx = JSGlobalContextCreate(null) orelse return error.OutOfMemory;
+    defer JSGlobalContextRelease(ctx);
+
+    const default_budget = ZJSContextGetStepBudget(ctx);
+    try std.testing.expectEqual(interp.max_steps, default_budget);
+
+    ZJSContextSetStepBudget(ctx, 5000);
+    try std.testing.expectEqual(@as(u64, 5000), ZJSContextGetStepBudget(ctx));
+
+    var exc: JSValueRef = null;
+    const loop_script = JSStringCreateWithUTF8CString("for (let i = 0; i < 100000; i++) {}");
+    defer JSStringRelease(loop_script);
+    try std.testing.expect(JSEvaluateScript(ctx, loop_script, null, null, 1, &exc) == null);
+    try std.testing.expect(exc != null);
+
+    // Passing 0 restores the default step budget so the same loop completes.
+    ZJSContextSetStepBudget(ctx, 0);
+    try std.testing.expectEqual(default_budget, ZJSContextGetStepBudget(ctx));
+    exc = null;
+    try std.testing.expect(JSEvaluateScript(ctx, loop_script, null, null, 1, &exc) != null);
+    try std.testing.expect(exc == null);
+
+    // WHATWG Streams §4.5.4 Step 5: reader.releaseLock() on a readable stream
+    // must reject reader.closed with TypeError while marking PromiseIsHandled.
+    const stream_script = JSStringCreateWithUTF8CString(
+        "(() => { const s = new ReadableStream({ start(c) { c.enqueue(1); } }); const r = s.getReader(); r.releaseLock(); return true; })()",
+    );
+    defer JSStringRelease(stream_script);
+    exc = null;
+    const stream_res = JSEvaluateScript(ctx, stream_script, null, null, 1, &exc) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(exc == null);
+    try std.testing.expect(JSValueToBoolean(ctx, stream_res));
+
+    var reason: JSValueRef = null;
+    var promise_out: JSValueRef = null;
+    try std.testing.expect(!ZJSContextTakeUnhandledRejection(ctx, &reason, &promise_out, &exc));
+    try std.testing.expect(exc == null);
 }
