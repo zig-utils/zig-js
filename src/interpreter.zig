@@ -3712,6 +3712,35 @@ pub const OperandRoots = struct {
     values: []Value,
 };
 
+/// The state a built-in call replaces: the enclosing built-in and its
+/// `new.target`. The callee can run user code, and a native loop checkpoint
+/// inside it may relocate both cells, so they are restored from rooted slots.
+/// A raw copy would put a dead pointer back for the next collection to mark.
+///
+/// The record is linked by address: declare it, then call `enter` in place.
+const NativeCallState = struct {
+    slots: [2]Value,
+    roots: OperandRoots,
+
+    fn enter(self: *NativeCallState, machine: *Interpreter, native: *value.Object) void {
+        self.slots = .{
+            if (machine.active_native) |enclosing| Value.obj(enclosing) else Value.undef(),
+            machine.new_target,
+        };
+        self.roots = .{ .previous = machine.gc_operand_roots, .values = &self.slots };
+        machine.gc_operand_roots = &self.roots;
+        machine.gc_untracked_frames += 1;
+        machine.active_native = native;
+    }
+
+    fn leave(self: *NativeCallState, machine: *Interpreter) void {
+        machine.active_native = if (self.slots[0].isUndefined()) null else self.slots[0].asObj();
+        machine.new_target = self.slots[1];
+        machine.gc_untracked_frames -= 1;
+        machine.gc_operand_roots = self.roots.previous;
+    }
+};
+
 /// An `OperandRoots` frame with its `n` slots inline, for a native helper that
 /// borrows bytes from a String it coerced itself. `toStringWtf8Rooted` returns
 /// a slice into the coerced cell, and nothing else owns that cell when the
@@ -4584,6 +4613,11 @@ pub const Interpreter = struct {
     /// paths may be precise for marking while retaining raw helper pointers, so
     /// they must leave it false.
     gc_moving_safepoint: bool = false,
+    /// Built-ins, host callbacks and tree-walked bodies currently on the native
+    /// stack. They may keep managed values only in Zig locals, so a checkpoint
+    /// below one is not precise however exact its own frame is: it must scan the
+    /// native stack and leave cells in place. See `declarePreciseCheckpoint`.
+    gc_untracked_frames: u32 = 0,
     /// Root-publication generation this interpreter last published for, under the
     /// parallel mid-script collector (issue #1 M3). Written by this interpreter's
     /// own thread (at a safepoint or when parking), read by the collector to know
@@ -6724,6 +6758,8 @@ pub const Interpreter = struct {
     }
 
     pub fn eval(self: *Interpreter, node: *const Node) EvalError!Value {
+        self.gc_untracked_frames += 1;
+        defer self.gc_untracked_frames -= 1;
         try self.beginNodeEvaluation(node);
         return switch (node.*) {
             .number => |n| Value.num(n),
@@ -7607,6 +7643,8 @@ pub const Interpreter = struct {
             // iterator) and each `next()` result is awaited.
             const sync_record: ?IteratorRecord = if (is_await) null else try self.getIteratorRecord(iter);
             const iter_obj = if (sync_record) |record| record.iterator else try self.asyncIteratorOf(iter);
+            // User code between uses can relocate the iterator, its `next` and
+            // each result, so every later use reads them back from their roots.
             const iter_root = try self.pushTempRoot(iter_obj);
             defer self.restoreTempRoots(iter_root);
             // GetIterator reads the iterator's `next` method exactly ONCE (it
@@ -7619,7 +7657,7 @@ pub const Interpreter = struct {
             const iter_env_mark = self.gc_env_roots.items.len;
             defer self.gc_env_roots.shrinkRetainingCapacity(iter_env_mark);
             while (true) {
-                const res0 = try self.callValueWithThis(next_method, &.{}, iter_obj);
+                const res0 = try self.callValueWithThis(self.tempRoot(next_root, next_method), &.{}, self.tempRoot(iter_root, iter_obj));
                 const res0_root = try self.pushTempRoot(res0);
                 defer self.restoreTempRoots(res0_root);
                 const res = if (is_await) try self.awaitValue(res0) else res0;
@@ -7649,15 +7687,17 @@ pub const Interpreter = struct {
                 // (e.g. a setter on `for (x.attr of it)`), IteratorClose runs
                 // before the error propagates. (IteratorValue itself — the
                 // `.value` get — does NOT close, so it stays outside the catch.)
-                const next_value = try self.getProperty(res, "value");
+                const next_value = try self.getProperty(self.tempRoot(res_root, res), "value");
+                const next_value_root = try self.pushTempRoot(next_value);
+                defer self.restoreTempRoots(next_value_root);
                 self.bindLoopTarget(decl_kind, target, next_value, .for_of) catch |e| {
-                    if (is_await) self.asyncIteratorCloseKeepingThrow(iter_obj) else self.iteratorCloseKeepingThrow(iter_obj);
+                    if (is_await) self.asyncIteratorCloseKeepingThrow(self.tempRoot(iter_root, iter_obj)) else self.iteratorCloseKeepingThrow(self.tempRoot(iter_root, iter_obj));
                     return e;
                 };
                 // `for (using/await using x of …)`: register the bound resource for
                 // disposal at the end of this iteration.
-                if (dispose != 0) self.addDisposable(next_value, dispose == 2) catch |e| {
-                    if (is_await) self.asyncIteratorCloseKeepingThrow(iter_obj) else self.iteratorCloseKeepingThrow(iter_obj);
+                if (dispose != 0) self.addDisposable(self.tempRoot(next_value_root, next_value), dispose == 2) catch |e| {
+                    if (is_await) self.asyncIteratorCloseKeepingThrow(self.tempRoot(iter_root, iter_obj)) else self.iteratorCloseKeepingThrow(self.tempRoot(iter_root, iter_obj));
                     return e;
                 };
                 // A throw in the body closes the iterator before propagating. On a
@@ -7670,7 +7710,7 @@ pub const Interpreter = struct {
                         const body_err = self.exception;
                         if (self.disposeScope(ie, body_err) catch null) |de| self.exception = de;
                     };
-                    if (is_await) self.asyncIteratorCloseKeepingThrow(iter_obj) else self.iteratorCloseKeepingThrow(iter_obj);
+                    if (is_await) self.asyncIteratorCloseKeepingThrow(self.tempRoot(iter_root, iter_obj)) else self.iteratorCloseKeepingThrow(self.tempRoot(iter_root, iter_obj));
                     return e;
                 };
                 // DisposeResources at the end of a normal iteration; a disposal error
@@ -7679,7 +7719,7 @@ pub const Interpreter = struct {
                     const ie = self.tempEnvRoot(iter_env_root.?, ie_fallback);
                     if (try self.disposeScope(ie, null)) |de| {
                         self.exception = de;
-                        if (is_await) self.asyncIteratorCloseKeepingThrow(iter_obj) else self.iteratorCloseKeepingThrow(iter_obj);
+                        if (is_await) self.asyncIteratorCloseKeepingThrow(self.tempRoot(iter_root, iter_obj)) else self.iteratorCloseKeepingThrow(self.tempRoot(iter_root, iter_obj));
                         return error.Throw;
                     }
                 };
@@ -7691,10 +7731,12 @@ pub const Interpreter = struct {
                 if (self.loopSignal(my_labels)) |stop| if (stop) {
                     const ss = self.signal;
                     const sr = self.ret_value;
+                    const sr_root = try self.pushTempRoot(sr);
+                    defer self.restoreTempRoots(sr_root);
                     self.signal = .none;
-                    if (is_await) try self.asyncIteratorClose(iter_obj) else try self.iteratorClose(iter_obj);
+                    if (is_await) try self.asyncIteratorClose(self.tempRoot(iter_root, iter_obj)) else try self.iteratorClose(self.tempRoot(iter_root, iter_obj));
                     self.signal = ss;
-                    self.ret_value = sr;
+                    self.ret_value = self.tempRoot(sr_root, sr);
                     break;
                 };
             }
@@ -11849,9 +11891,9 @@ pub const Interpreter = struct {
         defer self.depth -= 1;
         // Expose the callee object to the native (it isn't a parameter), so
         // closures-over-data like Promise resolve/reject can find their slot.
-        const saved_native = self.active_native;
-        self.active_native = obj;
-        defer self.active_native = saved_native;
+        var saved: NativeCallState = undefined;
+        saved.enter(self, obj);
+        defer saved.leave(self);
         if (obj.hostCallback() != null) self.recordExecutionTier(.host_callbacks);
         // A plain [[Call]] has new.target = undefined; without this reset a
         // native that guards construction (e.g. `Symbol`, `BigInt`) called from
@@ -11860,9 +11902,7 @@ pub const Interpreter = struct {
         // exception: it runs its code in the caller's context, so `new.target`
         // inside `eval(...)` inherits the caller's (an indirect eval still gets
         // undefined via the general reset).
-        const saved_nt = self.new_target;
         if (!self.direct_eval_call) self.new_target = Value.undef();
-        defer self.new_target = saved_nt;
         // A native may move `steps` or `step_budget` (a host lowering the
         // budget expects exhaustion at the very next bytecode instruction).
         defer self.step_limit = 0;
@@ -12326,6 +12366,8 @@ pub const Interpreter = struct {
         };
         self.gc_tree_call_roots = &roots;
         defer self.gc_tree_call_roots = roots.previous;
+        self.gc_untracked_frames += 1;
+        defer self.gc_untracked_frames -= 1;
         const args_root = try self.pushTempRootSlice(args);
         defer self.restoreTempRoots(args_root);
         var call_env = try self.acquireCallEnvironment(func);
@@ -13075,6 +13117,8 @@ pub const Interpreter = struct {
         if (obj.hostClassHooks()) |hooks| if (hooks.construct) |construct_callback| {
             if (hooks.is_constructor != null and hooks.is_constructor.?(obj)) {
                 self.recordExecutionTier(.host_callbacks);
+                self.gc_untracked_frames += 1;
+                defer self.gc_untracked_frames -= 1;
                 return construct_callback(@ptrCast(self), obj, args);
             }
         };
@@ -13084,12 +13128,10 @@ pub const Interpreter = struct {
             // Signal [[Construct]] to the native via `new_target` (restored after),
             // so e.g. `new Number(x)` boxes a wrapper object while `Number(x)`
             // returns a primitive.
-            const saved_nt = self.new_target;
+            var saved: NativeCallState = undefined;
+            saved.enter(self, obj);
+            defer saved.leave(self);
             self.new_target = new_target;
-            defer self.new_target = saved_nt;
-            const saved_native = self.active_native;
-            self.active_native = obj;
-            defer self.active_native = saved_native;
             return nf(@ptrCast(self), Value.undef(), args); // native ctor (Array, Map, RegExp, ...)
         }
         if (obj.jsFunction()) |erased| {
@@ -14214,6 +14256,32 @@ pub const Interpreter = struct {
     pub fn setAsyncContext(self: *Interpreter, context: Value) void {
         gc_mod.barrierValue(context);
         self.asyncContextSlot().* = context;
+    }
+
+    const PreciseCheckpoint = struct {
+        machine: *Interpreter,
+        precise: bool,
+        moving: bool,
+
+        pub fn end(self: PreciseCheckpoint) void {
+            self.machine.gc_moving_safepoint = self.moving;
+            self.machine.gc_precise_safepoint = self.precise;
+        }
+    };
+
+    /// Declare the calling compiled-code checkpoint precise and movable for the
+    /// duration of one safepoint. The declaration covers the whole native stack,
+    /// so it is withheld while an untracked frame is suspended below.
+    pub fn declarePreciseCheckpoint(self: *Interpreter) PreciseCheckpoint {
+        const saved: PreciseCheckpoint = .{
+            .machine = self,
+            .precise = self.gc_precise_safepoint,
+            .moving = self.gc_moving_safepoint,
+        };
+        const tracked = self.gc_untracked_frames == 0;
+        self.gc_precise_safepoint = tracked;
+        self.gc_moving_safepoint = tracked;
+        return saved;
     }
 
     pub fn pushTempRoot(self: *Interpreter, v: Value) EvalError!usize {
@@ -19809,10 +19877,14 @@ pub const Interpreter = struct {
         // GetMethod(iterator, "return"): absent (undefined/null) → no close; a
         // present-but-non-callable `return` is a TypeError. A normal-completion
         // close also requires `return()` to return an object.
-        const ret = try self.getProperty(iter, "return");
+        var slot = [_]Value{iter};
+        var slot_roots = OperandRoots{ .previous = self.gc_operand_roots, .values = &slot };
+        self.gc_operand_roots = &slot_roots;
+        defer self.gc_operand_roots = slot_roots.previous;
+        const ret = try self.getProperty(slot[0], "return");
         if (ret.isUndefined() or ret.isNull()) return;
         if (!ret.isCallable()) return self.throwError("TypeError", "iterator 'return' is not a function");
-        const r = try self.callValueWithThis(ret, &.{}, iter);
+        const r = try self.callValueWithThis(ret, &.{}, slot[0]);
         if (!builtins.isRealObject(r)) return self.throwError("TypeError", "iterator 'return' did not return an object");
     }
 
@@ -19820,19 +19892,26 @@ pub const Interpreter = struct {
     /// pending exception (a throw from `return()` is discarded — the original
     /// completion wins). Used when an iterator-helper callback throws.
     pub fn iteratorCloseKeepingThrow(self: *Interpreter, iter: Value) void {
-        const saved = self.exception;
+        var saved = [_]Value{self.exception};
+        var saved_roots = OperandRoots{ .previous = self.gc_operand_roots, .values = &saved };
+        self.gc_operand_roots = &saved_roots;
+        defer self.gc_operand_roots = saved_roots.previous;
         self.iteratorClose(iter) catch {};
-        self.exception = saved;
+        self.exception = saved[0];
     }
 
     /// AsyncIteratorClose: invoke and await `iterator.return()` if present. Used
     /// by `for await` for normal/break/return completions, where close errors
     /// replace the original completion.
     fn asyncIteratorClose(self: *Interpreter, iter: Value) EvalError!void {
-        const ret = try self.getProperty(iter, "return");
+        var slot = [_]Value{iter};
+        var slot_roots = OperandRoots{ .previous = self.gc_operand_roots, .values = &slot };
+        self.gc_operand_roots = &slot_roots;
+        defer self.gc_operand_roots = slot_roots.previous;
+        const ret = try self.getProperty(slot[0], "return");
         if (ret.isUndefined() or ret.isNull()) return;
         if (!ret.isCallable()) return self.throwError("TypeError", "async iterator 'return' is not a function");
-        const r = try self.awaitValue(try self.callValueWithThis(ret, &.{}, iter));
+        const r = try self.awaitValue(try self.callValueWithThis(ret, &.{}, slot[0]));
         if (!builtins.isRealObject(r)) return self.throwError("TypeError", "async iterator 'return' did not return an object");
     }
 
@@ -19840,9 +19919,12 @@ pub const Interpreter = struct {
     /// failure (including return lookup, call, await rejection, or result-shape
     /// error) and restore the original thrown value.
     fn asyncIteratorCloseKeepingThrow(self: *Interpreter, iter: Value) void {
-        const saved = self.exception;
+        var saved = [_]Value{self.exception};
+        var saved_roots = OperandRoots{ .previous = self.gc_operand_roots, .values = &saved };
+        self.gc_operand_roots = &saved_roots;
+        defer self.gc_operand_roots = saved_roots.previous;
         self.asyncIteratorClose(iter) catch {};
-        self.exception = saved;
+        self.exception = saved[0];
     }
 
     /// Close every iterator in `list` in reverse list order while preserving the
@@ -19850,12 +19932,15 @@ pub const Interpreter = struct {
     /// `return()` raises is discarded. Mirrors IteratorCloseAll over a Throw
     /// completion for the `Iterator.zip` setup phase.
     pub fn closeListKeepingThrow(self: *Interpreter, list: []const Value) void {
-        const saved = self.exception;
+        var saved = [_]Value{self.exception};
+        var saved_roots = OperandRoots{ .previous = self.gc_operand_roots, .values = &saved };
+        self.gc_operand_roots = &saved_roots;
+        defer self.gc_operand_roots = saved_roots.previous;
         var i: usize = list.len;
         while (i > 0) {
             i -= 1;
             self.iteratorClose(list[i]) catch {};
-            self.exception = saved;
+            self.exception = saved[0];
         }
     }
 

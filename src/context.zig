@@ -27875,6 +27875,77 @@ test "GC compaction preserves quiescent pointer-free baseline JIT tiers" {
     try std.testing.expect(vm.nativeDirectCallHitsForTesting() > native_hits_before);
 }
 
+test "GC checkpoints below a built-in leave cells in place" {
+    if (!jit.supported or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+
+    const ctx = try Context.createWith(std.testing.allocator, .{
+        .enable_gc = true,
+        .enable_jit = true,
+    });
+    defer ctx.destroy();
+    ctx.gc.?.nursery_threshold_bytes = std.math.maxInt(usize);
+
+    _ = try ctx.evaluate(
+        \\function nestedSum(n) {
+        \\  var total = 0;
+        \\  var i = 0;
+        \\  while (i < n) { total = total + i; i = i + 1; }
+        \\  return total;
+        \\}
+        \\function nestedInner(n) { return nestedSum(n); }
+        \\function nestedOuter(n) {
+        \\  // The inner call restores the enclosing built-in, which the second
+        \\  // loop's collection then marks.
+        \\  return nestedInner.call({ inner: n }, n) + nestedSum(n);
+        \\}
+        \\for (var warm = 0; warm < 32; warm = warm + 1) nestedOuter.call({ outer: warm }, 2048);
+        \\nestedSum(4096);
+    );
+    ctx.collectGarbage();
+
+    // Every checkpoint in this evaluation runs under Function.prototype.call.
+    try std.testing.expect(ctx.requestGarbageCompaction());
+    const before = ctx.gc_moving_safepoint_compactions.load(.monotonic);
+    try std.testing.expectEqual(
+        @as(f64, 399_980_000),
+        (try ctx.evaluate("nestedOuter.call({ outer: 1 }, 20000)")).asNum(),
+    );
+    try std.testing.expectEqual(before, ctx.gc_moving_safepoint_compactions.load(.monotonic));
+
+    // Collect at every opportunity: the saved built-in must stay markable.
+    ctx.gc.?.nursery_threshold_bytes = 1;
+    for (0..8) |_| {
+        _ = ctx.requestGarbageCompaction();
+        try std.testing.expectEqual(
+            @as(f64, 399_980_000),
+            (try ctx.evaluate("[20000].map(function (n) { return nestedOuter.call({ outer: n }, n); })[0]")).asNum(),
+        );
+    }
+}
+
+test "for-of and iterator closing survive collections in user code" {
+    const ctx = try Context.createWith(std.testing.allocator, .{ .enable_gc = true, .enable_jit = true });
+    defer ctx.destroy();
+    ctx.gc.?.nursery_threshold_bytes = 1;
+    try std.testing.expect((try ctx.evaluate(
+        \\function churn(n) { var i = 0; while (i < n) { i = i + 1; } return { kept: i }; }
+        \\for (var warm = 0; warm < 16; warm = warm + 1) churn(2048);
+        \\function source(limit, closed) {
+        \\  var i = 0;
+        \\  return {
+        \\    [Symbol.iterator]() { churn(4096); return this; },
+        \\    get next() { churn(4096); return function () { churn(4096); return { done: i >= limit, value: { index: i++ } }; }; },
+        \\    get return() { churn(4096); return function () { churn(4096); closed.count++; return {}; }; },
+        \\  };
+        \\}
+        \\var closed = { count: 0 }, seen = [], caught = null;
+        \\for (var item of source(4, closed)) { churn(4096); seen.push(item.index); }
+        \\try { for (var item of source(4, closed)) { churn(4096); throw { tag: "original" }; } } catch (e) { caught = e; }
+        \\(function () { for (var item of source(4, closed)) { churn(4096); return item; } })();
+        \\seen.join() === "0,1,2,3" && caught.tag === "original" && closed.count === 2
+    )).asBool());
+}
+
 test "GC requested compaction resumes the same baseline tier from a precise native safepoint" {
     if (!jit.supported or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
 

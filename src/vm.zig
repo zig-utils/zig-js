@@ -2886,14 +2886,8 @@ fn nativeCheckpoint(frame: *jit.NativeFrame) callconv(.c) u32 {
         // spilled every live operand, and retains only numeric managed state in
         // registers. Declare that exact callback interval precise; generic VM,
         // host, side-exit, and exception paths leave the flag false.
-        const saved_precise = vm.gc_precise_safepoint;
-        const saved_moving = vm.gc_moving_safepoint;
-        vm.gc_precise_safepoint = true;
-        vm.gc_moving_safepoint = true;
-        defer {
-            vm.gc_moving_safepoint = saved_moving;
-            vm.gc_precise_safepoint = saved_precise;
-        }
+        const checkpoint = vm.declarePreciseCheckpoint();
+        defer checkpoint.end();
         vm.handoffRuntimeSlotIfContended();
         vm.serviceGcSafepoint();
     } else vm.handoffRuntimeSlotIfContended();
@@ -5844,14 +5838,10 @@ fn nativeMovingSafepoint(frame: *jit.NativeFrame) callconv(.c) void {
     // Generated optimizer code has completed its backedge copies, published
     // the loop-header recovery index, and retains no managed pointer solely in
     // registers. Frame and scratch words can therefore be rewritten in place.
-    const saved_precise = vm.gc_precise_safepoint;
-    const saved_moving = vm.gc_moving_safepoint;
-    vm.gc_precise_safepoint = true;
-    vm.gc_moving_safepoint = true;
-    defer {
-        vm.gc_moving_safepoint = saved_moving;
-        vm.gc_precise_safepoint = saved_precise;
-    }
+    // A frame below that cannot be relocated leaves the request pending.
+    if (vm.gc_untracked_frames != 0) return;
+    const checkpoint = vm.declarePreciseCheckpoint();
+    defer checkpoint.end();
     vm.serviceGcSafepoint();
 }
 
