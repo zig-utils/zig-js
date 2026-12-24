@@ -611,11 +611,12 @@ fn cloneTemplateChunkIntoRealm(
         chunk.code.appendSliceAssumeCapacity(template.code.items);
     }
 
+    std.debug.assert(template.fns.items.len == 0);
     if (template.consts.items.len != 0) {
         try chunk.consts.ensureTotalCapacity(realm_arena, template.consts.items.len);
         for (template.consts.items) |c| {
             if (c.isString()) {
-                const utf8 = c.asStr();
+                const utf8 = try c.asWtf8(realm_arena);
                 const mat_val = if (string_materializer) |mat|
                     try mat.materialize(mat.ctx, utf8)
                 else
@@ -678,10 +679,9 @@ pub fn materializeIntoRealm(
     shapes[0] = root_shape;
     for (snapshot.shapes, 0..) |tr, i| {
         const parent = shapes[tr.parent_shape_index];
-        const owned_name = try realm_arena.dupe(u8, tr.name);
         shapes[i + 1] = switch (tr.op) {
-            .add => try parent.transition(owned_name),
-            .delete => (try parent.deleteTransition(owned_name)) orelse return error.InvalidDeleteTransition,
+            .add => try parent.transition(tr.name),
+            .delete => (try parent.deleteTransition(tr.name)) orelse return error.InvalidDeleteTransition,
         };
     }
 

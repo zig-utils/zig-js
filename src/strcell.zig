@@ -1061,7 +1061,9 @@ pub fn prepareAsciiAffixedString(
         break :blk flags;
     } else classificationBits(middle);
     const store_flat = isFlatLatin1(classification);
-    const middle_suffix_len = std.math.add(usize, middle.len, suffix.len) catch return error.OutOfMemory;
+    const middle_units = if (middle_flat_latin1) middle.len else utf16LengthOfWtf8(middle);
+    const middle_stored_len = if (store_flat) middle_units else middle.len;
+    const middle_suffix_len = std.math.add(usize, middle_stored_len, suffix.len) catch return error.OutOfMemory;
     const stored_len = if (store_flat)
         std.math.add(usize, prefix.len, middle_suffix_len) catch return error.OutOfMemory
     else
@@ -1072,7 +1074,6 @@ pub fn prepareAsciiAffixedString(
     var out: usize = 0;
     @memcpy(stored[out..][0..prefix.len], prefix);
     out += prefix.len;
-    const middle_units = if (middle_flat_latin1) middle.len else utf16LengthOfWtf8(middle);
     const utf16_len = std.math.add(usize, prefix.len, middle_units) catch return error.OutOfMemory;
     const final_utf16_len = std.math.add(usize, utf16_len, suffix.len) catch return error.OutOfMemory;
     var hash = classification |
@@ -2477,5 +2478,17 @@ test "strcell: SIMD classification, 4KB-batched utf16LengthOfWtf8, and Latin-1 t
         const back = try wtf8ToLatin1Flat(alloc, wtf8);
         defer alloc.free(back);
         try std.testing.expectEqualSlices(u8, flat, back);
+    }
+}
+
+test "prepareAsciiAffixedString decodes canonical WTF-8 Latin-1 middle into flat storage without length mismatch" {
+    const alloc = std.testing.allocator;
+    const prepared = try prepareAsciiAffixedString(alloc, "[", "caf\xc3\xa9", false, "]");
+    defer alloc.free(prepared.stored);
+    try std.testing.expectEqual(@as(usize, 6), @as(usize, @intCast(prepared.hash & utf16_length_mask)));
+    if (flat_storage_active) {
+        try std.testing.expectEqualSlices(u8, "[caf\xe9]", prepared.stored);
+    } else {
+        try std.testing.expectEqualSlices(u8, "[caf\xc3\xa9]", prepared.stored);
     }
 }

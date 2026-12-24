@@ -15879,7 +15879,9 @@ pub const Interpreter = struct {
     /// cell takes the exact representation-aware path.
     pub fn stringIndexValueOf(self: *Interpreter, v: Value, index: usize) EvalError!?Value {
         std.debug.assert(v.isString());
-        const unit = try v.asStringCell().codeUnitAt(gc_mod.temporaryAllocator(self.arena), index) orelse return null;
+        const string_cell = v.asStringCell();
+        const index_alloc = if (string_cell.isGcManaged()) gc_mod.temporaryAllocator(self.arena) else self.arena;
+        const unit = try string_cell.codeUnitAt(index_alloc, index) orelse return null;
         return try self.stringValueFromCodeUnit(unit.unit);
     }
 
@@ -16040,7 +16042,8 @@ pub const Interpreter = struct {
         cell: ?*const StringCell,
     ) EvalError!?StringCodeUnit {
         if (cell) |string_cell| {
-            const unit = try string_cell.codeUnitAt(gc_mod.temporaryAllocator(self.arena), index) orelse return null;
+            const index_alloc = if (string_cell.isGcManaged()) gc_mod.temporaryAllocator(self.arena) else self.arena;
+            const unit = try string_cell.codeUnitAt(index_alloc, index) orelse return null;
             return .{ .unit = unit.unit, .astral = unit.astral };
         }
         return stringCodeUnitAtA(s, index, ascii);
