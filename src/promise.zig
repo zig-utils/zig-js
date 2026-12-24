@@ -1852,7 +1852,8 @@ fn resolveRootedWithReservation(
     // Thenable assimilation: `then` is read synchronously from every object
     // resolution (including native promises and arrays), then invoked from the
     // queued PromiseResolveThenableJob.
-    if (self.tempRoot(value_mark, v).isObject()) {
+    const resolved = self.tempRoot(value_mark, v);
+    if (resolved.isObject() and !resolved.asObj().is_symbol and !resolved.asObj().is_bigint) {
         const then_fn = self.getProperty(self.tempRoot(value_mark, v), "then") catch |err| {
             if (err == error.Throw) {
                 const reason = self.exception;

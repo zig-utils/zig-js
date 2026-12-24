@@ -25452,7 +25452,7 @@ pub const Interpreter = struct {
     }
 
     pub fn privateIn(self: *Interpreter, key: []const u8, robj: Value) EvalError!bool {
-        if (!robj.isObject())
+        if (!builtins.isRealObject(robj))
             return self.throwError("TypeError", "Cannot use 'in' to search for a private name in a non-object");
         return robj.asObj().hasPrivateBrand(key);
     }
@@ -25511,6 +25511,7 @@ pub const Interpreter = struct {
         const names: [2][]const u8 = if (hint == .string) .{ "toString", "valueOf" } else .{ "valueOf", "toString" };
         var user_tried: u8 = 0;
         var builtin_wrapper_value_of = false;
+        var builtin_date_value_of = false;
         var builtin_to_string = false;
         var builtin_to_string_method: ?Value = null;
         outer: for (names) |m| {
@@ -25518,8 +25519,7 @@ pub const Interpreter = struct {
             o = v.asObj();
             if (moduleNsOf(o) != null) {
                 const method = try self.getProperty(v, m);
-                if (method.isUndefined() or method.isNull()) continue;
-                if (!method.isCallable()) break :outer;
+                if (method.isUndefined() or method.isNull() or !method.isCallable()) continue;
                 user_tried += 1;
                 const res = try self.callValueWithThis(method, &.{}, self.tempRoot(input_root, input));
                 if (!res.isObject() or res.asObj().is_bigint or res.asObj().is_symbol) return res;
@@ -25527,8 +25527,7 @@ pub const Interpreter = struct {
             }
             if (o.proxyHandler() != null or o.proxy_revoked) {
                 const method = try self.getProperty(v, m);
-                if (method.isUndefined() or method.isNull()) continue;
-                if (!method.isCallable()) break :outer;
+                if (method.isUndefined() or method.isNull() or !method.isCallable()) continue;
                 user_tried += 1;
                 const res = try self.callValueWithThis(method, &.{}, self.tempRoot(input_root, input));
                 if (!res.isObject() or res.asObj().is_bigint or res.asObj().is_symbol) return res;
@@ -25559,6 +25558,8 @@ pub const Interpreter = struct {
                         const native_wrapper_value_of = fv.isObject() and
                             (fv.asObj().native == symbolValueOfFn or fv.asObj().native == bigIntValueOfFn);
                         if (c.boxedPrimitive() != null or native_wrapper_value_of) builtin_wrapper_value_of = true;
+                    } else if (std.mem.eql(u8, m, "valueOf") and o.behavior.is_date and fv.isCallable()) {
+                        builtin_date_value_of = true;
                     }
                     // A callable native `toString` thunk yields a primitive string
                     // (the built-in coercion below); it must run at *this* position
@@ -25572,7 +25573,7 @@ pub const Interpreter = struct {
                     break; // native thunk or non-callable shadow → built-in coercion
                 }
             }
-            if (builtin_wrapper_value_of or builtin_to_string) break :outer;
+            if (builtin_wrapper_value_of or builtin_date_value_of or builtin_to_string) break :outer;
             if (method) |fnv| {
                 if (fnv.isCallable()) {
                     user_tried += 1;
@@ -25589,10 +25590,6 @@ pub const Interpreter = struct {
         // object — there's no built-in to fall back to, so this is the spec's
         // "No default value" TypeError.
         if (user_tried == 2) return self.throwError("TypeError", "No default value");
-        // A callable object with no user-defined valueOf/toString stringifies via
-        // Function.prototype.toString (its source text / native syntax). `valueOf`
-        // returns the object itself, so `toString` always wins regardless of hint.
-        if (o.isCallableObject()) return try self.functionToString(o);
         // A primitive-wrapper object (`new Number/String/Boolean`) with no user
         // override unwraps to its boxed primitive — except for a string hint,
         // where it stringifies (so `new Number(5) + 1 === 6` but `String hint`
@@ -25605,24 +25602,25 @@ pub const Interpreter = struct {
             }
             return self.throwError("TypeError", "No default value");
         }
-        // A Date with no @@toPrimitive falls back to ordinary conversion: string
-        // hints use toString, while number/default hints use the time value.
+        // A Date with no @@toPrimitive falls back to ordinary conversion only
+        // when the resolved built-in `valueOf` or `toString` is still callable.
         if (o.behavior.is_date) {
-            if (hint == .string) return (try self.dateMethod(o, "toString", &.{})) orelse Value.str("Invalid Date");
-            return Value.num(o.dateMs());
+            if (builtin_date_value_of) return Value.num(o.dateMs());
+            if (builtin_to_string) return (try self.dateMethod(o, "toString", &.{})) orelse Value.str("Invalid Date");
+            return self.throwError("TypeError", "No default value");
         }
-        // The built-in "[object …]" / array-join / Date / error fallback is the
-        // result of the *built-in* `toString`; it is only reachable when
+        // The built-in "[object …]" / array-join / Function / error fallback is
+        // the result of the *built-in* `toString`; it is only reachable when
         // `toString` still resolves to that built-in. If it is shadowed — by a
         // non-callable own value (`toString: undefined`) or by a user method
         // (which, having been tried in the loop above, must have returned an
         // object, since we're at the fallback) — there is no primitive and no
-        // built-in to fall back to: the spec's "Cannot convert object to
-        // primitive value" TypeError.
+        // built-in to fall back to: the spec's "No default value" TypeError.
         const own_ts = o.getOwn("toString");
         const ts_shadowed = (own_ts != null and !own_ts.?.isCallable()) or userMethodOf(o, "toString") != null;
         if (ts_shadowed) return self.throwError("TypeError", "No default value");
         if (!builtin_to_string) return self.throwError("TypeError", "No default value");
+        if (o.isCallableObject()) return try self.functionToString(o);
         if (builtin_to_string_method) |m| {
             const res = try self.callValueWithThis(m, &.{}, v);
             if (!res.isObject() or res.asObj().is_symbol or res.asObj().is_bigint) return res;
@@ -25867,29 +25865,50 @@ pub const Interpreter = struct {
     /// Arbitrary-precision BigInt binary op via `std.math.big`, used when an
     /// operand doesn't fit i128 or the i128 result would overflow. `**` and the
     /// shifts always route here.
+    const max_bigint_bits: usize = 1 << 24;
+
     fn bigIntBinaryBig(self: *Interpreter, op: ast.BinaryOp, lo: *value.Object, ro: *value.Object) EvalError!Value {
         if (op == .shl or op == .shr) return self.bigIntShift(lo, ro, op == .shr);
-        var a = try managedBigIntFromObject(self.arena, lo);
-        var b = try managedBigIntFromObject(self.arena, ro);
-        var out = try std.math.big.int.Managed.init(self.arena);
+        const scratch = gc_mod.temporaryAllocator(self.arena);
+        var a = try managedBigIntFromObject(scratch, lo);
+        defer a.deinit();
+        var b = try managedBigIntFromObject(scratch, ro);
+        defer b.deinit();
+        var out = try std.math.big.int.Managed.init(scratch);
+        defer out.deinit();
         switch (op) {
             .add => try out.add(&a, &b),
             .sub => try out.sub(&a, &b),
             .mul => try out.mul(&a, &b),
             .div => {
                 if (b.toConst().eqlZero()) return self.throwError("RangeError", "Division by zero");
-                var rem = try std.math.big.int.Managed.init(self.arena);
+                var rem = try std.math.big.int.Managed.init(scratch);
+                defer rem.deinit();
                 try out.divTrunc(&rem, &a, &b);
             },
             .mod => {
                 if (b.toConst().eqlZero()) return self.throwError("RangeError", "Division by zero");
-                var q = try std.math.big.int.Managed.init(self.arena);
+                var q = try std.math.big.int.Managed.init(scratch);
+                defer q.deinit();
                 try q.divTrunc(&out, &a, &b);
             },
             .pow => {
                 const ec = b.toConst();
                 if (!ec.positive and !ec.eqlZero()) return self.throwError("RangeError", "Exponent must be non-negative");
+                if (ec.eqlZero()) return self.makeBigInt(1);
+                const ac = a.toConst();
+                if (ac.eqlZero()) return self.makeBigInt(0);
+                // ECMA-262 6.1.6.2.4: ±1 raised to any non-negative BigInt is
+                // always ±1 regardless of exponent magnitude.
+                if (ac.bitCountAbs() == 1) {
+                    if (ac.positive) return self.makeBigInt(1);
+                    const odd = ec.limbs.len > 0 and (ec.limbs[0] & 1) != 0;
+                    return self.makeBigInt(if (odd) -1 else 1);
+                }
                 const exp = b.toInt(u32) catch return self.throwError("RangeError", "Maximum BigInt size exceeded");
+                const base_bits = ac.bitCountAbs();
+                const est_bits = std.math.mul(usize, base_bits - 1, exp) catch max_bigint_bits + 1;
+                if (est_bits > max_bigint_bits) return self.throwError("RangeError", "Maximum BigInt size exceeded");
                 try out.pow(&a, exp);
             },
             .bit_and => try out.bitAnd(&a, &b),
@@ -25901,90 +25920,98 @@ pub const Interpreter = struct {
     }
 
     /// BigInt `<<`/`>>`. `>>` is an arithmetic (floor) shift, so a right shift is
-    /// `floor(a / 2^n)` (via `divFloor`, which rounds toward −∞ like the spec) and
-    /// a left shift is `a · 2^n`. A negative count reverses the direction. A left
-    /// shift past the engine BigInt size cap is a RangeError.
+    /// `floor(a / 2^n)` and a left shift is `a · 2^n`. A negative count reverses
+    /// the direction. A left shift past the engine BigInt size cap is a RangeError.
     fn bigIntShift(self: *Interpreter, lo: *value.Object, ro: *value.Object, is_shr: bool) EvalError!Value {
-        var a = try managedBigIntFromObject(self.arena, lo);
-        var count = try managedBigIntFromObject(self.arena, ro);
+        const scratch = gc_mod.temporaryAllocator(self.arena);
+        var a = try managedBigIntFromObject(scratch, lo);
+        defer a.deinit();
+        var count = try managedBigIntFromObject(scratch, ro);
+        defer count.deinit();
+        const ac = a.toConst();
+        if (ac.eqlZero()) return self.makeBigInt(0);
         const count_nonneg = count.toConst().positive; // sign-magnitude (zero is +)
         const left = (!is_shr and count_nonneg) or (is_shr and !count_nonneg);
         count.abs();
-        const max_bits: usize = 1 << 30; // arbitrary engine-style BigInt size cap
-        const mag: usize = count.toInt(usize) catch (max_bits + 1);
-        var out = try std.math.big.int.Managed.init(self.arena);
+        const mag: usize = count.toInt(usize) catch (max_bigint_bits + 1);
+        var out = try std.math.big.int.Managed.init(scratch);
+        defer out.deinit();
         if (mag == 0) {
-            try out.copy(a.toConst());
+            try out.copy(ac);
             return makeBigIntFromManaged(self, &out);
         }
         if (left) {
-            if (mag > max_bits) return self.throwError("RangeError", "Maximum BigInt size exceeded");
+            if (ac.bitCountAbs() +| mag > max_bigint_bits)
+                return self.throwError("RangeError", "Maximum BigInt size exceeded");
             try out.shiftLeft(&a, mag);
             return makeBigIntFromManaged(self, &out);
         }
         // Right shift = floor(a / 2^mag). When 2^mag exceeds |a|, the floor is 0
-        // for a ≥ 0 and −1 for a < 0 (so we never build an enormous divisor).
-        const ac = a.toConst();
+        // for a ≥ 0 and −1 for a < 0.
         if (mag > ac.bitCountAbs()) {
-            try out.set(@as(i8, if (!ac.positive and !ac.eqlZero()) -1 else 0));
-            return makeBigIntFromManaged(self, &out);
+            return self.makeBigInt(if (!ac.positive) -1 else 0);
         }
-        var one = try std.math.big.int.Managed.initSet(self.arena, 1);
-        var divisor = try std.math.big.int.Managed.init(self.arena);
-        try divisor.shiftLeft(&one, mag);
-        var rem = try std.math.big.int.Managed.init(self.arena);
-        try out.divFloor(&rem, &a, &divisor);
+        try out.shiftRight(&a, mag);
+        if (!ac.positive) {
+            // `shiftRight` truncates toward zero; decrement by 1 when any
+            // shifted-out bit of |a| was set so negative values floor toward -∞.
+            const limb_bits = @bitSizeOf(std.math.big.Limb);
+            const full_limbs = mag / limb_bits;
+            const rem_bits: std.math.Log2Int(std.math.big.Limb) = @intCast(mag % limb_bits);
+            var has_discarded = false;
+            for (ac.limbs[0..@min(full_limbs, ac.limbs.len)]) |limb| {
+                if (limb != 0) {
+                    has_discarded = true;
+                    break;
+                }
+            }
+            if (!has_discarded and rem_bits != 0 and full_limbs < ac.limbs.len) {
+                const mask = (@as(std.math.big.Limb, 1) << rem_bits) - 1;
+                has_discarded = (ac.limbs[full_limbs] & mask) != 0;
+            }
+            if (has_discarded) try out.addScalar(&out, -1);
+        }
         return makeBigIntFromManaged(self, &out);
     }
 
-    /// Mathematical comparison of two BigInt/Number operands (for `< <= > >=`),
-    /// returning negative/zero/positive. (Lossy for BigInts beyond 2^53.)
-    /// Abstract relational comparison when at least one operand is a BigInt.
-    /// Returns the order of `(l, r)`, or null for the spec's "undefined" result
-    /// (a NaN Number operand, or a String that is not a valid BigInt). All
-    /// comparisons are exact: BigInts are arbitrary-precision (an f64 round-trip
-    /// loses precision past 2^53, and 300-digit literals overflow i128), and a
-    /// BigInt-vs-Number compare decomposes the f64 into M·2^E, so even
-    /// `Number.MAX_VALUE` against a huge BigInt is exact.
     fn bigCmp(self: *Interpreter, l: Value, r: Value) EvalError!?std.math.Order {
+        const scratch = gc_mod.temporaryAllocator(self.arena);
         const l_big = l.isObject() and l.asObj().is_bigint;
         const r_big = r.isObject() and r.asObj().is_bigint;
         if (l_big and r_big) {
-            var a = try managedBigIntFromObject(self.arena, l.asObj());
-            const b = try managedBigIntFromObject(self.arena, r.asObj());
+            var a = try managedBigIntFromObject(scratch, l.asObj());
+            defer a.deinit();
+            var b = try managedBigIntFromObject(scratch, r.asObj());
+            defer b.deinit();
             return a.toConst().order(b.toConst());
         }
         if (l_big) {
-            var a = try managedBigIntFromObject(self.arena, l.asObj());
+            var a = try managedBigIntFromObject(scratch, l.asObj());
+            defer a.deinit();
             return self.bigVsOther(&a, r);
         }
         // r is the BigInt; compute order(r, l) and invert it.
-        var b = try managedBigIntFromObject(self.arena, r.asObj());
+        var b = try managedBigIntFromObject(scratch, r.asObj());
+        defer b.deinit();
         const o = try self.bigVsOther(&b, l);
         return if (o) |ord| ord.invert() else null;
     }
 
-    /// Order of `(big, other)`, where `other` is a primitive Number/String/
-    /// Boolean/null/undefined (Symbols were already rejected). A String uses
-    /// StringToBigInt (a non-BigInt-shaped string ⇒ null/"undefined"); any other
-    /// operand goes through ToNumber and an exact BigInt-vs-Number compare.
     fn bigVsOther(self: *Interpreter, big: *std.math.big.int.Managed, other: Value) EvalError!?std.math.Order {
+        const scratch = gc_mod.temporaryAllocator(self.arena);
         if (other.isString()) {
-            var ny = (try stringToBigIntManaged(self.arena, try other.asWtf8(self.arena))) orelse return null;
+            var str_scratch = self.stringScratch();
+            defer str_scratch.deinit();
+            var ny = (try stringToBigIntManaged(scratch, try other.asWtf8(str_scratch.allocator()))) orelse return null;
+            defer ny.deinit();
             return big.toConst().order(ny.toConst());
         }
         const n = other.toNumber();
         if (std.math.isNan(n)) return null;
         if (std.math.isInf(n)) return if (n > 0) std.math.Order.lt else std.math.Order.gt;
-        return try bigVsFiniteF64(self.arena, big, n);
+        return try bigVsFiniteF64(scratch, big, n);
     }
 
-    /// IsLooselyEqual when at least one (already-primitive) operand is a BigInt.
-    /// `bigint == null/undefined/Symbol` is false; otherwise the other side is
-    /// compared exactly — a Boolean/Number through ToNumber (a non-integer or
-    /// NaN/±∞ is unequal), a String through StringToBigInt (an invalid string is
-    /// unequal) — with no precision loss, so `0n == ""` is true and a 300-digit
-    /// BigInt never equals `Number.MAX_VALUE`.
     fn bigLooseEqual(self: *Interpreter, l: Value, r: Value) EvalError!bool {
         const l_big = l.isObject() and l.asObj().is_bigint;
         const r_big = r.isObject() and r.asObj().is_bigint;
@@ -25994,7 +26021,9 @@ pub const Interpreter = struct {
         const other = if (l_big) r else l;
         if (other.isUndefined() or other.isNull()) return false;
         if (other.isObject() and other.asObj().is_symbol) return false;
-        var bm = try managedBigIntFromObject(self.arena, big.asObj());
+        const scratch = gc_mod.temporaryAllocator(self.arena);
+        var bm = try managedBigIntFromObject(scratch, big.asObj());
+        defer bm.deinit();
         return if (try self.bigVsOther(&bm, other)) |o| o == .eq else false;
     }
 
@@ -26027,7 +26056,7 @@ pub const Interpreter = struct {
     }
 
     pub fn inOperator(self: *Interpreter, l: Value, r: Value) EvalError!bool {
-        if (!r.isObject()) return self.throwError("TypeError", "cannot use 'in' on a non-object");
+        if (!builtins.isRealObject(r)) return self.throwError("TypeError", "cannot use 'in' on a non-object");
         // ToPropertyKey(l) can run user code that relocates the target, so the
         // target is read back from its published slot afterwards. The key's
         // bytes are copied into the arena and need no root.
@@ -26059,7 +26088,7 @@ pub const Interpreter = struct {
         // code, so unwrap the chain in this frame rather than recursing into it
         // (#940); each hop still repeats the observable @@hasInstance lookup.
         while (true) {
-            if (!right.isObject())
+            if (!builtins.isRealObject(right.*))
                 return self.throwError("TypeError", "Right-hand side of 'instanceof' is not an object");
             // InstanceofOperator: GetMethod(r, @@hasInstance) takes precedence — a
             // custom `[Symbol.hasInstance]` (even on a non-callable object) decides

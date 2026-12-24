@@ -10431,7 +10431,7 @@ fn runChunk(
             },
             .init_private_field => {
                 const field_value = stack.pop().?;
-                if (!vm.this_value.isObject())
+                if (!builtins.isRealObject(vm.this_value))
                     return vm.throwError("TypeError", "Class field receiver is not an object");
                 try vm.initializePrivateClassField(vm.this_value.asObj(), chunk.names.items[inst.a], field_value);
                 try stack.append(stack_alloc, field_value);
