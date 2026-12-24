@@ -16685,11 +16685,11 @@ pub const Interpreter = struct {
         if (self.env.get("\x00ReStrIterProto")) |p| {
             if (p.isObject()) it.setProtoAtomic(p.asObj());
         }
-        try self.setProp(it, "__re", matcher);
-        try self.setProp(it, "__str", try Value.strAlloc(self.arena, s));
-        try self.setProp(it, "__g", Value.boolVal(global));
-        try self.setProp(it, "__u", Value.boolVal(unicode));
-        try self.setProp(it, "__done", Value.boolVal(false));
+        try self.setProp(it, "\x00__re", matcher);
+        try self.setProp(it, "\x00__str", try Value.strAlloc(self.arena, s));
+        try self.setProp(it, "\x00__g", Value.boolVal(global));
+        try self.setProp(it, "\x00__u", Value.boolVal(unicode));
+        try self.setProp(it, "\x00__done", Value.boolVal(false));
         return Value.obj(it);
     }
 
@@ -20833,7 +20833,7 @@ pub const Interpreter = struct {
         const created = try self.makeCursorIterator(next);
         const created_root = try self.pushTempRoot(created);
         defer self.restoreTempRoots(created_root);
-        try self.setProp(created.asObj(), "__i", iterator);
+        try self.setProp(created.asObj(), "\x00__i", iterator);
         return self.tempRoot(created_root, created);
     }
 
@@ -21477,8 +21477,8 @@ pub const Interpreter = struct {
         const iterator = try self.newObject();
         const iterator_root = try self.pushTempRoot(iterator);
         defer self.restoreTempRoots(iterator_root);
-        try self.setProp(self.tempRoot(iterator_root, iterator).asObj(), "__sync", self.tempRoot(sync_root, sync_iter));
-        try self.setProp(self.tempRoot(iterator_root, iterator).asObj(), "__next", self.tempRoot(next_root, next_method));
+        try self.setProp(self.tempRoot(iterator_root, iterator).asObj(), "\x00__sync", self.tempRoot(sync_root, sync_iter));
+        try self.setProp(self.tempRoot(iterator_root, iterator).asObj(), "\x00__next", self.tempRoot(next_root, next_method));
         try setNative(self.arena, self.root_shape, self.tempRoot(iterator_root, iterator).asObj(), "next", 1, asyncFromSyncNextFn);
         try setNative(self.arena, self.root_shape, self.tempRoot(iterator_root, iterator).asObj(), "return", 1, asyncFromSyncReturnFn);
         try setNative(self.arena, self.root_shape, self.tempRoot(iterator_root, iterator).asObj(), "throw", 1, asyncFromSyncThrowFn);
@@ -21527,9 +21527,9 @@ pub const Interpreter = struct {
         if (is_strong_collection) {
             try self.tempRoot(iterator_root, iterator).asObj().initCollectionIterator(self.arena, self.tempRoot(src_root, src), kind);
         } else {
-            try self.setProp(self.tempRoot(iterator_root, iterator).asObj(), "__src", self.tempRoot(src_root, src));
-            try self.setProp(self.tempRoot(iterator_root, iterator).asObj(), "__i", Value.num(0));
-            try self.setProp(self.tempRoot(iterator_root, iterator).asObj(), "__kind", Value.num(@floatFromInt(kind)));
+            try self.setProp(self.tempRoot(iterator_root, iterator).asObj(), "\x00__src", self.tempRoot(src_root, src));
+            try self.setProp(self.tempRoot(iterator_root, iterator).asObj(), "\x00__i", Value.num(0));
+            try self.setProp(self.tempRoot(iterator_root, iterator).asObj(), "\x00__kind", Value.num(@floatFromInt(kind)));
         }
         // Inherit the per-kind built-in iterator prototype (%ArrayIteratorPrototype%
         // etc.) — which carries `next`, the @@toStringTag, and (via
@@ -26399,7 +26399,7 @@ fn promiseRejectAbrupt(self: *Interpreter, err: value.HostError) value.HostError
 
 fn asyncFromSyncUnderlying(self: *Interpreter, this: Value) value.HostError!Value {
     if (!this.isObject()) return self.throwError("TypeError", "Async-from-Sync iterator method called on a non-object");
-    return this.asObj().getOwn("__sync") orelse self.throwError("TypeError", "Async-from-Sync iterator missing underlying iterator");
+    return this.asObj().getOwn("\x00__sync") orelse self.throwError("TypeError", "Async-from-Sync iterator missing underlying iterator");
 }
 
 const AsyncFromSyncData = struct {
@@ -26488,7 +26488,7 @@ fn asyncFromSyncRejectFn(ctx: *anyopaque, this: Value, args: []const Value) valu
 fn asyncFromSyncNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const sync_iter = try asyncFromSyncUnderlying(self, this);
-    const next = this.asObj().getOwn("__next") orelse return promiseRejectValue(self, try self.makeError("TypeError", "Async-from-Sync iterator missing next method"));
+    const next = this.asObj().getOwn("\x00__next") orelse return promiseRejectValue(self, try self.makeError("TypeError", "Async-from-Sync iterator missing next method"));
     const call_args = if (args.len > 0) args[0..1] else args[0..0];
     const result = self.callValueWithThis(next, call_args, sync_iter) catch |err| return promiseRejectAbrupt(self, err);
     return asyncFromSyncContinuation(self, sync_iter, result, true);
@@ -43703,20 +43703,20 @@ fn regexpStringIterNext(ctx: *anyopaque, this: Value, args: []const Value) value
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject()) return self.throwError("TypeError", "next called on non-object");
     const o = this.asObj();
-    const matcher = o.getOwn("__re") orelse
+    const matcher = o.getOwn("\x00__re") orelse
         return self.throwError("TypeError", "next called on an incompatible receiver");
-    if (o.getOwn("__done")) |d| if (d.toBoolean()) return self.iterResultObj(Value.undef(), true);
-    const global = (o.getOwn("__g") orelse Value.boolVal(false)).toBoolean();
-    const unicode = (o.getOwn("__u") orelse Value.boolVal(false)).toBoolean();
+    if (o.getOwn("\x00__done")) |d| if (d.toBoolean()) return self.iterResultObj(Value.undef(), true);
+    const global = (o.getOwn("\x00__g") orelse Value.boolVal(false)).toBoolean();
+    const unicode = (o.getOwn("\x00__u") orelse Value.boolVal(false)).toBoolean();
     // Hand exec the iterator's own string value: copying it (and transcoding a
     // flat one) on every `next()` made iterating all matches quadratic (#971).
-    const match = try self.regexpExecGenericValue(matcher, o.getOwn("__str") orelse Value.str(""));
+    const match = try self.regexpExecGenericValue(matcher, o.getOwn("\x00__str") orelse Value.str(""));
     if (match.isNull()) {
-        try self.setProp(o, "__done", Value.boolVal(true));
+        try self.setProp(o, "\x00__done", Value.boolVal(true));
         return self.iterResultObj(Value.undef(), true);
     }
     if (!global) {
-        try self.setProp(o, "__done", Value.boolVal(true));
+        try self.setProp(o, "\x00__done", Value.boolVal(true));
         return self.iterResultObj(match, false);
     }
     // Global: a zero-length match would otherwise stall lastIndex; bump it past
@@ -43729,7 +43729,7 @@ fn regexpStringIterNext(ctx: *anyopaque, this: Value, args: []const Value) value
         const this_index = toLen(try self.toNumberV(try self.getProperty(matcher, "lastIndex")));
         // AdvanceStringIndex reads the string only for a unicode matcher.
         const next_index = if (unicode)
-            Interpreter.advanceStringIndex(try (o.getOwn("__str") orelse Value.str("")).asWtf8(self.arena), this_index, true)
+            Interpreter.advanceStringIndex(try (o.getOwn("\x00__str") orelse Value.str("")).asWtf8(self.arena), this_index, true)
         else
             this_index + 1;
         try self.setRegExpLikeLastIndex(matcher, @floatFromInt(next_index));
@@ -44216,6 +44216,63 @@ fn cursorIterNext(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
     return self.iterResultObj(step orelse Value.undef(), step == null);
 }
 
+pub const CollectionIteratorPreview = struct { entries: Value, key_value: bool };
+
+/// The entries a Map/Set iterator has yet to produce, read without advancing
+/// it, or null when `iterator` is not one. `entries` is flat: a key-value
+/// iterator contributes two elements per entry.
+pub fn collectionIteratorPreview(self: *Interpreter, iterator: Value) EvalError!?CollectionIteratorPreview {
+    if (!iterator.isObject() or !iterator.asObj().hasCollectionIterator()) return null;
+    const iterator_root = try self.pushTempRoot(iterator);
+    defer self.restoreTempRoots(iterator_root);
+    const result = try self.newArray();
+    const result_root = try self.pushTempRoot(result);
+    const o = self.tempRoot(iterator_root, iterator).asObj();
+    o.lockProperties();
+    const cursor = o.collectionIteratorState().?.*;
+    o.unlockProperties();
+    const preview: CollectionIteratorPreview = .{ .entries = result, .key_value = cursor.kind == 2 };
+    if (cursor.done or !cursor.source.isObject()) return preview;
+    // Appending can collect, so every entry is found again from its serial and
+    // the collection is read back through the iterator that keeps it alive.
+    var serial = cursor.next_serial;
+    while (true) {
+        var key: Value = Value.undef();
+        var entry_value: Value = Value.undef();
+        var found = false;
+        {
+            const source = self.tempRoot(iterator_root, iterator).asObj().collectionIteratorState().?.source;
+            const collection = source.asObj();
+            const locked = collection.lockElements();
+            defer collection.unlockElements(locked);
+            var pos = collection.collCursorStart(serial, 0, null);
+            while (pos < collection.elementsItems().len) : (pos += 1) {
+                serial = collection.collSerialAt(pos) + 1;
+                if (collection.is_map) {
+                    const entry = liveMapEntry(collection.elementsItems()[pos]) orelse continue;
+                    key = entry.elementAt(0) orelse Value.undef();
+                    entry_value = mapEntryValue(entry);
+                } else {
+                    entry_value = liveSetEntry(collection.elementsItems()[pos]) orelse continue;
+                    key = entry_value;
+                }
+                found = true;
+                break;
+            }
+        }
+        if (!found) break;
+        const value_root = try self.pushTempRoot(entry_value);
+        defer self.restoreTempRoots(value_root);
+        if (cursor.kind == 1 or cursor.kind == 2) {
+            try self.tempRoot(result_root, result).asObj().appendElement(self.arena, key);
+        }
+        if (cursor.kind != 1) {
+            try self.tempRoot(result_root, result).asObj().appendElement(self.arena, self.tempRoot(value_root, entry_value));
+        }
+    }
+    return .{ .entries = self.tempRoot(result_root, result), .key_value = preview.key_value };
+}
+
 /// One step of the shared cursor `next` on iterator `o`: the produced value,
 /// or null once done. Exactly what `cursorIterNext` does short of allocating
 /// the IteratorResult that carries it.
@@ -44255,13 +44312,13 @@ fn cursorIterStep(self: *Interpreter, o: *value.Object) EvalError!?Value {
     // cursor slot as an OWN property. A bare object, a boxed primitive, the
     // iterator *prototype* itself, or `Object.create(anIterator)` (which only
     // inherits the slot) has none — `next` must throw, not yield {done:true}.
-    const src = o.getOwn("__src") orelse
+    const src = o.getOwn("\x00__src") orelse
         return self.throwError("TypeError", "next called on an incompatible receiver");
-    if (o.getOwn("__done")) |d| {
+    if (o.getOwn("\x00__done")) |d| {
         if (d.toBoolean()) return null;
     }
-    const i = toLen((o.getOwn("__i") orelse Value.num(0)).asNum());
-    const kind = if (o.getOwn("__kind")) |k| if (k.isNumber()) toLen(k.asNum()) else 0 else 0;
+    const i = toLen((o.getOwn("\x00__i") orelse Value.num(0)).asNum());
+    const kind = if (o.getOwn("\x00__kind")) |k| if (k.isNumber()) toLen(k.asNum()) else 0 else 0;
     var done = true;
     var val: Value = Value.undef();
     var advance: usize = 1;
@@ -44393,10 +44450,10 @@ fn cursorIterStep(self: *Interpreter, o: *value.Object) EvalError!?Value {
         else => {},
     }
     if (done) {
-        try self.setProp(o, "__done", Value.boolVal(true));
+        try self.setProp(o, "\x00__done", Value.boolVal(true));
         return null;
     }
-    try self.setProp(o, "__i", Value.num(@floatFromInt(i + advance)));
+    try self.setProp(o, "\x00__i", Value.num(@floatFromInt(i + advance)));
     return val;
 }
 
@@ -47050,8 +47107,8 @@ fn canonCalendarId(self: *Interpreter, id: []const u8) []const u8 {
     if (asciiEqlIgnoreCase(id, "islamicc") or asciiEqlIgnoreCase(id, "islamic-civil")) return "islamic-civil";
     if (asciiEqlIgnoreCase(id, "ethiopic-amete-alem") or asciiEqlIgnoreCase(id, "ethioaa")) return "ethioaa";
     const known = [_][]const u8{
-        "iso8601", "persian", "indian", "islamic-tbla", "islamic-umalqura",
-        "hebrew",  "ethiopic", "coptic", "chinese", "dangi",
+        "iso8601", "persian",  "indian", "islamic-tbla", "islamic-umalqura",
+        "hebrew",  "ethiopic", "coptic", "chinese",      "dangi",
     };
     for (known) |k| if (asciiEqlIgnoreCase(id, k)) return k;
     return "iso8601";

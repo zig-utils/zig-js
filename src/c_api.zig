@@ -20769,6 +20769,154 @@ export fn ZJSValueIsProxy(ctx: JSContextRef, v: JSValueRef) callconv(.c) bool {
     return cold.hasRare(.proxy);
 }
 
+/// Internal-slot brand of a value, as `node:util/types` reports it.
+pub const ZJSValueBrand = enum(c_int) {
+    none = 0,
+    proxy = 1,
+    promise = 2,
+    date = 3,
+    regexp = 4,
+    @"error" = 5,
+    map = 6,
+    set = 7,
+    weak_map = 8,
+    weak_set = 9,
+    map_iterator = 10,
+    set_iterator = 11,
+    array_buffer = 12,
+    shared_array_buffer = 13,
+    data_view = 14,
+    int8_array = 15,
+    uint8_array = 16,
+    uint8_clamped_array = 17,
+    int16_array = 18,
+    uint16_array = 19,
+    int32_array = 20,
+    uint32_array = 21,
+    float16_array = 22,
+    float32_array = 23,
+    float64_array = 24,
+    big_int64_array = 25,
+    big_uint64_array = 26,
+    boolean_object = 27,
+    number_object = 28,
+    string_object = 29,
+    symbol_object = 30,
+    bigint_object = 31,
+    generator = 32,
+    arguments = 33,
+    module_namespace = 34,
+    async_function = 35,
+    generator_function = 36,
+    async_generator_function = 37,
+};
+
+/// Which internal slots `v` has, read without running JavaScript: neither
+/// Symbol.toStringTag, a prototype nor a Proxy trap affects the answer. Any
+/// other value, ordinary objects and Arrays included, is `none`.
+export fn ZJSValueGetBrand(ctx: JSContextRef, v: JSValueRef) callconv(.c) ZJSValueBrand {
+    const c = ctxForHandleInspection(ctx) orelse return .none;
+    const uv = valueFromContext(c, v) orelse return .none;
+    if (!uv.isObject() or uv.asObj().is_symbol or uv.asObj().is_bigint) return .none;
+    const o = uv.asObj();
+    if (ZJSValueIsProxy(ctx, v)) return .proxy;
+    if (o.typedArray()) |view| return switch (view.kind) {
+        .i8 => .int8_array,
+        .u8 => .uint8_array,
+        .u8c => .uint8_clamped_array,
+        .i16 => .int16_array,
+        .u16 => .uint16_array,
+        .i32 => .int32_array,
+        .u32 => .uint32_array,
+        .f16 => .float16_array,
+        .f32 => .float32_array,
+        .f64 => .float64_array,
+        .i64 => .big_int64_array,
+        .u64 => .big_uint64_array,
+    };
+    if (o.is_map) return if (o.is_weak) .weak_map else .map;
+    if (o.is_set) return if (o.is_weak) .weak_set else .set;
+    if (o.behavior.is_date) return .date;
+    if (o.behavior.is_regex) return .regexp;
+    if (o.behavior.is_error) return .@"error";
+    if (o.is_arguments) return .arguments;
+    if (promise.promiseOf(uv) != null) return .promise;
+    if (o.arrayBuffer()) |buffer| return if (buffer.is_shared) .shared_array_buffer else .array_buffer;
+    if (o.dataView() != null) return .data_view;
+    if (o.boxedPrimitive()) |primitive| return switch (primitive.kind()) {
+        .boolean => .boolean_object,
+        .number => .number_object,
+        .string => .string_object,
+        .object => if (primitive.asObj().is_symbol) .symbol_object else if (primitive.asObj().is_bigint) .bigint_object else .none,
+        else => .none,
+    };
+    if (o.hasCollectionIterator()) {
+        const source = o.collectionIteratorState().?.source;
+        return if (source.isObject() and source.asObj().is_map) .map_iterator else .set_iterator;
+    }
+    if (o.generator() != null) return .generator;
+    if (interp.isModuleNs(o)) return .module_namespace;
+    if (o.jsFunction()) |erased| {
+        const function: *interp.Function = @ptrCast(@alignCast(erased));
+        if (function.is_generator) return if (function.is_async) .async_generator_function else .generator_function;
+        if (function.is_async) return .async_function;
+    }
+    return .none;
+}
+
+/// The state of a Promise without reacting to it: 0 pending, 1 fulfilled,
+/// 2 rejected, or -1 when `v` is not a Promise. `result` receives the
+/// settlement value, or undefined while pending.
+export fn ZJSPromiseGetState(ctx: JSContextRef, v: JSValueRef, result: ?*JSValueRef) callconv(.c) c_int {
+    const c = ctxFrom(ctx) orelse return -1;
+    const uv = valueFromContext(c, v) orelse return -1;
+    const settled = promise.snapshot(promise.promiseOf(uv) orelse return -1);
+    if (result) |out| out.* = box(c, if (settled.state == .pending) Value.undef() else settled.value);
+    return switch (settled.state) {
+        .pending => 0,
+        .fulfilled => 1,
+        .rejected => 2,
+    };
+}
+
+/// A Proxy's [[ProxyTarget]] and [[ProxyHandler]] without running a trap, both
+/// null once revoked. Returns false when `v` is not a Proxy.
+export fn ZJSProxyGetDetails(ctx: JSContextRef, v: JSValueRef, target: ?*JSValueRef, handler: ?*JSValueRef) callconv(.c) bool {
+    if (!ZJSValueIsProxy(ctx, v)) return false;
+    const c = ctxFrom(ctx) orelse return false;
+    const proxy = (valueFromContext(c, v) orelse return false).asObj();
+    const revoked = proxy.proxy_revoked;
+    if (target) |out| out.* = box(c, if (revoked) Value.nul() else if (proxy.proxyTarget()) |o| Value.obj(o) else Value.nul());
+    if (handler) |out| out.* = box(c, if (revoked) Value.nul() else if (proxy.proxyHandler()) |o| Value.obj(o) else Value.nul());
+    return true;
+}
+
+/// An array of the entries a Map or Set iterator has yet to produce, without
+/// advancing it; null (and no exception) for any other value. An entries()
+/// iterator sets `is_key_value` and contributes key, value, key, value...
+export fn ZJSIteratorPreview(ctx: JSContextRef, v: JSValueRef, is_key_value: ?*bool, exception: ExceptionRef) callconv(.c) JSValueRef {
+    const c = ctxFrom(ctx) orelse return null;
+    const uv = valueFromContext(c, v) orelse return null;
+    const gc_saved = gc_mod.setActiveContext(c);
+    defer gc_mod.restoreActiveContext(gc_saved);
+    const sa_saved = strcell.setActiveArena(c.arena());
+    defer _ = strcell.setActiveArena(sa_saved);
+    var machine = c.interpreter();
+    c.pushActiveInterpreter(&machine) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    defer c.popActiveInterpreter(&machine);
+    const preview = (interp.collectionIteratorPreview(&machine, uv) catch |err| {
+        if (err == error.Throw) {
+            if (exception != null) exception[0] = box(c, machine.exception);
+        } else setException(c, exception, @errorName(err));
+        return null;
+    }) orelse return null;
+    if (is_key_value) |out| out.* = preview.key_value;
+    return boxResult(c, exception, preview.entries);
+}
+
 export fn JSValueGetTypedArrayType(ctx: JSContextRef, v: JSValueRef, exception: ExceptionRef) callconv(.c) JSTypedArrayType {
     const c = ctxFrom(ctx) orelse return .none;
     const uv = valueFromContext(c, v) orelse {
@@ -25358,6 +25506,85 @@ test "C-API: heap statistics, snapshot, and a collection inside running JavaScri
 
     // Quiescent use takes the ordinary path.
     try std.testing.expect(ZJSContextCollectGarbage(ctx));
+}
+
+test "C-API: promise, proxy and iterator inspection has no side effects" {
+    const ctx = ZJSGlobalContextCreateGarbageCollected(false) orelse return error.JSCInitFailed;
+    defer JSGlobalContextRelease(ctx);
+    var exception: JSValueRef = null;
+    const eval = struct {
+        fn run(context: JSContextRef, comptime source: [:0]const u8, thrown: ExceptionRef) JSValueRef {
+            const script = JSStringCreateWithUTF8CString(source) orelse return null;
+            defer JSStringRelease(script);
+            return JSEvaluateScript(context, script, null, null, 1, thrown);
+        }
+    }.run;
+    var result: JSValueRef = null;
+    try std.testing.expectEqual(@as(c_int, 0), ZJSPromiseGetState(ctx, eval(ctx, "new Promise(() => {})", &exception), &result));
+    try std.testing.expect(JSValueIsUndefined(ctx, result));
+    try std.testing.expectEqual(@as(c_int, 1), ZJSPromiseGetState(ctx, eval(ctx, "Promise.resolve(7)", &exception), &result));
+    try std.testing.expectEqual(@as(f64, 7), JSValueToNumber(ctx, result, &exception));
+    try std.testing.expectEqual(@as(c_int, 2), ZJSPromiseGetState(ctx, eval(ctx, "globalThis.r = Promise.reject(8); r.catch(() => {}); r", &exception), &result));
+    try std.testing.expectEqual(@as(f64, 8), JSValueToNumber(ctx, result, &exception));
+    try std.testing.expectEqual(@as(c_int, -1), ZJSPromiseGetState(ctx, eval(ctx, "({ then() { throw 1 } })", &exception), null));
+
+    var target: JSValueRef = null;
+    var handler: JSValueRef = null;
+    const proxy = eval(ctx, "globalThis.t = {}; globalThis.h = new Proxy({}, { get() { throw 1 } }); globalThis.p = Proxy.revocable(t, h); p.proxy", &exception);
+    try std.testing.expect(ZJSProxyGetDetails(ctx, proxy, &target, &handler));
+    try std.testing.expect(JSValueIsStrictEqual(ctx, target, eval(ctx, "t", &exception)));
+    try std.testing.expect(JSValueIsStrictEqual(ctx, handler, eval(ctx, "h", &exception)));
+    _ = eval(ctx, "p.revoke()", &exception);
+    try std.testing.expect(ZJSProxyGetDetails(ctx, proxy, &target, &handler));
+    try std.testing.expect(JSValueIsNull(ctx, target) and JSValueIsNull(ctx, handler));
+    try std.testing.expect(!ZJSProxyGetDetails(ctx, eval(ctx, "t", &exception), &target, &handler));
+
+    const brands = [_]struct { [:0]const u8, ZJSValueBrand }{
+        .{ "({ [Symbol.toStringTag]: 'Map' })", .none },           .{ "Object.create(Error.prototype)", .none },
+        .{ "Date.prototype", .none },                              .{ "[]", .none },
+        .{ "(() => {})", .none },                                  .{ "Symbol('a')", .none },
+        .{ "new Proxy(new Map(), {})", .proxy },                   .{ "Promise.resolve()", .promise },
+        .{ "new Date(0)", .date },                                 .{ "/a/", .regexp },
+        .{ "new TypeError('a')", .@"error" },                      .{ "new Map()", .map },
+        .{ "new Set()", .set },                                    .{ "new WeakMap()", .weak_map },
+        .{ "new WeakSet()", .weak_set },                           .{ "new Map().keys()", .map_iterator },
+        .{ "new Set().values()", .set_iterator },                  .{ "new ArrayBuffer(1)", .array_buffer },
+        .{ "new SharedArrayBuffer(1)", .shared_array_buffer },     .{ "new DataView(new ArrayBuffer(1))", .data_view },
+        .{ "new Uint8ClampedArray(1)", .uint8_clamped_array },     .{ "new BigUint64Array(1)", .big_uint64_array },
+        .{ "Object(true)", .boolean_object },                      .{ "Object(1)", .number_object },
+        .{ "Object('a')", .string_object },                        .{ "Object(Symbol('a'))", .symbol_object },
+        .{ "Object(1n)", .bigint_object },                         .{ "(function* () {})()", .generator },
+        .{ "(async function* () {})()", .generator },              .{ "(function () { return arguments })()", .arguments },
+        .{ "(async () => {})", .async_function },                  .{ "(function* () {})", .generator_function },
+        .{ "(async function* () {})", .async_generator_function },
+    };
+    inline for (brands) |entry| {
+        const branded = eval(ctx, "globalThis.b = " ++ entry[0], &exception);
+        try std.testing.expect(exception == null);
+        try std.testing.expectEqual(entry[1], ZJSValueGetBrand(ctx, branded));
+    }
+
+    const name = JSStringCreateWithUTF8CString("preview") orelse return error.StringInitFailed;
+    defer JSStringRelease(name);
+    const expectPreview = struct {
+        fn check(context: JSContextRef, key: JSStringRef, comptime iterator: [:0]const u8, pairs: bool, comptime expected: [:0]const u8) !void {
+            var thrown: JSValueRef = null;
+            var is_pairs = !pairs;
+            const preview = ZJSIteratorPreview(context, eval(context, "globalThis.it = " ++ iterator, &thrown), &is_pairs, &thrown);
+            try std.testing.expect(preview != null and thrown == null);
+            try std.testing.expectEqual(pairs, is_pairs);
+            JSObjectSetProperty(context, JSContextGetGlobalObject(context), key, preview, 0, &thrown);
+            const same = eval(context, "JSON.stringify(preview) === '" ++ expected ++ "' && JSON.stringify([...it].flat()) === '" ++ expected ++ "'", &thrown);
+            try std.testing.expect(thrown == null and JSValueToBoolean(context, same));
+        }
+    }.check;
+    try expectPreview(ctx, name, "new Map([['a', 1], ['b', 2]]).entries()", true, "[\"a\",1,\"b\",2]");
+    try expectPreview(ctx, name, "new Map([['a', 1], ['b', 2]]).keys()", false, "[\"a\",\"b\"]");
+    try expectPreview(ctx, name, "new Map([['a', 1], ['b', 2]]).values()", false, "[1,2]");
+    try expectPreview(ctx, name, "(() => { const s = new Set([1, 2, 3, 4]); const i = s.values(); i.next(); s.delete(3); return i })()", false, "[2,4]");
+    try expectPreview(ctx, name, "(() => { const i = new Set([1]).values(); i.next(); i.next(); return i })()", false, "[]");
+    try std.testing.expect(ZJSIteratorPreview(ctx, eval(ctx, "[1].values()", &exception), null, &exception) == null);
+    try std.testing.expect(exception == null);
 }
 
 test "C-API: create + release context, round-trip a number" {

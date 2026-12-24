@@ -14216,8 +14216,7 @@ test "URLSearchParams constructor copies URLSearchParams and generic iterables" 
 }
 
 test "Intl.DateTimeFormat uses YYYY-MM-DD for CLDR ISO numeric date locales" {
-    try expectEvalStr(
-        "2026-01-05 ; 2026-01-05 ; 2026-10-25 ; 2026-01-05 ; 2026-01-05 ; 2026-01-05 ; 01/05/2026 ; 05.01.2026 ; year:2026|literal:-|month:01|literal:-|day:05",
+    try expectEvalStr("2026-01-05 ; 2026-01-05 ; 2026-10-25 ; 2026-01-05 ; 2026-01-05 ; 2026-01-05 ; 01/05/2026 ; 05.01.2026 ; year:2026|literal:-|month:01|literal:-|day:05",
         \\var d = Date.UTC(2026, 0, 5, 12);
         \\var d2 = Date.UTC(2026, 9, 25, 8);
         \\var ca = new Intl.DateTimeFormat("en-CA", { timeZone: "UTC", year: "numeric", month: "2-digit", day: "2-digit" });
@@ -23739,6 +23738,23 @@ test "deleted Object.prototype.toString is not synthesized" {
         \\Object.defineProperty(Object.prototype, "toString", { value: f, writable: true, configurable: true });
         \\deleted && threw
     )).asBool());
+}
+
+test "Map and Set entries are not indexed properties" {
+    try expectEvalStr("[[],[],[],[]]", "JSON.stringify([new Map([['a', 1]]), new Set(['x']), new WeakMap([[{}, 1]]), new WeakSet([{}])].map(Reflect.ownKeys))");
+    try expectEvalStr("false,false,false", "var m = new Map([['a', 1]]), k = []; for (var i in m) k.push(i); [Object.hasOwn(m, '0'), 0 in m, k.length > 0].join()");
+    // Deleting, assigning or defining an index leaves the entries alone.
+    try expectEvalStr("true,a,b", "var m = new Map([['a', 1], ['b', 2]]); [delete m[0], ...m.keys()].join()");
+    try expectEvalStr("[[\"a\",1]] x 0", "var m = new Map([['a', 1]]); m[0] = 'x'; JSON.stringify([...m]) + ' ' + m[0] + ' ' + Object.keys(m)");
+    try expectEvalStr("1,a,9,0", "var s = new Set(['a']); Object.defineProperty(s, '0', { value: 9, enumerable: true, configurable: true }); [s.size, ...s, s[0], Object.keys(s)].join()");
+    try expectEvalStr("a,true,true", "var s = new Set(['a']); delete s[0]; s[0] = 1; delete s[0]; [...s, !(0 in s), s.has('a')].join()");
+    try expectEvalStr("true,a,b", "var s = Object.freeze(new Set(['a'])); s.add('b'); [Object.isFrozen(s), ...s].join()");
+}
+
+test "built-in iterators keep their state in internal slots" {
+    try expectEvalStr("[0,0,0]", "JSON.stringify([[1].values(), 'ab'[Symbol.iterator](), 'a'.matchAll(/a/g)].map(i => Reflect.ownKeys(i).length))");
+    try expectEvalStr("1,true", "var i = [1, 2].values(); i.__i = 5; i.__done = true; [i.next().value, Object.isFrozen(Object.freeze(i))].join()");
+    try expectEvalStr("ab,a|a", "[...'ab'].join('') + ',' + [...'aba'.matchAll(/a/g)].map(m => m[0]).join('|')");
 }
 
 test "Object.keys/values/entries enumerate array indices" {

@@ -19,6 +19,61 @@ JS_EXPORT bool ZJSValueUnprotect(JSContextRef ctx, JSValueRef value);
 JS_EXPORT bool ZJSValueIsPromise(JSContextRef ctx, JSValueRef value);
 JS_EXPORT bool ZJSValueIsProxy(JSContextRef ctx, JSValueRef value);
 
+/* Inspection for value printers, also without traps, getters or reactions.
+ * ZJSValueGetBrand: which internal slots a value has, as node:util/types
+ * reports it; ordinary objects and Arrays are kZJSValueBrandNone.
+ * ZJSPromiseGetState: 0 pending, 1 fulfilled, 2 rejected, -1 not a Promise;
+ * `result` (optional) receives the settlement value.
+ * ZJSProxyGetDetails: [[ProxyTarget]] and [[ProxyHandler]], both null once
+ * revoked; false when `value` is not a Proxy.
+ * ZJSIteratorPreview: an array of what a Map or Set iterator has yet to
+ * produce, without advancing it, or NULL for any other value. An entries()
+ * iterator sets `isKeyValue` and lists key, value, key, value... */
+typedef enum ZJSValueBrand {
+    kZJSValueBrandNone = 0,
+    kZJSValueBrandProxy = 1,
+    kZJSValueBrandPromise = 2,
+    kZJSValueBrandDate = 3,
+    kZJSValueBrandRegExp = 4,
+    kZJSValueBrandError = 5,
+    kZJSValueBrandMap = 6,
+    kZJSValueBrandSet = 7,
+    kZJSValueBrandWeakMap = 8,
+    kZJSValueBrandWeakSet = 9,
+    kZJSValueBrandMapIterator = 10,
+    kZJSValueBrandSetIterator = 11,
+    kZJSValueBrandArrayBuffer = 12,
+    kZJSValueBrandSharedArrayBuffer = 13,
+    kZJSValueBrandDataView = 14,
+    kZJSValueBrandInt8Array = 15,
+    kZJSValueBrandUint8Array = 16,
+    kZJSValueBrandUint8ClampedArray = 17,
+    kZJSValueBrandInt16Array = 18,
+    kZJSValueBrandUint16Array = 19,
+    kZJSValueBrandInt32Array = 20,
+    kZJSValueBrandUint32Array = 21,
+    kZJSValueBrandFloat16Array = 22,
+    kZJSValueBrandFloat32Array = 23,
+    kZJSValueBrandFloat64Array = 24,
+    kZJSValueBrandBigInt64Array = 25,
+    kZJSValueBrandBigUint64Array = 26,
+    kZJSValueBrandBooleanObject = 27,
+    kZJSValueBrandNumberObject = 28,
+    kZJSValueBrandStringObject = 29,
+    kZJSValueBrandSymbolObject = 30,
+    kZJSValueBrandBigIntObject = 31,
+    kZJSValueBrandGenerator = 32,
+    kZJSValueBrandArguments = 33,
+    kZJSValueBrandModuleNamespace = 34,
+    kZJSValueBrandAsyncFunction = 35,
+    kZJSValueBrandGeneratorFunction = 36,
+    kZJSValueBrandAsyncGeneratorFunction = 37,
+} ZJSValueBrand;
+JS_EXPORT ZJSValueBrand ZJSValueGetBrand(JSContextRef ctx, JSValueRef value);
+JS_EXPORT int ZJSPromiseGetState(JSContextRef ctx, JSValueRef value, JSValueRef* result);
+JS_EXPORT bool ZJSProxyGetDetails(JSContextRef ctx, JSValueRef value, JSValueRef* target, JSValueRef* handler);
+JS_EXPORT JSValueRef ZJSIteratorPreview(JSContextRef ctx, JSValueRef value, bool* isKeyValue, JSValueRef* exception);
+
 /* Standalone precise-GC context and explicit quiescent compaction. The current
  * pointer-free baseline JIT may remain enabled; live native frames fail closed. */
 JS_EXPORT JSGlobalContextRef ZJSGlobalContextCreateGarbageCollected(bool enableJIT);

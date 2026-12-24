@@ -5873,19 +5873,30 @@ pub const Object = struct {
         }
     }
 
+    /// A Map, Set, WeakMap or WeakSet keeps its entries in `elements`. They are
+    /// internal slots, not indexed properties: the `dense*` accessors, which
+    /// implement property semantics, never read, write or delete them, and an
+    /// index assigned on a collection is an ordinary named property.
+    inline fn elementsAreInternal(self: *const Object) bool {
+        return self.is_map or self.is_set;
+    }
+
     pub fn denseElementInBounds(self: *const Object, i: usize) bool {
+        if (self.elementsAreInternal()) return false;
         const elements_locked_30 = @constCast(self).lockElements();
         defer @constCast(self).unlockElements(elements_locked_30);
         return i < self.elementsItems().len;
     }
 
     pub fn denseElementPresent(self: *const Object, i: usize) bool {
+        if (self.elementsAreInternal()) return false;
         const elements_locked_31 = @constCast(self).lockElements();
         defer @constCast(self).unlockElements(elements_locked_31);
         return i < self.elementsItems().len and !self.isHoleUnlocked(i);
     }
 
     pub fn denseElement(self: *const Object, i: usize) ?Value {
+        if (self.elementsAreInternal()) return null;
         const elements_locked_32 = @constCast(self).lockElements();
         defer @constCast(self).unlockElements(elements_locked_32);
         if (i >= self.elementsItems().len or self.isHoleUnlocked(i)) return null;
@@ -5906,6 +5917,7 @@ pub const Object = struct {
     }
 
     pub fn denseElementIndices(self: *const Object, arena: std.mem.Allocator) std.mem.Allocator.Error![]usize {
+        if (self.elementsAreInternal()) return &.{};
         const elements_locked_33 = @constCast(self).lockElements();
         defer @constCast(self).unlockElements(elements_locked_33);
         var list: std.ArrayListUnmanaged(usize) = .empty;
@@ -5918,6 +5930,7 @@ pub const Object = struct {
     }
 
     pub fn setDenseElement(self: *Object, i: usize, v: Value) bool {
+        if (self.elementsAreInternal()) return false;
         const elements_locked_34 = self.lockElements();
         defer self.unlockElements(elements_locked_34);
         if (i >= self.elementsItems().len) return false;
@@ -5932,6 +5945,7 @@ pub const Object = struct {
     /// length or filling a hole. The presence check and write share one element
     /// lock so a parallel delete/truncate cannot race between them.
     pub fn replaceDenseElement(self: *Object, i: usize, v: Value) bool {
+        if (self.elementsAreInternal()) return false;
         const elements_locked_35 = self.lockElements();
         defer self.unlockElements(elements_locked_35);
         if (i >= self.elementsItems().len or self.isHoleUnlocked(i)) return false;
@@ -6004,6 +6018,7 @@ pub const Object = struct {
     }
 
     pub fn deleteDenseElement(self: *Object, arena: std.mem.Allocator, i: usize) std.mem.Allocator.Error!bool {
+        if (self.elementsAreInternal()) return false;
         const elements_locked_39 = self.lockElements();
         defer self.unlockElements(elements_locked_39);
         if (i >= self.elementsItems().len) return false;
