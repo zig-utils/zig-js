@@ -4916,7 +4916,7 @@ pub const Parser = struct {
                 const rhs = try self.parseAssignment();
                 // NamedEvaluation: `a ||= function(){}` names the anonymous RHS "a".
                 if (left.* == .identifier and !lhs_paren) nameAnon(rhs, left.identifier);
-                return self.alloc(.{ .logical_assign = .{ .target = left, .op = op, .value = rhs } });
+                return self.alloc(.{ .logical_assign = .{ .target = left, .op = op, .value = rhs, .target_parenthesized = lhs_paren } });
             },
             else => return left,
         }

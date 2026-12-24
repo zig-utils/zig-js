@@ -470,7 +470,7 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
             .template_object,
             => return error.UnsupportedAstDependency,
 
-            .load_const => if (inst.a >= const_len) return error.InvalidOperandIndex,
+            .load_const, .throw_type_error => if (inst.a >= const_len) return error.InvalidOperandIndex,
 
             .load_bigint,
             .load_var,

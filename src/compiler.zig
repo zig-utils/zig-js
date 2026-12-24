@@ -2065,11 +2065,29 @@ fn isBoxedAstPayload(comptime T: type) bool {
 /// Whether `pred` holds for `node` or any node beneath it, nested functions
 /// and classes included: a structural walk over every child the tree types
 /// can hold, so no node kind is forgotten.
-fn anyNode(node: *const Node, context: anytype, floor: usize) error{StackExhausted}!bool {
-    if (stack_scan.stackAddress() <= floor) return error.StackExhausted;
-    if (context.matches(node)) return true;
-    switch (node.*) {
-        inline else => |payload| return anyChild(@TypeOf(payload), payload, context, floor),
+fn anyNode(start: *const Node, context: anytype, floor: usize) error{StackExhausted}!bool {
+    var node = start;
+    while (true) {
+        if (stack_scan.stackAddress() <= floor) return error.StackExhausted;
+        if (context.matches(node)) return true;
+        switch (node.*) {
+            .binary => |b| {
+                if (try anyNode(b.right, context, floor)) return true;
+                node = b.left;
+                continue;
+            },
+            .logical => |l| {
+                if (try anyNode(l.right, context, floor)) return true;
+                node = l.left;
+                continue;
+            },
+            .sequence => |s| {
+                if (try anyNode(s.second, context, floor)) return true;
+                node = s.first;
+                continue;
+            },
+            inline else => |payload| return anyChild(@TypeOf(payload), payload, context, floor),
+        }
     }
 }
 
@@ -2200,6 +2218,218 @@ fn simpleLexicalNames(arena: std.mem.Allocator, node: *const Node, names: *std.A
 /// declaration list), a `const` is never written, and no nested scope reuses
 /// their names, so no other binding can shadow them. Returns the declaring
 /// nodes, or null when the region keeps its Environment Records.
+const ScratchCandidate = struct {
+    declaring: *const Node,
+    is_const: bool,
+    seen_decl: bool = false,
+};
+
+fn patternTouchesCandidate(
+    pattern: *const Node,
+    candidates: *const SecureStringMapUnmanaged(ScratchCandidate),
+    floor: usize,
+) error{StackExhausted}!bool {
+    if (stack_scan.stackAddress() <= floor) return error.StackExhausted;
+    return switch (pattern.*) {
+        .identifier => |id| candidates.contains(id),
+        .assign_pattern => |ap| try patternTouchesCandidate(ap.target, candidates, floor),
+        .obj_pattern => |props| blk: {
+            for (props) |p| if (try patternTouchesCandidate(p.target, candidates, floor)) break :blk true;
+            break :blk false;
+        },
+        .arr_pattern => |elems| blk: {
+            for (elems) |e| if (e) |elem| if (try patternTouchesCandidate(elem, candidates, floor)) break :blk true;
+            break :blk false;
+        },
+        .rest_element => |inner| try patternTouchesCandidate(inner, candidates, floor),
+        else => false,
+    };
+}
+
+fn scanProgramScratchNode(
+    start: *const Node,
+    candidates: *const SecureStringMapUnmanaged(ScratchCandidate),
+    in_fn: bool,
+    in_init: bool,
+    active_declaring: ?*const Node,
+    floor: usize,
+) error{StackExhausted}!bool {
+    var node = start;
+    while (true) {
+        if (stack_scan.stackAddress() <= floor) return error.StackExhausted;
+        switch (node.*) {
+            .with_stmt => return true,
+            .identifier => |id| {
+                if (std.mem.eql(u8, id, "eval")) return true;
+                if (candidates.get(id)) |cand| {
+                    if (in_fn or in_init or !cand.seen_decl) return true;
+                }
+                return false;
+            },
+            .var_decl => |d| {
+                if (node != active_declaring and candidates.contains(d.name)) return true;
+                if (d.init) |init_node| {
+                    const next_in_init = in_init or (node == active_declaring);
+                    return scanProgramScratchNode(init_node, candidates, in_fn, next_in_init, null, floor);
+                }
+                return false;
+            },
+            .destructure_decl => |d| {
+                if (try patternTouchesCandidate(d.pattern, candidates, floor)) return true;
+                if (try scanProgramScratchNode(d.pattern, candidates, in_fn, in_init, null, floor)) return true;
+                return scanProgramScratchNode(d.init, candidates, in_fn, in_init, null, floor);
+            },
+            .func_decl => |f| {
+                if (candidates.contains(f.name)) return true;
+                for (f.params) |p| {
+                    if (p.pattern) |pat| if (try scanProgramScratchNode(pat, candidates, true, in_init, null, floor)) return true;
+                    if (p.default) |def| if (try scanProgramScratchNode(def, candidates, true, in_init, null, floor)) return true;
+                }
+                return scanProgramScratchNode(f.body, candidates, true, in_init, null, floor);
+            },
+            .function => |f| {
+                if (candidates.contains(f.name)) return true;
+                for (f.params) |p| {
+                    if (p.pattern) |pat| if (try scanProgramScratchNode(pat, candidates, true, in_init, null, floor)) return true;
+                    if (p.default) |def| if (try scanProgramScratchNode(def, candidates, true, in_init, null, floor)) return true;
+                }
+                return scanProgramScratchNode(f.body, candidates, true, in_init, null, floor);
+            },
+            .class_expr => |c| {
+                if (candidates.contains(c.name)) return true;
+                if (c.super) |sup| if (try scanProgramScratchNode(sup, candidates, in_fn, in_init, null, floor)) return true;
+                for (c.members) |m| {
+                    if (m.key_expr) |ke| if (try scanProgramScratchNode(ke, candidates, in_fn, in_init, null, floor)) return true;
+                    if (m.func) |fn_node| if (try scanProgramScratchNode(fn_node, candidates, true, in_init, null, floor)) return true;
+                    if (m.field_init) |fi| if (try scanProgramScratchNode(fi, candidates, true, in_init, null, floor)) return true;
+                    if (m.static_block) |sb| if (try scanProgramScratchNode(sb, candidates, true, in_init, null, floor)) return true;
+                }
+                return false;
+            },
+            .assign => |a| {
+                if (a.target.* == .identifier) {
+                    if (candidates.get(a.target.identifier)) |cand| {
+                        if (cand.is_const) return true;
+                    }
+                }
+                if (try scanProgramScratchNode(a.target, candidates, in_fn, in_init, null, floor)) return true;
+                node = a.value;
+                continue;
+            },
+            .op_assign => |a| {
+                if (a.target.* == .identifier) {
+                    if (candidates.get(a.target.identifier)) |cand| {
+                        if (cand.is_const) return true;
+                    }
+                }
+                if (try scanProgramScratchNode(a.target, candidates, in_fn, in_init, null, floor)) return true;
+                node = a.value;
+                continue;
+            },
+            .logical_assign => |a| {
+                if (a.target.* == .identifier) {
+                    if (candidates.get(a.target.identifier)) |cand| {
+                        if (cand.is_const) return true;
+                    }
+                }
+                if (try scanProgramScratchNode(a.target, candidates, in_fn, in_init, null, floor)) return true;
+                node = a.value;
+                continue;
+            },
+            .update => |u| {
+                if (u.target.* == .identifier) {
+                    if (candidates.get(u.target.identifier)) |cand| {
+                        if (cand.is_const) return true;
+                    }
+                }
+                node = u.target;
+                continue;
+            },
+            .obj_pattern, .arr_pattern => {
+                if (try patternTouchesCandidate(node, candidates, floor)) return true;
+                return scanProgramScratchChildren(node, candidates, in_fn, in_init, floor);
+            },
+            .try_stmt => |t| {
+                if (t.catch_param) |param| {
+                    if (try patternTouchesCandidate(param, candidates, floor)) return true;
+                }
+                return scanProgramScratchChildren(node, candidates, in_fn, in_init, floor);
+            },
+            .for_in => |f| {
+                if (f.decl_kind != null) {
+                    if (try patternTouchesCandidate(f.target, candidates, floor)) return true;
+                } else if (f.target.* == .identifier) {
+                    if (candidates.get(f.target.identifier)) |cand| {
+                        if (cand.is_const) return true;
+                    }
+                }
+                return scanProgramScratchChildren(node, candidates, in_fn, in_init, floor);
+            },
+            .binary => |b| {
+                if (try scanProgramScratchNode(b.right, candidates, in_fn, in_init, null, floor)) return true;
+                node = b.left;
+                continue;
+            },
+            .logical => |l| {
+                if (try scanProgramScratchNode(l.right, candidates, in_fn, in_init, null, floor)) return true;
+                node = l.left;
+                continue;
+            },
+            .sequence => |s| {
+                if (try scanProgramScratchNode(s.second, candidates, in_fn, in_init, null, floor)) return true;
+                node = s.first;
+                continue;
+            },
+            else => return scanProgramScratchChildren(node, candidates, in_fn, in_init, floor),
+        }
+    }
+}
+
+fn scanProgramScratchChildren(
+    node: *const Node,
+    candidates: *const SecureStringMapUnmanaged(ScratchCandidate),
+    in_fn: bool,
+    in_init: bool,
+    floor: usize,
+) error{StackExhausted}!bool {
+    switch (node.*) {
+        inline else => |payload| return scanProgramScratchChild(@TypeOf(payload), payload, candidates, in_fn, in_init, floor),
+    }
+}
+
+fn scanProgramScratchChild(
+    comptime T: type,
+    item: T,
+    candidates: *const SecureStringMapUnmanaged(ScratchCandidate),
+    in_fn: bool,
+    in_init: bool,
+    floor: usize,
+) error{StackExhausted}!bool {
+    switch (@typeInfo(T)) {
+        .optional => |info| return if (item) |present| scanProgramScratchChild(info.child, present, candidates, in_fn, in_init, floor) else false,
+        .pointer => |info| switch (info.size) {
+            .one => {
+                if (info.child == Node) return scanProgramScratchNode(item, candidates, in_fn, in_init, null, floor);
+                if (comptime isBoxedAstPayload(info.child)) return scanProgramScratchChild(info.child, item.*, candidates, in_fn, in_init, floor);
+                return false;
+            },
+            .slice => {
+                if (info.child == u8) return false;
+                for (item) |element| if (try scanProgramScratchChild(info.child, element, candidates, in_fn, in_init, floor)) return true;
+                return false;
+            },
+            else => return false,
+        },
+        .@"struct" => |info| {
+            inline for (info.field_names, info.field_types) |name, Field| {
+                if (try scanProgramScratchChild(Field, @field(item, name), candidates, in_fn, in_init, floor)) return true;
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
 fn programScratchNames(
     arena: std.mem.Allocator,
     declarations: []const *Node,
@@ -2209,33 +2439,54 @@ fn programScratchNames(
     var names: std.ArrayListUnmanaged(*const Node) = .empty;
     for (declarations) |declaration| if (!try simpleLexicalNames(arena, declaration, &names)) return null;
     if (names.items.len == 0) return null;
-    for (region) |maybe| if (maybe) |node| if (try anyNode(node, DynamicScope{}, floor)) return null;
+
+    var candidates: SecureStringMapUnmanaged(ScratchCandidate) = .{};
     for (names.items) |declaring| {
-        const declaration = declaring.var_decl;
-        const name = declaration.name;
-        const redeclares = DeclaresName{ .name = name, .floor = floor };
-        var before_declaration = true;
-        for (region) |maybe| {
-            const node = maybe orelse continue;
-            if (try nameRefInClosure(node, name, false, floor)) return null;
-            if (declaration.kind == .@"const" and try anyNode(node, AssignsName{ .name = name, .floor = floor }, floor)) return null;
-            if (try anyNode(node, PatternWritesName{ .name = name, .floor = floor }, floor)) return null;
-            if (try declaresNode(node, declaring, floor)) {
-                before_declaration = false;
-                // Its own list may bind the name nowhere else, not even in
-                // an initializer's nested scopes.
-                if (try listRedeclares(node, declaring, redeclares, floor)) return null;
-            } else {
-                if (try anyNode(node, redeclares, floor)) return null;
-                if (before_declaration and try nameRefInClosure(node, name, true, floor)) return null;
-            }
+        const decl = declaring.var_decl;
+        const gop = try candidates.getOrPut(arena, decl.name);
+        if (gop.found_existing) return null; // duplicate lexical name
+        gop.value_ptr.* = .{
+            .declaring = declaring,
+            .is_const = decl.kind == .@"const",
+        };
+    }
+
+    for (region) |maybe| {
+        const node = maybe orelse continue;
+        switch (node.*) {
+            .var_decl => |d| {
+                if (candidates.getPtr(d.name)) |cand| {
+                    if (cand.declaring == node) {
+                        if (d.init) |init_node| {
+                            if (try scanProgramScratchNode(init_node, &candidates, false, true, null, floor)) return null;
+                        }
+                        cand.seen_decl = true;
+                        continue;
+                    }
+                }
+                if (try scanProgramScratchNode(node, &candidates, false, false, null, floor)) return null;
+            },
+            .decl_group => |group| {
+                for (group) |item| {
+                    if (item.* == .var_decl) {
+                        if (candidates.getPtr(item.var_decl.name)) |cand| {
+                            if (cand.declaring == item) {
+                                if (item.var_decl.init) |init_node| {
+                                    if (try scanProgramScratchNode(init_node, &candidates, false, true, null, floor)) return null;
+                                }
+                                cand.seen_decl = true;
+                                continue;
+                            }
+                        }
+                    }
+                    if (try scanProgramScratchNode(item, &candidates, false, false, null, floor)) return null;
+                }
+            },
+            else => {
+                if (try scanProgramScratchNode(node, &candidates, false, false, null, floor)) return null;
+            },
         }
     }
-    // Every initializer of a declaration list runs before the names after
-    // it exist; refuse any initializer reading any of the region's names.
-    for (names.items) |declaring| if (declaring.var_decl.init) |init| {
-        for (names.items) |other| if (try nameRefInClosure(init, other.var_decl.name, true, floor)) return null;
-    };
     return names.items;
 }
 
@@ -4793,7 +5044,13 @@ pub const Compiler = struct {
         defer self.popLexicalScope();
         const repeated_captures = self.repeated_body_captures;
         var captured_environment = false;
+        var disposable_scope = false;
+        var await_using_count: usize = 0;
         for (cases) |case| {
+            if (try stmtListHasDisposableDecl(case.body, self.stack_floor)) {
+                disposable_scope = true;
+                if (self.in_async) await_using_count += try stmtListAwaitUsingDeclCount(case.body, self.stack_floor);
+            }
             if (self.scope == null) {
                 captured_environment = captured_environment or try environmentBlockNeedsRecord(case.body, self.stack_floor);
                 continue;
@@ -4806,18 +5063,28 @@ pub const Compiler = struct {
 
         // The whole CaseBlock is one lexical scope. Its bindings enter the TDZ
         // after discriminant evaluation but before any case-test evaluation.
-        if (captured_environment) {
+        const needs_env = captured_environment or disposable_scope;
+        if (needs_env) {
             try self.emitEnterEnvironment();
-            for (cases) |case| {
-                if (self.scope == null)
-                    try self.emitEnvironmentLexicals(case.body)
-                else
-                    try self.emitDeclareRepeatedBodyList(case.body, repeated_captures.?);
+            if (captured_environment) {
+                for (cases) |case| {
+                    if (self.scope == null)
+                        try self.emitEnvironmentLexicals(case.body)
+                    else
+                        try self.emitDeclareRepeatedBodyList(case.body, repeated_captures.?);
+                }
             }
         }
         if (self.scope != null) for (cases) |case| try self.emitLexicalInitializersForList(case.body);
         // Instantiate the whole CaseBlock, including clauses that never execute.
         for (cases) |case| try self.emitHoistedFunctions(case.body, false);
+
+        const none = std.math.maxInt(u32);
+        var dispose_handler: ?usize = null;
+        if (disposable_scope) {
+            dispose_handler = try self.emitPushHandler(.push_handler, none, none);
+            self.finally_depth += 1;
+        }
 
         const sw = try self.pushLoop();
         sw.is_switch = true;
@@ -4849,7 +5116,19 @@ pub const Compiler = struct {
         self.chunk.patchTo(to_default, default_target orelse end);
         for (sw.breaks.items) |j| self.chunk.patchTo(j, end);
         self.popLoop();
-        if (captured_environment) try self.emitExitEnvironment();
+        if (dispose_handler) |handler| {
+            self.finally_depth -= 1;
+            try self.emitPopHandler();
+            _ = try self.chunk.emit(.push_completion, 0);
+            self.chunk.code.items[handler].b = @intCast(self.chunk.here());
+            if (await_using_count == 0) {
+                _ = try self.chunk.emit(.dispose_scope_completion, 0);
+            } else {
+                try self.emitAsyncDisposeRegion(await_using_count);
+            }
+            _ = try self.chunk.emit(.end_finally, 0);
+        }
+        if (needs_env) try self.emitExitEnvironment();
     }
 
     fn compileIf(self: *Compiler, cond: *Node, consequent: *Node, alternate: ?*Node) CompileError!void {
@@ -7051,13 +7330,12 @@ pub const Compiler = struct {
         try self.emitLoadActivationTemp(it); // this
         _ = try ch.emitAB(.call_with_this, 0, 0); // it.return()
         if (async_d) _ = try ch.emit(.await_op, 0);
+        _ = try ch.emit(.assert_iter_result, 0); // IteratorClose requires Object result
         _ = try ch.emit(.pop, 0); // ignore the close result
         ch.patchToHere(to_after_close);
-        // throw new TypeError(...)
-        _ = try ch.emit(.load_var, try ch.addName("TypeError"));
-        _ = try ch.emit(.load_const, try ch.addConst(Value.str("The iterator does not provide a 'throw' method")));
-        _ = try ch.emit(.new_call, 1);
-        _ = try ch.emit(.throw_op, 0);
+        // ECMA-262 15.5.5 step 7.b.iii.4: throw intrinsic %TypeError% directly
+        // without consulting user-mutable global/lexical `TypeError`.
+        _ = try ch.emit(.throw_type_error, try ch.addConst(Value.str("The iterator does not provide a 'throw' method")));
         // has a `throw` method: r = m.call(it, recv_v)
         ch.patchToHere(to_has_throw);
         try self.emitLoadActivationTemp(m);
@@ -7263,7 +7541,7 @@ pub const Compiler = struct {
         }, 0);
 
         _ = try self.chunk.emit(.pop, 0);
-        try self.compileExpr(assignment.value);
+        try self.compileNamedExpr(assignment.value, if (!assignment.target_parenthesized) name else null);
         if (reference) |binding|
             try self.emitStoreBindingReferenceLeavingValue(binding)
         else

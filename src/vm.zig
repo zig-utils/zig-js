@@ -11255,6 +11255,10 @@ fn runChunk(
                 return error.Throw;
             },
             .throw_not_a_reference => return vm.throwNotAReference(@fromBackingInt(@intCast(inst.a))),
+            .throw_type_error => {
+                const msg_val = chunk.consts.items[inst.a];
+                return vm.throwError("TypeError", if (msg_val.isString()) msg_val.asStr() else "TypeError");
+            },
             .push_handler, .push_handler_catch, .push_handler_outer => {
                 const outer = inst.op == .push_handler_outer;
                 if (outer and (exec.environment_depth == 0 or vm.env.parent == null)) return error.OutOfMemory;

@@ -536,6 +536,7 @@ pub const Op = enum(u8) {
 
     throw_op, // pop -> set as the in-flight exception and unwind (error.Throw)
     throw_not_a_reference, // operand a: interp.NotAReference shape; throw the Annex-B ReferenceError for a call-expression assignment target (the call itself was already evaluated and popped)
+    throw_type_error, // operand a: const index of message string; throw an intrinsic %TypeError% without consulting user-mutable global TypeError
 
     // --- exception handling (generator VM) ---
     push_handler, // operand a: catch-block PC (or u32 max = none), b: finally-block PC (or none)

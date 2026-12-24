@@ -6906,7 +6906,10 @@ pub const Interpreter = struct {
                             .nullish => !(old.isNull() or old.isUndefined()),
                         };
                         if (short) break :blk old;
-                        const rhs = try self.eval(la.value);
+                        const rhs = if (!la.target_parenthesized)
+                            try self.evalNamed(la.value, name)
+                        else
+                            try self.eval(la.value);
                         const result_root = try self.pushTempRoot(rhs);
                         defer self.restoreTempRoots(result_root);
                         try self.storeCapturedBindingReference(
@@ -10185,9 +10188,9 @@ pub const Interpreter = struct {
             .delete_expr => |x| .{ .delete_expr = try self.deepCopyNodeInto(alloc, x) },
             .update => |u| .{ .update = .{ .inc = u.inc, .prefix = u.prefix, .target = try self.deepCopyNodeInto(alloc, u.target) } },
             .binary, .logical, .sequence => unreachable, // copied by deepCopyChainInto
-            .assign => |a| .{ .assign = .{ .target = try self.deepCopyNodeInto(alloc, a.target), .value = try self.deepCopyNodeInto(alloc, a.value) } },
+            .assign => |a| .{ .assign = .{ .target = try self.deepCopyNodeInto(alloc, a.target), .value = try self.deepCopyNodeInto(alloc, a.value), .target_parenthesized = a.target_parenthesized } },
             .op_assign => |a| .{ .op_assign = .{ .target = try self.deepCopyNodeInto(alloc, a.target), .op = a.op, .value = try self.deepCopyNodeInto(alloc, a.value) } },
-            .logical_assign => |a| .{ .logical_assign = .{ .target = try self.deepCopyNodeInto(alloc, a.target), .op = a.op, .value = try self.deepCopyNodeInto(alloc, a.value) } },
+            .logical_assign => |a| .{ .logical_assign = .{ .target = try self.deepCopyNodeInto(alloc, a.target), .op = a.op, .value = try self.deepCopyNodeInto(alloc, a.value), .target_parenthesized = a.target_parenthesized } },
             .conditional => |c| .{ .conditional = .{ .cond = try self.deepCopyNodeInto(alloc, c.cond), .consequent = try self.deepCopyNodeInto(alloc, c.consequent), .alternate = try self.deepCopyNodeInto(alloc, c.alternate) } },
             .function => |f| .{ .function = try self.deepCopyFunctionInto(alloc, f) },
             .yield_expr => |y| .{ .yield_expr = .{ .argument = try self.deepCopyOptInto(alloc, y.argument), .delegate = y.delegate, .offset = y.offset } },

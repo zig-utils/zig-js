@@ -650,7 +650,7 @@ fn depthEffect(inst: bc.Inst) DepthEffect {
         .jump, .ret_undef, .push_handler, .pop_handler, .abrupt_break, .abrupt_continue, .enter_block, .exit_block, .prepare_class_private_environment, .exit_with, .init_local_lexical, .resolve_binding_ref, .clear_binding_ref => .{ .required = 0, .removed = 0, .added = 0 },
         // Not in `supports`: a chunk that reaches this Annex-B throw stays off
         // the optimizer. Listed here only so the depth walk never trips.
-        .throw_not_a_reference => .{ .required = 0, .removed = 0, .added = 0 },
+        .throw_not_a_reference, .throw_type_error => .{ .required = 0, .removed = 0, .added = 0 },
         // Reads the [value, kind] completion in place; likewise not in `supports`.
         .dispose_scope_completion, .dispose_seed_completion => .{ .required = 2, .removed = 0, .added = 0 },
         .dispose_record_error => .{ .required = 1, .removed = 1, .added = 0 },
