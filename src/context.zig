@@ -1881,6 +1881,9 @@ pub const GcCellBacking = struct {
     /// Targets are computed lazily after the collector's pre-move sweep, then
     /// frozen while reservations temporarily raise live-slot counts.
     relocation_target_chunks: [bucket_count]?usize = .{ null, null, null, null, null, null },
+    relocation_free_cursor: [bucket_count]usize = .{ 0, 0, 0, 0, 0, 0 },
+    relocation_bump_cursor: [bucket_count]usize = .{ 0, 0, 0, 0, 0, 0 },
+    relocation_identity_epoch_dirty: bool = false,
     relocation_planning: bool = false,
     /// Last chunk that classified an owned pointer for each bucket. GC frees
     /// and teardown usually arrive in chunk-local runs, so this avoids restarting
@@ -2121,7 +2124,9 @@ pub const GcCellBacking = struct {
             }
             const min = self.conservative_addr_min.load(.monotonic);
             const max = self.conservative_addr_max.load(.monotonic);
-            const after = self.conservative_addr_sequence.load(.acquire);
+            // Release-ordered RMW fence prevents the prior monotonic loads of
+            // min/max from sinking past the closing seqlock check on ARM64.
+            const after = self.conservative_addr_sequence.fetchAdd(0, .acq_rel);
             if (before == after) return address >= min and address < max;
         }
     }
@@ -2599,11 +2604,20 @@ pub const GcCellBacking = struct {
         std.debug.assert(!self.relocation_planning);
         self.relocation_planning = true;
         self.relocation_target_chunks = .{ null, null, null, null, null, null };
+        self.relocation_free_cursor = .{ 0, 0, 0, 0, 0, 0 };
+        self.relocation_bump_cursor = .{ 0, 0, 0, 0, 0, 0 };
+        self.relocation_identity_epoch_dirty = false;
     }
 
     pub fn endRelocationPlanning(self: *GcCellBacking) void {
         std.debug.assert(self.relocation_planning);
+        if (self.relocation_identity_epoch_dirty) {
+            self.relocation_identity_epoch_dirty = false;
+            self.advanceStableIdentityEpoch();
+        }
         self.relocation_target_chunks = .{ null, null, null, null, null, null };
+        self.relocation_free_cursor = .{ 0, 0, 0, 0, 0, 0 };
+        self.relocation_bump_cursor = .{ 0, 0, 0, 0, 0, 0 };
         self.relocation_planning = false;
     }
 
@@ -2667,18 +2681,24 @@ pub const GcCellBacking = struct {
         if (self.bulk_teardown) return null;
         if (self.relocation_planning) {
             const target = self.relocation_target_chunks[idx] orelse return null;
-            for (0..target) |chunk_idx|
+            while (self.relocation_free_cursor[idx] < target) {
+                const chunk_idx = self.relocation_free_cursor[idx];
                 if (self.takeFreedSlotFromChunkLocked(idx, chunk_idx)) |ptr| {
                     if (self.runtime_attribution_profiler) |profile|
                         profile.recordCellAllocation(bucket_sizes[idx], .relocation);
                     return @ptrCast(ptr);
-                };
-            for (0..target) |chunk_idx|
+                }
+                self.relocation_free_cursor[idx] += 1;
+            }
+            while (self.relocation_bump_cursor[idx] < target) {
+                const chunk_idx = self.relocation_bump_cursor[idx];
                 if (self.bumpFreshSlotInChunkLocked(idx, chunk_idx)) |ptr| {
                     if (self.runtime_attribution_profiler) |profile|
                         profile.recordCellAllocation(bucket_sizes[idx], .relocation);
                     return @ptrCast(ptr);
-                };
+                }
+                self.relocation_bump_cursor[idx] += 1;
+            }
             return null;
         }
         const ptr = self.takeFreedSlotLocked(idx) orelse self.bumpFreshSlotLocked(idx) orelse return null;
@@ -2693,6 +2713,7 @@ pub const GcCellBacking = struct {
         defer self.unlockBucket(idx);
         const ptr: [*]u8 = @ptrCast(allocation);
         std.debug.assert(self.freeOwnedSlotLocked(idx, ptr));
+        if (self.relocation_planning) self.relocation_free_cursor[idx] = 0;
     }
 
     /// Atomically replace one published owned slot with its already-reserved
@@ -2718,7 +2739,11 @@ pub const GcCellBacking = struct {
         self.setCellPublishedLocked(idx, old, false, no_realm);
         self.setCellPublishedLocked(idx, new, true, realm_id);
         std.debug.assert(self.freeOwnedSlotLocked(idx, old_ptr));
-        self.advanceStableIdentityEpoch();
+        if (self.relocation_planning) {
+            self.relocation_identity_epoch_dirty = true;
+        } else {
+            self.advanceStableIdentityEpoch();
+        }
     }
 
     fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {

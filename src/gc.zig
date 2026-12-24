@@ -2679,6 +2679,7 @@ pub fn traceGenerator(g: *vm.Generator, v: anytype) void {
     v.mark(g.env);
     for (g.exec.stack.items) |s| markValue(v, s);
     markValue(v, g.exec.acc);
+    for (g.exec.scratch) |s| markValue(v, s);
     for (g.exec.binding_references) |reference| switch (reference) {
         .environment => |environment| markManaged(v, environment),
         .with_object, .global_object => |object| v.mark(object),
@@ -2694,6 +2695,7 @@ pub fn traceGenerator(g: *vm.Generator, v: anytype) void {
         if (current.closure_environment) |environment| markManaged(v, environment);
         if (current.direct_eval_environment.load(.acquire)) |environment| markManaged(v, environment);
         if (current.direct_eval_parameter_environment.load(.acquire)) |environment| markManaged(v, environment);
+        traceFrameMappedParameters(current, v);
         var slots = current.liveSlots(g.exec.ownsFrame(current));
         while (slots.next()) |slot| markValue(v, slot.*);
     }
@@ -2717,6 +2719,7 @@ pub fn relocateGenerator(g: *vm.Generator, v: anytype) void {
     gc_relocation.rewriteRequiredSlot(v, Environment, &g.env);
     for (g.exec.stack.items) |*slot| gc_relocation.rewriteValueSlot(v, slot);
     gc_relocation.rewriteValueSlot(v, &g.exec.acc);
+    for (g.exec.scratch) |*slot| gc_relocation.rewriteValueSlot(v, slot);
     for (g.exec.binding_references) |*reference| switch (reference.*) {
         .environment => |*environment| gc_relocation.rewriteRequiredSlot(v, Environment, environment),
         .with_object, .global_object => |*object| gc_relocation.rewriteRequiredSlot(v, Object, object),
@@ -2731,6 +2734,7 @@ pub fn relocateGenerator(g: *vm.Generator, v: anytype) void {
         gc_relocation.rewriteOptionalSlot(v, Environment, &current.closure_environment);
         gc_relocation.rewriteAtomicOptionalSlot(v, Environment, &current.direct_eval_environment);
         gc_relocation.rewriteAtomicOptionalSlot(v, Environment, &current.direct_eval_parameter_environment);
+        relocateFrameMappedParameters(current, v);
         var slots = current.liveSlots(g.exec.ownsFrame(current));
         while (slots.next()) |slot| gc_relocation.rewriteValueSlot(v, slot);
     }
@@ -3617,6 +3621,7 @@ pub fn relocateInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
         if (frame.lazy_func) |*function| rewriteFunctionSlot(v, function);
         gc_relocation.rewriteOptionalSlot(v, Environment, &frame.lazy_env);
         gc_relocation.rewriteOptionalSlot(v, vm.Frame, &frame.lazy_vm_frame);
+        if (frame.lazy_vm_frame) |lazy_frame| relocateCapturedFrame(lazy_frame, v);
         if (frame.lazy_args_root == null)
             for (@constCast(frame.lazy_args)) |*argument|
                 gc_relocation.rewriteValueSlot(v, argument);
@@ -5737,6 +5742,14 @@ fn stableIdentityEpochThunk(raw: *anyopaque) u64 {
 pub fn setActiveHeap(h: ?*anyopaque) ?*anyopaque {
     const prev = active_heap;
     active_heap = h;
+    // Clear the TLS slab-range cache whenever the active heap changes so a
+    // recycled Heap address at the initial stable_identity_epoch cannot reuse
+    // stale chunk bounds from a destroyed Context.
+    stable_identity_range_heap = null;
+    stable_identity_range_epoch = 0;
+    stable_identity_range_start = 0;
+    stable_identity_range_end = 0;
+    stable_identity_range_slot_size = 0;
     if (h) |raw| {
         const heap: *Heap = @ptrCast(@alignCast(raw));
         installActiveRealm(heap, heap.ctx.context);
@@ -6639,4 +6652,51 @@ test "Promise job cached OOM value is a precise interpreter root and relocation 
     machine.out_of_memory_exception = Value.undef();
     heap.collect();
     try std.testing.expectEqual(baseline, heap.live_cells);
+}
+
+test "setActiveHeap clears TLS slab-range cache and generator trace/relocate visits scratch" {
+    stable_identity_range_heap = @ptrFromInt(0x1000);
+    stable_identity_range_epoch = 1;
+    stable_identity_range_start = 0x2000;
+    stable_identity_range_end = 0x3000;
+    stable_identity_range_slot_size = 64;
+    const prev = setActiveHeap(null);
+    defer _ = setActiveHeap(prev);
+    try std.testing.expectEqual(@as(?*anyopaque, null), stable_identity_range_heap);
+    try std.testing.expectEqual(@as(u64, 0), stable_identity_range_epoch);
+
+    var old_scratch_obj = Object{};
+    var new_scratch_obj = Object{};
+    var scratch = [_]Value{Value.obj(&old_scratch_obj)};
+    var env = Environment{ .arena = std.testing.allocator };
+    var chunk = bytecode.Chunk{};
+    var gen = vm.Generator{
+        .chunk = &chunk,
+        .env = &env,
+        .exec = .{ .scratch = &scratch },
+    };
+    const Visitor = struct {
+        saw_scratch: bool = false,
+        target: *Object,
+        pub fn mark(self: *@This(), cell: ?*anyopaque) void {
+            if (cell == @as(?*anyopaque, @ptrCast(self.target))) self.saw_scratch = true;
+        }
+        pub fn concurrent(_: *const @This()) bool {
+            return false;
+        }
+    };
+    var visitor = Visitor{ .target = &old_scratch_obj };
+    traceGenerator(&gen, &visitor);
+    try std.testing.expect(visitor.saw_scratch);
+
+    const Plan = struct {
+        old: *Object,
+        new: *Object,
+        pub fn resolve(self: *const @This(), old: *anyopaque) *anyopaque {
+            return if (old == @as(*anyopaque, @ptrCast(self.old))) self.new else old;
+        }
+    };
+    const plan = Plan{ .old = &old_scratch_obj, .new = &new_scratch_obj };
+    relocateGenerator(&gen, &plan);
+    try std.testing.expectEqual(&new_scratch_obj, gen.exec.scratch[0].asObj());
 }
