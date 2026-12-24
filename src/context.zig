@@ -4394,6 +4394,18 @@ pub const Context = struct {
     /// and `true` so `JSValueMakeUndefined`/`Null`/`Boolean` and primitive returns
     /// stop leaking a fresh `Boxed` into the group arena on every call.
     c_api_primitive_boxes: [4]?*anyopaque = .{ null, null, null, null },
+    /// The realm's one handle for its global object. Hosts keep it without
+    /// protecting it, so it lives as long as the context.
+    c_api_global_handle: ?*CApiHandleCell = null,
+    /// Handles created since the innermost open handle scope, newest first,
+    /// down through every enclosing scope. The GC roots them (see `HandleScope`
+    /// in c_api.zig). Held by the context whose arena owns the handles.
+    c_api_scoped_handles: ?*CApiHandleCell = null,
+    /// Handles unprotected inside a scope, recycled when the outermost closes.
+    c_api_released_handles: ?*CApiHandleCell = null,
+    /// Recycled handle storage.
+    c_api_free_handles: ?*CApiHandleCell = null,
+    c_api_handle_scope_depth: usize = 0,
     /// Public inspectability is opt-in. The opaque session list is owned by the
     /// C API; each live session retains this Context, so it is necessarily null
     /// before engine teardown.
@@ -4658,6 +4670,10 @@ pub const Context = struct {
     /// Bytes owned by heap-managed runtime StringCells. Static literals,
     /// arena-only strings, and intern-table storage are intentionally excluded.
     gc_string_bytes_live: usize = 0,
+    /// `payloadBytes` right after the last collection of either kind, and the
+    /// amount at which the next one must cover the whole heap.
+    gc_payload_after_collection: usize = 0,
+    gc_payload_full_threshold: usize = minimum_full_payload_bytes,
     /// Internal verification/accounting for GC-owned Promise reaction entries.
     /// Not an embedder API; tests use it to prove settlement/finalization frees
     /// reaction-list backing before teardown.
@@ -5115,6 +5131,11 @@ pub const Context = struct {
         value: *value.Value,
         encoded_value: ?*value.Value,
     };
+    /// The prefix of every C-API handle that the collector reads and rewrites.
+    pub const CApiHandleCell = struct {
+        value: value.Value,
+        next: ?*CApiHandleCell = null,
+    };
     pub const CApiHandle = struct {
         ref: *anyopaque,
         count: usize,
@@ -5348,6 +5369,18 @@ pub const Context = struct {
                 return;
             }
             return error.RealmBootstrapNotRegistered;
+        }
+
+        /// Whether JavaScript is on the stack in any realm of this heap. Its
+        /// native frames then hold cells that no registered root names, so only
+        /// a collection that scans the native stack may sweep.
+        pub fn isExecuting(self: *GcRealmRegistry) bool {
+            self.acquire();
+            defer self.release();
+            if (self.owner.hasActiveInterpreters()) return true;
+            inline for (.{ self.siblings.items, self.retiring.items, self.bootstrapping.items }) |realms|
+                for (realms) |realm| if (realm.hasActiveInterpreters()) return true;
+            return false;
         }
 
         /// Remove one stopped sibling from the root set. Dropping realm-owned
@@ -5872,7 +5905,7 @@ pub const Context = struct {
             errdefer {
                 const saved = gc_mod.setActiveContext(owner);
                 defer gc_mod.restoreActiveContext(saved);
-                owner.collectGarbage();
+                owner.collectGarbageForHost();
                 owner.gc_state.?.realms.releaseFailedBootstrap(self) catch {};
             }
         } else if (options.enable_gc) {
@@ -5964,7 +5997,10 @@ pub const Context = struct {
         tdz.* = .{};
         self.tdz_marker = tdz;
 
-        try interp.installGlobals(&self.env, self.root_shape);
+        // Realms of one VM share the well-known symbols, so that an iterable or
+        // tagged object keeps working in a realm other than its own.
+        const parent_symbol: ?*value.Object = if (shared_owner) |owner| owner.symbolNamespace() else null;
+        try interp.installGlobalsInner(&self.env, self.root_shape, parent_symbol);
         if (shared_owner) |owner| try self.shareSymbolRegistry(owner);
         if (engine_options.enable_wasm and options.wasm_spec_bit_exact)
             try wasm_api.installSpecHarness(&self.env, self.root_shape);
@@ -6039,11 +6075,13 @@ pub const Context = struct {
         return self;
     }
 
+    fn symbolNamespace(self: *Context) ?*value.Object {
+        const symbol = self.env.get("Symbol") orelse return null;
+        return if (symbol.isObject()) symbol.asObj() else null;
+    }
+
     fn shareSymbolRegistry(self: *Context, owner: *Context) !void {
-        const source_symbol = if (owner.env.get("Symbol")) |symbol|
-            if (symbol.isObject()) symbol.asObj() else return
-        else
-            return;
+        const source_symbol = owner.symbolNamespace() orelse return;
         const registry = source_symbol.getOwn("\x00registry") orelse create: {
             const saved = gc_mod.setActiveContext(owner);
             defer gc_mod.restoreActiveContext(saved);
@@ -6722,11 +6760,14 @@ pub const Context = struct {
         return @constCast(&self.teardown_stop).load(.acquire);
     }
 
-    fn preciseRealmIsQuiescent(self: *Context) bool {
+    fn hasActiveInterpreters(self: *Context) bool {
         self.lockActiveInterpreters();
-        const has_active_interpreters = self.active_interpreters.items.len != 0;
-        self.unlockActiveInterpreters();
-        if (has_active_interpreters) return false;
+        defer self.unlockActiveInterpreters();
+        return self.active_interpreters.items.len != 0;
+    }
+
+    fn preciseRealmIsQuiescent(self: *Context) bool {
+        if (self.hasActiveInterpreters()) return false;
         if (self.gil) |g| {
             g.lockApi();
             const has_live_thread_or_task = g.tasks_queued.load(.acquire) != 0 or
@@ -7090,30 +7131,38 @@ pub const Context = struct {
     /// makes the operation fail with `RealmCellsRemain`; the Context stays
     /// intact and callback-addressable so the caller can drop that edge and
     /// retry without use-after-free.
+    ///
+    /// While JavaScript runs on the shared heap this only unregisters the realm
+    /// and reports `RealmCellsRemain`; retry after an ordinary collection has
+    /// freed its cells.
     pub fn destroySharedPreciseRealm(self: *Context) !void {
-        _ = try self.destroySharedPreciseRealmInternal(false);
+        _ = try self.destroySharedPreciseRealmInternal(false, true);
+    }
+
+    /// Retry a retirement without collecting again on behalf of a realm that
+    /// was already unregistered when the last collection ran.
+    pub fn finishSharedPreciseRealm(self: *Context) !void {
+        _ = try self.destroySharedPreciseRealmInternal(false, false);
     }
 
     /// Retire an independently allocated precise sibling and return its owned
     /// zero-balance proof. Shared heap and executable mappings remain owned by
     /// the primary and never enter the sibling's teardown subtotal.
     pub fn destroySharedPreciseRealmWithMemoryInventory(self: *Context) !?MemoryTeardownSnapshot {
-        return self.destroySharedPreciseRealmInternal(true);
+        return self.destroySharedPreciseRealmInternal(true, true);
     }
 
     fn destroySharedPreciseRealmInternal(
         self: *Context,
         report_memory: bool,
+        collect_again: bool,
     ) !?MemoryTeardownSnapshot {
         self.assertOwnerThread();
         std.debug.assert(self.gc != null and self.gc_state != null and self.gil == null);
         std.debug.assert(self.shared_jit_owner != null);
         const state = self.gc_state.?;
         const owner = state.realms.owner;
-        self.lockActiveInterpreters();
-        const has_active_interpreters = self.active_interpreters.items.len != 0;
-        self.unlockActiveInterpreters();
-        if (has_active_interpreters) return error.RealmNotQuiescent;
+        if (self.hasActiveInterpreters()) return error.RealmNotQuiescent;
         for (self.js_threads.items) |record| if (!record.exited) return error.RealmNotQuiescent;
         self.teardown_stop.store(true, .release);
         agent.interruptWaiters();
@@ -7136,15 +7185,20 @@ pub const Context = struct {
         self.private_strong_roots.clearRetainingCapacity();
         self.c_api_handles.clearRetainingCapacity();
         self.c_api_handle_index.clearRetainingCapacity();
-        state.realms.retireQuiescent(self) catch |err| switch (err) {
+        var collect = collect_again;
+        if (state.realms.retireQuiescent(self)) {
+            collect = true;
+        } else |err| switch (err) {
             error.RealmNotRegistered => {
                 if (state.realms.realmForId(self.gc_realm_id) != self) return err;
             },
             else => return err,
-        };
-        const saved = gc_mod.setActiveContext(owner);
-        owner.collectGarbage();
-        gc_mod.restoreActiveContext(saved);
+        }
+        if (collect and !state.realms.isExecuting()) {
+            const saved = gc_mod.setActiveContext(owner);
+            defer gc_mod.restoreActiveContext(saved);
+            owner.collectGarbage();
+        }
         try state.realms.releaseRetired(self);
 
         self.gc = null;
@@ -9062,6 +9116,15 @@ pub const Context = struct {
         self.gc_requested.store(false, .monotonic);
     }
 
+    /// Full collection for a host that may be running beneath JavaScript, in a
+    /// native function: the values its callers hold are found on the stack.
+    pub fn collectGarbageForHost(self: *Context) void {
+        const state = self.gc_state orelse return self.collectGarbage();
+        if (!state.realms.isExecuting()) return self.collectGarbage();
+        if (self.hasRunningJsThreads() or self.holdsJitGcConductor()) return;
+        _ = state.realms.owner.collectForAllocationFailure(null);
+    }
+
     /// Explicit stop-the-world compaction for a fully quiescent, interpreter-
     /// free realm. Raw `Value`/cell pointers held outside the registered Context
     /// roots are not discoverable, so callers must use stable protected/private
@@ -9269,7 +9332,39 @@ pub const Context = struct {
         return result;
     }
 
+    /// The heap's own thresholds count cells, which are small and fixed in size.
+    /// A cell can own a string or buffer of any length, so bytes held outside
+    /// the heap need their own: a few large dead strings are worth collecting
+    /// long before their cells would fill a nursery.
+    const minimum_young_payload_bytes: usize = 16 * 1024 * 1024;
+    const minimum_full_payload_bytes: usize = 64 * 1024 * 1024;
+
+    fn payloadBytes(self: *const Context) usize {
+        return @atomicLoad(usize, &self.gc_string_bytes_live, .monotonic) +|
+            @atomicLoad(usize, &self.gc_array_buffer_bytes_live, .monotonic);
+    }
+
+    /// Growing with what survived keeps the cost proportional to allocation.
+    fn hasYoungPayloadPressure(self: *const Context) bool {
+        const grown = self.payloadBytes() -| self.gc_payload_after_collection;
+        return grown >= @max(minimum_young_payload_bytes, self.gc_payload_after_collection / 4);
+    }
+
+    fn hasFullPayloadPressure(self: *const Context) bool {
+        return self.payloadBytes() >= self.gc_payload_full_threshold;
+    }
+
+    fn noteYoungPayload(self: *Context) void {
+        self.gc_payload_after_collection = self.payloadBytes();
+    }
+
+    fn noteFullPayload(self: *Context) void {
+        self.noteYoungPayload();
+        self.gc_payload_full_threshold = @max(minimum_full_payload_bytes, self.gc_payload_after_collection *| 2);
+    }
+
     fn noteQuiescentFullCollection(self: *Context, h: *GcHeap) void {
+        self.noteFullPayload();
         const state = self.gc_state orelse return;
         state.quiescent_full_promoted_bytes = h.total_minor_promoted_bytes;
         state.quiescent_full_live_bytes = h.bytes_live;
@@ -9325,17 +9420,18 @@ pub const Context = struct {
         }
         var full_collection = false;
         const under_budget_pressure = shouldReleaseEmptyCellTails(self.heapBudgetStats(), .ordinary_collection);
-        if (h.shouldCollectOld() or self.hasQuiescentPromotionDebt(h) or under_budget_pressure) {
+        if (h.shouldCollectOld() or self.hasQuiescentPromotionDebt(h) or self.hasFullPayloadPressure() or under_budget_pressure) {
             vm.trimActivationPoolFrames(self.vm_activation_pool);
             h.collect();
             if (self.markWorkCollectionAborted(h)) return;
             self.noteQuiescentFullCollection(h);
             full_collection = true;
-        } else if (h.shouldCollectYoung()) {
+        } else if (h.shouldCollectYoung() or self.hasYoungPayloadPressure()) {
             vm.trimActivationPoolFrames(self.vm_activation_pool);
             const result = self.collectYoungAfterRootValidation(h);
             if (result.status == .unsupported) h.collectYoung();
             if (self.markWorkCollectionAborted(h)) return;
+            self.noteYoungPayload();
         } else {
             return;
         }
@@ -9404,6 +9500,7 @@ pub const Context = struct {
         defer self.gc_scan_native_stack = false;
         h.collect();
         if (self.markWorkCollectionAborted(h)) return false;
+        self.noteFullPayload();
         // The failed request may itself be larger than the ordinary headroom
         // threshold, so recovery gives up every eligible empty suffix.
         self.trimCollectedCellBacking(.allocation_failure);
@@ -9595,10 +9692,11 @@ pub const Context = struct {
             precise_root_amortization_bytes != 0 and
             h.young_bytes < precise_root_amortization_bytes and
             !force_young_collection;
-        if (below_precise_amortization) return false;
+        const payload_pressure = self.hasYoungPayloadPressure();
+        if (below_precise_amortization and !payload_pressure) return false;
         const precise_cache_batch =
             precise_roots and !h.parallel and h.young_bytes >= precise_gc_nursery_threshold_bytes;
-        if (!h.shouldCollectYoung() and !precise_cache_batch) return false;
+        if (!h.shouldCollectYoung() and !precise_cache_batch and !payload_pressure) return false;
         self.gc_scan_native_stack = !precise_roots;
         defer self.gc_scan_native_stack = false;
         self.gc_scan_parked_stacks = !precise_roots;
@@ -9612,7 +9710,7 @@ pub const Context = struct {
         const elapsed = parallelGcNowNs() -| started_ns;
         _ = self.gc_minor_pause_ns_total.fetchAdd(elapsed, .monotonic);
         self.recordParallelGcMax(&self.gc_minor_pause_ns_max, elapsed);
-        _ = self.markWorkCollectionAborted(h);
+        if (!self.markWorkCollectionAborted(h)) self.noteYoungPayload();
         return true;
     }
 
@@ -9951,7 +10049,8 @@ pub const Context = struct {
         if (self.gc_concurrent) {
             if (h.concurrent.load(.acquire)) {
                 _ = self.finishConcurrentGCIfActive();
-            } else if (h.shouldCollectOld()) {
+                self.noteFullPayload();
+            } else if (h.shouldCollectOld() or self.hasFullPayloadPressure()) {
                 self.beginConcurrentEnvironmentTrace();
                 self.gc_scan_native_stack = true;
                 h.beginConcurrentMark();
@@ -9978,9 +10077,9 @@ pub const Context = struct {
             // cycle (re-scan roots under the GIL, then sweep).
             if (h.markStep(mark_budget)) {
                 h.finishMarking();
-                _ = self.markWorkCollectionAborted(h);
+                if (!self.markWorkCollectionAborted(h)) self.noteFullPayload();
             }
-        } else if (h.shouldCollectOld()) {
+        } else if (h.shouldCollectOld() or self.hasFullPayloadPressure()) {
             // Begin an incremental cycle: snapshot roots, then let the mutator
             // run between safepoints with the barrier shading its stores.
             h.startMarking();
@@ -27877,6 +27976,8 @@ test "GC compaction preserves quiescent pointer-free baseline JIT tiers" {
 
 test "GC checkpoints below a built-in leave cells in place" {
     if (!jit.supported or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    interp.relocate_below_untracked_frames_for_testing = false;
+    defer interp.relocate_below_untracked_frames_for_testing = true;
 
     const ctx = try Context.createWith(std.testing.allocator, .{
         .enable_gc = true,
@@ -27924,6 +28025,14 @@ test "GC checkpoints below a built-in leave cells in place" {
 }
 
 test "for-of and iterator closing survive collections in user code" {
+    defer interp.relocate_below_untracked_frames_for_testing = true;
+    for ([_]bool{ true, false }) |relocate| {
+        interp.relocate_below_untracked_frames_for_testing = relocate;
+        try expectIteratorsSurviveCollections();
+    }
+}
+
+fn expectIteratorsSurviveCollections() !void {
     const ctx = try Context.createWith(std.testing.allocator, .{ .enable_gc = true, .enable_jit = true });
     defer ctx.destroy();
     ctx.gc.?.nursery_threshold_bytes = 1;
@@ -48700,6 +48809,25 @@ test "enable_gc: a collection re-entered from a finalizer is declined, not deadl
     try std.testing.expect(!ctx.holdsJitGcConductor());
     ctx.collectGarbage();
     try std.testing.expect(!ctx.holdsJitGcConductor());
+}
+
+test "GC: large strings and buffers are collected while a script runs" {
+    if (!stack_scan.supported) return error.SkipZigTest;
+    const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{ .enable_gc = true });
+    defer ctx.destroy();
+    _ = try ctx.evaluate("globalThis.kept = 'k'.repeat(1 << 20) + '!';");
+    // Each loop makes 256 MiB of garbage behind a few thousand small cells.
+    const loops = [_][]const u8{
+        "for (let i = 0; i < 256; i++) { const s = kept + i; if (s.length < 5) throw 1; for (let j = 0; j < 100; j++); }",
+        "for (let i = 0; i < 256; i++) { const b = new Uint8Array(1 << 20); b[i] = 1; for (let j = 0; j < 100; j++); }",
+    };
+    for (loops) |loop| {
+        const before = ctx.payloadBytes();
+        _ = try ctx.evaluate(loop);
+        try std.testing.expect(ctx.payloadBytes() -| before < 128 * 1024 * 1024);
+    }
+    const kept = try ctx.evaluate("kept.length === (1 << 20) + 1 && kept.endsWith('k!')");
+    try std.testing.expect(kept.asBool());
 }
 
 test "enable_gc: runtime StringCells are traced and finalized" {

@@ -164,6 +164,7 @@
     "ZJSGlobalContextCreateThreaded", "ZJSGlobalContextCreateGarbageCollected",
     "ZJSContextRequestGarbageCompaction", "ZJSContextCompactGarbage",
     "ZJSValueProtect", "ZJSValueUnprotect",
+    "ZJSHandleScopeOpen", "ZJSHandleScopeClose",
     "ZJSValueIsPromise", "ZJSValueIsProxy",
     "ZJSValueGetBrand", "ZJSPromiseGetState", "ZJSProxyGetDetails", "ZJSIteratorPreview",
     "ZJSBlobCopyBytes",

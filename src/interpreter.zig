@@ -3712,6 +3712,11 @@ pub const OperandRoots = struct {
     values: []Value,
 };
 
+/// Unit tests relocate cells below built-ins and tree-walked frames, because
+/// that is what proves the paths which root everything they hold. Released
+/// engines never do; a test of that rule clears this for its duration.
+pub var relocate_below_untracked_frames_for_testing: bool = builtin.is_test;
+
 /// The state a built-in call replaces: the enclosing built-in and its
 /// `new.target`. The callee can run user code, and a native loop checkpoint
 /// inside it may relocate both cells, so they are restored from rooted slots.
@@ -14269,6 +14274,14 @@ pub const Interpreter = struct {
         }
     };
 
+    /// Whether every frame suspended below the calling checkpoint publishes its
+    /// managed values. Built-ins, host callbacks and tree-walked bodies are not
+    /// all proven to, so outside unit tests any of them pins the heap.
+    pub fn framesBelowMayRelocate(self: *const Interpreter) bool {
+        if (self.gc_untracked_frames == 0) return true;
+        return builtin.is_test and relocate_below_untracked_frames_for_testing;
+    }
+
     /// Declare the calling compiled-code checkpoint precise and movable for the
     /// duration of one safepoint. The declaration covers the whole native stack,
     /// so it is withheld while an untracked frame is suspended below.
@@ -14278,7 +14291,7 @@ pub const Interpreter = struct {
             .precise = self.gc_precise_safepoint,
             .moving = self.gc_moving_safepoint,
         };
-        const tracked = self.gc_untracked_frames == 0;
+        const tracked = self.framesBelowMayRelocate();
         self.gc_precise_safepoint = tracked;
         self.gc_moving_safepoint = tracked;
         return saved;

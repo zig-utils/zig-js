@@ -77,6 +77,14 @@ JS_EXPORT bool ZJSProxyGetDetails(JSContextRef ctx, JSValueRef value, JSValueRef
 JS_EXPORT JSValueRef ZJSIteratorPreview(JSContextRef ctx, JSValueRef value, bool* isKeyValue, JSValueRef* exception);
 JS_EXPORT JSValueRef ZJSBlobCopyBytes(JSContextRef ctx, JSValueRef value, JSValueRef* exception);
 
+/* A JSValueRef is valid until the native function that created it returns, and
+ * beyond that while it is protected; the storage of others is then reused. Refs
+ * a host creates outside any native function last as long as the context, unless
+ * it opens a scope around the work: closing the scope ends them. Scopes nest.
+ * Open returns NULL when the context has no scopes; closing NULL does nothing. */
+JS_EXPORT void* ZJSHandleScopeOpen(JSContextRef ctx);
+JS_EXPORT void ZJSHandleScopeClose(JSContextRef ctx, void* scope);
+
 /* Standalone precise-GC context and explicit quiescent compaction. The current
  * pointer-free baseline JIT may remain enabled; live native frames fail closed. */
 JS_EXPORT JSGlobalContextRef ZJSGlobalContextCreateGarbageCollected(bool enableJIT);

@@ -713,6 +713,9 @@ const Boxed = struct {
     /// Keep `value` first: the GC root scanner treats a protected `*Boxed` as
     /// a `*Value` when tracing C-API handles.
     value: Value,
+    /// Keep `next` second, matching `Context.CApiHandleCell`: links the handle
+    /// into the scoped, released or free list its `lifetime` names.
+    next: ?*Context.CApiHandleCell = null,
     /// Realm whose intrinsics, globals, callbacks, and side storage give this
     /// value its observable semantics. Private VM cells can outlive this realm
     /// while explicitly protected, so its Context remains in the precise
@@ -723,7 +726,21 @@ const Boxed = struct {
     /// until that context is released. Private values and exception cells use
     /// the hidden precise heap owner instead.
     storage_owner: *Context,
-    private_kind: enum(u8) { value, exception, structure } = .value,
+    private_kind: enum(u8) { value, exception, structure, recycled } = .value,
+    lifetime: enum(u8) {
+        /// Lives as long as its context.
+        persistent,
+        /// Lives until the scope it was created in closes.
+        scoped,
+        /// Created in a scope and kept past it by a protect.
+        kept,
+        /// Unprotected since; recycled when the outermost scope closes.
+        released,
+        /// Not a handle: where a scope starts in the scoped list.
+        scope_marker,
+    } = .persistent,
+    /// Listed in `c_api_handles` of `storage_owner`.
+    protected: bool = false,
     exception_encoded: EncodedValue = .empty,
     /// Creating realm for an exception or its exact value projection. The
     /// group keeps this Context record retired-but-live while either alias is
@@ -731,7 +748,112 @@ const Boxed = struct {
     /// native pointer.
     exception_realm: ?*Context = null,
     structure: ?*PrivateStructure = null,
+
+    comptime {
+        std.debug.assert(@offsetOf(Boxed, "value") == @offsetOf(Context.CApiHandleCell, "value"));
+        std.debug.assert(@offsetOf(Boxed, "next") == @offsetOf(Context.CApiHandleCell, "next"));
+    }
+
+    fn cell(self: *Boxed) *Context.CApiHandleCell {
+        return @ptrCast(self);
+    }
+
+    fn fromCell(handle: *Context.CApiHandleCell) *Boxed {
+        return @ptrCast(@alignCast(handle));
+    }
 };
+
+/// Bounds the lifetime of the handles a native function creates.
+///
+/// A `JSValueRef` is valid until the native call it was made in returns, or for
+/// as long as it is protected. Every entry into host code opens a scope, so its
+/// handles are GC roots while it runs and their storage is reused afterwards.
+/// Handles made outside any scope live as long as the context.
+///
+/// Only single-mutator precise contexts have scopes: arena contexts do not
+/// record protection, and threaded ones have no single innermost native call.
+const HandleScope = struct {
+    owner: ?*Context,
+    marker: *Boxed = undefined,
+
+    fn enter(context: *Context) error{OutOfMemory}!HandleScope {
+        const owner = handleStorageOwner(context);
+        if (!supports(context) or !supports(owner)) return .{ .owner = null };
+        const marker = try allocateHandle(owner);
+        marker.* = .{
+            .value = Value.undef(),
+            .owner = owner,
+            .storage_owner = owner,
+            .lifetime = .scope_marker,
+            .next = owner.c_api_scoped_handles,
+        };
+        owner.c_api_scoped_handles = marker.cell();
+        owner.c_api_handle_scope_depth += 1;
+        return .{ .owner = owner, .marker = marker };
+    }
+
+    fn supports(context: *const Context) bool {
+        return context.gc != null and context.gil == null and !context.parallel_js;
+    }
+
+    fn leave(self: HandleScope) void {
+        const owner = self.owner orelse return;
+        while (owner.c_api_scoped_handles) |head| {
+            const boxed = Boxed.fromCell(head);
+            owner.c_api_scoped_handles = head.next;
+            const is_marker = boxed.lifetime == .scope_marker;
+            if (is_marker) owner.c_api_handle_scope_depth -= 1;
+            retireHandle(owner, boxed);
+            if (boxed == self.marker) break;
+        }
+        if (owner.c_api_handle_scope_depth != 0) return;
+        while (owner.c_api_released_handles) |head| {
+            owner.c_api_released_handles = head.next;
+            retireHandle(owner, Boxed.fromCell(head));
+        }
+        // A realm released while a handle still reached into it can go now.
+        const group: *CContextGroup = @ptrCast(@alignCast(owner.c_api_group orelse return));
+        if (!group.retirement_awaits_handle_scope) return;
+        group.retirement_awaits_handle_scope = false;
+        _ = group.drainRetiringPreciseContexts(.stale);
+    }
+
+    /// Reuse a handle no list holds any more, unless something still names it.
+    fn retireHandle(owner: *Context, boxed: *Boxed) void {
+        boxed.next = null;
+        if (boxed.protected) {
+            boxed.lifetime = .kept;
+            return;
+        }
+        // The projection of a VM exception, which outlives the native call.
+        if (boxed.exception_realm != null) {
+            boxed.lifetime = .persistent;
+            return;
+        }
+        // Stale references fail validation until the storage is reused.
+        boxed.* = .{
+            .value = Value.undef(),
+            .owner = owner,
+            .storage_owner = owner,
+            .private_kind = .recycled,
+            .next = owner.c_api_free_handles,
+        };
+        owner.c_api_free_handles = boxed.cell();
+    }
+};
+
+/// The context whose arena holds the handles of `context`.
+fn handleStorageOwner(context: *Context) *Context {
+    const opaque_group = context.c_api_group orelse return context;
+    const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
+    return group.primary;
+}
+
+fn allocateHandle(owner: *Context) error{OutOfMemory}!*Boxed {
+    const head = owner.c_api_free_handles orelse return owner.arena().create(Boxed);
+    owner.c_api_free_handles = head.next;
+    return Boxed.fromCell(head);
+}
 
 /// VM/realm-affine analogue of JSC::Structure for Bun's SQL row fast path.
 /// The immutable Shape is the engine-native hidden class; `names` is retained
@@ -1350,6 +1472,10 @@ const CContextGroup = struct {
     /// private EncodedJSValue). They are no longer callable or root-producing;
     /// later collection boundaries retry their physical teardown.
     retiring_precise_contexts: std.ArrayListUnmanaged(*Context) = .empty,
+    /// A realm was released inside a handle scope, whose handles may be what
+    /// keeps it: retry when the outermost scope closes.
+    retirement_awaits_handle_scope: bool = false,
+    retired_since_collection: u8 = 0,
     /// Private EncodedJSValue boundaries expose the engine cell address, so
     /// publishing the same object twice must return the same encoded handle.
     /// Keep one canonical Boxed cell per VM-owned object across sibling realms.
@@ -1458,7 +1584,7 @@ const CContextGroup = struct {
             self.destroy();
             return;
         }
-        if (self.retiring_precise_contexts.items.len != 0 and self.drainRetiringPreciseContexts()) return;
+        if (self.retiring_precise_contexts.items.len != 0 and self.drainRetiringPreciseContexts(.stale)) return;
         _ = self.drainIfOwnedOnlyByRetiringRealms();
     }
 
@@ -1494,7 +1620,7 @@ const CContextGroup = struct {
         self.primary.private_pending_exception_root = null;
         self.primary.private_termination_exception_root = null;
         self.primary.realmUnlock();
-        return self.drainRetiringPreciseContexts();
+        return self.drainRetiringPreciseContexts(.stale);
     }
 
     fn usesPreciseHeap(self: *const CContextGroup) bool {
@@ -1595,7 +1721,11 @@ const CContextGroup = struct {
     /// Retry physically releasing precise realms that have already lost every
     /// callable Context reference. Returns true if the final realm reference
     /// destroyed the group; callers must not touch `self` afterwards.
-    fn drainRetiringPreciseContexts(self: *CContextGroup) bool {
+    ///
+    /// `.stale` collects first, once for the whole list; `.collected` relies on
+    /// the collection that has just run, or on a later one.
+    fn drainRetiringPreciseContexts(self: *CContextGroup, heap: enum { stale, collected }) bool {
+        var collected = heap == .collected;
         var index: usize = 0;
         while (index < self.retiring_precise_contexts.items.len) {
             const context = self.retiring_precise_contexts.items[index];
@@ -1603,7 +1733,9 @@ const CContextGroup = struct {
                 index += 1;
                 continue;
             }
-            context.destroySharedPreciseRealm() catch |err| switch (err) {
+            const attempt = if (collected) context.finishSharedPreciseRealm() else context.destroySharedPreciseRealm();
+            collected = true;
+            attempt catch |err| switch (err) {
                 error.RealmCellsRemain, error.RealmNotQuiescent => {
                     self.reconcilePrivateObjectBoxes();
                     index += 1;
@@ -1625,6 +1757,22 @@ const CContextGroup = struct {
         return false;
     }
 
+    /// Contexts released while JavaScript runs wait for a collection to free
+    /// their cells. Their other storage does not count toward the collection
+    /// threshold, so collect before too many of them accumulate. A request
+    /// would not do: a loop of native calls may not reach a checkpoint.
+    fn collectRetiredBelowJavaScript(self: *CContextGroup) void {
+        if (!self.primary.gc_state.?.realms.isExecuting()) return;
+        self.retired_since_collection += 1;
+        if (self.retired_since_collection < 8) return;
+        self.retired_since_collection = 0;
+        if (self.gc_defer_depth.load(.acquire) != 0) return privateQueueCollection(self);
+        self.primary.collectGarbageForHost();
+        self.reconcilePrivateObjectBoxes();
+        // The running context holds a group reference, so this is not the last.
+        _ = self.drainRetiringPreciseContexts(.collected);
+    }
+
     /// Consume one precise realm's group ownership when its last public
     /// Context retain is released. A VM-wide protected value may keep the
     /// realm's cells alive; in that case the inert Context remains only as a
@@ -1632,6 +1780,7 @@ const CContextGroup = struct {
     fn retirePreciseContext(self: *CContextGroup, context: *Context) void {
         std.debug.assert(self.usesPreciseHeap());
         if (!self.removeContext(context)) return;
+        if (self.primary.c_api_handle_scope_depth != 0) self.retirement_awaits_handle_scope = true;
         std.debug.assert(self.retiring_precise_contexts.items.len < self.retiring_precise_contexts.capacity);
         if (self.exceptionRetainsRealm(context)) {
             self.retiring_precise_contexts.appendAssumeCapacity(context);
@@ -1641,6 +1790,7 @@ const CContextGroup = struct {
             error.RealmCellsRemain, error.RealmNotQuiescent => {
                 self.reconcilePrivateObjectBoxes();
                 self.retiring_precise_contexts.appendAssumeCapacity(context);
+                self.collectRetiredBelowJavaScript();
                 _ = self.drainIfOwnedOnlyByRetiringRealms();
                 return;
             },
@@ -1871,7 +2021,7 @@ fn privateBuildHeapSnapshotGraph(group: *CContextGroup, allocator: std.mem.Alloc
     // GCDebugging snapshots are taken after a full collection. Arena VMs have
     // VM-lifetime storage, but use the same semantic root walk and weak-edge
     // policy, so their graph still contains exactly the strongly reachable set.
-    if (group.primary.gc != null) group.primary.collectGarbage();
+    if (group.primary.gc != null) group.primary.collectGarbageForHost();
     var visitor = ReachabilityVisitor{ .allocator = allocator };
     errdefer visitor.deinit();
     var primary_binding = gc_mod.Binding{ .context = group.primary };
@@ -2890,10 +3040,10 @@ fn attachClassToExistingObject(ctx: JSContextRef, c: *Context, obj: *Object, cla
         owner.finishOnce();
         return false;
     };
-    const object_ref = box(c, Value.obj(obj)) orelse {
+    const object_ref: JSObjectRef = @ptrCast(boxPersistent(c, Value.obj(obj)) orelse {
         owner.finishOnce();
         return false;
-    };
+    });
     owner.object_ref = object_ref;
     const protected = valueProtect(ctx, object_ref);
     defer {
@@ -2939,6 +3089,8 @@ fn cApiConstructorConstruct(
         return error.Throw;
     };
     if (data.callback) |callback| {
+        const scope = try HandleScope.enter(data.context);
+        defer scope.leave();
         var stack_args: [16]JSValueRef = undefined;
         const js_args: []JSValueRef = if (args.len <= stack_args.len)
             stack_args[0..args.len]
@@ -3047,6 +3199,8 @@ fn callHasPropertyCallback(
     key: []const u8,
     callback: *const fn (JSContextRef, JSObjectRef, JSStringRef) callconv(.c) bool,
 ) value.HostError!bool {
+    const scope = try HandleScope.enter(target.context);
+    defer scope.leave();
     const property_name = try callbackPropertyName(key);
     defer JSStringRelease(property_name);
     return callback(@ptrCast(target.context), target.object_ref, property_name);
@@ -3058,6 +3212,8 @@ fn callGetPropertyCallback(
     key: []const u8,
     callback: *const fn (JSContextRef, JSObjectRef, JSStringRef, ExceptionRef) callconv(.c) JSValueRef,
 ) value.HostError!?Value {
+    const scope = try HandleScope.enter(target.context);
+    defer scope.leave();
     const property_name = try callbackPropertyName(key);
     defer JSStringRelease(property_name);
     var exception: JSValueRef = null;
@@ -3077,6 +3233,8 @@ fn callSetPropertyCallback(
     new_value: Value,
     callback: *const fn (JSContextRef, JSObjectRef, JSStringRef, JSValueRef, ExceptionRef) callconv(.c) bool,
 ) value.HostError!bool {
+    const scope = try HandleScope.enter(target.context);
+    defer scope.leave();
     const property_name = try callbackPropertyName(key);
     defer JSStringRelease(property_name);
     var exception: JSValueRef = null;
@@ -3197,6 +3355,8 @@ fn classDelete(
     var class: ?*CClass = target.class;
     while (class) |item| : (class = item.parent) {
         if (item.definition.delete_property) |callback| {
+            const scope = try HandleScope.enter(target.context);
+            defer scope.leave();
             const property_name = try callbackPropertyName(key);
             defer JSStringRelease(property_name);
             var exception: JSValueRef = null;
@@ -3250,6 +3410,8 @@ fn classOwnKeys(
     var class: ?*CClass = target.class;
     while (class) |item| : (class = item.parent) {
         if (item.definition.get_property_names) |callback| {
+            const scope = try HandleScope.enter(target.context);
+            defer scope.leave();
             callback(@ptrCast(target.context), target.object_ref, @ptrCast(&accumulator));
             if (accumulator.failed) return error.OutOfMemory;
         }
@@ -3295,6 +3457,8 @@ fn classCall(
     var class: ?*CClass = target.class;
     while (class) |item| : (class = item.parent) {
         const callback = item.definition.call_as_function orelse continue;
+        const scope = try HandleScope.enter(target.context);
+        defer scope.leave();
         var stack_args: [16]JSValueRef = undefined;
         const js_args: []JSValueRef = if (args.len <= stack_args.len)
             stack_args[0..args.len]
@@ -3350,6 +3514,8 @@ fn classConstruct(
     var class: ?*CClass = target.class;
     while (class) |item| : (class = item.parent) {
         const callback = item.definition.call_as_constructor orelse continue;
+        const scope = try HandleScope.enter(target.context);
+        defer scope.leave();
         var stack_args: [16]JSValueRef = undefined;
         const js_args: []JSValueRef = if (args.len <= stack_args.len)
             stack_args[0..args.len]
@@ -3402,6 +3568,8 @@ fn classHasInstance(
     var class: ?*CClass = target.class;
     while (class) |item| : (class = item.parent) {
         const callback = item.definition.has_instance orelse continue;
+        const scope = try HandleScope.enter(target.context);
+        defer scope.leave();
         var exception: JSValueRef = null;
         const candidate_ref = box(target.context, candidate) orelse return error.OutOfMemory;
         const result = callback(
@@ -3426,6 +3594,8 @@ fn classConvert(
     var class: ?*CClass = target.class;
     while (class) |item| : (class = item.parent) {
         const callback = item.definition.convert_to_type orelse continue;
+        const scope = try HandleScope.enter(target.context);
+        defer scope.leave();
         var exception: JSValueRef = null;
         const result = callback(
             @ptrCast(target.context),
@@ -3533,20 +3703,30 @@ fn primitiveSingletonSlot(v: Value) ?usize {
     };
 }
 
-fn boxFresh(ctx: *Context, v: Value) ?*Boxed {
-    const native_owner = if (ctx.c_api_group) |opaque_group| blk: {
-        const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
-        break :blk group.primary;
-    } else ctx;
-    const b = native_owner.arena().create(Boxed) catch return null;
+/// A handle that lives as long as the context: for one that an object, a cache
+/// or the VM itself keeps.
+fn boxPersistent(ctx: *Context, v: Value) ?*Boxed {
+    const b = allocateHandle(handleStorageOwner(ctx)) catch return null;
     b.* = .{ .value = v, .owner = ctx, .storage_owner = ctx };
+    return b;
+}
+
+/// A new handle in the innermost open scope, if any.
+fn boxFresh(ctx: *Context, v: Value) ?*Boxed {
+    const b = boxPersistent(ctx, v) orelse return null;
+    const native_owner = handleStorageOwner(ctx);
+    if (native_owner.c_api_handle_scope_depth != 0) {
+        b.lifetime = .scoped;
+        b.next = native_owner.c_api_scoped_handles;
+        native_owner.c_api_scoped_handles = b.cell();
+    }
     return b;
 }
 
 fn box(ctx: *Context, v: Value) JSValueRef {
     if (primitiveSingletonSlot(v)) |slot| {
         if (ctx.c_api_primitive_boxes[slot]) |cached| return cached;
-        const b = boxFresh(ctx, v) orelse return null;
+        const b = boxPersistent(ctx, v) orelse return null;
         const ptr: *anyopaque = @ptrCast(b);
         ctx.c_api_primitive_boxes[slot] = ptr;
         return ptr;
@@ -3556,7 +3736,7 @@ fn box(ctx: *Context, v: Value) JSValueRef {
 
 fn initializeCApiOomHandle(ctx: *Context) !void {
     if (ctx.c_api_oom_handle != null) return;
-    ctx.c_api_oom_handle = @ptrCast(@constCast(box(ctx, Value.staticStr("OutOfMemory")) orelse return error.OutOfMemory));
+    ctx.c_api_oom_handle = @ptrCast(boxPersistent(ctx, Value.staticStr("OutOfMemory")) orelse return error.OutOfMemory);
 }
 
 fn cApiOomHandle(ctx: *Context) JSValueRef {
@@ -3700,7 +3880,7 @@ fn privateEncodedFromValue(context: *Context, internal: Value) EncodedValue {
         },
         .object => object: {
             const opaque_group = context.c_api_group orelse
-                break :object privateEncodedFromRef(box(context, internal));
+                break :object privateEncodedFromRef(@ptrCast(boxPersistent(context, internal)));
             const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
             const object_ptr = internal.asObj();
             const object_key = @intFromPtr(object_ptr);
@@ -3785,7 +3965,8 @@ fn privateRefFromEncoded(global: JSContextRef, encoded: EncodedValue) JSValueRef
         const boxed = privateBoxedFrom(encoded) orelse return null;
         return @ptrCast(boxed);
     } else |_| {}
-    return box(context, internal);
+    if (primitiveSingletonSlot(internal) != null) return box(context, internal);
+    return @ptrCast(boxPersistent(context, internal));
 }
 
 fn privateValueFrom(global: JSContextRef, encoded: EncodedValue) ?Value {
@@ -9756,7 +9937,7 @@ export fn Bun__CommonStringsForZig__toJS(kind: PrivateCommonString, global: JSCo
     const slot = &group.common_strings[index];
     if (slot.*) |boxed| return privateEncodedFromRef(@ptrCast(boxed));
     const projected = privateCommonStringValue(kind) orelse return .empty;
-    const boxed: *Boxed = @ptrCast(@alignCast(box(group.primary, projected) orelse return .empty));
+    const boxed: *Boxed = boxPersistent(group.primary, projected) orelse return .empty;
     slot.* = boxed;
     return privateEncodedFromRef(@ptrCast(boxed));
 }
@@ -9774,8 +9955,7 @@ export fn JSC__jsTypeStringForValue(
     const slot = &group.typeof_strings[index];
     if (slot.*) |boxed| return @ptrCast(boxed);
 
-    const handle = box(group.primary, privateTypeofStringValue(index)) orelse return null;
-    const boxed: *Boxed = @ptrCast(@alignCast(handle));
+    const boxed = boxPersistent(group.primary, privateTypeofStringValue(index)) orelse return null;
     slot.* = boxed;
     return @ptrCast(boxed);
 }
@@ -10582,7 +10762,7 @@ fn privateNoSideEffectStaticString(
         .object => Value.str("[object Object]"),
     };
     _ = context;
-    const created: *Boxed = @ptrCast(@alignCast(box(group.primary, projected) orelse return .empty));
+    const created: *Boxed = boxPersistent(group.primary, projected) orelse return .empty;
     slot.* = created;
     return privateEncodedFromRef(@ptrCast(created));
 }
@@ -15113,6 +15293,8 @@ export fn ZJSContextCollectGarbage(ctx: JSContextRef) callconv(.c) bool {
     if (!context.collectForAllocationFailure(machine)) return false;
     if (group) |owner| {
         if (owner.collection_epoch != std.math.maxInt(u64)) owner.collection_epoch += 1;
+        owner.reconcilePrivateObjectBoxes();
+        _ = owner.drainRetiringPreciseContexts(.collected);
     }
     return true;
 }
@@ -16513,7 +16695,7 @@ fn privateRunFullCollection(group: *CContextGroup) usize {
         return 0;
     }
     group.async_gc_requested.store(false, .release);
-    group.primary.collectGarbage();
+    group.primary.collectGarbageForHost();
     if (group.collection_epoch != std.math.maxInt(u64)) group.collection_epoch += 1;
     const accounting = group.primary.runtimeHeapAccounting();
     return accounting.last_full_collection_bytes;
@@ -17814,8 +17996,8 @@ export fn JSContextGroupRelease(group_ref: JSContextGroupRef) callconv(.c) void 
 
 export fn JSGarbageCollect(ctx: JSContextRef) callconv(.c) void {
     // Real precise mark-sweep when the context has the GC enabled; a no-op on
-    // the default arena engine. Sound here because the C-API entry point is a
-    // quiescent point (no JS executing); embedder-held `JSValueRef`s that must
+    // the default arena engine. Below a native function the JavaScript that
+    // called it is found on the stack; embedder-held `JSValueRef`s that must
     // survive this call are rooted by JSValueProtect's counted handle table.
     const c = ctxFrom(ctx) orelse return;
     if (c.c_api_group) |opaque_group| {
@@ -17827,12 +18009,12 @@ export fn JSGarbageCollect(ctx: JSContextRef) callconv(.c) void {
         if (group.collection_epoch != std.math.maxInt(u64))
             group.collection_epoch += 1;
     }
-    c.collectGarbage();
+    c.collectGarbageForHost();
     if (c.c_api_group) |opaque_group| {
         const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
         if (group.usesPreciseHeap()) {
             group.reconcilePrivateObjectBoxes();
-            _ = group.drainRetiringPreciseContexts();
+            _ = group.drainRetiringPreciseContexts(.collected);
         }
     }
 }
@@ -17915,6 +18097,8 @@ export fn JSGlobalContextCreateInGroup(group_ref: JSContextGroupRef, global_clas
         if (created_group) JSContextGroupRelease(effective_ref);
         return null;
     };
+    // The group is retained above, so this cannot release its last reference.
+    if (group.usesPreciseHeap()) _ = group.drainRetiringPreciseContexts(.collected);
     if (group.usesPreciseHeap()) group.retiring_precise_contexts.ensureTotalCapacity(
         gpa,
         group.retiring_precise_contexts.items.len + group.contexts.items.len + 1,
@@ -17935,14 +18119,18 @@ export fn JSGlobalContextCreateInGroup(group_ref: JSContextGroupRef, global_clas
             if (created_group) JSContextGroupRelease(effective_ref);
             return null;
         };
-    const destroy_created = struct {
-        fn run(context: *Context, precise: bool) void {
-            if (precise) {
-                context.destroySharedPreciseRealm() catch @panic("failed to roll back unpublished precise realm");
+    const abandon_created = struct {
+        fn run(owner: *CContextGroup, context: *Context) void {
+            if (owner.usesPreciseHeap()) {
+                context.destroySharedPreciseRealm() catch {
+                    // Its group reference is dropped once its cells are gone.
+                    owner.retiring_precise_contexts.appendAssumeCapacity(context);
+                    return;
+                };
             } else context.destroySharedArenaRealm();
+            owner.releaseHostReference();
         }
     }.run;
-    const precise = group.usesPreciseHeap();
     ctx.c_api_group = @ptrCast(group);
     if (group.cpu_profiler.running.load(.acquire)) {
         ctx.profile_statement_ctx = group;
@@ -17953,14 +18141,12 @@ export fn JSGlobalContextCreateInGroup(group_ref: JSContextGroupRef, global_clas
     ctx.shell_timeout_check_flag = &group.need_shell_timeout_check;
     ctx.termination_request_flag = &group.termination_requested;
     if (!privateApplyProcessGlobals(ctx, group.process_options)) {
-        destroy_created(ctx, precise);
-        group.releaseHostReference();
+        abandon_created(group, ctx);
         if (created_group) JSContextGroupRelease(effective_ref);
         return null;
     }
     initializeCApiOomHandle(ctx) catch {
-        destroy_created(ctx, precise);
-        group.releaseHostReference();
+        abandon_created(group, ctx);
         if (created_group) JSContextGroupRelease(effective_ref);
         return null;
     };
@@ -17968,14 +18154,12 @@ export fn JSGlobalContextCreateInGroup(group_ref: JSContextGroupRef, global_clas
     const ctx_ref: JSContextRef = @ptrCast(ctx);
     if (global_class != null) {
         const class = classFrom(global_class) orelse {
-            destroy_created(ctx, precise);
-            group.releaseHostReference();
+            abandon_created(group, ctx);
             if (created_group) JSContextGroupRelease(effective_ref);
             return null;
         };
         if (!attachClassToExistingObject(ctx_ref, ctx, ctx.global_object, class, null)) {
-            destroy_created(ctx, precise);
-            group.releaseHostReference();
+            abandon_created(group, ctx);
             if (created_group) JSContextGroupRelease(effective_ref);
             return null;
         }
@@ -18076,7 +18260,14 @@ export fn JSGlobalContextRetain(ctx: JSContextRef) callconv(.c) JSContextRef {
 
 export fn JSContextGetGlobalObject(ctx: JSContextRef) callconv(.c) JSObjectRef {
     const c = ctxFrom(ctx) orelse return null;
-    return box(c, Value.obj(c.global_object));
+    const global = Value.obj(c.global_object);
+    if (c.c_api_global_handle) |handle| {
+        handle.value = global;
+        return @ptrCast(handle);
+    }
+    const boxed = boxPersistent(c, global) orelse return null;
+    c.c_api_global_handle = boxed.cell();
+    return @ptrCast(boxed);
 }
 
 export fn JSContextGetGroup(ctx: JSContextRef) callconv(.c) JSContextGroupRef {
@@ -21169,6 +21360,7 @@ fn protectCallbackRef(c: *Context, ref: JSValueRef) error{OutOfMemory}!void {
     const raw = ref orelse return;
     const boxed = boxedFrom(ref) orelse return;
     if (boxed.private_kind != .value) return;
+    if (boxed.lifetime == .scoped) return; // the open scope roots it
     if (!valueProtectInContext(c, boxed, raw)) return error.OutOfMemory;
 }
 
@@ -21176,7 +21368,7 @@ fn unprotectCallbackRef(c: *Context, ref: JSValueRef) void {
     if (c.gc == null) return;
     const raw = ref orelse return;
     const boxed = boxedFrom(ref) orelse return;
-    if (boxed.private_kind != .value) return;
+    if (boxed.private_kind != .value or boxed.lifetime == .scoped) return;
     _ = valueUnprotectInContext(c, boxed, raw);
 }
 
@@ -21534,6 +21726,7 @@ fn valueProtectInContext(c: *Context, boxed: *Boxed, raw: *anyopaque) bool {
         .encoded_value = if (boxed.private_kind == .exception) privateExceptionRoot(boxed).encoded_value else null,
     });
     root_context.c_api_handle_index.putAssumeCapacity(raw, new_idx);
+    boxed.protected = true;
     return true;
 }
 
@@ -21564,6 +21757,13 @@ fn valueUnprotectInContext(c: *Context, boxed: *Boxed, raw: *anyopaque) bool {
                 root_context.c_api_handle_index.putAssumeCapacity(moved_ref, idx);
             }
             const opaque_group = root_context.c_api_group;
+            boxed.protected = false;
+            const storage = handleStorageOwner(root_context);
+            if (boxed.lifetime == .kept and storage.c_api_handle_scope_depth != 0) {
+                boxed.lifetime = .released;
+                boxed.next = storage.c_api_released_handles;
+                storage.c_api_released_handles = boxed.cell();
+            }
             root_context.realmUnlock();
             if (opaque_group) |opaque_ref| {
                 const group: *CContextGroup = @ptrCast(@alignCast(opaque_ref));
@@ -21613,6 +21813,24 @@ export fn JSValueProtect(ctx: JSContextRef, v: JSValueRef) callconv(.c) void {
 /// Public JSC ABI: unmatched or invalid unprotect calls are no-ops.
 export fn JSValueUnprotect(ctx: JSContextRef, v: JSValueRef) callconv(.c) void {
     _ = valueUnprotect(ctx, v);
+}
+
+/// Open a handle scope for a host that enters JavaScript from its own event
+/// loop, where no native call bounds the handles it creates. Null when the
+/// context has no scopes or memory ran out: handles then last as before.
+export fn ZJSHandleScopeOpen(ctx: JSContextRef) callconv(.c) ?*anyopaque {
+    const c = ctxFrom(ctx) orelse return null;
+    const scope = HandleScope.enter(c) catch return null;
+    return if (scope.owner != null) @ptrCast(scope.marker) else null;
+}
+
+/// Close a scope, and any still open inside it.
+export fn ZJSHandleScopeClose(ctx: JSContextRef, scope: ?*anyopaque) callconv(.c) void {
+    const c = ctxFrom(ctx) orelse return;
+    const marker: *Boxed = @ptrCast(@alignCast(scope orelse return));
+    const owner = handleStorageOwner(c);
+    if (marker.lifetime != .scope_marker or marker.owner != owner) return;
+    (HandleScope{ .owner = owner, .marker = marker }).leave();
 }
 
 /// zig-js extension for hosts that need allocation/validation observability.
@@ -21703,10 +21921,12 @@ export fn JSObjectMake(ctx: JSContextRef, js_class: JSClassRef, data: ?*anyopaqu
             return null;
         };
     }
-    const object_ref = box(c, Value.obj(obj)) orelse {
+    // An instance keeps its handle for the callbacks of its class.
+    const boxed = if (owner != null) boxPersistent(c, Value.obj(obj)) else boxFresh(c, Value.obj(obj));
+    const object_ref: JSObjectRef = @ptrCast(boxed orelse {
         if (owner) |record| record.finishOnce();
         return null;
-    };
+    });
     if (owner) |record| {
         record.object_ref = object_ref;
         const protected = valueProtect(ctx, object_ref);
@@ -21755,10 +21975,10 @@ export fn JSObjectMakeConstructor(
         owner.finishOnce();
         return null;
     };
-    const constructor_ref = box(c, Value.obj(obj)) orelse {
+    const constructor_ref: JSObjectRef = @ptrCast(boxPersistent(c, Value.obj(obj)) orelse {
         owner.finishOnce();
         return null;
-    };
+    });
     owner.object_ref = constructor_ref;
     data.constructor_ref = constructor_ref;
     return constructor_ref;
@@ -23702,6 +23922,8 @@ fn hostCallbackNative(ctx: *anyopaque, this: Value, args: []const Value) value.H
         machine.exception = Value.str("TypeError: host callback missing context");
         return error.Throw;
     }));
+    const scope = try HandleScope.enter(c);
+    defer scope.leave();
     var stack_args: [16]JSValueRef = undefined;
     const js_args: []JSValueRef = if (args.len <= stack_args.len)
         stack_args[0..args.len]
@@ -25582,6 +25804,165 @@ test "C-API: heap statistics, snapshot, and a collection inside running JavaScri
 
     // Quiescent use takes the ordinary path.
     try std.testing.expect(ZJSContextCollectGarbage(ctx));
+}
+
+test "C-API: a context released below JavaScript leaves its caller's values alone" {
+    const Host = struct {
+        var most_retiring: usize = 0;
+
+        fn evaluateElsewhere(ctx: JSContextRef, _: JSObjectRef, _: JSObjectRef, _: usize, argv: [*c]const JSValueRef, exception: ExceptionRef) callconv(.c) JSValueRef {
+            const group: *CContextGroup = @ptrCast(@alignCast(JSContextGetGroup(ctx).?));
+            const other = JSGlobalContextCreateInGroup(JSContextGetGroup(ctx), null) orelse return null;
+            defer {
+                JSGlobalContextRelease(other);
+                most_retiring = @max(most_retiring, group.retiring_precise_contexts.items.len);
+            }
+            const source = JSValueToStringCopy(ctx, argv[0], exception) orelse return null;
+            defer JSStringRelease(source);
+            return JSEvaluateScript(other, source, null, null, 1, exception);
+        }
+
+        fn collect(ctx: JSContextRef, _: JSObjectRef, _: JSObjectRef, _: usize, _: [*c]const JSValueRef, _: ExceptionRef) callconv(.c) JSValueRef {
+            JSGarbageCollect(ctx);
+            return JSValueMakeUndefined(ctx);
+        }
+    };
+    Host.most_retiring = 0;
+    const ctx = ZJSGlobalContextCreateGarbageCollected(false) orelse return error.JSCInitFailed;
+    defer JSGlobalContextRelease(ctx);
+    const global = JSContextGetGlobalObject(ctx);
+    for ([_]struct { [*:0]const u8, JSObjectCallAsFunctionCallback }{ .{ "evaluateElsewhere", Host.evaluateElsewhere }, .{ "collect", Host.collect } }) |entry| {
+        const name = JSStringCreateWithUTF8CString(entry[0]).?;
+        defer JSStringRelease(name);
+        JSObjectSetProperty(ctx, global, name, JSObjectMakeFunctionWithCallback(ctx, name, entry[1]), 0, null);
+    }
+    // The array literals hold their first elements only on the operand stack.
+    const script = JSStringCreateWithUTF8CString(
+        \\let total = 0;
+        \\for (let i = 0; i < 60; i++) {
+        \\  const row = [{ i }, evaluateElsewhere('new Uint8Array([1, 2, 3])'), { i }, collect(), { i }];
+        \\  if (row[0].i !== i || row[2].i !== i || row[4].i !== i) throw new Error('lost a value');
+        \\  total += row[1].length + row[1][2];
+        \\}
+        \\for (let i = 0; i < 60; i++) {
+        \\  const row = [{ i }, evaluateElsewhere('({ n: 1 })').n, { i }];
+        \\  if (row[0].i !== i || row[2].i !== i) throw new Error('lost a value');
+        \\  total += row[1];
+        \\}
+        \\for (const name of Object.getOwnPropertyNames(Symbol)) {
+        \\  if (typeof Symbol[name] !== 'symbol') continue;
+        \\  if (evaluateElsewhere(`Symbol.${name}`) !== Symbol[name]) throw new Error(`Symbol.${name} differs`);
+        \\}
+        \\if ([...evaluateElsewhere('new Set([1, 2])'), ...evaluateElsewhere('[3]')].join() !== '1,2,3') throw new Error('not iterable');
+        \\if (Object.prototype.toString.call(evaluateElsewhere('new ArrayBuffer(1)')) !== '[object ArrayBuffer]') throw new Error('lost its tag');
+        \\total
+    ).?;
+    defer JSStringRelease(script);
+    var exception: JSValueRef = null;
+    const total = JSEvaluateScript(ctx, script, null, null, 1, &exception);
+    try std.testing.expect(exception == null);
+    try std.testing.expectEqual(@as(f64, 420), JSValueToNumber(ctx, total, null));
+    try std.testing.expect(Host.most_retiring <= 16);
+    JSGarbageCollect(ctx);
+    const group: *CContextGroup = @ptrCast(@alignCast(JSContextGetGroup(ctx).?));
+    try std.testing.expectEqual(@as(usize, 0), group.retiring_precise_contexts.items.len);
+}
+
+test "C-API: handles of a native function are rooted while it runs and reused after" {
+    const Host = struct {
+        var kept: JSValueRef = null;
+        var nested: JSObjectRef = null;
+        var failures: usize = 0;
+
+        fn check(ok: bool) void {
+            if (!ok) failures += 1;
+        }
+
+        fn property(ctx: JSContextRef, object: JSObjectRef) f64 {
+            const name = JSStringCreateWithUTF8CString("x").?;
+            defer JSStringRelease(name);
+            return JSValueToNumber(ctx, JSObjectGetProperty(ctx, object, name, null), null);
+        }
+
+        // Nothing but its handle holds `object` during the collection.
+        fn collects(ctx: JSContextRef, _: JSObjectRef, _: JSObjectRef, argc: usize, argv: [*c]const JSValueRef, _: ExceptionRef) callconv(.c) JSValueRef {
+            const name = JSStringCreateWithUTF8CString("x").?;
+            defer JSStringRelease(name);
+            const object = JSObjectMake(ctx, null, null);
+            JSObjectSetProperty(ctx, object, name, JSValueMakeNumber(ctx, 41), 0, null);
+            check(ZJSContextCollectGarbage(ctx));
+            if (nested) |function| _ = JSObjectCallAsFunction(ctx, function, null, 0, null, null);
+            check(argc == 1 and property(ctx, @constCast(argv[0])) == 1);
+            check(property(ctx, object) == 41);
+            return object;
+        }
+
+        fn keeps(ctx: JSContextRef, _: JSObjectRef, _: JSObjectRef, _: usize, argv: [*c]const JSValueRef, _: ExceptionRef) callconv(.c) JSValueRef {
+            if (kept) |ref| JSValueUnprotect(ctx, ref);
+            JSValueProtect(ctx, argv[0]);
+            kept = argv[0];
+            return JSValueMakeUndefined(ctx);
+        }
+
+        fn listed(head: ?*Context.CApiHandleCell) usize {
+            var count: usize = 0;
+            var next = head;
+            while (next) |handle| : (next = handle.next) count += 1;
+            return count;
+        }
+    };
+    Host.kept = null;
+    Host.nested = null;
+    Host.failures = 0;
+    const ctx = ZJSGlobalContextCreateGarbageCollected(false) orelse return error.JSCInitFailed;
+    defer JSGlobalContextRelease(ctx);
+    const context = ctxFrom(ctx).?;
+    const storage = handleStorageOwner(context);
+    const global = JSContextGetGlobalObject(ctx);
+    try std.testing.expectEqual(global, JSContextGetGlobalObject(ctx));
+    for ([_]struct { [*:0]const u8, JSObjectCallAsFunctionCallback }{ .{ "collects", Host.collects }, .{ "keeps", Host.keeps } }) |entry| {
+        const name = JSStringCreateWithUTF8CString(entry[0]).?;
+        defer JSStringRelease(name);
+        JSObjectSetProperty(ctx, global, name, JSObjectMakeFunctionWithCallback(ctx, name, entry[1]), 0, null);
+    }
+    const run = struct {
+        fn run(context_ref: JSContextRef, source: [*:0]const u8) !JSValueRef {
+            const script = JSStringCreateWithUTF8CString(source).?;
+            defer JSStringRelease(script);
+            var exception: JSValueRef = null;
+            const result = JSEvaluateScript(context_ref, script, null, null, 1, &exception);
+            if (exception != null) return error.Threw;
+            return result;
+        }
+    }.run;
+
+    try std.testing.expectEqual(@as(f64, 41), JSValueToNumber(ctx, try run(ctx, "collects({ x: 1 }).x"), null));
+    Host.nested = JSValueToObject(ctx, try run(ctx, "() => { for (let i = 0; i < 10; i++) keeps({ x: i }) }"), null);
+    JSValueProtect(ctx, Host.nested);
+    try std.testing.expectEqual(@as(f64, 41), JSValueToNumber(ctx, try run(ctx, "collects({ x: 1 }).x"), null));
+    try std.testing.expectEqual(@as(usize, 0), Host.failures);
+
+    // Only the last protected handle outlived the calls.
+    try std.testing.expectEqual(@as(f64, 9), Host.property(ctx, @constCast(Host.kept)));
+    try std.testing.expectEqual(@as(usize, 0), storage.c_api_handle_scope_depth);
+    try std.testing.expect(storage.c_api_scoped_handles == null and storage.c_api_released_handles == null);
+    const reusable = Host.listed(storage.c_api_free_handles);
+    _ = try run(ctx, "for (let i = 0; i < 1000; i++) keeps({ x: i })");
+    // The evaluation itself keeps a handle or two; 1000 calls keep none.
+    try std.testing.expect(reusable > 4 and Host.listed(storage.c_api_free_handles) + 4 >= reusable);
+    try std.testing.expectEqual(@as(f64, 999), Host.property(ctx, @constCast(Host.kept)));
+
+    // The same bound for a host's own loop, with an inner scope left open.
+    const outer = ZJSHandleScopeOpen(ctx) orelse return error.NoScope;
+    const number = JSValueMakeNumber(ctx, 5);
+    try std.testing.expect(ZJSHandleScopeOpen(ctx) != null);
+    try std.testing.expectEqual(@as(f64, 5), JSValueToNumber(ctx, number, null));
+    ZJSHandleScopeClose(ctx, outer);
+    try std.testing.expectEqual(@as(usize, 0), storage.c_api_handle_scope_depth);
+    try std.testing.expect(JSValueToObject(ctx, number, null) == null);
+    ZJSHandleScopeClose(ctx, null);
+    JSValueUnprotect(ctx, Host.kept);
+    JSValueUnprotect(ctx, Host.nested);
 }
 
 test "C-API: Blob bytes are copied synchronously" {
@@ -37802,7 +38183,7 @@ test "private pending exception cannot retain the VM after its final external ow
         // Keep a failing baseline finite: remove the known internal cycle and
         // let the ordinary retirement path reclaim every tracked allocation.
         group.setPendingException(null);
-        _ = group.drainRetiringPreciseContexts();
+        _ = group.drainRetiringPreciseContexts(.stale);
     }
     tracked.deinitWithoutLeakChecks();
     try std.testing.expectEqual(@as(usize, 0), live_after_release);

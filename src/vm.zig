@@ -5839,7 +5839,7 @@ fn nativeMovingSafepoint(frame: *jit.NativeFrame) callconv(.c) void {
     // the loop-header recovery index, and retains no managed pointer solely in
     // registers. Frame and scratch words can therefore be rewritten in place.
     // A frame below that cannot be relocated leaves the request pending.
-    if (vm.gc_untracked_frames != 0) return;
+    if (!vm.framesBelowMayRelocate()) return;
     const checkpoint = vm.declarePreciseCheckpoint();
     defer checkpoint.end();
     vm.serviceGcSafepoint();

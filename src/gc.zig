@@ -4397,6 +4397,10 @@ pub fn relocateContextRoots(ctx: *ContextMod.Context, v: anytype) void {
         gc_relocation.rewriteValueSlot(v, slot);
         if (handle.encoded_value) |alias| gc_relocation.rewriteValueSlot(v, alias);
     }
+    if (ctx.c_api_global_handle) |handle| gc_relocation.rewriteValueSlot(v, &handle.value);
+    var scoped_handle = ctx.c_api_scoped_handles;
+    while (scoped_handle) |handle| : (scoped_handle = handle.next)
+        gc_relocation.rewriteValueSlot(v, &handle.value);
     for (ctx.protected_values.items) |handle|
         gc_relocation.rewriteValueSlot(v, &handle.value);
     for (ctx.private_strong_roots.items) |root|
@@ -4795,6 +4799,9 @@ pub const Binding = struct {
             markValue(v, vp.*);
             if (h.encoded_value) |alias| markValue(v, alias.*);
         }
+        if (ctx.c_api_global_handle) |handle| markValue(v, handle.value);
+        var scoped_handle = ctx.c_api_scoped_handles;
+        while (scoped_handle) |handle| : (scoped_handle = handle.next) markValue(v, handle.value);
         for (ctx.protected_values.items) |handle| markValue(v, handle.value);
         for (ctx.private_strong_roots.items) |root| markValue(v, root.value);
         for (ctx.private_weak_roots.items) |root| v.markWeakAtomic(&root.target);
