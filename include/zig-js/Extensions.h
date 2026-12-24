@@ -74,6 +74,11 @@ JS_EXPORT JSValueRef ZJSContextGetAsyncContext(JSContextRef ctx, JSValueRef* exc
 JS_EXPORT JSValueRef ZJSContextSwapAsyncContext(JSContextRef ctx,
     JSValueRef next, JSValueRef* exception);
 
+/* Configure or query the per-evaluation runaway-step ceiling for `ctx`.
+ * Passing `0` restores zig-js's default `Interpreter.max_steps` guard. */
+JS_EXPORT void ZJSContextSetStepBudget(JSContextRef ctx, uint64_t stepBudget);
+JS_EXPORT uint64_t ZJSContextGetStepBudget(JSContextRef ctx);
+
 /* Monotonic explicit-collection epoch shared by every realm in a context group. */
 JS_EXPORT uint64_t ZJSContextGetCollectionEpoch(JSContextRef ctx);
 JS_EXPORT bool ZJSValueIsReachable(JSContextRef ctx, JSValueRef value);
