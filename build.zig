@@ -231,9 +231,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/c_api.zig"),
             .target = target,
             .optimize = optimize,
-            // Keep the shipped library and the primary unit root on the same
-            // no-libc configuration; tests must exercise the shipped branch.
-            .link_libc = false,
+            // Number formatting and Linux stack bounds need libc. Keep the shipped
+            // library and the primary unit root on the same configuration; tests
+            // must exercise the shipped branch.
+            .link_libc = true,
             .sanitize_thread = tsan,
             .imports = &.{
                 .{ .name = "regex", .module = regex_mod },
@@ -394,6 +395,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/c_api.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
             .sanitize_thread = tsan,
             .imports = &.{
                 .{ .name = "regex", .module = regex_mod },
@@ -1690,7 +1692,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/root.zig"),
             .target = target,
             .optimize = optimize,
-            .link_libc = false,
+            .link_libc = true,
             .sanitize_thread = tsan,
             .imports = &.{
                 .{ .name = "regex", .module = regex_mod },
@@ -1747,6 +1749,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/parser.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
         .imports = &.{
             .{ .name = "regex", .module = regex_mod },
             .{ .name = "gc", .module = gc_mod },
@@ -1797,6 +1800,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/focused_jit_tests.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
             .sanitize_thread = tsan,
             .imports = &.{
                 .{ .name = "regex", .module = regex_mod },
@@ -2019,6 +2023,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/root.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
             .sanitize_thread = true,
             .imports = &.{
                 .{ .name = "regex", .module = regex_mod },
@@ -2312,6 +2317,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = std.builtin.OptimizeMode.fast,
+        .link_libc = true,
         .imports = &.{
             .{ .name = "regex", .module = bench_regex_mod },
             .{ .name = "gc", .module = bench_gc_mod },
