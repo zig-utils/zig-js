@@ -133,6 +133,7 @@ test {
     _ = @import("web_events.zig");
     _ = @import("web_form_data.zig");
     _ = @import("web_headers.zig");
+    _ = @import("web_url.zig");
     _ = @import("builtins.zig");
     _ = @import("unicode_normalize.zig");
     _ = @import("bytecode.zig");

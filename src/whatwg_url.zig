@@ -111,16 +111,22 @@ pub const Url = struct {
         return if (text.len == 0) "" else self.href[self.query_end..];
     }
 
+    /// The origin that WebKit gives, which has a value for `ftps:` too.
     pub fn origin(self: Url, arena: Allocator) Error![]const u8 {
         if (std.mem.eql(u8, self.scheme(), "blob")) {
             const inner = (try parse(arena, self.path(), null)) orelse return "null";
-            return if (inner.isSpecial()) inner.schemeHostAndPort(arena) else "null";
+            return if (inner.hasOrigin() or inner.isFile()) inner.schemeHostAndPort(arena) else "null";
         }
-        return if (self.isSpecial() and !self.isFile()) self.schemeHostAndPort(arena) else "null";
+        return if (self.hasOrigin()) self.schemeHostAndPort(arena) else "null";
     }
 
+    fn hasOrigin(self: Url) bool {
+        return defaultPort(self.scheme()) != null or std.mem.eql(u8, self.scheme(), "ftps");
+    }
+
+    /// What precedes the path, without the credentials.
     fn schemeHostAndPort(self: Url, arena: Allocator) Error![]const u8 {
-        return std.mem.concat(arena, u8, &.{ self.scheme(), "://", self.hostAndPort() });
+        return std.mem.concat(arena, u8, &.{ self.href[0..self.user_start], self.href[self.credentialsEnd()..self.pathStart()] });
     }
 
     const Offset = u26;
@@ -1021,7 +1027,10 @@ fn setHost(arena: Allocator, url: Url, value: []const u8) Error!?Url {
     if (text.len < end) return setHost(arena, url, text);
     if (std.mem.indexOfScalar(u8, host, '@') != null) return null;
     // A port that is out of range is left out.
-    const port = if (std.fmt.parseInt(u16, value[colon + 1 .. end], 10)) |_| value[colon..end] else |_| "";
+    const number = std.fmt.parseInt(u16, value[colon + 1 .. end], 10) catch null;
+    // As in WebKit, the scheme's own port leaves the URL's as it is.
+    if (number != null and number == defaultPort(url.scheme())) return withHost(arena, url, host, url.href[url.host_end..]);
+    const port = if (number != null) value[colon..end] else "";
     return withHost(arena, url, try std.mem.concat(arena, u8, &.{ host, port }), url.href[url.pathStart()..]);
 }
 
@@ -1153,7 +1162,14 @@ test "components and setters" {
     try testing.expectEqualStrings("/p/q", url.path());
     try testing.expectEqualStrings("s=1", url.query().?);
     try testing.expectEqualStrings("f", url.fragment().?);
-    try testing.expectEqualStrings("https://h.com:81", try url.origin(arena));
+    for ([_][2][]const u8{
+        .{ url.href, "https://h.com:81" },
+        .{ "ftps://u:p@h:9/x", "ftps://h:9" },
+        .{ "ftps:/x", "ftps:" },
+        .{ "blob:file:///x", "file://" },
+        .{ "file:///x", "null" },
+        .{ "foo://u@h/", "null" },
+    }) |case| try testing.expectEqualStrings(case[1], try (try parse(arena, case[0], null)).?.origin(arena));
     var unpacked: Url = .unpackOffsets(url.href, url.packOffsets().?);
     unpacked.path_after_last_slash = url.path_after_last_slash;
     try testing.expectEqualDeep(url, unpacked);
@@ -1165,7 +1181,7 @@ test "components and setters" {
         .{ .username, "", "https://:pw@h.com:81/p/q?s=1#f" },
         .{ .password, "", "https://us@h.com:81/p/q?s=1#f" },
         .{ .password, "a:b", "https://us:a%3Ab@h.com:81/p/q?s=1#f" },
-        .{ .host, "x:443", "https://us:pw@x/p/q?s=1#f" },
+        .{ .host, "x:443", "https://us:pw@x:81/p/q?s=1#f" },
         .{ .host, "x", "https://us:pw@x:81/p/q?s=1#f" },
         .{ .hostname, "x:1", "https://us:pw@h.com:81/p/q?s=1#f" },
         .{ .hostname, "", null },
