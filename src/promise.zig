@@ -1862,7 +1862,10 @@ fn resolveRootedWithReservation(
     v: Value,
     reservation: ?*MicrotaskReservation,
 ) EvalError!void {
-    if (!isPending(self.tempPromiseRoot(promise_mark, p))) return;
+    if (!isPending(self.tempPromiseRoot(promise_mark, p))) {
+        if (reservation) |active| cancelResolvingJob(self, active);
+        return;
+    }
     if (promiseOf(self.tempRoot(value_mark, v))) |inner|
         if (inner == self.tempPromiseRoot(promise_mark, p)) {
             const err = try self.makeError("TypeError", "Cannot resolve promise with itself");

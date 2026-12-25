@@ -1981,7 +1981,6 @@ fn stmtHasDisposableDecl(node: *const ast.Node, floor: usize) error{StackExhaust
     if (stack_scan.stackAddress() <= floor) return error.StackExhausted;
     return switch (node.*) {
         .var_decl => |d| d.dispose != 0,
-        .block => |stmts| try stmtListHasDisposableDecl(stmts, floor),
         .decl_group => |stmts| try stmtListHasDisposableDecl(stmts, floor),
         else => false,
     };
@@ -6633,6 +6632,16 @@ pub const Compiler = struct {
     fn compileTaggedTemplate(self: *Compiler, site: *Node, tag: *Node, exprs: []*Node, is_tail: bool) CompileError!void {
         const ti = try self.chunk.addTemplate(site);
         const argc: u32 = @intCast(1 + exprs.len); // strings object + each substitution
+        if (tag.* == .optional_chain and tag.optional_chain.* == .member) {
+            // `(obj?.tag)`...`` preserves the member Reference receiver `obj`
+            // while terminating inner short-circuiting.
+            try self.compileParenthesizedOptionalMemberReference(tag.optional_chain.member);
+            _ = try self.chunk.emit(.swap, 0); // [method, recv]
+            _ = try self.chunk.emit(.template_object, ti);
+            for (exprs) |e| try self.compileExpr(e);
+            try self.recordTaggedTemplateSite(try self.chunk.emit(if (is_tail) .tail_call_with_this else .call_with_this, argc), site);
+            return;
+        }
         if (tag.* == .member and tag.member.computed == null and !tag.member.optional) {
             // `obj.tag`...`` → this = obj. Fetch the tag (RequireObjectCoercible +
             // any getter) BEFORE the arguments, per spec order.

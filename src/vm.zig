@@ -630,6 +630,10 @@ pub const Generator = struct {
     exec: Exec = .{},
     env: *Environment,
     this_value: Value = Value.undef(),
+    new_target: Value = Value.undef(),
+    this_initialized: bool = true,
+    direct_eval_new_target_allowed: bool = true,
+    this_cell: ?*interp.ThisCell = null,
     home_object: ?*value.Object = null,
     super_ctor: ?*value.Object = null,
     import_meta_slot: ?*interp.ImportMetaSlot = null,
@@ -1238,6 +1242,7 @@ const QuickGlobalBinding = struct {
             object: *value.Object,
             shape: *Shape,
             slot: u32,
+            name: []const u8,
         },
         environment: struct {
             start: *Environment,
@@ -1370,7 +1375,11 @@ inline fn quickPropertyAccessAllowed(object: *const value.Object) bool {
 inline fn quickPlainObject(value_: Value) ?*value.Object {
     if (!value_.isObject()) return null;
     const object = value_.asObj();
-    if (!quickPropertyAccessAllowed(object) or object.is_array or object.accessorsMap() != null or object.attrsMap() != null) return null;
+    if (!quickPropertyAccessAllowed(object) or object.is_array or object.is_symbol or object.is_bigint or
+        object.is_arguments or object.proxyHandler() != null or object.proxy_revoked or
+        object.moduleNs() != null or object.typedArray() != null or object.cApiObjectOwner() != null or
+        object.accessorsMap() != null or object.attrsMap() != null or !object.isExtensible())
+        return null;
     return object;
 }
 
@@ -1872,7 +1881,8 @@ inline fn quickGlobalBindingValue(chunk: *Chunk, instruction: usize, vm: *Interp
     return switch (cache.target) {
         .object => |object_cache| value_: {
             if (vm.env != object_cache.env or vm.global_object != object_cache.object or
-                object_cache.object.shape != object_cache.shape)
+                object_cache.object.shape != object_cache.shape or
+                object_cache.object.getAccessor(object_cache.name) != null)
                 break :value_ null;
             const slot: usize = @intCast(object_cache.slot);
             if (slot >= object_cache.object.slotsItems().len) break :value_ null;
@@ -1932,7 +1942,7 @@ fn resolveQuickGlobalBinding(vm: *Interpreter, name: []const u8, allow_unbound_g
                 const shape = object.shape orelse return null;
                 const slot = shape.lookup(name) orelse return null;
                 if (slot >= object.slotsItems().len) return null;
-                return .{ .object = .{ .env = start, .object = object, .shape = shape, .slot = slot } };
+                return .{ .object = .{ .env = start, .object = object, .shape = shape, .slot = slot, .name = name } };
             }
             return .{ .environment = .{ .start = start, .binding = env, .name = name } };
         }
@@ -1948,7 +1958,7 @@ fn resolveQuickGlobalBinding(vm: *Interpreter, name: []const u8, allow_unbound_g
     const shape = object.shape orelse return null;
     const slot = shape.lookup(name) orelse return null;
     if (slot >= object.slotsItems().len) return null;
-    return .{ .object = .{ .env = start, .object = object, .shape = shape, .slot = slot } };
+    return .{ .object = .{ .env = start, .object = object, .shape = shape, .slot = slot, .name = name } };
 }
 
 fn recordQuickGlobalBinding(chunk: *Chunk, instruction: usize, vm: *Interpreter, name: []const u8) void {
@@ -11395,10 +11405,14 @@ fn runChunk(
 
 /// `{ value, done }` — the IteratorResult every generator method returns.
 fn makeIterResult(vm: *Interpreter, v: Value, done: bool) EvalError!Value {
+    const v_root = try vm.pushTempRoot(v);
+    defer vm.restoreTempRoots(v_root);
     const o = try vm.newObject();
-    try vm.setMember(o, "value", v);
-    try vm.setMember(o, "done", Value.boolVal(done));
-    return o;
+    const o_root = try vm.pushTempRoot(o);
+    defer vm.restoreTempRoots(o_root);
+    try vm.setMember(vm.tempRoot(o_root, o), "value", vm.tempRoot(v_root, v));
+    try vm.setMember(vm.tempRoot(o_root, o), "done", Value.boolVal(done));
+    return vm.tempRoot(o_root, o);
 }
 
 /// A function body's lexical Environment Record, distinct from its variable
@@ -11408,45 +11422,59 @@ fn makeIterResult(vm: *Interpreter, v: Value, done: bool) EvalError!Value {
 /// a SyntaxError). A child block scope (not a variable scope), so `var` still hoists
 /// out to `var_env`.
 fn bodyLexicalEnv(vm: *Interpreter, var_env: *Environment) EvalError!*Environment {
+    const var_root = try vm.pushTempEnvRoot(var_env);
+    defer vm.restoreTempEnvRoots(var_root);
     const le = try gc_mod.allocEnv(vm.arena);
-    vm.initEnvironment(le, var_env, false);
+    vm.initEnvironment(le, vm.tempEnvRoot(var_root, var_env), false);
     return le;
 }
 
 /// FunctionDeclarationInstantiation step 27: when the formals contain a parameter
-/// expression (a default value), the body gets a variable environment distinct
-/// from the parameter environment `param_env`, so a closure created in the
-/// parameter list cannot see the body's `var`s. Returns `param_env` unchanged when
-/// there is no default. The caller must have `vm.env == param_env` on entry; on
-/// return `vm.env` is the chosen body env (the caller restores it via its defer).
+/// expression (a default value, or nested pattern default/computed key), the body
+/// gets a variable environment distinct from the parameter environment `param_env`,
+/// so a closure created in the parameter list cannot see the body's `var`s.
+/// Returns `param_env` unchanged when there is no parameter expression.
 fn paramsBodyVarEnv(vm: *Interpreter, func: *Function, param_env: *Environment) EvalError!*Environment {
     if (func.body.* != .block) return param_env;
-    var has_param_expr = false;
-    for (func.params) |p| if (p.default != null) {
-        has_param_expr = true;
-        break;
-    };
-    if (!has_param_expr) {
+    if (!Interpreter.paramsContainExpression(func.params)) {
         // Params and body share one env; hoist the body's `var` names into it so a
         // reference before the declaration (e.g. inside a `with`) resolves to the
         // local binding (undefined) rather than falling through to an outer scope.
         try vm.hoistVarNames(func.body.block);
         return param_env;
     }
+    const param_root = try vm.pushTempEnvRoot(param_env);
+    defer vm.restoreTempEnvRoots(param_root);
     const be = try gc_mod.allocEnv(vm.arena);
-    vm.initEnvironment(be, param_env, true);
+    const cur_param_env = vm.tempEnvRoot(param_root, param_env);
+    vm.initEnvironment(be, cur_param_env, true);
+    const be_root = try vm.pushTempEnvRoot(be);
+    defer vm.restoreTempEnvRoots(be_root);
     vm.env = be;
     try vm.hoistVarNames(func.body.block);
-    if (be.vars.contains(be.bindingHashContext(), "arguments")) {
-        if (param_env.get("arguments")) |av| try be.put("arguments", av);
+    const cur_be = vm.tempEnvRoot(be_root, be);
+    const reloaded_param_env = vm.tempEnvRoot(param_root, param_env);
+    if (cur_be.vars.contains(cur_be.bindingHashContext(), "arguments")) {
+        if (reloaded_param_env.get("arguments")) |av| try cur_be.put("arguments", av);
     }
-    // A body `var` that names a simple parameter inherits the parameter's value.
+    // ECMA-262 10.2.11: every body `var` matching a bound parameter (simple,
+    // rest, or destructured) inherits that parameter's bound value.
+    const tmp = vm.scratch_allocator orelse gc_mod.temporaryAllocator(vm.arena);
+    var param_names: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer param_names.deinit(tmp);
     for (func.params) |p| {
-        if (p.pattern == null and !p.is_rest and be.vars.contains(be.bindingHashContext(), p.name)) {
-            if (param_env.get(p.name)) |pv| try be.put(p.name, pv);
+        if (p.pattern) |pat| {
+            try vm.collectPatternNames(pat, &param_names, tmp);
+        } else if (p.name.len > 0) {
+            try param_names.append(tmp, p.name);
         }
     }
-    return be;
+    for (param_names.items) |pname| {
+        if (cur_be.vars.contains(cur_be.bindingHashContext(), pname)) {
+            if (reloaded_param_env.get(pname)) |pv| try cur_be.put(pname, pv);
+        }
+    }
+    return vm.tempEnvRoot(be_root, be);
 }
 
 /// Build the generator object produced by calling a `function*`. The body is
@@ -11466,9 +11494,9 @@ pub fn makeGenerator(vm: *Interpreter, func: *Function, args: []const Value, thi
 
     // Bind params into the generator's environment (handles default/rest/
     // destructuring). `bindParams` binds into `vm.env`, so point it at `genv`
-    // for the duration. Defaults evaluate in the callee's this/super context, so
-    // a generator method parameter can read `super.x`. Restore the caller state
-    // afterward.
+    // for the duration. Defaults evaluate in the callee's strict/this/super/
+    // private context, so a generator method parameter can read `super.x` or
+    // private fields. Restore the caller state afterward.
     const saved_env = vm.env;
     const saved_this = vm.this_value;
     const saved_home = vm.call_state.home_object;
@@ -11479,6 +11507,9 @@ pub fn makeGenerator(vm: *Interpreter, func: *Function, args: []const Value, thi
     const saved_import_meta_slot = vm.call_state.import_meta_slot;
     const saved_import_meta_obj = vm.call_state.import_meta_obj;
     const saved_cur_module = vm.call_state.cur_module;
+    const saved_strict = vm.strict;
+    const saved_private_map = vm.call_state.current_private_map;
+    const saved_code_owner = vm.call_state.current_code_owner;
     vm.env = genv;
     vm.this_value = bound_this;
     vm.call_state.home_object = func.home_object;
@@ -11489,6 +11520,9 @@ pub fn makeGenerator(vm: *Interpreter, func: *Function, args: []const Value, thi
     vm.call_state.import_meta_slot = func.import_meta_slot;
     vm.call_state.import_meta_obj = if (func.import_meta_slot) |slot| slot.load() else null;
     vm.call_state.cur_module = func.module_referrer;
+    vm.strict = func.is_strict;
+    vm.call_state.current_private_map = func.private_map;
+    vm.call_state.current_code_owner = func.code_owner;
     defer {
         vm.env = saved_env;
         vm.this_value = saved_this;
@@ -11500,15 +11534,17 @@ pub fn makeGenerator(vm: *Interpreter, func: *Function, args: []const Value, thi
         vm.call_state.import_meta_slot = saved_import_meta_slot;
         vm.call_state.import_meta_obj = saved_import_meta_obj;
         vm.call_state.cur_module = saved_cur_module;
+        vm.strict = saved_strict;
+        vm.call_state.current_private_map = saved_private_map;
+        vm.call_state.current_code_owner = saved_code_owner;
     }
     try vm.bindFunctionParams(func, args);
 
     // A generator whose parameter list contains an expression (a default value)
     // gets a body variable environment distinct from the parameter environment, so
     // a closure created in the parameter list can't see the body's `var`s (and
-    // vice-versa). Body `var`s hoist into `body_env`; a body `var` naming a simple
-    // parameter inherits that parameter's bound value. Mirrors `callPlain`. With no
-    // default, params and body share `genv`.
+    // vice-versa). Body `var`s hoist into `body_env`; a body `var` naming a
+    // parameter inherits that parameter's bound value. Mirrors `callPlain`.
     const body_env = try paramsBodyVarEnv(vm, func, genv);
     const lexical_env = try bodyLexicalEnv(vm, body_env);
 
@@ -11527,6 +11563,7 @@ pub fn makeGenerator(vm: *Interpreter, func: *Function, args: []const Value, thi
         .home_object = func.home_object,
         .super_ctor = func.super_ctor,
         .import_meta_slot = func.import_meta_slot,
+        .module_referrer = func.module_referrer,
     };
     gc_mod.initGeneratorBacking(g);
     const obj = try gc_mod.allocObj(vm.arena);
@@ -11576,6 +11613,8 @@ const ResumeKind = enum { send, throw_, return_ };
 const ResumeCallerRoots = struct {
     environment: *Environment,
     this_value: Value,
+    this_initialized: bool,
+    this_cell: ?*interp.ThisCell,
     home_object: ?*value.Object,
     super_ctor: ?*value.Object,
     import_meta_slot: ?*interp.ImportMetaSlot,
@@ -11605,6 +11644,8 @@ const ResumeCallerRoots = struct {
         return .{
             .environment = environment,
             .this_value = this_value,
+            .this_initialized = vm.this_initialized,
+            .this_cell = vm.this_cell,
             .home_object = home_object,
             .super_ctor = super_ctor,
             .import_meta_slot = vm.call_state.import_meta_slot,
@@ -11620,6 +11661,8 @@ const ResumeCallerRoots = struct {
     fn restore(self: ResumeCallerRoots, vm: *Interpreter) void {
         vm.env = vm.tempEnvRoot(self.environment_root, self.environment);
         vm.this_value = vm.tempRoot(self.value_roots, self.this_value);
+        vm.this_initialized = self.this_initialized;
+        vm.this_cell = self.this_cell;
         vm.call_state.home_object = if (self.home_object) |object|
             vm.tempRoot(self.value_roots + 1, Value.obj(object)).asObj()
         else
@@ -11722,6 +11765,7 @@ fn genResume(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKind, val: Va
     const s_super = vm.call_state.super_ctor;
     const s_import_meta_slot = vm.call_state.import_meta_slot;
     const s_import_meta_obj = vm.call_state.import_meta_obj;
+    const s_cur_module = vm.call_state.cur_module;
     const s_nt = vm.new_target;
     const s_eval_nt = vm.call_state.direct_eval_new_target_allowed;
     const caller_environment_root = try vm.pushTempEnvRoot(s_env);
@@ -11731,14 +11775,16 @@ fn genResume(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKind, val: Va
     const caller_super_root = try vm.pushTempRoot(if (s_super) |object| Value.obj(object) else Value.undef());
     const caller_import_root = try vm.pushTempRoot(if (s_import_meta_obj) |object| Value.obj(object) else Value.undef());
     const caller_target_root = try vm.pushTempRoot(s_nt);
+    const val_root = try vm.pushTempRoot(val);
+    const rooted_val = vm.tempRoot(val_root, val);
 
     // A completed (or not-yet-started) generator handles each kind without
     // re-entering the body.
     if (g.done) return switch (kind) {
         .send => makeIterResult(vm, Value.undef(), true),
-        .return_ => makeIterResult(vm, val, true),
+        .return_ => makeIterResult(vm, rooted_val, true),
         .throw_ => blk: {
-            vm.exception = val;
+            vm.exception = rooted_val;
             break :blk error.Throw;
         },
     };
@@ -11747,11 +11793,11 @@ fn genResume(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKind, val: Va
             .send => {}, // fall through to start the body at the top
             .return_ => {
                 g.done = true;
-                return makeIterResult(vm, val, true);
+                return makeIterResult(vm, rooted_val, true);
             },
             .throw_ => {
                 g.done = true;
-                vm.exception = val;
+                vm.exception = rooted_val;
                 return error.Throw;
             },
         }
@@ -11760,12 +11806,12 @@ fn genResume(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKind, val: Va
         // inner iterator by handing the desugared loop `[value, kind]` and
         // re-entering the body, whatever the resume kind.
         g.delegating = false;
-        try g.exec.stack.append(g.stackAllocator(vm.arena), val);
+        try g.exec.stack.append(g.stackAllocator(vm.arena), vm.tempRoot(val_root, val));
         try g.exec.stack.append(g.stackAllocator(vm.arena), resumeKindNum(kind));
     } else {
         // Suspended at a `yield`: apply the resume action.
         switch (kind) {
-            .send => try g.exec.stack.append(g.stackAllocator(vm.arena), val), // becomes the yield's value
+            .send => try g.exec.stack.append(g.stackAllocator(vm.arena), vm.tempRoot(val_root, val)), // becomes the yield's value
             .return_ => {
                 // If the suspend point is inside a `try` with a `finally`, run
                 // that finally (carrying a "return" completion) before the
@@ -11781,21 +11827,21 @@ fn genResume(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKind, val: Va
                     }
                 }
                 if (fin) |fpc| {
-                    try g.exec.stack.append(g.stackAllocator(vm.arena), val); // completion value
+                    try g.exec.stack.append(g.stackAllocator(vm.arena), vm.tempRoot(val_root, val)); // completion value
                     try g.exec.stack.append(g.stackAllocator(vm.arena), Value.num(@floatFromInt(@backingInt(Completion.ret))));
                     g.exec.ip = fpc;
                     // fall through to run the finally via execLoop
                 } else {
                     g.done = true;
-                    return makeIterResult(vm, val, true);
+                    return makeIterResult(vm, vm.tempRoot(val_root, val), true);
                 }
             },
             .throw_ => {
                 // Inject the exception at the suspend point: unwind to the
                 // generator's own nearest handler, or finish if there is none.
-                if (!try injectThrowAt(vm, g, val)) {
+                if (!try injectThrowAt(vm, g, vm.tempRoot(val_root, val))) {
                     g.done = true;
-                    vm.exception = val;
+                    vm.exception = vm.tempRoot(val_root, val);
                     return error.Throw;
                 }
             },
@@ -11813,6 +11859,7 @@ fn genResume(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKind, val: Va
     vm.call_state.super_ctor = g.super_ctor;
     vm.call_state.import_meta_slot = g.import_meta_slot;
     vm.call_state.import_meta_obj = if (g.import_meta_slot) |slot| slot.load() else null;
+    vm.call_state.cur_module = g.module_referrer;
     vm.new_target = Value.undef();
     vm.call_state.direct_eval_new_target_allowed = true;
     defer {
@@ -11822,6 +11869,7 @@ fn genResume(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKind, val: Va
         vm.call_state.super_ctor = if (s_super) |object| vm.tempRoot(caller_super_root, Value.obj(object)).asObj() else null;
         vm.call_state.import_meta_slot = s_import_meta_slot;
         vm.call_state.import_meta_obj = if (s_import_meta_obj) |object| vm.tempRoot(caller_import_root, Value.obj(object)).asObj() else null;
+        vm.call_state.cur_module = s_cur_module;
         vm.new_target = vm.tempRoot(caller_target_root, s_nt);
         vm.call_state.direct_eval_new_target_allowed = s_eval_nt;
     }
@@ -11839,12 +11887,13 @@ fn genResume(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKind, val: Va
         }
         return e;
     };
+    const v_root = try vm.pushTempRoot(v);
     if (g.suspended) {
         // A `yield*` delegation point (`gen_yield_star` sets `delegating`) yields
         // the inner iterator's result object *as-is* (`GeneratorYield(innerResult)`);
         // a plain `yield` yields a raw value that we wrap into `{ value, done }`.
-        if (g.delegating) return v;
-        return makeIterResult(vm, v, false);
+        if (g.delegating) return vm.tempRoot(v_root, v);
+        return makeIterResult(vm, vm.tempRoot(v_root, v), false);
     }
     g.done = true;
     // DisposeResources for the body's top-level `using` resources at generator end.
@@ -11854,7 +11903,7 @@ fn genResume(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKind, val: Va
             return error.Throw;
         }
     }
-    return makeIterResult(vm, v, true); // `v` is the body's return value
+    return makeIterResult(vm, vm.tempRoot(v_root, v), true); // `v` is the body's return value
 }
 
 pub fn asyncGenObj(gen_obj: *value.Object) bool {
@@ -12039,32 +12088,49 @@ pub fn runAsync(vm: *Interpreter, func: *Function, args: []const Value, this_val
     const saved_home = vm.call_state.home_object;
     const saved_super = vm.call_state.super_ctor;
     const saved_this_initialized = vm.this_initialized;
+    const saved_this_cell = vm.this_cell;
     const saved_nt = vm.new_target;
     const saved_eval_nt = vm.call_state.direct_eval_new_target_allowed;
     const saved_import_meta_slot = vm.call_state.import_meta_slot;
     const saved_import_meta_obj = vm.call_state.import_meta_obj;
     const saved_cur_module = vm.call_state.cur_module;
+    const saved_strict = vm.strict;
+    const saved_private_map = vm.call_state.current_private_map;
+    const saved_code_owner = vm.call_state.current_code_owner;
+    const lexical_nt = if (func.is_arrow) func.arrow_new_target else Value.undef();
+    const lexical_eval_nt = if (func.is_arrow) func.arrow_direct_eval_new_target_allowed else true;
+    const lexical_this_cell = if (func.is_arrow) func.this_cell else null;
+    const lexical_this_initialized = if (lexical_this_cell) |c| c.isInitialized() else true;
+    const effective_this = if (lexical_this_cell) |c| c.value() else bound_this;
     vm.env = genv;
-    vm.this_value = bound_this;
+    vm.this_value = effective_this;
     vm.call_state.home_object = func.home_object;
     vm.call_state.super_ctor = func.super_ctor;
-    vm.this_initialized = true;
-    vm.new_target = Value.undef();
-    vm.call_state.direct_eval_new_target_allowed = true;
+    vm.this_initialized = lexical_this_initialized;
+    vm.this_cell = lexical_this_cell;
+    vm.new_target = lexical_nt;
+    vm.call_state.direct_eval_new_target_allowed = lexical_eval_nt;
     vm.call_state.import_meta_slot = func.import_meta_slot;
     vm.call_state.import_meta_obj = if (func.import_meta_slot) |slot| slot.load() else null;
     vm.call_state.cur_module = func.module_referrer;
+    vm.strict = func.is_strict;
+    vm.call_state.current_private_map = func.private_map;
+    vm.call_state.current_code_owner = func.code_owner;
     defer {
         vm.env = saved_env;
         vm.this_value = saved_this;
         vm.call_state.home_object = saved_home;
         vm.call_state.super_ctor = saved_super;
         vm.this_initialized = saved_this_initialized;
+        vm.this_cell = saved_this_cell;
         vm.new_target = saved_nt;
         vm.call_state.direct_eval_new_target_allowed = saved_eval_nt;
         vm.call_state.import_meta_slot = saved_import_meta_slot;
         vm.call_state.import_meta_obj = saved_import_meta_obj;
         vm.call_state.cur_module = saved_cur_module;
+        vm.strict = saved_strict;
+        vm.call_state.current_private_map = saved_private_map;
+        vm.call_state.current_code_owner = saved_code_owner;
     }
     // An error thrown synchronously while evaluating parameter defaults (or
     // binding `this`) of an async function must settle the result promise as a
@@ -12085,6 +12151,7 @@ pub fn runAsync(vm: *Interpreter, func: *Function, args: []const Value, this_val
     const lexical_env = try bodyLexicalEnv(vm, body_env);
 
     const g = try gc_mod.allocGenerator(vm.arena);
+    if (lexical_this_cell) |tc| tc.retain();
     g.* = .{
         .chunk = chunk,
         .function_name = func.name,
@@ -12095,7 +12162,11 @@ pub fn runAsync(vm: *Interpreter, func: *Function, args: []const Value, this_val
         .code_owner = func.code_owner,
         .field_init_ctx = func.is_arrow and func.field_init_ctx,
         .env = lexical_env,
-        .this_value = bound_this,
+        .this_value = effective_this,
+        .new_target = lexical_nt,
+        .this_initialized = lexical_this_initialized,
+        .direct_eval_new_target_allowed = lexical_eval_nt,
+        .this_cell = lexical_this_cell,
         .home_object = func.home_object,
         .super_ctor = func.super_ctor,
         .import_meta_slot = func.import_meta_slot,
@@ -12457,11 +12528,18 @@ fn asyncDrive(vm: *Interpreter, g: *Generator, kind: ResumeKind, val: Value) Eva
     g.suspended = false;
 
     vm.env = g.env;
-    vm.this_value = g.this_value;
+    vm.this_cell = g.this_cell;
+    if (g.this_cell) |tc| {
+        vm.this_value = tc.value();
+        vm.this_initialized = tc.isInitialized();
+    } else {
+        vm.this_value = g.this_value;
+        vm.this_initialized = g.this_initialized;
+    }
     vm.call_state.home_object = g.home_object;
     vm.call_state.super_ctor = g.super_ctor;
-    vm.new_target = Value.undef();
-    vm.call_state.direct_eval_new_target_allowed = true;
+    vm.new_target = g.new_target;
+    vm.call_state.direct_eval_new_target_allowed = g.direct_eval_new_target_allowed;
     vm.call_state.import_meta_slot = g.import_meta_slot;
     vm.call_state.import_meta_obj = if (g.import_meta_slot) |slot| slot.load() else null;
     vm.call_state.cur_module = g.module_referrer;
@@ -12499,16 +12577,27 @@ fn asyncDrive(vm: *Interpreter, g: *Generator, kind: ResumeKind, val: Value) Eva
             try promise.reject(vm, resultPromise(g), reason);
             return;
         };
-        const awaited_promise: *promise.Promise = @ptrCast(@alignCast(awaited.asObj().promiseData().?));
+        const awaited_roots = try vm.pushTempRootSlice(&.{ awaited, Value.undef(), Value.undef() });
+        defer vm.restoreTempRoots(awaited_roots);
         const parent = resultPromise(g);
         gc_mod.barrierCellFrom(g, parent);
         g.async_parent_promise = parent;
         const onf = try gc_mod.allocObj(vm.arena);
         onf.* = .{ .native = asyncOnFulfill, .private_data = @ptrCast(g) };
+        vm.setTempRoot(awaited_roots + 1, Value.obj(onf));
         const onr = try gc_mod.allocObj(vm.arena);
         onr.* = .{ .native = asyncOnReject, .private_data = @ptrCast(g) };
-        _ = try promise.thenRetainingAsyncActivation(vm, awaited_promise, Value.obj(onf), Value.obj(onr), @ptrCast(g));
-        promise.linkAwaitingAsyncActivation(awaited_promise, @ptrCast(g));
+        vm.setTempRoot(awaited_roots + 2, Value.obj(onr));
+        const cur_awaited_p: *promise.Promise = @ptrCast(@alignCast(vm.tempRoot(awaited_roots, awaited).asObj().promiseData().?));
+        _ = try promise.thenRetainingAsyncActivation(
+            vm,
+            cur_awaited_p,
+            vm.tempRoot(awaited_roots + 1, Value.obj(onf)),
+            vm.tempRoot(awaited_roots + 2, Value.obj(onr)),
+            @ptrCast(g),
+        );
+        const linked_awaited_p: *promise.Promise = @ptrCast(@alignCast(vm.tempRoot(awaited_roots, awaited).asObj().promiseData().?));
+        promise.linkAwaitingAsyncActivation(linked_awaited_p, @ptrCast(g));
         return;
     }
     g.done = true;
@@ -12563,6 +12652,9 @@ pub fn makeAsyncGenerator(vm: *Interpreter, func: *Function, args: []const Value
     const saved_import_meta_slot = vm.call_state.import_meta_slot;
     const saved_import_meta_obj = vm.call_state.import_meta_obj;
     const saved_cur_module = vm.call_state.cur_module;
+    const saved_strict = vm.strict;
+    const saved_private_map = vm.call_state.current_private_map;
+    const saved_code_owner = vm.call_state.current_code_owner;
     vm.env = genv;
     vm.this_value = bound_this;
     vm.call_state.home_object = func.home_object;
@@ -12573,6 +12665,9 @@ pub fn makeAsyncGenerator(vm: *Interpreter, func: *Function, args: []const Value
     vm.call_state.import_meta_slot = func.import_meta_slot;
     vm.call_state.import_meta_obj = if (func.import_meta_slot) |slot| slot.load() else null;
     vm.call_state.cur_module = func.module_referrer;
+    vm.strict = func.is_strict;
+    vm.call_state.current_private_map = func.private_map;
+    vm.call_state.current_code_owner = func.code_owner;
     defer {
         vm.env = saved_env;
         vm.this_value = saved_this;
@@ -12584,6 +12679,9 @@ pub fn makeAsyncGenerator(vm: *Interpreter, func: *Function, args: []const Value
         vm.call_state.import_meta_slot = saved_import_meta_slot;
         vm.call_state.import_meta_obj = saved_import_meta_obj;
         vm.call_state.cur_module = saved_cur_module;
+        vm.strict = saved_strict;
+        vm.call_state.current_private_map = saved_private_map;
+        vm.call_state.current_code_owner = saved_code_owner;
     }
     try vm.bindFunctionParams(func, args);
     // Separate body var-env when the params contain a default (see makeGenerator).
@@ -12612,6 +12710,10 @@ pub fn makeAsyncGenerator(vm: *Interpreter, func: *Function, args: []const Value
     const obj = try gc_mod.allocObj(vm.arena);
     obj.* = .{};
     try obj.setGenerator(vm.arena, @ptrCast(g));
+    const obj_root = try vm.pushTempRoot(Value.obj(obj));
+    defer vm.restoreTempRoots(obj_root);
+    const fobj_root: ?usize = if (func.obj) |fobj| try vm.pushTempRoot(Value.obj(fobj)) else null;
+    defer if (fobj_root) |root| vm.restoreTempRoots(root);
     // The instance's [[Prototype]] is the async-generator function's own
     // `.prototype` object, whose own [[Prototype]] is %AsyncGeneratorPrototype%
     // (itself chaining to %AsyncIteratorPrototype% for the helper methods), per
@@ -12620,17 +12722,25 @@ pub fn makeAsyncGenerator(vm: *Interpreter, func: *Function, args: []const Value
     // still served by the gen special-case in `builtinMethod`.
     set_proto: {
         if (func.obj) |fobj| {
-            const fp = try vm.getProperty(Value.obj(fobj), "prototype");
+            const fp = try vm.getProperty(vm.tempRoot(fobj_root.?, Value.obj(fobj)), "prototype");
+            const cur_obj = vm.tempRoot(obj_root, Value.obj(obj)).asObj();
             // GetPrototypeFromConstructor: only an *Object* `.prototype` is used;
             // a Symbol/BigInt (object-tagged here) is "not Object" and falls back.
             if (fp.isObject() and !fp.asObj().is_symbol and !fp.asObj().is_bigint) {
-                obj.proto = fp.asObj();
+                cur_obj.setProtoAtomic(fp.asObj());
+                gc_mod.barrierCellFrom(cur_obj, fp.asObj());
                 break :set_proto;
             }
         }
-        if (func.obj) |fobj| obj.proto = try vm.functionRealmIntrinsicObject(fobj, "\x00AsyncGenProto");
+        if (func.obj) |fobj| {
+            const cur_fobj = vm.tempRoot(fobj_root.?, Value.obj(fobj)).asObj();
+            const gen_proto = try vm.functionRealmIntrinsicObject(cur_fobj, "\x00AsyncGenProto");
+            const cur_obj = vm.tempRoot(obj_root, Value.obj(obj)).asObj();
+            cur_obj.setProtoAtomic(gen_proto);
+            gc_mod.barrierCellFrom(cur_obj, gen_proto);
+        }
     }
-    return Value.obj(obj);
+    return vm.tempRoot(obj_root, Value.obj(obj));
 }
 
 /// `asyncGen.next/return/throw(v)` — enqueue a request and return a promise for

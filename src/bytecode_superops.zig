@@ -658,12 +658,7 @@ fn evalToNumber(v: Value) f64 {
 }
 
 fn evalTruthy(v: Value) bool {
-    if (v.isBoolean()) return v.asBool();
-    if (v.isNumber()) {
-        const n = v.asNum();
-        return n != 0.0 and !std.math.isNan(n);
-    }
-    return false;
+    return v.toBoolean();
 }
 
 /// Execute `chunk` on the no-JIT reference VM. When `plan` is `null`, runs
@@ -704,6 +699,9 @@ pub fn executeReference(
             if (s.kind == .none) break :super;
             const cost: u64 = s.consumed_ops;
             if (step_budget - steps < cost) break :super; // exact step-budget boundary -> single-step!
+            // Unfused two-operand sequences peak at sp + 2; defer to single-step
+            // when near the stack ceiling so overflow boundaries match exactly.
+            if (sp + 2 > stack.len) break :super;
             const st = plan.stateAt(pc) orelse break :super;
             const mode = st.mode();
             if (mode == .dequickened) break :super;

@@ -2037,6 +2037,9 @@ pub const Environment = struct {
     pub fn markLexical(self: *Environment, name: []const u8) EvalError!void {
         if (self.direct_eval_forward_target) |target| return target.markLexical(name);
         try self.markOwnedName(&self.lexicals, name);
+        // A new root lexical binding shadows any cached globalThis property
+        // lookup in `quickGlobalBindingValue`.
+        _ = binding_cache_epoch.fetchAdd(1, .release);
     }
 
     /// Bind a named function expression's own name (immutable, non-strict).
@@ -8491,7 +8494,7 @@ pub const Interpreter = struct {
     }
 
     /// Append every identifier bound by a destructuring pattern.
-    fn collectPatternNames(self: *Interpreter, target: *Node, out: *std.ArrayListUnmanaged([]const u8), arena: std.mem.Allocator) EvalError!void {
+    pub fn collectPatternNames(self: *Interpreter, target: *Node, out: *std.ArrayListUnmanaged([]const u8), arena: std.mem.Allocator) EvalError!void {
         try self.checkNesting();
         switch (target.*) {
             .identifier => |name| try out.append(arena, name),
@@ -26540,7 +26543,7 @@ pub const Interpreter = struct {
         };
     }
 
-    fn paramsContainExpression(params: []const ast.Param) bool {
+    pub fn paramsContainExpression(params: []const ast.Param) bool {
         for (params) |p| {
             if (p.default != null) return true;
             if (p.pattern) |pat| if (patternContainsExpression(pat)) return true;

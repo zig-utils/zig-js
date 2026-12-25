@@ -2767,6 +2767,8 @@ pub fn traceGenerator(g: *vm.Generator, v: anytype) void {
         while (slots.next()) |slot| markValue(v, slot.*);
     }
     markValue(v, g.this_value);
+    markValue(v, g.new_target);
+    if (g.this_cell) |cell| markValue(v, cell.value());
     v.mark(g.home_object);
     v.mark(g.super_ctor);
     v.mark(g.code_owner);
@@ -2806,6 +2808,8 @@ pub fn relocateGenerator(g: *vm.Generator, v: anytype) void {
         while (slots.next()) |slot| gc_relocation.rewriteValueSlot(v, slot);
     }
     gc_relocation.rewriteValueSlot(v, &g.this_value);
+    gc_relocation.rewriteValueSlot(v, &g.new_target);
+    if (g.this_cell) |cell| gc_relocation.rewriteAtomicValueSlot(v, &cell.value_bits);
     gc_relocation.rewriteOptionalSlot(v, Object, &g.home_object);
     gc_relocation.rewriteOptionalSlot(v, Object, &g.super_ctor);
     gc_relocation.rewriteOptionalSlot(v, Object, &g.code_owner);
@@ -2855,6 +2859,10 @@ fn finalizeGenerator(g: *vm.Generator, a: std.mem.Allocator, live: *usize) void 
     }
     if (released > 0) {
         _ = @atomicRmw(usize, live, .Sub, released, .monotonic);
+    }
+    if (g.this_cell) |tc| {
+        tc.release(a);
+        g.this_cell = null;
     }
     g.backing_flags = .{};
     g.backing_allocator = null;
