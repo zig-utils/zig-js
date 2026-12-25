@@ -12966,7 +12966,7 @@ fn privateDeepCompare(
     );
 }
 
-fn privateDeepSeen(machine: *const interp.Interpreter, roots: []const usize, needle: *Object) bool {
+fn privateDeepSeen(machine: *interp.Interpreter, roots: []const usize, needle: *Object) bool {
     for (roots) |root_idx| {
         if (machine.tempRoot(root_idx, Value.undef()).asObj() == needle) return true;
     }

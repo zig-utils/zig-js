@@ -18424,7 +18424,7 @@ pub const Interpreter = struct {
         _ = try o.ensureWeakCollectionState(self.arena, try self.newSecureHashSeed());
     }
 
-    fn noteWeakWork(self: *Interpreter) void {
+    pub fn noteWeakWork(self: *Interpreter) void {
         if (self.gc_weak_work) |flag| flag.store(true, .release);
     }
 
