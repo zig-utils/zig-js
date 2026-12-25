@@ -4002,6 +4002,7 @@ pub const Parser = struct {
         var depth: usize = 0;
         var i = self.pos;
         while (true) : (i += 1) {
+            if (depth == 0 and i > self.pos and self.iterationKeywordAt(i)) return .{ .classic = false, .end = i };
             switch (self.tokenAt(i).kind) {
                 .lparen, .lbracket, .lbrace => depth += 1,
                 .rparen => {
@@ -4017,6 +4018,30 @@ pub const Parser = struct {
                 else => {},
             }
         }
+    }
+
+    /// Whether the token at `index`, at a for head's own depth, is the `in` or
+    /// `of` of an iteration head whatever comes after it. A classic head's
+    /// initializer is `[~In]`, and no expression continues from a complete
+    /// operand with a name, so neither can stand here in a classic head. What
+    /// follows is left unread: a slash there may have two readings, and in
+    /// minified text the wrong one runs past the head's `)` to a later `;`.
+    fn iterationKeywordAt(self: *Parser, index: usize) bool {
+        const token = self.tokenAt(index);
+        if (isKeyword(token, "in")) return true;
+        if (!isKeyword(token, "of")) return false;
+        const before = self.tokenAt(index - 1);
+        return switch (before.kind) {
+            .rbracket, .rbrace, .rparen => true,
+            // A name ends an operand; an operator spelled as a word does not
+            // (`x = typeof of`), nor does the `async` of `async of => 1`.
+            .identifier => before.escaped_identifier or !(isKeyword(before, "typeof") or isKeyword(before, "void") or
+                isKeyword(before, "delete") or isKeyword(before, "new") or isKeyword(before, "instanceof") or
+                isKeyword(before, "in") or isKeyword(before, "yield") or isKeyword(before, "await") or
+                isKeyword(before, "extends") or isKeyword(before, "async") or isKeyword(before, "let") or
+                isKeyword(before, "const") or isKeyword(before, "var") or isKeyword(before, "using")),
+            else => false,
+        };
     }
 
     fn sourceClassicForHead(self: *Parser, start_offset: usize) ParseError!bool {
@@ -9130,6 +9155,58 @@ test "parser requires statement boundary between same-line tokens" {
 
     var adjacent_expr = try Parser.init(arena.allocator(), "a b");
     try std.testing.expectError(ParseError.UnexpectedToken, adjacent_expr.parseProgram());
+}
+
+test "parser reads an iteration head without looking past its keyword" {
+    // A slash after `of` or `in` can be read as a division or as the start of a
+    // regular expression; the wrong reading ran over the head's `)` and found
+    // the `;` of a later statement.
+    const iterations = [_][]const u8{
+        "for(const[c]of r.matchAll(/%[\\da-f]{2}/gi))if(p(q(c.slice(1),16)))x();const b=d(r,true);",
+        "for(const{a}of b.split(/x/))y(/z/);w();",
+        "for(let{a,b:[c]}of d/e)f/g;h/i;",
+        "for(var[a]of b.match(/;/g))c;d;",
+        "for(const{a}in b/c)d/e;f/g;",
+        "for([a,b]of c.split(/;/))d/e;f/g;",
+        "for({a}of c.split(/\\//))d/e;f/g;",
+        "for(a.b of c.split(/\\//))d/e;f/g;",
+        "for(a[0]of c/d)e/f;g/h;",
+        "for(f().x of c/d)e/f;g/h;",
+        "for(x of c/d)e/f;g/h;",
+        "for(x in c/d)e/f;g/h;",
+        "for(let of of c/d)e/f;g/h;",
+        "async function f(){for await(const{a}of b/c)d/e;f/g}",
+        "for(const{a=/}/}of b)c;d;",
+        "for(const{a=1/2}of b)c;d;",
+    };
+    for (iterations) |source| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        parseForNestingTest(arena.allocator(), source) catch |err| {
+            std.debug.print("rejected: {s}\n", .{source});
+            return err;
+        };
+    }
+    const classics = [_][]const u8{
+        "for(var i=0,of=1;i<of;i++)a/b;c/d;",
+        "for(let of=1;of<2;of++)a/b;",
+        "for(x=typeof of;x;)a/b;",
+        "for(async of=>1;x;)a/b;",
+        "for(x=async of=>1;x;)a/b;",
+        "for(let{a}=b/c;a;)d/e;",
+        "for(let[a]=('k'in b)?[1]:[2];a;)d/e;",
+        "for(var f=function(){for(x in y);};f;)d/e;",
+        "function*g(){for(x=yield of;x;)a/b}",
+        "for(of;of;of)a/b;",
+    };
+    for (classics) |source| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        parseForNestingTest(arena.allocator(), source) catch |err| {
+            std.debug.print("rejected: {s}\n", .{source});
+            return err;
+        };
+    }
 }
 
 test "parser rejects duplicate lexical names in classic for heads" {
