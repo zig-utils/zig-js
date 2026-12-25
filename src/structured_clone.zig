@@ -146,6 +146,7 @@ const Tag = enum(u8) {
     data_view,
     blob,
     file,
+    dom_exception,
 };
 
 // ---- writer -----------------------------------------------------------------
@@ -236,8 +237,7 @@ const Reader = struct {
 
     fn tag(r: *Reader) Error!Tag {
         const b = try r.byte();
-        if (b > @backingInt(Tag.file)) return error.Malformed;
-        return @fromBackingInt(@intCast(b));
+        return std.enums.fromInt(Tag, b) orelse error.Malformed;
     }
     fn byte(r: *Reader) Error!u8 {
         if (r.pos >= r.bytes.len) return error.Malformed;
@@ -284,12 +284,9 @@ const Serializer = struct {
     shared_tokens: std.ArrayListUnmanaged(SharedRefToken) = .empty,
 
     fn throwClone(s: *Serializer, what: []const u8) HostError {
-        // A structured-clone failure is a DataCloneError DOMException (not a plain
-        // TypeError). The call sites label their detail "DataCloneError: X"; the
-        // name carries that now, so strip the redundant prefix for the message.
-        const prefix = "DataCloneError: ";
-        const detail = if (std.mem.startsWith(u8, what, prefix)) what[prefix.len..] else what;
-        return s.self.throwDOMException("DataCloneError", detail);
+        // `what` says why to those who read this code; scripts get WebKit's text.
+        _ = what;
+        return s.self.throwDOMException("DataCloneError", "The object can not be cloned.");
     }
 
     fn writeStr(s: *Serializer, text: []const u8) HostError!void {
@@ -592,6 +589,13 @@ const Serializer = struct {
             for (entries, 0..) |entry, index| try s.ser(s.self.tempRoot(root_mark + index, entry), child_depth);
             return;
         }
+        if (o.object(s.self).getOwn("\x00dommsg")) |message| {
+            const text = try RootedValue.init(s.self, message);
+            try s.w.tag(.dom_exception);
+            try s.writeStr(o.object(s.self).errorName());
+            try s.writeValueStr(text.get(s.self));
+            return;
+        }
         if (o.object(s.self).behavior.is_error) {
             try s.w.tag(.error_obj);
             try s.writeStr(o.object(s.self).errorName());
@@ -683,7 +687,7 @@ const Serializer = struct {
         }
         // Reject unhandled host / thread / native-state objects instead of
         // silently cloning them as empty plain objects.
-        if (o.object(s.self).private_data_tag != .none)
+        if (!o.object(s.self).isPlainForClone())
             return s.throwClone("DataCloneError: this object cannot be cloned");
         try s.w.tag(.object);
         try s.serNamedProps(o.object(s.self), null, depth);
@@ -935,6 +939,7 @@ fn tagCreatesObject(tag: Tag) bool {
         .data_view,
         .blob,
         .file,
+        .dom_exception,
         => true,
         else => false,
     };
@@ -982,7 +987,7 @@ fn skipSerialized(r: *Reader, state: *SkipState, depth: u16) Reader.Error!void {
             const track = try r.flag();
             if (track and len != 0) return error.Malformed;
         },
-        .regexp => {
+        .regexp, .dom_exception => {
             _ = try r.str();
             _ = try r.str();
         },
@@ -1219,6 +1224,13 @@ const Deserializer = struct {
                     try d.self.nativeSetAdd(o.object(d.self), entry_frame.slot(0).*);
                     entry_frame.slot(0).* = Value.undef();
                 }
+                return o.get(d.self);
+            },
+            .dom_exception => {
+                const name = d.r.str() catch return d.fail();
+                const message = d.r.str() catch return d.fail();
+                const exception = try d.self.makeDOMExceptionWithoutStack(name, message);
+                const o = try d.rememberObject(exception.asObj());
                 return o.get(d.self);
             },
             .error_obj => {

@@ -2236,7 +2236,7 @@ var shared_prop_attr_state: std.atomic.Value(u8) = .init(0);
 fn sharedPropAttrs(which: SharedPropAttrs) *ObjectNameMapUnmanaged(PropAttr) {
     std.debug.assert(which != .none);
     if (shared_prop_attr_state.load(.acquire) != 2) initSharedPropAttrs();
-    return &shared_prop_attr_maps[@intFromEnum(which)];
+    return &shared_prop_attr_maps[@backingInt(which)];
 }
 
 fn initSharedPropAttrs() void {
@@ -2259,7 +2259,7 @@ fn initSharedPropAttrs() void {
 /// The preset `map` is, or `.none` for an Object's own private table.
 fn sharedPropAttrsKind(map: *const ObjectNameMapUnmanaged(PropAttr)) SharedPropAttrs {
     if (!map.isShared()) return .none;
-    for (1..4) |bits| if (map == &shared_prop_attr_maps[bits]) return @enumFromInt(bits);
+    for (1..4) |bits| if (map == &shared_prop_attr_maps[bits]) return @fromBackingInt(@intCast(bits));
     unreachable;
 }
 
@@ -6546,6 +6546,31 @@ pub const Object = struct {
             o.jsFunction() != null or o.errorCtor() != null or o.boundFunction() != null;
     }
 
+    /// Whether this is a web platform or Intl object, which keep their state in
+    /// properties that scripts cannot see.
+    pub fn hasInternalSlot(self: *Object) bool {
+        self.lockProperties();
+        defer self.unlockProperties();
+        var shape = self.shape;
+        while (shape) |sh| : (shape = sh.parent) {
+            if (sh.name) |name| if (!sh.deleted and isHiddenInternalKey(name)) return true;
+        }
+        return false;
+    }
+
+    /// Whether a structured clone may copy this as a plain object: not one of the
+    /// kinds with a state of their own, such as proxies, generators, iterators,
+    /// `arguments`, weak collections, and Intl and web platform objects.
+    pub fn isPlainForClone(self: *Object) bool {
+        if (self.is_arguments or self.is_weak or self.is_symbol or self.behavior.is_finalization_registry or self.private_data_tag != .none) return false;
+        if (self.proxyHandler() != null or self.proxy_revoked) return false;
+        if (self.coldState()) |cold| switch (cold.rare_tag.load(.acquire)) {
+            .none, .constructor => {},
+            else => return false,
+        };
+        return !self.hasInternalSlot();
+    }
+
     /// Own named property keys in insertion order (for `for-in` / enumeration).
     pub fn ownKeys(self: *const Object, arena: std.mem.Allocator) std.mem.Allocator.Error![]const []const u8 {
         return self.ownKeysWithScratch(arena, arena);
@@ -6783,9 +6808,9 @@ pub const Object = struct {
         if (m.isShared()) {
             // Step to the preset without `name`; a shared table is never
             // written, and this path must not allocate.
-            var bits: u2 = @intFromEnum(sharedPropAttrsKind(m));
+            var bits: u2 = @backingInt(sharedPropAttrsKind(m));
             if (std.mem.eql(u8, name, "length")) bits &= ~@as(u2, 1) else if (std.mem.eql(u8, name, "name")) bits &= ~@as(u2, 2) else return;
-            const next: ?*ObjectNameMapUnmanaged(PropAttr) = if (bits == 0) null else sharedPropAttrs(@enumFromInt(bits));
+            const next: ?*ObjectNameMapUnmanaged(PropAttr) = if (bits == 0) null else sharedPropAttrs(@fromBackingInt(@intCast(bits)));
             @atomicStore(?*ObjectNameMapUnmanaged(PropAttr), &self.coldState().?.attrs, next, .release);
             return;
         }

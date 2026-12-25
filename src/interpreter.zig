@@ -6704,17 +6704,23 @@ pub const Interpreter = struct {
     /// `code` derives from it, and `message` is the (possibly empty) detail. It
     /// is error-like (`is_error`) and chains through %DOMException.prototype% to
     /// %Error.prototype%; `name`/`message`/`code` are read by the prototype
-    /// accessors from cold error metadata and the hidden `\x00dommsg` slot.
+    /// accessors from cold error metadata and the hidden `\x00dommsg` slot,
+    /// which also tells these objects from others.
     pub fn makeDOMException(self: *Interpreter, name: []const u8, message: []const u8) EvalError!Value {
+        const result = try self.makeDOMExceptionWithoutStack(name, message);
+        try self.captureErrorStack(result.asObj());
+        return result;
+    }
+
+    /// As JavaScript constructs one: only those the engine throws have a stack.
+    pub fn makeDOMExceptionWithoutStack(self: *Interpreter, name: []const u8, message: []const u8) EvalError!Value {
         const obj = try gc_mod.allocObj(self.arena);
         obj.* = .{ .behavior = .{ .is_error = true } };
         try obj.setErrorNameOwned(self.arena, name);
-        try self.captureErrorStack(obj);
         if (self.env.get("DOMException")) |ctor_v| if (ctor_v.isObject()) {
             if (ctor_v.asObj().getOwn("prototype")) |p| if (p.isObject()) obj.setProtoAtomic(p.asObj());
         };
-        if (message.len > 0)
-            try obj.setOwn(self.arena, self.root_shape, "\x00dommsg", try Value.strAlloc(self.arena, message));
+        try obj.setOwn(self.arena, self.root_shape, "\x00dommsg", try Value.strAlloc(self.arena, message));
         return Value.obj(obj);
     }
 
@@ -29657,6 +29663,8 @@ fn errorStackGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
     // (proxy traps, getters) can't re-enter and blow the stack.
     const obj = this.asObj();
     if (!obj.behavior.is_error) return Value.undef();
+    // A DOMException that a script made has none.
+    if (obj.errorStackFrames().len == 0 and obj.getOwn("\x00dommsg") != null) return Value.undef();
     obj.markErrorInfoMaterialized();
     var scratch = self.stringScratch();
     defer scratch.deinit();
@@ -35227,7 +35235,8 @@ fn btoaFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
     var s_root: OperandFrame(1) = .{};
     s_root.enter(self);
     defer s_root.leave(self);
-    const s = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), s_root.slot(0));
+    if (args.len == 0) return self.throwError("TypeError", "btoa requires 1 argument (a string)");
+    const s = try self.toStringWtf8Rooted(args[0], s_root.slot(0));
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const scratch_alloc = scratch.allocator();
@@ -35248,7 +35257,7 @@ fn btoaFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
             cp = 0x100;
             i += 1;
         }
-        if (cp > 0xFF) return self.throwDOMException("InvalidCharacterError", "The string to be encoded contains characters outside of the Latin1 range.");
+        if (cp > 0xFF) return self.throwDOMException("InvalidCharacterError", "The string contains invalid characters.");
         try bytes.append(scratch_alloc, @intCast(cp));
     }
     const out_alloc = gc_mod.temporaryAllocator(self.arena);
@@ -35263,11 +35272,12 @@ fn atobFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
     var s_root: OperandFrame(1) = .{};
     s_root.enter(self);
     defer s_root.leave(self);
-    const s = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), s_root.slot(0));
+    if (args.len == 0) return self.throwError("TypeError", "atob requires 1 argument (a string)");
+    const s = try self.toStringWtf8Rooted(args[0], s_root.slot(0));
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const res = try decodeBase64(scratch.allocator(), s, false, .loose, std.math.maxInt(usize));
-    if (res.err) return self.throwDOMException("InvalidCharacterError", "The string to be decoded is not correctly encoded.");
+    if (res.err) return self.throwDOMException("InvalidCharacterError", "The string contains invalid characters.");
     const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(out_alloc);
@@ -44120,6 +44130,7 @@ fn queueMicrotaskFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
 fn structuredCloneFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    if (args.len == 0) return self.throwError("TypeError", "structuredClone requires 1 argument");
     const argument_roots = try self.pushTempRootSlice(args);
     defer self.restoreTempRoots(argument_roots);
     // This consumer finishes with its wire bytes before returning. Worker and
@@ -44131,7 +44142,7 @@ fn structuredCloneFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     var transfer: std.ArrayListUnmanaged(struct { slot: usize, fallback: Value }) = .empty;
     const options = if (args.len > 1) self.tempRoot(argument_roots + 1, args[1]) else Value.undef();
     if (!options.isUndefined() and !options.isNull()) {
-        if (!options.isObject()) return self.throwError("TypeError", "structuredClone options must be an object");
+        if (!options.isObject()) return self.throwError("TypeError", "Type error");
         const tv = try self.getProperty(options, "transfer");
         if (!tv.isUndefined() and !tv.isNull()) {
             if (!tv.isObject() or !tv.asObj().is_array)
@@ -44145,14 +44156,14 @@ fn structuredCloneFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
             for (snapshot, 0..) |fallback, index| {
                 const entry = self.tempRoot(transfer_roots + index, fallback);
                 if (!entry.isObject() or entry.asObj().arrayBuffer() == null)
-                    return self.throwDOMException("DataCloneError", "only ArrayBuffers are transferable");
+                    return self.throwDOMException("DataCloneError", "The object can not be cloned.");
                 const ab = entry.asObj().arrayBuffer().?;
-                if (ab.is_shared) return self.throwDOMException("DataCloneError", "a SharedArrayBuffer is not transferable");
-                if (ab.isDetached()) return self.throwDOMException("DataCloneError", "cannot transfer a detached ArrayBuffer");
-                if (ab.immutable) return self.throwDOMException("DataCloneError", "cannot transfer an immutable ArrayBuffer");
-                if (ab.is_wasm_memory) return self.throwDOMException("DataCloneError", "cannot transfer a WebAssembly.Memory buffer");
+                if (ab.is_shared) return self.throwDOMException("DataCloneError", "The object can not be cloned.");
+                if (ab.isDetached()) return self.throwDOMException("DataCloneError", "The object can not be cloned.");
+                if (ab.immutable) return self.throwDOMException("DataCloneError", "The object can not be cloned.");
+                if (ab.is_wasm_memory) return self.throwError("TypeError", "Cannot transfer a WebAssembly.Memory");
                 for (transfer.items) |seen| if (self.tempRoot(seen.slot, seen.fallback).asObj() == entry.asObj())
-                    return self.throwDOMException("DataCloneError", "duplicate transferable");
+                    return self.throwDOMException("DataCloneError", "Transfer list contains duplicate ArrayBuffer");
                 try transfer.append(operation_allocator, .{ .slot = transfer_roots + index, .fallback = fallback });
             }
         }
@@ -56775,35 +56786,37 @@ fn domExceptionCode(name: []const u8) u16 {
     return 0;
 }
 
+fn domExceptionMessage(self: *Interpreter, this: Value, comptime getter: []const u8) EvalError!Value {
+    if (this.isObject()) if (this.asObj().getOwn("\x00dommsg")) |message| return message;
+    return self.throwError("TypeError", "The DOMException." ++ getter ++ " getter can only be used on instances of DOMException");
+}
+
 // `name`/`message`/`code` are WebIDL attributes (prototype accessors), reading
 // per-instance state: `name` from cold error metadata, `message` from a
 // hidden slot, `code` derived from `name`.
 fn domExceptionNameGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return self.throwError("TypeError", "DOMException name getter called on non-object");
-    const en = this.asObj().errorName();
-    return try Value.strAlloc(self.arena, en);
+    _ = try domExceptionMessage(self, this, "name");
+    return try Value.strAlloc(self.arena, this.asObj().errorName());
 }
 fn domExceptionMessageGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return self.throwError("TypeError", "DOMException message getter called on non-object");
-    if (this.asObj().getOwn("\x00dommsg")) |m| return m;
-    return Value.str("");
+    return domExceptionMessage(self, this, "message");
 }
 fn domExceptionCodeGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return self.throwError("TypeError", "DOMException code getter called on non-object");
+    _ = try domExceptionMessage(self, this, "code");
     return Value.num(@floatFromInt(domExceptionCode(this.asObj().errorName())));
 }
 
 fn domExceptionConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'DOMException': Please use the 'new' operator");
-    var dom_roots_buf = [_]Value{ Value.undef(), Value.undef() };
+    if (self.new_target.isUndefined()) return throwCoded(self, "TypeError", "ERR_ILLEGAL_CONSTRUCTOR", "Use `new DOMException(...)` instead of `DOMException(...)`", false);
+    var dom_roots_buf: [3]Value = @splat(Value.undef());
     var dom_roots = OperandRoots{ .values = &dom_roots_buf, .previous = self.gc_operand_roots };
     self.gc_operand_roots = &dom_roots;
     defer self.gc_operand_roots = dom_roots.previous;
@@ -56811,8 +56824,20 @@ fn domExceptionConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) 
     defer scratch.deinit();
     const tmp = scratch.allocator();
     const message = if (args.len > 0 and !args[0].isUndefined()) try self.toStringWtf8RootedIn(tmp, args[0], &dom_roots_buf[0]) else "";
-    const name = if (args.len > 1 and !args[1].isUndefined()) try self.toStringWtf8RootedIn(tmp, args[1], &dom_roots_buf[1]) else "Error";
-    return self.makeDOMException(name, message);
+    // The second argument is a name, or as in Node an object with `name` and `cause`.
+    const options = if (args.len > 1) args[1] else Value.undef();
+    const has_options = options.isObject() and !options.asObj().is_symbol and !options.asObj().is_bigint;
+    const given_name = if (has_options) try self.getProperty(options, "name") else options;
+    dom_roots_buf[1] = given_name;
+    const name = if (given_name.isUndefined()) "Error" else try self.toStringWtf8RootedIn(tmp, given_name, &dom_roots_buf[1]);
+    const has_cause = has_options and try self.hasPropertyResult(options.asObj(), "cause");
+    if (has_cause) dom_roots_buf[2] = try self.getProperty(options, "cause");
+    const result = try forNewTarget(self, try self.makeDOMExceptionWithoutStack(name, message));
+    if (has_cause) {
+        try result.asObj().setOwn(self.arena, self.root_shape, "cause", dom_roots_buf[2]);
+        try result.asObj().setAttr(self.arena, "cause", .{ .writable = true, .enumerable = false, .configurable = true });
+    }
+    return result;
 }
 
 fn installDOMException(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalError!void {
@@ -56834,7 +56859,7 @@ fn installDOMException(env: *Environment, rs: *Shape, object_proto: *value.Objec
     const proto = try gc_mod.allocObj(a);
     proto.* = .{ .proto = error_proto };
     // WebIDL attributes are enumerable, configurable accessors.
-    inline for (.{ .{ "name", domExceptionNameGet }, .{ "message", domExceptionMessageGet }, .{ "code", domExceptionCodeGet } }) |g| {
+    inline for (.{ .{ "code", domExceptionCodeGet }, .{ "name", domExceptionNameGet }, .{ "message", domExceptionMessageGet } }) |g| {
         try setNativeGetter(a, rs, proto, g[0], g[1]);
         try proto.setAttr(a, g[0], .{ .enumerable = true, .configurable = true });
     }
@@ -58384,7 +58409,7 @@ pub fn signalAbort(self: *Interpreter, sig: *value.Object, reason: Value) EvalEr
     const root_mark = self.gc_temp_roots.items.len;
     defer self.restoreTempRoots(root_mark);
     const sig_root = try self.pushTempRoot(Value.obj(sig));
-    const r = if (reason.isUndefined()) try self.makeDOMException("AbortError", "This operation was aborted") else reason;
+    const r = if (reason.isUndefined()) try self.makeDOMException("AbortError", "The operation was aborted.") else reason;
     const r_root = try self.pushTempRoot(r);
     const tmp = gc_mod.temporaryAllocator(self.arena);
     var ordered: std.ArrayListUnmanaged(OrderedAbortSignal) = .empty;
@@ -58482,7 +58507,7 @@ fn abortSignalConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) v
     _ = this;
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    return self.throwError("TypeError", "Illegal constructor.");
+    return throwCoded(self, "TypeError", "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor", false);
 }
 fn abortSignalStaticAbortFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
@@ -62262,13 +62287,11 @@ fn cryptoGetRandomValuesFn(ctx: *anyopaque, this: Value, args: []const Value) va
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const av = if (args.len > 0) args[0] else Value.undef();
     if (!av.isObject() or av.asObj().typedArray() == null)
-        return self.throwDOMException("TypeMismatchError", "The provided value is not an integer-typed ArrayBufferView");
+        return self.throwDOMException("TypeMismatchError", "The data argument must be an integer-type TypedArray");
     const ta = av.asObj().typedArray().?;
     if (ta.kind == .f16 or ta.kind == .f32 or ta.kind == .f64)
-        return self.throwDOMException("TypeMismatchError", "The provided ArrayBufferView is of a floating-point type");
+        return self.throwDOMException("TypeMismatchError", "The data argument must be an integer-type TypedArray");
     const len = (ta.currentLength() orelse 0) * ta.kind.byteSize();
-    // getRandomValues quota: the byte length may not exceed 65536.
-    if (len > 65536) return self.throwDOMException("QuotaExceededError", "The ArrayBufferView's byte length exceeds the 65536 quota");
     if (len > 0) {
         const dest = ta.buffer.arrayBuffer().?.bytes()[ta.byte_offset .. ta.byte_offset + len];
         agent.engineIo().randomSecure(dest) catch return self.throwError("Error", "crypto.getRandomValues: secure randomness unavailable");

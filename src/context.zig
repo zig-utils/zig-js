@@ -9222,6 +9222,8 @@ pub const Context = struct {
     /// Full collection for a host that may be running beneath JavaScript, in a
     /// native function: the values its callers hold are found on the stack.
     pub fn collectGarbageForHost(self: *Context) void {
+        // The last callbacks of a context run once its heap is gone.
+        if (self.gc == null) return;
         const state = self.gc_state orelse return self.collectGarbage();
         if (!state.realms.isExecuting()) return self.collectGarbage();
         if (self.hasRunningJsThreads() or self.holdsJitGcConductor()) return;
@@ -21989,6 +21991,32 @@ test "TextEncoder encodeInto canonicalizes physical StringData" {
     )).asBool());
 }
 
+test "DOMException has the shape and errors of Bun's" {
+    try std.testing.expect((try evalIn(
+        \\const fails = (run, name, message, code) => {
+        \\  try { run(); } catch (e) { return e.name === name && e.message === message && e.code === code; }
+        \\  return false;
+        \\};
+        \\const withOptions = new DOMException("m", { name: "NotFoundError", cause: 5 });
+        \\class Sub extends DOMException { constructor() { super("s", "TimeoutError"); } }
+        \\const sub = new Sub();
+        \\const copy = structuredClone({ e: new DOMException("q", "DataError") }).e;
+        \\const cannotClone = "The object can not be cloned.", invalid = "The string contains invalid characters.";
+        \\Object.keys(DOMException.prototype).slice(0, 4).join() === "code,name,message,INDEX_SIZE_ERR" &&
+        \\  withOptions.name === "NotFoundError" && withOptions.code === 8 && withOptions.cause === 5 && Object.keys(withOptions).length === 0 &&
+        \\  !("cause" in new DOMException("a", {})) && new DOMException("a", null).name === "null" && new DOMException().stack === undefined &&
+        \\  sub instanceof Sub && sub.name === "TimeoutError" && sub.code === 23 &&
+        \\  copy instanceof DOMException && copy.name === "DataError" && copy.message === "q" &&
+        \\  fails(() => DOMException(), "TypeError", "Use `new DOMException(...)` instead of `DOMException(...)`", "ERR_ILLEGAL_CONSTRUCTOR") &&
+        \\  fails(() => DOMException.prototype.name, "TypeError", "The DOMException.name getter can only be used on instances of DOMException") &&
+        \\  [() => {}, new URL("a:b"), new Event("x"), new Headers(), Promise.resolve(), new Intl.NumberFormat("en"), new Proxy({ a: 1 }, {}), new FinalizationRegistry(() => {})].every(value => fails(() => structuredClone(value), "DataCloneError", cannotClone, 25)) &&
+        \\  fails(() => structuredClone(), "TypeError", "structuredClone requires 1 argument") &&
+        \\  fails(() => atob("*"), "InvalidCharacterError", invalid, 5) && fails(() => btoa("\u0100"), "InvalidCharacterError", invalid, 5) &&
+        \\  fails(() => btoa(), "TypeError", "btoa requires 1 argument (a string)") &&
+        \\  AbortSignal.abort().reason.message === "The operation was aborted."
+    )).asBool());
+}
+
 test "DOMException canonicalizes persistent physical StringData" {
     try std.testing.expect((try evalIn(
         \\const message = "caf\u00e9\u00ff";
@@ -21996,7 +22024,7 @@ test "DOMException canonicalizes persistent physical StringData" {
         \\const order = [];
         \\const exception = new DOMException(
         \\  { toString() { order.push("message"); return message; } },
-        \\  { toString() { order.push("name"); return name; } }
+        \\  { get name() { return { toString() { order.push("name"); return name; } }; } }
         \\);
         \\exception.message === message && exception.name === name &&
         \\  Error.prototype.toString.call(exception) === name + ": " + message &&
