@@ -43,6 +43,7 @@ const PaddedObjectLockCounters = struct {
 
 var stripes: [counter_stripes]PaddedObjectLockCounters = @splat(.{});
 var enabled: std.atomic.Value(bool) = .init(false);
+var reset_lock: std.atomic.Mutex = .unlocked;
 var next_stripe: std.atomic.Value(u32) = .init(0);
 threadlocal var tls_stripe: u8 = 0xff;
 
@@ -54,7 +55,13 @@ inline fn currentStripe() *ObjectLockCounters {
     return &stripes[assigned].counters;
 }
 
+/// Reset all stripes and enable profiling. Callers must invoke `reset()` at a
+/// quiescent boundary (before spawning worker threads or after joining them);
+/// `reset_lock` serializes concurrent `reset()`/`disable()` calls and `.release`
+/// pairs with `.acquire` loads in `record*`.
 pub fn reset() void {
+    while (!reset_lock.tryLock()) std.atomic.spinLoopHint();
+    defer reset_lock.unlock();
     enabled.store(false, .release);
     for (&stripes) |*slot| {
         const c = &slot.counters;
@@ -76,6 +83,8 @@ pub fn reset() void {
 }
 
 pub fn disable() void {
+    while (!reset_lock.tryLock()) std.atomic.spinLoopHint();
+    defer reset_lock.unlock();
     enabled.store(false, .release);
 }
 
@@ -101,7 +110,7 @@ pub fn snapshot() ObjectLockStats {
 }
 
 pub inline fn recordBackingLockAcquire(spins: usize) void {
-    if (!enabled.load(.monotonic)) return;
+    if (!enabled.load(.acquire)) return;
     const c = currentStripe();
     _ = c.object_backing_lock_acquires.fetchAdd(1, .monotonic);
     if (spins > 0) {
@@ -118,7 +127,7 @@ pub const PropertyLockReason = enum {
 };
 
 pub inline fn recordPropertyLockAcquire(spins: usize, reason: PropertyLockReason) void {
-    if (!enabled.load(.monotonic)) return;
+    if (!enabled.load(.acquire)) return;
     const c = currentStripe();
     _ = c.object_property_lock_acquires.fetchAdd(1, .monotonic);
     switch (reason) {
@@ -134,7 +143,7 @@ pub inline fn recordPropertyLockAcquire(spins: usize, reason: PropertyLockReason
 }
 
 pub inline fn recordElementLockAcquire(spins: usize) void {
-    if (!enabled.load(.monotonic)) return;
+    if (!enabled.load(.acquire)) return;
     const c = currentStripe();
     _ = c.object_element_lock_acquires.fetchAdd(1, .monotonic);
     if (spins > 0) {

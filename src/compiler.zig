@@ -254,6 +254,13 @@ const Loop = struct {
     /// one — and no more, so it never enters the target's own for-in/for-of
     /// close handler or a try/finally that lexically encloses the target.
     handler_depth: u32 = 0,
+    /// `active_finally` captured at each live `emitPushHandler` (parallel to
+    /// `handler_depth`). When an abrupt break/continue pops `to_pop > 0`
+    /// handlers, unwinding shrinks `exec.stack` to the outermost popped
+    /// handler's `stack_depth`, leaving `handler_active_finally[loop.handler_depth] - loop.active_finally`
+    /// enclosing finally records on the stack to drop once unwinding finishes.
+    handler_active_finally: std.ArrayListUnmanaged(u32) = .empty,
+    has_abrupt_jump: bool = false,
     /// `active_finally` at the target. A break/continue issued from inside
     /// `current - this` finally bodies leaves that many [value, kind] completion
     /// records on the operand stack, which it discards before jumping.
@@ -1974,7 +1981,6 @@ fn stmtHasDisposableDecl(node: *const ast.Node, floor: usize) error{StackExhaust
     if (stack_scan.stackAddress() <= floor) return error.StackExhausted;
     return switch (node.*) {
         .var_decl => |d| d.dispose != 0,
-        .block => |stmts| try stmtListHasDisposableDecl(stmts, floor),
         .decl_group => |stmts| try stmtListHasDisposableDecl(stmts, floor),
         else => false,
     };
@@ -2058,11 +2064,29 @@ fn isBoxedAstPayload(comptime T: type) bool {
 /// Whether `pred` holds for `node` or any node beneath it, nested functions
 /// and classes included: a structural walk over every child the tree types
 /// can hold, so no node kind is forgotten.
-fn anyNode(node: *const Node, context: anytype, floor: usize) error{StackExhausted}!bool {
-    if (stack_scan.stackAddress() <= floor) return error.StackExhausted;
-    if (context.matches(node)) return true;
-    switch (node.*) {
-        inline else => |payload| return anyChild(@TypeOf(payload), payload, context, floor),
+fn anyNode(start: *const Node, context: anytype, floor: usize) error{StackExhausted}!bool {
+    var node = start;
+    while (true) {
+        if (stack_scan.stackAddress() <= floor) return error.StackExhausted;
+        if (context.matches(node)) return true;
+        switch (node.*) {
+            .binary => |b| {
+                if (try anyNode(b.right, context, floor)) return true;
+                node = b.left;
+                continue;
+            },
+            .logical => |l| {
+                if (try anyNode(l.right, context, floor)) return true;
+                node = l.left;
+                continue;
+            },
+            .sequence => |s| {
+                if (try anyNode(s.second, context, floor)) return true;
+                node = s.first;
+                continue;
+            },
+            inline else => |payload| return anyChild(@TypeOf(payload), payload, context, floor),
+        }
     }
 }
 
@@ -2193,6 +2217,218 @@ fn simpleLexicalNames(arena: std.mem.Allocator, node: *const Node, names: *std.A
 /// declaration list), a `const` is never written, and no nested scope reuses
 /// their names, so no other binding can shadow them. Returns the declaring
 /// nodes, or null when the region keeps its Environment Records.
+const ScratchCandidate = struct {
+    declaring: *const Node,
+    is_const: bool,
+    seen_decl: bool = false,
+};
+
+fn patternTouchesCandidate(
+    pattern: *const Node,
+    candidates: *const SecureStringMapUnmanaged(ScratchCandidate),
+    floor: usize,
+) error{StackExhausted}!bool {
+    if (stack_scan.stackAddress() <= floor) return error.StackExhausted;
+    return switch (pattern.*) {
+        .identifier => |id| candidates.get(id) != null,
+        .obj_pattern => |op| blk: {
+            for (op.props) |p| if (try patternTouchesCandidate(p.target, candidates, floor)) break :blk true;
+            if (op.rest) |r| if (try patternTouchesCandidate(r, candidates, floor)) break :blk true;
+            break :blk false;
+        },
+        .arr_pattern => |ap| blk: {
+            for (ap.elems) |e| if (e.target) |t| if (try patternTouchesCandidate(t, candidates, floor)) break :blk true;
+            if (ap.rest) |r| if (try patternTouchesCandidate(r, candidates, floor)) break :blk true;
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+fn scanProgramScratchNode(
+    start: *const Node,
+    candidates: *const SecureStringMapUnmanaged(ScratchCandidate),
+    in_fn: bool,
+    in_init: bool,
+    active_declaring: ?*const Node,
+    floor: usize,
+) error{StackExhausted}!bool {
+    var node = start;
+    while (true) {
+        if (stack_scan.stackAddress() <= floor) return error.StackExhausted;
+        switch (node.*) {
+            .with_stmt => return true,
+            .identifier => |id| {
+                if (std.mem.eql(u8, id, "eval")) return true;
+                if (candidates.get(id)) |cand| {
+                    if (in_fn or in_init or !cand.seen_decl) return true;
+                }
+                return false;
+            },
+            .var_decl => |d| {
+                if (node != active_declaring and candidates.get(d.name) != null) return true;
+                if (d.init) |init_node| {
+                    const next_in_init = in_init or (node == active_declaring);
+                    return scanProgramScratchNode(init_node, candidates, in_fn, next_in_init, null, floor);
+                }
+                return false;
+            },
+            .destructure_decl => |d| {
+                if (try patternTouchesCandidate(d.pattern, candidates, floor)) return true;
+                if (try scanProgramScratchNode(d.pattern, candidates, in_fn, in_init, null, floor)) return true;
+                return scanProgramScratchNode(d.init, candidates, in_fn, in_init, null, floor);
+            },
+            .func_decl => |f| {
+                if (candidates.get(f.name) != null) return true;
+                for (f.params) |p| {
+                    if (p.pattern) |pat| if (try scanProgramScratchNode(pat, candidates, true, in_init, null, floor)) return true;
+                    if (p.default) |def| if (try scanProgramScratchNode(def, candidates, true, in_init, null, floor)) return true;
+                }
+                return scanProgramScratchNode(f.body, candidates, true, in_init, null, floor);
+            },
+            .function => |f| {
+                if (candidates.get(f.name) != null) return true;
+                for (f.params) |p| {
+                    if (p.pattern) |pat| if (try scanProgramScratchNode(pat, candidates, true, in_init, null, floor)) return true;
+                    if (p.default) |def| if (try scanProgramScratchNode(def, candidates, true, in_init, null, floor)) return true;
+                }
+                return scanProgramScratchNode(f.body, candidates, true, in_init, null, floor);
+            },
+            .class_expr => |c| {
+                if (candidates.get(c.name) != null) return true;
+                if (c.superclass) |sup| if (try scanProgramScratchNode(sup, candidates, in_fn, in_init, null, floor)) return true;
+                for (c.members) |m| {
+                    if (m.key_expr) |ke| if (try scanProgramScratchNode(ke, candidates, in_fn, in_init, null, floor)) return true;
+                    if (m.func) |fn_node| if (try scanProgramScratchNode(fn_node, candidates, true, in_init, null, floor)) return true;
+                    if (m.field_init) |fi| if (try scanProgramScratchNode(fi, candidates, true, in_init, null, floor)) return true;
+                    if (m.static_block) |sb| if (try scanProgramScratchNode(sb, candidates, true, in_init, null, floor)) return true;
+                }
+                return false;
+            },
+            .assign => |a| {
+                if (a.target.* == .identifier) {
+                    if (candidates.get(a.target.identifier)) |cand| {
+                        if (cand.is_const) return true;
+                    }
+                }
+                if (try scanProgramScratchNode(a.target, candidates, in_fn, in_init, null, floor)) return true;
+                node = a.value;
+                continue;
+            },
+            .op_assign => |a| {
+                if (a.target.* == .identifier) {
+                    if (candidates.get(a.target.identifier)) |cand| {
+                        if (cand.is_const) return true;
+                    }
+                }
+                if (try scanProgramScratchNode(a.target, candidates, in_fn, in_init, null, floor)) return true;
+                node = a.value;
+                continue;
+            },
+            .logical_assign => |a| {
+                if (a.target.* == .identifier) {
+                    if (candidates.get(a.target.identifier)) |cand| {
+                        if (cand.is_const) return true;
+                    }
+                }
+                if (try scanProgramScratchNode(a.target, candidates, in_fn, in_init, null, floor)) return true;
+                node = a.value;
+                continue;
+            },
+            .update => |u| {
+                if (u.target.* == .identifier) {
+                    if (candidates.get(u.target.identifier)) |cand| {
+                        if (cand.is_const) return true;
+                    }
+                }
+                node = u.target;
+                continue;
+            },
+            .obj_pattern, .arr_pattern => {
+                if (try patternTouchesCandidate(node, candidates, floor)) return true;
+                return scanProgramScratchChildren(node, candidates, in_fn, in_init, floor);
+            },
+            .try_stmt => |t| {
+                if (t.catch_param) |param| {
+                    if (try patternTouchesCandidate(param, candidates, floor)) return true;
+                }
+                return scanProgramScratchChildren(node, candidates, in_fn, in_init, floor);
+            },
+            .for_in => |f| {
+                if (f.decl_kind != null) {
+                    if (try patternTouchesCandidate(f.target, candidates, floor)) return true;
+                } else if (f.target.* == .identifier) {
+                    if (candidates.get(f.target.identifier)) |cand| {
+                        if (cand.is_const) return true;
+                    }
+                }
+                return scanProgramScratchChildren(node, candidates, in_fn, in_init, floor);
+            },
+            .binary => |b| {
+                if (try scanProgramScratchNode(b.right, candidates, in_fn, in_init, null, floor)) return true;
+                node = b.left;
+                continue;
+            },
+            .logical => |l| {
+                if (try scanProgramScratchNode(l.right, candidates, in_fn, in_init, null, floor)) return true;
+                node = l.left;
+                continue;
+            },
+            .sequence => |s| {
+                if (try scanProgramScratchNode(s.second, candidates, in_fn, in_init, null, floor)) return true;
+                node = s.first;
+                continue;
+            },
+            else => return scanProgramScratchChildren(node, candidates, in_fn, in_init, floor),
+        }
+    }
+}
+
+fn scanProgramScratchChildren(
+    node: *const Node,
+    candidates: *const SecureStringMapUnmanaged(ScratchCandidate),
+    in_fn: bool,
+    in_init: bool,
+    floor: usize,
+) error{StackExhausted}!bool {
+    switch (node.*) {
+        inline else => |payload| return scanProgramScratchChild(@TypeOf(payload), payload, candidates, in_fn, in_init, floor),
+    }
+}
+
+fn scanProgramScratchChild(
+    comptime T: type,
+    item: T,
+    candidates: *const SecureStringMapUnmanaged(ScratchCandidate),
+    in_fn: bool,
+    in_init: bool,
+    floor: usize,
+) error{StackExhausted}!bool {
+    switch (@typeInfo(T)) {
+        .optional => |info| return if (item) |present| scanProgramScratchChild(info.child, present, candidates, in_fn, in_init, floor) else false,
+        .pointer => |info| switch (info.size) {
+            .one => {
+                if (info.child == Node) return scanProgramScratchNode(item, candidates, in_fn, in_init, null, floor);
+                if (comptime isBoxedAstPayload(info.child)) return scanProgramScratchChild(info.child, item.*, candidates, in_fn, in_init, floor);
+                return false;
+            },
+            .slice => {
+                if (info.child == u8) return false;
+                for (item) |element| if (try scanProgramScratchChild(info.child, element, candidates, in_fn, in_init, floor)) return true;
+                return false;
+            },
+            else => return false,
+        },
+        .@"struct" => |info| {
+            inline for (info.field_names, info.field_types) |name, Field| {
+                if (try scanProgramScratchChild(Field, @field(item, name), candidates, in_fn, in_init, floor)) return true;
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
 fn programScratchNames(
     arena: std.mem.Allocator,
     declarations: []const *Node,
@@ -2202,33 +2438,55 @@ fn programScratchNames(
     var names: std.ArrayListUnmanaged(*const Node) = .empty;
     for (declarations) |declaration| if (!try simpleLexicalNames(arena, declaration, &names)) return null;
     if (names.items.len == 0) return null;
-    for (region) |maybe| if (maybe) |node| if (try anyNode(node, DynamicScope{}, floor)) return null;
+
+    var hash_state: CompileHashState = .{};
+    var candidates: SecureStringMapUnmanaged(ScratchCandidate) = .{ .state = &hash_state };
     for (names.items) |declaring| {
-        const declaration = declaring.var_decl;
-        const name = declaration.name;
-        const redeclares = DeclaresName{ .name = name, .floor = floor };
-        var before_declaration = true;
-        for (region) |maybe| {
-            const node = maybe orelse continue;
-            if (try nameRefInClosure(node, name, false, floor)) return null;
-            if (declaration.kind == .@"const" and try anyNode(node, AssignsName{ .name = name, .floor = floor }, floor)) return null;
-            if (try anyNode(node, PatternWritesName{ .name = name, .floor = floor }, floor)) return null;
-            if (try declaresNode(node, declaring, floor)) {
-                before_declaration = false;
-                // Its own list may bind the name nowhere else, not even in
-                // an initializer's nested scopes.
-                if (try listRedeclares(node, declaring, redeclares, floor)) return null;
-            } else {
-                if (try anyNode(node, redeclares, floor)) return null;
-                if (before_declaration and try nameRefInClosure(node, name, true, floor)) return null;
-            }
+        const decl = declaring.var_decl;
+        const gop = try candidates.getOrPut(arena, decl.name);
+        if (gop.found_existing) return null; // duplicate lexical name
+        gop.value_ptr.* = .{
+            .declaring = declaring,
+            .is_const = decl.kind == .@"const",
+        };
+    }
+
+    for (region) |maybe| {
+        const node = maybe orelse continue;
+        switch (node.*) {
+            .var_decl => |d| {
+                if (candidates.getPtr(d.name)) |cand| {
+                    if (cand.declaring == node) {
+                        if (d.init) |init_node| {
+                            if (try scanProgramScratchNode(init_node, &candidates, false, true, null, floor)) return null;
+                        }
+                        cand.seen_decl = true;
+                        continue;
+                    }
+                }
+                if (try scanProgramScratchNode(node, &candidates, false, false, null, floor)) return null;
+            },
+            .decl_group => |group| {
+                for (group) |item| {
+                    if (item.* == .var_decl) {
+                        if (candidates.getPtr(item.var_decl.name)) |cand| {
+                            if (cand.declaring == item) {
+                                if (item.var_decl.init) |init_node| {
+                                    if (try scanProgramScratchNode(init_node, &candidates, false, true, null, floor)) return null;
+                                }
+                                cand.seen_decl = true;
+                                continue;
+                            }
+                        }
+                    }
+                    if (try scanProgramScratchNode(item, &candidates, false, false, null, floor)) return null;
+                }
+            },
+            else => {
+                if (try scanProgramScratchNode(node, &candidates, false, false, null, floor)) return null;
+            },
         }
     }
-    // Every initializer of a declaration list runs before the names after
-    // it exist; refuse any initializer reading any of the region's names.
-    for (names.items) |declaring| if (declaring.var_decl.init) |init| {
-        for (names.items) |other| if (try nameRefInClosure(init, other.var_decl.name, true, floor)) return null;
-    };
     return names.items;
 }
 
@@ -2413,6 +2671,13 @@ pub const Compiler = struct {
     /// straight-line code. A catch or finally body runs with its own try's
     /// handler already popped, which the structured emission mirrors.
     handler_depth: u32 = 0,
+    /// `active_finally` captured at each live `emitPushHandler` (parallel to
+    /// `handler_depth`). When an abrupt break/continue pops `to_pop > 0`
+    /// handlers, unwinding shrinks `exec.stack` to the outermost popped
+    /// handler's `stack_depth`, leaving `handler_active_finally[loop.handler_depth] - loop.active_finally`
+    /// enclosing finally records on the stack to drop once unwinding finishes.
+    handler_active_finally: std.ArrayListUnmanaged(u32) = .empty,
+    has_abrupt_jump: bool = false,
     /// How many Environment Records above the current one a `using`
     /// declaration registers its resource in. Zero everywhere except while a
     /// `for` head runs under a captured lexical head environment, whose record
@@ -2554,6 +2819,7 @@ pub const Compiler = struct {
         try c.compileEnvironmentBody(program.program);
         _ = try chunk.emit(.halt, 0);
         chunk.scratch_count = c.scratch_count;
+        if (c.has_abrupt_jump and chunk.code.items.len >= (1 << 20)) return error.Unsupported;
         try chunk.finalize();
         return chunk;
     }
@@ -2612,6 +2878,7 @@ pub const Compiler = struct {
         try c.planEnvironmentDeclarations(fnode.body.block, fnode.params, !fnode.is_arrow);
         try c.compileStmt(fnode.body); // body is a block
         _ = try chunk.emit(.ret_undef, 0);
+        if (c.has_abrupt_jump and chunk.code.items.len >= (1 << 20)) return error.Unsupported;
         try chunk.finalize();
         return chunk;
     }
@@ -2665,6 +2932,7 @@ pub const Compiler = struct {
             try c.compileStmt(fnode.body);
             _ = try chunk.emit(.ret_undef, 0);
         }
+        if (c.has_abrupt_jump and chunk.code.items.len >= (1 << 20)) return error.Unsupported;
         try chunk.finalize();
         return chunk;
     }
@@ -3288,6 +3556,7 @@ pub const Compiler = struct {
         chunk.lexical_slots = scope.lexical_slots.items;
         try c.finalizeFrameCaptureLayout();
         try retainDebugLocalNames(arena, chunk, scope);
+        if (c.has_abrupt_jump and chunk.code.items.len >= (1 << 20)) return error.Unsupported;
         try chunk.finalize();
         return .{ .chunk = chunk, .local_count = scope.count };
     }
@@ -4250,7 +4519,30 @@ pub const Compiler = struct {
             _ = try self.chunk.emit(.load_undefined, 0);
             _ = try self.chunk.emitAB(.def_var, try self.chunk.addName(name), 0);
         }
+        // Wrap generator/async bodies with top-level `using`/`await using` in a
+        // disposal finally handler so normal exit, throw, return, and suspended
+        // `.return()`/`.throw()` all execute sync or async DisposeResources.
+        const disposable_scope = try stmtListHasDisposableDecl(stmts, self.stack_floor);
+        const await_using_count = if (disposable_scope and self.in_async) try stmtListAwaitUsingDeclCount(stmts, self.stack_floor) else 0;
+        const none = std.math.maxInt(u32);
+        var dispose_handler: ?usize = null;
+        if (disposable_scope) {
+            dispose_handler = try self.emitPushHandler(.push_handler, none, none);
+            self.finally_depth += 1;
+        }
         try self.compileHoistedStmtList(stmts);
+        if (dispose_handler) |handler| {
+            self.finally_depth -= 1;
+            try self.emitPopHandler();
+            _ = try self.chunk.emit(.push_completion, 0);
+            self.chunk.code.items[handler].b = @intCast(self.chunk.here());
+            if (await_using_count == 0) {
+                _ = try self.chunk.emit(.dispose_scope_completion, 0);
+            } else {
+                try self.emitAsyncDisposeRegion(await_using_count);
+            }
+            _ = try self.chunk.emit(.end_finally, 0);
+        }
     }
 
     /// BlockDeclarationInstantiation runs before source-order evaluation. A
@@ -4561,14 +4853,12 @@ pub const Compiler = struct {
                 // Every handler pushed since the target was entered belongs to a
                 // construct this jump exits, so it is popped, and each one that
                 // carries a finally runs first: `abrupt_*` unwinds exactly that
-                // many handlers, then jumps to the (patched) target. The bound is
-                // what keeps it out of the target's own for-in/for-of close
-                // handler and out of a try/finally that lexically encloses the
-                // target. With no handler to pop, a direct jump suffices; one
-                // crossing a repeated-body environment unwinds to the target's
-                // activation-local environment depth first.
-                try self.emitDiscardActiveFinallyRecords(loop);
+                // many handlers, then jumps to the (patched) target. Only discard
+                // active finally records inline when `to_pop == 0`; when inner
+                // handlers remain, popping early would shrink `exec.stack` below
+                // the inner handler's `stack_depth`.
                 const to_pop = self.handler_depth - loop.handler_depth;
+                if (to_pop == 0) try self.emitDiscardActiveFinallyRecords(loop);
                 const op: bc.Op = if (to_pop > 0)
                     (if (is_break) .abrupt_break else .abrupt_continue)
                 else if (self.environment_depth > loop.environment_depth)
@@ -4777,7 +5067,13 @@ pub const Compiler = struct {
         defer self.popLexicalScope();
         const repeated_captures = self.repeated_body_captures;
         var captured_environment = false;
+        var disposable_scope = false;
+        var await_using_count: usize = 0;
         for (cases) |case| {
+            if (try stmtListHasDisposableDecl(case.body, self.stack_floor)) {
+                disposable_scope = true;
+                if (self.in_async) await_using_count += try stmtListAwaitUsingDeclCount(case.body, self.stack_floor);
+            }
             if (self.scope == null) {
                 captured_environment = captured_environment or try environmentBlockNeedsRecord(case.body, self.stack_floor);
                 continue;
@@ -4790,18 +5086,28 @@ pub const Compiler = struct {
 
         // The whole CaseBlock is one lexical scope. Its bindings enter the TDZ
         // after discriminant evaluation but before any case-test evaluation.
-        if (captured_environment) {
+        const needs_env = captured_environment or disposable_scope;
+        if (needs_env) {
             try self.emitEnterEnvironment();
-            for (cases) |case| {
-                if (self.scope == null)
-                    try self.emitEnvironmentLexicals(case.body)
-                else
-                    try self.emitDeclareRepeatedBodyList(case.body, repeated_captures.?);
+            if (captured_environment) {
+                for (cases) |case| {
+                    if (self.scope == null)
+                        try self.emitEnvironmentLexicals(case.body)
+                    else
+                        try self.emitDeclareRepeatedBodyList(case.body, repeated_captures.?);
+                }
             }
         }
         if (self.scope != null) for (cases) |case| try self.emitLexicalInitializersForList(case.body);
         // Instantiate the whole CaseBlock, including clauses that never execute.
         for (cases) |case| try self.emitHoistedFunctions(case.body, false);
+
+        const none = std.math.maxInt(u32);
+        var dispose_handler: ?usize = null;
+        if (disposable_scope) {
+            dispose_handler = try self.emitPushHandler(.push_handler, none, none);
+            self.finally_depth += 1;
+        }
 
         const sw = try self.pushLoop();
         sw.is_switch = true;
@@ -4833,7 +5139,19 @@ pub const Compiler = struct {
         self.chunk.patchTo(to_default, default_target orelse end);
         for (sw.breaks.items) |j| self.chunk.patchTo(j, end);
         self.popLoop();
-        if (captured_environment) try self.emitExitEnvironment();
+        if (dispose_handler) |handler| {
+            self.finally_depth -= 1;
+            try self.emitPopHandler();
+            _ = try self.chunk.emit(.push_completion, 0);
+            self.chunk.code.items[handler].b = @intCast(self.chunk.here());
+            if (await_using_count == 0) {
+                _ = try self.chunk.emit(.dispose_scope_completion, 0);
+            } else {
+                try self.emitAsyncDisposeRegion(await_using_count);
+            }
+            _ = try self.chunk.emit(.end_finally, 0);
+        }
+        if (needs_env) try self.emitExitEnvironment();
     }
 
     fn compileIf(self: *Compiler, cond: *Node, consequent: *Node, alternate: ?*Node) CompileError!void {
@@ -6314,6 +6632,16 @@ pub const Compiler = struct {
     fn compileTaggedTemplate(self: *Compiler, site: *Node, tag: *Node, exprs: []*Node, is_tail: bool) CompileError!void {
         const ti = try self.chunk.addTemplate(site);
         const argc: u32 = @intCast(1 + exprs.len); // strings object + each substitution
+        if (tag.* == .optional_chain and tag.optional_chain.* == .member) {
+            // `(obj?.tag)`...`` preserves the member Reference receiver `obj`
+            // while terminating inner short-circuiting.
+            try self.compileParenthesizedOptionalMemberReference(tag.optional_chain.member);
+            _ = try self.chunk.emit(.swap, 0); // [method, recv]
+            _ = try self.chunk.emit(.template_object, ti);
+            for (exprs) |e| try self.compileExpr(e);
+            try self.recordTaggedTemplateSite(try self.chunk.emit(if (is_tail) .tail_call_with_this else .call_with_this, argc), site);
+            return;
+        }
         if (tag.* == .member and tag.member.computed == null and !tag.member.optional) {
             // `obj.tag`...`` → this = obj. Fetch the tag (RequireObjectCoercible +
             // any getter) BEFORE the arguments, per spec order.
@@ -7035,13 +7363,12 @@ pub const Compiler = struct {
         try self.emitLoadActivationTemp(it); // this
         _ = try ch.emitAB(.call_with_this, 0, 0); // it.return()
         if (async_d) _ = try ch.emit(.await_op, 0);
+        _ = try ch.emit(.assert_iter_result, 0); // IteratorClose requires Object result
         _ = try ch.emit(.pop, 0); // ignore the close result
         ch.patchToHere(to_after_close);
-        // throw new TypeError(...)
-        _ = try ch.emit(.load_var, try ch.addName("TypeError"));
-        _ = try ch.emit(.load_const, try ch.addConst(Value.str("The iterator does not provide a 'throw' method")));
-        _ = try ch.emit(.new_call, 1);
-        _ = try ch.emit(.throw_op, 0);
+        // ECMA-262 15.5.5 step 7.b.iii.4: throw intrinsic %TypeError% directly
+        // without consulting user-mutable global/lexical `TypeError`.
+        _ = try ch.emit(.throw_type_error, try ch.addConst(Value.str("The iterator does not provide a 'throw' method")));
         // has a `throw` method: r = m.call(it, recv_v)
         ch.patchToHere(to_has_throw);
         try self.emitLoadActivationTemp(m);
@@ -7054,13 +7381,22 @@ pub const Compiler = struct {
 
         // --- return branch ---
         ch.patchToHere(to_return);
+        // ECMA-262 27.6.3.8 AsyncGeneratorUnwrapYieldResumption awaits the
+        // resumption value ONLY for `return` (before GetMethod(it, "return")),
+        // never for `next` or `throw`.
+        if (async_d) {
+            try self.emitLoadActivationTemp(recv_v);
+            _ = try ch.emit(.await_op, 0);
+            try self.emitStoreActivationTempDiscard(recv_v);
+        }
         // m = GetMethod(it, "return")
         try self.emitLoadActivationTemp(it);
         _ = try ch.emit(.get_prop, try ch.addName("return"));
         try self.emitDefineActivationTemp(m);
         const to_has_return = try self.emitJumpIfNotStrictlyNullish(m);
-        // No `return` method: the delegating generator itself returns recv_v
-        // (Await it first in an async generator), running any enclosing finally.
+        // No `return` method: ECMA-262 15.5.5 step 7.c.iii awaits
+        // `received.[[Value]]` in an async generator before returning it
+        // (running any enclosing finally).
         try self.emitLoadActivationTemp(recv_v);
         if (async_d) _ = try ch.emit(.await_op, 0);
         _ = try ch.emit(.abrupt_return, 0);
@@ -7112,14 +7448,6 @@ pub const Compiler = struct {
         _ = try ch.emit(.gen_yield_star, 0); // resume pushes [value, kind] (kind on top)
         try self.emitStoreActivationTempDiscard(recv_k);
         try self.emitStoreActivationTempDiscard(recv_v);
-        if (async_d) {
-            // AsyncGeneratorYield resumes through
-            // AsyncGeneratorUnwrapYieldResumption, which awaits the completion
-            // value before yield* forwards it to next/throw/return handling.
-            try self.emitLoadActivationTemp(recv_v);
-            _ = try ch.emit(.await_op, 0);
-            try self.emitStoreActivationTempDiscard(recv_v);
-        }
         _ = try ch.emit(.jump, @intCast(top));
 
         // yield* evaluates to the final `r.value` when the inner iterator is done.
@@ -7247,7 +7575,7 @@ pub const Compiler = struct {
         }, 0);
 
         _ = try self.chunk.emit(.pop, 0);
-        try self.compileExpr(assignment.value);
+        try self.compileNamedExpr(assignment.value, if (!assignment.target_parenthesized) name else null);
         if (reference) |binding|
             try self.emitStoreBindingReferenceLeavingValue(binding)
         else
@@ -7601,7 +7929,7 @@ pub const Compiler = struct {
 
     fn classHasPrivateBoundNames(members: []const ast.ClassMember) bool {
         for (members) |member|
-            if (member.key_expr == null and value_mod.isRawPrivateName(member.key)) return true;
+            if (member.is_private) return true;
         return false;
     }
 
@@ -7830,6 +8158,7 @@ pub const Compiler = struct {
     /// incoming exception; it is still one handler.
     fn emitPushHandler(self: *Compiler, op: bc.Op, catch_pc: u32, finally_pc: u32) CompileError!usize {
         const at = try self.chunk.emitAB(op, catch_pc, finally_pc);
+        try self.handler_active_finally.append(self.arena, self.active_finally);
         self.handler_depth += 1;
         return at;
     }
@@ -7837,17 +8166,25 @@ pub const Compiler = struct {
     fn emitPopHandler(self: *Compiler) CompileError!void {
         std.debug.assert(self.handler_depth > 0);
         _ = try self.chunk.emit(.pop_handler, 0);
+        _ = self.handler_active_finally.pop();
         self.handler_depth -= 1;
     }
 
-    /// The operand of an `abrupt_break`/`abrupt_continue`: the target's
-    /// environment depth in the low half and the number of handlers to pop in
-    /// the high half. Both are activation-local nesting counts, far below the
-    /// split; a program that somehow exceeds it tree-walks instead.
+    /// The operand of an `abrupt_break`/`abrupt_continue`:
+    /// - bits 21..31 (11 bits): `to_pop` handlers to unwind
+    /// - bits 10..20 (11 bits): target lexical environment depth
+    /// - bits  0..9  (10 bits): enclosing finally `[cval, kind]` records still
+    ///   above the target's stack depth after the outermost popped handler
+    ///   restores its `stack_depth`.
     fn abruptJumpOperand(self: *Compiler, loop: *const Loop) CompileError!u32 {
         const to_pop = self.handler_depth - loop.handler_depth;
-        if (to_pop > std.math.maxInt(u16) or loop.environment_depth > std.math.maxInt(u16)) return error.Unsupported;
-        return loop.environment_depth | (to_pop << 16);
+        const outermost_af = self.handler_active_finally.items[loop.handler_depth];
+        std.debug.assert(outermost_af >= loop.active_finally);
+        const drop_records = outermost_af - loop.active_finally;
+        if (to_pop >= (1 << 11) or loop.environment_depth >= (1 << 11) or drop_records >= (1 << 10))
+            return error.Unsupported;
+        self.has_abrupt_jump = true;
+        return (to_pop << 21) | (loop.environment_depth << 10) | drop_records;
     }
 
     /// A break/continue issued from inside a finally body overrides that

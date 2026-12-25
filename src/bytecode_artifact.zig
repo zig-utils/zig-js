@@ -93,16 +93,33 @@ const StringPoolBuilder = struct {
     allocator: std.mem.Allocator,
     list: std.ArrayListUnmanaged([]const u8) = .empty,
     index: std.StringHashMapUnmanaged(u32) = .empty,
+    owned: std.ArrayListUnmanaged([]u8) = .empty,
 
     fn deinit(self: *StringPoolBuilder) void {
+        for (self.owned.items) |buf| self.allocator.free(buf);
+        self.owned.deinit(self.allocator);
         self.list.deinit(self.allocator);
         self.index.deinit(self.allocator);
     }
 
     fn intern(self: *StringPoolBuilder, s: []const u8) !u32 {
-        if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidUtf8;
+        if (!artifact_format.isValidWtf8(s)) return error.InvalidUtf8;
         if (self.index.get(s)) |existing| return existing;
         const idx = std.math.cast(u32, self.list.items.len) orelse return error.ResourceLimitExceeded;
+        try self.list.append(self.allocator, s);
+        try self.index.put(self.allocator, s, idx);
+        return idx;
+    }
+
+    fn internOwned(self: *StringPoolBuilder, s: []u8) !u32 {
+        errdefer self.allocator.free(s);
+        if (!artifact_format.isValidWtf8(s)) return error.InvalidUtf8;
+        if (self.index.get(s)) |existing| {
+            self.allocator.free(s);
+            return existing;
+        }
+        const idx = std.math.cast(u32, self.list.items.len) orelse return error.ResourceLimitExceeded;
+        try self.owned.append(self.allocator, s);
         try self.list.append(self.allocator, s);
         try self.index.put(self.allocator, s, idx);
         return idx;
@@ -275,7 +292,8 @@ pub fn encodeChunkWithSourceMap(
             const canonical = Value.num(v.asNum());
             consts[i] = .{ .f64_bits = canonical.rawBits() };
         } else if (v.isString()) {
-            const s_idx = try pool.intern(v.asStr());
+            const wtf8 = try v.asWtf8Owned(allocator);
+            const s_idx = try pool.internOwned(wtf8);
             consts[i] = .{ .string_ref = s_idx };
         } else {
             return error.UnsupportedConstant;
@@ -422,7 +440,7 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
     const binding_plan_len = chunk.binding_reference_plans.items.len;
     const eval_plan_len = chunk.direct_eval_plans.items.len;
 
-    if (chunk.param_count > local_count and local_count != 0) return error.InvalidSlotMetadata;
+    if (chunk.param_count > local_count) return error.InvalidSlotMetadata;
     if (chunk.rest_parameter_index) |ri| {
         if (ri >= chunk.parameter_slots.len) return error.InvalidSlotMetadata;
     }
@@ -437,6 +455,10 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
     for (chunk.default_parameter_indices) |idx| if (idx >= chunk.parameter_slots.len) return error.InvalidSlotMetadata;
     if (chunk.mapped_parameter_indices.len != 0 and chunk.mapped_parameter_indices.len > local_count)
         return error.InvalidSlotMetadata;
+    for (chunk.mapped_parameter_indices) |param_idx| {
+        if (param_idx != std.math.maxInt(u32) and param_idx >= chunk.param_count)
+            return error.InvalidSlotMetadata;
+    }
     for (chunk.lexical_slots) |slot| if (slot >= local_count) return error.InvalidSlotMetadata;
     for (chunk.frame_capture_layout.uncaptured_slots) |slot| if (slot >= local_count) return error.InvalidSlotMetadata;
     if (chunk.debug_local_names.len != 0 and chunk.debug_local_names.len > local_count)
@@ -444,6 +466,38 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
 
     for (chunk.binding_reference_plans.items) |plan| {
         if (plan.name_index >= name_len) return error.InvalidOperandIndex;
+        switch (plan.fallback.op) {
+            .load_local,
+            .load_local_mapped,
+            .load_local_lexical,
+            .store_local,
+            .store_local_mapped,
+            .store_local_lexical,
+            => if (plan.fallback.a >= local_count) return error.InvalidOperandIndex,
+            .load_upval,
+            .load_upval_mapped,
+            .load_upval_lexical,
+            .store_upval,
+            .store_upval_mapped,
+            .store_upval_lexical,
+            => {
+                const slot = if (plan.fallback.op == .store_upval_lexical)
+                    plan.fallback.b & ~(@as(u32, 1) << 31)
+                else
+                    plan.fallback.b;
+                if (plan.fallback.a == 0 and slot >= local_count) return error.InvalidOperandIndex;
+            },
+            else => return error.InvalidOperandIndex,
+        }
+    }
+    for (chunk.direct_eval_plans.items) |plan| {
+        for (plan.scopes) |scope| {
+            if (scope.frame_depth == 0) {
+                for (scope.bindings) |binding| {
+                    if (binding.slot >= local_count) return error.InvalidSlotMetadata;
+                }
+            }
+        }
     }
 
     // Verify call_sites & evaluation_sites are strictly sorted and in-bounds.
@@ -459,6 +513,23 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
             return error.InvalidSiteTable;
     }
 
+    var total_env_enters: u32 = 0;
+    var total_class_strict_enters: u32 = 0;
+    var total_handler_pushes: u32 = 0;
+    var total_push_completions: u32 = 0;
+    for (chunk.code.items) |inst| {
+        switch (inst.op) {
+            .enter_block => {
+                total_env_enters +|= 1;
+                if ((inst.a & bc.block_environment_class) != 0) total_class_strict_enters +|= 1;
+            },
+            .enter_with => total_env_enters +|= 1,
+            .push_handler, .push_handler_catch, .push_handler_outer => total_handler_pushes +|= 1,
+            .push_completion => total_push_completions +|= 1,
+            else => {},
+        }
+    }
+
     const handler_none = std.math.maxInt(u32);
     for (chunk.code.items) |inst| {
         switch (inst.op) {
@@ -470,7 +541,7 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
             .template_object,
             => return error.UnsupportedAstDependency,
 
-            .load_const => if (inst.a >= const_len) return error.InvalidOperandIndex,
+            .load_const, .throw_type_error => if (inst.a >= const_len) return error.InvalidOperandIndex,
 
             .load_bigint,
             .load_var,
@@ -480,6 +551,8 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
             .def_lex,
             .name_anon,
             .init_prop,
+            .init_class_field,
+            .init_private_field,
             .get_prop,
             .get_private_name,
             .super_get,
@@ -529,20 +602,77 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
             .super_construct_default,
             => if (inst.a >= local_count) return error.InvalidOperandIndex,
 
+            .load_upval,
+            .load_upval_mapped,
+            .load_upval_lexical,
+            .store_upval,
+            .store_upval_mapped,
+            .store_upval_lexical,
+            => {
+                const slot = if (inst.op == .store_upval_lexical)
+                    inst.b & ~(@as(u32, 1) << 31)
+                else
+                    inst.b;
+                if (inst.a == 0 and slot >= local_count) return error.InvalidOperandIndex;
+            },
+
+            .require_object_coercible => {
+                if (inst.b != 0 and inst.b - 1 >= name_len) return error.InvalidOperandIndex;
+            },
+
             .scratch_store,
             .scratch_load,
             => if (inst.a >= scratch_count) return error.InvalidOperandIndex,
 
             .jump,
-            .jump_env,
             .jump_if_false,
             .jump_if_true_peek,
             .jump_if_false_peek,
             .jump_if_nullish_peek,
             .jump_if_not_nullish_peek,
+            => if (inst.a > code_len) return error.InvalidJumpTarget,
+
+            .jump_env => {
+                if (inst.a > code_len) return error.InvalidJumpTarget;
+                if (inst.b > total_env_enters) return error.InvalidOperandIndex;
+            },
+
             .abrupt_break,
             .abrupt_continue,
-            => if (inst.a > code_len) return error.InvalidJumpTarget,
+            => {
+                if (inst.a > code_len or inst.a >= (1 << 20)) return error.InvalidJumpTarget;
+                const to_pop: u32 = inst.b >> 21;
+                const env_depth: u32 = (inst.b >> 10) & ((1 << 11) - 1);
+                const drop_records: u32 = inst.b & ((1 << 10) - 1);
+                if (to_pop > total_handler_pushes or env_depth > total_env_enters or drop_records > total_handler_pushes)
+                    return error.InvalidOperandIndex;
+            },
+
+            .exit_block => {
+                if (total_env_enters == 0) return error.InvalidOperandIndex;
+                if ((inst.a & bc.block_environment_class) != 0 and total_class_strict_enters == 0)
+                    return error.InvalidOperandIndex;
+            },
+
+            .exit_with => {
+                if (total_env_enters == 0) return error.InvalidOperandIndex;
+            },
+
+            .pop_handler => {
+                if (total_handler_pushes == 0) return error.InvalidOperandIndex;
+            },
+
+            .push_completion => {
+                if (inst.a > 4) return error.InvalidOperandIndex;
+            },
+
+            .end_finally,
+            .dispose_scope_completion,
+            .dispose_seed_completion,
+            => {
+                if (total_handler_pushes == 0 and total_push_completions == 0)
+                    return error.InvalidOperandIndex;
+            },
 
             .push_handler,
             .push_handler_catch,
@@ -605,6 +735,7 @@ pub fn decodeChunkWithSourceMap(
     defer decoded.deinit();
 
     if (decoded.kind != .js_bytecode) return error.InvalidArtifactKind;
+    if (decoded.handlers.len != 0) return error.MalformedBytecodePayload;
 
     var r = Reader{ .data = decoded.code };
     const pver = try r.readU16();
@@ -1000,7 +1131,7 @@ fn validateModuleMetadata(
     meta: ModuleMetadata,
     code_len: usize,
 ) BytecodeArtifactError!void {
-    if (meta.specifier.len == 0 or !std.unicode.utf8ValidateSlice(meta.specifier))
+    if (meta.specifier.len == 0 or !artifact_format.isValidWtf8(meta.specifier))
         return error.InvalidModuleMetadata;
     try validateSourceLocs(meta.source_locs, code_len);
 
@@ -1008,11 +1139,11 @@ fn validateModuleMetadata(
     var attr_keys: std.StringHashMapUnmanaged(void) = .empty;
     defer attr_keys.deinit(allocator);
     for (meta.requested_modules) |req| {
-        if (req.specifier.len == 0 or !std.unicode.utf8ValidateSlice(req.specifier))
+        if (req.specifier.len == 0 or !artifact_format.isValidWtf8(req.specifier))
             return error.InvalidModuleMetadata;
         attr_keys.clearRetainingCapacity();
         for (req.attributes) |attr| {
-            if (attr.key.len == 0 or !std.unicode.utf8ValidateSlice(attr.key) or !std.unicode.utf8ValidateSlice(attr.value))
+            if (attr.key.len == 0 or !artifact_format.isValidWtf8(attr.key) or !artifact_format.isValidWtf8(attr.value))
                 return error.InvalidModuleMetadata;
             const gop = try attr_keys.getOrPut(allocator, attr.key);
             if (gop.found_existing) return error.InvalidModuleMetadata;
@@ -1025,11 +1156,11 @@ fn validateModuleMetadata(
     for (meta.import_entries) |imp| {
         if (imp.module_request_index >= meta.requested_modules.len)
             return error.InvalidModuleRequestIndex;
-        if (imp.local_name.len == 0 or !std.unicode.utf8ValidateSlice(imp.local_name))
+        if (imp.local_name.len == 0 or !artifact_format.isValidWtf8(imp.local_name))
             return error.InvalidModuleMetadata;
         switch (imp.kind) {
             .named => {
-                if (imp.import_name.len == 0 or !std.unicode.utf8ValidateSlice(imp.import_name))
+                if (imp.import_name.len == 0 or !artifact_format.isValidWtf8(imp.import_name))
                     return error.InvalidModuleMetadata;
             },
             .default, .namespace => {
@@ -1045,7 +1176,7 @@ fn validateModuleMetadata(
     defer export_names.deinit(allocator);
     for (meta.local_exports) |exp| {
         if (exp.export_name.len == 0 or exp.local_name.len == 0 or
-            !std.unicode.utf8ValidateSlice(exp.export_name) or !std.unicode.utf8ValidateSlice(exp.local_name))
+            !artifact_format.isValidWtf8(exp.export_name) or !artifact_format.isValidWtf8(exp.local_name))
             return error.InvalidModuleMetadata;
         const gop = try export_names.getOrPut(allocator, exp.export_name);
         if (gop.found_existing) return error.DuplicateExportName;
@@ -1054,7 +1185,7 @@ fn validateModuleMetadata(
         if (exp.module_request_index >= meta.requested_modules.len)
             return error.InvalidModuleRequestIndex;
         if (exp.export_name.len == 0 or exp.import_name.len == 0 or
-            !std.unicode.utf8ValidateSlice(exp.export_name) or !std.unicode.utf8ValidateSlice(exp.import_name))
+            !artifact_format.isValidWtf8(exp.export_name) or !artifact_format.isValidWtf8(exp.import_name))
             return error.InvalidModuleMetadata;
         const gop = try export_names.getOrPut(allocator, exp.export_name);
         if (gop.found_existing) return error.DuplicateExportName;

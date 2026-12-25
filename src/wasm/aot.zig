@@ -31,10 +31,15 @@ pub const semantics_version: u32 = 1;
 
 /// Stable wire CPU feature bitmask encoded into `CompatibilityKey.cpu_features`
 /// so AOT artifacts can opt into ISA extensions (ARMv8.1-A LSE atomics,
-/// ARMv8.2-A DotProd `SDOT`) and fail closed on hosts lacking them (#499 / #1204).
+/// ARMv8.2-A DotProd `SDOT`, x86-64 SSSE3/SSE4.1/SSE4.2/POPCNT) and fail closed
+/// on hosts lacking them (#499 / #1204).
 pub const CpuFeature = struct {
     pub const aarch64_lse: u64 = 1 << 0;
     pub const aarch64_dotprod: u64 = 1 << 1;
+    pub const x86_64_ssse3: u64 = 1 << 2;
+    pub const x86_64_sse4_1: u64 = 1 << 3;
+    pub const x86_64_sse4_2: u64 = 1 << 4;
+    pub const x86_64_popcnt: u64 = 1 << 5;
 };
 
 /// Returns the `CpuFeature` bitmask supported by the current host CPU.
@@ -42,6 +47,17 @@ pub fn hostCpuFeatures() u64 {
     var mask: u64 = 0;
     if (optimize.host_has_lse) mask |= CpuFeature.aarch64_lse;
     if (optimize.host_has_dotprod) mask |= CpuFeature.aarch64_dotprod;
+    if (comptime builtin.cpu.arch == .x86_64) {
+        var ecx: u32 = 0;
+        asm volatile ("cpuid"
+            : [ecx] "={ecx}" (ecx),
+            : [eax] "{eax}" (@as(u32, 1)),
+            : .{ .eax = true, .ebx = true, .edx = true });
+        if ((ecx & (@as(u32, 1) << 9)) != 0) mask |= CpuFeature.x86_64_ssse3;
+        if ((ecx & (@as(u32, 1) << 19)) != 0) mask |= CpuFeature.x86_64_sse4_1;
+        if ((ecx & (@as(u32, 1) << 20)) != 0) mask |= CpuFeature.x86_64_sse4_2;
+        if ((ecx & (@as(u32, 1) << 23)) != 0) mask |= CpuFeature.x86_64_popcnt;
+    }
     return mask;
 }
 
@@ -100,104 +116,297 @@ fn hashU64(h: *std.crypto.hash.sha2.Sha256, v: u64) void {
     h.update(&buf);
 }
 
+fn hashBytes(h: *std.crypto.hash.sha2.Sha256, bytes: []const u8) void {
+    hashU32(h, @intCast(bytes.len));
+    h.update(bytes);
+}
+
+fn hashBlockType(h: *std.crypto.hash.sha2.Sha256, bt: types.BlockType) void {
+    hashU32(h, @intFromEnum(std.meta.activeTag(bt)));
+    switch (bt) {
+        .empty => {},
+        .value => |vt| hashU64(h, @intFromEnum(vt)),
+        .explicit_value => |vals| {
+            hashU32(h, @intCast(vals.len));
+            for (vals) |vt| hashU64(h, @intFromEnum(vt));
+        },
+        .type_index => |idx| hashU32(h, idx),
+    }
+}
+
+fn hashStorageType(h: *std.crypto.hash.sha2.Sha256, st: types.StorageType) void {
+    hashU32(h, @intFromEnum(std.meta.activeTag(st)));
+    switch (st) {
+        .value => |vt| hashU64(h, @intFromEnum(vt)),
+        .i8, .i16 => {},
+    }
+}
+
+fn hashTableType(h: *std.crypto.hash.sha2.Sha256, tt: types.TableType) void {
+    hashU64(h, @intFromEnum(tt.elem));
+    hashU64(h, tt.limits.min);
+    hashU64(h, tt.limits.max orelse std.math.maxInt(u64));
+    h.update(&.{ @intFromBool(tt.address == .i64), @intFromBool(tt.init != null) });
+    if (tt.init) |init_expr| hashConstExpr(h, init_expr);
+}
+
+fn hashMemType(h: *std.crypto.hash.sha2.Sha256, m: types.MemType) void {
+    hashU64(h, m.limits.min);
+    hashU64(h, m.limits.max orelse std.math.maxInt(u64));
+    h.update(&.{ @intFromBool(m.shared), @intFromBool(m.address == .i64) });
+}
+
+fn hashInstr(h: *std.crypto.hash.sha2.Sha256, instr: types.Instr) void {
+    hashU32(h, @intFromEnum(instr.op));
+    hashU32(h, @intFromEnum(std.meta.activeTag(instr.imm)));
+    switch (instr.imm) {
+        .none => {},
+        .idx => |v| hashU32(h, v),
+        .type => |vt| hashU64(h, @intFromEnum(vt)),
+        .i32 => |v| hashU32(h, @bitCast(v)),
+        .i64 => |v| hashU64(h, @bitCast(v)),
+        .f32 => |v| hashU32(h, v),
+        .f64 => |v| hashU64(h, v),
+        .memarg => |m| {
+            hashU64(h, m.offset);
+            hashU32(h, m.align_);
+            hashU32(h, m.memory_index);
+        },
+        .call_indirect => |ci| {
+            hashU32(h, ci.type_index);
+            hashU32(h, ci.table_index);
+        },
+        .block => |b| {
+            hashBlockType(h, b.type);
+            hashU32(h, b.else_pc);
+            hashU32(h, b.end_pc);
+        },
+        .try_table => |tt| {
+            hashBlockType(h, tt.block.type);
+            hashU32(h, tt.block.else_pc);
+            hashU32(h, tt.block.end_pc);
+            hashU32(h, @intCast(tt.catches.len));
+            for (tt.catches) |c| {
+                hashU32(h, @intFromEnum(std.meta.activeTag(c)));
+                switch (c) {
+                    .catch_tag, .catch_ref => |t| {
+                        hashU32(h, t.tag_index);
+                        hashU32(h, t.label_index);
+                    },
+                    .catch_all, .catch_all_ref => |l| hashU32(h, l),
+                }
+            }
+        },
+        .br_table => |bt| {
+            hashU32(h, @intCast(bt.targets.len));
+            for (bt.targets) |t| hashU32(h, t);
+            hashU32(h, bt.default);
+        },
+        .indices => |ix| {
+            hashU32(h, ix.first);
+            hashU32(h, ix.second);
+        },
+        .simd => |op| hashU32(h, @intFromEnum(op)),
+        .simd_v128 => |sv| {
+            hashU32(h, @intFromEnum(sv.op));
+            hashU64(h, @truncate(sv.bits));
+            hashU64(h, @truncate(sv.bits >> 64));
+        },
+        .simd_shuffle => |ss| {
+            hashU32(h, @intFromEnum(ss.op));
+            h.update(&ss.lanes);
+        },
+        .simd_lane => |sl| {
+            hashU32(h, @intFromEnum(sl.op));
+            h.update(&.{sl.lane});
+        },
+        .simd_memarg => |sm| {
+            hashU32(h, @intFromEnum(sm.op));
+            hashU64(h, sm.memarg.offset);
+            hashU32(h, sm.memarg.align_);
+            hashU32(h, sm.memarg.memory_index);
+        },
+        .simd_memarg_lane => |sml| {
+            hashU32(h, @intFromEnum(sml.op));
+            hashU64(h, sml.memarg.offset);
+            hashU32(h, sml.memarg.align_);
+            hashU32(h, sml.memarg.memory_index);
+            h.update(&.{sml.lane});
+        },
+        .atomic => |op| hashU32(h, @intFromEnum(op)),
+        .atomic_memarg => |am| {
+            hashU32(h, @intFromEnum(am.op));
+            hashU64(h, am.memarg.offset);
+            hashU32(h, am.memarg.align_);
+            hashU32(h, am.memarg.memory_index);
+        },
+        .gc => |op| hashU32(h, @intFromEnum(op)),
+        .gc_type => |gt| {
+            hashU32(h, @intFromEnum(gt.op));
+            hashU32(h, gt.type_index);
+        },
+        .gc_type_field => |gtf| {
+            hashU32(h, @intFromEnum(gtf.op));
+            hashU32(h, gtf.type_index);
+            hashU32(h, gtf.field_index);
+        },
+        .gc_two_indices => |gti| {
+            hashU32(h, @intFromEnum(gti.op));
+            hashU32(h, gti.first);
+            hashU32(h, gti.second);
+        },
+        .gc_heap => |gh| {
+            hashU32(h, @intFromEnum(gh.op));
+            hashU64(h, @intFromEnum(gh.heap));
+        },
+        .gc_cast_branch => |gcb| {
+            hashU32(h, @intFromEnum(gcb.op));
+            h.update(&.{ @intFromBool(gcb.source_nullable), @intFromBool(gcb.target_nullable) });
+            hashU32(h, gcb.label_index);
+            hashU64(h, @intFromEnum(gcb.source_heap));
+            hashU64(h, @intFromEnum(gcb.target_heap));
+        },
+    }
+}
+
+fn hashConstExpr(h: *std.crypto.hash.sha2.Sha256, expr: types.ConstExpr) void {
+    hashU32(h, @intFromEnum(std.meta.activeTag(expr)));
+    switch (expr) {
+        .i32 => |v| hashU32(h, @bitCast(v)),
+        .i64 => |v| hashU64(h, @bitCast(v)),
+        .f32 => |v| hashU32(h, v),
+        .f64 => |v| hashU64(h, v),
+        .v128 => |v| {
+            hashU64(h, @truncate(v));
+            hashU64(h, @truncate(v >> 64));
+        },
+        .global => |idx| hashU32(h, idx),
+        .ref_null => |vt| hashU64(h, @intFromEnum(vt)),
+        .ref_func => |idx| hashU32(h, idx),
+        .extended => |ext| {
+            hashU32(h, @intCast(ext.instrs.len));
+            for (ext.instrs) |instr| hashInstr(h, instr);
+        },
+    }
+}
+
 /// Deterministic, address-independent 16-byte canonical fingerprint of a
-/// validated WebAssembly module's types, imports, globals, memories, and code.
+/// validated WebAssembly module's types, imports, tables, memories, globals,
+/// tags, exports, segments, and code.
 pub fn moduleFingerprint(mod: *const types.Module) [16]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
-    h.update("zig-js:wasm-mod:v1");
+    h.update("zig-js:wasm-mod:v2");
     hashU64(&h, featureFlags(mod.features));
     hashU32(&h, mod.imported_funcs);
     hashU32(&h, mod.imported_tables);
     hashU32(&h, mod.imported_mems);
     hashU32(&h, mod.imported_globals);
+    hashU32(&h, mod.imported_tags);
+    hashU32(&h, @intCast(mod.types.len));
+    hashU32(&h, @intCast(mod.rec_groups.len));
+    hashU32(&h, @intCast(mod.imports.len));
     hashU32(&h, @intCast(mod.funcs.len));
+    hashU32(&h, @intCast(mod.tables.len));
     hashU32(&h, @intCast(mod.mems.len));
     hashU32(&h, @intCast(mod.globals.len));
+    hashU32(&h, @intCast(mod.tags.len));
     hashU32(&h, @intCast(mod.exports.len));
+    hashU32(&h, @intCast(mod.elems.len));
+    hashU32(&h, @intCast(mod.datas.len));
+    hashU32(&h, mod.start orelse std.math.maxInt(u32));
+    hashU32(&h, mod.data_count orelse std.math.maxInt(u32));
 
-    for (mod.funcs) |type_idx| {
-        hashU32(&h, type_idx);
-        if (mod.funcTypeAt(type_idx)) |ft| {
-            hashU32(&h, @intCast(ft.params.len));
-            for (ft.params) |p| hashU64(&h, @intFromEnum(p));
-            hashU32(&h, @intCast(ft.results.len));
-            for (ft.results) |r| hashU64(&h, @intFromEnum(r));
+    for (mod.rec_groups) |rg| {
+        hashU32(&h, rg.start);
+        hashU32(&h, rg.len);
+    }
+    for (mod.types) |def| {
+        hashU32(&h, def.rec_group);
+        hashU32(&h, def.rec_index);
+        h.update(&.{@intFromBool(def.subtype.final)});
+        hashU32(&h, @intCast(def.subtype.supertypes.len));
+        for (def.subtype.supertypes) |sup| hashU32(&h, sup);
+        hashU32(&h, @intFromEnum(std.meta.activeTag(def.subtype.composite)));
+        switch (def.subtype.composite) {
+            .func => |ft| {
+                hashU32(&h, @intCast(ft.params.len));
+                for (ft.params) |p| hashU64(&h, @intFromEnum(p));
+                hashU32(&h, @intCast(ft.results.len));
+                for (ft.results) |r| hashU64(&h, @intFromEnum(r));
+            },
+            .struct_ => |st| {
+                hashU32(&h, @intCast(st.fields.len));
+                for (st.fields) |f| {
+                    hashStorageType(&h, f.storage);
+                    h.update(&.{@intFromBool(f.mutable)});
+                }
+            },
+            .array => |arr| {
+                hashStorageType(&h, arr.field.storage);
+                h.update(&.{@intFromBool(arr.field.mutable)});
+            },
         }
     }
-    for (mod.mems) |m| {
-        hashU64(&h, m.limits.min);
-        hashU64(&h, m.limits.max orelse std.math.maxInt(u64));
-        h.update(&.{ @intFromBool(m.shared), @intFromBool(m.address == .i64) });
+    for (mod.imports) |imp| {
+        hashBytes(&h, imp.module);
+        hashBytes(&h, imp.name);
+        hashU32(&h, @intFromEnum(std.meta.activeTag(imp.desc)));
+        switch (imp.desc) {
+            .func => |type_idx| hashU32(&h, type_idx),
+            .table => |tt| hashTableType(&h, tt),
+            .mem => |mt| hashMemType(&h, mt),
+            .global => |gt| {
+                hashU64(&h, @intFromEnum(gt.val));
+                h.update(&.{@intFromBool(gt.mutable)});
+            },
+            .tag => |tag| hashU32(&h, tag.type_index),
+        }
     }
+    for (mod.funcs) |type_idx| {
+        hashU32(&h, type_idx);
+    }
+    for (mod.tables) |tt| hashTableType(&h, tt);
+    for (mod.mems) |m| hashMemType(&h, m);
     for (mod.globals) |g| {
         hashU64(&h, @intFromEnum(g.type.val));
         h.update(&.{@intFromBool(g.type.mutable)});
+        hashConstExpr(&h, g.init);
+    }
+    for (mod.tags) |t| hashU32(&h, t.type_index);
+    for (mod.exports) |exp| {
+        hashBytes(&h, exp.name);
+        h.update(&.{@intFromEnum(exp.kind)});
+        hashU32(&h, exp.index);
+    }
+    for (mod.elems) |el| {
+        hashU64(&h, @intFromEnum(el.type));
+        hashU32(&h, @intFromEnum(std.meta.activeTag(el.mode)));
+        switch (el.mode) {
+            .passive, .declarative => {},
+            .active => |act| {
+                hashU32(&h, act.table);
+                hashConstExpr(&h, act.offset);
+            },
+        }
+        hashU32(&h, @intCast(el.init.len));
+        for (el.init) |init_expr| hashConstExpr(&h, init_expr);
+    }
+    for (mod.datas) |d| {
+        hashU32(&h, @intFromEnum(std.meta.activeTag(d.mode)));
+        switch (d.mode) {
+            .passive => {},
+            .active => |act| {
+                hashU32(&h, act.mem);
+                hashConstExpr(&h, act.offset);
+            },
+        }
+        hashBytes(&h, d.bytes);
     }
     for (mod.code) |body| {
         hashU32(&h, @intCast(body.locals.len));
         for (body.locals) |vt| hashU64(&h, @intFromEnum(vt));
         hashU32(&h, @intCast(body.instrs.len));
-        for (body.instrs) |instr| {
-            hashU32(&h, @intFromEnum(instr.op));
-            switch (instr.imm) {
-                .none => {},
-                .idx => |v| hashU32(&h, v),
-                .type => |vt| hashU64(&h, @intFromEnum(vt)),
-                .i32 => |v| hashU32(&h, @bitCast(v)),
-                .i64 => |v| hashU64(&h, @bitCast(v)),
-                .f32 => |v| hashU32(&h, v),
-                .f64 => |v| hashU64(&h, v),
-                .memarg => |m| {
-                    hashU64(&h, m.offset);
-                    hashU32(&h, m.align_);
-                    hashU32(&h, m.memory_index);
-                },
-                .call_indirect => |ci| {
-                    hashU32(&h, ci.type_index);
-                    hashU32(&h, ci.table_index);
-                },
-                .br_table => |bt| {
-                    hashU32(&h, @intCast(bt.targets.len));
-                    for (bt.targets) |t| hashU32(&h, t);
-                    hashU32(&h, bt.default);
-                },
-                .simd => |op| hashU32(&h, @intFromEnum(op)),
-                .simd_v128 => |sv| {
-                    hashU32(&h, @intFromEnum(sv.op));
-                    hashU64(&h, @truncate(sv.bits));
-                    hashU64(&h, @truncate(sv.bits >> 64));
-                },
-                .simd_shuffle => |ss| {
-                    hashU32(&h, @intFromEnum(ss.op));
-                    h.update(&ss.lanes);
-                },
-                .simd_lane => |sl| {
-                    hashU32(&h, @intFromEnum(sl.op));
-                    h.update(&.{sl.lane});
-                },
-                .simd_memarg => |sm| {
-                    hashU32(&h, @intFromEnum(sm.op));
-                    hashU64(&h, sm.memarg.offset);
-                    hashU32(&h, sm.memarg.align_);
-                    hashU32(&h, sm.memarg.memory_index);
-                },
-                .simd_memarg_lane => |sml| {
-                    hashU32(&h, @intFromEnum(sml.op));
-                    hashU64(&h, sml.memarg.offset);
-                    hashU32(&h, sml.memarg.align_);
-                    hashU32(&h, sml.memarg.memory_index);
-                    h.update(&.{sml.lane});
-                },
-                .atomic => |op| hashU32(&h, @intFromEnum(op)),
-                .atomic_memarg => |am| {
-                    hashU32(&h, @intFromEnum(am.op));
-                    hashU64(&h, am.memarg.offset);
-                    hashU32(&h, am.memarg.align_);
-                    hashU32(&h, am.memarg.memory_index);
-                },
-                else => hashU32(&h, @intFromEnum(std.meta.activeTag(instr.imm))),
-            }
-        }
+        for (body.instrs) |instr| hashInstr(&h, instr);
     }
     var full: [32]u8 = undefined;
     h.final(&full);
@@ -205,10 +414,53 @@ pub fn moduleFingerprint(mod: *const types.Module) [16]u8 {
 }
 
 fn moduleMem0Usable(mod: *const types.Module) bool {
-    if (mod.imported_mems > 0) return false;
-    if (mod.mems.len == 0) return false;
-    const m0 = mod.mems[0];
+    if (mod.totalMems() == 0) return false;
+    const m0 = mod.memoryType(0);
     return m0.address == .i32 and !m0.shared;
+}
+
+fn funcRequiredX86Features(body: *const types.FuncBody) u64 {
+    var mask: u64 = 0;
+    for (body.instrs) |instr| {
+        switch (instr.op) {
+            .i32_popcnt, .i64_popcnt => mask |= CpuFeature.x86_64_popcnt,
+            .f32_ceil, .f32_floor, .f32_trunc, .f32_nearest, .f64_ceil, .f64_floor, .f64_trunc, .f64_nearest => mask |= CpuFeature.x86_64_sse4_1,
+            .simd => mask |= CpuFeature.x86_64_ssse3 | CpuFeature.x86_64_sse4_1 | CpuFeature.x86_64_sse4_2,
+            else => {},
+        }
+    }
+    return mask;
+}
+
+fn funcNeedsV128(mod: *const types.Module, fty: types.FuncType, body: *const types.FuncBody) bool {
+    for (fty.params) |vt| if (vt == .v128) return true;
+    for (fty.results) |vt| if (vt == .v128) return true;
+    for (body.locals) |vt| if (vt == .v128) return true;
+    for (body.instrs) |instr| {
+        switch (instr.op) {
+            .simd => return true,
+            .typed_select => if (instr.imm.type == .v128) return true,
+            .global_get, .global_set => {
+                if (instr.imm.idx < mod.totalGlobals() and mod.globalType(instr.imm.idx).val == .v128)
+                    return true;
+            },
+            .call, .return_call => {
+                if (instr.imm.idx < mod.totalFuncs()) {
+                    const callee_ty = mod.funcType(instr.imm.idx);
+                    for (callee_ty.params) |vt| if (vt == .v128) return true;
+                    for (callee_ty.results) |vt| if (vt == .v128) return true;
+                }
+            },
+            .call_indirect, .return_call_indirect => {
+                if (mod.funcTypeAt(instr.imm.call_indirect.type_index)) |callee_ty| {
+                    for (callee_ty.params) |vt| if (vt == .v128) return true;
+                    for (callee_ty.results) |vt| if (vt == .v128) return true;
+                }
+            },
+            else => {},
+        }
+    }
+    return false;
 }
 
 fn funcHasCalls(body: *const types.FuncBody) bool {
@@ -243,6 +495,8 @@ pub fn compileModule(
             try strings.append(allocator, exp.name);
         }
     }
+
+    var required_x86_features: u64 = 0;
 
     for (0..mod.funcs.len) |i| {
         const def_idx: u32 = @intCast(i);
@@ -343,6 +597,10 @@ pub fn compileModule(
         if (maybe_cc) |*cc| {
             defer cc.deinit();
 
+            if (isa == .x86_64) {
+                required_x86_features |= funcRequiredX86Features(&mod.code[def_idx]);
+            }
+
             // Fail-closed contract verification on every function before packaging.
             const env = backend_contract.ArtifactEnvelope{
                 .abi = opts.target_abi,
@@ -404,7 +662,7 @@ pub fn compileModule(
         .engine_semantics_version = semantics_version,
         .feature_flags = featureFlags(mod.features),
         .target_abi = opts.target_abi,
-        .cpu_features = opts.cpu_features,
+        .cpu_features = opts.cpu_features | required_x86_features,
         .deps_fingerprint = moduleFingerprint(mod),
     };
     return try artifact_format.encode(allocator, .{
@@ -471,6 +729,8 @@ const PackedFuncMeta = struct {
 pub const SharedAotModule = struct {
     allocator: std.mem.Allocator,
     compat_digest: [32]u8,
+    module_fingerprint: [16]u8,
+    feature_flags: u64,
     raw_sha256: [32]u8,
     payload_sha256: [32]u8,
     /// Single packed RX mapping on macOS/Linux (`null` when `funcs.len == 0`
@@ -538,13 +798,16 @@ pub const SharedAotModule = struct {
         defer decoded.deinit();
         if (decoded.kind != .wasm_aot) return error.InvalidArtifactKind;
         if ((decoded.constants.len % fields_per_func) != 0) return error.MalformedAotMetadata;
+        if (max_code_bytes) |cap| {
+            if (decoded.code.len > cap) return error.CodeBudgetExceeded;
+        }
 
         const fn_count = decoded.constants.len / fields_per_func;
         const funcs = try allocator.alloc(PackedFuncMeta, fn_count);
         errdefer allocator.free(funcs);
 
-        // Phase 1: validate ALL descriptors, code bounds, alignment, and
-        // backend contracts BEFORE touching executable memory!
+        // Phase 1: validate ALL descriptors, module signatures, code bounds,
+        // alignment, and backend contracts BEFORE touching executable memory!
         var prev_def: ?u32 = null;
         var prev_end_off: usize = 0;
         var total_code_bytes: usize = 0;
@@ -562,26 +825,51 @@ pub const SharedAotModule = struct {
             const epilogue_off = try readConstU32(decoded.constants[base + 9]);
             const saved_packed = try readConstU32(decoded.constants[base + 10]);
 
-            if (def_idx >= mod.funcs.len) return error.MalformedAotMetadata;
+            if (def_idx >= mod.funcs.len or def_idx >= mod.code.len) return error.MalformedAotMetadata;
             if (prev_def) |p| if (def_idx <= p) return error.MalformedAotMetadata;
             prev_def = def_idx;
 
-            if (code_off < prev_end_off or (code_off % 16) != 0) return error.MalformedAotMetadata;
+            if ((flags_bits & ~@as(u32, 0xF)) != 0) return error.MalformedAotMetadata;
+            const fty = mod.funcTypeAt(mod.funcs[def_idx]) orelse return error.MalformedAotMetadata;
+            const body = &mod.code[def_idx];
+            if (param_count != fty.params.len or result_count != fty.results.len) return error.MalformedAotMetadata;
+            const expected_locals = std.math.add(u32, param_count, @as(u32, @intCast(body.locals.len))) catch
+                return error.MalformedAotMetadata;
+            if (total_locals != expected_locals) return error.MalformedAotMetadata;
+            const min_slots = @max(total_locals, @max(param_count, result_count));
+            const has_v128 = (flags_bits & 4) != 0;
+            const max_slots: u32 = if (has_v128) @intCast(baseline.max_frame_slots_v128) else @intCast(baseline.max_frame_slots);
+            if (frame_slots < min_slots or frame_slots > max_slots) return error.MalformedAotMetadata;
+            if (!has_v128 and funcNeedsV128(mod, fty, body)) return error.MalformedAotMetadata;
+
+            // Enforce exact 16-byte zero-padded packing so unverified executable
+            // bytes cannot be smuggled into inter-function gaps.
+            const expected_off = std.mem.alignForward(usize, prev_end_off, 16);
+            if (code_off != expected_off) return error.MalformedAotMetadata;
             const end_off = std.math.add(usize, code_off, code_len) catch return error.MalformedAotMetadata;
             if (end_off > decoded.code.len or code_len == 0) return error.MalformedAotMetadata;
+            for (decoded.code[prev_end_off..code_off]) |pad_byte| {
+                if (pad_byte != 0) return error.MalformedAotMetadata;
+            }
             prev_end_off = end_off;
             const fn_code = decoded.code[code_off..end_off];
 
             const unwind: observability.UnwindPlan = switch (unwind_kind) {
-                1 => .{ .aarch64_frame_pointer = .{
-                    .epilogue_offset = epilogue_off,
-                    .saved_gpr_count = @truncate(saved_packed & 0xff),
-                    .saved_float_count = @truncate((saved_packed >> 8) & 0xff),
-                } },
-                2 => .{ .x86_64_frame_pointer = .{
-                    .epilogue_offset = epilogue_off,
-                    .saved_gpr_count = @truncate(saved_packed & 0xff),
-                } },
+                1 => blk: {
+                    if ((saved_packed >> 16) != 0) return error.MalformedAotMetadata;
+                    break :blk .{ .aarch64_frame_pointer = .{
+                        .epilogue_offset = epilogue_off,
+                        .saved_gpr_count = @truncate(saved_packed & 0xff),
+                        .saved_float_count = @truncate((saved_packed >> 8) & 0xff),
+                    } };
+                },
+                2 => blk: {
+                    if ((saved_packed >> 8) != 0) return error.MalformedAotMetadata;
+                    break :blk .{ .x86_64_frame_pointer = .{
+                        .epilogue_offset = epilogue_off,
+                        .saved_gpr_count = @truncate(saved_packed & 0xff),
+                    } };
+                },
                 else => return error.MalformedAotMetadata,
             };
             const used_opt = (flags_bits & 8) != 0;
@@ -612,6 +900,14 @@ pub const SharedAotModule = struct {
                 .used_optimizer = used_opt,
                 .unwind = unwind,
             };
+        }
+
+        // Reject trailing unverified executable bytes beyond the last function.
+        if (prev_end_off != decoded.code.len) {
+            if (fn_count == 0 or decoded.code.len - prev_end_off >= 16) return error.MalformedAotMetadata;
+            for (decoded.code[prev_end_off..]) |pad_byte| {
+                if (pad_byte != 0) return error.MalformedAotMetadata;
+            }
         }
 
         // Phase 2: publish verified machine code into W^X executable memory.
@@ -665,6 +961,8 @@ pub const SharedAotModule = struct {
         shared.* = .{
             .allocator = allocator,
             .compat_digest = computeCompatDigest(expected),
+            .module_fingerprint = expected.deps_fingerprint,
+            .feature_flags = expected.feature_flags,
             .raw_sha256 = raw_sha256,
             .payload_sha256 = decoded.sha256,
             .packed_memory = packed_mem,
@@ -683,6 +981,10 @@ pub const SharedAotModule = struct {
     ) AotError!LoadReport {
         if (!baseline.supported) return error.UnsupportedTarget;
         if (executable_memory.runtimePolicy() == .restricted_no_jit) return error.PolicyRestricted;
+        if (!std.mem.eql(u8, &self.module_fingerprint, &moduleFingerprint(inst.module)))
+            return error.DependencyRevisionMismatch;
+        if (self.feature_flags != featureFlags(inst.module.features))
+            return error.FeatureFlagsMismatch;
 
         const store = (try inst.ensureNativeBaselineStore()) orelse return error.UnsupportedTarget;
         const entries = try allocator.alloc(baseline.SharedPrecompiledEntry, self.funcs.len);
@@ -872,6 +1174,17 @@ pub const WasmAotCache = struct {
         host_cpu_features: u64,
         limits: artifact_format.ResourceLimits,
     ) AotError!SharedAotHandle {
+        return self.getOrPublishWithBudget(mod, bytes, host_cpu_features, limits, null);
+    }
+
+    fn getOrPublishWithBudget(
+        self: *WasmAotCache,
+        mod: *const types.Module,
+        bytes: []const u8,
+        host_cpu_features: u64,
+        limits: artifact_format.ResourceLimits,
+        max_code_bytes: ?usize,
+    ) AotError!SharedAotHandle {
         const host_abi = backend_contract.TargetAbi.host() orelse return error.TargetMismatch;
         if (!baseline.supported) return error.UnsupportedTarget;
         if (executable_memory.runtimePolicy() == .restricted_no_jit) return error.PolicyRestricted;
@@ -895,8 +1208,13 @@ pub const WasmAotCache = struct {
                 if (std.mem.eql(u8, &entry.compat_digest, &compat_digest) and
                     std.mem.eql(u8, &entry.raw_sha256, &raw_sha256))
                 {
-                    if (bytes.len > limits.max_artifact_bytes or entry.code_bytes > limits.max_code_bytes)
+                    if (bytes.len > limits.max_artifact_bytes or
+                        entry.code_bytes > limits.max_code_bytes or
+                        entry.funcs.len * fields_per_func > limits.max_constants)
                         return error.ResourceLimitExceeded;
+                    if (max_code_bytes) |cap| {
+                        if (entry.code_bytes > cap) return error.CodeBudgetExceeded;
+                    }
                     self.promoteToMruLocked(idx);
                     entry.retain();
                     self.hits += 1;
@@ -912,74 +1230,88 @@ pub const WasmAotCache = struct {
             bytes,
             host_cpu_features,
             limits,
-            null,
+            max_code_bytes,
         );
 
-        var evicted_batch: [32]*SharedAotModule = undefined;
-        var evicted_len: usize = 0;
         var duplicate_to_drop: ?*SharedAotModule = null;
         var result: *SharedAotModule = published;
+        var counted_miss = false;
 
-        {
-            self.lock();
-            defer self.unlock();
-            self.misses += 1;
+        while (true) {
+            var evicted_batch: [32]*SharedAotModule = undefined;
+            var evicted_len: usize = 0;
+            var need_more_evictions = false;
 
-            var found_existing: ?usize = null;
-            for (self.entries.items, 0..) |entry, idx| {
-                if (std.mem.eql(u8, &entry.compat_digest, &compat_digest) and
-                    std.mem.eql(u8, &entry.raw_sha256, &raw_sha256))
-                {
-                    found_existing = idx;
-                    break;
+            {
+                self.lock();
+                defer self.unlock();
+                if (!counted_miss) {
+                    self.misses += 1;
+                    counted_miss = true;
                 }
-            }
 
-            if (found_existing) |idx| {
-                const existing = self.entries.items[idx];
-                self.promoteToMruLocked(idx);
-                existing.retain();
-                result = existing;
-                duplicate_to_drop = published;
-            } else if (self.config.max_modules == 0 or published.code_bytes > self.config.max_code_bytes) {
-                self.uncached_oversize += 1;
-            } else {
-                if (self.entries.ensureTotalCapacity(self.allocator, @min(self.config.max_modules, self.entries.items.len + 1))) |_| {
-                    while (self.entries.items.len > 0 and
-                        (self.entries.items.len >= self.config.max_modules or
-                            self.current_code_bytes + published.code_bytes > self.config.max_code_bytes))
+                var found_existing: ?usize = null;
+                for (self.entries.items, 0..) |entry, idx| {
+                    if (std.mem.eql(u8, &entry.compat_digest, &compat_digest) and
+                        std.mem.eql(u8, &entry.raw_sha256, &raw_sha256))
                     {
-                        const victim = self.entries.pop().?;
-                        self.current_code_bytes -= victim.code_bytes;
-                        self.evictions += 1;
-                        if (evicted_len < evicted_batch.len) {
+                        found_existing = idx;
+                        break;
+                    }
+                }
+
+                if (found_existing) |idx| {
+                    const existing = self.entries.items[idx];
+                    self.promoteToMruLocked(idx);
+                    existing.retain();
+                    result = existing;
+                    duplicate_to_drop = published;
+                } else if (self.config.max_modules == 0 or published.code_bytes > self.config.max_code_bytes) {
+                    self.uncached_oversize += 1;
+                } else {
+                    const target_cap = @min(self.config.max_modules, self.entries.items.len + 1);
+                    if (self.entries.ensureTotalCapacity(self.allocator, target_cap)) |_| {
+                        while (self.entries.items.len > 0 and
+                            (self.entries.items.len >= self.config.max_modules or
+                                published.code_bytes > self.config.max_code_bytes - self.current_code_bytes))
+                        {
+                            if (evicted_len == evicted_batch.len) {
+                                need_more_evictions = true;
+                                break;
+                            }
+                            const victim = self.entries.pop().?;
+                            self.current_code_bytes -= victim.code_bytes;
+                            self.evictions += 1;
                             evicted_batch[evicted_len] = victim;
                             evicted_len += 1;
-                        } else {
-                            victim.release();
                         }
-                    }
 
-                    self.entries.appendAssumeCapacity(published);
-                    var i: usize = self.entries.items.len - 1;
-                    while (i > 0) : (i -= 1) {
-                        self.entries.items[i] = self.entries.items[i - 1];
-                    }
-                    self.entries.items[0] = published;
+                        if (!need_more_evictions) {
+                            self.entries.appendAssumeCapacity(published);
+                            var i: usize = self.entries.items.len - 1;
+                            while (i > 0) : (i -= 1) {
+                                self.entries.items[i] = self.entries.items[i - 1];
+                            }
+                            self.entries.items[0] = published;
 
-                    published.retain(); // 1 for cache + 1 for caller
-                    self.current_code_bytes += published.code_bytes;
-                    if (self.current_code_bytes > self.peak_code_bytes) {
-                        self.peak_code_bytes = self.current_code_bytes;
+                            published.retain(); // 1 for cache + 1 for caller
+                            self.current_code_bytes += published.code_bytes;
+                            if (self.current_code_bytes > self.peak_code_bytes) {
+                                self.peak_code_bytes = self.current_code_bytes;
+                            }
+                        }
+                    } else |_| {
+                        self.uncached_oversize += 1;
                     }
-                } else |_| {
-                    self.uncached_oversize += 1;
                 }
             }
+
+            // Always unmap/release evicted victims OUTSIDE the spinlock.
+            for (evicted_batch[0..evicted_len]) |victim| victim.release();
+            if (!need_more_evictions) break;
         }
 
         if (duplicate_to_drop) |dup| dup.release();
-        for (evicted_batch[0..evicted_len]) |victim| victim.release();
 
         return .{ .module = result };
     }
@@ -993,7 +1325,13 @@ pub const WasmAotCache = struct {
         host_cpu_features: u64,
         limits: artifact_format.ResourceLimits,
     ) AotError!LoadReport {
-        const handle = try self.getOrPublish(inst.module, bytes, host_cpu_features, limits);
+        const handle = try self.getOrPublishWithBudget(
+            inst.module,
+            bytes,
+            host_cpu_features,
+            limits,
+            inst.native_code_budget_bytes,
+        );
         defer handle.release();
         const rep = try handle.installIntoInstance(self.allocator, inst);
         _ = self.installations.fetchAdd(1, .monotonic);

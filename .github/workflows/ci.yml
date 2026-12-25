@@ -88,6 +88,18 @@ jobs:
             cmd: zig build test-hosted-values -Doptimize=ReleaseSafe
           - name: compact parser iteration heads
             cmd: zig build test-parser-iteration-heads
+          - name: frontend and CLI checks
+            cmd: zig build test-frontend test-parser-arrow-lookahead test262-cli-test
+          - name: public C API suite
+            home_tool: true
+            cmd: zig build test-c-api -Dhome-tool="$GITHUB_WORKSPACE/Home/lang/zig-out/bin/home-tool"
+          - name: slim build profile
+            cmd: zig build -Dslim=true
+          - name: runtime-thread-audit
+            cmd: zig build runtime-thread-audit
+          - name: release-compatibility-check
+            home_tool: true
+            cmd: zig build release-compatibility-check -Dhome-tool="$GITHUB_WORKSPACE/Home/lang/zig-out/bin/home-tool"
           - name: unit (shard 0/4)
             cmd: zig build test -Dunit-shard-index=0 -Dunit-shard-count=4
           - name: unit (shard 1/4)
@@ -130,14 +142,14 @@ jobs:
           - name: wasm-feature-profiles
             home_tool: true
             cmd: zig build wasm-feature-profiles-check -Dhome-tool="$GITHUB_WORKSPACE/Home/lang/zig-out/bin/home-tool"
-          # Revision drift, converter compatibility, and the densest MVP
-          # linking/store path stay gated without putting the multi-minute
-          # complete 73-file inventory on every CI run.
+          # Revision drift and the densest MVP linking/store path stay gated
+          # without putting the multi-minute complete 73-file inventory on every
+          # CI run. The packed runner reads checked-in tests/wasm/spec artifacts
+          # and needs no submodule or converter download.
           - name: wasm-mvp-smoke
-            wasm_spec: true
             cmd: |
-              zig build wasm-spec -Dwast2json="$RUNNER_TEMP/wabt-1.0.12/wast2json" -Dwasm-spec-filter=linking -Dwasm-spec-inventory="$RUNNER_TEMP/wasm-spec-linking.json"
-              zig build wasm-spec -Dwast2json="$RUNNER_TEMP/wabt-1.0.12/wast2json" -Dwasm-spec-filter=f32_bitwise -Dwasm-spec-inventory="$RUNNER_TEMP/wasm-spec-bit-exact.json"
+              zig build wasm-spec -Dwasm-spec-filter=linking -Dwasm-spec-inventory="$RUNNER_TEMP/wasm-spec-linking.json"
+              zig build wasm-spec -Dwasm-spec-filter=f32_bitwise -Dwasm-spec-inventory="$RUNNER_TEMP/wasm-spec-bit-exact.json"
           # Exact pins plus one bounded witness from each completed Core 2
           # structural area. The complete 90-file command stays reproducible
           # without adding its multi-minute memory_copy case to every push.
@@ -427,16 +439,6 @@ jobs:
         if: matrix.home_tool == true
         working-directory: Home/lang
         run: zig build home-tool -Dtool-js-engine=zig-js -Dzig-js-root="$GITHUB_WORKSPACE/zig-js"
-      - name: Install pinned WebAssembly corpus tools
-        if: matrix.wasm_spec == true
-        working-directory: zig-js
-        run: |
-          git submodule update --init wasm-spec-wg1
-          curl --fail --location --silent --show-error \
-            https://github.com/WebAssembly/wabt/releases/download/1.0.12/wabt-1.0.12-linux.tar.gz \
-            --output "$RUNNER_TEMP/wabt-1.0.12-linux.tar.gz"
-          echo "540632382afd3e658761f2abb742e0504b4986ffcd127cef250fc843e46d9271  $RUNNER_TEMP/wabt-1.0.12-linux.tar.gz" | sha256sum --check
-          tar --extract --gzip --file "$RUNNER_TEMP/wabt-1.0.12-linux.tar.gz" --directory "$RUNNER_TEMP"
       - name: Install pinned WebAssembly Core 2 corpus tools
         if: matrix.wasm_core2 == true
         working-directory: zig-js
@@ -588,25 +590,34 @@ jobs:
           # This shard's slice of the allowlist (NR % 4 == shard), each case run
           # in its own process. `timeout` caps a heavy stress case (the GC/CAS
           # storms run minutes under TSan's ~10x slowdown) so a shard can't hang.
-          # `list` prints to stderr (the harness's only output stream), so 2>&1.
-          "$BIN" list 2>&1 | awk -v S=${{ matrix.shard }} 'NR % 4 == S' > shard.txt
+          # `parallel-js list` includes parallel-only allowlist cases and prints
+          # to stderr (the harness's only output stream), so 2>&1.
+          "$BIN" parallel-js list 2>&1 | awk -v S=${{ matrix.shard }} 'NR % 4 == S' > shard.txt
           echo "shard ${{ matrix.shard }}: $(wc -l < shard.txt) cases"
-          races=0; fails=0; passes=0; n=0
+          races=0; crashes=0; fails=0; passes=0; n=0
           while IFS= read -r c; do
             [ -z "$c" ] && continue
             n=$((n+1))
-            if timeout 600 "$BIN" parallel-js one "$c" > case.log 2>&1; then
+            rc=0
+            timeout 600 "$BIN" parallel-js one "$c" > case.log 2>&1 || rc=$?
+            if [ "$rc" -eq 0 ]; then
               passes=$((passes+1))
             elif grep -q "ThreadSanitizer:" case.log; then
               races=$((races+1)); echo "::error::TSan race in $c"; echo "----- $c -----"; cat case.log
+            elif [ "$rc" -gt 128 ]; then
+              crashes=$((crashes+1)); echo "::error::signal crash (exit $rc) in $c"; echo "----- $c -----"; tail -30 case.log
             else
-              fails=$((fails+1)); echo "::warning::non-race failure/timeout in $c"; tail -8 case.log
+              fails=$((fails+1)); echo "::warning::non-race failure/timeout (exit $rc) in $c"; tail -8 case.log
             fi
           done < shard.txt
-          echo "=== shard ${{ matrix.shard }} done: pass=$passes fail=$fails race=$races (n=$n) ==="
-          # The gate is races==0; surface a race as a leg failure (non-race
-          # functional fails/timeouts under TSan slowness do not fail the gate).
-          [ "$races" -eq 0 ]
+          echo "=== shard ${{ matrix.shard }} done: pass=$passes fail=$fails crash=$crashes race=$races (n=$n) ==="
+          if [ "$n" -eq 0 ]; then
+            echo "::error::tsan-nogil-corpus shard ${{ matrix.shard }} ran 0 cases"; exit 1
+          fi
+          # The gate requires zero TSan races and zero signal crashes; non-race
+          # functional fails/timeouts under TSan slowness are covered by the
+          # non-TSan nogil-corpus-functional legs.
+          [ "$races" -eq 0 ] && [ "$crashes" -eq 0 ]
 
   nogil-corpus-functional:
     name: nogil-corpus-functional (shard ${{ matrix.shard }}/4)
@@ -838,28 +849,49 @@ jobs:
       - uses: pantry-pm/pantry/packages/action@4ad0cc7b728ba6dc295fcccf9b88240f9fe610c9
         with:
           packages: zig@${{ env.ZIG_VERSION }}
+      - name: Initialize test262 submodule
+        working-directory: zig-js
+        run: git submodule update --init --depth 1 test262
       - name: Parallel test262 introduces no new failures
         working-directory: zig-js
         run: |
-          set -uo pipefail
+          set -euo pipefail
           SUBS="test/language/types/boolean test/language/types/number test/language/statements/class/subclass-builtins test/built-ins/Object/keys test/built-ins/Map/prototype/set"
           zig build test262-bin >/dev/null
           BASE=./zig-out/bin/test262
           fails_base=0
+          total_base=0
           for s in $SUBS; do
-            f=$("$BASE" --diag "$s" 2>&1 | grep -oE '[0-9]+ fail' | grep -oE '[0-9]+' | head -1 || echo 0)
-            fails_base=$((fails_base + ${f:-0}))
+            out=$("$BASE" --diag "$s" 2>&1)
+            line=$(printf '%s\n' "$out" | tail -1)
+            p=$(printf '%s\n' "$line" | grep -oE '[0-9]+ pass' | grep -oE '[0-9]+' | head -1 || true)
+            f=$(printf '%s\n' "$line" | grep -oE '[0-9]+ fail' | grep -oE '[0-9]+' | head -1 || true)
+            if [ -z "$p" ] || [ -z "$f" ] || [ "$((p + f))" -eq 0 ]; then
+              echo "::error::baseline test262 subtree $s ran 0 tests: $line"; exit 1
+            fi
+            total_base=$((total_base + p + f))
+            fails_base=$((fails_base + f))
           done
-          echo "baseline (arena) total fails: $fails_base"
+          echo "baseline (arena) total: $total_base tests, $fails_base fails"
           zig build test262-bin -Dtest262-parallel-js=true >/dev/null
           PAR=./zig-out/bin/test262
           fails_par=0
+          total_par=0
           for s in $SUBS; do
-            line=$("$PAR" --diag "$s" 2>&1 | tail -1); echo "$line"
-            f=$(echo "$line" | grep -oE '[0-9]+ fail' | grep -oE '[0-9]+' | head -1 || echo 0)
-            fails_par=$((fails_par + ${f:-0}))
+            out=$("$PAR" --diag "$s" 2>&1)
+            line=$(printf '%s\n' "$out" | tail -1); echo "$line"
+            p=$(printf '%s\n' "$line" | grep -oE '[0-9]+ pass' | grep -oE '[0-9]+' | head -1 || true)
+            f=$(printf '%s\n' "$line" | grep -oE '[0-9]+ fail' | grep -oE '[0-9]+' | head -1 || true)
+            if [ -z "$p" ] || [ -z "$f" ] || [ "$((p + f))" -eq 0 ]; then
+              echo "::error::parallel test262 subtree $s ran 0 tests: $line"; exit 1
+            fi
+            total_par=$((total_par + p + f))
+            fails_par=$((fails_par + f))
           done
-          echo "parallel total fails: $fails_par (baseline: $fails_base)"
+          echo "parallel total: $total_par tests, $fails_par fails (baseline: $total_base tests, $fails_base fails)"
+          if [ "$total_base" -eq 0 ] || [ "$total_par" -ne "$total_base" ]; then
+            echo "::error::test262 denominator mismatch (base=$total_base parallel=$total_par)"; exit 1
+          fi
           if [ "$fails_par" -gt "$fails_base" ]; then
             echo "::error::parallel mode introduced $((fails_par - fails_base)) new test262 failures"; exit 1
           fi
@@ -887,6 +919,9 @@ jobs:
           repository: stacksjs/bunpress
           path: Tools/bunpress
           ref: 226414abe51a3c539aa27db79c3c7c3bb23fa34f
+      - uses: pantry-pm/pantry/packages/action@4ad0cc7b728ba6dc295fcccf9b88240f9fe610c9
+        with:
+          packages: zig@${{ env.ZIG_VERSION }}
       - uses: pantry-pm/pantry/packages/action@4ad0cc7b728ba6dc295fcccf9b88240f9fe610c9
         with:
           version: 0.11.12

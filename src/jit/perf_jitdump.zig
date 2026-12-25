@@ -270,7 +270,9 @@ fn appendArtifactRecordsForArch(
     var counts = RecordCounts{};
 
     // Emit JIT_CODE_UNWINDING_INFO ahead of JIT_CODE_LOAD per perf jitdump spec (#485 / #501 / #1174).
-    if (try observability.buildEhFrameForArch(allocator, arch, artifact)) |eh| {
+    // Use absolute FDE pointer encoding (`DW_EH_PE_absptr`) because the buffer
+    // is serialized to disk and freed rather than left mapped at its heap address.
+    if (try observability.buildEhFrameForArchWithEncoding(allocator, arch, artifact, .absptr)) |eh| {
         defer allocator.free(eh.bytes);
         const total_size = std.math.add(usize, @sizeOf(CodeUnwindingInfo), eh.bytes.len) catch
             return error.NativeUnwindInfoTooLarge;
@@ -282,103 +284,82 @@ fn appendArtifactRecordsForArch(
             },
             .unwinding_size = eh.bytes.len,
             .eh_frame_hdr_size = 0,
-            .mapped_size = 0,
+            .mapped_size = eh.bytes.len,
         };
         try output.appendSlice(allocator, std.mem.asBytes(&unwind_rec));
         try output.appendSlice(allocator, eh.bytes);
         counts.unwinds = 1;
     }
 
-    if (artifact.pc_locations.len == 0) {
-        try appendLoad(output, allocator, artifact, pid, tid, next_code_index, record_timestamp, 0, artifact.code.len);
-        counts.loads = 1;
-        return counts;
-    }
-
-    if (artifact.pc_locations[0].native_offset != 0) {
-        try appendLoad(
-            output,
-            allocator,
-            artifact,
-            pid,
-            tid,
-            next_code_index,
-            record_timestamp,
-            0,
-            artifact.pc_locations[0].native_offset,
-        );
-        counts.loads = 1;
-    }
+    // Validate pc_locations ordering and count mapped source entries.
     var previous_offset: u32 = 0;
+    var debug_entry_count: usize = 0;
     for (artifact.pc_locations, 0..) |location, index| {
         if (location.native_offset >= artifact.code.len or
             (index != 0 and location.native_offset <= previous_offset))
             return error.NativeCodePublicationFailed;
         previous_offset = location.native_offset;
-        const end = if (index + 1 < artifact.pc_locations.len)
-            artifact.pc_locations[index + 1].native_offset
-        else
-            std.math.cast(u32, artifact.code.len) orelse return error.NativeSymbolObjectTooLarge;
-        if (end <= location.native_offset) return error.NativeCodePublicationFailed;
         if (location.source) |source| {
             if (artifact.source_url.len != 0) {
-                try appendDebug(output, allocator, artifact, source, record_timestamp, location.native_offset);
-                counts.debugs += 1;
+                if (source.line == 0) return error.NativeCodePublicationFailed;
+                debug_entry_count += 1;
             }
         }
-        try appendLoad(
-            output,
-            allocator,
-            artifact,
-            pid,
-            tid,
-            next_code_index,
-            record_timestamp,
-            location.native_offset,
-            end,
-        );
-        counts.loads += 1;
     }
+
+    // Per perf jitdump specification, emit ONE multi-entry JIT_CODE_DEBUG_INFO
+    // record (when source mappings exist) followed by ONE full-function
+    // JIT_CODE_LOAD record so JIT_CODE_UNWINDING_INFO applies to the entire
+    // function rather than only the first sub-span.
+    if (debug_entry_count != 0) {
+        try appendDebugTable(output, allocator, artifact, record_timestamp, debug_entry_count);
+        counts.debugs = 1;
+    }
+    try appendLoad(output, allocator, artifact, pid, tid, next_code_index, record_timestamp, 0, artifact.code.len);
+    counts.loads = 1;
     return counts;
 }
 
-fn appendDebug(
+fn appendDebugTable(
     output: *std.ArrayListUnmanaged(u8),
     allocator: std.mem.Allocator,
     artifact: observability.Artifact,
-    source: observability.SourcePosition,
     record_timestamp: u64,
-    native_offset: u32,
+    entry_count: usize,
 ) observability.PublishError!void {
-    if (source.line == 0) return error.NativeCodePublicationFailed;
-    const fixed_size = std.math.add(usize, @sizeOf(DebugInfo), @sizeOf(DebugEntry)) catch
-        return error.NativeSymbolObjectTooLarge;
     const name_size = std.math.add(usize, artifact.source_url.len, 1) catch
         return error.NativeSymbolObjectTooLarge;
-    const total_size = std.math.add(usize, fixed_size, name_size) catch
+    const per_entry_size = std.math.add(usize, @sizeOf(DebugEntry), name_size) catch
         return error.NativeSymbolObjectTooLarge;
-    const address = std.math.add(usize, artifact.pc_start, native_offset) catch
-        return error.NativeCodePublicationFailed;
+    const entries_size = std.math.mul(usize, per_entry_size, entry_count) catch
+        return error.NativeSymbolObjectTooLarge;
+    const total_size = std.math.add(usize, @sizeOf(DebugInfo), entries_size) catch
+        return error.NativeSymbolObjectTooLarge;
     const record: DebugInfo = .{
         .header = .{
             .kind = .code_debug_info,
             .total_size = std.math.cast(u32, total_size) orelse return error.NativeSymbolObjectTooLarge,
             .timestamp = record_timestamp,
         },
-        .code_address = address,
-        .entry_count = 1,
-    };
-    const entry: DebugEntry = .{
-        .code_address = address,
-        .line = std.math.cast(u32, source.line) orelse return error.NativeSymbolObjectTooLarge,
-        // perf's field is a discriminator, not a source column. Columns remain
-        // available through the owned registry rather than being mislabeled.
-        .discriminator = 0,
+        .code_address = artifact.pc_start,
+        .entry_count = entry_count,
     };
     try output.appendSlice(allocator, std.mem.asBytes(&record));
-    try output.appendSlice(allocator, std.mem.asBytes(&entry));
-    try output.appendSlice(allocator, artifact.source_url);
-    try output.append(allocator, 0);
+    for (artifact.pc_locations) |location| {
+        const source = location.source orelse continue;
+        const address = std.math.add(usize, artifact.pc_start, location.native_offset) catch
+            return error.NativeCodePublicationFailed;
+        const entry: DebugEntry = .{
+            .code_address = address,
+            .line = std.math.cast(u32, source.line) orelse return error.NativeSymbolObjectTooLarge,
+            // perf's field is a discriminator, not a source column. Columns remain
+            // available through the owned registry rather than being mislabeled.
+            .discriminator = 0,
+        };
+        try output.appendSlice(allocator, std.mem.asBytes(&entry));
+        try output.appendSlice(allocator, artifact.source_url);
+        try output.append(allocator, 0);
+    }
 }
 
 fn appendLoad(
@@ -425,6 +406,15 @@ fn appendLoad(
 }
 
 fn timestamp(io: std.Io) u64 {
+    if (comptime builtin.os.tag == .linux) {
+        // Match `perf record -k mono` (CLOCK_MONOTONIC) so jitdump timestamps
+        // stay synchronized with perf samples across suspend/resume.
+        var ts: std.os.linux.timespec = undefined;
+        if (std.os.linux.clock_gettime(.MONOTONIC, &ts) == 0) {
+            const total = @as(i128, ts.sec) * std.time.ns_per_s + @as(i128, ts.nsec);
+            return @intCast(@max(total, 0));
+        }
+    }
     return @intCast(@max(std.Io.Timestamp.now(io, .awake).nanoseconds, 0));
 }
 
@@ -466,34 +456,26 @@ test "perf jitdump encodes exact source and unmapped spans" {
     defer bytes.deinit(std.testing.allocator);
     var next_index: u64 = 1;
     const counts = try appendArtifactRecords(&bytes, std.testing.allocator, artifact, 41, 42, &next_index, 99);
-    try std.testing.expectEqual(@as(u64, 3), counts.loads);
+    try std.testing.expectEqual(@as(u64, 1), counts.loads);
     try std.testing.expectEqual(@as(u64, 1), counts.debugs);
-    try std.testing.expectEqual(@as(u64, 4), next_index);
+    try std.testing.expectEqual(@as(u64, 2), next_index);
 
     var cursor: usize = 0;
-    const first_load: *align(1) const CodeLoad = @ptrCast(&bytes.items[cursor]);
-    try std.testing.expectEqual(RecordKind.code_load, first_load.header.kind);
-    try std.testing.expectEqual(@as(u64, 2), first_load.code_size);
-    try std.testing.expectEqual(@as(u64, @intFromPtr(&code)), first_load.code_address);
-    cursor += first_load.header.total_size;
-
     const debug: *align(1) const DebugInfo = @ptrCast(&bytes.items[cursor]);
     try std.testing.expectEqual(RecordKind.code_debug_info, debug.header.kind);
-    try std.testing.expectEqual(@as(u64, @intFromPtr(&code) + 2), debug.code_address);
+    try std.testing.expectEqual(@as(u64, @intFromPtr(&code)), debug.code_address);
+    try std.testing.expectEqual(@as(u64, 1), debug.entry_count);
     const entry: *align(1) const DebugEntry = @ptrCast(&bytes.items[cursor + @sizeOf(DebugInfo)]);
+    try std.testing.expectEqual(@as(u64, @intFromPtr(&code) + 2), entry.code_address);
     try std.testing.expectEqual(@as(u32, 23), entry.line);
     try std.testing.expectEqual(@as(u32, 0), entry.discriminator);
     cursor += debug.header.total_size;
 
-    const mapped_load: *align(1) const CodeLoad = @ptrCast(&bytes.items[cursor]);
-    try std.testing.expectEqual(RecordKind.code_load, mapped_load.header.kind);
-    try std.testing.expectEqual(@as(u64, 4), mapped_load.code_size);
-    try std.testing.expectEqual(@as(u64, @intFromPtr(&code) + 2), mapped_load.code_address);
-    cursor += mapped_load.header.total_size;
-    const final_load: *align(1) const CodeLoad = @ptrCast(&bytes.items[cursor]);
-    try std.testing.expectEqual(RecordKind.code_load, final_load.header.kind);
-    try std.testing.expectEqual(@as(u64, 2), final_load.code_size);
-    cursor += final_load.header.total_size;
+    const full_load: *align(1) const CodeLoad = @ptrCast(&bytes.items[cursor]);
+    try std.testing.expectEqual(RecordKind.code_load, full_load.header.kind);
+    try std.testing.expectEqual(@as(u64, code.len), full_load.code_size);
+    try std.testing.expectEqual(@as(u64, @intFromPtr(&code)), full_load.code_address);
+    cursor += full_load.header.total_size;
     try std.testing.expectEqual(bytes.items.len, cursor);
 }
 
@@ -549,11 +531,14 @@ test "perf jitdump keeps a leading unmapped span and rejects embedded NUL" {
     defer bytes.deinit(std.testing.allocator);
     var next_index: u64 = 1;
     const counts = try appendArtifactRecords(&bytes, std.testing.allocator, artifact, 1, 1, &next_index, 1);
-    try std.testing.expectEqual(@as(u64, 2), counts.loads);
+    try std.testing.expectEqual(@as(u64, 1), counts.loads);
     try std.testing.expectEqual(@as(u64, 1), counts.debugs);
-    const prefix: *align(1) const CodeLoad = @ptrCast(&bytes.items[0]);
-    try std.testing.expectEqual(@as(u64, 2), prefix.code_size);
-    try std.testing.expectEqual(@as(u64, @intFromPtr(&code)), prefix.code_address);
+    const debug: *align(1) const DebugInfo = @ptrCast(&bytes.items[0]);
+    try std.testing.expectEqual(RecordKind.code_debug_info, debug.header.kind);
+    const load: *align(1) const CodeLoad = @ptrCast(&bytes.items[debug.header.total_size]);
+    try std.testing.expectEqual(RecordKind.code_load, load.header.kind);
+    try std.testing.expectEqual(@as(u64, code.len), load.code_size);
+    try std.testing.expectEqual(@as(u64, @intFromPtr(&code)), load.code_address);
 
     bytes.clearRetainingCapacity();
     next_index = 1;

@@ -51,6 +51,8 @@ pub const RejectReason = enum(u8) {
     bytecode_budget_exceeded,
     callee_not_optimizable,
     target_below_share_threshold,
+    missing_frame_state,
+    not_a_constructor,
 };
 
 pub const CallKind = enum(u8) {
@@ -301,10 +303,12 @@ pub fn analyzeCallee(
     while (mask_changed) {
         mask_changed = false;
         for (graph.edges) |edge| {
+            var ordinal: usize = 0;
             for (nodes) |phi| {
                 if (phi.kind != .block_argument or phi.block != edge.to) continue;
-                const slot: usize = @intCast(phi.immediate);
-                if (slot >= edge.argument_count) continue;
+                const slot = ordinal;
+                ordinal += 1;
+                if (slot >= edge.argument_count) break;
                 const src = graph.edge_arguments[edge.first_argument + slot];
                 if (src < n_nodes) {
                     const merged = param_mask[phi.id] | param_mask[src];
@@ -326,6 +330,44 @@ pub fn analyzeCallee(
 
     for (nodes) |node| {
         if (!isMarkerNode(node.kind)) op_count += 1;
+        if (node.may_have_effect) {
+            switch (node.kind) {
+                .new_object,
+                .new_array,
+                .make_closure,
+                .init_prop,
+                .get_prop,
+                .branch_predicate,
+                .add,
+                .sub,
+                .mul,
+                .div,
+                .mod,
+                .pow,
+                .lt,
+                .le,
+                .gt,
+                .ge,
+                .eq,
+                .neq,
+                .eq_strict,
+                .neq_strict,
+                .not,
+                .neg,
+                .pos,
+                .inc,
+                .dec,
+                .bit_not,
+                .bit_and,
+                .bit_or,
+                .bit_xor,
+                .shl,
+                .shr,
+                .ushr,
+                => {},
+                else => throws = true,
+            }
+        }
         switch (node.kind) {
             .new_object, .new_array, .make_closure, .eval_class => {
                 allocates = true;
@@ -364,6 +406,14 @@ pub fn analyzeCallee(
             => {
                 calls_unknown = true;
             },
+            .interpreter_value => {
+                if (node.may_have_effect) writes_heap = true;
+                for ([_]optimizer.ValueId{ node.lhs, node.rhs, node.third }) |op_id| {
+                    if (op_id != optimizer.ValueNode.none and op_id < n_nodes) {
+                        param_escapes |= param_mask[op_id];
+                    }
+                }
+            },
             .block_argument, .argument, .frame_slot, .constant, .undefined, .null, .true, .false => {},
             else => {
                 // Any other consumer (binary/unary coercions, dynamic get_index, etc.)
@@ -374,6 +424,18 @@ pub fn analyzeCallee(
                     }
                 }
             },
+        }
+    }
+
+    // Scan raw bytecode for mutating opcodes not represented as distinct
+    // SSA write kinds (e.g. `delete_prop`, `delete_index`, `delete_name`,
+    // private field/name writes).
+    for (chunk.code.items) |inst| {
+        switch (inst.op) {
+            .delete_prop, .delete_index, .delete_name, .set_private_name, .init_private_field => {
+                writes_heap = true;
+            },
+            else => {},
         }
     }
 
@@ -419,17 +481,50 @@ pub fn analyzeCallee(
                 returns_fresh_alloc = false;
                 break;
             }
-            // Verify the returned allocation is not stored into another container.
+            // Verify the returned allocation never escapes via ANY non-local
+            // consumer (store_var, store_capture, store_binding_ref, init_proto,
+            // init_spread, comparisons, phi aliases, or storage as another
+            // container's property/element value).
             for (nodes) |n| {
-                if ((n.kind == .set_prop or n.kind == .init_prop or n.kind == .array_append) and
-                    n.rhs < n_nodes and escape_analysis.originAlloc(nodes, n.rhs) == alloc_id)
-                {
-                    returns_fresh_alloc = false;
-                    break;
+                const uses_lhs = n.lhs < n_nodes and escape_analysis.originAlloc(nodes, n.lhs) == alloc_id;
+                const uses_rhs = n.rhs < n_nodes and escape_analysis.originAlloc(nodes, n.rhs) == alloc_id;
+                const uses_third = n.third < n_nodes and escape_analysis.originAlloc(nodes, n.third) == alloc_id;
+                if (!uses_lhs and !uses_rhs and !uses_third) continue;
+                switch (n.kind) {
+                    .init_prop, .set_prop, .array_append => {
+                        if (uses_rhs or uses_third) {
+                            returns_fresh_alloc = false;
+                            break;
+                        }
+                    },
+                    .set_index => {
+                        if (uses_rhs or uses_third) {
+                            returns_fresh_alloc = false;
+                            break;
+                        }
+                    },
+                    .get_prop, .get_index => {
+                        if (uses_rhs or uses_third) {
+                            returns_fresh_alloc = false;
+                            break;
+                        }
+                    },
+                    .branch_predicate => {},
+                    else => {
+                        returns_fresh_alloc = false;
+                        break;
+                    },
                 }
-                if (n.kind == .set_index and n.third < n_nodes and escape_analysis.originAlloc(nodes, n.third) == alloc_id) {
-                    returns_fresh_alloc = false;
-                    break;
+            }
+            if (returns_fresh_alloc) {
+                for (graph.edges) |edge| {
+                    for (graph.edge_arguments[edge.first_argument .. edge.first_argument + edge.argument_count]) |arg| {
+                        if (arg < n_nodes and escape_analysis.originAlloc(nodes, arg) == alloc_id) {
+                            returns_fresh_alloc = false;
+                            break;
+                        }
+                    }
+                    if (!returns_fresh_alloc) break;
                 }
             }
             if (!returns_fresh_alloc) break;
@@ -511,9 +606,27 @@ const PlannerContext = struct {
             if (!isCallNodeKind(node.kind)) continue;
             self.stats.call_sites_inspected += 1;
 
-            const fs_idx = findCallFrameStateIndex(graph, node.block, node.origin) orelse 0;
             const blk_freq = if (node.block < cost.block_metrics.len) cost.block_metrics[node.block].frequency else 1.0;
             const site_freq = parent_frequency * blk_freq;
+
+            const fs_idx = findCallFrameStateIndex(graph, node.block, node.origin) orelse {
+                self.stats.sites_rejected += 1;
+                try self.decisions.append(self.allocator, .{
+                    .caller_id = caller_id,
+                    .parent_frame_index = parent_frame_index,
+                    .depth = depth,
+                    .call_node_id = node.id,
+                    .call_origin = node.origin,
+                    .call_block = node.block,
+                    .call_kind = supportedCallKind(node.kind) orelse .call,
+                    .frame_state_index = optimizer.Block.none,
+                    .site_frequency = site_freq,
+                    .targets = &.{},
+                    .has_polymorphic_fallback = false,
+                    .rejected = .missing_frame_state,
+                });
+                continue;
+            };
 
             const call_kind = supportedCallKind(node.kind) orelse {
                 self.stats.sites_rejected += 1;
@@ -650,6 +763,11 @@ const PlannerContext = struct {
                 }
                 if (prof.targets.len > 1 and share_pct < self.budget.min_polymorphic_share_pct) {
                     if (first_reject == null) first_reject = .target_below_share_threshold;
+                    skipped_any = true;
+                    continue;
+                }
+                if (call_kind == .construct and !target.is_constructor) {
+                    if (first_reject == null) first_reject = .not_a_constructor;
                     skipped_any = true;
                     continue;
                 }
@@ -795,7 +913,7 @@ const PlannerContext = struct {
                         if (!isCallNodeKind(cnode.kind)) continue;
                         self.stats.call_sites_inspected += 1;
                         self.stats.sites_rejected += 1;
-                        const cfs_idx = findCallFrameStateIndex(&child_plan.graph, cnode.block, cnode.origin) orelse 0;
+                        const cfs_idx = findCallFrameStateIndex(&child_plan.graph, cnode.block, cnode.origin) orelse optimizer.Block.none;
                         try self.decisions.append(self.allocator, .{
                             .caller_id = ch.target.callee_id,
                             .parent_frame_index = ch.frame_idx,

@@ -21,6 +21,7 @@
 //!   per-element NaN-box guard returning the exact failing index on deopt.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const aarch64 = @import("aarch64.zig");
 const x86_64 = @import("x86_64.zig");
 const backend_contract = @import("backend_contract.zig");
@@ -46,6 +47,9 @@ pub const flag_has_holes: u64 = 1 << 0;
 pub const flag_proto_dirty: u64 = 1 << 1;
 pub const flag_has_accessors_or_proxy: u64 = 1 << 2;
 pub const flag_gc_write_barrier_needed: u64 = 1 << 3;
+/// Caller sets this when `needle_or_init` requires value equality rather than
+/// raw bit/pointer identity (e.g. an object-tagged BigInt primitive).
+pub const flag_needle_value_eq_needed: u64 = 1 << 4;
 
 pub const ArrayOp = enum(u8) {
     index_of,
@@ -113,9 +117,21 @@ pub const CompiledArrayKernel = struct {
         };
     }
 
+    fn hostSupportsRequiredIsa() bool {
+        if (comptime builtin.cpu.arch != .x86_64) return true;
+        var ecx: u32 = 0;
+        asm volatile ("cpuid"
+            : [ecx] "={ecx}" (ecx),
+            : [eax] "{eax}" (@as(u32, 1)),
+            : .{ .eax = true, .ebx = true, .edx = true });
+        // Bit 19 = SSE4.1 (`pcmpeqq`).
+        return (ecx & (@as(u32, 1) << 19)) != 0;
+    }
+
     pub fn publishHost(self: *const CompiledArrayKernel) !PublishedArrayKernel {
         const host = TargetAbi.host() orelse return error.UnsupportedTarget;
         if (host != self.abi) return error.UnsupportedTarget;
+        if (!hostSupportsRequiredIsa()) return error.UnsupportedTarget;
         const pub_art = try self.envelope().publishVerified();
         return .{
             .memory = pub_art.memory,
@@ -234,7 +250,10 @@ fn compileAarch64(
 
     switch (op) {
         .index_of, .includes => {
-            // If needle is a boxed string (top 16 bits == 0xFFFA): bail to string value equality!
+            // Bail out if caller flagged value-equality needle (e.g. BigInt)
+            // or if needle is a boxed string (top 16 bits == 0xFFFA).
+            try emitTstBit64(&a, 9, 4); // flag_needle_value_eq_needed
+            try br_str.append(allocator, try a.branchConditionPlaceholder(.ne));
             try a.movImmediate64(6, TAG_MASK);
             try a.andRegister64(12, 5, 6);
             try a.movImmediate64(7, TAG_STRING_PREFIX);
@@ -415,8 +434,10 @@ fn compileAarch64(
         },
         .sum_packed_numbers => {
             // Exact left-to-right IEEE-754 f64 accumulation seeded from `needle_or_init`,
-            // guarding every element for unboxed number (`elem < BOX_MASK`).
+            // guarding both `needle_or_init` and every element for unboxed number (`< BOX_MASK`).
             try a.movImmediate64(6, BOX_MASK);
+            try a.compareRegister64(5, 6);
+            const bail_init = try a.branchConditionPlaceholder(.hs);
             try a.emit32(0x9e67_0000 | (5 << 5) | 0); // FMOV D0, X5
             const empty_done = try a.branchZero64Placeholder(4);
             const loop_top = a.position();
@@ -431,9 +452,15 @@ fn compileAarch64(
             try a.patchConditionBranch(back, loop_top);
             try a.patchCompareBranch(empty_done, a.position());
             try a.emit32(0x9e66_0000 | (0 << 5) | 9); // FMOV X9, D0
+            // Canonicalize any negative quiet NaN (`>= BOX_MASK`) to `CANON_NAN`.
+            try a.compareRegister64(9, 6);
+            const ok_nan = try a.branchConditionPlaceholder(.lo);
+            try a.movImmediate64(9, CANON_NAN);
+            try a.patchConditionBranch(ok_nan, a.position());
             try a.store64(9, 0, @offsetOf(ArrayKernelArgs, "out_value"));
             const ok_br = try a.branchPlaceholder();
 
+            try a.patchConditionBranch(bail_init, a.position());
             try a.patchConditionBranch(bail_box, a.position());
             try a.store64(2, 0, @offsetOf(ArrayKernelArgs, "out_value"));
             try br_non_num.append(allocator, try a.branchPlaceholder());
@@ -573,7 +600,12 @@ fn compileX86_64(
 
     switch (op) {
         .index_of, .includes => {
-            // String needle guard: (needle & TAG_MASK) == TAG_STRING_PREFIX
+            // Bail out if caller flagged value-equality needle (e.g. BigInt)
+            // or if needle is a boxed string: (needle & TAG_MASK) == TAG_STRING_PREFIX
+            try asm_.load64(.rax, arrArgMem("flags"));
+            try asm_.aluImm64(.and_, .rax, flag_needle_value_eq_needed);
+            try asm_.testReg64(.rax, .rax);
+            try br_str.append(allocator, try asm_.jccPlaceholder(.ne));
             try asm_.movImm64(.rax, TAG_MASK);
             try asm_.aluReg64(.and_, .rax, .r10);
             try asm_.movImm64(.rdx, TAG_STRING_PREFIX);
@@ -773,6 +805,8 @@ fn compileX86_64(
         },
         .sum_packed_numbers => {
             try asm_.movImm64(.rdx, BOX_MASK);
+            try asm_.aluReg64(.cmp, .r10, .rdx);
+            const bail_init = try asm_.jccPlaceholder(.ae);
             try asm_.movqFromGpr(.xmm0, .r10);
             try asm_.testReg64(.rcx, .rcx);
             const empty_done = try asm_.jccPlaceholder(.e);
@@ -789,9 +823,15 @@ fn compileX86_64(
             try asm_.patchRel32(back, loop_top);
             try asm_.patchRel32(empty_done, asm_.position());
             try asm_.movqToGpr(.rax, .xmm0);
+            // Canonicalize x86-64 negative qNaN (0xFFF8...) so it never collides with BOX_MASK.
+            try asm_.aluReg64(.cmp, .rax, .rdx);
+            const ok_nan = try asm_.jccPlaceholder(.b);
+            try asm_.movImm64(.rax, CANON_NAN);
+            try asm_.patchRel32(ok_nan, asm_.position());
             try asm_.store64(arrArgMem("out_value"), .rax);
             const ok_br = try asm_.jmpPlaceholder();
 
+            try asm_.patchRel32(bail_init, asm_.position());
             try asm_.patchRel32(bail_box, asm_.position());
             try asm_.store64(arrArgMem("out_value"), .r9);
             try br_non_num.append(allocator, try asm_.jmpPlaceholder());

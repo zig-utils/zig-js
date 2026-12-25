@@ -2804,6 +2804,28 @@ fn appendPrimitiveLeaves(
             });
             initialized[node.id] = true;
         },
+        .undefined => {
+            types[node.id] = .other;
+            try operations.append(allocator, .{
+                .kind = .constant,
+                .destination = @intCast(node.id),
+                .block = optimizer.Block.none,
+                .immediate = Value.undef().rawBits(),
+                .origin = node.origin,
+            });
+            initialized[node.id] = true;
+        },
+        .null => {
+            types[node.id] = .other;
+            try operations.append(allocator, .{
+                .kind = .constant,
+                .destination = @intCast(node.id),
+                .block = optimizer.Block.none,
+                .immediate = Value.nul().rawBits(),
+                .origin = node.origin,
+            });
+            initialized[node.id] = true;
+        },
         else => {},
     };
 }
@@ -4433,7 +4455,7 @@ fn emitOperation(
                 const is_null = try assembler.branchConditionPlaceholder(.eq);
 
                 try assembler.movImmediate64(1, 0);
-                try assembler.movImmediate64(17, @intFromPtr(&jit.evaluateBranchPredicate));
+                try assembler.load64(17, 19, frameOffset("evaluate_branch_predicate"));
                 try assembler.branchLinkRegister(17);
                 const slow_done = try assembler.branchPlaceholder();
 
@@ -4623,8 +4645,16 @@ fn emitDirectDynamicExternalPropertyValueLoad(
     try direct.addFallback(try assembler.branchZero64Placeholder(10), true);
     try assembler.load64(10, 10, try objectStorageByteOffset("slots"));
     try direct.addFallback(try assembler.branchZero64Placeholder(10), true);
-    try assembler.load64(10, 10, try objectSlotsByteOffset("items"));
     try assembler.load64(11, cache_register, try globalBindingCacheByteOffset("slot_byte_offset"));
+    // Bounds-check `slot_byte_offset < slots.len * @sizeOf(Value)` before indexing `slots.items`.
+    comptime std.debug.assert(@sizeOf(Value) == 8);
+    try assembler.load64(12, 10, try objectSlotsByteOffset("len"));
+    try assembler.addRegister64(12, 12, 12);
+    try assembler.addRegister64(12, 12, 12);
+    try assembler.addRegister64(12, 12, 12);
+    try assembler.compareRegister64(12, 11);
+    try direct.addFallback(try assembler.branchConditionPlaceholder(.ls), false);
+    try assembler.load64(10, 10, try objectSlotsByteOffset("items"));
     try assembler.addRegister64(10, 10, 11);
     try assembler.load64(10, 10, 0);
 }
@@ -4655,8 +4685,8 @@ fn emitDirectPropertyGuards(
     descriptor: jit.NativeOperationDescriptor,
     comptime access: DirectNamedPropertyAccess,
 ) !void {
-    try assembler.movImmediate64(10, @intFromPtr(&bc.ic_seqlock_enabled));
-    try assembler.load8(10, 10, 0);
+    try assembler.load64(10, 19, frameOffset("ic_seqlock_enabled"));
+    try assembler.loadAcquire8(10, 10);
     try direct.addFallback(try assembler.branchNotZero32Placeholder(10), true);
 
     try assembler.load64(9, 21, try slotOffset(descriptor.first_input));
@@ -4711,13 +4741,18 @@ fn emitDirectGlobalBindingRead(
     var direct = DirectRuntimeAccess{};
     // Shared-realm execution never warms this cache and must not consume an
     // isolated observation after the Context changes mode.
-    try assembler.movImmediate64(10, @intFromPtr(&bc.ic_seqlock_enabled));
-    try assembler.load8(10, 10, 0);
+    try assembler.load64(10, 19, frameOffset("ic_seqlock_enabled"));
+    try assembler.loadAcquire8(10, 10);
     try direct.addFallback(try assembler.branchNotZero32Placeholder(10), true);
 
     try assembler.load64(17, 19, frameOffset("global_binding_caches"));
     try direct.addFallback(try assembler.branchZero64Placeholder(17), true);
-    try assembler.addImmediate64(17, 17, std.math.cast(u12, cache_offset) orelse return error.UnsupportedChunk);
+    if (std.math.cast(u12, cache_offset)) |imm| {
+        try assembler.addImmediate64(17, 17, imm);
+    } else {
+        try assembler.movImmediate64(10, cache_offset);
+        try assembler.addRegister64(17, 17, 10);
+    }
     try assembler.loadAcquire64(11, 17);
     try direct.addFallback(try assembler.branchZero64Placeholder(11), true);
 
@@ -4978,8 +5013,8 @@ fn emitDirectDenseArrayGuards(
     // Shared-realm mutation requires the element lock. The same global gate
     // that selects seqlock IC publication therefore keeps this unlocked native
     // path isolated; shared arrays enter the canonical callback instead.
-    try assembler.movImmediate64(10, @intFromPtr(&bc.ic_seqlock_enabled));
-    try assembler.load8(10, 10, 0);
+    try assembler.load64(10, 19, frameOffset("ic_seqlock_enabled"));
+    try assembler.loadAcquire8(10, 10);
     try direct.addFallback(try assembler.branchNotZero32Placeholder(10), true);
 
     if (has_index) {
@@ -5351,6 +5386,7 @@ fn emitDenseArrayAppendSemanticGuard(
     try assembler.branchLinkRegister(17);
     try assembler.popPair(9, 10);
     try assembler.popPair(16, 17);
+    try assembler.zeroExtend8(0, 0);
     try direct.addFallback(try assembler.branchZero32Placeholder(0), true);
 }
 
@@ -5524,20 +5560,8 @@ fn emitDirectDenseArrayPush(
     try assembler.movImmediate32(1, @intCast(operation.immediate));
     try assembler.branchLinkRegister(17);
 
-    try assembler.compareImmediate64(0, @backingInt(jit.NativeOperationStatus.value));
-    const non_value = try assembler.branchConditionPlaceholder(.ne);
-    try assembler.load64(17, 19, frameOffset("operation_value_bits"));
-    try assembler.store64(17, 21, try slotOffset(operation.destination));
-    try direct.addCompletion(try assembler.branchPlaceholder());
-
-    try assembler.patchConditionBranch(non_value, assembler.position());
-    try assembler.compareImmediate64(0, @backingInt(jit.NativeOperationStatus.out_of_memory));
-    const trap = try assembler.branchConditionPlaceholder(.ne);
-    try assembler.movImmediate32(0, @backingInt(jit.ExitStatus.stop));
-    try emitReturn(assembler, returns);
-    try assembler.patchConditionBranch(trap, assembler.position());
-    try assembler.movImmediate32(0, @backingInt(jit.ExitStatus.operation_trap));
-    try emitReturn(assembler, returns);
+    _ = returns;
+    try direct.addStatus(try assembler.branchPlaceholder());
     return direct;
 }
 
@@ -5556,8 +5580,8 @@ fn emitDirectNativeBuiltinCall(
     ) catch return error.UnsupportedChunk;
 
     var direct = DirectRuntimeAccess{};
-    try assembler.movImmediate64(10, @intFromPtr(&bc.ic_seqlock_enabled));
-    try assembler.load8(10, 10, 0);
+    try assembler.load64(10, 19, frameOffset("ic_seqlock_enabled"));
+    try assembler.loadAcquire8(10, 10);
     try direct.addFallback(try assembler.branchNotZero32Placeholder(10), true);
     try assembler.load64(17, 19, frameOffset("call_links"));
     try direct.addFallback(try assembler.branchZero64Placeholder(17), true);
@@ -5602,6 +5626,7 @@ fn emitDirectNumericDataAccess(
     try assembler.moveRegister64(0, 19);
     try assembler.movImmediate32(1, @intCast(operation.immediate));
     try assembler.branchLinkRegister(17);
+    try assembler.zeroExtend8(0, 0);
     try assembler.compareImmediate64(0, 0);
     try direct.addFallback(try assembler.branchConditionPlaceholder(.eq), false);
     try assembler.load64(9, 19, frameOffset("operation_value_bits"));
@@ -5903,6 +5928,7 @@ fn emitContinuationCheckpoint(
     try assembler.moveRegister64(0, 19);
     try assembler.movImmediate32(1, @intCast(operation.immediate));
     try assembler.branchLinkRegister(17);
+    try assembler.zeroExtend8(0, 0);
     try assembler.compareImmediate64(0, 0);
     const resume_branch = try assembler.branchConditionPlaceholder(.eq);
     if (program.osr != null) {
@@ -5934,7 +5960,7 @@ fn emitInvalidationPoll(assembler: *aarch64.Assembler, returns: *aarch64.ReturnB
     try assembler.load64(9, 19, frameOffset("invalidation_generation"));
     try assembler.compareImmediate64(9, 0);
     const no_owner = try assembler.branchConditionPlaceholder(.eq);
-    try assembler.load64(10, 9, 0);
+    try assembler.loadAcquire64(10, 9);
     try assembler.load64(11, 19, frameOffset("expected_invalidation_generation"));
     try assembler.compareRegister64(10, 11);
     const current = try assembler.branchConditionPlaceholder(.eq);
@@ -5948,7 +5974,7 @@ fn emitInvalidationSideExitPoll(assembler: *aarch64.Assembler) !usize {
     try assembler.load64(9, 19, frameOffset("invalidation_generation"));
     try assembler.compareImmediate64(9, 0);
     const no_owner = try assembler.branchConditionPlaceholder(.eq);
-    try assembler.load64(10, 9, 0);
+    try assembler.loadAcquire64(10, 9);
     try assembler.load64(11, 19, frameOffset("expected_invalidation_generation"));
     try assembler.compareRegister64(10, 11);
     const invalidated = try assembler.branchConditionPlaceholder(.ne);

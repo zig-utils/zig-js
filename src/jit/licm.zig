@@ -80,6 +80,10 @@ pub const AffineStrengthReduction = struct {
     delta_per_iter: i64,
     /// Preheader initial accumulator value (`init_const * stride`) when IV starts at a constant.
     init_mul_const: ?i64 = null,
+    /// True when `base_node` is not statically proven to be an exact safe integer;
+    /// codegen must emit a preheader safe-integer range guard on `base_node` before
+    /// using the additive recurrence so IEEE-754 rounding (`1e16 + 1`) is preserved.
+    requires_safe_int_base_guard: bool = false,
 };
 
 pub const Stats = struct {
@@ -189,9 +193,11 @@ pub const LicmPlan = struct {
                 .invariant_length_guard => {
                     if (!isLengthPropertyRead(node, chunk))
                         return error.HoistedAcrossEffectBarrier;
+                    if (plan.blocks[h.target_preheader].successor_count != 1)
+                        return error.PreheaderNotDominatingOrigin;
                     if (!h.guards.clean_prototype or !h.guards.no_detach_or_resize)
                         return error.HoistedAcrossEffectBarrier;
-                    if (loopHasEffectBarrier(plan, chunk, &rep, &bce, loop))
+                    if (loopHasEffectBarrier(plan, chunk, &rep, &bce, loop, node.lhs))
                         return error.HoistedAcrossEffectBarrier;
                     if (!blockDominatesAllLoopExits(&cfg, plan, loop, h.original_block))
                         return error.SpeculativeGuardWithoutExitDominance;
@@ -254,8 +260,10 @@ pub const LicmPlan = struct {
             const stride_val = constantSafeInt(nodes, stride_id) orelse return error.InvalidStrengthReduction;
             if (stride_val != sr.stride) return error.InvalidStrengthReduction;
 
+            if (sr.stride < 0 and ivMayHitZero(iv)) return error.InvalidStrengthReduction;
+
             if (sr.target_node == sr.mul_node) {
-                if (sr.base_node != optimizer.ValueNode.none or sr.negated_mul)
+                if (sr.base_node != optimizer.ValueNode.none or sr.negated_mul or sr.requires_safe_int_base_guard)
                     return error.InvalidStrengthReduction;
             } else {
                 const target = nodes[sr.target_node];
@@ -264,6 +272,9 @@ pub const LicmPlan = struct {
                 if (sr.base_node == optimizer.ValueNode.none or sr.base_node >= nodes.len)
                     return error.InvalidStrengthReduction;
                 if (!isAvailableAtBlock(plan, &cfg, nodes, effective_block, loop, sr.base_node, sr.target_preheader))
+                    return error.InvalidStrengthReduction;
+                const base_is_safe_int = rep.entryAt(sr.base_node).fact == .int_range;
+                if (!base_is_safe_int and !sr.requires_safe_int_base_guard)
                     return error.InvalidStrengthReduction;
                 const t_lhs = resolveSinglePredChain(&plan.graph, target.lhs);
                 const t_rhs = resolveSinglePredChain(&plan.graph, target.rhs);
@@ -633,8 +644,7 @@ const CfgAnalysis = struct {
                 if (b >= n_blocks or has_exceptional_entry[b]) continue;
                 const edges_to_b = in_edges[in_edge_off[b]..in_edge_off[b + 1]];
                 if (edges_to_b.len == 0) continue;
-                for (blk_phis[blk_node_off[b]..blk_node_off[b + 1]]) |id| {
-                    const slot: usize = @intCast(plan.graph.nodes[id].immediate);
+                for (blk_phis[blk_node_off[b]..blk_node_off[b + 1]], 0..) |id, slot| {
                     var entry_origin: ?optimizer.ValueId = null;
                     var ok = true;
                     for (edges_to_b) |ei| {
@@ -714,7 +724,7 @@ fn constantSafeInt(nodes: []const optimizer.ValueNode, id: optimizer.ValueId) ?i
 fn singlePredArg(graph: *const optimizer.ValueGraph, phi_id: optimizer.ValueId) ?optimizer.ValueId {
     const node = graph.nodes[phi_id];
     if (node.kind != .block_argument) return null;
-    const slot: usize = @intCast(node.immediate);
+    const slot = graph.blockArgumentOrdinal(phi_id) orelse return null;
     var src: ?optimizer.ValueId = null;
     for (graph.edges) |edge| {
         if (edge.to != node.block or slot >= edge.argument_count) continue;
@@ -785,6 +795,7 @@ fn loopHasEffectBarrier(
     rep: *const representation.RepresentationPlan,
     bce: *const bounds_check.BoundsCheckPlan,
     loop: *const NaturalLoop,
+    target_receiver: optimizer.ValueId,
 ) bool {
     for (plan.graph.exceptional_targets) |et| {
         if (loop.contains(et.block)) return true;
@@ -794,16 +805,23 @@ fn loopHasEffectBarrier(
         if (!node.may_have_effect) continue;
         switch (node.kind) {
             .get_prop => {
-                if (!isLengthPropertyRead(node, chunk)) return true;
+                // Only `.length` on the exact guarded receiver is barrier-free;
+                // `.length` on any other receiver may run an arbitrary getter.
+                if (!isLengthPropertyRead(node, chunk) or node.lhs != target_receiver) return true;
             },
-            .get_index => {},
+            .get_index => {
+                // Only guarded index reads on the exact guarded receiver with a
+                // proven non-managed index avoid Proxy/ToPropertyKey barriers.
+                if (node.lhs != target_receiver or !isProvenNonManagedOperand(rep, bce, plan, node.rhs))
+                    return true;
+            },
             .add, .sub, .mul, .div, .mod, .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict => {
                 // Allow binary ops whose operands are proven non-managed primitives OR
-                // guarded `.length` loads (which yield an unboxed uint32 under clean_prototype).
+                // guarded `.length` loads on `target_receiver`.
                 const lhs_ok = isProvenNonManagedOperand(rep, bce, plan, node.lhs) or
-                    (node.lhs < plan.graph.nodes.len and isLengthPropertyRead(plan.graph.nodes[node.lhs], chunk));
+                    (node.lhs < plan.graph.nodes.len and isLengthPropertyRead(plan.graph.nodes[node.lhs], chunk) and plan.graph.nodes[node.lhs].lhs == target_receiver);
                 const rhs_ok = isProvenNonManagedOperand(rep, bce, plan, node.rhs) or
-                    (node.rhs < plan.graph.nodes.len and isLengthPropertyRead(plan.graph.nodes[node.rhs], chunk));
+                    (node.rhs < plan.graph.nodes.len and isLengthPropertyRead(plan.graph.nodes[node.rhs], chunk) and plan.graph.nodes[node.rhs].lhs == target_receiver);
                 if (!lhs_ok or !rhs_ok) return true;
             },
             .not => {},
@@ -813,9 +831,33 @@ fn loopHasEffectBarrier(
     return false;
 }
 
+fn ivMayHitZero(iv: bounds_check.InductionVar) bool {
+    if (iv.init_kind != .constant_int) return true;
+    if (iv.init_const == 0) return true;
+    if (iv.init_const < 0 and iv.step > 0) return true;
+    if (iv.init_const > 0 and iv.step < 0) return true;
+    return false;
+}
+
+fn blockHasEarlierEffect(
+    plan: *const optimizer.Plan,
+    chunk: *const bc.Chunk,
+    target_node: optimizer.ValueNode,
+    cur_block: u32,
+) bool {
+    for (plan.graph.nodes) |earlier| {
+        if (cur_block == target_node.block and earlier.id >= target_node.id) break;
+        if (earlier.block != cur_block) continue;
+        if (!earlier.may_have_effect) continue;
+        if (isLengthPropertyRead(earlier, chunk) and earlier.lhs == target_node.lhs) continue;
+        return true;
+    }
+    return false;
+}
+
 /// Returns true iff `block` is inside `loop`, the loop has at least one exit
 /// block, and `block` dominates EVERY exit block of `loop` (including blocks
-/// with a `return` or an edge/exceptional-target leaving `loop`).
+/// with a `return`, uncaught `throw_op`, or an edge/exceptional-target leaving `loop`).
 fn blockDominatesAllLoopExits(
     cfg: *const CfgAnalysis,
     plan: *const optimizer.Plan,
@@ -838,6 +880,14 @@ fn blockDominatesAllLoopExits(
         if (!is_exit) {
             for (plan.graph.returns) |ret| {
                 if (ret.block == b) {
+                    is_exit = true;
+                    break;
+                }
+            }
+        }
+        if (!is_exit) {
+            for (plan.graph.frame_states) |fs| {
+                if (fs.block == b and fs.kind == .throw_) {
                     is_exit = true;
                     break;
                 }
@@ -916,8 +966,12 @@ pub fn analyze(plan: *const optimizer.Plan, chunk: *const bc.Chunk, allocator: s
             continue;
         }
         stats.loops_with_preheader += 1;
-        const tainted = loopHasEffectBarrier(plan, chunk, &rep, &bce, loop);
-        if (tainted) stats.loops_tainted += 1;
+        var loop_tainted = false;
+        // Quick check whether the loop has an unconditional barrier (independent
+        // of receiver) for accurate `loops_tainted` stats.
+        if (loopHasEffectBarrier(plan, chunk, &rep, &bce, loop, optimizer.ValueNode.none)) {
+            loop_tainted = true;
+        }
 
         var changed = true;
         while (changed) {
@@ -930,11 +984,16 @@ pub fn analyze(plan: *const optimizer.Plan, chunk: *const bc.Chunk, allocator: s
                 const hoist_kind: HoistKind = if (isPureHoistableBinary(node.kind) and
                     isNodeProvenPureBinary(&rep, &bce, plan, node))
                     .pure_op
-                else if (!tainted and isLengthPropertyRead(node, chunk) and
-                    blockDominatesAllLoopExits(&cfg, plan, loop, cur_block))
+                else if (isLengthPropertyRead(node, chunk) and
+                    plan.blocks[loop.preheader].successor_count == 1 and
+                    !loopHasEffectBarrier(plan, chunk, &rep, &bce, loop, node.lhs) and
+                    blockDominatesAllLoopExits(&cfg, plan, loop, cur_block) and
+                    !blockHasEarlierEffect(plan, chunk, node, cur_block))
                     .invariant_length_guard
                 else
                     continue;
+
+                if (hoist_kind == .invariant_length_guard) loop_tainted = false;
 
                 // All operands must be leaves or available at `loop.preheader`.
                 if (!isAvailableAtBlock(plan, &cfg, nodes, effective_block, loop, node.lhs, loop.preheader)) continue;
@@ -971,6 +1030,7 @@ pub fn analyze(plan: *const optimizer.Plan, chunk: *const bc.Chunk, allocator: s
                 }
             }
         }
+        if (loop_tainted) stats.loops_tainted += 1;
     }
 
     // Affine induction-variable strength reduction (`iv * stride (+ base)`).
@@ -999,6 +1059,9 @@ pub fn analyze(plan: *const optimizer.Plan, chunk: *const bc.Chunk, allocator: s
             const stride_id = if (lhs_is_iv) mul_rhs else mul_lhs;
             const stride = constantSafeInt(nodes, stride_id) orelse continue;
             if (stride == 0 or stride > max_strength_reduction_stride or stride < -max_strength_reduction_stride) continue;
+            // Reject negative stride whenever `iv` can reach `0`, because `0 * negative_stride`
+            // produces `-0.0` in IEEE-754 whereas an integer-stepped recurrence loses `-0.0`.
+            if (stride < 0 and ivMayHitZero(iv)) continue;
 
             const raw_delta = std.math.mul(i64, @as(i64, iv.step), stride) catch continue;
             if (raw_delta > max_safe_int or raw_delta < -max_safe_int) continue;
@@ -1038,6 +1101,7 @@ pub fn analyze(plan: *const optimizer.Plan, chunk: *const bc.Chunk, allocator: s
                 if (base_id == optimizer.ValueNode.none) continue;
 
                 const delta = if (negated_mul) -raw_delta else raw_delta;
+                const base_is_safe_int = rep.entryAt(base_id).fact == .int_range;
                 try reductions.append(allocator, .{
                     .target_node = use_id,
                     .mul_node = mul_id,
@@ -1050,6 +1114,7 @@ pub fn analyze(plan: *const optimizer.Plan, chunk: *const bc.Chunk, allocator: s
                     .stride = stride,
                     .delta_per_iter = delta,
                     .init_mul_const = init_mul_const,
+                    .requires_safe_int_base_guard = !base_is_safe_int,
                 });
                 stats.affine_strength_reductions += 1;
                 fused_any = true;

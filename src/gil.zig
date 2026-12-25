@@ -24,6 +24,10 @@ pub const Gil = struct {
     /// Threads currently blocked in `acquire` — the step checkpoints' cheap
     /// "should I yield" signal.
     contenders: std.atomic.Value(u32) = .init(0),
+    /// Incremented on every GIL acquisition so `yieldIfContended` waits until
+    /// a contender actually acquires the lock (preserving fairness on Linux
+    /// futexes) without spinning indefinitely under multi-contender traffic.
+    handoff_epoch: std.atomic.Value(u64) = .init(0),
     /// The realm's run-loop TASK queue (engine tasks: lock-grant deliveries),
     /// distinct from per-thread microtask queues. Parks pump it (a parked
     /// thread's run loop still serves tasks; each pumped task drains
@@ -77,15 +81,14 @@ pub const Gil = struct {
     /// cancellation handles, including starts that have no OS handle yet.
     thread_starts_closed: bool = false,
     /// Conservative-scan park records for every thread that runs JS in this
-    /// realm (the main thread plus each spawned `Thread`). A thread registers
-    /// its threadlocal record on entry and unregisters on exit, both under the
-    /// GIL. During a mid-script collection the GIL-holding collector walks this
-    /// list to root every *parked* thread's native stack + registers — the
-    /// multi-thread safepoint protocol (issue #1 Phase 7). Mutated and read only
-    /// under the GIL, so no extra lock is needed.
+    /// realm (the main thread plus each spawned `Thread`). Protected by
+    /// `park_records_lock` so cooperative/no-GIL `traceRealmRoots` can scan
+    /// parked stacks safely even while another thread is entering/exiting.
     park_records: std.ArrayListUnmanaged(*stack_scan.ParkScan) = .empty,
     /// Backing allocator for `park_records` (the Context's gpa).
     park_alloc: ?std.mem.Allocator = null,
+    /// Serializes `park_records` registration, unregistration, and GC scanning.
+    park_records_lock: std.atomic.Mutex = .unlocked,
     /// Serializes the cross-realm GlobalSymbolRegistry get-or-create
     /// (`Symbol.for` / lazy registry creation). The registry is a check-then-act
     /// over shared object storage: without this, two threads calling
@@ -144,6 +147,13 @@ pub const Gil = struct {
         g.api_lock.unlock();
     }
 
+    pub fn reserveTasks(g: *Gil, a: std.mem.Allocator, additional: usize) error{OutOfMemory}!void {
+        if (additional == 0) return;
+        g.lockApi();
+        defer g.unlockApi();
+        try g.ensureTaskCapacityLocked(a, additional);
+    }
+
     pub fn enqueueTask(g: *Gil, a: std.mem.Allocator, task: *anyopaque) !void {
         {
             g.lockApi();
@@ -169,6 +179,14 @@ pub const Gil = struct {
     }
 
     fn ensureTaskCapacityLocked(g: *Gil, a: std.mem.Allocator, additional: usize) !void {
+        if (g.tasks.items.len + additional > g.tasks.capacity and g.tasks_head > 0) {
+            const remaining = g.tasks.items.len - g.tasks_head;
+            if (remaining > 0) {
+                std.mem.copyForwards(*anyopaque, g.tasks.items[0..remaining], g.tasks.items[g.tasks_head..]);
+            }
+            g.tasks.items.len = remaining;
+            g.tasks_head = 0;
+        }
         const needed = g.tasks.items.len + additional;
         if (needed <= g.tasks.capacity) return;
         const extra = @max(additional, task_queue_reserve_granularity);
@@ -339,7 +357,9 @@ pub const Gil = struct {
     }
 
     fn currentId() u64 {
-        return @intCast(std.Thread.getCurrentId());
+        const raw: u64 = @intCast(std.Thread.getCurrentId());
+        const biased = raw +% 1;
+        return if (biased == 0) 1 else biased;
     }
 
     test "Gil task burst enqueue preserves FIFO and queued hint" {
@@ -370,12 +390,37 @@ pub const Gil = struct {
         try std.testing.expectEqual(@as(usize, 0), g.inFlightTaskCount());
     }
 
-    /// Register this thread's park record. Call under the GIL once per thread
-    /// that will run JS in the realm.
-    pub fn registerPark(g: *Gil, rec: *stack_scan.ParkScan) void {
+    /// Lock/unlock `park_records` across registration, unregistration, and GC
+    /// parked-stack scanning. Non-recursive; trace-sensitive because
+    /// `traceRealmRoots` acquires it during GC.
+    pub fn lockParkRecords(g: *Gil) void {
+        spinLock(&g.park_records_lock);
+        gc_runtime.enterTraceSensitiveLock();
+    }
+    pub fn unlockParkRecords(g: *Gil) void {
+        gc_runtime.leaveTraceSensitiveLock();
+        g.park_records_lock.unlock();
+    }
+
+    /// Pre-reserve space for `additional` park records before spawning a thread
+    /// so `registerPark` inside the new thread does not hit OOM.
+    pub fn reserveParkCapacity(g: *Gil, additional: usize) error{OutOfMemory}!void {
+        if (additional == 0) return;
         const a = g.park_alloc orelse return;
+        g.lockParkRecords();
+        defer g.unlockParkRecords();
+        try g.ensureParkRecordCapacityLocked(a, additional);
+    }
+
+    /// Register this thread's park record. Call once per thread that will run
+    /// JS in the realm. Propagates OOM so a thread never runs unregistered
+    /// without mid-script GC stack rooting.
+    pub fn registerPark(g: *Gil, rec: *stack_scan.ParkScan) error{OutOfMemory}!void {
+        const a = g.park_alloc orelse return;
+        g.lockParkRecords();
+        defer g.unlockParkRecords();
         for (g.park_records.items) |existing| if (existing == rec) return;
-        g.ensureParkRecordCapacityLocked(a, 1) catch return;
+        try g.ensureParkRecordCapacityLocked(a, 1);
         g.park_records.appendAssumeCapacity(rec);
     }
 
@@ -386,9 +431,10 @@ pub const Gil = struct {
         try g.park_records.ensureTotalCapacity(a, g.park_records.items.len + extra);
     }
 
-    /// Unregister this thread's park record. Call under the GIL before the
-    /// thread's final GIL release / before its stack is torn down.
+    /// Unregister this thread's park record before the thread's stack is torn down.
     pub fn unregisterPark(g: *Gil, rec: *stack_scan.ParkScan) void {
+        g.lockParkRecords();
+        defer g.unlockParkRecords();
         var i: usize = g.park_records.items.len;
         while (i > 0) {
             i -= 1;
@@ -406,6 +452,8 @@ pub const Gil = struct {
     /// startup), so the collector must not collect (it would miss live roots).
     pub fn allOthersParked(g: *const Gil) bool {
         const me = stack_scan.parkRecord();
+        @constCast(g).lockParkRecords();
+        defer @constCast(g).unlockParkRecords();
         for (g.park_records.items) |rec| {
             if (rec == me) continue;
             if (!stack_scan.isParked(rec)) return false;
@@ -419,11 +467,11 @@ pub const Gil = struct {
         defer g.park_records.deinit(a);
 
         var first = stack_scan.ParkScan{};
-        g.registerPark(&first);
+        try g.registerPark(&first);
         try std.testing.expectEqual(@as(usize, 1), g.park_records.items.len);
         try std.testing.expect(g.park_records.capacity >= Gil.park_record_reserve_granularity);
 
-        g.registerPark(&first);
+        try g.registerPark(&first);
         try std.testing.expectEqual(@as(usize, 1), g.park_records.items.len);
 
         const first_capacity = g.park_records.capacity;
@@ -433,12 +481,12 @@ pub const Gil = struct {
 
         var i: usize = 0;
         while (g.park_records.items.len < first_capacity) : (i += 1) {
-            g.registerPark(&records[i]);
+            try g.registerPark(&records[i]);
         }
         try std.testing.expectEqual(first_capacity, g.park_records.items.len);
         try std.testing.expectEqual(first_capacity, g.park_records.capacity);
 
-        g.registerPark(&records[i]);
+        try g.registerPark(&records[i]);
         try std.testing.expectEqual(first_capacity + 1, g.park_records.items.len);
         try std.testing.expect(g.park_records.capacity > first_capacity);
 
@@ -479,6 +527,7 @@ pub const Gil = struct {
             _ = g.contenders.fetchSub(1, .monotonic);
         }
         g.holder.store(currentId(), .monotonic);
+        _ = g.handoff_epoch.fetchAdd(1, .release);
     }
 
     /// Non-blocking acquire: on success records ownership and returns true; on
@@ -489,6 +538,7 @@ pub const Gil = struct {
     pub fn tryAcquire(g: *Gil) bool {
         if (!g.mutex.tryLock()) return false;
         g.holder.store(currentId(), .monotonic);
+        _ = g.handoff_epoch.fetchAdd(1, .release);
         return true;
     }
 
@@ -510,8 +560,13 @@ pub const Gil = struct {
         stack_scan.beginPark();
         defer stack_scan.endPark();
         var blocking = runtime_threads.beginBlocking();
+        const before_epoch = g.handoff_epoch.load(.monotonic);
         g.release();
-        while (g.contenders.load(.acquire) != 0) {
+        var spins: usize = 0;
+        while (g.handoff_epoch.load(.acquire) == before_epoch and
+            g.contenders.load(.acquire) != 0 and
+            spins < 1024) : (spins += 1)
+        {
             std.Thread.yield() catch {};
         }
         blocking.end();

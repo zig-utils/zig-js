@@ -195,9 +195,21 @@ pub const CompiledKernel = struct {
         };
     }
 
+    fn hostSupportsRequiredIsa() bool {
+        if (comptime builtin.cpu.arch != .x86_64) return true;
+        var ecx: u32 = 0;
+        asm volatile ("cpuid"
+            : [ecx] "={ecx}" (ecx),
+            : [eax] "{eax}" (@as(u32, 1)),
+            : .{ .eax = true, .ebx = true, .edx = true });
+        // Bit 9 = SSSE3 (`pshufb`), Bit 19 = SSE4.1 (`pmulld`/`pminsd`/`pmaxsd`/`pminud`/`pmaxud`).
+        return (ecx & ((@as(u32, 1) << 9) | (@as(u32, 1) << 19))) == ((@as(u32, 1) << 9) | (@as(u32, 1) << 19));
+    }
+
     pub fn publishHost(self: *const CompiledKernel) !PublishedKernel {
         const host = TargetAbi.host() orelse return error.UnsupportedTarget;
         if (host != self.abi) return error.UnsupportedTarget;
+        if (!hostSupportsRequiredIsa()) return error.UnsupportedTarget;
         const pub_art = try self.envelope().publishVerified();
         return .{
             .memory = pub_art.memory,
@@ -1165,9 +1177,13 @@ fn compileX86_64(
                 try asm_.aluImm64(.cmp, .rax, 255);
                 try asm_.cmovcc64(.a, .rax, .rdx);
             } else {
+                // Clamp `a - b` (a, b in 0..255) to 0 without clobbering `.r11`
+                // (`*KernelArgs` base register): `sub` produces a signed value in
+                // [-255, 255], then zero `.rdx` and cmovl when negative.
                 try asm_.aluReg64(.sub, .rax, .rdx);
                 try asm_.movImm32(.rdx, 0);
-                try asm_.cmovcc64(.b, .rax, .rdx);
+                try asm_.testReg64(.rax, .rax);
+                try asm_.cmovcc64(.l, .rax, .rdx);
             }
             try asm_.store8(x86_64.Mem.baseDisp(.r8, 0), .rax);
             try asm_.aluImm64(.add, .r9, 1);

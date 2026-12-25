@@ -168,6 +168,7 @@ pub const ClassMember = struct {
     is_static: bool = false,
     is_ctor: bool = false,
     is_field: bool = false,
+    is_private: bool = false,
     is_auto_accessor: bool = false,
     accessor: AccessorKind = .none,
     /// `static { ... }` initialization block (run at class definition with
@@ -281,7 +282,7 @@ pub const Node = union(enum) {
     /// decides whether `value` runs and the store happens. This is required both
     /// for computed members (`obj[f()] &&= g()` evaluates `f()` once) and for
     /// IdentifierReferences crossing observable `with` Environment Records.
-    logical_assign: struct { target: *Node, op: LogicalOp, value: *Node },
+    logical_assign: struct { target: *Node, op: LogicalOp, value: *Node, target_parenthesized: bool = false },
     conditional: struct { cond: *Node, consequent: *Node, alternate: *Node },
     function: *FunctionNode, // function/arrow expression -> a function value
     /// `yield [expr]` / `yield* expr` — only valid inside a generator body.
@@ -440,6 +441,7 @@ pub const ExportNode = struct {
     default_name: []const u8 = "",
     entries: []ExportEntry = &.{},
     from: []const u8 = "",
+    attr_type: []const u8 = "",
     star: bool = false,
     star_as: []const u8 = "",
 };

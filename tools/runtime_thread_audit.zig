@@ -58,7 +58,7 @@ fn countTypedSpawns(source: [:0]const u8, resource_id: ?[]const u8) usize {
         const text = source[token.loc.start..token.loc.end];
         const typed_prefix = std.mem.eql(u8, prior[1], "runtime_threads") and
             std.mem.eql(u8, prior[2], ".") and
-            (std.mem.eql(u8, prior[3], "spawn") or std.mem.eql(u8, prior[3], "spawnCancelable")) and
+            (std.mem.eql(u8, prior[3], "spawn") or std.mem.eql(u8, prior[3], "spawnCancelable") or std.mem.eql(u8, prior[3], "SpawnReservation")) and
             std.mem.eql(u8, prior[4], "(");
         if (resource_id) |id| {
             if (typed_prefix and std.mem.eql(u8, text, ".")) {

@@ -440,7 +440,7 @@ fn emitDirectPropertyGuards(
     descriptor: jit.NativeOperationDescriptor,
     comptime access: DirectNamedPropertyAccess,
 ) !void {
-    try asm_.movImm64(.r10, @intFromPtr(&bc.ic_seqlock_enabled));
+    try asm_.load64(.r10, frameMem("ic_seqlock_enabled"));
     try asm_.load8ZeroExt(.r10, Mem.baseDisp(.r10, 0));
     try asm_.testReg32(.r10, .r10);
     try direct.addFallback(try asm_.jccPlaceholder(.ne));
@@ -589,7 +589,7 @@ fn emitDirectGlobalBindingRead(
     var direct = DirectAccess{};
     // Shared-realm execution never warms this cache and must not consume an
     // isolated observation after the Context changes mode.
-    try asm_.movImm64(.r10, @intFromPtr(&bc.ic_seqlock_enabled));
+    try asm_.load64(.r10, frameMem("ic_seqlock_enabled"));
     try asm_.load8ZeroExt(.r10, Mem.baseDisp(.r10, 0));
     try asm_.testReg32(.r10, .r10);
     try direct.addFallback(try asm_.jccPlaceholder(.ne));
@@ -809,7 +809,7 @@ fn emitDirectDenseArrayGuards(
         std.debug.assert(denseListWordOffset("capacity") + @sizeOf(usize) <= @sizeOf(DenseList));
     }
 
-    try asm_.movImm64(.r10, @intFromPtr(&bc.ic_seqlock_enabled));
+    try asm_.load64(.r10, frameMem("ic_seqlock_enabled"));
     try asm_.load8ZeroExt(.r10, Mem.baseDisp(.r10, 0));
     try asm_.testReg32(.r10, .r10);
     try direct.addFallback(try asm_.jccPlaceholder(.ne));
@@ -1005,7 +1005,7 @@ fn emitDenseArrayAppendSemanticGuard(
     if (preserve_len) try asm_.load64(.rdx, spillMem(2));
     try asm_.load64(.r9, spillMem(1));
     try asm_.load64(.r8, spillMem(0));
-    try asm_.testReg32(.rax, .rax);
+    try asm_.testImm32(.rax, 0xff);
     try direct.addFallback(try asm_.jccPlaceholder(.e));
 }
 
@@ -1140,20 +1140,8 @@ fn emitDirectDenseArrayPush(
     try asm_.movImm32(arg1Reg(abi), @intCast(operation.immediate));
     try asm_.callReg(.r10);
 
-    try asm_.aluImm32(.cmp, .rax, @backingInt(jit.NativeOperationStatus.value));
-    const non_value = try asm_.jccPlaceholder(.ne);
-    try asm_.load64(.rax, frameMem("operation_value_bits"));
-    try asm_.store64(try slotMem(.r13, operation.destination), .rax);
-    try direct.addCompletion(try asm_.jmpPlaceholder());
-
-    try asm_.patchRel32(non_value, asm_.position());
-    try asm_.aluImm32(.cmp, .rax, @backingInt(jit.NativeOperationStatus.out_of_memory));
-    const trap = try asm_.jccPlaceholder(.ne);
-    try asm_.movImm32(.rax, @backingInt(jit.ExitStatus.stop));
-    try returns.emit(asm_);
-    try asm_.patchRel32(trap, asm_.position());
-    try asm_.movImm32(.rax, @backingInt(jit.ExitStatus.operation_trap));
-    try returns.emit(asm_);
+    _ = returns;
+    try direct.addStatus(try asm_.jmpPlaceholder());
     return direct;
 }
 
@@ -1173,7 +1161,7 @@ fn emitDirectNativeBuiltinCall(
     ) catch return error.UnsupportedChunk;
 
     var direct = DirectAccess{};
-    try asm_.movImm64(.r10, @intFromPtr(&bc.ic_seqlock_enabled));
+    try asm_.load64(.r10, frameMem("ic_seqlock_enabled"));
     try asm_.load8ZeroExt(.r10, Mem.baseDisp(.r10, 0));
     try asm_.testReg32(.r10, .r10);
     try direct.addFallback(try asm_.jccPlaceholder(.ne));
@@ -1228,7 +1216,7 @@ fn emitDirectNumericDataAccess(
     try asm_.movReg64(arg0Reg(abi), .rbx);
     try asm_.movImm32(arg1Reg(abi), @intCast(operation.immediate));
     try asm_.callReg(.r10);
-    try asm_.testReg32(.rax, .rax);
+    try asm_.testImm32(.rax, 0xff);
     try direct.addFallback(try asm_.jccPlaceholder(.e));
     try asm_.load64(.rax, frameMem("operation_value_bits"));
     try asm_.store64(try slotMem(.r13, operation.destination), .rax);
@@ -1424,7 +1412,7 @@ fn emitContinuationCheckpoint(
     try asm_.movReg64(arg0Reg(abi), .rbx);
     try asm_.movImm32(arg1Reg(abi), @intCast(operation.immediate));
     try asm_.callReg(.r10);
-    try asm_.testReg32(.rax, .rax);
+    try asm_.testImm32(.rax, 0xff);
     const resume_branch = try asm_.jccPlaceholder(.e);
     if (program.osr != null) {
         try asm_.load64(.r14, frameMem("steps_until_checkpoint"));
@@ -1902,7 +1890,7 @@ fn emitOperation(
 
                 try asm_.movReg64(arg0Reg(abi), .rax);
                 try asm_.movImm32(arg1Reg(abi), 0);
-                try asm_.movImm64(.r10, @intFromPtr(&jit.evaluateBranchPredicate));
+                try asm_.load64(.r10, frameMem("evaluate_branch_predicate"));
                 try asm_.callReg(.r10);
                 const slow_done = try asm_.jmpPlaceholder();
 
@@ -2465,7 +2453,7 @@ pub fn compileWithAllocator(
     native_observability: bool,
     scratch_allocator: std.mem.Allocator,
 ) !jit.CompiledCode {
-    if (!jit.optimizer_supported) return error.UnsupportedTarget;
+    if (!jit.executable_memory_supported) return error.UnsupportedTarget;
     const host_abi = TargetAbi.host() orelse return error.UnsupportedTarget;
     if (host_abi.isa() != .x86_64) return error.UnsupportedTarget;
 

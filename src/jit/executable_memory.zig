@@ -467,7 +467,9 @@ pub const Memory = struct {
         std.debug.assert(self.state == .writable);
         // Runtime trap, not a comptime fold - see deinit.
         if (comptime host_profile) |selected| {
-            synchronizeInstructionCache(self.mapping.ptr, used);
+            // Transition to RX BEFORE flushing icache so Darwin W^X leaves
+            // write mode (`pthread_jit_write_protect_np(1)`) and POSIX/Windows
+            // remove write permission before `sys_icache_invalidate`.
             switch (comptime selected.backend) {
                 .darwin_map_jit => leaveDarwinJitWrite(),
                 .posix_mprotect => {
@@ -483,6 +485,7 @@ pub const Memory = struct {
                         return error.AccessDenied;
                 },
             }
+            synchronizeInstructionCache(self.mapping.ptr, used);
             self.used = used;
             self.state = .executable;
             recordPublication(used);
@@ -491,6 +494,11 @@ pub const Memory = struct {
 
     pub fn executableBytes(self: *const Memory) []const u8 {
         std.debug.assert(self.state == .executable);
+        if (comptime host_profile) |selected| {
+            if (comptime selected.backend == .darwin_map_jit) {
+                std.debug.assert(darwin_jit_write_depth == 0);
+            }
+        }
         return self.mapping[0..self.used];
     }
 
@@ -612,7 +620,12 @@ const DarwinJitSlabPool = struct {
             }
         }
 
-        const slab_capacity = alignedCapacity(darwin_slab_size) catch return error.InvalidCapacity;
+        const max_cap = maxMappingBytes();
+        const target_slab_bytes = if (max_cap != 0 and max_cap < darwin_slab_size)
+            @max(size, max_cap)
+        else
+            darwin_slab_size;
+        const slab_capacity = alignedCapacity(target_slab_bytes) catch return error.InvalidCapacity;
         const protection: std.posix.PROT = .{ .READ = true, .WRITE = true, .EXEC = true };
         var flags: std.posix.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true };
         flags.JIT = true;

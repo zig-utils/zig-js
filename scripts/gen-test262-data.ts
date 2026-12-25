@@ -28,11 +28,15 @@ function parse(text: string): any {
   const valid = text.match(/VALID[^:]*:\s*(\d+)\/(\d+)\s*\(([\d.]+)%\)(?:[^\n]*parse-fail\s*(\d+)[^\n]*runtime-fail\s*(\d+)[^\n]*host-fail\s*(\d+))?/i);
   const negative = text.match(/NEGATIVE[^:]*:\s*(\d+)\/(\d+)\s*\(([\d.]+)%\)/i), skipped = text.match(/skipped[^:]*:\s*(\d+)/i);
   if (!valid) throw new Error("Could not find VALID summary line in test262 output. Pass --from <file> with the run output.");
-  const suites: any[] = [], suite = /test\/(.+?):\s*valid\s*(\d+)\/(\d+)\s*\(([\d.]+)%\)(?:\s*\[parse-fail\s*(\d+)[^\]]*runtime-fail\s*(\d+)[^\]]*host-fail\s*(\d+)\])?/gi;
+  const suites: any[] = [], suite = /test\/(.+?):\s*valid\s*(\d+)\/(\d+)\s*\(([\d.]+)%\)(?:\s*\[parse-fail\s*(\d+)[^\]]*runtime-fail\s*(\d+)[^\]]*host-fail\s*(\d+)\])?(?:\s*neg\s*(\d+)\/(\d+))?/gi;
   let match: RegExpExecArray | null;
   while ((match = suite.exec(text)) !== null) {
     const passing = Number(match[2]), total = Number(match[3]), row: any = { name: match[1], passing, total, percentage: percentage(passing, total) };
     if (match[5] !== undefined) { row.parseFail = Number(match[5]); row.runtimeFail = Number(match[6]); row.hostFail = Number(match[7]); }
+    if (match[8] !== undefined) {
+      const negPassing = Number(match[8]), negTotal = Number(match[9]);
+      row.negative = { passing: negPassing, total: negTotal, percentage: percentage(negPassing, negTotal) };
+    }
     suites.push(row);
   }
   const passing = Number(valid[1]), total = Number(valid[2]), validRow: any = { passing, total, percentage: percentage(passing, total) };

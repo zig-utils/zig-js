@@ -76,18 +76,38 @@ JS_EXPORT NSString *const JSPropertyDescriptorSetKey = @"set";
 @interface ZJSContextState : NSObject
 @property (nonatomic) JSGlobalContextRef context;
 @property (nonatomic, strong) JSVirtualMachine *virtualMachine;
-@property (nonatomic, strong) JSValue *exception;
+@property (nonatomic) JSValueRef exceptionRef;
 @property (nonatomic, copy) void (^exceptionHandler)(JSContext *, JSValue *);
 @property (nonatomic, strong) NSMapTable<NSValue *, JSValue *> *values;
 @property (nonatomic, strong) NSHashTable<JSValue *> *objectValues;
 @property (nonatomic, strong) NSMapTable<id, JSValue *> *objectiveCValues;
+- (void)setExceptionValue:(JSValue *)exception;
 @end
 
 @implementation ZJSContextState
+- (void)setExceptionValue:(JSValue *)exception
+{
+    JSValueRef newRef = exception ? exception.JSValueRef : NULL;
+    if (newRef == _exceptionRef)
+        return;
+    if (newRef && _context) {
+        if (!ZJSValueProtect(_context, newRef))
+            return;
+    }
+    if (_exceptionRef && _context)
+        ZJSValueUnprotect(_context, _exceptionRef);
+    _exceptionRef = newRef;
+}
+
 - (void)dealloc
 {
-    if (_context)
+    if (_context) {
+        if (_exceptionRef) {
+            ZJSValueUnprotect(_context, _exceptionRef);
+            _exceptionRef = NULL;
+        }
         JSGlobalContextRelease(_context);
+    }
 }
 @end
 
@@ -110,10 +130,23 @@ JS_EXPORT NSString *const JSPropertyDescriptorSetKey = @"set";
 @interface ZJSHostObjectRecord : NSObject
 @property (nonatomic, strong) id object;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSValue *> *methods;
+@property (nonatomic, weak) JSContext *methodsContext;
 @property (nonatomic) JSValueRef prototype;
 @end
 
 @implementation ZJSHostObjectRecord
+- (void)dealloc
+{
+    JSContext *context = _methodsContext;
+    if (_methods && context) {
+        JSGlobalContextRef ctxRef = context.JSGlobalContextRef;
+        for (NSValue *entry in _methods.allValues) {
+            JSValueRef ref = (JSValueRef)entry.pointerValue;
+            if (ref)
+                ZJSValueUnprotect(ctxRef, ref);
+        }
+    }
+}
 @end
 
 @interface ZJSHostMethodRecord : ZJSHostObjectRecord
@@ -314,8 +347,8 @@ static BOOL ZJSNativeKindForType(const char *rawType, ZJSNativeKind *kind)
     case 'S': *kind = ZJSNativeUInt16; return YES;
     case 'i': *kind = ZJSNativeSInt32; return YES;
     case 'I': *kind = ZJSNativeUInt32; return YES;
-    case 'l': *kind = sizeof(long) == 8 ? ZJSNativeSInt64 : ZJSNativeSInt32; return YES;
-    case 'L': *kind = sizeof(unsigned long) == 8 ? ZJSNativeUInt64 : ZJSNativeUInt32; return YES;
+    case 'l': *kind = ZJSNativeSInt32; return YES;
+    case 'L': *kind = ZJSNativeUInt32; return YES;
     case 'q': *kind = ZJSNativeSInt64; return YES;
     case 'Q': *kind = ZJSNativeUInt64; return YES;
     case 'f': *kind = ZJSNativeFloat; return YES;
@@ -370,11 +403,11 @@ static void ZJSPrepareFFIArgument(JSValue *value, const char *rawType,
     case 'C': storage->uint8 = (uint8_t)value.toUInt32; return;
     case 's': storage->sint16 = (int16_t)value.toInt32; return;
     case 'S': storage->uint16 = (uint16_t)value.toUInt32; return;
-    case 'i': storage->sint32 = value.toInt32; return;
-    case 'I': storage->uint32 = value.toUInt32; return;
-    case 'l':
+    case 'i':
+    case 'l': storage->sint32 = value.toInt32; return;
+    case 'I':
+    case 'L': storage->uint32 = value.toUInt32; return;
     case 'q': storage->sint64 = value.toInt64; return;
-    case 'L':
     case 'Q': storage->uint64 = value.toUInt64; return;
     case 'f': storage->float32 = (float)value.toDouble; return;
     case 'd': storage->float64 = value.toDouble; return;
@@ -425,8 +458,38 @@ static void ZJSPrepareFFIArgument(JSValue *value, const char *rawType,
                 format:@"Unsupported Objective-C block argument encoding %s", rawType];
 }
 
-static JSValue *ZJSValueFromFFIReturn(JSContext *context, const char *rawType,
-                                      const ZJSNativeStorage *storage)
+static BOOL ZJSSelectorHasFamilyPrefix(const char *name, const char *prefix)
+{
+    while (*name == '_')
+        ++name;
+    size_t len = strlen(prefix);
+    if (strncmp(name, prefix, len) != 0)
+        return NO;
+    char next = name[len];
+    return next == '\0' || !(next >= 'a' && next <= 'z');
+}
+
+static BOOL ZJSSelectorConsumesSelf(SEL selector)
+{
+    const char *name = selector ? sel_getName(selector) : NULL;
+    return name && ZJSSelectorHasFamilyPrefix(name, "init");
+}
+
+static BOOL ZJSSelectorReturnsRetained(SEL selector)
+{
+    const char *name = selector ? sel_getName(selector) : NULL;
+    if (!name)
+        return NO;
+    return ZJSSelectorHasFamilyPrefix(name, "init") ||
+           ZJSSelectorHasFamilyPrefix(name, "new") ||
+           ZJSSelectorHasFamilyPrefix(name, "alloc") ||
+           ZJSSelectorHasFamilyPrefix(name, "copy") ||
+           ZJSSelectorHasFamilyPrefix(name, "mutableCopy");
+}
+
+static JSValue *ZJSValueFromFFIReturnWithOwnership(JSContext *context, const char *rawType,
+                                                   const ZJSNativeStorage *storage,
+                                                   BOOL returnsRetained)
 {
     const char *type = ZJSSkipTypeQualifiers(rawType);
     switch (*type) {
@@ -435,17 +498,22 @@ static JSValue *ZJSValueFromFFIReturn(JSContext *context, const char *rawType,
     case 'C': return [JSValue valueWithUInt32:storage->uint8 inContext:context];
     case 's': return [JSValue valueWithInt32:storage->sint16 inContext:context];
     case 'S': return [JSValue valueWithUInt32:storage->uint16 inContext:context];
-    case 'i': return [JSValue valueWithInt32:storage->sint32 inContext:context];
-    case 'I': return [JSValue valueWithUInt32:storage->uint32 inContext:context];
-    case 'l':
+    case 'i':
+    case 'l': return [JSValue valueWithInt32:storage->sint32 inContext:context];
+    case 'I':
+    case 'L': return [JSValue valueWithUInt32:storage->uint32 inContext:context];
     case 'q': return [JSValue valueWithDouble:(double)storage->sint64 inContext:context];
-    case 'L':
     case 'Q': return [JSValue valueWithDouble:(double)storage->uint64 inContext:context];
     case 'f': return [JSValue valueWithDouble:storage->float32 inContext:context];
     case 'd': return [JSValue valueWithDouble:storage->float64 inContext:context];
     case 'B': return [JSValue valueWithBool:storage->uint8 inContext:context];
     case '@':
-    case '#': return [JSValue valueWithObject:(__bridge id)storage->pointer inContext:context];
+    case '#': {
+        id object = returnsRetained
+            ? CFBridgingRelease(storage->pointer)
+            : (__bridge id)storage->pointer;
+        return [JSValue valueWithObject:object inContext:context];
+    }
     case ':': return [JSValue valueWithObject:NSStringFromSelector((SEL)storage->pointer)
                                      inContext:context];
     case '^': return [JSValue valueWithDouble:(double)(uintptr_t)storage->pointer
@@ -470,6 +538,12 @@ static JSValue *ZJSValueFromFFIReturn(JSContext *context, const char *rawType,
     return nil;
 }
 
+static JSValue *ZJSValueFromFFIReturn(JSContext *context, const char *rawType,
+                                      const ZJSNativeStorage *storage)
+{
+    return ZJSValueFromFFIReturnWithOwnership(context, rawType, storage, NO);
+}
+
 static void ZJSPrepareFFIArgumentByPlan(JSValue *value, ZJSNativeKind kind, uint8_t typeChar,
                                         ZJSNativeStorage *storage,
                                         NSMutableArray *retainedObjects)
@@ -479,11 +553,11 @@ static void ZJSPrepareFFIArgumentByPlan(JSValue *value, ZJSNativeKind kind, uint
     case 'C': storage->uint8 = (uint8_t)value.toUInt32; return;
     case 's': storage->sint16 = (int16_t)value.toInt32; return;
     case 'S': storage->uint16 = (uint16_t)value.toUInt32; return;
-    case 'i': storage->sint32 = value.toInt32; return;
-    case 'I': storage->uint32 = value.toUInt32; return;
-    case 'l':
+    case 'i':
+    case 'l': storage->sint32 = value.toInt32; return;
+    case 'I':
+    case 'L': storage->uint32 = value.toUInt32; return;
     case 'q': storage->sint64 = value.toInt64; return;
-    case 'L':
     case 'Q': storage->uint64 = value.toUInt64; return;
     case 'f': storage->float32 = (float)value.toDouble; return;
     case 'd': storage->float64 = value.toDouble; return;
@@ -534,11 +608,11 @@ static JSValue *ZJSValueFromFFIReturnByPlan(JSContext *context, ZJSNativeKind ki
     case 'C': return [JSValue valueWithUInt32:storage->uint8 inContext:context];
     case 's': return [JSValue valueWithInt32:storage->sint16 inContext:context];
     case 'S': return [JSValue valueWithUInt32:storage->uint16 inContext:context];
-    case 'i': return [JSValue valueWithInt32:storage->sint32 inContext:context];
-    case 'I': return [JSValue valueWithUInt32:storage->uint32 inContext:context];
-    case 'l':
+    case 'i':
+    case 'l': return [JSValue valueWithInt32:storage->sint32 inContext:context];
+    case 'I':
+    case 'L': return [JSValue valueWithUInt32:storage->uint32 inContext:context];
     case 'q': return [JSValue valueWithDouble:(double)storage->sint64 inContext:context];
-    case 'L':
     case 'Q': return [JSValue valueWithDouble:(double)storage->uint64 inContext:context];
     case 'f': return [JSValue valueWithDouble:storage->float32 inContext:context];
     case 'd': return [JSValue valueWithDouble:storage->float64 inContext:context];
@@ -585,31 +659,11 @@ static JSValueRef ZJSBlockCall(JSContextRef contextRef, JSObjectRef functionRef,
     // classification for <= 16 argument blocks, falling back cleanly otherwise.
     ZJSNativeSignaturePlan cachedPlan;
     BOOL useCachedPlan = (ZJSObjCParseSignature(signatureText, &cachedPlan) == ZJSNativeCallOK);
-    NSMethodSignature *signature = useCachedPlan
-        ? nil
-        : [NSMethodSignature signatureWithObjCTypes:signatureText];
-    NSUInteger nativeCount = useCachedPlan ? cachedPlan.argumentCount : signature.numberOfArguments;
-    if (nativeCount > (SIZE_MAX - 16) / (64 + sizeof(ZJSNativeArgument)))
-        return NULL;
-    size_t scratchCapacity = nativeCount * 64 + 16;
     ZJSNativeArgument stackArguments[16];
     _Alignas(16) uint8_t stackScratch[16 * 64 + 16];
-    BOOL heapAllocated = nativeCount > 16;
+    BOOL heapAllocated = NO;
     ZJSNativeArgument *nativeArguments = NULL;
     void *scratch = NULL;
-    if (!heapAllocated) {
-        if (ZJSBridgeShouldFail())
-            return NULL;
-        memset(stackArguments, 0, nativeCount * sizeof(ZJSNativeArgument));
-        nativeArguments = stackArguments;
-        scratch = stackScratch;
-    } else {
-        size_t allocationSize = nativeCount * sizeof(ZJSNativeArgument) + scratchCapacity;
-        nativeArguments = ZJSBridgeCalloc(1, allocationSize);
-        if (!nativeArguments)
-            return NULL;
-        scratch = nativeArguments + nativeCount;
-    }
 
     NSMutableArray *retainedObjects = (!useCachedPlan || cachedPlan.needsRetainedObjects)
         ? [NSMutableArray array]
@@ -620,6 +674,31 @@ static JSValueRef ZJSBlockCall(JSContextRef contextRef, JSObjectRef functionRef,
     NSMutableDictionary *threadDictionary = NSThread.currentThread.threadDictionary;
     JSValue *result = nil;
     @try {
+        NSMethodSignature *signature = nil;
+        if (!useCachedPlan) {
+            signature = [NSMethodSignature signatureWithObjCTypes:signatureText];
+            if (!signature)
+                [NSException raise:NSInvalidArgumentException
+                            format:@"Invalid Objective-C block signature %s", signatureText];
+        }
+        NSUInteger nativeCount = useCachedPlan ? cachedPlan.argumentCount : signature.numberOfArguments;
+        if (nativeCount == 0 || nativeCount > (SIZE_MAX - 16) / (64 + sizeof(ZJSNativeArgument)))
+            return NULL;
+        size_t scratchCapacity = nativeCount * 64 + 16;
+        heapAllocated = nativeCount > 16;
+        if (!heapAllocated) {
+            if (ZJSBridgeShouldFail())
+                return NULL;
+            memset(stackArguments, 0, nativeCount * sizeof(ZJSNativeArgument));
+            nativeArguments = stackArguments;
+            scratch = stackScratch;
+        } else {
+            size_t allocationSize = nativeCount * sizeof(ZJSNativeArgument) + scratchCapacity;
+            nativeArguments = ZJSBridgeCalloc(1, allocationSize);
+            if (!nativeArguments)
+                return NULL;
+            scratch = nativeArguments + nativeCount;
+        }
         nativeArguments[0].kind = ZJSNativePointer;
         nativeArguments[0].value.pointer = (__bridge void *)block;
         ZJSNativeKind returnKind;
@@ -721,9 +800,14 @@ static JSClassRef ZJSBlockObjectClass(void)
 
 static BOOL ZJSIsBlock(id object)
 {
-    Class objectClass = object_getClass(object);
-    const char *name = objectClass ? class_getName(objectClass) : NULL;
-    return name && strstr(name, "Block");
+    if (!object)
+        return NO;
+    static Class blockClass = Nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        blockClass = NSClassFromString(@"NSBlock");
+    });
+    return blockClass != Nil && [object isKindOfClass:blockClass];
 }
 
 static void ZJSAddExportProtocol(Protocol *protocol,
@@ -1020,9 +1104,17 @@ static JSValue *ZJSInvokeSelector(JSContext *context, id target, SEL selector,
     ZJSCallbackState *previousState = ZJSCurrentCallbackState();
     NSMutableDictionary *threadDictionary = NSThread.currentThread.threadDictionary;
     JSValue *result = nil;
+    BOOL consumesSelf = ZJSSelectorConsumesSelf(selector);
+    BOOL returnsRetained = ZJSSelectorReturnsRetained(selector);
+    void *unconsumedRetainedSelf = NULL;
     @try {
         nativeArguments[0].kind = ZJSNativePointer;
-        nativeArguments[0].value.pointer = (__bridge void *)target;
+        if (consumesSelf) {
+            unconsumedRetainedSelf = (__bridge_retained void *)target;
+            nativeArguments[0].value.pointer = unconsumedRetainedSelf;
+        } else {
+            nativeArguments[0].value.pointer = (__bridge void *)target;
+        }
         nativeArguments[1].kind = ZJSNativePointer;
         nativeArguments[1].value.pointer = selector;
         for (NSUInteger index = 2; index < nativeCount; ++index) {
@@ -1060,18 +1152,32 @@ static JSValue *ZJSInvokeSelector(JSContext *context, id target, SEL selector,
             .scratchCapacity = scratchCapacity,
             .result = &returnStorage,
         };
+        // Ownership of `unconsumedRetainedSelf` transfers to the `init*` callee
+        // as soon as `ZJSObjCNativeCall` invokes `implementation`.
+        unconsumedRetainedSelf = NULL;
         ZJSNativeCallStatus status = ZJSObjCNativeCall(&call);
-        if (status != ZJSNativeCallOK)
+        if (status != ZJSNativeCallOK) {
+            if (consumesSelf && nativeArguments[0].value.pointer)
+                (void)CFBridgingRelease(nativeArguments[0].value.pointer);
             [NSException raise:NSInvalidArgumentException
                         format:@"Unable to lower JSExport call (status %d)", status];
+        }
+        const char *retType = ZJSSkipTypeQualifiers(signature.methodReturnType);
+        BOOL retainedObjectReturn = returnsRetained && (*retType == '@' || *retType == '#');
         if (context.exception) {
+            if (retainedObjectReturn && returnStorage.pointer)
+                (void)CFBridgingRelease(returnStorage.pointer);
             if (exception)
                 *exception = context.exception.JSValueRef;
         } else {
-            result = ZJSValueFromFFIReturn(context, signature.methodReturnType,
-                                           &returnStorage);
+            result = ZJSValueFromFFIReturnWithOwnership(context, signature.methodReturnType,
+                                                        &returnStorage, retainedObjectReturn);
         }
     } @catch (NSException *nativeException) {
+        if (unconsumedRetainedSelf) {
+            (void)CFBridgingRelease(unconsumedRetainedSelf);
+            unconsumedRetainedSelf = NULL;
+        }
         JSValue *error = [JSValue valueWithNewErrorFromMessage:nativeException.reason
                                                      inContext:context];
         if (exception)
@@ -1146,9 +1252,16 @@ static JSValue *ZJSMethodValue(JSContext *context, ZJSHostObjectRecord *hostReco
     JSObjectSetPrototype(context.JSGlobalContextRef, functionRef,
                          prototype.JSValueRef);
     JSValue *result = [JSValue valueWithJSValueRef:functionRef inContext:context];
+    if (!result)
+        return nil;
     if (!hostRecord.methods)
         hostRecord.methods = [NSMutableDictionary dictionary];
-    hostRecord.methods[name] = ZJSPointerKey(result.JSValueRef);
+    // Protect cached method refs against precise GC; ZJSHostObjectRecord.dealloc
+    // unprotects them while the owning JSContext is still alive.
+    if (ZJSValueProtect(context.JSGlobalContextRef, result.JSValueRef)) {
+        hostRecord.methodsContext = context;
+        hostRecord.methods[name] = ZJSPointerKey(result.JSValueRef);
+    }
     return result;
 }
 
@@ -1608,7 +1721,9 @@ static JSVirtualMachine *ZJSVirtualMachineForGroup(JSContextGroupRef group)
                   valueOptions:NSPointerFunctionsWeakMemory];
     __weak JSContext *weakContext = self;
     state.exceptionHandler = ^(JSContext *callbackContext, JSValue *exception) {
-        ZJSCtxState(weakContext ?: callbackContext).exception = exception;
+        JSContext *target = weakContext ?: callbackContext;
+        if (target)
+            [ZJSCtxState(target) setExceptionValue:exception];
     };
     objc_setAssociatedObject(self, ZJSContextStateKey, state,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1700,8 +1815,12 @@ static JSVirtualMachine *ZJSVirtualMachineForGroup(JSContextGroupRef group)
                               inContext:self];
 }
 
-- (JSValue *)exception { return ZJSCtxState(self).exception; }
-- (void)setException:(JSValue *)exception { ZJSCtxState(self).exception = exception; }
+- (JSValue *)exception
+{
+    JSValueRef ref = ZJSCtxState(self).exceptionRef;
+    return ref ? [JSValue valueWithJSValueRef:ref inContext:self] : nil;
+}
+- (void)setException:(JSValue *)exception { [ZJSCtxState(self) setExceptionValue:exception]; }
 - (void (^)(JSContext *, JSValue *))exceptionHandler { return ZJSCtxState(self).exceptionHandler; }
 - (void)setExceptionHandler:(void (^)(JSContext *, JSValue *))handler { ZJSCtxState(self).exceptionHandler = handler; }
 
@@ -2366,21 +2485,31 @@ static JSObjectRef ZJSObjectForValue(JSValue *value)
 }
 
 static JSValueRef *ZJSCreateArguments(NSArray *arguments, JSContext *context,
-                                      size_t *count)
+                                      size_t *count,
+                                      NSMutableArray<JSValue *> *__autoreleasing *retainedOut)
 {
     *count = arguments ? arguments.count : 0;
+    if (retainedOut)
+        *retainedOut = nil;
     if (!*count)
         return NULL;
     JSValueRef *values = ZJSBridgeCalloc(*count, sizeof(JSValueRef));
     if (!values)
         [NSException raise:NSMallocException format:@"Unable to allocate Objective-C bridge arguments"];
+    NSMutableArray<JSValue *> *retained = [NSMutableArray arrayWithCapacity:*count];
     @try {
-        for (size_t index = 0; index < *count; ++index)
-            values[index] = [JSValue valueWithObject:arguments[index] inContext:context].JSValueRef;
+        for (size_t index = 0; index < *count; ++index) {
+            JSValue *converted = [JSValue valueWithObject:arguments[index] inContext:context];
+            if (converted)
+                [retained addObject:converted];
+            values[index] = converted.JSValueRef;
+        }
     } @catch (id exception) {
         free(values);
         @throw exception;
     }
+    if (retainedOut)
+        *retainedOut = retained;
     return values;
 }
 
@@ -2391,8 +2520,9 @@ static JSValueRef *ZJSCreateArguments(NSArray *arguments, JSContext *context,
         return nil;
     size_t count = 0;
     JSValueRef *values = NULL;
+    NSMutableArray<JSValue *> *retained = nil;
     @try {
-        values = ZJSCreateArguments(arguments, self.context, &count);
+        values = ZJSCreateArguments(arguments, self.context, &count, &retained);
         JSValueRef exception = NULL;
         JSValueRef result = JSObjectCallAsFunction(self.context.JSGlobalContextRef,
                                                    function, NULL, count, values,
@@ -2403,6 +2533,7 @@ static JSValueRef *ZJSCreateArguments(NSArray *arguments, JSContext *context,
         }
         return [JSValue valueWithJSValueRef:result inContext:self.context];
     } @finally {
+        [retained removeAllObjects];
         free(values);
     }
 }
@@ -2414,8 +2545,9 @@ static JSValueRef *ZJSCreateArguments(NSArray *arguments, JSContext *context,
         return nil;
     size_t count = 0;
     JSValueRef *values = NULL;
+    NSMutableArray<JSValue *> *retained = nil;
     @try {
-        values = ZJSCreateArguments(arguments, self.context, &count);
+        values = ZJSCreateArguments(arguments, self.context, &count, &retained);
         JSValueRef exception = NULL;
         JSObjectRef result = JSObjectCallAsConstructor(self.context.JSGlobalContextRef,
                                                        constructor, count, values,
@@ -2426,6 +2558,7 @@ static JSValueRef *ZJSCreateArguments(NSArray *arguments, JSContext *context,
         }
         return [JSValue valueWithJSValueRef:result inContext:self.context];
     } @finally {
+        [retained removeAllObjects];
         free(values);
     }
 }
@@ -2439,8 +2572,9 @@ static JSValueRef *ZJSCreateArguments(NSArray *arguments, JSContext *context,
         return nil;
     size_t count = 0;
     JSValueRef *values = NULL;
+    NSMutableArray<JSValue *> *retained = nil;
     @try {
-        values = ZJSCreateArguments(arguments, self.context, &count);
+        values = ZJSCreateArguments(arguments, self.context, &count, &retained);
         JSValueRef exception = NULL;
         JSValueRef result = JSObjectCallAsFunction(self.context.JSGlobalContextRef,
                                                    function, thisObject, count, values,
@@ -2451,6 +2585,7 @@ static JSValueRef *ZJSCreateArguments(NSArray *arguments, JSContext *context,
         }
         return [JSValue valueWithJSValueRef:result inContext:self.context];
     } @finally {
+        [retained removeAllObjects];
         free(values);
     }
 }

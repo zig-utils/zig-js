@@ -210,6 +210,7 @@ const Meta = struct {
     negative: bool = false,
     negative_parse: bool = false,
     negative_resolution: bool = false,
+    negative_type: ?[]const u8 = null,
     /// `flags: [onlyStrict]` — the test must run as strict-mode code, so a
     /// `"use strict"` directive is prepended to the assembled source.
     only_strict: bool = false,
@@ -255,6 +256,12 @@ fn parseMeta(src: []const u8) Meta {
         if (std.mem.indexOf(u8, region, "phase: resolution") != null or
             std.mem.indexOf(u8, region, "phase:resolution") != null)
             meta.negative_resolution = true;
+        if (std.mem.indexOf(u8, region, "type:")) |ti| {
+            const after = region[ti + "type:".len ..];
+            const line_end = std.mem.indexOfScalar(u8, after, '\n') orelse after.len;
+            const trimmed = std.mem.trim(u8, after[0..line_end], " \t\r\"'");
+            if (trimmed.len > 0) meta.negative_type = trimmed;
+        }
     }
     return meta;
 }
@@ -291,10 +298,32 @@ fn trimFlagsLineLeft(line: []const u8) []const u8 {
     return line[i..];
 }
 
-fn negativeMatched(meta: Meta, err: anyerror) bool {
-    if (meta.negative_parse) return err != error.Throw;
-    if (meta.negative_resolution) return true;
-    return err == error.Throw;
+fn thrownErrorNameMatches(ctx: *js.Context, expected: []const u8) bool {
+    const ex = ctx.exception orelse return false;
+    if (!ex.isObject()) return false;
+    const o = ex.asObj();
+    const actual = if (o.getOwn("name")) |v| (if (v.isString()) v.asStr() else o.errorName()) else o.errorName();
+    return std.mem.eql(u8, actual, expected);
+}
+
+fn negativeMatched(meta: Meta, ctx: *js.Context, err: anyerror) bool {
+    if (err == error.OutOfMemory) return false;
+    if (meta.negative_parse) {
+        if (err == error.Throw) return false;
+        if (meta.negative_type) |expected| {
+            if (!std.mem.eql(u8, expected, "SyntaxError")) return false;
+        }
+        return true;
+    }
+    if (meta.negative_resolution) {
+        if (err == error.Throw) {
+            if (meta.negative_type) |expected| return thrownErrorNameMatches(ctx, expected);
+        }
+        return true;
+    }
+    if (err != error.Throw) return false;
+    if (meta.negative_type) |expected| return thrownErrorNameMatches(ctx, expected);
+    return true;
 }
 
 fn moduleRootParses(gpa: std.mem.Allocator, src: []const u8) bool {
@@ -497,7 +526,7 @@ fn runOneDetail(
         return .pass;
     } else |err| {
         if (meta.negative) {
-            return if (negativeMatched(meta, err)) .pass_negative else .fail_negative;
+            return if (negativeMatched(meta, ctx, err)) .pass_negative else .fail_negative;
         }
         if (detail) |d| captureDetail(gpa, ctx, err, d);
         return switch (err) {
@@ -560,9 +589,9 @@ fn harnessIncludeOverride(abs_path: []const u8, name: []const u8) ?[]const u8 {
 /// or `<ErrName>: <message>` / `<ParseError>` — a quick probe during development.
 fn runEval(gpa: std.mem.Allocator, io: std.Io, path: []const u8, mode: cli.EvalMode) !void {
     const out = std.Io.File.stdout();
-    const src = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_test_source_bytes)) catch return;
+    const src = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_test_source_bytes));
     defer gpa.free(src);
-    const ctx = js.Context.create(gpa) catch return;
+    const ctx = try js.Context.create(gpa);
     defer ctx.destroy();
     // Pinning the tier turns a `--vm-witness-subtree` hit into a reducible
     // script: run the same source both ways and read the two messages.
@@ -600,17 +629,17 @@ fn runEval(gpa: std.mem.Allocator, io: std.Io, path: []const u8, mode: cli.EvalM
 /// per *valid* failure, so failures can be clustered by cause during development.
 fn runDiag(gpa: std.mem.Allocator, io: std.Io, root: []const u8, sub: []const u8, filter: ?[]const u8) !void {
     const out = std.Io.File.stdout();
-    const path = resolveUnderRoot(gpa, root, sub) orelse return;
+    const path = resolveUnderRoot(gpa, root, sub) orelse return error.CorpusNotFound;
     defer gpa.free(path);
-    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return;
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return error.CorpusNotFound;
     defer dir.close(io);
 
-    const harness_path = std.fs.path.join(gpa, &.{ root, "harness" }) catch return;
+    const harness_path = std.fs.path.join(gpa, &.{ root, "harness" }) catch return error.OutOfMemory;
     defer gpa.free(harness_path);
     var harness = Harness{ .io = io, .gpa = gpa, .dir = std.Io.Dir.cwd().openDir(io, harness_path, .{}) catch null };
     defer harness.deinit();
 
-    var walker = dir.walk(gpa) catch return;
+    var walker = dir.walk(gpa) catch return error.OutOfMemory;
     defer walker.deinit();
 
     var n_fail: usize = 0;
@@ -648,6 +677,7 @@ fn runDiag(gpa: std.mem.Allocator, io: std.Io, root: []const u8, sub: []const u8
     var sb: [128]u8 = undefined;
     const summary = std.fmt.bufPrint(&sb, "# {s}: {d} fail, {d} pass\n", .{ sub, n_fail, n_pass }) catch return;
     out.writeStreamingAll(io, summary) catch {};
+    if (n_pass + n_fail == 0) return error.NoMatchingTests;
 }
 
 /// `--vm-witness-subtree <subtree> [substr]`: the sweepable form of
@@ -661,17 +691,17 @@ fn runDiag(gpa: std.mem.Allocator, io: std.Io, root: []const u8, sub: []const u8
 /// this never stops at the first disagreement.
 fn runVmWitnessSubtree(gpa: std.mem.Allocator, io: std.Io, root: []const u8, sub: []const u8, filter: ?[]const u8) !void {
     const out = std.Io.File.stdout();
-    const path = resolveUnderRoot(gpa, root, sub) orelse return;
+    const path = resolveUnderRoot(gpa, root, sub) orelse return error.CorpusNotFound;
     defer gpa.free(path);
-    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return;
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return error.CorpusNotFound;
     defer dir.close(io);
 
-    const harness_path = std.fs.path.join(gpa, &.{ root, "harness" }) catch return;
+    const harness_path = std.fs.path.join(gpa, &.{ root, "harness" }) catch return error.OutOfMemory;
     defer gpa.free(harness_path);
     var harness = Harness{ .io = io, .gpa = gpa, .dir = std.Io.Dir.cwd().openDir(io, harness_path, .{}) catch null };
     defer harness.deinit();
 
-    var walker = dir.walk(gpa) catch return;
+    var walker = dir.walk(gpa) catch return error.OutOfMemory;
     defer walker.deinit();
 
     var n_diverge: usize = 0;
@@ -718,6 +748,8 @@ fn runVmWitnessSubtree(gpa: std.mem.Allocator, io: std.Io, root: []const u8, sub
     var sb: [160]u8 = undefined;
     const summary = std.fmt.bufPrint(&sb, "# {s}: {d} diverge, {d} agree\n", .{ sub, n_diverge, n_agree }) catch return;
     out.writeStreamingAll(io, summary) catch {};
+    if (n_agree + n_diverge == 0) return error.NoMatchingTests;
+    if (n_diverge > 0) return error.Test262Failures;
 }
 
 /// Run one checked-in positive test twice: with plain synchronous functions
@@ -917,7 +949,7 @@ fn runModule(
         return if (meta.negative) .fail_negative else .pass;
     } else |err| {
         if (meta.negative) {
-            return if (negativeMatched(meta, err)) .pass_negative else .fail_negative;
+            return if (negativeMatched(meta, ctx, err)) .pass_negative else .fail_negative;
         }
         if (detail) |d| captureDetail(gpa, ctx, err, d);
         return switch (err) {
@@ -1210,7 +1242,7 @@ const subtrees = [_][]const u8{
     "test/built-ins/RegExp/property-escapes/generated/.#360:20",
     "test/built-ins/RegExp/property-escapes/generated/.#380:20",
     "test/built-ins/RegExp/property-escapes/generated/.#400:20",
-    "test/built-ins/RegExp/property-escapes/generated/.#420:25",
+    "test/built-ins/RegExp/property-escapes/generated/.#420:0",
     "test/built-ins/RegExp/property-escapes/generated/strings",
     "test/built-ins/RegExp/prototype",
     "test/built-ins/RegExp/regexp-modifiers",
@@ -1386,25 +1418,16 @@ fn runWorker(gpa: std.mem.Allocator, io: std.Io, root: []const u8, sub: []const 
     };
     defer dir.close(io);
 
-    var walker = dir.walk(gpa) catch {
+    var rel_paths = collectSubtreeRelPaths(gpa, io, dir, scan_sub, shallow) catch {
         out.writeStreamingAll(io, "DONE\n") catch {};
         return;
     };
-    defer walker.deinit();
+    defer freeRelPaths(gpa, &rel_paths);
 
-    var global_idx: usize = 0;
     var idx: usize = 0;
     var ran: usize = 0;
     var more = false;
-    while (walker.next(io) catch null) |entry| {
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.basename, ".js")) continue;
-        if (std.mem.endsWith(u8, entry.basename, "_FIXTURE.js")) continue;
-        if (shallow and std.mem.indexOfScalar(u8, entry.path, '/') != null) continue;
-        if (shouldRemovePathFromConfiguredCorpus(scan_sub, entry.path)) continue;
-        if (shouldExcludePath(scan_sub, entry.path)) continue;
-        const current_global_idx = global_idx;
-        global_idx += 1;
+    for (rel_paths.items, 0..) |rel_path, current_global_idx| {
         if (current_global_idx < spec.shard_start) continue;
         if (spec.shard_limit != 0 and current_global_idx >= spec.shard_start + spec.shard_limit) break;
         const current_idx = idx;
@@ -1414,24 +1437,24 @@ fn runWorker(gpa: std.mem.Allocator, io: std.Io, root: []const u8, sub: []const 
             more = true;
             break;
         }
-        if (shouldSkipPath(scan_sub, entry.path)) {
+        if (shouldSkipPath(scan_sub, rel_path)) {
             emit(out, io, &line_buf, current_idx, .skip);
             ran += 1;
             continue;
         }
 
-        const src = entry.dir.readFileAlloc(io, entry.basename, gpa, .limited(max_test_source_bytes)) catch {
+        const src = dir.readFileAlloc(io, rel_path, gpa, .limited(max_test_source_bytes)) catch {
             emit(out, io, &line_buf, current_idx, .skip);
             ran += 1;
             continue;
         };
-        const maybe_abs_path = std.fs.path.join(gpa, &.{ path, entry.path }) catch null;
+        const maybe_abs_path = std.fs.path.join(gpa, &.{ path, rel_path }) catch null;
         defer if (maybe_abs_path) |abs_path| gpa.free(abs_path);
-        const abs_path = maybe_abs_path orelse entry.basename;
+        const abs_path = maybe_abs_path orelse rel_path;
         const o = runOne(gpa, io, &harness, abs_path, src);
         if (verbose_failures and (o == .fail_negative or o == .fail_runtime or o == .fail_parse)) {
             var xb: [512]u8 = undefined;
-            if (std.fmt.bufPrint(&xb, "XF\t{s}\t{s}\n", .{ @tagName(o), entry.path })) |xl| {
+            if (std.fmt.bufPrint(&xb, "XF\t{s}\t{s}\n", .{ @tagName(o), rel_path })) |xl| {
                 out.writeStreamingAll(io, xl) catch {};
             } else |_| {}
         }
@@ -1440,6 +1463,39 @@ fn runWorker(gpa: std.mem.Allocator, io: std.Io, root: []const u8, sub: []const 
         ran += 1;
     }
     out.writeStreamingAll(io, if (more) "MORE\n" else "DONE\n") catch {};
+}
+
+fn collectSubtreeRelPaths(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    scan_sub: []const u8,
+    shallow: bool,
+) !std.ArrayListUnmanaged([]u8) {
+    var rel_paths: std.ArrayListUnmanaged([]u8) = .empty;
+    errdefer freeRelPaths(gpa, &rel_paths);
+    var walker = try dir.walk(gpa);
+    defer walker.deinit();
+    while (walker.next(io) catch null) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.basename, ".js")) continue;
+        if (std.mem.endsWith(u8, entry.basename, "_FIXTURE.js")) continue;
+        if (shallow and std.mem.indexOfScalar(u8, entry.path, '/') != null) continue;
+        if (shouldRemovePathFromConfiguredCorpus(scan_sub, entry.path)) continue;
+        if (shouldExcludePath(scan_sub, entry.path)) continue;
+        try rel_paths.append(gpa, try gpa.dupe(u8, entry.path));
+    }
+    std.mem.sort([]u8, rel_paths.items, {}, struct {
+        fn lessThan(_: void, a: []u8, b: []u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+    return rel_paths;
+}
+
+fn freeRelPaths(gpa: std.mem.Allocator, list: *std.ArrayListUnmanaged([]u8)) void {
+    for (list.items) |p| gpa.free(p);
+    list.deinit(gpa);
 }
 
 fn runListSkips(gpa: std.mem.Allocator, io: std.Io, root: []const u8) !void {
@@ -1545,7 +1601,10 @@ fn listExcludedForSubtree(gpa: std.mem.Allocator, io: std.Io, root: []const u8, 
     defer gpa.free(path);
 
     if (std.mem.endsWith(u8, scan_sub, ".js")) {
-        if (shouldRemovePathFromConfiguredCorpus(scan_sub, scan_sub)) return;
+        if (removedPathReason(scan_sub, scan_sub)) |reason| {
+            emitSkipRow(gpa, io, out, total, sub, 0, scan_sub, reason);
+            return;
+        }
         if (excludePathReason(scan_sub, scan_sub)) |reason|
             emitSkipRow(gpa, io, out, total, sub, 0, scan_sub, reason);
         return;
@@ -1563,7 +1622,10 @@ fn listExcludedForSubtree(gpa: std.mem.Allocator, io: std.Io, root: []const u8, 
         if (!std.mem.endsWith(u8, entry.basename, ".js")) continue;
         if (std.mem.endsWith(u8, entry.basename, "_FIXTURE.js")) continue;
         if (shallow and std.mem.indexOfScalar(u8, entry.path, '/') != null) continue;
-        if (shouldRemovePathFromConfiguredCorpus(scan_sub, entry.path)) continue;
+        if (removedPathReason(scan_sub, entry.path)) |reason| {
+            emitSkipRow(gpa, io, out, total, sub, idx, entry.path, reason);
+            continue;
+        }
         const current_global_idx = global_idx;
         global_idx += 1;
         if (current_global_idx < spec.shard_start) continue;
@@ -1604,12 +1666,16 @@ fn shouldExcludePath(sub: []const u8, rel_path: []const u8) bool {
     return excludePathReason(sub, rel_path) != null;
 }
 
-fn shouldRemovePathFromConfiguredCorpus(sub: []const u8, rel_path: []const u8) bool {
+fn removedPathReason(sub: []const u8, rel_path: []const u8) ?[]const u8 {
     const path = if (std.mem.startsWith(u8, rel_path, "./")) rel_path[2..] else rel_path;
     for (removed_path_prefixes) |removed| {
-        if (pathPrefixMatches(sub, path, removed.sub, removed.prefix)) return true;
+        if (pathPrefixMatches(sub, path, removed.sub, removed.prefix)) return removed.reason;
     }
-    return false;
+    return null;
+}
+
+fn shouldRemovePathFromConfiguredCorpus(sub: []const u8, rel_path: []const u8) bool {
+    return removedPathReason(sub, rel_path) != null;
 }
 
 fn excludePathReason(sub: []const u8, rel_path: []const u8) ?[]const u8 {
@@ -1701,7 +1767,7 @@ fn runParent(gpa: std.mem.Allocator, io: std.Io, root: []const u8) !void {
     std.debug.print("VALID (can we run it):  {d}/{d} ({d:.1}%)   parse-fail {d} · runtime-fail {d} · host-fail {d}\n", .{
         total.pass, vt, Stats.pct(total.pass, vt), total.fail_parse, total.fail_runtime, total.fail_other,
     });
-    std.debug.print("NEGATIVE (strictness):  {d}/{d} ({d:.1}%)   [early-error rejection — mostly unimplemented]\n", .{
+    std.debug.print("NEGATIVE (strictness):  {d}/{d} ({d:.1}%)\n", .{
         total.pass_negative, total.negTotal(), Stats.pct(total.pass_negative, total.negTotal()),
     });
     std.debug.print("skipped (unsupported harness/path metadata): {d}\n", .{total.skip});
@@ -1828,8 +1894,18 @@ fn driveSubtree(gpa: std.mem.Allocator, io: std.Io, root: []const u8, exe: []con
                 max_idx = idx;
             }
         }
-        if (done) break;
+        if (done) {
+            if (!res.term.success()) {
+                std.debug.print("  (worker exited unsuccessfully after DONE for {s}: {})\n", .{ sub, res.term });
+                stats.add(.fail_other);
+            }
+            break;
+        }
         if (more) {
+            if (!res.term.success()) {
+                std.debug.print("  (worker exited unsuccessfully after MORE for {s}: {})\n", .{ sub, res.term });
+                stats.add(.fail_other);
+            }
             next = if (max_idx) |m| m + 1 else next + 1;
             continue;
         }
@@ -1919,23 +1995,14 @@ fn pathAtIndex(gpa: std.mem.Allocator, io: std.Io, root: []const u8, sub: []cons
     var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return null;
     defer dir.close(io);
 
-    var walker = dir.walk(gpa) catch return null;
-    defer walker.deinit();
+    var rel_paths = collectSubtreeRelPaths(gpa, io, dir, scan_sub, shallow) catch return null;
+    defer freeRelPaths(gpa, &rel_paths);
 
-    var global_idx: usize = 0;
     var idx: usize = 0;
-    while (walker.next(io) catch null) |entry| {
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.basename, ".js")) continue;
-        if (std.mem.endsWith(u8, entry.basename, "_FIXTURE.js")) continue;
-        if (shallow and std.mem.indexOfScalar(u8, entry.path, '/') != null) continue;
-        if (shouldRemovePathFromConfiguredCorpus(scan_sub, entry.path)) continue;
-        if (shouldExcludePath(scan_sub, entry.path)) continue;
-        const current_global_idx = global_idx;
-        global_idx += 1;
+    for (rel_paths.items, 0..) |rel_path, current_global_idx| {
         if (current_global_idx < spec.shard_start) continue;
         if (spec.shard_limit != 0 and current_global_idx >= spec.shard_start + spec.shard_limit) break;
-        if (idx == target) return gpa.dupe(u8, entry.path) catch null;
+        if (idx == target) return gpa.dupe(u8, rel_path) catch null;
         idx += 1;
     }
     return null;

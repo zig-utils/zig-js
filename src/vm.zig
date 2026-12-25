@@ -380,8 +380,6 @@ pub const Exec = struct {
     class_strict_depth: u32 = 0,
     class_strict_base: bool = false,
     strict_initialized: bool = false,
-    /// Target depth for a break/continue completion travelling through finally.
-    abrupt_environment_depth: u32 = 0,
     /// #706 activation-local scratch for program chunks: compiler temporaries
     /// (resolved member references) that must survive observable calls. Owned
     /// by this Exec, so recursive/nested-eval/parallel executions of one
@@ -483,7 +481,6 @@ fn activateExecStrict(vm: *Interpreter, exec: *Exec, gen: ?*Generator) void {
 }
 
 fn unwindEnvironmentToDepth(vm: *Interpreter, gen: ?*Generator, exec: *Exec, target_depth: u32) void {
-    std.debug.assert(target_depth <= exec.environment_depth);
     while (exec.environment_depth > target_depth) {
         if (vm.env.class_private_environment_active) {
             vm.call_state.current_private_map = vm.env.class_outer_private_map;
@@ -494,7 +491,8 @@ fn unwindEnvironmentToDepth(vm: *Interpreter, gen: ?*Generator, exec: *Exec, tar
                 gc_mod.barrierCellFrom(activation, activation.code_owner);
             }
         }
-        vm.env = vm.env.parent.?;
+        const parent = vm.env.parent orelse break;
+        vm.env = parent;
         exec.environment_depth -= 1;
     }
     if (gen) |activation| activation.env = vm.env;
@@ -545,16 +543,25 @@ fn unwindToFinally(vm: *Interpreter, gen: ?*Generator, exec: *Exec, cval: Value,
 /// the completion value's high bits (see `abruptJumpTarget`) so `end_finally`
 /// can resume the same bounded unwind. Returns the finally's PC, or null once
 /// every counted handler is gone.
-fn unwindHandlersBounded(vm: *Interpreter, gen: ?*Generator, exec: *Exec, target_pc: u32, kind: Completion, remaining_in: u32) !?u32 {
+fn unwindHandlersBounded(
+    vm: *Interpreter,
+    gen: ?*Generator,
+    exec: *Exec,
+    target_pc: u32,
+    kind: Completion,
+    remaining_in: u32,
+    env_depth: u32,
+    drop_records: u32,
+) !?u32 {
     const stack_alloc = generatorStackAllocator(vm, gen, exec);
     var remaining = remaining_in;
     while (remaining > 0 and exec.handlers.items.len > 0) {
         const h = exec.handlers.pop().?;
         remaining -= 1;
         restoreHandlerEnvironment(vm, gen, exec, h);
+        exec.stack.shrinkRetainingCapacity(h.stack_depth);
         if (h.finally_pc != Handler.none) {
-            exec.stack.shrinkRetainingCapacity(h.stack_depth);
-            try exec.stack.append(stack_alloc, abruptJumpCompletionValue(target_pc, remaining));
+            try exec.stack.append(stack_alloc, abruptJumpCompletionValue(target_pc, remaining, env_depth, drop_records));
             try exec.stack.append(stack_alloc, Value.num(@floatFromInt(@backingInt(kind))));
             return h.finally_pc;
         }
@@ -562,20 +569,30 @@ fn unwindHandlersBounded(vm: *Interpreter, gen: ?*Generator, exec: *Exec, target
     return null;
 }
 
-/// A break/continue completion value packs the jump target with the number of
-/// handlers the unwind still has to pop: `target + remaining * 2^32`, exact in
-/// an f64 for any chunk. `end_finally` decodes it with `abruptJumpTarget`.
-const abrupt_jump_remaining_scale: f64 = 4294967296.0;
-
-fn abruptJumpCompletionValue(target_pc: u32, remaining: u32) Value {
-    return Value.num(@as(f64, @floatFromInt(target_pc)) + @as(f64, @floatFromInt(remaining)) * abrupt_jump_remaining_scale);
+/// A break/continue completion value packs all four jump parameters into 52
+/// exact integer bits of an f64 (bits 0..19: target_pc, 20..30: remaining,
+/// 31..41: env_depth, 42..51: enclosing finally records to drop on arrival).
+/// Carrying `env_depth` and `drop_records` in the per-completion value keeps
+/// nested abrupt jumps inside `finally` blocks from clobbering outer state.
+fn abruptJumpCompletionValue(target_pc: u32, remaining: u32, env_depth: u32, drop_records: u32) Value {
+    std.debug.assert(target_pc < (1 << 20));
+    std.debug.assert(remaining < (1 << 11));
+    std.debug.assert(env_depth < (1 << 11));
+    std.debug.assert(drop_records < (1 << 10));
+    const packed_bits: u64 = @as(u64, target_pc) |
+        (@as(u64, remaining) << 20) |
+        (@as(u64, env_depth) << 31) |
+        (@as(u64, drop_records) << 42);
+    return Value.num(@floatFromInt(packed_bits));
 }
 
-fn abruptJumpTarget(cval: Value) struct { pc: u32, remaining: u32 } {
-    const raw = cval.asNum();
+fn abruptJumpTarget(cval: Value) struct { pc: u32, remaining: u32, env_depth: u32, drop_records: u32 } {
+    const packed_bits: u64 = @intFromFloat(cval.asNum());
     return .{
-        .pc = @intFromFloat(@mod(raw, abrupt_jump_remaining_scale)),
-        .remaining = @intFromFloat(@floor(raw / abrupt_jump_remaining_scale)),
+        .pc = @intCast(packed_bits & ((1 << 20) - 1)),
+        .remaining = @intCast((packed_bits >> 20) & ((1 << 11) - 1)),
+        .env_depth = @intCast((packed_bits >> 31) & ((1 << 11) - 1)),
+        .drop_records = @intCast((packed_bits >> 42) & ((1 << 10) - 1)),
     };
 }
 
@@ -613,6 +630,10 @@ pub const Generator = struct {
     exec: Exec = .{},
     env: *Environment,
     this_value: Value = Value.undef(),
+    new_target: Value = Value.undef(),
+    this_initialized: bool = true,
+    direct_eval_new_target_allowed: bool = true,
+    this_cell: ?*interp.ThisCell = null,
     home_object: ?*value.Object = null,
     super_ctor: ?*value.Object = null,
     import_meta_slot: ?*interp.ImportMetaSlot = null,
@@ -620,6 +641,9 @@ pub const Generator = struct {
     started: bool = false,
     done: bool = false,
     suspended: bool = false,
+    /// Set by `agReturnFinallyFulfill` after AsyncGeneratorUnwrapYieldResumption
+    /// has already awaited a `.return(v)` value before entering a `finally`.
+    return_value_unwrapped: bool = false,
     resume_mutex: std.Io.Mutex = .init,
     /// A synchronous native resume borrows this payload and its inline Exec.
     /// The GC may rewrite its edges but must retain its address until unlock.
@@ -1218,6 +1242,7 @@ const QuickGlobalBinding = struct {
             object: *value.Object,
             shape: *Shape,
             slot: u32,
+            name: []const u8,
         },
         environment: struct {
             start: *Environment,
@@ -1350,7 +1375,11 @@ inline fn quickPropertyAccessAllowed(object: *const value.Object) bool {
 inline fn quickPlainObject(value_: Value) ?*value.Object {
     if (!value_.isObject()) return null;
     const object = value_.asObj();
-    if (!quickPropertyAccessAllowed(object) or object.is_array or object.accessorsMap() != null or object.attrsMap() != null) return null;
+    if (!quickPropertyAccessAllowed(object) or object.is_array or object.is_symbol or object.is_bigint or
+        object.is_arguments or object.proxyHandler() != null or object.proxy_revoked or
+        object.moduleNs() != null or object.typedArray() != null or object.cApiObjectOwner() != null or
+        object.accessorsMap() != null or object.attrsMap() != null or !object.isExtensible())
+        return null;
     return object;
 }
 
@@ -1550,7 +1579,7 @@ pub inline fn getPropAtSite(
             if (parallel_sync and o.is_array) o.unlockProperties();
             defer if (parallel_sync and !o.is_array) o.unlockProperties();
             if (observed_shape) |shape| optimizer_delta.observeShape(@intFromPtr(shape));
-            if (o.is_array and !o.is_arguments and o.proxyHandler() == null and !o.proxy_revoked and
+            if (o.is_array and !o.is_arguments and o.cApiObjectOwner() == null and o.proxyHandler() == null and !o.proxy_revoked and
                 std.mem.eql(u8, name, "length"))
             {
                 const length = if (parallel_sync) o.arrayLength() else @max(o.elementsItems().len, o.arrayLengthFloor());
@@ -1564,7 +1593,7 @@ pub inline fn getPropAtSite(
             // retaining the observable own-property and accessor
             // checks. A replaced method value is read from the live
             // slot, and any shape transition invalidates the cache.
-            if (o.is_array and !o.is_arguments and o.proxyHandler() == null and !o.proxy_revoked) {
+            if (o.is_array and !o.is_arguments and o.cApiObjectOwner() == null and o.proxyHandler() == null and !o.proxy_revoked) {
                 if (quickArrayPrototypeData(chunk, instruction, o, name, parallel_sync)) |data| {
                     result = data;
                     if (builtin.is_test) _ = quick_array_prototype_data_hits.fetchAdd(1, .monotonic);
@@ -1573,7 +1602,9 @@ pub inline fn getPropAtSite(
             }
             if (parallel_sync and o.is_array) o.lockProperties();
             defer if (parallel_sync and o.is_array) o.unlockProperties();
-            if (!o.is_array and !parallel_sync) {
+            const plain_ordinary = !o.is_array and !o.is_arguments and o.cApiObjectOwner() == null and
+                o.proxyHandler() == null and !o.proxy_revoked and o.moduleNs() == null;
+            if (plain_ordinary and !parallel_sync) {
                 // Isolated realms: an own-data hit stays valid on an
                 // object with accessors once the bloom-guarded
                 // probe rules out an own accessor `name`; misses
@@ -1595,7 +1626,7 @@ pub inline fn getPropAtSite(
                         break :fast;
                     }
                 }
-            } else if (!o.is_array and o.accessorsMap() == null) {
+            } else if (plain_ordinary and o.accessorsMap() == null) {
                 if (chunk.icAt(instruction)) |ic| {
                     if (ic.lookupSlotMode(o.shape, parallel_sync)) |sl| {
                         result = o.slotsItems()[sl];
@@ -1850,7 +1881,8 @@ inline fn quickGlobalBindingValue(chunk: *Chunk, instruction: usize, vm: *Interp
     return switch (cache.target) {
         .object => |object_cache| value_: {
             if (vm.env != object_cache.env or vm.global_object != object_cache.object or
-                object_cache.object.shape != object_cache.shape)
+                object_cache.object.shape != object_cache.shape or
+                object_cache.object.getAccessor(object_cache.name) != null)
                 break :value_ null;
             const slot: usize = @intCast(object_cache.slot);
             if (slot >= object_cache.object.slotsItems().len) break :value_ null;
@@ -1910,7 +1942,7 @@ fn resolveQuickGlobalBinding(vm: *Interpreter, name: []const u8, allow_unbound_g
                 const shape = object.shape orelse return null;
                 const slot = shape.lookup(name) orelse return null;
                 if (slot >= object.slotsItems().len) return null;
-                return .{ .object = .{ .env = start, .object = object, .shape = shape, .slot = slot } };
+                return .{ .object = .{ .env = start, .object = object, .shape = shape, .slot = slot, .name = name } };
             }
             return .{ .environment = .{ .start = start, .binding = env, .name = name } };
         }
@@ -1926,7 +1958,7 @@ fn resolveQuickGlobalBinding(vm: *Interpreter, name: []const u8, allow_unbound_g
     const shape = object.shape orelse return null;
     const slot = shape.lookup(name) orelse return null;
     if (slot >= object.slotsItems().len) return null;
-    return .{ .object = .{ .env = start, .object = object, .shape = shape, .slot = slot } };
+    return .{ .object = .{ .env = start, .object = object, .shape = shape, .slot = slot, .name = name } };
 }
 
 fn recordQuickGlobalBinding(chunk: *Chunk, instruction: usize, vm: *Interpreter, name: []const u8) void {
@@ -3187,6 +3219,8 @@ fn nativeSetPropertyAtSite(
         if (parallel) object.lockProperties();
         defer if (parallel) object.unlockProperties();
         if (!object.is_array and !object.is_arguments and !object.is_symbol and !object.is_bigint and
+            object.cApiObjectOwner() == null and object.moduleNs() == null and
+            (vm.global_object == null or object != vm.global_object.?) and
             object.proxyHandler() == null and !object.proxy_revoked and object.accessorsMap() == null and
             object.attrsMap() == null)
         {
@@ -5927,6 +5961,18 @@ fn reconstructNativeSideExit(
     exec: *Exec,
     allocator: std.mem.Allocator,
 ) EvalError!bool {
+    return reconstructNativeSideExitWithVm(metadata, native_frame, slots, scratch, exec, allocator, null);
+}
+
+fn reconstructNativeSideExitWithVm(
+    metadata: *const jit.DeoptMetadata,
+    native_frame: *const jit.NativeFrame,
+    slots: []Value,
+    scratch: []const u64,
+    exec: *Exec,
+    allocator: std.mem.Allocator,
+    maybe_vm: ?*Interpreter,
+) EvalError!bool {
     if (native_frame.deopt_index >= metadata.points.len) return false;
     const point = metadata.points[native_frame.deopt_index];
     if (point.exit_ip != native_frame.exit_ip or point.local_count > slots.len or
@@ -5954,11 +6000,24 @@ fn reconstructNativeSideExit(
         if ((handler.catch_ip == jit.RecoveryHandler.none and handler.finally_ip == jit.RecoveryHandler.none) or
             handler.stack_depth > point.stack_count)
             return false;
-        recovered_handlers[index] = .{
-            .catch_pc = handler.catch_ip,
-            .finally_pc = handler.finally_ip,
-            .stack_depth = handler.stack_depth,
-        };
+        if (index < exec.handlers.items.len and
+            exec.handlers.items[index].catch_pc == handler.catch_ip and
+            exec.handlers.items[index].finally_pc == handler.finally_ip and
+            exec.handlers.items[index].stack_depth == handler.stack_depth)
+        {
+            recovered_handlers[index] = exec.handlers.items[index];
+        } else {
+            recovered_handlers[index] = .{
+                .catch_pc = handler.catch_ip,
+                .finally_pc = handler.finally_ip,
+                .stack_depth = handler.stack_depth,
+                .environment = if (maybe_vm) |interp_vm| interp_vm.env else null,
+                .environment_depth = exec.environment_depth,
+                .class_strict_depth = exec.class_strict_depth,
+                .private_map = if (maybe_vm) |interp_vm| interp_vm.call_state.current_private_map else null,
+                .code_owner = if (maybe_vm) |interp_vm| interp_vm.call_state.current_code_owner else null,
+            };
+        }
     }
 
     try exec.stack.ensureTotalCapacity(allocator, point.stack_count);
@@ -5981,6 +6040,7 @@ fn reconstructNativeOperationException(
     scratch: []const u64,
     exec: *Exec,
     allocator: std.mem.Allocator,
+    maybe_vm: ?*Interpreter,
 ) EvalError!bool {
     const operations = native.native_operations orelse return false;
     const deopt = native.deopt orelse return false;
@@ -6005,21 +6065,35 @@ fn reconstructNativeOperationException(
         target.handler_count > deopt.handlers.len - target.first_handler)
         return false;
 
+    try exec.stack.ensureTotalCapacity(allocator, target.target_stack_depth);
+    try exec.handlers.ensureTotalCapacity(allocator, target.handler_count);
+    if (!try reconstructNativeSideExitWithVm(deopt, native_frame, slots, scratch, exec, allocator, maybe_vm)) return false;
+    if (target.unwind_stack_depth > exec.stack.items.len) return false;
+
     var recovered_handlers: [64]Handler = undefined;
     for (deopt.handlers[target.first_handler .. target.first_handler + target.handler_count], 0..) |handler, index| {
         if ((handler.catch_ip == jit.RecoveryHandler.none and handler.finally_ip == jit.RecoveryHandler.none) or
             handler.stack_depth > target.unwind_stack_depth)
             return false;
-        recovered_handlers[index] = .{
-            .catch_pc = handler.catch_ip,
-            .finally_pc = handler.finally_ip,
-            .stack_depth = handler.stack_depth,
-        };
+        if (index < exec.handlers.items.len and
+            exec.handlers.items[index].catch_pc == handler.catch_ip and
+            exec.handlers.items[index].finally_pc == handler.finally_ip and
+            exec.handlers.items[index].stack_depth == handler.stack_depth)
+        {
+            recovered_handlers[index] = exec.handlers.items[index];
+        } else {
+            recovered_handlers[index] = .{
+                .catch_pc = handler.catch_ip,
+                .finally_pc = handler.finally_ip,
+                .stack_depth = handler.stack_depth,
+                .environment = if (maybe_vm) |interp_vm| interp_vm.env else null,
+                .environment_depth = exec.environment_depth,
+                .class_strict_depth = exec.class_strict_depth,
+                .private_map = if (maybe_vm) |interp_vm| interp_vm.call_state.current_private_map else null,
+                .code_owner = if (maybe_vm) |interp_vm| interp_vm.call_state.current_code_owner else null,
+            };
+        }
     }
-    try exec.stack.ensureTotalCapacity(allocator, target.target_stack_depth);
-    try exec.handlers.ensureTotalCapacity(allocator, target.handler_count);
-    if (!try reconstructNativeSideExit(deopt, native_frame, slots, scratch, exec, allocator)) return false;
-    if (target.unwind_stack_depth > exec.stack.items.len) return false;
 
     exec.stack.shrinkRetainingCapacity(target.unwind_stack_depth);
     exec.stack.appendAssumeCapacity(Value.fromRawBits(native_frame.operation_value_bits));
@@ -6042,7 +6116,7 @@ fn resumeNativeFinallyDispatch(
     recovery_started_ns: i96,
 ) EvalError!NativeRunOutcome {
     const metadata = native.deopt orelse return error.OutOfMemory;
-    if (!try reconstructNativeSideExit(metadata, native_frame, slots, scratch, exec, execListAllocator(vm, exec)))
+    if (!try reconstructNativeSideExitWithVm(metadata, native_frame, slots, scratch, exec, execListAllocator(vm, exec), vm))
         return error.OutOfMemory;
     if (native_frame.deopt_index >= metadata.points.len or
         metadata.points[native_frame.deopt_index].kind != .finally_dispatch or exec.stack.items.len < 2)
@@ -6094,18 +6168,21 @@ fn resumeNativeFinallyDispatch(
             return .{ .complete = completion_value };
         },
         .break_, .continue_ => {
-            if (try unwindToFinally(vm, null, exec, completion_value, kind)) |finally_ip| {
+            if (!completion_value.isNumber()) return error.OutOfMemory;
+            const raw = completion_value.asNum();
+            if (!std.math.isFinite(raw) or @trunc(raw) != raw or raw < 0 or
+                raw >= @as(f64, @floatFromInt(@as(u64, 1) << 53)))
+                return error.OutOfMemory;
+            const jump = abruptJumpTarget(completion_value);
+            if (try unwindHandlersBounded(vm, null, exec, jump.pc, kind, jump.remaining, jump.env_depth, jump.drop_records)) |finally_ip| {
                 exec.ip = finally_ip;
                 recordDeoptimization(vm, recovery_started_ns);
                 return .deoptimized;
             }
-            if (!completion_value.isNumber()) return error.OutOfMemory;
-            const target = completion_value.asNum();
-            if (!std.math.isFinite(target) or @trunc(target) != target or target < 0 or
-                target > @as(f64, @floatFromInt(std.math.maxInt(usize))))
-                return error.OutOfMemory;
-            unwindEnvironmentToDepth(vm, null, exec, exec.abrupt_environment_depth);
-            exec.ip = @intFromFloat(target);
+            const drop_words = @as(usize, jump.drop_records) * 2;
+            exec.stack.shrinkRetainingCapacity(exec.stack.items.len - drop_words);
+            unwindEnvironmentToDepth(vm, null, exec, jump.env_depth);
+            exec.ip = jump.pc;
             recordDeoptimization(vm, recovery_started_ns);
             return .deoptimized;
         },
@@ -7778,6 +7855,7 @@ fn tryRunManagedNativeWithProfileContext(
                 &scratch,
                 target,
                 execListAllocator(vm, target),
+                vm,
             )) return error.OutOfMemory;
             recordDeoptimization(vm, recovery_started_ns);
             break :operation_exception .deoptimized;
@@ -7790,7 +7868,7 @@ fn tryRunManagedNativeWithProfileContext(
             std.debug.assert(native.has_side_exits);
             const target = exec orelse break :side_exit .miss;
             const metadata = native.deopt orelse return error.OutOfMemory;
-            if (!try reconstructNativeSideExit(metadata, &native_frame, live_slots, &scratch, target, execListAllocator(vm, target)))
+            if (!try reconstructNativeSideExitWithVm(metadata, &native_frame, live_slots, &scratch, target, execListAllocator(vm, target), vm))
                 return error.OutOfMemory;
             recordDeoptimization(vm, recovery_started_ns);
             break :side_exit .deoptimized;
@@ -7876,6 +7954,7 @@ fn tryRunOsrNative(
                 &scratch,
                 exec,
                 execListAllocator(vm, exec),
+                vm,
             )) return error.OutOfMemory;
             recordDeoptimization(vm, recovery_started_ns);
             break :operation_exception .deoptimized;
@@ -7885,7 +7964,7 @@ fn tryRunOsrNative(
         },
         .side_exit => side_exit: {
             const deopt = native.deopt orelse return error.OutOfMemory;
-            if (!try reconstructNativeSideExit(deopt, &native_frame, slots, &scratch, exec, execListAllocator(vm, exec)))
+            if (!try reconstructNativeSideExitWithVm(deopt, &native_frame, slots, &scratch, exec, execListAllocator(vm, exec), vm))
                 return error.OutOfMemory;
             recordDeoptimization(vm, recovery_started_ns);
             break :side_exit .deoptimized;
@@ -9218,16 +9297,18 @@ fn storeStaticBindingFallback(
             if (fallback.b != 0) return vm.throwError("TypeError", "Attempted to assign to readonly property.");
         },
         .store_upval, .store_upval_mapped, .store_upval_lexical => {
-            var target = frame.?;
+            var target = frame orelse return vm.throwError("InternalError", "missing frame for binding-reference fallback");
             var depth = fallback.a;
-            while (depth > 0) : (depth -= 1) target = target.parent.?;
+            while (depth > 0) : (depth -= 1) target = target.parent orelse return vm.throwError("InternalError", "invalid upvalue depth in binding-reference fallback");
             if (fallback.op == .store_upval_mapped) {
+                if (fallback.b >= target.slots.len) return vm.throwError("InternalError", "invalid upvalue slot in binding-reference fallback");
                 target.writeSlot(fallback.b, stored, parallel);
                 gc_mod.barrierFrameStore(target, stored);
                 return;
             }
             const immutable_mask: u32 = @as(u32, 1) << 31;
             const slot = if (fallback.op == .store_upval_lexical) fallback.b & ~immutable_mask else fallback.b;
+            if (slot >= target.slots.len) return vm.throwError("InternalError", "invalid upvalue slot in binding-reference fallback");
             const immutable = fallback.op == .store_upval_lexical and (fallback.b & immutable_mask) != 0;
             const held = target.lockSlots(parallel);
             const in_tdz = fallback.op == .store_upval_lexical and vm.isTdz(target.slots[slot]);
@@ -9257,11 +9338,12 @@ fn loadStaticBindingFallback(
             break :blk value_word;
         },
         .store_upval, .store_upval_mapped, .store_upval_lexical => blk: {
-            var target = frame.?;
+            var target = frame orelse return vm.throwError("InternalError", "missing frame for binding-reference fallback");
             var depth = fallback.a;
-            while (depth > 0) : (depth -= 1) target = target.parent.?;
+            while (depth > 0) : (depth -= 1) target = target.parent orelse return vm.throwError("InternalError", "invalid upvalue depth in binding-reference fallback");
             const immutable_mask: u32 = @as(u32, 1) << 31;
             const slot = if (fallback.op == .store_upval_lexical) fallback.b & ~immutable_mask else fallback.b;
+            if (slot >= target.slots.len) return vm.throwError("InternalError", "invalid upvalue slot in binding-reference fallback");
             const value_word = target.readSlot(slot, parallel);
             if (fallback.op == .store_upval_lexical and vm.isTdz(value_word))
                 return vm.throwUninitializedBinding(name);
@@ -9710,6 +9792,7 @@ fn runChunk(
                 continue :sw inst.op;
             },
             .jump_env => {
+                if (inst.b > exec.environment_depth) return vm.throwError("TypeError", "Invalid bytecode environment depth");
                 unwindEnvironmentToDepth(vm, gen, exec, inst.b);
                 ip = inst.a;
             },
@@ -9947,9 +10030,12 @@ fn runChunk(
                 const obj = stack.items[stack.items.len - 1]; // leave object on stack
                 // Only an Object or null sets [[Prototype]]; a Symbol/BigInt (also
                 // object-tagged) or any other value is discarded.
-                if (v.isObject() and !v.asObj().is_symbol and !v.asObj().is_bigint)
-                    obj.asObj().proto = v.asObj()
-                else if (v.isNull()) obj.asObj().proto = null;
+                if (v.isObject() and !v.asObj().is_symbol and !v.asObj().is_bigint) {
+                    obj.asObj().setProtoAtomic(v.asObj());
+                    gc_mod.barrierCellFrom(obj.asObj(), v.asObj());
+                } else if (v.isNull()) {
+                    obj.asObj().setProtoAtomic(null);
+                }
             },
             .init_prop_computed => {
                 // The key was already ToPropertyKey'd by `to_property_key` (emitted
@@ -10119,6 +10205,9 @@ fn runChunk(
                 }
             },
             .exit_block => {
+                if (exec.environment_depth == 0 or vm.env.parent == null) {
+                    return vm.throwError("TypeError", "Invalid bytecode block environment underflow");
+                }
                 if (vm.env.class_private_environment_active) {
                     vm.call_state.current_private_map = vm.env.class_outer_private_map;
                     vm.call_state.current_code_owner = vm.env.class_outer_code_owner;
@@ -10130,10 +10219,11 @@ fn runChunk(
                 }
                 vm.env = vm.env.parent.?;
                 if (gen) |g| g.env = vm.env;
-                std.debug.assert(exec.environment_depth > 0);
                 exec.environment_depth -= 1;
                 if (inst.a & bc.block_environment_class != 0) {
-                    std.debug.assert(exec.class_strict_depth > 0);
+                    if (exec.class_strict_depth == 0) {
+                        return vm.throwError("TypeError", "Invalid bytecode class strict depth underflow");
+                    }
                     exec.class_strict_depth -= 1;
                     vm.strict = if (exec.class_strict_depth > 0) true else exec.class_strict_base;
                 }
@@ -10162,8 +10252,9 @@ fn runChunk(
                 // threads through (a disposal error wraps it in a SuppressedError);
                 // any other completion is replaced by a throw only when disposal
                 // itself throws. `end_finally` then re-dispatches the record.
+                if (stack.items.len < 2) return vm.throwError("TypeError", "Invalid bytecode completion stack");
+                const kind = completionKindBelowTop(stack) orelse return vm.throwError("TypeError", "Invalid bytecode completion kind");
                 const kind_index = stack.items.len - 1;
-                const kind: Completion = @fromBackingInt(@intCast(@as(u8, @intFromFloat(stack.items[kind_index].asNum()))));
                 const body_err: ?Value = if (kind == .throw) stack.items[kind_index - 1] else null;
                 if (vm.env.disposables.items.len > 0 or vm.env.dispose_pending != null or body_err != null) {
                     if (try vm.disposeScope(vm.env, body_err)) |err| {
@@ -10179,10 +10270,13 @@ fn runChunk(
                 // exactly what DisposeResources' first "completion" argument is —
                 // and let the record fall through as normal; `dispose_scope 0`
                 // throws the accumulated error at the end.
+                if (stack.items.len < 2) return vm.throwError("TypeError", "Invalid bytecode completion stack");
+                const kind = completionKindBelowTop(stack) orelse return vm.throwError("TypeError", "Invalid bytecode completion kind");
                 const kind_index = stack.items.len - 1;
-                const kind: Completion = @fromBackingInt(@intCast(@as(u8, @intFromFloat(stack.items[kind_index].asNum()))));
                 if (kind == .throw) {
-                    vm.env.dispose_pending = stack.items[kind_index - 1];
+                    const thrown = stack.items[kind_index - 1];
+                    vm.env.dispose_pending = thrown;
+                    gc_mod.barrierValueFrom(vm.env, thrown);
                     stack.items[kind_index - 1] = Value.undef();
                     stack.items[kind_index] = Value.num(@floatFromInt(@backingInt(Completion.normal)));
                 }
@@ -10192,10 +10286,21 @@ fn runChunk(
                 // throw): chain it into the pending error the way DisposeResources
                 // does — the newer error wraps the older one in a SuppressedError.
                 const this_err = stack.pop().?;
-                vm.env.dispose_pending = if (vm.env.dispose_pending) |prev|
-                    (vm.makeErrorWithArgs("SuppressedError", &.{ this_err, prev }) catch this_err)
-                else
-                    this_err;
+                const err_root = try vm.pushTempRoot(this_err);
+                defer vm.restoreTempRoots(err_root);
+                const chained = if (vm.env.dispose_pending) |prev| blk: {
+                    const prev_root = try vm.pushTempRoot(prev);
+                    defer vm.restoreTempRoots(prev_root);
+                    break :blk vm.makeErrorWithArgs("SuppressedError", &.{
+                        vm.tempRoot(err_root, this_err),
+                        vm.tempRoot(prev_root, prev),
+                    }) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => vm.tempRoot(err_root, this_err),
+                    };
+                } else vm.tempRoot(err_root, this_err);
+                vm.env.dispose_pending = chained;
+                gc_mod.barrierValueFrom(vm.env, chained);
             },
             .enter_with => {
                 // `with (obj)`: push an object Environment Record. ToObject(obj)
@@ -10210,9 +10315,11 @@ fn runChunk(
                 exec.environment_depth += 1;
             },
             .exit_with => {
+                if (exec.environment_depth == 0 or vm.env.parent == null) {
+                    return vm.throwError("TypeError", "Invalid bytecode with environment underflow");
+                }
                 vm.env = vm.env.parent.?;
                 if (gen) |g| g.env = vm.env;
-                std.debug.assert(exec.environment_depth > 0);
                 exec.environment_depth -= 1;
             },
             .make_regex => {
@@ -10279,7 +10386,11 @@ fn runChunk(
                         if (parallel_sync) o.lockProperties();
                         defer if (parallel_sync) o.unlockProperties();
                         const plain_metadata = o.accessorsMap() == null and o.attrsMap() == null;
-                        if (!o.is_array and (vm.global_object == null or o != vm.global_object.?) and (plain_metadata or !parallel_sync)) {
+                        if (!o.is_array and !o.is_arguments and !o.is_symbol and !o.is_bigint and
+                            o.cApiObjectOwner() == null and o.moduleNs() == null and
+                            o.proxyHandler() == null and !o.proxy_revoked and
+                            (vm.global_object == null or o != vm.global_object.?) and (plain_metadata or !parallel_sync))
+                        {
                             if (chunk.icAt(ip - 1)) |ic| {
                                 const slot = ic.lookupSlotMode(o.shape, parallel_sync) orelse resolved: {
                                     const sh = o.shape orelse break :resolved null;
@@ -10389,7 +10500,7 @@ fn runChunk(
             },
             .init_private_field => {
                 const field_value = stack.pop().?;
-                if (!vm.this_value.isObject())
+                if (!builtins.isRealObject(vm.this_value))
                     return vm.throwError("TypeError", "Class field receiver is not an object");
                 try vm.initializePrivateClassField(vm.this_value.asObj(), chunk.names.items[inst.a], field_value);
                 try stack.append(stack_alloc, field_value);
@@ -10901,18 +11012,23 @@ fn runChunk(
             },
             .abrupt_break, .abrupt_continue => {
                 // A break/continue that exits at least one handler: pop exactly
-                // the handlers pushed since the target was entered (operand b's
-                // high half), running each finally among them first, then jump to
-                // the (patched) target. Any completion record of a finally body
-                // the jump is issued from has already been discarded by the
-                // compiler, so the operand stack is the target's on arrival.
+                // `to_pop` handlers (bits 21..31), running each finally among
+                // them first, then discard any remaining enclosing finally
+                // records (bits 0..9), unwind environments (bits 10..20), and
+                // jump to `inst.a`.
                 const kind: Completion = if (inst.op == .abrupt_break) .break_ else .continue_;
-                const to_pop: u32 = inst.b >> 16;
-                exec.abrupt_environment_depth = inst.b & 0xffff;
-                if (try unwindHandlersBounded(vm, gen, exec, inst.a, kind, to_pop)) |fpc| {
+                const to_pop: u32 = inst.b >> 21;
+                const env_depth: u32 = (inst.b >> 10) & ((1 << 11) - 1);
+                const drop_records: u32 = inst.b & ((1 << 10) - 1);
+                if (try unwindHandlersBounded(vm, gen, exec, inst.a, kind, to_pop, env_depth, drop_records)) |fpc| {
                     ip = fpc;
                 } else {
-                    unwindEnvironmentToDepth(vm, gen, exec, exec.abrupt_environment_depth);
+                    const drop_words = @as(usize, drop_records) * 2;
+                    if (drop_words > exec.stack.items.len or env_depth > exec.environment_depth) {
+                        return vm.throwError("TypeError", "Invalid bytecode abrupt jump unwind");
+                    }
+                    exec.stack.shrinkRetainingCapacity(exec.stack.items.len - drop_words);
+                    unwindEnvironmentToDepth(vm, gen, exec, env_depth);
                     ip = inst.a;
                 }
             },
@@ -11098,8 +11214,10 @@ fn runChunk(
             },
             .async_iter_close, .async_iter_close_completion => {
                 const it = stack.pop().?;
+                const it_root = try vm.pushTempRoot(it);
+                defer vm.restoreTempRoots(it_root);
                 const is_throw = inst.op == .async_iter_close_completion and completionKindBelowTop(stack) == .throw;
-                const ret = vm.getProperty(it, "return") catch |e| {
+                const ret = vm.getProperty(vm.tempRoot(it_root, it), "return") catch |e| {
                     if (!is_throw or e != error.Throw) return e;
                     vm.exception = stack.items[stack.items.len - 2];
                     try stack.append(stack_alloc, Value.undef());
@@ -11120,7 +11238,7 @@ fn runChunk(
                     }
                     return vm.throwError("TypeError", "async iterator 'return' is not a function");
                 }
-                const r = vm.callValueWithThis(ret, &.{}, it) catch |e| {
+                const r = vm.callValueWithThis(ret, &.{}, vm.tempRoot(it_root, it)) catch |e| {
                     if (!is_throw or e != error.Throw) return e;
                     vm.exception = stack.items[stack.items.len - 2];
                     try stack.append(stack_alloc, Value.undef());
@@ -11209,6 +11327,10 @@ fn runChunk(
                 return error.Throw;
             },
             .throw_not_a_reference => return vm.throwNotAReference(@fromBackingInt(@intCast(inst.a))),
+            .throw_type_error => {
+                const msg_val = chunk.consts.items[inst.a];
+                return vm.throwError("TypeError", if (msg_val.isString()) msg_val.asStr() else "TypeError");
+            },
             .push_handler, .push_handler_catch, .push_handler_outer => {
                 const outer = inst.op == .push_handler_outer;
                 if (outer and (exec.environment_depth == 0 or vm.env.parent == null)) return error.OutOfMemory;
@@ -11231,7 +11353,9 @@ fn runChunk(
                 try stack.append(stack_alloc, Value.num(@floatFromInt(inst.a)));
             },
             .end_finally => {
-                const kind: Completion = @fromBackingInt(@intCast(@as(u8, @intFromFloat(stack.pop().?.asNum()))));
+                if (stack.items.len < 2) return vm.throwError("TypeError", "Invalid bytecode completion stack");
+                const kind = completionKindBelowTop(stack) orelse return vm.throwError("TypeError", "Invalid bytecode completion kind");
+                _ = stack.pop();
                 const cval = stack.pop().?;
                 switch (kind) {
                     .normal => {}, // fall through past the finally
@@ -11255,13 +11379,22 @@ fn runChunk(
                         }
                     },
                     .break_, .continue_ => {
+                        if (!cval.isNumber() or !std.math.isFinite(cval.asNum()) or cval.asNum() < 0 or cval.asNum() >= @as(f64, @floatFromInt(@as(u64, 1) << 52))) {
+                            return vm.throwError("TypeError", "Invalid bytecode abrupt jump completion");
+                        }
                         // Resume the bounded unwind: only the handlers the jump
                         // still owes (packed into cval) may run their finally.
                         const jump = abruptJumpTarget(cval);
-                        if (try unwindHandlersBounded(vm, gen, exec, jump.pc, kind, jump.remaining)) |fpc|
+                        if (jump.pc > code.len) return vm.throwError("TypeError", "Invalid bytecode abrupt jump target");
+                        if (try unwindHandlersBounded(vm, gen, exec, jump.pc, kind, jump.remaining, jump.env_depth, jump.drop_records)) |fpc|
                             ip = fpc
                         else {
-                            unwindEnvironmentToDepth(vm, gen, exec, exec.abrupt_environment_depth);
+                            const drop_words = @as(usize, jump.drop_records) * 2;
+                            if (drop_words > exec.stack.items.len or jump.env_depth > exec.environment_depth) {
+                                return vm.throwError("TypeError", "Invalid bytecode abrupt jump unwind");
+                            }
+                            exec.stack.shrinkRetainingCapacity(exec.stack.items.len - drop_words);
+                            unwindEnvironmentToDepth(vm, gen, exec, jump.env_depth);
                             ip = jump.pc;
                         }
                     },
@@ -11287,10 +11420,14 @@ fn runChunk(
 
 /// `{ value, done }` — the IteratorResult every generator method returns.
 fn makeIterResult(vm: *Interpreter, v: Value, done: bool) EvalError!Value {
+    const v_root = try vm.pushTempRoot(v);
+    defer vm.restoreTempRoots(v_root);
     const o = try vm.newObject();
-    try vm.setMember(o, "value", v);
-    try vm.setMember(o, "done", Value.boolVal(done));
-    return o;
+    const o_root = try vm.pushTempRoot(o);
+    defer vm.restoreTempRoots(o_root);
+    try vm.setMember(vm.tempRoot(o_root, o), "value", vm.tempRoot(v_root, v));
+    try vm.setMember(vm.tempRoot(o_root, o), "done", Value.boolVal(done));
+    return vm.tempRoot(o_root, o);
 }
 
 /// A function body's lexical Environment Record, distinct from its variable
@@ -11300,45 +11437,59 @@ fn makeIterResult(vm: *Interpreter, v: Value, done: bool) EvalError!Value {
 /// a SyntaxError). A child block scope (not a variable scope), so `var` still hoists
 /// out to `var_env`.
 fn bodyLexicalEnv(vm: *Interpreter, var_env: *Environment) EvalError!*Environment {
+    const var_root = try vm.pushTempEnvRoot(var_env);
+    defer vm.restoreTempEnvRoots(var_root);
     const le = try gc_mod.allocEnv(vm.arena);
-    vm.initEnvironment(le, var_env, false);
+    vm.initEnvironment(le, vm.tempEnvRoot(var_root, var_env), false);
     return le;
 }
 
 /// FunctionDeclarationInstantiation step 27: when the formals contain a parameter
-/// expression (a default value), the body gets a variable environment distinct
-/// from the parameter environment `param_env`, so a closure created in the
-/// parameter list cannot see the body's `var`s. Returns `param_env` unchanged when
-/// there is no default. The caller must have `vm.env == param_env` on entry; on
-/// return `vm.env` is the chosen body env (the caller restores it via its defer).
+/// expression (a default value, or nested pattern default/computed key), the body
+/// gets a variable environment distinct from the parameter environment `param_env`,
+/// so a closure created in the parameter list cannot see the body's `var`s.
+/// Returns `param_env` unchanged when there is no parameter expression.
 fn paramsBodyVarEnv(vm: *Interpreter, func: *Function, param_env: *Environment) EvalError!*Environment {
     if (func.body.* != .block) return param_env;
-    var has_param_expr = false;
-    for (func.params) |p| if (p.default != null) {
-        has_param_expr = true;
-        break;
-    };
-    if (!has_param_expr) {
+    if (!Interpreter.paramsContainExpression(func.params)) {
         // Params and body share one env; hoist the body's `var` names into it so a
         // reference before the declaration (e.g. inside a `with`) resolves to the
         // local binding (undefined) rather than falling through to an outer scope.
         try vm.hoistVarNames(func.body.block);
         return param_env;
     }
+    const param_root = try vm.pushTempEnvRoot(param_env);
+    defer vm.restoreTempEnvRoots(param_root);
     const be = try gc_mod.allocEnv(vm.arena);
-    vm.initEnvironment(be, param_env, true);
+    const cur_param_env = vm.tempEnvRoot(param_root, param_env);
+    vm.initEnvironment(be, cur_param_env, true);
+    const be_root = try vm.pushTempEnvRoot(be);
+    defer vm.restoreTempEnvRoots(be_root);
     vm.env = be;
     try vm.hoistVarNames(func.body.block);
-    if (be.vars.contains(be.bindingHashContext(), "arguments")) {
-        if (param_env.get("arguments")) |av| try be.put("arguments", av);
+    const cur_be = vm.tempEnvRoot(be_root, be);
+    const reloaded_param_env = vm.tempEnvRoot(param_root, param_env);
+    if (cur_be.vars.contains(cur_be.bindingHashContext(), "arguments")) {
+        if (reloaded_param_env.get("arguments")) |av| try cur_be.put("arguments", av);
     }
-    // A body `var` that names a simple parameter inherits the parameter's value.
+    // ECMA-262 10.2.11: every body `var` matching a bound parameter (simple,
+    // rest, or destructured) inherits that parameter's bound value.
+    const tmp = vm.scratch_allocator orelse gc_mod.temporaryAllocator(vm.arena);
+    var param_names: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer param_names.deinit(tmp);
     for (func.params) |p| {
-        if (p.pattern == null and !p.is_rest and be.vars.contains(be.bindingHashContext(), p.name)) {
-            if (param_env.get(p.name)) |pv| try be.put(p.name, pv);
+        if (p.pattern) |pat| {
+            try vm.collectPatternNames(pat, &param_names, tmp);
+        } else if (p.name.len > 0) {
+            try param_names.append(tmp, p.name);
         }
     }
-    return be;
+    for (param_names.items) |pname| {
+        if (cur_be.vars.contains(cur_be.bindingHashContext(), pname)) {
+            if (reloaded_param_env.get(pname)) |pv| try cur_be.put(pname, pv);
+        }
+    }
+    return vm.tempEnvRoot(be_root, be);
 }
 
 /// Interpreter state hidden while a suspendable call binds its parameters and,
@@ -11356,6 +11507,9 @@ const SuspendableStart = struct {
     direct_eval_new_target_allowed: bool,
     import_meta_slot: ?*interp.ImportMetaSlot,
     module_referrer: []const u8,
+    strict: bool,
+    private_map: @FieldType(@FieldType(Interpreter, "call_state"), "current_private_map"),
+    code_owner: @FieldType(@FieldType(Interpreter, "call_state"), "current_code_owner"),
 
     fn enter(self: *SuspendableStart, vm: *Interpreter, func: *Function, environment: *Environment, bound_this: Value) void {
         self.* = .{
@@ -11371,22 +11525,30 @@ const SuspendableStart = struct {
                 .caller_new_target = vm.new_target,
                 .caller_global = vm.global_object,
                 .caller_import_meta = vm.call_state.import_meta_obj,
-                .caller_this_cell = null,
+                .caller_this_cell = vm.this_cell,
                 .caller_function = null,
             },
             .this_initialized = vm.this_initialized,
             .direct_eval_new_target_allowed = vm.call_state.direct_eval_new_target_allowed,
             .import_meta_slot = vm.call_state.import_meta_slot,
             .module_referrer = vm.call_state.cur_module,
+            .strict = vm.strict,
+            .private_map = vm.call_state.current_private_map,
+            .code_owner = vm.call_state.current_code_owner,
         };
         vm.gc_tree_call_roots = &self.roots;
         vm.env = environment;
-        vm.this_value = bound_this;
+        // An arrow keeps the receiver and `new.target` of the code around it.
+        vm.this_cell = if (func.is_arrow) func.this_cell else null;
+        vm.this_value = if (vm.this_cell) |cell| cell.value() else bound_this;
+        vm.this_initialized = if (vm.this_cell) |cell| cell.isInitialized() else true;
+        vm.new_target = if (func.is_arrow) func.arrow_new_target else Value.undef();
+        vm.call_state.direct_eval_new_target_allowed = if (func.is_arrow) func.arrow_direct_eval_new_target_allowed else true;
         vm.call_state.home_object = func.home_object;
         vm.call_state.super_ctor = func.super_ctor;
-        vm.this_initialized = true;
-        vm.new_target = Value.undef();
-        vm.call_state.direct_eval_new_target_allowed = true;
+        vm.strict = func.is_strict;
+        vm.call_state.current_private_map = func.private_map;
+        vm.call_state.current_code_owner = func.code_owner;
         vm.call_state.import_meta_slot = func.import_meta_slot;
         vm.call_state.import_meta_obj = if (func.import_meta_slot) |slot| slot.load() else null;
         vm.call_state.cur_module = func.module_referrer;
@@ -11403,6 +11565,10 @@ const SuspendableStart = struct {
         vm.call_state.import_meta_slot = self.import_meta_slot;
         vm.call_state.import_meta_obj = self.roots.caller_import_meta;
         vm.call_state.cur_module = self.module_referrer;
+        vm.this_cell = self.roots.caller_this_cell;
+        vm.strict = self.strict;
+        vm.call_state.current_private_map = self.private_map;
+        vm.call_state.current_code_owner = self.code_owner;
         vm.gc_tree_call_roots = self.roots.previous;
     }
 };
@@ -11424,9 +11590,9 @@ pub fn makeGenerator(vm: *Interpreter, initial_func: *Function, args: []const Va
 
     // Bind params into the generator's environment (handles default/rest/
     // destructuring). `bindParams` binds into `vm.env`, so point it at `genv`
-    // for the duration. Defaults evaluate in the callee's this/super context, so
-    // a generator method parameter can read `super.x`. Restore the caller state
-    // afterward.
+    // for the duration. Defaults evaluate in the callee's strict/this/super/
+    // private context, so a generator method parameter can read `super.x` or
+    // private fields. Restore the caller state afterward.
     var start: SuspendableStart = undefined;
     start.enter(vm, initial_func, genv, bound_this);
     defer start.leave(vm);
@@ -11457,11 +11623,16 @@ pub fn makeGenerator(vm: *Interpreter, initial_func: *Function, args: []const Va
         .home_object = func.home_object,
         .super_ctor = func.super_ctor,
         .import_meta_slot = func.import_meta_slot,
+        .module_referrer = func.module_referrer,
     };
     gc_mod.initGeneratorBacking(g);
     const obj = try gc_mod.allocObj(vm.arena);
     obj.* = .{};
     try obj.setGenerator(vm.arena, @ptrCast(g));
+    const obj_root = try vm.pushTempRoot(Value.obj(obj));
+    defer vm.restoreTempRoots(obj_root);
+    const fobj_root: ?usize = if (func.obj) |fobj| try vm.pushTempRoot(Value.obj(fobj)) else null;
+    defer if (fobj_root) |root| vm.restoreTempRoots(root);
     // The instance's [[Prototype]] is the generator function's own `.prototype`
     // object (whose own [[Prototype]] is %GeneratorPrototype%), per
     // OrdinaryCreateFromConstructor. Falls back to %GeneratorPrototype% directly
@@ -11469,17 +11640,25 @@ pub fn makeGenerator(vm: *Interpreter, initial_func: *Function, args: []const Va
     // using the callMethod fast path.
     set_proto: {
         if (func.obj) |fobj| {
-            const fp = try vm.getProperty(Value.obj(fobj), "prototype");
+            const fp = try vm.getProperty(vm.tempRoot(fobj_root.?, Value.obj(fobj)), "prototype");
+            const cur_obj = vm.tempRoot(obj_root, Value.obj(obj)).asObj();
             // GetPrototypeFromConstructor: only an *Object* `.prototype` is used;
             // a Symbol/BigInt (object-tagged here) is "not Object" and falls back.
             if (fp.isObject() and !fp.asObj().is_symbol and !fp.asObj().is_bigint) {
-                obj.proto = fp.asObj();
+                cur_obj.setProtoAtomic(fp.asObj());
+                gc_mod.barrierCellFrom(cur_obj, fp.asObj());
                 break :set_proto;
             }
         }
-        if (func.obj) |fobj| obj.proto = try vm.functionRealmIntrinsicObject(fobj, "\x00GenProto");
+        if (func.obj) |fobj| {
+            const cur_fobj = vm.tempRoot(fobj_root.?, Value.obj(fobj)).asObj();
+            const gen_proto = try vm.functionRealmIntrinsicObject(cur_fobj, "\x00GenProto");
+            const cur_obj = vm.tempRoot(obj_root, Value.obj(obj)).asObj();
+            cur_obj.setProtoAtomic(gen_proto);
+            gc_mod.barrierCellFrom(cur_obj, gen_proto);
+        }
     }
-    return Value.obj(obj);
+    return vm.tempRoot(obj_root, Value.obj(obj));
 }
 
 /// How a generator is being resumed: a normal `.next(v)`, a `.throw(e)` that
@@ -11494,6 +11673,8 @@ const ResumeKind = enum { send, throw_, return_ };
 const ResumeCallerRoots = struct {
     environment: *Environment,
     this_value: Value,
+    this_initialized: bool,
+    this_cell: ?*interp.ThisCell,
     home_object: ?*value.Object,
     super_ctor: ?*value.Object,
     import_meta_slot: ?*interp.ImportMetaSlot,
@@ -11523,6 +11704,8 @@ const ResumeCallerRoots = struct {
         return .{
             .environment = environment,
             .this_value = this_value,
+            .this_initialized = vm.this_initialized,
+            .this_cell = vm.this_cell,
             .home_object = home_object,
             .super_ctor = super_ctor,
             .import_meta_slot = vm.call_state.import_meta_slot,
@@ -11538,6 +11721,8 @@ const ResumeCallerRoots = struct {
     fn restore(self: ResumeCallerRoots, vm: *Interpreter) void {
         vm.env = vm.tempEnvRoot(self.environment_root, self.environment);
         vm.this_value = vm.tempRoot(self.value_roots, self.this_value);
+        vm.this_initialized = self.this_initialized;
+        vm.this_cell = self.this_cell;
         vm.call_state.home_object = if (self.home_object) |object|
             vm.tempRoot(self.value_roots + 1, Value.obj(object)).asObj()
         else
@@ -11640,6 +11825,7 @@ fn genResume(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKind, val: Va
     const s_super = vm.call_state.super_ctor;
     const s_import_meta_slot = vm.call_state.import_meta_slot;
     const s_import_meta_obj = vm.call_state.import_meta_obj;
+    const s_cur_module = vm.call_state.cur_module;
     const s_nt = vm.new_target;
     const s_eval_nt = vm.call_state.direct_eval_new_target_allowed;
     const caller_environment_root = try vm.pushTempEnvRoot(s_env);
@@ -11649,14 +11835,16 @@ fn genResume(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKind, val: Va
     const caller_super_root = try vm.pushTempRoot(if (s_super) |object| Value.obj(object) else Value.undef());
     const caller_import_root = try vm.pushTempRoot(if (s_import_meta_obj) |object| Value.obj(object) else Value.undef());
     const caller_target_root = try vm.pushTempRoot(s_nt);
+    const val_root = try vm.pushTempRoot(val);
+    const rooted_val = vm.tempRoot(val_root, val);
 
     // A completed (or not-yet-started) generator handles each kind without
     // re-entering the body.
     if (g.done) return switch (kind) {
         .send => makeIterResult(vm, Value.undef(), true),
-        .return_ => makeIterResult(vm, val, true),
+        .return_ => makeIterResult(vm, rooted_val, true),
         .throw_ => blk: {
-            vm.exception = val;
+            vm.exception = rooted_val;
             break :blk error.Throw;
         },
     };
@@ -11665,11 +11853,11 @@ fn genResume(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKind, val: Va
             .send => {}, // fall through to start the body at the top
             .return_ => {
                 g.done = true;
-                return makeIterResult(vm, val, true);
+                return makeIterResult(vm, rooted_val, true);
             },
             .throw_ => {
                 g.done = true;
-                vm.exception = val;
+                vm.exception = rooted_val;
                 return error.Throw;
             },
         }
@@ -11678,12 +11866,12 @@ fn genResume(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKind, val: Va
         // inner iterator by handing the desugared loop `[value, kind]` and
         // re-entering the body, whatever the resume kind.
         g.delegating = false;
-        try g.exec.stack.append(g.stackAllocator(vm.arena), val);
+        try g.exec.stack.append(g.stackAllocator(vm.arena), vm.tempRoot(val_root, val));
         try g.exec.stack.append(g.stackAllocator(vm.arena), resumeKindNum(kind));
     } else {
         // Suspended at a `yield`: apply the resume action.
         switch (kind) {
-            .send => try g.exec.stack.append(g.stackAllocator(vm.arena), val), // becomes the yield's value
+            .send => try g.exec.stack.append(g.stackAllocator(vm.arena), vm.tempRoot(val_root, val)), // becomes the yield's value
             .return_ => {
                 // If the suspend point is inside a `try` with a `finally`, run
                 // that finally (carrying a "return" completion) before the
@@ -11699,21 +11887,21 @@ fn genResume(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKind, val: Va
                     }
                 }
                 if (fin) |fpc| {
-                    try g.exec.stack.append(g.stackAllocator(vm.arena), val); // completion value
+                    try g.exec.stack.append(g.stackAllocator(vm.arena), vm.tempRoot(val_root, val)); // completion value
                     try g.exec.stack.append(g.stackAllocator(vm.arena), Value.num(@floatFromInt(@backingInt(Completion.ret))));
                     g.exec.ip = fpc;
                     // fall through to run the finally via execLoop
                 } else {
                     g.done = true;
-                    return makeIterResult(vm, val, true);
+                    return makeIterResult(vm, vm.tempRoot(val_root, val), true);
                 }
             },
             .throw_ => {
                 // Inject the exception at the suspend point: unwind to the
                 // generator's own nearest handler, or finish if there is none.
-                if (!try injectThrowAt(vm, g, val)) {
+                if (!try injectThrowAt(vm, g, vm.tempRoot(val_root, val))) {
                     g.done = true;
-                    vm.exception = val;
+                    vm.exception = vm.tempRoot(val_root, val);
                     return error.Throw;
                 }
             },
@@ -11731,6 +11919,7 @@ fn genResume(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKind, val: Va
     vm.call_state.super_ctor = g.super_ctor;
     vm.call_state.import_meta_slot = g.import_meta_slot;
     vm.call_state.import_meta_obj = if (g.import_meta_slot) |slot| slot.load() else null;
+    vm.call_state.cur_module = g.module_referrer;
     vm.new_target = Value.undef();
     vm.call_state.direct_eval_new_target_allowed = true;
     defer {
@@ -11740,6 +11929,7 @@ fn genResume(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKind, val: Va
         vm.call_state.super_ctor = if (s_super) |object| vm.tempRoot(caller_super_root, Value.obj(object)).asObj() else null;
         vm.call_state.import_meta_slot = s_import_meta_slot;
         vm.call_state.import_meta_obj = if (s_import_meta_obj) |object| vm.tempRoot(caller_import_root, Value.obj(object)).asObj() else null;
+        vm.call_state.cur_module = s_cur_module;
         vm.new_target = vm.tempRoot(caller_target_root, s_nt);
         vm.call_state.direct_eval_new_target_allowed = s_eval_nt;
     }
@@ -11757,12 +11947,13 @@ fn genResume(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKind, val: Va
         }
         return e;
     };
+    const v_root = try vm.pushTempRoot(v);
     if (g.suspended) {
         // A `yield*` delegation point (`gen_yield_star` sets `delegating`) yields
         // the inner iterator's result object *as-is* (`GeneratorYield(innerResult)`);
         // a plain `yield` yields a raw value that we wrap into `{ value, done }`.
-        if (g.delegating) return v;
-        return makeIterResult(vm, v, false);
+        if (g.delegating) return vm.tempRoot(v_root, v);
+        return makeIterResult(vm, vm.tempRoot(v_root, v), false);
     }
     g.done = true;
     // DisposeResources for the body's top-level `using` resources at generator end.
@@ -11772,7 +11963,7 @@ fn genResume(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKind, val: Va
             return error.Throw;
         }
     }
-    return makeIterResult(vm, v, true); // `v` is the body's return value
+    return makeIterResult(vm, vm.tempRoot(v_root, v), true); // `v` is the body's return value
 }
 
 pub fn asyncGenObj(gen_obj: *value.Object) bool {
@@ -11976,6 +12167,7 @@ pub fn runAsync(vm: *Interpreter, initial_func: *Function, args: []const Value, 
     const lexical_env = try bodyLexicalEnv(vm, body_env);
 
     const g = try gc_mod.allocGenerator(vm.arena);
+    if (vm.this_cell) |cell| cell.retain();
     g.* = .{
         .chunk = chunk,
         .function_name = func.name,
@@ -11987,6 +12179,10 @@ pub fn runAsync(vm: *Interpreter, initial_func: *Function, args: []const Value, 
         .field_init_ctx = func.is_arrow and func.field_init_ctx,
         .env = lexical_env,
         .this_value = vm.this_value,
+        .new_target = vm.new_target,
+        .this_initialized = vm.this_initialized,
+        .direct_eval_new_target_allowed = vm.call_state.direct_eval_new_target_allowed,
+        .this_cell = vm.this_cell,
         .home_object = func.home_object,
         .super_ctor = func.super_ctor,
         .import_meta_slot = func.import_meta_slot,
@@ -12348,11 +12544,18 @@ fn asyncDrive(vm: *Interpreter, g: *Generator, kind: ResumeKind, val: Value) Eva
     g.suspended = false;
 
     vm.env = g.env;
-    vm.this_value = g.this_value;
+    vm.this_cell = g.this_cell;
+    if (g.this_cell) |tc| {
+        vm.this_value = tc.value();
+        vm.this_initialized = tc.isInitialized();
+    } else {
+        vm.this_value = g.this_value;
+        vm.this_initialized = g.this_initialized;
+    }
     vm.call_state.home_object = g.home_object;
     vm.call_state.super_ctor = g.super_ctor;
-    vm.new_target = Value.undef();
-    vm.call_state.direct_eval_new_target_allowed = true;
+    vm.new_target = g.new_target;
+    vm.call_state.direct_eval_new_target_allowed = g.direct_eval_new_target_allowed;
     vm.call_state.import_meta_slot = g.import_meta_slot;
     vm.call_state.import_meta_obj = if (g.import_meta_slot) |slot| slot.load() else null;
     vm.call_state.cur_module = g.module_referrer;
@@ -12390,16 +12593,27 @@ fn asyncDrive(vm: *Interpreter, g: *Generator, kind: ResumeKind, val: Value) Eva
             try promise.reject(vm, resultPromise(g), reason);
             return;
         };
-        const awaited_promise: *promise.Promise = @ptrCast(@alignCast(awaited.asObj().promiseData().?));
+        const awaited_roots = try vm.pushTempRootSlice(&.{ awaited, Value.undef(), Value.undef() });
+        defer vm.restoreTempRoots(awaited_roots);
         const parent = resultPromise(g);
         gc_mod.barrierCellFrom(g, parent);
         g.async_parent_promise = parent;
         const onf = try gc_mod.allocObj(vm.arena);
         onf.* = .{ .native = asyncOnFulfill, .private_data = @ptrCast(g) };
+        vm.setTempRoot(awaited_roots + 1, Value.obj(onf));
         const onr = try gc_mod.allocObj(vm.arena);
         onr.* = .{ .native = asyncOnReject, .private_data = @ptrCast(g) };
-        _ = try promise.thenRetainingAsyncActivation(vm, awaited_promise, Value.obj(onf), Value.obj(onr), @ptrCast(g));
-        promise.linkAwaitingAsyncActivation(awaited_promise, @ptrCast(g));
+        vm.setTempRoot(awaited_roots + 2, Value.obj(onr));
+        const cur_awaited_p: *promise.Promise = @ptrCast(@alignCast(vm.tempRoot(awaited_roots, awaited).asObj().promiseData().?));
+        _ = try promise.thenRetainingAsyncActivation(
+            vm,
+            cur_awaited_p,
+            vm.tempRoot(awaited_roots + 1, Value.obj(onf)),
+            vm.tempRoot(awaited_roots + 2, Value.obj(onr)),
+            @ptrCast(g),
+        );
+        const linked_awaited_p: *promise.Promise = @ptrCast(@alignCast(vm.tempRoot(awaited_roots, awaited).asObj().promiseData().?));
+        promise.linkAwaitingAsyncActivation(linked_awaited_p, @ptrCast(g));
         return;
     }
     g.done = true;
@@ -12475,6 +12689,10 @@ pub fn makeAsyncGenerator(vm: *Interpreter, initial_func: *Function, args: []con
     const obj = try gc_mod.allocObj(vm.arena);
     obj.* = .{};
     try obj.setGenerator(vm.arena, @ptrCast(g));
+    const obj_root = try vm.pushTempRoot(Value.obj(obj));
+    defer vm.restoreTempRoots(obj_root);
+    const fobj_root: ?usize = if (func.obj) |fobj| try vm.pushTempRoot(Value.obj(fobj)) else null;
+    defer if (fobj_root) |root| vm.restoreTempRoots(root);
     // The instance's [[Prototype]] is the async-generator function's own
     // `.prototype` object, whose own [[Prototype]] is %AsyncGeneratorPrototype%
     // (itself chaining to %AsyncIteratorPrototype% for the helper methods), per
@@ -12483,17 +12701,25 @@ pub fn makeAsyncGenerator(vm: *Interpreter, initial_func: *Function, args: []con
     // still served by the gen special-case in `builtinMethod`.
     set_proto: {
         if (func.obj) |fobj| {
-            const fp = try vm.getProperty(Value.obj(fobj), "prototype");
+            const fp = try vm.getProperty(vm.tempRoot(fobj_root.?, Value.obj(fobj)), "prototype");
+            const cur_obj = vm.tempRoot(obj_root, Value.obj(obj)).asObj();
             // GetPrototypeFromConstructor: only an *Object* `.prototype` is used;
             // a Symbol/BigInt (object-tagged here) is "not Object" and falls back.
             if (fp.isObject() and !fp.asObj().is_symbol and !fp.asObj().is_bigint) {
-                obj.proto = fp.asObj();
+                cur_obj.setProtoAtomic(fp.asObj());
+                gc_mod.barrierCellFrom(cur_obj, fp.asObj());
                 break :set_proto;
             }
         }
-        if (func.obj) |fobj| obj.proto = try vm.functionRealmIntrinsicObject(fobj, "\x00AsyncGenProto");
+        if (func.obj) |fobj| {
+            const cur_fobj = vm.tempRoot(fobj_root.?, Value.obj(fobj)).asObj();
+            const gen_proto = try vm.functionRealmIntrinsicObject(cur_fobj, "\x00AsyncGenProto");
+            const cur_obj = vm.tempRoot(obj_root, Value.obj(obj)).asObj();
+            cur_obj.setProtoAtomic(gen_proto);
+            gc_mod.barrierCellFrom(cur_obj, gen_proto);
+        }
     }
-    return Value.obj(obj);
+    return vm.tempRoot(obj_root, Value.obj(obj));
 }
 
 /// `asyncGen.next/return/throw(v)` — enqueue a request and return a promise for
@@ -12554,7 +12780,7 @@ pub fn asyncGenRequest(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKin
     return vm.tempRoot(roots + 2, Value.obj(rp));
 }
 
-const AgStep = union(enum) { awaited: Value, yielded: Value, returned: Value, returned_await: Value, threw: Value };
+const AgStep = union(enum) { awaited: Value, yielded: Value, returned: Value, returned_await: Value, return_await_finally: Value, threw: Value };
 
 /// Resume the async-generator body once and report why it stopped.
 fn agResume(vm: *Interpreter, g: *Generator, kind: ResumeKind, val: Value) EvalError!AgStep {
@@ -12591,6 +12817,11 @@ fn agResume(vm: *Interpreter, g: *Generator, kind: ResumeKind, val: Value) EvalE
                     }
                 }
                 if (fin) |fpc| {
+                    // ECMA-262 27.6.3.8 AsyncGeneratorUnwrapYieldResumption:
+                    // await the `.return(v)` argument BEFORE entering `finally`
+                    // so `finally`/`catch` observe the unwrapped value or rejection.
+                    if (!g.return_value_unwrapped) return .{ .return_await_finally = val };
+                    g.return_value_unwrapped = false;
                     restoreSuspendedGeneratorHandlerEnvironment(g, g.exec.handlers.items[keep_handlers]);
                     g.exec.handlers.shrinkRetainingCapacity(keep_handlers);
                     g.exec.stack.shrinkRetainingCapacity(stack_depth);
@@ -12694,6 +12925,7 @@ fn agStep(vm: *Interpreter, g: *Generator, kind: ResumeKind, val: Value) EvalErr
         .yielded => |value_v| value_v,
         .returned => |value_v| value_v,
         .returned_await => |value_v| value_v,
+        .return_await_finally => |value_v| value_v,
         .threw => |value_v| value_v,
     };
     vm.setTempRoot(roots + 1, step_value);
@@ -12776,6 +13008,38 @@ fn agStep(vm: *Interpreter, g: *Generator, kind: ResumeKind, val: Value) EvalErr
                 vm.tempRoot(roots + 4, Value.obj(onf)),
                 vm.tempRoot(roots + 5, Value.obj(onr)),
             );
+        },
+        .return_await_finally => {
+            // Await `.return(v)` before entering enclosing `finally` blocks:
+            // fulfillment resumes `.return_` with the unwrapped value; rejection
+            // resumes `.throw_` so enclosing `try/catch/finally` can observe it.
+            const wrapped = interp.promiseResolveValue(vm, vm.tempRoot(roots + 1, step_value)) catch |err| {
+                if (err != error.Throw) return err;
+                const reason = vm.exception;
+                vm.setTempRoot(roots + 3, reason);
+                vm.exception = Value.undef();
+                return agStep(vm, g, .throw_, vm.tempRoot(roots + 3, reason));
+            };
+            vm.setTempRoot(roots + 3, wrapped);
+            const parent_object = vm.tempRoot(roots + 2, Value.obj(front_req.result)).asObj();
+            const parent: *promise.Promise = @ptrCast(@alignCast(parent_object.promiseData().?));
+            gc_mod.barrierCellFrom(g, parent);
+            g.async_parent_promise = parent;
+            const onf = try gc_mod.allocObj(vm.arena);
+            onf.* = .{ .native = agReturnFinallyFulfill, .private_data = @ptrCast(g) };
+            vm.setTempRoot(roots + 4, Value.obj(onf));
+            const onr = try gc_mod.allocObj(vm.arena);
+            onr.* = .{ .native = agOnReject, .private_data = @ptrCast(g) };
+            vm.setTempRoot(roots + 5, Value.obj(onr));
+            const current_awaited: *promise.Promise = @ptrCast(@alignCast(vm.tempRoot(roots + 3, wrapped).asObj().promiseData().?));
+            _ = try promise.thenRetainingAsyncActivation(
+                vm,
+                current_awaited,
+                vm.tempRoot(roots + 4, Value.obj(onf)),
+                vm.tempRoot(roots + 5, Value.obj(onr)),
+                @ptrCast(g),
+            );
+            promise.linkAwaitingAsyncActivation(current_awaited, @ptrCast(g));
         },
         .threw => {
             g.done = true;
@@ -12966,6 +13230,23 @@ fn agReturnReject(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
     _ = g.popRequest();
     g.unlockRequests();
     try agDrainDone(vm, g);
+    return Value.undef();
+}
+
+fn agReturnFinallyFulfill(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+    _ = this;
+    const vm: *Interpreter = @ptrCast(@alignCast(ctx));
+    const g: *Generator = @ptrCast(@alignCast(vm.active_native.?.private_data.?));
+    g.retainAsyncAddress();
+    defer g.releaseAsyncAddress();
+    var active_generator_root: interp.ActiveGeneratorRoot = undefined;
+    publishActiveGenerator(vm, g, &active_generator_root);
+    defer unpublishActiveGenerator(vm, &active_generator_root);
+    claimActiveAsyncResume(g, &active_generator_root);
+    defer releaseActiveAsyncResume(vm, g, &active_generator_root);
+    const fulfilled = if (args.len > 0) args[0] else Value.undef();
+    g.return_value_unwrapped = true;
+    try agStep(vm, g, .return_, fulfilled);
     return Value.undef();
 }
 
@@ -14172,9 +14453,18 @@ fn constructSuper(vm: *Interpreter, super_constructor: Value, args: []const Valu
     vm.this_initialized = true;
 
     const function = activeFunction(vm) orelse return vm.throwError("InternalError", "derived constructor activation has no function");
-    for (function.private_brand_names) |brand|
-        try vm.addPrivateMethodOrAccessorChecked(result.asObj(), function.home_object, brand);
-    return result;
+    const roots = try vm.pushTempRootSlice(&.{
+        result,
+        if (function.home_object) |home| Value.obj(home) else Value.undef(),
+    });
+    defer vm.restoreTempRoots(roots);
+    for (function.private_brand_names) |brand| {
+        const current_result = vm.tempRoot(roots, result).asObj();
+        const current_home_v = vm.tempRoot(roots + 1, if (function.home_object) |home| Value.obj(home) else Value.undef());
+        const current_home: ?*value.Object = if (current_home_v.isObject()) current_home_v.asObj() else null;
+        try vm.addPrivateMethodOrAccessorChecked(current_result, current_home, brand);
+    }
+    return vm.tempRoot(roots, result);
 }
 
 /// [[Construct]] (ECMA-262 10.2.2) removes the callee context and restores the
@@ -14329,7 +14619,6 @@ fn releaseActivation(vm: *Interpreter, act: *Activation) void {
     // `buildActivation` rewrites saved caller fields before publishing the Exec.
     act.exec.debug_environment = null;
     act.exec.environment_depth = 0;
-    act.exec.abrupt_environment_depth = 0;
     act.exec.class_strict_depth = 0;
     act.exec.class_strict_base = false;
     act.exec.strict_initialized = false;

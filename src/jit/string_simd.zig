@@ -1139,6 +1139,8 @@ fn compileX86_64(
             try a.load64(.rdx, argsMem("needle"));
             try a.load8ZeroExt(.rax, XMem.baseDisp(.rdx, 0));
             try emitX64SplatByteReg(&a, .xmm2, .rax);
+            // Reload `needle_len` because `emitX64SplatByteReg` clobbers `.r11`.
+            try a.load64(.r11, argsMem("needle_len"));
             try a.movReg64(.r9, .rdx);
             try a.aluReg64(.add, .r9, .r11);
             try a.aluImm64(.sub, .r9, 1);

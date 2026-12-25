@@ -293,6 +293,13 @@ pub fn BoundedChannel(
             }
 
             const io = engine_io.get();
+            const deadline: std.Io.Timeout = if (timeout_ms) |ms|
+                if (ms == 0) .none else (std.Io.Timeout{ .duration = .{
+                    .raw = boundedWaitDuration(ms),
+                    .clock = .awake,
+                } }).toDeadline(io)
+            else
+                .none;
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
 
@@ -306,11 +313,6 @@ pub fn BoundedChannel(
 
                 self.maybeShrinkOnEmptyLocked();
 
-                const tmo: std.Io.Timeout = if (timeout_ms) |ms| .{ .duration = .{
-                    .raw = boundedWaitDuration(ms),
-                    .clock = .awake,
-                } } else .none;
-
                 self.waiters += 1;
                 defer self.waiters -= 1;
                 self.waits += 1;
@@ -319,7 +321,7 @@ pub fn BoundedChannel(
                 {
                     var blocking = runtime_threads.beginBlocking();
                     defer blocking.endWithMutex(&self.mutex, io);
-                    io_compat.conditionWaitTimeout(&self.cond, io, &self.mutex, tmo) catch |err| switch (err) {
+                    io_compat.conditionWaitTimeout(&self.cond, io, &self.mutex, deadline) catch |err| switch (err) {
                         error.Timeout => timed_out = true,
                         error.Canceled => {},
                     };

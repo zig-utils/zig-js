@@ -176,7 +176,7 @@ fn constantArrayIndex(nodes: []const optimizer.ValueNode, id: optimizer.ValueId)
     const v = RuntimeValue.fromRawBits(node.immediate);
     if (v.kind() != .number) return null;
     const f = v.asNum();
-    if (!std.math.isFinite(f) or @trunc(f) != f or f < 0 or f > @as(f64, @floatFromInt(std.math.maxInt(u32))))
+    if (!std.math.isFinite(f) or @trunc(f) != f or f < 0 or f >= @as(f64, @floatFromInt(std.math.maxInt(u32))))
         return null;
     return @intFromFloat(f);
 }
@@ -299,10 +299,12 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
     // 3. Block-argument edges propagate escape bidirectionally between incoming
     //    edge arguments and the target `block_argument`.
     for (graph.edges) |edge| {
+        var ordinal: usize = 0;
         for (nodes) |phi| {
             if (phi.kind != .block_argument or phi.block != edge.to) continue;
-            const slot: usize = @intCast(phi.immediate);
-            if (slot >= edge.argument_count) continue;
+            const slot = ordinal;
+            ordinal += 1;
+            if (slot >= edge.argument_count) break;
             const src = graph.edge_arguments[edge.first_argument + slot];
             if (src < n_nodes) {
                 const csrc = canonical_id[src];
@@ -352,7 +354,24 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
             }
         }
     }
-    // Mirror canonical allocation state onto chained `init_prop`/`array_append` nodes.
+    // Mirror canonical allocation state onto chained `init_prop`/`array_append` nodes,
+    // and disqualify any allocation that flows through a `block_argument` phi mutated
+    // via `set_prop`/`set_index`/`array_append` (whose mutations cannot be tracked in
+    // Step 6's `MaterializationDescriptor`).
+    for (nodes) |use_node| {
+        if (use_node.kind == .set_prop or use_node.kind == .set_index or use_node.kind == .array_append) {
+            if (use_node.lhs < n_nodes and nodes[use_node.lhs].kind == .block_argument) {
+                for (dep_edges.items) |edge| {
+                    if (edge.from == use_node.lhs and edge.to < n_nodes) {
+                        scalar_ok[canonical_id[edge.to]] = false;
+                    }
+                    if (edge.to == use_node.lhs and edge.from < n_nodes) {
+                        scalar_ok[canonical_id[edge.from]] = false;
+                    }
+                }
+            }
+        }
+    }
     for (0..n_nodes) |i| {
         if (canonical_id[i] != i) states[i] = states[canonical_id[i]];
     }
@@ -405,6 +424,24 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
                     {
                         try fields.append(allocator, .{ .key_index = elem_idx, .value = use_node.rhs });
                         elem_idx += 1;
+                    } else if (use_node.kind == .set_index and
+                        use_node.lhs < n_nodes and canonical_id[use_node.lhs] == id and
+                        use_node.third < n_nodes)
+                    {
+                        if (constantArrayIndex(nodes, use_node.rhs)) |const_idx| {
+                            const key_idx: u32 = @intCast(const_idx);
+                            var updated = false;
+                            for (fields.items[first_field..]) |*f| {
+                                if (f.key_index == key_idx) {
+                                    f.value = use_node.third;
+                                    updated = true;
+                                    break;
+                                }
+                            }
+                            if (!updated) {
+                                try fields.append(allocator, .{ .key_index = key_idx, .value = use_node.third });
+                            }
+                        }
                     }
                 }
             }

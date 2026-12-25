@@ -176,6 +176,8 @@
     "ZJSContextStopCPUProfile", "ZJSContextGetHeapStatistics",
     "ZJSContextCreateHeapSnapshot", "ZJSContextCreateProtectedTypeCounts",
     "ZJSContextCollectGarbage", "ZJSEvaluateScriptUTF8",
+    "ZJSContextDrainMicrotasks", "ZJSReadableStreamIsDisturbed", "ZJSWeakCollectionGetSize",
+    "ZJSContextSetStackFrameMapper", "ZJSContextSetDateNow", "ZJSErrorCopyStackFrames", "ZJSErrorCaptureStackFrames",
     "ZJSWasmStreamingCompilerCreate", "ZJSWasmStreamingCompilerFinalize",
     "ZJSWasmStreamingCompilerRelease",
     "ScriptExecutionContextIdentifier__getGlobalObject",

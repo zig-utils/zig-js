@@ -36,6 +36,8 @@ const Compiler = compiler_mod.Compiler;
 const Shape = @import("shape.zig").Shape;
 const unicode_case = @import("unicode_case.zig");
 const unicode_normalize = @import("unicode_normalize.zig");
+const unicode_normalize_data = @import("unicode_normalize_data.zig");
+const intl_tz_cache = @import("intl_tz_cache.zig");
 const idna = @import("idna.zig");
 const enc_data = @import("encoding_singlebyte_data.zig");
 const enc_mb = @import("encoding_multibyte.zig");
@@ -546,99 +548,70 @@ fn turkicLower(allocator: std.mem.Allocator, s: []const u8) EvalError![]const u8
     return unicode_case.toLower(allocator, try buf.toOwnedSlice(allocator));
 }
 
-/// Rewrite every U+0130 to its lowercase expansion `i` U+0307, which is already
-/// in NFD, so a later decomposition cannot merge it with a source-level
-/// combining dot. Returns `s` unchanged when there is none.
-fn replaceDottedCapitalI(arena: std.mem.Allocator, s: []const u8) std.mem.Allocator.Error![]const u8 {
-    if (std.mem.indexOf(u8, s, "\xc4\xb0") == null) return s;
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    try out.ensureTotalCapacity(arena, s.len);
-    var i: usize = 0;
-    while (i < s.len) {
-        if (i + 2 <= s.len and s[i] == 0xC4 and s[i + 1] == 0xB0) {
-            try out.appendSlice(arena, "i\xcc\x87");
-            i += 2;
-            continue;
-        }
-        try out.append(arena, s[i]);
-        i += 1;
+fn lithuanianHasMoreAbove(s: []const u8, start: usize) bool {
+    // Unicode Table 3-17 More_Above: followed by zero or more characters with
+    // CCC not in {0, 230}, then a character with CCC == 230 (Above).
+    var j = start;
+    while (j < s.len) {
+        if (s[j] < 0x80) return false;
+        const seq_len: usize = std.unicode.utf8ByteSequenceLength(s[j]) catch return false;
+        if (j + seq_len > s.len) return false;
+        const cp = std.unicode.utf8Decode(s[j .. j + seq_len]) catch return false;
+        const ccc = if (cp < 0x300) @as(u8, 0) else unicode_normalize_data.canonicalCombiningClass(cp);
+        if (ccc == 230) return true;
+        if (ccc == 0) return false;
+        j += seq_len;
     }
-    return out.toOwnedSlice(arena);
+    return false;
 }
 
 fn lithuanianLower(allocator: std.mem.Allocator, s: []const u8) EvalError![]const u8 {
-    // U+0130 already carries its dot, so it lowercases to `i` + U+0307 and the
-    // More_Above rule must not add a second one. Decomposing it first would make
-    // it indistinguishable from a source `I` followed by a combining dot, which
-    // DOES take the rule (SpecialCasing gives `I` U+0307 two dots there), so
-    // resolve it before normalizing rather than after.
-    const predotted = try replaceDottedCapitalI(allocator, s);
-    const nfd = try unicode_normalize.normalize(allocator, predotted, .nfd);
+    // Apply only Lithuanian SpecialCasing rules (without globally NFD-decomposing
+    // unrelated characters like `É`), then run full-context `unicode_case.toLower`
+    // once so contextual rules like Greek Final_Sigma stay intact.
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     var i: usize = 0;
-    while (i < nfd.len) {
-        if (i + 2 <= nfd.len) {
-            const two = nfd[i .. i + 2];
-            if (std.mem.eql(u8, two, "\xc3\x8c")) { // Ì
+    while (i < s.len) {
+        if (i + 2 <= s.len) {
+            const two = s[i .. i + 2];
+            if (std.mem.eql(u8, two, "\xc4\xb0")) { // İ (U+0130) -> i + U+0307 (no extra dot)
+                try buf.appendSlice(allocator, "i\xcc\x87");
+                i += 2;
+                continue;
+            }
+            if (std.mem.eql(u8, two, "\xc3\x8c")) { // Ì (U+00CC)
                 try buf.appendSlice(allocator, "i\xcc\x87\xcc\x80");
                 i += 2;
                 continue;
             }
-            if (std.mem.eql(u8, two, "\xc3\x8d")) { // Í
+            if (std.mem.eql(u8, two, "\xc3\x8d")) { // Í (U+00CD)
                 try buf.appendSlice(allocator, "i\xcc\x87\xcc\x81");
                 i += 2;
                 continue;
             }
-            if (std.mem.eql(u8, two, "\xc4\xa8")) { // Ĩ
+            if (std.mem.eql(u8, two, "\xc4\xa8")) { // Ĩ (U+0128)
                 try buf.appendSlice(allocator, "i\xcc\x87\xcc\x83");
                 i += 2;
                 continue;
             }
+            if (std.mem.eql(u8, two, "\xc4\xae")) { // Į (U+012E)
+                try buf.appendSlice(allocator, "\xc4\xaf");
+                if (lithuanianHasMoreAbove(s, i + 2)) try buf.appendSlice(allocator, "\xcc\x87");
+                i += 2;
+                continue;
+            }
         }
-        var base_len: usize = if (nfd[i] < 0x80) 1 else 2;
-        const base: ?[]const u8 = if (nfd[i] == 'I') blk: {
-            if (markLenAt(nfd, i + 1, "\xcc\xa8")) |n| {
-                base_len = 1 + n;
-                break :blk "\xc4\xaf";
-            }
-            break :blk "i";
-        } else if (nfd[i] == 'J')
-            "j"
-        else if (i + 2 <= nfd.len and std.mem.eql(u8, nfd[i .. i + 2], "\xc4\xae"))
-            "\xc4\xaf"
-        else
-            null;
-        if (base) |lower| {
-            var j = i + base_len;
-            var has_above = false;
-            while (j < nfd.len) {
-                if (combiningAboveLen(nfd, j)) |n| {
-                    has_above = true;
-                    j += n;
-                    continue;
-                }
-                if (combiningBelowLen(nfd, j)) |n| {
-                    j += n;
-                    continue;
-                }
-                break;
-            }
-            try buf.appendSlice(allocator, lower);
-            if (has_above) try buf.appendSlice(allocator, "\xcc\x87");
-            i += base_len;
+        if (s[i] == 'I' or s[i] == 'J') {
+            try buf.append(allocator, s[i] + 32);
+            if (lithuanianHasMoreAbove(s, i + 1)) try buf.appendSlice(allocator, "\xcc\x87");
+            i += 1;
             continue;
         }
-        if (nfd[i] < 0x80) {
-            try buf.append(allocator, if (nfd[i] >= 'A' and nfd[i] <= 'Z') nfd[i] + 32 else nfd[i]);
-            i += 1;
-        } else {
-            const seq_len: usize = std.unicode.utf8ByteSequenceLength(nfd[i]) catch 1;
-            const j = @min(i + seq_len, nfd.len);
-            try buf.appendSlice(allocator, try unicode_case.toLower(allocator, nfd[i..j]));
-            i = j;
-        }
+        const seq_len: usize = if (s[i] < 0x80) 1 else @min(std.unicode.utf8ByteSequenceLength(s[i]) catch 1, s.len - i);
+        try buf.appendSlice(allocator, s[i .. i + seq_len]);
+        i += seq_len;
     }
-    return buf.toOwnedSlice(allocator);
+    return unicode_case.toLower(allocator, try buf.toOwnedSlice(allocator));
 }
 
 fn softDottedLen(s: []const u8, i: usize) ?usize {
@@ -1626,6 +1599,9 @@ pub const Environment = struct {
     disposables: std.ArrayListUnmanaged(Disposable) = .empty,
     /// Pending error while a VM async-disposal step is suspended at an await.
     dispose_pending: ?Value = null,
+    /// ECMA-262 DisposeResources state for suspendable VM async disposal.
+    dispose_needs_await: bool = false,
+    dispose_has_awaited: bool = false,
     /// Names in `vars` declared `const` — assigning to them is a TypeError.
     consts: BindingStringMapUnmanaged(void) = .{},
     /// Names in the GLOBAL (root) `vars` that are lexical declarations
@@ -2076,6 +2052,9 @@ pub const Environment = struct {
     pub fn markLexical(self: *Environment, name: []const u8) EvalError!void {
         if (self.direct_eval_forward_target) |target| return target.markLexical(name);
         try self.markOwnedName(&self.lexicals, name);
+        // A new root lexical binding shadows any cached globalThis property
+        // lookup in `quickGlobalBindingValue`.
+        _ = binding_cache_epoch.fetchAdd(1, .release);
     }
 
     /// Bind a named function expression's own name (immutable, non-strict).
@@ -2584,6 +2563,8 @@ pub const Environment = struct {
         self.disposables.deinit(a);
         self.disposables = .empty;
         self.dispose_pending = null;
+        self.dispose_needs_await = false;
+        self.dispose_has_awaited = false;
     }
 
     /// Drop every allocator-owned side store before an uncaptured lexical
@@ -2628,6 +2609,8 @@ pub const Environment = struct {
             self.disposables.clearRetainingCapacity();
         }
         self.dispose_pending = null;
+        self.dispose_needs_await = false;
+        self.dispose_has_awaited = false;
         self.parent = null;
         self.object_proto_intrinsic = null;
         std.debug.assert(self.realm_intrinsics == null);
@@ -3552,6 +3535,11 @@ pub const Function = struct {
     /// keeps GetSuperConstructor live: `super()` reads that constructor object's
     /// current [[Prototype]] at call time instead of a frozen superclass pointer.
     derived_constructor: ?*value.Object = null,
+    /// Enclosing class lexical environment captured for instance field
+    /// initializers (ECMA-262 ClassFieldDefinitionEvaluation): fields evaluate
+    /// in a fresh function-scope child of `class_env`, never in constructor
+    /// parameter/body `call_env`.
+    class_env: ?*Environment = null,
     /// The declaring class evaluation's private-name map (`#x` → its unique storage
     /// key). A direct eval inside this function's body resolves the private names it
     /// references through this map (`getWithEval(){ return eval("this.#x") }`).
@@ -3711,6 +3699,7 @@ pub const TreeCallRoots = struct {
     caller_this_cell: ?*ThisCell,
     caller_function: ?*value.Object,
     caller_code_owner: ?*value.Object = null,
+    caller_pending_field_env: ?*Environment = null,
 };
 
 /// Operands a shared native operator helper keeps live in its own Zig frame.
@@ -4294,6 +4283,8 @@ pub const CallerState = struct {
     /// that runs them. Set when entering the constructor; consumed (and cleared)
     /// by the SuperCall once `this` is initialized.
     pending_field_inits: []const *ast.Node = &.{},
+    /// The class lexical environment in which `pending_field_inits` must execute.
+    pending_field_env: ?*Environment = null,
     /// A derived constructor's private brand names, awaiting the `super()` that
     /// brands `this` with them.
     pending_brand_names: []const []const u8 = &.{},
@@ -4384,6 +4375,9 @@ pub const Interpreter = struct {
     debug_registry_stats: ?*DebugRegistryStats = null,
     stack_frame_mapper: ?StackFrameMapper = null,
     stack_frame_mapper_ctx: ?*anyopaque = null,
+    /// The realm's current time set by the host, or NaN for the system clock
+    /// (`ZJSContextSetDateNow`).
+    date_now_override: ?*const f64 = null,
     /// Registered locations never change for an AST node. Copy them into this
     /// interpreter-local four-way cache after one synchronized registry lookup
     /// so hot loops in a shared realm do not contend on the registry at every
@@ -4725,10 +4719,16 @@ pub const Interpreter = struct {
     /// tranche amortizes shared-heap publication; tracing this list keeps the
     /// unused suffix alive until later allocations consume it.
     gc_object_reserve: std.ArrayListUnmanaged(*value.Object) = .empty,
+    /// Collection epoch when `gc_object_reserve` was populated; any intervening
+    /// GC invalidates the reserve so promoted cells are never initialized
+    /// barrier-free.
+    gc_object_reserve_epoch: u64 = 0,
     /// Default-initialized managed string cells reserved after sustained
     /// allocation. Cells stay valid empty strings until their caller installs
     /// immutable bytes, so a safepoint can trace/finalize the unused suffix.
     gc_string_reserve: std.ArrayListUnmanaged(*StringCell) = .empty,
+    /// Collection epoch when `gc_string_reserve` was populated.
+    gc_string_reserve_epoch: u64 = 0,
     /// Keep one-shot native builders on exact single-cell allocation. Once one
     /// Interpreter invocation proves sustained private-container demand, later
     /// allocations may refill the traced reserve in bounded batches.
@@ -5141,7 +5141,7 @@ pub const Interpreter = struct {
     /// nothing, so published code must not cost the fused fast paths.
     pub inline fn jitHeapFactsWatched(self: *const Interpreter) bool {
         const owner = self.jit_owner orelse return false;
-        return self.jit_invalidation_fn != null and owner.hasPublishedArtifacts();
+        return self.jit_invalidation_fn != null and (owner.hasPublishedArtifacts() or owner.hasActiveCompilations());
     }
 
     pub fn invalidateJitHeapFactsFor(self: *Interpreter, obj: ?*const value.Object) void {
@@ -5333,6 +5333,16 @@ pub const Interpreter = struct {
         try self.storeCapturedBindingReference(.{ .environment = variable }, name, current);
     }
 
+    fn collectEvalTopFuncDeclNames(self: *Interpreter, alloc: std.mem.Allocator, stmts: []const *Node, out: *std.ArrayListUnmanaged([]const u8)) EvalError!void {
+        _ = self;
+        for (stmts) |s| {
+            var cur = s;
+            while (cur.* == .labeled_stmt) cur = cur.labeled_stmt.body;
+            if (cur.* == .func_decl and cur.func_decl.name.len != 0)
+                try out.append(alloc, cur.func_decl.name);
+        }
+    }
+
     /// EvalDeclarationInstantiation does all the CanDeclareGlobalFunction /
     /// CanDeclareGlobalVar checks *before* declaring anything, so a conflict
     /// throws without leaving earlier declarations behind. Run that pre-check when
@@ -5340,13 +5350,15 @@ pub const Interpreter = struct {
     fn checkGlobalEvalDeclarable(self: *Interpreter, stmts: []const *Node) EvalError!void {
         if (self.env.varScope().parent != null) return; // not declaring to global
         const g = self.global_object orelse return;
-        for (stmts) |s| if (s.* == .func_decl) {
-            const nm = s.func_decl.name;
-            if (nm.len != 0 and !canDeclareGlobalFunction(g, nm))
+        const tmp = gc_mod.temporaryAllocator(self.arena);
+        var funcs: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer funcs.deinit(tmp);
+        try self.collectEvalTopFuncDeclNames(tmp, stmts, &funcs);
+        for (funcs.items) |nm| {
+            if (!canDeclareGlobalFunction(g, nm))
                 return self.throwError("TypeError", "cannot declare global function (existing property is not configurable)");
-        };
+        }
         if (!g.isExtensible()) {
-            const tmp = gc_mod.temporaryAllocator(self.arena);
             var vars: std.ArrayListUnmanaged([]const u8) = .empty;
             defer vars.deinit(tmp);
             try self.collectEvalVarNames(tmp, stmts, &vars);
@@ -5374,6 +5386,7 @@ pub const Interpreter = struct {
         var vars: std.ArrayListUnmanaged([]const u8) = .empty;
         defer vars.deinit(tmp);
         try self.collectEvalVarNames(tmp, stmts, &vars);
+        try self.collectEvalTopFuncDeclNames(tmp, stmts, &vars);
         if (vars.items.len == 0) return;
         const var_env = self.env.varScope();
         // A direct eval inside a parameter default: the parameter environment is
@@ -5447,8 +5460,7 @@ pub const Interpreter = struct {
         var vars: std.ArrayListUnmanaged([]const u8) = .empty;
         defer vars.deinit(tmp);
         try self.collectEvalVarNames(tmp, stmts, &vars);
-        for (stmts) |s| if (s.* == .func_decl and s.func_decl.name.len > 0)
-            try vars.append(tmp, s.func_decl.name);
+        try self.collectEvalTopFuncDeclNames(tmp, stmts, &vars);
         for (vars.items) |n| {
             // HasLexicalDeclaration(n): in root `vars` but not an own global property.
             if (root.hasOwnBinding(n) and !objectHasOwn(g, n))
@@ -5503,6 +5515,7 @@ pub const Interpreter = struct {
                 try self.collectEvalVarNamesNode(alloc, f.body, out);
             },
             .labeled_stmt => |l| try self.collectEvalVarNamesNode(alloc, l.body, out),
+            .with_stmt => |w| try self.collectEvalVarNamesNode(alloc, w.body, out),
             .try_stmt => |t| {
                 try self.collectEvalVarNamesNode(alloc, t.block, out);
                 if (t.catch_block) |c| try self.collectEvalVarNamesNode(alloc, c, out);
@@ -5592,10 +5605,9 @@ pub const Interpreter = struct {
     /// `return`s an already-constructed instance, so a later `new` re-installs the
     /// derived class's private members on it).
     fn addPrivateBrandChecked(self: *Interpreter, o: *value.Object, name: []const u8) EvalError!void {
-        // PrivateFieldAdd / PrivateMethodOrAccessorAdd step 1: a private member
-        // cannot be added to a non-extensible object.
-        if (!o.isExtensible())
-            return self.throwError("TypeError", "Cannot add a private member to a non-extensible object");
+        // ECMA-262 7.3.29/7.3.30 PrivateFieldAdd / PrivateMethodOrAccessorAdd
+        // have no IsExtensible(O) check: private elements can be installed on
+        // non-extensible or frozen objects returned by a base constructor.
         if (o.hasPrivateBrand(name))
             return self.throwError("TypeError", "Cannot initialize a private member twice on the same object");
         try o.addPrivateBrand(self.arena, name);
@@ -5617,15 +5629,32 @@ pub const Interpreter = struct {
     }
 
     pub fn initializePublicClassField(self: *Interpreter, receiver: Value, key: []const u8, field_value: Value) EvalError!void {
-        if (!receiver.isObject()) return self.throwError("TypeError", "Class field receiver is not an object");
-        const o = receiver.asObj();
-        if (o.proxyHandler() != null or o.proxy_revoked or isModuleNs(o)) {
-            try builtins.defineDescriptor(self, o, key, .data(field_value));
-            return;
+        if (!builtins.isRealObject(receiver)) return self.throwError("TypeError", "Class field receiver is not an object");
+        // ECMA-262 DefineField uses CreateDataPropertyOrThrow, which replaces
+        // own accessors, rejects non-extensible receivers, and enforces
+        // non-configurable own properties instead of invoking setters.
+        try builtins.defineDescriptor(self, receiver.asObj(), key, .data(field_value));
+    }
+
+    /// Evaluate a class's instance field initializers in fresh per-field
+    /// function-scope children of `class_env` (ECMA-262
+    /// ClassFieldDefinitionEvaluation), isolating them from constructor
+    /// parameters and preventing `eval("var leak = 1")` from escaping.
+    fn evalInstanceFieldInits(self: *Interpreter, fis: []const *Node, field_parent: ?*Environment) EvalError!void {
+        if (fis.len == 0) return;
+        const saved_env = self.env;
+        const saved_env_root = try self.pushTempEnvRoot(saved_env);
+        defer self.restoreTempEnvRoots(saved_env_root);
+        defer self.env = self.tempEnvRoot(saved_env_root, saved_env);
+        const parent_env = field_parent orelse saved_env;
+        const parent_env_root = try self.pushTempEnvRoot(parent_env);
+        defer self.restoreTempEnvRoots(parent_env_root);
+        for (fis) |fi| {
+            const field_env = try gc_mod.allocEnv(self.arena);
+            self.initEnvironment(field_env, self.tempEnvRoot(parent_env_root, parent_env), true);
+            self.env = field_env;
+            _ = try self.eval(fi);
         }
-        if (!objectHasOwn(o, key) and !o.isExtensible())
-            return self.throwError("TypeError", "Cannot define class field on a non-extensible object");
-        try self.setProp(o, key, field_value);
     }
 
     /// Pre-bind every identifier in a destructuring pattern to the TDZ sentinel.
@@ -5858,7 +5887,13 @@ pub const Interpreter = struct {
             record.unlockBindingsForRead(locked);
             if (owned) return null; // a real binding owns it
             if (record.with_object) |wo| {
-                if (try self.withHasBinding(wo, name)) return wo;
+                const env_root = try self.pushTempEnvRoot(e);
+                defer self.restoreTempEnvRoots(env_root);
+                if (try self.withHasBinding(wo, name)) {
+                    return self.tempEnvRoot(env_root, e).mutableBindingRecord().with_object.?;
+                }
+                env = self.tempEnvRoot(env_root, e).parent;
+                continue;
             }
             env = e.parent;
         }
@@ -5976,11 +6011,16 @@ pub const Interpreter = struct {
                 return false;
             }
             if (record.with_object) |object| {
+                const env_root = try self.pushTempEnvRoot(e);
+                defer self.restoreTempEnvRoots(env_root);
                 if (try self.withHasBinding(object, name)) {
-                    const deleted = try self.deleteOwn(object, name);
+                    const rooted_obj = self.tempEnvRoot(env_root, e).mutableBindingRecord().with_object.?;
+                    const deleted = try self.deleteOwn(rooted_obj, name);
                     if (!deleted and strict) return self.throwError("TypeError", "Unable to delete property.");
                     return deleted;
                 }
+                env = self.tempEnvRoot(env_root, e).parent;
+                continue;
             }
             env = e.parent;
         }
@@ -6027,68 +6067,79 @@ pub const Interpreter = struct {
     /// Register a `using`/`await using` resource on the current scope. Validates
     /// it has a [Symbol.dispose] / [Symbol.asyncDispose] method (null/undefined is
     /// a permitted no-op resource).
-    pub fn addDisposable(self: *Interpreter, initial_val: Value, is_async: bool) EvalError!void {
-        if (initial_val.isNull() or initial_val.isUndefined()) {
+    pub fn addDisposable(self: *Interpreter, val: Value, is_async: bool) EvalError!void {
+        if (val.isNull() or val.isUndefined()) {
             if (!is_async) return;
             const locked = self.env.lockBindingsForWrite(); // traceEnv reads disposables; serialize the append
             defer self.env.unlockBindingsForWrite(locked);
-            try self.env.disposables.append(self.env.bindingAllocator(), .{ .value = Value.undef(), .method = Value.undef(), .is_async = true, .await_result = true });
+            try self.env.disposables.append(self.env.bindingAllocator(), .{ .value = Value.undef(), .method = Value.undef(), .is_async = true, .await_result = false });
             return;
         }
-        if (!initial_val.isObject()) return self.throwError("TypeError", "a 'using' declaration value must be an object or null/undefined");
-        // The disposer lookups below can run user getters that relocate `val`.
-        const val_root = try self.pushTempRoot(initial_val);
+        if (!builtins.isRealObject(val)) return self.throwError("TypeError", "a 'using' declaration value must be an object or null/undefined");
+        const val_root = try self.pushTempRoot(val);
         defer self.restoreTempRoots(val_root);
         var method: Value = Value.undef();
         var await_result = false;
         if (is_async) {
-            if (self.wellKnownSymbolKey("asyncDispose")) |k| method = try self.getProperty(self.tempRoot(val_root, initial_val), k);
+            if (self.wellKnownSymbolKey("asyncDispose")) |k| method = try self.getProperty(self.tempRoot(val_root, val), k);
             await_result = !(method.isUndefined() or method.isNull());
             if (method.isUndefined() or method.isNull()) {
-                if (self.wellKnownSymbolKey("dispose")) |k| method = try self.getProperty(self.tempRoot(val_root, initial_val), k);
+                if (self.wellKnownSymbolKey("dispose")) |k| method = try self.getProperty(self.tempRoot(val_root, val), k);
             }
         } else if (self.wellKnownSymbolKey("dispose")) |k| {
-            method = try self.getProperty(self.tempRoot(val_root, initial_val), k);
+            method = try self.getProperty(self.tempRoot(val_root, val), k);
         }
-        if (!method.isCallable()) return self.throwError("TypeError", "a 'using' declaration value must have a [Symbol.dispose] method");
-        const val = self.tempRoot(val_root, initial_val);
-        self.env.barrierStoredValue(val);
-        self.env.barrierStoredValue(method);
+        const method_root = try self.pushTempRoot(method);
+        defer self.restoreTempRoots(method_root);
+        if (!self.tempRoot(method_root, method).isCallable()) return self.throwError("TypeError", "a 'using' declaration value must have a [Symbol.dispose] method");
+        const rooted_val = self.tempRoot(val_root, val);
+        const rooted_method = self.tempRoot(method_root, method);
+        self.env.barrierStoredValue(rooted_val);
+        self.env.barrierStoredValue(rooted_method);
         const locked = self.env.lockBindingsForWrite(); // traceEnv reads disposables; serialize the append
         defer self.env.unlockBindingsForWrite(locked);
-        try self.env.disposables.append(self.env.bindingAllocator(), .{ .value = val, .method = method, .is_async = is_async, .await_result = await_result });
+        try self.env.disposables.append(self.env.bindingAllocator(), .{ .value = rooted_val, .method = rooted_method, .is_async = is_async, .await_result = await_result });
     }
 
     /// Dispose a scope's `using` resources in reverse declaration order, threading
     /// `body_err` (the scope body's thrown value, if any). A disposal error
     /// becomes the pending completion, wrapping any earlier one in a
     /// SuppressedError. Returns the value to re-throw, or null on clean exit.
-    pub fn disposeScope(self: *Interpreter, initial_env: *Environment, body_err: ?Value) EvalError!?Value {
-        var env = initial_env;
-        var pending = body_err orelse env.dispose_pending;
-        env.dispose_pending = null;
-        const env_root = try self.pushTempEnvRoot(initial_env);
+    pub fn disposeScope(self: *Interpreter, env: *Environment, body_err: ?Value) EvalError!?Value {
+        const env_root = try self.pushTempEnvRoot(env);
         defer self.restoreTempEnvRoots(env_root);
-        const pending_root = try self.pushTempRoot(pending orelse Value.undef());
+        var has_pending = false;
+        var pending_val: Value = Value.undef();
+        if (body_err orelse env.dispose_pending) |p| {
+            has_pending = true;
+            pending_val = p;
+        }
+        env.dispose_pending = null;
+        env.dispose_needs_await = false;
+        env.dispose_has_awaited = false;
+        const pending_root = try self.pushTempRoot(pending_val);
         defer self.restoreTempRoots(pending_root);
-        var i = env.disposables.items.len;
+        var needs_await = false;
+        var has_awaited = false;
+        var i = self.tempEnvRoot(env_root, env).disposables.items.len;
         while (i > 0) {
             i -= 1;
-            const d = env.disposables.items[i];
-            if (pending) |prev| self.setTempRoot(pending_root, prev);
+            const d = self.tempEnvRoot(env_root, env).disposables.items[i];
             var dispose_err: ?Value = null;
             if (d.method.isUndefined()) {
-                if (d.is_async) {
-                    const tick = try promiseResolveAfterTick(self, Value.undef());
-                    _ = self.awaitValue(tick) catch |e| {
-                        if (e != error.Throw) return e;
-                        dispose_err = self.exception;
-                        self.exception = Value.undef();
-                    };
-                }
+                // ECMA-262 DisposeResources: nullish `await using` resources do
+                // not await individually; they only trigger one trailing
+                // Await(undefined) if no other async resource awaited.
+                if (d.is_async and !has_awaited) needs_await = true;
             } else if (self.callValueWithThis(d.method, &.{}, d.value)) |rv| {
                 if (d.is_async) {
-                    _ = self.awaitValue(rv) catch |e| {
+                    has_awaited = true;
+                    needs_await = false;
+                    // For `await using` falling back to `[Symbol.dispose]`,
+                    // ECMA-262 CreateDisposableResource discards `rv` and awaits
+                    // `undefined`, not `rv`.
+                    const to_await = if (d.await_result) rv else Value.undef();
+                    _ = self.awaitValue(to_await) catch |e| {
                         if (e != error.Throw) return e;
                         dispose_err = self.exception;
                         self.exception = Value.undef();
@@ -6099,80 +6150,148 @@ pub const Interpreter = struct {
                 dispose_err = self.exception;
                 self.exception = Value.undef();
             }
-            // The disposer ran user code, which may have relocated both.
-            env = self.tempEnvRoot(env_root, env);
-            if (pending) |prev| pending = self.tempRoot(pending_root, prev);
             if (dispose_err) |this_err| {
-                pending = if (pending) |prev|
-                    (self.makeErrorWithArgs("SuppressedError", &.{ this_err, prev }) catch this_err)
-                else
-                    this_err;
+                const err_root = try self.pushTempRoot(this_err);
+                defer self.restoreTempRoots(err_root);
+                if (has_pending) {
+                    const prev = self.tempRoot(pending_root, pending_val);
+                    const cur_err = self.tempRoot(err_root, this_err);
+                    const wrapped = self.makeErrorWithArgs("SuppressedError", &.{ cur_err, prev }) catch self.tempRoot(err_root, this_err);
+                    pending_val = wrapped;
+                    self.setTempRoot(pending_root, wrapped);
+                } else {
+                    has_pending = true;
+                    pending_val = this_err;
+                    self.setTempRoot(pending_root, this_err);
+                }
             }
         }
-        if (env.bindings_allocator != null) {
-            env.disposables.deinit(env.bindingAllocator());
-            env.disposables = .empty;
-        } else {
-            env.disposables.clearRetainingCapacity();
+        if (needs_await and !has_awaited) {
+            const tick = try promiseResolveAfterTick(self, Value.undef());
+            _ = self.awaitValue(tick) catch |e| {
+                if (e != error.Throw) return e;
+                const this_err = self.exception;
+                self.exception = Value.undef();
+                const err_root = try self.pushTempRoot(this_err);
+                defer self.restoreTempRoots(err_root);
+                if (has_pending) {
+                    const prev = self.tempRoot(pending_root, pending_val);
+                    const cur_err = self.tempRoot(err_root, this_err);
+                    const wrapped = self.makeErrorWithArgs("SuppressedError", &.{ cur_err, prev }) catch self.tempRoot(err_root, this_err);
+                    pending_val = wrapped;
+                    self.setTempRoot(pending_root, wrapped);
+                } else {
+                    has_pending = true;
+                    pending_val = this_err;
+                    self.setTempRoot(pending_root, this_err);
+                }
+            };
         }
-        return pending;
+        const cur_env = self.tempEnvRoot(env_root, env);
+        if (cur_env.bindings_allocator != null) {
+            cur_env.disposables.deinit(cur_env.bindingAllocator());
+            cur_env.disposables = .empty;
+        } else {
+            cur_env.disposables.clearRetainingCapacity();
+        }
+        return if (has_pending) self.tempRoot(pending_root, pending_val) else null;
     }
 
-    pub fn disposeScopeAsyncStep(self: *Interpreter, initial_env: *Environment) EvalError!?Value {
-        var env = initial_env;
-        var pending: ?Value = env.dispose_pending;
-        env.dispose_pending = null;
-        const env_root = try self.pushTempEnvRoot(initial_env);
+    pub fn disposeScopeAsyncStep(self: *Interpreter, env: *Environment) EvalError!?Value {
+        const env_root = try self.pushTempEnvRoot(env);
         defer self.restoreTempEnvRoots(env_root);
-        const pending_root = try self.pushTempRoot(pending orelse Value.undef());
+        var has_pending = false;
+        var pending_val: Value = Value.undef();
+        if (env.dispose_pending) |p| {
+            has_pending = true;
+            pending_val = p;
+        }
+        env.dispose_pending = null;
+        const pending_root = try self.pushTempRoot(pending_val);
         defer self.restoreTempRoots(pending_root);
-        while (env.disposables.items.len > 0) {
-            const idx = env.disposables.items.len - 1;
-            const d = env.disposables.items[idx];
-            env.disposables.shrinkRetainingCapacity(idx);
-            if (pending) |prev| self.setTempRoot(pending_root, prev);
+        while (self.tempEnvRoot(env_root, env).disposables.items.len > 0) {
+            const cur_env = self.tempEnvRoot(env_root, env);
+            const idx = cur_env.disposables.items.len - 1;
+            const d = cur_env.disposables.items[idx];
+            cur_env.disposables.shrinkRetainingCapacity(idx);
             var dispose_err: ?Value = null;
             // The caller awaits the returned value and resumes with another
             // step; the error accumulated so far must already be back on the
             // record, or a body throw seeded before an async resource is lost.
             if (d.method.isUndefined()) {
-                if (d.is_async and d.await_result) {
-                    env.dispose_pending = pending;
-                    return Value.undef();
-                }
+                if (d.is_async and !cur_env.dispose_has_awaited) cur_env.dispose_needs_await = true;
+                continue;
             } else if (self.callValueWithThis(d.method, &.{}, d.value)) |rv| {
-                if (d.is_async and d.await_result) {
-                    env = self.tempEnvRoot(env_root, env);
-                    env.dispose_pending = if (pending) |prev| self.tempRoot(pending_root, prev) else null;
-                    return rv;
+                const post_env = self.tempEnvRoot(env_root, env);
+                if (d.is_async) {
+                    post_env.dispose_has_awaited = true;
+                    post_env.dispose_needs_await = false;
+                    if (has_pending) {
+                        const p = self.tempRoot(pending_root, pending_val);
+                        post_env.barrierStoredValue(p);
+                        post_env.dispose_pending = p;
+                    } else {
+                        post_env.dispose_pending = null;
+                    }
+                    // For `await using` falling back to `[Symbol.dispose]`,
+                    // discard `rv` and yield `undefined` to Await(undefined).
+                    return if (d.await_result) rv else Value.undef();
                 }
             } else |e| {
                 if (e != error.Throw) return e;
                 dispose_err = self.exception;
                 self.exception = Value.undef();
             }
-            // The disposer ran user code, which may have relocated both.
-            env = self.tempEnvRoot(env_root, env);
-            if (pending) |prev| pending = self.tempRoot(pending_root, prev);
             if (dispose_err) |this_err| {
-                pending = if (pending) |prev|
-                    (self.makeErrorWithArgs("SuppressedError", &.{ this_err, prev }) catch this_err)
-                else
-                    this_err;
+                const err_root = try self.pushTempRoot(this_err);
+                defer self.restoreTempRoots(err_root);
+                if (has_pending) {
+                    const prev = self.tempRoot(pending_root, pending_val);
+                    const cur_err = self.tempRoot(err_root, this_err);
+                    const wrapped = self.makeErrorWithArgs("SuppressedError", &.{ cur_err, prev }) catch self.tempRoot(err_root, this_err);
+                    pending_val = wrapped;
+                    self.setTempRoot(pending_root, wrapped);
+                } else {
+                    has_pending = true;
+                    pending_val = this_err;
+                    self.setTempRoot(pending_root, this_err);
+                }
             }
-            env.dispose_pending = pending;
+            const post_env = self.tempEnvRoot(env_root, env);
+            if (has_pending) {
+                const p = self.tempRoot(pending_root, pending_val);
+                post_env.barrierStoredValue(p);
+                post_env.dispose_pending = p;
+            } else {
+                post_env.dispose_pending = null;
+            }
         }
+        const final_env = self.tempEnvRoot(env_root, env);
+        if (final_env.dispose_needs_await and !final_env.dispose_has_awaited) {
+            final_env.dispose_has_awaited = true;
+            final_env.dispose_needs_await = false;
+            if (has_pending) {
+                const p = self.tempRoot(pending_root, pending_val);
+                final_env.barrierStoredValue(p);
+                final_env.dispose_pending = p;
+            } else {
+                final_env.dispose_pending = null;
+            }
+            return Value.undef();
+        }
+        final_env.dispose_needs_await = false;
+        final_env.dispose_has_awaited = false;
         clear: {
-            if (env.bindings_allocator != null) {
-                env.disposables.deinit(env.bindingAllocator());
-                env.disposables = .empty;
+            if (final_env.bindings_allocator != null) {
+                final_env.disposables.deinit(final_env.bindingAllocator());
+                final_env.disposables = .empty;
                 break :clear;
             }
-            env.disposables.clearRetainingCapacity();
+            final_env.disposables.clearRetainingCapacity();
         }
-        if (pending) |err| {
-            env.dispose_pending = null;
-            self.exception = err;
+        if (has_pending) {
+            final_env.dispose_pending = null;
+            self.exception = self.tempRoot(pending_root, pending_val);
             return error.Throw;
         }
         return null;
@@ -6515,7 +6634,7 @@ pub const Interpreter = struct {
     }
 
     /// The frame as the host wants it reported, or null when it hides it.
-    fn mappedStackFrame(self: *Interpreter, frame: value.ErrorStackFrame) ?value.ErrorStackFrame {
+    pub fn mappedStackFrame(self: *Interpreter, frame: value.ErrorStackFrame) ?value.ErrorStackFrame {
         const mapper = self.stack_frame_mapper orelse return frame;
         // Nothing is known about the outermost host call but that there was one.
         if (frame.line_zero_based < 0)
@@ -6532,18 +6651,42 @@ pub const Interpreter = struct {
         return mapped;
     }
 
+    /// The frame a capture starts below, found by identity or, for the resumed
+    /// body of a generator or async function, by name.
+    pub const StackCaller = struct {
+        identity: usize,
+        name: []const u8,
+
+        fn isCalledBy(self: StackCaller, frame: *const StackTraceCallFrame) bool {
+            if (self.identity != 0 and frame.function_identity == self.identity) return true;
+            return self.name.len > 0 and std.mem.eql(u8, self.name, frame.function_name);
+        }
+    };
+
     fn captureErrorStack(self: *Interpreter, obj: *value.Object) EvalError!void {
+        return self.captureErrorStackBelow(obj, null);
+    }
+
+    /// Give `obj` the frames of the running code, or only those below the newest
+    /// call of `caller`: none when it is not running.
+    pub fn captureErrorStackBelow(self: *Interpreter, obj: *value.Object, caller: ?StackCaller) EvalError!void {
         self.resolveStackTraceLocations();
         // The walk only needs scratch: the object copies the frames it keeps.
         const scratch = gc_mod.temporaryAllocator(self.arena);
         var frames: std.ArrayListUnmanaged(value.ErrorStackFrame) = .empty;
         defer frames.deinit(scratch);
         var current = self.stack_trace_call_frame;
+        if (caller) |wanted| {
+            while (current) |frame| {
+                current = frame.caller;
+                if (wanted.isCalledBy(frame)) break;
+            }
+        }
         while (current) |frame| : (current = frame.caller) {
             try appendErrorStackFrame(scratch, &frames, frame);
             if (frames.items.len == std.math.maxInt(u8)) break;
         }
-        if (frames.items.len == 0) {
+        if (frames.items.len == 0 and caller == null) {
             var global_frame = StackTraceCallFrame{
                 .code_type = if (self.call_state.cur_module.len > 0) .module else .global,
                 .location = self.debug_current_location,
@@ -6797,6 +6940,20 @@ pub const Interpreter = struct {
         }
     }
 
+    fn initializedThis(self: *Interpreter) EvalError!Value {
+        if (self.this_cell) |cell| {
+            if (!cell.isInitialized())
+                return self.throwError("ReferenceError", "'super()' must be called in derived constructor before accessing |this| or returning non-object.");
+            const bound = cell.value();
+            self.this_value = bound;
+            self.this_initialized = true;
+            return bound;
+        }
+        if (!self.this_initialized)
+            return self.throwError("ReferenceError", "'super()' must be called in derived constructor before accessing |this| or returning non-object.");
+        return self.this_value;
+    }
+
     pub fn eval(self: *Interpreter, node: *const Node) EvalError!Value {
         self.gc_untracked_frames += 1;
         defer self.gc_untracked_frames -= 1;
@@ -6843,7 +7000,7 @@ pub const Interpreter = struct {
                 // SuperReference. So `delete super[{toString(){throw}}]` yields the
                 // ReferenceError, not the toString error.
                 if (target.* == .super_member) {
-                    if (!self.this_initialized) return self.throwError("ReferenceError", "'super()' must be called in derived constructor before accessing |this| or returning non-object.");
+                    _ = try self.initializedThis();
                     if (target.super_member.computed) |c| _ = try self.eval(c);
                     return self.throwError("ReferenceError", "Cannot delete a super property");
                 }
@@ -7005,7 +7162,10 @@ pub const Interpreter = struct {
                             .nullish => !(old.isNull() or old.isUndefined()),
                         };
                         if (short) break :blk old;
-                        const rhs = try self.eval(la.value);
+                        const rhs = if (!la.target_parenthesized)
+                            try self.evalNamed(la.value, name)
+                        else
+                            try self.eval(la.value);
                         const result_root = try self.pushTempRoot(rhs);
                         defer self.restoreTempRoots(result_root);
                         try self.storeCapturedBindingReference(
@@ -7040,9 +7200,13 @@ pub const Interpreter = struct {
                 if (fnode.has_name_binding and !fnode.is_arrow) {
                     const fenv = try gc_mod.allocEnv(self.arena);
                     self.initEnvironment(fenv, self.env, false);
-                    const fv = try self.makeFunction(fnode, fenv);
-                    try fenv.putFnName(fnode.name, fv);
-                    break :blk fv;
+                    const fenv_root = try self.pushTempEnvRoot(fenv);
+                    defer self.restoreTempEnvRoots(fenv_root);
+                    const fv = try self.makeFunction(fnode, self.tempEnvRoot(fenv_root, fenv));
+                    const fv_root = try self.pushTempRoot(fv);
+                    defer self.restoreTempRoots(fv_root);
+                    try self.tempEnvRoot(fenv_root, fenv).putFnName(fnode.name, self.tempRoot(fv_root, fv));
+                    break :blk self.tempRoot(fv_root, fv);
                 }
                 break :blk try self.makeFunction(fnode, self.env);
             },
@@ -7128,8 +7292,10 @@ pub const Interpreter = struct {
                 if (self.this_value.isObject())
                     for (bns) |bn| try self.addPrivateMethodOrAccessorChecked(self.this_value.asObj(), self.call_state.home_object, bn);
                 const fis = self.call_state.pending_field_inits;
+                const fenv = self.call_state.pending_field_env;
                 self.call_state.pending_field_inits = &.{};
-                for (fis) |fi| _ = try self.eval(fi);
+                self.call_state.pending_field_env = null;
+                try self.evalInstanceFieldInits(fis, fenv);
                 // SuperCall evaluates to the new `this` (BindThisValue's result),
                 // so `value = super()` observes the bound object.
                 break :blk self.this_value;
@@ -7139,14 +7305,23 @@ pub const Interpreter = struct {
                 // GetThisBinding (SuperProperty step 2) precedes evaluating the
                 // property key (step 3): in a derived constructor before `super()`,
                 // `super[expr]` / `super.x` is a ReferenceError and `expr` never runs.
-                if (!self.this_initialized) return self.throwError("ReferenceError", "'super()' must be called in derived constructor before accessing |this| or returning non-object.");
+                const this_val = try self.initializedThis();
+                const home_root = try self.pushTempRoot(Value.obj(home));
+                defer self.restoreTempRoots(home_root);
+                const this_root = try self.pushTempRoot(this_val);
+                defer self.restoreTempRoots(this_root);
                 const key_val: ?Value = if (m.computed) |ce| try self.eval(ce) else null;
-                // Computed SuperProperty evaluates the key expression before
-                // MakeSuperPropertyReference checks the current super base, but
-                // ToPropertyKey is deferred until GetValue below.
-                const parent = home.protoAtomic() orelse return self.throwError("TypeError", "null is not an object");
-                const key = if (key_val) |kv| try self.keyOf(kv) else m.property;
-                break :blk try self.getPropertyWithReceiver(Value.obj(parent), key, self.this_value);
+                var key_scratch = self.stringScratch();
+                defer key_scratch.deinit();
+                const key: []const u8 = if (key_val) |kv|
+                    try key_scratch.allocator().dupe(u8, try self.keyOfIn(key_scratch.allocator(), kv))
+                else
+                    m.property;
+                // Read GetSuperBase (home.[[Prototype]]) AFTER ToPropertyKey per
+                // ECMA-262 13.3.7.1 / MakeSuperPropertyReference + GetValue.
+                const cur_home = self.tempRoot(home_root, Value.obj(home)).asObj();
+                const parent = cur_home.protoAtomic() orelse return self.throwError("TypeError", "null is not an object");
+                break :blk try self.getPropertyWithReceiver(Value.obj(parent), key, self.tempRoot(this_root, this_val));
             },
 
             .call => |c| try self.evalCall(c.callee, c.args, c.optional, .{ .source = .{ .text = c.source, .callee_len = c.callee_len } }, false),
@@ -7156,20 +7331,25 @@ pub const Interpreter = struct {
                 const obj = try self.eval(m.object);
                 if (m.optional and (obj.isNull() or obj.isUndefined())) return error.OptShortCircuit;
                 if (m.computed) |ce| {
+                    const obj_root = try self.pushTempRoot(obj);
+                    defer self.restoreTempRoots(obj_root);
                     // Spec order: GetValue of the key expression first (its side
                     // effects run), THEN the null/undefined base check, THEN
                     // ToPropertyKey — so `base[prop()]` with a throwing `prop()`
                     // surfaces that throw, while `null[obj]` is a TypeError before
                     // the key's `toString` is ever called.
                     const kv = try self.eval(ce);
-                    if (obj.isNull() or obj.isUndefined())
-                        return throwNotAnObject(self, obj, .{ .source = m.source });
+                    const cur_obj = self.tempRoot(obj_root, obj);
+                    if (cur_obj.isNull() or cur_obj.isUndefined())
+                        return throwNotAnObject(self, cur_obj, .{ .source = m.source });
                     var fast_key_buf: [24]u8 = undefined;
+                    var key_scratch = self.stringScratch();
+                    defer key_scratch.deinit();
                     const key = if (fastNumericIndex(kv)) |idx|
                         std.fmt.bufPrint(&fast_key_buf, "{d}", .{idx}) catch unreachable
                     else
-                        try self.keyOf(kv);
-                    break :blk try self.getPropertyAtSite(obj, key, .{ .source = m.source });
+                        try key_scratch.allocator().dupe(u8, try self.keyOfIn(key_scratch.allocator(), kv));
+                    break :blk try self.getPropertyAtSite(self.tempRoot(obj_root, obj), key, .{ .source = m.source });
                 }
                 if (obj.isNull() or obj.isUndefined()) {
                     return throwNotAnObject(self, obj, .{ .source = m.source });
@@ -7196,8 +7376,9 @@ pub const Interpreter = struct {
                 // whose initializer seals `this` (`#g = (preventExtensions(this),
                 // …)`) makes its own add throw, and a field cannot reference itself.
                 const fv = try self.eval(d.value);
-                if (self.this_value.isObject())
-                    try self.initializePrivateClassField(self.this_value.asObj(), d.name, fv);
+                if (!builtins.isRealObject(self.this_value))
+                    return self.throwError("TypeError", "Class field receiver is not an object");
+                try self.initializePrivateClassField(self.this_value.asObj(), d.name, fv);
                 break :blk Value.undef();
             },
             .object_lit => |props| try self.evalObjectLit(props),
@@ -7251,14 +7432,28 @@ pub const Interpreter = struct {
                     // `delete` removed (a sloppy eval's deletable var).
                 } else if (d.kind == .@"const") {
                     try self.checkRestrictedGlobalLexical(d.name);
-                    try self.env.putConst(d.name, v);
+                    if (d.dispose != 0) {
+                        // ECMA-262 Explicit Resource Management: AddDisposableResource
+                        // runs BEFORE InitializeReferencedBinding so a [Symbol.dispose]
+                        // getter accessing the declared name observes TDZ.
+                        const v_root = try self.pushTempRoot(v);
+                        defer self.restoreTempRoots(v_root);
+                        try self.addDisposable(v, d.dispose == 2);
+                        try self.env.putConst(d.name, self.tempRoot(v_root, v));
+                    } else {
+                        try self.env.putConst(d.name, v);
+                    }
                 } else {
                     try self.checkRestrictedGlobalLexical(d.name);
-                    try self.env.put(d.name, v);
+                    if (d.dispose != 0) {
+                        const v_root = try self.pushTempRoot(v);
+                        defer self.restoreTempRoots(v_root);
+                        try self.addDisposable(v, d.dispose == 2);
+                        try self.env.put(d.name, self.tempRoot(v_root, v));
+                    } else {
+                        try self.env.put(d.name, v);
+                    }
                 }
-                // A `using`/`await using` binding registers its resource for
-                // disposal when the enclosing scope exits.
-                if (d.dispose != 0) try self.addDisposable(v, d.dispose == 2);
                 break :blk Value.undef();
             },
 
@@ -7376,11 +7571,13 @@ pub const Interpreter = struct {
                     self.labels_consumed = saved_labels_consumed;
                 }
                 const result = try self.eval(l.body);
+                const body_empty = self.stmtCompletionEmpty(l.body);
                 // A labeled break that reached here (e.g. on a labeled block) is consumed.
                 if (self.signal == .brk and labelEq(self.signal_label, l.label)) {
                     self.signal = .none;
                     self.signal_label = null;
                 }
+                self.completion_empty = body_empty;
                 break :blk result;
             },
 
@@ -7412,13 +7609,15 @@ pub const Interpreter = struct {
                 // The binding object is ToObject(expr): a primitive is boxed,
                 // null/undefined throw — only those throw, not every non-object.
                 const obj = try self.toObject(try self.eval(w.obj));
+                const obj_root = try self.pushTempRoot(Value.obj(obj));
+                defer self.restoreTempRoots(obj_root);
                 // Push an object Environment Record onto the lexical chain. A
                 // function defined in the body captures it via its closure, and a
                 // binding declared inside the body shadows it — both fall out of
                 // the chain position automatically.
                 const wenv = try gc_mod.allocEnv(self.arena);
                 self.initEnvironment(wenv, self.env, false);
-                wenv.with_object = obj;
+                wenv.with_object = self.tempRoot(obj_root, Value.obj(obj)).asObj();
                 const saved_env = self.env;
                 const saved_env_root = try self.pushTempEnvRoot(saved_env);
                 defer self.restoreTempEnvRoots(saved_env_root);
@@ -7430,12 +7629,15 @@ pub const Interpreter = struct {
             .do_while_stmt => |s| blk: {
                 const my_labels = self.takeLabels();
                 var last: Value = Value.undef();
+                const last_root = try self.pushTempRoot(last);
+                defer self.restoreTempRoots(last_root);
                 while (true) {
                     last = try self.eval(s.body);
+                    self.setTempRoot(last_root, last);
                     if (self.loopSignal(my_labels)) |stop| if (stop) break;
                     if (!(try self.eval(s.cond)).toBoolean()) break;
                 }
-                break :blk last;
+                break :blk self.tempRoot(last_root, last);
             },
             .for_stmt => |f| try self.evalFor(f.init, f.cond, f.update, f.body),
             .switch_stmt => |s| try self.evalSwitch(s.disc, s.cases),
@@ -7675,6 +7877,8 @@ pub const Interpreter = struct {
             iter = try self.eval(iterable);
         }
         var last: Value = Value.undef();
+        const last_root = try self.pushTempRoot(last);
+        defer self.restoreTempRoots(last_root);
         if (is_of) {
             // Generic iterator protocol: obtain the iterator (generators are
             // their own; arrays/strings get an index cursor; a user object's
@@ -7690,7 +7894,7 @@ pub const Interpreter = struct {
             // GetIterator reads the iterator's `next` method exactly ONCE (it
             // becomes the Iterator Record's [[NextMethod]]); IteratorNext reuses
             // it. A `next` accessor must therefore not be re-read per iteration.
-            const next_method = if (sync_record) |record| record.next_method else try self.getProperty(iter_obj, "next");
+            const next_method = if (sync_record) |record| record.next_method else try self.getProperty(self.tempRoot(iter_root, iter_obj), "next");
             const next_root = try self.pushTempRoot(next_method);
             defer self.restoreTempRoots(next_root);
             var ienv: IterEnvState = .{};
@@ -7700,13 +7904,13 @@ pub const Interpreter = struct {
                 const res0 = try self.callValueWithThis(self.tempRoot(next_root, next_method), &.{}, self.tempRoot(iter_root, iter_obj));
                 const res0_root = try self.pushTempRoot(res0);
                 defer self.restoreTempRoots(res0_root);
-                const res = if (is_await) try self.awaitValue(res0) else res0;
+                const res = if (is_await) try self.awaitValue(self.tempRoot(res0_root, res0)) else res0;
                 const res_root = try self.pushTempRoot(res);
                 defer self.restoreTempRoots(res_root);
                 // IteratorNext: the result of `next()` must be an Object (a Symbol
                 // or BigInt is object-tagged here but is not an Object per Type()).
-                if (!builtins.isRealObject(res)) return self.throwError("TypeError", "Iterator result interface is not an object");
-                if ((try self.getProperty(res, "done")).toBoolean()) break; // exhausted — no close
+                if (!builtins.isRealObject(self.tempRoot(res_root, res))) return self.throwError("TypeError", "Iterator result interface is not an object");
+                if ((try self.getProperty(self.tempRoot(res_root, res), "done")).toBoolean()) break; // exhausted — no close
                 const saved_env = self.tempEnvRoot(outer_env_root, outer_env);
                 defer self.env = self.tempEnvRoot(outer_env_root, outer_env);
                 // The per-iteration env also holds a `for (using x of …)` resource,
@@ -7730,14 +7934,17 @@ pub const Interpreter = struct {
                 const next_value = try self.getProperty(self.tempRoot(res_root, res), "value");
                 const next_value_root = try self.pushTempRoot(next_value);
                 defer self.restoreTempRoots(next_value_root);
-                self.bindLoopTarget(decl_kind, target, next_value, .for_of) catch |e| {
-                    if (is_await) self.asyncIteratorCloseKeepingThrow(self.tempRoot(iter_root, iter_obj)) else self.iteratorCloseKeepingThrow(self.tempRoot(iter_root, iter_obj));
+                // `for (using/await using x of …)`: ECMA-262 registers the
+                // resource BEFORE InitializeReferencedBinding so a dispose
+                // getter reading `x` observes TDZ.
+                if (dispose != 0) self.addDisposable(self.tempRoot(next_value_root, next_value), dispose == 2) catch |e| {
+                    const cur_iter = self.tempRoot(iter_root, iter_obj);
+                    if (is_await) self.asyncIteratorCloseKeepingThrow(cur_iter) else self.iteratorCloseKeepingThrow(cur_iter);
                     return e;
                 };
-                // `for (using/await using x of …)`: register the bound resource for
-                // disposal at the end of this iteration.
-                if (dispose != 0) self.addDisposable(self.tempRoot(next_value_root, next_value), dispose == 2) catch |e| {
-                    if (is_await) self.asyncIteratorCloseKeepingThrow(self.tempRoot(iter_root, iter_obj)) else self.iteratorCloseKeepingThrow(self.tempRoot(iter_root, iter_obj));
+                self.bindLoopTarget(decl_kind, target, self.tempRoot(next_value_root, next_value), .for_of) catch |e| {
+                    const cur_iter = self.tempRoot(iter_root, iter_obj);
+                    if (is_await) self.asyncIteratorCloseKeepingThrow(cur_iter) else self.iteratorCloseKeepingThrow(cur_iter);
                     return e;
                 };
                 // A throw in the body closes the iterator before propagating. On a
@@ -7748,18 +7955,25 @@ pub const Interpreter = struct {
                     if (e == error.Throw) if (iter_env) |ie_fallback| if (self.tempEnvRoot(iter_env_root.?, ie_fallback).disposables.items.len > 0) {
                         const ie = self.tempEnvRoot(iter_env_root.?, ie_fallback);
                         const body_err = self.exception;
-                        if (self.disposeScope(ie, body_err) catch null) |de| self.exception = de;
+                        const de_opt = self.disposeScope(ie, body_err) catch |de_err| blk: {
+                            if (de_err != error.Throw) return de_err;
+                            break :blk null;
+                        };
+                        if (de_opt) |de| self.exception = de;
                     };
-                    if (is_await) self.asyncIteratorCloseKeepingThrow(self.tempRoot(iter_root, iter_obj)) else self.iteratorCloseKeepingThrow(self.tempRoot(iter_root, iter_obj));
+                    const cur_iter = self.tempRoot(iter_root, iter_obj);
+                    if (is_await) self.asyncIteratorCloseKeepingThrow(cur_iter) else self.iteratorCloseKeepingThrow(cur_iter);
                     return e;
                 };
+                self.setTempRoot(last_root, last);
                 // DisposeResources at the end of a normal iteration; a disposal error
                 // is a throw completion that also closes the iterator.
                 if (iter_env) |ie_fallback| if (self.tempEnvRoot(iter_env_root.?, ie_fallback).disposables.items.len > 0) {
                     const ie = self.tempEnvRoot(iter_env_root.?, ie_fallback);
                     if (try self.disposeScope(ie, null)) |de| {
                         self.exception = de;
-                        if (is_await) self.asyncIteratorCloseKeepingThrow(self.tempRoot(iter_root, iter_obj)) else self.iteratorCloseKeepingThrow(self.tempRoot(iter_root, iter_obj));
+                        const cur_iter = self.tempRoot(iter_root, iter_obj);
+                        if (is_await) self.asyncIteratorCloseKeepingThrow(cur_iter) else self.iteratorCloseKeepingThrow(cur_iter);
                         return error.Throw;
                     }
                 };
@@ -7774,12 +7988,14 @@ pub const Interpreter = struct {
                     const sr_root = try self.pushTempRoot(sr);
                     defer self.restoreTempRoots(sr_root);
                     self.signal = .none;
-                    if (is_await) try self.asyncIteratorClose(self.tempRoot(iter_root, iter_obj)) else try self.iteratorClose(self.tempRoot(iter_root, iter_obj));
+                    const cur_iter = self.tempRoot(iter_root, iter_obj);
+                    if (is_await) try self.asyncIteratorClose(cur_iter) else try self.iteratorClose(cur_iter);
                     self.signal = ss;
                     self.ret_value = self.tempRoot(sr_root, sr);
                     break;
                 };
             }
+            last = self.tempRoot(last_root, last);
         } else {
             // for-in: enumerate keys (skip null/undefined per spec, ToObject any
             // other primitive — e.g. a string's character indices).
@@ -7808,10 +8024,12 @@ pub const Interpreter = struct {
                         if (lexical) self.env = try self.iterBindingEnv(&ienv, saved_env, true);
                         try self.bindLoopTarget(decl_kind, target, try Value.strAlloc(self.arena, value.decodeStringKey(k)), .for_in);
                         last = try self.eval(body);
+                        self.setTempRoot(last_root, last);
                         if (self.loopSignal(my_labels)) |stop| if (stop) break;
                     }
                 },
             }
+            last = self.tempRoot(last_root, last);
         }
         return last;
     }
@@ -7927,21 +8145,30 @@ pub const Interpreter = struct {
         const scratch = self.scratch_allocator orelse result;
         var visited: SecureStringMembership = .{};
         defer visited.deinit(scratch);
-        var cur: ?*value.Object = start;
-        while (cur) |object| {
-            for (try self.objectOwnKeysInto(object, result)) |key| {
+        const roots = self.gc_temp_roots.items.len;
+        defer self.restoreTempRoots(roots);
+        var current = Value.obj(start);
+        const current_root = try self.pushTempRoot(current);
+        while (self.tempRoot(current_root, current).isObject()) {
+            var object = self.tempRoot(current_root, current).asObj();
+            const own_keys = try self.objectOwnKeysInto(object, result);
+            for (own_keys) |key| {
+                object = self.tempRoot(current_root, current).asObj();
                 if (value.isRealSymbolKey(key) or value.isHiddenInternalKey(key) or value.isPrivateKey(key)) continue;
                 if (try visited.getOrPutSecure(self, scratch, key)) continue;
                 const enumerable = if (moduleNsOf(object) != null) blk: {
                     const desc = try moduleNsDesc(self, object, key);
                     break :blk desc.isObject() and if (desc.asObj().getOwn("enumerable")) |entry| entry.toBoolean() else false;
                 } else if (object.proxyHandler() != null or object.proxy_revoked) blk: {
-                    const desc = try builtins.objectGetOwnPropertyDescriptor(@ptrCast(self), Value.undef(), &.{ Value.obj(object), try self.keyToValue(key) });
+                    const key_val = try self.keyToValue(key);
+                    const desc = try builtins.objectGetOwnPropertyDescriptor(@ptrCast(self), Value.undef(), &.{ self.tempRoot(current_root, current), key_val });
                     break :blk desc.isObject() and if (desc.asObj().getOwn("enumerable")) |entry| entry.toBoolean() else false;
                 } else try self.enumerableOwnPropertyResult(object, key);
                 if (enumerable) try out.append(result, try result.dupe(u8, key));
             }
-            cur = object.protoAtomic();
+            const next_proto = self.tempRoot(current_root, current).asObj().protoAtomic();
+            current = if (next_proto) |p| Value.obj(p) else Value.nul();
+            self.setTempRoot(current_root, current);
         }
         snapshot.items = out.items;
         return snapshot;
@@ -8002,6 +8229,8 @@ pub const Interpreter = struct {
         // in any case is block-scoped to the switch (and case-test expressions
         // evaluate within it).
         const disc = try self.eval(disc_node);
+        const disc_root = try self.pushTempRoot(disc);
+        defer self.restoreTempRoots(disc_root);
         // The CaseBlock is its own lexical environment only if some case declares a
         // block-scoped binding (let/const/class/function/using). When none does,
         // the cases run in the enclosing scope with no per-switch env allocation
@@ -8047,7 +8276,8 @@ pub const Interpreter = struct {
         var start: ?usize = null;
         for (cases, 0..) |c, i| {
             if (c.@"test") |t| {
-                if (value.strictEquals(disc, try self.eval(t))) {
+                const test_val = try self.eval(t);
+                if (value.strictEquals(self.tempRoot(disc_root, disc), test_val)) {
                     start = i;
                     break;
                 }
@@ -8062,48 +8292,77 @@ pub const Interpreter = struct {
             }
         }
         var last: Value = Value.undef();
+        const last_root = try self.pushTempRoot(last);
+        defer self.restoreTempRoots(last_root);
+        var body_err: ?Value = null;
+        var body_err_root: ?usize = null;
+        defer if (body_err_root) |root| self.restoreTempRoots(root);
         if (start) |si| {
             var i = si;
             outer: while (i < cases.len) : (i += 1) {
                 for (cases[i].body) |stmt| {
                     if (try self.evalHoistedFunctionDecl(stmt)) continue; // lexical function was hoisted above; Annex B update runs now
-                    const r = try self.eval(stmt);
+                    const r = self.eval(stmt) catch |err| {
+                        if (err == error.Throw and block_env != null and
+                            self.tempEnvRoot(block_env_root.?, block_env.?).disposables.items.len != 0)
+                        {
+                            body_err = self.exception;
+                            self.exception = Value.undef();
+                            body_err_root = try self.pushTempRoot(body_err.?);
+                            break :outer;
+                        }
+                        return err;
+                    };
                     if (self.signal != .none) {
                         // UpdateEmpty: a raw break/continue is empty (keep `last`);
                         // a compound statement carries its own folded value.
-                        if (!abruptCompletionEmpty(stmt)) last = r;
+                        if (!abruptCompletionEmpty(stmt)) {
+                            last = r;
+                            self.setTempRoot(last_root, last);
+                        }
                         break :outer;
                     }
                     // UpdateEmpty: an empty statement completion (declarations,
                     // empty statement/block) does not replace the case block's value.
-                    if (!self.stmtCompletionEmpty(stmt)) last = r;
+                    if (!self.stmtCompletionEmpty(stmt)) {
+                        last = r;
+                        self.setTempRoot(last_root, last);
+                    }
                 }
             }
             // An unlabeled `break` exits the switch; a labeled one targets an
             // enclosing loop and must keep propagating.
-            if (self.signal == .brk and self.signal_label == null) self.signal = .none;
+            if (body_err == null and self.signal == .brk and self.signal_label == null) self.signal = .none;
         }
         if (block_env) |be_fallback| if (self.tempEnvRoot(block_env_root.?, be_fallback).disposables.items.len != 0) {
             const be = self.tempEnvRoot(block_env_root.?, be_fallback);
-            if (try self.disposeScope(be, null)) |err| {
+            const pending_err = if (body_err) |err_val| self.tempRoot(body_err_root.?, err_val) else null;
+            if (try self.disposeScope(be, pending_err)) |err| {
                 self.exception = err;
                 return error.Throw;
             }
         };
+        if (body_err) |err_val| {
+            self.exception = self.tempRoot(body_err_root.?, err_val);
+            return error.Throw;
+        }
         // CaseBlockEvaluation returns NormalCompletion(undefined) when no case
         // statement produced a value — a concrete value, never an empty completion.
         self.completion_empty = false;
-        return last;
+        return self.tempRoot(last_root, last);
     }
 
     fn evalWhile(self: *Interpreter, cond: *Node, body: *Node) EvalError!Value {
         const my_labels = self.takeLabels();
         var last: Value = Value.undef();
+        const last_root = try self.pushTempRoot(last);
+        defer self.restoreTempRoots(last_root);
         while ((try self.eval(cond)).toBoolean()) {
             last = try self.eval(body);
+            self.setTempRoot(last_root, last);
             if (self.loopSignal(my_labels)) |stop| if (stop) break;
         }
-        return last;
+        return self.tempRoot(last_root, last);
     }
 
     fn evalFor(self: *Interpreter, init_node: ?*Node, cond: ?*Node, update: ?*Node, body: *Node) EvalError!Value {
@@ -8111,16 +8370,17 @@ pub const Interpreter = struct {
         // Collect the lexical (`let`/`const`) binding names declared in the init,
         // if any. They get a fresh, value-copied environment each iteration so a
         // closure created in the body captures that iteration's binding.
+        const names_alloc = self.scratch_allocator orelse gc_mod.temporaryAllocator(self.arena);
         var names: std.ArrayListUnmanaged([]const u8) = .empty;
-        if (init_node) |ini| try self.collectForLexNames(ini, &names, self.arena);
+        defer names.deinit(names_alloc);
+        if (init_node) |ini| try self.collectForLexNames(ini, &names, names_alloc);
         const lexical = names.items.len > 0;
 
         const outer = self.env;
         const outer_root = try self.pushTempEnvRoot(outer);
         defer self.restoreTempEnvRoots(outer_root);
-        const env_root_mark = self.gc_env_roots.items.len;
-        var loop_env_rooted = false;
-        defer if (loop_env_rooted) self.gc_env_roots.shrinkRetainingCapacity(env_root_mark);
+        var loop_env_root: ?usize = null;
+        defer if (loop_env_root) |mark| self.restoreTempEnvRoots(mark);
         defer if (lexical) {
             self.env = self.tempEnvRoot(outer_root, outer);
         };
@@ -8134,6 +8394,7 @@ pub const Interpreter = struct {
                 self.initEnvironment(le, self.tempEnvRoot(outer_root, outer), false);
                 self.env = le;
                 loop_env = le;
+                loop_env_root = try self.pushTempEnvRoot(le);
                 // ForDeclarationBindingInstantiation creates every head binding
                 // before evaluating any initializer. Reads and assignments from
                 // an initializer therefore observe the new binding's TDZ rather
@@ -8144,9 +8405,12 @@ pub const Interpreter = struct {
             // resource was registered (`for (using a = x, b = throws(); …)`); the
             // already-acquired resources are disposed before the error propagates.
             _ = self.eval(ini) catch |e| {
-                if (e == error.Throw) if (loop_env) |le| if (le.disposables.items.len > 0) {
-                    const body_err = self.exception;
-                    if (self.disposeScope(le, body_err) catch null) |de| self.exception = de;
+                if (e == error.Throw) if (loop_env) |le_fallback| {
+                    const le = self.tempEnvRoot(loop_env_root.?, le_fallback);
+                    if (le.disposables.items.len > 0) {
+                        const body_err = self.exception;
+                        if (self.disposeScope(le, body_err) catch null) |de| self.exception = de;
+                    }
                 };
                 return e;
             };
@@ -8157,32 +8421,36 @@ pub const Interpreter = struct {
         // place instead of allocating a redundant second environment before its
         // condition.
         if (lexical and self.env.captured.load(.acquire)) self.env = try self.perIterEnv(self.tempEnvRoot(outer_root, outer), names.items, self.env);
-        if (loop_env) |le| {
+        if (loop_env) |le_fallback| {
+            const le = self.tempEnvRoot(loop_env_root.?, le_fallback);
             if (le.disposables.items.len == 0) {
                 loop_env = null;
-            } else {
-                try self.gc_env_roots.append(self.gcRootAllocator(), le);
-                loop_env_rooted = true;
             }
         }
 
         const last = self.runForBody(cond, update, body, my_labels, lexical, self.tempEnvRoot(outer_root, outer), names.items) catch |e| {
             // DisposeResources runs on an abrupt completion too, threading the error.
-            if (loop_env) |le_fallback| if (self.tempEnvRoot(env_root_mark, le_fallback).disposables.items.len > 0 and e == error.Throw) {
-                const le = self.tempEnvRoot(env_root_mark, le_fallback);
-                const body_err = self.exception;
-                if (try self.disposeScope(le, body_err)) |err| self.exception = err;
+            if (loop_env) |le_fallback| if (e == error.Throw) {
+                const le = self.tempEnvRoot(loop_env_root.?, le_fallback);
+                if (le.disposables.items.len > 0) {
+                    const body_err = self.exception;
+                    if (try self.disposeScope(le, body_err)) |err| self.exception = err;
+                }
             };
             return e;
         };
-        if (loop_env) |le_fallback| if (self.tempEnvRoot(env_root_mark, le_fallback).disposables.items.len > 0) {
-            const le = self.tempEnvRoot(env_root_mark, le_fallback);
-            if (try self.disposeScope(le, null)) |err| {
-                self.exception = err;
-                return error.Throw;
+        const last_root = try self.pushTempRoot(last);
+        defer self.restoreTempRoots(last_root);
+        if (loop_env) |le_fallback| {
+            const le = self.tempEnvRoot(loop_env_root.?, le_fallback);
+            if (le.disposables.items.len > 0) {
+                if (try self.disposeScope(le, null)) |err| {
+                    self.exception = err;
+                    return error.Throw;
+                }
             }
-        };
-        return last;
+        }
+        return self.tempRoot(last_root, last);
     }
 
     /// The `for` loop's iteration, factored out so `evalFor` can run DisposeResources
@@ -8191,11 +8459,14 @@ pub const Interpreter = struct {
         const outer_root = try self.pushTempEnvRoot(outer);
         defer self.restoreTempEnvRoots(outer_root);
         var last: Value = Value.undef();
+        const last_root = try self.pushTempRoot(last);
+        defer self.restoreTempRoots(last_root);
         while (true) {
             if (cond) |c| {
                 if (!(try self.eval(c)).toBoolean()) break;
             }
             last = try self.eval(body);
+            self.setTempRoot(last_root, last);
             if (self.loopSignal(my_labels)) |stop| if (stop) break;
             // CreatePerIterationEnvironment: per spec each iteration gets a fresh
             // copy of the loop bindings, so a closure created this iteration
@@ -8208,7 +8479,7 @@ pub const Interpreter = struct {
             if (lexical and self.env.captured.load(.acquire)) self.env = try self.perIterEnv(self.tempEnvRoot(outer_root, outer), names, self.env);
             if (update) |u| _ = try self.eval(u);
         }
-        return last;
+        return self.tempRoot(last_root, last);
     }
 
     /// A fresh per-iteration environment for a `for (let …; …; …)` loop: a child
@@ -8324,7 +8595,7 @@ pub const Interpreter = struct {
     }
 
     /// Append every identifier bound by a destructuring pattern.
-    fn collectPatternNames(self: *Interpreter, target: *Node, out: *std.ArrayListUnmanaged([]const u8), arena: std.mem.Allocator) EvalError!void {
+    pub fn collectPatternNames(self: *Interpreter, target: *Node, out: *std.ArrayListUnmanaged([]const u8), arena: std.mem.Allocator) EvalError!void {
         try self.checkNesting();
         switch (target.*) {
             .identifier => |name| try out.append(arena, name),
@@ -8393,9 +8664,11 @@ pub const Interpreter = struct {
         }
 
         fn coerceKey(self: *RootedPropertyReference, machine: *Interpreter) EvalError!void {
-            const base = machine.tempRoot(self.base_root, self.base);
-            if (base.isNull() or base.isUndefined())
-                return throwNotAnObject(machine, base, .{ .source = self.source });
+            if (!self.is_super) {
+                const base = machine.tempRoot(self.base_root, self.base);
+                if (base.isNull() or base.isUndefined())
+                    return throwNotAnObject(machine, base, .{ .source = self.source });
+            }
             if (self.key_value) |original| {
                 const current = machine.tempRoot(self.key_root.?, original);
                 // Retain the existing allocation-free dense numeric-index path.
@@ -8418,11 +8691,13 @@ pub const Interpreter = struct {
         fn get(self: RootedPropertyReference, machine: *Interpreter) EvalError!Value {
             var buffer: [24]u8 = undefined;
             const property = try self.key(machine, &buffer);
+            if (self.is_super) {
+                const home = machine.tempRoot(self.base_root, self.base).asObj();
+                const parent = home.protoAtomic() orelse return machine.throwError("TypeError", "null is not an object");
+                return machine.getPropertyWithReceiver(Value.obj(parent), property, machine.tempRoot(self.receiver_root, self.receiver));
+            }
             const base = machine.tempRoot(self.base_root, self.base);
-            return if (self.is_super)
-                machine.getPropertyWithReceiver(base, property, machine.tempRoot(self.receiver_root, self.receiver))
-            else
-                machine.getPropertyAtSite(base, property, .{ .source = self.source });
+            return machine.getPropertyAtSite(base, property, .{ .source = self.source });
         }
 
         fn put(self: RootedPropertyReference, machine: *Interpreter, rhs: Value, numeric_fastpath: bool) EvalError!void {
@@ -8436,8 +8711,13 @@ pub const Interpreter = struct {
             var buffer: [24]u8 = undefined;
             const property = try self.key(machine, &buffer);
             if (self.is_super) {
-                if (!try machine.setMemberResult(base, property, rhs, machine.tempRoot(self.receiver_root, self.receiver))) {
-                    if (machine.strict) return machine.throwSetFailed(base, property);
+                // ECMA-262 PutValue on a SuperReference resolves GetSuperBase
+                // (home.[[Prototype]]) AFTER RHS evaluation and ToPropertyKey.
+                const home = machine.tempRoot(self.base_root, self.base).asObj();
+                const parent = home.protoAtomic() orelse return machine.throwError("TypeError", "null is not an object");
+                const parent_val = Value.obj(parent);
+                if (!try machine.setMemberResult(parent_val, property, rhs, machine.tempRoot(self.receiver_root, self.receiver))) {
+                    if (machine.strict) return machine.throwSetFailed(parent_val, property);
                 }
             } else {
                 try machine.setMemberAtSite(base, property, rhs, .{ .source = self.source });
@@ -8469,21 +8749,16 @@ pub const Interpreter = struct {
             },
             .super_member => |member| {
                 const home = self.call_state.home_object orelse return self.throwError("SyntaxError", "'super' outside a method");
-                if (!self.this_initialized) return self.throwError("ReferenceError", "'super()' must be called in derived constructor before accessing |this| or returning non-object.");
-                const home_root = try self.pushTempRoot(Value.obj(home));
-                const receiver = self.this_value;
+                const receiver = try self.initializedThis();
+                const home_val = Value.obj(home);
+                const home_root = try self.pushTempRoot(home_val);
                 const receiver_root = try self.pushTempRoot(receiver);
                 const raw_key: ?Value = if (member.computed) |expression| try self.eval(expression) else null;
                 const key_root = if (raw_key) |key_value| try self.pushTempRoot(key_value) else null;
-                // SuperProperty captures this before the key expression, then
-                // GetSuperBase after it. A later coercion/RHS cannot redirect it.
-                const parent = self.tempRoot(home_root, Value.obj(home)).asObj().protoAtomic();
-                const base = if (parent) |object| Value.obj(object) else Value.nul();
-                const base_root = try self.pushTempRoot(base);
                 reference = .{
                     .roots_mark = mark,
-                    .base = base,
-                    .base_root = base_root,
+                    .base = home_val,
+                    .base_root = home_root,
                     .receiver = receiver,
                     .receiver_root = receiver_root,
                     .property = member.property,
@@ -8642,34 +8917,39 @@ pub const Interpreter = struct {
         if (target.* == .super_member) {
             const m = target.super_member;
             const home = self.call_state.home_object orelse return self.throwError("SyntaxError", "'super' outside a method");
-            if (!self.this_initialized) return self.throwError("ReferenceError", "'super()' must be called in derived constructor before accessing |this| or returning non-object.");
+            const receiver = try self.initializedThis();
             const home_root = try self.pushTempRoot(Value.obj(home));
             defer self.restoreTempRoots(home_root);
-            const receiver = self.this_value;
             const receiver_root = try self.pushTempRoot(receiver);
             var key_value: ?Value = if (m.computed) |ce| try self.eval(ce) else null;
             const key_root: ?usize = if (key_value) |kv| try self.pushTempRoot(kv) else null;
-            const parent = self.tempRoot(home_root, Value.obj(home)).asObj().protoAtomic() orelse return self.throwError("TypeError", "null is not an object");
-            const parent_root = try self.pushTempRoot(Value.obj(parent));
             if (key_value) |kv| {
                 key_value = try self.toPropertyKeyValue(self.tempRoot(key_root.?, kv));
                 self.setTempRoot(key_root.?, key_value.?);
             }
-            const key = if (key_value) |kv| try self.keyOf(self.tempRoot(key_root.?, kv)) else m.property;
+            var key_scratch = self.stringScratch();
+            defer key_scratch.deinit();
+            const key = if (key_value) |kv|
+                try key_scratch.allocator().dupe(u8, try self.keyOfIn(key_scratch.allocator(), self.tempRoot(key_root.?, kv)))
+            else
+                m.property;
+            const parent_get = self.tempRoot(home_root, Value.obj(home)).asObj().protoAtomic() orelse return self.throwError("TypeError", "null is not an object");
             const update = try self.prepareNumericUpdate(try self.getPropertyWithReceiver(
-                self.tempRoot(parent_root, Value.obj(parent)),
+                Value.obj(parent_get),
                 key,
                 self.tempRoot(receiver_root, receiver),
             ), inc);
             defer update.deinit(self);
-            const store_key = if (key_value) |kv| try self.keyOf(self.tempRoot(key_root.?, kv)) else m.property;
+            // Re-resolve GetSuperBase after GetValue/ToNumeric per PutValue on SuperReference.
+            const parent_put = self.tempRoot(home_root, Value.obj(home)).asObj().protoAtomic() orelse return self.throwError("TypeError", "null is not an object");
+            const parent_put_val = Value.obj(parent_put);
             if (!try self.setMemberResult(
-                self.tempRoot(parent_root, Value.obj(parent)),
-                store_key,
+                parent_put_val,
+                key,
                 update.result(self, true),
                 self.tempRoot(receiver_root, receiver),
             )) {
-                if (self.strict) return self.throwSetFailed(self.tempRoot(parent_root, Value.obj(parent)), store_key);
+                if (self.strict) return self.throwSetFailed(parent_put_val, key);
             }
             return update.result(self, prefix);
         }
@@ -8892,16 +9172,7 @@ pub const Interpreter = struct {
         // function-declaration hoist above (declare-if-absent, so it never
         // clobbers a hoisted function or parameter).
         if (self.env == self.env.varScope()) try self.hoistVarNames(stmts);
-        for (stmts) |s| switch (s.*) {
-            .var_decl => |d| if (d.kind != .@"var") try self.checkRestrictedGlobalLexical(d.name),
-            .decl_group => |group| for (group) |gs| switch (gs.*) {
-                .var_decl => |d| if (d.kind != .@"var") try self.checkRestrictedGlobalLexical(d.name),
-                else => {},
-            },
-            .destructure_decl => |d| if (d.kind != .@"var") try self.checkRestrictedGlobalLexicalPattern(d.pattern),
-            .class_expr => |c| if (c.name.len > 0) try self.checkRestrictedGlobalLexical(c.name),
-            else => {},
-        };
+        for (stmts) |s| try self.checkRestrictedGlobalLexicalNode(s);
         // Temporal dead zone: `let`/`const` (and `class`) declarations are
         // hoisted into this scope as uninitialized bindings; reading one before
         // its declaration runs throws a ReferenceError.
@@ -8911,25 +9182,7 @@ pub const Interpreter = struct {
             // the declarative binding rather than a like-named global-object
             // property (`let Array` reads undefined, not %Array%).
             const mark_global = self.env.parent == null;
-            for (stmts) |s| switch (s.*) {
-                .var_decl => |d| if (d.kind != .@"var") {
-                    try self.env.put(d.name, tdz);
-                    if (mark_global) try self.env.markLexical(d.name);
-                },
-                .decl_group => |group| for (group) |gs| switch (gs.*) {
-                    .var_decl => |d| if (d.kind != .@"var") {
-                        try self.env.put(d.name, tdz);
-                        if (mark_global) try self.env.markLexical(d.name);
-                    },
-                    else => {},
-                },
-                .destructure_decl => |d| if (d.kind != .@"var") try self.tdzBindPattern(d.pattern, tdz),
-                .class_expr => |c| if (c.name.len > 0) {
-                    try self.env.put(c.name, tdz);
-                    if (mark_global) try self.env.markLexical(c.name);
-                },
-                else => {},
-            };
+            for (stmts) |s| try self.predeclareStatementLexicals(s, tdz, mark_global);
         }
         var last: Value = Value.undef();
         var seen_value = false; // any non-empty completion accumulated yet
@@ -8952,7 +9205,11 @@ pub const Interpreter = struct {
             // (return, or a compound statement that already folded its nested
             // value) carries its own value.
             if (self.signal != .none) {
-                if (!abruptCompletionEmpty(s)) last = r;
+                if (!abruptCompletionEmpty(s) and !self.stmtCompletionEmpty(s)) {
+                    last = r;
+                    seen_value = true;
+                }
+                self.completion_empty = !seen_value;
                 return last;
             }
             // UpdateEmpty: a declaration / empty statement / empty block does not
@@ -8964,6 +9221,43 @@ pub const Interpreter = struct {
         }
         self.completion_empty = !seen_value;
         return last;
+    }
+
+    fn checkRestrictedGlobalLexicalNode(self: *Interpreter, node: *Node) EvalError!void {
+        switch (node.*) {
+            .var_decl => |d| if (d.kind != .@"var") try self.checkRestrictedGlobalLexical(d.name),
+            .decl_group => |group| for (group) |gs| try self.checkRestrictedGlobalLexicalNode(gs),
+            .destructure_decl => |d| if (d.kind != .@"var") try self.checkRestrictedGlobalLexicalPattern(d.pattern),
+            .class_expr => |c| if (c.name.len > 0) try self.checkRestrictedGlobalLexical(c.name),
+            .export_decl => |e| if (e.declaration) |d| try self.checkRestrictedGlobalLexicalNode(d),
+            else => {},
+        }
+    }
+
+    fn predeclareStatementLexicals(self: *Interpreter, node: *Node, tdz: Value, mark_global: bool) EvalError!void {
+        switch (node.*) {
+            .var_decl => |d| if (d.kind != .@"var") {
+                try self.env.put(d.name, tdz);
+                if (mark_global) try self.env.markLexical(d.name);
+            },
+            .decl_group => |group| for (group) |gs| try self.predeclareStatementLexicals(gs, tdz, mark_global),
+            .destructure_decl => |d| if (d.kind != .@"var") try self.tdzBindPattern(d.pattern, tdz),
+            .class_expr => |c| if (c.name.len > 0) {
+                try self.env.put(c.name, tdz);
+                if (mark_global) try self.env.markLexical(c.name);
+            },
+            .export_decl => |e| {
+                if (e.declaration) |d| {
+                    try self.predeclareStatementLexicals(d, tdz, mark_global);
+                } else if (e.default_expr) |dx| {
+                    if (dx.* == .class_expr and e.default_name.len > 0) {
+                        try self.env.put(e.default_name, tdz);
+                        if (mark_global) try self.env.markLexical(e.default_name);
+                    }
+                }
+            },
+            else => {},
+        }
     }
 
     /// Whether statement `s` produces an EMPTY completion (so it doesn't update
@@ -8984,7 +9278,7 @@ pub const Interpreter = struct {
         return switch (s.*) {
             .var_decl, .decl_group, .destructure_decl, .debugger_stmt => true,
             .class_expr => true, // a class *declaration* statement
-            .block => self.completion_empty,
+            .block, .labeled_stmt => self.completion_empty,
             else => false,
         };
     }
@@ -9002,12 +9296,15 @@ pub const Interpreter = struct {
         // an enclosing `for (let …)` loop must give each iteration its own binding
         // env rather than reusing one. Record that here (see `Environment.captured`).
         closure.markCaptured();
+        const closure_root = try self.pushTempEnvRoot(closure);
+        defer self.restoreTempEnvRoots(closure_root);
         // The function object and its Function share one cell. Link them
         // before compiling the body (which can collect), so tracing the object
         // traces the Function and its compiled chunks.
         const cell = try gc_mod.allocClosure(self.arena);
-        const func = cell.function;
-        const obj = cell.object;
+        var func = cell.function;
+        var obj = cell.object;
+        const rooted_closure = self.tempEnvRoot(closure_root, closure);
         func.* = .{
             .obj = obj,
             .params = fnode.params,
@@ -9016,8 +9313,8 @@ pub const Interpreter = struct {
             .is_arrow = fnode.is_arrow,
             .uses_arguments = fnode.uses_arguments,
             .uses_direct_eval = fnode.uses_direct_eval,
-            .closure = closure,
-            .realm_global = functionRealmGlobal(closure, self.global_object),
+            .closure = rooted_closure,
+            .realm_global = functionRealmGlobal(rooted_closure, self.global_object),
             .name = fnode.name,
             .definition_location = self.currentDebugLocation(),
             .source = fnode.source,
@@ -9036,6 +9333,8 @@ pub const Interpreter = struct {
             .code_owner = self.call_state.current_code_owner,
         };
         try obj.setJsFunction(self.arena, @ptrCast(func));
+        const obj_root = try self.pushTempRoot(Value.obj(obj));
+        defer self.restoreTempRoots(obj_root);
         // A `with` block's object Environment Record is part of the lexical chain
         // (`Environment.with_object`), so a function defined inside a `with`
         // captures it automatically through its `closure` — no separate capture.
@@ -9055,8 +9354,10 @@ pub const Interpreter = struct {
             if (self.active_function) |active_object| if (active_object.jsFunction()) |erased| {
                 const active: *Function = @ptrCast(@alignCast(erased));
                 func.derived_constructor = if (active.is_derived_constructor) active_object else active.derived_constructor;
+                func.class_env = active.class_env;
                 func.field_inits = active.field_inits;
                 func.private_brand_names = active.private_brand_names;
+                gc_mod.barrierFunctionEnvEdge(func, func.class_env);
             };
         }
         // Compile a generator body up front for the suspendable VM. Bodies
@@ -9123,6 +9424,8 @@ pub const Interpreter = struct {
         } else {
             admission_reason = try self.installPlainFunctionBytecode(func, fnode);
         }
+        obj = self.tempRoot(obj_root, Value.obj(obj)).asObj();
+        func = @ptrCast(@alignCast(obj.jsFunction().?));
         @atomicStore(BytecodeAdmissionReason, &func.bytecode_admission_reason, admission_reason, .release);
         if (!admission_deferred) self.recordBytecodeAdmission(admission_reason);
         // A function object's [[Prototype]] is the kind-specific function
@@ -9152,7 +9455,7 @@ pub const Interpreter = struct {
         gc_mod.barrierFunctionEdge(func, fproto);
         gc_mod.barrierFunctionEdge(func, func.code_owner);
         try installFunctionProps(self.arena, self.root_shape, obj, fnode.params, func.name);
-        return Value.obj(obj);
+        return self.tempRoot(obj_root, Value.obj(obj));
     }
 
     /// The compiler could not admit a function body. Running out of stack is
@@ -9433,15 +9736,16 @@ pub const Interpreter = struct {
                         activation.readSlot(@intCast(slot), bc.ic_seqlock_enabled.load(.monotonic));
                 }
             } else if (frame.lazy_env) |env| {
+                const seen_alloc = self.scratch_allocator orelse gc_mod.temporaryAllocator(self.arena);
                 var seen: SecureStringMembership = .{};
-                defer seen.deinit(self.arena);
+                defer seen.deinit(seen_alloc);
                 // Inspect every formal, including missing actual arguments:
                 // an earlier duplicate never aliases the final formal binding.
                 var index = func.params.len;
                 while (index > 0) {
                     index -= 1;
                     const name = func.params[index].name;
-                    if (func.params.len > 1 and try seen.getOrPutSecure(self, self.arena, name)) continue;
+                    if (func.params.len > 1 and try seen.getOrPutSecure(self, seen_alloc, name)) continue;
                     if (index < count) {
                         self.gc_temp_roots.items[roots + index] = env.get(name) orelse
                             self.gc_temp_roots.items[roots + index];
@@ -9640,8 +9944,10 @@ pub const Interpreter = struct {
             return self.evalClass(c, name);
         }
         const result = try self.eval(node);
+        const result_root = try self.pushTempRoot(result);
+        defer self.restoreTempRoots(result_root);
         try self.maybeNameAnon(result, node, name);
-        return result;
+        return self.tempRoot(result_root, result);
     }
 
     pub fn maybeNameAnon(self: *Interpreter, val: Value, init_node: *Node, name: []const u8) EvalError!void {
@@ -10240,9 +10546,9 @@ pub const Interpreter = struct {
             .delete_expr => |x| .{ .delete_expr = try self.deepCopyNodeInto(alloc, x) },
             .update => |u| .{ .update = .{ .inc = u.inc, .prefix = u.prefix, .target = try self.deepCopyNodeInto(alloc, u.target) } },
             .binary, .logical, .sequence => unreachable, // copied by deepCopyChainInto
-            .assign => |a| .{ .assign = .{ .target = try self.deepCopyNodeInto(alloc, a.target), .value = try self.deepCopyNodeInto(alloc, a.value) } },
+            .assign => |a| .{ .assign = .{ .target = try self.deepCopyNodeInto(alloc, a.target), .value = try self.deepCopyNodeInto(alloc, a.value), .target_parenthesized = a.target_parenthesized } },
             .op_assign => |a| .{ .op_assign = .{ .target = try self.deepCopyNodeInto(alloc, a.target), .op = a.op, .value = try self.deepCopyNodeInto(alloc, a.value) } },
-            .logical_assign => |a| .{ .logical_assign = .{ .target = try self.deepCopyNodeInto(alloc, a.target), .op = a.op, .value = try self.deepCopyNodeInto(alloc, a.value) } },
+            .logical_assign => |a| .{ .logical_assign = .{ .target = try self.deepCopyNodeInto(alloc, a.target), .op = a.op, .value = try self.deepCopyNodeInto(alloc, a.value), .target_parenthesized = a.target_parenthesized } },
             .conditional => |c| .{ .conditional = .{ .cond = try self.deepCopyNodeInto(alloc, c.cond), .consequent = try self.deepCopyNodeInto(alloc, c.consequent), .alternate = try self.deepCopyNodeInto(alloc, c.alternate) } },
             .function => |f| .{ .function = try self.deepCopyFunctionInto(alloc, f) },
             .yield_expr => |y| .{ .yield_expr = .{ .argument = try self.deepCopyOptInto(alloc, y.argument), .delegate = y.delegate, .offset = y.offset } },
@@ -10328,7 +10634,7 @@ pub const Interpreter = struct {
 
     pub fn prepareClassPrivateEnvironmentWithOwner(self: *Interpreter, members: []const ast.ClassMember) EvalError!PreparedPrivateEnvironment {
         var has_private_bound_name = false;
-        for (members) |member| if (member.key_expr == null and value.isRawPrivateName(member.key)) {
+        for (members) |member| if (member.is_private) {
             has_private_bound_name = true;
             break;
         };
@@ -10349,7 +10655,7 @@ pub const Interpreter = struct {
         const map = try alloc.create(PrivateNameMap);
         map.* = PrivateNameMap.initChild(seed, self.call_state.current_private_map);
         for (members) |m| {
-            if (m.key_expr != null or !value.isRawPrivateName(m.key) or map.containsOwn(m.key)) continue;
+            if (!m.is_private or map.containsOwn(m.key)) continue;
             try map.put(alloc, m.key, .{
                 .storage_key = try self.nextPrivateStorageKeyInto(alloc, m.key),
                 .kind = if (m.is_field and !m.is_auto_accessor) .field else .method_or_accessor,
@@ -10363,7 +10669,7 @@ pub const Interpreter = struct {
     /// keys and bodies using an already-created per-evaluation PrivateEnvironment.
     fn rewriteClassPrivateNamesWithMap(self: *Interpreter, members: []ast.ClassMember, map: *const PrivateNameMap) EvalError!void {
         for (members) |*m| {
-            m.key = remapPrivateName(map, m.key);
+            if (m.is_private) m.key = remapPrivateName(map, m.key);
             // A computed key (`[expr]`) may itself reference a private name —
             // `[self.#f]` — so rewrite it too, else the raw `#f` is mistaken for a
             // public property at runtime.
@@ -10572,7 +10878,7 @@ pub const Interpreter = struct {
         // identities without recursively copying the remaining class tree (#927).
         var has_private = false;
         for (members_arg) |m| {
-            if (m.key_expr == null and value.isRawPrivateName(m.key)) {
+            if (m.is_private) {
                 has_private = true;
                 break;
             }
@@ -10638,7 +10944,7 @@ pub const Interpreter = struct {
                 return self.throwError("InternalError", "class PrivateEnvironment was not prepared");
             if (private_map) |map| {
                 for (members) |member|
-                    if (member.key_expr == null and value.isRawPrivateName(member.key) and !map.containsOwn(member.key))
+                    if (member.is_private and !map.containsOwn(member.key))
                         return self.throwError("InternalError", "class PrivateEnvironment is missing a bound name");
                 try self.rewriteClassPrivateNamesWithMap(members, map);
             }
@@ -10690,7 +10996,11 @@ pub const Interpreter = struct {
             const this_node = try code_alloc.create(Node);
             this_node.* = .this_expr;
             const member_node = try code_alloc.create(Node);
-            member_node.* = .{ .member = .{ .object = this_node, .property = m.key, .computed = m.key_expr } };
+            const prop_key = if (m.key_expr == null and !value.isPrivateKey(m.key))
+                try value.encodeStringKey(code_alloc, m.key)
+            else
+                m.key;
+            member_node.* = .{ .member = .{ .object = this_node, .property = prop_key, .computed = m.key_expr } };
             if (m.key_expr != null) field_member_nodes[i] = member_node;
             const raw_value = m.field_init orelse blk: {
                 const u = try code_alloc.create(Node);
@@ -10709,7 +11019,7 @@ pub const Interpreter = struct {
             // names only the per-evaluation wrappers.
             value_node.* = .{ .field_init_value = .{
                 .expression = raw_value,
-                .name = if (stable_desugaring and !value.isPrivateKey(m.key)) m.key else std.mem.sliceTo(m.key, 0),
+                .name = if (value.isPrivateKey(m.key)) std.mem.sliceTo(m.key, 0) else m.key,
             } };
             if (!stable_desugaring) field_value_nodes[i] = value_node;
             const stmt = try code_alloc.create(Node);
@@ -10817,9 +11127,11 @@ pub const Interpreter = struct {
             cf.is_derived_constructor = derived;
             cf.is_default_ctor = derived and ctor_node == null;
             cf.derived_constructor = if (derived) class_obj else null;
+            cf.class_env = self.tempEnvRoot(class_env_root, class_env);
             gc_mod.barrierFunctionEdge(cf, proto);
-            gc_mod.barrierFunctionEdge(cf, super_obj);
+            gc_mod.barrierFunctionEdge(cf, rooted_super_obj);
             gc_mod.barrierFunctionEdge(cf, cf.derived_constructor);
+            gc_mod.barrierFunctionEnvEdge(cf, cf.class_env);
             cf.field_inits = fnode.class_instance_initializers;
             // Private brands. Methods/accessors are added all at once before field
             // initializers run, so they brand the instance up front; *fields* are
@@ -10828,7 +11140,7 @@ pub const Interpreter = struct {
             // declaration must still throw. Static members brand the class object.
             var brand_names: std.ArrayListUnmanaged([]const u8) = .empty;
             for (members) |m| {
-                if (m.key_expr != null or m.static_block != null or m.key.len == 0 or m.key[0] != '#') continue;
+                if (!m.is_private or m.static_block != null) continue;
                 if (m.is_field and !m.is_auto_accessor) continue; // plain fields brand at their initializer
                 if (m.is_static) {
                     try class_obj.addPrivateBrand(self.arena, m.key);
@@ -10894,7 +11206,12 @@ pub const Interpreter = struct {
             class_obj = class_val.asObj();
             proto = self.tempRoot(proto_root, Value.obj(proto)).asObj();
             const encoded_key_owned = kv == null and m.key.len > 0 and m.key[0] == 0;
-            const key = if (kv) |k| try self.keyOf(k) else try value.encodeStringKey(table_allocator, m.key);
+            var key_scratch = self.stringScratch();
+            defer key_scratch.deinit();
+            const key = if (kv) |k|
+                try key_scratch.allocator().dupe(u8, try self.keyOfIn(key_scratch.allocator(), k))
+            else
+                try value.encodeStringKey(table_allocator, m.key);
             defer if (encoded_key_owned) table_allocator.free(key);
             // The name an anonymous field/method initializer takes from this key.
             // A private name (`#x`) was rewritten to the `#x\x00<serial>` storage
@@ -10973,11 +11290,13 @@ pub const Interpreter = struct {
             }
             if (m.is_ctor) continue;
             const fv = try self.eval(m.func.?);
+            const fv_root = try self.pushTempRoot(fv);
+            defer self.restoreTempRoots(fv_root);
             class_val = self.tempRoot(class_root, class_val);
             class_obj = class_val.asObj();
             proto = self.tempRoot(proto_root, Value.obj(proto)).asObj();
-            const home = if (m.is_static) class_obj else proto;
-            if (funcOf(fv)) |mf| {
+            var home = if (m.is_static) class_obj else proto;
+            if (funcOf(self.tempRoot(fv_root, fv))) |mf| {
                 mf.home_object = home;
                 const current_superclass = self.tempRoot(superclass_root, superclass);
                 mf.super_ctor = if (current_superclass.isNull()) null else current_superclass.asObj();
@@ -10989,35 +11308,50 @@ pub const Interpreter = struct {
                 .none => {
                     // Name a computed/symbol-keyed method ("[desc]"); a plain
                     // `m(){}` already carries its parser-assigned name.
-                    try self.maybeNameAnon(fv, m.func.?, name_str);
+                    try self.maybeNameAnon(self.tempRoot(fv_root, fv), m.func.?, name_str);
+                    class_val = self.tempRoot(class_root, class_val);
+                    class_obj = class_val.asObj();
+                    proto = self.tempRoot(proto_root, Value.obj(proto)).asObj();
+                    home = if (m.is_static) class_obj else proto;
+                    const cur_fv = self.tempRoot(fv_root, fv);
                     if (value.isPrivateKey(key)) {
-                        try home.setPrivateMethod(self.arena, key, fv);
+                        try home.setPrivateMethod(self.arena, key, cur_fv);
                     } else {
                         switch (try home.deleteAccessorOwnPreserveOrder(self.arena, key)) {
                             .absent, .deleted, .removed_continue => {},
                             .blocked => return self.throwError("TypeError", "Cannot redefine class element"),
                         }
-                        try self.setProp(home, key, fv);
+                        try self.setProp(home, key, cur_fv);
                     }
                 },
                 .get => {
-                    try self.nameAccessor(fv, "get", name_str);
+                    try self.nameAccessor(self.tempRoot(fv_root, fv), "get", name_str);
+                    class_val = self.tempRoot(class_root, class_val);
+                    class_obj = class_val.asObj();
+                    proto = self.tempRoot(proto_root, Value.obj(proto)).asObj();
+                    home = if (m.is_static) class_obj else proto;
+                    const cur_fv = self.tempRoot(fv_root, fv);
                     if (value.isPrivateKey(key)) {
-                        try home.setPrivateAccessor(self.arena, key, fv, null);
+                        try home.setPrivateAccessor(self.arena, key, cur_fv, null);
                     } else {
                         if (!(try home.deleteNamedDataOwnPreserveOrder(self.arena, self.root_shape, key)))
                             return self.throwError("TypeError", "Cannot redefine class element");
-                        try self.defineAccessor(home, key, fv, null);
+                        try self.defineAccessor(home, key, cur_fv, null);
                     }
                 },
                 .set => {
-                    try self.nameAccessor(fv, "set", name_str);
+                    try self.nameAccessor(self.tempRoot(fv_root, fv), "set", name_str);
+                    class_val = self.tempRoot(class_root, class_val);
+                    class_obj = class_val.asObj();
+                    proto = self.tempRoot(proto_root, Value.obj(proto)).asObj();
+                    home = if (m.is_static) class_obj else proto;
+                    const cur_fv = self.tempRoot(fv_root, fv);
                     if (value.isPrivateKey(key)) {
-                        try home.setPrivateAccessor(self.arena, key, null, fv);
+                        try home.setPrivateAccessor(self.arena, key, null, cur_fv);
                     } else {
                         if (!(try home.deleteNamedDataOwnPreserveOrder(self.arena, self.root_shape, key)))
                             return self.throwError("TypeError", "Cannot redefine class element");
-                        try self.defineAccessor(home, key, null, fv);
+                        try self.defineAccessor(home, key, null, cur_fv);
                     }
                 },
             }
@@ -11061,9 +11395,15 @@ pub const Interpreter = struct {
                 const saved_this = self.this_value;
                 const saved_this_root = try self.pushTempRoot(saved_this);
                 defer self.restoreTempRoots(saved_this_root);
+                const saved_this_initialized = self.this_initialized;
+                const saved_this_cell = self.this_cell;
                 const saved_new_target = self.new_target;
                 const saved_new_target_root = try self.pushTempRoot(saved_new_target);
                 const saved_eval_new_target = self.call_state.direct_eval_new_target_allowed;
+                const saved_idc = self.call_state.in_derived_ctor;
+                const saved_dfc = self.call_state.in_default_ctor;
+                const saved_pe = self.call_state.in_param_expr;
+                const saved_pd = self.call_state.in_param_default;
                 const saved_home = self.call_state.home_object;
                 const saved_home_value = if (saved_home) |object| Value.obj(object) else Value.nul();
                 const saved_home_root = try self.pushTempRoot(saved_home_value);
@@ -11072,14 +11412,26 @@ pub const Interpreter = struct {
                 defer self.restoreTempEnvRoots(saved_env_root);
                 defer {
                     self.this_value = self.tempRoot(saved_this_root, saved_this);
+                    self.this_initialized = saved_this_initialized;
+                    self.this_cell = saved_this_cell;
                     self.new_target = self.tempRoot(saved_new_target_root, saved_new_target);
                     self.call_state.direct_eval_new_target_allowed = saved_eval_new_target;
+                    self.call_state.in_derived_ctor = saved_idc;
+                    self.call_state.in_default_ctor = saved_dfc;
+                    self.call_state.in_param_expr = saved_pe;
+                    self.call_state.in_param_default = saved_pd;
                     const home_value = self.tempRoot(saved_home_root, saved_home_value);
                     self.call_state.home_object = if (home_value.isNull()) null else home_value.asObj();
                     self.env = self.tempEnvRoot(saved_env_root, saved_env);
                 }
                 self.this_value = class_val;
+                self.this_initialized = true;
+                self.this_cell = null;
                 self.call_state.home_object = class_obj;
+                self.call_state.in_derived_ctor = false;
+                self.call_state.in_default_ctor = false;
+                self.call_state.in_param_expr = false;
+                self.call_state.in_param_default = false;
                 // ClassStaticBlockDefinitionEvaluation creates a non-lexical
                 // function invoked with Call, not Construct. Its own new.target
                 // is undefined, including through arrows and direct PerformEval.
@@ -11087,12 +11439,36 @@ pub const Interpreter = struct {
                 self.call_state.direct_eval_new_target_allowed = true;
                 // A `static {}` block is its own function-like scope: it gets a
                 // fresh variable environment so its `var` declarations stay local
-                // (each block, and the outer scope, are independent).
+                // (each block, and the outer scope, are independent). Evaluate
+                // its statements directly with `fn_body = true` to avoid double-
+                // nesting a block scope over top-level `function` declarations.
                 const block_env = try gc_mod.allocEnv(self.arena);
                 self.initEnvironment(block_env, self.tempEnvRoot(class_env_root, class_env), true);
+                block_env.fn_body = true;
+                const block_env_root = try self.pushTempEnvRoot(block_env);
+                defer self.restoreTempEnvRoots(block_env_root);
                 self.env = block_env;
-                if (block.* == .block) try self.hoistVarNames(block.block);
-                _ = try self.eval(block);
+                if (block.* == .block) {
+                    const res = self.evalStatements(block.block);
+                    const cur_block_env = self.tempEnvRoot(block_env_root, block_env);
+                    if (cur_block_env.disposables.items.len != 0) {
+                        var body_err: ?Value = null;
+                        _ = res catch |err| blk_err: {
+                            if (err != error.Throw) return err;
+                            body_err = self.exception;
+                            self.exception = Value.undef();
+                            break :blk_err Value.undef();
+                        };
+                        if (try self.disposeScope(cur_block_env, body_err)) |err| {
+                            self.exception = err;
+                            return error.Throw;
+                        }
+                    } else {
+                        _ = try res;
+                    }
+                } else {
+                    _ = try self.eval(block);
+                }
                 continue;
             }
             if (!m.is_field or !m.is_static) continue;
@@ -11101,29 +11477,53 @@ pub const Interpreter = struct {
             const saved_this = self.this_value;
             const saved_this_root = try self.pushTempRoot(saved_this);
             defer self.restoreTempRoots(saved_this_root);
+            const saved_this_initialized = self.this_initialized;
+            const saved_this_cell = self.this_cell;
             const saved_home = self.call_state.home_object;
             const saved_home_value = if (saved_home) |object| Value.obj(object) else Value.nul();
             const saved_home_root = try self.pushTempRoot(saved_home_value);
             const saved_fi = self.call_state.in_field_initializer;
             const saved_eval_new_target = self.call_state.direct_eval_new_target_allowed;
+            const saved_idc = self.call_state.in_derived_ctor;
+            const saved_dfc = self.call_state.in_default_ctor;
+            const saved_pe = self.call_state.in_param_expr;
+            const saved_pd = self.call_state.in_param_default;
+            const saved_env = self.env;
+            const saved_env_root = try self.pushTempEnvRoot(saved_env);
+            defer self.restoreTempEnvRoots(saved_env_root);
             defer {
                 self.this_value = self.tempRoot(saved_this_root, saved_this);
+                self.this_initialized = saved_this_initialized;
+                self.this_cell = saved_this_cell;
                 const home_value = self.tempRoot(saved_home_root, saved_home_value);
                 self.call_state.home_object = if (home_value.isNull()) null else home_value.asObj();
                 self.call_state.in_field_initializer = saved_fi;
                 self.call_state.direct_eval_new_target_allowed = saved_eval_new_target;
+                self.call_state.in_derived_ctor = saved_idc;
+                self.call_state.in_default_ctor = saved_dfc;
+                self.call_state.in_param_expr = saved_pe;
+                self.call_state.in_param_default = saved_pd;
+                self.env = self.tempEnvRoot(saved_env_root, saved_env);
             }
             self.this_value = class_val;
+            self.this_initialized = true;
+            self.this_cell = null;
             self.call_state.home_object = class_obj;
             self.call_state.in_field_initializer = true;
+            self.call_state.in_derived_ctor = false;
+            self.call_state.in_default_ctor = false;
+            self.call_state.in_param_expr = false;
+            self.call_state.in_param_default = false;
             // ClassFieldDefinitionEvaluation creates an initializer function
             // called by DefineField. Direct eval inherits that function scope,
             // even at global scope; in_field_initializer supplies undefined for
             // new.target. Arrows capture the permission before it is restored.
             self.call_state.direct_eval_new_target_allowed = true;
+            const field_env = try gc_mod.allocEnv(self.arena);
+            self.initEnvironment(field_env, self.tempEnvRoot(class_env_root, class_env), true);
+            self.env = field_env;
             // DefineField order: evaluate the initializer FIRST, then
-            // PrivateFieldAdd (brand + extensibility check) — so a static private
-            // field whose initializer seals the class object makes its own add throw.
+            // PrivateFieldAdd / CreateDataPropertyOrThrow.
             const fv2 = if (m.field_init) |init_node| try self.evalNamed(init_node, name_str) else Value.undef();
             class_obj = self.tempRoot(class_root, class_val).asObj();
             if (m.is_auto_accessor) {
@@ -11134,7 +11534,7 @@ pub const Interpreter = struct {
                 try self.addPrivateBrandChecked(class_obj, key);
                 try class_obj.setPrivateField(self.arena, key, fv2);
             } else {
-                try self.setProp(class_obj, key, fv2);
+                try builtins.defineDescriptor(self, class_obj, key, .data(fv2));
             }
         }
         return self.tempRoot(class_root, class_val);
@@ -11338,9 +11738,19 @@ pub const Interpreter = struct {
         // Ordinary access evaluates that expression once, but [[Delete]] checks
         // the base before ToPropertyKey (observable for object-valued keys).
         if (m.optional and (obj.isNull() or obj.isUndefined())) return Value.boolVal(true);
+        const obj_root = try self.pushTempRoot(obj);
+        defer self.restoreTempRoots(obj_root);
         const computed_key: ?Value = if (m.computed) |ce| try self.eval(ce) else null;
-        const key = if (computed_key) |raw| DeletePropertyKey{ .computed = raw } else DeletePropertyKey{ .named = try value.encodeStringKey(self.arena, m.property) };
-        return Value.boolVal(try self.deletePropertyValueAtSite(obj, key, self.strict, .{ .source = m.source }));
+        const key_root = if (computed_key) |raw| try self.pushTempRoot(raw) else null;
+        defer if (key_root) |kr| self.restoreTempRoots(kr);
+        const scratch = gc_mod.temporaryAllocator(self.arena);
+        const named_owned = computed_key == null and m.property.len > 0 and m.property[0] == 0;
+        const key = if (computed_key) |raw|
+            DeletePropertyKey{ .computed = self.tempRoot(key_root.?, raw) }
+        else
+            DeletePropertyKey{ .named = try value.encodeStringKey(scratch, m.property) };
+        defer if (named_owned) scratch.free(key.named);
+        return Value.boolVal(try self.deletePropertyValueAtSite(self.tempRoot(obj_root, obj), key, self.strict, .{ .source = m.source }));
     }
 
     const DeletePropertyKey = union(enum) {
@@ -11370,18 +11780,21 @@ pub const Interpreter = struct {
     fn deletePropertyValueAtSite(self: *Interpreter, obj: Value, key_ref: DeletePropertyKey, strict: bool, site: EvaluationSite) EvalError!bool {
         if (obj.isNull() or obj.isUndefined())
             return throwNotAnObject(self, obj, site);
+        const obj_root = try self.pushTempRoot(obj);
+        defer self.restoreTempRoots(obj_root);
         if (!obj.isObject()) {
             // ToObject succeeds for every remaining primitive. Its ordinary
             // [[Delete]] still receives a PropertyKey even when the wrapper has
             // no own properties, so object-key coercion remains observable for
             // Number/Boolean as well as String values.
             const key = try key_ref.resolve(self);
-            if (obj.isString()) {
+            const cur_obj = self.tempRoot(obj_root, obj);
+            if (cur_obj.isString()) {
                 if (std.mem.eql(u8, key, "length")) {
                     if (strict) return self.throwError("TypeError", "Unable to delete property.");
                     return false;
                 }
-                if (arrayIndex(key)) |i| if (i < utf16LenOfValue(obj)) {
+                if (arrayIndex(key)) |i| if (i < utf16LenOfValue(cur_obj)) {
                     if (strict) return self.throwError("TypeError", "Unable to delete property.");
                     return false;
                 };
@@ -11389,7 +11802,7 @@ pub const Interpreter = struct {
             return true;
         }
         const key = try key_ref.resolve(self);
-        const ok = try self.deleteOwn(obj.asObj(), key);
+        const ok = try self.deleteOwn(self.tempRoot(obj_root, obj).asObj(), key);
         // Strict mode: a failed delete (a non-configurable property) is a
         // TypeError rather than a `false` result.
         if (!ok and strict) return self.throwError("TypeError", "Unable to delete property.");
@@ -11474,7 +11887,13 @@ pub const Interpreter = struct {
             var call_roots = OperandRoots{ .values = &call_slots, .previous = self.gc_operand_roots };
             self.gc_operand_roots = &call_roots;
             defer self.gc_operand_roots = call_roots.previous;
-            const key = try self.memberKey(m.property, m.computed);
+            var key_scratch = self.stringScratch();
+            defer key_scratch.deinit();
+            const key_is_dynamic = m.computed != null or (m.property.len > 0 and m.property[0] == 0);
+            const key = if (m.computed) |ce|
+                try key_scratch.allocator().dupe(u8, try self.keyOfIn(key_scratch.allocator(), try self.eval(ce)))
+            else
+                try value.encodeStringKey(key_scratch.allocator(), m.property);
             if (optional) {
                 const method = try self.getPropertyAtSite(call_slots[0], key, .{ .source = m.source });
                 if (method.isNull() or method.isUndefined()) return error.OptShortCircuit;
@@ -11490,7 +11909,11 @@ pub const Interpreter = struct {
             var arg_buf: RootedArgBuffer = .{};
             defer arg_buf.deinit(self);
             const args = try self.evalArgsInto(&arg_buf, arg_nodes);
-            return self.finishEvaluatedCall(call_slots[1], args, call_slots[0], site, tail_position, false, key);
+            const tail_method_name: ?[]const u8 = if (tail_position and key_is_dynamic)
+                try self.arena.dupe(u8, key)
+            else
+                key;
+            return self.finishEvaluatedCall(call_slots[1], args, call_slots[0], site, tail_position, false, tail_method_name);
         }
         // Method call `obj.m(...)`: evaluate the receiver once so it can both
         // resolve the method and bind `this`. Array/string builtins (push,
@@ -11513,7 +11936,13 @@ pub const Interpreter = struct {
             // undefined.
             if (call_slots[0].isNull() or call_slots[0].isUndefined())
                 return throwNotAnObject(self, call_slots[0], .{ .source = m.source });
-            const key = if (kv) |k| try self.keyOf(k) else m.property;
+            var key_scratch = self.stringScratch();
+            defer key_scratch.deinit();
+            const key_is_dynamic = kv != null;
+            const key = if (kv) |k|
+                try key_scratch.allocator().dupe(u8, try self.keyOfIn(key_scratch.allocator(), k))
+            else
+                m.property;
             // `recv.m?.(...)`: short-circuit if the method itself is nullish.
             if (optional) {
                 const method = try self.getPropertyAtSite(call_slots[0], key, .{ .source = m.source });
@@ -11531,7 +11960,11 @@ pub const Interpreter = struct {
             var arg_buf: RootedArgBuffer = .{};
             defer arg_buf.deinit(self);
             const args = try self.evalArgsInto(&arg_buf, arg_nodes);
-            return self.finishEvaluatedCall(call_slots[1], args, call_slots[0], site, tail_position, false, key);
+            const tail_method_name: ?[]const u8 = if (tail_position and key_is_dynamic)
+                try self.arena.dupe(u8, key)
+            else
+                key;
+            return self.finishEvaluatedCall(call_slots[1], args, call_slots[0], site, tail_position, false, tail_method_name);
         }
         // `super.m(args)`: look the method up on the home object's prototype,
         // but invoke it with the current `this`.
@@ -11540,19 +11973,26 @@ pub const Interpreter = struct {
             const home = self.call_state.home_object orelse return self.throwError("SyntaxError", "'super' outside a method");
             // GetThisBinding precedes the key/lookup (see the super read path): a
             // derived-ctor `super.m()` before `super()` is a ReferenceError.
-            if (!self.this_initialized) return self.throwError("ReferenceError", "'super()' must be called in derived constructor before accessing |this| or returning non-object.");
+            const this_val = try self.initializedThis();
+            var super_slots = [_]Value{ Value.obj(home), this_val, Value.undef() };
+            var super_roots = OperandRoots{ .values = &super_slots, .previous = self.gc_operand_roots };
+            self.gc_operand_roots = &super_roots;
+            defer self.gc_operand_roots = super_roots.previous;
             const key_val: ?Value = if (sm.computed) |ce| try self.eval(ce) else null;
-            const parent = home.protoAtomic() orelse
+            var key_scratch = self.stringScratch();
+            defer key_scratch.deinit();
+            const key = if (key_val) |kv|
+                try key_scratch.allocator().dupe(u8, try self.keyOfIn(key_scratch.allocator(), kv))
+            else
+                sm.property;
+            const parent = super_slots[0].asObj().protoAtomic() orelse
                 return self.throwError("TypeError", "no superclass method");
-            const key = if (key_val) |kv| try self.keyOf(kv) else sm.property;
-            var method_slots = [_]Value{try self.getProperty(Value.obj(parent), key)};
-            var method_roots = OperandRoots{ .values = &method_slots, .previous = self.gc_operand_roots };
-            self.gc_operand_roots = &method_roots;
-            defer self.gc_operand_roots = method_roots.previous;
+            super_slots[2] = try self.getPropertyWithReceiver(Value.obj(parent), key, super_slots[1]);
+            if (optional and (super_slots[2].isNull() or super_slots[2].isUndefined())) return error.OptShortCircuit;
             var arg_buf: RootedArgBuffer = .{};
             defer arg_buf.deinit(self);
             const args = try self.evalArgsInto(&arg_buf, arg_nodes);
-            return self.finishEvaluatedCall(method_slots[0], args, self.this_value, site, tail_position, false, null);
+            return self.finishEvaluatedCall(super_slots[2], args, super_slots[1], site, tail_position, false, null);
         }
         // A bare identifier carries its exact WithBaseObject out of the same
         // ResolveBinding/GetValue operation. Root both Values across argument
@@ -11636,17 +12076,28 @@ pub const Interpreter = struct {
     pub fn getTemplateObject(self: *Interpreter, site: *const Node) EvalError!*value.Object {
         if (self.cachedLiteral(.template, site)) |cached| return cached.asObj();
         const t = site.tagged_template;
-        const s = (try self.newArray()).asObj();
-        for (t.cooked) |c| try s.appendElement(self.arena, if (c) |cv| try Value.strAlloc(self.arena, cv) else Value.undef());
-        const raw_arr = (try self.newArray()).asObj();
-        for (t.raw) |c| try raw_arr.appendElement(self.arena, try Value.strAlloc(self.arena, c));
-        try freezeTemplateArray(self, raw_arr);
-        try s.setOwn(self.arena, self.root_shape, "raw", Value.obj(raw_arr));
-        try s.setAttr(self.arena, "raw", .{ .writable = false, .enumerable = false, .configurable = false });
-        try freezeTemplateArray(self, s);
+        const s_val = try self.newArray();
+        const s_root = try self.pushTempRoot(s_val);
+        defer self.restoreTempRoots(s_root);
+        for (t.cooked) |c| {
+            const elem = if (c) |cv| try Value.strAlloc(self.arena, cv) else Value.undef();
+            try self.tempRoot(s_root, s_val).asObj().appendElement(self.arena, elem);
+        }
+        const raw_val = try self.newArray();
+        const raw_root = try self.pushTempRoot(raw_val);
+        defer self.restoreTempRoots(raw_root);
+        for (t.raw) |c| {
+            const elem = try Value.strAlloc(self.arena, c);
+            try self.tempRoot(raw_root, raw_val).asObj().appendElement(self.arena, elem);
+        }
+        try freezeTemplateArray(self, self.tempRoot(raw_root, raw_val).asObj());
+        const cur_s = self.tempRoot(s_root, s_val).asObj();
+        try cur_s.setOwn(self.arena, self.root_shape, "raw", self.tempRoot(raw_root, raw_val));
+        try cur_s.setAttr(self.arena, "raw", .{ .writable = false, .enumerable = false, .configurable = false });
+        try freezeTemplateArray(self, cur_s);
         // A peer thread may have published this site meanwhile; every
         // evaluation must observe the one object the realm kept.
-        return (try self.publishLiteral(.template, site, Value.obj(s))).asObj();
+        return (try self.publishLiteral(.template, site, self.tempRoot(s_root, s_val))).asObj();
     }
 
     fn cachedLiteral(self: *Interpreter, kind: RealmLiteralCaches.Kind, node: *const Node) ?Value {
@@ -11691,25 +12142,41 @@ pub const Interpreter = struct {
         switch (tag_node.*) {
             .member => |m| {
                 const recv = try self.eval(m.object);
+                const recv_root = try self.pushTempRoot(recv);
+                defer self.restoreTempRoots(recv_root);
                 const key_value: ?Value = if (m.computed) |key| try self.eval(key) else null;
-                if (recv.isNull() or recv.isUndefined()) {
+                const cur_recv = self.tempRoot(recv_root, recv);
+                if (cur_recv.isNull() or cur_recv.isUndefined()) {
                     if (m.optional) return error.OptShortCircuit;
-                    return throwNotAnObject(self, recv, .{ .source = m.source });
+                    return throwNotAnObject(self, cur_recv, .{ .source = m.source });
                 }
-                const key = if (key_value) |key_primitive| try self.keyOf(key_primitive) else m.property;
-                callee = try self.getPropertyAtSite(recv, key, .{ .source = m.source });
-                receiver = recv;
+                var key_scratch = self.stringScratch();
+                defer key_scratch.deinit();
+                const key = if (key_value) |key_primitive|
+                    try key_scratch.allocator().dupe(u8, try self.keyOfIn(key_scratch.allocator(), key_primitive))
+                else
+                    m.property;
+                callee = try self.getPropertyAtSite(self.tempRoot(recv_root, recv), key, .{ .source = m.source });
+                receiver = self.tempRoot(recv_root, recv);
             },
             .super_member => |m| {
                 const home = self.call_state.home_object orelse return self.throwError("SyntaxError", "'super' outside a method");
-                if (!self.this_initialized)
-                    return self.throwError("ReferenceError", "'super()' must be called in derived constructor before accessing |this| or returning non-object.");
+                const this_val = try self.initializedThis();
+                const home_root = try self.pushTempRoot(Value.obj(home));
+                defer self.restoreTempRoots(home_root);
+                const this_root = try self.pushTempRoot(this_val);
+                defer self.restoreTempRoots(this_root);
                 const key_value: ?Value = if (m.computed) |key| try self.eval(key) else null;
-                const parent = home.protoAtomic() orelse
+                var key_scratch = self.stringScratch();
+                defer key_scratch.deinit();
+                const key = if (key_value) |key_primitive|
+                    try key_scratch.allocator().dupe(u8, try self.keyOfIn(key_scratch.allocator(), key_primitive))
+                else
+                    m.property;
+                const parent = self.tempRoot(home_root, Value.obj(home)).asObj().protoAtomic() orelse
                     return self.throwError("TypeError", "null is not an object");
-                const key = if (key_value) |key_primitive| try self.keyOf(key_primitive) else m.property;
-                callee = try self.getPropertyWithReceiver(Value.obj(parent), key, self.this_value);
-                receiver = self.this_value;
+                callee = try self.getPropertyWithReceiver(Value.obj(parent), key, self.tempRoot(this_root, this_val));
+                receiver = self.tempRoot(this_root, this_val);
             },
             .identifier => |name| {
                 try self.beginNodeEvaluation(tag_node);
@@ -12033,48 +12500,90 @@ pub const Interpreter = struct {
     }
 
     fn createBound(self: *Interpreter, target: *value.Object, this: Value, bound_args: []const Value) EvalError!*value.Object {
+        // Root target, this, and bound_args across proxyGetProto and allocations.
+        const target_root = try self.pushTempRoot(Value.obj(target));
+        defer self.restoreTempRoots(target_root);
+        const this_root = try self.pushTempRoot(this);
+        defer self.restoreTempRoots(this_root);
+        const args_root = self.gc_temp_roots.items.len;
+        defer self.restoreTempRoots(args_root);
+        for (bound_args) |a| _ = try self.pushTempRoot(a);
+
+        // Resolve [[Prototype]] BEFORE allocating bf/obj so a Proxy getPrototypeOf
+        // trap cannot move or sweep unrooted newly allocated cells.
+        const target_proto_val: Value = if (target.proxyHandler() != null or target.proxy_revoked) blk: {
+            const p = try self.proxyGetProto(self.tempRoot(target_root, Value.obj(target)).asObj());
+            break :blk if (p.isObject()) p else Value.nul();
+        } else if (self.effectiveProto(self.tempRoot(target_root, Value.obj(target)).asObj())) |p|
+            Value.obj(p)
+        else
+            Value.nul();
+        const proto_root = try self.pushTempRoot(target_proto_val);
+        defer self.restoreTempRoots(proto_root);
+
         const managed = gc_mod.allocationsAreManaged();
         const args_alloc = if (managed) gc_mod.temporaryAllocator(self.arena) else self.arena;
-        const duped_args: []const Value = if (bound_args.len > 0) try args_alloc.dupe(Value, bound_args) else &.{};
+        const duped_args: []Value = if (bound_args.len > 0) try args_alloc.alloc(Value, bound_args.len) else &.{};
         var args_handed_off = false;
         errdefer if (managed and !args_handed_off and duped_args.len > 0) args_alloc.free(duped_args);
+        for (0..bound_args.len) |idx| {
+            duped_args[idx] = self.tempRoot(args_root + idx, bound_args[idx]);
+        }
+
         const bf = try gc_mod.allocBoundFn(self.arena);
-        bf.* = .{ .target = Value.obj(target), .this = this, .args = duped_args, .gc_owned_args = managed and duped_args.len > 0 };
+        bf.* = .{
+            .target = self.tempRoot(target_root, Value.obj(target)),
+            .this = self.tempRoot(this_root, this),
+            .args = duped_args,
+            .gc_owned_args = managed and duped_args.len > 0,
+        };
         args_handed_off = true;
+        // Link bf into obj immediately after allocObj; no user code runs between
+        // allocBoundFn and allocObj, and we keep target_proto rooted across allocObj.
         const obj = try gc_mod.allocObj(self.arena);
-        const target_proto = if (target.proxyHandler() != null or target.proxy_revoked) blk: {
-            const p = try self.proxyGetProto(target);
-            break :blk if (p.isObject()) p.asObj() else null;
-        } else self.effectiveProto(target);
-        obj.* = .{ .proto = target_proto };
+        const cur_proto_val = self.tempRoot(proto_root, target_proto_val);
+        const cur_proto: ?*value.Object = if (cur_proto_val.isObject()) cur_proto_val.asObj() else null;
+        obj.* = .{ .proto = cur_proto };
         try obj.setBoundFunction(self.arena, @ptrCast(bf));
-        obj.setProtoExplicitNull(target_proto == null);
+        obj.setProtoExplicitNull(cur_proto == null);
         return obj;
     }
 
     fn installBoundMetadata(self: *Interpreter, obj: *value.Object, bound_len: f64, bound_name: Value) EvalError!void {
+        const obj_root = try self.pushTempRoot(Value.obj(obj));
+        defer self.restoreTempRoots(obj_root);
+        const name_root = try self.pushTempRoot(bound_name);
+        defer self.restoreTempRoots(name_root);
         const ro_attr: value.PropAttr = .{ .writable = false, .enumerable = false, .configurable = true };
-        try obj.setOwn(self.arena, self.root_shape, "length", Value.num(bound_len));
-        try obj.setAttr(self.arena, "length", ro_attr);
-        try obj.setOwn(self.arena, self.root_shape, "name", bound_name);
-        try obj.setAttr(self.arena, "name", ro_attr);
+        try self.tempRoot(obj_root, Value.obj(obj)).asObj().setOwn(self.arena, self.root_shape, "length", Value.num(bound_len));
+        try self.tempRoot(obj_root, Value.obj(obj)).asObj().setAttr(self.arena, "length", ro_attr);
+        try self.tempRoot(obj_root, Value.obj(obj)).asObj().setOwn(self.arena, self.root_shape, "name", self.tempRoot(name_root, bound_name));
+        try self.tempRoot(obj_root, Value.obj(obj)).asObj().setAttr(self.arena, "name", ro_attr);
     }
 
     fn makeBoundExact(self: *Interpreter, target: *value.Object, this: Value, bound_args: []const Value, bound_len: f64, bound_name: Value) EvalError!Value {
+        const name_root = try self.pushTempRoot(bound_name);
+        defer self.restoreTempRoots(name_root);
         const obj = try self.createBound(target, this, bound_args);
-        try self.installBoundMetadata(obj, bound_len, bound_name);
-        return Value.obj(obj);
+        const obj_root = try self.pushTempRoot(Value.obj(obj));
+        defer self.restoreTempRoots(obj_root);
+        try self.installBoundMetadata(self.tempRoot(obj_root, Value.obj(obj)).asObj(), bound_len, self.tempRoot(name_root, bound_name));
+        return self.tempRoot(obj_root, Value.obj(obj));
     }
 
     fn makeBound(self: *Interpreter, target: *value.Object, this: Value, bound_args: []const Value) EvalError!Value {
+        const target_root = try self.pushTempRoot(Value.obj(target));
+        defer self.restoreTempRoots(target_root);
         // BoundFunctionCreate precedes the observable target length/name reads
         // in Function.prototype.bind. Keep that ordering exact for proxies.
         const obj = try self.createBound(target, this, bound_args);
+        const obj_root = try self.pushTempRoot(Value.obj(obj));
+        defer self.restoreTempRoots(obj_root);
         // Per spec: a bound function's `length` is max(0, target.length - args)
         // and its `name` is "bound " + target.name. Both are
         // { writable: false, enumerable: false, configurable: true }.
-        const bound_len: f64 = if (try self.objectProtoHasOwn(target, "length")) blk: {
-            const tgt_len_v = try self.getProperty(Value.obj(target), "length");
+        const bound_len: f64 = if (try self.objectProtoHasOwn(self.tempRoot(target_root, Value.obj(target)).asObj(), "length")) blk: {
+            const tgt_len_v = try self.getProperty(self.tempRoot(target_root, Value.obj(target)), "length");
             if (!tgt_len_v.isNumber()) break :blk 0;
             const len_int = if (std.math.isNan(tgt_len_v.asNum())) @as(f64, 0) else @trunc(tgt_len_v.asNum());
             const bound_count: f64 = @floatFromInt(bound_args.len);
@@ -12084,16 +12593,21 @@ pub const Interpreter = struct {
         // SetFunctionLength precedes Get(target, "name"). Besides the proxy
         // access order, preserve the failure boundary: an OOM while publishing
         // length must not run a user-defined name getter.
-        try obj.setOwn(self.arena, self.root_shape, "length", Value.num(bound_len));
-        try obj.setAttr(self.arena, "length", ro_attr);
-        const tgt_name = try self.getProperty(Value.obj(target), "name");
+        const cur_obj = self.tempRoot(obj_root, Value.obj(obj)).asObj();
+        try cur_obj.setOwn(self.arena, self.root_shape, "length", Value.num(bound_len));
+        try cur_obj.setAttr(self.arena, "length", ro_attr);
+        const tgt_name = try self.getProperty(self.tempRoot(target_root, Value.obj(target)), "name");
         // The observable Get above stays eager. The resulting String is a flat
         // slice over shared prepend storage, so repeated bind() calls retain
         // linear bytes while every intermediate configurable name stays valid.
         const base_name = if (tgt_name.isString()) tgt_name else Value.str("");
-        try obj.setOwn(self.arena, self.root_shape, "name", try Value.boundName(self.arena, base_name));
-        try obj.setAttr(self.arena, "name", ro_attr);
-        return Value.obj(obj);
+        const bname = try Value.boundName(self.arena, base_name);
+        const bname_root = try self.pushTempRoot(bname);
+        defer self.restoreTempRoots(bname_root);
+        const final_obj = self.tempRoot(obj_root, Value.obj(obj)).asObj();
+        try final_obj.setOwn(self.arena, self.root_shape, "name", self.tempRoot(bname_root, bname));
+        try final_obj.setAttr(self.arena, "name", ro_attr);
+        return self.tempRoot(obj_root, Value.obj(obj));
     }
 
     pub fn makeErrorWithArgs(self: *Interpreter, name: []const u8, args: []const Value) EvalError!Value {
@@ -12253,17 +12767,20 @@ pub const Interpreter = struct {
             if (func.bytecode_execution_mode == .required)
                 return self.throwMissingRequiredChunk(func, "async");
             const result = try promise.newPromise(self);
-            const rp: *promise.Promise = @ptrCast(@alignCast(result.promiseData().?));
+            const result_root = try self.pushTempRoot(Value.obj(result));
+            defer self.restoreTempRoots(result_root);
             if (self.callPlain(func, args, this_val, new_target)) |rv| {
+                const rp: *promise.Promise = @ptrCast(@alignCast(self.tempRoot(result_root, Value.obj(result)).asObj().promiseData().?));
                 try promise.resolve(self, rp, rv);
             } else |err| {
                 if (err == error.Throw) {
                     const reason = self.exception;
                     self.exception = Value.undef();
+                    const rp: *promise.Promise = @ptrCast(@alignCast(self.tempRoot(result_root, Value.obj(result)).asObj().promiseData().?));
                     try promise.reject(self, rp, reason);
                 } else return err;
             }
-            return Value.obj(result);
+            return self.tempRoot(result_root, Value.obj(result));
         }
         // A VM-lowered plain function MUST run on the VM regardless of how it was
         // *entered*: its body resolves captured variables as frame upvalues
@@ -12403,6 +12920,7 @@ pub const Interpreter = struct {
             .caller_this_cell = self.this_cell,
             .caller_function = self.active_function,
             .caller_code_owner = self.call_state.current_code_owner,
+            .caller_pending_field_env = self.call_state.pending_field_env,
         };
         self.gc_tree_call_roots = &roots;
         defer self.gc_tree_call_roots = roots.previous;
@@ -12516,11 +13034,13 @@ pub const Interpreter = struct {
             self.call_state.current_private_map = saved_pm;
             self.call_state.current_code_owner = roots.caller_code_owner;
             self.call_state.pending_field_inits = saved_pfi;
+            self.call_state.pending_field_env = roots.caller_pending_field_env;
             self.call_state.pending_brand_names = saved_pbn;
         }
         // A derived constructor's field initializers + private brands wait for its
         // SuperCall.
         self.call_state.pending_field_inits = func.field_inits;
+        self.call_state.pending_field_env = func.class_env;
         self.call_state.pending_brand_names = if (func.is_derived_constructor or (func.is_arrow and func.arrow_in_derived_ctor))
             func.private_brand_names
         else
@@ -12643,7 +13163,7 @@ pub const Interpreter = struct {
         // default evaluation. A derived class waits until `super()` returns.
         if (func.is_class_constructor and !func.is_derived_constructor and self.this_value.isObject()) {
             for (func.private_brand_names) |bn| try self.addPrivateMethodOrAccessorChecked(self.this_value.asObj(), func.home_object, bn);
-            for (func.field_inits) |fi| _ = try self.eval(fi);
+            try self.evalInstanceFieldInits(func.field_inits, func.class_env);
             func = roots.function;
         }
 
@@ -12667,27 +13187,38 @@ pub const Interpreter = struct {
             else
                 self.eval(func.body);
         // FunctionDeclarationInstantiation: when the formals contain a parameter
-        // expression (a default Initializer), the body runs in a SEPARATE variable
-        // environment, so a closure created in the parameter list cannot see the
-        // body's `var`/function declarations (and vice-versa). A body `var` that
-        // names a parameter inherits the parameter's bound value.
-        var has_param_expr = false;
-        for (func.params) |p| if (p.default != null) {
-            has_param_expr = true;
-            break;
-        };
+        // expression (a default Initializer, or nested pattern default/computed
+        // key), the body runs in a SEPARATE variable environment, so a closure
+        // created in the parameter list cannot see the body's `var`/function
+        // declarations (and vice-versa). Any body `var` matching a bound
+        // parameter (simple, rest, or destructured) inherits its parameter value.
+        const has_param_expr = paramsContainExpression(func.params);
         if (func.body.* == .block) {
             if (has_param_expr) {
                 const body_env = try gc_mod.allocEnv(self.arena);
+                call_env = roots.environment.?;
+                func = roots.function;
                 self.initEnvironment(body_env, call_env, true);
                 self.env = body_env;
                 try self.hoistVarNames(func.body.block);
+                call_env = roots.environment.?;
+                func = roots.function;
                 if (body_env.vars.contains(body_env.bindingHashContext(), "arguments")) {
                     if (call_env.get("arguments")) |av| try body_env.put("arguments", av);
                 }
+                const param_alloc = self.scratch_allocator orelse gc_mod.temporaryAllocator(self.arena);
+                var param_names: std.ArrayListUnmanaged([]const u8) = .empty;
+                defer param_names.deinit(param_alloc);
                 for (func.params) |p| {
-                    if (p.pattern == null and !p.is_rest and body_env.vars.contains(body_env.bindingHashContext(), p.name)) {
-                        if (call_env.get(p.name)) |pv| try body_env.put(p.name, pv);
+                    if (p.pattern) |pat| {
+                        try self.collectPatternNames(pat, &param_names, param_alloc);
+                    } else if (p.name.len > 0) {
+                        try param_names.append(param_alloc, p.name);
+                    }
+                }
+                for (param_names.items) |pname| {
+                    if (body_env.vars.contains(body_env.bindingHashContext(), pname)) {
+                        if (call_env.get(pname)) |pv| try body_env.put(pname, pv);
                     }
                 }
             } else {
@@ -13094,23 +13625,52 @@ pub const Interpreter = struct {
         // A Proxy without a `construct` trap constructs its target with the
         // same newTarget (10.5.13 step 7); forwarded in a loop, as for [[Call]]
         // (#968).
+        var cur_new_target = new_target;
         while (obj.proxyHandler() != null or obj.proxy_revoked) {
             const target = obj.proxyTarget() orelse return self.throwError("TypeError", "Cannot perform 'construct' on a proxy that has been revoked");
+            const handler = obj.proxyHandler() orelse return self.throwError("TypeError", "Cannot perform 'construct' on a proxy that has been revoked");
             // A Proxy has a [[Construct]] method only if its target is a
             // constructor; if not, `new proxy()` is a TypeError before the
             // construct trap runs (10.5.13).
             if (!obj.proxyIsConstructor()) return throwNotAConstructor(self, callee, site);
+            // Pre-capture and root handler, target, and newTarget before
+            // GetMethod(handler, "construct") so a getter revoking the proxy
+            // cannot null-deref `proxyHandler()` or stale GC pointers.
+            const target_root = try self.pushTempRoot(Value.obj(target));
+            defer self.restoreTempRoots(target_root);
+            const handler_root = try self.pushTempRoot(Value.obj(handler));
+            defer self.restoreTempRoots(handler_root);
+            const nt_root = try self.pushTempRoot(cur_new_target);
+            defer self.restoreTempRoots(nt_root);
+            const args_root = self.gc_temp_roots.items.len;
+            defer self.restoreTempRoots(args_root);
+            for (args) |a| _ = try self.pushTempRoot(a);
             if (try self.proxyTrap(obj, "construct")) |trap| {
+                const trap_root = try self.pushTempRoot(trap);
+                defer self.restoreTempRoots(trap_root);
                 const arr = try self.newArray();
-                for (args) |a| try arr.asObj().appendElement(self.arena, a);
-                const res = try self.callValueWithThis(trap, &.{ Value.obj(target), arr, new_target }, Value.obj(obj.proxyHandler().?));
+                const arr_root = try self.pushTempRoot(arr);
+                defer self.restoreTempRoots(arr_root);
+                for (0..args.len) |idx| {
+                    try self.tempRoot(arr_root, arr).asObj().appendElement(self.arena, self.tempRoot(args_root + idx, args[idx]));
+                }
+                const res = try self.callValueWithThis(
+                    self.tempRoot(trap_root, trap),
+                    &.{
+                        self.tempRoot(target_root, Value.obj(target)),
+                        self.tempRoot(arr_root, arr),
+                        self.tempRoot(nt_root, cur_new_target),
+                    },
+                    self.tempRoot(handler_root, Value.obj(handler)),
+                );
                 // The [[Construct]] trap must return an Object (10.5.13 step 11).
-                if (!res.isObject() or res.asObj().is_symbol or res.asObj().is_bigint)
+                if (!builtins.isRealObject(res))
                     return self.throwError("TypeError", "Result from Proxy handler's 'construct' method should be an object");
                 return res;
             }
-            obj = target;
-            callee = Value.obj(target);
+            cur_new_target = self.tempRoot(nt_root, cur_new_target);
+            callee = self.tempRoot(target_root, Value.obj(target));
+            obj = callee.asObj();
         }
         if (obj.boundFunction()) |erased| {
             // `new (fn.bind(...))(...)`: construct the target with bound args
@@ -13175,19 +13735,48 @@ pub const Interpreter = struct {
             return nf(@ptrCast(self), Value.undef(), args); // native ctor (Array, Map, RegExp, ...)
         }
         if (obj.jsFunction()) |erased| {
-            const func: *Function = @ptrCast(@alignCast(erased));
+            var func: *Function = @ptrCast(@alignCast(erased));
             // Arrow / async / generator functions and concise methods / accessors
             // are not constructors (a class constructor is not flagged is_method).
             if (func.is_arrow or func.is_async or func.is_generator or func.is_method)
                 return throwNotAConstructor(self, callee, site);
-            // OrdinaryCreateFromConstructor: the instance proto comes from NewTarget.
+            // ECMA-262 10.2.2 [[Construct]] step 5: only base constructors perform
+            // OrdinaryCreateFromConstructor(newTarget, "%Object.prototype%").
+            // Derived constructors leave `this` uninitialized until `super()` and
+            // must NOT eagerly read `newTarget.prototype` before body execution.
+            if (func.is_derived_constructor) {
+                return self.callFunctionNT(func, args, Value.undef(), cur_new_target);
+            }
+            const callee_root = try self.pushTempRoot(callee);
+            defer self.restoreTempRoots(callee_root);
+            const nt_root = try self.pushTempRoot(cur_new_target);
+            defer self.restoreTempRoots(nt_root);
+            const args_root = self.gc_temp_roots.items.len;
+            defer self.restoreTempRoots(args_root);
+            for (args) |a| _ = try self.pushTempRoot(a);
+            // Resolve prototype BEFORE allocating `inst` so a `newTarget.prototype`
+            // getter cannot move or collect an unrooted `inst`.
+            const proto_obj: ?*value.Object = if (cur_new_target.isObject())
+                try self.ctorRealmIntrinsicProto(cur_new_target.asObj(), "Object")
+            else
+                try self.protoObject(obj);
+            const proto_val: Value = if (proto_obj) |p| Value.obj(p) else Value.nul();
+            const proto_root = try self.pushTempRoot(proto_val);
+            defer self.restoreTempRoots(proto_root);
             const inst = try gc_mod.allocObj(self.arena);
-            inst.* = .{ .proto = if (new_target.isObject()) try self.ctorRealmIntrinsicProto(new_target.asObj(), "Object") else try self.protoObject(obj) };
-            try inst.setCtorRef(self.arena, obj);
+            const cur_proto_val = self.tempRoot(proto_root, proto_val);
+            inst.* = .{ .proto = if (cur_proto_val.isObject()) cur_proto_val.asObj() else null };
             const this_val = Value.obj(inst);
             const this_root = try self.pushTempRoot(this_val);
             defer self.restoreTempRoots(this_root);
-            const ret = try self.callFunctionNT(func, args, this_val, new_target);
+            const cur_callee = self.tempRoot(callee_root, callee).asObj();
+            try self.tempRoot(this_root, this_val).asObj().setCtorRef(self.arena, cur_callee);
+            func = @ptrCast(@alignCast(self.tempRoot(callee_root, callee).asObj().jsFunction().?));
+            const rooted_args: []const Value = if (self.gc != null and args.len > 0)
+                self.gc_temp_roots.items[args_root .. args_root + args.len]
+            else
+                args;
+            const ret = try self.callFunctionNT(func, rooted_args, self.tempRoot(this_root, this_val), self.tempRoot(nt_root, cur_new_target));
             // [[Construct]] returns the implicit receiver when the body has no
             // object result. A nested initializer may have moved that receiver.
             return if (builtins.isRealObject(ret)) ret else self.tempRoot(this_root, this_val);
@@ -13646,6 +14235,13 @@ pub const Interpreter = struct {
     /// its one-allocation behavior and OOM footprint unchanged.
     fn takeUnpublishedObjectAllocation(self: *Interpreter) EvalError!*value.Object {
         if (self.gc == null) return gc_mod.allocObject(null, self.arena);
+        const safe_epoch = gc_mod.reserveBatchEpochIfSafe(self.gc) orelse {
+            self.gc_object_reserve.clearRetainingCapacity();
+            return gc_mod.allocObject(self.gc, self.arena);
+        };
+        if (self.gc_object_reserve.items.len != 0 and self.gc_object_reserve_epoch != safe_epoch) {
+            self.gc_object_reserve.clearRetainingCapacity();
+        }
         if (self.gc_object_reserve.items.len == 0) {
             const reserve_batch = 16;
             if (self.gc_unpublished_object_warmup < reserve_batch) {
@@ -13656,22 +14252,24 @@ pub const Interpreter = struct {
             var fresh: [reserve_batch]*value.Object = undefined;
             const count = try gc_mod.allocObjectBatch(self.gc, self.arena, &fresh);
             std.debug.assert(count != 0);
+            const post_epoch = gc_mod.reserveBatchEpochIfSafe(self.gc) orelse return fresh[0];
             for (fresh[0..count]) |object|
                 self.gc_object_reserve.appendAssumeCapacity(object);
+            self.gc_object_reserve_epoch = post_epoch;
         }
         return self.gc_object_reserve.pop().?;
     }
 
     pub fn newUnpublishedObject(self: *Interpreter) EvalError!Value {
         const obj = try self.takeUnpublishedObjectAllocation();
-        obj.proto = self.objectProto();
+        obj.setProtoAtomic(self.objectProto());
         return Value.obj(obj);
     }
 
     pub fn newUnpublishedArray(self: *Interpreter) EvalError!Value {
         const obj = try self.takeUnpublishedObjectAllocation();
         obj.is_array = true;
-        obj.proto = self.arrayProto();
+        obj.setProtoAtomic(self.arrayProto());
         return Value.obj(obj);
     }
 
@@ -13700,6 +14298,10 @@ pub const Interpreter = struct {
             }
         }
         return null;
+    }
+
+    pub fn realmIntrinsicProto(self: *const Interpreter, intrinsic: []const u8) ?*value.Object {
+        return envIntrinsicProto(rootEnv(self.env), intrinsic);
     }
 
     fn envIntrinsicProto(env: *Environment, intrinsic: []const u8) ?*value.Object {
@@ -14809,9 +15411,11 @@ pub const Interpreter = struct {
     /// synchronously; later coercion/validation failures reject the promise.
     fn evalImportCall(self: *Interpreter, spec_node: *Node, options_node: ?*Node, phase: []const u8) EvalError!Value {
         const specv = try self.eval(spec_node);
+        const spec_root = try self.pushTempRoot(specv);
+        defer self.restoreTempRoots(spec_root);
         const optionsv: Value = if (options_node) |on| try self.eval(on) else Value.undef();
 
-        return self.finishImportCall(specv, optionsv, phase);
+        return self.finishImportCall(self.tempRoot(spec_root, specv), optionsv, phase);
     }
 
     const DynamicImportJob = struct {
@@ -14823,6 +15427,7 @@ pub const Interpreter = struct {
         module_type: []const u8,
         promise: *promise.Promise,
         specifier_owned: bool = false,
+        module_type_owned: bool = false,
     };
 
     fn dynamicImportJobFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -14845,84 +15450,115 @@ pub const Interpreter = struct {
     /// `yield` inside a generator argument suspends before the import promise is
     /// created, while later coercion/validation failures still reject it.
     pub fn finishImportCall(self: *Interpreter, specv: Value, optionsv: Value, phase: []const u8) EvalError!Value {
+        const spec_root = try self.pushTempRoot(specv);
+        defer self.restoreTempRoots(spec_root);
+        const options_root = try self.pushTempRoot(optionsv);
+        defer self.restoreTempRoots(options_root);
         const pobj = try promise.newPromise(self);
-        const p = promise.promiseOf(Value.obj(pobj)).?;
-        const spec = self.toStringV(specv) catch {
+        const pobj_root = try self.pushTempRoot(Value.obj(pobj));
+        defer self.restoreTempRoots(pobj_root);
+        const scratch = gc_mod.temporaryAllocator(self.arena);
+        var spec_buf: OperandFrame(1) = .{};
+        spec_buf.enter(self);
+        defer spec_buf.leave(self);
+        const spec_owned = self.toStringWtf8Rooted(self.tempRoot(spec_root, specv), spec_buf.slot(0)) catch |err| {
+            if (err != error.Throw) return err;
+            const p = promise.promiseOf(self.tempRoot(pobj_root, Value.obj(pobj))).?;
             try promise.reject(self, p, self.exception);
-            return Value.obj(pobj);
+            return self.tempRoot(pobj_root, Value.obj(pobj));
         };
+        const spec_copy = try scratch.dupe(u8, spec_owned);
+        defer scratch.free(spec_copy);
         // EvaluateImportCall steps 10-11: validate the options/import-attributes
         // argument. A non-undefined options that is not an Object, a non-Object
         // `with`, or a non-String attribute value all reject with a TypeError.
         // (Attributes are otherwise ignored — every module is the host's source.)
-        const module_type = self.validateImportOptions(optionsv) catch {
+        const module_type_val = self.validateImportOptions(self.tempRoot(options_root, optionsv), scratch) catch |err| {
+            if (err != error.Throw) return err;
+            const p = promise.promiseOf(self.tempRoot(pobj_root, Value.obj(pobj))).?;
             try promise.reject(self, p, self.exception);
-            return Value.obj(pobj);
+            return self.tempRoot(pobj_root, Value.obj(pobj));
         };
+        defer if (module_type_val.len > 0) scratch.free(module_type_val);
         // Resolve+load the module from the PromiseJobs queue. Argument
         // evaluation/coercion above is immediate, but the module graph itself
         // cannot preempt the currently evaluating module.
         if (self.dyn_import) |f| {
             const managed = gc_mod.allocationsAreManaged();
             const payload_alloc = if (managed) gc_mod.temporaryAllocator(self.arena) else self.arena;
-            const owned_spec = if (managed) try payload_alloc.dupe(u8, spec) else spec;
+            const owned_spec = try payload_alloc.dupe(u8, spec_copy);
             var handed_off = false;
             errdefer if (managed and !handed_off) payload_alloc.free(owned_spec);
+            const owned_module_type: []const u8 = if (module_type_val.len > 0) try payload_alloc.dupe(u8, module_type_val) else "";
+            errdefer if (managed and !handed_off and owned_module_type.len > 0) payload_alloc.free(owned_module_type);
             const data = try payload_alloc.create(DynamicImportJob);
             errdefer if (managed and !handed_off) payload_alloc.destroy(data);
+            const job = try gc_mod.allocObj(self.arena);
+            const cur_p = promise.promiseOf(self.tempRoot(pobj_root, Value.obj(pobj))).?;
             data.* = .{
                 .hook = f,
                 .hook_ctx = self.dyn_import_ctx.?,
                 .referrer = self.call_state.cur_module,
                 .specifier = owned_spec,
                 .phase = phase,
-                .module_type = module_type,
-                .promise = p,
+                .module_type = owned_module_type,
+                .promise = cur_p,
                 .specifier_owned = managed,
+                .module_type_owned = managed and owned_module_type.len > 0,
             };
-            const job = try gc_mod.allocObj(self.arena);
             job.* = .{
                 .native = dynamicImportJobFn,
                 .private_data = @ptrCast(data),
                 .private_data_tag = if (managed) .owned_native_payload else .none,
             };
             handed_off = true;
-            try installNativeProps(self.arena, self.root_shape, job, "", 1);
+            const job_root = try self.pushTempRoot(Value.obj(job));
+            defer self.restoreTempRoots(job_root);
+            try installNativeProps(self.arena, self.root_shape, self.tempRoot(job_root, Value.obj(job)).asObj(), "", 1);
             const tick_obj = try promise.newPromise(self);
-            const tick = promise.promiseOf(Value.obj(tick_obj)).?;
-            _ = try promise.then(self, tick, Value.obj(job), Value.undef());
-            try promise.resolve(self, tick, Value.undef());
+            const tick_root = try self.pushTempRoot(Value.obj(tick_obj));
+            defer self.restoreTempRoots(tick_root);
+            const tick = promise.promiseOf(self.tempRoot(tick_root, Value.obj(tick_obj))).?;
+            _ = try promise.then(self, tick, self.tempRoot(job_root, Value.obj(job)), Value.undef());
+            try promise.resolve(self, promise.promiseOf(self.tempRoot(tick_root, Value.obj(tick_obj))).?, Value.undef());
         } else {
             const err = try self.makeError("TypeError", "dynamic import is not available in this context");
-            try promise.reject(self, p, err);
+            const cur_p = promise.promiseOf(self.tempRoot(pobj_root, Value.obj(pobj))).?;
+            try promise.reject(self, cur_p, err);
         }
-        return Value.obj(pobj);
+        return self.tempRoot(pobj_root, Value.obj(pobj));
     }
 
     /// Validate the second argument of `import(specifier, options)` per
     /// EvaluateImportCall: options (when present) must be an Object; its `with`
     /// attribute (when present) must be an Object whose every own enumerable
-    /// value is a String. Throws a TypeError otherwise. Returns the `type`
-    /// attribute value when present.
-    fn validateImportOptions(self: *Interpreter, options: Value) EvalError![]const u8 {
+    /// value is a String. Throws a TypeError otherwise. Returns an owned WTF-8
+    /// copy of the `type` attribute value (allocated from `out_alloc`), or `""`.
+    fn validateImportOptions(self: *Interpreter, options: Value, out_alloc: std.mem.Allocator) EvalError![]const u8 {
         if (options.isUndefined()) return "";
-        if (!options.isObject() or options.asObj().is_symbol or options.asObj().is_bigint)
+        if (!builtins.isRealObject(options))
             return self.throwError("TypeError", "import() options must be an object");
         const attrs = try self.getProperty(options, "with");
         if (attrs.isUndefined()) return "";
-        if (!attrs.isObject() or attrs.asObj().is_symbol or attrs.asObj().is_bigint)
+        if (!builtins.isRealObject(attrs))
             return self.throwError("TypeError", "import() 'with' attributes must be an object");
-        var module_type: []const u8 = "";
-        const attrs_obj = attrs.asObj();
-        var keys_snapshot = try self.objectOwnKeysList(attrs_obj);
+        const attrs_root = try self.pushTempRoot(attrs);
+        defer self.restoreTempRoots(attrs_root);
+        var module_type: []u8 = &.{};
+        errdefer if (module_type.len > 0) out_alloc.free(module_type);
+        var keys_snapshot = try self.objectOwnKeysList(self.tempRoot(attrs_root, attrs).asObj());
         defer keys_snapshot.deinit();
         const keys = keys_snapshot.items;
         for (keys) |k| {
             if (value.isSymbolKey(k)) continue;
-            if (!try self.objectProtoPropertyIsEnumerable(attrs_obj, k)) continue;
-            const v = try self.getProperty(attrs, k);
+            if (!try self.objectProtoPropertyIsEnumerable(self.tempRoot(attrs_root, attrs).asObj(), k)) continue;
+            const v = try self.getProperty(self.tempRoot(attrs_root, attrs), k);
             if (!v.isString()) return self.throwError("TypeError", "import attribute values must be strings");
-            if (std.mem.eql(u8, k, "type")) module_type = v.asStr();
+            if (std.mem.eql(u8, k, "type")) {
+                const owned = try v.asWtf8Owned(out_alloc);
+                if (module_type.len > 0) out_alloc.free(module_type);
+                module_type = owned;
+            }
         }
         return module_type;
     }
@@ -14963,12 +15599,16 @@ pub const Interpreter = struct {
     pub fn awaitValueSpec(self: *Interpreter, v: Value) EvalError!Value {
         const wrapped = try promiseResolveValue(self, v);
         const p = promise.promiseOf(wrapped).?;
+        const p_root = try self.pushTempPromiseRoot(p);
+        defer self.restoreTempPromiseRoots(p_root);
         _ = try self.runOneMicrotask();
-        return self.awaitPromiseSettledValue(p);
+        return self.awaitPromiseSettledValue(self.tempPromiseRoot(p_root, p));
     }
 
     fn awaitPromiseSettledValue(self: *Interpreter, p: *promise.Promise) EvalError!Value {
-        while (promise.snapshot(p).state == .pending) {
+        const p_root = try self.pushTempPromiseRoot(p);
+        defer self.restoreTempPromiseRoots(p_root);
+        while (promise.snapshot(self.tempPromiseRoot(p_root, p)).state == .pending) {
             if (try self.runOneMicrotask()) {
                 continue;
             }
@@ -14999,7 +15639,7 @@ pub const Interpreter = struct {
             }
             break; // nothing left to settle it
         }
-        const done = promise.snapshot(p);
+        const done = promise.snapshot(self.tempPromiseRoot(p_root, p));
         return switch (done.state) {
             .fulfilled => done.value,
             .rejected => blk: {
@@ -15031,13 +15671,15 @@ pub const Interpreter = struct {
         if (std.fmt.parseInt(i128, s, 10)) |v| return self.makeBigInt(v) else |_| {}
         const o = try gc_mod.allocObj(self.arena);
         o.* = .{ .is_bigint = true };
-        try o.setPrimitiveState(self.arena, .{ .bigint = .{ .text = .init(s) } });
+        try o.setBigIntText(self.arena, s);
         try self.finishBigInt(o);
         return Value.obj(o);
     }
 
     pub fn makeBigIntFromNumber(self: *Interpreter, n: f64) EvalError!Value {
-        var managed = try std.math.big.int.Managed.init(self.arena);
+        const scratch = gc_mod.temporaryAllocator(self.arena);
+        var managed = try std.math.big.int.Managed.init(scratch);
+        defer managed.deinit();
         const limb_bits = @bitSizeOf(std.math.big.Limb);
         try managed.ensureCapacity((1076 + limb_bits - 1) / limb_bits);
         var mutable = managed.toMutable();
@@ -15275,12 +15917,13 @@ pub const Interpreter = struct {
                 }
             },
             .string => {
-                var code_units = StringCodeUnitIterator.initValue(src);
+                const len = utf16LenOfValue(self.tempRoot(source_root, src));
                 var i: usize = 0;
-                while (code_units.next()) |cu| : (i += 1) {
+                while (i < len) : (i += 1) {
                     var idx_buf: [24]u8 = undefined;
                     const idx_key = std.fmt.bufPrint(&idx_buf, "{d}", .{i}) catch unreachable;
-                    try self.defineLiteralDataProp(self.tempRoot(target_root, target).asObj(), idx_key, try self.stringValueFromCodeUnit(cu.unit));
+                    const ch = try self.stringIndexValueOf(self.tempRoot(source_root, src), i) orelse break;
+                    try self.defineLiteralDataProp(self.tempRoot(target_root, target).asObj(), idx_key, ch);
                 }
             },
             else => {}, // null/undefined/number/boolean spread → no own enumerable props
@@ -15346,13 +15989,18 @@ pub const Interpreter = struct {
                 }
                 break :blk try self.evalNamed(p.value, p.key);
             } else try self.eval(p.value);
-            const object = self.tempRoot(object_root, v).asObj();
+            const pv_root = try self.pushTempRoot(pv);
+            defer self.restoreTempRoots(pv_root);
+            var object = self.tempRoot(object_root, v).asObj();
             // ToPropertyKey precedes value evaluation, but its retained primitive
             // (and any borrowed string bytes) may move while evaluating the value.
             const current_key = if (key_root) |root| self.tempRoot(root, kv.?) else null;
-            const encoded_key_owned = current_key == null and p.key.len > 0 and p.key[0] == 0;
-            const key = if (current_key) |k| try self.keyOf(k) else try value.encodeStringKey(scratch, p.key);
-            defer if (encoded_key_owned) scratch.free(key);
+            var key_scratch = self.stringScratch();
+            defer key_scratch.deinit();
+            const key = if (current_key) |k|
+                try key_scratch.allocator().dupe(u8, try self.keyOfIn(key_scratch.allocator(), k))
+            else
+                try value.encodeStringKey(key_scratch.allocator(), p.key);
             // The name a method/accessor takes from this key (a symbol shows as
             // `[description]`, not its internal key).
             const temp_name: TempKeyDisplayName = if (p.value.* == .class_expr)
@@ -15365,39 +16013,45 @@ pub const Interpreter = struct {
             const name_str = temp_name.bytes;
             switch (p.accessor) {
                 .none => {
+                    const cur_pv = self.tempRoot(pv_root, pv);
                     if (p.proto_setter) { // only the `__proto__: value` colon form
                         // Only an Object or null sets [[Prototype]]; any other
                         // value (incl. a Symbol/BigInt, which are object-tagged) is
                         // discarded without creating an own `__proto__` property.
-                        if (builtins.isRealObject(pv)) object.setProtoAtomic(pv.asObj());
-                        if (pv.isNull()) object.setProtoAtomic(null);
+                        if (builtins.isRealObject(cur_pv)) object.setProtoAtomic(cur_pv.asObj());
+                        if (cur_pv.isNull()) object.setProtoAtomic(null);
                         continue;
                     }
                     // A concise method's [[HomeObject]] is the object being built,
                     // so `super` inside it resolves on the object's prototype.
                     if (p.value.* == .function and p.value.function.is_method)
-                        if (funcOf(pv)) |f| {
+                        if (funcOf(cur_pv)) |f| {
                             f.home_object = object;
                             gc_mod.barrierFunctionEdge(f, object);
                         };
-                    try self.maybeNameAnon(pv, p.value, name_str);
-                    try self.defineLiteralDataProp(object, key, pv);
+                    try self.maybeNameAnon(cur_pv, p.value, name_str);
+                    object = self.tempRoot(object_root, v).asObj();
+                    try self.defineLiteralDataProp(object, key, self.tempRoot(pv_root, pv));
                 },
                 .get => {
-                    if (funcOf(pv)) |f| {
+                    const cur_pv = self.tempRoot(pv_root, pv);
+                    if (funcOf(cur_pv)) |f| {
                         f.home_object = object;
                         gc_mod.barrierFunctionEdge(f, object);
                     }
-                    try self.nameAccessor(pv, "get", name_str);
-                    try self.defineAccessor(object, key, pv, null);
+                    try self.nameAccessor(cur_pv, "get", name_str);
+                    object = self.tempRoot(object_root, v).asObj();
+                    try self.defineAccessor(object, key, self.tempRoot(pv_root, pv), null);
                 },
                 .set => {
-                    if (funcOf(pv)) |f| {
+                    const cur_pv = self.tempRoot(pv_root, pv);
+                    if (funcOf(cur_pv)) |f| {
                         f.home_object = object;
                         gc_mod.barrierFunctionEdge(f, object);
                     }
-                    try self.nameAccessor(pv, "set", name_str);
-                    try self.defineAccessor(object, key, null, pv);
+                    try self.nameAccessor(cur_pv, "set", name_str);
+                    object = self.tempRoot(object_root, v).asObj();
+                    try self.defineAccessor(object, key, null, self.tempRoot(pv_root, pv));
                 },
             }
         }
@@ -15416,8 +16070,22 @@ pub const Interpreter = struct {
     }
 
     fn makeRegexWithConstructorTarget(self: *Interpreter, pattern: []const u8, flags: []const u8, constructor_target: ?*value.Object) EvalError!Value {
+        const resolved_proto: ?*value.Object = if (constructor_target) |target|
+            // GetPrototypeFromConstructor: new.target.prototype, or new.target's
+            // realm's %RegExp.prototype% when that is not an Object.
+            try self.ctorRealmIntrinsicProto(target, "RegExp")
+        else
+            null;
+        return self.makeRegexWithProto(pattern, flags, resolved_proto);
+    }
+
+    pub fn makeRegexWithProto(self: *Interpreter, pattern: []const u8, flags: []const u8, resolved_proto: ?*value.Object) EvalError!Value {
+        const root_mark = self.gc_temp_roots.items.len;
+        defer self.restoreTempRoots(root_mark);
+        const proto_root = if (resolved_proto) |p| try self.pushTempRoot(Value.obj(p)) else 0;
         try self.validateRegExpFlags(flags);
         const o = (try self.newObject()).asObj();
+        const o_root = try self.pushTempRoot(Value.obj(o));
         o.behavior.is_regex = true;
         // An empty pattern's [[OriginalSource]] is "(?:)" (so `//`, `new RegExp()`,
         // `new RegExp("")` all match the empty string and report that source).
@@ -15440,20 +16108,23 @@ pub const Interpreter = struct {
             regex_state.flags = dup_flags;
             regex_state.owned = owned_regex;
         }
-        try self.setProp(o, "lastIndex", Value.num(0));
-        try o.setAttr(self.arena, "lastIndex", .{ .writable = true, .enumerable = false, .configurable = false });
-        if (constructor_target) |target| {
-            // GetPrototypeFromConstructor: new.target.prototype, or new.target's
-            // realm's %RegExp.prototype% when that is not an Object.
-            o.setProtoAtomic(try self.ctorRealmIntrinsicProto(target, "RegExp"));
+        try self.setProp(self.tempRoot(o_root, Value.obj(o)).asObj(), "lastIndex", Value.num(0));
+        const live_o = self.tempRoot(o_root, Value.obj(o)).asObj();
+        try live_o.setAttr(self.arena, "lastIndex", .{ .writable = true, .enumerable = false, .configurable = false });
+        if (resolved_proto) |p| {
+            live_o.setProtoAtomic(self.tempRoot(proto_root, Value.obj(p)).asObj());
         } else if (self.env.get("RegExp")) |c| {
-            if (c.isObject()) o.setProtoAtomic(try self.protoObject(c.asObj()));
+            if (c.isObject()) {
+                const default_proto = try self.protoObject(c.asObj());
+                self.tempRoot(o_root, Value.obj(o)).asObj().setProtoAtomic(default_proto);
+            }
         }
         // Eagerly validate even an unused RegExp. Repeated construction may
         // reuse the immutable program, never the freshly allocated JS object.
-        var program = try self.compileRegex(o);
+        const final_o = self.tempRoot(o_root, Value.obj(o)).asObj();
+        var program = try self.compileRegex(final_o);
         program.release();
-        return Value.obj(o);
+        return Value.obj(final_o);
     }
 
     /// RegExpCreate and a RegularExpressionLiteral always allocate from the
@@ -15569,7 +16240,8 @@ pub const Interpreter = struct {
         };
         const compiled = try scratch.create(regex.Regex);
         var diagnostic: ?regex.CompileErrorReason = null;
-        compiled.* = regex.Regex.compileWithFlagsDiagnostic(scratch, src, cf, &diagnostic) catch {
+        compiled.* = regex.Regex.compileWithFlagsDiagnostic(scratch, src, cf, &diagnostic) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
             if (diagnostic) |reason|
                 return self.throwError("SyntaxError", regexp_compat.compileErrorMessage(reason));
             return self.throwError("SyntaxError", "invalid regular expression");
@@ -15664,16 +16336,15 @@ pub const Interpreter = struct {
             return Value.obj(o);
         }
         if (eq(name, "exec")) {
-            // ToString(S) once, kept in a published slot: `input` borrows this
-            // cell's bytes across the `lastIndex` coercion (user code) and the
-            // result allocations below, and the legacy statics retain it.
-            var subject = [1]Value{try self.toStringValue(arg0(args))};
-            var subject_roots = OperandRoots{ .previous = self.gc_operand_roots, .values = &subject };
-            if (self.gc != null) self.gc_operand_roots = &subject_roots;
-            defer if (self.gc != null) {
-                self.gc_operand_roots = subject_roots.previous;
-            };
-            const src = subject[0];
+            // Keep `o`, subject string, result array, and sub-objects rooted across
+            // `lastIndex` coercion (user code) and result allocations so a moving
+            // GC cannot invalidate any live handle.
+            var exec_roots: OperandFrame(4) = .{};
+            exec_roots.enter(self);
+            defer exec_roots.leave(self);
+            exec_roots.slot(0).* = Value.obj(o);
+            exec_roots.slot(1).* = try self.toStringValue(arg0(args));
+            const src = exec_roots.slot(1).*;
             // The regex engine scans `input` as WTF-8, so a flat-latin1 subject
             // cell must be re-encoded (not read as its raw 1-byte-per-unit image).
             const tmp_alloc = gc_mod.temporaryAllocator(self.arena);
@@ -15690,8 +16361,9 @@ pub const Interpreter = struct {
             const ascii = src.isString() and src.strIsAscii();
             // RegExpBuiltinExec always reads/coerces `lastIndex`; it only uses it
             // as the search start for global/sticky regexps.
-            const li = toLen(try self.toNumberV(try self.getProperty(Value.obj(o), "lastIndex")));
-            const flags = o.regexFlags();
+            const li = toLen(try self.toNumberV(try self.getProperty(exec_roots.slot(0).*, "lastIndex")));
+            const re_obj = exec_roots.slot(0).*.asObj();
+            const flags = re_obj.regexFlags();
             const global = std.mem.indexOfScalar(u8, flags, 'g') != null;
             const sticky = std.mem.indexOfScalar(u8, flags, 'y') != null;
             const unicode = std.mem.indexOfScalar(u8, flags, 'u') != null or std.mem.indexOfScalar(u8, flags, 'v') != null;
@@ -15700,11 +16372,11 @@ pub const Interpreter = struct {
             const search_input = if (ascii) input else try self.regexpSearchInput(input, unicode);
             const start_units = if (global or sticky) li else 0;
             if (start_units > utf16LenOfStringA(input, ascii)) {
-                if (global or sticky) try self.setRegExpLastIndex(o, 0);
+                if (global or sticky) try self.setRegExpLastIndex(exec_roots.slot(0).*.asObj(), 0);
                 return Value.nul();
             }
             const start = byteOffsetForUtf16IndexA(search_input, start_units, ascii);
-            var program = try self.compileRegex(o);
+            var program = try self.compileRegex(exec_roots.slot(0).*.asObj());
             defer program.release();
             const re = program.program();
             const found = try self.regexFindFrom(&program, search_input, start);
@@ -15714,29 +16386,36 @@ pub const Interpreter = struct {
                 const m = owned_match.value;
                 // Sticky matches must begin exactly at lastIndex.
                 if (sticky and m.start != start) {
-                    try self.setRegExpLastIndex(o, 0);
+                    try self.setRegExpLastIndex(exec_roots.slot(0).*.asObj(), 0);
                     return Value.nul();
                 }
                 const mstart = m.start;
                 const mend = m.end;
-                if (global or sticky) try self.setRegExpLastIndex(o, @floatFromInt(utf16IndexForByteOffsetA(search_input, mend, ascii)));
+                if (global or sticky) try self.setRegExpLastIndex(exec_roots.slot(0).*.asObj(), @floatFromInt(utf16IndexForByteOffsetA(search_input, mend, ascii)));
                 // Borrowed legacy slices + reuse of the source string cell avoid an
                 // O(n) input/context copy per call, so exec-in-a-loop stays O(n)
                 // (search_input is arena/cell lifetime — same as the fast path).
-                try recordRegexpLegacyBorrowed(self, subject[0], search_input, m);
-                const arr = try self.newArray();
-                try arr.asObj().appendElement(self.arena, try self.stringValueFromSearchSpan(input, search_input, mstart, mend, null));
-                for (0..m.captures.len) |i| try arr.asObj().appendElement(self.arena, try self.captureValSpan(m, i, input, search_input, null));
-                try self.setProp(arr.asObj(), "index", Value.num(@floatFromInt(utf16IndexForByteOffsetA(search_input, mstart, ascii))));
-                try self.setProp(arr.asObj(), "input", subject[0]);
+                try recordRegexpLegacyBorrowed(self, exec_roots.slot(1).*, search_input, m);
+                exec_roots.slot(2).* = try self.newArray();
+                exec_roots.slot(3).* = try self.stringValueFromSearchSpan(input, search_input, mstart, mend, null);
+                try exec_roots.slot(2).*.asObj().appendElement(self.arena, exec_roots.slot(3).*);
+                for (0..m.captures.len) |i| {
+                    exec_roots.slot(3).* = try self.captureValSpan(m, i, input, search_input, null);
+                    try exec_roots.slot(2).*.asObj().appendElement(self.arena, exec_roots.slot(3).*);
+                }
+                try self.setProp(exec_roots.slot(2).*.asObj(), "index", Value.num(@floatFromInt(utf16IndexForByteOffsetA(search_input, mstart, ascii))));
+                try self.setProp(exec_roots.slot(2).*.asObj(), "input", exec_roots.slot(1).*);
                 const groups = try self.regexGroupsSpan(re, m, input, search_input, null);
-                try self.setProp(arr.asObj(), "groups", if (groups) |g| Value.obj(g) else Value.undef());
+                exec_roots.slot(3).* = if (groups) |g| Value.obj(g) else Value.undef();
+                try self.setProp(exec_roots.slot(2).*.asObj(), "groups", exec_roots.slot(3).*);
                 // The `d` (hasIndices) flag adds a parallel match-indices array.
-                if (std.mem.indexOfScalar(u8, flags, 'd') != null)
-                    try self.setProp(arr.asObj(), "indices", Value.obj(try self.makeIndicesArray(re, m, search_input, 0, null)));
-                return arr;
+                if (std.mem.indexOfScalar(u8, flags, 'd') != null) {
+                    exec_roots.slot(3).* = Value.obj(try self.makeIndicesArray(re, m, search_input, 0, null));
+                    try self.setProp(exec_roots.slot(2).*.asObj(), "indices", exec_roots.slot(3).*);
+                }
+                return exec_roots.slot(2).*;
             }
-            if (global or sticky) try self.setRegExpLastIndex(o, 0);
+            if (global or sticky) try self.setRegExpLastIndex(exec_roots.slot(0).*.asObj(), 0);
             return Value.nul();
         }
         if (eq(name, "toString")) {
@@ -16057,7 +16736,9 @@ pub const Interpreter = struct {
     /// cell takes the exact representation-aware path.
     pub fn stringIndexValueOf(self: *Interpreter, v: Value, index: usize) EvalError!?Value {
         std.debug.assert(v.isString());
-        const unit = try v.asStringCell().codeUnitAt(gc_mod.temporaryAllocator(self.arena), index) orelse return null;
+        const string_cell = v.asStringCell();
+        const index_alloc = if (string_cell.isGcManaged()) gc_mod.temporaryAllocator(self.arena) else self.arena;
+        const unit = try string_cell.codeUnitAt(index_alloc, index) orelse return null;
         return try self.stringValueFromCodeUnit(unit.unit);
     }
 
@@ -16218,7 +16899,8 @@ pub const Interpreter = struct {
         cell: ?*const StringCell,
     ) EvalError!?StringCodeUnit {
         if (cell) |string_cell| {
-            const unit = try string_cell.codeUnitAt(gc_mod.temporaryAllocator(self.arena), index) orelse return null;
+            const index_alloc = if (string_cell.isGcManaged()) gc_mod.temporaryAllocator(self.arena) else self.arena;
+            const unit = try string_cell.codeUnitAt(index_alloc, index) orelse return null;
             return .{ .unit = unit.unit, .astral = unit.astral };
         }
         return stringCodeUnitAtA(s, index, ascii);
@@ -16850,100 +17532,104 @@ pub const Interpreter = struct {
 
     fn regexpMatch(self: *Interpreter, rx: Value, s: []const u8) EvalError!Value {
         if (!isRegExpObjectValue(rx)) return self.throwError("TypeError", "RegExp.prototype.@@match requires that |this| be an Object");
-        var flags_root: OperandFrame(1) = .{};
-        flags_root.enter(self);
-        defer flags_root.leave(self);
-        const flags = try regexpFlagsOf(self, rx, flags_root.slot(0));
+        var roots: OperandFrame(5) = .{};
+        roots.enter(self);
+        defer roots.leave(self);
+        roots.slot(0).* = rx;
+        const flags = try regexpFlagsOf(self, roots.slot(0).*, roots.slot(1));
         const global = std.mem.indexOfScalar(u8, flags, 'g') != null;
-        if (!global) return try self.regexpExecGeneric(rx, s);
+        if (!global) return try self.regexpExecGeneric(roots.slot(0).*, s);
         const full_unicode = std.mem.indexOfScalar(u8, flags, 'u') != null or std.mem.indexOfScalar(u8, flags, 'v') != null;
 
         // Fast path for a plain built-in RegExp: precompute the search input and
         // its length ONCE and share a conversion cursor, so the whole scan is O(n)
         // instead of O(n^2) (each RegExpExec otherwise re-scans/re-allocates).
-        const fast = self.regexpHasBuiltinExec(rx);
+        const fast = self.regexpHasBuiltinExec(roots.slot(0).*);
         const search_input = if (fast) try self.regexpSearchInput(s, full_unicode) else "";
-        const input_value = if (fast) try Value.strAlloc(self.arena, s) else Value.undef();
-        const legacy_input = if (fast) (if (input_value.strIsFlatLatin1()) s else input_value.asStr()) else "";
-        const input_ascii = fast and input_value.strIsAscii();
+        const exec_input = try Value.strAlloc(self.arena, s);
+        const exec_input_root = try self.pushTempRoot(exec_input);
+        defer self.restoreTempRoots(exec_input_root);
+        const input_ascii = fast and self.tempRoot(exec_input_root, exec_input).strIsAscii();
         const input_u16 = if (fast) utf16LenOfStringA(s, input_ascii) else 0;
         var cursor: RxCursor = .{ .ascii = input_ascii };
         var input_cursor: RxCursor = .{ .ascii = input_ascii };
-        // The generic path (a user `exec`) gets one string value for every call.
-        const exec_input = if (fast) input_value else try Value.strAlloc(self.arena, s);
-        const exec_input_root = try self.pushTempRoot(exec_input);
-        defer self.restoreTempRoots(exec_input_root);
 
-        try self.setRegExpLikeLastIndex(rx, 0);
-        const arr = try self.newArray();
+        try self.setRegExpLikeLastIndex(roots.slot(0).*, 0);
+        roots.slot(2).* = try self.newArray();
         while (true) {
+            const cur_input = self.tempRoot(exec_input_root, exec_input);
+            const legacy_input = if (fast) (if (cur_input.strIsFlatLatin1()) s else cur_input.asStr()) else "";
             const result = if (fast)
-                try self.regexBuiltinExecWith(rx.asObj(), s, input_value, legacy_input, search_input, flags, input_u16, &cursor, &input_cursor)
+                try self.regexBuiltinExecWith(roots.slot(0).*.asObj(), s, cur_input, legacy_input, search_input, flags, input_u16, &cursor, &input_cursor)
             else
-                try self.regexpExecGenericValue(rx, self.tempRoot(exec_input_root, exec_input));
-            if (result.isNull()) return if (arr.asObj().elementsLen() == 0) Value.nul() else arr;
+                try self.regexpExecGenericValue(roots.slot(0).*, cur_input);
+            if (result.isNull()) return if (roots.slot(2).*.asObj().elementsLen() == 0) Value.nul() else roots.slot(2).*;
+            roots.slot(3).* = result;
 
-            const match_v = try self.getProperty(result, "0");
+            const match_v = try self.getProperty(roots.slot(3).*, "0");
             var match_s_root: OperandFrame(1) = .{};
             match_s_root.enter(self);
             defer match_s_root.leave(self);
             const match_s = try self.toStringWtf8Rooted(match_v, match_s_root.slot(0));
-            try arr.asObj().appendElement(self.arena, try Value.strAlloc(self.arena, match_s));
+            roots.slot(4).* = try Value.strAlloc(self.arena, match_s);
+            try roots.slot(2).*.asObj().appendElement(self.arena, roots.slot(4).*);
 
             if (match_s.len == 0) {
-                const li = toLen(try self.toNumberV(try self.getProperty(rx, "lastIndex")));
-                try self.setRegExpLikeLastIndex(rx, @floatFromInt(advanceStringIndex(s, li, full_unicode)));
+                const li = toLen(try self.toNumberV(try self.getProperty(roots.slot(0).*, "lastIndex")));
+                try self.setRegExpLikeLastIndex(roots.slot(0).*, @floatFromInt(advanceStringIndex(s, li, full_unicode)));
             }
         }
     }
 
     fn regexpSearch(self: *Interpreter, rx: Value, s: []const u8) EvalError!Value {
         if (!isRegExpObjectValue(rx)) return self.throwError("TypeError", "RegExp.prototype.@@search requires that |this| be an Object");
-        const previous_last_index = try self.getProperty(rx, "lastIndex");
-        if (!regexpSameValue(previous_last_index, Value.num(0))) try self.setRegExpLikeLastIndex(rx, 0);
-        const result = try self.regexpExecGeneric(rx, s);
-        const current_last_index = try self.getProperty(rx, "lastIndex");
-        if (!regexpSameValue(current_last_index, previous_last_index)) try self.setRegExpLikeLastIndexValue(rx, previous_last_index);
-        if (result.isNull()) return Value.num(-1);
-        const index = try self.toNumberV(try self.getProperty(result, "index"));
-        return Value.num(@floatFromInt(toLen(index)));
+        var roots: OperandFrame(3) = .{};
+        roots.enter(self);
+        defer roots.leave(self);
+        roots.slot(0).* = rx;
+        roots.slot(1).* = try self.getProperty(roots.slot(0).*, "lastIndex");
+        if (!regexpSameValue(roots.slot(1).*, Value.num(0))) try self.setRegExpLikeLastIndex(roots.slot(0).*, 0);
+        roots.slot(2).* = try self.regexpExecGeneric(roots.slot(0).*, s);
+        const current_last_index = try self.getProperty(roots.slot(0).*, "lastIndex");
+        if (!regexpSameValue(current_last_index, roots.slot(1).*)) try self.setRegExpLikeLastIndexValue(roots.slot(0).*, roots.slot(1).*);
+        if (roots.slot(2).*.isNull()) return Value.num(-1);
+        // ECMA-262 22.2.6.11 step 9: return Get(result, "index") verbatim.
+        return try self.getProperty(roots.slot(2).*, "index");
     }
 
     fn regexpReplace(self: *Interpreter, rx: Value, s: []const u8, replace_value: Value) EvalError!Value {
         if (!isRegExpObjectValue(rx)) return self.throwError("TypeError", "RegExp.prototype.@@replace requires that |this| be an Object");
-        // Owners of: the replacement template, the match, a replacer result;
-        // then the match's `groups` value.
-        var replace_roots_buf = [_]Value{ Value.undef(), Value.undef(), Value.undef(), Value.undef() };
+        // Owners of: [0] replacement template, [1] match, [2] replacer result,
+        // [3] match `groups`, [4] rx, [5] replace_value.
+        var replace_roots_buf = [_]Value{ Value.undef(), Value.undef(), Value.undef(), Value.undef(), rx, replace_value };
         var replace_roots = OperandRoots{ .values = &replace_roots_buf, .previous = self.gc_operand_roots };
         self.gc_operand_roots = &replace_roots;
         defer self.gc_operand_roots = replace_roots.previous;
-        const functional_replace = replace_value.isCallable();
-        const replace_string = if (functional_replace) "" else try self.toStringWtf8Rooted(replace_value, &replace_roots_buf[0]);
+        const functional_replace = replace_roots_buf[5].isCallable();
+        const replace_string = if (functional_replace) "" else try self.toStringWtf8Rooted(replace_roots_buf[5], &replace_roots_buf[0]);
         var flags_root: OperandFrame(1) = .{};
         flags_root.enter(self);
         defer flags_root.leave(self);
-        const flags = try regexpFlagsOf(self, rx, flags_root.slot(0));
+        const flags = try regexpFlagsOf(self, replace_roots_buf[4], flags_root.slot(0));
         const global = std.mem.indexOfScalar(u8, flags, 'g') != null;
         const full_unicode = global and (std.mem.indexOfScalar(u8, flags, 'u') != null or std.mem.indexOfScalar(u8, flags, 'v') != null);
 
-        if (global) try self.setRegExpLikeLastIndex(rx, 0);
+        if (global) try self.setRegExpLikeLastIndex(replace_roots_buf[4], 0);
 
         // Fast path for a plain built-in RegExp: hoist the per-exec O(n) setup out
         // of the match-collection loop (see regexBuiltinExecWith), so it is O(n).
-        const fast = self.regexpHasBuiltinExec(rx);
+        const fast = self.regexpHasBuiltinExec(replace_roots_buf[4]);
         const unicode = std.mem.indexOfScalar(u8, flags, 'u') != null or std.mem.indexOfScalar(u8, flags, 'v') != null;
         const search_input = if (fast) try self.regexpSearchInput(s, unicode) else "";
-        const input_value = if (fast) try Value.strAlloc(self.arena, s) else Value.undef();
-        const legacy_input = if (fast) (if (input_value.strIsFlatLatin1()) s else input_value.asStr()) else "";
-        const input_ascii = fast and input_value.strIsAscii();
+        // One string value serves every generic exec and every replacer call's
+        // `string` argument (#971).
+        const exec_input = try Value.strAlloc(self.arena, s);
+        const exec_input_root = try self.pushTempRoot(exec_input);
+        defer self.restoreTempRoots(exec_input_root);
+        const input_ascii = fast and self.tempRoot(exec_input_root, exec_input).strIsAscii();
         const input_u16 = if (fast) utf16LenOfStringA(s, input_ascii) else 0;
         var cursor: RxCursor = .{ .ascii = input_ascii };
         var input_cursor: RxCursor = .{ .ascii = input_ascii };
-        // One string value serves every generic exec and every replacer call's
-        // `string` argument (#971).
-        const exec_input = if (fast) input_value else try Value.strAlloc(self.arena, s);
-        const exec_input_root = try self.pushTempRoot(exec_input);
-        defer self.restoreTempRoots(exec_input_root);
 
         // The exec results and each replacer call's arguments are collected
         // across steps that allocate and run user code (a generic `exec`, the
@@ -16956,18 +17642,20 @@ pub const Interpreter = struct {
         defer results.retire();
         while (true) {
             try results.reserve(1);
+            const cur_input = self.tempRoot(exec_input_root, exec_input);
+            const legacy_input = if (fast) (if (cur_input.strIsFlatLatin1()) s else cur_input.asStr()) else "";
             const result = if (fast)
-                try self.regexBuiltinExecWith(rx.asObj(), s, input_value, legacy_input, search_input, flags, input_u16, &cursor, &input_cursor)
+                try self.regexBuiltinExecWith(replace_roots_buf[4].asObj(), s, cur_input, legacy_input, search_input, flags, input_u16, &cursor, &input_cursor)
             else
-                try self.regexpExecGenericValue(rx, self.tempRoot(exec_input_root, exec_input));
+                try self.regexpExecGenericValue(replace_roots_buf[4], cur_input);
             if (result.isNull()) break;
             results.push(result);
             if (!global) break;
 
             const match = try self.toStringWtf8Rooted(try self.getProperty(results.last(), "0"), &replace_roots_buf[1]);
             if (match.len == 0) {
-                const li = toArrayLikeLen(try self.toNumberV(try self.getProperty(rx, "lastIndex")));
-                try self.setRegExpLikeLastIndex(rx, @floatFromInt(advanceStringIndex(s, li, full_unicode)));
+                const li = toArrayLikeLen(try self.toNumberV(try self.getProperty(replace_roots_buf[4], "lastIndex")));
+                try self.setRegExpLikeLastIndex(replace_roots_buf[4], @floatFromInt(advanceStringIndex(s, li, full_unicode)));
             }
         }
 
@@ -17011,7 +17699,7 @@ pub const Interpreter = struct {
                 call_args.push(Value.num(@floatFromInt(position)));
                 call_args.push(self.tempRoot(exec_input_root, exec_input));
                 if (!replace_roots_buf[3].isUndefined()) call_args.push(replace_roots_buf[3]);
-                replacement = try self.toStringWtf8Rooted(try self.callValue(replace_value, call_args.items()), &replace_roots_buf[2]);
+                replacement = try self.toStringWtf8Rooted(try self.callValue(replace_roots_buf[5], call_args.items()), &replace_roots_buf[2]);
             } else {
                 if (!replace_roots_buf[3].isUndefined())
                     replace_roots_buf[3] = Value.obj(try self.toObject(replace_roots_buf[3]));
@@ -17023,7 +17711,10 @@ pub const Interpreter = struct {
             if (position >= accumulated) {
                 try appendUtf16SliceFrom(&out, scratch, s, &out_cursor, accumulated, position);
                 try self.appendStringSlice(&out, scratch, replacement);
-                accumulated = @min(position + utf16LenOfString(matched), string_len);
+                // ECMA-262 22.2.6.10 step 14.n: nextSourcePosition is unclamped
+                // `position + matchedLength` (so a custom exec match extending
+                // past `string_len` suppresses subsequent matches at `string_len`).
+                accumulated = std.math.add(usize, position, utf16LenOfString(matched)) catch std.math.maxInt(usize);
             }
         }
         try appendUtf16SliceFrom(&out, scratch, s, &out_cursor, accumulated, string_len);
@@ -17098,7 +17789,10 @@ pub const Interpreter = struct {
         array: Value,
 
         fn append(self: RootedArray, item: Value) EvalError!void {
-            try self.value().asObj().appendElement(self.interpreter.arena, item);
+            const it = self.interpreter;
+            const item_root = try it.pushTempRoot(item);
+            defer it.restoreTempRoots(item_root);
+            try self.value().asObj().appendElement(it.arena, it.tempRoot(item_root, item));
         }
 
         fn len(self: RootedArray) usize {
@@ -17141,17 +17835,23 @@ pub const Interpreter = struct {
 
     fn regexpSplit(self: *Interpreter, rx: Value, s: []const u8, limit_value: Value) EvalError!Value {
         if (!isRegExpObjectValue(rx)) return self.throwError("TypeError", "RegExp.prototype.@@split requires that |this| be an Object");
+        var roots: OperandFrame(5) = .{};
+        roots.enter(self);
+        defer roots.leave(self);
+        roots.slot(0).* = rx;
+        roots.slot(1).* = limit_value;
+
         const result = try self.newArray();
         const result_root = try self.pushTempRoot(result);
         defer self.restoreTempRoots(result_root);
         const out = RootedArray{ .interpreter = self, .root = result_root, .array = result };
 
         const default_ctor = self.env.get("RegExp") orelse Value.undef();
-        const ctor = try self.speciesConstructor(rx, default_ctor, Interpreter.bad_species_this);
+        roots.slot(2).* = try self.speciesConstructor(roots.slot(0).*, default_ctor, Interpreter.bad_species_this);
         var flags_root: OperandFrame(1) = .{};
         flags_root.enter(self);
         defer flags_root.leave(self);
-        const flags = try regexpFlagsOf(self, rx, flags_root.slot(0));
+        const flags = try regexpFlagsOf(self, roots.slot(0).*, flags_root.slot(0));
         const full_unicode = std.mem.indexOfScalar(u8, flags, 'u') != null or std.mem.indexOfScalar(u8, flags, 'v') != null;
         const scratch = gc_mod.temporaryAllocator(self.arena);
         var flags_stack: [16]u8 = undefined;
@@ -17168,46 +17868,48 @@ pub const Interpreter = struct {
             owned_splitter_flags = dup;
             break :blk dup;
         };
-        const splitter = try self.construct(ctor, &.{ rx, try Value.strAlloc(self.arena, splitter_flags) });
-        const lim: usize = if (limit_value.isUndefined()) std.math.maxInt(u32) else value.Value.uint32FromF64(try self.toNumberV(limit_value));
+        roots.slot(4).* = try Value.strAlloc(self.arena, splitter_flags);
+        roots.slot(3).* = try self.construct(roots.slot(2).*, &.{ roots.slot(0).*, roots.slot(4).* });
+        const lim: usize = if (roots.slot(1).*.isUndefined()) std.math.maxInt(u32) else value.Value.uint32FromF64(try self.toNumberV(roots.slot(1).*));
         if (lim == 0) return out.value();
 
         const size = utf16LenOfString(s);
         if (size == 0) {
-            const z = try self.regexpExecGeneric(splitter, s);
+            const z = try self.regexpExecGeneric(roots.slot(3).*, s);
             if (z.isNull()) try out.append(try Value.strAlloc(self.arena, s));
             return out.value();
         }
 
         // Fast path for a plain built-in splitter: precompute once, share cursors
         // (one for exec conversions, one for the output segment slices) → O(n).
-        const fast = self.regexpHasBuiltinExec(splitter);
+        const fast = self.regexpHasBuiltinExec(roots.slot(3).*);
         const search_input = if (fast) try self.regexpSearchInput(s, full_unicode) else "";
-        const input_value = if (fast) try Value.strAlloc(self.arena, s) else Value.undef();
-        const legacy_input = if (fast) (if (input_value.strIsFlatLatin1()) s else input_value.asStr()) else "";
-        const input_ascii = fast and input_value.strIsAscii();
+        const exec_input = try Value.strAlloc(self.arena, s);
+        const exec_input_root = try self.pushTempRoot(exec_input);
+        defer self.restoreTempRoots(exec_input_root);
+        const input_ascii = fast and self.tempRoot(exec_input_root, exec_input).strIsAscii();
         const input_u16 = if (fast) size else 0;
         var exec_cursor: RxCursor = .{ .ascii = input_ascii };
         var input_cursor: RxCursor = .{ .ascii = input_ascii };
         var seg_cursor: RxCursor = .{ .ascii = input_ascii };
-        const exec_input = if (fast) input_value else try Value.strAlloc(self.arena, s);
-        const exec_input_root = try self.pushTempRoot(exec_input);
-        defer self.restoreTempRoots(exec_input_root);
 
         var p: usize = 0;
         var q: usize = 0;
         while (q < size) {
-            try self.setRegExpLikeLastIndex(splitter, @floatFromInt(q));
+            try self.setRegExpLikeLastIndex(roots.slot(3).*, @floatFromInt(q));
+            const cur_input = self.tempRoot(exec_input_root, exec_input);
+            const legacy_input = if (fast) (if (cur_input.strIsFlatLatin1()) s else cur_input.asStr()) else "";
             const z = if (fast)
-                try self.regexBuiltinExecWith(splitter.asObj(), s, input_value, legacy_input, search_input, splitter_flags, input_u16, &exec_cursor, &input_cursor)
+                try self.regexBuiltinExecWith(roots.slot(3).*.asObj(), s, cur_input, legacy_input, search_input, splitter_flags, input_u16, &exec_cursor, &input_cursor)
             else
-                try self.regexpExecGenericValue(splitter, self.tempRoot(exec_input_root, exec_input));
+                try self.regexpExecGenericValue(roots.slot(3).*, cur_input);
             if (z.isNull()) {
                 q = advanceStringIndex(s, q, full_unicode);
                 continue;
             }
+            roots.slot(4).* = z;
 
-            const e = @min(toLen(try self.toNumberV(try self.getProperty(splitter, "lastIndex"))), size);
+            const e = @min(toLen(try self.toNumberV(try self.getProperty(roots.slot(3).*, "lastIndex"))), size);
             if (e == p) {
                 q = advanceStringIndex(s, q, full_unicode);
                 continue;
@@ -17216,12 +17918,12 @@ pub const Interpreter = struct {
             try self.appendSplitSegment(out, s, &seg_cursor, p, q);
             if (out.len() >= lim) return out.value();
 
-            const length = toLen(try self.toNumberV(try self.getProperty(z, "length")));
+            const length = toLen(try self.toNumberV(try self.getProperty(roots.slot(4).*, "length")));
             var i: usize = 1;
             while (i < length) : (i += 1) {
                 var key_buf: [24]u8 = undefined;
                 const key = std.fmt.bufPrint(&key_buf, "{d}", .{i}) catch unreachable;
-                try out.append(try self.getProperty(z, key));
+                try out.append(try self.getProperty(roots.slot(4).*, key));
                 if (out.len() >= lim) return out.value();
             }
 
@@ -17249,6 +17951,12 @@ pub const Interpreter = struct {
     }
 
     const ms_per_day: i64 = 86400000;
+
+    /// What `Date` takes for the current time in this realm.
+    fn dateNowMilliseconds(self: *const Interpreter) f64 {
+        if (self.date_now_override) |set| if (!std.math.isNan(set.*)) return set.*;
+        return currentTimeMilliseconds();
+    }
 
     /// Build a `Date` whose time is `t` ms since the Unix epoch.
     pub fn makeDate(self: *Interpreter, t: f64) EvalError!Value {
@@ -17407,19 +18115,36 @@ pub const Interpreter = struct {
         const fields = [_]f64{ y, mo, d, h, mi, s, ms };
         var ok = true;
         for (fields) |f| {
-            if (!std.math.isFinite(f) or @abs(f) > 1e9) ok = false;
+            if (!std.math.isFinite(f)) ok = false;
         }
         if (ok) {
-            var yi: i64 = @intFromFloat(@trunc(y));
-            var moi: i64 = @intFromFloat(@trunc(mo));
-            yi += @divFloor(moi, 12);
-            moi = @mod(moi, 12);
-            const days = daysFromCivil(yi, moi + 1, @intFromFloat(@trunc(d)));
-            const tod = @as(i64, @intFromFloat(@trunc(h))) * 3600000 + @as(i64, @intFromFloat(@trunc(mi))) * 60000 +
-                @as(i64, @intFromFloat(@trunc(s))) * 1000 + @as(i64, @intFromFloat(@trunc(ms)));
-            tf = @as(f64, @floatFromInt(days)) * @as(f64, @floatFromInt(ms_per_day)) + @as(f64, @floatFromInt(tod));
-            if (local) tf = try self.dateUtcFromLocal(tf);
-            tf = dateTimeClip(tf);
+            // Compute MakeDay / MakeTime / MakeDate in f64 (ECMA-262 21.4.1.12-14)
+            // so valid large component deltas like `setUTCMilliseconds(2e9)` are
+            // accepted and only clipped by TimeClip at the end.
+            const y_t = @trunc(y);
+            const mo_t = @trunc(mo);
+            const d_t = @trunc(d);
+            const h_t = @trunc(h);
+            const mi_t = @trunc(mi);
+            const s_t = @trunc(s);
+            const ms_t = @trunc(ms);
+            const ym = y_t + @floor(mo_t / 12.0);
+            if (std.math.isFinite(ym) and @abs(ym) <= 1e12) {
+                var mn_f = @mod(mo_t, 12.0);
+                if (mn_f < 0) mn_f += 12.0;
+                const yi: i64 = @intFromFloat(ym);
+                const moi: i64 = @intFromFloat(mn_f);
+                const month_start: f64 = @floatFromInt(daysFromCivil(yi, moi + 1, 1));
+                const day_f = month_start + (d_t - 1.0);
+                const time_f = ((h_t * 3_600_000.0 + mi_t * 60_000.0) + s_t * 1_000.0) + ms_t;
+                tf = day_f * @as(f64, @floatFromInt(ms_per_day)) + time_f;
+                if (std.math.isFinite(tf)) {
+                    if (local) tf = try self.dateUtcFromLocal(tf);
+                    tf = dateTimeClip(tf);
+                } else {
+                    tf = nan;
+                }
+            }
         }
         o.setDateMs(tf);
         return Value.num(tf);
@@ -17454,9 +18179,13 @@ pub const Interpreter = struct {
             return try intlDateTimeFormatFn(@ptrCast(self), self.tempRoot(dtf_root, dtf), &.{Value.num(t)});
         }
         if (eq(name, "setTime")) {
-            var nt = try self.toNumberV(arg0(args));
-            if (@abs(nt) > 8.64e15) nt = nan;
-            o.setDateMs(nt);
+            var obj_root: OperandFrame(1) = .{};
+            obj_root.enter(self);
+            defer obj_root.leave(self);
+            obj_root.slot(0).* = Value.obj(o);
+            // ECMA-262 21.4.4.27: TimeClip truncates fractional ms and normalizes -0 to +0.
+            const nt = dateTimeClip(try self.toNumberV(arg0(args)));
+            obj_root.slot(0).*.asObj().setDateMs(nt);
             return Value.num(nt);
         }
 
@@ -17466,6 +18195,12 @@ pub const Interpreter = struct {
             const sy = eq(name, "setYear"); // Annex B B.2.4.2 (revives like setFullYear)
             const setter_arity: usize = if (fy) 3 else if (sy) 1 else if (eq(name, "setMonth") or eq(name, "setUTCMonth")) 2 else if (eq(name, "setDate") or eq(name, "setUTCDate")) 1 else if (eq(name, "setHours") or eq(name, "setUTCHours")) 4 else if (eq(name, "setMinutes") or eq(name, "setUTCMinutes")) 3 else if (eq(name, "setSeconds") or eq(name, "setUTCSeconds")) 2 else if (eq(name, "setMilliseconds") or eq(name, "setUTCMilliseconds")) 1 else 0;
             if (setter_arity == 0) return null;
+            // Root receiver across argument coercions (arbitrary valueOf/toString
+            // callbacks can trigger moving GC).
+            var obj_root: OperandFrame(1) = .{};
+            obj_root.enter(self);
+            defer obj_root.leave(self);
+            obj_root.slot(0).* = Value.obj(o);
             // Each setter converts only the arguments named by its ECMA-262
             // algorithm. Extra arguments are unobservable. Keep the at-most-four
             // converted values in native storage: the DateValue was captured in
@@ -17476,6 +18211,7 @@ pub const Interpreter = struct {
             for (args[0..converted_len], 0..) |av, idx|
                 converted[idx] = Value.num(try self.toNumberV(av));
             const a = converted[0..converted_len];
+            const dst = obj_root.slot(0).*.asObj();
             // Non-fullyear setters on an invalid date stay invalid (arguments were
             // still coerced above); setFullYear revives it from a zero base.
             if (std.math.isNan(t) and !fy and !sy) return Value.num(nan);
@@ -17493,48 +18229,48 @@ pub const Interpreter = struct {
                 y = arg0(a).toNumber();
                 if (a.len > 1) mo = a[1].toNumber();
                 if (a.len > 2) d = a[2].toNumber();
-                return try self.dateCommit(o, y, mo, d, h, mi, s, ms, local);
+                return try self.dateCommit(dst, y, mo, d, h, mi, s, ms, local);
             }
             if (sy) {
                 const yv = arg0(a).toNumber();
                 if (std.math.isNan(yv)) {
-                    o.setDateMs(nan);
+                    dst.setDateMs(nan);
                     return Value.num(nan);
                 }
                 const yi = @trunc(yv);
                 y = if (yi >= 0 and yi <= 99) 1900 + yi else yv;
-                return try self.dateCommit(o, y, mo, d, h, mi, s, ms, local);
+                return try self.dateCommit(dst, y, mo, d, h, mi, s, ms, local);
             }
             if (eq(name, "setMonth") or eq(name, "setUTCMonth")) {
                 mo = arg0(a).toNumber();
                 if (a.len > 1) d = a[1].toNumber();
-                return try self.dateCommit(o, y, mo, d, h, mi, s, ms, local);
+                return try self.dateCommit(dst, y, mo, d, h, mi, s, ms, local);
             }
             if (eq(name, "setDate") or eq(name, "setUTCDate")) {
                 d = arg0(a).toNumber();
-                return try self.dateCommit(o, y, mo, d, h, mi, s, ms, local);
+                return try self.dateCommit(dst, y, mo, d, h, mi, s, ms, local);
             }
             if (eq(name, "setHours") or eq(name, "setUTCHours")) {
                 h = arg0(a).toNumber();
                 if (a.len > 1) mi = a[1].toNumber();
                 if (a.len > 2) s = a[2].toNumber();
                 if (a.len > 3) ms = a[3].toNumber();
-                return try self.dateCommit(o, y, mo, d, h, mi, s, ms, local);
+                return try self.dateCommit(dst, y, mo, d, h, mi, s, ms, local);
             }
             if (eq(name, "setMinutes") or eq(name, "setUTCMinutes")) {
                 mi = arg0(a).toNumber();
                 if (a.len > 1) s = a[1].toNumber();
                 if (a.len > 2) ms = a[2].toNumber();
-                return try self.dateCommit(o, y, mo, d, h, mi, s, ms, local);
+                return try self.dateCommit(dst, y, mo, d, h, mi, s, ms, local);
             }
             if (eq(name, "setSeconds") or eq(name, "setUTCSeconds")) {
                 s = arg0(a).toNumber();
                 if (a.len > 1) ms = a[1].toNumber();
-                return try self.dateCommit(o, y, mo, d, h, mi, s, ms, local);
+                return try self.dateCommit(dst, y, mo, d, h, mi, s, ms, local);
             }
             if (eq(name, "setMilliseconds") or eq(name, "setUTCMilliseconds")) {
                 ms = arg0(a).toNumber();
-                return try self.dateCommit(o, y, mo, d, h, mi, s, ms, local);
+                return try self.dateCommit(dst, y, mo, d, h, mi, s, ms, local);
             }
         }
 
@@ -17925,12 +18661,24 @@ pub const Interpreter = struct {
                     break :cb candidate;
                 } else Value.undef();
                 if (o.weakEntryGet(key_obj)) |existing| return existing;
+                // Root receiver, key, callback, and computed value across the
+                // callback and recompute weakKeyPtr after GC may relocate key.
+                var wm_roots: OperandFrame(4) = .{};
+                wm_roots.enter(self);
+                defer wm_roots.leave(self);
+                wm_roots.slot(0).* = self_v;
+                wm_roots.slot(1).* = key;
+                wm_roots.slot(2).* = cb;
+                wm_roots.slot(3).* = arg(args, 1);
                 // The callback runs with no lock held (it may re-enter the map);
                 // the upsert then keeps existing-entry-wins semantics.
-                const v = if (eq(name, "getOrInsertComputed")) try self.callValue(cb, &.{key}) else arg(args, 1);
-                try self.prepareWeakCollection(o);
-                try o.weakEntrySet(self.arena, key_obj, v);
-                return v;
+                if (eq(name, "getOrInsertComputed")) {
+                    wm_roots.slot(3).* = try self.callValue(wm_roots.slot(2).*, &.{wm_roots.slot(1).*});
+                }
+                try self.prepareWeakCollection(wm_roots.slot(0).*.asObj());
+                const live_key_obj = weakKeyPtr(wm_roots.slot(1).*);
+                try wm_roots.slot(0).*.asObj().weakEntrySet(self.arena, live_key_obj, wm_roots.slot(3).*);
+                return wm_roots.slot(3).*;
             }
             return null;
         }
@@ -17946,26 +18694,36 @@ pub const Interpreter = struct {
                     return self_v;
                 }
             }
-            const pair = (try self.newArray()).asObj();
-            try pair.appendElement(self.arena, key);
-            try pair.appendElement(self.arena, val);
-            const elements_locked_1 = o.lockElements();
-            defer o.unlockElements(elements_locked_1);
-            if (mapFindPos(o, key, self.arena)) |pos| {
-                _ = liveMapEntry(o.elementsItems()[pos]).?.setElementAt(1, val);
-                return self_v;
+            var set_roots: OperandFrame(4) = .{};
+            set_roots.enter(self);
+            defer set_roots.leave(self);
+            set_roots.slot(0).* = self_v;
+            set_roots.slot(1).* = key;
+            set_roots.slot(2).* = val;
+            set_roots.slot(3).* = try self.newArray();
+            try set_roots.slot(3).*.asObj().appendElement(self.arena, set_roots.slot(1).*);
+            try set_roots.slot(3).*.asObj().appendElement(self.arena, set_roots.slot(2).*);
+            const live_o = set_roots.slot(0).*.asObj();
+            const live_key = set_roots.slot(1).*;
+            const live_val = set_roots.slot(2).*;
+            const live_pair = set_roots.slot(3).*.asObj();
+            const elements_locked_1 = live_o.lockElements();
+            defer live_o.unlockElements(elements_locked_1);
+            if (mapFindPos(live_o, live_key, self.arena)) |pos| {
+                _ = liveMapEntry(live_o.elementsItems()[pos]).?.setElementAt(1, live_val);
+                return set_roots.slot(0).*;
             }
-            gc_mod.barrierCellFrom(o, @ptrCast(pair)); // new entry hidden behind the live map
-            const elements = try o.ensureElementsList(self.arena);
+            gc_mod.barrierCellFrom(live_o, @ptrCast(live_pair)); // new entry hidden behind the live map
+            const elements = try live_o.ensureElementsList(self.arena);
             const pos: u32 = @intCast(elements.items.len);
-            const serial = try o.collPrepareInsert(self.arena);
-            try elements.append(o.elementsAllocator(self.arena), Value.obj(pair));
-            o.collCommitInsert(serial);
-            if (!o.collUnindexed()) if (o.collHashSeed()) |seed| {
-                const hkey = hashKey(seed, key);
-                if (!o.collIndexPut(self.arena, hkey, pos)) o.collDisableIndex(self.arena);
+            const serial = try live_o.collPrepareInsert(self.arena);
+            try elements.append(live_o.elementsAllocator(self.arena), set_roots.slot(3).*);
+            live_o.collCommitInsert(serial);
+            if (!live_o.collUnindexed()) if (live_o.collHashSeed()) |seed| {
+                const hkey = hashKey(seed, live_key);
+                if (!live_o.collIndexPut(self.arena, hkey, pos)) live_o.collDisableIndex(self.arena);
             };
-            return self_v;
+            return set_roots.slot(0).*;
         }
         if (eq(name, "get")) {
             const elements_locked_2 = o.lockElements();
@@ -17998,6 +18756,12 @@ pub const Interpreter = struct {
         if (eq(name, "forEach")) {
             const cb = arg0(args);
             if (!cb.isCallable()) return self.throwError("TypeError", "Map.prototype.forEach callback is not callable");
+            var fe_roots: OperandFrame(3) = .{};
+            fe_roots.enter(self);
+            defer fe_roots.leave(self);
+            fe_roots.slot(0).* = self_v;
+            fe_roots.slot(1).* = cb;
+            fe_roots.slot(2).* = arg(args, 1);
             var next_serial: u64 = 0;
             var next_pos: usize = 0;
             var layout_generation: ?u64 = null;
@@ -18005,22 +18769,23 @@ pub const Interpreter = struct {
                 var found = false;
                 var entry_key: Value = Value.undef();
                 var entry_value: Value = Value.undef();
-                const elements_locked_5 = o.lockElements();
-                var pos = o.collCursorStart(next_serial, next_pos, layout_generation);
-                layout_generation = o.collLayoutGeneration();
-                while (pos < o.elementsItems().len) : (pos += 1) {
-                    const serial = o.collSerialAt(pos);
+                const live_o = fe_roots.slot(0).*.asObj();
+                const elements_locked_5 = live_o.lockElements();
+                var pos = live_o.collCursorStart(next_serial, next_pos, layout_generation);
+                layout_generation = live_o.collLayoutGeneration();
+                while (pos < live_o.elementsItems().len) : (pos += 1) {
+                    const serial = live_o.collSerialAt(pos);
                     next_serial = serial + 1;
                     next_pos = pos + 1;
-                    const entry = liveMapEntry(o.elementsItems()[pos]) orelse continue;
+                    const entry = liveMapEntry(live_o.elementsItems()[pos]) orelse continue;
                     entry_key = entry.elementAt(0) orelse Value.undef();
                     entry_value = mapEntryValue(entry);
                     found = true;
                     break;
                 }
-                o.unlockElements(elements_locked_5);
+                live_o.unlockElements(elements_locked_5);
                 if (!found) break;
-                _ = try self.callValueWithThis(cb, &.{ entry_value, entry_key, self_v }, arg(args, 1));
+                _ = try self.callValueWithThis(fe_roots.slot(1).*, &.{ entry_value, entry_key, fe_roots.slot(0).* }, fe_roots.slot(2).*);
             }
             return Value.undef();
         }
@@ -18037,11 +18802,18 @@ pub const Interpreter = struct {
                 defer o.unlockElements(elements_locked_6);
                 if (mapFindPos(o, key, self.arena)) |pos| return mapEntryValue(liveMapEntry(o.elementsItems()[pos]).?);
             }
-            const v = if (eq(name, "getOrInsertComputed")) blk: {
-                break :blk try self.callValue(cb, &.{key});
-            } else arg(args, 1);
-            _ = try self.mapMethod(o, "set", &.{ key, v });
-            return v;
+            var up_roots: OperandFrame(4) = .{};
+            up_roots.enter(self);
+            defer up_roots.leave(self);
+            up_roots.slot(0).* = self_v;
+            up_roots.slot(1).* = key;
+            up_roots.slot(2).* = cb;
+            up_roots.slot(3).* = arg(args, 1);
+            if (eq(name, "getOrInsertComputed")) {
+                up_roots.slot(3).* = try self.callValue(up_roots.slot(2).*, &.{up_roots.slot(1).*});
+            }
+            _ = try self.mapMethod(up_roots.slot(0).*.asObj(), "set", &.{ up_roots.slot(1).*, up_roots.slot(3).* });
+            return up_roots.slot(3).*;
         }
         if (eq(name, "keys") or eq(name, "values") or eq(name, "entries"))
             return try self.makeCursorIteratorWithKind(self_v, collectionIterKind(name));
@@ -18139,19 +18911,26 @@ pub const Interpreter = struct {
                 defer o.unlockElements(elements_locked_pre);
                 if (setFindPos(o, key, self.arena) == null) return Value.boolVal(false);
             }
+            var del_roots: OperandFrame(2) = .{};
+            del_roots.enter(self);
+            defer del_roots.leave(self);
+            del_roots.slot(0).* = self_v;
+            del_roots.slot(1).* = key;
             const tomb = try gc_mod.allocObj(self.arena);
             tomb.* = .{ .behavior = .{ .is_set_deleted = true } };
-            const elements_locked_9 = o.lockElements();
-            defer o.unlockElements(elements_locked_9);
-            if (setFindPos(o, key, self.arena)) |pos| {
+            const live_o = del_roots.slot(0).*.asObj();
+            const live_key = del_roots.slot(1).*;
+            const elements_locked_9 = live_o.lockElements();
+            defer live_o.unlockElements(elements_locked_9);
+            if (setFindPos(live_o, live_key, self.arena)) |pos| {
                 // A new tombstone behind a live set: without the barrier an old
                 // set hid it from the next minor collection, which freed it.
-                gc_mod.barrierCellFrom(o, @ptrCast(tomb));
-                o.elementsItems()[pos] = Value.obj(tomb);
-                o.collRecordDelete();
-                if (!o.collUnindexed()) if (o.collHashSeed()) |seed|
-                    o.collIndexRemove(hashKey(seed, key), @intCast(pos));
-                maybeCompactStrongCollection(o, self.arena);
+                gc_mod.barrierCellFrom(live_o, @ptrCast(tomb));
+                live_o.elementsItems()[pos] = Value.obj(tomb);
+                live_o.collRecordDelete();
+                if (!live_o.collUnindexed()) if (live_o.collHashSeed()) |seed|
+                    live_o.collIndexRemove(hashKey(seed, live_key), @intCast(pos));
+                maybeCompactStrongCollection(live_o, self.arena);
                 return Value.boolVal(true);
             }
             return Value.boolVal(false);
@@ -18163,206 +18942,263 @@ pub const Interpreter = struct {
         if (eq(name, "forEach")) {
             const cb = arg0(args);
             if (!cb.isCallable()) return self.throwError("TypeError", "Set.prototype.forEach callback is not callable");
+            var fe_roots: OperandFrame(3) = .{};
+            fe_roots.enter(self);
+            defer fe_roots.leave(self);
+            fe_roots.slot(0).* = self_v;
+            fe_roots.slot(1).* = cb;
+            fe_roots.slot(2).* = arg(args, 1);
             var next_serial: u64 = 0;
             var next_pos: usize = 0;
             var layout_generation: ?u64 = null;
             while (true) {
                 var live_entry: ?Value = null;
-                const elements_locked_10 = o.lockElements();
-                var pos = o.collCursorStart(next_serial, next_pos, layout_generation);
-                layout_generation = o.collLayoutGeneration();
-                while (pos < o.elementsItems().len) : (pos += 1) {
-                    const serial = o.collSerialAt(pos);
+                const live_o = fe_roots.slot(0).*.asObj();
+                const elements_locked_10 = live_o.lockElements();
+                var pos = live_o.collCursorStart(next_serial, next_pos, layout_generation);
+                layout_generation = live_o.collLayoutGeneration();
+                while (pos < live_o.elementsItems().len) : (pos += 1) {
+                    const serial = live_o.collSerialAt(pos);
                     next_serial = serial + 1;
                     next_pos = pos + 1;
-                    live_entry = liveSetEntry(o.elementsItems()[pos]) orelse continue;
+                    live_entry = liveSetEntry(live_o.elementsItems()[pos]) orelse continue;
                     break;
                 }
-                o.unlockElements(elements_locked_10);
+                live_o.unlockElements(elements_locked_10);
                 if (live_entry == null) break;
-                _ = try self.callValueWithThis(cb, &.{ live_entry.?, live_entry.?, self_v }, arg(args, 1));
+                _ = try self.callValueWithThis(fe_roots.slot(1).*, &.{ live_entry.?, live_entry.?, fe_roots.slot(0).* }, fe_roots.slot(2).*);
             }
             return Value.undef();
         }
-        // ES2024 set-operation methods. They take a set-like argument (the
+        // ES2025 set-operation methods. They take a set-like argument (the
         // set-record protocol: `size`, `has`, `keys`) and either return a new
         // Set (union/intersection/difference/symmetricDifference) or a boolean.
         const is_setop = eq(name, "union") or eq(name, "intersection") or eq(name, "difference") or
             eq(name, "symmetricDifference") or eq(name, "isSubsetOf") or eq(name, "isSupersetOf") or
             eq(name, "isDisjointFrom");
         if (is_setop) {
-            const rec = try self.getSetRecord(arg0(args), name);
+            // Root receiver, SetRecord fields, result, iterator/next, and
+            // per-step values across every JS call and allocation.
+            // [0]=o, [1]=rec.obj, [2]=rec.has, [3]=rec.keys, [4]=result,
+            // [5]=other_iter, [6]=other_next, [7]=step_r, [8]=entry_or_k.
+            var op_roots: OperandFrame(9) = .{};
+            op_roots.enter(self);
+            defer op_roots.leave(self);
+            op_roots.slot(0).* = self_v;
+            const rec0 = try self.getSetRecord(arg0(args), name);
+            op_roots.slot(1).* = Value.obj(rec0.obj);
+            op_roots.slot(2).* = rec0.has;
+            op_roots.slot(3).* = rec0.keys;
+            const liveRec = struct {
+                fn get(frame: *OperandFrame(9), size: f64, is_set: bool) SetRecord {
+                    return .{
+                        .obj = frame.slot(1).*.asObj(),
+                        .has = frame.slot(2).*,
+                        .keys = frame.slot(3).*,
+                        .size = size,
+                        .is_set = is_set,
+                    };
+                }
+            }.get;
+            const nextLiveEntry = struct {
+                fn step(target: *value.Object, next_serial: *u64, next_pos: *usize, layout_gen: *?u64) ?Value {
+                    const locked = target.lockElements();
+                    defer target.unlockElements(locked);
+                    var pos = target.collCursorStart(next_serial.*, next_pos.*, layout_gen.*);
+                    layout_gen.* = target.collLayoutGeneration();
+                    while (pos < target.elementsItems().len) : (pos += 1) {
+                        next_serial.* = target.collSerialAt(pos) + 1;
+                        next_pos.* = pos + 1;
+                        if (liveSetEntry(target.elementsItems()[pos])) |entry| return entry;
+                    }
+                    return null;
+                }
+            }.step;
             if (eq(name, "union")) {
-                var other_iter: Value = Value.undef();
-                var other_next: Value = Value.undef();
                 var other_keys = TempValueList.init(self);
                 other_keys.enter(self);
                 defer other_keys.deinit(self);
-                if (rec.is_set) {
-                    try self.collectSetKeysInto(rec, &other_keys);
+                if (rec0.is_set) {
+                    try self.collectSetKeysInto(liveRec(&op_roots, rec0.size, rec0.is_set), &other_keys);
                 } else {
-                    other_iter = try self.callValueWithThis(rec.keys, &.{}, Value.obj(rec.obj));
-                    if (!builtins.isRealObject(other_iter)) return self.throwError("TypeError", "iterator.next() did not return an object");
-                    other_next = try self.getProperty(other_iter, "next");
+                    op_roots.slot(5).* = try self.callValueWithThis(op_roots.slot(3).*, &.{}, op_roots.slot(1).*);
+                    if (!builtins.isRealObject(op_roots.slot(5).*)) return self.throwError("TypeError", "iterator.next() did not return an object");
+                    op_roots.slot(6).* = try self.getProperty(op_roots.slot(5).*, "next");
                 }
-                const result = (try self.makeSet(Value.undef())).asObj();
+                op_roots.slot(4).* = try self.makeSet(Value.undef());
                 var live = TempValueList.init(self);
                 live.enter(self);
                 defer live.deinit(self);
-                try self.collectLiveSetEntriesInto(o, &live);
+                try self.collectLiveSetEntriesInto(op_roots.slot(0).*.asObj(), &live);
                 for (live.list.items) |entry| {
-                    _ = try self.setMethod(result, "add", &.{entry});
+                    _ = try self.setMethod(op_roots.slot(4).*.asObj(), "add", &.{entry});
                 }
-                if (rec.is_set) {
-                    for (other_keys.list.items) |k| _ = try self.setMethod(result, "add", &.{k});
+                if (rec0.is_set) {
+                    for (other_keys.list.items) |k| _ = try self.setMethod(op_roots.slot(4).*.asObj(), "add", &.{k});
                 } else {
                     while (true) {
-                        const r = try self.callValueWithThis(other_next, &.{}, other_iter);
-                        if (!builtins.isRealObject(r)) return self.throwError("TypeError", "iterator.next() did not return an object");
-                        if ((try self.getProperty(r, "done")).toBoolean()) break;
-                        _ = try self.setMethod(result, "add", &.{try self.getProperty(r, "value")});
+                        op_roots.slot(7).* = try self.callValueWithThis(op_roots.slot(6).*, &.{}, op_roots.slot(5).*);
+                        if (!builtins.isRealObject(op_roots.slot(7).*)) return self.throwError("TypeError", "iterator.next() did not return an object");
+                        if ((try self.getProperty(op_roots.slot(7).*, "done")).toBoolean()) break;
+                        op_roots.slot(8).* = try self.getProperty(op_roots.slot(7).*, "value");
+                        _ = try self.setMethod(op_roots.slot(4).*.asObj(), "add", &.{op_roots.slot(8).*});
                     }
                 }
-                return Value.obj(result);
+                return op_roots.slot(4).*;
             }
-            const this_size: f64 = @floatFromInt(liveSetEntryCount(o));
+            const this_size: f64 = @floatFromInt(liveSetEntryCount(op_roots.slot(0).*.asObj()));
             if (eq(name, "intersection")) {
-                const result = (try self.makeSet(Value.undef())).asObj();
-                if (this_size <= rec.size) {
-                    // Smaller `this`: walk this, probe the other set's `has`.
-                    var i: usize = 0;
-                    while (i < o.elementsLen()) : (i += 1) {
-                        const entry = liveSetEntryAt(o, i) orelse continue;
-                        if (try self.recordHas(rec, entry)) _ = try self.setMethod(result, "add", &.{entry});
+                op_roots.slot(4).* = try self.makeSet(Value.undef());
+                if (this_size <= rec0.size) {
+                    // Smaller `this`: walk this using serial cursor so compaction
+                    // during user `has` never skips live elements.
+                    var next_serial: u64 = 0;
+                    var next_pos: usize = 0;
+                    var layout_gen: ?u64 = null;
+                    while (nextLiveEntry(op_roots.slot(0).*.asObj(), &next_serial, &next_pos, &layout_gen)) |entry| {
+                        op_roots.slot(8).* = entry;
+                        if (try self.recordHas(liveRec(&op_roots, rec0.size, rec0.is_set), op_roots.slot(8).*))
+                            _ = try self.setMethod(op_roots.slot(4).*.asObj(), "add", &.{op_roots.slot(8).*});
                     }
                 } else {
                     // Smaller other: walk the other set's keys, keep those in this.
-                    if (rec.is_set) {
+                    if (rec0.is_set) {
                         var other_keys = TempValueList.init(self);
                         other_keys.enter(self);
                         defer other_keys.deinit(self);
-                        try self.collectSetKeysInto(rec, &other_keys);
+                        try self.collectSetKeysInto(liveRec(&op_roots, rec0.size, rec0.is_set), &other_keys);
                         for (other_keys.list.items) |k| {
-                            if (setContains(o, k)) _ = try self.setMethod(result, "add", &.{k});
+                            if (self.setContains(op_roots.slot(0).*.asObj(), k))
+                                _ = try self.setMethod(op_roots.slot(4).*.asObj(), "add", &.{k});
                         }
                     } else {
-                        const iter = try self.callValueWithThis(rec.keys, &.{}, Value.obj(rec.obj));
-                        const next_m = try self.getProperty(iter, "next");
+                        op_roots.slot(5).* = try self.callValueWithThis(op_roots.slot(3).*, &.{}, op_roots.slot(1).*);
+                        if (!builtins.isRealObject(op_roots.slot(5).*)) return self.throwError("TypeError", "iterator.next() did not return an object");
+                        op_roots.slot(6).* = try self.getProperty(op_roots.slot(5).*, "next");
                         while (true) {
-                            const r = try self.callValueWithThis(next_m, &.{}, iter);
-                            if (!builtins.isRealObject(r)) return self.throwError("TypeError", "iterator.next() did not return an object");
-                            if ((try self.getProperty(r, "done")).toBoolean()) break;
-                            const k = try self.getProperty(r, "value");
-                            if (setContains(o, k)) _ = try self.setMethod(result, "add", &.{k});
+                            op_roots.slot(7).* = try self.callValueWithThis(op_roots.slot(6).*, &.{}, op_roots.slot(5).*);
+                            if (!builtins.isRealObject(op_roots.slot(7).*)) return self.throwError("TypeError", "iterator.next() did not return an object");
+                            if ((try self.getProperty(op_roots.slot(7).*, "done")).toBoolean()) break;
+                            op_roots.slot(8).* = try self.getProperty(op_roots.slot(7).*, "value");
+                            if (self.setContains(op_roots.slot(0).*.asObj(), op_roots.slot(8).*))
+                                _ = try self.setMethod(op_roots.slot(4).*.asObj(), "add", &.{op_roots.slot(8).*});
                         }
                     }
                 }
-                return Value.obj(result);
+                return op_roots.slot(4).*;
             }
             if (eq(name, "difference")) {
                 // result starts as a copy of this; the smaller operand drives the walk.
-                const result = (try self.makeSet(Value.undef())).asObj();
+                op_roots.slot(4).* = try self.makeSet(Value.undef());
                 {
                     var live = TempValueList.init(self);
                     live.enter(self);
                     defer live.deinit(self);
-                    try self.collectLiveSetEntriesInto(o, &live);
+                    try self.collectLiveSetEntriesInto(op_roots.slot(0).*.asObj(), &live);
                     for (live.list.items) |entry| {
-                        _ = try self.setMethod(result, "add", &.{entry});
+                        _ = try self.setMethod(op_roots.slot(4).*.asObj(), "add", &.{entry});
                     }
                 }
-                if (this_size <= rec.size) {
-                    var i: usize = 0;
-                    while (i < result.elementsLen()) : (i += 1) {
-                        const entry = liveSetEntryAt(result, i) orelse continue;
-                        if (try self.recordHas(rec, entry)) _ = try self.setMethod(result, "delete", &.{entry});
+                if (this_size <= rec0.size) {
+                    // Use serial cursor so `maybeCompactStrongCollection` on
+                    // delete (>=64 entries) never shifts unread entries below cursor.
+                    var next_serial: u64 = 0;
+                    var next_pos: usize = 0;
+                    var layout_gen: ?u64 = null;
+                    while (nextLiveEntry(op_roots.slot(4).*.asObj(), &next_serial, &next_pos, &layout_gen)) |entry| {
+                        op_roots.slot(8).* = entry;
+                        if (try self.recordHas(liveRec(&op_roots, rec0.size, rec0.is_set), op_roots.slot(8).*))
+                            _ = try self.setMethod(op_roots.slot(4).*.asObj(), "delete", &.{op_roots.slot(8).*});
                     }
                 } else {
                     var other_keys = TempValueList.init(self);
                     other_keys.enter(self);
                     defer other_keys.deinit(self);
-                    try self.collectSetKeysInto(rec, &other_keys);
+                    try self.collectSetKeysInto(liveRec(&op_roots, rec0.size, rec0.is_set), &other_keys);
                     for (other_keys.list.items) |k| {
-                        _ = try self.setMethod(result, "delete", &.{k});
+                        _ = try self.setMethod(op_roots.slot(4).*.asObj(), "delete", &.{k});
                     }
                 }
-                return Value.obj(result);
+                return op_roots.slot(4).*;
             }
             if (eq(name, "symmetricDifference")) {
-                var other_iter: Value = Value.undef();
-                var other_next: Value = Value.undef();
                 var other_keys = TempValueList.init(self);
                 other_keys.enter(self);
                 defer other_keys.deinit(self);
-                if (rec.is_set) {
-                    try self.collectSetKeysInto(rec, &other_keys);
+                if (rec0.is_set) {
+                    try self.collectSetKeysInto(liveRec(&op_roots, rec0.size, rec0.is_set), &other_keys);
                 } else {
-                    other_iter = try self.callValueWithThis(rec.keys, &.{}, Value.obj(rec.obj));
-                    if (!builtins.isRealObject(other_iter)) return self.throwError("TypeError", "iterator.next() did not return an object");
-                    other_next = try self.getProperty(other_iter, "next");
+                    op_roots.slot(5).* = try self.callValueWithThis(op_roots.slot(3).*, &.{}, op_roots.slot(1).*);
+                    if (!builtins.isRealObject(op_roots.slot(5).*)) return self.throwError("TypeError", "iterator.next() did not return an object");
+                    op_roots.slot(6).* = try self.getProperty(op_roots.slot(5).*, "next");
                 }
-                const result = (try self.makeSet(Value.undef())).asObj();
+                op_roots.slot(4).* = try self.makeSet(Value.undef());
                 {
                     var live = TempValueList.init(self);
                     live.enter(self);
                     defer live.deinit(self);
-                    try self.collectLiveSetEntriesInto(o, &live);
+                    try self.collectLiveSetEntriesInto(op_roots.slot(0).*.asObj(), &live);
                     for (live.list.items) |entry| {
-                        _ = try self.setMethod(result, "add", &.{entry});
+                        _ = try self.setMethod(op_roots.slot(4).*.asObj(), "add", &.{entry});
                     }
                 }
-                if (rec.is_set) {
+                if (rec0.is_set) {
                     for (other_keys.list.items) |k| {
-                        if (setContains(o, k))
-                            _ = try self.setMethod(result, "delete", &.{k})
-                        else if (!setContains(result, k))
-                            _ = try self.setMethod(result, "add", &.{k});
+                        if (self.setContains(op_roots.slot(0).*.asObj(), k))
+                            _ = try self.setMethod(op_roots.slot(4).*.asObj(), "delete", &.{k})
+                        else if (!self.setContains(op_roots.slot(4).*.asObj(), k))
+                            _ = try self.setMethod(op_roots.slot(4).*.asObj(), "add", &.{k});
                     }
                 } else {
                     while (true) {
-                        const r = try self.callValueWithThis(other_next, &.{}, other_iter);
-                        if (!builtins.isRealObject(r)) return self.throwError("TypeError", "iterator.next() did not return an object");
-                        if ((try self.getProperty(r, "done")).toBoolean()) break;
-                        const k = try self.getProperty(r, "value");
-                        if (setContains(o, k))
-                            _ = try self.setMethod(result, "delete", &.{k})
-                        else if (!setContains(result, k))
-                            _ = try self.setMethod(result, "add", &.{k});
+                        op_roots.slot(7).* = try self.callValueWithThis(op_roots.slot(6).*, &.{}, op_roots.slot(5).*);
+                        if (!builtins.isRealObject(op_roots.slot(7).*)) return self.throwError("TypeError", "iterator.next() did not return an object");
+                        if ((try self.getProperty(op_roots.slot(7).*, "done")).toBoolean()) break;
+                        op_roots.slot(8).* = try self.getProperty(op_roots.slot(7).*, "value");
+                        if (self.setContains(op_roots.slot(0).*.asObj(), op_roots.slot(8).*))
+                            _ = try self.setMethod(op_roots.slot(4).*.asObj(), "delete", &.{op_roots.slot(8).*})
+                        else if (!self.setContains(op_roots.slot(4).*.asObj(), op_roots.slot(8).*))
+                            _ = try self.setMethod(op_roots.slot(4).*.asObj(), "add", &.{op_roots.slot(8).*});
                     }
                 }
-                return Value.obj(result);
+                return op_roots.slot(4).*;
             }
             if (eq(name, "isSubsetOf")) {
                 // A larger `this` cannot be a subset (and must not probe `has`).
-                if (this_size > rec.size) return Value.boolVal(false);
-                // Iterate the LIVE [[SetData]] by index: `rec.has` may mutate `this`
-                // (e.g. delete a trailing element), and a removed slot must be
-                // skipped rather than re-probed from a stale snapshot.
-                var i: usize = 0;
-                while (i < o.elementsLen()) : (i += 1) {
-                    const entry = liveSetEntryAt(o, i) orelse continue;
-                    if (!(try self.recordHas(rec, entry)))
+                if (this_size > rec0.size) return Value.boolVal(false);
+                // Iterate the LIVE [[SetData]] using the serial cursor so
+                // mutations/compactions during `rec.has` neither re-probe
+                // removed slots nor skip surviving elements.
+                var next_serial: u64 = 0;
+                var next_pos: usize = 0;
+                var layout_gen: ?u64 = null;
+                while (nextLiveEntry(op_roots.slot(0).*.asObj(), &next_serial, &next_pos, &layout_gen)) |entry| {
+                    op_roots.slot(8).* = entry;
+                    if (!(try self.recordHas(liveRec(&op_roots, rec0.size, rec0.is_set), op_roots.slot(8).*)))
                         return Value.boolVal(false);
                 }
                 return Value.boolVal(true);
             }
             if (eq(name, "isSupersetOf")) {
                 // A smaller `this` cannot be a superset (and must not iterate keys).
-                if (this_size < rec.size) return Value.boolVal(false);
+                if (this_size < rec0.size) return Value.boolVal(false);
                 // Stop (closing the iterator) at the first other-key absent from this.
-                return Value.boolVal(!(try self.setKeysAny(rec, o, false)));
+                return Value.boolVal(!(try self.setKeysAny(liveRec(&op_roots, rec0.size, rec0.is_set), op_roots.slot(0).*.asObj(), false)));
             }
             if (eq(name, "isDisjointFrom")) {
-                if (this_size <= rec.size) {
-                    var i: usize = 0;
-                    while (i < o.elementsLen()) : (i += 1) {
-                        const entry = liveSetEntryAt(o, i) orelse continue;
-                        if (try self.recordHas(rec, entry)) return Value.boolVal(false);
+                if (this_size <= rec0.size) {
+                    var next_serial: u64 = 0;
+                    var next_pos: usize = 0;
+                    var layout_gen: ?u64 = null;
+                    while (nextLiveEntry(op_roots.slot(0).*.asObj(), &next_serial, &next_pos, &layout_gen)) |entry| {
+                        op_roots.slot(8).* = entry;
+                        if (try self.recordHas(liveRec(&op_roots, rec0.size, rec0.is_set), op_roots.slot(8).*))
+                            return Value.boolVal(false);
                     }
                     return Value.boolVal(true);
                 }
                 // Stop (closing the iterator) at the first other-key present in this.
-                return Value.boolVal(!(try self.setKeysAny(rec, o, true)));
+                return Value.boolVal(!(try self.setKeysAny(liveRec(&op_roots, rec0.size, rec0.is_set), op_roots.slot(0).*.asObj(), true)));
             }
         }
         if (eq(name, "keys") or eq(name, "values") or eq(name, "entries"))
@@ -18373,23 +19209,34 @@ pub const Interpreter = struct {
     const SetRecord = struct { obj: *value.Object, has: Value, keys: Value, size: f64, is_set: bool };
 
     /// GetSetRecord: a set-like argument must be an object with a numeric `size`
-    /// and callable `has`/`keys`. A native Set is recognized directly (its
-    /// `has`/`keys` are dispatched, not stored properties), so it's served from
-    /// its own elements rather than the protocol.
+    /// and callable `has`/`keys`. Even for native Set instances, `has` and `keys`
+    /// are observably read and validated; the native fast path is enabled only
+    /// when both are the unmodified intrinsics.
     fn getSetRecord(self: *Interpreter, v: Value, method: []const u8) EvalError!SetRecord {
-        if (!v.isObject()) return self.throwError("TypeError", "Set operation expects first argument to be an object");
+        if (!builtins.isRealObject(v)) return self.throwError("TypeError", "Set operation expects first argument to be an object");
+        var roots: OperandFrame(3) = .{};
+        roots.enter(self);
+        defer roots.leave(self);
+        roots.slot(0).* = v;
         // GetSetRecord: rawSize = Get(obj,"size"); numSize = ToNumber(rawSize)
         // (a Symbol/BigInt size throws a TypeError); NaN throws; intSize < 0 is a
         // RangeError. ToNumber runs before `has`/`keys` are read.
-        const size = try self.toNumberV(try self.getProperty(v, "size"));
+        const size = try self.toNumberV(try self.getProperty(roots.slot(0).*, "size"));
         if (std.math.isNan(size)) return self.throwError("TypeError", "Set operation expects first argument to have non-NaN 'size' property");
         if (@trunc(size) < 0) return self.throwError("RangeError", "Set operation expects first argument to have non-negative 'size' property"); // intSize = ToIntegerOrInfinity
-        if (v.asObj().is_set) return .{ .obj = v.asObj(), .has = Value.undef(), .keys = Value.undef(), .size = size, .is_set = true };
-        const has = try self.getProperty(v, "has");
+        const has = try self.getProperty(roots.slot(0).*, "has");
         if (!has.isCallable()) return self.throwErrorFmt("TypeError", "Set.prototype.{s} expects other.has to be callable", .{method});
-        const keys = try self.getProperty(v, "keys");
+        roots.slot(1).* = has;
+        const keys = try self.getProperty(roots.slot(0).*, "keys");
         if (!keys.isCallable()) return self.throwErrorFmt("TypeError", "Set.prototype.{s} expects other.keys to be callable", .{method});
-        return .{ .obj = v.asObj(), .has = has, .keys = keys, .size = size, .is_set = false };
+        roots.slot(2).* = keys;
+        const live_obj = roots.slot(0).*.asObj();
+        const live_has = roots.slot(1).*;
+        const live_keys = roots.slot(2).*;
+        const is_intrinsic_set = live_obj.is_set and !live_obj.is_weak and
+            live_has.isObject() and live_has.asObj().native == setProtoMethod("has", false) and
+            live_keys.isObject() and live_keys.asObj().native == setProtoMethod("values", false);
+        return .{ .obj = live_obj, .has = live_has, .keys = live_keys, .size = size, .is_set = is_intrinsic_set };
     }
 
     /// Lazily walk `rec`'s keys (GetIteratorDirect — `next` captured once),
@@ -18401,48 +19248,46 @@ pub const Interpreter = struct {
             var other_keys = TempValueList.init(self);
             other_keys.enter(self);
             defer other_keys.deinit(self);
+            var o_root: OperandFrame(1) = .{};
+            o_root.enter(self);
+            defer o_root.leave(self);
+            o_root.slot(0).* = Value.obj(o);
             try self.collectSetKeysInto(rec, &other_keys);
-            for (other_keys.list.items) |entry| if (setContains(o, entry) == want) return true;
+            for (other_keys.list.items) |entry| if (self.setContains(o_root.slot(0).*.asObj(), entry) == want) return true;
             return false;
         }
-        const iter = try self.callValueWithThis(rec.keys, &.{}, Value.obj(rec.obj));
-        const next_m = try self.getProperty(iter, "next");
+        var roots: OperandFrame(5) = .{};
+        roots.enter(self);
+        defer roots.leave(self);
+        roots.slot(0).* = Value.obj(o);
+        roots.slot(1).* = try self.callValueWithThis(rec.keys, &.{}, Value.obj(rec.obj));
+        if (!builtins.isRealObject(roots.slot(1).*)) return self.throwError("TypeError", "iterator.next() did not return an object");
+        roots.slot(2).* = try self.getProperty(roots.slot(1).*, "next");
         while (true) {
-            const r = try self.callValueWithThis(next_m, &.{}, iter);
-            if (!r.isObject()) return self.throwError("TypeError", "iterator.next() did not return an object");
-            if ((try self.getProperty(r, "done")).toBoolean()) return false;
-            const k = try self.getProperty(r, "value");
-            if (setContains(o, k) == want) {
-                try self.iteratorClose(iter);
+            roots.slot(3).* = try self.callValueWithThis(roots.slot(2).*, &.{}, roots.slot(1).*);
+            if (!builtins.isRealObject(roots.slot(3).*)) return self.throwError("TypeError", "iterator.next() did not return an object");
+            if ((try self.getProperty(roots.slot(3).*, "done")).toBoolean()) return false;
+            roots.slot(4).* = try self.getProperty(roots.slot(3).*, "value");
+            if (self.setContains(roots.slot(0).*.asObj(), roots.slot(4).*) == want) {
+                try self.iteratorClose(roots.slot(1).*);
                 return true;
             }
         }
     }
 
-    /// SetDataHas: whether the native Set `o` contains `elem` (SameValueZero) —
-    /// used by the set operations when they iterate the *other* operand.
-    fn setContains(o: *value.Object, elem: Value) bool {
+    /// SetDataHas: whether the native Set `o` contains `elem` (SameValueZero)
+    /// using the indexed hash table for O(1) lookup.
+    fn setContains(self: *Interpreter, o: *value.Object, elem: Value) bool {
+        const key = canonicalCollectionKey(elem);
         const elements_locked_11 = o.lockElements();
         defer o.unlockElements(elements_locked_11);
-        for (o.elementsItems()) |e| {
-            const entry = liveSetEntry(e) orelse continue;
-            if (value.sameValueZero(entry, elem)) return true;
-        }
-        return false;
+        return setFindPos(o, key, self.arena) != null;
     }
 
-    /// Whether the set-like contains `elem` (a native Set scans its elements; a
-    /// set-like calls its `has`).
+    /// Whether the set-like contains `elem` (a native Set uses O(1) `setFindPos`;
+    /// a custom set-like calls its `has`).
     fn recordHas(self: *Interpreter, rec: SetRecord, elem: Value) EvalError!bool {
-        if (rec.is_set) {
-            const elements_locked_12 = rec.obj.lockElements();
-            defer rec.obj.unlockElements(elements_locked_12);
-            for (rec.obj.elementsItems()) |e| {
-                const entry = liveSetEntry(e) orelse continue;
-                if (value.sameValueZero(entry, elem)) return true;
-            }
-            return false;
-        }
+        if (rec.is_set) return self.setContains(rec.obj, elem);
         return (try self.callValueWithThis(rec.has, &.{elem}, Value.obj(rec.obj))).toBoolean();
     }
 
@@ -18479,15 +19324,19 @@ pub const Interpreter = struct {
         if (rec.is_set) {
             return self.collectLiveSetEntriesInto(rec.obj, out);
         }
-        const iter = try self.callValueWithThis(rec.keys, &.{}, Value.obj(rec.obj));
+        var roots: OperandFrame(3) = .{};
+        roots.enter(self);
+        defer roots.leave(self);
+        roots.slot(0).* = try self.callValueWithThis(rec.keys, &.{}, Value.obj(rec.obj));
+        if (!builtins.isRealObject(roots.slot(0).*)) return self.throwError("TypeError", "iterator.next() did not return an object");
         // GetIteratorDirect: capture `next` ONCE, then call it each step (the
         // spec does not re-read the `next` property on every iteration).
-        const next_method = try self.getProperty(iter, "next");
+        roots.slot(1).* = try self.getProperty(roots.slot(0).*, "next");
         while (true) {
-            const r = try self.callValueWithThis(next_method, &.{}, iter);
-            if (!r.isObject()) return self.throwError("TypeError", "iterator.next() did not return an object");
-            if ((try self.getProperty(r, "done")).toBoolean()) break;
-            try out.append(try self.getProperty(r, "value"));
+            roots.slot(2).* = try self.callValueWithThis(roots.slot(1).*, &.{}, roots.slot(0).*);
+            if (!builtins.isRealObject(roots.slot(2).*)) return self.throwError("TypeError", "iterator.next() did not return an object");
+            if ((try self.getProperty(roots.slot(2).*, "done")).toBoolean()) break;
+            try out.append(try self.getProperty(roots.slot(2).*, "value"));
         }
     }
 
@@ -18738,15 +19587,42 @@ pub const Interpreter = struct {
     pub fn proxySetProto(self: *Interpreter, o: *value.Object, new_proto: ?*value.Object) EvalError!bool {
         try self.proxyDepth();
         const target = o.proxyTarget() orelse return self.throwError("TypeError", "Cannot perform 'setPrototypeOf' on a proxy that has been revoked");
+        const handler = o.proxyHandler() orelse return self.throwError("TypeError", "Cannot perform 'setPrototypeOf' on a proxy that has been revoked");
         const proto_v: Value = if (new_proto) |p| Value.obj(p) else Value.nul();
-        const trap = (try self.proxyTrap(o, "setPrototypeOf")) orelse return self.setPrototypeOfObject(target, new_proto);
-        const ok = (try self.callValueWithThis(trap, &.{ Value.obj(target), proto_v }, Value.obj(o.proxyHandler().?))).toBoolean();
+        const roots = try self.pushTempRootSlice(&.{ Value.obj(target), Value.obj(handler), proto_v, Value.undef() });
+        defer self.restoreTempRoots(roots);
+        const trap = (try self.proxyTrapFromHandler(self.tempRoot(roots + 1, Value.obj(handler)), "setPrototypeOf")) orelse {
+            const live_proto_v = self.tempRoot(roots + 2, proto_v);
+            const live_proto: ?*value.Object = if (live_proto_v.isObject()) live_proto_v.asObj() else null;
+            return self.setPrototypeOfObject(self.tempRoot(roots, Value.obj(target)).asObj(), live_proto);
+        };
+        self.setTempRoot(roots + 3, trap);
+        const ok = (try self.callValueWithThis(
+            self.tempRoot(roots + 3, trap),
+            &.{ self.tempRoot(roots, Value.obj(target)), self.tempRoot(roots + 2, proto_v) },
+            self.tempRoot(roots + 1, Value.obj(handler)),
+        )).toBoolean();
         if (!ok) return false;
-        if (try self.ordinaryIsExtensible(target)) return true;
-        const target_proto = try self.ordinaryProtoValue(target);
-        if (!sameProtoValue(new_proto, target_proto))
+        if (try self.ordinaryIsExtensible(self.tempRoot(roots, Value.obj(target)).asObj())) return true;
+        const target_proto = try self.ordinaryProtoValue(self.tempRoot(roots, Value.obj(target)).asObj());
+        const live_proto_v = self.tempRoot(roots + 2, proto_v);
+        const live_proto: ?*value.Object = if (live_proto_v.isObject()) live_proto_v.asObj() else null;
+        if (!sameProtoValue(live_proto, target_proto))
             return self.throwError("TypeError", "Proxy 'setPrototypeOf' trap returned true when its target is non-extensible and the new prototype value is not the same as the current prototype value. It should have returned false");
         return true;
+    }
+
+    fn proxyTargetOwnDescriptorForInvariant(self: *Interpreter, target_v: Value, key: []const u8, key_v: Value) EvalError!Value {
+        const target = target_v.asObj();
+        // Fast path: ordinary non-exotic target without own property `key`.
+        if (target.proxyHandler() == null and !target.proxy_revoked and
+            !target.is_array and target.boxedPrimitive() == null and
+            target.typedArray() == null and target.moduleNs() == null and
+            target.hostClassHooks() == null and !objectHasOwn(target, key))
+        {
+            return Value.undef();
+        }
+        return builtins.objectGetOwnPropertyDescriptor(@ptrCast(self), Value.undef(), &.{ target_v, key_v });
     }
 
     fn proxyGet(self: *Interpreter, o: *value.Object, key: []const u8, receiver: Value) EvalError!Value {
@@ -18754,24 +19630,50 @@ pub const Interpreter = struct {
         self.depth += 1;
         defer self.depth -= 1;
         const target = o.proxyTarget() orelse return self.throwError("TypeError", "Proxy has already been revoked. No more operations are allowed to be performed on it");
-        if (try self.proxyTrap(o, "get")) |trap| {
-            const res = try self.callValueWithThis(trap, &.{ Value.obj(target), try self.keyToValue(key), receiver }, Value.obj(o.proxyHandler().?));
-            // [[Get]] invariant (9.5.8): a non-configurable non-writable data
-            // property must report its value; a non-configurable accessor with
-            // no getter must report undefined.
-            try self.checkRestricted(target); // target.[[GetOwnProperty]] follows the trap
-            if (target.proxyHandler() == null and !target.proxy_revoked and objectHasOwn(target, key) and !target.getAttr(key).configurable) {
-                if (target.getAccessor(key)) |acc| {
-                    if ((acc.get == null or acc.get.?.isUndefined()) and !res.isUndefined())
-                        return self.throwError("TypeError", "Proxy handler's 'get' result of a non-configurable accessor property without a getter should be undefined");
-                } else if (!target.getAttr(key).writable) {
-                    if (target.getOwn(key)) |tv| if (!value.sameValue(res, tv))
-                        return self.throwError("TypeError", "Proxy handler's 'get' result of a non-configurable and non-writable property should be the same value as the target's property");
+        const handler = o.proxyHandler() orelse return self.throwError("TypeError", "Proxy has already been revoked. No more operations are allowed to be performed on it");
+        const roots = try self.pushTempRootSlice(&.{ Value.obj(target), Value.obj(handler), receiver, Value.undef(), Value.undef(), Value.undef() });
+        defer self.restoreTempRoots(roots);
+        if (try self.proxyTrapFromHandler(self.tempRoot(roots + 1, Value.obj(handler)), "get")) |trap| {
+            self.setTempRoot(roots + 3, trap);
+            const key_v = try self.keyToValue(key);
+            self.setTempRoot(roots + 4, key_v);
+            const res = try self.callValueWithThis(
+                self.tempRoot(roots + 3, trap),
+                &.{ self.tempRoot(roots, Value.obj(target)), self.tempRoot(roots + 4, key_v), self.tempRoot(roots + 2, receiver) },
+                self.tempRoot(roots + 1, Value.obj(handler)),
+            );
+            self.setTempRoot(roots + 5, res);
+            // [[Get]] invariant (9.5.8): query target.[[GetOwnProperty]] for
+            // ordinary, exotic, and nested-Proxy targets alike.
+            const live_target_v = self.tempRoot(roots, Value.obj(target));
+            try self.checkRestricted(live_target_v.asObj());
+            const target_desc = try self.proxyTargetOwnDescriptorForInvariant(
+                self.tempRoot(roots, Value.obj(target)),
+                key,
+                self.tempRoot(roots + 4, key_v),
+            );
+            const live_res = self.tempRoot(roots + 5, res);
+            if (target_desc.isObject()) {
+                const desc_obj = target_desc.asObj();
+                const configurable = if (desc_obj.getOwn("configurable")) |c| c.toBoolean() else false;
+                if (!configurable) {
+                    if (desc_obj.getOwn("get") != null or desc_obj.getOwn("set") != null) {
+                        const getter = desc_obj.getOwn("get") orelse Value.undef();
+                        if (getter.isUndefined() and !live_res.isUndefined())
+                            return self.throwError("TypeError", "Proxy handler's 'get' result of a non-configurable accessor property without a getter should be undefined");
+                    } else {
+                        const writable = if (desc_obj.getOwn("writable")) |w| w.toBoolean() else false;
+                        if (!writable) {
+                            const tv = desc_obj.getOwn("value") orelse Value.undef();
+                            if (!value.sameValue(live_res, tv))
+                                return self.throwError("TypeError", "Proxy handler's 'get' result of a non-configurable and non-writable property should be the same value as the target's property");
+                        }
+                    }
                 }
             }
-            return res;
+            return live_res;
         }
-        return self.getPropertyWithReceiver(Value.obj(target), key, receiver);
+        return self.getPropertyWithReceiver(self.tempRoot(roots, Value.obj(target)), key, self.tempRoot(roots + 2, receiver));
     }
 
     fn proxySet(self: *Interpreter, o: *value.Object, key: []const u8, v: Value, receiver: Value) EvalError!bool {
@@ -18779,23 +19681,50 @@ pub const Interpreter = struct {
         self.depth += 1;
         defer self.depth -= 1;
         const target = o.proxyTarget() orelse return self.throwError("TypeError", "Proxy has already been revoked. No more operations are allowed to be performed on it");
-        if (try self.proxyTrap(o, "set")) |trap| {
-            const ok = (try self.callValueWithThis(trap, &.{ Value.obj(target), try self.keyToValue(key), v, receiver }, Value.obj(o.proxyHandler().?))).toBoolean();
-            // [[Set]] invariant (9.5.9): a successful set can't disagree with a
-            // non-configurable non-writable data property, nor target a
-            // non-configurable accessor that has no setter.
-            if (ok) try self.checkRestricted(target);
-            if (ok and target.proxyHandler() == null and !target.proxy_revoked and objectHasOwn(target, key) and !target.getAttr(key).configurable) {
-                if (target.getAccessor(key)) |acc| {
-                    if (acc.set == null or acc.set.?.isUndefined()) return self.throwError("TypeError", "Proxy handler's 'set' method on a non-configurable accessor property without a setter should return false");
-                } else if (!target.getAttr(key).writable) {
-                    if (target.getOwn(key)) |tv| if (!value.sameValue(v, tv))
-                        return self.throwError("TypeError", "Proxy handler's 'set' on a non-configurable and non-writable property on 'target' should either return false or be the same value already on the 'target'");
+        const handler = o.proxyHandler() orelse return self.throwError("TypeError", "Proxy has already been revoked. No more operations are allowed to be performed on it");
+        const roots = try self.pushTempRootSlice(&.{ Value.obj(target), Value.obj(handler), v, receiver, Value.undef(), Value.undef() });
+        defer self.restoreTempRoots(roots);
+        if (try self.proxyTrapFromHandler(self.tempRoot(roots + 1, Value.obj(handler)), "set")) |trap| {
+            self.setTempRoot(roots + 4, trap);
+            const key_v = try self.keyToValue(key);
+            self.setTempRoot(roots + 5, key_v);
+            const ok = (try self.callValueWithThis(
+                self.tempRoot(roots + 4, trap),
+                &.{ self.tempRoot(roots, Value.obj(target)), self.tempRoot(roots + 5, key_v), self.tempRoot(roots + 2, v), self.tempRoot(roots + 3, receiver) },
+                self.tempRoot(roots + 1, Value.obj(handler)),
+            )).toBoolean();
+            // [[Set]] invariant (9.5.9): query target.[[GetOwnProperty]] for
+            // ordinary, exotic, and nested-Proxy targets alike.
+            if (ok) {
+                try self.checkRestricted(self.tempRoot(roots, Value.obj(target)).asObj());
+                const target_desc = try self.proxyTargetOwnDescriptorForInvariant(
+                    self.tempRoot(roots, Value.obj(target)),
+                    key,
+                    self.tempRoot(roots + 5, key_v),
+                );
+                const live_v = self.tempRoot(roots + 2, v);
+                if (target_desc.isObject()) {
+                    const desc_obj = target_desc.asObj();
+                    const configurable = if (desc_obj.getOwn("configurable")) |c| c.toBoolean() else false;
+                    if (!configurable) {
+                        if (desc_obj.getOwn("get") != null or desc_obj.getOwn("set") != null) {
+                            const setter = desc_obj.getOwn("set") orelse Value.undef();
+                            if (setter.isUndefined())
+                                return self.throwError("TypeError", "Proxy handler's 'set' method on a non-configurable accessor property without a setter should return false");
+                        } else {
+                            const writable = if (desc_obj.getOwn("writable")) |w| w.toBoolean() else false;
+                            if (!writable) {
+                                const tv = desc_obj.getOwn("value") orelse Value.undef();
+                                if (!value.sameValue(live_v, tv))
+                                    return self.throwError("TypeError", "Proxy handler's 'set' on a non-configurable and non-writable property on 'target' should either return false or be the same value already on the 'target'");
+                            }
+                        }
+                    }
                 }
             }
             return ok;
         }
-        return self.setMemberResult(Value.obj(target), key, v, receiver);
+        return self.setMemberResult(self.tempRoot(roots, Value.obj(target)), key, self.tempRoot(roots + 2, v), self.tempRoot(roots + 3, receiver));
     }
 
     fn proxyHas(self: *Interpreter, o: *value.Object, key: []const u8) EvalError!bool {
@@ -18803,18 +19732,37 @@ pub const Interpreter = struct {
         self.depth += 1;
         defer self.depth -= 1;
         const target = o.proxyTarget() orelse return self.throwError("TypeError", "Proxy has already been revoked. No more operations are allowed to be performed on it");
-        if (try self.proxyTrap(o, "has")) |trap| {
-            const b = (try self.callValueWithThis(trap, &.{ Value.obj(target), try self.keyToValue(key) }, Value.obj(o.proxyHandler().?))).toBoolean();
+        const handler = o.proxyHandler() orelse return self.throwError("TypeError", "Proxy has already been revoked. No more operations are allowed to be performed on it");
+        const roots = try self.pushTempRootSlice(&.{ Value.obj(target), Value.obj(handler), Value.undef(), Value.undef() });
+        defer self.restoreTempRoots(roots);
+        if (try self.proxyTrapFromHandler(self.tempRoot(roots + 1, Value.obj(handler)), "has")) |trap| {
+            self.setTempRoot(roots + 2, trap);
+            const key_v = try self.keyToValue(key);
+            self.setTempRoot(roots + 3, key_v);
+            const b = (try self.callValueWithThis(
+                self.tempRoot(roots + 2, trap),
+                &.{ self.tempRoot(roots, Value.obj(target)), self.tempRoot(roots + 3, key_v) },
+                self.tempRoot(roots + 1, Value.obj(handler)),
+            )).toBoolean();
             // [[HasProperty]] invariant (9.5.7): can't hide a non-configurable
             // own property, nor an own property of a non-extensible target.
-            if (!b) try self.checkRestricted(target);
-            if (!b and target.proxyHandler() == null and !target.proxy_revoked and objectHasOwn(target, key)) {
-                if (!target.getAttr(key).configurable) return self.throwError("TypeError", "Proxy 'has' must return 'true' for non-configurable properties");
-                if (!try self.ordinaryIsExtensible(target)) return self.throwError("TypeError", "proxy 'has' cannot report an own property of a non-extensible target as absent");
+            if (!b) {
+                try self.checkRestricted(self.tempRoot(roots, Value.obj(target)).asObj());
+                const target_desc = try self.proxyTargetOwnDescriptorForInvariant(
+                    self.tempRoot(roots, Value.obj(target)),
+                    key,
+                    self.tempRoot(roots + 3, key_v),
+                );
+                if (target_desc.isObject()) {
+                    const configurable = if (target_desc.asObj().getOwn("configurable")) |c| c.toBoolean() else false;
+                    if (!configurable) return self.throwError("TypeError", "Proxy 'has' must return 'true' for non-configurable properties");
+                    if (!try self.ordinaryIsExtensible(self.tempRoot(roots, Value.obj(target)).asObj()))
+                        return self.throwError("TypeError", "proxy 'has' cannot report an own property of a non-extensible target as absent");
+                }
             }
             return b;
         }
-        return self.hasPropertyResult(target, key);
+        return self.hasPropertyResult(self.tempRoot(roots, Value.obj(target)).asObj(), key);
     }
 
     fn proxyDelete(self: *Interpreter, o: *value.Object, key: []const u8) EvalError!bool {
@@ -18822,17 +19770,37 @@ pub const Interpreter = struct {
         self.depth += 1;
         defer self.depth -= 1;
         const target = o.proxyTarget() orelse return self.throwError("TypeError", "Proxy has already been revoked. No more operations are allowed to be performed on it");
-        if (try self.proxyTrap(o, "deleteProperty")) |trap| {
-            const b = (try self.callValueWithThis(trap, &.{ Value.obj(target), try self.keyToValue(key) }, Value.obj(o.proxyHandler().?))).toBoolean();
+        const handler = o.proxyHandler() orelse return self.throwError("TypeError", "Proxy has already been revoked. No more operations are allowed to be performed on it");
+        const roots = try self.pushTempRootSlice(&.{ Value.obj(target), Value.obj(handler), Value.undef(), Value.undef() });
+        defer self.restoreTempRoots(roots);
+        if (try self.proxyTrapFromHandler(self.tempRoot(roots + 1, Value.obj(handler)), "deleteProperty")) |trap| {
+            self.setTempRoot(roots + 2, trap);
+            const key_v = try self.keyToValue(key);
+            self.setTempRoot(roots + 3, key_v);
+            const b = (try self.callValueWithThis(
+                self.tempRoot(roots + 2, trap),
+                &.{ self.tempRoot(roots, Value.obj(target)), self.tempRoot(roots + 3, key_v) },
+                self.tempRoot(roots + 1, Value.obj(handler)),
+            )).toBoolean();
             // [[Delete]] invariant (9.5.10): can't report deleting a
             // non-configurable property, nor any property of a non-extensible target.
-            if (b and target.proxyHandler() == null and !target.proxy_revoked and objectHasOwn(target, key)) {
-                if (!target.getAttr(key).configurable) return self.throwError("TypeError", "Proxy handler's 'deleteProperty' method should return false when the target's property is not configurable");
-                if (!try self.ordinaryIsExtensible(target)) return self.throwError("TypeError", "proxy 'deleteProperty' cannot delete a property of a non-extensible target");
+            if (b) {
+                try self.checkRestricted(self.tempRoot(roots, Value.obj(target)).asObj());
+                const target_desc = try self.proxyTargetOwnDescriptorForInvariant(
+                    self.tempRoot(roots, Value.obj(target)),
+                    key,
+                    self.tempRoot(roots + 3, key_v),
+                );
+                if (target_desc.isObject()) {
+                    const configurable = if (target_desc.asObj().getOwn("configurable")) |c| c.toBoolean() else false;
+                    if (!configurable) return self.throwError("TypeError", "Proxy handler's 'deleteProperty' method should return false when the target's property is not configurable");
+                    if (!try self.ordinaryIsExtensible(self.tempRoot(roots, Value.obj(target)).asObj()))
+                        return self.throwError("TypeError", "proxy 'deleteProperty' cannot delete a property of a non-extensible target");
+                }
             }
             return b;
         }
-        return self.deleteOwn(target, key);
+        return self.deleteOwn(self.tempRoot(roots, Value.obj(target)).asObj(), key);
     }
 
     /// Sort canonical array-index keys in spec order and collapse overlaps from
@@ -19783,7 +20751,8 @@ pub const Interpreter = struct {
                 for (excluded) |excluded_key| {
                     if (std.mem.eql(u8, excluded_key, k)) continue :outer;
                 }
-                const desc = try builtins.objectGetOwnPropertyDescriptor(self, Value.undef(), &.{ self.tempRoot(source_root, val), try self.keyToValue(k) });
+                const key_val = try self.keyToValue(k);
+                const desc = try builtins.objectGetOwnPropertyDescriptor(self, Value.undef(), &.{ self.tempRoot(source_root, val), key_val });
                 if (!(desc.isObject() and (try self.getProperty(desc, "enumerable")).toBoolean())) continue;
                 // Copy via [[Get]] so an accessor's getter runs (and a data
                 // property's value is read), landing as a plain data prop.
@@ -19796,15 +20765,16 @@ pub const Interpreter = struct {
             // r = {0:"f",1:"o",2:"o"}; `length` is non-enumerable). Other
             // primitives (number/boolean/symbol/bigint) have no own enumerable
             // properties, so their rest object is correctly empty.
-            var code_units = StringCodeUnitIterator.initValue(val);
+            const len = utf16LenOfValue(self.tempRoot(source_root, val));
             var i: usize = 0;
-            outer_str: while (code_units.next()) |cu| : (i += 1) {
+            outer_str: while (i < len) : (i += 1) {
                 var idx_buf: [24]u8 = undefined;
                 const k = std.fmt.bufPrint(&idx_buf, "{d}", .{i}) catch unreachable;
                 for (excluded) |excluded_key| {
                     if (std.mem.eql(u8, excluded_key, k)) continue :outer_str;
                 }
-                try self.setProp(rest_obj.asObj(), k, try self.stringValueFromCodeUnit(cu.unit));
+                const ch = try self.stringIndexValueOf(self.tempRoot(source_root, val), i) orelse break;
+                try self.setProp(self.tempRoot(rest_root, rest_obj).asObj(), k, ch);
             }
         }
         return self.tempRoot(rest_root, rest_obj);
@@ -19927,7 +20897,10 @@ pub const Interpreter = struct {
                     done = true;
                     break;
                 }
-                const next_value = try self.getProperty(self.tempRoot(result_root, res), "value");
+                const next_value = self.getProperty(self.tempRoot(result_root, res), "value") catch |e| {
+                    done = true;
+                    return e;
+                };
                 try self.tempRoot(rest_root, rest_arr).asObj().appendElement(self.arena, next_value);
             }
             if (property_reference) |*reference| {
@@ -19956,22 +20929,20 @@ pub const Interpreter = struct {
     /// ECMA-262 IteratorClose step 7 requires semantic Object, excluding the
     /// primitive Symbol/BigInt cells that also use the object representation tag.
     pub fn iteratorClose(self: *Interpreter, iter: Value) EvalError!void {
+        const iter_root = try self.pushTempRoot(iter);
+        defer self.restoreTempRoots(iter_root);
         if (iter.isObject() and iter.asObj().generator() != null) {
-            const r = try self.callMethod(iter, "return", &.{});
+            const r = try self.callMethod(self.tempRoot(iter_root, iter), "return", &.{});
             if (!builtins.isRealObject(r)) return self.throwError("TypeError", "iterator 'return' did not return an object");
             return;
         }
         // GetMethod(iterator, "return"): absent (undefined/null) → no close; a
         // present-but-non-callable `return` is a TypeError. A normal-completion
         // close also requires `return()` to return an object.
-        var slot = [_]Value{iter};
-        var slot_roots = OperandRoots{ .previous = self.gc_operand_roots, .values = &slot };
-        self.gc_operand_roots = &slot_roots;
-        defer self.gc_operand_roots = slot_roots.previous;
-        const ret = try self.getProperty(slot[0], "return");
+        const ret = try self.getProperty(self.tempRoot(iter_root, iter), "return");
         if (ret.isUndefined() or ret.isNull()) return;
         if (!ret.isCallable()) return self.throwError("TypeError", "iterator 'return' is not a function");
-        const r = try self.callValueWithThis(ret, &.{}, slot[0]);
+        const r = try self.callValueWithThis(ret, &.{}, self.tempRoot(iter_root, iter));
         if (!builtins.isRealObject(r)) return self.throwError("TypeError", "iterator 'return' did not return an object");
     }
 
@@ -19979,39 +20950,37 @@ pub const Interpreter = struct {
     /// pending exception (a throw from `return()` is discarded — the original
     /// completion wins). Used when an iterator-helper callback throws.
     pub fn iteratorCloseKeepingThrow(self: *Interpreter, iter: Value) void {
-        var saved = [_]Value{self.exception};
-        var saved_roots = OperandRoots{ .previous = self.gc_operand_roots, .values = &saved };
-        self.gc_operand_roots = &saved_roots;
-        defer self.gc_operand_roots = saved_roots.previous;
+        var slots = [_]Value{self.exception};
+        var roots = OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
+        self.gc_operand_roots = &roots;
+        defer self.gc_operand_roots = roots.previous;
         self.iteratorClose(iter) catch {};
-        self.exception = saved[0];
+        self.exception = slots[0];
     }
 
     /// AsyncIteratorClose: invoke and await `iterator.return()` if present. Used
     /// by `for await` for normal/break/return completions, where close errors
     /// replace the original completion.
     fn asyncIteratorClose(self: *Interpreter, iter: Value) EvalError!void {
-        var slot = [_]Value{iter};
-        var slot_roots = OperandRoots{ .previous = self.gc_operand_roots, .values = &slot };
-        self.gc_operand_roots = &slot_roots;
-        defer self.gc_operand_roots = slot_roots.previous;
-        const ret = try self.getProperty(slot[0], "return");
+        const iter_root = try self.pushTempRoot(iter);
+        defer self.restoreTempRoots(iter_root);
+        const ret = try self.getProperty(self.tempRoot(iter_root, iter), "return");
         if (ret.isUndefined() or ret.isNull()) return;
         if (!ret.isCallable()) return self.throwError("TypeError", "async iterator 'return' is not a function");
-        const r = try self.awaitValue(try self.callValueWithThis(ret, &.{}, slot[0]));
+        const r = try self.awaitValue(try self.callValueWithThis(ret, &.{}, self.tempRoot(iter_root, iter)));
         if (!builtins.isRealObject(r)) return self.throwError("TypeError", "async iterator 'return' did not return an object");
     }
 
     /// AsyncIteratorClose over an existing throw completion: suppress any close
     /// failure (including return lookup, call, await rejection, or result-shape
     /// error) and restore the original thrown value.
-    fn asyncIteratorCloseKeepingThrow(self: *Interpreter, iter: Value) void {
-        var saved = [_]Value{self.exception};
-        var saved_roots = OperandRoots{ .previous = self.gc_operand_roots, .values = &saved };
-        self.gc_operand_roots = &saved_roots;
-        defer self.gc_operand_roots = saved_roots.previous;
+    pub fn asyncIteratorCloseKeepingThrow(self: *Interpreter, iter: Value) void {
+        var slots = [_]Value{self.exception};
+        var roots = OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
+        self.gc_operand_roots = &roots;
+        defer self.gc_operand_roots = roots.previous;
         self.asyncIteratorClose(iter) catch {};
-        self.exception = saved[0];
+        self.exception = slots[0];
     }
 
     /// Close every iterator in `list` in reverse list order while preserving the
@@ -20019,15 +20988,15 @@ pub const Interpreter = struct {
     /// `return()` raises is discarded. Mirrors IteratorCloseAll over a Throw
     /// completion for the `Iterator.zip` setup phase.
     pub fn closeListKeepingThrow(self: *Interpreter, list: []const Value) void {
-        var saved = [_]Value{self.exception};
-        var saved_roots = OperandRoots{ .previous = self.gc_operand_roots, .values = &saved };
-        self.gc_operand_roots = &saved_roots;
-        defer self.gc_operand_roots = saved_roots.previous;
+        var slots = [_]Value{self.exception};
+        var roots = OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
+        self.gc_operand_roots = &roots;
+        defer self.gc_operand_roots = roots.previous;
         var i: usize = list.len;
         while (i > 0) {
             i -= 1;
             self.iteratorClose(list[i]) catch {};
-            self.exception = saved[0];
+            self.exception = slots[0];
         }
     }
 
@@ -20293,7 +21262,8 @@ pub const Interpreter = struct {
         const scratch = self.scratch_allocator orelse self.arena;
         const owned_key = try scratch.dupe(u8, key);
         defer scratch.free(owned_key);
-        const existing = try builtins.objectGetOwnPropertyDescriptor(self, Value.undef(), &.{ receiver, try self.keyToValue(owned_key) });
+        const key_val = try self.keyToValue(owned_key);
+        const existing = try builtins.objectGetOwnPropertyDescriptor(self, Value.undef(), &.{ self.tempRoot(receiver_root, receiver), key_val });
         var d: builtins.PropertyDescriptor = .{ .value = self.tempRoot(value_root, v) };
         if (existing.isObject()) {
             if (existing.asObj().getOwn("get") != null or existing.asObj().getOwn("set") != null) return false;
@@ -20361,7 +21331,7 @@ pub const Interpreter = struct {
                     // valid; the store happens only if the index is valid after.
                     if (ta.kind.isBigInt()) {
                         const bv = try self.toBigIntValueImpl(v, false);
-                        if (isValidIntegerIndex(ta, n)) value.taWriteBig(ta, @intFromFloat(n), bv.asObj().bigIntValue());
+                        if (isValidIntegerIndex(ta, n)) value.taWriteBig(ta, @intFromFloat(n), @as(i128, value.bigIntLow64(bv.asObj())));
                     } else {
                         const num = try self.toNumberV(v);
                         if (isValidIntegerIndex(ta, n)) value.taWrite(ta, @intFromFloat(n), num);
@@ -20381,7 +21351,7 @@ pub const Interpreter = struct {
                     if (!isValidIntegerIndex(rta, n)) return false;
                     if (rta.kind.isBigInt()) {
                         const bv = try self.toBigIntValueImpl(v, false);
-                        value.taWriteBig(rta, @intFromFloat(n), bv.asObj().bigIntValue());
+                        value.taWriteBig(rta, @intFromFloat(n), @as(i128, value.bigIntLow64(bv.asObj())));
                     } else {
                         value.taWrite(rta, @intFromFloat(n), try self.toNumberV(v));
                     }
@@ -20824,6 +21794,7 @@ pub const Interpreter = struct {
         if (value.isPrivateKey(name)) {
             try target.setPrivateAccessor(self.arena, name, rooted_getter, rooted_setter);
         } else {
+            _ = try target.deleteNamedDataOwnPreserveOrder(self.arena, self.root_shape, name);
             try target.setAccessor(self.arena, name, rooted_getter, rooted_setter);
         }
     }
@@ -20832,6 +21803,11 @@ pub const Interpreter = struct {
     /// methods that aren't stored as own properties first. Shared by the
     /// tree-walker's `evalCall` and the VM's `call_method`.
     pub fn callMethod(self: *Interpreter, recv: Value, name: []const u8, args: []const Value) EvalError!Value {
+        const recv_root = try self.pushTempRoot(recv);
+        defer self.restoreTempRoots(recv_root);
+        const args_root = self.gc_temp_roots.items.len;
+        defer self.restoreTempRoots(args_root);
+        for (args) |a| _ = try self.pushTempRoot(a);
         // A real (possibly user-reassigned) method property found on the receiver
         // or its prototype chain takes precedence over the engine's native
         // fast-path, so an override like `Date.prototype.toString =
@@ -20839,8 +21815,12 @@ pub const Interpreter = struct {
         // (dateMethod / arrayMethod / mapMethod / …) remain the implementation of
         // the unshadowed intrinsics and the fallback for method names that aren't
         // installed as real own properties (synthesized push/getDay/etc.).
-        const method = try self.getProperty(recv, name);
-        return self.callResolvedMethod(recv, name, method, args, .none);
+        const method = try self.getProperty(self.tempRoot(recv_root, recv), name);
+        const rooted_args: []const Value = if (self.gc != null and args.len > 0)
+            self.gc_temp_roots.items[args_root .. args_root + args.len]
+        else
+            args;
+        return self.callResolvedMethod(self.tempRoot(recv_root, recv), name, method, rooted_args, .none);
     }
 
     pub fn callResolvedMethod(self: *Interpreter, recv: Value, name: []const u8, method: Value, args: []const Value, site: CallSite) EvalError!Value {
@@ -21459,7 +22439,7 @@ pub const Interpreter = struct {
             // invalid/out-of-bounds index or immutable buffer (a silent no-op,
             // not a throw).
             if (i >= (ta.currentLength() orelse 0) or (ta.buffer.arrayBuffer().?.immutable and !allow_immutable)) return;
-            value.taWriteBig(ta, i, bv.asObj().bigIntValue());
+            value.taWriteBig(ta, i, @as(i128, value.bigIntLow64(bv.asObj())));
         } else {
             const num = try self.toNumberV(v);
             if (i >= (ta.currentLength() orelse 0) or (ta.buffer.arrayBuffer().?.immutable and !allow_immutable)) return;
@@ -22605,14 +23585,18 @@ pub const Interpreter = struct {
             const element_root = try self.pushTempRoot(element);
             defer self.restoreTempRoots(element_root);
             const live_receiver = self.tempRoot(roots, receiver).asObj();
-            if (live_receiver.is_array) {
+            if (live_receiver.is_array and !live_receiver.is_arguments) {
                 if (arrayElemNonConfigurable(live_receiver, last)) return self.throwError("TypeError", "Unable to delete property.");
-                if (!arrayLenWritable(live_receiver)) return self.throwError("TypeError", "Array length is not writable");
-                try live_receiver.truncateDenseElementsAndSetLength(self.arena, last);
+                if (live_receiver.getAccessor(idx) != null or live_receiver.getOwn(idx) != null) {
+                    if (!try self.deleteOwn(live_receiver, idx)) return self.throwError("TypeError", "Unable to delete property.");
+                }
+                const live_after_del = self.tempRoot(roots, receiver).asObj();
+                if (!arrayLenWritable(live_after_del)) return self.throwError("TypeError", "Array length is not writable");
+                try live_after_del.truncateDenseElementsAndSetLength(self.arena, last);
                 return self.tempRoot(element_root, element);
             }
             if (!try self.deleteOwn(self.tempRoot(roots, receiver).asObj(), idx)) return self.throwError("TypeError", "Unable to delete property.");
-            try self.setMember(self.tempRoot(roots, receiver), "length", Value.num(@floatFromInt(last)));
+            try self.arraySetLengthThrowing(self.tempRoot(roots, receiver).asObj(), last);
             return self.tempRoot(element_root, element);
         }
         if (eq(name, "shift")) {
@@ -22870,7 +23854,7 @@ pub const Interpreter = struct {
                 k += 1;
             }
             if (!arrayResultIsPlainDense(self.tempRoot(result_root, result)))
-                try self.setMember(self.tempRoot(result_root, result), "length", Value.num(@floatFromInt(k)));
+                try self.arraySetLengthThrowing(self.tempRoot(result_root, result).asObj(), k);
             return self.tempRoot(result_root, result);
         }
         if (eq(name, "concat")) {
@@ -22885,7 +23869,7 @@ pub const Interpreter = struct {
             // Set the result length (so trailing holes are reflected) when the
             // species result isn't a plain dense array that already tracks it.
             if (!arrayResultIsPlainDense(self.tempRoot(result_root, result)))
-                try self.setMember(self.tempRoot(result_root, result), "length", Value.num(@floatFromInt(n)));
+                try self.arraySetLengthThrowing(self.tempRoot(result_root, result).asObj(), n);
             return self.tempRoot(result_root, result);
         }
         if (eq(name, "reverse")) {
@@ -22893,7 +23877,7 @@ pub const Interpreter = struct {
             // Dense fast path: a plain array with no holes, no accessors, and no
             // sparse tail is a contiguous value slice — swap in place.
             const dense_receiver = self.tempRoot(roots, receiver).asObj();
-            if (dense_receiver.is_array and dense_receiver.accessorsMap() == null and dense_receiver.attrsMap() == null and dense_receiver.reversePackedDenseElements()) {
+            if (dense_receiver.is_array and !dense_receiver.is_arguments and dense_receiver.accessorsMap() == null and dense_receiver.attrsMap() == null and dense_receiver.reversePackedDenseElements()) {
                 return self.tempRoot(roots, receiver);
             }
             // Generic Array.prototype.reverse: Get/Set/HasProperty/Delete keyed by
@@ -23399,6 +24383,7 @@ pub const Interpreter = struct {
             }
             const sorted_receiver = self.tempRoot(roots, receiver).asObj();
             const dense_plain_array = sorted_receiver.is_array and
+                !sorted_receiver.is_arguments and
                 sorted_receiver.accessorsMap() == null and
                 sorted_receiver.attrsMap() == null and
                 sorted_receiver.proxyHandler() == null and
@@ -23596,8 +24581,7 @@ pub const Interpreter = struct {
         defer self.restoreTempRoots(roots);
         const live_source = self.tempRoot(roots + 1, source).asObj();
         const len: usize = if (live_source.is_array) live_source.arrayLength() else blk: {
-            const lv = try self.toPrimitive(try self.getProperty(self.tempRoot(roots + 1, source), "length"), .number);
-            break :blk toLen(lv.toNumber());
+            break :blk toLen(try self.toNumberV(try self.getProperty(self.tempRoot(roots + 1, source), "length")));
         };
         return self.flattenIntoLen(self.tempRoot(roots, dst), self.tempRoot(roots + 1, source).asObj(), len, depth, start);
     }
@@ -23917,20 +24901,34 @@ pub const Interpreter = struct {
         std.debug.assert(string.isString());
         if (eq(name, "repeat")) return try self.stringRepeatValue(string, args);
         if (eq(name, "concat")) return try self.stringConcatValue(string, args);
-        // A flat latin1 cell stores one byte per code unit, so `asWtf8` has to
-        // re-encode the WHOLE receiver — O(n) per call, which turns a loop of
-        // short slices into O(n^2). Methods that only need fixed-width index
-        // math read the stored image directly instead; everything else keeps the
-        // WTF-8 view, so no other reader can meet a flat byte.
+        // Root receiver string and protocol receiver across argument coercions
+        // and callbacks; when GC is active and arguments/protocol hooks can run
+        // arbitrary JS, copy the receiver bytes out of GC-managed StringCell
+        // memory so `bytes` never dangles across compaction.
+        var str_roots: OperandFrame(2) = .{};
+        str_roots.enter(self);
+        defer str_roots.leave(self);
+        str_roots.slot(0).* = string;
+        str_roots.slot(1).* = protocol_receiver orelse Value.undef();
         const flat = string.strIsFlatLatin1() and stringMethodReadsFlatImage(name);
         const tmp_alloc = gc_mod.temporaryAllocator(self.arena);
         const owned_wtf8: ?[]u8 = if (!flat and !stringMethodUsesCodeUnitCell(name) and string.strIsFlatLatin1())
             try strcell.latin1FlatToWtf8(tmp_alloc, string.asStr())
+        else if (self.gc != null and (args.len > 0 or check_protocol))
+            try tmp_alloc.dupe(u8, string.asStr())
         else
             null;
         defer if (owned_wtf8) |buf| if (self.gc != null) tmp_alloc.free(buf);
         const bytes = owned_wtf8 orelse string.asStr();
-        return self.stringMethod(bytes, name, args, check_protocol, string.asStringCell(), protocol_receiver, flat);
+        return self.stringMethod(
+            bytes,
+            name,
+            args,
+            check_protocol,
+            str_roots.slot(0).*.asStringCell(),
+            if (protocol_receiver != null) str_roots.slot(1).* else null,
+            flat,
+        );
     }
 
     fn canonicalStringByteLength(string: Value) EvalError!usize {
@@ -24106,8 +25104,13 @@ pub const Interpreter = struct {
         return self.stringConcatReceiverValue(string, args, true);
     }
 
-    fn stringRepeatValue(self: *Interpreter, string: Value, args: []const Value) EvalError!Value {
+    fn stringRepeatValue(self: *Interpreter, string_in: Value, args: []const Value) EvalError!Value {
+        var str_root: OperandFrame(1) = .{};
+        str_root.enter(self);
+        defer str_root.leave(self);
+        str_root.slot(0).* = string_in;
         const count_number = try self.toNumberV(arg0(args));
+        const string = str_root.slot(0).*;
         const count_integer = if (std.math.isNan(count_number)) @as(f64, 0) else @trunc(count_number);
         if (count_integer < 0 or std.math.isInf(count_integer))
             return self.throwError("RangeError", "String.prototype.repeat argument must be greater than or equal to 0 and not be Infinity");
@@ -24359,46 +25362,10 @@ pub const Interpreter = struct {
             }
             // `limit` (ToUint32; absent -> effectively unbounded) is converted
             // before the separator's ToString, but `limit === 0` is checked after.
+            // ECMA-262 22.1.3.24: if GetMethod(separator, @@split) was nullish
+            // (handled before entering stringMethod), separator is converted
+            // via ToString and matched as a plain string.
             const lim: usize = if (args.len > 1 and !args[1].isUndefined()) value.Value.uint32FromF64(try self.toNumberV(args[1])) else std.math.maxInt(u32);
-            // Regex separator: split on each match, inserting capture groups, per
-            // the String.prototype.split(@@split) algorithm.
-            if (args[0].isObject() and args[0].asObj().behavior.is_regex) {
-                var program = try self.compileRegex(args[0].asObj());
-                defer program.release();
-                if (lim == 0) return out.value();
-                if (s.len == 0) {
-                    // Empty input: [""] unless the pattern matches the empty string.
-                    if (program.find(s) catch null) |match| {
-                        var owned_match = match;
-                        defer owned_match.deinit();
-                    } else try out.append(try Value.strAlloc(self.arena, s));
-                    return out.value();
-                }
-                var p: usize = 0; // end of the previous piece
-                var q: usize = 0; // scan cursor
-                while (q < s.len) {
-                    const match = program.find(s[q..]) catch null orelse break;
-                    var owned_match = match;
-                    defer owned_match.deinit();
-                    const m = owned_match.value;
-                    const m_start = q + m.start;
-                    const m_end = q + m.end;
-                    if (m_end == p) { // empty match flush against the last split — skip
-                        q = m_start + 1;
-                        continue;
-                    }
-                    try out.append(try Value.strAlloc(self.arena, s[p..m_start]));
-                    if (out.len() >= lim) return out.value();
-                    for (0..m.captures.len) |ci| {
-                        try out.append(try self.captureVal(m, ci));
-                        if (out.len() >= lim) return out.value();
-                    }
-                    p = m_end;
-                    q = if (m_end > m_start) m_end else m_end + 1;
-                }
-                try out.append(try Value.strAlloc(self.arena, s[p..]));
-                return out.value();
-            }
             var sep_slot = [_]Value{Value.undef()};
             var sep_roots = OperandRoots{ .values = &sep_slot, .previous = self.gc_operand_roots };
             self.gc_operand_roots = &sep_roots;
@@ -24597,51 +25564,9 @@ pub const Interpreter = struct {
             var buf: std.ArrayListUnmanaged(u8) = .empty;
             errdefer buf.deinit(out_alloc);
 
-            // Regex pattern: replace each match (all matches when global/replaceAll),
-            // expanding `$` substitutions or invoking a function replacer.
-            if (!all and arg0(args).isObject() and arg0(args).asObj().behavior.is_regex) {
-                const ro = arg0(args).asObj();
-                const g = all or std.mem.indexOfScalar(u8, ro.regexFlags(), 'g') != null;
-                var program = try self.compileRegex(ro);
-                defer program.release();
-                const re = program.program();
-                const template: []const u8 = if (is_func) "" else try self.toStringWtf8Rooted(repl_val, &str_repl_roots_buf[0]);
-                var last: usize = 0; // end of the last copied region
-                var search: usize = 0; // absolute scan cursor
-                var call_args: std.ArrayListUnmanaged(Value) = .empty;
-                defer call_args.deinit(out_alloc);
-                while (search <= s.len) {
-                    const match = program.find(s[search..]) catch null orelse break;
-                    var owned_match = match;
-                    defer owned_match.deinit();
-                    const m = owned_match.value;
-                    const mstart = search + m.start;
-                    const mend = search + m.end;
-                    try buf.appendSlice(out_alloc, s[last..mstart]);
-                    if (is_func) {
-                        call_args.clearRetainingCapacity();
-                        try call_args.append(out_alloc, try Value.strAlloc(self.arena, m.slice));
-                        for (0..m.captures.len) |i| try call_args.append(out_alloc, try self.captureVal(m, i));
-                        try call_args.append(out_alloc, Value.num(@floatFromInt(mstart)));
-                        try call_args.append(out_alloc, try Value.strAlloc(self.arena, s));
-                        const r = try self.callValue(repl_val, call_args.items);
-                        var text_root: OperandFrame(1) = .{};
-                        text_root.enter(self);
-                        defer text_root.leave(self);
-                        try buf.appendSlice(out_alloc, try self.toStringWtf8Rooted(r, text_root.slot(0)));
-                    } else {
-                        const groups = try self.regexGroups(re, m);
-                        try self.getSubstitution(&buf, out_alloc, template, m.slice, s, mstart, m.captures, groups);
-                    }
-                    last = mend;
-                    search = if (mend > mstart) mend else mend + 1; // step past an empty match
-                    if (!g) break;
-                }
-                try buf.appendSlice(out_alloc, s[last..]);
-                return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
-            }
-
-            // String pattern: replace the first occurrence (or all for replaceAll).
+            // ECMA-262 22.1.3.19: if GetMethod(searchValue, @@replace) was nullish
+            // (handled before entering stringMethod), searchValue is converted
+            // via ToString and matched as a plain string (even if it is a RegExp).
             var arg_scratch = self.stringScratch();
             defer arg_scratch.deinit();
             const arg_alloc = arg_scratch.allocator();
@@ -24669,13 +25594,20 @@ pub const Interpreter = struct {
 
             var end_of_last_match: usize = 0;
             var slice_cursor = RxCursor{ .ascii = s_ascii };
-            const matched_value = if (is_func and match_positions.len != 0) try Value.strAlloc(self.arena, pat) else Value.undef();
-            const source_value = if (is_func and match_positions.len != 0) try Value.strAlloc(self.arena, s) else Value.undef();
+            var repl_call_roots: OperandFrame(3) = .{};
+            repl_call_roots.enter(self);
+            defer repl_call_roots.leave(self);
+            repl_call_roots.slot(0).* = repl_val;
+            repl_call_roots.slot(1).* = if (is_func and match_positions.len != 0) try Value.strAlloc(self.arena, pat) else Value.undef();
+            repl_call_roots.slot(2).* = if (is_func and match_positions.len != 0) try Value.strAlloc(self.arena, s) else Value.undef();
             for (match_positions) |compact_position| {
                 const position: usize = compact_position;
                 try appendUtf16SliceFrom(&buf, out_alloc, s, &slice_cursor, end_of_last_match, position);
                 if (is_func) {
-                    const r = try self.callValue(repl_val, &.{ matched_value, Value.num(@floatFromInt(position)), source_value });
+                    const r = try self.callValue(
+                        repl_call_roots.slot(0).*,
+                        &.{ repl_call_roots.slot(1).*, Value.num(@floatFromInt(position)), repl_call_roots.slot(2).* },
+                    );
                     try buf.appendSlice(out_alloc, try self.toStringWtf8Rooted(r, &str_repl_roots_buf[2]));
                 } else {
                     try self.getSubstitutionValues(&buf, out_alloc, template, pat, s, position, &.{}, Value.undef());
@@ -24907,16 +25839,19 @@ pub const Interpreter = struct {
     /// `undefined`).
     fn regexGroups(self: *Interpreter, re: *regex.Regex, m: regex.Match) EvalError!?*value.Object {
         if (re.named_capture_list.len == 0) return null;
-        const o = (try self.newObject()).asObj();
-        o.setProtoAtomic(null); // RegExpBuiltinExec: the groups object is ObjectCreate(null)
+        var roots: OperandFrame(2) = .{};
+        roots.enter(self);
+        defer roots.leave(self);
+        roots.slot(0).* = try self.newObject();
+        roots.slot(0).*.asObj().setProtoAtomic(null); // RegExpBuiltinExec: the groups object is ObjectCreate(null)
         for (re.named_capture_list) |entry| {
-            const v: Value = if (re.getNamedCapture(&m, entry.name)) |capture|
+            roots.slot(1).* = if (re.getNamedCapture(&m, entry.name)) |capture|
                 try Value.strAlloc(self.arena, capture)
             else
                 Value.undef();
-            try self.setProp(o, entry.name, v);
+            try self.setProp(roots.slot(0).*.asObj(), entry.name, roots.slot(1).*);
         }
-        return o;
+        return roots.slot(0).*.asObj();
     }
 
     /// Like `captureVal`, but extract capture `i` from its search_input byte SPAN
@@ -24939,16 +25874,19 @@ pub const Interpreter = struct {
     /// named captures in a non-`u` match are correct rather than malformed.
     fn regexGroupsSpan(self: *Interpreter, re: *regex.Regex, m: regex.Match, input: []const u8, search_input: []const u8, origin: ?RxSpanOrigin) EvalError!?*value.Object {
         if (re.named_capture_list.len == 0) return null;
-        const o = (try self.newObject()).asObj();
-        o.setProtoAtomic(null); // RegExpBuiltinExec: the groups object is ObjectCreate(null)
+        var roots: OperandFrame(2) = .{};
+        roots.enter(self);
+        defer roots.leave(self);
+        roots.slot(0).* = try self.newObject();
+        roots.slot(0).*.asObj().setProtoAtomic(null); // RegExpBuiltinExec: the groups object is ObjectCreate(null)
         for (re.named_capture_list) |entry| {
-            const v: Value = if (namedCaptureSpan(re, m, entry.name)) |span|
+            roots.slot(1).* = if (namedCaptureSpan(re, m, entry.name)) |span|
                 try self.stringValueFromSearchSpan(input, search_input, span[0], span[1], origin)
             else
                 Value.undef();
-            try self.setProp(o, entry.name, v);
+            try self.setProp(roots.slot(0).*.asObj(), entry.name, roots.slot(1).*);
         }
-        return o;
+        return roots.slot(0).*.asObj();
     }
 
     fn namedCaptureSpan(re: *regex.Regex, m: regex.Match, name: []const u8) ?[2]usize {
@@ -24982,31 +25920,36 @@ pub const Interpreter = struct {
     /// if it did not participate), and `.groups` maps each named group likewise.
     /// `base` is the byte offset of the search window within the original input.
     fn makeIndicesArray(self: *Interpreter, re: *regex.Regex, m: regex.Match, input: []const u8, base: usize, origin: ?RxCursor) EvalError!*value.Object {
-        const idx = (try self.newArray()).asObj();
-        try idx.appendElement(self.arena, try self.searchSpanIndexPair(input, base + m.start, base + m.end, origin));
+        var roots: OperandFrame(3) = .{};
+        roots.enter(self);
+        defer roots.leave(self);
+        roots.slot(0).* = try self.newArray();
+        roots.slot(2).* = try self.searchSpanIndexPair(input, base + m.start, base + m.end, origin);
+        try roots.slot(0).*.asObj().appendElement(self.arena, roots.slot(2).*);
         for (0..m.captures.len) |i| {
             const present = i < m.captures_present.len and m.captures_present[i];
             if (present and i < m.capture_spans.len) {
-                try idx.appendElement(self.arena, try self.searchSpanIndexPair(input, base + m.capture_spans[i][0], base + m.capture_spans[i][1], origin));
+                roots.slot(2).* = try self.searchSpanIndexPair(input, base + m.capture_spans[i][0], base + m.capture_spans[i][1], origin);
+                try roots.slot(0).*.asObj().appendElement(self.arena, roots.slot(2).*);
             } else {
-                try idx.appendElement(self.arena, Value.undef());
+                try roots.slot(0).*.asObj().appendElement(self.arena, Value.undef());
             }
         }
         if (re.named_capture_list.len > 0) {
-            const g = (try self.newObject()).asObj();
-            g.setProtoAtomic(null); // MakeIndicesArray: groups is ObjectCreate(null)
+            roots.slot(1).* = try self.newObject();
+            roots.slot(1).*.asObj().setProtoAtomic(null); // MakeIndicesArray: groups is ObjectCreate(null)
             for (re.named_capture_list) |entry| {
-                const v: Value = if (namedCaptureSpan(re, m, entry.name)) |span|
+                roots.slot(2).* = if (namedCaptureSpan(re, m, entry.name)) |span|
                     try self.searchSpanIndexPair(input, base + span[0], base + span[1], origin)
                 else
                     Value.undef();
-                try self.setProp(g, entry.name, v);
+                try self.setProp(roots.slot(1).*.asObj(), entry.name, roots.slot(2).*);
             }
-            try self.setProp(idx, "groups", Value.obj(g));
+            try self.setProp(roots.slot(0).*.asObj(), "groups", roots.slot(1).*);
         } else {
-            try self.setProp(idx, "groups", Value.undef());
+            try self.setProp(roots.slot(0).*.asObj(), "groups", Value.undef());
         }
-        return idx;
+        return roots.slot(0).*.asObj();
     }
 
     /// GetSubstitution: append `template` to `buf`, expanding the `$` forms —
@@ -25175,7 +26118,11 @@ pub const Interpreter = struct {
                 break :blk environment;
             };
             self.env = catch_environment;
-            if (pattern.* == .identifier) catch_environment.is_catch_param = true;
+            if (pattern.* == .identifier) {
+                catch_environment.is_catch_param = true;
+            } else if (self.tdz_marker != null) {
+                try self.predeclareForLexicalPattern(pattern, false);
+            }
             try self.bindPattern(pattern, self.tempRoot(exception_root, exception), true);
         }
         return self.eval(block);
@@ -25525,8 +26472,10 @@ pub const Interpreter = struct {
     fn foldChainLink(self: *Interpreter, link: *const Node, acc: Value) EvalError!Value {
         return switch (link.*) {
             .binary => |b| blk: {
+                const acc_root = try self.pushTempRoot(acc);
+                defer self.restoreTempRoots(acc_root);
                 const right = try self.eval(b.right);
-                break :blk try self.applyBinary(b.op, acc, right);
+                break :blk try self.applyBinary(b.op, self.tempRoot(acc_root, acc), right);
             },
             .logical => |l| switch (l.op) {
                 .@"and" => if (acc.toBoolean()) try self.eval(l.right) else acc,
@@ -25571,12 +26520,14 @@ pub const Interpreter = struct {
             return Value.boolVal(try self.privateIn(left_node.private_identifier.name, robj));
         }
         const l = try self.eval(left_node);
+        const l_root = try self.pushTempRoot(l);
+        defer self.restoreTempRoots(l_root);
         const r = try self.eval(right_node);
-        return self.applyBinary(op, l, r);
+        return self.applyBinary(op, self.tempRoot(l_root, l), r);
     }
 
     pub fn privateIn(self: *Interpreter, key: []const u8, robj: Value) EvalError!bool {
-        if (!robj.isObject())
+        if (!builtins.isRealObject(robj))
             return self.throwError("TypeError", "Cannot use 'in' to search for a private name in a non-object");
         return robj.asObj().hasPrivateBrand(key);
     }
@@ -25635,6 +26586,7 @@ pub const Interpreter = struct {
         const names: [2][]const u8 = if (hint == .string) .{ "toString", "valueOf" } else .{ "valueOf", "toString" };
         var user_tried: u8 = 0;
         var builtin_wrapper_value_of = false;
+        var builtin_date_value_of = false;
         var builtin_to_string = false;
         var builtin_to_string_method: ?Value = null;
         outer: for (names) |m| {
@@ -25642,8 +26594,7 @@ pub const Interpreter = struct {
             o = v.asObj();
             if (moduleNsOf(o) != null) {
                 const method = try self.getProperty(v, m);
-                if (method.isUndefined() or method.isNull()) continue;
-                if (!method.isCallable()) break :outer;
+                if (method.isUndefined() or method.isNull() or !method.isCallable()) continue;
                 user_tried += 1;
                 const res = try self.callValueWithThis(method, &.{}, self.tempRoot(input_root, input));
                 if (!res.isObject() or res.asObj().is_bigint or res.asObj().is_symbol) return res;
@@ -25651,8 +26602,7 @@ pub const Interpreter = struct {
             }
             if (o.proxyHandler() != null or o.proxy_revoked) {
                 const method = try self.getProperty(v, m);
-                if (method.isUndefined() or method.isNull()) continue;
-                if (!method.isCallable()) break :outer;
+                if (method.isUndefined() or method.isNull() or !method.isCallable()) continue;
                 user_tried += 1;
                 const res = try self.callValueWithThis(method, &.{}, self.tempRoot(input_root, input));
                 if (!res.isObject() or res.asObj().is_bigint or res.asObj().is_symbol) return res;
@@ -25674,29 +26624,32 @@ pub const Interpreter = struct {
                     break;
                 }
                 if (c.getOwn(m)) |fv| {
-                    if (fv.isObject() and (fv.asObj().jsFunction() != null or (c == o and fv.asObj().native != null) or ((o.temporalData() != null or o.wasmGlobal() != null) and std.mem.eql(u8, m, "valueOf") and fv.asObj().native != null))) method = fv
-                        // Primitive wrappers' native valueOf is a spec builtin that
-                        // produces the boxed primitive at this position in the
-                        // OrdinaryToPrimitive order, so do not continue to a later
-                        // user toString accessor for default/number hints.
-                    else if (std.mem.eql(u8, m, "valueOf") and o.boxedPrimitive() != null and fv.isCallable()) {
-                        const native_wrapper_value_of = fv.isObject() and
-                            (fv.asObj().native == symbolValueOfFn or fv.asObj().native == bigIntValueOfFn);
-                        if (c.boxedPrimitive() != null or native_wrapper_value_of) builtin_wrapper_value_of = true;
+                    if (fv.isCallable()) {
+                        const native_fn = if (fv.isObject()) fv.asObj().native else null;
+                        const is_default_value_of = std.mem.eql(u8, m, "valueOf") and native_fn == protoMethod("valueOf");
+                        const is_default_to_string = std.mem.eql(u8, m, "toString") and
+                            (native_fn == objectProtoToStringFn or native_fn == protoMethod("toString"));
+                        if (is_default_value_of) {
+                            if (o.boxedPrimitive() != null and c.boxedPrimitive() != null) {
+                                builtin_wrapper_value_of = true;
+                            } else if (o.behavior.is_date) {
+                                builtin_date_value_of = true;
+                            }
+                            // Plain Object.prototype.valueOf returns `this` (an object),
+                            // so OrdinaryToPrimitive moves on to the next hint method.
+                        } else if (is_default_to_string) {
+                            builtin_to_string = true;
+                            builtin_to_string_method = fv;
+                        } else {
+                            // Any JS function, bound function, callable Proxy, host
+                            // callback, or other native function runs via [[Call]].
+                            method = fv;
+                        }
                     }
-                    // A callable native `toString` thunk yields a primitive string
-                    // (the built-in coercion below); it must run at *this* position
-                    // in the hint order — so stop here rather than trying a later
-                    // user `valueOf` (e.g. String({ valueOf() {…} }) is
-                    // "[object Object]", not the valueOf result).
-                    else if (std.mem.eql(u8, m, "toString") and fv.isCallable()) {
-                        builtin_to_string = true;
-                        builtin_to_string_method = fv;
-                    }
-                    break; // native thunk or non-callable shadow → built-in coercion
+                    break;
                 }
             }
-            if (builtin_wrapper_value_of or builtin_to_string) break :outer;
+            if (builtin_wrapper_value_of or builtin_date_value_of or builtin_to_string) break :outer;
             if (method) |fnv| {
                 if (fnv.isCallable()) {
                     user_tried += 1;
@@ -25713,10 +26666,6 @@ pub const Interpreter = struct {
         // object — there's no built-in to fall back to, so this is the spec's
         // "No default value" TypeError.
         if (user_tried == 2) return self.throwError("TypeError", "No default value");
-        // A callable object with no user-defined valueOf/toString stringifies via
-        // Function.prototype.toString (its source text / native syntax). `valueOf`
-        // returns the object itself, so `toString` always wins regardless of hint.
-        if (o.isCallableObject()) return try self.functionToString(o);
         // A primitive-wrapper object (`new Number/String/Boolean`) with no user
         // override unwraps to its boxed primitive — except for a string hint,
         // where it stringifies (so `new Number(5) + 1 === 6` but `String hint`
@@ -25729,24 +26678,25 @@ pub const Interpreter = struct {
             }
             return self.throwError("TypeError", "No default value");
         }
-        // A Date with no @@toPrimitive falls back to ordinary conversion: string
-        // hints use toString, while number/default hints use the time value.
+        // A Date with no @@toPrimitive falls back to ordinary conversion only
+        // when the resolved built-in `valueOf` or `toString` is still callable.
         if (o.behavior.is_date) {
-            if (hint == .string) return (try self.dateMethod(o, "toString", &.{})) orelse Value.str("Invalid Date");
-            return Value.num(o.dateMs());
+            if (builtin_date_value_of) return Value.num(o.dateMs());
+            if (builtin_to_string) return (try self.dateMethod(o, "toString", &.{})) orelse Value.str("Invalid Date");
+            return self.throwError("TypeError", "No default value");
         }
-        // The built-in "[object …]" / array-join / Date / error fallback is the
-        // result of the *built-in* `toString`; it is only reachable when
+        // The built-in "[object …]" / array-join / Function / error fallback is
+        // the result of the *built-in* `toString`; it is only reachable when
         // `toString` still resolves to that built-in. If it is shadowed — by a
         // non-callable own value (`toString: undefined`) or by a user method
         // (which, having been tried in the loop above, must have returned an
         // object, since we're at the fallback) — there is no primitive and no
-        // built-in to fall back to: the spec's "Cannot convert object to
-        // primitive value" TypeError.
+        // built-in to fall back to: the spec's "No default value" TypeError.
         const own_ts = o.getOwn("toString");
         const ts_shadowed = (own_ts != null and !own_ts.?.isCallable()) or userMethodOf(o, "toString") != null;
         if (ts_shadowed) return self.throwError("TypeError", "No default value");
         if (!builtin_to_string) return self.throwError("TypeError", "No default value");
+        if (o.isCallableObject()) return try self.functionToString(o);
         if (builtin_to_string_method) |m| {
             const res = try self.callValueWithThis(m, &.{}, v);
             if (!res.isObject() or res.asObj().is_symbol or res.asObj().is_bigint) return res;
@@ -25763,10 +26713,43 @@ pub const Interpreter = struct {
         var cur: ?*value.Object = o;
         while (cur) |c| : (cur = c.protoAtomic()) {
             if (c.getOwn(name)) |fv| {
-                return if (fv.isObject() and fv.asObj().jsFunction() != null) fv else null;
+                if (!fv.isCallable()) return null;
+                const native_fn = if (fv.isObject()) fv.asObj().native else null;
+                if (native_fn == objectProtoToStringFn or native_fn == protoMethod("toString") or native_fn == protoMethod("valueOf"))
+                    return null;
+                return fv;
             }
         }
         return null;
+    }
+
+    fn patternContainsExpression(node: *const Node) bool {
+        return switch (node.*) {
+            .obj_pattern => |op| blk: {
+                for (op.props) |pr| {
+                    if (pr.key_expr != null or pr.default != null or patternContainsExpression(pr.target)) break :blk true;
+                }
+                if (op.rest) |r| if (patternContainsExpression(r)) break :blk true;
+                break :blk false;
+            },
+            .arr_pattern => |ap| blk: {
+                for (ap.elems) |el| {
+                    if (el.default != null) break :blk true;
+                    if (el.target) |t| if (patternContainsExpression(t)) break :blk true;
+                }
+                if (ap.rest) |r| if (patternContainsExpression(r)) break :blk true;
+                break :blk false;
+            },
+            else => false,
+        };
+    }
+
+    pub fn paramsContainExpression(params: []const ast.Param) bool {
+        for (params) |p| {
+            if (p.default != null) return true;
+            if (p.pattern) |pat| if (patternContainsExpression(pat)) return true;
+        }
+        return false;
     }
 
     /// Whether a binary operator must keep its operands published. Immediate
@@ -25991,29 +26974,50 @@ pub const Interpreter = struct {
     /// Arbitrary-precision BigInt binary op via `std.math.big`, used when an
     /// operand doesn't fit i128 or the i128 result would overflow. `**` and the
     /// shifts always route here.
+    const max_bigint_bits: usize = 1 << 24;
+
     fn bigIntBinaryBig(self: *Interpreter, op: ast.BinaryOp, lo: *value.Object, ro: *value.Object) EvalError!Value {
         if (op == .shl or op == .shr) return self.bigIntShift(lo, ro, op == .shr);
-        var a = try managedBigIntFromObject(self.arena, lo);
-        var b = try managedBigIntFromObject(self.arena, ro);
-        var out = try std.math.big.int.Managed.init(self.arena);
+        const scratch = gc_mod.temporaryAllocator(self.arena);
+        var a = try managedBigIntFromObject(scratch, lo);
+        defer a.deinit();
+        var b = try managedBigIntFromObject(scratch, ro);
+        defer b.deinit();
+        var out = try std.math.big.int.Managed.init(scratch);
+        defer out.deinit();
         switch (op) {
             .add => try out.add(&a, &b),
             .sub => try out.sub(&a, &b),
             .mul => try out.mul(&a, &b),
             .div => {
                 if (b.toConst().eqlZero()) return self.throwError("RangeError", "Division by zero");
-                var rem = try std.math.big.int.Managed.init(self.arena);
+                var rem = try std.math.big.int.Managed.init(scratch);
+                defer rem.deinit();
                 try out.divTrunc(&rem, &a, &b);
             },
             .mod => {
                 if (b.toConst().eqlZero()) return self.throwError("RangeError", "Division by zero");
-                var q = try std.math.big.int.Managed.init(self.arena);
+                var q = try std.math.big.int.Managed.init(scratch);
+                defer q.deinit();
                 try q.divTrunc(&out, &a, &b);
             },
             .pow => {
                 const ec = b.toConst();
                 if (!ec.positive and !ec.eqlZero()) return self.throwError("RangeError", "Exponent must be non-negative");
+                if (ec.eqlZero()) return self.makeBigInt(1);
+                const ac = a.toConst();
+                if (ac.eqlZero()) return self.makeBigInt(0);
+                // ECMA-262 6.1.6.2.4: ±1 raised to any non-negative BigInt is
+                // always ±1 regardless of exponent magnitude.
+                if (ac.bitCountAbs() == 1) {
+                    if (ac.positive) return self.makeBigInt(1);
+                    const odd = ec.limbs.len > 0 and (ec.limbs[0] & 1) != 0;
+                    return self.makeBigInt(if (odd) -1 else 1);
+                }
                 const exp = b.toInt(u32) catch return self.throwError("RangeError", "Maximum BigInt size exceeded");
+                const base_bits = ac.bitCountAbs();
+                const est_bits = std.math.mul(usize, base_bits - 1, exp) catch max_bigint_bits + 1;
+                if (est_bits > max_bigint_bits) return self.throwError("RangeError", "Maximum BigInt size exceeded");
                 try out.pow(&a, exp);
             },
             .bit_and => try out.bitAnd(&a, &b),
@@ -26025,90 +27029,98 @@ pub const Interpreter = struct {
     }
 
     /// BigInt `<<`/`>>`. `>>` is an arithmetic (floor) shift, so a right shift is
-    /// `floor(a / 2^n)` (via `divFloor`, which rounds toward −∞ like the spec) and
-    /// a left shift is `a · 2^n`. A negative count reverses the direction. A left
-    /// shift past the engine BigInt size cap is a RangeError.
+    /// `floor(a / 2^n)` and a left shift is `a · 2^n`. A negative count reverses
+    /// the direction. A left shift past the engine BigInt size cap is a RangeError.
     fn bigIntShift(self: *Interpreter, lo: *value.Object, ro: *value.Object, is_shr: bool) EvalError!Value {
-        var a = try managedBigIntFromObject(self.arena, lo);
-        var count = try managedBigIntFromObject(self.arena, ro);
+        const scratch = gc_mod.temporaryAllocator(self.arena);
+        var a = try managedBigIntFromObject(scratch, lo);
+        defer a.deinit();
+        var count = try managedBigIntFromObject(scratch, ro);
+        defer count.deinit();
+        const ac = a.toConst();
+        if (ac.eqlZero()) return self.makeBigInt(0);
         const count_nonneg = count.toConst().positive; // sign-magnitude (zero is +)
         const left = (!is_shr and count_nonneg) or (is_shr and !count_nonneg);
         count.abs();
-        const max_bits: usize = 1 << 30; // arbitrary engine-style BigInt size cap
-        const mag: usize = count.toInt(usize) catch (max_bits + 1);
-        var out = try std.math.big.int.Managed.init(self.arena);
+        const mag: usize = count.toInt(usize) catch (max_bigint_bits + 1);
+        var out = try std.math.big.int.Managed.init(scratch);
+        defer out.deinit();
         if (mag == 0) {
-            try out.copy(a.toConst());
+            try out.copy(ac);
             return makeBigIntFromManaged(self, &out);
         }
         if (left) {
-            if (mag > max_bits) return self.throwError("RangeError", "Maximum BigInt size exceeded");
+            if (ac.bitCountAbs() +| mag > max_bigint_bits)
+                return self.throwError("RangeError", "Maximum BigInt size exceeded");
             try out.shiftLeft(&a, mag);
             return makeBigIntFromManaged(self, &out);
         }
         // Right shift = floor(a / 2^mag). When 2^mag exceeds |a|, the floor is 0
-        // for a ≥ 0 and −1 for a < 0 (so we never build an enormous divisor).
-        const ac = a.toConst();
+        // for a ≥ 0 and −1 for a < 0.
         if (mag > ac.bitCountAbs()) {
-            try out.set(@as(i8, if (!ac.positive and !ac.eqlZero()) -1 else 0));
-            return makeBigIntFromManaged(self, &out);
+            return self.makeBigInt(if (!ac.positive) -1 else 0);
         }
-        var one = try std.math.big.int.Managed.initSet(self.arena, 1);
-        var divisor = try std.math.big.int.Managed.init(self.arena);
-        try divisor.shiftLeft(&one, mag);
-        var rem = try std.math.big.int.Managed.init(self.arena);
-        try out.divFloor(&rem, &a, &divisor);
+        try out.shiftRight(&a, mag);
+        if (!ac.positive) {
+            // `shiftRight` truncates toward zero; decrement by 1 when any
+            // shifted-out bit of |a| was set so negative values floor toward -∞.
+            const limb_bits = @bitSizeOf(std.math.big.Limb);
+            const full_limbs = mag / limb_bits;
+            const rem_bits: std.math.Log2Int(std.math.big.Limb) = @intCast(mag % limb_bits);
+            var has_discarded = false;
+            for (ac.limbs[0..@min(full_limbs, ac.limbs.len)]) |limb| {
+                if (limb != 0) {
+                    has_discarded = true;
+                    break;
+                }
+            }
+            if (!has_discarded and rem_bits != 0 and full_limbs < ac.limbs.len) {
+                const mask = (@as(std.math.big.Limb, 1) << rem_bits) - 1;
+                has_discarded = (ac.limbs[full_limbs] & mask) != 0;
+            }
+            if (has_discarded) try out.addScalar(&out, -1);
+        }
         return makeBigIntFromManaged(self, &out);
     }
 
-    /// Mathematical comparison of two BigInt/Number operands (for `< <= > >=`),
-    /// returning negative/zero/positive. (Lossy for BigInts beyond 2^53.)
-    /// Abstract relational comparison when at least one operand is a BigInt.
-    /// Returns the order of `(l, r)`, or null for the spec's "undefined" result
-    /// (a NaN Number operand, or a String that is not a valid BigInt). All
-    /// comparisons are exact: BigInts are arbitrary-precision (an f64 round-trip
-    /// loses precision past 2^53, and 300-digit literals overflow i128), and a
-    /// BigInt-vs-Number compare decomposes the f64 into M·2^E, so even
-    /// `Number.MAX_VALUE` against a huge BigInt is exact.
     fn bigCmp(self: *Interpreter, l: Value, r: Value) EvalError!?std.math.Order {
+        const scratch = gc_mod.temporaryAllocator(self.arena);
         const l_big = l.isObject() and l.asObj().is_bigint;
         const r_big = r.isObject() and r.asObj().is_bigint;
         if (l_big and r_big) {
-            var a = try managedBigIntFromObject(self.arena, l.asObj());
-            const b = try managedBigIntFromObject(self.arena, r.asObj());
+            var a = try managedBigIntFromObject(scratch, l.asObj());
+            defer a.deinit();
+            var b = try managedBigIntFromObject(scratch, r.asObj());
+            defer b.deinit();
             return a.toConst().order(b.toConst());
         }
         if (l_big) {
-            var a = try managedBigIntFromObject(self.arena, l.asObj());
+            var a = try managedBigIntFromObject(scratch, l.asObj());
+            defer a.deinit();
             return self.bigVsOther(&a, r);
         }
         // r is the BigInt; compute order(r, l) and invert it.
-        var b = try managedBigIntFromObject(self.arena, r.asObj());
+        var b = try managedBigIntFromObject(scratch, r.asObj());
+        defer b.deinit();
         const o = try self.bigVsOther(&b, l);
         return if (o) |ord| ord.invert() else null;
     }
 
-    /// Order of `(big, other)`, where `other` is a primitive Number/String/
-    /// Boolean/null/undefined (Symbols were already rejected). A String uses
-    /// StringToBigInt (a non-BigInt-shaped string ⇒ null/"undefined"); any other
-    /// operand goes through ToNumber and an exact BigInt-vs-Number compare.
     fn bigVsOther(self: *Interpreter, big: *std.math.big.int.Managed, other: Value) EvalError!?std.math.Order {
+        const scratch = gc_mod.temporaryAllocator(self.arena);
         if (other.isString()) {
-            var ny = (try stringToBigIntManaged(self.arena, try other.asWtf8(self.arena))) orelse return null;
+            var str_scratch = self.stringScratch();
+            defer str_scratch.deinit();
+            var ny = (try stringToBigIntManaged(scratch, try other.asWtf8(str_scratch.allocator()))) orelse return null;
+            defer ny.deinit();
             return big.toConst().order(ny.toConst());
         }
         const n = other.toNumber();
         if (std.math.isNan(n)) return null;
         if (std.math.isInf(n)) return if (n > 0) std.math.Order.lt else std.math.Order.gt;
-        return try bigVsFiniteF64(self.arena, big, n);
+        return try bigVsFiniteF64(scratch, big, n);
     }
 
-    /// IsLooselyEqual when at least one (already-primitive) operand is a BigInt.
-    /// `bigint == null/undefined/Symbol` is false; otherwise the other side is
-    /// compared exactly — a Boolean/Number through ToNumber (a non-integer or
-    /// NaN/±∞ is unequal), a String through StringToBigInt (an invalid string is
-    /// unequal) — with no precision loss, so `0n == ""` is true and a 300-digit
-    /// BigInt never equals `Number.MAX_VALUE`.
     fn bigLooseEqual(self: *Interpreter, l: Value, r: Value) EvalError!bool {
         const l_big = l.isObject() and l.asObj().is_bigint;
         const r_big = r.isObject() and r.asObj().is_bigint;
@@ -26118,7 +27130,9 @@ pub const Interpreter = struct {
         const other = if (l_big) r else l;
         if (other.isUndefined() or other.isNull()) return false;
         if (other.isObject() and other.asObj().is_symbol) return false;
-        var bm = try managedBigIntFromObject(self.arena, big.asObj());
+        const scratch = gc_mod.temporaryAllocator(self.arena);
+        var bm = try managedBigIntFromObject(scratch, big.asObj());
+        defer bm.deinit();
         return if (try self.bigVsOther(&bm, other)) |o| o == .eq else false;
     }
 
@@ -26151,7 +27165,7 @@ pub const Interpreter = struct {
     }
 
     pub fn inOperator(self: *Interpreter, l: Value, r: Value) EvalError!bool {
-        if (!r.isObject()) return self.throwError("TypeError", "cannot use 'in' on a non-object");
+        if (!builtins.isRealObject(r)) return self.throwError("TypeError", "cannot use 'in' on a non-object");
         // ToPropertyKey(l) can run user code that relocates the target, so the
         // target is read back from its published slot afterwards. The key's
         // bytes are copied into the arena and need no root.
@@ -26183,7 +27197,7 @@ pub const Interpreter = struct {
         // code, so unwrap the chain in this frame rather than recursing into it
         // (#940); each hop still repeats the observable @@hasInstance lookup.
         while (true) {
-            if (!right.isObject())
+            if (!builtins.isRealObject(right.*))
                 return self.throwError("TypeError", "Right-hand side of 'instanceof' is not an object");
             // InstanceofOperator: GetMethod(r, @@hasInstance) takes precedence — a
             // custom `[Symbol.hasInstance]` (even on a non-callable object) decides
@@ -26492,17 +27506,49 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
     defer self.restoreTempRoots(saved_values_root);
     const saved_private_map = self.call_state.current_private_map;
     const saved_field_initializer = self.call_state.in_field_initializer;
+    const saved_this_cell = self.this_cell;
+    const saved_this_initialized = self.this_initialized;
+    const saved_idc = self.call_state.in_derived_ctor;
+    const saved_dfc = self.call_state.in_default_ctor;
+    const saved_pe = self.call_state.in_param_expr;
+    const saved_pd = self.call_state.in_param_default;
+    const saved_home = self.call_state.home_object;
+    const saved_home_val = if (saved_home) |o| Value.obj(o) else Value.undef();
+    const saved_super = self.call_state.super_ctor;
+    const saved_super_val = if (saved_super) |o| Value.obj(o) else Value.undef();
+    const saved_call_objs_root = try self.pushTempRootSlice(&.{ saved_home_val, saved_super_val });
+    defer self.restoreTempRoots(saved_call_objs_root);
     defer {
         self.call_state.current_private_map = saved_private_map;
         const restored_owner = self.tempRoot(saved_values_root + 2, saved_code_owner_val);
         self.call_state.current_code_owner = if (restored_owner.isObject()) restored_owner.asObj() else null;
         self.call_state.in_field_initializer = saved_field_initializer;
+        self.this_cell = saved_this_cell;
+        self.this_initialized = saved_this_initialized;
+        self.call_state.in_derived_ctor = saved_idc;
+        self.call_state.in_default_ctor = saved_dfc;
+        self.call_state.in_param_expr = saved_pe;
+        self.call_state.in_param_default = saved_pd;
+        const restored_home = self.tempRoot(saved_call_objs_root, saved_home_val);
+        self.call_state.home_object = if (restored_home.isObject()) restored_home.asObj() else null;
+        const restored_super = self.tempRoot(saved_call_objs_root + 1, saved_super_val);
+        self.call_state.super_ctor = if (restored_super.isObject()) restored_super.asObj() else null;
     }
     if (!self.direct_eval_call) {
-        // PerformEval gives indirect eval a null PrivateEnvironment, including
-        // functions created by that eval while its caller is inside a class.
+        // PerformEval gives indirect eval a null PrivateEnvironment and global
+        // execution context: isolate `this_cell`, `this_initialized`, and all
+        // caller call-state flags so indirect eval inside a derived constructor
+        // or method cannot observe the caller's derived `this` or `super`.
         self.call_state.current_private_map = null;
         self.call_state.in_field_initializer = false;
+        self.this_cell = null;
+        self.this_initialized = true;
+        self.call_state.in_derived_ctor = false;
+        self.call_state.in_default_ctor = false;
+        self.call_state.in_param_expr = false;
+        self.call_state.in_param_default = false;
+        self.call_state.home_object = null;
+        self.call_state.super_ctor = null;
         const fnobj = self.active_native orelse return Value.undef();
         const genv: *Environment = @ptrCast(@alignCast(fnobj.private_data orelse return Value.undef()));
         self.env = genv;
@@ -26519,6 +27565,8 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
         self.call_state.current_code_owner;
 
     const eval_env = try gc_mod.allocEnv(self.arena);
+    const eval_env_root = try self.pushTempEnvRoot(eval_env);
+    defer self.restoreTempEnvRoots(eval_env_root);
     // Eval's lexical environment holds the eval'd code's let/const/class. In
     // *sloppy* eval its top-level function/var declarations target the
     // surrounding variable scope (EvalDeclarationInstantiation) — `fn_body`
@@ -26559,7 +27607,25 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
         if (!parser.strict) try self.checkEvalLexicalConflicts(prog.program);
         try self.hoistVarNames(prog.program);
     }
-    return self.eval(prog);
+    const eval_result = self.eval(prog);
+    const cur_eval_env = self.tempEnvRoot(eval_env_root, eval_env);
+    if (cur_eval_env.disposables.items.len != 0) {
+        var body_err: ?Value = null;
+        const val: Value = eval_result catch |err| blk_err: {
+            if (err != error.Throw) return err;
+            body_err = self.exception;
+            self.exception = Value.undef();
+            break :blk_err Value.undef();
+        };
+        const val_root = try self.pushTempRoot(val);
+        defer self.restoreTempRoots(val_root);
+        if (try self.disposeScope(cur_eval_env, body_err)) |err| {
+            self.exception = err;
+            return error.Throw;
+        }
+        return self.tempRoot(val_root, val);
+    }
+    return eval_result;
 }
 
 fn promiseRejectAbrupt(self: *Interpreter, err: value.HostError) value.HostError!Value {
@@ -26582,23 +27648,35 @@ const AsyncFromSyncData = struct {
     refs: std.atomic.Value(u32) = .init(1),
 };
 
-fn asyncFromSyncContinuation(self: *Interpreter, sync_iter: Value, result: Value, close_on_rejection: bool) value.HostError!Value {
-    if (!result.isObject())
-        return promiseRejectValue(self, try self.makeError("TypeError", "Iterator result interface is not an object"));
-    const done = (self.getProperty(result, "done") catch |err| return promiseRejectAbrupt(self, err)).toBoolean();
-    const value_v = self.getProperty(result, "value") catch |err| return promiseRejectAbrupt(self, err);
+fn asyncFromSyncWrapValue(
+    self: *Interpreter,
+    sync_iter: Value,
+    value_v: Value,
+    done: bool,
+    close_on_rejection: bool,
+) value.HostError!Value {
+    const iter_root = try self.pushTempRoot(sync_iter);
+    defer self.restoreTempRoots(iter_root);
+    const val_root = try self.pushTempRoot(value_v);
+    defer self.restoreTempRoots(val_root);
     const out = try promise.newPromise(self);
-    const out_p: *promise.Promise = @ptrCast(@alignCast(out.promiseData().?));
-    const wrapped = promiseResolveValue(self, value_v) catch |err| {
+    const out_root = try self.pushTempRoot(Value.obj(out));
+    defer self.restoreTempRoots(out_root);
+    const wrapped = promiseResolveValue(self, self.tempRoot(val_root, value_v)) catch |err| {
         if (err != error.Throw) return err;
         const reason = self.exception;
+        const reason_root = try self.pushTempRoot(reason);
+        defer self.restoreTempRoots(reason_root);
         if (close_on_rejection and !done) {
-            self.iteratorCloseKeepingThrow(sync_iter);
+            self.iteratorCloseKeepingThrow(self.tempRoot(iter_root, sync_iter));
         }
         self.exception = Value.undef();
-        try promise.reject(self, out_p, reason);
-        return Value.obj(out);
+        const cur_out_p: *promise.Promise = @ptrCast(@alignCast(self.tempRoot(out_root, Value.obj(out)).asObj().promiseData().?));
+        try promise.reject(self, cur_out_p, self.tempRoot(reason_root, reason));
+        return self.tempRoot(out_root, Value.obj(out));
     };
+    const wrapped_root = try self.pushTempRoot(wrapped);
+    defer self.restoreTempRoots(wrapped_root);
     const managed = gc_mod.allocationsAreManaged();
     const payload_alloc = if (managed) gc_mod.temporaryAllocator(self.arena) else self.arena;
     const data = try payload_alloc.create(AsyncFromSyncData);
@@ -26611,21 +27689,24 @@ fn asyncFromSyncContinuation(self: *Interpreter, sync_iter: Value, result: Value
             if (data.refs.fetchSub(1, .acq_rel) == 1) payload_alloc.destroy(data);
         }
     };
+    const onf = try gc_mod.allocObj(self.arena);
+    const cur_out_p: *promise.Promise = @ptrCast(@alignCast(self.tempRoot(out_root, Value.obj(out)).asObj().promiseData().?));
     data.* = .{
-        .sync_iter = sync_iter,
-        .promise = out_p,
+        .sync_iter = self.tempRoot(iter_root, sync_iter),
+        .promise = cur_out_p,
         .done = done,
         .close_on_rejection = close_on_rejection,
         .refs = .init(2),
     };
-    const onf = try gc_mod.allocObj(self.arena);
     onf.* = .{
         .native = asyncFromSyncFulfillFn,
         .private_data = @ptrCast(data),
         .private_data_tag = if (managed) .owned_native_payload else .none,
     };
     onf_attached = true;
-    try installNativeProps(self.arena, self.root_shape, onf, "", 1);
+    const onf_root = try self.pushTempRoot(Value.obj(onf));
+    defer self.restoreTempRoots(onf_root);
+    try installNativeProps(self.arena, self.root_shape, self.tempRoot(onf_root, Value.obj(onf)).asObj(), "", 1);
     const onr = try gc_mod.allocObj(self.arena);
     onr.* = .{
         .native = asyncFromSyncRejectFn,
@@ -26633,9 +27714,28 @@ fn asyncFromSyncContinuation(self: *Interpreter, sync_iter: Value, result: Value
         .private_data_tag = if (managed) .owned_native_payload else .none,
     };
     onr_attached = true;
-    try installNativeProps(self.arena, self.root_shape, onr, "", 1);
-    _ = try promise.then(self, promise.promiseOf(wrapped).?, Value.obj(onf), Value.obj(onr));
-    return Value.obj(out);
+    const onr_root = try self.pushTempRoot(Value.obj(onr));
+    defer self.restoreTempRoots(onr_root);
+    try installNativeProps(self.arena, self.root_shape, self.tempRoot(onr_root, Value.obj(onr)).asObj(), "", 1);
+    _ = try promise.then(
+        self,
+        promise.promiseOf(self.tempRoot(wrapped_root, wrapped)).?,
+        self.tempRoot(onf_root, Value.obj(onf)),
+        self.tempRoot(onr_root, Value.obj(onr)),
+    );
+    return self.tempRoot(out_root, Value.obj(out));
+}
+
+fn asyncFromSyncContinuation(self: *Interpreter, sync_iter: Value, result: Value, close_on_rejection: bool) value.HostError!Value {
+    if (!builtins.isRealObject(result))
+        return promiseRejectValue(self, try self.makeError("TypeError", "Iterator result interface is not an object"));
+    const iter_root = try self.pushTempRoot(sync_iter);
+    defer self.restoreTempRoots(iter_root);
+    const result_root = try self.pushTempRoot(result);
+    defer self.restoreTempRoots(result_root);
+    const done = (self.getProperty(self.tempRoot(result_root, result), "done") catch |err| return promiseRejectAbrupt(self, err)).toBoolean();
+    const value_v = self.getProperty(self.tempRoot(result_root, result), "value") catch |err| return promiseRejectAbrupt(self, err);
+    return asyncFromSyncWrapValue(self, self.tempRoot(iter_root, sync_iter), value_v, done, close_on_rejection);
 }
 
 fn asyncFromSyncFulfillFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -26660,39 +27760,49 @@ fn asyncFromSyncRejectFn(ctx: *anyopaque, this: Value, args: []const Value) valu
 fn asyncFromSyncNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const sync_iter = try asyncFromSyncUnderlying(self, this);
+    const iter_root = try self.pushTempRoot(sync_iter);
+    defer self.restoreTempRoots(iter_root);
     const next = this.asObj().getOwn("\x00__next") orelse return promiseRejectValue(self, try self.makeError("TypeError", "Async-from-Sync iterator missing next method"));
     const call_args = if (args.len > 0) args[0..1] else args[0..0];
-    const result = self.callValueWithThis(next, call_args, sync_iter) catch |err| return promiseRejectAbrupt(self, err);
-    return asyncFromSyncContinuation(self, sync_iter, result, true);
+    const result = self.callValueWithThis(next, call_args, self.tempRoot(iter_root, sync_iter)) catch |err| return promiseRejectAbrupt(self, err);
+    return asyncFromSyncContinuation(self, self.tempRoot(iter_root, sync_iter), result, true);
 }
 
 fn asyncFromSyncReturnFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const sync_iter = try asyncFromSyncUnderlying(self, this);
+    const iter_root = try self.pushTempRoot(sync_iter);
+    defer self.restoreTempRoots(iter_root);
     const sent = if (args.len > 0) args[0] else Value.undef();
-    const ret = self.getProperty(sync_iter, "return") catch |err| return promiseRejectAbrupt(self, err);
+    const sent_root = try self.pushTempRoot(sent);
+    defer self.restoreTempRoots(sent_root);
+    const ret = self.getProperty(self.tempRoot(iter_root, sync_iter), "return") catch |err| return promiseRejectAbrupt(self, err);
     if (ret.isUndefined() or ret.isNull()) {
-        const resolved = self.awaitValue(sent) catch |err| return promiseRejectAbrupt(self, err);
-        return promiseResolveValue(self, try self.iterResultObj(resolved, true));
+        // ECMA-262 27.1.4.2.2 step 8: when `return` is nullish, resolve `sent`
+        // via PromiseResolve(%Promise%, sent) and chain fulfillment into
+        // `{ value, done: true }` without synchronously draining microtasks.
+        return asyncFromSyncWrapValue(self, self.tempRoot(iter_root, sync_iter), self.tempRoot(sent_root, sent), true, false);
     }
     if (!ret.isCallable()) return promiseRejectValue(self, try self.makeError("TypeError", "iterator return is not callable"));
     const call_args = if (args.len > 0) args[0..1] else args[0..0];
-    const result = self.callValueWithThis(ret, call_args, sync_iter) catch |err| return promiseRejectAbrupt(self, err);
-    return asyncFromSyncContinuation(self, sync_iter, result, false);
+    const result = self.callValueWithThis(ret, call_args, self.tempRoot(iter_root, sync_iter)) catch |err| return promiseRejectAbrupt(self, err);
+    return asyncFromSyncContinuation(self, self.tempRoot(iter_root, sync_iter), result, false);
 }
 
 fn asyncFromSyncThrowFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const sync_iter = try asyncFromSyncUnderlying(self, this);
-    const throw_m = self.getProperty(sync_iter, "throw") catch |err| return promiseRejectAbrupt(self, err);
+    const iter_root = try self.pushTempRoot(sync_iter);
+    defer self.restoreTempRoots(iter_root);
+    const throw_m = self.getProperty(self.tempRoot(iter_root, sync_iter), "throw") catch |err| return promiseRejectAbrupt(self, err);
     if (throw_m.isUndefined() or throw_m.isNull()) {
-        self.iteratorClose(sync_iter) catch |err| return promiseRejectAbrupt(self, err);
+        self.iteratorClose(self.tempRoot(iter_root, sync_iter)) catch |err| return promiseRejectAbrupt(self, err);
         return promiseRejectValue(self, try self.makeError("TypeError", "iterator throw is not callable"));
     }
     if (!throw_m.isCallable()) return promiseRejectValue(self, try self.makeError("TypeError", "iterator throw is not callable"));
     const call_args = if (args.len > 0) args[0..1] else args[0..0];
-    const result = self.callValueWithThis(throw_m, call_args, sync_iter) catch |err| return promiseRejectAbrupt(self, err);
-    return asyncFromSyncContinuation(self, sync_iter, result, true);
+    const result = self.callValueWithThis(throw_m, call_args, self.tempRoot(iter_root, sync_iter)) catch |err| return promiseRejectAbrupt(self, err);
+    return asyncFromSyncContinuation(self, self.tempRoot(iter_root, sync_iter), result, true);
 }
 
 // --- Promise built-ins ----------------------------------------------------
@@ -26726,7 +27836,7 @@ fn promiseConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
 /// subclass instance. The fast path (intrinsic species) skips the capability.
 fn promiseThenImpl(self: *Interpreter, this: Value, on_f: Value, on_r: Value) value.HostError!Value {
     const p = promise.promiseOf(this) orelse return self.throwError("TypeError", "|this| is not a Promise");
-    const default_ctor = self.env.get("Promise") orelse Value.undef();
+    const default_ctor = self.env.get("\x00Promise") orelse self.env.get("Promise") orelse Value.undef();
     const c = try self.speciesConstructor(this, default_ctor, Interpreter.bad_species_this);
     // Intrinsic Promise → cheap native capability; a subclass/custom → its own.
     if (c.isObject() and default_ctor.isObject() and c.asObj() == default_ctor.asObj())
@@ -26808,7 +27918,7 @@ fn promiseFinallyFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
     // `finally` requires an Object `this` (not necessarily a Promise) and ends in
     // `Invoke(this, "then", …)`, so it composes over any thenable.
     if (!this.isObject()) return self.throwError("TypeError", "|this| is not an object");
-    const default_ctor = self.env.get("Promise") orelse Value.undef();
+    const default_ctor = self.env.get("\x00Promise") orelse self.env.get("Promise") orelse Value.undef();
     const c = try self.speciesConstructor(this, default_ctor, Interpreter.bad_species_this);
     const cb = if (args.len > 0) args[0] else Value.undef();
     // A non-callable `onFinally` is used directly for both reactions (spec).
@@ -27322,6 +28432,7 @@ pub fn finalizeNativePrivateData(o: *value.Object, gpa: std.mem.Allocator) void 
             o.private_data_tag = .none;
             const job: *Interpreter.DynamicImportJob = @ptrCast(@alignCast(pd));
             if (job.specifier_owned) gpa.free(job.specifier);
+            if (job.module_type_owned) gpa.free(job.module_type);
             gpa.destroy(job);
             return;
         }
@@ -27584,16 +28695,39 @@ fn promiseWithResolversFn(ctx: *anyopaque, this: Value, args: []const Value) val
 /// fresh capability of `this` constructor with its result or thrown reason.
 fn promiseTryFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    const cb_raw = if (args.len > 0) args[0] else Value.undef();
+    const extra_raw = if (args.len > 1) args[1..] else &[_]Value{};
+    // Root callback, arguments, capability, and any thrown reason across
+    // NewPromiseCapability and callback invocation, and clear self.exception
+    // before invoking cap.reject.
+    const roots = try self.pushTempRootSlice(&.{
+        cb_raw,
+        Value.undef(), // cap.promise
+        Value.undef(), // cap.resolve
+        Value.undef(), // cap.reject
+        Value.undef(), // result / reason
+    });
+    defer self.restoreTempRoots(roots);
+    const extra_mark = try self.pushTempRootSlice(extra_raw);
     const cap = try newPromiseCapability(self, this);
-    const cb = if (args.len > 0) args[0] else Value.undef();
-    const extra = if (args.len > 1) args[1..] else &[_]Value{};
-    const result = self.callValue(cb, extra) catch |e| {
+    self.setTempRoot(roots + 1, cap.promise);
+    self.setTempRoot(roots + 2, cap.resolve);
+    self.setTempRoot(roots + 3, cap.reject);
+    const live_extra = if (self.gc != null and extra_raw.len > 0)
+        self.gc_temp_roots.items[extra_mark .. extra_mark + extra_raw.len]
+    else
+        extra_raw;
+    const result = self.callValue(self.tempRoot(roots, cb_raw), live_extra) catch |e| {
         if (e != error.Throw) return e;
-        _ = try self.callValue(cap.reject, &.{self.exception});
-        return cap.promise;
+        const reason = self.exception;
+        self.exception = Value.undef();
+        self.setTempRoot(roots + 4, reason);
+        _ = try self.callValue(self.tempRoot(roots + 3, cap.reject), &.{self.tempRoot(roots + 4, reason)});
+        return self.tempRoot(roots + 1, cap.promise);
     };
-    _ = try self.callValue(cap.resolve, &.{result});
-    return cap.promise;
+    self.setTempRoot(roots + 4, result);
+    _ = try self.callValue(self.tempRoot(roots + 2, cap.resolve), &.{self.tempRoot(roots + 4, result)});
+    return self.tempRoot(roots + 1, cap.promise);
 }
 
 fn newPromiseCapability(self: *Interpreter, c: Value) EvalError!Capability {
@@ -27669,13 +28803,48 @@ fn makeCombineElemFn(
 }
 
 fn setupCombinator(self: *Interpreter, this: Value, iterable: Value, kind: @TypeOf(@as(promise.Combine, undefined).kind)) value.HostError!Value {
+    // Root receiver, iterable, capability, promise_resolve, values array, and
+    // per-element temporaries across all user getters, iterator steps, and calls.
+    // Slots: [0]=this, [1]=iterable, [2]=cap.promise, [3]=cap.resolve,
+    // [4]=cap.reject, [5]=promise_resolve, [6]=values, [7]=el, [8]=next,
+    // [9]=fulfill_element, [10]=reject_element.
+    const comb_roots = try self.pushTempRootSlice(&.{
+        this,
+        iterable,
+        Value.undef(),
+        Value.undef(),
+        Value.undef(),
+        Value.undef(),
+        Value.undef(),
+        Value.undef(),
+        Value.undef(),
+        Value.undef(),
+        Value.undef(),
+    });
+    defer self.restoreTempRoots(comb_roots);
+
     // NewPromiseCapability(C): C (the `this` value) must be a constructor. This
     // throws synchronously (it is before the IfAbruptRejectPromise region).
-    const cap = try newPromiseCapability(self, this);
+    const cap0 = try newPromiseCapability(self, self.tempRoot(comb_roots, this));
+    self.setTempRoot(comb_roots + 2, cap0.promise);
+    self.setTempRoot(comb_roots + 3, cap0.resolve);
+    self.setTempRoot(comb_roots + 4, cap0.reject);
+    const liveCap = struct {
+        fn get(interp: *Interpreter, mark: usize, fallback: Capability) Capability {
+            return .{
+                .promise = interp.tempRoot(mark + 2, fallback.promise),
+                .resolve = interp.tempRoot(mark + 3, fallback.resolve),
+                .reject = interp.tempRoot(mark + 4, fallback.reject),
+            };
+        }
+    }.get;
     // GetPromiseResolve + GetIterator are abrupt-rejected: a failure rejects the
     // returned promise (IfAbruptRejectPromise) rather than throwing out of the call.
-    const promise_resolve = getPromiseResolve(self, this) catch |err| return rejectAbrupt(self, cap, err);
-    const record = self.getIteratorRecord(iterable) catch |err| return rejectAbrupt(self, cap, err);
+    const promise_resolve0 = getPromiseResolve(self, self.tempRoot(comb_roots, this)) catch |err|
+        return rejectAbrupt(self, liveCap(self, comb_roots, cap0), err);
+    self.setTempRoot(comb_roots + 5, promise_resolve0);
+    const record = self.getIteratorRecord(self.tempRoot(comb_roots + 1, iterable)) catch |err|
+        return rejectAbrupt(self, liveCap(self, comb_roots, cap0), err);
     const iter = record.iterator;
     const iter_root = try self.pushTempRoot(iter);
     defer self.restoreTempRoots(iter_root);
@@ -27685,15 +28854,17 @@ fn setupCombinator(self: *Interpreter, this: Value, iterable: Value, kind: @Type
 
     const managed = gc_mod.allocationsAreManaged();
     const payload_alloc = if (managed) gc_mod.temporaryAllocator(self.arena) else self.arena;
-    const values = (try self.newArray()).asObj();
+    const values0 = try self.newArray();
+    self.setTempRoot(comb_roots + 6, values0);
     const combine = try payload_alloc.create(promise.Combine);
     // `remaining` starts at 1 for the loop itself, so a synchronously-settling
     // input can't fire the final settle before the iteration completes; it is
     // decremented once the iterator is exhausted (PerformPromiseAll pattern).
+    const cap_init = liveCap(self, comb_roots, cap0);
     combine.* = .{
-        .resolve = cap.resolve,
-        .reject = cap.reject,
-        .values = values,
+        .resolve = cap_init.resolve,
+        .reject = cap_init.reject,
+        .values = self.tempRoot(comb_roots + 6, values0).asObj(),
         .remaining = 1,
         .kind = kind,
         .refs = .init(1),
@@ -27707,35 +28878,56 @@ fn setupCombinator(self: *Interpreter, this: Value, iterable: Value, kind: @Type
         const step = self.iterStepM(
             self.tempRoot(iter_root, iter),
             self.tempRoot(next_root, next_method),
-        ) catch |err| return rejectAbrupt(self, cap, err);
+        ) catch |err| return rejectAbrupt(self, liveCap(self, comb_roots, cap0), err);
         if (step.done) break;
-        const el = step.value;
-        try values.appendElement(self.arena, Value.undef());
+        self.setTempRoot(comb_roots + 7, step.value);
+        const live_values = self.tempRoot(comb_roots + 6, values0).asObj();
+        combine.values = live_values;
+        try live_values.appendElement(self.arena, Value.undef());
         combineAddPending(combine);
         // `nextPromise = Call(promiseResolve, C, «el»)` — an abrupt completion
         // here closes the (still-open) iterator before rejecting.
-        const next = self.callValueWithThis(promise_resolve, &.{el}, this) catch |err| return closeAndReject(self, cap, self.tempRoot(iter_root, iter), err);
+        const next0 = self.callValueWithThis(
+            self.tempRoot(comb_roots + 5, promise_resolve0),
+            &.{self.tempRoot(comb_roots + 7, step.value)},
+            self.tempRoot(comb_roots, this),
+        ) catch |err| return closeAndReject(self, liveCap(self, comb_roots, cap0), self.tempRoot(iter_root, iter), err);
+        self.setTempRoot(comb_roots + 8, next0);
         // One [[AlreadyCalled]] record shared by this element's resolve & reject
         // functions — the element settles at most once.
         const already = try payload_alloc.create(promise.AlreadyCalled);
         already.* = .{ .called = false, .refs = .init(1), .gc_owned = managed };
         defer already.release(payload_alloc);
+        const cap_now = liveCap(self, comb_roots, cap0);
+        combine.resolve = cap_now.resolve;
+        combine.reject = cap_now.reject;
+        combine.values = self.tempRoot(comb_roots + 6, values0).asObj();
         const fulfill_element = if (kind == .any)
-            cap.resolve
+            cap_now.resolve
         else
             Value.obj(try makeCombineElemFn(self, payload_alloc, managed, combine, index, false, already));
+        self.setTempRoot(comb_roots + 9, fulfill_element);
         const reject_element = if (kind == .all)
-            cap.reject
+            self.tempRoot(comb_roots + 4, cap0.reject)
         else
             Value.obj(try makeCombineElemFn(self, payload_alloc, managed, combine, index, true, already));
+        self.setTempRoot(comb_roots + 10, reject_element);
         // Invoke(nextPromise, "then", «resolveElement, rejectElement»): for a
         // native promise this is the native `then`; for a thenable it runs its
         // own `then` (which may settle synchronously).
-        _ = self.callMethod(next, "then", &.{ fulfill_element, reject_element }) catch |err| return closeAndReject(self, cap, self.tempRoot(iter_root, iter), err);
+        _ = self.callMethod(
+            self.tempRoot(comb_roots + 8, next0),
+            "then",
+            &.{ self.tempRoot(comb_roots + 9, fulfill_element), self.tempRoot(comb_roots + 10, reject_element) },
+        ) catch |err| return closeAndReject(self, liveCap(self, comb_roots, cap0), self.tempRoot(iter_root, iter), err);
         index += 1;
     }
+    const cap_final = liveCap(self, comb_roots, cap0);
+    combine.resolve = cap_final.resolve;
+    combine.reject = cap_final.reject;
+    combine.values = self.tempRoot(comb_roots + 6, values0).asObj();
     if (combineDropPending(combine)) try combineSettle(self, combine);
-    return cap.promise;
+    return self.tempRoot(comb_roots + 2, cap0.promise);
 }
 
 fn addCombineElement(
@@ -28345,18 +29537,14 @@ pub fn objectToStringTagKey(self: *Interpreter) ?[]const u8 {
     return symbolToStringTagKey(self);
 }
 
-/// `Error.isError(v)` — true iff `v` is an object with [[ErrorData]], looking
-/// through a Proxy to its target (and false for a revoked proxy).
+/// `Error.isError(v)` — true iff `v` is an object with own [[ErrorData]]
+/// (does NOT unwrap Proxies per TC39 Error.isError specification).
 fn errorIsErrorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = ctx;
     _ = this;
     const v = if (args.len > 0) args[0] else Value.undef();
-    if (!v.isObject()) return Value.boolVal(false);
-    var o = v.asObj();
-    while (o.proxyHandler() != null) {
-        if (o.proxyTarget()) |t| o = t else break;
-    }
-    return Value.boolVal(o.behavior.is_error);
+    if (!builtins.isRealObject(v)) return Value.boolVal(false);
+    return Value.boolVal(v.asObj().behavior.is_error);
 }
 
 /// `Error.prototype.toString`: `"name: message"`, or just one when the other is
@@ -28670,16 +29858,31 @@ fn proxyRevocableFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
         return self.throwError("TypeError", "A Proxy's 'target' should be an Object");
     if (!builtins.isRealObject(handler))
         return self.throwError("TypeError", "A Proxy's 'handler' should be an Object");
+    var roots: OperandFrame(5) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = target;
+    roots.slot(1).* = handler;
     const p = try gc_mod.allocObj(self.arena);
-    p.* = .{ .behavior = .{ .proxy_callable = target.asObj().isCallableObject() } };
-    try p.setProxyState(self.arena, target.asObj(), handler.asObj(), isConstructorValue(target));
+    roots.slot(2).* = Value.obj(p);
+    p.* = .{ .behavior = .{ .proxy_callable = roots.slot(0).*.asObj().isCallableObject() } };
+    try roots.slot(2).*.asObj().setProxyState(
+        self.arena,
+        roots.slot(0).*.asObj(),
+        roots.slot(1).*.asObj(),
+        isConstructorValue(roots.slot(0).*),
+    );
     const revoke = try gc_mod.allocObj(self.arena);
-    revoke.* = .{ .native = proxyRevokeFn, .private_data = @ptrCast(p) };
-    try installNativeProps(self.arena, self.root_shape, revoke, "", 0);
-    const result = (try self.newObject()).asObj();
-    try self.setProp(result, "proxy", Value.obj(p));
-    try self.setProp(result, "revoke", Value.obj(revoke));
-    return Value.obj(result);
+    roots.slot(3).* = Value.obj(revoke);
+    revoke.* = .{ .native = proxyRevokeFn };
+    // Store the revocable Proxy in a GC-traced/relocated internal element slot
+    // (never raw `private_data`) so moving GC rewrites it and revoke clears it.
+    try roots.slot(3).*.asObj().appendInternalElement(self.arena, roots.slot(2).*);
+    try installNativeProps(self.arena, self.root_shape, roots.slot(3).*.asObj(), "", 0);
+    roots.slot(4).* = try self.newObject();
+    try self.setProp(roots.slot(4).*.asObj(), "proxy", roots.slot(2).*);
+    try self.setProp(roots.slot(4).*.asObj(), "revoke", roots.slot(3).*);
+    return roots.slot(4).*;
 }
 
 fn proxyRevokeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -28687,10 +29890,13 @@ fn proxyRevokeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.active_native) |nf| {
-        if (nf.private_data) |pd| {
-            const p: *value.Object = @ptrCast(@alignCast(pd));
-            p.proxy_revoked = true;
-            p.clearProxyState();
+        if (nf.elementAt(0)) |pv| {
+            if (pv.isObject()) {
+                const p = pv.asObj();
+                p.proxy_revoked = true;
+                p.clearProxyState();
+            }
+            _ = nf.setElementAt(0, Value.undef());
         }
     }
     return Value.undef();
@@ -28701,8 +29907,13 @@ fn reflectGetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const target = if (args.len > 0) args[0] else Value.undef();
     if (!builtins.isRealObject(target)) return self.throwError("TypeError", "Reflect.get requires the first argument be an object");
-    const receiver = if (args.len > 2) args[2] else target;
-    return self.getPropertyWithReceiver(target, try self.keyOf(if (args.len > 1) args[1] else Value.undef()), receiver);
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = target;
+    roots.slot(1).* = if (args.len > 2) args[2] else target;
+    const key = try self.keyOf(if (args.len > 1) args[1] else Value.undef());
+    return self.getPropertyWithReceiver(roots.slot(0).*, key, roots.slot(1).*);
 }
 
 fn reflectSetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -28710,11 +29921,17 @@ fn reflectSetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const target = if (args.len > 0) args[0] else Value.undef();
     if (!builtins.isRealObject(target)) return self.throwError("TypeError", "Reflect.set requires the first argument be an object");
-    // A module namespace's [[Set]] returns false (Reflect.set reports it without
-    // throwing, unlike a strict assignment).
-    if (target.isObject() and isModuleNs(target.asObj())) return Value.boolVal(false);
-    const receiver = if (args.len > 3) args[3] else target;
-    return Value.boolVal(try self.setMemberResult(target, try self.keyOf(if (args.len > 1) args[1] else Value.undef()), if (args.len > 2) args[2] else Value.undef(), receiver));
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = target;
+    roots.slot(1).* = if (args.len > 2) args[2] else Value.undef();
+    roots.slot(2).* = if (args.len > 3) args[3] else target;
+    // ECMA-262 28.1.12: ToPropertyKey runs BEFORE target.[[Set]] (including
+    // ModuleNamespace exotic [[Set]]).
+    const key = try self.keyOf(if (args.len > 1) args[1] else Value.undef());
+    if (isModuleNs(roots.slot(0).*.asObj())) return Value.boolVal(false);
+    return Value.boolVal(try self.setMemberResult(roots.slot(0).*, key, roots.slot(1).*, roots.slot(2).*));
 }
 
 fn reflectHasFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -28722,7 +29939,11 @@ fn reflectHasFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const target = if (args.len > 0) args[0] else Value.undef();
     if (!builtins.isRealObject(target)) return self.throwError("TypeError", "Reflect.has requires the first argument be an object");
-    return Value.boolVal(try self.inOperator(if (args.len > 1) args[1] else Value.undef(), target));
+    var root: OperandFrame(1) = .{};
+    root.enter(self);
+    defer root.leave(self);
+    root.slot(0).* = target;
+    return Value.boolVal(try self.inOperator(if (args.len > 1) args[1] else Value.undef(), root.slot(0).*));
 }
 
 fn reflectDeleteFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -28730,7 +29951,12 @@ fn reflectDeleteFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const target = if (args.len > 0) args[0] else Value.undef();
     if (!builtins.isRealObject(target)) return self.throwError("TypeError", "Reflect.deleteProperty requires the first argument be an object");
-    return Value.boolVal(try self.deleteOwn(target.asObj(), try self.keyOf(if (args.len > 1) args[1] else Value.undef())));
+    var root: OperandFrame(1) = .{};
+    root.enter(self);
+    defer root.leave(self);
+    root.slot(0).* = target;
+    const key = try self.keyOf(if (args.len > 1) args[1] else Value.undef());
+    return Value.boolVal(try self.deleteOwn(root.slot(0).*.asObj(), key));
 }
 
 fn reflectOwnKeysFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -28743,9 +29969,15 @@ fn reflectOwnKeysFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
     var keys_snapshot = try self.objectOwnKeysList(target.asObj());
     defer keys_snapshot.deinit();
     const keys = keys_snapshot.items;
-    const arr = try self.newArray();
-    for (keys) |k| try arr.asObj().appendElement(self.arena, try self.keyToValue(k));
-    return arr;
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = try self.newArray();
+    for (keys) |k| {
+        roots.slot(1).* = try self.keyToValue(k);
+        try roots.slot(0).*.asObj().appendElement(self.arena, roots.slot(1).*);
+    }
+    return roots.slot(0).*;
 }
 
 fn reflectGetProtoFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -28754,7 +29986,7 @@ fn reflectGetProtoFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     const target = if (args.len > 0) args[0] else Value.undef();
     if (!builtins.isRealObject(target)) return self.throwError("TypeError", "Reflect.getPrototypeOf requires the first argument be an object");
     if (target.asObj().proxyHandler() != null or target.asObj().proxy_revoked) return self.proxyGetProto(target.asObj());
-    return if (target.asObj().proto) |p| Value.obj(p) else Value.nul();
+    return if (self.effectiveProto(target.asObj())) |p| Value.obj(p) else Value.nul();
 }
 
 /// CreateListFromArrayLike: a non-Array argumentsList is still read via its
@@ -28768,7 +30000,7 @@ fn createListFromArrayLikeInto(self: *Interpreter, buf: *Interpreter.RootedArgBu
     var v_roots = OperandRoots{ .values = &v_slot, .previous = self.gc_operand_roots };
     self.gc_operand_roots = &v_roots;
     defer self.gc_operand_roots = v_roots.previous;
-    const len = toLen((try self.toPrimitive(try self.getProperty(v_slot[0], "length"), .number)).toNumber());
+    const len = toLen(try self.toNumberV(try self.getProperty(v_slot[0], "length")));
     if (len > (1 << 22)) return self.throwError("RangeError", "arguments list is too large");
     if (len == 0) return &.{};
     if (v_slot[0].asObj().is_array) {
@@ -29712,7 +30944,9 @@ pub fn orderBigIntObjectAgainstInteger(
         return std.math.order(big.bigIntValue(), @as(i128, number));
     }
     var lhs = try managedBigIntFromObject(arena, big);
+    defer lhs.deinit();
     var rhs = try std.math.big.int.Managed.initSet(arena, number);
+    defer rhs.deinit();
     return lhs.toConst().order(rhs.toConst());
 }
 
@@ -29725,6 +30959,7 @@ pub fn orderBigIntObjectAgainstDouble(
     if (number == std.math.inf(f64)) return .lt;
     if (number == -std.math.inf(f64)) return .gt;
     var lhs = try managedBigIntFromObject(arena, big);
+    defer lhs.deinit();
     return bigVsFiniteF64(arena, &lhs, number);
 }
 
@@ -29734,7 +30969,9 @@ pub fn orderBigIntObjects(
     rhs_object: *value.Object,
 ) error{OutOfMemory}!std.math.Order {
     var lhs = try managedBigIntFromObject(arena, lhs_object);
+    defer lhs.deinit();
     var rhs = try managedBigIntFromObject(arena, rhs_object);
+    defer rhs.deinit();
     return lhs.toConst().order(rhs.toConst());
 }
 
@@ -29742,44 +30979,62 @@ fn makeBigIntFromManaged(self: *Interpreter, managed: *const std.math.big.int.Ma
     if (managed.toInt(i128)) |small| {
         return self.makeBigInt(small);
     } else |_| {}
-    const text = managed.toString(self.arena, 10, .lower) catch |err| switch (err) {
+    const scratch = gc_mod.temporaryAllocator(self.arena);
+    const text = managed.toString(scratch, 10, .lower) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => unreachable,
     };
+    defer scratch.free(text);
     return self.makeBigIntText(text);
 }
 
 pub fn addBigIntObjects(self: *Interpreter, lhs_object: *value.Object, rhs_object: *value.Object) EvalError!Value {
-    var lhs = try managedBigIntFromObject(self.arena, lhs_object);
-    var rhs = try managedBigIntFromObject(self.arena, rhs_object);
-    var result = try std.math.big.int.Managed.init(self.arena);
+    const scratch = gc_mod.temporaryAllocator(self.arena);
+    var lhs = try managedBigIntFromObject(scratch, lhs_object);
+    defer lhs.deinit();
+    var rhs = try managedBigIntFromObject(scratch, rhs_object);
+    defer rhs.deinit();
+    var result = try std.math.big.int.Managed.init(scratch);
+    defer result.deinit();
     try result.add(&lhs, &rhs);
     return makeBigIntFromManaged(self, &result);
 }
 
 pub fn makeTimevalBigInt(self: *Interpreter, nsec: i64, sec: i64) EvalError!Value {
-    var big_nsec = try std.math.big.int.Managed.initSet(self.arena, nsec);
-    var big_sec = try std.math.big.int.Managed.initSet(self.arena, sec);
-    var million = try std.math.big.int.Managed.initSet(self.arena, 1_000_000);
-    var product = try std.math.big.int.Managed.init(self.arena);
-    var result = try std.math.big.int.Managed.init(self.arena);
+    const scratch = gc_mod.temporaryAllocator(self.arena);
+    var big_nsec = try std.math.big.int.Managed.initSet(scratch, nsec);
+    defer big_nsec.deinit();
+    var big_sec = try std.math.big.int.Managed.initSet(scratch, sec);
+    defer big_sec.deinit();
+    var million = try std.math.big.int.Managed.initSet(scratch, 1_000_000);
+    defer million.deinit();
+    var product = try std.math.big.int.Managed.init(scratch);
+    defer product.deinit();
+    var result = try std.math.big.int.Managed.init(scratch);
+    defer result.deinit();
     try product.mul(&big_sec, &million);
     try result.add(&product, &big_nsec);
     return makeBigIntFromManaged(self, &result);
 }
 
 pub fn negateBigIntObject(self: *Interpreter, big: *value.Object) EvalError!Value {
-    if (big.bigIntText() == null) return self.makeBigInt(-%big.bigIntValue());
-    var input = try managedBigIntFromObject(self.arena, big);
+    if (big.bigIntText() == null and big.bigIntValue() != std.math.minInt(i128))
+        return self.makeBigInt(-big.bigIntValue());
+    const scratch = gc_mod.temporaryAllocator(self.arena);
+    var input = try managedBigIntFromObject(scratch, big);
+    defer input.deinit();
     input.negate();
     return makeBigIntFromManaged(self, &input);
 }
 
 pub fn bitNotBigIntObject(self: *Interpreter, big: *value.Object) EvalError!Value {
     if (big.bigIntText() == null) return self.makeBigInt(~big.bigIntValue());
-    var input = try managedBigIntFromObject(self.arena, big);
+    const scratch = gc_mod.temporaryAllocator(self.arena);
+    var input = try managedBigIntFromObject(scratch, big);
+    defer input.deinit();
     input.negate();
-    var out = try std.math.big.int.Managed.init(self.arena);
+    var out = try std.math.big.int.Managed.init(scratch);
+    defer out.deinit();
     try out.addScalar(&input, -1);
     return makeBigIntFromManaged(self, &out);
 }
@@ -29869,33 +31124,42 @@ fn dataViewConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Constructor DataView requires 'new'");
     const buf_v = if (args.len > 0) args[0] else Value.undef();
     if (!buf_v.isObject() or buf_v.asObj().arrayBuffer() == null) return self.throwError("TypeError", "First argument to DataView must be an ArrayBuffer");
-    const ab = buf_v.asObj().arrayBuffer().?;
+    var roots: OperandFrame(4) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = buf_v;
+    roots.slot(1).* = if (args.len > 2) args[2] else Value.undef();
     const offset = try toIndexArg(self, if (args.len > 1) args[1] else Value.undef(), "byteOffset");
-    ab.lockBuffer();
-    const initial_detached = ab.isDetached();
-    const buf_len = if (initial_detached) 0 else ab.bytes().len;
-    ab.unlockBuffer();
+    const ab0 = roots.slot(0).*.asObj().arrayBuffer().?;
+    ab0.lockBuffer();
+    const initial_detached = ab0.isDetached();
+    const buf_len = if (initial_detached) 0 else ab0.bytes().len;
+    ab0.unlockBuffer();
     if (initial_detached) return self.throwError("TypeError", "Buffer is already detached");
     if (offset > @as(u64, @intCast(buf_len))) return self.throwError("RangeError", "byteOffset exceeds source ArrayBuffer byteLength");
     var view_len: usize = buf_len - @as(usize, @intCast(offset));
     // Omitting byteLength on a resizable buffer makes the view length-tracking.
-    const track = (args.len <= 2 or args[2].isUndefined()) and ab.max_byte_length != null;
-    if (args.len > 2 and !args[2].isUndefined()) {
-        const vl = try toIndexArg(self, args[2], "byteLength");
-        ab.lockBuffer();
-        const length_detached = ab.isDetached();
-        const length_buf_len = if (length_detached) 0 else ab.bytes().len;
-        ab.unlockBuffer();
+    const track = (args.len <= 2 or roots.slot(1).*.isUndefined()) and ab0.max_byte_length != null;
+    if (args.len > 2 and !roots.slot(1).*.isUndefined()) {
+        const vl = try toIndexArg(self, roots.slot(1).*, "byteLength");
+        const ab1 = roots.slot(0).*.asObj().arrayBuffer().?;
+        ab1.lockBuffer();
+        const length_detached = ab1.isDetached();
+        const length_buf_len = if (length_detached) 0 else ab1.bytes().len;
+        ab1.unlockBuffer();
         if (length_detached) return self.throwError("TypeError", "Buffer is already detached");
         if (offset + vl > @as(u64, @intCast(length_buf_len))) return self.throwError("RangeError", "Length out of range of buffer");
         view_len = @intCast(vl);
     }
-    const o = (try self.newObject()).asObj();
-    if (self.new_target.isObject()) o.setProtoAtomic(try self.ctorRealmIntrinsicProto(self.new_target.asObj(), "DataView"));
+    const proto = if (self.new_target.isObject()) try self.ctorRealmIntrinsicProto(self.new_target.asObj(), "DataView") else null;
+    roots.slot(2).* = if (proto) |p| Value.obj(p) else Value.undef();
+    roots.slot(3).* = try self.newObject();
+    if (proto != null) roots.slot(3).*.asObj().setProtoAtomic(roots.slot(2).*.asObj());
     // The detached/out-of-bounds re-check after OrdinaryCreateFromConstructor is
     // spec'd: reading newTarget.prototype can run user code that detaches or
     // resizes the buffer. Snapshot under the buffer lock so no-GIL peers cannot
     // swap the backing slice while this constructor reads its length.
+    const ab = roots.slot(0).*.asObj().arrayBuffer().?;
     ab.lockBuffer();
     const final_detached = ab.isDetached();
     const live_len = if (final_detached) 0 else ab.bytes().len;
@@ -29904,10 +31168,12 @@ fn dataViewConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     if (offset > @as(u64, @intCast(live_len))) return self.throwError("RangeError", "byteOffset exceeds source ArrayBuffer byteLength");
     if (!track and offset + @as(u64, @intCast(view_len)) > @as(u64, @intCast(live_len)))
         return self.throwError("RangeError", "Length out of range of buffer");
-    const dv = try (try o.dataViewAllocator(self.arena)).create(value.DataViewData);
-    dv.* = .{ .buffer = buf_v.asObj(), .byte_offset = @intCast(offset), .byte_length = view_len, .track_length = track };
-    try o.setDataView(self.arena, dv);
-    return Value.obj(o);
+    const live_o = roots.slot(3).*.asObj();
+    const dv = try (try live_o.dataViewAllocator(self.arena)).create(value.DataViewData);
+    dv.* = .{ .buffer = roots.slot(0).*.asObj(), .byte_offset = @intCast(offset), .byte_length = view_len, .track_length = track };
+    try roots.slot(3).*.asObj().setDataView(self.arena, dv);
+    gc_mod.barrierCellFrom(roots.slot(3).*.asObj(), roots.slot(0).*.asObj());
+    return roots.slot(3).*;
 }
 
 /// A `DataView.prototype.get<Type>(byteOffset, littleEndian)` accessor.
@@ -29916,9 +31182,14 @@ fn dataViewGetFn(comptime t: DVType) value.NativeFn {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             if (!this.isObject() or this.asObj().dataView() == null) return throwDataViewTypeError(self, "Receiver of DataView method must be a DataView");
-            const dv = this.asObj().dataView().?;
+            var roots: OperandFrame(2) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = this;
+            roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
             const get_index = try toIndexArg(self, if (args.len > 0) args[0] else Value.undef(), "byteOffset");
-            const little = if (args.len > 1) args[1].toBoolean() else false;
+            const little = if (args.len > 1) roots.slot(1).*.toBoolean() else false;
+            const dv = roots.slot(0).*.asObj().dataView().?;
             const ab = dv.buffer.arrayBuffer().?;
             const locked = ab.needsElementLock();
             if (locked) ab.lockBuffer();
@@ -29972,22 +31243,27 @@ fn dataViewSetFn(comptime t: DVType) value.NativeFn {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             if (!this.isObject() or this.asObj().dataView() == null) return throwDataViewTypeError(self, "Receiver of DataView method must be a DataView");
-            const dv = this.asObj().dataView().?;
             // SetViewValue checks IsImmutableBuffer before coercing the index/value.
-            if (dv.buffer.arrayBuffer().?.immutable) return throwDataViewTypeError(self, "Cannot modify a DataView backed by an immutable ArrayBuffer");
+            if (this.asObj().dataView().?.buffer.arrayBuffer().?.immutable) return throwDataViewTypeError(self, "Cannot modify a DataView backed by an immutable ArrayBuffer");
+            var roots: OperandFrame(3) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = this;
+            roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
+            roots.slot(2).* = if (args.len > 2) args[2] else Value.undef();
             const get_index = try toIndexArg(self, if (args.len > 0) args[0] else Value.undef(), "byteOffset");
-            const val = if (args.len > 1) args[1] else Value.undef();
             // Coerce the value (ToBigInt for the Big types, else ToNumber) before
             // the bounds/detach check, per SetViewValue.
             var num: f64 = 0;
             var big: i128 = 0;
             if (t.big) {
-                const bv = try self.toBigIntValueImpl(val, false);
-                big = bv.asObj().bigIntValue();
+                const bv = try self.toBigIntValueImpl(roots.slot(1).*, false);
+                big = @as(i128, value.bigIntLow64(bv.asObj()));
             } else {
-                num = try self.toNumberV(val);
+                num = try self.toNumberV(roots.slot(1).*);
             }
-            const little = if (args.len > 2) args[2].toBoolean() else false;
+            const little = if (args.len > 2) roots.slot(2).*.toBoolean() else false;
+            const dv = roots.slot(0).*.asObj().dataView().?;
             const ab = dv.buffer.arrayBuffer().?;
             const locked = ab.needsElementLock();
             if (locked) ab.lockBuffer();
@@ -30074,34 +31350,51 @@ fn dataViewByteOffsetGetter(ctx: *anyopaque, this: Value, args: []const Value) v
 
 /// Build a lazy iterator-helper object (`map`/`filter`/…) wrapping `src`.
 fn makeIterHelper(self: *Interpreter, src: Value, kind: value.IterHelper.Kind, func: Value, limit: f64) EvalError!Value {
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = src;
+    roots.slot(1).* = func;
     const o = (try self.newObject()).asObj();
+    roots.slot(2).* = Value.obj(o);
     const h = try gc_mod.allocIterHelper(self.arena);
-    h.* = .{ .src = src, .kind = kind, .func = func, .limit = limit };
+    h.* = .{ .src = roots.slot(0).*, .kind = kind, .func = roots.slot(1).*, .limit = limit };
+    // Attach `h` to rooted `o` BEFORE calling `getProperty(src, "next")` so
+    // moving GC traces and relocates `h` and its Value fields across user getters.
+    try roots.slot(2).*.asObj().setIteratorHelper(self.arena, h);
     // GetIteratorDirect: capture the source iterator's `next` method once at
     // creation (the concat/zip kinds hold an array of iterables, not a single
     // iterator, so they capture per-source instead).
     switch (kind) {
         .concat, .zip, .zip_keyed => {},
-        else => if (src.isObject()) {
-            h.next_method = try self.getProperty(src, "next");
+        else => if (roots.slot(0).*.isObject()) {
+            const next_m = try self.getProperty(roots.slot(0).*, "next");
+            const live_h = roots.slot(2).*.asObj().iteratorHelper().?;
+            gc_mod.barrierValueFrom(live_h, next_m);
+            live_h.next_method = next_m;
         },
     }
-    try o.setIteratorHelper(self.arena, h);
     if (self.env.get("\x00IterHelperProto")) |p| if (p.isObject()) {
-        o.setProtoAtomic(p.asObj());
+        roots.slot(2).*.asObj().setProtoAtomic(p.asObj());
     };
-    return Value.obj(o);
+    return roots.slot(2).*;
 }
 
 fn makeIterWrapHelper(self: *Interpreter, src: Value, next_method: Value) EvalError!Value {
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = src;
+    roots.slot(1).* = next_method;
     const o = (try self.newObject()).asObj();
+    roots.slot(2).* = Value.obj(o);
     const h = try gc_mod.allocIterHelper(self.arena);
-    h.* = .{ .src = src, .kind = .wrap, .next_method = next_method };
-    try o.setIteratorHelper(self.arena, h);
+    h.* = .{ .src = roots.slot(0).*, .kind = .wrap, .next_method = roots.slot(1).* };
+    try roots.slot(2).*.asObj().setIteratorHelper(self.arena, h);
     if (self.env.get("\x00IterHelperProto")) |p| if (p.isObject()) {
-        o.setProtoAtomic(p.asObj());
+        roots.slot(2).*.asObj().setProtoAtomic(p.asObj());
     };
-    return Value.obj(o);
+    return roots.slot(2).*;
 }
 
 fn iteratorPrototypeForFrom(self: *Interpreter, receiver: Value) ?Value {
@@ -30132,135 +31425,166 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().iteratorHelper() == null) return self.throwError("TypeError", "Iterator Helper next called on an incompatible receiver");
-    const h = this.asObj().iteratorHelper().?;
+    var helper_roots: OperandFrame(3) = .{};
+    helper_roots.enter(self);
+    defer helper_roots.leave(self);
+    helper_roots.slot(0).* = this;
+    const liveH = struct {
+        fn get(slot: *const Value) *value.IterHelper {
+            return slot.*.asObj().iteratorHelper().?;
+        }
+    }.get;
+    const h0 = liveH(helper_roots.slot(0));
     // GeneratorValidate: re-entering an already-executing helper (e.g. its
     // mapper calls back into next()) is a TypeError, not a stack RangeError.
-    h.lockState();
-    if (h.running) {
-        h.unlockState();
+    h0.lockState();
+    if (h0.running) {
+        h0.unlockState();
         return self.throwError("TypeError", "Iterator Helper is already running");
     }
-    if (h.done) {
-        h.unlockState();
+    if (h0.done) {
+        h0.unlockState();
         return self.iterResultObj(Value.undef(), true);
     }
-    h.running = true;
-    h.unlockState();
+    h0.running = true;
+    h0.unlockState();
     defer {
-        h.lockState();
-        h.running = false;
-        h.unlockState();
+        const h_end = liveH(helper_roots.slot(0));
+        h_end.lockState();
+        h_end.running = false;
+        h_end.unlockState();
     }
-    switch (h.kind) {
+    switch (h0.kind) {
         .wrap => {
-            return try self.callValueWithThis(h.next_method, &.{}, h.src);
+            return try self.callValueWithThis(h0.next_method, &.{}, h0.src);
         },
         .map => {
-            const s = try self.iterStepM(h.src, h.next_method);
+            const s = try self.iterStepM(h0.src, h0.next_method);
+            const h1 = liveH(helper_roots.slot(0));
             if (s.done) {
-                h.done = true;
+                h1.done = true;
                 return self.iterResultObj(Value.undef(), true);
             }
-            const mapped = self.callValueWithThis(h.func, &.{ s.value, Value.num(h.counter) }, Value.undef()) catch |e| {
+            const mapped = self.callValueWithThis(h1.func, &.{ s.value, Value.num(h1.counter) }, Value.undef()) catch |e| {
                 if (e == error.Throw) {
-                    h.done = true;
-                    self.iteratorCloseKeepingThrow(h.src);
+                    const h_err = liveH(helper_roots.slot(0));
+                    h_err.done = true;
+                    self.iteratorCloseKeepingThrow(h_err.src);
                 }
                 return e;
             };
-            h.counter += 1;
+            liveH(helper_roots.slot(0)).counter += 1;
             return self.iterResultObj(mapped, false);
         },
         .filter => {
             while (true) {
-                const s = try self.iterStepM(h.src, h.next_method);
+                const h_loop = liveH(helper_roots.slot(0));
+                const s = try self.iterStepM(h_loop.src, h_loop.next_method);
+                const h1 = liveH(helper_roots.slot(0));
                 if (s.done) {
-                    h.done = true;
+                    h1.done = true;
                     return self.iterResultObj(Value.undef(), true);
                 }
-                const keep = (self.callValueWithThis(h.func, &.{ s.value, Value.num(h.counter) }, Value.undef()) catch |e| {
+                helper_roots.slot(1).* = s.value;
+                const keep = (self.callValueWithThis(h1.func, &.{ helper_roots.slot(1).*, Value.num(h1.counter) }, Value.undef()) catch |e| {
                     if (e == error.Throw) {
-                        h.done = true;
-                        self.iteratorCloseKeepingThrow(h.src);
+                        const h_err = liveH(helper_roots.slot(0));
+                        h_err.done = true;
+                        self.iteratorCloseKeepingThrow(h_err.src);
                     }
                     return e;
                 }).toBoolean();
-                h.counter += 1;
-                if (keep) return self.iterResultObj(s.value, false);
+                liveH(helper_roots.slot(0)).counter += 1;
+                if (keep) return self.iterResultObj(helper_roots.slot(1).*, false);
             }
         },
         .take => {
-            if (h.counter >= h.limit) {
-                h.done = true;
+            if (h0.counter >= h0.limit) {
+                h0.done = true;
                 // Reaching the limit closes the underlying iterator (IteratorClose).
-                try self.iteratorClose(h.src);
+                try self.iteratorClose(h0.src);
                 return self.iterResultObj(Value.undef(), true);
             }
-            const s = try self.iterStepM(h.src, h.next_method);
+            const s = try self.iterStepM(h0.src, h0.next_method);
+            const h1 = liveH(helper_roots.slot(0));
             if (s.done) {
-                h.done = true;
+                h1.done = true;
                 return self.iterResultObj(Value.undef(), true);
             }
-            h.counter += 1;
+            h1.counter += 1;
             return self.iterResultObj(s.value, false);
         },
         .drop => {
-            if (!h.started) {
-                h.started = true;
-                while (h.counter < h.limit) : (h.counter += 1) {
-                    const s = try self.iterStepM(h.src, h.next_method);
+            if (!h0.started) {
+                h0.started = true;
+                while (liveH(helper_roots.slot(0)).counter < liveH(helper_roots.slot(0)).limit) {
+                    const h_loop = liveH(helper_roots.slot(0));
+                    const s = try self.iterStepM(h_loop.src, h_loop.next_method);
+                    const h_after = liveH(helper_roots.slot(0));
                     if (s.done) {
-                        h.done = true;
+                        h_after.done = true;
                         return self.iterResultObj(Value.undef(), true);
                     }
+                    h_after.counter += 1;
                 }
             }
-            const s = try self.iterStepM(h.src, h.next_method);
+            const h_cur = liveH(helper_roots.slot(0));
+            const s = try self.iterStepM(h_cur.src, h_cur.next_method);
             if (s.done) {
-                h.done = true;
+                liveH(helper_roots.slot(0)).done = true;
                 return self.iterResultObj(Value.undef(), true);
             }
             return self.iterResultObj(s.value, false);
         },
         .flat_map => {
             while (true) {
+                var h = liveH(helper_roots.slot(0));
                 if (h.inner == null) {
                     const s = try self.iterStepM(h.src, h.next_method);
+                    h = liveH(helper_roots.slot(0));
                     if (s.done) {
                         h.done = true;
                         return self.iterResultObj(Value.undef(), true);
                     }
                     const mapped = self.callValueWithThis(h.func, &.{ s.value, Value.num(h.counter) }, Value.undef()) catch |e| {
                         if (e == error.Throw) {
-                            h.done = true;
-                            self.iteratorCloseKeepingThrow(h.src);
+                            const h_err = liveH(helper_roots.slot(0));
+                            h_err.done = true;
+                            self.iteratorCloseKeepingThrow(h_err.src);
                         }
                         return e;
                     };
-                    h.counter += 1;
+                    helper_roots.slot(1).* = mapped;
+                    liveH(helper_roots.slot(0)).counter += 1;
                     // GetIteratorFlattenable(mapped, reject-primitives): a primitive
                     // (including a primitive string) is a TypeError; an abrupt
                     // completion closes the source iterator.
-                    const inner_record = self.getIteratorFlattenableRecord(mapped) catch |e| {
+                    const inner_record = self.getIteratorFlattenableRecord(helper_roots.slot(1).*) catch |e| {
                         if (e == error.Throw) {
-                            h.done = true;
-                            self.iteratorCloseKeepingThrow(h.src);
+                            const h_err = liveH(helper_roots.slot(0));
+                            h_err.done = true;
+                            self.iteratorCloseKeepingThrow(h_err.src);
                         }
                         return e;
                     };
+                    h = liveH(helper_roots.slot(0));
+                    gc_mod.barrierValueFrom(h, inner_record.iterator);
+                    gc_mod.barrierValueFrom(h, inner_record.next_method);
                     h.inner = inner_record.iterator;
                     h.inner_next = inner_record.next_method;
                 }
                 const is = self.iterStepM(h.inner.?, h.inner_next) catch |e| {
                     if (e == error.Throw) {
-                        h.done = true;
-                        self.iteratorCloseKeepingThrow(h.src);
+                        const h_err = liveH(helper_roots.slot(0));
+                        h_err.done = true;
+                        self.iteratorCloseKeepingThrow(h_err.src);
                     }
                     return e;
                 };
                 if (is.done) {
-                    h.inner = null;
-                    h.inner_next = Value.undef();
+                    const h_after = liveH(helper_roots.slot(0));
+                    h_after.inner = null;
+                    h_after.inner_next = Value.undef();
                     continue;
                 }
                 return self.iterResultObj(is.value, false);
@@ -30269,10 +31593,11 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
         .concat => {
             // `h.src` is a JS array of the source iterables; `counter` is the next
             // source index and `inner` the iterator currently being drained.
-            h.started = true; // the generator has run (→ "suspended-yield")
-            const srcs = h.src.asObj();
+            h0.started = true; // the generator has run (→ "suspended-yield")
             while (true) {
+                var h = liveH(helper_roots.slot(0));
                 if (h.inner == null) {
+                    const srcs = h.src.asObj();
                     const idx: usize = @intFromFloat(h.counter);
                     if (idx >= srcs.elementsLen()) {
                         h.done = true;
@@ -30283,14 +31608,21 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
                     const method = h.func.asObj().elementAt(idx) orelse Value.undef();
                     const src = srcs.elementAt(idx) orelse Value.undef();
                     const it = try self.callValueWithThis(method, &.{}, src);
-                    if (!it.isObject()) return self.throwError("TypeError", "Iterator.concat: @@iterator did not return an object");
-                    h.inner = it;
-                    h.inner_next = try self.getProperty(it, "next");
+                    if (!builtins.isRealObject(it)) return self.throwError("TypeError", "Iterator.concat: @@iterator did not return an object");
+                    helper_roots.slot(1).* = it;
+                    const next_m = try self.getProperty(helper_roots.slot(1).*, "next");
+                    h = liveH(helper_roots.slot(0));
+                    const live_it = helper_roots.slot(1).*;
+                    gc_mod.barrierValueFrom(h, live_it);
+                    gc_mod.barrierValueFrom(h, next_m);
+                    h.inner = live_it;
+                    h.inner_next = next_m;
                 }
                 const is = try self.iterStepM(h.inner.?, h.inner_next);
                 if (is.done) {
-                    h.inner = null;
-                    h.inner_next = Value.undef();
+                    const h_after = liveH(helper_roots.slot(0));
+                    h_after.inner = null;
+                    h_after.inner_next = Value.undef();
                     continue;
                 }
                 return self.iterResultObj(is.value, false);
@@ -30301,19 +31633,19 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
             // openIters[i] is null); `limit` = mode (0 shortest, 1 longest, 2
             // strict); `padding` = per-source padding (longest); `func` = key
             // array (zip_keyed). Implements the IteratorZip abstract closure.
-            h.started = true; // the generator has run (→ "suspended-yield")
+            h0.started = true; // the generator has run (→ "suspended-yield")
             const tmp_alloc = gc_mod.temporaryAllocator(self.arena);
-            const iters = try h.src.asObj().internalElementsSnapshot(tmp_alloc);
+            const iters = try h0.src.asObj().internalElementsSnapshot(tmp_alloc);
             defer tmp_alloc.free(iters);
             var iters_roots = OperandRoots{ .values = iters, .previous = self.gc_operand_roots };
             self.gc_operand_roots = &iters_roots;
             defer self.gc_operand_roots = iters_roots.previous;
             const n = iters.len;
             if (n == 0) {
-                h.done = true;
+                liveH(helper_roots.slot(0)).done = true;
                 return self.iterResultObj(Value.undef(), true);
             }
-            const mode: u8 = @intFromFloat(h.limit);
+            const mode: u8 = @intFromFloat(liveH(helper_roots.slot(0)).limit);
             var zip_slots = [_]Value{ try self.newArray(), Value.undef() };
             var zip_roots = OperandRoots{ .values = &zip_slots, .previous = self.gc_operand_roots };
             self.gc_operand_roots = &zip_roots;
@@ -30322,6 +31654,7 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
             try result_elements.ensureTotalCapacity(zip_slots[0].asObj().elementsAllocator(self.arena), n);
             var i: usize = 0;
             while (i < n) : (i += 1) {
+                var h = liveH(helper_roots.slot(0));
                 const flags = h.inner.?.asObj();
                 if ((flags.elementAt(i) orelse Value.undef()).toBoolean()) {
                     // openIters[i] is null — longest padding.
@@ -30334,11 +31667,13 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
                 const next_method = h.inner_next.asObj().elementAt(i) orelse Value.undef();
                 const s = self.iterStepM(iters[i], next_method) catch |err| {
                     if (err != error.Throw) return err;
-                    _ = h.inner.?.asObj().setElementAt(i, Value.boolVal(true));
-                    h.done = true;
-                    try zipCloseAll(self, iters, h.inner.?.asObj(), true);
+                    const h_err = liveH(helper_roots.slot(0));
+                    _ = h_err.inner.?.asObj().setElementAt(i, Value.boolVal(true));
+                    h_err.done = true;
+                    try zipCloseAll(self, iters, h_err.inner.?.asObj(), true);
                     return error.Throw;
                 };
+                h = liveH(helper_roots.slot(0));
                 if (!s.done) {
                     try zip_slots[0].asObj().appendElement(self.arena, s.value);
                     continue;
@@ -30355,26 +31690,29 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
                         h.done = true;
                         if (i != 0) {
                             self.exception = try self.makeError("TypeError", "Iterator.zip: strict mode requires all iterators to have the same length");
-                            try zipCloseAll(self, iters, h.inner.?.asObj(), true);
+                            try zipCloseAll(self, iters, liveH(helper_roots.slot(0)).inner.?.asObj(), true);
                             return error.Throw;
                         }
                         // i == 0: each remaining source must also be done now.
                         var k: usize = 1;
                         while (k < n) : (k += 1) {
-                            if ((h.inner.?.asObj().elementAt(k) orelse Value.undef()).toBoolean()) continue;
-                            const k_next_method = h.inner_next.asObj().elementAt(k) orelse Value.undef();
+                            const h_k = liveH(helper_roots.slot(0));
+                            if ((h_k.inner.?.asObj().elementAt(k) orelse Value.undef()).toBoolean()) continue;
+                            const k_next_method = h_k.inner_next.asObj().elementAt(k) orelse Value.undef();
                             const kdone = self.iterStepDoneOnlyM(iters[k], k_next_method) catch |err| {
                                 if (err != error.Throw) return err;
-                                _ = h.inner.?.asObj().setElementAt(k, Value.boolVal(true));
-                                try zipCloseAll(self, iters, h.inner.?.asObj(), true);
+                                const h_kerr = liveH(helper_roots.slot(0));
+                                _ = h_kerr.inner.?.asObj().setElementAt(k, Value.boolVal(true));
+                                try zipCloseAll(self, iters, h_kerr.inner.?.asObj(), true);
                                 return error.Throw;
                             };
+                            const h_kafter = liveH(helper_roots.slot(0));
                             if (!kdone) {
                                 self.exception = try self.makeError("TypeError", "Iterator.zip: strict mode requires all iterators to have the same length");
-                                try zipCloseAll(self, iters, h.inner.?.asObj(), true);
+                                try zipCloseAll(self, iters, liveH(helper_roots.slot(0)).inner.?.asObj(), true);
                                 return error.Throw;
                             }
-                            _ = h.inner.?.asObj().setElementAt(k, Value.boolVal(true));
+                            _ = h_kafter.inner.?.asObj().setElementAt(k, Value.boolVal(true));
                         }
                         return self.iterResultObj(Value.undef(), true);
                     },
@@ -30385,30 +31723,31 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
                 }
             }
             // Longest mode: finish once every source has been removed.
+            const h_fin = liveH(helper_roots.slot(0));
             var all_null = true;
             var flag_i: usize = 0;
             while (flag_i < n) : (flag_i += 1) {
-                if (!(h.inner.?.asObj().elementAt(flag_i) orelse Value.undef()).toBoolean()) {
+                if (!(h_fin.inner.?.asObj().elementAt(flag_i) orelse Value.undef()).toBoolean()) {
                     all_null = false;
                     break;
                 }
             }
             if (all_null) {
-                h.done = true;
+                h_fin.done = true;
                 return self.iterResultObj(Value.undef(), true);
             }
-            if (h.kind == .zip) return self.iterResultObj(zip_slots[0], false);
+            if (h_fin.kind == .zip) return self.iterResultObj(zip_slots[0], false);
             // zip_keyed: OrdinaryObjectCreate(null) with one data property per
             // key (CreateDataPropertyOrThrow → writable/enumerable/configurable).
             zip_slots[1] = try self.newObject();
             zip_slots[1].asObj().setProtoAtomic(null);
             var key_scratch = self.stringScratch();
             defer key_scratch.deinit();
-            const keys_len = h.func.asObj().elementsLen();
+            const keys_len = liveH(helper_roots.slot(0)).func.asObj().elementsLen();
             const result_len = zip_slots[0].asObj().elementsLen();
             var k: usize = 0;
             while (k < keys_len and k < result_len) : (k += 1) {
-                const key_val = h.func.asObj().elementAt(k) orelse Value.undef();
+                const key_val = liveH(helper_roots.slot(0)).func.asObj().elementAt(k) orelse Value.undef();
                 const val = zip_slots[0].asObj().elementAt(k) orelse Value.undef();
                 try self.setProp(zip_slots[1].asObj(), try key_val.asWtf8(key_scratch.allocator()), val);
             }
@@ -30424,23 +31763,27 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
 /// normal — the first close error becomes the completion and is raised.
 fn zipCloseAll(self: *Interpreter, iters: []Value, flags: *value.Object, pending: bool) EvalError!void {
     var thrown = pending;
-    var pending_val: Value = if (pending) self.exception else Value.undef();
+    var close_roots: OperandFrame(2) = .{};
+    close_roots.enter(self);
+    defer close_roots.leave(self);
+    close_roots.slot(0).* = Value.obj(flags);
+    close_roots.slot(1).* = if (pending) self.exception else Value.undef();
     var i: usize = iters.len;
     while (i > 0) {
         i -= 1;
-        if ((flags.elementAt(i) orelse Value.undef()).toBoolean()) continue;
+        if ((close_roots.slot(0).*.asObj().elementAt(i) orelse Value.undef()).toBoolean()) continue;
         if (thrown) {
             self.iteratorClose(iters[i]) catch {};
-            self.exception = pending_val; // a throw completion discards close errors
+            self.exception = close_roots.slot(1).*; // a throw completion discards close errors
         } else {
             self.iteratorClose(iters[i]) catch {
                 thrown = true;
-                pending_val = self.exception;
+                close_roots.slot(1).* = self.exception;
             };
         }
     }
     if (thrown) {
-        self.exception = pending_val;
+        self.exception = close_roots.slot(1).*;
         return error.Throw;
     }
 }
@@ -30450,77 +31793,99 @@ fn iterHelperReturnFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().iteratorHelper() == null)
         return self.throwError("TypeError", "Iterator Helper return called on an incompatible receiver");
-    const h = this.asObj().iteratorHelper().?;
+    var helper_roots: OperandFrame(2) = .{};
+    helper_roots.enter(self);
+    defer helper_roots.leave(self);
+    helper_roots.slot(0).* = this;
+    const liveH = struct {
+        fn get(slot: *const Value) *value.IterHelper {
+            return slot.*.asObj().iteratorHelper().?;
+        }
+    }.get;
+    const h0 = liveH(helper_roots.slot(0));
     // GeneratorValidate: a re-entrant return() while the helper is mid-close
     // (state "executing") is a TypeError.
-    h.lockState();
-    if (h.running) {
-        h.unlockState();
+    h0.lockState();
+    if (h0.running) {
+        h0.unlockState();
         return self.throwError("TypeError", "Iterator Helper is already running");
     }
     // A WrapForValidIterator forwards return() to its underlying iterator and
     // returns THAT result (or {undefined, done:true} when there is no return()).
-    if (h.kind == .wrap) {
-        h.running = true;
-        h.unlockState();
+    if (h0.kind == .wrap) {
+        h0.running = true;
+        h0.unlockState();
         defer {
-            h.lockState();
-            h.running = false;
-            h.unlockState();
+            const h_end = liveH(helper_roots.slot(0));
+            h_end.lockState();
+            h_end.running = false;
+            h_end.unlockState();
         }
-        if (!h.src.isObject()) return self.iterResultObj(Value.undef(), true);
-        const ret = try self.getProperty(h.src, "return");
+        if (!h0.src.isObject()) return self.iterResultObj(Value.undef(), true);
+        const ret = try self.getProperty(h0.src, "return");
         if (ret.isUndefined() or ret.isNull()) return self.iterResultObj(Value.undef(), true);
         if (!ret.isCallable()) return self.throwError("TypeError", "iterator return is not callable");
-        return try self.callValueWithThis(ret, &.{}, h.src);
+        helper_roots.slot(1).* = ret;
+        return try self.callValueWithThis(helper_roots.slot(1).*, &.{}, liveH(helper_roots.slot(0)).src);
     }
-    const was_done = h.done;
-    h.done = true;
-    const run_during_close = !was_done and switch (h.kind) {
-        .zip, .zip_keyed => h.started,
+    const was_done = h0.done;
+    h0.done = true;
+    const run_during_close = !was_done and switch (h0.kind) {
+        .zip, .zip_keyed => h0.started,
         else => true,
     };
-    h.running = run_during_close;
-    h.unlockState();
+    h0.running = run_during_close;
+    h0.unlockState();
     defer if (run_during_close) {
-        h.lockState();
-        h.running = false;
-        h.unlockState();
+        const h_end = liveH(helper_roots.slot(0));
+        h_end.lockState();
+        h_end.running = false;
+        h_end.unlockState();
     };
     // An IteratorHelper closes its source iterator(s) and yields {undefined, done}.
     if (!was_done) {
-        switch (h.kind) {
+        switch (h0.kind) {
             // zip closes every still-open source via IteratorCloseAll (reverse
             // order, normal completion → a return() error propagates). The
             // `running` guard makes a re-entrant next() from a source's return()
             // a TypeError (GeneratorValidate sees the "executing" state).
             .zip, .zip_keyed => {
-                if (h.src.isObject() and h.inner != null and h.inner.?.isObject()) {
-                    // "suspended-yield" (already started) → state is "executing"
-                    // during the close, so a re-entrant call throws TypeError.
-                    // "suspended-start" (never stepped) → state is "completed",
-                    // so a re-entrant call just returns {undefined, done:true}.
+                if (h0.src.isObject() and h0.inner != null and h0.inner.?.isObject()) {
                     const tmp_alloc = gc_mod.temporaryAllocator(self.arena);
-                    const iters = try h.src.asObj().internalElementsSnapshot(tmp_alloc);
+                    const iters = try h0.src.asObj().internalElementsSnapshot(tmp_alloc);
                     defer tmp_alloc.free(iters);
                     var iters_roots = OperandRoots{ .values = iters, .previous = self.gc_operand_roots };
                     self.gc_operand_roots = &iters_roots;
                     defer self.gc_operand_roots = iters_roots.previous;
-                    try zipCloseAll(self, iters, h.inner.?.asObj(), false);
+                    try zipCloseAll(self, iters, liveH(helper_roots.slot(0)).inner.?.asObj(), false);
                 }
                 return self.iterResultObj(Value.undef(), true);
             },
-            // concat closes the iterator it is currently draining; the running
-            // guard makes a re-entrant return() from that close a TypeError.
+            // concat closes the iterator it is currently draining (including a
+            // nested IteratorHelper); the running guard makes a re-entrant
+            // return() from that close a TypeError.
             .concat => {
-                if (h.inner) |inner| if (inner.isObject() and inner.asObj().iteratorHelper() == null) {
+                if (h0.inner) |inner| if (builtins.isRealObject(inner)) {
                     try self.iteratorClose(inner);
                 };
                 return self.iterResultObj(Value.undef(), true);
             },
-            else => if (h.src.isObject()) try self.iteratorClose(h.src),
+            else => {
+                // Close any active inner iterator (e.g. flatMap) BEFORE closing
+                // the outer source iterator, preserving an inner close error if
+                // closing inner throws while still closing outer.
+                if (h0.inner) |inner| if (builtins.isRealObject(inner)) {
+                    self.iteratorClose(inner) catch |err| {
+                        const h_err = liveH(helper_roots.slot(0));
+                        if (err == error.Throw and builtins.isRealObject(h_err.src))
+                            self.iteratorCloseKeepingThrow(h_err.src);
+                        return err;
+                    };
+                };
+                const h_outer = liveH(helper_roots.slot(0));
+                if (builtins.isRealObject(h_outer.src)) try self.iteratorClose(h_outer.src);
+            },
         }
-        if (h.inner) |inner| if (inner.isObject() and inner.asObj().iteratorHelper() == null) try self.iteratorClose(inner);
     }
     return self.iterResultObj(Value.undef(), true);
 }
@@ -30580,14 +31945,22 @@ fn iterLimitArg(self: *Interpreter, this: Value, arg_v: Value, comptime who: []c
 fn iterTakeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!builtins.isRealObject(this)) return self.throwError("TypeError", "Iterator.prototype.take called on a non-object");
-    const lim = try iterLimitArg(self, this, if (args.len > 0) args[0] else Value.undef(), "Iterator.prototype.take");
-    return makeIterHelper(self, this, .take, Value.undef(), lim);
+    var root: OperandFrame(1) = .{};
+    root.enter(self);
+    defer root.leave(self);
+    root.slot(0).* = this;
+    const lim = try iterLimitArg(self, root.slot(0).*, if (args.len > 0) args[0] else Value.undef(), "Iterator.prototype.take");
+    return makeIterHelper(self, root.slot(0).*, .take, Value.undef(), lim);
 }
 fn iterDropFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!builtins.isRealObject(this)) return self.throwError("TypeError", "Iterator.prototype.drop called on a non-object");
-    const lim = try iterLimitArg(self, this, if (args.len > 0) args[0] else Value.undef(), "Iterator.prototype.drop");
-    return makeIterHelper(self, this, .drop, Value.undef(), lim);
+    var root: OperandFrame(1) = .{};
+    root.enter(self);
+    defer root.leave(self);
+    root.slot(0).* = this;
+    const lim = try iterLimitArg(self, root.slot(0).*, if (args.len > 0) args[0] else Value.undef(), "Iterator.prototype.drop");
+    return makeIterHelper(self, root.slot(0).*, .drop, Value.undef(), lim);
 }
 
 // --- the eager helper methods (consume `this`) -----------------------
@@ -30620,7 +31993,7 @@ fn iterToArrayFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
     defer leaveNativeMethodRealm(self, realm);
     const roots = try self.pushTempRootSlice(&.{ this, Value.undef(), Value.undef(), Value.undef() });
     defer self.restoreTempRoots(roots);
-    if (!self.tempRoot(roots, this).isObject()) return self.throwError("TypeError", "Iterator.prototype.toArray called on a non-object");
+    if (!builtins.isRealObject(self.tempRoot(roots, this))) return self.throwError("TypeError", "Iterator.prototype.toArray called on a non-object");
     // GetIteratorDirect captures `next` once (a `next` accessor runs a single time).
     const next_method = try self.getProperty(self.tempRoot(roots, this), "next");
     self.setTempRoot(roots + 1, next_method);
@@ -30644,19 +32017,23 @@ fn iterForEachFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const realm = try enterNativeMethodRealm(self);
     defer leaveNativeMethodRealm(self, realm);
-    if (!this.isObject()) return self.throwError("TypeError", "Iterator.prototype.forEach called on a non-object");
-    const f = if (args.len > 0) args[0] else Value.undef();
-    if (!f.isCallable()) {
-        self.iteratorClose(this) catch {};
+    if (!builtins.isRealObject(this)) return self.throwError("TypeError", "Iterator.prototype.forEach called on a non-object");
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+    if (!roots.slot(1).*.isCallable()) {
+        self.iteratorClose(roots.slot(0).*) catch {};
         return self.throwError("TypeError", "Iterator.prototype.forEach requires the callback argument to be callable.");
     }
-    const next_method = try self.getProperty(this, "next");
+    roots.slot(2).* = try self.getProperty(roots.slot(0).*, "next");
     var i: f64 = 0;
     while (true) : (i += 1) {
-        const s = try self.iterStepM(this, next_method);
+        const s = try self.iterStepM(roots.slot(0).*, roots.slot(2).*);
         if (s.done) break;
-        _ = self.callValueWithThis(f, &.{ s.value, Value.num(i) }, Value.undef()) catch |e| {
-            if (e == error.Throw) self.iteratorCloseKeepingThrow(this);
+        _ = self.callValueWithThis(roots.slot(1).*, &.{ s.value, Value.num(i) }, Value.undef()) catch |e| {
+            if (e == error.Throw) self.iteratorCloseKeepingThrow(roots.slot(0).*);
             return e;
         };
     }
@@ -30666,32 +32043,34 @@ fn iterReduceFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const realm = try enterNativeMethodRealm(self);
     defer leaveNativeMethodRealm(self, realm);
-    if (!this.isObject()) return self.throwError("TypeError", "Iterator.prototype.reduce called on a non-object");
-    const f = if (args.len > 0) args[0] else Value.undef();
-    if (!f.isCallable()) {
-        self.iteratorClose(this) catch {};
+    if (!builtins.isRealObject(this)) return self.throwError("TypeError", "Iterator.prototype.reduce called on a non-object");
+    var roots: OperandFrame(4) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+    roots.slot(3).* = if (args.len > 1) args[1] else Value.undef();
+    if (!roots.slot(1).*.isCallable()) {
+        self.iteratorClose(roots.slot(0).*) catch {};
         return self.throwError("TypeError", "Iterator.prototype.reduce reducer argument must be a function.");
     }
-    const next_method = try self.getProperty(this, "next");
-    var acc: Value = undefined;
+    roots.slot(2).* = try self.getProperty(roots.slot(0).*, "next");
     var i: f64 = 0;
-    if (args.len > 1) {
-        acc = args[1];
-    } else {
-        const s = try self.iterStepM(this, next_method);
+    if (args.len <= 1) {
+        const s = try self.iterStepM(roots.slot(0).*, roots.slot(2).*);
         if (s.done) return self.throwError("TypeError", "Reduce of empty iterator with no initial value");
-        acc = s.value;
+        roots.slot(3).* = s.value;
         i = 1;
     }
     while (true) : (i += 1) {
-        const s = try self.iterStepM(this, next_method);
+        const s = try self.iterStepM(roots.slot(0).*, roots.slot(2).*);
         if (s.done) break;
-        acc = self.callValueWithThis(f, &.{ acc, s.value, Value.num(i) }, Value.undef()) catch |e| {
-            if (e == error.Throw) self.iteratorCloseKeepingThrow(this);
+        roots.slot(3).* = self.callValueWithThis(roots.slot(1).*, &.{ roots.slot(3).*, s.value, Value.num(i) }, Value.undef()) catch |e| {
+            if (e == error.Throw) self.iteratorCloseKeepingThrow(roots.slot(0).*);
             return e;
         };
     }
-    return acc;
+    return roots.slot(3).*;
 }
 fn iterSomeEveryFindFn(comptime which: enum { some, every, find }) value.NativeFn {
     return struct {
@@ -30699,36 +32078,41 @@ fn iterSomeEveryFindFn(comptime which: enum { some, every, find }) value.NativeF
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             const realm = try enterNativeMethodRealm(self);
             defer leaveNativeMethodRealm(self, realm);
-            if (!this.isObject()) return self.throwError("TypeError", "Iterator.prototype method called on a non-object");
-            const f = if (args.len > 0) args[0] else Value.undef();
-            if (!f.isCallable()) {
+            if (!builtins.isRealObject(this)) return self.throwError("TypeError", "Iterator.prototype method called on a non-object");
+            var roots: OperandFrame(4) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = this;
+            roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+            if (!roots.slot(1).*.isCallable()) {
                 // IteratorClose(O, ThrowCompletion): a non-callable predicate
                 // closes the underlying iterator before the TypeError propagates.
-                self.iteratorClose(this) catch {};
+                self.iteratorClose(roots.slot(0).*) catch {};
                 return self.throwErrorFmt("TypeError", "Iterator.prototype.{s} callback must be a function.", .{@tagName(which)});
             }
-            const next_method = try self.getProperty(this, "next");
+            roots.slot(2).* = try self.getProperty(roots.slot(0).*, "next");
             var i: f64 = 0;
             while (true) : (i += 1) {
-                const s = try self.iterStepM(this, next_method);
+                const s = try self.iterStepM(roots.slot(0).*, roots.slot(2).*);
                 if (s.done) break;
-                const tv = self.callValueWithThis(f, &.{ s.value, Value.num(i) }, Value.undef()) catch |e| {
-                    if (e == error.Throw) self.iteratorCloseKeepingThrow(this);
+                roots.slot(3).* = s.value;
+                const tv = self.callValueWithThis(roots.slot(1).*, &.{ roots.slot(3).*, Value.num(i) }, Value.undef()) catch |e| {
+                    if (e == error.Throw) self.iteratorCloseKeepingThrow(roots.slot(0).*);
                     return e;
                 };
                 const t = tv.toBoolean();
                 switch (which) {
                     .some => if (t) {
-                        try self.iteratorClose(this);
+                        try self.iteratorClose(roots.slot(0).*);
                         return Value.boolVal(true);
                     },
                     .every => if (!t) {
-                        try self.iteratorClose(this);
+                        try self.iteratorClose(roots.slot(0).*);
                         return Value.boolVal(false);
                     },
                     .find => if (t) {
-                        try self.iteratorClose(this);
-                        return s.value;
+                        try self.iteratorClose(roots.slot(0).*);
+                        return roots.slot(3).*;
                     },
                 }
             }
@@ -30761,24 +32145,45 @@ fn iterProtoDisposeFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
 fn asyncIterProtoDisposeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    const this_root = try self.pushTempRoot(this);
+    defer self.restoreTempRoots(this_root);
     const pobj = try promise.newPromise(self);
-    const p = promise.promiseOf(Value.obj(pobj)).?;
-    const ret = self.getProperty(this, "return") catch {
-        promise.reject(self, p, self.exception) catch {};
-        return Value.obj(pobj);
+    const pobj_root = try self.pushTempRoot(Value.obj(pobj));
+    defer self.restoreTempRoots(pobj_root);
+    const p = promise.promiseOf(self.tempRoot(pobj_root, Value.obj(pobj))).?;
+    const p_root = try self.pushTempPromiseRoot(p);
+    defer self.restoreTempPromiseRoots(p_root);
+
+    const ret = self.getProperty(self.tempRoot(this_root, this), "return") catch |err| {
+        if (err != error.Throw) return err;
+        const reason = self.exception;
+        self.exception = Value.undef();
+        try promise.reject(self, self.tempPromiseRoot(p_root, p), reason);
+        return self.tempRoot(pobj_root, Value.obj(pobj));
     };
-    if (ret.isObject() and ret.asObj().isCallableObject()) {
-        const r = self.callValueWithThis(ret, &.{}, this) catch {
-            promise.reject(self, p, self.exception) catch {};
-            return Value.obj(pobj);
+    if (!ret.isUndefined() and !ret.isNull()) {
+        if (!ret.isCallable()) {
+            const type_err = try self.makeError("TypeError", "async iterator 'return' is not a function");
+            try promise.reject(self, self.tempPromiseRoot(p_root, p), type_err);
+            return self.tempRoot(pobj_root, Value.obj(pobj));
+        }
+        const r = self.callValueWithThis(ret, &.{}, self.tempRoot(this_root, this)) catch |err| {
+            if (err != error.Throw) return err;
+            const reason = self.exception;
+            self.exception = Value.undef();
+            try promise.reject(self, self.tempPromiseRoot(p_root, p), reason);
+            return self.tempRoot(pobj_root, Value.obj(pobj));
         };
-        _ = self.awaitValue(r) catch {
-            promise.reject(self, p, self.exception) catch {};
-            return Value.obj(pobj);
+        _ = self.awaitValue(r) catch |err| {
+            if (err != error.Throw) return err;
+            const reason = self.exception;
+            self.exception = Value.undef();
+            try promise.reject(self, self.tempPromiseRoot(p_root, p), reason);
+            return self.tempRoot(pobj_root, Value.obj(pobj));
         };
     }
-    promise.resolve(self, p, Value.undef()) catch {};
-    return Value.obj(pobj);
+    try promise.resolve(self, self.tempPromiseRoot(p_root, p), Value.undef());
+    return self.tempRoot(pobj_root, Value.obj(pobj));
 }
 
 /// Install a well-known-symbol-keyed method whose `name` is the spec display
@@ -31965,8 +33370,8 @@ fn weakRefConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
     if (!canBeHeldWeakly(target)) return self.throwError("TypeError", "First argument to WeakRef should be an object or a non-registered symbol");
     self.noteWeakWork();
     const o = (try self.newObject()).asObj();
-    o.behavior.is_weak_ref = true;
     try o.setWeakRefTarget(self.arena, target.asObj());
+    o.behavior.is_weak_ref = true;
     gc_mod.barrierWeak(o);
     if (try self.protoFromCtor("WeakRef")) |pr| o.setProtoAtomic(pr);
     return Value.obj(o);
@@ -31977,6 +33382,9 @@ fn weakRefDerefFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or !this.asObj().behavior.is_weak_ref) return self.throwError("TypeError", "WeakRef.prototype.deref called on a non-WeakRef");
     const target = this.asObj().weakRefTarget() orelse return Value.undef();
+    // Shade the weakly held target on deref when a concurrent/incremental mark
+    // is active so the marker cannot sweep it after handing a strong ref to JS.
+    gc_mod.barrierMarkOnly(target);
     return Value.obj(target);
 }
 
@@ -32489,18 +33897,22 @@ fn arrayBufferSliceImpl(self: *Interpreter, this: Value, args: []const Value, co
     const kind_name = if (want_shared) "SharedArrayBuffer" else "ArrayBuffer";
     if (!this.isObject() or this.asObj().arrayBuffer() == null or this.asObj().arrayBuffer().?.is_shared != want_shared)
         return self.throwError("TypeError", kind_name ++ ".prototype.slice called on an incompatible receiver");
-    const ab = this.asObj().arrayBuffer().?;
-    if (!want_shared and ab.isDetached()) return self.throwError("TypeError", "Receiver is detached");
-    const blen = ab.bytes().len;
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
+    const ab0 = roots.slot(0).*.asObj().arrayBuffer().?;
+    if (!want_shared and ab0.isDetached()) return self.throwError("TypeError", "Receiver is detached");
+    const blen = ab0.bytes().len;
     const start = try relIndex(self, if (args.len > 0) args[0] else Value.undef(), blen, 0);
-    const end = try relIndex(self, if (args.len > 1) args[1] else Value.undef(), blen, @floatFromInt(blen));
-    if (!want_shared and ab.isDetached()) return self.throwError("TypeError", "Receiver is detached");
-    const src_len = ab.bytes().len;
-    const safe_count = if (start >= src_len) 0 else @min(if (end > start) end - start else 0, src_len - start);
-    // ArrayBufferSpeciesCreate(O, newLen).
+    const end = try relIndex(self, roots.slot(1).*, blen, @floatFromInt(blen));
+    // ArrayBufferSpeciesCreate(O, newLen) receives unclamped max(end - start, 0).
+    const new_len = if (end > start) end - start else 0;
     const default_ctor = self.env.get(kind_name) orelse Value.undef();
-    const ctor = try self.speciesConstructor(this, default_ctor, Interpreter.bad_species_generic);
-    const new_v = try self.construct(ctor, &.{Value.num(@floatFromInt(safe_count))});
+    const ctor = try self.speciesConstructor(roots.slot(0).*, default_ctor, Interpreter.bad_species_generic);
+    roots.slot(2).* = try self.construct(ctor, &.{Value.num(@floatFromInt(new_len))});
+    const new_v = roots.slot(2).*;
     if (!new_v.isObject() or new_v.asObj().arrayBuffer() == null)
         return self.throwError("TypeError", "ArrayBuffer species constructor did not return an ArrayBuffer");
     const nb = new_v.asObj().arrayBuffer().?;
@@ -32508,8 +33920,9 @@ fn arrayBufferSliceImpl(self: *Interpreter, this: Value, args: []const Value, co
         return self.throwError("TypeError", "ArrayBuffer species constructor returned a buffer of the wrong shared-ness");
     if (!want_shared and nb.isDetached()) return self.throwError("TypeError", "species constructor returned a detached ArrayBuffer");
     if (!want_shared and nb.immutable) return self.throwError("TypeError", "species constructor returned an immutable ArrayBuffer");
-    if (new_v.asObj() == this.asObj()) return self.throwError("TypeError", "ArrayBuffer species constructor returned the same buffer");
-    if (nb.bytes().len < safe_count) return self.throwError("TypeError", "ArrayBuffer species constructor returned too small a buffer");
+    if (new_v.asObj() == roots.slot(0).*.asObj()) return self.throwError("TypeError", "ArrayBuffer species constructor returned the same buffer");
+    if (nb.bytes().len < new_len) return self.throwError("TypeError", "ArrayBuffer species constructor returned too small a buffer");
+    const ab = roots.slot(0).*.asObj().arrayBuffer().?;
     if (!want_shared and ab.isDetached()) return self.throwError("TypeError", "Receiver is detached");
     {
         // Hold the source across the bulk copy: the species constructor above ran
@@ -32523,10 +33936,10 @@ fn arrayBufferSliceImpl(self: *Interpreter, this: Value, args: []const Value, co
         if (locked) ab.lockBuffer();
         defer if (locked) ab.unlockBuffer();
         const src = ab.bytes();
-        const copy_n = @min(safe_count, if (start < src.len) src.len - start else 0);
-        value.copyArrayBufferBytes(nb, nb.bytes(), 0, ab, src, start, copy_n);
+        const copy_n = @min(new_len, if (start < src.len) src.len - start else 0);
+        if (copy_n > 0) value.copyArrayBufferBytes(nb, nb.bytes(), 0, ab, src, start, copy_n);
     }
-    return new_v;
+    return roots.slot(2).*;
 }
 
 /// Reverse a contiguous little-endian TypedArray byte slice in place by
@@ -32706,9 +34119,17 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
         return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
     }
     if (eq(name, "forEach")) {
-        const cb = if (args.len > 0) args[0] else Value.undef();
+        var fe_roots: OperandFrame(3) = .{};
+        fe_roots.enter(self);
+        defer fe_roots.leave(self);
+        fe_roots.slot(0).* = recv;
+        fe_roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+        fe_roots.slot(2).* = cb_this;
         var i: usize = 0;
-        while (i < len) : (i += 1) _ = try self.callValueWithThis(cb, &.{ try self.taLoadIdx(ta, i), Value.num(@floatFromInt(i)), recv }, cb_this);
+        while (i < len) : (i += 1) {
+            const el = try self.taLoadIdx(fe_roots.slot(0).*.asObj().typedArray().?, i);
+            _ = try self.callValueWithThis(fe_roots.slot(1).*, &.{ el, Value.num(@floatFromInt(i)), fe_roots.slot(0).* }, fe_roots.slot(2).*);
+        }
         return Value.undef();
     }
     if (eq(name, "map")) {
@@ -32750,10 +34171,16 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
     }
     if (eq(name, "some") or eq(name, "every")) {
         const every = eq(name, "every");
-        const cb = if (args.len > 0) args[0] else Value.undef();
+        var se_roots: OperandFrame(3) = .{};
+        se_roots.enter(self);
+        defer se_roots.leave(self);
+        se_roots.slot(0).* = recv;
+        se_roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+        se_roots.slot(2).* = cb_this;
         var i: usize = 0;
         while (i < len) : (i += 1) {
-            const t = (try self.callValueWithThis(cb, &.{ try self.taLoadIdx(ta, i), Value.num(@floatFromInt(i)), recv }, cb_this)).toBoolean();
+            const el = try self.taLoadIdx(se_roots.slot(0).*.asObj().typedArray().?, i);
+            const t = (try self.callValueWithThis(se_roots.slot(1).*, &.{ el, Value.num(@floatFromInt(i)), se_roots.slot(0).* }, se_roots.slot(2).*)).toBoolean();
             if (every and !t) return Value.boolVal(false);
             if (!every and t) return Value.boolVal(true);
         }
@@ -32764,12 +34191,18 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
         const from_end = eq(name, "findLast") or eq(name, "findLastIndex");
         const cb = if (args.len > 0) args[0] else Value.undef();
         if (!cb.isCallable()) return self.throwErrorFmt("TypeError", "TypedArray.prototype.{s} callback must be a function", .{name});
+        var find_roots: OperandFrame(4) = .{};
+        find_roots.enter(self);
+        defer find_roots.leave(self);
+        find_roots.slot(0).* = recv;
+        find_roots.slot(1).* = cb;
+        find_roots.slot(2).* = cb_this;
         var k: usize = 0;
         while (k < len) : (k += 1) {
             const i = if (from_end) len - 1 - k else k;
-            const el = try self.taLoadIdx(ta, i);
-            if ((try self.callValueWithThis(cb, &.{ el, Value.num(@floatFromInt(i)), recv }, cb_this)).toBoolean())
-                return if (want_idx) Value.num(@floatFromInt(i)) else el;
+            find_roots.slot(3).* = try self.taLoadIdx(find_roots.slot(0).*.asObj().typedArray().?, i);
+            if ((try self.callValueWithThis(find_roots.slot(1).*, &.{ find_roots.slot(3).*, Value.num(@floatFromInt(i)), find_roots.slot(0).* }, find_roots.slot(2).*)).toBoolean())
+                return if (want_idx) Value.num(@floatFromInt(i)) else find_roots.slot(3).*;
         }
         return if (want_idx) Value.num(-1) else Value.undef();
     }
@@ -32777,7 +34210,11 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
         const right = eq(name, "reduceRight");
         const cb = if (args.len > 0) args[0] else Value.undef();
         if (!cb.isCallable()) return self.throwErrorFmt("TypeError", "TypedArray.prototype.{s} callback must be a function", .{name});
-        var acc: Value = undefined;
+        var red_roots: OperandFrame(3) = .{};
+        red_roots.enter(self);
+        defer red_roots.leave(self);
+        red_roots.slot(0).* = recv;
+        red_roots.slot(1).* = cb;
         var count: usize = 0;
         const idxOf = struct {
             fn f(r: bool, l: usize, c: usize) usize {
@@ -32785,17 +34222,18 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
             }
         }.f;
         if (args.len > 1) {
-            acc = args[1];
+            red_roots.slot(2).* = args[1];
         } else {
             if (len == 0) return self.throwErrorFmt("TypeError", "TypedArray.prototype.{s} of empty array with no initial value", .{name});
-            acc = try self.taLoadIdx(ta, idxOf(right, len, 0));
+            red_roots.slot(2).* = try self.taLoadIdx(red_roots.slot(0).*.asObj().typedArray().?, idxOf(right, len, 0));
             count = 1;
         }
         while (count < len) : (count += 1) {
             const i = idxOf(right, len, count);
-            acc = try self.callValueWithThis(cb, &.{ acc, try self.taLoadIdx(ta, i), Value.num(@floatFromInt(i)), recv }, Value.undef());
+            const el = try self.taLoadIdx(red_roots.slot(0).*.asObj().typedArray().?, i);
+            red_roots.slot(2).* = try self.callValueWithThis(red_roots.slot(1).*, &.{ red_roots.slot(2).*, el, Value.num(@floatFromInt(i)), red_roots.slot(0).* }, Value.undef());
         }
-        return acc;
+        return red_roots.slot(2).*;
     }
     if (eq(name, "indexOf") or eq(name, "lastIndexOf") or eq(name, "includes")) {
         const incl = eq(name, "includes");
@@ -32854,36 +34292,45 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
     if (eq(name, "fill")) {
         // ToBigInt / ToNumber the fill value exactly once (before clamping
         // start/end), then store the already-coerced value each step.
+        var fill_roots: OperandFrame(4) = .{};
+        fill_roots.enter(self);
+        defer fill_roots.leave(self);
+        fill_roots.slot(0).* = recv;
+        fill_roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
+        fill_roots.slot(2).* = if (args.len > 2) args[2] else Value.undef();
         const fillv = if (args.len > 0) args[0] else Value.undef();
-        const coerced: Value = if (ta.kind.isBigInt())
+        fill_roots.slot(3).* = if (ta.kind.isBigInt())
             try self.toBigIntValueImpl(fillv, false)
         else
             Value.num(try self.toNumberV(fillv));
-        const start = try relIndex(self, if (args.len > 1) args[1] else Value.undef(), len, 0);
-        const end = try relIndex(self, if (args.len > 2) args[2] else Value.undef(), len, @floatFromInt(len));
+        const start = try relIndex(self, fill_roots.slot(1).*, len, 0);
+        const end = try relIndex(self, fill_roots.slot(2).*, len, @floatFromInt(len));
+        const live_ta = fill_roots.slot(0).*.asObj().typedArray().?;
         // The value/start/end coercions can detach or shrink the buffer; re-read
         // the live length (throw if detached) and clamp the write range to it.
-        const live = ta.currentLength() orelse return self.throwError("TypeError", "Cannot fill a TypedArray whose buffer is detached or out of bounds");
+        const live = live_ta.currentLength() orelse return self.throwError("TypeError", "Cannot fill a TypedArray whose buffer is detached or out of bounds");
         const hi = @min(end, live);
         if (start < hi) {
-            const abuf = ta.buffer.arrayBuffer().?;
+            const abuf = live_ta.buffer.arrayBuffer().?;
             if (abuf.shared == null and !abuf.immutable) {
                 // Encode the first element through taStore so NaN/clamping/BigInt
                 // semantics are exact, then replicate the encoded bytes across
                 // the remaining elements in native width.
-                try self.taStore(ta, start, coerced);
+                try self.taStore(live_ta, start, fill_roots.slot(3).*);
                 if (start + 1 < hi) {
-                    const locked = abuf.needsElementLock();
-                    if (locked) abuf.lockBuffer();
-                    defer if (locked) abuf.unlockBuffer();
-                    const cur_live = ta.currentLength() orelse 0;
+                    const live_ta2 = fill_roots.slot(0).*.asObj().typedArray().?;
+                    const abuf2 = live_ta2.buffer.arrayBuffer().?;
+                    const locked = abuf2.needsElementLock();
+                    if (locked) abuf2.lockBuffer();
+                    defer if (locked) abuf2.unlockBuffer();
+                    const cur_live = live_ta2.currentLength() orelse 0;
                     const cur_hi = @min(hi, cur_live);
                     if (start + 1 < cur_hi) {
-                        const esz = ta.kind.byteSize();
-                        const bytes = abuf.bytes();
-                        const first_off = ta.byte_offset + start * esz;
+                        const esz = live_ta2.kind.byteSize();
+                        const bytes = abuf2.bytes();
+                        const first_off = live_ta2.byte_offset + start * esz;
                         const fill_start = first_off + esz;
-                        const fill_end = ta.byte_offset + cur_hi * esz;
+                        const fill_end = live_ta2.byte_offset + cur_hi * esz;
                         const dst = bytes[fill_start..fill_end];
                         switch (esz) {
                             1 => @memset(dst, bytes[first_off]),
@@ -32914,10 +34361,10 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
                 }
             } else {
                 var i = start;
-                while (i < hi) : (i += 1) try self.taStore(ta, i, coerced);
+                while (i < hi) : (i += 1) try self.taStore(fill_roots.slot(0).*.asObj().typedArray().?, i, fill_roots.slot(3).*);
             }
         }
-        return recv;
+        return fill_roots.slot(0).*;
     }
     if (eq(name, "reverse")) {
         if (len > 1) {
@@ -33003,43 +34450,56 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
         return Value.obj(result);
     }
     if (eq(name, "with")) {
+        var with_roots: OperandFrame(4) = .{};
+        with_roots.enter(self);
+        defer with_roots.leave(self);
+        with_roots.slot(0).* = recv;
+        with_roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
         const rel_num = if (args.len > 0) try self.toNumberV(args[0]) else 0;
         const rel = if (std.math.isNan(rel_num)) @as(f64, 0) else @trunc(rel_num);
         const len_f: f64 = @floatFromInt(len);
         // actualIndex computed from the entry length; +inf/-inf stay out of range.
         // `+ 0.0` normalizes -0 (e.g. with(-0) or with(-0.5)) to the +0 index.
         const actual: f64 = (if (rel >= 0) rel else len_f + rel) + 0.0;
-        const v = if (args.len > 1) args[1] else Value.undef();
+        const live_ta0 = with_roots.slot(0).*.asObj().typedArray().?;
         // The value coerces (and can throw / resize the buffer) BEFORE the index
         // is validated against the CURRENT length (IsValidIntegerIndex).
-        const cv = if (ta.kind.isBigInt()) try self.toBigIntValueImpl(v, false) else Value.num(try self.toNumberV(v));
-        if (!isValidIntegerIndex(ta, actual)) return self.throwError("RangeError", "Invalid typed array index");
+        with_roots.slot(2).* = if (live_ta0.kind.isBigInt())
+            try self.toBigIntValueImpl(with_roots.slot(1).*, false)
+        else
+            Value.num(try self.toNumberV(with_roots.slot(1).*));
+        const live_ta1 = with_roots.slot(0).*.asObj().typedArray().?;
+        if (!isValidIntegerIndex(live_ta1, actual)) return self.throwError("RangeError", "Invalid typed array index");
         const idx: usize = @intFromFloat(actual);
         // The result has the entry length; indices now out of bounds copy undefined.
-        const result = try newTypedArray(self, ta.kind, len);
-        const res_ta = result.typedArray().?;
-        const abuf = ta.buffer.arrayBuffer().?;
+        with_roots.slot(3).* = Value.obj(try newTypedArray(self, live_ta1.kind, len));
+        const live_ta = with_roots.slot(0).*.asObj().typedArray().?;
+        const res_ta = with_roots.slot(3).*.asObj().typedArray().?;
+        const abuf = live_ta.buffer.arrayBuffer().?;
         if (len > 0 and abuf.shared == null) {
             const locked = abuf.needsElementLock();
             if (locked) abuf.lockBuffer();
             defer if (locked) abuf.unlockBuffer();
-            const live_len = ta.currentLength() orelse 0;
+            const live_len = live_ta.currentLength() orelse 0;
             const copy_count = @min(len, live_len);
-            const esz = ta.kind.byteSize();
+            const esz = live_ta.kind.byteSize();
             if (copy_count > 0) {
                 const dst_bytes = res_ta.buffer.arrayBuffer().?.bytes();
                 const src_bytes = abuf.bytes();
-                @memcpy(dst_bytes[0 .. copy_count * esz], src_bytes[ta.byte_offset .. ta.byte_offset + copy_count * esz]);
+                @memcpy(dst_bytes[0 .. copy_count * esz], src_bytes[live_ta.byte_offset .. live_ta.byte_offset + copy_count * esz]);
             }
             // Out-of-bounds tail (if buffer shrank during value coercion) gets undefined.
             var tail: usize = copy_count;
             while (tail < len) : (tail += 1) try self.taStore(res_ta, tail, Value.undef());
-            try self.taStore(res_ta, idx, cv);
+            try self.taStore(res_ta, idx, with_roots.slot(2).*);
         } else {
             var i: usize = 0;
-            while (i < len) : (i += 1) try self.taStore(res_ta, i, if (i == idx) cv else try self.taLoadIdx(ta, i));
+            while (i < len) : (i += 1) {
+                const elem = if (i == idx) with_roots.slot(2).* else try self.taLoadIdx(with_roots.slot(0).*.asObj().typedArray().?, i);
+                try self.taStore(with_roots.slot(3).*.asObj().typedArray().?, i, elem);
+            }
         }
-        return Value.obj(result);
+        return with_roots.slot(3).*;
     }
     if (eq(name, "toReversed")) {
         const result = try newTypedArray(self, ta.kind, len);
@@ -33065,32 +34525,47 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
     if (eq(name, "sort") or eq(name, "toSorted")) {
         const cmp = if (args.len > 0) args[0] else Value.undef();
         if (!cmp.isUndefined() and !cmp.isCallable()) return self.throwErrorFmt("TypeError", "TypedArray.prototype.{s} requires the comparator argument to be a function or undefined", .{name});
+        var sort_roots: OperandFrame(3) = .{};
+        sort_roots.enter(self);
+        defer sort_roots.leave(self);
+        sort_roots.slot(0).* = recv;
+        sort_roots.slot(1).* = cmp;
         if (cmp.isUndefined()) {
             if (eq(name, "toSorted")) {
-                const result = try newTypedArray(self, ta.kind, len);
-                try taSortDefault(self, ta, result.typedArray().?, len);
-                return Value.obj(result);
+                sort_roots.slot(2).* = Value.obj(try newTypedArray(self, ta.kind, len));
+                try taSortDefault(self, sort_roots.slot(0).*.asObj().typedArray().?, sort_roots.slot(2).*.asObj().typedArray().?, len);
+                return sort_roots.slot(2).*;
             }
-            try taSortDefault(self, ta, ta, len);
-            return recv;
+            const live_ta = sort_roots.slot(0).*.asObj().typedArray().?;
+            try taSortDefault(self, live_ta, live_ta, len);
+            return sort_roots.slot(0).*;
         }
         const sort_alloc = self.gcRootAllocator();
         const buf = try sort_alloc.alloc(Value, len);
         defer sort_alloc.free(buf);
+        @memset(buf, Value.undef());
+        var buf_roots = OperandRoots{ .values = buf, .previous = self.gc_operand_roots };
+        self.gc_operand_roots = &buf_roots;
+        defer self.gc_operand_roots = buf_roots.previous;
         var i: usize = 0;
-        while (i < len) : (i += 1) buf[i] = try self.taLoad(ta, i);
-        try taSort(self, buf, cmp);
+        while (i < len) : (i += 1) buf[i] = try self.taLoad(sort_roots.slot(0).*.asObj().typedArray().?, i);
+        try taSort(self, buf, sort_roots.slot(1).*);
         if (eq(name, "toSorted")) {
-            const result = try newTypedArray(self, ta.kind, len);
-            for (buf, 0..) |v, k| try self.taStore(result.typedArray().?, k, v);
-            return Value.obj(result);
+            sort_roots.slot(2).* = Value.obj(try newTypedArray(self, sort_roots.slot(0).*.asObj().typedArray().?.kind, len));
+            for (buf, 0..) |v, k| try self.taStore(sort_roots.slot(2).*.asObj().typedArray().?, k, v);
+            return sort_roots.slot(2).*;
         }
-        const live_len = ta.currentLength() orelse return recv;
-        for (buf[0..@min(buf.len, live_len)], 0..) |v, k| try self.taStore(ta, k, v);
-        return recv;
+        const live_ta = sort_roots.slot(0).*.asObj().typedArray().?;
+        const live_len = live_ta.currentLength() orelse return sort_roots.slot(0).*;
+        for (buf[0..@min(buf.len, live_len)], 0..) |v, k| try self.taStore(sort_roots.slot(0).*.asObj().typedArray().?, k, v);
+        return sort_roots.slot(0).*;
     }
     if (eq(name, "set")) {
-        const src = if (args.len > 0) args[0] else Value.undef();
+        var set_roots: OperandFrame(3) = .{};
+        set_roots.enter(self);
+        defer set_roots.leave(self);
+        set_roots.slot(0).* = recv;
+        set_roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
         // ToIndex inlined because `set`'s offset is the one caller JSC words as
         // a sentence rather than "<subject> cannot be negative" — and the
         // coercion may run a user `valueOf`, so it must happen exactly once.
@@ -33104,17 +34579,19 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
         };
         if (offset_u64 > std.math.maxInt(usize)) return self.throwError("RangeError", "offset is out of bounds");
         const offset: usize = @intCast(offset_u64);
+        const live_ta = set_roots.slot(0).*.asObj().typedArray().?;
+        const src = set_roots.slot(1).*;
         // The offset's ToInteger can run user code (a valueOf) that detaches or
         // shrinks the target's buffer; re-read the live length afterwards.
-        const tlen = ta.currentLength() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
+        const tlen = live_ta.currentLength() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
         if (src.isObject() and src.asObj().typedArray() != null) {
             const s = src.asObj().typedArray().?;
-            if (s.kind.isBigInt() != ta.kind.isBigInt()) return self.throwError("TypeError", "Cannot mix BigInt and other types when setting a TypedArray");
+            if (s.kind.isBigInt() != live_ta.kind.isBigInt()) return self.throwError("TypeError", "Cannot mix BigInt and other types when setting a TypedArray");
             const slen = s.currentLength() orelse return self.throwError("TypeError", "source TypedArray buffer is detached or out of bounds");
             if (offset > tlen or slen > tlen - offset) return self.throwError("RangeError", "offset is out of bounds");
-            const dst_abuf = ta.buffer.arrayBuffer().?;
+            const dst_abuf = live_ta.buffer.arrayBuffer().?;
             if (dst_abuf.immutable) return self.throwError("TypeError", "Cannot modify an immutable ArrayBuffer");
-            if (s.kind == ta.kind and slen > 0) {
+            if (s.kind == live_ta.kind and slen > 0) {
                 const src_abuf = s.buffer.arrayBuffer().?;
                 const lock_dst = dst_abuf.needsElementLock();
                 const lock_src = src_abuf != dst_abuf and src_abuf.needsElementLock();
@@ -33135,15 +34612,15 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
                     if (lock_src) src_abuf.unlockBuffer();
                     if (lock_dst) dst_abuf.unlockBuffer();
                 }
-                const live_dst = ta.currentLength() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
+                const live_dst = live_ta.currentLength() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
                 const live_src = s.currentLength() orelse return self.throwError("TypeError", "source TypedArray buffer is detached or out of bounds");
                 const copy_elems = @min(slen, @min(live_src, if (offset <= live_dst) live_dst - offset else 0));
                 if (copy_elems > 0) {
-                    const esz = ta.kind.byteSize();
+                    const esz = live_ta.kind.byteSize();
                     value.copyArrayBufferBytes(
                         dst_abuf,
                         dst_abuf.bytes(),
-                        ta.byte_offset + offset * esz,
+                        live_ta.byte_offset + offset * esz,
                         src_abuf,
                         src_abuf.bytes(),
                         s.byte_offset,
@@ -33155,24 +34632,28 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
                 const tmp_alloc = self.gcRootAllocator();
                 const tmp = try tmp_alloc.alloc(Value, slen);
                 defer tmp_alloc.free(tmp);
+                @memset(tmp, Value.undef());
+                var tmp_roots = OperandRoots{ .values = tmp, .previous = self.gc_operand_roots };
+                self.gc_operand_roots = &tmp_roots;
+                defer self.gc_operand_roots = tmp_roots.previous;
                 var i: usize = 0;
-                while (i < slen) : (i += 1) tmp[i] = try self.taLoad(s, i);
+                while (i < slen) : (i += 1) tmp[i] = try self.taLoad(set_roots.slot(1).*.asObj().typedArray().?, i);
                 i = 0;
-                while (i < slen) : (i += 1) try self.taStore(ta, offset + i, tmp[i]);
+                while (i < slen) : (i += 1) try self.taStore(set_roots.slot(0).*.asObj().typedArray().?, offset + i, tmp[i]);
             }
         } else {
             // SetTypedArrayFromArrayLike: ToObject(source) — boxes a primitive
             // (string/number/boolean/symbol), throws on undefined/null — then Get
             // each index in order, writing as we go (so a getter sees prior writes).
-            const src_v = Value.obj(try self.toObject(src));
-            const slen = toLen(try self.toNumberV(try self.getProperty(src_v, "length")));
+            set_roots.slot(2).* = Value.obj(try self.toObject(src));
+            const slen = toLen(try self.toNumberV(try self.getProperty(set_roots.slot(2).*, "length")));
             if (offset > tlen or slen > tlen - offset) return self.throwError("RangeError", "offset is out of bounds");
             var kbuf: [32]u8 = undefined;
             var k: usize = 0;
             while (k < slen) : (k += 1) {
                 const kstr = std.fmt.bufPrint(&kbuf, "{d}", .{k}) catch unreachable;
-                const v = try self.getProperty(src_v, kstr);
-                try self.taStore(ta, offset + k, v);
+                const v = try self.getProperty(set_roots.slot(2).*, kstr);
+                try self.taStore(set_roots.slot(0).*.asObj().typedArray().?, offset + k, v);
             }
         }
         return Value.undef();
@@ -33422,10 +34903,13 @@ fn typedArrayCreateLen(self: *Interpreter, constructor: Value, length: usize) Ev
 fn typedArrayOfFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!isConstructorValue(this)) return self.throwError("TypeError", "%TypedArray%.of requires a constructor `this`");
+    const args_mark = try self.pushTempRootSlice(args);
+    defer self.restoreTempRoots(args_mark);
     const result = try typedArrayCreateLen(self, this, args.len);
-    const ta = result.asObj().typedArray().?;
-    for (args, 0..) |av, i| try self.taStore(ta, i, av);
-    return result;
+    const result_root = try self.pushTempRoot(result);
+    for (args, 0..) |av, i|
+        try self.taStore(self.tempRoot(result_root, result).asObj().typedArray().?, i, self.tempRoot(args_mark + i, av));
+    return self.tempRoot(result_root, result);
 }
 
 /// `%TypedArray%.from(source, mapfn?, thisArg?)` — `this` is a view constructor;
@@ -33779,9 +35263,12 @@ fn uint8ArrayBytes(o: *value.Object) ?[]u8 {
     if (ta.kind != .u8) return null;
     const buf = ta.buffer.arrayBuffer() orelse return null;
     if (buf.isDetached()) return null;
-    const avail = if (ta.byte_offset <= buf.bytes().len) buf.bytes().len - ta.byte_offset else 0;
-    const n = @min(ta.length, avail);
-    return buf.bytes()[ta.byte_offset .. ta.byte_offset + n];
+    const b = buf.bytes();
+    if (ta.byte_offset > b.len) return null;
+    const avail = b.len - ta.byte_offset;
+    if (ta.track_length) return b[ta.byte_offset .. ta.byte_offset + avail];
+    if (ta.length > avail) return null;
+    return b[ta.byte_offset .. ta.byte_offset + ta.length];
 }
 
 /// Snapshot a Uint8Array's live bytes into a fresh arena copy so a subsequent
@@ -33821,12 +35308,17 @@ fn uint8FromBase64Fn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     _ = this;
     const sv = arg(args, 0);
     if (!sv.isString()) return self.throwError("TypeError", "Uint8Array.fromBase64 requires a string argument");
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = sv;
     const opts = try getOptionsObject(self, arg(args, 1));
-    const url = std.mem.eql(u8, try getStringOption(self, opts, "alphabet", &.{ "base64", "base64url" }, "base64"), "base64url");
-    const lch = lastChunkFromName(try getStringOption(self, opts, "lastChunkHandling", &.{ "loose", "strict", "stop-before-partial" }, "loose"));
+    roots.slot(1).* = if (opts) |opt| Value.obj(opt) else Value.undef();
+    const url = std.mem.eql(u8, try getStringOption(self, if (opts != null) roots.slot(1).*.asObj() else null, "alphabet", &.{ "base64", "base64url" }, "base64"), "base64url");
+    const lch = lastChunkFromName(try getStringOption(self, if (opts != null) roots.slot(1).*.asObj() else null, "lastChunkHandling", &.{ "loose", "strict", "stop-before-partial" }, "loose"));
     var scratch = self.stringScratch();
     defer scratch.deinit();
-    const r = try decodeBase64(scratch.allocator(), try sv.asWtf8(scratch.allocator()), url, lch, std.math.maxInt(usize));
+    const r = try decodeBase64(scratch.allocator(), try roots.slot(0).*.asWtf8(scratch.allocator()), url, lch, std.math.maxInt(usize));
     if (r.err) return self.throwError("SyntaxError", "invalid base64-encoded string");
     const o = try newTypedArray(self, .u8, r.bytes.len);
     @memcpy(o.typedArray().?.buffer.arrayBuffer().?.bytes()[0..r.bytes.len], r.bytes);
@@ -33850,12 +35342,17 @@ fn uint8FromHexFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
 fn uint8ToBase64Fn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const o = try requireUint8Array(self, this);
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = Value.obj(o);
     const opts = try getOptionsObject(self, arg(args, 0));
-    const url = std.mem.eql(u8, try getStringOption(self, opts, "alphabet", &.{ "base64", "base64url" }, "base64"), "base64url");
-    const omit = try getBoolOption(self, opts, "omitPadding");
+    roots.slot(1).* = if (opts) |opt| Value.obj(opt) else Value.undef();
+    const url = std.mem.eql(u8, try getStringOption(self, if (opts != null) roots.slot(1).*.asObj() else null, "alphabet", &.{ "base64", "base64url" }, "base64"), "base64url");
+    const omit = try getBoolOption(self, if (opts != null) roots.slot(1).*.asObj() else null, "omitPadding");
     var scratch = self.stringScratch();
     defer scratch.deinit();
-    const bytes = (try uint8SnapshotBytes(scratch.allocator(), o)) orelse return self.throwError("TypeError", "Uint8Array buffer is detached");
+    const bytes = (try uint8SnapshotBytes(scratch.allocator(), roots.slot(0).*.asObj())) orelse return self.throwError("TypeError", "Uint8Array buffer is detached");
     const out_alloc = gc_mod.temporaryAllocator(self.arena);
     return try Value.strOwned(out_alloc, try encodeBase64(out_alloc, bytes, url, omit));
 }
@@ -33884,23 +35381,31 @@ fn uint8SetFromBase64Fn(ctx: *anyopaque, this: Value, args: []const Value) value
     if (o.typedArray().?.buffer.arrayBuffer().?.immutable) return self.throwError("TypeError", "Cannot write to a Uint8Array backed by an immutable ArrayBuffer");
     const sv = arg(args, 0);
     if (!sv.isString()) return self.throwError("TypeError", "setFromBase64 requires a string argument");
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = Value.obj(o);
+    roots.slot(1).* = sv;
     const opts = try getOptionsObject(self, arg(args, 1));
-    const url = std.mem.eql(u8, try getStringOption(self, opts, "alphabet", &.{ "base64", "base64url" }, "base64"), "base64url");
-    const lch = lastChunkFromName(try getStringOption(self, opts, "lastChunkHandling", &.{ "loose", "strict", "stop-before-partial" }, "loose"));
+    roots.slot(2).* = if (opts) |opt| Value.obj(opt) else Value.undef();
+    const url = std.mem.eql(u8, try getStringOption(self, if (opts != null) roots.slot(2).*.asObj() else null, "alphabet", &.{ "base64", "base64url" }, "base64"), "base64url");
+    const lch = lastChunkFromName(try getStringOption(self, if (opts != null) roots.slot(2).*.asObj() else null, "lastChunkHandling", &.{ "loose", "strict", "stop-before-partial" }, "loose"));
+    const live_o = roots.slot(0).*.asObj();
     // Bound the decode by the current writable length (racy read, re-clamped
     // under the lock below); `decodeBase64` allocates `r.bytes` OUTSIDE the lock.
-    const cap = (uint8ArrayBytes(o) orelse return self.throwError("TypeError", "Uint8Array buffer is detached")).len;
+    const cap = (uint8ArrayBytes(live_o) orelse return self.throwError("TypeError", "Uint8Array buffer is detached")).len;
     var scratch = self.stringScratch();
     defer scratch.deinit();
-    const r = try decodeBase64(scratch.allocator(), try sv.asWtf8(scratch.allocator()), url, lch, cap);
+    const r = try decodeBase64(scratch.allocator(), try roots.slot(1).*.asWtf8(scratch.allocator()), url, lch, cap);
     // Write into the live buffer under the lock so a peer resize()+free can't
     // dangle the target mid-copy (UAF); re-resolve + clamp to the live length.
     {
-        const buf = o.typedArray().?.buffer.arrayBuffer().?;
+        const live_o2 = roots.slot(0).*.asObj();
+        const buf = live_o2.typedArray().?.buffer.arrayBuffer().?;
         const locked = buf.needsElementLock();
         if (locked) buf.lockBuffer();
         defer if (locked) buf.unlockBuffer();
-        if (uint8ArrayBytes(o)) |target| {
+        if (uint8ArrayBytes(live_o2)) |target| {
             const n = @min(r.bytes.len, target.len);
             value.writeArrayBufferBytes(buf, target, 0, r.bytes[0..n]);
         }
@@ -33974,10 +35479,14 @@ fn arrayBufferConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) v
     // CreateByteDataBlock — so a throwing `newTarget.prototype` getter wins over
     // the length RangeError.
     const proto = try self.protoFromCtor("ArrayBuffer");
+    var proto_root: OperandFrame(1) = .{};
+    proto_root.enter(self);
+    defer proto_root.leave(self);
+    proto_root.slot(0).* = if (proto) |pr| Value.obj(pr) else Value.undef();
     if (len > 0x7fffffff) return self.throwError("RangeError", "Invalid ArrayBuffer length");
     const o = try self.makeArrayBuffer(@intCast(len));
     o.arrayBuffer().?.max_byte_length = max;
-    if (proto) |pr| o.setProtoAtomic(pr);
+    if (proto != null) o.setProtoAtomic(proto_root.slot(0).*.asObj());
     return Value.obj(o);
 }
 
@@ -34008,13 +35517,24 @@ fn arrayBufferGetter(comptime which: enum { byte_length, max_byte_length, resiza
 fn arrayBufferTransferToImmutableFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().arrayBuffer() == null) return self.throwError("TypeError", "Receiver must be ArrayBuffer");
-    const ab = this.asObj().arrayBuffer().?;
-    if (ab.is_shared) return self.throwError("TypeError", "transferToImmutable cannot be called on a SharedArrayBuffer");
-    if (ab.is_wasm_memory) return self.throwError("TypeError", "WebAssembly.Memory buffers cannot be transferred");
-    const new_len: usize = if (args.len > 0 and !args[0].isUndefined()) @intCast(try toIndexArg(self, args[0], "newLength")) else ab.bytes().len;
-    if (ab.isDetached()) return self.throwError("TypeError", "Receiver is detached");
-    if (ab.immutable) return self.throwError("TypeError", "ArrayBuffer is already immutable");
-    const out = try self.makeArrayBuffer(new_len); // alloc before the lock (may GC)
+    if (this.asObj().arrayBuffer().?.is_shared) return self.throwError("TypeError", "transferToImmutable cannot be called on a SharedArrayBuffer");
+    if (this.asObj().arrayBuffer().?.is_wasm_memory) return self.throwError("TypeError", "WebAssembly.Memory buffers cannot be transferred");
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    const new_len_u64: u64 = if (args.len > 0 and !args[0].isUndefined())
+        try toIndexArg(self, args[0], "newLength")
+    else
+        roots.slot(0).*.asObj().arrayBuffer().?.bytes().len;
+    const ab0 = roots.slot(0).*.asObj().arrayBuffer().?;
+    if (ab0.isDetached()) return self.throwError("TypeError", "Receiver is detached");
+    if (ab0.immutable) return self.throwError("TypeError", "ArrayBuffer is already immutable");
+    if (new_len_u64 > 0x7fffffff) return self.throwError("RangeError", "Invalid ArrayBuffer length");
+    const new_len: usize = @intCast(new_len_u64);
+    roots.slot(1).* = Value.obj(try self.makeArrayBuffer(new_len)); // alloc before the lock (may GC)
+    const ab = roots.slot(0).*.asObj().arrayBuffer().?;
+    const out = roots.slot(1).*.asObj();
     // Serialize bytes-copy + detach against a peer's Atomics (see transfer).
     ab.lockBuffer();
     const was_detached = ab.isDetached();
@@ -34026,7 +35546,7 @@ fn arrayBufferTransferToImmutableFn(ctx: *anyopaque, this: Value, args: []const 
     }
     ab.unlockBuffer();
     if (was_detached) return self.throwError("TypeError", "Receiver is detached");
-    return Value.obj(out);
+    return roots.slot(1).*;
 }
 
 /// `ArrayBuffer.prototype.sliceToImmutable([start[, end]])` — like `slice`, but
@@ -34034,16 +35554,23 @@ fn arrayBufferTransferToImmutableFn(ctx: *anyopaque, this: Value, args: []const 
 fn arrayBufferSliceToImmutableFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().arrayBuffer() == null) return self.throwError("TypeError", "Receiver must be ArrayBuffer");
-    const ab = this.asObj().arrayBuffer().?;
-    if (ab.is_shared) return self.throwError("TypeError", "sliceToImmutable cannot be called on a SharedArrayBuffer");
-    if (ab.isDetached()) return self.throwError("TypeError", "Receiver is detached");
-    const blen = ab.bytes().len;
+    if (this.asObj().arrayBuffer().?.is_shared) return self.throwError("TypeError", "sliceToImmutable cannot be called on a SharedArrayBuffer");
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
+    const ab0 = roots.slot(0).*.asObj().arrayBuffer().?;
+    if (ab0.isDetached()) return self.throwError("TypeError", "Receiver is detached");
+    const blen = ab0.bytes().len;
     const start = try relIndex(self, if (args.len > 0) args[0] else Value.undef(), blen, 0);
-    const end = try relIndex(self, if (args.len > 1) args[1] else Value.undef(), blen, @floatFromInt(blen));
+    const end = try relIndex(self, roots.slot(1).*, blen, @floatFromInt(blen));
     const count = if (end > start) end - start else 0;
-    if (ab.isDetached()) return self.throwError("TypeError", "Receiver is detached");
-    const out = try self.makeArrayBuffer(count);
+    if (roots.slot(0).*.asObj().arrayBuffer().?.isDetached()) return self.throwError("TypeError", "Receiver is detached");
+    roots.slot(2).* = Value.obj(try self.makeArrayBuffer(count));
     {
+        const ab = roots.slot(0).*.asObj().arrayBuffer().?;
+        const out = roots.slot(2).*.asObj();
         // `sliceToImmutable` leaves the source buffer live, so a no-GIL peer can
         // resize()+free its backing while this bulk copy is in flight. Re-check
         // the resolved range and copy through the same locked slice, mirroring
@@ -34054,10 +35581,10 @@ fn arrayBufferSliceToImmutableFn(ctx: *anyopaque, this: Value, args: []const Val
         if (ab.isDetached()) return self.throwError("TypeError", "Receiver is detached");
         const src = ab.bytes();
         if (src.len < end) return self.throwError("RangeError", "ArrayBuffer shrank below resolved slice end");
-        @memcpy(out.arrayBuffer().?.bytes()[0..count], src[start .. start + count]);
+        if (count > 0) @memcpy(out.arrayBuffer().?.bytes()[0..count], src[start .. start + count]);
     }
-    out.arrayBuffer().?.immutable = true;
-    return Value.obj(out);
+    roots.slot(2).*.asObj().arrayBuffer().?.immutable = true;
+    return roots.slot(2).*;
 }
 
 /// `ArrayBuffer.prototype.resize(newByteLength)` — grow/shrink a resizable buffer.
@@ -34105,13 +35632,30 @@ fn arrayBufferTransferFn(comptime fixed: bool) value.NativeFn {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             if (!this.isObject() or this.asObj().arrayBuffer() == null) return self.throwError("TypeError", "Receiver must be ArrayBuffer");
-            const ab = this.asObj().arrayBuffer().?;
-            if (ab.is_shared) return self.throwError("TypeError", "ArrayBuffer.prototype.transfer called on a SharedArrayBuffer");
-            if (ab.is_wasm_memory) return self.throwError("TypeError", "WebAssembly.Memory buffers cannot be transferred");
-            const new_len: usize = if (args.len > 0 and !args[0].isUndefined()) @intCast(try toIndexArg(self, args[0], "newLength")) else ab.bytes().len;
-            if (ab.isDetached()) return self.throwError("TypeError", "Receiver is detached");
-            if (ab.immutable) return self.throwError("TypeError", "an immutable ArrayBuffer cannot be transferred");
-            const out = try self.makeArrayBuffer(new_len); // alloc before the lock (may GC)
+            if (this.asObj().arrayBuffer().?.is_shared) return self.throwError("TypeError", "ArrayBuffer.prototype.transfer called on a SharedArrayBuffer");
+            if (this.asObj().arrayBuffer().?.is_wasm_memory) return self.throwError("TypeError", "WebAssembly.Memory buffers cannot be transferred");
+            var roots: OperandFrame(2) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = this;
+            const new_len_u64: u64 = if (args.len > 0 and !args[0].isUndefined())
+                try toIndexArg(self, args[0], "newLength")
+            else
+                roots.slot(0).*.asObj().arrayBuffer().?.bytes().len;
+            const ab0 = roots.slot(0).*.asObj().arrayBuffer().?;
+            if (ab0.isDetached()) return self.throwError("TypeError", "Receiver is detached");
+            if (ab0.immutable) return self.throwError("TypeError", "an immutable ArrayBuffer cannot be transferred");
+            if (!fixed) {
+                if (ab0.max_byte_length) |max_len| {
+                    if (new_len_u64 > max_len)
+                        return self.throwError("RangeError", "ArrayBuffer transfer newLength exceeds maxByteLength");
+                }
+            }
+            if (new_len_u64 > 0x7fffffff) return self.throwError("RangeError", "Invalid ArrayBuffer length");
+            const new_len: usize = @intCast(new_len_u64);
+            roots.slot(1).* = Value.obj(try self.makeArrayBuffer(new_len)); // alloc before the lock (may GC)
+            const ab = roots.slot(0).*.asObj().arrayBuffer().?;
+            const out = roots.slot(1).*.asObj();
             // Serialize the bytes copy + detach against a peer's Atomics on this
             // buffer (which take `lockBuffer`) under `parallel_js`. Detach does not
             // free `local_data` (GC owns it), so this is a data-race fix, not a
@@ -34127,7 +35671,7 @@ fn arrayBufferTransferFn(comptime fixed: bool) value.NativeFn {
             }
             ab.unlockBuffer();
             if (was_detached) return self.throwError("TypeError", "Receiver is detached");
-            return Value.obj(out);
+            return roots.slot(1).*;
         }
     }.call;
 }
@@ -34713,7 +36257,10 @@ fn canonExtBody(a: std.mem.Allocator, sing: u8, subs: [][]const u8) ?[]const u8 
                 return std.mem.lessThan(u8, x.key, y.key);
             }
         }.lt);
+        var prev_attr: ?[]const u8 = null;
         for (attrs.items) |at| {
+            if (prev_attr) |pa| if (std.mem.eql(u8, pa, at)) continue;
+            prev_attr = at;
             if (b.items.len > 0) b.append(a, '-') catch return null;
             b.appendSlice(a, at) catch return null;
         }
@@ -35248,7 +36795,8 @@ fn intlLocaleConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) va
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Constructor Intl.Locale requires 'new'");
     const tagv = if (args.len > 0) args[0] else Value.undef();
-    if (!tagv.isString() and !tagv.isObject()) return self.throwError("TypeError", "First argument to Intl.Locale must be a string or an object");
+    const is_real_obj = tagv.isObject() and !tagv.asObj().is_symbol and !tagv.asObj().is_bigint;
+    if (!tagv.isString() and !is_real_obj) return self.throwError("TypeError", "First argument to Intl.Locale must be a string or an object");
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const a = scratch.allocator();
@@ -35258,31 +36806,34 @@ fn intlLocaleConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) va
     // Apply the options bag (ApplyOptionsToTag + per-keyword -u- options).
     const optsv = if (args.len > 1) args[1] else Value.undef();
     if (!optsv.isUndefined()) {
-        const opts = Value.obj(try self.toObject(optsv));
+        const opts_val = Value.obj(try self.toObject(optsv));
+        const opts_root = try self.pushTempRoot(opts_val);
+        defer self.restoreTempRoots(opts_root);
         // ApplyOptionsToTag reads language, script, region, variants in order.
-        const language = try localeStringOption(self, a, opts, "language", .language, &.{});
-        const script = try localeStringOption(self, a, opts, "script", .script, &.{});
-        const region = try localeStringOption(self, a, opts, "region", .region, &.{});
-        const variants_opt = try localeStringOption(self, a, opts, "variants", .variants, &.{});
+        const language = try localeStringOption(self, a, self.tempRoot(opts_root, opts_val), "language", .language, &.{});
+        const script = try localeStringOption(self, a, self.tempRoot(opts_root, opts_val), "script", .script, &.{});
+        const region = try localeStringOption(self, a, self.tempRoot(opts_root, opts_val), "region", .region, &.{});
+        const variants_opt = try localeStringOption(self, a, self.tempRoot(opts_root, opts_val), "variants", .variants, &.{});
         // -u- keyword options.
-        const ca = try localeStringOption(self, a, opts, "calendar", .type, &.{});
-        const co = try localeStringOption(self, a, opts, "collation", .type, &.{});
-        const hc = try localeStringOption(self, a, opts, "hourCycle", .set, &.{ "h11", "h12", "h23", "h24" });
-        const kf = try localeStringOption(self, a, opts, "caseFirst", .set, &.{ "upper", "lower", "false" });
+        const ca = try localeStringOption(self, a, self.tempRoot(opts_root, opts_val), "calendar", .type, &.{});
+        const co = try localeStringOption(self, a, self.tempRoot(opts_root, opts_val), "collation", .type, &.{});
+        const hc = try localeStringOption(self, a, self.tempRoot(opts_root, opts_val), "hourCycle", .set, &.{ "h11", "h12", "h23", "h24" });
+        const kf = try localeStringOption(self, a, self.tempRoot(opts_root, opts_val), "caseFirst", .set, &.{ "upper", "lower", "false" });
         // numeric is read before numberingSystem (GetOption order).
-        const numeric_v = try self.getProperty(opts, "numeric");
+        const numeric_v = try self.getProperty(self.tempRoot(opts_root, opts_val), "numeric");
         const kn: ?[]const u8 = if (numeric_v.isUndefined()) null else if (numeric_v.toBoolean()) "true" else "false";
-        const nu = try localeStringOption(self, a, opts, "numberingSystem", .type, &.{});
+        const nu = try localeStringOption(self, a, self.tempRoot(opts_root, opts_val), "numberingSystem", .type, &.{});
         // firstDayOfWeek → -u-fw- (numeric weekday mapped, then validated as a type).
-        const fw_v = try self.getProperty(opts, "firstDayOfWeek");
+        const fw_v = try self.getProperty(self.tempRoot(opts_root, opts_val), "firstDayOfWeek");
         const fw: ?[]const u8 = if (fw_v.isUndefined()) null else blk: {
             const mapped = weekdayToString(try self.toStringV(fw_v));
             if (!localeSubtagValid(.type, mapped)) return self.throwError("RangeError", "invalid firstDayOfWeek");
             break :blk try a.dupe(u8, mapped);
         };
 
-        // Rebuild: base subtags (with overrides), then sorted -u- keywords. The
-        // base is the language-id up to the first singleton subtag.
+        // Rebuild: base subtags (with overrides), preserving all non-`-u-`
+        // extensions (`-t-`, `-x-`, etc.), all `-u-` attributes, and all
+        // non-overridden `-u-` keywords.
         var base_end: usize = canon.len;
         {
             var sb = std.mem.splitScalar(u8, canon, '-');
@@ -35335,29 +36886,99 @@ fn intlLocaleConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) va
             try buf.append(a, '-');
             try buf.appendSlice(a, use_variants);
         }
-        // Merge -u- keywords (option overrides input tag), emit in key order.
-        const keys = [_]struct { k: []const u8, v: ?[]const u8 }{
+
+        const overrides = [_]struct { k: []const u8, v: ?[]const u8 }{
             .{ .k = "ca", .v = ca }, .{ .k = "co", .v = co }, .{ .k = "fw", .v = fw },
             .{ .k = "hc", .v = hc }, .{ .k = "kf", .v = kf }, .{ .k = "kn", .v = kn },
             .{ .k = "nu", .v = nu },
         };
+        var other_exts: std.ArrayListUnmanaged(u8) = .empty;
+        var private_ext: []const u8 = "";
         var u_buf: std.ArrayListUnmanaged(u8) = .empty;
-        for (keys) |kv| {
-            const val: ?[]const u8 = if (kv.v) |v| v else localeUValue(canon, kv.k);
-            if (val) |v| {
+        if (base_end < canon.len) {
+            // Walk singleton sections in `canon[base_end + 1 ..]`.
+            const ext_tail = canon[base_end + 1 ..];
+            var parts: std.ArrayListUnmanaged([]const u8) = .empty;
+            var pit = std.mem.splitScalar(u8, ext_tail, '-');
+            while (pit.next()) |p| try parts.append(a, p);
+            var idx: usize = 0;
+            while (idx < parts.items.len) {
+                const sing = parts.items[idx];
+                if (sing.len != 1) {
+                    idx += 1;
+                    continue;
+                }
+                if (sing[0] == 'x') {
+                    // Private-use extension runs to the end of the tag.
+                    var xbuf: std.ArrayListUnmanaged(u8) = .empty;
+                    for (parts.items[idx..]) |p| {
+                        try xbuf.append(a, '-');
+                        try xbuf.appendSlice(a, p);
+                    }
+                    private_ext = xbuf.items;
+                    break;
+                }
+                const sec_start = idx;
+                idx += 1;
+                while (idx < parts.items.len and parts.items[idx].len != 1) : (idx += 1) {}
+                const body = parts.items[sec_start + 1 .. idx];
+                if (sing[0] == 'u') {
+                    // Preserve leading attributes (subtags with len != 2 before first 2-char key).
+                    var ui: usize = 0;
+                    while (ui < body.len and body[ui].len != 2) : (ui += 1) {
+                        try u_buf.append(a, '-');
+                        try u_buf.appendSlice(a, body[ui]);
+                    }
+                    // Preserve all `-u-` keywords not overridden by `options`.
+                    while (ui < body.len) {
+                        const key = body[ui];
+                        ui += 1;
+                        const val_start = ui;
+                        while (ui < body.len and body[ui].len != 2) : (ui += 1) {}
+                        var overridden = false;
+                        for (overrides) |ov| {
+                            if (ov.v != null and std.mem.eql(u8, ov.k, key)) {
+                                overridden = true;
+                                break;
+                            }
+                        }
+                        if (!overridden) {
+                            try u_buf.append(a, '-');
+                            try u_buf.appendSlice(a, key);
+                            for (body[val_start..ui]) |vp| {
+                                try u_buf.append(a, '-');
+                                try u_buf.appendSlice(a, vp);
+                            }
+                        }
+                    }
+                } else {
+                    try other_exts.append(a, '-');
+                    try other_exts.appendSlice(a, sing);
+                    for (body) |p| {
+                        try other_exts.append(a, '-');
+                        try other_exts.appendSlice(a, p);
+                    }
+                }
+            }
+        }
+        // Append option-provided `-u-` overrides (canonicalizeLocaleTagForIntl
+        // sorts extensions/keywords and drops "true" values).
+        for (overrides) |kv| {
+            if (kv.v) |v| {
                 try u_buf.append(a, '-');
                 try u_buf.appendSlice(a, kv.k);
-                // "kn" with value "true" serializes as a bare "-u-kn".
                 if (!(std.mem.eql(u8, kv.k, "kn") and std.mem.eql(u8, v, "true")) and v.len > 0) {
                     try u_buf.append(a, '-');
                     try u_buf.appendSlice(a, v);
                 }
             }
         }
+        if (other_exts.items.len > 0) try buf.appendSlice(a, other_exts.items);
         if (u_buf.items.len > 0) {
             try buf.appendSlice(a, "-u");
             try buf.appendSlice(a, u_buf.items);
         }
+        if (private_ext.len > 0) try buf.appendSlice(a, private_ext);
         canon = try canonicalizeLocaleTagForIntl(self, a, buf.items);
     }
 
@@ -35445,7 +37066,11 @@ fn intlLocaleTransformFn(comptime kind: enum { max, min }) value.NativeFn {
             try buf.appendSlice(a, tail);
             const canon = try canonicalizeLocaleTagForIntl(self, a, buf.items);
             const o = (try self.newObject()).asObj();
-            o.setProtoAtomic(this.asObj().proto);
+            // ECMA-402 14.3.3/14.3.4: construct a new %Intl.Locale% instance
+            // with %Intl.Locale.prototype% (not `this`'s subclass prototype).
+            if (self.env.get("\x00IntlLocaleProto")) |lp| if (lp.isObject()) {
+                o.setProtoAtomic(lp.asObj());
+            };
             try installIntlLocaleData(self, o, canon);
             return Value.obj(o);
         }
@@ -36339,6 +37964,7 @@ fn nfProcessOptions(self: *Interpreter, raw_in: Value) EvalError!*value.Object {
     try H.num(self, self.tempRoot(raw_root, raw_value), ro, "minimumSignificantDigits", 1, 21);
     try H.num(self, self.tempRoot(raw_root, raw_value), ro, "maximumSignificantDigits", 1, 21);
     const riv = try self.getProperty(self.tempRoot(raw_root, raw_value), "roundingIncrement");
+    var ri_num: f64 = 1;
     if (!riv.isUndefined()) {
         // The exact value (not truncated) must be one of the sanctioned
         // increments, so 5000.1 is rejected even though trunc(5000.1)=5000.
@@ -36350,35 +37976,40 @@ fn nfProcessOptions(self: *Interpreter, raw_in: Value) EvalError!*value.Object {
             ok = true;
         };
         if (!ok) return self.throwError("RangeError", "invalid roundingIncrement");
+        ri_num = n;
+        try ro.set("roundingIncrement", Value.num(n));
+    }
+    // Read roundingMode, roundingPriority, and trailingZeroDisplay ONCE in
+    // ECMA-402 SetNumberFormatDigitOptions order before validating interactions.
+    _ = try H.str(self, self.tempRoot(raw_root, raw_value), ro, "roundingMode", &.{ "ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven" });
+    const rp_str = (try H.str(self, self.tempRoot(raw_root, raw_value), ro, "roundingPriority", &.{ "auto", "morePrecision", "lessPrecision" })) orelse "auto";
+    _ = try H.str(self, self.tempRoot(raw_root, raw_value), ro, "trailingZeroDisplay", &.{ "auto", "stripIfInteger" });
+    // Validate explicit min <= max for fraction & significant digits.
+    {
+        const mnf = ro.value().asObj().getOwn("minimumFractionDigits");
+        const mxf = ro.value().asObj().getOwn("maximumFractionDigits");
+        if (mnf != null and mxf != null and mnf.?.asNum() > mxf.?.asNum())
+            return self.throwError("RangeError", "minimumFractionDigits is greater than maximumFractionDigits");
+        const mns = ro.value().asObj().getOwn("minimumSignificantDigits");
+        const mxs = ro.value().asObj().getOwn("maximumSignificantDigits");
+        if (mns != null and mxs != null and mns.?.asNum() > mxs.?.asNum())
+            return self.throwError("RangeError", "minimumSignificantDigits is greater than maximumSignificantDigits");
         // A roundingIncrement other than 1 requires roundingType "fractionDigits":
         // significant digits or a non-auto roundingPriority is a TypeError, and the
         // resolved min/max fraction digits must be equal (RangeError otherwise).
-        if (n != 1) {
-            const has_sd = ro.value().asObj().getOwn("minimumSignificantDigits") != null or ro.value().asObj().getOwn("maximumSignificantDigits") != null;
+        if (ri_num != 1) {
+            const has_sd = mns != null or mxs != null;
             if (has_sd) return self.throwError("TypeError", "roundingIncrement is incompatible with significant-digits options");
-            const has_fd = ro.value().asObj().getOwn("minimumFractionDigits") != null or ro.value().asObj().getOwn("maximumFractionDigits") != null;
-            const rp = try self.getProperty(self.tempRoot(raw_root, raw_value), "roundingPriority");
-            if (!rp.isUndefined()) {
-                var rps_root: OperandFrame(1) = .{};
-                rps_root.enter(self);
-                defer rps_root.leave(self);
-                const rps = try self.toStringWtf8Rooted(rp, rps_root.slot(0));
-                if (std.mem.eql(u8, rps, "morePrecision") or std.mem.eql(u8, rps, "lessPrecision"))
-                    return self.throwError("TypeError", "roundingIncrement is incompatible with roundingPriority");
-            }
+            if (!std.mem.eql(u8, rp_str, "auto"))
+                return self.throwError("TypeError", "roundingIncrement is incompatible with roundingPriority");
+            const has_fd = mnf != null or mxf != null;
             const resolved_notation = ro.value().asObj().getOwn("notation") orelse Value.str("standard");
             if (!has_fd and resolved_notation.isString() and std.mem.eql(u8, resolved_notation.asStr(), "compact"))
                 return self.throwError("TypeError", "roundingIncrement is incompatible with compact default precision");
-            const mnf = ro.value().asObj().getOwn("minimumFractionDigits");
-            const mxf = ro.value().asObj().getOwn("maximumFractionDigits");
             if (mnf != null and mxf != null and mnf.?.asNum() != mxf.?.asNum())
                 return self.throwError("RangeError", "roundingIncrement requires equal min/max fraction digits");
         }
-        try ro.set("roundingIncrement", Value.num(n));
     }
-    _ = try H.str(self, self.tempRoot(raw_root, raw_value), ro, "roundingMode", &.{ "ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven" });
-    _ = try H.str(self, self.tempRoot(raw_root, raw_value), ro, "roundingPriority", &.{ "auto", "morePrecision", "lessPrecision" });
-    _ = try H.str(self, self.tempRoot(raw_root, raw_value), ro, "trailingZeroDisplay", &.{ "auto", "stripIfInteger" });
     _ = try H.str(self, self.tempRoot(raw_root, raw_value), ro, "compactDisplay", &.{ "short", "long" });
     // GetBooleanOrStringNumberFormatOption: true -> "always"; a falsy value ->
     // false; otherwise a string in {min2,auto,always} is kept, any other string
@@ -36421,7 +38052,6 @@ fn nfStaticOptionName(name: []const u8) []const u8 {
 }
 
 fn nfResolvedData(self: *Interpreter, scratch_alloc: std.mem.Allocator, locale: []const u8, ro: *value.Object) EvalError!value.IntlNumberFormatData {
-    _ = self;
     const str = struct {
         fn get(opts: *value.Object, key: []const u8, fallback: []const u8) []const u8 {
             const v = opts.getOwn(key) orelse return fallback;
@@ -36467,22 +38097,39 @@ fn nfResolvedData(self: *Interpreter, scratch_alloc: std.mem.Allocator, locale: 
         }
     }
     if (num(ro, "minimumIntegerDigits")) |n| data.minimum_integer_digits = @intFromFloat(n);
-    if (num(ro, "minimumFractionDigits")) |n| {
+    const min_frac_opt = num(ro, "minimumFractionDigits");
+    const max_frac_opt = num(ro, "maximumFractionDigits");
+    if (min_frac_opt != null and max_frac_opt != null) {
+        const mn: u8 = @intFromFloat(min_frac_opt.?);
+        const mx: u8 = @intFromFloat(max_frac_opt.?);
+        if (mn > mx) return self.throwError("RangeError", "minimumFractionDigits is greater than maximumFractionDigits");
+        data.minimum_fraction_digits = mn;
+        data.maximum_fraction_digits = mx;
+        data.fraction_digits_explicit = true;
+    } else if (min_frac_opt) |n| {
         data.minimum_fraction_digits = @intFromFloat(n);
         if (data.maximum_fraction_digits < data.minimum_fraction_digits) data.maximum_fraction_digits = data.minimum_fraction_digits;
         data.fraction_digits_explicit = true;
-    }
-    if (num(ro, "maximumFractionDigits")) |n| {
+    } else if (max_frac_opt) |n| {
         data.maximum_fraction_digits = @intFromFloat(n);
         if (data.maximum_fraction_digits < data.minimum_fraction_digits) data.minimum_fraction_digits = data.maximum_fraction_digits;
         data.fraction_digits_explicit = true;
     }
-    if (num(ro, "minimumSignificantDigits")) |n| data.minimum_significant_digits = @intFromFloat(n);
-    if (num(ro, "maximumSignificantDigits")) |n| {
-        const maximum: u8 = @intFromFloat(n);
-        data.maximum_significant_digits = @max(maximum, data.minimum_significant_digits orelse 1);
+    const min_sig_opt = num(ro, "minimumSignificantDigits");
+    const max_sig_opt = num(ro, "maximumSignificantDigits");
+    if (min_sig_opt != null and max_sig_opt != null) {
+        const mn: u8 = @intFromFloat(min_sig_opt.?);
+        const mx: u8 = @intFromFloat(max_sig_opt.?);
+        if (mn > mx) return self.throwError("RangeError", "minimumSignificantDigits is greater than maximumSignificantDigits");
+        data.minimum_significant_digits = mn;
+        data.maximum_significant_digits = mx;
+    } else if (min_sig_opt) |n| {
+        data.minimum_significant_digits = @intFromFloat(n);
+        data.maximum_significant_digits = 21;
+    } else if (max_sig_opt) |n| {
+        data.minimum_significant_digits = 1;
+        data.maximum_significant_digits = @intFromFloat(n);
     }
-    if (data.minimum_significant_digits != null and data.maximum_significant_digits == null) data.maximum_significant_digits = 21;
     // SetNumberFormatDigitOptions steps 21-26: non-auto priority compares both
     // precision families, supplying 1..21 significant defaults when absent.
     if (!std.mem.eql(u8, data.rounding_priority, "auto") and data.maximum_significant_digits == null) {
@@ -36568,7 +38215,9 @@ fn prProcessOptions(self: *Interpreter, raw: Value) EvalError!*value.Object {
     defer self.restoreTempRoots(record_root);
     const ro = Interpreter.RootedObject{ .interpreter = self, .root = record_root, .object = record };
     if (raw.isUndefined()) return ro.value().asObj();
-    if (!raw.isObject()) return self.throwError("TypeError", "options must be an object");
+    if (!(raw.isObject() and !raw.asObj().is_symbol and !raw.asObj().is_bigint)) return self.throwError("TypeError", "options must be an object");
+    const raw_root = try self.pushTempRoot(raw);
+    defer self.restoreTempRoots(raw_root);
     const H = struct {
         fn str(s: *Interpreter, opts: Value, dst: Interpreter.RootedObject, name: []const u8, allowed: []const []const u8) EvalError!?[]const u8 {
             const v = try s.getProperty(opts, name);
@@ -36591,16 +38240,17 @@ fn prProcessOptions(self: *Interpreter, raw: Value) EvalError!*value.Object {
             try dst.set(name, Value.num(n));
         }
     };
-    _ = try H.str(self, raw, ro, "localeMatcher", &.{ "lookup", "best fit" }); // validate, then discard
-    _ = try H.str(self, raw, ro, "type", &.{ "cardinal", "ordinal" });
-    _ = try H.str(self, raw, ro, "notation", &.{ "standard", "scientific", "engineering", "compact" });
-    _ = try H.str(self, raw, ro, "compactDisplay", &.{ "short", "long" });
-    try H.num(self, raw, ro, "minimumIntegerDigits", 1, 21);
-    try H.num(self, raw, ro, "minimumFractionDigits", 0, 100);
-    try H.num(self, raw, ro, "maximumFractionDigits", 0, 100);
-    try H.num(self, raw, ro, "minimumSignificantDigits", 1, 21);
-    try H.num(self, raw, ro, "maximumSignificantDigits", 1, 21);
-    const riv = try self.getProperty(raw, "roundingIncrement");
+    _ = try H.str(self, self.tempRoot(raw_root, raw), ro, "localeMatcher", &.{ "lookup", "best fit" }); // validate, then discard
+    _ = try H.str(self, self.tempRoot(raw_root, raw), ro, "type", &.{ "cardinal", "ordinal" });
+    _ = try H.str(self, self.tempRoot(raw_root, raw), ro, "notation", &.{ "standard", "scientific", "engineering", "compact" });
+    _ = try H.str(self, self.tempRoot(raw_root, raw), ro, "compactDisplay", &.{ "short", "long" });
+    try H.num(self, self.tempRoot(raw_root, raw), ro, "minimumIntegerDigits", 1, 21);
+    try H.num(self, self.tempRoot(raw_root, raw), ro, "minimumFractionDigits", 0, 100);
+    try H.num(self, self.tempRoot(raw_root, raw), ro, "maximumFractionDigits", 0, 100);
+    try H.num(self, self.tempRoot(raw_root, raw), ro, "minimumSignificantDigits", 1, 21);
+    try H.num(self, self.tempRoot(raw_root, raw), ro, "maximumSignificantDigits", 1, 21);
+    const riv = try self.getProperty(self.tempRoot(raw_root, raw), "roundingIncrement");
+    var ri_num: f64 = 1;
     if (!riv.isUndefined()) {
         // The exact value (not truncated) must be one of the sanctioned
         // increments, so 5000.1 is rejected even though trunc(5000.1)=5000.
@@ -36612,32 +38262,32 @@ fn prProcessOptions(self: *Interpreter, raw: Value) EvalError!*value.Object {
             ok = true;
         };
         if (!ok) return self.throwError("RangeError", "invalid roundingIncrement");
-        // A roundingIncrement other than 1 requires roundingType "fractionDigits":
-        // significant digits or a non-auto roundingPriority is a TypeError, and the
-        // resolved min/max fraction digits must be equal (RangeError otherwise).
-        if (n != 1) {
-            const has_sd = !(try self.getProperty(raw, "minimumSignificantDigits")).isUndefined() or
-                !(try self.getProperty(raw, "maximumSignificantDigits")).isUndefined();
-            if (has_sd) return self.throwError("TypeError", "roundingIncrement is incompatible with significant-digits options");
-            const rp = try self.getProperty(raw, "roundingPriority");
-            if (!rp.isUndefined()) {
-                var rps_root: OperandFrame(1) = .{};
-                rps_root.enter(self);
-                defer rps_root.leave(self);
-                const rps = try self.toStringWtf8Rooted(rp, rps_root.slot(0));
-                if (std.mem.eql(u8, rps, "morePrecision") or std.mem.eql(u8, rps, "lessPrecision"))
-                    return self.throwError("TypeError", "roundingIncrement is incompatible with roundingPriority");
-            }
-            const mnf = try self.getProperty(raw, "minimumFractionDigits");
-            const mxf = try self.getProperty(raw, "maximumFractionDigits");
-            if (!mnf.isUndefined() and !mxf.isUndefined() and try self.toNumberV(mnf) != try self.toNumberV(mxf))
-                return self.throwError("RangeError", "roundingIncrement requires equal min/max fraction digits");
-        }
+        ri_num = n;
         try ro.set("roundingIncrement", Value.num(n));
     }
-    _ = try H.str(self, raw, ro, "roundingMode", &.{ "ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven" });
-    _ = try H.str(self, raw, ro, "roundingPriority", &.{ "auto", "morePrecision", "lessPrecision" });
-    _ = try H.str(self, raw, ro, "trailingZeroDisplay", &.{ "auto", "stripIfInteger" });
+    // Read roundingMode, roundingPriority, and trailingZeroDisplay ONCE in
+    // ECMA-402 SetNumberFormatDigitOptions order before validating interactions.
+    _ = try H.str(self, self.tempRoot(raw_root, raw), ro, "roundingMode", &.{ "ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven" });
+    const rp_str = (try H.str(self, self.tempRoot(raw_root, raw), ro, "roundingPriority", &.{ "auto", "morePrecision", "lessPrecision" })) orelse "auto";
+    _ = try H.str(self, self.tempRoot(raw_root, raw), ro, "trailingZeroDisplay", &.{ "auto", "stripIfInteger" });
+    {
+        const mnf = ro.value().asObj().getOwn("minimumFractionDigits");
+        const mxf = ro.value().asObj().getOwn("maximumFractionDigits");
+        if (mnf != null and mxf != null and mnf.?.asNum() > mxf.?.asNum())
+            return self.throwError("RangeError", "minimumFractionDigits is greater than maximumFractionDigits");
+        const mns = ro.value().asObj().getOwn("minimumSignificantDigits");
+        const mxs = ro.value().asObj().getOwn("maximumSignificantDigits");
+        if (mns != null and mxs != null and mns.?.asNum() > mxs.?.asNum())
+            return self.throwError("RangeError", "minimumSignificantDigits is greater than maximumSignificantDigits");
+        if (ri_num != 1) {
+            if (mns != null or mxs != null)
+                return self.throwError("TypeError", "roundingIncrement is incompatible with significant-digits options");
+            if (!std.mem.eql(u8, rp_str, "auto"))
+                return self.throwError("TypeError", "roundingIncrement is incompatible with roundingPriority");
+            if (mnf != null and mxf != null and mnf.?.asNum() != mxf.?.asNum())
+                return self.throwError("RangeError", "roundingIncrement requires equal min/max fraction digits");
+        }
+    }
     return ro.value().asObj();
 }
 
@@ -36746,7 +38396,9 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
             // already an instance of the service, the new instance is hung off
             // the receiver via %Intl%.[[FallbackSymbol]] and the receiver is
             // returned (ChainNumberFormat / ChainDateTimeFormat / ChainCollator).
-            var chain_this: ?*value.Object = null;
+            var chain_root: OperandFrame(1) = .{};
+            chain_root.enter(self);
+            defer chain_root.leave(self);
             const instance_obj = blk: {
                 if (self.new_target.isObject()) {
                     // Reading the prototype can run JavaScript; make the
@@ -36772,7 +38424,7 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
                             if (can_chain and this.isObject()) {
                                 var p: ?*value.Object = this.asObj().proto;
                                 while (p) |pp| : (p = pp.protoAtomic()) if (pp == pv.asObj()) {
-                                    chain_this = this.asObj();
+                                    chain_root.slot(0).* = this;
                                     break;
                                 };
                             }
@@ -36849,13 +38501,15 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
             } else if (comptime std.mem.eql(u8, service, "DisplayNames")) {
                 // options is required; `type` is required. Read in spec order.
                 const raw = if (args.len > 1) args[1] else Value.undef();
-                if (!raw.isObject()) return self.throwError("TypeError", "options must be an object");
-                _ = try dtfGetStr(self, raw, "localeMatcher", &.{ "lookup", "best fit" }, "best fit");
-                const style = (try dtfGetStr(self, raw, "style", &.{ "narrow", "short", "long" }, "long")).?;
-                const typ = try dtfGetStr(self, raw, "type", &.{ "language", "region", "script", "currency", "calendar", "dateTimeField" }, null);
+                if (!(raw.isObject() and !raw.asObj().is_symbol and !raw.asObj().is_bigint)) return self.throwError("TypeError", "options must be an object");
+                const raw_root = try self.pushTempRoot(raw);
+                defer self.restoreTempRoots(raw_root);
+                _ = try dtfGetStr(self, self.tempRoot(raw_root, raw), "localeMatcher", &.{ "lookup", "best fit" }, "best fit");
+                const style = (try dtfGetStr(self, self.tempRoot(raw_root, raw), "style", &.{ "narrow", "short", "long" }, "long")).?;
+                const typ = try dtfGetStr(self, self.tempRoot(raw_root, raw), "type", &.{ "language", "region", "script", "currency", "calendar", "dateTimeField" }, null);
                 if (typ == null) return self.throwError("TypeError", "type must not be undefined");
-                const fallback = (try dtfGetStr(self, raw, "fallback", &.{ "code", "none" }, "code")).?;
-                const ld = (try dtfGetStr(self, raw, "languageDisplay", &.{ "dialect", "standard" }, "dialect")).?;
+                const fallback = (try dtfGetStr(self, self.tempRoot(raw_root, raw), "fallback", &.{ "code", "none" }, "code")).?;
+                const ld = (try dtfGetStr(self, self.tempRoot(raw_root, raw), "languageDisplay", &.{ "dialect", "standard" }, "dialect")).?;
                 try installDisplayNamesData(self, self.tempRoot(instance_root, instance).asObj(), resolved, style, typ.?, fallback, ld);
             } else if (comptime std.mem.eql(u8, service, "Segmenter")) {
                 const raw = if (args.len > 1) args[1] else Value.undef();
@@ -36864,8 +38518,10 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
                 if (!raw.isUndefined() and !(raw.isObject() and !raw.asObj().is_symbol and !raw.asObj().is_bigint)) return self.throwError("TypeError", "options must be an object");
                 var granularity: []const u8 = "grapheme";
                 if (raw.isObject()) {
-                    _ = try dtfGetStr(self, raw, "localeMatcher", &.{ "lookup", "best fit" }, "best fit");
-                    granularity = (try dtfGetStr(self, raw, "granularity", &.{ "grapheme", "word", "sentence" }, "grapheme")).?;
+                    const raw_root = try self.pushTempRoot(raw);
+                    defer self.restoreTempRoots(raw_root);
+                    _ = try dtfGetStr(self, self.tempRoot(raw_root, raw), "localeMatcher", &.{ "lookup", "best fit" }, "best fit");
+                    granularity = (try dtfGetStr(self, self.tempRoot(raw_root, raw), "granularity", &.{ "grapheme", "word", "sentence" }, "grapheme")).?;
                 }
                 try installSegmenterData(self, self.tempRoot(instance_root, instance).asObj(), resolved, granularity);
             } else if (comptime std.mem.eql(u8, service, "Collator")) {
@@ -36874,11 +38530,16 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
                 const collator_options_root = try self.pushTempRoot(collator_options);
                 defer self.restoreTempRoots(collator_options_root);
                 const ro = Interpreter.RootedObject{ .interpreter = self, .root = collator_options_root, .object = collator_options };
-                if (raw.isObject()) {
-                    if (try dtfGetStr(self, raw, "usage", &.{ "sort", "search" }, null)) |u| try ro.set("usage", try Value.strAlloc(self.arena, u));
-                    _ = try dtfGetStr(self, raw, "localeMatcher", &.{ "lookup", "best fit" }, "best fit");
+                // ECMA-402 10.1.1 InitializeCollator uses CoerceOptionsToObject:
+                // undefined -> none; null -> TypeError; primitive -> boxed.
+                if (!raw.isUndefined()) {
+                    const opts_val = Value.obj(try self.toObject(raw));
+                    const opts_root = try self.pushTempRoot(opts_val);
+                    defer self.restoreTempRoots(opts_root);
+                    if (try dtfGetStr(self, self.tempRoot(opts_root, opts_val), "usage", &.{ "sort", "search" }, null)) |u| try ro.set("usage", try Value.strAlloc(self.arena, u));
+                    _ = try dtfGetStr(self, self.tempRoot(opts_root, opts_val), "localeMatcher", &.{ "lookup", "best fit" }, "best fit");
                     // collation: a well-formed Unicode collation type, else RangeError.
-                    const cov = try self.getProperty(raw, "collation");
+                    const cov = try self.getProperty(self.tempRoot(opts_root, opts_val), "collation");
                     if (!cov.isUndefined()) {
                         var cstr_root: OperandFrame(1) = .{};
                         cstr_root.enter(self);
@@ -36889,11 +38550,11 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
                         if (!dtfWellFormedType(cstr)) return self.throwError("RangeError", "collation is not a well-formed collation value");
                         try ro.set("collation", try Value.strAlloc(self.arena, cstr));
                     }
-                    const num = try self.getProperty(raw, "numeric");
+                    const num = try self.getProperty(self.tempRoot(opts_root, opts_val), "numeric");
                     if (!num.isUndefined()) try ro.set("numeric", Value.boolVal(num.toBoolean()));
-                    if (try dtfGetStr(self, raw, "caseFirst", &.{ "upper", "lower", "false" }, null)) |cf| try ro.set("caseFirst", try Value.strAlloc(self.arena, cf));
-                    if (try dtfGetStr(self, raw, "sensitivity", &.{ "base", "accent", "case", "variant" }, null)) |se| try ro.set("sensitivity", try Value.strAlloc(self.arena, se));
-                    const ip = try self.getProperty(raw, "ignorePunctuation");
+                    if (try dtfGetStr(self, self.tempRoot(opts_root, opts_val), "caseFirst", &.{ "upper", "lower", "false" }, null)) |cf| try ro.set("caseFirst", try Value.strAlloc(self.arena, cf));
+                    if (try dtfGetStr(self, self.tempRoot(opts_root, opts_val), "sensitivity", &.{ "base", "accent", "case", "variant" }, null)) |se| try ro.set("sensitivity", try Value.strAlloc(self.arena, se));
+                    const ip = try self.getProperty(self.tempRoot(opts_root, opts_val), "ignorePunctuation");
                     if (!ip.isUndefined()) try ro.set("ignorePunctuation", Value.boolVal(ip.toBoolean()));
                 }
                 try installCollatorData(self, self.tempRoot(instance_root, instance).asObj(), resolved, ro.value().asObj());
@@ -36910,18 +38571,23 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
                 defer self.restoreTempRoots(ro_root);
                 try installPluralRulesData(self, self.tempRoot(instance_root, instance).asObj(), resolved, self.tempRoot(ro_root, ro).asObj());
             }
-            if (chain_this) |ct| {
+            if (chain_root.slot(0).*.isObject()) {
                 // DefinePropertyOrThrow(this, [[FallbackSymbol]], { value: o,
                 // writable/enumerable/configurable: false }); return this.
                 if (self.env.get("\x00IntlFallbackSym")) |fs| if (fs.isObject()) {
-                    if (ct.getOwn(fs.asObj().symbolKey()) != null) return self.throwError("TypeError", "Intl." ++ service ++ " already constructed on this object");
+                    const fs_root = try self.pushTempRoot(fs);
+                    defer self.restoreTempRoots(fs_root);
+                    const sym_key = self.tempRoot(fs_root, fs).asObj().symbolKey();
+                    if (chain_root.slot(0).*.asObj().getOwn(sym_key) != null)
+                        return self.throwError("TypeError", "Intl." ++ service ++ " already constructed on this object");
                     // Register the symbol so keyToValue recovers it (with its
                     // description) for getOwnPropertySymbols.
-                    _ = try self.registerSymbol(fs.asObj());
-                    try ct.setOwn(self.arena, self.root_shape, fs.asObj().symbolKey(), self.tempRoot(instance_root, instance));
-                    try ct.setAttr(self.arena, fs.asObj().symbolKey(), .{ .writable = false, .enumerable = false, .configurable = false });
+                    _ = try self.registerSymbol(self.tempRoot(fs_root, fs).asObj());
+                    const sym_key2 = self.tempRoot(fs_root, fs).asObj().symbolKey();
+                    try chain_root.slot(0).*.asObj().setOwn(self.arena, self.root_shape, sym_key2, self.tempRoot(instance_root, instance));
+                    try chain_root.slot(0).*.asObj().setAttr(self.arena, sym_key2, .{ .writable = false, .enumerable = false, .configurable = false });
                 };
-                return Value.obj(ct);
+                return chain_root.slot(0).*;
             }
             return self.tempRoot(instance_root, instance);
         }
@@ -37341,7 +39007,7 @@ fn dtfBuildOutput(self: *Interpreter, this: Value, args: []const Value, output: 
             const raw_ms: f64 = if (is_instant)
                 @as(f64, @floatFromInt(@divFloor(t_obj.?.epoch_ns, 1_000_000)))
             else if (args.len == 0 or args[0].isUndefined())
-                0
+                self.dateNowMilliseconds()
             else
                 try self.toNumberV(args[0]);
             // PartitionDateTimePattern applies TimeClip before converting the
@@ -38575,9 +40241,16 @@ fn installPluralRulesData(self: *Interpreter, formatter: *value.Object, locale: 
             return fallback;
         }
     };
-    const min_fraction: u8 = @intCast(Get.number(record, "minimumFractionDigits", 0));
-    const max_fraction: u8 = @intCast(@max(min_fraction, Get.number(record, "maximumFractionDigits", 3)));
-    const has_significant = record.getOwn("minimumSignificantDigits") != null or record.getOwn("maximumSignificantDigits") != null;
+    const min_frac_own = record.getOwn("minimumFractionDigits");
+    const max_frac_own = record.getOwn("maximumFractionDigits");
+    const frac_explicit = min_frac_own != null or max_frac_own != null;
+    const min_fraction: u8 = if (min_frac_own) |v| (if (v.isNumber()) @intFromFloat(v.asNum()) else 0) else 0;
+    const max_fraction: u8 = if (max_frac_own) |v|
+        (if (v.isNumber()) @intFromFloat(v.asNum()) else 3)
+    else
+        @max(min_fraction, @as(u8, 3));
+    const rounding_priority = value.IntlPluralRulesData.RoundingPriority.fromString(Get.string(record, "roundingPriority", "auto"));
+    const has_significant = record.getOwn("minimumSignificantDigits") != null or record.getOwn("maximumSignificantDigits") != null or rounding_priority != .auto;
     const allocator = try formatter.intlPluralRulesAllocator(self.arena);
     const data = try allocator.create(value.IntlPluralRulesData);
     data.* = .{
@@ -38587,11 +40260,12 @@ fn installPluralRulesData(self: *Interpreter, formatter: *value.Object, locale: 
         .minimum_integer_digits = @intCast(Get.number(record, "minimumIntegerDigits", 1)),
         .minimum_fraction_digits = min_fraction,
         .maximum_fraction_digits = max_fraction,
+        .fraction_digits_explicit = frac_explicit,
         .minimum_significant_digits = if (has_significant) @intCast(Get.number(record, "minimumSignificantDigits", 1)) else null,
         .maximum_significant_digits = if (has_significant) @intCast(Get.number(record, "maximumSignificantDigits", 21)) else null,
         .rounding_increment = Get.number(record, "roundingIncrement", 1),
         .rounding_mode = .fromString(Get.string(record, "roundingMode", "halfExpand")),
-        .rounding_priority = .fromString(Get.string(record, "roundingPriority", "auto")),
+        .rounding_priority = rounding_priority,
         .trailing_zero_display = .fromString(Get.string(record, "trailingZeroDisplay", "auto")),
     };
     var installed = false;
@@ -40561,37 +42235,6 @@ const plural_category_order = [_]PluralCategory{ .zero, .one, .two, .few, .many,
 /// trailing zeros — count/value), w/t (without trailing zeros), e (exponent).
 const PluralOperands = struct { n: f64, i: f64, v: f64, w: f64, f: f64, t: f64, e: f64 };
 
-fn pluralOperands(num: f64, min_frac: usize, max_frac: usize) PluralOperands {
-    const abs = @abs(num);
-    if (!std.math.isFinite(abs)) return .{ .n = abs, .i = abs, .v = 0, .w = 0, .f = 0, .t = 0, .e = 0 };
-    var scale: f64 = 1;
-    for (0..max_frac) |_| scale *= 10;
-    const scaled = @round(abs * scale); // value * 10^maxFrac, rounded
-    const n = if (scale == 0) abs else scaled / scale;
-    const ipart = @floor(n);
-    // Fraction digits (integer 0..scale-1), padded to max_frac.
-    const frac_int: u64 = if (scale == 0) 0 else @intFromFloat(@round((n - ipart) * scale));
-    var fbuf: [20]u8 = undefined;
-    const fs = std.fmt.bufPrint(&fbuf, "{d}", .{frac_int}) catch "0";
-    var digits: [40]u8 = undefined;
-    var dlen: usize = 0;
-    while (dlen + fs.len < max_frac) : (dlen += 1) digits[dlen] = '0'; // left-pad
-    for (fs) |c| {
-        digits[dlen] = c;
-        dlen += 1;
-    }
-    if (max_frac == 0) dlen = 0;
-    // Displayed width: trim trailing zeros down to min_frac.
-    var v = dlen;
-    while (v > min_frac and digits[v - 1] == '0') v -= 1;
-    // Without trailing zeros at all.
-    var w = v;
-    while (w > 0 and digits[w - 1] == '0') w -= 1;
-    const f: f64 = if (v == 0) 0 else @floatFromInt(std.fmt.parseInt(u64, digits[0..v], 10) catch 0);
-    const t: f64 = if (w == 0) 0 else @floatFromInt(std.fmt.parseInt(u64, digits[0..w], 10) catch 0);
-    return .{ .n = n, .i = ipart, .v = @floatFromInt(v), .w = @floatFromInt(w), .f = f, .t = t, .e = 0 };
-}
-
 fn pluralOperandValue(c: u8, ops: PluralOperands) f64 {
     return switch (c) {
         'n' => ops.n,
@@ -40677,33 +42320,87 @@ fn pluralRulesFor(data: *const value.IntlPluralRulesData) []const cldr_plurals.R
     return rules orelse (cldr_plurals.cardinal("en") orelse &.{});
 }
 
-fn pluralFracDigits(data: *const value.IntlPluralRulesData) struct { min: usize, max: usize } {
-    return .{ .min = data.minimum_fraction_digits, .max = data.maximum_fraction_digits };
+fn pluralOperandsForData(num: f64, data: *const value.IntlPluralRulesData) PluralOperands {
+    const absn = @abs(num);
+    if (!std.math.isFinite(absn)) return .{ .n = absn, .i = absn, .v = 0, .w = 0, .f = 0, .t = 0, .e = 0 };
+    const neg = std.math.signbit(num);
+    var exp: i32 = 0;
+    var scaled: f64 = absn;
+    if (absn != 0 and data.notation != .standard) {
+        const oom = orderOfMagnitude(absn);
+        exp = switch (data.notation) {
+            .standard => 0,
+            .scientific => oom,
+            .engineering => @divFloor(oom, 3) * 3,
+            .compact => if (oom >= 3) @divFloor(oom, 3) * 3 else 0,
+        };
+        if (exp != 0) scaled = absn / powi10(exp);
+    }
+    var decimal_scratch: NfDecimalScratch = .{};
+    const min_sig: ?usize = if (data.minimum_significant_digits) |v| v else null;
+    const max_sig: ?usize = if (data.maximum_significant_digits) |v| v else null;
+    const rounded = nfRound(
+        &decimal_scratch,
+        scaled,
+        neg,
+        data.minimum_integer_digits,
+        data.minimum_fraction_digits,
+        data.maximum_fraction_digits,
+        min_sig,
+        max_sig,
+        data.fraction_digits_explicit,
+        data.rounding_priority.string(),
+        data.rounding_increment,
+        data.rounding_mode.string(),
+    );
+    var frac_str = rounded.frac_str;
+    if (data.trailing_zero_display == .strip_if_integer and frac_str.len > 0) {
+        var all_zero = true;
+        for (frac_str) |c| if (c != '0') {
+            all_zero = false;
+            break;
+        };
+        if (all_zero) frac_str = "";
+    }
+    const v_len = frac_str.len;
+    var w_len = v_len;
+    while (w_len > 0 and frac_str[w_len - 1] == '0') w_len -= 1;
+    const i_val = std.fmt.parseFloat(f64, rounded.int_str) catch 0;
+    const f_val: f64 = if (v_len == 0) 0 else std.fmt.parseFloat(f64, frac_str) catch 0;
+    const t_val: f64 = if (w_len == 0) 0 else std.fmt.parseFloat(f64, frac_str[0..w_len]) catch 0;
+    var num_buf: [680]u8 = undefined;
+    var n_val: f64 = i_val;
+    if (v_len > 0 and rounded.int_str.len + 1 + v_len <= num_buf.len) {
+        @memcpy(num_buf[0..rounded.int_str.len], rounded.int_str);
+        num_buf[rounded.int_str.len] = '.';
+        @memcpy(num_buf[rounded.int_str.len + 1 ..][0..v_len], frac_str);
+        n_val = std.fmt.parseFloat(f64, num_buf[0 .. rounded.int_str.len + 1 + v_len]) catch i_val;
+    }
+    return .{
+        .n = n_val,
+        .i = i_val,
+        .v = @floatFromInt(v_len),
+        .w = @floatFromInt(w_len),
+        .f = f_val,
+        .t = t_val,
+        .e = @floatFromInt(exp),
+    };
+}
+
+fn pluralSelectCategory(data: *const value.IntlPluralRulesData, n: f64) PluralCategory {
+    if (std.math.isNan(n)) return .other;
+    return pluralCategory(pluralRulesFor(data), pluralOperandsForData(n, data));
 }
 
 fn intlPluralSelectFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().intlPluralRulesData() == null)
         return self.throwError("TypeError", "Intl.PluralRules.prototype.select on incompatible receiver");
-    const data = this.asObj().intlPluralRulesData().?;
+    const this_root = try self.pushTempRoot(this);
+    defer self.restoreTempRoots(this_root);
     const n = try self.toNumberV(if (args.len > 0) args[0] else Value.undef());
-    if (std.math.isNan(n)) return Value.str("other");
-    const fd = pluralFracDigits(data);
-    var ops = pluralOperands(n, fd.min, fd.max);
-    // The exponent operand (e/c) for scientific/engineering/compact notation.
-    const absn = @abs(n);
-    if (absn != 0 and std.math.isFinite(absn) and data.notation != .standard) {
-        const oom = orderOfMagnitude(absn);
-        ops.e = @floatFromInt(if (data.notation == .scientific)
-            oom
-        else if (data.notation == .engineering)
-            @divFloor(oom, 3) * 3
-        else if (oom >= 3) // compact: a multiple-of-three magnitude >= 1000
-            @divFloor(oom, 3) * 3
-        else
-            @as(i32, 0));
-    }
-    return pluralCategory(pluralRulesFor(data), ops).value();
+    const data = self.tempRoot(this_root, this).asObj().intlPluralRulesData().?;
+    return pluralSelectCategory(data, n).value();
 }
 
 /// One element of a ListFormat result: an "element" (a list item) or a
@@ -41130,22 +42827,23 @@ fn segNext(input: SegmenterInput, pos: usize, gran: SegmenterGranularity) struct
 
 /// Build a segment-data object `{ segment, index, input[, isWordLike] }` (own
 /// properties in that order; isWordLike only for the "word" granularity).
-fn segDataObj(self: *Interpreter, input: SegmenterInput, start: usize, end: usize, gran: SegmenterGranularity, word_like: bool) EvalError!Value {
-    // Each allocation below can collect under heap pressure: read the input
-    // before the first one, and keep the new object and its fresh segment
-    // string rooted.
-    const index = Value.num(@floatFromInt(input.utf16Index(start)));
-    const segment = try input.segmentValue(self.arena, start, end);
-    const segment_root = try self.pushTempRoot(segment);
-    defer self.restoreTempRoots(segment_root);
-    const data = try self.newObject();
-    const data_root = try self.pushTempRoot(data);
-    defer self.restoreTempRoots(data_root);
-    try self.setProp(self.tempRoot(data_root, data).asObj(), "segment", self.tempRoot(segment_root, segment));
-    try self.setProp(self.tempRoot(data_root, data).asObj(), "index", index);
-    try self.setProp(self.tempRoot(data_root, data).asObj(), "input", input.value);
-    if (gran == .word) try self.setProp(self.tempRoot(data_root, data).asObj(), "isWordLike", Value.boolVal(word_like));
-    return self.tempRoot(data_root, data);
+/// `start_units` is passed directly so `containing()` and `%SegmentIterator%`
+/// stay O(N) total instead of rescanning UTF-8 from byte 0 per segment.
+fn segDataObj(self: *Interpreter, input: SegmenterInput, start: usize, end: usize, start_units: usize, gran: SegmenterGranularity, word_like: bool) EvalError!Value {
+    // Keep input.value, segment, and data rooted across every allocation so a
+    // moving GC cannot invalidate any live string or object reference.
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = input.value;
+    const index = Value.num(@floatFromInt(start_units));
+    roots.slot(1).* = try input.segmentValue(self.arena, start, end);
+    roots.slot(2).* = try self.newObject();
+    try self.setProp(roots.slot(2).*.asObj(), "segment", roots.slot(1).*);
+    try self.setProp(roots.slot(2).*.asObj(), "index", index);
+    try self.setProp(roots.slot(2).*.asObj(), "input", roots.slot(0).*);
+    if (gran == .word) try self.setProp(roots.slot(2).*.asObj(), "isWordLike", Value.boolVal(word_like));
+    return roots.slot(2).*;
 }
 
 fn segmenterGranularity(seg_obj: *value.Object) SegmenterGranularity {
@@ -41158,17 +42856,21 @@ fn intlSegmenterSegmentFn(ctx: *anyopaque, this: Value, args: []const Value) val
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().intlSegmenterData() == null)
         return self.throwError("TypeError", "Intl.Segmenter.prototype.segment on incompatible receiver");
-    const input_value = try segmenterToStringValue(self, if (args.len > 0) args[0] else Value.undef());
-    const gran = this.asObj().intlSegmenterData().?.granularity;
-    const o = (try self.newObject()).asObj();
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = try segmenterToStringValue(self, if (args.len > 0) args[0] else Value.undef());
+    const gran = roots.slot(0).*.asObj().intlSegmenterData().?.granularity;
+    roots.slot(2).* = try self.newObject();
     if (self.env.get("\x00SegmentsProto")) |p| if (p.isObject()) {
-        o.setProtoAtomic(p.asObj());
+        roots.slot(2).*.asObj().setProtoAtomic(p.asObj());
     };
-    try self.setProp(o, "\x00segstr", input_value);
-    try o.setAttr(self.arena, "\x00segstr", .{ .writable = false, .enumerable = false, .configurable = false });
-    try self.setProp(o, "\x00gran", gran.value());
-    try o.setAttr(self.arena, "\x00gran", .{ .writable = false, .enumerable = false, .configurable = false });
-    return Value.obj(o);
+    try self.setProp(roots.slot(2).*.asObj(), "\x00segstr", roots.slot(1).*);
+    try roots.slot(2).*.asObj().setAttr(self.arena, "\x00segstr", .{ .writable = false, .enumerable = false, .configurable = false });
+    try self.setProp(roots.slot(2).*.asObj(), "\x00gran", gran.value());
+    try roots.slot(2).*.asObj().setAttr(self.arena, "\x00gran", .{ .writable = false, .enumerable = false, .configurable = false });
+    return roots.slot(2).*;
 }
 
 fn segmentsBrandOk(this: Value) bool {
@@ -41179,19 +42881,24 @@ fn segmentsBrandOk(this: Value) bool {
 fn intlSegmentsContainingFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!segmentsBrandOk(this)) return self.throwError("TypeError", "Segments.prototype.containing on incompatible receiver");
-    const input = try SegmenterInput.fromValue(self, this.asObj().getOwn("\x00segstr").?);
-    const gran = segmenterGranularity(this.asObj());
+    const this_root = try self.pushTempRoot(this);
+    defer self.restoreTempRoots(this_root);
     const nf = try self.toNumberV(if (args.len > 0) args[0] else Value.undef());
+    const seg_obj = self.tempRoot(this_root, this).asObj();
+    const input = try SegmenterInput.fromValue(self, seg_obj.getOwn("\x00segstr").?);
+    const gran = segmenterGranularity(seg_obj);
     const n: f64 = if (std.math.isNan(nf)) 0 else @trunc(nf);
     if (n < 0 or n >= @as(f64, @floatFromInt(input.utf16Len()))) return Value.undef();
     const target_units: usize = @intFromFloat(n);
     var pos: usize = 0;
+    var cur_units: usize = 0;
     while (pos < input.bytes.len) {
         const nx = segNext(input, pos, gran);
-        const start_units = input.utf16Index(pos);
-        const end_units = input.utf16Index(nx.end);
-        if (target_units >= start_units and target_units < end_units) return try segDataObj(self, input, pos, nx.end, gran, nx.word_like);
+        const seg_units = if (input.flat_latin1) (nx.end - pos) else Interpreter.utf16LenOfString(input.bytes[pos..nx.end]);
+        const end_units = cur_units + seg_units;
+        if (target_units >= cur_units and target_units < end_units) return try segDataObj(self, input, pos, nx.end, cur_units, gran, nx.word_like);
         pos = nx.end;
+        cur_units = end_units;
     }
     return Value.undef();
 }
@@ -41201,17 +42908,23 @@ fn intlSegmentsIteratorFn(ctx: *anyopaque, this: Value, args: []const Value) val
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!segmentsBrandOk(this)) return self.throwError("TypeError", "Segments.prototype[@@iterator] on incompatible receiver");
-    const it = (try self.newObject()).asObj();
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = try self.newObject();
     if (self.env.get("\x00SegIterProto")) |p| if (p.isObject()) {
-        it.setProtoAtomic(p.asObj());
+        roots.slot(1).*.asObj().setProtoAtomic(p.asObj());
     };
-    try self.setProp(it, "\x00segstr", this.asObj().getOwn("\x00segstr").?);
-    try it.setAttr(self.arena, "\x00segstr", .{ .writable = false, .enumerable = false, .configurable = false });
-    try self.setProp(it, "\x00gran", segmenterGranularity(this.asObj()).value());
-    try it.setAttr(self.arena, "\x00gran", .{ .writable = false, .enumerable = false, .configurable = false });
-    try self.setProp(it, "\x00pos", Value.num(0));
-    try it.setAttr(self.arena, "\x00pos", .{ .writable = true, .enumerable = false, .configurable = false });
-    return Value.obj(it);
+    try self.setProp(roots.slot(1).*.asObj(), "\x00segstr", roots.slot(0).*.asObj().getOwn("\x00segstr").?);
+    try roots.slot(1).*.asObj().setAttr(self.arena, "\x00segstr", .{ .writable = false, .enumerable = false, .configurable = false });
+    try self.setProp(roots.slot(1).*.asObj(), "\x00gran", segmenterGranularity(roots.slot(0).*.asObj()).value());
+    try roots.slot(1).*.asObj().setAttr(self.arena, "\x00gran", .{ .writable = false, .enumerable = false, .configurable = false });
+    try self.setProp(roots.slot(1).*.asObj(), "\x00pos", Value.num(0));
+    try roots.slot(1).*.asObj().setAttr(self.arena, "\x00pos", .{ .writable = true, .enumerable = false, .configurable = false });
+    try self.setProp(roots.slot(1).*.asObj(), "\x00u16pos", Value.num(0));
+    try roots.slot(1).*.asObj().setAttr(self.arena, "\x00u16pos", .{ .writable = true, .enumerable = false, .configurable = false });
+    return roots.slot(1).*;
 }
 
 /// `%SegmentIterator.prototype%.next()`.
@@ -41219,27 +42932,44 @@ fn intlSegmentIterNextFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().getOwn("\x00pos") == null) return self.throwError("TypeError", "Segment Iterator next on incompatible receiver");
-    const input = try SegmenterInput.fromValue(self, this.asObj().getOwn("\x00segstr").?);
-    const gran = segmenterGranularity(this.asObj());
-    const pos: usize = @intFromFloat(this.asObj().getOwn("\x00pos").?.asNum());
+    const this_root = try self.pushTempRoot(this);
+    defer self.restoreTempRoots(this_root);
+    const it_obj = self.tempRoot(this_root, this).asObj();
+    const input = try SegmenterInput.fromValue(self, it_obj.getOwn("\x00segstr").?);
+    const gran = segmenterGranularity(it_obj);
+    const pos: usize = @intFromFloat(it_obj.getOwn("\x00pos").?.asNum());
+    const u16pos: usize = if (it_obj.getOwn("\x00u16pos")) |u| @intFromFloat(u.asNum()) else input.utf16Index(pos);
     if (pos >= input.bytes.len) return self.iterResultObj(Value.undef(), true);
     const nx = segNext(input, pos, gran);
-    try self.setProp(this.asObj(), "\x00pos", Value.num(@floatFromInt(nx.end)));
-    return self.iterResultObj(try segDataObj(self, input, pos, nx.end, gran, nx.word_like), false);
+    const seg_units = if (input.flat_latin1) (nx.end - pos) else Interpreter.utf16LenOfString(input.bytes[pos..nx.end]);
+    try self.setProp(self.tempRoot(this_root, this).asObj(), "\x00pos", Value.num(@floatFromInt(nx.end)));
+    try self.setProp(self.tempRoot(this_root, this).asObj(), "\x00u16pos", Value.num(@floatFromInt(u16pos + seg_units)));
+    // Reload `input` after setProp in case moving GC relocated `\x00segstr`.
+    const cur_input = try SegmenterInput.fromValue(self, self.tempRoot(this_root, this).asObj().getOwn("\x00segstr").?);
+    return self.iterResultObj(try segDataObj(self, cur_input, pos, nx.end, u16pos, gran, nx.word_like), false);
 }
 
-/// `Intl.PluralRules.prototype.selectRange(start, end)` — both must be
-/// non-NaN numbers (RangeError otherwise). The en plural range is always
-/// "other".
+/// `Intl.PluralRules.prototype.selectRange(start, end)` — resolves plural
+/// categories for both endpoints and queries CLDR plural range rules.
 fn intlPluralSelectRangeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().intlPluralRulesData() == null)
         return self.throwError("TypeError", "Intl.PluralRules.prototype.selectRange on incompatible receiver");
     if (args.len < 2 or args[0].isUndefined() or args[1].isUndefined()) return self.throwError("TypeError", "selectRange requires two arguments");
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = args[1];
     const start = try self.toNumberV(args[0]);
-    const end = try self.toNumberV(args[1]);
+    const end = try self.toNumberV(roots.slot(1).*);
     if (std.math.isNan(start) or std.math.isNan(end)) return self.throwError("RangeError", "selectRange arguments must not be NaN");
-    return Value.str("other");
+    const data = roots.slot(0).*.asObj().intlPluralRulesData().?;
+    const start_cat = pluralSelectCategory(data, start);
+    const end_cat = pluralSelectCategory(data, end);
+    const range_cat = cldr_plurals.range(localeLanguage(data.locale), @tagName(start_cat), @tagName(end_cat));
+    const cat: PluralCategory = PluralCategory.fromString(range_cat) orelse .other;
+    return cat.value();
 }
 
 /// Binary search a sorted DisplayNames name table for `code` (exact match).
@@ -41422,6 +43152,7 @@ fn intlDisplayNamesOfFn(ctx: *anyopaque, this: Value, args: []const Value) value
     const scratch_allocator = scratch.allocator();
     const locale = dnLocaleDataAt(data.locale_data_index);
     const allAlpha = dnIsAllAlpha;
+    var canon_buf: [8]u8 = undefined;
     var canon: []const u8 = code;
     var name: ?[]const u8 = null;
     switch (data.kind) {
@@ -41431,22 +43162,19 @@ fn intlDisplayNamesOfFn(ctx: *anyopaque, this: Value, args: []const Value) value
                 break :blk code.len == 3;
             };
             if (!((code.len == 2 and allAlpha(code)) or digits)) return self.throwError("RangeError", "invalid region code");
-            var region_buf: [3]u8 = undefined;
-            canon = std.ascii.upperString(region_buf[0..code.len], code);
+            canon = std.ascii.upperString(canon_buf[0..code.len], code);
             if (locale) |names| name = dnStyleLookup(data.style, names.regions_long, names.regions_short, names.regions_narrow, canon);
         },
         .script => {
             if (code.len != 4 or !allAlpha(code)) return self.throwError("RangeError", "invalid script code");
-            var script_buf: [4]u8 = undefined;
-            _ = std.ascii.lowerString(&script_buf, code);
-            script_buf[0] = std.ascii.toUpper(script_buf[0]);
-            canon = &script_buf;
+            _ = std.ascii.lowerString(canon_buf[0..4], code);
+            canon_buf[0] = std.ascii.toUpper(canon_buf[0]);
+            canon = canon_buf[0..4];
             if (locale) |names| name = dnStyleLookup(data.style, names.scripts_long, names.scripts_short, names.scripts_narrow, canon);
         },
         .currency => {
             if (code.len != 3 or !allAlpha(code)) return self.throwError("RangeError", "currency is not a well-formed currency code");
-            var currency_buf: [3]u8 = undefined;
-            canon = std.ascii.upperString(&currency_buf, code);
+            canon = std.ascii.upperString(canon_buf[0..3], code);
             if (locale) |names| name = dnStyleLookup(data.style, names.currencies_long, names.currencies_short, names.currencies_narrow, canon);
         },
         .language => {
@@ -41461,8 +43189,7 @@ fn intlDisplayNamesOfFn(ctx: *anyopaque, this: Value, args: []const Value) value
                 // unicode_language_subtag is at most eight bytes. The dominant
                 // single-primary case therefore canonicalizes without allocator
                 // traffic; an alias may still point at a static compound tag.
-                var language_buf: [8]u8 = undefined;
-                const low = std.ascii.lowerString(language_buf[0..code.len], code);
+                const low = std.ascii.lowerString(canon_buf[0..code.len], code);
                 canon = dnLookup(dn_data.language_aliases, low) orelse low;
             } else {
                 canon = try canonicalizeLocaleTagForIntl(self, scratch_allocator, code);
@@ -42210,6 +43937,7 @@ fn installIntl(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalE
     {
         const proto = try gc_mod.allocObj(a);
         proto.* = .{ .proto = object_proto };
+        try env.put("\x00IntlLocaleProto", Value.obj(proto));
         try setNativeGetter(a, rs, proto, "baseName", intlLocaleGetter(.base_name));
         try setNativeGetter(a, rs, proto, "language", intlLocaleGetter(.language));
         try setNativeGetter(a, rs, proto, "script", intlLocaleGetter(.script));
@@ -42636,7 +44364,7 @@ fn atomicsValidate(self: *Interpreter, ta_v: Value, idx_v: Value, write: bool, o
 fn atomicsCoerce(self: *Interpreter, ta: *value.TypedArrayData, v: Value) value.HostError!f64 {
     if (ta.kind.isBigInt()) {
         const bv = try self.toBigIntValueImpl(v, false);
-        return @floatFromInt(@as(i64, @truncate(bv.asObj().bigIntValue())));
+        return @floatFromInt(@as(i64, @bitCast(value.bigIntLow64(bv.asObj()))));
     }
     // ToIntegerOrInfinity: NaN coerces to +0 and -0 normalizes to +0 (so the
     // value `Atomics.store` returns matches ToInteger, e.g. store(view,i,-0)===+0).
@@ -42660,7 +44388,7 @@ fn atomicsWriteN(ta: *value.TypedArrayData, i: usize, n: f64) void {
 fn atomicsCoerceRaw(self: *Interpreter, ta: *value.TypedArrayData, v: Value) value.HostError!u64 {
     if (ta.kind.isBigInt()) {
         const bv = try self.toBigIntValueImpl(v, false);
-        return @bitCast(@as(i64, @truncate(bv.asObj().bigIntValue())));
+        return value.bigIntLow64(bv.asObj());
     }
     return value.taNumToRaw(ta.kind, try atomicsCoerce(self, ta, v));
 }
@@ -42735,10 +44463,14 @@ fn atomicsStoreFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
     const arg_v = if (args.len > 2) args[2] else Value.undef();
     if (vd.ta.kind.isBigInt()) {
         const bv = try self.toBigIntValueImpl(arg_v, false);
-        const as64: i64 = @truncate(bv.asObj().bigIntValue());
+        var bv_root: OperandFrame(1) = .{};
+        bv_root.enter(self);
+        defer bv_root.leave(self);
+        bv_root.slot(0).* = bv;
+        const low64 = value.bigIntLow64(bv_root.slot(0).*.asObj());
         try atomicsRevalidate(self, vd.ta, vd.i); // the value coercion may have detached the buffer
-        value.taAtomicStoreRaw(vd.ta, vd.i, @bitCast(as64));
-        return self.makeBigInt(as64);
+        value.taAtomicStoreRaw(vd.ta, vd.i, low64);
+        return bv_root.slot(0).*;
     }
     // store returns the *integer* value written, un-reduced (ToInteger, not
     // wrapped to the element width).
@@ -45509,15 +47241,14 @@ pub fn recordRegexpLegacyBorrowed(self: *Interpreter, subject: Value, input: []c
     const e = if (use_flat) wtf8OffsetToFlatLatin1(input, m.end) else @min(m.end, input.len);
     var groups: [9][]const u8 = .{ "", "", "", "", "", "", "", "", "" };
     var last_paren: []const u8 = "";
-    for (&groups, 0..) |*g, i| {
-        if (i >= m.captures.len) break;
+    for (0..m.captures.len) |i| {
         if (i < m.captures_present.len and !m.captures_present[i]) continue;
         const cap: []const u8 = if (i < m.capture_spans.len) span: {
             const lo = if (use_flat) wtf8OffsetToFlatLatin1(input, m.capture_spans[i][0]) else @min(m.capture_spans[i][0], input.len);
             const hi = if (use_flat) wtf8OffsetToFlatLatin1(input, m.capture_spans[i][1]) else @min(m.capture_spans[i][1], input.len);
             break :span if (lo < hi) raw[lo..hi] else "";
         } else try self.arena.dupe(u8, m.captures[i]);
-        g.* = cap;
+        if (i < groups.len) groups[i] = cap;
         if (cap.len > 0) last_paren = cap;
     }
     // Nothing above can fail after this point, so the statics change as one.
@@ -46093,12 +47824,7 @@ fn resolveRelativeTo(self: *Interpreter, opts: Value) EvalError!?RelTo {
         const mv = try self.getProperty(rv, "month");
         if (!mv.isUndefined()) m = try temporalIntArg(self, mv, "month");
         const mcv = try self.getProperty(rv, "monthCode");
-        if (!mcv.isUndefined()) {
-            const mc = try self.toStringV(mcv);
-            if (mc.len < 3 or mc[0] != 'M') return self.throwError("RangeError", "bad monthCode");
-            const parsed_m: f64 = @floatFromInt(std.fmt.parseInt(u8, mc[1..3], 10) catch return self.throwError("RangeError", "bad monthCode"));
-            if (m == null) m = parsed_m;
-        }
+        const mc: ?MonthCodeInfo = if (mcv.isUndefined()) null else try readMonthCodeInfo(self, mcv);
 
         const nsv = try self.getProperty(rv, "nanosecond");
         if (!nsv.isUndefined()) vals[5] = try relativeTimeField(self, nsv, "nanosecond", 999);
@@ -46107,19 +47833,22 @@ fn resolveRelativeTo(self: *Interpreter, opts: Value) EvalError!?RelTo {
         const sv = try self.getProperty(rv, "second");
         if (!sv.isUndefined()) vals[2] = try relativeTimeField(self, sv, "second", 59);
         const tzv = try self.getProperty(rv, "timeZone");
-        if (!tzv.isUndefined()) time_zone = try relativeTimeZoneField(self, tzv);
+        if (!tzv.isUndefined()) time_zone = try resolveTimeZoneArg(self, tzv);
         y = try bagCalendarYear(self, rv, bag_cal);
 
-        if (y == null or m == null or d == null)
+        if (y == null or (m == null and mc == null) or d == null)
             return self.throwError("TypeError", "relativeTo object must have year, month, and day");
-        try checkIsoDate(self, @floatFromInt(y.?), m.?, d.?);
+        const resolved_m = try resolvePlainDateBagMonth(self, bag_cal, y.?, m, mc, true);
+        const cal_date = try regulateCalendarDate(self, bag_cal, @floatFromInt(y.?), resolved_m, d.?, true);
+        const iso = calendarDateToIso(bag_cal, cal_date.y, cal_date.m, cal_date.d);
+        try checkIsoDate(self, @floatFromInt(iso.y), @floatFromInt(iso.m), @floatFromInt(iso.d));
         const time_ns = @as(i128, @intFromFloat(vals[0])) * nsPerUnit(.hour) +
             @as(i128, @intFromFloat(vals[1])) * nsPerUnit(.minute) +
             @as(i128, @intFromFloat(vals[2])) * nsPerUnit(.second) +
             @as(i128, @intFromFloat(vals[3])) * nsPerUnit(.millisecond) +
             @as(i128, @intFromFloat(vals[4])) * nsPerUnit(.microsecond) +
             @as(i128, @intFromFloat(vals[5]));
-        const local_ns = @as(i128, tDaysFromCivil(y.?, @intFromFloat(m.?), @intFromFloat(d.?))) * DAY_NS + time_ns;
+        const local_ns = @as(i128, tDaysFromCivil(iso.y, iso.m, iso.d)) * DAY_NS + time_ns;
         const zoned = if (time_zone) |tz| !isFixedTimeZone(tz) else false;
         const epoch_ns = if (time_zone) |tz| blk: {
             const actual_offset = if (offset_ns) |off|
@@ -46129,9 +47858,9 @@ fn resolveRelativeTo(self: *Interpreter, opts: Value) EvalError!?RelTo {
             break :blk local_ns - @as(i128, actual_offset);
         } else 0;
         return .{
-            .y = y.?,
-            .m = @intFromFloat(m.?),
-            .d = @intFromFloat(d.?),
+            .y = iso.y,
+            .m = iso.m,
+            .d = iso.d,
             .time_ns = time_ns,
             .zoned = zoned,
             .has_time_zone = time_zone != null,
@@ -46147,11 +47876,6 @@ fn relativeTimeField(self: *Interpreter, v: Value, name: []const u8, max: f64) E
     const n = try temporalIntArg(self, v, name);
     if (n < 0) return self.throwError("RangeError", "time component out of range");
     return @min(n, max);
-}
-
-fn relativeTimeZoneField(self: *Interpreter, v: Value) EvalError!TimeZone {
-    if (!v.isString()) return self.throwError("TypeError", "invalid timeZone");
-    return parseTimeZone(self, v.asStr());
 }
 
 fn relativeTimeZoneOffset(self: *Interpreter, tz: TimeZone, local_ns: i128, offset_ns: i128, offset_has_seconds: bool, allow_rounded: bool) EvalError!i64 {
@@ -46247,88 +47971,90 @@ fn durEndpointsNs(self: *Interpreter, dur: [10]f64, rel: RelTo) EvalError!struct
     return .{ .start = start, .end = end };
 }
 
-fn totalZonedDaysRel(self: *Interpreter, start_epoch: i128, end_epoch: i128, rel: RelTo) EvalError!f64 {
-    if (start_epoch == end_epoch) return 0;
-    const forward = end_epoch > start_epoch;
+const ZonedDaySpan = struct { whole: i64, cur_epoch: i128, next_epoch: i128 };
+
+/// Locate the whole calendar day bracket containing `end_epoch` relative to
+/// `(rel, start_epoch)` in O(1) time by estimating the civil-day delta and
+/// refining by at most ±2 days (handling DST transitions and skipped dates).
+fn zonedDaySpanRel(self: *Interpreter, start_epoch: i128, end_epoch: i128, rel: RelTo) EvalError!ZonedDaySpan {
+    const forward = end_epoch >= start_epoch;
     const direction: i64 = if (forward) 1 else -1;
     var whole: i64 = 0;
     var cur_y = rel.y;
     var cur_m = rel.m;
     var cur_d = rel.d;
     var cur_epoch = start_epoch;
-    while (true) {
-        const next_date = isoDateAdd(cur_y, cur_m, cur_d, 0, 0, 0, direction);
-        try checkIsoDate(self, @floatFromInt(next_date.y), @floatFromInt(next_date.m), @floatFromInt(next_date.d));
-        const next_epoch = relLocalEpochNs(rel, next_date.y, next_date.m, next_date.d, rel.time_ns);
-        const span = next_epoch - cur_epoch;
-        if (span == 0) {
-            // A skipped local date has no elapsed instant between its
-            // boundary and the following date. It still counts as one
-            // calendar day for ZonedDateTime duration totals; defer the
-            // fractional remainder check until the next nonzero span.
-            whole += direction;
-            cur_y = next_date.y;
-            cur_m = next_date.m;
-            cur_d = next_date.d;
-            continue;
+
+    if (end_epoch != start_epoch) {
+        const end_local = relEpochToLocalNs(rel, end_epoch);
+        const end_civil = tCivilFromDays(@intCast(@divFloor(end_local, DAY_NS)));
+        const est = tDaysFromCivil(end_civil.y, end_civil.m, end_civil.d) - tDaysFromCivil(rel.y, rel.m, rel.d);
+        var guess: i64 = if (forward) @max(@as(i64, 0), est - 2) else @min(@as(i64, 0), est + 2);
+        if (guess != 0) {
+            while (guess != 0) {
+                const gd = isoDateAdd(rel.y, rel.m, rel.d, 0, 0, 0, guess);
+                const ge = relLocalEpochNs(rel, gd.y, gd.m, gd.d, rel.time_ns);
+                const past = if (forward) ge > end_epoch else ge < end_epoch;
+                if (!past) {
+                    try checkIsoDate(self, @floatFromInt(gd.y), @floatFromInt(gd.m), @floatFromInt(gd.d));
+                    whole = guess;
+                    cur_y = gd.y;
+                    cur_m = gd.m;
+                    cur_d = gd.d;
+                    cur_epoch = ge;
+                    break;
+                }
+                guess -= direction;
+            }
         }
-        const reaches_next = if (forward) end_epoch >= next_epoch else end_epoch <= next_epoch;
-        if (!reaches_next) {
-            const abs_span = if (span < 0) -span else span;
-            return @as(f64, @floatFromInt(whole)) + try decimalRatio(self, end_epoch - cur_epoch, abs_span, 40);
-        }
-        whole += direction;
-        cur_y = next_date.y;
-        cur_m = next_date.m;
-        cur_d = next_date.d;
-        cur_epoch = next_epoch;
     }
-    return @floatFromInt(whole);
-}
 
-fn balanceZonedDaysRel(self: *Interpreter, start_epoch: i128, span_ns: i128, rel: RelTo) EvalError![10]f64 {
-    var out: [10]f64 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-    if (span_ns == 0) return out;
-
-    const end_epoch = start_epoch + span_ns;
-    const forward = span_ns > 0;
-    const direction: i64 = if (forward) 1 else -1;
-    var whole: i64 = 0;
-    var cur_y = rel.y;
-    var cur_m = rel.m;
-    var cur_d = rel.d;
-    var cur_epoch = start_epoch;
     while (true) {
         const next_date = isoDateAdd(cur_y, cur_m, cur_d, 0, 0, 0, direction);
         try checkIsoDate(self, @floatFromInt(next_date.y), @floatFromInt(next_date.m), @floatFromInt(next_date.d));
         const next_epoch = relLocalEpochNs(rel, next_date.y, next_date.m, next_date.d, rel.time_ns);
         if (next_epoch == cur_epoch) {
-            // A skipped local date contributes a calendar day even though its
-            // compatible instant boundary is identical to the next date.
-            // Count it and let the following nonzero span decide whether the
-            // remaining elapsed time has been reached.
+            // A skipped local date has no elapsed instant between its boundary
+            // and the following date; count it as one calendar day and continue.
             whole += direction;
             cur_y = next_date.y;
             cur_m = next_date.m;
             cur_d = next_date.d;
             continue;
         }
-        const reaches_next = if (forward) end_epoch >= next_epoch else end_epoch <= next_epoch;
-        if (!reaches_next) break;
+        const reaches_next = if (end_epoch == start_epoch) false else if (forward) end_epoch >= next_epoch else end_epoch <= next_epoch;
+        if (!reaches_next) {
+            return .{ .whole = whole, .cur_epoch = cur_epoch, .next_epoch = next_epoch };
+        }
         whole += direction;
         cur_y = next_date.y;
         cur_m = next_date.m;
         cur_d = next_date.d;
         cur_epoch = next_epoch;
     }
-    out[3] = @floatFromInt(whole);
-    const rem = balanceTimeNs(end_epoch - cur_epoch, .hour);
+}
+
+fn totalZonedDaysRel(self: *Interpreter, start_epoch: i128, end_epoch: i128, rel: RelTo) EvalError!f64 {
+    if (start_epoch == end_epoch) return 0;
+    const bracket = try zonedDaySpanRel(self, start_epoch, end_epoch, rel);
+    const span = bracket.next_epoch - bracket.cur_epoch;
+    const abs_span = if (span < 0) -span else span;
+    if (abs_span == 0) return @floatFromInt(bracket.whole);
+    return @as(f64, @floatFromInt(bracket.whole)) + try decimalRatio(self, end_epoch - bracket.cur_epoch, abs_span, 40);
+}
+
+fn balanceZonedDaysRel(self: *Interpreter, start_epoch: i128, span_ns: i128, rel: RelTo) EvalError![10]f64 {
+    var out: [10]f64 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    if (span_ns == 0) return out;
+    const end_epoch = start_epoch + span_ns;
+    const bracket = try zonedDaySpanRel(self, start_epoch, end_epoch, rel);
+    out[3] = @floatFromInt(bracket.whole);
+    const rem = balanceTimeNs(end_epoch - bracket.cur_epoch, .hour);
     for (4..10) |i| out[i] = rem[i];
     return out;
 }
 
 fn roundZonedDayCountRel(self: *Interpreter, start_epoch: i128, end_epoch: i128, rel: RelTo, increment: f64, mode: RoundMode) EvalError!i64 {
-    const total = try totalZonedDaysRel(self, start_epoch, end_epoch, rel);
     if (increment != 1) {
         const dir: i64 = if (end_epoch >= start_epoch) 1 else -1;
         const probe_days: i64 = @intFromFloat(increment);
@@ -46336,15 +48062,17 @@ fn roundZonedDayCountRel(self: *Interpreter, start_epoch: i128, end_epoch: i128,
         const probe_local_ns = relLocalNs(probe_date.y, probe_date.m, probe_date.d, rel.time_ns);
         try checkZdtLocalDateTimeNs(self, probe_local_ns);
     }
-    const scale: i128 = 1_000_000_000;
-    const inc_scaled: i128 = @intFromFloat(@round(increment * @as(f64, @floatFromInt(scale))));
-    const raw_total_scaled: i128 = @intFromFloat(@round(total * @as(f64, @floatFromInt(scale))));
-    const total_scaled = if (raw_total_scaled == 0 and start_epoch != end_epoch)
-        (if (end_epoch >= start_epoch) @as(i128, 1) else @as(i128, -1))
-    else
-        raw_total_scaled;
-    const rounded_scaled = applyRounding(total_scaled, inc_scaled, mode) * inc_scaled;
-    const rounded_days: i64 = @intFromFloat(@as(f64, @floatFromInt(rounded_scaled)) / @as(f64, @floatFromInt(scale)));
+    const inc: i128 = @intFromFloat(increment);
+    var rounded_days: i64 = 0;
+    if (start_epoch != end_epoch) {
+        const bracket = try zonedDaySpanRel(self, start_epoch, end_epoch, rel);
+        const span = bracket.next_epoch - bracket.cur_epoch;
+        const abs_span: i128 = if (span < 0) -span else span;
+        // Exact rational rounding: (whole * abs_span + (end - cur)) / (inc * abs_span).
+        const num: i128 = @as(i128, bracket.whole) * abs_span + (end_epoch - bracket.cur_epoch);
+        const den: i128 = inc * abs_span;
+        rounded_days = @intCast(applyRounding(num, den, mode) * inc);
+    }
     const end_date = isoDateAdd(rel.y, rel.m, rel.d, 0, 0, 0, rounded_days);
     const end_local_ns = relLocalNs(end_date.y, end_date.m, end_date.d, rel.time_ns);
     try checkZdtLocalDateTimeNs(self, end_local_ns);
@@ -46533,12 +48261,33 @@ fn roundDurationRel(self: *Interpreter, dur: [10]f64, rel: RelTo, opts: RoundOpt
         if (!has_lower and @rem(relEpochToLocalNs(rel, ep.end) - rel.time_ns, DAY_NS) == 0)
             return .{ exact[0], exact[1], exact[2], exact[3], 0, 0, 0, 0, 0, 0 };
     }
-    const total = try totalDurationRel(self, dur, rel, smallest);
-    const inc = opts.increment;
-    const scale: i128 = 1_000_000_000;
-    const inc_scaled: i128 = @intFromFloat(@round(inc * @as(f64, @floatFromInt(scale))));
-    const rounded_scaled = applyRounding(@intFromFloat(@round(total * @as(f64, @floatFromInt(scale)))), inc_scaled, opts.mode) * inc_scaled;
-    const rounded_units: i64 = @intFromFloat(@as(f64, @floatFromInt(rounded_scaled)) / @as(f64, @floatFromInt(scale)));
+    // Exact integer/rational rounding against nanosecond bracket spans (no f64 * 1e9 precision loss).
+    const inc: i128 = @intFromFloat(opts.increment);
+    const rounded_units: i64 = if (smallest == .week) blk: {
+        break :blk @intCast(applyRounding(ep.end - ep.start, inc * 7 * DAY_NS, opts.mode) * inc);
+    } else blk: {
+        const end_floor = tCivilFromDays(@intCast(@divFloor(relEpochToLocalNs(rel, ep.end), DAY_NS)));
+        const diff_u = differenceISODate(rel.y, rel.m, rel.d, end_floor.y, end_floor.m, end_floor.d, smallest);
+        const whole: i64 = if (smallest == .year) @intFromFloat(diff_u[0]) else @intFromFloat(diff_u[1]);
+        const lo_date = if (smallest == .year)
+            isoDateAdd(rel.y, rel.m, rel.d, whole, 0, 0, 0)
+        else
+            isoDateAdd(rel.y, rel.m, rel.d, 0, whole, 0, 0);
+        const sign: i64 = if (ep.end >= ep.start) 1 else -1;
+        const hi_date = if (smallest == .year)
+            isoDateAdd(rel.y, rel.m, rel.d, whole + sign, 0, 0, 0)
+        else
+            isoDateAdd(rel.y, rel.m, rel.d, 0, whole + sign, 0, 0);
+        try checkIsoDate(self, @floatFromInt(lo_date.y), @floatFromInt(lo_date.m), @floatFromInt(lo_date.d));
+        try checkIsoDate(self, @floatFromInt(hi_date.y), @floatFromInt(hi_date.m), @floatFromInt(hi_date.d));
+        const lo_ns = relEpochForDate(rel, lo_date.y, lo_date.m, lo_date.d, rel.time_ns);
+        const hi_ns = relEpochForDate(rel, hi_date.y, hi_date.m, hi_date.d, rel.time_ns);
+        const span = hi_ns - lo_ns;
+        const abs_span: i128 = if (span < 0) -span else span;
+        if (abs_span == 0) break :blk @intCast(applyRounding(whole, inc, opts.mode) * inc);
+        const num: i128 = @as(i128, whole) * abs_span + (ep.end - lo_ns);
+        break :blk @intCast(applyRounding(num, inc * abs_span, opts.mode) * inc);
+    };
     // Place `rounded_units` of smallestUnit at `rel`, then express to largestUnit.
     const placed = switch (smallest) {
         .year => isoDateAdd(rel.y, rel.m, rel.d, rounded_units, 0, 0, 0),
@@ -46610,6 +48359,14 @@ fn temporalIntArg(self: *Interpreter, v: Value, name: []const u8) EvalError!f64 
     const n = try self.toNumberV(v);
     if (std.math.isNan(n) or std.math.isInf(n)) return self.throwError("RangeError", name);
     return @trunc(n);
+}
+
+/// Convert a finite truncated `f64` from `temporalIntArg` to `i64` only when
+/// within `[lo, hi]`, throwing `RangeError` instead of panicking in `@intFromFloat`.
+fn temporalBoundedI64(self: *Interpreter, f: f64, lo: i64, hi: i64, msg: []const u8) EvalError!i64 {
+    if (!std.math.isFinite(f) or f < @as(f64, @floatFromInt(lo)) or f > @as(f64, @floatFromInt(hi)))
+        return self.throwError("RangeError", msg);
+    return @intFromFloat(f);
 }
 
 /// ToIntegerIfIntegral: like `temporalIntArg` but also rejects a non-integral
@@ -46917,6 +48674,9 @@ fn temporalDurationRoundFn(ctx: *anyopaque, this: Value, args: []const Value) va
     if (!read.has_unit) return self.throwError("RangeError", "Temporal.Duration.prototype.round requires largestUnit or smallestUnit");
     // largestUnit must be ≥ smallestUnit.
     if (@backingInt(opts.largest) > @backingInt(opts.smallest)) opts.largest = opts.smallest;
+    // Enforce relativeTo requirement for calendar units even when the duration is blank.
+    if (read.relative_to == null and (durHasCalendar(dur) or @backingInt(opts.largest) < @backingInt(TUnit.day) or @backingInt(opts.smallest) < @backingInt(TUnit.day)))
+        return self.throwError("RangeError", "Temporal.Duration.prototype.round with calendar units requires relativeTo");
     if (durIsBlank(dur)) {
         if (read.relative_to) |rel| {
             if (rel.zoned and opts.largest_set and opts.largest == .day and
@@ -46929,8 +48689,6 @@ fn temporalDurationRoundFn(ctx: *anyopaque, this: Value, args: []const Value) va
         return makeDuration(self, dur);
     }
     if (read.relative_to) |rel| return makeDuration(self, try roundDurationRel(self, dur, rel, opts));
-    if (durHasCalendar(dur) or @backingInt(opts.largest) < @backingInt(TUnit.day) or @backingInt(opts.smallest) < @backingInt(TUnit.day))
-        return self.throwError("RangeError", "Temporal.Duration.prototype.round with calendar units requires relativeTo");
     const rounded = roundNs(durationTimeNs(dur), opts.smallest, opts.increment, opts.mode);
     return makeDuration(self, balanceTimeNs(rounded, opts.largest));
 }
@@ -46968,7 +48726,18 @@ fn temporalDurationToStringFn(ctx: *anyopaque, this: Value, args: []const Value)
     if (!this.isObject() or this.asObj().temporalData() == null or this.asObj().temporalData().?.kind != .duration) return self.throwError("TypeError", "non-Duration");
     const precision = try readTemporalStringPrecision(self, if (args.len > 0) args[0] else Value.undef(), .second);
     const d = try durationApplyStringPrecision(self, this.asObj().temporalData().?.dur, precision);
-    const sign = durationSign(this.asObj().temporalData().?);
+    // Compute sign from the rounded duration `d`, not the unrounded receiver, so
+    // a negative duration that rounds to zero serializes as "PT0S" (never "-PT0S").
+    var sign: i8 = 0;
+    for (d) |v| {
+        if (v > 0) {
+            sign = 1;
+            break;
+        } else if (v < 0) {
+            sign = -1;
+            break;
+        }
+    }
     const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(out_alloc);
@@ -47161,7 +48930,7 @@ fn regulateIsoDate(self: *Interpreter, yf: f64, mf: f64, df: f64, constrain: boo
 fn regulateCalendarDate(self: *Interpreter, cal: []const u8, yf: f64, mf: f64, df: f64, constrain: bool) EvalError!IsoYMD {
     if (std.mem.eql(u8, cal, "iso8601") or std.mem.eql(u8, cal, "gregory") or std.mem.eql(u8, cal, "japanese"))
         return regulateIsoDate(self, yf, mf, df, constrain);
-    const year: i64 = @intFromFloat(yf);
+    const year = try temporalBoundedI64(self, yf, -1_000_000, 1_000_000, "year out of range");
     const max_month = calMonthsInYear(cal, year);
     var m = mf;
     if (constrain) {
@@ -48318,13 +50087,15 @@ fn bagIsoYear(self: *Interpreter, bag: Value, cal: []const u8) EvalError!?i64 {
             return self.throwError("TypeError", "era and eraYear must be provided together");
         if (!ev.isString()) return self.throwError("RangeError", "era must be a string");
         const ey = try temporalIntArg(self, eyv, "eraYear");
-        from_era = calIsoFromEra(cal, ev.asStr(), @intFromFloat(ey)) orelse
+        const ey_i = try temporalBoundedI64(self, ey, -1_000_000, 1_000_000, "eraYear out of range");
+        from_era = calIsoFromEra(cal, ev.asStr(), ey_i) orelse
             return self.throwError("RangeError", "invalid era for this calendar");
     }
     const yv = try self.getProperty(bag, "year");
     if (!yv.isUndefined()) {
         const yy = try temporalIntArg(self, yv, "year");
-        const iso = calIsoFromDisplayYear(cal, @intFromFloat(yy));
+        const yy_i = try temporalBoundedI64(self, yy, -1_000_000, 1_000_000, "year out of range");
+        const iso = calIsoFromDisplayYear(cal, yy_i);
         if (from_era) |fe| if (fe != iso) return self.throwError("RangeError", "year does not agree with era/eraYear");
         return iso;
     }
@@ -48609,8 +50380,8 @@ fn readOverflowRejectIfOptionsObject(self: *Interpreter, options: Value) EvalErr
 /// a fields object.
 const IsoYMD = struct { y: i64, m: u8, d: u8, cal: []const u8 = "iso8601" };
 const PlainDateBagFields = struct { y: i64, m: ?f64, mc: ?MonthCodeInfo, d: f64, cal: []const u8 };
-const PlainDateTimeBagFields = struct { date: PlainDateBagFields, time: [6]i64 };
-const ZonedDateTimeBagFields = struct { date: PlainDateBagFields, time: [6]i64, tz: TimeZone, offset_ns: ?i128 };
+const PlainDateTimeBagFields = struct { date: PlainDateBagFields, time: [6]f64 };
+const ZonedDateTimeBagFields = struct { date: PlainDateBagFields, time: [6]f64, tz: TimeZone, offset_ns: ?i128 };
 
 fn resolvePlainDateBagMonth(self: *Interpreter, cal: []const u8, year: i64, month: ?f64, month_code: ?MonthCodeInfo, constrain: bool) EvalError!f64 {
     if (month) |m| {
@@ -48621,7 +50392,7 @@ fn resolvePlainDateBagMonth(self: *Interpreter, cal: []const u8, year: i64, mont
                     (constrainInvalidLeapMonthCode(cal, year, max_month, info) orelse return self.throwError("RangeError", "bad monthCode"))
                 else
                     return self.throwError("RangeError", "bad monthCode");
-            if (@as(i64, @intFromFloat(m)) != @as(i64, code_month))
+            if (m != @as(f64, @floatFromInt(code_month)))
                 return self.throwError("RangeError", "month and monthCode mismatch");
         }
         return m;
@@ -48663,15 +50434,15 @@ fn readPlainDateTimeBagFields(self: *Interpreter, v: Value) EvalError!PlainDateT
     if (dv.isUndefined()) return self.throwError("TypeError", "PlainDateTime fields require year and day");
     const d = try temporalIntArg(self, dv, "day");
 
-    var time_raw: [6]i64 = .{ 0, 0, 0, 0, 0, 0 };
+    var time_raw: [6]f64 = .{ 0, 0, 0, 0, 0, 0 };
     const hv = try self.getProperty(v, "hour");
-    if (!hv.isUndefined()) time_raw[0] = @intFromFloat(try temporalIntArg(self, hv, "hour"));
+    if (!hv.isUndefined()) time_raw[0] = try temporalIntArg(self, hv, "hour");
     const usv = try self.getProperty(v, "microsecond");
-    if (!usv.isUndefined()) time_raw[4] = @intFromFloat(try temporalIntArg(self, usv, "microsecond"));
+    if (!usv.isUndefined()) time_raw[4] = try temporalIntArg(self, usv, "microsecond");
     const msv = try self.getProperty(v, "millisecond");
-    if (!msv.isUndefined()) time_raw[3] = @intFromFloat(try temporalIntArg(self, msv, "millisecond"));
+    if (!msv.isUndefined()) time_raw[3] = try temporalIntArg(self, msv, "millisecond");
     const minv = try self.getProperty(v, "minute");
-    if (!minv.isUndefined()) time_raw[1] = @intFromFloat(try temporalIntArg(self, minv, "minute"));
+    if (!minv.isUndefined()) time_raw[1] = try temporalIntArg(self, minv, "minute");
 
     const mv = try self.getProperty(v, "month");
     const month: ?f64 = if (mv.isUndefined()) null else try temporalIntArg(self, mv, "month");
@@ -48679,9 +50450,9 @@ fn readPlainDateTimeBagFields(self: *Interpreter, v: Value) EvalError!PlainDateT
     const month_code: ?MonthCodeInfo = if (mcv.isUndefined()) null else try readMonthCodeInfo(self, mcv);
 
     const nsv = try self.getProperty(v, "nanosecond");
-    if (!nsv.isUndefined()) time_raw[5] = @intFromFloat(try temporalIntArg(self, nsv, "nanosecond"));
+    if (!nsv.isUndefined()) time_raw[5] = try temporalIntArg(self, nsv, "nanosecond");
     const sv = try self.getProperty(v, "second");
-    if (!sv.isUndefined()) time_raw[2] = @intFromFloat(try temporalIntArg(self, sv, "second"));
+    if (!sv.isUndefined()) time_raw[2] = try temporalIntArg(self, sv, "second");
 
     const cal_year = try bagCalendarYear(self, v, bag_cal) orelse return self.throwError("TypeError", "PlainDateTime fields require year and day");
     return .{ .date = .{ .y = cal_year, .m = month, .mc = month_code, .d = d, .cal = bag_cal }, .time = time_raw };
@@ -48712,15 +50483,15 @@ fn readZonedDateTimeBagFields(self: *Interpreter, v: Value) EvalError!ZonedDateT
     if (dv.isUndefined()) return self.throwError("TypeError", "ZonedDateTime fields require year and day");
     const d = try temporalIntArg(self, dv, "day");
 
-    var time_raw: [6]i64 = .{ 0, 0, 0, 0, 0, 0 };
+    var time_raw: [6]f64 = .{ 0, 0, 0, 0, 0, 0 };
     const hv = try self.getProperty(v, "hour");
-    if (!hv.isUndefined()) time_raw[0] = @intFromFloat(try temporalIntArg(self, hv, "hour"));
+    if (!hv.isUndefined()) time_raw[0] = try temporalIntArg(self, hv, "hour");
     const usv = try self.getProperty(v, "microsecond");
-    if (!usv.isUndefined()) time_raw[4] = @intFromFloat(try temporalIntArg(self, usv, "microsecond"));
+    if (!usv.isUndefined()) time_raw[4] = try temporalIntArg(self, usv, "microsecond");
     const msv = try self.getProperty(v, "millisecond");
-    if (!msv.isUndefined()) time_raw[3] = @intFromFloat(try temporalIntArg(self, msv, "millisecond"));
+    if (!msv.isUndefined()) time_raw[3] = try temporalIntArg(self, msv, "millisecond");
     const minv = try self.getProperty(v, "minute");
-    if (!minv.isUndefined()) time_raw[1] = @intFromFloat(try temporalIntArg(self, minv, "minute"));
+    if (!minv.isUndefined()) time_raw[1] = try temporalIntArg(self, minv, "minute");
 
     const mv = try self.getProperty(v, "month");
     const month: ?f64 = if (mv.isUndefined()) null else try temporalIntArg(self, mv, "month");
@@ -48728,13 +50499,13 @@ fn readZonedDateTimeBagFields(self: *Interpreter, v: Value) EvalError!ZonedDateT
     const month_code: ?MonthCodeInfo = if (mcv.isUndefined()) null else try readMonthCodeInfo(self, mcv);
 
     const nsv = try self.getProperty(v, "nanosecond");
-    if (!nsv.isUndefined()) time_raw[5] = @intFromFloat(try temporalIntArg(self, nsv, "nanosecond"));
+    if (!nsv.isUndefined()) time_raw[5] = try temporalIntArg(self, nsv, "nanosecond");
 
     const offv = try self.getProperty(v, "offset");
     const offset_ns: ?i128 = if (offv.isUndefined()) null else try validateRelativeOffset(self, offv);
 
     const sv = try self.getProperty(v, "second");
-    if (!sv.isUndefined()) time_raw[2] = @intFromFloat(try temporalIntArg(self, sv, "second"));
+    if (!sv.isUndefined()) time_raw[2] = try temporalIntArg(self, sv, "second");
 
     const tzv = try self.getProperty(v, "timeZone");
     if (tzv.isUndefined()) return self.throwError("TypeError", "ZonedDateTime fields require timeZone");
@@ -48746,7 +50517,7 @@ fn readZonedDateTimeBagFields(self: *Interpreter, v: Value) EvalError!ZonedDateT
 
 fn finishZonedDateTimeBagFields(self: *Interpreter, f: ZonedDateTimeBagFields, constrain: bool, offset_behavior: ZdtOffsetBehavior, disambiguation: ZdtDisambiguation) EvalError!value.TemporalData {
     const date = try finishPlainDateBagFields(self, f.date, constrain);
-    const tm = try regulatePlainTimeRawFields(self, f.time, false);
+    const tm = try regulatePlainTimeRawFields(self, f.time, !constrain);
     var l: value.TemporalData = .{ .kind = .plain_date_time };
     l.year = @intCast(date.y);
     l.month = date.m;
@@ -49216,8 +50987,10 @@ fn temporalPlainDateCompareFn(ctx: *anyopaque, this: Value, args: []const Value)
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const a = try toPlainDateFields(self, if (args.len > 0) args[0] else Value.undef(), true);
     const b = try toPlainDateFields(self, if (args.len > 1) args[1] else Value.undef(), true);
-    const da = tDaysFromCivil(a.y, a.m, a.d);
-    const db = tDaysFromCivil(b.y, b.m, b.d);
+    const ia = calendarDateToIso(a.cal, a.y, a.m, a.d);
+    const ib = calendarDateToIso(b.cal, b.y, b.m, b.d);
+    const da = tDaysFromCivil(ia.y, ia.m, ia.d);
+    const db = tDaysFromCivil(ib.y, ib.m, ib.d);
     return Value.num(if (da < db) -1 else if (da > db) 1 else 0);
 }
 
@@ -49661,8 +51434,8 @@ fn withMonthField(self: *Interpreter, bag: Value, cal: []const u8, year: i64, cu
                 return self.throwError("RangeError", "bad monthCode");
         const mv = try self.getProperty(bag, "month");
         if (!mv.isUndefined()) {
-            const month: i64 = @intFromFloat(try temporalIntArg(self, mv, "month"));
-            if (month != @as(i64, month_code)) return self.throwError("RangeError", "month and monthCode mismatch");
+            const month = try temporalIntArg(self, mv, "month");
+            if (month != @as(f64, @floatFromInt(month_code))) return self.throwError("RangeError", "month and monthCode mismatch");
         }
         return month_code;
     }
@@ -49686,12 +51459,12 @@ fn withCalendarMonthField(self: *Interpreter, bag: Value, cal: []const u8, year:
             return self.throwError("RangeError", "bad monthCode");
 }
 
-const PlainDateWithFields = struct { y: ?i64, m: ?f64, mc: ?MonthCodeInfo, d: ?i64, any: bool };
-const PlainDateTimeWithFields = struct { date: PlainDateWithFields, time: [6]i64, offset: ?i128 = null, any: bool };
+const PlainDateWithFields = struct { y: ?i64, m: ?f64, mc: ?MonthCodeInfo, d: ?f64, any: bool };
+const PlainDateTimeWithFields = struct { date: PlainDateWithFields, time: [6]f64, offset: ?i128 = null, any: bool };
 
 fn readPlainDateWithFields(self: *Interpreter, bag: Value, cal: []const u8) EvalError!PlainDateWithFields {
     const dv = try self.getProperty(bag, "day");
-    const d: ?i64 = if (dv.isUndefined()) null else @intFromFloat(try temporalIntArg(self, dv, "day"));
+    const d: ?f64 = if (dv.isUndefined()) null else try temporalIntArg(self, dv, "day");
     const mv = try self.getProperty(bag, "month");
     const m: ?f64 = if (mv.isUndefined()) null else try temporalIntArg(self, mv, "month");
     const mcv = try self.getProperty(bag, "monthCode");
@@ -49700,30 +51473,30 @@ fn readPlainDateWithFields(self: *Interpreter, bag: Value, cal: []const u8) Eval
     return .{ .y = y, .m = m, .mc = mc, .d = d, .any = d != null or m != null or mc != null or y != null };
 }
 
-fn readPlainDateTimeWithFields(self: *Interpreter, bag: Value, cal: []const u8, time_defaults: [6]i64, read_offset: bool) EvalError!PlainDateTimeWithFields {
+fn readPlainDateTimeWithFields(self: *Interpreter, bag: Value, cal: []const u8, time_defaults: [6]f64, read_offset: bool) EvalError!PlainDateTimeWithFields {
     const dv = try self.getProperty(bag, "day");
-    const d: ?i64 = if (dv.isUndefined()) null else @intFromFloat(try temporalIntArg(self, dv, "day"));
+    const d: ?f64 = if (dv.isUndefined()) null else try temporalIntArg(self, dv, "day");
 
     var time_raw = time_defaults;
     var time_any = false;
     const hv = try self.getProperty(bag, "hour");
     if (!hv.isUndefined()) {
-        time_raw[0] = @intFromFloat(try temporalIntArg(self, hv, "hour"));
+        time_raw[0] = try temporalIntArg(self, hv, "hour");
         time_any = true;
     }
     const usv = try self.getProperty(bag, "microsecond");
     if (!usv.isUndefined()) {
-        time_raw[4] = @intFromFloat(try temporalIntArg(self, usv, "microsecond"));
+        time_raw[4] = try temporalIntArg(self, usv, "microsecond");
         time_any = true;
     }
     const msv = try self.getProperty(bag, "millisecond");
     if (!msv.isUndefined()) {
-        time_raw[3] = @intFromFloat(try temporalIntArg(self, msv, "millisecond"));
+        time_raw[3] = try temporalIntArg(self, msv, "millisecond");
         time_any = true;
     }
     const minv = try self.getProperty(bag, "minute");
     if (!minv.isUndefined()) {
-        time_raw[1] = @intFromFloat(try temporalIntArg(self, minv, "minute"));
+        time_raw[1] = try temporalIntArg(self, minv, "minute");
         time_any = true;
     }
 
@@ -49734,7 +51507,7 @@ fn readPlainDateTimeWithFields(self: *Interpreter, bag: Value, cal: []const u8, 
 
     const nsv = try self.getProperty(bag, "nanosecond");
     if (!nsv.isUndefined()) {
-        time_raw[5] = @intFromFloat(try temporalIntArg(self, nsv, "nanosecond"));
+        time_raw[5] = try temporalIntArg(self, nsv, "nanosecond");
         time_any = true;
     }
     const offset_field: ?i128 = if (read_offset) blk: {
@@ -49743,7 +51516,7 @@ fn readPlainDateTimeWithFields(self: *Interpreter, bag: Value, cal: []const u8, 
     } else null;
     const sv = try self.getProperty(bag, "second");
     if (!sv.isUndefined()) {
-        time_raw[2] = @intFromFloat(try temporalIntArg(self, sv, "second"));
+        time_raw[2] = try temporalIntArg(self, sv, "second");
         time_any = true;
     }
 
@@ -49755,7 +51528,8 @@ fn readPlainDateTimeWithFields(self: *Interpreter, bag: Value, cal: []const u8, 
 fn resolvePlainDateWithMonth(self: *Interpreter, cal: []const u8, fields: PlainDateWithFields, year: i64, cur_year: i64, cur_month: u8, constrain: bool) EvalError!u8 {
     if (fields.m != null or fields.mc != null) {
         const raw = try resolvePlainDateBagMonth(self, cal, year, fields.m, fields.mc, constrain);
-        return @intCast(@max(0, @min(255, @as(i64, @intFromFloat(raw)))));
+        const clamped = @max(0.0, @min(255.0, raw));
+        return @intFromFloat(clamped);
     }
     if (fields.y == null) return cur_month;
     const info = calMonthCodeInfo(cal, cur_year, cur_month);
@@ -49778,14 +51552,14 @@ fn temporalPlainDateWithFn(ctx: *anyopaque, this: Value, args: []const Value) va
     if (!fields.any) return self.throwError("TypeError", "Temporal.PlainDate.prototype.with: no supported fields");
     const options = if (args.len > 1) args[1] else Value.undef();
     const y = fields.y orelse t.year;
-    const d = fields.d orelse t.day;
+    const d: f64 = fields.d orelse @floatFromInt(t.day);
     const object_options_reject = try readOverflowRejectIfOptionsObject(self, options);
     const constrained_m = try resolvePlainDateWithMonth(self, t.calendar, fields, y, t.year, t.month, true);
-    const constrained = try regulateCalendarDate(self, t.calendar, @floatFromInt(y), @floatFromInt(@as(i64, constrained_m)), @floatFromInt(d), true);
+    const constrained = try regulateCalendarDate(self, t.calendar, @floatFromInt(y), @floatFromInt(@as(i64, constrained_m)), d, true);
     const reject = object_options_reject orelse try readOverflowReject(self, options);
     const r = if (reject) blk: {
         const reject_m = try resolvePlainDateWithMonth(self, t.calendar, fields, y, t.year, t.month, false);
-        break :blk try regulateCalendarDate(self, t.calendar, @floatFromInt(y), @floatFromInt(@as(i64, reject_m)), @floatFromInt(d), false);
+        break :blk try regulateCalendarDate(self, t.calendar, @floatFromInt(y), @floatFromInt(@as(i64, reject_m)), d, false);
     } else constrained;
     const o = try makeTemporal(self, .plain_date, "\x00T.PlainDate");
     o.temporalData().?.year = @intCast(r.y);
@@ -49802,7 +51576,7 @@ fn temporalPlainTimeWithFn(ctx: *anyopaque, this: Value, args: []const Value) va
     const bag = if (args.len > 0) args[0] else Value.undef();
     if (!isObjectLike(bag) or isAnyTemporal(bag)) return self.throwError("TypeError", "Temporal.PlainTime.prototype.with: argument must be a PlainTime-like object");
     try rejectPlainTimeLikeInvalidFields(self, bag);
-    const cur = [_]i64{ t.hour, t.minute, t.second, t.millisecond, t.microsecond, t.nanosecond };
+    const cur = [_]f64{ @floatFromInt(t.hour), @floatFromInt(t.minute), @floatFromInt(t.second), @floatFromInt(t.millisecond), @floatFromInt(t.microsecond), @floatFromInt(t.nanosecond) };
     const raw = try readPlainTimeRawFields(self, bag, cur, true);
     const reject = try readOverflowReject(self, if (args.len > 1) args[1] else Value.undef());
     const o = try makeTemporal(self, .plain_time, "\x00T.PlainTime");
@@ -49818,19 +51592,19 @@ fn temporalPlainDateTimeWithFn(ctx: *anyopaque, this: Value, args: []const Value
     const bag = if (args.len > 0) args[0] else Value.undef();
     if (!isObjectLike(bag)) return self.throwError("TypeError", "Temporal.PlainDateTime.prototype.with: argument must be a PlainDateTime-like object");
     try rejectObjectWithCalendarOrTimeZone(self, bag);
-    const cur_time = [_]i64{ t.hour, t.minute, t.second, t.millisecond, t.microsecond, t.nanosecond };
+    const cur_time = [_]f64{ @floatFromInt(t.hour), @floatFromInt(t.minute), @floatFromInt(t.second), @floatFromInt(t.millisecond), @floatFromInt(t.microsecond), @floatFromInt(t.nanosecond) };
     const fields = try readPlainDateTimeWithFields(self, bag, t.calendar, cur_time, false);
     if (!fields.any) return self.throwError("TypeError", "Temporal.PlainDateTime.prototype.with: no supported fields");
     const options = if (args.len > 1) args[1] else Value.undef();
     const y = fields.date.y orelse t.year;
     const object_options_reject = try readOverflowRejectIfOptionsObject(self, options);
     const constrained_m = try resolvePlainDateWithMonth(self, t.calendar, fields.date, y, t.year, t.month, true);
-    const d = fields.date.d orelse t.day;
-    const constrained = try regulateCalendarDate(self, t.calendar, @floatFromInt(y), @floatFromInt(@as(i64, constrained_m)), @floatFromInt(d), true);
+    const d: f64 = fields.date.d orelse @floatFromInt(t.day);
+    const constrained = try regulateCalendarDate(self, t.calendar, @floatFromInt(y), @floatFromInt(@as(i64, constrained_m)), d, true);
     const reject = object_options_reject orelse try readOverflowReject(self, options);
     const r = if (reject) blk: {
         const reject_m = try resolvePlainDateWithMonth(self, t.calendar, fields.date, y, t.year, t.month, false);
-        break :blk try regulateCalendarDate(self, t.calendar, @floatFromInt(y), @floatFromInt(@as(i64, reject_m)), @floatFromInt(d), false);
+        break :blk try regulateCalendarDate(self, t.calendar, @floatFromInt(y), @floatFromInt(@as(i64, reject_m)), d, false);
     } else constrained;
     const tm = try regulatePlainTimeRawFields(self, fields.time, reject);
     const o = try makeTemporal(self, .plain_date_time, "\x00T.PlainDateTime");
@@ -49860,11 +51634,12 @@ fn temporalPlainYearMonthConstructorFn(ctx: *anyopaque, this: Value, args: []con
     const cal = if (args.len > 2 and !args[2].isUndefined()) try toCalendarId(self, args[2], false) else "iso8601";
     const refd = if (args.len > 3 and !args[3].isUndefined()) try temporalIntArg(self, args[3], "day") else 1;
     if (m < 1 or m > 12) return self.throwError("RangeError", "month out of range");
+    const yi = try temporalBoundedI64(self, y, -271821, 275760, "year out of range");
     const month: u8 = @intFromFloat(m);
-    try checkIsoYearMonth(self, @intFromFloat(y), month);
-    const dim = isoDaysInMonth(@intFromFloat(y), month);
+    try checkIsoYearMonth(self, yi, month);
+    const dim = isoDaysInMonth(yi, month);
     if (refd < 1 or refd > @as(f64, @floatFromInt(dim))) return self.throwError("RangeError", "day out of range");
-    const cd = calendarDateFromIso(cal, @intFromFloat(y), month, @intFromFloat(refd));
+    const cd = calendarDateFromIso(cal, yi, month, @intFromFloat(refd));
     const o = try makeTemporal(self, .plain_year_month, "\x00T.PlainYearMonth");
     o.temporalData().?.year = @intCast(cd.y);
     o.temporalData().?.month = cd.m;
@@ -50173,9 +51948,11 @@ fn temporalYearMonthCompareFn(ctx: *anyopaque, this: Value, args: []const Value)
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const a = try toYearMonthFields(self, if (args.len > 0) args[0] else Value.undef(), true);
     const b = try toYearMonthFields(self, if (args.len > 1) args[1] else Value.undef(), true);
-    const ka = (a.y * 12 + a.m) * 32 + a.d;
-    const kb = (b.y * 12 + b.m) * 32 + b.d;
-    return Value.num(if (ka < kb) -1 else if (ka > kb) 1 else 0);
+    const ia = calendarDateToIso(a.cal, a.y, a.m, a.d);
+    const ib = calendarDateToIso(b.cal, b.y, b.m, b.d);
+    const da = tDaysFromCivil(ia.y, ia.m, ia.d);
+    const db = tDaysFromCivil(ib.y, ib.m, ib.d);
+    return Value.num(if (da < db) -1 else if (da > db) 1 else 0);
 }
 
 fn addCalendarYearMonthYears(cal: []const u8, y0: i64, m0: u8, d0: u8, years: i64, reject: bool) ?Civil {
@@ -50339,11 +52116,12 @@ fn temporalPlainMonthDayConstructorFn(ctx: *anyopaque, this: Value, args: []cons
     const cal = if (args.len > 2 and !args[2].isUndefined()) try toCalendarId(self, args[2], false) else "iso8601";
     const refy: f64 = if (args.len > 3 and !args[3].isUndefined()) try temporalIntArg(self, args[3], "year") else 1972;
     if (m < 1 or m > 12) return self.throwError("RangeError", "month out of range");
-    const dim = isoDaysInMonth(@intFromFloat(refy), @intFromFloat(m));
+    const ref_yi = try temporalBoundedI64(self, refy, -271821, 275760, "year out of range");
+    const dim = isoDaysInMonth(ref_yi, @intFromFloat(m));
     if (d < 1 or d > @as(f64, @floatFromInt(dim))) return self.throwError("RangeError", "day out of range");
     try checkIsoDate(self, refy, m, d);
     const o = try makeTemporal(self, .plain_month_day, "\x00T.PlainMonthDay");
-    o.temporalData().?.year = @intFromFloat(refy);
+    o.temporalData().?.year = @intCast(ref_yi);
     o.temporalData().?.month = @intFromFloat(m);
     o.temporalData().?.day = @intFromFloat(d);
     o.temporalData().?.calendar = cal;
@@ -51645,7 +53423,7 @@ fn toPlainTimeData(self: *Interpreter, v: Value) EvalError!value.TemporalData {
     return toPlainTimeDataOpt(self, v, true, false);
 }
 
-fn readPlainTimeRawFields(self: *Interpreter, v: Value, defaults: [6]i64, require_any: bool) EvalError![6]i64 {
+fn readPlainTimeRawFields(self: *Interpreter, v: Value, defaults: [6]f64, require_any: bool) EvalError![6]f64 {
     // PrepareTemporalFields reads the bag's properties in ALPHABETICAL order;
     // `slot` maps each alphabetical read back into the semantic vals layout
     // {hour, minute, second, ms, us, ns} that setTimeFields expects, so only
@@ -51658,23 +53436,24 @@ fn readPlainTimeRawFields(self: *Interpreter, v: Value, defaults: [6]i64, requir
         const pv = try self.getProperty(v, nm);
         if (pv.isUndefined()) continue;
         any = true;
-        vals[slot[i]] = @intFromFloat(try temporalIntArg(self, pv, nm));
+        vals[slot[i]] = try temporalIntArg(self, pv, nm);
     }
     if (!any and require_any) return self.throwError("TypeError", "invalid PlainTime fields");
     return vals;
 }
 
-fn regulatePlainTimeRawFields(self: *Interpreter, raw: [6]i64, reject: bool) EvalError!value.TemporalData {
-    const maxes = [_]i64{ 23, 59, 59, 999, 999, 999 };
-    var vals: [6]i64 = undefined;
+fn regulatePlainTimeRawFields(self: *Interpreter, raw: [6]f64, reject: bool) EvalError!value.TemporalData {
+    const maxes = [_]f64{ 23, 59, 59, 999, 999, 999 };
+    var vals: [6]f64 = undefined;
     for (raw, 0..) |n, i| {
         // RegulateTime: overflow "reject" throws on an out-of-range field;
-        // "constrain" (the default) clamps it (so `{ second: 60 }` => 59).
+        // "constrain" (the default) clamps it (so `{ second: 60 }` => 59 and
+        // `{ hour: 1e30 }` => 23 without overflowing @intFromFloat).
         if (reject and (n < 0 or n > maxes[i])) return self.throwError("RangeError", "time component out of range");
-        vals[i] = @max(0, @min(maxes[i], n));
+        vals[i] = @max(0.0, @min(maxes[i], n));
     }
     var t: value.TemporalData = .{ .kind = .plain_time };
-    setTimeFields(&t, .{ @floatFromInt(vals[0]), @floatFromInt(vals[1]), @floatFromInt(vals[2]), @floatFromInt(vals[3]), @floatFromInt(vals[4]), @floatFromInt(vals[5]) });
+    setTimeFields(&t, vals);
     return t;
 }
 
@@ -52730,8 +54509,7 @@ fn temporalInstantFromEpochFn(comptime unit_ns: i128) value.NativeFn {
 // ---- Temporal.Now ---------------------------------------------------
 
 fn nowEpochNs(self: *Interpreter) i128 {
-    _ = self;
-    return @as(i128, @intFromFloat(currentTimeMilliseconds())) * nsPerUnit(.millisecond);
+    return @as(i128, @intFromFloat(self.dateNowMilliseconds())) * nsPerUnit(.millisecond);
 }
 
 fn temporalNowInstantFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -53527,6 +55305,8 @@ fn parseTimeZoneBare(self: *Interpreter, s: []const u8) EvalError!TimeZone {
             i += 2;
             if (i < s.len and (s[i] == ':' or (!minute_had_colon and std.ascii.isDigit(s[i]))))
                 return self.throwError("RangeError", "sub-minute time zone offsets are not valid");
+        } else if (minute_had_colon) {
+            return self.throwError("RangeError", "invalid offset time zone");
         }
         if (i != s.len) return self.throwError("RangeError", "invalid offset time zone");
         if (oh > 23 or om > 59) return self.throwError("RangeError", "offset out of range");
@@ -54385,10 +56165,24 @@ fn temporalZdtRoundFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
         const rounded_days = applyRounding(t.epoch_ns - start_ns, end_ns - start_ns, opts.mode);
         return zdtMakeWithCalendar(self, start_ns + rounded_days * (end_ns - start_ns), t.tz_name, t.tz_offset_ns, t.calendar);
     }
-    // Round the local wall-clock, then re-apply the offset.
-    const local = t.epoch_ns + t.tz_offset_ns;
-    const rounded = roundInstantNs(local, opts.smallest, opts.increment, opts.mode);
-    return zdtMake(self, rounded - t.tz_offset_ns, t.tz_name, t.tz_offset_ns);
+    // Sub-day rounding: round wall-clock time-of-day in the actual DST-aware
+    // local zone (preserving calendar) and resolve via PREFER current offset
+    // with compatible disambiguation per TC39 Temporal ZonedDateTime.round.
+    const l = zdtLocal(t);
+    const tod = timeToNs(&l);
+    const rounded_tod = roundNs(tod, opts.smallest, opts.increment, opts.mode);
+    const extra_days: i64 = @intCast(@divFloor(rounded_tod, DAY_NS));
+    const rem_tod = @mod(rounded_tod, DAY_NS);
+    const base_iso = calendarDateToIso(t.calendar, l.year, l.month, l.day);
+    const target_iso = isoDateAdd(base_iso.y, base_iso.m, base_iso.d, 0, 0, 0, extra_days);
+    const local_ns = @as(i128, tDaysFromCivil(target_iso.y, target_iso.m, target_iso.d)) * DAY_NS + rem_tod;
+    const tz = TimeZone{ .name = t.tz_name, .offset_ns = t.tz_offset_ns };
+    const cur_off: i128 = zdtOffsetAt(t);
+    const resolved_off: i128 = if (zdtOffsetMatchesLocal(tz, local_ns, cur_off))
+        cur_off
+    else
+        @as(i128, try zdtOffsetForLocalDisambiguation(self, tz, local_ns, .compatible));
+    return zdtMakeWithCalendar(self, local_ns - resolved_off, t.tz_name, t.tz_offset_ns, t.calendar);
 }
 
 fn temporalZdtEqualsFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -54416,7 +56210,7 @@ fn temporalZdtWithFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     var l = zdtLocal(t);
     try rejectObjectWithCalendarOrTimeZone(self, bag);
 
-    const cur_time = [_]i64{ l.hour, l.minute, l.second, l.millisecond, l.microsecond, l.nanosecond };
+    const cur_time = [_]f64{ @floatFromInt(l.hour), @floatFromInt(l.minute), @floatFromInt(l.second), @floatFromInt(l.millisecond), @floatFromInt(l.microsecond), @floatFromInt(l.nanosecond) };
     const fields = try readPlainDateTimeWithFields(self, bag, t.calendar, cur_time, true);
     const offset_field = fields.offset;
     if (!fields.any and offset_field == null)
@@ -54426,15 +56220,15 @@ fn temporalZdtWithFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     if (!options.isUndefined() and (!options.isObject() or options.asObj().is_symbol or options.asObj().is_bigint)) {
         const y0 = fields.date.y orelse l.year;
         const m0 = try resolvePlainDateWithMonth(self, t.calendar, fields.date, y0, l.year, l.month, true);
-        const d0 = fields.date.d orelse l.day;
-        _ = try regulateCalendarDate(self, t.calendar, @floatFromInt(y0), @floatFromInt(@as(i64, m0)), @floatFromInt(d0), true);
+        const d0: f64 = fields.date.d orelse @floatFromInt(l.day);
+        _ = try regulateCalendarDate(self, t.calendar, @floatFromInt(y0), @floatFromInt(@as(i64, m0)), d0, true);
     }
     const zdt_opts = try readZdtOptions(self, options);
     const reject = zdt_opts.reject;
     const y = fields.date.y orelse l.year;
     const m = try resolvePlainDateWithMonth(self, t.calendar, fields.date, y, l.year, l.month, !reject);
-    const d = fields.date.d orelse l.day;
-    const r = try regulateCalendarDate(self, t.calendar, @floatFromInt(y), @floatFromInt(@as(i64, m)), @floatFromInt(d), !reject);
+    const d: f64 = fields.date.d orelse @floatFromInt(l.day);
+    const r = try regulateCalendarDate(self, t.calendar, @floatFromInt(y), @floatFromInt(@as(i64, m)), d, !reject);
     const tm = try regulatePlainTimeRawFields(self, fields.time, reject);
     l.year = @intCast(r.y);
     l.month = r.m;
@@ -54449,15 +56243,12 @@ fn temporalZdtWithFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     const local_ns = @as(i128, tDaysFromCivil(iso.y, iso.m, iso.d)) * 86_400_000_000_000 + timeToNs(&l);
     const tz = TimeZone{ .name = t.tz_name, .offset_ns = t.tz_offset_ns };
     const actual_offset = try zdtOffsetForLocalDisambiguation(self, tz, local_ns, zdt_opts.disambiguation);
-    const epoch_offset: i128 = if (offset_field) |off| blk: {
-        break :blk switch (zdt_opts.offset_behavior) {
-            .use => off,
-            .ignore, .prefer => @as(i128, actual_offset),
-            .reject => if (off == @as(i128, actual_offset)) @as(i128, actual_offset) else return self.throwError("RangeError", "offset does not match time zone"),
-        };
-    } else switch (zdt_opts.offset_behavior) {
+    const candidate_off: i128 = offset_field orelse @as(i128, zdtOffsetAt(t));
+    const epoch_offset: i128 = switch (zdt_opts.offset_behavior) {
+        .use => candidate_off,
         .ignore => @as(i128, actual_offset),
-        .use, .prefer, .reject => @as(i128, zdtOffsetAt(t)),
+        .prefer => if (zdtOffsetMatchesLocal(tz, local_ns, candidate_off)) candidate_off else @as(i128, actual_offset),
+        .reject => if (zdtOffsetMatchesLocal(tz, local_ns, candidate_off)) candidate_off else return self.throwError("RangeError", "offset does not match time zone"),
     };
     return zdtMakeWithCalendar(self, local_ns - epoch_offset, t.tz_name, t.tz_offset_ns, t.calendar);
 }
@@ -54483,7 +56274,9 @@ fn temporalZdtWithPlainTimeFn(ctx: *anyopaque, this: Value, args: []const Value)
     nl.nanosecond = tm.nanosecond;
     const iso = calendarDateToIso(t.calendar, nl.year, nl.month, nl.day);
     const local_ns = @as(i128, tDaysFromCivil(iso.y, iso.m, iso.d)) * 86_400_000_000_000 + timeToNs(&nl);
-    return zdtMakeWithCalendar(self, local_ns - t.tz_offset_ns, t.tz_name, t.tz_offset_ns, t.calendar);
+    const tz = TimeZone{ .name = t.tz_name, .offset_ns = t.tz_offset_ns };
+    const offset = try zdtOffsetForLocalDisambiguation(self, tz, local_ns, .compatible);
+    return zdtMakeWithCalendar(self, local_ns - @as(i128, offset), t.tz_name, t.tz_offset_ns, t.calendar);
 }
 
 fn temporalZdtWithTimeZoneFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -54515,7 +56308,7 @@ fn temporalZdtStartOfDayFn(ctx: *anyopaque, this: Value, args: []const Value) va
     if (skippedMidnightStartEpoch(t.tz_name, iso.y, iso.m, iso.d)) |epoch|
         return zdtMakeWithCalendar(self, epoch, t.tz_name, t.tz_offset_ns, t.calendar);
     const epoch_ns = try zdtStartOfDayEpochNs(self, t, l.year, l.month, l.day);
-    return zdtMake(self, epoch_ns, t.tz_name, t.tz_offset_ns);
+    return zdtMakeWithCalendar(self, epoch_ns, t.tz_name, t.tz_offset_ns, t.calendar);
 }
 
 /// Coerce to ZonedDateTime data (an instance or a "…[TimeZone]" string).
@@ -54572,19 +56365,9 @@ fn temporalZdtFromFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
         const zdt_opts = try readZdtOptions(self, options);
         break :blk try toZdtArg(self, item, !zdt_opts.reject, zdt_opts.offset_behavior, zdt_opts.disambiguation);
     };
-    const o = try zdtMake(self, d.epoch_ns, d.tz_name, d.tz_offset_ns);
-    const t = o.asObj().temporalData().?;
-    t.year = d.year;
-    t.month = d.month;
-    t.day = d.day;
-    t.hour = d.hour;
-    t.minute = d.minute;
-    t.second = d.second;
-    t.millisecond = d.millisecond;
-    t.microsecond = d.microsecond;
-    t.nanosecond = d.nanosecond;
-    t.calendar = d.calendar;
-    return o;
+    // Derive local wall-clock & calendar date from (epoch_ns, tz, calendar) so
+    // non-ISO calendars never expose raw parsed ISO/UTC fields via zdtLocal.
+    return zdtMakeWithCalendar(self, d.epoch_ns, d.tz_name, d.tz_offset_ns, d.calendar);
 }
 
 /// Make a Temporal type prototype (stored under `proto_key` for `makeTemporal`),
@@ -61560,127 +63343,42 @@ fn symbolProto(self: *Interpreter) ?*value.Object {
     return if (p.isObject()) p.asObj() else null;
 }
 
-/// `Date(...)` / `new Date(...)` → a Date object for the computed time.
-/// Parse an ECMA-262 Date Time String Format string to a time value (ms since
-/// epoch), or NaN. Handles YYYY[-MM[-DD]][THH:mm[:ss[.sss]]][Z|±HH:mm]; a
-/// date-only or zoneless date-time is interpreted as UTC (this engine has no
-/// local time zone).
-fn parseDateStringUTCScale(s_in: []const u8) f64 {
+/// Parse an ECMAScript date string in the process default zone. Date-only ISO
+/// strings denote UTC, while a date-time without a UTC designator or numeric
+/// offset denotes local time.
+pub fn parseDateString(s_in: []const u8) f64 {
     const nan = std.math.nan(f64);
     const s = std.mem.trim(u8, s_in, " \t\n\r\x0c\x0b");
     if (s.len == 0) return nan;
     if (s[0] < '0' or s[0] > '9') {
         if (s[0] != '+' and s[0] != '-') return dateParseLegacyUTC(s);
     }
-    if (dateParseW3CNoteUTC(s)) |v| return v;
-    var i: usize = 0;
-    const readN = struct {
-        fn f(str: []const u8, idx: *usize, count: usize) ?i64 {
-            if (idx.* + count > str.len) return null;
-            var v: i64 = 0;
-            for (str[idx.* .. idx.* + count]) |c| {
-                if (c < '0' or c > '9') return null;
-                v = v * 10 + (c - '0');
-            }
-            idx.* += count;
-            return v;
-        }
-    }.f;
-    var ysign: i64 = 1;
-    var ylen: usize = 4;
-    if (s[0] == '+') {
-        i += 1;
-        ylen = 6;
-    } else if (s[0] == '-') {
-        ysign = -1;
-        i += 1;
-        ylen = 6;
+    // 1. Strict ECMA-262 21.4.1.32 Date Time String Format via DateIsoCodec
+    //    (validates daysInMonth, hour-24 before offset & fractional digits,
+    //    offset bounds oh<=23/om<=59, and date-only vs time+tz).
+    if (intl_tz_cache.DateIsoCodec.parseIsoDateTime(s)) |iso| {
+        const wall: f64 = @floatFromInt(iso.epoch_ms);
+        if (!iso.is_local) return wall;
+        const local_ns = @as(i128, iso.epoch_ms) * 1_000_000;
+        const offset_ns = zdtActualOffsetForLocal(nowTimeZone(), local_ns);
+        return Interpreter.dateTimeClip(wall - @as(f64, @floatFromInt(offset_ns)) / 1_000_000.0);
     }
-    const yv = readN(s, &i, ylen) orelse return nan;
-    if (ysign < 0 and yv == 0) return nan;
-    const year = ysign * yv;
-    var month: i64 = 1;
-    var day: i64 = 1;
-    if (i < s.len and s[i] == '-') {
-        i += 1;
-        month = readN(s, &i, 2) orelse return nan;
-        if (i < s.len and s[i] == '-') {
-            i += 1;
-            day = readN(s, &i, 2) orelse return nan;
-        }
+    // 2. Browser-compatible W3C NOTE-datetime space-separated extension.
+    if (dateParseW3CNote(s)) |w3c| {
+        const wall: f64 = @floatFromInt(w3c.epoch_ms);
+        if (!w3c.is_local) return Interpreter.dateTimeClip(wall);
+        const local_ns = @as(i128, w3c.epoch_ms) * 1_000_000;
+        const offset_ns = zdtActualOffsetForLocal(nowTimeZone(), local_ns);
+        return Interpreter.dateTimeClip(wall - @as(f64, @floatFromInt(offset_ns)) / 1_000_000.0);
     }
-    var hour: i64 = 0;
-    var minute: i64 = 0;
-    var sec: i64 = 0;
-    var ms: i64 = 0;
-    if (i < s.len and (s[i] == 'T' or s[i] == 't')) {
-        i += 1;
-        hour = readN(s, &i, 2) orelse return nan;
-        if (i >= s.len or s[i] != ':') return nan;
-        i += 1;
-        minute = readN(s, &i, 2) orelse return nan;
-        if (minute > 59) return nan;
-        if (i < s.len and s[i] == ':') {
-            i += 1;
-            sec = readN(s, &i, 2) orelse return nan;
-            if (i < s.len and s[i] == '.') {
-                i += 1;
-                var fcount: usize = 0;
-                while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {
-                    if (fcount < 3) {
-                        ms = ms * 10 + (s[i] - '0');
-                        fcount += 1;
-                    }
-                }
-                if (fcount == 0) return nan;
-                while (fcount < 3) : (fcount += 1) ms *= 10;
-            }
-        }
-    }
-    if (i < s.len and (s[i] == 'Z' or s[i] == 'z')) {
-        i += 1;
-    } else if (i < s.len and (s[i] == '+' or s[i] == '-')) {
-        const osign: i64 = if (s[i] == '-') -1 else 1;
-        i += 1;
-        const oh = readN(s, &i, 2) orelse return nan;
-        if (i < s.len and s[i] == ':') i += 1;
-        const om = readN(s, &i, 2) orelse return nan;
-        minute -= osign * (oh * 60 + om);
-    }
-    if (i != s.len) return nan;
-    if (month < 1 or month > 12 or day < 1 or day > 31) return nan;
-    if (hour > 24 or sec > 59) return nan;
-    if (hour == 24 and (minute != 0 or sec != 0 or ms != 0)) return nan;
-    const days = Interpreter.daysFromCivil(year, month, day);
-    const total = days * 86_400_000 + hour * 3_600_000 + minute * 60_000 + sec * 1000 + ms;
-    const f: f64 = @floatFromInt(total);
-    if (std.math.isNan(f) or @abs(f) > 8.64e15) return nan;
-    return f;
-}
-
-/// Parse an ECMAScript date string in the process default zone. Date-only
-/// strings denote UTC, while a date-time without a UTC designator or numeric
-/// offset denotes local time. The syntax parser above returns civil fields on
-/// the UTC scale so this shared boundary also serves embedding date factories.
-pub fn parseDateString(s_in: []const u8) f64 {
-    const parsed = parseDateStringUTCScale(s_in);
-    if (!std.math.isFinite(parsed)) return parsed;
-    const s = std.mem.trim(u8, s_in, " \t\n\r\x0c\x0b");
-    const separator = std.mem.indexOfAny(u8, s, "Tt ") orelse return parsed;
-    const time_suffix = s[separator + 1 ..];
-    if (std.mem.indexOfAny(u8, time_suffix, "Zz+-") != null or std.mem.indexOf(u8, time_suffix, "GMT") != null)
-        return parsed;
-    const local_ns = @as(i128, @intFromFloat(@trunc(parsed))) * 1_000_000;
-    const offset_ns = zdtActualOffsetForLocal(nowTimeZone(), local_ns);
-    return Interpreter.dateTimeClip(parsed - @as(f64, @floatFromInt(offset_ns)) / 1_000_000.0);
+    return nan;
 }
 
 /// Browser-compatible W3C NOTE-datetime extension used by SpiderMonkey staging:
 /// `YYYY-M-D HH:mm[:ss[.sss]][Z|±HH[:mm]|±HHmm]`. The relaxed one/two-digit
 /// fields apply only to the space separator form; the ISO `T` form remains strict.
-fn dateParseW3CNoteUTC(s: []const u8) ?f64 {
+fn dateParseW3CNote(s: []const u8) ?intl_tz_cache.DateIsoCodec.ParsedIsoDateTime {
     if (std.mem.indexOfScalar(u8, s, ' ') == null) return null;
-    const nan = std.math.nan(f64);
     var i: usize = 0;
     const readFixed = struct {
         fn f(str: []const u8, idx: *usize, count: usize) ?i64 {
@@ -61718,8 +63416,9 @@ fn dateParseW3CNoteUTC(s: []const u8) ?f64 {
         ylen = 6;
     }
     const yv = readFixed(s, &i, ylen) orelse return null;
-    if (ysign < 0 and yv == 0) return nan;
+    if (ysign < 0 and yv == 0) return null;
     const year = ysign * yv;
+    if (year < -271822 or year > 275761) return null;
     if (i >= s.len or s[i] != '-') return null;
     i += 1;
     const month = readOneOrTwo(s, &i) orelse return null;
@@ -61732,54 +63431,64 @@ fn dateParseW3CNoteUTC(s: []const u8) ?f64 {
     const hour = readOneOrTwo(s, &i) orelse return null;
     if (i >= s.len or s[i] != ':') return null;
     i += 1;
-    var minute = readOneOrTwo(s, &i) orelse return null;
-    if (minute > 59) return nan;
+    const minute = readOneOrTwo(s, &i) orelse return null;
+    if (minute > 59) return null;
     var sec: i64 = 0;
     var ms: i64 = 0;
+    var any_nonzero_frac = false;
     if (i < s.len and s[i] == ':') {
         i += 1;
         sec = readOneOrTwo(s, &i) orelse return null;
-        if (sec > 59) return nan;
+        if (sec > 59) return null;
         if (i < s.len and s[i] == '.') {
             i += 1;
             var fcount: usize = 0;
             while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {
+                if (s[i] != '0') any_nonzero_frac = true;
                 if (fcount < 3) {
                     ms = ms * 10 + (s[i] - '0');
                     fcount += 1;
                 }
             }
-            if (fcount == 0) return nan;
+            if (fcount == 0) return null;
             while (fcount < 3) : (fcount += 1) ms *= 10;
         }
     }
 
+    if (month < 1 or month > 12) return null;
+    if (day < 1 or day > isoDaysInMonth(year, @intCast(month))) return null;
+    if (hour > 24) return null;
+    // Validate 24:00:00.000 BEFORE applying any timezone offset.
+    if (hour == 24 and (minute != 0 or sec != 0 or ms != 0 or any_nonzero_frac)) return null;
+
+    var is_local = true;
+    var tz_offset_ms: i64 = 0;
     if (i < s.len and (s[i] == 'Z' or s[i] == 'z')) {
+        is_local = false;
         i += 1;
     } else if (i < s.len and (s[i] == '+' or s[i] == '-')) {
+        is_local = false;
         const osign: i64 = if (s[i] == '-') -1 else 1;
         i += 1;
-        const oh = readFixed(s, &i, 2) orelse return nan;
+        const oh = readFixed(s, &i, 2) orelse return null;
         var om: i64 = 0;
         if (i < s.len and s[i] == ':') {
             i += 1;
-            om = readFixed(s, &i, 2) orelse return nan;
+            om = readFixed(s, &i, 2) orelse return null;
         } else if (i < s.len and s[i] >= '0' and s[i] <= '9') {
-            om = readFixed(s, &i, 2) orelse return nan;
+            om = readFixed(s, &i, 2) orelse return null;
         }
-        if (oh > 23 or om > 59) return nan;
-        minute -= osign * (oh * 60 + om);
+        if (oh > 23 or om > 59) return null;
+        tz_offset_ms = osign * (oh * 3_600_000 + om * 60_000);
     }
 
     if (i != s.len) return null;
-    if (month < 1 or month > 12 or day < 1 or day > 31) return nan;
-    if (hour > 24) return nan;
-    if (hour == 24 and (minute != 0 or sec != 0 or ms != 0)) return nan;
     const days = Interpreter.daysFromCivil(year, month, day);
-    const total = days * 86_400_000 + hour * 3_600_000 + minute * 60_000 + sec * 1000 + ms;
-    const f: f64 = @floatFromInt(total);
-    if (std.math.isNan(f) or @abs(f) > 8.64e15) return nan;
-    return f;
+    const day_ms = std.math.mul(i64, days, 86_400_000) catch return null;
+    const tod_ms = hour * 3_600_000 + minute * 60_000 + sec * 1000 + ms;
+    const with_time = std.math.add(i64, day_ms, tod_ms) catch return null;
+    const epoch_ms = std.math.sub(i64, with_time, tz_offset_ms) catch return null;
+    return .{ .epoch_ms = epoch_ms, .is_local = is_local };
 }
 
 fn dateMonthIndex(s: []const u8) ?i64 {
@@ -61834,18 +63543,20 @@ fn dateParseLegacyUTC(s: []const u8) f64 {
     const month = dateMonthIndex(month_tok) orelse return nan;
     const day = std.fmt.parseInt(i64, day_tok, 10) catch return nan;
     const year = std.fmt.parseInt(i64, year_tok, 10) catch return nan;
+    if (year < -271822 or year > 275761) return nan;
     var hour: i64 = 0;
     var minute: i64 = 0;
     var sec: i64 = 0;
     if (!dateParseTime(time_tok, &hour, &minute, &sec)) return nan;
-    if (day < 1 or day > 31) return nan;
+    if (hour == 24 and (minute != 0 or sec != 0)) return nan;
+    if (day < 1 or day > isoDaysInMonth(year, @intCast(month))) return nan;
 
     // Date.prototype.toString uses `GMT±HHMM`; Date.parse must round-trip that
     // implementation-produced representation. UTC/GMT without a suffix has a
     // zero offset. Other legacy abbreviations retain the historical UTC
     // interpretation until their grammar is implemented explicitly.
     const zone = toks[5];
-    if (std.mem.startsWith(u8, zone, "GMT") and zone.len > 3) {
+    if ((std.mem.startsWith(u8, zone, "GMT") or std.mem.startsWith(u8, zone, "UTC")) and zone.len > 3) {
         if (zone[3] != '+' and zone[3] != '-') return nan;
         const sign: i64 = if (zone[3] == '-') -1 else 1;
         var digits: [4]u8 = undefined;
@@ -61864,7 +63575,9 @@ fn dateParseLegacyUTC(s: []const u8) f64 {
     }
 
     const days = Interpreter.daysFromCivil(year, month, day);
-    const total = days * 86_400_000 + hour * 3_600_000 + minute * 60_000 + sec * 1000;
+    const day_ms = std.math.mul(i64, days, 86_400_000) catch return nan;
+    const tod_ms = hour * 3_600_000 + minute * 60_000 + sec * 1000;
+    const total = std.math.add(i64, day_ms, tod_ms) catch return nan;
     const f: f64 = @floatFromInt(total);
     if (std.math.isNan(f) or @abs(f) > 8.64e15) return nan;
     return f;
@@ -61881,7 +63594,7 @@ fn dateConstructor(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) {
-        const d = (try self.makeDate(currentTimeMilliseconds())).asObj();
+        const d = (try self.makeDate(self.dateNowMilliseconds())).asObj();
         return (try self.dateMethod(d, "toString", &.{})) orelse Value.str("Invalid Date");
     }
     if (args.len >= 2) {
@@ -61905,7 +63618,7 @@ fn dateConstructor(ctx: *anyopaque, this: Value, args: []const Value) value.Host
         // ToNumber(prim): a Symbol or BigInt primitive throws a TypeError.
         return self.makeDate(try self.toNumberV(prim));
     }
-    return self.makeDate(currentTimeMilliseconds());
+    return self.makeDate(self.dateNowMilliseconds());
 }
 
 /// `Date.UTC(year [, month, day, hours, min, sec, ms])` — the time value for
@@ -61942,12 +63655,13 @@ pub fn currentTimeMilliseconds() f64 {
     return agent.wallNowMs();
 }
 
-/// `Date.now()` — Unix epoch milliseconds from the system wall clock.
+/// `Date.now()` — Unix epoch milliseconds, from the system wall clock unless
+/// the host set the time.
 fn dateNow(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     _ = args;
-    _ = ctx;
-    return Value.num(currentTimeMilliseconds());
+    const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    return Value.num(self.dateNowMilliseconds());
 }
 
 /// `Symbol([description])` — returns a fresh unique symbol. It has [[Construct]]
@@ -68302,8 +70016,8 @@ test "runtime class private environments preserve reuse shadowing and identity" 
     var machine = Interpreter{ .arena = allocator, .env = &environment, .root_shape = root_shape };
 
     const outer_members = [_]ast.ClassMember{
-        .{ .key = "#outer", .is_field = true },
-        .{ .key = "#shared", .is_field = true },
+        .{ .key = "#outer", .is_field = true, .is_private = true },
+        .{ .key = "#shared", .is_field = true, .is_private = true },
     };
     const outer = (try machine.prepareClassPrivateEnvironment(&outer_members)) orelse return error.TestUnexpectedResult;
     const outer_name = outer.get("#outer") orelse return error.TestUnexpectedResult;
@@ -68314,8 +70028,8 @@ test "runtime class private environments preserve reuse shadowing and identity" 
     try std.testing.expectEqual(outer, (try machine.prepareClassPrivateEnvironment(&public_only)).?);
 
     const inner_members = [_]ast.ClassMember{
-        .{ .key = "#shared", .is_field = true },
-        .{ .key = "#inner", .is_field = true },
+        .{ .key = "#shared", .is_field = true, .is_private = true },
+        .{ .key = "#inner", .is_field = true, .is_private = true },
     };
     const inner = (try machine.prepareClassPrivateEnvironment(&inner_members)) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings(outer_name, inner.get("#outer") orelse return error.TestUnexpectedResult);

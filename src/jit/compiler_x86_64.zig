@@ -794,7 +794,7 @@ pub fn compileNumericCode(
             try asm_.aluImm64(.sub, .r14, 1);
             budget_fixups[ip] = try asm_.jccPlaceholder(.b);
             try asm_.aluImm64(.sub, .r13, 1);
-            checkpoint_fixups[ip] = try asm_.jccPlaceholder(.e);
+            checkpoint_fixups[ip] = try asm_.jccPlaceholder(.be);
             operation_offsets[ip] = asm_.position();
             slow_control_fixups[ip] = try emitOperation(
                 &asm_,
@@ -913,7 +913,7 @@ pub fn compileNumericCode(
         .native_pc_map = native_pc_map,
         .frame_slots = chunk.local_count,
         .required_numeric_slots = required_numeric_slots,
-        .required_u32_slots = selection.locals & compiler.lowBits(chunk.param_count),
+        .required_u32_slots = if (selection.locals != 0) compiler.lowBits(chunk.param_count) else 0,
         .max_stack_depth = analysis.max_stack_depth,
         .manages_steps = true,
     };

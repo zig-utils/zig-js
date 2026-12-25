@@ -350,9 +350,16 @@ pub const LockedArena = struct {
 
     inner: std.mem.Allocator,
     lock: std.atomic.Value(u32) = .init(0),
+    /// Globally unique monotonic owner ID assigned on first TLS slab refill so
+    /// a newly created Context reusing a freed `LockedArena` address never
+    /// aliases another thread's stale `local_owner` pointer (ABA UAF).
+    id: std.atomic.Value(u64) = .init(0),
     local_chunks: std.ArrayListUnmanaged(LocalChunk) = .empty,
 
+    var next_id: std.atomic.Value(u64) = .init(1);
+
     threadlocal var local_owner: ?*LockedArena = null;
+    threadlocal var local_owner_id: u64 = 0;
     threadlocal var local_start: usize = 0;
     threadlocal var local_cursor: usize = 0;
     threadlocal var local_end: usize = 0;
@@ -373,8 +380,10 @@ pub const LockedArena = struct {
     }
 
     inline fn resetLocalFor(self: *LockedArena) void {
-        if (local_owner == self) {
+        const my_id = self.id.load(.acquire);
+        if (local_owner == self and my_id != 0 and local_owner_id == my_id) {
             local_owner = null;
+            local_owner_id = 0;
             local_start = 0;
             local_cursor = 0;
             local_end = 0;
@@ -383,7 +392,8 @@ pub const LockedArena = struct {
 
     fn allocLocalExisting(self: *LockedArena, len: usize, alignment: std.mem.Alignment) ?[*]u8 {
         if (!canUseLocal(len, alignment)) return null;
-        if (local_owner != self) return null;
+        const my_id = self.id.load(.acquire);
+        if (my_id == 0 or local_owner != self or local_owner_id != my_id) return null;
         const aligned = alignment.forward(local_cursor);
         if (aligned > local_end or len > local_end - aligned) return null;
         local_cursor = aligned + len;
@@ -391,7 +401,8 @@ pub const LockedArena = struct {
     }
 
     fn ownsCurrentLocal(self: *LockedArena, ptr: [*]u8) bool {
-        if (local_owner != self) return false;
+        const my_id = self.id.load(.acquire);
+        if (my_id == 0 or local_owner != self or local_owner_id != my_id) return false;
         const addr = @intFromPtr(ptr);
         return addr >= local_start and addr < local_end;
     }
@@ -409,11 +420,17 @@ pub const LockedArena = struct {
         self.acquire();
         defer self.unlock();
 
+        var my_id = self.id.load(.monotonic);
+        if (my_id == 0) {
+            my_id = next_id.fetchAdd(1, .monotonic);
+            self.id.store(my_id, .release);
+        }
         const raw = self.inner.vtable.alloc(self.inner.ptr, local_chunk_bytes, local_chunk_alignment, ret_addr) orelse return null;
         const start = @intFromPtr(raw);
         const end = start + local_chunk_bytes;
         self.local_chunks.append(self.inner, .{ .start = start, .end = end }) catch return null;
         local_owner = self;
+        local_owner_id = my_id;
         local_start = start;
         local_cursor = start;
         local_end = end;
@@ -1881,6 +1898,9 @@ pub const GcCellBacking = struct {
     /// Targets are computed lazily after the collector's pre-move sweep, then
     /// frozen while reservations temporarily raise live-slot counts.
     relocation_target_chunks: [bucket_count]?usize = .{ null, null, null, null, null, null },
+    relocation_free_cursor: [bucket_count]usize = .{ 0, 0, 0, 0, 0, 0 },
+    relocation_bump_cursor: [bucket_count]usize = .{ 0, 0, 0, 0, 0, 0 },
+    relocation_identity_epoch_dirty: bool = false,
     relocation_planning: bool = false,
     /// Last chunk that classified an owned pointer for each bucket. GC frees
     /// and teardown usually arrive in chunk-local runs, so this avoids restarting
@@ -2121,7 +2141,9 @@ pub const GcCellBacking = struct {
             }
             const min = self.conservative_addr_min.load(.monotonic);
             const max = self.conservative_addr_max.load(.monotonic);
-            const after = self.conservative_addr_sequence.load(.acquire);
+            // Release-ordered RMW fence prevents the prior monotonic loads of
+            // min/max from sinking past the closing seqlock check on ARM64.
+            const after = self.conservative_addr_sequence.fetchAdd(0, .acq_rel);
             if (before == after) return address >= min and address < max;
         }
     }
@@ -2599,11 +2621,20 @@ pub const GcCellBacking = struct {
         std.debug.assert(!self.relocation_planning);
         self.relocation_planning = true;
         self.relocation_target_chunks = .{ null, null, null, null, null, null };
+        self.relocation_free_cursor = .{ 0, 0, 0, 0, 0, 0 };
+        self.relocation_bump_cursor = .{ 0, 0, 0, 0, 0, 0 };
+        self.relocation_identity_epoch_dirty = false;
     }
 
     pub fn endRelocationPlanning(self: *GcCellBacking) void {
         std.debug.assert(self.relocation_planning);
+        if (self.relocation_identity_epoch_dirty) {
+            self.relocation_identity_epoch_dirty = false;
+            self.advanceStableIdentityEpoch();
+        }
         self.relocation_target_chunks = .{ null, null, null, null, null, null };
+        self.relocation_free_cursor = .{ 0, 0, 0, 0, 0, 0 };
+        self.relocation_bump_cursor = .{ 0, 0, 0, 0, 0, 0 };
         self.relocation_planning = false;
     }
 
@@ -2667,18 +2698,24 @@ pub const GcCellBacking = struct {
         if (self.bulk_teardown) return null;
         if (self.relocation_planning) {
             const target = self.relocation_target_chunks[idx] orelse return null;
-            for (0..target) |chunk_idx|
+            while (self.relocation_free_cursor[idx] < target) {
+                const chunk_idx = self.relocation_free_cursor[idx];
                 if (self.takeFreedSlotFromChunkLocked(idx, chunk_idx)) |ptr| {
                     if (self.runtime_attribution_profiler) |profile|
                         profile.recordCellAllocation(bucket_sizes[idx], .relocation);
                     return @ptrCast(ptr);
-                };
-            for (0..target) |chunk_idx|
+                }
+                self.relocation_free_cursor[idx] += 1;
+            }
+            while (self.relocation_bump_cursor[idx] < target) {
+                const chunk_idx = self.relocation_bump_cursor[idx];
                 if (self.bumpFreshSlotInChunkLocked(idx, chunk_idx)) |ptr| {
                     if (self.runtime_attribution_profiler) |profile|
                         profile.recordCellAllocation(bucket_sizes[idx], .relocation);
                     return @ptrCast(ptr);
-                };
+                }
+                self.relocation_bump_cursor[idx] += 1;
+            }
             return null;
         }
         const ptr = self.takeFreedSlotLocked(idx) orelse self.bumpFreshSlotLocked(idx) orelse return null;
@@ -2693,6 +2730,7 @@ pub const GcCellBacking = struct {
         defer self.unlockBucket(idx);
         const ptr: [*]u8 = @ptrCast(allocation);
         std.debug.assert(self.freeOwnedSlotLocked(idx, ptr));
+        if (self.relocation_planning) self.relocation_free_cursor[idx] = 0;
     }
 
     /// Atomically replace one published owned slot with its already-reserved
@@ -2718,7 +2756,11 @@ pub const GcCellBacking = struct {
         self.setCellPublishedLocked(idx, old, false, no_realm);
         self.setCellPublishedLocked(idx, new, true, realm_id);
         std.debug.assert(self.freeOwnedSlotLocked(idx, old_ptr));
-        self.advanceStableIdentityEpoch();
+        if (self.relocation_planning) {
+            self.relocation_identity_epoch_dirty = true;
+        } else {
+            self.advanceStableIdentityEpoch();
+        }
     }
 
     fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
@@ -4577,6 +4619,8 @@ pub const Context = struct {
     /// How the host reports positions in stacks (`ZJSContextSetStackFrameMapper`).
     stack_frame_mapper: ?interp.StackFrameMapper = null,
     stack_frame_mapper_ctx: ?*anyopaque = null,
+    /// What `Date` takes for the current time, or NaN for the system clock.
+    date_now_override: f64 = std.math.nan(f64),
     /// FinalizationRegistry cleanup jobs made ready by a quiescent GC cycle.
     /// The collector only enqueues registries; callbacks run later from the
     /// normal interpreter checkpoint, outside the collector.
@@ -5879,6 +5923,10 @@ pub const Context = struct {
             .promise_state_locking = options.concurrent_gc or options.parallel_gc or options.parallel_js,
             .wasm_features = options.wasm_features,
         };
+        errdefer {
+            self.sab_retains.deinit();
+            self.jit_owner.deinit();
+        }
         self.env.useRealmHashKeys(self.root_shape);
         self.gc_par_enabled = options.parallel_midscript_gc;
         self.gc_cooperative_enabled = options.enable_gc and options.parallel_js and !options.parallel_midscript_gc;
@@ -6044,6 +6092,13 @@ pub const Context = struct {
         if (options.heap_limit_bytes != null) {
             self.reserved_thread_oom_error = try self.createReservedThreadOomError();
         }
+        var created_gil: ?*gil_mod.Gil = null;
+        errdefer if (created_gil) |g| {
+            g.unregisterPark(stack_scan.parkRecord());
+            g.park_records.deinit(context_gpa);
+            context_gpa.destroy(g);
+            self.gil = null;
+        };
         if (options.enable_threads) {
             // `locked_arena` (the thread-safe arena, #1) was installed before any
             // create-time allocation above, so shapes/env/etc. already use it.
@@ -6052,12 +6107,13 @@ pub const Context = struct {
             g.park_alloc = context_gpa;
             g.prop_alloc = context_gpa;
             self.gil = g;
+            created_gil = g;
             g.acquire();
             defer g.release();
             // Register the main thread's park record (this thread). A spawned
             // thread that becomes the collector roots the main thread's parked
             // stack through it (e.g. while main waits in the keepalive loop).
-            g.registerPark(stack_scan.parkRecord());
+            try g.registerPark(stack_scan.parkRecord());
             if (options.concurrent_gc or options.parallel_gc) enableParallelSync();
             try jsthread.installThreadAPI(self);
         }
@@ -6169,6 +6225,7 @@ pub const Context = struct {
             .debug_registry_stats = if (self.runtime_attribution_profiler) |profile| &profile.debug_registry else null,
             .stack_frame_mapper = self.stack_frame_mapper,
             .stack_frame_mapper_ctx = self.stack_frame_mapper_ctx,
+            .date_now_override = &self.date_now_override,
             .array_join_active_memory_stats = if (self.runtime_attribution_profiler) |profile|
                 &profile.array_join_active
             else
@@ -6897,41 +6954,45 @@ pub const Context = struct {
             self.teardown_stop.store(true, .release);
             agent.interruptWaiters();
             jsthread.cancelQueuedThreadStarts(self);
-            // Spawned threads need the lock to finish: park until each is
-            // done, then OS-join the handles.
-            if (self.parallel_js) {
-                const io = agent.engineIo();
-                for (self.js_threads.items) |rec| {
-                    rec.join_mutex.lockUncancelable(io);
-                    while (!rec.exited) {
-                        var blocking = runtime_threads.beginBlocking();
-                        defer blocking.endWithMutex(&rec.join_mutex, io);
-                        rec.done_cond.wait(io, &rec.join_mutex) catch {};
-                    }
-                    rec.join_mutex.unlock(io);
+            // Spawned threads need the lock to finish: park until each has
+            // exited via `rec.join_mutex` / `rec.done_cond` (in both GIL and
+            // parallel modes; `publishThreadCompletion` / `markThreadExited`
+            // signal `rec.done_cond` under `rec.join_mutex`), then OS-join.
+            const io = agent.engineIo();
+            for (self.js_threads.items) |rec| {
+                rec.join_mutex.lockUncancelable(io);
+                while (!rec.exited) {
+                    var blocking = runtime_threads.beginBlocking();
+                    defer blocking.endWithMutex(&rec.join_mutex, io);
+                    rec.done_cond.wait(io, &rec.join_mutex) catch {};
                 }
-            } else {
-                g.acquire();
-                for (self.js_threads.items) |rec| {
-                    while (!rec.done) g.wait(&rec.done_cond);
-                }
-                g.release();
+                rec.join_mutex.unlock(io);
             }
             for (self.js_threads.items) |rec| {
-                if (rec.thread) |t| {
+                g.lockApi();
+                const maybe_thread = rec.thread;
+                g.unlockApi();
+                if (maybe_thread) |t| {
                     var blocking = runtime_threads.beginBlocking();
                     defer blocking.end();
                     t.join();
                 }
             }
+        } else {
+            self.assertOwnerThread();
+        }
+        // Finish any active concurrent GC marker BEFORE tearing down `gil` or
+        // any root container; `finishConcurrentGCIfActive` invokes
+        // `traceRealmRoots` over all realm root lists.
+        if (self.finishConcurrentGCIfActive() == .deferred)
+            @panic("parallel collector remained active after every Context thread joined");
+        if (self.gil) |g| {
             var property_cleanup = self.interpreter();
             jsthread.abandonPropAsync(&property_cleanup);
             g.unregisterPark(stack_scan.parkRecord());
             g.park_records.deinit(self.gpa);
             self.gpa.destroy(g);
             self.gil = null;
-        } else {
-            self.assertOwnerThread();
         }
         var waiter_cleanup = self.interpreter();
         waiter_cleanup.abandonAsyncWaiters();
@@ -6953,8 +7014,6 @@ pub const Context = struct {
         self.private_weak_roots.deinit(self.gpa);
         for (self.private_commonjs_functions.items) |root| self.gpa.destroy(root);
         self.private_commonjs_functions.deinit(self.gpa);
-        if (self.finishConcurrentGCIfActive() == .deferred)
-            @panic("parallel collector remained active after every Context thread joined");
         // Intrusive rejection queues store their successor in Promise cells.
         // Unlink them while the precise heap is still live; after `h.deinit`
         // even reading the next pointer would dereference reclaimed storage.
@@ -7203,6 +7262,7 @@ pub const Context = struct {
             const saved = gc_mod.setActiveContext(owner);
             defer gc_mod.restoreActiveContext(saved);
             owner.collectGarbage();
+            self.runDeferredPostSweepCallbacks();
         }
         try state.realms.releaseRetired(self);
 
@@ -7490,10 +7550,8 @@ pub const Context = struct {
         }
     }
 
-    fn refreshAbortSignalTimeoutRoot(owner: *AbortSignalOwner) bool {
+    fn refreshAbortSignalTimeoutRootLocked(owner: *AbortSignalOwner) bool {
         const self = owner.context;
-        spinLockMutex(&self.abort_signal_timeout_lock);
-        defer self.abort_signal_timeout_lock.unlock();
         const should_root = owner.timeout != null and (owner.js_observed or owner.native_observed);
         if (should_root == owner.rooted) return true;
         self.realmLock();
@@ -7513,16 +7571,29 @@ pub const Context = struct {
         return true;
     }
 
+    fn refreshAbortSignalTimeoutRoot(owner: *AbortSignalOwner) bool {
+        const self = owner.context;
+        spinLockMutex(&self.abort_signal_timeout_lock);
+        defer self.abort_signal_timeout_lock.unlock();
+        return refreshAbortSignalTimeoutRootLocked(owner);
+    }
+
     fn setAbortSignalJsObserved(native: *value.AbortSignalNativeState, observed: bool) bool {
         const owner = abortSignalOwnerFromNative(native);
+        const self = owner.context;
+        spinLockMutex(&self.abort_signal_timeout_lock);
+        defer self.abort_signal_timeout_lock.unlock();
         owner.js_observed = observed;
-        return refreshAbortSignalTimeoutRoot(owner);
+        return refreshAbortSignalTimeoutRootLocked(owner);
     }
 
     fn setAbortSignalNativeObserved(native: *value.AbortSignalNativeState, observed: bool) bool {
         const owner = abortSignalOwnerFromNative(native);
+        const self = owner.context;
+        spinLockMutex(&self.abort_signal_timeout_lock);
+        defer self.abort_signal_timeout_lock.unlock();
         owner.native_observed = observed;
-        return refreshAbortSignalTimeoutRoot(owner);
+        return refreshAbortSignalTimeoutRootLocked(owner);
     }
 
     fn cancelAbortSignalTimeout(owner: *AbortSignalOwner) void {
@@ -7591,7 +7662,13 @@ pub const Context = struct {
     ) error{OutOfMemory}!*value.AbortSignalNativeState {
         if (!object.behavior.is_abort_signal) return error.OutOfMemory;
         if (object.private_data_tag == .abort_signal) {
-            return @ptrCast(@alignCast(object.private_data orelse return error.OutOfMemory));
+            const native: *value.AbortSignalNativeState = @ptrCast(@alignCast(object.private_data orelse return error.OutOfMemory));
+            const existing = abortSignalOwnerFromNative(native);
+            spinLockMutex(&self.abort_signal_timeout_lock);
+            existing.object = object;
+            existing.root.value = value.Value.obj(object);
+            self.abort_signal_timeout_lock.unlock();
+            return native;
         }
         if (object.private_data_tag != .none or object.private_data != null or object.cApiObjectOwner() != null)
             return error.OutOfMemory;
@@ -7659,6 +7736,7 @@ pub const Context = struct {
         owner.timeout = timeout;
         owner.deadline_ns = deadline;
         native.timeout_handle = @ptrCast(timeout);
+        _ = refreshAbortSignalTimeoutRootLocked(owner);
         self.abort_signal_timeout_lock.unlock();
     }
 
@@ -7712,7 +7790,8 @@ pub const Context = struct {
                 defer self.gpa.destroy(timeout);
                 if (!stale) {
                     const reason = try machine.makeDOMException("TimeoutError", "The operation timed out.");
-                    try interp.signalAbort(machine, owner.object, reason);
+                    const live_signal = machine.tempRoot(root_mark.?, value.Value.obj(owner.object)).asObj();
+                    try interp.signalAbort(machine, live_signal, reason);
                     // Each fired timeout is its own task. Finish the microtask
                     // checkpoint it created before selecting another due timer;
                     // the interpreter's polling guard prevents recursive timer
@@ -7927,7 +8006,11 @@ pub const Context = struct {
         const self: *Context = @ptrCast(@alignCast(raw_context orelse return));
         const owner = machine.microtasks orelse return;
         while (self.earliestRefedTimerDeadline(owner)) |deadline| {
+            if (machine.stop_flag) |sf| if (sf.load(.acquire))
+                return machine.throwError("Error", "worker terminated");
             if (machine.host_checkpoint_error) |err| return err;
+            machine.serviceMutatorStopSafepoint();
+            machine.serviceGcSafepoint();
             machine.drainMicrotasks() catch |err| {
                 if (err == error.Throw) return;
                 return err;
@@ -7939,11 +8022,19 @@ pub const Context = struct {
             // without leaving the owner asleep until the old deadline.
             const park_ns = @min(next - now, 5 * std.time.ns_per_ms);
             const release_gil = machine.use_thread_gil and machine.gil != null;
-            var blocking = runtime_threads.beginBlocking();
-            if (release_gil) machine.gil.?.release();
-            std.Io.sleep(agent.engineIo(), .fromNanoseconds(@intCast(park_ns)), .awake) catch {};
-            blocking.end();
-            if (release_gil) machine.gil.?.acquire();
+            stack_scan.beginPark();
+            machine.gc_parked.store(true, .release);
+            {
+                defer {
+                    machine.leaveGcPark();
+                    stack_scan.endPark();
+                }
+                var blocking = runtime_threads.beginBlocking();
+                if (release_gil) machine.gil.?.release();
+                std.Io.sleep(agent.engineIo(), .fromNanoseconds(@intCast(park_ns)), .awake) catch {};
+                blocking.end();
+                if (release_gil) machine.gil.?.acquire();
+            }
             _ = deadline;
         }
     }
@@ -8767,6 +8858,9 @@ pub const Context = struct {
 
     fn waitForCooperativeGcGate(self: *Context) void {
         if (!self.gc_cooperative_enabled) return;
+        if (self.gc_par_request.load(.acquire) == 0) return;
+        var blocking = runtime_threads.beginBlocking();
+        defer blocking.end();
         var spins: usize = 0;
         while (self.gc_par_request.load(.acquire) != 0) : (spins += 1) {
             if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
@@ -9159,6 +9253,7 @@ pub const Context = struct {
             return .{ .status = .unsupported };
         if (self.hasRunningJsThreads() or self.gc_par_collector.load(.acquire) != null)
             return .{ .status = .unsupported };
+        if (self.holdsJitGcConductor()) return .{ .status = .unsupported };
 
         self.enterJitGcConductor();
         defer self.leaveJitGcConductor();
@@ -9409,6 +9504,7 @@ pub const Context = struct {
         const h = self.gc orelse return;
         if (self.hasRunningJsThreads()) return;
         if (self.gc_par_collector.load(.acquire) != null) return;
+        if (self.holdsJitGcConductor()) return;
         self.enterJitGcConductor();
         defer self.leaveJitGcConductor();
         if (self.hasRunningJsThreads() or self.gc_par_collector.load(.acquire) != null) return;
@@ -9493,6 +9589,7 @@ pub const Context = struct {
         } else if (self.hasRunningJsThreads()) {
             return false;
         }
+        if (self.holdsJitGcConductor()) return false;
         self.enterJitGcConductor();
         defer self.leaveJitGcConductor();
         if (self.gc_par_collector.load(.acquire) != null) return false;
@@ -9502,7 +9599,11 @@ pub const Context = struct {
             return true;
         }
         self.gc_scan_native_stack = true;
-        defer self.gc_scan_native_stack = false;
+        self.gc_scan_parked_stacks = true;
+        defer {
+            self.gc_scan_parked_stacks = false;
+            self.gc_scan_native_stack = false;
+        }
         h.collect();
         if (self.markWorkCollectionAborted(h)) return false;
         self.noteFullPayload();
@@ -9520,6 +9621,13 @@ pub const Context = struct {
         if (self.shouldDeferParallelGcRetry()) return false;
         if (!self.tryEnterJitGcConductor()) return false;
         defer self.leaveJitGcConductor();
+        if (self.jitGcConductor().exclusive_phase.cmpxchgStrong(
+            exclusive_phase_idle,
+            exclusive_phase_gc,
+            .acq_rel,
+            .acquire,
+        ) != null) return false;
+        defer self.jitGcConductor().exclusive_phase.store(exclusive_phase_idle, .release);
         if (self.gc_par_collector.cmpxchgStrong(null, machine, .acq_rel, .acquire) != null) return false;
         _ = self.gc_par_attempts.fetchAdd(1, .monotonic);
         defer self.gc_par_collector.store(null, .release);
@@ -9729,11 +9837,23 @@ pub const Context = struct {
         );
         stack_scan.beginPark();
         machine.gc_parked.store(true, .release);
+        var blocking = runtime_threads.beginBlocking();
+        defer blocking.end();
         var spins: usize = 0;
         while (true) {
             const request = self.gc_par_request.load(.acquire);
             if (request == 0 or self.gc_par_collector.load(.acquire) == machine) break;
             if (machine.gc_published_gen.load(.monotonic) != request) {
+                // If the collector is driving a concurrent parallel mark (for
+                // example via `collectForParallelAllocationFailure`), publish
+                // active generator/interpreter roots through the insertion
+                // barrier before marking this generation published so the
+                // marker never skips owner-held generators.
+                if (self.gc) |h| if (h.concurrent.load(.acquire)) {
+                    machine.lockGcRoots();
+                    gc_mod.publishInterpreterRoots(machine, request);
+                    machine.unlockGcRoots();
+                };
                 machine.gc_published_gen.store(request, .release);
                 _ = self.gc_cooperative_peer_parks.fetchAdd(1, .monotonic);
             }
@@ -9913,29 +10033,33 @@ pub const Context = struct {
         defer self.gc_par_request.store(0, .release);
 
         const deadline = parallelGcNowNs() + 100 * std.time.ns_per_ms;
-        var spins: usize = 0;
-        while (!(if (moving_request)
-            self.allCooperativePeersAtMovingSafepoint(request, machine)
-        else
-            self.allCooperativePeersStopped(request, machine))) : (spins += 1)
         {
-            if (parallelGcNowNs() >= deadline) {
-                if (moving_request) {
-                    if (automatic_moving_request) {
-                        _ = self.gc_auto_compaction_shared_timeouts.fetchAdd(1, .monotonic);
-                        self.recordAutomaticSharedCompactionRendezvous(started_ns);
+            var blocking = runtime_threads.beginBlocking();
+            defer blocking.end();
+            var spins: usize = 0;
+            while (!(if (moving_request)
+                self.allCooperativePeersAtMovingSafepoint(request, machine)
+            else
+                self.allCooperativePeersStopped(request, machine))) : (spins += 1)
+            {
+                if (parallelGcNowNs() >= deadline) {
+                    if (moving_request) {
+                        if (automatic_moving_request) {
+                            _ = self.gc_auto_compaction_shared_timeouts.fetchAdd(1, .monotonic);
+                            self.recordAutomaticSharedCompactionRendezvous(started_ns);
+                        } else {
+                            _ = self.gc_cooperative_timeouts.fetchAdd(1, .monotonic);
+                            self.recordCooperativeGcRendezvous(started_ns);
+                        }
                     } else {
                         _ = self.gc_cooperative_timeouts.fetchAdd(1, .monotonic);
                         self.recordCooperativeGcRendezvous(started_ns);
                     }
-                } else {
-                    _ = self.gc_cooperative_timeouts.fetchAdd(1, .monotonic);
-                    self.recordCooperativeGcRendezvous(started_ns);
+                    self.deferParallelGcRetry();
+                    return;
                 }
-                self.deferParallelGcRetry();
-                return;
+                if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
             }
-            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
         if (moving_request) {
             if (automatic_moving_request) {
@@ -10163,7 +10287,13 @@ pub const Context = struct {
             req = self.gc_par_request.load(.acquire);
         }
         if (req == 0) return;
-        if (machine.gc_published_gen.load(.acquire) == req) return;
+        if (machine.gc_published_gen.load(.acquire) == req) {
+            // Even after publishing this interpreter for `req`, a peer that
+            // subsequently resumed a generator must still shade that
+            // activation's children before exiting or yielding.
+            gc_mod.publishActiveGeneratorRoots(machine, req);
+            return;
+        }
         gc_mod.publishInterpreterRoots(machine, req);
         machine.gc_published_gen.store(req, .release);
         _ = self.gc_par_peer_publications.fetchAdd(1, .monotonic);
@@ -11166,6 +11296,7 @@ pub const Context = struct {
     const ExportKind = union(enum) {
         local: []const u8, // a binding name in this module's environment
         indirect: struct { module: *Module, name: []const u8 }, // re-export
+        namespace: struct { target: *Module, key: []const u8 }, // `export * as ns from "m"`
     };
 
     fn isSourceImport(entry: ast.ImportEntry) bool {
@@ -11416,15 +11547,23 @@ pub const Context = struct {
 
         const namespace = self.namespaceObject(root) catch |err|
             return self.rejectedModuleLoaderPromise(&machine, err);
+        const root_mark = machine.gc_temp_roots.items.len;
+        defer machine.restoreTempRoots(root_mark);
+        const ns_root = try machine.pushTempRoot(Value.obj(namespace));
         if (!root.evaluated)
-            return self.moduleNamespaceAfterCompletion(&machine, root, namespace) catch |err|
+            return self.moduleNamespaceAfterCompletion(&machine, root, machine.tempRoot(ns_root, Value.obj(namespace)).asObj()) catch |err|
                 return self.rejectedModuleLoaderPromise(&machine, err);
         if (root.eval_error) |reason|
             return Value.obj(try promise.newRejectedPromise(&machine, reason));
-        try self.fillNamespace(&machine, root, namespace);
+        try self.fillNamespace(&machine, root, machine.tempRoot(ns_root, Value.obj(namespace)).asObj());
         const result = try promise.newPromise(&machine);
-        try promise.resolve(&machine, promise.promiseOf(Value.obj(result)).?, Value.obj(namespace));
-        return Value.obj(result);
+        const res_root = try machine.pushTempRoot(Value.obj(result));
+        try promise.resolve(
+            &machine,
+            promise.promiseOf(machine.tempRoot(res_root, Value.obj(result))).?,
+            machine.tempRoot(ns_root, Value.obj(namespace)),
+        );
+        return machine.tempRoot(res_root, Value.obj(result));
     }
 
     /// Remove one exact loader key from this realm. Module graph tracing takes
@@ -11456,6 +11595,21 @@ pub const Context = struct {
         if (cache == &self.module_registry) self.realmLock();
         defer if (cache == &self.module_registry) self.realmUnlock();
         try cache.put(self.arena(), self.root_shape, key, module);
+    }
+
+    fn removeModuleCache(
+        self: *Context,
+        cache: *ModuleCache,
+        key: []const u8,
+    ) void {
+        if (cache == &self.module_registry) self.realmLock();
+        defer if (cache == &self.module_registry) self.realmUnlock();
+        _ = cache.remove(key);
+    }
+
+    fn depKey(self: *Context, specifier: []const u8, module_type: []const u8) std.mem.Allocator.Error![]const u8 {
+        if (module_type.len == 0) return specifier;
+        return std.fmt.allocPrint(self.arena(), "{s}\x00type:{s}", .{ specifier, module_type });
     }
 
     /// Recursively load and parse a module and its dependencies into `cache`
@@ -11500,6 +11654,9 @@ pub const Context = struct {
             .has_tla = try moduleItemsHaveTopLevelAwait(items, 0),
         };
         try self.putModuleCache(cache, m.path, m);
+        // Remove the module from the cache if any dependency fails to load or
+        // export collection fails, so a later import never observes incomplete `m.deps`.
+        errdefer self.removeModuleCache(cache, m.path);
 
         // Load every dependency and record this module's export map.
         for (items) |item| switch (item.*) {
@@ -11509,7 +11666,7 @@ pub const Context = struct {
                     _ = try self.loadDep(m, imp.specifier, imp.attr_type, host, cache);
             },
             .export_decl => |e| {
-                if (e.from.len > 0) _ = try self.loadDep(m, e.from, "", host, cache);
+                if (e.from.len > 0) _ = try self.loadDep(m, e.from, e.attr_type, host, cache);
                 try self.collectExports(m, e);
             },
             else => {},
@@ -11583,8 +11740,25 @@ pub const Context = struct {
                 break :blk false;
             },
             .spread => |s| try nodeHasTopLevelAwait(s, depth + 1),
-            .var_decl => |d| d.init != null and (try nodeHasTopLevelAwait(d.init.?, depth + 1)),
-            .destructure_decl => |d| try nodeHasTopLevelAwait(d.init, depth + 1),
+            .var_decl => |d| d.dispose == 2 or (d.init != null and (try nodeHasTopLevelAwait(d.init.?, depth + 1))),
+            .destructure_decl => |d| (try nodeHasTopLevelAwait(d.pattern, depth + 1)) or (try nodeHasTopLevelAwait(d.init, depth + 1)),
+            .obj_pattern => |op| blk: {
+                for (op.props) |prop| {
+                    if (prop.key_expr) |ke| if (try nodeHasTopLevelAwait(ke, depth + 1)) break :blk true;
+                    if (try nodeHasTopLevelAwait(prop.target, depth + 1)) break :blk true;
+                    if (prop.default) |def| if (try nodeHasTopLevelAwait(def, depth + 1)) break :blk true;
+                }
+                if (op.rest) |r| if (try nodeHasTopLevelAwait(r, depth + 1)) break :blk true;
+                break :blk false;
+            },
+            .arr_pattern => |ap| blk: {
+                for (ap.elems) |el| {
+                    if (el.target) |t| if (try nodeHasTopLevelAwait(t, depth + 1)) break :blk true;
+                    if (el.default) |def| if (try nodeHasTopLevelAwait(def, depth + 1)) break :blk true;
+                }
+                if (ap.rest) |r| if (try nodeHasTopLevelAwait(r, depth + 1)) break :blk true;
+                break :blk false;
+            },
             .return_stmt => |r| r != null and (try nodeHasTopLevelAwait(r.?, depth + 1)),
             .throw_stmt => |t| try nodeHasTopLevelAwait(t, depth + 1),
             .expr_stmt => |e| try nodeHasTopLevelAwait(e, depth + 1),
@@ -11594,7 +11768,7 @@ pub const Context = struct {
             .while_stmt => |w| (try nodeHasTopLevelAwait(w.cond, depth + 1)) or (try nodeHasTopLevelAwait(w.body, depth + 1)),
             .do_while_stmt => |d| (try nodeHasTopLevelAwait(d.body, depth + 1)) or (try nodeHasTopLevelAwait(d.cond, depth + 1)),
             .for_stmt => |f| (f.init != null and (try nodeHasTopLevelAwait(f.init.?, depth + 1))) or (f.cond != null and (try nodeHasTopLevelAwait(f.cond.?, depth + 1))) or (f.update != null and (try nodeHasTopLevelAwait(f.update.?, depth + 1))) or (try nodeHasTopLevelAwait(f.body, depth + 1)),
-            .for_in => |f| (try nodeHasTopLevelAwait(f.target, depth + 1)) or (f.var_init != null and (try nodeHasTopLevelAwait(f.var_init.?, depth + 1))) or (try nodeHasTopLevelAwait(f.iterable, depth + 1)) or (try nodeHasTopLevelAwait(f.body, depth + 1)),
+            .for_in => |f| f.is_await or f.dispose == 2 or (try nodeHasTopLevelAwait(f.target, depth + 1)) or (f.var_init != null and (try nodeHasTopLevelAwait(f.var_init.?, depth + 1))) or (try nodeHasTopLevelAwait(f.iterable, depth + 1)) or (try nodeHasTopLevelAwait(f.body, depth + 1)),
             .switch_stmt => |sw| blk: {
                 if (try nodeHasTopLevelAwait(sw.disc, depth + 1)) break :blk true;
                 for (sw.cases) |case| {
@@ -11615,7 +11789,8 @@ pub const Context = struct {
     /// `module_type` is the `type` import attribute ("json" → a synthetic JSON
     /// module; "" → an ordinary JS module).
     fn loadDep(self: *Context, m: *Module, specifier: []const u8, module_type: []const u8, host: ModuleHost, cache: *ModuleCache) RunError!*Module {
-        if (m.deps.get(specifier)) |d| return d;
+        const key = try self.depKey(specifier, module_type);
+        if (m.deps.get(key)) |d| return d;
         var dep_path: []const u8 = "";
         const dep_src = host.load(host.ctx, m.path, specifier, &dep_path) orelse
             return self.moduleTypeError("Cannot resolve module specifier");
@@ -11623,7 +11798,7 @@ pub const Context = struct {
             try self.loadSyntheticModule(dep_path, dep_src, module_type, cache)
         else
             try self.loadModule(dep_path, dep_src, host, cache);
-        try m.deps.put(self.arena(), self.root_shape, specifier, dep);
+        try m.deps.put(self.arena(), self.root_shape, key, dep);
         return dep;
     }
 
@@ -11647,6 +11822,9 @@ pub const Context = struct {
         m.* = .{ .path = cache_key, .items = &.{}, .env = env, .syn_source = try a.dupe(u8, source), .syn_type = syn_type };
         try m.exports.put(a, self.root_shape, "default", .{ .local = "*default*" });
         try self.putModuleCache(cache, m.path, m);
+        // Remove the module from the cache if any dependency fails to load or
+        // export collection fails, so a later import never observes incomplete `m.deps`.
+        errdefer self.removeModuleCache(cache, m.path);
         return m;
     }
 
@@ -11680,15 +11858,18 @@ pub const Context = struct {
             if (e.from.len == 0) {
                 try m.exports.put(a, self.root_shape, entry.exported, .{ .local = entry.local });
             } else {
-                const dep = m.deps.get(e.from).?;
+                const dep = m.deps.get(try self.depKey(e.from, e.attr_type)).?;
                 try m.exports.put(a, self.root_shape, entry.exported, .{ .indirect = .{ .module = dep, .name = entry.imported } });
             }
         }
         if (e.star) {
-            const dep = m.deps.get(e.from).?;
+            const dep = m.deps.get(try self.depKey(e.from, e.attr_type)).?;
             if (e.star_as.len > 0) {
-                // `export * as ns from "m"` — a namespace re-export.
-                try m.exports.put(a, self.root_shape, e.star_as, .{ .local = e.star_as });
+                // `export * as ns from "m"` — explicit namespace re-export.
+                // Store under a hidden internal binding key so it never
+                // collides with or leaks into local module bindings.
+                const hidden_key = try std.fmt.allocPrint(a, "\x00export_ns:{s}", .{e.star_as});
+                try m.exports.put(a, self.root_shape, e.star_as, .{ .namespace = .{ .target = dep, .key = hidden_key } });
             } else {
                 try m.star_sources.append(a, dep); // `export * from "m"`
             }
@@ -11741,20 +11922,22 @@ pub const Context = struct {
         return error.Throw;
     }
 
+    const ResolvedExport = struct {
+        env: *interp.Environment,
+        name: []const u8,
+        namespace_target: ?*Module = null,
+    };
+
     const ExportResolution = union(enum) {
         not_found,
-        found: interp.Environment.Alias,
+        found: ResolvedExport,
         ambiguous,
     };
 
-    fn sameExportResolution(self: *Context, a: interp.Environment.Alias, b: interp.Environment.Alias) bool {
-        if (a.env == b.env and std.mem.eql(u8, a.name, b.name)) return true;
-        const left = a.env.get(a.name) orelse return false;
-        const right = b.env.get(b.name) orelse return false;
-        if (!left.isObject() or !right.isObject()) return false;
-        const lo = left.asObj();
-        if (lo == self.tdz_marker) return false;
-        return lo == right.asObj();
+    fn sameExportResolution(a: ResolvedExport, b: ResolvedExport) bool {
+        if (a.namespace_target != null or b.namespace_target != null)
+            return a.namespace_target == b.namespace_target;
+        return a.env == b.env and std.mem.eql(u8, a.name, b.name);
     }
 
     /// Resolve an export `name` of `module`, chasing re-exports and `export *`
@@ -11786,23 +11969,26 @@ pub const Context = struct {
         if (module.exports.get(name)) |kind| switch (kind) {
             .local => |local| {
                 if (module.env.aliases.get(module.env.bindingHashContext(), local)) |alias|
-                    return .{ .found = alias };
+                    return .{ .found = .{ .env = alias.env, .name = alias.name } };
                 return .{ .found = .{ .env = module.env, .name = local } };
             },
+            .namespace => |ns_exp| return .{ .found = .{ .env = module.env, .name = ns_exp.key, .namespace_target = ns_exp.target } },
             .indirect => |ind| {
                 if (std.mem.eql(u8, ind.name, "*namespace*")) return .not_found; // namespace handled separately
                 return self.resolveExportSet(ind.module, ind.name, set);
             },
         };
+        // ECMA-262 16.2.1.6.3 step 10: `export *` never re-exports `"default"`.
+        if (std.mem.eql(u8, name, "default")) return .not_found;
         // `export *` sources: a name not directly exported may come from one.
-        var star_resolution: ?interp.Environment.Alias = null;
+        var star_resolution: ?ResolvedExport = null;
         for (module.star_sources.items) |src| {
             switch (self.resolveExportSet(src, name, set)) {
                 .not_found => {},
                 .ambiguous => return .ambiguous,
                 .found => |r| {
                     if (star_resolution) |existing| {
-                        if (!self.sameExportResolution(existing, r)) return .ambiguous;
+                        if (!sameExportResolution(existing, r)) return .ambiguous;
                     } else {
                         star_resolution = r;
                     }
@@ -11818,6 +12004,7 @@ pub const Context = struct {
     fn linkModule(self: *Context, m: *Module) RunError!void {
         if (m.linked) return;
         m.linked = true;
+        errdefer m.linked = false;
         // Source-phase imports do not instantiate the target as an ordinary
         // module. Reject unsupported host source records before dependency
         // linking so their host-defined failure is not masked by unrelated
@@ -11840,7 +12027,7 @@ pub const Context = struct {
 
         var eit = m.exports.iterator();
         while (eit.next()) |entry| switch (entry.value_ptr.*) {
-            .local => {},
+            .local, .namespace => {},
             .indirect => |ind| {
                 if (std.mem.eql(u8, ind.name, "*namespace*")) continue;
                 switch (self.resolveExport(ind.module, ind.name, 0)) {
@@ -11852,7 +12039,7 @@ pub const Context = struct {
 
         for (m.items) |item| switch (item.*) {
             .import_decl => |imp| {
-                const dep = if (m.deps.get(imp.specifier)) |d| d else null;
+                const dep = if (m.deps.get(try self.depKey(imp.specifier, imp.attr_type))) |d| d else null;
                 for (imp.entries) |entry| {
                     if (isSourceImport(entry)) {
                         try m.env.putConst(entry.local, Value.obj(try self.newModuleSourceObject()));
@@ -11868,10 +12055,16 @@ pub const Context = struct {
                 }
             },
             .export_decl => |e| {
-                // `export * as ns from "m"` needs a namespace object for `m`.
+                // `export * as ns from "m"` binds the namespace under its
+                // hidden internal key so local bindings with the same name
+                // remain isolated and unaffected.
                 if (e.star and e.star_as.len > 0) {
-                    const dep = m.deps.get(e.from).?;
-                    try m.env.put(e.star_as, Value.obj(try self.namespaceObject(dep)));
+                    const dep = m.deps.get(try self.depKey(e.from, e.attr_type)).?;
+                    const exp_key = switch (m.exports.get(e.star_as).?) {
+                        .namespace => |ns_exp| ns_exp.key,
+                        else => unreachable,
+                    };
+                    try m.env.put(exp_key, Value.obj(try self.namespaceObject(dep)));
                 }
             },
             else => {},
@@ -11881,34 +12074,34 @@ pub const Context = struct {
         // bindings exist in the module environment in their TDZ before any code
         // runs, so observing them through the namespace (e.g. a circular or self
         // import) throws a ReferenceError until they are initialized.
-        for (m.items) |item| self.instantiateLexical(m, item);
+        for (m.items) |item| try self.instantiateLexical(m, item);
         try self.instantiateModuleFunctions(m);
         // A synthetic module's sole `default` binding is in TDZ until its
         // evaluation materializes it (so observing it before then is a
         // ReferenceError).
-        if (m.syn_source != null) m.env.put("*default*", Value.obj(self.tdz_marker)) catch {};
+        if (m.syn_source != null) try m.env.put("*default*", Value.obj(self.tdz_marker));
     }
 
     /// Pre-declare a statement's top-level lexical (`let`/`const`) bindings as
     /// TDZ sentinels in the module environment.
-    fn instantiateLexical(self: *Context, m: *Module, item: *ast.Node) void {
+    fn instantiateLexical(self: *Context, m: *Module, item: *ast.Node) RunError!void {
         const tdz = Value.obj(self.tdz_marker);
         switch (item.*) {
-            .var_decl => |v| if (v.kind != .@"var") m.env.put(v.name, tdz) catch {},
+            .var_decl => |v| if (v.kind != .@"var") try m.env.put(v.name, tdz),
             .destructure_decl => |d| if (d.kind != .@"var") {
                 var names: std.ArrayListUnmanaged([]const u8) = .empty;
-                modulePatternBoundNames(self.arena(), d.pattern, &names, 0) catch return;
-                for (names.items) |name| m.env.put(name, tdz) catch {};
+                try modulePatternBoundNames(self.arena(), d.pattern, &names, 0);
+                for (names.items) |name| try m.env.put(name, tdz);
             },
-            .decl_group => |g| for (g) |s| self.instantiateLexical(m, s),
+            .decl_group => |g| for (g) |s| try self.instantiateLexical(m, s),
             .export_decl => |e| {
-                if (e.declaration) |d| self.instantiateLexical(m, d);
+                if (e.declaration) |d| try self.instantiateLexical(m, d);
                 if (e.default_expr) |dx| switch (dx.*) {
                     .class_expr => {
-                        m.env.put("*default*", tdz) catch {};
-                        if (e.default_name.len > 0) m.env.put(e.default_name, tdz) catch {};
+                        try m.env.put("*default*", tdz);
+                        if (e.default_name.len > 0) try m.env.put(e.default_name, tdz);
                     },
-                    else => m.env.put("*default*", tdz) catch {},
+                    else => try m.env.put("*default*", tdz),
                 };
             },
             else => {},
@@ -11973,15 +12166,11 @@ pub const Context = struct {
         }
         if (m.eval_started) return;
         m.eval_started = true;
-        self.evalModuleDependencies(machine, m) catch |err| {
-            if (err == error.Throw) {
-                m.eval_error = machine.exception;
-                self.exception = machine.exception;
-                m.evaluated = true;
-            }
-            return err;
-        };
-        if (!try self.waitModuleDependencies(machine, m)) return;
+        self.evalModuleDependencies(machine, m) catch |err|
+            return self.finishModuleError(machine, m, err);
+        const ready = self.waitModuleDependencies(machine, m) catch |err|
+            return self.finishModuleError(machine, m, err);
+        if (!ready) return;
         try self.evalModuleBody(machine, m);
     }
 
@@ -12034,12 +12223,12 @@ pub const Context = struct {
                 // async dependencies still start eagerly so top-level-await work
                 // completes before the deferred namespace is exposed.
                 if ((!source_only or !isHostModuleSourceSpecifier(imp.specifier)) and !imp.deferred) {
-                    try self.evalModule(machine, m.deps.get(imp.specifier).?);
+                    try self.evalModule(machine, m.deps.get(try self.depKey(imp.specifier, imp.attr_type)).?);
                 } else if (imp.deferred) {
-                    try self.evalDeferredAsyncDependencies(machine, m.deps.get(imp.specifier).?);
+                    try self.evalDeferredAsyncDependencies(machine, m.deps.get(try self.depKey(imp.specifier, imp.attr_type)).?);
                 }
             },
-            .export_decl => |e| if (e.from.len > 0) try self.evalModule(machine, m.deps.get(e.from).?),
+            .export_decl => |e| if (e.from.len > 0) try self.evalModule(machine, m.deps.get(try self.depKey(e.from, e.attr_type)).?),
             else => {},
         };
         if (self.module_dependency_depth == 1) try self.drainDeferredAsyncWork(machine);
@@ -12051,10 +12240,10 @@ pub const Context = struct {
                 if (imp.deferred) continue;
                 const source_only = imp.entries.len == 1 and isSourceImport(imp.entries[0]);
                 if (source_only and isHostModuleSourceSpecifier(imp.specifier)) continue;
-                if (!try self.waitModuleDependency(machine, m, m.deps.get(imp.specifier).?)) return false;
+                if (!try self.waitModuleDependency(machine, m, m.deps.get(try self.depKey(imp.specifier, imp.attr_type)).?)) return false;
             },
             .export_decl => |e| if (e.from.len > 0) {
-                if (!try self.waitModuleDependency(machine, m, m.deps.get(e.from).?)) return false;
+                if (!try self.waitModuleDependency(machine, m, m.deps.get(try self.depKey(e.from, e.attr_type)).?)) return false;
             },
             else => {},
         };
@@ -12104,18 +12293,18 @@ pub const Context = struct {
         // The module body runs user code, so the importer's state is restored
         // from rooted slots that a relocating checkpoint can rewrite.
         const saved_env = machine.env;
-        const saved_env_root = try machine.pushTempEnvRoot(saved_env);
-        defer machine.restoreTempEnvRoots(saved_env_root);
         const saved_this = machine.this_value;
         const saved_mod = machine.call_state.cur_module;
         const saved_import_meta_slot = machine.call_state.import_meta_slot;
         const saved_import_meta_obj = machine.call_state.import_meta_obj;
-        const saved_value_roots = try machine.pushTempRootSlice(&.{
-            saved_this,
-            if (saved_import_meta_obj) |object| Value.obj(object) else Value.undef(),
-        });
-        defer machine.restoreTempRoots(saved_value_roots);
         const saved_stack_trace_call_frame = machine.stack_trace_call_frame;
+        const saved_env_root = try machine.pushTempEnvRoot(saved_env);
+        defer machine.restoreTempEnvRoots(saved_env_root);
+        const root_mark = machine.gc_temp_roots.items.len;
+        defer machine.restoreTempRoots(root_mark);
+        const saved_this_root = try machine.pushTempRoot(saved_this);
+        const saved_meta_val = if (saved_import_meta_obj) |o| Value.obj(o) else Value.undef();
+        const saved_meta_root = try machine.pushTempRoot(saved_meta_val);
         var stack_trace_call_frame = interp.StackTraceCallFrame{
             .function_identity = @intFromPtr(m),
             .code_type = .module,
@@ -12129,13 +12318,11 @@ pub const Context = struct {
         machine.stack_trace_call_frame = &stack_trace_call_frame;
         defer {
             machine.env = machine.tempEnvRoot(saved_env_root, saved_env);
-            machine.this_value = machine.tempRoot(saved_value_roots, saved_this);
+            machine.this_value = machine.tempRoot(saved_this_root, saved_this);
             machine.call_state.cur_module = saved_mod;
             machine.call_state.import_meta_slot = saved_import_meta_slot;
-            machine.call_state.import_meta_obj = if (saved_import_meta_obj) |object|
-                machine.tempRoot(saved_value_roots + 1, Value.obj(object)).asObj()
-            else
-                null;
+            const live_meta = machine.tempRoot(saved_meta_root, saved_meta_val);
+            machine.call_state.import_meta_obj = if (live_meta.isObject()) live_meta.asObj() else null;
             machine.stack_trace_call_frame = saved_stack_trace_call_frame;
         }
         if (!m.body_hoisted) {
@@ -12190,20 +12377,30 @@ pub const Context = struct {
         // the first one was told "Cannot parse module" (#933 item 1j).
         const awaited_value = machine.eval(arg) catch |err| return self.finishModuleError(machine, m, err);
         const wrapped = interp.promiseResolveValue(machine, awaited_value) catch |err| return self.finishModuleError(machine, m, err);
-        const p = promise.promiseOf(wrapped).?;
+        const root_mark = machine.gc_temp_roots.items.len;
+        defer machine.restoreTempRoots(root_mark);
+        const wrapped_root = try machine.pushTempRoot(wrapped);
         const onf = try gc_mod.allocObj(self.arena());
+        const onf_root = try machine.pushTempRoot(Value.obj(onf));
         const fdata = try self.arena().create(ModuleAwaitResume);
         fdata.* = .{ .ctx = self, .module = m, .rejected = false };
         onf.* = .{ .native = moduleAwaitResume, .private_data = @ptrCast(fdata) };
-        try interp.installNativeProps(self.arena(), machine.root_shape, onf, "", 1);
+        try interp.installNativeProps(self.arena(), machine.root_shape, machine.tempRoot(onf_root, Value.obj(onf)).asObj(), "", 1);
         const onr = try gc_mod.allocObj(self.arena());
+        const onr_root = try machine.pushTempRoot(Value.obj(onr));
         const rdata = try self.arena().create(ModuleAwaitResume);
         rdata.* = .{ .ctx = self, .module = m, .rejected = true };
         onr.* = .{ .native = moduleAwaitResume, .private_data = @ptrCast(rdata) };
-        try interp.installNativeProps(self.arena(), machine.root_shape, onr, "", 1);
+        try interp.installNativeProps(self.arena(), machine.root_shape, machine.tempRoot(onr_root, Value.obj(onr)).asObj(), "", 1);
         m.pending_await = kind;
         m.async_suspended = true;
-        _ = try promise.then(machine, p, Value.obj(onf), Value.obj(onr));
+        const p = promise.promiseOf(machine.tempRoot(wrapped_root, wrapped)).?;
+        _ = try promise.then(
+            machine,
+            p,
+            machine.tempRoot(onf_root, Value.obj(onf)),
+            machine.tempRoot(onr_root, Value.obj(onr)),
+        );
     }
 
     fn moduleAwaitResume(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -12322,10 +12519,10 @@ pub const Context = struct {
         for (module.items) |item| switch (item.*) {
             .import_decl => |imp| {
                 if (imp.entries.len == 1 and isSourceImport(imp.entries[0])) continue;
-                try self.gatherDeferredAsyncDependencies(module.deps.get(imp.specifier).?, seen, out);
+                try self.gatherDeferredAsyncDependencies(module.deps.get(try self.depKey(imp.specifier, imp.attr_type)).?, seen, out);
             },
             .export_decl => |e| if (e.from.len > 0) {
-                try self.gatherDeferredAsyncDependencies(module.deps.get(e.from).?, seen, out);
+                try self.gatherDeferredAsyncDependencies(module.deps.get(try self.depKey(e.from, e.attr_type)).?, seen, out);
             },
             else => {},
         };
@@ -12369,12 +12566,12 @@ pub const Context = struct {
             .import_decl => |imp| {
                 if (imp.deferred) continue;
                 if (imp.entries.len == 1 and isSourceImport(imp.entries[0])) continue;
-                const dep = module.deps.get(imp.specifier).?;
+                const dep = module.deps.get(try self.depKey(imp.specifier, imp.attr_type)).?;
                 if (dep.eval_started and !dep.evaluated) return true;
                 if (try self.moduleHasPendingStartedDependencyInner(dep, seen)) return true;
             },
             .export_decl => |e| if (e.from.len > 0) {
-                const dep = module.deps.get(e.from).?;
+                const dep = module.deps.get(try self.depKey(e.from, e.attr_type)).?;
                 if (dep.eval_started and !dep.evaluated) return true;
                 if (try self.moduleHasPendingStartedDependencyInner(dep, seen)) return true;
             },
@@ -12461,21 +12658,51 @@ pub const Context = struct {
     }
 
     fn moduleNamespaceAfterCompletion(self: *Context, machine: *interp.Interpreter, m: *Module, ns: *value.Object) interp.EvalError!Value {
+        const root_mark = machine.gc_temp_roots.items.len;
+        defer machine.restoreTempRoots(root_mark);
+        const ns_root = try machine.pushTempRoot(Value.obj(ns));
         const p = try self.ensureModuleCompletionPromise(machine, m);
+        const p_val = if (p.wrapper) |w| Value.obj(w) else Value.undef();
+        const p_root = try machine.pushTempRoot(p_val);
         const onf = try gc_mod.allocObj(self.arena());
+        const onf_root = try machine.pushTempRoot(Value.obj(onf));
         onf.* = .{ .native = moduleNamespaceResume };
-        try interp.installNativeProps(self.arena(), machine.root_shape, onf, "", 0);
-        try onf.setOwn(self.arena(), machine.root_shape, "\x00moduleNamespace", Value.obj(ns));
-        return try promise.then(machine, p, Value.obj(onf), Value.undef());
+        try interp.installNativeProps(self.arena(), machine.root_shape, machine.tempRoot(onf_root, Value.obj(onf)).asObj(), "", 0);
+        try machine.tempRoot(onf_root, Value.obj(onf)).asObj().setOwn(
+            self.arena(),
+            machine.root_shape,
+            "\x00moduleNamespace",
+            machine.tempRoot(ns_root, Value.obj(ns)),
+        );
+        const live_p_val = machine.tempRoot(p_root, p_val);
+        const live_p = if (live_p_val.isObject()) promise.promiseOf(live_p_val).? else m.completion_promise.?;
+        return try promise.then(machine, live_p, machine.tempRoot(onf_root, Value.obj(onf)), Value.undef());
     }
 
     fn resolveModuleNamespaceAfterCompletion(self: *Context, machine: *interp.Interpreter, m: *Module, ns: *value.Object, capability: *promise.Promise) interp.EvalError!void {
+        const root_mark = machine.gc_temp_roots.items.len;
+        defer machine.restoreTempRoots(root_mark);
+        const ns_root = try machine.pushTempRoot(Value.obj(ns));
+        const cap_val = if (capability.wrapper) |w| Value.obj(w) else Value.undef();
+        const cap_root = try machine.pushTempRoot(cap_val);
         const p = try self.ensureModuleCompletionPromise(machine, m);
+        const p_val = if (p.wrapper) |w| Value.obj(w) else Value.undef();
+        const p_root = try machine.pushTempRoot(p_val);
         const onf = try gc_mod.allocObj(self.arena());
+        const onf_root = try machine.pushTempRoot(Value.obj(onf));
         onf.* = .{ .native = moduleNamespaceResume };
-        try interp.installNativeProps(self.arena(), machine.root_shape, onf, "", 0);
-        try onf.setOwn(self.arena(), machine.root_shape, "\x00moduleNamespace", Value.obj(ns));
-        try promise.performThenResult(machine, p, Value.obj(onf), Value.undef(), capability);
+        try interp.installNativeProps(self.arena(), machine.root_shape, machine.tempRoot(onf_root, Value.obj(onf)).asObj(), "", 0);
+        try machine.tempRoot(onf_root, Value.obj(onf)).asObj().setOwn(
+            self.arena(),
+            machine.root_shape,
+            "\x00moduleNamespace",
+            machine.tempRoot(ns_root, Value.obj(ns)),
+        );
+        const live_p_val = machine.tempRoot(p_root, p_val);
+        const live_p = if (live_p_val.isObject()) promise.promiseOf(live_p_val).? else m.completion_promise.?;
+        const live_cap_val = machine.tempRoot(cap_root, cap_val);
+        const live_cap = if (live_cap_val.isObject()) promise.promiseOf(live_cap_val).? else capability;
+        try promise.performThenResult(machine, live_p, machine.tempRoot(onf_root, Value.obj(onf)), Value.undef(), live_cap);
     }
 
     fn drainDeferredAsyncWork(self: *Context, machine: *interp.Interpreter) interp.EvalError!void {
@@ -12549,10 +12776,12 @@ pub const Context = struct {
         else
             self.loadModule(dep_path, src, host, cache) catch |err| return self.surfaceFail(machine, err);
         self.linkModule(dep) catch |err| return self.surfaceFail(machine, err);
-        // `import.defer(x)`: resolve the promise with the deferred namespace
-        // without evaluating — evaluation is triggered lazily on first access.
+        // `import.defer(x)`: start and settle transitive async dependencies
+        // before fulfilling with the deferred namespace so immediate reads do
+        // not fail with "already evaluating".
         if (std.mem.eql(u8, phase, "defer")) {
             self.evalDeferredAsyncDependencies(machine, dep) catch |err| return self.surfaceFail(machine, err);
+            self.drainDeferredAsyncWork(machine) catch |err| return self.surfaceFail(machine, err);
             const dns = self.deferredNamespaceObject(dep) catch |err| return self.surfaceFail(machine, err);
             out.* = Value.obj(dns);
             return .success;
@@ -12620,6 +12849,7 @@ pub const Context = struct {
         var names: std.ArrayListUnmanaged([]const u8) = .empty;
         var envs: std.ArrayListUnmanaged(*interp.Environment) = .empty;
         var locals: std.ArrayListUnmanaged([]const u8) = .empty;
+        var ns_targets: std.ArrayListUnmanaged(?*Module) = .empty;
         var ambiguous: std.ArrayListUnmanaged([]const u8) = .empty;
         const add = struct {
             fn contains(list: []const []const u8, name: []const u8) bool {
@@ -12627,53 +12857,70 @@ pub const Context = struct {
                 return false;
             }
 
-            fn sameObjectBinding(env: *interp.Environment, local: []const u8, res: interp.Environment.Alias) bool {
-                const left = env.get(local) orelse return false;
-                const right = res.env.get(res.name) orelse return false;
-                return left.isObject() and right.isObject() and left.asObj() == right.asObj();
-            }
-
             fn f(
                 aa: std.mem.Allocator,
                 nm: *std.ArrayListUnmanaged([]const u8),
                 ev: *std.ArrayListUnmanaged(*interp.Environment),
                 lo: *std.ArrayListUnmanaged([]const u8),
+                nt: *std.ArrayListUnmanaged(?*Module),
                 amb: *std.ArrayListUnmanaged([]const u8),
                 name: []const u8,
-                res: interp.Environment.Alias,
+                res: ResolvedExport,
             ) !void {
                 if (contains(amb.items, name)) return;
                 for (nm.items, 0..) |existing, i| {
                     if (!std.mem.eql(u8, existing, name)) continue;
-                    if ((ev.items[i] == res.env and std.mem.eql(u8, lo.items[i], res.name)) or
-                        sameObjectBinding(ev.items[i], lo.items[i], res))
-                        return;
+                    const existing_res: ResolvedExport = .{
+                        .env = ev.items[i],
+                        .name = lo.items[i],
+                        .namespace_target = nt.items[i],
+                    };
+                    if (sameExportResolution(existing_res, res)) return;
                     try amb.append(aa, name);
                     return;
                 }
                 try nm.append(aa, name);
                 try ev.append(aa, res.env);
                 try lo.append(aa, res.name);
+                try nt.append(aa, res.namespace_target);
             }
         }.f;
         var it = module.exports.iterator();
         while (it.next()) |e| {
             switch (self.resolveExport(module, e.key_ptr.*, 0)) {
-                .found => |res| try add(a, &names, &envs, &locals, &ambiguous, e.key_ptr.*, res),
+                .found => |res| try add(a, &names, &envs, &locals, &ns_targets, &ambiguous, e.key_ptr.*, res),
                 .not_found, .ambiguous => {},
             }
         }
-        for (module.star_sources.items) |src| {
+        // ECMA-262 16.2.1.6.2 GetExportedNames: walk `export *` sources
+        // transitively with a visited set, excluding `"default"`.
+        var star_queue: std.ArrayListUnmanaged(*Module) = .empty;
+        var star_seen: std.ArrayListUnmanaged(*Module) = .empty;
+        try star_seen.append(a, module);
+        for (module.star_sources.items) |src| try star_queue.append(a, src);
+        var sq_idx: usize = 0;
+        while (sq_idx < star_queue.items.len) : (sq_idx += 1) {
+            const src = star_queue.items[sq_idx];
+            var seen_src = false;
+            for (star_seen.items) |v| {
+                if (v == src) {
+                    seen_src = true;
+                    break;
+                }
+            }
+            if (seen_src) continue;
+            try star_seen.append(a, src);
             var sit = src.exports.iterator();
             while (sit.next()) |e| {
                 const name = e.key_ptr.*;
                 if (std.mem.eql(u8, name, "default")) continue;
                 if (module.exports.contains(name)) continue;
-                switch (self.resolveExport(src, name, 0)) {
-                    .found => |res| try add(a, &names, &envs, &locals, &ambiguous, name, res),
+                switch (self.resolveExport(module, name, 0)) {
+                    .found => |res| try add(a, &names, &envs, &locals, &ns_targets, &ambiguous, name, res),
                     .not_found, .ambiguous => {},
                 }
             }
+            for (src.star_sources.items) |nested| try star_queue.append(a, nested);
         }
         var write_i: usize = 0;
         for (names.items, 0..) |name, read_i| {
@@ -12693,13 +12940,23 @@ pub const Context = struct {
         names.items.len = write_i;
         envs.items.len = write_i;
         locals.items.len = write_i;
-        // [[OwnPropertyKeys]] returns the string names sorted by code unit.
+        // [[OwnPropertyKeys]] returns the string names sorted by UTF-16 code unit
+        // (ECMA-262 §10.4.6.11): U+E000..U+FFFF must sort AFTER astral U+10000..
+        // whose UTF-16 lead surrogates are U+D800..U+DBFF.
         const N = names.items.len;
         var order = try a.alloc(usize, N);
         for (0..N) |i| order[i] = i;
         std.sort.block(usize, order, names.items, struct {
             fn lt(ctx: []const []const u8, x: usize, y: usize) bool {
-                return std.mem.lessThan(u8, ctx[x], ctx[y]);
+                var ix = strcell.Utf16CodeUnitIterator.init(ctx[x], false);
+                var iy = strcell.Utf16CodeUnitIterator.init(ctx[y], false);
+                while (true) {
+                    const ux = ix.next();
+                    const uy = iy.next();
+                    if (ux == null) return uy != null;
+                    if (uy == null) return false;
+                    if (ux.?.unit != uy.?.unit) return ux.?.unit < uy.?.unit;
+                }
             }
         }.lt);
         const sorted_names = try a.alloc([]const u8, N);

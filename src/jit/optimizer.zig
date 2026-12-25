@@ -317,6 +317,21 @@ pub const ValueGraph = struct {
         self.allocator.free(self.exceptional_targets);
         self.* = undefined;
     }
+
+    /// Return the compacted `edge_arguments` ordinal for `phi_id` (a
+    /// `.block_argument` node in `self.nodes`). After `compactValueGraph` drops
+    /// dead block arguments, `node.immediate` retains the original slot index
+    /// while `edge_arguments` packs surviving arguments densely in node order.
+    pub fn blockArgumentOrdinal(self: *const ValueGraph, phi_id: ValueId) ?usize {
+        if (phi_id >= self.nodes.len) return null;
+        const target = self.nodes[phi_id];
+        if (target.kind != .block_argument) return null;
+        var ordinal: usize = 0;
+        for (self.nodes[0..phi_id]) |node| {
+            if (node.kind == .block_argument and node.block == target.block) ordinal += 1;
+        }
+        return ordinal;
+    }
 };
 
 pub const Block = struct {
@@ -650,7 +665,7 @@ fn depthEffect(inst: bc.Inst) DepthEffect {
         .jump, .ret_undef, .push_handler, .pop_handler, .abrupt_break, .abrupt_continue, .enter_block, .exit_block, .prepare_class_private_environment, .exit_with, .init_local_lexical, .resolve_binding_ref, .clear_binding_ref => .{ .required = 0, .removed = 0, .added = 0 },
         // Not in `supports`: a chunk that reaches this Annex-B throw stays off
         // the optimizer. Listed here only so the depth walk never trips.
-        .throw_not_a_reference => .{ .required = 0, .removed = 0, .added = 0 },
+        .throw_not_a_reference, .throw_type_error => .{ .required = 0, .removed = 0, .added = 0 },
         // Reads the [value, kind] completion in place; likewise not in `supports`.
         .dispose_scope_completion, .dispose_seed_completion => .{ .required = 2, .removed = 0, .added = 0 },
         .dispose_record_error => .{ .required = 1, .removed = 1, .added = 0 },
@@ -878,13 +893,17 @@ const GraphBuilder = struct {
         return id;
     }
 
-    fn isKnownNumeric(node: ValueNode) bool {
+    fn isKnownNumeric(nodes: []const ValueNode, node: ValueNode) bool {
         return switch (node.kind) {
             .constant => RuntimeValue.fromRawBits(node.immediate).isNumber(),
-            .sub, .mul, .div, .mod => true,
             // Pure `.add` only accepts `knownSafePrimitive` operands (no strings
             // or objects), so its ECMAScript result is always a Number.
             .add => !node.may_have_effect,
+            // `-`, `*`, `/`, `%` either throws TypeError on BigInt/Symbol or
+            // produces a primitive Number when pure or when either operand is a
+            // Number constant (mixing BigInt with Number always throws).
+            .sub, .mul, .div, .mod => !node.may_have_effect or
+                isNumericConstantNode(nodes, node.lhs) or isNumericConstantNode(nodes, node.rhs),
             else => false,
         };
     }
@@ -901,7 +920,7 @@ const GraphBuilder = struct {
                 else if (std.math.isInf(b))
                     a
                 else
-                    std.math.rem(f64, a, b) catch std.math.nan(f64);
+                    @rem(a, b);
                 break :blk .{ .kind = .constant, .immediate = RuntimeValue.num(res).rawBits() };
             },
             .lt => .{ .kind = if (a < b) .true else .false, .immediate = 0 },
@@ -917,12 +936,12 @@ const GraphBuilder = struct {
     /// Strictly bit-exact IEEE-754 numeric identities (preserving `-0.0`, `+0.0`,
     /// `NaN`, and `+/-Inf` bit-for-bit; deliberately NOT folding `x + +0.0`,
     /// `x * 0.0`, or `x - x`).
-    fn simplifyNumericIdentity(kind: ValueKind, lhs: ValueId, rhs: ValueId, lhs_node: ValueNode, rhs_node: ValueNode) ?ValueId {
+    fn simplifyNumericIdentity(nodes: []const ValueNode, kind: ValueKind, lhs: ValueId, rhs: ValueId, lhs_node: ValueNode, rhs_node: ValueNode) ?ValueId {
         const one_bits: u64 = @bitCast(@as(f64, 1.0));
         const pos_zero_bits: u64 = @bitCast(@as(f64, 0.0));
         const neg_zero_bits: u64 = @bitCast(@as(f64, -0.0));
-        const lhs_is_num = isKnownNumeric(lhs_node);
-        const rhs_is_num = isKnownNumeric(rhs_node);
+        const lhs_is_num = isKnownNumeric(nodes, lhs_node);
+        const rhs_is_num = isKnownNumeric(nodes, rhs_node);
         return switch (kind) {
             .mul => if (rhs_node.kind == .constant and rhs_node.immediate == one_bits and lhs_is_num)
                 lhs
@@ -967,7 +986,7 @@ const GraphBuilder = struct {
                     }
                 }
             }
-            if (simplifyNumericIdentity(kind, lhs, rhs, lhs_node, rhs_node)) |identity_id| {
+            if (simplifyNumericIdentity(self.nodes.items, kind, lhs, rhs, lhs_node, rhs_node)) |identity_id| {
                 self.stats.identities_simplified += 1;
                 return identity_id;
             }
@@ -976,7 +995,7 @@ const GraphBuilder = struct {
             // proven numeric, since string concatenation is non-commutative).
             const commutative = switch (kind) {
                 .mul, .eq, .neq, .eq_strict, .neq_strict => true,
-                .add => isKnownNumeric(lhs_node) and isKnownNumeric(rhs_node),
+                .add => isKnownNumeric(self.nodes.items, lhs_node) and isKnownNumeric(self.nodes.items, rhs_node),
                 else => false,
             };
             const key_lhs = if (commutative and lhs > rhs) rhs else lhs;
@@ -2309,8 +2328,7 @@ pub const ValueFact = union(enum) {
             .null => .null_val,
             .undefined => .undefined_val,
             .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict, .not, .in_op, .instance_of, .private_in => .{ .boolean = null },
-            .sub, .mul, .div, .mod => .number_any,
-            .add => if (!node.may_have_effect) .number_any else .unknown,
+            .add, .sub, .mul, .div, .mod => if (!node.may_have_effect) .number_any else .unknown,
             else => .unknown,
         };
     }
@@ -2386,7 +2404,8 @@ pub fn transferBinaryFact(kind: ValueKind, fl: ValueFact, fr: ValueFact) ValueFa
                 }
                 return .number_non_nan;
             }
-            return .number_any;
+            if (fl != .unknown or fr != .unknown) return .number_any;
+            return .unknown;
         },
         .mul => {
             if (fl == .int_range and fr == .int_range) {
@@ -2408,7 +2427,8 @@ pub fn transferBinaryFact(kind: ValueKind, fl: ValueFact, fr: ValueFact) ValueFa
                 }
                 return .number_non_nan;
             }
-            return .number_any;
+            if (fl != .unknown or fr != .unknown) return .number_any;
+            return .unknown;
         },
         .mod => {
             if (fl == .int_range and fr == .int_range) {
@@ -2422,9 +2442,10 @@ pub fn transferBinaryFact(kind: ValueKind, fl: ValueFact, fr: ValueFact) ValueFa
                     return .{ .int_range = .{ .min = lo, .max = hi, .may_be_neg_zero = neg_zero } };
                 }
             }
-            return .number_any;
+            if (fl != .unknown or fr != .unknown) return .number_any;
+            return .unknown;
         },
-        .div => return .number_any,
+        .div => return if (fl != .unknown or fr != .unknown) .number_any else .unknown,
         else => return .unknown,
     }
 }
@@ -2481,7 +2502,16 @@ fn foldFactComparison(kind: ValueKind, norm_lhs: ValueId, norm_rhs: ValueId, fl:
     }
 
     // 2. Reflexive same-operand comparisons when proven non-NaN.
+    // Note: `undefined` equals itself (`==`/`===`), but relational comparisons
+    // convert `undefined` via ToNumber to `NaN` so `<`/`<=`/`>`/`>=` are false!
     if (norm_lhs == norm_rhs and fl.isNonNaN()) {
+        if (fl == .undefined_val) {
+            return switch (kind) {
+                .eq, .eq_strict => foldBoolResult(true),
+                .neq, .neq_strict, .lt, .le, .gt, .ge => foldBoolResult(false),
+                else => null,
+            };
+        }
         return switch (kind) {
             .eq, .eq_strict, .le, .ge => foldBoolResult(true),
             .neq, .neq_strict, .lt, .gt => foldBoolResult(false),
@@ -3138,7 +3168,7 @@ fn optimizeValueGraph(
             if (knownSafePrimitive(builder.nodes.items, norm_lhs) and
                 knownSafePrimitive(builder.nodes.items, norm_rhs))
             {
-                if (GraphBuilder.simplifyNumericIdentity(node.kind, norm_lhs, norm_rhs, ln, rn)) |ident_id| {
+                if (GraphBuilder.simplifyNumericIdentity(builder.nodes.items, node.kind, norm_lhs, norm_rhs, ln, rn)) |ident_id| {
                     const ident_node = builder.nodes.items[ident_id];
                     const can_reuse = ident_id < id and
                         !(canonical and (ident_node.kind == .frame_slot or ident_node.kind == .block_argument)) and
@@ -3156,7 +3186,7 @@ fn optimizeValueGraph(
                 // (4) Dominator-tree GVN within the same loop region.
                 const commutative = switch (node.kind) {
                     .mul, .eq, .neq, .eq_strict, .neq_strict => true,
-                    .add => GraphBuilder.isKnownNumeric(ln) and GraphBuilder.isKnownNumeric(rn),
+                    .add => GraphBuilder.isKnownNumeric(builder.nodes.items, ln) and GraphBuilder.isKnownNumeric(builder.nodes.items, rn),
                     else => false,
                 };
                 const k_lhs = if (commutative and norm_lhs > norm_rhs) norm_rhs else norm_lhs;

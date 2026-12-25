@@ -21,6 +21,7 @@ const value = @import("value.zig");
 const interp = @import("interpreter.zig");
 const ContextMod = @import("context.zig");
 const structured_clone = @import("structured_clone.zig");
+const worker_channel = @import("worker_channel.zig");
 const agent = @import("agent.zig");
 const jsthread = @import("jsthread.zig");
 
@@ -65,100 +66,54 @@ fn boundedWaitDuration(milliseconds: u64) std.Io.Duration {
     return .fromMilliseconds(signed);
 }
 
-/// A FIFO of serialized messages with blocking pop. Closing wakes every
-/// waiter; remaining messages are still poppable (drain-then-stop), and
-/// `deinit` releases whatever was never consumed (including any SAB storage
-/// references inside).
+fn workerFrameBytes(frame: []u8) usize {
+    return frame.len;
+}
+
+fn workerFrameRelease(frame: []u8) void {
+    structured_clone.releaseSerialized(frame);
+    alloc.free(frame);
+}
+
+const WorkerBoundedChannel = worker_channel.BoundedChannel([]u8, workerFrameBytes, workerFrameRelease);
+
+/// A FIFO of serialized messages with blocking pop backed by the O(1)
+/// ring-buffered `worker_channel.BoundedChannel`. Closing wakes every waiter;
+/// remaining messages are still poppable (drain-then-stop), and `deinit`
+/// releases whatever was never consumed (including any SAB storage references
+/// inside).
 const Channel = struct {
-    mutex: std.Io.Mutex = .init,
-    cond: std.Io.Condition = .init,
-    /// FIFO message storage. `queue_head` is the first live entry; `pop`
-    /// advances it and clears the list when drained, avoiding O(n)
-    /// front-removal shifts in Worker-heavy host loops.
-    queue: std.ArrayListUnmanaged([]u8) = .empty,
-    queue_head: usize = 0,
-    queued_bytes: usize = 0,
-    closed: bool = false,
-    limits: ChannelLimits = .{},
-    queue_allocator: std.mem.Allocator = alloc,
+    inner: WorkerBoundedChannel = WorkerBoundedChannel.init(alloc, .{}),
 
     fn init(limits: ChannelLimits) Channel {
-        return .{ .limits = limits };
+        return initWithAllocator(alloc, limits);
+    }
+
+    fn initWithAllocator(queue_allocator: std.mem.Allocator, limits: ChannelLimits) Channel {
+        return .{
+            .inner = WorkerBoundedChannel.init(queue_allocator, .{
+                .max_message_bytes = limits.max_message_bytes,
+                .max_queued_bytes = limits.max_queued_bytes,
+                .max_queued_messages = limits.max_queued_messages,
+                .initial_capacity = channel_queue_reserve_granularity,
+            }),
+        };
     }
 
     fn liveMessages(ch: *const Channel) usize {
-        return ch.queue.items.len - ch.queue_head;
+        return ch.inner.live_count.load(.acquire);
     }
 
-    fn hasQueued(ch: *const Channel) bool {
-        return ch.queue_head < ch.queue.items.len;
-    }
-
-    fn clearQueue(ch: *Channel) void {
-        std.debug.assert(!ch.hasQueued());
-        std.debug.assert(ch.queued_bytes == 0);
-        ch.queue.clearRetainingCapacity();
-        ch.queue_head = 0;
-    }
-
-    fn compactQueueLocked(ch: *Channel) void {
-        if (ch.queue_head == 0) return;
-        const live = ch.liveMessages();
-        std.mem.copyForwards([]u8, ch.queue.items[0..live], ch.queue.items[ch.queue_head..]);
-        ch.queue.shrinkRetainingCapacity(live);
-        ch.queue_head = 0;
-    }
-
-    fn ensureQueueCapacityLocked(ch: *Channel, additional: usize) !void {
-        const needed = std.math.add(usize, ch.queue.items.len, additional) catch return error.OutOfMemory;
-        if (needed <= ch.queue.capacity) return;
-        ch.compactQueueLocked();
-        const compacted_needed = std.math.add(usize, ch.queue.items.len, additional) catch return error.OutOfMemory;
-        if (compacted_needed <= ch.queue.capacity) return;
-        const extra = @max(additional, channel_queue_reserve_granularity);
-        const target = std.math.add(usize, ch.queue.items.len, extra) catch return error.OutOfMemory;
-        try ch.queue.ensureTotalCapacity(ch.queue_allocator, target);
-    }
-
-    fn rejectOwned(bytes: []u8, err: ChannelPushError) ChannelPushError {
-        structured_clone.releaseSerialized(bytes);
-        alloc.free(bytes);
-        return err;
+    fn queuedBytes(ch: *const Channel) usize {
+        return ch.inner.queued_bytes;
     }
 
     /// Takes ownership of `bytes` on both success and failure. A successful
     /// return means exactly one live FIFO entry owns the frame; every error
     /// releases the frame and its SAB manifest before returning.
     fn pushOwned(ch: *Channel, bytes: []u8) ChannelPushError!void {
-        if (bytes.len > ch.limits.max_message_bytes)
-            return rejectOwned(bytes, error.MessageTooLarge);
-        const io = agent.engineIo();
-        ch.mutex.lockUncancelable(io);
-        if (ch.closed) {
-            ch.mutex.unlock(io);
-            return rejectOwned(bytes, error.Closed);
-        }
-        if (ch.liveMessages() >= ch.limits.max_queued_messages) {
-            ch.mutex.unlock(io);
-            return rejectOwned(bytes, error.QueueFull);
-        }
-        const next_bytes = std.math.add(usize, ch.queued_bytes, bytes.len) catch {
-            ch.mutex.unlock(io);
-            return rejectOwned(bytes, error.QueueFull);
-        };
-        if (next_bytes > ch.limits.max_queued_bytes) {
-            ch.mutex.unlock(io);
-            return rejectOwned(bytes, error.QueueFull);
-        }
-        ch.ensureQueueCapacityLocked(1) catch {
-            ch.mutex.unlock(io);
-            return rejectOwned(bytes, error.OutOfMemory);
-        };
-        ch.queue.appendAssumeCapacity(bytes);
-        ch.queued_bytes = next_bytes;
+        try ch.inner.pushOwned(bytes);
         jsthread.recordWorkerChannelPush();
-        ch.cond.signal(io);
-        ch.mutex.unlock(io);
     }
 
     /// Next message (caller frees), or null when the channel is closed and
@@ -171,70 +126,25 @@ const Channel = struct {
     /// inspector command queue. A non-zero value returns null without consuming
     /// a message; the caller services commands and then re-enters the wait.
     fn popInterruptible(ch: *Channel, timeout_ms: ?u64, interrupt: ?*const std.atomic.Value(u32)) ?[]u8 {
-        const io = agent.engineIo();
-        ch.mutex.lockUncancelable(io);
-        defer ch.mutex.unlock(io);
-        while (!ch.hasQueued()) {
-            if (interrupt) |pending| if (pending.load(.acquire) != 0) return null;
-            if (ch.closed) {
-                jsthread.recordWorkerChannelEmptyPop();
-                return null;
-            }
-            if (timeout_ms) |ms| if (ms == 0) {
-                jsthread.recordWorkerChannelEmptyPop();
-                return null;
-            };
-            ch.clearQueue();
-            const tmo: std.Io.Timeout = if (timeout_ms) |ms| .{ .duration = .{
-                .raw = boundedWaitDuration(ms),
-                .clock = .awake,
-            } } else .none;
-            {
-                var blocking = runtime_threads.beginBlocking();
-                defer blocking.endWithMutex(&ch.mutex, io);
-                io_compat.conditionWaitTimeout(&ch.cond, io, &ch.mutex, tmo) catch |err| switch (err) {
-                    error.Timeout => if (!ch.hasQueued()) {
-                        jsthread.recordWorkerChannelEmptyPop();
-                        return null;
-                    } else break,
-                    error.Canceled => continue,
-                };
-            }
+        if (ch.inner.popInterruptible(timeout_ms, interrupt)) |bytes| {
+            jsthread.recordWorkerChannelPop();
+            return bytes;
         }
-        const bytes = ch.queue.items[ch.queue_head];
-        ch.queue.items[ch.queue_head] = undefined;
-        ch.queue_head += 1;
-        std.debug.assert(bytes.len <= ch.queued_bytes);
-        ch.queued_bytes -= bytes.len;
-        if (ch.queue_head == ch.queue.items.len) ch.clearQueue();
-        jsthread.recordWorkerChannelPop();
-        return bytes;
+        jsthread.recordWorkerChannelEmptyPop();
+        return null;
     }
 
     fn wake(ch: *Channel) void {
-        const io = agent.engineIo();
-        ch.mutex.lockUncancelable(io);
-        ch.cond.broadcast(io);
-        ch.mutex.unlock(io);
+        ch.inner.wake();
     }
 
     fn close(ch: *Channel) void {
-        const io = agent.engineIo();
-        ch.mutex.lockUncancelable(io);
-        defer ch.mutex.unlock(io);
-        ch.closed = true;
+        ch.inner.close();
         jsthread.recordWorkerChannelClose();
-        ch.cond.broadcast(io);
     }
 
     fn deinit(ch: *Channel) void {
-        for (ch.queue.items[ch.queue_head..]) |bytes| {
-            structured_clone.releaseSerialized(bytes);
-            alloc.free(bytes);
-        }
-        ch.queued_bytes = 0;
-        ch.queue.deinit(ch.queue_allocator);
-        ch.queue_head = 0;
+        ch.inner.deinit();
     }
 };
 
@@ -300,6 +210,13 @@ const InspectorEventQueue = struct {
 
     fn pop(q: *InspectorEventQueue, timeout_ms: ?u64) ?InspectorEvent {
         const io = agent.engineIo();
+        const deadline: std.Io.Timeout = if (timeout_ms) |ms|
+            if (ms == 0) .none else (std.Io.Timeout{ .duration = .{
+                .raw = boundedWaitDuration(ms),
+                .clock = .awake,
+            } }).toDeadline(io)
+        else
+            .none;
         q.mutex.lockUncancelable(io);
         defer q.mutex.unlock(io);
         while (q.head == q.items.items.len) {
@@ -309,18 +226,16 @@ const InspectorEventQueue = struct {
                 q.items.clearRetainingCapacity();
                 q.head = 0;
             }
-            const tmo: std.Io.Timeout = if (timeout_ms) |ms| .{ .duration = .{
-                .raw = boundedWaitDuration(ms),
-                .clock = .awake,
-            } } else .none;
+            var timed_out = false;
             {
                 var blocking = runtime_threads.beginBlocking();
                 defer blocking.endWithMutex(&q.mutex, io);
-                io_compat.conditionWaitTimeout(&q.cond, io, &q.mutex, tmo) catch |err| switch (err) {
-                    error.Timeout => return null,
-                    error.Canceled => continue,
+                io_compat.conditionWaitTimeout(&q.cond, io, &q.mutex, deadline) catch |err| switch (err) {
+                    error.Timeout => timed_out = true,
+                    error.Canceled => {},
                 };
             }
+            if (timed_out and q.head == q.items.items.len) return null;
         }
         const event = q.items.items[q.head];
         q.head += 1;
@@ -339,15 +254,44 @@ const InspectorEventQueue = struct {
         q.mutex.unlock(io);
     }
 
+    /// Atomically request fallback detach only if the runtime has not already
+    /// detached. Serializing against `closeAndDetach` under `q.mutex` prevents
+    /// leaking `pending` (which would trap `workerMain` in a spin loop) and
+    /// guarantees `fetchAdd(1)` happens-before `fetchSub(1)`.
+    fn trySetDetachFallback(
+        q: *InspectorEventQueue,
+        runtime_detached: *const std.atomic.Value(bool),
+        detach_fallback: *std.atomic.Value(bool),
+        pending: *std.atomic.Value(u32),
+    ) bool {
+        const io = agent.engineIo();
+        q.mutex.lockUncancelable(io);
+        defer q.mutex.unlock(io);
+        if (runtime_detached.load(.acquire)) return false;
+        if (!detach_fallback.swap(true, .acq_rel)) {
+            _ = pending.fetchAdd(1, .release);
+            return true;
+        }
+        return false;
+    }
+
     /// Publish terminal runtime ownership while holding the queue mutex. An
     /// owner that observes `runtime_detached` must still take this mutex in
     /// `close`, so it cannot deinitialize the queue until this final worker-side
-    /// access has completed.
-    fn closeAndDetach(q: *InspectorEventQueue, runtime_detached: *std.atomic.Value(bool)) void {
+    /// access has completed. Also consumes any pending `detach_fallback` under
+    /// the same mutex so `inspector_commands.pending` can never leak.
+    fn closeAndDetach(
+        q: *InspectorEventQueue,
+        runtime_detached: *std.atomic.Value(bool),
+        detach_fallback: *std.atomic.Value(bool),
+        pending: *std.atomic.Value(u32),
+    ) void {
         const io = agent.engineIo();
         q.mutex.lockUncancelable(io);
         q.closed = true;
         runtime_detached.store(true, .release);
+        if (detach_fallback.swap(false, .acq_rel))
+            _ = pending.fetchSub(1, .acq_rel);
         q.cond.broadcast(io);
         q.mutex.unlock(io);
     }
@@ -515,8 +459,8 @@ test "worker channel pops FIFO without front shifts" {
     const got_first = ch.pop(0) orelse return error.TestUnexpectedResult;
     defer alloc.free(got_first);
     try std.testing.expectEqual(@as(u8, 1), got_first[0]);
-    try std.testing.expectEqual(@as(usize, 1), ch.queue_head);
-    try std.testing.expectEqual(@as(usize, 3), ch.queue.items.len);
+    try std.testing.expectEqual(@as(usize, 1), ch.inner.head);
+    try std.testing.expectEqual(@as(usize, 2), ch.liveMessages());
 
     const got_second = ch.pop(0) orelse return error.TestUnexpectedResult;
     defer alloc.free(got_second);
@@ -524,8 +468,7 @@ test "worker channel pops FIFO without front shifts" {
     const got_third = ch.pop(0) orelse return error.TestUnexpectedResult;
     defer alloc.free(got_third);
     try std.testing.expectEqual(@as(u8, 3), got_third[0]);
-    try std.testing.expectEqual(@as(usize, 0), ch.queue_head);
-    try std.testing.expectEqual(@as(usize, 0), ch.queue.items.len);
+    try std.testing.expectEqual(@as(usize, 0), ch.liveMessages());
 
     try std.testing.expect(ch.pop(0) == null);
     const late = try alloc.dupe(u8, &.{4});
@@ -538,35 +481,35 @@ test "worker channel pops FIFO without front shifts" {
     try std.testing.expect(ch.pop(0) == null);
 }
 
-test "worker channel reserves capacity chunks and compacts dead prefixes" {
+test "worker channel reserves capacity chunks and wraps ring buffer O(1)" {
     var ch = Channel{};
     defer ch.deinit();
 
-    try std.testing.expectEqual(@as(usize, 0), ch.queue.capacity);
+    try std.testing.expectEqual(@as(usize, 0), ch.inner.ring.len);
     const first = try alloc.dupe(u8, &.{1});
     try ch.pushOwned(first);
-    try std.testing.expect(ch.queue.capacity >= channel_queue_reserve_granularity);
-    try std.testing.expectEqual(@as(usize, 1), ch.queue.items.len);
+    try std.testing.expect(ch.inner.ring.len >= channel_queue_reserve_granularity);
+    try std.testing.expectEqual(@as(usize, 1), ch.liveMessages());
 
-    const first_capacity = ch.queue.capacity;
+    const first_capacity = ch.inner.ring.len;
     var i: usize = 1;
     while (i < first_capacity) : (i += 1) {
         const msg = try alloc.dupe(u8, &.{@intCast(i & 0xff)});
         try ch.pushOwned(msg);
     }
-    try std.testing.expectEqual(first_capacity, ch.queue.capacity);
-    try std.testing.expectEqual(first_capacity, ch.queue.items.len);
+    try std.testing.expectEqual(first_capacity, ch.inner.ring.len);
+    try std.testing.expectEqual(first_capacity, ch.liveMessages());
 
     const popped = ch.pop(0) orelse return error.TestUnexpectedResult;
     alloc.free(popped);
     const extra = try alloc.dupe(u8, &.{0xff});
     try ch.pushOwned(extra);
-    try std.testing.expectEqual(first_capacity, ch.queue.capacity);
-    try std.testing.expectEqual(@as(usize, 0), ch.queue_head);
+    try std.testing.expectEqual(first_capacity, ch.inner.ring.len);
+    try std.testing.expectEqual(first_capacity, ch.liveMessages());
 
     const growth = try alloc.dupe(u8, &.{0xfe});
     try ch.pushOwned(growth);
-    try std.testing.expect(ch.queue.capacity > first_capacity);
+    try std.testing.expect(ch.inner.ring.len > first_capacity);
 
     while (ch.pop(0)) |bytes| alloc.free(bytes);
 }
@@ -581,37 +524,37 @@ test "worker channel enforces exact message and byte limits" {
 
     try std.testing.expectError(error.MessageTooLarge, ch.pushOwned(try alloc.dupe(u8, &.{ 1, 2, 3 })));
     try std.testing.expectEqual(@as(usize, 0), ch.liveMessages());
-    try std.testing.expectEqual(@as(usize, 0), ch.queued_bytes);
+    try std.testing.expectEqual(@as(usize, 0), ch.queuedBytes());
 
     try ch.pushOwned(try alloc.dupe(u8, &.{ 1, 2 }));
     try ch.pushOwned(try alloc.dupe(u8, &.{3}));
     try std.testing.expectEqual(@as(usize, 2), ch.liveMessages());
-    try std.testing.expectEqual(@as(usize, 3), ch.queued_bytes);
+    try std.testing.expectEqual(@as(usize, 3), ch.queuedBytes());
     try std.testing.expectError(error.QueueFull, ch.pushOwned(try alloc.dupe(u8, &.{4})));
 
     const first = ch.pop(0) orelse return error.TestUnexpectedResult;
     defer alloc.free(first);
     try std.testing.expectEqual(@as(usize, 1), ch.liveMessages());
-    try std.testing.expectEqual(@as(usize, 1), ch.queued_bytes);
+    try std.testing.expectEqual(@as(usize, 1), ch.queuedBytes());
     try ch.pushOwned(try alloc.dupe(u8, &.{ 4, 5 }));
-    try std.testing.expectEqual(@as(usize, 3), ch.queued_bytes);
+    try std.testing.expectEqual(@as(usize, 3), ch.queuedBytes());
 
     ch.close();
     try std.testing.expectError(error.Closed, ch.pushOwned(try alloc.dupe(u8, &.{6})));
     while (ch.pop(0)) |bytes| alloc.free(bytes);
     try std.testing.expectEqual(@as(usize, 0), ch.liveMessages());
-    try std.testing.expectEqual(@as(usize, 0), ch.queued_bytes);
+    try std.testing.expectEqual(@as(usize, 0), ch.queuedBytes());
 }
 
 test "worker channel reports queue metadata allocation failure" {
     var no_memory: [0]u8 = .{};
     var failing = std.heap.FixedBufferAllocator.init(&no_memory);
-    var ch = Channel{ .queue_allocator = failing.allocator() };
+    var ch = Channel.initWithAllocator(failing.allocator(), .{});
     defer ch.deinit();
 
     try std.testing.expectError(error.OutOfMemory, ch.pushOwned(try alloc.dupe(u8, &.{1})));
     try std.testing.expectEqual(@as(usize, 0), ch.liveMessages());
-    try std.testing.expectEqual(@as(usize, 0), ch.queued_bytes);
+    try std.testing.expectEqual(@as(usize, 0), ch.queuedBytes());
 }
 
 test "worker wait timeout clamps unrepresentable milliseconds" {
@@ -839,8 +782,13 @@ pub const Worker = struct {
             client.worker.enqueueInspectorCommand(.detach, client, "") catch {
                 // The client itself carries the fallback request, so teardown
                 // remains guaranteed even when the command queue cannot grow.
-                if (!client.detach_fallback.swap(true, .acq_rel))
-                    _ = client.worker.inspector_commands.pending.fetchAdd(1, .release);
+                // Serialized with `closeAndDetach` so an already-detached
+                // client can never leak `inspector_commands.pending`.
+                _ = client.events.trySetDetachFallback(
+                    &client.runtime_detached,
+                    &client.detach_fallback,
+                    &client.worker.inspector_commands.pending,
+                );
                 client.worker.inbox.wake();
                 client.worker.inspector_commands.wake();
             };
@@ -957,7 +905,7 @@ pub const Worker = struct {
     pub fn terminate(w: *Worker) void {
         w.beginClosing();
         w.inspector_wait_abort.store(true, .release);
-        w.stop.store(true, .monotonic);
+        w.stop.store(true, .release);
         _ = w.start_cancellation.cancel();
         agent.interruptWaiters();
         w.inbox.close();
@@ -1002,7 +950,7 @@ pub const Worker = struct {
 };
 
 fn serializeForChannel(ch: *Channel, self: *interp.Interpreter, v: Value) value.HostError![]u8 {
-    return structured_clone.serializeWithLimit(self, alloc, v, ch.limits.max_message_bytes) catch |err| switch (err) {
+    return structured_clone.serializeWithLimit(self, alloc, v, ch.inner.limits.max_message_bytes) catch |err| switch (err) {
         error.MessageTooLarge => self.throwError("RangeError", "Worker message exceeds the channel message limit"),
         error.OutOfMemory => error.OutOfMemory,
         error.Throw => error.Throw,
@@ -1042,8 +990,6 @@ fn activeInspectorSessionIndex(w: *Worker, client: *InspectorClient) ?usize {
 
 fn finishInspectorClient(client: *InspectorClient, reason: []const u8) void {
     if (client.runtime_detached.load(.acquire)) return;
-    if (client.detach_fallback.swap(false, .acq_rel))
-        _ = client.worker.inspector_commands.pending.fetchSub(1, .acq_rel);
     if (!client.transport_closed.load(.acquire)) {
         const message = std.fmt.allocPrint(
             alloc,
@@ -1054,7 +1000,11 @@ fn finishInspectorClient(client: *InspectorClient, reason: []const u8) void {
         client.events.push(.{ .kind = .detached }) catch {};
     }
     client.transport_closed.store(true, .release);
-    client.events.closeAndDetach(&client.runtime_detached);
+    client.events.closeAndDetach(
+        &client.runtime_detached,
+        &client.detach_fallback,
+        &client.worker.inspector_commands.pending,
+    );
 }
 
 fn serviceInspectorFallbackDetaches(w: *Worker) bool {
@@ -1082,7 +1032,10 @@ fn serviceInspectorCommand(w: *Worker, ctx: *Context, block: bool) bool {
     };
     switch (command.kind) {
         .attach => {
-            if (command.client.transport_closed.load(.acquire)) return true;
+            if (command.client.transport_closed.load(.acquire)) {
+                finishInspectorClient(command.client, "worker inspector transport closed");
+                return true;
+            }
             const session = backend.create(
                 ctx,
                 inspectorEventSink,
@@ -1182,7 +1135,7 @@ fn workerStartCanceled(w: *Worker) void {
 
 fn workerMain(w: *Worker) void {
     defer finishWorkerStart(w);
-    if (w.stop.load(.monotonic)) return;
+    if (w.stop.load(.acquire)) return;
     const ctx = Context.createWith(alloc, w.context_options) catch {
         return;
     };
@@ -1221,7 +1174,7 @@ fn workerMain(w: *Worker) void {
     }
 
     // Delivery loop: park on the inbox, hand each message to onmessage.
-    while (!w.stop.load(.monotonic)) {
+    while (!w.stop.load(.acquire)) {
         serviceInspectorCommands(w, ctx);
         const bytes = w.inbox.popInterruptible(null, &w.inspector_commands.pending) orelse {
             if (w.inspector_commands.pending.load(.acquire) != 0) continue;
@@ -1230,6 +1183,7 @@ fn workerMain(w: *Worker) void {
         defer alloc.free(bytes);
         var machine = ctx.interpreter();
         ctx.pushActiveInterpreter(&machine) catch {
+            structured_clone.releaseSerialized(bytes);
             machine.deinit();
             continue;
         };
@@ -1252,7 +1206,7 @@ fn workerMain(w: *Worker) void {
             _ = machine.callValueWithThis(
                 machine.tempRoot(handler_root, handler),
                 &.{machine.tempRoot(event_root, event)},
-                Value.undef(),
+                Value.obj(ctx.global_object),
             ) catch {};
             machine.drainAgentCheckpoint() catch return;
         }

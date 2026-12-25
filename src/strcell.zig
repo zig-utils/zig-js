@@ -247,6 +247,12 @@ fn stringAuxKind(raw: *anyopaque) StringAuxKind {
 /// properties may keep any intermediate string alive.
 pub const BoundNameBacking = struct {
     refs: std.atomic.Value(usize) = .init(1),
+    /// Exact allocator that owns `self` and `allocation` (preserving
+    /// cross-realm safety when sibling realms share a `BoundNameBacking`).
+    allocator: std.mem.Allocator,
+    /// Optional owning realm's `gc_string_bytes_live` counter debited on final
+    /// release so cross-realm reuse never underflows a sibling realm's counter.
+    bytes_live: ?*usize = null,
     allocation: []u8,
     initialized_start: std.atomic.Value(usize),
     prefix_lock: std.atomic.Value(u8) = .init(0),
@@ -255,11 +261,18 @@ pub const BoundNameBacking = struct {
         _ = self.refs.fetchAdd(1, .monotonic);
     }
 
-    fn release(self: *BoundNameBacking, allocator: std.mem.Allocator) usize {
+    fn release(self: *BoundNameBacking, fallback_allocator: std.mem.Allocator) usize {
+        _ = fallback_allocator;
         if (self.refs.fetchSub(1, .acq_rel) != 1) return 0;
         const bytes = self.allocation.len;
-        allocator.free(self.allocation);
-        allocator.destroy(self);
+        const owner_alloc = self.allocator;
+        const counter = self.bytes_live;
+        owner_alloc.free(self.allocation);
+        owner_alloc.destroy(self);
+        if (counter) |ptr| {
+            _ = @atomicRmw(usize, ptr, .Sub, bytes, .monotonic);
+            return 0;
+        }
         return bytes;
     }
 
@@ -410,6 +423,7 @@ pub const Utf16CodeUnitIterator = struct {
 pub const Utf16Index = struct {
     aux_header: StringAuxHeader,
     previous_owner: std.atomic.Value(?*anyopaque),
+    allocator: ?std.mem.Allocator = null,
     units: usize,
     checkpoints: []const usize,
 
@@ -437,15 +451,17 @@ pub const Utf16Index = struct {
         index.* = .{
             .aux_header = .{ .kind = .utf16_index },
             .previous_owner = .init(previous_owner),
+            .allocator = allocator,
             .units = units,
             .checkpoints = checkpoints,
         };
         return index;
     }
 
-    fn destroy(self: *Utf16Index, allocator: std.mem.Allocator) void {
-        allocator.free(@constCast(self.checkpoints));
-        allocator.destroy(self);
+    fn destroy(self: *Utf16Index, fallback_allocator: std.mem.Allocator) void {
+        const alloc = self.allocator orelse fallback_allocator;
+        alloc.free(@constCast(self.checkpoints));
+        alloc.destroy(self);
     }
 
     fn codeUnitAt(self: *const Utf16Index, bytes: []const u8, index: usize) ?Utf16CodeUnit {
@@ -535,13 +551,19 @@ pub const StringCell = struct {
 
     pub fn setExternalOwner(self: *StringCell, owner: ?*ExternalStringOwner) void {
         const raw_owner: ?*anyopaque = if (owner) |record| @ptrCast(&record.aux_header) else null;
-        const current = self.aux.load(.acquire);
-        if (indexFromAux(current)) |index| {
-            @constCast(index).previous_owner.store(raw_owner, .release);
+        var current = self.aux.load(.acquire);
+        while (true) {
+            if (indexFromAux(current)) |index| {
+                @constCast(index).previous_owner.store(raw_owner, .release);
+                return;
+            }
+            std.debug.assert(current == null or stringAuxKind(current.?) == .external_owner);
+            if (self.aux.cmpxchgWeak(current, raw_owner, .release, .acquire)) |actual| {
+                current = actual;
+                continue;
+            }
             return;
         }
-        std.debug.assert(current == null or stringAuxKind(current.?) == .external_owner);
-        self.aux.store(raw_owner, .release);
     }
 
     pub fn eql(self: *const StringCell, other: *const StringCell) bool {
@@ -596,16 +618,24 @@ pub const StringCell = struct {
             if (pos != 0) hasher.update(buf[0..pos]);
             break :blk hasher.final();
         } else hashBytes(self.bytes);
-        const computed = (pending & persistent_state_mask) | hash_ready_flag |
-            (content_hash & content_hash_mask);
-        return @cmpxchgStrong(
-            u64,
-            &@constCast(self).hash,
-            pending,
-            computed,
-            .monotonic,
-            .monotonic,
-        ) orelse computed;
+        var expected = pending;
+        while (true) {
+            if (expected & hash_ready_flag != 0) return expected;
+            const computed = (expected & persistent_state_mask) | hash_ready_flag |
+                (content_hash & content_hash_mask);
+            if (@cmpxchgWeak(
+                u64,
+                &@constCast(self).hash,
+                expected,
+                computed,
+                .monotonic,
+                .monotonic,
+            )) |actual| {
+                expected = actual;
+                continue;
+            }
+            return computed;
+        }
     }
 
     /// True when every code unit is ASCII (< 0x80), so the WTF-8 bytes are
@@ -1061,7 +1091,9 @@ pub fn prepareAsciiAffixedString(
         break :blk flags;
     } else classificationBits(middle);
     const store_flat = isFlatLatin1(classification);
-    const middle_suffix_len = std.math.add(usize, middle.len, suffix.len) catch return error.OutOfMemory;
+    const middle_units = if (middle_flat_latin1) middle.len else utf16LengthOfWtf8(middle);
+    const middle_stored_len = if (store_flat) middle_units else middle.len;
+    const middle_suffix_len = std.math.add(usize, middle_stored_len, suffix.len) catch return error.OutOfMemory;
     const stored_len = if (store_flat)
         std.math.add(usize, prefix.len, middle_suffix_len) catch return error.OutOfMemory
     else
@@ -1072,7 +1104,6 @@ pub fn prepareAsciiAffixedString(
     var out: usize = 0;
     @memcpy(stored[out..][0..prefix.len], prefix);
     out += prefix.len;
-    const middle_units = if (middle_flat_latin1) middle.len else utf16LengthOfWtf8(middle);
     const utf16_len = std.math.add(usize, prefix.len, middle_units) catch return error.OutOfMemory;
     const final_utf16_len = std.math.add(usize, utf16_len, suffix.len) catch return error.OutOfMemory;
     var hash = classification |
@@ -1193,20 +1224,24 @@ pub fn prepareBoundName(
     var reused = false;
 
     if (source_owner) |owner| {
-        const allocation = owner.backing.allocation;
-        const source_start = @intFromPtr(source.bytes.ptr) - @intFromPtr(allocation.ptr);
-        std.debug.assert(source_start <= allocation.len);
-        std.debug.assert(source.bytes.len <= allocation.len - source_start);
-        if (source_start >= bound_name_prefix.len) {
-            backing = owner.backing;
-            backing.retain();
-            const prefix_start = source_start - bound_name_prefix.len;
-            // Publish each headroom region once. Branches from an earlier depth
-            // reuse already initialized bytes without writing through another
-            // live StringCell's immutable slice.
-            backing.ensurePrefix(prefix_start);
-            bytes = allocation[prefix_start .. source_start + source.bytes.len];
-            reused = true;
+        const same_allocator = owner.backing.allocator.ptr == allocator.ptr and
+            owner.backing.allocator.vtable == allocator.vtable;
+        if (same_allocator) {
+            const allocation = owner.backing.allocation;
+            const source_start = @intFromPtr(source.bytes.ptr) - @intFromPtr(allocation.ptr);
+            std.debug.assert(source_start <= allocation.len);
+            std.debug.assert(source.bytes.len <= allocation.len - source_start);
+            if (source_start >= bound_name_prefix.len) {
+                backing = owner.backing;
+                backing.retain();
+                const prefix_start = source_start - bound_name_prefix.len;
+                // Publish each headroom region once. Branches from an earlier depth
+                // reuse already initialized bytes without writing through another
+                // live StringCell's immutable slice.
+                backing.ensurePrefix(prefix_start);
+                bytes = allocation[prefix_start .. source_start + source.bytes.len];
+                reused = true;
+            }
         }
     }
     if (!reused) {
@@ -1218,6 +1253,7 @@ pub fn prepareBoundName(
         const source_start = capacity - source.bytes.len;
         const prefix_start = source_start - bound_name_prefix.len;
         backing.* = .{
+            .allocator = allocator,
             .allocation = allocation,
             .initialized_start = .init(prefix_start),
         };
@@ -1504,9 +1540,16 @@ pub const InternTable = struct {
 
     fn internWithContext(
         self: *InternTable,
-        bytes: []const u8,
+        raw_bytes: []const u8,
         context: InternPlacementContext,
     ) std.mem.Allocator.Error!*StringCell {
+        var canonical_owned: ?[]u8 = null;
+        defer if (canonical_owned) |buf| self.allocator.free(buf);
+        const bytes: []const u8 = if (std.mem.indexOfScalar(u8, raw_bytes, 0xED) != null) blk: {
+            const canon = try canonicalizeSurrogates(self.allocator, raw_bytes);
+            canonical_owned = canon;
+            break :blk canon;
+        } else raw_bytes;
         const placement_hash = context.hash(bytes);
         const lookup = InternLookup{ .bytes = bytes, .placement_hash = placement_hash };
         const shard = &self.shards[placement_hash & (shard_count - 1)];
@@ -2477,5 +2520,17 @@ test "strcell: SIMD classification, 4KB-batched utf16LengthOfWtf8, and Latin-1 t
         const back = try wtf8ToLatin1Flat(alloc, wtf8);
         defer alloc.free(back);
         try std.testing.expectEqualSlices(u8, flat, back);
+    }
+}
+
+test "prepareAsciiAffixedString decodes canonical WTF-8 Latin-1 middle into flat storage without length mismatch" {
+    const alloc = std.testing.allocator;
+    const prepared = try prepareAsciiAffixedString(alloc, "[", "caf\xc3\xa9", false, "]");
+    defer alloc.free(prepared.stored);
+    try std.testing.expectEqual(@as(usize, 6), @as(usize, @intCast(prepared.hash & utf16_length_mask)));
+    if (flat_storage_active) {
+        try std.testing.expectEqualSlices(u8, "[caf\xe9]", prepared.stored);
+    } else {
+        try std.testing.expectEqualSlices(u8, "[caf\xc3\xa9]", prepared.stored);
     }
 }

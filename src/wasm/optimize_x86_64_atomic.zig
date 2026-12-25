@@ -306,6 +306,7 @@ pub fn compileAtomic(c: anytype, instr: types.Instr) !void {
             try c.vstack.append(c.allocator, .{ .gpr = .rax });
         },
         .wait32, .wait64 => {
+            try c.materializeFlags();
             const timeout_v = c.popVVal();
             const exp_v = c.popVVal();
             const addr_v = c.popVVal();
@@ -313,8 +314,19 @@ pub fn compileAtomic(c: anytype, instr: types.Instr) !void {
             const tmp_base = c.total_locals + sp_after;
             if (tmp_base + 6 > c.frame_slots) return error.FrameTooLarge;
 
-            const live_mask = vvalGprMask(timeout_v) | vvalGprMask(exp_v);
-            const res = try c.emitMemBoundsCheck(addr_v, memarg, width, live_mask);
+            // Store operands high-to-low (`timeout_v` -> +4, `exp_v` -> +3, `ea` -> +2)
+            // BEFORE writing `ea` to `tmp_base + 2` so a spilled `timeout_v` at
+            // `slot(tmp_base + 2)` is never overwritten before it is read.
+            const to_r = try c.materializeGpr(timeout_v, vvalGprMask(exp_v) | vvalGprMask(addr_v));
+            try c.asm_.store64(c.slotMem(tmp_base + 4), to_r);
+            c.releaseGpr(to_r);
+
+            const exp_r = try c.materializeGpr(exp_v, vvalGprMask(addr_v));
+            if (op.shape() == .wait32) try c.asm_.movReg32(exp_r, exp_r);
+            try c.asm_.store64(c.slotMem(tmp_base + 3), exp_r);
+            c.releaseGpr(exp_r);
+
+            const res = try c.emitMemBoundsCheck(addr_v, memarg, width, 0);
             if (res.base_reg) |br| c.releaseGpr(br);
             if (res.ea) |ea| {
                 if (res.ea_disp != 0) try c.asm_.lea64(ea, Mem.baseDisp(ea, @intCast(res.ea_disp)));
@@ -328,15 +340,6 @@ pub fn compileAtomic(c: anytype, instr: types.Instr) !void {
                 try c.asm_.store64(c.slotMem(tmp_base + 2), temp_gpr);
             }
 
-            const exp_r = try c.materializeGpr(exp_v, vvalGprMask(timeout_v));
-            if (op.shape() == .wait32) try c.asm_.movReg32(exp_r, exp_r);
-            try c.asm_.store64(c.slotMem(tmp_base + 3), exp_r);
-            c.releaseGpr(exp_r);
-
-            const to_r = try c.materializeGpr(timeout_v, 0);
-            try c.asm_.store64(c.slotMem(tmp_base + 4), to_r);
-            c.releaseGpr(to_r);
-
             try c.spillAll();
             try c.asm_.store64(c.slotMem(tmp_base + 0), .rbx);
             try c.asm_.movImm32(.rax, memarg.memory_index);
@@ -346,6 +349,9 @@ pub fn compileAtomic(c: anytype, instr: types.Instr) !void {
             try c.emitHostCallFromSlots("atomic_wait_fn", tmp_base, 6);
             try c.asm_.aluImm32(.cmp, .rax, 2);
             try c.emitTrapIfCond(.a, .external_error);
+            // A peer thread may have grown and reallocated unshared `mem0`
+            // while this thread blocked in `memory.atomic.wait*` on another memory.
+            if (c.uses_mem0 and !c.mem0_shared) try c.emitReloadMem0();
             try c.asm_.movReg32(.rax, .rax);
             c.claimGpr(.rax);
             try c.vstack.append(c.allocator, .{ .gpr = .rax });

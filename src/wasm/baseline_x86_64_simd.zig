@@ -1258,17 +1258,28 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
             try c.asm_.subpd(.xmm2, .xmm0);
             try c.pushV128(.xmm2);
         },
-        .i8x16_relaxed_laneselect,
-        .i16x8_relaxed_laneselect,
-        .i32x4_relaxed_laneselect,
-        .i64x2_relaxed_laneselect,
-        => {
+        .i8x16_relaxed_laneselect => {
             // pblendvb uses implicit xmm0 byte-MSB mask: dst = (msb ? src : dst).
             try c.popV128(.xmm0); // mask
             try c.popV128(.xmm2); // right (selected when MSB == 0)
             try c.popV128(.xmm1); // left (selected when MSB == 1)
             try c.asm_.pblendvb(.xmm2, .xmm1);
             try c.pushV128(.xmm2);
+        },
+        .i16x8_relaxed_laneselect,
+        .i32x4_relaxed_laneselect,
+        .i64x2_relaxed_laneselect,
+        => {
+            // Lower multi-byte lane relaxed_laneselect to v128.bitselect:
+            // (left & mask) | (right & ~mask) — always a spec-valid result
+            // without PBLENDVB's byte-granularity lane corruption.
+            try c.popV128(.xmm0); // mask
+            try c.popV128(.xmm2); // right
+            try c.popV128(.xmm1); // left
+            try c.asm_.pand(.xmm1, .xmm0);
+            try c.asm_.pandn(.xmm0, .xmm2);
+            try c.asm_.por(.xmm1, .xmm0);
+            try c.pushV128(.xmm1);
         },
         .f32x4_relaxed_min => {
             try c.popV128(.xmm1);

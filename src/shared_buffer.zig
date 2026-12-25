@@ -22,6 +22,7 @@
 //!   DataView, float/BigInt, bulk, and Wasm operations that may tear.
 
 const std = @import("std");
+const gc_runtime = @import("gc_runtime.zig");
 
 /// Stable allocator for slabs and headers. `page_allocator` needs no libc, is
 /// thread-safe, and page-aligns slabs (so every typed-array element offset is
@@ -185,9 +186,11 @@ pub const RetainList = struct {
                 std.atomic.spinLoopHint();
             }
         }
+        gc_runtime.enterTraceSensitiveLock();
     }
 
     fn unlockList(self: *RetainList) void {
+        gc_runtime.leaveTraceSensitiveLock();
         self.lock.unlock();
     }
 
@@ -241,12 +244,15 @@ pub const RetainList = struct {
     }
 
     /// Record a reference owned by this realm. On OOM the reference is
-    /// released immediately and the error propagated.
+    /// released outside `self.lock` and the error propagated.
     pub fn track(self: *RetainList, s: *SharedBufferStorage) error{OutOfMemory}!void {
         self.lockList();
-        defer self.unlockList();
+        var locked = true;
+        defer if (locked) self.unlockList();
         if (self.indexed) {
             if (self.items.items.len >= no_slot) {
+                self.unlockList();
+                locked = false;
                 s.release();
                 return error.OutOfMemory;
             }
@@ -257,6 +263,8 @@ pub const RetainList = struct {
                 break :blk true;
             };
             if (!reserve_ok) {
+                self.unlockList();
+                locked = false;
                 s.release();
                 return error.OutOfMemory;
             }
@@ -266,6 +274,8 @@ pub const RetainList = struct {
             return;
         }
         self.ensureCapacityLocked(1) catch |err| {
+            self.unlockList();
+            locked = false;
             s.release();
             return err;
         };
@@ -280,59 +290,68 @@ pub const RetainList = struct {
     /// at the same storage, so removing one list entry mirrors one dying
     /// wrapper cell rather than dropping every reference for that backing slab.
     pub fn releaseTracked(self: *RetainList, s: *SharedBufferStorage) bool {
-        self.lockList();
-        defer self.unlockList();
-        if (self.indexed) {
-            const entry = self.index.getEntry(s) orelse return false;
-            const slot: usize = entry.value_ptr.*;
-            std.debug.assert(self.items.items[slot] == s);
-            const next = self.links.items[slot].next;
-            if (next == no_slot) {
-                self.index.removeByPtr(entry.key_ptr);
-            } else {
-                self.links.items[next].prev = no_slot;
-                entry.value_ptr.* = next;
-            }
-            const last = self.items.items.len - 1;
-            if (slot != last) {
-                const moved = self.items.items[last];
-                const moved_link = self.links.items[last];
-                self.items.items[slot] = moved;
-                self.links.items[slot] = moved_link;
-                if (moved_link.prev != no_slot) {
-                    self.links.items[moved_link.prev].next = @intCast(slot);
+        var found = false;
+        {
+            self.lockList();
+            defer self.unlockList();
+            if (self.indexed) {
+                const entry = self.index.getEntry(s) orelse return false;
+                const slot: usize = entry.value_ptr.*;
+                std.debug.assert(self.items.items[slot] == s);
+                const next = self.links.items[slot].next;
+                if (next == no_slot) {
+                    self.index.removeByPtr(entry.key_ptr);
                 } else {
-                    self.index.getPtr(moved).?.* = @intCast(slot);
+                    self.links.items[next].prev = no_slot;
+                    entry.value_ptr.* = next;
                 }
-                if (moved_link.next != no_slot) {
-                    self.links.items[moved_link.next].prev = @intCast(slot);
+                const last = self.items.items.len - 1;
+                if (slot != last) {
+                    const moved = self.items.items[last];
+                    const moved_link = self.links.items[last];
+                    self.items.items[slot] = moved;
+                    self.links.items[slot] = moved_link;
+                    if (moved_link.prev != no_slot) {
+                        self.links.items[moved_link.prev].next = @intCast(slot);
+                    } else {
+                        self.index.getPtr(moved).?.* = @intCast(slot);
+                    }
+                    if (moved_link.next != no_slot) {
+                        self.links.items[moved_link.next].prev = @intCast(slot);
+                    }
+                }
+                self.items.items.len = last;
+                self.links.items.len = last;
+                found = true;
+            } else {
+                for (self.items.items, 0..) |tracked, i| {
+                    if (tracked == s) {
+                        _ = self.items.swapRemove(i);
+                        found = true;
+                        break;
+                    }
                 }
             }
-            self.items.items.len = last;
-            self.links.items.len = last;
-            s.release();
-            return true;
         }
-        for (self.items.items, 0..) |tracked, i| {
-            if (tracked == s) {
-                _ = self.items.swapRemove(i);
-                s.release();
-                return true;
-            }
-        }
-        return false;
+        if (found) s.release();
+        return found;
     }
 
     pub fn deinit(self: *RetainList) void {
-        self.lockList();
-        defer self.unlockList();
-        if (self.indexed) {
-            self.index.deinit(self.gpa);
-            self.links.deinit(self.gpa);
-            self.indexed = false;
+        var drained: std.ArrayListUnmanaged(*SharedBufferStorage) = .empty;
+        {
+            self.lockList();
+            defer self.unlockList();
+            if (self.indexed) {
+                self.index.deinit(self.gpa);
+                self.links.deinit(self.gpa);
+                self.indexed = false;
+            }
+            drained = self.items;
+            self.items = .empty;
         }
-        for (self.items.items) |s| s.release();
-        self.items.deinit(self.gpa);
+        for (drained.items) |s| s.release();
+        drained.deinit(self.gpa);
     }
 };
 

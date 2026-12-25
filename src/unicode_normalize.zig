@@ -25,8 +25,9 @@ const n_count: Codepoint = v_count * t_count; // 588
 const s_count: Codepoint = l_count * n_count; // 11172
 
 inline fn canonicalCombiningClass(cp: Codepoint) u8 {
-    // Lowest code point in Unicode with non-zero CCC is U+0300.
-    if (cp < 0x300) return 0;
+    // Lowest code point in Unicode with non-zero CCC is U+0300; lone surrogates
+    // (WTF-8 U+D800..U+DFFF) always have CCC = 0.
+    if (cp < 0x300 or (cp >= 0xD800 and cp <= 0xDFFF)) return 0;
     return data.canonicalCombiningClass(cp);
 }
 
@@ -37,6 +38,7 @@ fn lookupDecomp(cp: Codepoint, compat: bool) ?data.DecompSeq {
 }
 
 fn composePair(a: Codepoint, b: Codepoint) ?Codepoint {
+    if ((a >= 0xD800 and a <= 0xDFFF) or (b >= 0xD800 and b <= 0xDFFF)) return null;
     // Hangul L + V → LV syllable.
     if (a >= l_base and a < l_base + l_count and b >= v_base and b < v_base + v_count) {
         return s_base + ((a - l_base) * v_count + (b - v_base)) * t_count;
@@ -192,6 +194,17 @@ fn appendUtf8(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, cp: Co
         try out.append(alloc, @truncate(cp));
         return;
     }
+    // Preserve WTF-8 lone UTF-16 surrogates (U+D800..U+DFFF) verbatim as 3-byte
+    // WTF-8 sequences; strict `utf8Encode` rejects surrogate code points.
+    if (cp >= 0xD800 and cp <= 0xDFFF) {
+        const sur = [3]u8{
+            @intCast(0xE0 | (cp >> 12)),
+            @intCast(0x80 | ((cp >> 6) & 0x3F)),
+            @intCast(0x80 | (cp & 0x3F)),
+        };
+        try out.appendSlice(alloc, &sur);
+        return;
+    }
     var buf: [4]u8 = undefined;
     const n = std.unicode.utf8Encode(cp, &buf) catch return;
     try out.appendSlice(alloc, buf[0..n]);
@@ -224,18 +237,32 @@ pub fn normalize(alloc: std.mem.Allocator, s: []const u8, form: Form) ![]u8 {
             i += 1;
             continue;
         }
+        // Decode 3-byte WTF-8 lone surrogates (U+D800..U+DFFF: 0xED 0xA0..0xBF 0x80..0xBF)
+        // directly; they have CCC = 0 and never decompose or compose.
+        if (b0 == 0xED and i + 2 < tail.len and
+            (tail[i + 1] & 0xE0) == 0xA0 and
+            (tail[i + 2] & 0xC0) == 0x80)
+        {
+            const sur: Codepoint = (@as(Codepoint, b0 & 0x0F) << 12) |
+                (@as(Codepoint, tail[i + 1] & 0x3F) << 6) |
+                @as(Codepoint, tail[i + 2] & 0x3F);
+            try decomposed.append(alloc, sur);
+            i += 3;
+            continue;
+        }
         const seq = std.unicode.utf8ByteSequenceLength(b0) catch {
-            try decomposed.append(alloc, b0);
+            // Never coerce invalid non-WTF-8 bytes >= 0x80 into Latin-1 code points.
+            try decomposed.append(alloc, 0xFFFD);
             i += 1;
             continue;
         };
         if (i + seq > tail.len) {
-            try decomposed.append(alloc, b0);
+            try decomposed.append(alloc, 0xFFFD);
             i += 1;
             continue;
         }
         const cp = std.unicode.utf8Decode(tail[i .. i + seq]) catch {
-            try decomposed.append(alloc, b0);
+            try decomposed.append(alloc, 0xFFFD);
             i += 1;
             continue;
         };
@@ -354,4 +381,28 @@ test "unicode_normalize: UCD table invariants, SIMD ASCII prefix + combining bou
         }
     };
     try std.testing.checkAllAllocationFailures(a, OomCheck.run, .{ prefixed, run_in.items });
+}
+
+test "normalize preserves WTF-8 lone surrogates across all forms" {
+    const a = std.testing.allocator;
+    const lone_high = "\xED\xA0\x80"; // U+D800
+    const lone_low = "\xED\xBF\xBF"; // U+DFFF
+    const mixed = "\xED\xA0\x80e\u{0301}\xED\xBF\xBF";
+    for ([_]Form{ .nfc, .nfd, .nfkc, .nfkd }) |form| {
+        const h = try normalize(a, lone_high, form);
+        defer a.free(h);
+        try std.testing.expectEqualStrings(lone_high, h);
+
+        const l = try normalize(a, lone_low, form);
+        defer a.free(l);
+        try std.testing.expectEqualStrings(lone_low, l);
+
+        const m = try normalize(a, mixed, form);
+        defer a.free(m);
+        if (form == .nfc or form == .nfkc) {
+            try std.testing.expectEqualStrings("\xED\xA0\x80\u{00E9}\xED\xBF\xBF", m);
+        } else {
+            try std.testing.expectEqualStrings(mixed, m);
+        }
+    }
 }

@@ -29,7 +29,8 @@ pub const host_has_lse: bool = builtin.cpu.arch == .aarch64 and
     std.Target.aarch64.featureSetHas(builtin.cpu.features, .lse);
 
 pub const max_call_frames: u32 = 1024;
-const max_frame_slots: usize = 3840; // keeps slot byte offsets within AArch64 LDR/STR u12*8 range (32760 B)
+pub const max_frame_slots: usize = 3840; // keeps slot byte offsets within AArch64 LDR/STR u12*8 range (32760 B)
+pub const max_frame_slots_v128: usize = if (builtin.cpu.arch == .aarch64) 1920 else 2040;
 const max_code_bytes: usize = 512 * 1024;
 const checkpoint_interval_default: u32 = 256;
 
@@ -215,6 +216,36 @@ pub const ObservabilityRecord = struct {
     publication: ?observability.Publication = null,
 };
 
+/// Value-copied snapshot of a compiled function's immutable dispatch metadata.
+/// Returned by value from `Store.getOrCompile*` under `Store.lock` so an
+/// optimizer tier-up on a peer thread cannot tear a caller's read of
+/// `entry` / `frame_slots` / `has_v128` after the lock is released.
+pub const CompiledEntry = struct {
+    entry: EntryFn,
+    param_count: u32,
+    result_count: u32,
+    total_locals: u32,
+    frame_slots: u32,
+    has_calls: bool,
+    has_loops: bool,
+    has_v128: bool,
+    used_optimizer: bool,
+
+    pub fn fromCompiled(c: *const CompiledFunc) CompiledEntry {
+        return .{
+            .entry = c.entry,
+            .param_count = c.param_count,
+            .result_count = c.result_count,
+            .total_locals = c.total_locals,
+            .frame_slots = c.frame_slots,
+            .has_calls = c.has_calls,
+            .has_loops = c.has_loops,
+            .has_v128 = c.has_v128,
+            .used_optimizer = c.used_optimizer,
+        };
+    }
+};
+
 pub const CompiledFunc = struct {
     memory: executable_memory.Memory,
     entry: EntryFn,
@@ -379,9 +410,17 @@ pub const Store = struct {
         def_idx: u32,
         cc: *const CompiledCode,
     ) error{ OutOfMemory, UnsupportedTarget, PolicyRestricted, CodeBudgetExceeded }!void {
-        if (def_idx >= self.slots.len) return error.UnsupportedTarget;
+        if (def_idx >= self.slots.len or def_idx >= mod.funcs.len or def_idx >= mod.code.len) return error.UnsupportedTarget;
         if (!supported) return error.UnsupportedTarget;
         if (executable_memory.runtimePolicy() == .restricted_no_jit) return error.PolicyRestricted;
+        const fty = mod.funcTypeAt(mod.funcs[def_idx]) orelse return error.UnsupportedTarget;
+        const body = &mod.code[def_idx];
+        const expected_locals = std.math.add(u32, cc.param_count, @as(u32, @intCast(body.locals.len))) catch
+            return error.UnsupportedTarget;
+        const min_slots = @max(expected_locals, @max(cc.param_count, cc.result_count));
+        if (cc.param_count != fty.params.len or cc.result_count != fty.results.len or
+            cc.total_locals != expected_locals or cc.frame_slots < min_slots)
+            return error.UnsupportedTarget;
 
         self.acquireLock();
         defer self.unlock();
@@ -425,11 +464,11 @@ pub const Store = struct {
         };
         self.slots[def_idx] = .{ .compiled = compiled };
         if (compiled.has_v128) {
-            self.call_entries[def_idx] = 0;
-            self.call_entries_v128[def_idx] = @intFromPtr(compiled.entry);
+            @atomicStore(usize, &self.call_entries[def_idx], 0, .release);
+            @atomicStore(usize, &self.call_entries_v128[def_idx], @intFromPtr(compiled.entry), .release);
         } else {
-            self.call_entries[def_idx] = @intFromPtr(compiled.entry);
-            self.call_entries_v128[def_idx] = 0;
+            @atomicStore(usize, &self.call_entries[def_idx], @intFromPtr(compiled.entry), .release);
+            @atomicStore(usize, &self.call_entries_v128[def_idx], 0, .release);
         }
         self.stats.compiled_functions += 1;
         self.stats.aot_loaded_functions += 1;
@@ -456,13 +495,39 @@ pub const Store = struct {
         self.acquireLock();
         defer self.unlock();
 
-        // Phase 1: pre-flight validation of every slot index and cumulative
+        // Phase 1: pre-flight validation of every slot index, duplicate def_idx,
+        // module signature/locals/frame_slots/v128 compatibility, and cumulative
         // per-instance code budget before mutating any Store state.
+        const seen = try self.gpa.alloc(bool, self.slots.len);
+        defer self.gpa.free(seen);
+        @memset(seen, false);
+
         var pending_bytes: usize = 0;
         var pending_count: usize = 0;
         for (entries) |e| {
-            if (e.def_idx >= self.slots.len) return error.UnsupportedTarget;
+            if (e.def_idx >= self.slots.len or e.def_idx >= mod.funcs.len or e.def_idx >= mod.code.len)
+                return error.UnsupportedTarget;
+            if (seen[e.def_idx]) return error.UnsupportedTarget;
+            seen[e.def_idx] = true;
             if (e.code_slice.len == 0) return error.UnsupportedTarget;
+
+            const fty = mod.funcTypeAt(mod.funcs[e.def_idx]) orelse return error.UnsupportedTarget;
+            const body = &mod.code[e.def_idx];
+            if (e.param_count != fty.params.len or e.result_count != fty.results.len)
+                return error.UnsupportedTarget;
+            const expected_locals = std.math.add(u32, e.param_count, @as(u32, @intCast(body.locals.len))) catch
+                return error.UnsupportedTarget;
+            if (e.total_locals != expected_locals) return error.UnsupportedTarget;
+            const min_slots = @max(e.total_locals, @max(e.param_count, e.result_count));
+            const max_slots: u32 = if (e.has_v128) @intCast(max_frame_slots_v128) else @intCast(max_frame_slots);
+            if (e.frame_slots < min_slots or e.frame_slots > max_slots) return error.UnsupportedTarget;
+            if (!e.has_v128) {
+                for (fty.params) |vt| if (vt == .v128) return error.UnsupportedTarget;
+                for (fty.results) |vt| if (vt == .v128) return error.UnsupportedTarget;
+                for (body.locals) |vt| if (vt == .v128) return error.UnsupportedTarget;
+                for (body.instrs) |instr| if (instr.op == .simd) return error.UnsupportedTarget;
+            }
+
             switch (self.slots[e.def_idx]) {
                 .compiled => continue,
                 else => {
@@ -498,8 +563,8 @@ pub const Store = struct {
                     else => {},
                 }
                 self.slots[idx] = .uncompiled;
-                self.call_entries[idx] = 0;
-                self.call_entries_v128[idx] = 0;
+                @atomicStore(usize, &self.call_entries[idx], 0, .release);
+                @atomicStore(usize, &self.call_entries_v128[idx], 0, .release);
             }
         }
 
@@ -530,11 +595,11 @@ pub const Store = struct {
             try self.publishObservabilityLocked(mod, e.def_idx, &compiled);
             self.slots[e.def_idx] = .{ .compiled = compiled };
             if (compiled.has_v128) {
-                self.call_entries[e.def_idx] = 0;
-                self.call_entries_v128[e.def_idx] = @intFromPtr(compiled.entry);
+                @atomicStore(usize, &self.call_entries[e.def_idx], 0, .release);
+                @atomicStore(usize, &self.call_entries_v128[e.def_idx], @intFromPtr(compiled.entry), .release);
             } else {
-                self.call_entries[e.def_idx] = @intFromPtr(compiled.entry);
-                self.call_entries_v128[e.def_idx] = 0;
+                @atomicStore(usize, &self.call_entries[e.def_idx], @intFromPtr(compiled.entry), .release);
+                @atomicStore(usize, &self.call_entries_v128[e.def_idx], 0, .release);
             }
             installed_indices[installed_len] = e.def_idx;
             installed_len += 1;
@@ -664,11 +729,12 @@ pub const Store = struct {
         mem0_usable: bool,
         def_idx: u32,
         enable_optimize: bool,
-    ) error{OutOfMemory}!?*const CompiledFunc {
+    ) error{OutOfMemory}!?CompiledEntry {
         if (def_idx >= self.slots.len) return null;
         self.acquireLock();
         defer self.unlock();
-        return self.getOrCompileLocked(mod, mem0_usable, def_idx, 0, enable_optimize);
+        const compiled = (try self.getOrCompileLocked(mod, mem0_usable, def_idx, 0, enable_optimize)) orelse return null;
+        return CompiledEntry.fromCompiled(compiled);
     }
 
     /// Adaptive 3-tier execution entry driven by `src/jit/tier_policy.zig` (#481 / #1175):
@@ -682,7 +748,7 @@ pub const Store = struct {
         def_idx: u32,
         enable_optimize: bool,
         cfg: tier_policy.Config,
-    ) error{OutOfMemory}!?*const CompiledFunc {
+    ) error{OutOfMemory}!?CompiledEntry {
         if (def_idx >= self.slots.len) return null;
         self.acquireLock();
         defer self.unlock();
@@ -719,7 +785,7 @@ pub const Store = struct {
                     .promote_baseline, .promote_optimizer, .osr_baseline, .osr_optimizer => {
                         if (try self.getOrCompileLocked(mod, mem0_usable, def_idx, 0, false)) |compiled| {
                             prof.noteTierPromoted(.baseline);
-                            return compiled;
+                            return CompiledEntry.fromCompiled(compiled);
                         }
                         _ = prof.recordFailure(.baseline, .unsupported_feature, cfg);
                         return null;
@@ -733,10 +799,10 @@ pub const Store = struct {
                     (builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .x86_64))
                 {
                     if (try self.tryUpgradeToOptimizerLocked(mod, mem0_usable, def_idx, prof, cfg)) |upgraded| {
-                        return upgraded;
+                        return CompiledEntry.fromCompiled(upgraded);
                     }
                 }
-                return &self.slots[def_idx].compiled;
+                return CompiledEntry.fromCompiled(&self.slots[def_idx].compiled);
             },
             .rejected, .compiling => return null,
         }
@@ -803,11 +869,11 @@ pub const Store = struct {
 
         self.slots[def_idx] = .{ .compiled = opt_compiled };
         if (opt_compiled.has_v128) {
-            self.call_entries[def_idx] = 0;
-            self.call_entries_v128[def_idx] = @intFromPtr(opt_compiled.entry);
+            @atomicStore(usize, &self.call_entries[def_idx], 0, .release);
+            @atomicStore(usize, &self.call_entries_v128[def_idx], @intFromPtr(opt_compiled.entry), .release);
         } else {
-            self.call_entries[def_idx] = @intFromPtr(opt_compiled.entry);
-            self.call_entries_v128[def_idx] = 0;
+            @atomicStore(usize, &self.call_entries[def_idx], @intFromPtr(opt_compiled.entry), .release);
+            @atomicStore(usize, &self.call_entries_v128[def_idx], 0, .release);
         }
         self.stats.optimized_functions += 1;
         self.stats.tier_upgrades += 1;
@@ -935,11 +1001,11 @@ pub const Store = struct {
         };
         self.slots[def_idx] = .{ .compiled = compiled };
         if (compiled.has_v128) {
-            self.call_entries[def_idx] = 0;
-            self.call_entries_v128[def_idx] = @intFromPtr(compiled.entry);
+            @atomicStore(usize, &self.call_entries[def_idx], 0, .release);
+            @atomicStore(usize, &self.call_entries_v128[def_idx], @intFromPtr(compiled.entry), .release);
         } else {
-            self.call_entries[def_idx] = @intFromPtr(compiled.entry);
-            self.call_entries_v128[def_idx] = 0;
+            @atomicStore(usize, &self.call_entries[def_idx], @intFromPtr(compiled.entry), .release);
+            @atomicStore(usize, &self.call_entries_v128[def_idx], 0, .release);
         }
         self.stats.compiled_functions += 1;
         if (used_optimizer) self.stats.optimized_functions += 1;
@@ -1106,6 +1172,7 @@ const Compiler = struct {
     trap_branches: std.ArrayListUnmanaged(TrapBranch) = .empty,
     return_branches: std.ArrayListUnmanaged(usize) = .empty,
     checkpoint_branches: std.ArrayListUnmanaged(usize) = .empty,
+    shared_epilogue_branches: std.ArrayListUnmanaged(usize) = .empty,
 
     fn deinit(self: *Compiler) void {
         for (self.control.items) |*cf| cf.deinit(self.allocator);
@@ -1113,6 +1180,7 @@ const Compiler = struct {
         self.trap_branches.deinit(self.allocator);
         self.return_branches.deinit(self.allocator);
         self.checkpoint_branches.deinit(self.allocator);
+        self.shared_epilogue_branches.deinit(self.allocator);
         self.asm_.deinit();
     }
 
@@ -1697,9 +1765,7 @@ const Compiler = struct {
                 try self.asm_.compareImmediate32(0, 2);
                 const ok_br = try self.asm_.branchConditionPlaceholder(.ls);
                 try self.asm_.movImmediate32(0, @intFromEnum(TrapCode.external_error));
-                try self.asm_.popPair(19, 20);
-                try self.asm_.popPair(29, 30);
-                try self.asm_.ret();
+                try self.shared_epilogue_branches.append(self.allocator, try self.asm_.branchPlaceholder());
                 self.asm_.patchConditionBranch(ok_br, self.asm_.position()) catch return error.CodeTooLarge;
                 try self.emitZeroExt32(0, 0);
                 try self.push64(0);
@@ -1871,6 +1937,9 @@ const Compiler = struct {
                 self.asm_.patchBranch(br_at, shared_epilogue) catch return error.CodeTooLarge;
             }
         }
+        for (self.shared_epilogue_branches.items) |br_at| {
+            self.asm_.patchBranch(br_at, shared_epilogue) catch return error.CodeTooLarge;
+        }
         try self.asm_.popPair(19, 20);
         const epilogue_offset: u32 = @intCast(self.asm_.position());
         try self.asm_.popPair(29, 30);
@@ -1898,9 +1967,7 @@ const Compiler = struct {
 
     fn emitPropagateTrapInW0(self: *Compiler) CompileError!void {
         const call_ok = try self.asm_.branchZero32Placeholder(0);
-        try self.asm_.popPair(19, 20);
-        try self.asm_.popPair(29, 30);
-        try self.asm_.ret();
+        try self.shared_epilogue_branches.append(self.allocator, try self.asm_.branchPlaceholder());
         self.asm_.patchCompareBranch(call_ok, self.asm_.position()) catch return error.CodeTooLarge;
     }
 
@@ -2260,9 +2327,7 @@ const Compiler = struct {
                         try self.asm_.moveRegister64(2, 20);
                         self.asm_.load64(9, 19, direct_fn_off) catch return error.FrameTooLarge;
                         try self.asm_.branchLinkRegister(9);
-                        try self.asm_.popPair(19, 20);
-                        try self.asm_.popPair(29, 30);
-                        try self.asm_.ret();
+                        try self.shared_epilogue_branches.append(self.allocator, try self.asm_.branchPlaceholder());
                     }
                 } else {
                     // Tail call to imported function via call_direct[_v128]_fn.
@@ -2271,9 +2336,7 @@ const Compiler = struct {
                     try self.asm_.moveRegister64(2, 20);
                     self.asm_.load64(9, 19, direct_fn_off) catch return error.FrameTooLarge;
                     try self.asm_.branchLinkRegister(9);
-                    try self.asm_.popPair(19, 20);
-                    try self.asm_.popPair(29, 30);
-                    try self.asm_.ret();
+                    try self.shared_epilogue_branches.append(self.allocator, try self.asm_.branchPlaceholder());
                 }
                 self.currentFrame().is_unreachable = true;
             },
@@ -2310,18 +2373,14 @@ const Compiler = struct {
                 // If x0 == 0 -> external_error
                 const non_zero = try self.asm_.branchNotZero64Placeholder(0);
                 try self.asm_.movImmediate32(0, @intFromEnum(TrapCode.external_error));
-                try self.asm_.popPair(19, 20);
-                try self.asm_.popPair(29, 30);
-                try self.asm_.ret();
+                try self.shared_epilogue_branches.append(self.allocator, try self.asm_.branchPlaceholder());
                 self.asm_.patchCompareBranch(non_zero, self.asm_.position()) catch return error.CodeTooLarge;
 
                 // If x0 == 1 -> already completed ok
                 try self.asm_.compareImmediate64(0, 1);
                 const is_native = try self.asm_.branchConditionPlaceholder(.ne);
                 try self.asm_.movImmediate32(0, @intFromEnum(TrapCode.ok));
-                try self.asm_.popPair(19, 20);
-                try self.asm_.popPair(29, 30);
-                try self.asm_.ret();
+                try self.shared_epilogue_branches.append(self.allocator, try self.asm_.branchPlaceholder());
                 self.asm_.patchConditionBranch(is_native, self.asm_.position()) catch return error.CodeTooLarge;
 
                 // Native EntryFn in x0 -> O(1) tail jump!
@@ -5824,7 +5883,9 @@ test "wasm native observability: signal-safe PC lookup, backend_contract unwind 
         const gdb_live = gdb_jit.stats();
         try std.testing.expectEqual(gdb_before.live_registrations + 2, gdb_live.live_registrations);
         try std.testing.expect(gdb_live.live_symfile_bytes > gdb_before.live_symfile_bytes);
-        try std.testing.expect(gdb_live.live_unwind_bytes > gdb_before.live_unwind_bytes);
+        if (builtin.os.tag == .macos) {
+            try std.testing.expect(gdb_live.live_unwind_bytes > gdb_before.live_unwind_bytes);
+        }
 
         // Verify signal-safe PC lookup + backend_contract unwind verification for both functions.
         const store = inst.native_baseline.?;

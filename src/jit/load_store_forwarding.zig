@@ -207,9 +207,9 @@ pub const LoadStorePlan = struct {
                                 {
                                     return error.InterveningBarrierOrKill;
                                 }
-                            } else if (we.changes_length and
-                                isLengthProp(chunk, @truncate(load_node.immediate)) and
-                                mayAlias(nodes, &esc, we.receiver, fl.receiver_id))
+                            } else if (mayAlias(nodes, &esc, we.receiver, fl.receiver_id) and
+                                ((we.changes_length and isLengthProp(chunk, @truncate(load_node.immediate))) or
+                                    (we.index_id != optimizer.ValueNode.none and constIntIndex(nodes, we.index_id) == null)))
                             {
                                 return error.InterveningBarrierOrKill;
                             }
@@ -299,7 +299,10 @@ fn classifyEffect(node: optimizer.ValueNode, chunk: *const bc.Chunk) Effect {
         => .none,
         .add, .sub, .mul, .div, .mod, .lt, .le, .gt, .ge, .eq, .neq, .neg, .pos, .inc, .dec, .bit_not, .pow, .bit_and, .bit_or, .bit_xor, .shl, .shr, .ushr => if (!node.may_have_effect) .none else .barrier,
         .get_prop => if (isProtoProp(chunk, @truncate(node.immediate))) .barrier else .read_heap,
-        .get_index, .load_var, .load_var_or_undef, .load_capture, .load_frame, .load_this, .load_new_target => .read_heap,
+        // `load_var`/`load_var_or_undef` perform global property lookups that may
+        // invoke arbitrary global getters on `globalThis`, so treat them as barriers.
+        .load_var, .load_var_or_undef => .barrier,
+        .get_index, .load_capture, .load_frame, .load_this, .load_new_target => .read_heap,
         .init_prop, .set_prop => blk: {
             const idx: u32 = @truncate(node.immediate);
             if (isProtoProp(chunk, idx)) break :blk .barrier;
@@ -511,6 +514,94 @@ const HeapState = struct {
         }
     }
 
+    fn killGuardsFor(
+        self: *HeapState,
+        nodes: []const optimizer.ValueNode,
+        esc: *const escape_analysis.EscapePlan,
+        recv: optimizer.ValueId,
+        guard_kind: ?GuardKind,
+    ) void {
+        var i: usize = 0;
+        while (i < self.guards.items.len) {
+            const gf = self.guards.items[i];
+            if ((guard_kind == null or gf.guard == guard_kind.?) and
+                mayAlias(nodes, esc, gf.receiver, recv))
+            {
+                _ = self.guards.swapRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn killAllPropsFor(
+        self: *HeapState,
+        nodes: []const optimizer.ValueNode,
+        esc: *const escape_analysis.EscapePlan,
+        recv: optimizer.ValueId,
+    ) void {
+        var i: usize = 0;
+        while (i < self.props.items.len) {
+            if (mayAlias(nodes, esc, self.props.items[i].receiver, recv)) {
+                _ = self.props.swapRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn killEscapingStateExcept(
+        self: *HeapState,
+        nodes: []const optimizer.ValueNode,
+        esc: *const escape_analysis.EscapePlan,
+        exempt_recv: ?optimizer.ValueId,
+    ) void {
+        var i: usize = 0;
+        while (i < self.props.items.len) {
+            const r = self.props.items[i].receiver;
+            const non_escaping = if (escape_analysis.originAlloc(nodes, r)) |orig|
+                esc.states[orig] != .global_escape
+            else
+                false;
+            if (non_escaping or (exempt_recv != null and r == exempt_recv.?)) {
+                self.props.items[i].unread_set_prop_id = null;
+                i += 1;
+            } else {
+                _ = self.props.swapRemove(i);
+            }
+        }
+        i = 0;
+        while (i < self.elems.items.len) {
+            const r = self.elems.items[i].receiver;
+            const non_escaping = if (escape_analysis.originAlloc(nodes, r)) |orig|
+                esc.states[orig] != .global_escape
+            else
+                false;
+            if (non_escaping or (exempt_recv != null and r == exempt_recv.?)) {
+                i += 1;
+            } else {
+                _ = self.elems.swapRemove(i);
+            }
+        }
+        i = 0;
+        while (i < self.guards.items.len) {
+            const r = self.guards.items[i].receiver;
+            const non_escaping = if (escape_analysis.originAlloc(nodes, r)) |orig|
+                esc.states[orig] != .global_escape
+            else
+                false;
+            if (non_escaping or (exempt_recv != null and r == exempt_recv.?)) {
+                i += 1;
+            } else {
+                _ = self.guards.swapRemove(i);
+            }
+        }
+    }
+
+    fn clearUnreadStores(self: *HeapState) void {
+        for (self.props.items) |*pf| pf.unread_set_prop_id = null;
+    }
+
     fn killLengthProps(
         self: *HeapState,
         nodes: []const optimizer.ValueNode,
@@ -558,15 +649,83 @@ const HeapState = struct {
     }
 };
 
-fn computeIdoms(plan: *const optimizer.Plan, alloc: std.mem.Allocator) ![]u32 {
+fn computeRpoAndIdoms(plan: *const optimizer.Plan, alloc: std.mem.Allocator) !struct {
+    idom: []u32,
+    rpo: []u32,
+    rpo_rank: []u32,
+} {
     const n = plan.blocks.len;
     const none = optimizer.Block.none;
     const idom = try alloc.alloc(u32, n);
     errdefer alloc.free(idom);
     @memset(idom, none);
-    if (n == 0) return idom;
+    const rpo = try alloc.alloc(u32, n);
+    errdefer alloc.free(rpo);
+    const rpo_rank = try alloc.alloc(u32, n);
+    errdefer alloc.free(rpo_rank);
+    @memset(rpo_rank, none);
+    if (n == 0) return .{ .idom = idom, .rpo = rpo, .rpo_rank = rpo_rank };
 
-    // Predecessors per block.
+    // Build RPO order from entry block 0 traversing both normal successors and
+    // exceptional targets (`plan.graph.exceptional_targets`).
+    var visited = try alloc.alloc(bool, n);
+    defer alloc.free(visited);
+    @memset(visited, false);
+    var postorder: std.ArrayListUnmanaged(u32) = .empty;
+    defer postorder.deinit(alloc);
+    try postorder.ensureTotalCapacity(alloc, n);
+
+    const Frame = struct { block: u32, next_succ: u32, next_exc: usize };
+    var stack: std.ArrayListUnmanaged(Frame) = .empty;
+    defer stack.deinit(alloc);
+    visited[0] = true;
+    try stack.append(alloc, .{ .block = 0, .next_succ = 0, .next_exc = 0 });
+    while (stack.items.len > 0) {
+        const top = &stack.items[stack.items.len - 1];
+        const b = plan.blocks[top.block];
+        if (top.next_succ < b.successor_count) {
+            const s = b.successors[top.next_succ];
+            top.next_succ += 1;
+            if (s < n and !visited[s]) {
+                visited[s] = true;
+                try stack.append(alloc, .{ .block = s, .next_succ = 0, .next_exc = 0 });
+            }
+            continue;
+        }
+        var pushed_exc = false;
+        while (top.next_exc < plan.graph.exceptional_targets.len) {
+            const et = plan.graph.exceptional_targets[top.next_exc];
+            top.next_exc += 1;
+            if (et.block == top.block and et.target < n and !visited[et.target]) {
+                visited[et.target] = true;
+                try stack.append(alloc, .{ .block = et.target, .next_succ = 0, .next_exc = 0 });
+                pushed_exc = true;
+                break;
+            }
+        }
+        if (pushed_exc) continue;
+        const done_block = stack.pop().?.block;
+        postorder.appendAssumeCapacity(done_block);
+    }
+
+    var rpo_len: usize = 0;
+    var pi = postorder.items.len;
+    while (pi > 0) {
+        pi -= 1;
+        const blk = postorder.items[pi];
+        rpo[rpo_len] = blk;
+        rpo_rank[blk] = @intCast(rpo_len);
+        rpo_len += 1;
+    }
+    for (0..n) |bi| {
+        if (!visited[bi]) {
+            rpo[rpo_len] = @intCast(bi);
+            rpo_rank[bi] = @intCast(rpo_len);
+            rpo_len += 1;
+        }
+    }
+
+    // Predecessors per block (including exceptional targets).
     var pred_counts = try alloc.alloc(u32, n);
     defer alloc.free(pred_counts);
     @memset(pred_counts, 0);
@@ -574,6 +733,9 @@ fn computeIdoms(plan: *const optimizer.Plan, alloc: std.mem.Allocator) ![]u32 {
         for (b.successors[0..b.successor_count]) |s| {
             if (s < n) pred_counts[s] += 1;
         }
+    }
+    for (plan.graph.exceptional_targets) |et| {
+        if (et.block < n and et.target < n) pred_counts[et.target] += 1;
     }
     var pred_starts = try alloc.alloc(u32, n + 1);
     defer alloc.free(pred_starts);
@@ -592,12 +754,19 @@ fn computeIdoms(plan: *const optimizer.Plan, alloc: std.mem.Allocator) ![]u32 {
             }
         }
     }
+    for (plan.graph.exceptional_targets) |et| {
+        if (et.block < n and et.target < n) {
+            preds[fill[et.target]] = et.block;
+            fill[et.target] += 1;
+        }
+    }
 
     idom[0] = 0;
     var changed = true;
     while (changed) {
         changed = false;
-        for (1..n) |b| {
+        for (rpo[1..]) |b| {
+            if (!visited[b]) continue;
             var new_idom: u32 = none;
             for (preds[pred_starts[b]..pred_starts[b + 1]]) |p| {
                 if (idom[p] == none) continue;
@@ -608,8 +777,8 @@ fn computeIdoms(plan: *const optimizer.Plan, alloc: std.mem.Allocator) ![]u32 {
                     var f2 = new_idom;
                     var guard: usize = 0;
                     while (f1 != f2 and guard <= n * 2) : (guard += 1) {
-                        while (f1 > f2) f1 = idom[f1];
-                        while (f2 > f1) f2 = idom[f2];
+                        while (rpo_rank[f1] > rpo_rank[f2]) f1 = idom[f1];
+                        while (rpo_rank[f2] > rpo_rank[f1]) f2 = idom[f2];
                     }
                     new_idom = f1;
                 }
@@ -620,7 +789,14 @@ fn computeIdoms(plan: *const optimizer.Plan, alloc: std.mem.Allocator) ![]u32 {
             }
         }
     }
-    return idom;
+    return .{ .idom = idom, .rpo = rpo, .rpo_rank = rpo_rank };
+}
+
+fn computeIdoms(plan: *const optimizer.Plan, alloc: std.mem.Allocator) ![]u32 {
+    const res = try computeRpoAndIdoms(plan, alloc);
+    alloc.free(res.rpo);
+    alloc.free(res.rpo_rank);
+    return res.idom;
 }
 
 fn dominates(idom: []const u32, a: u32, b: u32) bool {
@@ -697,10 +873,21 @@ pub fn analyze(
     var esc = try escape_analysis.analyze(plan, allocator);
     defer esc.deinit();
 
-    const idom = try computeIdoms(plan, allocator);
+    const dom_info = try computeRpoAndIdoms(plan, allocator);
+    const idom = dom_info.idom;
+    const rpo = dom_info.rpo;
     defer allocator.free(idom);
+    defer allocator.free(rpo);
+    defer allocator.free(dom_info.rpo_rank);
 
-    // Build predecessor CSR table.
+    const is_exc_target = try allocator.alloc(bool, n_blocks);
+    defer allocator.free(is_exc_target);
+    @memset(is_exc_target, false);
+    for (graph.exceptional_targets) |et| {
+        if (et.target < n_blocks) is_exc_target[et.target] = true;
+    }
+
+    // Build predecessor CSR table (normal + exceptional edges).
     var pred_counts = try allocator.alloc(u32, n_blocks);
     defer allocator.free(pred_counts);
     @memset(pred_counts, 0);
@@ -708,6 +895,9 @@ pub fn analyze(
         for (b.successors[0..b.successor_count]) |s| {
             if (s < n_blocks) pred_counts[s] += 1;
         }
+    }
+    for (graph.exceptional_targets) |et| {
+        if (et.block < n_blocks and et.target < n_blocks) pred_counts[et.target] += 1;
     }
     var pred_starts = try allocator.alloc(u32, n_blocks + 1);
     defer allocator.free(pred_starts);
@@ -724,6 +914,12 @@ pub fn analyze(
                 preds[fill[s]] = @intCast(bi);
                 fill[s] += 1;
             }
+        }
+    }
+    for (graph.exceptional_targets) |et| {
+        if (et.block < n_blocks and et.target < n_blocks) {
+            preds[fill[et.target]] = et.block;
+            fill[et.target] += 1;
         }
     }
 
@@ -772,12 +968,12 @@ pub fn analyze(
     errdefer dead_stores.deinit(allocator);
     var stats = Stats{};
 
-    // Process blocks in ascending ID order (optimizer.Plan orders blocks in CFG order from 0).
-    for (0..n_blocks) |bi| {
-        const b: u32 = @intCast(bi);
+    // Process blocks in RPO order from entry block 0.
+    for (rpo) |b| {
+        const bi: usize = b;
         var state = &out_states[bi];
 
-        if (b > 0) {
+        if (b > 0 and !is_exc_target[bi]) {
             const b_preds = preds[pred_starts[bi]..pred_starts[bi + 1]];
             const is_loop_hdr = try collectLoopBody(idom, b, preds, pred_starts, in_loop, &worklist, allocator);
             if (is_loop_hdr) {
@@ -802,15 +998,58 @@ pub fn analyze(
                     for (blk_nodes[blk_node_starts[lb]..blk_node_starts[lb + 1]]) |nid| {
                         const eff = classifyEffect(nodes[nid], chunk);
                         switch (eff) {
-                            .none, .read_heap => {},
+                            .none => {},
+                            .read_heap => {
+                                state.clearUnreadStores();
+                                if (nodes[nid].kind == .get_prop or nodes[nid].kind == .get_index) {
+                                    const r = canonicalRecv(nodes, nodes[nid].lhs);
+                                    const non_esc = if (escape_analysis.originAlloc(nodes, r)) |orig|
+                                        esc.states[orig] != .global_escape
+                                    else
+                                        false;
+                                    if (!non_esc and state.findGuard(r, if (nodes[nid].kind == .get_prop) .shape_no_getter else .packed_elements) == null) {
+                                        state.killEscapingStateExcept(nodes, &esc, r);
+                                    }
+                                }
+                            },
                             .barrier => {
                                 state.clearAll();
                                 break :loop_scan;
                             },
-                            .write_prop => |wp| state.killProp(nodes, &esc, chunk, wp.receiver, wp.prop_idx),
+                            .write_prop => |wp| {
+                                state.clearUnreadStores();
+                                state.killProp(nodes, &esc, chunk, wp.receiver, wp.prop_idx);
+                                const r = canonicalRecv(nodes, wp.receiver);
+                                const non_esc = if (escape_analysis.originAlloc(nodes, r)) |orig|
+                                    esc.states[orig] != .global_escape
+                                else
+                                    false;
+                                if (!non_esc and state.findGuard(r, .shape_no_getter) == null) {
+                                    state.killEscapingStateExcept(nodes, &esc, r);
+                                }
+                            },
                             .write_element => |we| {
+                                state.clearUnreadStores();
+                                const r = canonicalRecv(nodes, we.receiver);
+                                const non_esc = if (escape_analysis.originAlloc(nodes, r)) |orig|
+                                    esc.states[orig] != .global_escape
+                                else
+                                    false;
+                                const dynamic_key = we.index_id != optimizer.ValueNode.none and constIntIndex(nodes, we.index_id) == null;
+                                if (dynamic_key) {
+                                    // Non-constant index ToPropertyKey may invoke user toString/valueOf
+                                    // and mutate arbitrary properties or element storage.
+                                    state.killEscapingStateExcept(nodes, &esc, null);
+                                    state.killAllPropsFor(nodes, &esc, we.receiver);
+                                    state.killGuardsFor(nodes, &esc, we.receiver, null);
+                                } else if (!non_esc and state.findGuard(r, .packed_elements) == null) {
+                                    state.killEscapingStateExcept(nodes, &esc, r);
+                                }
                                 state.killElementsFor(nodes, &esc, we.receiver, we.index_id);
                                 if (we.changes_length) state.killLengthProps(nodes, &esc, chunk, we.receiver);
+                                if (nodes[nid].kind == .array_append) {
+                                    state.killGuardsFor(nodes, &esc, we.receiver, .packed_elements);
+                                }
                             },
                         }
                     }
@@ -843,10 +1082,24 @@ pub fn analyze(
                     state.clearAll();
                 },
                 .read_heap => {
+                    // Any heap read can observe an earlier escaping store (via
+                    // getter/Proxy/global), so never mark an earlier store dead
+                    // across an intervening heap read.
+                    state.clearUnreadStores();
                     if (node.kind == .get_prop) {
                         stats.prop_loads_inspected += 1;
                         const prop_idx: u32 = @truncate(node.immediate);
                         const recv = canonicalRecv(nodes, node.lhs);
+                        const recv_non_esc = if (escape_analysis.originAlloc(nodes, recv)) |orig|
+                            esc.states[orig] != .global_escape
+                        else
+                            false;
+                        // An unguarded property read on a different escaping
+                        // receiver may invoke an arbitrary getter/Proxy that
+                        // mutates other escaping objects.
+                        if (!recv_non_esc and state.findGuard(recv, .shape_no_getter) == null) {
+                            state.killEscapingStateExcept(nodes, &esc, recv);
+                        }
                         if (!receiverAllowedForMode(mode, nodes, &esc, recv)) continue;
 
                         if (state.findGuard(recv, .shape_no_getter)) |dom_node| {
@@ -894,6 +1147,13 @@ pub fn analyze(
                     } else if (node.kind == .get_index) {
                         stats.index_loads_inspected += 1;
                         const recv = canonicalRecv(nodes, node.lhs);
+                        const recv_non_esc = if (escape_analysis.originAlloc(nodes, recv)) |orig|
+                            esc.states[orig] != .global_escape
+                        else
+                            false;
+                        if (!recv_non_esc and state.findGuard(recv, .packed_elements) == null) {
+                            state.killEscapingStateExcept(nodes, &esc, recv);
+                        }
                         if (!receiverAllowedForMode(mode, nodes, &esc, recv)) continue;
 
                         if (state.findGuard(recv, .packed_elements)) |dom_node| {
@@ -941,6 +1201,15 @@ pub fn analyze(
                 },
                 .write_prop => |wp| {
                     const recv = canonicalRecv(nodes, wp.receiver);
+                    const recv_non_esc = if (escape_analysis.originAlloc(nodes, recv)) |orig|
+                        esc.states[orig] != .global_escape
+                    else
+                        false;
+                    // An unguarded `set_prop` on another escaping receiver may
+                    // run a setter or Proxy trap mutating arbitrary escaping objects.
+                    if (node.kind == .set_prop and !recv_non_esc and state.findGuard(recv, .shape_no_getter) == null) {
+                        state.killEscapingStateExcept(nodes, &esc, recv);
+                    }
                     // Detect same-block unread `set_prop` overwritten by another `set_prop` on exact same receiver & prop!
                     if (node.kind == .set_prop and receiverAllowedForMode(mode, nodes, &esc, recv)) {
                         if (state.findProp(recv, wp.prop_idx)) |fi| {
@@ -959,6 +1228,9 @@ pub fn analyze(
                             }
                         }
                     }
+                    // A potentially-throwing `set_prop` makes any earlier unread store
+                    // on another property/receiver observable if this store throws.
+                    if (node.kind == .set_prop) state.clearUnreadStores();
                     state.killProp(nodes, &esc, chunk, recv, wp.prop_idx);
                     if (receiverAllowedForMode(mode, nodes, &esc, recv) and node.rhs < nodes.len) {
                         if (state.findGuard(recv, .shape_no_getter)) |dom_node| {
@@ -986,9 +1258,27 @@ pub fn analyze(
                     }
                 },
                 .write_element => |we| {
+                    state.clearUnreadStores();
                     const recv = canonicalRecv(nodes, we.receiver);
+                    const recv_non_esc = if (escape_analysis.originAlloc(nodes, recv)) |orig|
+                        esc.states[orig] != .global_escape
+                    else
+                        false;
+                    const dynamic_key = we.index_id != optimizer.ValueNode.none and constIntIndex(nodes, we.index_id) == null;
+                    if (dynamic_key) {
+                        // Dynamic key ToPropertyKey may invoke user toString/valueOf and
+                        // modify arbitrary properties or transition object shapes/elements.
+                        state.killEscapingStateExcept(nodes, &esc, null);
+                        state.killAllPropsFor(nodes, &esc, recv);
+                        state.killGuardsFor(nodes, &esc, recv, null);
+                    } else if (!recv_non_esc and state.findGuard(recv, .packed_elements) == null) {
+                        state.killEscapingStateExcept(nodes, &esc, recv);
+                    }
                     state.killElementsFor(nodes, &esc, recv, we.index_id);
                     if (we.changes_length) state.killLengthProps(nodes, &esc, chunk, recv);
+                    if (node.kind == .array_append) {
+                        state.killGuardsFor(nodes, &esc, recv, .packed_elements);
+                    }
                     if (node.kind == .set_index and receiverAllowedForMode(mode, nodes, &esc, recv) and node.third < nodes.len) {
                         if (state.findGuard(recv, .packed_elements)) |dom_node| {
                             try elim_guards.append(allocator, .{

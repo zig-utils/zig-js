@@ -1338,7 +1338,8 @@ test "wasm 5-tier CPU-feature differential fuzz: 40 seeded atomic (LSE vs LL/SC)
 
         const pi = try exec.instantiate(alloc, mod, .{}, &diag);
         defer exec.destroyInstance(alloc, pi);
-        const rep_p = try aot.loadIntoInstance(alloc, pi, zjsb_portable, 0, .{});
+        const portable_host_features = host_features & ~(aot.CpuFeature.aarch64_lse | aot.CpuFeature.aarch64_dotprod);
+        const rep_p = try aot.loadIntoInstance(alloc, pi, zjsb_portable, portable_host_features, .{});
         try std.testing.expectEqual(mod.funcs.len, rep_p.loaded_functions);
 
         const hi = try exec.instantiate(alloc, mod, .{}, &diag);

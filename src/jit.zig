@@ -308,7 +308,7 @@ pub const OptimizerTier = struct {
         self.acquirePublicationLock();
         defer self.publication_lock.unlock();
         if (self.state.load(.acquire) != .compiling or self.generation.load(.acquire) != claim.generation) return false;
-        self.artifact.store(@intFromPtr(artifact), .monotonic);
+        self.artifact.store(@intFromPtr(artifact), .release);
         _ = self.installed_compiles.fetchAdd(1, .monotonic);
         self.state.store(.ready, .release);
         return true;
@@ -339,7 +339,7 @@ pub const OptimizerTier = struct {
         const runs = self.native_runs.fetchAdd(1, .monotonic) + 1;
         const exits = if (exited) self.native_exits.fetchAdd(1, .monotonic) + 1 else self.native_exits.load(.monotonic);
         if (!exited or runs < profitability_min_runs) return;
-        if (exits * profitability_exit_divisor < runs) return;
+        if (exits *| profitability_exit_divisor < runs) return;
         self.retireUnprofitable();
     }
 
@@ -350,6 +350,7 @@ pub const OptimizerTier = struct {
         self.unprofitable.store(true, .release);
         if (self.state.load(.acquire) != .ready) return;
         _ = self.generation.fetchAdd(1, .acq_rel);
+        self.artifact.store(0, .release);
         self.state.store(.rejected, .release);
     }
 
@@ -359,7 +360,7 @@ pub const OptimizerTier = struct {
 
     pub fn loadArtifact(self: *const OptimizerTier, comptime T: type) ?*const T {
         if (self.state.load(.acquire) != .ready) return null;
-        const address = self.artifact.load(.monotonic);
+        const address = self.artifact.load(.acquire);
         if (address == 0) return null;
         return @ptrFromInt(address);
     }
@@ -381,7 +382,7 @@ pub const OptimizerTier = struct {
 pub const Tier = struct {
     state: std.atomic.Value(TierState) = .init(.cold),
     entries: std.atomic.Value(u32) = .init(0),
-    code: ?*CompiledCode = null,
+    code: std.atomic.Value(usize) = .init(0),
 
     pub fn observeEntry(self: *Tier, threshold: u32) bool {
         std.debug.assert(threshold > 0);
@@ -397,13 +398,15 @@ pub const Tier = struct {
 
     pub fn publishReady(self: *Tier, code: *CompiledCode) void {
         std.debug.assert(self.state.load(.monotonic) == .compiling);
-        self.code = code;
+        self.code.store(@intFromPtr(code), .release);
         self.state.store(.ready, .release);
     }
 
     pub fn loadCode(self: *const Tier) ?*const CompiledCode {
         if (self.state.load(.acquire) != .ready) return null;
-        return self.code.?;
+        const addr = self.code.load(.acquire);
+        if (addr == 0) return null;
+        return @ptrFromInt(addr);
     }
 
     pub fn publishRejected(self: *Tier) void {
@@ -411,14 +414,12 @@ pub const Tier = struct {
         self.state.store(.rejected, .release);
     }
 
-    /// Return this tier to bytecode-only cold state. The owning executable-code
-    /// registry calls this only while new native leases are blocked and every
-    /// prior lease has retired, so clearing the non-atomic code pointer cannot
-    /// race a native entrant.
+    /// Return this tier to bytecode-only cold state. Setting `state` to `.cold`
+    /// and clearing the atomic `code` pointer avoids racing concurrent entrants.
     pub fn invalidate(self: *Tier) void {
-        self.code = null;
-        self.entries.store(0, .monotonic);
         self.state.store(.cold, .release);
+        self.code.store(0, .release);
+        self.entries.store(0, .monotonic);
     }
 };
 
@@ -947,6 +948,10 @@ pub const NativeFrame = extern struct {
     operation_base_bits: u64 = 0,
     /// Owning execution for retained References and declaration eligibility.
     bytecode_execution: ?*anyopaque = null,
+    /// Relocatable pointers for cross-target/AOT-safe codegen (avoids baking
+    /// process-local virtual addresses directly into generated machine code).
+    ic_seqlock_enabled: *const anyopaque = @ptrCast(&@import("bytecode.zig").ic_seqlock_enabled),
+    evaluate_branch_predicate: *const fn (u64, u64) callconv(.c) u64 = &evaluateBranchPredicate,
 };
 
 /// Pure ToBoolean/IsNullish for tagged branch operands. It neither allocates
@@ -1731,6 +1736,10 @@ pub const Owner = struct {
     /// shape. Publishing a new kind of shape-dependent heap fact (#433's
     /// property IC records) must register it in `watchPublishedShapes` too.
     watched_shape_filter: [4]std.atomic.Value(u64) = @splat(.init(0)),
+    /// Counts threads currently in the release-to-reclaim handoff window so
+    /// `Owner.deinit` cannot destroy `Owner` storage after `epoch.active` drops
+    /// to 0 while a releasing thread is about to call `reclaimRetiredEpochs()`.
+    active_reclaimers: std.atomic.Value(usize) = .init(0),
 
     /// Shape identities are arena-stable pointers whose low bits are alignment
     /// zeros, so fold the whole token before selecting a bit.
@@ -1749,11 +1758,18 @@ pub const Owner = struct {
         _ = self.watched_shape_filter[bit.word].fetchOr(@as(u64, 1) << bit.mask, .release);
     }
 
+    /// Whether any compilation is currently in flight. Mutators must still
+    /// trigger shape invalidation while a compilation is active so pending
+    /// compiles cannot publish stale shape assumptions.
+    pub fn hasActiveCompilations(self: *const Owner) bool {
+        return self.active_compilations.load(.acquire) != 0;
+    }
+
     /// Whether mutating an object with this shape could invalidate a published
-    /// assumption. Zero means no object was available and remains conservative;
-    /// shapeless receivers use `NativePropertyCache.empty_receiver_shape_token`.
+    /// or in-flight assumption. Zero means no object was available and remains
+    /// conservative; active compilations also remain conservative until published.
     pub fn shapeMayInvalidate(self: *const Owner, token: usize) bool {
-        if (token == 0) return true;
+        if (token == 0 or self.active_compilations.load(.acquire) != 0) return true;
         const bit = shapeFilterBit(token);
         return (self.watched_shape_filter[bit.word].load(.acquire) & (@as(u64, 1) << bit.mask)) != 0;
     }
@@ -1795,9 +1811,11 @@ pub const Owner = struct {
             const owner = self.owner;
             const epoch = self.epoch;
             self.* = undefined;
-            // Teardown owns reclamation after its idle wait. Entering the
-            // opportunistic reclaimer while invalidation is active can queue
-            // behind teardown's lock, then resume after Owner storage is reset.
+            // Pin `active_reclaimers` BEFORE releasing the epoch count so
+            // `Owner.deinit()` waits for any opportunistic reclaimer to finish
+            // before resetting `Owner` storage.
+            _ = owner.active_reclaimers.fetchAdd(1, .acq_rel);
+            defer _ = owner.active_reclaimers.fetchSub(1, .acq_rel);
             if (epoch.active.fetchSub(1, .acq_rel) == 1 and !owner.invalidating.load(.acquire))
                 owner.reclaimRetiredEpochs();
         }
@@ -1967,7 +1985,10 @@ pub const Owner = struct {
         if (!self.executionPermitted() or
             self.current_execution_epoch.load(.acquire) != @intFromPtr(epoch))
         {
-            if (epoch.active.fetchSub(1, .acq_rel) == 1) self.reclaimRetiredEpochs();
+            _ = self.active_reclaimers.fetchAdd(1, .acq_rel);
+            defer _ = self.active_reclaimers.fetchSub(1, .acq_rel);
+            if (epoch.active.fetchSub(1, .acq_rel) == 1 and !self.invalidating.load(.acquire))
+                self.reclaimRetiredEpochs();
             return null;
         }
         return .{ .owner = self, .epoch = epoch };
@@ -2253,7 +2274,9 @@ pub const Owner = struct {
     pub fn deinit(self: *Owner) void {
         const allocator = self.allocator orelse return;
         self.beginInvalidation();
-        while (self.active_compilations.load(.acquire) != 0 or !self.allExecutionEpochsIdle())
+        while (self.active_compilations.load(.acquire) != 0 or
+            !self.allExecutionEpochsIdle() or
+            self.active_reclaimers.load(.acquire) != 0)
             std.Thread.yield() catch {};
         self.acquireLock();
         for (self.tiers.items) |tier| tier.invalidate();
@@ -2354,6 +2377,19 @@ pub const Owner = struct {
     }
 
     fn createExecutionEpochLocked(self: *Owner) std.mem.Allocator.Error!*ExecutionEpoch {
+        const current = self.current_execution_epoch.load(.monotonic);
+        // Reuse an idle, non-retired epoch struct so `ExecutionEpoch` storage
+        // stays alive until `Owner.deinit()` (eliminating the lock-free UAF
+        // window in `enterExecution` while bounding epoch memory).
+        for (self.execution_epochs.items) |existing| {
+            if (@intFromPtr(existing) != current and
+                !existing.retired and
+                existing.codes.items.len == 0 and
+                existing.active.load(.acquire) == 0)
+            {
+                return existing;
+            }
+        }
         const allocator = self.allocator.?;
         const epoch = try allocator.create(ExecutionEpoch);
         errdefer allocator.destroy(epoch);
@@ -2441,16 +2477,10 @@ pub const Owner = struct {
             self.destroyCodeListLocked(&self.initial_execution_epoch.codes, true);
             self.initial_execution_epoch.retired = false;
         }
-        const allocator = self.allocator.?;
-        var index: usize = 0;
-        while (index < self.execution_epochs.items.len) {
-            const epoch = self.execution_epochs.items[index];
+        for (self.execution_epochs.items) |epoch| {
             if (@intFromPtr(epoch) != current and epoch.retired and epoch.active.load(.acquire) == 0) {
                 self.destroyCodeListLocked(&epoch.codes, true);
-                _ = self.execution_epochs.swapRemove(index);
-                allocator.destroy(epoch);
-            } else {
-                index += 1;
+                epoch.retired = false;
             }
         }
     }

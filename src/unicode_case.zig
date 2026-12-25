@@ -73,44 +73,33 @@ fn fullUpper(cp: Codepoint) Mapped {
     return .{ .cps = .{ simpleUpper(cp), 0, 0 }, .len = 1 };
 }
 
-/// Cased property — used by the Final_Sigma context scan. UnicodeData encodes
-/// it via the simple mappings: a character with an upper or lower mapping is
-/// cased, as is one that is itself the target of a mapping (already upper/lower).
-fn isCased(cp: Codepoint) bool {
-    return switch (cp) {
-        'A'...'Z', 'a'...'z' => true,
-        0xAA, 0xB5, 0xBA => true,
-        0xC0...0xD6, 0xD8...0xF6, 0xF8...0x1FF => true,
-        0x200...0x24F => true, // Latin Extended-A/B
-        0x250...0x2AF => true, // IPA Extensions (Ll)
-        0x370...0x3FF => true, // Greek
-        0x400...0x52F => true, // Cyrillic
-        0x531...0x556, 0x561...0x587 => true, // Armenian
-        0x10A0...0x10FF => true, // Georgian
-        0x1E00...0x1FFF => true, // Latin/Greek Extended Additional
-        0x2C00...0x2D2F => true, // Glagolitic / Georgian Supplement
-        0xFB00...0xFB17 => true, // Latin/Armenian ligatures
-        0xFF21...0xFF3A, 0xFF41...0xFF5A => true, // fullwidth Latin
-        0x1D400...0x1D7CB => true, // mathematical alphanumeric symbols
-        else => false,
-    };
+fn inRanges(ranges: []const data.Range, cp: Codepoint) bool {
+    var lo: usize = 0;
+    var hi: usize = ranges.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const r = ranges[mid];
+        if (cp < r.lo) {
+            hi = mid;
+        } else if (cp > r.hi) {
+            lo = mid + 1;
+        } else {
+            return true;
+        }
+    }
+    return false;
 }
 
-/// Combining marks / MidLetter chars are transparent to the Final_Sigma scan.
+/// Exact Unicode DerivedCoreProperties `Cased` check for Final_Sigma.
+fn isCased(cp: Codepoint) bool {
+    if (cp < 0x80) return (cp >= 'A' and cp <= 'Z') or (cp >= 'a' and cp <= 'z');
+    return inRanges(&data.cased_ranges, cp);
+}
+
+/// Exact Unicode DerivedCoreProperties `Case_Ignorable` check for Final_Sigma.
 fn isCaseIgnorable(cp: Codepoint) bool {
-    return switch (cp) {
-        0x27, 0x2E, 0x2019, 0xB7, 0x387 => true, // MidLetter apostrophes / middots / full stop
-        0x2D, 0xAD, 0x55A, 0x58A, 0x180E => true,
-        0x300...0x36F => true, // combining diacritical marks
-        0x2B0...0x2FF => true, // spacing modifier letters (incl. 0x2BC ʼ)
-        0x483...0x489 => true, // Cyrillic combining marks
-        0x591...0x5BD, 0x5BF, 0x5C1, 0x5C2 => true, // Hebrew points
-        0x1D165...0x1D169, 0x1D16D...0x1D172, 0x1D242...0x1D244 => true, // musical combining marks
-        0x1AB0...0x1AFF, 0x1DC0...0x1DFF => true, // combining marks extended
-        0x2000...0x200F => true, // spaces/format (treated transparent)
-        0xFE20...0xFE2F => true, // combining half marks
-        else => false,
-    };
+    if (cp < 0x80) return cp == '\'' or cp == '.' or cp == ':' or cp == '^' or cp == '`';
+    return inRanges(&data.case_ignorable_ranges, cp);
 }
 
 const Case = enum { upper, lower };
@@ -281,6 +270,10 @@ fn prevCp(s: []const u8, j: *usize) ?Codepoint {
         j.* = p;
         return null;
     };
+    if (p + seq != j.* or p + seq > s.len) {
+        j.* = p;
+        return null;
+    }
     const cp = std.unicode.utf8Decode(s[p .. p + seq]) catch {
         j.* = p;
         return null;
@@ -448,4 +441,27 @@ test "SIMD ASCII case mapping matches scalar across all 128 ASCII bytes, alignme
         }
     };
     try std.testing.checkAllAllocationFailures(a, OomCase.run, .{});
+}
+
+test "prevCp handles truncated UTF-8 before Sigma and hyphen/space break Final_Sigma" {
+    const a = std.testing.allocator;
+    // Truncated 4-byte lead before U+03A3 must not OOB-panic in prevCp.
+    const trunc = try toLower(a, "\xF0\xCE\xA3");
+    defer a.free(trunc);
+    try std.testing.expectEqualStrings("\xF0\xCF\x83", trunc);
+
+    // U+002D hyphen-minus and U+2000..U+200A spaces are not Case_Ignorable, so
+    // they terminate a word for Final_Sigma.
+    const hyphen = try toLower(a, "AΣ-B");
+    defer a.free(hyphen);
+    try std.testing.expectEqualStrings("aς-b", hyphen);
+
+    const en_quad = try toLower(a, "AΣ\u{2000}B");
+    defer a.free(en_quad);
+    try std.testing.expectEqualStrings("aς\u{2000}b", en_quad);
+
+    // Format characters like U+200C (ZWNJ) remain Case_Ignorable.
+    const zwnj = try toLower(a, "AΣ\u{200C}B");
+    defer a.free(zwnj);
+    try std.testing.expectEqualStrings("aσ\u{200C}b", zwnj);
 }

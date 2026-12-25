@@ -224,6 +224,7 @@ const Reader = struct {
     fn readMemArg(self: *Reader) DecodeError!types.Instr.MemArg {
         const flags_off = self.offset();
         const flags = try self.readU32Leb();
+        if (flags >= 0x80) return self.failAt(flags_off, "malformed memop flags", .{});
         const has_memory_index = flags & 0x40 != 0;
         if (has_memory_index and !self.features.multi_memory)
             return self.unsupportedFeature(flags_off, .multi_memory);
@@ -408,6 +409,9 @@ const Reader = struct {
                     return self.failAt(off, "invalid block type", .{});
                 if (decoded.isExceptionReference() and !self.features.exception_handling)
                     return self.unsupportedFeature(off, .exception_handling);
+                if ((decoded == .nofuncref or decoded == .noexternref or decoded == .nullexnref) and
+                    !self.features.typed_function_references)
+                    return self.unsupportedFeature(off, .typed_function_references);
                 if (decoded.isAbstractGcReference() and !self.features.gc)
                     return self.unsupportedFeature(off, .gc);
                 break :blk .{ .value = decoded };
@@ -524,7 +528,11 @@ const Reader = struct {
                 if (!self.features.reference_types)
                     return self.unsupportedFeature(op_off, .reference_types);
                 const type_off = self.offset();
-                const ref_type = types.ValType.fromRef(.{ .nullable = true, .heap = try self.readHeapType() });
+                const heap = try self.readHeapType();
+                const ref_type = types.ValType.fromRef(.{ .nullable = true, .heap = heap });
+                if ((heap.concreteIndex() != null or ref_type == .nofuncref or ref_type == .noexternref or ref_type == .nullexnref) and
+                    !self.features.typed_function_references)
+                    return self.unsupportedFeature(type_off, .typed_function_references);
                 if (ref_type.isAbstractGcReference() and !self.features.gc)
                     return self.unsupportedFeature(type_off, .gc);
                 break :blk .{ .ref_null = ref_type };
@@ -889,6 +897,7 @@ fn parseDataSection(r: *Reader, a: Allocator) DecodeError![]const types.Data {
 fn parseCodeSection(r: *Reader, a: Allocator) DecodeError![]const types.FuncBody {
     const n = try r.readCount();
     const bodies = try a.alloc(types.FuncBody, n);
+    var module_locals: u64 = 0;
     for (bodies) |*body| {
         const size_off = r.offset();
         const body_size = try r.readU32Leb();
@@ -896,7 +905,7 @@ fn parseCodeSection(r: *Reader, a: Allocator) DecodeError![]const types.FuncBody
             return r.failAt(size_off, "unexpected end of section or function", .{});
         const saved_limit = r.limit;
         r.limit = r.pos + body_size;
-        body.* = try decodeOneBody(r, a);
+        body.* = try decodeOneBody(r, a, &module_locals);
         if (r.pos != r.limit)
             return r.fail("junk after last expression", .{});
         r.limit = saved_limit;
@@ -908,8 +917,11 @@ fn parseCodeSection(r: *Reader, a: Allocator) DecodeError![]const types.FuncBody
 /// 50,000; 1,000,000 bounds adversarial 10-byte RLE DoS without rejecting any
 /// valid WebAssembly core test module).
 const max_function_locals: u64 = 1_000_000;
+/// Module-wide cap on total RLE-expanded locals across all function bodies so
+/// repeated small bodies cannot amplify kilobytes into multi-gigabyte arenas.
+const max_module_locals: u64 = 10_000_000;
 
-fn decodeOneBody(r: *Reader, a: Allocator) DecodeError!types.FuncBody {
+fn decodeOneBody(r: *Reader, a: Allocator, module_locals: *u64) DecodeError!types.FuncBody {
     // Parse and bound every declaration before expanding any group. A hostile
     // first count may fit u32 by itself but must not force a multi-gigabyte
     // allocation before a later group proves the total malformed.
@@ -927,12 +939,13 @@ fn decodeOneBody(r: *Reader, a: Allocator) DecodeError!types.FuncBody {
         total += cnt;
         if (total > std.math.maxInt(u32))
             return r.failAt(cnt_off, "too many locals", .{});
-        if (total > max_function_locals and cap_exceeded_off == null)
+        if ((total > max_function_locals or module_locals.* + total > max_module_locals) and cap_exceeded_off == null)
             cap_exceeded_off = cnt_off;
         try groups.append(r.scratch, .{ .count = cnt, .value_type = t });
     }
     if (cap_exceeded_off) |off|
         return r.failAt(off, "too many locals", .{});
+    module_locals.* += total;
     const locals = try a.alloc(types.ValType, @intCast(total));
     errdefer a.free(locals);
     var start: usize = 0;
@@ -1019,9 +1032,9 @@ fn decodeInstrs(r: *Reader, a: Allocator) DecodeError!struct { instrs: []types.I
             return r.unsupportedFeature(instr_off, .tail_calls);
         if ((op == .throw or op == .throw_ref or op == .try_table) and !r.features.exception_handling)
             return r.unsupportedFeature(instr_off, .exception_handling);
-        if ((op == .gc or op == .ref_eq or op == .ref_as_non_null) and !r.features.gc)
+        if ((op == .gc or op == .ref_eq) and !r.features.gc)
             return r.unsupportedFeature(instr_off, .gc);
-        if ((op == .br_on_null or op == .br_on_non_null or op == .call_ref or op == .return_call_ref) and
+        if ((op == .br_on_null or op == .br_on_non_null or op == .call_ref or op == .return_call_ref or op == .ref_as_non_null) and
             !r.features.typed_function_references)
             return r.unsupportedFeature(instr_off, .typed_function_references);
         if ((op == .typed_select or op == .table_get or op == .table_set or
@@ -1133,12 +1146,53 @@ fn decodeInstrs(r: *Reader, a: Allocator) DecodeError!struct { instrs: []types.I
             .table_size,
             .table_fill,
             .data_drop,
-            .memory_fill,
             .elem_drop,
             => {
                 instr.imm = .{ .idx = try r.readU32Leb() };
             },
-            .memory_init, .memory_copy, .table_init, .table_copy => {
+            .memory_fill => {
+                const memidx: u32 = if (r.features.multi_memory)
+                    try r.readU32Leb()
+                else blk: {
+                    const z_off = r.offset();
+                    if (try r.readU8() != 0x00)
+                        return r.failAt(z_off, "zero flag expected", .{});
+                    break :blk 0;
+                };
+                instr.imm = .{ .idx = memidx };
+            },
+            .memory_init => {
+                const dataidx = try r.readU32Leb();
+                const memidx: u32 = if (r.features.multi_memory)
+                    try r.readU32Leb()
+                else blk: {
+                    const z_off = r.offset();
+                    if (try r.readU8() != 0x00)
+                        return r.failAt(z_off, "zero flag expected", .{});
+                    break :blk 0;
+                };
+                instr.imm = .{ .indices = .{ .first = dataidx, .second = memidx } };
+            },
+            .memory_copy => {
+                const dst_mem: u32 = if (r.features.multi_memory)
+                    try r.readU32Leb()
+                else blk: {
+                    const z_off = r.offset();
+                    if (try r.readU8() != 0x00)
+                        return r.failAt(z_off, "zero flag expected", .{});
+                    break :blk 0;
+                };
+                const src_mem: u32 = if (r.features.multi_memory)
+                    try r.readU32Leb()
+                else blk: {
+                    const z_off = r.offset();
+                    if (try r.readU8() != 0x00)
+                        return r.failAt(z_off, "zero flag expected", .{});
+                    break :blk 0;
+                };
+                instr.imm = .{ .indices = .{ .first = dst_mem, .second = src_mem } };
+            },
+            .table_init, .table_copy => {
                 instr.imm = .{ .indices = .{
                     .first = try r.readU32Leb(),
                     .second = try r.readU32Leb(),
@@ -1182,6 +1236,9 @@ fn decodeInstrs(r: *Reader, a: Allocator) DecodeError!struct { instrs: []types.I
                 } else {
                     const heap = try r.readHeapType();
                     const ref_type = types.ValType.fromRef(.{ .nullable = true, .heap = heap });
+                    if ((heap.concreteIndex() != null or heap == .nofunc or heap == .noextern or heap == .noexn) and
+                        !r.features.typed_function_references)
+                        return r.unsupportedFeature(type_off, .typed_function_references);
                     if (ref_type.isAbstractGcReference() and !r.features.gc)
                         return r.unsupportedFeature(type_off, .gc);
                     instr.imm = .{ .type = ref_type };

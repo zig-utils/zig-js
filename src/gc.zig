@@ -233,16 +233,66 @@ pub fn traceObject(o: *Object, v: anytype) void {
         break :blk @hasDecl(V, "wants_property_names") and V.wants_property_names;
     };
     if (wants_property_names) {
-        for (o.slotsItems(), 0..) |slot, slot_index| {
-            if (!slot.isObject() and !slot.isString()) continue;
+        const slots = o.slotsItems();
+        if (slots.len <= 256) {
+            var visited: [4]u64 = @splat(0);
             var shape = o.shape;
-            const name = while (shape) |current| : (shape = current.parent) {
-                if (current.name != null and current.slot == slot_index) break current.name.?;
-            } else null;
-            if (name) |property_name|
-                markValueProperty(v, property_name, slot)
-            else
-                markValue(v, slot);
+            while (shape) |current| : (shape = current.parent) {
+                if (current.name) |property_name| {
+                    const idx = current.slot;
+                    if (idx < slots.len) {
+                        const word = idx >> 6;
+                        const bit = @as(u64, 1) << @intCast(idx & 63);
+                        if ((visited[word] & bit) == 0) {
+                            visited[word] |= bit;
+                            const slot = slots[idx];
+                            if (slot.isObject() or slot.isString()) {
+                                markValueProperty(v, property_name, slot);
+                            }
+                        }
+                    }
+                }
+            }
+            for (slots, 0..) |slot, idx| {
+                if (!slot.isObject() and !slot.isString()) continue;
+                const word = idx >> 6;
+                const bit = @as(u64, 1) << @intCast(idx & 63);
+                if ((visited[word] & bit) == 0) markValue(v, slot);
+            }
+        } else {
+            // Single O(depth) walk using a heap-allocated bitset, falling back
+            // to unnamed marking only on OOM so heap snapshots never go O(N^2).
+            const words_len = (slots.len + 63) / 64;
+            const temp_alloc = temporaryAllocator(std.heap.page_allocator);
+            if (temp_alloc.alloc(u64, words_len)) |visited| {
+                defer temp_alloc.free(visited);
+                @memset(visited, 0);
+                var shape = o.shape;
+                while (shape) |current| : (shape = current.parent) {
+                    if (current.name) |property_name| {
+                        const idx = current.slot;
+                        if (idx < slots.len) {
+                            const word = idx >> 6;
+                            const bit = @as(u64, 1) << @intCast(idx & 63);
+                            if ((visited[word] & bit) == 0) {
+                                visited[word] |= bit;
+                                const slot = slots[idx];
+                                if (slot.isObject() or slot.isString()) {
+                                    markValueProperty(v, property_name, slot);
+                                }
+                            }
+                        }
+                    }
+                }
+                for (slots, 0..) |slot, idx| {
+                    if (!slot.isObject() and !slot.isString()) continue;
+                    const word = idx >> 6;
+                    const bit = @as(u64, 1) << @intCast(idx & 63);
+                    if ((visited[word] & bit) == 0) markValue(v, slot);
+                }
+            } else |_| {
+                for (slots) |slot| markValue(v, slot);
+            }
         }
     } else {
         for (o.slotsItems()) |slot| markValue(v, slot);
@@ -438,8 +488,8 @@ pub fn relocateObjectRareStrong(o: *Object, v: anytype) void {
             gc_relocation.rewriteValueSlot(v, &cold.rare.async_context_frame.context);
         },
         .proxy => {
-            gc_relocation.rewriteOptionalSlot(v, Object, &cold.rare.proxy.target);
-            gc_relocation.rewriteOptionalSlot(v, Object, &cold.rare.proxy.handler);
+            gc_relocation.rewriteAtomicOptionalSlot(v, Object, &cold.rare.proxy.target);
+            gc_relocation.rewriteAtomicOptionalSlot(v, Object, &cold.rare.proxy.handler);
         },
         .buffer_view => {
             if (cold.rare.buffer_view.typed_array) |typed|
@@ -968,8 +1018,12 @@ pub fn relocateObjectWasmState(o: *Object, v: anytype) void {
             }
         },
         .wasm_memory => {
-            gc_relocation.rewriteOptionalSlot(v, Object, &cold.rare.wasm_memory.buffer_obj);
-            gc_relocation.rewriteOptionalSlot(v, Object, &cold.rare.wasm_memory.owner_obj);
+            const state = &cold.rare.wasm_memory;
+            gc_relocation.rewriteOptionalSlot(v, Object, &state.buffer_obj);
+            gc_relocation.rewriteOptionalSlot(v, Object, &state.owner_obj);
+            if (state.gc_state) |gc_state|
+                if (gc_state.relocate) |relocate| if (gc_state.context) |context|
+                    relocate(context, @ptrCast(@constCast(v)), Rewriter.rewrite);
         },
         .wasm_table => {
             const state = &cold.rare.wasm_table;
@@ -1614,13 +1668,14 @@ fn finalizeEnv(e: *Environment) void {
 fn finalizeObjectBacking(o: *Object, a: std.mem.Allocator) usize {
     var released: usize = 0;
     const storage = o.storageState().?;
-    const flags = storage.backing_flags;
+    const flags = storage.loadBackingFlags();
 
     if (flags.slots) {
-        const state = o.slotsState().?;
-        state.list.deinit(a);
-        a.destroy(state);
-        storage.slots.store(null, .release);
+        if (o.slotsState()) |state| {
+            state.list.deinit(a);
+            a.destroy(state);
+            storage.slots.store(null, .release);
+        }
         released += 1;
     }
     if (flags.elements) {
@@ -1856,6 +1911,11 @@ fn finalizeObjectBacking(o: *Object, a: std.mem.Allocator) usize {
             cold.rare.primitive.symbol.description = .{};
             cold.rare.primitive.symbol.description_owned = false;
         }
+        if (o.is_bigint and cold.hasRare(.primitive) and cold.rare.primitive.bigint.text_owned) {
+            if (cold.rare.primitive.bigint.text.get()) |text| a.free(text);
+            cold.rare.primitive.bigint.text = .{};
+            cold.rare.primitive.bigint.text_owned = false;
+        }
         if (cold.hasRare(.error_state) and cold.rare.error_state.name_owned) {
             if (cold.rare.error_state.name.len != 0) a.free(cold.rare.error_state.name);
             cold.rare.error_state.name = "";
@@ -2074,6 +2134,11 @@ pub inline fn barrierFunctionEdge(function: *interp.Function, cell: ?*value.Obje
     barrierCellFrom(@ptrCast(functionCell(function)), if (cell) |object| @ptrCast(object) else null);
 }
 
+/// Owner barrier for an Environment edge written onto a Function after creation.
+pub inline fn barrierFunctionEnvEdge(function: *interp.Function, env: ?*Environment) void {
+    barrierCellFrom(@ptrCast(functionCell(function)), if (env) |e| if (e.gc_managed) @ptrCast(e) else null else null);
+}
+
 /// Have the next minor cycle trace `function` if it is already old, for
 /// edges added through containers it owns (a freshly compiled chunk).
 pub inline fn rememberFunction(function: *interp.Function) void {
@@ -2148,6 +2213,7 @@ pub fn traceFunction(f: *interp.Function, v: anytype) void {
     v.mark(f.home_object);
     v.mark(f.super_ctor);
     v.mark(f.derived_constructor);
+    if (f.class_env) |ce| markManaged(v, ce);
     v.mark(f.code_owner);
     v.mark(f.obj);
     if (f.import_meta_slot) |slot| if (slot.load()) |o| v.mark(o);
@@ -2174,6 +2240,7 @@ pub fn relocateFunction(f: *interp.Function, v: anytype) void {
     gc_relocation.rewriteOptionalSlot(v, Object, &f.home_object);
     gc_relocation.rewriteOptionalSlot(v, Object, &f.super_ctor);
     gc_relocation.rewriteOptionalSlot(v, Object, &f.derived_constructor);
+    gc_relocation.rewriteOptionalSlot(v, Environment, &f.class_env);
     gc_relocation.rewriteOptionalSlot(v, Object, &f.code_owner);
     gc_relocation.rewriteOptionalSlot(v, Object, &f.obj);
     if (f.import_meta_slot) |slot|
@@ -2679,6 +2746,7 @@ pub fn traceGenerator(g: *vm.Generator, v: anytype) void {
     v.mark(g.env);
     for (g.exec.stack.items) |s| markValue(v, s);
     markValue(v, g.exec.acc);
+    for (g.exec.scratch) |s| markValue(v, s);
     for (g.exec.binding_references) |reference| switch (reference) {
         .environment => |environment| markManaged(v, environment),
         .with_object, .global_object => |object| v.mark(object),
@@ -2694,10 +2762,13 @@ pub fn traceGenerator(g: *vm.Generator, v: anytype) void {
         if (current.closure_environment) |environment| markManaged(v, environment);
         if (current.direct_eval_environment.load(.acquire)) |environment| markManaged(v, environment);
         if (current.direct_eval_parameter_environment.load(.acquire)) |environment| markManaged(v, environment);
+        traceFrameMappedParameters(current, v);
         var slots = current.liveSlots(g.exec.ownsFrame(current));
         while (slots.next()) |slot| markValue(v, slot.*);
     }
     markValue(v, g.this_value);
+    markValue(v, g.new_target);
+    if (g.this_cell) |cell| markValue(v, cell.value());
     v.mark(g.home_object);
     v.mark(g.super_ctor);
     v.mark(g.code_owner);
@@ -2717,6 +2788,7 @@ pub fn relocateGenerator(g: *vm.Generator, v: anytype) void {
     gc_relocation.rewriteRequiredSlot(v, Environment, &g.env);
     for (g.exec.stack.items) |*slot| gc_relocation.rewriteValueSlot(v, slot);
     gc_relocation.rewriteValueSlot(v, &g.exec.acc);
+    for (g.exec.scratch) |*slot| gc_relocation.rewriteValueSlot(v, slot);
     for (g.exec.binding_references) |*reference| switch (reference.*) {
         .environment => |*environment| gc_relocation.rewriteRequiredSlot(v, Environment, environment),
         .with_object, .global_object => |*object| gc_relocation.rewriteRequiredSlot(v, Object, object),
@@ -2731,10 +2803,13 @@ pub fn relocateGenerator(g: *vm.Generator, v: anytype) void {
         gc_relocation.rewriteOptionalSlot(v, Environment, &current.closure_environment);
         gc_relocation.rewriteAtomicOptionalSlot(v, Environment, &current.direct_eval_environment);
         gc_relocation.rewriteAtomicOptionalSlot(v, Environment, &current.direct_eval_parameter_environment);
+        relocateFrameMappedParameters(current, v);
         var slots = current.liveSlots(g.exec.ownsFrame(current));
         while (slots.next()) |slot| gc_relocation.rewriteValueSlot(v, slot);
     }
     gc_relocation.rewriteValueSlot(v, &g.this_value);
+    gc_relocation.rewriteValueSlot(v, &g.new_target);
+    if (g.this_cell) |cell| gc_relocation.rewriteAtomicValueSlot(v, &cell.value_bits);
     gc_relocation.rewriteOptionalSlot(v, Object, &g.home_object);
     gc_relocation.rewriteOptionalSlot(v, Object, &g.super_ctor);
     gc_relocation.rewriteOptionalSlot(v, Object, &g.code_owner);
@@ -2784,6 +2859,10 @@ fn finalizeGenerator(g: *vm.Generator, a: std.mem.Allocator, live: *usize) void 
     }
     if (released > 0) {
         _ = @atomicRmw(usize, live, .Sub, released, .monotonic);
+    }
+    if (g.this_cell) |tc| {
+        tc.release(a);
+        g.this_cell = null;
     }
     g.backing_flags = .{};
     g.backing_allocator = null;
@@ -3179,6 +3258,7 @@ fn traceExecRoots(exec: *vm.Exec, v: anytype) void {
     v.mark(exec.saved_call_state.home_object);
     v.mark(exec.saved_call_state.super_ctor);
     v.mark(exec.saved_call_state.current_code_owner);
+    if (exec.saved_call_state.pending_field_env) |fe| markManaged(v, fe);
     markValue(v, exec.saved_this);
     markValue(v, exec.saved_nt);
     v.mark(exec.saved_global);
@@ -3262,6 +3342,7 @@ fn relocateExecRoots(exec: *vm.Exec, v: anytype) void {
     gc_relocation.rewriteOptionalSlot(v, Object, &exec.saved_call_state.home_object);
     gc_relocation.rewriteOptionalSlot(v, Object, &exec.saved_call_state.super_ctor);
     gc_relocation.rewriteOptionalSlot(v, Object, &exec.saved_call_state.current_code_owner);
+    gc_relocation.rewriteOptionalSlot(v, Environment, &exec.saved_call_state.pending_field_env);
     gc_relocation.rewriteValueSlot(v, &exec.saved_this);
     gc_relocation.rewriteValueSlot(v, &exec.saved_nt);
     gc_relocation.rewriteOptionalSlot(v, Object, &exec.saved_global);
@@ -3345,6 +3426,7 @@ pub fn traceInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
         v.mark(call.caller_import_meta);
         v.mark(call.caller_function);
         v.mark(call.caller_code_owner);
+        if (call.caller_pending_field_env) |fe| markManaged(v, fe);
         if (call.caller_this_cell) |cell| markValue(v, cell.value());
     }
     var operand_roots = machine.gc_operand_roots;
@@ -3445,7 +3527,8 @@ pub fn traceInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
     while (sym_it.next()) |sym| v.mark(sym.*);
     if (machine.call_state.import_meta_slot) |slot| {
         if (slot.load()) |o| v.mark(o);
-    } else if (machine.call_state.import_meta_obj) |o| v.mark(o);
+    }
+    if (machine.call_state.import_meta_obj) |o| v.mark(o);
     v.mark(machine.call_state.current_code_owner);
     markValue(v, machine.ret_value);
     markValue(v, machine.this_value);
@@ -3484,6 +3567,7 @@ pub fn traceInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
     }
     if (machine.call_state.home_object) |o| v.mark(o);
     if (machine.call_state.super_ctor) |o| v.mark(o);
+    if (machine.call_state.pending_field_env) |fe| markManaged(v, fe);
     for (machine.with_stack.items) |o| v.mark(o);
 }
 
@@ -3514,6 +3598,7 @@ pub fn relocateInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
         gc_relocation.rewriteOptionalSlot(v, Object, &call.caller_import_meta);
         gc_relocation.rewriteOptionalSlot(v, Object, &call.caller_function);
         gc_relocation.rewriteOptionalSlot(v, Object, &call.caller_code_owner);
+        gc_relocation.rewriteOptionalSlot(v, Environment, &call.caller_pending_field_env);
         if (call.caller_this_cell) |cell| gc_relocation.rewriteAtomicValueSlot(v, &cell.value_bits);
     }
     var operand_roots = machine.gc_operand_roots;
@@ -3597,9 +3682,8 @@ pub fn relocateInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
         gc_relocation.rewriteRequiredSlot(v, Object, symbol);
     if (machine.call_state.import_meta_slot) |slot| {
         gc_relocation.rewriteAtomicOptionalSlot(v, Object, &slot.obj);
-    } else {
-        gc_relocation.rewriteOptionalSlot(v, Object, &machine.call_state.import_meta_obj);
     }
+    gc_relocation.rewriteOptionalSlot(v, Object, &machine.call_state.import_meta_obj);
     gc_relocation.rewriteOptionalSlot(v, Object, &machine.call_state.current_code_owner);
     gc_relocation.rewriteValueSlot(v, &machine.ret_value);
     gc_relocation.rewriteValueSlot(v, &machine.this_value);
@@ -3617,6 +3701,7 @@ pub fn relocateInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
         if (frame.lazy_func) |*function| rewriteFunctionSlot(v, function);
         gc_relocation.rewriteOptionalSlot(v, Environment, &frame.lazy_env);
         gc_relocation.rewriteOptionalSlot(v, vm.Frame, &frame.lazy_vm_frame);
+        if (frame.lazy_vm_frame) |lazy_frame| relocateCapturedFrame(lazy_frame, v);
         if (frame.lazy_args_root == null)
             for (@constCast(frame.lazy_args)) |*argument|
                 gc_relocation.rewriteValueSlot(v, argument);
@@ -3631,6 +3716,7 @@ pub fn relocateInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
     if (machine.debug_top_level_environment) |environment| relocateEnv(environment, v);
     gc_relocation.rewriteOptionalSlot(v, Object, &machine.call_state.home_object);
     gc_relocation.rewriteOptionalSlot(v, Object, &machine.call_state.super_ctor);
+    gc_relocation.rewriteOptionalSlot(v, Environment, &machine.call_state.pending_field_env);
     for (machine.with_stack.items) |*object|
         gc_relocation.rewriteRequiredSlot(v, Object, object);
 }
@@ -4320,13 +4406,12 @@ const RootPublishVisitor = struct {
 /// draining without ever reading this thread's live VM/native stack. Only the
 /// owner can scan its own running stack soundly — this is the per-mutator side
 /// of the parallel-GC root handshake (`src/root_handshake.zig`).
-pub fn publishInterpreterRoots(machine: *interp.Interpreter, generation: u64) void {
+/// Shade any active generator owned by `machine` that has not yet been
+/// published for `generation`. Called both from `publishInterpreterRoots` and
+/// when a peer that already published `generation` later resumes a generator
+/// before the parallel cycle finishes.
+pub fn publishActiveGeneratorRoots(machine: *interp.Interpreter, generation: u64) void {
     var pv = RootPublishVisitor{};
-    // A running peer must publish an activation's transitive children itself.
-    // Merely greying the Generator cell would make the collector encounter live
-    // mutable VM state and permanently defer it, which forbids parallel finish.
-    // The owner is stopped at this exact safepoint; async-generator request
-    // publication remains independently serialized by its queue lock.
     var active_generator = machine.gc_active_generators;
     while (active_generator) |root| : (active_generator = root.previous) {
         if (!root.publication_owned.load(.acquire)) continue;
@@ -4340,6 +4425,21 @@ pub fn publishInterpreterRoots(machine: *interp.Interpreter, generation: u64) vo
         generator.gc_published_gen.store(generation, .release);
         pv.mark(generator);
     }
+}
+
+pub fn publishInterpreterRoots(machine: *interp.Interpreter, generation: u64) void {
+    var pv = RootPublishVisitor{};
+    // A running peer must publish an activation's transitive children itself.
+    // Merely greying the Generator cell would make the collector encounter live
+    // mutable VM state and permanently defer it, which forbids parallel finish.
+    // The owner is stopped at this exact safepoint; async-generator request
+    // publication remains independently serialized by its queue lock.
+    publishActiveGeneratorRoots(machine, generation);
+    // Unused reserve cells are only safe to keep while no concurrent/parallel
+    // marker is active; discard them before publishing interpreter roots so
+    // the background marker never races lock-free unpublished initialization.
+    machine.gc_object_reserve.clearRetainingCapacity();
+    machine.gc_string_reserve.clearRetainingCapacity();
     traceInterpreterRoots(machine, &pv);
 }
 
@@ -4350,6 +4450,7 @@ pub fn publishInterpreterRoots(machine: *interp.Interpreter, generation: u64) vo
 pub fn relocateContextRoots(ctx: *ContextMod.Context, v: anytype) void {
     gc_relocation.rewriteRequiredSlot(v, Object, &ctx.global_object);
     gc_relocation.rewriteRequiredSlot(v, Object, &ctx.tdz_marker);
+    gc_relocation.rewriteOptionalSlot(v, Object, &ctx.module_source_object);
     for (&ctx.c_api_builtin_constructors) |*constructor|
         gc_relocation.rewriteValueSlot(v, constructor);
     gc_relocation.rewriteOptionalValueSlot(v, &ctx.reserved_thread_oom_error);
@@ -4405,6 +4506,17 @@ pub fn relocateContextRoots(ctx: *ContextMod.Context, v: anytype) void {
         gc_relocation.rewriteValueSlot(v, &handle.value);
     for (ctx.private_strong_roots.items) |root|
         gc_relocation.rewriteValueSlot(v, &root.value);
+    for (ctx.abort_signal_timeout_owners.items) |owner| {
+        gc_relocation.rewriteRequiredSlot(v, Object, &owner.object);
+        if (!owner.rooted) gc_relocation.rewriteValueSlot(v, &owner.root.value);
+        if (owner.timeout) |timeout| {
+            if (timeout.signal) |sig_raw| {
+                var sig_obj: *Object = @ptrCast(@alignCast(sig_raw));
+                gc_relocation.rewriteRequiredSlot(v, Object, &sig_obj);
+                timeout.signal = @ptrCast(sig_obj);
+            }
+        }
+    }
     for (ctx.private_weak_roots.items) |root|
         gc_relocation.rewriteAtomicPointerSlot(v, &root.target);
 
@@ -4413,8 +4525,12 @@ pub fn relocateContextRoots(ctx: *ContextMod.Context, v: anytype) void {
         jsthread.relocateThreadRecordRoots(record, v);
     for (ctx.active_interpreters.items) |machine|
         relocateInterpreterRoots(machine, v);
-    if (ctx.gil) |g| for (g.prop_async.items) |raw|
-        jsthread.relocatePropAsyncTicketRoot(raw, v);
+    if (ctx.gil) |g| {
+        for (g.prop_waiters.items) |raw|
+            jsthread.relocatePropTicketRoot(raw, v);
+        for (g.prop_async.items) |raw|
+            jsthread.relocatePropAsyncTicketRoot(raw, v);
+    }
     gc_relocation.rewriteOptionalValueSlot(v, &ctx.exception);
 }
 
@@ -4715,6 +4831,7 @@ pub const Binding = struct {
     }
 
     fn traceRealmRoots(ctx: *ContextMod.Context, v: anytype) void {
+        @setEvalBranchQuota(10_000);
         // Mid-script collection: conservatively root the collecting thread's
         // live native stack + spilled callee-saved registers, which hold the
         // tree-walker's `Value` locals and the VM's transient accumulator. Only
@@ -4735,6 +4852,8 @@ pub const Binding = struct {
             // use precise publication/direct parked-interpreter tracing below.
             if (ctx.gc_scan_parked_stacks) if (ctx.gil) |g| {
                 const me = stack_scan.parkRecord();
+                g.lockParkRecords();
+                defer g.unlockParkRecords();
                 for (g.park_records.items) |rec| {
                     if (rec == me) continue;
                     if (stack_scan.isParked(rec)) stack_scan.scanRecord(rec, v);
@@ -4748,6 +4867,7 @@ pub const Binding = struct {
         // insertion barrier (see `Context.driveParallelCollection`).
         v.mark(ctx.global_object);
         v.mark(ctx.tdz_marker);
+        if (ctx.module_source_object) |mso| v.mark(mso);
         for (ctx.c_api_builtin_constructors) |constructor| markValue(v, constructor);
         if (ctx.reserved_thread_oom_error) |err| markValue(v, err);
         markValue(v, ctx.private_async_context);
@@ -4861,6 +4981,9 @@ pub const Binding = struct {
         if (ctx.gil) |g| {
             g.lockPropWaiters();
             defer g.unlockPropWaiters();
+            for (g.prop_waiters.items) |raw| {
+                jsthread.tracePropTicketRoot(raw, v);
+            }
             for (g.prop_async.items) |raw| {
                 const t: *jsthread.PropAsyncTicket = @ptrCast(@alignCast(raw));
                 v.mark(t.obj);
@@ -5104,10 +5227,11 @@ pub const Binding = struct {
                 }
                 const backing_flags = o.backingFlagsSnapshot();
                 if (hasObjectBacking(backing_flags) or o.privateBrands() != null or o.privateElements() != null) {
+                    const stores_live = o.storageStoresLive();
                     const released = finalizeObjectBacking(o, o.backingAllocatorIfActive() orelse ctx.gpa);
                     if (released > 0) {
                         if (ctx.gc_finalizer_stats_out) |stats| stats.object_backing_releases += released;
-                        _ = @atomicRmw(usize, &ctx.gc_object_backing_stores_live, .Sub, released, .monotonic);
+                        _ = @atomicRmw(usize, stores_live orelse &ctx.gc_object_backing_stores_live, .Sub, released, .monotonic);
                     }
                 }
             },
@@ -5714,7 +5838,7 @@ fn stableIdentityThunk(raw: *anyopaque, cell: ?*anyopaque, epoch: u64) ?u64 {
     const pointer = cell orelse return null;
     const backing = heap.ctx.context.gc_cell_backing.?;
     const header_stride = std.mem.alignForward(usize, @sizeOf(Heap.Header), 16);
-    const header_address = @intFromPtr(pointer) - header_stride;
+    const header_address = std.math.sub(usize, @intFromPtr(pointer), header_stride) catch return null;
     if (epoch != std.math.maxInt(u64) and stable_identity_range_heap == raw and stable_identity_range_epoch == epoch and
         header_address >= stable_identity_range_start and header_address < stable_identity_range_end and
         (header_address - stable_identity_range_start) % stable_identity_range_slot_size == 0)
@@ -5744,6 +5868,14 @@ fn stableIdentityEpochThunk(raw: *anyopaque) u64 {
 pub fn setActiveHeap(h: ?*anyopaque) ?*anyopaque {
     const prev = active_heap;
     active_heap = h;
+    // Clear the TLS slab-range cache whenever the active heap changes so a
+    // recycled Heap address at the initial stable_identity_epoch cannot reuse
+    // stale chunk bounds from a destroyed Context.
+    stable_identity_range_heap = null;
+    stable_identity_range_epoch = 0;
+    stable_identity_range_start = 0;
+    stable_identity_range_end = 0;
+    stable_identity_range_slot_size = 0;
     if (h) |raw| {
         const heap: *Heap = @ptrCast(@alignCast(raw));
         installActiveRealm(heap, heap.ctx.context);
@@ -5828,6 +5960,19 @@ fn finishManagedStoredString(heap: *Heap, stored: []u8, hash: u64) std.mem.Alloc
     return cell;
 }
 
+/// Whether an interpreter's unpublished cell reserve (`gc_object_reserve` or
+/// `gc_string_reserve`) may be used for lock-free/barrier-free initialization.
+/// Parallel or active concurrent/incremental marking can race with unpublished
+/// mutations, and a completed minor/major GC can promote reserve cells to
+/// old-gen where barrier-free writes would break the generational invariant.
+pub fn reserveBatchEpochIfSafe(raw_gc: ?*anyopaque) ?u64 {
+    const raw = raw_gc orelse return null;
+    const heap: *Heap = @ptrCast(@alignCast(raw));
+    if (heap.parallel or heap.marking.load(.acquire) or heap.concurrent.load(.acquire)) return null;
+    const accounting = heap.accounting();
+    return heap.collections +% accounting.minor_collections;
+}
+
 /// Keep one-shot string construction exact, then reuse the active
 /// interpreter's relocatable reserve for sustained production. A reserve is
 /// realm-local even when sibling Contexts share one heap: finalization must
@@ -5837,6 +5982,14 @@ fn takeManagedStringCell(heap: *Heap, realm: *ContextMod.Context) std.mem.Alloca
     if (machine.gc != @as(*anyopaque, @ptrCast(heap)) or
         machine.gc_realm_context != @as(*anyopaque, @ptrCast(realm)))
         return heap.create(StringCell, .string);
+
+    const safe_epoch = reserveBatchEpochIfSafe(machine.gc) orelse {
+        machine.gc_string_reserve.clearRetainingCapacity();
+        return heap.create(StringCell, .string);
+    };
+    if (machine.gc_string_reserve.items.len != 0 and machine.gc_string_reserve_epoch != safe_epoch) {
+        machine.gc_string_reserve.clearRetainingCapacity();
+    }
 
     const reserve_batch = 16;
     if (machine.gc_string_reserve.items.len == 0) {
@@ -5848,11 +6001,21 @@ fn takeManagedStringCell(heap: *Heap, realm: *ContextMod.Context) std.mem.Alloca
         var fresh: [reserve_batch]*StringCell = undefined;
         const count = try heap.createBatch(StringCell, .string, &fresh);
         std.debug.assert(count != 0);
+        // Always initialize every allocated GC `.string` cell BEFORE checking
+        // `reserveBatchEpochIfSafe`, so an epoch transition during `createBatch`
+        // can never leave uninitialized live cells in the heap for sweep to
+        // finalize.
         for (fresh[0..count]) |cell| {
             cell.* = .{ .bytes = &.{}, .hash = strcell.uninternedHashState("") };
             cell.setGcManaged(true);
+        }
+        const post_epoch = reserveBatchEpochIfSafe(machine.gc) orelse {
+            return fresh[0];
+        };
+        for (fresh[0..count]) |cell| {
             machine.gc_string_reserve.appendAssumeCapacity(cell);
         }
+        machine.gc_string_reserve_epoch = post_epoch;
         if (builtin.is_test) _ = string_batch_cells_for_testing.fetchAdd(count, .monotonic);
     }
     return machine.gc_string_reserve.pop().?;
@@ -5933,7 +6096,10 @@ fn allocManagedBoundName(
         .aux = .init(@ptrCast(&prepared.owner.aux_header)),
     };
     cell.setGcManaged(true);
-    _ = @atomicRmw(usize, &realm.gc_string_bytes_live, .Add, prepared.new_backing_bytes, .monotonic);
+    if (prepared.new_backing_bytes > 0) {
+        prepared.owner.backing.bytes_live = &realm.gc_string_bytes_live;
+        _ = @atomicRmw(usize, &realm.gc_string_bytes_live, .Add, prepared.new_backing_bytes, .monotonic);
+    }
     return cell;
 }
 
@@ -6052,6 +6218,15 @@ pub inline fn barrierValueFromManaged(owner: *anyopaque, v: Value) void {
 /// Insertion write barrier for a stored cell pointer (Object/Environment/…).
 pub inline fn barrierCell(cell: ?*anyopaque) void {
     gc_runtime.barrier(cell);
+}
+
+/// Shade a cell ONLY when an incremental or concurrent mark cycle is active.
+/// Used by `WeakRef.prototype.deref()` so an idle generational nursery does not
+/// conservatively pin a dereferenced young target into the remembered set.
+pub inline fn barrierMarkOnly(cell: ?*anyopaque) void {
+    const raw = active_heap orelse return;
+    const heap: *Heap = @ptrCast(@alignCast(raw));
+    if (heap.marking.load(.acquire)) gc_runtime.barrier(cell);
 }
 
 pub inline fn barrierCellFrom(owner: ?*anyopaque, cell: ?*anyopaque) void {
@@ -6646,4 +6821,51 @@ test "Promise job cached OOM value is a precise interpreter root and relocation 
     machine.out_of_memory_exception = Value.undef();
     heap.collect();
     try std.testing.expectEqual(baseline, heap.live_cells);
+}
+
+test "setActiveHeap clears TLS slab-range cache and generator trace/relocate visits scratch" {
+    stable_identity_range_heap = @ptrFromInt(0x1000);
+    stable_identity_range_epoch = 1;
+    stable_identity_range_start = 0x2000;
+    stable_identity_range_end = 0x3000;
+    stable_identity_range_slot_size = 64;
+    const prev = setActiveHeap(null);
+    defer _ = setActiveHeap(prev);
+    try std.testing.expectEqual(@as(?*anyopaque, null), stable_identity_range_heap);
+    try std.testing.expectEqual(@as(u64, 0), stable_identity_range_epoch);
+
+    var old_scratch_obj = Object{};
+    var new_scratch_obj = Object{};
+    var scratch = [_]Value{Value.obj(&old_scratch_obj)};
+    var env = Environment{ .arena = std.testing.allocator };
+    var chunk = bytecode.Chunk{ .arena = std.testing.allocator };
+    var gen = vm.Generator{
+        .chunk = &chunk,
+        .env = &env,
+        .exec = .{ .scratch = &scratch },
+    };
+    const Visitor = struct {
+        saw_scratch: bool = false,
+        target: *Object,
+        pub fn mark(self: *@This(), cell: ?*anyopaque) void {
+            if (cell == @as(?*anyopaque, @ptrCast(self.target))) self.saw_scratch = true;
+        }
+        pub fn concurrent(_: *const @This()) bool {
+            return false;
+        }
+    };
+    var visitor = Visitor{ .target = &old_scratch_obj };
+    traceGenerator(&gen, &visitor);
+    try std.testing.expect(visitor.saw_scratch);
+
+    const Plan = struct {
+        old: *Object,
+        new: *Object,
+        pub fn resolve(self: *const @This(), old: *anyopaque) *anyopaque {
+            return if (old == @as(*anyopaque, @ptrCast(self.old))) self.new else old;
+        }
+    };
+    const plan = Plan{ .old = &old_scratch_obj, .new = &new_scratch_obj };
+    relocateGenerator(&gen, &plan);
+    try std.testing.expectEqual(&new_scratch_obj, gen.exec.scratch[0].asObj());
 }

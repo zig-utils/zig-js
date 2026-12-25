@@ -99,6 +99,18 @@ pub const MemoryInst = struct {
     /// copies its bytes; the token is passed back to the unlock hook.
     on_relocate_lock: ?*const fn (ctx: *anyopaque, mem: *MemoryInst) ?*anyopaque = null,
     on_relocate_unlock: ?*const fn (ctx: *anyopaque, mem: *MemoryInst, token: *anyopaque) void = null,
+    /// Optional pre-lock host preparation hook: called BEFORE `on_grow_stop_begin`
+    /// and BEFORE `grow_lock` so host GC allocations (e.g. creating a replacement
+    /// JS ArrayBuffer / SharedArrayBuffer wrapper) never execute under a spinlock
+    /// or mutator-stop handshake.
+    on_grow_prepare: ?*const fn (ctx: *anyopaque, mem: *MemoryInst) ?*anyopaque = null,
+    on_grow_commit: ?*const fn (ctx: *anyopaque, mem: *MemoryInst, prepared: *anyopaque, new_bytes: []u8) bool = null,
+    on_grow_finish: ?*const fn (ctx: *anyopaque, mem: *MemoryInst, prepared: *anyopaque) void = null,
+    /// Optional realm-level mutator-stop hooks for unshared memory growth so
+    /// Wasm-initiated `memory.grow` coordinates with peer threads before
+    /// freeing the old backing slab. Must be invoked outside `grow_lock`.
+    on_grow_stop_begin: ?*const fn (ctx: *anyopaque, mem: *MemoryInst) ?*anyopaque = null,
+    on_grow_stop_end: ?*const fn (ctx: *anyopaque, mem: *MemoryInst, token: *anyopaque) void = null,
 
     pub fn pages(self: *const MemoryInst) u32 {
         return @intCast(self.bytes().len / types.PAGE_SIZE);
@@ -284,7 +296,7 @@ pub const TagInst = struct {
 };
 
 pub const ElemSegmentInst = struct {
-    elems: []const ValueSlot,
+    elems: []ValueSlot,
     dropped: bool,
 };
 
@@ -352,6 +364,42 @@ fn gcObjectFromRef(reference: *js_value.WasmGcRef) *GcObject {
     return @ptrCast(@alignCast(reference.context));
 }
 
+fn traceExceptionLocked(
+    exception: *js_value.WasmException,
+    visitor: *anyopaque,
+    mark_value: js_value.WasmGcMarkValueFn,
+    worklist: *?*GcObject,
+    epoch: u64,
+) void {
+    if (exception.host_trace_epoch == epoch) return;
+    exception.host_trace_epoch = epoch;
+    if (exception.wrapper.load(.acquire)) |wrapper| mark_value(visitor, js_value.Value.obj(wrapper));
+    if (exception.is_js_exception) mark_value(visitor, exception.js_exception);
+    for (exception.externrefs) |child| mark_value(visitor, child);
+    for (exception.payload) |payload| switch (payload) {
+        .externref, .hostref => |child| mark_value(visitor, child),
+        .exnref => |nested| if (nested) |nex|
+            traceExceptionLocked(nex, visitor, mark_value, worklist, epoch),
+        .gcref => |child_ref| if (child_ref) |child_header| {
+            const child = gcObjectFromRef(child_header);
+            if (child.host_trace_epoch != epoch) {
+                child.host_trace_epoch = epoch;
+                child.host_trace_next = worklist.*;
+                worklist.* = child;
+            }
+        },
+        .externalized_gcref => |child_header| {
+            const child = gcObjectFromRef(child_header);
+            if (child.host_trace_epoch != epoch) {
+                child.host_trace_epoch = epoch;
+                child.host_trace_next = worklist.*;
+                worklist.* = child;
+            }
+        },
+        .numeric, .vector, .funcref, .i31ref, .externalized_i31 => {},
+    };
+}
+
 /// Walks arbitrary-depth aggregate graphs without allocating or recursing.
 /// A dedicated trace lock protects the intrusive scratch links; field reads
 /// still use each owning instance's mutation lock.
@@ -380,7 +428,7 @@ fn traceGcReference(
         for (object.fields) |slot| switch (slot) {
             .externref, .hostref => |child| mark_value(visitor, child),
             .exnref => |exception| if (exception) |ex|
-                for (ex.externrefs) |child| mark_value(visitor, child),
+                traceExceptionLocked(ex, visitor, mark_value, &worklist, epoch),
             .gcref => |child_ref| if (child_ref) |child_header| {
                 const child = gcObjectFromRef(child_header);
                 if (child.host_trace_epoch != epoch) {
@@ -417,6 +465,40 @@ fn rewriteExceptionValues(
     for (@constCast(exception.externrefs)) |*root| rewrite_value(visitor, root);
 }
 
+fn relocateExceptionLocked(
+    exception: *js_value.WasmException,
+    visitor: *anyopaque,
+    rewrite_value: js_value.WasmGcRewriteValueFn,
+    worklist: *?*GcObject,
+    epoch: u64,
+) void {
+    if (exception.host_trace_epoch == epoch) return;
+    exception.host_trace_epoch = epoch;
+    rewriteExceptionValues(exception, visitor, rewrite_value);
+    for (@constCast(exception.payload)) |*payload| switch (payload.*) {
+        .externref, .hostref => |*child| rewrite_value(visitor, child),
+        .exnref => |nested| if (nested) |nex|
+            relocateExceptionLocked(nex, visitor, rewrite_value, worklist, epoch),
+        .gcref => |child_ref| if (child_ref) |child_header| {
+            const child = gcObjectFromRef(child_header);
+            if (child.host_trace_epoch != epoch) {
+                child.host_trace_epoch = epoch;
+                child.host_trace_next = worklist.*;
+                worklist.* = child;
+            }
+        },
+        .externalized_gcref => |child_header| {
+            const child = gcObjectFromRef(child_header);
+            if (child.host_trace_epoch != epoch) {
+                child.host_trace_epoch = epoch;
+                child.host_trace_next = worklist.*;
+                worklist.* = child;
+            }
+        },
+        .numeric, .vector, .funcref, .i31ref, .externalized_i31 => {},
+    };
+}
+
 /// Mutating companion to `traceGcReference`. Runtime aggregate identities and
 /// gcref links remain native-stable; only nested JavaScript Values rewrite.
 fn relocateGcReference(
@@ -439,9 +521,11 @@ fn relocateGcReference(
     while (worklist) |object| {
         worklist = object.host_trace_next;
         object.host_trace_next = null;
+        if (object.storage_kind != .slots) continue;
         for (object.fields) |*slot| switch (slot.*) {
             .externref, .hostref => |*child| rewrite_value(visitor, child),
-            .exnref => |exception| if (exception) |ex| rewriteExceptionValues(ex, visitor, rewrite_value),
+            .exnref => |exception| if (exception) |ex|
+                relocateExceptionLocked(ex, visitor, rewrite_value, &worklist, epoch),
             .gcref => |child_ref| if (child_ref) |child_header| {
                 const child = gcObjectFromRef(child_header);
                 if (child.host_trace_epoch != epoch) {
@@ -469,6 +553,8 @@ pub fn traceGcRootSlot(slot: ValueSlot, visitor: *anyopaque, mark_value: js_valu
         .externref, .hostref => |root| mark_value(visitor, root),
         .exnref => |exception| if (exception) |ex| {
             if (ex.wrapper.load(.acquire)) |wrapper| mark_value(visitor, js_value.Value.obj(wrapper));
+            if (ex.is_js_exception) mark_value(visitor, ex.js_exception);
+            for (ex.externrefs) |child| mark_value(visitor, child);
             for (ex.payload) |payload| traceGcRootSlot(payload, visitor, mark_value);
         },
         .externalized_gcref => |root| root.trace(root, visitor, mark_value),
@@ -509,6 +595,10 @@ pub fn traceInstanceGcRoots(raw: *anyopaque, visitor: *anyopaque, mark_value: js
             traceGcRootSlot(slot, visitor, mark_value);
         }
     }
+    for (inst.elem_segments) |segment| {
+        if (segment.dropped) continue;
+        for (segment.elems) |slot| traceGcRootSlot(slot, visitor, mark_value);
+    }
 }
 
 pub fn relocateInstanceGcRoots(raw: *anyopaque, visitor: *anyopaque, rewrite_value: js_value.WasmGcRewriteValueFn) void {
@@ -516,6 +606,10 @@ pub fn relocateInstanceGcRoots(raw: *anyopaque, visitor: *anyopaque, rewrite_val
     for (inst.globals) |global| relocateGcRootSlot(&global.value, visitor, rewrite_value);
     for (inst.tables) |table|
         for (table.elems) |*slot| relocateGcRootSlot(slot, visitor, rewrite_value);
+    for (inst.elem_segments) |*segment| {
+        if (segment.dropped) continue;
+        for (segment.elems) |*slot| relocateGcRootSlot(slot, visitor, rewrite_value);
+    }
 }
 
 const GcRootRegistration = struct {
@@ -590,6 +684,9 @@ pub const Instance = struct {
     native_observability_publisher: ?baseline.observability.Publisher = null,
     native_baseline: ?*baseline.Store = null,
     native_baseline_lock: std.atomic.Mutex = .unlocked,
+    /// Per-instance dummy backing for non-numeric globals in the native
+    /// baseline global pointer table (avoids shared process-global mutable state).
+    native_dummy_global_slot: u128 align(16) = 0,
 
     pub fn nativeBaselineStats(self: *Instance) baseline.Stats {
         while (!self.native_baseline_lock.tryLock()) std.atomic.spinLoopHint();
@@ -632,7 +729,7 @@ pub const Instance = struct {
                 ptrs[i] = switch (g.value) {
                     .numeric => @ptrCast(&g.value.numeric),
                     .vector => @ptrCast(&g.value.vector),
-                    else => @ptrCast(&native_dummy_global_slot),
+                    else => @ptrCast(&self.native_dummy_global_slot),
                 };
             }
             break :blk ptrs;
@@ -644,8 +741,6 @@ pub const Instance = struct {
         return store;
     }
 };
-
-var native_dummy_global_slot: u128 align(16) = 0;
 
 fn moduleHasGcTypes(mod: *const types.Module) bool {
     for (mod.types) |defined| {
@@ -982,10 +1077,23 @@ fn collectGcAggregatesQuiescentUsing(
     while (registration) |active| : (registration = active.next) {
         for (active.roots.stack) |slot| try markGcSlot(inst, slot, epoch, &worklist, &exception_worklist, &exception_seen);
         for (active.roots.locals) |slot| try markGcSlot(inst, slot, epoch, &worklist, &exception_worklist, &exception_seen);
+        for (active.roots.exceptions) |exception|
+            try markGcSlot(inst, .{ .exnref = exception }, epoch, &worklist, &exception_worklist, &exception_seen);
     }
     for (inst.globals) |global| try markGcSlot(inst, global.value, epoch, &worklist, &exception_worklist, &exception_seen);
-    for (inst.tables) |table| for (table.elems) |slot|
-        try markGcSlot(inst, slot, epoch, &worklist, &exception_worklist, &exception_seen);
+    for (inst.tables) |table| {
+        table.lockTable();
+        for (table.elems) |slot| markGcSlot(inst, slot, epoch, &worklist, &exception_worklist, &exception_seen) catch |err| {
+            table.unlockTable();
+            return err;
+        };
+        table.unlockTable();
+    }
+    for (inst.elem_segments) |segment| {
+        if (segment.dropped) continue;
+        for (segment.elems) |slot|
+            try markGcSlot(inst, slot, epoch, &worklist, &exception_worklist, &exception_seen);
+    }
     var exception_raw = inst.exception_head.load(.acquire);
     while (exception_raw != 0) {
         const exception: *js_value.WasmException = @ptrFromInt(exception_raw);
@@ -1107,12 +1215,58 @@ pub fn memoryGrow(mem: *MemoryInst, delta: u32) i32 {
 /// conversion is checked before mutation, and the host callback can still
 /// roll back a published candidate buffer atomically.
 pub fn memoryGrowAddressed(mem: *MemoryInst, delta: u64) ?u64 {
+    const grow_ctx: *anyopaque = mem.on_grow_ctx orelse @ptrCast(mem);
+    const host_limit: u64 = if (mem.address == .i64) MAX_HOST_MEMORY64_PAGES else types.MAX_PAGES;
+    const limit = @min(mem.limits.max orelse mem.address.maxMemoryPages(), host_limit);
+
+    // Pre-allocate host JS ArrayBuffer / SharedArrayBuffer wrappers BEFORE
+    // entering MutatorStop or acquiring `mem.grow_lock` so any GC triggered by
+    // host object allocation cannot deadlock with peer threads on `grow_lock`
+    // or the mutator-stop handshake.
+    const needs_host_prepare = !mem.isShared() or delta != 0;
+    const prepared = if (needs_host_prepare) blk: {
+        if (mem.on_grow_prepare) |prepare| {
+            if (delta != 0) {
+                const approx_old: u64 = mem.pages();
+                if (approx_old >= limit or delta > limit - approx_old) return null;
+            }
+            break :blk prepare(grow_ctx, mem) orelse return null;
+        }
+        break :blk null;
+    } else null;
+    defer if (prepared) |p| {
+        const finish = mem.on_grow_finish orelse unreachable;
+        finish(grow_ctx, mem, p);
+    };
+
+    // Coordinate unshared memory relocation AND `grow(0)` ArrayBuffer detach
+    // with peer mutators OUTSIDE `mem.grow_lock` so a peer blocked on
+    // `grow_lock` cannot deadlock the mutator-stop handshake.
+    const stop_token = if (!mem.isShared())
+        if (mem.on_grow_stop_begin) |begin| begin(grow_ctx, mem) else null
+    else
+        null;
+    defer if (stop_token) |tok| {
+        const end = mem.on_grow_stop_end orelse unreachable;
+        end(grow_ctx, mem, tok);
+    };
+
     while (!mem.grow_lock.tryLock()) std.atomic.spinLoopHint();
     defer mem.grow_lock.unlock();
     const old_pages: u64 = mem.pages();
-    if (delta == 0) return old_pages;
-    const host_limit: u64 = if (mem.address == .i64) MAX_HOST_MEMORY64_PAGES else types.MAX_PAGES;
-    const limit = @min(mem.limits.max orelse mem.address.maxMemoryPages(), host_limit);
+    if (delta == 0) {
+        // Wasm JS API §4.4.4 requires `grow(0)` on an unshared memory to still
+        // detach the existing ArrayBuffer and create a fresh one.
+        if (mem.shared_storage == null) {
+            if (prepared) |p| {
+                const commit = mem.on_grow_commit orelse unreachable;
+                if (!commit(grow_ctx, mem, p, mem.local_bytes)) return null;
+            } else if (mem.on_grow) |cb| {
+                if (!cb(grow_ctx, mem)) return null;
+            }
+        }
+        return old_pages;
+    }
     if (old_pages >= limit or delta > limit - old_pages) return null;
     const new_pages = old_pages + delta;
     const new_len_u64 = std.math.mul(u64, new_pages, types.PAGE_SIZE) catch return null;
@@ -1121,27 +1275,37 @@ pub fn memoryGrowAddressed(mem: *MemoryInst, delta: u64) ?u64 {
     if (mem.shared_storage) |storage| {
         const delta_len_u64 = std.math.mul(u64, delta, types.PAGE_SIZE) catch return null;
         if (delta_len_u64 > std.math.maxInt(usize)) return null;
-        const old_len = storage.growBy(@intCast(delta_len_u64)) catch return null;
-        std.debug.assert(old_len / types.PAGE_SIZE == old_pages);
-        if (mem.on_grow) |cb| {
+        const delta_len: usize = @intCast(delta_len_u64);
+        const old_len = storage.growBy(delta_len) catch return null;
+        const actual_old_pages: u64 = old_len / types.PAGE_SIZE;
+        if (prepared) |p| {
+            const commit = mem.on_grow_commit orelse unreachable;
+            if (!commit(grow_ctx, mem, p, storage.slice()[0 .. old_len + delta_len])) {
+                _ = storage.rollbackGrow(old_len + delta_len, old_len);
+                return null;
+            }
+        } else if (mem.on_grow) |cb| {
             // The shared slab never moves. The hook only installs a new fixed
             // SharedArrayBuffer view; historical views remain valid and keep
-            // their old lengths.
-            if (!cb(mem.on_grow_ctx orelse @ptrCast(mem), mem)) {
-                std.debug.assert(storage.rollbackGrow(new_len, old_len));
+            // their old lengths. A concurrent worker sharing the same
+            // SharedBufferStorage may already have extended past our growth,
+            // so rollback is best-effort and must never panic or shrink a
+            // peer's published growth.
+            if (!cb(grow_ctx, mem)) {
+                _ = storage.rollbackGrow(old_len + delta_len, old_len);
                 return null;
             }
         }
-        mem.limits.min = new_pages;
-        return old_pages;
+        mem.limits.min = @max(mem.limits.min, actual_old_pages + delta);
+        return actual_old_pages;
     }
-    if (mem.on_grow) |cb| {
+    if (prepared != null or mem.on_grow != null) {
         // Host-observed grow: `realloc` may release the old bytes before the
         // hook could observe the grown buffer, so allocate fresh, publish the
         // new bytes, run the hook, and only then free the old slab.
         const fresh = mem.gpa.alloc(u8, new_len) catch return null;
         const relocation_token = if (mem.on_relocate_lock) |lock|
-            lock(mem.on_grow_ctx orelse @ptrCast(mem), mem) orelse {
+            lock(grow_ctx, mem) orelse {
                 mem.gpa.free(fresh);
                 return null;
             }
@@ -1150,12 +1314,16 @@ pub fn memoryGrowAddressed(mem: *MemoryInst, delta: u64) ?u64 {
         @memcpy(fresh[0..mem.local_bytes.len], mem.local_bytes);
         if (relocation_token) |token| {
             const unlock = mem.on_relocate_unlock orelse unreachable;
-            unlock(mem.on_grow_ctx orelse @ptrCast(mem), mem, token);
+            unlock(grow_ctx, mem, token);
         }
         @memset(fresh[mem.local_bytes.len..], 0);
         const old = mem.local_bytes;
         mem.local_bytes = fresh;
-        if (!cb(mem.on_grow_ctx orelse @ptrCast(mem), mem)) {
+        const ok = if (prepared) |p|
+            (mem.on_grow_commit orelse unreachable)(grow_ctx, mem, p, fresh)
+        else
+            (mem.on_grow orelse unreachable)(grow_ctx, mem);
+        if (!ok) {
             mem.local_bytes = old;
             mem.gpa.free(fresh);
             return null;
@@ -1297,6 +1465,7 @@ fn publishGlobalValue(global: *GlobalInst, slot: ValueSlot) void {
 }
 
 pub fn setGlobalValue(global: *GlobalInst, slot: ValueSlot) void {
+    publishSlotException(slot);
     global.value = slot;
     publishGlobalValue(global, slot);
 }
@@ -1982,10 +2151,15 @@ const WasmCallStackFallback = struct {
 const NativeCheckpointBridge = struct {
     hooks: RootHooks,
     roots: *js_value.WasmExecutionRoots,
+    exec_bridge: *const NativeExecBridge = undefined,
+    ctx: *baseline.RuntimeContext = undefined,
 
     fn invoke(raw: ?*anyopaque) callconv(.c) u32 {
         const self: *NativeCheckpointBridge = @ptrCast(@alignCast(raw.?));
         self.hooks.checkpoint(self.hooks.ctx, self.roots);
+        // A peer thread may have grown and relocated an unshared memory while
+        // this thread was stopped at the checkpoint safepoint.
+        self.exec_bridge.refreshMems(self.ctx);
         if (self.hooks.wait_interrupted) |interrupted| {
             if (interrupted(self.hooks.ctx)) return 1;
         }
@@ -2140,6 +2314,9 @@ const NativeExecBridge = struct {
             agent.waitInterruptible(storage, @intCast(ea), i64, @bitCast(expected), timeout_ns, interrupt)
         else
             agent.waitInterruptible(storage, @intCast(ea), i32, @bitCast(@as(u32, @truncate(expected))), timeout_ns, interrupt);
+        // Refresh cached memory slices in case another thread grew and
+        // reallocated an unshared memory while this thread was blocked.
+        self.refreshMems(ctx);
         return switch (outcome) {
             .ok => 0,
             .not_equal => 1,
@@ -2532,6 +2709,10 @@ fn tryRunNativeBaseline(
         .call_indirect_v128_fn = NativeExecBridge.runtimeCallIndirectV128,
         .resolve_indirect_v128_fn = NativeExecBridge.runtimeResolveIndirectV128,
     };
+    if (entered_hooks) {
+        bridge.exec_bridge = &exec_bridge;
+        bridge.ctx = &ctx;
+    }
 
     const raw_trap = compiled.entry(&ctx, frame_ptr);
     const trap: baseline.TrapCode = @enumFromInt(raw_trap);
@@ -2795,30 +2976,34 @@ fn gcObjectFromSlot(s: *State, slot: WasmSlot) ExecError!*GcObject {
 }
 
 fn gcReferenceMatches(inst: ?*const Instance, slot: WasmSlot, target: types.RefType) bool {
+    return gcReferenceMatchesModule(if (inst) |instance| instance.module else null, slot, target);
+}
+
+fn gcReferenceMatchesModule(target_mod: ?*const types.Module, slot: WasmSlot, target: types.RefType) bool {
     if (slotIsNull(slot)) return target.nullable;
     return switch (slot) {
         .funcref => |raw| blk: {
             const function: *const FuncInst = @ptrCast(@alignCast(raw.?));
             if (target.heap.concreteIndex()) |target_idx| {
-                const target_inst = inst orelse break :blk false;
+                const mod = target_mod orelse break :blk false;
                 break :blk switch (function.*) {
                     .defined => |defined| {
                         const actual_idx = defined.inst.module.funcs[defined.idx];
-                        if (defined.inst.module == target_inst.module and actual_idx == target_idx) break :blk true;
+                        if (defined.inst.module == mod and actual_idx == target_idx) break :blk true;
                         break :blk validate.heapTypeMatchesAcross(
                             defined.inst.module,
                             types.HeapType.concrete(actual_idx),
-                            target_inst.module,
+                            mod,
                             target.heap,
                         );
                     },
                     .imported => |imported| if (imported.nominal_type_owner) |actual_mod| {
                         const actual_idx = imported.nominal_type_index orelse break :blk false;
-                        if (actual_mod == target_inst.module and actual_idx == target_idx) break :blk true;
+                        if (actual_mod == mod and actual_idx == target_idx) break :blk true;
                         break :blk validate.heapTypeMatchesAcross(
                             actual_mod,
                             .concrete(actual_idx),
-                            target_inst.module,
+                            mod,
                             target.heap,
                         );
                     } else false,
@@ -2833,13 +3018,13 @@ fn gcReferenceMatches(inst: ?*const Instance, slot: WasmSlot, target: types.RefT
         .gcref => |raw| blk: {
             const object = gcObjectFromRef(raw.?);
             if (target.heap.concreteIndex()) |target_idx| {
-                const target_inst = inst orelse break :blk false;
-                if (object.owner.module == target_inst.module and object.type_index == target_idx)
+                const mod = target_mod orelse break :blk false;
+                if (object.owner.module == mod and object.type_index == target_idx)
                     break :blk true;
                 break :blk validate.heapTypeMatchesAcross(
                     object.owner.module,
                     types.HeapType.concrete(object.type_index),
-                    target_inst.module,
+                    mod,
                     target.heap,
                 );
             }
@@ -2855,6 +3040,11 @@ fn gcReferenceMatches(inst: ?*const Instance, slot: WasmSlot, target: types.RefT
 pub fn gcReferenceSlotMatches(inst: ?*const Instance, slot: WasmSlot, val_type: types.ValType) bool {
     const target = val_type.refType() orelse return false;
     return gcReferenceMatches(inst, slot, target);
+}
+
+pub fn gcReferenceSlotMatchesModule(target_mod: ?*const types.Module, slot: WasmSlot, val_type: types.ValType) bool {
+    const target = val_type.refType() orelse return false;
+    return gcReferenceMatchesModule(target_mod, slot, target);
 }
 
 fn normalizePackedField(storage: types.StorageType, slot: WasmSlot) WasmSlot {
@@ -2927,6 +3117,9 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
             } else for (structure.fields, fields) |field, *slot|
                 slot.* = zeroSlotIn(inst.module, field.storage.unpacked());
             const object = try createGcAggregateOwned(inst, type_index, .struct_, fields);
+            if (op == .struct_new) {
+                for (object.fields) |slot| publishSlotException(slot);
+            }
             try pushSlot(s, .{ .gcref = gcObjectRef(object) });
         },
         .struct_get, .struct_get_s, .struct_get_u => {
@@ -2947,6 +3140,7 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
             const value = popSlot(s);
             const object = try gcObjectFromSlot(s, popSlot(s));
             const field = inst.module.types[immediate.type_index].subtype.composite.struct_.fields[immediate.field_index];
+            publishSlotException(value);
             object.lockFields();
             defer object.unlockFields();
             object.fields[immediate.field_index] = normalizePackedField(field.storage, value);
@@ -3009,7 +3203,13 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
                             zeroSlotIn(inst.module, array_type.field.storage.unpacked());
                         @memset(fields, initial);
                     }
-                    break :blk try createGcAggregateOwned(inst, immediate.first, .array, fields);
+                    const created = try createGcAggregateOwned(inst, immediate.first, .array, fields);
+                    if (op == .array_new_fixed) {
+                        for (created.fields) |slot| publishSlotException(slot);
+                    } else if (op == .array_new and created.fields.len > 0) {
+                        publishSlotException(created.fields[0]);
+                    }
+                    break :blk created;
                 },
             };
             try pushSlot(s, .{ .gcref = gcObjectRef(object) });
@@ -3059,6 +3259,7 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
                 const fields = try inst.gpa.alloc(ValueSlot, count);
                 errdefer inst.gpa.free(fields);
                 @memcpy(fields, elems[range.start..range.end]);
+                for (fields) |slot| publishSlotException(slot);
                 const object = try createGcAggregateOwned(inst, immediate.first, .array, fields);
                 try pushSlot(s, .{ .gcref = gcObjectRef(object) });
             }
@@ -3109,6 +3310,7 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
             switch (object.storage_kind) {
                 .slots => {
                     const storage = inst.module.types[instr.imm.gc_type.type_index].subtype.composite.array.field.storage;
+                    publishSlotException(value);
                     object.fields[index] = normalizePackedField(storage, value);
                 },
                 .packed_i8 => object.packed_i8[index] = @truncate(value.numericBits()),
@@ -3130,6 +3332,7 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
             switch (object.storage_kind) {
                 .slots => {
                     const storage = inst.module.types[instr.imm.gc_type.type_index].subtype.composite.array.field.storage;
+                    if (range.start < range.end) publishSlotException(value);
                     @memset(object.fields[range.start..range.end], normalizePackedField(storage, value));
                 },
                 .packed_i8 => @memset(object.packed_i8[range.start..range.end], @truncate(value.numericBits())),
@@ -3207,6 +3410,7 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
                 const segment = &inst.elem_segments[immediate.second];
                 const elems = if (segment.dropped) &.{} else segment.elems;
                 const source_range = checkedRange(source, count, elems.len) orelse return s.trap("out of bounds array initialization");
+                for (elems[source_range.start..source_range.end]) |slot| publishSlotException(slot);
                 @memcpy(destination.fields[destination_range.start..destination_range.end], elems[source_range.start..source_range.end]);
             }
         },
@@ -4028,44 +4232,78 @@ fn q15MulRoundSaturate(left: u128, right: u128) u128 {
 }
 
 fn relaxedDotI16x8(left: u128, right: u128) u128 {
+    // WebAssembly Relaxed SIMD permits either signed i8*i8 pairwise dot
+    // (AArch64 NEON) or SSSE3 `pmaddubsw(right_u8, left_i8)` with saturating
+    // i16 pairwise sums (x86-64 baseline/optimizer). Match the host native
+    // tier so differential tests stay bit-exact across all tiers.
     const a: [16]i8 = @bitCast(left);
-    const b: [16]i8 = @bitCast(right);
     var result: [8]i16 = undefined;
-    for (0..8) |lane| {
-        const first = @as(i16, a[lane * 2]) * @as(i16, b[lane * 2]);
-        const second = @as(i16, a[lane * 2 + 1]) * @as(i16, b[lane * 2 + 1]);
-        result[lane] = first +% second;
+    if (@import("builtin").cpu.arch == .x86_64) {
+        const b: [16]u8 = @bitCast(right);
+        for (0..8) |lane| {
+            const sum: i32 = @as(i32, a[lane * 2]) * @as(i32, b[lane * 2]) +
+                @as(i32, a[lane * 2 + 1]) * @as(i32, b[lane * 2 + 1]);
+            result[lane] = @intCast(std.math.clamp(sum, std.math.minInt(i16), std.math.maxInt(i16)));
+        }
+    } else {
+        const b: [16]i8 = @bitCast(right);
+        for (0..8) |lane| {
+            const first = @as(i16, a[lane * 2]) * @as(i16, b[lane * 2]);
+            const second = @as(i16, a[lane * 2 + 1]) * @as(i16, b[lane * 2 + 1]);
+            result[lane] = first +% second;
+        }
     }
     return @bitCast(result);
 }
 
 fn relaxedDotAddI32x4(left: u128, right: u128, addend: u128) u128 {
-    const a: [16]i8 = @bitCast(left);
-    const b: [16]i8 = @bitCast(right);
     const c: [4]i32 = @bitCast(addend);
     var result: [4]i32 = undefined;
-    for (0..4) |lane| {
-        var sum = c[lane];
-        for (0..4) |part|
-            sum +%= @as(i32, a[lane * 4 + part]) * @as(i32, b[lane * 4 + part]);
-        result[lane] = sum;
+    if (@import("builtin").cpu.arch == .x86_64) {
+        const pairs: [8]i16 = @bitCast(relaxedDotI16x8(left, right));
+        for (0..4) |lane| {
+            result[lane] = c[lane] +% @as(i32, pairs[lane * 2]) +% @as(i32, pairs[lane * 2 + 1]);
+        }
+    } else {
+        const a: [16]i8 = @bitCast(left);
+        const b: [16]i8 = @bitCast(right);
+        for (0..4) |lane| {
+            var sum = c[lane];
+            for (0..4) |part|
+                sum +%= @as(i32, a[lane * 4 + part]) * @as(i32, b[lane * 4 + part]);
+            result[lane] = sum;
+        }
     }
     return @bitCast(result);
 }
 
 fn relaxedMulAdd(comptime width: u8, left: u128, right: u128, addend: u128, negate: bool) u128 {
+    // WebAssembly Relaxed SIMD permits either fused FMA (single rounding, used
+    // by AArch64 NEON FMLA/FMLS) or unfused mul+add/sub (double rounding, used
+    // by x86-64 SSE2 mulps/mulpd + addps/subps). Match the host native tier so
+    // differential checks remain bit-exact across interpreter, baseline, and
+    // optimizing tiers on every architecture.
+    const use_unfused = @import("builtin").cpu.arch == .x86_64;
     var result: u128 = 0;
     for (0..128 / width) |lane| {
         if (width == 32) {
             const a = f32Lane(left, @intCast(lane));
             const b = f32Lane(right, @intCast(lane));
             const c = f32Lane(addend, @intCast(lane));
-            result = replaceF32Lane(result, @intCast(lane), @mulAdd(f32, if (negate) -a else a, b, c));
+            const val: f32 = if (use_unfused)
+                (if (negate) c - (a * b) else (a * b) + c)
+            else
+                @mulAdd(f32, if (negate) -a else a, b, c);
+            result = replaceF32Lane(result, @intCast(lane), val);
         } else {
             const a = f64Lane(left, @intCast(lane));
             const b = f64Lane(right, @intCast(lane));
             const c = f64Lane(addend, @intCast(lane));
-            result = replaceF64Lane(result, @intCast(lane), @mulAdd(f64, if (negate) -a else a, b, c));
+            const val: f64 = if (use_unfused)
+                (if (negate) c - (a * b) else (a * b) + c)
+            else
+                @mulAdd(f64, if (negate) -a else a, b, c);
+            result = replaceF64Lane(result, @intCast(lane), val);
         }
     }
     return result;
@@ -4523,8 +4761,15 @@ fn branchTo(s: *State, depth: u32) bool {
     return popped_frame;
 }
 
+fn publishSlotException(slot: WasmSlot) void {
+    if (slot == .exnref) {
+        if (slot.exnref) |exception| publishStoredException(exception);
+    }
+}
+
 fn publishStoredException(exception: *js_value.WasmException) void {
     if (exception.published) return;
+    exception.published = true;
     const owner: *Instance = @ptrCast(@alignCast(exception.owner));
     var head = owner.exception_head.load(.acquire);
     while (true) {
@@ -4533,7 +4778,9 @@ fn publishStoredException(exception: *js_value.WasmException) void {
             head = observed;
         } else break;
     }
-    exception.published = true;
+    // Recursively publish any nested `exnref` payloads so `finalizeExceptions`
+    // cannot free inner exceptions reachable through this escaped outer one.
+    for (exception.payload) |slot| publishSlotException(slot);
 }
 
 /// Exception root order is not observable. Sorting exact Value encodings gives
@@ -5428,6 +5675,7 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                     mem0 = ExecMem0.init(inst);
                 } else {
                     pc = fr.pc;
+                    mem0 = ExecMem0.init(inst);
                 }
             },
             .br_if => {
@@ -5443,6 +5691,7 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                         mem0 = ExecMem0.init(inst);
                     } else {
                         pc = fr.pc;
+                        mem0 = ExecMem0.init(inst);
                     }
                 }
             },
@@ -5460,6 +5709,7 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                         mem0 = ExecMem0.init(inst);
                     } else {
                         pc = fr.pc;
+                        mem0 = ExecMem0.init(inst);
                     }
                 } else {
                     try pushSlot(s, reference);
@@ -5480,6 +5730,7 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                         mem0 = ExecMem0.init(inst);
                     } else {
                         pc = fr.pc;
+                        mem0 = ExecMem0.init(inst);
                     }
                 }
             },
@@ -5497,6 +5748,7 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                     mem0 = ExecMem0.init(inst);
                 } else {
                     pc = fr.pc;
+                    mem0 = ExecMem0.init(inst);
                 }
             },
             .return_ => {
@@ -5633,6 +5885,7 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
             },
             .table_set => {
                 const slot = popSlot(s);
+                publishSlotException(slot);
                 const table = inst.tables[instr.imm.idx];
                 const index = popAddress(s, table.address);
                 if (table.host) |host| host.lock(host.ctx);
@@ -5653,6 +5906,7 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                 const table = inst.tables[instr.imm.idx];
                 const delta = popAddress(s, table.address);
                 const slot = popSlot(s);
+                publishSlotException(slot);
                 try pushAddressGrowResult(s, table.address, tableGrowObserved(table, delta, slot));
             },
             .table_size => {
@@ -5666,6 +5920,7 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                 const table = inst.tables[instr.imm.idx];
                 const count = popAddress(s, table.address);
                 const slot = popSlot(s);
+                publishSlotException(slot);
                 const start = popAddress(s, table.address);
                 if (table.host) |host| host.lock(host.ctx);
                 defer if (table.host) |host| host.unlock(host.ctx);
@@ -5844,6 +6099,7 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                     mem0 = ExecMem0.init(inst);
                 } else {
                     pc = fr.pc;
+                    mem0 = ExecMem0.init(inst);
                 }
             },
             .ref_eq => {
@@ -5862,7 +6118,13 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                 try pushSlot(s, reference);
             },
             .simd => try executeSimd(s, inst, instr),
-            .atomic => try executeAtomic(s, inst, instr),
+            .atomic => {
+                try executeAtomic(s, inst, instr);
+                // Blocking `memory.atomic.wait*` on a shared memory releases
+                // the mutator so a peer thread can grow and reallocate unshared
+                // `mem0`; refresh cached `mem0` base/len after atomic ops.
+                mem0 = ExecMem0.init(inst);
+            },
             .i32_eqz => {
                 const top = topNumericPtr(s);
                 top.* = @intFromBool(@as(u32, @truncate(top.*)) == 0);
@@ -9846,6 +10108,7 @@ test "wasm.exec GC array data element and overlapping copy operations" {
         typesSec(&.{ "\x5E\x7F\x01", "\x5E\x70\x01", ft("", I32) }) ++
         funcSec(&.{ 2, 2 }) ++
         sec(9, "\x01\x01\x00\x01\x00") ++
+        sec(12, "\x01") ++
         codeSec(&.{
             i32c(0) ++ i32c(1) ++ "\xFB\x09\x00\x00" ++ i32c(0) ++ "\xFB\x0B\x00",
             i32c(0) ++ i32c(1) ++ "\xFB\x0A\x01\x00\xFB\x0F",

@@ -135,13 +135,17 @@ inline fn bump(comptime field: []const u8) void {
 }
 
 pub inline fn recordMicrotaskEnqueue(thenable: bool) void {
-    if (!enabled.load(.monotonic)) return;
+    recordMicrotaskEnqueues(1, thenable);
+}
+
+pub inline fn recordMicrotaskEnqueues(count: usize, thenable: bool) void {
+    if (count == 0 or !enabled.load(.monotonic)) return;
     const c = currentStripe();
-    _ = c.microtask_enqueues.fetchAdd(1, .monotonic);
+    _ = c.microtask_enqueues.fetchAdd(@intCast(count), .monotonic);
     if (thenable) {
-        _ = c.thenable_jobs_enqueued.fetchAdd(1, .monotonic);
+        _ = c.thenable_jobs_enqueued.fetchAdd(@intCast(count), .monotonic);
     } else {
-        _ = c.reaction_jobs_enqueued.fetchAdd(1, .monotonic);
+        _ = c.reaction_jobs_enqueued.fetchAdd(@intCast(count), .monotonic);
     }
 }
 

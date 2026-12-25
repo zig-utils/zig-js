@@ -49,7 +49,42 @@ const fetch_headers = @import("fetch_headers.zig");
 // case-insensitive because builtin.mode is an enum tag whose spelling is a
 // compiler detail rather than an engine semantic.
 const debug_build = std.ascii.eqlIgnoreCase(@tagName(builtin.mode), "debug");
-const wasm_api = @import("wasm/api.zig");
+const engine_options = @import("engine_options");
+const wasm_api = if (engine_options.enable_wasm) @import("wasm/api.zig") else struct {
+    pub const StreamingCompilerStatus = enum(c_uint) {
+        ok = 0,
+        invalid_handle = 1,
+        foreign_vm = 2,
+        invalid_bytes = 3,
+        out_of_memory = 4,
+        overflow = 5,
+        buffer_too_small = 6,
+        invalid_output = 7,
+    };
+
+    pub fn addStreamingCompilerBytes(_: ?*anyopaque, _: ?[*]const u8, _: usize) StreamingCompilerStatus {
+        return .invalid_handle;
+    }
+
+    pub fn createStreamingCompiler(_: *Context) ?*anyopaque {
+        return null;
+    }
+
+    pub fn finalizeStreamingCompiler(
+        _: *Context,
+        _: ?*anyopaque,
+        _: ?[*]u8,
+        _: usize,
+        output_len: ?*usize,
+    ) StreamingCompilerStatus {
+        if (output_len) |len| len.* = 0;
+        return .invalid_handle;
+    }
+
+    pub fn releaseStreamingCompiler(_: *Context, _: ?*anyopaque) StreamingCompilerStatus {
+        return .invalid_handle;
+    }
+};
 const parser_mod = @import("parser.zig");
 const private_encoded_value = @import("private_abi/encoded_value.zig");
 const private_jstype = @import("private_abi/jstype.zig");
@@ -1553,6 +1588,12 @@ const CContextGroup = struct {
     /// an already-expired shell timer notification. The running interpreter
     /// consumes it once and publishes the ordinary VM termination request.
     need_shell_timeout_check: std.atomic.Value(bool) = .init(false),
+    /// Cross-thread debugger break notification counter (`VMTraps::NeedDebuggerBreak`).
+    /// Incremented atomically only while at least one realm has an enabled debugger
+    /// hook, so `JSC__VM__notifyNeedDebuggerBreak` never touches `contexts` or
+    /// `CInspectorState` across threads.
+    debugger_hook_count: std.atomic.Value(usize) = .init(0),
+    debugger_break_epoch: std.atomic.Value(u64) = .init(0),
 
     fn retain(self: *CContextGroup) bool {
         var current = self.ref_count.load(.monotonic);
@@ -2474,7 +2515,6 @@ const PrivateAbortSignal = struct {
     native: *value.AbortSignalNativeState,
     context: *Context,
     group: *CContextGroup,
-    object: *Object,
     root: Context.PrivateStrongRoot,
     listeners: std.ArrayListUnmanaged(PrivateAbortListener) = .empty,
     external_refs: u32 = 0,
@@ -2483,6 +2523,10 @@ const PrivateAbortSignal = struct {
     common_reason: PrivateCommonAbortReason = .none,
     rooted: bool = false,
     alive: bool = true,
+
+    inline fn liveObject(self: *const PrivateAbortSignal) *Object {
+        return self.root.value.asObj();
+    }
 };
 
 const PrivateMarkedArgumentBuffer = struct {
@@ -2554,6 +2598,8 @@ const CInspectorState = struct {
     next_remote_object_id: u64 = 1,
     callback_depth: usize = 0,
     operation_depth: usize = 0,
+    debugger_hook_active: bool = false,
+    last_debugger_break_epoch: u64 = 0,
     detached_resume_pending: bool = false,
     pause_wait_ctx: ?*anyopaque = null,
     pause_wait_hook: ?WorkerMod.InspectorPauseWaitHook = null,
@@ -3014,33 +3060,36 @@ fn attachClassToExistingObject(ctx: JSContextRef, c: *Context, obj: *Object, cla
     var machine = c.interpreter();
     c.pushActiveInterpreter(&machine) catch return false;
     defer c.popActiveInterpreter(&machine);
+    const obj_root = machine.pushTempRoot(Value.obj(obj)) catch return false;
+    defer machine.restoreTempRoots(obj_root);
 
     if ((class.definition.attributes & kJSClassAttributeNoAutomaticPrototype) != 0) {
-        installStaticFunctionChain(c, &machine, obj, class) catch return false;
+        installStaticFunctionChain(c, &machine, machine.tempRoot(obj_root, Value.obj(obj)).asObj(), class) catch return false;
     } else {
         const prototype = ensureClassPrototype(c, &machine, class) catch return false;
-        obj.setProtoAtomic(prototype);
+        machine.tempRoot(obj_root, Value.obj(obj)).asObj().setProtoAtomic(prototype);
     }
     if (!retainClass(class)) return false;
     const owner = c.createCApiObjectOwner(@ptrCast(class), finishClassObject) catch {
         releaseClass(class);
         return false;
     };
-    obj.spillPromiseData(c.arena()) catch {
+    machine.tempRoot(obj_root, Value.obj(obj)).asObj().spillPromiseData(c.arena()) catch {
         owner.finishOnce();
         return false;
     };
-    obj.spillTemporalData(c.arena()) catch {
+    machine.tempRoot(obj_root, Value.obj(obj)).asObj().spillTemporalData(c.arena()) catch {
         owner.finishOnce();
         return false;
     };
-    obj.private_data = data;
-    obj.private_data_tag = .host;
-    obj.setCApiObjectClass(c.arena(), owner, &c_api_class_hooks) catch {
+    const live_obj = machine.tempRoot(obj_root, Value.obj(obj)).asObj();
+    live_obj.private_data = data;
+    live_obj.private_data_tag = .host;
+    live_obj.setCApiObjectClass(c.arena(), owner, &c_api_class_hooks) catch {
         owner.finishOnce();
         return false;
     };
-    const object_ref: JSObjectRef = @ptrCast(boxPersistent(c, Value.obj(obj)) orelse {
+    const object_ref: JSObjectRef = @ptrCast(boxPersistent(c, machine.tempRoot(obj_root, Value.obj(obj))) orelse {
         owner.finishOnce();
         return false;
     });
@@ -3203,6 +3252,8 @@ fn callHasPropertyCallback(
     defer scope.leave();
     const property_name = try callbackPropertyName(key);
     defer JSStringRelease(property_name);
+    try protectCallbackRef(target.context, target.object_ref);
+    defer unprotectCallbackRef(target.context, target.object_ref);
     return callback(@ptrCast(target.context), target.object_ref, property_name);
 }
 
@@ -3216,6 +3267,8 @@ fn callGetPropertyCallback(
     defer scope.leave();
     const property_name = try callbackPropertyName(key);
     defer JSStringRelease(property_name);
+    try protectCallbackRef(target.context, target.object_ref);
+    defer unprotectCallbackRef(target.context, target.object_ref);
     var exception: JSValueRef = null;
     const result = callback(@ptrCast(target.context), target.object_ref, property_name, &exception);
     try applyCallbackException(machine, target.context, exception);
@@ -3239,6 +3292,10 @@ fn callSetPropertyCallback(
     defer JSStringRelease(property_name);
     var exception: JSValueRef = null;
     const value_ref = box(target.context, new_value) orelse return error.OutOfMemory;
+    try protectCallbackRef(target.context, target.object_ref);
+    defer unprotectCallbackRef(target.context, target.object_ref);
+    try protectCallbackRef(target.context, value_ref);
+    defer unprotectCallbackRef(target.context, value_ref);
     const handled = callback(
         @ptrCast(target.context),
         target.object_ref,
@@ -3359,6 +3416,8 @@ fn classDelete(
             defer scope.leave();
             const property_name = try callbackPropertyName(key);
             defer JSStringRelease(property_name);
+            try protectCallbackRef(target.context, target.object_ref);
+            defer unprotectCallbackRef(target.context, target.object_ref);
             var exception: JSValueRef = null;
             const handled = callback(
                 @ptrCast(target.context),
@@ -3412,6 +3471,8 @@ fn classOwnKeys(
         if (item.definition.get_property_names) |callback| {
             const scope = try HandleScope.enter(target.context);
             defer scope.leave();
+            try protectCallbackRef(target.context, target.object_ref);
+            defer unprotectCallbackRef(target.context, target.object_ref);
             callback(@ptrCast(target.context), target.object_ref, @ptrCast(&accumulator));
             if (accumulator.failed) return error.OutOfMemory;
         }
@@ -3572,6 +3633,10 @@ fn classHasInstance(
         defer scope.leave();
         var exception: JSValueRef = null;
         const candidate_ref = box(target.context, candidate) orelse return error.OutOfMemory;
+        try protectCallbackRef(target.context, target.object_ref);
+        defer unprotectCallbackRef(target.context, target.object_ref);
+        try protectCallbackRef(target.context, candidate_ref);
+        defer unprotectCallbackRef(target.context, candidate_ref);
         const result = callback(
             @ptrCast(target.context),
             target.object_ref,
@@ -3596,6 +3661,8 @@ fn classConvert(
         const callback = item.definition.convert_to_type orelse continue;
         const scope = try HandleScope.enter(target.context);
         defer scope.leave();
+        try protectCallbackRef(target.context, target.object_ref);
+        defer unprotectCallbackRef(target.context, target.object_ref);
         var exception: JSValueRef = null;
         const result = callback(
             @ptrCast(target.context),
@@ -4102,8 +4169,9 @@ fn privateCallWithAsyncContext(
         gc_mod.barrierValue(captured.context);
     }
     defer if (frame != null) {
-        context.private_async_context = previous;
-        gc_mod.barrierValue(previous);
+        const restored = machine.tempRoot(async_root_mark.?, previous);
+        context.private_async_context = restored;
+        gc_mod.barrierValue(restored);
         machine.restoreTempRoots(async_root_mark.?);
     };
     return machine.callValueWithThis(target, arguments, this_value);
@@ -4114,11 +4182,12 @@ export fn Bun__JSValue__call(
     callable_encoded: EncodedValue,
     this_encoded: EncodedValue,
     argument_count: usize,
-    argument_encodings: [*]const EncodedValue,
+    argument_encodings: [*c]const EncodedValue,
 ) callconv(.c) EncodedValue {
     const context = ctxForEvaluation(global) orelse return .empty;
     const group = privatePropertyBoundaryGroup(context) orelse return .empty;
     if (group.pending_exception != null) return .empty;
+    if (argument_count > 0 and argument_encodings == null) return .empty;
     const gc_saved = gc_mod.setActiveContext(context);
     defer gc_mod.restoreActiveContext(gc_saved);
     const sa_saved = strcell.setActiveArena(context.arena());
@@ -4135,14 +4204,42 @@ export fn Bun__JSValue__call(
         Value.obj(context.global_object)
     else
         privateValueFrom(global, this_encoded) orelse return .empty;
-    const arguments = context.arena().alloc(Value, argument_count) catch |err| {
+    var stack_args: [16]Value = undefined;
+    var heap_args: ?[]Value = null;
+    defer if (heap_args) |buf| gpa.free(buf);
+    const arguments: []Value = if (argument_count <= stack_args.len)
+        stack_args[0..argument_count]
+    else blk: {
+        const allocated = gpa.alloc(Value, argument_count) catch |err| {
+            privateSetPendingAbrupt(context, &machine, err);
+            return .empty;
+        };
+        heap_args = allocated;
+        break :blk allocated;
+    };
+    for (0..argument_count) |index| {
+        arguments[index] = privateValueFrom(global, argument_encodings[index]) orelse return .empty;
+    }
+    const root_mark = machine.pushTempRootSlice(&.{ callable, this_value }) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    for (argument_encodings[0..argument_count], arguments) |encoded, *argument| {
-        argument.* = privateValueFrom(global, encoded) orelse return .empty;
-    }
-    const result = privateCallWithAsyncContext(context, &machine, callable, this_value, arguments) catch |err| {
+    defer machine.restoreTempRoots(root_mark);
+    const args_root = machine.pushTempRootSlice(arguments) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    const rooted_args = if (machine.gc != null)
+        machine.gc_temp_roots.items[args_root .. args_root + argument_count]
+    else
+        arguments;
+    const result = privateCallWithAsyncContext(
+        context,
+        &machine,
+        machine.tempRoot(root_mark, callable),
+        machine.tempRoot(root_mark + 1, this_value),
+        rooted_args,
+    ) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
@@ -7108,8 +7205,10 @@ export fn Yarr__RegularExpression__matches(
     const input = (privateRegularExpressionInput(&string) catch return -1) orelse return -1;
     defer input.deinit();
     const found = privateRegularExpressionFind(expression, &input, 0) orelse return -1;
-    expression.last_match_length = @intCast(found.length);
-    return @intCast(found.position);
+    const pos = std.math.cast(i32, found.position) orelse return -1;
+    const len = std.math.cast(i32, found.length) orelse return -1;
+    expression.last_match_length = len;
+    return pos;
 }
 
 /// The pinned Zig declaration accidentally omits `string`; Bun's C++ and Rust
@@ -7125,14 +7224,27 @@ export fn Yarr__RegularExpression__searchRev(
 
     var start: usize = 0;
     var last: ?PrivateRegularExpressionMatch = null;
-    while (privateRegularExpressionFind(expression, &input, start)) |found| {
-        if (last == null or found.position + found.length > last.?.position + last.?.length)
-            last = found;
-        start = found.position + 1;
+    if (expression.sticky) {
+        // For sticky expressions, `privateRegularExpressionFind` checks only
+        // at `start`, so continue advancing across non-matching positions.
+        while (start <= input.units.len) : (start += 1) {
+            if (privateRegularExpressionFind(expression, &input, start)) |found| {
+                if (last == null or found.position + found.length > last.?.position + last.?.length)
+                    last = found;
+            }
+        }
+    } else {
+        while (privateRegularExpressionFind(expression, &input, start)) |found| {
+            if (last == null or found.position + found.length > last.?.position + last.?.length)
+                last = found;
+            start = found.position + 1;
+        }
     }
     const result = last orelse return -1;
-    expression.last_match_length = @intCast(result.length);
-    return @intCast(result.position);
+    const pos = std.math.cast(i32, result.position) orelse return -1;
+    const len = std.math.cast(i32, result.length) orelse return -1;
+    expression.last_match_length = len;
+    return pos;
 }
 
 export fn WTF__parseDouble(bytes: [*]const u8, length: usize, counted: *usize) callconv(.c) f64 {
@@ -7325,7 +7437,7 @@ export fn WTF__numberOfProcessorCores() callconv(.c) c_int {
 /// cache, so the release request is already satisfied when it reaches us.
 export fn WTF__releaseFastMallocFreeMemoryForThisThread() callconv(.c) void {}
 
-export fn Bun__writeHTTPDate(buffer: *[32]u8, length: usize, timestamp_ms: u64) callconv(.c) c_int {
+export fn Bun__writeHTTPDate(buffer: ?[*]u8, length: usize, timestamp_ms: u64) callconv(.c) c_int {
     if (timestamp_ms == 0) return 0;
     const seconds = timestamp_ms / 1000;
     const max_epoch_seconds: u64 = @intCast(privateES5DaysFromCivil(std.math.maxInt(std.time.epoch.Year), 12, 31) *
@@ -7343,16 +7455,20 @@ export fn Bun__writeHTTPDate(buffer: *[32]u8, length: usize, timestamp_ms: u64) 
         weekday_names[weekday],
         month_day.day_index + 1,
         month_names[@backingInt(month_day.month) - 1],
-        @as(u32, year_day.year) % 9999,
+        @as(u32, year_day.year) % 10000,
         day_seconds.getHoursIntoDay(),
         day_seconds.getMinutesIntoHour(),
         day_seconds.getSecondsIntoMinute(),
     }) catch return -1;
-    const writable = @min(length, buffer.len);
-    if (writable != 0) {
-        const copied = @min(rendered.len, writable - 1);
-        @memcpy(buffer[0..copied], rendered[0..copied]);
-        buffer[copied] = 0;
+    if (buffer) |dst| {
+        const writable = @min(length, 32);
+        if (writable != 0) {
+            const copied = @min(rendered.len, writable - 1);
+            @memcpy(dst[0..copied], rendered[0..copied]);
+            dst[copied] = 0;
+        }
+    } else if (length != 0) {
+        return -1;
     }
     return @intCast(rendered.len);
 }
@@ -7467,13 +7583,15 @@ export fn StringBuilder__ensureUnusedCapacity(raw: ?*anyopaque, additional: usiz
 
 export fn StringBuilder__appendLatin1(raw: ?*anyopaque, characters: [*c]const u8, len: usize) callconv(.c) void {
     const builder = privateStringBuilderFromOpaque(raw) orelse return;
-    if (characters == null and len != 0) return privateStringBuilderDidOverflow(builder);
+    if (len == 0) return;
+    if (characters == null) return privateStringBuilderDidOverflow(builder);
     privateStringBuilderAppendLatin1Slice(builder, characters[0..len]);
 }
 
 export fn StringBuilder__appendUtf16(raw: ?*anyopaque, characters: [*c]const u16, len: usize) callconv(.c) void {
     const builder = privateStringBuilderFromOpaque(raw) orelse return;
-    if (characters == null and len != 0) return privateStringBuilderDidOverflow(builder);
+    if (len == 0) return;
+    if (characters == null) return privateStringBuilderDidOverflow(builder);
     privateStringBuilderAppendUnits(builder, characters[0..len]);
 }
 
@@ -7695,9 +7813,10 @@ export fn JSC__JSString__iterator(
     // it directly without interning permanently into `group.zig_string_views`.
     if (boxed.value.strIsAscii() or boxed.value.strIsFlatLatin1()) {
         const raw_bytes = boxed.value.asStr();
-        if (raw_bytes.len == 0 or raw_bytes.len > std.math.maxInt(u32)) return;
+        if (raw_bytes.len > std.math.maxInt(u32)) return;
         const callback = iterator.append8 orelse return;
-        callback(iterator, raw_bytes.ptr, @intCast(raw_bytes.len));
+        const ptr: [*]const u8 = if (raw_bytes.len == 0) "".ptr else raw_bytes.ptr;
+        callback(iterator, ptr, @intCast(raw_bytes.len));
         return;
     }
     const w = boxed.value.asWtf8Owned(gpa) catch |err| {
@@ -7705,7 +7824,11 @@ export fn JSC__JSString__iterator(
         return;
     };
     defer gpa.free(w);
-    if (w.len == 0) return;
+    if (w.len == 0) {
+        const callback = iterator.append8 orelse return;
+        callback(iterator, "".ptr, 0);
+        return;
+    }
     const units = privateWTF8ToUTF16(gpa, w) catch |err| {
         privatePublishBunStringError(context, err);
         return;
@@ -8555,42 +8678,6 @@ export fn JSC__JSValue__putRecord(
         return;
     }
 
-    // The pinned boundary converts every native string before allocating the
-    // many-value array.  Besides matching JSC's abrupt-completion point, this
-    // keeps a failed call from publishing a partially initialized aggregate.
-    var stored = Value.undef();
-    if (values_len == 1) {
-        stored = privateRecordString(context, &values_ptr[0]) orelse return;
-    } else {
-        const converted = context.arena().alloc(Value, values_len) catch {
-            privatePublishBunStringError(context, error.OutOfMemory);
-            return;
-        };
-        for (values_ptr[0..values_len], converted) |*string, *slot|
-            slot.* = privateRecordString(context, string) orelse return;
-
-        const gc_saved = gc_mod.setActiveContext(context);
-        defer gc_mod.restoreActiveContext(gc_saved);
-        const sa_saved = strcell.setActiveArena(context.arena());
-        defer _ = strcell.setActiveArena(sa_saved);
-        var array_machine = context.interpreter();
-        context.pushActiveInterpreter(&array_machine) catch |err| {
-            privateSetPendingAbrupt(context, &array_machine, err);
-            return;
-        };
-        defer context.popActiveInterpreter(&array_machine);
-        const array = array_machine.newArrayWithLength(values_len) catch |err| {
-            privateSetPendingAbrupt(context, &array_machine, err);
-            return;
-        };
-        for (converted, 0..) |item, index|
-            array_machine.putArrayDirectIndex(array.asObj(), @intCast(index), item) catch |err| {
-                privateSetPendingAbrupt(context, &array_machine, err);
-                return;
-            };
-        stored = array;
-    }
-
     const gc_saved = gc_mod.setActiveContext(context);
     defer gc_mod.restoreActiveContext(gc_saved);
     const sa_saved = strcell.setActiveArena(context.arena());
@@ -8601,10 +8688,64 @@ export fn JSC__JSValue__putRecord(
         return;
     };
     defer context.popActiveInterpreter(&machine);
+    const target_root = machine.pushTempRoot(target) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return;
+    };
+    defer machine.restoreTempRoots(target_root);
+
+    // The pinned boundary converts every native string before allocating the
+    // many-value array.  Besides matching JSC's abrupt-completion point, this
+    // keeps a failed call from publishing a partially initialized aggregate.
+    // Every converted StringCell is rooted in `machine.gc_temp_roots` so moving
+    // GC triggered during subsequent allocations cannot collect or invalidate it.
+    var stored = Value.undef();
+    const stored_root = machine.pushTempRoot(Value.undef()) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return;
+    };
+    if (values_len == 1) {
+        stored = privateRecordString(context, &values_ptr[0]) orelse return;
+        machine.setTempRoot(stored_root, stored);
+    } else {
+        var stack_items: [16]Value = undefined;
+        const heap_items: ?[]Value = if (values_len > stack_items.len)
+            gpa.alloc(Value, values_len) catch |err| {
+                privateSetPendingAbrupt(context, &machine, err);
+                return;
+            }
+        else
+            null;
+        defer if (heap_items) |items| gpa.free(items);
+        const raw_items: []Value = if (heap_items) |items| items else stack_items[0..values_len];
+        const items_root = machine.gc_temp_roots.items.len;
+        for (values_ptr[0..values_len], 0..) |*string, index| {
+            const converted_val = privateRecordString(context, string) orelse return;
+            raw_items[index] = converted_val;
+            _ = machine.pushTempRoot(converted_val) catch |err| {
+                privateSetPendingAbrupt(context, &machine, err);
+                return;
+            };
+        }
+        const array = machine.newArrayWithLength(values_len) catch |err| {
+            privateSetPendingAbrupt(context, &machine, err);
+            return;
+        };
+        machine.setTempRoot(stored_root, array);
+        for (0..values_len) |index| {
+            const item = machine.tempRoot(items_root + index, raw_items[index]);
+            machine.putArrayDirectIndex(machine.tempRoot(stored_root, array).asObj(), @intCast(index), item) catch |err| {
+                privateSetPendingAbrupt(context, &machine, err);
+                return;
+            };
+        }
+        stored = machine.tempRoot(stored_root, array);
+    }
+
     // defineOwnProperty(..., { writable, enumerable, configurable: true }) plus
     // putDirect: replace a configurable own accessor and never run a prototype
     // setter.  Default PropAttr is the exact all-true descriptor.
-    switch (target.asObj().deleteAccessorOwnPreserveOrder(machine.arena, property) catch |err| {
+    switch (machine.tempRoot(target_root, target).asObj().deleteAccessorOwnPreserveOrder(machine.arena, property) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return;
     }) {
@@ -8615,11 +8756,15 @@ export fn JSC__JSValue__putRecord(
         },
         else => {},
     }
-    machine.setProp(target.asObj(), property, stored) catch |err| {
+    machine.setProp(
+        machine.tempRoot(target_root, target).asObj(),
+        property,
+        machine.tempRoot(stored_root, stored),
+    ) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return;
     };
-    target.asObj().setAttr(machine.arena, property, .{}) catch |err|
+    machine.tempRoot(target_root, target).asObj().setAttr(machine.arena, property, .{}) catch |err|
         privateSetPendingAbrupt(context, &machine, err);
 }
 
@@ -8670,15 +8815,25 @@ export fn JSC__JSValue__fromEntries(
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
+    const roots = machine.pushTempRootSlice(&.{ result, Value.undef() }) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    defer machine.restoreTempRoots(roots);
     for (0..count) |index| {
         const property = privateZigStringPropertyKey(context, &keys_ptr[index]) orelse return .empty;
         const stored = privateRecordString(context, &values_ptr[index]) orelse return .empty;
-        machine.setProp(result.asObj(), property, stored) catch |err| {
+        machine.setTempRoot(roots + 1, stored);
+        machine.setProp(
+            machine.tempRoot(roots, result).asObj(),
+            property,
+            machine.tempRoot(roots + 1, stored),
+        ) catch |err| {
             privateSetPendingAbrupt(context, &machine, err);
             return .empty;
         };
     }
-    return privateEncodeResult(context, &machine, result);
+    return privateEncodeResult(context, &machine, machine.tempRoot(roots, result));
 }
 
 export fn JSC__JSValue__put(
@@ -8782,13 +8937,23 @@ export fn JSC__JSValue__upsertBunStringArray(
         return .empty;
     }
 
-    const existing = machine.getPropertyIfExists(target, property) catch |err| {
+    const roots = machine.pushTempRootSlice(&.{ target, stored, Value.undef(), Value.undef() }) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    defer machine.restoreTempRoots(roots);
+
+    const existing = machine.getPropertyIfExists(machine.tempRoot(roots, target), property) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
     if (existing) |old| {
+        machine.setTempRoot(roots + 2, old);
         if (old.isObject() and old.asObj().is_array) {
-            machine.pushArrayDirect(old.asObj(), stored) catch |err| {
+            machine.pushArrayDirect(
+                machine.tempRoot(roots + 2, old).asObj(),
+                machine.tempRoot(roots + 1, stored),
+            ) catch |err| {
                 privateSetPendingAbrupt(context, &machine, err);
                 return .empty;
             };
@@ -8797,21 +8962,40 @@ export fn JSC__JSValue__upsertBunStringArray(
                 privateSetPendingAbrupt(context, &machine, err);
                 return .empty;
             };
-            machine.putArrayDirectIndex(array.asObj(), 0, old) catch |err| {
+            machine.setTempRoot(roots + 3, array);
+            machine.putArrayDirectIndex(
+                machine.tempRoot(roots + 3, array).asObj(),
+                0,
+                machine.tempRoot(roots + 2, old),
+            ) catch |err| {
                 privateSetPendingAbrupt(context, &machine, err);
                 return .empty;
             };
-            machine.putArrayDirectIndex(array.asObj(), 1, stored) catch |err| {
+            machine.putArrayDirectIndex(
+                machine.tempRoot(roots + 3, array).asObj(),
+                1,
+                machine.tempRoot(roots + 1, stored),
+            ) catch |err| {
                 privateSetPendingAbrupt(context, &machine, err);
                 return .empty;
             };
-            privatePutDirectData(&machine, target.asObj(), property, array) catch |err| {
+            privatePutDirectData(
+                &machine,
+                machine.tempRoot(roots, target).asObj(),
+                property,
+                machine.tempRoot(roots + 3, array),
+            ) catch |err| {
                 privateSetPendingAbrupt(context, &machine, err);
                 return .empty;
             };
         }
     } else {
-        privatePutDirectData(&machine, target.asObj(), property, stored) catch |err| {
+        privatePutDirectData(
+            &machine,
+            machine.tempRoot(roots, target).asObj(),
+            property,
+            machine.tempRoot(roots + 1, stored),
+        ) catch |err| {
             privateSetPendingAbrupt(context, &machine, err);
             return .empty;
         };
@@ -12469,6 +12653,8 @@ export fn JSC__putDirectOffset(
     const boxed = privateBoxedFrom(encoded_object) orelse return;
     if (boxed.private_kind != .value or boxed.owner.c_api_group != pointer or !boxed.value.isObject()) return;
     const replacement = privateValueFromGroup(group, encoded_value) orelse return;
+    const gc_saved = gc_mod.setActiveContext(boxed.owner);
+    defer gc_mod.restoreActiveContext(gc_saved);
     _ = boxed.value.asObj().putDirectOffset(offset, replacement);
 }
 
@@ -12482,9 +12668,27 @@ export fn JSC__putDirectOffset(
 /// before the object is handed back.
 export fn JSC__JSObject__create(global: JSContextRef, initial_capacity: usize, ctx: ?*anyopaque, initializer: ?*const fn (?*anyopaque, ?*anyopaque, JSContextRef) callconv(.c) void) callconv(.c) EncodedValue {
     _ = initial_capacity;
-    const object = JSObjectMake(global, null, null) orelse return .empty;
-    if (initializer) |init| init(ctx, @ptrCast(object), global);
-    return privateEncodedFromRef(object);
+    const context = ctxForEvaluation(global) orelse return .empty;
+    const gc_saved = gc_mod.setActiveContext(context);
+    defer gc_mod.restoreActiveContext(gc_saved);
+    const sa_saved = strcell.setActiveArena(context.arena());
+    defer _ = strcell.setActiveArena(sa_saved);
+    var machine = context.interpreter();
+    context.pushActiveInterpreter(&machine) catch return .empty;
+    defer context.popActiveInterpreter(&machine);
+    const created = machine.newObject() catch return .empty;
+    const created_root = machine.pushTempRoot(created) catch return .empty;
+    defer machine.restoreTempRoots(created_root);
+    const encoded = privateEncodedFromValue(context, machine.tempRoot(created_root, created));
+    if (encoded == .empty) return .empty;
+    const boxed = privateBoxedFrom(encoded) orelse return .empty;
+    const raw_ref: *anyopaque = @ptrCast(boxed);
+    const protected = valueProtectInContext(context, boxed, raw_ref);
+    defer if (protected) {
+        _ = valueUnprotectInContext(context, boxed, raw_ref);
+    };
+    if (initializer) |init| init(ctx, @ptrCast(boxed), global);
+    return encoded;
 }
 
 /// `URLSearchParams::create(str, nullptr)` wrapped via `toJSNewlyCreated`
@@ -13006,6 +13210,10 @@ export fn WebCore__FetchHeaders__createFromPicoHeaders_(raw_headers: ?*const any
         if (row.name.len != 0) _ = std.math.add(usize, @intFromPtr(row.name.ptr), row.name.len) catch return headers;
         if (row.value.len != 0) _ = std.math.add(usize, @intFromPtr(row.value.ptr), row.value.len) catch return headers;
     }
+    // Match Bun's pinned `FetchHeaders::createFromPicoHeaders_` ABI contract
+    // (verified by `tests/abi/bun_private_fetch_headers.zig`): empty-name and
+    // empty-value PicoHeaders rows are skipped, unlike the UWS bridge which
+    // preserves empty parsed values.
     for (rows) |row| {
         if (row.name.len == 0 or row.value.len == 0) continue;
         headers.putParsed(row.name.ptr[0..row.name.len], row.value.ptr[0..row.value.len]) catch {
@@ -13437,16 +13645,26 @@ export fn WebCore__FetchHeaders__createFromJS(global: JSContextRef, encoded: Enc
         privateSetPendingAbrupt(context, &machine, error.OutOfMemory);
         return null;
     };
+    var headers_adopted = false;
+    defer if (!headers_adopted) headers.release();
     const wrapper = interp.fetchHeadersCreateWithRecord(&machine, headers) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return null;
     };
-    interp.fetchHeadersFill(&machine, wrapper, init) catch |err| {
+    headers_adopted = true;
+    const pinned = headers.retain();
+    defer pinned.release();
+    const roots = machine.pushTempRootSlice(&.{ wrapper, init }) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return null;
     };
-    if (headers.isEmpty()) return null;
-    return headers.retain();
+    defer machine.restoreTempRoots(roots);
+    interp.fetchHeadersFill(&machine, machine.tempRoot(roots, wrapper), machine.tempRoot(roots + 1, init)) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return null;
+    };
+    if (pinned.isEmpty()) return null;
+    return pinned.retain();
 }
 
 export fn WebCore__FetchHeaders__toJS(raw_headers: ?*fetch_headers.Record, global: JSContextRef) callconv(.c) EncodedValue {
@@ -15824,6 +16042,7 @@ fn privateExecutionWatchdogStartCanceled() void {}
 export fn JSC__VM__setExecutionTimeLimit(vm_ref: ?*anyopaque, timeout: f64) callconv(.c) void {
     const group = privateGroupFromVM(vm_ref) orelse return;
     const now = privateMonotonicNowNs();
+    const max_safe_u64_f64: f64 = 18446744073709549568.0; // largest exact f64 < 2^64 (2^64 - 2048)
     const deadline: u64 = if (std.math.isNan(timeout))
         std.math.maxInt(u64)
     else if (std.math.isPositiveInf(timeout))
@@ -15831,11 +16050,12 @@ export fn JSC__VM__setExecutionTimeLimit(vm_ref: ?*anyopaque, timeout: f64) call
     else if (timeout <= 0)
         now
     else blk: {
-        const ns = timeout * @as(f64, @floatFromInt(std.time.ns_per_s));
-        const headroom: f64 = @floatFromInt(std.math.maxInt(u64) - now);
-        if (ns >= headroom) break :blk std.math.maxInt(u64);
-        break :blk now + @as(u64, @intFromFloat(@ceil(ns)));
+        const ns = @ceil(timeout * @as(f64, @floatFromInt(std.time.ns_per_s)));
+        if (!std.math.isFinite(ns) or ns >= max_safe_u64_f64) break :blk std.math.maxInt(u64);
+        const delta: u64 = @intFromFloat(ns);
+        break :blk std.math.add(u64, now, delta) catch std.math.maxInt(u64);
     };
+    group.watchdog_fired_ns.store(0, .release);
     group.execution_deadline_ns.store(deadline, .release);
     if (deadline != 0 and group.watchdog_thread == null) {
         group.watchdog_thread = runtime_threads.spawnCancelable(
@@ -15894,13 +16114,8 @@ export fn JSC__VM__notifyNeedShellTimeoutCheck(vm_ref: ?*anyopaque) callconv(.c)
 /// debugger the notify is inert, matching a JSC trap with no debugger.
 export fn JSC__VM__notifyNeedDebuggerBreak(vm_ref: ?*anyopaque) callconv(.c) void {
     const group = privateGroupFromVM(vm_ref) orelse return;
-    privateNotifyDebuggerBreak(group.primary);
-    for (group.contexts.items) |context| privateNotifyDebuggerBreak(context);
-}
-
-fn privateNotifyDebuggerBreak(context: *Context) void {
-    const state = inspectorState(context) orelse return;
-    if (inspectorHasDebugger(state)) state.pause_requested.store(true, .release);
+    if (group.debugger_hook_count.load(.acquire) != 0)
+        _ = group.debugger_break_epoch.fetchAdd(1, .acq_rel);
 }
 
 fn privateSaturatingAddAtomic(value_: *std.atomic.Value(usize), amount: usize) void {
@@ -16011,7 +16226,9 @@ fn privateQueueProcessNextTick(
         return;
     }
     const process_value = machine.env.get("process") orelse return;
-    if ((process_value.asObj().getOwn("_exiting") orelse Value.boolVal(false)).toBoolean()) return;
+    if (process_value.isObject()) {
+        if ((process_value.asObj().getOwn("_exiting") orelse Value.boolVal(false)).toBoolean()) return;
+    }
 
     var args: [2]Value = undefined;
     for (encoded_args, 0..) |encoded, i| {
@@ -16118,9 +16335,17 @@ export fn JSC__JSGlobalObject__handleRejectedPromises(global: JSContextRef) call
     defer context.popActiveInterpreter(&machine);
 
     while (promise.takeUnhandledRejection(&machine)) |notification| {
-        const reason = notification.reason;
+        const roots = machine.pushTempRootSlice(&.{ notification.reason, notification.promise, Value.undef() }) catch |err| {
+            privateSetPendingAbrupt(context, &machine, err);
+            return;
+        };
+        defer machine.restoreTempRoots(roots);
         if (privateProcessEventCount(&machine, "unhandledRejection") != 0) {
-            _ = interp.emitProcessEvent(&machine, "unhandledRejection", &.{ reason, notification.promise }) catch |err| {
+            const event_args = [_]Value{
+                machine.tempRoot(roots, notification.reason),
+                machine.tempRoot(roots + 1, notification.promise),
+            };
+            _ = interp.emitProcessEvent(&machine, "unhandledRejection", &event_args) catch |err| {
                 privateSetPendingAbrupt(context, &machine, err);
                 machine.exception = Value.undef();
                 continue;
@@ -16129,7 +16354,13 @@ export fn JSC__JSGlobalObject__handleRejectedPromises(global: JSContextRef) call
         }
         const handler = context.global_object.getOwn("onunhandledrejection") orelse Value.undef();
         if (handler.isCallable()) {
-            _ = machine.callValueWithThis(handler, &.{reason}, Value.obj(context.global_object)) catch |err| {
+            machine.setTempRoot(roots + 2, handler);
+            const call_args = [_]Value{machine.tempRoot(roots, notification.reason)};
+            _ = machine.callValueWithThis(
+                machine.tempRoot(roots + 2, handler),
+                &call_args,
+                Value.obj(context.global_object),
+            ) catch |err| {
                 privateSetPendingAbrupt(context, &machine, err);
                 machine.exception = Value.undef();
                 continue;
@@ -16137,12 +16368,18 @@ export fn JSC__JSGlobalObject__handleRejectedPromises(global: JSContextRef) call
         } else if (group.pending_exception == null) {
             // With no installed event hook, preserve the first rejection as the
             // host-visible uncaught completion instead of silently dropping it.
-            privateSetPendingValue(context, reason);
+            privateSetPendingValue(context, machine.tempRoot(roots, notification.reason));
         }
     }
     while (promise.takeHandledRejection(&machine)) |handled| {
+        const handled_root = machine.pushTempRoot(handled) catch |err| {
+            privateSetPendingAbrupt(context, &machine, err);
+            return;
+        };
+        defer machine.restoreTempRoots(handled_root);
         if (privateProcessEventCount(&machine, "rejectionHandled") == 0) continue;
-        _ = interp.emitProcessEvent(&machine, "rejectionHandled", &.{handled}) catch |err| {
+        const handled_args = [_]Value{machine.tempRoot(handled_root, handled)};
+        _ = interp.emitProcessEvent(&machine, "rejectionHandled", &handled_args) catch |err| {
             privateSetPendingAbrupt(context, &machine, err);
             machine.exception = Value.undef();
             continue;
@@ -16404,20 +16641,21 @@ export fn JSC__VM__deleteAllCode(vm_ref: ?*anyopaque, global: JSContextRef) call
     group.primary.requestGarbageCollection();
 }
 
-fn privateStrongRefRemove(ref: *PrivateStrongRef) void {
+fn privateStrongRefRemove(ref: *PrivateStrongRef) bool {
     const primary = ref.group.primary;
     primary.realmLock();
     defer primary.realmUnlock();
-    if (!ref.alive) return;
+    if (!ref.alive) return false;
     ref.alive = false;
     ref.encoded = .empty;
     ref.root.value = Value.undef();
     for (primary.private_strong_roots.items, 0..) |root, index| {
         if (root == &ref.root) {
             _ = primary.private_strong_roots.swapRemove(index);
-            return;
+            return true;
         }
     }
+    return true;
 }
 
 export fn Bun__StrongRef__new(global: JSContextRef, encoded: EncodedValue) callconv(.c) ?*PrivateStrongRef {
@@ -16426,7 +16664,8 @@ export fn Bun__StrongRef__new(global: JSContextRef, encoded: EncodedValue) callc
     const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
     const internal = privateValueFrom(global, encoded) orelse return null;
     if (!group.retain()) return null;
-    errdefer group.releaseHostReference();
+    var ok = false;
+    defer if (!ok) group.releaseHostReference();
 
     const ref = group.primary.arena().create(PrivateStrongRef) catch return null;
     ref.* = .{
@@ -16437,6 +16676,7 @@ export fn Bun__StrongRef__new(global: JSContextRef, encoded: EncodedValue) callc
     group.primary.realmLock();
     defer group.primary.realmUnlock();
     group.primary.private_strong_roots.append(group.primary.gpa, &ref.root) catch return null;
+    ok = true;
     return ref;
 }
 
@@ -16470,24 +16710,24 @@ export fn Bun__StrongRef__delete(ref: ?*PrivateStrongRef) callconv(.c) void {
     const strong = ref orelse return;
     const group = strong.group;
     group.primary.assertOwnerThread();
-    privateStrongRefRemove(strong);
-    group.releaseHostReference();
+    if (privateStrongRefRemove(strong)) group.releaseHostReference();
 }
 
-fn privateWeakRefRemove(ref: *PrivateWeakRef) void {
+fn privateWeakRefRemove(ref: *PrivateWeakRef) bool {
     const primary = ref.group.primary;
     primary.realmLock();
     defer primary.realmUnlock();
-    if (!ref.alive) return;
+    if (!ref.alive) return false;
     ref.alive = false;
     ref.root.notify_on_collect.store(false, .release);
     _ = ref.root.target.swap(null, .acq_rel);
     for (primary.private_weak_roots.items, 0..) |root, index| {
         if (root == &ref.root) {
             _ = primary.private_weak_roots.swapRemove(index);
-            return;
+            break;
         }
     }
+    return true;
 }
 
 export fn Bun__WeakRef__new(
@@ -16506,7 +16746,8 @@ export fn Bun__WeakRef__new(
         else => return null,
     }
     if (!group.retain()) return null;
-    errdefer group.releaseHostReference();
+    var ok = false;
+    defer if (!ok) group.releaseHostReference();
 
     const ref = group.primary.arena().create(PrivateWeakRef) catch return null;
     const finalize_fn: ?Context.PrivateWeakFinalizeFn = switch (ref_type) {
@@ -16531,18 +16772,28 @@ export fn Bun__WeakRef__new(
     // Permit zig-gc's weak passes even when no JavaScript WeakRef/WeakMap has
     // been constructed in this realm.
     group.primary.gc_weak_work.store(true, .release);
+    ok = true;
     return ref;
 }
 
 export fn Bun__WeakRef__get(ref: ?*PrivateWeakRef) callconv(.c) EncodedValue {
     const weak = ref orelse return .empty;
-    if (!weak.alive) return .empty;
-    const target = weak.root.target.load(.acquire) orelse return .empty;
-    return privateEncodedFromValue(weak.group.primary, Value.obj(@ptrCast(@alignCast(target))));
+    const primary = weak.group.primary;
+    const target: ?*anyopaque = blk: {
+        primary.realmLock();
+        defer primary.realmUnlock();
+        if (!weak.alive) return .empty;
+        break :blk weak.root.target.load(.acquire);
+    };
+    const raw = target orelse return .empty;
+    return privateEncodedFromValue(primary, Value.obj(@ptrCast(@alignCast(raw))));
 }
 
 export fn Bun__WeakRef__clear(ref: ?*PrivateWeakRef) callconv(.c) void {
     const weak = ref orelse return;
+    const primary = weak.group.primary;
+    primary.realmLock();
+    defer primary.realmUnlock();
     if (!weak.alive) return;
     weak.root.notify_on_collect.store(false, .release);
     _ = weak.root.target.swap(null, .acq_rel);
@@ -16552,8 +16803,7 @@ export fn Bun__WeakRef__delete(ref: ?*PrivateWeakRef) callconv(.c) void {
     const weak = ref orelse return;
     const group = weak.group;
     group.primary.assertOwnerThread();
-    privateWeakRefRemove(weak);
-    group.releaseHostReference();
+    if (privateWeakRefRemove(weak)) group.releaseHostReference();
 }
 
 fn privateRemoveStrongRootLocked(context: *Context, target: *Context.PrivateStrongRoot) void {
@@ -17438,7 +17688,11 @@ fn privateAbortFromObject(context: *Context, object: *Object, initial_refs: u32)
     const native = context.ensureAbortSignalNativeState(object) catch return null;
     if (native.owner) |raw| {
         const signal: *PrivateAbortSignal = @ptrCast(@alignCast(raw));
-        return if (signal.alive) signal else null;
+        if (!signal.alive) return null;
+        // Refresh the root slot from the live object pointer in case the signal
+        // was unrooted across a moving GC compaction.
+        signal.root.value = Value.obj(object);
+        return signal;
     }
     const opaque_group = context.c_api_group orelse return null;
     const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
@@ -17447,7 +17701,6 @@ fn privateAbortFromObject(context: *Context, object: *Object, initial_refs: u32)
         .native = native,
         .context = context,
         .group = group,
-        .object = object,
         .root = .{ .value = Value.obj(object) },
         .external_refs = initial_refs,
     };
@@ -17537,7 +17790,7 @@ export fn WebCore__AbortSignal__toJS(signal_: ?*PrivateAbortSignal, global: JSCo
     const signal = privateAbortValid(signal_) orelse return .empty;
     const context = ctxForHandleInspection(global) orelse return .empty;
     if (context.c_api_group != @as(?*anyopaque, @ptrCast(signal.group))) return .empty;
-    return privateEncodedFromValue(context, Value.obj(signal.object));
+    return privateEncodedFromValue(context, signal.root.value);
 }
 
 export fn WebCore__AbortSignal__ref(signal_: ?*PrivateAbortSignal) callconv(.c) ?*PrivateAbortSignal {
@@ -17571,13 +17824,14 @@ export fn WebCore__AbortSignal__decrementPendingActivity(signal_: ?*PrivateAbort
 
 export fn WebCore__AbortSignal__aborted(signal_: ?*PrivateAbortSignal) callconv(.c) bool {
     const signal = privateAbortValid(signal_) orelse return false;
-    return interp.abortSignalAborted(signal.object);
+    return interp.abortSignalAborted(signal.liveObject());
 }
 
 export fn WebCore__AbortSignal__abortReason(signal_: ?*PrivateAbortSignal) callconv(.c) EncodedValue {
     const signal = privateAbortValid(signal_) orelse return .null;
-    if (!interp.abortSignalAborted(signal.object)) return .null;
-    return privateEncodedFromValue(signal.context, interp.abortSignalReason(signal.object));
+    const obj = signal.liveObject();
+    if (!interp.abortSignalAborted(obj)) return .null;
+    return privateEncodedFromValue(signal.context, interp.abortSignalReason(obj));
 }
 
 /// Borrow Bun's four-field timeout record while it is active. The pointer is
@@ -17602,12 +17856,13 @@ export fn WebCore__AbortSignal__reasonIfAborted(
     const signal = privateAbortValid(signal_) orelse return .empty;
     const context = ctxForHandleInspection(global) orelse return .empty;
     if (context.c_api_group != @as(?*anyopaque, @ptrCast(signal.group))) return .empty;
-    if (!interp.abortSignalAborted(signal.object)) return .empty;
+    const obj = signal.liveObject();
+    if (!interp.abortSignalAborted(obj)) return .empty;
     if (signal.common_reason != .none) {
         output.* = @backingInt(signal.common_reason);
         return .undefined;
     }
-    return privateEncodedFromValue(context, interp.abortSignalReason(signal.object));
+    return privateEncodedFromValue(context, interp.abortSignalReason(obj));
 }
 
 export fn WebCore__AbortSignal__signal(
@@ -17618,7 +17873,7 @@ export fn WebCore__AbortSignal__signal(
     const signal = privateAbortValid(signal_) orelse return;
     const context = ctxForEvaluation(global) orelse return;
     if (context.c_api_group != @as(?*anyopaque, @ptrCast(signal.group))) return;
-    if (interp.abortSignalAborted(signal.object)) return;
+    if (interp.abortSignalAborted(signal.liveObject())) return;
     const contract = switch (reason) {
         .timeout => .{ "TimeoutError", "The operation timed out." },
         .user_abort => .{ "AbortError", "The operation was aborted." },
@@ -17642,7 +17897,7 @@ export fn WebCore__AbortSignal__signal(
         return;
     };
     signal.common_reason = reason;
-    interp.signalAbort(&machine, signal.object, value_reason) catch |err| {
+    interp.signalAbort(&machine, signal.liveObject(), value_reason) catch |err| {
         signal.common_reason = .none;
         privateSetPendingAbrupt(context, &machine, err);
     };
@@ -17655,7 +17910,7 @@ export fn WebCore__AbortSignal__addListener(
 ) callconv(.c) ?*PrivateAbortSignal {
     const signal = privateAbortValid(signal_) orelse return null;
     const function = callback orelse return signal;
-    if (interp.abortSignalAborted(signal.object)) {
+    if (interp.abortSignalAborted(signal.liveObject())) {
         function(listener_context, WebCore__AbortSignal__abortReason(signal));
         return signal;
     }
@@ -18048,6 +18303,76 @@ export fn ZJSContextSetStackFrameMapper(ctx: JSContextRef, mapper: ?interp.Stack
     const c = ctxFrom(ctx) orelse return;
     c.stack_frame_mapper = mapper;
     c.stack_frame_mapper_ctx = user_data;
+}
+
+/// zig-js extension: what the realm's `Date` takes for the current time, in
+/// milliseconds since the epoch, for hosts that mock it. NaN goes back to the
+/// system clock.
+export fn ZJSContextSetDateNow(ctx: JSContextRef, milliseconds: f64) callconv(.c) void {
+    const c = ctxFrom(ctx) orelse return;
+    c.date_now_override = milliseconds;
+}
+
+/// zig-js extension: the frames of an error's stack as JSON, newest first, each
+/// `[function name, URL, line, column, kind, async, script id]` with positions
+/// counted from one (0 when unknown), reported through the realm's mapper and limited by
+/// `Error.stackTraceLimit`. NULL when `v` is not an error.
+export fn ZJSErrorCopyStackFrames(ctx: JSContextRef, v: JSValueRef) callconv(.c) JSStringRef {
+    const c = ctxFrom(ctx) orelse return null;
+    const uv = valueFromContext(c, v) orelse return null;
+    if (!uv.isObject() or !uv.asObj().behavior.is_error) return null;
+    var machine = c.interpreter();
+    const json = errorStackFramesJSON(&machine, uv.asObj()) catch return null;
+    defer gpa.free(json);
+    return @ptrCast(JsString.create(gpa, json) catch return null);
+}
+
+fn errorStackFramesJSON(machine: *interp.Interpreter, object: *const Object) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    const limit = machine.selectedStackTraceLimit();
+    try out.writer.writeByte('[');
+    var written: usize = 0;
+    for (object.errorStackFrames()) |captured| {
+        if (written == limit) break;
+        const frame = machine.mappedStackFrame(captured) orelse continue;
+        try out.writer.writeAll(if (written == 0) "[" else ",[");
+        try std.json.Stringify.encodeJsonString(frame.function_name, .{}, &out.writer);
+        try out.writer.writeByte(',');
+        try std.json.Stringify.encodeJsonString(frame.source_url, .{}, &out.writer);
+        try out.writer.print(",{d},{d},\"{s}\",{},{d}]", .{ frame.line_zero_based + 1, frame.column_zero_based + 1, @tagName(frame.code_type), frame.is_async, frame.script_id });
+        written += 1;
+    }
+    try out.writer.writeByte(']');
+    return out.toOwnedSlice();
+}
+
+/// zig-js extension: replace the frames of the error `v` with those of the code
+/// that is running, as if it were created now. With a function as `caller`, only
+/// the frames below its newest call are kept: none when it is not running.
+/// Returns false when `v` is not an error.
+export fn ZJSErrorCaptureStackFrames(ctx: JSContextRef, v: JSValueRef, caller: JSValueRef, exception: ExceptionRef) callconv(.c) bool {
+    const c = ctxFrom(ctx) orelse return false;
+    const uv = valueFromContext(c, v) orelse return false;
+    if (!uv.isObject() or !uv.asObj().behavior.is_error) return false;
+    const gc_saved = gc_mod.setActiveContext(c);
+    defer gc_mod.restoreActiveContext(gc_saved);
+    const wanted: ?interp.Interpreter.StackCaller = if (valueFromContext(c, caller)) |function| callerOf(function) else null;
+    var idle = c.interpreter();
+    const running = c.active_interpreters.items;
+    const machine = if (running.len > 0) running[running.len - 1] else &idle;
+    machine.captureErrorStackBelow(uv.asObj(), wanted) catch |err| {
+        setException(c, exception, @errorName(err));
+        return false;
+    };
+    return true;
+}
+
+fn callerOf(function: Value) ?interp.Interpreter.StackCaller {
+    if (!function.isObject()) return null;
+    const raw = function.asObj().jsFunction() orelse return .{ .identity = 0, .name = "" };
+    const callee: *const interp.Function = @ptrCast(@alignCast(raw));
+    return .{ .identity = @intFromPtr(callee), .name = callee.name };
 }
 
 /// zig-js extension: semantic reachability from every strong realm root in the
@@ -18624,8 +18949,17 @@ fn snapshotPrivateInspectorSessions() ?[]*CInspectorSession {
 fn sendInspectorJson(session: *CInspectorSession, payload: anytype) bool {
     const message = std.json.Stringify.valueAlloc(gpa, payload, .{}) catch return false;
     defer gpa.free(message);
-    session.state.callback_depth += 1;
-    defer session.state.callback_depth -= 1;
+    {
+        lockPrivateInspectorSessions();
+        session.state.callback_depth += 1;
+        private_inspector_sessions_lock.unlock();
+    }
+    defer {
+        lockPrivateInspectorSessions();
+        std.debug.assert(session.state.callback_depth > 0);
+        session.state.callback_depth -= 1;
+        private_inspector_sessions_lock.unlock();
+    }
     session.callback(message.ptr, message.len, session.user_data);
     return true;
 }
@@ -19493,10 +19827,25 @@ fn chooseInspectorPauseOwner(state: *CInspectorState) ?*CInspectorSession {
 fn refreshInspectorDebuggerHook(state: *CInspectorState) void {
     const context = state.context;
     if (inspectorHasDebugger(state)) {
+        if (!state.debugger_hook_active) {
+            state.debugger_hook_active = true;
+            if (context.c_api_group) |raw_group| {
+                const group: *CContextGroup = @ptrCast(@alignCast(raw_group));
+                state.last_debugger_break_epoch = group.debugger_break_epoch.load(.acquire);
+                _ = group.debugger_hook_count.fetchAdd(1, .acq_rel);
+            }
+        }
         context.debug_statement_ctx = state;
         context.debug_statement_hook = inspectorStatementBoundary;
         context.debug_exception_hook = inspectorExceptionBoundary;
     } else {
+        if (state.debugger_hook_active) {
+            state.debugger_hook_active = false;
+            if (context.c_api_group) |raw_group| {
+                const group: *CContextGroup = @ptrCast(@alignCast(raw_group));
+                _ = group.debugger_hook_count.fetchSub(1, .acq_rel);
+            }
+        }
         if (state.paused_machine) |machine| {
             machine.debug_statement_ctx = null;
             machine.debug_statement_hook = null;
@@ -19880,9 +20229,15 @@ fn beginInspectorScript(
     return script;
 }
 
+fn beginInspectorOperation(state: *CInspectorState) void {
+    lockPrivateInspectorSessions();
+    state.operation_depth += 1;
+    private_inspector_sessions_lock.unlock();
+}
+
 fn inspectorScriptRegistered(ctx: *anyopaque, script: Context.DebugScript) bool {
     const state: *CInspectorState = @ptrCast(@alignCast(ctx));
-    state.operation_depth += 1;
+    beginInspectorOperation(state);
     defer finishInspectorOperation(state);
     return beginInspectorScript(state, script) != null;
 }
@@ -19893,7 +20248,7 @@ fn inspectorStatementBoundary(
     location: interp.DebugStatementLocation,
 ) interp.EvalError!void {
     const state: *CInspectorState = @ptrCast(@alignCast(hook_context));
-    state.operation_depth += 1;
+    beginInspectorOperation(state);
     defer finishInspectorOperation(state);
     resolveInspectorBreakpointsForScript(state, location.script_id);
     var hits: std.ArrayListUnmanaged(u64) = .empty;
@@ -19905,7 +20260,16 @@ fn inspectorStatementBoundary(
         .over => machine.depth <= state.step_depth,
         .out => machine.depth < state.step_depth,
     };
-    if (!location.debugger_statement and !state.pause_requested.load(.monotonic) and hits.items.len == 0 and !step_hit) return;
+    var group_break = false;
+    if (state.context.c_api_group) |raw_group| {
+        const group: *CContextGroup = @ptrCast(@alignCast(raw_group));
+        const epoch = group.debugger_break_epoch.load(.acquire);
+        if (epoch != state.last_debugger_break_epoch) {
+            state.last_debugger_break_epoch = epoch;
+            group_break = true;
+        }
+    }
+    if (!location.debugger_statement and !group_break and !state.pause_requested.load(.acquire) and hits.items.len == 0 and !step_hit) return;
     const reason: []const u8 = if (location.debugger_statement)
         "debuggerStatement"
     else if (hits.items.len > 0)
@@ -20005,7 +20369,7 @@ fn inspectorExceptionBoundary(
     uncaught: bool,
 ) interp.EvalError!void {
     const state: *CInspectorState = @ptrCast(@alignCast(hook_context));
-    state.operation_depth += 1;
+    beginInspectorOperation(state);
     defer finishInspectorOperation(state);
     const should_pause = switch (state.exception_mode) {
         .none => false,
@@ -20160,7 +20524,7 @@ export fn JSGlobalContextSetInspectable(ctx: JSContextRef, inspectable: bool) ca
     c.c_api_inspectable = inspectable;
     if (!inspectable) {
         if (inspectorState(c)) |state| {
-            state.operation_depth += 1;
+            beginInspectorOperation(state);
             defer finishInspectorOperation(state);
             for (state.sessions.items) |session| {
                 if (!session.attached) continue;
@@ -20283,17 +20647,23 @@ fn drainDeferredInspectorReleases(state: *CInspectorState) void {
     while (index > 0) {
         index -= 1;
         const session = state.sessions.items[index];
-        if (!session.release_requested) continue;
-        if (session.broadcast_refs != 0) continue;
+        lockPrivateInspectorSessions();
+        const ready = session.release_requested and session.broadcast_refs == 0 and
+            state.operation_depth == 0 and state.callback_depth == 0;
+        private_inspector_sessions_lock.unlock();
+        if (!ready) continue;
         if (releaseInspectorSessionNow(session)) return;
         index = @min(index, state.sessions.items.len);
     }
 }
 
 fn finishInspectorOperation(state: *CInspectorState) void {
+    lockPrivateInspectorSessions();
     std.debug.assert(state.operation_depth > 0);
     state.operation_depth -= 1;
-    if (state.operation_depth == 0 and state.callback_depth == 0) drainDeferredInspectorReleases(state);
+    const should_drain = state.operation_depth == 0 and state.callback_depth == 0;
+    private_inspector_sessions_lock.unlock();
+    if (should_drain) drainDeferredInspectorReleases(state);
 }
 
 export fn ZJSInspectorSessionRelease(session_ref: ZJSInspectorSessionRef) callconv(.c) void {
@@ -20325,9 +20695,9 @@ export fn ZJSInspectorSessionRelease(session_ref: ZJSInspectorSessionRef) callco
     session.lifecycle_preventing_exit = false;
     session.test_reporter_enabled = false;
     session.http_server_enabled = false;
-    const broadcast_refs = session.broadcast_refs;
+    const defer_release = state.operation_depth > 0 or state.callback_depth > 0 or session.broadcast_refs != 0;
     private_inspector_sessions_lock.unlock();
-    if (state.operation_depth > 0 or state.callback_depth > 0 or broadcast_refs != 0) {
+    if (defer_release) {
         session.debugger_enabled = false;
         if (state.next_pause_owner == session) state.next_pause_owner = null;
         if (state.pause_owner == session) {
@@ -20359,7 +20729,7 @@ export fn ZJSInspectorSessionDispatch(
     const state = session.state;
     const ctx: JSContextRef = @ptrCast(state.context);
     if (message == null or message_length == 0) return false;
-    state.operation_depth += 1;
+    beginInspectorOperation(state);
     defer finishInspectorOperation(state);
     const parsed = std.json.parseFromSlice(std.json.Value, gpa, message[0..message_length], .{}) catch {
         return sendInspectorError(session, 0, -32700, "invalid JSON");
@@ -20714,7 +21084,13 @@ export fn JSCheckScriptSyntax(
         setException(c, exception, "TypeError: script is null");
         return false;
     };
-    c.checkScriptSyntax(source.bytes) catch |err| {
+    var wtf8_scratch: std.ArrayListUnmanaged(u8) = .empty;
+    defer wtf8_scratch.deinit(gpa);
+    const script_bytes = jsStringAsWtf8(source, &wtf8_scratch) catch {
+        setException(c, exception, "OutOfMemory");
+        return false;
+    };
+    c.checkScriptSyntax(script_bytes) catch |err| {
         setEvaluationException(c, exception, err, source_url, starting_line_number);
         return false;
     };
@@ -20738,7 +21114,13 @@ export fn JSEvaluateScript(
         setException(c, exception, "TypeError: script is null");
         return null;
     };
-    return evaluateScriptBytes(c, s.bytes, this_object, source_url, starting_line_number, exception);
+    var wtf8_scratch: std.ArrayListUnmanaged(u8) = .empty;
+    defer wtf8_scratch.deinit(gpa);
+    const script_bytes = jsStringAsWtf8(s, &wtf8_scratch) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    return evaluateScriptBytes(c, script_bytes, this_object, source_url, starting_line_number, exception);
 }
 
 /// zig-js extension: `JSEvaluateScript` for a script the host already holds as
@@ -20767,7 +21149,13 @@ export fn ZJSEvaluateScriptUTF8(
         return null;
     };
     defer converted.release();
-    return evaluateScriptBytes(c, converted.bytes, this_object, source_url, starting_line_number, exception);
+    var wtf8_scratch: std.ArrayListUnmanaged(u8) = .empty;
+    defer wtf8_scratch.deinit(gpa);
+    const script_bytes = jsStringAsWtf8(converted, &wtf8_scratch) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    return evaluateScriptBytes(c, script_bytes, this_object, source_url, starting_line_number, exception);
 }
 
 fn evaluateScriptBytes(
@@ -21338,12 +21726,53 @@ export fn JSValueCompare(
         return .undefined;
     };
     defer c.popActiveInterpreter(&machine);
+    const roots = machine.pushTempRootSlice(&.{ left, right }) catch {
+        setException(c, exception, "OutOfMemory");
+        return .undefined;
+    };
+    defer machine.restoreTempRoots(roots);
+    // Identical non-Symbol objects are equal without invoking ToPrimitive
+    // (matching JSC's JSValue::compare, where `sameObj == sameObj` is true even
+    // if `valueOf()` returns NaN).
+    if (left.isObject() and right.isObject() and !left.asObj().is_symbol and left.asObj() == right.asObj()) {
+        return .equal;
+    }
+    // Convert both operands via ToPrimitive(hint Number) once (matching JSC's
+    // JSValue::compare) so user valueOf/toString callbacks run at most once and
+    // operands stay rooted across moving GC.
+    const px = machine.toPrimitive(machine.tempRoot(roots, left), .number) catch |err| {
+        if (err == error.Throw) {
+            if (exception != null) exception[0] = box(c, machine.exception);
+        } else {
+            setException(c, exception, @errorName(err));
+        }
+        return .undefined;
+    };
+    machine.setTempRoot(roots, px);
+    const py = machine.toPrimitive(machine.tempRoot(roots + 1, right), .number) catch |err| {
+        if (err == error.Throw) {
+            if (exception != null) exception[0] = box(c, machine.exception);
+        } else {
+            setException(c, exception, @errorName(err));
+        }
+        return .undefined;
+    };
+    machine.setTempRoot(roots + 1, py);
+    const a = machine.tempRoot(roots, px);
+    const b = machine.tempRoot(roots + 1, py);
+    // Both primitives are now converted; null and undefined are NOT equal in
+    // numeric relational comparison (ToNumber(undefined) = NaN -> .undefined).
+    if (a.isUndefined() or b.isUndefined()) return .undefined;
     inline for (.{
-        .{ .op = ast.BinaryOp.eq, .condition = JSRelationCondition.equal },
         .{ .op = ast.BinaryOp.lt, .condition = JSRelationCondition.less_than },
         .{ .op = ast.BinaryOp.gt, .condition = JSRelationCondition.greater_than },
+        .{ .op = ast.BinaryOp.eq, .condition = JSRelationCondition.equal },
     }) |comparison| {
-        const result = machine.applyBinary(comparison.op, left, right) catch |err| {
+        const result = machine.applyBinary(
+            comparison.op,
+            machine.tempRoot(roots, a),
+            machine.tempRoot(roots + 1, b),
+        ) catch |err| {
             if (err == error.Throw) {
                 if (exception != null) exception[0] = box(c, machine.exception);
             } else {
@@ -21358,11 +21787,19 @@ export fn JSValueCompare(
 
 export fn JSValueCompareInt64(ctx: JSContextRef, left: JSValueRef, right: i64, exception: ExceptionRef) callconv(.c) JSRelationCondition {
     const right_ref = JSBigIntCreateWithInt64(ctx, right, exception) orelse return .undefined;
+    const protected = valueProtect(ctx, right_ref);
+    defer if (protected) {
+        _ = valueUnprotect(ctx, right_ref);
+    };
     return JSValueCompare(ctx, left, right_ref, exception);
 }
 
 export fn JSValueCompareUInt64(ctx: JSContextRef, left: JSValueRef, right: u64, exception: ExceptionRef) callconv(.c) JSRelationCondition {
     const right_ref = JSBigIntCreateWithUInt64(ctx, right, exception) orelse return .undefined;
+    const protected = valueProtect(ctx, right_ref);
+    defer if (protected) {
+        _ = valueUnprotect(ctx, right_ref);
+    };
     return JSValueCompare(ctx, left, right_ref, exception);
 }
 
@@ -21544,6 +21981,9 @@ export fn JSBigIntCreateWithString(ctx: JSContextRef, string: JSStringRef, excep
 export fn JSValueMakeFromJSONString(ctx: JSContextRef, string: JSStringRef) callconv(.c) JSValueRef {
     const c = ctxFrom(ctx) orelse return null;
     const source = strFrom(string) orelse return null;
+    var wtf8_scratch: std.ArrayListUnmanaged(u8) = .empty;
+    defer wtf8_scratch.deinit(gpa);
+    const json_bytes = jsStringAsWtf8(source, &wtf8_scratch) catch return null;
     const gc_saved = gc_mod.setActiveContext(c);
     defer gc_mod.restoreActiveContext(gc_saved);
     const sa_saved = strcell.setActiveArena(c.arena());
@@ -21551,7 +21991,7 @@ export fn JSValueMakeFromJSONString(ctx: JSContextRef, string: JSStringRef) call
     var machine = c.interpreter();
     c.pushActiveInterpreter(&machine) catch return null;
     defer c.popActiveInterpreter(&machine);
-    const input = Value.strAlloc(c.arena(), source.bytes) catch return null;
+    const input = Value.strAlloc(c.arena(), json_bytes) catch return null;
     const parsed = builtins.jsonParse(&machine, Value.undef(), &.{input}) catch return null;
     return box(c, parsed);
 }
@@ -21924,7 +22364,16 @@ export fn JSClassCreate(definition: ?*const JSClassDefinition) callconv(.c) JSCl
     if (source.version != 0) return null;
     const class = gpa.create(CClass) catch return null;
     class.* = .{ .definition = source.* };
-    errdefer gpa.destroy(class);
+    var ok = false;
+    defer if (!ok) {
+        if (class.static_values.len > 0) {
+            for (class.static_values) |entry| if (entry.name) |name| gpa.free(std.mem.span(name));
+            gpa.free(class.static_values);
+        }
+        if (class.class_name) |name| gpa.free(name);
+        if (class.parent) |parent| releaseClass(parent);
+        gpa.destroy(class);
+    };
 
     if (source.parent_class) |parent_ref| {
         const parent = classFrom(parent_ref) orelse return null;
@@ -21932,23 +22381,18 @@ export fn JSClassCreate(definition: ?*const JSClassDefinition) callconv(.c) JSCl
         class.parent = parent;
         class.definition.parent_class = @ptrCast(parent);
     }
-    errdefer if (class.parent) |parent| releaseClass(parent);
 
     if (source.class_name) |name| {
         class.class_name = dupeCString(std.mem.span(name)) catch return null;
         class.definition.class_name = class.class_name.?.ptr;
     }
-    errdefer if (class.class_name) |name| gpa.free(name);
 
     class.static_values = copyStaticValues(source.static_values) catch return null;
-    errdefer {
-        for (class.static_values) |entry| if (entry.name) |name| gpa.free(std.mem.span(name));
-        if (class.static_values.len > 0) gpa.free(class.static_values);
-    }
     class.definition.static_values = if (class.static_values.len == 0) null else class.static_values.ptr;
 
     class.static_functions = copyStaticFunctions(source.static_functions) catch return null;
     class.definition.static_functions = if (class.static_functions.len == 0) null else class.static_functions.ptr;
+    ok = true;
     return @ptrCast(class);
 }
 
@@ -21972,17 +22416,18 @@ export fn JSObjectMake(ctx: JSContextRef, js_class: JSClassRef, data: ?*anyopaqu
     c.pushActiveInterpreter(&machine) catch return null;
     defer c.popActiveInterpreter(&machine);
     const value_obj = machine.newObject() catch return null;
-    const obj = value_obj.asObj();
-    obj.private_data = data;
-    obj.private_data_tag = .host;
+    const obj_root = machine.pushTempRoot(value_obj) catch return null;
+    defer machine.restoreTempRoots(obj_root);
+    value_obj.asObj().private_data = data;
+    value_obj.asObj().private_data_tag = .host;
     const class = classFrom(js_class);
     var owner: ?*value.CApiObjectOwner = null;
     if (class) |item| {
         if ((item.definition.attributes & kJSClassAttributeNoAutomaticPrototype) != 0) {
-            installStaticFunctionChain(c, &machine, obj, item) catch return null;
+            installStaticFunctionChain(c, &machine, machine.tempRoot(obj_root, value_obj).asObj(), item) catch return null;
         } else {
             const prototype = ensureClassPrototype(c, &machine, item) catch return null;
-            obj.setProtoAtomic(prototype);
+            machine.tempRoot(obj_root, value_obj).asObj().setProtoAtomic(prototype);
         }
         if (!retainClass(item)) return null;
         const created = c.createCApiObjectOwner(@ptrCast(item), finishClassObject) catch {
@@ -21990,13 +22435,14 @@ export fn JSObjectMake(ctx: JSContextRef, js_class: JSClassRef, data: ?*anyopaqu
             return null;
         };
         owner = created;
-        obj.setCApiObjectClass(c.arena(), created, &c_api_class_hooks) catch {
+        machine.tempRoot(obj_root, value_obj).asObj().setCApiObjectClass(c.arena(), created, &c_api_class_hooks) catch {
             created.finishOnce();
             return null;
         };
     }
     // An instance keeps its handle for the callbacks of its class.
-    const boxed = if (owner != null) boxPersistent(c, Value.obj(obj)) else boxFresh(c, Value.obj(obj));
+    const live_value = machine.tempRoot(obj_root, value_obj);
+    const boxed = if (owner != null) boxPersistent(c, live_value) else boxFresh(c, live_value);
     const object_ref: JSObjectRef = @ptrCast(boxed orelse {
         if (owner) |record| record.finishOnce();
         return null;
@@ -22150,6 +22596,11 @@ export fn JSObjectMakeArray(ctx: JSContextRef, argc: usize, argv: [*c]const JSVa
         return null;
     };
     defer c.popActiveInterpreter(&machine);
+    const args_root = machine.pushTempRootSlice(args) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    defer machine.restoreTempRoots(args_root);
     const arr = machine.newArray() catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
@@ -22158,15 +22609,18 @@ export fn JSObjectMakeArray(ctx: JSContextRef, argc: usize, argv: [*c]const JSVa
         }
         return null;
     };
-    const obj = arr.asObj();
+    const arr_root = machine.pushTempRoot(arr) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
     var i: usize = 0;
     while (i < argc) : (i += 1) {
-        obj.appendElement(c.arena(), args[i]) catch {
+        machine.tempRoot(arr_root, arr).asObj().appendElement(c.arena(), machine.tempRoot(args_root + i, args[i])) catch {
             setException(c, exception, "OutOfMemory");
             return null;
         };
     }
-    return boxResult(c, exception, arr);
+    return boxResult(c, exception, machine.tempRoot(arr_root, arr));
 }
 
 const CApiBuiltinConstructor = enum(u2) {
@@ -22197,7 +22651,16 @@ fn makeBuiltinObject(
     machine.debug_dynamic_url_override = debug_source_url;
     machine.debug_dynamic_start_line = debug_start_line;
     const constructor = c.c_api_builtin_constructors[@backingInt(constructor_kind)];
-    const result = machine.construct(constructor, args) catch |err| {
+    const args_root = machine.pushTempRootSlice(args) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    defer machine.restoreTempRoots(args_root);
+    const rooted_args = if (machine.gc != null)
+        machine.gc_temp_roots.items[args_root .. args_root + args.len]
+    else
+        args;
+    const result = machine.construct(constructor, rooted_args) catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
         } else setException(c, exception, @errorName(err));
@@ -22258,29 +22721,73 @@ export fn JSObjectMakeFunction(
         setException(c, exception, "TypeError: parameterCount > 0 requires parameterNames");
         return null;
     }
-    var args = c.arena().alloc(Value, @as(usize, parameter_count) + 1) catch {
+    const total_args = @as(usize, parameter_count) + 1;
+    var stack_args: [16]Value = undefined;
+    var heap_args: ?[]Value = null;
+    defer if (heap_args) |buf| gpa.free(buf);
+    const args: []Value = if (total_args <= stack_args.len)
+        stack_args[0..total_args]
+    else blk: {
+        const allocated = gpa.alloc(Value, total_args) catch {
+            setException(c, exception, "OutOfMemory");
+            return null;
+        };
+        heap_args = allocated;
+        break :blk allocated;
+    };
+    @memset(args, Value.undef());
+    var machine = c.interpreter();
+    c.pushActiveInterpreter(&machine) catch {
         setException(c, exception, "OutOfMemory");
         return null;
     };
+    defer c.popActiveInterpreter(&machine);
+    const args_root = machine.pushTempRootSlice(args) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    defer machine.restoreTempRoots(args_root);
+    var wtf8_scratch: std.ArrayListUnmanaged(u8) = .empty;
+    defer wtf8_scratch.deinit(gpa);
     for (0..parameter_count) |index| {
         const parameter = strFrom(parameter_names[index]) orelse {
             setException(c, exception, "TypeError: parameter name is null");
             return null;
         };
-        args[index] = Value.strAlloc(c.arena(), parameter.bytes) catch {
+        wtf8_scratch.clearRetainingCapacity();
+        const param_bytes = jsStringAsWtf8(parameter, &wtf8_scratch) catch {
             setException(c, exception, "OutOfMemory");
             return null;
         };
+        const param_val = Value.strAlloc(c.arena(), param_bytes) catch {
+            setException(c, exception, "OutOfMemory");
+            return null;
+        };
+        args[index] = param_val;
+        machine.setTempRoot(args_root + index, param_val);
     }
-    const body_bytes = if (strFrom(body)) |string| string.bytes else "";
-    args[parameter_count] = Value.strAlloc(c.arena(), body_bytes) catch {
+    wtf8_scratch.clearRetainingCapacity();
+    const body_bytes = if (strFrom(body)) |string|
+        jsStringAsWtf8(string, &wtf8_scratch) catch {
+            setException(c, exception, "OutOfMemory");
+            return null;
+        }
+    else
+        "";
+    const body_val = Value.strAlloc(c.arena(), body_bytes) catch {
         setException(c, exception, "OutOfMemory");
         return null;
     };
+    args[parameter_count] = body_val;
+    machine.setTempRoot(args_root + parameter_count, body_val);
+    const rooted_args = if (machine.gc != null)
+        machine.gc_temp_roots.items[args_root .. args_root + total_args]
+    else
+        args;
     const function_ref = makeBuiltinObject(
         c,
         .function,
-        args,
+        rooted_args,
         exception,
         evaluationSourceName(source_url),
         if (starting_line_number > 0) @intCast(starting_line_number) else 1,
@@ -22293,7 +22800,14 @@ export fn JSObjectMakeFunction(
         return null;
     };
     const function_object = objectArgFrom(c, function_ref, exception) orelse return null;
-    const display_name = if (strFrom(name)) |string| string.bytes else "";
+    wtf8_scratch.clearRetainingCapacity();
+    const display_name = if (strFrom(name)) |string|
+        jsStringAsWtf8(string, &wtf8_scratch) catch {
+            setException(c, exception, "OutOfMemory");
+            return null;
+        }
+    else
+        "";
     const name_value = Value.strAlloc(c.arena(), display_name) catch {
         setException(c, exception, "OutOfMemory");
         return null;
@@ -22374,23 +22888,33 @@ export fn JSObjectMakeDeferredPromise(ctx: JSContextRef, resolve: [*c]JSObjectRe
         } else setException(c, exception, @errorName(err));
         return null;
     };
-    const p: *promise.Promise = @ptrCast(@alignCast(obj.promiseData().?));
+    const obj_root = machine.pushTempRoot(Value.obj(obj)) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    defer machine.restoreTempRoots(obj_root);
+    const p: *promise.Promise = @ptrCast(@alignCast(machine.tempRoot(obj_root, Value.obj(obj)).asObj().promiseData().?));
     const capability = promise.nativeResolveReject(&machine, p) catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
         } else setException(c, exception, @errorName(err));
         return null;
     };
+    const cap_root = machine.pushTempRootSlice(&.{ capability.resolve, capability.reject }) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    defer machine.restoreTempRoots(cap_root);
 
-    resolve[0] = box(c, capability.resolve) orelse {
+    resolve[0] = box(c, machine.tempRoot(cap_root, capability.resolve)) orelse {
         setException(c, exception, "OutOfMemory");
         return null;
     };
-    reject[0] = box(c, capability.reject) orelse {
+    reject[0] = box(c, machine.tempRoot(cap_root + 1, capability.reject)) orelse {
         setException(c, exception, "OutOfMemory");
         return null;
     };
-    return box(c, Value.obj(obj)) orelse {
+    return box(c, machine.tempRoot(obj_root, Value.obj(obj))) orelse {
         setException(c, exception, "OutOfMemory");
         return null;
     };
@@ -22415,7 +22939,16 @@ fn makeTypedArrayObject(c: *Context, kind: value.TAKind, args: []const Value, ex
         return null;
     };
     defer c.popActiveInterpreter(&machine);
-    const result = machine.makeTypedArray(kind, args) catch |err| {
+    const args_root = machine.pushTempRootSlice(args) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    defer machine.restoreTempRoots(args_root);
+    const rooted_args = if (machine.gc != null)
+        machine.gc_temp_roots.items[args_root .. args_root + args.len]
+    else
+        args;
+    const result = machine.makeTypedArray(kind, rooted_args) catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
         } else {
@@ -23320,10 +23853,64 @@ export fn JSObjectMakeTypedArrayWithBytesNoCopy(
         setException(c, exception, "RangeError: external byte length is not a multiple of the element size");
         return null;
     }
-    const external = makeExternalArrayBuffer(c, bytes, byte_length, bytes_deallocator, deallocator_context, exception) orelse return null;
-    const args = [_]Value{Value.obj(external.object)};
-    return makeTypedArrayObject(c, kind, &args, exception) orelse {
-        _ = external.owner.release();
+    if (byte_length > 0 and bytes == null) {
+        releaseExternalInput(bytes, bytes_deallocator, deallocator_context);
+        setException(c, exception, "TypeError: non-empty external buffer requires non-null bytes");
+        return null;
+    }
+    const owner = c.createExternalBufferOwner(bytes, bytes_deallocator, deallocator_context) catch {
+        releaseExternalInput(bytes, bytes_deallocator, deallocator_context);
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    var owner_transferred = false;
+    defer {
+        if (!owner_transferred) _ = owner.release();
+    }
+    const data: []u8 = if (byte_length == 0)
+        &.{}
+    else
+        @as([*]u8, @ptrCast(bytes.?))[0..byte_length];
+    const gc_saved = gc_mod.setActiveContext(c);
+    defer gc_mod.restoreActiveContext(gc_saved);
+    const sa_saved = strcell.setActiveArena(c.arena());
+    defer _ = strcell.setActiveArena(sa_saved);
+    var machine = c.interpreter();
+    c.pushActiveInterpreter(&machine) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    defer c.popActiveInterpreter(&machine);
+    const buffer_obj = machine.makeExternalArrayBuffer(data, owner) catch |err| {
+        if (err == error.Throw) {
+            if (exception != null) exception[0] = box(c, machine.exception);
+        } else {
+            setException(c, exception, @errorName(err));
+        }
+        return null;
+    };
+    owner_transferred = true;
+    const buf_root = machine.pushTempRoot(Value.obj(buffer_obj)) catch {
+        _ = owner.release();
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    defer machine.restoreTempRoots(buf_root);
+    const rooted_args: []const Value = if (machine.gc != null)
+        machine.gc_temp_roots.items[buf_root .. buf_root + 1]
+    else
+        &.{Value.obj(buffer_obj)};
+    const result = machine.makeTypedArray(kind, rooted_args) catch |err| {
+        if (err == error.Throw) {
+            if (exception != null) exception[0] = box(c, machine.exception);
+        } else {
+            setException(c, exception, @errorName(err));
+        }
+        _ = owner.release();
+        return null;
+    };
+    return boxResult(c, exception, result) orelse {
+        _ = owner.release();
         return null;
     };
 }
@@ -23540,7 +24127,13 @@ export fn JSObjectHasProperty(ctx: JSContextRef, object: JSObjectRef, name: JSSt
     return machine.hasPropertyResult(obj, key_bytes) catch false;
 }
 
-fn propertyKeyBytes(c: *Context, machine: *interp.Interpreter, key_ref: JSValueRef, exception: ExceptionRef) ?[]const u8 {
+fn propertyKeyBytesOwned(
+    c: *Context,
+    machine: *interp.Interpreter,
+    key_ref: JSValueRef,
+    scratch: *std.ArrayListUnmanaged(u8),
+    exception: ExceptionRef,
+) ?[]const u8 {
     const input = valueArgFrom(c, key_ref, exception) orelse return null;
     const key = machine.toPropertyKeyValue(input) catch |err| {
         if (err == error.Throw) {
@@ -23548,22 +24141,30 @@ fn propertyKeyBytes(c: *Context, machine: *interp.Interpreter, key_ref: JSValueR
         } else setException(c, exception, @errorName(err));
         return null;
     };
-    // ToPropertyKey yields a semantic String, not permission to expose its
-    // physical StringCell image. Property lookup consumes canonical WTF-8;
-    // ASCII/current cells borrow while a flat Latin-1 cell converts once in
-    // the context arena. Preserve allocation failure at the public boundary.
-    if (key.isString()) return key.asWtf8(c.arena()) catch {
+    // Copy the canonical WTF-8 / symbol key bytes into non-GC storage so the
+    // returned slice remains valid even if subsequent JS getters, setters, or
+    // Proxy traps trigger moving GC on the StringCell.
+    const raw: []const u8 = if (key.isString())
+        key.asWtf8(c.arena()) catch {
+            setException(c, exception, "OutOfMemory");
+            return null;
+        }
+    else if (key.isObject() and key.asObj().is_symbol)
+        machine.registerSymbol(key.asObj()) catch {
+            setException(c, exception, "OutOfMemory");
+            return null;
+        }
+    else
+        key.toString(c.arena()) catch {
+            setException(c, exception, "OutOfMemory");
+            return null;
+        };
+    scratch.clearRetainingCapacity();
+    scratch.appendSlice(gpa, raw) catch {
         setException(c, exception, "OutOfMemory");
         return null;
     };
-    if (key.isObject() and key.asObj().is_symbol) return machine.registerSymbol(key.asObj()) catch {
-        setException(c, exception, "OutOfMemory");
-        return null;
-    };
-    return key.toString(c.arena()) catch {
-        setException(c, exception, "OutOfMemory");
-        return null;
-    };
+    return scratch.items;
 }
 
 export fn JSObjectHasPropertyForKey(ctx: JSContextRef, object: JSObjectRef, property_key: JSValueRef, exception: ExceptionRef) callconv(.c) bool {
@@ -23579,8 +24180,15 @@ export fn JSObjectHasPropertyForKey(ctx: JSContextRef, object: JSObjectRef, prop
         return false;
     };
     defer c.popActiveInterpreter(&machine);
-    const key = propertyKeyBytes(c, &machine, property_key, exception) orelse return false;
-    return machine.hasPropertyResult(obj, key) catch |err| {
+    const obj_root = machine.pushTempRoot(Value.obj(obj)) catch {
+        setException(c, exception, "OutOfMemory");
+        return false;
+    };
+    defer machine.restoreTempRoots(obj_root);
+    var key_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer key_buf.deinit(gpa);
+    const key = propertyKeyBytesOwned(c, &machine, property_key, &key_buf, exception) orelse return false;
+    return machine.hasPropertyResult(machine.tempRoot(obj_root, Value.obj(obj)).asObj(), key) catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
         } else setException(c, exception, @errorName(err));
@@ -23635,8 +24243,15 @@ export fn JSObjectGetPropertyForKey(ctx: JSContextRef, object: JSObjectRef, prop
         return null;
     };
     defer c.popActiveInterpreter(&machine);
-    const key = propertyKeyBytes(c, &machine, property_key, exception) orelse return null;
-    const result = machine.getProperty(Value.obj(obj), key) catch |err| {
+    const obj_root = machine.pushTempRoot(Value.obj(obj)) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    defer machine.restoreTempRoots(obj_root);
+    var key_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer key_buf.deinit(gpa);
+    const key = propertyKeyBytesOwned(c, &machine, property_key, &key_buf, exception) orelse return null;
+    const result = machine.getProperty(machine.tempRoot(obj_root, Value.obj(obj)), key) catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
         } else setException(c, exception, @errorName(err));
@@ -23663,14 +24278,20 @@ export fn JSObjectSetProperty(ctx: JSContextRef, object: JSObjectRef, name: JSSt
         return;
     };
     defer c.popActiveInterpreter(&machine);
+    const roots = machine.pushTempRootSlice(&.{ Value.obj(obj), property_value }) catch {
+        setException(c, exception, "OutOfMemory");
+        return;
+    };
+    defer machine.restoreTempRoots(roots);
     var wtf8_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer wtf8_buf.deinit(gpa);
     const key_bytes = jsStringAsWtf8(key, &wtf8_buf) catch {
         setException(c, exception, "OutOfMemory");
         return;
     };
-    const had_own = interp.objectHasOwn(obj, key_bytes);
-    const accepted = machine.setMemberResult(Value.obj(obj), key_bytes, property_value, Value.obj(obj)) catch |err| {
+    const had_own = interp.objectHasOwn(machine.tempRoot(roots, Value.obj(obj)).asObj(), key_bytes);
+    const target_val = machine.tempRoot(roots, Value.obj(obj));
+    const accepted = machine.setMemberResult(target_val, key_bytes, machine.tempRoot(roots + 1, property_value), target_val) catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
         } else setException(c, exception, @errorName(err));
@@ -23680,8 +24301,9 @@ export fn JSObjectSetProperty(ctx: JSContextRef, object: JSObjectRef, name: JSSt
         setException(c, exception, "TypeError: property assignment was rejected");
         return;
     }
-    if (!had_own and interp.objectHasOwn(obj, key_bytes)) {
-        obj.setAttr(c.arena(), key_bytes, propAttrFromC(attrs)) catch {
+    const live_obj = machine.tempRoot(roots, Value.obj(obj)).asObj();
+    if (!had_own and interp.objectHasOwn(live_obj, key_bytes)) {
+        live_obj.setAttr(c.arena(), key_bytes, propAttrFromC(attrs)) catch {
             setException(c, exception, "OutOfMemory");
         };
     }
@@ -23739,9 +24361,17 @@ export fn JSObjectSetPropertyForKey(
         return;
     };
     defer c.popActiveInterpreter(&machine);
-    const key = propertyKeyBytes(c, &machine, property_key, exception) orelse return;
-    const had_own = interp.objectHasOwn(obj, key);
-    const accepted = machine.setMemberResult(Value.obj(obj), key, property_value, Value.obj(obj)) catch |err| {
+    const roots = machine.pushTempRootSlice(&.{ Value.obj(obj), property_value }) catch {
+        setException(c, exception, "OutOfMemory");
+        return;
+    };
+    defer machine.restoreTempRoots(roots);
+    var key_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer key_buf.deinit(gpa);
+    const key = propertyKeyBytesOwned(c, &machine, property_key, &key_buf, exception) orelse return;
+    const had_own = interp.objectHasOwn(machine.tempRoot(roots, Value.obj(obj)).asObj(), key);
+    const target_val = machine.tempRoot(roots, Value.obj(obj));
+    const accepted = machine.setMemberResult(target_val, key, machine.tempRoot(roots + 1, property_value), target_val) catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
         } else setException(c, exception, @errorName(err));
@@ -23751,8 +24381,9 @@ export fn JSObjectSetPropertyForKey(
         setException(c, exception, "TypeError: property assignment was rejected");
         return;
     }
-    if (!had_own and interp.objectHasOwn(obj, key)) {
-        obj.setAttr(c.arena(), key, propAttrFromC(attrs)) catch {
+    const live_obj = machine.tempRoot(roots, Value.obj(obj)).asObj();
+    if (!had_own and interp.objectHasOwn(live_obj, key)) {
+        live_obj.setAttr(c.arena(), key, propAttrFromC(attrs)) catch {
             setException(c, exception, "OutOfMemory");
         };
     }
@@ -23771,8 +24402,15 @@ export fn JSObjectDeletePropertyForKey(ctx: JSContextRef, object: JSObjectRef, p
         return false;
     };
     defer c.popActiveInterpreter(&machine);
-    const key = propertyKeyBytes(c, &machine, property_key, exception) orelse return false;
-    return machine.deleteOwn(obj, key) catch |err| {
+    const obj_root = machine.pushTempRoot(Value.obj(obj)) catch {
+        setException(c, exception, "OutOfMemory");
+        return false;
+    };
+    defer machine.restoreTempRoots(obj_root);
+    var key_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer key_buf.deinit(gpa);
+    const key = propertyKeyBytesOwned(c, &machine, property_key, &key_buf, exception) orelse return false;
+    return machine.deleteOwn(machine.tempRoot(obj_root, Value.obj(obj)).asObj(), key) catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
         } else setException(c, exception, @errorName(err));
@@ -23891,15 +24529,19 @@ export fn JSObjectCallAsFunction(ctx: JSContextRef, function: JSObjectRef, this_
         return null;
     };
     defer interpreter.restoreTempRoots(roots);
-    _ = interpreter.pushTempRootSlice(args) catch {
+    const args_root = interpreter.pushTempRootSlice(args) catch {
         setException(c, exception, "OutOfMemory");
         return null;
     };
+    const rooted_args = if (interpreter.gc != null)
+        interpreter.gc_temp_roots.items[args_root .. args_root + argc]
+    else
+        args;
     var result_ref: JSValueRef = null;
     var thrown_ref: JSValueRef = null;
     var result_value = Value.undef();
     var thrown_value = Value.undef();
-    if (obj.hostCallback()) |cb| {
+    if (interpreter.tempRoot(roots, Value.obj(obj)).asObj().hostCallback()) |cb| {
         // Preserve the caller's original C handles, including an echoed result.
         c.recordExecutionTier(.host_callbacks);
         result_ref = cb(ctx, function, this_ref, argc, argv, &thrown_ref);
@@ -23909,7 +24551,11 @@ export fn JSObjectCallAsFunction(ctx: JSContextRef, function: JSObjectRef, this_
             setException(c, &thrown_ref, "TypeError: host callback returned null without exception");
         }
     } else {
-        const outcome = interpreter.callValueWithThis(Value.obj(obj), args, this_value);
+        const outcome = interpreter.callValueWithThis(
+            interpreter.tempRoot(roots, Value.obj(obj)),
+            rooted_args,
+            interpreter.tempRoot(roots + 1, this_value),
+        );
         if (outcome) |v| {
             result_value = v;
             result_ref = @ptrCast(completion);
@@ -24036,10 +24682,16 @@ fn makeHostFunctionObject(
     const cb = callback orelse return error.InvalidCallback;
     const obj = try gc_mod.allocObject(c.gc, c.arena());
     obj.* = .{ .native = hostCallbackNative, .proto = machine.functionProto() };
-    try obj.setHostCallback(c.arena(), cb, c);
-    try obj.setOwn(c.arena(), c.root_shape, "name", try Value.strAlloc(c.arena(), name));
-    try obj.setAttr(c.arena(), "name", .{ .writable = false, .enumerable = false, .configurable = true });
-    return obj;
+    const obj_root = try machine.pushTempRoot(Value.obj(obj));
+    defer machine.restoreTempRoots(obj_root);
+    try machine.tempRoot(obj_root, Value.obj(obj)).asObj().setHostCallback(c.arena(), cb, c);
+    const name_val = try Value.strAlloc(c.arena(), name);
+    const name_root = try machine.pushTempRoot(name_val);
+    defer machine.restoreTempRoots(name_root);
+    const live_obj = machine.tempRoot(obj_root, Value.obj(obj)).asObj();
+    try live_obj.setOwn(c.arena(), c.root_shape, "name", machine.tempRoot(name_root, name_val));
+    try live_obj.setAttr(c.arena(), "name", .{ .writable = false, .enumerable = false, .configurable = true });
+    return machine.tempRoot(obj_root, Value.obj(obj)).asObj();
 }
 
 fn installStaticFunctions(
@@ -24048,13 +24700,18 @@ fn installStaticFunctions(
     target: *Object,
     class: *CClass,
 ) !void {
+    const target_root = try machine.pushTempRoot(Value.obj(target));
+    defer machine.restoreTempRoots(target_root);
     for (class.static_functions) |entry| {
         const name_ptr = entry.name orelse continue;
         const callback = entry.call_as_function orelse continue;
         const name = std.mem.span(name_ptr);
         const function = try makeHostFunctionObject(c, machine, name, callback);
-        try target.setOwn(c.arena(), c.root_shape, name, Value.obj(function));
-        try target.setAttr(c.arena(), name, propAttrFromC(entry.attributes));
+        const fn_root = try machine.pushTempRoot(Value.obj(function));
+        defer machine.restoreTempRoots(fn_root);
+        const live_target = machine.tempRoot(target_root, Value.obj(target)).asObj();
+        try live_target.setOwn(c.arena(), c.root_shape, name, machine.tempRoot(fn_root, Value.obj(function)));
+        try live_target.setAttr(c.arena(), name, propAttrFromC(entry.attributes));
     }
 }
 
@@ -24064,29 +24721,35 @@ fn installStaticFunctionChain(
     target: *Object,
     class: *CClass,
 ) !void {
-    if (class.parent) |parent| try installStaticFunctionChain(c, machine, target, parent);
-    try installStaticFunctions(c, machine, target, class);
+    const target_root = try machine.pushTempRoot(Value.obj(target));
+    defer machine.restoreTempRoots(target_root);
+    if (class.parent) |parent| try installStaticFunctionChain(c, machine, machine.tempRoot(target_root, Value.obj(target)).asObj(), parent);
+    try installStaticFunctions(c, machine, machine.tempRoot(target_root, Value.obj(target)).asObj(), class);
 }
 
 fn ensureClassPrototype(c: *Context, machine: *interp.Interpreter, class: *CClass) !*Object {
     const class_ref: *anyopaque = @ptrCast(class);
     if (c.findCApiClassPrototype(class_ref)) |prototype| return prototype;
 
-    const prototype = (try machine.newObject()).asObj();
+    const proto_val = try machine.newObject();
+    const proto_root = try machine.pushTempRoot(proto_val);
+    defer machine.restoreTempRoots(proto_root);
     if (class.parent) |parent| {
         if ((parent.definition.attributes & kJSClassAttributeNoAutomaticPrototype) == 0) {
-            prototype.setProtoAtomic(try ensureClassPrototype(c, machine, parent));
+            const parent_proto = try ensureClassPrototype(c, machine, parent);
+            machine.tempRoot(proto_root, proto_val).asObj().setProtoAtomic(parent_proto);
         } else {
-            try installStaticFunctionChain(c, machine, prototype, parent);
+            try installStaticFunctionChain(c, machine, machine.tempRoot(proto_root, proto_val).asObj(), parent);
         }
     }
-    try installStaticFunctions(c, machine, prototype, class);
+    try installStaticFunctions(c, machine, machine.tempRoot(proto_root, proto_val).asObj(), class);
     if (!retainClass(class)) return error.ReferenceCountOverflow;
-    c.createCApiClassPrototype(class_ref, prototype, finishClassPrototype) catch |err| {
+    const live_proto = machine.tempRoot(proto_root, proto_val).asObj();
+    c.createCApiClassPrototype(class_ref, live_proto, finishClassPrototype) catch |err| {
         releaseClass(class);
         return err;
     };
-    return prototype;
+    return machine.tempRoot(proto_root, proto_val).asObj();
 }
 
 export fn JSObjectMakeFunctionWithCallback(ctx: JSContextRef, name: JSStringRef, callback: JSObjectCallAsFunctionCallback) callconv(.c) JSObjectRef {
@@ -24099,7 +24762,9 @@ export fn JSObjectMakeFunctionWithCallback(ctx: JSContextRef, name: JSStringRef,
     var machine = c.interpreter();
     c.pushActiveInterpreter(&machine) catch return null;
     defer c.popActiveInterpreter(&machine);
-    const name_bytes = if (strFrom(name)) |s| s.bytes else "";
+    var wtf8_scratch: std.ArrayListUnmanaged(u8) = .empty;
+    defer wtf8_scratch.deinit(gpa);
+    const name_bytes = if (strFrom(name)) |s| jsStringAsWtf8(s, &wtf8_scratch) catch return null else "";
     const obj = makeHostFunctionObject(c, &machine, name_bytes, cb) catch return null;
     return box(c, Value.obj(obj));
 }
@@ -24117,23 +24782,84 @@ export fn JSObjectCallAsConstructor(ctx: JSContextRef, constructor: JSObjectRef,
     var collected = collectArgs(c, argc, argv, exception) orelse return null;
     defer collected.deinit();
     const args = collected.slice();
+    const completion = boxFresh(c, Value.undef()) orelse {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    const parent = gc_mod.currentInterpreter();
+    const nested = if (parent) |caller| caller.gc_realm_context == @as(*anyopaque, @ptrCast(c)) else false;
     const gc_saved = gc_mod.setActiveContext(c);
     defer gc_mod.restoreActiveContext(gc_saved);
     const sa_saved = strcell.setActiveArena(c.arena());
     defer _ = strcell.setActiveArena(sa_saved);
     var interpreter = c.interpreter();
+    interpreter.gc_root_allocator = c.gpa;
+    if (nested) {
+        interpreter.steps = parent.?.steps;
+        interpreter.step_budget = parent.?.step_budget;
+    }
+    defer if (nested) {
+        parent.?.steps = interpreter.steps;
+        parent.?.step_limit = 0;
+    };
     c.pushActiveInterpreter(&interpreter) catch {
         setException(c, exception, "OutOfMemory");
         return null;
     };
     defer c.popActiveInterpreter(&interpreter);
-    const res = interpreter.construct(Value.obj(obj), args) catch |err| {
-        if (err == error.Throw) {
-            if (exception != null) exception[0] = box(c, interpreter.exception);
-        } else setException(c, exception, @errorName(err));
+    const scope = interpreter.enterAsyncContextScope();
+    defer scope.leave();
+    const roots = interpreter.pushTempRootSlice(&.{ Value.obj(obj), Value.undef(), Value.undef() }) catch {
+        setException(c, exception, "OutOfMemory");
         return null;
     };
-    return boxResult(c, exception, res);
+    defer interpreter.restoreTempRoots(roots);
+    const args_root = interpreter.pushTempRootSlice(args) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    const rooted_args = if (interpreter.gc != null)
+        interpreter.gc_temp_roots.items[args_root .. args_root + argc]
+    else
+        args;
+    var result_ref: JSObjectRef = null;
+    var thrown_ref: JSValueRef = null;
+    var result_value = Value.undef();
+    var thrown_value = Value.undef();
+    const outcome = interpreter.construct(interpreter.tempRoot(roots, Value.obj(obj)), rooted_args);
+    if (outcome) |v| {
+        result_value = v;
+        result_ref = @ptrCast(completion);
+    } else |err| {
+        if (err == error.Throw) {
+            thrown_value = interpreter.exception;
+            completion.value = thrown_value;
+            thrown_ref = @ptrCast(completion);
+        } else setException(c, &thrown_ref, @errorName(err));
+    }
+    if (thrown_ref) |ref| thrown_value = valueArgFrom(c, ref, exception) orelse return null;
+    interpreter.setTempRoot(roots + 1, result_value);
+    interpreter.setTempRoot(roots + 2, thrown_value);
+    if (!nested) interpreter.drainHostMicrotasks() catch |err| {
+        if (result_ref != null) {
+            result_ref = null;
+            if (err == error.Throw) {
+                thrown_value = interpreter.exception;
+                completion.value = thrown_value;
+                thrown_ref = @ptrCast(completion);
+            } else {
+                setException(c, &thrown_ref, @errorName(err));
+                thrown_value = valueFromContext(c, thrown_ref) orelse Value.undef();
+            }
+            interpreter.setTempRoot(roots + 2, thrown_value);
+        }
+    };
+    if (result_ref) |ref| boxedFrom(ref).?.value = interpreter.tempRoot(roots + 1, result_value);
+    if (thrown_ref) |ref| {
+        boxedFrom(ref).?.value = interpreter.tempRoot(roots + 2, thrown_value);
+        if (exception != null) exception[0] = ref;
+    }
+    return result_ref;
 }
 
 export fn JSObjectIsFunction(ctx: JSContextRef, object: JSObjectRef) callconv(.c) bool {
@@ -24162,16 +24888,24 @@ export fn JSObjectCopyPropertyNames(ctx: JSContextRef, object: JSObjectRef) call
     defer key_snapshot.deinit();
     const keys = key_snapshot.items;
     const array = gpa.create(PropertyNameArray) catch return null;
-    errdefer gpa.destroy(array);
-    const names = gpa.alloc(*JsString, keys.len) catch return null;
-    errdefer gpa.free(names);
+    var names_opt: ?[]*JsString = null;
     var initialized: usize = 0;
-    errdefer for (names[0..initialized]) |name| name.release();
+    var ok = false;
+    defer if (!ok) {
+        if (names_opt) |names| {
+            for (names[0..initialized]) |name| name.release();
+            gpa.free(names);
+        }
+        gpa.destroy(array);
+    };
+    const names = gpa.alloc(*JsString, keys.len) catch return null;
+    names_opt = names;
     for (keys, names) |key, *slot| {
         slot.* = JsString.create(gpa, key) catch return null;
         initialized += 1;
     }
     array.* = .{ .names = names };
+    ok = true;
     return @ptrCast(array);
 }
 
@@ -24213,7 +24947,10 @@ export fn JSPropertyNameArrayGetNameAtIndex(ref: JSPropertyNameArrayRef, index: 
 export fn JSPropertyNameAccumulatorAddName(ref: JSPropertyNameAccumulatorRef, property_name: JSStringRef) callconv(.c) void {
     const accumulator: *PropertyNameAccumulator = @ptrCast(@alignCast(ref orelse return));
     const name = strFrom(property_name) orelse return;
-    accumulator.addBytes(name.bytes);
+    var wtf8_scratch: std.ArrayListUnmanaged(u8) = .empty;
+    defer wtf8_scratch.deinit(gpa);
+    const bytes = jsStringAsWtf8(name, &wtf8_scratch) catch return;
+    accumulator.addBytes(bytes);
 }
 
 // ---- JSString lifecycle ------------------------------------------------
@@ -25867,6 +26604,61 @@ test "C-API: a stack frame mapper renames, moves and hides frames" {
     stack = try testEvaluateText(ctx, "Error.stackTraceLimit = 10; outer()", "plain.js", &buffer);
     try std.testing.expect(std.mem.indexOf(u8, stack, "at inner (generated.js:2:") != null);
     try std.testing.expect(std.mem.indexOf(u8, stack, "hidden") != null);
+}
+
+test "C-API: a host sets the time that Date reads" {
+    const ctx = JSGlobalContextCreate(null) orelse return error.JSCInitFailed;
+    defer JSGlobalContextRelease(ctx);
+    var buffer: [256]u8 = undefined;
+    ZJSContextSetDateNow(ctx, 819331200000);
+    const read = "[Date.now(), +new Date(), new Date(5).getTime(), Date().includes('1995')].join()";
+    try std.testing.expectEqualStrings("819331200000,819331200000,5,true", try testEvaluateText(ctx, read, null, &buffer));
+    // Without a date, Intl formats the current time as well.
+    const format = "(f => [f.format(), f.format(undefined), f.formatToParts().at(-1).value].join())(new Intl.DateTimeFormat('en-US', { timeZone: 'UTC' }))";
+    try std.testing.expectEqualStrings("12/19/1995,12/19/1995,1995", try testEvaluateText(ctx, format, null, &buffer));
+    ZJSContextSetDateNow(ctx, -5);
+    try std.testing.expectEqualStrings("-5,-5", try testEvaluateText(ctx, "[Date.now(), +new Date()].join()", null, &buffer));
+    ZJSContextSetDateNow(ctx, 1.5);
+    try std.testing.expectEqualStrings("1.5,1", try testEvaluateText(ctx, "[Date.now(), +new Date()].join()", null, &buffer));
+    ZJSContextSetDateNow(ctx, std.math.nan(f64));
+    try std.testing.expectEqualStrings("true", try testEvaluateText(ctx, "String(Date.now() > 1.7e12 && new Date() > 1.7e12)", null, &buffer));
+}
+
+fn testCaptureStack(ctx: JSContextRef, _: JSObjectRef, _: JSObjectRef, argc: usize, argv: [*c]const JSValueRef, exception: ExceptionRef) callconv(.c) JSValueRef {
+    return JSValueMakeBoolean(ctx, ZJSErrorCaptureStackFrames(ctx, argv[0], if (argc > 1) argv[1] else null, exception));
+}
+
+fn testStackFrames(ctx: JSContextRef, _: JSObjectRef, _: JSObjectRef, _: usize, argv: [*c]const JSValueRef, _: ExceptionRef) callconv(.c) JSValueRef {
+    const text = ZJSErrorCopyStackFrames(ctx, argv[0]);
+    if (text == null) return JSValueMakeNull(ctx);
+    defer JSStringRelease(text);
+    return JSValueMakeString(ctx, text);
+}
+
+test "C-API: a host reads an error's frames and captures them below a caller" {
+    const ctx = JSGlobalContextCreate(null) orelse return error.JSCInitFailed;
+    defer JSGlobalContextRelease(ctx);
+    inline for (.{ .{ "capture", testCaptureStack }, .{ "frames", testStackFrames } }) |entry| {
+        const name = JSStringCreateWithUTF8CString(entry[0]) orelse return error.StringInitFailed;
+        defer JSStringRelease(name);
+        const function = JSObjectMakeFunctionWithCallback(ctx, name, entry[1]) orelse return error.FunctionInitFailed;
+        JSObjectSetProperty(ctx, JSContextGetGlobalObject(ctx), name, @ptrCast(function), 0, null);
+    }
+    var buffer: [512]u8 = undefined;
+    _ = try testEvaluateText(ctx,
+        \\var early = new Error('early');
+        \\var names = error => JSON.parse(frames(error)).map(frame => frame[0]).join();
+        \\function inner(caller) { return caller === undefined ? capture(early) : capture(early, caller); }
+        \\function outer(caller) { inner(caller); return names(early); }
+        \\class Made { constructor() { this.error = new Error('x'); } }
+        \\function unused() {}
+    , "frames.js", &buffer);
+    try std.testing.expectEqualStrings("inner,outer,", try testEvaluateText(ctx, "outer()", null, &buffer));
+    try std.testing.expectEqualStrings("outer,", try testEvaluateText(ctx, "outer(inner)", null, &buffer));
+    try std.testing.expectEqualStrings("", try testEvaluateText(ctx, "outer(unused)", null, &buffer));
+    try std.testing.expectEqualStrings("Error: early", try testEvaluateText(ctx, "early.stack", null, &buffer));
+    try std.testing.expectEqualStrings("Made,frames.js,5,constructor", try testEvaluateText(ctx, "(frame => [frame[0], frame[1], frame[2], frame[4]].join())(JSON.parse(frames(new Made().error))[0])", null, &buffer));
+    try std.testing.expectEqualStrings("null,false", try testEvaluateText(ctx, "[frames({}), capture({})].map(String).join()", null, &buffer));
 }
 
 test "C-API: cleanup callbacks run after a host call that collected" {

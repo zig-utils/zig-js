@@ -155,6 +155,21 @@ typedef struct {
 typedef bool (*ZJSStackFrameMapper)(void* userData, const char* url, size_t urlLength, ZJSStackFramePosition* position);
 JS_EXPORT void ZJSContextSetStackFrameMapper(JSContextRef ctx, ZJSStackFrameMapper mapper, void* userData);
 
+/* What the realm's Date takes for the current time, in milliseconds since the
+ * epoch, for hosts that mock it. NaN goes back to the system clock. */
+JS_EXPORT void ZJSContextSetDateNow(JSContextRef ctx, double milliseconds);
+/* The frames of an error's stack as JSON, newest first: [[functionName, url,
+ * line, column, kind, isAsync, scriptId], ...], after the mapper and
+ * Error.stackTraceLimit.
+ * `kind` is "function", "constructor", "module", "global", "eval", "wasm" or
+ * "none"; positions count from one, 0 when unknown. NULL when `value` is not an
+ * error; release with JSStringRelease. */
+JS_EXPORT JSStringRef ZJSErrorCopyStackFrames(JSContextRef ctx, JSValueRef value);
+/* Give an error the frames of the code that is running now. With a function as
+ * `caller` (or NULL), keep only the frames below its newest call: none when it
+ * is not running. False when `value` is not an error. */
+JS_EXPORT bool ZJSErrorCaptureStackFrames(JSContextRef ctx, JSValueRef value, JSValueRef caller, JSValueRef* exception);
+
 /* JSEvaluateScript for a script held as `length` bytes of UTF-8, without a
  * JSString (which keeps UTF-8 and UTF-16 copies of a large bundle). */
 JS_EXPORT JSValueRef ZJSEvaluateScriptUTF8(JSContextRef ctx, const char* utf8, size_t length,

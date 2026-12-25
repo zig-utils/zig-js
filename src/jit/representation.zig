@@ -64,6 +64,7 @@ pub const ConversionKind = enum(u8) {
     unbox_float64_guarded = 7,
     unbox_int32_guarded = 8,
     unbox_boolean_guarded = 9,
+    unbox_uint32_guarded = 10,
 };
 
 pub const ValueEntry = struct {
@@ -175,6 +176,11 @@ fn binaryOperandsProvenNumeric(entries: []const ValueEntry, node: optimizer.Valu
         entries[node.lhs].fact.isNumber() and entries[node.rhs].fact.isNumber();
 }
 
+fn binaryOperandsCannotBeBigInt(entries: []const ValueEntry, node: optimizer.ValueNode) bool {
+    return node.lhs < entries.len and node.rhs < entries.len and
+        (entries[node.lhs].fact != .unknown or entries[node.rhs].fact != .unknown);
+}
+
 fn mayProduceManaged(entries: []const ValueEntry, node: optimizer.ValueNode) bool {
     return switch (node.kind) {
         .argument,
@@ -207,6 +213,8 @@ fn mayProduceManaged(entries: []const ValueEntry, node: optimizer.ValueNode) boo
         .interpreter_value,
         => true,
         .add => node.may_have_effect and !binaryOperandsProvenNumeric(entries, node),
+        .sub, .mul, .div, .mod, .pow, .bit_and, .bit_or, .bit_xor, .shl, .shr => node.may_have_effect and !binaryOperandsCannotBeBigInt(entries, node),
+        .neg, .inc, .dec, .bit_not => node.may_have_effect and (node.lhs >= entries.len or entries[node.lhs].fact == .unknown),
         else => false,
     };
 }
@@ -241,7 +249,7 @@ pub fn conversionBetween(from: Representation, to: Representation) ConversionKin
             else => .unbox_float64_guarded,
         },
         .int32 => .unbox_int32_guarded,
-        .uint32 => .unbox_int32_guarded,
+        .uint32 => .unbox_uint32_guarded,
         .boolean => .unbox_boolean_guarded,
         .boxed_managed, .boxed_primitive => switch (from) {
             .int32 => .box_int32,
@@ -409,10 +417,12 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
             if (has_exceptional_in[b]) continue;
             const edges_to_b = in_edges[in_off[b]..in_off[b + 1]];
             if (edges_to_b.len == 0) continue;
+            var phi_ordinal: usize = 0;
             for (blk_nodes[blk_node_off[b]..blk_node_off[b + 1]]) |id| {
                 const node = nodes[id];
                 if (node.kind != .block_argument) continue;
-                const slot: usize = @intCast(node.immediate);
+                const slot = phi_ordinal;
+                phi_ordinal += 1;
                 var entry_origin: ?optimizer.ValueId = null;
                 var ok = true;
                 for (edges_to_b) |ei| {
@@ -451,26 +461,31 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
         }
     }
 
-    // 4. Monotone forward RPO pass (up to 4 iterations): join `block_argument`
+    // 4. Monotone forward RPO pass to full convergence: join `block_argument`
     //    facts across loop-invariant phis and inductive numeric accumulators,
-    //    and propagate through binary expressions.
+    //    and propagate through binary expressions. If the safety iteration cap
+    //    is ever reached without convergence, fail-closed remaining entries to
+    //    `.unknown` / `.boxed_managed`.
+    const max_fact_iters: usize = @max(@as(usize, 64), n_blocks * 4);
     var fact_changed = true;
     var fact_iter: usize = 0;
-    while (fact_changed and fact_iter < 4) : (fact_iter += 1) {
+    while (fact_changed and fact_iter < max_fact_iters) : (fact_iter += 1) {
         fact_changed = false;
         for (rpo.items) |b| {
             const edges_to_b = in_edges[in_off[b]..in_off[b + 1]];
+            var fact_phi_ordinal: usize = 0;
             for (blk_nodes[blk_node_off[b]..blk_node_off[b + 1]]) |id| {
                 const node = nodes[id];
                 const prev_fact = entries[id].fact;
                 var fact = prev_fact;
                 switch (node.kind) {
                     .block_argument => {
+                        const slot = fact_phi_ordinal;
+                        fact_phi_ordinal += 1;
                         if (!has_exceptional_in[b] and edges_to_b.len > 0) {
                             if (inv_origin[id] != id) {
                                 fact = entries[inv_origin[id]].fact;
                             } else {
-                                const slot: usize = @intCast(node.immediate);
                                 var joined: ?optimizer.ValueFact = null;
                                 var all_entry_ok = true;
                                 var all_back_invariant = true;
@@ -539,6 +554,10 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
                                 fact = optimizer.transferBinaryFact(node.kind, fl, fr);
                             } else if (mayProduceManaged(entries, node)) {
                                 fact = .unknown;
+                            } else if (node.kind == .sub or node.kind == .mul or node.kind == .div or node.kind == .mod) {
+                                // At least one operand is proven non-BigInt, so
+                                // normal completion always yields a Number.
+                                fact = .number_any;
                             }
                         } else if (mayProduceManaged(entries, node)) {
                             fact = .unknown;
@@ -558,6 +577,23 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
                     };
                     fact_changed = true;
                 }
+            }
+        }
+    }
+    if (fact_changed) {
+        // Did not reach a fixed point within safety cap: fail-closed all
+        // non-leaf entries to `.boxed_managed` so no stale narrow type survives.
+        for (nodes, 0..) |node, id| {
+            switch (node.kind) {
+                .constant, .true, .false, .null, .undefined => {},
+                else => {
+                    entries[id] = .{
+                        .fact = .unknown,
+                        .repr = .boxed_managed,
+                        .reg_class = .gpr,
+                        .needs_gc_root = true,
+                    };
+                },
             }
         }
     }
@@ -598,7 +634,39 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
                 });
                 switch (conv) {
                     .box_int32, .box_uint32, .box_float64, .box_boolean => stats.boxing_boundaries += 1,
-                    .unbox_float64_guarded, .unbox_int32_guarded, .unbox_boolean_guarded => stats.guarded_unbox_boundaries += 1,
+                    .unbox_float64_guarded, .unbox_int32_guarded, .unbox_uint32_guarded, .unbox_boolean_guarded => stats.guarded_unbox_boundaries += 1,
+                    else => {},
+                }
+            }
+        }
+    }
+
+    // 4a-2. Phi-edge argument boundaries (`BoundaryRole.edge_arg`): record
+    // explicit conversions whenever an edge argument's representation differs
+    // from the destination `block_argument`'s representation.
+    for (graph.edges) |e| {
+        if (e.to >= n_blocks or e.argument_count == 0) continue;
+        var slot: usize = 0;
+        for (blk_nodes[blk_node_off[e.to]..blk_node_off[e.to + 1]]) |dst_id| {
+            if (nodes[dst_id].kind != .block_argument) continue;
+            if (slot >= e.argument_count) break;
+            const src_id = graph.edge_arguments[e.first_argument + slot];
+            slot += 1;
+            if (src_id >= n_nodes) continue;
+            const from = entries[src_id].repr;
+            const to = entries[dst_id].repr;
+            const conv = conversionBetween(from, to);
+            if (conv != .none) {
+                try conversions.append(allocator, .{
+                    .value = src_id,
+                    .from = from,
+                    .to = to,
+                    .kind = conv,
+                    .role = .edge_arg,
+                });
+                switch (conv) {
+                    .box_int32, .box_uint32, .box_float64, .box_boolean => stats.boxing_boundaries += 1,
+                    .unbox_float64_guarded, .unbox_int32_guarded, .unbox_uint32_guarded, .unbox_boolean_guarded => stats.guarded_unbox_boundaries += 1,
                     else => {},
                 }
             }

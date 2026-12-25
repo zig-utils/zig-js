@@ -54,24 +54,52 @@ fn allocateCycleId() u64 {
 
 pub const RootHandshake = struct {
     /// Cycle id the collector currently wants roots for; 0 when idle.
-    /// Kept on its own cache line so mutator `acks.fetchAdd` traffic never
-    /// invalidates the read-mostly `request` line polled at every safepoint.
+    /// Kept on its own cache line so mutator ack traffic never invalidates the
+    /// read-mostly `request` line polled at every safepoint.
     request: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
     /// Mutators the collector expects to publish for this request.
     expected: std.atomic.Value(u32) = .init(0),
-    /// Mutators that have published for the current request.
-    acks: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+    /// Monotonic per-handshake open sequence (low 32 bits packed into `ack_state`).
+    open_seq: std.atomic.Value(u32) = .init(0),
+    /// Packed `(open_seq << 32) | ack_count` so stale-cycle acks from a late
+    /// mutator can never credit a newly opened cycle.
+    ack_state: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
 
-    /// The cycle this thread last published for. Per-thread; compared against
-    /// the (globally unique) request id, so it disambiguates across handshakes.
-    threadlocal var published: u64 = 0;
+    const PublishedEntry = struct {
+        handshake: ?*const RootHandshake = null,
+        cycle: u64 = 0,
+    };
+    /// Per-thread table of last published cycle per handshake, so nested or
+    /// multi-Context handshakes on the same thread never clobber each other.
+    threadlocal var published: [8]PublishedEntry = @splat(.{});
+    threadlocal var published_next: usize = 0;
+
+    fn hasPublished(self: *const RootHandshake, req: u64) bool {
+        for (published) |entry| {
+            if (entry.handshake == self and entry.cycle == req) return true;
+        }
+        return false;
+    }
+
+    fn recordPublished(self: *const RootHandshake, req: u64) void {
+        for (&published) |*entry| {
+            if (entry.handshake == self or entry.handshake == null) {
+                entry.* = .{ .handshake = self, .cycle = req };
+                return;
+            }
+        }
+        const slot = published_next & (published.len - 1);
+        published_next +%= 1;
+        published[slot] = .{ .handshake = self, .cycle = req };
+    }
 
     /// Collector: open a request expecting `expected_mutators` running threads
     /// to publish. Returns the unique cycle id. The `request` store is `release`
-    /// so a mutator that acquire-loads it also observes the reset acks/expected.
+    /// so a mutator that acquire-loads it also observes the reset ack_state/expected.
     pub fn open(self: *RootHandshake, expected_mutators: u32) u64 {
         const cycle = allocateCycleId();
-        self.acks.store(0, .monotonic);
+        const seq = self.open_seq.fetchAdd(1, .monotonic) +% 1;
+        self.ack_state.store(@as(u64, seq) << 32, .monotonic);
         self.expected.store(expected_mutators, .monotonic);
         self.request.store(cycle, .release);
         return cycle;
@@ -82,15 +110,35 @@ pub const RootHandshake = struct {
     /// and non-blocking — returns at once when nothing is pending. The caller
     /// must hold no per-structure lock here (safepoints are between bytecodes).
     ///
-    /// The ack `fetchAdd` is `release` and `waitForRoots` acquire-loads the same
-    /// counter, so the collector observes every write `publish` made (the marks)
-    /// before it counts the ack.
+    /// The ack CAS is `acq_rel` and `waitForRoots` acquire-loads `ack_state`,
+    /// so the collector observes every write `publish` made (the marks) before
+    /// it counts the ack, and stale-cycle acks are dropped atomically.
     pub fn serviceSafepoint(self: *RootHandshake, arg: anytype, comptime publish: fn (@TypeOf(arg)) void) void {
         const req = self.request.load(.acquire);
-        if (req == 0 or published == req) return;
+        if (req == 0 or self.hasPublished(req)) return;
+        const seq = self.open_seq.load(.acquire);
+        // Re-check that `request` did not advance past `req` before we captured `seq`.
+        if (self.request.load(.acquire) != req) return;
         publish(arg);
-        published = req;
-        _ = self.acks.fetchAdd(1, .release);
+        self.recordPublished(req);
+        var cur = self.ack_state.load(.acquire);
+        while ((cur >> 32) == seq) {
+            const count: u32 = @truncate(cur);
+            const next = (@as(u64, seq) << 32) | @as(u64, count + 1);
+            if (self.ack_state.cmpxchgWeak(cur, next, .acq_rel, .acquire)) |actual| {
+                cur = actual;
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Number of acks recorded for the current open sequence.
+    pub fn ackCount(self: *const RootHandshake) u32 {
+        const seq = self.open_seq.load(.acquire);
+        const state = self.ack_state.load(.acquire);
+        if ((state >> 32) != seq) return 0;
+        return @truncate(state);
     }
 
     /// Collector: spin until every expected mutator has published. Sound to spin
@@ -98,13 +146,14 @@ pub const RootHandshake = struct {
     /// ack; only already-parked mutators (counted out of `expected`) won't, and
     /// their roots are published via the park-record path instead.
     pub fn waitForRoots(self: *const RootHandshake) void {
-        while (self.acks.load(.acquire) < self.expected.load(.acquire))
+        const expected_count = self.expected.load(.acquire);
+        while (self.ackCount() < expected_count)
             std.atomic.spinLoopHint();
     }
 
     /// Whether all expected mutators have published (non-blocking poll).
     pub fn allPublished(self: *const RootHandshake) bool {
-        return self.acks.load(.acquire) >= self.expected.load(.acquire);
+        return self.ackCount() >= self.expected.load(.acquire);
     }
 
     /// Collector: close the request once roots are gathered.
@@ -170,7 +219,7 @@ test "RootHandshake: collector gathers every running mutator's roots without blo
     for (&pool) |*th| th.join();
 
     // Every mutator published exactly its own roots; the collector saw them all.
-    try std.testing.expectEqual(@as(u32, nworkers), shared.hs.acks.load(.acquire));
+    try std.testing.expectEqual(@as(u32, nworkers), shared.hs.ackCount());
     const all_bits: u32 = (@as(u32, 1) << nworkers) - 1;
     try std.testing.expectEqual(all_bits, shared.published_mask.load(.acquire));
     try std.testing.expect(shared.guarded > 0); // real contended work happened
@@ -213,6 +262,8 @@ test "RootHandshake: idle safepoints are no-ops and reopened cycles re-collect" 
 }
 
 test "RootHandshake: cycle allocation never publishes idle zero" {
+    const saved_cycle = next_cycle.load(.acquire);
+    defer next_cycle.store(saved_cycle, .release);
     next_cycle.store(std.math.maxInt(u64), .release);
 
     var hs = RootHandshake{};

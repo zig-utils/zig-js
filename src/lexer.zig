@@ -1473,13 +1473,17 @@ pub const Lexer = struct {
             },
             .digit => {
                 const num = try self.lexNumber();
-                if (self.i < self.src.len) if (self.identStartLen()) |identifier_start_len| {
-                    if (identifier_start_len == 0) {
-                        const identifier_start = self.i;
-                        return self.fail(LexError.UnexpectedCharacter, .numeric_escaped_identifier, identifier_start);
+                if (self.i < self.src.len) {
+                    if (std.ascii.isDigit(self.src[self.i]))
+                        return self.fail(LexError.UnexpectedCharacter, .numeric_identifier, start);
+                    if (self.identStartLen()) |identifier_start_len| {
+                        if (identifier_start_len == 0) {
+                            const identifier_start = self.i;
+                            return self.fail(LexError.UnexpectedCharacter, .numeric_escaped_identifier, identifier_start);
+                        }
+                        return self.fail(LexError.UnexpectedCharacter, .numeric_identifier, start);
                     }
-                    return self.fail(LexError.UnexpectedCharacter, .numeric_identifier, start);
-                };
+                }
                 return num;
             },
             .quote => return self.lexString(),
@@ -1487,13 +1491,17 @@ pub const Lexer = struct {
             .dot => {
                 if (std.ascii.isDigit(self.peek2())) {
                     const num = try self.lexNumber();
-                    if (self.i < self.src.len) if (self.identStartLen()) |identifier_start_len| {
-                        if (identifier_start_len == 0) {
-                            const identifier_start = self.i;
-                            return self.fail(LexError.UnexpectedCharacter, .numeric_escaped_identifier, identifier_start);
+                    if (self.i < self.src.len) {
+                        if (std.ascii.isDigit(self.src[self.i]))
+                            return self.fail(LexError.UnexpectedCharacter, .numeric_identifier, start);
+                        if (self.identStartLen()) |identifier_start_len| {
+                            if (identifier_start_len == 0) {
+                                const identifier_start = self.i;
+                                return self.fail(LexError.UnexpectedCharacter, .numeric_escaped_identifier, identifier_start);
+                            }
+                            return self.fail(LexError.UnexpectedCharacter, .numeric_identifier, start);
                         }
-                        return self.fail(LexError.UnexpectedCharacter, .numeric_identifier, start);
-                    };
+                    }
                     return num;
                 }
             },
@@ -1894,7 +1902,11 @@ pub const Lexer = struct {
                     while (j < self.src.len) {
                         const ch = self.src[j];
                         if (ch < '0' or ch > '9') break;
-                        if (exp_val < 1000) exp_val = exp_val * 10 + (ch - '0');
+                        if (exp_val >= 1000) {
+                            ok = false;
+                            break;
+                        }
+                        exp_val = exp_val * 10 + (ch - '0');
                         j += 1;
                     }
                     if (j == exp_start) {
@@ -1934,15 +1946,31 @@ pub const Lexer = struct {
                 }
             }
         }
+        const int_start = self.i;
         while (self.i < self.src.len and (std.ascii.isDigit(self.src[self.i]) or self.src[self.i] == '_')) self.i += 1;
-        if (self.peek() == '.') {
-            self.i += 1;
-            while (self.i < self.src.len and (std.ascii.isDigit(self.src[self.i]) or self.src[self.i] == '_')) self.i += 1;
-        }
-        if (self.peek() == 'e' or self.peek() == 'E') {
-            self.i += 1;
-            if (self.peek() == '+' or self.peek() == '-') self.i += 1;
-            while (self.i < self.src.len and (std.ascii.isDigit(self.src[self.i]) or self.src[self.i] == '_')) self.i += 1;
+        const int_end = self.i;
+        // ECMA-262 12.9.3 + B.1.1: a LegacyOctalIntegerLiteral (`0` followed
+        // strictly by octal digits `0`-`7`) terminates before `.` or `e`/`E`
+        // (so `012.toString()` accesses property `.toString` on `10`, while
+        // `012.5` and `012e2` are SyntaxErrors). A NonOctalDecimalIntegerLiteral
+        // containing `8` or `9` (e.g. `08.5`, `09e2`) still accepts `.` / `e`.
+        const is_legacy_octal_int = blk: {
+            if (int_end - int_start <= 1 or self.src[int_start] != '0') break :blk false;
+            for (self.src[int_start..int_end]) |c| {
+                if (c < '0' or c > '7') break :blk false;
+            }
+            break :blk true;
+        };
+        if (!is_legacy_octal_int) {
+            if (self.peek() == '.') {
+                self.i += 1;
+                while (self.i < self.src.len and (std.ascii.isDigit(self.src[self.i]) or self.src[self.i] == '_')) self.i += 1;
+            }
+            if (self.peek() == 'e' or self.peek() == 'E') {
+                self.i += 1;
+                if (self.peek() == '+' or self.peek() == '-') self.i += 1;
+                while (self.i < self.src.len and (std.ascii.isDigit(self.src[self.i]) or self.src[self.i] == '_')) self.i += 1;
+            }
         }
         // Decimal separators must sit between two decimal digits — `.`, `e`,
         // signs, and the `n` suffix are not digits, so e.g. `1_.5`, `1_e3`, `1_n`
@@ -1996,9 +2024,7 @@ pub const Lexer = struct {
                 break;
             };
             if (all_octal) {
-                var v: f64 = 0;
-                for (num_tok) |c| v = v * 8 + @as(f64, @floatFromInt(c - '0'));
-                n = v;
+                n = try radixIntegerToF64(num_tok, 8);
             }
         }
         return Token.fromNumber(num_tok, start, n, legacy);
@@ -2237,7 +2263,28 @@ pub const Lexer = struct {
         const pattern = self.src[pat_start..self.i];
         self.i += 1; // closing /
         const flags_start = self.i;
-        while (self.i < self.src.len and isIdentPart(self.src[self.i])) self.i += 1;
+        while (self.i < self.src.len) {
+            const c = self.src[self.i];
+            if (c < 0x80) {
+                if (isIdentPart(c)) {
+                    self.i += 1;
+                    continue;
+                }
+                if (c == '\\' and self.peek2() == 'u') {
+                    // ECMA-262 12.9.5 / 13.2.7.1: `\u` escapes after the closing
+                    // slash belong to RegularExpressionFlags and must be rejected
+                    // as invalid flags rather than split into a separate token.
+                    self.i = self.rawEscapedIdentifierEnd(self.i);
+                    break;
+                }
+                break;
+            }
+            const len = std.unicode.utf8ByteSequenceLength(c) catch break;
+            if (self.i + len > self.src.len) break;
+            const cp = std.unicode.utf8Decode(self.src[self.i .. self.i + len]) catch break;
+            if (!isIdContinueCp(cp)) break;
+            self.i += len;
+        }
         return Token.fromRegex(pattern, self.src[flags_start..self.i], start);
     }
 };
@@ -2301,6 +2348,34 @@ fn decodedCodePoint(cp: u21, next: usize) DecodedEscape {
     return result;
 }
 
+fn parseUnicodeEscape(src: []const u8, after_u: usize) ?struct { cp: u32, next: usize } {
+    if (after_u < src.len and src[after_u] == '{') {
+        // `\u{ HHHH }` — variable-length, up to 0x10FFFF.
+        var j = after_u + 1;
+        var cp: u32 = 0;
+        var any = false;
+        while (j < src.len and src[j] != '}') : (j += 1) {
+            const h = hexVal(src[j]) orelse return null;
+            if (cp <= 0x10FFFF) cp = cp * 16 + h;
+            any = true;
+        }
+        if (any and j < src.len and src[j] == '}') {
+            return .{ .cp = cp, .next = j + 1 };
+        }
+        return null;
+    }
+    if (after_u + 3 < src.len) {
+        // `\uHHHH` — exactly four hex digits.
+        const a = hexVal(src[after_u]) orelse return null;
+        const b = hexVal(src[after_u + 1]) orelse return null;
+        const c = hexVal(src[after_u + 2]) orelse return null;
+        const d = hexVal(src[after_u + 3]) orelse return null;
+        const cp = (@as(u32, a) << 12) | (@as(u32, b) << 8) | (@as(u32, c) << 4) | d;
+        return .{ .cp = cp, .next = after_u + 4 };
+    }
+    return null;
+}
+
 /// Decode one escape into fixed storage. `src[i]` is the character immediately
 /// after the backslash. Malformed hex/unicode escapes degrade to their literal
 /// leading character for tagged-template cooking; strings validate them first.
@@ -2339,42 +2414,34 @@ pub fn decodeEscape(src: []const u8, i: usize) DecodedEscape {
             return decodedByte('x', i + 1);
         },
         'u' => {
-            if (i + 1 < src.len and src[i + 1] == '{') {
-                // `\u{ HHHH }` — variable-length, up to 0x10FFFF.
-                var j = i + 2;
-                var cp: u21 = 0;
-                var any = false;
-                while (j < src.len and src[j] != '}') : (j += 1) {
-                    const h = hexVal(src[j]) orelse break;
-                    cp = @truncate(@as(u32, cp) * 16 + h);
-                    any = true;
+            if (parseUnicodeEscape(src, i + 1)) |first| {
+                if (first.cp > 0x10FFFF) {
+                    return decodedCodePoint(0x110000, first.next);
                 }
-                if (any and j < src.len and src[j] == '}') {
-                    return decodedCodePoint(cp, j + 1);
-                }
-            } else if (i + 4 < src.len) {
-                // `\uHHHH` — exactly four hex digits.
-                const a = hexVal(src[i + 1]);
-                const b = hexVal(src[i + 2]);
-                const c = hexVal(src[i + 3]);
-                const d = hexVal(src[i + 4]);
-                if (a != null and b != null and c != null and d != null) {
-                    const cp = (@as(u21, a.?) << 12) | (@as(u21, b.?) << 8) | (@as(u21, c.?) << 4) | d.?;
-                    if (cp >= 0xD800 and cp <= 0xDBFF and i + 10 < src.len and src[i + 5] == '\\' and src[i + 6] == 'u') {
-                        const e2 = hexVal(src[i + 7]);
-                        const f2 = hexVal(src[i + 8]);
-                        const g2 = hexVal(src[i + 9]);
-                        const h2 = hexVal(src[i + 10]);
-                        if (e2 != null and f2 != null and g2 != null and h2 != null) {
-                            const lo = (@as(u21, e2.?) << 12) | (@as(u21, f2.?) << 8) | (@as(u21, g2.?) << 4) | h2.?;
-                            if (lo >= 0xDC00 and lo <= 0xDFFF) {
+                const cp: u21 = @intCast(first.cp);
+                // Merge adjacent WTF-8 high + low surrogate escapes across
+                // `\uHHHH`, `\u{...}`, and intervening line continuations so
+                // strings uphold the WTF-8 surrogate-pair merging invariant.
+                if (cp >= 0xD800 and cp <= 0xDBFF) {
+                    var look = first.next;
+                    while (look + 1 < src.len and src[look] == '\\') {
+                        if (lineTerminatorLen(src, look + 1)) |lt_len| {
+                            look += 1 + lt_len;
+                            continue;
+                        }
+                        break;
+                    }
+                    if (look + 1 < src.len and src[look] == '\\' and src[look + 1] == 'u') {
+                        if (parseUnicodeEscape(src, look + 2)) |second| {
+                            if (second.cp >= 0xDC00 and second.cp <= 0xDFFF) {
+                                const lo: u21 = @intCast(second.cp);
                                 const full: u21 = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
-                                return decodedCodePoint(full, i + 11);
+                                return decodedCodePoint(full, second.next);
                             }
                         }
                     }
-                    return decodedCodePoint(cp, i + 5);
                 }
+                return decodedCodePoint(cp, first.next);
             }
             return decodedByte('u', i + 1);
         },
@@ -3567,10 +3634,13 @@ test "lexer Clinger float and hex fast paths match exact IEEE-754 and diagnostic
     }
 
     // Legacy octal / non-octal-decimal flags must remain preserved.
+    // Per ECMA-262 12.9.3 + B.1.1, a NonOctalDecimalIntegerLiteral (`08.5`)
+    // accepts a fractional part, whereas a LegacyOctalIntegerLiteral (`01.5`)
+    // terminates before `.` (yielding `01` followed by `.5`).
     {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
-        var lx = Lexer.init(arena.allocator(), "010 08 01.5");
+        var lx = Lexer.init(arena.allocator(), "010 08 08.5 01.5");
         const t1 = try lx.next();
         try std.testing.expect(t1.legacy_octal);
         try std.testing.expectEqual(@as(f64, 8.0), t1.numberValue());
@@ -3579,7 +3649,13 @@ test "lexer Clinger float and hex fast paths match exact IEEE-754 and diagnostic
         try std.testing.expectEqual(@as(f64, 8.0), t2.numberValue());
         const t3 = try lx.next();
         try std.testing.expect(t3.legacy_octal);
-        try std.testing.expectEqual(@as(f64, 1.5), t3.numberValue());
+        try std.testing.expectEqual(@as(f64, 8.5), t3.numberValue());
+        const t4 = try lx.next();
+        try std.testing.expect(t4.legacy_octal);
+        try std.testing.expectEqual(@as(f64, 1.0), t4.numberValue());
+        const t5 = try lx.next();
+        try std.testing.expect(!t5.legacy_octal);
+        try std.testing.expectEqual(@as(f64, 0.5), t5.numberValue());
     }
 
     // BigInt literals must still route to BigInt tokens.

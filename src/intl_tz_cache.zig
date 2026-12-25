@@ -38,7 +38,7 @@ pub const TimeZoneWindowCache = struct {
     pub const max_zone_name_len: usize = 64;
 
     const Slot = struct {
-        lock: std.atomic.Mutex = .unlocked,
+        lock: std.atomic.Mutex align(std.atomic.cache_line) = .unlocked,
         populated: bool = false,
         found: bool = false,
         has_prev: bool = false,
@@ -50,7 +50,10 @@ pub const TimeZoneWindowCache = struct {
         name_buf: [max_zone_name_len]u8 = undefined,
 
         inline fn acquire(self: *Slot) void {
-            while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+            var spins: usize = 0;
+            while (!self.lock.tryLock()) : (spins += 1) {
+                if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            }
         }
 
         inline fn release(self: *Slot) void {
@@ -213,8 +216,8 @@ pub const TimeZoneWindowCache = struct {
 };
 
 /// Zero-heap-allocation CLDR AddLikelySubtags lookup matching the exact
-/// UTS #35 search order (`l-s-r`, `l-r`, `l-s`, `l`, `und-s`) without
-/// allocating temporary formatted strings on the Context arena (#475 / #1276).
+/// UTS #35 §4.3 search order (`l-s-r`, `l-s`, `l-r`, `l`, `und-s`, `und-r`)
+/// without allocating temporary formatted strings on the Context arena (#475 / #1276).
 ///
 /// Returns a `'static` slice directly into `@embedFile("cldr_locale_data.bin")`,
 /// or `null` if no rule matches or a subtag exceeds the stack formatting bound.
@@ -227,19 +230,24 @@ pub fn lookupLikelyStack(lang: []const u8, script: []const u8, region: []const u
             if (cldr_locale.likely(key)) |v| return v;
         } else |_| {}
     }
-    if (region.len > 0) {
-        if (std.fmt.bufPrint(&buf, "{s}-{s}", .{ l, region })) |key| {
+    if (script.len > 0) {
+        if (std.fmt.bufPrint(&buf, "{s}-{s}", .{ l, script })) |key| {
             if (cldr_locale.likely(key)) |v| return v;
         } else |_| {}
     }
-    if (script.len > 0) {
-        if (std.fmt.bufPrint(&buf, "{s}-{s}", .{ l, script })) |key| {
+    if (region.len > 0) {
+        if (std.fmt.bufPrint(&buf, "{s}-{s}", .{ l, region })) |key| {
             if (cldr_locale.likely(key)) |v| return v;
         } else |_| {}
     }
     if (cldr_locale.likely(l)) |v| return v;
     if (script.len > 0) {
         if (std.fmt.bufPrint(&buf, "und-{s}", .{script})) |key| {
+            if (cldr_locale.likely(key)) |v| return v;
+        } else |_| {}
+    }
+    if (region.len > 0) {
+        if (std.fmt.bufPrint(&buf, "und-{s}", .{region})) |key| {
             if (cldr_locale.likely(key)) |v| return v;
         } else |_| {}
     }
@@ -253,7 +261,7 @@ pub const LocaleLikelyCache = struct {
     pub const max_key_len: usize = 32;
 
     const Slot = struct {
-        lock: std.atomic.Mutex = .unlocked,
+        lock: std.atomic.Mutex align(std.atomic.cache_line) = .unlocked,
         populated: bool = false,
         key_len: u8 = 0,
         key_buf: [max_key_len]u8 = undefined,
@@ -261,7 +269,10 @@ pub const LocaleLikelyCache = struct {
         value: ?[]const u8 = null,
 
         inline fn acquire(self: *Slot) void {
-            while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+            var spins: usize = 0;
+            while (!self.lock.tryLock()) : (spins += 1) {
+                if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            }
         }
 
         inline fn release(self: *Slot) void {
@@ -497,6 +508,15 @@ pub const DateIsoCodec = struct {
         return v;
     }
 
+    fn daysInMonth(year: i64, month: u8) u8 {
+        return switch (month) {
+            1, 3, 5, 7, 8, 10, 12 => 31,
+            4, 6, 9, 11 => 30,
+            2 => if ((@mod(year, 4) == 0 and @mod(year, 100) != 0) or @mod(year, 400) == 0) 29 else 28,
+            else => 0,
+        };
+    }
+
     /// Zero-allocation ECMA-262 21.4.1.32 Date Time String Format parser.
     /// Supports `YYYY`, `YYYY-MM`, `YYYY-MM-DD`, expanded `±YYYYYY` (rejecting
     /// `-000000`), optional `THH:mm[:ss[.sss...]]`, and optional `Z` / `±HH:mm`.
@@ -529,7 +549,7 @@ pub const DateIsoCodec = struct {
             if (pos < input.len and input[pos] == '-') {
                 pos += 1;
                 const d = parseDigits(input[pos..], 2) orelse return null;
-                if (d < 1 or d > 31) return null;
+                if (d < 1 or d > daysInMonth(year, month)) return null;
                 day = @intCast(d);
                 pos += 2;
             }
@@ -556,6 +576,7 @@ pub const DateIsoCodec = struct {
 
         var second: u64 = 0;
         var ms: u64 = 0;
+        var any_nonzero_frac = false;
         if (pos < input.len and input[pos] == ':') {
             pos += 1;
             second = parseDigits(input[pos..], 2) orelse return null;
@@ -567,6 +588,7 @@ pub const DateIsoCodec = struct {
                 var frac_digits: usize = 0;
                 var mult: u64 = 100;
                 while (pos < input.len and input[pos] >= '0' and input[pos] <= '9') : (pos += 1) {
+                    if (input[pos] != '0') any_nonzero_frac = true;
                     if (frac_digits < 3) {
                         ms += (input[pos] - '0') * mult;
                         mult /= 10;
@@ -577,8 +599,8 @@ pub const DateIsoCodec = struct {
             }
         }
 
-        // Hour 24 is only permitted for exact midnight `24:00:00.000`.
-        if (hour == 24 and (minute != 0 or second != 0 or ms != 0)) return null;
+        // Hour 24 is only permitted for exact midnight `24:00:00.000...0`.
+        if (hour == 24 and (minute != 0 or second != 0 or ms != 0 or any_nonzero_frac)) return null;
 
         // 5. Optional timezone offset: `Z` or `±HH:mm`.
         var is_local = true;

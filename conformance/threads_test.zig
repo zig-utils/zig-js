@@ -1506,7 +1506,7 @@ pub fn main(init: std.process.Init) !void {
                 const Dog = struct {
                     fn run(flag: *std.atomic.Value(bool)) void {
                         std.Io.sleep(js.agent.engineIo(), .fromMilliseconds(500), .awake) catch {};
-                        flag.store(true, .monotonic);
+                        flag.store(true, .release);
                     }
                 };
                 watchdog = std.Thread.spawn(.{}, Dog.run, .{&stop}) catch null;
@@ -1587,9 +1587,20 @@ pub fn main(init: std.process.Init) !void {
                 const case_ms = elapsedMs(case_started_ns, nowNs(io));
                 recordSlowCase(&slowest, name, case_ms);
                 if (expect_termination) {
-                    // The watchdog-exception-ok contract: the termination throw IS
-                    // the pass; the D9-violation paths print FAILURE first.
-                    if (std.mem.indexOf(u8, ctx.print_buffer.items, "FAILURE") == null) {
+                    // The watchdog-exception-ok contract: pass ONLY when the
+                    // watchdog actually fired (`stop == true`), evaluation
+                    // terminated via `error.Throw`, and no D9 FAILURE printed.
+                    if (!stop.load(.acquire)) {
+                        failed += 1;
+                        std.debug.print("  FAIL  {s} ({d} ms, {s}): failed before termination watchdog fired\n", .{
+                            name, case_ms, @errorName(eval_err),
+                        });
+                    } else if (eval_err != error.Throw) {
+                        failed += 1;
+                        std.debug.print("  FAIL  {s} ({d} ms, {s}): non-termination error\n", .{
+                            name, case_ms, @errorName(eval_err),
+                        });
+                    } else if (std.mem.indexOf(u8, ctx.print_buffer.items, "FAILURE") == null) {
                         std.debug.print("  PASS  {s} ({d} ms)\n", .{ name, case_ms });
                     } else {
                         failed += 1;
@@ -1605,11 +1616,16 @@ pub fn main(init: std.process.Init) !void {
                 }
                 failed += 1;
                 // Stringifying the exception can run JS (Error.prototype.toString):
-                // hold the GIL like any other entry into the realm.
+                // hold the GIL and establish active GC/interpreter state like any
+                // other entry into the realm.
                 if (ctx.gil) |g| g.acquire();
                 defer if (ctx.gil) |g| g.release();
                 if (ctx.exception) |e| {
+                    const gc_saved = js.gc.setActiveContext(ctx);
+                    defer js.gc.restoreActiveContext(gc_saved);
                     var machine = ctx.interpreter();
+                    const pushed = if (ctx.pushActiveInterpreter(&machine)) |_| true else |_| false;
+                    defer if (pushed) ctx.popActiveInterpreter(&machine);
                     if (machine.toStringV(e)) |msg| {
                         std.debug.print("  FAIL  {s} ({d} ms, {s}): {s}\n", .{
                             name, case_ms, @errorName(eval_err), msg,

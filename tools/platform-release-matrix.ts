@@ -233,7 +233,7 @@ function validateNativeInputs(): Set<string> {
   for (const contract of [
     "if (os == .macos and arch == .aarch64)",
     "profileFor(.ios, .aarch64) == null",
-    "profileFor(.windows, .x86_64) == null",
+    "const win_x64 = profileFor(.windows, .x86_64).?",
     "const linux_x64 = profileFor(.linux, .x86_64).?",
   ]) {
     if (!executableMemory.includes(contract))

@@ -763,20 +763,15 @@ fn validateAllocating(mod: *types.Module, diag: *types.Diagnostic, allocator: Al
     const operand_depths = try arena.alloc(u32, mod.code.len);
     const label_depths = try arena.alloc(u32, mod.code.len);
 
-    // Precompute module-wide `max_arity` and `declared_funcs` bitset once, and
-    // reuse per-body scratch buffers across all function bodies.
-    var max_arity: usize = 1;
-    for (mod.types) |definition| {
-        if (definition.funcType()) |signature|
-            max_arity = @max(max_arity, signature.params.len, signature.results.len);
-    }
+    // Precompute module-wide `declared_funcs` bitset once, and reuse per-body
+    // scratch buffers across all function bodies.
     var declared_funcs = try buildDeclaredFuncSet(mod, allocator);
     defer declared_funcs.deinit(allocator);
     var scratch: FuncScratch = .{};
     defer scratch.deinit(allocator);
 
     for (mod.funcs, mod.code, operand_depths, label_depths) |typeidx, body, *operand_depth, *label_depth| {
-        const depths = try validateFunc(mod, diag, mod.funcTypeAt(typeidx).?, body, max_arity, &declared_funcs, &scratch, allocator);
+        const depths = try validateFunc(mod, diag, mod.funcTypeAt(typeidx).?, body, &declared_funcs, &scratch, allocator);
         operand_depth.* = depths.operands;
         label_depth.* = depths.labels;
     }
@@ -826,6 +821,10 @@ fn checkConstExpr(
             else
                 types.ValType.funcref;
             if (!valTypeMatches(mod, result_type, expected)) return failMod(diag, "type mismatch");
+        },
+        .ref_null => |vt| {
+            try validateValType(mod, vt, diag);
+            if (!valTypeMatches(mod, vt, expected)) return failMod(diag, "type mismatch");
         },
         .extended => |extended| try checkExtendedConstExpr(mod, extended, expected, visible_globals, diag, allocator),
         else => if (!valTypeMatches(mod, expr.valType(), expected))
@@ -906,8 +905,9 @@ fn checkExtendedConstExpr(
     }
 
     const slots = extended.instrs.len + 1;
-    const opds = try allocator.alloc(StackVal, slots);
-    defer allocator.free(opds);
+    var opds_buf: std.ArrayListUnmanaged(StackVal) = .empty;
+    defer opds_buf.deinit(allocator);
+    try opds_buf.ensureTotalCapacity(allocator, @min(slots, 256));
     const frames = try allocator.alloc(Frame, slots);
     defer allocator.free(frames);
     var v: FuncValidator = .{
@@ -919,7 +919,8 @@ fn checkExtendedConstExpr(
         .init_stack = &.{},
         .instrs = extended.instrs,
         .offsets = extended.offsets,
-        .opds = opds,
+        .opds_buf = &opds_buf,
+        .allocator = allocator,
         .frames = frames,
     };
     try v.pushFrame(.block, .{ .params = &.{}, .results = &.{expected} });
@@ -1069,6 +1070,8 @@ fn memInfo(op: types.Op) MemInfo {
     };
 }
 
+const MAX_OPERAND_SLOTS: usize = 1 << 20;
+
 const FuncValidator = struct {
     mod: *const types.Module,
     diag: *types.Diagnostic,
@@ -1081,7 +1084,9 @@ const FuncValidator = struct {
     instrs: []const types.Instr,
     offsets: []const u32,
     pc: usize = 0,
-    opds: []StackVal,
+    opds_buf: *std.ArrayListUnmanaged(StackVal),
+    allocator: Allocator,
+    oom: bool = false,
     op_len: usize = 0,
     frames: []Frame,
     fr_len: usize = 0,
@@ -1095,7 +1100,19 @@ const FuncValidator = struct {
     }
 
     fn push(self: *FuncValidator, v: StackVal) void {
-        self.opds[self.op_len] = v;
+        if (self.oom) return;
+        if (self.op_len >= MAX_OPERAND_SLOTS) {
+            self.oom = true;
+            return;
+        }
+        if (self.op_len == self.opds_buf.items.len) {
+            const next_cap = @min(@max(self.opds_buf.items.len * 2, 64), MAX_OPERAND_SLOTS);
+            self.opds_buf.resize(self.allocator, next_cap) catch {
+                self.oom = true;
+                return;
+            };
+        }
+        self.opds_buf.items[self.op_len] = v;
         self.op_len += 1;
         self.max_op_len = @max(self.max_op_len, self.op_len);
     }
@@ -1109,7 +1126,7 @@ const FuncValidator = struct {
             return self.fail("type mismatch");
         }
         self.op_len -= 1;
-        return self.opds[self.op_len];
+        return self.opds_buf.items[self.op_len];
     }
 
     fn popExpect(self: *FuncValidator, t: types.ValType) Error!void {
@@ -1140,7 +1157,7 @@ const FuncValidator = struct {
                 break :blk .unknown;
             } else blk: {
                 cursor -= 1;
-                break :blk self.opds[cursor];
+                break :blk self.opds_buf.items[cursor];
             };
             if (actual != .unknown and !valTypeMatches(self.mod, @enumFromInt(@intFromEnum(actual)), values[i]))
                 return self.fail("type mismatch");
@@ -1195,6 +1212,13 @@ const FuncValidator = struct {
         const f = &self.frames[self.fr_len - 1];
         self.op_len = f.height;
         f.unreach = true;
+        // Wasm 3.0 / Typed Function References: unreachable code is polymorphic
+        // over local initialization state; mark all locals provisionally
+        // initialized for the remainder of this frame (popFrame / else resets
+        // back to f.init_height).
+        for (0..self.locals_init.len) |idx| {
+            self.setLocalInitialized(@intCast(idx));
+        }
     }
 
     fn target(self: *FuncValidator, depth: u32) Error!Frame {
@@ -1471,8 +1495,11 @@ const FuncValidator = struct {
                     },
                     .array_new_fixed => {
                         var count = immediate.second;
-                        while (count > 0) : (count -= 1)
+                        while (count > 0) : (count -= 1) {
+                            const f = &self.frames[self.fr_len - 1];
+                            if (self.op_len == f.height and f.unreach) break;
                             try self.popExpect(array.field.storage.unpacked());
+                        }
                     },
                     else => unreachable,
                 }
@@ -1482,6 +1509,7 @@ const FuncValidator = struct {
                 const immediate = instr.imm.gc_two_indices;
                 const array = try self.arrayType(immediate.first);
                 if (op == .array_new_data) {
+                    if (self.mod.data_count == null) return self.fail("data count section required");
                     try self.requireNumericOrVector(array.field.storage.unpacked());
                     if (immediate.second >= self.mod.datas.len) return self.fail("unknown data segment");
                 } else {
@@ -1544,6 +1572,7 @@ const FuncValidator = struct {
                 const array = try self.arrayType(immediate.first);
                 if (!array.field.mutable) return self.fail("field is immutable");
                 if (op == .array_init_data) {
+                    if (self.mod.data_count == null) return self.fail("data count section required");
                     try self.requireNumericOrVector(array.field.storage.unpacked());
                     if (immediate.second >= self.mod.datas.len) return self.fail("unknown data segment");
                 } else {
@@ -1615,13 +1644,13 @@ const FuncValidator = struct {
                 self.push(stackVal(types.ValType.fromRef(fallthrough)));
             },
             .any_convert_extern, .extern_convert_any => {
+                const result: types.HeapType = if (op == .any_convert_extern) .any else .extern_;
                 const source = try self.popReference() orelse {
-                    self.push(.unknown);
+                    self.push(stackVal(types.ValType.fromRef(.{ .nullable = false, .heap = result })));
                     return;
                 };
                 const expected: types.HeapType = if (op == .any_convert_extern) .extern_ else .any;
                 if (!heapTypeMatches(self.mod, source.heap, expected)) return self.fail("type mismatch");
-                const result: types.HeapType = if (op == .any_convert_extern) .any else .extern_;
                 self.push(stackVal(types.ValType.fromRef(.{ .nullable = source.nullable, .heap = result })));
             },
             .ref_i31 => {
@@ -1808,22 +1837,39 @@ const FuncValidator = struct {
         }
     }
 
-    fn run(self: *FuncValidator) Error!void {
+    fn validateBlockType(self: *FuncValidator, block_type: types.BlockType) Error!types.FuncType {
+        switch (block_type) {
+            .value => |vt| validateValType(self.mod, vt, self.diag) catch |err| {
+                self.diag.offset = self.offsets[self.pc];
+                return err;
+            },
+            .explicit_value => |slice| for (slice) |vt| {
+                validateValType(self.mod, vt, self.diag) catch |err| {
+                    self.diag.offset = self.offsets[self.pc];
+                    return err;
+                };
+            },
+            .empty, .type_index => {},
+        }
+        return block_type.funcType(self.mod) orelse return self.fail("unknown type");
+    }
+
+    fn run(self: *FuncValidator) (Error || Allocator.Error)!void {
         while (self.pc < self.instrs.len) : (self.pc += 1) {
             const instr = self.instrs[self.pc];
             switch (instr.op) {
                 .unreachable_ => self.setUnreachable(),
                 .nop => {},
-                .block => try self.pushFrame(.block, instr.imm.block.type.funcType(self.mod) orelse return self.fail("unknown type")),
-                .loop => try self.pushFrame(.loop, instr.imm.block.type.funcType(self.mod) orelse return self.fail("unknown type")),
+                .block => try self.pushFrame(.block, try self.validateBlockType(instr.imm.block.type)),
+                .loop => try self.pushFrame(.loop, try self.validateBlockType(instr.imm.block.type)),
                 .if_ => {
                     try self.popExpect(.i32);
-                    try self.pushFrame(.if_, instr.imm.block.type.funcType(self.mod) orelse return self.fail("unknown type"));
+                    try self.pushFrame(.if_, try self.validateBlockType(instr.imm.block.type));
                 },
                 .try_table => {
                     const immediate = instr.imm.try_table;
                     for (immediate.catches) |catch_clause| try self.validateCatch(catch_clause);
-                    const try_type = immediate.block.type.funcType(self.mod) orelse return self.fail("unknown type");
+                    const try_type = try self.validateBlockType(immediate.block.type);
                     // Exception delivery truncates the operand stack to this
                     // instruction's height and pushes the matched clause's
                     // branch types THERE, before branching to the handler's
@@ -1855,10 +1901,14 @@ const FuncValidator = struct {
                 },
                 .end => {
                     const f = try self.popFrame();
-                    // An if with a result but no else can never produce the
-                    // result when the condition is false.
-                    if (f.kind == .if_ and !std.mem.eql(types.ValType, f.params, f.results) and !f.saw_else)
-                        return self.fail("type mismatch");
+                    // An if without an else passes its params through as results,
+                    // which is valid iff every param is a subtype of the matching result.
+                    if (f.kind == .if_ and !f.saw_else) {
+                        if (f.params.len != f.results.len) return self.fail("type mismatch");
+                        for (f.params, f.results) |param, result| {
+                            if (!valTypeMatches(self.mod, param, result)) return self.fail("type mismatch");
+                        }
+                    }
                     if (self.fr_len == 0) {
                         // Function end: the decoder guarantees this is the
                         // final instruction.
@@ -2021,7 +2071,13 @@ const FuncValidator = struct {
                     try self.popExpect(self.mod.tableType(tableidx).elem);
                     try self.popExpect(self.mod.tableType(tableidx).address.valType());
                 },
-                .ref_null => self.push(stackVal(instr.imm.type)),
+                .ref_null => {
+                    validateValType(self.mod, instr.imm.type, self.diag) catch |err| {
+                        self.diag.offset = self.offsets[self.pc];
+                        return err;
+                    };
+                    self.push(stackVal(instr.imm.type));
+                },
                 .ref_is_null => {
                     const ref = try self.pop();
                     if (ref != .unknown) {
@@ -2191,6 +2247,7 @@ const FuncValidator = struct {
                 .i64_trunc_sat_f32_s, .i64_trunc_sat_f32_u => try self.cvtop(.f32, .i64),
                 .i64_trunc_sat_f64_s, .i64_trunc_sat_f64_u => try self.cvtop(.f64, .i64),
             }
+            if (self.oom) return error.OutOfMemory;
         }
         // The final `end` closed the function frame exactly at instrs.len.
         std.debug.assert(self.fr_len == 0);
@@ -2218,16 +2275,17 @@ fn validateFunc(
     diag: *types.Diagnostic,
     ft: types.FuncType,
     body: types.FuncBody,
-    max_arity: usize,
     declared_funcs: *const std.DynamicBitSetUnmanaged,
     scratch: *FuncScratch,
     allocator: Allocator,
 ) (Error || Allocator.Error)!BodyDepths {
-    // Both stacks are bounded by the instruction count: each instruction
-    // pushes at most one operand and opens at most one control frame.
+    // Control frames are bounded by the instruction count; operand slots grow
+    // on demand up to `MAX_OPERAND_SLOTS` so unused high-arity signatures do
+    // not force multi-gigabyte pre-allocations.
     const n = body.instrs.len + 1;
-    const operand_slots = std.math.mul(usize, n, max_arity) catch return error.OutOfMemory;
-    try scratch.opds.resize(allocator, operand_slots);
+    if (scratch.opds.items.len < 64) {
+        try scratch.opds.resize(allocator, 64);
+    }
     try scratch.frames.resize(allocator, n);
     const local_count = ft.params.len + body.locals.len;
     try scratch.locals_init.resize(allocator, local_count);
@@ -2246,10 +2304,12 @@ fn validateFunc(
         .init_stack = scratch.init_stack.items,
         .instrs = body.instrs,
         .offsets = body.offsets,
-        .opds = scratch.opds.items,
+        .opds_buf = &scratch.opds,
+        .allocator = allocator,
         .frames = scratch.frames.items,
     };
     try v.pushFrame(.block, .{ .params = &.{}, .results = ft.results });
+    if (v.oom) return error.OutOfMemory;
     try v.run();
     return .{ .operands = @intCast(v.max_op_len), .labels = @intCast(v.max_fr_len) };
 }
@@ -3336,6 +3396,7 @@ test "wasm.validate GC array segment copy and initialization signatures" {
         "\x60\x00\x00"); // type 2: () -> ()
     const function_section = comptime sec(3, "\x01\x02");
     const element_section = comptime sec(9, "\x01\x01\x00\x01\x00");
+    const data_count_section = comptime sec(12, "\x01");
     const data_section = comptime sec(11, "\x01\x01\x01A");
     const body =
         // array.new_data and array.new_elem
@@ -3348,10 +3409,14 @@ test "wasm.validate GC array segment copy and initialization signatures" {
         "\x41\x01\xFB\x07\x00\x41\x00\x41\x00\x41\x01\xFB\x12\x00\x00" ++
         "\x41\x01\xFB\x07\x01\x41\x00\x41\x00\x41\x01\xFB\x13\x01\x00\x0B";
     const bytes = comptime (hdr ++ type_section ++ function_section ++ element_section ++
-        code1(body) ++ data_section);
+        data_count_section ++ code1(body) ++ data_section);
     var features = gc_validation_features;
     features.bulk_memory = true;
     try expectValidWithFeatures(bytes, features);
+    // Omitting DataCount section when array.new_data / array.init_data appear is invalid.
+    const missing_dc = comptime (hdr ++ type_section ++ function_section ++ element_section ++
+        code1(body) ++ data_section);
+    try expectInvalidAtWithFeatures(missing_dc, features, 0, 2, "data count section required");
 
     const precise_ref_func = comptime (hdr ++
         sec(1, "\x03\x60\x00\x00\x5E\x64\x00\x00\x60\x00\x00") ++

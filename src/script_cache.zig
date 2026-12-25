@@ -315,6 +315,9 @@ pub const CachePolicy = struct {
     max_entries: usize = 256,
     /// Maximum aggregate bytes across all `.zjsast` files in one directory (0 = unlimited).
     max_total_bytes: u64 = 128 * 1024 * 1024,
+    /// Minimum age before an abandoned `.tmp` file may be unlinked during pruning,
+    /// protecting concurrent writers' in-flight temp files before `rename`.
+    tmp_grace_ns: i96 = 60 * std.time.ns_per_s,
 };
 
 pub const default_policy: CachePolicy = .{};
@@ -338,9 +341,40 @@ const Decoder = struct {
     source: []const u8,
     objects: std.ArrayListUnmanaged(Object) = .empty,
     max_objects: usize = default_policy.max_objects,
+    decoded_elements: usize = 0,
+    decoded_references: usize = 0,
+    max_references: usize = default_policy.max_objects,
+    allow_node_backrefs: bool = false,
     stack_floor: usize,
 
     const Object = struct { address: usize, type_index: u32, complete: bool = false };
+
+    fn minEncodedBytes(comptime T: type) usize {
+        if (T == ast.RuntimeSlot) return 0;
+        return switch (@typeInfo(T)) {
+            .void => 0,
+            .bool, .int, .@"enum", .optional => 1,
+            .float => @sizeOf(T),
+            .@"struct" => |info| blk: {
+                var sum: usize = 0;
+                inline for (info.field_types) |Field| sum += minEncodedBytes(Field);
+                break :blk sum;
+            },
+            .@"union" => |info| blk: {
+                var min_payload: usize = std.math.maxInt(usize);
+                inline for (info.field_types) |Field| {
+                    const fmin = minEncodedBytes(Field);
+                    if (fmin < min_payload) min_payload = fmin;
+                }
+                break :blk 1 + if (min_payload == std.math.maxInt(usize)) 0 else min_payload;
+            },
+            .pointer => |info| switch (info.size) {
+                .one, .slice => 1,
+                else => @compileError("script cache: unsupported pointer"),
+            },
+            else => @compileError("script cache: unsupported type " ++ @typeName(T)),
+        };
+    }
 
     fn byte(self: *Decoder) DecodeError!u8 {
         if (self.pos >= self.bytes.len) return error.Corrupt;
@@ -455,7 +489,12 @@ const Decoder = struct {
                 .one => return self.pointer(T, info.child),
                 .slice => {
                     if (info.child == u8) return self.string();
-                    const len = try self.length();
+                    const len = std.math.cast(usize, try self.varint()) orelse return error.Corrupt;
+                    const min_elem = comptime minEncodedBytes(info.child);
+                    if (min_elem > 0 and len > (self.bytes.len - self.pos) / min_elem) return error.Corrupt;
+                    if (len > self.max_objects - self.decoded_elements) return error.Corrupt;
+                    self.decoded_elements += len;
+                    if (len == 0) return &.{};
                     const items = try self.arena.alloc(info.child, len);
                     for (items) |*item| item.* = try self.value(info.child);
                     return items;
@@ -469,8 +508,16 @@ const Decoder = struct {
     fn pointer(self: *Decoder, comptime Ptr: type, comptime Child: type) DecodeError!Ptr {
         const type_index = comptime pointeeIndex(Child);
         if (stack_scan.stackAddress() <= self.stack_floor) return error.Corrupt;
+        // Count every decoded pointer (including DAG back-references) against a
+        // strict budget so a tiny cached DAG cannot cause exponential AST
+        // amplification, and disallow back-references to AST nodes that own
+        // mutable RuntimeSlot metadata.
+        if (self.decoded_references >= self.max_references) return error.Corrupt;
+        self.decoded_references += 1;
         const reference = try self.varint();
         if (reference != 0) {
+            if (!self.allow_node_backrefs and (Child == ast.Node or Child == ast.FunctionNode or Child == ast.ClassExpr))
+                return error.Corrupt;
             const index = std.math.cast(usize, reference - 1) orelse return error.Corrupt;
             if (index >= self.objects.items.len) return error.Corrupt;
             const object = self.objects.items[index];
@@ -522,6 +569,7 @@ pub fn decodeWithPolicy(
         .gpa = gpa,
         .source = source,
         .max_objects = policy.max_objects,
+        .max_references = std.math.mul(usize, policy.max_objects, 4) catch std.math.maxInt(usize),
         .stack_floor = stack_scan.nestingStackFloor(),
     };
     defer decoder.objects.deinit(gpa);
@@ -536,6 +584,7 @@ pub fn decodeWithPolicy(
 fn decodeParts(decoder: *Decoder) DecodeError!Parsed {
     const program = try decoder.pointer(*Node, Node);
     const strict = try decoder.value(bool);
+    decoder.allow_node_backrefs = true;
     const locations = try decoder.value([]const StatementLocation);
     return .{ .program = program, .statement_locations = locations, .strict = strict };
 }
@@ -593,10 +642,15 @@ pub fn pruneDirectory(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, polic
         tmp_names.deinit(gpa);
     }
 
+    const now_ns: i96 = if (policy.tmp_grace_ns > 0) std.Io.Timestamp.now(io, .real).nanoseconds else 0;
     var it = handle.iterate();
     while (it.next(io) catch null) |item| {
         if (item.kind != .file) continue;
         if (std.mem.endsWith(u8, item.name, ".tmp")) {
+            if (policy.tmp_grace_ns > 0) {
+                const tmp_stat = handle.statFile(io, item.name, .{}) catch continue;
+                if (now_ns - tmp_stat.mtime.nanoseconds < policy.tmp_grace_ns) continue;
+            }
             try tmp_names.append(gpa, try gpa.dupe(u8, item.name));
             continue;
         }
@@ -817,7 +871,8 @@ test "script_cache: bounded CachePolicy evicts oldest entries and removes orphan
     try std.testing.expectEqual(@as(usize, 0), report.removed_tmp_files); // already cleaned by storeWithPolicy!
 
     // Also verify tight byte-budget eviction reduces entries to <= 1.
-    const byte_report = try pruneDirectory(alloc, io, dir, .{ .max_entries = 10, .max_total_bytes = 1 });
+    const byte_report = try pruneDirectory(alloc, io, dir, .{ .max_entries = 10, .max_total_bytes = 1, .tmp_grace_ns = 0 });
     try std.testing.expectEqual(@as(usize, 0), byte_report.entries_after);
     try std.testing.expectEqual(@as(usize, 2), byte_report.evicted_entries);
+    try std.testing.expectEqual(@as(usize, 1), byte_report.removed_tmp_files);
 }
