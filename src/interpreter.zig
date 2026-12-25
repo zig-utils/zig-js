@@ -24900,34 +24900,39 @@ pub const Interpreter = struct {
         std.debug.assert(string.isString());
         if (eq(name, "repeat")) return try self.stringRepeatValue(string, args);
         if (eq(name, "concat")) return try self.stringConcatValue(string, args);
-        // Root receiver string and protocol receiver across argument coercions
-        // and callbacks; when GC is active and arguments/protocol hooks can run
-        // arbitrary JS, copy the receiver bytes out of GC-managed StringCell
-        // memory so `bytes` never dangles across compaction.
+        // The receiver stays rooted throughout: argument coercions and callbacks
+        // run arbitrary JS, which can move its StringCell.
         var str_roots: OperandFrame(2) = .{};
         str_roots.enter(self);
         defer str_roots.leave(self);
         str_roots.slot(0).* = string;
-        str_roots.slot(1).* = protocol_receiver orelse Value.undef();
-        const flat = string.strIsFlatLatin1() and stringMethodReadsFlatImage(name);
+        str_roots.slot(1).* = protocol_receiver orelse string;
+        // The Symbol protocol sees the receiver as a Value, so it runs before
+        // any borrowed or copied image of the bytes exists.
+        if (check_protocol) {
+            if (eq(name, "replaceAll")) {
+                if (try self.replaceAllProtocolDispatch(str_roots.slot(1).*, args)) |result| return result;
+            } else if (self.stringProtocolSymbol(name) != null) {
+                if (try self.stringProtocolDispatch(name, str_roots.slot(1).*, args)) |result| return result;
+            }
+        }
+        const receiver = str_roots.slot(0).*;
+        const flat = receiver.strIsFlatLatin1() and stringMethodReadsFlatImage(name);
         const tmp_alloc = gc_mod.temporaryAllocator(self.arena);
-        const owned_wtf8: ?[]u8 = if (!flat and !stringMethodUsesCodeUnitCell(name) and string.strIsFlatLatin1())
-            try strcell.latin1FlatToWtf8(tmp_alloc, string.asStr())
-        else if (self.gc != null and (args.len > 0 or check_protocol))
-            try tmp_alloc.dupe(u8, string.asStr())
+        // Only an object argument (its coercion hooks, or a replacer) can run JS
+        // while the method still reads `bytes`; copying for every other call
+        // would make each charCodeAt cost the length of its receiver.
+        const runs_js = self.gc != null and for (args) |argument| {
+            if (builtins.isRealObject(argument)) break true;
+        } else false;
+        const owned_wtf8: ?[]u8 = if (!flat and !stringMethodUsesCodeUnitCell(name) and receiver.strIsFlatLatin1())
+            try strcell.latin1FlatToWtf8(tmp_alloc, receiver.asStr())
+        else if (runs_js)
+            try tmp_alloc.dupe(u8, receiver.asStr())
         else
             null;
         defer if (owned_wtf8) |buf| if (self.gc != null) tmp_alloc.free(buf);
-        const bytes = owned_wtf8 orelse string.asStr();
-        return self.stringMethod(
-            bytes,
-            name,
-            args,
-            check_protocol,
-            str_roots.slot(0).*.asStringCell(),
-            if (protocol_receiver != null) str_roots.slot(1).* else null,
-            flat,
-        );
+        return self.stringMethod(owned_wtf8 orelse receiver.asStr(), name, args, receiver.asStringCell(), flat);
     }
 
     fn canonicalStringByteLength(string: Value) EvalError!usize {
@@ -25204,9 +25209,7 @@ pub const Interpreter = struct {
         s: []const u8,
         name: []const u8,
         args: []const Value,
-        check_protocol: bool,
         s_cell: ?*const StringCell,
-        protocol_receiver: ?Value,
         /// `s` is the receiver's flat latin1 image rather than its WTF-8 view —
         /// set only for `stringMethodReadsFlatImage` names. It describes the
         /// BYTES, not the cell: a flat cell reached through `asWtf8` is false.
@@ -25215,18 +25218,6 @@ pub const Interpreter = struct {
         // Both representations are one byte per UTF-16 code unit, so a byte
         // offset into `s` is a code-unit index.
         const s_ascii = s_flat or if (s_cell) |cell| cell.isAscii() else false;
-        if (check_protocol and eq(name, "replaceAll"))
-            if (try self.replaceAllProtocolDispatch(protocol_receiver orelse try self.stringReceiverValue(s, s_cell), args)) |r| return r;
-        // Well-known Symbol method protocol: `split`/`match`/`matchAll`/`search`/
-        // `replace`/`replaceAll` first check their first argument for the matching
-        // `Symbol.*` method and, if it is callable, delegate to it (with `this` =
-        // that argument and the string as the first parameter). RegExp instances
-        // use the protocol for methods whose spec algorithms are implemented.
-        // Plain methods have no protocol lookup, so they must not materialize a
-        // receiver Value at all. Protocol methods retain an existing immutable
-        // StringData cell instead of copying its canonical bytes into a new one.
-        if (check_protocol and self.stringProtocolSymbol(name) != null)
-            if (try self.stringProtocolDispatch(name, protocol_receiver orelse try self.stringReceiverValue(s, s_cell), args)) |r| return r;
         if (eq(name, "charAt")) {
             const pos = try self.stringPosition(s, arg0(args), s_ascii, s_cell) orelse return Value.str("");
             const cu = try self.stringCodeUnitAtAccess(s, pos, s_ascii, s_cell) orelse return Value.str("");
@@ -47206,7 +47197,7 @@ fn regexpSymbolMethod(comptime op: []const u8) value.NativeFn {
             if (comptime std.mem.eql(u8, op, "matchAll")) {
                 return try self.regexpMatchAll(this, str);
             }
-            return (try self.stringMethod(str, op, &.{this}, false, string.asStringCell(), null, false)) orelse Value.undef();
+            return (try self.stringMethod(str, op, &.{this}, string.asStringCell(), false)) orelse Value.undef();
         }
     }.call;
 }
