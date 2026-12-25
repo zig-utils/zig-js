@@ -911,6 +911,7 @@ pub const LazyFunction = struct {
             .name = fnode.name,
             .definition_node = &record.definition,
             .chunk = null,
+            .local_count = 0,
             .params = fnode.params,
             .is_expr_body = fnode.is_expr_body,
             .body = fnode.body,
