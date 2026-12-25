@@ -35301,7 +35301,10 @@ fn canonExtBody(a: std.mem.Allocator, sing: u8, subs: [][]const u8) ?[]const u8 
                 return std.mem.lessThan(u8, x.key, y.key);
             }
         }.lt);
+        var prev_attr: ?[]const u8 = null;
         for (attrs.items) |at| {
+            if (prev_attr) |pa| if (std.mem.eql(u8, pa, at)) continue;
+            prev_attr = at;
             if (b.items.len > 0) b.append(a, '-') catch return null;
             b.appendSlice(a, at) catch return null;
         }
@@ -35836,7 +35839,8 @@ fn intlLocaleConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) va
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Constructor Intl.Locale requires 'new'");
     const tagv = if (args.len > 0) args[0] else Value.undef();
-    if (!tagv.isString() and !tagv.isObject()) return self.throwError("TypeError", "First argument to Intl.Locale must be a string or an object");
+    const is_real_obj = tagv.isObject() and !tagv.asObj().is_symbol and !tagv.asObj().is_bigint;
+    if (!tagv.isString() and !is_real_obj) return self.throwError("TypeError", "First argument to Intl.Locale must be a string or an object");
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const a = scratch.allocator();
@@ -35846,31 +35850,34 @@ fn intlLocaleConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) va
     // Apply the options bag (ApplyOptionsToTag + per-keyword -u- options).
     const optsv = if (args.len > 1) args[1] else Value.undef();
     if (!optsv.isUndefined()) {
-        const opts = Value.obj(try self.toObject(optsv));
+        const opts_val = Value.obj(try self.toObject(optsv));
+        const opts_root = try self.pushTempRoot(opts_val);
+        defer self.restoreTempRoots(opts_root);
         // ApplyOptionsToTag reads language, script, region, variants in order.
-        const language = try localeStringOption(self, a, opts, "language", .language, &.{});
-        const script = try localeStringOption(self, a, opts, "script", .script, &.{});
-        const region = try localeStringOption(self, a, opts, "region", .region, &.{});
-        const variants_opt = try localeStringOption(self, a, opts, "variants", .variants, &.{});
+        const language = try localeStringOption(self, a, self.tempRoot(opts_root, opts_val), "language", .language, &.{});
+        const script = try localeStringOption(self, a, self.tempRoot(opts_root, opts_val), "script", .script, &.{});
+        const region = try localeStringOption(self, a, self.tempRoot(opts_root, opts_val), "region", .region, &.{});
+        const variants_opt = try localeStringOption(self, a, self.tempRoot(opts_root, opts_val), "variants", .variants, &.{});
         // -u- keyword options.
-        const ca = try localeStringOption(self, a, opts, "calendar", .type, &.{});
-        const co = try localeStringOption(self, a, opts, "collation", .type, &.{});
-        const hc = try localeStringOption(self, a, opts, "hourCycle", .set, &.{ "h11", "h12", "h23", "h24" });
-        const kf = try localeStringOption(self, a, opts, "caseFirst", .set, &.{ "upper", "lower", "false" });
+        const ca = try localeStringOption(self, a, self.tempRoot(opts_root, opts_val), "calendar", .type, &.{});
+        const co = try localeStringOption(self, a, self.tempRoot(opts_root, opts_val), "collation", .type, &.{});
+        const hc = try localeStringOption(self, a, self.tempRoot(opts_root, opts_val), "hourCycle", .set, &.{ "h11", "h12", "h23", "h24" });
+        const kf = try localeStringOption(self, a, self.tempRoot(opts_root, opts_val), "caseFirst", .set, &.{ "upper", "lower", "false" });
         // numeric is read before numberingSystem (GetOption order).
-        const numeric_v = try self.getProperty(opts, "numeric");
+        const numeric_v = try self.getProperty(self.tempRoot(opts_root, opts_val), "numeric");
         const kn: ?[]const u8 = if (numeric_v.isUndefined()) null else if (numeric_v.toBoolean()) "true" else "false";
-        const nu = try localeStringOption(self, a, opts, "numberingSystem", .type, &.{});
+        const nu = try localeStringOption(self, a, self.tempRoot(opts_root, opts_val), "numberingSystem", .type, &.{});
         // firstDayOfWeek → -u-fw- (numeric weekday mapped, then validated as a type).
-        const fw_v = try self.getProperty(opts, "firstDayOfWeek");
+        const fw_v = try self.getProperty(self.tempRoot(opts_root, opts_val), "firstDayOfWeek");
         const fw: ?[]const u8 = if (fw_v.isUndefined()) null else blk: {
             const mapped = weekdayToString(try self.toStringV(fw_v));
             if (!localeSubtagValid(.type, mapped)) return self.throwError("RangeError", "invalid firstDayOfWeek");
             break :blk try a.dupe(u8, mapped);
         };
 
-        // Rebuild: base subtags (with overrides), then sorted -u- keywords. The
-        // base is the language-id up to the first singleton subtag.
+        // Rebuild: base subtags (with overrides), preserving all non-`-u-`
+        // extensions (`-t-`, `-x-`, etc.), all `-u-` attributes, and all
+        // non-overridden `-u-` keywords.
         var base_end: usize = canon.len;
         {
             var sb = std.mem.splitScalar(u8, canon, '-');
@@ -35923,29 +35930,99 @@ fn intlLocaleConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) va
             try buf.append(a, '-');
             try buf.appendSlice(a, use_variants);
         }
-        // Merge -u- keywords (option overrides input tag), emit in key order.
-        const keys = [_]struct { k: []const u8, v: ?[]const u8 }{
+
+        const overrides = [_]struct { k: []const u8, v: ?[]const u8 }{
             .{ .k = "ca", .v = ca }, .{ .k = "co", .v = co }, .{ .k = "fw", .v = fw },
             .{ .k = "hc", .v = hc }, .{ .k = "kf", .v = kf }, .{ .k = "kn", .v = kn },
             .{ .k = "nu", .v = nu },
         };
+        var other_exts: std.ArrayListUnmanaged(u8) = .empty;
+        var private_ext: []const u8 = "";
         var u_buf: std.ArrayListUnmanaged(u8) = .empty;
-        for (keys) |kv| {
-            const val: ?[]const u8 = if (kv.v) |v| v else localeUValue(canon, kv.k);
-            if (val) |v| {
+        if (base_end < canon.len) {
+            // Walk singleton sections in `canon[base_end + 1 ..]`.
+            const ext_tail = canon[base_end + 1 ..];
+            var parts: std.ArrayListUnmanaged([]const u8) = .empty;
+            var pit = std.mem.splitScalar(u8, ext_tail, '-');
+            while (pit.next()) |p| try parts.append(a, p);
+            var idx: usize = 0;
+            while (idx < parts.items.len) {
+                const sing = parts.items[idx];
+                if (sing.len != 1) {
+                    idx += 1;
+                    continue;
+                }
+                if (sing[0] == 'x') {
+                    // Private-use extension runs to the end of the tag.
+                    var xbuf: std.ArrayListUnmanaged(u8) = .empty;
+                    for (parts.items[idx..]) |p| {
+                        try xbuf.append(a, '-');
+                        try xbuf.appendSlice(a, p);
+                    }
+                    private_ext = xbuf.items;
+                    break;
+                }
+                const sec_start = idx;
+                idx += 1;
+                while (idx < parts.items.len and parts.items[idx].len != 1) : (idx += 1) {}
+                const body = parts.items[sec_start + 1 .. idx];
+                if (sing[0] == 'u') {
+                    // Preserve leading attributes (subtags with len != 2 before first 2-char key).
+                    var ui: usize = 0;
+                    while (ui < body.len and body[ui].len != 2) : (ui += 1) {
+                        try u_buf.append(a, '-');
+                        try u_buf.appendSlice(a, body[ui]);
+                    }
+                    // Preserve all `-u-` keywords not overridden by `options`.
+                    while (ui < body.len) {
+                        const key = body[ui];
+                        ui += 1;
+                        const val_start = ui;
+                        while (ui < body.len and body[ui].len != 2) : (ui += 1) {}
+                        var overridden = false;
+                        for (overrides) |ov| {
+                            if (ov.v != null and std.mem.eql(u8, ov.k, key)) {
+                                overridden = true;
+                                break;
+                            }
+                        }
+                        if (!overridden) {
+                            try u_buf.append(a, '-');
+                            try u_buf.appendSlice(a, key);
+                            for (body[val_start..ui]) |vp| {
+                                try u_buf.append(a, '-');
+                                try u_buf.appendSlice(a, vp);
+                            }
+                        }
+                    }
+                } else {
+                    try other_exts.append(a, '-');
+                    try other_exts.appendSlice(a, sing);
+                    for (body) |p| {
+                        try other_exts.append(a, '-');
+                        try other_exts.appendSlice(a, p);
+                    }
+                }
+            }
+        }
+        // Append option-provided `-u-` overrides (canonicalizeLocaleTagForIntl
+        // sorts extensions/keywords and drops "true" values).
+        for (overrides) |kv| {
+            if (kv.v) |v| {
                 try u_buf.append(a, '-');
                 try u_buf.appendSlice(a, kv.k);
-                // "kn" with value "true" serializes as a bare "-u-kn".
                 if (!(std.mem.eql(u8, kv.k, "kn") and std.mem.eql(u8, v, "true")) and v.len > 0) {
                     try u_buf.append(a, '-');
                     try u_buf.appendSlice(a, v);
                 }
             }
         }
+        if (other_exts.items.len > 0) try buf.appendSlice(a, other_exts.items);
         if (u_buf.items.len > 0) {
             try buf.appendSlice(a, "-u");
             try buf.appendSlice(a, u_buf.items);
         }
+        if (private_ext.len > 0) try buf.appendSlice(a, private_ext);
         canon = try canonicalizeLocaleTagForIntl(self, a, buf.items);
     }
 
@@ -36033,7 +36110,11 @@ fn intlLocaleTransformFn(comptime kind: enum { max, min }) value.NativeFn {
             try buf.appendSlice(a, tail);
             const canon = try canonicalizeLocaleTagForIntl(self, a, buf.items);
             const o = (try self.newObject()).asObj();
-            o.setProtoAtomic(this.asObj().proto);
+            // ECMA-402 14.3.3/14.3.4: construct a new %Intl.Locale% instance
+            // with %Intl.Locale.prototype% (not `this`'s subclass prototype).
+            if (self.env.get("\x00IntlLocaleProto")) |lp| if (lp.isObject()) {
+                o.setProtoAtomic(lp.asObj());
+            };
             try installIntlLocaleData(self, o, canon);
             return Value.obj(o);
         }
@@ -36927,6 +37008,7 @@ fn nfProcessOptions(self: *Interpreter, raw_in: Value) EvalError!*value.Object {
     try H.num(self, self.tempRoot(raw_root, raw_value), ro, "minimumSignificantDigits", 1, 21);
     try H.num(self, self.tempRoot(raw_root, raw_value), ro, "maximumSignificantDigits", 1, 21);
     const riv = try self.getProperty(self.tempRoot(raw_root, raw_value), "roundingIncrement");
+    var ri_num: f64 = 1;
     if (!riv.isUndefined()) {
         // The exact value (not truncated) must be one of the sanctioned
         // increments, so 5000.1 is rejected even though trunc(5000.1)=5000.
@@ -36938,35 +37020,40 @@ fn nfProcessOptions(self: *Interpreter, raw_in: Value) EvalError!*value.Object {
             ok = true;
         };
         if (!ok) return self.throwError("RangeError", "invalid roundingIncrement");
+        ri_num = n;
+        try ro.set("roundingIncrement", Value.num(n));
+    }
+    // Read roundingMode, roundingPriority, and trailingZeroDisplay ONCE in
+    // ECMA-402 SetNumberFormatDigitOptions order before validating interactions.
+    _ = try H.str(self, self.tempRoot(raw_root, raw_value), ro, "roundingMode", &.{ "ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven" });
+    const rp_str = (try H.str(self, self.tempRoot(raw_root, raw_value), ro, "roundingPriority", &.{ "auto", "morePrecision", "lessPrecision" })) orelse "auto";
+    _ = try H.str(self, self.tempRoot(raw_root, raw_value), ro, "trailingZeroDisplay", &.{ "auto", "stripIfInteger" });
+    // Validate explicit min <= max for fraction & significant digits.
+    {
+        const mnf = ro.value().asObj().getOwn("minimumFractionDigits");
+        const mxf = ro.value().asObj().getOwn("maximumFractionDigits");
+        if (mnf != null and mxf != null and mnf.?.asNum() > mxf.?.asNum())
+            return self.throwError("RangeError", "minimumFractionDigits is greater than maximumFractionDigits");
+        const mns = ro.value().asObj().getOwn("minimumSignificantDigits");
+        const mxs = ro.value().asObj().getOwn("maximumSignificantDigits");
+        if (mns != null and mxs != null and mns.?.asNum() > mxs.?.asNum())
+            return self.throwError("RangeError", "minimumSignificantDigits is greater than maximumSignificantDigits");
         // A roundingIncrement other than 1 requires roundingType "fractionDigits":
         // significant digits or a non-auto roundingPriority is a TypeError, and the
         // resolved min/max fraction digits must be equal (RangeError otherwise).
-        if (n != 1) {
-            const has_sd = ro.value().asObj().getOwn("minimumSignificantDigits") != null or ro.value().asObj().getOwn("maximumSignificantDigits") != null;
+        if (ri_num != 1) {
+            const has_sd = mns != null or mxs != null;
             if (has_sd) return self.throwError("TypeError", "roundingIncrement is incompatible with significant-digits options");
-            const has_fd = ro.value().asObj().getOwn("minimumFractionDigits") != null or ro.value().asObj().getOwn("maximumFractionDigits") != null;
-            const rp = try self.getProperty(self.tempRoot(raw_root, raw_value), "roundingPriority");
-            if (!rp.isUndefined()) {
-                var rps_root: OperandFrame(1) = .{};
-                rps_root.enter(self);
-                defer rps_root.leave(self);
-                const rps = try self.toStringWtf8Rooted(rp, rps_root.slot(0));
-                if (std.mem.eql(u8, rps, "morePrecision") or std.mem.eql(u8, rps, "lessPrecision"))
-                    return self.throwError("TypeError", "roundingIncrement is incompatible with roundingPriority");
-            }
+            if (!std.mem.eql(u8, rp_str, "auto"))
+                return self.throwError("TypeError", "roundingIncrement is incompatible with roundingPriority");
+            const has_fd = mnf != null or mxf != null;
             const resolved_notation = ro.value().asObj().getOwn("notation") orelse Value.str("standard");
             if (!has_fd and resolved_notation.isString() and std.mem.eql(u8, resolved_notation.asStr(), "compact"))
                 return self.throwError("TypeError", "roundingIncrement is incompatible with compact default precision");
-            const mnf = ro.value().asObj().getOwn("minimumFractionDigits");
-            const mxf = ro.value().asObj().getOwn("maximumFractionDigits");
             if (mnf != null and mxf != null and mnf.?.asNum() != mxf.?.asNum())
                 return self.throwError("RangeError", "roundingIncrement requires equal min/max fraction digits");
         }
-        try ro.set("roundingIncrement", Value.num(n));
     }
-    _ = try H.str(self, self.tempRoot(raw_root, raw_value), ro, "roundingMode", &.{ "ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven" });
-    _ = try H.str(self, self.tempRoot(raw_root, raw_value), ro, "roundingPriority", &.{ "auto", "morePrecision", "lessPrecision" });
-    _ = try H.str(self, self.tempRoot(raw_root, raw_value), ro, "trailingZeroDisplay", &.{ "auto", "stripIfInteger" });
     _ = try H.str(self, self.tempRoot(raw_root, raw_value), ro, "compactDisplay", &.{ "short", "long" });
     // GetBooleanOrStringNumberFormatOption: true -> "always"; a falsy value ->
     // false; otherwise a string in {min2,auto,always} is kept, any other string
@@ -37009,7 +37096,6 @@ fn nfStaticOptionName(name: []const u8) []const u8 {
 }
 
 fn nfResolvedData(self: *Interpreter, scratch_alloc: std.mem.Allocator, locale: []const u8, ro: *value.Object) EvalError!value.IntlNumberFormatData {
-    _ = self;
     const str = struct {
         fn get(opts: *value.Object, key: []const u8, fallback: []const u8) []const u8 {
             const v = opts.getOwn(key) orelse return fallback;
@@ -37055,22 +37141,39 @@ fn nfResolvedData(self: *Interpreter, scratch_alloc: std.mem.Allocator, locale: 
         }
     }
     if (num(ro, "minimumIntegerDigits")) |n| data.minimum_integer_digits = @intFromFloat(n);
-    if (num(ro, "minimumFractionDigits")) |n| {
+    const min_frac_opt = num(ro, "minimumFractionDigits");
+    const max_frac_opt = num(ro, "maximumFractionDigits");
+    if (min_frac_opt != null and max_frac_opt != null) {
+        const mn: u8 = @intFromFloat(min_frac_opt.?);
+        const mx: u8 = @intFromFloat(max_frac_opt.?);
+        if (mn > mx) return self.throwError("RangeError", "minimumFractionDigits is greater than maximumFractionDigits");
+        data.minimum_fraction_digits = mn;
+        data.maximum_fraction_digits = mx;
+        data.fraction_digits_explicit = true;
+    } else if (min_frac_opt) |n| {
         data.minimum_fraction_digits = @intFromFloat(n);
         if (data.maximum_fraction_digits < data.minimum_fraction_digits) data.maximum_fraction_digits = data.minimum_fraction_digits;
         data.fraction_digits_explicit = true;
-    }
-    if (num(ro, "maximumFractionDigits")) |n| {
+    } else if (max_frac_opt) |n| {
         data.maximum_fraction_digits = @intFromFloat(n);
         if (data.maximum_fraction_digits < data.minimum_fraction_digits) data.minimum_fraction_digits = data.maximum_fraction_digits;
         data.fraction_digits_explicit = true;
     }
-    if (num(ro, "minimumSignificantDigits")) |n| data.minimum_significant_digits = @intFromFloat(n);
-    if (num(ro, "maximumSignificantDigits")) |n| {
-        const maximum: u8 = @intFromFloat(n);
-        data.maximum_significant_digits = @max(maximum, data.minimum_significant_digits orelse 1);
+    const min_sig_opt = num(ro, "minimumSignificantDigits");
+    const max_sig_opt = num(ro, "maximumSignificantDigits");
+    if (min_sig_opt != null and max_sig_opt != null) {
+        const mn: u8 = @intFromFloat(min_sig_opt.?);
+        const mx: u8 = @intFromFloat(max_sig_opt.?);
+        if (mn > mx) return self.throwError("RangeError", "minimumSignificantDigits is greater than maximumSignificantDigits");
+        data.minimum_significant_digits = mn;
+        data.maximum_significant_digits = mx;
+    } else if (min_sig_opt) |n| {
+        data.minimum_significant_digits = @intFromFloat(n);
+        data.maximum_significant_digits = 21;
+    } else if (max_sig_opt) |n| {
+        data.minimum_significant_digits = 1;
+        data.maximum_significant_digits = @intFromFloat(n);
     }
-    if (data.minimum_significant_digits != null and data.maximum_significant_digits == null) data.maximum_significant_digits = 21;
     // SetNumberFormatDigitOptions steps 21-26: non-auto priority compares both
     // precision families, supplying 1..21 significant defaults when absent.
     if (!std.mem.eql(u8, data.rounding_priority, "auto") and data.maximum_significant_digits == null) {
@@ -37156,7 +37259,9 @@ fn prProcessOptions(self: *Interpreter, raw: Value) EvalError!*value.Object {
     defer self.restoreTempRoots(record_root);
     const ro = Interpreter.RootedObject{ .interpreter = self, .root = record_root, .object = record };
     if (raw.isUndefined()) return ro.value().asObj();
-    if (!raw.isObject()) return self.throwError("TypeError", "options must be an object");
+    if (!(raw.isObject() and !raw.asObj().is_symbol and !raw.asObj().is_bigint)) return self.throwError("TypeError", "options must be an object");
+    const raw_root = try self.pushTempRoot(raw);
+    defer self.restoreTempRoots(raw_root);
     const H = struct {
         fn str(s: *Interpreter, opts: Value, dst: Interpreter.RootedObject, name: []const u8, allowed: []const []const u8) EvalError!?[]const u8 {
             const v = try s.getProperty(opts, name);
@@ -37179,16 +37284,17 @@ fn prProcessOptions(self: *Interpreter, raw: Value) EvalError!*value.Object {
             try dst.set(name, Value.num(n));
         }
     };
-    _ = try H.str(self, raw, ro, "localeMatcher", &.{ "lookup", "best fit" }); // validate, then discard
-    _ = try H.str(self, raw, ro, "type", &.{ "cardinal", "ordinal" });
-    _ = try H.str(self, raw, ro, "notation", &.{ "standard", "scientific", "engineering", "compact" });
-    _ = try H.str(self, raw, ro, "compactDisplay", &.{ "short", "long" });
-    try H.num(self, raw, ro, "minimumIntegerDigits", 1, 21);
-    try H.num(self, raw, ro, "minimumFractionDigits", 0, 100);
-    try H.num(self, raw, ro, "maximumFractionDigits", 0, 100);
-    try H.num(self, raw, ro, "minimumSignificantDigits", 1, 21);
-    try H.num(self, raw, ro, "maximumSignificantDigits", 1, 21);
-    const riv = try self.getProperty(raw, "roundingIncrement");
+    _ = try H.str(self, self.tempRoot(raw_root, raw), ro, "localeMatcher", &.{ "lookup", "best fit" }); // validate, then discard
+    _ = try H.str(self, self.tempRoot(raw_root, raw), ro, "type", &.{ "cardinal", "ordinal" });
+    _ = try H.str(self, self.tempRoot(raw_root, raw), ro, "notation", &.{ "standard", "scientific", "engineering", "compact" });
+    _ = try H.str(self, self.tempRoot(raw_root, raw), ro, "compactDisplay", &.{ "short", "long" });
+    try H.num(self, self.tempRoot(raw_root, raw), ro, "minimumIntegerDigits", 1, 21);
+    try H.num(self, self.tempRoot(raw_root, raw), ro, "minimumFractionDigits", 0, 100);
+    try H.num(self, self.tempRoot(raw_root, raw), ro, "maximumFractionDigits", 0, 100);
+    try H.num(self, self.tempRoot(raw_root, raw), ro, "minimumSignificantDigits", 1, 21);
+    try H.num(self, self.tempRoot(raw_root, raw), ro, "maximumSignificantDigits", 1, 21);
+    const riv = try self.getProperty(self.tempRoot(raw_root, raw), "roundingIncrement");
+    var ri_num: f64 = 1;
     if (!riv.isUndefined()) {
         // The exact value (not truncated) must be one of the sanctioned
         // increments, so 5000.1 is rejected even though trunc(5000.1)=5000.
@@ -37200,32 +37306,32 @@ fn prProcessOptions(self: *Interpreter, raw: Value) EvalError!*value.Object {
             ok = true;
         };
         if (!ok) return self.throwError("RangeError", "invalid roundingIncrement");
-        // A roundingIncrement other than 1 requires roundingType "fractionDigits":
-        // significant digits or a non-auto roundingPriority is a TypeError, and the
-        // resolved min/max fraction digits must be equal (RangeError otherwise).
-        if (n != 1) {
-            const has_sd = !(try self.getProperty(raw, "minimumSignificantDigits")).isUndefined() or
-                !(try self.getProperty(raw, "maximumSignificantDigits")).isUndefined();
-            if (has_sd) return self.throwError("TypeError", "roundingIncrement is incompatible with significant-digits options");
-            const rp = try self.getProperty(raw, "roundingPriority");
-            if (!rp.isUndefined()) {
-                var rps_root: OperandFrame(1) = .{};
-                rps_root.enter(self);
-                defer rps_root.leave(self);
-                const rps = try self.toStringWtf8Rooted(rp, rps_root.slot(0));
-                if (std.mem.eql(u8, rps, "morePrecision") or std.mem.eql(u8, rps, "lessPrecision"))
-                    return self.throwError("TypeError", "roundingIncrement is incompatible with roundingPriority");
-            }
-            const mnf = try self.getProperty(raw, "minimumFractionDigits");
-            const mxf = try self.getProperty(raw, "maximumFractionDigits");
-            if (!mnf.isUndefined() and !mxf.isUndefined() and try self.toNumberV(mnf) != try self.toNumberV(mxf))
-                return self.throwError("RangeError", "roundingIncrement requires equal min/max fraction digits");
-        }
+        ri_num = n;
         try ro.set("roundingIncrement", Value.num(n));
     }
-    _ = try H.str(self, raw, ro, "roundingMode", &.{ "ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven" });
-    _ = try H.str(self, raw, ro, "roundingPriority", &.{ "auto", "morePrecision", "lessPrecision" });
-    _ = try H.str(self, raw, ro, "trailingZeroDisplay", &.{ "auto", "stripIfInteger" });
+    // Read roundingMode, roundingPriority, and trailingZeroDisplay ONCE in
+    // ECMA-402 SetNumberFormatDigitOptions order before validating interactions.
+    _ = try H.str(self, self.tempRoot(raw_root, raw), ro, "roundingMode", &.{ "ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven" });
+    const rp_str = (try H.str(self, self.tempRoot(raw_root, raw), ro, "roundingPriority", &.{ "auto", "morePrecision", "lessPrecision" })) orelse "auto";
+    _ = try H.str(self, self.tempRoot(raw_root, raw), ro, "trailingZeroDisplay", &.{ "auto", "stripIfInteger" });
+    {
+        const mnf = ro.value().asObj().getOwn("minimumFractionDigits");
+        const mxf = ro.value().asObj().getOwn("maximumFractionDigits");
+        if (mnf != null and mxf != null and mnf.?.asNum() > mxf.?.asNum())
+            return self.throwError("RangeError", "minimumFractionDigits is greater than maximumFractionDigits");
+        const mns = ro.value().asObj().getOwn("minimumSignificantDigits");
+        const mxs = ro.value().asObj().getOwn("maximumSignificantDigits");
+        if (mns != null and mxs != null and mns.?.asNum() > mxs.?.asNum())
+            return self.throwError("RangeError", "minimumSignificantDigits is greater than maximumSignificantDigits");
+        if (ri_num != 1) {
+            if (mns != null or mxs != null)
+                return self.throwError("TypeError", "roundingIncrement is incompatible with significant-digits options");
+            if (!std.mem.eql(u8, rp_str, "auto"))
+                return self.throwError("TypeError", "roundingIncrement is incompatible with roundingPriority");
+            if (mnf != null and mxf != null and mnf.?.asNum() != mxf.?.asNum())
+                return self.throwError("RangeError", "roundingIncrement requires equal min/max fraction digits");
+        }
+    }
     return ro.value().asObj();
 }
 
@@ -37334,7 +37440,9 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
             // already an instance of the service, the new instance is hung off
             // the receiver via %Intl%.[[FallbackSymbol]] and the receiver is
             // returned (ChainNumberFormat / ChainDateTimeFormat / ChainCollator).
-            var chain_this: ?*value.Object = null;
+            var chain_root: OperandFrame(1) = .{};
+            chain_root.enter(self);
+            defer chain_root.leave(self);
             const instance_obj = blk: {
                 if (self.new_target.isObject()) {
                     // Reading the prototype can run JavaScript; make the
@@ -37360,7 +37468,7 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
                             if (can_chain and this.isObject()) {
                                 var p: ?*value.Object = this.asObj().proto;
                                 while (p) |pp| : (p = pp.protoAtomic()) if (pp == pv.asObj()) {
-                                    chain_this = this.asObj();
+                                    chain_root.slot(0).* = this;
                                     break;
                                 };
                             }
@@ -37437,13 +37545,15 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
             } else if (comptime std.mem.eql(u8, service, "DisplayNames")) {
                 // options is required; `type` is required. Read in spec order.
                 const raw = if (args.len > 1) args[1] else Value.undef();
-                if (!raw.isObject()) return self.throwError("TypeError", "options must be an object");
-                _ = try dtfGetStr(self, raw, "localeMatcher", &.{ "lookup", "best fit" }, "best fit");
-                const style = (try dtfGetStr(self, raw, "style", &.{ "narrow", "short", "long" }, "long")).?;
-                const typ = try dtfGetStr(self, raw, "type", &.{ "language", "region", "script", "currency", "calendar", "dateTimeField" }, null);
+                if (!(raw.isObject() and !raw.asObj().is_symbol and !raw.asObj().is_bigint)) return self.throwError("TypeError", "options must be an object");
+                const raw_root = try self.pushTempRoot(raw);
+                defer self.restoreTempRoots(raw_root);
+                _ = try dtfGetStr(self, self.tempRoot(raw_root, raw), "localeMatcher", &.{ "lookup", "best fit" }, "best fit");
+                const style = (try dtfGetStr(self, self.tempRoot(raw_root, raw), "style", &.{ "narrow", "short", "long" }, "long")).?;
+                const typ = try dtfGetStr(self, self.tempRoot(raw_root, raw), "type", &.{ "language", "region", "script", "currency", "calendar", "dateTimeField" }, null);
                 if (typ == null) return self.throwError("TypeError", "type must not be undefined");
-                const fallback = (try dtfGetStr(self, raw, "fallback", &.{ "code", "none" }, "code")).?;
-                const ld = (try dtfGetStr(self, raw, "languageDisplay", &.{ "dialect", "standard" }, "dialect")).?;
+                const fallback = (try dtfGetStr(self, self.tempRoot(raw_root, raw), "fallback", &.{ "code", "none" }, "code")).?;
+                const ld = (try dtfGetStr(self, self.tempRoot(raw_root, raw), "languageDisplay", &.{ "dialect", "standard" }, "dialect")).?;
                 try installDisplayNamesData(self, self.tempRoot(instance_root, instance).asObj(), resolved, style, typ.?, fallback, ld);
             } else if (comptime std.mem.eql(u8, service, "Segmenter")) {
                 const raw = if (args.len > 1) args[1] else Value.undef();
@@ -37452,8 +37562,10 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
                 if (!raw.isUndefined() and !(raw.isObject() and !raw.asObj().is_symbol and !raw.asObj().is_bigint)) return self.throwError("TypeError", "options must be an object");
                 var granularity: []const u8 = "grapheme";
                 if (raw.isObject()) {
-                    _ = try dtfGetStr(self, raw, "localeMatcher", &.{ "lookup", "best fit" }, "best fit");
-                    granularity = (try dtfGetStr(self, raw, "granularity", &.{ "grapheme", "word", "sentence" }, "grapheme")).?;
+                    const raw_root = try self.pushTempRoot(raw);
+                    defer self.restoreTempRoots(raw_root);
+                    _ = try dtfGetStr(self, self.tempRoot(raw_root, raw), "localeMatcher", &.{ "lookup", "best fit" }, "best fit");
+                    granularity = (try dtfGetStr(self, self.tempRoot(raw_root, raw), "granularity", &.{ "grapheme", "word", "sentence" }, "grapheme")).?;
                 }
                 try installSegmenterData(self, self.tempRoot(instance_root, instance).asObj(), resolved, granularity);
             } else if (comptime std.mem.eql(u8, service, "Collator")) {
@@ -37462,11 +37574,16 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
                 const collator_options_root = try self.pushTempRoot(collator_options);
                 defer self.restoreTempRoots(collator_options_root);
                 const ro = Interpreter.RootedObject{ .interpreter = self, .root = collator_options_root, .object = collator_options };
-                if (raw.isObject()) {
-                    if (try dtfGetStr(self, raw, "usage", &.{ "sort", "search" }, null)) |u| try ro.set("usage", try Value.strAlloc(self.arena, u));
-                    _ = try dtfGetStr(self, raw, "localeMatcher", &.{ "lookup", "best fit" }, "best fit");
+                // ECMA-402 10.1.1 InitializeCollator uses CoerceOptionsToObject:
+                // undefined -> none; null -> TypeError; primitive -> boxed.
+                if (!raw.isUndefined()) {
+                    const opts_val = Value.obj(try self.toObject(raw));
+                    const opts_root = try self.pushTempRoot(opts_val);
+                    defer self.restoreTempRoots(opts_root);
+                    if (try dtfGetStr(self, self.tempRoot(opts_root, opts_val), "usage", &.{ "sort", "search" }, null)) |u| try ro.set("usage", try Value.strAlloc(self.arena, u));
+                    _ = try dtfGetStr(self, self.tempRoot(opts_root, opts_val), "localeMatcher", &.{ "lookup", "best fit" }, "best fit");
                     // collation: a well-formed Unicode collation type, else RangeError.
-                    const cov = try self.getProperty(raw, "collation");
+                    const cov = try self.getProperty(self.tempRoot(opts_root, opts_val), "collation");
                     if (!cov.isUndefined()) {
                         var cstr_root: OperandFrame(1) = .{};
                         cstr_root.enter(self);
@@ -37477,11 +37594,11 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
                         if (!dtfWellFormedType(cstr)) return self.throwError("RangeError", "collation is not a well-formed collation value");
                         try ro.set("collation", try Value.strAlloc(self.arena, cstr));
                     }
-                    const num = try self.getProperty(raw, "numeric");
+                    const num = try self.getProperty(self.tempRoot(opts_root, opts_val), "numeric");
                     if (!num.isUndefined()) try ro.set("numeric", Value.boolVal(num.toBoolean()));
-                    if (try dtfGetStr(self, raw, "caseFirst", &.{ "upper", "lower", "false" }, null)) |cf| try ro.set("caseFirst", try Value.strAlloc(self.arena, cf));
-                    if (try dtfGetStr(self, raw, "sensitivity", &.{ "base", "accent", "case", "variant" }, null)) |se| try ro.set("sensitivity", try Value.strAlloc(self.arena, se));
-                    const ip = try self.getProperty(raw, "ignorePunctuation");
+                    if (try dtfGetStr(self, self.tempRoot(opts_root, opts_val), "caseFirst", &.{ "upper", "lower", "false" }, null)) |cf| try ro.set("caseFirst", try Value.strAlloc(self.arena, cf));
+                    if (try dtfGetStr(self, self.tempRoot(opts_root, opts_val), "sensitivity", &.{ "base", "accent", "case", "variant" }, null)) |se| try ro.set("sensitivity", try Value.strAlloc(self.arena, se));
+                    const ip = try self.getProperty(self.tempRoot(opts_root, opts_val), "ignorePunctuation");
                     if (!ip.isUndefined()) try ro.set("ignorePunctuation", Value.boolVal(ip.toBoolean()));
                 }
                 try installCollatorData(self, self.tempRoot(instance_root, instance).asObj(), resolved, ro.value().asObj());
@@ -37498,18 +37615,23 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
                 defer self.restoreTempRoots(ro_root);
                 try installPluralRulesData(self, self.tempRoot(instance_root, instance).asObj(), resolved, self.tempRoot(ro_root, ro).asObj());
             }
-            if (chain_this) |ct| {
+            if (chain_root.slot(0).*.isObject()) {
                 // DefinePropertyOrThrow(this, [[FallbackSymbol]], { value: o,
                 // writable/enumerable/configurable: false }); return this.
                 if (self.env.get("\x00IntlFallbackSym")) |fs| if (fs.isObject()) {
-                    if (ct.getOwn(fs.asObj().symbolKey()) != null) return self.throwError("TypeError", "Intl." ++ service ++ " already constructed on this object");
+                    const fs_root = try self.pushTempRoot(fs);
+                    defer self.restoreTempRoots(fs_root);
+                    const sym_key = self.tempRoot(fs_root, fs).asObj().symbolKey();
+                    if (chain_root.slot(0).*.asObj().getOwn(sym_key) != null)
+                        return self.throwError("TypeError", "Intl." ++ service ++ " already constructed on this object");
                     // Register the symbol so keyToValue recovers it (with its
                     // description) for getOwnPropertySymbols.
-                    _ = try self.registerSymbol(fs.asObj());
-                    try ct.setOwn(self.arena, self.root_shape, fs.asObj().symbolKey(), self.tempRoot(instance_root, instance));
-                    try ct.setAttr(self.arena, fs.asObj().symbolKey(), .{ .writable = false, .enumerable = false, .configurable = false });
+                    _ = try self.registerSymbol(self.tempRoot(fs_root, fs).asObj());
+                    const sym_key2 = self.tempRoot(fs_root, fs).asObj().symbolKey();
+                    try chain_root.slot(0).*.asObj().setOwn(self.arena, self.root_shape, sym_key2, self.tempRoot(instance_root, instance));
+                    try chain_root.slot(0).*.asObj().setAttr(self.arena, sym_key2, .{ .writable = false, .enumerable = false, .configurable = false });
                 };
-                return Value.obj(ct);
+                return chain_root.slot(0).*;
             }
             return self.tempRoot(instance_root, instance);
         }
@@ -39138,9 +39260,16 @@ fn installPluralRulesData(self: *Interpreter, formatter: *value.Object, locale: 
             return fallback;
         }
     };
-    const min_fraction: u8 = @intCast(Get.number(record, "minimumFractionDigits", 0));
-    const max_fraction: u8 = @intCast(@max(min_fraction, Get.number(record, "maximumFractionDigits", 3)));
-    const has_significant = record.getOwn("minimumSignificantDigits") != null or record.getOwn("maximumSignificantDigits") != null;
+    const min_frac_own = record.getOwn("minimumFractionDigits");
+    const max_frac_own = record.getOwn("maximumFractionDigits");
+    const frac_explicit = min_frac_own != null or max_frac_own != null;
+    const min_fraction: u8 = if (min_frac_own) |v| (if (v.isNumber()) @intFromFloat(v.asNum()) else 0) else 0;
+    const max_fraction: u8 = if (max_frac_own) |v|
+        (if (v.isNumber()) @intFromFloat(v.asNum()) else 3)
+    else
+        @max(min_fraction, @as(u8, 3));
+    const rounding_priority = value.IntlPluralRulesData.RoundingPriority.fromString(Get.string(record, "roundingPriority", "auto"));
+    const has_significant = record.getOwn("minimumSignificantDigits") != null or record.getOwn("maximumSignificantDigits") != null or rounding_priority != .auto;
     const allocator = try formatter.intlPluralRulesAllocator(self.arena);
     const data = try allocator.create(value.IntlPluralRulesData);
     data.* = .{
@@ -39150,11 +39279,12 @@ fn installPluralRulesData(self: *Interpreter, formatter: *value.Object, locale: 
         .minimum_integer_digits = @intCast(Get.number(record, "minimumIntegerDigits", 1)),
         .minimum_fraction_digits = min_fraction,
         .maximum_fraction_digits = max_fraction,
+        .fraction_digits_explicit = frac_explicit,
         .minimum_significant_digits = if (has_significant) @intCast(Get.number(record, "minimumSignificantDigits", 1)) else null,
         .maximum_significant_digits = if (has_significant) @intCast(Get.number(record, "maximumSignificantDigits", 21)) else null,
         .rounding_increment = Get.number(record, "roundingIncrement", 1),
         .rounding_mode = .fromString(Get.string(record, "roundingMode", "halfExpand")),
-        .rounding_priority = .fromString(Get.string(record, "roundingPriority", "auto")),
+        .rounding_priority = rounding_priority,
         .trailing_zero_display = .fromString(Get.string(record, "trailingZeroDisplay", "auto")),
     };
     var installed = false;
@@ -41124,37 +41254,6 @@ const plural_category_order = [_]PluralCategory{ .zero, .one, .two, .few, .many,
 /// trailing zeros — count/value), w/t (without trailing zeros), e (exponent).
 const PluralOperands = struct { n: f64, i: f64, v: f64, w: f64, f: f64, t: f64, e: f64 };
 
-fn pluralOperands(num: f64, min_frac: usize, max_frac: usize) PluralOperands {
-    const abs = @abs(num);
-    if (!std.math.isFinite(abs)) return .{ .n = abs, .i = abs, .v = 0, .w = 0, .f = 0, .t = 0, .e = 0 };
-    var scale: f64 = 1;
-    for (0..max_frac) |_| scale *= 10;
-    const scaled = @round(abs * scale); // value * 10^maxFrac, rounded
-    const n = if (scale == 0) abs else scaled / scale;
-    const ipart = @floor(n);
-    // Fraction digits (integer 0..scale-1), padded to max_frac.
-    const frac_int: u64 = if (scale == 0) 0 else @intFromFloat(@round((n - ipart) * scale));
-    var fbuf: [20]u8 = undefined;
-    const fs = std.fmt.bufPrint(&fbuf, "{d}", .{frac_int}) catch "0";
-    var digits: [40]u8 = undefined;
-    var dlen: usize = 0;
-    while (dlen + fs.len < max_frac) : (dlen += 1) digits[dlen] = '0'; // left-pad
-    for (fs) |c| {
-        digits[dlen] = c;
-        dlen += 1;
-    }
-    if (max_frac == 0) dlen = 0;
-    // Displayed width: trim trailing zeros down to min_frac.
-    var v = dlen;
-    while (v > min_frac and digits[v - 1] == '0') v -= 1;
-    // Without trailing zeros at all.
-    var w = v;
-    while (w > 0 and digits[w - 1] == '0') w -= 1;
-    const f: f64 = if (v == 0) 0 else @floatFromInt(std.fmt.parseInt(u64, digits[0..v], 10) catch 0);
-    const t: f64 = if (w == 0) 0 else @floatFromInt(std.fmt.parseInt(u64, digits[0..w], 10) catch 0);
-    return .{ .n = n, .i = ipart, .v = @floatFromInt(v), .w = @floatFromInt(w), .f = f, .t = t, .e = 0 };
-}
-
 fn pluralOperandValue(c: u8, ops: PluralOperands) f64 {
     return switch (c) {
         'n' => ops.n,
@@ -41240,33 +41339,87 @@ fn pluralRulesFor(data: *const value.IntlPluralRulesData) []const cldr_plurals.R
     return rules orelse (cldr_plurals.cardinal("en") orelse &.{});
 }
 
-fn pluralFracDigits(data: *const value.IntlPluralRulesData) struct { min: usize, max: usize } {
-    return .{ .min = data.minimum_fraction_digits, .max = data.maximum_fraction_digits };
+fn pluralOperandsForData(num: f64, data: *const value.IntlPluralRulesData) PluralOperands {
+    const absn = @abs(num);
+    if (!std.math.isFinite(absn)) return .{ .n = absn, .i = absn, .v = 0, .w = 0, .f = 0, .t = 0, .e = 0 };
+    const neg = std.math.signbit(num);
+    var exp: i32 = 0;
+    var scaled: f64 = absn;
+    if (absn != 0 and data.notation != .standard) {
+        const oom = orderOfMagnitude(absn);
+        exp = switch (data.notation) {
+            .standard => 0,
+            .scientific => oom,
+            .engineering => @divFloor(oom, 3) * 3,
+            .compact => if (oom >= 3) @divFloor(oom, 3) * 3 else 0,
+        };
+        if (exp != 0) scaled = absn / powi10(exp);
+    }
+    var decimal_scratch: NfDecimalScratch = .{};
+    const min_sig: ?usize = if (data.minimum_significant_digits) |v| v else null;
+    const max_sig: ?usize = if (data.maximum_significant_digits) |v| v else null;
+    const rounded = nfRound(
+        &decimal_scratch,
+        scaled,
+        neg,
+        data.minimum_integer_digits,
+        data.minimum_fraction_digits,
+        data.maximum_fraction_digits,
+        min_sig,
+        max_sig,
+        data.fraction_digits_explicit,
+        data.rounding_priority.string(),
+        data.rounding_increment,
+        data.rounding_mode.string(),
+    );
+    var frac_str = rounded.frac_str;
+    if (data.trailing_zero_display == .strip_if_integer and frac_str.len > 0) {
+        var all_zero = true;
+        for (frac_str) |c| if (c != '0') {
+            all_zero = false;
+            break;
+        };
+        if (all_zero) frac_str = "";
+    }
+    const v_len = frac_str.len;
+    var w_len = v_len;
+    while (w_len > 0 and frac_str[w_len - 1] == '0') w_len -= 1;
+    const i_val = std.fmt.parseFloat(f64, rounded.int_str) catch 0;
+    const f_val: f64 = if (v_len == 0) 0 else std.fmt.parseFloat(f64, frac_str) catch 0;
+    const t_val: f64 = if (w_len == 0) 0 else std.fmt.parseFloat(f64, frac_str[0..w_len]) catch 0;
+    var num_buf: [680]u8 = undefined;
+    var n_val: f64 = i_val;
+    if (v_len > 0 and rounded.int_str.len + 1 + v_len <= num_buf.len) {
+        @memcpy(num_buf[0..rounded.int_str.len], rounded.int_str);
+        num_buf[rounded.int_str.len] = '.';
+        @memcpy(num_buf[rounded.int_str.len + 1 ..][0..v_len], frac_str);
+        n_val = std.fmt.parseFloat(f64, num_buf[0 .. rounded.int_str.len + 1 + v_len]) catch i_val;
+    }
+    return .{
+        .n = n_val,
+        .i = i_val,
+        .v = @floatFromInt(v_len),
+        .w = @floatFromInt(w_len),
+        .f = f_val,
+        .t = t_val,
+        .e = @floatFromInt(exp),
+    };
+}
+
+fn pluralSelectCategory(data: *const value.IntlPluralRulesData, n: f64) PluralCategory {
+    if (std.math.isNan(n)) return .other;
+    return pluralCategory(pluralRulesFor(data), pluralOperandsForData(n, data));
 }
 
 fn intlPluralSelectFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().intlPluralRulesData() == null)
         return self.throwError("TypeError", "Intl.PluralRules.prototype.select on incompatible receiver");
-    const data = this.asObj().intlPluralRulesData().?;
+    const this_root = try self.pushTempRoot(this);
+    defer self.restoreTempRoots(this_root);
     const n = try self.toNumberV(if (args.len > 0) args[0] else Value.undef());
-    if (std.math.isNan(n)) return Value.str("other");
-    const fd = pluralFracDigits(data);
-    var ops = pluralOperands(n, fd.min, fd.max);
-    // The exponent operand (e/c) for scientific/engineering/compact notation.
-    const absn = @abs(n);
-    if (absn != 0 and std.math.isFinite(absn) and data.notation != .standard) {
-        const oom = orderOfMagnitude(absn);
-        ops.e = @floatFromInt(if (data.notation == .scientific)
-            oom
-        else if (data.notation == .engineering)
-            @divFloor(oom, 3) * 3
-        else if (oom >= 3) // compact: a multiple-of-three magnitude >= 1000
-            @divFloor(oom, 3) * 3
-        else
-            @as(i32, 0));
-    }
-    return pluralCategory(pluralRulesFor(data), ops).value();
+    const data = self.tempRoot(this_root, this).asObj().intlPluralRulesData().?;
+    return pluralSelectCategory(data, n).value();
 }
 
 /// One element of a ListFormat result: an "element" (a list item) or a
@@ -41693,22 +41846,23 @@ fn segNext(input: SegmenterInput, pos: usize, gran: SegmenterGranularity) struct
 
 /// Build a segment-data object `{ segment, index, input[, isWordLike] }` (own
 /// properties in that order; isWordLike only for the "word" granularity).
-fn segDataObj(self: *Interpreter, input: SegmenterInput, start: usize, end: usize, gran: SegmenterGranularity, word_like: bool) EvalError!Value {
-    // Each allocation below can collect under heap pressure: read the input
-    // before the first one, and keep the new object and its fresh segment
-    // string rooted.
-    const index = Value.num(@floatFromInt(input.utf16Index(start)));
-    const segment = try input.segmentValue(self.arena, start, end);
-    const segment_root = try self.pushTempRoot(segment);
-    defer self.restoreTempRoots(segment_root);
-    const data = try self.newObject();
-    const data_root = try self.pushTempRoot(data);
-    defer self.restoreTempRoots(data_root);
-    try self.setProp(self.tempRoot(data_root, data).asObj(), "segment", self.tempRoot(segment_root, segment));
-    try self.setProp(self.tempRoot(data_root, data).asObj(), "index", index);
-    try self.setProp(self.tempRoot(data_root, data).asObj(), "input", input.value);
-    if (gran == .word) try self.setProp(self.tempRoot(data_root, data).asObj(), "isWordLike", Value.boolVal(word_like));
-    return self.tempRoot(data_root, data);
+/// `start_units` is passed directly so `containing()` and `%SegmentIterator%`
+/// stay O(N) total instead of rescanning UTF-8 from byte 0 per segment.
+fn segDataObj(self: *Interpreter, input: SegmenterInput, start: usize, end: usize, start_units: usize, gran: SegmenterGranularity, word_like: bool) EvalError!Value {
+    // Keep input.value, segment, and data rooted across every allocation so a
+    // moving GC cannot invalidate any live string or object reference.
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = input.value;
+    const index = Value.num(@floatFromInt(start_units));
+    roots.slot(1).* = try input.segmentValue(self.arena, start, end);
+    roots.slot(2).* = try self.newObject();
+    try self.setProp(roots.slot(2).*.asObj(), "segment", roots.slot(1).*);
+    try self.setProp(roots.slot(2).*.asObj(), "index", index);
+    try self.setProp(roots.slot(2).*.asObj(), "input", roots.slot(0).*);
+    if (gran == .word) try self.setProp(roots.slot(2).*.asObj(), "isWordLike", Value.boolVal(word_like));
+    return roots.slot(2).*;
 }
 
 fn segmenterGranularity(seg_obj: *value.Object) SegmenterGranularity {
@@ -41721,17 +41875,21 @@ fn intlSegmenterSegmentFn(ctx: *anyopaque, this: Value, args: []const Value) val
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().intlSegmenterData() == null)
         return self.throwError("TypeError", "Intl.Segmenter.prototype.segment on incompatible receiver");
-    const input_value = try segmenterToStringValue(self, if (args.len > 0) args[0] else Value.undef());
-    const gran = this.asObj().intlSegmenterData().?.granularity;
-    const o = (try self.newObject()).asObj();
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = try segmenterToStringValue(self, if (args.len > 0) args[0] else Value.undef());
+    const gran = roots.slot(0).*.asObj().intlSegmenterData().?.granularity;
+    roots.slot(2).* = try self.newObject();
     if (self.env.get("\x00SegmentsProto")) |p| if (p.isObject()) {
-        o.setProtoAtomic(p.asObj());
+        roots.slot(2).*.asObj().setProtoAtomic(p.asObj());
     };
-    try self.setProp(o, "\x00segstr", input_value);
-    try o.setAttr(self.arena, "\x00segstr", .{ .writable = false, .enumerable = false, .configurable = false });
-    try self.setProp(o, "\x00gran", gran.value());
-    try o.setAttr(self.arena, "\x00gran", .{ .writable = false, .enumerable = false, .configurable = false });
-    return Value.obj(o);
+    try self.setProp(roots.slot(2).*.asObj(), "\x00segstr", roots.slot(1).*);
+    try roots.slot(2).*.asObj().setAttr(self.arena, "\x00segstr", .{ .writable = false, .enumerable = false, .configurable = false });
+    try self.setProp(roots.slot(2).*.asObj(), "\x00gran", gran.value());
+    try roots.slot(2).*.asObj().setAttr(self.arena, "\x00gran", .{ .writable = false, .enumerable = false, .configurable = false });
+    return roots.slot(2).*;
 }
 
 fn segmentsBrandOk(this: Value) bool {
@@ -41742,19 +41900,24 @@ fn segmentsBrandOk(this: Value) bool {
 fn intlSegmentsContainingFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!segmentsBrandOk(this)) return self.throwError("TypeError", "Segments.prototype.containing on incompatible receiver");
-    const input = try SegmenterInput.fromValue(self, this.asObj().getOwn("\x00segstr").?);
-    const gran = segmenterGranularity(this.asObj());
+    const this_root = try self.pushTempRoot(this);
+    defer self.restoreTempRoots(this_root);
     const nf = try self.toNumberV(if (args.len > 0) args[0] else Value.undef());
+    const seg_obj = self.tempRoot(this_root, this).asObj();
+    const input = try SegmenterInput.fromValue(self, seg_obj.getOwn("\x00segstr").?);
+    const gran = segmenterGranularity(seg_obj);
     const n: f64 = if (std.math.isNan(nf)) 0 else @trunc(nf);
     if (n < 0 or n >= @as(f64, @floatFromInt(input.utf16Len()))) return Value.undef();
     const target_units: usize = @intFromFloat(n);
     var pos: usize = 0;
+    var cur_units: usize = 0;
     while (pos < input.bytes.len) {
         const nx = segNext(input, pos, gran);
-        const start_units = input.utf16Index(pos);
-        const end_units = input.utf16Index(nx.end);
-        if (target_units >= start_units and target_units < end_units) return try segDataObj(self, input, pos, nx.end, gran, nx.word_like);
+        const seg_units = if (input.is_flat_latin1) (nx.end - pos) else Interpreter.utf16LenOfString(input.bytes[pos..nx.end]);
+        const end_units = cur_units + seg_units;
+        if (target_units >= cur_units and target_units < end_units) return try segDataObj(self, input, pos, nx.end, cur_units, gran, nx.word_like);
         pos = nx.end;
+        cur_units = end_units;
     }
     return Value.undef();
 }
@@ -41764,17 +41927,23 @@ fn intlSegmentsIteratorFn(ctx: *anyopaque, this: Value, args: []const Value) val
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!segmentsBrandOk(this)) return self.throwError("TypeError", "Segments.prototype[@@iterator] on incompatible receiver");
-    const it = (try self.newObject()).asObj();
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = try self.newObject();
     if (self.env.get("\x00SegIterProto")) |p| if (p.isObject()) {
-        it.setProtoAtomic(p.asObj());
+        roots.slot(1).*.asObj().setProtoAtomic(p.asObj());
     };
-    try self.setProp(it, "\x00segstr", this.asObj().getOwn("\x00segstr").?);
-    try it.setAttr(self.arena, "\x00segstr", .{ .writable = false, .enumerable = false, .configurable = false });
-    try self.setProp(it, "\x00gran", segmenterGranularity(this.asObj()).value());
-    try it.setAttr(self.arena, "\x00gran", .{ .writable = false, .enumerable = false, .configurable = false });
-    try self.setProp(it, "\x00pos", Value.num(0));
-    try it.setAttr(self.arena, "\x00pos", .{ .writable = true, .enumerable = false, .configurable = false });
-    return Value.obj(it);
+    try self.setProp(roots.slot(1).*.asObj(), "\x00segstr", roots.slot(0).*.asObj().getOwn("\x00segstr").?);
+    try roots.slot(1).*.asObj().setAttr(self.arena, "\x00segstr", .{ .writable = false, .enumerable = false, .configurable = false });
+    try self.setProp(roots.slot(1).*.asObj(), "\x00gran", segmenterGranularity(roots.slot(0).*.asObj()).value());
+    try roots.slot(1).*.asObj().setAttr(self.arena, "\x00gran", .{ .writable = false, .enumerable = false, .configurable = false });
+    try self.setProp(roots.slot(1).*.asObj(), "\x00pos", Value.num(0));
+    try roots.slot(1).*.asObj().setAttr(self.arena, "\x00pos", .{ .writable = true, .enumerable = false, .configurable = false });
+    try self.setProp(roots.slot(1).*.asObj(), "\x00u16pos", Value.num(0));
+    try roots.slot(1).*.asObj().setAttr(self.arena, "\x00u16pos", .{ .writable = true, .enumerable = false, .configurable = false });
+    return roots.slot(1).*;
 }
 
 /// `%SegmentIterator.prototype%.next()`.
@@ -41782,27 +41951,43 @@ fn intlSegmentIterNextFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().getOwn("\x00pos") == null) return self.throwError("TypeError", "Segment Iterator next on incompatible receiver");
-    const input = try SegmenterInput.fromValue(self, this.asObj().getOwn("\x00segstr").?);
-    const gran = segmenterGranularity(this.asObj());
-    const pos: usize = @intFromFloat(this.asObj().getOwn("\x00pos").?.asNum());
+    const this_root = try self.pushTempRoot(this);
+    defer self.restoreTempRoots(this_root);
+    const it_obj = self.tempRoot(this_root, this).asObj();
+    const input = try SegmenterInput.fromValue(self, it_obj.getOwn("\x00segstr").?);
+    const gran = segmenterGranularity(it_obj);
+    const pos: usize = @intFromFloat(it_obj.getOwn("\x00pos").?.asNum());
+    const u16pos: usize = if (it_obj.getOwn("\x00u16pos")) |u| @intFromFloat(u.asNum()) else input.utf16Index(pos);
     if (pos >= input.bytes.len) return self.iterResultObj(Value.undef(), true);
     const nx = segNext(input, pos, gran);
-    try self.setProp(this.asObj(), "\x00pos", Value.num(@floatFromInt(nx.end)));
-    return self.iterResultObj(try segDataObj(self, input, pos, nx.end, gran, nx.word_like), false);
+    const seg_units = if (input.is_flat_latin1) (nx.end - pos) else Interpreter.utf16LenOfString(input.bytes[pos..nx.end]);
+    try self.setProp(self.tempRoot(this_root, this).asObj(), "\x00pos", Value.num(@floatFromInt(nx.end)));
+    try self.setProp(self.tempRoot(this_root, this).asObj(), "\x00u16pos", Value.num(@floatFromInt(u16pos + seg_units)));
+    // Reload `input` after setProp in case moving GC relocated `\x00segstr`.
+    const cur_input = try SegmenterInput.fromValue(self, self.tempRoot(this_root, this).asObj().getOwn("\x00segstr").?);
+    return self.iterResultObj(try segDataObj(self, cur_input, pos, nx.end, u16pos, gran, nx.word_like), false);
 }
 
-/// `Intl.PluralRules.prototype.selectRange(start, end)` — both must be
-/// non-NaN numbers (RangeError otherwise). The en plural range is always
-/// "other".
+/// `Intl.PluralRules.prototype.selectRange(start, end)` — resolves plural
+/// categories for both endpoints and queries CLDR plural range rules.
 fn intlPluralSelectRangeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().intlPluralRulesData() == null)
         return self.throwError("TypeError", "Intl.PluralRules.prototype.selectRange on incompatible receiver");
     if (args.len < 2 or args[0].isUndefined() or args[1].isUndefined()) return self.throwError("TypeError", "selectRange requires two arguments");
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = args[1];
     const start = try self.toNumberV(args[0]);
-    const end = try self.toNumberV(args[1]);
+    const end = try self.toNumberV(roots.slot(1).*);
     if (std.math.isNan(start) or std.math.isNan(end)) return self.throwError("RangeError", "selectRange arguments must not be NaN");
-    return Value.str("other");
+    const data = roots.slot(0).*.asObj().intlPluralRulesData().?;
+    const start_cat = pluralSelectCategory(data, start);
+    const end_cat = pluralSelectCategory(data, end);
+    const range_cat = cldr_plurals.range(localeLanguage(data.locale), @tagName(start_cat), @tagName(end_cat));
+    return (PluralCategory.fromString(range_cat) orelse .other).value();
 }
 
 /// Binary search a sorted DisplayNames name table for `code` (exact match).
@@ -41985,6 +42170,7 @@ fn intlDisplayNamesOfFn(ctx: *anyopaque, this: Value, args: []const Value) value
     const scratch_allocator = scratch.allocator();
     const locale = dnLocaleDataAt(data.locale_data_index);
     const allAlpha = dnIsAllAlpha;
+    var canon_buf: [8]u8 = undefined;
     var canon: []const u8 = code;
     var name: ?[]const u8 = null;
     switch (data.kind) {
@@ -41994,22 +42180,19 @@ fn intlDisplayNamesOfFn(ctx: *anyopaque, this: Value, args: []const Value) value
                 break :blk code.len == 3;
             };
             if (!((code.len == 2 and allAlpha(code)) or digits)) return self.throwError("RangeError", "invalid region code");
-            var region_buf: [3]u8 = undefined;
-            canon = std.ascii.upperString(region_buf[0..code.len], code);
+            canon = std.ascii.upperString(canon_buf[0..code.len], code);
             if (locale) |names| name = dnStyleLookup(data.style, names.regions_long, names.regions_short, names.regions_narrow, canon);
         },
         .script => {
             if (code.len != 4 or !allAlpha(code)) return self.throwError("RangeError", "invalid script code");
-            var script_buf: [4]u8 = undefined;
-            _ = std.ascii.lowerString(&script_buf, code);
-            script_buf[0] = std.ascii.toUpper(script_buf[0]);
-            canon = &script_buf;
+            _ = std.ascii.lowerString(canon_buf[0..4], code);
+            canon_buf[0] = std.ascii.toUpper(canon_buf[0]);
+            canon = canon_buf[0..4];
             if (locale) |names| name = dnStyleLookup(data.style, names.scripts_long, names.scripts_short, names.scripts_narrow, canon);
         },
         .currency => {
             if (code.len != 3 or !allAlpha(code)) return self.throwError("RangeError", "currency is not a well-formed currency code");
-            var currency_buf: [3]u8 = undefined;
-            canon = std.ascii.upperString(&currency_buf, code);
+            canon = std.ascii.upperString(canon_buf[0..3], code);
             if (locale) |names| name = dnStyleLookup(data.style, names.currencies_long, names.currencies_short, names.currencies_narrow, canon);
         },
         .language => {
@@ -42024,8 +42207,7 @@ fn intlDisplayNamesOfFn(ctx: *anyopaque, this: Value, args: []const Value) value
                 // unicode_language_subtag is at most eight bytes. The dominant
                 // single-primary case therefore canonicalizes without allocator
                 // traffic; an alias may still point at a static compound tag.
-                var language_buf: [8]u8 = undefined;
-                const low = std.ascii.lowerString(language_buf[0..code.len], code);
+                const low = std.ascii.lowerString(canon_buf[0..code.len], code);
                 canon = dnLookup(dn_data.language_aliases, low) orelse low;
             } else {
                 canon = try canonicalizeLocaleTagForIntl(self, scratch_allocator, code);
@@ -42773,6 +42955,7 @@ fn installIntl(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalE
     {
         const proto = try gc_mod.allocObj(a);
         proto.* = .{ .proto = object_proto };
+        try env.put("\x00IntlLocaleProto", Value.obj(proto));
         try setNativeGetter(a, rs, proto, "baseName", intlLocaleGetter(.base_name));
         try setNativeGetter(a, rs, proto, "language", intlLocaleGetter(.language));
         try setNativeGetter(a, rs, proto, "script", intlLocaleGetter(.script));

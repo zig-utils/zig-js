@@ -1917,6 +1917,7 @@ pub const IntlPluralRulesData = struct {
     minimum_integer_digits: u8 = 1,
     minimum_fraction_digits: u8 = 0,
     maximum_fraction_digits: u8 = 3,
+    fraction_digits_explicit: bool = false,
     minimum_significant_digits: ?u8 = null,
     maximum_significant_digits: ?u8 = null,
     rounding_increment: u16 = 1,
