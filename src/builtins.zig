@@ -304,14 +304,17 @@ pub fn parseIntFn(ctx: *anyopaque, this: Value, args: []const Value) HostError!V
     _ = this;
     const self = interp(ctx);
     // ToString(string) — throws a TypeError for a Symbol argument (per spec).
-    var s_root: interpreter.OperandFrame(1) = .{};
+    // Root args[1] across ToString(args[0]) so moving GC cannot invalidate it.
+    var s_root: interpreter.OperandFrame(2) = .{};
     s_root.enter(self);
     defer s_root.leave(self);
+    s_root.slot(1).* = arg(args, 1);
     const s = try self.toStringWtf8Rooted(arg(args, 0), s_root.slot(0));
     var radix: i32 = 10;
     var strip_prefix = true;
-    if (args.len >= 2 and !args[1].isUndefined()) {
-        const r = @as(i32, @bitCast(Value.uint32FromF64(try self.toNumberV(args[1]))));
+    const radix_val = s_root.slot(1).*;
+    if (args.len >= 2 and !radix_val.isUndefined()) {
+        const r = @as(i32, @bitCast(Value.uint32FromF64(try self.toNumberV(radix_val))));
         if (r != 0) {
             if (r < 2 or r > 36) return Value.num(std.math.nan(f64));
             radix = r;
@@ -417,9 +420,24 @@ pub fn operationMathPow(base: f64, exponent: f64) f64 {
     return std.math.pow(f64, base, exponent);
 }
 
+inline fn needsTrailingArgRooting(args: []const Value) bool {
+    if (args.len < 2) return false;
+    for (args[1..]) |v| {
+        if (v.isObject() or v.isString()) return true;
+    }
+    return false;
+}
+
 pub fn mathPow(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
     _ = this;
     const self = interp(ctx);
+    if (needsTrailingArgRooting(args)) {
+        const mark = try self.pushTempRoot(args[1]);
+        defer self.restoreTempRoots(mark);
+        const base = try self.toNumberV(args[0]);
+        const exp = try self.toNumberV(self.tempRoot(mark, args[1]));
+        return Value.num(operationMathPow(base, exp));
+    }
     const base = try self.toNumberV(arg(args, 0));
     const exp = try self.toNumberV(arg(args, 1));
     return Value.num(operationMathPow(base, exp));
@@ -427,10 +445,13 @@ pub fn mathPow(ctx: *anyopaque, this: Value, args: []const Value) HostError!Valu
 pub fn mathMax(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
     _ = this;
     const self = interp(ctx);
+    const root_mark: ?usize = if (needsTrailingArgRooting(args)) try self.pushTempRootSlice(args) else null;
+    defer if (root_mark) |m| self.restoreTempRoots(m);
     var m: f64 = -std.math.inf(f64);
     var saw_nan = false;
-    for (args) |v| {
-        const n = try self.toNumberV(v); // ToNumber per element, in order
+    for (args, 0..) |v, idx| {
+        const cur = if (root_mark) |mark| self.tempRoot(mark + idx, v) else v;
+        const n = try self.toNumberV(cur); // ToNumber per element, in order
         if (std.math.isNan(n)) {
             saw_nan = true;
             continue;
@@ -444,10 +465,13 @@ pub fn mathMax(ctx: *anyopaque, this: Value, args: []const Value) HostError!Valu
 pub fn mathMin(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
     _ = this;
     const self = interp(ctx);
+    const root_mark: ?usize = if (needsTrailingArgRooting(args)) try self.pushTempRootSlice(args) else null;
+    defer if (root_mark) |m| self.restoreTempRoots(m);
     var m: f64 = std.math.inf(f64);
     var saw_nan = false;
-    for (args) |v| {
-        const n = try self.toNumberV(v);
+    for (args, 0..) |v, idx| {
+        const cur = if (root_mark) |mark| self.tempRoot(mark + idx, v) else v;
+        const n = try self.toNumberV(cur);
         if (std.math.isNan(n)) {
             saw_nan = true;
             continue;
@@ -557,6 +581,13 @@ fn exactLog2Power(x: f64) ?i32 {
 pub fn mathAtan2(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
     _ = this;
     const self = interp(ctx);
+    if (needsTrailingArgRooting(args)) {
+        const mark = try self.pushTempRoot(args[1]);
+        defer self.restoreTempRoots(mark);
+        const y = try self.toNumberV(args[0]);
+        const x = try self.toNumberV(self.tempRoot(mark, args[1]));
+        return Value.num(std.math.atan2(y, x));
+    }
     const y = try self.toNumberV(arg(args, 0));
     const x = try self.toNumberV(arg(args, 1));
     return Value.num(std.math.atan2(y, x));
@@ -565,6 +596,8 @@ pub fn mathAtan2(ctx: *anyopaque, this: Value, args: []const Value) HostError!Va
 pub fn mathHypot(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
     _ = this;
     const self = interp(ctx);
+    const root_mark: ?usize = if (needsTrailingArgRooting(args)) try self.pushTempRootSlice(args) else null;
+    defer if (root_mark) |m| self.restoreTempRoots(m);
     // Scale by the running max magnitude so no square overflows or underflows:
     // hypot(1e200) is 1e200 (naive n*n gives Infinity), hypot(5e-324, 5e-324)
     // is ~7e-324 (naive gives 0). Every arg is still coerced in order (abrupt
@@ -573,8 +606,9 @@ pub fn mathHypot(ctx: *anyopaque, this: Value, args: []const Value) HostError!Va
     var any_nan = false;
     var max: f64 = 0;
     var sum: f64 = 0; // running sum of (arg / max)^2
-    for (args) |v| {
-        const n = try self.toNumberV(v);
+    for (args, 0..) |v, idx| {
+        const cur = if (root_mark) |mark| self.tempRoot(mark + idx, v) else v;
+        const n = try self.toNumberV(cur);
         if (std.math.isInf(n)) any_inf = true;
         if (std.math.isNan(n)) any_nan = true;
         const a = @abs(n);
@@ -803,6 +837,13 @@ pub fn mathClz32(ctx: *anyopaque, this: Value, args: []const Value) HostError!Va
 pub fn mathImul(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
     _ = this;
     const self = interp(ctx);
+    if (needsTrailingArgRooting(args)) {
+        const mark = try self.pushTempRoot(args[1]);
+        defer self.restoreTempRoots(mark);
+        const a: i32 = @bitCast(Value.uint32FromF64(try self.toNumberV(args[0])));
+        const b: i32 = @bitCast(Value.uint32FromF64(try self.toNumberV(self.tempRoot(mark, args[1]))));
+        return Value.num(@floatFromInt(a *% b));
+    }
     const a: i32 = @bitCast(Value.uint32FromF64(try self.toNumberV(arg(args, 0))));
     const b: i32 = @bitCast(Value.uint32FromF64(try self.toNumberV(arg(args, 1))));
     return Value.num(@floatFromInt(a *% b));
@@ -868,7 +909,8 @@ pub fn ownEnumerablePropertyKeys(
     for (snapshot.items) |k| {
         if (value.isPrivateKey(k) or value.isHiddenInternalKey(k)) continue;
         if (value.isRealSymbolKey(k) and !include_symbols) continue;
-        const desc = try objectGetOwnPropertyDescriptor(self, Value.undef(), &.{ self.tempRoot(object_root, object_value), try self.keyToValue(k) });
+        const key_val = try self.keyToValue(k);
+        const desc = try objectGetOwnPropertyDescriptor(self, Value.undef(), &.{ self.tempRoot(object_root, object_value), key_val });
         if (desc.isObject() and (try self.getProperty(desc, "enumerable")).toBoolean()) {
             keys[count] = k;
             count += 1;
@@ -913,7 +955,8 @@ fn enumerableOwnProperties(self: *Interpreter, arg0: Value, kind: EnumKind) Host
             const desc = try interpreter.moduleNsDesc(self, o, k);
             break :blk desc.isObject() and descBool(desc.asObj(), "enumerable", false);
         } else if (is_proxy) blk: {
-            const desc = try objectGetOwnPropertyDescriptor(self, Value.undef(), &.{ self.tempRoot(object_root, ov), try self.keyToValue(k) });
+            const key_val = try self.keyToValue(k);
+            const desc = try objectGetOwnPropertyDescriptor(self, Value.undef(), &.{ self.tempRoot(object_root, ov), key_val });
             break :blk desc.isObject() and (try self.getProperty(desc, "enumerable")).toBoolean();
         } else if (o.boxedPrimitive() != null and o.boxedPrimitive().?.isString()) blk: {
             // String exotic indices are enumerable own properties, "length" is
@@ -972,11 +1015,14 @@ pub fn objectValues(ctx: *anyopaque, this: Value, args: []const Value) HostError
 pub fn objectHasOwn(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
     _ = this;
     const self = interp(ctx);
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const key_arg = arg(args, 1);
+    const key_arg_root = try self.pushTempRoot(key_arg);
     const o = try self.toObject(arg(args, 0));
     const object_root = try self.pushTempRoot(Value.obj(o));
-    defer self.restoreTempRoots(object_root);
     const scratch = self.scratch_allocator orelse self.arena;
-    const key = try scratch.dupe(u8, try self.keyOf(arg(args, 1)));
+    const key = try scratch.dupe(u8, try self.keyOf(self.tempRoot(key_arg_root, key_arg)));
     defer scratch.free(key);
     return Value.boolVal(try self.hasOwnPropertyResult(self.tempRoot(object_root, Value.obj(o)).asObj(), key));
 }
@@ -987,23 +1033,24 @@ pub fn objectAssign(ctx: *anyopaque, this: Value, args: []const Value) HostError
     // ToObject(target): null/undefined throw; a primitive boxes to a wrapper.
     if (arg(args, 0).isNull() or arg(args, 0).isUndefined())
         return self.throwError("TypeError", "Object.assign requires that input parameter not be null or undefined");
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    // Root source arguments BEFORE toObject(args[0]) so boxing cannot move them.
+    const sources_root = try self.pushTempRootSlice(if (args.len > 1) args[1..] else &.{});
     const to = try self.toObject(arg(args, 0));
     const to_v: Value = Value.obj(to);
     const target_root = try self.pushTempRoot(to_v);
-    defer self.restoreTempRoots(target_root);
-    // Later source arguments are independently continued operands: a getter
-    // or destination setter can move them before their iteration begins.
-    for (args[1..]) |source| _ = try self.pushTempRoot(source);
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         // A null/undefined source is skipped; other primitives ToObject.
-        const source = self.tempRoot(target_root + i, args[i]);
+        const source = self.tempRoot(sources_root + (i - 1), args[i]);
         if (source.isNull() or source.isUndefined()) continue;
         var from = try self.toObject(source);
         const src_v: Value = Value.obj(from);
         const source_root = try self.pushTempRoot(src_v);
         defer self.restoreTempRoots(source_root);
         const is_proxy = from.proxyHandler() != null or from.proxy_revoked;
+        const is_module_ns = interpreter.isModuleNs(from);
         // Every enumerable own key — string AND symbol (private excluded) — is
         // copied, in [[OwnPropertyKeys]] order (array indices / String chars /
         // "length" / symbols all included).
@@ -1011,11 +1058,15 @@ pub fn objectAssign(ctx: *anyopaque, this: Value, args: []const Value) HostError
         defer key_snapshot.deinit();
         for (key_snapshot.items) |k| {
             from = self.tempRoot(source_root, src_v).asObj();
-            if (value.isPrivateKey(k)) continue;
-            // [[GetOwnProperty]] for the enumerable bit (proxy-aware, and a key
-            // dropped since the snapshot is skipped).
-            const enumerable = if (is_proxy) blk: {
-                const desc = try objectGetOwnPropertyDescriptor(self, Value.undef(), &.{ self.tempRoot(source_root, src_v), try self.keyToValue(k) });
+            if (value.isPrivateKey(k) or value.isHiddenInternalKey(k)) continue;
+            // [[GetOwnProperty]] for the enumerable bit (proxy/module-ns/host-aware,
+            // and a key dropped since the snapshot is skipped).
+            const enumerable = if (is_module_ns) blk: {
+                const desc = try interpreter.moduleNsDesc(self, from, k);
+                break :blk desc.isObject() and descBool(desc.asObj(), "enumerable", false);
+            } else if (is_proxy) blk: {
+                const key_val = try self.keyToValue(k);
+                const desc = try objectGetOwnPropertyDescriptor(self, Value.undef(), &.{ self.tempRoot(source_root, src_v), key_val });
                 break :blk desc.isObject() and (try self.getProperty(desc, "enumerable")).toBoolean();
             } else if (from.boxedPrimitive() != null and from.boxedPrimitive().?.isString()) blk: {
                 // String exotic indices are enumerable own properties, "length" is
@@ -1024,14 +1075,11 @@ pub fn objectAssign(ctx: *anyopaque, this: Value, args: []const Value) HostError
                 if (std.mem.eql(u8, k, "length")) break :blk false;
                 if (arrayIndexOf(k)) |idx| if (idx < Interpreter.utf16LenOfValue(from.boxedPrimitive().?))
                     break :blk true;
-                break :blk (interpreter.objectHasOwn(from, k) and from.getAttr(k).enumerable);
+                break :blk try self.enumerableOwnPropertyResult(from, k);
             } else if (((from.is_array and !from.is_arguments) or from.typedArray() != null) and std.mem.eql(u8, k, "length"))
                 false
             else
-                ((interpreter.objectHasOwn(from, k) or (if (from.is_array) blk: {
-                    const idx = arrayIndexOf(k) orelse break :blk false;
-                    break :blk from.denseElementPresent(idx);
-                } else false)) and from.getAttr(k).enumerable);
+                try self.enumerableOwnPropertyResult(from, k);
             if (!enumerable) continue;
             // Get(from, key) runs a source getter, then Set(to, key, v, true) —
             // assignment to a read-only / non-extensible / setter-less target
@@ -1308,18 +1356,21 @@ pub fn arrayFrom(ctx: *anyopaque, this: Value, args: []const Value) HostError!Va
         const method_root = try self.pushTempRoot(iter_method);
         const result: Value = if (use_ctor) try self.construct(self.tempRoot(constructor_root, C), &.{}) else try self.newArray();
         const result_root = try self.pushTempRoot(result);
+        // GetIteratorFromMethod(items, usingIterator): validate IsObject(it)
+        // and read iterator.next ONCE before the loop (ECMA-262 §7.4.3).
         const it = try self.callValueWithThis(self.tempRoot(method_root, iter_method), &.{}, self.tempRoot(items_root, items));
+        if (!isRealObject(it)) return self.throwError("TypeError", "Array.from: @@iterator did not return an object");
         const iterator_root = try self.pushTempRoot(it);
+        const next_method = try self.getProperty(self.tempRoot(iterator_root, it), "next");
+        const next_root = try self.pushTempRoot(next_method);
         var k: usize = 0;
         while (true) {
-            // `next` is read on every step, as it always has been here. When
-            // that read finds the built-in cursor `next` on a built-in cursor
-            // iterator, step it without the IteratorResult nobody else sees.
-            const next_method = try self.getProperty(self.tempRoot(iterator_root, it), "next");
-            const v = if (interpreter.builtinCursorIterator(self.tempRoot(iterator_root, it), next_method)) |cursor|
+            const live_it = self.tempRoot(iterator_root, it);
+            const live_next = self.tempRoot(next_root, next_method);
+            const v = if (interpreter.builtinCursorIterator(live_it, live_next)) |cursor|
                 try interpreter.builtinCursorIterStep(self, cursor) orelse break
             else step: {
-                const res = try self.callResolvedMethod(self.tempRoot(iterator_root, it), "next", next_method, &.{}, .none);
+                const res = try self.callResolvedMethod(live_it, "next", live_next, &.{}, .none);
                 if (!isRealObject(res)) return self.throwError("TypeError", "iterator result is not an object");
                 const step_root = try self.pushTempRoot(res);
                 defer self.restoreTempRoots(step_root);
@@ -1376,6 +1427,8 @@ pub fn arrayFrom(ctx: *anyopaque, this: Value, args: []const Value) HostError!Va
 /// wrapped so each value is awaited, else an array-like).
 pub fn arrayFromAsync(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
     const self = interp(ctx);
+    const realm = try enterActiveNativeRealm(self);
+    defer leaveActiveNativeRealm(self, realm);
     const pobj = try promise.newPromise(self);
     var slots = [_]Value{ Value.obj(pobj), this, arg(args, 0), arg(args, 1), arg(args, 2) };
     var roots = interpreter.OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
@@ -1404,11 +1457,11 @@ const FromAsyncOutcome = union(enum) {
 
 fn arrayFromAsyncImpl(self: *Interpreter, out_promise: Value, C: Value, items: Value, mapfn: Value, this_arg: Value) HostError!FromAsyncOutcome {
     // Slots: 0=out_promise, 1=C, 2=items, 3=mapfn, 4=this_arg, 5=method,
-    // 6=result, 7=it/array_like, 8=res, 9=v, 10=mapped.
+    // 6=result, 7=it/array_like, 8=res, 9=v, 10=mapped, 11=next_method.
     var slots = [_]Value{
         out_promise, C,             items,         mapfn,
         this_arg,    Value.undef(), Value.undef(), Value.undef(),
-        Value.undef(), Value.undef(), Value.undef(),
+        Value.undef(), Value.undef(), Value.undef(), Value.undef(),
     };
     var roots = interpreter.OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
     self.gc_operand_roots = &roots;
@@ -1447,18 +1500,22 @@ fn arrayFromAsyncImpl(self: *Interpreter, out_promise: Value, C: Value, items: V
     }
 
     if (has_method) {
-        slots[6] = if (use_ctor) try self.construct(slots[1], &.{}) else try self.newArray();
+        // ECMA-262 §23.1.2.2 steps 3.f-h: GetIteratorFromMethod (validate object
+        // + cache `next`) BEFORE Construct(C).
         slots[7] = try self.callValueWithThis(slots[5], &.{}, slots[2]);
+        if (!isRealObject(slots[7])) return self.throwError("TypeError", "Array.fromAsync: iterator method did not return an object");
+        slots[11] = try self.getProperty(slots[7], "next");
+        slots[6] = if (use_ctor) try self.construct(slots[1], &.{}) else try self.newArray();
         if (!is_async) {
             var k: usize = 0;
-            if (try arrayFromAsyncSyncStep(self, slots[7], slots[3], slots[4], mapping, k)) |mapped| {
+            if (try arrayFromAsyncSyncStep(self, slots[7], slots[11], slots[3], slots[4], mapping, k)) |mapped| {
                 slots[10] = mapped;
                 createDataIndexOrThrow(self, slots[6], k, slots[10]) catch |e| {
                     self.iteratorCloseKeepingThrow(slots[7]);
                     return e;
                 };
                 k += 1;
-                try scheduleArrayFromAsyncSyncRest(self, slots[0], slots[6], slots[7], slots[3], slots[4], mapping, k);
+                try scheduleArrayFromAsyncSyncRest(self, slots[0], slots[6], slots[7], slots[11], slots[3], slots[4], mapping, k);
                 return .scheduled;
             }
             try setLengthOrThrow(self, slots[6], k);
@@ -1466,29 +1523,23 @@ fn arrayFromAsyncImpl(self: *Interpreter, out_promise: Value, C: Value, items: V
         }
         var k: usize = 0;
         while (true) {
-            slots[8] = try self.callMethod(slots[7], "next", &.{});
-            if (is_async) slots[8] = try self.awaitValue(slots[8]); // async next() yields a promise
+            slots[8] = try self.callResolvedMethod(slots[7], "next", slots[11], &.{}, .none);
+            slots[8] = try self.awaitValue(slots[8]); // async next() yields a promise
             if (!isRealObject(slots[8])) return self.throwError("TypeError", "Array.fromAsync: iterator result is not an object");
             if ((try self.getProperty(slots[8], "done")).toBoolean()) break;
             slots[9] = try self.getProperty(slots[8], "value");
-            if (!is_async) {
-                slots[9] = self.awaitValue(slots[9]) catch |e| {
-                    self.iteratorCloseKeepingThrow(slots[7]);
-                    return e;
-                };
-            }
             slots[10] = if (mapping) blk: {
                 const mv = self.callValueWithThis(slots[3], &.{ slots[9], Value.num(@floatFromInt(k)) }, slots[4]) catch |e| {
-                    self.iteratorCloseKeepingThrow(slots[7]);
+                    self.asyncIteratorCloseKeepingThrow(slots[7]);
                     return e;
                 };
                 break :blk self.awaitValue(mv) catch |e| {
-                    self.iteratorCloseKeepingThrow(slots[7]);
+                    self.asyncIteratorCloseKeepingThrow(slots[7]);
                     return e;
                 };
             } else slots[9];
             createDataIndexOrThrow(self, slots[6], k, slots[10]) catch |e| {
-                self.iteratorCloseKeepingThrow(slots[7]);
+                self.asyncIteratorCloseKeepingThrow(slots[7]);
                 return e;
             };
             k += 1;
@@ -1516,12 +1567,12 @@ fn arrayFromAsyncImpl(self: *Interpreter, out_promise: Value, C: Value, items: V
     return .{ .immediate = slots[6] };
 }
 
-fn arrayFromAsyncSyncStep(self: *Interpreter, it: Value, mapfn: Value, this_arg: Value, mapping: bool, k: usize) HostError!?Value {
-    var slots = [_]Value{ it, mapfn, this_arg, Value.undef(), Value.undef() };
+fn arrayFromAsyncSyncStep(self: *Interpreter, it: Value, next_method: Value, mapfn: Value, this_arg: Value, mapping: bool, k: usize) HostError!?Value {
+    var slots = [_]Value{ it, mapfn, this_arg, Value.undef(), Value.undef(), next_method };
     var roots = interpreter.OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
     self.gc_operand_roots = &roots;
     defer self.gc_operand_roots = roots.previous;
-    slots[3] = try self.callMethod(slots[0], "next", &.{});
+    slots[3] = try self.callResolvedMethod(slots[0], "next", slots[5], &.{}, .none);
     if (!isRealObject(slots[3])) return self.throwError("TypeError", "Array.fromAsync: iterator result is not an object");
     if ((try self.getProperty(slots[3], "done")).toBoolean()) return null;
     slots[4] = try self.getProperty(slots[3], "value");
@@ -1540,7 +1591,7 @@ fn arrayFromAsyncSyncStep(self: *Interpreter, it: Value, mapfn: Value, this_arg:
     };
 }
 
-fn scheduleArrayFromAsyncSyncRest(self: *Interpreter, out_promise: Value, result: Value, it: Value, mapfn: Value, this_arg: Value, mapping: bool, k: usize) HostError!void {
+fn scheduleArrayFromAsyncSyncRest(self: *Interpreter, out_promise: Value, result: Value, it: Value, next_method: Value, mapfn: Value, this_arg: Value, mapping: bool, k: usize) HostError!void {
     const roots = try self.pushTempRootSlice(&.{
         out_promise,
         result,
@@ -1549,6 +1600,7 @@ fn scheduleArrayFromAsyncSyncRest(self: *Interpreter, out_promise: Value, result
         this_arg,
         Value.undef(), // cb
         Value.undef(), // tick_obj
+        next_method,
     });
     defer self.restoreTempRoots(roots);
     const cb = try gc_mod.allocObj(self.arena);
@@ -1561,6 +1613,7 @@ fn scheduleArrayFromAsyncSyncRest(self: *Interpreter, out_promise: Value, result
     try self.tempRoot(roots + 5, Value.obj(cb)).asObj().appendInternalElement(self.arena, self.tempRoot(roots + 4, this_arg));
     try self.tempRoot(roots + 5, Value.obj(cb)).asObj().appendInternalElement(self.arena, Value.num(@floatFromInt(k)));
     try self.tempRoot(roots + 5, Value.obj(cb)).asObj().appendInternalElement(self.arena, Value.boolVal(mapping));
+    try self.tempRoot(roots + 5, Value.obj(cb)).asObj().appendInternalElement(self.arena, self.tempRoot(roots + 7, next_method));
 
     const tick_obj = try promise.newPromise(self);
     self.setTempRoot(roots + 6, Value.obj(tick_obj));
@@ -1578,7 +1631,7 @@ fn arrayFromAsyncSyncRestFn(ctx: *anyopaque, this: Value, args: []const Value) H
     _ = args;
     const self = interp(ctx);
     const cb0 = self.active_native orelse return Value.undef();
-    if (cb0.elementsLen() < 7) return Value.undef();
+    if (cb0.elementsLen() < 8) return Value.undef();
     const roots = try self.pushTempRootSlice(&.{ Value.obj(cb0), Value.undef(), Value.undef() });
     defer self.restoreTempRoots(roots);
     var k = interpreter.toLen((cb0.elementAt(5) orelse return Value.undef()).toNumber());
@@ -1589,7 +1642,8 @@ fn arrayFromAsyncSyncRestFn(ctx: *anyopaque, this: Value, args: []const Value) H
         const it = live_cb.elementAt(2) orelse return Value.undef();
         const mapfn = live_cb.elementAt(3) orelse return Value.undef();
         const this_arg = live_cb.elementAt(4) orelse return Value.undef();
-        const mapped = arrayFromAsyncSyncStep(self, it, mapfn, this_arg, mapping, k) catch |e| {
+        const next_method = live_cb.elementAt(7) orelse return Value.undef();
+        const mapped = arrayFromAsyncSyncStep(self, it, next_method, mapfn, this_arg, mapping, k) catch |e| {
             if (e == error.Throw) {
                 const reason = self.exception;
                 self.exception = Value.undef();
@@ -1696,53 +1750,73 @@ pub fn weakSetFn(ctx: *anyopaque, this: Value, args: []const Value) HostError!Va
 pub fn regExpFn(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
     _ = this;
     const self = interp(ctx);
-    const a0 = arg(args, 0);
-    const flags_arg = arg(args, 1);
-    const pattern_is_regexp = try self.isRegExp(a0);
-    const regexp_ctor = self.env.get("RegExp") orelse Value.undef();
-    const new_target = if (self.new_target.isUndefined()) regexp_ctor else self.new_target;
+    // Slots: 0=a0, 1=flags_arg, 2=new_target, 3=resolved_proto,
+    // 4=pv/pattern_str, 5=fv/flags_str.
+    const active_fn = if (self.active_native) |nf| Value.obj(nf) else (self.env.get("RegExp") orelse Value.undef());
+    var re_slots = [_]Value{
+        arg(args, 0),
+        arg(args, 1),
+        if (self.new_target.isUndefined()) active_fn else self.new_target,
+        Value.undef(),
+        Value.undef(),
+        Value.undef(),
+    };
+    var re_roots = interpreter.OperandRoots{ .values = &re_slots, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &re_roots;
+    defer self.gc_operand_roots = re_roots.previous;
 
-    if (self.new_target.isUndefined() and pattern_is_regexp and flags_arg.isUndefined()) {
-        const ctor = try self.getProperty(a0, "constructor");
-        if (value.strictEquals(ctor, new_target)) return a0;
+    const pattern_is_regexp = try self.isRegExp(re_slots[0]);
+
+    if (self.new_target.isUndefined() and pattern_is_regexp and re_slots[1].isUndefined()) {
+        const ctor = try self.getProperty(re_slots[0], "constructor");
+        if (value.strictEquals(ctor, re_slots[2])) return re_slots[0];
     }
 
     var str_scratch = self.stringScratch();
     defer str_scratch.deinit();
     var internal_pattern: ?[]const u8 = null;
     var internal_flags: ?[]const u8 = null;
-    if (a0.isObject() and a0.asObj().behavior.is_regex) {
+    var use_raw_values = false;
+    if (re_slots[0].isObject() and re_slots[0].asObj().behavior.is_regex) {
         // Duplicate before `new.target.prototype` lookup or `flags.toString()`
         // can invoke `a0.compile(...)` and free its owned regex buffers.
-        internal_pattern = try str_scratch.allocator().dupe(u8, a0.asObj().regexSource());
-        internal_flags = try str_scratch.allocator().dupe(u8, a0.asObj().regexFlags());
+        internal_pattern = try str_scratch.allocator().dupe(u8, re_slots[0].asObj().regexSource());
+        internal_flags = try str_scratch.allocator().dupe(u8, re_slots[0].asObj().regexFlags());
+    } else if (pattern_is_regexp) {
+        // ECMA-262 §22.2.3.1 step 7: Get(pattern, "source") and (if flags is
+        // undefined) Get(pattern, "flags") happen BEFORE RegExpAlloc(newTarget).
+        re_slots[4] = try self.getProperty(re_slots[0], "source");
+        re_slots[5] = if (!re_slots[1].isUndefined()) re_slots[1] else try self.getProperty(re_slots[0], "flags");
+        use_raw_values = true;
+    } else {
+        re_slots[4] = re_slots[0];
+        re_slots[5] = re_slots[1];
+        use_raw_values = true;
     }
 
-    if (!self.new_target.isUndefined()) _ = try self.regexpPrototypeFromNewTarget();
+    // ECMA-262 §22.2.3.1 step 8: RegExpAlloc(newTarget) resolves
+    // GetPrototypeFromConstructor(newTarget, "%RegExp.prototype%") ONCE.
+    if (self.new_target.isObject()) {
+        const proto = try self.ctorRealmIntrinsicProto(re_slots[2].asObj(), "RegExp");
+        re_slots[3] = Value.obj(proto);
+    }
 
     // RegExpInitialize (22.2.3.1): the pattern/flags VALUES may be undefined,
-    // which maps to "" (not ToString(undefined) = "undefined"). For a
-    // regexp-LIKE object (IsRegExp via @@match, but not an actual RegExp) the
-    // values come from Get(obj,"source")/Get(obj,"flags"), and an absent property
-    // reads undefined — so `new RegExp({[Symbol.match]:true})` is /(?:)/, not a
-    // SyntaxError from parsing the literal "undefined".
-    var re_slots = [_]Value{ a0, flags_arg, Value.undef(), Value.undef() };
-    var re_roots = interpreter.OperandRoots{ .values = &re_slots, .previous = self.gc_operand_roots };
-    self.gc_operand_roots = &re_roots;
-    defer self.gc_operand_roots = re_roots.previous;
-    const pattern: []const u8 = if (internal_pattern) |p| p else blk: {
-        const pv = if (pattern_is_regexp) try self.getProperty(re_slots[0], "source") else re_slots[0];
-        break :blk if (pv.isUndefined()) "" else try self.toStringWtf8RootedIn(str_scratch.allocator(), pv, &re_slots[2]);
-    };
-    const flags: []const u8 = if (!re_slots[1].isUndefined())
-        try self.toStringWtf8RootedIn(str_scratch.allocator(), re_slots[1], &re_slots[3])
-    else if (internal_flags) |f|
-        f
-    else blk: {
-        const fv = if (pattern_is_regexp) try self.getProperty(re_slots[0], "flags") else Value.undef();
-        break :blk if (fv.isUndefined()) "" else try self.toStringWtf8RootedIn(str_scratch.allocator(), fv, &re_slots[3]);
-    };
-    return self.makeRegexFromConstructor(pattern, flags);
+    // which maps to "" (not ToString(undefined) = "undefined").
+    const pattern: []const u8 = if (internal_pattern) |p|
+        p
+    else if (re_slots[4].isUndefined())
+        ""
+    else
+        try self.toStringWtf8RootedIn(str_scratch.allocator(), re_slots[4], &re_slots[4]);
+    const flags: []const u8 = if (!use_raw_values and re_slots[1].isUndefined())
+        internal_flags.?
+    else if (use_raw_values)
+        (if (re_slots[5].isUndefined()) "" else try self.toStringWtf8RootedIn(str_scratch.allocator(), re_slots[5], &re_slots[5]))
+    else
+        try self.toStringWtf8RootedIn(str_scratch.allocator(), re_slots[1], &re_slots[5]);
+    const resolved_proto: ?*value.Object = if (re_slots[3].isObject()) re_slots[3].asObj() else null;
+    return self.makeRegexWithProto(pattern, flags, resolved_proto);
 }
 
 pub fn objectGetPrototypeOf(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
@@ -2013,7 +2087,8 @@ fn applyDescriptor(self: *Interpreter, target_input: *value.Object, key: []const
         if (!res.toBoolean()) return false;
         // ECMA-262 10.5.6 queries the target descriptor before extensibility,
         // including nested Proxies and exotic properties such as array length.
-        const target_desc = try objectGetOwnPropertyDescriptor(self, Value.undef(), &.{ self.tempRoot(proxy_target_root, Value.obj(tgt)), try self.keyToValue(key) });
+        const target_key_v = try self.keyToValue(key);
+        const target_desc = try objectGetOwnPropertyDescriptor(self, Value.undef(), &.{ self.tempRoot(proxy_target_root, Value.obj(tgt)), target_key_v });
         const target_desc_root = try self.pushTempRoot(target_desc);
         const extensible = try proxyTargetExtensible(self, self.tempRoot(proxy_target_root, Value.obj(tgt)).asObj());
         d = descriptor_root.get(self);
@@ -2163,7 +2238,7 @@ fn applyDescriptor(self: *Interpreter, target_input: *value.Object, key: []const
                 target.has_indexed_property.store(true, .monotonic);
                 // Redefining a mapped index as non-writable severs the parameter link.
                 if (am_mapped and !attr.writable) interpreter.argMapSever(target, i);
-                try target.extendArrayLengthFloor(self.arena, i + 1);
+                if (!target.is_arguments) try target.extendArrayLengthFloor(self.arena, i + 1);
                 return true;
             }
         }
@@ -2183,7 +2258,7 @@ fn applyDescriptor(self: *Interpreter, target_input: *value.Object, key: []const
             if (target.denseElementPresent(i)) dense_elem_index = i;
         }
     }
-    if (target.is_array and !std.mem.eql(u8, key, "length")) {
+    if (target.is_array and !target.is_arguments and !std.mem.eql(u8, key, "length")) {
         if (arrayIndexOf(key)) |i| {
             const old_len = target.arrayLength();
             if (i >= old_len and target.attrsMap() != null and !target.getAttr("length").writable) return false;
@@ -2299,8 +2374,9 @@ fn applyDescriptor(self: *Interpreter, target_input: *value.Object, key: []const
     if (target.is_array) {
         if (arrayIndexOf(key)) |i| {
             // Only a valid array index (ToUint32(P) === P and < 2^32 - 1) updates
-            // `length`; 2^32 - 1 and above are ordinary properties.
-            if (i < 4294967295 and i + 1 > target.arrayLength()) try target.extendArrayLengthFloor(self.arena, i + 1);
+            // `length` on an actual Array exotic object (not `arguments`).
+            if (!target.is_arguments and i < 4294967295 and i + 1 > target.arrayLength())
+                try target.extendArrayLengthFloor(self.arena, i + 1);
             // Defining a mapped arguments index as an accessor severs its link.
             if (target.is_arguments and (get != null or set != null)) interpreter.argMapSever(target, i);
         }
@@ -2404,7 +2480,8 @@ fn applyProperties(self: *Interpreter, target_input: *value.Object, props: Value
     var key_snapshot = try self.objectOwnKeysList(props_obj);
     defer key_snapshot.deinit();
     for (key_snapshot.items) |key| {
-        const prop_desc = try objectGetOwnPropertyDescriptor(self, Value.undef(), &.{ self.tempRoot(props_root, props_value), try self.keyToValue(key) });
+        const key_val = try self.keyToValue(key);
+        const prop_desc = try objectGetOwnPropertyDescriptor(self, Value.undef(), &.{ self.tempRoot(props_root, props_value), key_val });
         if (!prop_desc.isObject() or !completedDescAttr(prop_desc.asObj()).enumerable) continue;
         const raw = try self.getProperty(self.tempRoot(props_root, props_value), key);
         if (!isRealObject(raw)) return self.throwError("TypeError", "Property description must be an object.");
@@ -2526,7 +2603,8 @@ fn setIntegrityLevel(ctx: *anyopaque, self: *Interpreter, object: *value.Object,
             // SetIntegrityLevel only reads descriptors for the frozen branch;
             // sealing defines [[Configurable]] directly for every captured key.
             const is_accessor = if (freeze) blk: {
-                const cur = try objectGetOwnPropertyDescriptor(ctx, Value.undef(), &.{ self.tempRoot(object_root, object_value), try self.keyToValue(k) });
+                const key_val = try self.keyToValue(k);
+                const cur = try objectGetOwnPropertyDescriptor(ctx, Value.undef(), &.{ self.tempRoot(object_root, object_value), key_val });
                 if (!cur.isObject()) continue;
                 break :blk cur.asObj().getOwn("get") != null or cur.asObj().getOwn("set") != null;
             } else false;
@@ -2547,7 +2625,15 @@ fn setIntegrityLevel(ctx: *anyopaque, self: *Interpreter, object: *value.Object,
 
 /// Make every own property non-configurable (and, when `freeze`, every data
 /// property non-writable). Backs `seal`/`freeze`.
-fn lockKeys(self: *Interpreter, o: *value.Object, freeze: bool) HostError!void {
+fn lockKeys(self: *Interpreter, o_in: *value.Object, freeze: bool) HostError!void {
+    const o_root = try self.pushTempRoot(Value.obj(o_in));
+    defer self.restoreTempRoots(o_root);
+    // Materialize a function's lazy own `.prototype` slot before locking keys
+    // so `Object.freeze(function f(){})` marks `f.prototype` non-writable.
+    if (Interpreter.jsFunctionHasOwnPrototypeSlot(o_in) and o_in.getOwn("prototype") == null and o_in.getAccessor("prototype") == null) {
+        _ = try self.getProperty(self.tempRoot(o_root, Value.obj(o_in)), "prototype");
+    }
+    const o = self.tempRoot(o_root, Value.obj(o_in)).asObj();
     var key_snapshot = Interpreter.OwnKeySnapshot.init(self);
     defer key_snapshot.deinit();
     for (try o.ownKeysWithScratch(key_snapshot.arena.allocator(), self.scratch_allocator orelse self.arena)) |k| {
@@ -2588,7 +2674,7 @@ fn lockKeys(self: *Interpreter, o: *value.Object, freeze: bool) HostError!void {
         if (freeze) a.writable = false;
         try o.setAttr(self.arena, k, a);
     }
-    if (o.is_array) {
+    if (o.is_array and !o.is_arguments) {
         var la = o.getAttr("length");
         if (freeze) la.writable = false;
         la.configurable = false;
@@ -2622,7 +2708,8 @@ fn isLocked(self: *Interpreter, ov: Value, frozen: bool) HostError!bool {
         var key_snapshot = try self.objectOwnKeysList(o);
         defer key_snapshot.deinit();
         for (key_snapshot.items) |k| {
-            const desc = try objectGetOwnPropertyDescriptor(self, Value.undef(), &.{ self.tempRoot(object_root, ov), try self.keyToValue(k) });
+            const key_val = try self.keyToValue(k);
+            const desc = try objectGetOwnPropertyDescriptor(self, Value.undef(), &.{ self.tempRoot(object_root, ov), key_val });
             if (!desc.isObject()) continue;
             const configurable = try self.getProperty(desc, "configurable");
             if (configurable.toBoolean()) return false;
@@ -2637,6 +2724,10 @@ fn isLocked(self: *Interpreter, ov: Value, frozen: bool) HostError!bool {
     if (o.typedArray()) |ta| {
         if ((ta.currentLength() orelse 0) > 0) return false;
     }
+    // Unmaterialized function `.prototype` is own, non-configurable, writable:
+    // sealed allows it, frozen rejects it.
+    if (frozen and Interpreter.jsFunctionHasOwnPrototypeSlot(o) and o.getOwn("prototype") == null and o.getAccessor("prototype") == null)
+        return false;
     // Dense element indices must each be non-configurable (and, for frozen,
     // non-writable). A frozen array additionally needs non-writable `length`.
     // Holes carry no property, so they don't block.
@@ -2649,7 +2740,7 @@ fn isLocked(self: *Interpreter, ov: Value, frozen: bool) HostError!bool {
         if (a.configurable) return false;
         if (frozen and a.writable) return false;
     }
-    if (o.is_array) {
+    if (o.is_array and !o.is_arguments) {
         if (frozen and o.getAttr("length").writable) return false;
     }
     var key_snapshot = Interpreter.OwnKeySnapshot.init(self);
@@ -2718,8 +2809,10 @@ pub fn objectGetOwnPropertySymbols(ctx: *anyopaque, this: Value, args: []const V
     // [[OwnPropertyKeys]] (proxy-aware: the ownKeys trap + its invariants run
     // here and may throw), then keep only the symbol keys.
     for (keys) |k| {
-        if (value.isRealSymbolKey(k))
-            try self.tempRoot(result_root, result).asObj().appendElement(self.arena, try self.keyToValue(k));
+        if (value.isRealSymbolKey(k)) {
+            const key_val = try self.keyToValue(k);
+            try self.tempRoot(result_root, result).asObj().appendElement(self.arena, key_val);
+        }
     }
     return self.tempRoot(result_root, result);
 }
@@ -2740,7 +2833,8 @@ pub fn objectGetOwnPropertyDescriptors(ctx: *anyopaque, this: Value, args: []con
     const result_root = try self.pushTempRoot(result);
     for (keys) |k| {
         if (value.isPrivateKey(k)) continue; // private slots aren't reflected
-        const d = try objectGetOwnPropertyDescriptor(ctx, Value.undef(), &.{ self.tempRoot(object_root, ov), try self.keyToValue(k) });
+        const key_val = try self.keyToValue(k);
+        const d = try objectGetOwnPropertyDescriptor(ctx, Value.undef(), &.{ self.tempRoot(object_root, ov), key_val });
         if (d.isUndefined()) continue; // CreateDataPropertyOrThrow only for present descs
         try self.tempRoot(result_root, result).asObj().setOwn(self.arena, self.root_shape, k, d);
     }
@@ -2781,24 +2875,30 @@ pub fn objectOwnPropertyNonConfigurable(self: *Interpreter, target: *value.Objec
         }
         return false;
     }
-    const desc = try objectGetOwnPropertyDescriptor(self, Value.undef(), &.{ Value.obj(target), try self.keyToValue(key) });
+    const target_root = try self.pushTempRoot(Value.obj(target));
+    defer self.restoreTempRoots(target_root);
+    const key_val = try self.keyToValue(key);
+    const desc = try objectGetOwnPropertyDescriptor(self, Value.undef(), &.{ self.tempRoot(target_root, Value.obj(target)), key_val });
     return desc.isObject() and !completedDescAttr(desc.asObj()).configurable;
 }
 
 pub fn objectGetOwnPropertyDescriptor(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
     _ = this;
     const self = interp(ctx);
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const key_arg = arg(args, 1);
+    const key_arg_root = try self.pushTempRoot(key_arg);
     const ov = arg(args, 0);
     // ES2015+: ToObject(O) — null/undefined throw; a primitive boxes to its
     // wrapper (so `Object.getOwnPropertyDescriptor("ab", 0)` sees the chars).
     var o = if (ov.isObject()) ov.asObj() else try self.toObject(ov);
     const object_value = Value.obj(o);
     const object_root = try self.pushTempRoot(object_value);
-    defer self.restoreTempRoots(object_root);
     // ToPropertyKey can reenter. Own the encoded bytes for subsequent traps,
     // which may relocate the String cell that supplied them.
     const scratch = self.scratch_allocator orelse self.arena;
-    const key = try scratch.dupe(u8, try self.keyOf(arg(args, 1)));
+    const key = try scratch.dupe(u8, try self.keyOf(self.tempRoot(key_arg_root, key_arg)));
     defer scratch.free(key);
     o = self.tempRoot(object_root, object_value).asObj();
     // ToPropertyKey precedes [[GetOwnProperty]], including its ownership
@@ -2825,8 +2925,10 @@ pub fn objectGetOwnPropertyDescriptor(ctx: *anyopaque, this: Value, args: []cons
         const target_root = try self.pushTempRoot(Value.obj(tgt));
         const handler_root = try self.pushTempRoot(Value.obj(handler));
         const trap = try self.getProperty(Value.obj(handler), "getOwnPropertyDescriptor");
-        if (trap.isUndefined() or trap.isNull())
-            return objectGetOwnPropertyDescriptor(ctx, Value.undef(), &.{ self.tempRoot(target_root, Value.obj(tgt)), try self.keyToValue(key) });
+        if (trap.isUndefined() or trap.isNull()) {
+            const fwd_key = try self.keyToValue(key);
+            return objectGetOwnPropertyDescriptor(ctx, Value.undef(), &.{ self.tempRoot(target_root, Value.obj(tgt)), fwd_key });
+        }
         if (!trap.isCallable()) return self.throwError("TypeError", "'getOwnPropertyDescriptor' property of a Proxy's handler should be callable");
         const trap_root = try self.pushTempRoot(trap);
         const key_v = try self.keyToValue(key);
@@ -2837,7 +2939,8 @@ pub fn objectGetOwnPropertyDescriptor(ctx: *anyopaque, this: Value, args: []cons
         );
         if (!res.isUndefined() and !isRealObject(res)) return self.throwError("TypeError", "result of 'getOwnPropertyDescriptor' call should either be an Object or undefined");
         const result_root = try self.pushTempRoot(res);
-        const target_desc = try objectGetOwnPropertyDescriptor(ctx, Value.undef(), &.{ self.tempRoot(target_root, Value.obj(tgt)), try self.keyToValue(key) });
+        const tgt_key_v = try self.keyToValue(key);
+        const target_desc = try objectGetOwnPropertyDescriptor(ctx, Value.undef(), &.{ self.tempRoot(target_root, Value.obj(tgt)), tgt_key_v });
         const descriptor_root = try self.pushTempRoot(target_desc);
         // 10.5.5 returns/throws for absent/non-configurable descriptors before
         // querying extensibility; nested Proxy targets can observe that order.
@@ -2904,18 +3007,14 @@ pub fn objectGetOwnPropertyDescriptor(ctx: *anyopaque, this: Value, args: []cons
             .unhandled => {},
             .value => |v| {
                 const value_root = try self.pushTempRoot(v);
-                const configurable = if (hooks.attributes) |attributes|
+                const attr: value.PropAttr = if (hooks.attributes) |attributes|
                     if (blk: {
                         self.recordExecutionTier(.host_callbacks);
                         break :blk try attributes(@ptrCast(self), self.tempRoot(object_root, object_value).asObj(), key);
-                    }) |attr| attr.configurable else true
+                    }) |a| a else .{ .writable = false, .enumerable = false, .configurable = true }
                 else
-                    true;
-                return dataDescriptor(self, self.tempRoot(value_root, v), .{
-                    .writable = false,
-                    .enumerable = false,
-                    .configurable = configurable,
-                });
+                    .{ .writable = false, .enumerable = false, .configurable = true };
+                return dataDescriptor(self, self.tempRoot(value_root, v), attr);
             },
         }
     };
@@ -3052,11 +3151,14 @@ pub fn numberIsFinite(ctx: *anyopaque, this: Value, args: []const Value) HostErr
 pub fn stringFromCharCode(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
     _ = this;
     const self = interp(ctx);
+    const root_mark: ?usize = if (needsTrailingArgRooting(args)) try self.pushTempRootSlice(args) else null;
+    defer if (root_mark) |m| self.restoreTempRoots(m);
     const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(out_alloc);
-    for (args) |c| {
-        const n = try self.toNumberV(c);
+    for (args, 0..) |c, idx| {
+        const cur = if (root_mark) |mark| self.tempRoot(mark + idx, c) else c;
+        const n = try self.toNumberV(cur);
         const code: u16 = if (std.math.isNan(n) or std.math.isInf(n)) 0 else @intFromFloat(@mod(@trunc(n), 65536));
         try appendCodePointWtf8(out_alloc, &buf, @intCast(code));
     }
@@ -3083,14 +3185,17 @@ fn appendCodePointWtf8(arena: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8
 pub fn stringFromCodePoint(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
     _ = this;
     const self = interp(ctx);
+    const root_mark: ?usize = if (needsTrailingArgRooting(args)) try self.pushTempRootSlice(args) else null;
+    defer if (root_mark) |m| self.restoreTempRoots(m);
     const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(out_alloc);
     try buf.ensureTotalCapacity(out_alloc, args.len * 4);
-    for (args) |c| {
+    for (args, 0..) |c, idx| {
         // ToNumber(arg) runs valueOf/@@toPrimitive (and throws for a Symbol/BigInt)
         // BEFORE the integer-code-point range check.
-        const n = try self.toNumberV(c);
+        const cur = if (root_mark) |mark| self.tempRoot(mark + idx, c) else c;
+        const n = try self.toNumberV(cur);
         if (std.math.isNan(n) or @trunc(n) != n or n < 0 or n > 0x10FFFF)
             return self.throwError("RangeError", "Invalid code point");
         const cp: u21 = @intFromFloat(n);
@@ -3111,18 +3216,23 @@ pub fn stringRaw(ctx: *anyopaque, this: Value, args: []const Value) HostError!Va
     const cooked = arg(args, 0);
     if (cooked.isNull() or cooked.isUndefined())
         return self.throwError("TypeError", "String.raw requires template not be null or undefined");
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const subs: []const Value = if (args.len > 1) args[1..] else &.{};
+    const subs_root = try self.pushTempRootSlice(subs);
     const raw = try self.getProperty(cooked, "raw");
     if (raw.isNull() or raw.isUndefined())
         return self.throwError("TypeError", "String.raw requires template.raw not be null or undefined");
     const raw_root = try self.pushTempRoot(raw);
-    defer self.restoreTempRoots(raw_root);
     // ToLength(Get(raw,"length")) — ToNumber throws for a Symbol/BigInt length.
     const segs = interpreter.toLen(try self.toNumberV(try self.getProperty(self.tempRoot(raw_root, raw), "length")));
     if (segs == 0) return Value.str("");
-    const subs: []const Value = if (args.len > 1) args[1..] else &.{};
     const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(out_alloc);
+    var s_frame: interpreter.OperandFrame(1) = .{};
+    s_frame.enter(self);
+    defer s_frame.leave(self);
     var i: usize = 0;
     while (i < segs) : (i += 1) {
         var key_buf: [24]u8 = undefined;
@@ -3132,17 +3242,17 @@ pub fn stringRaw(ctx: *anyopaque, this: Value, args: []const Value) HostError!Va
         {
             var scratch = self.stringScratch();
             defer scratch.deinit();
-            var slot: Value = Value.undef();
-            const seg = try self.toStringWtf8RootedIn(scratch.allocator(), try self.getProperty(self.tempRoot(raw_root, raw), key), &slot);
+            const seg = try self.toStringWtf8RootedIn(scratch.allocator(), try self.getProperty(self.tempRoot(raw_root, raw), key), s_frame.slot(0));
             try buf.appendSlice(out_alloc, seg);
+            s_frame.slot(0).* = Value.undef();
         }
         if (i + 1 == segs) break;
         if (i < subs.len) {
             var scratch = self.stringScratch();
             defer scratch.deinit();
-            var slot: Value = Value.undef();
-            const sub = try self.toStringWtf8RootedIn(scratch.allocator(), subs[i], &slot);
+            const sub = try self.toStringWtf8RootedIn(scratch.allocator(), self.tempRoot(subs_root + i, subs[i]), s_frame.slot(0));
             try buf.appendSlice(out_alloc, sub);
+            s_frame.slot(0).* = Value.undef();
         }
     }
     return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
@@ -3231,11 +3341,21 @@ pub fn jsonStringify(ctx: *anyopaque, this: Value, args: []const Value) HostErro
     defer st.active.deinit(a, temporary_allocator);
     defer st.indent.deinit(temporary_allocator);
 
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const val0_arg = arg(args, 0);
+    const val0_root = try self.pushTempRoot(val0_arg);
+    const replacer_arg = arg(args, 1);
+    const replacer_root = try self.pushTempRoot(replacer_arg);
+    const space_arg = arg(args, 2);
+    const space_root = try self.pushTempRoot(space_arg);
+
     // arg 1 — replacer: a callable (transform) or an array (property allowlist).
-    const replacer = arg(args, 1);
+    const replacer = self.tempRoot(replacer_root, replacer_arg);
     if (replacer.isObject()) {
         if (replacer.asObj().isCallableObject()) {
             st.replacer_fn = replacer;
+            st.replacer_fn_root = replacer_root;
         } else if (try interpreter.objectToStringIsArray(self, replacer.asObj())) {
             // PropertyList: read via LengthOfArrayLike + Get(replacer, ToString(i))
             // so a Proxy/array-like replacer's traps run (and abrupts propagate).
@@ -3245,12 +3365,14 @@ pub fn jsonStringify(ctx: *anyopaque, this: Value, args: []const Value) HostErro
             var allow_seen: JsonPropertyListIndex = .empty;
             defer allow_seen.deinit(membership_allocator);
             var allow_hash_context: ?JsonStringHashContext = null;
-            const rlen = interpreter.toLen(try self.toNumberV(try self.getProperty(replacer, "length")));
+            const rlen = interpreter.toLen(try self.toNumberV(try self.getProperty(self.tempRoot(replacer_root, replacer_arg), "length")));
             var idx: usize = 0;
             while (idx < rlen) : (idx += 1) {
                 var ikey_buf: [32]u8 = undefined;
                 const ikey = std.fmt.bufPrint(&ikey_buf, "{d}", .{idx}) catch unreachable;
-                const item = try self.getProperty(replacer, ikey);
+                const item = try self.getProperty(self.tempRoot(replacer_root, replacer_arg), ikey);
+                const item_root = try self.pushTempRoot(item);
+                defer self.restoreTempRoots(item_root);
                 // Items are property keys: strings as-is, numbers ToString'd,
                 // String/Number wrappers unwrapped; anything else is ignored.
                 var k: ?[]const u8 = null;
@@ -3261,7 +3383,7 @@ pub fn jsonStringify(ctx: *anyopaque, this: Value, args: []const Value) HostErro
                     // toString, e.g. an overridden one), not unwrapped raw.
                     .object => if (item.asObj().boxedPrimitive()) |p| switch (p.kind()) {
                         .string, .number => {
-                            const s = try self.toStringValue(item);
+                            const s = try self.toStringValue(self.tempRoot(item_root, item));
                             k = try allow_alloc.dupe(u8, try s.asWtf8(allow_alloc));
                         },
                         else => {},
@@ -3292,7 +3414,7 @@ pub fn jsonStringify(ctx: *anyopaque, this: Value, args: []const Value) HostErro
     // arg 2 — space: up to 10 spaces (number) or the first 10 chars (string);
     // a Number wrapper is ToNumber'd and a String wrapper ToString'd (running
     // any overridden valueOf/toString), not unwrapped raw.
-    var space = arg(args, 2);
+    var space = self.tempRoot(space_root, space_arg);
     if (space.isObject()) if (space.asObj().boxedPrimitive()) |p| {
         // Compute into a temp first (result-location aliasing — see serialize).
         switch (p.kind()) {
@@ -3339,11 +3461,12 @@ pub fn jsonStringify(ctx: *anyopaque, this: Value, args: []const Value) HostErro
         // SerializeJSONProperty's root holder is observable only as the `this`
         // value of a callable replacer. Without one, its own "" data property
         // can be supplied directly while preserving toJSON's key and receiver.
-        if (!try st.serializeRoot(&buf, arg(args, 0))) return Value.undef();
+        if (!try st.serializeRoot(&buf, self.tempRoot(val0_root, val0_arg))) return Value.undef();
     } else {
         const holder = (try self.newObject()).asObj();
-        try holder.setOwn(self.arena, self.root_shape, "", arg(args, 0));
-        if (!try st.serialize(&buf, Value.obj(holder), "")) return Value.undef();
+        const holder_root = try self.pushTempRoot(Value.obj(holder));
+        try self.tempRoot(holder_root, Value.obj(holder)).asObj().setOwn(self.arena, self.root_shape, "", self.tempRoot(val0_root, val0_arg));
+        if (!try st.serialize(&buf, self.tempRoot(holder_root, Value.obj(holder)), "")) return Value.undef();
     }
     // The precise heap's temporary allocator is also the managed string
     // factory's backing allocator. Transfer the completed canonical output so
@@ -3364,6 +3487,7 @@ const Stringifier = struct {
     /// backing. Arena-only contexts retain their established allocation path.
     key_snapshot_allocator: ?std.mem.Allocator,
     replacer_fn: ?Value = null,
+    replacer_fn_root: ?usize = null,
     allow: ?[]const []const u8 = null,
     gap: []const u8 = "",
     indent: std.ArrayListUnmanaged(u8) = .empty,
@@ -3685,14 +3809,32 @@ const Stringifier = struct {
         const self = st.self;
         const a = self.arena;
         const output_allocator = st.output_allocator;
+        // Scoped roots for toJSON / replacer / boxed-primitive coercion.
+        // Restored BEFORE `pushContainer` so each container frame keeps its
+        // exact `roots_mark + frame_index` slot in `serializeIterative`.
+        const prep_mark = self.gc_temp_roots.items.len;
+        var prep_restored = false;
+        defer if (!prep_restored) self.restoreTempRoots(prep_mark);
+
         var v = initial;
+        const v_root = try self.pushTempRoot(v);
+        const holder_root = try self.pushTempRoot(holder);
         if (v.isObject() and !v.asObj().is_symbol) {
-            const tj = try self.getProperty(v, "toJSON");
-            if (tj.isObject() and tj.asObj().isCallableObject())
-                v = try self.callValueWithThis(tj, &.{try Value.strAlloc(self.arena, value.decodeStringKey(key))}, v);
+            const tj = try self.getProperty(self.tempRoot(v_root, v), "toJSON");
+            if (tj.isObject() and tj.asObj().isCallableObject()) {
+                const tj_root = try self.pushTempRoot(tj);
+                const key_val = try Value.strAlloc(self.arena, value.decodeStringKey(key));
+                v = try self.callValueWithThis(self.tempRoot(tj_root, tj), &.{key_val}, self.tempRoot(v_root, v));
+                self.setTempRoot(v_root, v);
+            }
         }
-        if (st.replacer_fn) |rf|
-            v = try self.callValueWithThis(rf, &.{ try Value.strAlloc(self.arena, value.decodeStringKey(key)), v }, holder);
+        if (st.replacer_fn) |rf| {
+            const key_val = try Value.strAlloc(self.arena, value.decodeStringKey(key));
+            const live_rf = if (st.replacer_fn_root) |rr| self.tempRoot(rr, rf) else rf;
+            v = try self.callValueWithThis(live_rf, &.{ key_val, self.tempRoot(v_root, v) }, self.tempRoot(holder_root, holder));
+            self.setTempRoot(v_root, v);
+        }
+        v = self.tempRoot(v_root, v);
         // A JSON.rawJSON object emits its validated text verbatim.
         if (v.isObject() and v.asObj().behavior.is_raw_json) {
             const raw = try (v.asObj().getOwn("rawJSON") orelse Value.str("")).asWtf8(a);
@@ -3715,6 +3857,8 @@ const Stringifier = struct {
                 },
                 else => v = p,
             }
+            self.setTempRoot(v_root, v);
+            v = self.tempRoot(v_root, v);
         };
         // A BigInt (primitive or [[BigIntData]] wrapper) is not serializable.
         if (v.isObject() and v.asObj().is_bigint)
@@ -3744,7 +3888,10 @@ const Stringifier = struct {
             .object => {
                 const o = v.asObj();
                 if (o.isCallableObject() or o.is_symbol) return .omitted;
-                return if (try st.pushContainer(buf, frames, v)) .descended else .complete;
+                const live_v = self.tempRoot(v_root, v);
+                self.restoreTempRoots(prep_mark);
+                prep_restored = true;
+                return if (try st.pushContainer(buf, frames, live_v)) .descended else .complete;
             },
         }
         return .complete;
@@ -4599,9 +4746,10 @@ pub fn jsonParse(ctx: *anyopaque, this: Value, args: []const Value) HostError!Va
     if (has_reviver) {
         const holder = (try self.newObject()).asObj();
         const holder_root = try self.pushTempRoot(Value.obj(holder));
+        const live_v = if (parsed.record) |rec| rec.rootedValue(self) else v;
         // CreateDataPropertyOrThrow(holder, "", v) — not [[Set]], so an inherited
         // Object.prototype[""] setter is not invoked.
-        try holder.setOwn(self.arena, self.root_shape, "", v);
+        try self.tempRoot(holder_root, Value.obj(holder)).asObj().setOwn(self.arena, self.root_shape, "", live_v);
         return internalizeJson(
             self,
             self.tempRoot(holder_root, Value.obj(holder)),
@@ -4640,10 +4788,12 @@ fn internalizeJson(self: *Interpreter, holder: Value, key: []const u8, reviver: 
     const context = (try self.newObject()).asObj();
     const context_root = try self.pushTempRoot(Value.obj(context));
     if (record) |matched| {
-        if (matched.source) |source|
-            try context.setOwn(a, self.root_shape, "source", try Value.strAlloc(a, source));
+        if (matched.source) |source| {
+            const src_val = try Value.strAlloc(a, source);
+            try self.tempRoot(context_root, Value.obj(context)).asObj().setOwn(a, self.root_shape, "source", src_val);
+        }
     }
-    if (self.tempRoot(val_root, val).isObject()) {
+    if (isRealObject(self.tempRoot(val_root, val))) {
         if (try interpreter.objectToStringIsArray(self, self.tempRoot(val_root, val).asObj())) {
             var i: usize = 0;
             // LengthOfArrayLike: Get(val, "length") — observable, and propagates a
@@ -4689,10 +4839,12 @@ fn internalizeJson(self: *Interpreter, holder: Value, key: []const u8, reviver: 
             }
         }
     }
+    const key_val = try Value.strAlloc(a, value.decodeStringKey(key));
+    const key_root = try self.pushTempRoot(key_val);
     return self.callValueWithThis(
         self.tempRoot(reviver_root, reviver),
         &.{
-            try Value.strAlloc(a, value.decodeStringKey(key)),
+            self.tempRoot(key_root, key_val),
             self.tempRoot(val_root, val),
             self.tempRoot(context_root, Value.obj(context)),
         },
@@ -5092,10 +5244,11 @@ const JsonParser = struct {
                     '"' => '"',
                     '\\' => '\\',
                     'u' => {
-                        // \uXXXX — decode the UTF-16 code unit(s) and store (W)TF-8.
+                        // \uXXXX — decode strict 4 hex digits (rejecting '+' / '_'
+                        // that std.fmt.parseInt accepts) and store (W)TF-8.
                         if (p.i + 4 >= p.s.len) return p.fail(.incomplete_unicode_escape);
-                        const code = std.fmt.parseInt(u16, p.s[p.i + 1 .. p.i + 5], 16) catch
-                            return p.fail(.{ .invalid_unicode_escape = p.s[p.i - 1 .. p.i + 5] });
+                        const code = parseJsonHex4(p.s[p.i + 1 .. p.i + 5]) orelse
+                            return p.fail(.{ .invalid_unicode_escape = clampUtf8Slice(p.s, p.i - 1, p.i + 5) });
                         p.i += 4;
                         // A high surrogate immediately followed by a low surrogate
                         // combines into an astral code point. Any UNPAIRED surrogate
@@ -5105,8 +5258,8 @@ const JsonParser = struct {
                         if (code >= 0xD800 and code <= 0xDBFF and
                             p.i + 6 < p.s.len and p.s[p.i + 1] == '\\' and p.s[p.i + 2] == 'u')
                         {
-                            const low = std.fmt.parseInt(u16, p.s[p.i + 3 .. p.i + 7], 16) catch
-                                return p.fail(.{ .invalid_unicode_escape = p.s[p.i + 1 .. p.i + 7] });
+                            const low = parseJsonHex4(p.s[p.i + 3 .. p.i + 7]) orelse
+                                return p.fail(.{ .invalid_unicode_escape = clampUtf8Slice(p.s, p.i + 1, p.i + 7) });
                             if (low >= 0xDC00 and low <= 0xDFFF) {
                                 const cp: u21 = 0x10000 + ((@as(u21, code) - 0xD800) << 10) + (@as(u21, low) - 0xDC00);
                                 try appendUtf8Codepoint(a, &buf, cp);
@@ -6021,11 +6174,28 @@ fn appendUriEscapedCodePoint(arena: std.mem.Allocator, buf: *std.ArrayListUnmana
 
 /// Encode (24.5.2.1): ToString, then percent-escape every byte not in the
 /// `unescaped` set. `component` excludes the reserved set (encodeURIComponent).
+fn parseJsonHex4(digits: []const u8) ?u16 {
+    if (digits.len != 4) return null;
+    const h0 = hexVal(digits[0]) orelse return null;
+    const h1 = hexVal(digits[1]) orelse return null;
+    const h2 = hexVal(digits[2]) orelse return null;
+    const h3 = hexVal(digits[3]) orelse return null;
+    return (@as(u16, h0) << 12) | (@as(u16, h1) << 8) | (@as(u16, h2) << 4) | @as(u16, h3);
+}
+
+fn clampUtf8Slice(s: []const u8, start: usize, raw_end: usize) []const u8 {
+    var end = @min(raw_end, s.len);
+    while (end > start and end < s.len and (s[end] & 0xC0) == 0x80) : (end -= 1) {}
+    return s[start..end];
+}
+
 fn uriEncode(self: *Interpreter, v: Value, comptime component: bool) HostError!Value {
     var scratch = self.stringScratch();
     defer scratch.deinit();
-    var slot: Value = Value.undef();
-    const s = try self.toStringWtf8RootedIn(scratch.allocator(), v, &slot);
+    var s_root: interpreter.OperandFrame(1) = .{};
+    s_root.enter(self);
+    defer s_root.leave(self);
+    const s = try self.toStringWtf8RootedIn(scratch.allocator(), v, s_root.slot(0));
     const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(out_alloc);
@@ -6067,8 +6237,10 @@ fn uriEncode(self: *Interpreter, v: Value, comptime component: bool) HostError!V
 fn uriDecode(self: *Interpreter, v: Value, comptime full: bool) HostError!Value {
     var scratch = self.stringScratch();
     defer scratch.deinit();
-    var slot: Value = Value.undef();
-    const s = try self.toStringWtf8RootedIn(scratch.allocator(), v, &slot);
+    var s_root: interpreter.OperandFrame(1) = .{};
+    s_root.enter(self);
+    defer s_root.leave(self);
+    const s = try self.toStringWtf8RootedIn(scratch.allocator(), v, s_root.slot(0));
     const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(out_alloc);
@@ -6164,8 +6336,10 @@ pub fn escapeFn(ctx: *anyopaque, this: Value, args: []const Value) HostError!Val
     // 1-byte-per-unit image (0x80–0xFF decodes as a truncated UTF-8 sequence).
     var scratch = self.stringScratch();
     defer scratch.deinit();
-    var slot: Value = Value.undef();
-    const s = try self.toStringWtf8RootedIn(scratch.allocator(), arg(args, 0), &slot);
+    var s_root: interpreter.OperandFrame(1) = .{};
+    s_root.enter(self);
+    defer s_root.leave(self);
+    const s = try self.toStringWtf8RootedIn(scratch.allocator(), arg(args, 0), s_root.slot(0));
     const keep = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789@*_+-./";
     const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
@@ -6185,8 +6359,10 @@ pub fn unescapeFn(ctx: *anyopaque, this: Value, args: []const Value) HostError!V
     const self = interp(ctx);
     var scratch = self.stringScratch();
     defer scratch.deinit();
-    var slot: Value = Value.undef();
-    const s = try self.toStringWtf8RootedIn(scratch.allocator(), arg(args, 0), &slot);
+    var s_root: interpreter.OperandFrame(1) = .{};
+    s_root.enter(self);
+    defer s_root.leave(self);
+    const s = try self.toStringWtf8RootedIn(scratch.allocator(), arg(args, 0), s_root.slot(0));
     const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(out_alloc);

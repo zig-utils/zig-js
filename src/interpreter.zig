@@ -15892,8 +15892,22 @@ pub const Interpreter = struct {
     }
 
     fn makeRegexWithConstructorTarget(self: *Interpreter, pattern: []const u8, flags: []const u8, constructor_target: ?*value.Object) EvalError!Value {
+        const resolved_proto: ?*value.Object = if (constructor_target) |target|
+            // GetPrototypeFromConstructor: new.target.prototype, or new.target's
+            // realm's %RegExp.prototype% when that is not an Object.
+            try self.ctorRealmIntrinsicProto(target, "RegExp")
+        else
+            null;
+        return self.makeRegexWithProto(pattern, flags, resolved_proto);
+    }
+
+    pub fn makeRegexWithProto(self: *Interpreter, pattern: []const u8, flags: []const u8, resolved_proto: ?*value.Object) EvalError!Value {
+        const root_mark = self.gc_temp_roots.items.len;
+        defer self.restoreTempRoots(root_mark);
+        const proto_root = if (resolved_proto) |p| try self.pushTempRoot(Value.obj(p)) else 0;
         try self.validateRegExpFlags(flags);
         const o = (try self.newObject()).asObj();
+        const o_root = try self.pushTempRoot(Value.obj(o));
         o.behavior.is_regex = true;
         // An empty pattern's [[OriginalSource]] is "(?:)" (so `//`, `new RegExp()`,
         // `new RegExp("")` all match the empty string and report that source).
@@ -15916,20 +15930,23 @@ pub const Interpreter = struct {
             regex_state.flags = dup_flags;
             regex_state.owned = owned_regex;
         }
-        try self.setProp(o, "lastIndex", Value.num(0));
-        try o.setAttr(self.arena, "lastIndex", .{ .writable = true, .enumerable = false, .configurable = false });
-        if (constructor_target) |target| {
-            // GetPrototypeFromConstructor: new.target.prototype, or new.target's
-            // realm's %RegExp.prototype% when that is not an Object.
-            o.setProtoAtomic(try self.ctorRealmIntrinsicProto(target, "RegExp"));
+        try self.setProp(self.tempRoot(o_root, Value.obj(o)).asObj(), "lastIndex", Value.num(0));
+        const live_o = self.tempRoot(o_root, Value.obj(o)).asObj();
+        try live_o.setAttr(self.arena, "lastIndex", .{ .writable = true, .enumerable = false, .configurable = false });
+        if (resolved_proto) |p| {
+            live_o.setProtoAtomic(self.tempRoot(proto_root, Value.obj(p)).asObj());
         } else if (self.env.get("RegExp")) |c| {
-            if (c.isObject()) o.setProtoAtomic(try self.protoObject(c.asObj()));
+            if (c.isObject()) {
+                const default_proto = try self.protoObject(c.asObj());
+                self.tempRoot(o_root, Value.obj(o)).asObj().setProtoAtomic(default_proto);
+            }
         }
         // Eagerly validate even an unused RegExp. Repeated construction may
         // reuse the immutable program, never the freshly allocated JS object.
-        var program = try self.compileRegex(o);
+        const final_o = self.tempRoot(o_root, Value.obj(o)).asObj();
+        var program = try self.compileRegex(final_o);
         program.release();
-        return Value.obj(o);
+        return Value.obj(final_o);
     }
 
     /// RegExpCreate and a RegularExpressionLiteral always allocate from the
@@ -20773,7 +20790,7 @@ pub const Interpreter = struct {
     /// AsyncIteratorClose over an existing throw completion: suppress any close
     /// failure (including return lookup, call, await rejection, or result-shape
     /// error) and restore the original thrown value.
-    fn asyncIteratorCloseKeepingThrow(self: *Interpreter, iter: Value) void {
+    pub fn asyncIteratorCloseKeepingThrow(self: *Interpreter, iter: Value) void {
         var slots = [_]Value{self.exception};
         var roots = OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
         self.gc_operand_roots = &roots;
