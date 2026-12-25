@@ -167,6 +167,7 @@ pub const JsString = struct {
     pub fn equals(self: *JsString, other: *JsString) bool {
         if (self == other) return true;
         if (self.utf16_len != other.utf16_len) return false;
+        if (self.has_unpaired_surrogate != other.has_unpaired_surrogate) return false;
         if (!self.has_unpaired_surrogate and !other.has_unpaired_surrogate) {
             return std.mem.eql(u8, self.bytes, other.bytes);
         }

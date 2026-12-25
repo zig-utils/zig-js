@@ -159,7 +159,10 @@ pub fn enter(frame_addr: usize) ?usize {
     // at its outermost frame, so no extra wiring is needed at the spawn sites.
     registerThreadBounds();
     const prev = stack_high;
-    stack_high = frame_addr;
+    // On downward-growing stacks, a reentrant `enter()` has a lower frame
+    // address than the outer entry. Keep the highest (outermost) boundary so
+    // nested JS invocations never exclude outer frames from root scanning.
+    if (prev == null or frame_addr > prev.?) stack_high = frame_addr;
     return prev;
 }
 
@@ -204,6 +207,9 @@ pub fn parkRecord() *ParkScan {
 /// live callee-saved registers and stack frame rather than an ephemeral callee
 /// frame that pops before the caller blocks.
 pub inline fn beginPark() void {
+    // Ensure OS stack bounds are populated even for embedder/worker threads
+    // that park before entering JS via `enter()`.
+    registerThreadBounds();
     spillRegisters(&tl_park.regs);
     const sp = currentSp();
     // Clamp to the OS stack bounds: defends the collector against a wild `high`

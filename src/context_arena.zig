@@ -122,8 +122,13 @@ const BoundedArena = struct {
         var size = if (is_oversized) minimum else normal_target;
         // The hint can race with other Context allocations. It is never an
         // admission check: the child owns the hard cap and recovery collection.
-        // Avoid spending the last quota bytes on unused geometric capacity.
-        if (size > self.budget.remaining(self.budget.context)) size = minimum;
+        // Avoid spending the last quota bytes on huge geometric reserves, while
+        // preserving modest slab amortization instead of collapsing to 0 slack.
+        const remaining = self.budget.remaining(self.budget.context);
+        if (size > remaining) {
+            const capped = @min(remaining, @min(size, @as(usize, 4096)));
+            size = @max(minimum, capped);
+        }
         var memory = self.child.rawAlloc(size, .of(Block), ret_addr);
         if (memory == null and size != minimum) {
             // Speculative reserve failed, not the client's actual request. A
@@ -181,11 +186,23 @@ const BoundedArena = struct {
         return if (resize(raw, memory, alignment, new_len, ret_addr)) memory.ptr else null;
     }
 
-    fn free(raw: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
+    fn free(raw: *anyopaque, memory: []u8, _: std.mem.Alignment, ret_addr: usize) void {
         const self: *BoundedArena = @ptrCast(@alignCast(raw));
         if (self.tail(memory)) |block| {
+            const offset = @intFromPtr(memory.ptr) - (@intFromPtr(block) + @sizeOf(Block));
             block.used -= memory.len;
             self.used -= memory.len;
+            // Reclaim emptied dedicated oversized blocks (linked directly at
+            // `head.next`) so repeated oversized alloc/free cycles never leak
+            // unreachable empty blocks against a bounded quota.
+            if (self.head) |head| {
+                if (block != head and head.next == block and offset == 0 and block.used == 0) {
+                    head.next = block.next;
+                    self.capacity -= block.size - @sizeOf(Block);
+                    self.last_block = head;
+                    self.child.rawFree(@as([*]u8, @ptrCast(block))[0..block.size], .of(Block), ret_addr);
+                }
+            }
         }
     }
 

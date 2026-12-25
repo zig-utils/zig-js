@@ -105,10 +105,10 @@ pub const CycleTelemetry = struct {
         var kind_copy: u64 = 0;
         var kind_prom: u64 = 0;
         for (self.by_kind) |k| {
-            kind_alloc += k.allocated_bytes;
-            kind_surv += k.survived_bytes;
-            kind_copy += k.copied_bytes;
-            kind_prom += k.promoted_bytes;
+            kind_alloc = std.math.add(u64, kind_alloc, k.allocated_bytes) catch return error.KindTotalsMismatch;
+            kind_surv = std.math.add(u64, kind_surv, k.survived_bytes) catch return error.KindTotalsMismatch;
+            kind_copy = std.math.add(u64, kind_copy, k.copied_bytes) catch return error.KindTotalsMismatch;
+            kind_prom = std.math.add(u64, kind_prom, k.promoted_bytes) catch return error.KindTotalsMismatch;
         }
         // When per-kind breakdown is populated, require exact sum conservation.
         if (kind_alloc != 0 or kind_surv != 0 or kind_copy != 0 or kind_prom != 0) {
@@ -170,12 +170,16 @@ pub const PolicyDecision = struct {
 
 pub const pretenure_table_slots: usize = 64;
 
+const ewma_uninitialized: u32 = std.math.maxInt(u32);
+
 const SiteSlot = struct {
-    /// Non-zero tag (`site_id | 1` when occupied, 0 when empty).
-    tag: std.atomic.Value(u64) = .init(0),
+    /// Slot lifecycle state: 0 = empty, 1 = claiming/resetting, 2 = ready.
+    state: std.atomic.Value(u8) = .init(0),
+    /// Exact 64-bit site identifier (no bit-aliasing between even/odd IDs).
+    site_id: std.atomic.Value(u64) = .init(0),
     allocated_bytes: std.atomic.Value(u64) = .init(0),
     survived_bytes: std.atomic.Value(u64) = .init(0),
-    ewma_survival_permille: std.atomic.Value(u32) = .init(0),
+    ewma_survival_permille: std.atomic.Value(u32) = .init(ewma_uninitialized),
     /// 0 = nursery, 1 = pretenured to old-gen.
     pretenured: std.atomic.Value(u8) = .init(0),
     cycles_since_probe: std.atomic.Value(u32) = .init(0),
@@ -195,16 +199,16 @@ pub const PretenureController = struct {
         return @intCast(x & (pretenure_table_slots - 1));
     }
 
-    inline fn encodeTag(site_id: u64) u64 {
-        return site_id | 1;
-    }
-
     /// Lock-free query: should allocations from `site_id` go directly to old-gen?
     pub fn shouldPretenure(self: *const PretenureController, site_id: u64) bool {
         const idx = slotIndex(site_id);
         const slot = &self.slots[idx];
-        if (slot.tag.load(.acquire) != encodeTag(site_id)) return false;
-        return slot.pretenured.load(.acquire) != 0;
+        if (slot.state.load(.acquire) != 2) return false;
+        if (slot.site_id.load(.acquire) != site_id) return false;
+        const pret = slot.pretenured.load(.acquire) != 0;
+        // Re-verify slot did not transition while reading `pretenured`.
+        if (slot.state.load(.acquire) != 2 or slot.site_id.load(.acquire) != site_id) return false;
+        return pret;
     }
 
     /// Record allocation and survival bytes observed for `site_id` during a cycle.
@@ -213,20 +217,24 @@ pub const PretenureController = struct {
         if (allocated == 0) return;
         const idx = slotIndex(site_id);
         const slot = &self.slots[idx];
-        const tag = encodeTag(site_id);
-        const existing = slot.tag.load(.acquire);
-        if (existing != tag) {
-            // Claim slot cleanly for the new site tag; reset counters.
-            slot.pretenured.store(0, .monotonic);
-            slot.ewma_survival_permille.store(0, .monotonic);
-            slot.cycles_since_probe.store(0, .monotonic);
-            slot.allocated_bytes.store(allocated, .monotonic);
-            slot.survived_bytes.store(@min(survived, allocated), .monotonic);
-            slot.tag.store(tag, .release);
+        const clamped_surv = @min(survived, allocated);
+        const st = slot.state.load(.acquire);
+        if (st == 2 and slot.site_id.load(.acquire) == site_id) {
+            _ = slot.allocated_bytes.fetchAdd(allocated, .monotonic);
+            _ = slot.survived_bytes.fetchAdd(clamped_surv, .monotonic);
             return;
         }
-        _ = slot.allocated_bytes.fetchAdd(allocated, .monotonic);
-        _ = slot.survived_bytes.fetchAdd(@min(survived, allocated), .monotonic);
+        // Atomically claim exclusive ownership to initialize/evict the slot so
+        // concurrent colliding sites cannot tear counters.
+        if (st == 1) return;
+        if (slot.state.cmpxchgStrong(st, 1, .acq_rel, .acquire) != null) return;
+        slot.site_id.store(site_id, .release);
+        slot.pretenured.store(0, .monotonic);
+        slot.ewma_survival_permille.store(ewma_uninitialized, .monotonic);
+        slot.cycles_since_probe.store(0, .monotonic);
+        slot.allocated_bytes.store(allocated, .monotonic);
+        slot.survived_bytes.store(clamped_surv, .monotonic);
+        slot.state.store(2, .release);
     }
 
     /// Re-evaluate all occupied slots at cycle end using fixed-point EWMA and
@@ -235,7 +243,7 @@ pub const PretenureController = struct {
         var active: u32 = 0;
         const alpha = @min(cfg.ewma_alpha_permille, 1000);
         for (&self.slots) |*slot| {
-            if (slot.tag.load(.acquire) == 0) continue;
+            if (slot.state.load(.acquire) != 2) continue;
             const alloc_b = slot.allocated_bytes.swap(0, .acq_rel);
             const surv_b = slot.survived_bytes.swap(0, .acq_rel);
             var is_pret = slot.pretenured.load(.acquire) != 0;
@@ -244,7 +252,7 @@ pub const PretenureController = struct {
                 const clamped_surv = @min(surv_b, alloc_b);
                 const sample_permille: u32 = @intCast((@as(u128, clamped_surv) * 1000) / alloc_b);
                 const prev_ewma = slot.ewma_survival_permille.load(.monotonic);
-                const next_ewma: u32 = if (prev_ewma == 0)
+                const next_ewma: u32 = if (prev_ewma == ewma_uninitialized)
                     sample_permille
                 else
                     @intCast((@as(u64, alpha) * sample_permille + @as(u64, 1000 - alpha) * prev_ewma) / 1000);
@@ -264,10 +272,12 @@ pub const PretenureController = struct {
             } else if (is_pret and cfg.pretenure_probe_interval_cycles != 0) {
                 // Periodic probe: if a pretenured site hasn't been sampled in the
                 // nursery for `probe_interval` cycles, demote it for one probe
-                // cycle so phase changes (long-lived -> ephemeral) are observed.
+                // cycle and reset EWMA so the probe sample directly governs
+                // re-entry instead of sticky historical survival.
                 const c = slot.cycles_since_probe.fetchAdd(1, .monotonic) + 1;
                 if (c >= cfg.pretenure_probe_interval_cycles) {
                     slot.pretenured.store(0, .release);
+                    slot.ewma_survival_permille.store(ewma_uninitialized, .monotonic);
                     slot.cycles_since_probe.store(0, .monotonic);
                     _ = self.transitions_to_nursery.fetchAdd(1, .monotonic);
                     is_pret = false;
@@ -281,10 +291,11 @@ pub const PretenureController = struct {
 
     pub fn reset(self: *PretenureController) void {
         for (&self.slots) |*slot| {
-            slot.tag.store(0, .release);
+            slot.state.store(0, .release);
+            slot.site_id.store(0, .monotonic);
             slot.allocated_bytes.store(0, .monotonic);
             slot.survived_bytes.store(0, .monotonic);
-            slot.ewma_survival_permille.store(0, .monotonic);
+            slot.ewma_survival_permille.store(ewma_uninitialized, .monotonic);
             slot.pretenured.store(0, .release);
             slot.cycles_since_probe.store(0, .monotonic);
         }
@@ -336,13 +347,10 @@ pub fn selectEvacuationRegions(
     out_region_ids: []u32,
 ) EvacuationPlan {
     var plan = EvacuationPlan{};
-    if (candidates.len == 0 or out_region_ids.len == 0 or copy_budget_bytes == 0) return plan;
+    if (candidates.len == 0) return plan;
 
-    // Track already-picked indices in a stack bitset when small, or greedy pass.
-    // Bounded O(K * N) selection where K = min(out_region_ids.len, candidates.len)
-    // allocates zero heap memory and is 100% deterministic.
-    var used_count: usize = 0;
-    // Count static skips up front.
+    // Count static skips up front even when `copy_budget_bytes == 0` or
+    // `out_region_ids.len == 0` so diagnostics always classify every region.
     for (candidates) |cand| {
         if (cand.pinned_bytes != 0) {
             plan.skipped_pinned += 1;
@@ -353,6 +361,21 @@ pub fn selectEvacuationRegions(
             plan.skipped_low_garbage += 1;
         }
     }
+    if (copy_budget_bytes == 0) {
+        for (candidates) |cand| {
+            if (cand.pinned_bytes != 0 or cand.total_bytes == 0) continue;
+            if (cand.deadPermille() < cfg.evacuation_min_dead_permille or
+                cand.livePermille() > cfg.evacuation_max_live_permille) continue;
+            if (cand.live_bytes > 0) plan.skipped_over_budget += 1;
+        }
+        return plan;
+    }
+    if (out_region_ids.len == 0) return plan;
+
+    // Track already-picked indices in a stack bitset when small, or greedy pass.
+    // Bounded O(K * N) selection where K = min(out_region_ids.len, candidates.len)
+    // allocates zero heap memory and is 100% deterministic.
+    var used_count: usize = 0;
 
     while (used_count < out_region_ids.len) {
         var best_idx: ?usize = null;
@@ -406,10 +429,27 @@ pub fn selectEvacuationRegions(
     }
 
     plan.selected_count = used_count;
-    // Any remaining eligible candidate that wasn't picked exceeded copy_budget_bytes.
-    const eligible_total = candidates.len - plan.skipped_pinned - plan.skipped_low_garbage;
-    if (eligible_total > used_count) {
-        plan.skipped_over_budget = eligible_total - used_count;
+    // Count only unselected eligible candidates that actually exceeded the
+    // remaining `copy_budget_bytes` (distinct from output-slice capacity limits).
+    for (candidates) |cand| {
+        if (cand.pinned_bytes != 0 or cand.total_bytes == 0) continue;
+        if (cand.deadPermille() < cfg.evacuation_min_dead_permille or
+            cand.livePermille() > cfg.evacuation_max_live_permille) continue;
+        var already = false;
+        for (out_region_ids[0..used_count]) |chosen_id| {
+            if (chosen_id == cand.region_id) {
+                already = true;
+                break;
+            }
+        }
+        if (already) continue;
+        const next_copy = std.math.add(u64, plan.planned_copy_bytes, cand.live_bytes) catch {
+            plan.skipped_over_budget += 1;
+            continue;
+        };
+        if (next_copy > copy_budget_bytes) {
+            plan.skipped_over_budget += 1;
+        }
     }
     return plan;
 }
@@ -513,7 +553,8 @@ pub const SurvivalPolicy = struct {
             // Shrink nursery by 25% when pauses exceed target.
             nursery = (nursery * 3) / 4;
         } else if (next_surv <= self.config.low_survival_permille and
-            telemetry.pause_ns * 2 <= self.config.target_pause_ns)
+            self.config.target_pause_ns != 0 and
+            telemetry.pause_ns <= self.config.target_pause_ns / 2)
         {
             // Ephemeral workload with ample pause headroom: grow nursery by 25%
             // to amortize collection frequency.

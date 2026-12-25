@@ -10131,7 +10131,13 @@ pub const Context = struct {
             req = self.gc_par_request.load(.acquire);
         }
         if (req == 0) return;
-        if (machine.gc_published_gen.load(.acquire) == req) return;
+        if (machine.gc_published_gen.load(.acquire) == req) {
+            // Even after publishing this interpreter for `req`, a peer that
+            // subsequently resumed a generator must still shade that
+            // activation's children before exiting or yielding.
+            gc_mod.publishActiveGeneratorRoots(machine, req);
+            return;
+        }
         gc_mod.publishInterpreterRoots(machine, req);
         machine.gc_published_gen.store(req, .release);
         _ = self.gc_par_peer_publications.fetchAdd(1, .monotonic);

@@ -233,16 +233,66 @@ pub fn traceObject(o: *Object, v: anytype) void {
         break :blk @hasDecl(V, "wants_property_names") and V.wants_property_names;
     };
     if (wants_property_names) {
-        for (o.slotsItems(), 0..) |slot, slot_index| {
-            if (!slot.isObject() and !slot.isString()) continue;
+        const slots = o.slotsItems();
+        if (slots.len <= 256) {
+            var visited: [4]u64 = @splat(0);
             var shape = o.shape;
-            const name = while (shape) |current| : (shape = current.parent) {
-                if (current.name != null and current.slot == slot_index) break current.name.?;
-            } else null;
-            if (name) |property_name|
-                markValueProperty(v, property_name, slot)
-            else
-                markValue(v, slot);
+            while (shape) |current| : (shape = current.parent) {
+                if (current.name) |property_name| {
+                    const idx = current.slot;
+                    if (idx < slots.len) {
+                        const word = idx >> 6;
+                        const bit = @as(u64, 1) << @intCast(idx & 63);
+                        if ((visited[word] & bit) == 0) {
+                            visited[word] |= bit;
+                            const slot = slots[idx];
+                            if (slot.isObject() or slot.isString()) {
+                                markValueProperty(v, property_name, slot);
+                            }
+                        }
+                    }
+                }
+            }
+            for (slots, 0..) |slot, idx| {
+                if (!slot.isObject() and !slot.isString()) continue;
+                const word = idx >> 6;
+                const bit = @as(u64, 1) << @intCast(idx & 63);
+                if ((visited[word] & bit) == 0) markValue(v, slot);
+            }
+        } else {
+            // Single O(depth) walk using a heap-allocated bitset, falling back
+            // to unnamed marking only on OOM so heap snapshots never go O(N^2).
+            const words_len = (slots.len + 63) / 64;
+            const temp_alloc = temporaryAllocator(std.heap.page_allocator);
+            if (temp_alloc.alloc(u64, words_len)) |visited| {
+                defer temp_alloc.free(visited);
+                @memset(visited, 0);
+                var shape = o.shape;
+                while (shape) |current| : (shape = current.parent) {
+                    if (current.name) |property_name| {
+                        const idx = current.slot;
+                        if (idx < slots.len) {
+                            const word = idx >> 6;
+                            const bit = @as(u64, 1) << @intCast(idx & 63);
+                            if ((visited[word] & bit) == 0) {
+                                visited[word] |= bit;
+                                const slot = slots[idx];
+                                if (slot.isObject() or slot.isString()) {
+                                    markValueProperty(v, property_name, slot);
+                                }
+                            }
+                        }
+                    }
+                }
+                for (slots, 0..) |slot, idx| {
+                    if (!slot.isObject() and !slot.isString()) continue;
+                    const word = idx >> 6;
+                    const bit = @as(u64, 1) << @intCast(idx & 63);
+                    if ((visited[word] & bit) == 0) markValue(v, slot);
+                }
+            } else |_| {
+                for (slots) |slot| markValue(v, slot);
+            }
         }
     } else {
         for (o.slotsItems()) |slot| markValue(v, slot);
@@ -3459,7 +3509,8 @@ pub fn traceInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
     while (sym_it.next()) |sym| v.mark(sym.*);
     if (machine.call_state.import_meta_slot) |slot| {
         if (slot.load()) |o| v.mark(o);
-    } else if (machine.call_state.import_meta_obj) |o| v.mark(o);
+    }
+    if (machine.call_state.import_meta_obj) |o| v.mark(o);
     v.mark(machine.call_state.current_code_owner);
     markValue(v, machine.ret_value);
     markValue(v, machine.this_value);
@@ -3611,9 +3662,8 @@ pub fn relocateInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
         gc_relocation.rewriteRequiredSlot(v, Object, symbol);
     if (machine.call_state.import_meta_slot) |slot| {
         gc_relocation.rewriteAtomicOptionalSlot(v, Object, &slot.obj);
-    } else {
-        gc_relocation.rewriteOptionalSlot(v, Object, &machine.call_state.import_meta_obj);
     }
+    gc_relocation.rewriteOptionalSlot(v, Object, &machine.call_state.import_meta_obj);
     gc_relocation.rewriteOptionalSlot(v, Object, &machine.call_state.current_code_owner);
     gc_relocation.rewriteValueSlot(v, &machine.ret_value);
     gc_relocation.rewriteValueSlot(v, &machine.this_value);
@@ -4335,13 +4385,12 @@ const RootPublishVisitor = struct {
 /// draining without ever reading this thread's live VM/native stack. Only the
 /// owner can scan its own running stack soundly — this is the per-mutator side
 /// of the parallel-GC root handshake (`src/root_handshake.zig`).
-pub fn publishInterpreterRoots(machine: *interp.Interpreter, generation: u64) void {
+/// Shade any active generator owned by `machine` that has not yet been
+/// published for `generation`. Called both from `publishInterpreterRoots` and
+/// when a peer that already published `generation` later resumes a generator
+/// before the parallel cycle finishes.
+pub fn publishActiveGeneratorRoots(machine: *interp.Interpreter, generation: u64) void {
     var pv = RootPublishVisitor{};
-    // A running peer must publish an activation's transitive children itself.
-    // Merely greying the Generator cell would make the collector encounter live
-    // mutable VM state and permanently defer it, which forbids parallel finish.
-    // The owner is stopped at this exact safepoint; async-generator request
-    // publication remains independently serialized by its queue lock.
     var active_generator = machine.gc_active_generators;
     while (active_generator) |root| : (active_generator = root.previous) {
         if (!root.publication_owned.load(.acquire)) continue;
@@ -4355,6 +4404,16 @@ pub fn publishInterpreterRoots(machine: *interp.Interpreter, generation: u64) vo
         generator.gc_published_gen.store(generation, .release);
         pv.mark(generator);
     }
+}
+
+pub fn publishInterpreterRoots(machine: *interp.Interpreter, generation: u64) void {
+    var pv = RootPublishVisitor{};
+    // A running peer must publish an activation's transitive children itself.
+    // Merely greying the Generator cell would make the collector encounter live
+    // mutable VM state and permanently defer it, which forbids parallel finish.
+    // The owner is stopped at this exact safepoint; async-generator request
+    // publication remains independently serialized by its queue lock.
+    publishActiveGeneratorRoots(machine, generation);
     // Unused reserve cells are only safe to keep while no concurrent/parallel
     // marker is active; discard them before publishing interpreter roots so
     // the background marker never races lock-free unpublished initialization.
@@ -5737,7 +5796,7 @@ fn stableIdentityThunk(raw: *anyopaque, cell: ?*anyopaque, epoch: u64) ?u64 {
     const pointer = cell orelse return null;
     const backing = heap.ctx.context.gc_cell_backing.?;
     const header_stride = std.mem.alignForward(usize, @sizeOf(Heap.Header), 16);
-    const header_address = @intFromPtr(pointer) - header_stride;
+    const header_address = std.math.sub(usize, @intFromPtr(pointer), header_stride) catch return null;
     if (epoch != std.math.maxInt(u64) and stable_identity_range_heap == raw and stable_identity_range_epoch == epoch and
         header_address >= stable_identity_range_start and header_address < stable_identity_range_end and
         (header_address - stable_identity_range_start) % stable_identity_range_slot_size == 0)
@@ -5900,12 +5959,18 @@ fn takeManagedStringCell(heap: *Heap, realm: *ContextMod.Context) std.mem.Alloca
         var fresh: [reserve_batch]*StringCell = undefined;
         const count = try heap.createBatch(StringCell, .string, &fresh);
         std.debug.assert(count != 0);
+        // Always initialize every allocated GC `.string` cell BEFORE checking
+        // `reserveBatchEpochIfSafe`, so an epoch transition during `createBatch`
+        // can never leave uninitialized live cells in the heap for sweep to
+        // finalize.
+        for (fresh[0..count]) |cell| {
+            cell.* = .{ .bytes = &.{}, .hash = strcell.uninternedHashState("") };
+            cell.setGcManaged(true);
+        }
         const post_epoch = reserveBatchEpochIfSafe(machine.gc) orelse {
             return fresh[0];
         };
         for (fresh[0..count]) |cell| {
-            cell.* = .{ .bytes = &.{}, .hash = strcell.uninternedHashState("") };
-            cell.setGcManaged(true);
             machine.gc_string_reserve.appendAssumeCapacity(cell);
         }
         machine.gc_string_reserve_epoch = post_epoch;
@@ -5989,7 +6054,10 @@ fn allocManagedBoundName(
         .aux = .init(@ptrCast(&prepared.owner.aux_header)),
     };
     cell.setGcManaged(true);
-    _ = @atomicRmw(usize, &realm.gc_string_bytes_live, .Add, prepared.new_backing_bytes, .monotonic);
+    if (prepared.new_backing_bytes > 0) {
+        prepared.owner.backing.bytes_live = &realm.gc_string_bytes_live;
+        _ = @atomicRmw(usize, &realm.gc_string_bytes_live, .Add, prepared.new_backing_bytes, .monotonic);
+    }
     return cell;
 }
 
