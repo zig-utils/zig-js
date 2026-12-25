@@ -1406,7 +1406,7 @@ pub const RealmIntrinsics = struct {
     // Bootstrap-only names; runtime lookup reads these identity slots, never
     // the writable global object or a constructor's mutable public properties.
     pub const names = [_][]const u8{
-        "Object",               "Function",               "Boolean",                  "Number",                  "String",                   "Date",                    "RegExp",
+        "Object",               "Function",               "Boolean",                  "Number",                  "BigInt",                   "String",                  "Date",                    "RegExp",
         "Map",                  "Set",                    "WeakMap",                  "WeakSet",                 "ArrayBuffer",              "SharedArrayBuffer",       "DataView",
         "Int8Array",            "Uint8Array",             "Uint8ClampedArray",        "Int16Array",              "Uint16Array",              "Int32Array",              "Uint32Array",
         "Float16Array",         "Float32Array",           "Float64Array",             "BigInt64Array",           "BigUint64Array",           "Promise",                 "Iterator",
@@ -45085,6 +45085,41 @@ fn queueMicrotaskFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
     try promise.enqueueCallback(self, cb);
     return Value.undef();
 }
+fn detachArrayBufferLocked(self: *Interpreter, ab: *value.ArrayBufferData) bool {
+    var detached_native: ?*value.NativeArrayBufferHandle = null;
+    var detached_external: ?*value.ExternalBufferOwner = null;
+    var freed_local: []u8 = &.{};
+    ab.lockBuffer();
+    if (ab.isDetached()) {
+        ab.unlockBuffer();
+        return false;
+    }
+    ab.setDetached(true);
+    detached_native = ab.native_handle.swap(null, .acq_rel);
+    if (detached_native == null) {
+        if (ab.external_owner) |ext| {
+            ab.external_owner = null;
+            detached_external = ext;
+        } else if (ab.gc_owned and ab.local_data.len > 0) {
+            const old = ab.local_data;
+            if (value.Object.element_locks_enabled.load(.monotonic)) {
+                ab.swapLocalData(&.{});
+                if (self.gc_side_storage) |gpa| {
+                    ab.retired_local_data.append(gpa, old) catch {};
+                }
+            } else {
+                ab.local_data = &.{};
+                freed_local = old;
+            }
+        }
+    }
+    ab.unlockBuffer();
+    if (detached_native) |handle| handle.release();
+    if (detached_external) |ext| _ = ext.release();
+    if (freed_local.len > 0) self.freeArrayBufferBytes(freed_local, true);
+    return true;
+}
+
 fn structuredCloneFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
@@ -45095,43 +45130,68 @@ fn structuredCloneFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     var operation_arena = std.heap.ArenaAllocator.init(self.scratch_allocator orelse gc_mod.temporaryAllocator(self.arena));
     defer operation_arena.deinit();
     const operation_allocator = operation_arena.allocator();
-    // Collect + validate the transfer list before serializing.
+    // Collect + validate the transfer list via the WebIDL sequence (iterable)
+    // protocol before serializing (#254).
     var transfer: std.ArrayListUnmanaged(struct { slot: usize, fallback: Value }) = .empty;
     const options = if (args.len > 1) self.tempRoot(argument_roots + 1, args[1]) else Value.undef();
     if (!options.isUndefined() and !options.isNull()) {
         if (!options.isObject()) return self.throwError("TypeError", "structuredClone options must be an object");
         const tv = try self.getProperty(options, "transfer");
         if (!tv.isUndefined() and !tv.isNull()) {
-            if (!tv.isObject() or !tv.asObj().is_array)
-                return self.throwError("TypeError", "structuredClone transfer must be an array");
-            // Snapshot the transfer list before validating entries. The list is
-            // ordinary JS input, so a shared-realm sibling thread may mutate its
-            // element storage while this builtin runs; validation itself must
-            // not borrow `elements.items` directly.
-            const snapshot = try tv.asObj().internalElementsSnapshot(operation_allocator);
-            const transfer_roots = try self.pushTempRootSlice(snapshot);
-            for (snapshot, 0..) |fallback, index| {
-                const entry = self.tempRoot(transfer_roots + index, fallback);
-                if (!entry.isObject() or entry.asObj().arrayBuffer() == null)
+            const iter_record = try self.getIteratorRecord(tv);
+            const iter_mark = self.gc_temp_roots.items.len;
+            const iter_slot = try self.pushTempRoot(iter_record.iterator);
+            const next_slot = try self.pushTempRoot(iter_record.next_method);
+            var iter_done = false;
+            errdefer if (!iter_done) self.iteratorCloseKeepingThrow(self.tempRoot(iter_slot, iter_record.iterator));
+            while (true) {
+                const step = try self.callValueWithThis(
+                    self.tempRoot(next_slot, iter_record.next_method),
+                    &.{},
+                    self.tempRoot(iter_slot, iter_record.iterator),
+                );
+                if (!step.isObject()) return self.throwError("TypeError", "structuredClone transfer iterator result is not an object");
+                const step_slot = try self.pushTempRoot(step);
+                if ((try self.getProperty(self.tempRoot(step_slot, step), "done")).toBoolean()) {
+                    iter_done = true;
+                    break;
+                }
+                const entry = try self.getProperty(self.tempRoot(step_slot, step), "value");
+                self.restoreTempRoots(step_slot);
+                const entry_slot = try self.pushTempRoot(entry);
+                const live_entry = self.tempRoot(entry_slot, entry);
+                if (!live_entry.isObject() or live_entry.asObj().arrayBuffer() == null)
                     return self.throwDOMException("DataCloneError", "only ArrayBuffers are transferable");
-                const ab = entry.asObj().arrayBuffer().?;
+                const ab = live_entry.asObj().arrayBuffer().?;
                 if (ab.is_shared) return self.throwDOMException("DataCloneError", "a SharedArrayBuffer is not transferable");
                 if (ab.isDetached()) return self.throwDOMException("DataCloneError", "cannot transfer a detached ArrayBuffer");
                 if (ab.immutable) return self.throwDOMException("DataCloneError", "cannot transfer an immutable ArrayBuffer");
                 if (ab.is_wasm_memory) return self.throwDOMException("DataCloneError", "cannot transfer a WebAssembly.Memory buffer");
-                for (transfer.items) |seen| if (self.tempRoot(seen.slot, seen.fallback).asObj() == entry.asObj())
+                for (transfer.items) |seen| if (self.tempRoot(seen.slot, seen.fallback).asObj() == live_entry.asObj())
                     return self.throwDOMException("DataCloneError", "duplicate transferable");
-                try transfer.append(operation_allocator, .{ .slot = transfer_roots + index, .fallback = fallback });
+                try transfer.append(operation_allocator, .{ .slot = entry_slot, .fallback = live_entry });
             }
+            _ = iter_mark;
         }
     }
     const bytes = try structured_clone.serialize(self, operation_allocator, if (args.len > 0) self.tempRoot(argument_roots, args[0]) else Value.undef());
     defer structured_clone.releaseSerialized(bytes);
-    // The move: the clone owns a copy of the bytes; the sources detach now
-    // (after a fully successful serialize, so a DataCloneError mid-graph
-    // leaves the inputs untouched).
-    for (transfer.items) |entry| self.tempRoot(entry.slot, entry.fallback).asObj().arrayBuffer().?.setDetached(true);
-    return structured_clone.deserialize(self, bytes);
+    // Re-validate transferred buffers after serialize in case a user getter
+    // detached a buffer mid-serialization (#254).
+    for (transfer.items) |entry| {
+        const ab = self.tempRoot(entry.slot, entry.fallback).asObj().arrayBuffer().?;
+        if (ab.isDetached()) return self.throwDOMException("DataCloneError", "cannot transfer a detached ArrayBuffer");
+    }
+    // Deserialize BEFORE detaching so OOM/error during deserialize leaves
+    // source buffers intact (#254).
+    const cloned = try structured_clone.deserialize(self, bytes);
+    const cloned_slot = try self.pushTempRoot(cloned);
+    for (transfer.items) |entry| {
+        const ab = self.tempRoot(entry.slot, entry.fallback).asObj().arrayBuffer().?;
+        if (!detachArrayBufferLocked(self, ab))
+            return self.throwDOMException("DataCloneError", "cannot transfer a detached ArrayBuffer");
+    }
+    return self.tempRoot(cloned_slot, cloned);
 }
 
 /// Wrap shared storage in a fresh SharedArrayBuffer object for *this* realm,

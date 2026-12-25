@@ -80,6 +80,10 @@ pub const Gil = struct {
     /// Protected by api_lock. Teardown freezes the registry before walking
     /// cancellation handles, including starts that have no OS handle yet.
     thread_starts_closed: bool = false,
+    /// Atomic count of live (not-yet-completed) spawned JS threads for lock-free
+    /// admission cap checks under `api_lock` without acquiring sleepable
+    /// `ThreadRecord.join_mutex` (#244).
+    live_thread_count: std.atomic.Value(u32) = .init(0),
     /// Conservative-scan park records for every thread that runs JS in this
     /// realm (the main thread plus each spawned `Thread`). Protected by
     /// `park_records_lock` so cooperative/no-GIL `traceRealmRoots` can scan
@@ -587,6 +591,7 @@ pub const Gil = struct {
         cond.waitUncancelable(io, &g.mutex);
         if (blocking.tryEnd()) {
             g.holder.store(currentId(), .monotonic);
+            _ = g.handoff_epoch.fetchAdd(1, .release);
         } else {
             g.mutex.unlock(io);
             blocking.end();
@@ -609,6 +614,7 @@ pub const Gil = struct {
         };
         if (blocking.tryEnd()) {
             g.holder.store(currentId(), .monotonic);
+            _ = g.handoff_epoch.fetchAdd(1, .release);
         } else {
             g.mutex.unlock(io);
             blocking.end();

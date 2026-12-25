@@ -365,12 +365,16 @@ pub const LockedArena = struct {
     threadlocal var local_end: usize = 0;
 
     inline fn acquire(self: *LockedArena) void {
+        gc_runtime.enterAllocationRecoveryBlocked();
         var spins: usize = 0;
-        while (self.lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) : (spins += 1) std.atomic.spinLoopHint();
+        while (self.lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) : (spins += 1) {
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+        }
         jsthread.recordArenaLockAcquire(spins);
     }
     inline fn unlock(self: *LockedArena) void {
         self.lock.store(0, .release);
+        gc_runtime.leaveAllocationRecoveryBlocked();
     }
 
     inline fn canUseLocal(len: usize, alignment: std.mem.Alignment) bool {
@@ -381,7 +385,7 @@ pub const LockedArena = struct {
 
     inline fn resetLocalFor(self: *LockedArena) void {
         if (local_owner != self) return;
-        const my_id = self.id.load(.monotonic);
+        const my_id = self.id.load(.acquire);
         if (my_id != 0 and local_owner_id == my_id) {
             local_owner = null;
             local_owner_id = 0;
@@ -394,7 +398,7 @@ pub const LockedArena = struct {
     fn allocLocalExisting(self: *LockedArena, len: usize, alignment: std.mem.Alignment) ?[*]u8 {
         if (!canUseLocal(len, alignment)) return null;
         if (local_owner != self) return null;
-        const my_id = self.id.load(.monotonic);
+        const my_id = self.id.load(.acquire);
         if (my_id == 0 or local_owner_id != my_id) return null;
         const aligned = alignment.forward(local_cursor);
         if (aligned > local_end or len > local_end - aligned) return null;
@@ -404,7 +408,7 @@ pub const LockedArena = struct {
 
     fn ownsCurrentLocal(self: *LockedArena, ptr: [*]u8) bool {
         if (local_owner != self) return false;
-        const my_id = self.id.load(.monotonic);
+        const my_id = self.id.load(.acquire);
         if (my_id == 0 or local_owner_id != my_id) return false;
         const addr = @intFromPtr(ptr);
         return addr >= local_start and addr < local_end;
@@ -412,8 +416,19 @@ pub const LockedArena = struct {
 
     fn ownsLocalLocked(self: *LockedArena, ptr: [*]u8) bool {
         const addr = @intFromPtr(ptr);
-        for (self.local_chunks.items) |chunk| {
-            if (addr >= chunk.start and addr < chunk.end) return true;
+        const items = self.local_chunks.items;
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const chunk = items[mid];
+            if (addr < chunk.start) {
+                hi = mid;
+            } else if (addr >= chunk.end) {
+                lo = mid + 1;
+            } else {
+                return true;
+            }
         }
         return false;
     }
@@ -423,7 +438,7 @@ pub const LockedArena = struct {
         self.acquire();
         defer self.unlock();
 
-        var my_id = self.id.load(.monotonic);
+        var my_id = self.id.load(.acquire);
         if (my_id == 0) {
             my_id = next_id.fetchAdd(1, .monotonic);
             self.id.store(my_id, .release);
@@ -431,7 +446,15 @@ pub const LockedArena = struct {
         const raw = self.inner.vtable.alloc(self.inner.ptr, local_chunk_bytes, local_chunk_alignment, ret_addr) orelse return null;
         const start = @intFromPtr(raw);
         const end = start + local_chunk_bytes;
-        self.local_chunks.append(self.inner, .{ .start = start, .end = end }) catch return null;
+        self.local_chunks.ensureUnusedCapacity(self.inner, 1) catch return null;
+        const items = self.local_chunks.items;
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (items[mid].start < start) lo = mid + 1 else hi = mid;
+        }
+        self.local_chunks.insertAssumeCapacity(lo, .{ .start = start, .end = end });
         local_owner = self;
         local_owner_id = my_id;
         local_start = start;
@@ -8777,7 +8800,10 @@ pub const Context = struct {
     }
 
     pub fn lockActiveInterpreters(self: *Context) void {
-        while (self.active_interp_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+        var spins: usize = 0;
+        while (self.active_interp_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) : (spins += 1) {
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+        }
         // The parallel tracer takes this lock before walking the interpreter
         // root registry. Registry growth must not collect back into the lock.
         gc_runtime.enterTraceSensitiveLock();
