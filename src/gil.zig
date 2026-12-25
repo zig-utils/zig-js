@@ -147,6 +147,13 @@ pub const Gil = struct {
         g.api_lock.unlock();
     }
 
+    pub fn reserveTasks(g: *Gil, a: std.mem.Allocator, additional: usize) error{OutOfMemory}!void {
+        if (additional == 0) return;
+        g.lockApi();
+        defer g.unlockApi();
+        try g.ensureTaskCapacityLocked(a, additional);
+    }
+
     pub fn enqueueTask(g: *Gil, a: std.mem.Allocator, task: *anyopaque) !void {
         {
             g.lockApi();
@@ -350,7 +357,9 @@ pub const Gil = struct {
     }
 
     fn currentId() u64 {
-        return @intCast(std.Thread.getCurrentId());
+        const raw: u64 = @intCast(std.Thread.getCurrentId());
+        const biased = raw +% 1;
+        return if (biased == 0) 1 else biased;
     }
 
     test "Gil task burst enqueue preserves FIFO and queued hint" {
@@ -393,14 +402,25 @@ pub const Gil = struct {
         g.park_records_lock.unlock();
     }
 
+    /// Pre-reserve space for `additional` park records before spawning a thread
+    /// so `registerPark` inside the new thread does not hit OOM.
+    pub fn reserveParkCapacity(g: *Gil, additional: usize) error{OutOfMemory}!void {
+        if (additional == 0) return;
+        const a = g.park_alloc orelse return;
+        g.lockParkRecords();
+        defer g.unlockParkRecords();
+        try g.ensureParkRecordCapacityLocked(a, additional);
+    }
+
     /// Register this thread's park record. Call once per thread that will run
-    /// JS in the realm.
-    pub fn registerPark(g: *Gil, rec: *stack_scan.ParkScan) void {
+    /// JS in the realm. Propagates OOM so a thread never runs unregistered
+    /// without mid-script GC stack rooting.
+    pub fn registerPark(g: *Gil, rec: *stack_scan.ParkScan) error{OutOfMemory}!void {
         const a = g.park_alloc orelse return;
         g.lockParkRecords();
         defer g.unlockParkRecords();
         for (g.park_records.items) |existing| if (existing == rec) return;
-        g.ensureParkRecordCapacityLocked(a, 1) catch return;
+        try g.ensureParkRecordCapacityLocked(a, 1);
         g.park_records.appendAssumeCapacity(rec);
     }
 
@@ -447,11 +467,11 @@ pub const Gil = struct {
         defer g.park_records.deinit(a);
 
         var first = stack_scan.ParkScan{};
-        g.registerPark(&first);
+        try g.registerPark(&first);
         try std.testing.expectEqual(@as(usize, 1), g.park_records.items.len);
         try std.testing.expect(g.park_records.capacity >= Gil.park_record_reserve_granularity);
 
-        g.registerPark(&first);
+        try g.registerPark(&first);
         try std.testing.expectEqual(@as(usize, 1), g.park_records.items.len);
 
         const first_capacity = g.park_records.capacity;
@@ -461,12 +481,12 @@ pub const Gil = struct {
 
         var i: usize = 0;
         while (g.park_records.items.len < first_capacity) : (i += 1) {
-            g.registerPark(&records[i]);
+            try g.registerPark(&records[i]);
         }
         try std.testing.expectEqual(first_capacity, g.park_records.items.len);
         try std.testing.expectEqual(first_capacity, g.park_records.capacity);
 
-        g.registerPark(&records[i]);
+        try g.registerPark(&records[i]);
         try std.testing.expectEqual(first_capacity + 1, g.park_records.items.len);
         try std.testing.expect(g.park_records.capacity > first_capacity);
 

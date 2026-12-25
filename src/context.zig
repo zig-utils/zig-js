@@ -6073,7 +6073,7 @@ pub const Context = struct {
             // Register the main thread's park record (this thread). A spawned
             // thread that becomes the collector roots the main thread's parked
             // stack through it (e.g. while main waits in the keepalive loop).
-            g.registerPark(stack_scan.parkRecord());
+            try g.registerPark(stack_scan.parkRecord());
             if (options.concurrent_gc or options.parallel_gc) enableParallelSync();
             try jsthread.installThreadAPI(self);
         }

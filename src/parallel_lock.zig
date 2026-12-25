@@ -21,6 +21,7 @@
 
 const std = @import("std");
 const io_compat = @import("io_compat.zig");
+const runtime_threads = @import("runtime_threads.zig");
 const builtin = @import("builtin");
 const agent = @import("agent.zig");
 
@@ -61,13 +62,19 @@ pub const ParallelLock = struct {
                 const now = std.Io.Timestamp.now(io, .awake).nanoseconds;
                 if (now >= deadline) return .timed_out;
                 const remaining: u64 = @intCast(deadline - now);
+                var blocking = runtime_threads.beginBlocking();
+                defer blocking.endWithMutex(&self.mutex, io);
                 io_compat.conditionWaitTimeout(&self.cond, io, &self.mutex, .{ .duration = .{
                     .raw = .fromNanoseconds(remaining),
                     .clock = .awake,
                 } }) catch {};
             }
         } else {
-            while (self.locked) self.cond.waitUncancelable(io, &self.mutex);
+            while (self.locked) {
+                var blocking = runtime_threads.beginBlocking();
+                defer blocking.endWithMutex(&self.mutex, io);
+                self.cond.waitUncancelable(io, &self.mutex);
+            }
         }
         self.locked = true;
         self.holder = me;

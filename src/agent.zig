@@ -91,12 +91,16 @@ pub fn start(src: []const u8, run: RunFn) error{OutOfMemory}!void {
     a.* = .{ .src = try alloc.dupe(u8, src) };
     errdefer alloc.free(a.src);
     group.mutex.lockUncancelable(io);
-    group_used.store(true, .monotonic);
+    group_used.store(true, .release);
     group.agents.append(alloc, a) catch {
         group.mutex.unlock(io);
         return error.OutOfMemory;
     };
     group.mutex.unlock(io);
+    // Increment live_agents BEFORE spawning so harvestAsyncInterruptible cannot
+    // observe 0 live agents and prematurely abandon Atomics.waitAsync promises
+    // while the OS thread is still starting up.
+    _ = live_agents.fetchAdd(1, .acq_rel);
     a.thread = runtime_threads.spawnCancelable(
         .test262_agent,
         .{},
@@ -108,19 +112,19 @@ pub fn start(src: []const u8, run: RunFn) error{OutOfMemory}!void {
     ) catch {
         // Spawn failure: record the agent as already done so broadcast never
         // waits on it (the record stays in the list for reset to free).
+        _ = live_agents.fetchSub(1, .acq_rel);
         group.mutex.lockUncancelable(io);
         a.done = true;
         group.cond.broadcast(io);
         group.mutex.unlock(io);
+        signalAsyncHarvesters(io);
         return error.OutOfMemory;
     };
 }
 
 fn agentMain(a: *Agent, run: RunFn) void {
     t_agent = a;
-    _ = live_agents.fetchAdd(1, .monotonic);
     run(a.src);
-    _ = live_agents.fetchSub(1, .monotonic);
     finishAgent(a);
 }
 
@@ -130,6 +134,7 @@ fn agentStartCanceled(a: *Agent) void {
 
 fn finishAgent(a: *Agent) void {
     const io = engineIo();
+    _ = live_agents.fetchSub(1, .acq_rel);
     group.mutex.lockUncancelable(io);
     a.done = true;
     group.cond.broadcast(io); // a broadcast rendezvous may be waiting on us
@@ -167,7 +172,7 @@ pub fn broadcast(storage: *SharedBufferStorage) void {
     const io = engineIo();
     group.mutex.lockUncancelable(io);
     defer group.mutex.unlock(io);
-    group_used.store(true, .monotonic);
+    group_used.store(true, .release);
     if (group.bcast) |old| old.release();
     group.bcast = storage.retain();
     group.bcast_gen = nextBroadcastGeneration(group.bcast_gen);
@@ -199,7 +204,7 @@ pub fn report(msg: []const u8) void {
     const io = engineIo();
     const copy = alloc.dupe(u8, msg) catch return;
     group.mutex.lockUncancelable(io);
-    group_used.store(true, .monotonic);
+    group_used.store(true, .release);
     const needed = group.reports.items.len + 1;
     if (needed > group.reports.capacity) {
         const extra = report_queue_reserve_granularity;
@@ -216,7 +221,7 @@ pub fn report(msg: []const u8) void {
 /// Main side of `getReport()`: pop the oldest report into `into` (the
 /// caller's arena), or null when none is pending.
 pub fn takeReport(into: std.mem.Allocator) ?[]const u8 {
-    if (!group_used.load(.monotonic)) return null;
+    if (!group_used.load(.acquire)) return null;
     const io = engineIo();
     group.mutex.lockUncancelable(io);
     defer group.mutex.unlock(io);
@@ -251,7 +256,7 @@ fn compactReportsLocked() void {
 /// blocking point polling `stopping` and (b) the interpreter's step budget;
 /// the runner's per-worker timeout is the last line of defense.
 pub fn reset() void {
-    if (!group_used.load(.monotonic)) return;
+    if (!group_used.load(.acquire)) return;
     const io = engineIo();
     group.mutex.lockUncancelable(io);
     group.stopping.store(true, .release);
@@ -281,7 +286,7 @@ pub fn reset() void {
     group.bcast = null;
     group.bcast_gen = 0;
     group.stopping.store(false, .release);
-    group_used.store(false, .monotonic);
+    group_used.store(false, .release);
     group.mutex.unlock(io);
 }
 
@@ -1172,7 +1177,7 @@ pub fn harvestAsyncInterruptible(
         }
         if (n > 0 or outstanding == 0) return n;
         if (interrupt) |i| if (i.is_interrupted(i.ctx)) return 0;
-        if (!wait_for_infinite and !group.stopping.load(.acquire) and nearest == null and live_agents.load(.monotonic) == 0) return 0;
+        if (!wait_for_infinite and !group.stopping.load(.acquire) and nearest == null and live_agents.load(.acquire) == 0) return 0;
         const wait_timeout: std.Io.Timeout = if (nearest) |d| .{ .duration = .{
             .raw = .fromNanoseconds(@intCast(@max(1, d - now))),
             .clock = .awake,
