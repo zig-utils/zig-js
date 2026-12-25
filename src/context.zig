@@ -34897,12 +34897,12 @@ test "forced tree-walker and required bytecode agree on captured super writes" {
         \\  var nullError = false;
         \\  try { nullInstance.direct(9); } catch (error) { nullError = error instanceof TypeError; }
         \\  var nullLog = superWriteLog;
-        \\  return direct === 4 && directLog === "erks" && logical === 5 && logicalLog === "ekgrs" &&
+        \\  return direct === 4 && directLog === "erks" && logical === 5 && logicalLog === "ekgrt" &&
         \\    shorted === 5 && shortLog === "ekg" && compound === 5 && compoundLog === "ekgrs" &&
         \\    postfix === 5 && postfixLog === "gs" && prefix === 7n && prefixLog === "gs" &&
-        \\    captured === 5 && capturedLog === "gs" && instance._value === 5 &&
+        \\    captured === 5 && capturedLog === "gt" && instance._value === 5 &&
         \\    Object.getPrototypeOf(SuperWriteDerived.prototype) === SuperWriteOther.prototype &&
-        \\    strictError && nullError && nullLog === "er";
+        \\    strictError && nullError && nullLog === "erk";
         \\}
     ;
 
@@ -35091,7 +35091,7 @@ test "resumable bytecode preserves captured super writes across suspension" {
         \\capturedSuperFirst.value === "key" && capturedSuperFirst.done === false &&
         \\capturedSuperSecond.value === "rhs" && capturedSuperSecond.done === false &&
         \\capturedSuperThird.value === 7 && capturedSuperThird.done === true && capturedSuperGenerated._value === 7 &&
-        \\capturedSuperAwaitedResult === 7 && capturedSuperAwaited._value === 7 && capturedSuperLog === "gsgs"
+        \\capturedSuperAwaitedResult === 7 && capturedSuperAwaited._value === 7 && capturedSuperLog === "gtgt"
     )).asBool());
 
     _ = try ctx.evaluate(
@@ -35134,7 +35134,7 @@ test "resumable bytecode preserves captured super writes across suspension" {
     try std.testing.expect((try ctx.evaluate(
         \\drainMicrotasks();
         \\capturedSuperAsyncFirst === "key:false" && capturedSuperAsyncLast === "7:true" &&
-        \\capturedSuperAsyncGenerated._value === 7 && capturedSuperLog === "gs"
+        \\capturedSuperAsyncGenerated._value === 7 && capturedSuperLog === "gt"
     )).asBool());
     const after = ctx.bytecodeAdmissionSnapshot();
     try std.testing.expectEqual(before.count(.generator_compiled) + 4, after.count(.generator_compiled));

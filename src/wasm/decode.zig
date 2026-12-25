@@ -2322,6 +2322,7 @@ test "wasm.decode bulk memory segment forms DataCount order and immediates" {
     const mod = try decodeWithFeatures(std.testing.allocator, bytes, .{
         .bulk_memory = true,
         .reference_types = true,
+        .multi_memory = true,
     }, &diag);
     defer destroyModule(std.testing.allocator, mod);
 
@@ -2353,6 +2354,7 @@ test "wasm.decode bulk memory segment forms DataCount order and immediates" {
     const core3_mod = try decodeWithFeatures(std.testing.allocator, bytes, .{
         .bulk_memory = true,
         .reference_types = true,
+        .multi_memory = true,
         .typed_function_references = true,
     }, &core3_diag);
     defer destroyModule(std.testing.allocator, core3_mod);
@@ -2374,6 +2376,14 @@ test "wasm.decode bulk memory segment forms DataCount order and immediates" {
         .{ .bulk_memory = true },
         @intCast(hdr.len + code_only.len),
         "unexpected content after last section",
+    );
+    // Without multi-memory, non-zero memory immediates in bulk memory ops must fail closed.
+    const bad_fill = comptime hdr ++ func_sec_1 ++ testCode("\xFC\x0B\x01\x0B");
+    try expectMalformedWithFeatures(
+        bad_fill,
+        .{ .bulk_memory = true },
+        @intCast(bad_fill.len - 2),
+        "zero flag expected",
     );
 }
 
