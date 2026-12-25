@@ -1046,6 +1046,8 @@ pub const Codec = struct {
         try appendReplacement(out, allocator);
         if (!stop_on_error) return false;
         self.lead = 0;
+        self.prepended = null;
+        self.iso_second_prepended = null;
         return true;
     }
 
@@ -1116,19 +1118,48 @@ pub const Codec = struct {
             .ascii, .roman, .katakana, .lead_byte => {},
             .trail_byte => {
                 self.iso_state = .lead_byte;
+                self.iso_output = false;
+                self.lead = 0;
                 saw_error = true;
                 try appendReplacement(&out, allocator);
             },
             .escape_start => {
+                self.iso_state = self.iso_output_state;
+                self.iso_output = false;
+                if (stop_on_error) {
+                    self.lead = 0;
+                    self.prepended = null;
+                    self.iso_second_prepended = null;
+                }
                 saw_error = true;
                 try appendReplacement(&out, allocator);
             },
             .escape => {
+                // WHATWG Encoding §12.3.1: on EOF in escape state, restore
+                // iso_state to iso_output_state, clear iso_output and lead,
+                // emit an error, and (when non-fatal) re-process the saved lead
+                // byte in iso_output_state followed by a final EOF check.
+                self.iso_state = self.iso_output_state;
+                self.iso_output = false;
+                const lead = self.lead;
+                self.lead = 0;
                 saw_error = true;
                 try appendReplacement(&out, allocator);
-                if (self.lead != 0) {
-                    try out.append(allocator, self.lead);
-                    self.lead = 0;
+                if (stop_on_error) {
+                    self.prepended = null;
+                    self.iso_second_prepended = null;
+                } else if (lead != 0) {
+                    if (try self.parseIso2022Jp(&out, allocator, lead)) {
+                        saw_error = true;
+                        try appendReplacement(&out, allocator);
+                    }
+                    if (self.iso_state == .trail_byte) {
+                        self.iso_state = .lead_byte;
+                        self.iso_output = false;
+                        self.lead = 0;
+                        saw_error = true;
+                        try appendReplacement(&out, allocator);
+                    }
                 }
             },
         };
@@ -1449,5 +1480,42 @@ test "TextCodec comptime alias table and specialized CJK pair fast paths (#1232)
             try std.testing.expectEqualStrings(out.items, whole_res.bytes);
             try std.testing.expectEqual(err, whole_res.saw_error);
         }
+    }
+}
+
+test "ISO-2022-JP flush in escape state respects iso_output_state and stop_on_error" {
+    const allocator = std.testing.allocator;
+
+    // In katakana state, `\x1b$` at EOF emits U+FFFD then re-processes `$` (0x24)
+    // in katakana -> U+FF64 (`､`), not literal ASCII `$`.
+    {
+        var codec = Codec.init(.iso_2022_jp);
+        const res = try codec.decode(allocator, "\x1b(I\x1b$", true, false);
+        defer res.deinit(allocator);
+        try std.testing.expect(res.saw_error);
+        try std.testing.expectEqualStrings("\u{FFFD}\u{FF64}", res.bytes);
+        try std.testing.expectEqual(@as(@TypeOf(codec.iso_state), .katakana), codec.iso_state);
+    }
+
+    // In JIS0208 lead_byte state, `\x1b$` at EOF emits U+FFFD, re-processes `$`
+    // as a lead byte -> .trail_byte, and EOF emits a second U+FFFD.
+    {
+        var codec = Codec.init(.iso_2022_jp);
+        const res = try codec.decode(allocator, "\x1b$B\x1b$", true, false);
+        defer res.deinit(allocator);
+        try std.testing.expect(res.saw_error);
+        try std.testing.expectEqualStrings("\u{FFFD}\u{FFFD}", res.bytes);
+        try std.testing.expectEqual(@as(@TypeOf(codec.iso_state), .lead_byte), codec.iso_state);
+        try std.testing.expectEqual(@as(u8, 0), codec.lead);
+    }
+
+    // Under stop_on_error (fatal), `\x1b$` at EOF must not append raw `$`.
+    {
+        var codec = Codec.init(.iso_2022_jp);
+        const res = try codec.decode(allocator, "\x1b$", true, true);
+        defer res.deinit(allocator);
+        try std.testing.expect(res.saw_error);
+        try std.testing.expectEqualStrings("\u{FFFD}", res.bytes);
+        try std.testing.expectEqual(@as(u8, 0), codec.lead);
     }
 }

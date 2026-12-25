@@ -97,17 +97,20 @@ fn isCased(cp: Codepoint) bool {
 }
 
 /// Combining marks / MidLetter chars are transparent to the Final_Sigma scan.
+/// Per Unicode DerivedCoreProperties `Case_Ignorable`, ASCII hyphen-minus
+/// (U+002D, Pd) and Unicode space characters (U+2000..U+200A, Zs) are NOT
+/// Case_Ignorable; only format characters (U+200B..U+200F, Cf) are.
 fn isCaseIgnorable(cp: Codepoint) bool {
     return switch (cp) {
         0x27, 0x2E, 0x2019, 0xB7, 0x387 => true, // MidLetter apostrophes / middots / full stop
-        0x2D, 0xAD, 0x55A, 0x58A, 0x180E => true,
+        0xAD, 0x55A, 0x180E => true,
         0x300...0x36F => true, // combining diacritical marks
         0x2B0...0x2FF => true, // spacing modifier letters (incl. 0x2BC ʼ)
         0x483...0x489 => true, // Cyrillic combining marks
         0x591...0x5BD, 0x5BF, 0x5C1, 0x5C2 => true, // Hebrew points
         0x1D165...0x1D169, 0x1D16D...0x1D172, 0x1D242...0x1D244 => true, // musical combining marks
         0x1AB0...0x1AFF, 0x1DC0...0x1DFF => true, // combining marks extended
-        0x2000...0x200F => true, // spaces/format (treated transparent)
+        0x200B...0x200F => true, // format characters (Cf)
         0xFE20...0xFE2F => true, // combining half marks
         else => false,
     };
@@ -281,6 +284,10 @@ fn prevCp(s: []const u8, j: *usize) ?Codepoint {
         j.* = p;
         return null;
     };
+    if (p + seq != j.* or p + seq > s.len) {
+        j.* = p;
+        return null;
+    }
     const cp = std.unicode.utf8Decode(s[p .. p + seq]) catch {
         j.* = p;
         return null;
@@ -448,4 +455,27 @@ test "SIMD ASCII case mapping matches scalar across all 128 ASCII bytes, alignme
         }
     };
     try std.testing.checkAllAllocationFailures(a, OomCase.run, .{});
+}
+
+test "prevCp handles truncated UTF-8 before Sigma and hyphen/space break Final_Sigma" {
+    const a = std.testing.allocator;
+    // Truncated 4-byte lead before U+03A3 must not OOB-panic in prevCp.
+    const trunc = try toLower(a, "\xF0\xCE\xA3");
+    defer a.free(trunc);
+    try std.testing.expectEqualStrings("\xF0\xCF\x83", trunc);
+
+    // U+002D hyphen-minus and U+2000..U+200A spaces are not Case_Ignorable, so
+    // they terminate a word for Final_Sigma.
+    const hyphen = try toLower(a, "AΣ-B");
+    defer a.free(hyphen);
+    try std.testing.expectEqualStrings("aς-b", hyphen);
+
+    const en_quad = try toLower(a, "AΣ\u{2000}B");
+    defer a.free(en_quad);
+    try std.testing.expectEqualStrings("aς\u{2000}b", en_quad);
+
+    // Format characters like U+200C (ZWNJ) remain Case_Ignorable.
+    const zwnj = try toLower(a, "AΣ\u{200C}B");
+    defer a.free(zwnj);
+    try std.testing.expectEqualStrings("aσ\u{200C}b", zwnj);
 }

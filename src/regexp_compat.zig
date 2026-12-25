@@ -83,14 +83,35 @@ fn scanClassAtom(pattern: []const u8, start: usize) ClassAtom {
         if (next == 'u' and start + 5 < pattern.len and isHexDigit(pattern[start + 2]) and isHexDigit(pattern[start + 3]) and isHexDigit(pattern[start + 4]) and isHexDigit(pattern[start + 5])) {
             return .{ .start = start, .end = start + 6, .is_class_escape = false, .is_escaped_hyphen = false, .is_raw_hyphen = false };
         }
-        if (next == 'c' and start + 2 < pattern.len and ((pattern[start + 2] >= 'a' and pattern[start + 2] <= 'z') or (pattern[start + 2] >= 'A' and pattern[start + 2] <= 'Z'))) {
+        if (next == 'c' and start + 2 < pattern.len and
+            ((pattern[start + 2] >= 'a' and pattern[start + 2] <= 'z') or
+                (pattern[start + 2] >= 'A' and pattern[start + 2] <= 'Z') or
+                (pattern[start + 2] >= '0' and pattern[start + 2] <= '9') or
+                pattern[start + 2] == '_'))
+        {
             return .{ .start = start, .end = start + 3, .is_class_escape = false, .is_escaped_hyphen = false, .is_raw_hyphen = false };
         }
-        return .{ .start = start, .end = start + 2, .is_class_escape = false, .is_escaped_hyphen = false, .is_raw_hyphen = false };
+        // Annex B B.1.4 LegacyOctalEscapeSequence inside CharacterClass:
+        // \0..\377 (0..3 followed by up to 2 octal digits, or 4..7 followed by up to 1).
+        if (next >= '0' and next <= '7') {
+            var end = start + 2;
+            if (next <= '3') {
+                if (end < pattern.len and pattern[end] >= '0' and pattern[end] <= '7') {
+                    end += 1;
+                    if (end < pattern.len and pattern[end] >= '0' and pattern[end] <= '7') end += 1;
+                }
+            } else {
+                if (end < pattern.len and pattern[end] >= '0' and pattern[end] <= '7') end += 1;
+            }
+            return .{ .start = start, .end = end, .is_class_escape = false, .is_escaped_hyphen = false, .is_raw_hyphen = false };
+        }
+        const esc_step: usize = if (next < 0x80) 1 else @min(std.unicode.utf8ByteSequenceLength(next) catch 1, pattern.len - (start + 1));
+        return .{ .start = start, .end = start + 1 + esc_step, .is_class_escape = false, .is_escaped_hyphen = false, .is_raw_hyphen = false };
     }
+    const step: usize = if (c < 0x80) 1 else @min(std.unicode.utf8ByteSequenceLength(c) catch 1, pattern.len - start);
     return .{
         .start = start,
-        .end = start + 1,
+        .end = start + step,
         .is_class_escape = false,
         .is_escaped_hyphen = false,
         .is_raw_hyphen = c == '-',
@@ -111,14 +132,19 @@ fn runAnnexBClassPass(pattern: []const u8, out_opt: ?[]u8) error{OutOfMemory}!No
     while (i < pattern.len) {
         const c = pattern[i];
         if (c == '\\') {
-            const end = @min(i + 2, pattern.len);
+            const next_step: usize = if (i + 1 < pattern.len)
+                (if (pattern[i + 1] < 0x80) 1 else @min(std.unicode.utf8ByteSequenceLength(pattern[i + 1]) catch 1, pattern.len - (i + 1)))
+            else
+                0;
+            const end = i + 1 + next_step;
             try emit(out_opt, &written, pattern[i..end]);
             i = end;
             continue;
         }
         if (c != '[') {
-            try emit(out_opt, &written, pattern[i .. i + 1]);
-            i += 1;
+            const step: usize = if (c < 0x80) 1 else @min(std.unicode.utf8ByteSequenceLength(c) catch 1, pattern.len - i);
+            try emit(out_opt, &written, pattern[i .. i + step]);
+            i += step;
             continue;
         }
         // Enter character class `[` (and optional `^`).
@@ -229,4 +255,26 @@ test "Annex B class normalization borrows unchanged source and owns one exact re
     var no_rewrite_memory: [0]u8 = .{};
     var no_rewrite = std.heap.FixedBufferAllocator.init(&no_rewrite_memory);
     try std.testing.expectError(error.OutOfMemory, normalizeAnnexBClassRanges(no_rewrite.allocator(), "[\\d-a]"));
+}
+
+test "Annex B class normalization consumes multi-byte UTF-8, octal, and ClassControlLetter atoms" {
+    const a = std.testing.allocator;
+
+    // Multi-byte UTF-8 atom2 (`é`) must be consumed whole so `-ÿ` stays a literal hyphen.
+    const utf8_pseudo = try normalizeAnnexBClassRanges(a, "[\\d-é-ÿ]");
+    defer utf8_pseudo.deinit(a);
+    try std.testing.expect(utf8_pseudo.owned);
+    try std.testing.expectEqualStrings("[\\d\\x2dé\\x2dÿ]", utf8_pseudo.bytes);
+
+    // Annex B octal escape `\012` as atom2 must be consumed whole so `-z` is not a range.
+    const oct_pseudo = try normalizeAnnexBClassRanges(a, "[\\d-\\012-z]");
+    defer oct_pseudo.deinit(a);
+    try std.testing.expect(oct_pseudo.owned);
+    try std.testing.expectEqualStrings("[\\d\\x2d\\012\\x2dz]", oct_pseudo.bytes);
+
+    // Annex B ClassControlLetter `\c0` and `\c_` must be consumed as single atoms.
+    const ctrl_pseudo = try normalizeAnnexBClassRanges(a, "[\\d-\\c0-z][\\d-\\c_-z]");
+    defer ctrl_pseudo.deinit(a);
+    try std.testing.expect(ctrl_pseudo.owned);
+    try std.testing.expectEqualStrings("[\\d\\x2d\\c0\\x2dz][\\d\\x2d\\c_\\x2dz]", ctrl_pseudo.bytes);
 }

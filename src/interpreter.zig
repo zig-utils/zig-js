@@ -36,6 +36,8 @@ const Compiler = compiler_mod.Compiler;
 const Shape = @import("shape.zig").Shape;
 const unicode_case = @import("unicode_case.zig");
 const unicode_normalize = @import("unicode_normalize.zig");
+const unicode_normalize_data = @import("unicode_normalize_data.zig");
+const intl_tz_cache = @import("intl_tz_cache.zig");
 const idna = @import("idna.zig");
 const enc_data = @import("encoding_singlebyte_data.zig");
 const enc_mb = @import("encoding_multibyte.zig");
@@ -546,99 +548,70 @@ fn turkicLower(allocator: std.mem.Allocator, s: []const u8) EvalError![]const u8
     return unicode_case.toLower(allocator, try buf.toOwnedSlice(allocator));
 }
 
-/// Rewrite every U+0130 to its lowercase expansion `i` U+0307, which is already
-/// in NFD, so a later decomposition cannot merge it with a source-level
-/// combining dot. Returns `s` unchanged when there is none.
-fn replaceDottedCapitalI(arena: std.mem.Allocator, s: []const u8) std.mem.Allocator.Error![]const u8 {
-    if (std.mem.indexOf(u8, s, "\xc4\xb0") == null) return s;
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    try out.ensureTotalCapacity(arena, s.len);
-    var i: usize = 0;
-    while (i < s.len) {
-        if (i + 2 <= s.len and s[i] == 0xC4 and s[i + 1] == 0xB0) {
-            try out.appendSlice(arena, "i\xcc\x87");
-            i += 2;
-            continue;
-        }
-        try out.append(arena, s[i]);
-        i += 1;
+fn lithuanianHasMoreAbove(s: []const u8, start: usize) bool {
+    // Unicode Table 3-17 More_Above: followed by zero or more characters with
+    // CCC not in {0, 230}, then a character with CCC == 230 (Above).
+    var j = start;
+    while (j < s.len) {
+        if (s[j] < 0x80) return false;
+        const seq_len: usize = std.unicode.utf8ByteSequenceLength(s[j]) catch return false;
+        if (j + seq_len > s.len) return false;
+        const cp = std.unicode.utf8Decode(s[j .. j + seq_len]) catch return false;
+        const ccc = if (cp < 0x300) @as(u8, 0) else unicode_normalize_data.canonicalCombiningClass(cp);
+        if (ccc == 230) return true;
+        if (ccc == 0) return false;
+        j += seq_len;
     }
-    return out.toOwnedSlice(arena);
+    return false;
 }
 
 fn lithuanianLower(allocator: std.mem.Allocator, s: []const u8) EvalError![]const u8 {
-    // U+0130 already carries its dot, so it lowercases to `i` + U+0307 and the
-    // More_Above rule must not add a second one. Decomposing it first would make
-    // it indistinguishable from a source `I` followed by a combining dot, which
-    // DOES take the rule (SpecialCasing gives `I` U+0307 two dots there), so
-    // resolve it before normalizing rather than after.
-    const predotted = try replaceDottedCapitalI(allocator, s);
-    const nfd = try unicode_normalize.normalize(allocator, predotted, .nfd);
+    // Apply only Lithuanian SpecialCasing rules (without globally NFD-decomposing
+    // unrelated characters like `É`), then run full-context `unicode_case.toLower`
+    // once so contextual rules like Greek Final_Sigma stay intact.
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     var i: usize = 0;
-    while (i < nfd.len) {
-        if (i + 2 <= nfd.len) {
-            const two = nfd[i .. i + 2];
-            if (std.mem.eql(u8, two, "\xc3\x8c")) { // Ì
+    while (i < s.len) {
+        if (i + 2 <= s.len) {
+            const two = s[i .. i + 2];
+            if (std.mem.eql(u8, two, "\xc4\xb0")) { // İ (U+0130) -> i + U+0307 (no extra dot)
+                try buf.appendSlice(allocator, "i\xcc\x87");
+                i += 2;
+                continue;
+            }
+            if (std.mem.eql(u8, two, "\xc3\x8c")) { // Ì (U+00CC)
                 try buf.appendSlice(allocator, "i\xcc\x87\xcc\x80");
                 i += 2;
                 continue;
             }
-            if (std.mem.eql(u8, two, "\xc3\x8d")) { // Í
+            if (std.mem.eql(u8, two, "\xc3\x8d")) { // Í (U+00CD)
                 try buf.appendSlice(allocator, "i\xcc\x87\xcc\x81");
                 i += 2;
                 continue;
             }
-            if (std.mem.eql(u8, two, "\xc4\xa8")) { // Ĩ
+            if (std.mem.eql(u8, two, "\xc4\xa8")) { // Ĩ (U+0128)
                 try buf.appendSlice(allocator, "i\xcc\x87\xcc\x83");
                 i += 2;
                 continue;
             }
+            if (std.mem.eql(u8, two, "\xc4\xae")) { // Į (U+012E)
+                try buf.appendSlice(allocator, "\xc4\xaf");
+                if (lithuanianHasMoreAbove(s, i + 2)) try buf.appendSlice(allocator, "\xcc\x87");
+                i += 2;
+                continue;
+            }
         }
-        var base_len: usize = if (nfd[i] < 0x80) 1 else 2;
-        const base: ?[]const u8 = if (nfd[i] == 'I') blk: {
-            if (markLenAt(nfd, i + 1, "\xcc\xa8")) |n| {
-                base_len = 1 + n;
-                break :blk "\xc4\xaf";
-            }
-            break :blk "i";
-        } else if (nfd[i] == 'J')
-            "j"
-        else if (i + 2 <= nfd.len and std.mem.eql(u8, nfd[i .. i + 2], "\xc4\xae"))
-            "\xc4\xaf"
-        else
-            null;
-        if (base) |lower| {
-            var j = i + base_len;
-            var has_above = false;
-            while (j < nfd.len) {
-                if (combiningAboveLen(nfd, j)) |n| {
-                    has_above = true;
-                    j += n;
-                    continue;
-                }
-                if (combiningBelowLen(nfd, j)) |n| {
-                    j += n;
-                    continue;
-                }
-                break;
-            }
-            try buf.appendSlice(allocator, lower);
-            if (has_above) try buf.appendSlice(allocator, "\xcc\x87");
-            i += base_len;
+        if (s[i] == 'I' or s[i] == 'J') {
+            try buf.append(allocator, s[i] + 32);
+            if (lithuanianHasMoreAbove(s, i + 1)) try buf.appendSlice(allocator, "\xcc\x87");
+            i += 1;
             continue;
         }
-        if (nfd[i] < 0x80) {
-            try buf.append(allocator, if (nfd[i] >= 'A' and nfd[i] <= 'Z') nfd[i] + 32 else nfd[i]);
-            i += 1;
-        } else {
-            const seq_len: usize = std.unicode.utf8ByteSequenceLength(nfd[i]) catch 1;
-            const j = @min(i + seq_len, nfd.len);
-            try buf.appendSlice(allocator, try unicode_case.toLower(allocator, nfd[i..j]));
-            i = j;
-        }
+        const seq_len: usize = if (s[i] < 0x80) 1 else @min(std.unicode.utf8ByteSequenceLength(s[i]) catch 1, s.len - i);
+        try buf.appendSlice(allocator, s[i .. i + seq_len]);
+        i += seq_len;
     }
-    return buf.toOwnedSlice(allocator);
+    return unicode_case.toLower(allocator, try buf.toOwnedSlice(allocator));
 }
 
 fn softDottedLen(s: []const u8, i: usize) ?usize {
@@ -15575,16 +15548,15 @@ pub const Interpreter = struct {
             return Value.obj(o);
         }
         if (eq(name, "exec")) {
-            // ToString(S) once, kept in a published slot: `input` borrows this
-            // cell's bytes across the `lastIndex` coercion (user code) and the
-            // result allocations below, and the legacy statics retain it.
-            var subject = [1]Value{try self.toStringValue(arg0(args))};
-            var subject_roots = OperandRoots{ .previous = self.gc_operand_roots, .values = &subject };
-            if (self.gc != null) self.gc_operand_roots = &subject_roots;
-            defer if (self.gc != null) {
-                self.gc_operand_roots = subject_roots.previous;
-            };
-            const src = subject[0];
+            // Keep `o`, subject string, result array, and sub-objects rooted across
+            // `lastIndex` coercion (user code) and result allocations so a moving
+            // GC cannot invalidate any live handle.
+            var exec_roots: OperandFrame(4) = .{};
+            exec_roots.enter(self);
+            defer exec_roots.leave(self);
+            exec_roots.slot(0).* = Value.obj(o);
+            exec_roots.slot(1).* = try self.toStringValue(arg0(args));
+            const src = exec_roots.slot(1).*;
             // The regex engine scans `input` as WTF-8, so a flat-latin1 subject
             // cell must be re-encoded (not read as its raw 1-byte-per-unit image).
             const tmp_alloc = gc_mod.temporaryAllocator(self.arena);
@@ -15601,8 +15573,9 @@ pub const Interpreter = struct {
             const ascii = src.isString() and src.strIsAscii();
             // RegExpBuiltinExec always reads/coerces `lastIndex`; it only uses it
             // as the search start for global/sticky regexps.
-            const li = toLen(try self.toNumberV(try self.getProperty(Value.obj(o), "lastIndex")));
-            const flags = o.regexFlags();
+            const li = toLen(try self.toNumberV(try self.getProperty(exec_roots.slot(0).*, "lastIndex")));
+            const re_obj = exec_roots.slot(0).*.asObj();
+            const flags = re_obj.regexFlags();
             const global = std.mem.indexOfScalar(u8, flags, 'g') != null;
             const sticky = std.mem.indexOfScalar(u8, flags, 'y') != null;
             const unicode = std.mem.indexOfScalar(u8, flags, 'u') != null or std.mem.indexOfScalar(u8, flags, 'v') != null;
@@ -15611,11 +15584,11 @@ pub const Interpreter = struct {
             const search_input = if (ascii) input else try self.regexpSearchInput(input, unicode);
             const start_units = if (global or sticky) li else 0;
             if (start_units > utf16LenOfStringA(input, ascii)) {
-                if (global or sticky) try self.setRegExpLastIndex(o, 0);
+                if (global or sticky) try self.setRegExpLastIndex(exec_roots.slot(0).*.asObj(), 0);
                 return Value.nul();
             }
             const start = byteOffsetForUtf16IndexA(search_input, start_units, ascii);
-            var program = try self.compileRegex(o);
+            var program = try self.compileRegex(exec_roots.slot(0).*.asObj());
             defer program.release();
             const re = program.program();
             const found = try self.regexFindFrom(&program, search_input, start);
@@ -15625,29 +15598,36 @@ pub const Interpreter = struct {
                 const m = owned_match.value;
                 // Sticky matches must begin exactly at lastIndex.
                 if (sticky and m.start != start) {
-                    try self.setRegExpLastIndex(o, 0);
+                    try self.setRegExpLastIndex(exec_roots.slot(0).*.asObj(), 0);
                     return Value.nul();
                 }
                 const mstart = m.start;
                 const mend = m.end;
-                if (global or sticky) try self.setRegExpLastIndex(o, @floatFromInt(utf16IndexForByteOffsetA(search_input, mend, ascii)));
+                if (global or sticky) try self.setRegExpLastIndex(exec_roots.slot(0).*.asObj(), @floatFromInt(utf16IndexForByteOffsetA(search_input, mend, ascii)));
                 // Borrowed legacy slices + reuse of the source string cell avoid an
                 // O(n) input/context copy per call, so exec-in-a-loop stays O(n)
                 // (search_input is arena/cell lifetime — same as the fast path).
-                try recordRegexpLegacyBorrowed(self, subject[0], search_input, m);
-                const arr = try self.newArray();
-                try arr.asObj().appendElement(self.arena, try self.stringValueFromSearchSpan(input, search_input, mstart, mend, null));
-                for (0..m.captures.len) |i| try arr.asObj().appendElement(self.arena, try self.captureValSpan(m, i, input, search_input, null));
-                try self.setProp(arr.asObj(), "index", Value.num(@floatFromInt(utf16IndexForByteOffsetA(search_input, mstart, ascii))));
-                try self.setProp(arr.asObj(), "input", subject[0]);
+                try recordRegexpLegacyBorrowed(self, exec_roots.slot(1).*, search_input, m);
+                exec_roots.slot(2).* = try self.newArray();
+                exec_roots.slot(3).* = try self.stringValueFromSearchSpan(input, search_input, mstart, mend, null);
+                try exec_roots.slot(2).*.asObj().appendElement(self.arena, exec_roots.slot(3).*);
+                for (0..m.captures.len) |i| {
+                    exec_roots.slot(3).* = try self.captureValSpan(m, i, input, search_input, null);
+                    try exec_roots.slot(2).*.asObj().appendElement(self.arena, exec_roots.slot(3).*);
+                }
+                try self.setProp(exec_roots.slot(2).*.asObj(), "index", Value.num(@floatFromInt(utf16IndexForByteOffsetA(search_input, mstart, ascii))));
+                try self.setProp(exec_roots.slot(2).*.asObj(), "input", exec_roots.slot(1).*);
                 const groups = try self.regexGroupsSpan(re, m, input, search_input, null);
-                try self.setProp(arr.asObj(), "groups", if (groups) |g| Value.obj(g) else Value.undef());
+                exec_roots.slot(3).* = if (groups) |g| Value.obj(g) else Value.undef();
+                try self.setProp(exec_roots.slot(2).*.asObj(), "groups", exec_roots.slot(3).*);
                 // The `d` (hasIndices) flag adds a parallel match-indices array.
-                if (std.mem.indexOfScalar(u8, flags, 'd') != null)
-                    try self.setProp(arr.asObj(), "indices", Value.obj(try self.makeIndicesArray(re, m, search_input, 0, null)));
-                return arr;
+                if (std.mem.indexOfScalar(u8, flags, 'd') != null) {
+                    exec_roots.slot(3).* = Value.obj(try self.makeIndicesArray(re, m, search_input, 0, null));
+                    try self.setProp(exec_roots.slot(2).*.asObj(), "indices", exec_roots.slot(3).*);
+                }
+                return exec_roots.slot(2).*;
             }
-            if (global or sticky) try self.setRegExpLastIndex(o, 0);
+            if (global or sticky) try self.setRegExpLastIndex(exec_roots.slot(0).*.asObj(), 0);
             return Value.nul();
         }
         if (eq(name, "toString")) {
@@ -16764,100 +16744,104 @@ pub const Interpreter = struct {
 
     fn regexpMatch(self: *Interpreter, rx: Value, s: []const u8) EvalError!Value {
         if (!isRegExpObjectValue(rx)) return self.throwError("TypeError", "RegExp.prototype.@@match requires that |this| be an Object");
-        var flags_root: OperandFrame(1) = .{};
-        flags_root.enter(self);
-        defer flags_root.leave(self);
-        const flags = try regexpFlagsOf(self, rx, flags_root.slot(0));
+        var roots: OperandFrame(5) = .{};
+        roots.enter(self);
+        defer roots.leave(self);
+        roots.slot(0).* = rx;
+        const flags = try regexpFlagsOf(self, roots.slot(0).*, roots.slot(1));
         const global = std.mem.indexOfScalar(u8, flags, 'g') != null;
-        if (!global) return try self.regexpExecGeneric(rx, s);
+        if (!global) return try self.regexpExecGeneric(roots.slot(0).*, s);
         const full_unicode = std.mem.indexOfScalar(u8, flags, 'u') != null or std.mem.indexOfScalar(u8, flags, 'v') != null;
 
         // Fast path for a plain built-in RegExp: precompute the search input and
         // its length ONCE and share a conversion cursor, so the whole scan is O(n)
         // instead of O(n^2) (each RegExpExec otherwise re-scans/re-allocates).
-        const fast = self.regexpHasBuiltinExec(rx);
+        const fast = self.regexpHasBuiltinExec(roots.slot(0).*);
         const search_input = if (fast) try self.regexpSearchInput(s, full_unicode) else "";
-        const input_value = if (fast) try Value.strAlloc(self.arena, s) else Value.undef();
-        const legacy_input = if (fast) (if (input_value.strIsFlatLatin1()) s else input_value.asStr()) else "";
-        const input_ascii = fast and input_value.strIsAscii();
+        const exec_input = try Value.strAlloc(self.arena, s);
+        const exec_input_root = try self.pushTempRoot(exec_input);
+        defer self.restoreTempRoots(exec_input_root);
+        const input_ascii = fast and self.tempRoot(exec_input_root, exec_input).strIsAscii();
         const input_u16 = if (fast) utf16LenOfStringA(s, input_ascii) else 0;
         var cursor: RxCursor = .{ .ascii = input_ascii };
         var input_cursor: RxCursor = .{ .ascii = input_ascii };
-        // The generic path (a user `exec`) gets one string value for every call.
-        const exec_input = if (fast) input_value else try Value.strAlloc(self.arena, s);
-        const exec_input_root = try self.pushTempRoot(exec_input);
-        defer self.restoreTempRoots(exec_input_root);
 
-        try self.setRegExpLikeLastIndex(rx, 0);
-        const arr = try self.newArray();
+        try self.setRegExpLikeLastIndex(roots.slot(0).*, 0);
+        roots.slot(2).* = try self.newArray();
         while (true) {
+            const cur_input = self.tempRoot(exec_input_root, exec_input);
+            const legacy_input = if (fast) (if (cur_input.strIsFlatLatin1()) s else cur_input.asStr()) else "";
             const result = if (fast)
-                try self.regexBuiltinExecWith(rx.asObj(), s, input_value, legacy_input, search_input, flags, input_u16, &cursor, &input_cursor)
+                try self.regexBuiltinExecWith(roots.slot(0).*.asObj(), s, cur_input, legacy_input, search_input, flags, input_u16, &cursor, &input_cursor)
             else
-                try self.regexpExecGenericValue(rx, self.tempRoot(exec_input_root, exec_input));
-            if (result.isNull()) return if (arr.asObj().elementsLen() == 0) Value.nul() else arr;
+                try self.regexpExecGenericValue(roots.slot(0).*, cur_input);
+            if (result.isNull()) return if (roots.slot(2).*.asObj().elementsLen() == 0) Value.nul() else roots.slot(2).*;
+            roots.slot(3).* = result;
 
-            const match_v = try self.getProperty(result, "0");
+            const match_v = try self.getProperty(roots.slot(3).*, "0");
             var match_s_root: OperandFrame(1) = .{};
             match_s_root.enter(self);
             defer match_s_root.leave(self);
             const match_s = try self.toStringWtf8Rooted(match_v, match_s_root.slot(0));
-            try arr.asObj().appendElement(self.arena, try Value.strAlloc(self.arena, match_s));
+            roots.slot(4).* = try Value.strAlloc(self.arena, match_s);
+            try roots.slot(2).*.asObj().appendElement(self.arena, roots.slot(4).*);
 
             if (match_s.len == 0) {
-                const li = toLen(try self.toNumberV(try self.getProperty(rx, "lastIndex")));
-                try self.setRegExpLikeLastIndex(rx, @floatFromInt(advanceStringIndex(s, li, full_unicode)));
+                const li = toLen(try self.toNumberV(try self.getProperty(roots.slot(0).*, "lastIndex")));
+                try self.setRegExpLikeLastIndex(roots.slot(0).*, @floatFromInt(advanceStringIndex(s, li, full_unicode)));
             }
         }
     }
 
     fn regexpSearch(self: *Interpreter, rx: Value, s: []const u8) EvalError!Value {
         if (!isRegExpObjectValue(rx)) return self.throwError("TypeError", "RegExp.prototype.@@search requires that |this| be an Object");
-        const previous_last_index = try self.getProperty(rx, "lastIndex");
-        if (!regexpSameValue(previous_last_index, Value.num(0))) try self.setRegExpLikeLastIndex(rx, 0);
-        const result = try self.regexpExecGeneric(rx, s);
-        const current_last_index = try self.getProperty(rx, "lastIndex");
-        if (!regexpSameValue(current_last_index, previous_last_index)) try self.setRegExpLikeLastIndexValue(rx, previous_last_index);
-        if (result.isNull()) return Value.num(-1);
-        const index = try self.toNumberV(try self.getProperty(result, "index"));
-        return Value.num(@floatFromInt(toLen(index)));
+        var roots: OperandFrame(3) = .{};
+        roots.enter(self);
+        defer roots.leave(self);
+        roots.slot(0).* = rx;
+        roots.slot(1).* = try self.getProperty(roots.slot(0).*, "lastIndex");
+        if (!regexpSameValue(roots.slot(1).*, Value.num(0))) try self.setRegExpLikeLastIndex(roots.slot(0).*, 0);
+        roots.slot(2).* = try self.regexpExecGeneric(roots.slot(0).*, s);
+        const current_last_index = try self.getProperty(roots.slot(0).*, "lastIndex");
+        if (!regexpSameValue(current_last_index, roots.slot(1).*)) try self.setRegExpLikeLastIndexValue(roots.slot(0).*, roots.slot(1).*);
+        if (roots.slot(2).*.isNull()) return Value.num(-1);
+        // ECMA-262 22.2.6.11 step 9: return Get(result, "index") verbatim.
+        return try self.getProperty(roots.slot(2).*, "index");
     }
 
     fn regexpReplace(self: *Interpreter, rx: Value, s: []const u8, replace_value: Value) EvalError!Value {
         if (!isRegExpObjectValue(rx)) return self.throwError("TypeError", "RegExp.prototype.@@replace requires that |this| be an Object");
-        // Owners of: the replacement template, the match, a replacer result;
-        // then the match's `groups` value.
-        var replace_roots_buf = [_]Value{ Value.undef(), Value.undef(), Value.undef(), Value.undef() };
+        // Owners of: [0] replacement template, [1] match, [2] replacer result,
+        // [3] match `groups`, [4] rx, [5] replace_value.
+        var replace_roots_buf = [_]Value{ Value.undef(), Value.undef(), Value.undef(), Value.undef(), rx, replace_value };
         var replace_roots = OperandRoots{ .values = &replace_roots_buf, .previous = self.gc_operand_roots };
         self.gc_operand_roots = &replace_roots;
         defer self.gc_operand_roots = replace_roots.previous;
-        const functional_replace = replace_value.isCallable();
-        const replace_string = if (functional_replace) "" else try self.toStringWtf8Rooted(replace_value, &replace_roots_buf[0]);
+        const functional_replace = replace_roots_buf[5].isCallable();
+        const replace_string = if (functional_replace) "" else try self.toStringWtf8Rooted(replace_roots_buf[5], &replace_roots_buf[0]);
         var flags_root: OperandFrame(1) = .{};
         flags_root.enter(self);
         defer flags_root.leave(self);
-        const flags = try regexpFlagsOf(self, rx, flags_root.slot(0));
+        const flags = try regexpFlagsOf(self, replace_roots_buf[4], flags_root.slot(0));
         const global = std.mem.indexOfScalar(u8, flags, 'g') != null;
         const full_unicode = global and (std.mem.indexOfScalar(u8, flags, 'u') != null or std.mem.indexOfScalar(u8, flags, 'v') != null);
 
-        if (global) try self.setRegExpLikeLastIndex(rx, 0);
+        if (global) try self.setRegExpLikeLastIndex(replace_roots_buf[4], 0);
 
         // Fast path for a plain built-in RegExp: hoist the per-exec O(n) setup out
         // of the match-collection loop (see regexBuiltinExecWith), so it is O(n).
-        const fast = self.regexpHasBuiltinExec(rx);
+        const fast = self.regexpHasBuiltinExec(replace_roots_buf[4]);
         const unicode = std.mem.indexOfScalar(u8, flags, 'u') != null or std.mem.indexOfScalar(u8, flags, 'v') != null;
         const search_input = if (fast) try self.regexpSearchInput(s, unicode) else "";
-        const input_value = if (fast) try Value.strAlloc(self.arena, s) else Value.undef();
-        const legacy_input = if (fast) (if (input_value.strIsFlatLatin1()) s else input_value.asStr()) else "";
-        const input_ascii = fast and input_value.strIsAscii();
+        // One string value serves every generic exec and every replacer call's
+        // `string` argument (#971).
+        const exec_input = try Value.strAlloc(self.arena, s);
+        const exec_input_root = try self.pushTempRoot(exec_input);
+        defer self.restoreTempRoots(exec_input_root);
+        const input_ascii = fast and self.tempRoot(exec_input_root, exec_input).strIsAscii();
         const input_u16 = if (fast) utf16LenOfStringA(s, input_ascii) else 0;
         var cursor: RxCursor = .{ .ascii = input_ascii };
         var input_cursor: RxCursor = .{ .ascii = input_ascii };
-        // One string value serves every generic exec and every replacer call's
-        // `string` argument (#971).
-        const exec_input = if (fast) input_value else try Value.strAlloc(self.arena, s);
-        const exec_input_root = try self.pushTempRoot(exec_input);
-        defer self.restoreTempRoots(exec_input_root);
 
         // The exec results and each replacer call's arguments are collected
         // across steps that allocate and run user code (a generic `exec`, the
@@ -16870,18 +16854,20 @@ pub const Interpreter = struct {
         defer results.retire();
         while (true) {
             try results.reserve(1);
+            const cur_input = self.tempRoot(exec_input_root, exec_input);
+            const legacy_input = if (fast) (if (cur_input.strIsFlatLatin1()) s else cur_input.asStr()) else "";
             const result = if (fast)
-                try self.regexBuiltinExecWith(rx.asObj(), s, input_value, legacy_input, search_input, flags, input_u16, &cursor, &input_cursor)
+                try self.regexBuiltinExecWith(replace_roots_buf[4].asObj(), s, cur_input, legacy_input, search_input, flags, input_u16, &cursor, &input_cursor)
             else
-                try self.regexpExecGenericValue(rx, self.tempRoot(exec_input_root, exec_input));
+                try self.regexpExecGenericValue(replace_roots_buf[4], cur_input);
             if (result.isNull()) break;
             results.push(result);
             if (!global) break;
 
             const match = try self.toStringWtf8Rooted(try self.getProperty(results.last(), "0"), &replace_roots_buf[1]);
             if (match.len == 0) {
-                const li = toArrayLikeLen(try self.toNumberV(try self.getProperty(rx, "lastIndex")));
-                try self.setRegExpLikeLastIndex(rx, @floatFromInt(advanceStringIndex(s, li, full_unicode)));
+                const li = toArrayLikeLen(try self.toNumberV(try self.getProperty(replace_roots_buf[4], "lastIndex")));
+                try self.setRegExpLikeLastIndex(replace_roots_buf[4], @floatFromInt(advanceStringIndex(s, li, full_unicode)));
             }
         }
 
@@ -16925,7 +16911,7 @@ pub const Interpreter = struct {
                 call_args.push(Value.num(@floatFromInt(position)));
                 call_args.push(self.tempRoot(exec_input_root, exec_input));
                 if (!replace_roots_buf[3].isUndefined()) call_args.push(replace_roots_buf[3]);
-                replacement = try self.toStringWtf8Rooted(try self.callValue(replace_value, call_args.items()), &replace_roots_buf[2]);
+                replacement = try self.toStringWtf8Rooted(try self.callValue(replace_roots_buf[5], call_args.items()), &replace_roots_buf[2]);
             } else {
                 if (!replace_roots_buf[3].isUndefined())
                     replace_roots_buf[3] = Value.obj(try self.toObject(replace_roots_buf[3]));
@@ -16937,7 +16923,10 @@ pub const Interpreter = struct {
             if (position >= accumulated) {
                 try appendUtf16SliceFrom(&out, scratch, s, &out_cursor, accumulated, position);
                 try self.appendStringSlice(&out, scratch, replacement);
-                accumulated = @min(position + utf16LenOfString(matched), string_len);
+                // ECMA-262 22.2.6.10 step 14.n: nextSourcePosition is unclamped
+                // `position + matchedLength` (so a custom exec match extending
+                // past `string_len` suppresses subsequent matches at `string_len`).
+                accumulated = std.math.add(usize, position, utf16LenOfString(matched)) catch std.math.maxInt(usize);
             }
         }
         try appendUtf16SliceFrom(&out, scratch, s, &out_cursor, accumulated, string_len);
@@ -17012,7 +17001,10 @@ pub const Interpreter = struct {
         array: Value,
 
         fn append(self: RootedArray, item: Value) EvalError!void {
-            try self.value().asObj().appendElement(self.interpreter.arena, item);
+            const it = self.interpreter;
+            const item_root = try it.pushTempRoot(item);
+            defer it.restoreTempRoots(item_root);
+            try self.value().asObj().appendElement(it.arena, it.tempRoot(item_root, item));
         }
 
         fn len(self: RootedArray) usize {
@@ -17055,17 +17047,23 @@ pub const Interpreter = struct {
 
     fn regexpSplit(self: *Interpreter, rx: Value, s: []const u8, limit_value: Value) EvalError!Value {
         if (!isRegExpObjectValue(rx)) return self.throwError("TypeError", "RegExp.prototype.@@split requires that |this| be an Object");
+        var roots: OperandFrame(5) = .{};
+        roots.enter(self);
+        defer roots.leave(self);
+        roots.slot(0).* = rx;
+        roots.slot(1).* = limit_value;
+
         const result = try self.newArray();
         const result_root = try self.pushTempRoot(result);
         defer self.restoreTempRoots(result_root);
         const out = RootedArray{ .interpreter = self, .root = result_root, .array = result };
 
         const default_ctor = self.env.get("RegExp") orelse Value.undef();
-        const ctor = try self.speciesConstructor(rx, default_ctor, Interpreter.bad_species_this);
+        roots.slot(2).* = try self.speciesConstructor(roots.slot(0).*, default_ctor, Interpreter.bad_species_this);
         var flags_root: OperandFrame(1) = .{};
         flags_root.enter(self);
         defer flags_root.leave(self);
-        const flags = try regexpFlagsOf(self, rx, flags_root.slot(0));
+        const flags = try regexpFlagsOf(self, roots.slot(0).*, flags_root.slot(0));
         const full_unicode = std.mem.indexOfScalar(u8, flags, 'u') != null or std.mem.indexOfScalar(u8, flags, 'v') != null;
         const scratch = gc_mod.temporaryAllocator(self.arena);
         var flags_stack: [16]u8 = undefined;
@@ -17082,46 +17080,48 @@ pub const Interpreter = struct {
             owned_splitter_flags = dup;
             break :blk dup;
         };
-        const splitter = try self.construct(ctor, &.{ rx, try Value.strAlloc(self.arena, splitter_flags) });
-        const lim: usize = if (limit_value.isUndefined()) std.math.maxInt(u32) else value.Value.uint32FromF64(try self.toNumberV(limit_value));
+        roots.slot(4).* = try Value.strAlloc(self.arena, splitter_flags);
+        roots.slot(3).* = try self.construct(roots.slot(2).*, &.{ roots.slot(0).*, roots.slot(4).* });
+        const lim: usize = if (roots.slot(1).*.isUndefined()) std.math.maxInt(u32) else value.Value.uint32FromF64(try self.toNumberV(roots.slot(1).*));
         if (lim == 0) return out.value();
 
         const size = utf16LenOfString(s);
         if (size == 0) {
-            const z = try self.regexpExecGeneric(splitter, s);
+            const z = try self.regexpExecGeneric(roots.slot(3).*, s);
             if (z.isNull()) try out.append(try Value.strAlloc(self.arena, s));
             return out.value();
         }
 
         // Fast path for a plain built-in splitter: precompute once, share cursors
         // (one for exec conversions, one for the output segment slices) → O(n).
-        const fast = self.regexpHasBuiltinExec(splitter);
+        const fast = self.regexpHasBuiltinExec(roots.slot(3).*);
         const search_input = if (fast) try self.regexpSearchInput(s, full_unicode) else "";
-        const input_value = if (fast) try Value.strAlloc(self.arena, s) else Value.undef();
-        const legacy_input = if (fast) (if (input_value.strIsFlatLatin1()) s else input_value.asStr()) else "";
-        const input_ascii = fast and input_value.strIsAscii();
+        const exec_input = try Value.strAlloc(self.arena, s);
+        const exec_input_root = try self.pushTempRoot(exec_input);
+        defer self.restoreTempRoots(exec_input_root);
+        const input_ascii = fast and self.tempRoot(exec_input_root, exec_input).strIsAscii();
         const input_u16 = if (fast) size else 0;
         var exec_cursor: RxCursor = .{ .ascii = input_ascii };
         var input_cursor: RxCursor = .{ .ascii = input_ascii };
         var seg_cursor: RxCursor = .{ .ascii = input_ascii };
-        const exec_input = if (fast) input_value else try Value.strAlloc(self.arena, s);
-        const exec_input_root = try self.pushTempRoot(exec_input);
-        defer self.restoreTempRoots(exec_input_root);
 
         var p: usize = 0;
         var q: usize = 0;
         while (q < size) {
-            try self.setRegExpLikeLastIndex(splitter, @floatFromInt(q));
+            try self.setRegExpLikeLastIndex(roots.slot(3).*, @floatFromInt(q));
+            const cur_input = self.tempRoot(exec_input_root, exec_input);
+            const legacy_input = if (fast) (if (cur_input.strIsFlatLatin1()) s else cur_input.asStr()) else "";
             const z = if (fast)
-                try self.regexBuiltinExecWith(splitter.asObj(), s, input_value, legacy_input, search_input, splitter_flags, input_u16, &exec_cursor, &input_cursor)
+                try self.regexBuiltinExecWith(roots.slot(3).*.asObj(), s, cur_input, legacy_input, search_input, splitter_flags, input_u16, &exec_cursor, &input_cursor)
             else
-                try self.regexpExecGenericValue(splitter, self.tempRoot(exec_input_root, exec_input));
+                try self.regexpExecGenericValue(roots.slot(3).*, cur_input);
             if (z.isNull()) {
                 q = advanceStringIndex(s, q, full_unicode);
                 continue;
             }
+            roots.slot(4).* = z;
 
-            const e = @min(toLen(try self.toNumberV(try self.getProperty(splitter, "lastIndex"))), size);
+            const e = @min(toLen(try self.toNumberV(try self.getProperty(roots.slot(3).*, "lastIndex"))), size);
             if (e == p) {
                 q = advanceStringIndex(s, q, full_unicode);
                 continue;
@@ -17130,12 +17130,12 @@ pub const Interpreter = struct {
             try self.appendSplitSegment(out, s, &seg_cursor, p, q);
             if (out.len() >= lim) return out.value();
 
-            const length = toLen(try self.toNumberV(try self.getProperty(z, "length")));
+            const length = toLen(try self.toNumberV(try self.getProperty(roots.slot(4).*, "length")));
             var i: usize = 1;
             while (i < length) : (i += 1) {
                 var key_buf: [24]u8 = undefined;
                 const key = std.fmt.bufPrint(&key_buf, "{d}", .{i}) catch unreachable;
-                try out.append(try self.getProperty(z, key));
+                try out.append(try self.getProperty(roots.slot(4).*, key));
                 if (out.len() >= lim) return out.value();
             }
 
@@ -17321,19 +17321,36 @@ pub const Interpreter = struct {
         const fields = [_]f64{ y, mo, d, h, mi, s, ms };
         var ok = true;
         for (fields) |f| {
-            if (!std.math.isFinite(f) or @abs(f) > 1e9) ok = false;
+            if (!std.math.isFinite(f)) ok = false;
         }
         if (ok) {
-            var yi: i64 = @intFromFloat(@trunc(y));
-            var moi: i64 = @intFromFloat(@trunc(mo));
-            yi += @divFloor(moi, 12);
-            moi = @mod(moi, 12);
-            const days = daysFromCivil(yi, moi + 1, @intFromFloat(@trunc(d)));
-            const tod = @as(i64, @intFromFloat(@trunc(h))) * 3600000 + @as(i64, @intFromFloat(@trunc(mi))) * 60000 +
-                @as(i64, @intFromFloat(@trunc(s))) * 1000 + @as(i64, @intFromFloat(@trunc(ms)));
-            tf = @as(f64, @floatFromInt(days)) * @as(f64, @floatFromInt(ms_per_day)) + @as(f64, @floatFromInt(tod));
-            if (local) tf = try self.dateUtcFromLocal(tf);
-            tf = dateTimeClip(tf);
+            // Compute MakeDay / MakeTime / MakeDate in f64 (ECMA-262 21.4.1.12-14)
+            // so valid large component deltas like `setUTCMilliseconds(2e9)` are
+            // accepted and only clipped by TimeClip at the end.
+            const y_t = @trunc(y);
+            const mo_t = @trunc(mo);
+            const d_t = @trunc(d);
+            const h_t = @trunc(h);
+            const mi_t = @trunc(mi);
+            const s_t = @trunc(s);
+            const ms_t = @trunc(ms);
+            const ym = y_t + @floor(mo_t / 12.0);
+            if (std.math.isFinite(ym) and @abs(ym) <= 1e12) {
+                var mn_f = @mod(mo_t, 12.0);
+                if (mn_f < 0) mn_f += 12.0;
+                const yi: i64 = @intFromFloat(ym);
+                const moi: i64 = @intFromFloat(mn_f);
+                const month_start: f64 = @floatFromInt(daysFromCivil(yi, moi + 1, 1));
+                const day_f = month_start + (d_t - 1.0);
+                const time_f = ((h_t * 3_600_000.0 + mi_t * 60_000.0) + s_t * 1_000.0) + ms_t;
+                tf = day_f * @as(f64, @floatFromInt(ms_per_day)) + time_f;
+                if (std.math.isFinite(tf)) {
+                    if (local) tf = try self.dateUtcFromLocal(tf);
+                    tf = dateTimeClip(tf);
+                } else {
+                    tf = nan;
+                }
+            }
         }
         o.setDateMs(tf);
         return Value.num(tf);
@@ -17368,9 +17385,13 @@ pub const Interpreter = struct {
             return try intlDateTimeFormatFn(@ptrCast(self), self.tempRoot(dtf_root, dtf), &.{Value.num(t)});
         }
         if (eq(name, "setTime")) {
-            var nt = try self.toNumberV(arg0(args));
-            if (@abs(nt) > 8.64e15) nt = nan;
-            o.setDateMs(nt);
+            var obj_root: OperandFrame(1) = .{};
+            obj_root.enter(self);
+            defer obj_root.leave(self);
+            obj_root.slot(0).* = Value.obj(o);
+            // ECMA-262 21.4.4.27: TimeClip truncates fractional ms and normalizes -0 to +0.
+            const nt = dateTimeClip(try self.toNumberV(arg0(args)));
+            obj_root.slot(0).*.asObj().setDateMs(nt);
             return Value.num(nt);
         }
 
@@ -17380,6 +17401,12 @@ pub const Interpreter = struct {
             const sy = eq(name, "setYear"); // Annex B B.2.4.2 (revives like setFullYear)
             const setter_arity: usize = if (fy) 3 else if (sy) 1 else if (eq(name, "setMonth") or eq(name, "setUTCMonth")) 2 else if (eq(name, "setDate") or eq(name, "setUTCDate")) 1 else if (eq(name, "setHours") or eq(name, "setUTCHours")) 4 else if (eq(name, "setMinutes") or eq(name, "setUTCMinutes")) 3 else if (eq(name, "setSeconds") or eq(name, "setUTCSeconds")) 2 else if (eq(name, "setMilliseconds") or eq(name, "setUTCMilliseconds")) 1 else 0;
             if (setter_arity == 0) return null;
+            // Root receiver across argument coercions (arbitrary valueOf/toString
+            // callbacks can trigger moving GC).
+            var obj_root: OperandFrame(1) = .{};
+            obj_root.enter(self);
+            defer obj_root.leave(self);
+            obj_root.slot(0).* = Value.obj(o);
             // Each setter converts only the arguments named by its ECMA-262
             // algorithm. Extra arguments are unobservable. Keep the at-most-four
             // converted values in native storage: the DateValue was captured in
@@ -17390,6 +17417,7 @@ pub const Interpreter = struct {
             for (args[0..converted_len], 0..) |av, idx|
                 converted[idx] = Value.num(try self.toNumberV(av));
             const a = converted[0..converted_len];
+            const dst = obj_root.slot(0).*.asObj();
             // Non-fullyear setters on an invalid date stay invalid (arguments were
             // still coerced above); setFullYear revives it from a zero base.
             if (std.math.isNan(t) and !fy and !sy) return Value.num(nan);
@@ -17407,48 +17435,48 @@ pub const Interpreter = struct {
                 y = arg0(a).toNumber();
                 if (a.len > 1) mo = a[1].toNumber();
                 if (a.len > 2) d = a[2].toNumber();
-                return try self.dateCommit(o, y, mo, d, h, mi, s, ms, local);
+                return try self.dateCommit(dst, y, mo, d, h, mi, s, ms, local);
             }
             if (sy) {
                 const yv = arg0(a).toNumber();
                 if (std.math.isNan(yv)) {
-                    o.setDateMs(nan);
+                    dst.setDateMs(nan);
                     return Value.num(nan);
                 }
                 const yi = @trunc(yv);
                 y = if (yi >= 0 and yi <= 99) 1900 + yi else yv;
-                return try self.dateCommit(o, y, mo, d, h, mi, s, ms, local);
+                return try self.dateCommit(dst, y, mo, d, h, mi, s, ms, local);
             }
             if (eq(name, "setMonth") or eq(name, "setUTCMonth")) {
                 mo = arg0(a).toNumber();
                 if (a.len > 1) d = a[1].toNumber();
-                return try self.dateCommit(o, y, mo, d, h, mi, s, ms, local);
+                return try self.dateCommit(dst, y, mo, d, h, mi, s, ms, local);
             }
             if (eq(name, "setDate") or eq(name, "setUTCDate")) {
                 d = arg0(a).toNumber();
-                return try self.dateCommit(o, y, mo, d, h, mi, s, ms, local);
+                return try self.dateCommit(dst, y, mo, d, h, mi, s, ms, local);
             }
             if (eq(name, "setHours") or eq(name, "setUTCHours")) {
                 h = arg0(a).toNumber();
                 if (a.len > 1) mi = a[1].toNumber();
                 if (a.len > 2) s = a[2].toNumber();
                 if (a.len > 3) ms = a[3].toNumber();
-                return try self.dateCommit(o, y, mo, d, h, mi, s, ms, local);
+                return try self.dateCommit(dst, y, mo, d, h, mi, s, ms, local);
             }
             if (eq(name, "setMinutes") or eq(name, "setUTCMinutes")) {
                 mi = arg0(a).toNumber();
                 if (a.len > 1) s = a[1].toNumber();
                 if (a.len > 2) ms = a[2].toNumber();
-                return try self.dateCommit(o, y, mo, d, h, mi, s, ms, local);
+                return try self.dateCommit(dst, y, mo, d, h, mi, s, ms, local);
             }
             if (eq(name, "setSeconds") or eq(name, "setUTCSeconds")) {
                 s = arg0(a).toNumber();
                 if (a.len > 1) ms = a[1].toNumber();
-                return try self.dateCommit(o, y, mo, d, h, mi, s, ms, local);
+                return try self.dateCommit(dst, y, mo, d, h, mi, s, ms, local);
             }
             if (eq(name, "setMilliseconds") or eq(name, "setUTCMilliseconds")) {
                 ms = arg0(a).toNumber();
-                return try self.dateCommit(o, y, mo, d, h, mi, s, ms, local);
+                return try self.dateCommit(dst, y, mo, d, h, mi, s, ms, local);
             }
         }
 
@@ -24524,46 +24552,10 @@ pub const Interpreter = struct {
             }
             // `limit` (ToUint32; absent -> effectively unbounded) is converted
             // before the separator's ToString, but `limit === 0` is checked after.
+            // ECMA-262 22.1.3.24: if GetMethod(separator, @@split) was nullish
+            // (handled before entering stringMethod), separator is converted
+            // via ToString and matched as a plain string.
             const lim: usize = if (args.len > 1 and !args[1].isUndefined()) value.Value.uint32FromF64(try self.toNumberV(args[1])) else std.math.maxInt(u32);
-            // Regex separator: split on each match, inserting capture groups, per
-            // the String.prototype.split(@@split) algorithm.
-            if (args[0].isObject() and args[0].asObj().behavior.is_regex) {
-                var program = try self.compileRegex(args[0].asObj());
-                defer program.release();
-                if (lim == 0) return out.value();
-                if (s.len == 0) {
-                    // Empty input: [""] unless the pattern matches the empty string.
-                    if (program.find(s) catch null) |match| {
-                        var owned_match = match;
-                        defer owned_match.deinit();
-                    } else try out.append(try Value.strAlloc(self.arena, s));
-                    return out.value();
-                }
-                var p: usize = 0; // end of the previous piece
-                var q: usize = 0; // scan cursor
-                while (q < s.len) {
-                    const match = program.find(s[q..]) catch null orelse break;
-                    var owned_match = match;
-                    defer owned_match.deinit();
-                    const m = owned_match.value;
-                    const m_start = q + m.start;
-                    const m_end = q + m.end;
-                    if (m_end == p) { // empty match flush against the last split — skip
-                        q = m_start + 1;
-                        continue;
-                    }
-                    try out.append(try Value.strAlloc(self.arena, s[p..m_start]));
-                    if (out.len() >= lim) return out.value();
-                    for (0..m.captures.len) |ci| {
-                        try out.append(try self.captureVal(m, ci));
-                        if (out.len() >= lim) return out.value();
-                    }
-                    p = m_end;
-                    q = if (m_end > m_start) m_end else m_end + 1;
-                }
-                try out.append(try Value.strAlloc(self.arena, s[p..]));
-                return out.value();
-            }
             var sep_slot = [_]Value{Value.undef()};
             var sep_roots = OperandRoots{ .values = &sep_slot, .previous = self.gc_operand_roots };
             self.gc_operand_roots = &sep_roots;
@@ -24762,51 +24754,9 @@ pub const Interpreter = struct {
             var buf: std.ArrayListUnmanaged(u8) = .empty;
             errdefer buf.deinit(out_alloc);
 
-            // Regex pattern: replace each match (all matches when global/replaceAll),
-            // expanding `$` substitutions or invoking a function replacer.
-            if (!all and arg0(args).isObject() and arg0(args).asObj().behavior.is_regex) {
-                const ro = arg0(args).asObj();
-                const g = all or std.mem.indexOfScalar(u8, ro.regexFlags(), 'g') != null;
-                var program = try self.compileRegex(ro);
-                defer program.release();
-                const re = program.program();
-                const template: []const u8 = if (is_func) "" else try self.toStringWtf8Rooted(repl_val, &str_repl_roots_buf[0]);
-                var last: usize = 0; // end of the last copied region
-                var search: usize = 0; // absolute scan cursor
-                var call_args: std.ArrayListUnmanaged(Value) = .empty;
-                defer call_args.deinit(out_alloc);
-                while (search <= s.len) {
-                    const match = program.find(s[search..]) catch null orelse break;
-                    var owned_match = match;
-                    defer owned_match.deinit();
-                    const m = owned_match.value;
-                    const mstart = search + m.start;
-                    const mend = search + m.end;
-                    try buf.appendSlice(out_alloc, s[last..mstart]);
-                    if (is_func) {
-                        call_args.clearRetainingCapacity();
-                        try call_args.append(out_alloc, try Value.strAlloc(self.arena, m.slice));
-                        for (0..m.captures.len) |i| try call_args.append(out_alloc, try self.captureVal(m, i));
-                        try call_args.append(out_alloc, Value.num(@floatFromInt(mstart)));
-                        try call_args.append(out_alloc, try Value.strAlloc(self.arena, s));
-                        const r = try self.callValue(repl_val, call_args.items);
-                        var text_root: OperandFrame(1) = .{};
-                        text_root.enter(self);
-                        defer text_root.leave(self);
-                        try buf.appendSlice(out_alloc, try self.toStringWtf8Rooted(r, text_root.slot(0)));
-                    } else {
-                        const groups = try self.regexGroups(re, m);
-                        try self.getSubstitution(&buf, out_alloc, template, m.slice, s, mstart, m.captures, groups);
-                    }
-                    last = mend;
-                    search = if (mend > mstart) mend else mend + 1; // step past an empty match
-                    if (!g) break;
-                }
-                try buf.appendSlice(out_alloc, s[last..]);
-                return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
-            }
-
-            // String pattern: replace the first occurrence (or all for replaceAll).
+            // ECMA-262 22.1.3.19: if GetMethod(searchValue, @@replace) was nullish
+            // (handled before entering stringMethod), searchValue is converted
+            // via ToString and matched as a plain string (even if it is a RegExp).
             var arg_scratch = self.stringScratch();
             defer arg_scratch.deinit();
             const arg_alloc = arg_scratch.allocator();
@@ -25079,16 +25029,19 @@ pub const Interpreter = struct {
     /// `undefined`).
     fn regexGroups(self: *Interpreter, re: *regex.Regex, m: regex.Match) EvalError!?*value.Object {
         if (re.named_capture_list.len == 0) return null;
-        const o = (try self.newObject()).asObj();
-        o.setProtoAtomic(null); // RegExpBuiltinExec: the groups object is ObjectCreate(null)
+        var roots: OperandFrame(2) = .{};
+        roots.enter(self);
+        defer roots.leave(self);
+        roots.slot(0).* = try self.newObject();
+        roots.slot(0).*.asObj().setProtoAtomic(null); // RegExpBuiltinExec: the groups object is ObjectCreate(null)
         for (re.named_capture_list) |entry| {
-            const v: Value = if (re.getNamedCapture(&m, entry.name)) |capture|
+            roots.slot(1).* = if (re.getNamedCapture(&m, entry.name)) |capture|
                 try Value.strAlloc(self.arena, capture)
             else
                 Value.undef();
-            try self.setProp(o, entry.name, v);
+            try self.setProp(roots.slot(0).*.asObj(), entry.name, roots.slot(1).*);
         }
-        return o;
+        return roots.slot(0).*.asObj();
     }
 
     /// Like `captureVal`, but extract capture `i` from its search_input byte SPAN
@@ -25111,16 +25064,19 @@ pub const Interpreter = struct {
     /// named captures in a non-`u` match are correct rather than malformed.
     fn regexGroupsSpan(self: *Interpreter, re: *regex.Regex, m: regex.Match, input: []const u8, search_input: []const u8, origin: ?RxSpanOrigin) EvalError!?*value.Object {
         if (re.named_capture_list.len == 0) return null;
-        const o = (try self.newObject()).asObj();
-        o.setProtoAtomic(null); // RegExpBuiltinExec: the groups object is ObjectCreate(null)
+        var roots: OperandFrame(2) = .{};
+        roots.enter(self);
+        defer roots.leave(self);
+        roots.slot(0).* = try self.newObject();
+        roots.slot(0).*.asObj().setProtoAtomic(null); // RegExpBuiltinExec: the groups object is ObjectCreate(null)
         for (re.named_capture_list) |entry| {
-            const v: Value = if (namedCaptureSpan(re, m, entry.name)) |span|
+            roots.slot(1).* = if (namedCaptureSpan(re, m, entry.name)) |span|
                 try self.stringValueFromSearchSpan(input, search_input, span[0], span[1], origin)
             else
                 Value.undef();
-            try self.setProp(o, entry.name, v);
+            try self.setProp(roots.slot(0).*.asObj(), entry.name, roots.slot(1).*);
         }
-        return o;
+        return roots.slot(0).*.asObj();
     }
 
     fn namedCaptureSpan(re: *regex.Regex, m: regex.Match, name: []const u8) ?[2]usize {
@@ -25154,31 +25110,36 @@ pub const Interpreter = struct {
     /// if it did not participate), and `.groups` maps each named group likewise.
     /// `base` is the byte offset of the search window within the original input.
     fn makeIndicesArray(self: *Interpreter, re: *regex.Regex, m: regex.Match, input: []const u8, base: usize, origin: ?RxCursor) EvalError!*value.Object {
-        const idx = (try self.newArray()).asObj();
-        try idx.appendElement(self.arena, try self.searchSpanIndexPair(input, base + m.start, base + m.end, origin));
+        var roots: OperandFrame(3) = .{};
+        roots.enter(self);
+        defer roots.leave(self);
+        roots.slot(0).* = try self.newArray();
+        roots.slot(2).* = try self.searchSpanIndexPair(input, base + m.start, base + m.end, origin);
+        try roots.slot(0).*.asObj().appendElement(self.arena, roots.slot(2).*);
         for (0..m.captures.len) |i| {
             const present = i < m.captures_present.len and m.captures_present[i];
             if (present and i < m.capture_spans.len) {
-                try idx.appendElement(self.arena, try self.searchSpanIndexPair(input, base + m.capture_spans[i][0], base + m.capture_spans[i][1], origin));
+                roots.slot(2).* = try self.searchSpanIndexPair(input, base + m.capture_spans[i][0], base + m.capture_spans[i][1], origin);
+                try roots.slot(0).*.asObj().appendElement(self.arena, roots.slot(2).*);
             } else {
-                try idx.appendElement(self.arena, Value.undef());
+                try roots.slot(0).*.asObj().appendElement(self.arena, Value.undef());
             }
         }
         if (re.named_capture_list.len > 0) {
-            const g = (try self.newObject()).asObj();
-            g.setProtoAtomic(null); // MakeIndicesArray: groups is ObjectCreate(null)
+            roots.slot(1).* = try self.newObject();
+            roots.slot(1).*.asObj().setProtoAtomic(null); // MakeIndicesArray: groups is ObjectCreate(null)
             for (re.named_capture_list) |entry| {
-                const v: Value = if (namedCaptureSpan(re, m, entry.name)) |span|
+                roots.slot(2).* = if (namedCaptureSpan(re, m, entry.name)) |span|
                     try self.searchSpanIndexPair(input, base + span[0], base + span[1], origin)
                 else
                     Value.undef();
-                try self.setProp(g, entry.name, v);
+                try self.setProp(roots.slot(1).*.asObj(), entry.name, roots.slot(2).*);
             }
-            try self.setProp(idx, "groups", Value.obj(g));
+            try self.setProp(roots.slot(0).*.asObj(), "groups", roots.slot(1).*);
         } else {
-            try self.setProp(idx, "groups", Value.undef());
+            try self.setProp(roots.slot(0).*.asObj(), "groups", Value.undef());
         }
-        return idx;
+        return roots.slot(0).*.asObj();
     }
 
     /// GetSubstitution: append `template` to `buf`, expanding the `$` forms —
@@ -46058,15 +46019,14 @@ pub fn recordRegexpLegacyBorrowed(self: *Interpreter, subject: Value, input: []c
     const e = if (use_flat) wtf8OffsetToFlatLatin1(input, m.end) else @min(m.end, input.len);
     var groups: [9][]const u8 = .{ "", "", "", "", "", "", "", "", "" };
     var last_paren: []const u8 = "";
-    for (&groups, 0..) |*g, i| {
-        if (i >= m.captures.len) break;
+    for (0..m.captures.len) |i| {
         if (i < m.captures_present.len and !m.captures_present[i]) continue;
         const cap: []const u8 = if (i < m.capture_spans.len) span: {
             const lo = if (use_flat) wtf8OffsetToFlatLatin1(input, m.capture_spans[i][0]) else @min(m.capture_spans[i][0], input.len);
             const hi = if (use_flat) wtf8OffsetToFlatLatin1(input, m.capture_spans[i][1]) else @min(m.capture_spans[i][1], input.len);
             break :span if (lo < hi) raw[lo..hi] else "";
         } else try self.arena.dupe(u8, m.captures[i]);
-        g.* = cap;
+        if (i < groups.len) groups[i] = cap;
         if (cap.len > 0) last_paren = cap;
     }
     // Nothing above can fail after this point, so the statics change as one.
@@ -62030,127 +61990,42 @@ fn symbolProto(self: *Interpreter) ?*value.Object {
     return if (p.isObject()) p.asObj() else null;
 }
 
-/// `Date(...)` / `new Date(...)` → a Date object for the computed time.
-/// Parse an ECMA-262 Date Time String Format string to a time value (ms since
-/// epoch), or NaN. Handles YYYY[-MM[-DD]][THH:mm[:ss[.sss]]][Z|±HH:mm]; a
-/// date-only or zoneless date-time is interpreted as UTC (this engine has no
-/// local time zone).
-fn parseDateStringUTCScale(s_in: []const u8) f64 {
+/// Parse an ECMAScript date string in the process default zone. Date-only ISO
+/// strings denote UTC, while a date-time without a UTC designator or numeric
+/// offset denotes local time.
+pub fn parseDateString(s_in: []const u8) f64 {
     const nan = std.math.nan(f64);
     const s = std.mem.trim(u8, s_in, " \t\n\r\x0c\x0b");
     if (s.len == 0) return nan;
     if (s[0] < '0' or s[0] > '9') {
         if (s[0] != '+' and s[0] != '-') return dateParseLegacyUTC(s);
     }
-    if (dateParseW3CNoteUTC(s)) |v| return v;
-    var i: usize = 0;
-    const readN = struct {
-        fn f(str: []const u8, idx: *usize, count: usize) ?i64 {
-            if (idx.* + count > str.len) return null;
-            var v: i64 = 0;
-            for (str[idx.* .. idx.* + count]) |c| {
-                if (c < '0' or c > '9') return null;
-                v = v * 10 + (c - '0');
-            }
-            idx.* += count;
-            return v;
-        }
-    }.f;
-    var ysign: i64 = 1;
-    var ylen: usize = 4;
-    if (s[0] == '+') {
-        i += 1;
-        ylen = 6;
-    } else if (s[0] == '-') {
-        ysign = -1;
-        i += 1;
-        ylen = 6;
+    // 1. Strict ECMA-262 21.4.1.32 Date Time String Format via DateIsoCodec
+    //    (validates daysInMonth, hour-24 before offset & fractional digits,
+    //    offset bounds oh<=23/om<=59, and date-only vs time+tz).
+    if (intl_tz_cache.DateIsoCodec.parseIsoDateTime(s)) |iso| {
+        const wall: f64 = @floatFromInt(iso.epoch_ms);
+        if (!iso.is_local) return wall;
+        const local_ns = @as(i128, iso.epoch_ms) * 1_000_000;
+        const offset_ns = zdtActualOffsetForLocal(nowTimeZone(), local_ns);
+        return Interpreter.dateTimeClip(wall - @as(f64, @floatFromInt(offset_ns)) / 1_000_000.0);
     }
-    const yv = readN(s, &i, ylen) orelse return nan;
-    if (ysign < 0 and yv == 0) return nan;
-    const year = ysign * yv;
-    var month: i64 = 1;
-    var day: i64 = 1;
-    if (i < s.len and s[i] == '-') {
-        i += 1;
-        month = readN(s, &i, 2) orelse return nan;
-        if (i < s.len and s[i] == '-') {
-            i += 1;
-            day = readN(s, &i, 2) orelse return nan;
-        }
+    // 2. Browser-compatible W3C NOTE-datetime space-separated extension.
+    if (dateParseW3CNote(s)) |w3c| {
+        const wall: f64 = @floatFromInt(w3c.epoch_ms);
+        if (!w3c.is_local) return Interpreter.dateTimeClip(wall);
+        const local_ns = @as(i128, w3c.epoch_ms) * 1_000_000;
+        const offset_ns = zdtActualOffsetForLocal(nowTimeZone(), local_ns);
+        return Interpreter.dateTimeClip(wall - @as(f64, @floatFromInt(offset_ns)) / 1_000_000.0);
     }
-    var hour: i64 = 0;
-    var minute: i64 = 0;
-    var sec: i64 = 0;
-    var ms: i64 = 0;
-    if (i < s.len and (s[i] == 'T' or s[i] == 't')) {
-        i += 1;
-        hour = readN(s, &i, 2) orelse return nan;
-        if (i >= s.len or s[i] != ':') return nan;
-        i += 1;
-        minute = readN(s, &i, 2) orelse return nan;
-        if (minute > 59) return nan;
-        if (i < s.len and s[i] == ':') {
-            i += 1;
-            sec = readN(s, &i, 2) orelse return nan;
-            if (i < s.len and s[i] == '.') {
-                i += 1;
-                var fcount: usize = 0;
-                while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {
-                    if (fcount < 3) {
-                        ms = ms * 10 + (s[i] - '0');
-                        fcount += 1;
-                    }
-                }
-                if (fcount == 0) return nan;
-                while (fcount < 3) : (fcount += 1) ms *= 10;
-            }
-        }
-    }
-    if (i < s.len and (s[i] == 'Z' or s[i] == 'z')) {
-        i += 1;
-    } else if (i < s.len and (s[i] == '+' or s[i] == '-')) {
-        const osign: i64 = if (s[i] == '-') -1 else 1;
-        i += 1;
-        const oh = readN(s, &i, 2) orelse return nan;
-        if (i < s.len and s[i] == ':') i += 1;
-        const om = readN(s, &i, 2) orelse return nan;
-        minute -= osign * (oh * 60 + om);
-    }
-    if (i != s.len) return nan;
-    if (month < 1 or month > 12 or day < 1 or day > 31) return nan;
-    if (hour > 24 or sec > 59) return nan;
-    if (hour == 24 and (minute != 0 or sec != 0 or ms != 0)) return nan;
-    const days = Interpreter.daysFromCivil(year, month, day);
-    const total = days * 86_400_000 + hour * 3_600_000 + minute * 60_000 + sec * 1000 + ms;
-    const f: f64 = @floatFromInt(total);
-    if (std.math.isNan(f) or @abs(f) > 8.64e15) return nan;
-    return f;
-}
-
-/// Parse an ECMAScript date string in the process default zone. Date-only
-/// strings denote UTC, while a date-time without a UTC designator or numeric
-/// offset denotes local time. The syntax parser above returns civil fields on
-/// the UTC scale so this shared boundary also serves embedding date factories.
-pub fn parseDateString(s_in: []const u8) f64 {
-    const parsed = parseDateStringUTCScale(s_in);
-    if (!std.math.isFinite(parsed)) return parsed;
-    const s = std.mem.trim(u8, s_in, " \t\n\r\x0c\x0b");
-    const separator = std.mem.indexOfAny(u8, s, "Tt ") orelse return parsed;
-    const time_suffix = s[separator + 1 ..];
-    if (std.mem.indexOfAny(u8, time_suffix, "Zz+-") != null or std.mem.indexOf(u8, time_suffix, "GMT") != null)
-        return parsed;
-    const local_ns = @as(i128, @intFromFloat(@trunc(parsed))) * 1_000_000;
-    const offset_ns = zdtActualOffsetForLocal(nowTimeZone(), local_ns);
-    return Interpreter.dateTimeClip(parsed - @as(f64, @floatFromInt(offset_ns)) / 1_000_000.0);
+    return nan;
 }
 
 /// Browser-compatible W3C NOTE-datetime extension used by SpiderMonkey staging:
 /// `YYYY-M-D HH:mm[:ss[.sss]][Z|±HH[:mm]|±HHmm]`. The relaxed one/two-digit
 /// fields apply only to the space separator form; the ISO `T` form remains strict.
-fn dateParseW3CNoteUTC(s: []const u8) ?f64 {
+fn dateParseW3CNote(s: []const u8) ?intl_tz_cache.DateIsoCodec.ParsedIsoDateTime {
     if (std.mem.indexOfScalar(u8, s, ' ') == null) return null;
-    const nan = std.math.nan(f64);
     var i: usize = 0;
     const readFixed = struct {
         fn f(str: []const u8, idx: *usize, count: usize) ?i64 {
@@ -62188,8 +62063,9 @@ fn dateParseW3CNoteUTC(s: []const u8) ?f64 {
         ylen = 6;
     }
     const yv = readFixed(s, &i, ylen) orelse return null;
-    if (ysign < 0 and yv == 0) return nan;
+    if (ysign < 0 and yv == 0) return null;
     const year = ysign * yv;
+    if (year < -271822 or year > 275761) return null;
     if (i >= s.len or s[i] != '-') return null;
     i += 1;
     const month = readOneOrTwo(s, &i) orelse return null;
@@ -62202,54 +62078,64 @@ fn dateParseW3CNoteUTC(s: []const u8) ?f64 {
     const hour = readOneOrTwo(s, &i) orelse return null;
     if (i >= s.len or s[i] != ':') return null;
     i += 1;
-    var minute = readOneOrTwo(s, &i) orelse return null;
-    if (minute > 59) return nan;
+    const minute = readOneOrTwo(s, &i) orelse return null;
+    if (minute > 59) return null;
     var sec: i64 = 0;
     var ms: i64 = 0;
+    var any_nonzero_frac = false;
     if (i < s.len and s[i] == ':') {
         i += 1;
         sec = readOneOrTwo(s, &i) orelse return null;
-        if (sec > 59) return nan;
+        if (sec > 59) return null;
         if (i < s.len and s[i] == '.') {
             i += 1;
             var fcount: usize = 0;
             while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {
+                if (s[i] != '0') any_nonzero_frac = true;
                 if (fcount < 3) {
                     ms = ms * 10 + (s[i] - '0');
                     fcount += 1;
                 }
             }
-            if (fcount == 0) return nan;
+            if (fcount == 0) return null;
             while (fcount < 3) : (fcount += 1) ms *= 10;
         }
     }
 
+    if (month < 1 or month > 12) return null;
+    if (day < 1 or day > isoDaysInMonth(year, @intCast(month))) return null;
+    if (hour > 24) return null;
+    // Validate 24:00:00.000 BEFORE applying any timezone offset.
+    if (hour == 24 and (minute != 0 or sec != 0 or ms != 0 or any_nonzero_frac)) return null;
+
+    var is_local = true;
+    var tz_offset_ms: i64 = 0;
     if (i < s.len and (s[i] == 'Z' or s[i] == 'z')) {
+        is_local = false;
         i += 1;
     } else if (i < s.len and (s[i] == '+' or s[i] == '-')) {
+        is_local = false;
         const osign: i64 = if (s[i] == '-') -1 else 1;
         i += 1;
-        const oh = readFixed(s, &i, 2) orelse return nan;
+        const oh = readFixed(s, &i, 2) orelse return null;
         var om: i64 = 0;
         if (i < s.len and s[i] == ':') {
             i += 1;
-            om = readFixed(s, &i, 2) orelse return nan;
+            om = readFixed(s, &i, 2) orelse return null;
         } else if (i < s.len and s[i] >= '0' and s[i] <= '9') {
-            om = readFixed(s, &i, 2) orelse return nan;
+            om = readFixed(s, &i, 2) orelse return null;
         }
-        if (oh > 23 or om > 59) return nan;
-        minute -= osign * (oh * 60 + om);
+        if (oh > 23 or om > 59) return null;
+        tz_offset_ms = osign * (oh * 3_600_000 + om * 60_000);
     }
 
     if (i != s.len) return null;
-    if (month < 1 or month > 12 or day < 1 or day > 31) return nan;
-    if (hour > 24) return nan;
-    if (hour == 24 and (minute != 0 or sec != 0 or ms != 0)) return nan;
     const days = Interpreter.daysFromCivil(year, month, day);
-    const total = days * 86_400_000 + hour * 3_600_000 + minute * 60_000 + sec * 1000 + ms;
-    const f: f64 = @floatFromInt(total);
-    if (std.math.isNan(f) or @abs(f) > 8.64e15) return nan;
-    return f;
+    const day_ms = std.math.mul(i64, days, 86_400_000) catch return null;
+    const tod_ms = hour * 3_600_000 + minute * 60_000 + sec * 1000 + ms;
+    const with_time = std.math.add(i64, day_ms, tod_ms) catch return null;
+    const epoch_ms = std.math.sub(i64, with_time, tz_offset_ms) catch return null;
+    return .{ .epoch_ms = epoch_ms, .is_local = is_local };
 }
 
 fn dateMonthIndex(s: []const u8) ?i64 {
@@ -62304,18 +62190,20 @@ fn dateParseLegacyUTC(s: []const u8) f64 {
     const month = dateMonthIndex(month_tok) orelse return nan;
     const day = std.fmt.parseInt(i64, day_tok, 10) catch return nan;
     const year = std.fmt.parseInt(i64, year_tok, 10) catch return nan;
+    if (year < -271822 or year > 275761) return nan;
     var hour: i64 = 0;
     var minute: i64 = 0;
     var sec: i64 = 0;
     if (!dateParseTime(time_tok, &hour, &minute, &sec)) return nan;
-    if (day < 1 or day > 31) return nan;
+    if (hour == 24 and (minute != 0 or sec != 0)) return nan;
+    if (day < 1 or day > isoDaysInMonth(year, @intCast(month))) return nan;
 
     // Date.prototype.toString uses `GMT±HHMM`; Date.parse must round-trip that
     // implementation-produced representation. UTC/GMT without a suffix has a
     // zero offset. Other legacy abbreviations retain the historical UTC
     // interpretation until their grammar is implemented explicitly.
     const zone = toks[5];
-    if (std.mem.startsWith(u8, zone, "GMT") and zone.len > 3) {
+    if ((std.mem.startsWith(u8, zone, "GMT") or std.mem.startsWith(u8, zone, "UTC")) and zone.len > 3) {
         if (zone[3] != '+' and zone[3] != '-') return nan;
         const sign: i64 = if (zone[3] == '-') -1 else 1;
         var digits: [4]u8 = undefined;
@@ -62334,7 +62222,9 @@ fn dateParseLegacyUTC(s: []const u8) f64 {
     }
 
     const days = Interpreter.daysFromCivil(year, month, day);
-    const total = days * 86_400_000 + hour * 3_600_000 + minute * 60_000 + sec * 1000;
+    const day_ms = std.math.mul(i64, days, 86_400_000) catch return nan;
+    const tod_ms = hour * 3_600_000 + minute * 60_000 + sec * 1000;
+    const total = std.math.add(i64, day_ms, tod_ms) catch return nan;
     const f: f64 = @floatFromInt(total);
     if (std.math.isNan(f) or @abs(f) > 8.64e15) return nan;
     return f;
