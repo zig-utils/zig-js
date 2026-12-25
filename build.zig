@@ -180,6 +180,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "gc", .module = gc_mod },
         },
     });
+    if (tsan) mod.sanitize_thread = true;
 
     const executable_memory_os = target.result.os.tag;
     const hosted_values = b.addExecutable(.{
@@ -439,6 +440,16 @@ pub fn build(b: *std.Build) void {
             "xcrun",      "--sdk",    "macosx",                         "clang",
             "-fobjc-arc", "-fblocks", "-Wno-incomplete-implementation",
         });
+        compile_objc_bridge.addArgs(&.{
+            "-arch",
+            switch (target.result.cpu.arch) {
+                .aarch64 => "arm64",
+                .x86_64 => "x86_64",
+                else => unreachable,
+            },
+        });
+        if (optimize != .debug) compile_objc_bridge.addArg("-O2");
+        if (tsan) compile_objc_bridge.addArg("-fsanitize=thread");
         compile_objc_bridge.addPrefixedDirectoryArg("-I", b.path("include"));
         if (owned_objc) {
             compile_objc_bridge.addArg("-include");
@@ -783,7 +794,13 @@ pub fn build(b: *std.Build) void {
     inline for (.{ "c", "cpp" }) |language| {
         const fixture = b.addExecutable(.{
             .name = "c-api-value-brands-" ++ language,
-            .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .sanitize_thread = tsan }),
+            .root_module = b.createModule(.{
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .link_libcpp = std.mem.eql(u8, language, "cpp"),
+                .sanitize_thread = tsan,
+            }),
         });
         fixture.root_module.addCSourceFile(.{ .file = b.path("tests/c_api_value_brands." ++ language) });
         fixture.root_module.addIncludePath(b.path("include"));
@@ -820,6 +837,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    async_job_scope.root_module.addOptions("engine_options", engine_options);
     const run_async_job_scope = b.addRunArtifact(async_job_scope);
     async_context_step.dependOn(&run_async_job_scope.step);
     c_api_test_step.dependOn(&run_async_job_scope.step);
@@ -905,6 +923,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    call_budget.root_module.addOptions("engine_options", engine_options);
     call_budget.root_module.linkLibrary(lib);
     const run_call_budget = b.addRunArtifact(call_budget);
     const call_budget_step = b.step("test-c-api-call-budget", "Verify nested C function calls retain the host execution budget");
@@ -927,6 +946,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    reentrant_lifecycle.root_module.addOptions("engine_options", engine_options);
     const run_reentrant_lifecycle = b.addRunArtifact(reentrant_lifecycle);
     const reentrant_lifecycle_step = b.step("test-script-reentrant-lifecycle", "Verify native GIL/no-GIL Script keepalive ownership");
     reentrant_lifecycle_step.dependOn(&run_reentrant_lifecycle.step);
@@ -941,6 +961,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
+            .sanitize_thread = tsan,
         }),
     });
     home_public_abi_fixture.root_module.linkLibrary(lib);
@@ -2188,6 +2209,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("conformance/test262.zig"),
             .target = target,
             .optimize = optimize,
+            .sanitize_thread = tsan,
             .imports = &.{.{ .name = "js", .module = mod }},
         }),
     });
@@ -2776,6 +2798,8 @@ pub fn build(b: *std.Build) void {
         const unsupported = b.addFail("benchmark-comparison requires the macOS system JavaScriptCore framework");
         comparison_step.dependOn(&unsupported.step);
         representative_step.dependOn(&unsupported.step);
+        representative_attribution_step.dependOn(&unsupported.step);
+        instrumentation_overhead_step.dependOn(&unsupported.step);
         comparison_bin_step.dependOn(&unsupported.step);
         const wasm_threads_unsupported = b.addFail("wasm-threads-benchmark requires the macOS system JavaScriptCore framework");
         const wasm_threads_benchmark_step = b.step("wasm-threads-benchmark", "Benchmark WebAssembly atomic and wait/notify scaling with the system-JSC boundary");
@@ -2792,7 +2816,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("bench/threads.zig"),
             .target = target,
             .optimize = if (threads_profile_debug) std.builtin.OptimizeMode.debug else std.builtin.OptimizeMode.fast,
-            .imports = &.{.{ .name = "js", .module = bench_js_mod }},
+            .imports = &.{.{ .name = "js", .module = if (threads_profile_debug) mod else bench_js_mod }},
         }),
     });
     const run_threads_profile = b.addRunArtifact(threads_profile);

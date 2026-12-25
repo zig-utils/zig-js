@@ -210,6 +210,7 @@ const Meta = struct {
     negative: bool = false,
     negative_parse: bool = false,
     negative_resolution: bool = false,
+    negative_type: ?[]const u8 = null,
     /// `flags: [onlyStrict]` — the test must run as strict-mode code, so a
     /// `"use strict"` directive is prepended to the assembled source.
     only_strict: bool = false,
@@ -255,6 +256,12 @@ fn parseMeta(src: []const u8) Meta {
         if (std.mem.indexOf(u8, region, "phase: resolution") != null or
             std.mem.indexOf(u8, region, "phase:resolution") != null)
             meta.negative_resolution = true;
+        if (std.mem.indexOf(u8, region, "type:")) |ti| {
+            const after = region[ti + "type:".len ..];
+            const line_end = std.mem.indexOfScalar(u8, after, '\n') orelse after.len;
+            const trimmed = std.mem.trim(u8, after[0..line_end], " \t\r\"'");
+            if (trimmed.len > 0) meta.negative_type = trimmed;
+        }
     }
     return meta;
 }
@@ -291,10 +298,32 @@ fn trimFlagsLineLeft(line: []const u8) []const u8 {
     return line[i..];
 }
 
-fn negativeMatched(meta: Meta, err: anyerror) bool {
-    if (meta.negative_parse) return err != error.Throw;
-    if (meta.negative_resolution) return true;
-    return err == error.Throw;
+fn thrownErrorNameMatches(ctx: *js.Context, expected: []const u8) bool {
+    const ex = ctx.exception orelse return false;
+    if (!ex.isObject()) return false;
+    const o = ex.asObj();
+    const actual = if (o.getOwn("name")) |v| (if (v.isString()) v.asStr() else o.errorName()) else o.errorName();
+    return std.mem.eql(u8, actual, expected);
+}
+
+fn negativeMatched(meta: Meta, ctx: *js.Context, err: anyerror) bool {
+    if (err == error.OutOfMemory) return false;
+    if (meta.negative_parse) {
+        if (err == error.Throw) return false;
+        if (meta.negative_type) |expected| {
+            if (!std.mem.eql(u8, expected, "SyntaxError")) return false;
+        }
+        return true;
+    }
+    if (meta.negative_resolution) {
+        if (err == error.Throw) {
+            if (meta.negative_type) |expected| return thrownErrorNameMatches(ctx, expected);
+        }
+        return true;
+    }
+    if (err != error.Throw) return false;
+    if (meta.negative_type) |expected| return thrownErrorNameMatches(ctx, expected);
+    return true;
 }
 
 fn moduleRootParses(gpa: std.mem.Allocator, src: []const u8) bool {
@@ -497,7 +526,7 @@ fn runOneDetail(
         return .pass;
     } else |err| {
         if (meta.negative) {
-            return if (negativeMatched(meta, err)) .pass_negative else .fail_negative;
+            return if (negativeMatched(meta, ctx, err)) .pass_negative else .fail_negative;
         }
         if (detail) |d| captureDetail(gpa, ctx, err, d);
         return switch (err) {
@@ -600,17 +629,17 @@ fn runEval(gpa: std.mem.Allocator, io: std.Io, path: []const u8, mode: cli.EvalM
 /// per *valid* failure, so failures can be clustered by cause during development.
 fn runDiag(gpa: std.mem.Allocator, io: std.Io, root: []const u8, sub: []const u8, filter: ?[]const u8) !void {
     const out = std.Io.File.stdout();
-    const path = resolveUnderRoot(gpa, root, sub) orelse return;
+    const path = resolveUnderRoot(gpa, root, sub) orelse return error.CorpusNotFound;
     defer gpa.free(path);
-    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return;
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return error.CorpusNotFound;
     defer dir.close(io);
 
-    const harness_path = std.fs.path.join(gpa, &.{ root, "harness" }) catch return;
+    const harness_path = std.fs.path.join(gpa, &.{ root, "harness" }) catch return error.OutOfMemory;
     defer gpa.free(harness_path);
     var harness = Harness{ .io = io, .gpa = gpa, .dir = std.Io.Dir.cwd().openDir(io, harness_path, .{}) catch null };
     defer harness.deinit();
 
-    var walker = dir.walk(gpa) catch return;
+    var walker = dir.walk(gpa) catch return error.OutOfMemory;
     defer walker.deinit();
 
     var n_fail: usize = 0;
@@ -648,6 +677,7 @@ fn runDiag(gpa: std.mem.Allocator, io: std.Io, root: []const u8, sub: []const u8
     var sb: [128]u8 = undefined;
     const summary = std.fmt.bufPrint(&sb, "# {s}: {d} fail, {d} pass\n", .{ sub, n_fail, n_pass }) catch return;
     out.writeStreamingAll(io, summary) catch {};
+    if (n_pass + n_fail == 0) return error.NoMatchingTests;
 }
 
 /// `--vm-witness-subtree <subtree> [substr]`: the sweepable form of
@@ -917,7 +947,7 @@ fn runModule(
         return if (meta.negative) .fail_negative else .pass;
     } else |err| {
         if (meta.negative) {
-            return if (negativeMatched(meta, err)) .pass_negative else .fail_negative;
+            return if (negativeMatched(meta, ctx, err)) .pass_negative else .fail_negative;
         }
         if (detail) |d| captureDetail(gpa, ctx, err, d);
         return switch (err) {
@@ -1545,7 +1575,10 @@ fn listExcludedForSubtree(gpa: std.mem.Allocator, io: std.Io, root: []const u8, 
     defer gpa.free(path);
 
     if (std.mem.endsWith(u8, scan_sub, ".js")) {
-        if (shouldRemovePathFromConfiguredCorpus(scan_sub, scan_sub)) return;
+        if (removedPathReason(scan_sub, scan_sub)) |reason| {
+            emitSkipRow(gpa, io, out, total, sub, 0, scan_sub, reason);
+            return;
+        }
         if (excludePathReason(scan_sub, scan_sub)) |reason|
             emitSkipRow(gpa, io, out, total, sub, 0, scan_sub, reason);
         return;
@@ -1563,7 +1596,10 @@ fn listExcludedForSubtree(gpa: std.mem.Allocator, io: std.Io, root: []const u8, 
         if (!std.mem.endsWith(u8, entry.basename, ".js")) continue;
         if (std.mem.endsWith(u8, entry.basename, "_FIXTURE.js")) continue;
         if (shallow and std.mem.indexOfScalar(u8, entry.path, '/') != null) continue;
-        if (shouldRemovePathFromConfiguredCorpus(scan_sub, entry.path)) continue;
+        if (removedPathReason(scan_sub, entry.path)) |reason| {
+            emitSkipRow(gpa, io, out, total, sub, idx, entry.path, reason);
+            continue;
+        }
         const current_global_idx = global_idx;
         global_idx += 1;
         if (current_global_idx < spec.shard_start) continue;
@@ -1604,12 +1640,16 @@ fn shouldExcludePath(sub: []const u8, rel_path: []const u8) bool {
     return excludePathReason(sub, rel_path) != null;
 }
 
-fn shouldRemovePathFromConfiguredCorpus(sub: []const u8, rel_path: []const u8) bool {
+fn removedPathReason(sub: []const u8, rel_path: []const u8) ?[]const u8 {
     const path = if (std.mem.startsWith(u8, rel_path, "./")) rel_path[2..] else rel_path;
     for (removed_path_prefixes) |removed| {
-        if (pathPrefixMatches(sub, path, removed.sub, removed.prefix)) return true;
+        if (pathPrefixMatches(sub, path, removed.sub, removed.prefix)) return removed.reason;
     }
-    return false;
+    return null;
+}
+
+fn shouldRemovePathFromConfiguredCorpus(sub: []const u8, rel_path: []const u8) bool {
+    return removedPathReason(sub, rel_path) != null;
 }
 
 fn excludePathReason(sub: []const u8, rel_path: []const u8) ?[]const u8 {
@@ -1701,7 +1741,7 @@ fn runParent(gpa: std.mem.Allocator, io: std.Io, root: []const u8) !void {
     std.debug.print("VALID (can we run it):  {d}/{d} ({d:.1}%)   parse-fail {d} · runtime-fail {d} · host-fail {d}\n", .{
         total.pass, vt, Stats.pct(total.pass, vt), total.fail_parse, total.fail_runtime, total.fail_other,
     });
-    std.debug.print("NEGATIVE (strictness):  {d}/{d} ({d:.1}%)   [early-error rejection — mostly unimplemented]\n", .{
+    std.debug.print("NEGATIVE (strictness):  {d}/{d} ({d:.1}%)\n", .{
         total.pass_negative, total.negTotal(), Stats.pct(total.pass_negative, total.negTotal()),
     });
     std.debug.print("skipped (unsupported harness/path metadata): {d}\n", .{total.skip});

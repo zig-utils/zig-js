@@ -201,8 +201,9 @@ function main(): void {
   if (args.length === 1 && args[0] === "--self-test") return selfTest();
   requireValue(args.length > 0, "test binary is required");
   const binary = args[0],
+    maxJobs = Math.max(1, Math.min(cpuCount(), 16)),
     options: any = {
-      jobs: Math.max(1, cpuCount() - 1),
+      jobs: Math.max(1, Math.min(cpuCount() - 1, maxJobs)),
       logDir: ".zig-cache/unit-shards",
       slowest: 10,
     };
@@ -218,9 +219,10 @@ function main(): void {
   requireValue(
     Number.isInteger(options.jobs) &&
       options.jobs > 0 &&
+      options.jobs <= 64 &&
       Number.isInteger(options.slowest) &&
       options.slowest >= 0,
-    "--jobs must be positive and --slowest non-negative",
+    "--jobs must be between 1 and 64 and --slowest non-negative",
   );
   const mkdir = run(["mkdir", "-p", options.logDir]);
   requireValue(
@@ -249,15 +251,21 @@ function main(): void {
   console.log(
     `shard plan: ${plan.measured}/${names.length} measured tests, ${plan.rebalanced} tail tests rebalanced; expected-ms ${plan.expectedMs.join(",")}`,
   );
-  const commands: string[] = ["set +e"];
+  const commands: string[] = [
+    "set +e",
+    'pids=""',
+    'cleanup() { for p in $pids; do kill -TERM "$p" 2>/dev/null || true; done; wait 2>/dev/null || true; }',
+    "trap cleanup INT TERM EXIT",
+  ];
   for (let index = 0; index < options.jobs; index += 1) {
     const log = `${options.logDir}/shard-${index}.log`;
     commands.push(
-      `UNIT_SHARD_INDEX=${index} UNIT_SHARD_COUNT=${options.jobs} ${quote(binary)} >${quote(log)} 2>&1 & p${index}=$!`,
+      `UNIT_SHARD_INDEX=${index} UNIT_SHARD_COUNT=${options.jobs} ${quote(binary)} >${quote(log)} 2>&1 & p${index}=$!; pids="$pids $p${index}"`,
     );
   }
   for (let index = 0; index < options.jobs; index += 1)
     commands.push(`wait "$p${index}"; echo ${index}:$?`);
+  commands.push("trap - INT TERM EXIT");
   const started = Date.now(),
     coordinator = run(["/bin/sh", "-c", commands.join("\n")], {
       env: { UNIT_SHARD_PLAN: encodedPlan },

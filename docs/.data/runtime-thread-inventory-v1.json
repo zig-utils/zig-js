@@ -19,10 +19,13 @@
     },
     {
       "id": "concurrent_gc_marker",
-      "purpose": "Trace one Context precise heap concurrently with its single mutator",
-      "call_sites": [{ "path": "src/context.zig", "count": 1 }],
+      "purpose": "Trace one Context precise heap concurrently with its single mutator and drive parallel sweep lanes",
+      "call_sites": [
+        { "path": "src/context.zig", "count": 1 },
+        { "path": "src/gc_parallel_sweep.zig", "count": 1 }
+      ],
       "owner": "Context",
-      "multiplicity": "At most one marker per Context",
+      "multiplicity": "At most one concurrent marker per Context plus bounded parallel sweep lanes during sweep",
       "admission": "Only when gc_concurrent is enabled and an old collection is due, within process-wide per-resource thread and configured-stack limits; any spawn failure finishes marking synchronously",
       "stack_policy": "Platform default",
       "blocking": "CPU tracing loop; the joining mutator publishes its blocked transition",

@@ -20,6 +20,7 @@
 //!    thread scheduling.
 
 const std = @import("std");
+const runtime_threads = @import("runtime_threads.zig");
 const builtin = @import("builtin");
 
 pub const max_lanes: usize = 16;
@@ -248,7 +249,7 @@ pub fn runSweep(
     var threads: [max_lanes]?std.Thread = @splat(null);
     var spawned: usize = 0;
     for (1..lanes) |lane| {
-        if (std.Thread.spawn(.{}, Shared.runLane, .{ &shared, lane })) |th| {
+        if (runtime_threads.spawn(.concurrent_gc_marker, .{}, Shared.runLane, .{ &shared, lane })) |th| {
             threads[lane] = th;
             spawned += 1;
         } else |_| {
@@ -265,8 +266,14 @@ pub fn runSweep(
     }
 
     // Join all spawned helpers before merging stats deterministically.
-    for (1..lanes) |lane| {
-        if (threads[lane]) |*th| th.join();
+    // Publish a blocked transition so a typed caller does not hold a runnable
+    // scheduler slot while waiting on helper sweep lanes.
+    {
+        var blocking = runtime_threads.beginBlocking();
+        defer blocking.end();
+        for (1..lanes) |lane| {
+            if (threads[lane]) |*th| th.join();
+        }
     }
 
     var summary = MergedSweepSummary{
