@@ -136,7 +136,9 @@ test {
     _ = @import("bytecode_superops.zig");
     _ = @import("gc_parallel_sweep.zig");
     _ = @import("gc_survival_policy.zig");
-    _ = @import("intl_tz_cache.zig");
+    if (@import("engine_options").enable_intl) {
+        _ = @import("intl_tz_cache.zig");
+    }
     _ = @import("module_graph.zig");
     _ = @import("realm_snapshot.zig");
     _ = @import("runtime_soak.zig");
@@ -161,17 +163,19 @@ test {
     _ = @import("parallel_lock.zig");
     _ = @import("runtime_threads.zig");
     _ = @import("private_abi.zig");
-    _ = @import("wasm/decode.zig");
-    _ = @import("wasm/exec.zig");
-    _ = @import("wasm/baseline.zig");
-    _ = @import("wasm/baseline_x86_64.zig");
-    _ = @import("wasm/aot.zig");
-    _ = @import("wasm/fuzz.zig");
-    _ = @import("wasm/soak.zig");
-    _ = @import("wasm/types.zig");
-    _ = @import("wasm/validate.zig");
-    _ = @import("wasm/api.zig");
-    _ = @import("wasm/worker_integration.zig");
+    if (@import("engine_options").enable_wasm) {
+        _ = @import("wasm/decode.zig");
+        _ = @import("wasm/exec.zig");
+        _ = @import("wasm/baseline.zig");
+        _ = @import("wasm/baseline_x86_64.zig");
+        _ = @import("wasm/aot.zig");
+        _ = @import("wasm/fuzz.zig");
+        _ = @import("wasm/soak.zig");
+        _ = @import("wasm/types.zig");
+        _ = @import("wasm/validate.zig");
+        _ = @import("wasm/api.zig");
+        _ = @import("wasm/worker_integration.zig");
+    }
 }
 
 test "evalNumber convenience" {
