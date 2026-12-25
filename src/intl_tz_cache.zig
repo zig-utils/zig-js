@@ -497,6 +497,15 @@ pub const DateIsoCodec = struct {
         return v;
     }
 
+    fn daysInMonth(year: i64, month: u8) u8 {
+        return switch (month) {
+            1, 3, 5, 7, 8, 10, 12 => 31,
+            4, 6, 9, 11 => 30,
+            2 => if ((@mod(year, 4) == 0 and @mod(year, 100) != 0) or @mod(year, 400) == 0) 29 else 28,
+            else => 0,
+        };
+    }
+
     /// Zero-allocation ECMA-262 21.4.1.32 Date Time String Format parser.
     /// Supports `YYYY`, `YYYY-MM`, `YYYY-MM-DD`, expanded `±YYYYYY` (rejecting
     /// `-000000`), optional `THH:mm[:ss[.sss...]]`, and optional `Z` / `±HH:mm`.
@@ -529,7 +538,7 @@ pub const DateIsoCodec = struct {
             if (pos < input.len and input[pos] == '-') {
                 pos += 1;
                 const d = parseDigits(input[pos..], 2) orelse return null;
-                if (d < 1 or d > 31) return null;
+                if (d < 1 or d > daysInMonth(year, month)) return null;
                 day = @intCast(d);
                 pos += 2;
             }
@@ -556,6 +565,7 @@ pub const DateIsoCodec = struct {
 
         var second: u64 = 0;
         var ms: u64 = 0;
+        var any_nonzero_frac = false;
         if (pos < input.len and input[pos] == ':') {
             pos += 1;
             second = parseDigits(input[pos..], 2) orelse return null;
@@ -567,6 +577,7 @@ pub const DateIsoCodec = struct {
                 var frac_digits: usize = 0;
                 var mult: u64 = 100;
                 while (pos < input.len and input[pos] >= '0' and input[pos] <= '9') : (pos += 1) {
+                    if (input[pos] != '0') any_nonzero_frac = true;
                     if (frac_digits < 3) {
                         ms += (input[pos] - '0') * mult;
                         mult /= 10;
@@ -577,8 +588,8 @@ pub const DateIsoCodec = struct {
             }
         }
 
-        // Hour 24 is only permitted for exact midnight `24:00:00.000`.
-        if (hour == 24 and (minute != 0 or second != 0 or ms != 0)) return null;
+        // Hour 24 is only permitted for exact midnight `24:00:00.000...0`.
+        if (hour == 24 and (minute != 0 or second != 0 or ms != 0 or any_nonzero_frac)) return null;
 
         // 5. Optional timezone offset: `Z` or `±HH:mm`.
         var is_local = true;

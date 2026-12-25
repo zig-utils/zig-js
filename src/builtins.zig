@@ -739,8 +739,10 @@ pub fn mathSumPreciseWithElementLimit(ctx: *anyopaque, this: Value, args: []cons
     _ = this;
     const self = interp(ctx);
     const iterator_record = try self.getIteratorRecord(arg(args, 0));
-    const iter = iterator_record.iterator;
-    const next_method = iterator_record.next_method;
+    var sum_slots = [_]Value{ iterator_record.iterator, iterator_record.next_method, Value.undef(), Value.undef() };
+    var sum_roots = interpreter.OperandRoots{ .values = &sum_slots, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &sum_roots;
+    defer self.gc_operand_roots = sum_roots.previous;
     var acc = std.mem.zeroes([SUM_WORDS]u32);
     var count: u64 = 0;
     var has_nan = false;
@@ -748,26 +750,26 @@ pub fn mathSumPreciseWithElementLimit(ctx: *anyopaque, this: Value, args: []cons
     var has_neg_inf = false;
     var all_neg_zero = true; // an exact-zero result is -0 only if every element was -0
     while (true) {
-        const r = try self.callValueWithThis(next_method, &.{}, iter);
-        if (!isRealObject(r)) return self.throwError("TypeError", "iterator.next() did not return an object");
-        if ((try self.getProperty(r, "done")).toBoolean()) break;
-        const v = try self.getProperty(r, "value");
+        sum_slots[2] = try self.callValueWithThis(sum_slots[1], &.{}, sum_slots[0]);
+        if (!isRealObject(sum_slots[2])) return self.throwError("TypeError", "iterator.next() did not return an object");
+        if ((try self.getProperty(sum_slots[2], "done")).toBoolean()) break;
+        sum_slots[3] = try self.getProperty(sum_slots[2], "value");
         // Math.sumPrecise step 7.b.i: the bound precedes the Number check, so
         // even a non-Number value at this position produces the RangeError.
         if (count >= element_limit) {
             self.exception = try self.makeError("RangeError", "Math.sumPrecise: too many elements");
-            self.iteratorCloseKeepingThrow(iter);
+            self.iteratorCloseKeepingThrow(sum_slots[0]);
             try self.notifyDebuggerException(false);
             return error.Throw;
         }
-        if (!v.isNumber()) {
+        if (!sum_slots[3].isNumber()) {
             self.exception = try self.makeError("TypeError", "Math.sumPrecise: every element must be a Number");
-            self.iteratorCloseKeepingThrow(iter);
+            self.iteratorCloseKeepingThrow(sum_slots[0]);
             try self.notifyDebuggerException(false);
             return error.Throw;
         }
         count += 1;
-        const x = v.asNum();
+        const x = sum_slots[3].asNum();
         if (std.math.isNan(x)) {
             has_nan = true;
             all_neg_zero = false;
@@ -931,12 +933,18 @@ fn enumerableOwnProperties(self: *Interpreter, arg0: Value, kind: EnumKind) Host
         }
         const v = try self.getProperty(self.tempRoot(object_root, ov), k); // [[Get]] — runs an accessor getter
         if (kind == .value) {
-            try self.tempRoot(result_root, result).asObj().appendElement(self.arena, v);
+            const v_root = try self.pushTempRoot(v);
+            try self.tempRoot(result_root, result).asObj().appendElement(self.arena, self.tempRoot(v_root, v));
+            self.restoreTempRoots(v_root);
         } else {
+            const v_root = try self.pushTempRoot(v);
             const pair = try self.newArray();
-            try pair.asObj().appendElement(self.arena, try Value.strAlloc(self.arena, value.decodeStringKey(k)));
-            try pair.asObj().appendElement(self.arena, v);
-            try self.tempRoot(result_root, result).asObj().appendElement(self.arena, pair);
+            const pair_root = try self.pushTempRoot(pair);
+            const key_val = try Value.strAlloc(self.arena, value.decodeStringKey(k));
+            try self.tempRoot(pair_root, pair).asObj().appendElement(self.arena, key_val);
+            try self.tempRoot(pair_root, pair).asObj().appendElement(self.arena, self.tempRoot(v_root, v));
+            try self.tempRoot(result_root, result).asObj().appendElement(self.arena, self.tempRoot(pair_root, pair));
+            self.restoreTempRoots(v_root);
         }
     }
     return self.tempRoot(result_root, result);
@@ -1008,11 +1016,15 @@ pub fn objectAssign(ctx: *anyopaque, this: Value, args: []const Value) HostError
             const enumerable = if (is_proxy) blk: {
                 const desc = try objectGetOwnPropertyDescriptor(self, Value.undef(), &.{ self.tempRoot(source_root, src_v), try self.keyToValue(k) });
                 break :blk desc.isObject() and (try self.getProperty(desc, "enumerable")).toBoolean();
-            } else if (from.boxedPrimitive() != null and from.boxedPrimitive().?.isString())
-                // A String wrapper's only enumerable own keys are its char indices
-                // ("length" and inherited methods are non-enumerable).
-                (arrayIndexOf(k) != null and arrayIndexOf(k).? < Interpreter.utf16LenOfValue(from.boxedPrimitive().?))
-            else if (((from.is_array and !from.is_arguments) or from.typedArray() != null) and std.mem.eql(u8, k, "length"))
+            } else if (from.boxedPrimitive() != null and from.boxedPrimitive().?.isString()) blk: {
+                // String exotic indices are enumerable own properties, "length" is
+                // not, and ordinary own/symbol properties added to the wrapper
+                // retain their own enumerable attributes.
+                if (std.mem.eql(u8, k, "length")) break :blk false;
+                if (arrayIndexOf(k)) |idx| if (idx < Interpreter.utf16LenOfValue(from.boxedPrimitive().?))
+                    break :blk true;
+                break :blk (interpreter.objectHasOwn(from, k) and from.getAttr(k).enumerable);
+            } else if (((from.is_array and !from.is_arguments) or from.typedArray() != null) and std.mem.eql(u8, k, "length"))
                 false
             else
                 ((interpreter.objectHasOwn(from, k) or (if (from.is_array) blk: {
@@ -1352,21 +1364,24 @@ pub fn arrayFrom(ctx: *anyopaque, this: Value, args: []const Value) HostError!Va
 pub fn arrayFromAsync(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
     const self = interp(ctx);
     const pobj = try promise.newPromise(self);
-    const p = promise.promiseOf(Value.obj(pobj)).?;
-    const result = arrayFromAsyncImpl(self, Value.obj(pobj), this, arg(args, 0), arg(args, 1), arg(args, 2)) catch |e| {
+    var slots = [_]Value{ Value.obj(pobj), this, arg(args, 0), arg(args, 1), arg(args, 2) };
+    var roots = interpreter.OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &roots;
+    defer self.gc_operand_roots = roots.previous;
+    const result = arrayFromAsyncImpl(self, slots[0], slots[1], slots[2], slots[3], slots[4]) catch |e| {
         if (e == error.Throw) {
             const reason = self.exception;
             self.exception = Value.undef();
-            try promise.reject(self, p, reason);
-            return Value.obj(pobj);
+            try promise.reject(self, promise.promiseOf(slots[0]).?, reason);
+            return slots[0];
         }
         return e;
     };
     switch (result) {
-        .immediate => |v| try promise.resolve(self, p, v),
+        .immediate => |v| try promise.resolve(self, promise.promiseOf(slots[0]).?, v),
         .scheduled => {},
     }
-    return Value.obj(pobj);
+    return slots[0];
 }
 
 const FromAsyncOutcome = union(enum) {
@@ -1375,128 +1390,139 @@ const FromAsyncOutcome = union(enum) {
 };
 
 fn arrayFromAsyncImpl(self: *Interpreter, out_promise: Value, C: Value, items: Value, mapfn: Value, this_arg: Value) HostError!FromAsyncOutcome {
+    // Slots: 0=out_promise, 1=C, 2=items, 3=mapfn, 4=this_arg, 5=method,
+    // 6=result, 7=it/array_like, 8=res, 9=v, 10=mapped.
+    var slots = [_]Value{
+        out_promise, C,             items,         mapfn,
+        this_arg,    Value.undef(), Value.undef(), Value.undef(),
+        Value.undef(), Value.undef(), Value.undef(),
+    };
+    var roots = interpreter.OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &roots;
+    defer self.gc_operand_roots = roots.previous;
+
     var mapping = false;
-    if (!mapfn.isUndefined()) {
-        if (!mapfn.isCallable()) return self.throwError("TypeError", "Array.fromAsync requires that the second argument, when provided, be a function");
+    if (!slots[3].isUndefined()) {
+        if (!slots[3].isCallable()) return self.throwError("TypeError", "Array.fromAsync requires that the second argument, when provided, be a function");
         mapping = true;
     }
-    const use_ctor = interpreter.isConstructorValue(C);
+    const use_ctor = interpreter.isConstructorValue(slots[1]);
 
     // GetMethod(items, @@asyncIterator), else GetMethod(items, @@iterator).
-    var async_method: Value = Value.undef();
-    var sync_method: Value = Value.undef();
-    if (!items.isUndefined() and !items.isNull()) {
+    var is_async = false;
+    var has_method = false;
+    if (!slots[2].isUndefined() and !slots[2].isNull()) {
         if (self.wellKnownSymbolKey("asyncIterator")) |ak| {
-            const m = try self.getProperty(items, ak);
+            const m = try self.getProperty(slots[2], ak);
             if (!m.isUndefined() and !m.isNull()) {
                 if (!m.isCallable()) return self.throwError("TypeError", "Array.fromAsync: @@asyncIterator is not callable");
-                async_method = m;
+                slots[5] = m;
+                is_async = true;
+                has_method = true;
             }
         }
-        if (async_method.isUndefined()) {
+        if (!has_method) {
             if (self.wellKnownSymbolKey("iterator")) |ik| {
-                const m = try self.getProperty(items, ik);
+                const m = try self.getProperty(slots[2], ik);
                 if (!m.isUndefined() and !m.isNull()) {
                     if (!m.isCallable()) return self.throwError("TypeError", "Array.fromAsync: @@iterator is not callable");
-                    sync_method = m;
+                    slots[5] = m;
+                    has_method = true;
                 }
             }
         }
     }
 
-    if (!async_method.isUndefined() or !sync_method.isUndefined()) {
-        const is_async = !async_method.isUndefined();
-        const method = if (is_async) async_method else sync_method;
-        const result: Value = if (use_ctor) try self.construct(C, &.{}) else try self.newArray();
-        const it = try self.callValueWithThis(method, &.{}, items);
+    if (has_method) {
+        slots[6] = if (use_ctor) try self.construct(slots[1], &.{}) else try self.newArray();
+        slots[7] = try self.callValueWithThis(slots[5], &.{}, slots[2]);
         if (!is_async) {
             var k: usize = 0;
-            if (try arrayFromAsyncSyncStep(self, it, mapfn, this_arg, mapping, k)) |mapped| {
-                createDataIndexOrThrow(self, result, k, mapped) catch |e| {
-                    self.iteratorCloseKeepingThrow(it);
+            if (try arrayFromAsyncSyncStep(self, slots[7], slots[3], slots[4], mapping, k)) |mapped| {
+                slots[10] = mapped;
+                createDataIndexOrThrow(self, slots[6], k, slots[10]) catch |e| {
+                    self.iteratorCloseKeepingThrow(slots[7]);
                     return e;
                 };
                 k += 1;
-                try scheduleArrayFromAsyncSyncRest(self, out_promise, result, it, mapfn, this_arg, mapping, k);
+                try scheduleArrayFromAsyncSyncRest(self, slots[0], slots[6], slots[7], slots[3], slots[4], mapping, k);
                 return .scheduled;
             }
-            try setLengthOrThrow(self, result, k);
-            return .{ .immediate = result };
+            try setLengthOrThrow(self, slots[6], k);
+            return .{ .immediate = slots[6] };
         }
         var k: usize = 0;
         while (true) {
-            var res = try self.callMethod(it, "next", &.{});
-            if (is_async) res = try self.awaitValue(res); // async next() yields a promise
-            if (!isRealObject(res)) return self.throwError("TypeError", "Array.fromAsync: iterator result is not an object");
-            if ((try self.getProperty(res, "done")).toBoolean()) break;
-            var v = try self.getProperty(res, "value");
-            // A sync iterable is wrapped as an async-from-sync iterator, which
-            // awaits each produced value once.
+            slots[8] = try self.callMethod(slots[7], "next", &.{});
+            if (is_async) slots[8] = try self.awaitValue(slots[8]); // async next() yields a promise
+            if (!isRealObject(slots[8])) return self.throwError("TypeError", "Array.fromAsync: iterator result is not an object");
+            if ((try self.getProperty(slots[8], "done")).toBoolean()) break;
+            slots[9] = try self.getProperty(slots[8], "value");
             if (!is_async) {
-                v = self.awaitValue(v) catch |e| {
-                    self.iteratorCloseKeepingThrow(it);
+                slots[9] = self.awaitValue(slots[9]) catch |e| {
+                    self.iteratorCloseKeepingThrow(slots[7]);
                     return e;
                 };
             }
-            const mapped: Value = if (mapping) blk: {
-                const mv = self.callValueWithThis(mapfn, &.{ v, Value.num(@floatFromInt(k)) }, this_arg) catch |e| {
-                    self.iteratorCloseKeepingThrow(it);
+            slots[10] = if (mapping) blk: {
+                const mv = self.callValueWithThis(slots[3], &.{ slots[9], Value.num(@floatFromInt(k)) }, slots[4]) catch |e| {
+                    self.iteratorCloseKeepingThrow(slots[7]);
                     return e;
                 };
                 break :blk self.awaitValue(mv) catch |e| {
-                    self.iteratorCloseKeepingThrow(it);
+                    self.iteratorCloseKeepingThrow(slots[7]);
                     return e;
                 };
-            } else v;
-            createDataIndexOrThrow(self, result, k, mapped) catch |e| {
-                self.iteratorCloseKeepingThrow(it);
+            } else slots[9];
+            createDataIndexOrThrow(self, slots[6], k, slots[10]) catch |e| {
+                self.iteratorCloseKeepingThrow(slots[7]);
                 return e;
             };
             k += 1;
         }
-        try setLengthOrThrow(self, result, k);
-        return .{ .immediate = result };
+        try setLengthOrThrow(self, slots[6], k);
+        return .{ .immediate = slots[6] };
     }
 
     // Not iterable: ToObject(items), await each index 0..length-1.
-    const array_like = try self.toObject(items);
-    // LengthOfArrayLike = ToLength(Get(arrayLike,"length")), clamped to 2^53-1.
-    // (`interpreter.toLen` over-clamps to 2^32-1, which would mask the too-long
-    // case below, so compute ToLength directly here.)
-    const raw_len = try self.toNumberV(try self.getProperty(Value.obj(array_like), "length"));
+    slots[7] = Value.obj(try self.toObject(slots[2]));
+    const raw_len = try self.toNumberV(try self.getProperty(slots[7], "length"));
     const to_length: f64 = if (std.math.isNan(raw_len) or raw_len <= 0) 0 else @min(@trunc(raw_len), 9007199254740991.0);
-    // ArrayCreate(len) for the non-constructor case rejects len > 2^32 - 1.
     if (!use_ctor and to_length > 4294967295.0) return self.throwError("RangeError", "Array.fromAsync: invalid array length");
     const len: usize = @intFromFloat(@min(to_length, 4294967295.0));
-    const result: Value = if (use_ctor) try self.construct(C, &.{Value.num(to_length)}) else try self.newArray();
+    slots[6] = if (use_ctor) try self.construct(slots[1], &.{Value.num(to_length)}) else try self.newArray();
     var i: usize = 0;
     while (i < len) : (i += 1) {
         var key_buf: [24]u8 = undefined;
         const key = std.fmt.bufPrint(&key_buf, "{d}", .{i}) catch unreachable;
-        const v = try self.awaitValue(try self.getProperty(Value.obj(array_like), key));
-        const mapped: Value = if (mapping) try self.awaitValue(try self.callValueWithThis(mapfn, &.{ v, Value.num(@floatFromInt(i)) }, this_arg)) else v;
-        try createDataIndexOrThrow(self, result, i, mapped);
+        slots[9] = try self.awaitValue(try self.getProperty(slots[7], key));
+        slots[10] = if (mapping) try self.awaitValue(try self.callValueWithThis(slots[3], &.{ slots[9], Value.num(@floatFromInt(i)) }, slots[4])) else slots[9];
+        try createDataIndexOrThrow(self, slots[6], i, slots[10]);
     }
-    try setLengthOrThrow(self, result, len);
-    return .{ .immediate = result };
+    try setLengthOrThrow(self, slots[6], len);
+    return .{ .immediate = slots[6] };
 }
 
 fn arrayFromAsyncSyncStep(self: *Interpreter, it: Value, mapfn: Value, this_arg: Value, mapping: bool, k: usize) HostError!?Value {
-    const res = try self.callMethod(it, "next", &.{});
-    if (!isRealObject(res)) return self.throwError("TypeError", "Array.fromAsync: iterator result is not an object");
-    if ((try self.getProperty(res, "done")).toBoolean()) return null;
-    var v = try self.getProperty(res, "value");
-    v = self.awaitValue(v) catch |e| {
-        self.iteratorCloseKeepingThrow(it);
+    var slots = [_]Value{ it, mapfn, this_arg, Value.undef(), Value.undef() };
+    var roots = interpreter.OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &roots;
+    defer self.gc_operand_roots = roots.previous;
+    slots[3] = try self.callMethod(slots[0], "next", &.{});
+    if (!isRealObject(slots[3])) return self.throwError("TypeError", "Array.fromAsync: iterator result is not an object");
+    if ((try self.getProperty(slots[3], "done")).toBoolean()) return null;
+    slots[4] = try self.getProperty(slots[3], "value");
+    slots[4] = self.awaitValue(slots[4]) catch |e| {
+        self.iteratorCloseKeepingThrow(slots[0]);
         return e;
     };
-    if (!mapping) return v;
-    const mv = self.callValueWithThis(mapfn, &.{ v, Value.num(@floatFromInt(k)) }, this_arg) catch |e| {
-        self.iteratorCloseKeepingThrow(it);
+    if (!mapping) return slots[4];
+    const mv = self.callValueWithThis(slots[1], &.{ slots[4], Value.num(@floatFromInt(k)) }, slots[2]) catch |e| {
+        self.iteratorCloseKeepingThrow(slots[0]);
         return e;
     };
     return self.awaitValue(mv) catch |e| {
-        self.iteratorCloseKeepingThrow(it);
+        self.iteratorCloseKeepingThrow(slots[0]);
         return e;
     };
 }
@@ -1637,11 +1663,15 @@ pub fn regExpFn(ctx: *anyopaque, this: Value, args: []const Value) HostError!Val
         if (value.strictEquals(ctor, new_target)) return a0;
     }
 
+    var str_scratch = self.stringScratch();
+    defer str_scratch.deinit();
     var internal_pattern: ?[]const u8 = null;
     var internal_flags: ?[]const u8 = null;
     if (a0.isObject() and a0.asObj().behavior.is_regex) {
-        internal_pattern = a0.asObj().regexSource();
-        internal_flags = a0.asObj().regexFlags();
+        // Duplicate before `new.target.prototype` lookup or `flags.toString()`
+        // can invoke `a0.compile(...)` and free its owned regex buffers.
+        internal_pattern = try str_scratch.allocator().dupe(u8, a0.asObj().regexSource());
+        internal_flags = try str_scratch.allocator().dupe(u8, a0.asObj().regexFlags());
     }
 
     if (!self.new_target.isUndefined()) _ = try self.regexpPrototypeFromNewTarget();
@@ -1656,8 +1686,6 @@ pub fn regExpFn(ctx: *anyopaque, this: Value, args: []const Value) HostError!Val
     var re_roots = interpreter.OperandRoots{ .values = &re_slots, .previous = self.gc_operand_roots };
     self.gc_operand_roots = &re_roots;
     defer self.gc_operand_roots = re_roots.previous;
-    var str_scratch = self.stringScratch();
-    defer str_scratch.deinit();
     const pattern: []const u8 = if (internal_pattern) |p| p else blk: {
         const pv = if (pattern_is_regexp) try self.getProperty(re_slots[0], "source") else re_slots[0];
         break :blk if (pv.isUndefined()) "" else try self.toStringWtf8RootedIn(str_scratch.allocator(), pv, &re_slots[2]);

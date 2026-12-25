@@ -400,6 +400,16 @@ pub const Cache = struct {
     /// Adopt one successfully compiled program. Ownership always transfers:
     /// either an unpinned slot owns it, or the returned transient lease does.
     pub fn adopt(self: *Cache, source: []const u8, flags: []const u8, owned: *OwnedProgram) Lease {
+        // Copy key slices into `owned.compileAllocator()` so cache entries
+        // never dangle if the originating RegExp is mutated via `compile()` or
+        // collected by the GC.
+        const key_alloc = owned.compileAllocator();
+        const owned_source = key_alloc.dupe(u8, source) catch return .{ .owner = .{ .transient = .{
+            .owned = owned,
+        } } };
+        const owned_flags = key_alloc.dupe(u8, flags) catch return .{ .owner = .{ .transient = .{
+            .owned = owned,
+        } } };
         var index: ?usize = null;
         if (self.len < capacity) {
             for (0..capacity) |offset| {
@@ -418,11 +428,11 @@ pub const Cache = struct {
         const target = index orelse return .{ .owner = .{ .transient = .{
             .owned = owned,
         } } };
-        const hash = self.keyHash(source, flags);
+        const hash = self.keyHash(owned_source, owned_flags);
         self.entries[target] = .{
             .hash = hash,
-            .source = source,
-            .flags = flags,
+            .source = owned_source,
+            .flags = owned_flags,
             .owned = owned,
             .pins = 1,
             .referenced = true,
