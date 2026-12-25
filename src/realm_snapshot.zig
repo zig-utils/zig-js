@@ -233,7 +233,7 @@ const StringPoolBuilder = struct {
     }
 
     fn intern(self: *StringPoolBuilder, s: []const u8) RealmSnapshotError!u32 {
-        if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidUtf8;
+        if (!artifact_format.isValidWtf8(s)) return error.InvalidUtf8;
         if (self.index.get(s)) |existing| return existing;
         const idx = std.math.cast(u32, self.list.items.len) orelse return error.ResourceLimitExceeded;
         try self.list.append(self.allocator, s);
@@ -698,6 +698,23 @@ fn cloneTemplateChunkIntoRealm(
     return chunk;
 }
 
+fn checkSnapshotLimits(
+    snapshot: *const DecodedSnapshot,
+    limits: artifact_format.ResourceLimits,
+) RealmSnapshotError!void {
+    if (snapshot.atoms.len > limits.max_strings or
+        snapshot.shapes.len > limits.max_strings or
+        snapshot.builtins.len > limits.max_strings or
+        snapshot.peak_strings > limits.max_strings or
+        snapshot.peak_string_bytes > limits.max_string_bytes or
+        snapshot.peak_constants > limits.max_constants or
+        snapshot.peak_code_bytes > limits.max_code_bytes or
+        snapshot.peak_handlers > limits.max_handlers or
+        snapshot.peak_source_locs > limits.max_source_locs or
+        snapshot.peak_builtin_artifact_bytes > limits.max_artifact_bytes)
+        return error.ResourceLimitExceeded;
+}
+
 /// Materialize one fresh, completely isolated realm from a verified read-only
 /// `DecodedSnapshot`. Every allocated `Shape`, `ShapeOwner`, atom string,
 /// `bc.Chunk`, `InlineCache`, and `OptimizerBinaryProfile` lives exclusively
@@ -712,10 +729,7 @@ pub fn materializeIntoRealm(
 ) RealmSnapshotError!MaterializedRealm {
     _ = scratch_allocator;
 
-    if (snapshot.atoms.len > limits.max_strings or
-        snapshot.shapes.len > limits.max_strings or
-        snapshot.builtins.len > limits.max_strings)
-        return error.ResourceLimitExceeded;
+    try checkSnapshotLimits(snapshot, limits);
     for (snapshot.builtins) |b| {
         if (b.zjsb_bytes.len > limits.max_artifact_bytes)
             return error.ResourceLimitExceeded;
@@ -1003,14 +1017,8 @@ pub const RealmSnapshotCache = struct {
                     std.mem.eql(u8, &entry.raw_sha256, &raw_sha256))
                 {
                     // Still honor tighter caller-supplied limits without re-decoding.
-                    if (entry.snapshot.peak_strings > limits.max_strings or
-                        entry.snapshot.peak_string_bytes > limits.max_string_bytes or
-                        entry.snapshot.peak_constants > limits.max_constants or
-                        entry.snapshot.peak_code_bytes > limits.max_code_bytes or
-                        entry.snapshot.peak_handlers > limits.max_handlers or
-                        entry.snapshot.peak_source_locs > limits.max_source_locs or
-                        entry.snapshot.peak_builtin_artifact_bytes > limits.max_artifact_bytes or
-                        bytes.len > limits.max_artifact_bytes)
+                    try checkSnapshotLimits(&entry.snapshot, limits);
+                    if (bytes.len > limits.max_artifact_bytes)
                         return error.ResourceLimitExceeded;
                     self.promoteToMruLocked(idx);
                     entry.retain();

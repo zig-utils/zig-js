@@ -144,6 +144,61 @@ pub const CodecError = error{
     InvalidPortableMetadata,
 };
 
+/// Validate well-formed WTF-8 (UTF-8 plus unpaired UTF-16 surrogates U+D800..U+DFFF,
+/// rejecting adjacent high+low surrogate pairs, overlongs, out-of-range code points,
+/// and truncated or invalid byte sequences). JS strings may contain lone surrogates
+/// that must round-trip losslessly through portable bytecode/module artifacts.
+pub fn isValidWtf8(bytes: []const u8) bool {
+    var i: usize = 0;
+    var prev_high_surrogate = false;
+    while (i < bytes.len) {
+        const b0 = bytes[i];
+        if (b0 < 0x80) {
+            i += 1;
+            prev_high_surrogate = false;
+        } else if (b0 >= 0xC2 and b0 <= 0xDF) {
+            if (i + 1 >= bytes.len) return false;
+            const b1 = bytes[i + 1];
+            if ((b1 & 0xC0) != 0x80) return false;
+            i += 2;
+            prev_high_surrogate = false;
+        } else if (b0 >= 0xE0 and b0 <= 0xEF) {
+            if (i + 2 >= bytes.len) return false;
+            const b1 = bytes[i + 1];
+            const b2 = bytes[i + 2];
+            if ((b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80) return false;
+            if (b0 == 0xE0 and b1 < 0xA0) return false; // overlong
+            if (b0 == 0xED and b1 >= 0xA0) {
+                // Surrogate code point (U+D800..U+DFFF)
+                if (b1 <= 0xAF) {
+                    // High surrogate (U+D800..U+DBFF)
+                    prev_high_surrogate = true;
+                } else {
+                    // Low surrogate (U+DC00..U+DFFF): must not follow a high surrogate in WTF-8.
+                    if (prev_high_surrogate) return false;
+                    prev_high_surrogate = false;
+                }
+            } else {
+                prev_high_surrogate = false;
+            }
+            i += 3;
+        } else if (b0 >= 0xF0 and b0 <= 0xF4) {
+            if (i + 3 >= bytes.len) return false;
+            const b1 = bytes[i + 1];
+            const b2 = bytes[i + 2];
+            const b3 = bytes[i + 3];
+            if ((b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 or (b3 & 0xC0) != 0x80) return false;
+            if (b0 == 0xF0 and b1 < 0x90) return false; // overlong
+            if (b0 == 0xF4 and b1 >= 0x90) return false; // > U+10FFFF
+            i += 4;
+            prev_high_surrogate = false;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
 fn validateView(view: ArtifactView, limits: ResourceLimits) CodecError!void {
     if (view.compat.target_abi == null and view.compat.cpu_features != 0)
         return error.InvalidPortableMetadata;
@@ -159,7 +214,7 @@ fn validateView(view: ArtifactView, limits: ResourceLimits) CodecError!void {
 
     for (view.strings) |s| {
         if (s.len > limits.max_string_bytes) return error.ResourceLimitExceeded;
-        if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidUtf8;
+        if (!isValidWtf8(s)) return error.InvalidUtf8;
     }
     for (view.constants) |c| {
         if (c == .string_ref and c.string_ref >= view.strings.len)
@@ -364,7 +419,7 @@ pub fn decodeVerified(
         if (bytes.len - cursor < slen) return error.TruncatedInput;
         const slice = bytes[cursor .. cursor + slen];
         cursor += slen;
-        if (!std.unicode.utf8ValidateSlice(slice)) return error.InvalidUtf8;
+        if (!isValidWtf8(slice)) return error.InvalidUtf8;
         strings[i] = try allocator.dupe(u8, slice);
         strings_init += 1;
     }

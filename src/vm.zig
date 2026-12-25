@@ -481,7 +481,6 @@ fn activateExecStrict(vm: *Interpreter, exec: *Exec, gen: ?*Generator) void {
 }
 
 fn unwindEnvironmentToDepth(vm: *Interpreter, gen: ?*Generator, exec: *Exec, target_depth: u32) void {
-    std.debug.assert(target_depth <= exec.environment_depth);
     while (exec.environment_depth > target_depth) {
         if (vm.env.class_private_environment_active) {
             vm.call_state.current_private_map = vm.env.class_outer_private_map;
@@ -492,7 +491,8 @@ fn unwindEnvironmentToDepth(vm: *Interpreter, gen: ?*Generator, exec: *Exec, tar
                 gc_mod.barrierCellFrom(activation, activation.code_owner);
             }
         }
-        vm.env = vm.env.parent.?;
+        const parent = vm.env.parent orelse break;
+        vm.env = parent;
         exec.environment_depth -= 1;
     }
     if (gen) |activation| activation.env = vm.env;
@@ -9802,6 +9802,7 @@ fn runChunk(
                 continue :sw inst.op;
             },
             .jump_env => {
+                if (inst.b > exec.environment_depth) return vm.throwError("TypeError", "Invalid bytecode environment depth");
                 unwindEnvironmentToDepth(vm, gen, exec, inst.b);
                 ip = inst.a;
             },
@@ -10214,6 +10215,9 @@ fn runChunk(
                 }
             },
             .exit_block => {
+                if (exec.environment_depth == 0 or vm.env.parent == null) {
+                    return vm.throwError("TypeError", "Invalid bytecode block environment underflow");
+                }
                 if (vm.env.class_private_environment_active) {
                     vm.call_state.current_private_map = vm.env.class_outer_private_map;
                     vm.call_state.current_code_owner = vm.env.class_outer_code_owner;
@@ -10225,10 +10229,11 @@ fn runChunk(
                 }
                 vm.env = vm.env.parent.?;
                 if (gen) |g| g.env = vm.env;
-                std.debug.assert(exec.environment_depth > 0);
                 exec.environment_depth -= 1;
                 if (inst.a & bc.block_environment_class != 0) {
-                    std.debug.assert(exec.class_strict_depth > 0);
+                    if (exec.class_strict_depth == 0) {
+                        return vm.throwError("TypeError", "Invalid bytecode class strict depth underflow");
+                    }
                     exec.class_strict_depth -= 1;
                     vm.strict = if (exec.class_strict_depth > 0) true else exec.class_strict_base;
                 }
@@ -10257,8 +10262,9 @@ fn runChunk(
                 // threads through (a disposal error wraps it in a SuppressedError);
                 // any other completion is replaced by a throw only when disposal
                 // itself throws. `end_finally` then re-dispatches the record.
+                if (stack.items.len < 2) return vm.throwError("TypeError", "Invalid bytecode completion stack");
+                const kind = completionKindBelowTop(stack) orelse return vm.throwError("TypeError", "Invalid bytecode completion kind");
                 const kind_index = stack.items.len - 1;
-                const kind: Completion = @fromBackingInt(@intCast(@as(u8, @intFromFloat(stack.items[kind_index].asNum()))));
                 const body_err: ?Value = if (kind == .throw) stack.items[kind_index - 1] else null;
                 if (vm.env.disposables.items.len > 0 or vm.env.dispose_pending != null or body_err != null) {
                     if (try vm.disposeScope(vm.env, body_err)) |err| {
@@ -10274,8 +10280,9 @@ fn runChunk(
                 // exactly what DisposeResources' first "completion" argument is —
                 // and let the record fall through as normal; `dispose_scope 0`
                 // throws the accumulated error at the end.
+                if (stack.items.len < 2) return vm.throwError("TypeError", "Invalid bytecode completion stack");
+                const kind = completionKindBelowTop(stack) orelse return vm.throwError("TypeError", "Invalid bytecode completion kind");
                 const kind_index = stack.items.len - 1;
-                const kind: Completion = @fromBackingInt(@intCast(@as(u8, @intFromFloat(stack.items[kind_index].asNum()))));
                 if (kind == .throw) {
                     const thrown = stack.items[kind_index - 1];
                     vm.env.dispose_pending = thrown;
@@ -10318,9 +10325,11 @@ fn runChunk(
                 exec.environment_depth += 1;
             },
             .exit_with => {
+                if (exec.environment_depth == 0 or vm.env.parent == null) {
+                    return vm.throwError("TypeError", "Invalid bytecode with environment underflow");
+                }
                 vm.env = vm.env.parent.?;
                 if (gen) |g| g.env = vm.env;
-                std.debug.assert(exec.environment_depth > 0);
                 exec.environment_depth -= 1;
             },
             .make_regex => {
@@ -11021,6 +11030,9 @@ fn runChunk(
                     ip = fpc;
                 } else {
                     const drop_words = @as(usize, drop_records) * 2;
+                    if (drop_words > exec.stack.items.len or env_depth > exec.environment_depth) {
+                        return vm.throwError("TypeError", "Invalid bytecode abrupt jump unwind");
+                    }
                     exec.stack.shrinkRetainingCapacity(exec.stack.items.len - drop_words);
                     unwindEnvironmentToDepth(vm, gen, exec, env_depth);
                     ip = inst.a;
@@ -11347,7 +11359,9 @@ fn runChunk(
                 try stack.append(stack_alloc, Value.num(@floatFromInt(inst.a)));
             },
             .end_finally => {
-                const kind: Completion = @fromBackingInt(@intCast(@as(u8, @intFromFloat(stack.pop().?.asNum()))));
+                if (stack.items.len < 2) return vm.throwError("TypeError", "Invalid bytecode completion stack");
+                const kind = completionKindBelowTop(stack) orelse return vm.throwError("TypeError", "Invalid bytecode completion kind");
+                _ = stack.pop();
                 const cval = stack.pop().?;
                 switch (kind) {
                     .normal => {}, // fall through past the finally
@@ -11371,13 +11385,20 @@ fn runChunk(
                         }
                     },
                     .break_, .continue_ => {
+                        if (!cval.isNumber() or !std.math.isFinite(cval.asNum()) or cval.asNum() < 0 or cval.asNum() >= @as(f64, @floatFromInt(@as(u64, 1) << 52))) {
+                            return vm.throwError("TypeError", "Invalid bytecode abrupt jump completion");
+                        }
                         // Resume the bounded unwind: only the handlers the jump
                         // still owes (packed into cval) may run their finally.
                         const jump = abruptJumpTarget(cval);
+                        if (jump.pc > code.len) return vm.throwError("TypeError", "Invalid bytecode abrupt jump target");
                         if (try unwindHandlersBounded(vm, gen, exec, jump.pc, kind, jump.remaining, jump.env_depth, jump.drop_records)) |fpc|
                             ip = fpc
                         else {
                             const drop_words = @as(usize, jump.drop_records) * 2;
+                            if (drop_words > exec.stack.items.len or jump.env_depth > exec.environment_depth) {
+                                return vm.throwError("TypeError", "Invalid bytecode abrupt jump unwind");
+                            }
                             exec.stack.shrinkRetainingCapacity(exec.stack.items.len - drop_words);
                             unwindEnvironmentToDepth(vm, gen, exec, jump.env_depth);
                             ip = jump.pc;

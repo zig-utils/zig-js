@@ -341,12 +341,40 @@ const Decoder = struct {
     source: []const u8,
     objects: std.ArrayListUnmanaged(Object) = .empty,
     max_objects: usize = default_policy.max_objects,
+    decoded_elements: usize = 0,
     decoded_references: usize = 0,
     max_references: usize = default_policy.max_objects,
     allow_node_backrefs: bool = false,
     stack_floor: usize,
 
     const Object = struct { address: usize, type_index: u32, complete: bool = false };
+
+    fn minEncodedBytes(comptime T: type) usize {
+        if (T == ast.RuntimeSlot) return 0;
+        return switch (@typeInfo(T)) {
+            .void => 0,
+            .bool, .int, .@"enum", .optional => 1,
+            .float => @sizeOf(T),
+            .@"struct" => |info| blk: {
+                var sum: usize = 0;
+                inline for (info.field_types) |Field| sum += minEncodedBytes(Field);
+                break :blk sum;
+            },
+            .@"union" => |info| blk: {
+                var min_payload: usize = std.math.maxInt(usize);
+                inline for (info.field_types) |Field| {
+                    const fmin = minEncodedBytes(Field);
+                    if (fmin < min_payload) min_payload = fmin;
+                }
+                break :blk 1 + if (min_payload == std.math.maxInt(usize)) 0 else min_payload;
+            },
+            .pointer => |info| switch (info.size) {
+                .one, .slice => 1,
+                else => @compileError("script cache: unsupported pointer"),
+            },
+            else => @compileError("script cache: unsupported type " ++ @typeName(T)),
+        };
+    }
 
     fn byte(self: *Decoder) DecodeError!u8 {
         if (self.pos >= self.bytes.len) return error.Corrupt;
@@ -461,7 +489,12 @@ const Decoder = struct {
                 .one => return self.pointer(T, info.child),
                 .slice => {
                     if (info.child == u8) return self.string();
-                    const len = try self.length();
+                    const len = std.math.cast(usize, try self.varint()) orelse return error.Corrupt;
+                    const min_elem = comptime minEncodedBytes(info.child);
+                    if (min_elem > 0 and len > (self.bytes.len - self.pos) / min_elem) return error.Corrupt;
+                    if (len > self.max_objects - self.decoded_elements) return error.Corrupt;
+                    self.decoded_elements += len;
+                    if (len == 0) return &.{};
                     const items = try self.arena.alloc(info.child, len);
                     for (items) |*item| item.* = try self.value(info.child);
                     return items;

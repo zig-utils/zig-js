@@ -204,6 +204,9 @@ pub const LinkedGraph = struct {
     has_cycles: bool,
     has_async_modules: bool,
     estimated_bytes: usize,
+    total_edges: usize = 0,
+    peak_resolve_steps: usize = 0,
+    peak_namespace_exports: usize = 0,
 
     pub fn deinit(self: *LinkedGraph) void {
         self.arena.deinit();
@@ -252,6 +255,7 @@ fn resolveExportIterative(
     start_mod: u32,
     start_name: []const u8,
     limits: GraphLimits,
+    peak_steps: *usize,
 ) GraphError!ResolveExportResult {
     var resolve_set = std.HashMapUnmanaged(ResolveKey, void, ResolveKeyContext, 80).empty;
     defer resolve_set.deinit(scratch);
@@ -266,6 +270,7 @@ fn resolveExportIterative(
 
     while (worklist.pop()) |item| {
         steps += 1;
+        if (steps > peak_steps.*) peak_steps.* = steps;
         if (steps > limits.max_resolve_steps) return error.ResolveBudgetExceeded;
 
         const gop = try resolve_set.getOrPut(scratch, item);
@@ -495,11 +500,13 @@ pub fn linkGraph(
         if (async_scc) has_async_modules = true;
     }
 
-    // Build async parent / pending dependency edges:
-    // - Across SCCs: `u` waits on each unique async dependency `v` in an earlier SCC.
+    // Build async parent / pending dependency edges per ECMA-262 16.2.1.5.3:
+    // - Across SCCs: `u` waits on `cycle_root[v]` of each unique async
+    //   dependency SCC so external dependents never unblock before the entire
+    //   cyclic TLA SCC finishes settling at its cycle root.
     // - Inside an async SCC: `u` waits on non-back-edge dependencies `v`
-    //   (`eval_order[v] < eval_order[u]`) so cyclic TLA dependents never start
-    //   before earlier async SCC members settle, while remaining strictly acyclic.
+    //   (`eval_order[v] < eval_order[u]`) and the SCC's `cycle_root` waits on
+    //   every non-root member of its SCC, keeping the wait graph strictly acyclic.
     const pending_async = try scratch.alloc(u32, n);
     @memset(pending_async, 0);
     const async_parents_lists = try scratch.alloc(std.ArrayListUnmanaged(u32), n);
@@ -511,11 +518,28 @@ pub fn linkGraph(
         const u: u32 = @intCast(u_usize);
         for (dep_lists[u]) |v| {
             if (!scc_is_async[scc_id[v]]) continue;
-            if (scc_id[v] == scc_id[u] and eval_order[v] >= eval_order[u]) continue;
-            if (seen_dep[v] == u) continue;
-            seen_dep[v] = u;
+            const target: u32 = if (scc_id[v] != scc_id[u])
+                cycle_root[v]
+            else blk: {
+                if (eval_order[v] >= eval_order[u]) continue;
+                break :blk v;
+            };
+            if (seen_dep[target] == u) continue;
+            seen_dep[target] = u;
             pending_async[u] += 1;
-            try async_parents_lists[v].append(scratch, u);
+            try async_parents_lists[target].append(scratch, u);
+        }
+        // Ensure the cycle root of an async SCC waits on every non-root member
+        // in its SCC so external dependents waiting on `cycle_root` observe all
+        // SCC exports initialized.
+        if (scc_is_async[scc_id[u]] and cycle_root[u] == u) {
+            for (scc_members[scc_id[u]].items) |member| {
+                if (member == u) continue;
+                if (seen_dep[member] == u) continue;
+                seen_dep[member] = u;
+                pending_async[u] += 1;
+                try async_parents_lists[member].append(scratch, u);
+            }
         }
     }
 
@@ -544,6 +568,8 @@ pub fn linkGraph(
 
     const visited_star = try scratch.alloc(u32, n);
     @memset(visited_star, unvisited);
+    var peak_resolve_steps: usize = 0;
+    var peak_namespace_exports: usize = 0;
 
     for (inputs, 0..) |inp, u_usize| {
         const u: u32 = @intCast(u_usize);
@@ -563,7 +589,7 @@ pub fn linkGraph(
                 },
                 .default, .named => {
                     const lookup_name = if (ie.kind == .default) "default" else ie.import_name;
-                    const res = try resolveExportIterative(scratch, inputs, dep_lists, dep_idx, lookup_name, limits);
+                    const res = try resolveExportIterative(scratch, inputs, dep_lists, dep_idx, lookup_name, limits, &peak_resolve_steps);
                     switch (res) {
                         .found => |binding| {
                             imports[ii] = .{
@@ -577,6 +603,18 @@ pub fn linkGraph(
                         .ambiguous => return error.AmbiguousExport,
                     }
                 },
+            }
+        }
+
+        // 5a-2. Validate every `IndirectExportEntry` (`export { a as b } from "./dep"`)
+        //       per ECMA-262 16.2.1.6.4 step 1.
+        for (inp.indirect_exports) |ie| {
+            const dep_idx = dep_lists[u][ie.module_request_index];
+            const res = try resolveExportIterative(scratch, inputs, dep_lists, dep_idx, ie.import_name, limits, &peak_resolve_steps);
+            switch (res) {
+                .found => {},
+                .not_found => return error.UnresolvedExport,
+                .ambiguous => return error.AmbiguousExport,
             }
         }
 
@@ -608,12 +646,15 @@ pub fn linkGraph(
                 }
             }
         }
+        if (candidate_names.count() > peak_namespace_exports) {
+            peak_namespace_exports = candidate_names.count();
+        }
 
         var ns_slots: std.ArrayListUnmanaged(NamespaceExportSlot) = .empty;
         var it = candidate_names.keyIterator();
         while (it.next()) |name_ptr| {
             const exp_name = name_ptr.*;
-            const res = try resolveExportIterative(scratch, inputs, dep_lists, u, exp_name, limits);
+            const res = try resolveExportIterative(scratch, inputs, dep_lists, u, exp_name, limits, &peak_resolve_steps);
             switch (res) {
                 .found => |binding| {
                     try ns_slots.append(ga, .{
@@ -661,6 +702,9 @@ pub fn linkGraph(
         .has_cycles = has_cycles,
         .has_async_modules = has_async_modules,
         .estimated_bytes = est_bytes,
+        .total_edges = total_edges,
+        .peak_resolve_steps = peak_resolve_steps,
+        .peak_namespace_exports = peak_namespace_exports,
     };
 }
 
@@ -1012,6 +1056,15 @@ pub const ModuleGraphCache = struct {
         };
     }
 
+    fn checkGraphLimits(graph: *const LinkedGraph, limits: GraphLimits) GraphError!void {
+        if (graph.modules.len > limits.max_modules or
+            graph.total_edges > limits.max_edges or
+            graph.peak_namespace_exports > limits.max_namespace_exports)
+            return error.GraphLimitExceeded;
+        if (graph.peak_resolve_steps > limits.max_resolve_steps)
+            return error.ResolveBudgetExceeded;
+    }
+
     pub fn getOrLink(
         self: *ModuleGraphCache,
         inputs: []const ModuleInput,
@@ -1029,6 +1082,7 @@ pub const ModuleGraphCache = struct {
             defer self.unlock();
             for (self.entries.items, 0..) |entry, idx| {
                 if (std.mem.eql(u8, &entry.digest, &digest)) {
+                    try checkGraphLimits(&entry.graph, limits);
                     self.promoteToMruLocked(idx);
                     entry.retain();
                     self.hits += 1;
@@ -1082,7 +1136,7 @@ pub const ModuleGraphCache = struct {
                 if (self.entries.ensureTotalCapacity(self.allocator, @min(self.config.max_graphs, self.entries.items.len + 1))) |_| {
                     while (self.entries.items.len > 0 and
                         (self.entries.items.len >= self.config.max_graphs or
-                            self.current_bytes + est_bytes > self.config.max_bytes))
+                            est_bytes > self.config.max_bytes - self.current_bytes))
                     {
                         const victim = self.entries.pop().?;
                         self.current_bytes -= victim.estimated_bytes;
