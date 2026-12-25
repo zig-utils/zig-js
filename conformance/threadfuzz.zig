@@ -92,6 +92,7 @@ var watchdog_expect_timeout = std.atomic.Value(bool).init(false);
 var watchdog_context_lock: std.atomic.Mutex = .unlocked;
 var watchdog_context: ?*js.Context = null;
 var watchdog_case_name: []const u8 = "seed";
+var watchdog_thread: ?std.Thread = null;
 
 const watchdog_tsan_amplify_timeout_ms: i64 = 300_000;
 const watchdog_cleanup_grace_ms: i64 = 30_000;
@@ -227,7 +228,7 @@ fn startSeedWatchdog(timeout_ms: i64, timeout_explicit: bool) void {
         watchdog_enabled.store(false, .release);
         return;
     };
-    thread.detach();
+    watchdog_thread = thread;
 }
 
 fn stopSeedWatchdog() void {
@@ -236,6 +237,10 @@ fn stopSeedWatchdog() void {
     watchdog_active.store(false, .release);
     watchdog_context = null;
     watchdog_context_lock.unlock();
+    if (watchdog_thread) |thread| {
+        watchdog_thread = null;
+        thread.join();
+    }
 }
 
 fn noteSeedCase(profile: WatchdogProfile, seed: u64, comptime case_name: []const u8) void {

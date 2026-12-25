@@ -14973,14 +14973,14 @@ pub const Interpreter = struct {
         return saved;
     }
 
-    pub fn pushTempRoot(self: *Interpreter, v: Value) EvalError!usize {
+    pub fn pushTempRoot(self: *Interpreter, v: Value) error{OutOfMemory}!usize {
         if (self.gc == null) return 0;
         const mark = self.gc_temp_roots.items.len;
         try self.gc_temp_roots.append(self.gcRootAllocator(), v);
         return mark;
     }
 
-    pub fn pushTempRootSlice(self: *Interpreter, values: []const Value) EvalError!usize {
+    pub fn pushTempRootSlice(self: *Interpreter, values: []const Value) error{OutOfMemory}!usize {
         if (self.gc == null) return 0;
         const mark = self.gc_temp_roots.items.len;
         try self.gc_temp_roots.appendSlice(self.gcRootAllocator(), values);

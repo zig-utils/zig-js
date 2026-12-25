@@ -146,7 +146,7 @@ fn Analysis(comptime Error: type, comptime Visitor: type) type {
                 .for_stmt => |statement| {
                     const base = self.names.items.len;
                     defer self.names.shrinkRetainingCapacity(base);
-                    if (statement.init) |init| try self.appendLexical(init, depth);
+                    if (statement.init) |init| try self.appendLexical(init, depth + 1);
                     try self.scanBranch(statement.body, depth);
                 },
                 .for_in => |statement| {
@@ -165,7 +165,7 @@ fn Analysis(comptime Error: type, comptime Visitor: type) type {
                     defer self.names.shrinkRetainingCapacity(base);
                     // All cases share one CaseBlock, including declarations in
                     // cases that will not execute and tests before their case.
-                    for (statement.cases) |case| for (case.body) |child| try self.appendLexical(child, depth);
+                    for (statement.cases) |case| for (case.body) |child| try self.appendLexical(child, depth + 1);
                     for (statement.cases) |case| for (case.body) |child| try self.candidate(child);
                     for (statement.cases) |case| for (case.body) |child| try self.appendFunction(child);
                     for (statement.cases) |case| for (case.body) |child| try self.scanStatement(child, depth + 1);

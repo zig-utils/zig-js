@@ -4504,8 +4504,10 @@ pub fn relocateContextRoots(ctx: *ContextMod.Context, v: anytype) void {
         gc_relocation.rewriteValueSlot(v, &handle.value);
     for (ctx.protected_values.items) |handle|
         gc_relocation.rewriteValueSlot(v, &handle.value);
-    for (ctx.private_strong_roots.items) |root|
+    for (ctx.private_strong_roots.items) |root| {
         gc_relocation.rewriteValueSlot(v, &root.value);
+        if (root.boxed_slot) |alias| gc_relocation.rewriteValueSlot(v, alias);
+    }
     for (ctx.abort_signal_timeout_owners.items) |owner| {
         gc_relocation.rewriteRequiredSlot(v, Object, &owner.object);
         if (!owner.rooted) gc_relocation.rewriteValueSlot(v, &owner.root.value);

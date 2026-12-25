@@ -25,7 +25,7 @@ pub const std_options: std.Options = .{
     .logFn = log,
 };
 
-var log_err_count: usize = 0;
+var log_err_count: std.atomic.Value(usize) = .init(0);
 
 pub fn main(init: std.process.Init.Minimal) void {
     @disableInstrumentation();
@@ -148,7 +148,7 @@ pub fn main(init: std.process.Init.Minimal) void {
         });
         std.testing.environ = init.environ;
         std.testing.log_level = .warn;
-        log_err_count = 0;
+        log_err_count.store(0, .release);
 
         std.debug.print("{d}/{d} [{d}/{d}] {s}...", .{
             seen,
@@ -159,21 +159,26 @@ pub fn main(init: std.process.Init.Minimal) void {
         });
 
         const started_ns = nowNs();
-        const status: enum { ok, skip, fail } = if (test_fn.func()) |_|
-            .ok
-        else |err| switch (err) {
-            error.SkipZigTest => .skip,
+        var elapsed_ns: u64 = 0;
+        const status: enum { ok, skip, fail } = if (test_fn.func()) |_| blk: {
+            elapsed_ns = elapsedNs(started_ns, nowNs());
+            break :blk .ok;
+        } else |err| switch (err) {
+            error.SkipZigTest => blk: {
+                elapsed_ns = elapsedNs(started_ns, nowNs());
+                break :blk .skip;
+            },
             else => blk: {
+                elapsed_ns = elapsedNs(started_ns, nowNs());
+                const elapsed_ms_fail = elapsed_ns / std.time.ns_per_ms;
+                std.debug.print("FAIL ({t}, {d} ms)\n", .{ err, elapsed_ms_fail });
                 if (@errorReturnTrace()) |trace| {
-                    std.debug.print("FAIL ({t})\n", .{err});
                     std.debug.dumpErrorReturnTrace(trace);
                 }
                 break :blk .fail;
             },
         };
 
-        // Read the clock before `io_instance.deinit()`, which is what owns it.
-        const elapsed_ns = elapsedNs(started_ns, nowNs());
         total_ns +|= elapsed_ns;
         recordSlow(&slowest, test_fn.name, elapsed_ns);
 
@@ -192,11 +197,11 @@ pub fn main(init: std.process.Init.Minimal) void {
             },
             .fail => {
                 fail_count += 1;
-                std.debug.print("FAIL ({d} ms)\n", .{elapsed_ms});
             },
         }
-        if (log_err_count != 0) {
-            std.debug.print("{d} errors were logged by {s}\n", .{ log_err_count, test_fn.name });
+        const logged_errs = log_err_count.load(.acquire);
+        if (logged_errs != 0) {
+            std.debug.print("{d} errors were logged by {s}\n", .{ logged_errs, test_fn.name });
         }
         if (leaks != 0) {
             leak_count += 1;
@@ -333,7 +338,7 @@ fn log(
 ) void {
     @disableInstrumentation();
     if (@backingInt(message_level) <= @backingInt(std.log.Level.err)) {
-        log_err_count +|= 1;
+        _ = log_err_count.fetchAdd(1, .monotonic);
     }
     if (@backingInt(message_level) <= @backingInt(std.testing.log_level)) {
         std.debug.print(

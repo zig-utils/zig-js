@@ -21,14 +21,15 @@
 //! missed/duplicate slab visits, or non-zero final teardown residue.
 
 const std = @import("std");
+const engine_options = @import("engine_options");
 const engine_io = @import("engine_io.zig");
 const bc = @import("bytecode.zig");
 const value = @import("value.zig");
 const realm_snapshot = @import("realm_snapshot.zig");
 const module_graph = @import("module_graph.zig");
 const worker_channel = @import("worker_channel.zig");
-const intl_tz_cache = @import("intl_tz_cache.zig");
-const iana_offsets = @import("iana_offsets.zig");
+const intl_tz_cache = if (engine_options.enable_intl) @import("intl_tz_cache.zig") else struct {};
+const iana_offsets = if (engine_options.enable_intl) @import("iana_offsets.zig") else struct {};
 const gc_survival_policy = @import("gc_survival_policy.zig");
 const gc_parallel_sweep = @import("gc_parallel_sweep.zig");
 const bytecode_superops = @import("bytecode_superops.zig");
@@ -356,8 +357,17 @@ pub fn runRuntimeSoak(backing_allocator: std.mem.Allocator, config: SoakConfig) 
         });
         defer ch.deinit();
 
-        var tz_cache = intl_tz_cache.TimeZoneWindowCache.init();
-        var loc_cache = intl_tz_cache.LocaleLikelyCache.init();
+        const IntlSoakState = if (engine_options.enable_intl) struct {
+            tz: intl_tz_cache.TimeZoneWindowCache,
+            loc: intl_tz_cache.LocaleLikelyCache,
+        } else struct {
+            placeholder: u8 = 0,
+        };
+        var intl_state: IntlSoakState = if (comptime engine_options.enable_intl) .{
+            .tz = intl_tz_cache.TimeZoneWindowCache.init(),
+            .loc = intl_tz_cache.LocaleLikelyCache.init(),
+        } else .{};
+        if (comptime !engine_options.enable_intl) intl_state.placeholder = 1;
         var survival = gc_survival_policy.SurvivalPolicy.init(.{});
         var superop_budget = bytecode_superops.SuperOpBudget{ .max_bytes = config.superop_max_bytes };
 
@@ -412,19 +422,21 @@ pub fn runRuntimeSoak(backing_allocator: std.mem.Allocator, config: SoakConfig) 
                         if (ch.stats().current_capacity > 16) return error.SoakInvariantFailed;
                     },
                     .intl_date_gc_churn => {
-                        // DST shift + ISO round-trip + locale cache.
-                        const z = if ((op & 1) == 0) "America/New_York" else "Europe/London";
-                        const ts: i64 = if ((win & 4) == 0) 1_705_276_800 else 1_721_001_600;
-                        if (tz_cache.offsetAt(z, ts) != iana_offsets.offsetAt(z, ts))
-                            return error.SoakInvariantFailed;
-                        var iso_buf: [32]u8 = undefined;
-                        const iso = intl_tz_cache.DateIsoCodec.formatIsoUtc(ts * 1000, &iso_buf) orelse
-                            return error.SoakInvariantFailed;
-                        const parsed = intl_tz_cache.DateIsoCodec.parseIsoDateTime(iso) orelse
-                            return error.SoakInvariantFailed;
-                        if (parsed.epoch_ms != ts * 1000) return error.SoakInvariantFailed;
-                        _ = loc_cache.lookup("en", "", "");
-                        _ = loc_cache.lookup("zh", "", "tw");
+                        // DST shift + ISO round-trip + locale cache (gated on enable_intl for -Dslim=true).
+                        if (comptime engine_options.enable_intl) {
+                            const z = if ((op & 1) == 0) "America/New_York" else "Europe/London";
+                            const ts: i64 = if ((win & 4) == 0) 1_705_276_800 else 1_721_001_600;
+                            if (intl_state.tz.offsetAt(z, ts) != iana_offsets.offsetAt(z, ts))
+                                return error.SoakInvariantFailed;
+                            var iso_buf: [32]u8 = undefined;
+                            const iso = intl_tz_cache.DateIsoCodec.formatIsoUtc(ts * 1000, &iso_buf) orelse
+                                return error.SoakInvariantFailed;
+                            const parsed = intl_tz_cache.DateIsoCodec.parseIsoDateTime(iso) orelse
+                                return error.SoakInvariantFailed;
+                            if (parsed.epoch_ms != ts * 1000) return error.SoakInvariantFailed;
+                            _ = intl_state.loc.lookup("en", "", "");
+                            _ = intl_state.loc.lookup("zh", "", "tw");
+                        }
 
                         // Moving GC survival-policy phase shift (high vs low survival).
                         const high_surv = (win % 8) >= 4;
@@ -511,8 +523,8 @@ pub fn runRuntimeSoak(backing_allocator: std.mem.Allocator, config: SoakConfig) 
         channel_pushes = cs_final.pushes;
         channel_shrinks = cs_final.shrinks;
         channel_signals_elided = cs_final.signals_elided;
-        tz_hits = tz_cache.stats().hits;
-        locale_hits = loc_cache.stats().hits;
+        tz_hits = if (comptime engine_options.enable_intl) intl_state.tz.stats().hits else 0;
+        locale_hits = if (comptime engine_options.enable_intl) intl_state.loc.stats().hits else 0;
     }
 
     const final_snap = counter.snapshot();
@@ -558,8 +570,10 @@ test "runtime_soak: 24-window 4-phase runtime soak achieves flat memory plateau 
     try std.testing.expect(summary.module_evictions > 0);
     try std.testing.expect(summary.channel_shrinks >= 36);
     try std.testing.expect(summary.channel_signals_elided == summary.channel_pushes);
-    try std.testing.expect(summary.tz_hits > 0);
-    try std.testing.expect(summary.locale_hits > 0);
+    if (comptime engine_options.enable_intl) {
+        try std.testing.expect(summary.tz_hits > 0);
+        try std.testing.expect(summary.locale_hits > 0);
+    }
     try std.testing.expectEqual(@as(u64, 36), summary.gc_cycles_committed);
     try std.testing.expectEqual(@as(u64, 36 * 64), summary.gc_slabs_swept);
     try std.testing.expectEqual(@as(u64, 36), summary.superop_plans_built);

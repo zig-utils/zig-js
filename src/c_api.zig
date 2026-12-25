@@ -1352,7 +1352,10 @@ const PrivateCPUProfiler = struct {
     start_wall_us: i64 = 0,
     next_sample_mono_ns: i128 = 0,
     interval_us: u32 = 1000,
+    override_interval_us: ?u32 = null,
     samples: std.ArrayListUnmanaged(PrivateCPUProfileSample) = .empty,
+    string_arena: ?std.heap.ArenaAllocator = null,
+    string_intern: std.StringHashMapUnmanaged(void) = .empty,
     dropped_samples: usize = 0,
 
     fn acquire(self: *PrivateCPUProfiler) void {
@@ -1366,15 +1369,30 @@ const PrivateCPUProfiler = struct {
         self.lock.unlock();
     }
 
+    fn internString(self: *PrivateCPUProfiler, allocator: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}![]const u8 {
+        if (bytes.len == 0) return "";
+        if (self.string_intern.getKey(bytes)) |existing| return existing;
+        if (self.string_arena == null) self.string_arena = std.heap.ArenaAllocator.init(allocator);
+        const copy = try self.string_arena.?.allocator().dupe(u8, bytes);
+        try self.string_intern.put(allocator, copy, {});
+        return copy;
+    }
+
     fn clearSamples(self: *PrivateCPUProfiler, allocator: std.mem.Allocator) void {
         for (self.samples.items) |sample| allocator.free(sample.frames);
         self.samples.clearRetainingCapacity();
+        self.string_intern.clearRetainingCapacity();
+        if (self.string_arena) |*arena| {
+            arena.deinit();
+            self.string_arena = null;
+        }
         self.dropped_samples = 0;
     }
 
     fn deinit(self: *PrivateCPUProfiler, allocator: std.mem.Allocator) void {
         self.clearSamples(allocator);
         self.samples.deinit(allocator);
+        self.string_intern.deinit(allocator);
     }
 };
 
@@ -2058,11 +2076,56 @@ fn privateHeapSnapshotCellId(group: *CContextGroup, pointer: *anyopaque) !u64 {
     return privateHeapSnapshotCellIdUsing(group, pointer, newCPrivateIdentityHashContext);
 }
 
+const PrivateHeapSnapshotScope = struct {
+    group: *CContextGroup,
+    temp_machine: interp.Interpreter = undefined,
+    pushed_machine: bool = false,
+    mutator_stop: ?Context.MutatorStop = null,
+    api_locked: bool = false,
+
+    fn enter(self: *PrivateHeapSnapshotScope) error{OutOfMemory}!void {
+        const primary = self.group.primary;
+        primary.assertOwnerThread();
+        privateGroupApiLock(self.group);
+        self.api_locked = true;
+        errdefer self.leave();
+
+        if (primary.gc != null) {
+            primary.collectGarbageForHost();
+            self.group.reconcilePrivateObjectBoxes();
+        }
+        if (primary.parallel_js) {
+            const active_machine: *interp.Interpreter = blk: {
+                if (gc_mod.currentInterpreter()) |current| {
+                    if (current.gc_realm_context == @as(*anyopaque, @ptrCast(primary))) break :blk current;
+                }
+                self.temp_machine = primary.interpreter();
+                try primary.pushActiveInterpreter(&self.temp_machine);
+                self.pushed_machine = true;
+                break :blk &self.temp_machine;
+            };
+            self.mutator_stop = primary.beginMutatorStop(active_machine);
+        }
+    }
+
+    fn leave(self: *PrivateHeapSnapshotScope) void {
+        if (self.mutator_stop) |*stop| {
+            stop.end();
+            self.mutator_stop = null;
+        }
+        if (self.pushed_machine) {
+            self.group.primary.popActiveInterpreter(&self.temp_machine);
+            self.pushed_machine = false;
+        }
+        if (self.api_locked) {
+            privateGroupApiUnlock(self.group);
+            self.api_locked = false;
+        }
+    }
+};
+
 fn privateBuildHeapSnapshotGraph(group: *CContextGroup, allocator: std.mem.Allocator) !ReachabilityVisitor {
-    // GCDebugging snapshots are taken after a full collection. Arena VMs have
-    // VM-lifetime storage, but use the same semantic root walk and weak-edge
-    // policy, so their graph still contains exactly the strongly reachable set.
-    if (group.primary.gc != null) group.primary.collectGarbageForHost();
+    group.primary.assertOwnerThread();
     var visitor = ReachabilityVisitor{ .allocator = allocator };
     errdefer visitor.deinit();
     var primary_binding = gc_mod.Binding{ .context = group.primary };
@@ -2258,6 +2321,9 @@ fn privateHeapSnapshotClassName(node: PrivateHeapSnapshotNode) []const u8 {
 }
 
 fn privateGenerateHeapSnapshotV8(group: *CContextGroup, allocator: std.mem.Allocator) ![]u8 {
+    var scope: PrivateHeapSnapshotScope = .{ .group = group };
+    try scope.enter();
+    defer scope.leave();
     var visitor = try privateBuildHeapSnapshotGraph(group, allocator);
     defer visitor.deinit();
     const snapshot_nodes = try privateHeapSnapshotNodes(group, &visitor, allocator);
@@ -2322,6 +2388,9 @@ fn privateGenerateHeapSnapshotV8(group: *CContextGroup, allocator: std.mem.Alloc
 }
 
 fn privateGenerateHeapSnapshotGCDebugging(group: *CContextGroup, allocator: std.mem.Allocator) ![]u8 {
+    var scope: PrivateHeapSnapshotScope = .{ .group = group };
+    try scope.enter();
+    defer scope.leave();
     var visitor = try privateBuildHeapSnapshotGraph(group, allocator);
     defer visitor.deinit();
     const snapshot_nodes = try privateHeapSnapshotNodes(group, &visitor, allocator);
@@ -2408,6 +2477,9 @@ fn privateSnapshotAppendMarkdownText(
 }
 
 fn privateGenerateHeapProfile(group: *CContextGroup, allocator: std.mem.Allocator) ![]u8 {
+    var scope: PrivateHeapSnapshotScope = .{ .group = group };
+    try scope.enter();
+    defer scope.leave();
     var visitor = try privateBuildHeapSnapshotGraph(group, allocator);
     defer visitor.deinit();
     const nodes = try privateHeapSnapshotNodes(group, &visitor, allocator);
@@ -4289,6 +4361,46 @@ fn privateJSHostFunctionNative(
         if (slot.* == .empty) return error.OutOfMemory;
     }
 
+    // Protect all cell handles in the CallFrame across the host callback so a
+    // moving GC triggered by user/host code keeps every Boxed handle live and
+    // updated (matching `hostCallbackNative`).
+    var protected_callee = false;
+    var protected_this = false;
+    var protected_args: usize = 0;
+    defer {
+        for (registers[6 .. 6 + protected_args]) |enc| {
+            if (enc.isCell()) {
+                if (privateBoxedFrom(enc)) |boxed| _ = valueUnprotectInContext(record.context, boxed, @ptrCast(boxed));
+            }
+        }
+        if (protected_this) {
+            if (privateBoxedFrom(registers[5])) |boxed| _ = valueUnprotectInContext(record.context, boxed, @ptrCast(boxed));
+        }
+        if (protected_callee) {
+            if (privateBoxedFrom(registers[3])) |boxed| _ = valueUnprotectInContext(record.context, boxed, @ptrCast(boxed));
+        }
+    }
+    if (registers[3].isCell()) {
+        if (privateBoxedFrom(registers[3])) |boxed| {
+            if (!valueProtectInContext(record.context, boxed, @ptrCast(boxed))) return error.OutOfMemory;
+            protected_callee = true;
+        }
+    }
+    if (registers[5].isCell()) {
+        if (privateBoxedFrom(registers[5])) |boxed| {
+            if (!valueProtectInContext(record.context, boxed, @ptrCast(boxed))) return error.OutOfMemory;
+            protected_this = true;
+        }
+    }
+    for (registers[6..]) |enc| {
+        if (enc.isCell()) {
+            if (privateBoxedFrom(enc)) |boxed| {
+                if (!valueProtectInContext(record.context, boxed, @ptrCast(boxed))) return error.OutOfMemory;
+            }
+        }
+        protected_args += 1;
+    }
+
     const frame: *PrivateCallFrame = @ptrCast(@alignCast(registers.ptr));
     const caller_frame = machine.stack_trace_call_frame;
     if (caller_frame) |caller| machine.resolveStackTraceFrameLocation(caller);
@@ -4457,31 +4569,42 @@ export fn JSFunction__createFromZig(
         .proto = machine.functionProto(),
         .private_data = @ptrCast(record),
     };
+    const obj_root = machine.pushTempRoot(Value.obj(object)) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    defer machine.restoreTempRoots(obj_root);
     const function_attr: value.PropAttr = .{
         .writable = false,
         .enumerable = false,
         .configurable = true,
     };
-    object.setOwn(context.arena(), context.root_shape, "length", Value.num(@floatFromInt(arg_count))) catch |err| {
+    machine.tempRoot(obj_root, Value.obj(object)).asObj().setOwn(context.arena(), context.root_shape, "length", Value.num(@floatFromInt(arg_count))) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    object.setAttr(context.arena(), "length", function_attr) catch |err| {
+    machine.tempRoot(obj_root, Value.obj(object)).asObj().setAttr(context.arena(), "length", function_attr) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    object.setOwn(context.arena(), context.root_shape, "name", Value.strAlloc(context.arena(), name_copy) catch |err| {
-        privateSetPendingAbrupt(context, &machine, err);
-        return .empty;
-    }) catch |err| {
+    const name_val = Value.strAlloc(context.arena(), name_copy) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    object.setAttr(context.arena(), "name", function_attr) catch |err| {
+    const name_root = machine.pushTempRoot(name_val) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    return privateEncodeResult(context, &machine, Value.obj(object));
+    defer machine.restoreTempRoots(name_root);
+    machine.tempRoot(obj_root, Value.obj(object)).asObj().setOwn(context.arena(), context.root_shape, "name", machine.tempRoot(name_root, name_val)) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    machine.tempRoot(obj_root, Value.obj(object)).asObj().setAttr(context.arena(), "name", function_attr) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    return privateEncodeResult(context, &machine, machine.tempRoot(obj_root, Value.obj(object)));
 }
 
 fn privateFFIFunctionName(symbol_name: ?*const PrivateZigString) PrivateBunString {
@@ -5514,6 +5637,7 @@ export fn Bun__getCanonicalEncodingName(
 fn privateLatin1ToWTF8(allocator: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}![]u8 {
     const capacity = std.math.mul(usize, bytes.len, 2) catch return error.OutOfMemory;
     const out = try allocator.alloc(u8, capacity);
+    errdefer allocator.free(out);
     var used: usize = 0;
     for (bytes) |byte| {
         if (byte < 0x80) {
@@ -5525,7 +5649,9 @@ fn privateLatin1ToWTF8(allocator: std.mem.Allocator, bytes: []const u8) error{Ou
             used += 2;
         }
     }
-    return allocator.realloc(out, used) catch out[0..used];
+    if (used == out.len) return out;
+    if (allocator.resize(out, used)) return out[0..used];
+    return allocator.realloc(out, used);
 }
 
 fn privateAppendWTF8CodeUnit(out: []u8, used: *usize, unit: u16) void {
@@ -5547,6 +5673,7 @@ fn privateAppendWTF8CodeUnit(out: []u8, used: *usize, unit: u16) void {
 fn privateUTF16ToWTF8(allocator: std.mem.Allocator, units: []align(1) const u16) error{OutOfMemory}![]u8 {
     const capacity = std.math.mul(usize, units.len, 3) catch return error.OutOfMemory;
     const out = try allocator.alloc(u8, capacity);
+    errdefer allocator.free(out);
     var input: usize = 0;
     var used: usize = 0;
     while (input < units.len) : (input += 1) {
@@ -5567,7 +5694,9 @@ fn privateUTF16ToWTF8(allocator: std.mem.Allocator, units: []align(1) const u16)
             privateAppendWTF8CodeUnit(out, &used, first);
         }
     }
-    return allocator.realloc(out, used) catch out[0..used];
+    if (used == out.len) return out;
+    if (allocator.resize(out, used)) return out[0..used];
+    return allocator.realloc(out, used);
 }
 
 fn privateUTF8PrefixAsWTF8(
@@ -5579,6 +5708,7 @@ fn privateUTF8PrefixAsWTF8(
     const limit = max_utf16_units.?;
     const capacity = std.math.add(usize, bytes.len, 3) catch return error.OutOfMemory;
     const out = try allocator.alloc(u8, capacity);
+    errdefer allocator.free(out);
     var input: usize = 0;
     var used: usize = 0;
     var units: usize = 0;
@@ -5602,7 +5732,9 @@ fn privateUTF8PrefixAsWTF8(
         used += sequence_len;
         input += sequence_len;
     }
-    return allocator.realloc(out, used) catch out[0..used];
+    if (used == out.len) return out;
+    if (allocator.resize(out, used)) return out[0..used];
+    return allocator.realloc(out, used);
 }
 
 fn privateBunStringValue(
@@ -6882,7 +7014,9 @@ fn privateStringBuilderUTF8ReplacingInvalid(allocator: std.mem.Allocator, bytes:
         }
         input += sequence_len;
     }
-    return allocator.realloc(units, output) catch units[0..output];
+    if (output == units.len) return units;
+    if (allocator.resize(units, output)) return units[0..output];
+    return allocator.realloc(units, output);
 }
 
 fn privateStringBuilderBunStringUnits(
@@ -7054,9 +7188,12 @@ fn privateRegularExpressionWTF8(
 ) error{OutOfMemory}![]u8 {
     const capacity = std.math.mul(usize, units.len, 3) catch return error.OutOfMemory;
     const out = try allocator.alloc(u8, capacity);
+    errdefer allocator.free(out);
     var used: usize = 0;
     for (units) |unit| privateAppendWTF8CodeUnit(out, &used, unit);
-    return allocator.realloc(out, used) catch out[0..used];
+    if (used == out.len) return out;
+    if (allocator.resize(out, used)) return out[0..used];
+    return allocator.realloc(out, used);
 }
 
 fn privateRegularExpressionByteOffset(units: []const u16, unit_offset: usize) usize {
@@ -8120,14 +8257,18 @@ const private_dont_delete_attr: value.PropAttr = .{
 fn privateSystemErrorInstallField(
     context: *Context,
     machine: *interp.Interpreter,
-    object: *Object,
+    object_root: usize,
+    fallback_object: Value,
     comptime name: []const u8,
     string: *const PrivateBunString,
 ) error{OutOfMemory}!void {
     if (string.tag == .empty) return;
     const field = privateBunStringValue(context, string, null) catch return;
-    try object.setOwn(machine.arena, machine.root_shape, name, field);
-    try object.setAttr(machine.arena, name, private_dont_delete_attr);
+    const field_root = try machine.pushTempRoot(field);
+    defer machine.restoreTempRoots(field_root);
+    const live_object = machine.tempRoot(object_root, fallback_object).asObj();
+    try live_object.setOwn(machine.arena, machine.root_shape, name, machine.tempRoot(field_root, field));
+    try machine.tempRoot(object_root, fallback_object).asObj().setAttr(machine.arena, name, private_dont_delete_attr);
 }
 
 fn privateSystemErrorNumber(
@@ -8165,10 +8306,6 @@ export fn SystemError__toErrorInstance(this: ?*const PrivateSystemError, global:
     const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
     if (group.pending_exception != null or this == null) return .empty;
     const system_error = this.?;
-    const message_value = privateBunStringValue(context, &system_error.message, null) catch |err| {
-        privatePublishBunStringError(context, err);
-        return .empty;
-    };
 
     const gc_saved = gc_mod.setActiveContext(context);
     defer gc_mod.restoreActiveContext(gc_saved);
@@ -8181,23 +8318,44 @@ export fn SystemError__toErrorInstance(this: ?*const PrivateSystemError, global:
     };
     defer context.popActiveInterpreter(&machine);
 
-    const message_bytes = privateCanonicalStringBytes(context, message_value) catch {
-        privateSetPendingAbrupt(context, &machine, error.OutOfMemory);
+    const message_value = privateBunStringValue(context, &system_error.message, null) catch |err| {
+        privatePublishBunStringError(context, err);
         return .empty;
     };
-    const result = machine.makeError("Error", message_bytes) catch |err| {
+    const msg_root = machine.pushTempRoot(message_value) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    const object = result.asObj();
+    defer machine.restoreTempRoots(msg_root);
+
+    const message_bytes = privateCanonicalStringBytes(context, machine.tempRoot(msg_root, message_value)) catch {
+        privateSetPendingAbrupt(context, &machine, error.OutOfMemory);
+        return .empty;
+    };
+    const message_copy = gpa.dupe(u8, message_bytes) catch {
+        privateSetPendingAbrupt(context, &machine, error.OutOfMemory);
+        return .empty;
+    };
+    defer gpa.free(message_copy);
+    const result = machine.makeError("Error", message_copy) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    const result_root = machine.pushTempRoot(result) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    defer machine.restoreTempRoots(result_root);
+
     // JSC materializes an own `message` property even for the empty string;
     // makeError only installs one for non-empty messages.
-    if (message_bytes.len == 0) {
-        object.setOwn(machine.arena, machine.root_shape, "message", Value.staticStr("")) catch |err| {
+    if (message_copy.len == 0) {
+        const live_obj = machine.tempRoot(result_root, result).asObj();
+        live_obj.setOwn(machine.arena, machine.root_shape, "message", Value.staticStr("")) catch |err| {
             privateSetPendingAbrupt(context, &machine, err);
             return .empty;
         };
-        object.setAttr(machine.arena, "message", .{
+        machine.tempRoot(result_root, result).asObj().setAttr(machine.arena, "message", .{
             .writable = true,
             .enumerable = false,
             .configurable = true,
@@ -8207,28 +8365,28 @@ export fn SystemError__toErrorInstance(this: ?*const PrivateSystemError, global:
         };
     }
     inline for (.{ "code", "path", "dest" }) |name| {
-        privateSystemErrorInstallField(context, &machine, object, name, &@field(system_error, name)) catch |err| {
+        privateSystemErrorInstallField(context, &machine, result_root, result, name, &@field(system_error, name)) catch |err| {
             privateSetPendingAbrupt(context, &machine, err);
             return .empty;
         };
     }
     if (system_error.fd >= 0) {
-        privateSystemErrorNumber(&machine, object, "fd", system_error.fd) catch |err| {
+        privateSystemErrorNumber(&machine, machine.tempRoot(result_root, result).asObj(), "fd", system_error.fd) catch |err| {
             privateSetPendingAbrupt(context, &machine, err);
             return .empty;
         };
     }
     inline for (.{ "syscall", "hostname" }) |name| {
-        privateSystemErrorInstallField(context, &machine, object, name, &@field(system_error, name)) catch |err| {
+        privateSystemErrorInstallField(context, &machine, result_root, result, name, &@field(system_error, name)) catch |err| {
             privateSetPendingAbrupt(context, &machine, err);
             return .empty;
         };
     }
-    privateSystemErrorNumber(&machine, object, "errno", system_error.errno) catch |err| {
+    privateSystemErrorNumber(&machine, machine.tempRoot(result_root, result).asObj(), "errno", system_error.errno) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    return privateEncodeResult(context, &machine, result);
+    return privateEncodeResult(context, &machine, machine.tempRoot(result_root, result));
 }
 
 /// The pinned Bun `SystemError__toErrorInstanceWithInfoObject` bridge: the
@@ -8242,38 +8400,6 @@ export fn SystemError__toErrorInstanceWithInfoObject(this: ?*const PrivateSystem
     const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
     if (group.pending_exception != null or this == null) return .empty;
     const system_error = this.?;
-    const code_value = privateBunStringValue(context, &system_error.code, null) catch |err| {
-        privatePublishBunStringError(context, err);
-        return .empty;
-    };
-    const syscall_value = privateBunStringValue(context, &system_error.syscall, null) catch |err| {
-        privatePublishBunStringError(context, err);
-        return .empty;
-    };
-    const message_value = privateBunStringValue(context, &system_error.message, null) catch |err| {
-        privatePublishBunStringError(context, err);
-        return .empty;
-    };
-    const syscall_bytes = privateCanonicalStringBytes(context, syscall_value) catch {
-        privatePublishBunStringError(context, error.OutOfMemory);
-        return .empty;
-    };
-    const code_bytes = privateCanonicalStringBytes(context, code_value) catch {
-        privatePublishBunStringError(context, error.OutOfMemory);
-        return .empty;
-    };
-    const message_bytes = privateCanonicalStringBytes(context, message_value) catch {
-        privatePublishBunStringError(context, error.OutOfMemory);
-        return .empty;
-    };
-    const summary = std.fmt.allocPrint(
-        context.arena(),
-        "A system error occurred: {s} returned {s} ({s})",
-        .{ syscall_bytes, code_bytes, message_bytes },
-    ) catch {
-        privatePublishBunStringError(context, error.OutOfMemory);
-        return .empty;
-    };
 
     const gc_saved = gc_mod.setActiveContext(context);
     defer gc_mod.restoreActiveContext(gc_saved);
@@ -8286,29 +8412,86 @@ export fn SystemError__toErrorInstanceWithInfoObject(this: ?*const PrivateSystem
     };
     defer context.popActiveInterpreter(&machine);
 
+    const code_value = privateBunStringValue(context, &system_error.code, null) catch |err| {
+        privatePublishBunStringError(context, err);
+        return .empty;
+    };
+    const code_root = machine.pushTempRoot(code_value) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    defer machine.restoreTempRoots(code_root);
+
+    const syscall_value = privateBunStringValue(context, &system_error.syscall, null) catch |err| {
+        privatePublishBunStringError(context, err);
+        return .empty;
+    };
+    const syscall_root = machine.pushTempRoot(syscall_value) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    defer machine.restoreTempRoots(syscall_root);
+
+    const message_value = privateBunStringValue(context, &system_error.message, null) catch |err| {
+        privatePublishBunStringError(context, err);
+        return .empty;
+    };
+    const message_root = machine.pushTempRoot(message_value) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    defer machine.restoreTempRoots(message_root);
+
+    const syscall_bytes = privateCanonicalStringBytes(context, machine.tempRoot(syscall_root, syscall_value)) catch {
+        privatePublishBunStringError(context, error.OutOfMemory);
+        return .empty;
+    };
+    const code_bytes = privateCanonicalStringBytes(context, machine.tempRoot(code_root, code_value)) catch {
+        privatePublishBunStringError(context, error.OutOfMemory);
+        return .empty;
+    };
+    const message_bytes = privateCanonicalStringBytes(context, machine.tempRoot(message_root, message_value)) catch {
+        privatePublishBunStringError(context, error.OutOfMemory);
+        return .empty;
+    };
+    const summary = std.fmt.allocPrint(
+        gpa,
+        "A system error occurred: {s} returned {s} ({s})",
+        .{ syscall_bytes, code_bytes, message_bytes },
+    ) catch {
+        privatePublishBunStringError(context, error.OutOfMemory);
+        return .empty;
+    };
+    defer gpa.free(summary);
+
     const result = machine.makeError("Error", summary) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    const object = result.asObj();
+    const result_root = machine.pushTempRoot(result) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    defer machine.restoreTempRoots(result_root);
+
     const dont_enum_attr: value.PropAttr = .{
         .writable = true,
         .enumerable = false,
         .configurable = true,
     };
-    object.setOwn(machine.arena, machine.root_shape, "name", Value.staticStr("SystemError")) catch |err| {
+    machine.tempRoot(result_root, result).asObj().setOwn(machine.arena, machine.root_shape, "name", Value.staticStr("SystemError")) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    object.setAttr(machine.arena, "name", dont_enum_attr) catch |err| {
+    machine.tempRoot(result_root, result).asObj().setAttr(machine.arena, "name", dont_enum_attr) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    object.setOwn(machine.arena, machine.root_shape, "code", Value.staticStr("ERR_SYSTEM_ERROR")) catch |err| {
+    machine.tempRoot(result_root, result).asObj().setOwn(machine.arena, machine.root_shape, "code", Value.staticStr("ERR_SYSTEM_ERROR")) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    object.setAttr(machine.arena, "code", dont_enum_attr) catch |err| {
+    machine.tempRoot(result_root, result).asObj().setAttr(machine.arena, "code", dont_enum_attr) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
@@ -8316,42 +8499,47 @@ export fn SystemError__toErrorInstanceWithInfoObject(this: ?*const PrivateSystem
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    const info_object = info.asObj();
-    privateSystemErrorInstallValue(&machine, info_object, "code", code_value) catch |err| {
+    const info_root = machine.pushTempRoot(info) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    defer machine.restoreTempRoots(info_root);
+
+    privateSystemErrorInstallValue(&machine, machine.tempRoot(info_root, info).asObj(), "code", machine.tempRoot(code_root, code_value)) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
     // The pinned bridge installs `info.code` before exposing `info`, so the
     // error's own order is name, code, info, syscall, errno.
-    object.setOwn(machine.arena, machine.root_shape, "info", info) catch |err| {
+    machine.tempRoot(result_root, result).asObj().setOwn(machine.arena, machine.root_shape, "info", machine.tempRoot(info_root, info)) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    object.setAttr(machine.arena, "info", private_dont_delete_attr) catch |err| {
+    machine.tempRoot(result_root, result).asObj().setAttr(machine.arena, "info", private_dont_delete_attr) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    privateSystemErrorInstallValue(&machine, object, "syscall", syscall_value) catch |err| {
+    privateSystemErrorInstallValue(&machine, machine.tempRoot(result_root, result).asObj(), "syscall", machine.tempRoot(syscall_root, syscall_value)) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    privateSystemErrorInstallValue(&machine, info_object, "syscall", syscall_value) catch |err| {
+    privateSystemErrorInstallValue(&machine, machine.tempRoot(info_root, info).asObj(), "syscall", machine.tempRoot(syscall_root, syscall_value)) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    privateSystemErrorInstallValue(&machine, info_object, "message", message_value) catch |err| {
+    privateSystemErrorInstallValue(&machine, machine.tempRoot(info_root, info).asObj(), "message", machine.tempRoot(message_root, message_value)) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    privateSystemErrorNumber(&machine, info_object, "errno", system_error.errno) catch |err| {
+    privateSystemErrorNumber(&machine, machine.tempRoot(info_root, info).asObj(), "errno", system_error.errno) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    privateSystemErrorNumber(&machine, object, "errno", system_error.errno) catch |err| {
+    privateSystemErrorNumber(&machine, machine.tempRoot(result_root, result).asObj(), "errno", system_error.errno) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    return privateEncodeResult(context, &machine, result);
+    return privateEncodeResult(context, &machine, machine.tempRoot(result_root, result));
 }
 
 fn privateMakeAggregateError(
@@ -8360,23 +8548,27 @@ fn privateMakeAggregateError(
     message: []const u8,
     cause: Value,
 ) !Value {
+    const roots = try machine.pushTempRootSlice(&.{ errors, cause });
+    defer machine.restoreTempRoots(roots);
     const result = try machine.makeError("AggregateError", message);
-    const object = result.asObj();
-    try object.setOwn(machine.arena, machine.root_shape, "errors", errors);
-    try object.setAttr(machine.arena, "errors", .{
+    const result_root = try machine.pushTempRoot(result);
+    defer machine.restoreTempRoots(result_root);
+    try machine.tempRoot(result_root, result).asObj().setOwn(machine.arena, machine.root_shape, "errors", machine.tempRoot(roots, errors));
+    try machine.tempRoot(result_root, result).asObj().setAttr(machine.arena, "errors", .{
         .writable = true,
         .enumerable = false,
         .configurable = true,
     });
-    if (!cause.isUndefined()) {
-        try object.setOwn(machine.arena, machine.root_shape, "cause", cause);
-        try object.setAttr(machine.arena, "cause", .{
+    const live_cause = machine.tempRoot(roots + 1, cause);
+    if (!live_cause.isUndefined()) {
+        try machine.tempRoot(result_root, result).asObj().setOwn(machine.arena, machine.root_shape, "cause", live_cause);
+        try machine.tempRoot(result_root, result).asObj().setAttr(machine.arena, "cause", .{
             .writable = true,
             .enumerable = false,
             .configurable = true,
         });
     }
-    return result;
+    return machine.tempRoot(result_root, result);
 }
 
 export fn JSC__JSGlobalObject__createAggregateError(
@@ -8390,10 +8582,6 @@ export fn JSC__JSGlobalObject__createAggregateError(
     const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
     if (group.pending_exception != null) return .empty;
 
-    const message_value = privateZigStringValue(context, message) catch |err| {
-        privatePublishBunStringError(context, err);
-        return .empty;
-    };
     const gc_saved = gc_mod.setActiveContext(context);
     defer gc_mod.restoreActiveContext(gc_saved);
     const sa_saved = strcell.setActiveArena(context.arena());
@@ -8405,15 +8593,32 @@ export fn JSC__JSGlobalObject__createAggregateError(
     };
     defer context.popActiveInterpreter(&machine);
 
+    const message_value = privateZigStringValue(context, message) catch |err| {
+        privatePublishBunStringError(context, err);
+        return .empty;
+    };
+    const msg_root = machine.pushTempRoot(message_value) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    defer machine.restoreTempRoots(msg_root);
+
     if (errors_count > std.math.maxInt(u32) or (errors == null and errors_count != 0)) {
         const err = machine.throwError("RangeError", "Invalid AggregateError length");
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     }
-    const values: []Value = if (errors_count == 0) &.{} else context.arena().alloc(Value, errors_count) catch |err| {
-        privateSetPendingAbrupt(context, &machine, err);
-        return .empty;
-    };
+    var inline_values: [16]Value = undefined;
+    const values: []Value = if (errors_count == 0)
+        &.{}
+    else if (errors_count <= inline_values.len)
+        inline_values[0..errors_count]
+    else
+        gpa.alloc(Value, errors_count) catch |err| {
+            privateSetPendingAbrupt(context, &machine, err);
+            return .empty;
+        };
+    defer if (errors_count > inline_values.len) gpa.free(values);
     if (errors_count > 0) {
         for (errors[0..errors_count], values) |encoded, *slot| {
             slot.* = privateValueFrom(global, encoded) orelse {
@@ -8423,19 +8628,38 @@ export fn JSC__JSGlobalObject__createAggregateError(
             };
         }
     }
+    const values_root = machine.pushTempRootSlice(values) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    defer machine.restoreTempRoots(values_root);
+
     const array = machine.newArray() catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    for (values) |item| array.asObj().appendElement(context.arena(), item) catch |err| {
+    const array_root = machine.pushTempRoot(array) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    const message_bytes = privateCanonicalStringBytes(context, message_value) catch {
+    defer machine.restoreTempRoots(array_root);
+    for (0..errors_count) |index| {
+        const item = machine.tempRoot(values_root + index, values[index]);
+        machine.tempRoot(array_root, array).asObj().appendElement(context.arena(), item) catch |err| {
+            privateSetPendingAbrupt(context, &machine, err);
+            return .empty;
+        };
+    }
+    const message_bytes = privateCanonicalStringBytes(context, machine.tempRoot(msg_root, message_value)) catch {
         privateSetPendingAbrupt(context, &machine, error.OutOfMemory);
         return .empty;
     };
-    const result = privateMakeAggregateError(&machine, array, message_bytes, Value.undef()) catch |err| {
+    const message_copy = gpa.dupe(u8, message_bytes) catch {
+        privateSetPendingAbrupt(context, &machine, error.OutOfMemory);
+        return .empty;
+    };
+    defer gpa.free(message_copy);
+    const result = privateMakeAggregateError(&machine, machine.tempRoot(array_root, array), message_copy, Value.undef()) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
@@ -8453,10 +8677,6 @@ export fn JSC__JSGlobalObject__createAggregateErrorWithArray(
     const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
     if (group.pending_exception != null) return .empty;
 
-    const message_value = privateBunStringValue(context, &message, null) catch |err| {
-        privatePublishBunStringError(context, err);
-        return .empty;
-    };
     const gc_saved = gc_mod.setActiveContext(context);
     defer gc_mod.restoreActiveContext(gc_saved);
     const sa_saved = strcell.setActiveArena(context.arena());
@@ -8483,11 +8703,37 @@ export fn JSC__JSGlobalObject__createAggregateErrorWithArray(
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    const message_bytes = privateCanonicalStringBytes(context, message_value) catch {
+    const roots = machine.pushTempRootSlice(&.{ errors_value, cause }) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    defer machine.restoreTempRoots(roots);
+
+    const message_value = privateBunStringValue(context, &message, null) catch |err| {
+        privatePublishBunStringError(context, err);
+        return .empty;
+    };
+    const msg_root = machine.pushTempRoot(message_value) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    defer machine.restoreTempRoots(msg_root);
+
+    const message_bytes = privateCanonicalStringBytes(context, machine.tempRoot(msg_root, message_value)) catch {
         privateSetPendingAbrupt(context, &machine, error.OutOfMemory);
         return .empty;
     };
-    const result = privateMakeAggregateError(&machine, errors_value, message_bytes, cause) catch |err| {
+    const message_copy = gpa.dupe(u8, message_bytes) catch {
+        privateSetPendingAbrupt(context, &machine, error.OutOfMemory);
+        return .empty;
+    };
+    defer gpa.free(message_copy);
+    const result = privateMakeAggregateError(
+        &machine,
+        machine.tempRoot(roots, errors_value),
+        message_copy,
+        machine.tempRoot(roots + 1, cause),
+    ) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
@@ -9719,6 +9965,19 @@ fn privateCreateGetterSetterCell(
     machine: *interp.Interpreter,
     data: value.GetterSetterCellData,
 ) std.mem.Allocator.Error!*Object {
+    if (!data.custom) {
+        const first_val: Value = .{ .bits = data.first };
+        const second_val: Value = .{ .bits = data.second };
+        const roots = try machine.pushTempRootSlice(&.{ first_val, second_val });
+        defer machine.restoreTempRoots(roots);
+        const object = try gc_mod.allocObj(machine.arena);
+        object.setGetterSetterCellData(.{
+            .first = machine.tempRoot(roots, first_val).bits,
+            .second = machine.tempRoot(roots + 1, second_val).bits,
+            .custom = false,
+        });
+        return object;
+    }
     const object = try gc_mod.allocObj(machine.arena);
     object.setGetterSetterCellData(data);
     return object;
@@ -9731,8 +9990,11 @@ fn privateCustomGetterSetterCell(
     data: value.GetterSetterCellData,
 ) std.mem.Allocator.Error!*Object {
     if (owner.customAccessorDescriptorCell(key)) |existing| return existing;
+    const owner_root = try machine.pushTempRoot(Value.obj(owner));
+    defer machine.restoreTempRoots(owner_root);
     const candidate = try privateCreateGetterSetterCell(machine, data);
-    return owner.installCustomAccessorDescriptorCell(key, candidate);
+    const live_owner = machine.tempRoot(owner_root, Value.obj(owner)).asObj();
+    return live_owner.installCustomAccessorDescriptorCell(key, candidate);
 }
 
 fn privateOrdinaryGetterSetterCell(
@@ -9741,14 +10003,23 @@ fn privateOrdinaryGetterSetterCell(
     key: []const u8,
     initial: value.Accessor,
 ) std.mem.Allocator.Error!?*Object {
+    const owner_root = try machine.pushTempRoot(Value.obj(owner));
+    defer machine.restoreTempRoots(owner_root);
     var accessor = initial;
     var attempts: u8 = 0;
     while (attempts < 3) : (attempts += 1) {
         if (accessor.descriptor_cell) |existing| return existing;
+        const get_val = accessor.get orelse Value.undef();
+        const set_val = accessor.set orelse Value.undef();
+        const acc_roots = try machine.pushTempRootSlice(&.{ get_val, set_val });
+        defer machine.restoreTempRoots(acc_roots);
         const candidate = try privateCreateGetterSetterCell(machine, .ordinary(accessor.get, accessor.set));
-        if (owner.installAccessorDescriptorCell(key, accessor.get, accessor.set, candidate)) |canonical|
+        const live_owner = machine.tempRoot(owner_root, Value.obj(owner)).asObj();
+        const live_get: ?Value = if (accessor.get != null) machine.tempRoot(acc_roots, get_val) else null;
+        const live_set: ?Value = if (accessor.set != null) machine.tempRoot(acc_roots + 1, set_val) else null;
+        if (live_owner.installAccessorDescriptorCell(key, live_get, live_set, candidate)) |canonical|
             return canonical;
-        accessor = owner.getAccessor(key) orelse return null;
+        accessor = live_owner.getAccessor(key) orelse return null;
     }
     return null;
 }
@@ -9817,37 +10088,47 @@ export fn JSC__JSValue__forEachPropertyNonIndexed(
         if (value.isSymbolKey(key) and !value.isRealSymbolKey(key)) continue;
         if (std.mem.eql(u8, key, "length") or std.mem.eql(u8, key, "constructor")) continue;
 
+        var live_target = (boxedFrom(target_ref) orelse return).value;
+        if (!live_target.isObject()) return;
+
         var enumerable = true;
         var result = Value.undef();
-        if (target.asObj().getAccessor(key)) |accessor| {
-            enumerable = target.asObj().getAttr(key).enumerable;
-            const cell = privateOrdinaryGetterSetterCell(&machine, target.asObj(), key, accessor) catch |err| {
+        if (live_target.asObj().getAccessor(key)) |accessor| {
+            enumerable = live_target.asObj().getAttr(key).enumerable;
+            const cell = privateOrdinaryGetterSetterCell(&machine, live_target.asObj(), key, accessor) catch |err| {
                 privateSetPendingAbrupt(context, &machine, err);
                 return;
             } orelse continue;
             result = Value.obj(cell);
-        } else if (privateCustomAccessor(target.asObj(), key)) |custom| {
+        } else if (privateCustomAccessor(live_target.asObj(), key)) |custom| {
             enumerable = custom.enumerable;
-            const cell = privateCustomGetterSetterCell(&machine, target.asObj(), key, custom.data) catch |err| {
+            const cell = privateCustomGetterSetterCell(&machine, live_target.asObj(), key, custom.data) catch |err| {
                 privateSetPendingAbrupt(context, &machine, err);
                 return;
             };
             result = Value.obj(cell);
-        } else if (target.asObj().proxyHandler() != null or target.asObj().proxy_revoked) proxy: {
+        } else if (live_target.asObj().proxyHandler() != null or live_target.asObj().proxy_revoked) proxy: {
+            const key_val = machine.keyToValue(key) catch |err| {
+                privateSetPendingAbrupt(context, &machine, err);
+                return;
+            };
+            live_target = (boxedFrom(target_ref) orelse return).value;
             const descriptor = builtins.objectGetOwnPropertyDescriptor(
                 @ptrCast(&machine),
                 Value.undef(),
-                &.{ target, machine.keyToValue(key) catch |err| {
-                    privateSetPendingAbrupt(context, &machine, err);
-                    return;
-                } },
+                &.{ live_target, key_val },
             ) catch {
                 machine.exception = Value.undef();
                 result = Value.undef();
                 break :proxy;
             };
             if (!descriptor.isObject()) continue;
-            const descriptor_object = descriptor.asObj();
+            const desc_root = machine.pushTempRoot(descriptor) catch |err| {
+                privateSetPendingAbrupt(context, &machine, err);
+                return;
+            };
+            defer machine.restoreTempRoots(desc_root);
+            const descriptor_object = machine.tempRoot(desc_root, descriptor).asObj();
             enumerable = if (descriptor_object.getOwn("enumerable")) |flag| flag.toBoolean() else false;
             const getter = descriptor_object.getOwn("get");
             const setter = descriptor_object.getOwn("set");
@@ -9858,14 +10139,15 @@ export fn JSC__JSValue__forEachPropertyNonIndexed(
                 };
                 result = Value.obj(cell);
             } else {
-                result = machine.getProperty(target, key) catch {
+                live_target = (boxedFrom(target_ref) orelse return).value;
+                result = machine.getProperty(live_target, key) catch {
                     machine.exception = Value.undef();
                     break :proxy;
                 };
             }
         } else {
-            enumerable = target.asObj().getAttr(key).enumerable;
-            result = machine.getProperty(target, key) catch value_error: {
+            enumerable = live_target.asObj().getAttr(key).enumerable;
+            result = machine.getProperty(live_target, key) catch value_error: {
                 machine.exception = Value.undef();
                 break :value_error Value.undef();
             };
@@ -12794,10 +13076,13 @@ fn privateFormDataRootValue(machine: *interp.Interpreter, mark: usize, fallback:
 /// by pointer equality against the VM's canonical-box map before any
 /// dereference, so an arbitrary foreign `BlobImpl*` remains completely opaque.
 fn privateFormDataBlobSource(group: *CContextGroup, raw_blob: *anyopaque) ?Value {
+    group.reconcilePrivateObjectBoxes();
     var boxes = group.private_object_boxes.iterator();
     while (boxes.next()) |entry| {
-        if (@intFromPtr(entry.value_ptr.*) != @intFromPtr(raw_blob)) continue;
-        const object: *Object = @ptrFromInt(entry.key_ptr.*);
+        const boxed = entry.value_ptr.*;
+        if (@intFromPtr(boxed) != @intFromPtr(raw_blob)) continue;
+        if (!boxed.value.isObject()) return null;
+        const object = boxed.value.asObj();
         if (!object.behavior.is_blob) return null;
         return Value.obj(object);
     }
@@ -13065,11 +13350,14 @@ fn privateFetchHeadersBoxed(encoded: EncodedValue) ?*Boxed {
 }
 
 fn privateFetchHeadersExistingBox(group: *CContextGroup, record: *fetch_headers.Record) ?*Boxed {
+    group.reconcilePrivateObjectBoxes();
     var boxes = group.private_object_boxes.iterator();
     while (boxes.next()) |entry| {
-        const object: *Object = @ptrFromInt(entry.key_ptr.*);
+        const boxed = entry.value_ptr.*;
+        if (!boxed.value.isObject()) continue;
+        const object = boxed.value.asObj();
         if (object.private_data_tag != .fetch_headers or object.private_data == null) continue;
-        if (@intFromPtr(object.private_data.?) == @intFromPtr(record)) return entry.value_ptr.*;
+        if (@intFromPtr(object.private_data.?) == @intFromPtr(record)) return boxed;
     }
     return null;
 }
@@ -13647,6 +13935,11 @@ export fn WebCore__FetchHeaders__createFromJS(global: JSContextRef, encoded: Enc
     };
     var headers_adopted = false;
     defer if (!headers_adopted) headers.release();
+    const init_root = machine.pushTempRoot(init) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return null;
+    };
+    defer machine.restoreTempRoots(init_root);
     const wrapper = interp.fetchHeadersCreateWithRecord(&machine, headers) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return null;
@@ -13654,12 +13947,12 @@ export fn WebCore__FetchHeaders__createFromJS(global: JSContextRef, encoded: Enc
     headers_adopted = true;
     const pinned = headers.retain();
     defer pinned.release();
-    const roots = machine.pushTempRootSlice(&.{ wrapper, init }) catch |err| {
+    const wrapper_root = machine.pushTempRoot(wrapper) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return null;
     };
-    defer machine.restoreTempRoots(roots);
-    interp.fetchHeadersFill(&machine, machine.tempRoot(roots, wrapper), machine.tempRoot(roots + 1, init)) catch |err| {
+    defer machine.restoreTempRoots(wrapper_root);
+    interp.fetchHeadersFill(&machine, machine.tempRoot(wrapper_root, wrapper), machine.tempRoot(init_root, init)) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return null;
     };
@@ -14128,9 +14421,9 @@ fn privateDomUrlFromValue(internal: Value) ?*Object {
 }
 
 fn privateDomUrlObjectFromOpaque(raw: ?*anyopaque) ?*Object {
-    const pointer = raw orelse return null;
-    if (@intFromPtr(pointer) % @alignOf(Object) != 0) return null;
-    return privateDomUrlFromValue(Value.obj(@ptrCast(@alignCast(pointer))));
+    const boxed = privateBoxFromCell(raw) orelse return null;
+    if (boxed.private_kind != .value) return null;
+    return privateDomUrlFromValue(boxed.value);
 }
 
 fn privateCreateDomUrlValue(context: *Context, machine: *interp.Interpreter, input: []const u8) EncodedValue {
@@ -14200,8 +14493,8 @@ export fn WebCore__DOMURL__cast_(encoded: EncodedValue, vm_handle: ?*anyopaque) 
     if (primary.c_api_group != pointer) return null; // not a zig-js VM handle
     const boxed = privateBoxedFrom(encoded) orelse return null;
     if (boxed.private_kind != .value or boxed.owner.c_api_group != pointer) return null;
-    const object = privateDomUrlFromValue(boxed.value) orelse return null;
-    return @ptrCast(object);
+    _ = privateDomUrlFromValue(boxed.value) orelse return null;
+    return @ptrCast(boxed);
 }
 
 /// `domURL->href().string()` (bindings.cpp:2137): the full serialization as a
@@ -14314,10 +14607,17 @@ export fn JSArray__constructArray(
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     }
-    const values = context.arena().alloc(Value, len) catch |err| {
-        privateSetPendingAbrupt(context, &machine, err);
-        return .empty;
-    };
+    var inline_values: [16]Value = undefined;
+    const values: []Value = if (len == 0)
+        &.{}
+    else if (len <= inline_values.len)
+        inline_values[0..len]
+    else
+        gpa.alloc(Value, len) catch |err| {
+            privateSetPendingAbrupt(context, &machine, err);
+            return .empty;
+        };
+    defer if (len > inline_values.len) gpa.free(values);
     for (items[0..len], values) |encoded, *slot| {
         slot.* = privateValueFrom(global, encoded) orelse {
             const err = machine.throwError("TypeError", "Array item belongs to another VM");
@@ -14325,15 +14625,28 @@ export fn JSArray__constructArray(
             return .empty;
         };
     }
+    const values_root = machine.pushTempRootSlice(values) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    defer machine.restoreTempRoots(values_root);
     const array = machine.newArray() catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    for (values) |item| array.asObj().appendElement(context.arena(), item) catch |err| {
+    const array_root = machine.pushTempRoot(array) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    return privateEncodeResult(context, &machine, array);
+    defer machine.restoreTempRoots(array_root);
+    for (0..len) |index| {
+        const item = machine.tempRoot(values_root + index, values[index]);
+        machine.tempRoot(array_root, array).asObj().appendElement(context.arena(), item) catch |err| {
+            privateSetPendingAbrupt(context, &machine, err);
+            return .empty;
+        };
+    }
+    return privateEncodeResult(context, &machine, machine.tempRoot(array_root, array));
 }
 
 fn privateContiguousStorageSupported(values: []const Value) bool {
@@ -14732,9 +15045,9 @@ fn privateCPUProfilerStatementBoundary(
     defer profiler.release();
     if (!profiler.running.load(.acquire)) return;
 
-    const published_interval = private_cpu_sampling_interval_us.load(.acquire);
-    if (published_interval != profiler.interval_us) {
-        profiler.interval_us = published_interval;
+    const active_interval = profiler.override_interval_us orelse private_cpu_sampling_interval_us.load(.acquire);
+    if (active_interval != profiler.interval_us) {
+        profiler.interval_us = active_interval;
         profiler.next_sample_mono_ns = now_mono;
     }
     if (now_mono < profiler.next_sample_mono_ns) return;
@@ -14758,13 +15071,24 @@ fn privateCPUProfilerStatementBoundary(
         const retained = interp.Interpreter.errorStackFrameFromCallFrame(frame, index);
         const frame_location = frame.location orelse location;
         const definition_location = frame.definition_location orelse frame_location;
+        const raw_name = if (retained.function_name.len == 0)
+            if (frame.code_type == .global) "(global)" else "(anonymous)"
+        else
+            retained.function_name;
+        const interned_name = profiler.internString(gpa, raw_name) catch {
+            gpa.free(frames);
+            profiler.dropped_samples += 1;
+            return;
+        };
+        const interned_url = profiler.internString(gpa, definition_location.source_url) catch {
+            gpa.free(frames);
+            profiler.dropped_samples += 1;
+            return;
+        };
         frames[index] = .{
-            .function_name = if (retained.function_name.len == 0)
-                if (frame.code_type == .global) "(global)" else "(anonymous)"
-            else
-                retained.function_name,
+            .function_name = interned_name,
             .function_identity = frame.function_identity,
-            .source_url = definition_location.source_url,
+            .source_url = interned_url,
             .script_id = definition_location.script_id,
             .line_zero_based = std.math.cast(i32, definition_location.location.line -| 1) orelse std.math.maxInt(i32),
             .column_zero_based = std.math.cast(i32, definition_location.location.column -| 1) orelse std.math.maxInt(i32),
@@ -14775,9 +15099,14 @@ fn privateCPUProfilerStatementBoundary(
         if (index == frames.len) break;
     }
     if (index == 0) {
+        const interned_url = profiler.internString(gpa, location.source_url) catch {
+            gpa.free(frames);
+            profiler.dropped_samples += 1;
+            return;
+        };
         frames[0] = .{
             .function_name = "(global)",
-            .source_url = location.source_url,
+            .source_url = interned_url,
             .script_id = location.script_id,
             .line_zero_based = std.math.cast(i32, location.location.line -| 1) orelse std.math.maxInt(i32),
             .column_zero_based = std.math.cast(i32, location.location.column -| 1) orelse std.math.maxInt(i32),
@@ -15011,7 +15340,10 @@ fn privateCPUAppendTime(output: *std.ArrayListUnmanaged(u8), allocator: std.mem.
 }
 
 fn privateCPUAppendPercent(output: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, value_: i64, total: i64) !void {
-    const tenths: i64 = if (total <= 0) 0 else @min(@as(i64, 1000), @divTrunc(value_ * 1000, total));
+    const tenths: i64 = if (total <= 0)
+        0
+    else
+        @intCast(@min(@as(i128, 1000), @divTrunc(@as(i128, value_) * 1000, @as(i128, total))));
     try privateSnapshotAppendFmt(output, allocator, "{d}.{d}%", .{ @divTrunc(tenths, 10), @mod(tenths, 10) });
 }
 
@@ -15302,7 +15634,12 @@ export fn JSC__JSGlobalObject__generateHeapSnapshot(global: JSContextRef) callco
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    const parsed = builtins.jsonParse(&machine, Value.undef(), &.{input}) catch |err| {
+    const input_root = machine.pushTempRoot(input) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    defer machine.restoreTempRoots(input_root);
+    const parsed = builtins.jsonParse(&machine, Value.undef(), &.{machine.tempRoot(input_root, input)}) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
@@ -15354,14 +15691,30 @@ export fn Bun__setSamplingInterval(interval_microseconds: c_int) callconv(.c) vo
     private_cpu_sampling_interval_us.store(validated, .release);
 }
 
+fn privateStartCPUProfiler(group: *CContextGroup, override_interval_us: ?u32) void {
+    group.primary.assertOwnerThread();
+    const profiler = &group.cpu_profiler;
+    profiler.running.store(false, .release);
+    privateCPUProfilerSetHooks(group, false);
+    profiler.acquire();
+    profiler.clearSamples(gpa);
+    profiler.start_wall_us = @intCast(@divTrunc(std.Io.Timestamp.now(agent.engineIo(), .real).nanoseconds, std.time.ns_per_us));
+    profiler.override_interval_us = override_interval_us;
+    profiler.interval_us = override_interval_us orelse private_cpu_sampling_interval_us.load(.acquire);
+    profiler.next_sample_mono_ns = @intCast(std.Io.Timestamp.now(agent.engineIo(), .awake).nanoseconds);
+    profiler.release();
+    privateCPUProfilerSetHooks(group, true);
+    profiler.running.store(true, .release);
+}
+
 /// Start sampling the JavaScript a context's group runs, every `interval_us`
 /// microseconds (0: the 1 ms default), for an embedder's own profiling switch.
 /// Restarting discards samples not yet read.
 export fn ZJSContextStartCPUProfile(ctx: JSContextRef, interval_us: u32) callconv(.c) bool {
     const global = ctx orelse return false;
-    if (privateGroupFromVM(JSC__JSGlobalObject__vm(global)) == null) return false;
-    if (interval_us != 0) Bun__setSamplingInterval(@intCast(@min(interval_us, 60 * 1_000_000)));
-    Bun__startCPUProfiler(JSC__JSGlobalObject__vm(global));
+    const group = privateGroupFromVM(JSC__JSGlobalObject__vm(global)) orelse return false;
+    const override: ?u32 = if (interval_us != 0) @min(interval_us, 60 * 1_000_000) else null;
+    privateStartCPUProfiler(group, override);
     return true;
 }
 
@@ -15379,12 +15732,16 @@ export fn ZJSContextStopCPUProfile(ctx: JSContextRef) callconv(.c) JSStringRef {
     profiler.acquire();
     var samples = profiler.samples;
     profiler.samples = .empty;
+    var string_arena = profiler.string_arena;
+    profiler.string_arena = null;
+    profiler.string_intern.clearRetainingCapacity();
     const start_wall_us = profiler.start_wall_us;
     profiler.dropped_samples = 0;
     profiler.release();
     defer {
         for (samples.items) |sample| gpa.free(sample.frames);
         samples.deinit(gpa);
+        if (string_arena) |*arena| arena.deinit();
     }
     const json = privateGenerateCPUProfileJSON(samples.items, start_wall_us, gpa) catch return null;
     defer gpa.free(json);
@@ -15521,18 +15878,7 @@ export fn ZJSContextCollectGarbage(ctx: JSContextRef) callconv(.c) bool {
 /// unconsumed samples; it never appends a second timeline onto the first.
 export fn Bun__startCPUProfiler(vm_ref: ?*anyopaque) callconv(.c) void {
     const group = privateGroupFromVM(vm_ref) orelse return;
-    group.primary.assertOwnerThread();
-    const profiler = &group.cpu_profiler;
-    profiler.running.store(false, .release);
-    privateCPUProfilerSetHooks(group, false);
-    profiler.acquire();
-    profiler.clearSamples(gpa);
-    profiler.start_wall_us = @intCast(@divTrunc(std.Io.Timestamp.now(agent.engineIo(), .real).nanoseconds, std.time.ns_per_us));
-    profiler.interval_us = private_cpu_sampling_interval_us.load(.acquire);
-    profiler.next_sample_mono_ns = @intCast(std.Io.Timestamp.now(agent.engineIo(), .awake).nanoseconds);
-    profiler.release();
-    privateCPUProfilerSetHooks(group, true);
-    profiler.running.store(true, .release);
+    privateStartCPUProfiler(group, null);
 }
 
 /// Stop one VM and serialize a single immutable sample set into either or both
@@ -15554,6 +15900,9 @@ export fn Bun__stopCPUProfiler(
     profiler.acquire();
     var samples = profiler.samples;
     profiler.samples = .empty;
+    var string_arena = profiler.string_arena;
+    profiler.string_arena = null;
+    profiler.string_intern.clearRetainingCapacity();
     const start_wall_us = profiler.start_wall_us;
     const interval_us = profiler.interval_us;
     const dropped_samples = profiler.dropped_samples;
@@ -15562,6 +15911,7 @@ export fn Bun__stopCPUProfiler(
     defer {
         for (samples.items) |sample| gpa.free(sample.frames);
         samples.deinit(gpa);
+        if (string_arena) |*arena| arena.deinit();
     }
     if (out_json == null and out_text == null) return;
 
@@ -15616,7 +15966,17 @@ fn privateReadableStreamConsume(
         privateSetPendingAbrupt(context, &machine, abrupt);
         return .empty;
     };
-    const result = interp.readableStreamConsume(&machine, stream, kind, content_type) catch |err| {
+    const roots = machine.pushTempRootSlice(&.{ stream, content_type }) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    defer machine.restoreTempRoots(roots);
+    const result = interp.readableStreamConsume(
+        &machine,
+        machine.tempRoot(roots, stream),
+        kind,
+        machine.tempRoot(roots + 1, content_type),
+    ) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
@@ -16508,11 +16868,8 @@ fn privateModuleLoaderPromiseFromBunString(
         privatePublishBunStringError(context, error.InvalidString);
         return .empty;
     };
-    const decoded = privateBunStringValue(context, name, null) catch |err| {
-        privatePublishBunStringError(context, err);
-        return .empty;
-    };
-    const promise_value = context.loadAndEvaluateModule(decoded.asStr(), "") catch {
+    const specifier = privateBunStringPropertyKey(context, name) orelse return .empty;
+    const promise_value = context.loadAndEvaluateModule(specifier, "") catch {
         privateSetPendingOutOfMemory(context);
         return .empty;
     };
@@ -16649,6 +17006,7 @@ fn privateStrongRefRemove(ref: *PrivateStrongRef) bool {
     ref.alive = false;
     ref.encoded = .empty;
     ref.root.value = Value.undef();
+    ref.root.boxed_slot = null;
     for (primary.private_strong_roots.items, 0..) |root, index| {
         if (root == &ref.root) {
             _ = primary.private_strong_roots.swapRemove(index);
@@ -16663,6 +17021,7 @@ export fn Bun__StrongRef__new(global: JSContextRef, encoded: EncodedValue) callc
     const opaque_group = context.c_api_group orelse return null;
     const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
     const internal = privateValueFrom(global, encoded) orelse return null;
+    const boxed_slot: ?*Value = if (privateBoxedFrom(encoded)) |boxed| &boxed.value else null;
     if (!group.retain()) return null;
     var ok = false;
     defer if (!ok) group.releaseHostReference();
@@ -16670,7 +17029,7 @@ export fn Bun__StrongRef__new(global: JSContextRef, encoded: EncodedValue) callc
     const ref = group.primary.arena().create(PrivateStrongRef) catch return null;
     ref.* = .{
         .encoded = encoded,
-        .root = .{ .value = internal },
+        .root = .{ .value = internal, .boxed_slot = boxed_slot },
         .group = group,
     };
     group.primary.realmLock();
@@ -16685,6 +17044,7 @@ export fn Bun__StrongRef__set(ref: ?*PrivateStrongRef, global: JSContextRef, enc
     const context = ctxForHandleInspection(global) orelse return;
     if (context.c_api_group != @as(?*anyopaque, @ptrCast(strong.group))) return;
     const internal = privateValueFrom(global, encoded) orelse return;
+    const boxed_slot: ?*Value = if (privateBoxedFrom(encoded)) |boxed| &boxed.value else null;
     const primary = strong.group.primary;
     primary.realmLock();
     defer primary.realmUnlock();
@@ -16692,6 +17052,7 @@ export fn Bun__StrongRef__set(ref: ?*PrivateStrongRef, global: JSContextRef, enc
     // Publish the traced value and consumer-visible encoding as one operation
     // with respect to the collector's root snapshot.
     strong.root.value = internal;
+    strong.root.boxed_slot = boxed_slot;
     strong.encoded = encoded;
 }
 
@@ -16703,6 +17064,7 @@ export fn Bun__StrongRef__clear(ref: ?*PrivateStrongRef) callconv(.c) void {
     defer primary.realmUnlock();
     if (!strong.alive) return;
     strong.root.value = Value.undef();
+    strong.root.boxed_slot = null;
     strong.encoded = .empty;
 }
 
@@ -16861,7 +17223,7 @@ export fn MarkedArgumentBuffer__append(raw: ?*anyopaque, encoded: EncodedValue) 
     buffer.values.ensureUnusedCapacity(gpa, 1) catch return;
     buffer.roots.ensureUnusedCapacity(gpa, 1) catch return;
     const root = group.primary.gpa.create(Context.PrivateStrongRoot) catch return;
-    root.* = .{ .value = boxed.value };
+    root.* = .{ .value = boxed.value, .boxed_slot = &boxed.value };
     const primary = group.primary;
     primary.realmLock();
     primary.private_strong_roots.ensureUnusedCapacity(primary.gpa, 1) catch {
@@ -18092,21 +18454,28 @@ fn attachEvaluationRuntimeSourceMetadata(
     thrown: Value,
     source_url: JSStringRef,
     starting_line_number: c_int,
-) !void {
-    if (!thrown.isObject()) return;
-    const obj = thrown.asObj();
-    if (!obj.behavior.is_error) return;
-    if (source_url == null and starting_line_number <= 0) return;
+) !Value {
+    if (!thrown.isObject()) return thrown;
+    if (!thrown.asObj().behavior.is_error) return thrown;
+    if (source_url == null and starting_line_number <= 0) return thrown;
 
     const gc_saved = gc_mod.setActiveContext(ctx);
     defer gc_mod.restoreActiveContext(gc_saved);
     const sa_saved = strcell.setActiveArena(ctx.arena());
     defer _ = strcell.setActiveArena(sa_saved);
+    var machine = ctx.interpreter();
+    try ctx.pushActiveInterpreter(&machine);
+    defer ctx.popActiveInterpreter(&machine);
+    const thrown_root = try machine.pushTempRoot(thrown);
+    defer machine.restoreTempRoots(thrown_root);
 
     const source_name = evaluationSourceName(source_url);
     const source_name_copy = try ctx.arena().dupe(u8, source_name);
-    try setDiagnosticField(ctx, obj, "sourceURL", try Value.strOwned(ctx.arena(), source_name_copy));
-    try setDiagnosticField(ctx, obj, "startingLineNumber", Value.num(@floatFromInt(if (starting_line_number > 0) starting_line_number else 1)));
+    const source_val = try Value.strOwned(ctx.arena(), source_name_copy);
+    const live_obj = machine.tempRoot(thrown_root, thrown).asObj();
+    try setDiagnosticField(ctx, live_obj, "sourceURL", source_val);
+    try setDiagnosticField(ctx, machine.tempRoot(thrown_root, thrown).asObj(), "startingLineNumber", Value.num(@floatFromInt(if (starting_line_number > 0) starting_line_number else 1)));
+    return machine.tempRoot(thrown_root, thrown);
 }
 
 fn evaluationExceptionValue(ctx: *Context, err: anyerror, source_url: JSStringRef, starting_line_number: c_int) Value {
@@ -18373,6 +18742,24 @@ fn callerOf(function: Value) ?interp.Interpreter.StackCaller {
     const raw = function.asObj().jsFunction() orelse return .{ .identity = 0, .name = "" };
     const callee: *const interp.Function = @ptrCast(@alignCast(raw));
     return .{ .identity = @intFromPtr(callee), .name = callee.name };
+}
+
+/// Relocation-stable non-zero identity token for a JS object handle, or 0 for
+/// non-objects / invalid handles. Used by the Objective-C bridge to key its
+/// per-context JSValue wrapper table in O(1) across moving GC cycles.
+export fn ZJSValueObjectIdentity(ctx: JSContextRef, value_ref: JSValueRef) callconv(.c) u64 {
+    const c = ctxForHandleInspection(ctx) orelse return 0;
+    const v = valueFromContext(c, value_ref) orelse return 0;
+    if (!v.isObject()) return 0;
+    const obj = v.asObj();
+    if (obj.is_symbol or obj.is_bigint) return 0;
+    if (c.gc) |heap| {
+        if (heap.cellMetadata(obj)) |metadata| {
+            const raw: u64 = @intCast(@backingInt(metadata.id));
+            return (raw << 1) | 1;
+        }
+    }
+    return @as(u64, @intFromPtr(obj)) & ~@as(u64, 1);
 }
 
 /// zig-js extension: semantic reachability from every strong realm root in the
@@ -19867,13 +20254,31 @@ fn refreshInspectorDebuggerHook(state: *CInspectorState) void {
     }
 }
 
+fn snapshotInspectorStateSessions(state: *CInspectorState) ?[]*CInspectorSession {
+    lockPrivateInspectorSessions();
+    defer private_inspector_sessions_lock.unlock();
+    const count = state.sessions.items.len;
+    if (count == 0) return null;
+    const snapshot = gpa.alloc(*CInspectorSession, count) catch return null;
+    for (state.sessions.items, snapshot) |session, *slot| {
+        session.broadcast_refs += 1;
+        slot.* = session;
+    }
+    return snapshot;
+}
+
+fn releaseInspectorStateSessionSnapshot(snapshot: []*CInspectorSession) void {
+    for (snapshot) |session| releasePrivateInspectorBroadcastRef(session);
+    gpa.free(snapshot);
+}
+
 fn sendInspectorScriptParsed(session: *CInspectorSession, script: CInspectorScript) bool {
     return sendInspectorJson(session, .{
         .method = "Debugger.scriptParsed",
         .params = .{
             .scriptId = script.id,
             .url = script.url,
-            .startLine = script.start_line - 1,
+            .startLine = script.start_line -| 1,
             .sourceLength = script.source.len,
         },
     });
@@ -19893,8 +20298,8 @@ fn inspectorResolvedLocation(state: *const CInspectorState, script_id: u64, line
         if (entry.script_id != script_id) continue;
         const candidate = InspectorProtocolLocation{
             .scriptId = script_id,
-            .lineNumber = entry.location.line - 1,
-            .columnNumber = entry.location.column - 1,
+            .lineNumber = entry.location.line -| 1,
+            .columnNumber = entry.location.column -| 1,
             .byteOffset = entry.location.byte_offset,
         };
         if (candidate.lineNumber < line_number or
@@ -19922,11 +20327,14 @@ fn resolveInspectorBreakpointForScript(state: *CInspectorState, breakpoint: CIns
     if (breakpoint.kind == .url and !std.mem.eql(u8, breakpoint.url, script.url)) return null;
     const location = inspectorResolvedLocation(state, script.id, breakpoint.line_number, breakpoint.column_number) orelse return null;
     state.resolved_breakpoints.append(gpa, .{ .breakpoint_id = breakpoint.id, .location = location }) catch return null;
-    for (state.sessions.items) |session| {
-        if (session.attached and session.debugger_enabled) _ = sendInspectorJson(session, .{
-            .method = "Debugger.breakpointResolved",
-            .params = .{ .breakpointId = breakpoint.id, .location = location },
-        });
+    if (snapshotInspectorStateSessions(state)) |sessions| {
+        defer releaseInspectorStateSessionSnapshot(sessions);
+        for (sessions) |session| {
+            if (session.attached and session.debugger_enabled) _ = sendInspectorJson(session, .{
+                .method = "Debugger.breakpointResolved",
+                .params = .{ .breakpointId = breakpoint.id, .location = location },
+            });
+        }
     }
     return location;
 }
@@ -19939,8 +20347,8 @@ fn resolveInspectorBreakpointsForScript(state: *CInspectorState, script_id: u64)
 fn inspectorBreakpointHits(state: *const CInspectorState, location: interp.DebugStatementLocation, hits: *std.ArrayListUnmanaged(u64)) !void {
     for (state.resolved_breakpoints.items) |resolved| {
         if (resolved.location.scriptId != location.script_id or
-            resolved.location.lineNumber != location.location.line - 1 or
-            resolved.location.columnNumber != location.location.column - 1 or
+            resolved.location.lineNumber != location.location.line -| 1 or
+            resolved.location.columnNumber != location.location.column -| 1 or
             resolved.location.byteOffset != location.location.byte_offset) continue;
         var already_hit = false;
         for (hits.items) |id| {
@@ -20223,8 +20631,11 @@ fn beginInspectorScript(
     script: CInspectorScript,
 ) ?CInspectorScript {
     state.scripts.append(gpa, script) catch return null;
-    for (state.sessions.items) |session| {
-        if (session.attached and session.debugger_enabled) _ = sendInspectorScriptParsed(session, script);
+    if (snapshotInspectorStateSessions(state)) |sessions| {
+        defer releaseInspectorStateSessionSnapshot(sessions);
+        for (sessions) |session| {
+            if (session.attached and session.debugger_enabled) _ = sendInspectorScriptParsed(session, script);
+        }
     }
     return script;
 }
@@ -20289,34 +20700,40 @@ fn inspectorStatementBoundary(
     defer pause_arena.deinit();
     var owner_pass = false;
     while (true) : (owner_pass = true) {
-        for (state.sessions.items) |session| {
-            if (!inspectorSessionCanOwnPause(session) or (session == state.pause_owner) != owner_pass) continue;
-            const call_frames = try inspectorCallFrames(pause_arena.allocator(), session, machine, location);
-            _ = sendInspectorJson(session, .{
-                .method = "Debugger.paused",
-                .params = .{
-                    .reason = reason,
-                    .hitBreakpoints = hits.items,
-                    .location = .{
-                        .scriptId = location.script_id,
-                        .lineNumber = location.location.line - 1,
-                        .columnNumber = location.location.column - 1,
-                        .byteOffset = location.location.byte_offset,
+        if (snapshotInspectorStateSessions(state)) |sessions| {
+            defer releaseInspectorStateSessionSnapshot(sessions);
+            for (sessions) |session| {
+                if (!inspectorSessionCanOwnPause(session) or (session == state.pause_owner) != owner_pass) continue;
+                const call_frames = try inspectorCallFrames(pause_arena.allocator(), session, machine, location);
+                _ = sendInspectorJson(session, .{
+                    .method = "Debugger.paused",
+                    .params = .{
+                        .reason = reason,
+                        .hitBreakpoints = hits.items,
+                        .location = .{
+                            .scriptId = location.script_id,
+                            .lineNumber = location.location.line -| 1,
+                            .columnNumber = location.location.column -| 1,
+                            .byteOffset = location.location.byte_offset,
+                        },
+                        .callFrames = call_frames,
+                        .asyncStackTrace = inspectorActiveAsyncStack(state),
                     },
-                    .callFrames = call_frames,
-                    .asyncStackTrace = inspectorActiveAsyncStack(state),
-                },
-            });
+                });
+            }
         }
         if (owner_pass) break;
     }
     if (state.detached_resume_pending) {
         state.detached_resume_pending = false;
-        for (state.sessions.items) |session| {
-            if (inspectorSessionCanOwnPause(session)) _ = sendInspectorJson(session, .{
-                .method = "Debugger.resumed",
-                .params = .{},
-            });
+        if (snapshotInspectorStateSessions(state)) |sessions| {
+            defer releaseInspectorStateSessionSnapshot(sessions);
+            for (sessions) |session| {
+                if (inspectorSessionCanOwnPause(session)) _ = sendInspectorJson(session, .{
+                    .method = "Debugger.resumed",
+                    .params = .{},
+                });
+            }
         }
     }
     while (state.paused) {
@@ -20352,11 +20769,14 @@ fn continueInspectorExecution(session: *CInspectorSession, id: i64, mode: CInspe
     state.step_depth = state.paused_depth;
     state.paused_at_uncaught_boundary = false;
     if (!sendInspectorJson(session, .{ .id = id, .result = .{} })) return false;
-    for (state.sessions.items) |candidate| {
-        if (candidate.attached and candidate.debugger_enabled) _ = sendInspectorJson(candidate, .{
-            .method = "Debugger.resumed",
-            .params = .{},
-        });
+    if (snapshotInspectorStateSessions(state)) |sessions| {
+        defer releaseInspectorStateSessionSnapshot(sessions);
+        for (sessions) |candidate| {
+            if (candidate.attached and candidate.debugger_enabled) _ = sendInspectorJson(candidate, .{
+                .method = "Debugger.resumed",
+                .params = .{},
+            });
+        }
     }
     return true;
 }
@@ -20389,8 +20809,8 @@ fn inspectorExceptionBoundary(
     };
     const location = if (maybe_location) |source_location| InspectorProtocolLocation{
         .scriptId = source_location.script_id,
-        .lineNumber = source_location.location.line - 1,
-        .columnNumber = source_location.location.column - 1,
+        .lineNumber = source_location.location.line -| 1,
+        .columnNumber = source_location.location.column -| 1,
         .byteOffset = source_location.location.byte_offset,
     } else InspectorProtocolLocation{
         .scriptId = 0,
@@ -20413,39 +20833,45 @@ fn inspectorExceptionBoundary(
     };
     var owner_pass = false;
     while (true) : (owner_pass = true) {
-        for (state.sessions.items) |session| {
-            if (!inspectorSessionCanOwnPause(session) or (session == state.pause_owner) != owner_pass) continue;
-            const call_frames = try inspectorCallFrames(pause_arena.allocator(), session, machine, frame_location);
-            _ = sendInspectorJson(session, .{
-                .method = "Debugger.exceptionThrown",
-                .params = .{
-                    .exceptionId = exception_id,
-                    .uncaught = uncaught,
-                    .location = location,
-                    .exception = .{ .type = protocol_type, .description = "JavaScript exception" },
-                },
-            });
-            _ = sendInspectorJson(session, .{
-                .method = "Debugger.paused",
-                .params = .{
-                    .reason = "exception",
-                    .hitBreakpoints = &[_]u64{},
-                    .location = location,
-                    .data = .{ .exceptionId = exception_id, .uncaught = uncaught },
-                    .callFrames = call_frames,
-                    .asyncStackTrace = inspectorActiveAsyncStack(state),
-                },
-            });
+        if (snapshotInspectorStateSessions(state)) |sessions| {
+            defer releaseInspectorStateSessionSnapshot(sessions);
+            for (sessions) |session| {
+                if (!inspectorSessionCanOwnPause(session) or (session == state.pause_owner) != owner_pass) continue;
+                const call_frames = try inspectorCallFrames(pause_arena.allocator(), session, machine, frame_location);
+                _ = sendInspectorJson(session, .{
+                    .method = "Debugger.exceptionThrown",
+                    .params = .{
+                        .exceptionId = exception_id,
+                        .uncaught = uncaught,
+                        .location = location,
+                        .exception = .{ .type = protocol_type, .description = "JavaScript exception" },
+                    },
+                });
+                _ = sendInspectorJson(session, .{
+                    .method = "Debugger.paused",
+                    .params = .{
+                        .reason = "exception",
+                        .hitBreakpoints = &[_]u64{},
+                        .location = location,
+                        .data = .{ .exceptionId = exception_id, .uncaught = uncaught },
+                        .callFrames = call_frames,
+                        .asyncStackTrace = inspectorActiveAsyncStack(state),
+                    },
+                });
+            }
         }
         if (owner_pass) break;
     }
     if (state.detached_resume_pending) {
         state.detached_resume_pending = false;
-        for (state.sessions.items) |session| {
-            if (inspectorSessionCanOwnPause(session)) _ = sendInspectorJson(session, .{
-                .method = "Debugger.resumed",
-                .params = .{},
-            });
+        if (snapshotInspectorStateSessions(state)) |sessions| {
+            defer releaseInspectorStateSessionSnapshot(sessions);
+            for (sessions) |session| {
+                if (inspectorSessionCanOwnPause(session)) _ = sendInspectorJson(session, .{
+                    .method = "Debugger.resumed",
+                    .params = .{},
+                });
+            }
         }
     }
     while (state.paused) {
@@ -20488,20 +20914,24 @@ fn inspectorDescription(ctx: JSContextRef, value_ref: JSValueRef) ?InspectorDesc
 fn sendInspectorRemoteObject(session: *CInspectorSession, id: i64, value_ref: JSValueRef, exception_ref: JSValueRef, object_group: []const u8) bool {
     const ctx: JSContextRef = @ptrCast(session.state.context);
     const target = if (value_ref != null) value_ref else exception_ref;
-    const description = inspectorDescription(ctx, target) orelse
-        return sendInspectorError(session, id, -32000, "could not describe evaluation result");
-    defer description.deinit();
+    const target_protected = target != null and valueProtect(ctx, target);
+    defer if (target_protected) {
+        _ = valueUnprotect(ctx, target);
+    };
+    const description = inspectorDescription(ctx, target);
+    defer if (description) |desc| desc.deinit();
+    const description_bytes = if (description) |desc| desc.bytes else "";
     const raw = valueFromContext(session.state.context, target) orelse
         return sendInspectorError(session, id, -32000, "evaluation returned an invalid value");
     var remote = inspectorRemoteValueForSession(session, raw, object_group, false) catch
         return sendInspectorError(session, id, -32000, "could not retain evaluation result");
-    remote.description = description.bytes;
+    remote.description = description_bytes;
     if (exception_ref != null) {
         return sendInspectorJson(session, .{
             .id = id,
             .result = .{
                 .result = remote,
-                .exceptionDetails = .{ .text = description.bytes },
+                .exceptionDetails = .{ .text = description_bytes },
             },
         });
     }
@@ -20526,13 +20956,16 @@ export fn JSGlobalContextSetInspectable(ctx: JSContextRef, inspectable: bool) ca
         if (inspectorState(c)) |state| {
             beginInspectorOperation(state);
             defer finishInspectorOperation(state);
-            for (state.sessions.items) |session| {
-                if (!session.attached) continue;
-                session.attached = false;
-                _ = sendInspectorJson(session, .{
-                    .method = "Inspector.detached",
-                    .params = .{ .reason = "context is no longer inspectable" },
-                });
+            if (snapshotInspectorStateSessions(state)) |sessions| {
+                defer releaseInspectorStateSessionSnapshot(sessions);
+                for (sessions) |session| {
+                    if (!session.attached) continue;
+                    session.attached = false;
+                    _ = sendInspectorJson(session, .{
+                        .method = "Inspector.detached",
+                        .params = .{ .reason = "context is no longer inspectable" },
+                    });
+                }
             }
             refreshInspectorDebuggerHook(state);
         }
@@ -20592,11 +21025,21 @@ fn createInspectorSession(
         _ = state.?.sessions.pop();
         return null;
     };
+    const handle = session.handle;
+    const active_state = state.?;
+    beginInspectorOperation(active_state);
     _ = sendInspectorJson(session, .{
         .method = "Inspector.attached",
         .params = .{ .protocolVersion = "zig-js-inspector/0.1" },
     });
-    return @ptrFromInt(session.handle);
+    const released = blk: {
+        lockPrivateInspectorSessions();
+        defer private_inspector_sessions_lock.unlock();
+        break :blk session.release_requested;
+    };
+    finishInspectorOperation(active_state);
+    if (released) return null;
+    return @ptrFromInt(handle);
 }
 
 export fn ZJSInspectorSessionCreate(
@@ -20870,19 +21313,22 @@ export fn ZJSInspectorSessionDispatch(
         } else "";
         const frame = inspectorEvaluationFrame(machine, frame_id) orelse return sendInspectorError(session, id, -32000, "unknown callFrameId for this pause");
         const saved_exception = machine.exception;
+        const exc_root = machine.pushTempRoot(saved_exception) catch
+            return sendInspectorError(session, id, -32000, "OutOfMemory");
+        defer machine.restoreTempRoots(exc_root);
         machine.exception = Value.undef();
         const outcome = machine.evaluateForDebugger(expression, frame.environment, frame.this_value, frame.strict);
         if (outcome) |result| {
             const result_ref = box(session.state.context, result);
-            machine.exception = saved_exception;
+            machine.exception = machine.tempRoot(exc_root, saved_exception);
             return sendInspectorRemoteObject(session, id, result_ref, null, object_group);
         } else |err| {
             if (err != error.Throw) {
-                machine.exception = saved_exception;
+                machine.exception = machine.tempRoot(exc_root, saved_exception);
                 return sendInspectorError(session, id, -32000, @errorName(err));
             }
             const exception_ref = box(session.state.context, machine.exception);
-            machine.exception = saved_exception;
+            machine.exception = machine.tempRoot(exc_root, saved_exception);
             return sendInspectorRemoteObject(session, id, null, exception_ref, object_group);
         }
     }
@@ -21206,8 +21652,8 @@ fn evaluateScriptBytes(
         // errors, OOM) surface their error name as a string.
         if (err == error.Throw) {
             const thrown = c.exception orelse Value.str("uncaught exception");
-            attachEvaluationRuntimeSourceMetadata(c, thrown, source_url, starting_line_number) catch {};
-            completion.value = thrown;
+            const live_thrown = attachEvaluationRuntimeSourceMetadata(c, thrown, source_url, starting_line_number) catch thrown;
+            completion.value = live_thrown;
             if (exception != null) exception[0] = @ptrCast(completion);
         } else {
             completion.value = evaluationExceptionValue(c, err, source_url, starting_line_number);
@@ -21992,7 +22438,9 @@ export fn JSValueMakeFromJSONString(ctx: JSContextRef, string: JSStringRef) call
     c.pushActiveInterpreter(&machine) catch return null;
     defer c.popActiveInterpreter(&machine);
     const input = Value.strAlloc(c.arena(), json_bytes) catch return null;
-    const parsed = builtins.jsonParse(&machine, Value.undef(), &.{input}) catch return null;
+    const input_root = machine.pushTempRoot(input) catch return null;
+    defer machine.restoreTempRoots(input_root);
+    const parsed = builtins.jsonParse(&machine, Value.undef(), &.{machine.tempRoot(input_root, input)}) catch return null;
     return box(c, parsed);
 }
 
@@ -22014,11 +22462,16 @@ export fn JSValueCreateJSONString(
         return null;
     };
     defer c.popActiveInterpreter(&machine);
+    const input_root = machine.pushTempRoot(input) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    defer machine.restoreTempRoots(input_root);
     const spacing = Value.num(@floatFromInt(@min(indent, 10)));
     const rendered = builtins.jsonStringify(
         &machine,
         Value.undef(),
-        &.{ input, Value.undef(), spacing },
+        &.{ machine.tempRoot(input_root, input), Value.undef(), spacing },
     ) catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
@@ -22766,9 +23219,10 @@ export fn JSObjectMakeFunction(
         args[index] = param_val;
         machine.setTempRoot(args_root + index, param_val);
     }
-    wtf8_scratch.clearRetainingCapacity();
+    var body_scratch: std.ArrayListUnmanaged(u8) = .empty;
+    defer body_scratch.deinit(gpa);
     const body_bytes = if (strFrom(body)) |string|
-        jsStringAsWtf8(string, &wtf8_scratch) catch {
+        jsStringAsWtf8(string, &body_scratch) catch {
             setException(c, exception, "OutOfMemory");
             return null;
         }
@@ -22794,12 +23248,18 @@ export fn JSObjectMakeFunction(
     ) orelse {
         if (exception != null) {
             if (valueFromContext(c, exception[0])) |thrown| {
-                attachEvaluationRuntimeSourceMetadata(c, thrown, source_url, starting_line_number) catch {};
+                const live_thrown = attachEvaluationRuntimeSourceMetadata(c, thrown, source_url, starting_line_number) catch thrown;
+                if (boxedFrom(exception[0])) |exc_box| exc_box.value = live_thrown;
             }
         }
         return null;
     };
     const function_object = objectArgFrom(c, function_ref, exception) orelse return null;
+    const fn_root = machine.pushTempRoot(Value.obj(function_object)) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    defer machine.restoreTempRoots(fn_root);
     wtf8_scratch.clearRetainingCapacity();
     const display_name = if (strFrom(name)) |string|
         jsStringAsWtf8(string, &wtf8_scratch) catch {
@@ -22812,15 +23272,22 @@ export fn JSObjectMakeFunction(
         setException(c, exception, "OutOfMemory");
         return null;
     };
-    function_object.setOwn(c.arena(), c.root_shape, "name", name_value) catch {
+    const name_root = machine.pushTempRoot(name_value) catch {
         setException(c, exception, "OutOfMemory");
         return null;
     };
-    function_object.setAttr(c.arena(), "name", .{ .writable = false, .enumerable = false, .configurable = true }) catch {
+    defer machine.restoreTempRoots(name_root);
+    const live_fn_object = machine.tempRoot(fn_root, Value.obj(function_object)).asObj();
+    if (boxedFrom(function_ref)) |fn_box| fn_box.value = Value.obj(live_fn_object);
+    live_fn_object.setOwn(c.arena(), c.root_shape, "name", machine.tempRoot(name_root, name_value)) catch {
         setException(c, exception, "OutOfMemory");
         return null;
     };
-    if (interp.Interpreter.funcOf(Value.obj(function_object))) |function| {
+    live_fn_object.setAttr(c.arena(), "name", .{ .writable = false, .enumerable = false, .configurable = true }) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    if (interp.Interpreter.funcOf(Value.obj(live_fn_object))) |function| {
         function.name = c.arena().dupe(u8, display_name) catch {
             setException(c, exception, "OutOfMemory");
             return null;
@@ -22838,12 +23305,19 @@ export fn JSObjectMakeFunction(
             setException(c, exception, "OutOfMemory");
             return null;
         };
+        var param_scratch: std.ArrayListUnmanaged(u8) = .empty;
+        defer param_scratch.deinit(gpa);
         for (0..parameter_count) |index| {
             if (index != 0) source.append(c.arena(), ',') catch {
                 setException(c, exception, "OutOfMemory");
                 return null;
             };
-            source.appendSlice(c.arena(), strFrom(parameter_names[index]).?.bytes) catch {
+            param_scratch.clearRetainingCapacity();
+            const param_bytes = jsStringAsWtf8(strFrom(parameter_names[index]).?, &param_scratch) catch {
+                setException(c, exception, "OutOfMemory");
+                return null;
+            };
+            source.appendSlice(c.arena(), param_bytes) catch {
                 setException(c, exception, "OutOfMemory");
                 return null;
             };
@@ -23076,13 +23550,24 @@ fn privateMakeUint8Array(
             privateSetPendingAbrupt(context, &machine, err);
             return .empty;
         };
+        // Ownership transferred to the ArrayBuffer cell; GC finalization now
+        // owns `owner` even if subsequent TypedArray allocation fails.
+        owner_transferred = true;
         const args = [_]Value{Value.obj(buffer)};
-        const typed = machine.makeTypedArray(.u8, &args) catch |err| {
+        const args_root = machine.pushTempRootSlice(&args) catch |err| {
+            privateSetPendingAbrupt(context, &machine, err);
+            return .empty;
+        };
+        defer machine.restoreTempRoots(args_root);
+        const rooted_args = if (machine.gc != null)
+            machine.gc_temp_roots.items[args_root .. args_root + args.len]
+        else
+            &args;
+        const typed = machine.makeTypedArray(.u8, rooted_args) catch |err| {
             privateSetPendingAbrupt(context, &machine, err);
             return .empty;
         };
         typed.asObj().typedArray().?.is_buffer = is_buffer;
-        owner_transferred = true;
         break :adopt_result typed;
     };
     return privateEncodeResult(context, &machine, result);
@@ -23177,9 +23662,9 @@ fn privateAdoptArrayBuffer(
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
+    owner_transferred = true;
     const encoded = privateEncodeResult(context, &machine, Value.obj(object));
     if (encoded == .empty) return .empty;
-    owner_transferred = true;
     return encoded;
 }
 
@@ -23537,18 +24022,27 @@ fn privateMakeExternalBufferValue(
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
+    owner_transferred = true;
     const result = if (kind) |typed_kind| typed: {
         const args = [_]Value{
             Value.obj(buffer),
             Value.num(0),
             Value.num(@floatFromInt(byte_length / typed_kind.byteSize())),
         };
-        break :typed machine.makeTypedArray(typed_kind, &args) catch |err| {
+        const args_root = machine.pushTempRootSlice(&args) catch |err| {
+            privateSetPendingAbrupt(context, &machine, err);
+            return .empty;
+        };
+        defer machine.restoreTempRoots(args_root);
+        const rooted_args = if (machine.gc != null)
+            machine.gc_temp_roots.items[args_root .. args_root + args.len]
+        else
+            &args;
+        break :typed machine.makeTypedArray(typed_kind, rooted_args) catch |err| {
             privateSetPendingAbrupt(context, &machine, err);
             return .empty;
         };
     } else Value.obj(buffer);
-    owner_transferred = true;
     return privateEncodeResult(context, &machine, result);
 }
 
@@ -24425,17 +24919,20 @@ export fn JSObjectGetPropertyAtIndex(ctx: JSContextRef, object: JSObjectRef, ind
     defer gc_mod.restoreActiveContext(gc_saved);
     const sa_saved = strcell.setActiveArena(c.arena());
     defer _ = strcell.setActiveArena(sa_saved);
-    const key = std.fmt.allocPrint(c.arena(), "{d}", .{index}) catch {
-        setException(c, exception, "OutOfMemory");
-        return null;
-    };
+    var index_buf: [20]u8 = undefined;
+    const key = std.fmt.bufPrint(&index_buf, "{d}", .{index}) catch unreachable;
     var machine = c.interpreter();
     c.pushActiveInterpreter(&machine) catch {
         setException(c, exception, "OutOfMemory");
         return null;
     };
     defer c.popActiveInterpreter(&machine);
-    const result = machine.getProperty(Value.obj(obj), key) catch |err| {
+    const obj_root = machine.pushTempRoot(Value.obj(obj)) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    defer machine.restoreTempRoots(obj_root);
+    const result = machine.getProperty(machine.tempRoot(obj_root, Value.obj(obj)), key) catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
         } else {
@@ -24450,10 +24947,8 @@ export fn JSObjectSetPropertyAtIndex(ctx: JSContextRef, object: JSObjectRef, ind
     const c = ctxFrom(ctx) orelse return;
     const obj = objectArgFrom(c, object, exception) orelse return;
     const property_value = valueArgFrom(c, val, exception) orelse return;
-    const key = std.fmt.allocPrint(c.arena(), "{d}", .{index}) catch {
-        setException(c, exception, "OutOfMemory");
-        return;
-    };
+    var index_buf: [20]u8 = undefined;
+    const key = std.fmt.bufPrint(&index_buf, "{d}", .{index}) catch unreachable;
     const gc_saved = gc_mod.setActiveContext(c);
     defer gc_mod.restoreActiveContext(gc_saved);
     const sa_saved = strcell.setActiveArena(c.arena());
@@ -24464,7 +24959,14 @@ export fn JSObjectSetPropertyAtIndex(ctx: JSContextRef, object: JSObjectRef, ind
         return;
     };
     defer c.popActiveInterpreter(&machine);
-    const accepted = machine.setMemberResult(Value.obj(obj), key, property_value, Value.obj(obj)) catch |err| {
+    const roots = machine.pushTempRootSlice(&.{ Value.obj(obj), property_value }) catch {
+        setException(c, exception, "OutOfMemory");
+        return;
+    };
+    defer machine.restoreTempRoots(roots);
+    const live_obj = machine.tempRoot(roots, Value.obj(obj));
+    const live_val = machine.tempRoot(roots + 1, property_value);
+    const accepted = machine.setMemberResult(live_obj, key, live_val, live_obj) catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
         } else setException(c, exception, @errorName(err));
@@ -25180,7 +25682,10 @@ fn workerFrom(ref: JSWorkerRef) ?*WorkerMod.Worker {
 /// `globalThis.onmessage` from its own script and replies via `postMessage`.
 export fn JSWorkerCreate(source: JSStringRef) callconv(.c) JSWorkerRef {
     const s = strFrom(source) orelse return null;
-    const w = WorkerMod.Worker.spawnWith(s.bytes, .{ .inspector_backend = &worker_inspector_backend }) catch return null;
+    var wtf8_scratch: std.ArrayListUnmanaged(u8) = .empty;
+    defer wtf8_scratch.deinit(gpa);
+    const bytes = jsStringAsWtf8(s, &wtf8_scratch) catch return null;
+    const w = WorkerMod.Worker.spawnWith(bytes, .{ .inspector_backend = &worker_inspector_backend }) catch return null;
     return @ptrCast(w);
 }
 
@@ -25193,12 +25698,15 @@ export fn JSWorkerCreateWithLimits(
     max_queued_messages: usize,
 ) callconv(.c) JSWorkerRef {
     const s = strFrom(source) orelse return null;
+    var wtf8_scratch: std.ArrayListUnmanaged(u8) = .empty;
+    defer wtf8_scratch.deinit(gpa);
+    const bytes = jsStringAsWtf8(s, &wtf8_scratch) catch return null;
     const limits: WorkerMod.ChannelLimits = .{
         .max_message_bytes = max_message_bytes,
         .max_queued_bytes = max_queued_bytes,
         .max_queued_messages = max_queued_messages,
     };
-    const w = WorkerMod.Worker.spawnWith(s.bytes, .{
+    const w = WorkerMod.Worker.spawnWith(bytes, .{
         .inbox_limits = limits,
         .outbox_limits = limits,
         .inspector_backend = &worker_inspector_backend,

@@ -5212,6 +5212,10 @@ pub const Context = struct {
     /// owns the wrapper; the Context owns only this root-list entry.
     pub const PrivateStrongRoot = struct {
         value: value.Value,
+        /// Optional alias to the canonical `Boxed.value` slot backing an
+        /// `EncodedValue` cell handle (`Bun__StrongRef`, `MarkedArgumentBuffer`).
+        /// Rewritten alongside `value` during moving-GC relocation.
+        boxed_slot: ?*value.Value = null,
     };
     pub const BunTimerTimespec = extern struct {
         sec: i64,

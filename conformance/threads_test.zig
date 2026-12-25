@@ -704,13 +704,46 @@ fn requiresProcessIsolation(name: []const u8) bool {
     return std.mem.eql(u8, name, "cve/mc-dos-waiter-table-storm.js");
 }
 
-fn runIsolatedCase(gpa: std.mem.Allocator, io: std.Io, parallel_js: bool, name: []const u8) !bool {
+fn runIsolatedCase(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    parallel_js: bool,
+    force_no_jit: bool,
+    require_bytecode: bool,
+    runnable_slots: ?u64,
+    name: []const u8,
+) !bool {
     const exe = try std.process.executablePathAlloc(io, gpa);
     defer gpa.free(exe);
 
-    const argv_parallel = [_][]const u8{ exe, "parallel-js", "one", name };
-    const argv_default = [_][]const u8{ exe, "one", name };
-    const argv = if (parallel_js) &argv_parallel else &argv_default;
+    var argv_buf: [8][]const u8 = undefined;
+    var argv_len: usize = 0;
+    argv_buf[argv_len] = exe;
+    argv_len += 1;
+    if (parallel_js) {
+        argv_buf[argv_len] = "parallel-js";
+        argv_len += 1;
+    }
+    if (force_no_jit) {
+        argv_buf[argv_len] = "no-jit";
+        argv_len += 1;
+    }
+    if (require_bytecode) {
+        argv_buf[argv_len] = "required-bytecode";
+        argv_len += 1;
+    }
+    var slots_buf: [24]u8 = undefined;
+    if (runnable_slots) |slots| {
+        argv_buf[argv_len] = "runnable-slots";
+        argv_len += 1;
+        argv_buf[argv_len] = std.fmt.bufPrint(&slots_buf, "{d}", .{slots}) catch unreachable;
+        argv_len += 1;
+    }
+    argv_buf[argv_len] = "one";
+    argv_len += 1;
+    argv_buf[argv_len] = name;
+    argv_len += 1;
+    const argv = argv_buf[0..argv_len];
     const res = std.process.run(gpa, io, .{
         .argv = argv,
         .stdout_limit = .limited(4 << 20),
@@ -1353,7 +1386,7 @@ pub fn main(init: std.process.Init) !void {
             continue;
         }
         if (!explicit_one and !sweep and requiresProcessIsolation(name)) {
-            const passed = try runIsolatedCase(gpa, io, parallel_js, name);
+            const passed = try runIsolatedCase(gpa, io, parallel_js, force_no_jit, require_bytecode, runnable_slots, name);
             const case_ms = elapsedMs(case_started_ns, nowNs(io));
             recordSlowCase(&slowest, name, case_ms);
             if (passed) {
@@ -1521,15 +1554,39 @@ pub fn main(init: std.process.Init) !void {
                     continue;
                 }
                 var balanced = false;
+                var drain_failed = false;
                 const drain_sleep_ms = asyncDrainSleepMs(name);
                 for (0..asyncDrainPolls(name)) |_| {
-                    const status = ctx.evaluate("$drainRunLoop(); drainMicrotasks(); __asyncExpected === null || __asyncPassed >= __asyncExpected") catch js.Value.undef();
+                    const status = ctx.evaluate("$drainRunLoop(); drainMicrotasks(); __asyncExpected === null || __asyncPassed >= __asyncExpected") catch |drain_err| {
+                        const case_ms = elapsedMs(case_started_ns, nowNs(io));
+                        recordSlowCase(&slowest, name, case_ms);
+                        failed += 1;
+                        drain_failed = true;
+                        std.debug.print("  FAIL  {s} ({d} ms): async drain failed ({s})\n", .{ name, case_ms, @errorName(drain_err) });
+                        if (ctx.exception) |ex| {
+                            if (ex.isString()) {
+                                std.debug.print("  exception: {s}\n", .{ex.asStr()});
+                            } else if (ex.isObject()) {
+                                const msg = ex.asObj().getOwn("message");
+                                const ename = ex.asObj().getOwn("name");
+                                const ns = if (ename) |n| (if (n.isString()) n.asStr() else "Error") else "Error";
+                                const ms = if (msg) |m| (if (m.isString()) m.asStr() else "") else "";
+                                std.debug.print("  exception: {s}: {s}\n", .{ ns, ms });
+                            }
+                        }
+                        if (ctx.print_buffer.items.len != 0) {
+                            std.debug.print("{s}", .{ctx.print_buffer.items});
+                            if (ctx.print_buffer.items[ctx.print_buffer.items.len - 1] != '\n') std.debug.print("\n", .{});
+                        }
+                        break;
+                    };
                     if (status.isBoolean() and status.asBool()) {
                         balanced = true;
                         break;
                     }
                     std.Io.sleep(js.agent.engineIo(), .fromMilliseconds(drain_sleep_ms), .awake) catch {};
                 }
+                if (drain_failed) continue;
                 const case_ms = elapsedMs(case_started_ns, nowNs(io));
                 recordSlowCase(&slowest, name, case_ms);
                 if (balanced) {
