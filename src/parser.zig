@@ -4609,7 +4609,7 @@ pub const Parser = struct {
         try self.checkParamBodyConflict(params, body);
         uses_direct_eval = uses_direct_eval_in_parameters or uses_direct_eval_in_body;
         const fnode = try self.arena.create(ast.FunctionNode);
-        fnode.* = .{ .name = name_tok.text, .params = params, .body = body, .source = self.sourceFrom(start), .is_expr_body = false, .is_generator = is_gen, .is_async = is_async, .is_strict = fn_strict, .uses_arguments = uses_arguments, .uses_direct_eval = uses_direct_eval, .uses_direct_eval_in_parameters = uses_direct_eval_in_parameters, .uses_direct_eval_in_body = uses_direct_eval_in_body };
+        fnode.* = .{ .name = name_tok.text, .params = params, .body = .of(body), .source = self.sourceFrom(start), .is_expr_body = false, .is_generator = is_gen, .is_async = is_async, .is_strict = fn_strict, .uses_arguments = uses_arguments, .uses_direct_eval = uses_direct_eval, .uses_direct_eval_in_parameters = uses_direct_eval_in_parameters, .uses_direct_eval_in_body = uses_direct_eval_in_body };
         return self.alloc(.{ .func_decl = fnode });
     }
 
@@ -4674,7 +4674,7 @@ pub const Parser = struct {
         try self.checkParamBodyConflict(params, body);
         uses_direct_eval = uses_direct_eval_in_parameters or uses_direct_eval_in_body;
         const fnode = try self.arena.create(ast.FunctionNode);
-        fnode.* = .{ .name = name, .params = params, .body = body, .source = self.sourceFrom(start), .is_expr_body = false, .has_name_binding = name.len > 0, .is_generator = is_gen, .is_async = is_async, .is_strict = fn_strict, .uses_arguments = uses_arguments, .uses_direct_eval = uses_direct_eval, .uses_direct_eval_in_parameters = uses_direct_eval_in_parameters, .uses_direct_eval_in_body = uses_direct_eval_in_body };
+        fnode.* = .{ .name = name, .params = params, .body = .of(body), .source = self.sourceFrom(start), .is_expr_body = false, .has_name_binding = name.len > 0, .is_generator = is_gen, .is_async = is_async, .is_strict = fn_strict, .uses_arguments = uses_arguments, .uses_direct_eval = uses_direct_eval, .uses_direct_eval_in_parameters = uses_direct_eval_in_parameters, .uses_direct_eval_in_body = uses_direct_eval_in_body };
         return self.alloc(.{ .function = fnode });
     }
 
@@ -5635,10 +5635,10 @@ pub const Parser = struct {
             defer self.for_body_vars = saved_for_body_vars;
             const arrow_body = try self.parseBlock();
             try self.checkFunctionBodyDeclarations(arrow_body);
-            fnode.* = .{ .params = params, .body = arrow_body, .is_expr_body = false, .is_arrow = true, .is_async = is_async, .is_strict = self.strict };
-            try self.checkParamBodyConflict(params, fnode.body);
+            fnode.* = .{ .params = params, .body = .of(arrow_body), .is_expr_body = false, .is_arrow = true, .is_async = is_async, .is_strict = self.strict };
+            try self.checkParamBodyConflict(params, arrow_body);
         } else {
-            fnode.* = .{ .params = params, .body = try self.parseAssignment(), .is_expr_body = true, .is_arrow = true, .is_async = is_async, .is_strict = saved_strict };
+            fnode.* = .{ .params = params, .body = .of(try self.parseAssignment()), .is_expr_body = true, .is_arrow = true, .is_async = is_async, .is_strict = saved_strict };
         }
         fnode.uses_direct_eval_in_parameters = uses_direct_eval_in_parameters;
         fnode.uses_direct_eval_in_body = uses_direct_eval_in_body;
@@ -6393,7 +6393,7 @@ pub const Parser = struct {
             self.scan_allow_arguments = saved_args;
             self.scan_forbid_super_property = saved_prop;
         }
-        try self.scanSuperAndArgs(f.body);
+        try self.scanSuperAndArgs(f.body.parsed());
         try self.scanSuperAndArgsInParams(f.params);
     }
 
@@ -6883,7 +6883,7 @@ pub const Parser = struct {
                 const saved = self.scan_allow_arguments;
                 self.scan_allow_arguments = true; // `arguments` is legal in a method body
                 defer self.scan_allow_arguments = saved;
-                try self.scanSuperAndArgs(fnode.body);
+                try self.scanSuperAndArgs(fnode.body.parsed());
                 try self.scanSuperAndArgsInParams(fnode.params);
             }
         }
@@ -7334,7 +7334,7 @@ pub const Parser = struct {
                     self.scan_forbid_yield = saved_yield;
                 }
                 try self.scanSuperAndArgsInParams(f.params);
-                try self.scanSuperAndArgs(f.body);
+                try self.scanSuperAndArgs(f.body.parsed());
             },
             .class_expr => |c| {
                 // ECMA-262 8.5.1 Contains and 8.5.2 ComputedPropertyContains:
@@ -7551,7 +7551,7 @@ pub const Parser = struct {
             },
             .function => |f| if (try self.functionMayUsePrivateNames(f)) {
                 try self.checkPrivateUsesInParams(declared, f.params);
-                try self.checkPrivateUsesInNode(declared, f.body);
+                try self.checkPrivateUsesInNode(declared, f.body.parsed());
             },
             .yield_expr => |y| if (y.argument) |arg| try self.checkPrivateUsesInNode(declared, arg),
             .await_expr => |a| try self.checkPrivateUsesInNode(declared, a.argument),
@@ -7589,7 +7589,7 @@ pub const Parser = struct {
             },
             .func_decl => |f| if (try self.functionMayUsePrivateNames(f)) {
                 try self.checkPrivateUsesInParams(declared, f.params);
-                try self.checkPrivateUsesInNode(declared, f.body);
+                try self.checkPrivateUsesInNode(declared, f.body.parsed());
             },
             .return_stmt => |ret| if (ret) |value| try self.checkPrivateUsesInNode(declared, value),
             .throw_stmt => |value| try self.checkPrivateUsesInNode(declared, value),
@@ -7800,7 +7800,7 @@ pub const Parser = struct {
             .get, .set => if (name.len == 0) name else try std.fmt.allocPrint(self.arena, "{s} {s}", .{ if (accessor == .get) "get" else "set", name }),
         };
         const fnode = try self.arena.create(ast.FunctionNode);
-        fnode.* = .{ .name = function_name, .params = params, .body = body, .source = self.sourceFrom(start), .is_expr_body = false, .is_generator = is_gen, .is_async = is_async, .is_strict = fn_strict, .is_method = true, .uses_arguments = uses_arguments, .uses_direct_eval = uses_direct_eval, .uses_direct_eval_in_parameters = uses_direct_eval_in_parameters, .uses_direct_eval_in_body = uses_direct_eval_in_body };
+        fnode.* = .{ .name = function_name, .params = params, .body = .of(body), .source = self.sourceFrom(start), .is_expr_body = false, .is_generator = is_gen, .is_async = is_async, .is_strict = fn_strict, .is_method = true, .uses_arguments = uses_arguments, .uses_direct_eval = uses_direct_eval, .uses_direct_eval_in_parameters = uses_direct_eval_in_parameters, .uses_direct_eval_in_body = uses_direct_eval_in_body };
         return self.alloc(.{ .function = fnode });
     }
 
@@ -8550,10 +8550,10 @@ test "parser derives arguments use in the active ordinary function scope" {
     try std.testing.expect(!clean.uses_direct_eval);
     try std.testing.expect(std.mem.startsWith(u8, clean.source, "function clean()"));
     try std.testing.expectEqual(@intFromPtr(source.ptr), @intFromPtr(clean.source.ptr));
-    try std.testing.expectEqual(@as(usize, 5), clean.body.block.len);
-    try std.testing.expect(clean.body.block[2].func_decl.uses_arguments);
-    try std.testing.expect(!clean.body.block[3].func_decl.uses_arguments);
-    try std.testing.expect(clean.body.block[3].func_decl.uses_direct_eval);
+    try std.testing.expectEqual(@as(usize, 5), clean.body.parsed().block.len);
+    try std.testing.expect(clean.body.parsed().block[2].func_decl.uses_arguments);
+    try std.testing.expect(!clean.body.parsed().block[3].func_decl.uses_arguments);
+    try std.testing.expect(clean.body.parsed().block[3].func_decl.uses_direct_eval);
 
     try std.testing.expect(program.program[1].func_decl.uses_arguments);
     try std.testing.expect(!program.program[1].func_decl.uses_direct_eval);
@@ -9502,7 +9502,7 @@ test "streamed template assembly does not own decoded AST payloads or function s
     try std.testing.expectEqualStrings("a", expressions[0].string);
     try std.testing.expectEqualStrings("b", expressions[1].identifier);
     try std.testing.expectEqualStrings("function f(){return 'c';}", expressions[2].function.source);
-    try std.testing.expectEqualStrings("c", expressions[2].function.body.block[0].return_stmt.?.string);
+    try std.testing.expectEqualStrings("c", expressions[2].function.body.parsed().block[0].return_stmt.?.string);
     try std.testing.expectEqualStrings("d", expressions[3].tagged_template.exprs[0].string);
     try std.testing.expectEqual(ast.BinaryOp.add, expressions[4].binary.op);
 }
@@ -9693,7 +9693,7 @@ test "parser accepts ASI line terminators between statements" {
 
     var return_newline = try Parser.init(arena.allocator(), "function f(){ return\n1; }");
     const return_newline_prog = try return_newline.parseProgram();
-    const return_body = return_newline_prog.program[0].func_decl.body.block;
+    const return_body = return_newline_prog.program[0].func_decl.body.parsed().block;
     try std.testing.expect(return_body[0].return_stmt == null);
     try std.testing.expect(return_body[1].* == .expr_stmt);
 

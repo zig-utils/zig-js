@@ -824,7 +824,7 @@ pub const FnTemplate = struct {
     self_name: []const u8 = "",
     params: []const ast.Param,
     is_expr_body: bool,
-    body: *ast.Node,
+    body: ast.FunctionBody,
     /// Exact source text of the function definition, for `Function.prototype.
     /// toString` (empty when the parser didn't capture it).
     source: []const u8 = "",

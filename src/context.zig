@@ -5052,6 +5052,8 @@ pub const Context = struct {
     script_referrer: []const u8 = "",
     /// Directory of the script parse cache; null leaves it off (the default).
     script_cache_dir: ?[]const u8 = null,
+    /// Scripts whose trees came from the cache and may have unread bodies.
+    cached_scripts: std.ArrayListUnmanaged(*script_cache.Script) = .empty,
     /// Evaluations whose tree came from the script cache.
     script_cache_hits: u64 = 0,
 
@@ -6799,26 +6801,20 @@ pub const Context = struct {
         start_line: usize,
         locations: []const parser_mod.StatementLocation,
     ) !DebugScript {
-        return self.registerDebugScriptWithLocationsIndexAllocator(
-            self.arena(),
-            source,
-            url,
-            start_line,
-            locations,
-        );
+        return self.registerOwnedDebugScript(self.arena(), try self.arena().dupe(u8, source), url, start_line, locations);
     }
 
-    fn registerDebugScriptWithLocationsIndexAllocator(
+    /// `owned_source` lives as long as the Context's arena.
+    fn registerOwnedDebugScript(
         self: *Context,
         index_allocator: std.mem.Allocator,
-        source: []const u8,
+        owned_source: []const u8,
         url: []const u8,
         start_line: usize,
         locations: []const parser_mod.StatementLocation,
     ) !DebugScript {
         const allocator = self.arena();
         const owned_url = try allocator.dupe(u8, url);
-        const owned_source = try allocator.dupe(u8, source);
         self.lockDebugRegistry();
         defer self.unlockDebugRegistry();
         try self.debug_scripts.ensureUnusedCapacity(allocator, 1);
@@ -7183,6 +7179,8 @@ pub const Context = struct {
             self.c_api_script_execution_context_unregister = null;
             unregister(self);
         }
+        // Another realm of the same arena may still hold this one's functions.
+        for (self.cached_scripts.items) |script| script.setSink(null);
         for (self.js_threads.items) |rec| {
             if (rec.microtasks) |q| q.deinit();
             rec.microtask_transfer.deinit();
@@ -10937,13 +10935,61 @@ pub const Context = struct {
 
     /// Publish a parsed script's statement locations to the debugger
     /// registry: under the host-registered script when there is one.
-    fn registerEvaluationDebugLocations(self: *Context, source: []const u8, locations: []const parser_mod.StatementLocation) !void {
+    /// `owned_source` lives as long as the Context's arena.
+    fn registerEvaluationDebugLocations(self: *Context, owned_source: []const u8, locations: []const parser_mod.StatementLocation) !DebugScript {
         if (self.debug_script_id != 0) {
             const script = self.debugScriptById(self.debug_script_id).?;
             try self.registerDebugLocations(script, locations);
-        } else {
-            _ = try self.registerDebugScriptWithLocations(source, "", 1, locations);
+            return script;
         }
+        return self.registerOwnedDebugScript(self.arena(), owned_source, "", 1, locations);
+    }
+
+    /// Take over a tree loaded from the script cache: keep its entry until the
+    /// arena goes, and register the statements of its bodies as they are read.
+    fn adoptCachedScript(self: *Context, loaded: script_cache.Loaded) error{OutOfMemory}!script_cache.Parsed {
+        const Adopted = struct {
+            resource: ContextArena.Resource,
+            entry: script_cache.Entry,
+            gpa: std.mem.Allocator,
+            context: *Context,
+            debug_script: DebugScript,
+
+            fn release(resource: *ContextArena.Resource) void {
+                const adopted: *@This() = @fieldParentPtr("resource", resource);
+                adopted.entry.close(adopted.gpa);
+            }
+
+            fn register(owner: *anyopaque, locations: []const parser_mod.StatementLocation) error{OutOfMemory}!void {
+                const adopted: *@This() = @ptrCast(@alignCast(owner));
+                adopted.context.registerDebugLocations(adopted.debug_script, locations) catch return error.OutOfMemory;
+            }
+        };
+        const script = loaded.parsed.script.?;
+        const adopted = self.arena().create(Adopted) catch |err| {
+            loaded.entry.close(self.gpa);
+            return err;
+        };
+        adopted.* = .{
+            .resource = .{ .release = Adopted.release },
+            .entry = loaded.entry,
+            .gpa = self.gpa,
+            .context = self,
+            .debug_script = undefined,
+        };
+        self.arena_state.own(&adopted.resource);
+        try self.cached_scripts.ensureUnusedCapacity(self.arena(), 1);
+        adopted.debug_script = self.registerEvaluationDebugLocations(script.source, loaded.parsed.statement_locations) catch return error.OutOfMemory;
+        script.setSink(.{ .owner = adopted, .register = Adopted.register });
+        self.cached_scripts.appendAssumeCapacity(script);
+        return loaded.parsed;
+    }
+
+    /// Read every function body cached scripts left unread, so that the debug
+    /// registry lists all of their statements. Call it without the registry's
+    /// lock: reading a body takes it.
+    pub fn readCachedScriptBodies(self: *Context) ast.FunctionBody.Error!void {
+        for (self.cached_scripts.items) |script| try script.readAll();
     }
 
     /// Keep the parsed trees of large scripts in `dir` (null: no cache), so a
@@ -11020,6 +11066,16 @@ pub const Context = struct {
     /// the plain embedder-facing Zig API keeps the normal Script default of the
     /// global object.
     pub fn evaluateWithThis(self: *Context, source: []const u8, this_value: Value) RunError!value.Value {
+        return self.evaluateSource(source, this_value, false);
+    }
+
+    /// `evaluateWithThis` for the text of a script registered with this
+    /// Context's debugger, which is kept already and needs no second copy.
+    pub fn evaluateRegisteredSource(self: *Context, source: []const u8, this_value: Value) RunError!value.Value {
+        return self.evaluateSource(source, this_value, true);
+    }
+
+    fn evaluateSource(self: *Context, source: []const u8, this_value: Value, source_is_retained: bool) RunError!value.Value {
         // A native callback in serialized mode already owns the non-recursive
         // GIL. Borrow that ownership; only release a lock this entry acquired.
         const acquired_gil = if (self.gil) |g| !self.parallel_js and !g.holds() else false;
@@ -11046,16 +11102,18 @@ pub const Context = struct {
         self.collectQuiescentGarbage();
         self.collectRequestedGarbage();
         const a = self.arena();
-        const owned_source = try a.dupe(u8, source);
         self.clearEvaluationDiagnostic();
         // A script cache entry stands for the whole parse, including the
         // early-error scan below: only scripts that passed it are stored.
-        const cache_dir: ?[]const u8 = if (owned_source.len >= script_cache.min_source_len) self.script_cache_dir else null;
-        const source_digest: script_cache.Digest = if (cache_dir != null) script_cache.digestSource(owned_source) else undefined;
+        const cache_dir: ?[]const u8 = if (source.len >= script_cache.min_source_len) self.script_cache_dir else null;
+        const source_digest: script_cache.Digest = if (cache_dir != null) script_cache.digestSource(source) else undefined;
         const cached: ?script_cache.Parsed = if (cache_dir) |dir|
-            try script_cache.load(a, self.gpa, agent.engineIo(), dir, owned_source, &source_digest)
+            if (try script_cache.load(a, self.gpa, agent.engineIo(), dir, source, &source_digest)) |loaded| try self.adoptCachedScript(loaded) else null
         else
             null;
+        if (cached != null) self.script_cache_hits += 1;
+        // An entry holds the text its tree refers to.
+        const owned_source = if (cached) |hit| hit.script.?.source else if (source_is_retained) source else try a.dupe(u8, source);
         const parsed: script_cache.Parsed = cached orelse parse: {
             var lex_diagnostic: ?parser_mod.SourceLocation = null;
             var parser = Parser.initForScript(a, self.gpa, owned_source, &lex_diagnostic) catch |err| {
@@ -11070,7 +11128,7 @@ pub const Context = struct {
                 try self.recordEvaluationDiagnostic(&parser, parser.errorLocation(), err);
                 return err;
             };
-            try self.registerEvaluationDebugLocations(owned_source, parser.statement_locations.items);
+            _ = try self.registerEvaluationDebugLocations(owned_source, parser.statement_locations.items);
             // Global (Script) code has no `super` binding, so a top-level SuperCall or
             // SuperProperty — including inside a top-level arrow — is an early
             // SyntaxError. (Direct/indirect `eval` runs its own context-aware scan
@@ -11089,10 +11147,6 @@ pub const Context = struct {
             if (cache_dir) |dir| script_cache.store(self.gpa, agent.engineIo(), dir, owned_source, &source_digest, fresh);
             break :parse fresh;
         };
-        if (cached != null) {
-            self.script_cache_hits += 1;
-            try self.registerEvaluationDebugLocations(owned_source, parsed.statement_locations);
-        }
         const prog = parsed.program;
         var machine = self.interpreter();
         // A synchronous host callback can re-enter this realm through
@@ -26886,7 +26940,7 @@ test "debug registry failed first location publication leaves script state unpub
     var unavailable: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
     try std.testing.expectError(
         error.OutOfMemory,
-        ctx.registerDebugScriptWithLocationsIndexAllocator(
+        ctx.registerOwnedDebugScript(
             unavailable.allocator(),
             "1;",
             "atomic-debug.js",
@@ -29023,7 +29077,7 @@ test "a class node desugars to one constructor unless the evaluation contributes
             _ = try ctx.evaluate("var first = make(), second = make();");
             const first = interp.Interpreter.funcOf(ctx.global_object.getOwn("first").?).?;
             const second = interp.Interpreter.funcOf(ctx.global_object.getOwn("second").?).?;
-            try std.testing.expectEqual(case.shared, first.body == second.body);
+            try std.testing.expectEqual(case.shared, first.body.same(second.body));
             try std.testing.expectEqualStrings(case.expected, (try ctx.evaluate(case.probe)).asStr());
             // Each evaluation still yields a distinct class with its own prototype.
             try std.testing.expectEqualStrings("false,false", (try ctx.evaluate("(first === second) + ',' + (first.prototype === second.prototype)")).asStr());
@@ -32686,6 +32740,257 @@ test "script cache reuses a parsed tree across contexts and replaces a damaged e
     try ctx.setScriptCacheDirectory(dir);
     _ = try ctx.evaluate(source.items);
     try std.testing.expectEqual(@as(u64, 1), ctx.script_cache_hits);
+}
+
+/// Evaluates one script as an uncached parse, as the parse that writes its
+/// cache entry, and as a tree from that entry whose function bodies are read
+/// when first used.
+const ScriptCacheComparison = struct {
+    dir_buffer: [128]u8 = undefined,
+    tmp: std.testing.TmpDir,
+
+    fn init() ScriptCacheComparison {
+        return .{ .tmp = std.testing.tmpDir(.{}) };
+    }
+
+    fn directory(self: *ScriptCacheComparison) []const u8 {
+        return std.fmt.bufPrint(&self.dir_buffer, ".zig-cache/tmp/{s}/scripts", .{&self.tmp.sub_path}) catch unreachable;
+    }
+
+    /// `body` after enough functions for the script to be cached.
+    fn pad(source: *std.ArrayListUnmanaged(u8), body: []const u8) !void {
+        source.clearRetainingCapacity();
+        var index: usize = 0;
+        while (source.items.len < script_cache.min_source_len) : (index += 1)
+            try source.print(std.testing.allocator, "function pad{d}(x) {{ var y = x + {d}; if (y > 1000) return [y, x, {d}].join(); return y; }}\n", .{ index, index, index });
+        try source.appendSlice(std.testing.allocator, body);
+    }
+
+    /// All three evaluations give `expected`; null for what the uncached one
+    /// gives, a throw included.
+    fn expect(self: *ScriptCacheComparison, options: Context.TestingOptions, body: []const u8, expected: ?[]const u8) !void {
+        const allocator = std.testing.allocator;
+        var source: std.ArrayListUnmanaged(u8) = .empty;
+        defer source.deinit(allocator);
+        try pad(&source, body);
+        var wanted: ?[]u8 = if (expected) |text| try allocator.dupe(u8, text) else null;
+        defer if (wanted) |text| allocator.free(text);
+        for ([_]?u64{ null, 0, 1 }) |hits| {
+            const ctx = try Context.createWithTestingOptions(allocator, options);
+            defer ctx.destroy();
+            if (hits != null) try ctx.setScriptCacheDirectory(self.directory());
+            const text: []const u8 = if (ctx.evaluate(source.items)) |result|
+                // Jobs of async code have run by now; they leave their results here.
+                (if (ctx.global_object.getOwn("late")) |found| found else result).asStr()
+            else |err|
+                @errorName(err);
+            if (wanted) |known| {
+                std.testing.expectEqualStrings(known, text) catch |err| {
+                    std.debug.print("hits {?d}: {s}\n", .{ hits, body });
+                    return err;
+                };
+            } else wanted = try allocator.dupe(u8, text);
+            try std.testing.expectEqual(hits orelse 0, ctx.script_cache_hits);
+            // A function nobody called is still unread.
+            if (hits == 1 and options.bytecode_execution_mode == .automatic) {
+                const uncalled: *interp.Function = @ptrCast(@alignCast(ctx.global_object.getOwn("pad0").?.asObj().jsFunction().?));
+                try std.testing.expect(uncalled.body.unread() != null);
+            }
+        }
+        self.tmp.dir.deleteTree(agent.engineIo(), "scripts") catch {};
+    }
+};
+
+const script_cache_cases = [_]struct { source: []const u8, expected: []const u8 }{
+    // Closures over a function's, a block's and a loop's bindings.
+    .{ .source = "function make(a) { let b = a * 2; return { add(c) { b += c; return () => a + b + c; }, get b() { return b; } }; } var m = make(1); var f = m.add(4); m.add(10); [f(), m.b, make(3).b].join()", .expected = "21,16,6" },
+    .{ .source = "var out = []; function each() { for (let i = 0; i < 3; i++) { let j = i * i; out.push(function () { return i + ':' + j; }); } } each(); out.map(f => f()).join()", .expected = "0:0,1:1,2:4" },
+    .{ .source = "let top = 1; { let block = 5; function readsBoth() { return [top, block, typeof later].join(); } top++; } var later = 1; String(readsBoth())", .expected = "2,5,number" },
+    // Hoisting, inside the body and out of blocks.
+    .{ .source = "function h() { var before = typeof g + typeof v + typeof inner; { function inner() { return 'inner'; } } var v = 1; function g() { return v; } return before + g() + inner(); } h()", .expected = "functionundefinedundefined1inner" },
+    .{ .source = "function strictOne() { 'use strict'; { function onlyHere() { return 'some long enough text to defer'; } } return typeof onlyHere; } strictOne()", .expected = "undefined" },
+    // The temporal dead zone, seen through an unread body.
+    .{ .source = "function t() { var r; try { r = peek(); } catch (e) { r = e.constructor.name; } let x = 'initialized later than its reader'; function peek() { return x + 'padding padding padding padding'; } return r + peek().length; } t()", .expected = "ReferenceError64" },
+    // Direct eval in a nested function sees and adds bindings.
+    .{ .source = "function e(p) { let secret = 7; return function () { return (function () { eval('var added = secret + p'); return added + eval('secret'); })(); }; } String(e(5)())", .expected = "19" },
+    .{ .source = "for (let i = 0; i < 2; i++) { var g = g || []; g.push(function () { return eval('i') + ' read through eval at the first call'; }); } g[0]()[0] + g[1]()[0]", .expected = "01" },
+    .{ .source = "function w(o) { with (o) { return (function () { return value + ' found through a with statement'; })(); } } w({ value: 'v' }).slice(0, 7)", .expected = "v found" },
+    // Classes: private names, accessors, fields, statics, super, new.target.
+    .{ .source = "class P { #x = 1; static #n = 0; #inc(by) { this.#x += by; P.#n++; return this; } static count() { return P.#n; } bump() { return this.#inc(2).#inc(3).#x; } has(o) { return #x in o && !(#x in {}); } get value() { return this.#x; } } var p = new P; [p.bump(), P.count(), p.has(p), p.value].join()", .expected = "6,2,true,6" },
+    .{ .source = "function classes(tag) { return class { #tag = tag; same(o) { try { return o.#tag; } catch (e) { return e.constructor.name; } } }; } var A = classes('a'), B = classes('b'); [new A().same(new A()), new A().same(new B()), new B().same(new B())].join()", .expected = "a,TypeError,b" },
+    .{ .source = "class Base { constructor(n) { this.n = n; this.made = new.target.name; } hi() { return 'base ' + this.n; } static s() { return 'static of ' + this.name; } } class Derived extends Base { extra = this.n + 1; constructor() { super(41); this.sum = this.extra + this.n; } hi() { return super.hi() + ' derived ' + this.sum; } } var d = new Derived; [d.hi(), d.made, Derived.s()].join('|')", .expected = "base 41 derived 83|Derived|static of Derived" },
+    .{ .source = "function Old(v) { if (!new.target) return new Old(v); this.v = v; this.k = arguments.length; } var o = Old(3); [o.v, o.k, o instanceof Old].join()", .expected = "3,1,true" },
+    // Generators, in every state, and delegation.
+    .{ .source = "function* gen(a) { try { var got = yield a + 1; yield* inner(got); return 'done'; } finally { log.push('closed'); } } function* inner(x) { yield x * 2; yield x * 3; } var log = []; var it = gen(1); [it.next().value, it.next(10).value, it.next().value, it.next().value, it.next().done, log].join()", .expected = "2,20,30,done,true,closed" },
+    .{ .source = "var o = { *[Symbol.iterator]() { for (let i = 0; i < 3; i++) yield () => i; } }; [...o].map(f => f()).join()", .expected = "0,1,2" },
+    // Parameters: defaults that see earlier ones and closures, rest, patterns.
+    .{ .source = "function d(a, b = a + 1, { c = b * 2, ...rest } = { z: 9 }, f = () => a + b + c, ...more) { var a = 100; return [a, b, c, f(), rest.z, more.length].join(); } d(1) + '|' + d(1, 2, { c: 3, z: 4 }, undefined, 5, 6)", .expected = "100,2,4,7,9,0|100,2,3,6,4,2" },
+    .{ .source = "function args(a, b) { arguments[0] = 'changed'; b = 'too'; return [a, arguments[1], arguments.length, (() => arguments[2])()].join(); } args(1, 2, 3)", .expected = "changed,too,3,3" },
+    // Source text, exact and unread.
+    .{ .source = "function  spaced ( a,b )  { /* kept */ return a+b;  } var o = { get  x ( ) { return 'a body long enough to be deferred'; }, async *m(q) { yield 'also long enough to be deferred here'; } }; [spaced.toString(), Object.getOwnPropertyDescriptor(o, 'x').get.toString().slice(0, 13), String(o.m).slice(0, 12), ((a) => a * 2 + 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx').toString().length, spaced.length, spaced.name].join('|')", .expected = "function  spaced ( a,b )  { /* kept */ return a+b;  }|get  x ( ) { |async *m(q) |51|2|spaced" },
+    // Names spelled with escapes, regular expressions, templates, BigInts.
+    .{ .source = "function esc() { var \\u0061bc = 1; let tag = (s, ...v) => s.raw.join('|') + v.join(); return (() => abc + tag`x${abc}y${2n ** 70n}` + /a(?<n>b+)/u.exec('xabb').groups.n)(); } esc()", .expected = "1x|y|1,1180591620717411303424bb" },
+    // Labels, switch, finally: control flow inside a deferred body.
+    .{ .source = "function flow(n) { var r = []; outer: for (var i = 0; i < 4; i++) { try { switch (i) { case 0: continue outer; case n: break outer; default: r.push(i); } } finally { r.push('f'); } } return r.join(''); } flow(3) + flow(1)", .expected = "f1f2fff" ++ "f" },
+};
+
+test "script cache: unread function bodies evaluate as a fresh parse does" {
+    var comparison = ScriptCacheComparison.init();
+    defer comparison.tmp.cleanup();
+    for ([_]Context.TestingOptions{ .{}, .{ .enable_gc = true }, .{ .enable_jit = false } }) |options| {
+        for (script_cache_cases) |case| try comparison.expect(options, case.source, case.expected);
+    }
+    // Both other execution modes read bodies at other moments. `required`
+    // refuses what the compiler does not lower, cached or not.
+    for ([_]interp.BytecodeExecutionMode{ .tree_walker, .required }) |mode| {
+        for (script_cache_cases) |case| try comparison.expect(.{ .bytecode_execution_mode = mode }, case.source, null);
+    }
+}
+
+test "script cache: legacy caller and arguments reads are unaffected by unread bodies" {
+    var comparison = ScriptCacheComparison.init();
+    defer comparison.tmp.cleanup();
+    for ([_][]const u8{
+        "function target(a, b) { return [target.arguments.length, target.arguments[1], String(target.arguments).length].join(); } function calls() { return target(1, 'two', 3); } calls()",
+        "function target() { return target.caller === calls ? 'called by calls, read through caller' : String(target.caller); } function calls() { return target(); } calls() + target()",
+        "function strictOne() { 'use strict'; try { return String(strictOne.arguments) + ' was readable'; } catch (e) { return e.constructor.name; } } strictOne()",
+        "function outer() { function inner() { return typeof inner.arguments + typeof outer.arguments + outer.arguments.length; } return inner(); } outer(1, 2) + typeof outer.arguments",
+    }) |source| {
+        for ([_]Context.TestingOptions{ .{}, .{ .enable_gc = true } }) |options| try comparison.expect(options, source, null);
+    }
+}
+
+test "script cache: async functions and generators compile at their first call" {
+    var comparison = ScriptCacheComparison.init();
+    defer comparison.tmp.cleanup();
+    const cases = [_]struct { source: []const u8, expected: []const u8 }{
+        .{ .source = "var late; async function a(x) { let y = await x; const inner = async () => { await null; return y + x; }; return (await inner()) + 'first'; } class S { #p = 5; async m(q) { return super.toString().length + (await q) + this.#p; } } Promise.all([a(1), new S().m(2)]).then(v => { late = v.join(); });", .expected = "2first,22" },
+        .{ .source = "var late; async function* ag(n) { for (let i = 0; i < n; i++) { await null; yield i * 10; } } (async function () { var out = []; for await (const v of ag(3)) out.push(v); try { await (async function () { throw new RangeError('thrown inside a deferred body'); })(); } catch (e) { out.push(e.name); } late = out.join(); })();", .expected = "0,10,20,RangeError" },
+        // Bodies the compiler refuses keep their tree-walked behaviour.
+        .{ .source = "var late; function host(k) { let kept = k; async function odd(o) { with (o) { await null; return z + kept; } } return odd({ z: 2 }); } Promise.resolve(host(40)).then(v => { late = String(v); }, e => { late = e.name; });", .expected = "42" },
+        // One template, many closures, called in an order unlike creation.
+        .{ .source = "var late; var fs = []; for (let i = 0; i < 4; i++) fs.push(async (x) => { await null; return x + i + ' from a shared template'; }); Promise.all([fs[3](1), fs[0](1), fs[3](2)]).then(v => { late = v.map(parseFloat).join(); });", .expected = "4,1,5" },
+    };
+    for ([_]Context.TestingOptions{ .{}, .{ .enable_gc = true } }) |options|
+        for (cases) |case| try comparison.expect(options, case.source, case.expected);
+}
+
+test "script cache: errors inside unread bodies report the positions of a fresh parse" {
+    var comparison = ScriptCacheComparison.init();
+    defer comparison.tmp.cleanup();
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(std.testing.allocator);
+    try ScriptCacheComparison.pad(&source,
+        \\function first() {
+        \\  var padding = "statements before the one that throws";
+        \\  return second(padding);
+        \\}
+        \\const second = (value) => {
+        \\  if (value)
+        \\    throw new Error(value);
+        \\};
+        \\class Thrower { static run() { try { first(); } catch (error) { return error.stack; } } }
+        \\Thrower.run();
+    );
+    var expected: ?[]u8 = null;
+    defer if (expected) |text| std.testing.allocator.free(text);
+    for ([_]u64{ 0, 1 }) |hits| {
+        const ctx = try Context.create(std.testing.allocator);
+        defer ctx.destroy();
+        try ctx.setScriptCacheDirectory(comparison.directory());
+        const stack = (try ctx.evaluate(source.items)).asStr();
+        try std.testing.expectEqual(hits, ctx.script_cache_hits);
+        if (expected) |text| {
+            try std.testing.expectEqualStrings(text, stack);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, stack, "second") != null);
+            expected = try std.testing.allocator.dupe(u8, stack);
+        }
+    }
+    // A debugger that asks gets every statement, read or not.
+    const fresh = try Context.create(std.testing.allocator);
+    defer fresh.destroy();
+    _ = try fresh.evaluate(source.items);
+    const cached = try Context.create(std.testing.allocator);
+    defer cached.destroy();
+    try cached.setScriptCacheDirectory(comparison.directory());
+    _ = try cached.evaluate(source.items);
+    try std.testing.expect(cached.debug_statement_locations.count() < fresh.debug_statement_locations.count());
+    try cached.readCachedScriptBodies();
+    try std.testing.expectEqual(fresh.debug_statement_locations.count(), cached.debug_statement_locations.count());
+}
+
+test "script cache: an early error in a nested function is reported every time and never cached" {
+    var comparison = ScriptCacheComparison.init();
+    defer comparison.tmp.cleanup();
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(std.testing.allocator);
+    for ([_][]const u8{
+        "function never() { return function () { 'use strict'; let a; let a; return 'never reached, never called'; }; }",
+        "class C { method() { return this.#undeclared + 'never reached, never called, long'; } }",
+        "function never() { return function () { super.property; return 'never reached, never called'; }; }",
+    }) |body| {
+        try ScriptCacheComparison.pad(&source, body);
+        for (0..2) |_| {
+            const ctx = try Context.create(std.testing.allocator);
+            defer ctx.destroy();
+            try ctx.setScriptCacheDirectory(comparison.directory());
+            if (ctx.evaluate(source.items)) |_| return error.TestUnexpectedResult else |_| {}
+            try std.testing.expectEqual(@as(u64, 0), ctx.script_cache_hits);
+        }
+    }
+}
+
+test "script cache: bodies first read on other threads" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var comparison = ScriptCacheComparison.init();
+    defer comparison.tmp.cleanup();
+    // Every lane calls the same functions, none called before, at once.
+    const source =
+        \\const lanes = 4, gate = new Int32Array(new SharedArrayBuffer(4));
+        \\function plain(x) { const f = function inner(y) { return y + x + pad7(1); }; return f(2) + f(3); }
+        \\function* counted(x) { for (let i = 0; i < 3; i++) yield i + x + pad8(1); }
+        \\class Shared { #v = 3; read(x) { return this.#v + x + pad9(1); } }
+        \\const shared = new Shared();
+        \\function lane(id) {
+        \\  Atomics.add(gate, 0, 1); while (Atomics.load(gate, 0) < lanes) {}
+        \\  let sum = 0; for (const v of counted(id)) sum += v;
+        \\  return [plain(id), sum, shared.read(id)].join();
+        \\}
+        \\const threads = []; for (let i = 0; i < lanes; i++) threads.push(new Thread(lane, i));
+        \\threads.map(t => t.join()).join('|');
+    ;
+    const expected = "21,30,13|23,33,14|25,36,15|27,39,16";
+    for (0..4) |_| for ([_]Context.TestingOptions{
+        .{ .enable_gc = true, .enable_threads = true },
+        .{ .enable_gc = true, .parallel_gc = true, .enable_threads = true, .parallel_js = true },
+    }) |options| try comparison.expect(options, source, expected);
+}
+
+test "script cache: classes with private names copy a method when it is called" {
+    var comparison = ScriptCacheComparison.init();
+    defer comparison.tmp.cleanup();
+    // Each evaluation has private names of its own, in methods, in functions
+    // and classes nested in them, and after a collection.
+    const source =
+        \\function make(n) { return class Outer {
+        \\  #n = n; static #made = 0; constructor() { Outer.#made += 1; this.tag = 'constructed by class number ' + n; }
+        \\  never(a) { return this.#n + a + ' never called and long enough to wait'; }
+        \\  async later(o) { await null; return this.#n + (await (async () => { await null; return o.#n; })()); }
+        \\  *each() { const inner = () => this.#n; for (let i = 0; i < 2; i++) yield inner() + i; }
+        \\  get nested() { const outer = this; return new (class { #n = 'inner private name'; both() { return [this.#n.length, outer.tag.length, (o => #n in o)(outer)].join('/'); } })().both(); }
+        \\  sees(o) { try { return (() => o.#n)(); } catch (e) { return e.constructor.name; } }
+        \\  viaEval() { return eval('(() => this.#n * 2)()'); }
+        \\  static made() { return Outer.#made + ' made in all by this one class'; }
+        \\}; }
+        \\var late, classes = []; for (var i = 0; i < 40; i++) classes.push(make(i));
+        \\if (typeof $262 !== 'undefined' && $262.gc) $262.gc();
+        \\var a = new classes[39](), b = new classes[2](), a2 = new classes[39]();
+        \\var sync = [a.sees(a2), a.sees(b), b.sees(b), [...a.each()].join('+'), b.nested, a.viaEval(), parseInt(classes[39].made()), parseInt(classes[5].made())].join();
+        \\Promise.all([a.later(a2), a.later(b).catch(e => e.name)]).then(v => { late = sync + '|' + v.join(); });
+    ;
+    const expected = "39,TypeError,2,39+40,18/29/false,78,2,0|78,TypeError";
+    for ([_]Context.TestingOptions{ .{}, .{ .enable_gc = true } }) |options| try comparison.expect(options, source, expected);
 }
 
 test "scripts run on the VM unless a loop of their own repeats an Environment Record" {

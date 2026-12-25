@@ -20290,6 +20290,9 @@ fn inspectorScript(state: *const CInspectorState, id: u64) ?CInspectorScript {
 }
 
 fn inspectorResolvedLocation(state: *const CInspectorState, script_id: u64, line_number: usize, column_number: usize) ?InspectorProtocolLocation {
+    // Without them a breakpoint could resolve to a later statement than it
+    // should; when memory runs out, the statements already known still count.
+    state.context.readCachedScriptBodies() catch {};
     state.context.lockDebugRegistry();
     defer state.context.unlockDebugRegistry();
     var best: ?InspectorProtocolLocation = null;
@@ -21632,6 +21635,7 @@ fn evaluateScriptBytes(
     // Only retain full script source bytes in `c.arena()` when an inspector is
     // enabled/attached or a named `source_url` was supplied (needed for
     // `Debugger.getScriptSource` and `ZigException__collectSourceLines`).
+    var retained_source: ?[]const u8 = null;
     if (c.c_api_inspectable or c.debug_script_notify_hook != null or source_url != null) {
         const registered_script = c.registerDebugScript(
             script_bytes,
@@ -21643,11 +21647,13 @@ fn evaluateScriptBytes(
         };
         c.debug_script_id = registered_script.id;
         c.debug_script_start_line = registered_script.start_line;
+        retained_source = registered_script.source;
     } else {
         c.debug_script_id = 0;
         c.debug_script_start_line = if (starting_line_number > 0) @intCast(starting_line_number) else 1;
     }
-    const result = c.evaluateWithThis(script_bytes, this_value) catch |err| {
+    const evaluated = if (retained_source) |kept| c.evaluateRegisteredSource(kept, this_value) else c.evaluateWithThis(script_bytes, this_value);
+    const result = evaluated catch |err| {
         // A JS `throw` surfaces the actual thrown value; host failures (parse
         // errors, OOM) surface their error name as a string.
         if (err == error.Throw) {

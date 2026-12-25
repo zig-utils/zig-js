@@ -787,7 +787,7 @@ test "a Function relocates and traces with its function object's cell" {
     var new_environment = Environment{ .arena = std.testing.allocator, .gc_managed = true };
     var body: ast.Node = .undefined_lit;
     const closure = try allocClosure(allocator);
-    closure.function.* = .{ .params = &.{}, .body = &body, .is_expr_body = true, .closure = &old_environment, .obj = closure.object };
+    closure.function.* = .{ .params = &.{}, .body = .of(&body), .is_expr_body = true, .closure = &old_environment, .obj = closure.object };
     try closure.object.setJsFunction(allocator, @ptrCast(closure.function));
     try std.testing.expectEqual(closure.object, functionCell(closure.function));
     try std.testing.expectEqual(closure.function, closureFunction(closure.object));
@@ -2224,8 +2224,8 @@ pub fn traceFunction(f: *interp.Function, v: anytype) void {
     for (f.with_stack) |object| v.mark(object);
     traceCapturedFrame(f.frame, v);
     if (f.compiledChunk()) |chunk| traceChunk(chunk, v);
-    if (f.gen_chunk) |chunk| traceChunk(chunk, v);
-    if (f.async_chunk) |chunk| traceChunk(chunk, v);
+    if (f.generatorChunk()) |chunk| traceChunk(chunk, v);
+    if (f.asyncChunk()) |chunk| traceChunk(chunk, v);
     // `params`/`body`/`source` and the chunk containers are arena/AST-owned;
     // only the managed Values held by chunk constant pools need tracing.
 }
@@ -2361,7 +2361,7 @@ test "Function marking and relocation cover every managed field" {
     };
     var function = interp.Function{
         .params = &.{},
-        .body = &body,
+        .body = .of(&body),
         .is_expr_body = true,
         .closure = &old_environment,
         .realm_global = &old_objects[0],
@@ -3731,7 +3731,7 @@ test "tree call roots trace and rewrite suspended caller state" {
     var old_closure_cell: ClosureCell = undefined;
     var new_closure_cell: ClosureCell = undefined;
     const old_function = closureFunction(@ptrCast(&old_closure_cell));
-    old_function.* = interp.Function{ .params = &.{}, .body = &body, .is_expr_body = true, .closure = &old_envs[0] };
+    old_function.* = interp.Function{ .params = &.{}, .body = .of(&body), .is_expr_body = true, .closure = &old_envs[0] };
     new_closure_cell = old_closure_cell;
     const new_function = closureFunction(@ptrCast(&new_closure_cell));
     var caller_cell = interp.ThisCell.init(Value.obj(&old_objects[8]), true);

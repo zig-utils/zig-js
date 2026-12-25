@@ -227,7 +227,7 @@ test "Annex B shared analysis preserves exact declaration identities and exclusi
     const program = try parser.parseProgram();
     const owner = program.program[0].func_decl;
     var candidates = TestCandidates{ .allocator = allocator };
-    try collect(std.mem.Allocator.Error || error{StackExhausted}, allocator, owner.body.block, 0, owner.params, true, stack_scan.nestingStackFloor(), &candidates);
+    try collect(std.mem.Allocator.Error || error{StackExhausted}, allocator, owner.body.parsed().block, 0, owner.params, true, stack_scan.nestingStackFloor(), &candidates);
     const expected = [_][]const u8{ "outer", "duplicate", "duplicate", "labeled", "branch", "simple", "switched" };
     try std.testing.expectEqual(expected.len, candidates.nodes.items.len);
     for (expected, candidates.nodes.items) |name, node| try std.testing.expectEqualStrings(name, node.func_decl.name);
@@ -267,12 +267,12 @@ test "Annex B shared analysis keeps eval exclusions and function-top depth expli
     const program = try parser.parseProgram();
     const owner = program.program[0].func_decl;
     var invocation = TestCandidates{ .allocator = allocator };
-    try collect(std.mem.Allocator.Error || error{StackExhausted}, allocator, owner.body.block, 0, owner.params, true, stack_scan.nestingStackFloor(), &invocation);
+    try collect(std.mem.Allocator.Error || error{StackExhausted}, allocator, owner.body.parsed().block, 0, owner.params, true, stack_scan.nestingStackFloor(), &invocation);
     try std.testing.expectEqual(@as(usize, 1), invocation.nodes.items.len);
     try std.testing.expectEqualStrings("available", invocation.nodes.items[0].func_decl.name);
 
     var evaluation = TestCandidates{ .allocator = allocator };
-    try collect(std.mem.Allocator.Error || error{StackExhausted}, allocator, owner.body.block, 0, &.{}, false, stack_scan.nestingStackFloor(), &evaluation);
+    try collect(std.mem.Allocator.Error || error{StackExhausted}, allocator, owner.body.parsed().block, 0, &.{}, false, stack_scan.nestingStackFloor(), &evaluation);
     const expected = [_][]const u8{ "parameter", "arguments", "available" };
     try std.testing.expectEqual(expected.len, evaluation.nodes.items.len);
     for (expected, evaluation.nodes.items) |name, node| try std.testing.expectEqualStrings(name, node.func_decl.name);

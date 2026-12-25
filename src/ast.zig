@@ -80,10 +80,144 @@ pub const RuntimeSlot = struct {
     }
 };
 
+/// A function's body: its parsed tree, or the bytes a script cache entry holds
+/// for it (`UnreadBody`). Most functions of a large script are never called in
+/// one process, so a cached script's bodies become trees at their first use.
+///
+/// Nothing but `node` and `parsed` hands out a tree, so code that walks bodies
+/// cannot mistake an unread one for an empty one. A walk that only needs the
+/// names a nested body mentions asks `unread` for its `BodyNames` instead of
+/// reading it. Structural walks (`@typeInfo` over a payload) must name this
+/// type: its one field is an integer.
+pub const FunctionBody = struct {
+    /// A `*Node`, or a `*UnreadBody` with the low bit set. One function's
+    /// value never changes, so it also identifies the body.
+    bits: usize,
+
+    pub const Error = error{ OutOfMemory, StackExhausted };
+    const unread_tag: usize = 1;
+
+    pub fn of(tree: *Node) FunctionBody {
+        return .{ .bits = @intFromPtr(tree) };
+    }
+
+    pub fn deferred(record: *UnreadBody) FunctionBody {
+        return .{ .bits = @intFromPtr(record) | unread_tag };
+    }
+
+    /// The record of a body no one has read yet, else null.
+    pub fn unread(self: FunctionBody) ?*UnreadBody {
+        if (self.bits & unread_tag == 0) return null;
+        const record: *UnreadBody = @ptrFromInt(self.bits & ~unread_tag);
+        return if (record.tree.load(.acquire) == null) record else null;
+    }
+
+    /// The tree, built now if this is its first use. Safe on several threads
+    /// at once: all of them get the same tree.
+    pub fn node(self: FunctionBody) Error!*Node {
+        if (self.bits & unread_tag == 0) return @ptrFromInt(self.bits);
+        const record: *UnreadBody = @ptrFromInt(self.bits & ~unread_tag);
+        return record.tree.load(.acquire) orelse record.read(record);
+    }
+
+    /// The tree of a body known to have one: fresh from the parser, or read
+    /// before by the same caller.
+    pub fn parsed(self: FunctionBody) *Node {
+        if (self.bits & unread_tag == 0) return @ptrFromInt(self.bits);
+        const record: *UnreadBody = @ptrFromInt(self.bits & ~unread_tag);
+        return record.tree.load(.acquire).?;
+    }
+
+    pub fn same(self: FunctionBody, other: FunctionBody) bool {
+        return self.bits == other.bits;
+    }
+};
+
+/// A body whose tree does not exist yet. Embedded in the record of whoever can
+/// build the tree (`script_cache`, or a class evaluation's private copy).
+pub const UnreadBody = struct {
+    tree: std.atomic.Value(?*Node) = .init(null),
+    /// Builds the tree and publishes it in `tree`; returns the published one.
+    read: *const fn (*UnreadBody) FunctionBody.Error!*Node,
+    names: BodyNames,
+};
+
+/// What walks over an enclosing function ask about a nested body, recorded
+/// when the script was parsed. Nested functions and classes are included.
+pub const BodyNames = struct {
+    source: []const u8,
+    /// The encoded names, checked by whoever made this record: every
+    /// `identifier` node's name once, in first-occurrence order, then the names
+    /// of variables, functions and classes no `identifier` node mentions.
+    encoded: []const u8,
+    referenced: u32,
+    declared: u32,
+    /// A non-optional call whose callee is the identifier `eval`.
+    calls_eval: bool,
+    has_debugger: bool,
+    has_with: bool,
+
+    pub const Iterator = struct {
+        names: *const BodyNames,
+        pos: usize = 0,
+        left: u32,
+
+        pub fn next(self: *Iterator) ?[]const u8 {
+            if (self.left == 0) return null;
+            self.left -= 1;
+            return readName(self.names.source, self.names.encoded, &self.pos).?;
+        }
+    };
+
+    pub fn identifiers(self: *const BodyNames) Iterator {
+        return .{ .names = self, .left = self.referenced };
+    }
+
+    /// `identifiers` and then the names that are only declared.
+    pub fn all(self: *const BodyNames) Iterator {
+        return .{ .names = self, .left = self.referenced + self.declared };
+    }
+
+    pub fn mentions(self: *const BodyNames, name: []const u8) bool {
+        var it = self.all();
+        while (it.next()) |found| if (std.mem.eql(u8, found, name)) return true;
+        return false;
+    }
+
+    /// One name: `len * 2`, then its offset in the source; or `len * 2 + 1`,
+    /// then its bytes (a name spelled with escapes). Null when out of bounds.
+    pub fn readName(source: []const u8, bytes: []const u8, pos: *usize) ?[]const u8 {
+        const head = readNumber(bytes, pos) orelse return null;
+        const len = head >> 1;
+        if (head & 1 == 0) {
+            const offset = readNumber(bytes, pos) orelse return null;
+            if (offset > source.len or len > source.len - offset) return null;
+            return source[offset..][0..len];
+        }
+        if (len > bytes.len - pos.*) return null;
+        defer pos.* += len;
+        return bytes[pos.*..][0..len];
+    }
+
+    pub fn readNumber(bytes: []const u8, pos: *usize) ?usize {
+        var result: usize = 0;
+        var shift: u6 = 0;
+        while (pos.* < bytes.len) {
+            const next = bytes[pos.*];
+            pos.* += 1;
+            result |= @as(usize, next & 0x7f) << shift;
+            if (next & 0x80 == 0) return result;
+            if (shift >= 49) return null;
+            shift += 7;
+        }
+        return null;
+    }
+};
+
 pub const FunctionNode = struct {
     name: []const u8 = "",
     params: []const Param,
-    body: *Node,
+    body: FunctionBody,
     /// Exact source text of the function definition (first token through its
     /// closing `}` / concise-body expression), for `Function.prototype.toString`.
     /// Empty when not captured (toString then falls back to native syntax).

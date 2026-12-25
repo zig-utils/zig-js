@@ -3471,7 +3471,7 @@ const TreeTailCall = struct {
 /// captured at definition (the closure). Stored type-erased on `Object.jsFunction()`.
 pub const Function = struct {
     params: []const ast.Param,
-    body: *ast.Node,
+    body: ast.FunctionBody,
     is_expr_body: bool,
     is_arrow: bool = false,
     /// Whether a call must materialize the `arguments` object (see
@@ -3651,6 +3651,14 @@ pub const Function = struct {
     /// Every shared reader acquires the same immutable layout and code.
     pub fn compiledChunk(self: *const Function) ?*bc.Chunk {
         return @atomicLoad(?*bc.Chunk, &self.chunk, .acquire);
+    }
+
+    pub fn generatorChunk(self: *const Function) ?*bc.Chunk {
+        return @atomicLoad(?*bc.Chunk, &self.gen_chunk, .acquire);
+    }
+
+    pub fn asyncChunk(self: *const Function) ?*bc.Chunk {
+        return @atomicLoad(?*bc.Chunk, &self.async_chunk, .acquire);
     }
 
     pub fn closureEnvironment(self: *const Function) *Environment {
@@ -4769,7 +4777,7 @@ pub const Interpreter = struct {
     /// AST identity whose static binding layout is retained in
     /// `reusable_call_env`. AST storage is arena-stable and non-moving; matching
     /// it avoids rooting another GC cell merely to identify the cache owner.
-    reusable_call_body: ?*const Node = null,
+    reusable_call_body: ?ast.FunctionBody = null,
     /// Context-owned serial used to mint per-class private-name storage keys.
     /// Null only in isolated interpreter unit helpers.
     private_name_serial: ?*std.atomic.Value(u64) = null,
@@ -6361,7 +6369,7 @@ pub const Interpreter = struct {
             // Reclaim the retained side tables before reusing the cell for a
             // different AST; identical bodies keep their bounded layout and
             // overwrite values without allocator traffic.
-            if (self.reusable_call_body != func.body) {
+            if (self.reusable_call_body == null or !self.reusable_call_body.?.same(func.body)) {
                 env.resetForBlockReuse();
                 self.reusable_call_body = null;
             }
@@ -9340,10 +9348,11 @@ pub const Interpreter = struct {
             .is_generator = fnode.is_generator,
             .is_async = fnode.is_async,
             .is_strict = fnode.is_strict,
-            .annex_b_possible = !fnode.is_strict and switch (fnode.body.*) {
+            // Whether an unread body needs the scan is not known: assume so.
+            .annex_b_possible = !fnode.is_strict and (fnode.body.unread() != null or switch (fnode.body.parsed().*) {
                 .block => |stmts| try self.annexbListMayNeedScan(stmts, 0),
                 else => false,
-            },
+            }),
             .is_method = fnode.is_method,
             .import_meta_slot = self.call_state.import_meta_slot,
             .module_referrer = self.call_state.cur_module,
@@ -9394,7 +9403,10 @@ pub const Interpreter = struct {
             owned.allocator()
         else
             self.arena;
-        if (fnode.is_generator) {
+        if ((fnode.is_generator or fnode.is_async) and shared_code == null and self.deferUnreadCode(func, fnode)) {
+            func.lazy_template = try compiler_mod.LazyFunction.forUnreadFunction(compile_arena, fnode, owned_code != null);
+            admission_reason = if (fnode.is_generator) .generator_compiled else .async_compiled;
+        } else if (fnode.is_generator) {
             const admission = if (shared_code) |shared|
                 shared.generator
             else
@@ -9484,6 +9496,21 @@ pub const Interpreter = struct {
             error.OutOfMemory => error.OutOfMemory,
             error.StackExhausted => self.throwUncatchableError("RangeError", "Maximum call stack size exceeded."),
         };
+    }
+
+    /// A function's body, built now if a cached script left it unread.
+    pub fn readBody(self: *Interpreter, body: ast.FunctionBody) EvalError!*Node {
+        return body.node() catch |err| return self.compileAdmissionFailed(err);
+    }
+
+    /// Whether the code of a function being made from `fnode` should wait for
+    /// its first call: compiling it would build a tree that a cached script
+    /// left unread. From the second function on, the node's code is shared, so
+    /// it is compiled as usual (see `SharedFunctionCode`).
+    fn deferUnreadCode(self: *Interpreter, func: *const Function, fnode: *const ast.FunctionNode) bool {
+        return fnode.body.unread() != null and activeSourceCodeOwnerFrom(func.code_owner) == null and
+            self.call_state.bytecode_execution_mode == .automatic and
+            self.debug_statement_hook == null and !compiler_mod.SharedFunctionCode.wanted(fnode);
     }
 
     /// See `compiler.SharedFunctionCode` for what is shared and from when.
@@ -9593,6 +9620,11 @@ pub const Interpreter = struct {
                     func.deferred_policy_ast.store(fnode, .release);
                 return reason;
             };
+        if (self.deferUnreadCode(func, fnode) and compiler_mod.SharedFunctionCode.of(fnode) == null) {
+            const arena = if (func.code_owner) |owner| ownedCodeArenaOf(owner).allocator() else self.arena;
+            func.lazy_template = try compiler_mod.LazyFunction.forUnreadFunction(arena, fnode, func.code_owner != null);
+            return .plain_compiled;
+        }
         return switch (try self.admitPlainFunctionInto(func, fnode)) {
             .compiled => .plain_compiled,
             .rejected => |reason| plainRejectionAdmission(reason),
@@ -9747,7 +9779,7 @@ pub const Interpreter = struct {
         // JSC freezes original inputs when a body function declaration binds
         // arguments, including Annex B declarations in unreachable branches.
         const original = !simple or func.uses_direct_eval or (frame.arguments != null and !shadows_arguments) or
-            try self.bodyDeclaresArgumentsFunction(func.body);
+            try self.bodyDeclaresArgumentsFunction(try self.readBody(func.body));
         for (0..count) |index| {
             const captured = if (frame.lazy_args_root) |root|
                 self.gc_temp_roots.items[root + index]
@@ -10306,7 +10338,10 @@ pub const Interpreter = struct {
             if (p.default) |d| try self.rewritePrivateNamesInNode(d, map);
             if (p.pattern) |pat| try self.rewritePrivateNamesInNode(pat, map);
         }
-        try self.rewritePrivateNamesInNode(f.body, map);
+        // `f` is a copy no one else has seen yet.
+        if (f.body.unread()) |body| {
+            BodyCopy.of(body).private_names = map;
+        } else try self.rewritePrivateNamesInNode(f.body.parsed(), map);
     }
 
     /// A left-deep chain rewritten without recursing per link (#935), in the
@@ -10513,9 +10548,59 @@ pub const Interpreter = struct {
             .pattern = try self.deepCopyOptInto(alloc, p.pattern),
         };
         nf.params = params;
-        nf.body = try self.deepCopyNodeInto(alloc, f.body);
+        nf.body = if (f.body.unread()) |body|
+            .deferred(try BodyCopy.create(alloc, f.body, body))
+        else
+            .of(try self.deepCopyNodeInto(alloc, f.body.parsed()));
         return nf;
     }
+
+    /// A copy of a body no one has read: made, and its private names rewritten,
+    /// when the copy is first used. Most methods of a class are never called.
+    const BodyCopy = struct {
+        unread: ast.UnreadBody,
+        original: ast.FunctionBody,
+        /// Where the copy goes. Like `private_names`, it lives as long as the
+        /// class evaluation's code, whose functions are what can read this.
+        allocator: std.mem.Allocator,
+        private_names: ?*const PrivateNameMap = null,
+        lock: std.atomic.Mutex = .unlocked,
+
+        fn create(alloc: std.mem.Allocator, original: ast.FunctionBody, body: *const ast.UnreadBody) error{OutOfMemory}!*ast.UnreadBody {
+            const copy = try alloc.create(BodyCopy);
+            // Private names are not among the recorded ones, so rewriting them
+            // leaves the record true.
+            copy.* = .{ .unread = .{ .read = read, .names = body.names }, .original = original, .allocator = alloc };
+            return &copy.unread;
+        }
+
+        fn of(body: *ast.UnreadBody) *BodyCopy {
+            std.debug.assert(body.read == &read);
+            return @fieldParentPtr("unread", body);
+        }
+
+        fn read(unread: *ast.UnreadBody) ast.FunctionBody.Error!*Node {
+            const copy = of(unread);
+            var spins: usize = 0;
+            while (!copy.lock.tryLock()) : (spins += 1) {
+                if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            }
+            defer copy.lock.unlock();
+            if (unread.tree.load(.acquire)) |tree| return tree;
+            const original = try copy.original.node();
+            const machine = gc_mod.currentInterpreter() orelse return error.OutOfMemory;
+            const tree = machine.deepCopyNodeInto(copy.allocator, original) catch |err| return copyError(err);
+            if (copy.private_names) |map| machine.rewritePrivateNamesInNode(tree, map) catch |err| return copyError(err);
+            unread.tree.store(tree, .release);
+            return tree;
+        }
+
+        /// Copying fails only for want of memory or native stack; the caller
+        /// throws the RangeError again.
+        fn copyError(err: EvalError) ast.FunctionBody.Error {
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.StackExhausted;
+        }
+    };
 
     fn deepCopyClassMembers(self: *Interpreter, members: []const ast.ClassMember) EvalError![]ast.ClassMember {
         return self.deepCopyClassMembersInto(self.arena, members);
@@ -11082,13 +11167,14 @@ pub const Interpreter = struct {
             default_params = try code_alloc.dupe(ast.Param, &.{.{ .name = "args", .is_rest = true }});
         }
         const fnode: *const ast.FunctionNode = reused_constructor orelse synthesized: {
-            const orig: []*Node = if (ctor_node) |cf| cf.body.block else default_super;
             // Instance elements are not ordinary constructor-body statements. A base
             // class initializes them before parameter default evaluation; a derived
             // class initializes them when `super()` returns.
-            const body_stmts = orig;
-            const body = try code_alloc.create(Node);
-            body.* = .{ .block = body_stmts };
+            const body: ast.FunctionBody = if (ctor_node) |cf| cf.body else default_body: {
+                const block = try code_alloc.create(Node);
+                block.* = .{ .block = default_super };
+                break :default_body .of(block);
+            };
             const retained_display_name = if (inferred_name.len > 0)
                 try code_alloc.dupe(u8, display_name)
             else
@@ -12788,6 +12874,7 @@ pub const Interpreter = struct {
             break :mark m;
         } else 0;
         defer if (callee_rooted) self.restoreTempRoots(callee_root_mark);
+        if (vm.awaitsSuspendableCode(func)) return self.callAfterCompiling(func, args, this_val, new_target);
         // An async (non-generator) function runs its body synchronously and wraps
         // the completion in a Promise: a normal return resolves it, a throw
         // rejects it. `await` inside drives the microtask queue inline until the
@@ -12797,7 +12884,7 @@ pub const Interpreter = struct {
             // A body the VM could lower runs as a suspendable activation driven
             // by promise settlement (spec-correct await ordering). Otherwise fall
             // back to the synchronous-settling tree-walk model below.
-            if (func.async_chunk) |_| return vm.runAsync(self, func, args, this_val);
+            if (func.asyncChunk()) |_| return vm.runAsync(self, func, args, this_val);
             if (func.bytecode_execution_mode == .required)
                 return self.throwMissingRequiredChunk(func, "async");
             const result = try promise.newPromise(self);
@@ -12862,11 +12949,34 @@ pub const Interpreter = struct {
         }
     }
 
+    /// The first call of a generator or async function whose body no one had
+    /// read: compile it with all call inputs rooted, then make the call.
+    fn callAfterCompiling(self: *Interpreter, func: *Function, args: []const Value, this_val: Value, new_target: Value) EvalError!Value {
+        const object = func.obj orelse return self.throwError("InternalError", "deferred function has no function object");
+        const mark = self.gc_temp_roots.items.len;
+        defer self.restoreTempRoots(mark);
+        const callee_root = try self.pushTempRoot(Value.obj(object));
+        const receiver_root = try self.pushTempRoot(this_val);
+        const target_root = try self.pushTempRoot(new_target);
+        const arguments_root = try self.pushTempRootSlice(args);
+        try vm.compileSuspendableCode(self, callee_root, object);
+        const scratch = self.scratch_allocator orelse gc_mod.temporaryAllocator(self.arena);
+        const forwarded = try scratch.alloc(Value, args.len);
+        defer scratch.free(forwarded);
+        for (args, forwarded, 0..) |argument, *output, index|
+            output.* = self.tempRoot(arguments_root + index, argument);
+        const current = Interpreter.funcOf(self.tempRoot(callee_root, Value.obj(object))).?;
+        return self.callFunctionNT(current, forwarded, self.tempRoot(receiver_root, this_val), self.tempRoot(target_root, new_target));
+    }
+
     /// Resolve a cold body with all call inputs rooted, then refresh them
     /// before binding. Keeping this scope around the actual invocation lets the
     /// existing tail-call loop retire it before consuming its next pending call.
     fn callPlainOrBytecode(self: *Interpreter, func: *Function, args: []const Value, this_val: Value, new_target: Value) EvalError!Value {
-        if (func.is_generator or func.is_async) return self.callPlain(func, args, this_val, new_target);
+        if (func.is_generator or func.is_async) {
+            if (vm.awaitsSuspendableCode(func)) return self.callAfterCompiling(func, args, this_val, new_target);
+            return self.callPlain(func, args, this_val, new_target);
+        }
         if (func.compiledChunk()) |chunk| return vm.runFunction(self, func, chunk, args, this_val, new_target);
         if (func.lazy_template == null) {
             if (func.bytecode_execution_mode == .required) return self.throwMissingRequiredChunk(func, "plain");
@@ -12933,7 +13043,7 @@ pub const Interpreter = struct {
         if (func.is_generator and !func.is_async) return vm.makeGenerator(self, func, args, this_val);
         // An async generator whose body the VM lowered runs as a real async
         // generator; an unlowerable body falls through to the inert stub below.
-        if (func.is_generator and func.is_async and func.gen_chunk != null)
+        if (func.is_generator and func.is_async and func.generatorChunk() != null)
             return vm.makeAsyncGenerator(self, func, args, this_val);
         self.recordExecutionTier(.tree_walker_entries);
         try self.stackGuard();
@@ -13215,11 +13325,12 @@ pub const Interpreter = struct {
         // async-flagged and skipped.
         if (func.is_async and func.is_generator) return self.newObject();
 
+        const body = try self.readBody(func.body);
         if (func.is_expr_body)
             return if (self.tree_tail_allowed)
-                self.evalTreeTailExpression(func.body)
+                self.evalTreeTailExpression(body)
             else
-                self.eval(func.body);
+                self.eval(body);
         // FunctionDeclarationInstantiation: when the formals contain a parameter
         // expression (a default Initializer, or nested pattern default/computed
         // key), the body runs in a SEPARATE variable environment, so a closure
@@ -13227,14 +13338,14 @@ pub const Interpreter = struct {
         // declarations (and vice-versa). Any body `var` matching a bound
         // parameter (simple, rest, or destructured) inherits its parameter value.
         const has_param_expr = paramsContainExpression(func.params);
-        if (func.body.* == .block) {
+        if (body.* == .block) {
             if (has_param_expr) {
                 const body_env = try gc_mod.allocEnv(self.arena);
                 call_env = roots.environment.?;
                 func = roots.function;
                 self.initEnvironment(body_env, call_env, true);
                 self.env = body_env;
-                try self.hoistVarNames(func.body.block);
+                try self.hoistVarNames(body.block);
                 call_env = roots.environment.?;
                 func = roots.function;
                 if (body_env.vars.contains(body_env.bindingHashContext(), "arguments")) {
@@ -13257,7 +13368,7 @@ pub const Interpreter = struct {
                 }
             } else {
                 // Hoist the body's `var`s into the (shared) function scope.
-                try self.hoistVarNames(func.body.block);
+                try self.hoistVarNames(body.block);
             }
         }
         // Tag the body block as the function-body scope for Annex B B.3.3.
@@ -13267,7 +13378,7 @@ pub const Interpreter = struct {
         defer self.skip_next_annex_b_scan = saved_skip_annex_b_scan;
         self.skip_next_annex_b_scan = !func.annex_b_possible;
         self.mark_fn_body = true;
-        _ = try self.eval(func.body);
+        _ = try self.eval(body);
         func = roots.function;
         self.mark_fn_body = false;
         if (func.is_class_constructor and func.is_derived_constructor) {
