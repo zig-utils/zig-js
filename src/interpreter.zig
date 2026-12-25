@@ -20503,7 +20503,7 @@ pub const Interpreter = struct {
                     // valid; the store happens only if the index is valid after.
                     if (ta.kind.isBigInt()) {
                         const bv = try self.toBigIntValueImpl(v, false);
-                        if (isValidIntegerIndex(ta, n)) value.taWriteBig(ta, @intFromFloat(n), bv.asObj().bigIntValue());
+                        if (isValidIntegerIndex(ta, n)) value.taWriteBig(ta, @intFromFloat(n), @as(i128, value.bigIntLow64(bv.asObj())));
                     } else {
                         const num = try self.toNumberV(v);
                         if (isValidIntegerIndex(ta, n)) value.taWrite(ta, @intFromFloat(n), num);
@@ -20523,7 +20523,7 @@ pub const Interpreter = struct {
                     if (!isValidIntegerIndex(rta, n)) return false;
                     if (rta.kind.isBigInt()) {
                         const bv = try self.toBigIntValueImpl(v, false);
-                        value.taWriteBig(rta, @intFromFloat(n), bv.asObj().bigIntValue());
+                        value.taWriteBig(rta, @intFromFloat(n), @as(i128, value.bigIntLow64(bv.asObj())));
                     } else {
                         value.taWrite(rta, @intFromFloat(n), try self.toNumberV(v));
                     }
@@ -21601,7 +21601,7 @@ pub const Interpreter = struct {
             // invalid/out-of-bounds index or immutable buffer (a silent no-op,
             // not a throw).
             if (i >= (ta.currentLength() orelse 0) or (ta.buffer.arrayBuffer().?.immutable and !allow_immutable)) return;
-            value.taWriteBig(ta, i, bv.asObj().bigIntValue());
+            value.taWriteBig(ta, i, @as(i128, value.bigIntLow64(bv.asObj())));
         } else {
             const num = try self.toNumberV(v);
             if (i >= (ta.currentLength() orelse 0) or (ta.buffer.arrayBuffer().?.immutable and !allow_immutable)) return;
@@ -30265,9 +30265,14 @@ fn dataViewGetFn(comptime t: DVType) value.NativeFn {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             if (!this.isObject() or this.asObj().dataView() == null) return throwDataViewTypeError(self, "Receiver of DataView method must be a DataView");
-            const dv = this.asObj().dataView().?;
+            var roots: OperandFrame(2) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = this;
+            roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
             const get_index = try toIndexArg(self, if (args.len > 0) args[0] else Value.undef(), "byteOffset");
-            const little = if (args.len > 1) args[1].toBoolean() else false;
+            const little = if (args.len > 1) roots.slot(1).*.toBoolean() else false;
+            const dv = roots.slot(0).*.asObj().dataView().?;
             const ab = dv.buffer.arrayBuffer().?;
             const locked = ab.needsElementLock();
             if (locked) ab.lockBuffer();
@@ -30321,22 +30326,27 @@ fn dataViewSetFn(comptime t: DVType) value.NativeFn {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             if (!this.isObject() or this.asObj().dataView() == null) return throwDataViewTypeError(self, "Receiver of DataView method must be a DataView");
-            const dv = this.asObj().dataView().?;
             // SetViewValue checks IsImmutableBuffer before coercing the index/value.
-            if (dv.buffer.arrayBuffer().?.immutable) return throwDataViewTypeError(self, "Cannot modify a DataView backed by an immutable ArrayBuffer");
+            if (this.asObj().dataView().?.buffer.arrayBuffer().?.immutable) return throwDataViewTypeError(self, "Cannot modify a DataView backed by an immutable ArrayBuffer");
+            var roots: OperandFrame(3) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = this;
+            roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
+            roots.slot(2).* = if (args.len > 2) args[2] else Value.undef();
             const get_index = try toIndexArg(self, if (args.len > 0) args[0] else Value.undef(), "byteOffset");
-            const val = if (args.len > 1) args[1] else Value.undef();
             // Coerce the value (ToBigInt for the Big types, else ToNumber) before
             // the bounds/detach check, per SetViewValue.
             var num: f64 = 0;
             var big: i128 = 0;
             if (t.big) {
-                const bv = try self.toBigIntValueImpl(val, false);
-                big = bv.asObj().bigIntValue();
+                const bv = try self.toBigIntValueImpl(roots.slot(1).*, false);
+                big = @as(i128, value.bigIntLow64(bv.asObj()));
             } else {
-                num = try self.toNumberV(val);
+                num = try self.toNumberV(roots.slot(1).*);
             }
-            const little = if (args.len > 2) args[2].toBoolean() else false;
+            const little = if (args.len > 2) roots.slot(2).*.toBoolean() else false;
+            const dv = roots.slot(0).*.asObj().dataView().?;
             const ab = dv.buffer.arrayBuffer().?;
             const locked = ab.needsElementLock();
             if (locked) ab.lockBuffer();
@@ -32970,18 +32980,22 @@ fn arrayBufferSliceImpl(self: *Interpreter, this: Value, args: []const Value, co
     const kind_name = if (want_shared) "SharedArrayBuffer" else "ArrayBuffer";
     if (!this.isObject() or this.asObj().arrayBuffer() == null or this.asObj().arrayBuffer().?.is_shared != want_shared)
         return self.throwError("TypeError", kind_name ++ ".prototype.slice called on an incompatible receiver");
-    const ab = this.asObj().arrayBuffer().?;
-    if (!want_shared and ab.isDetached()) return self.throwError("TypeError", "Receiver is detached");
-    const blen = ab.bytes().len;
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
+    const ab0 = roots.slot(0).*.asObj().arrayBuffer().?;
+    if (!want_shared and ab0.isDetached()) return self.throwError("TypeError", "Receiver is detached");
+    const blen = ab0.bytes().len;
     const start = try relIndex(self, if (args.len > 0) args[0] else Value.undef(), blen, 0);
-    const end = try relIndex(self, if (args.len > 1) args[1] else Value.undef(), blen, @floatFromInt(blen));
-    if (!want_shared and ab.isDetached()) return self.throwError("TypeError", "Receiver is detached");
-    const src_len = ab.bytes().len;
-    const safe_count = if (start >= src_len) 0 else @min(if (end > start) end - start else 0, src_len - start);
-    // ArrayBufferSpeciesCreate(O, newLen).
+    const end = try relIndex(self, roots.slot(1).*, blen, @floatFromInt(blen));
+    // ArrayBufferSpeciesCreate(O, newLen) receives unclamped max(end - start, 0).
+    const new_len = if (end > start) end - start else 0;
     const default_ctor = self.env.get(kind_name) orelse Value.undef();
-    const ctor = try self.speciesConstructor(this, default_ctor, Interpreter.bad_species_generic);
-    const new_v = try self.construct(ctor, &.{Value.num(@floatFromInt(safe_count))});
+    const ctor = try self.speciesConstructor(roots.slot(0).*, default_ctor, Interpreter.bad_species_generic);
+    roots.slot(2).* = try self.construct(ctor, &.{Value.num(@floatFromInt(new_len))});
+    const new_v = roots.slot(2).*;
     if (!new_v.isObject() or new_v.asObj().arrayBuffer() == null)
         return self.throwError("TypeError", "ArrayBuffer species constructor did not return an ArrayBuffer");
     const nb = new_v.asObj().arrayBuffer().?;
@@ -32989,8 +33003,9 @@ fn arrayBufferSliceImpl(self: *Interpreter, this: Value, args: []const Value, co
         return self.throwError("TypeError", "ArrayBuffer species constructor returned a buffer of the wrong shared-ness");
     if (!want_shared and nb.isDetached()) return self.throwError("TypeError", "species constructor returned a detached ArrayBuffer");
     if (!want_shared and nb.immutable) return self.throwError("TypeError", "species constructor returned an immutable ArrayBuffer");
-    if (new_v.asObj() == this.asObj()) return self.throwError("TypeError", "ArrayBuffer species constructor returned the same buffer");
-    if (nb.bytes().len < safe_count) return self.throwError("TypeError", "ArrayBuffer species constructor returned too small a buffer");
+    if (new_v.asObj() == roots.slot(0).*.asObj()) return self.throwError("TypeError", "ArrayBuffer species constructor returned the same buffer");
+    if (nb.bytes().len < new_len) return self.throwError("TypeError", "ArrayBuffer species constructor returned too small a buffer");
+    const ab = roots.slot(0).*.asObj().arrayBuffer().?;
     if (!want_shared and ab.isDetached()) return self.throwError("TypeError", "Receiver is detached");
     {
         // Hold the source across the bulk copy: the species constructor above ran
@@ -33004,10 +33019,10 @@ fn arrayBufferSliceImpl(self: *Interpreter, this: Value, args: []const Value, co
         if (locked) ab.lockBuffer();
         defer if (locked) ab.unlockBuffer();
         const src = ab.bytes();
-        const copy_n = @min(safe_count, if (start < src.len) src.len - start else 0);
-        value.copyArrayBufferBytes(nb, nb.bytes(), 0, ab, src, start, copy_n);
+        const copy_n = @min(new_len, if (start < src.len) src.len - start else 0);
+        if (copy_n > 0) value.copyArrayBufferBytes(nb, nb.bytes(), 0, ab, src, start, copy_n);
     }
-    return new_v;
+    return roots.slot(2).*;
 }
 
 /// Reverse a contiguous little-endian TypedArray byte slice in place by
@@ -33187,9 +33202,17 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
         return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
     }
     if (eq(name, "forEach")) {
-        const cb = if (args.len > 0) args[0] else Value.undef();
+        var fe_roots: OperandFrame(3) = .{};
+        fe_roots.enter(self);
+        defer fe_roots.leave(self);
+        fe_roots.slot(0).* = recv;
+        fe_roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+        fe_roots.slot(2).* = cb_this;
         var i: usize = 0;
-        while (i < len) : (i += 1) _ = try self.callValueWithThis(cb, &.{ try self.taLoadIdx(ta, i), Value.num(@floatFromInt(i)), recv }, cb_this);
+        while (i < len) : (i += 1) {
+            const el = try self.taLoadIdx(fe_roots.slot(0).*.asObj().typedArray().?, i);
+            _ = try self.callValueWithThis(fe_roots.slot(1).*, &.{ el, Value.num(@floatFromInt(i)), fe_roots.slot(0).* }, fe_roots.slot(2).*);
+        }
         return Value.undef();
     }
     if (eq(name, "map")) {
@@ -33231,10 +33254,16 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
     }
     if (eq(name, "some") or eq(name, "every")) {
         const every = eq(name, "every");
-        const cb = if (args.len > 0) args[0] else Value.undef();
+        var se_roots: OperandFrame(3) = .{};
+        se_roots.enter(self);
+        defer se_roots.leave(self);
+        se_roots.slot(0).* = recv;
+        se_roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+        se_roots.slot(2).* = cb_this;
         var i: usize = 0;
         while (i < len) : (i += 1) {
-            const t = (try self.callValueWithThis(cb, &.{ try self.taLoadIdx(ta, i), Value.num(@floatFromInt(i)), recv }, cb_this)).toBoolean();
+            const el = try self.taLoadIdx(se_roots.slot(0).*.asObj().typedArray().?, i);
+            const t = (try self.callValueWithThis(se_roots.slot(1).*, &.{ el, Value.num(@floatFromInt(i)), se_roots.slot(0).* }, se_roots.slot(2).*)).toBoolean();
             if (every and !t) return Value.boolVal(false);
             if (!every and t) return Value.boolVal(true);
         }
@@ -33245,12 +33274,18 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
         const from_end = eq(name, "findLast") or eq(name, "findLastIndex");
         const cb = if (args.len > 0) args[0] else Value.undef();
         if (!cb.isCallable()) return self.throwErrorFmt("TypeError", "TypedArray.prototype.{s} callback must be a function", .{name});
+        var find_roots: OperandFrame(4) = .{};
+        find_roots.enter(self);
+        defer find_roots.leave(self);
+        find_roots.slot(0).* = recv;
+        find_roots.slot(1).* = cb;
+        find_roots.slot(2).* = cb_this;
         var k: usize = 0;
         while (k < len) : (k += 1) {
             const i = if (from_end) len - 1 - k else k;
-            const el = try self.taLoadIdx(ta, i);
-            if ((try self.callValueWithThis(cb, &.{ el, Value.num(@floatFromInt(i)), recv }, cb_this)).toBoolean())
-                return if (want_idx) Value.num(@floatFromInt(i)) else el;
+            find_roots.slot(3).* = try self.taLoadIdx(find_roots.slot(0).*.asObj().typedArray().?, i);
+            if ((try self.callValueWithThis(find_roots.slot(1).*, &.{ find_roots.slot(3).*, Value.num(@floatFromInt(i)), find_roots.slot(0).* }, find_roots.slot(2).*)).toBoolean())
+                return if (want_idx) Value.num(@floatFromInt(i)) else find_roots.slot(3).*;
         }
         return if (want_idx) Value.num(-1) else Value.undef();
     }
@@ -33258,7 +33293,11 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
         const right = eq(name, "reduceRight");
         const cb = if (args.len > 0) args[0] else Value.undef();
         if (!cb.isCallable()) return self.throwErrorFmt("TypeError", "TypedArray.prototype.{s} callback must be a function", .{name});
-        var acc: Value = undefined;
+        var red_roots: OperandFrame(3) = .{};
+        red_roots.enter(self);
+        defer red_roots.leave(self);
+        red_roots.slot(0).* = recv;
+        red_roots.slot(1).* = cb;
         var count: usize = 0;
         const idxOf = struct {
             fn f(r: bool, l: usize, c: usize) usize {
@@ -33266,17 +33305,18 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
             }
         }.f;
         if (args.len > 1) {
-            acc = args[1];
+            red_roots.slot(2).* = args[1];
         } else {
             if (len == 0) return self.throwErrorFmt("TypeError", "TypedArray.prototype.{s} of empty array with no initial value", .{name});
-            acc = try self.taLoadIdx(ta, idxOf(right, len, 0));
+            red_roots.slot(2).* = try self.taLoadIdx(red_roots.slot(0).*.asObj().typedArray().?, idxOf(right, len, 0));
             count = 1;
         }
         while (count < len) : (count += 1) {
             const i = idxOf(right, len, count);
-            acc = try self.callValueWithThis(cb, &.{ acc, try self.taLoadIdx(ta, i), Value.num(@floatFromInt(i)), recv }, Value.undef());
+            const el = try self.taLoadIdx(red_roots.slot(0).*.asObj().typedArray().?, i);
+            red_roots.slot(2).* = try self.callValueWithThis(red_roots.slot(1).*, &.{ red_roots.slot(2).*, el, Value.num(@floatFromInt(i)), red_roots.slot(0).* }, Value.undef());
         }
-        return acc;
+        return red_roots.slot(2).*;
     }
     if (eq(name, "indexOf") or eq(name, "lastIndexOf") or eq(name, "includes")) {
         const incl = eq(name, "includes");
@@ -33335,36 +33375,45 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
     if (eq(name, "fill")) {
         // ToBigInt / ToNumber the fill value exactly once (before clamping
         // start/end), then store the already-coerced value each step.
+        var fill_roots: OperandFrame(4) = .{};
+        fill_roots.enter(self);
+        defer fill_roots.leave(self);
+        fill_roots.slot(0).* = recv;
+        fill_roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
+        fill_roots.slot(2).* = if (args.len > 2) args[2] else Value.undef();
         const fillv = if (args.len > 0) args[0] else Value.undef();
-        const coerced: Value = if (ta.kind.isBigInt())
+        fill_roots.slot(3).* = if (ta.kind.isBigInt())
             try self.toBigIntValueImpl(fillv, false)
         else
             Value.num(try self.toNumberV(fillv));
-        const start = try relIndex(self, if (args.len > 1) args[1] else Value.undef(), len, 0);
-        const end = try relIndex(self, if (args.len > 2) args[2] else Value.undef(), len, @floatFromInt(len));
+        const start = try relIndex(self, fill_roots.slot(1).*, len, 0);
+        const end = try relIndex(self, fill_roots.slot(2).*, len, @floatFromInt(len));
+        const live_ta = fill_roots.slot(0).*.asObj().typedArray().?;
         // The value/start/end coercions can detach or shrink the buffer; re-read
         // the live length (throw if detached) and clamp the write range to it.
-        const live = ta.currentLength() orelse return self.throwError("TypeError", "Cannot fill a TypedArray whose buffer is detached or out of bounds");
+        const live = live_ta.currentLength() orelse return self.throwError("TypeError", "Cannot fill a TypedArray whose buffer is detached or out of bounds");
         const hi = @min(end, live);
         if (start < hi) {
-            const abuf = ta.buffer.arrayBuffer().?;
+            const abuf = live_ta.buffer.arrayBuffer().?;
             if (abuf.shared == null and !abuf.immutable) {
                 // Encode the first element through taStore so NaN/clamping/BigInt
                 // semantics are exact, then replicate the encoded bytes across
                 // the remaining elements in native width.
-                try self.taStore(ta, start, coerced);
+                try self.taStore(live_ta, start, fill_roots.slot(3).*);
                 if (start + 1 < hi) {
-                    const locked = abuf.needsElementLock();
-                    if (locked) abuf.lockBuffer();
-                    defer if (locked) abuf.unlockBuffer();
-                    const cur_live = ta.currentLength() orelse 0;
+                    const live_ta2 = fill_roots.slot(0).*.asObj().typedArray().?;
+                    const abuf2 = live_ta2.buffer.arrayBuffer().?;
+                    const locked = abuf2.needsElementLock();
+                    if (locked) abuf2.lockBuffer();
+                    defer if (locked) abuf2.unlockBuffer();
+                    const cur_live = live_ta2.currentLength() orelse 0;
                     const cur_hi = @min(hi, cur_live);
                     if (start + 1 < cur_hi) {
-                        const esz = ta.kind.byteSize();
-                        const bytes = abuf.bytes();
-                        const first_off = ta.byte_offset + start * esz;
+                        const esz = live_ta2.kind.byteSize();
+                        const bytes = abuf2.bytes();
+                        const first_off = live_ta2.byte_offset + start * esz;
                         const fill_start = first_off + esz;
-                        const fill_end = ta.byte_offset + cur_hi * esz;
+                        const fill_end = live_ta2.byte_offset + cur_hi * esz;
                         const dst = bytes[fill_start..fill_end];
                         switch (esz) {
                             1 => @memset(dst, bytes[first_off]),
@@ -33395,10 +33444,10 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
                 }
             } else {
                 var i = start;
-                while (i < hi) : (i += 1) try self.taStore(ta, i, coerced);
+                while (i < hi) : (i += 1) try self.taStore(fill_roots.slot(0).*.asObj().typedArray().?, i, fill_roots.slot(3).*);
             }
         }
-        return recv;
+        return fill_roots.slot(0).*;
     }
     if (eq(name, "reverse")) {
         if (len > 1) {
@@ -33484,43 +33533,56 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
         return Value.obj(result);
     }
     if (eq(name, "with")) {
+        var with_roots: OperandFrame(4) = .{};
+        with_roots.enter(self);
+        defer with_roots.leave(self);
+        with_roots.slot(0).* = recv;
+        with_roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
         const rel_num = if (args.len > 0) try self.toNumberV(args[0]) else 0;
         const rel = if (std.math.isNan(rel_num)) @as(f64, 0) else @trunc(rel_num);
         const len_f: f64 = @floatFromInt(len);
         // actualIndex computed from the entry length; +inf/-inf stay out of range.
         // `+ 0.0` normalizes -0 (e.g. with(-0) or with(-0.5)) to the +0 index.
         const actual: f64 = (if (rel >= 0) rel else len_f + rel) + 0.0;
-        const v = if (args.len > 1) args[1] else Value.undef();
+        const live_ta0 = with_roots.slot(0).*.asObj().typedArray().?;
         // The value coerces (and can throw / resize the buffer) BEFORE the index
         // is validated against the CURRENT length (IsValidIntegerIndex).
-        const cv = if (ta.kind.isBigInt()) try self.toBigIntValueImpl(v, false) else Value.num(try self.toNumberV(v));
-        if (!isValidIntegerIndex(ta, actual)) return self.throwError("RangeError", "Invalid typed array index");
+        with_roots.slot(2).* = if (live_ta0.kind.isBigInt())
+            try self.toBigIntValueImpl(with_roots.slot(1).*, false)
+        else
+            Value.num(try self.toNumberV(with_roots.slot(1).*));
+        const live_ta1 = with_roots.slot(0).*.asObj().typedArray().?;
+        if (!isValidIntegerIndex(live_ta1, actual)) return self.throwError("RangeError", "Invalid typed array index");
         const idx: usize = @intFromFloat(actual);
         // The result has the entry length; indices now out of bounds copy undefined.
-        const result = try newTypedArray(self, ta.kind, len);
-        const res_ta = result.typedArray().?;
-        const abuf = ta.buffer.arrayBuffer().?;
+        with_roots.slot(3).* = Value.obj(try newTypedArray(self, live_ta1.kind, len));
+        const live_ta = with_roots.slot(0).*.asObj().typedArray().?;
+        const res_ta = with_roots.slot(3).*.asObj().typedArray().?;
+        const abuf = live_ta.buffer.arrayBuffer().?;
         if (len > 0 and abuf.shared == null) {
             const locked = abuf.needsElementLock();
             if (locked) abuf.lockBuffer();
             defer if (locked) abuf.unlockBuffer();
-            const live_len = ta.currentLength() orelse 0;
+            const live_len = live_ta.currentLength() orelse 0;
             const copy_count = @min(len, live_len);
-            const esz = ta.kind.byteSize();
+            const esz = live_ta.kind.byteSize();
             if (copy_count > 0) {
                 const dst_bytes = res_ta.buffer.arrayBuffer().?.bytes();
                 const src_bytes = abuf.bytes();
-                @memcpy(dst_bytes[0 .. copy_count * esz], src_bytes[ta.byte_offset .. ta.byte_offset + copy_count * esz]);
+                @memcpy(dst_bytes[0 .. copy_count * esz], src_bytes[live_ta.byte_offset .. live_ta.byte_offset + copy_count * esz]);
             }
             // Out-of-bounds tail (if buffer shrank during value coercion) gets undefined.
             var tail: usize = copy_count;
             while (tail < len) : (tail += 1) try self.taStore(res_ta, tail, Value.undef());
-            try self.taStore(res_ta, idx, cv);
+            try self.taStore(res_ta, idx, with_roots.slot(2).*);
         } else {
             var i: usize = 0;
-            while (i < len) : (i += 1) try self.taStore(res_ta, i, if (i == idx) cv else try self.taLoadIdx(ta, i));
+            while (i < len) : (i += 1) {
+                const elem = if (i == idx) with_roots.slot(2).* else try self.taLoadIdx(with_roots.slot(0).*.asObj().typedArray().?, i);
+                try self.taStore(with_roots.slot(3).*.asObj().typedArray().?, i, elem);
+            }
         }
-        return Value.obj(result);
+        return with_roots.slot(3).*;
     }
     if (eq(name, "toReversed")) {
         const result = try newTypedArray(self, ta.kind, len);
@@ -33546,32 +33608,47 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
     if (eq(name, "sort") or eq(name, "toSorted")) {
         const cmp = if (args.len > 0) args[0] else Value.undef();
         if (!cmp.isUndefined() and !cmp.isCallable()) return self.throwErrorFmt("TypeError", "TypedArray.prototype.{s} requires the comparator argument to be a function or undefined", .{name});
+        var sort_roots: OperandFrame(3) = .{};
+        sort_roots.enter(self);
+        defer sort_roots.leave(self);
+        sort_roots.slot(0).* = recv;
+        sort_roots.slot(1).* = cmp;
         if (cmp.isUndefined()) {
             if (eq(name, "toSorted")) {
-                const result = try newTypedArray(self, ta.kind, len);
-                try taSortDefault(self, ta, result.typedArray().?, len);
-                return Value.obj(result);
+                sort_roots.slot(2).* = Value.obj(try newTypedArray(self, ta.kind, len));
+                try taSortDefault(self, sort_roots.slot(0).*.asObj().typedArray().?, sort_roots.slot(2).*.asObj().typedArray().?, len);
+                return sort_roots.slot(2).*;
             }
-            try taSortDefault(self, ta, ta, len);
-            return recv;
+            const live_ta = sort_roots.slot(0).*.asObj().typedArray().?;
+            try taSortDefault(self, live_ta, live_ta, len);
+            return sort_roots.slot(0).*;
         }
         const sort_alloc = self.gcRootAllocator();
         const buf = try sort_alloc.alloc(Value, len);
         defer sort_alloc.free(buf);
+        @memset(buf, Value.undef());
+        var buf_roots = OperandRoots{ .values = buf, .previous = self.gc_operand_roots };
+        self.gc_operand_roots = &buf_roots;
+        defer self.gc_operand_roots = buf_roots.previous;
         var i: usize = 0;
-        while (i < len) : (i += 1) buf[i] = try self.taLoad(ta, i);
-        try taSort(self, buf, cmp);
+        while (i < len) : (i += 1) buf[i] = try self.taLoad(sort_roots.slot(0).*.asObj().typedArray().?, i);
+        try taSort(self, buf, sort_roots.slot(1).*);
         if (eq(name, "toSorted")) {
-            const result = try newTypedArray(self, ta.kind, len);
-            for (buf, 0..) |v, k| try self.taStore(result.typedArray().?, k, v);
-            return Value.obj(result);
+            sort_roots.slot(2).* = Value.obj(try newTypedArray(self, sort_roots.slot(0).*.asObj().typedArray().?.kind, len));
+            for (buf, 0..) |v, k| try self.taStore(sort_roots.slot(2).*.asObj().typedArray().?, k, v);
+            return sort_roots.slot(2).*;
         }
-        const live_len = ta.currentLength() orelse return recv;
-        for (buf[0..@min(buf.len, live_len)], 0..) |v, k| try self.taStore(ta, k, v);
-        return recv;
+        const live_ta = sort_roots.slot(0).*.asObj().typedArray().?;
+        const live_len = live_ta.currentLength() orelse return sort_roots.slot(0).*;
+        for (buf[0..@min(buf.len, live_len)], 0..) |v, k| try self.taStore(sort_roots.slot(0).*.asObj().typedArray().?, k, v);
+        return sort_roots.slot(0).*;
     }
     if (eq(name, "set")) {
-        const src = if (args.len > 0) args[0] else Value.undef();
+        var set_roots: OperandFrame(3) = .{};
+        set_roots.enter(self);
+        defer set_roots.leave(self);
+        set_roots.slot(0).* = recv;
+        set_roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
         // ToIndex inlined because `set`'s offset is the one caller JSC words as
         // a sentence rather than "<subject> cannot be negative" — and the
         // coercion may run a user `valueOf`, so it must happen exactly once.
@@ -33585,17 +33662,19 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
         };
         if (offset_u64 > std.math.maxInt(usize)) return self.throwError("RangeError", "offset is out of bounds");
         const offset: usize = @intCast(offset_u64);
+        const live_ta = set_roots.slot(0).*.asObj().typedArray().?;
+        const src = set_roots.slot(1).*;
         // The offset's ToInteger can run user code (a valueOf) that detaches or
         // shrinks the target's buffer; re-read the live length afterwards.
-        const tlen = ta.currentLength() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
+        const tlen = live_ta.currentLength() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
         if (src.isObject() and src.asObj().typedArray() != null) {
             const s = src.asObj().typedArray().?;
-            if (s.kind.isBigInt() != ta.kind.isBigInt()) return self.throwError("TypeError", "Cannot mix BigInt and other types when setting a TypedArray");
+            if (s.kind.isBigInt() != live_ta.kind.isBigInt()) return self.throwError("TypeError", "Cannot mix BigInt and other types when setting a TypedArray");
             const slen = s.currentLength() orelse return self.throwError("TypeError", "source TypedArray buffer is detached or out of bounds");
             if (offset > tlen or slen > tlen - offset) return self.throwError("RangeError", "offset is out of bounds");
-            const dst_abuf = ta.buffer.arrayBuffer().?;
+            const dst_abuf = live_ta.buffer.arrayBuffer().?;
             if (dst_abuf.immutable) return self.throwError("TypeError", "Cannot modify an immutable ArrayBuffer");
-            if (s.kind == ta.kind and slen > 0) {
+            if (s.kind == live_ta.kind and slen > 0) {
                 const src_abuf = s.buffer.arrayBuffer().?;
                 const lock_dst = dst_abuf.needsElementLock();
                 const lock_src = src_abuf != dst_abuf and src_abuf.needsElementLock();
@@ -33616,15 +33695,15 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
                     if (lock_src) src_abuf.unlockBuffer();
                     if (lock_dst) dst_abuf.unlockBuffer();
                 }
-                const live_dst = ta.currentLength() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
+                const live_dst = live_ta.currentLength() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
                 const live_src = s.currentLength() orelse return self.throwError("TypeError", "source TypedArray buffer is detached or out of bounds");
                 const copy_elems = @min(slen, @min(live_src, if (offset <= live_dst) live_dst - offset else 0));
                 if (copy_elems > 0) {
-                    const esz = ta.kind.byteSize();
+                    const esz = live_ta.kind.byteSize();
                     value.copyArrayBufferBytes(
                         dst_abuf,
                         dst_abuf.bytes(),
-                        ta.byte_offset + offset * esz,
+                        live_ta.byte_offset + offset * esz,
                         src_abuf,
                         src_abuf.bytes(),
                         s.byte_offset,
@@ -33636,24 +33715,28 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
                 const tmp_alloc = self.gcRootAllocator();
                 const tmp = try tmp_alloc.alloc(Value, slen);
                 defer tmp_alloc.free(tmp);
+                @memset(tmp, Value.undef());
+                var tmp_roots = OperandRoots{ .values = tmp, .previous = self.gc_operand_roots };
+                self.gc_operand_roots = &tmp_roots;
+                defer self.gc_operand_roots = tmp_roots.previous;
                 var i: usize = 0;
-                while (i < slen) : (i += 1) tmp[i] = try self.taLoad(s, i);
+                while (i < slen) : (i += 1) tmp[i] = try self.taLoad(set_roots.slot(1).*.asObj().typedArray().?, i);
                 i = 0;
-                while (i < slen) : (i += 1) try self.taStore(ta, offset + i, tmp[i]);
+                while (i < slen) : (i += 1) try self.taStore(set_roots.slot(0).*.asObj().typedArray().?, offset + i, tmp[i]);
             }
         } else {
             // SetTypedArrayFromArrayLike: ToObject(source) — boxes a primitive
             // (string/number/boolean/symbol), throws on undefined/null — then Get
             // each index in order, writing as we go (so a getter sees prior writes).
-            const src_v = Value.obj(try self.toObject(src));
-            const slen = toLen(try self.toNumberV(try self.getProperty(src_v, "length")));
+            set_roots.slot(2).* = Value.obj(try self.toObject(src));
+            const slen = toLen(try self.toNumberV(try self.getProperty(set_roots.slot(2).*, "length")));
             if (offset > tlen or slen > tlen - offset) return self.throwError("RangeError", "offset is out of bounds");
             var kbuf: [32]u8 = undefined;
             var k: usize = 0;
             while (k < slen) : (k += 1) {
                 const kstr = std.fmt.bufPrint(&kbuf, "{d}", .{k}) catch unreachable;
-                const v = try self.getProperty(src_v, kstr);
-                try self.taStore(ta, offset + k, v);
+                const v = try self.getProperty(set_roots.slot(2).*, kstr);
+                try self.taStore(set_roots.slot(0).*.asObj().typedArray().?, offset + k, v);
             }
         }
         return Value.undef();
@@ -33903,10 +33986,13 @@ fn typedArrayCreateLen(self: *Interpreter, constructor: Value, length: usize) Ev
 fn typedArrayOfFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!isConstructorValue(this)) return self.throwError("TypeError", "%TypedArray%.of requires a constructor `this`");
+    const args_mark = try self.pushTempRootSlice(args);
+    defer self.restoreTempRoots(args_mark);
     const result = try typedArrayCreateLen(self, this, args.len);
-    const ta = result.asObj().typedArray().?;
-    for (args, 0..) |av, i| try self.taStore(ta, i, av);
-    return result;
+    const result_root = try self.pushTempRoot(result);
+    for (args, 0..) |av, i|
+        try self.taStore(self.tempRoot(result_root, result).asObj().typedArray().?, i, self.tempRoot(args_mark + i, av));
+    return self.tempRoot(result_root, result);
 }
 
 /// `%TypedArray%.from(source, mapfn?, thisArg?)` — `this` is a view constructor;
@@ -34260,9 +34346,12 @@ fn uint8ArrayBytes(o: *value.Object) ?[]u8 {
     if (ta.kind != .u8) return null;
     const buf = ta.buffer.arrayBuffer() orelse return null;
     if (buf.isDetached()) return null;
-    const avail = if (ta.byte_offset <= buf.bytes().len) buf.bytes().len - ta.byte_offset else 0;
-    const n = @min(ta.length, avail);
-    return buf.bytes()[ta.byte_offset .. ta.byte_offset + n];
+    const b = buf.bytes();
+    if (ta.byte_offset > b.len) return null;
+    const avail = b.len - ta.byte_offset;
+    if (ta.track_length) return b[ta.byte_offset .. ta.byte_offset + avail];
+    if (ta.length > avail) return null;
+    return b[ta.byte_offset .. ta.byte_offset + ta.length];
 }
 
 /// Snapshot a Uint8Array's live bytes into a fresh arena copy so a subsequent
@@ -34302,12 +34391,17 @@ fn uint8FromBase64Fn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     _ = this;
     const sv = arg(args, 0);
     if (!sv.isString()) return self.throwError("TypeError", "Uint8Array.fromBase64 requires a string argument");
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = sv;
     const opts = try getOptionsObject(self, arg(args, 1));
-    const url = std.mem.eql(u8, try getStringOption(self, opts, "alphabet", &.{ "base64", "base64url" }, "base64"), "base64url");
-    const lch = lastChunkFromName(try getStringOption(self, opts, "lastChunkHandling", &.{ "loose", "strict", "stop-before-partial" }, "loose"));
+    roots.slot(1).* = if (opts) |opt| Value.obj(opt) else Value.undef();
+    const url = std.mem.eql(u8, try getStringOption(self, if (opts != null) roots.slot(1).*.asObj() else null, "alphabet", &.{ "base64", "base64url" }, "base64"), "base64url");
+    const lch = lastChunkFromName(try getStringOption(self, if (opts != null) roots.slot(1).*.asObj() else null, "lastChunkHandling", &.{ "loose", "strict", "stop-before-partial" }, "loose"));
     var scratch = self.stringScratch();
     defer scratch.deinit();
-    const r = try decodeBase64(scratch.allocator(), try sv.asWtf8(scratch.allocator()), url, lch, std.math.maxInt(usize));
+    const r = try decodeBase64(scratch.allocator(), try roots.slot(0).*.asWtf8(scratch.allocator()), url, lch, std.math.maxInt(usize));
     if (r.err) return self.throwError("SyntaxError", "invalid base64-encoded string");
     const o = try newTypedArray(self, .u8, r.bytes.len);
     @memcpy(o.typedArray().?.buffer.arrayBuffer().?.bytes()[0..r.bytes.len], r.bytes);
@@ -34331,12 +34425,17 @@ fn uint8FromHexFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
 fn uint8ToBase64Fn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const o = try requireUint8Array(self, this);
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = Value.obj(o);
     const opts = try getOptionsObject(self, arg(args, 0));
-    const url = std.mem.eql(u8, try getStringOption(self, opts, "alphabet", &.{ "base64", "base64url" }, "base64"), "base64url");
-    const omit = try getBoolOption(self, opts, "omitPadding");
+    roots.slot(1).* = if (opts) |opt| Value.obj(opt) else Value.undef();
+    const url = std.mem.eql(u8, try getStringOption(self, if (opts != null) roots.slot(1).*.asObj() else null, "alphabet", &.{ "base64", "base64url" }, "base64"), "base64url");
+    const omit = try getBoolOption(self, if (opts != null) roots.slot(1).*.asObj() else null, "omitPadding");
     var scratch = self.stringScratch();
     defer scratch.deinit();
-    const bytes = (try uint8SnapshotBytes(scratch.allocator(), o)) orelse return self.throwError("TypeError", "Uint8Array buffer is detached");
+    const bytes = (try uint8SnapshotBytes(scratch.allocator(), roots.slot(0).*.asObj())) orelse return self.throwError("TypeError", "Uint8Array buffer is detached");
     const out_alloc = gc_mod.temporaryAllocator(self.arena);
     return try Value.strOwned(out_alloc, try encodeBase64(out_alloc, bytes, url, omit));
 }
@@ -34365,23 +34464,31 @@ fn uint8SetFromBase64Fn(ctx: *anyopaque, this: Value, args: []const Value) value
     if (o.typedArray().?.buffer.arrayBuffer().?.immutable) return self.throwError("TypeError", "Cannot write to a Uint8Array backed by an immutable ArrayBuffer");
     const sv = arg(args, 0);
     if (!sv.isString()) return self.throwError("TypeError", "setFromBase64 requires a string argument");
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = Value.obj(o);
+    roots.slot(1).* = sv;
     const opts = try getOptionsObject(self, arg(args, 1));
-    const url = std.mem.eql(u8, try getStringOption(self, opts, "alphabet", &.{ "base64", "base64url" }, "base64"), "base64url");
-    const lch = lastChunkFromName(try getStringOption(self, opts, "lastChunkHandling", &.{ "loose", "strict", "stop-before-partial" }, "loose"));
+    roots.slot(2).* = if (opts) |opt| Value.obj(opt) else Value.undef();
+    const url = std.mem.eql(u8, try getStringOption(self, if (opts != null) roots.slot(2).*.asObj() else null, "alphabet", &.{ "base64", "base64url" }, "base64"), "base64url");
+    const lch = lastChunkFromName(try getStringOption(self, if (opts != null) roots.slot(2).*.asObj() else null, "lastChunkHandling", &.{ "loose", "strict", "stop-before-partial" }, "loose"));
+    const live_o = roots.slot(0).*.asObj();
     // Bound the decode by the current writable length (racy read, re-clamped
     // under the lock below); `decodeBase64` allocates `r.bytes` OUTSIDE the lock.
-    const cap = (uint8ArrayBytes(o) orelse return self.throwError("TypeError", "Uint8Array buffer is detached")).len;
+    const cap = (uint8ArrayBytes(live_o) orelse return self.throwError("TypeError", "Uint8Array buffer is detached")).len;
     var scratch = self.stringScratch();
     defer scratch.deinit();
-    const r = try decodeBase64(scratch.allocator(), try sv.asWtf8(scratch.allocator()), url, lch, cap);
+    const r = try decodeBase64(scratch.allocator(), try roots.slot(1).*.asWtf8(scratch.allocator()), url, lch, cap);
     // Write into the live buffer under the lock so a peer resize()+free can't
     // dangle the target mid-copy (UAF); re-resolve + clamp to the live length.
     {
-        const buf = o.typedArray().?.buffer.arrayBuffer().?;
+        const live_o2 = roots.slot(0).*.asObj();
+        const buf = live_o2.typedArray().?.buffer.arrayBuffer().?;
         const locked = buf.needsElementLock();
         if (locked) buf.lockBuffer();
         defer if (locked) buf.unlockBuffer();
-        if (uint8ArrayBytes(o)) |target| {
+        if (uint8ArrayBytes(live_o2)) |target| {
             const n = @min(r.bytes.len, target.len);
             value.writeArrayBufferBytes(buf, target, 0, r.bytes[0..n]);
         }
@@ -34493,13 +34600,24 @@ fn arrayBufferGetter(comptime which: enum { byte_length, max_byte_length, resiza
 fn arrayBufferTransferToImmutableFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().arrayBuffer() == null) return self.throwError("TypeError", "Receiver must be ArrayBuffer");
-    const ab = this.asObj().arrayBuffer().?;
-    if (ab.is_shared) return self.throwError("TypeError", "transferToImmutable cannot be called on a SharedArrayBuffer");
-    if (ab.is_wasm_memory) return self.throwError("TypeError", "WebAssembly.Memory buffers cannot be transferred");
-    const new_len: usize = if (args.len > 0 and !args[0].isUndefined()) @intCast(try toIndexArg(self, args[0], "newLength")) else ab.bytes().len;
-    if (ab.isDetached()) return self.throwError("TypeError", "Receiver is detached");
-    if (ab.immutable) return self.throwError("TypeError", "ArrayBuffer is already immutable");
-    const out = try self.makeArrayBuffer(new_len); // alloc before the lock (may GC)
+    if (this.asObj().arrayBuffer().?.is_shared) return self.throwError("TypeError", "transferToImmutable cannot be called on a SharedArrayBuffer");
+    if (this.asObj().arrayBuffer().?.is_wasm_memory) return self.throwError("TypeError", "WebAssembly.Memory buffers cannot be transferred");
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    const new_len_u64: u64 = if (args.len > 0 and !args[0].isUndefined())
+        try toIndexArg(self, args[0], "newLength")
+    else
+        roots.slot(0).*.asObj().arrayBuffer().?.bytes().len;
+    const ab0 = roots.slot(0).*.asObj().arrayBuffer().?;
+    if (ab0.isDetached()) return self.throwError("TypeError", "Receiver is detached");
+    if (ab0.immutable) return self.throwError("TypeError", "ArrayBuffer is already immutable");
+    if (new_len_u64 > 0x7fffffff) return self.throwError("RangeError", "Invalid ArrayBuffer length");
+    const new_len: usize = @intCast(new_len_u64);
+    roots.slot(1).* = Value.obj(try self.makeArrayBuffer(new_len)); // alloc before the lock (may GC)
+    const ab = roots.slot(0).*.asObj().arrayBuffer().?;
+    const out = roots.slot(1).*.asObj();
     // Serialize bytes-copy + detach against a peer's Atomics (see transfer).
     ab.lockBuffer();
     const was_detached = ab.isDetached();
@@ -34511,7 +34629,7 @@ fn arrayBufferTransferToImmutableFn(ctx: *anyopaque, this: Value, args: []const 
     }
     ab.unlockBuffer();
     if (was_detached) return self.throwError("TypeError", "Receiver is detached");
-    return Value.obj(out);
+    return roots.slot(1).*;
 }
 
 /// `ArrayBuffer.prototype.sliceToImmutable([start[, end]])` — like `slice`, but
@@ -34519,16 +34637,23 @@ fn arrayBufferTransferToImmutableFn(ctx: *anyopaque, this: Value, args: []const 
 fn arrayBufferSliceToImmutableFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().arrayBuffer() == null) return self.throwError("TypeError", "Receiver must be ArrayBuffer");
-    const ab = this.asObj().arrayBuffer().?;
-    if (ab.is_shared) return self.throwError("TypeError", "sliceToImmutable cannot be called on a SharedArrayBuffer");
-    if (ab.isDetached()) return self.throwError("TypeError", "Receiver is detached");
-    const blen = ab.bytes().len;
+    if (this.asObj().arrayBuffer().?.is_shared) return self.throwError("TypeError", "sliceToImmutable cannot be called on a SharedArrayBuffer");
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
+    const ab0 = roots.slot(0).*.asObj().arrayBuffer().?;
+    if (ab0.isDetached()) return self.throwError("TypeError", "Receiver is detached");
+    const blen = ab0.bytes().len;
     const start = try relIndex(self, if (args.len > 0) args[0] else Value.undef(), blen, 0);
-    const end = try relIndex(self, if (args.len > 1) args[1] else Value.undef(), blen, @floatFromInt(blen));
+    const end = try relIndex(self, roots.slot(1).*, blen, @floatFromInt(blen));
     const count = if (end > start) end - start else 0;
-    if (ab.isDetached()) return self.throwError("TypeError", "Receiver is detached");
-    const out = try self.makeArrayBuffer(count);
+    if (roots.slot(0).*.asObj().arrayBuffer().?.isDetached()) return self.throwError("TypeError", "Receiver is detached");
+    roots.slot(2).* = Value.obj(try self.makeArrayBuffer(count));
     {
+        const ab = roots.slot(0).*.asObj().arrayBuffer().?;
+        const out = roots.slot(2).*.asObj();
         // `sliceToImmutable` leaves the source buffer live, so a no-GIL peer can
         // resize()+free its backing while this bulk copy is in flight. Re-check
         // the resolved range and copy through the same locked slice, mirroring
@@ -34539,10 +34664,10 @@ fn arrayBufferSliceToImmutableFn(ctx: *anyopaque, this: Value, args: []const Val
         if (ab.isDetached()) return self.throwError("TypeError", "Receiver is detached");
         const src = ab.bytes();
         if (src.len < end) return self.throwError("RangeError", "ArrayBuffer shrank below resolved slice end");
-        @memcpy(out.arrayBuffer().?.bytes()[0..count], src[start .. start + count]);
+        if (count > 0) @memcpy(out.arrayBuffer().?.bytes()[0..count], src[start .. start + count]);
     }
-    out.arrayBuffer().?.immutable = true;
-    return Value.obj(out);
+    roots.slot(2).*.asObj().arrayBuffer().?.immutable = true;
+    return roots.slot(2).*;
 }
 
 /// `ArrayBuffer.prototype.resize(newByteLength)` — grow/shrink a resizable buffer.
@@ -34590,13 +34715,30 @@ fn arrayBufferTransferFn(comptime fixed: bool) value.NativeFn {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             if (!this.isObject() or this.asObj().arrayBuffer() == null) return self.throwError("TypeError", "Receiver must be ArrayBuffer");
-            const ab = this.asObj().arrayBuffer().?;
-            if (ab.is_shared) return self.throwError("TypeError", "ArrayBuffer.prototype.transfer called on a SharedArrayBuffer");
-            if (ab.is_wasm_memory) return self.throwError("TypeError", "WebAssembly.Memory buffers cannot be transferred");
-            const new_len: usize = if (args.len > 0 and !args[0].isUndefined()) @intCast(try toIndexArg(self, args[0], "newLength")) else ab.bytes().len;
-            if (ab.isDetached()) return self.throwError("TypeError", "Receiver is detached");
-            if (ab.immutable) return self.throwError("TypeError", "an immutable ArrayBuffer cannot be transferred");
-            const out = try self.makeArrayBuffer(new_len); // alloc before the lock (may GC)
+            if (this.asObj().arrayBuffer().?.is_shared) return self.throwError("TypeError", "ArrayBuffer.prototype.transfer called on a SharedArrayBuffer");
+            if (this.asObj().arrayBuffer().?.is_wasm_memory) return self.throwError("TypeError", "WebAssembly.Memory buffers cannot be transferred");
+            var roots: OperandFrame(2) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = this;
+            const new_len_u64: u64 = if (args.len > 0 and !args[0].isUndefined())
+                try toIndexArg(self, args[0], "newLength")
+            else
+                roots.slot(0).*.asObj().arrayBuffer().?.bytes().len;
+            const ab0 = roots.slot(0).*.asObj().arrayBuffer().?;
+            if (ab0.isDetached()) return self.throwError("TypeError", "Receiver is detached");
+            if (ab0.immutable) return self.throwError("TypeError", "an immutable ArrayBuffer cannot be transferred");
+            if (!fixed) {
+                if (ab0.max_byte_length) |max_len| {
+                    if (new_len_u64 > max_len)
+                        return self.throwError("RangeError", "ArrayBuffer transfer newLength exceeds maxByteLength");
+                }
+            }
+            if (new_len_u64 > 0x7fffffff) return self.throwError("RangeError", "Invalid ArrayBuffer length");
+            const new_len: usize = @intCast(new_len_u64);
+            roots.slot(1).* = Value.obj(try self.makeArrayBuffer(new_len)); // alloc before the lock (may GC)
+            const ab = roots.slot(0).*.asObj().arrayBuffer().?;
+            const out = roots.slot(1).*.asObj();
             // Serialize the bytes copy + detach against a peer's Atomics on this
             // buffer (which take `lockBuffer`) under `parallel_js`. Detach does not
             // free `local_data` (GC owns it), so this is a data-race fix, not a
@@ -34612,7 +34754,7 @@ fn arrayBufferTransferFn(comptime fixed: bool) value.NativeFn {
             }
             ab.unlockBuffer();
             if (was_detached) return self.throwError("TypeError", "Receiver is detached");
-            return Value.obj(out);
+            return roots.slot(1).*;
         }
     }.call;
 }
@@ -43096,7 +43238,7 @@ fn atomicsValidate(self: *Interpreter, ta_v: Value, idx_v: Value, write: bool, o
 fn atomicsCoerce(self: *Interpreter, ta: *value.TypedArrayData, v: Value) value.HostError!f64 {
     if (ta.kind.isBigInt()) {
         const bv = try self.toBigIntValueImpl(v, false);
-        return @floatFromInt(@as(i64, @truncate(bv.asObj().bigIntValue())));
+        return @floatFromInt(@as(i64, @bitCast(value.bigIntLow64(bv.asObj()))));
     }
     // ToIntegerOrInfinity: NaN coerces to +0 and -0 normalizes to +0 (so the
     // value `Atomics.store` returns matches ToInteger, e.g. store(view,i,-0)===+0).
@@ -43120,7 +43262,7 @@ fn atomicsWriteN(ta: *value.TypedArrayData, i: usize, n: f64) void {
 fn atomicsCoerceRaw(self: *Interpreter, ta: *value.TypedArrayData, v: Value) value.HostError!u64 {
     if (ta.kind.isBigInt()) {
         const bv = try self.toBigIntValueImpl(v, false);
-        return @bitCast(@as(i64, @truncate(bv.asObj().bigIntValue())));
+        return value.bigIntLow64(bv.asObj());
     }
     return value.taNumToRaw(ta.kind, try atomicsCoerce(self, ta, v));
 }
@@ -43195,10 +43337,14 @@ fn atomicsStoreFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
     const arg_v = if (args.len > 2) args[2] else Value.undef();
     if (vd.ta.kind.isBigInt()) {
         const bv = try self.toBigIntValueImpl(arg_v, false);
-        const as64: i64 = @truncate(bv.asObj().bigIntValue());
+        var bv_root: OperandFrame(1) = .{};
+        bv_root.enter(self);
+        defer bv_root.leave(self);
+        bv_root.slot(0).* = bv;
+        const low64 = value.bigIntLow64(bv_root.slot(0).*.asObj());
         try atomicsRevalidate(self, vd.ta, vd.i); // the value coercion may have detached the buffer
-        value.taAtomicStoreRaw(vd.ta, vd.i, @bitCast(as64));
-        return self.makeBigInt(as64);
+        value.taAtomicStoreRaw(vd.ta, vd.i, low64);
+        return bv_root.slot(0).*;
     }
     // store returns the *integer* value written, un-reduced (ToInteger, not
     // wrapped to the element width).

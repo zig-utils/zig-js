@@ -788,10 +788,30 @@ pub fn taWriteBig(ta: *const TypedArrayData, i: usize, val: i128) void {
     taOrdinaryWriteRaw(buf, bytes, off, ta.kind, low);
 }
 
+/// Fold a BigInt (either inline i128 or arbitrary-precision decimal `bigIntText`)
+/// modulo 2^64 into an unsigned 64-bit two's-complement bit pattern.
+pub fn bigIntLow64(o: *const Object) u64 {
+    if (o.bigIntText()) |text| {
+        const neg = text.len > 0 and text[0] == '-';
+        const digits = if (neg) text[1..] else text;
+        var acc: u64 = 0;
+        for (digits) |c| {
+            if (c < '0' or c > '9') continue;
+            acc = acc *% 10 +% @as(u64, c - '0');
+        }
+        return if (neg) 0 -% acc else acc;
+    }
+    return @truncate(@as(u128, @bitCast(o.bigIntValue())));
+}
+
 /// ToInt of `num` truncated to a wrapping integer width (NaN/±Inf → 0).
 fn taToInt(comptime T: type, num: f64) T {
     if (std.math.isNan(num) or std.math.isInf(num)) return 0;
     const bits = @bitSizeOf(T);
+    if (bits == 64) {
+        const raw = Value.uint64FromF64(num);
+        return if (@typeInfo(T).int.signedness == .signed) @bitCast(raw) else raw;
+    }
     if (bits <= 32) {
         const min_v: f64 = @floatFromInt(std.math.minInt(T));
         const max_v: f64 = @floatFromInt(std.math.maxInt(T));
@@ -1024,10 +1044,12 @@ pub const TypedArrayData = struct {
     pub fn currentLength(self: *const TypedArrayData) ?usize {
         const buf = self.buffer.arrayBuffer() orelse return null;
         if (buf.isDetached()) return null;
+        const byte_len = buf.bytes().len;
         const esz = self.kind.byteSize();
-        if (self.byte_offset > buf.bytes().len) return null;
-        if (self.track_length) return (buf.bytes().len - self.byte_offset) / esz;
-        if (self.byte_offset + self.length * esz > buf.bytes().len) return null;
+        if (self.byte_offset > byte_len) return null;
+        const avail = byte_len - self.byte_offset;
+        if (self.track_length) return avail / esz;
+        if (self.length > avail / esz) return null;
         return self.length;
     }
 };
@@ -1046,9 +1068,11 @@ pub const DataViewData = struct {
     pub fn currentByteLength(self: *const DataViewData) ?usize {
         const buf = self.buffer.arrayBuffer() orelse return null;
         if (buf.isDetached()) return null;
-        if (self.byte_offset > buf.bytes().len) return null;
-        if (self.track_length) return buf.bytes().len - self.byte_offset;
-        if (self.byte_offset + self.byte_length > buf.bytes().len) return null;
+        const byte_len = buf.bytes().len;
+        if (self.byte_offset > byte_len) return null;
+        const avail = byte_len - self.byte_offset;
+        if (self.track_length) return avail;
+        if (self.byte_length > avail) return null;
         return self.byte_length;
     }
 };
@@ -8532,12 +8556,52 @@ pub fn stringToNumber(s: []const u8, flat: bool) f64 {
             else => null,
         };
         if (radix) |r| {
-            var acc: f64 = 0;
+            // Exact single-rounding IEEE-754 conversion for power-of-two radix
+            // literals (0x/0o/0b) using 53-bit significand + guard/sticky bits,
+            // avoiding iterative f64 double-rounding above 2^53.
+            const bits_per_digit: u3 = switch (r) {
+                16 => 4,
+                8 => 3,
+                else => 1,
+            };
+            var sig: u64 = 0;
+            var sig_bits: u32 = 0;
+            var guard = false;
+            var sticky = false;
+            var extra_bits: i32 = 0;
             for (trimmed[2..]) |c| {
                 const d = std.fmt.charToDigit(c, r) catch return nan;
-                acc = acc * @as(f64, @floatFromInt(r)) + @as(f64, @floatFromInt(d));
+                var shift: u3 = bits_per_digit;
+                while (shift > 0) {
+                    shift -= 1;
+                    const bit: u64 = (@as(u64, d) >> shift) & 1;
+                    if (sig_bits == 0) {
+                        if (bit == 0) continue;
+                        sig = 1;
+                        sig_bits = 1;
+                    } else if (sig_bits < 53) {
+                        sig = (sig << 1) | bit;
+                        sig_bits += 1;
+                    } else if (sig_bits == 53) {
+                        guard = bit != 0;
+                        sig_bits = 54;
+                        if (extra_bits <= 2048) extra_bits += 1;
+                    } else {
+                        if (bit != 0) sticky = true;
+                        if (extra_bits <= 2048) extra_bits += 1;
+                    }
+                }
             }
-            return acc;
+            if (sig_bits == 0) return 0.0;
+            if (guard and (sticky or (sig & 1) != 0)) {
+                sig += 1;
+                if (sig == (@as(u64, 1) << 53)) {
+                    sig >>= 1;
+                    if (extra_bits <= 2048) extra_bits += 1;
+                }
+            }
+            if (extra_bits > 1024) return std.math.inf(f64);
+            return std.math.ldexp(@as(f64, @floatFromInt(sig)), extra_bits);
         }
     }
     // A decimal literal: restrict to the StrDecimalLiteral character set so Zig's
@@ -8591,6 +8655,64 @@ pub fn sameValue(a: Value, b: Value) bool {
     return strictEquals(a, b);
 }
 
+fn bigIntEqualsF64(big_obj: *const Object, num: f64) bool {
+    if (!std.math.isFinite(num) or @trunc(num) != num) return false;
+    if (num == 0) return big_obj.bigIntText() == null and big_obj.bigIntValue() == 0;
+    const bits: u64 = @bitCast(num);
+    const neg = (bits >> 63) != 0;
+    const exp: i32 = @as(i32, @intCast((bits >> 52) & 0x7FF)) - 1023;
+    const mant: u64 = (bits & ((@as(u64, 1) << 52) - 1)) | (@as(u64, 1) << 52);
+    if (big_obj.bigIntText()) |text| {
+        if (exp < 127) return false; // fits in i128, while bigIntText() is strictly outside i128
+        const text_neg = text.len > 0 and text[0] == '-';
+        if (text_neg != neg) return false;
+        const expected = if (text_neg) text[1..] else text;
+        // Exact decimal expansion of mant * 2^(exp - 52) in base 10^9 limbs
+        // (max 2^1024 < 10^309 → at most 36 limbs, stack-only).
+        var limbs: [40]u32 = @splat(0);
+        const base: u64 = 1_000_000_000;
+        limbs[0] = @intCast(mant % base);
+        limbs[1] = @intCast(mant / base);
+        var len: usize = if (limbs[1] != 0) 2 else 1;
+        var rem_shift: u32 = @intCast(exp - 52);
+        while (rem_shift > 0) {
+            const step: u5 = @intCast(@min(rem_shift, 29));
+            var carry: u64 = 0;
+            for (0..len) |i| {
+                const v = (@as(u64, limbs[i]) << step) + carry;
+                limbs[i] = @intCast(v % base);
+                carry = v / base;
+            }
+            if (carry != 0) {
+                limbs[len] = @intCast(carry);
+                len += 1;
+            }
+            rem_shift -= step;
+        }
+        var dec_buf: [360]u8 = undefined;
+        var pos: usize = 0;
+        const head = std.fmt.bufPrint(dec_buf[pos..], "{d}", .{limbs[len - 1]}) catch return false;
+        pos += head.len;
+        var idx = len - 1;
+        while (idx > 0) {
+            idx -= 1;
+            const part = std.fmt.bufPrint(dec_buf[pos..], "{d:0>9}", .{limbs[idx]}) catch return false;
+            pos += part.len;
+        }
+        return std.mem.eql(u8, dec_buf[0..pos], expected);
+    }
+    const big: i128 = big_obj.bigIntValue();
+    if (exp >= 127) {
+        return exp == 127 and neg and mant == (@as(u64, 1) << 52) and big == std.math.minInt(i128);
+    }
+    const mag: u128 = if (exp < 52)
+        @as(u128, mant >> @intCast(52 - exp))
+    else
+        @as(u128, mant) << @intCast(exp - 52);
+    if (neg) return big < 0 and @abs(big) == mag;
+    return big >= 0 and @as(u128, @intCast(big)) == mag;
+}
+
 /// Abstract Equality Comparison (==), simplified for the v1 value set.
 pub fn looseEquals(a: Value, b: Value) bool {
     if (a.kind() == b.kind()) {
@@ -8600,8 +8722,8 @@ pub fn looseEquals(a: Value, b: Value) bool {
     // An [[IsHTMLDDA]] object is loosely equal to null and undefined.
     if ((a.isObject() and a.asObj().behavior.is_htmldda) and (b.isNull() or b.isUndefined())) return true;
     if ((b.isObject() and b.asObj().behavior.is_htmldda) and (a.isNull() or a.isUndefined())) return true;
-    // BigInt == Number/Boolean/String: compare mathematically (a string is parsed
-    // to a BigInt; a non-integer/unparseable comparand is unequal).
+    // BigInt == Number/Boolean/String: compare mathematically (exact against f64,
+    // including BigInts > i128).
     const a_big = a.isObject() and a.asObj().is_bigint;
     const b_big = b.isObject() and b.asObj().is_bigint;
     if (a_big != b_big) {
@@ -8609,13 +8731,14 @@ pub fn looseEquals(a: Value, b: Value) bool {
         const other = if (a_big) b else a;
         if (big_obj.bigIntText() != null) {
             return switch (other.kind()) {
+                .number => bigIntEqualsF64(big_obj, other.asNum()),
                 .string => std.mem.eql(u8, std.mem.trim(u8, other.asStr(), " \t\r\n"), big_obj.bigIntText().?),
                 else => false,
             };
         }
         const big: i128 = big_obj.bigIntValue();
         return switch (other.kind()) {
-            .number => @as(f64, @floatFromInt(big)) == other.asNum(),
+            .number => bigIntEqualsF64(big_obj, other.asNum()),
             .boolean => big == @as(i128, if (other.asBool()) 1 else 0),
             .string => if (std.fmt.parseInt(i128, std.mem.trim(u8, other.asStr(), " \t\r\n"), 10)) |p| p == big else |_| false,
             else => false,
