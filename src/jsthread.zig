@@ -44,6 +44,7 @@ pub const ThreadRecord = struct {
     gil: *gil_mod.Gil,
     ctx: *Context,
     thread: ?std.Thread = null,
+    live_thread_counted: bool = false,
     start_cancellation: runtime_threads.StartCancellation = .{},
     interpreter_registration: ?Context.ActiveInterpreterReservation = null,
     /// Precisely rooted before spawn and through the body call. An OS thread
@@ -909,6 +910,7 @@ fn threadCtorFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.Hos
         r.id = g.next_thread_id;
         g.next_thread_id += 1;
         _ = g.live_thread_count.fetchAdd(1, .acq_rel);
+        r.live_thread_counted = true;
         gc_mod.barrierValue(r.entry_function);
         for (r.entry_args) |arg| gc_mod.barrierValue(arg);
         ctx.js_threads.appendAssumeCapacity(r);
@@ -1152,8 +1154,9 @@ fn threadSpawnFailed(rec: *ThreadRecord) void {
     // The constructor never returned the wrapper, so no join can be pending.
     std.debug.assert(rec.pending_joins.items.len == 0);
     rec.js_obj = null;
-    if (!rec.done) {
-        rec.done = true;
+    rec.done = true;
+    if (rec.live_thread_counted) {
+        rec.live_thread_counted = false;
         _ = rec.gil.live_thread_count.fetchSub(1, .acq_rel);
     }
     rec.exited = true;
@@ -1245,8 +1248,9 @@ fn publishThreadCompletion(rec: *ThreadRecord, threw: bool, result: Value) std.A
     rec.pending_joins = .empty;
     rec.settling_joins = pending;
     rec.joins_settled = pending.items.len == 0;
-    if (!rec.done) {
-        rec.done = true;
+    rec.done = true;
+    if (rec.live_thread_counted) {
+        rec.live_thread_counted = false;
         _ = rec.gil.live_thread_count.fetchSub(1, .acq_rel);
     }
     rec.done_cond.broadcast(io);

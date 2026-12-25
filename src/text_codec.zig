@@ -337,8 +337,10 @@ pub const Codec = struct {
     ) error{OutOfMemory}!DecodeResult {
         // WHATWG Encoding §14.1: end-of-queue (empty input) finishes cleanly
         // without emitting U+FFFD or flagging an error (even in fatal mode).
+        // Non-empty calls after the first preserve WebKit/Home `TextCodecReplacement`
+        // semantics: return empty string with `saw_error = true`.
         if (data.len == 0) return .{ .bytes = &.{}, .saw_error = false };
-        if (self.replacement_sent) return .{ .bytes = &.{}, .saw_error = false };
+        if (self.replacement_sent) return .{ .bytes = &.{}, .saw_error = true };
         self.replacement_sent = true;
         return .{ .bytes = try allocator.dupe(u8, "\xef\xbf\xbd"), .saw_error = true };
     }
@@ -1213,7 +1215,7 @@ test "TextCodec direct codecs preserve replacement and user-defined state" {
     const second = try replacement.decode(allocator, "ignored", true, true);
     defer second.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 0), second.bytes.len);
-    try std.testing.expect(!second.saw_error);
+    try std.testing.expect(second.saw_error);
 }
 
 test "TextCodec single-byte decoders use the pinned tables" {

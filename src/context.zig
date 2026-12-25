@@ -574,7 +574,7 @@ pub const BudgetAllocator = struct {
     fn tryRecover(self: *BudgetAllocator) bool {
         if (recovery_depth != 0) return false;
         const ctx = self.recover_ctx orelse return false;
-        if (gc_runtime.allocationRecoveryBlocked() or gc_runtime.inTraceSensitiveLock()) {
+        if (gc_runtime.allocationRecoveryBlocked()) {
             self.deferred_recovery_pending.store(true, .release);
             return false;
         }
@@ -582,7 +582,11 @@ pub const BudgetAllocator = struct {
         recovery_depth += 1;
         defer recovery_depth -= 1;
         const recovered = f(ctx);
-        if (recovered) self.deferred_recovery_pending.store(false, .release);
+        if (recovered) {
+            self.deferred_recovery_pending.store(false, .release);
+        } else if (gc_runtime.inTraceSensitiveLock()) {
+            self.deferred_recovery_pending.store(true, .release);
+        }
         return recovered;
     }
 
@@ -2943,7 +2947,7 @@ pub const GcCellBacking = struct {
         if (bucketIndex(len, alignment)) |idx| {
             const can_recover = self.recover_fn != null and
                 !gc_runtime.allocationRecoveryBlocked() and
-                !gc_runtime.inTraceSensitiveLock();
+                (!self.parallel or !gc_runtime.inTraceSensitiveLock());
             const first_floor: usize = if (can_recover) 16 else 1;
             self.acquireBucket(idx, .single_allocation);
             if (self.bulk_teardown) {
@@ -5517,14 +5521,16 @@ pub const Context = struct {
             while (!self.lock.tryLock()) : (spins += 1) {
                 if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
             }
-            // Binding.traceRoots/relocateRoots take this lock. Registry growth
-            // must therefore fail closed instead of recovering allocation by
-            // collecting back into the same lock.
+            // Binding.traceRoots/relocateRoots take this lock unconditionally
+            // (including stop-the-world). Registry growth must therefore fail
+            // closed instead of collecting back into the same lock.
+            gc_runtime.enterAllocationRecoveryBlocked();
             gc_runtime.enterTraceSensitiveLock();
         }
 
         pub fn release(self: *GcRealmRegistry) void {
             gc_runtime.leaveTraceSensitiveLock();
+            gc_runtime.leaveAllocationRecoveryBlocked();
             self.lock.unlock();
         }
 
@@ -7537,9 +7543,11 @@ pub const Context = struct {
             .deallocator_context = deallocator_context,
         };
         spinLockMutex(&self.external_owner_lock);
+        gc_runtime.enterAllocationRecoveryBlocked();
         gc_runtime.enterTraceSensitiveLock();
         defer {
             gc_runtime.leaveTraceSensitiveLock();
+            gc_runtime.leaveAllocationRecoveryBlocked();
             self.external_owner_lock.unlock();
         }
         owner.owner_list_index = self.external_buffer_owners.items.len;
@@ -7577,9 +7585,11 @@ pub const Context = struct {
             .deallocator = deallocator,
         };
         spinLockMutex(&self.external_owner_lock);
+        gc_runtime.enterAllocationRecoveryBlocked();
         gc_runtime.enterTraceSensitiveLock();
         defer {
             gc_runtime.leaveTraceSensitiveLock();
+            gc_runtime.leaveAllocationRecoveryBlocked();
             self.external_owner_lock.unlock();
         }
         owner.owner_list_index = self.external_string_owners.items.len;
@@ -7617,9 +7627,11 @@ pub const Context = struct {
 
     fn unlinkExternalBufferOwner(self: *Context, target: *value.ExternalBufferOwner) bool {
         spinLockMutex(&self.external_owner_lock);
+        gc_runtime.enterAllocationRecoveryBlocked();
         gc_runtime.enterTraceSensitiveLock();
         defer {
             gc_runtime.leaveTraceSensitiveLock();
+            gc_runtime.leaveAllocationRecoveryBlocked();
             self.external_owner_lock.unlock();
         }
         const idx = target.owner_list_index;
@@ -7635,9 +7647,11 @@ pub const Context = struct {
 
     fn unlinkExternalStringOwner(self: *Context, target: *strcell.ExternalStringOwner) bool {
         spinLockMutex(&self.external_owner_lock);
+        gc_runtime.enterAllocationRecoveryBlocked();
         gc_runtime.enterTraceSensitiveLock();
         defer {
             gc_runtime.leaveTraceSensitiveLock();
+            gc_runtime.leaveAllocationRecoveryBlocked();
             self.external_owner_lock.unlock();
         }
         const idx = target.owner_list_index;
@@ -7658,9 +7672,11 @@ pub const Context = struct {
 
     fn unlinkCApiObjectOwner(self: *Context, target: *value.CApiObjectOwner) bool {
         spinLockMutex(&self.c_api_object_owner_lock);
+        gc_runtime.enterAllocationRecoveryBlocked();
         gc_runtime.enterTraceSensitiveLock();
         defer {
             gc_runtime.leaveTraceSensitiveLock();
+            gc_runtime.leaveAllocationRecoveryBlocked();
             self.c_api_object_owner_lock.unlock();
         }
         const idx = target.owner_list_index;
@@ -7760,9 +7776,11 @@ pub const Context = struct {
         errdefer self.gpa.destroy(owner);
         owner.* = .{ .allocator = self.gpa, .class_ref = class_ref, .finish_fn = finish_fn };
         spinLockMutex(&self.c_api_object_owner_lock);
+        gc_runtime.enterAllocationRecoveryBlocked();
         gc_runtime.enterTraceSensitiveLock();
         defer {
             gc_runtime.leaveTraceSensitiveLock();
+            gc_runtime.leaveAllocationRecoveryBlocked();
             self.c_api_object_owner_lock.unlock();
         }
         owner.owner_list_index = self.c_api_object_owners.items.len;
@@ -7789,11 +7807,13 @@ pub const Context = struct {
 
     pub fn lockAbortSignalTimeouts(self: *Context) void {
         spinLockMutex(&self.abort_signal_timeout_lock);
+        gc_runtime.enterAllocationRecoveryBlocked();
         gc_runtime.enterTraceSensitiveLock();
     }
 
     pub fn unlockAbortSignalTimeouts(self: *Context) void {
         gc_runtime.leaveTraceSensitiveLock();
+        gc_runtime.leaveAllocationRecoveryBlocked();
         self.abort_signal_timeout_lock.unlock();
     }
 
@@ -8002,24 +8022,29 @@ pub const Context = struct {
         while (true) {
             const now = abortSignalTimeoutNowNs();
             const generation = self.abort_signal_timeout_generation.load(.acquire);
-            // Pre-reserve one temp-root slot outside the lock so we can root
-            // `owner.object` AND detach `owner.timeout` atomically inside a
-            // single `abort_signal_timeout_lock` critical section (#260).
-            if (machine.gc != null) {
-                try machine.gc_temp_roots.ensureUnusedCapacity(machine.gcRootAllocator(), 1);
-            }
             var selected_timeout: ?*AbortSignalTimeout = null;
             var signal_obj: ?*value.Object = null;
             var stale = false;
             var root_mark: ?usize = null;
+            var need_root_slot = false;
 
             self.lockAbortSignalTimeouts();
             for (self.abort_signal_timeout_owners.items) |owner| {
                 const timeout = owner.timeout orelse continue;
                 const dead_unrooted = !owner.rooted and owner.weak_object.load(.acquire) == null;
                 if (dead_unrooted or timeout.generation != generation or owner.deadline_ns <= now) {
+                    const is_stale = dead_unrooted or timeout.generation != generation;
+                    if (!is_stale and machine.gc != null and
+                        machine.gc_temp_roots.items.len == machine.gc_temp_roots.capacity)
+                    {
+                        // Reserve a temp-root slot outside the lock so we never
+                        // allocate while holding `abort_signal_timeout_lock` AND
+                        // never touch `gcRootAllocator()` when no timeout is due (#260).
+                        need_root_slot = true;
+                        break;
+                    }
                     selected_timeout = timeout;
-                    stale = dead_unrooted or timeout.generation != generation;
+                    stale = is_stale;
                     if (!stale) {
                         signal_obj = owner.object;
                         if (machine.gc != null) {
@@ -8037,6 +8062,10 @@ pub const Context = struct {
                 }
             }
             self.unlockAbortSignalTimeouts();
+            if (need_root_slot) {
+                try machine.gc_temp_roots.ensureUnusedCapacity(machine.gcRootAllocator(), 1);
+                continue;
+            }
             const timeout = selected_timeout orelse return;
 
             {
@@ -8845,12 +8874,15 @@ pub const Context = struct {
         while (self.active_interp_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) : (spins += 1) {
             if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
-        // The parallel tracer takes this lock before walking the interpreter
-        // root registry. Registry growth must not collect back into the lock.
+        // Both stop-the-world and parallel tracers take this lock before walking
+        // the interpreter root registry. Registry growth must not collect back
+        // into the lock.
+        gc_runtime.enterAllocationRecoveryBlocked();
         gc_runtime.enterTraceSensitiveLock();
     }
     pub fn unlockActiveInterpreters(self: *Context) void {
         gc_runtime.leaveTraceSensitiveLock();
+        gc_runtime.leaveAllocationRecoveryBlocked();
         self.active_interp_lock.store(0, .release);
     }
 
@@ -8929,9 +8961,11 @@ pub const Context = struct {
     }
     pub fn appendWasmOwned(self: *Context, owned: WasmOwned) std.mem.Allocator.Error!void {
         spinLockMutex(&self.wasm_registry_lock);
+        gc_runtime.enterAllocationRecoveryBlocked();
         gc_runtime.enterTraceSensitiveLock();
         defer {
             gc_runtime.leaveTraceSensitiveLock();
+            gc_runtime.leaveAllocationRecoveryBlocked();
             self.wasm_registry_lock.unlock();
         }
         try self.wasm_registry.append(self.gpa, owned);
@@ -8940,10 +8974,12 @@ pub const Context = struct {
         if (self.parallel_js) {
             spinLockMutex(&self.realm_lock);
         }
+        gc_runtime.enterAllocationRecoveryBlocked();
         gc_runtime.enterTraceSensitiveLock();
     }
     pub fn realmUnlock(self: *Context) void {
         gc_runtime.leaveTraceSensitiveLock();
+        gc_runtime.leaveAllocationRecoveryBlocked();
         if (self.parallel_js) {
             self.realm_lock.unlock();
         }
@@ -9809,8 +9845,10 @@ pub const Context = struct {
 
     pub fn collectForAllocationFailure(self: *Context, machine: ?*interp.Interpreter) bool {
         if (self.gc_bootstrapping) return false;
-        if (gc_runtime.inTraceSensitiveLock()) return false;
         const h = self.gc orelse return false;
+        if ((self.parallel_js or self.gil != null or h.parallel or self.gc_marker != null or h.concurrent.load(.acquire)) and
+            gc_runtime.inTraceSensitiveLock())
+            return false;
         if (!stack_scan.supported) return false;
         if (self.gc_par_collector.load(.acquire) != null) return false;
         if (self.parallel_js and self.hasRunningJsThreads()) {

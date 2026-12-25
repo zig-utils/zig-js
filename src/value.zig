@@ -5369,11 +5369,15 @@ pub const Object = struct {
         }
         object_profile.recordElementLockAcquire(spins);
         gc_runtime.enterTraceSensitiveLock();
+        if (self.is_weak or self.behavior.is_finalization_registry)
+            gc_runtime.enterAllocationRecoveryBlocked();
         return true;
     }
 
     pub fn unlockElements(self: *Object, held: bool) void {
         if (!held) return;
+        if (self.is_weak or self.behavior.is_finalization_registry)
+            gc_runtime.leaveAllocationRecoveryBlocked();
         gc_runtime.leaveTraceSensitiveLock();
         self.elements_lock.unlock();
     }
