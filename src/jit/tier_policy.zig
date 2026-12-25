@@ -89,7 +89,7 @@ pub const BudgetState = struct {
     pub fn pressurePercent(self: BudgetState) u8 {
         if (self.max_code_bytes == 0) return 100;
         if (self.live_code_bytes >= self.max_code_bytes) return 100;
-        return @intCast((self.live_code_bytes * 100) / self.max_code_bytes);
+        return @intCast((@as(u128, self.live_code_bytes) * 100) / self.max_code_bytes);
     }
 
     /// Threshold multiplier driven by executable-code memory pressure (#480):
@@ -258,7 +258,7 @@ pub const FunctionProfile = struct {
             .code_budget_pressure, .compile_oom => {
                 self.reject_count +|= 1;
                 self.consecutive_failures +|= 1;
-                const cooldown = cfg.base_cooldown_heat << self.backoff_shift;
+                const cooldown = std.math.shlSat(u64, cfg.base_cooldown_heat, self.backoff_shift);
                 self.cooldown_until_heat = h +| cooldown;
                 if (self.backoff_shift < cfg.max_backoff_shift) self.backoff_shift += 1;
                 return .stay;
@@ -267,7 +267,7 @@ pub const FunctionProfile = struct {
                 self.polymorphic_sites +|= 1;
                 self.deopt_count +|= 1;
                 self.consecutive_failures +|= 1;
-                const cooldown = (cfg.base_cooldown_heat << self.backoff_shift) *| 2;
+                const cooldown = std.math.shlSat(u64, cfg.base_cooldown_heat, self.backoff_shift) *| 2;
                 self.cooldown_until_heat = h +| cooldown;
                 if (self.backoff_shift < cfg.max_backoff_shift) self.backoff_shift += 1;
                 if (self.current_tier == .optimizer) {
@@ -282,12 +282,14 @@ pub const FunctionProfile = struct {
                 else
                     self.invalidation_count +|= 1;
                 self.consecutive_failures +|= 1;
-                const cooldown = cfg.base_cooldown_heat << self.backoff_shift;
+                const cooldown = std.math.shlSat(u64, cfg.base_cooldown_heat, self.backoff_shift);
                 self.cooldown_until_heat = h +| cooldown;
                 if (self.backoff_shift < cfg.max_backoff_shift) self.backoff_shift += 1;
 
                 if (attempted_tier == .optimizer or self.current_tier == .optimizer) {
-                    if (self.consecutive_failures >= cfg.max_optimizer_deopts_before_pin) {
+                    if (self.consecutive_failures >= cfg.max_optimizer_deopts_before_pin and
+                        @intFromEnum(Tier.baseline) < @intFromEnum(self.pinned_max_tier))
+                    {
                         self.pinned_max_tier = .baseline;
                     }
                     if (self.current_tier == .optimizer) {
