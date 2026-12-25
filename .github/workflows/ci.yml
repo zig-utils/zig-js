@@ -554,6 +554,7 @@ jobs:
     # Gates every PR + main push (production no-GIL safety), plus nightly. Now at
     # zero engine-state races, so it hard-blocks: a TSan report fails the run.
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -591,8 +592,13 @@ jobs:
           # in its own process. `timeout` caps a heavy stress case (the GC/CAS
           # storms run minutes under TSan's ~10x slowdown) so a shard can't hang.
           # `parallel-js list` includes parallel-only allowlist cases and prints
-          # to stderr (the harness's only output stream), so 2>&1.
-          "$BIN" parallel-js list 2>&1 | awk -v S=${{ matrix.shard }} 'NR % 4 == S' > shard.txt
+          # to stderr (the harness's only output stream), so 2>&1. Verify exit
+          # status and filter `.js` paths so a runner crash cannot silently pass (#314).
+          list_out=$("$BIN" parallel-js list 2>&1) || {
+            echo "::error::tsan-nogil-corpus failed to list cases: $list_out"
+            exit 1
+          }
+          printf '%s\n' "$list_out" | grep '\.js$' | awk -v S=${{ matrix.shard }} 'NR % 4 == S' > shard.txt
           echo "shard ${{ matrix.shard }}: $(wc -l < shard.txt) cases"
           races=0; crashes=0; fails=0; passes=0; n=0
           while IFS= read -r c; do
@@ -731,6 +737,7 @@ jobs:
     # spend more time on the same default, mid-GC, and lifecycle profiles.
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -795,6 +802,7 @@ jobs:
     name: nightly-wasm-spec-full
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -832,6 +840,7 @@ jobs:
   test262-parallel:
     name: test262-parallel
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -905,8 +914,43 @@ jobs:
             exit 1
           fi
 
+  macos-arm64:
+    name: macos-arm64 (ObjC bridge & ARM64 JIT)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          path: zig-js
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: zig-utils/zig-regex
+          path: zig-regex
+          ref: fdd9c2e333ea6ac2fd06d080d939ef7f11d61b1b
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: zig-utils/zig-gc
+          path: zig-gc
+          ref: 73c802e05768a729614e9c4296abb118aa06faf9
+      - uses: pantry-pm/pantry/packages/action@4ad0cc7b728ba6dc295fcccf9b88240f9fe610c9
+        with:
+          packages: zig@${{ env.ZIG_VERSION }}
+      - name: Exercise Objective-C ABI dispatch lowering
+        working-directory: zig-js
+        run: zig build test-objc-abi-dispatch
+      - name: Exercise Objective-C bridge under ASan and UBSan
+        working-directory: zig-js
+        run: zig build test-objc-api-sanitize
+      - name: Exercise Objective-C bridge fault injection
+        working-directory: zig-js
+        run: zig build test-objc-api-faults
+      - name: Exercise production ARM64 JIT tests
+        working-directory: zig-js
+        run: zig build test-jit
+
   docs:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:

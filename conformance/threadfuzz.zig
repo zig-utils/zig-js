@@ -92,6 +92,7 @@ var watchdog_timeout_explicit = std.atomic.Value(bool).init(false);
 var watchdog_timed_out = std.atomic.Value(bool).init(false);
 var watchdog_cleanup_acknowledged = std.atomic.Value(bool).init(false);
 var watchdog_expect_timeout = std.atomic.Value(bool).init(false);
+var watchdog_observed_expected_timeout = std.atomic.Value(bool).init(false);
 var watchdog_context_lock: std.atomic.Mutex = .unlocked;
 var watchdog_context: ?*js.Context = null;
 var watchdog_case_name: []const u8 = "seed";
@@ -279,9 +280,13 @@ fn finishSeed() void {
     watchdog_context = null;
     watchdog_cleanup_acknowledged.store(true, .release);
     watchdog_context_lock.unlock();
-    if (seedTimedOut() and !watchdog_expect_timeout.load(.acquire)) {
-        std.debug.print("threadfuzz: timed-out seed teardown completed cleanly; exiting with status 124\n", .{});
-        std.process.exit(124);
+    if (seedTimedOut()) {
+        if (watchdog_expect_timeout.load(.acquire)) {
+            watchdog_observed_expected_timeout.store(true, .release);
+        } else {
+            std.debug.print("threadfuzz: timed-out seed teardown completed cleanly; exiting with status 124\n", .{});
+            std.process.exit(124);
+        }
     }
 }
 
@@ -19160,8 +19165,13 @@ pub fn main(init: std.process.Init) !void {
     else
         false;
     watchdog_expect_timeout.store(expect_timeout, .release);
+    watchdog_observed_expected_timeout.store(false, .release);
     startSeedWatchdog(seed_timeout_ms, seed_timeout_explicit);
     defer stopSeedWatchdog();
+    defer if (expect_timeout and !watchdog_observed_expected_timeout.load(.acquire)) {
+        std.debug.print("threadfuzz: expected a watchdog timeout, but all requested programs completed\n", .{});
+        std.process.exit(1);
+    };
     const run_started_ms = watchdogNowMs();
     var iters: usize = 200;
     var base_seed: u64 = 1;
@@ -21237,19 +21247,38 @@ pub fn main(init: std.process.Init) !void {
     var cfg = Cfg.default;
     var random_profile: WatchdogProfile = .default;
     var rest = first;
-    if (first) |a| if (std.mem.eql(u8, a, "amplify")) {
-        cfg = Cfg.amplified;
-        random_profile = .amplify;
-        iters = 60; // amplified programs are heavier; fewer per run
-        rest = args.next();
-    } else if (std.mem.eql(u8, a, "broad")) {
-        cfg = Cfg.broad;
-        random_profile = .broad;
-        iters = 80; // broader programs include sidecars + GC; keep the gate cheap
-        rest = args.next();
-    };
-    if (rest) |a| iters = std.fmt.parseInt(usize, a, 10) catch iters;
-    if (args.next()) |a| base_seed = std.fmt.parseInt(u64, a, 10) catch 1;
+    if (first) |a| {
+        if (std.mem.eql(u8, a, "amplify")) {
+            cfg = Cfg.amplified;
+            random_profile = .amplify;
+            iters = 60; // amplified programs are heavier; fewer per run
+            rest = args.next();
+        } else if (std.mem.eql(u8, a, "broad")) {
+            cfg = Cfg.broad;
+            random_profile = .broad;
+            iters = 80; // broader programs include sidecars + GC; keep the gate cheap
+            rest = args.next();
+        } else if (std.mem.eql(u8, a, "default")) {
+            rest = args.next();
+        } else if (std.fmt.parseInt(usize, a, 10) == error.InvalidCharacter or
+            std.fmt.parseInt(usize, a, 10) == error.Overflow)
+        {
+            std.debug.print("threadfuzz: unknown profile or invalid iteration count '{s}'\n", .{a});
+            std.process.exit(2);
+        }
+    }
+    if (rest) |a| {
+        iters = std.fmt.parseInt(usize, a, 10) catch {
+            std.debug.print("threadfuzz: invalid iteration count '{s}'\n", .{a});
+            std.process.exit(2);
+        };
+    }
+    if (args.next()) |a| {
+        base_seed = std.fmt.parseInt(u64, a, 10) catch {
+            std.debug.print("threadfuzz: invalid base seed '{s}'\n", .{a});
+            std.process.exit(2);
+        };
+    }
 
     var failures: usize = 0;
     var observed_expected_timeout = false;
@@ -21282,7 +21311,13 @@ pub fn main(init: std.process.Init) !void {
             // ok — completed (no deadlock), engine TSan-clean if built with -Dtsan
         } else |e| {
             const msg = if (ctx.exception) |ex| blk: {
+                const gc_saved = js.gc.setActiveContext(ctx);
+                defer js.gc.restoreActiveContext(gc_saved);
+                const sa_saved = js.strcell.setActiveArena(ctx.arena());
+                defer _ = js.strcell.setActiveArena(sa_saved);
                 var machine = ctx.interpreter();
+                const pushed = if (ctx.pushActiveInterpreter(&machine)) |_| true else |_| false;
+                defer if (pushed) ctx.popActiveInterpreter(&machine);
                 break :blk machine.toStringV(ex) catch "<unstringifiable>";
             } else "<none>";
             std.debug.print("seed {d}: unexpected throw {s}: {s}\n", .{ seed, @errorName(e), msg });
@@ -21290,7 +21325,8 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     if (expect_timeout) {
-        if (!observed_expected_timeout) {
+        if (observed_expected_timeout) watchdog_observed_expected_timeout.store(true, .release);
+        if (!watchdog_observed_expected_timeout.load(.acquire)) {
             std.debug.print("threadfuzz: expected a watchdog timeout, but all requested programs completed\n", .{});
             std.process.exit(1);
         }

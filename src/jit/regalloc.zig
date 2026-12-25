@@ -380,10 +380,13 @@ pub const RegAllocPlan = struct {
         for (self.safepoints) |sp| {
             var expected_gpr: u32 = 0;
             var expected_spill: u64 = 0;
+            const inclusive = isInclusiveFrameStateSafepoint(plan, sp.kind, sp.frame_state_index);
             for (self.intervals) |iv| {
-                // Frame-state safepoints (including `.block_entry` where phis
+                // Non-effect frame-state safepoints (e.g. `.block_entry` where phis
                 // start at `block_start[b] == sp.position`) include `iv.start == sp.position`.
-                const live_at_sp = if (sp.kind == .frame_state)
+                // Pre-effect `.effect` and `.call` safepoints exclude the not-yet-defined
+                // output register/spill slot (`iv.start < sp.position`, #183).
+                const live_at_sp = if (inclusive)
                     (iv.start <= sp.position and sp.position < iv.end)
                 else
                     (iv.start < sp.position and sp.position < iv.end);
@@ -1180,8 +1183,9 @@ pub fn allocate(
         var spill_overflow: u16 = 0;
         var live_managed: u16 = 0;
         var live_unboxed: u16 = 0;
+        const inclusive = isInclusiveFrameStateSafepoint(plan, rsp.kind, rsp.fs_index);
         for (intervals) |iv| {
-            const live_at_sp = if (rsp.kind == .frame_state)
+            const live_at_sp = if (inclusive)
                 (iv.start <= rsp.pos and rsp.pos < iv.end)
             else
                 (iv.start < rsp.pos and rsp.pos < iv.end);
@@ -1267,6 +1271,15 @@ pub fn allocate(
     var deopt_slots: std.ArrayListUnmanaged(DeoptSlotLocation) = .empty;
     errdefer deopt_slots.deinit(allocator);
 
+    // Build canonical phi-alias map when SRA is active so scalar-replaced
+    // allocations flowing through unanimous `block_argument` phis are mapped
+    // in `deopt_slots` (#184).
+    const sra_canon: ?[]optimizer.ValueId = if (sra != null)
+        try buildCanonicalAllocMapForDeopt(plan, allocator)
+    else
+        null;
+    defer if (sra_canon) |c| allocator.free(c);
+
     for (plan.graph.frame_states, 0..) |fs, fi| {
         const count = fs.local_count + fs.stack_count;
         const slice = plan.graph.frame_state_values[fs.first_value .. fs.first_value + count];
@@ -1276,7 +1289,7 @@ pub fn allocate(
             if (iv_idx == RegAllocPlan.no_interval) continue;
             const iv = intervals[iv_idx];
             const sra_alloc: ?optimizer.ValueId = if (sra) |sp| blk: {
-                const orig_id = escape_analysis.originAlloc(plan.graph.nodes, val_id) orelse val_id;
+                const orig_id = if (sra_canon) |c| c[val_id] else (escape_analysis.originAlloc(plan.graph.nodes, val_id) orelse val_id);
                 for (sp.eliminated_allocs) |ea| {
                     if (ea.alloc_id == orig_id) break :blk ea.alloc_id;
                 }
@@ -1307,6 +1320,72 @@ pub fn allocate(
         .deopt_slots = try deopt_slots.toOwnedSlice(allocator),
         .stats = stats,
     };
+}
+
+fn isInclusiveFrameStateSafepoint(plan: *const optimizer.Plan, kind: SafepointKind, fs_index: ?u32) bool {
+    if (kind != .frame_state) return false;
+    const fi = fs_index orelse return false;
+    if (fi >= plan.graph.frame_states.len) return false;
+    return switch (plan.graph.frame_states[fi].kind) {
+        .effect, .call => false,
+        else => true,
+    };
+}
+
+fn buildCanonicalAllocMapForDeopt(
+    plan: *const optimizer.Plan,
+    allocator: std.mem.Allocator,
+) std.mem.Allocator.Error![]optimizer.ValueId {
+    const graph = &plan.graph;
+    const nodes = graph.nodes;
+    const canon = try allocator.alloc(optimizer.ValueId, nodes.len);
+    for (nodes, 0..) |_, i| {
+        const id: optimizer.ValueId = @intCast(i);
+        canon[i] = escape_analysis.originAlloc(nodes, id) orelse id;
+    }
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (nodes, 0..) |node, i| {
+            if (node.kind != .block_argument) continue;
+            const slot = graph.blockArgumentOrdinal(@intCast(i)) orelse continue;
+            var unanimous: ?optimizer.ValueId = null;
+            var saw_edge = false;
+            var ok = true;
+            for (graph.edges) |edge| {
+                if (edge.to != node.block) continue;
+                if (slot >= edge.argument_count) {
+                    ok = false;
+                    break;
+                }
+                saw_edge = true;
+                const src = graph.edge_arguments[edge.first_argument + slot];
+                if (src >= nodes.len) {
+                    ok = false;
+                    break;
+                }
+                const csrc = canon[src];
+                if (csrc == @as(optimizer.ValueId, @intCast(i))) continue;
+                if (unanimous) |u| {
+                    if (u != csrc) {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    unanimous = csrc;
+                }
+            }
+            if (ok and saw_edge) {
+                if (unanimous) |u| {
+                    if (canon[i] != u) {
+                        canon[i] = u;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    return canon;
 }
 
 fn frameStatePosition(

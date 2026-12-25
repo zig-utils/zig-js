@@ -51,7 +51,11 @@ inline fn currentStatStripe() usize {
     return assigned;
 }
 
+var shape_stats_lock: std.atomic.Mutex = .unlocked;
+
 pub fn resetShapeStats() void {
+    while (!shape_stats_lock.tryLock()) std.atomic.spinLoopHint();
+    defer shape_stats_lock.unlock();
     shape_stats_enabled.store(false, .release);
     for (&shape_counters) |*stripe| {
         stripe.counters.transition_requests.store(0, .release);
@@ -63,6 +67,8 @@ pub fn resetShapeStats() void {
 }
 
 pub fn disableShapeStats() void {
+    while (!shape_stats_lock.tryLock()) std.atomic.spinLoopHint();
+    defer shape_stats_lock.unlock();
     shape_stats_enabled.store(false, .release);
 }
 
@@ -535,9 +541,12 @@ pub const Shape = struct {
 
     const lookup_index_threshold: u32 = 32;
     const max_lookup_stride: u32 = 128;
+    /// Cap per-Shape outgoing transition fanout cached in the permanent arena
+    /// so dynamic-key dictionary objects cannot grow TransitionLists without bound (#155).
+    const max_transition_fanout: usize = 4096;
 
     inline fn lookupStrideForDepth(depth: u32) u32 {
-        if (depth < 512) return 1;
+        if (depth < 512) return 8;
         if (depth < 2048) return 32;
         return max_lookup_stride;
     }
@@ -795,6 +804,30 @@ pub const Shape = struct {
         const node_align_bytes = comptime @max(@alignOf(TransitionList.Node), @alignOf(TransitionList.Link));
 
         if (self.transition_head.load(.monotonic)) |head| {
+            // Once a shape exceeds dictionary-mode fanout cutoff, create the
+            // child shape without adding another permanent TransitionList node (#155).
+            if (self.transition_count.load(.monotonic) >= max_transition_fanout) {
+                const name_off = @sizeOf(Shape);
+                const total_bytes = std.math.add(usize, name_off, name.len) catch return error.OutOfMemory;
+                const raw = try arena.alignedAlloc(u8, slab_align, total_bytes);
+                const owned = raw[name_off .. name_off + name.len];
+                @memcpy(owned, name);
+                const next_lookup = try self.nextLookupCheckpoint(owned, slot, deleted);
+                const child: *Shape = @ptrCast(@alignCast(raw.ptr));
+                child.* = .{
+                    .parent = self,
+                    .name = owned,
+                    .slot = slot,
+                    .deleted = deleted,
+                    .count = next_count,
+                    .live_count = next_live_count,
+                    .depth = self.depth + 1,
+                    .lookup_root = next_lookup.root,
+                    .lookup_root_depth = next_lookup.depth,
+                    .owner = self.owner,
+                };
+                return child;
+            }
             // Steady-state fanout: [ Shape | Node + links | name ] in 1 allocation.
             const h = TransitionList.nodeHeight(head, name);
             const node_off = std.mem.alignForward(usize, @sizeOf(Shape), node_align_bytes);

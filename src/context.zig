@@ -365,12 +365,16 @@ pub const LockedArena = struct {
     threadlocal var local_end: usize = 0;
 
     inline fn acquire(self: *LockedArena) void {
+        gc_runtime.enterAllocationRecoveryBlocked();
         var spins: usize = 0;
-        while (self.lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) : (spins += 1) std.atomic.spinLoopHint();
+        while (self.lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) : (spins += 1) {
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+        }
         jsthread.recordArenaLockAcquire(spins);
     }
     inline fn unlock(self: *LockedArena) void {
         self.lock.store(0, .release);
+        gc_runtime.leaveAllocationRecoveryBlocked();
     }
 
     inline fn canUseLocal(len: usize, alignment: std.mem.Alignment) bool {
@@ -380,8 +384,9 @@ pub const LockedArena = struct {
     }
 
     inline fn resetLocalFor(self: *LockedArena) void {
+        if (local_owner != self) return;
         const my_id = self.id.load(.acquire);
-        if (local_owner == self and my_id != 0 and local_owner_id == my_id) {
+        if (my_id != 0 and local_owner_id == my_id) {
             local_owner = null;
             local_owner_id = 0;
             local_start = 0;
@@ -392,8 +397,9 @@ pub const LockedArena = struct {
 
     fn allocLocalExisting(self: *LockedArena, len: usize, alignment: std.mem.Alignment) ?[*]u8 {
         if (!canUseLocal(len, alignment)) return null;
+        if (local_owner != self) return null;
         const my_id = self.id.load(.acquire);
-        if (my_id == 0 or local_owner != self or local_owner_id != my_id) return null;
+        if (my_id == 0 or local_owner_id != my_id) return null;
         const aligned = alignment.forward(local_cursor);
         if (aligned > local_end or len > local_end - aligned) return null;
         local_cursor = aligned + len;
@@ -401,16 +407,28 @@ pub const LockedArena = struct {
     }
 
     fn ownsCurrentLocal(self: *LockedArena, ptr: [*]u8) bool {
+        if (local_owner != self) return false;
         const my_id = self.id.load(.acquire);
-        if (my_id == 0 or local_owner != self or local_owner_id != my_id) return false;
+        if (my_id == 0 or local_owner_id != my_id) return false;
         const addr = @intFromPtr(ptr);
         return addr >= local_start and addr < local_end;
     }
 
     fn ownsLocalLocked(self: *LockedArena, ptr: [*]u8) bool {
         const addr = @intFromPtr(ptr);
-        for (self.local_chunks.items) |chunk| {
-            if (addr >= chunk.start and addr < chunk.end) return true;
+        const items = self.local_chunks.items;
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const chunk = items[mid];
+            if (addr < chunk.start) {
+                hi = mid;
+            } else if (addr >= chunk.end) {
+                lo = mid + 1;
+            } else {
+                return true;
+            }
         }
         return false;
     }
@@ -420,7 +438,7 @@ pub const LockedArena = struct {
         self.acquire();
         defer self.unlock();
 
-        var my_id = self.id.load(.monotonic);
+        var my_id = self.id.load(.acquire);
         if (my_id == 0) {
             my_id = next_id.fetchAdd(1, .monotonic);
             self.id.store(my_id, .release);
@@ -428,7 +446,15 @@ pub const LockedArena = struct {
         const raw = self.inner.vtable.alloc(self.inner.ptr, local_chunk_bytes, local_chunk_alignment, ret_addr) orelse return null;
         const start = @intFromPtr(raw);
         const end = start + local_chunk_bytes;
-        self.local_chunks.append(self.inner, .{ .start = start, .end = end }) catch return null;
+        self.local_chunks.ensureUnusedCapacity(self.inner, 1) catch return null;
+        const items = self.local_chunks.items;
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (items[mid].start < start) lo = mid + 1 else hi = mid;
+        }
+        self.local_chunks.insertAssumeCapacity(lo, .{ .start = start, .end = end });
         local_owner = self;
         local_owner_id = my_id;
         local_start = start;
@@ -505,6 +531,13 @@ pub const BudgetAllocator = struct {
     /// no-GIL mutators can miss the cap together; exactly one frees the reserve
     /// and peers wait only for that infallible allocator release to publish.
     recovery_reserve_state: std.atomic.Value(u8) = .init(0),
+    /// Second precharged slice inside `limit`, held back from normal
+    /// `reserveWithRecovery` retries so a runaway allocation loop cannot spend
+    /// it before throwing OOM. Released only when `catchableOutOfMemory` enters
+    /// a JS `catch` handler so the handler has bounded headroom to inspect the
+    /// error and drop live references.
+    catch_unwind_reserve: []u8 = &.{},
+    catch_unwind_reserve_state: std.atomic.Value(u8) = .init(0),
     recover_ctx: ?*anyopaque = null,
     recover_fn: ?RecoveryFn = null,
     /// A quota miss under an allocator/GC lock cannot collect synchronously.
@@ -541,7 +574,7 @@ pub const BudgetAllocator = struct {
     fn tryRecover(self: *BudgetAllocator) bool {
         if (recovery_depth != 0) return false;
         const ctx = self.recover_ctx orelse return false;
-        if (gc_runtime.allocationRecoveryBlocked()) {
+        if (gc_runtime.allocationRecoveryBlocked() or gc_runtime.inTraceSensitiveLock()) {
             self.deferred_recovery_pending.store(true, .release);
             return false;
         }
@@ -598,9 +631,89 @@ pub const BudgetAllocator = struct {
                 }
                 state = self.recovery_reserve_state.load(.acquire);
             },
-            3 => return true,
+            3 => return false,
             else => unreachable,
         };
+    }
+
+    fn installCatchUnwindReserve(self: *BudgetAllocator, amount: usize) !void {
+        if (amount == 0) return;
+        std.debug.assert(self.catch_unwind_reserve_state.load(.monotonic) == 0);
+        self.catch_unwind_reserve = try self.allocator().alloc(u8, amount);
+        self.catch_unwind_reserve_state.store(1, .release);
+    }
+
+    fn releaseCatchUnwindReserve(self: *BudgetAllocator) bool {
+        var state = self.catch_unwind_reserve_state.load(.acquire);
+        var spins: usize = 0;
+        while (true) switch (state) {
+            0 => return false,
+            1 => {
+                if (self.catch_unwind_reserve_state.cmpxchgWeak(1, 2, .acq_rel, .acquire)) |observed| {
+                    state = observed;
+                    continue;
+                }
+                const memory = self.catch_unwind_reserve;
+                self.inner.free(memory);
+                self.release(memory.len);
+                self.catch_unwind_reserve_state.store(3, .release);
+                return true;
+            },
+            2 => {
+                while (self.catch_unwind_reserve_state.load(.acquire) == 2) : (spins += 1) {
+                    if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+                }
+                state = self.catch_unwind_reserve_state.load(.acquire);
+            },
+            3 => return false,
+            else => unreachable,
+        };
+    }
+
+    /// Re-arm released recovery/catch-unwind reserves at quiescent full-GC
+    /// boundaries once sufficient headroom has returned, preserving exact
+    /// budget accounting (`used_bytes` + `peak_bytes <= limit_bytes`) (#163).
+    fn rearmReservesIfHeadroom(self: *BudgetAllocator) void {
+        if (self.recovery_reserve.len > 0 and self.recovery_reserve_state.load(.acquire) == 3) {
+            const need = self.recovery_reserve.len;
+            const remaining = self.limit -| self.used.load(.acquire);
+            if (remaining >= need *| 2 and
+                self.recovery_reserve_state.cmpxchgStrong(3, 2, .acq_rel, .acquire) == null)
+            {
+                if (self.reserve(need)) |next| {
+                    if (self.inner.alloc(u8, need)) |fresh| {
+                        self.recordPeak(next);
+                        self.recovery_reserve = fresh;
+                        self.recovery_reserve_state.store(1, .release);
+                    } else |_| {
+                        self.release(need);
+                        self.recovery_reserve_state.store(3, .release);
+                    }
+                } else {
+                    self.recovery_reserve_state.store(3, .release);
+                }
+            }
+        }
+        if (self.catch_unwind_reserve.len > 0 and self.catch_unwind_reserve_state.load(.acquire) == 3) {
+            const need = self.catch_unwind_reserve.len;
+            const remaining = self.limit -| self.used.load(.acquire);
+            if (remaining >= need *| 2 and
+                self.catch_unwind_reserve_state.cmpxchgStrong(3, 2, .acq_rel, .acquire) == null)
+            {
+                if (self.reserve(need)) |next| {
+                    if (self.inner.alloc(u8, need)) |fresh| {
+                        self.recordPeak(next);
+                        self.catch_unwind_reserve = fresh;
+                        self.catch_unwind_reserve_state.store(1, .release);
+                    } else |_| {
+                        self.release(need);
+                        self.catch_unwind_reserve_state.store(3, .release);
+                    }
+                } else {
+                    self.catch_unwind_reserve_state.store(3, .release);
+                }
+            }
+        }
     }
 
     fn deinit(self: *BudgetAllocator) void {
@@ -612,6 +725,15 @@ pub const BudgetAllocator = struct {
         }
         self.recovery_reserve = &.{};
         self.recovery_reserve_state.store(0, .release);
+
+        const unwind_state = self.catch_unwind_reserve_state.load(.acquire);
+        std.debug.assert(unwind_state != 2);
+        if (unwind_state == 1) {
+            self.inner.free(self.catch_unwind_reserve);
+            self.release(self.catch_unwind_reserve.len);
+        }
+        self.catch_unwind_reserve = &.{};
+        self.catch_unwind_reserve_state.store(0, .release);
     }
 
     fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
@@ -709,13 +831,18 @@ pub const BudgetAllocator = struct {
     pub fn stats(self: *const BudgetAllocator) Context.HeapBudgetStats {
         const used = @constCast(self).used.load(.acquire);
         const reserve_state = self.recovery_reserve_state.load(.acquire);
+        const unwind_state = self.catch_unwind_reserve_state.load(.acquire);
+        const reserve_total = self.recovery_reserve.len + self.catch_unwind_reserve.len;
+        const reserve_released =
+            (if (reserve_state == 3) self.recovery_reserve.len else 0) +
+            (if (unwind_state == 3) self.catch_unwind_reserve.len else 0);
         return .{
             .limit_bytes = self.limit,
             .used_bytes = used,
             .peak_bytes = @constCast(self).peak.load(.acquire),
             .remaining_bytes = self.limit -| used,
-            .recovery_reserve_bytes = self.recovery_reserve.len,
-            .recovery_reserve_released_bytes = if (reserve_state == 3) self.recovery_reserve.len else 0,
+            .recovery_reserve_bytes = reserve_total,
+            .recovery_reserve_released_bytes = reserve_released,
         };
     }
 };
@@ -1655,6 +1782,45 @@ test "BudgetAllocator recovery reserve stays inside the hard limit" {
     try std.testing.expectEqual(@as(usize, 0), budget.used.load(.acquire));
 }
 
+test "BudgetAllocator catch-unwind reserve survives allocation exhaustion until explicit release" {
+    var budget = BudgetAllocator{ .inner = std.testing.allocator, .limit = 64 };
+    defer budget.deinit();
+    try budget.installRecoveryReserve(12);
+    try budget.installCatchUnwindReserve(4);
+    const a = budget.allocator();
+
+    const State = struct {
+        calls: usize = 0,
+        fn recover(raw: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return true;
+        }
+    };
+    var state = State{};
+    budget.setRecovery(&state, State.recover);
+
+    const held = try a.alloc(u8, 48);
+    // Exhaust the ordinary recovery reserve (12 bytes): catch_unwind_reserve (4 bytes) stays held.
+    const hog = try a.alloc(u8, 12);
+    try std.testing.expectError(error.OutOfMemory, a.alloc(u8, 4));
+    const before_stats = budget.stats();
+    try std.testing.expectEqual(@as(usize, 16), before_stats.recovery_reserve_bytes);
+    try std.testing.expectEqual(@as(usize, 12), before_stats.recovery_reserve_released_bytes);
+    try std.testing.expectEqual(@as(usize, 64), before_stats.used_bytes);
+
+    // Explicit catch-unwind release frees the 4-byte headroom strictly within the hard limit.
+    try std.testing.expect(budget.releaseCatchUnwindReserve());
+    const unwind = try a.alloc(u8, 4);
+    const after_stats = budget.stats();
+    try std.testing.expectEqual(@as(usize, 16), after_stats.recovery_reserve_released_bytes);
+    try std.testing.expect(after_stats.peak_bytes <= after_stats.limit_bytes);
+    a.free(unwind);
+    a.free(hog);
+    a.free(held);
+    try std.testing.expectEqual(@as(usize, 0), budget.used.load(.acquire));
+}
+
 test "BudgetAllocator publishes one recovery reserve release to concurrent allocators" {
     if (builtin.single_threaded) return error.SkipZigTest;
 
@@ -1977,6 +2143,10 @@ pub const GcCellBacking = struct {
     conservative_addr_sequence: std.atomic.Value(u64) = .init(0),
     conservative_addr_min: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
     conservative_addr_max: std.atomic.Value(usize) = .init(0),
+    /// Optional allocation-failure recovery hook invoked OUTSIDE `bucket_lock`
+    /// and `inner_lock` before halving slabs down to micro-chunks (#161).
+    recover_ctx: ?*anyopaque = null,
+    recover_fn: ?BudgetAllocator.RecoveryFn = null,
 
     const LockAcquireStats = struct {
         contended: bool = false,
@@ -2112,7 +2282,8 @@ pub const GcCellBacking = struct {
     /// fits. The inner lock intentionally blocks recursive GC recovery, so failed
     /// probes are cheap quota checks; halve to the first slot-aligned subdivision
     /// whose bytes and matching ownership metadata can be acquired atomically.
-    fn allocateChunkStorageLocked(self: *GcCellBacking, slot_size: usize, preferred_slots: usize) ?ChunkStorage {
+    fn allocateChunkStorageLocked(self: *GcCellBacking, slot_size: usize, preferred_slots: usize, min_slots: usize) ?ChunkStorage {
+        const floor = @max(@as(usize, 1), @min(min_slots, preferred_slots));
         var slots = preferred_slots;
         while (true) {
             const chunk_len = slots * slot_size;
@@ -2120,25 +2291,25 @@ pub const GcCellBacking = struct {
             if (chunk) |bytes| {
                 const realm_ids = self.inner.alloc(RealmId, slots) catch {
                     self.inner.free(bytes);
-                    if (slots == 1) return null;
-                    slots = @max(@as(usize, 1), slots / 2);
+                    if (slots <= floor) return null;
+                    slots = @max(floor, slots / 2);
                     continue;
                 };
                 @memset(realm_ids, no_realm);
                 return .{ .bytes = bytes, .realm_ids = realm_ids };
             }
-            if (slots == 1) return null;
-            slots = @max(@as(usize, 1), slots / 2);
+            if (slots <= floor) return null;
+            slots = @max(floor, slots / 2);
         }
     }
 
-    fn addChunk(self: *GcCellBacking, idx: usize) bool {
+    fn addChunk(self: *GcCellBacking, idx: usize, min_slots: usize) bool {
         self.acquireInner();
         defer self.unlockInner();
         const slot_size = bucket_sizes[idx];
         const preferred_slots = @max(@as(usize, 1), self.bucketChunkBytes(idx) / slot_size);
         if (!self.reserveChunkMetadataLocked(idx, 1)) return false;
-        const storage = self.allocateChunkStorageLocked(slot_size, preferred_slots) orelse return false;
+        const storage = self.allocateChunkStorageLocked(slot_size, preferred_slots, min_slots) orelse return false;
         const chunk = storage.bytes;
         const realm_ids = storage.realm_ids;
         const slots = realm_ids.len;
@@ -2215,6 +2386,10 @@ pub const GcCellBacking = struct {
     }
 
     fn bumpFreshSlotLocked(self: *GcCellBacking, idx: usize) ?[*]u8 {
+        return self.bumpFreshSlotWithFloorLocked(idx, 1);
+    }
+
+    fn bumpFreshSlotWithFloorLocked(self: *GcCellBacking, idx: usize, min_slots: usize) ?[*]u8 {
         if (self.bucket_bump_hint[idx]) |hint| {
             const chunks = self.bucket_chunks[idx].items;
             if (hint < chunks.len) {
@@ -2229,7 +2404,7 @@ pub const GcCellBacking = struct {
                 continue;
             }
         }
-        if (!self.addChunk(idx)) return null;
+        if (!self.addChunk(idx, min_slots)) return null;
         const new_idx = self.bucket_chunks[idx].items.len - 1;
         return self.bumpFreshSlotInChunkLocked(idx, new_idx);
     }
@@ -2810,14 +2985,37 @@ pub const GcCellBacking = struct {
     fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *GcCellBacking = @ptrCast(@alignCast(ctx));
         if (bucketIndex(len, alignment)) |idx| {
+            const can_recover = self.recover_fn != null and
+                !gc_runtime.allocationRecoveryBlocked() and
+                !gc_runtime.inTraceSensitiveLock();
+            const first_floor: usize = if (can_recover) 16 else 1;
             self.acquireBucket(idx, .single_allocation);
-            defer self.unlockBucket(idx);
-            if (self.bulk_teardown) return null;
+            if (self.bulk_teardown) {
+                self.unlockBucket(idx);
+                return null;
+            }
             var kind: RuntimeAttributionProfiler.CellAllocationKind = .reused;
-            const ptr = self.takeFreedSlotLocked(idx) orelse blk: {
+            var ptr = self.takeFreedSlotLocked(idx) orelse blk: {
                 kind = .fresh;
-                break :blk self.bumpFreshSlotLocked(idx);
+                break :blk self.bumpFreshSlotWithFloorLocked(idx, first_floor);
             };
+            if (ptr == null and can_recover) {
+                // Release `bucket_lock` before invoking GC recovery so dead
+                // cells can be reclaimed before falling back to micro-chunks (#161).
+                self.unlockBucket(idx);
+                _ = self.recover_fn.?(self.recover_ctx.?);
+                self.acquireBucket(idx, .single_allocation);
+                if (self.bulk_teardown) {
+                    self.unlockBucket(idx);
+                    return null;
+                }
+                kind = .reused;
+                ptr = self.takeFreedSlotLocked(idx) orelse blk: {
+                    kind = .fresh;
+                    break :blk self.bumpFreshSlotWithFloorLocked(idx, 1);
+                };
+            }
+            self.unlockBucket(idx);
             if (self.parallel and ptr != null and self.parallel_cell_tracking_enabled.load(.monotonic))
                 self.recordParallelCellAllocation(len);
             if (ptr != null) if (self.runtime_attribution_profiler) |profile|
@@ -3893,7 +4091,7 @@ test "GC cell backing reserves chunk metadata capacity chunks" {
     defer backing.deinit();
 
     const idx = GcCellBacking.bucketIndex(48, .@"16").?;
-    try std.testing.expect(backing.addChunk(idx));
+    try std.testing.expect(backing.addChunk(idx, 1));
     try std.testing.expectEqual(@as(usize, 1), backing.bucket_chunks[idx].items.len);
     try std.testing.expectEqual(backing.bucket_chunks[idx].items.len, backing.bucket_next_offsets[idx].items.len);
     try std.testing.expectEqual(backing.bucket_chunks[idx].items.len, backing.bucket_live_counts[idx].items.len);
@@ -3913,7 +4111,7 @@ test "GC cell backing reserves chunk metadata capacity chunks" {
     const first_min_capacity = @min(first_chunks_capacity, @min(first_offsets_capacity, @min(first_live_capacity, @min(first_bitmap_capacity, first_addr_capacity))));
 
     while (backing.bucket_chunks[idx].items.len < first_min_capacity) {
-        try std.testing.expect(backing.addChunk(idx));
+        try std.testing.expect(backing.addChunk(idx, 1));
         try std.testing.expectEqual(first_chunks_capacity, backing.bucket_chunks[idx].capacity);
         try std.testing.expectEqual(first_offsets_capacity, backing.bucket_next_offsets[idx].capacity);
         try std.testing.expectEqual(first_live_capacity, backing.bucket_live_counts[idx].capacity);
@@ -3921,7 +4119,7 @@ test "GC cell backing reserves chunk metadata capacity chunks" {
         try std.testing.expectEqual(first_addr_capacity, backing.bucket_addr_index[idx].capacity);
     }
 
-    try std.testing.expect(backing.addChunk(idx));
+    try std.testing.expect(backing.addChunk(idx, 1));
     try std.testing.expect(backing.bucket_chunks[idx].capacity > first_chunks_capacity or
         backing.bucket_next_offsets[idx].capacity > first_offsets_capacity or
         backing.bucket_live_counts[idx].capacity > first_live_capacity or
@@ -5337,6 +5535,9 @@ pub const Context = struct {
     pub const AbortSignalOwner = struct {
         context: *Context,
         object: *value.Object,
+        /// Weak mirror of `object` cleared by zig-gc's weak pass when an
+        /// unrooted signal dies, before `relocateContextRoots` runs (#130).
+        weak_object: std.atomic.Value(?*anyopaque),
         native: value.AbortSignalNativeState = .{},
         root: PrivateStrongRoot,
         timeout: ?*AbortSignalTimeout = null,
@@ -5904,8 +6105,14 @@ pub const Context = struct {
             ba.* = .{ .inner = serialized_gpa, .limit = limit };
             budget_allocator = ba;
             // #722: reserve proportional emergency headroom inside, rather than
-            // above, the public hard cap. A too-small cap fails at creation.
-            try ba.installRecoveryReserve(@min(limit / 64, 1024 * 1024));
+            // above, the public hard cap. Split a quarter into a dedicated
+            // catch-unwind reserve that ordinary allocation retries cannot
+            // spend, guaranteeing OOM catch handlers headroom to inspect the
+            // error and release live references.
+            const total_reserve = @min(limit / 64, 1024 * 1024);
+            const unwind_reserve = total_reserve / 4;
+            try ba.installRecoveryReserve(total_reserve - unwind_reserve);
+            try ba.installCatchUnwindReserve(unwind_reserve);
             break :blk ba.allocator();
         } else serialized_gpa;
         var runtime_attribution_profiler: ?*RuntimeAttributionProfiler = null;
@@ -6008,12 +6215,19 @@ pub const Context = struct {
             self.gc_state = null;
         };
         if (shared_owner) |owner| {
+            // Serialize sibling bootstrap with the GC conductor so no concurrent
+            // or parallel collection can run while the sibling is unrooted (#133).
+            owner.enterJitGcConductor();
             self.gc = owner.gc;
             self.gc_binding = owner.gc_binding;
             self.gc_cell_backing = owner.gc_cell_backing;
             self.gc_state = owner.gc_state;
-            try owner.gc_state.?.realms.beginBootstrap(owner.gpa, self);
+            owner.gc_state.?.realms.beginBootstrap(owner.gpa, self) catch |err| {
+                owner.leaveJitGcConductor();
+                return err;
+            };
             errdefer {
+                owner.leaveJitGcConductor();
                 const saved = gc_mod.setActiveContext(owner);
                 defer gc_mod.restoreActiveContext(saved);
                 owner.collectGarbageForHost();
@@ -6178,13 +6392,20 @@ pub const Context = struct {
             if (self.gc_cell_backing) |backing| backing.parallel = true;
         }
         if (!options.enable_threads and (options.concurrent_gc or options.parallel_gc)) enableParallelSync();
-        if (self.budget_allocator) |ba| ba.setRecovery(self, recoverAllocationFailure);
+        if (self.budget_allocator) |ba| {
+            ba.setRecovery(self, recoverAllocationFailure);
+            if (self.gc_cell_backing) |backing| {
+                backing.recover_ctx = self;
+                backing.recover_fn = recoverAllocationFailure;
+            }
+        }
         if (shared_owner) |owner| {
             // From here a function of either realm can be instantiated by the
             // other's interpreter, and the two arenas end at different times.
             owner.shared_function_code.close();
             self.shared_function_code.close();
             try owner.gc_state.?.realms.registerBootstrapped(owner.gpa, self);
+            owner.leaveJitGcConductor();
         }
         self.gc_bootstrapping = false;
         return self;
@@ -6220,9 +6441,26 @@ pub const Context = struct {
     /// working — but `exception` now identifies the exact failure. No-op without
     /// a configured heap limit: there the failure is the host allocator's, not a
     /// realm-visible one, and no reserved value exists to report.
+    pub fn setException(self: *Context, v: ?value.Value) void {
+        self.realmLock();
+        defer self.realmUnlock();
+        if (v) |val| gc_mod.barrierValue(val);
+        self.exception = v;
+    }
+
+    fn setProtectedRecordValue(self: *Context, record: *ProtectedValueRecord, v: value.Value) void {
+        self.realmLock();
+        defer self.realmUnlock();
+        gc_mod.barrierValue(v);
+        record.value = v;
+    }
+
     fn surfaceEscapedOutOfMemory(self: *Context, err: anyerror) void {
         if (err != error.OutOfMemory) return;
+        self.realmLock();
+        defer self.realmUnlock();
         if (self.exception != null) return;
+        if (self.reserved_thread_oom_error) |v| gc_mod.barrierValue(v);
         self.exception = self.reserved_thread_oom_error;
     }
 
@@ -6375,6 +6613,7 @@ pub const Context = struct {
             .gc_checkpoint_ctx = self,
             .gc_checkpoint_fn = serviceRequestedGcCheckpoint,
             .gc_recover_allocation_fn = recoverAllocationFailure,
+            .gc_release_oom_unwind_reserve_fn = if (self.budget_allocator != null) releaseOomUnwindReserve else null,
             .gc_deferred_allocation_recovery = if (self.budget_allocator) |ba| &ba.deferred_recovery_pending else null,
             // Mid-script collection hook: wired only when the GC is on, so the
             // arena engine pays nothing (the VM/tree-walker skip on a null fn).
@@ -7046,6 +7285,7 @@ pub const Context = struct {
             @panic("parallel collector remained active after every Context thread joined");
         if (self.gil) |g| {
             var property_cleanup = self.interpreter();
+            defer property_cleanup.deinit();
             jsthread.abandonPropAsync(&property_cleanup);
             g.unregisterPark(stack_scan.parkRecord());
             g.park_records.deinit(self.gpa);
@@ -7053,11 +7293,18 @@ pub const Context = struct {
             self.gil = null;
         }
         var waiter_cleanup = self.interpreter();
+        defer waiter_cleanup.deinit();
         waiter_cleanup.abandonAsyncWaiters();
         for (self.js_threads.items) |rec| {
             if (rec.microtasks) |q| q.deinit();
             rec.microtask_transfer.deinit();
             rec.touched_thread_locals.deinit(self.gpa);
+            rec.pending_joins.deinit(self.gpa);
+            rec.settling_joins.deinit(self.gpa);
+            if (rec.entry_args.len > 0) {
+                self.gpa.free(rec.entry_args);
+                rec.entry_args = &.{};
+            }
         }
         self.js_threads.deinit(self.gpa);
         self.microtasks.deinit();
@@ -7181,6 +7428,12 @@ pub const Context = struct {
             if (rec.microtasks) |q| q.deinit();
             rec.microtask_transfer.deinit();
             rec.touched_thread_locals.deinit(self.gpa);
+            rec.pending_joins.deinit(self.gpa);
+            rec.settling_joins.deinit(self.gpa);
+            if (rec.entry_args.len > 0) {
+                self.gpa.free(rec.entry_args);
+                rec.entry_args = &.{};
+            }
         }
         self.js_threads.deinit(self.gpa);
         self.microtasks.deinit();
@@ -7398,7 +7651,12 @@ pub const Context = struct {
             .deallocator_context = deallocator_context,
         };
         spinLockMutex(&self.external_owner_lock);
-        defer self.external_owner_lock.unlock();
+        gc_runtime.enterTraceSensitiveLock();
+        defer {
+            gc_runtime.leaveTraceSensitiveLock();
+            self.external_owner_lock.unlock();
+        }
+        owner.owner_list_index = self.external_buffer_owners.items.len;
         try self.external_buffer_owners.append(self.gpa, owner);
         return owner;
     }
@@ -7433,7 +7691,12 @@ pub const Context = struct {
             .deallocator = deallocator,
         };
         spinLockMutex(&self.external_owner_lock);
-        defer self.external_owner_lock.unlock();
+        gc_runtime.enterTraceSensitiveLock();
+        defer {
+            gc_runtime.leaveTraceSensitiveLock();
+            self.external_owner_lock.unlock();
+        }
+        owner.owner_list_index = self.external_string_owners.items.len;
         try self.external_string_owners.append(self.gpa, owner);
         return owner;
     }
@@ -7468,36 +7731,59 @@ pub const Context = struct {
 
     fn unlinkExternalBufferOwner(self: *Context, target: *value.ExternalBufferOwner) bool {
         spinLockMutex(&self.external_owner_lock);
-        defer self.external_owner_lock.unlock();
-        for (self.external_buffer_owners.items, 0..) |owner, index| {
-            if (owner == target) {
-                _ = self.external_buffer_owners.swapRemove(index);
-                return true;
-            }
+        gc_runtime.enterTraceSensitiveLock();
+        defer {
+            gc_runtime.leaveTraceSensitiveLock();
+            self.external_owner_lock.unlock();
+        }
+        const idx = target.owner_list_index;
+        if (idx < self.external_buffer_owners.items.len and self.external_buffer_owners.items[idx] == target) {
+            _ = self.external_buffer_owners.swapRemove(idx);
+            if (idx < self.external_buffer_owners.items.len)
+                self.external_buffer_owners.items[idx].owner_list_index = idx;
+            target.owner_list_index = std.math.maxInt(usize);
+            return true;
         }
         return false;
     }
 
     fn unlinkExternalStringOwner(self: *Context, target: *strcell.ExternalStringOwner) bool {
         spinLockMutex(&self.external_owner_lock);
-        defer self.external_owner_lock.unlock();
-        for (self.external_string_owners.items, 0..) |owner, index| {
-            if (owner == target) {
-                _ = self.external_string_owners.swapRemove(index);
-                return true;
-            }
+        gc_runtime.enterTraceSensitiveLock();
+        defer {
+            gc_runtime.leaveTraceSensitiveLock();
+            self.external_owner_lock.unlock();
+        }
+        const idx = target.owner_list_index;
+        if (idx < self.external_string_owners.items.len and self.external_string_owners.items[idx] == target) {
+            _ = self.external_string_owners.swapRemove(idx);
+            if (idx < self.external_string_owners.items.len)
+                self.external_string_owners.items[idx].owner_list_index = idx;
+            target.owner_list_index = std.math.maxInt(usize);
+            return true;
         }
         return false;
     }
 
+    pub fn destroyExternalStringOwner(self: *Context, owner: *strcell.ExternalStringOwner) void {
+        _ = owner.release();
+        if (self.unlinkExternalStringOwner(owner)) self.gpa.destroy(owner);
+    }
+
     fn unlinkCApiObjectOwner(self: *Context, target: *value.CApiObjectOwner) bool {
         spinLockMutex(&self.c_api_object_owner_lock);
-        defer self.c_api_object_owner_lock.unlock();
-        for (self.c_api_object_owners.items, 0..) |owner, index| {
-            if (owner == target) {
-                _ = self.c_api_object_owners.swapRemove(index);
-                return true;
-            }
+        gc_runtime.enterTraceSensitiveLock();
+        defer {
+            gc_runtime.leaveTraceSensitiveLock();
+            self.c_api_object_owner_lock.unlock();
+        }
+        const idx = target.owner_list_index;
+        if (idx < self.c_api_object_owners.items.len and self.c_api_object_owners.items[idx] == target) {
+            _ = self.c_api_object_owners.swapRemove(idx);
+            if (idx < self.c_api_object_owners.items.len)
+                self.c_api_object_owners.items[idx].owner_list_index = idx;
+            target.owner_list_index = std.math.maxInt(usize);
+            return true;
         }
         return false;
     }
@@ -7588,7 +7874,12 @@ pub const Context = struct {
         errdefer self.gpa.destroy(owner);
         owner.* = .{ .allocator = self.gpa, .class_ref = class_ref, .finish_fn = finish_fn };
         spinLockMutex(&self.c_api_object_owner_lock);
-        defer self.c_api_object_owner_lock.unlock();
+        gc_runtime.enterTraceSensitiveLock();
+        defer {
+            gc_runtime.leaveTraceSensitiveLock();
+            self.c_api_object_owner_lock.unlock();
+        }
+        owner.owner_list_index = self.c_api_object_owners.items.len;
         try self.c_api_object_owners.append(self.gpa, owner);
         return owner;
     }
@@ -7610,6 +7901,16 @@ pub const Context = struct {
         }
     }
 
+    pub fn lockAbortSignalTimeouts(self: *Context) void {
+        spinLockMutex(&self.abort_signal_timeout_lock);
+        gc_runtime.enterTraceSensitiveLock();
+    }
+
+    pub fn unlockAbortSignalTimeouts(self: *Context) void {
+        gc_runtime.leaveTraceSensitiveLock();
+        self.abort_signal_timeout_lock.unlock();
+    }
+
     fn refreshAbortSignalTimeoutRootLocked(owner: *AbortSignalOwner) bool {
         const self = owner.context;
         const should_root = owner.timeout != null and (owner.js_observed or owner.native_observed);
@@ -7617,6 +7918,7 @@ pub const Context = struct {
         self.realmLock();
         defer self.realmUnlock();
         if (should_root) {
+            gc_mod.barrierValue(owner.root.value);
             self.private_strong_roots.append(self.gpa, &owner.root) catch return false;
             owner.rooted = true;
             return true;
@@ -7633,16 +7935,16 @@ pub const Context = struct {
 
     fn refreshAbortSignalTimeoutRoot(owner: *AbortSignalOwner) bool {
         const self = owner.context;
-        spinLockMutex(&self.abort_signal_timeout_lock);
-        defer self.abort_signal_timeout_lock.unlock();
+        self.lockAbortSignalTimeouts();
+        defer self.unlockAbortSignalTimeouts();
         return refreshAbortSignalTimeoutRootLocked(owner);
     }
 
     fn setAbortSignalJsObserved(native: *value.AbortSignalNativeState, observed: bool) bool {
         const owner = abortSignalOwnerFromNative(native);
         const self = owner.context;
-        spinLockMutex(&self.abort_signal_timeout_lock);
-        defer self.abort_signal_timeout_lock.unlock();
+        self.lockAbortSignalTimeouts();
+        defer self.unlockAbortSignalTimeouts();
         owner.js_observed = observed;
         return refreshAbortSignalTimeoutRootLocked(owner);
     }
@@ -7650,8 +7952,8 @@ pub const Context = struct {
     fn setAbortSignalNativeObserved(native: *value.AbortSignalNativeState, observed: bool) bool {
         const owner = abortSignalOwnerFromNative(native);
         const self = owner.context;
-        spinLockMutex(&self.abort_signal_timeout_lock);
-        defer self.abort_signal_timeout_lock.unlock();
+        self.lockAbortSignalTimeouts();
+        defer self.unlockAbortSignalTimeouts();
         owner.native_observed = observed;
         return refreshAbortSignalTimeoutRootLocked(owner);
     }
@@ -7659,7 +7961,7 @@ pub const Context = struct {
     fn cancelAbortSignalTimeout(owner: *AbortSignalOwner) void {
         const self = owner.context;
         var timeout: ?*AbortSignalTimeout = null;
-        spinLockMutex(&self.abort_signal_timeout_lock);
+        self.lockAbortSignalTimeouts();
         if (owner.timeout) |active| {
             active.event_loop_timer.state = .cancelled;
             timeout = active;
@@ -7667,9 +7969,9 @@ pub const Context = struct {
             owner.deadline_ns = 0;
             owner.native.timeout_handle = null;
             self.removeAbortSignalTimeoutOwnerLocked(owner);
+            _ = refreshAbortSignalTimeoutRootLocked(owner);
         }
-        self.abort_signal_timeout_lock.unlock();
-        _ = refreshAbortSignalTimeoutRoot(owner);
+        self.unlockAbortSignalTimeouts();
         if (timeout) |active| self.gpa.destroy(active);
     }
 
@@ -7724,10 +8026,10 @@ pub const Context = struct {
         if (object.private_data_tag == .abort_signal) {
             const native: *value.AbortSignalNativeState = @ptrCast(@alignCast(object.private_data orelse return error.OutOfMemory));
             const existing = abortSignalOwnerFromNative(native);
-            spinLockMutex(&self.abort_signal_timeout_lock);
+            self.lockAbortSignalTimeouts();
             existing.object = object;
             existing.root.value = value.Value.obj(object);
-            self.abort_signal_timeout_lock.unlock();
+            self.unlockAbortSignalTimeouts();
             return native;
         }
         if (object.private_data_tag != .none or object.private_data != null or object.cApiObjectOwner() != null)
@@ -7737,6 +8039,7 @@ pub const Context = struct {
         owner.* = .{
             .context = self,
             .object = object,
+            .weak_object = .init(@ptrCast(object)),
             .root = .{ .value = value.Value.obj(object) },
         };
         owner.native = .{
@@ -7768,7 +8071,9 @@ pub const Context = struct {
         const self: *Context = @ptrCast(@alignCast(raw_context orelse return error.OutOfMemory));
         const native = self.ensureAbortSignalNativeState(signal) catch return error.OutOfMemory;
         const owner = abortSignalOwnerFromNative(native);
-        if (owner.timeout != null) cancelAbortSignalTimeout(owner);
+        // Always cancel under `abort_signal_timeout_lock` rather than reading
+        // `owner.timeout` unlocked (#260).
+        cancelAbortSignalTimeout(owner);
 
         const now = abortSignalTimeoutNowNs();
         const delta = std.math.mul(u64, milliseconds, std.time.ns_per_ms) catch std.math.maxInt(u64);
@@ -7787,9 +8092,9 @@ pub const Context = struct {
             .signal = @ptrCast(signal),
             .generation = generation,
         };
-        spinLockMutex(&self.abort_signal_timeout_lock);
+        self.lockAbortSignalTimeouts();
         self.abort_signal_timeout_owners.append(self.gpa, owner) catch {
-            self.abort_signal_timeout_lock.unlock();
+            self.unlockAbortSignalTimeouts();
             self.gpa.destroy(timeout);
             return error.OutOfMemory;
         };
@@ -7797,7 +8102,10 @@ pub const Context = struct {
         owner.deadline_ns = deadline;
         native.timeout_handle = @ptrCast(timeout);
         _ = refreshAbortSignalTimeoutRootLocked(owner);
-        self.abort_signal_timeout_lock.unlock();
+        // Ensure weak passes run even for unrooted `AbortSignal.timeout()` so
+        // `owner.weak_object` clears before relocation if the signal dies (#130).
+        if (!owner.rooted) self.gc_weak_work.store(true, .release);
+        self.unlockAbortSignalTimeouts();
     }
 
     fn pollAbortSignalTimeouts(
@@ -7808,49 +8116,52 @@ pub const Context = struct {
         while (true) {
             const now = abortSignalTimeoutNowNs();
             const generation = self.abort_signal_timeout_generation.load(.acquire);
-            var selected: ?*AbortSignalOwner = null;
+            // Pre-reserve one temp-root slot outside the lock so we can root
+            // `owner.object` AND detach `owner.timeout` atomically inside a
+            // single `abort_signal_timeout_lock` critical section (#260).
+            if (machine.gc != null) {
+                try machine.gc_temp_roots.ensureUnusedCapacity(machine.gcRootAllocator(), 1);
+            }
             var selected_timeout: ?*AbortSignalTimeout = null;
+            var signal_obj: ?*value.Object = null;
             var stale = false;
+            var root_mark: ?usize = null;
 
-            spinLockMutex(&self.abort_signal_timeout_lock);
+            self.lockAbortSignalTimeouts();
             for (self.abort_signal_timeout_owners.items) |owner| {
                 const timeout = owner.timeout orelse continue;
-                if (timeout.generation != generation or owner.deadline_ns <= now) {
-                    selected = owner;
+                const dead_unrooted = !owner.rooted and owner.weak_object.load(.acquire) == null;
+                if (dead_unrooted or timeout.generation != generation or owner.deadline_ns <= now) {
                     selected_timeout = timeout;
-                    stale = timeout.generation != generation;
+                    stale = dead_unrooted or timeout.generation != generation;
+                    if (!stale) {
+                        signal_obj = owner.object;
+                        if (machine.gc != null) {
+                            root_mark = machine.gc_temp_roots.items.len;
+                            machine.gc_temp_roots.appendAssumeCapacity(value.Value.obj(owner.object));
+                        }
+                    }
+                    timeout.event_loop_timer.state = if (stale) .cancelled else .fired;
+                    owner.timeout = null;
+                    owner.deadline_ns = 0;
+                    owner.native.timeout_handle = null;
+                    self.removeAbortSignalTimeoutOwnerLocked(owner);
+                    _ = refreshAbortSignalTimeoutRootLocked(owner);
                     break;
                 }
             }
-            self.abort_signal_timeout_lock.unlock();
-            const owner = selected orelse return;
-            const timeout = selected_timeout.?;
+            self.unlockAbortSignalTimeouts();
+            const timeout = selected_timeout orelse return;
 
-            // Scope both defers to this timer. Multiple due timers may be
-            // drained by one checkpoint, so their temporary roots and native
-            // records must not accumulate until the outer function returns.
             {
-                var root_mark: ?usize = null;
-                if (!stale) root_mark = try machine.pushTempRoot(value.Value.obj(owner.object));
                 defer if (root_mark) |mark| machine.restoreTempRoots(mark);
-
-                spinLockMutex(&self.abort_signal_timeout_lock);
-                if (owner.timeout != timeout) {
-                    self.abort_signal_timeout_lock.unlock();
-                    continue;
-                }
-                timeout.event_loop_timer.state = if (stale) .cancelled else .fired;
-                owner.timeout = null;
-                owner.deadline_ns = 0;
-                owner.native.timeout_handle = null;
-                self.removeAbortSignalTimeoutOwnerLocked(owner);
-                self.abort_signal_timeout_lock.unlock();
-
-                _ = refreshAbortSignalTimeoutRoot(owner);
                 defer self.gpa.destroy(timeout);
                 if (!stale) {
                     const reason = try machine.makeDOMException("TimeoutError", "The operation timed out.");
-                    const live_signal = machine.tempRoot(root_mark.?, value.Value.obj(owner.object)).asObj();
+                    const live_signal = if (root_mark) |mark|
+                        machine.tempRoot(mark, value.Value.obj(signal_obj.?)).asObj()
+                    else
+                        signal_obj.?;
                     try interp.signalAbort(machine, live_signal, reason);
                     // Each fired timeout is its own task. Finish the microtask
                     // checkpoint it created before selecting another due timer;
@@ -8071,10 +8382,7 @@ pub const Context = struct {
             if (machine.host_checkpoint_error) |err| return err;
             machine.serviceMutatorStopSafepoint();
             machine.serviceGcSafepoint();
-            machine.drainMicrotasks() catch |err| {
-                if (err == error.Throw) return;
-                return err;
-            };
+            try machine.drainMicrotasks();
             const next = self.earliestRefedTimerDeadline(owner) orelse return;
             const now = timerNowNs();
             if (next <= now) continue;
@@ -8116,6 +8424,8 @@ pub const Context = struct {
             self.realmLock();
             for (self.timers.items) |timer| {
                 if (timer.owner != owner) continue;
+                timer.cancelled = true;
+                if (timer.running) continue;
                 _ = self.removeTimerLocked(timer);
                 dead = timer;
                 break;
@@ -8149,6 +8459,7 @@ pub const Context = struct {
         owner.* = .{ .class_ref = class_ref, .object = object, .finish_fn = finish_fn };
         self.realmLock();
         defer self.realmUnlock();
+        gc_mod.barrierCell(object);
         try self.c_api_class_prototypes.append(self.gpa, owner);
     }
 
@@ -8335,6 +8646,7 @@ pub const Context = struct {
         );
         const handle = try self.gpa.create(ProtectedValueRecord);
         handle.* = .{ .owner = self, .value = protected };
+        gc_mod.barrierValue(protected);
         self.protected_values.appendAssumeCapacity(handle);
         return @ptrCast(handle);
     }
@@ -8405,7 +8717,7 @@ pub const Context = struct {
     /// or by destroying the Context. A released handle must never be reused.
     pub fn evaluateProtected(self: *Context, source: []const u8) HostError!*ProtectedValue {
         try self.checkHostAccess();
-        self.exception = null;
+        self.setException(null);
         const result = self.protectValue(Value.undef()) catch |err| {
             self.surfaceEscapedOutOfMemory(err);
             return err;
@@ -8415,7 +8727,7 @@ pub const Context = struct {
             if (self.terminationRequested()) return error.Terminated;
             return err;
         };
-        (try self.hostRecord(result)).value = completed;
+        self.setProtectedRecordValue(try self.hostRecord(result), completed);
         return result;
     }
 
@@ -8442,7 +8754,7 @@ pub const Context = struct {
 
     fn runHostOperation(self: *Context, operation: HostOperation) HostError!*ProtectedValue {
         try self.checkHostAccess();
-        self.exception = null;
+        self.setException(null);
         const output = self.protectValue(Value.undef()) catch |err| {
             self.surfaceEscapedOutOfMemory(err);
             return err;
@@ -8473,17 +8785,17 @@ pub const Context = struct {
             .call => |call| self.invokeHostValue(&machine, call),
         };
         const failed = if (completed) |result| failed: {
-            output_record.value = result;
+            self.setProtectedRecordValue(output_record, result);
             break :failed false;
         } else |err| failed: {
             self.surfaceEscapedOutOfMemory(err);
             if (self.terminationRequested()) return error.Terminated;
             if (err != error.Throw) return err;
-            self.exception = machine.exception;
+            self.setException(machine.exception);
             // An uncaught reserved OutOfMemoryError is the heap-limit failure
             // itself (see escapedHostError); it is not a completion to retain.
             if (self.escapedHostError(err) != error.Throw) return error.OutOfMemory;
-            output_record.value = machine.exception;
+            self.setProtectedRecordValue(output_record, machine.exception);
             break :failed true;
         };
         // Root the completion before the ordinary host checkpoint, which can
@@ -8491,7 +8803,7 @@ pub const Context = struct {
         // secondary checkpoint work exactly as evaluateWithThis does.
         if (operation == .call) machine.drainHostCheckpoint(false) catch |err| {
             if (!failed) {
-                if (err == error.Throw) self.exception = machine.exception;
+                if (err == error.Throw) self.setException(machine.exception);
                 if (self.terminationRequested()) return error.Terminated;
                 return self.escapedHostError(err);
             }
@@ -8499,7 +8811,7 @@ pub const Context = struct {
         self.collectRequestedGarbage();
         if (self.terminationRequested()) return error.Terminated;
         if (failed) {
-            self.exception = output_record.value;
+            self.setException(output_record.value);
             return error.Throw;
         }
         return output;
@@ -8610,6 +8922,11 @@ pub const Context = struct {
         return self.collectForAllocationFailure(gc_mod.currentInterpreter());
     }
 
+    fn releaseOomUnwindReserve(ctx: *anyopaque) void {
+        const self: *Context = @ptrCast(@alignCast(ctx));
+        if (self.budget_allocator) |ba| _ = ba.releaseCatchUnwindReserve();
+    }
+
     fn hasRunningJsThreads(self: *const Context) bool {
         const g = self.gil;
         if (g) |threading| threading.lockApi();
@@ -8638,7 +8955,10 @@ pub const Context = struct {
     }
 
     pub fn lockActiveInterpreters(self: *Context) void {
-        while (self.active_interp_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+        var spins: usize = 0;
+        while (self.active_interp_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) : (spins += 1) {
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+        }
         // The parallel tracer takes this lock before walking the interpreter
         // root registry. Registry growth must not collect back into the lock.
         gc_runtime.enterTraceSensitiveLock();
@@ -8723,18 +9043,22 @@ pub const Context = struct {
     }
     pub fn appendWasmOwned(self: *Context, owned: WasmOwned) std.mem.Allocator.Error!void {
         spinLockMutex(&self.wasm_registry_lock);
-        defer self.wasm_registry_lock.unlock();
+        gc_runtime.enterTraceSensitiveLock();
+        defer {
+            gc_runtime.leaveTraceSensitiveLock();
+            self.wasm_registry_lock.unlock();
+        }
         try self.wasm_registry.append(self.gpa, owned);
     }
     pub fn realmLock(self: *Context) void {
         if (self.parallel_js) {
             spinLockMutex(&self.realm_lock);
-            gc_runtime.enterTraceSensitiveLock();
         }
+        gc_runtime.enterTraceSensitiveLock();
     }
     pub fn realmUnlock(self: *Context) void {
+        gc_runtime.leaveTraceSensitiveLock();
         if (self.parallel_js) {
-            gc_runtime.leaveTraceSensitiveLock();
             self.realm_lock.unlock();
         }
     }
@@ -9530,6 +9854,7 @@ pub const Context = struct {
         const state = self.gc_state orelse return;
         state.quiescent_full_promoted_bytes = h.total_minor_promoted_bytes;
         state.quiescent_full_live_bytes = h.bytes_live;
+        if (self.budget_allocator) |ba| ba.rearmReservesIfHeadroom();
     }
 
     /// Collector scratch OOM deliberately leaves the heap unswept. Preserve
@@ -9591,8 +9916,26 @@ pub const Context = struct {
             full_collection = true;
         } else if (h.shouldCollectYoung() or self.hasYoungPayloadPressure()) {
             vm.trimActivationPoolFrames(self.vm_activation_pool);
-            const result = self.collectYoungAfterRootValidation(h);
-            if (result.status == .unsupported) h.collectYoung();
+            // Only attempt moving nursery compaction when all quiescent
+            // relocation safety preconditions hold; otherwise fall back to
+            // non-moving young collection (#131).
+            const can_move_quiescent = blk: {
+                if (self.gc_state) |state| {
+                    if (state.realms.owner != self or !state.realms.liveSiblingsAreQuiescent())
+                        break :blk false;
+                }
+                if (self.gc_scan_native_stack or self.gc_scan_parked_stacks) break :blk false;
+                self.lockActiveInterpreters();
+                const active_empty = self.active_interpreters.items.len == 0;
+                self.unlockActiveInterpreters();
+                break :blk active_empty;
+            };
+            if (can_move_quiescent) {
+                const result = self.collectYoungAfterRootValidation(h);
+                if (result.status == .unsupported) h.collectYoung();
+            } else {
+                h.collectYoung();
+            }
             if (self.markWorkCollectionAborted(h)) return;
             self.noteYoungPayload();
         } else {
@@ -9624,6 +9967,7 @@ pub const Context = struct {
 
     pub fn collectForAllocationFailure(self: *Context, machine: ?*interp.Interpreter) bool {
         if (self.gc_bootstrapping) return false;
+        if (gc_runtime.inTraceSensitiveLock()) return false;
         const h = self.gc orelse return false;
         if (!stack_scan.supported) return false;
         if (self.gc_par_collector.load(.acquire) != null) return false;
@@ -11018,7 +11362,7 @@ pub const Context = struct {
         if (acquired_gil) self.gil.?.acquire();
         defer if (acquired_gil) self.gil.?.release();
         self.assertOwnerThread();
-        self.exception = null;
+        self.setException(null);
         const gc_saved = gc_mod.setActiveContext(self);
         defer gc_mod.restoreActiveContext(gc_saved);
         const sa_saved = strcell.setActiveArena(self.arena());
@@ -11131,7 +11475,7 @@ pub const Context = struct {
             .code_type = .global,
         };
         machine.stack_trace_call_frame = &stack_trace_frame;
-        self.exception = null;
+        self.setException(null);
         // Top-level-script dynamic `import()`: when a module host is installed,
         // resolve specifiers relative to the script's referrer path.
         if (self.mod_host != null) {
@@ -11334,7 +11678,7 @@ pub const Context = struct {
             return machine.tempRoot(result_root_mark, result);
         } else |err| {
             self.collectRequestedGarbage();
-            if (err == error.Throw) self.exception = machine.tempRoot(result_root_mark, primary_exception);
+            if (err == error.Throw) self.setException(machine.tempRoot(result_root_mark, primary_exception));
             return self.escapedHostError(err);
         }
     }
@@ -11437,7 +11781,7 @@ pub const Context = struct {
         if (self.gil) |g| if (!self.parallel_js) g.acquire();
         defer if (self.gil) |g| if (!self.parallel_js) g.release();
         self.assertOwnerThread();
-        self.exception = null;
+        self.setException(null);
         const gc_saved = gc_mod.setActiveContext(self);
         defer gc_mod.restoreActiveContext(gc_saved);
         const sa_saved = strcell.setActiveArena(self.arena());
@@ -11494,7 +11838,7 @@ pub const Context = struct {
             checkpoint_error = err;
         };
         outcome catch |err| {
-            if (err == error.Throw) self.exception = machine.tempRoot(completion_root, primary_exception);
+            if (err == error.Throw) self.setException(machine.tempRoot(completion_root, primary_exception));
             return self.escapedHostError(err);
         };
         if (checkpoint_error) |err| {
@@ -11559,7 +11903,7 @@ pub const Context = struct {
             try machine.makeError("RangeError", "Maximum call stack size exceeded.")
         else
             try machine.makeError("SyntaxError", "Cannot load or evaluate module");
-        self.exception = null;
+        self.setException(null);
         machine.exception = Value.undef();
         return Value.obj(try promise.newRejectedPromise(machine, reason));
     }
@@ -11582,7 +11926,7 @@ pub const Context = struct {
         self.collectQuiescentGarbage();
         self.collectRequestedGarbage();
         self.installPrivateModuleLoader();
-        self.exception = null;
+        self.setException(null);
 
         var machine = self.interpreter();
         try self.pushActiveInterpreter(&machine);
@@ -11597,7 +11941,7 @@ pub const Context = struct {
         const host = self.mod_host.?;
         const source = host.load(host.ctx, referrer, specifier, &path) orelse {
             machine.throwError("TypeError", "Cannot resolve module specifier") catch {};
-            self.exception = machine.exception;
+            self.setException(machine.exception);
             return self.rejectedModuleLoaderPromise(&machine, error.Throw);
         };
         const root = self.loadModule(path, source, host, &self.module_registry) catch |err|
@@ -11967,14 +12311,14 @@ pub const Context = struct {
     fn moduleError(self: *Context, msg: []const u8) RunError {
         var machine = self.interpreter();
         machine.throwError("SyntaxError", msg) catch {};
-        self.exception = machine.exception; // surface to the caller (load/link run outside evalModule)
+        self.setException(machine.exception); // surface to the caller (load/link run outside evalModule)
         return error.Throw;
     }
 
     fn moduleTypeError(self: *Context, msg: []const u8) RunError {
         var machine = self.interpreter();
         machine.throwError("TypeError", msg) catch {};
-        self.exception = machine.exception;
+        self.setException(machine.exception);
         return error.Throw;
     }
 
@@ -12176,7 +12520,7 @@ pub const Context = struct {
             // compiler can recurse (#937). Linking runs outside evalModule, so
             // surface the reason on the context the way moduleError does;
             // otherwise loaders and import() report a SyntaxError instead.
-            if (err == error.Throw) self.exception = machine.exception;
+            if (err == error.Throw) self.setException(machine.exception);
             return err;
         };
     }
@@ -12215,7 +12559,7 @@ pub const Context = struct {
         if (m.evaluated) {
             if (m.eval_error) |err| {
                 machine.exception = err;
-                self.exception = err;
+                self.setException(err);
                 return error.Throw;
             }
             return;
@@ -12233,7 +12577,7 @@ pub const Context = struct {
     fn finishModuleError(self: *Context, machine: *interp.Interpreter, m: *Module, err: interp.EvalError) interp.EvalError {
         if (err == error.Throw) {
             m.eval_error = machine.exception;
-            self.exception = machine.exception;
+            self.setException(machine.exception);
             m.evaluated = true;
             self.rejectModuleNamespaceWaiters(machine, m, machine.exception) catch {};
             if (m.completion_promise) |p| promise.reject(machine, p, machine.exception) catch {};
@@ -12331,7 +12675,7 @@ pub const Context = struct {
         if (dep.evaluated) {
             if (dep.eval_error) |err| {
                 machine.exception = err;
-                self.exception = err;
+                self.setException(err);
                 return error.Throw;
             }
             return true;
@@ -12474,7 +12818,7 @@ pub const Context = struct {
         if (rejected) {
             machine.exception = value_arg;
             m.eval_error = value_arg;
-            self.exception = value_arg;
+            self.setException(value_arg);
             m.evaluated = true;
             try self.rejectModuleNamespaceWaiters(machine, m, value_arg);
             if (m.completion_promise) |p| try promise.reject(machine, p, value_arg);
@@ -12505,7 +12849,7 @@ pub const Context = struct {
         while (!m.evaluated and rounds < 10_000) : (rounds += 1) {
             if (m.eval_error) |err| {
                 machine.exception = err;
-                self.exception = err;
+                self.setException(err);
                 return error.Throw;
             }
             const before = self.microtaskPendingLen(machine);
@@ -44167,7 +44511,7 @@ test "enable_gc concurrent finish drains post-sweep slab maintenance once" {
     try std.testing.expectEqual(@as(usize, 1), backing.bucket_chunks[idx].items.len);
 
     const empty_chunks = GcCellBacking.reusable_tail_chunks + 2;
-    for (0..empty_chunks) |_| try std.testing.expect(backing.addChunk(idx));
+    for (0..empty_chunks) |_| try std.testing.expect(backing.addChunk(idx, 1));
     try std.testing.expectEqual(empty_chunks + 1, backing.bucket_chunks[idx].items.len);
 
     // Reproduce the production begin/finish boundary without a marker thread:

@@ -234,6 +234,11 @@ pub fn verify(program: *const ir.Program) Error!void {
                 if (!producer) return error.InvalidOperation;
                 managed[operation.destination] = true;
             },
+            .runtime_result => {
+                // `operation.lhs` is a 0..3 runtime result ordinal, not a scratch-slot operand (#185).
+                if (operation.lhs >= 4) return error.InvalidOperation;
+                managed[operation.destination] = true;
+            },
             .runtime_operation => {
                 if (operation.immediate >= descriptor_count) return error.InvalidOperation;
                 const descriptor = program.native_operations[operation.immediate];

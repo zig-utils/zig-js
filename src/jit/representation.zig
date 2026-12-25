@@ -65,6 +65,9 @@ pub const ConversionKind = enum(u8) {
     unbox_int32_guarded = 8,
     unbox_boolean_guarded = 9,
     unbox_uint32_guarded = 10,
+    bool_to_float64 = 11,
+    int32_to_uint32_guarded = 12,
+    uint32_to_int32_guarded = 13,
 };
 
 pub const ValueEntry = struct {
@@ -245,11 +248,18 @@ pub fn conversionBetween(from: Representation, to: Representation) ConversionKin
         .float64 => switch (from) {
             .int32 => .int32_to_float64,
             .uint32 => .uint32_to_float64,
+            .boolean => .bool_to_float64,
             .boxed_managed, .boxed_primitive => .unbox_float64_guarded,
-            else => .unbox_float64_guarded,
+            .float64 => .none,
         },
-        .int32 => .unbox_int32_guarded,
-        .uint32 => .unbox_uint32_guarded,
+        .int32 => switch (from) {
+            .uint32 => .uint32_to_int32_guarded,
+            else => .unbox_int32_guarded,
+        },
+        .uint32 => switch (from) {
+            .int32 => .int32_to_uint32_guarded,
+            else => .unbox_uint32_guarded,
+        },
         .boolean => .unbox_boolean_guarded,
         .boxed_managed, .boxed_primitive => switch (from) {
             .int32 => .box_int32,
@@ -634,7 +644,7 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
                 });
                 switch (conv) {
                     .box_int32, .box_uint32, .box_float64, .box_boolean => stats.boxing_boundaries += 1,
-                    .unbox_float64_guarded, .unbox_int32_guarded, .unbox_uint32_guarded, .unbox_boolean_guarded => stats.guarded_unbox_boundaries += 1,
+                    .unbox_float64_guarded, .unbox_int32_guarded, .unbox_uint32_guarded, .unbox_boolean_guarded, .int32_to_uint32_guarded, .uint32_to_int32_guarded => stats.guarded_unbox_boundaries += 1,
                     else => {},
                 }
             }
@@ -666,7 +676,7 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
                 });
                 switch (conv) {
                     .box_int32, .box_uint32, .box_float64, .box_boolean => stats.boxing_boundaries += 1,
-                    .unbox_float64_guarded, .unbox_int32_guarded, .unbox_uint32_guarded, .unbox_boolean_guarded => stats.guarded_unbox_boundaries += 1,
+                    .unbox_float64_guarded, .unbox_int32_guarded, .unbox_uint32_guarded, .unbox_boolean_guarded, .int32_to_uint32_guarded, .uint32_to_int32_guarded => stats.guarded_unbox_boundaries += 1,
                     else => {},
                 }
             }

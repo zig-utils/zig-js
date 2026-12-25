@@ -98,6 +98,8 @@ pub const Writer = struct {
     bytes_written: u64 = @sizeOf(FileHeader),
     closed: bool = false,
     failed: bool = false,
+    /// Retained perf discovery mmap, unmapped on `deinit()` (#201).
+    marker: ?[]align(std.heap.page_size_min) u8 = null,
 
     pub const InitError = std.Io.File.OpenError || std.Io.File.Writer.Error ||
         std.posix.MMapError || error{ UnsupportedTarget, UnsupportedArchitecture };
@@ -130,7 +132,7 @@ pub const Writer = struct {
         try file.writeStreamingAll(io, std.mem.asBytes(&header));
 
         // perf discovers jitdump streams through this executable file mapping.
-        // The mapping is only a notification vehicle and is never accessed.
+        // Retain it until `deinit()` so perf can correlate events over the writer's lifetime (#201).
         const marker = try std.posix.mmap(
             null,
             std.heap.page_size_min,
@@ -139,9 +141,8 @@ pub const Writer = struct {
             file.handle,
             0,
         );
-        std.posix.munmap(marker);
 
-        return .{ .io = io, .file = file, .pid = pid };
+        return .{ .io = io, .file = file, .pid = pid, .marker = marker };
     }
 
     pub fn publisher(self: *Writer) observability.Publisher {
@@ -172,6 +173,12 @@ pub const Writer = struct {
         defer self.lock.unlock();
         std.debug.assert(!self.closed);
         self.closed = true;
+        defer {
+            if (self.marker) |m| {
+                std.posix.munmap(m);
+                self.marker = null;
+            }
+        }
         if (!self.failed) {
             const close_record: RecordHeader = .{
                 .kind = .code_close,
@@ -269,12 +276,25 @@ fn appendArtifactRecordsForArch(
         return error.NativeCodePublicationFailed;
     var counts = RecordCounts{};
 
-    // Emit JIT_CODE_UNWINDING_INFO ahead of JIT_CODE_LOAD per perf jitdump spec (#485 / #501 / #1174).
-    // Use absolute FDE pointer encoding (`DW_EH_PE_absptr`) because the buffer
-    // is serialized to disk and freed rather than left mapped at its heap address.
+    // Emit JIT_CODE_UNWINDING_INFO ahead of JIT_CODE_LOAD per perf jitdump spec (#485 / #501 / #1174 / #201).
+    // Prepend a 12-byte `.eh_frame_hdr` (version=1, eh_frame_ptr_enc=pcrel|sdata4,
+    // fde_count_enc=udata4, table_enc=omit) before the zero-terminated `.eh_frame`,
+    // and set `mapped_size = 0` because the unwind payload is serialized inline rather than mapped.
     if (try observability.buildEhFrameForArchWithEncoding(allocator, arch, artifact, .absptr)) |eh| {
         defer allocator.free(eh.bytes);
-        const total_size = std.math.add(usize, @sizeOf(CodeUnwindingInfo), eh.bytes.len) catch
+        var eh_frame_hdr: [12]u8 = .{
+            1, // version
+            0x1b, // DW_EH_PE_pcrel | DW_EH_PE_sdata4
+            0x03, // DW_EH_PE_udata4
+            0xff, // DW_EH_PE_omit (no binary search table)
+            0, 0, 0, 0, // eh_frame_ptr relative to &eh_frame_hdr[4] (= +8)
+            0, 0, 0, 0, // fde_count (= 1)
+        };
+        std.mem.writeInt(i32, eh_frame_hdr[4..8], 8, .little);
+        std.mem.writeInt(u32, eh_frame_hdr[8..12], 1, .little);
+        const unwinding_size = std.math.add(usize, eh_frame_hdr.len, eh.bytes.len) catch
+            return error.NativeUnwindInfoTooLarge;
+        const total_size = std.math.add(usize, @sizeOf(CodeUnwindingInfo), unwinding_size) catch
             return error.NativeUnwindInfoTooLarge;
         const unwind_rec: CodeUnwindingInfo = .{
             .header = .{
@@ -282,11 +302,12 @@ fn appendArtifactRecordsForArch(
                 .total_size = std.math.cast(u32, total_size) orelse return error.NativeUnwindInfoTooLarge,
                 .timestamp = record_timestamp,
             },
-            .unwinding_size = eh.bytes.len,
-            .eh_frame_hdr_size = 0,
-            .mapped_size = eh.bytes.len,
+            .unwinding_size = unwinding_size,
+            .eh_frame_hdr_size = eh_frame_hdr.len,
+            .mapped_size = 0,
         };
         try output.appendSlice(allocator, std.mem.asBytes(&unwind_rec));
+        try output.appendSlice(allocator, &eh_frame_hdr);
         try output.appendSlice(allocator, eh.bytes);
         counts.unwinds = 1;
     }
@@ -662,7 +683,9 @@ test "perf jitdump emits JIT_CODE_UNWINDING_INFO ahead of JIT_CODE_LOAD for AArc
     try std.testing.expectEqual(@as(u64, 1), x64_counts.loads);
     const uw2: *align(1) const CodeUnwindingInfo = @ptrCast(&bytes.items[0]);
     try std.testing.expectEqual(RecordKind.code_unwinding_info, uw2.header.kind);
-    try std.testing.expectEqual(@as(u8, 0x10), bytes.items[@sizeOf(CodeUnwindingInfo) + 14]); // RIP column 16
+    try std.testing.expectEqual(@as(u64, 0), uw2.mapped_size);
+    try std.testing.expectEqual(@as(u64, 12), uw2.eh_frame_hdr_size);
+    try std.testing.expectEqual(@as(u8, 0x10), bytes.items[@sizeOf(CodeUnwindingInfo) + @as(usize, @intCast(uw2.eh_frame_hdr_size)) + 14]); // RIP column 16
     const ld2: *align(1) const CodeLoad = @ptrCast(&bytes.items[uw2.header.total_size]);
     try std.testing.expectEqual(RecordKind.code_load, ld2.header.kind);
     try std.testing.expectEqual(bytes.items.len, uw2.header.total_size + ld2.header.total_size);

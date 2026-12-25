@@ -190,19 +190,23 @@ const BoundedArena = struct {
         const self: *BoundedArena = @ptrCast(@alignCast(raw));
         if (self.tail(memory)) |block| {
             const offset = @intFromPtr(memory.ptr) - (@intFromPtr(block) + @sizeOf(Block));
-            block.used -= memory.len;
-            self.used -= memory.len;
-            // Reclaim emptied dedicated oversized blocks (linked directly at
-            // `head.next`) so repeated oversized alloc/free cycles never leak
-            // unreachable empty blocks against a bounded quota.
+            // Dedicated oversized blocks (linked directly at `head.next`) hold
+            // exactly one allocation, possibly preceded by alignment padding.
+            // Rewind both the allocation and its leading padding so over-aligned
+            // oversized blocks are reclaimed cleanly instead of leaking (#162).
             if (self.head) |head| {
-                if (block != head and head.next == block and offset == 0 and block.used == 0) {
+                if (block != head and head.next == block and offset + memory.len == block.used) {
+                    self.used -= block.used;
+                    block.used = 0;
                     head.next = block.next;
                     self.capacity -= block.size - @sizeOf(Block);
                     self.last_block = head;
                     self.child.rawFree(@as([*]u8, @ptrCast(block))[0..block.size], .of(Block), ret_addr);
+                    return;
                 }
             }
+            block.used -= memory.len;
+            self.used -= memory.len;
         }
     }
 

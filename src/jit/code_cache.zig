@@ -442,19 +442,15 @@ pub const CodeCache = struct {
         errdefer if (sym_rec) |rec| rec.destroy(self.allocator, self.config.observability);
 
         var total_meta_bytes = metadata_bytes;
+        // Build SymbolRecord before lock, but defer external publisher & registry
+        // registration until admission commits so a rejected insert never
+        // publishes a phantom symbol (#195).
         if (descriptor) |desc| {
             const binding = self.config.observability;
             if (binding.registry != null or binding.publisher != null) {
                 const rec = try SymbolRecord.create(self.allocator, id, kind, memory.executableBytes(), desc);
                 sym_rec = rec;
                 total_meta_bytes +|= rec.owned_bytes;
-                if (binding.publisher) |pub_iface| {
-                    rec.publication = try pub_iface.publish(self.allocator, rec.node.artifact);
-                }
-                if (binding.registry) |reg| {
-                    reg.register(&rec.node);
-                    rec.registered_in_registry = true;
-                }
             }
         }
 
@@ -482,16 +478,17 @@ pub const CodeCache = struct {
                 const target_total = @min(low_water_bytes, self.config.max_code_bytes - code_bytes);
                 const target_live = target_total -| self.retired_code_bytes;
                 const target_entries = self.config.max_entries - 1;
-                _ = self.evictLocked(target_live, target_entries, false, &destroy_head);
+                // Never evict pinned entries for byte-budget reclamation (they free 0 bytes, #195).
+                _ = self.evictLocked(target_live, target_entries, false, false, &destroy_head);
                 _ = self.reclaimRetiredLocked(&destroy_head);
             }
             // If soft eviction (respecting `min_age_epochs`) could not bring us
-            // within the hard ceiling, perform a forced pass over young entries.
+            // within the hard ceiling, perform a forced pass over young unpinned entries.
             if ((self.live_code_bytes +| self.retired_code_bytes) +| code_bytes > self.config.max_code_bytes or
                 self.live.items.len >= self.config.max_entries)
             {
                 const hard_live_target = (self.config.max_code_bytes - code_bytes) -| self.retired_code_bytes;
-                _ = self.evictLocked(hard_live_target, self.config.max_entries - 1, true, &destroy_head);
+                _ = self.evictLocked(hard_live_target, self.config.max_entries - 1, true, false, &destroy_head);
                 _ = self.reclaimRetiredLocked(&destroy_head);
             }
             if ((self.live_code_bytes +| self.retired_code_bytes) +| code_bytes > self.config.max_code_bytes or
@@ -502,6 +499,18 @@ pub const CodeCache = struct {
 
             try self.live.ensureUnusedCapacity(self.allocator, 1);
             try self.id_to_index.ensureUnusedCapacity(self.allocator, 1);
+
+            // Admission succeeded: publish observability metadata before installing entry (#195).
+            if (sym_rec) |rec| {
+                const binding = self.config.observability;
+                if (binding.publisher) |pub_iface| {
+                    rec.publication = try pub_iface.publish(self.allocator, rec.node.artifact);
+                }
+                if (binding.registry) |reg| {
+                    reg.register(&rec.node);
+                    rec.registered_in_registry = true;
+                }
+            }
 
             const now_tick = self.tick;
             self.tick += 1;
@@ -576,7 +585,7 @@ pub const CodeCache = struct {
             defer self.lock.unlock();
             self.epoch += 1;
             _ = self.reclaimRetiredLocked(&destroy_head);
-            report = self.evictLocked(target_code_bytes, self.config.max_entries, force_young, &destroy_head);
+            report = self.evictLocked(target_code_bytes, self.config.max_entries, force_young, true, &destroy_head);
             empty_after = (self.live.items.len == 0 and self.retired_entries == 0);
         }
         self.destroyChain(destroy_head);
@@ -662,6 +671,7 @@ pub const CodeCache = struct {
         target_code_bytes: usize,
         target_entries: usize,
         force_young: bool,
+        allow_pinned: bool,
         destroy_head: *?*Entry,
     ) EvictionReport {
         var report = EvictionReport{};
@@ -678,6 +688,7 @@ pub const CodeCache = struct {
                     continue;
                 }
                 const pinned = entry.active_readers.load(.acquire) != 0;
+                if (pinned and !allow_pinned) continue;
                 const t = entry.last_used_tick.load(.acquire);
                 // Prefer unpinned cold entries over pinned ones; break ties by LRU tick.
                 if (victim_idx == null or

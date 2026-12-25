@@ -1,11 +1,11 @@
 {
   "generated_at": "2026-08-20",
   "inputs": {
-    ".github/workflows/ci.yml": "ef9fc55304f4aa0f21cfb270efa775dcfc85a295085fbabac014eb06ad29d284",
+    ".github/workflows/ci.yml": "82da88cfed6453912cdc945d750e56b34807fbbb90ce6934a315c37806617bae",
     "docs/.data/benchmark-comparison-2026-07-29-precise-nursery.md": "b57fda6a0d69537a7fb8d4f6398654990a636a6e91ce08bfb39bab693f7a52ef",
     "docs/.data/benchmark-comparison-2026-07-29-precise-nursery.tsv": "2cb69ec0559748664ae78cf9035a5882c874a4711ed13f00cb7e09da2f2e1547",
     "docs/.data/optimizer-release-inventory.json": "8f08ef2d89508d288539066cd1b8a88414cf38cb6ed75ff233cdaf92a140e5ae",
-    "src/jit/executable_memory.zig": "eeafb303b6d3cd7281dc9f127bd4068d9bb82abbd9bfe4caa4d430a40706376e"
+    "src/jit/executable_memory.zig": "cd46785f0de5a82a46f083fd3f287f8137d7e21601f1badad01a1069bc79dc2b"
   },
   "kind": "zig_js_platform_release_matrix",
   "platforms": [

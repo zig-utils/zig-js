@@ -142,6 +142,7 @@ pub const Frame = struct {
     /// per minor cycle marks its slots and records whether this frame's chain
     /// still reaches a cell that stays young, for the closures that skip it.
     gc_minor_trace_epoch: u64 = 0,
+    gc_relocate_epoch: u64 = 0,
     /// Set once a collector has traced a Function whose captured chain
     /// includes this frame. Old Function cells are not rescanned by minor
     /// collections, so only a flagged frame can be reachable from one; its
@@ -464,7 +465,10 @@ fn restoreHandlerEnvironment(vm: *Interpreter, gen: ?*Generator, exec: *Exec, ha
 }
 
 fn restoreSuspendedGeneratorHandlerEnvironment(generator: *Generator, handler: Handler) void {
-    if (handler.environment) |environment| generator.env = environment;
+    if (handler.environment) |environment| {
+        generator.env = environment;
+        gc_mod.barrierCellFrom(generator, environment);
+    }
     generator.exec.environment_depth = handler.environment_depth;
     generator.exec.class_strict_depth = handler.class_strict_depth;
     generator.private_map = handler.private_map;
@@ -495,7 +499,10 @@ fn unwindEnvironmentToDepth(vm: *Interpreter, gen: ?*Generator, exec: *Exec, tar
         vm.env = parent;
         exec.environment_depth -= 1;
     }
-    if (gen) |activation| activation.env = vm.env;
+    if (gen) |activation| {
+        activation.env = vm.env;
+        gc_mod.barrierCellFrom(activation, vm.env);
+    }
 }
 
 /// A finally block's completion kind (the `kind` half of the record left on the
@@ -2815,7 +2822,7 @@ fn nativeArrayPushGrow(frame: *jit.NativeFrame, operation_id: u32) callconv(.c) 
         frame,
         vm,
         operation_id,
-        result orelse return @backingInt(jit.NativeOperationStatus.host_trap),
+        result orelse return @backingInt(jit.NativeOperationStatus.fallback),
     );
 }
 
@@ -2998,8 +3005,7 @@ fn nativePrepareClassPrivateEnvironment(vm: *Interpreter, exec: *Exec, template:
     else
         null;
     vm.env.class_outer_private_map = outer_private_map;
-    vm.env.class_outer_code_owner = rooted_outer_owner;
-    if (rooted_outer_owner) |o| gc_mod.barrierCellFrom(vm.env, o);
+    vm.env.setClassOuterCodeOwner(rooted_outer_owner);
     vm.env.class_private_environment_active = true;
     vm.env.class_owns_code_arena = prepared.code_owner != null;
     vm.call_state.current_private_map = prepared.map;
@@ -3133,6 +3139,9 @@ fn nativeLoadVar(vm: *Interpreter, name: []const u8) EvalError!Value {
 
 fn publishNativeGlobalBinding(cache: *jit.NativeGlobalBindingCache, vm: *Interpreter, name: []const u8) void {
     if (bc.ic_seqlock_enabled.load(.monotonic) or cache.environment_token.load(.acquire) != 0) return;
+    // Capture `binding_cache_epoch` BEFORE resolving so any concurrent/later
+    // global `let`/`const`/`class` lexical definition invalidates the cache (#175).
+    const epoch = interp.binding_cache_epoch.load(.acquire);
     const resolved = resolveQuickGlobalBinding(vm, name, false) orelse return;
     const object_cache = switch (resolved) {
         .object => |candidate| candidate,
@@ -3145,7 +3154,7 @@ fn publishNativeGlobalBinding(cache: *jit.NativeGlobalBindingCache, vm: *Interpr
     const slot: usize = @intCast(object_cache.slot);
     if (slot >= object_cache.object.slotsItems().len or object_cache.object.slotsState() == null) return;
     const byte_offset = std.math.mul(u64, object_cache.slot, @sizeOf(Value)) catch return;
-    _ = cache.publish(@intFromPtr(object_cache.env), @intFromPtr(object_cache.shape), byte_offset);
+    _ = cache.publish(@intFromPtr(object_cache.env), @intFromPtr(object_cache.shape), byte_offset, epoch);
 }
 
 fn nativeGetProperty(
@@ -3178,7 +3187,8 @@ fn nativeGetPropertyAtSite(
         if (parallel) object.lockProperties();
         defer if (parallel) object.unlockProperties();
         if (!object.is_array and !object.is_arguments and !object.is_symbol and !object.is_bigint and
-            object.proxyHandler() == null and !object.proxy_revoked and object.accessorsMap() == null)
+            object.proxyHandler() == null and !object.proxy_revoked and object.accessorsMap() == null and
+            object.cApiObjectOwner() == null and object.moduleNs() == null)
         {
             if (nativePropertyCacheSlot(cache, object)) |slot| {
                 if (builtin.is_test) _ = optimizer_native_property_read_cache_hits.fetchAdd(1, .monotonic);
@@ -7840,6 +7850,7 @@ fn tryRunManagedNativeWithProfileContext(
         .steps_until_budget = if (vm.steps <= vm.step_budget) vm.step_budget - vm.steps else 0,
         .invalidation_generation = native.invalidation_generation,
         .expected_invalidation_generation = native.expected_invalidation_generation,
+        .binding_cache_epoch = @ptrCast(&interp.binding_cache_epoch),
     };
     const status = runNativeWithPublishedRoots(vm, native, &native_frame);
     const recovery_started_ns = switch (status) {
@@ -7939,6 +7950,7 @@ fn tryRunOsrNative(
         .steps_until_budget = if (vm.steps <= vm.step_budget) vm.step_budget - vm.steps else 0,
         .invalidation_generation = native.invalidation_generation,
         .expected_invalidation_generation = native.expected_invalidation_generation,
+        .binding_cache_epoch = @ptrCast(&interp.binding_cache_epoch),
     };
     vm.recordExecutionTier(.optimizer_osr_entries);
     const status = runNativeWithPublishedRoots(vm, native, &native_frame);
@@ -7999,6 +8011,7 @@ fn tryRunUnmanagedNative(vm: *Interpreter, native: *const jit.CompiledCode, slot
         .scratch = scratch[0..].ptr,
         .invalidation_generation = native.invalidation_generation,
         .expected_invalidation_generation = native.expected_invalidation_generation,
+        .binding_cache_epoch = @ptrCast(&interp.binding_cache_epoch),
     };
     vm.recordExecutionTier(if (native.kind == .optimizer) .optimizer_entries else .baseline_entries);
     return switch (native.run(&native_frame)) {
@@ -9238,19 +9251,41 @@ fn executeEnvironmentBinding(
         .copy_annex_b => if (exec.annex_b_enabled[inst.a]) try vm.copyAnnexBEnvironmentBinding(chunk.environment_declarations.annex_b[inst.a].name),
         .resolve_binding_ref => {
             const plan = chunk.binding_reference_plans.items[inst.a];
+            const name = chunk.names.items[plan.name_index];
             const limit: ?u32 = if (plan.environment_depth == bc.delete_name_full_environment_depth) null else plan.environment_depth;
-            var reference = try vm.captureBindingReference(chunk.names.items[plan.name_index], limit);
+            var reference = try vm.captureBindingReference(name, limit);
             const may_adopt = switch (reference) {
                 .static, .global_object, .unresolvable => true,
                 else => false,
             };
             if (may_adopt) if (plan.direct_eval_frame_depth) |depth| {
-                var target = exec.frame orelse return vm.throwError("InternalError", "dynamic parameter reference has no frame");
-                var remaining = depth;
-                while (remaining > 0) : (remaining -= 1) target = target.parent orelse return vm.throwError("InternalError", "dynamic parameter defining frame is unavailable");
-                if (target.direct_eval_environment.load(.acquire)) |environment| if (environment.hasOwnBinding(chunk.names.items[plan.name_index])) {
-                    reference = .{ .environment = environment };
+                const max_upval_depth: ?u32 = switch (plan.fallback.op) {
+                    .load_upval,
+                    .load_upval_mapped,
+                    .load_upval_lexical,
+                    .store_upval,
+                    .store_upval_mapped,
+                    .store_upval_lexical,
+                    => plan.fallback.a,
+                    else => null,
                 };
+                var target = exec.frame orelse return vm.throwError("InternalError", "dynamic parameter reference has no frame");
+                var cur_depth: u32 = 0;
+                while (cur_depth < depth) : (cur_depth += 1) {
+                    target = target.parent orelse return vm.throwError("InternalError", "dynamic parameter defining frame is unavailable");
+                }
+                // Walk enclosing frames from `depth` outward (stopping before
+                // the static upvalue's own defining frame if one exists) so
+                // nested sloppy functions with direct eval see outer eval vars.
+                while (true) {
+                    if (max_upval_depth) |stop_depth| if (cur_depth >= stop_depth) break;
+                    if (target.direct_eval_environment.load(.acquire)) |environment| if (environment.hasOwnBinding(name)) {
+                        reference = .{ .environment = environment };
+                        break;
+                    };
+                    target = target.parent orelse break;
+                    cur_depth += 1;
+                }
             };
             exec.binding_references[inst.a] = reference;
         },
@@ -10003,8 +10038,12 @@ fn runChunk(
                 exec.parameter_rest_arguments = null;
             },
             .init_prop => {
-                const v = stack.pop().?;
-                const obj = stack.items[stack.items.len - 1]; // leave object on stack
+                // Keep both object and property value rooted on the operand
+                // stack across allocations/moving GC, popping only after init.
+                const val_idx = stack.items.len - 1;
+                const obj_idx = stack.items.len - 2;
+                const v = stack.items[val_idx];
+                const obj = stack.items[obj_idx];
                 // Object-literal property init is CreateDataPropertyOrThrow — a
                 // direct own data property, NOT [[Set]] (so an own `__proto__`
                 // shorthand/method/computed key does not trip the prototype setter).
@@ -10018,16 +10057,19 @@ fn runChunk(
                 const cache = chunk.icAt(ip - 1);
                 if (cache) |ic| if (ic.lookupLiteralTransitionMode(base_shape, parallel_sync)) |transition| {
                     if (try object.applyLiteralTransition(vm.arena, vm.root_shape, transition.shape, transition.slot, v, parallel_sync)) {
+                        stack.shrinkRetainingCapacity(val_idx);
                         if (builtin.is_test) _ = quick_literal_transition_hits.fetchAdd(1, .monotonic);
                         inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
                         continue :sw inst.op;
                     }
                 };
-                try vm.defineLiteralDataProp(object, key, v);
-                if (cache) |ic| if (object.shape) |child| {
+                try vm.defineLiteralDataProp(stack.items[obj_idx].asObj(), key, stack.items[val_idx]);
+                const live_obj = stack.items[obj_idx].asObj();
+                if (cache) |ic| if (live_obj.shape) |child| {
                     if (child.parent == base_shape and child.name != null and std.mem.eql(u8, child.name.?, key))
                         ic.recordMode(child, child.slot, parallel_sync);
                 };
+                stack.shrinkRetainingCapacity(val_idx);
                 inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
@@ -10044,12 +10086,13 @@ fn runChunk(
                 }
             },
             .init_prop_computed => {
-                // The key was already ToPropertyKey'd by `to_property_key` (emitted
-                // before the value), so it sits below the value on the stack.
-                const v = stack.pop().?;
-                const key = stack.pop().?;
-                const obj = stack.items[stack.items.len - 1]; // leave object on stack
+                // Keep [obj, key, v] rooted on the stack across property init.
+                const base = stack.items.len - 2;
+                const obj = stack.items[base - 1];
+                const key = stack.items[base];
+                const v = stack.items[base + 1];
                 _ = try nativeInitComputedProperty(vm, obj, key, v, inst.a & bc.literal_function_method != 0, inst.a & bc.literal_function_anonymous != 0);
+                stack.shrinkRetainingCapacity(base);
             },
             .object_rest => {
                 const excluded_count: usize = inst.a;
@@ -10060,20 +10103,26 @@ fn runChunk(
                 try stack.append(stack_alloc, result);
             },
             .init_spread => {
-                const src = stack.pop().?;
-                const obj = stack.items[stack.items.len - 1]; // leave object on stack
+                const src_idx = stack.items.len - 1;
+                const obj = stack.items[src_idx - 1];
+                const src = stack.items[src_idx];
                 try vm.spreadDataProps(obj, src);
+                stack.shrinkRetainingCapacity(src_idx);
             },
             .init_getter, .init_setter => {
-                const fn_val = stack.pop().?;
-                const key = stack.pop().?;
-                const obj = stack.items[stack.items.len - 1]; // leave object on stack
+                const base = stack.items.len - 2;
+                const obj = stack.items[base - 1];
+                const key = stack.items[base];
+                const fn_val = stack.items[base + 1];
                 try vm.vmInitAccessor(obj, key, fn_val, inst.op == .init_getter);
+                stack.shrinkRetainingCapacity(base);
             },
             .array_append => {
-                const v = stack.pop().?;
-                const arr = stack.items[stack.items.len - 1];
+                const val_idx = stack.items.len - 1;
+                const arr = stack.items[val_idx - 1];
+                const v = stack.items[val_idx];
                 try arr.asObj().appendElement(vm.arena, v);
+                stack.shrinkRetainingCapacity(val_idx);
             },
             .array_append_hole => {
                 // An array-literal elision: a slot that reads as absent (skipped by
@@ -10202,7 +10251,10 @@ fn runChunk(
                 vm.initEnvironment(benv, vm.env, false);
                 benv.is_catch_param = inst.a & bc.block_environment_simple_catch != 0;
                 vm.env = benv;
-                if (gen) |g| g.env = benv;
+                if (gen) |g| {
+                    g.env = benv;
+                    gc_mod.barrierCellFrom(g, benv);
+                }
                 exec.environment_depth += 1;
                 if (inst.a & bc.block_environment_class != 0) {
                     exec.class_strict_depth += 1;
@@ -10223,7 +10275,10 @@ fn runChunk(
                     }
                 }
                 vm.env = vm.env.parent.?;
-                if (gen) |g| g.env = vm.env;
+                if (gen) |g| {
+                    g.env = vm.env;
+                    gc_mod.barrierCellFrom(g, vm.env);
+                }
                 exec.environment_depth -= 1;
                 if (inst.a & bc.block_environment_class != 0) {
                     if (exec.class_strict_depth == 0) {
@@ -10280,8 +10335,7 @@ fn runChunk(
                 const kind_index = stack.items.len - 1;
                 if (kind == .throw) {
                     const thrown = stack.items[kind_index - 1];
-                    vm.env.dispose_pending = thrown;
-                    gc_mod.barrierValueFrom(vm.env, thrown);
+                    vm.env.setDisposePending(thrown);
                     stack.items[kind_index - 1] = Value.undef();
                     stack.items[kind_index] = Value.num(@floatFromInt(@backingInt(Completion.normal)));
                 }
@@ -10304,19 +10358,26 @@ fn runChunk(
                         else => vm.tempRoot(err_root, this_err),
                     };
                 } else vm.tempRoot(err_root, this_err);
-                vm.env.dispose_pending = chained;
-                gc_mod.barrierValueFrom(vm.env, chained);
+                vm.env.setDisposePending(chained);
             },
             .enter_with => {
                 // `with (obj)`: push an object Environment Record. ToObject(obj)
                 // boxes a primitive; null/undefined throw (only those, not every
-                // non-object). `vm.env` is restored by `exit_with` at block end.
+                // non-object). Root `obj` across `allocEnv` and emit write barriers
+                // for both `wenv -> obj` and `g -> wenv`.
                 const obj = try vm.toObject(stack.pop().?);
+                const obj_root = try vm.pushTempRoot(Value.obj(obj));
+                defer vm.restoreTempRoots(obj_root);
                 const wenv = try gc_mod.allocEnv(vm.arena);
                 vm.initEnvironment(wenv, vm.env, false);
-                wenv.with_object = obj;
+                const live_obj = vm.tempRoot(obj_root, Value.obj(obj)).asObj();
+                wenv.with_object = live_obj;
+                gc_mod.barrierCellFrom(wenv, live_obj);
                 vm.env = wenv;
-                if (gen) |g| g.env = wenv;
+                if (gen) |g| {
+                    g.env = wenv;
+                    gc_mod.barrierCellFrom(g, wenv);
+                }
                 exec.environment_depth += 1;
             },
             .exit_with => {
@@ -10324,7 +10385,10 @@ fn runChunk(
                     return vm.throwError("TypeError", "Invalid bytecode with environment underflow");
                 }
                 vm.env = vm.env.parent.?;
-                if (gen) |g| g.env = vm.env;
+                if (gen) |g| {
+                    g.env = vm.env;
+                    gc_mod.barrierCellFrom(g, vm.env);
+                }
                 exec.environment_depth -= 1;
             },
             .make_regex => {
@@ -10418,67 +10482,74 @@ fn runChunk(
                 continue :sw inst.op;
             },
             .set_index => {
-                const v = stack.pop().?;
-                const key = stack.pop().?;
-                const obj = stack.pop().?;
+                // Keep [obj, key, v] rooted on the operand stack until every
+                // allocating fast path finishes so moving GC updates all three.
+                const base = stack.items.len - 3;
+                const obj0 = stack.items[base];
                 // RequireObjectCoercible before ToPropertyKey (the RHS is already
                 // evaluated); `null[k] = v` throws before the key's `toString` runs.
-                if (obj.isNull() or obj.isUndefined())
-                    return interp.throwNotAnObject(vm, obj, vmEvaluationSite(chunk, ip));
+                if (obj0.isNull() or obj0.isUndefined())
+                    return interp.throwNotAnObject(vm, obj0, vmEvaluationSite(chunk, ip));
+                var result = stack.items[base + 2];
                 fast_set_index: {
-                    if (obj.isObject()) {
-                        const o = obj.asObj();
-                        if (o.is_array and !o.is_arguments and o.proxyHandler() == null and !o.proxy_revoked) {
-                            if (quickPropertyArrayIndex(key)) |index| {
-                                if (o.accessorsMap() == null and o.attrsMap() == null) {
-                                    try vm.checkRestricted(o);
-                                    const replaced = if (!parallel_sync and o.holesMap() == null) blk: {
-                                        const items = o.elementsItems();
+                    if (obj0.isObject()) {
+                        const o0 = obj0.asObj();
+                        const key0 = stack.items[base + 1];
+                        if (o0.is_array and !o0.is_arguments and o0.proxyHandler() == null and !o0.proxy_revoked) {
+                            if (quickPropertyArrayIndex(key0)) |index| {
+                                if (o0.accessorsMap() == null and o0.attrsMap() == null) {
+                                    try vm.checkRestricted(o0);
+                                    const live_o = stack.items[base].asObj();
+                                    const live_v = stack.items[base + 2];
+                                    const replaced = if (!parallel_sync and live_o.holesMap() == null) blk: {
+                                        const items = live_o.elementsItems();
                                         if (index < items.len) {
-                                            gc_mod.barrierValueFrom(o, v);
-                                            items[index] = v;
+                                            gc_mod.barrierValueFrom(live_o, live_v);
+                                            items[index] = live_v;
                                             break :blk true;
                                         }
                                         break :blk false;
-                                    } else o.replaceDenseElement(index, v);
+                                    } else live_o.replaceDenseElement(index, live_v);
                                     if (replaced) {
                                         if (builtin.is_test) _ = quick_dense_array_store_hits.fetchAdd(1, .monotonic);
-                                        try stack.append(stack_alloc, v);
+                                        result = stack.items[base + 2];
                                         break :fast_set_index;
                                     }
                                 }
-                                if (try vm.setFastArrayNumericIndex(obj, index, v)) {
+                                if (try vm.setFastArrayNumericIndex(stack.items[base], index, stack.items[base + 2])) {
                                     if (builtin.is_test) _ = quick_dense_array_create_hits.fetchAdd(1, .monotonic);
-                                    try stack.append(stack_alloc, v);
+                                    result = stack.items[base + 2];
                                     break :fast_set_index;
                                 }
-                                if (try quickSparseArrayStore(vm, obj, key, v)) |stored| {
+                                if (try quickSparseArrayStore(vm, stack.items[base], stack.items[base + 1], stack.items[base + 2])) |stored| {
                                     if (builtin.is_test) _ = quick_sparse_array_store_hits.fetchAdd(1, .monotonic);
-                                    try stack.append(stack_alloc, stored);
+                                    result = stored;
                                     break :fast_set_index;
                                 }
-                                if (try quickSparseArrayCreate(vm, obj, key, v)) {
+                                if (try quickSparseArrayCreate(vm, stack.items[base], stack.items[base + 1], stack.items[base + 2])) {
                                     if (builtin.is_test) _ = quick_sparse_array_create_hits.fetchAdd(1, .monotonic);
-                                    try stack.append(stack_alloc, v);
+                                    result = stack.items[base + 2];
                                     break :fast_set_index;
                                 }
                             }
-                        } else if (o.typedArray() != null) {
-                            if (try quickTypedArrayStore(vm, obj, key, v)) |stored| {
-                                try stack.append(stack_alloc, stored);
+                        } else if (o0.typedArray() != null) {
+                            if (try quickTypedArrayStore(vm, stack.items[base], stack.items[base + 1], stack.items[base + 2])) |stored| {
+                                result = stored;
                                 if (builtin.is_test) _ = quick_typed_array_store_hits.fetchAdd(1, .monotonic);
                                 break :fast_set_index;
                             }
-                        } else if (o.is_arguments) {
-                            if (try quickArgumentsStore(vm, obj, key, v)) |stored| {
-                                try stack.append(stack_alloc, stored);
+                        } else if (o0.is_arguments) {
+                            if (try quickArgumentsStore(vm, stack.items[base], stack.items[base + 1], stack.items[base + 2])) |stored| {
+                                result = stored;
                                 if (builtin.is_test) _ = quick_arguments_store_hits.fetchAdd(1, .monotonic);
                                 break :fast_set_index;
                             }
                         }
                     }
-                    try stack.append(stack_alloc, try nativeSetIndex(vm, obj, key, v));
+                    result = try nativeSetIndex(vm, stack.items[base], stack.items[base + 1], stack.items[base + 2]);
                 }
+                stack.shrinkRetainingCapacity(base);
+                try stack.append(stack_alloc, result);
                 inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
@@ -10498,17 +10569,19 @@ fn runChunk(
                 try stack.append(stack_alloc, try setSuperProperty(vm, parent, "", key, v, inst.a != 0));
             },
             .init_class_field => {
-                const field_value = stack.pop().?;
-                const receiver = stack.pop().?;
-                try vm.initializePublicClassField(receiver, chunk.names.items[inst.a], field_value);
-                try stack.append(stack_alloc, field_value);
+                const val_idx = stack.items.len - 1;
+                const recv_idx = stack.items.len - 2;
+                try vm.initializePublicClassField(stack.items[recv_idx], chunk.names.items[inst.a], stack.items[val_idx]);
+                const live_val = stack.items[val_idx];
+                stack.shrinkRetainingCapacity(recv_idx);
+                try stack.append(stack_alloc, live_val);
             },
             .init_private_field => {
-                const field_value = stack.pop().?;
+                const val_idx = stack.items.len - 1;
                 if (!builtins.isRealObject(vm.this_value))
                     return vm.throwError("TypeError", "Class field receiver is not an object");
-                try vm.initializePrivateClassField(vm.this_value.asObj(), chunk.names.items[inst.a], field_value);
-                try stack.append(stack_alloc, field_value);
+                try vm.initializePrivateClassField(vm.this_value.asObj(), chunk.names.items[inst.a], stack.items[val_idx]);
+                // Leave rooted field_value on top of stack as expression result.
             },
             .delete_super => {
                 _ = vm.call_state.home_object orelse return vm.throwError("SyntaxError", "'super' outside a method");
@@ -10516,12 +10589,37 @@ fn runChunk(
                 return vm.throwError("ReferenceError", "Cannot delete a super property");
             },
             .delete_name => {
+                const name = chunk.names.items[inst.a];
                 const environment_limit: ?u32 = if (inst.b == bc.delete_name_full_environment_depth) null else inst.b;
-                try stack.append(stack_alloc, Value.boolVal(try vm.deleteIdentifier(
-                    chunk.names.items[inst.a],
-                    vm.strict,
-                    environment_limit,
-                )));
+                const deleted = blk: {
+                    if (frame) |active_frame| {
+                        // Search activation-local block/`with` records first,
+                        // then lazily materialized sloppy direct-eval variable
+                        // records on the frame chain, before falling back to
+                        // the outer environment chain.
+                        if (environment_limit == null) {
+                            const local_ref = try vm.captureBindingReference(name, exec.environment_depth);
+                            if (local_ref != .static) {
+                                break :blk try vm.deleteIdentifier(name, vm.strict, exec.environment_depth);
+                            }
+                            var f_opt: ?*Frame = active_frame;
+                            while (f_opt) |cur_frame| : (f_opt = cur_frame.parent) {
+                                if (cur_frame.direct_eval_environment.load(.acquire)) |de_env| {
+                                    if (de_env.hasOwnBinding(name)) {
+                                        const saved_env = vm.env;
+                                        const saved_env_root = try vm.pushTempEnvRoot(saved_env);
+                                        defer vm.restoreTempEnvRoots(saved_env_root);
+                                        vm.env = de_env;
+                                        defer vm.env = vm.tempEnvRoot(saved_env_root, saved_env);
+                                        break :blk try vm.deleteIdentifier(name, vm.strict, 1);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    break :blk try vm.deleteIdentifier(name, vm.strict, environment_limit);
+                };
+                try stack.append(stack_alloc, Value.boolVal(deleted));
             },
             .delete_prop => {
                 const obj = stack.pop().?;
@@ -10763,12 +10861,15 @@ fn runChunk(
             .tail_call_method => {
                 const argc = inst.b;
                 const base = stack.items.len - argc;
-                const recv = stack.items[base - 1];
-                const args = stack.items[base..];
-                const method = try getPropAtSite(vm, chunk, optimizer_delta, parallel_sync, ip - 1, inst.a, recv);
+                const method = try getPropAtSite(vm, chunk, optimizer_delta, parallel_sync, ip - 1, inst.a, stack.items[base - 1]);
+                const method_root = try vm.pushTempRoot(method);
+                defer vm.restoreTempRoots(method_root);
+                // Reload recv and args from the rooted operand stack after
+                // getPropAtSite, which may have triggered moving GC via a getter.
+                const live_method = vm.tempRoot(method_root, method);
                 if (vm.driver_active) {
-                    if (jsChunkFn(method)) |func| {
-                        const act = try buildActivation(vm, func, func.compiledChunk().?, args, recv, Value.undef());
+                    if (jsChunkFn(live_method)) |func| {
+                        const act = try buildActivation(vm, func, func.compiledChunk().?, stack.items[base..], stack.items[base - 1], Value.undef());
                         stack.shrinkRetainingCapacity(base - 1);
                         exec.acc = acc;
                         exec.ip = ip;
@@ -10777,7 +10878,7 @@ fn runChunk(
                         return acc;
                     }
                 }
-                return try callValue(vm, method, args, recv, vmCallSite(chunk, ip));
+                return try callValue(vm, live_method, stack.items[base..], stack.items[base - 1], vmCallSite(chunk, ip));
             },
             .new_call => {
                 const argc = inst.a;
@@ -11272,8 +11373,7 @@ fn runChunk(
                 else
                     null;
                 vm.env.class_outer_private_map = outer_private_map;
-                vm.env.class_outer_code_owner = rooted_outer_owner;
-                if (rooted_outer_owner) |o| gc_mod.barrierCellFrom(vm.env, o);
+                vm.env.setClassOuterCodeOwner(rooted_outer_owner);
                 vm.env.class_private_environment_active = true;
                 vm.env.class_owns_code_arena = prepared.code_owner != null;
                 vm.call_state.current_private_map = prepared.map;
@@ -11497,156 +11597,123 @@ fn paramsBodyVarEnv(vm: *Interpreter, func: *Function, param_env: *Environment) 
     return vm.tempEnvRoot(be_root, be);
 }
 
-/// Interpreter state hidden while a suspendable call binds its parameters and,
-/// for an async function, runs up to its first `await`. Both run user code, and
-/// a native loop checkpoint inside it may relocate every managed cell, so the
-/// callee, its scope and the caller's state are published through the
-/// `TreeCallRoots` chain and must be read back from there. `roots.function`
-/// replaces the raw callee pointer after any such step, `vm.env` the callee
-/// scope and `vm.this_value` the bound receiver.
-///
-/// The record is linked by address: declare it, then call `enter` in place.
-const SuspendableStart = struct {
-    roots: interp.TreeCallRoots,
-    this_initialized: bool,
-    direct_eval_new_target_allowed: bool,
-    import_meta_slot: ?*interp.ImportMetaSlot,
-    module_referrer: []const u8,
-    strict: bool,
-    private_map: @FieldType(@FieldType(Interpreter, "call_state"), "current_private_map"),
-    code_owner: @FieldType(@FieldType(Interpreter, "call_state"), "current_code_owner"),
-
-    fn enter(self: *SuspendableStart, vm: *Interpreter, func: *Function, environment: *Environment, bound_this: Value) void {
-        self.* = .{
-            .roots = .{
-                .previous = vm.gc_tree_call_roots,
-                .function = func,
-                .environment = environment,
-                .caller_environment = vm.env,
-                .caller_return = vm.ret_value,
-                .caller_this = vm.this_value,
-                .caller_home = vm.call_state.home_object,
-                .caller_super = vm.call_state.super_ctor,
-                .caller_new_target = vm.new_target,
-                .caller_global = vm.global_object,
-                .caller_import_meta = vm.call_state.import_meta_obj,
-                .caller_this_cell = vm.this_cell,
-                .caller_function = null,
-            },
-            .this_initialized = vm.this_initialized,
-            .direct_eval_new_target_allowed = vm.call_state.direct_eval_new_target_allowed,
-            .import_meta_slot = vm.call_state.import_meta_slot,
-            .module_referrer = vm.call_state.cur_module,
-            .strict = vm.strict,
-            .private_map = vm.call_state.current_private_map,
-            .code_owner = vm.call_state.current_code_owner,
-        };
-        vm.gc_tree_call_roots = &self.roots;
-        vm.env = environment;
-        // An arrow keeps the receiver and `new.target` of the code around it.
-        vm.this_cell = if (func.is_arrow) func.this_cell else null;
-        vm.this_value = if (vm.this_cell) |cell| cell.value() else bound_this;
-        vm.this_initialized = if (vm.this_cell) |cell| cell.isInitialized() else true;
-        vm.new_target = if (func.is_arrow) func.arrow_new_target else Value.undef();
-        vm.call_state.direct_eval_new_target_allowed = if (func.is_arrow) func.arrow_direct_eval_new_target_allowed else true;
-        vm.call_state.home_object = func.home_object;
-        vm.call_state.super_ctor = func.super_ctor;
-        vm.strict = func.is_strict;
-        vm.call_state.current_private_map = func.private_map;
-        vm.call_state.current_code_owner = func.code_owner;
-        vm.call_state.import_meta_slot = func.import_meta_slot;
-        vm.call_state.import_meta_obj = if (func.import_meta_slot) |slot| slot.load() else null;
-        vm.call_state.cur_module = func.module_referrer;
-    }
-
-    fn leave(self: *SuspendableStart, vm: *Interpreter) void {
-        vm.env = self.roots.caller_environment;
-        vm.this_value = self.roots.caller_this;
-        vm.call_state.home_object = self.roots.caller_home;
-        vm.call_state.super_ctor = self.roots.caller_super;
-        vm.this_initialized = self.this_initialized;
-        vm.new_target = self.roots.caller_new_target;
-        vm.call_state.direct_eval_new_target_allowed = self.direct_eval_new_target_allowed;
-        vm.call_state.import_meta_slot = self.import_meta_slot;
-        vm.call_state.import_meta_obj = self.roots.caller_import_meta;
-        vm.call_state.cur_module = self.module_referrer;
-        vm.this_cell = self.roots.caller_this_cell;
-        vm.strict = self.strict;
-        vm.call_state.current_private_map = self.private_map;
-        vm.call_state.current_code_owner = self.code_owner;
-        vm.gc_tree_call_roots = self.roots.previous;
-    }
-};
-
 /// Build the generator object produced by calling a `function*`. The body is
 /// not run yet; it runs lazily on the first `.next()`.
-pub fn makeGenerator(vm: *Interpreter, initial_func: *Function, args: []const Value, this_val: Value) EvalError!Value {
-    const chunk = initial_func.gen_chunk orelse
+pub fn makeGenerator(vm: *Interpreter, func: *Function, args: []const Value, this_val: Value) EvalError!Value {
+    const chunk = func.gen_chunk orelse
         return vm.throwError("TypeError", "generator body uses syntax not yet supported by the VM");
+
+    // Capture caller state precisely with ResumeCallerRoots and root `func`,
+    // `args`, `genv`, and `bound_this` across `createArgumentsObject`,
+    // `bindFunctionParams`, and generator allocation.
+    const caller_roots = try ResumeCallerRoots.capture(vm);
+    defer caller_roots.restore(vm);
+    const saved_strict = vm.strict;
+    const saved_private_map = vm.call_state.current_private_map;
+    defer {
+        vm.strict = saved_strict;
+        vm.call_state.current_private_map = saved_private_map;
+    }
+
+    var arg_buf: Interpreter.RootedArgBuffer = .{};
+    defer arg_buf.deinit(vm);
+    const rooted_args = if (args.len > 0) try arg_buf.copyFrom(vm, args) else args;
+    const fn_roots = try vm.pushTempRootSlice(&.{
+        if (func.obj) |fobj| Value.obj(fobj) else Value.undef(),
+        this_val,
+        Value.undef(), // bound_this
+        Value.undef(), // generator obj
+    });
+    defer vm.restoreTempRoots(fn_roots);
+    const liveFunc = struct {
+        fn get(interp_ptr: *Interpreter, root_idx: usize, fallback: *Function) *Function {
+            if (fallback.obj) |fobj| {
+                const cur = interp_ptr.tempRoot(root_idx, Value.obj(fobj)).asObj();
+                if (cur.jsFunction()) |erased| return @ptrCast(@alignCast(erased));
+            }
+            return fallback;
+        }
+    }.get;
 
     // The generator's scope: a child of the closure, so free variables resolve
     // outward while params/locals live here and persist across yields.
-    const genv = try gc_mod.allocEnv(vm.arena);
-    vm.initEnvironment(genv, initial_func.closure, true);
+    const genv0 = try gc_mod.allocEnv(vm.arena);
+    const genv_root = try vm.pushTempEnvRoot(genv0);
+    defer vm.restoreTempEnvRoots(genv_root);
+    const f0 = liveFunc(vm, fn_roots, func);
+    vm.initEnvironment(genv0, f0.closure, true);
 
-    try genv.put("arguments", try vm.createArgumentsObject(initial_func, args, genv));
+    const args_obj = try vm.createArgumentsObject(f0, rooted_args, vm.tempEnvRoot(genv_root, genv0));
+    try vm.tempEnvRoot(genv_root, genv0).put("arguments", args_obj);
 
-    const bound_this = try bindThisForCall(vm, initial_func, this_val);
+    const bound_this0 = try bindThisForCall(vm, liveFunc(vm, fn_roots, func), vm.tempRoot(fn_roots + 1, this_val));
+    vm.setTempRoot(fn_roots + 2, bound_this0);
 
-    // Bind params into the generator's environment (handles default/rest/
-    // destructuring). `bindParams` binds into `vm.env`, so point it at `genv`
-    // for the duration. Defaults evaluate in the callee's strict/this/super/
-    // private context, so a generator method parameter can read `super.x` or
-    // private fields. Restore the caller state afterward.
-    var start: SuspendableStart = undefined;
-    start.enter(vm, initial_func, genv, bound_this);
-    defer start.leave(vm);
-    try vm.bindFunctionParams(initial_func, args);
+    const f1 = liveFunc(vm, fn_roots, func);
+    vm.env = vm.tempEnvRoot(genv_root, genv0);
+    vm.this_value = vm.tempRoot(fn_roots + 2, bound_this0);
+    vm.call_state.home_object = f1.home_object;
+    vm.call_state.super_ctor = f1.super_ctor;
+    vm.this_initialized = true;
+    vm.this_cell = null;
+    vm.new_target = Value.undef();
+    vm.call_state.direct_eval_new_target_allowed = true;
+    vm.call_state.import_meta_slot = f1.import_meta_slot;
+    vm.call_state.import_meta_obj = if (f1.import_meta_slot) |slot| slot.load() else null;
+    vm.call_state.cur_module = f1.module_referrer;
+    vm.strict = f1.is_strict;
+    vm.call_state.current_private_map = f1.private_map;
+    vm.call_state.current_code_owner = f1.code_owner;
+    try vm.bindFunctionParams(f1, rooted_args);
 
     // A generator whose parameter list contains an expression (a default value)
     // gets a body variable environment distinct from the parameter environment, so
     // a closure created in the parameter list can't see the body's `var`s (and
-    // vice-versa). Body `var`s hoist into `body_env`; a body `var` naming a simple
-    // parameter inherits that parameter's bound value. Mirrors `callPlain`. With no
-    // default, params and body share `genv`.
-    const func = start.roots.function;
-    const body_env = try paramsBodyVarEnv(vm, func, vm.env);
-    const lexical_env = try bodyLexicalEnv(vm, body_env);
+    // vice-versa). Body `var`s hoist into `body_env`; a body `var` naming a
+    // parameter inherits that parameter's bound value. Mirrors `callPlain`.
+    const body_env0 = try paramsBodyVarEnv(vm, liveFunc(vm, fn_roots, func), vm.tempEnvRoot(genv_root, genv0));
+    const body_env_root = try vm.pushTempEnvRoot(body_env0);
+    defer vm.restoreTempEnvRoots(body_env_root);
+    const lexical_env0 = try bodyLexicalEnv(vm, vm.tempEnvRoot(body_env_root, body_env0));
+    const lexical_env_root = try vm.pushTempEnvRoot(lexical_env0);
+    defer vm.restoreTempEnvRoots(lexical_env_root);
 
+    // Allocate and root `obj` BEFORE `allocGenerator` so `g` is never unrooted
+    // across `allocObj`, then barrier `obj -> g`.
+    const obj0 = try gc_mod.allocObj(vm.arena);
+    obj0.* = .{};
+    vm.setTempRoot(fn_roots + 3, Value.obj(obj0));
     const g = try gc_mod.allocGenerator(vm.arena);
+    const f2 = liveFunc(vm, fn_roots, func);
+    const live_lex_env = vm.tempEnvRoot(lexical_env_root, lexical_env0);
     g.* = .{
         .chunk = chunk,
-        .function_name = func.name,
-        .function_identity = @intFromPtr(func),
-        .definition_location = func.definition_location,
-        .strict = func.is_strict,
-        .private_map = func.private_map,
-        .code_owner = func.code_owner,
-        .field_init_ctx = func.is_arrow and func.field_init_ctx,
-        .env = lexical_env,
-        .this_value = vm.this_value,
-        .home_object = func.home_object,
-        .super_ctor = func.super_ctor,
-        .import_meta_slot = func.import_meta_slot,
-        .module_referrer = func.module_referrer,
+        .function_name = f2.name,
+        .function_identity = @intFromPtr(f2),
+        .definition_location = f2.definition_location,
+        .strict = f2.is_strict,
+        .private_map = f2.private_map,
+        .code_owner = f2.code_owner,
+        .field_init_ctx = f2.is_arrow and f2.field_init_ctx,
+        .env = live_lex_env,
+        .this_value = vm.tempRoot(fn_roots + 2, bound_this0),
+        .home_object = f2.home_object,
+        .super_ctor = f2.super_ctor,
+        .import_meta_slot = f2.import_meta_slot,
+        .module_referrer = f2.module_referrer,
     };
     gc_mod.initGeneratorBacking(g);
-    const obj = try gc_mod.allocObj(vm.arena);
-    obj.* = .{};
-    try obj.setGenerator(vm.arena, @ptrCast(g));
-    const obj_root = try vm.pushTempRoot(Value.obj(obj));
-    defer vm.restoreTempRoots(obj_root);
-    const fobj_root: ?usize = if (func.obj) |fobj| try vm.pushTempRoot(Value.obj(fobj)) else null;
-    defer if (fobj_root) |root| vm.restoreTempRoots(root);
+    const live_obj0 = vm.tempRoot(fn_roots + 3, Value.obj(obj0)).asObj();
+    try live_obj0.setGenerator(vm.arena, @ptrCast(g));
+    gc_mod.barrierCellFrom(live_obj0, g);
     // The instance's [[Prototype]] is the generator function's own `.prototype`
     // object (whose own [[Prototype]] is %GeneratorPrototype%), per
     // OrdinaryCreateFromConstructor. Falls back to %GeneratorPrototype% directly
-    // if `.prototype` was reassigned to a non-object. Either way `.next()` keeps
-    // using the callMethod fast path.
+    // if `.prototype` was reassigned to a non-object.
     set_proto: {
         if (func.obj) |fobj| {
-            const fp = try vm.getProperty(vm.tempRoot(fobj_root.?, Value.obj(fobj)), "prototype");
-            const cur_obj = vm.tempRoot(obj_root, Value.obj(obj)).asObj();
+            const fp = try vm.getProperty(vm.tempRoot(fn_roots, Value.obj(fobj)), "prototype");
+            const cur_obj = vm.tempRoot(fn_roots + 3, Value.obj(obj0)).asObj();
             // GetPrototypeFromConstructor: only an *Object* `.prototype` is used;
             // a Symbol/BigInt (object-tagged here) is "not Object" and falls back.
             if (fp.isObject() and !fp.asObj().is_symbol and !fp.asObj().is_bigint) {
@@ -11656,14 +11723,14 @@ pub fn makeGenerator(vm: *Interpreter, initial_func: *Function, args: []const Va
             }
         }
         if (func.obj) |fobj| {
-            const cur_fobj = vm.tempRoot(fobj_root.?, Value.obj(fobj)).asObj();
+            const cur_fobj = vm.tempRoot(fn_roots, Value.obj(fobj)).asObj();
             const gen_proto = try vm.functionRealmIntrinsicObject(cur_fobj, "\x00GenProto");
-            const cur_obj = vm.tempRoot(obj_root, Value.obj(obj)).asObj();
+            const cur_obj = vm.tempRoot(fn_roots + 3, Value.obj(obj0)).asObj();
             cur_obj.setProtoAtomic(gen_proto);
             gc_mod.barrierCellFrom(cur_obj, gen_proto);
         }
     }
-    return vm.tempRoot(obj_root, Value.obj(obj));
+    return vm.tempRoot(fn_roots + 3, Value.obj(obj0));
 }
 
 /// How a generator is being resumed: a normal `.next(v)`, a `.throw(e)` that
@@ -11680,11 +11747,14 @@ const ResumeCallerRoots = struct {
     this_value: Value,
     this_initialized: bool,
     this_cell: ?*interp.ThisCell,
+    /// What `this_cell` held: only the caller's frame may know the cell.
+    this_cell_value: Value,
     home_object: ?*value.Object,
     super_ctor: ?*value.Object,
     import_meta_slot: ?*interp.ImportMetaSlot,
     import_meta_obj: ?*value.Object,
     new_target: Value,
+    code_owner: ?*value.Object,
     direct_eval_new_target_allowed: bool,
     module_referrer: []const u8,
     environment_root: usize,
@@ -11697,6 +11767,8 @@ const ResumeCallerRoots = struct {
         const super_ctor = vm.call_state.super_ctor;
         const import_meta_obj = vm.call_state.import_meta_obj;
         const new_target = vm.new_target;
+        const code_owner = vm.call_state.current_code_owner;
+        const this_cell_value = if (vm.this_cell) |cell| cell.value() else Value.undef();
         const environment_root = try vm.pushTempEnvRoot(environment);
         errdefer vm.restoreTempEnvRoots(environment_root);
         const value_roots = try vm.pushTempRootSlice(&.{
@@ -11705,17 +11777,21 @@ const ResumeCallerRoots = struct {
             if (super_ctor) |object| Value.obj(object) else Value.undef(),
             if (import_meta_obj) |object| Value.obj(object) else Value.undef(),
             new_target,
+            if (code_owner) |object| Value.obj(object) else Value.undef(),
+            this_cell_value,
         });
         return .{
             .environment = environment,
             .this_value = this_value,
             .this_initialized = vm.this_initialized,
             .this_cell = vm.this_cell,
+            .this_cell_value = this_cell_value,
             .home_object = home_object,
             .super_ctor = super_ctor,
             .import_meta_slot = vm.call_state.import_meta_slot,
             .import_meta_obj = import_meta_obj,
             .new_target = new_target,
+            .code_owner = code_owner,
             .direct_eval_new_target_allowed = vm.call_state.direct_eval_new_target_allowed,
             .module_referrer = vm.call_state.cur_module,
             .environment_root = environment_root,
@@ -11728,6 +11804,11 @@ const ResumeCallerRoots = struct {
         vm.this_value = vm.tempRoot(self.value_roots, self.this_value);
         vm.this_initialized = self.this_initialized;
         vm.this_cell = self.this_cell;
+        if (self.this_cell) |cell| {
+            // An arrow that shares the cell may have had it rewritten already.
+            const live = vm.tempRoot(self.value_roots + 6, self.this_cell_value);
+            _ = cell.value_bits.cmpxchgStrong(self.this_cell_value.rawBits(), live.rawBits(), .acq_rel, .acquire);
+        }
         vm.call_state.home_object = if (self.home_object) |object|
             vm.tempRoot(self.value_roots + 1, Value.obj(object)).asObj()
         else
@@ -11742,6 +11823,10 @@ const ResumeCallerRoots = struct {
         else
             null;
         vm.new_target = vm.tempRoot(self.value_roots + 4, self.new_target);
+        vm.call_state.current_code_owner = if (self.code_owner) |object|
+            vm.tempRoot(self.value_roots + 5, Value.obj(object)).asObj()
+        else
+            null;
         vm.call_state.direct_eval_new_target_allowed = self.direct_eval_new_target_allowed;
         vm.call_state.cur_module = self.module_referrer;
         vm.restoreTempRoots(self.value_roots);
@@ -11773,9 +11858,11 @@ fn claimActiveAsyncResume(generator: *Generator, root: *interp.ActiveGeneratorRo
 
 fn releaseActiveAsyncResume(vm: *Interpreter, generator: *Generator, root: *interp.ActiveGeneratorRoot) void {
     // `execLoop` must have withdrawn its nested exact-safepoint root before the
-    // native tail publishes the execution handoff. Service any open parallel
-    // request while this owner can still trace the activation itself.
+    // native tail publishes the execution handoff. Force re-publication of this
+    // activation in case it mutated after an earlier safepoint published it for
+    // the current parallel GC generation (#132).
     std.debug.assert(!root.trace_owned.load(.acquire));
+    generator.gc_published_gen.store(0, .release);
     vm.serviceGcSafepoint();
     root.publication_owned.store(false, .release);
     generator.gc_publication_owner_active.store(false, .release);
@@ -11928,7 +12015,12 @@ fn genResumeOwned(vm: *Interpreter, g: *Generator, kind: ResumeKind, val: Value)
     }
 
     g.running.store(true, .monotonic);
-    defer g.running.store(false, .monotonic);
+    defer {
+        // Force parallel GC re-publication if the generator mutated after an
+        // earlier safepoint published it in this generation (#132).
+        g.gc_published_gen.store(0, .release);
+        g.running.store(false, .monotonic);
+    }
     g.started = true;
     g.suspended = false;
 
@@ -11960,9 +12052,9 @@ fn genResumeOwned(vm: *Interpreter, g: *Generator, kind: ResumeKind, val: Value)
     const v = execLoop(vm, &g.exec, g.chunk, null, g, false) catch |e| {
         g.done = true; // a thrown generator is finished
         // DisposeResources for the body's `using` resources, threading the thrown value.
-        if (e == error.Throw and g.env.disposables.items.len > 0) {
+        if (e == error.Throw and (g.env.disposables.items.len > 0 or g.env.dispose_pending != null)) {
             const body_err = vm.exception;
-            if (vm.disposeScope(g.env, body_err) catch null) |de| vm.exception = de;
+            if (try vm.disposeScope(g.env, body_err)) |de| vm.exception = de;
         }
         return e;
     };
@@ -11976,7 +12068,7 @@ fn genResumeOwned(vm: *Interpreter, g: *Generator, kind: ResumeKind, val: Value)
     }
     g.done = true;
     // DisposeResources for the body's top-level `using` resources at generator end.
-    if (g.env.disposables.items.len > 0) {
+    if (g.env.disposables.items.len > 0 or g.env.dispose_pending != null) {
         if (try vm.disposeScope(g.env, null)) |de| {
             vm.exception = de;
             return error.Throw;
@@ -12149,69 +12241,135 @@ fn injectThrowAt(vm: *Interpreter, g: *Generator, e: Value) EvalError!bool {
 
 /// Call a VM-compiled async function: build the activation, start it, and
 /// return its result promise.
-pub fn runAsync(vm: *Interpreter, initial_func: *Function, args: []const Value, this_val: Value) EvalError!Value {
-    const chunk = initial_func.async_chunk.?;
-    const genv = try gc_mod.allocEnv(vm.arena);
-    vm.initEnvironment(genv, initial_func.closure, true);
-    const bound_this = bindThisForCall(vm, initial_func, this_val) catch |err| {
+pub fn runAsync(vm: *Interpreter, func: *Function, args: []const Value, this_val: Value) EvalError!Value {
+    const chunk = func.async_chunk.?;
+    const caller_roots = try ResumeCallerRoots.capture(vm);
+    defer caller_roots.restore(vm);
+    const saved_strict = vm.strict;
+    const saved_private_map = vm.call_state.current_private_map;
+    defer {
+        vm.strict = saved_strict;
+        vm.call_state.current_private_map = saved_private_map;
+    }
+
+    var arg_buf: Interpreter.RootedArgBuffer = .{};
+    defer arg_buf.deinit(vm);
+    const rooted_args = if (args.len > 0) try arg_buf.copyFrom(vm, args) else args;
+    const fn_roots = try vm.pushTempRootSlice(&.{
+        if (func.obj) |fobj| Value.obj(fobj) else Value.undef(),
+        this_val,
+        Value.undef(), // effective_this
+        Value.undef(), // result promise
+    });
+    defer vm.restoreTempRoots(fn_roots);
+    const liveFunc = struct {
+        fn get(interp_ptr: *Interpreter, root_idx: usize, fallback: *Function) *Function {
+            if (fallback.obj) |fobj| {
+                const cur = interp_ptr.tempRoot(root_idx, Value.obj(fobj)).asObj();
+                if (cur.jsFunction()) |erased| return @ptrCast(@alignCast(erased));
+            }
+            return fallback;
+        }
+    }.get;
+
+    const genv0 = try gc_mod.allocEnv(vm.arena);
+    const genv_root = try vm.pushTempEnvRoot(genv0);
+    defer vm.restoreTempEnvRoots(genv_root);
+    const f0 = liveFunc(vm, fn_roots, func);
+    vm.initEnvironment(genv0, f0.closure, true);
+
+    const bound_this = bindThisForCall(vm, f0, vm.tempRoot(fn_roots + 1, this_val)) catch |err| {
         if (err != error.Throw) return err;
-        const result = try promise.newPromise(vm);
-        const rp: *promise.Promise = @ptrCast(@alignCast(result.promiseData().?));
         const reason = vm.exception;
         vm.exception = Value.undef();
-        try promise.reject(vm, rp, reason);
-        return Value.obj(result);
+        const reason_root = try vm.pushTempRoot(reason);
+        defer vm.restoreTempRoots(reason_root);
+        const result0 = try promise.newPromise(vm);
+        vm.setTempRoot(fn_roots + 3, Value.obj(result0));
+        const rp: *promise.Promise = @ptrCast(@alignCast(vm.tempRoot(fn_roots + 3, Value.obj(result0)).asObj().promiseData().?));
+        try promise.reject(vm, rp, vm.tempRoot(reason_root, reason));
+        return vm.tempRoot(fn_roots + 3, Value.obj(result0));
     };
-    var start: SuspendableStart = undefined;
-    start.enter(vm, initial_func, genv, bound_this);
-    defer start.leave(vm);
+    const f1 = liveFunc(vm, fn_roots, func);
+    const lexical_nt = if (f1.is_arrow) f1.arrow_new_target else Value.undef();
+    const lexical_eval_nt = if (f1.is_arrow) f1.arrow_direct_eval_new_target_allowed else true;
+    const lexical_this_cell = if (f1.is_arrow) f1.this_cell else null;
+    const lexical_this_initialized = if (lexical_this_cell) |c| c.isInitialized() else true;
+    const effective_this0 = if (lexical_this_cell) |c| c.value() else bound_this;
+    vm.setTempRoot(fn_roots + 2, effective_this0);
+
+    vm.env = vm.tempEnvRoot(genv_root, genv0);
+    vm.this_value = vm.tempRoot(fn_roots + 2, effective_this0);
+    vm.call_state.home_object = f1.home_object;
+    vm.call_state.super_ctor = f1.super_ctor;
+    vm.this_initialized = lexical_this_initialized;
+    vm.this_cell = lexical_this_cell;
+    vm.new_target = lexical_nt;
+    vm.call_state.direct_eval_new_target_allowed = lexical_eval_nt;
+    vm.call_state.import_meta_slot = f1.import_meta_slot;
+    vm.call_state.import_meta_obj = if (f1.import_meta_slot) |slot| slot.load() else null;
+    vm.call_state.cur_module = f1.module_referrer;
+    vm.strict = f1.is_strict;
+    vm.call_state.current_private_map = f1.private_map;
+    vm.call_state.current_code_owner = f1.code_owner;
+
     // An error thrown synchronously while evaluating parameter defaults (or
     // binding `this`) of an async function must settle the result promise as a
     // rejection, not propagate out of the call.
-    const initial_result = Value.obj(try promise.newPromise(vm));
-    const result_root = try vm.pushTempRoot(initial_result);
-    defer vm.restoreTempRoots(result_root);
-    if (!initial_func.is_arrow) try genv.put("arguments", try vm.createArgumentsObject(initial_func, args, genv));
-    vm.bindFunctionParams(initial_func, args) catch |err| {
+    const result0 = try promise.newPromise(vm);
+    vm.setTempRoot(fn_roots + 3, Value.obj(result0));
+    if (!liveFunc(vm, fn_roots, func).is_arrow) {
+        const args_obj = try vm.createArgumentsObject(liveFunc(vm, fn_roots, func), rooted_args, vm.tempEnvRoot(genv_root, genv0));
+        try vm.tempEnvRoot(genv_root, genv0).put("arguments", args_obj);
+    }
+    vm.bindFunctionParams(liveFunc(vm, fn_roots, func), rooted_args) catch |err| {
         if (err != error.Throw) return err;
         const reason = vm.exception;
         vm.exception = Value.undef();
-        try promise.reject(vm, promise.promiseOf(vm.tempRoot(result_root, initial_result)).?, reason);
-        return vm.tempRoot(result_root, initial_result);
+        const reason_root = try vm.pushTempRoot(reason);
+        defer vm.restoreTempRoots(reason_root);
+        const rp: *promise.Promise = @ptrCast(@alignCast(vm.tempRoot(fn_roots + 3, Value.obj(result0)).asObj().promiseData().?));
+        try promise.reject(vm, rp, vm.tempRoot(reason_root, reason));
+        return vm.tempRoot(fn_roots + 3, Value.obj(result0));
     };
     // Separate body var-env + body-var hoisting (see makeGenerator); without the
     // hoist a `with` in the body resolves a not-yet-declared `var` to an outer scope.
-    const func = start.roots.function;
-    const body_env = try paramsBodyVarEnv(vm, func, vm.env);
-    const lexical_env = try bodyLexicalEnv(vm, body_env);
+    const body_env0 = try paramsBodyVarEnv(vm, liveFunc(vm, fn_roots, func), vm.tempEnvRoot(genv_root, genv0));
+    const body_env_root = try vm.pushTempEnvRoot(body_env0);
+    defer vm.restoreTempEnvRoots(body_env_root);
+    const lexical_env0 = try bodyLexicalEnv(vm, vm.tempEnvRoot(body_env_root, body_env0));
+    const lexical_env_root = try vm.pushTempEnvRoot(lexical_env0);
+    defer vm.restoreTempEnvRoots(lexical_env_root);
 
     const g = try gc_mod.allocGenerator(vm.arena);
-    if (vm.this_cell) |cell| cell.retain();
+    const f2 = liveFunc(vm, fn_roots, func);
+    const final_nt = if (f2.is_arrow) f2.arrow_new_target else Value.undef();
+    if (lexical_this_cell) |tc| tc.retain();
     g.* = .{
         .chunk = chunk,
-        .function_name = func.name,
-        .function_identity = @intFromPtr(func),
-        .definition_location = func.definition_location,
-        .strict = func.is_strict,
-        .private_map = func.private_map,
-        .code_owner = func.code_owner,
-        .field_init_ctx = func.is_arrow and func.field_init_ctx,
-        .env = lexical_env,
-        .this_value = vm.this_value,
-        .new_target = vm.new_target,
-        .this_initialized = vm.this_initialized,
-        .direct_eval_new_target_allowed = vm.call_state.direct_eval_new_target_allowed,
-        .this_cell = vm.this_cell,
-        .home_object = func.home_object,
-        .super_ctor = func.super_ctor,
-        .import_meta_slot = func.import_meta_slot,
-        .module_referrer = func.module_referrer,
+        .function_name = f2.name,
+        .function_identity = @intFromPtr(f2),
+        .definition_location = f2.definition_location,
+        .strict = f2.is_strict,
+        .private_map = f2.private_map,
+        .code_owner = f2.code_owner,
+        .field_init_ctx = f2.is_arrow and f2.field_init_ctx,
+        .env = vm.tempEnvRoot(lexical_env_root, lexical_env0),
+        .this_value = vm.tempRoot(fn_roots + 2, effective_this0),
+        .new_target = final_nt,
+        .this_initialized = lexical_this_initialized,
+        .direct_eval_new_target_allowed = lexical_eval_nt,
+        .this_cell = lexical_this_cell,
+        .home_object = f2.home_object,
+        .super_ctor = f2.super_ctor,
+        .import_meta_slot = f2.import_meta_slot,
+        .module_referrer = f2.module_referrer,
         .is_async = true,
-        .result = vm.tempRoot(result_root, initial_result).asObj(),
+        .result = vm.tempRoot(fn_roots + 3, Value.obj(result0)).asObj(),
     };
     gc_mod.initGeneratorBacking(g);
     try asyncDrive(vm, g, .send, Value.undef());
-    return Value.obj(g.result.?);
+    return vm.tempRoot(fn_roots + 3, Value.obj(result0));
 }
 
 fn resultPromise(g: *Generator) *promise.Promise {
@@ -12273,12 +12431,7 @@ const AsyncDisposeCompletion = struct {
 };
 
 fn clearDisposables(env: *Environment) void {
-    if (env.bindings_allocator != null) {
-        env.disposables.deinit(env.bindingAllocator());
-        env.disposables = .empty;
-    } else {
-        env.disposables.clearRetainingCapacity();
-    }
+    env.clearDisposablesLocked();
 }
 
 fn suppressDisposeError(vm: *Interpreter, pending: ?Value, this_err: Value) EvalError!Value {
@@ -12469,6 +12622,26 @@ fn continueAsyncDisposal(vm: *Interpreter, state: *AsyncDisposeCompletion, rejec
     pending_value = if (pending_value) |value_v| vm.tempRoot(roots, value_v) else null;
     const result_value = vm.tempRoot(roots + 1, snapshot.result);
     state.publishValues(pending_value, result_value);
+    if (state.gen.is_async_gen) {
+        state.gen.done = true;
+        if (agFront(state.gen)) |front_req| {
+            vm.setTempRoot(roots + 3, Value.obj(front_req.result));
+            if (pending_value) |err| {
+                const front = vm.tempRoot(roots + 3, Value.obj(front_req.result)).asObj();
+                try promise.reject(vm, @ptrCast(@alignCast(front.promiseData().?)), err);
+            } else {
+                const iter_res = try makeIterResult(vm, result_value, true);
+                vm.setTempRoot(roots + 4, iter_res);
+                const front = vm.tempRoot(roots + 3, Value.obj(front_req.result)).asObj();
+                try promise.resolve(vm, @ptrCast(@alignCast(front.promiseData().?)), vm.tempRoot(roots + 4, iter_res));
+            }
+            state.gen.lockRequests();
+            _ = state.gen.popRequest();
+            state.gen.unlockRequests();
+        }
+        try agDrainDone(vm, state.gen);
+        return;
+    }
     if (pending_value) |err| {
         try promise.reject(vm, resultPromise(state.gen), err);
     } else {
@@ -12485,7 +12658,7 @@ fn completeAsyncWithDisposal(vm: *Interpreter, g: *Generator, result_value: Valu
     defer vm.restoreTempRoots(roots);
     var combined_pending = pending;
     if (g.env.dispose_pending) |earlier| {
-        g.env.dispose_pending = null;
+        g.env.setDisposePending(null);
         if (pending) |this_err| {
             combined_pending = try suppressDisposeError(
                 vm,
@@ -12520,7 +12693,7 @@ fn completeAsyncWithDisposal(vm: *Interpreter, g: *Generator, result_value: Valu
 
 /// Run the async activation until its next `await` or completion, then settle
 /// its result promise (on return/throw) or wire resume reactions (on await).
-fn asyncDrive(vm: *Interpreter, g: *Generator, kind: ResumeKind, val: Value) EvalError!void {
+fn asyncDrive(vm: *Interpreter, g: *Generator, init_kind: ResumeKind, init_val: Value) EvalError!void {
     // The callback's private_data and the initial call both expose a raw
     // Generator pointer. Keep that payload stationary through the entire
     // native tail, including caller restoration and promise reaction wiring.
@@ -12539,72 +12712,65 @@ fn asyncDrive(vm: *Interpreter, g: *Generator, kind: ResumeKind, val: Value) Eva
     const caller_roots = try ResumeCallerRoots.capture(vm);
     defer caller_roots.restore(vm);
     if (g.done) return;
-    g.async_suspension_frame = null;
-    g.async_parent_promise = null;
-    if (g.started) {
-        switch (kind) {
-            .send => try g.exec.stack.append(g.stackAllocator(vm.arena), val), // the awaited value
-            .throw_ => {
-                // An awaited rejection: route to a handler, else reject the result.
-                if (!try injectThrowAt(vm, g, val)) {
-                    g.done = true;
-                    if (g.env.disposables.items.len > 0 or g.env.dispose_pending != null) {
-                        try completeAsyncWithDisposal(vm, g, Value.undef(), val);
-                        return;
-                    }
-                    try promise.reject(vm, resultPromise(g), val);
-                    return;
-                }
-            },
-            .return_ => {},
-        }
-    }
-    g.started = true;
-    g.suspended = false;
 
-    vm.env = g.env;
-    vm.this_cell = g.this_cell;
-    if (g.this_cell) |tc| {
-        vm.this_value = tc.value();
-        vm.this_initialized = tc.isInitialized();
-    } else {
-        vm.this_value = g.this_value;
-        vm.this_initialized = g.this_initialized;
-    }
-    vm.call_state.home_object = g.home_object;
-    vm.call_state.super_ctor = g.super_ctor;
-    vm.new_target = g.new_target;
-    vm.call_state.direct_eval_new_target_allowed = g.direct_eval_new_target_allowed;
-    vm.call_state.import_meta_slot = g.import_meta_slot;
-    vm.call_state.import_meta_obj = if (g.import_meta_slot) |slot| slot.load() else null;
-    vm.call_state.cur_module = g.module_referrer;
+    const val_root = try vm.pushTempRoot(init_val);
+    defer vm.restoreTempRoots(val_root);
+    var cur_kind = init_kind;
+    var cur_val_fallback = init_val;
+
     try vm.stackGuard();
     vm.depth += 1;
     defer vm.depth -= 1;
 
-    const v = execLoop(vm, &g.exec, g.chunk, null, g, false) catch |e| {
-        if (e != error.Throw) return e;
-        g.done = true;
-        const reason = vm.exception;
-        vm.exception = Value.undef();
-        // DisposeResources for the body's `using` resources, threading the error.
-        if (g.env.disposables.items.len > 0 or g.env.dispose_pending != null) {
-            try completeAsyncWithDisposal(vm, g, Value.undef(), reason);
-            return;
+    while (true) {
+        if (g.done) return;
+        const cur_val = vm.tempRoot(val_root, cur_val_fallback);
+        g.async_suspension_frame = null;
+        g.async_parent_promise = null;
+        if (g.started) {
+            switch (cur_kind) {
+                .send => try g.exec.stack.append(g.stackAllocator(vm.arena), cur_val), // the awaited value
+                .throw_ => {
+                    // An awaited rejection: route to a handler, else reject the result.
+                    if (!try injectThrowAt(vm, g, cur_val)) {
+                        g.done = true;
+                        if (g.env.disposables.items.len > 0 or g.env.dispose_pending != null) {
+                            try completeAsyncWithDisposal(vm, g, Value.undef(), cur_val);
+                            return;
+                        }
+                        try promise.reject(vm, resultPromise(g), cur_val);
+                        return;
+                    }
+                },
+                .return_ => {},
+            }
         }
-        try promise.reject(vm, resultPromise(g), reason);
-        return;
-    };
-    if (g.suspended) {
-        // `await v`: Await first performs PromiseResolve(%Promise%, v), which is
-        // observable through a promise's `.constructor` getter, then resumes when
-        // that wrapper settles.
+        g.started = true;
         g.suspended = false;
-        const awaited = interp.promiseResolveValue(vm, v) catch |err| {
-            if (err != error.Throw) return err;
+
+        vm.env = g.env;
+        vm.this_cell = g.this_cell;
+        if (g.this_cell) |tc| {
+            vm.this_value = tc.value();
+            vm.this_initialized = tc.isInitialized();
+        } else {
+            vm.this_value = g.this_value;
+            vm.this_initialized = g.this_initialized;
+        }
+        vm.call_state.home_object = g.home_object;
+        vm.call_state.super_ctor = g.super_ctor;
+        vm.new_target = g.new_target;
+        vm.call_state.direct_eval_new_target_allowed = g.direct_eval_new_target_allowed;
+        vm.call_state.import_meta_slot = g.import_meta_slot;
+        vm.call_state.import_meta_obj = if (g.import_meta_slot) |slot| slot.load() else null;
+        vm.call_state.cur_module = g.module_referrer;
+
+        const v = execLoop(vm, &g.exec, g.chunk, null, g, false) catch |e| {
+            if (e != error.Throw) return e;
+            g.done = true;
             const reason = vm.exception;
             vm.exception = Value.undef();
-            g.done = true;
+            // DisposeResources for the body's `using` resources, threading the error.
             if (g.env.disposables.items.len > 0 or g.env.dispose_pending != null) {
                 try completeAsyncWithDisposal(vm, g, Value.undef(), reason);
                 return;
@@ -12612,36 +12778,53 @@ fn asyncDrive(vm: *Interpreter, g: *Generator, kind: ResumeKind, val: Value) Eva
             try promise.reject(vm, resultPromise(g), reason);
             return;
         };
-        const awaited_roots = try vm.pushTempRootSlice(&.{ awaited, Value.undef(), Value.undef() });
-        defer vm.restoreTempRoots(awaited_roots);
-        const parent = resultPromise(g);
-        gc_mod.barrierCellFrom(g, parent);
-        g.async_parent_promise = parent;
-        const onf = try gc_mod.allocObj(vm.arena);
-        onf.* = .{ .native = asyncOnFulfill, .private_data = @ptrCast(g) };
-        vm.setTempRoot(awaited_roots + 1, Value.obj(onf));
-        const onr = try gc_mod.allocObj(vm.arena);
-        onr.* = .{ .native = asyncOnReject, .private_data = @ptrCast(g) };
-        vm.setTempRoot(awaited_roots + 2, Value.obj(onr));
-        const cur_awaited_p: *promise.Promise = @ptrCast(@alignCast(vm.tempRoot(awaited_roots, awaited).asObj().promiseData().?));
-        _ = try promise.thenRetainingAsyncActivation(
-            vm,
-            cur_awaited_p,
-            vm.tempRoot(awaited_roots + 1, Value.obj(onf)),
-            vm.tempRoot(awaited_roots + 2, Value.obj(onr)),
-            @ptrCast(g),
-        );
-        const linked_awaited_p: *promise.Promise = @ptrCast(@alignCast(vm.tempRoot(awaited_roots, awaited).asObj().promiseData().?));
-        promise.linkAwaitingAsyncActivation(linked_awaited_p, @ptrCast(g));
+        if (g.suspended) {
+            // `await v`: Await first performs PromiseResolve(%Promise%, v), which is
+            // observable through a promise's `.constructor` getter. A synchronous
+            // throw from PromiseResolve routes back into enclosing try/catch/finally
+            // via `.throw_` instead of immediately aborting the async function.
+            g.suspended = false;
+            const awaited = interp.promiseResolveValue(vm, v) catch |err| {
+                if (err != error.Throw) return err;
+                const reason = vm.exception;
+                vm.exception = Value.undef();
+                cur_val_fallback = reason;
+                vm.setTempRoot(val_root, reason);
+                cur_kind = .throw_;
+                continue;
+            };
+            const awaited_roots = try vm.pushTempRootSlice(&.{ awaited, Value.undef(), Value.undef() });
+            defer vm.restoreTempRoots(awaited_roots);
+            const parent = resultPromise(g);
+            gc_mod.barrierCellFrom(g, parent);
+            g.async_parent_promise = parent;
+            const onf = try gc_mod.allocObj(vm.arena);
+            onf.* = .{ .native = asyncOnFulfill, .private_data = @ptrCast(g) };
+            vm.setTempRoot(awaited_roots + 1, Value.obj(onf));
+            const onr = try gc_mod.allocObj(vm.arena);
+            onr.* = .{ .native = asyncOnReject, .private_data = @ptrCast(g) };
+            vm.setTempRoot(awaited_roots + 2, Value.obj(onr));
+            const cur_awaited_p: *promise.Promise = @ptrCast(@alignCast(vm.tempRoot(awaited_roots, awaited).asObj().promiseData().?));
+            _ = try promise.thenRetainingAsyncActivation(
+                vm,
+                cur_awaited_p,
+                vm.tempRoot(awaited_roots + 1, Value.obj(onf)),
+                vm.tempRoot(awaited_roots + 2, Value.obj(onr)),
+                @ptrCast(g),
+            );
+            const linked_awaited_p: *promise.Promise = @ptrCast(@alignCast(vm.tempRoot(awaited_roots, awaited).asObj().promiseData().?));
+            promise.linkAwaitingAsyncActivation(linked_awaited_p, @ptrCast(g));
+            return;
+        }
+        g.done = true;
+        // DisposeResources for the body's top-level `using` resources at completion.
+        if (g.env.disposables.items.len > 0 or g.env.dispose_pending != null) {
+            try completeAsyncWithDisposal(vm, g, v, null);
+            return;
+        }
+        try promise.resolve(vm, resultPromise(g), v);
         return;
     }
-    g.done = true;
-    // DisposeResources for the body's top-level `using` resources at completion.
-    if (g.env.disposables.items.len > 0 or g.env.dispose_pending != null) {
-        try completeAsyncWithDisposal(vm, g, v, null);
-        return;
-    }
-    try promise.resolve(vm, resultPromise(g), v);
 }
 
 fn asyncOnFulfill(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -12670,58 +12853,108 @@ fn asyncOnReject(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
 // ---------------------------------------------------------------------------
 
 /// Build the async-generator object produced by calling an `async function*`.
-pub fn makeAsyncGenerator(vm: *Interpreter, initial_func: *Function, args: []const Value, this_val: Value) EvalError!Value {
-    const chunk = initial_func.gen_chunk orelse
+pub fn makeAsyncGenerator(vm: *Interpreter, func: *Function, args: []const Value, this_val: Value) EvalError!Value {
+    const chunk = func.gen_chunk orelse
         return vm.throwError("TypeError", "async generator body uses syntax not yet supported by the VM");
-    const genv = try gc_mod.allocEnv(vm.arena);
-    vm.initEnvironment(genv, initial_func.closure, true);
-    try genv.put("arguments", try vm.createArgumentsObject(initial_func, args, genv));
-    const bound_this = try bindThisForCall(vm, initial_func, this_val);
-    var start: SuspendableStart = undefined;
-    start.enter(vm, initial_func, genv, bound_this);
-    defer start.leave(vm);
-    try vm.bindFunctionParams(initial_func, args);
-    // Separate body var-env when the params contain a default (see makeGenerator).
-    const func = start.roots.function;
-    const body_env = try paramsBodyVarEnv(vm, func, vm.env);
-    const lexical_env = try bodyLexicalEnv(vm, body_env);
+    const caller_roots = try ResumeCallerRoots.capture(vm);
+    defer caller_roots.restore(vm);
+    const saved_strict = vm.strict;
+    const saved_private_map = vm.call_state.current_private_map;
+    defer {
+        vm.strict = saved_strict;
+        vm.call_state.current_private_map = saved_private_map;
+    }
 
+    var arg_buf: Interpreter.RootedArgBuffer = .{};
+    defer arg_buf.deinit(vm);
+    const rooted_args = if (args.len > 0) try arg_buf.copyFrom(vm, args) else args;
+    const fn_roots = try vm.pushTempRootSlice(&.{
+        if (func.obj) |fobj| Value.obj(fobj) else Value.undef(),
+        this_val,
+        Value.undef(), // bound_this
+        Value.undef(), // generator obj
+    });
+    defer vm.restoreTempRoots(fn_roots);
+    const liveFunc = struct {
+        fn get(interp_ptr: *Interpreter, root_idx: usize, fallback: *Function) *Function {
+            if (fallback.obj) |fobj| {
+                const cur = interp_ptr.tempRoot(root_idx, Value.obj(fobj)).asObj();
+                if (cur.jsFunction()) |erased| return @ptrCast(@alignCast(erased));
+            }
+            return fallback;
+        }
+    }.get;
+
+    const genv0 = try gc_mod.allocEnv(vm.arena);
+    const genv_root = try vm.pushTempEnvRoot(genv0);
+    defer vm.restoreTempEnvRoots(genv_root);
+    const f0 = liveFunc(vm, fn_roots, func);
+    vm.initEnvironment(genv0, f0.closure, true);
+
+    const args_obj = try vm.createArgumentsObject(f0, rooted_args, vm.tempEnvRoot(genv_root, genv0));
+    try vm.tempEnvRoot(genv_root, genv0).put("arguments", args_obj);
+
+    const bound_this0 = try bindThisForCall(vm, liveFunc(vm, fn_roots, func), vm.tempRoot(fn_roots + 1, this_val));
+    vm.setTempRoot(fn_roots + 2, bound_this0);
+
+    const f1 = liveFunc(vm, fn_roots, func);
+    vm.env = vm.tempEnvRoot(genv_root, genv0);
+    vm.this_value = vm.tempRoot(fn_roots + 2, bound_this0);
+    vm.call_state.home_object = f1.home_object;
+    vm.call_state.super_ctor = f1.super_ctor;
+    vm.this_initialized = true;
+    vm.this_cell = null;
+    vm.new_target = Value.undef();
+    vm.call_state.direct_eval_new_target_allowed = true;
+    vm.call_state.import_meta_slot = f1.import_meta_slot;
+    vm.call_state.import_meta_obj = if (f1.import_meta_slot) |slot| slot.load() else null;
+    vm.call_state.cur_module = f1.module_referrer;
+    vm.strict = f1.is_strict;
+    vm.call_state.current_private_map = f1.private_map;
+    vm.call_state.current_code_owner = f1.code_owner;
+    try vm.bindFunctionParams(f1, rooted_args);
+
+    // Separate body var-env when the params contain a default (see makeGenerator).
+    const body_env0 = try paramsBodyVarEnv(vm, liveFunc(vm, fn_roots, func), vm.tempEnvRoot(genv_root, genv0));
+    const body_env_root = try vm.pushTempEnvRoot(body_env0);
+    defer vm.restoreTempEnvRoots(body_env_root);
+    const lexical_env0 = try bodyLexicalEnv(vm, vm.tempEnvRoot(body_env_root, body_env0));
+    const lexical_env_root = try vm.pushTempEnvRoot(lexical_env0);
+    defer vm.restoreTempEnvRoots(lexical_env_root);
+
+    // Allocate and root `obj` BEFORE `allocGenerator` so `g` is never unrooted
+    // across `allocObj`, then emit write barrier `obj -> g`.
+    const obj0 = try gc_mod.allocObj(vm.arena);
+    obj0.* = .{};
+    vm.setTempRoot(fn_roots + 3, Value.obj(obj0));
     const g = try gc_mod.allocGenerator(vm.arena);
+    const f2 = liveFunc(vm, fn_roots, func);
+    const live_lex_env = vm.tempEnvRoot(lexical_env_root, lexical_env0);
     g.* = .{
         .chunk = chunk,
-        .function_name = func.name,
-        .function_identity = @intFromPtr(func),
-        .definition_location = func.definition_location,
-        .strict = func.is_strict,
-        .private_map = func.private_map,
-        .code_owner = func.code_owner,
-        .field_init_ctx = func.is_arrow and func.field_init_ctx,
-        .env = lexical_env,
-        .this_value = vm.this_value,
-        .home_object = func.home_object,
-        .super_ctor = func.super_ctor,
-        .import_meta_slot = func.import_meta_slot,
-        .module_referrer = func.module_referrer,
+        .function_name = f2.name,
+        .function_identity = @intFromPtr(f2),
+        .definition_location = f2.definition_location,
+        .strict = f2.is_strict,
+        .private_map = f2.private_map,
+        .code_owner = f2.code_owner,
+        .field_init_ctx = f2.is_arrow and f2.field_init_ctx,
+        .env = live_lex_env,
+        .this_value = vm.tempRoot(fn_roots + 2, bound_this0),
+        .home_object = f2.home_object,
+        .super_ctor = f2.super_ctor,
+        .import_meta_slot = f2.import_meta_slot,
+        .module_referrer = f2.module_referrer,
         .is_async_gen = true,
     };
     gc_mod.initGeneratorBacking(g);
-    const obj = try gc_mod.allocObj(vm.arena);
-    obj.* = .{};
-    try obj.setGenerator(vm.arena, @ptrCast(g));
-    const obj_root = try vm.pushTempRoot(Value.obj(obj));
-    defer vm.restoreTempRoots(obj_root);
-    const fobj_root: ?usize = if (func.obj) |fobj| try vm.pushTempRoot(Value.obj(fobj)) else null;
-    defer if (fobj_root) |root| vm.restoreTempRoots(root);
-    // The instance's [[Prototype]] is the async-generator function's own
-    // `.prototype` object, whose own [[Prototype]] is %AsyncGeneratorPrototype%
-    // (itself chaining to %AsyncIteratorPrototype% for the helper methods), per
-    // OrdinaryCreateFromConstructor. Falls back to %AsyncGeneratorPrototype% if
-    // `.prototype` was reassigned to a non-object. `next`/`return`/`throw` are
-    // still served by the gen special-case in `builtinMethod`.
+    const live_obj0 = vm.tempRoot(fn_roots + 3, Value.obj(obj0)).asObj();
+    try live_obj0.setGenerator(vm.arena, @ptrCast(g));
+    gc_mod.barrierCellFrom(live_obj0, g);
     set_proto: {
         if (func.obj) |fobj| {
-            const fp = try vm.getProperty(vm.tempRoot(fobj_root.?, Value.obj(fobj)), "prototype");
-            const cur_obj = vm.tempRoot(obj_root, Value.obj(obj)).asObj();
+            const fp = try vm.getProperty(vm.tempRoot(fn_roots, Value.obj(fobj)), "prototype");
+            const cur_obj = vm.tempRoot(fn_roots + 3, Value.obj(obj0)).asObj();
             // GetPrototypeFromConstructor: only an *Object* `.prototype` is used;
             // a Symbol/BigInt (object-tagged here) is "not Object" and falls back.
             if (fp.isObject() and !fp.asObj().is_symbol and !fp.asObj().is_bigint) {
@@ -12731,14 +12964,14 @@ pub fn makeAsyncGenerator(vm: *Interpreter, initial_func: *Function, args: []con
             }
         }
         if (func.obj) |fobj| {
-            const cur_fobj = vm.tempRoot(fobj_root.?, Value.obj(fobj)).asObj();
+            const cur_fobj = vm.tempRoot(fn_roots, Value.obj(fobj)).asObj();
             const gen_proto = try vm.functionRealmIntrinsicObject(cur_fobj, "\x00AsyncGenProto");
-            const cur_obj = vm.tempRoot(obj_root, Value.obj(obj)).asObj();
+            const cur_obj = vm.tempRoot(fn_roots + 3, Value.obj(obj0)).asObj();
             cur_obj.setProtoAtomic(gen_proto);
             gc_mod.barrierCellFrom(cur_obj, gen_proto);
         }
     }
-    return vm.tempRoot(obj_root, Value.obj(obj));
+    return vm.tempRoot(fn_roots + 3, Value.obj(obj0));
 }
 
 /// `asyncGen.next/return/throw(v)` — enqueue a request and return a promise for
@@ -12880,21 +13113,13 @@ fn agResume(vm: *Interpreter, g: *Generator, kind: ResumeKind, val: Value) EvalE
 
     const v = execLoop(vm, &g.exec, g.chunk, null, g, false) catch |e| {
         if (e != error.Throw) return e;
-        var reason = vm.exception;
+        const reason = vm.exception;
         vm.exception = Value.undef();
-        // DisposeResources for the body's `using` resources, threading the error.
-        if (g.env.disposables.items.len > 0) {
-            if (vm.disposeScope(g.env, reason) catch null) |de| reason = de;
-        }
         return .{ .threw = reason };
     };
     if (g.suspended) {
         g.suspended = false;
         return if (g.suspend_kind == .await) .{ .awaited = v } else .{ .yielded = v };
-    }
-    // DisposeResources for the body's top-level `using` resources at completion.
-    if (g.env.disposables.items.len > 0) {
-        if (vm.disposeScope(g.env, null) catch null) |de| return .{ .threw = de };
     }
     return .{ .returned = v };
 }
@@ -12911,161 +13136,247 @@ fn agFront(g: *Generator) ?AsyncGenRequest {
     return g.frontRequest();
 }
 
-fn agRemoveFrontAndContinue(vm: *Interpreter, g: *Generator) EvalError!void {
-    var next_req: ?AsyncGenRequest = null;
-    var drain_done = false;
+const AgPopNext = union(enum) {
+    done,
+    drain_done,
+    next: AsyncGenRequest,
+};
+
+fn agPopFrontNext(g: *Generator) AgPopNext {
     g.lockRequests();
+    defer g.unlockRequests();
     _ = g.popRequest();
-    if (g.done)
-        drain_done = true
-    else if (g.frontRequest()) |front|
-        next_req = front
-    else
-        g.pumping = false;
-    g.unlockRequests();
-    if (drain_done)
-        try agDrainDone(vm, g)
-    else if (next_req) |req|
-        try agStep(vm, g, req.kind, req.value);
+    if (g.done) return .drain_done;
+    if (g.frontRequest()) |front| return .{ .next = front };
+    g.pumping = false;
+    return .done;
 }
 
-fn agStep(vm: *Interpreter, g: *Generator, kind: ResumeKind, val: Value) EvalError!void {
+fn agStep(vm: *Interpreter, g: *Generator, init_kind: ResumeKind, init_val: Value) EvalError!void {
     std.debug.assert(g.running.load(.acquire));
-    if (agFront(g) == null) return;
-    // Reserve the entire native tail's Value slots before resuming. The body,
-    // PromiseResolve, iterator-result creation and reaction allocation may each
-    // reach a moving safepoint; no copied request/result pointer is allowed to
-    // survive one in an unrewritable local.
-    const roots = try vm.pushTempRootSlice(&.{ val, Value.undef(), Value.undef(), Value.undef(), Value.undef(), Value.undef() });
+    // Reserve the entire native tail's Value slots before resuming and drive
+    // queued requests iteratively in a trampoline loop (O(1) C stack depth).
+    const roots = try vm.pushTempRootSlice(&.{ init_val, Value.undef(), Value.undef(), Value.undef(), Value.undef(), Value.undef() });
     defer vm.restoreTempRoots(roots);
-    const step = try agResume(vm, g, kind, vm.tempRoot(roots, val));
-    const step_value = switch (step) {
-        .awaited => |value_v| value_v,
-        .yielded => |value_v| value_v,
-        .returned => |value_v| value_v,
-        .returned_await => |value_v| value_v,
-        .return_await_finally => |value_v| value_v,
-        .threw => |value_v| value_v,
-    };
-    vm.setTempRoot(roots + 1, step_value);
-    const front_req = agFront(g) orelse return;
-    vm.setTempRoot(roots + 2, Value.obj(front_req.result));
-    switch (step) {
-        .awaited => {
-            const wrapped = interp.promiseResolveValue(vm, vm.tempRoot(roots + 1, step_value)) catch |err| {
-                if (err != error.Throw) return err;
-                const reason = vm.exception;
-                vm.setTempRoot(roots + 3, reason);
-                vm.exception = Value.undef();
-                return agStep(vm, g, .throw_, vm.tempRoot(roots + 3, reason));
-            };
-            vm.setTempRoot(roots + 3, wrapped);
-            const parent_object = vm.tempRoot(roots + 2, Value.obj(front_req.result)).asObj();
-            const parent: *promise.Promise = @ptrCast(@alignCast(parent_object.promiseData().?));
-            gc_mod.barrierCellFrom(g, parent);
-            g.async_parent_promise = parent;
-            const onf = try gc_mod.allocObj(vm.arena);
-            onf.* = .{ .native = agOnFulfill, .private_data = @ptrCast(g) };
-            vm.setTempRoot(roots + 4, Value.obj(onf));
-            const onr = try gc_mod.allocObj(vm.arena);
-            onr.* = .{ .native = agOnReject, .private_data = @ptrCast(g) };
-            vm.setTempRoot(roots + 5, Value.obj(onr));
-            const current_awaited: *promise.Promise = @ptrCast(@alignCast(vm.tempRoot(roots + 3, wrapped).asObj().promiseData().?));
-            _ = try promise.thenRetainingAsyncActivation(
-                vm,
-                current_awaited,
-                vm.tempRoot(roots + 4, Value.obj(onf)),
-                vm.tempRoot(roots + 5, Value.obj(onr)),
-                @ptrCast(g),
-            );
-            promise.linkAwaitingAsyncActivation(current_awaited, @ptrCast(g));
-        },
-        .yielded => {
-            const result = try makeIterResult(vm, vm.tempRoot(roots + 1, step_value), false);
-            vm.setTempRoot(roots + 3, result);
-            const front = vm.tempRoot(roots + 2, Value.obj(front_req.result)).asObj();
-            try promise.resolve(vm, @ptrCast(@alignCast(front.promiseData().?)), vm.tempRoot(roots + 3, result));
-            try agRemoveFrontAndContinue(vm, g);
-        },
-        .returned => {
-            g.done = true;
-            const result = try makeIterResult(vm, vm.tempRoot(roots + 1, step_value), true);
-            vm.setTempRoot(roots + 3, result);
-            const front = vm.tempRoot(roots + 2, Value.obj(front_req.result)).asObj();
-            try promise.resolve(vm, @ptrCast(@alignCast(front.promiseData().?)), vm.tempRoot(roots + 3, result));
-            try agRemoveFrontAndContinue(vm, g);
-        },
-        .returned_await => {
-            // AsyncGeneratorAwaitReturn: await the return value, then resolve the
-            // request as a done result (the front request stays queued until the
-            // await callback settles it).
-            const can_resume_abrupt = g.started and !g.done;
-            const wrapped = interp.promiseResolveValue(vm, vm.tempRoot(roots + 1, step_value)) catch |err| {
-                if (err != error.Throw) return err;
-                const reason = vm.exception;
-                vm.setTempRoot(roots + 3, reason);
-                vm.exception = Value.undef();
-                if (can_resume_abrupt) return agStep(vm, g, .throw_, vm.tempRoot(roots + 3, reason));
-                g.done = true;
-                const front = vm.tempRoot(roots + 2, Value.obj(front_req.result)).asObj();
-                try promise.reject(vm, @ptrCast(@alignCast(front.promiseData().?)), vm.tempRoot(roots + 3, reason));
-                try agRemoveFrontAndContinue(vm, g);
+    var cur_kind = init_kind;
+    var cur_val = init_val;
+
+    while (true) {
+        if (agFront(g) == null) return;
+        const step = try agResume(vm, g, cur_kind, vm.tempRoot(roots, cur_val));
+        const step_value = switch (step) {
+            .awaited => |value_v| value_v,
+            .yielded => |value_v| value_v,
+            .returned => |value_v| value_v,
+            .returned_await => |value_v| value_v,
+            .return_await_finally => |value_v| value_v,
+            .threw => |value_v| value_v,
+        };
+        vm.setTempRoot(roots + 1, step_value);
+        const front_req = agFront(g) orelse return;
+        vm.setTempRoot(roots + 2, Value.obj(front_req.result));
+        switch (step) {
+            .awaited => {
+                const wrapped = interp.promiseResolveValue(vm, vm.tempRoot(roots + 1, step_value)) catch |err| {
+                    if (err != error.Throw) return err;
+                    const reason = vm.exception;
+                    cur_val = reason;
+                    vm.setTempRoot(roots, reason);
+                    vm.exception = Value.undef();
+                    cur_kind = .throw_;
+                    continue;
+                };
+                vm.setTempRoot(roots + 3, wrapped);
+                const parent_object = vm.tempRoot(roots + 2, Value.obj(front_req.result)).asObj();
+                const parent: *promise.Promise = @ptrCast(@alignCast(parent_object.promiseData().?));
+                gc_mod.barrierCellFrom(g, parent);
+                g.async_parent_promise = parent;
+                const onf = try gc_mod.allocObj(vm.arena);
+                onf.* = .{ .native = agOnFulfill, .private_data = @ptrCast(g) };
+                vm.setTempRoot(roots + 4, Value.obj(onf));
+                const onr = try gc_mod.allocObj(vm.arena);
+                onr.* = .{ .native = agOnReject, .private_data = @ptrCast(g) };
+                vm.setTempRoot(roots + 5, Value.obj(onr));
+                const current_awaited: *promise.Promise = @ptrCast(@alignCast(vm.tempRoot(roots + 3, wrapped).asObj().promiseData().?));
+                _ = try promise.thenRetainingAsyncActivation(
+                    vm,
+                    current_awaited,
+                    vm.tempRoot(roots + 4, Value.obj(onf)),
+                    vm.tempRoot(roots + 5, Value.obj(onr)),
+                    @ptrCast(g),
+                );
+                const linked_awaited: *promise.Promise = @ptrCast(@alignCast(vm.tempRoot(roots + 3, wrapped).asObj().promiseData().?));
+                promise.linkAwaitingAsyncActivation(linked_awaited, @ptrCast(g));
                 return;
-            };
-            vm.setTempRoot(roots + 3, wrapped);
-            g.done = true;
-            const onf = try gc_mod.allocObj(vm.arena);
-            onf.* = .{ .native = agReturnFulfill, .private_data = @ptrCast(g) };
-            vm.setTempRoot(roots + 4, Value.obj(onf));
-            const onr = try gc_mod.allocObj(vm.arena);
-            onr.* = .{ .native = agReturnReject, .private_data = @ptrCast(g) };
-            vm.setTempRoot(roots + 5, Value.obj(onr));
-            const wrapped_promise: *promise.Promise = @ptrCast(@alignCast(vm.tempRoot(roots + 3, wrapped).asObj().promiseData().?));
-            _ = try promise.then(
-                vm,
-                wrapped_promise,
-                vm.tempRoot(roots + 4, Value.obj(onf)),
-                vm.tempRoot(roots + 5, Value.obj(onr)),
-            );
-        },
-        .return_await_finally => {
-            // Await `.return(v)` before entering enclosing `finally` blocks:
-            // fulfillment resumes `.return_` with the unwrapped value; rejection
-            // resumes `.throw_` so enclosing `try/catch/finally` can observe it.
-            const wrapped = interp.promiseResolveValue(vm, vm.tempRoot(roots + 1, step_value)) catch |err| {
-                if (err != error.Throw) return err;
-                const reason = vm.exception;
-                vm.setTempRoot(roots + 3, reason);
-                vm.exception = Value.undef();
-                return agStep(vm, g, .throw_, vm.tempRoot(roots + 3, reason));
-            };
-            vm.setTempRoot(roots + 3, wrapped);
-            const parent_object = vm.tempRoot(roots + 2, Value.obj(front_req.result)).asObj();
-            const parent: *promise.Promise = @ptrCast(@alignCast(parent_object.promiseData().?));
-            gc_mod.barrierCellFrom(g, parent);
-            g.async_parent_promise = parent;
-            const onf = try gc_mod.allocObj(vm.arena);
-            onf.* = .{ .native = agReturnFinallyFulfill, .private_data = @ptrCast(g) };
-            vm.setTempRoot(roots + 4, Value.obj(onf));
-            const onr = try gc_mod.allocObj(vm.arena);
-            onr.* = .{ .native = agOnReject, .private_data = @ptrCast(g) };
-            vm.setTempRoot(roots + 5, Value.obj(onr));
-            const current_awaited: *promise.Promise = @ptrCast(@alignCast(vm.tempRoot(roots + 3, wrapped).asObj().promiseData().?));
-            _ = try promise.thenRetainingAsyncActivation(
-                vm,
-                current_awaited,
-                vm.tempRoot(roots + 4, Value.obj(onf)),
-                vm.tempRoot(roots + 5, Value.obj(onr)),
-                @ptrCast(g),
-            );
-            promise.linkAwaitingAsyncActivation(current_awaited, @ptrCast(g));
-        },
-        .threw => {
-            g.done = true;
-            const front = vm.tempRoot(roots + 2, Value.obj(front_req.result)).asObj();
-            try promise.reject(vm, @ptrCast(@alignCast(front.promiseData().?)), vm.tempRoot(roots + 1, step_value));
-            try agRemoveFrontAndContinue(vm, g);
-        },
+            },
+            .yielded => {
+                const result = try makeIterResult(vm, vm.tempRoot(roots + 1, step_value), false);
+                vm.setTempRoot(roots + 3, result);
+                const front = vm.tempRoot(roots + 2, Value.obj(front_req.result)).asObj();
+                try promise.resolve(vm, @ptrCast(@alignCast(front.promiseData().?)), vm.tempRoot(roots + 3, result));
+                switch (agPopFrontNext(g)) {
+                    .done => return,
+                    .drain_done => {
+                        try agDrainDone(vm, g);
+                        return;
+                    },
+                    .next => |req| {
+                        cur_kind = req.kind;
+                        cur_val = req.value;
+                        vm.setTempRoot(roots, req.value);
+                        continue;
+                    },
+                }
+            },
+            .returned => {
+                g.done = true;
+                if (g.env.disposables.items.len > 0 or g.env.dispose_pending != null) {
+                    try completeAsyncWithDisposal(vm, g, vm.tempRoot(roots + 1, step_value), null);
+                    return;
+                }
+                const result = try makeIterResult(vm, vm.tempRoot(roots + 1, step_value), true);
+                vm.setTempRoot(roots + 3, result);
+                const front = vm.tempRoot(roots + 2, Value.obj(front_req.result)).asObj();
+                try promise.resolve(vm, @ptrCast(@alignCast(front.promiseData().?)), vm.tempRoot(roots + 3, result));
+                switch (agPopFrontNext(g)) {
+                    .done => return,
+                    .drain_done => {
+                        try agDrainDone(vm, g);
+                        return;
+                    },
+                    .next => |req| {
+                        cur_kind = req.kind;
+                        cur_val = req.value;
+                        vm.setTempRoot(roots, req.value);
+                        continue;
+                    },
+                }
+            },
+            .returned_await => {
+                // AsyncGeneratorAwaitReturn: await the return value, then resolve
+                // the request as a done result. When enclosing `catch` handlers
+                // exist, do NOT mark `g.done = true` before awaiting so a rejected
+                // promise routes to `agOnReject` (`.throw_`) and enters `catch`.
+                const can_resume_abrupt = g.started and !g.done;
+                const has_catch_handlers = can_resume_abrupt and g.exec.handlers.items.len > 0;
+                const wrapped = interp.promiseResolveValue(vm, vm.tempRoot(roots + 1, step_value)) catch |err| {
+                    if (err != error.Throw) return err;
+                    const reason = vm.exception;
+                    cur_val = reason;
+                    vm.setTempRoot(roots, reason);
+                    vm.exception = Value.undef();
+                    if (can_resume_abrupt) {
+                        cur_kind = .throw_;
+                        continue;
+                    }
+                    g.done = true;
+                    const front = vm.tempRoot(roots + 2, Value.obj(front_req.result)).asObj();
+                    try promise.reject(vm, @ptrCast(@alignCast(front.promiseData().?)), vm.tempRoot(roots, cur_val));
+                    switch (agPopFrontNext(g)) {
+                        .done => return,
+                        .drain_done => {
+                            try agDrainDone(vm, g);
+                            return;
+                        },
+                        .next => |req| {
+                            cur_kind = req.kind;
+                            vm.setTempRoot(roots, req.value);
+                            continue;
+                        },
+                    }
+                };
+                vm.setTempRoot(roots + 3, wrapped);
+                if (!has_catch_handlers) g.done = true;
+                const parent_object = vm.tempRoot(roots + 2, Value.obj(front_req.result)).asObj();
+                const parent: *promise.Promise = @ptrCast(@alignCast(parent_object.promiseData().?));
+                gc_mod.barrierCellFrom(g, parent);
+                g.async_parent_promise = parent;
+                const onf = try gc_mod.allocObj(vm.arena);
+                onf.* = .{ .native = agReturnFulfill, .private_data = @ptrCast(g) };
+                vm.setTempRoot(roots + 4, Value.obj(onf));
+                const onr = try gc_mod.allocObj(vm.arena);
+                onr.* = .{ .native = if (has_catch_handlers) agOnReject else agReturnReject, .private_data = @ptrCast(g) };
+                vm.setTempRoot(roots + 5, Value.obj(onr));
+                const wrapped_promise: *promise.Promise = @ptrCast(@alignCast(vm.tempRoot(roots + 3, wrapped).asObj().promiseData().?));
+                if (has_catch_handlers) {
+                    _ = try promise.thenRetainingAsyncActivation(
+                        vm,
+                        wrapped_promise,
+                        vm.tempRoot(roots + 4, Value.obj(onf)),
+                        vm.tempRoot(roots + 5, Value.obj(onr)),
+                        @ptrCast(g),
+                    );
+                    const linked_awaited: *promise.Promise = @ptrCast(@alignCast(vm.tempRoot(roots + 3, wrapped).asObj().promiseData().?));
+                    promise.linkAwaitingAsyncActivation(linked_awaited, @ptrCast(g));
+                } else {
+                    _ = try promise.then(
+                        vm,
+                        wrapped_promise,
+                        vm.tempRoot(roots + 4, Value.obj(onf)),
+                        vm.tempRoot(roots + 5, Value.obj(onr)),
+                    );
+                }
+                return;
+            },
+            .return_await_finally => {
+                // Await `.return(v)` before entering enclosing `finally` blocks:
+                // fulfillment resumes `.return_` with the unwrapped value; rejection
+                // resumes `.throw_` so enclosing `try/catch/finally` can observe it.
+                const wrapped = interp.promiseResolveValue(vm, vm.tempRoot(roots + 1, step_value)) catch |err| {
+                    if (err != error.Throw) return err;
+                    const reason = vm.exception;
+                    cur_val = reason;
+                    vm.setTempRoot(roots, reason);
+                    vm.exception = Value.undef();
+                    cur_kind = .throw_;
+                    continue;
+                };
+                vm.setTempRoot(roots + 3, wrapped);
+                const parent_object = vm.tempRoot(roots + 2, Value.obj(front_req.result)).asObj();
+                const parent: *promise.Promise = @ptrCast(@alignCast(parent_object.promiseData().?));
+                gc_mod.barrierCellFrom(g, parent);
+                g.async_parent_promise = parent;
+                const onf = try gc_mod.allocObj(vm.arena);
+                onf.* = .{ .native = agReturnFinallyFulfill, .private_data = @ptrCast(g) };
+                vm.setTempRoot(roots + 4, Value.obj(onf));
+                const onr = try gc_mod.allocObj(vm.arena);
+                onr.* = .{ .native = agOnReject, .private_data = @ptrCast(g) };
+                vm.setTempRoot(roots + 5, Value.obj(onr));
+                const current_awaited: *promise.Promise = @ptrCast(@alignCast(vm.tempRoot(roots + 3, wrapped).asObj().promiseData().?));
+                _ = try promise.thenRetainingAsyncActivation(
+                    vm,
+                    current_awaited,
+                    vm.tempRoot(roots + 4, Value.obj(onf)),
+                    vm.tempRoot(roots + 5, Value.obj(onr)),
+                    @ptrCast(g),
+                );
+                const linked_awaited: *promise.Promise = @ptrCast(@alignCast(vm.tempRoot(roots + 3, wrapped).asObj().promiseData().?));
+                promise.linkAwaitingAsyncActivation(linked_awaited, @ptrCast(g));
+                return;
+            },
+            .threw => {
+                g.done = true;
+                if (g.env.disposables.items.len > 0 or g.env.dispose_pending != null) {
+                    try completeAsyncWithDisposal(vm, g, Value.undef(), vm.tempRoot(roots + 1, step_value));
+                    return;
+                }
+                const front = vm.tempRoot(roots + 2, Value.obj(front_req.result)).asObj();
+                try promise.reject(vm, @ptrCast(@alignCast(front.promiseData().?)), vm.tempRoot(roots + 1, step_value));
+                switch (agPopFrontNext(g)) {
+                    .done => return,
+                    .drain_done => {
+                        try agDrainDone(vm, g);
+                        return;
+                    },
+                    .next => |req| {
+                        cur_kind = req.kind;
+                        cur_val = req.value;
+                        vm.setTempRoot(roots, req.value);
+                        continue;
+                    },
+                }
+            },
+        }
     }
 }
 
@@ -13213,8 +13524,13 @@ fn agReturnFulfill(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     const fulfilled = if (args.len > 0) args[0] else Value.undef();
     const roots = try vm.pushTempRootSlice(&.{ fulfilled, Value.undef(), Value.undef() });
     defer vm.restoreTempRoots(roots);
+    g.done = true;
     const front_req = agFront(g) orelse return Value.undef();
     vm.setTempRoot(roots + 1, Value.obj(front_req.result));
+    if (g.env.disposables.items.len > 0 or g.env.dispose_pending != null) {
+        try completeAsyncWithDisposal(vm, g, vm.tempRoot(roots, fulfilled), null);
+        return Value.undef();
+    }
     const result = try makeIterResult(vm, vm.tempRoot(roots, fulfilled), true);
     vm.setTempRoot(roots + 2, result);
     const front = vm.tempRoot(roots + 1, Value.obj(front_req.result)).asObj();
@@ -13321,7 +13637,8 @@ pub fn traceNativePrivateData(o: *value.Object, v: anytype) void {
     }
     if (nf == asyncOnFulfill or nf == asyncOnReject or
         nf == agOnFulfill or nf == agOnReject or
-        nf == agReturnFulfill or nf == agReturnReject)
+        nf == agReturnFulfill or nf == agReturnReject or
+        nf == agReturnFinallyFulfill)
     {
         const g: *Generator = @ptrCast(@alignCast(pd));
         v.mark(g);
@@ -13352,6 +13669,7 @@ pub fn relocateNativePrivateData(o: *value.Object, v: anytype) void {
     if (nf == asyncOnFulfill or nf == asyncOnReject or
         nf == agOnFulfill or nf == agOnReject or
         nf == agReturnFulfill or nf == agReturnReject or
+        nf == agReturnFinallyFulfill or
         nf == agDoneReturnFulfill or nf == agDoneReturnReject)
     {
         gc_relocation.rewriteOptionalSlot(v, anyopaque, &o.private_data);
@@ -14415,15 +14733,11 @@ fn callValue(vm: *Interpreter, callee: Value, args: []const Value, this_val: Val
     return vm.callValueWithThisAtSite(callee, args, this_val, site);
 }
 
-/// `recv.name(args)` — mirrors the tree-walker's `callMethod`: a real (possibly
-/// user-overridden) method property on the receiver/prototype chain wins over the
-/// engine's native fast-path, which remains the implementation of the unshadowed
-/// intrinsics and the fallback for synthesized-only method names.
+/// `recv.name(args)` — mirrors the tree-walker's `callMethod`: resolve the
+/// property on the receiver/prototype chain and invoke it directly without
+/// resurrecting deleted, uninherited, or non-callable built-in methods.
 fn invokeMethod(vm: *Interpreter, recv: Value, name: []const u8, args: []const Value, site: interp.CallSite) EvalError!Value {
     const method = try vm.getProperty(recv, name);
-    if (method.isObject() and method.asObj().isCallableObject())
-        return callValue(vm, method, args, recv, site);
-    if (try vm.builtinMethod(recv, name, args)) |r| return r;
     return callValue(vm, method, args, recv, site);
 }
 

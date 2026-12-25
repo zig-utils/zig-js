@@ -44,7 +44,7 @@ pub const Condition = enum(u4) {
     gt = 12,
     le = 13,
 
-    fn inverted(self: Condition) Condition {
+    pub fn inverted(self: Condition) Condition {
         return @fromBackingInt(@intCast(@backingInt(self) ^ 1));
     }
 };

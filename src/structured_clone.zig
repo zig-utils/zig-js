@@ -364,8 +364,14 @@ const Serializer = struct {
         errdefer s.w.gpa.free(holes);
         @memcpy(elements, o.elementsItems());
         const hole_map = o.holesMap();
+        const has_attrs = o.attrsMap() != null;
+        var key_buf: [24]u8 = undefined;
         for (elements, 0..) |el, i| {
-            const hole = if (hole_map) |h| h.index.containsContext(i, h.hash_context) else false;
+            var hole = if (hole_map) |h| h.index.containsContext(i, h.hash_context) else false;
+            if (!hole and has_attrs) {
+                const idx_key = std.fmt.bufPrint(&key_buf, "{d}", .{i}) catch unreachable;
+                if (!o.getAttr(idx_key).enumerable) hole = true;
+            }
             holes[i] = hole;
             try s.rootSnapshotValue(if (hole) Value.undef() else el);
         }
@@ -492,7 +498,15 @@ const Serializer = struct {
                 return s.throwClone("DataCloneError: detached ArrayBuffer cannot be cloned");
             }
             const max_len = ab.max_byte_length;
-            const copied = s.w.gpa.dupe(u8, ab.bytes()) catch {
+            const live_bytes = ab.bytes();
+            // Enforce message byte limit BEFORE duplicating arbitrarily large buffers (#255).
+            const wire_needed = 1 + @sizeOf(u64) + @sizeOf(u32) + live_bytes.len;
+            if (wire_needed > s.w.limit -| s.w.out.items.len) {
+                ab.unlockBuffer();
+                s.w.limit_exceeded = true;
+                return error.OutOfMemory;
+            }
+            const copied = s.w.gpa.dupe(u8, live_bytes) catch {
                 ab.unlockBuffer();
                 return error.OutOfMemory;
             };
@@ -623,10 +637,11 @@ const Serializer = struct {
             }
             return;
         }
-        if (o.object(s.self).getOwn("\x00blobbuf")) |bufv| {
+        if (o.object(s.self).behavior.is_blob) {
             // Blob/File: copy the byte payload, MIME type, and (File) name/mtime.
+            const bufv = o.object(s.self).getOwn("\x00blobbuf") orelse Value.undef();
             const buffer = try RootedValue.init(s.self, bufv);
-            const is_file = o.object(s.self).getOwn("\x00filename") != null;
+            const is_file = o.object(s.self).behavior.is_file;
             try s.w.tag(if (is_file) .file else .blob);
             const current_buffer = buffer.get(s.self);
             var copied_blob: ?[]u8 = null;
@@ -635,6 +650,12 @@ const Serializer = struct {
                 if (current_buffer.asObj().arrayBuffer()) |ab| {
                     ab.lockBuffer();
                     const slice = if (!ab.isDetached()) ab.bytes() else &.{};
+                    const wire_needed = @sizeOf(u32) + slice.len;
+                    if (wire_needed > s.w.limit -| s.w.out.items.len) {
+                        ab.unlockBuffer();
+                        s.w.limit_exceeded = true;
+                        return error.OutOfMemory;
+                    }
                     const duped = s.w.gpa.dupe(u8, slice) catch {
                         ab.unlockBuffer();
                         return error.OutOfMemory;
@@ -709,14 +730,21 @@ const Serializer = struct {
             count = std.math.add(u32, count, 1) catch
                 return s.throwClone("DataCloneError: too many object properties");
         }
-        try s.w.int(u32, count);
+        const count_pos = s.w.out.items.len;
+        try s.w.int(u32, 0);
         if (count == 0) return;
         const child_depth = try s.childDepth(depth);
+        var written: u32 = 0;
         for (keys) |k| {
             if (isEmittedDenseIndex(k, dense_holes)) continue;
+            // Re-check own-property presence in case an earlier getter deleted
+            // a later property, so we never read inherited prototype properties (#257).
+            if (!interpreter.objectHasOwn(o.object(s.self), k)) continue;
             try s.writeStr(k);
             try s.ser(try s.self.getProperty(o.get(s.self), k), child_depth);
+            written += 1;
         }
+        std.mem.writeInt(u32, s.w.out.items[count_pos..][0..@sizeOf(u32)], written, .little);
     }
 };
 
@@ -952,7 +980,10 @@ fn skipSerialized(r: *Reader, state: *SkipState, depth: u16) Reader.Error!void {
         .undef, .null_v => {},
         .bool_v => _ = try r.flag(),
         .number, .date => _ = try r.num(),
-        .string, .bigint_text => _ = try r.str(),
+        .string => _ = try r.str(),
+        .bigint_text => {
+            if (!isValidCanonicalBigIntText(try r.str())) return error.Malformed;
+        },
         .bigint => _ = try r.int(i128),
         .ref => {
             const id = try r.int(u32);
@@ -1025,11 +1056,15 @@ fn skipSerialized(r: *Reader, state: *SkipState, depth: u16) Reader.Error!void {
             if (try r.flag()) try skipSerialized(r, state, try wireChildDepth(depth));
         },
         .wrapper => {
+            _ = try wireChildDepth(depth);
             const inner_tag = try r.tag();
             switch (inner_tag) {
                 .bool_v => _ = try r.flag(),
                 .number => _ = try r.num(),
-                .string, .bigint_text => _ = try r.str(),
+                .string => _ = try r.str(),
+                .bigint_text => {
+                    if (!isValidCanonicalBigIntText(try r.str())) return error.Malformed;
+                },
                 .bigint => _ = try r.int(i128),
                 else => return error.Malformed,
             }
@@ -1050,6 +1085,21 @@ fn skipSerialized(r: *Reader, state: *SkipState, depth: u16) Reader.Error!void {
         },
         .object => try skipNamed(r, state, depth),
     }
+}
+
+fn isValidCanonicalBigIntText(text: []const u8) bool {
+    if (text.len == 0) return false;
+    var digits = text;
+    if (digits[0] == '-') {
+        digits = digits[1..];
+        if (digits.len == 0 or digits[0] == '0') return false;
+    } else if (digits.len > 1 and digits[0] == '0') {
+        return false;
+    }
+    for (digits) |c| {
+        if (c < '0' or c > '9') return false;
+    }
+    return true;
 }
 
 fn skipNamed(r: *Reader, state: *SkipState, depth: u16) Reader.Error!void {
@@ -1101,14 +1151,8 @@ const Deserializer = struct {
 
     fn protoFor(d: *Deserializer, name: []const u8) ?*value.Object {
         // Resolve standard built-in prototypes from immutable realm intrinsics
-        // so user mutations to `globalThis` cannot hijack structured cloning.
-        if (d.self.realmIntrinsicProto(name)) |p| return p;
-        if (std.mem.eql(u8, name, "BigInt")) {
-            const c = d.self.env.get(name) orelse return null;
-            if (!c.isObject()) return null;
-            return d.self.protoObject(c.asObj()) catch null;
-        }
-        return null;
+        // so user mutations to `globalThis` cannot hijack structured cloning (#258).
+        return d.self.realmIntrinsicProto(name);
     }
 
     fn deser(d: *Deserializer, depth: u16) HostError!Value {
@@ -1121,7 +1165,11 @@ const Deserializer = struct {
             .number => return Value.num(d.r.num() catch return d.fail()),
             .string => return try Value.strAlloc(a, d.r.str() catch return d.fail()),
             .bigint => return d.self.makeBigInt(d.r.int(i128) catch return d.fail()),
-            .bigint_text => return d.self.makeBigIntText(try a.dupe(u8, d.r.str() catch return d.fail())),
+            .bigint_text => {
+                const text = d.r.str() catch return d.fail();
+                if (!isValidCanonicalBigIntText(text)) return d.fail();
+                return d.self.makeBigIntText(try a.dupe(u8, text));
+            },
             .ref => {
                 const id = d.r.int(u32) catch return d.fail();
                 const object_index = std.math.cast(usize, id) orelse return d.fail();
@@ -1405,7 +1453,10 @@ const Deserializer = struct {
 pub fn deserialize(self: *Interpreter, bytes: []const u8) HostError!Value {
     const gc_saved = gc_mod.setActiveMachineContext(self);
     defer gc_mod.restoreActiveContext(gc_saved);
-    const frame = readFrame(bytes) catch return self.throwError("TypeError", "structured clone: malformed payload");
+    const frame = readFrame(bytes) catch {
+        releaseSerialized(bytes);
+        return self.throwError("TypeError", "structured clone: malformed payload");
+    };
     if (frame.frame_len != bytes.len) {
         releaseSerialized(bytes);
         return self.throwError("TypeError", "structured clone: malformed payload");

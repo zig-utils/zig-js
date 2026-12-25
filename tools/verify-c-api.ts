@@ -37,10 +37,14 @@ if (missing.length || extra.length) fail(`header/inventory drift; missing=${JSON
 for (const entry of functions) if (!declaredByHeader[entry.header].includes(entry.name)) fail(`${entry.name} is not declared by its recorded header ${entry.header}`);
 const allHeaderText = Object.keys(data.source_headers).map((header) => readText(join(INCLUDE, header))).join("\n");
 for (const section of ["types", "callbacks", "enums", "data_symbols"]) for (const entry of data[section]) if (!new RegExp(`\\b${entry.name}\\b`).test(allHeaderText)) fail(`${section} entry ${entry.name} is absent from checked-in headers`);
-const zigExports = unique(matches(/^export\s+fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/gm, readText(SOURCE))), implemented = functions.filter((entry: any) => entry.status === "implemented").map((entry: any) => entry.name);
+const zigExports = unique(matches(/^(?:pub\s+)?export\s+fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/gm, readText(SOURCE))), implemented = functions.filter((entry: any) => entry.status === "implemented").map((entry: any) => entry.name);
 const missingExports = implemented.filter((name: string) => !zigExports.includes(name)).sort();
 if (missingExports.length) fail(`implemented functions missing Zig exports: ${JSON.stringify(missingExports)}`);
 const extensions: string[] = data.zig_js_extensions.slice(), privateExports = PRIVATE_SUPPORT_EXPORTS.slice();
+const extensionsHeader = readText(join(ROOT, "include/zig-js/Extensions.h"));
+const declaredExtensions = unique(matches(/JS_EXPORT\s+(?!extern\s+const\b)[\s\S]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g, extensionsHeader));
+const undeclaredInInventory = declaredExtensions.filter((name) => !extensions.includes(name) && !inventoryNames.includes(name)).sort();
+if (undeclaredInInventory.length) fail(`Extensions.h declarations missing from inventory: ${JSON.stringify(undeclaredInInventory)}`);
 for (const inventory of PRIVATE_INVENTORIES) for (const entry of JSON.parse(readText(inventory)).declarations) if (entry.classification === "private_jsc" && entry.status === "implemented") privateExports.push(entry.name);
 const privateUnique = unique(privateExports), unexpected = zigExports.filter((name) => !inventoryNames.includes(name) && !extensions.includes(name) && !privateUnique.includes(name)).sort(), missingExtensions = extensions.filter((name) => !zigExports.includes(name)).sort();
 if (unexpected.length || missingExtensions.length) fail(`Zig export classification drift; unexpected=${JSON.stringify(unexpected)}, missing_extensions=${JSON.stringify(missingExtensions)}`);

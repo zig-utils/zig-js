@@ -866,6 +866,8 @@ pub fn signalAbort(self: *Interpreter, signal: *value.Object, given: Value) Eval
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const holders = try elements(scratch.allocator(), signal, "\x00ASdeps");
+    // Nothing else keeps the holders once the signal has let go of them.
+    _ = try self.pushTempRootSlice(holders);
     if (holders.len != 0) try set(self, signal, "\x00ASdeps", Value.nul());
     var dependents: std.ArrayListUnmanaged(*value.Object) = .empty;
     for (holders) |holder| {

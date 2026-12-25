@@ -460,6 +460,8 @@ pub const Record = struct {
     known_present_mask: u128 = 0,
     live_count: usize = 0,
     uncommon_count: usize = 0,
+    uncommon_count_approx: std.atomic.Value(usize) = .init(0),
+    uncommon_index_ready: std.atomic.Value(bool) = .init(false),
     /// Lazily promoted SipHash-1-3 case-insensitive index (`lower_name -> entry_idx`)
     /// once `uncommon_count >= uncommon_index_threshold`, bounding custom-header
     /// lookup/insert/delete to amortized O(1) (#493 / #495 / #1231).
@@ -498,7 +500,10 @@ pub const Record = struct {
     }
 
     fn lock(self: *Record) void {
-        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+        var spins: usize = 0;
+        while (!self.mutex.tryLock()) : (spins += 1) {
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+        }
     }
 
     fn findKnownLocked(self: *const Record, known_index: u8) ?usize {
@@ -526,10 +531,13 @@ pub const Record = struct {
         return self.findUncommonLocked(name);
     }
 
-    fn ensureUncommonIndexLocked(self: *Record) Error!void {
+    fn ensureUncommonIndexLocked(self: *Record, preseeded: ?[UncommonSipHash.key_length]u8) Error!void {
         if (self.uncommon_index != null) return;
-        var seed: [UncommonSipHash.key_length]u8 = undefined;
-        engine_io.get().randomSecure(&seed) catch return error.OutOfMemory;
+        const seed = preseeded orelse blk: {
+            var s: [UncommonSipHash.key_length]u8 = undefined;
+            engine_io.get().randomSecure(&s) catch return error.OutOfMemory;
+            break :blk s;
+        };
         var idx = UncommonIndex{ .ctx = .{ .seed = seed } };
         errdefer idx.map.deinit(self.allocator);
         idx.map.ensureTotalCapacityContext(self.allocator, @intCast(self.uncommon_count + 8), idx.ctx) catch return error.OutOfMemory;
@@ -539,9 +547,10 @@ pub const Record = struct {
             }
         }
         self.uncommon_index = idx;
+        self.uncommon_index_ready.store(true, .release);
     }
 
-    fn insertEntryLocked(self: *Record, entry: Entry) Error!void {
+    fn insertEntryLocked(self: *Record, entry: Entry, preseeded: ?[UncommonSipHash.key_length]u8) Error!void {
         const new_idx = self.entries.items.len;
         if (entry.known_index == null) {
             if (self.uncommon_index) |*idx| {
@@ -554,11 +563,12 @@ pub const Record = struct {
             self.known_present_mask |= knownBit(ki);
         } else {
             self.uncommon_count += 1;
+            self.uncommon_count_approx.store(self.uncommon_count, .monotonic);
             if (self.uncommon_index) |*idx| {
                 idx.map.putAssumeCapacityContext(entry.lower_name, new_idx, idx.ctx);
             } else if (self.uncommon_count >= uncommon_index_threshold) {
                 // Best-effort promotion: if entropy/OOM fails, linear fallback remains exact.
-                self.ensureUncommonIndexLocked() catch {};
+                self.ensureUncommonIndexLocked(preseeded) catch {};
             }
         }
     }
@@ -571,6 +581,7 @@ pub const Record = struct {
                 _ = idx.map.removeContext(entry.lower_name, idx.ctx);
             }
             self.uncommon_count -= 1;
+            self.uncommon_count_approx.store(self.uncommon_count, .monotonic);
         }
         entry.deinit(self.allocator);
         entry.deleted = true;
@@ -664,6 +675,7 @@ pub const Record = struct {
         self.known_present_mask = 0;
         self.live_count = 0;
         self.uncommon_count = 0;
+        self.uncommon_count_approx.store(0, .monotonic);
     }
 
     fn lowerAlloc(self: *Record, name: []const u8) Error![]u8 {
@@ -698,7 +710,16 @@ pub const Record = struct {
         entry.value = joined;
     }
 
-    fn appendWithKnownLocked(self: *Record, name: []const u8, value: []const u8, known_index: ?u8) Error!void {
+    fn maybePreseedUncommon(self: *const Record, known_index: ?u8) ?[UncommonSipHash.key_length]u8 {
+        if (known_index != null) return null;
+        if (self.uncommon_index_ready.load(.acquire)) return null;
+        if (self.uncommon_count_approx.load(.monotonic) + 1 < uncommon_index_threshold) return null;
+        var s: [UncommonSipHash.key_length]u8 = undefined;
+        engine_io.get().randomSecure(&s) catch return null;
+        return s;
+    }
+
+    fn appendWithKnownLocked(self: *Record, name: []const u8, value: []const u8, known_index: ?u8, preseeded: ?[UncommonSipHash.key_length]u8) Error!void {
         self.revision += 1;
         if (known_index) |ki| {
             if (ki != set_cookie_index) {
@@ -708,7 +729,7 @@ pub const Record = struct {
             }
             const entry = try self.makeEntry(name, value, ki);
             errdefer entry.deinit(self.allocator);
-            try self.insertEntryLocked(entry);
+            try self.insertEntryLocked(entry, preseeded);
             return;
         }
 
@@ -718,11 +739,11 @@ pub const Record = struct {
 
         const entry = try self.makeEntry(name, value, null);
         errdefer entry.deinit(self.allocator);
-        try self.insertEntryLocked(entry);
+        try self.insertEntryLocked(entry, preseeded);
     }
 
-    fn appendLocked(self: *Record, name: []const u8, value: []const u8) Error!void {
-        return self.appendWithKnownLocked(name, value, knownNameIndex(name));
+    fn appendLocked(self: *Record, name: []const u8, value: []const u8, preseeded: ?[UncommonSipHash.key_length]u8) Error!void {
+        return self.appendWithKnownLocked(name, value, knownNameIndex(name), preseeded);
     }
 
     /// Privileged mutation of the underlying header list. Network and private
@@ -732,9 +753,10 @@ pub const Record = struct {
         const value = normalizeValue(raw_value);
         if (!validValue(value)) return error.InvalidValue;
         const known_index = knownNameIndex(name);
+        const preseeded = self.maybePreseedUncommon(known_index);
         self.lock();
         defer self.mutex.unlock();
-        try self.appendWithKnownLocked(name, value, known_index);
+        try self.appendWithKnownLocked(name, value, known_index, preseeded);
     }
 
     pub fn appendGuarded(self: *Record, name: []const u8, raw_value: []const u8) Error!void {
@@ -742,6 +764,7 @@ pub const Record = struct {
         const value = normalizeValue(raw_value);
         if (!validValue(value)) return error.InvalidValue;
         const known_index = knownNameIndex(name);
+        const preseeded = self.maybePreseedUncommon(known_index);
         self.lock();
         defer self.mutex.unlock();
         if (!try self.validateGuardLocked(name, value)) return;
@@ -760,7 +783,7 @@ pub const Record = struct {
             } else value;
             if (!corsSafelistedRequestHeader(name, combined)) return;
         }
-        try self.appendWithKnownLocked(name, value, known_index);
+        try self.appendWithKnownLocked(name, value, known_index, preseeded);
         if (self.guard == .request_no_cors) self.removePrivilegedNoCorsLocked();
     }
 
@@ -770,7 +793,7 @@ pub const Record = struct {
         if (!validValue(value)) return error.InvalidValue;
         self.lock();
         defer self.mutex.unlock();
-        try self.appendWithKnownLocked(name, value, index);
+        try self.appendWithKnownLocked(name, value, index, null);
     }
 
     /// Import a header row that has already been parsed by an HTTP parser.
@@ -781,6 +804,7 @@ pub const Record = struct {
     /// the value while retaining the first name spelling.
     pub fn putParsed(self: *Record, name: []const u8, value: []const u8) Error!void {
         const known_index = knownNameIndex(name);
+        const preseeded = self.maybePreseedUncommon(known_index);
 
         self.lock();
         defer self.mutex.unlock();
@@ -794,7 +818,7 @@ pub const Record = struct {
             }
             const entry = try self.makeEntry(name, value, ki);
             errdefer entry.deinit(self.allocator);
-            try self.insertEntryLocked(entry);
+            try self.insertEntryLocked(entry, preseeded);
             return;
         }
 
@@ -808,10 +832,10 @@ pub const Record = struct {
 
         const entry = try self.makeEntry(name, value, null);
         errdefer entry.deinit(self.allocator);
-        try self.insertEntryLocked(entry);
+        try self.insertEntryLocked(entry, preseeded);
     }
 
-    fn setWithKnownLocked(self: *Record, name: []const u8, value: []const u8, known_index: ?u8) Error!void {
+    fn setWithKnownLocked(self: *Record, name: []const u8, value: []const u8, known_index: ?u8, preseeded: ?[UncommonSipHash.key_length]u8) Error!void {
         self.revision += 1;
         if (known_index) |ki| {
             const bit = knownBit(ki);
@@ -845,7 +869,7 @@ pub const Record = struct {
             }
             const entry = try self.makeEntry(name, value, ki);
             errdefer entry.deinit(self.allocator);
-            try self.insertEntryLocked(entry);
+            try self.insertEntryLocked(entry, preseeded);
             return;
         }
 
@@ -858,11 +882,11 @@ pub const Record = struct {
         }
         const entry = try self.makeEntry(name, value, null);
         errdefer entry.deinit(self.allocator);
-        try self.insertEntryLocked(entry);
+        try self.insertEntryLocked(entry, preseeded);
     }
 
-    fn setLocked(self: *Record, name: []const u8, value: []const u8) Error!void {
-        return self.setWithKnownLocked(name, value, knownNameIndex(name));
+    fn setLocked(self: *Record, name: []const u8, value: []const u8, preseeded: ?[UncommonSipHash.key_length]u8) Error!void {
+        return self.setWithKnownLocked(name, value, knownNameIndex(name), preseeded);
     }
 
     pub fn set(self: *Record, name: []const u8, raw_value: []const u8) Error!void {
@@ -870,9 +894,10 @@ pub const Record = struct {
         const value = normalizeValue(raw_value);
         if (!validValue(value)) return error.InvalidValue;
         const known_index = knownNameIndex(name);
+        const preseeded = self.maybePreseedUncommon(known_index);
         self.lock();
         defer self.mutex.unlock();
-        try self.setWithKnownLocked(name, value, known_index);
+        try self.setWithKnownLocked(name, value, known_index, preseeded);
     }
 
     pub fn setGuarded(self: *Record, name: []const u8, raw_value: []const u8) Error!void {
@@ -880,11 +905,12 @@ pub const Record = struct {
         const value = normalizeValue(raw_value);
         if (!validValue(value)) return error.InvalidValue;
         const known_index = knownNameIndex(name);
+        const preseeded = self.maybePreseedUncommon(known_index);
         self.lock();
         defer self.mutex.unlock();
         if (!try self.validateGuardLocked(name, value)) return;
         if (self.guard == .request_no_cors and !corsSafelistedRequestHeader(name, value)) return;
-        try self.setWithKnownLocked(name, value, known_index);
+        try self.setWithKnownLocked(name, value, known_index, preseeded);
         if (self.guard == .request_no_cors) self.removePrivilegedNoCorsLocked();
     }
 
@@ -894,7 +920,7 @@ pub const Record = struct {
         if (!validValue(value)) return error.InvalidValue;
         self.lock();
         defer self.mutex.unlock();
-        try self.setWithKnownLocked(name, value, index);
+        try self.setWithKnownLocked(name, value, index, null);
     }
 
     pub fn remove(self: *Record, name: []const u8) Error!void {
@@ -1024,6 +1050,11 @@ pub const Record = struct {
     pub fn clone(self: *Record) Error!*Record {
         const result = try Record.create();
         errdefer result.release();
+        const preseeded: ?[UncommonSipHash.key_length]u8 = if (self.uncommon_count_approx.load(.monotonic) >= uncommon_index_threshold) blk: {
+            var s: [UncommonSipHash.key_length]u8 = undefined;
+            engine_io.get().randomSecure(&s) catch break :blk null;
+            break :blk s;
+        } else null;
         self.lock();
         defer self.mutex.unlock();
         result.guard = self.guard;
@@ -1032,7 +1063,7 @@ pub const Record = struct {
             if (entry.deleted) continue;
             const copied = result.makeEntry(entry.display_name, entry.value, entry.known_index) catch return error.OutOfMemory;
             errdefer copied.deinit(result.allocator);
-            try result.insertEntryLocked(copied);
+            try result.insertEntryLocked(copied, preseeded);
         }
         return result;
     }
@@ -1044,25 +1075,29 @@ pub const Record = struct {
     }
 
     pub fn snapshot(self: *Record, allocator: std.mem.Allocator, mode: SnapshotMode) Error!Snapshot {
-        self.lock();
-        defer self.mutex.unlock();
-        const rows = allocator.alloc(Row, self.live_count) catch return error.OutOfMemory;
-        var initialized: usize = 0;
-        errdefer {
-            for (rows[0..initialized]) |row| row.deinit(allocator);
-            allocator.free(rows);
-        }
-        for (self.entries.items) |entry| {
-            if (entry.deleted) continue;
-            const name = allocator.dupe(u8, if (mode == .lower) entry.lower_name else entry.display_name) catch return error.OutOfMemory;
-            const header_value = allocator.dupe(u8, entry.value) catch {
-                allocator.free(name);
-                return error.OutOfMemory;
-            };
-            rows[initialized] = .{ .name = name, .value = header_value };
-            initialized += 1;
-        }
-        std.debug.assert(initialized == rows.len);
+        const rows = blk: {
+            self.lock();
+            defer self.mutex.unlock();
+            const out = allocator.alloc(Row, self.live_count) catch return error.OutOfMemory;
+            var initialized: usize = 0;
+            errdefer {
+                for (out[0..initialized]) |row| row.deinit(allocator);
+                allocator.free(out);
+            }
+            for (self.entries.items) |entry| {
+                if (entry.deleted) continue;
+                const name = allocator.dupe(u8, if (mode == .lower) entry.lower_name else entry.display_name) catch return error.OutOfMemory;
+                const header_value = allocator.dupe(u8, entry.value) catch {
+                    allocator.free(name);
+                    return error.OutOfMemory;
+                };
+                out[initialized] = .{ .name = name, .value = header_value };
+                initialized += 1;
+            }
+            std.debug.assert(initialized == out.len);
+            break :blk out;
+        };
+        // Sort caller-owned rows OUTSIDE `self.mutex` (#278).
         // Stable block sort keeps Set-Cookie rows in insertion order while the
         // sentinel comparison moves the entire cookie run after normal names.
         std.sort.block(Row, rows, {}, struct {

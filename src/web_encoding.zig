@@ -87,7 +87,12 @@ const Bytes = struct {
     fn stable(v: Value, tmp: std.mem.Allocator) error{OutOfMemory}![]const u8 {
         const source = open(v) orelse return "";
         defer source.close();
-        return if (source.locked or source.buffer.is_shared) tmp.dupe(u8, source.bytes) else source.bytes;
+        if (!source.locked and !source.buffer.is_shared) return source.bytes;
+        const copy = try tmp.alloc(u8, source.bytes.len);
+        if (source.buffer.is_shared) {
+            for (copy, source.bytes) |*to, *from| to.* = @atomicLoad(u8, from, .monotonic);
+        } else @memcpy(copy, source.bytes);
+        return copy;
     }
 };
 

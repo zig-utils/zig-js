@@ -414,12 +414,13 @@ pub const Tier = struct {
         self.state.store(.rejected, .release);
     }
 
-    /// Return this tier to bytecode-only cold state. Setting `state` to `.cold`
-    /// and clearing the atomic `code` pointer avoids racing concurrent entrants.
+    /// Return this tier to bytecode-only cold state. Clearing `code` and
+    /// `entries` BEFORE publishing `.cold` prevents clobbering a concurrent
+    /// compiler that claims `.cold` and publishes a fresh code pointer (#193).
     pub fn invalidate(self: *Tier) void {
-        self.state.store(.cold, .release);
         self.code.store(0, .release);
         self.entries.store(0, .monotonic);
+        self.state.store(.cold, .release);
     }
 };
 
@@ -537,13 +538,24 @@ pub const NativeGlobalBindingCache = struct {
     environment_token: std.atomic.Value(usize) = .init(0),
     shape_token: usize = 0,
     slot_byte_offset: u64 = 0,
+    /// `interp.binding_cache_epoch` captured before the resolving walk so a
+    /// subsequent global `let`/`const`/`class` lexical shadowing invalidates
+    /// this cache without relying solely on global-object shape transitions (#175).
+    binding_cache_epoch: u64 = 0,
 
-    pub fn publish(self: *@This(), environment_token: usize, shape_token: usize, slot_byte_offset: u64) bool {
+    pub fn publish(
+        self: *@This(),
+        environment_token: usize,
+        shape_token: usize,
+        slot_byte_offset: u64,
+        binding_cache_epoch: u64,
+    ) bool {
         if (environment_token <= publishing_token or shape_token == 0) return false;
         if (self.environment_token.cmpxchgStrong(0, publishing_token, .acquire, .monotonic) != null)
             return false;
         self.shape_token = shape_token;
         self.slot_byte_offset = slot_byte_offset;
+        self.binding_cache_epoch = binding_cache_epoch;
         self.environment_token.store(environment_token, .release);
         return true;
     }
@@ -951,6 +963,9 @@ pub const NativeFrame = extern struct {
     /// Relocatable pointers for cross-target/AOT-safe codegen (avoids baking
     /// process-local virtual addresses directly into generated machine code).
     ic_seqlock_enabled: *const anyopaque = @ptrCast(&@import("bytecode.zig").ic_seqlock_enabled),
+    /// Pointer to `interp.binding_cache_epoch` (`*const std.atomic.Value(u64)`)
+    /// checked by direct global-binding cache reads (#175).
+    binding_cache_epoch: ?*const anyopaque = null,
     evaluate_branch_predicate: *const fn (u64, u64) callconv(.c) u64 = &evaluateBranchPredicate,
 };
 
@@ -1867,6 +1882,8 @@ pub const Owner = struct {
         compiled: CompiledCode,
         origin: NativeCodeOrigin,
     ) AdoptError!*CompiledCode {
+        var published = false;
+        errdefer if (!published) tier.invalidate();
         const allocator = self.allocator orelse return error.OutOfMemory;
         const owned = try allocator.create(CompiledCode);
         errdefer allocator.destroy(owned);
@@ -1881,7 +1898,6 @@ pub const Owner = struct {
         self.acquireLock();
         defer self.lock.unlock();
         if (self.invalidating.load(.acquire)) {
-            tier.invalidate();
             return error.Invalidated;
         }
         try self.codes.ensureUnusedCapacity(allocator, 1);
@@ -1898,6 +1914,7 @@ pub const Owner = struct {
         self.codes.appendAssumeCapacity(owned);
         self.tiers.appendAssumeCapacity(tier);
         tier.publishReady(owned);
+        published = true;
         self.accountPublished(owned);
         return owned;
     }
@@ -1921,6 +1938,8 @@ pub const Owner = struct {
         compiled: CompiledCode,
         origin: NativeCodeOrigin,
     ) AdoptError!*CompiledCode {
+        var published = false;
+        errdefer if (!published) tier.invalidate();
         const allocator = self.allocator orelse return error.OutOfMemory;
         const owned = try allocator.create(CompiledCode);
         errdefer allocator.destroy(owned);
@@ -1935,7 +1954,6 @@ pub const Owner = struct {
         self.acquireLock();
         defer self.lock.unlock();
         if (self.invalidating.load(.acquire)) {
-            tier.invalidate();
             return error.Invalidated;
         }
         try self.codes.ensureUnusedCapacity(allocator, 1);
@@ -1950,6 +1968,7 @@ pub const Owner = struct {
         owned.invalidation_generation = &owned.artifact_generation;
         owned.expected_invalidation_generation = 0;
         if (!tier.publishReady(claim, owned)) return error.Invalidated;
+        published = true;
         self.codes.appendAssumeCapacity(owned);
         self.optimizer_tiers.appendAssumeCapacity(tier);
         self.accountPublished(owned);
@@ -2209,66 +2228,138 @@ pub const Owner = struct {
     /// closure, activation, and call link.
     pub fn reclaimDetachedChunkTiers(self: *Owner, baseline_tier: *Tier, optimizer_tier: *OptimizerTier) void {
         const allocator = self.allocator orelse return;
-        self.acquireLock();
-        defer self.lock.unlock();
+        var should_reclaim_epochs = false;
+        {
+            self.acquireLock();
+            defer self.lock.unlock();
 
-        var kept_tiers: usize = 0;
-        for (self.tiers.items) |tier| {
-            if (tier != baseline_tier) {
-                self.tiers.items[kept_tiers] = tier;
-                kept_tiers += 1;
+            var kept_tiers: usize = 0;
+            for (self.tiers.items) |tier| {
+                if (tier != baseline_tier) {
+                    self.tiers.items[kept_tiers] = tier;
+                    kept_tiers += 1;
+                }
             }
-        }
-        self.tiers.items.len = kept_tiers;
+            self.tiers.items.len = kept_tiers;
 
-        var kept_opt_tiers: usize = 0;
-        for (self.optimizer_tiers.items) |tier| {
-            if (tier != optimizer_tier) {
-                self.optimizer_tiers.items[kept_opt_tiers] = tier;
-                kept_opt_tiers += 1;
+            var kept_opt_tiers: usize = 0;
+            for (self.optimizer_tiers.items) |tier| {
+                if (tier != optimizer_tier) {
+                    self.optimizer_tiers.items[kept_opt_tiers] = tier;
+                    kept_opt_tiers += 1;
+                }
             }
-        }
-        self.optimizer_tiers.items.len = kept_opt_tiers;
+            self.optimizer_tiers.items.len = kept_opt_tiers;
 
-        var kept_codes: usize = 0;
-        var removed_count: usize = 0;
-        var removed_bytes: usize = 0;
-        for (self.codes.items) |code| {
-            if (code.baseline_tier == baseline_tier or code.optimizer_tier == optimizer_tier) {
-                code.baseline_tier = null;
-                code.optimizer_tier = null;
-                removed_count += 1;
-                removed_bytes += code.memory.mapping.len;
-                code.deinit();
-                allocator.destroy(code);
-            } else {
-                self.codes.items[kept_codes] = code;
-                kept_codes += 1;
+            var detached: std.ArrayListUnmanaged(*CompiledCode) = .empty;
+            var kept_codes: usize = 0;
+            var removed_bytes: usize = 0;
+            for (self.codes.items) |code| {
+                if (code.baseline_tier == baseline_tier or code.optimizer_tier == optimizer_tier) {
+                    _ = code.artifact_generation.fetchAdd(1, .acq_rel);
+                    if (code.native_code_metadata) |metadata| metadata.markRetired();
+                    code.baseline_tier = null;
+                    code.optimizer_tier = null;
+                    removed_bytes += code.memory.mapping.len;
+                    detached.append(allocator, code) catch {
+                        // OOM fallback: wait for quiescence after scrubbing links.
+                        code.deinit();
+                        allocator.destroy(code);
+                    };
+                } else {
+                    self.codes.items[kept_codes] = code;
+                    kept_codes += 1;
+                }
             }
-        }
-        self.codes.items.len = kept_codes;
+            self.codes.items.len = kept_codes;
 
-        // Scrub stale tier pointers on any retired artifacts awaiting epoch
-        // reclamation so `clear`/`deinit` never dereference freed chunk memory.
-        for (self.initial_execution_epoch.codes.items) |code| {
-            if (code.baseline_tier == baseline_tier) code.baseline_tier = null;
-            if (code.optimizer_tier == optimizer_tier) code.optimizer_tier = null;
-        }
-        for (self.execution_epochs.items) |epoch| {
-            for (epoch.codes.items) |code| {
+            // Scrub any surviving `NativeCallLink` pointing to a detached artifact (#192).
+            if (detached.items.len != 0) {
+                for (self.codes.items) |survivor| {
+                    const ops = survivor.native_operations orelse continue;
+                    for (ops.call_links) |*link| {
+                        const target = link.target_artifact.load(.acquire);
+                        if (target == 0) continue;
+                        for (detached.items) |dead| {
+                            if (target == @intFromPtr(dead)) {
+                                _ = link.reset();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Scrub stale tier pointers on any retired artifacts awaiting epoch
+            // reclamation so `clear`/`deinit` never dereference freed chunk memory.
+            for (self.initial_execution_epoch.codes.items) |code| {
                 if (code.baseline_tier == baseline_tier) code.baseline_tier = null;
                 if (code.optimizer_tier == optimizer_tier) code.optimizer_tier = null;
             }
-        }
+            for (self.execution_epochs.items) |epoch| {
+                for (epoch.codes.items) |code| {
+                    if (code.baseline_tier == baseline_tier) code.baseline_tier = null;
+                    if (code.optimizer_tier == optimizer_tier) code.optimizer_tier = null;
+                }
+            }
 
-        if (removed_count != 0) {
-            _ = self.live_artifacts.fetchSub(removed_count, .monotonic);
-            _ = self.live_bytes.fetchSub(removed_bytes, .monotonic);
-            _ = self.reclaimed_artifacts.fetchAdd(removed_count, .monotonic);
-            _ = self.reclaimed_bytes.fetchAdd(removed_bytes, .monotonic);
-            self.clearWatchedShapes();
-            for (self.codes.items) |code| self.watchPublishedShapes(code);
+            const removed_count = detached.items.len;
+            if (removed_count != 0) {
+                _ = self.live_artifacts.fetchSub(removed_count, .monotonic);
+                _ = self.live_bytes.fetchSub(removed_bytes, .monotonic);
+                self.clearWatchedShapes();
+                for (self.codes.items) |code| self.watchPublishedShapes(code);
+
+                // Check if any execution epoch currently has active readers; if so,
+                // retire detached artifacts through ExecutionEpoch instead of freeing live code (#192).
+                var any_active = self.initial_execution_epoch.active.load(.acquire) != 0;
+                if (!any_active) {
+                    for (self.execution_epochs.items) |epoch| {
+                        if (epoch.active.load(.acquire) != 0) {
+                            any_active = true;
+                            break;
+                        }
+                    }
+                }
+                if (any_active) {
+                    const old_epoch = self.currentExecutionEpochLocked();
+                    if (self.createExecutionEpochLocked()) |new_epoch| {
+                        old_epoch.codes = detached;
+                        old_epoch.retired = true;
+                        _ = self.retired_artifacts.fetchAdd(removed_count, .monotonic);
+                        _ = self.retired_bytes.fetchAdd(removed_bytes, .monotonic);
+                        self.retirement_requires_global_quiescence =
+                            self.retirement_requires_global_quiescence or kept_codes != 0;
+                        self.current_execution_epoch.store(@intFromPtr(new_epoch), .release);
+                        should_reclaim_epochs = true;
+                    } else |_| {
+                        // OOM creating a fresh epoch: wait until readers drain before freeing.
+                        while (self.initial_execution_epoch.active.load(.acquire) != 0) std.Thread.yield() catch {};
+                        for (self.execution_epochs.items) |epoch| {
+                            while (epoch.active.load(.acquire) != 0) std.Thread.yield() catch {};
+                        }
+                        for (detached.items) |code| {
+                            code.deinit();
+                            allocator.destroy(code);
+                        }
+                        detached.deinit(allocator);
+                        _ = self.reclaimed_artifacts.fetchAdd(removed_count, .monotonic);
+                        _ = self.reclaimed_bytes.fetchAdd(removed_bytes, .monotonic);
+                    }
+                } else {
+                    for (detached.items) |code| {
+                        code.deinit();
+                        allocator.destroy(code);
+                    }
+                    detached.deinit(allocator);
+                    _ = self.reclaimed_artifacts.fetchAdd(removed_count, .monotonic);
+                    _ = self.reclaimed_bytes.fetchAdd(removed_bytes, .monotonic);
+                }
+            } else {
+                detached.deinit(allocator);
+            }
         }
+        if (should_reclaim_epochs) self.reclaimRetiredEpochs();
     }
 
     pub fn deinit(self: *Owner) void {

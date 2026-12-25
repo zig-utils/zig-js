@@ -4509,7 +4509,7 @@ pub fn compileAArch64CodeWithFeatures(
     const max_stack: u32 = if (def_idx < mod.operand_depths.len) mod.operand_depths[def_idx] else 64;
     const min_slots = @max(total_locals + max_stack + 4, result_count);
     const slot_stride: u32 = if (elig.has_v128) 16 else 8;
-    const max_slots_for_stride: usize = if (elig.has_v128) 2040 else max_frame_slots;
+    const max_slots_for_stride: usize = if (elig.has_v128) baseline.max_frame_slots_v128 else max_frame_slots;
     if (min_slots > max_slots_for_stride) return error.FrameTooLarge;
 
     const local_locs: []LocalLoc = if (total_locals > 0) try gpa.alloc(LocalLoc, total_locals) else &.{};

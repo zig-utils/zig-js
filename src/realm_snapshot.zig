@@ -820,6 +820,7 @@ const CacheEntry = struct {
     estimated_bytes: usize,
     snapshot: DecodedSnapshot,
     refcount: std.atomic.Value(usize),
+    next_evicted: ?*CacheEntry = null,
 
     fn retain(self: *CacheEntry) void {
         const prev = self.refcount.fetchAdd(1, .acq_rel);
@@ -1003,6 +1004,8 @@ pub const RealmSnapshotCache = struct {
     ) RealmSnapshotError!SnapshotHandle {
         if (expected_compat.target_abi != null or expected_compat.cpu_features != 0)
             return error.NonPortableCompatibilityKey;
+        if (bytes.len > limits.max_artifact_bytes)
+            return error.ResourceLimitExceeded;
 
         const compat_digest = computeCompatDigest(expected_compat);
         var raw_sha256: [32]u8 = undefined;
@@ -1018,8 +1021,6 @@ pub const RealmSnapshotCache = struct {
                 {
                     // Still honor tighter caller-supplied limits without re-decoding.
                     try checkSnapshotLimits(&entry.snapshot, limits);
-                    if (bytes.len > limits.max_artifact_bytes)
-                        return error.ResourceLimitExceeded;
                     self.promoteToMruLocked(idx);
                     entry.retain();
                     self.hits += 1;
@@ -1045,8 +1046,7 @@ pub const RealmSnapshotCache = struct {
             .refcount = .init(1), // caller's handle
         };
 
-        var evicted_batch: [32]*CacheEntry = undefined;
-        var evicted_len: usize = 0;
+        var evicted_head: ?*CacheEntry = null;
         var duplicate_to_drop: ?*CacheEntry = null;
         var result_entry: *CacheEntry = new_entry;
 
@@ -1088,12 +1088,8 @@ pub const RealmSnapshotCache = struct {
                         const victim = self.entries.pop().?;
                         self.current_bytes -= victim.estimated_bytes;
                         self.evictions += 1;
-                        if (evicted_len < evicted_batch.len) {
-                            evicted_batch[evicted_len] = victim;
-                            evicted_len += 1;
-                        } else {
-                            victim.release();
-                        }
+                        victim.next_evicted = evicted_head;
+                        evicted_head = victim;
                     }
 
                     // Shift right by 1 to insert at MRU index 0.
@@ -1119,7 +1115,11 @@ pub const RealmSnapshotCache = struct {
 
         // Release evicted and deduplicated entries outside the cache lock.
         if (duplicate_to_drop) |dup| dup.release();
-        for (evicted_batch[0..evicted_len]) |victim| victim.release();
+        while (evicted_head) |victim| {
+            evicted_head = victim.next_evicted;
+            victim.next_evicted = null;
+            victim.release();
+        }
 
         return .{ .entry = result_entry };
     }

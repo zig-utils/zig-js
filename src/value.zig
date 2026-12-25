@@ -79,6 +79,7 @@ pub const WasmException = struct {
     next: ?*WasmException = null,
     published: bool = false,
     host_trace_epoch: u64 = 0,
+    host_trace_next: ?*WasmException = null,
 };
 
 pub const WasmGcMarkValueFn = *const fn (*anyopaque, Value) void;
@@ -251,6 +252,7 @@ pub const ExternalBufferOwner = struct {
     released: std.atomic.Value(bool) = .init(false),
     release_queued: std.atomic.Value(bool) = .init(false),
     pending_next: ?*ExternalBufferOwner = null,
+    owner_list_index: usize = std.math.maxInt(usize),
 
     pub fn release(self: *ExternalBufferOwner) bool {
         if (self.released.swap(true, .acq_rel)) return false;
@@ -533,6 +535,11 @@ pub const ArrayBufferData = struct {
     /// The live buffer exposed by a WebAssembly.Memory. Ordinary JS transfer
     /// operations must not detach it; only Memory.grow may replace/detach it.
     is_wasm_memory: bool = false,
+    /// Under parallel mode (`Object.element_locks_enabled`), lock-free `bytes()`
+    /// seqlock readers may briefly observe the previous `local_data` slice across
+    /// `ArrayBuffer.prototype.resize`. Retain replaced slabs here until GC
+    /// finalization instead of freeing them immediately (#147).
+    retired_local_data: std.ArrayListUnmanaged([]u8) = .empty,
 
     /// The buffer's live bytes: the shared storage's published slice for a
     /// SharedArrayBuffer (always current, even after another realm grows it),
@@ -2365,6 +2372,27 @@ pub fn ObjectNameMapUnmanaged(comptime MapValue: type) type {
             if (tracks_bloom) self.bloom |= nameBloomBits(key);
         }
 
+        pub fn ensureUnusedCapacity(
+            self: *@This(),
+            allocator: std.mem.Allocator,
+            additional: u32,
+            context: ObjectNameHashContext,
+        ) std.mem.Allocator.Error!void {
+            std.debug.assert(!self.isShared());
+            try self.index.ensureUnusedCapacityContext(allocator, additional, context);
+        }
+
+        pub fn putAssumeCapacity(
+            self: *@This(),
+            key: []const u8,
+            map_value: MapValue,
+            context: ObjectNameHashContext,
+        ) void {
+            std.debug.assert(!self.isShared());
+            self.index.putAssumeCapacityContext(key, map_value, context);
+            if (tracks_bloom) self.bloom |= nameBloomBits(key);
+        }
+
         pub fn fetchRemove(self: *@This(), context: ?ObjectNameHashContext, key: []const u8) ?Index.KV {
             std.debug.assert(!self.isShared());
             return self.index.fetchRemoveContext(key, context orelse return null);
@@ -2404,6 +2432,7 @@ pub const CApiObjectOwner = struct {
     finalized: std.atomic.Value(bool) = .init(false),
     finish_queued: std.atomic.Value(bool) = .init(false),
     pending_next: ?*CApiObjectOwner = null,
+    owner_list_index: usize = std.math.maxInt(usize),
     allocator: std.mem.Allocator,
     object_ref: ?*anyopaque = null,
     class_ref: ?*anyopaque,
@@ -2858,6 +2887,7 @@ pub const WasmInstanceGcState = struct {
 /// variant from widening every Object cold sidecar.
 pub const WasmOwnerGcState = struct {
     context: ?*anyopaque = null,
+    trace: ?WasmGcTraceRootsFn = null,
     verify: ?WasmGcTraceRootsFn = null,
     relocate: ?WasmGcRelocateRootsFn = null,
 };
@@ -3013,17 +3043,28 @@ pub const ObjectStorageState = struct {
     c_api_object_owner: std.atomic.Value(?*CApiObjectOwner) = .init(null),
 
     pub inline fn loadBackingFlags(self: *const ObjectStorageState) ObjectBackingFlags {
+        if (!Object.element_locks_enabled.load(.monotonic)) {
+            return @bitCast(@constCast(&self.backing_flags_bits).load(.monotonic));
+        }
         return @bitCast(@constCast(&self.backing_flags_bits).load(.acquire));
     }
 
+    pub inline fn loadBackingFlagsLocked(self: *const ObjectStorageState) ObjectBackingFlags {
+        return @bitCast(@constCast(&self.backing_flags_bits).load(.monotonic));
+    }
+
     pub inline fn storeBackingFlags(self: *ObjectStorageState, flags: ObjectBackingFlags) void {
+        if (!Object.element_locks_enabled.load(.monotonic)) {
+            self.backing_flags_bits.store(@bitCast(flags), .monotonic);
+            return;
+        }
         self.backing_flags_bits.store(@bitCast(flags), .release);
     }
 
     pub inline fn setBackingFlagLocked(self: *ObjectStorageState, comptime field: []const u8, val: bool) void {
         var flags: ObjectBackingFlags = @bitCast(self.backing_flags_bits.load(.monotonic));
         @field(flags, field) = val;
-        self.backing_flags_bits.store(@bitCast(flags), .release);
+        self.storeBackingFlags(flags);
     }
 };
 
@@ -3260,7 +3301,7 @@ pub const Object = struct {
         if (active) |tracking| {
             state.backing_allocator = tracking.allocator;
             state.stores_live = tracking.stores_live;
-            state.storeBackingFlags(.{ .allocator_active = true, .storage_state = true });
+            state.backing_flags_bits.store(@bitCast(ObjectBackingFlags{ .allocator_active = true, .storage_state = true }), .monotonic);
             if (tracking.stores_live) |live| _ = @atomicRmw(usize, live, .Add, 1, .monotonic);
         }
         self.storage.store(state, .release);
@@ -3276,7 +3317,7 @@ pub const Object = struct {
         std.debug.assert(state.slots.load(.monotonic) == null);
         std.debug.assert(state.elements.load(.monotonic) == null);
         std.debug.assert(state.c_api_object_owner.load(.monotonic) == null);
-        if (state.loadBackingFlags().storage_state) {
+        if (state.loadBackingFlagsLocked().storage_state) {
             if (state.stores_live) |live| _ = @atomicRmw(usize, live, .Sub, 1, .monotonic);
         }
         self.storage.store(null, .release);
@@ -3301,7 +3342,7 @@ pub const Object = struct {
     fn activateBacking(self: *Object, comptime field: []const u8) ?std.mem.Allocator {
         const tracking = gc_runtime.activeObjectBacking() orelse return null;
         const storage = self.storageState().?;
-        var flags = storage.loadBackingFlags();
+        var flags = storage.loadBackingFlagsLocked();
         if (!flags.allocator_active) {
             storage.backing_allocator = tracking.allocator;
             storage.stores_live = tracking.stores_live;
@@ -3323,7 +3364,7 @@ pub const Object = struct {
     // Assumes `backing_lock` held when object-side locks are enabled.
     fn deactivateBackingLocked(self: *Object, comptime field: []const u8) void {
         const storage = self.storageState() orelse return;
-        var flags = storage.loadBackingFlags();
+        var flags = storage.loadBackingFlagsLocked();
         if (!@field(flags, field)) return;
         @field(flags, field) = false;
         storage.storeBackingFlags(flags);
@@ -3364,7 +3405,7 @@ pub const Object = struct {
     // Assumes `backing_lock` held when object-side locks are enabled.
     fn backingForTrackedLocked(self: *Object, fallback: std.mem.Allocator, comptime field: []const u8) BackingSelection {
         const storage = self.storageState().?;
-        const flags = storage.loadBackingFlags();
+        const flags = storage.loadBackingFlagsLocked();
         if (flags.allocator_active) {
             const a = storage.backing_allocator;
             if (!@field(flags, field)) {
@@ -3380,7 +3421,7 @@ pub const Object = struct {
         const backing_locked = self.lockBacking();
         defer self.unlockBacking(backing_locked);
         const storage = self.storageState() orelse return null;
-        const flags = storage.loadBackingFlags();
+        const flags = storage.loadBackingFlagsLocked();
         if (!@field(flags, field)) return null;
         if (!flags.allocator_active) return null;
         return storage.backing_allocator;
@@ -3858,13 +3899,25 @@ pub const Object = struct {
                 .buffer_obj = cold.rare.wasm_memory.buffer_obj,
                 .owner_obj = cold.rare.wasm_memory.owner_obj,
             },
-            .wasm_table => .{
-                .table_refs = cold.rare.wasm_table.refs,
-                .owner_obj = cold.rare.wasm_table.owner_obj,
+            .wasm_table => table: {
+                const state = cold.rare.wasm_table;
+                const gc_state = state.gc_state;
+                break :table .{
+                    .table_refs = state.refs,
+                    .owner_obj = state.owner_obj,
+                    .gc_trace_context = if (gc_state) |trace| trace.context else null,
+                    .gc_trace = if (gc_state) |trace| trace.trace orelse trace.verify else null,
+                };
             },
-            .wasm_global => .{
-                .global_ref = cold.rare.wasm_global.ref,
-                .owner_obj = cold.rare.wasm_global.owner_obj,
+            .wasm_global => global: {
+                const state = cold.rare.wasm_global;
+                const gc_state = state.gc_state;
+                break :global .{
+                    .global_ref = state.ref,
+                    .owner_obj = state.owner_obj,
+                    .gc_trace_context = if (gc_state) |trace| trace.context else null,
+                    .gc_trace = if (gc_state) |trace| trace.trace orelse trace.verify else null,
+                };
             },
             .wasm_function => .{ .owner_obj = cold.rare.wasm_function.owner_obj },
             .wasm_tag => .{ .owner_obj = cold.rare.wasm_tag.owner_obj },
@@ -4034,6 +4087,8 @@ pub const Object = struct {
 
     pub fn setWeakRefTarget(self: *Object, fallback: std.mem.Allocator, target: *Object) std.mem.Allocator.Error!void {
         const state = try self.ensureRare(fallback, .weak_ref, .{ .target = target });
+        // Old-generation WeakRef must be remembered for minor GC pruning (#141).
+        gc_runtime.barrierWeak(@ptrCast(self));
         if (state.target != target) {
             const backing_locked = self.lockBacking();
             defer self.unlockBacking(backing_locked);
@@ -4363,6 +4418,10 @@ pub const Object = struct {
 
     pub fn setWasmTableRefs(self: *Object, fallback: std.mem.Allocator, refs: []const std.atomic.Value(u64)) std.mem.Allocator.Error!void {
         _ = try self.ensureRare(fallback, .wasm_table, .{});
+        self.replaceWasmTableRefs(refs);
+    }
+
+    pub fn replaceWasmTableRefs(self: *Object, refs: []const std.atomic.Value(u64)) void {
         const backing_locked = self.lockBacking();
         defer self.unlockBacking(backing_locked);
         self.coldState().?.rare.wasm_table.refs = refs;
@@ -5403,6 +5462,16 @@ pub const Object = struct {
         return true;
     }
 
+    inline fn markIndexedOwnSeen(self: *Object) void {
+        if (!self.indexed_own_seen.load(.monotonic)) {
+            if (element_locks_enabled.load(.monotonic)) {
+                self.indexed_own_seen.store(true, .release);
+            } else {
+                self.indexed_own_seen.store(true, .monotonic);
+            }
+        }
+    }
+
     pub fn appendElement(self: *Object, arena: std.mem.Allocator, v: Value) std.mem.Allocator.Error!void {
         const elements_locked_5 = self.lockElements();
         defer self.unlockElements(elements_locked_5);
@@ -5410,7 +5479,7 @@ pub const Object = struct {
         try elements.ensureUnusedCapacity(self.elementsAllocator(arena), 1);
         const idx = elements.items.len;
         gcBarrier(self, v);
-        self.indexed_own_seen.store(true, .release);
+        self.markIndexedOwnSeen();
         elements.appendAssumeCapacity(v);
         self.clearHoleUnlocked(idx);
     }
@@ -5429,7 +5498,7 @@ pub const Object = struct {
         pub fn append(appender: *@This(), v: Value) std.mem.Allocator.Error!void {
             try appender.elements.ensureUnusedCapacity(appender.allocator, 1);
             gcBarrier(appender.owner, v);
-            appender.owner.indexed_own_seen.store(true, .release);
+            // `beginUnpublishedElementAppend` already marked `indexed_own_seen`.
             appender.elements.appendAssumeCapacity(v);
         }
     };
@@ -5445,7 +5514,7 @@ pub const Object = struct {
         };
         try appender.elements.ensureUnusedCapacity(appender.allocator, 1);
         gcBarrier(self, first);
-        self.indexed_own_seen.store(true, .release);
+        self.markIndexedOwnSeen();
         appender.elements.appendAssumeCapacity(first);
         return appender;
     }
@@ -5457,7 +5526,7 @@ pub const Object = struct {
         const elements = try self.ensureElementsList(arena);
         try elements.ensureUnusedCapacity(self.elementsAllocator(arena), 1);
         gcBarrier(self, v);
-        self.indexed_own_seen.store(true, .release);
+        self.markIndexedOwnSeen();
         elements.appendAssumeCapacity(v);
         self.clearHoleUnlocked(expected_len);
         return true;
@@ -5979,7 +6048,12 @@ pub const Object = struct {
             allocator.destroy(records);
             cold.finalization_records = null;
         };
-        try records.list.append(allocator, record);
+        // Reserve capacity BEFORE firing GC barriers so a collection triggered
+        // by growth cannot promote `self` after barriers ran as no-ops (#140).
+        try records.list.ensureUnusedCapacity(allocator, 1);
+        gcBarrier(self, record.held);
+        gc_runtime.barrierWeak(@ptrCast(self));
+        records.list.appendAssumeCapacity(record);
     }
 
     fn maybeShrinkFinalizationRecords(self: *Object, records: *FinalizationRecordList) void {
@@ -6082,7 +6156,7 @@ pub const Object = struct {
     pub fn packedDenseStorageSnapshot(self: *const Object, arena: std.mem.Allocator) std.mem.Allocator.Error!?PackedDenseStorageSnapshot {
         const elements_locked_27 = @constCast(self).lockElements();
         defer @constCast(self).unlockElements(elements_locked_27);
-        if (self.holesMap() != null or self.arrayLengthFloor() > self.elementsItems().len or self.accessorsMap() != null) return null;
+        if (self.is_arguments or self.holesMap() != null or self.arrayLengthFloor() > self.elementsItems().len or self.accessorsMap() != null) return null;
         const out = try arena.alloc(Value, self.elementsItems().len);
         @memcpy(out, self.elementsItems());
         return .{ .values = out, .source_address = @intFromPtr(self.elementsItems().ptr) };
@@ -6744,7 +6818,7 @@ pub const Object = struct {
     /// by `lockProperties`.
     pub inline fn attrsMap(self: *const Object) ?*ObjectNameMapUnmanaged(PropAttr) {
         const cold = self.coldState() orelse return null;
-        return @atomicLoad(?*ObjectNameMapUnmanaged(PropAttr), &cold.attrs, .monotonic);
+        return @atomicLoad(?*ObjectNameMapUnmanaged(PropAttr), &cold.attrs, .acquire);
     }
 
     /// The attributes of own property `name` (all-true default if no override).
@@ -6790,14 +6864,21 @@ pub const Object = struct {
             try self.unshareAttrsUnlocked(arena, cold, current);
         };
         const alloc = try self.attrsAllocator(arena);
+        var created_map = false;
         if (self.attrsMap() == null) {
             const m = try alloc.create(ObjectNameMapUnmanaged(PropAttr));
             m.* = .{};
             // Publish the map pointer atomically so off-lock `attrsMap()` readers
             // (fast-path guards) synchronize with it; content stays under the lock.
             @atomicStore(?*ObjectNameMapUnmanaged(PropAttr), &cold.attrs, m, .release);
+            created_map = true;
         }
         const attrs = self.attrsMap().?;
+        errdefer if (created_map) {
+            @atomicStore(?*ObjectNameMapUnmanaged(PropAttr), &cold.attrs, null, .release);
+            attrs.deinit(alloc);
+            alloc.destroy(attrs);
+        };
         if (attrs.getPtr(self.installedNameHashContext(), name)) |value_ptr| {
             const previous = value_ptr.*;
             value_ptr.* = a;
@@ -6993,9 +7074,10 @@ pub const Object = struct {
         const hash_context = try self.candidateNameHashContext();
         const owned_name = try alloc.dupe(u8, name);
         errdefer alloc.free(owned_name);
+        try elements.ensureUnusedCapacity(alloc, 1, hash_context);
         if (get) |g| gcBarrier(self, g);
         if (set) |s| gcBarrier(self, s);
-        try elements.put(alloc, owned_name, .{ .accessor = .{ .get = get, .set = set } }, hash_context);
+        elements.putAssumeCapacity(owned_name, .{ .accessor = .{ .get = get, .set = set } }, hash_context);
         self.publishNameHashContext(hash_context);
     }
 
@@ -7022,6 +7104,7 @@ pub const Object = struct {
         const hash_context = try self.candidateNameHashContext();
         const owned_name = try alloc.dupe(u8, name);
         errdefer alloc.free(owned_name);
+        try elements.ensureUnusedCapacity(alloc, 1, hash_context);
         switch (elem) {
             .field => |v| gcBarrier(self, v),
             .method => |v| gcBarrier(self, v),
@@ -7030,7 +7113,7 @@ pub const Object = struct {
                 if (acc.set) |s| gcBarrier(self, s);
             },
         }
-        try elements.put(alloc, owned_name, elem, hash_context);
+        elements.putAssumeCapacity(owned_name, elem, hash_context);
         self.publishNameHashContext(hash_context);
     }
 
@@ -7127,12 +7210,19 @@ pub const Object = struct {
         beginAccessorWrite(cold);
         defer endAccessorWrite(cold);
         const alloc = try self.accessorsAllocator(arena);
+        var created_map = false;
         if (self.accessorsMap() == null) {
             const nm = try alloc.create(ObjectNameMapUnmanaged(Accessor));
             nm.* = .{};
             cold.accessors.store(nm, .release);
+            created_map = true;
         }
         const accessors = self.accessorsMap().?;
+        errdefer if (created_map) {
+            cold.accessors.store(null, .release);
+            accessors.deinit(alloc);
+            alloc.destroy(accessors);
+        };
         var inserted = false;
         const value_ptr = accessors.getPtr(self.installedNameHashContext(), name) orelse entry: {
             // Prepare every fallible creation-order write before publishing the
@@ -7666,12 +7756,12 @@ pub const Object = struct {
     }
 
     pub fn setOwnUnlocked(self: *Object, arena: std.mem.Allocator, root: *Shape, name: []const u8, v: Value) std.mem.Allocator.Error!void {
-        gcBarrier(self, v); // stored into this cell's slots on either path below
         const base = self.shape orelse root;
         // A cached transition edge proves the name absent (or names the slot a
         // cached deletion removed) without walking the parent chain.
         const transition = switch (try base.planDataWrite(name)) {
             .present => |slot| {
+                gcBarrier(self, v);
                 self.slotsItems()[slot] = v;
                 return;
             },
@@ -7706,9 +7796,11 @@ pub const Object = struct {
         }
         const target_slot = transition.slot;
         if (target_slot < self.slotsItems().len) {
+            gcBarrier(self, v);
             self.slotsItems()[target_slot] = v;
         } else {
             try self.appendSlot(arena, v);
+            gcBarrier(self, v);
         }
         self.publishShapeUnlocked(child);
         if (consumed_conversion) {
@@ -7875,9 +7967,7 @@ pub const Object = struct {
         var pending_order_key: ?[]u8 = null;
         var pending_order_allocator: ?std.mem.Allocator = null;
         errdefer if (pending_order_key) |owned| pending_order_allocator.?.free(owned);
-        if (preserve_order) {
-            if (self.coldState()) |cold| cold.key_order_pending_conversions +|= 1;
-        } else {
+        if (!preserve_order) {
             try self.ensureKeyOrderUnlocked(arena);
             const order = self.keyOrder().?;
             const alloc = try self.keyOrderAllocator(arena);
@@ -7898,6 +7988,9 @@ pub const Object = struct {
                 defer self.unlockElements(elements_locked_48);
                 if (i < self.elementsItems().len) try self.markHoleUnlocked(arena, i);
             }
+        }
+        if (preserve_order) {
+            if (self.coldState()) |cold| cold.key_order_pending_conversions +|= 1;
         }
         {
             const cold = self.coldState().?;
@@ -7932,6 +8025,11 @@ pub const Object = struct {
         defer self.unlockProperties();
         const deleted = try self.deleteAccessorOwnUnlocked(arena, key, true);
         if (deleted == .blocked) return .blocked;
+        errdefer if (deleted == .deleted or deleted == .removed_continue) {
+            if (self.coldState()) |cold| if (cold.key_order_pending_conversions > 0) {
+                cold.key_order_pending_conversions -= 1;
+            };
+        };
         try self.setOwnUnlocked(arena, root, key, v);
         return deleted;
     }
@@ -7950,8 +8048,8 @@ pub const Object = struct {
         if (child.name == null or self.accessorsMap() != null or
             self.keyOrder() != null or self.attrsMap() != null or !self.isExtensible()) return false;
 
-        gcBarrier(self, v);
         try self.appendSlot(arena, v);
+        gcBarrier(self, v);
         self.publishShapeUnlocked(child);
         if (canonicalIndex(child.name.?) != null) {
             self.has_indexed_property.store(true, .monotonic);

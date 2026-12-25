@@ -101,6 +101,10 @@ pub const CalleeSummary = struct {
     /// Bit `k` (0 <= k < 64) is 1 iff formal parameter `k` may escape or be
     /// mutated inside the callee; 0 proves read-only non-escaping use.
     param_escapes: u64,
+    /// Bit `k` (0 <= k < 64) is 1 iff the purity/non-escaping classification of
+    /// formal parameter `k` depends on guarding that argument `k` is a plain
+    /// non-Proxy data object with primitive own field values at the call site (#171).
+    requires_plain_param_guard_mask: u64 = 0,
     /// True iff every return path returns a fresh callee-local object/array
     /// that does not otherwise escape inside the callee.
     returns_fresh_alloc: bool,
@@ -322,22 +326,43 @@ pub fn analyzeCallee(
     }
 
     var param_escapes: u64 = if (chunk.param_count >= 64) std.math.maxInt(u64) else 0;
+    var requires_plain_param_guard_mask: u64 = 0;
+
+    // Track nodes whose values come from a named property read on a formal
+    // parameter (so `p.x + p.y` can be marked guarded-pure under
+    // `requires_plain_param_guard_mask` without treating arbitrary effectful
+    // binary/unary ops or unguarded `.get_prop` as pure, #171).
+    const param_prop_mask = try allocator.alloc(u64, n_nodes);
+    defer allocator.free(param_prop_mask);
+    @memset(param_prop_mask, 0);
 
     // Returned parameters escape.
     for (graph.returns) |ret| {
         if (ret.value < n_nodes) param_escapes |= param_mask[ret.value];
     }
 
-    for (nodes) |node| {
+    for (nodes, 0..) |node, node_idx| {
         if (!isMarkerNode(node.kind)) op_count += 1;
+        if (node.kind == .get_prop and node.lhs < n_nodes and param_mask[node.lhs] != 0) {
+            param_prop_mask[node_idx] = param_mask[node.lhs];
+        }
         if (node.may_have_effect) {
             switch (node.kind) {
                 .new_object,
                 .new_array,
                 .make_closure,
                 .init_prop,
-                .get_prop,
                 .branch_predicate,
+                => {},
+                .get_prop => {
+                    if (node.lhs < n_nodes and param_mask[node.lhs] != 0) {
+                        requires_plain_param_guard_mask |= param_mask[node.lhs];
+                    } else {
+                        throws = true;
+                        writes_heap = true;
+                        calls_unknown = true;
+                    }
+                },
                 .add,
                 .sub,
                 .mul,
@@ -364,8 +389,41 @@ pub fn analyzeCallee(
                 .shl,
                 .shr,
                 .ushr,
-                => {},
-                else => throws = true,
+                => {
+                    var guarded_param_bits: u64 = 0;
+                    var all_guarded_or_prim = true;
+                    for ([_]optimizer.ValueId{ node.lhs, node.rhs }) |op_id| {
+                        if (op_id == optimizer.ValueNode.none) continue;
+                        if (op_id >= n_nodes) {
+                            all_guarded_or_prim = false;
+                            break;
+                        }
+                        const op_n = nodes[op_id];
+                        const is_known_prim = switch (op_n.kind) {
+                            .constant, .undefined, .null, .true, .false => true,
+                            else => !op_n.may_have_effect and param_mask[op_id] == 0,
+                        };
+                        if (is_known_prim) continue;
+                        if (param_prop_mask[op_id] != 0) {
+                            guarded_param_bits |= param_prop_mask[op_id];
+                            continue;
+                        }
+                        all_guarded_or_prim = false;
+                        break;
+                    }
+                    if (all_guarded_or_prim and guarded_param_bits != 0) {
+                        requires_plain_param_guard_mask |= guarded_param_bits;
+                        param_prop_mask[node_idx] = guarded_param_bits;
+                    } else {
+                        throws = true;
+                        writes_heap = true;
+                        calls_unknown = true;
+                    }
+                },
+                else => {
+                    throws = true;
+                    writes_heap = true;
+                },
             }
         }
         switch (node.kind) {
@@ -543,6 +601,7 @@ pub fn analyzeCallee(
         .throws = throws,
         .calls_unknown = calls_unknown,
         .param_escapes = param_escapes,
+        .requires_plain_param_guard_mask = requires_plain_param_guard_mask,
         .returns_fresh_alloc = returns_fresh_alloc,
     };
 }
@@ -976,46 +1035,58 @@ fn computeRefinedAllocs(
         disqualified[i] = (node.kind != .new_object and node.kind != .new_array) or esc.states[i] != .global_escape;
     }
 
-    // Any return disqualifies the returned allocation.
+    // Track per-node escape disqualification so escaping `block_argument` phis
+    // and container stores propagate disqualification backwards to every
+    // originating allocation (#172).
+    var node_disqualified = try allocator.alloc(bool, n_nodes);
+    defer allocator.free(node_disqualified);
+    @memset(node_disqualified, false);
+
+    const markDisqualified = struct {
+        fn call(ns: []const optimizer.ValueNode, nd: []bool, vid: optimizer.ValueId) void {
+            if (vid == optimizer.ValueNode.none or vid >= ns.len) return;
+            nd[vid] = true;
+            if (escape_analysis.originAlloc(ns, vid)) |aid| nd[aid] = true;
+        }
+    }.call;
+
+    // Any return disqualifies the returned allocation / phi.
     for (graph.returns) |ret| {
-        if (escape_analysis.originAlloc(nodes, ret.value)) |aid| disqualified[aid] = true;
+        markDisqualified(nodes, node_disqualified, ret.value);
     }
 
     // Any escaping SSA operation (other than safe property/element reads/writes on the alloc itself) disqualifies it.
     for (nodes) |node| {
         switch (node.kind) {
             .init_prop, .set_prop, .array_append => {
-                // Storing an alloc as a value into an escaping container disqualifies the stored alloc.
-                if (node.rhs < n_nodes) {
-                    if (escape_analysis.originAlloc(nodes, node.rhs)) |aid| {
-                        disqualified[aid] = true;
-                    }
+                // Storing an alloc/phi as a value into an escaping container disqualifies the stored value.
+                markDisqualified(nodes, node_disqualified, node.rhs);
+                if (node.lhs < n_nodes and nodes[node.lhs].kind == .block_argument) {
+                    markDisqualified(nodes, node_disqualified, node.lhs);
                 }
             },
-            .get_prop, .new_object, .new_array, .branch_predicate => {},
+            .get_prop, .new_object, .new_array, .branch_predicate, .block_argument, .argument, .frame_slot, .constant, .undefined, .null, .true, .false => {},
             .get_index => {
                 // Only constant non-negative index reads on `new_array` are safe.
                 const lhs_alloc = escape_analysis.originAlloc(nodes, node.lhs);
                 const is_const_num = node.rhs < n_nodes and nodes[node.rhs].kind == .constant;
                 if (!(lhs_alloc != null and nodes[lhs_alloc.?].kind == .new_array and is_const_num)) {
-                    if (lhs_alloc) |aid| disqualified[aid] = true;
+                    markDisqualified(nodes, node_disqualified, node.lhs);
                 }
-                if (escape_analysis.originAlloc(nodes, node.rhs)) |aid| disqualified[aid] = true;
+                markDisqualified(nodes, node_disqualified, node.rhs);
             },
             .set_index => {
                 const lhs_alloc = escape_analysis.originAlloc(nodes, node.lhs);
                 const is_const_num = node.rhs < n_nodes and nodes[node.rhs].kind == .constant;
                 if (!(lhs_alloc != null and nodes[lhs_alloc.?].kind == .new_array and is_const_num)) {
-                    if (lhs_alloc) |aid| disqualified[aid] = true;
+                    markDisqualified(nodes, node_disqualified, node.lhs);
                 }
-                if (escape_analysis.originAlloc(nodes, node.rhs)) |aid| disqualified[aid] = true;
-                if (escape_analysis.originAlloc(nodes, node.third)) |aid| disqualified[aid] = true;
+                markDisqualified(nodes, node_disqualified, node.rhs);
+                markDisqualified(nodes, node_disqualified, node.third);
             },
             else => {
                 for ([_]optimizer.ValueId{ node.lhs, node.rhs, node.third }) |op_id| {
-                    if (op_id != optimizer.ValueNode.none and op_id < n_nodes) {
-                        if (escape_analysis.originAlloc(nodes, op_id)) |aid| disqualified[aid] = true;
-                    }
+                    markDisqualified(nodes, node_disqualified, op_id);
                 }
             },
         }
@@ -1034,14 +1105,14 @@ fn computeRefinedAllocs(
         switch (fs.kind) {
             .throw_, .abrupt_return, .abrupt_jump, .finally_dispatch => {
                 for (vals) |vid| {
-                    if (escape_analysis.originAlloc(nodes, vid)) |aid| disqualified[aid] = true;
+                    markDisqualified(nodes, node_disqualified, vid);
                 }
             },
             .call => {
                 const maybe_dec = mono_by_fs[fs_idx];
                 if (maybe_dec == null) {
                     for (vals) |vid| {
-                        if (escape_analysis.originAlloc(nodes, vid)) |aid| disqualified[aid] = true;
+                        markDisqualified(nodes, node_disqualified, vid);
                     }
                     continue;
                 }
@@ -1049,7 +1120,7 @@ fn computeRefinedAllocs(
                 const summary = dec.targets[0].summary;
                 if (summary.throws or summary.calls_unknown) {
                     for (vals) |vid| {
-                        if (escape_analysis.originAlloc(nodes, vid)) |aid| disqualified[aid] = true;
+                        markDisqualified(nodes, node_disqualified, vid);
                     }
                     continue;
                 }
@@ -1063,7 +1134,7 @@ fn computeRefinedAllocs(
                 const required = prefix_slots + argc;
                 if (required > fs.stack_count) {
                     for (vals) |vid| {
-                        if (escape_analysis.originAlloc(nodes, vid)) |aid| disqualified[aid] = true;
+                        markDisqualified(nodes, node_disqualified, vid);
                     }
                     continue;
                 }
@@ -1072,18 +1143,16 @@ fn computeRefinedAllocs(
 
                 // Prefix slots (callee / receiver / this) conservatively disqualify if passed directly.
                 for (stack_slice[call_base .. call_base + prefix_slots]) |vid| {
-                    if (escape_analysis.originAlloc(nodes, vid)) |aid| disqualified[aid] = true;
+                    markDisqualified(nodes, node_disqualified, vid);
                 }
                 // Check each argument slot against `summary.param_escapes`.
                 for (0..argc) |arg_i| {
                     const vid = stack_slice[call_base + prefix_slots + arg_i];
-                    if (escape_analysis.originAlloc(nodes, vid)) |aid| {
-                        const escapes = if (arg_i >= 64) true else ((summary.param_escapes & (@as(u64, 1) << @intCast(arg_i))) != 0);
-                        if (escapes) {
-                            disqualified[aid] = true;
-                        } else {
-                            inlined_call_counts[aid] += 1;
-                        }
+                    const escapes = if (arg_i >= 64) true else ((summary.param_escapes & (@as(u64, 1) << @intCast(arg_i))) != 0);
+                    if (escapes) {
+                        markDisqualified(nodes, node_disqualified, vid);
+                    } else if (escape_analysis.originAlloc(nodes, vid)) |aid| {
+                        inlined_call_counts[aid] += 1;
                     }
                 }
                 // Allocations only live in caller locals or below the call frame do not escape into a pure/non-throwing callee.
@@ -1095,6 +1164,39 @@ fn computeRefinedAllocs(
             },
             else => {},
         }
+    }
+
+    // Backwards fixpoint over `block_argument` phi edges so an allocation flowing
+    // into a disqualified phi is also disqualified (#172).
+    var prop_changed = true;
+    while (prop_changed) {
+        prop_changed = false;
+        for (graph.edges) |edge| {
+            var ordinal: usize = 0;
+            for (nodes) |phi| {
+                if (phi.kind != .block_argument or phi.block != edge.to) continue;
+                const slot = ordinal;
+                ordinal += 1;
+                if (slot >= edge.argument_count) break;
+                if (!node_disqualified[phi.id]) continue;
+                const src = graph.edge_arguments[edge.first_argument + slot];
+                if (src < n_nodes) {
+                    if (!node_disqualified[src]) {
+                        node_disqualified[src] = true;
+                        prop_changed = true;
+                    }
+                    if (escape_analysis.originAlloc(nodes, src)) |aid| {
+                        if (!node_disqualified[aid]) {
+                            node_disqualified[aid] = true;
+                            prop_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (0..n_nodes) |i| {
+        if (node_disqualified[i]) disqualified[i] = true;
     }
 
     var out: std.ArrayListUnmanaged(RefinedAlloc) = .empty;

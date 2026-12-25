@@ -171,6 +171,7 @@
     "ZJSBlobCopyBytes",
     "ZJSContextGetCollectionEpoch", "ZJSValueIsReachable",
     "ZJSContextSetStepBudget", "ZJSContextGetStepBudget",
+    "ZJSWeakRefCreate", "ZJSWeakRefDeref",
     "ZJSContextTakeUnhandledRejection",
     "ZJSContextGetAsyncContext", "ZJSContextSwapAsyncContext",
     "ZJSContextSetScriptCacheDirectory", "ZJSContextStartCPUProfile",

@@ -732,7 +732,11 @@ pub fn build(b: *std.Build) void {
         const run_objc_sanitized_stress = b.addSystemCommand(&.{"env"});
         run_objc_sanitized_stress.addFileArg(objc_sanitized_executable);
         const objc_sanitize_step = b.step("test-objc-api-sanitize", "Run Objective-C lifetime stress under ASan and UBSan");
-        objc_sanitize_step.dependOn(&run_objc_sanitized_stress.step);
+        if (tsan) {
+            objc_sanitize_step.dependOn(&b.addFail("test-objc-api-sanitize cannot be combined with -Dtsan=true (ASan and TSan conflict)").step);
+        } else {
+            objc_sanitize_step.dependOn(&run_objc_sanitized_stress.step);
+        }
 
         const objc_leak_stress = b.addSystemCommand(&.{ "leaks", "-q", "--atExit", "--" });
         objc_leak_stress.addArtifactArg(objc_lifetime_stress);
@@ -1691,14 +1695,14 @@ pub fn build(b: *std.Build) void {
 
     const c_api_value_diff = b.addExecutable(.{
         .name = "c-api-value-diff-zig-js",
-        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .sanitize_thread = tsan }),
     });
     c_api_value_diff.root_module.addCSourceFile(.{ .file = b.path("tests/c_api_value_diff.c") });
     c_api_value_diff.root_module.addIncludePath(b.path("include"));
     c_api_value_diff.root_module.linkLibrary(lib);
     const c_api_context_group_diff = b.addExecutable(.{
         .name = "c-api-context-group-diff-zig-js",
-        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .sanitize_thread = tsan }),
     });
     c_api_context_group_diff.root_module.addCSourceFile(.{ .file = b.path("tests/c_api_context_group_diff.c") });
     c_api_context_group_diff.root_module.addIncludePath(b.path("include"));
@@ -1712,7 +1716,7 @@ pub fn build(b: *std.Build) void {
 
     const wasm_exception_jsc_diff = b.addExecutable(.{
         .name = "wasm-exception-jsc-diff-zig-js",
-        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .sanitize_thread = tsan }),
     });
     wasm_exception_jsc_diff.root_module.addCSourceFile(.{ .file = b.path("tests/wasm_exception_jsc_diff.c") });
     wasm_exception_jsc_diff.root_module.addIncludePath(b.path("include"));
@@ -1798,6 +1802,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .sanitize_thread = tsan,
         .imports = &.{
             .{ .name = "regex", .module = regex_mod },
             .{ .name = "gc", .module = gc_mod },
@@ -1809,6 +1814,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
+            .sanitize_thread = tsan,
             .imports = &.{.{ .name = "parser", .module = iteration_parser }},
         }),
     });
@@ -1825,6 +1831,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
+            .sanitize_thread = tsan,
             .imports = &.{.{ .name = "parser", .module = iteration_parser }},
         }),
     });
@@ -1874,6 +1881,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("conformance/runner.zig"),
             .target = target,
             .optimize = optimize,
+            .sanitize_thread = tsan,
             .imports = &.{.{ .name = "js", .module = mod }},
         }),
     });
@@ -1892,6 +1900,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("conformance/wasm_spec_eval.zig"),
             .target = target,
             .optimize = optimize,
+            .sanitize_thread = tsan,
             .imports = &.{.{ .name = "js", .module = mod }},
         }),
     });
@@ -1922,6 +1931,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("conformance/wasm_spec.zig"),
             .target = target,
             .optimize = optimize,
+            .sanitize_thread = tsan,
             .imports = &.{.{ .name = "js", .module = mod }},
         }),
     });
@@ -2218,10 +2228,19 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_threadfuzz = b.addRunArtifact(threadfuzz);
+    const fuzz_profile_count: usize = @as(usize, @intFromBool(fuzz_verify)) +
+        @as(usize, @intFromBool(fuzz_lifecycle)) +
+        @as(usize, @intFromBool(fuzz_midgc)) +
+        @as(usize, @intFromBool(fuzz_broad)) +
+        @as(usize, @intFromBool(fuzz_amplify));
     if (fuzz_verify) run_threadfuzz.addArg("verify") else if (fuzz_lifecycle) run_threadfuzz.addArg("lifecycle") else if (fuzz_midgc) run_threadfuzz.addArg("midgc") else if (fuzz_broad) run_threadfuzz.addArg("broad") else if (fuzz_amplify) run_threadfuzz.addArg("amplify");
     run_threadfuzz.addArgs(&.{ b.fmt("{d}", .{fuzz_iters}), b.fmt("{d}", .{fuzz_seed}) });
     const threadfuzz_step = b.step("threadfuzz", "Fuzz GIL-free parallel execution with random concurrent programs");
-    threadfuzz_step.dependOn(&run_threadfuzz.step);
+    if (fuzz_profile_count > 1) {
+        threadfuzz_step.dependOn(&b.addFail("conflicting -Dfuzz-* profile options: select at most one profile").step);
+    } else {
+        threadfuzz_step.dependOn(&run_threadfuzz.step);
+    }
     const threadfuzz_install = b.addInstallArtifact(threadfuzz, .{});
     const threadfuzz_bin_step = b.step("threadfuzz-bin", "Build the threadfuzz exe only (no run)");
     threadfuzz_bin_step.dependOn(&threadfuzz_install.step);
@@ -2964,6 +2983,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
+            .sanitize_thread = tsan,
             .strip = if (optimize != .debug) true else null,
             .imports = &.{.{ .name = "js", .module = mod }},
         }),

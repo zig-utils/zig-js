@@ -3131,16 +3131,19 @@ fn optimizeValueGraph(
                 }
             }.run;
 
-            // (1) Cross-block exact constant folding (constants or exact safe-int facts).
-            if (exactNumberForFact(ln, fl)) |a_num| {
-                if (exactNumberForFact(rn, fr)) |b_num| {
-                    if (GraphBuilder.foldNumericBinary(node.kind, a_num, b_num)) |folded| {
-                        try applyFold(builder, allocator, replace, facts, &any_replaced, id, node.origin, .{
-                            .kind = folded.kind,
-                            .immediate = folded.immediate,
-                        });
-                        builder.stats.constants_folded += 1;
-                        continue;
+            // (1) Cross-block exact constant folding (only when the node has no
+            //     observable effect / attached FrameState / ExceptionalTarget, #170).
+            if (!node.may_have_effect) {
+                if (exactNumberForFact(ln, fl)) |a_num| {
+                    if (exactNumberForFact(rn, fr)) |b_num| {
+                        if (GraphBuilder.foldNumericBinary(node.kind, a_num, b_num)) |folded| {
+                            try applyFold(builder, allocator, replace, facts, &any_replaced, id, node.origin, .{
+                                .kind = folded.kind,
+                                .immediate = folded.immediate,
+                            });
+                            builder.stats.constants_folded += 1;
+                            continue;
+                        }
                     }
                 }
             }
@@ -3148,7 +3151,7 @@ fn optimizeValueGraph(
             // (2) Safe-integer range transfer & exact-point fold (e.g., `(-0.0) + 1 => 1`).
             const out_fact = transferBinaryFact(node.kind, fl, fr);
             facts[id] = out_fact;
-            if (fl.isProvenPrimitive() and fr.isProvenPrimitive()) {
+            if (!node.may_have_effect and fl.isProvenPrimitive() and fr.isProvenPrimitive()) {
                 if (out_fact.exactSafeInt()) |exact_iv| {
                     try applyFold(builder, allocator, replace, facts, &any_replaced, id, node.origin, .{
                         .kind = .constant,
@@ -3164,8 +3167,11 @@ fn optimizeValueGraph(
                 }
             }
 
-            // (3) Cross-block bit-exact algebraic identity simplification.
-            if (knownSafePrimitive(builder.nodes.items, norm_lhs) and
+            // (3) Cross-block bit-exact algebraic identity simplification & GVN
+            //     (strictly gated on `!node.may_have_effect` so FrameStates and
+            //     ExceptionalTargets never become dangling, #170).
+            if (!node.may_have_effect and
+                knownSafePrimitive(builder.nodes.items, norm_lhs) and
                 knownSafePrimitive(builder.nodes.items, norm_rhs))
             {
                 if (GraphBuilder.simplifyNumericIdentity(builder.nodes.items, node.kind, norm_lhs, norm_rhs, ln, rn)) |ident_id| {

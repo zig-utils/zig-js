@@ -11,7 +11,9 @@ typedef enum {
     kJSTypeString,
     kJSTypeObject,
     kJSTypeSymbol,
-    kJSTypeBigInt
+    kJSTypeBigInt,
+    /* zig-js extension returned by JSValueGetType for null or foreign-context handles (#304). */
+    kJSTypeInvalid
 } JSType;
 
 typedef enum {

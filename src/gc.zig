@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const engine_options = @import("engine_options");
 const gc = @import("gc");
 const value = @import("value.zig");
 const ast = @import("ast.zig");
@@ -26,6 +27,7 @@ const jit = @import("jit.zig");
 const bytecode = @import("bytecode.zig");
 const ContextMod = @import("context.zig");
 const jsthread = @import("jsthread.zig");
+const wasm_api = if (engine_options.enable_wasm) @import("wasm/api.zig") else struct {};
 const gc_runtime = @import("gc_runtime.zig");
 const gc_relocation = @import("gc_relocation.zig");
 const stack_scan = @import("stack_scan.zig");
@@ -350,7 +352,10 @@ pub fn traceObject(o: *Object, v: anytype) void {
             // weak — their liveness is decided by `isLive` at finish, not registered.
             const elements_locked = if (concurrent) o.lockElements() else false;
             if (state.finalization_records) |records|
-                for (records.list.items) |*record| markValue(v, record.held);
+                for (records.list.items) |*record| {
+                    if (record.taken) continue;
+                    markValue(v, record.held);
+                };
             o.unlockElements(elements_locked);
         }
     }
@@ -379,6 +384,7 @@ pub fn traceObject(o: *Object, v: anytype) void {
     interp.traceNativePrivateData(o, v);
     jsthread.traceNativePrivateData(o, v);
     vm.traceNativePrivateData(o, v);
+    if (engine_options.enable_wasm) wasm_api.traceNativePrivateData(o, v);
     // The viewed ArrayBuffer object keeps a TypedArray/DataView's storage alive.
     if (cold.typed_array) |ta| markInternal(v, "[[ViewedArrayBuffer]]", ta.buffer);
     if (cold.data_view) |dv| markInternal(v, "[[ViewedArrayBuffer]]", dv.buffer);
@@ -1164,6 +1170,7 @@ pub fn relocateObjectWeakState(o: *Object, v: anytype) void {
     if (!o.behavior.is_finalization_registry) return;
     gc_relocation.rewriteValueSlot(v, &cold.finalization_callback);
     if (cold.finalization_records) |records| for (records.list.items) |*record| {
+        if (record.taken) continue;
         if (record.ready) {
             // A ready record's target was swept before relocation.
             record.target = null;
@@ -1180,6 +1187,7 @@ pub fn relocateObjectNativePrivateData(o: *Object, v: anytype) void {
     interp.relocateNativePrivateData(o, v);
     jsthread.relocateNativePrivateData(o, v);
     vm.relocateNativePrivateData(o, v);
+    if (engine_options.enable_wasm) wasm_api.relocateNativePrivateData(o, v);
 }
 
 /// Complete Object-cell rewrite in the same semantic layers as `traceObject`.
@@ -1331,10 +1339,21 @@ pub fn traceEnv(e: *Environment, v: anytype) void {
     if (concurrent) e.unlockBindingsForTrace();
 }
 
+/// Monotonic epoch stamped on `Environment`, `bytecode.Chunk`, and `vm.Frame`
+/// during a world-stopped relocation pass so shared/non-managed containers are
+/// relocated at most once per cycle (#134, #137).
+var relocate_pass_epoch: u64 = 0;
+var relocate_pass_active_epoch: u64 = 0;
+
 /// Relocation is committed only while every mutator is stopped, so the
 /// arena/backing-owned hash tables and disposable list are stable and must not
 /// take `binding_lock` while their payload slots are rewritten.
 pub fn relocateEnv(e: *Environment, v: anytype) void {
+    const epoch = relocate_pass_active_epoch;
+    if (epoch != 0) {
+        if (e.gc_relocate_epoch == epoch) return;
+        e.gc_relocate_epoch = epoch;
+    }
     if (e.activation) |*activation| {
         if (activation.frame.owner) |owner| relocateCapturedFrame(owner, v);
         gc_relocation.rewriteOptionalSlot(v, Object, &activation.frame.mapped_arguments);
@@ -2016,6 +2035,11 @@ pub fn traceChunk(chunk: *const bytecode.Chunk, v: anytype) void {
 }
 
 pub fn relocateChunk(chunk: *bytecode.Chunk, v: anytype) void {
+    const epoch = relocate_pass_active_epoch;
+    if (epoch != 0) {
+        if (chunk.gc_relocate_epoch == epoch) return;
+        chunk.gc_relocate_epoch = epoch;
+    }
     for (chunk.consts.items) |*constant|
         gc_relocation.rewriteValueSlot(v, constant);
     for (chunk.fns.items) |template|
@@ -2166,11 +2190,19 @@ pub fn barrierChunkConstantsFrom(owner: *Object, chunk: *const bytecode.Chunk) v
 /// Relocation runs after every realm mutator has parked, so the same captured
 /// frame chain is stable and must be rewritten without taking mutator locks.
 fn relocateCapturedFrame(raw: ?*anyopaque, v: anytype) void {
+    const epoch = relocate_pass_active_epoch;
     var frame: ?*vm.Frame = if (raw) |pointer| @ptrCast(@alignCast(pointer)) else null;
     while (frame) |current| : (frame = current.parent) {
+        if (epoch != 0) {
+            if (current.gc_relocate_epoch == epoch) break;
+            current.gc_relocate_epoch = epoch;
+        }
         gc_relocation.rewriteOptionalSlot(v, Environment, &current.closure_environment);
         gc_relocation.rewriteAtomicOptionalSlot(v, Environment, &current.direct_eval_environment);
         gc_relocation.rewriteAtomicOptionalSlot(v, Environment, &current.direct_eval_parameter_environment);
+        if (current.closure_environment) |env| if (!env.gc_managed) relocateEnv(env, v);
+        if (current.direct_eval_environment.load(.acquire)) |env| if (!env.gc_managed) relocateEnv(env, v);
+        if (current.direct_eval_parameter_environment.load(.acquire)) |env| if (!env.gc_managed) relocateEnv(env, v);
         relocateFrameMappedParameters(current, v);
         var slots = current.liveSlots(false);
         while (slots.next()) |slot| gc_relocation.rewriteValueSlot(v, slot);
@@ -3337,19 +3369,23 @@ fn relocateExecRoots(exec: *vm.Exec, v: anytype) void {
     };
     for (exec.handlers.items) |*handler| {
         gc_relocation.rewriteOptionalSlot(v, interp.Environment, &handler.environment);
+        if (handler.environment) |env| if (!env.gc_managed) relocateEnv(env, v);
         gc_relocation.rewriteOptionalSlot(v, Object, &handler.code_owner);
     }
     gc_relocation.rewriteOptionalSlot(v, Object, &exec.saved_call_state.home_object);
     gc_relocation.rewriteOptionalSlot(v, Object, &exec.saved_call_state.super_ctor);
     gc_relocation.rewriteOptionalSlot(v, Object, &exec.saved_call_state.current_code_owner);
     gc_relocation.rewriteOptionalSlot(v, Environment, &exec.saved_call_state.pending_field_env);
+    if (exec.saved_call_state.pending_field_env) |env| if (!env.gc_managed) relocateEnv(env, v);
     gc_relocation.rewriteValueSlot(v, &exec.saved_this);
     gc_relocation.rewriteValueSlot(v, &exec.saved_nt);
     gc_relocation.rewriteOptionalSlot(v, Object, &exec.saved_global);
     gc_relocation.rewriteOptionalSlot(v, Object, &exec.saved_call_state.import_meta_obj);
     gc_relocation.rewriteOptionalSlot(v, Object, &exec.saved_active_function);
     gc_relocation.rewriteOptionalSlot(v, Environment, &exec.saved_env);
+    if (exec.saved_env) |env| if (!env.gc_managed) relocateEnv(env, v);
     gc_relocation.rewriteOptionalSlot(v, Environment, &exec.debug_environment);
+    if (exec.debug_environment) |env| if (!env.gc_managed) relocateEnv(env, v);
     if (exec.saved_call_state.import_meta_slot) |slot| gc_relocation.rewriteAtomicOptionalSlot(v, Object, &slot.obj);
     if (exec.saved_this_cell) |cell| gc_relocation.rewriteAtomicValueSlot(v, &cell.value_bits);
     var frame = exec.frame;
@@ -3357,6 +3393,9 @@ fn relocateExecRoots(exec: *vm.Exec, v: anytype) void {
         gc_relocation.rewriteOptionalSlot(v, Environment, &current.closure_environment);
         gc_relocation.rewriteAtomicOptionalSlot(v, Environment, &current.direct_eval_environment);
         gc_relocation.rewriteAtomicOptionalSlot(v, Environment, &current.direct_eval_parameter_environment);
+        if (current.closure_environment) |env| if (!env.gc_managed) relocateEnv(env, v);
+        if (current.direct_eval_environment.load(.acquire)) |env| if (!env.gc_managed) relocateEnv(env, v);
+        if (current.direct_eval_parameter_environment.load(.acquire)) |env| if (!env.gc_managed) relocateEnv(env, v);
         relocateFrameMappedParameters(current, v);
         var slots = current.liveSlots(exec.ownsFrame(current));
         while (slots.next()) |slot| gc_relocation.rewriteValueSlot(v, slot);
@@ -3588,7 +3627,9 @@ pub fn relocateInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
         rewriteFunctionSlot(v, &call.function);
         relocateFunction(call.function, v);
         gc_relocation.rewriteOptionalSlot(v, Environment, &call.environment);
+        if (call.environment) |env| if (!env.gc_managed) relocateEnv(env, v);
         gc_relocation.rewriteRequiredSlot(v, Environment, &call.caller_environment);
+        if (!call.caller_environment.gc_managed) relocateEnv(call.caller_environment, v);
         gc_relocation.rewriteValueSlot(v, &call.caller_return);
         gc_relocation.rewriteValueSlot(v, &call.caller_this);
         gc_relocation.rewriteValueSlot(v, &call.caller_new_target);
@@ -3599,6 +3640,7 @@ pub fn relocateInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
         gc_relocation.rewriteOptionalSlot(v, Object, &call.caller_function);
         gc_relocation.rewriteOptionalSlot(v, Object, &call.caller_code_owner);
         gc_relocation.rewriteOptionalSlot(v, Environment, &call.caller_pending_field_env);
+        if (call.caller_pending_field_env) |env| if (!env.gc_managed) relocateEnv(env, v);
         if (call.caller_this_cell) |cell| gc_relocation.rewriteAtomicValueSlot(v, &cell.value_bits);
     }
     var operand_roots = machine.gc_operand_roots;
@@ -3700,6 +3742,7 @@ pub fn relocateInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
         gc_relocation.rewriteOptionalValueSlot(v, &frame.arguments);
         if (frame.lazy_func) |*function| rewriteFunctionSlot(v, function);
         gc_relocation.rewriteOptionalSlot(v, Environment, &frame.lazy_env);
+        if (frame.lazy_env) |env| if (!env.gc_managed) relocateEnv(env, v);
         gc_relocation.rewriteOptionalSlot(v, vm.Frame, &frame.lazy_vm_frame);
         if (frame.lazy_vm_frame) |lazy_frame| relocateCapturedFrame(lazy_frame, v);
         if (frame.lazy_args_root == null)
@@ -3717,6 +3760,7 @@ pub fn relocateInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
     gc_relocation.rewriteOptionalSlot(v, Object, &machine.call_state.home_object);
     gc_relocation.rewriteOptionalSlot(v, Object, &machine.call_state.super_ctor);
     gc_relocation.rewriteOptionalSlot(v, Environment, &machine.call_state.pending_field_env);
+    if (machine.call_state.pending_field_env) |env| if (!env.gc_managed) relocateEnv(env, v);
     for (machine.with_stack.items) |*object|
         gc_relocation.rewriteRequiredSlot(v, Object, object);
 }
@@ -4510,7 +4554,15 @@ pub fn relocateContextRoots(ctx: *ContextMod.Context, v: anytype) void {
         if (root.boxed_slot) |alias| gc_relocation.rewriteValueSlot(v, alias);
     }
     for (ctx.abort_signal_timeout_owners.items) |owner| {
+        if (!owner.rooted and owner.weak_object.load(.acquire) == null) {
+            // Unrooted AbortSignal died in weak pruning; never rewrite dead
+            // pointers before `afterSweep` unlinks the owner (#130).
+            owner.root.value = Value.undef();
+            if (owner.timeout) |timeout| timeout.signal = null;
+            continue;
+        }
         gc_relocation.rewriteRequiredSlot(v, Object, &owner.object);
+        owner.weak_object.store(@ptrCast(owner.object), .release);
         if (!owner.rooted) gc_relocation.rewriteValueSlot(v, &owner.root.value);
         if (owner.timeout) |timeout| {
             if (timeout.signal) |sig_raw| {
@@ -4587,6 +4639,7 @@ fn verifyObjectWeakRelocation(o: *Object, v: anytype) void {
     }
     if (o.behavior.is_finalization_registry) {
         if (cold.finalization_records) |records| for (records.list.items) |record| {
+            if (record.taken) continue;
             v.mark(record.target);
             markValue(v, record.held);
             v.mark(record.token);
@@ -4777,6 +4830,11 @@ pub const Binding = struct {
     }
 
     pub fn relocateRoots(self: *Binding, v: anytype) void {
+        relocate_pass_epoch +%= 1;
+        if (relocate_pass_epoch == 0) relocate_pass_epoch = 1;
+        relocate_pass_active_epoch = relocate_pass_epoch;
+        defer relocate_pass_active_epoch = 0;
+
         const state = self.context.gc_state orelse {
             relocateContextRoots(self.context, v);
             return;
@@ -4785,6 +4843,11 @@ pub const Binding = struct {
         defer state.realms.release();
         relocateContextRoots(state.realms.owner, v);
         for (state.realms.siblings.items) |realm| relocateContextRoots(realm, v);
+        // Retiring realms may still hold live weak roots whose targets moved (#133).
+        for (state.realms.retiring.items) |realm| {
+            for (realm.private_weak_roots.items) |root|
+                gc_relocation.rewriteAtomicPointerSlot(v, &root.target);
+        }
     }
 
     pub fn relocateCell(_: *Binding, cell: *anyopaque, kind: Kind, v: anytype) void {
@@ -4831,6 +4894,13 @@ pub const Binding = struct {
         defer state.realms.release();
         traceRealmRoots(state.realms.owner, v);
         for (state.realms.siblings.items) |realm| traceRealmRoots(realm, v);
+        // Retiring realms keep weak roots registered until their cells drain;
+        // trace them as weak so dead targets clear instead of dangling (#133).
+        for (state.realms.retiring.items) |realm| {
+            realm.realmLock();
+            for (realm.private_weak_roots.items) |root| v.markWeakAtomic(&root.target);
+            realm.realmUnlock();
+        }
     }
 
     fn traceRealmRoots(ctx: *ContextMod.Context, v: anytype) void {
@@ -4929,11 +4999,22 @@ pub const Binding = struct {
         for (ctx.protected_values.items) |handle| markValue(v, handle.value);
         for (ctx.private_strong_roots.items) |root| markValue(v, root.value);
         for (ctx.private_weak_roots.items) |root| v.markWeakAtomic(&root.target);
+        // Trace `ctx.exception` unconditionally under `realmLock()` so host-
+        // retained exceptions are never swept during parallel GC (#135).
+        if (ctx.exception) |exc| markValue(v, exc);
         // Shared function code outlives the functions using it (#1140): the
         // node's slot hands the same chunk to the next closure.
         for (ctx.shared_function_code.entries.items) |code|
             if (code.chunk()) |chunk| traceChunk(chunk, v);
         ctx.realmUnlock();
+
+        // Register unrooted `AbortSignal.timeout()` owners as weak roots so
+        // zig-gc clears `weak_object` before `relocateContextRoots` (#130).
+        ctx.lockAbortSignalTimeouts();
+        for (ctx.abort_signal_timeout_owners.items) |owner| {
+            if (!owner.rooted) v.markWeakAtomic(&owner.weak_object);
+        }
+        ctx.unlockAbortSignalTimeouts();
 
         if (ctx.gil) |g| jsthread.traceGilTaskRoots(g, v);
 
@@ -4994,10 +5075,6 @@ pub const Binding = struct {
                 v.mark(t.promise);
             }
         }
-        // `ctx.exception` is the host/join hand-off slot — redundant with each
-        // active interpreter's own `exception` (traced above) and mutated by
-        // peers without a lock, so skip it under a parallel collection.
-        if (par == null) markValue(v, ctx.exception orelse Value.undef());
     }
 
     pub fn trace(cell: *anyopaque, kind: Kind, v: anytype) void {
@@ -5216,6 +5293,15 @@ pub const Binding = struct {
                         value.bufferAllocator(ctx.gpa, ab.local_data.len).rawFree(ab.local_data, .@"8", @returnAddress());
                         _ = @atomicRmw(usize, &ctx.gc_array_buffer_bytes_live, .Sub, ab.local_data.len, .monotonic);
                         ab.local_data = &.{};
+                    }
+                    if (ab.retired_local_data.items.len > 0 or ab.retired_local_data.capacity > 0) {
+                        for (ab.retired_local_data.items) |retired| {
+                            if (retired.len > 0) {
+                                ctx.gpa.rawFree(retired, .@"8", @returnAddress());
+                                _ = @atomicRmw(usize, &ctx.gc_array_buffer_bytes_live, .Sub, retired.len, .monotonic);
+                            }
+                        }
+                        ab.retired_local_data.deinit(ctx.gpa);
                     }
                     if (ab.gc_owned) {
                         ctx.gpa.destroy(ab);
@@ -6106,7 +6192,7 @@ fn allocManagedBoundName(
 ) std.mem.Allocator.Error!*StringCell {
     const heap: *Heap = @ptrCast(@alignCast(raw));
     const realm = active_realm_context orelse heap.ctx.context;
-    const prepared = try strcell.prepareBoundName(realm.gpa, source);
+    const prepared = try strcell.prepareBoundNameWithCounter(realm.gpa, source, &realm.gc_string_bytes_live);
     errdefer prepared.deinit(realm.gpa);
     const cell = try heap.create(StringCell, .string);
     cell.* = .{

@@ -577,6 +577,8 @@ const DarwinJitSlab = struct {
 const DarwinJitSlabPool = struct {
     lock: std.atomic.Mutex = .unlocked,
     active: ?*DarwinJitSlab = null,
+    /// Total live OS `MAP_JIT` slab bytes currently mapped (active + retired-with-live-refs) (#198).
+    live_os_slab_bytes: std.atomic.Value(usize) = .init(0),
 
     const Allocation = struct {
         slice: []u8,
@@ -592,7 +594,7 @@ const DarwinJitSlabPool = struct {
         }
     }
 
-    fn alloc(self: *DarwinJitSlabPool, min_capacity: usize) (std.posix.MMapError || error{ OutOfMemory, InvalidCapacity })!Allocation {
+    fn alloc(self: *DarwinJitSlabPool, min_capacity: usize) (std.posix.MMapError || error{ OutOfMemory, InvalidCapacity, CodeBudgetExceeded })!Allocation {
         const size = std.mem.alignForward(usize, min_capacity, darwin_suballoc_align);
         if (size > darwin_slab_size) return error.InvalidCapacity;
         self.acquireLock();
@@ -615,6 +617,7 @@ const DarwinJitSlabPool = struct {
             const prev_refs = slab.refs.fetchSub(1, .acq_rel);
             self.active = null;
             if (prev_refs == 1) {
+                _ = self.live_os_slab_bytes.fetchSub(slab.mapping.len, .acq_rel);
                 std.posix.munmap(slab.mapping);
                 std.heap.smp_allocator.destroy(slab);
             }
@@ -626,6 +629,16 @@ const DarwinJitSlabPool = struct {
         else
             darwin_slab_size;
         const slab_capacity = alignedCapacity(target_slab_bytes) catch return error.InvalidCapacity;
+        // Enforce explicit OS slab mapping cap so retired slabs with tiny live sub-allocs
+        // cannot bypass `max_mapping_bytes` (#198).
+        if (max_cap != 0) {
+            const cur_os = self.live_os_slab_bytes.load(.acquire);
+            const cap_limit = @max(max_cap, slab_capacity);
+            if (cur_os > cap_limit or slab_capacity > cap_limit - cur_os) {
+                _ = acct_total_budget_rejections.fetchAdd(1, .acq_rel);
+                return error.CodeBudgetExceeded;
+            }
+        }
         const protection: std.posix.PROT = .{ .READ = true, .WRITE = true, .EXEC = true };
         var flags: std.posix.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true };
         flags.JIT = true;
@@ -638,6 +651,7 @@ const DarwinJitSlabPool = struct {
             // 1 for `self.active` + 1 for the returned `Memory`.
             .refs = .init(2),
         };
+        _ = self.live_os_slab_bytes.fetchAdd(mapping.len, .acq_rel);
         self.active = slab;
         return .{
             .slice = slab.mapping[0..size],
@@ -646,9 +660,9 @@ const DarwinJitSlabPool = struct {
     }
 
     fn release(self: *DarwinJitSlabPool, slab: *DarwinJitSlab) void {
-        _ = self;
         const prev_refs = slab.refs.fetchSub(1, .acq_rel);
         if (prev_refs == 1) {
+            _ = self.live_os_slab_bytes.fetchSub(slab.mapping.len, .acq_rel);
             std.posix.munmap(slab.mapping);
             std.heap.smp_allocator.destroy(slab);
         }
@@ -661,6 +675,7 @@ const DarwinJitSlabPool = struct {
         if (slab.refs.load(.acquire) != 1) return 0;
         const len = slab.mapping.len;
         self.active = null;
+        _ = self.live_os_slab_bytes.fetchSub(len, .acq_rel);
         std.posix.munmap(slab.mapping);
         std.heap.smp_allocator.destroy(slab);
         return len;

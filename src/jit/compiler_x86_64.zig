@@ -465,6 +465,11 @@ fn emitOperation(
                     // Both SysV and Win64 pass `(f64, f64)` in `(xmm0, xmm1)` and return `f64` in `xmm0`.
                     // All locals & outer stack slots live in `[rbp - ...]`, so zero extra spills needed.
                     try asm_.load64(.rax, frameMem("remainder"));
+                    try asm_.testReg64(.rax, .rax);
+                    const rem_present = try asm_.jccPlaceholder(.ne);
+                    try asm_.movImm32(.rax, @backingInt(jit.ExitStatus.operation_trap));
+                    try returns.emit(asm_);
+                    try asm_.patchRel32(rem_present, asm_.position());
                     try asm_.callReg(.rax);
                     try asm_.patchRel32(fast_done, asm_.position());
                     try asm_.storeSd(stackMem(result_slot), .xmm0);
@@ -861,6 +866,11 @@ pub fn compileNumericCode(
         try asm_.store64(frameMem("exit_ip"), .rax);
         try asm_.movReg64(arg0Reg(abi), .rbx);
         try asm_.load64(.rax, frameMem("checkpoint"));
+        try asm_.testReg64(.rax, .rax);
+        const chk_present = try asm_.jccPlaceholder(.ne);
+        try asm_.movImm32(.rax, @backingInt(jit.ExitStatus.operation_trap));
+        try returns.emit(&asm_);
+        try asm_.patchRel32(chk_present, asm_.position());
         try asm_.callReg(.rax);
         try asm_.testReg32(.rax, .rax);
         status_fixups[ip] = try asm_.jccPlaceholder(.ne);

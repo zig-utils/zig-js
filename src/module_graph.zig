@@ -96,6 +96,16 @@ pub fn orderUtf16(a: []const u8, b: []const u8) std.math.Order {
                 self.pos += 1;
                 return b0;
             }
+            // WTF-8 lone surrogates (0xED 0xA0..0xBF 0x80..0xBF -> U+D800..U+DFFF)
+            // are rejected by strict UTF-8 decoding; decode directly to their UTF-16 code unit.
+            if (seq_len == 3 and b0 == 0xED) {
+                const b1 = self.bytes[self.pos + 1];
+                const b2 = self.bytes[self.pos + 2];
+                if (b1 >= 0xA0 and b1 <= 0xBF and (b2 & 0xC0) == 0x80) {
+                    self.pos += 3;
+                    return (@as(u16, 0xD000)) | (@as(u16, b1 & 0x3F) << 6) | @as(u16, b2 & 0x3F);
+                }
+            }
             const cp = std.unicode.utf8Decode(self.bytes[self.pos..][0..seq_len]) catch {
                 self.pos += 1;
                 return b0;
@@ -189,6 +199,14 @@ pub const LinkedModule = struct {
     initial_pending_async_deps: u32,
     /// Dependent modules waiting on this module's async completion, sorted by `eval_order`.
     async_parents: []const u32,
+    /// Number of distinct non-back-edge dependencies (sync + async) that must
+    /// finish before `EvaluationDriver` marks this module `.ready`.
+    initial_pending_eval_deps: u32,
+    /// Dependents unblocked by this module finishing in `EvaluationDriver`, sorted by `eval_order`.
+    eval_parents: []const u32,
+    /// Reverse adjacency of `dependencies` (all modules directly depending on this one)
+    /// for O(V + E) transitive rejection propagation.
+    dependents: []const u32,
 };
 
 /// Immutable, statically linked ES module graph owned by a heap-allocated arena.
@@ -200,6 +218,8 @@ pub const LinkedGraph = struct {
     modules: []LinkedModule,
     /// Post-order evaluation sequence of module indices (`0..modules.len`).
     eval_sequence: []u32,
+    /// Members of each strongly connected component indexed by `scc_id`.
+    scc_members: []const []const u32,
     scc_count: u32,
     has_cycles: bool,
     has_async_modules: bool,
@@ -511,12 +531,41 @@ pub fn linkGraph(
     @memset(pending_async, 0);
     const async_parents_lists = try scratch.alloc(std.ArrayListUnmanaged(u32), n);
     @memset(async_parents_lists, .empty);
+    const pending_eval = try scratch.alloc(u32, n);
+    @memset(pending_eval, 0);
+    const eval_parents_lists = try scratch.alloc(std.ArrayListUnmanaged(u32), n);
+    @memset(eval_parents_lists, .empty);
+    const dependents_lists = try scratch.alloc(std.ArrayListUnmanaged(u32), n);
+    @memset(dependents_lists, .empty);
 
     const seen_dep = try scratch.alloc(u32, n);
     @memset(seen_dep, unvisited);
+    const seen_eval_dep = try scratch.alloc(u32, n);
+    @memset(seen_eval_dep, unvisited);
+    const seen_rev_dep = try scratch.alloc(u32, n);
+    @memset(seen_rev_dep, unvisited);
     for (0..n) |u_usize| {
         const u: u32 = @intCast(u_usize);
         for (dep_lists[u]) |v| {
+            // Exact reverse adjacency for O(V + E) rejection propagation.
+            if (seen_rev_dep[v] != u) {
+                seen_rev_dep[v] = u;
+                try dependents_lists[v].append(scratch, u);
+            }
+            // Evaluation readiness gate: both sync and async non-back-edge deps.
+            const eval_target_opt: ?u32 = if (scc_id[v] != scc_id[u])
+                (if (scc_is_async[scc_id[v]]) cycle_root[v] else v)
+            else if (eval_order[v] < eval_order[u])
+                v
+            else
+                null;
+            if (eval_target_opt) |et| {
+                if (seen_eval_dep[et] != u) {
+                    seen_eval_dep[et] = u;
+                    pending_eval[u] += 1;
+                    try eval_parents_lists[et].append(scratch, u);
+                }
+            }
             if (!scc_is_async[scc_id[v]]) continue;
             const target: u32 = if (scc_id[v] != scc_id[u])
                 cycle_root[v]
@@ -535,15 +584,21 @@ pub fn linkGraph(
         if (scc_is_async[scc_id[u]] and cycle_root[u] == u) {
             for (scc_members[scc_id[u]].items) |member| {
                 if (member == u) continue;
-                if (seen_dep[member] == u) continue;
-                seen_dep[member] = u;
-                pending_async[u] += 1;
-                try async_parents_lists[member].append(scratch, u);
+                if (seen_dep[member] != u) {
+                    seen_dep[member] = u;
+                    pending_async[u] += 1;
+                    try async_parents_lists[member].append(scratch, u);
+                }
+                if (seen_eval_dep[member] != u) {
+                    seen_eval_dep[member] = u;
+                    pending_eval[u] += 1;
+                    try eval_parents_lists[member].append(scratch, u);
+                }
             }
         }
     }
 
-    // Sort each module's `async_parents` by deterministic `eval_order`.
+    // Sort each module's `async_parents` and `eval_parents` by deterministic `eval_order`.
     const EvalOrderSort = struct {
         order: []const u32,
         fn lessThan(ctx: @This(), a: u32, b: u32) bool {
@@ -551,6 +606,9 @@ pub fn linkGraph(
         }
     };
     for (async_parents_lists) |*plist| {
+        std.mem.sort(u32, plist.items, EvalOrderSort{ .order = eval_order }, EvalOrderSort.lessThan);
+    }
+    for (eval_parents_lists) |*plist| {
         std.mem.sort(u32, plist.items, EvalOrderSort{ .order = eval_order }, EvalOrderSort.lessThan);
     }
 
@@ -688,7 +746,15 @@ pub fn linkGraph(
             .namespace = .{ .slots = ns_slots.items },
             .initial_pending_async_deps = pending_async[u],
             .async_parents = try ga.dupe(u32, async_parents_lists[u].items),
+            .initial_pending_eval_deps = pending_eval[u],
+            .eval_parents = try ga.dupe(u32, eval_parents_lists[u].items),
+            .dependents = try ga.dupe(u32, dependents_lists[u].items),
         };
+    }
+
+    const final_scc_members = try ga.alloc([]const u32, next_scc);
+    for (0..next_scc) |s| {
+        final_scc_members[s] = try ga.dupe(u32, scc_members[s].items);
     }
 
     const est_bytes = @sizeOf(LinkedGraph) + @sizeOf(std.heap.ArenaAllocator) + out_arena.queryCapacity();
@@ -698,6 +764,7 @@ pub fn linkGraph(
         .root_module_idx = root_idx,
         .modules = linked_mods,
         .eval_sequence = final_eval_seq,
+        .scc_members = final_scc_members,
         .scc_count = next_scc,
         .has_cycles = has_cycles,
         .has_async_modules = has_async_modules,
@@ -732,8 +799,8 @@ pub const EvaluationDriver = struct {
         const pending_deps = try allocator.alloc(u32, n);
 
         for (graph.modules, 0..) |m, i| {
-            pending_deps[i] = m.initial_pending_async_deps;
-            states[i] = if (m.initial_pending_async_deps == 0) .ready else .pending;
+            pending_deps[i] = m.initial_pending_eval_deps;
+            states[i] = if (m.initial_pending_eval_deps == 0) .ready else .pending;
         }
         return .{
             .allocator = allocator,
@@ -786,7 +853,7 @@ pub const EvaluationDriver = struct {
         self.completed_count += 1;
 
         var unblocked: usize = 0;
-        for (self.graph.modules[mod_idx].async_parents) |parent_idx| {
+        for (self.graph.modules[mod_idx].eval_parents) |parent_idx| {
             if (self.states[parent_idx] != .pending) continue;
             if (self.pending_deps[parent_idx] > 0) {
                 self.pending_deps[parent_idx] -= 1;
@@ -799,8 +866,9 @@ pub const EvaluationDriver = struct {
         return unblocked;
     }
 
-    /// Mark a module as rejected and transitively reject all dependent async
-    /// parent modules (`ECMA-262 AsyncModuleExecutionRejected`).
+    /// Mark a module as rejected and transitively reject all dependent modules
+    /// (`ECMA-262 AsyncModuleExecutionRejected`) in O(V + E) using precomputed
+    /// reverse adjacency and SCC member lists.
     /// Returns the total number of modules transitioned to `.rejected`.
     pub fn markRejected(self: *EvaluationDriver, mod_idx: u32) std.mem.Allocator.Error!usize {
         if (self.states[mod_idx] == .rejected or self.states[mod_idx] == .evaluated) return 0;
@@ -815,29 +883,23 @@ pub const EvaluationDriver = struct {
             self.states[cur] = .rejected;
             self.completed_count += 1;
             newly_rejected += 1;
-            for (self.graph.modules[cur].async_parents) |parent_idx| {
+            const cur_mod = &self.graph.modules[cur];
+            for (cur_mod.async_parents) |parent_idx| {
                 if (self.states[parent_idx] != .rejected and self.states[parent_idx] != .evaluated) {
                     try queue.append(self.allocator, parent_idx);
                 }
             }
-            // Propagate rejection to all direct dependents (sync or async) so a
-            // failing synchronous dependency never leaves parents stuck `.ready`.
-            for (self.graph.modules, 0..) |m, idx| {
-                if (self.states[idx] == .rejected or self.states[idx] == .evaluated) continue;
-                for (m.dependencies) |dep_idx| {
-                    if (dep_idx == cur) {
-                        try queue.append(self.allocator, @intCast(idx));
-                        break;
-                    }
+            for (cur_mod.dependents) |dep_parent| {
+                if (self.states[dep_parent] != .rejected and self.states[dep_parent] != .evaluated) {
+                    try queue.append(self.allocator, dep_parent);
                 }
             }
             // Per ECMA-262 AsyncModuleExecutionRejected, rejecting a module in
             // an async cycle also rejects any uncompleted members of the same SCC.
-            const cur_scc = self.graph.modules[cur].scc_id;
-            if (self.graph.modules[cur].async_evaluation) {
-                for (self.graph.modules, 0..) |m, idx| {
-                    if (m.scc_id == cur_scc and self.states[idx] != .rejected and self.states[idx] != .evaluated) {
-                        try queue.append(self.allocator, @intCast(idx));
+            if (cur_mod.async_evaluation) {
+                for (self.graph.scc_members[cur_mod.scc_id]) |member| {
+                    if (self.states[member] != .rejected and self.states[member] != .evaluated) {
+                        try queue.append(self.allocator, member);
                     }
                 }
             }
@@ -1336,15 +1398,18 @@ test "module_graph: TLA AsyncEvaluation scheduling, deterministic parent unblock
     try std.testing.expect(!g.modules[3].async_evaluation);
     try std.testing.expectEqual(@as(u32, 2), g.modules[0].initial_pending_async_deps);
 
-    // 1. Fulfill path: sync_leaf, tla_a, tla_b start ready; app waits until BOTH tla_a and tla_b settle.
+    // 1. Fulfill path: sync_leaf and tla_a start ready; tla_b waits on sync_leaf;
+    //    app waits until sync_leaf, tla_a, and tla_b all settle.
     var drv = try EvaluationDriver.init(alloc, &g);
     defer drv.deinit();
 
     var ready_buf: [8]u32 = undefined;
-    try std.testing.expectEqual(@as(usize, 3), drv.collectReady(&ready_buf));
+    try std.testing.expectEqual(@as(usize, 2), drv.collectReady(&ready_buf));
     try std.testing.expectEqual(EvaluationDriver.State.pending, drv.stateOf(0));
+    try std.testing.expectEqual(EvaluationDriver.State.pending, drv.stateOf(2));
 
-    _ = drv.markFulfilled(3); // sync_leaf finishes
+    try std.testing.expectEqual(@as(usize, 1), drv.markFulfilled(3)); // sync_leaf finishes -> unblocks tla_b
+    try std.testing.expectEqual(EvaluationDriver.State.ready, drv.stateOf(2));
     drv.markSuspended(1);
     drv.markSuspended(2);
     try std.testing.expectEqual(@as(usize, 0), drv.markFulfilled(1)); // app still waits on tla_b
@@ -1354,7 +1419,7 @@ test "module_graph: TLA AsyncEvaluation scheduling, deterministic parent unblock
     _ = drv.markFulfilled(0);
     try std.testing.expect(drv.isComplete());
 
-    // 2. Reject path: rejecting tla_a transitively rejects app!
+    // 2. Reject path: rejecting tla_a transitively rejects app; tla_b remains pending on sync_leaf.
     var drv2 = try EvaluationDriver.init(alloc, &g);
     defer drv2.deinit();
     drv2.markSuspended(1);
@@ -1362,7 +1427,7 @@ test "module_graph: TLA AsyncEvaluation scheduling, deterministic parent unblock
     try std.testing.expectEqual(@as(usize, 2), rej);
     try std.testing.expectEqual(EvaluationDriver.State.rejected, drv2.stateOf(1));
     try std.testing.expectEqual(EvaluationDriver.State.rejected, drv2.stateOf(0));
-    try std.testing.expectEqual(EvaluationDriver.State.ready, drv2.stateOf(2));
+    try std.testing.expectEqual(EvaluationDriver.State.pending, drv2.stateOf(2));
 }
 
 test "module_graph: iterative 2000-node deep chain avoids stack overflow and enforces GraphLimits (#493 / #1277)" {
