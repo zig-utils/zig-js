@@ -1765,16 +1765,14 @@ fn fromAsyncPumpNext(self: *Interpreter, state_v: Value) HostError!void {
 
     // Sync iterator: validate object, check done, extract value, and await value.
     if (!isRealObject(slots[1])) {
-        _ = self.throwError("TypeError", "Array.fromAsync: iterator result is not an object") catch |e| {
-            if (e == error.Throw) {
-                const r = self.exception;
-                self.exception = Value.undef();
-                try fromAsyncRejectOut(self, slots[0], r);
-                return;
-            }
-            return e;
-        };
-        return;
+        const err = self.throwError("TypeError", "Array.fromAsync: iterator result is not an object");
+        if (err == error.Throw) {
+            const r = self.exception;
+            self.exception = Value.undef();
+            try fromAsyncRejectOut(self, slots[0], r);
+            return;
+        }
+        return err;
     }
     const done_v = self.getProperty(slots[1], "done") catch |e| {
         if (e == error.Throw) {
@@ -1845,16 +1843,14 @@ fn fromAsyncFulfillFn(ctx: *anyopaque, this: Value, args: []const Value) HostErr
         0 => {
             // Async iterator next() resolved.
             if (!isRealObject(slots[1])) {
-                _ = self.throwError("TypeError", "Array.fromAsync: iterator result is not an object") catch |e| {
-                    if (e == error.Throw) {
-                        const r = self.exception;
-                        self.exception = Value.undef();
-                        try fromAsyncRejectOut(self, slots[0], r);
-                        return Value.undef();
-                    }
-                    return e;
-                };
-                return Value.undef();
+                const err = self.throwError("TypeError", "Array.fromAsync: iterator result is not an object");
+                if (err == error.Throw) {
+                    const r = self.exception;
+                    self.exception = Value.undef();
+                    try fromAsyncRejectOut(self, slots[0], r);
+                    return Value.undef();
+                }
+                return err;
             }
             const done_v = self.getProperty(slots[1], "done") catch |e| {
                 if (e == error.Throw) {

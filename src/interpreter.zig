@@ -10024,11 +10024,11 @@ pub const Interpreter = struct {
             }
             // `traceNativePrivateData` acquires this lock during GC, so
             // allocations while holding it must not trigger recovery GC (#145).
-            gc_mod.enterTraceSensitiveLock();
+            gc_runtime.enterTraceSensitiveLock();
         }
 
         fn release(self: *OwnedCodeArena) void {
-            gc_mod.leaveTraceSensitiveLock();
+            gc_runtime.leaveTraceSensitiveLock();
             self.lock.unlock();
         }
 
@@ -24130,7 +24130,7 @@ pub const Interpreter = struct {
                     }
                     var sparse_snapshot = OwnKeySnapshot.init(self);
                     defer sparse_snapshot.deinit();
-                    const shape_snap = live_o.shapeAtomic();
+                    const shape_snap = live_o.shapeSnapshot();
                     const dense_snap = live_o.elementsLen();
                     const sparse = try self.arrSparseIndices(live_o, i, ilen, sparse_snapshot.arena.allocator());
                     var mutated = false;
@@ -24141,7 +24141,7 @@ pub const Interpreter = struct {
                             fell_back = true;
                             break;
                         }
-                        if (cur_o.shapeAtomic() != shape_snap or cur_o.elementsLen() != dense_snap) {
+                        if (cur_o.shapeSnapshot() != shape_snap or cur_o.elementsLen() != dense_snap) {
                             mutated = true;
                             break;
                         }
@@ -24218,7 +24218,7 @@ pub const Interpreter = struct {
                     }
                     var sparse_snapshot = OwnKeySnapshot.init(self);
                     defer sparse_snapshot.deinit();
-                    const shape_snap = live_o.shapeAtomic();
+                    const shape_snap = live_o.shapeSnapshot();
                     const dense_snap = live_o.elementsLen();
                     const sparse = try self.arrSparseIndices(live_o, i, ilen, sparse_snapshot.arena.allocator());
                     var mutated = false;
@@ -24229,7 +24229,7 @@ pub const Interpreter = struct {
                             fell_back = true;
                             break;
                         }
-                        if (cur_o.shapeAtomic() != shape_snap or cur_o.elementsLen() != dense_snap) {
+                        if (cur_o.shapeSnapshot() != shape_snap or cur_o.elementsLen() != dense_snap) {
                             mutated = true;
                             break;
                         }
@@ -24352,7 +24352,7 @@ pub const Interpreter = struct {
                     }
                     var sparse_snapshot = OwnKeySnapshot.init(self);
                     defer sparse_snapshot.deinit();
-                    const shape_snap = live_o.shapeAtomic();
+                    const shape_snap = live_o.shapeSnapshot();
                     const dense_snap = live_o.elementsLen();
                     const sparse = try self.arrSparseIndices(live_o, i, ilen, sparse_snapshot.arena.allocator());
                     var mutated = false;
@@ -24363,7 +24363,7 @@ pub const Interpreter = struct {
                             fell_back = true;
                             break;
                         }
-                        if (cur_o.shapeAtomic() != shape_snap or cur_o.elementsLen() != dense_snap) {
+                        if (cur_o.shapeSnapshot() != shape_snap or cur_o.elementsLen() != dense_snap) {
                             mutated = true;
                             break;
                         }
@@ -34249,7 +34249,7 @@ fn dispMoveFn(comptime is_async: bool) value.NativeFn {
             roots.slot(0).* = this;
             const name = if (is_async) "AsyncDisposableStack" else "DisposableStack";
             if (self.env.get(name)) |c| if (c.isObject()) {
-                if (try self.protoObject(c.asObj())) |pr| roots.slot(1).* = Value.obj(pr);
+                roots.slot(1).* = Value.obj(try self.protoObject(c.asObj()));
             };
             roots.slot(2).* = try self.newObject();
             if (roots.slot(1).*.isObject()) roots.slot(2).*.asObj().setProtoAtomic(roots.slot(1).*.asObj());
@@ -45114,7 +45114,7 @@ fn detachArrayBufferLocked(self: *Interpreter, ab: *value.ArrayBufferData) bool 
         }
     }
     ab.unlockBuffer();
-    if (detached_native) |handle| handle.release();
+    if (detached_native) |handle| handle.releaseWrapper();
     if (detached_external) |ext| _ = ext.release();
     if (freed_local.len > 0) self.freeArrayBufferBytes(freed_local, true);
     return true;
@@ -58477,7 +58477,7 @@ fn snapshotBufferSourceBytes(
     var byte_len: usize = 0;
     if (o.typedArray()) |ta| {
         ab = ta.buffer.arrayBuffer() orelse return error.NotBufferSource;
-        if (ab.shared and !allow_shared) return error.SharedBufferNotAllowed;
+        if (ab.is_shared and !allow_shared) return error.SharedBufferNotAllowed;
         const locked = ab.needsElementLock();
         if (locked) ab.lockBuffer();
         defer if (locked) ab.unlockBuffer();
@@ -58488,7 +58488,7 @@ fn snapshotBufferSourceBytes(
         const raw = ab.bytes();
         if (offset > raw.len or byte_len > raw.len - offset) return try allocator.alloc(u8, 0);
         const copy = try allocator.alloc(u8, byte_len);
-        if (ab.shared) {
+        if (ab.is_shared) {
             for (copy, 0..) |*dst, idx| dst.* = @atomicLoad(u8, &raw[offset + idx], .monotonic);
         } else {
             @memcpy(copy, raw[offset .. offset + byte_len]);
@@ -58497,7 +58497,7 @@ fn snapshotBufferSourceBytes(
     }
     if (o.dataView()) |dv| {
         ab = dv.buffer.arrayBuffer() orelse return error.NotBufferSource;
-        if (ab.shared and !allow_shared) return error.SharedBufferNotAllowed;
+        if (ab.is_shared and !allow_shared) return error.SharedBufferNotAllowed;
         const locked = ab.needsElementLock();
         if (locked) ab.lockBuffer();
         defer if (locked) ab.unlockBuffer();
@@ -58507,7 +58507,7 @@ fn snapshotBufferSourceBytes(
         const raw = ab.bytes();
         if (offset > raw.len or byte_len > raw.len - offset) return try allocator.alloc(u8, 0);
         const copy = try allocator.alloc(u8, byte_len);
-        if (ab.shared) {
+        if (ab.is_shared) {
             for (copy, 0..) |*dst, idx| dst.* = @atomicLoad(u8, &raw[offset + idx], .monotonic);
         } else {
             @memcpy(copy, raw[offset .. offset + byte_len]);
@@ -58516,14 +58516,14 @@ fn snapshotBufferSourceBytes(
     }
     if (o.arrayBuffer()) |buf| {
         ab = buf;
-        if (ab.shared and !allow_shared) return error.SharedBufferNotAllowed;
+        if (ab.is_shared and !allow_shared) return error.SharedBufferNotAllowed;
         const locked = ab.needsElementLock();
         if (locked) ab.lockBuffer();
         defer if (locked) ab.unlockBuffer();
         if (ab.isDetached()) return try allocator.alloc(u8, 0);
         const raw = ab.bytes();
         const copy = try allocator.alloc(u8, raw.len);
-        if (ab.shared) {
+        if (ab.is_shared) {
             for (copy, 0..) |*dst, idx| dst.* = @atomicLoad(u8, &raw[idx], .monotonic);
         } else {
             @memcpy(copy, raw);

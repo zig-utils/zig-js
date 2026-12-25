@@ -1864,14 +1864,14 @@ fn driveSubtreeIsolated(gpa: std.mem.Allocator, io: std.Io, exe: []const u8, sub
     return stats;
 }
 
-fn collectSubtreeSlice(gpa: std.mem.Allocator, io: std.Io, root: []const u8, sub: []const u8) ?std.ArrayListUnmanaged([]const u8) {
+fn collectSubtreeSlice(gpa: std.mem.Allocator, io: std.Io, root: []const u8, sub: []const u8) ?std.ArrayListUnmanaged([]u8) {
     const spec = subtreeSpec(sub);
     const scan_sub = spec.scan_sub;
     const shallow = spec.shallow;
     const path = resolveUnderRoot(gpa, root, scan_sub) orelse return null;
     defer gpa.free(path);
 
-    var out: std.ArrayListUnmanaged([]const u8) = .empty;
+    var out: std.ArrayListUnmanaged([]u8) = .empty;
     errdefer freeRelPaths(gpa, &out);
 
     if (std.mem.endsWith(u8, scan_sub, ".js")) {

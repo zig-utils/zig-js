@@ -2800,7 +2800,7 @@ fn tryRunNativeBaseline(
 fn runNativeWithInlineCallBuf(
     inst: *Instance,
     store: *baseline.Store,
-    compiled: baseline.CompiledFunc,
+    compiled: baseline.CompiledEntry,
     mem0_usable: bool,
     mem_views: []baseline.MemoryView,
     exec_bridge: *NativeExecBridge,

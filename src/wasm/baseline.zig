@@ -960,7 +960,7 @@ pub const Store = struct {
         const body = &mod.code[def_idx];
         const has_calls = funcBodyHasCalls(body);
 
-        var failure_kind: ?tier_policy.FailureKind = null;
+        var failure_kind: ?tier_policy.BackoffReason = null;
         const opt_compiled_maybe: ?CompiledFunc = opt_blk: {
             var work = runtime_threads.beginInternalWork(.wasm_compilation);
             defer work.end();
