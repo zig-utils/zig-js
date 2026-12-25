@@ -11712,6 +11712,8 @@ pub const Context = struct {
                 return self.resolveExportSet(ind.module, ind.name, set);
             },
         };
+        // ECMA-262 16.2.1.6.3 step 10: `export *` never re-exports `"default"`.
+        if (std.mem.eql(u8, name, "default")) return .not_found;
         // `export *` sources: a name not directly exported may come from one.
         var star_resolution: ?interp.Environment.Alias = null;
         for (module.star_sources.items) |src| {
@@ -11799,34 +11801,34 @@ pub const Context = struct {
         // bindings exist in the module environment in their TDZ before any code
         // runs, so observing them through the namespace (e.g. a circular or self
         // import) throws a ReferenceError until they are initialized.
-        for (m.items) |item| self.instantiateLexical(m, item);
+        for (m.items) |item| try self.instantiateLexical(m, item);
         try self.instantiateModuleFunctions(m);
         // A synthetic module's sole `default` binding is in TDZ until its
         // evaluation materializes it (so observing it before then is a
         // ReferenceError).
-        if (m.syn_source != null) m.env.put("*default*", Value.obj(self.tdz_marker)) catch {};
+        if (m.syn_source != null) try m.env.put("*default*", Value.obj(self.tdz_marker));
     }
 
     /// Pre-declare a statement's top-level lexical (`let`/`const`) bindings as
     /// TDZ sentinels in the module environment.
-    fn instantiateLexical(self: *Context, m: *Module, item: *ast.Node) void {
+    fn instantiateLexical(self: *Context, m: *Module, item: *ast.Node) error{OutOfMemory}!void {
         const tdz = Value.obj(self.tdz_marker);
         switch (item.*) {
-            .var_decl => |v| if (v.kind != .@"var") m.env.put(v.name, tdz) catch {},
+            .var_decl => |v| if (v.kind != .@"var") try m.env.put(v.name, tdz),
             .destructure_decl => |d| if (d.kind != .@"var") {
                 var names: std.ArrayListUnmanaged([]const u8) = .empty;
-                modulePatternBoundNames(self.arena(), d.pattern, &names, 0) catch return;
-                for (names.items) |name| m.env.put(name, tdz) catch {};
+                try modulePatternBoundNames(self.arena(), d.pattern, &names, 0);
+                for (names.items) |name| try m.env.put(name, tdz);
             },
-            .decl_group => |g| for (g) |s| self.instantiateLexical(m, s),
+            .decl_group => |g| for (g) |s| try self.instantiateLexical(m, s),
             .export_decl => |e| {
-                if (e.declaration) |d| self.instantiateLexical(m, d);
+                if (e.declaration) |d| try self.instantiateLexical(m, d);
                 if (e.default_expr) |dx| switch (dx.*) {
                     .class_expr => {
-                        m.env.put("*default*", tdz) catch {};
-                        if (e.default_name.len > 0) m.env.put(e.default_name, tdz) catch {};
+                        try m.env.put("*default*", tdz);
+                        if (e.default_name.len > 0) try m.env.put(e.default_name, tdz);
                     },
-                    else => m.env.put("*default*", tdz) catch {},
+                    else => try m.env.put("*default*", tdz),
                 };
             },
             else => {},

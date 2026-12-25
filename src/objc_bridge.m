@@ -314,8 +314,8 @@ static BOOL ZJSNativeKindForType(const char *rawType, ZJSNativeKind *kind)
     case 'S': *kind = ZJSNativeUInt16; return YES;
     case 'i': *kind = ZJSNativeSInt32; return YES;
     case 'I': *kind = ZJSNativeUInt32; return YES;
-    case 'l': *kind = sizeof(long) == 8 ? ZJSNativeSInt64 : ZJSNativeSInt32; return YES;
-    case 'L': *kind = sizeof(unsigned long) == 8 ? ZJSNativeUInt64 : ZJSNativeUInt32; return YES;
+    case 'l': *kind = ZJSNativeSInt32; return YES;
+    case 'L': *kind = ZJSNativeUInt32; return YES;
     case 'q': *kind = ZJSNativeSInt64; return YES;
     case 'Q': *kind = ZJSNativeUInt64; return YES;
     case 'f': *kind = ZJSNativeFloat; return YES;
@@ -370,11 +370,11 @@ static void ZJSPrepareFFIArgument(JSValue *value, const char *rawType,
     case 'C': storage->uint8 = (uint8_t)value.toUInt32; return;
     case 's': storage->sint16 = (int16_t)value.toInt32; return;
     case 'S': storage->uint16 = (uint16_t)value.toUInt32; return;
-    case 'i': storage->sint32 = value.toInt32; return;
-    case 'I': storage->uint32 = value.toUInt32; return;
-    case 'l':
+    case 'i':
+    case 'l': storage->sint32 = value.toInt32; return;
+    case 'I':
+    case 'L': storage->uint32 = value.toUInt32; return;
     case 'q': storage->sint64 = value.toInt64; return;
-    case 'L':
     case 'Q': storage->uint64 = value.toUInt64; return;
     case 'f': storage->float32 = (float)value.toDouble; return;
     case 'd': storage->float64 = value.toDouble; return;
@@ -425,8 +425,38 @@ static void ZJSPrepareFFIArgument(JSValue *value, const char *rawType,
                 format:@"Unsupported Objective-C block argument encoding %s", rawType];
 }
 
-static JSValue *ZJSValueFromFFIReturn(JSContext *context, const char *rawType,
-                                      const ZJSNativeStorage *storage)
+static BOOL ZJSSelectorHasFamilyPrefix(const char *name, const char *prefix)
+{
+    while (*name == '_')
+        ++name;
+    size_t len = strlen(prefix);
+    if (strncmp(name, prefix, len) != 0)
+        return NO;
+    char next = name[len];
+    return next == '\0' || !(next >= 'a' && next <= 'z');
+}
+
+static BOOL ZJSSelectorConsumesSelf(SEL selector)
+{
+    const char *name = selector ? sel_getName(selector) : NULL;
+    return name && ZJSSelectorHasFamilyPrefix(name, "init");
+}
+
+static BOOL ZJSSelectorReturnsRetained(SEL selector)
+{
+    const char *name = selector ? sel_getName(selector) : NULL;
+    if (!name)
+        return NO;
+    return ZJSSelectorHasFamilyPrefix(name, "init") ||
+           ZJSSelectorHasFamilyPrefix(name, "new") ||
+           ZJSSelectorHasFamilyPrefix(name, "alloc") ||
+           ZJSSelectorHasFamilyPrefix(name, "copy") ||
+           ZJSSelectorHasFamilyPrefix(name, "mutableCopy");
+}
+
+static JSValue *ZJSValueFromFFIReturnWithOwnership(JSContext *context, const char *rawType,
+                                                   const ZJSNativeStorage *storage,
+                                                   BOOL returnsRetained)
 {
     const char *type = ZJSSkipTypeQualifiers(rawType);
     switch (*type) {
@@ -435,17 +465,22 @@ static JSValue *ZJSValueFromFFIReturn(JSContext *context, const char *rawType,
     case 'C': return [JSValue valueWithUInt32:storage->uint8 inContext:context];
     case 's': return [JSValue valueWithInt32:storage->sint16 inContext:context];
     case 'S': return [JSValue valueWithUInt32:storage->uint16 inContext:context];
-    case 'i': return [JSValue valueWithInt32:storage->sint32 inContext:context];
-    case 'I': return [JSValue valueWithUInt32:storage->uint32 inContext:context];
-    case 'l':
+    case 'i':
+    case 'l': return [JSValue valueWithInt32:storage->sint32 inContext:context];
+    case 'I':
+    case 'L': return [JSValue valueWithUInt32:storage->uint32 inContext:context];
     case 'q': return [JSValue valueWithDouble:(double)storage->sint64 inContext:context];
-    case 'L':
     case 'Q': return [JSValue valueWithDouble:(double)storage->uint64 inContext:context];
     case 'f': return [JSValue valueWithDouble:storage->float32 inContext:context];
     case 'd': return [JSValue valueWithDouble:storage->float64 inContext:context];
     case 'B': return [JSValue valueWithBool:storage->uint8 inContext:context];
     case '@':
-    case '#': return [JSValue valueWithObject:(__bridge id)storage->pointer inContext:context];
+    case '#': {
+        id object = returnsRetained
+            ? CFBridgingRelease(storage->pointer)
+            : (__bridge id)storage->pointer;
+        return [JSValue valueWithObject:object inContext:context];
+    }
     case ':': return [JSValue valueWithObject:NSStringFromSelector((SEL)storage->pointer)
                                      inContext:context];
     case '^': return [JSValue valueWithDouble:(double)(uintptr_t)storage->pointer
@@ -470,6 +505,12 @@ static JSValue *ZJSValueFromFFIReturn(JSContext *context, const char *rawType,
     return nil;
 }
 
+static JSValue *ZJSValueFromFFIReturn(JSContext *context, const char *rawType,
+                                      const ZJSNativeStorage *storage)
+{
+    return ZJSValueFromFFIReturnWithOwnership(context, rawType, storage, NO);
+}
+
 static void ZJSPrepareFFIArgumentByPlan(JSValue *value, ZJSNativeKind kind, uint8_t typeChar,
                                         ZJSNativeStorage *storage,
                                         NSMutableArray *retainedObjects)
@@ -479,11 +520,11 @@ static void ZJSPrepareFFIArgumentByPlan(JSValue *value, ZJSNativeKind kind, uint
     case 'C': storage->uint8 = (uint8_t)value.toUInt32; return;
     case 's': storage->sint16 = (int16_t)value.toInt32; return;
     case 'S': storage->uint16 = (uint16_t)value.toUInt32; return;
-    case 'i': storage->sint32 = value.toInt32; return;
-    case 'I': storage->uint32 = value.toUInt32; return;
-    case 'l':
+    case 'i':
+    case 'l': storage->sint32 = value.toInt32; return;
+    case 'I':
+    case 'L': storage->uint32 = value.toUInt32; return;
     case 'q': storage->sint64 = value.toInt64; return;
-    case 'L':
     case 'Q': storage->uint64 = value.toUInt64; return;
     case 'f': storage->float32 = (float)value.toDouble; return;
     case 'd': storage->float64 = value.toDouble; return;
@@ -534,11 +575,11 @@ static JSValue *ZJSValueFromFFIReturnByPlan(JSContext *context, ZJSNativeKind ki
     case 'C': return [JSValue valueWithUInt32:storage->uint8 inContext:context];
     case 's': return [JSValue valueWithInt32:storage->sint16 inContext:context];
     case 'S': return [JSValue valueWithUInt32:storage->uint16 inContext:context];
-    case 'i': return [JSValue valueWithInt32:storage->sint32 inContext:context];
-    case 'I': return [JSValue valueWithUInt32:storage->uint32 inContext:context];
-    case 'l':
+    case 'i':
+    case 'l': return [JSValue valueWithInt32:storage->sint32 inContext:context];
+    case 'I':
+    case 'L': return [JSValue valueWithUInt32:storage->uint32 inContext:context];
     case 'q': return [JSValue valueWithDouble:(double)storage->sint64 inContext:context];
-    case 'L':
     case 'Q': return [JSValue valueWithDouble:(double)storage->uint64 inContext:context];
     case 'f': return [JSValue valueWithDouble:storage->float32 inContext:context];
     case 'd': return [JSValue valueWithDouble:storage->float64 inContext:context];
@@ -585,31 +626,11 @@ static JSValueRef ZJSBlockCall(JSContextRef contextRef, JSObjectRef functionRef,
     // classification for <= 16 argument blocks, falling back cleanly otherwise.
     ZJSNativeSignaturePlan cachedPlan;
     BOOL useCachedPlan = (ZJSObjCParseSignature(signatureText, &cachedPlan) == ZJSNativeCallOK);
-    NSMethodSignature *signature = useCachedPlan
-        ? nil
-        : [NSMethodSignature signatureWithObjCTypes:signatureText];
-    NSUInteger nativeCount = useCachedPlan ? cachedPlan.argumentCount : signature.numberOfArguments;
-    if (nativeCount > (SIZE_MAX - 16) / (64 + sizeof(ZJSNativeArgument)))
-        return NULL;
-    size_t scratchCapacity = nativeCount * 64 + 16;
     ZJSNativeArgument stackArguments[16];
     _Alignas(16) uint8_t stackScratch[16 * 64 + 16];
-    BOOL heapAllocated = nativeCount > 16;
+    BOOL heapAllocated = NO;
     ZJSNativeArgument *nativeArguments = NULL;
     void *scratch = NULL;
-    if (!heapAllocated) {
-        if (ZJSBridgeShouldFail())
-            return NULL;
-        memset(stackArguments, 0, nativeCount * sizeof(ZJSNativeArgument));
-        nativeArguments = stackArguments;
-        scratch = stackScratch;
-    } else {
-        size_t allocationSize = nativeCount * sizeof(ZJSNativeArgument) + scratchCapacity;
-        nativeArguments = ZJSBridgeCalloc(1, allocationSize);
-        if (!nativeArguments)
-            return NULL;
-        scratch = nativeArguments + nativeCount;
-    }
 
     NSMutableArray *retainedObjects = (!useCachedPlan || cachedPlan.needsRetainedObjects)
         ? [NSMutableArray array]
@@ -620,6 +641,31 @@ static JSValueRef ZJSBlockCall(JSContextRef contextRef, JSObjectRef functionRef,
     NSMutableDictionary *threadDictionary = NSThread.currentThread.threadDictionary;
     JSValue *result = nil;
     @try {
+        NSMethodSignature *signature = nil;
+        if (!useCachedPlan) {
+            signature = [NSMethodSignature signatureWithObjCTypes:signatureText];
+            if (!signature)
+                [NSException raise:NSInvalidArgumentException
+                            format:@"Invalid Objective-C block signature %s", signatureText];
+        }
+        NSUInteger nativeCount = useCachedPlan ? cachedPlan.argumentCount : signature.numberOfArguments;
+        if (nativeCount == 0 || nativeCount > (SIZE_MAX - 16) / (64 + sizeof(ZJSNativeArgument)))
+            return NULL;
+        size_t scratchCapacity = nativeCount * 64 + 16;
+        heapAllocated = nativeCount > 16;
+        if (!heapAllocated) {
+            if (ZJSBridgeShouldFail())
+                return NULL;
+            memset(stackArguments, 0, nativeCount * sizeof(ZJSNativeArgument));
+            nativeArguments = stackArguments;
+            scratch = stackScratch;
+        } else {
+            size_t allocationSize = nativeCount * sizeof(ZJSNativeArgument) + scratchCapacity;
+            nativeArguments = ZJSBridgeCalloc(1, allocationSize);
+            if (!nativeArguments)
+                return NULL;
+            scratch = nativeArguments + nativeCount;
+        }
         nativeArguments[0].kind = ZJSNativePointer;
         nativeArguments[0].value.pointer = (__bridge void *)block;
         ZJSNativeKind returnKind;
@@ -1020,9 +1066,17 @@ static JSValue *ZJSInvokeSelector(JSContext *context, id target, SEL selector,
     ZJSCallbackState *previousState = ZJSCurrentCallbackState();
     NSMutableDictionary *threadDictionary = NSThread.currentThread.threadDictionary;
     JSValue *result = nil;
+    BOOL consumesSelf = ZJSSelectorConsumesSelf(selector);
+    BOOL returnsRetained = ZJSSelectorReturnsRetained(selector);
+    void *unconsumedRetainedSelf = NULL;
     @try {
         nativeArguments[0].kind = ZJSNativePointer;
-        nativeArguments[0].value.pointer = (__bridge void *)target;
+        if (consumesSelf) {
+            unconsumedRetainedSelf = (__bridge_retained void *)target;
+            nativeArguments[0].value.pointer = unconsumedRetainedSelf;
+        } else {
+            nativeArguments[0].value.pointer = (__bridge void *)target;
+        }
         nativeArguments[1].kind = ZJSNativePointer;
         nativeArguments[1].value.pointer = selector;
         for (NSUInteger index = 2; index < nativeCount; ++index) {
@@ -1060,18 +1114,32 @@ static JSValue *ZJSInvokeSelector(JSContext *context, id target, SEL selector,
             .scratchCapacity = scratchCapacity,
             .result = &returnStorage,
         };
+        // Ownership of `unconsumedRetainedSelf` transfers to the `init*` callee
+        // as soon as `ZJSObjCNativeCall` invokes `implementation`.
+        unconsumedRetainedSelf = NULL;
         ZJSNativeCallStatus status = ZJSObjCNativeCall(&call);
-        if (status != ZJSNativeCallOK)
+        if (status != ZJSNativeCallOK) {
+            if (consumesSelf && nativeArguments[0].value.pointer)
+                (void)CFBridgingRelease(nativeArguments[0].value.pointer);
             [NSException raise:NSInvalidArgumentException
                         format:@"Unable to lower JSExport call (status %d)", status];
+        }
+        const char *retType = ZJSSkipTypeQualifiers(signature.methodReturnType);
+        BOOL retainedObjectReturn = returnsRetained && (*retType == '@' || *retType == '#');
         if (context.exception) {
+            if (retainedObjectReturn && returnStorage.pointer)
+                (void)CFBridgingRelease(returnStorage.pointer);
             if (exception)
                 *exception = context.exception.JSValueRef;
         } else {
-            result = ZJSValueFromFFIReturn(context, signature.methodReturnType,
-                                           &returnStorage);
+            result = ZJSValueFromFFIReturnWithOwnership(context, signature.methodReturnType,
+                                                        &returnStorage, retainedObjectReturn);
         }
     } @catch (NSException *nativeException) {
+        if (unconsumedRetainedSelf) {
+            (void)CFBridgingRelease(unconsumedRetainedSelf);
+            unconsumedRetainedSelf = NULL;
+        }
         JSValue *error = [JSValue valueWithNewErrorFromMessage:nativeException.reason
                                                      inContext:context];
         if (exception)

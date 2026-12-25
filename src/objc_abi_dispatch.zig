@@ -675,11 +675,11 @@ fn parseOneType(s: []const u8, pos: *usize, allow_void: bool) ?ParsedType {
         },
         'l' => {
             pos.* += 1;
-            return .{ .kind = if (@sizeOf(c_long) == 8) .sint64 else .sint32, .type_char = 'l' };
+            return .{ .kind = .sint32, .type_char = 'l' };
         },
         'L' => {
             pos.* += 1;
-            return .{ .kind = if (@sizeOf(c_ulong) == 8) .uint64 else .uint32, .type_char = 'L' };
+            return .{ .kind = .uint32, .type_char = 'L' };
         },
         'q' => {
             pos.* += 1;

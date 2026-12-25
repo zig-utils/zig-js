@@ -495,9 +495,11 @@ pub fn linkGraph(
         if (async_scc) has_async_modules = true;
     }
 
-    // Build async parent / pending dependency edges between distinct SCCs
-    // (a module `u` waits on each unique async dependency `v` in a strictly
-    // earlier SCC).
+    // Build async parent / pending dependency edges:
+    // - Across SCCs: `u` waits on each unique async dependency `v` in an earlier SCC.
+    // - Inside an async SCC: `u` waits on non-back-edge dependencies `v`
+    //   (`eval_order[v] < eval_order[u]`) so cyclic TLA dependents never start
+    //   before earlier async SCC members settle, while remaining strictly acyclic.
     const pending_async = try scratch.alloc(u32, n);
     @memset(pending_async, 0);
     const async_parents_lists = try scratch.alloc(std.ArrayListUnmanaged(u32), n);
@@ -508,8 +510,8 @@ pub fn linkGraph(
     for (0..n) |u_usize| {
         const u: u32 = @intCast(u_usize);
         for (dep_lists[u]) |v| {
-            if (scc_id[v] == scc_id[u]) continue;
             if (!scc_is_async[scc_id[v]]) continue;
+            if (scc_id[v] == scc_id[u] and eval_order[v] >= eval_order[u]) continue;
             if (seen_dep[v] == u) continue;
             seen_dep[v] = u;
             pending_async[u] += 1;
@@ -772,6 +774,16 @@ pub const EvaluationDriver = struct {
             for (self.graph.modules[cur].async_parents) |parent_idx| {
                 if (self.states[parent_idx] != .rejected and self.states[parent_idx] != .evaluated) {
                     try queue.append(self.allocator, parent_idx);
+                }
+            }
+            // Per ECMA-262 AsyncModuleExecutionRejected, rejecting a module in
+            // an async cycle also rejects any uncompleted members of the same SCC.
+            const cur_scc = self.graph.modules[cur].scc_id;
+            if (self.graph.modules[cur].async_evaluation) {
+                for (self.graph.modules, 0..) |m, idx| {
+                    if (m.scc_id == cur_scc and self.states[idx] != .rejected and self.states[idx] != .evaluated) {
+                        try queue.append(self.allocator, @intCast(idx));
+                    }
                 }
             }
         }
