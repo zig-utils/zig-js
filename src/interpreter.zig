@@ -9806,7 +9806,10 @@ pub const Interpreter = struct {
                 f.name = nm;
             } else {
                 f.name_owner = final_name;
-                f.name = final_name.asStringCell().bytes;
+                f.name = if (final_name.strIsFlatLatin1())
+                    try final_name.asWtf8(self.arena)
+                else
+                    final_name.asStringCell().bytes;
                 gc_mod.barrierValueFromManaged(gc_mod.functionCell(f), final_name);
             }
         }
@@ -9936,7 +9939,10 @@ pub const Interpreter = struct {
         const final_name = self.tempRoot(name_root, name_val);
         if (funcOf(final_val)) |f| {
             f.name_owner = final_name;
-            f.name = final_name.asStringCell().bytes;
+            f.name = if (final_name.strIsFlatLatin1())
+                try final_name.asWtf8(self.arena)
+            else
+                final_name.asStringCell().bytes;
             gc_mod.barrierValueFromManaged(gc_mod.functionCell(f), final_name);
         }
     }

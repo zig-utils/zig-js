@@ -251,6 +251,7 @@ pub const ExternalBufferOwner = struct {
     released: std.atomic.Value(bool) = .init(false),
     release_queued: std.atomic.Value(bool) = .init(false),
     pending_next: ?*ExternalBufferOwner = null,
+    owner_list_index: usize = std.math.maxInt(usize),
 
     pub fn release(self: *ExternalBufferOwner) bool {
         if (self.released.swap(true, .acq_rel)) return false;
@@ -2419,6 +2420,7 @@ pub const CApiObjectOwner = struct {
     finalized: std.atomic.Value(bool) = .init(false),
     finish_queued: std.atomic.Value(bool) = .init(false),
     pending_next: ?*CApiObjectOwner = null,
+    owner_list_index: usize = std.math.maxInt(usize),
     allocator: std.mem.Allocator,
     object_ref: ?*anyopaque = null,
     class_ref: ?*anyopaque,
@@ -6806,14 +6808,21 @@ pub const Object = struct {
             try self.unshareAttrsUnlocked(arena, cold, current);
         };
         const alloc = try self.attrsAllocator(arena);
+        var created_map = false;
         if (self.attrsMap() == null) {
             const m = try alloc.create(ObjectNameMapUnmanaged(PropAttr));
             m.* = .{};
             // Publish the map pointer atomically so off-lock `attrsMap()` readers
             // (fast-path guards) synchronize with it; content stays under the lock.
             @atomicStore(?*ObjectNameMapUnmanaged(PropAttr), &cold.attrs, m, .release);
+            created_map = true;
         }
         const attrs = self.attrsMap().?;
+        errdefer if (created_map) {
+            @atomicStore(?*ObjectNameMapUnmanaged(PropAttr), &cold.attrs, null, .release);
+            attrs.deinit(alloc);
+            alloc.destroy(attrs);
+        };
         if (attrs.getPtr(self.installedNameHashContext(), name)) |value_ptr| {
             const previous = value_ptr.*;
             value_ptr.* = a;
@@ -7145,12 +7154,19 @@ pub const Object = struct {
         beginAccessorWrite(cold);
         defer endAccessorWrite(cold);
         const alloc = try self.accessorsAllocator(arena);
+        var created_map = false;
         if (self.accessorsMap() == null) {
             const nm = try alloc.create(ObjectNameMapUnmanaged(Accessor));
             nm.* = .{};
             cold.accessors.store(nm, .release);
+            created_map = true;
         }
         const accessors = self.accessorsMap().?;
+        errdefer if (created_map) {
+            cold.accessors.store(null, .release);
+            accessors.deinit(alloc);
+            alloc.destroy(accessors);
+        };
         var inserted = false;
         const value_ptr = accessors.getPtr(self.installedNameHashContext(), name) orelse entry: {
             // Prepare every fallible creation-order write before publishing the
@@ -7895,9 +7911,7 @@ pub const Object = struct {
         var pending_order_key: ?[]u8 = null;
         var pending_order_allocator: ?std.mem.Allocator = null;
         errdefer if (pending_order_key) |owned| pending_order_allocator.?.free(owned);
-        if (preserve_order) {
-            if (self.coldState()) |cold| cold.key_order_pending_conversions +|= 1;
-        } else {
+        if (!preserve_order) {
             try self.ensureKeyOrderUnlocked(arena);
             const order = self.keyOrder().?;
             const alloc = try self.keyOrderAllocator(arena);
@@ -7918,6 +7932,9 @@ pub const Object = struct {
                 defer self.unlockElements(elements_locked_48);
                 if (i < self.elementsItems().len) try self.markHoleUnlocked(arena, i);
             }
+        }
+        if (preserve_order) {
+            if (self.coldState()) |cold| cold.key_order_pending_conversions +|= 1;
         }
         {
             const cold = self.coldState().?;
@@ -7952,6 +7969,11 @@ pub const Object = struct {
         defer self.unlockProperties();
         const deleted = try self.deleteAccessorOwnUnlocked(arena, key, true);
         if (deleted == .blocked) return .blocked;
+        errdefer if (deleted == .deleted or deleted == .removed_continue) {
+            if (self.coldState()) |cold| if (cold.key_order_pending_conversions > 0) {
+                cold.key_order_pending_conversions -= 1;
+            };
+        };
         try self.setOwnUnlocked(arena, root, key, v);
         return deleted;
     }

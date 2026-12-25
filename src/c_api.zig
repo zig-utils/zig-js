@@ -5874,7 +5874,7 @@ fn privateExternalZigString(
     };
     var attached = false;
     defer {
-        if (!attached) _ = owner.release();
+        if (!attached) context.destroyExternalStringOwner(owner);
     }
 
     if (string.len > std.math.maxInt(u32)) {
@@ -6022,13 +6022,48 @@ export fn ZigString__toAtomicValue(
     const opaque_group = context.c_api_group orelse return .empty;
     const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
     if (group.pending_exception != null) return .empty;
-    const copied = privateZigStringValue(context, string) catch |err| {
-        privatePublishBunStringError(context, err);
-        return .empty;
-    };
-    const canonical = privateCanonicalStringBytes(context, copied) catch {
-        privatePublishBunStringError(context, error.OutOfMemory);
-        return .empty;
+    // Decode into temporary scratch (or borrow ASCII/UTF-8 directly) and probe
+    // `atom_strings` without allocating a throwaway GC StringCell on hits (#160).
+    var owned_scratch: ?[]u8 = null;
+    defer if (owned_scratch) |buf| gpa.free(buf);
+    const canonical: []const u8 = blk: {
+        if (string.len == 0) break :blk "";
+        if (string.len > std.math.maxInt(u32)) {
+            privatePublishBunStringError(context, error.StringTooLong);
+            return .empty;
+        }
+        const untagged = string.tagged_ptr & ((@as(usize, 1) << 53) - 1);
+        if (untagged == 0) {
+            privatePublishBunStringError(context, error.InvalidString);
+            return .empty;
+        }
+        if (string.tagged_ptr & (@as(usize, 1) << 63) != 0) {
+            const units: [*]align(1) const u16 = @ptrFromInt(untagged);
+            const buf = privateUTF16ToWTF8(gpa, units[0..string.len]) catch {
+                privatePublishBunStringError(context, error.OutOfMemory);
+                return .empty;
+            };
+            owned_scratch = buf;
+            break :blk buf;
+        }
+        const source: [*]const u8 = @ptrFromInt(untagged);
+        const slice = source[0..string.len];
+        if (string.tagged_ptr & (@as(usize, 1) << 61) != 0) {
+            if (std.unicode.utf8ValidateSlice(slice)) break :blk slice;
+            const buf = privateUTF8PrefixAsWTF8(gpa, slice, null) catch |err| {
+                privatePublishBunStringError(context, err);
+                return .empty;
+            };
+            owned_scratch = buf;
+            break :blk buf;
+        }
+        if (strcell.allAscii(slice)) break :blk slice;
+        const buf = privateLatin1ToWTF8(gpa, slice) catch {
+            privatePublishBunStringError(context, error.OutOfMemory);
+            return .empty;
+        };
+        owned_scratch = buf;
+        break :blk buf;
     };
     const cell = group.atom_strings.intern(canonical) catch {
         privatePublishBunStringError(context, error.OutOfMemory);
@@ -16866,7 +16901,8 @@ export fn Bun__StrongRef__new(global: JSContextRef, encoded: EncodedValue) callc
     var ok = false;
     defer if (!ok) group.releaseHostReference();
 
-    const ref = group.primary.arena().create(PrivateStrongRef) catch return null;
+    const ref = group.primary.gpa.create(PrivateStrongRef) catch return null;
+    defer if (!ok) group.primary.gpa.destroy(ref);
     ref.* = .{
         .encoded = encoded,
         .root = .{ .value = internal, .boxed_slot = boxed_slot },
@@ -16914,7 +16950,11 @@ export fn Bun__StrongRef__delete(ref: ?*PrivateStrongRef) callconv(.c) void {
     const strong = ref orelse return;
     const group = strong.group;
     group.primary.assertOwnerThread();
-    if (privateStrongRefRemove(strong)) group.releaseHostReference();
+    if (privateStrongRefRemove(strong)) {
+        const alloc = group.primary.gpa;
+        alloc.destroy(strong);
+        group.releaseHostReference();
+    }
 }
 
 fn privateWeakRefRemove(ref: *PrivateWeakRef) bool {
@@ -16953,7 +16993,8 @@ export fn Bun__WeakRef__new(
     var ok = false;
     defer if (!ok) group.releaseHostReference();
 
-    const ref = group.primary.arena().create(PrivateWeakRef) catch return null;
+    const ref = group.primary.gpa.create(PrivateWeakRef) catch return null;
+    defer if (!ok) group.primary.gpa.destroy(ref);
     const finalize_fn: ?Context.PrivateWeakFinalizeFn = switch (ref_type) {
         .fetch_response => Bun__FetchResponse_finalize,
         .postgresql_query_client => null,
@@ -17007,7 +17048,11 @@ export fn Bun__WeakRef__delete(ref: ?*PrivateWeakRef) callconv(.c) void {
     const weak = ref orelse return;
     const group = weak.group;
     group.primary.assertOwnerThread();
-    if (privateWeakRefRemove(weak)) group.releaseHostReference();
+    if (privateWeakRefRemove(weak)) {
+        const alloc = group.primary.gpa;
+        alloc.destroy(weak);
+        group.releaseHostReference();
+    }
 }
 
 fn privateRemoveStrongRootLocked(context: *Context, target: *Context.PrivateStrongRoot) void {

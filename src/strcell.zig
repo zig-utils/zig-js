@@ -313,6 +313,7 @@ pub const ExternalStringOwner = struct {
     deallocator: ExternalStringDeallocator,
     released: std.atomic.Value(bool) = .init(false),
     release_queued: std.atomic.Value(bool) = .init(false),
+    owner_list_index: usize = std.math.maxInt(usize),
     pending_next: ?*ExternalStringOwner = null,
 
     pub fn release(self: *ExternalStringOwner) bool {
@@ -1042,7 +1043,7 @@ pub fn debugAssertWtf8(bytes: []const u8) void {
     }
 }
 
-fn allAscii(bytes: []const u8) bool {
+pub fn allAscii(bytes: []const u8) bool {
     for (bytes) |byte| if (byte >= 0x80) return false;
     return true;
 }
@@ -1114,18 +1115,25 @@ pub fn prepareAsciiAffixedString(
         if (middle_flat_latin1) {
             @memcpy(stored[out..][0..middle.len], middle);
             out += middle.len;
+            // Batch UTF-8 encoding into a 256-byte stack buffer before feeding
+            // XxHash3 instead of hashing 1 byte at a time (#160).
+            var hash_buf: [256]u8 = undefined;
+            var hash_len: usize = 0;
             for (middle) |byte| {
+                if (hash_len + 2 > hash_buf.len) {
+                    hasher.update(hash_buf[0..hash_len]);
+                    hash_len = 0;
+                }
                 if (byte < 0x80) {
-                    const one = [1]u8{byte};
-                    hasher.update(&one);
+                    hash_buf[hash_len] = byte;
+                    hash_len += 1;
                 } else {
-                    const encoded = [2]u8{
-                        @intCast(0xC0 | (byte >> 6)),
-                        @intCast(0x80 | (byte & 0x3F)),
-                    };
-                    hasher.update(&encoded);
+                    hash_buf[hash_len] = @intCast(0xC0 | (byte >> 6));
+                    hash_buf[hash_len + 1] = @intCast(0x80 | (byte & 0x3F));
+                    hash_len += 2;
                 }
             }
+            if (hash_len > 0) hasher.update(hash_buf[0..hash_len]);
         } else {
             hasher.update(middle);
             var i: usize = 0;
@@ -1215,6 +1223,14 @@ pub fn prepareBoundName(
     allocator: std.mem.Allocator,
     source: *const StringCell,
 ) std.mem.Allocator.Error!PreparedBoundName {
+    return prepareBoundNameWithCounter(allocator, source, null);
+}
+
+pub fn prepareBoundNameWithCounter(
+    allocator: std.mem.Allocator,
+    source: *const StringCell,
+    expected_bytes_live: ?*usize,
+) std.mem.Allocator.Error!PreparedBoundName {
     const required = std.math.add(usize, source.bytes.len, bound_name_prefix.len) catch
         return error.OutOfMemory;
     const source_owner = source.boundNameOwner();
@@ -1224,8 +1240,11 @@ pub fn prepareBoundName(
     var reused = false;
 
     if (source_owner) |owner| {
+        // Require matching allocator AND matching realm `bytes_live` counter so
+        // cross-realm reuse cannot UAF a destroyed sibling's counter (#156).
         const same_allocator = owner.backing.allocator.ptr == allocator.ptr and
-            owner.backing.allocator.vtable == allocator.vtable;
+            owner.backing.allocator.vtable == allocator.vtable and
+            owner.backing.bytes_live == expected_bytes_live;
         if (same_allocator) {
             const allocation = owner.backing.allocation;
             const source_start = @intFromPtr(source.bytes.ptr) - @intFromPtr(allocation.ptr);

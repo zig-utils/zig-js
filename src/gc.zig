@@ -6164,7 +6164,7 @@ fn allocManagedBoundName(
 ) std.mem.Allocator.Error!*StringCell {
     const heap: *Heap = @ptrCast(@alignCast(raw));
     const realm = active_realm_context orelse heap.ctx.context;
-    const prepared = try strcell.prepareBoundName(realm.gpa, source);
+    const prepared = try strcell.prepareBoundNameWithCounter(realm.gpa, source, &realm.gc_string_bytes_live);
     errdefer prepared.deinit(realm.gpa);
     const cell = try heap.create(StringCell, .string);
     cell.* = .{

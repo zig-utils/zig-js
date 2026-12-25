@@ -608,7 +608,7 @@ pub const BudgetAllocator = struct {
                 }
                 state = self.recovery_reserve_state.load(.acquire);
             },
-            3 => return true,
+            3 => return false,
             else => unreachable,
         };
     }
@@ -642,9 +642,55 @@ pub const BudgetAllocator = struct {
                 }
                 state = self.catch_unwind_reserve_state.load(.acquire);
             },
-            3 => return true,
+            3 => return false,
             else => unreachable,
         };
+    }
+
+    /// Re-arm released recovery/catch-unwind reserves at quiescent full-GC
+    /// boundaries once sufficient headroom has returned, preserving exact
+    /// budget accounting (`used_bytes` + `peak_bytes <= limit_bytes`) (#163).
+    fn rearmReservesIfHeadroom(self: *BudgetAllocator) void {
+        if (self.recovery_reserve.len > 0 and self.recovery_reserve_state.load(.acquire) == 3) {
+            const need = self.recovery_reserve.len;
+            const remaining = self.limit -| self.used.load(.acquire);
+            if (remaining >= need *| 2 and
+                self.recovery_reserve_state.cmpxchgStrong(3, 2, .acq_rel, .acquire) == null)
+            {
+                if (self.reserve(need)) |next| {
+                    if (self.inner.alloc(u8, need)) |fresh| {
+                        self.recordPeak(next);
+                        self.recovery_reserve = fresh;
+                        self.recovery_reserve_state.store(1, .release);
+                    } else |_| {
+                        self.release(need);
+                        self.recovery_reserve_state.store(3, .release);
+                    }
+                } else {
+                    self.recovery_reserve_state.store(3, .release);
+                }
+            }
+        }
+        if (self.catch_unwind_reserve.len > 0 and self.catch_unwind_reserve_state.load(.acquire) == 3) {
+            const need = self.catch_unwind_reserve.len;
+            const remaining = self.limit -| self.used.load(.acquire);
+            if (remaining >= need *| 2 and
+                self.catch_unwind_reserve_state.cmpxchgStrong(3, 2, .acq_rel, .acquire) == null)
+            {
+                if (self.reserve(need)) |next| {
+                    if (self.inner.alloc(u8, need)) |fresh| {
+                        self.recordPeak(next);
+                        self.catch_unwind_reserve = fresh;
+                        self.catch_unwind_reserve_state.store(1, .release);
+                    } else |_| {
+                        self.release(need);
+                        self.catch_unwind_reserve_state.store(3, .release);
+                    }
+                } else {
+                    self.catch_unwind_reserve_state.store(3, .release);
+                }
+            }
+        }
     }
 
     fn deinit(self: *BudgetAllocator) void {
@@ -2030,6 +2076,10 @@ pub const GcCellBacking = struct {
     conservative_addr_sequence: std.atomic.Value(u64) = .init(0),
     conservative_addr_min: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
     conservative_addr_max: std.atomic.Value(usize) = .init(0),
+    /// Optional allocation-failure recovery hook invoked OUTSIDE `bucket_lock`
+    /// and `inner_lock` before halving slabs down to micro-chunks (#161).
+    recover_ctx: ?*anyopaque = null,
+    recover_fn: ?BudgetAllocator.RecoveryFn = null,
 
     const LockAcquireStats = struct {
         contended: bool = false,
@@ -2165,7 +2215,8 @@ pub const GcCellBacking = struct {
     /// fits. The inner lock intentionally blocks recursive GC recovery, so failed
     /// probes are cheap quota checks; halve to the first slot-aligned subdivision
     /// whose bytes and matching ownership metadata can be acquired atomically.
-    fn allocateChunkStorageLocked(self: *GcCellBacking, slot_size: usize, preferred_slots: usize) ?ChunkStorage {
+    fn allocateChunkStorageLocked(self: *GcCellBacking, slot_size: usize, preferred_slots: usize, min_slots: usize) ?ChunkStorage {
+        const floor = @max(@as(usize, 1), @min(min_slots, preferred_slots));
         var slots = preferred_slots;
         while (true) {
             const chunk_len = slots * slot_size;
@@ -2173,25 +2224,25 @@ pub const GcCellBacking = struct {
             if (chunk) |bytes| {
                 const realm_ids = self.inner.alloc(RealmId, slots) catch {
                     self.inner.free(bytes);
-                    if (slots == 1) return null;
-                    slots = @max(@as(usize, 1), slots / 2);
+                    if (slots <= floor) return null;
+                    slots = @max(floor, slots / 2);
                     continue;
                 };
                 @memset(realm_ids, no_realm);
                 return .{ .bytes = bytes, .realm_ids = realm_ids };
             }
-            if (slots == 1) return null;
-            slots = @max(@as(usize, 1), slots / 2);
+            if (slots <= floor) return null;
+            slots = @max(floor, slots / 2);
         }
     }
 
-    fn addChunk(self: *GcCellBacking, idx: usize) bool {
+    fn addChunk(self: *GcCellBacking, idx: usize, min_slots: usize) bool {
         self.acquireInner();
         defer self.unlockInner();
         const slot_size = bucket_sizes[idx];
         const preferred_slots = @max(@as(usize, 1), self.bucketChunkBytes(idx) / slot_size);
         if (!self.reserveChunkMetadataLocked(idx, 1)) return false;
-        const storage = self.allocateChunkStorageLocked(slot_size, preferred_slots) orelse return false;
+        const storage = self.allocateChunkStorageLocked(slot_size, preferred_slots, min_slots) orelse return false;
         const chunk = storage.bytes;
         const realm_ids = storage.realm_ids;
         const slots = realm_ids.len;
@@ -2268,6 +2319,10 @@ pub const GcCellBacking = struct {
     }
 
     fn bumpFreshSlotLocked(self: *GcCellBacking, idx: usize) ?[*]u8 {
+        return self.bumpFreshSlotWithFloorLocked(idx, 1);
+    }
+
+    fn bumpFreshSlotWithFloorLocked(self: *GcCellBacking, idx: usize, min_slots: usize) ?[*]u8 {
         if (self.bucket_bump_hint[idx]) |hint| {
             const chunks = self.bucket_chunks[idx].items;
             if (hint < chunks.len) {
@@ -2282,7 +2337,7 @@ pub const GcCellBacking = struct {
                 continue;
             }
         }
-        if (!self.addChunk(idx)) return null;
+        if (!self.addChunk(idx, min_slots)) return null;
         const new_idx = self.bucket_chunks[idx].items.len - 1;
         return self.bumpFreshSlotInChunkLocked(idx, new_idx);
     }
@@ -2863,14 +2918,37 @@ pub const GcCellBacking = struct {
     fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *GcCellBacking = @ptrCast(@alignCast(ctx));
         if (bucketIndex(len, alignment)) |idx| {
+            const can_recover = self.recover_fn != null and
+                !gc_runtime.allocationRecoveryBlocked() and
+                !gc_runtime.inTraceSensitiveLock();
+            const first_floor: usize = if (can_recover) 16 else 1;
             self.acquireBucket(idx, .single_allocation);
-            defer self.unlockBucket(idx);
-            if (self.bulk_teardown) return null;
+            if (self.bulk_teardown) {
+                self.unlockBucket(idx);
+                return null;
+            }
             var kind: RuntimeAttributionProfiler.CellAllocationKind = .reused;
-            const ptr = self.takeFreedSlotLocked(idx) orelse blk: {
+            var ptr = self.takeFreedSlotLocked(idx) orelse blk: {
                 kind = .fresh;
-                break :blk self.bumpFreshSlotLocked(idx);
+                break :blk self.bumpFreshSlotWithFloorLocked(idx, first_floor);
             };
+            if (ptr == null and can_recover) {
+                // Release `bucket_lock` before invoking GC recovery so dead
+                // cells can be reclaimed before falling back to micro-chunks (#161).
+                self.unlockBucket(idx);
+                _ = self.recover_fn.?(self.recover_ctx.?);
+                self.acquireBucket(idx, .single_allocation);
+                if (self.bulk_teardown) {
+                    self.unlockBucket(idx);
+                    return null;
+                }
+                kind = .reused;
+                ptr = self.takeFreedSlotLocked(idx) orelse blk: {
+                    kind = .fresh;
+                    break :blk self.bumpFreshSlotWithFloorLocked(idx, 1);
+                };
+            }
+            self.unlockBucket(idx);
             if (self.parallel and ptr != null and self.parallel_cell_tracking_enabled.load(.monotonic))
                 self.recordParallelCellAllocation(len);
             if (ptr != null) if (self.runtime_attribution_profiler) |profile|
@@ -6202,7 +6280,13 @@ pub const Context = struct {
             if (self.gc_cell_backing) |backing| backing.parallel = true;
         }
         if (!options.enable_threads and (options.concurrent_gc or options.parallel_gc)) enableParallelSync();
-        if (self.budget_allocator) |ba| ba.setRecovery(self, recoverAllocationFailure);
+        if (self.budget_allocator) |ba| {
+            ba.setRecovery(self, recoverAllocationFailure);
+            if (self.gc_cell_backing) |backing| {
+                backing.recover_ctx = self;
+                backing.recover_fn = recoverAllocationFailure;
+            }
+        }
         if (shared_owner) |owner| {
             // From here a function of either realm can be instantiated by the
             // other's interpreter, and the two arenas end at different times.
@@ -7417,6 +7501,7 @@ pub const Context = struct {
         };
         spinLockMutex(&self.external_owner_lock);
         defer self.external_owner_lock.unlock();
+        owner.owner_list_index = self.external_buffer_owners.items.len;
         try self.external_buffer_owners.append(self.gpa, owner);
         return owner;
     }
@@ -7452,6 +7537,7 @@ pub const Context = struct {
         };
         spinLockMutex(&self.external_owner_lock);
         defer self.external_owner_lock.unlock();
+        owner.owner_list_index = self.external_string_owners.items.len;
         try self.external_string_owners.append(self.gpa, owner);
         return owner;
     }
@@ -7487,11 +7573,13 @@ pub const Context = struct {
     fn unlinkExternalBufferOwner(self: *Context, target: *value.ExternalBufferOwner) bool {
         spinLockMutex(&self.external_owner_lock);
         defer self.external_owner_lock.unlock();
-        for (self.external_buffer_owners.items, 0..) |owner, index| {
-            if (owner == target) {
-                _ = self.external_buffer_owners.swapRemove(index);
-                return true;
-            }
+        const idx = target.owner_list_index;
+        if (idx < self.external_buffer_owners.items.len and self.external_buffer_owners.items[idx] == target) {
+            _ = self.external_buffer_owners.swapRemove(idx);
+            if (idx < self.external_buffer_owners.items.len)
+                self.external_buffer_owners.items[idx].owner_list_index = idx;
+            target.owner_list_index = std.math.maxInt(usize);
+            return true;
         }
         return false;
     }
@@ -7499,23 +7587,32 @@ pub const Context = struct {
     fn unlinkExternalStringOwner(self: *Context, target: *strcell.ExternalStringOwner) bool {
         spinLockMutex(&self.external_owner_lock);
         defer self.external_owner_lock.unlock();
-        for (self.external_string_owners.items, 0..) |owner, index| {
-            if (owner == target) {
-                _ = self.external_string_owners.swapRemove(index);
-                return true;
-            }
+        const idx = target.owner_list_index;
+        if (idx < self.external_string_owners.items.len and self.external_string_owners.items[idx] == target) {
+            _ = self.external_string_owners.swapRemove(idx);
+            if (idx < self.external_string_owners.items.len)
+                self.external_string_owners.items[idx].owner_list_index = idx;
+            target.owner_list_index = std.math.maxInt(usize);
+            return true;
         }
         return false;
+    }
+
+    pub fn destroyExternalStringOwner(self: *Context, owner: *strcell.ExternalStringOwner) void {
+        _ = owner.release();
+        if (self.unlinkExternalStringOwner(owner)) self.gpa.destroy(owner);
     }
 
     fn unlinkCApiObjectOwner(self: *Context, target: *value.CApiObjectOwner) bool {
         spinLockMutex(&self.c_api_object_owner_lock);
         defer self.c_api_object_owner_lock.unlock();
-        for (self.c_api_object_owners.items, 0..) |owner, index| {
-            if (owner == target) {
-                _ = self.c_api_object_owners.swapRemove(index);
-                return true;
-            }
+        const idx = target.owner_list_index;
+        if (idx < self.c_api_object_owners.items.len and self.c_api_object_owners.items[idx] == target) {
+            _ = self.c_api_object_owners.swapRemove(idx);
+            if (idx < self.c_api_object_owners.items.len)
+                self.c_api_object_owners.items[idx].owner_list_index = idx;
+            target.owner_list_index = std.math.maxInt(usize);
+            return true;
         }
         return false;
     }
@@ -7607,6 +7704,7 @@ pub const Context = struct {
         owner.* = .{ .allocator = self.gpa, .class_ref = class_ref, .finish_fn = finish_fn };
         spinLockMutex(&self.c_api_object_owner_lock);
         defer self.c_api_object_owner_lock.unlock();
+        owner.owner_list_index = self.c_api_object_owners.items.len;
         try self.c_api_object_owners.append(self.gpa, owner);
         return owner;
     }
@@ -9528,6 +9626,7 @@ pub const Context = struct {
         const state = self.gc_state orelse return;
         state.quiescent_full_promoted_bytes = h.total_minor_promoted_bytes;
         state.quiescent_full_live_bytes = h.bytes_live;
+        if (self.budget_allocator) |ba| ba.rearmReservesIfHeadroom();
     }
 
     /// Collector scratch OOM deliberately leaves the heap unswept. Preserve

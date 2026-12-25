@@ -3190,7 +3190,8 @@ fn nativeGetPropertyAtSite(
         if (parallel) object.lockProperties();
         defer if (parallel) object.unlockProperties();
         if (!object.is_array and !object.is_arguments and !object.is_symbol and !object.is_bigint and
-            object.proxyHandler() == null and !object.proxy_revoked and object.accessorsMap() == null)
+            object.proxyHandler() == null and !object.proxy_revoked and object.accessorsMap() == null and
+            object.cApiObjectOwner() == null and object.moduleNs() == null)
         {
             if (nativePropertyCacheSlot(cache, object)) |slot| {
                 if (builtin.is_test) _ = optimizer_native_property_read_cache_hits.fetchAdd(1, .monotonic);
