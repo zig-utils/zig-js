@@ -30,7 +30,11 @@ JS_EXPORT bool ZJSValueIsProxy(JSContextRef ctx, JSValueRef value);
  * produce, without advancing it, or NULL for any other value. An entries()
  * iterator sets `isKeyValue` and lists key, value, key, value...
  * ZJSBlobCopyBytes: a new Uint8Array with a Blob's or File's bytes, or NULL for
- * any other value. */
+ * any other value.
+ * ZJSReadableStreamIsDisturbed: whether a ReadableStream was ever read from or
+ * cancelled (1 or 0), -1 for any other value.
+ * ZJSWeakCollectionGetSize: the entries of a WeakMap or WeakSet, -1 for any
+ * other value. */
 typedef enum ZJSValueBrand {
     kZJSValueBrandNone = 0,
     kZJSValueBrandProxy = 1,
@@ -76,6 +80,8 @@ JS_EXPORT int ZJSPromiseGetState(JSContextRef ctx, JSValueRef value, JSValueRef*
 JS_EXPORT bool ZJSProxyGetDetails(JSContextRef ctx, JSValueRef value, JSValueRef* target, JSValueRef* handler);
 JS_EXPORT JSValueRef ZJSIteratorPreview(JSContextRef ctx, JSValueRef value, bool* isKeyValue, JSValueRef* exception);
 JS_EXPORT JSValueRef ZJSBlobCopyBytes(JSContextRef ctx, JSValueRef value, JSValueRef* exception);
+JS_EXPORT int ZJSReadableStreamIsDisturbed(JSContextRef ctx, JSValueRef value);
+JS_EXPORT int64_t ZJSWeakCollectionGetSize(JSContextRef ctx, JSValueRef value);
 
 /* A JSValueRef is valid until the native function that created it returns, and
  * beyond that while it is protected; the storage of others is then reused. Refs
@@ -135,10 +141,31 @@ JS_EXPORT bool ZJSContextCollectGarbage(JSContextRef ctx);
  * damaged entries are misses and get rewritten. Keep `path` private to the app. */
 JS_EXPORT bool ZJSContextSetScriptCacheDirectory(JSContextRef ctx, const char* path);
 
+/* Where a host wants a stack frame reported. `url` need only live until the
+ * mapper is called again; NULL keeps the frame's own. */
+typedef struct {
+    const char* url;
+    size_t urlLength;
+    uint32_t line;
+    uint32_t column;
+} ZJSStackFramePosition;
+/* Asked for each frame with a known position when Error.prototype.stack is read,
+ * for hosts that run generated code. `position` holds the frame's line and
+ * column, counted from one. Return false to leave the frame out. */
+typedef bool (*ZJSStackFrameMapper)(void* userData, const char* url, size_t urlLength, ZJSStackFramePosition* position);
+JS_EXPORT void ZJSContextSetStackFrameMapper(JSContextRef ctx, ZJSStackFrameMapper mapper, void* userData);
+
 /* JSEvaluateScript for a script held as `length` bytes of UTF-8, without a
  * JSString (which keeps UTF-8 and UTF-16 copies of a large bundle). */
 JS_EXPORT JSValueRef ZJSEvaluateScriptUTF8(JSContextRef ctx, const char* utf8, size_t length,
     JSObjectRef thisObject, JSStringRef sourceURL, int startingLineNumber, JSValueRef* exception);
+
+/* Run the pending jobs from a native callback that JavaScript called, for a host
+ * that has to wait inside it. Calls into JavaScript from such a callback leave
+ * their jobs to the outermost call. Jobs queued behind the one that made the
+ * call are included. Exceptions of jobs are reported as usual; exception is set
+ * only when the checkpoint itself fails. */
+JS_EXPORT void ZJSContextDrainMicrotasks(JSContextRef ctx, JSValueRef* exception);
 
 /* Consume one still-unhandled rejection after the host's microtask checkpoint.
  * Returns false with null outputs when the queue is empty, or sets exception on

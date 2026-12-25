@@ -4574,6 +4574,9 @@ pub const Context = struct {
     timers: std.ArrayListUnmanaged(*TimerRecord) = .empty,
     next_timer_id: u64 = 1,
     next_timer_sequence: u64 = 1,
+    /// How the host reports positions in stacks (`ZJSContextSetStackFrameMapper`).
+    stack_frame_mapper: ?interp.StackFrameMapper = null,
+    stack_frame_mapper_ctx: ?*anyopaque = null,
     /// FinalizationRegistry cleanup jobs made ready by a quiescent GC cycle.
     /// The collector only enqueues registries; callbacks run later from the
     /// normal interpreter checkpoint, outside the collector.
@@ -6164,6 +6167,8 @@ pub const Context = struct {
             .bytecode_admission_inventory = &self.bytecode_admission_inventory,
             .execution_tier_inventory = if (self.profile_execution_tiers) &self.execution_tier_inventory else null,
             .debug_registry_stats = if (self.runtime_attribution_profiler) |profile| &profile.debug_registry else null,
+            .stack_frame_mapper = self.stack_frame_mapper,
+            .stack_frame_mapper_ctx = self.stack_frame_mapper_ctx,
             .array_join_active_memory_stats = if (self.runtime_attribution_profiler) |profile|
                 &profile.array_join_active
             else
@@ -37646,6 +37651,11 @@ test "using declarations dispose on every block exit in both tiers" {
             .{ .name = "for_of_head_per_iteration", .source = "(function(){ for (using x of [res(1), res(2)]) { L.push('b'); } })(); L.join()==='b,d1,b,d2'" },
             .{ .name = "for_of_head_break_disposes_then_closes", .source = "var it={[Symbol.iterator](){var n=0;return{next(){return n<3?{value:res(n++),done:false}:{done:true};},return(){L.push('close');return{};}};}}; (function(){ for (using x of it) { L.push('b'); break; } })(); L.join()==='b,d0,close'" },
             .{ .name = "for_of_head_throw_disposes_then_closes", .source = "var it={[Symbol.iterator](){var n=0;return{next(){return n<3?{value:res(n++),done:false}:{done:true};},return(){L.push('close');return{};}};}}; function f(){ for (using x of it) { throw 'boom'; } } try{ f(); }catch(e){ L.push('c:'+e); } L.join()==='d0,close,c:boom'" },
+            // The body reads the binding, whether or not anything captures it.
+            .{ .name = "for_of_head_read_directly", .source = "(function(){ for (using x of [res(1), res(2)]) L.push(typeof x); })(); L.join()==='object,d1,object,d2'" },
+            .{ .name = "for_of_head_read_beside_lexical", .source = "(function(){ var r=[res(1), res(2)]; for (using x of r) { const i=r.indexOf(x); if (i===0) continue; L.push(i); } })(); L.join()==='d1,1,d2'" },
+            .{ .name = "for_of_head_captured_per_iteration", .source = "(function(){ var r=[res(1), res(2)], fs=[]; for (using x of r) { fs.push(function(){ return r.indexOf(x); }); } L.push(fs[0]()+','+fs[1]()); })(); L.join()==='d1,d2,0,1'" },
+            .{ .name = "for_of_head_nested", .source = "(function(){ var a=res(1), b=res(2); for (using x of [a]) for (using y of [b]) L.push(x===a&&y===b); })(); L.join()==='true,d2,d1'" },
         }) |case| {
             errdefer std.debug.print("using disposal {s} ({s})\n", .{ case.name, @tagName(mode) });
             const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{

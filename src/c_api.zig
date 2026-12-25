@@ -18041,6 +18041,15 @@ export fn ZJSContextSetScriptCacheDirectory(ctx: JSContextRef, path: [*c]const u
     return true;
 }
 
+/// zig-js extension: report the positions in `Error.prototype.stack` through
+/// `mapper`, for hosts that run generated code (see `StackFrameMapper`). NULL
+/// reports them as they are. Applies to stacks read in this realm.
+export fn ZJSContextSetStackFrameMapper(ctx: JSContextRef, mapper: ?interp.StackFrameMapper, user_data: ?*anyopaque) callconv(.c) void {
+    const c = ctxFrom(ctx) orelse return;
+    c.stack_frame_mapper = mapper;
+    c.stack_frame_mapper_ctx = user_data;
+}
+
 /// zig-js extension: semantic reachability from every strong realm root in the
 /// value's context group. WeakRef and weak-collection edges do not retain it.
 export fn ZJSValueIsReachable(ctx: JSContextRef, value_ref: JSValueRef) callconv(.c) bool {
@@ -20871,6 +20880,20 @@ export fn ZJSContextGetStepBudget(ctx: JSContextRef) callconv(.c) u64 {
     return c.step_budget;
 }
 
+/// See Extensions.h. Job exceptions go to the host's notification channel;
+/// only a failure of the checkpoint itself is reported here.
+export fn ZJSContextDrainMicrotasks(ctx: JSContextRef, exception: ExceptionRef) callconv(.c) void {
+    const c = ctxFrom(ctx) orelse return;
+    const gc_saved = gc_mod.setActiveContext(c);
+    defer gc_mod.restoreActiveContext(gc_saved);
+    const sa_saved = strcell.setActiveArena(c.arena());
+    defer _ = strcell.setActiveArena(sa_saved);
+    var machine = c.interpreter();
+    c.pushActiveInterpreter(&machine) catch |err| return setException(c, exception, @errorName(err));
+    defer c.popActiveInterpreter(&machine);
+    machine.drainNestedCheckpoint() catch |err| setException(c, exception, @errorName(err));
+}
+
 /// Opt-in host checkpoint over the existing rejection tracker. Reserve both
 /// handles before removing a notification, so OOM never silently consumes it.
 export fn ZJSContextTakeUnhandledRejection(
@@ -20903,6 +20926,41 @@ export fn ZJSContextTakeUnhandledRejection(
     reason[0] = @ptrCast(reason_box);
     rejected_promise[0] = @ptrCast(promise_box);
     return true;
+}
+
+fn testDrainNested(ctx: JSContextRef, _: JSObjectRef, _: JSObjectRef, _: usize, _: [*c]const JSValueRef, exception: ExceptionRef) callconv(.c) JSValueRef {
+    ZJSContextDrainMicrotasks(ctx, exception);
+    return JSValueMakeUndefined(ctx);
+}
+
+test "C-API: a nested drain runs the jobs queued behind the current one" {
+    const ctx = JSGlobalContextCreate(null) orelse return error.ContextCreateFailed;
+    defer JSGlobalContextRelease(ctx);
+    const name = JSStringCreateWithUTF8CString("drain");
+    defer JSStringRelease(name);
+    const drain = JSObjectMakeFunctionWithCallback(ctx, name, testDrainNested);
+    JSObjectSetProperty(ctx, JSContextGetGlobalObject(ctx), name, @ptrCast(drain), 0, null);
+    const source = JSStringCreateWithUTF8CString(
+        \\globalThis.seen = [];
+        \\const say = text => () => { seen.push(text); };
+        \\Promise.resolve().then(() => {
+        \\  say('a')();
+        \\  Promise.resolve().then(say('d')).then(say('e'));
+        \\  drain();
+        \\  Promise.resolve().then(() => { say('f')(); queueMicrotask(say('g')); drain(); say('h')(); });
+        \\  drain();
+        \\  say('i')();
+        \\}).then(say('j'));
+        \\queueMicrotask(say('b'));
+        \\queueMicrotask(say('c'));
+    );
+    defer JSStringRelease(source);
+    var exception: JSValueRef = null;
+    _ = JSEvaluateScript(ctx, source, null, null, 1, &exception);
+    try std.testing.expect(exception == null);
+    const read = JSStringCreateWithUTF8CString("seen.join('') === 'abcdefghij'");
+    defer JSStringRelease(read);
+    try std.testing.expect(JSValueToBoolean(ctx, JSEvaluateScript(ctx, read, null, null, 1, &exception)));
 }
 
 export fn JSValueGetType(ctx: JSContextRef, v: JSValueRef) callconv(.c) JSType {
@@ -21148,6 +21206,22 @@ export fn ZJSIteratorPreview(ctx: JSContextRef, v: JSValueRef, is_key_value: ?*b
     }) orelse return null;
     if (is_key_value) |out| out.* = preview.key_value;
     return boxResult(c, exception, preview.entries);
+}
+
+/// Whether a ReadableStream was ever read from or cancelled: 1 or 0, or -1 when
+/// `v` is not one.
+export fn ZJSReadableStreamIsDisturbed(ctx: JSContextRef, v: JSValueRef) callconv(.c) c_int {
+    const c = ctxFrom(ctx) orelse return -1;
+    return @intFromBool(interp.readableStreamDisturbed(valueFromContext(c, v) orelse return -1) orelse return -1);
+}
+
+/// How many entries a WeakMap or WeakSet holds, or -1 when `v` is neither.
+/// Entries whose key was not collected yet are counted.
+export fn ZJSWeakCollectionGetSize(ctx: JSContextRef, v: JSValueRef) callconv(.c) i64 {
+    const c = ctxFrom(ctx) orelse return -1;
+    const uv = valueFromContext(c, v) orelse return -1;
+    if (!uv.isObject() or !uv.asObj().is_weak) return -1;
+    return @intCast(uv.asObj().weakEntryCount());
 }
 
 /// A new Uint8Array holding a Blob's or File's bytes, read synchronously; null
@@ -23851,7 +23925,7 @@ export fn JSObjectCallAsFunction(ctx: JSContextRef, function: JSObjectRef, this_
     interpreter.setTempRoot(roots + 3, thrown_value);
     // ECMA-262 9.5: a nested call must finish the current execution context
     // before initiating jobs. Only the outer C call owns this checkpoint.
-    if (!nested) interpreter.drainHostMicrotasks() catch |err| {
+    if (!nested) interpreter.drainHostCallCheckpoint() catch |err| {
         if (result_ref != null) {
             result_ref = null;
             if (err == error.Throw) {
@@ -25737,6 +25811,88 @@ fn testCollectFromNative(
     _: ExceptionRef,
 ) callconv(.c) JSValueRef {
     return JSValueMakeBoolean(ctx, ZJSContextCollectGarbage(ctx));
+}
+
+fn testEvaluateText(ctx: JSContextRef, source: [*:0]const u8, url: ?[*:0]const u8, buffer: []u8) ![]const u8 {
+    const script = JSStringCreateWithUTF8CString(source) orelse return error.StringInitFailed;
+    defer JSStringRelease(script);
+    const source_url = if (url) |text| JSStringCreateWithUTF8CString(text) orelse return error.StringInitFailed else null;
+    defer if (source_url) |text| JSStringRelease(text);
+    var exception: JSValueRef = null;
+    const result = JSEvaluateScript(ctx, script, null, source_url, 1, &exception);
+    try std.testing.expect(exception == null);
+    const text = JSValueToStringCopy(ctx, result, &exception) orelse return error.StringInitFailed;
+    defer JSStringRelease(text);
+    return buffer[0 .. JSStringGetUTF8CString(text, buffer.ptr, buffer.len) - 1];
+}
+
+test "C-API: a stack frame mapper renames, moves and hides frames" {
+    const Mapper = struct {
+        asked: usize = 0,
+
+        fn map(user_data: ?*anyopaque, url: [*]const u8, url_length: usize, position: *interp.StackFramePosition) callconv(.c) bool {
+            const self: *@This() = @ptrCast(@alignCast(user_data.?));
+            self.asked += 1;
+            if (url_length == 0) return false;
+            if (!std.mem.eql(u8, url[0..url_length], "generated.js")) return true;
+            const written = "written.ts";
+            position.url = written;
+            position.url_length = written.len;
+            position.line += 100;
+            position.column = 7;
+            return true;
+        }
+    };
+    const ctx = ZJSGlobalContextCreateGarbageCollected(false) orelse return error.JSCInitFailed;
+    defer JSGlobalContextRelease(ctx);
+    var buffer: [4096]u8 = undefined;
+    _ = try testEvaluateText(ctx, "function hidden(call) { return call(); }", null, &buffer);
+    _ = try testEvaluateText(ctx, "\nfunction inner() { return new Error('x').stack; }\nfunction outer() { return hidden(inner); }", "generated.js", &buffer);
+
+    var mapper: Mapper = .{};
+    ZJSContextSetStackFrameMapper(ctx, Mapper.map, &mapper);
+    var stack = try testEvaluateText(ctx, "outer()", "plain.js", &buffer);
+    try std.testing.expect(mapper.asked >= 3);
+    try std.testing.expect(std.mem.indexOf(u8, stack, "at inner (written.ts:102:7)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stack, "at outer (written.ts:103:7)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stack, "plain.js:1:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stack, "hidden") == null);
+
+    // Hidden frames do not use up the limit.
+    stack = try testEvaluateText(ctx, "Error.stackTraceLimit = 2; outer()", "plain.js", &buffer);
+    try std.testing.expect(std.mem.indexOf(u8, stack, "at outer (written.ts:103:7)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stack, "plain.js") == null);
+
+    ZJSContextSetStackFrameMapper(ctx, null, null);
+    stack = try testEvaluateText(ctx, "Error.stackTraceLimit = 10; outer()", "plain.js", &buffer);
+    try std.testing.expect(std.mem.indexOf(u8, stack, "at inner (generated.js:2:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stack, "hidden") != null);
+}
+
+test "C-API: cleanup callbacks run after a host call that collected" {
+    const ctx = ZJSGlobalContextCreateGarbageCollected(false) orelse return error.JSCInitFailed;
+    defer JSGlobalContextRelease(ctx);
+    var buffer: [256]u8 = undefined;
+    _ = try testEvaluateText(ctx,
+        \\var cleaned = [];
+        \\var registry = new FinalizationRegistry(held => { cleaned.push(held); Promise.resolve().then(() => cleaned.push('job')); });
+        \\(function () { for (let i = 0; i < 50; i++) registry.register({ i }, 'gone'); })();
+    , null, &buffer);
+    const name = JSStringCreateWithUTF8CString("collectNow") orelse return error.StringInitFailed;
+    defer JSStringRelease(name);
+    const collect = JSObjectMakeFunctionWithCallback(ctx, name, testCollectFromNative) orelse return error.FunctionInitFailed;
+    var exception: JSValueRef = null;
+    JSObjectSetProperty(ctx, JSContextGetGlobalObject(ctx), name, @ptrCast(collect), 0, &exception);
+    try std.testing.expect(exception == null);
+    _ = try testEvaluateText(ctx, "var tick = function () { collectNow(); }; 0", null, &buffer);
+    const tick_name = JSStringCreateWithUTF8CString("tick") orelse return error.StringInitFailed;
+    defer JSStringRelease(tick_name);
+    const tick = JSValueToObject(ctx, JSObjectGetProperty(ctx, JSContextGetGlobalObject(ctx), tick_name, &exception), &exception);
+    // As an event loop calls a timer.
+    for (0..3) |_| _ = JSObjectCallAsFunction(ctx, tick, null, 0, null, &exception);
+    try std.testing.expect(exception == null);
+    const seen = try testEvaluateText(ctx, "cleaned.includes('gone') + ' ' + cleaned.includes('job')", null, &buffer);
+    try std.testing.expectEqualStrings("true true", seen);
 }
 
 test "C-API: heap statistics, snapshot, and a collection inside running JavaScript" {
@@ -38597,7 +38753,9 @@ test "C API ZJSContextSetStepBudget configures realm runaway guard and ReadableS
     // WHATWG Streams §4.5.4 Step 5: reader.releaseLock() on a readable stream
     // must reject reader.closed with TypeError while marking PromiseIsHandled.
     const stream_script = JSStringCreateWithUTF8CString(
-        "(() => { const s = new ReadableStream({ start(c) { c.enqueue(1); } }); const r = s.getReader(); r.releaseLock(); return true; })()",
+        "(() => { const s = new ReadableStream({ start(c) { c.enqueue(1); } }); const r = s.getReader(); r.releaseLock(); " ++
+            // ReadableStreamError marks it as well: only the failed read reports.
+            "const e = new ReadableStream({ pull(c) { c.error(new Error('x')); } }, { highWaterMark: 0 }).getReader(); e.read().catch(() => {}); return true; })()",
     );
     defer JSStringRelease(stream_script);
     exc = null;

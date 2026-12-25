@@ -5098,7 +5098,7 @@ pub const Compiler = struct {
             false;
         if (lexical_scope) {
             try self.pushLexicalScope();
-            if (captured_binding) {
+            if (captured_binding or head_using) {
                 if (target.* == .identifier)
                     try self.scope.?.addEnvironmentLexical(self.arena, target.identifier, decl_kind.? == .@"const")
                 else

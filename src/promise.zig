@@ -612,8 +612,22 @@ pub const MicrotaskTransfer = struct {
     }
 };
 
+/// A detached burst while it runs. A checkpoint nested in one of its jobs takes
+/// the jobs after that one back through this (`Interpreter.reclaimRunningJobs`).
+pub const RunningBatch = struct {
+    jobs: *std.ArrayListUnmanaged(Microtask),
+    /// How many of `jobs` have started.
+    started: usize = 0,
+    /// Queue capacity still promised to the burst.
+    reservations: usize,
+    parent: ?*RunningBatch,
+};
+
 pub const MicrotaskQueue = struct {
     items: std.ArrayListUnmanaged(Microtask) = .empty,
+    /// The innermost burst being run. Only maintained without `lock_microtasks`,
+    /// where a single thread drains the queue.
+    running: ?*RunningBatch = null,
     backing_allocator: ?std.mem.Allocator = null,
     head: usize = 0,
     /// Capacity promised to resolving-function transactions and detached drain

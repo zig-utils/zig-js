@@ -1267,6 +1267,21 @@ pub const DebugCallFrame = struct {
     environment_is_vm_activation: bool = false,
 };
 
+/// Where a host wants a stack frame reported. The URL stays the host's and need
+/// only live until the next call; a null one keeps the frame's own.
+pub const StackFramePosition = extern struct {
+    url: ?[*]const u8 = null,
+    url_length: usize = 0,
+    line: u32,
+    column: u32,
+};
+
+/// Asked for every frame with a known position when `Error.prototype.stack` is
+/// read, so that hosts which run generated code can name what the author wrote.
+/// Lines and columns count from one, and a script without a URL has an empty
+/// one. False leaves the frame out.
+pub const StackFrameMapper = *const fn (ctx: ?*anyopaque, url: [*]const u8, url_length: usize, position: *StackFramePosition) callconv(.c) bool;
+
 /// Always-on, allocation-free activation metadata used to snapshot Error
 /// stacks. This is deliberately separate from DebugCallFrame: normal VM calls
 /// must not allocate inspector Environment mirrors just to retain a trace.
@@ -4367,6 +4382,8 @@ pub const Interpreter = struct {
     /// Realm-owned attribution sink, installed only when execution-tier
     /// profiling is explicitly enabled.
     debug_registry_stats: ?*DebugRegistryStats = null,
+    stack_frame_mapper: ?StackFrameMapper = null,
+    stack_frame_mapper_ctx: ?*anyopaque = null,
     /// Registered locations never change for an AST node. Copy them into this
     /// interpreter-local four-way cache after one synchronized registry lookup
     /// so hot loops in a shared realm do not contend on the registry at every
@@ -6495,6 +6512,24 @@ pub const Interpreter = struct {
         if (!std.math.isFinite(number) or number <= 0) return 0;
         const bounded = @min(number, @as(f64, @floatFromInt(std.math.maxInt(u8))));
         return @intFromFloat(@floor(bounded));
+    }
+
+    /// The frame as the host wants it reported, or null when it hides it.
+    fn mappedStackFrame(self: *Interpreter, frame: value.ErrorStackFrame) ?value.ErrorStackFrame {
+        const mapper = self.stack_frame_mapper orelse return frame;
+        // Nothing is known about the outermost host call but that there was one.
+        if (frame.line_zero_based < 0)
+            return if (frame.function_name.len == 0 and frame.source_url.len == 0) null else frame;
+        var position: StackFramePosition = .{
+            .line = @as(u32, @intCast(frame.line_zero_based)) + 1,
+            .column = @as(u32, @intCast(@max(frame.column_zero_based, 0))) + 1,
+        };
+        if (!mapper(self.stack_frame_mapper_ctx, frame.source_url.ptr, frame.source_url.len, &position)) return null;
+        var mapped = frame;
+        if (position.url) |url| mapped.source_url = url[0..position.url_length];
+        mapped.line_zero_based = std.math.cast(i32, position.line -| 1) orelse std.math.maxInt(i32);
+        mapped.column_zero_based = std.math.cast(i32, position.column -| 1) orelse std.math.maxInt(i32);
+        return mapped;
     }
 
     fn captureErrorStack(self: *Interpreter, obj: *value.Object) EvalError!void {
@@ -13890,6 +13925,17 @@ pub const Interpreter = struct {
         };
     }
 
+    /// The checkpoint after a host calls into JavaScript: its jobs, then the
+    /// cleanup callbacks of whatever a collection found meanwhile. Unlike
+    /// `drainHostCheckpoint` it never waits for `Atomics.waitAsync`.
+    pub fn drainHostCallCheckpoint(self: *Interpreter) EvalError!void {
+        try self.drainHostMicrotasks();
+        const cleanup = self.finalization_cleanup_jobs orelse return;
+        if (cleanup.items.len == 0) return;
+        try self.drainFinalizationCleanupJobs();
+        try self.drainHostMicrotasks();
+    }
+
     pub fn drainHostCheckpoint(self: *Interpreter, keepalive: bool) EvalError!void {
         try self.drainHostMicrotasks();
         try self.settleAsyncWaiters();
@@ -13926,21 +13972,27 @@ pub const Interpreter = struct {
         batch: *std.ArrayListUnmanaged(promise.Microtask),
     ) EvalError!void {
         while (try self.jobQueueDequeueBatch(queue, batch)) {
-            var reservations = batch.items.len;
+            var running = promise.RunningBatch{ .jobs = batch, .reservations = batch.items.len, .parent = queue.running };
+            const reservations = &running.reservations;
+            if (!self.lock_microtasks) queue.running = &running;
+            defer if (!self.lock_microtasks) {
+                queue.running = running.parent;
+            };
             var i: usize = 0;
             while (i < batch.items.len) : (i += 1) {
+                running.started = i + 1;
                 const job = batch.items[i];
                 self.current_microtask_batch = batch.items[i + 1 ..];
                 self.current_microtask = job;
                 var publication = promise.PreparedSettlement.fromReservedSlot(queue);
                 promise.runJob(self, &self.current_microtask.?, &publication) catch |err| {
-                    if (!publication.slot.active) reservations -= 1;
+                    if (!publication.slot.active) reservations.* -= 1;
                     if (job.kind == .next_tick and err == error.Throw) {
                         var thrown = self.exception;
                         self.exception = Value.undef();
                         const handled = handleProcessUncaughtException(self, &thrown, false) catch |dispatch_err| {
                             self.lockJobQueue(queue);
-                            queue.restoreBatch(batch.items[i + 1 ..], reservations);
+                            queue.restoreBatch(batch.items[i + 1 ..], reservations.*);
                             self.unlockJobQueue(queue);
                             self.current_microtask = null;
                             self.current_microtask_batch = &.{};
@@ -13954,21 +14006,43 @@ pub const Interpreter = struct {
                         self.exception = thrown;
                     }
                     self.lockJobQueue(queue);
-                    queue.restoreBatch(batch.items[i + 1 ..], reservations);
+                    queue.restoreBatch(batch.items[i + 1 ..], reservations.*);
                     self.unlockJobQueue(queue);
                     self.current_microtask = null;
                     self.current_microtask_batch = &.{};
                     return err;
                 };
-                if (!publication.slot.active) reservations -= 1;
+                if (!publication.slot.active) reservations.* -= 1;
                 self.current_microtask = null;
                 self.serviceRequestedGcCheckpoint();
             }
             self.lockJobQueue(queue);
-            queue.finishBatch(reservations);
+            queue.finishBatch(reservations.*);
             self.unlockJobQueue(queue);
             self.current_microtask_batch = &.{};
             batch.clearRetainingCapacity();
+        }
+    }
+
+    /// The checkpoint of a host that waits inside a call from JavaScript. Jobs
+    /// queued behind the one that made the call run now, instead of after it:
+    /// what the host waits for may depend on them.
+    pub fn drainNestedCheckpoint(self: *Interpreter) EvalError!void {
+        if (self.next_ticks) |queue| self.reclaimRunningJobs(queue);
+        if (self.microtasks) |queue| self.reclaimRunningJobs(queue);
+        try self.drainHostCallCheckpoint();
+    }
+
+    /// Put the jobs that running bursts have not started back at the front of
+    /// `queue`. From the inside out, so that the oldest end up first.
+    fn reclaimRunningJobs(self: *Interpreter, queue: *promise.MicrotaskQueue) void {
+        if (self.lock_microtasks) return;
+        var next = queue.running;
+        while (next) |running| : (next = running.parent) {
+            const waiting = running.jobs.items[running.started..];
+            queue.restoreBatch(waiting, waiting.len);
+            running.reservations -= waiting.len;
+            running.jobs.items.len = running.started;
         }
     }
 
@@ -28388,7 +28462,11 @@ fn errorStackGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
         var stack: std.ArrayListUnmanaged(u8) = .empty;
         errdefer stack.deinit(out_alloc);
         try stack.appendSlice(out_alloc, first_line);
-        for (frames[0..@min(frames.len, frame_limit)]) |frame| {
+        var written: usize = 0;
+        for (frames) |captured| {
+            if (written == frame_limit) break;
+            const frame = self.mappedStackFrame(captured) orelse continue;
+            written += 1;
             try stack.appendSlice(out_alloc, "\n    at ");
             const function_name = if (frame.function_name.len > 0)
                 frame.function_name
@@ -59028,6 +59106,11 @@ fn rsIsStream(input: Value) bool {
     return object.getOwn("\x00rsController") != null and object.getOwn("\x00rsState") != null;
 }
 
+/// Whether a stream was ever read from or cancelled; null for other values.
+pub fn readableStreamDisturbed(input: Value) ?bool {
+    return if (rsIsStream(input)) rsHiddenBool(input.asObj(), "\x00rsDisturbed") else null;
+}
+
 fn rsRequireStream(self: *Interpreter, input: Value) EvalError!*value.Object {
     if (!rsIsStream(input)) return self.throwError("TypeError", "ReadableStream method called on an incompatible receiver");
     return input.asObj();
@@ -59117,7 +59200,7 @@ fn rsError(self: *Interpreter, stream: *value.Object, reason: Value) EvalError!v
         try rsRejectStoredPromise(self, request, reason);
     }
     if (rsReader(stream)) |reader| if (rsReaderClosedPromise(reader)) |closed| {
-        try rsRejectStoredPromise(self, closed, reason);
+        try rsRejectStoredPromiseHandled(self, closed, reason);
     };
 }
 
