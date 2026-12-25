@@ -49173,6 +49173,74 @@ test "enable_gc: bound-name prepend backing is accounted and reclaimed" {
     try std.testing.expectEqual(baseline, ctx.gc_string_bytes_live);
 }
 
+test "growing concatenation shares bytes and reads back exactly" {
+    // Every kind of piece at both ends, with branches off strings that already
+    // grew: each result must equal the one built from an array of its pieces.
+    const source =
+        \\(() => {
+        \\  const pieces = ['a', 'bc', '', '\u00e9', 'z\u00ff', '\u20ac', '\u{1f600}', '\ud83d', '\ude00', 'plain text '];
+        \\  let seed = 7;
+        \\  const next = n => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) % n;
+        \\  const same = (string, list) => {
+        \\    const expected = list.join('');
+        \\    if (string !== expected || string.length !== expected.length) return false;
+        \\    const map = new Map([[expected, 1]]);
+        \\    const at = next(string.length);
+        \\    return map.get(string) === 1 && string.charCodeAt(at) === expected.charCodeAt(at) &&
+        \\      string.slice(at) === expected.slice(at);
+        \\  };
+        \\  for (const kinds of [2, 5, 6, 10]) {
+        \\    let string = 'x'.repeat(300), list = [string];
+        \\    const kept = [];
+        \\    for (let i = 0; i < 1500; i++) {
+        \\      const piece = pieces[next(kinds)], other = pieces[next(kinds)];
+        \\      switch (next(6)) {
+        \\        case 0: string = piece + string; list = [piece, ...list]; break;
+        \\        case 1: string = `${string}${piece}${other}`; list = [...list, piece, other]; break;
+        \\        case 2: string = string.concat(piece, other); list = [...list, piece, other]; break;
+        \\        case 3: if (i % 50 === 3) kept.push([string, list], [string + piece, [...list, piece]], [other + string, [other, ...list]]);
+        \\        default: string += piece; list.push(piece); list = list.slice();
+        \\      }
+        \\      if (i % 25 === 0 && !same(string, list)) return `${kinds}:${i}`;
+        \\    }
+        \\    for (const [kept_string, kept_list] of kept) if (!same(kept_string, kept_list)) return `kept ${kinds}`;
+        \\  }
+        \\  return 'ok';
+        \\})()
+    ;
+    for ([_]bool{ false, true }) |enable_gc| {
+        const ctx = try Context.createWith(std.testing.allocator, .{ .enable_gc = enable_gc });
+        defer ctx.destroy();
+        const result = try ctx.evaluate(source);
+        try std.testing.expectEqualStrings("ok", result.asStr());
+    }
+}
+
+test "enable_gc: a string grown piece by piece copies each byte a bounded number of times" {
+    const ctx = try Context.createWith(std.testing.allocator, .{ .enable_gc = true, .enable_jit = false });
+    defer ctx.destroy();
+    ctx.collectGarbage();
+    const baseline = ctx.gc_string_bytes_live;
+
+    const length = try ctx.evaluate(
+        \\(() => {
+        \\  let tail = '', head = '', latin1 = '\u00e9', wide = '\u20ac';
+        \\  for (let i = 0; i < 200000; i++) { tail += 'x'; head = 'y' + head; latin1 += '\u00e8'; wide += 'z'; }
+        \\  globalThis.__grown = [tail, head, latin1, wide];
+        \\  return tail.length + head.length + latin1.length + wide.length;
+        \\})()
+    );
+    try std.testing.expectEqual(@as(f64, 800_002), length.asNum());
+    const first = try ctx.evaluate("__grown[0]");
+    try std.testing.expect(first.asStringCell().growableBacking() != null);
+
+    ctx.collectGarbage();
+    try std.testing.expect(ctx.gc_string_bytes_live - baseline < 800_002 * 2);
+    _ = try ctx.evaluate("globalThis.__grown = undefined");
+    ctx.collectGarbage();
+    try std.testing.expectEqual(baseline, ctx.gc_string_bytes_live);
+}
+
 test "enable_gc: moving StringCell preserves and finalizes UTF-16 index" {
     const ctx = try Context.createWith(std.testing.allocator, .{ .enable_gc = true, .enable_jit = false });
     defer ctx.destroy();

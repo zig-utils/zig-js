@@ -225,6 +225,7 @@ pub const StringAuxKind = enum(u8) {
     external_owner,
     intern_owner,
     bound_name,
+    growable,
     utf16_index,
     static_utf16_index,
 };
@@ -300,6 +301,149 @@ fn boundNameOwnerFromRaw(raw: ?*anyopaque) ?*BoundNameOwner {
     const header: *const StringAuxHeader = @ptrCast(owner);
     const unaligned: *align(1) const BoundNameOwner = @fieldParentPtr("aux_header", header);
     return @alignCast(@constCast(unaligned));
+}
+
+/// Bytes shared by the strings of one growing concatenation. Every cell still
+/// exposes one ordinary immutable slice of `allocation`. A concatenation whose
+/// base string ends (or starts) exactly where the used range does claims the
+/// free bytes next to it and copies only what it adds, so `s += piece` in a loop
+/// costs time proportional to the final string instead of its square. A string
+/// that another concatenation already grew past gets a backing of its own.
+pub const GrowableBacking = struct {
+    aux_header: StringAuxHeader = .{ .kind = .growable },
+    refs: std.atomic.Value(usize) = .init(1),
+    /// Allocator that owns `self` and `allocation`.
+    allocator: std.mem.Allocator,
+    /// The owning realm's `gc_string_bytes_live`, which counts `allocation`.
+    bytes_live: ?*usize,
+    allocation: []u8,
+    /// The claimed range. Claims are compare-and-swaps, so parallel mutators
+    /// never write the same bytes, nor any byte that a cell exposes.
+    low: std.atomic.Value(usize),
+    high: std.atomic.Value(usize),
+
+    fn retain(self: *GrowableBacking) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    pub fn release(self: *GrowableBacking) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        const allocator = self.allocator;
+        if (self.bytes_live) |counter| _ = @atomicRmw(usize, counter, .Sub, self.allocation.len, .monotonic);
+        allocator.free(self.allocation);
+        allocator.destroy(self);
+    }
+};
+
+/// Concatenations of shorter strings are copied: that costs less than a backing.
+pub const growable_min_bytes: usize = 256;
+
+pub const GrowthEnd = enum { head, tail };
+
+/// The physical bytes of a base string followed (or preceded) by `added`, which
+/// the caller fills in before a cell exposes `bytes`. Owns one backing reference.
+pub const GrownStorage = struct {
+    backing: *GrowableBacking,
+    bytes: []const u8,
+    added: []u8,
+};
+
+/// Storage for `base` grown by `count` bytes at `end`. `base` is not read after
+/// the first allocation, which may run a moving collection; its bytes stay in
+/// place while the caller keeps the cell rooted.
+pub fn growStorage(
+    allocator: std.mem.Allocator,
+    bytes_live: ?*usize,
+    base: *const StringCell,
+    count: usize,
+    end: GrowthEnd,
+) std.mem.Allocator.Error!GrownStorage {
+    const source = base.bytes;
+    var at_edge = false;
+    if (base.growableBacking()) |backing| {
+        const allocation = backing.allocation;
+        const start = @intFromPtr(source.ptr) - @intFromPtr(allocation.ptr);
+        const same_owner = backing.allocator.ptr == allocator.ptr and
+            backing.allocator.vtable == allocator.vtable and backing.bytes_live == bytes_live;
+        if (same_owner) switch (end) {
+            .tail => {
+                const from = start + source.len;
+                at_edge = backing.high.load(.monotonic) == from;
+                if (at_edge and allocation.len - from >= count and
+                    backing.high.cmpxchgStrong(from, from + count, .monotonic, .monotonic) == null)
+                {
+                    backing.retain();
+                    return .{
+                        .backing = backing,
+                        .bytes = allocation[start .. from + count],
+                        .added = allocation[from..][0..count],
+                    };
+                }
+            },
+            .head => {
+                at_edge = backing.low.load(.monotonic) == start;
+                if (at_edge and start >= count and
+                    backing.low.cmpxchgStrong(start, start - count, .monotonic, .monotonic) == null)
+                {
+                    backing.retain();
+                    return .{
+                        .backing = backing,
+                        .bytes = allocation[start - count .. start + source.len],
+                        .added = allocation[start - count ..][0..count],
+                    };
+                }
+            },
+        };
+    }
+
+    // A string that has already been growing gets half its length to grow into.
+    // For any other, this may be the only concatenation, so it wastes little.
+    const len = std.math.add(usize, source.len, count) catch return error.OutOfMemory;
+    const room = @max(64, if (at_edge) len / 2 else len / 8);
+    const allocation = try allocator.alloc(u8, std.math.add(usize, len, room) catch return error.OutOfMemory);
+    errdefer allocator.free(allocation);
+    const backing = try allocator.create(GrowableBacking);
+    const low = if (end == .tail) 0 else room;
+    const bytes = allocation[low..][0..len];
+    backing.* = .{
+        .allocator = allocator,
+        .bytes_live = bytes_live,
+        .allocation = allocation,
+        .low = .init(low),
+        .high = .init(low + len),
+    };
+    if (bytes_live) |counter| _ = @atomicRmw(usize, counter, .Add, allocation.len, .monotonic);
+    const added = switch (end) {
+        .tail => added: {
+            @memcpy(bytes[0..source.len], source);
+            break :added bytes[source.len..];
+        },
+        .head => added: {
+            @memcpy(bytes[count..], source);
+            break :added bytes[0..count];
+        },
+    };
+    return .{ .backing = backing, .bytes = bytes, .added = added };
+}
+
+/// The cell for filled-in `storage`, whose backing reference it takes over.
+pub fn createGrownCell(
+    allocator: std.mem.Allocator,
+    storage: GrownStorage,
+    hash: u64,
+) std.mem.Allocator.Error!*StringCell {
+    errdefer storage.backing.release();
+    const cell = if (active_managed_factory) |factory|
+        try factory.create_uninitialized(factory.context)
+    else
+        try allocator.create(StringCell);
+    cell.* = .{
+        .bytes = storage.bytes,
+        .hash = hash,
+        .aux = .init(@ptrCast(&storage.backing.aux_header)),
+    };
+    cell.setGcManaged(active_managed_factory != null);
+    return cell;
 }
 
 /// Context-owned exact-once obligation for an embedder string allocation.
@@ -593,11 +737,11 @@ pub const StringCell = struct {
     fn ensureContentHash(self: *const StringCell, pending: u64) u64 {
         std.debug.assert(pending & hash_ready_flag == 0);
         // Ordinary flat-latin1 cells are eager because their physical bytes are
-        // not the canonical StringData hash input. Bound-name cells deliberately
+        // not the canonical StringData hash input. Bound-name and grown cells
         // defer this O(length) work so constructing a chain stays linear; hash
         // their flat bytes as canonical WTF-8 without allocating.
         const content_hash = if (isFlatLatin1(pending)) blk: {
-            std.debug.assert(self.boundNameOwner() != null);
+            std.debug.assert(self.boundNameOwner() != null or self.growableBacking() != null);
             var hasher = std.hash.XxHash3.init(0);
             var buf: [256]u8 = undefined;
             var pos: usize = 0;
@@ -729,6 +873,25 @@ pub const StringCell = struct {
 
     pub fn isBoundName(self: *const StringCell) bool {
         return self.boundNameOwner() != null;
+    }
+
+    /// The bytes this cell shares with the other strings of a growing concatenation.
+    pub fn growableBacking(self: *const StringCell) ?*GrowableBacking {
+        const owner = priorOwner(self.aux.load(.acquire)) orelse return null;
+        if (stringAuxKind(owner) != .growable) return null;
+        const header: *const StringAuxHeader = @ptrCast(owner);
+        const unaligned: *align(1) const GrowableBacking = @fieldParentPtr("aux_header", header);
+        return @alignCast(@constCast(unaligned));
+    }
+
+    /// Drop this cell's reference to its shared bytes, which the backing frees
+    /// and accounts for. Like `deinitBoundName`, needs a prior `deinitUtf16Index`.
+    pub fn deinitGrowable(self: *StringCell) bool {
+        const backing = self.growableBacking() orelse return false;
+        std.debug.assert(indexFromAux(self.aux.load(.acquire)) == null);
+        self.aux.store(null, .release);
+        backing.release();
+        return true;
     }
 
     /// Release the auxiliary owner and its shared prepend block. Callers must
@@ -1349,6 +1512,7 @@ pub const ManagedFactory = struct {
     create_owned: *const fn (*anyopaque, std.mem.Allocator, []u8) std.mem.Allocator.Error!*StringCell,
     create_ascii_affixes: *const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8, bool, []const u8) std.mem.Allocator.Error!*StringCell,
     create_bound_name: *const fn (*anyopaque, std.mem.Allocator, *const StringCell) std.mem.Allocator.Error!*StringCell,
+    create_uninitialized: *const fn (*anyopaque) std.mem.Allocator.Error!*StringCell,
 };
 
 threadlocal var active_managed_factory: ?ManagedFactory = null;
@@ -2533,4 +2697,50 @@ test "prepareAsciiAffixedString decodes canonical WTF-8 Latin-1 middle into flat
     } else {
         try std.testing.expectEqualSlices(u8, "[caf\xc3\xa9]", prepared.stored);
     }
+}
+
+test "growing storage extends in place only from the end nobody has claimed" {
+    const allocator = std.testing.allocator;
+    var bytes_live: usize = 0;
+    const text: [growable_min_bytes]u8 = @splat('m');
+    const base = StringCell{ .bytes = &text, .hash = uninternedHashState(&text) };
+
+    const Grow = struct {
+        fn cell(counter: *usize, source: *const StringCell, piece: []const u8, end: GrowthEnd) !*StringCell {
+            const storage = try growStorage(allocator, counter, source, piece.len, end);
+            @memcpy(storage.added, piece);
+            return createGrownCell(allocator, storage, uninternedHashState(storage.bytes));
+        }
+        fn destroy(string: *StringCell) void {
+            std.debug.assert(string.deinitGrowable());
+            allocator.destroy(string);
+        }
+    };
+
+    const first = try Grow.cell(&bytes_live, &base, "one", .tail);
+    const second = try Grow.cell(&bytes_live, first, "two", .tail);
+    try std.testing.expectEqual(first.growableBacking(), second.growableBacking());
+    // `first` no longer ends where the used range does, so it branches off.
+    const branch = try Grow.cell(&bytes_live, first, "TWO", .tail);
+    try std.testing.expect(branch.growableBacking() != second.growableBacking());
+    const front = try Grow.cell(&bytes_live, branch, "zero", .head);
+    try std.testing.expect(front.growableBacking() != branch.growableBacking());
+    const further = try Grow.cell(&bytes_live, front, "more", .head);
+    try std.testing.expectEqual(front.growableBacking(), further.growableBacking());
+
+    try std.testing.expectEqualStrings(&text ++ "one", first.bytes);
+    try std.testing.expectEqualStrings(&text ++ "onetwo", second.bytes);
+    try std.testing.expectEqualStrings(&text ++ "oneTWO", branch.bytes);
+    try std.testing.expectEqualStrings("zero" ++ &text ++ "oneTWO", front.bytes);
+    try std.testing.expectEqualStrings("morezero" ++ &text ++ "oneTWO", further.bytes);
+
+    Grow.destroy(first);
+    Grow.destroy(front);
+    try std.testing.expectEqualStrings(&text ++ "onetwo", second.bytes);
+    try std.testing.expectEqualStrings("morezero" ++ &text ++ "oneTWO", further.bytes);
+    try std.testing.expect(bytes_live > 0);
+    Grow.destroy(second);
+    Grow.destroy(branch);
+    Grow.destroy(further);
+    try std.testing.expectEqual(@as(usize, 0), bytes_live);
 }

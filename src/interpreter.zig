@@ -24981,8 +24981,65 @@ pub const Interpreter = struct {
         return isHighSurrogate(unit);
     }
 
+    /// The concatenation of `strings` when its first or last piece is a long
+    /// string that the others only add a little to: the result then shares that
+    /// piece's bytes where it can (see `strcell.GrowableBacking`). Null when the
+    /// pieces need the general path in `concatStringSequence`.
+    fn concatOntoLongString(self: *Interpreter, strings: []const Value) EvalError!?Value {
+        const last = strings.len - 1;
+        const end: strcell.GrowthEnd = if (strings[0].asStr().len >= strings[last].asStr().len) .tail else .head;
+        const base = strings[if (end == .tail) 0 else last];
+        const base_len = base.asStr().len;
+        if (base_len < strcell.growable_min_bytes) return null;
+        const others = if (end == .tail) strings[1..] else strings[0..last];
+
+        // The upper bound avoids counting the non-ASCII bytes of a long flat base.
+        var classes: u64 = strcell.classification_mask;
+        var units: usize = 0;
+        var most_bytes: usize = 0;
+        for (strings) |string| {
+            classes &= string.asStringCell().hashState();
+            units += string.asStringCell().utf16Len();
+            most_bytes +|= string.asStr().len *| @as(usize, if (string.strIsFlatLatin1()) 2 else 1);
+        }
+        if (most_bytes > max_string_bytes) return null;
+        const flat = strcell.isFlatLatin1(classes);
+        if (!flat and base.strIsFlatLatin1()) return null;
+
+        var count: usize = 0;
+        for (others) |string| count += if (flat) string.asStr().len else try canonicalStringByteLength(string);
+        if (count == 0 or count > base_len) return null;
+        if (classes & strcell.latin1_flag == 0) {
+            // A surrogate pair formed across two pieces changes bytes of both.
+            var previous: ?Value = null;
+            for (strings) |string| {
+                if (string.asStr().len == 0) continue;
+                if (previous) |left| if (stringEndsWithHighSurrogate(left) and stringStartsWithLowSurrogate(string)) return null;
+                previous = string;
+            }
+        }
+
+        // The allocations below may move cells, so the pieces are read from
+        // their (rooted) slots again afterwards.
+        const allocator = gc_mod.temporaryAllocator(self.arena);
+        const storage = try strcell.growStorage(allocator, gc_mod.managedStringBytesLive(), base.asStringCell(), count, end);
+        var written: usize = 0;
+        for (others) |string| {
+            if (flat) {
+                const bytes = string.asStr();
+                @memcpy(storage.added[written..][0..bytes.len], bytes);
+                written += bytes.len;
+            } else {
+                written += copyCanonicalString(string, storage.added[written..]);
+            }
+        }
+        std.debug.assert(written == count);
+        return Value.strCell(try strcell.createGrownCell(allocator, storage, classes | units));
+    }
+
     fn concatStringSequence(self: *Interpreter, strings: []const Value) EvalError!Value {
         std.debug.assert(strings.len != 0);
+        if (strings.len > 1) if (try self.concatOntoLongString(strings)) |grown| return grown;
         // Coercion is already complete. Size the canonical WTF-8 result before
         // allocating it, while accounting for surrogate pairs formed across
         // empty pieces, then stream every physical representation exactly once.

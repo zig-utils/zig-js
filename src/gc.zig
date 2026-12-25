@@ -5244,16 +5244,18 @@ pub const Binding = struct {
                     string.setExternalOwner(null);
                 }
                 string.deinitUtf16Index(ctx.gpa);
-                const is_bound_name = string.isBoundName();
-                const released_bytes = string.deinitBoundName(ctx.gpa);
-                if (!is_bound_name and string.bytes.len > 0) ctx.gpa.free(@constCast(string.bytes));
-                _ = @atomicRmw(
-                    usize,
-                    &ctx.gc_string_bytes_live,
-                    .Sub,
-                    if (is_bound_name) released_bytes else string.bytes.len,
-                    .monotonic,
-                );
+                if (!string.deinitGrowable()) {
+                    const is_bound_name = string.isBoundName();
+                    const released_bytes = string.deinitBoundName(ctx.gpa);
+                    if (!is_bound_name and string.bytes.len > 0) ctx.gpa.free(@constCast(string.bytes));
+                    _ = @atomicRmw(
+                        usize,
+                        &ctx.gc_string_bytes_live,
+                        .Sub,
+                        if (is_bound_name) released_bytes else string.bytes.len,
+                        .monotonic,
+                    );
+                }
                 string.bytes = &.{};
                 string.setGcManaged(false);
             },
@@ -5887,6 +5889,7 @@ pub fn setActiveHeap(h: ?*anyopaque) ?*anyopaque {
             .create_owned = allocManagedStringOwned,
             .create_ascii_affixes = allocManagedStringAsciiAffixes,
             .create_bound_name = allocManagedBoundName,
+            .create_uninitialized = allocManagedStringCell,
         });
         _ = gc_runtime.setBarrier(raw, barrierThunk, weakBarrierThunk, managedBarrierThunk);
         _ = gc_runtime.setStableIdentity(raw, stableIdentityThunk, stableIdentityEpochThunk);
@@ -6080,6 +6083,18 @@ fn allocManagedStringAsciiAffixes(
     const realm = active_realm_context orelse heap.ctx.context;
     const prepared = try strcell.prepareAsciiAffixedString(realm.gpa, prefix, middle, middle_flat_latin1, suffix);
     return finishManagedStoredString(heap, prepared.stored, prepared.hash);
+}
+
+fn allocManagedStringCell(raw: *anyopaque) std.mem.Allocator.Error!*StringCell {
+    const heap: *Heap = @ptrCast(@alignCast(raw));
+    return takeManagedStringCell(heap, active_realm_context orelse heap.ctx.context);
+}
+
+/// The live-byte counter of the realm that `temporaryAllocator` allocates for.
+pub fn managedStringBytesLive() ?*usize {
+    if (active_heap == null) return null;
+    const realm = active_realm_context orelse return null;
+    return &realm.gc_string_bytes_live;
 }
 
 fn allocManagedBoundName(
