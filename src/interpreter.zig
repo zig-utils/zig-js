@@ -38,7 +38,7 @@ const unicode_case = @import("unicode_case.zig");
 const unicode_normalize = @import("unicode_normalize.zig");
 const unicode_normalize_data = @import("unicode_normalize_data.zig");
 const intl_tz_cache = @import("intl_tz_cache.zig");
-const idna = @import("idna.zig");
+const whatwg_url = @import("whatwg_url.zig");
 const enc_data = @import("encoding_singlebyte_data.zig");
 const enc_mb = @import("encoding_multibyte.zig");
 const cldr_numbers = @import("cldr_numbers.zig");
@@ -56866,7 +56866,7 @@ fn installDOMException(env: *Environment, rs: *Shape, object_proto: *value.Objec
 // ===== TextEncoder (Encoding standard) ================================
 /// Convert a WTF-8 JS string to valid UTF-8 bytes: combine a surrogate pair into
 /// its scalar, and replace every LONE surrogate with U+FFFD.
-fn wtf8ToUtf8Bytes(arena: std.mem.Allocator, s: []const u8) EvalError![]const u8 {
+fn wtf8ToUtf8Bytes(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]const u8 {
     var first_surrogate: ?usize = null;
     var i: usize = 0;
     while (i < s.len) {
@@ -56947,7 +56947,7 @@ fn textEncoderConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) v
     if (self.env.get("TextEncoder")) |c| if (c.isObject()) {
         if (c.asObj().getOwn("prototype")) |p| if (p.isObject()) obj.setProtoAtomic(p.asObj());
     };
-    return Value.obj(obj);
+    return forNewTarget(self, Value.obj(obj));
 }
 fn textEncoderEncodingGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = ctx;
@@ -57129,7 +57129,7 @@ fn textDecoderConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) v
     try obj.setOwn(self.arena, self.root_shape, "\x00tdenc", try Value.strAlloc(self.arena, enc));
     try obj.setOwn(self.arena, self.root_shape, "\x00tdfatal", Value.boolVal(fatal));
     try obj.setOwn(self.arena, self.root_shape, "\x00tdbom", Value.boolVal(ignore_bom));
-    return Value.obj(obj);
+    return forNewTarget(self, Value.obj(obj));
 }
 fn tdSlotStr(this: Value, key: []const u8, dflt: []const u8) []const u8 {
     if (this.isObject()) if (this.asObj().getOwn(key)) |v| if (v.isString()) return v.asStr();
@@ -57267,907 +57267,276 @@ fn installTextDecoder(env: *Environment, rs: *Shape, object_proto: *value.Object
     try env.put("TextDecoder", Value.obj(ctor));
 }
 
-// ===== URL (WHATWG, common schemes) ==================================
-pub const UrlParts = struct {
-    scheme: []const u8 = "",
-    username: []const u8 = "",
-    password: []const u8 = "",
-    host: ?[]const u8 = null, // null = no host (opaque-path URLs)
-    port: []const u8 = "", // "" = default/none
-    path: []const u8 = "", // serialized path (incl. leading '/' for special), or opaque path
-    query: ?[]const u8 = null,
-    fragment: ?[]const u8 = null,
-    opaque_path: bool = false,
-};
-fn urlIsSpecialScheme(s: []const u8) bool {
-    const special = [_][]const u8{ "http", "https", "ws", "wss", "ftp", "file" };
-    for (special) |sp| if (std.mem.eql(u8, s, sp)) return true;
-    return false;
-}
-fn urlDefaultPort(s: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, s, "http") or std.mem.eql(u8, s, "ws")) return "80";
-    if (std.mem.eql(u8, s, "https") or std.mem.eql(u8, s, "wss")) return "443";
-    if (std.mem.eql(u8, s, "ftp")) return "21";
-    return null;
-}
-pub const UrlEncSet = enum { c0, fragment, query, special_query, path, userinfo };
-fn urlShouldEncode(set: UrlEncSet, b: u8) bool {
-    if (b <= 0x1F or b > 0x7E) return true;
-    const in = struct {
-        fn f(c: u8, chars: []const u8) bool {
-            return std.mem.indexOfScalar(u8, chars, c) != null;
-        }
-    }.f;
-    return switch (set) {
-        .c0 => false,
-        .fragment => b == ' ' or in(b, "\"<>`"),
-        .query => b == ' ' or in(b, "\"#<>"),
-        .special_query => b == ' ' or in(b, "\"#<>'"),
-        .path => b == ' ' or in(b, "\"#<>?`{}"),
-        .userinfo => b == ' ' or in(b, "\"#<>?`{}/:;=@[\\]^|"),
-    };
-}
-pub fn urlPercentEncode(arena: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), s: []const u8, set: UrlEncSet) EvalError!void {
-    const utf8 = try wtf8ToUtf8Bytes(arena, s);
-    const hex = "0123456789ABCDEF";
-    for (utf8) |b| {
-        if (urlShouldEncode(set, b)) {
-            try out.append(arena, '%');
-            try out.append(arena, hex[b >> 4]);
-            try out.append(arena, hex[b & 0x0F]);
-        } else try out.append(arena, b);
-    }
-}
-/// Percent-decode `%XX` sequences (allocator-first). Unlike the
-/// form-urlencoded decoder there is no `+` rule — this is for URL paths.
-pub fn urlPercentDecode(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]const u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    var i: usize = 0;
-    while (i < s.len) {
-        const c = s[i];
-        if (c == '%' and i + 2 < s.len) {
-            if (hexDigit(s[i + 1])) |hi| {
-                if (hexDigit(s[i + 2])) |lo| {
-                    try out.append(arena, hi * 16 + lo);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        try out.append(arena, c);
-        i += 1;
-    }
-    return out.items;
-}
-fn urlStripTabsNewlines(a: std.mem.Allocator, s: []const u8) ![]const u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    for (s) |c| if (c != '\t' and c != '\n' and c != '\r') try out.append(a, c);
-    return out.items;
-}
-fn isC0OrSpace(c: u8) bool {
-    return c <= 0x20;
-}
-/// Parse a URL string (optionally against a base). Handles special schemes with
-/// an authority, opaque-path non-special schemes, and basic relative resolution.
-pub fn urlParse(arena: std.mem.Allocator, input_raw: []const u8, base: ?UrlParts) EvalError!?UrlParts {
-    // Trim leading/trailing C0-control-or-space, then remove all tab/newline.
-    var t = input_raw;
-    while (t.len > 0 and isC0OrSpace(t[0])) t = t[1..];
-    while (t.len > 0 and isC0OrSpace(t[t.len - 1])) t = t[0 .. t.len - 1];
-    const input = try urlStripTabsNewlines(arena, t);
-
-    var p = UrlParts{};
-    var rest = input;
-    // Scheme: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"
-    var scheme_end: ?usize = null;
-    if (input.len > 0 and std.ascii.isAlphabetic(input[0])) {
-        var i: usize = 1;
-        while (i < input.len) : (i += 1) {
-            const c = input[i];
-            if (c == ':') {
-                scheme_end = i;
-                break;
-            }
-            if (!(std.ascii.isAlphanumeric(c) or c == '+' or c == '-' or c == '.')) break;
-        }
-    }
-    if (scheme_end) |se| {
-        var sb: std.ArrayListUnmanaged(u8) = .empty;
-        for (input[0..se]) |c| try sb.append(arena, std.ascii.toLower(c));
-        p.scheme = sb.items;
-        rest = input[se + 1 ..];
-    } else {
-        // No scheme → relative reference; requires a base.
-        const b = base orelse return null;
-        p = b;
-        p.query = b.query;
-        p.fragment = null;
-        return try urlParseRelative(arena, &p, input);
-    }
-
-    const special = urlIsSpecialScheme(p.scheme);
-    const has_authority = std.mem.startsWith(u8, rest, "//") or (special and std.mem.startsWith(u8, rest, "/"));
-    if (special or std.mem.startsWith(u8, rest, "//")) {
-        // A special non-file scheme tolerates ANY number of leading `/`/`\`
-        // before the authority (`http:///path` → host `path`). A non-special
-        // scheme takes exactly the `//` that introduced the authority. `file`
-        // keeps its original handling (strip the `//`, else skip slashes) so its
-        // Windows-drive-letter path logic is unaffected.
-        var body = rest;
-        const is_file = std.mem.eql(u8, p.scheme, "file");
-        if (special and !is_file) {
-            while (body.len > 0 and (body[0] == '/' or body[0] == '\\')) body = body[1..];
-        } else if (std.mem.startsWith(u8, body, "//")) {
-            body = body[2..];
-        } else if (special) { // file, no leading "//"
-            while (body.len > 0 and (body[0] == '/' or body[0] == '\\')) body = body[1..];
-        }
-        // Authority ends at the first / \ ? #
-        var auth_end: usize = body.len;
-        for (body, 0..) |c, i| {
-            if (c == '/' or c == '?' or c == '#' or (special and c == '\\')) {
-                auth_end = i;
-                break;
-            }
-        }
-        const authority = body[0..auth_end];
-        const after = body[auth_end..];
-        // userinfo (last '@' in authority)
-        var hostport = authority;
-        if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| {
-            const userinfo = authority[0..at];
-            hostport = authority[at + 1 ..];
-            if (std.mem.indexOfScalar(u8, userinfo, ':')) |colon| {
-                var ub: std.ArrayListUnmanaged(u8) = .empty;
-                try urlPercentEncode(arena, &ub, userinfo[0..colon], .userinfo);
-                p.username = ub.items;
-                var pb: std.ArrayListUnmanaged(u8) = .empty;
-                try urlPercentEncode(arena, &pb, userinfo[colon + 1 ..], .userinfo);
-                p.password = pb.items;
-            } else {
-                var ub: std.ArrayListUnmanaged(u8) = .empty;
-                try urlPercentEncode(arena, &ub, userinfo, .userinfo);
-                p.username = ub.items;
-            }
-        }
-        // host[:port] — an IPv6 literal in brackets is parsed and re-serialized
-        // to its canonical compressed form (`[2001:db8:0:0:0:0:0:1]` → `[2001:db8::1]`).
-        var host_str = hostport;
-        var ipv6_host: ?[]const u8 = null;
-        if (hostport.len > 0 and hostport[0] == '[') {
-            const close = std.mem.indexOfScalar(u8, hostport, ']') orelse return null;
-            const addr = urlParseIPv6(hostport[1..close]) orelse return null;
-            ipv6_host = try urlSerializeIPv6(arena, addr);
-            const tail = hostport[close + 1 ..];
-            if (tail.len > 0) {
-                if (tail[0] != ':') return null; // junk after `]` is invalid
-                p.port = try urlNormalizePort(arena, p.scheme, tail[1..]) orelse return null;
-            }
-        } else if (std.mem.lastIndexOfScalar(u8, hostport, ':')) |colon| {
-            host_str = hostport[0..colon];
-            p.port = try urlNormalizePort(arena, p.scheme, hostport[colon + 1 ..]) orelse return null;
-        }
-        // Host: a special scheme's host is a domain (ASCII-lowercased); a
-        // non-special scheme's is an opaque host (case preserved, only C0-encoded).
-        if (ipv6_host) |h6| {
-            p.host = h6;
-        } else if (host_str.len == 0) {
-            if (special and !std.mem.eql(u8, p.scheme, "file")) return null;
-            p.host = "";
-        } else {
-            // Special: lowercase / IDNA-to-ASCII / IPv4. Non-special: opaque host
-            // (C0-percent-encoded). Shared with the host/hostname setters.
-            p.host = (try urlCanonHost(arena, p.scheme, host_str)) orelse return null;
-        }
-        // A file URL may not carry credentials or a port.
-        if (std.mem.eql(u8, p.scheme, "file") and (p.username.len > 0 or p.password.len > 0 or p.port.len > 0)) return null;
-        try urlParsePathQueryFrag(arena, &p, after, special, true);
-    } else {
-        // No authority: opaque path (non-special) — the rest up to ?/# is the path.
-        _ = has_authority;
-        try urlParsePathQueryFrag(arena, &p, rest, false, false);
-        p.opaque_path = !std.mem.startsWith(u8, rest, "/");
-    }
-    return p;
-}
-fn urlNormalizePort(arena: std.mem.Allocator, scheme: []const u8, s: []const u8) EvalError!?[]const u8 {
-    if (s.len == 0) return "";
-    var n: u32 = 0;
-    for (s) |c| {
-        if (!std.ascii.isDigit(c)) return null;
-        n = n * 10 + (c - '0');
-        if (n > 65535) return null;
-    }
-    if (urlDefaultPort(scheme)) |dp| {
-        var buf: [8]u8 = undefined;
-        const ns = std.fmt.bufPrint(&buf, "{d}", .{n}) catch return null;
-        if (std.mem.eql(u8, ns, dp)) return ""; // default port omitted
-    }
-    // Serialize the parsed number, not the raw text: WHATWG stores the port as
-    // an integer, so leading zeros are dropped (`:007` → `7`).
-    return try std.fmt.allocPrint(arena, "{d}", .{n});
-}
-
-/// WHATWG IPv4-number parser: decode one dotted part as decimal, `0x…` hex, or
-/// `0…` octal. Returns null on an invalid digit or >32-bit overflow. An empty
-/// part (or a bare `0x`) is 0.
-fn urlParseIPv4Number(part: []const u8) ?u32 {
-    if (part.len == 0) return null; // an originally-empty part fails (`1..2` is invalid)
-    var s = part;
-    var radix: u8 = 10;
-    if (s.len >= 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X')) {
-        radix = 16;
-        s = s[2..];
-    } else if (s.len >= 2 and s[0] == '0') {
-        radix = 8;
-        s = s[1..];
-    }
-    if (s.len == 0) return 0;
-    var n: u64 = 0;
-    for (s) |c| {
-        const d = std.fmt.charToDigit(c, radix) catch return null;
-        n = n * radix + d;
-        if (n > 0xFFFFFFFF) return null;
-    }
-    return @intCast(n);
-}
-
-/// WHATWG "ends in a number" check: does the host's last dot-part (a single
-/// trailing empty part removed) parse as an IPv4 number? Gates IPv4 parsing so a
-/// real domain (`example.com`) is never mis-parsed.
-fn urlHostEndsInNumber(host: []const u8) bool {
-    var last = host;
-    if (std.mem.lastIndexOfScalar(u8, host, '.')) |dot| {
-        if (dot == host.len - 1) {
-            const head = host[0..dot];
-            last = if (std.mem.lastIndexOfScalar(u8, head, '.')) |d2| head[d2 + 1 ..] else head;
-        } else last = host[dot + 1 ..];
-    }
-    if (last.len == 0) return false;
-    var all_digits = true;
-    for (last) |c| if (!std.ascii.isDigit(c)) {
-        all_digits = false;
-        break;
-    };
-    if (all_digits) return true;
-    return urlParseIPv4Number(last) != null and last.len >= 2 and last[0] == '0' and (last[1] == 'x' or last[1] == 'X');
-}
-
-/// WHATWG IPv4 parser + serializer: parse `host` (already known to end in a
-/// number) into a 32-bit address and return it as canonical dotted decimal, or
-/// null on failure (too many parts, a bad number, or an out-of-range value).
-fn urlParseIPv4(arena: std.mem.Allocator, host: []const u8) EvalError!?[]const u8 {
-    var parts: [5][]const u8 = undefined;
-    var np: usize = 0;
-    var it = std.mem.splitScalar(u8, host, '.');
-    while (it.next()) |part| {
-        if (np == 5) return null; // >5 tokens can never be a valid IPv4
-        parts[np] = part;
-        np += 1;
-    }
-    if (np > 1 and parts[np - 1].len == 0) np -= 1; // drop a single trailing empty
-    if (np == 0 or np > 4) return null;
-    var numbers: [4]u32 = undefined;
-    for (parts[0..np], 0..) |part, i| numbers[i] = urlParseIPv4Number(part) orelse return null;
-    // Every part but the last must fit in a byte.
-    var i: usize = 0;
-    while (i + 1 < np) : (i += 1) if (numbers[i] > 255) return null;
-    // The last part absorbs the remaining bytes: it must be < 256^(5 − np).
-    const last = numbers[np - 1];
-    const max_shift: u6 = @intCast(8 * (5 - np));
-    if (max_shift < 32 and last >= (@as(u64, 1) << max_shift)) return null;
-    var ipv4: u32 = last;
-    i = 0;
-    while (i + 1 < np) : (i += 1) {
-        const shift: u5 = @intCast(8 * (3 - i));
-        ipv4 +%= numbers[i] << shift;
-    }
-    return try std.fmt.allocPrint(arena, "{d}.{d}.{d}.{d}", .{
-        (ipv4 >> 24) & 0xff, (ipv4 >> 16) & 0xff, (ipv4 >> 8) & 0xff, ipv4 & 0xff,
-    });
-}
-
-/// WHATWG IPv6 parser: `input` is the text between the `[` `]` brackets. Returns
-/// the 8 16-bit pieces, or null on any malformation (too many pieces, a second
-/// `::`, a bad hextet, a malformed embedded IPv4 tail).
-fn urlParseIPv6(input: []const u8) ?[8]u16 {
-    var address = std.mem.zeroes([8]u16);
-    var piece_index: usize = 0;
-    var compress: ?usize = null;
-    var i: usize = 0;
-    const n = input.len;
-    if (i < n and input[i] == ':') {
-        if (i + 1 >= n or input[i + 1] != ':') return null;
-        i += 2;
-        piece_index += 1;
-        compress = piece_index;
-    }
-    while (i < n) {
-        if (piece_index == 8) return null;
-        if (input[i] == ':') {
-            if (compress != null) return null;
-            i += 1;
-            piece_index += 1;
-            compress = piece_index;
-            continue;
-        }
-        var hextet: u16 = 0;
-        var length: usize = 0;
-        while (length < 4 and i < n and std.ascii.isHex(input[i])) : (length += 1) {
-            hextet = hextet *% 0x10 + @as(u16, std.fmt.charToDigit(input[i], 16) catch return null);
-            i += 1;
-        }
-        if (i < n and input[i] == '.') {
-            if (length == 0) return null;
-            i -= length; // rewind over the digits just consumed as hex
-            if (piece_index > 6) return null;
-            var numbers_seen: usize = 0;
-            while (i < n) {
-                var ipv4_piece: ?u16 = null;
-                if (numbers_seen > 0) {
-                    if (input[i] == '.' and numbers_seen < 4) i += 1 else return null;
-                }
-                if (i >= n or !std.ascii.isDigit(input[i])) return null;
-                while (i < n and std.ascii.isDigit(input[i])) : (i += 1) {
-                    const d: u16 = input[i] - '0';
-                    if (ipv4_piece == null) {
-                        ipv4_piece = d;
-                    } else if (ipv4_piece.? == 0) {
-                        return null; // no leading zeros
-                    } else ipv4_piece = ipv4_piece.? * 10 + d;
-                    if (ipv4_piece.? > 255) return null;
-                }
-                address[piece_index] = address[piece_index] * 0x100 + ipv4_piece.?;
-                numbers_seen += 1;
-                if (numbers_seen == 2 or numbers_seen == 4) piece_index += 1;
-            }
-            if (numbers_seen != 4) return null;
-            break;
-        } else if (i < n and input[i] == ':') {
-            i += 1;
-            if (i >= n) return null;
-        } else if (i < n) return null;
-        address[piece_index] = hextet;
-        piece_index += 1;
-    }
-    if (compress) |c| {
-        var swaps = piece_index - c;
-        piece_index = 7;
-        while (piece_index != 0 and swaps > 0) {
-            const tmp = address[piece_index];
-            address[piece_index] = address[c + swaps - 1];
-            address[c + swaps - 1] = tmp;
-            piece_index -= 1;
-            swaps -= 1;
-        }
-    } else if (piece_index != 8) return null;
-    return address;
-}
-
-/// WHATWG IPv6 serializer: compress the first longest run (>1) of zero pieces to
-/// `::`, lowercase hex, no embedded IPv4. Returns the bracketed `[…]` form.
-fn urlSerializeIPv6(arena: std.mem.Allocator, address: [8]u16) EvalError![]const u8 {
-    var compress: ?usize = null;
-    var best_len: usize = 1;
-    var idx: usize = 0;
-    while (idx < 8) {
-        if (address[idx] == 0) {
-            var j = idx;
-            while (j < 8 and address[j] == 0) : (j += 1) {}
-            if (j - idx > best_len) {
-                best_len = j - idx;
-                compress = idx;
-            }
-            idx = j;
-        } else idx += 1;
-    }
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    try out.append(arena, '[');
-    var ignore0 = false;
-    var pi: usize = 0;
-    while (pi < 8) : (pi += 1) {
-        if (ignore0 and address[pi] == 0) continue;
-        ignore0 = false;
-        if (compress == pi) {
-            try out.appendSlice(arena, if (pi == 0) "::" else ":");
-            ignore0 = true;
-            continue;
-        }
-        var buf: [4]u8 = undefined;
-        try out.appendSlice(arena, std.fmt.bufPrint(&buf, "{x}", .{address[pi]}) catch unreachable);
-        if (pi != 7) try out.append(arena, ':');
-    }
-    try out.append(arena, ']');
-    return out.items;
-}
-
-/// Canonicalize a host string for `scheme`: an IPv6 literal `[…]` → compressed
-/// form; a special-scheme host → lowercased domain or parsed IPv4; a non-special
-/// host → C0-percent-encoded opaque host. Returns null on failure. Shared by the
-/// `host`/`hostname` setters (the constructor path inlines the same logic).
-fn urlCanonHost(arena: std.mem.Allocator, scheme: []const u8, host_str: []const u8) EvalError!?[]const u8 {
-    if (host_str.len > 0 and host_str[0] == '[') {
-        const close = std.mem.indexOfScalar(u8, host_str, ']') orelse return null;
-        return try urlSerializeIPv6(arena, urlParseIPv6(host_str[1..close]) orelse return null);
-    }
-    if (urlIsSpecialScheme(scheme)) {
-        // WHATWG host parser: UTF-8 percent-decode, then domain-to-ASCII (UTS-46
-        // mapping + NFC + Punycode, lowercasing ASCII, validating `xn--` labels,
-        // rejecting forbidden domain code points). `%C3%A9.com` → `xn--9ca.com`.
-        // IPv4 detection then runs on the resulting ASCII domain.
-        const decoded = try urlPercentDecode(arena, host_str);
-        const domain = (try idna.domainToAscii(arena, decoded)) orelse return null;
-        if (urlHostEndsInNumber(domain)) return (try urlParseIPv4(arena, domain)) orelse return null;
-        return domain;
-    }
-    var hb: std.ArrayListUnmanaged(u8) = .empty;
-    try urlPercentEncode(arena, &hb, host_str, .c0);
-    return hb.items;
-}
-fn urlParsePathQueryFrag(arena: std.mem.Allocator, p: *UrlParts, s_in: []const u8, special: bool, has_host: bool) EvalError!void {
-    var s = s_in;
-    // Fragment
-    if (std.mem.indexOfScalar(u8, s, '#')) |h| {
-        var fb: std.ArrayListUnmanaged(u8) = .empty;
-        try urlPercentEncode(arena, &fb, s[h + 1 ..], .fragment);
-        p.fragment = fb.items;
-        s = s[0..h];
-    }
-    // Query
-    if (std.mem.indexOfScalar(u8, s, '?')) |q| {
-        var qb: std.ArrayListUnmanaged(u8) = .empty;
-        try urlPercentEncode(arena, &qb, s[q + 1 ..], if (special) .special_query else .query);
-        p.query = qb.items;
-        s = s[0..q];
-    }
-    // Path
-    var pb: std.ArrayListUnmanaged(u8) = .empty;
-    if (has_host or special or std.mem.startsWith(u8, s, "/")) {
-        // Path-absolute: normalize segments (resolve '.' and '..').
-        try urlEncodeNormalizePath(arena, &pb, s, special);
-    } else {
-        // Opaque path: percent-encode with the C0 set, no normalization.
-        try urlPercentEncode(arena, &pb, s, .c0);
-    }
-    p.path = pb.items;
-}
-fn urlEncodeNormalizePath(arena: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), s: []const u8, special: bool) EvalError!void {
-    var segs: std.ArrayListUnmanaged([]const u8) = .empty;
-    var body = s;
-    // A special scheme treats '\' as '/'.
-    var norm: std.ArrayListUnmanaged(u8) = .empty;
-    if (special) {
-        for (body) |c| try norm.append(arena, if (c == '\\') '/' else c);
-        body = norm.items;
-    }
-    if (body.len == 0 or body[0] != '/') {
-        // ensure leading slash context handled by caller; here split on '/'
-    }
-    var it = std.mem.splitScalar(u8, body, '/');
-    // The first split piece before a leading '/' is empty — skip it.
-    var first = true;
-    while (it.next()) |seg| {
-        const is_last = it.peek() == null;
-        if (first) {
-            first = false;
-            if (seg.len == 0) continue; // leading slash
-        }
-        if (std.mem.eql(u8, seg, ".") or std.ascii.eqlIgnoreCase(seg, "%2e")) {
-            // A terminal "." leaves a trailing slash (empty final segment).
-            if (is_last) try segs.append(arena, "");
-            continue;
-        }
-        if (std.mem.eql(u8, seg, "..") or std.ascii.eqlIgnoreCase(seg, "%2e%2e") or std.ascii.eqlIgnoreCase(seg, ".%2e") or std.ascii.eqlIgnoreCase(seg, "%2e.")) {
-            if (segs.items.len > 0) _ = segs.pop();
-            if (is_last) try segs.append(arena, "");
-            continue;
-        }
-        var eb: std.ArrayListUnmanaged(u8) = .empty;
-        try urlPercentEncode(arena, &eb, seg, .path);
-        try segs.append(arena, eb.items);
-    }
-    for (segs.items) |seg| {
-        try out.append(arena, '/');
-        try out.appendSlice(arena, seg);
-    }
-    // A special scheme defaults an empty path to "/"; a non-special scheme with
-    // an authority keeps an empty path empty ("custom://h" → pathname "").
-    if (out.items.len == 0 and (special or s.len > 0)) try out.append(arena, '/');
-}
-fn urlParseRelative(arena: std.mem.Allocator, p: *UrlParts, input: []const u8) EvalError!?UrlParts {
-    const special = urlIsSpecialScheme(p.scheme);
-    // Empty reference: keep the base path and query verbatim (fragment dropped).
-    if (input.len == 0) return p.*;
-    // Scheme-relative ("//authority…"): reuse the base scheme, parse fresh.
-    if (std.mem.startsWith(u8, input, "//")) {
-        const full = try std.mem.concat(arena, u8, &.{ p.scheme, ":", input });
-        return try urlParse(arena, full, null);
-    }
-    // Fragment-only: keep the base path and query.
-    if (input.len > 0 and input[0] == '#') {
-        var fb: std.ArrayListUnmanaged(u8) = .empty;
-        try urlPercentEncode(arena, &fb, input[1..], .fragment);
-        p.fragment = fb.items;
-        return p.*;
-    }
-    // Query-only (with optional fragment): keep the base path.
-    if (input.len > 0 and input[0] == '?') {
-        var s = input[1..];
-        p.fragment = null;
-        if (std.mem.indexOfScalar(u8, s, '#')) |h| {
-            var fb: std.ArrayListUnmanaged(u8) = .empty;
-            try urlPercentEncode(arena, &fb, s[h + 1 ..], .fragment);
-            p.fragment = fb.items;
-            s = s[0..h];
-        }
-        var qb: std.ArrayListUnmanaged(u8) = .empty;
-        try urlPercentEncode(arena, &qb, s, if (special) .special_query else .query);
-        p.query = qb.items;
-        return p.*;
-    }
-    // Merge path: absolute path replaces; relative merges onto the base dir.
-    var merged: []const u8 = undefined;
-    if (input.len > 0 and input[0] == '/') {
-        merged = input;
-    } else {
-        // base dir = up to last '/'
-        const base_path = p.path;
-        const slash = std.mem.lastIndexOfScalar(u8, base_path, '/') orelse 0;
-        merged = try std.mem.concat(arena, u8, &.{ base_path[0 .. slash + 1], input });
-    }
-    p.query = null;
-    p.fragment = null;
-    try urlParsePathQueryFrag(arena, p, merged, special, p.host != null);
-    return p.*;
-}
-pub fn urlSerialize(arena: std.mem.Allocator, p: UrlParts, exclude_fragment: bool) EvalError![]const u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    try out.appendSlice(arena, p.scheme);
-    try out.append(arena, ':');
-    if (p.host) |h| {
-        try out.appendSlice(arena, "//");
-        if (p.username.len > 0 or p.password.len > 0) {
-            try out.appendSlice(arena, p.username);
-            if (p.password.len > 0) {
-                try out.append(arena, ':');
-                try out.appendSlice(arena, p.password);
-            }
-            try out.append(arena, '@');
-        }
-        try out.appendSlice(arena, h);
-        if (p.port.len > 0) {
-            try out.append(arena, ':');
-            try out.appendSlice(arena, p.port);
-        }
-    } else if (!p.opaque_path and std.mem.startsWith(u8, p.path, "//")) {
-        try out.appendSlice(arena, "/.");
-    }
-    try out.appendSlice(arena, p.path);
-    if (p.query) |q| {
-        try out.append(arena, '?');
-        try out.appendSlice(arena, q);
-    }
-    if (!exclude_fragment) if (p.fragment) |f| {
-        try out.append(arena, '#');
-        try out.appendSlice(arena, f);
-    };
-    return out.items;
-}
-fn urlOrigin(arena: std.mem.Allocator, p: UrlParts) EvalError![]const u8 {
-    // A blob: URL's origin is the origin of the URL serialized in its path, but
-    // only when that inner URL's scheme is http(s)/file; otherwise opaque.
-    if (std.mem.eql(u8, p.scheme, "blob")) {
-        const inner = (try urlParse(arena, p.path, null)) orelse return "null";
-        if (std.mem.eql(u8, inner.scheme, "http") or std.mem.eql(u8, inner.scheme, "https") or
-            std.mem.eql(u8, inner.scheme, "file")) return try urlOrigin(arena, inner);
-        return "null";
-    }
-    // Tuple origin for special (non-file) schemes; "null" otherwise.
-    if (std.mem.eql(u8, p.scheme, "file") or p.host == null or !urlIsSpecialScheme(p.scheme)) return "null";
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    try out.appendSlice(arena, p.scheme);
-    try out.appendSlice(arena, "://");
-    try out.appendSlice(arena, p.host.?);
-    if (p.port.len > 0) {
-        try out.append(arena, ':');
-        try out.appendSlice(arena, p.port);
-    }
-    return out.items;
-}
+// ===== URL ===========================================================
+// The parser is `whatwg_url.zig`. A URL object keeps the serialization in one
+// hidden slot and the offsets of its components, packed, in four more.
+pub const Url = whatwg_url.Url;
+pub const urlParse = whatwg_url.parse;
+pub const urlPercentEncode = whatwg_url.percentEncode;
+pub const urlPercentDecode = whatwg_url.percentDecode;
 
 // Web IDL §3.7.6/§3.7.7: receivers must implement the URL interface before
 // attribute conversion or operation steps. A private
 // brand cannot be forged by copying the URL component properties or prototype.
 // The existing private-brand metadata is guarded by Object.property_lock.
 const url_receiver_brand = "\x00BuiltinURLReceiver";
+const url_offset_slots = [_][]const u8{ "\x00Uo0", "\x00Uo1", "\x00Uo2", "\x00Uo3" };
 
-fn urlSlot(o: *value.Object, key: []const u8) ?[]const u8 {
-    if (o.getOwn(key)) |v| if (v.isString()) return v.asStr();
-    return null;
+pub fn isUrlObject(v: Value) bool {
+    return v.isObject() and v.asObj().hasPrivateBrand(url_receiver_brand);
 }
-fn urlStore(self: *Interpreter, o: *value.Object, p: UrlParts) EvalError!void {
-    const S = struct {
-        fn put(s: *Interpreter, obj: *value.Object, k: []const u8, v: []const u8) EvalError!void {
-            try obj.setOwn(s.arena, s.root_shape, k, try Value.strAlloc(s.arena, v));
-        }
-    };
-    try S.put(self, o, "\x00Us", p.scheme);
-    try S.put(self, o, "\x00Uu", p.username);
-    try S.put(self, o, "\x00Uw", p.password);
-    try S.put(self, o, "\x00Uh", p.host orelse "");
-    try S.put(self, o, "\x00Up", p.path);
-    try S.put(self, o, "\x00Un", p.port);
-    try o.setOwn(self.arena, self.root_shape, "\x00Uhh", Value.boolVal(p.host != null));
-    try o.setOwn(self.arena, self.root_shape, "\x00Uop", Value.boolVal(p.opaque_path));
-    if (p.query) |q| try S.put(self, o, "\x00Uq", q) else try o.setOwn(self.arena, self.root_shape, "\x00Uq", Value.nul());
-    if (p.fragment) |f| try S.put(self, o, "\x00Uf", f) else try o.setOwn(self.arena, self.root_shape, "\x00Uf", Value.nul());
+
+fn urlStore(self: *Interpreter, o: *value.Object, url: Url) EvalError!void {
+    try o.setOwn(self.arena, self.root_shape, "\x00Uhref", try Value.strAlloc(self.arena, url.href));
+    const packed_offsets = url.packOffsets();
+    for (url_offset_slots, 0..) |slot, i|
+        try o.setOwn(self.arena, self.root_shape, slot, if (packed_offsets) |numbers| Value.num(numbers[i]) else Value.nul());
 }
-pub fn urlLoad(o: *value.Object) UrlParts {
-    const has_host = if (o.getOwn("\x00Uhh")) |v| v.toBoolean() else false;
-    const qv = o.getOwn("\x00Uq");
-    const fv = o.getOwn("\x00Uf");
-    return .{
-        .scheme = urlSlot(o, "\x00Us") orelse "",
-        .username = urlSlot(o, "\x00Uu") orelse "",
-        .password = urlSlot(o, "\x00Uw") orelse "",
-        .host = if (has_host) (urlSlot(o, "\x00Uh") orelse "") else null,
-        .path = urlSlot(o, "\x00Up") orelse "",
-        .port = urlSlot(o, "\x00Un") orelse "",
-        .opaque_path = if (o.getOwn("\x00Uop")) |v| v.toBoolean() else false,
-        .query = if (qv) |v| (if (v.isString()) v.asStr() else null) else null,
-        .fragment = if (fv) |v| (if (v.isString()) v.asStr() else null) else null,
-    };
+
+/// The URL that `o`, a URL object, stands for. The bytes are the allocator's,
+/// so nothing that runs or collects afterwards can move them.
+pub fn urlLoadIn(allocator: std.mem.Allocator, o: *value.Object) error{OutOfMemory}!Url {
+    const slot = o.getOwn("\x00Uhref") orelse return .{};
+    const href = try allocator.dupe(u8, slot.asStr());
+    var numbers: [url_offset_slots.len]f64 = undefined;
+    const url = for (url_offset_slots, 0..) |name, i| {
+        const number = o.getOwn(name) orelse Value.nul();
+        // Too long for packed offsets.
+        if (!number.isNumber()) break (try urlParse(allocator, href, null)) orelse return .{};
+        numbers[i] = number.asNum();
+    } else Url.unpackOffsets(href, numbers);
+
+    // `searchParams` has changed since: its text is the query.
+    const params = urlDirtyParams(o) orelse return url;
+    return (try whatwg_url.withQuery(allocator, url, try uspSerializeIn(allocator, params))) orelse url;
 }
+
+fn urlDirtyParams(o: *value.Object) ?*value.Object {
+    const dirty = o.getOwn("\x00Udirty") orelse return null;
+    if (!dirty.toBoolean()) return null;
+    const params = o.getOwn("\x00Usp") orelse return null;
+    return if (params.isObject()) params.asObj() else null;
+}
+
+/// `urlLoadIn`, and store what `searchParams` changed.
+fn urlCurrent(self: *Interpreter, allocator: std.mem.Allocator, o: *value.Object) EvalError!Url {
+    const dirty = urlDirtyParams(o) != null;
+    const url = try urlLoadIn(allocator, o);
+    if (dirty) {
+        try urlStore(self, o, url);
+        try o.setOwn(self.arena, self.root_shape, "\x00Udirty", Value.boolVal(false));
+    }
+    return url;
+}
+
+fn throwInvalidUrl(self: *Interpreter, input: Value, base: Value) EvalError {
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const input_root = try self.pushTempRoot(input);
+    const base_root = try self.pushTempRoot(base);
+    const err = try self.makeError("TypeError", "Invalid URL");
+    const o = err.asObj();
+    try o.setOwn(self.arena, self.root_shape, "code", Value.staticStr("ERR_INVALID_URL"));
+    try o.setOwn(self.arena, self.root_shape, "input", self.tempRoot(input_root, input));
+    if (!base.isUndefined()) try o.setOwn(self.arena, self.root_shape, "base", self.tempRoot(base_root, base));
+    self.exception = err;
+    try self.notifyDebuggerException(false);
+    return error.Throw;
+}
+
+/// Throw an error with a `code`, as Node's have. Bun's own generated bindings
+/// make it enumerable for some of them.
+fn throwCoded(self: *Interpreter, name: []const u8, code: []const u8, message: []const u8, enumerable: bool) EvalError {
+    const err = try self.makeError(name, message);
+    try err.asObj().setOwn(self.arena, self.root_shape, "code", try Value.strAlloc(self.arena, code));
+    try err.asObj().setAttr(self.arena, "code", .{ .writable = true, .enumerable = enumerable, .configurable = true });
+    self.exception = err;
+    try self.notifyDebuggerException(false);
+    return error.Throw;
+}
+
+fn requireArguments(self: *Interpreter, args: []const Value, count: usize) EvalError!void {
+    if (args.len < count) return throwCoded(self, "TypeError", "ERR_MISSING_ARGS", "Not enough arguments", true);
+}
+
+/// The object a web platform constructor returns: `made`, whose prototype is
+/// the interface's own, with that of `new.target` for a subclass.
+fn forNewTarget(self: *Interpreter, made: Value) EvalError!Value {
+    if (!self.new_target.isObject()) return made;
+    const root = try self.pushTempRoot(made);
+    defer self.restoreTempRoots(root);
+    const proto = try self.getProperty(self.new_target, "prototype");
+    const live = self.tempRoot(root, made);
+    if (proto.isObject() and !proto.asObj().is_symbol and !proto.asObj().is_bigint)
+        live.asObj().setProtoAtomic(self.preparePrototypeUse(proto.asObj()));
+    return live;
+}
+
+fn setIntrinsicProto(self: *Interpreter, o: *value.Object, name: []const u8) void {
+    if (self.env.get(name)) |proto| if (proto.isObject()) o.setProtoAtomic(proto.asObj());
+}
+
+fn urlCreate(self: *Interpreter, url: Url) EvalError!Value {
+    const obj = try gc_mod.allocObj(self.arena);
+    obj.* = .{};
+    setIntrinsicProto(self, obj, "\x00URLProto");
+    try obj.addPrivateBrand(self.arena, url_receiver_brand);
+    try urlStore(self, obj, url);
+    return Value.obj(obj);
+}
+
+const UrlArguments = struct {
+    /// Strings.
+    input: Value,
+    base: Value = Value.undef(),
+    /// Null when either isn't valid.
+    url: ?Url = null,
+};
+
+/// Convert and parse `(url, base)`. `roots` keeps the two strings alive.
+fn urlFromArguments(self: *Interpreter, allocator: std.mem.Allocator, args: []const Value, roots: *OperandFrame(2)) EvalError!UrlArguments {
+    try requireArguments(self, args, 1);
+    roots.slot(0).* = try self.toStringValue(args[0]);
+    const has_base = args.len > 1 and !args[1].isUndefined();
+    if (has_base) roots.slot(1).* = try self.toStringValue(args[1]);
+    var result: UrlArguments = .{ .input = roots.slot(0).*, .base = roots.slot(1).* };
+    const base: ?Url = if (!has_base) null else (try urlParse(allocator, try result.base.asWtf8(allocator), null)) orelse return result;
+    result.url = try urlParse(allocator, try result.input.asWtf8(allocator), base);
+    return result;
+}
+
 fn urlConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'URL': Please use the 'new' operator");
-    var url_roots_buf = [_]Value{ Value.undef(), Value.undef() };
-    var url_roots = OperandRoots{ .values = &url_roots_buf, .previous = self.gc_operand_roots };
-    self.gc_operand_roots = &url_roots;
-    defer self.gc_operand_roots = url_roots.previous;
+    if (self.new_target.isUndefined())
+        return throwCoded(self, "TypeError", "ERR_ILLEGAL_CONSTRUCTOR", "Use `new URL(...)` instead of `URL(...)`", false);
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
     var scratch = self.stringScratch();
     defer scratch.deinit();
-    const scratch_alloc = scratch.allocator();
-    const input = try self.toStringWtf8RootedIn(scratch_alloc, if (args.len > 0) args[0] else Value.undef(), &url_roots_buf[0]);
-    var base: ?UrlParts = null;
-    if (args.len > 1 and !args[1].isUndefined()) {
-        const bs = try self.toStringWtf8RootedIn(scratch_alloc, args[1], &url_roots_buf[1]);
-        base = (try urlParse(scratch_alloc, bs, null)) orelse return self.throwError("TypeError", "Invalid base URL");
-    }
-    const parts = (try urlParse(scratch_alloc, input, base)) orelse return self.throwError("TypeError", "Invalid URL");
-    const obj = try gc_mod.allocObj(self.arena);
-    obj.* = .{};
-    if (self.env.get("URL")) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |pp| if (pp.isObject()) obj.setProtoAtomic(pp.asObj());
-    };
-    try obj.addPrivateBrand(self.arena, url_receiver_brand);
-    try urlStore(self, obj, parts);
-    // Build a (snapshot) URLSearchParams over the query.
-    if (self.env.get("URLSearchParams")) |uspc| if (uspc.isObject()) {
-        const sp = try self.construct(uspc, &.{if (parts.query) |q| try Value.strAlloc(self.arena, q) else Value.str("")});
-        try obj.setOwn(self.arena, self.root_shape, "\x00Usp", sp);
-        // Live link: the params write back into this URL's query on mutation.
-        if (sp.isObject()) try sp.asObj().setOwn(self.arena, self.root_shape, "\x00Uspurl", Value.obj(obj));
-    };
-    return Value.obj(obj);
+    const parsed = try urlFromArguments(self, scratch.allocator(), args, &roots);
+    return forNewTarget(self, try urlCreate(self, parsed.url orelse return throwInvalidUrl(self, parsed.input, parsed.base)));
 }
-/// `WebCore::DOMURL::create(str, "")` (BunString.cpp:588): build the realm's
-/// URL-interface object exactly like `new URL(str)` but without the
-/// new-target check — same URL prototype, hidden component slots, and live
-/// searchParams snapshot. Invalid input raises the TypeError through the
+
+/// `WebCore::DOMURL::create(str, "")` (BunString.cpp:588): the object of
+/// `new URL(str)`. Invalid input raises the TypeError through the
 /// caller (the private ABI publishes it and returns an empty handle).
 pub fn urlCreateDomUrlObject(self: *Interpreter, input: []const u8) EvalError!Value {
     var scratch = self.stringScratch();
     defer scratch.deinit();
-    const parts = (try urlParse(scratch.allocator(), input, null)) orelse
-        return self.throwError("TypeError", "Invalid URL");
-    const obj = try gc_mod.allocObj(self.arena);
-    obj.* = .{};
-    if (self.env.get("URL")) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |pp| if (pp.isObject()) obj.setProtoAtomic(pp.asObj());
-    };
-    try obj.addPrivateBrand(self.arena, url_receiver_brand);
-    try urlStore(self, obj, parts);
-    if (self.env.get("URLSearchParams")) |uspc| if (uspc.isObject()) {
-        const sp = try self.construct(uspc, &.{if (parts.query) |q| try Value.strAlloc(self.arena, q) else Value.str("")});
-        try obj.setOwn(self.arena, self.root_shape, "\x00Usp", sp);
-        if (sp.isObject()) try sp.asObj().setOwn(self.arena, self.root_shape, "\x00Uspurl", Value.obj(obj));
-    };
-    return Value.obj(obj);
+    const url = (try urlParse(scratch.allocator(), input, null)) orelse
+        return throwInvalidUrl(self, try Value.strAlloc(self.arena, input), Value.undef());
+    return urlCreate(self, url);
 }
+
 fn urlGetter(comptime which: []const u8) value.NativeFn {
     return struct {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             _ = args;
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
-            if (!this.isObject() or !this.asObj().hasPrivateBrand(url_receiver_brand))
-                return self.throwError("TypeError", "URL getter requires a URL receiver");
+            if (!isUrlObject(this))
+                return self.throwError("TypeError", "The URL." ++ which ++ " getter can only be used on instances of URL");
             const o = this.asObj();
-            const p = urlLoad(o);
-            if (std.mem.eql(u8, which, "searchParams")) return o.getOwn("\x00Usp") orelse Value.undef();
-            var scratch = self.stringScratch();
-            defer scratch.deinit();
-            const scratch_alloc = scratch.allocator();
-            const s: []const u8 = blk: {
-                if (std.mem.eql(u8, which, "href")) break :blk try urlSerialize(scratch_alloc, p, false);
-                if (std.mem.eql(u8, which, "protocol")) break :blk try std.mem.concat(scratch_alloc, u8, &.{ p.scheme, ":" });
-                if (std.mem.eql(u8, which, "username")) break :blk p.username;
-                if (std.mem.eql(u8, which, "password")) break :blk p.password;
-                if (std.mem.eql(u8, which, "hostname")) break :blk (p.host orelse "");
-                if (std.mem.eql(u8, which, "port")) break :blk p.port;
-                if (std.mem.eql(u8, which, "pathname")) break :blk p.path;
-                if (std.mem.eql(u8, which, "host")) {
-                    if (p.host) |h| {
-                        if (p.port.len > 0) break :blk try std.mem.concat(scratch_alloc, u8, &.{ h, ":", p.port });
-                        break :blk h;
-                    }
-                    break :blk "";
-                }
-                if (std.mem.eql(u8, which, "search")) break :blk if (p.query) |q| (if (q.len == 0) "" else try std.mem.concat(scratch_alloc, u8, &.{ "?", q })) else "";
-                if (std.mem.eql(u8, which, "hash")) break :blk if (p.fragment) |f| (if (f.len == 0) "" else try std.mem.concat(scratch_alloc, u8, &.{ "#", f })) else "";
-                if (std.mem.eql(u8, which, "origin")) break :blk try urlOrigin(scratch_alloc, p);
-                break :blk "";
-            };
-            return try Value.strAlloc(self.arena, s);
-        }
-    }.call;
-}
-fn urlHashSetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject() or !this.asObj().hasPrivateBrand(url_receiver_brand))
-        return self.throwError("TypeError", "URL setter requires a URL receiver");
-    var p = urlLoad(this.asObj());
-    var v_root: OperandFrame(1) = .{};
-    v_root.enter(self);
-    defer v_root.leave(self);
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    var v = try self.toStringWtf8RootedIn(scratch.allocator(), if (args.len > 0) args[0] else Value.undef(), v_root.slot(0));
-    if (v.len > 0 and v[0] == '#') v = v[1..];
-    if (v.len == 0) {
-        p.fragment = null;
-    } else {
-        var fb: std.ArrayListUnmanaged(u8) = .empty;
-        try urlPercentEncode(scratch.allocator(), &fb, v, .fragment);
-        p.fragment = fb.items;
-    }
-    try urlStore(self, this.asObj(), p);
-    return Value.undef();
-}
-fn urlToStringFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = args;
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject() or !this.asObj().hasPrivateBrand(url_receiver_brand))
-        return self.throwError("TypeError", "URL.toString requires a URL receiver");
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    return try Value.strAlloc(self.arena, try urlSerialize(scratch.allocator(), urlLoad(this.asObj()), false));
-}
-/// Re-seed the URL's live `.searchParams` pairs from a new query string (identity
-/// of the URLSearchParams object is preserved).
-fn urlRefreshSearchParams(self: *Interpreter, o: *value.Object, query: ?[]const u8) EvalError!void {
-    const spv = o.getOwn("\x00Usp") orelse return;
-    if (!spv.isObject()) return;
-    const pairs = (try self.newArray()).asObj();
-    if (query) |q| try uspParseString(self, pairs, q);
-    try spv.asObj().setOwn(self.arena, self.root_shape, "\x00usp", Value.obj(pairs));
-}
-/// The `href`/`protocol`/`username`/`password`/`host`/`hostname`/`port`/
-/// `pathname`/`search` setters (basic-URL-parse with a state override, per WHATWG).
-fn urlSetter(comptime which: []const u8) value.NativeFn {
-    return struct {
-        fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-            const self: *Interpreter = @ptrCast(@alignCast(ctx));
-            if (!this.isObject() or !this.asObj().hasPrivateBrand(url_receiver_brand))
-                return self.throwError("TypeError", "URL setter requires a URL receiver");
-            const o = this.asObj();
-            var p = urlLoad(o);
-            var val_root: OperandFrame(1) = .{};
-            val_root.enter(self);
-            defer val_root.leave(self);
+            if (comptime std.mem.eql(u8, which, "searchParams")) return urlSearchParamsOf(self, o);
             var scratch = self.stringScratch();
             defer scratch.deinit();
             const tmp = scratch.allocator();
-            const val = try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), val_root.slot(0));
-            const special = urlIsSpecialScheme(p.scheme);
-            const enc = struct {
-                fn f(allocator: std.mem.Allocator, in: []const u8, set: UrlEncSet) EvalError![]const u8 {
-                    var b: std.ArrayListUnmanaged(u8) = .empty;
-                    try urlPercentEncode(allocator, &b, in, set);
-                    return b.items;
-                }
-            }.f;
-            if (comptime std.mem.eql(u8, which, "href")) {
-                const np = (try urlParse(tmp, val, null)) orelse return self.throwError("TypeError", "Invalid URL");
-                try urlStore(self, o, np);
-                try urlRefreshSearchParams(self, o, np.query);
-                return Value.undef();
-            }
-            if (comptime std.mem.eql(u8, which, "protocol")) {
-                var s = val;
-                if (s.len > 0 and s[s.len - 1] == ':') s = s[0 .. s.len - 1];
-                if (s.len == 0 or !std.ascii.isAlphabetic(s[0])) return Value.undef();
-                var sb: std.ArrayListUnmanaged(u8) = .empty;
-                for (s) |c| {
-                    if (!(std.ascii.isAlphanumeric(c) or c == '+' or c == '-' or c == '.')) return Value.undef();
-                    try sb.append(tmp, std.ascii.toLower(c));
-                }
-                // WHATWG forbids toggling the special/non-special class of a scheme.
-                if (urlIsSpecialScheme(sb.items) != special) return Value.undef();
-                p.scheme = sb.items;
-                try urlStore(self, o, p);
-                return Value.undef();
-            }
-            // The authority-bearing setters are inert on a host-less/opaque URL.
-            const authority_setter = comptime (std.mem.eql(u8, which, "username") or std.mem.eql(u8, which, "password") or
-                std.mem.eql(u8, which, "host") or std.mem.eql(u8, which, "hostname") or std.mem.eql(u8, which, "port"));
-            if (authority_setter and (p.host == null or p.opaque_path)) return Value.undef();
-            if (comptime std.mem.eql(u8, which, "username")) {
-                p.username = try enc(tmp, val, .userinfo);
-            } else if (comptime std.mem.eql(u8, which, "password")) {
-                p.password = try enc(tmp, val, .userinfo);
-            } else if (comptime std.mem.eql(u8, which, "port")) {
-                if (val.len == 0) {
-                    p.port = "";
-                } else {
-                    var end: usize = 0;
-                    while (end < val.len and std.ascii.isDigit(val[end])) end += 1;
-                    if (end == 0) return Value.undef();
-                    p.port = (try urlNormalizePort(tmp, p.scheme, val[0..end])) orelse return Value.undef();
-                }
-            } else if (comptime std.mem.eql(u8, which, "hostname")) {
-                if (val.len == 0 and special) return Value.undef();
-                p.host = if (val.len == 0) "" else (try urlCanonHost(tmp, p.scheme, val)) orelse return Value.undef();
-            } else if (comptime std.mem.eql(u8, which, "host")) {
-                var hs = val;
-                var new_port: ?[]const u8 = null;
-                if (hs.len > 0 and hs[0] == '[') {
-                    const close = std.mem.indexOfScalar(u8, hs, ']') orelse return Value.undef();
-                    const tail = hs[close + 1 ..];
-                    if (tail.len > 0 and tail[0] == ':') new_port = (try urlNormalizePort(tmp, p.scheme, tail[1..])) orelse return Value.undef();
-                    hs = hs[0 .. close + 1];
-                } else if (std.mem.lastIndexOfScalar(u8, hs, ':')) |colon| {
-                    new_port = (try urlNormalizePort(tmp, p.scheme, hs[colon + 1 ..])) orelse return Value.undef();
-                    hs = hs[0..colon];
-                }
-                if (hs.len == 0 and special) return Value.undef();
-                p.host = (try urlCanonHost(tmp, p.scheme, hs)) orelse return Value.undef();
-                if (new_port) |np| p.port = np;
-            } else if (comptime std.mem.eql(u8, which, "pathname")) {
-                if (p.opaque_path) return Value.undef();
-                var pb: std.ArrayListUnmanaged(u8) = .empty;
-                try urlEncodeNormalizePath(tmp, &pb, val, special);
-                p.path = pb.items;
-            } else if (comptime std.mem.eql(u8, which, "search")) {
-                var s = val;
-                if (s.len > 0 and s[0] == '?') s = s[1..];
-                p.query = if (s.len == 0) null else try enc(tmp, s, if (special) .special_query else .query);
-                try urlStore(self, o, p);
-                try urlRefreshSearchParams(self, o, p.query);
-                return Value.undef();
-            }
-            try urlStore(self, o, p);
+            const url = try urlCurrent(self, tmp, o);
+            if (comptime std.mem.eql(u8, which, "origin")) return Value.strAlloc(self.arena, try url.origin(tmp));
+            const text = switch (comptime std.meta.stringToEnum(whatwg_url.Component, which).?) {
+                .href => url.href,
+                .protocol => url.href[0 .. url.scheme_end + 1],
+                .username => url.username(),
+                .password => url.password(),
+                .host => url.hostAndPort(),
+                .hostname => url.host(),
+                .port => url.port(),
+                .pathname => url.path(),
+                .search => url.search(),
+                .hash => url.hash(),
+            };
+            return Value.strAlloc(self.arena, text);
+        }
+    }.call;
+}
+
+/// The one URLSearchParams of a URL, which is made when first asked for.
+fn urlSearchParamsOf(self: *Interpreter, o: *value.Object) EvalError!Value {
+    if (o.getOwn("\x00Usp")) |params| return params;
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const url = try urlCurrent(self, scratch.allocator(), o);
+    const allocation = try uspAllocate(self);
+    try uspParseString(self, allocation.pairs, url.query() orelse "");
+    const params = Value.obj(allocation.obj);
+    try allocation.obj.setOwn(self.arena, self.root_shape, "\x00Uspurl", Value.obj(o));
+    try o.setOwn(self.arena, self.root_shape, "\x00Usp", params);
+    return params;
+}
+
+fn urlSetter(comptime which: []const u8) value.NativeFn {
+    return struct {
+        const component = std.meta.stringToEnum(whatwg_url.Component, which).?;
+
+        fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+            const self: *Interpreter = @ptrCast(@alignCast(ctx));
+            if (!isUrlObject(this))
+                return self.throwError("TypeError", "The URL." ++ which ++ " setter can only be used on instances of URL");
+            const o = this.asObj();
+            var roots: OperandFrame(1) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = try self.toStringValue(if (args.len > 0) args[0] else Value.undef());
+            var scratch = self.stringScratch();
+            defer scratch.deinit();
+            const tmp = scratch.allocator();
+            const text = try roots.slot(0).asWtf8(tmp);
+            const current: Url = if (component == .href) .{} else try urlCurrent(self, tmp, o);
+            const changed = (try whatwg_url.assign(tmp, current, component, text)) orelse
+                return if (component == .href) throwInvalidUrl(self, roots.slot(0).*, Value.undef()) else Value.undef();
+            try urlStore(self, o, changed);
+            // `searchParams` stays the same object, with the new query.
+            const params = o.getOwn("\x00Usp") orelse return Value.undef();
+            try o.setOwn(self.arena, self.root_shape, "\x00Udirty", Value.boolVal(false));
+            const pairs = (try self.newArray()).asObj();
+            try uspParseString(self, pairs, changed.query() orelse "");
+            try params.asObj().setOwn(self.arena, self.root_shape, "\x00usp", Value.obj(pairs));
             return Value.undef();
         }
     }.call;
 }
-fn urlCanParseFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = this;
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    var url_roots_buf = [_]Value{ Value.undef(), Value.undef() };
-    var url_roots = OperandRoots{ .values = &url_roots_buf, .previous = self.gc_operand_roots };
-    self.gc_operand_roots = &url_roots;
-    defer self.gc_operand_roots = url_roots.previous;
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const tmp = scratch.allocator();
-    const input = try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), &url_roots_buf[0]);
-    var base: ?UrlParts = null;
-    if (args.len > 1 and !args[1].isUndefined()) {
-        base = (try urlParse(tmp, try self.toStringWtf8RootedIn(tmp, args[1], &url_roots_buf[1]), null)) orelse return Value.boolVal(false);
-    }
-    return Value.boolVal((try urlParse(tmp, input, base)) != null);
+
+fn urlStringMethod(comptime name: []const u8) value.NativeFn {
+    return struct {
+        fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+            _ = args;
+            const self: *Interpreter = @ptrCast(@alignCast(ctx));
+            if (!isUrlObject(this))
+                return throwCoded(self, "TypeError", "ERR_INVALID_THIS", "Can only call URL." ++ name ++ " on instances of URL", false);
+            var scratch = self.stringScratch();
+            defer scratch.deinit();
+            return Value.strAlloc(self.arena, (try urlCurrent(self, scratch.allocator(), this.asObj())).href);
+        }
+    }.call;
+}
+
+/// `URL.canParse` and `URL.parse`.
+fn urlStaticFn(comptime which: enum { can_parse, parse }) value.NativeFn {
+    return struct {
+        fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+            _ = this;
+            const self: *Interpreter = @ptrCast(@alignCast(ctx));
+            var roots: OperandFrame(2) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            var scratch = self.stringScratch();
+            defer scratch.deinit();
+            const parsed = try urlFromArguments(self, scratch.allocator(), args, &roots);
+            if (which == .can_parse) return Value.boolVal(parsed.url != null);
+            return if (parsed.url) |url| urlCreate(self, url) else Value.nul();
+        }
+    }.call;
 }
 
 // ===== process EventEmitter =========================================
@@ -58515,7 +57884,7 @@ fn eventConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
     try obj.setOwn(self.arena, rs, "\x00Etg", Value.nul());
     try obj.setOwn(self.arena, rs, "\x00Ect", Value.nul());
     try obj.setOwn(self.arena, rs, "\x00Ets", Value.num(0));
-    return Value.obj(obj);
+    return forNewTarget(self, Value.obj(obj));
 }
 fn customEventConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
@@ -58552,7 +57921,7 @@ fn customEventConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) v
     try obj.setOwn(self.arena, rs, "\x00Ect", Value.nul());
     try obj.setOwn(self.arena, rs, "\x00Ets", Value.num(0));
     try obj.setOwn(self.arena, rs, "\x00Edetail", detail);
-    return Value.obj(obj);
+    return forNewTarget(self, Value.obj(obj));
 }
 fn customEventDetailGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
@@ -59185,7 +58554,7 @@ fn abortControllerConstructorFn(ctx: *anyopaque, this: Value, args: []const Valu
     };
     const sig = try makeAbortSignal(self);
     try obj.setOwn(self.arena, self.root_shape, "\x00ACsig", Value.obj(sig));
-    return Value.obj(obj);
+    return forNewTarget(self, Value.obj(obj));
 }
 fn abortControllerSignalGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
@@ -59269,6 +58638,12 @@ fn installAbort(env: *Environment, rs: *Shape, object_proto: *value.Object) Eval
     try env.put("AbortController", Value.obj(ac_ctor));
 }
 
+/// Web IDL operations are enumerable.
+fn setWebMethod(a: std.mem.Allocator, rs: *Shape, obj: *value.Object, name: []const u8, len: usize, f: value.NativeFn) EvalError!void {
+    try setNative(a, rs, obj, name, len, f);
+    try obj.setAttr(a, name, .{ .writable = true, .enumerable = true, .configurable = true });
+}
+
 fn installURL(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalError!void {
     const a = env.arena;
     const symKey = struct {
@@ -59299,12 +58674,10 @@ fn installURL(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalEr
             try pr.setAttr(al, name, .{ .enumerable = true, .configurable = true });
         }
     }.f;
-    inline for (.{ "href", "protocol", "username", "password", "host", "hostname", "port", "pathname", "search" }) |g| {
+    inline for (.{ "href", "protocol", "username", "password", "host", "hostname", "port", "pathname", "hash", "search" }) |g| {
         try accessor(a, rs, proto, g, urlSetter(g));
     }
-    try accessor(a, rs, proto, "hash", urlHashSetFn);
-    try setNative(a, rs, proto, "toString", 0, urlToStringFn);
-    try setNative(a, rs, proto, "toJSON", 0, urlToStringFn);
+    inline for (.{ "toString", "toJSON" }) |name| try setWebMethod(a, rs, proto, name, 0, urlStringMethod(name));
     if (symKey(env, "toStringTag")) |k| {
         try proto.setOwn(a, rs, k, Value.str("URL"));
         try proto.setAttr(a, k, .{ .writable = false, .enumerable = false, .configurable = true });
@@ -59315,14 +58688,16 @@ fn installURL(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalEr
     try ctor.setOwn(a, rs, "prototype", Value.obj(proto));
     try ctor.setAttr(a, "prototype", .{ .writable = false, .enumerable = false, .configurable = false });
     try setConstructor(a, rs, proto, ctor);
-    try setNative(a, rs, ctor, "canParse", 1, urlCanParseFn);
+    try setWebMethod(a, rs, ctor, "canParse", 1, urlStaticFn(.can_parse));
+    try setWebMethod(a, rs, ctor, "parse", 1, urlStaticFn(.parse));
+    try env.put("\x00URLProto", Value.obj(proto));
     try env.put("URL", Value.obj(ctor));
 }
 
 // ===== URLSearchParams (form-urlencoded) =============================
 /// application/x-www-form-urlencoded byte: unreserved bytes pass through, space
 /// becomes '+', everything else is percent-encoded (uppercase hex).
-fn formUrlEncodeIn(allocator: std.mem.Allocator, s: []const u8) EvalError![]const u8 {
+fn formUrlEncodeIn(allocator: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]const u8 {
     const utf8 = try wtf8ToUtf8Bytes(allocator, s);
     const hex = "0123456789ABCDEF";
     var out: std.ArrayListUnmanaged(u8) = .empty;
@@ -59443,10 +58818,16 @@ fn formUrlDecodeIn(allocator: std.mem.Allocator, s: []const u8) EvalError![]cons
 fn formUrlDecode(self: *Interpreter, s: []const u8) EvalError![]const u8 {
     return formUrlDecodeIn(self.arena, s);
 }
-/// The mutable `[[k,v],…]` pairs array backing a URLSearchParams instance.
-fn uspPairs(self: *Interpreter, this: Value) EvalError!*value.Object {
-    if (this.isObject()) if (this.asObj().getOwn("\x00usp")) |v| if (v.isObject()) return v.asObj();
-    return (try self.newArray()).asObj();
+/// The mutable `[[k,v],…]` pairs array backing a URLSearchParams instance, or
+/// null for anything else.
+fn uspPairsOf(this: Value) ?*value.Object {
+    if (!this.isObject()) return null;
+    const pairs = this.asObj().getOwn("\x00usp") orelse return null;
+    return if (pairs.isObject()) pairs.asObj() else null;
+}
+fn uspPairs(self: *Interpreter, this: Value, comptime method: []const u8) EvalError!*value.Object {
+    return uspPairsOf(this) orelse
+        throwCoded(self, "TypeError", "ERR_INVALID_THIS", "Can only call URLSearchParams." ++ method ++ " on instances of URLSearchParams", false);
 }
 fn uspPush(self: *Interpreter, pairs: *value.Object, k: []const u8, v: []const u8) EvalError!void {
     const pair = (try self.newArray()).asObj();
@@ -59477,15 +58858,12 @@ fn uspParseString(self: *Interpreter, pairs: *value.Object, input: []const u8) E
 /// percent-encodes (`formUrlEncode`), or rebuilds (`strAlloc`) these bytes as
 /// WTF-8, so the read must route through `asWtf8` (no-op when the flag is off).
 const UspPairKV = struct { k: []const u8, v: []const u8 };
-fn uspPairKVIn(allocator: std.mem.Allocator, pair: Value) EvalError!UspPairKV {
+fn uspPairKVIn(allocator: std.mem.Allocator, pair: Value) error{OutOfMemory}!UspPairKV {
     if (!pair.isObject()) return .{ .k = "", .v = "" };
     const kv = pair.asObj();
     const k = if (kv.elementAt(0)) |x| (if (x.isString()) try x.asWtf8(allocator) else "") else "";
     const v = if (kv.elementAt(1)) |x| (if (x.isString()) try x.asWtf8(allocator) else "") else "";
     return .{ .k = k, .v = v };
-}
-fn uspPairKV(self: *Interpreter, pair: Value) EvalError!UspPairKV {
-    return uspPairKVIn(self.arena, pair);
 }
 const UspAllocation = struct { obj: *value.Object, pairs: *value.Object };
 /// Shared instance setup for the JS constructor and the c_api create shim:
@@ -59493,9 +58871,7 @@ const UspAllocation = struct { obj: *value.Object, pairs: *value.Object };
 fn uspAllocate(self: *Interpreter) EvalError!UspAllocation {
     const obj = try gc_mod.allocObj(self.arena);
     obj.* = .{};
-    if (self.env.get("URLSearchParams")) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |p| if (p.isObject()) obj.setProtoAtomic(p.asObj());
-    };
+    setIntrinsicProto(self, obj, "\x00URLSearchParamsProto");
     const pairs = (try self.newArray()).asObj();
     try obj.setOwn(self.arena, self.root_shape, "\x00usp", Value.obj(pairs));
     return .{ .obj = obj, .pairs = pairs };
@@ -59513,16 +58889,19 @@ pub fn urlSearchParamsCreateFromString(self: *Interpreter, init: []const u8) Eva
 /// c_api `URLSearchParams__toString`: serialize the pairs slot exactly like
 /// the JS `toString` method (empty string when the slot is absent).
 pub fn urlSearchParamsSerializeIn(self: *Interpreter, allocator: std.mem.Allocator, this: Value) EvalError![]const u8 {
-    return uspToStringIn(self, allocator, this);
+    _ = self;
+    return if (this.isObject()) uspSerializeIn(allocator, this.asObj()) else "";
 }
 
 pub fn urlSearchParamsSerialize(self: *Interpreter, this: Value) EvalError![]const u8 {
-    return uspToString(self, this);
+    return urlSearchParamsSerializeIn(self, self.arena, this);
 }
 
 fn urlSearchParamsConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    if (self.new_target.isUndefined())
+        return throwCoded(self, "TypeError", "ERR_ILLEGAL_CONSTRUCTOR", "Use `new URLSearchParams(...)` instead of `URLSearchParams(...)`", false);
     const allocation = try uspAllocate(self);
     const alloc_root = try self.pushTempRoot(Value.obj(allocation.obj));
     defer self.restoreTempRoots(alloc_root);
@@ -59569,7 +58948,7 @@ fn urlSearchParamsConstructorFn(ctx: *anyopaque, this: Value, args: []const Valu
                 if ((try self.getProperty(self.tempRoot(step_root, step), "done")).toBoolean()) break;
                 const entry = try self.getProperty(self.tempRoot(step_root, step), "value");
                 if (!entry.isObject() or entry.asObj().is_symbol or entry.asObj().is_bigint) {
-                    return self.throwError("TypeError", "URLSearchParams init sequence entry must be a pair");
+                    return throwCoded(self, "TypeError", "ERR_INVALID_ARG_TYPE", "Value is not a sequence", false);
                 }
                 const entry_root = try self.pushTempRoot(entry);
                 defer self.restoreTempRoots(entry_root);
@@ -59578,11 +58957,11 @@ fn urlSearchParamsConstructorFn(ctx: *anyopaque, this: Value, args: []const Valu
                 defer self.restoreTempRoots(pair_arr_root);
                 const elems = try self.tempRoot(pair_arr_root, pair_arr).asObj().internalElementsSnapshot(tmp);
                 if (elems.len != 2) {
-                    return self.throwError("TypeError", "URLSearchParams init sequence entry must be a pair");
+                    return self.throwError("TypeError", "Type error");
                 }
                 const k = try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, elems[0], &pair_roots_buf[0]));
                 const v = try self.toStringWtf8RootedIn(tmp, elems[1], &pair_roots_buf[1]);
-                const live_pairs = try uspPairs(self, self.tempRoot(alloc_root, Value.obj(allocation.obj)));
+                const live_pairs = uspPairsOf(self.tempRoot(alloc_root, Value.obj(allocation.obj))).?;
                 try uspPush(self, live_pairs, value.decodeStringKey(k), v);
             }
         } else {
@@ -59597,7 +58976,7 @@ fn urlSearchParamsConstructorFn(ctx: *anyopaque, this: Value, args: []const Valu
                 const init_obj = self.tempRoot(init_root, init).asObj();
                 if (!objectHasOwn(init_obj, k) or !init_obj.getAttr(k).enumerable) continue;
                 const v = try self.toStringWtf8RootedIn(tmp, try self.getProperty(self.tempRoot(init_root, init), k), &val_slot);
-                const live_pairs = try uspPairs(self, self.tempRoot(alloc_root, Value.obj(allocation.obj)));
+                const live_pairs = uspPairsOf(self.tempRoot(alloc_root, Value.obj(allocation.obj))).?;
                 try uspPush(self, live_pairs, k, v);
             }
         }
@@ -59607,13 +58986,13 @@ fn urlSearchParamsConstructorFn(ctx: *anyopaque, this: Value, args: []const Valu
         self.gc_operand_roots = &init_roots;
         defer self.gc_operand_roots = init_roots.previous;
         const parsed = try self.toStringWtf8RootedIn(tmp, self.tempRoot(init_root, init), &init_slot);
-        const live_pairs = try uspPairs(self, self.tempRoot(alloc_root, Value.obj(allocation.obj)));
+        const live_pairs = uspPairsOf(self.tempRoot(alloc_root, Value.obj(allocation.obj))).?;
         try uspParseString(self, live_pairs, parsed);
     }
-    return self.tempRoot(alloc_root, Value.obj(allocation.obj));
+    return forNewTarget(self, self.tempRoot(alloc_root, Value.obj(allocation.obj)));
 }
-fn uspToStringIn(self: *Interpreter, allocator: std.mem.Allocator, this: Value) EvalError![]const u8 {
-    const pairs = try uspPairs(self, this);
+fn uspSerializeIn(allocator: std.mem.Allocator, params: *value.Object) error{OutOfMemory}![]const u8 {
+    const pairs = uspPairsOf(Value.obj(params)) orelse return "";
     var out: std.ArrayListUnmanaged(u8) = .empty;
     for (try pairs.internalElementsSnapshot(allocator), 0..) |pair, idx| {
         const kv = try uspPairKVIn(allocator, pair);
@@ -59624,238 +59003,235 @@ fn uspToStringIn(self: *Interpreter, allocator: std.mem.Allocator, this: Value) 
     }
     return out.items;
 }
-fn uspToString(self: *Interpreter, this: Value) EvalError![]const u8 {
-    return uspToStringIn(self, self.arena, this);
+
+const UspArguments = struct { name: []const u8, value: ?[]const u8 };
+/// Convert a name and an optional value, or with `count` 2 a required one.
+fn uspArguments(self: *Interpreter, allocator: std.mem.Allocator, args: []const Value, count: usize) EvalError!UspArguments {
+    try requireArguments(self, args, count);
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    const name = try allocator.dupe(u8, try self.toStringWtf8RootedIn(allocator, args[0], roots.slot(0)));
+    if (count < 2 and (args.len < 2 or args[1].isUndefined())) return .{ .name = name, .value = null };
+    return .{ .name = name, .value = try allocator.dupe(u8, try self.toStringWtf8RootedIn(allocator, args[1], roots.slot(1))) };
 }
-fn uspGetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const tmp = scratch.allocator();
-    var name_slot: Value = Value.undef();
-    var roots = OperandRoots{ .values = (&name_slot)[0..1], .previous = self.gc_operand_roots };
-    self.gc_operand_roots = &roots;
-    defer self.gc_operand_roots = roots.previous;
-    const name = try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), &name_slot);
-    for (try (try uspPairs(self, this)).internalElementsSnapshot(tmp)) |pair| {
-        const kv = try uspPairKVIn(tmp, pair);
-        if (std.mem.eql(u8, kv.k, name)) return try Value.strAlloc(self.arena, kv.v);
-    }
-    return Value.nul();
+
+/// The pairs of a URL's `searchParams` are its query from now on; it is
+/// written when the URL is next read.
+fn uspChanged(self: *Interpreter, this: Value) EvalError!void {
+    const url = this.asObj().getOwn("\x00Uspurl") orelse return;
+    if (url.isObject()) try url.asObj().setOwn(self.arena, self.root_shape, "\x00Udirty", Value.boolVal(true));
 }
-fn uspGetAllFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const tmp = scratch.allocator();
-    var name_slot: Value = Value.undef();
-    var roots = OperandRoots{ .values = (&name_slot)[0..1], .previous = self.gc_operand_roots };
-    self.gc_operand_roots = &roots;
-    defer self.gc_operand_roots = roots.previous;
-    const name = try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), &name_slot);
-    const res = (try self.newArray()).asObj();
-    for (try (try uspPairs(self, this)).internalElementsSnapshot(tmp)) |pair| {
-        const kv = try uspPairKVIn(tmp, pair);
-        if (std.mem.eql(u8, kv.k, name)) try res.appendElement(self.arena, try Value.strAlloc(self.arena, kv.v));
-    }
-    return Value.obj(res);
-}
-fn uspHasFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const tmp = scratch.allocator();
-    var usp_roots_buf = [_]Value{ Value.undef(), Value.undef() };
-    var usp_roots = OperandRoots{ .values = &usp_roots_buf, .previous = self.gc_operand_roots };
-    self.gc_operand_roots = &usp_roots;
-    defer self.gc_operand_roots = usp_roots.previous;
-    const name = try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), &usp_roots_buf[0]));
-    const check_val = args.len > 1 and !args[1].isUndefined();
-    const val = if (check_val) try self.toStringWtf8RootedIn(tmp, args[1], &usp_roots_buf[1]) else "";
-    for (try (try uspPairs(self, this)).internalElementsSnapshot(tmp)) |pair| {
-        const kv = try uspPairKVIn(tmp, pair);
-        if (std.mem.eql(u8, kv.k, name) and (!check_val or std.mem.eql(u8, kv.v, val))) return Value.boolVal(true);
-    }
-    return Value.boolVal(false);
-}
-fn uspAppendFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const tmp = scratch.allocator();
-    var usp_roots_buf = [_]Value{ Value.undef(), Value.undef() };
-    var usp_roots = OperandRoots{ .values = &usp_roots_buf, .previous = self.gc_operand_roots };
-    self.gc_operand_roots = &usp_roots;
-    defer self.gc_operand_roots = usp_roots.previous;
-    const name = try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), &usp_roots_buf[0]));
-    const val = try self.toStringWtf8RootedIn(tmp, if (args.len > 1) args[1] else Value.undef(), &usp_roots_buf[1]);
-    try uspPush(self, try uspPairs(self, this), name, val);
-    try uspSyncToUrl(self, this);
-    return Value.undef();
-}
-/// When this URLSearchParams is the live `.searchParams` of a URL object (back-
-/// ref in `\x00Uspurl`), push its serialized form into the parent's query.
-fn uspSyncToUrl(self: *Interpreter, this: Value) EvalError!void {
-    if (!this.isObject()) return;
-    const urlv = this.asObj().getOwn("\x00Uspurl") orelse return;
-    if (!urlv.isObject()) return;
-    var p = urlLoad(urlv.asObj());
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const s = try uspToStringIn(self, scratch.allocator(), this);
-    p.query = if (s.len == 0) null else s;
-    try urlStore(self, urlv.asObj(), p);
-}
-/// Rebuild the pairs array applying set/delete semantics.
-fn uspRebuild(self: *Interpreter, this: Value, name: []const u8, set_value: ?[]const u8, del_value: ?[]const u8) EvalError!void {
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const tmp = scratch.allocator();
-    const old = try uspPairs(self, this);
-    const fresh = (try self.newArray()).asObj();
-    var placed = false;
-    for (try old.internalElementsSnapshot(tmp)) |pair| {
-        const kv = try uspPairKVIn(tmp, pair);
-        if (std.mem.eql(u8, kv.k, name)) {
-            if (set_value) |sv| {
-                if (!placed) {
-                    try uspPush(self, fresh, name, sv);
-                    placed = true;
-                }
-                continue; // drop other matches
+
+const UspMethod = enum { append, delete, get, getAll, has, set };
+fn uspMethod(comptime method: UspMethod) value.NativeFn {
+    return struct {
+        fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+            const self: *Interpreter = @ptrCast(@alignCast(ctx));
+            _ = try uspPairs(self, this, @tagName(method));
+            var scratch = self.stringScratch();
+            defer scratch.deinit();
+            const tmp = scratch.allocator();
+            const wanted = try uspArguments(self, tmp, args, if (method == .append or method == .set) 2 else 1);
+            // Converting the arguments may have changed the pairs.
+            const pairs = uspPairsOf(this).?;
+            if (method == .append) {
+                try uspPush(self, pairs, wanted.name, wanted.value.?);
+                try uspChanged(self, this);
+                return Value.undef();
             }
-            if (del_value) |dv| {
-                if (std.mem.eql(u8, kv.v, dv)) continue; // drop this match
-            } else continue; // delete all matches
+            const list = (try self.newArray()).asObj();
+            var found = false;
+            for (try pairs.internalElementsSnapshot(tmp)) |pair| {
+                const kv = try uspPairKVIn(tmp, pair);
+                const matches = std.mem.eql(u8, kv.k, wanted.name) and
+                    (method == .set or method == .get or method == .getAll or wanted.value == null or std.mem.eql(u8, kv.v, wanted.value.?));
+                switch (method) {
+                    .append => unreachable,
+                    .get => if (matches) return Value.strAlloc(self.arena, kv.v),
+                    .getAll => if (matches) try list.appendElement(self.arena, try Value.strAlloc(self.arena, kv.v)),
+                    .has => if (matches) return Value.boolVal(true),
+                    .delete => if (!matches) try list.appendElement(self.arena, pair),
+                    .set => if (!matches) {
+                        try list.appendElement(self.arena, pair);
+                    } else if (!found) {
+                        try uspPush(self, list, wanted.name, wanted.value.?);
+                    },
+                }
+                found = found or matches;
+            }
+            switch (method) {
+                .append => unreachable,
+                .get => return Value.nul(),
+                .getAll => return Value.obj(list),
+                .has => return Value.boolVal(false),
+                .delete => {},
+                .set => if (!found) try uspPush(self, list, wanted.name, wanted.value.?),
+            }
+            try this.asObj().setOwn(self.arena, self.root_shape, "\x00usp", Value.obj(list));
+            try uspChanged(self, this);
+            return Value.undef();
         }
-        try fresh.appendElement(self.arena, pair);
-    }
-    if (set_value != null and !placed) try uspPush(self, fresh, name, set_value.?);
-    try this.asObj().setOwn(self.arena, self.root_shape, "\x00usp", Value.obj(fresh));
-    try uspSyncToUrl(self, this);
+    }.call;
 }
-fn uspSetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const tmp = scratch.allocator();
-    var usp_roots_buf = [_]Value{ Value.undef(), Value.undef() };
-    var usp_roots = OperandRoots{ .values = &usp_roots_buf, .previous = self.gc_operand_roots };
-    self.gc_operand_roots = &usp_roots;
-    defer self.gc_operand_roots = usp_roots.previous;
-    const name = try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), &usp_roots_buf[0]));
-    const val = try self.toStringWtf8RootedIn(tmp, if (args.len > 1) args[1] else Value.undef(), &usp_roots_buf[1]);
-    try uspRebuild(self, this, name, val, null);
-    return Value.undef();
-}
-fn uspDeleteFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const tmp = scratch.allocator();
-    var usp_roots_buf = [_]Value{ Value.undef(), Value.undef() };
-    var usp_roots = OperandRoots{ .values = &usp_roots_buf, .previous = self.gc_operand_roots };
-    self.gc_operand_roots = &usp_roots;
-    defer self.gc_operand_roots = usp_roots.previous;
-    const name = try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), &usp_roots_buf[0]));
-    const dv: ?[]const u8 = if (args.len > 1 and !args[1].isUndefined()) try self.toStringWtf8RootedIn(tmp, args[1], &usp_roots_buf[1]) else null;
-    try uspRebuild(self, this, name, null, dv);
-    return Value.undef();
-}
+
+/// `sort`: stable, by the UTF-16 code units of the names.
 fn uspSortFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    const pairs = try uspPairs(self, this, "sort");
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const tmp = scratch.allocator();
-    const pairs = try uspPairs(self, this);
-    const items = try pairs.internalElementsSnapshot(tmp);
-    // Precompute each pair's WTF-8 key so the comparator stays allocation-free
-    // and total (`asWtf8` can allocate under the flat-string model), and the
-    // per-comparison decode collapses to a single pass.
-    const Keyed = struct { key: []const u8, pair: Value };
-    const keyed = try tmp.alloc(Keyed, items.len);
-    for (items, 0..) |p, i| keyed[i] = .{ .key = (try uspPairKVIn(tmp, p)).k, .pair = p };
-    // Stable sort by key (code-unit order — the keys are already UTF-8/code-point
-    // ordered for the common ASCII case).
-    std.mem.sort(Keyed, keyed, {}, struct {
-        fn lt(_: void, x: Keyed, y: Keyed) bool {
-            return std.mem.order(u8, x.key, y.key) == .lt;
+    const Keyed = struct {
+        key: []const u8,
+        pair: Value,
+
+        fn lessThan(_: void, a: @This(), b: @This()) bool {
+            const end = @min(a.key.len, b.key.len);
+            const at = std.mem.indexOfDiff(u8, a.key[0..end], b.key[0..end]) orelse return a.key.len < b.key.len;
+            const x = a.key[at];
+            const y = b.key[at];
+            // Only a surrogate pair (F0..F4) and U+E000..U+FFFF (EE, EF) are in
+            // another order as bytes than as code units.
+            if (x >= 0xF0 and (y == 0xEE or y == 0xEF)) return true;
+            if (y >= 0xF0 and (x == 0xEE or x == 0xEF)) return false;
+            return x < y;
         }
-    }.lt);
-    const fresh = (try self.newArray()).asObj();
-    for (keyed) |k| try fresh.appendElement(self.arena, k.pair);
-    try this.asObj().setOwn(self.arena, self.root_shape, "\x00usp", Value.obj(fresh));
-    try uspSyncToUrl(self, this);
+    };
+    const items = try pairs.internalElementsSnapshot(tmp);
+    const keyed = try tmp.alloc(Keyed, items.len);
+    for (items, keyed) |pair, *entry| entry.* = .{ .key = (try uspPairKVIn(tmp, pair)).k, .pair = pair };
+    std.mem.sort(Keyed, keyed, {}, Keyed.lessThan);
+    const sorted = (try self.newArray()).asObj();
+    for (keyed) |entry| try sorted.appendElement(self.arena, entry.pair);
+    try this.asObj().setOwn(self.arena, self.root_shape, "\x00usp", Value.obj(sorted));
+    try uspChanged(self, this);
     return Value.undef();
 }
+
 fn uspToStringFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    _ = try uspPairs(self, this, "toString");
     var scratch = self.stringScratch();
     defer scratch.deinit();
-    return try Value.strAlloc(self.arena, try uspToStringIn(self, scratch.allocator(), this));
+    return Value.strAlloc(self.arena, try uspSerializeIn(scratch.allocator(), this.asObj()));
 }
+
+/// Bun's `toJSON`: an object of the names, with an array for a repeated one.
+fn uspToJsonFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+    _ = args;
+    const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    const pairs = try uspPairs(self, this, "toJSON");
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    const result = (try self.newObject()).asObj();
+    for (try pairs.internalElementsSnapshot(tmp)) |pair| {
+        const name = try tmp.dupe(u8, try self.keyOf(pair.asObj().elementAt(0) orelse continue));
+        const text = pair.asObj().elementAt(1) orelse continue;
+        const seen = result.getOwn(name) orelse {
+            try result.setOwn(self.arena, self.root_shape, name, text);
+            continue;
+        };
+        if (seen.isObject()) {
+            try seen.asObj().appendElement(self.arena, text);
+        } else {
+            const list = (try self.newArray()).asObj();
+            try list.appendElement(self.arena, seen);
+            try list.appendElement(self.arena, text);
+            try result.setOwn(self.arena, self.root_shape, name, Value.obj(list));
+        }
+    }
+    return Value.obj(result);
+}
+
+/// The getters `size` and, in Bun, `length`.
 fn uspSizeGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    return Value.num(@floatFromInt((try uspPairs(self, this)).elementsLen()));
+    const pairs = uspPairsOf(this) orelse return self.throwError("TypeError", "Type error");
+    return Value.num(@floatFromInt(pairs.elementsLen()));
 }
+
+/// The pair at `index` as strings of its own, or null past the end.
+fn uspPairAt(this: Value, index: usize) ?struct { name: Value, value: Value } {
+    const pairs = uspPairsOf(this) orelse return null;
+    if (index >= pairs.elementsLen()) return null;
+    const pair = pairs.elementAt(index) orelse return null;
+    return .{ .name = pair.asObj().elementAt(0) orelse Value.str(""), .value = pair.asObj().elementAt(1) orelse Value.str("") };
+}
+
 fn uspForEachFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const cb = if (args.len > 0) args[0] else Value.undef();
-    if (!cb.isObject() or !cb.asObj().isCallableObject()) return self.throwError("TypeError", "URLSearchParams.forEach callback is not a function");
+    _ = try uspPairs(self, this, "forEach");
+    try requireArguments(self, args, 1);
+    const callback = args[0];
+    if (!callback.isObject() or !callback.asObj().isCallableObject())
+        return throwCoded(self, "TypeError", "ERR_INVALID_ARG_TYPE", "Cannot call callback on a non-function", false);
     const this_arg = if (args.len > 1) args[1] else Value.undef();
     const root_mark = self.gc_temp_roots.items.len;
     defer self.restoreTempRoots(root_mark);
     const this_root = try self.pushTempRoot(this);
-    const cb_root = try self.pushTempRoot(cb);
-    const targ_root = try self.pushTempRoot(this_arg);
-    const tmp = gc_mod.temporaryAllocator(self.arena);
-    const snapshot = try (try uspPairs(self, this)).internalElementsSnapshot(tmp);
-    defer tmp.free(snapshot);
-    const snap_root = try self.pushTempRootSlice(snapshot);
-    for (snapshot, 0..) |snap_item, idx| {
-        var scratch = self.stringScratch();
-        defer scratch.deinit();
-        const kv = try uspPairKVIn(scratch.allocator(), self.tempRoot(snap_root + idx, snap_item));
-        const val_s = try Value.strAlloc(self.arena, kv.v);
-        const key_s = try Value.strAlloc(self.arena, kv.k);
+    const callback_root = try self.pushTempRoot(callback);
+    const arg_root = try self.pushTempRoot(this_arg);
+    // Pairs that the callback adds are visited too.
+    var index: usize = 0;
+    while (uspPairAt(self.tempRoot(this_root, this), index)) |pair| : (index += 1) {
         _ = try self.callValueWithThis(
-            self.tempRoot(cb_root, cb),
-            &.{ val_s, key_s, self.tempRoot(this_root, this) },
-            self.tempRoot(targ_root, this_arg),
+            self.tempRoot(callback_root, callback),
+            &.{ pair.value, pair.name, self.tempRoot(this_root, this) },
+            self.tempRoot(arg_root, this_arg),
         );
     }
     return Value.undef();
 }
-/// entries/keys/values/@@iterator all return a fresh Array's iterator over a
-/// snapshot of the current pairs.
-fn uspIterFn(comptime which: enum { entries, keys, values }) value.NativeFn {
+
+const UspIteration = enum { entries, keys, values };
+/// The iterators look at the pairs as they are at each step.
+fn uspIterFn(comptime which: UspIteration) value.NativeFn {
     return struct {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             _ = args;
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
-            var scratch = self.stringScratch();
-            defer scratch.deinit();
-            const tmp = scratch.allocator();
-            const snap = (try self.newArray()).asObj();
-            for (try (try uspPairs(self, this)).internalElementsSnapshot(tmp)) |pair| {
-                const kv = try uspPairKVIn(tmp, pair);
-                switch (which) {
-                    .keys => try snap.appendElement(self.arena, try Value.strAlloc(self.arena, kv.k)),
-                    .values => try snap.appendElement(self.arena, try Value.strAlloc(self.arena, kv.v)),
-                    .entries => {
-                        const e = (try self.newArray()).asObj();
-                        try e.appendElement(self.arena, try Value.strAlloc(self.arena, kv.k));
-                        try e.appendElement(self.arena, try Value.strAlloc(self.arena, kv.v));
-                        try snap.appendElement(self.arena, Value.obj(e));
-                    },
-                }
-            }
-            return try self.makeCursorIterator(Value.obj(snap));
+            _ = try uspPairs(self, this, @tagName(which));
+            const iterator = try gc_mod.allocObj(self.arena);
+            iterator.* = .{};
+            setIntrinsicProto(self, iterator, "\x00UspIterProto");
+            try iterator.setOwn(self.arena, self.root_shape, "\x00UiTarget", this);
+            try iterator.setOwn(self.arena, self.root_shape, "\x00UiIndex", Value.num(0));
+            try iterator.setOwn(self.arena, self.root_shape, "\x00UiKind", Value.num(@floatFromInt(@backingInt(which))));
+            return Value.obj(iterator);
         }
     }.call;
+}
+
+fn uspIterNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+    _ = args;
+    const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    const iterator = if (this.isObject()) this.asObj() else null;
+    const kind = if (iterator) |o| o.getOwn("\x00UiKind") else null;
+    if (kind == null) return throwCoded(self, "TypeError", "ERR_INVALID_THIS", "Cannot call next() on a non-Iterator object", false);
+    const target = iterator.?.getOwn("\x00UiTarget") orelse Value.undef();
+    const index = (iterator.?.getOwn("\x00UiIndex") orelse Value.num(0)).asNum();
+    const pair = uspPairAt(target, @intFromFloat(index)) orelse {
+        // An iterator that has ended stays so, and lets go of its target.
+        try iterator.?.setOwn(self.arena, self.root_shape, "\x00UiTarget", Value.undef());
+        return self.iterResultObj(Value.undef(), true);
+    };
+    try iterator.?.setOwn(self.arena, self.root_shape, "\x00UiIndex", Value.num(index + 1));
+    const which: UspIteration = @fromBackingInt(@intCast(@as(u8, @intFromFloat(kind.?.asNum()))));
+    switch (which) {
+        .keys => return self.iterResultObj(pair.name, false),
+        .values => return self.iterResultObj(pair.value, false),
+        .entries => {
+            const entry = try self.newArray();
+            try entry.asObj().appendElement(self.arena, pair.name);
+            try entry.asObj().appendElement(self.arena, pair.value);
+            return self.iterResultObj(entry, false);
+        },
+    }
 }
 fn installURLSearchParams(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalError!void {
     const a = env.arena;
@@ -59869,21 +59245,22 @@ fn installURLSearchParams(env: *Environment, rs: *Shape, object_proto: *value.Ob
     };
     const proto = try gc_mod.allocObj(a);
     proto.* = .{ .proto = object_proto };
-    try setNative(a, rs, proto, "get", 1, uspGetFn);
-    try setNative(a, rs, proto, "getAll", 1, uspGetAllFn);
-    try setNative(a, rs, proto, "has", 1, uspHasFn);
-    try setNative(a, rs, proto, "set", 2, uspSetFn);
-    try setNative(a, rs, proto, "append", 2, uspAppendFn);
-    try setNative(a, rs, proto, "delete", 1, uspDeleteFn);
-    try setNative(a, rs, proto, "sort", 0, uspSortFn);
-    try setNative(a, rs, proto, "forEach", 1, uspForEachFn);
-    try setNative(a, rs, proto, "toString", 0, uspToStringFn);
-    try setNative(a, rs, proto, "entries", 0, uspIterFn(.entries));
-    try setNative(a, rs, proto, "keys", 0, uspIterFn(.keys));
-    try setNative(a, rs, proto, "values", 0, uspIterFn(.values));
+    inline for (.{ .{ .append, 2 }, .{ .delete, 1 }, .{ .get, 1 }, .{ .getAll, 1 }, .{ .has, 1 }, .{ .set, 2 } }) |method|
+        try setWebMethod(a, rs, proto, @tagName(method[0]), method[1], uspMethod(method[0]));
+    try setWebMethod(a, rs, proto, "sort", 0, uspSortFn);
+    inline for (.{ UspIteration.entries, UspIteration.keys, UspIteration.values }) |which|
+        try setWebMethod(a, rs, proto, @tagName(which), 0, uspIterFn(which));
+    try setWebMethod(a, rs, proto, "forEach", 1, uspForEachFn);
+    try setWebMethod(a, rs, proto, "toString", 0, uspToStringFn);
+    try setWebMethod(a, rs, proto, "toJSON", 0, uspToJsonFn);
     try setNativeGetter(a, rs, proto, "size", uspSizeGet);
     try proto.setAttr(a, "size", .{ .enumerable = true, .configurable = true });
-    if (sym.key(env, "iterator")) |k| try setNative(a, rs, proto, k, 0, uspIterFn(.entries));
+    try setNativeGetter(a, rs, proto, "length", uspSizeGet);
+    if (sym.key(env, "iterator")) |k| {
+        // The same function as `entries`.
+        try proto.setOwn(a, rs, k, proto.getOwn("entries").?);
+        try proto.setAttr(a, k, .{ .writable = true, .enumerable = false, .configurable = true });
+    }
     if (sym.key(env, "toStringTag")) |k| {
         try proto.setOwn(a, rs, k, Value.str("URLSearchParams"));
         try proto.setAttr(a, k, .{ .writable = false, .enumerable = false, .configurable = true });
@@ -59894,7 +59271,17 @@ fn installURLSearchParams(env: *Environment, rs: *Shape, object_proto: *value.Ob
     try ctor.setOwn(a, rs, "prototype", Value.obj(proto));
     try ctor.setAttr(a, "prototype", .{ .writable = false, .enumerable = false, .configurable = false });
     try setConstructor(a, rs, proto, ctor);
+    try env.put("\x00URLSearchParamsProto", Value.obj(proto));
     try env.put("URLSearchParams", Value.obj(ctor));
+
+    const iterator_proto = try gc_mod.allocObj(a);
+    iterator_proto.* = .{ .proto = env.get("\x00IterProto").?.asObj() };
+    try setWebMethod(a, rs, iterator_proto, "next", 0, uspIterNextFn);
+    if (sym.key(env, "toStringTag")) |k| {
+        try iterator_proto.setOwn(a, rs, k, Value.str("URLSearchParams Iterator"));
+        try iterator_proto.setAttr(a, k, .{ .writable = false, .enumerable = false, .configurable = true });
+    }
+    try env.put("\x00UspIterProto", Value.obj(iterator_proto));
 }
 
 // ===== Headers (Fetch) ===============================================
@@ -60173,7 +59560,7 @@ fn headersConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'Headers': Please use the 'new' operator");
     const created = try fetchHeadersCreateEmpty(self);
     if (args.len > 0 and !args[0].isUndefined() and !args[0].isNull()) try fetchHeadersFill(self, created, args[0]);
-    return created;
+    return forNewTarget(self, created);
 }
 fn installHeaders(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalError!void {
     const a = env.arena;
@@ -60451,7 +59838,7 @@ fn fdConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     // A form argument (HTMLFormElement) is the only accepted init; there is no
     // DOM here, so a supplied non-undefined argument is a conversion failure.
     if (args.len > 0 and !args[0].isUndefined()) return self.throwError("TypeError", "Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.");
-    return Value.obj((try fdAllocate(self)).obj);
+    return forNewTarget(self, Value.obj((try fdAllocate(self)).obj));
 }
 
 pub const FormDataEntry = struct {
@@ -60726,7 +60113,7 @@ fn blobConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
             ty = try blobNormalizeTypeIn(tmp, try self.toStringWtf8RootedIn(tmp, tv, ty_root.slot(0)));
         }
     }
-    return Value.obj(try blobMake(self, "Blob", bytes, ty));
+    return forNewTarget(self, Value.obj(try blobMake(self, "Blob", bytes, ty)));
 }
 fn blobSizeGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
@@ -60836,7 +60223,7 @@ fn fileConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     const obj = try blobMake(self, "File", bytes, ty);
     try obj.setOwn(self.arena, self.root_shape, "\x00filename", try Value.strAlloc(self.arena, name));
     try obj.setOwn(self.arena, self.root_shape, "\x00filemod", Value.num(last_mod));
-    return Value.obj(obj);
+    return forNewTarget(self, Value.obj(obj));
 }
 fn fileNameGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
@@ -61605,7 +60992,7 @@ fn rsConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
             const reason = self.exception;
             self.exception = Value.undef();
             try rsError(self, stream, reason);
-            return Value.obj(stream);
+            return forNewTarget(self, Value.obj(stream));
         }
         return err;
     } else Value.undef();
@@ -61613,7 +61000,7 @@ fn rsConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     const on_fulfilled = try rsNativeHandler(self, rsStartFulfilledFn, "ReadableStream start fulfilled");
     const on_rejected = try rsNativeHandler(self, rsStartRejectedFn, "ReadableStream start rejected");
     try promise.performThenDetached(self, promise.promiseOf(wrapped).?, on_fulfilled, on_rejected, Value.obj(stream));
-    return Value.obj(stream);
+    return forNewTarget(self, Value.obj(stream));
 }
 
 fn rsReaderConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -62079,7 +61466,7 @@ fn fetchExtractBody(self: *Interpreter, allocator: std.mem.Allocator, body_v: Va
         return .{ .bytes = blobBytesOf(body_v.asObj()), .ctype = ct };
     }
     if (body_v.isObject() and body_v.asObj().getOwn("\x00usp") != null) {
-        return .{ .bytes = try uspToStringIn(self, allocator, body_v), .ctype = "application/x-www-form-urlencoded;charset=UTF-8" };
+        return .{ .bytes = try urlSearchParamsSerializeIn(self, allocator, body_v), .ctype = "application/x-www-form-urlencoded;charset=UTF-8" };
     }
     if (bufferSourceBytes(body_v)) |b| return .{ .bytes = b, .ctype = null };
     return .{ .bytes = try wtf8ToUtf8Bytes(allocator, try self.toStringWtf8RootedIn(allocator, body_v, text_slot)), .ctype = "text/plain;charset=UTF-8" };
@@ -62289,7 +61676,7 @@ fn responseConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     if ((be.bytes != null or be.stream != null) and (st == 204 or st == 205 or st == 304))
         return self.throwError("TypeError", "Response with null body status cannot have body");
     try responseApplyBodyCT(self, headers, be);
-    return Value.obj(try responseMake(self, st, status_text, headers, be, "default", "", false));
+    return forNewTarget(self, Value.obj(try responseMake(self, st, status_text, headers, be, "default", "", false)));
 }
 fn responseStatusGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
@@ -62402,7 +61789,7 @@ fn responseRedirectStaticFn(ctx: *anyopaque, this: Value, args: []const Value) v
     defer url_raw_root.leave(self);
     const url_raw = try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), url_raw_root.slot(0));
     const parsed = (try urlParse(tmp, url_raw, null)) orelse return self.throwError("TypeError", "Failed to execute 'redirect' on 'Response': Invalid URL");
-    const url = try urlSerialize(tmp, parsed, false);
+    const url = parsed.href;
     var status: u32 = 302;
     if (args.len > 1 and !args[1].isUndefined()) status = @intFromFloat(try self.toNumberV(args[1]));
     if (status != 301 and status != 302 and status != 303 and status != 307 and status != 308)
@@ -62451,18 +61838,18 @@ fn requestParseReferrerIn(self: *Interpreter, allocator: std.mem.Allocator, inpu
     // referrers therefore fail closed; embedders must supply an absolute URL.
     const parsed = (try urlParse(allocator, input, null)) orelse
         return self.throwError("TypeError", "Invalid Request referrer URL");
-    if (std.mem.eql(u8, parsed.scheme, "about") and std.mem.eql(u8, parsed.path, "client"))
+    if (std.mem.eql(u8, parsed.scheme(), "about") and std.mem.eql(u8, parsed.path(), "client"))
         return "about:client";
     // A standalone realm has no ambient browsing-context origin. Bind its
     // synthetic Fetch settings to the Request URL's tuple origin and fail
     // closed for opaque or cross-origin referrers.
     const target = (try urlParse(allocator, request_url, null)) orelse return "about:client";
-    const referrer_origin = try urlOrigin(allocator, parsed);
-    const target_origin = try urlOrigin(allocator, target);
+    const referrer_origin = try parsed.origin(allocator);
+    const target_origin = try target.origin(allocator);
     if (std.mem.eql(u8, referrer_origin, "null") or
         std.mem.eql(u8, target_origin, "null") or
         !std.mem.eql(u8, referrer_origin, target_origin)) return "about:client";
-    return urlSerialize(allocator, parsed, false);
+    return parsed.href;
 }
 fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
@@ -62634,7 +62021,7 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
     if (input_url) |raw| {
         const parsed = (try urlParse(tmp, raw, null)) orelse
             return self.throwError("TypeError", "Failed to construct 'Request': Invalid URL");
-        url = try urlSerialize(tmp, parsed, false);
+        url = parsed.href;
     }
     if (window_present and !window_value.isNull())
         return self.throwError("TypeError", "RequestInit window must be null");
@@ -62712,7 +62099,7 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
     try obj.setOwn(self.arena, rs, "\x00QreferrerPolicy", try Value.strAlloc(self.arena, referrer_policy));
     try obj.setOwn(self.arena, rs, "\x00Qpriority", try Value.strAlloc(self.arena, priority));
     try obj.setOwn(self.arena, rs, "\x00Qsignal", Value.obj(signal));
-    return Value.obj(obj);
+    return forNewTarget(self, Value.obj(obj));
 }
 fn requestSlotGetter(comptime slot: []const u8) value.NativeFn {
     return struct {

@@ -607,6 +607,8 @@ pub fn domainToAscii(arena: std.mem.Allocator, input: []const u8) !?[]const u8 {
             }
             continue;
         }
+        // An `xn--` label is Punycode, which is ASCII.
+        if (std.mem.startsWith(u8, label, "xn--")) return null;
         var cps: std.ArrayListUnmanaged(u21) = .empty;
         var j: usize = 0;
         while (j < label.len) {

@@ -14557,6 +14557,103 @@ test "internal iterator factories bypass Array @@iterator dispatch" {
     )).asBool());
 }
 
+test "URL objects report errors, and keep searchParams in step, as Bun's do" {
+    var ctx = try Context.createWith(std.testing.allocator, .{ .enable_gc = true });
+    defer ctx.destroy();
+    const verdict = try ctx.evaluate(
+        \\var out = [];
+        \\function thrown(f) { try { f(); return "none"; } catch (e) { return [e.name, e.code, e.message, JSON.stringify(e)].join("|"); } }
+        \\out.push(thrown(() => new URL("x", "y")));
+        \\out.push(thrown(() => new URL()));
+        \\out.push(thrown(() => URL("http://a")));
+        \\out.push(thrown(() => { new URL("http://a").href = "nope"; }));
+        \\out.push(thrown(() => URL.prototype.toString.call({})));
+        \\out.push(String(URL.parse("nope")), URL.parse("/b", "http://a").href, URL.canParse("a:b"));
+        \\var url = new URL("http://a/?x=1&y=2#h"), params = url.searchParams;
+        \\params.append("z", "a b"); out.push(url.href, url.search);
+        \\url.search = "?q=1"; out.push(params.get("q"), params === url.searchParams, params.size);
+        \\params.delete("q"); out.push(url.href);
+        \\url.href = "ftp://b/c?d"; out.push(params.toString(), url.origin);
+        \\class Sub extends URL { get own() { return this.host; } }
+        \\out.push(new Sub("http://sub/").own, new Sub("http://sub/") instanceof Sub);
+        \\out.join("\n");
+    );
+    try std.testing.expectEqualStrings(
+        \\TypeError|ERR_INVALID_URL|Invalid URL|{"code":"ERR_INVALID_URL","input":"x","base":"y"}
+        \\TypeError|ERR_MISSING_ARGS|Not enough arguments|{"code":"ERR_MISSING_ARGS"}
+        \\TypeError|ERR_ILLEGAL_CONSTRUCTOR|Use `new URL(...)` instead of `URL(...)`|{}
+        \\TypeError|ERR_INVALID_URL|Invalid URL|{"code":"ERR_INVALID_URL","input":"nope"}
+        \\TypeError|ERR_INVALID_THIS|Can only call URL.toString on instances of URL|{}
+        \\null
+        \\http://a/b
+        \\true
+        \\http://a/?x=1&y=2&z=a+b#h
+        \\?x=1&y=2&z=a+b
+        \\1
+        \\true
+        \\1
+        \\http://a/#h
+        \\d=
+        \\ftp://b
+        \\sub
+        \\true
+    , verdict.asStr());
+}
+
+test "URLSearchParams iterates live, sorts by code units and has a toJSON" {
+    var ctx = try Context.createWith(std.testing.allocator, .{ .enable_gc = true });
+    defer ctx.destroy();
+    const verdict = try ctx.evaluate(
+        \\var out = [], p = new URLSearchParams("a=1&b=2");
+        \\for (const [k] of p) { out.push(k); if (k === "a") p.append("c", "3"); }
+        \\p.forEach((v, k, self) => { out.push(v + k + (self === p)); if (k === "b") p.delete("c"); });
+        \\var it = p.keys(); out.push(Object.prototype.toString.call(it), typeof it.map, it.next().value, it.next().value, it.next().done);
+        \\out.push(p[Symbol.iterator] === p.entries, p.length);
+        \\p = new URLSearchParams("\uFFFD=1&\u{1F600}=2&a=3&a=1&__proto__=x"); p.sort();
+        \\out.push([...p.values()].join(), JSON.stringify(p), p.has("a", "1"), p.has("a", "9"));
+        \\function thrown(f) { try { f(); return "none"; } catch (e) { return [e.name, e.code, e.message].join("|"); } }
+        \\out.push(thrown(() => p.get()), thrown(() => p.set("a")), thrown(() => p.forEach(1)), thrown(() => p.get.call({}, "a")));
+        \\out.push(thrown(() => new URLSearchParams([["a"]])), thrown(() => new URLSearchParams([1])));
+        \\out.join("\n");
+    );
+    try std.testing.expectEqualStrings(
+        \\a
+        \\b
+        \\c
+        \\1atrue
+        \\2btrue
+        \\[object URLSearchParams Iterator]
+        \\function
+        \\a
+        \\b
+        \\true
+        \\true
+        \\2
+        \\x,3,1,2,1
+        \\{"__proto__":"x","a":["3","1"],"😀":"2","�":"1"}
+        \\true
+        \\false
+        \\TypeError|ERR_MISSING_ARGS|Not enough arguments
+        \\TypeError|ERR_MISSING_ARGS|Not enough arguments
+        \\TypeError|ERR_INVALID_ARG_TYPE|Cannot call callback on a non-function
+        \\TypeError|ERR_INVALID_THIS|Can only call URLSearchParams.get on instances of URLSearchParams
+        \\TypeError||Type error
+        \\TypeError|ERR_INVALID_ARG_TYPE|Value is not a sequence
+    , verdict.asStr());
+}
+
+test "web platform classes can be subclassed" {
+    var ctx = try Context.createWith(std.testing.allocator, .{ .enable_gc = true });
+    defer ctx.destroy();
+    const verdict = try ctx.evaluate(
+        \\[[URL, "http://a"], [URLSearchParams], [Headers], [FormData], [Blob], [File, [], "f"], [Request, "http://a"], [Response],
+        \\ [Event, "e"], [CustomEvent, "e"], [EventTarget], [AbortController], [TextEncoder], [TextDecoder], [ReadableStream, {}]]
+        \\  .filter(([Base, ...args]) => { class Sub extends Base { extra() {} } const s = new Sub(...args); return !(s instanceof Sub && s instanceof Base && s.extra); })
+        \\  .map(([Base]) => Base.name).join();
+    );
+    try std.testing.expectEqualStrings("", verdict.asStr());
+}
+
 test "URLSearchParams constructor copies URLSearchParams and generic iterables" {
     try std.testing.expect((try evalIn(
         \\var src = new URLSearchParams("grant_type=authorization_code&a=1&a=2");

@@ -14076,19 +14076,17 @@ fn privateUrlAppend(parts: *std.ArrayListUnmanaged(u8), arena: std.mem.Allocator
 /// returned record owns its bytes; `URL__deinit` frees it.
 fn privateUrlCreateFromWTF8(arena: std.mem.Allocator, input_bytes: []const u8) ?*PrivateUrl {
     const parts = (interp.urlParse(arena, input_bytes, null) catch return null) orelse return null;
-    if (parts.scheme.len == 0) return null; // WTF validity: absolute URL needs a scheme
-    const href = interp.urlSerialize(arena, parts, false) catch return null;
 
     var concat: std.ArrayListUnmanaged(u8) = .empty;
-    const href_s = privateUrlAppend(&concat, arena, href) catch return null;
-    const scheme_s = privateUrlAppend(&concat, arena, parts.scheme) catch return null;
-    const username_s = privateUrlAppend(&concat, arena, parts.username) catch return null;
-    const password_s = privateUrlAppend(&concat, arena, parts.password) catch return null;
-    const host_s = privateUrlAppend(&concat, arena, parts.host orelse "") catch return null;
-    const port_s = privateUrlAppend(&concat, arena, parts.port) catch return null;
-    const path_s = privateUrlAppend(&concat, arena, parts.path) catch return null;
-    const query_s = privateUrlAppend(&concat, arena, parts.query orelse "") catch return null;
-    const fragment_s = privateUrlAppend(&concat, arena, parts.fragment orelse "") catch return null;
+    const href_s = privateUrlAppend(&concat, arena, parts.href) catch return null;
+    const scheme_s = privateUrlAppend(&concat, arena, parts.scheme()) catch return null;
+    const username_s = privateUrlAppend(&concat, arena, parts.username()) catch return null;
+    const password_s = privateUrlAppend(&concat, arena, parts.password()) catch return null;
+    const host_s = privateUrlAppend(&concat, arena, parts.host()) catch return null;
+    const port_s = privateUrlAppend(&concat, arena, parts.port()) catch return null;
+    const path_s = privateUrlAppend(&concat, arena, parts.path()) catch return null;
+    const query_s = privateUrlAppend(&concat, arena, parts.query() orelse "") catch return null;
+    const fragment_s = privateUrlAppend(&concat, arena, parts.fragment() orelse "") catch return null;
 
     const backing = private_string_allocator.dupe(u8, concat.items) catch return null;
     const url = private_string_allocator.create(PrivateUrl) catch {
@@ -14096,9 +14094,9 @@ fn privateUrlCreateFromWTF8(arena: std.mem.Allocator, input_bytes: []const u8) ?
         return null;
     };
     var flags: u8 = 0;
-    if (parts.host != null) flags |= private_url_flag_host;
-    if (parts.query != null) flags |= private_url_flag_query;
-    if (parts.fragment != null) flags |= private_url_flag_fragment;
+    if (parts.hasAuthority()) flags |= private_url_flag_host;
+    if (parts.query() != null) flags |= private_url_flag_query;
+    if (parts.fragment() != null) flags |= private_url_flag_fragment;
     if (parts.opaque_path) flags |= private_url_flag_opaque_path;
     url.* = .{
         .magic = private_url_magic,
@@ -14120,10 +14118,9 @@ fn privateUrlCreateFromWTF8(arena: std.mem.Allocator, input_bytes: []const u8) ?
 
 /// Shared `WTF::URL(base, relative).string()` serialization: parse with an
 /// optional already-parsed base and return the full href, null when invalid.
-fn privateUrlHrefWTF8(arena: std.mem.Allocator, input_bytes: []const u8, base: ?interp.UrlParts) ?[]const u8 {
+fn privateUrlHrefWTF8(arena: std.mem.Allocator, input_bytes: []const u8, base: ?interp.Url) ?[]const u8 {
     const parts = (interp.urlParse(arena, input_bytes, base) catch return null) orelse return null;
-    if (parts.scheme.len == 0) return null;
-    return interp.urlSerialize(arena, parts, false) catch return null;
+    return parts.href;
 }
 
 /// `WTF::URL(str)` + `new WTF::URL` (BunString.cpp:677): parse through the
@@ -14334,7 +14331,6 @@ export fn URL__getHrefJoin(base: ?*const PrivateBunString, relative: ?*const Pri
     const base_bytes = privateBunStringWTF8Alloc(arena, base_string) catch return PrivateBunString.dead();
     const relative_bytes = privateBunStringWTF8Alloc(arena, relative_string) catch return PrivateBunString.dead();
     const base_parts = (interp.urlParse(arena, base_bytes, null) catch return PrivateBunString.dead()) orelse return PrivateBunString.dead();
-    if (base_parts.scheme.len == 0) return PrivateBunString.dead();
     const href = privateUrlHrefWTF8(arena, relative_bytes, base_parts) orelse return PrivateBunString.dead();
     return privateUrlOwnedString(href);
 }
@@ -14371,8 +14367,7 @@ export fn URL__pathFromFileURL(input: ?*const PrivateBunString) callconv(.c) Pri
     const arena = arena_state.allocator();
     const input_bytes = privateBunStringWTF8Alloc(arena, string) catch return PrivateBunString.dead();
     const parts = (interp.urlParse(arena, input_bytes, null) catch return PrivateBunString.dead()) orelse return PrivateBunString.dead();
-    if (parts.scheme.len == 0) return PrivateBunString.dead();
-    const decoded = interp.urlPercentDecode(arena, parts.path) catch return PrivateBunString.dead();
+    const decoded = interp.urlPercentDecode(arena, parts.path()) catch return PrivateBunString.dead();
     return privateUrlOwnedString(decoded);
 }
 
@@ -14388,34 +14383,14 @@ export fn URL__originLength(latin1_slice: ?[*]const u8, len: usize) callconv(.c)
     const arena = arena_state.allocator();
     const input_bytes = privateLatin1ToWTF8(arena, slice[0..len]) catch return 0;
     const parts = (interp.urlParse(arena, input_bytes, null) catch return 0) orelse return 0;
-    if (parts.scheme.len == 0) return 0;
-    // Mirror urlSerialize's prefix emission exactly: `scheme:` plus, when a
-    // host component is present, `//` + userinfo (`user[:pw]@`, only when
-    // non-empty) + host + (`:port` when set); the `/.` sentinel precedes a
-    // non-opaque path that begins with `//`.
-    var start: usize = parts.scheme.len + 1;
-    if (parts.host) |host| {
-        start += 2 + host.len;
-        if (parts.username.len > 0 or parts.password.len > 0)
-            start += parts.username.len + (if (parts.password.len > 0) 1 + parts.password.len else 0) + 1;
-        if (parts.port.len > 0) start += 1 + parts.port.len;
-    } else if (!parts.opaque_path and std.mem.startsWith(u8, parts.path, "//")) {
-        start += 2;
-    }
-    return @intCast(@min(start, std.math.maxInt(u32)));
+    return @intCast(@min(parts.pathStart(), std.math.maxInt(u32)));
 }
 
 /// The URL-interface slot predicate behind `WebCoreCast<JSDOMURL, DOMURL>`
-/// (bindings.cpp:2132): URL-builtin objects carry hidden component slots
-/// written only by `urlStore`, invisible to script.
+/// (bindings.cpp:2132): URL objects carry a private brand that script can
+/// neither see nor copy.
 fn privateDomUrlFromValue(internal: Value) ?*Object {
-    if (!internal.isObject()) return null;
-    const object = internal.asObj();
-    const scheme = object.getOwn("\x00Us") orelse return null;
-    if (!scheme.isString()) return null;
-    const host_flag = object.getOwn("\x00Uhh") orelse return null;
-    if (!host_flag.isBoolean()) return null;
-    return object;
+    return if (interp.isUrlObject(internal)) internal.asObj() else null;
 }
 
 fn privateDomUrlObjectFromOpaque(raw: ?*anyopaque) ?*Object {
@@ -14502,12 +14477,10 @@ export fn WebCore__DOMURL__href_(raw: ?*anyopaque, output: ?*PrivateZigString) c
     const out = output orelse return;
     out.* = .{};
     const object = privateDomUrlObjectFromOpaque(raw) orelse return;
-    const parts = interp.urlLoad(object);
-    if (parts.scheme.len == 0) return;
     var arena_state = std.heap.ArenaAllocator.init(private_string_allocator);
     defer arena_state.deinit();
-    const href = interp.urlSerialize(arena_state.allocator(), parts, false) catch return;
-    out.* = privateGlobalZigStringView(href) catch return;
+    const url = interp.urlLoadIn(arena_state.allocator(), object) catch return;
+    out.* = privateGlobalZigStringView(url.href) catch return;
 }
 
 /// `domURL->href().path()` (bindings.cpp:2142): the serialized path as a
@@ -14517,9 +14490,10 @@ export fn WebCore__DOMURL__pathname_(raw: ?*anyopaque, output: ?*PrivateZigStrin
     const out = output orelse return;
     out.* = .{};
     const object = privateDomUrlObjectFromOpaque(raw) orelse return;
-    const parts = interp.urlLoad(object);
-    if (parts.scheme.len == 0) return;
-    out.* = privateGlobalZigStringView(parts.path) catch return;
+    var arena_state = std.heap.ArenaAllocator.init(private_string_allocator);
+    defer arena_state.deinit();
+    const url = interp.urlLoadIn(arena_state.allocator(), object) catch return;
+    out.* = privateGlobalZigStringView(url.path()) catch return;
 }
 
 /// `domURL->href().fileSystemPath()` (bindings.cpp:2149): percent-decoded path
@@ -14534,29 +14508,22 @@ export fn WebCore__DOMURL__fileSystemPath(raw: ?*anyopaque, error_code: ?*c_int)
         if (error_code) |code| code.* = 2;
         return PrivateBunString.dead();
     };
-    const parts = interp.urlLoad(object);
-    if (!std.mem.eql(u8, parts.scheme, "file")) {
-        if (error_code) |code| code.* = 3;
-        return PrivateBunString.dead();
-    }
-    if (parts.host) |host| {
-        if (host.len > 0) {
-            if (error_code) |code| code.* = 1;
-            return PrivateBunString.dead();
-        }
-    }
-    var scan: usize = 0;
-    while (scan + 2 < parts.path.len) : (scan += 1) {
-        if (parts.path[scan] == '%' and parts.path[scan + 1] == '2' and
-            (parts.path[scan + 2] == 'f' or parts.path[scan + 2] == 'F'))
-        {
-            if (error_code) |code| code.* = 2;
-            return PrivateBunString.dead();
-        }
-    }
     var arena_state = std.heap.ArenaAllocator.init(private_string_allocator);
     defer arena_state.deinit();
-    const decoded = interp.urlPercentDecode(arena_state.allocator(), parts.path) catch return PrivateBunString.dead();
+    const url = interp.urlLoadIn(arena_state.allocator(), object) catch return PrivateBunString.dead();
+    const failure: ?c_int = if (!std.mem.eql(u8, url.scheme(), "file"))
+        3
+    else if (url.host().len > 0)
+        1
+    else if (std.ascii.findIgnoreCase(url.path(), "%2f") != null)
+        2
+    else
+        null;
+    if (failure) |number| {
+        if (error_code) |code| code.* = number;
+        return PrivateBunString.dead();
+    }
+    const decoded = interp.urlPercentDecode(arena_state.allocator(), url.path()) catch return PrivateBunString.dead();
     return privateUrlOwnedString(decoded);
 }
 
@@ -34783,7 +34750,7 @@ test "private decoded String semantic egress is canonical" {
     const url = privateValueFrom(context, BunString__toURL(&url_input, context)) orelse return error.ValueInitFailed;
     try std.testing.expectEqualStrings(
         "https://example.test/caf%C3%A9?x=%C3%BF",
-        try interp.urlSerialize(internal.arena(), interp.urlLoad(url.asObj()), false),
+        (try interp.urlLoadIn(internal.arena(), url.asObj())).href,
     );
 }
 
