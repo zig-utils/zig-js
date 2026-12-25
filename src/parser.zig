@@ -2938,12 +2938,12 @@ pub const Parser = struct {
         return self.alloc(.{ .import_decl = try self.box(ast.ImportDecl{ .specifier = spec, .entries = entries.items, .attr_type = at, .deferred = deferred }) });
     }
 
-    /// Static import attributes: `[no LineTerminator here] with { key: "value", ... }`.
-    /// Validates the clause shape and duplicate keys, and returns the value of the
-    /// `type` attribute (`""` when absent) — which selects the imported module's type
-    /// (e.g. `"json"`).
+    /// Static import attributes: `with { key: "value", ... }` (ECMA-262 16.2.2
+    /// permits LineTerminator before `WithClause`). Validates the clause shape
+    /// and duplicate keys, and returns the value of the `type` attribute (`""`
+    /// when absent) — which selects the imported module's type (e.g. `"json"`).
     fn parseImportAttributesOpt(self: *Parser) ParseError![]const u8 {
-        if (!self.checkContextual("with") or !self.noNewlineBefore(0)) return "";
+        if (!self.checkContextual("with")) return "";
         _ = self.advance();
         try self.expect(.lbrace);
         var keys = self.secureStringMap(void);
@@ -3072,6 +3072,7 @@ pub const Parser = struct {
         // only `var`, `let`, `const`, `function`, `async function`, and `class`
         // (including decorated `class`) are valid after `export`.
         const t = self.cur();
+        const decl_location = try self.statementLocationAt(t.pos);
         const decl: *Node = if (self.check(.at)) blk: {
             try self.parseDecorators();
             if (!self.isContextual("class")) return self.failWithTokenReason(.unexpected_token);
@@ -3094,6 +3095,11 @@ pub const Parser = struct {
             },
             else => return self.failWithToken(.unexpected_token, t),
         } else return self.failWithToken(.unexpected_token, t);
+        try self.statement_locations.append(self.arena, .{
+            .node = decl,
+            .location = decl_location,
+            .debugger_statement = false,
+        });
         node.declaration = decl;
         return self.alloc(.{ .export_decl = node });
     }
