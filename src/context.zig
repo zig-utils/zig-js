@@ -7022,7 +7022,6 @@ pub const Context = struct {
         self.c_api_handles.deinit(self.gpa);
         self.c_api_handle_index.deinit(self.gpa);
         self.deinitProtectedValues();
-        self.private_strong_roots.deinit(self.gpa);
         self.private_weak_roots.deinit(self.gpa);
         for (self.private_commonjs_functions.items) |root| self.gpa.destroy(root);
         self.private_commonjs_functions.deinit(self.gpa);
@@ -7078,6 +7077,7 @@ pub const Context = struct {
         self.c_api_object_owners.deinit(self.gpa);
         std.debug.assert(self.abort_signal_timeout_owners.items.len == 0);
         self.abort_signal_timeout_owners.deinit(self.gpa);
+        self.private_strong_roots.deinit(self.gpa);
         for (self.c_api_class_prototypes.items) |owner| {
             owner.finish();
             self.gpa.destroy(owner);
@@ -7144,7 +7144,6 @@ pub const Context = struct {
         self.c_api_handles.deinit(self.gpa);
         self.c_api_handle_index.deinit(self.gpa);
         self.deinitProtectedValues();
-        self.private_strong_roots.deinit(self.gpa);
         self.private_weak_roots.deinit(self.gpa);
         for (self.private_commonjs_functions.items) |root| self.gpa.destroy(root);
         self.private_commonjs_functions.deinit(self.gpa);
@@ -7160,6 +7159,7 @@ pub const Context = struct {
         self.c_api_object_owners.deinit(self.gpa);
         std.debug.assert(self.abort_signal_timeout_owners.items.len == 0);
         self.abort_signal_timeout_owners.deinit(self.gpa);
+        self.private_strong_roots.deinit(self.gpa);
         for (self.c_api_class_prototypes.items) |owner| {
             owner.finish();
             self.gpa.destroy(owner);

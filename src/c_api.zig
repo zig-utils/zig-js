@@ -38410,6 +38410,15 @@ test "AbortSignal timeout owns observable signals and invalidates borrowed Bun h
     )).asBool());
 }
 
+test "a context can go away while something waits for a timeout signal" {
+    for ([_]bool{ false, true }) |collected| {
+        const global = (if (collected) ZJSGlobalContextCreateGarbageCollected(false) else JSGlobalContextCreate(null)) orelse return error.ContextCreateFailed;
+        defer JSGlobalContextRelease(global);
+        const context = ctxForEvaluation(global) orelse return error.ContextCreateFailed;
+        _ = try context.evaluate("AbortSignal.timeout(60000).onabort = () => {}");
+    }
+}
+
 test "private cached bytecode artifacts are deterministic typed and owned" {
     const url_bytes = "file:///fixture.js";
     const url = PrivateBunString{
