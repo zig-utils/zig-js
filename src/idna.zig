@@ -513,7 +513,11 @@ fn tryFastAsciiDomain(arena: std.mem.Allocator, input: []const u8) !FastAsciiRes
                 }
                 at_label_start = false;
             },
-            .forbidden => return .invalid,
+            // A combining character after it may make another one of it, as
+            // U+0338 makes "≮" of '<'.
+            .forbidden => return for (input[idx..]) |c| {
+                if (c >= 0x80) break .needs_full;
+            } else .invalid,
             .non_ascii => return .needs_full,
         }
     }
@@ -694,6 +698,8 @@ test "IDNA domainToAscii handles ASCII, uppercase SIMD, forbidden bytes, xn-- la
     try std.testing.expect((try domainToAscii(alloc, "bad host.com")) == null);
     try std.testing.expect((try domainToAscii(alloc, "bad%20host.com")) == null);
     try std.testing.expect((try domainToAscii(alloc, "bad:80.com")) == null);
+    try std.testing.expect((try domainToAscii(alloc, "bad<é.com")) == null);
+    try std.testing.expectEqualStrings("xn--gdh", (try domainToAscii(alloc, "<\u{338}")).?);
 
     // Unicode domains continue through full UTS-46 + NFC + Punycode path.
     try std.testing.expectEqualStrings("xn--bcher-kva.example", (try domainToAscii(alloc, "Bücher.Example")).?);

@@ -1169,6 +1169,7 @@ test "components and setters" {
         .{ "blob:file:///x", "file://" },
         .{ "file:///x", "null" },
         .{ "foo://u@h/", "null" },
+        .{ "http://<\u{338}/", "http://xn--gdh" },
     }) |case| try testing.expectEqualStrings(case[1], try (try parse(arena, case[0], null)).?.origin(arena));
     var unpacked: Url = .unpackOffsets(url.href, url.packOffsets().?);
     unpacked.path_after_last_slash = url.path_after_last_slash;
