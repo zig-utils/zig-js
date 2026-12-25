@@ -822,6 +822,10 @@ fn checkConstExpr(
                 types.ValType.funcref;
             if (!valTypeMatches(mod, result_type, expected)) return failMod(diag, "type mismatch");
         },
+        .ref_null => |vt| {
+            try validateValType(mod, vt, diag);
+            if (!valTypeMatches(mod, vt, expected)) return failMod(diag, "type mismatch");
+        },
         .extended => |extended| try checkExtendedConstExpr(mod, extended, expected, visible_globals, diag, allocator),
         else => if (!valTypeMatches(mod, expr.valType(), expected))
             return failMod(diag, "type mismatch"),
@@ -1633,13 +1637,13 @@ const FuncValidator = struct {
                 self.push(stackVal(types.ValType.fromRef(fallthrough)));
             },
             .any_convert_extern, .extern_convert_any => {
+                const result: types.HeapType = if (op == .any_convert_extern) .any else .extern_;
                 const source = try self.popReference() orelse {
-                    self.push(.unknown);
+                    self.push(stackVal(types.ValType.fromRef(.{ .nullable = false, .heap = result })));
                     return;
                 };
                 const expected: types.HeapType = if (op == .any_convert_extern) .extern_ else .any;
                 if (!heapTypeMatches(self.mod, source.heap, expected)) return self.fail("type mismatch");
-                const result: types.HeapType = if (op == .any_convert_extern) .any else .extern_;
                 self.push(stackVal(types.ValType.fromRef(.{ .nullable = source.nullable, .heap = result })));
             },
             .ref_i31 => {
@@ -1826,22 +1830,39 @@ const FuncValidator = struct {
         }
     }
 
+    fn validateBlockType(self: *FuncValidator, block_type: types.BlockType) Error!types.FuncType {
+        switch (block_type) {
+            .value => |vt| validateValType(self.mod, vt, self.diag) catch |err| {
+                self.diag.offset = self.offsets[self.pc];
+                return err;
+            },
+            .explicit_value => |slice| for (slice) |vt| {
+                validateValType(self.mod, vt, self.diag) catch |err| {
+                    self.diag.offset = self.offsets[self.pc];
+                    return err;
+                };
+            },
+            .empty, .type_index => {},
+        }
+        return block_type.funcType(self.mod) orelse return self.fail("unknown type");
+    }
+
     fn run(self: *FuncValidator) (Error || Allocator.Error)!void {
         while (self.pc < self.instrs.len) : (self.pc += 1) {
             const instr = self.instrs[self.pc];
             switch (instr.op) {
                 .unreachable_ => self.setUnreachable(),
                 .nop => {},
-                .block => try self.pushFrame(.block, instr.imm.block.type.funcType(self.mod) orelse return self.fail("unknown type")),
-                .loop => try self.pushFrame(.loop, instr.imm.block.type.funcType(self.mod) orelse return self.fail("unknown type")),
+                .block => try self.pushFrame(.block, try self.validateBlockType(instr.imm.block.type)),
+                .loop => try self.pushFrame(.loop, try self.validateBlockType(instr.imm.block.type)),
                 .if_ => {
                     try self.popExpect(.i32);
-                    try self.pushFrame(.if_, instr.imm.block.type.funcType(self.mod) orelse return self.fail("unknown type"));
+                    try self.pushFrame(.if_, try self.validateBlockType(instr.imm.block.type));
                 },
                 .try_table => {
                     const immediate = instr.imm.try_table;
                     for (immediate.catches) |catch_clause| try self.validateCatch(catch_clause);
-                    const try_type = immediate.block.type.funcType(self.mod) orelse return self.fail("unknown type");
+                    const try_type = try self.validateBlockType(immediate.block.type);
                     // Exception delivery truncates the operand stack to this
                     // instruction's height and pushes the matched clause's
                     // branch types THERE, before branching to the handler's
@@ -1873,10 +1894,14 @@ const FuncValidator = struct {
                 },
                 .end => {
                     const f = try self.popFrame();
-                    // An if with a result but no else can never produce the
-                    // result when the condition is false.
-                    if (f.kind == .if_ and !std.mem.eql(types.ValType, f.params, f.results) and !f.saw_else)
-                        return self.fail("type mismatch");
+                    // An if without an else passes its params through as results,
+                    // which is valid iff every param is a subtype of the matching result.
+                    if (f.kind == .if_ and !f.saw_else) {
+                        if (f.params.len != f.results.len) return self.fail("type mismatch");
+                        for (f.params, f.results) |param, result| {
+                            if (!valTypeMatches(self.mod, param, result)) return self.fail("type mismatch");
+                        }
+                    }
                     if (self.fr_len == 0) {
                         // Function end: the decoder guarantees this is the
                         // final instruction.

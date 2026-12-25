@@ -2860,30 +2860,34 @@ fn gcObjectFromSlot(s: *State, slot: WasmSlot) ExecError!*GcObject {
 }
 
 fn gcReferenceMatches(inst: ?*const Instance, slot: WasmSlot, target: types.RefType) bool {
+    return gcReferenceMatchesModule(if (inst) |instance| instance.module else null, slot, target);
+}
+
+fn gcReferenceMatchesModule(target_mod: ?*const types.Module, slot: WasmSlot, target: types.RefType) bool {
     if (slotIsNull(slot)) return target.nullable;
     return switch (slot) {
         .funcref => |raw| blk: {
             const function: *const FuncInst = @ptrCast(@alignCast(raw.?));
             if (target.heap.concreteIndex()) |target_idx| {
-                const target_inst = inst orelse break :blk false;
+                const mod = target_mod orelse break :blk false;
                 break :blk switch (function.*) {
                     .defined => |defined| {
                         const actual_idx = defined.inst.module.funcs[defined.idx];
-                        if (defined.inst.module == target_inst.module and actual_idx == target_idx) break :blk true;
+                        if (defined.inst.module == mod and actual_idx == target_idx) break :blk true;
                         break :blk validate.heapTypeMatchesAcross(
                             defined.inst.module,
                             types.HeapType.concrete(actual_idx),
-                            target_inst.module,
+                            mod,
                             target.heap,
                         );
                     },
                     .imported => |imported| if (imported.nominal_type_owner) |actual_mod| {
                         const actual_idx = imported.nominal_type_index orelse break :blk false;
-                        if (actual_mod == target_inst.module and actual_idx == target_idx) break :blk true;
+                        if (actual_mod == mod and actual_idx == target_idx) break :blk true;
                         break :blk validate.heapTypeMatchesAcross(
                             actual_mod,
                             .concrete(actual_idx),
-                            target_inst.module,
+                            mod,
                             target.heap,
                         );
                     } else false,
@@ -2898,13 +2902,13 @@ fn gcReferenceMatches(inst: ?*const Instance, slot: WasmSlot, target: types.RefT
         .gcref => |raw| blk: {
             const object = gcObjectFromRef(raw.?);
             if (target.heap.concreteIndex()) |target_idx| {
-                const target_inst = inst orelse break :blk false;
-                if (object.owner.module == target_inst.module and object.type_index == target_idx)
+                const mod = target_mod orelse break :blk false;
+                if (object.owner.module == mod and object.type_index == target_idx)
                     break :blk true;
                 break :blk validate.heapTypeMatchesAcross(
                     object.owner.module,
                     types.HeapType.concrete(object.type_index),
-                    target_inst.module,
+                    mod,
                     target.heap,
                 );
             }
@@ -2920,6 +2924,11 @@ fn gcReferenceMatches(inst: ?*const Instance, slot: WasmSlot, target: types.RefT
 pub fn gcReferenceSlotMatches(inst: ?*const Instance, slot: WasmSlot, val_type: types.ValType) bool {
     const target = val_type.refType() orelse return false;
     return gcReferenceMatches(inst, slot, target);
+}
+
+pub fn gcReferenceSlotMatchesModule(target_mod: ?*const types.Module, slot: WasmSlot, val_type: types.ValType) bool {
+    const target = val_type.refType() orelse return false;
+    return gcReferenceMatchesModule(target_mod, slot, target);
 }
 
 fn normalizePackedField(storage: types.StorageType, slot: WasmSlot) WasmSlot {

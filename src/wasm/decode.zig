@@ -408,6 +408,9 @@ const Reader = struct {
                     return self.failAt(off, "invalid block type", .{});
                 if (decoded.isExceptionReference() and !self.features.exception_handling)
                     return self.unsupportedFeature(off, .exception_handling);
+                if ((decoded == .nofuncref or decoded == .noexternref or decoded == .nullexnref) and
+                    !self.features.typed_function_references)
+                    return self.unsupportedFeature(off, .typed_function_references);
                 if (decoded.isAbstractGcReference() and !self.features.gc)
                     return self.unsupportedFeature(off, .gc);
                 break :blk .{ .value = decoded };
@@ -524,7 +527,11 @@ const Reader = struct {
                 if (!self.features.reference_types)
                     return self.unsupportedFeature(op_off, .reference_types);
                 const type_off = self.offset();
-                const ref_type = types.ValType.fromRef(.{ .nullable = true, .heap = try self.readHeapType() });
+                const heap = try self.readHeapType();
+                const ref_type = types.ValType.fromRef(.{ .nullable = true, .heap = heap });
+                if ((heap.concreteIndex() != null or ref_type == .nofuncref or ref_type == .noexternref or ref_type == .nullexnref) and
+                    !self.features.typed_function_references)
+                    return self.unsupportedFeature(type_off, .typed_function_references);
                 if (ref_type.isAbstractGcReference() and !self.features.gc)
                     return self.unsupportedFeature(type_off, .gc);
                 break :blk .{ .ref_null = ref_type };

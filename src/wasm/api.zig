@@ -758,8 +758,15 @@ fn requireDescriptor(self: *Interpreter, args: []const Value, name: []const u8) 
 
 fn toIndexU32(self: *Interpreter, input: Value, maximum: u32, what: []const u8) value.HostError!u32 {
     const number = try self.toNumberV(input);
-    const integer = if (std.math.isNan(number) or number == 0) 0 else @trunc(number);
-    if (!std.math.isFinite(integer) or integer < 0 or integer > @as(f64, @floatFromInt(maximum)))
+    // WebIDL [EnforceRange] unsigned long: NaN, ±Infinity, and values outside
+    // [0, 2^32 - 1] throw TypeError; valid u32 values exceeding the Wasm limit
+    // throw RangeError.
+    if (!std.math.isFinite(number))
+        return self.throwError("TypeError", what);
+    const integer = if (number == 0) 0 else @trunc(number);
+    if (integer < 0 or integer > @as(f64, @floatFromInt(std.math.maxInt(u32))))
+        return self.throwError("TypeError", what);
+    if (integer > @as(f64, @floatFromInt(maximum)))
         return self.throwError("RangeError", what);
     return @intFromFloat(integer);
 }
@@ -790,7 +797,7 @@ fn addressValueToU64(self: *Interpreter, input: Value, address: types.AddressTyp
         if (value_ < 0 or value_ > std.math.maxInt(u64)) return self.throwError("TypeError", what);
         break :blk @as(u64, @intCast(value_));
     };
-    if (result > maximum) return self.throwError("TypeError", what);
+    if (result > maximum) return self.throwError("RangeError", what);
     return result;
 }
 
@@ -848,11 +855,13 @@ fn copyBufferSource(self: *Interpreter, input: Value) value.HostError!BufferCopy
         len = view.currentByteLength() orelse return self.throwError("TypeError", "detached or out-of-bounds WebAssembly BufferSource");
         offset = view.byte_offset;
     } else if (object.arrayBuffer()) |array_buffer| {
-        if (array_buffer.is_shared) return self.throwError("TypeError", "WebAssembly BufferSource cannot be a SharedArrayBuffer");
         if (array_buffer.isDetached()) return self.throwError("TypeError", "detached WebAssembly BufferSource");
         buffer = array_buffer;
         len = buffer.bytes().len;
     } else return self.throwError("TypeError", "WebAssembly BufferSource must be an ArrayBuffer or ArrayBufferView");
+
+    if (buffer.is_shared)
+        return self.throwError("TypeError", "WebAssembly BufferSource cannot be a SharedArrayBuffer");
 
     const allocator = if (self.wasm_store_ctx) |store_ptr|
         (@as(*context.Context, @ptrCast(@alignCast(store_ptr)))).gpa
@@ -1118,7 +1127,7 @@ fn memoryGrow(ctx: *anyopaque, this: Value, args: []const Value) value.HostError
     // statement/native boundaries before changing the exposed mapping. This is
     // deliberately realm-scoped rather than a hidden execution GIL: unrelated
     // JavaScript continues normally except during the relocating operation.
-    var mutator_stop: ?context.Context.MutatorStop = if (delta != 0 and !owner.mem.isShared() and self.mutator_stop_request != null)
+    var mutator_stop: ?context.Context.MutatorStop = if (!owner.mem.isShared() and self.mutator_stop_request != null)
         owner.store.beginMutatorStop(self)
     else
         null;
@@ -1134,18 +1143,30 @@ const TableRef = struct {
 };
 
 fn tableRefFromValue(self: *Interpreter, store: *context.Context, inst: ?*exec.Instance, elem_type: types.ValType, input: Value) value.HostError!TableRef {
-    if (elem_type == .externref) {
-        const slot = jsToWasmExternReference(input);
-        return .{ .value = if (slot == .externref) input else Value.nul(), .slot = slot };
+    return tableRefFromValueWithModule(self, store, if (inst) |i| i.module else null, elem_type, input);
+}
+
+fn tableRefFromValueWithModule(self: *Interpreter, store: *context.Context, target_mod: ?*const types.Module, elem_type: types.ValType, input: Value) value.HostError!TableRef {
+    if (elem_type.refType()) |reference| {
+        if (reference.heap == .extern_ or reference.heap == .noextern) {
+            const slot = try jsToWasmExternReference(self, elem_type, input);
+            return .{ .value = if (slot == .externref) input else Value.nul(), .slot = slot };
+        }
+        if (!isFunctionReferenceTypeForModule(target_mod, elem_type)) {
+            const is_exception = reference.heap == .exn or reference.heap == .noexn;
+            const slot = if (is_exception)
+                try jsToWasmExceptionReference(self, elem_type, input)
+            else
+                try jsToWasmGcReferenceWithModule(self, target_mod, elem_type, input);
+            const tracked_value = if (is_exception)
+                input
+            else switch (slot) {
+                .hostref => |host| host,
+                else => Value.nul(),
+            };
+            return .{ .value = tracked_value, .slot = slot };
+        }
     }
-    if (elem_type.refType()) |reference| if (!isFunctionReferenceType(inst, elem_type)) {
-        const is_exception = reference.heap == .exn or reference.heap == .noexn;
-        const slot = if (is_exception)
-            try jsToWasmExceptionReference(self, elem_type, input)
-        else
-            try jsToWasmGcReference(self, inst, elem_type, input);
-        return .{ .value = if (is_exception) input else Value.nul(), .slot = slot };
-    };
     const ref_type = elem_type.refType();
     if (input.isNull()) {
         if (ref_type) |reference| {
@@ -1163,7 +1184,7 @@ fn tableRefFromValue(self: *Interpreter, store: *context.Context, inst: ?*exec.I
         if (reference.heap == .nofunc)
             return self.throwError("TypeError", "WebAssembly function does not match nofuncref");
         if (reference.heap.concreteIndex() != null) {
-            if (!exec.gcReferenceSlotMatches(inst, slot, elem_type))
+            if (!exec.gcReferenceSlotMatchesModule(target_mod, slot, elem_type))
                 return self.throwError("TypeError", "WebAssembly function signature does not match reference type");
         }
     }
@@ -1187,9 +1208,11 @@ fn tableConstructor(ctx: *anyopaque, _: Value, args: []const Value) value.HostEr
     const native: *TableDescriptor = @ptrCast(@alignCast(self.active_native.?.private_data.?));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "WebAssembly.Table must be called with new");
     const descriptor = try requireDescriptor(self, args, "WebAssembly.Table requires a descriptor object");
-    const element = try self.toStringV(try self.getProperty(Value.obj(descriptor), "element"));
     const store = try storeFor(self);
+    // WebIDL TableDescriptor members read in lexicographical order:
+    // address, element, initial, maximum.
     const address = try addressTypeFromDescriptor(self, store, descriptor, "WebAssembly.Table address must be i32 or i64");
+    const element = try self.toStringV(try self.getProperty(Value.obj(descriptor), "element"));
     const elem_type: types.ValType = if (std.mem.eql(u8, element, "anyfunc") or std.mem.eql(u8, element, "funcref"))
         .funcref
     else if (std.mem.eql(u8, element, "externref") and store.wasm_features.reference_types)
@@ -1201,7 +1224,8 @@ fn tableConstructor(ctx: *anyopaque, _: Value, args: []const Value) value.HostEr
     const initial = try addressValueToU64(self, raw_initial, address, address.maxTableElements(), "WebAssembly.Table initial is out of range");
     const maximum = try optionalAddressMaximum(self, descriptor, address, initial, address.maxTableElements(), "WebAssembly.Table maximum is out of range");
     const proto = try constructedPrototype(self, native.proto);
-    const fill = try tableRefFromValue(self, store, null, elem_type, if (args.len > 1) args[1] else Value.nul());
+    const raw_fill = if (args.len > 1 and (elem_type == .externref or !args[1].isUndefined())) args[1] else Value.nul();
+    const fill = try tableRefFromValue(self, store, null, elem_type, raw_fill);
 
     const table = exec.createTableAddressed(store.gpa, address, elem_type, initial, maximum) catch
         return self.throwError("RangeError", "WebAssembly.Table could not be allocated");
@@ -1300,7 +1324,8 @@ fn tableSet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!V
     const in_bounds = index < owner.refs.len;
     owner.unlockOwner();
     if (!in_bounds) return self.throwError("RangeError", "WebAssembly.Table index is out of bounds");
-    const replacement = try tableRefFromValue(self, owner.store, owner.table.owner_instance, owner.table.type, if (args.len > 1) args[1] else Value.nul());
+    const raw_replacement = if (args.len > 1 and (owner.table.type == .externref or !args[1].isUndefined())) args[1] else Value.nul();
+    const replacement = try tableRefFromValue(self, owner.store, owner.table.owner_instance, owner.table.type, raw_replacement);
     owner.lockOwner();
     defer owner.unlockOwner();
     owner.table.lockTable();
@@ -1315,7 +1340,8 @@ fn tableGrow(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!
     const self = activeInterpreter(ctx);
     const owner = try tableFromThis(self, this, "WebAssembly.Table.prototype.grow requires a Table");
     const delta = try addressValueToU64(self, if (args.len > 0) args[0] else Value.undef(), owner.table.address, owner.table.address.maxTableElements(), "WebAssembly.Table grow delta is out of range");
-    const fill = try tableRefFromValue(self, owner.store, owner.table.owner_instance, owner.table.type, if (args.len > 1) args[1] else Value.nul());
+    const raw_fill = if (args.len > 1 and (owner.table.type == .externref or !args[1].isUndefined())) args[1] else Value.nul();
+    const fill = try tableRefFromValue(self, owner.store, owner.table.owner_instance, owner.table.type, raw_fill);
     owner.lockOwner();
     defer owner.unlockOwner();
     const old_len: u64 = @intCast(owner.refs.len);
@@ -1345,20 +1371,29 @@ fn globalTypeFromDescriptor(self: *Interpreter, descriptor: *Object) value.HostE
     inline for ([_]types.ValType{ .i32, .i64, .f32, .f64 }) |kind| {
         if (std.mem.eql(u8, name, kind.name())) return kind;
     }
-    if (std.mem.eql(u8, name, "externref") and (try storeFor(self)).wasm_features.reference_types)
-        return .externref;
+    const store = try storeFor(self);
+    if (store.wasm_features.reference_types) {
+        if (std.mem.eql(u8, name, "externref")) return .externref;
+        if (std.mem.eql(u8, name, "funcref") or std.mem.eql(u8, name, "anyfunc")) return .funcref;
+    }
+    if (store.wasm_features.exception_handling and std.mem.eql(u8, name, "exnref"))
+        return .exnref;
     return self.throwError("TypeError", "WebAssembly.Global descriptor has an unsupported value type");
 }
 
 fn coerceGlobalSlot(self: *Interpreter, inst: ?*exec.Instance, kind: types.ValType, input: Value) value.HostError!exec.ValueSlot {
+    return coerceGlobalSlotWithModule(self, if (inst) |i| i.module else null, kind, input);
+}
+
+fn coerceGlobalSlotWithModule(self: *Interpreter, target_mod: ?*const types.Module, kind: types.ValType, input: Value) value.HostError!exec.ValueSlot {
     if (kind.refType()) |reference| {
-        if (isFunctionReferenceType(inst, kind))
-            return (try tableRefFromValue(self, try storeFor(self), inst, kind, input)).slot;
+        if (isFunctionReferenceTypeForModule(target_mod, kind))
+            return (try tableRefFromValueWithModule(self, try storeFor(self), target_mod, kind, input)).slot;
         if (reference.heap == .exn or reference.heap == .noexn)
             return jsToWasmExceptionReference(self, kind, input);
         if (reference.heap == .extern_ or reference.heap == .noextern)
-            return jsToWasmExternReference(input);
-        return jsToWasmGcReference(self, inst, kind, input);
+            return jsToWasmExternReference(self, kind, input);
+        return jsToWasmGcReferenceWithModule(self, target_mod, kind, input);
     }
     return switch (kind) {
         .v128 => self.throwError("TypeError", "v128 value cannot cross the JavaScript Global boundary"),
@@ -1416,10 +1451,14 @@ fn functionInstance(func: *exec.FuncInst, fallback: ?*exec.Instance) ?*exec.Inst
 }
 
 fn isFunctionReferenceType(inst: ?*exec.Instance, kind: types.ValType) bool {
+    return isFunctionReferenceTypeForModule(if (inst) |i| i.module else null, kind);
+}
+
+fn isFunctionReferenceTypeForModule(target_mod: ?*const types.Module, kind: types.ValType) bool {
     const reference = kind.refType() orelse return false;
     if (reference.heap == .func or reference.heap == .nofunc) return true;
     const type_index = reference.heap.concreteIndex() orelse return false;
-    return inst != null and inst.?.module.funcTypeAt(type_index) != null;
+    return target_mod != null and target_mod.?.funcTypeAt(type_index) != null;
 }
 
 fn wasmFunctionReferenceToJs(self: *Interpreter, slot: exec.ValueSlot, fallback: ?*exec.Instance) value.HostError!Value {
@@ -1483,7 +1522,15 @@ fn wasmGcReferenceToJs(self: *Interpreter, slot: exec.ValueSlot) value.HostError
     };
 }
 
-fn jsToWasmExternReference(input: Value) exec.ValueSlot {
+fn jsToWasmExternReference(self: *Interpreter, kind: types.ValType, input: Value) value.HostError!exec.ValueSlot {
+    const target = kind.refType() orelse types.RefType{ .nullable = true, .heap = .extern_ };
+    if (input.isNull()) {
+        if (!target.nullable)
+            return self.throwError("TypeError", "null does not match a non-nullable WebAssembly reference");
+        return .{ .externref = Value.nul() };
+    }
+    if (target.heap == .noextern)
+        return self.throwError("TypeError", "JavaScript value does not match noexternref");
     if (languageObject(input)) |object| if (object.wasmGcReference()) |state| if (state.reference) |reference|
         return .{ .externalized_gcref = reference };
     return .{ .externref = input };
@@ -1519,6 +1566,8 @@ fn jsToWasmExceptionReference(self: *Interpreter, kind: types.ValType, input: Va
         if (!target.nullable) return self.throwError("TypeError", "null does not match a non-nullable WebAssembly reference");
         return .{ .exnref = null };
     }
+    if (target.heap == .noexn)
+        return self.throwError("TypeError", "JavaScript value does not match nullexnref");
     const object = languageObject(input) orelse
         return self.throwError("TypeError", "JavaScript value is not a WebAssembly.Exception");
     const state = object.wasmException() orelse
@@ -1528,6 +1577,10 @@ fn jsToWasmExceptionReference(self: *Interpreter, kind: types.ValType, input: Va
 }
 
 fn jsToWasmGcReference(self: *Interpreter, inst: ?*exec.Instance, kind: types.ValType, input: Value) value.HostError!exec.ValueSlot {
+    return jsToWasmGcReferenceWithModule(self, if (inst) |i| i.module else null, kind, input);
+}
+
+fn jsToWasmGcReferenceWithModule(self: *Interpreter, target_mod: ?*const types.Module, kind: types.ValType, input: Value) value.HostError!exec.ValueSlot {
     const target = kind.refType() orelse return self.throwError("TypeError", "value type is not a WebAssembly reference");
     if (input.isNull()) {
         if (!target.nullable) return self.throwError("TypeError", "null does not match a non-nullable WebAssembly reference");
@@ -1535,15 +1588,16 @@ fn jsToWasmGcReference(self: *Interpreter, inst: ?*exec.Instance, kind: types.Va
     }
     if (input.isNumber()) {
         const number = input.asNum();
-        if (std.math.isFinite(number) and @trunc(number) == number and number >= -1073741824 and number <= 1073741823) {
+        // Exclude -0.0: it cannot round-trip through signed 31-bit i31ref.
+        if (std.math.isFinite(number) and @trunc(number) == number and !(number == 0 and std.math.signbit(number)) and number >= -1073741824 and number <= 1073741823) {
             const signed: i32 = @intFromFloat(number);
             const slot: exec.ValueSlot = .{ .i31ref = @as(u32, @bitCast(signed)) & 0x7fff_ffff };
-            if (exec.gcReferenceSlotMatches(inst, slot, kind)) return slot;
+            if (exec.gcReferenceSlotMatchesModule(target_mod, slot, kind)) return slot;
         }
     }
     if (languageObject(input)) |object| if (object.wasmGcReference()) |state| if (state.reference) |reference| {
         const slot: exec.ValueSlot = .{ .gcref = reference };
-        if (exec.gcReferenceSlotMatches(inst, slot, kind)) return slot;
+        if (exec.gcReferenceSlotMatchesModule(target_mod, slot, kind)) return slot;
     };
     if (target.heap == .any) return .{ .hostref = input };
     return self.throwError("TypeError", "JavaScript value does not match the WebAssembly GC reference type");
@@ -1555,7 +1609,7 @@ fn jsToWasmSlot(self: *Interpreter, store: *context.Context, inst: ?*exec.Instan
         if (reference.heap == .exn or reference.heap == .noexn)
             return jsToWasmExceptionReference(self, kind, input);
         if (reference.heap == .extern_ or reference.heap == .noextern)
-            return jsToWasmExternReference(input);
+            return jsToWasmExternReference(self, kind, input);
         return jsToWasmGcReference(self, inst, kind, input);
     }
     return switch (kind) {
@@ -1866,11 +1920,14 @@ fn globalConstructor(ctx: *anyopaque, _: Value, args: []const Value) value.HostE
     const native: *GlobalDescriptor = @ptrCast(@alignCast(self.active_native.?.private_data.?));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "WebAssembly.Global must be called with new");
     const descriptor = try requireDescriptor(self, args, "WebAssembly.Global requires a descriptor object");
-    const kind = try globalTypeFromDescriptor(self, descriptor);
+    // WebIDL GlobalDescriptor members read in lexicographical order:
+    // mutable, value.
     const mutable = (try self.getProperty(Value.obj(descriptor), "mutable")).toBoolean();
-    const initial = if (args.len > 1) args[1] else switch (kind) {
+    const kind = try globalTypeFromDescriptor(self, descriptor);
+    const has_explicit = args.len > 1 and (kind == .externref or !args[1].isUndefined());
+    const initial = if (has_explicit) args[1] else switch (kind) {
         .i64 => try self.makeBigInt(0),
-        .externref => Value.nul(),
+        .externref, .funcref, .exnref => Value.nul(),
         else => Value.num(0),
     };
     const proto = try constructedPrototype(self, native.proto);
@@ -2209,17 +2266,60 @@ fn resolveImports(self: *Interpreter, store: *context.Context, module: *types.Mo
     const global_values = try self.arena.alloc(Value, module.imported_globals);
     const tag_values = try self.arena.alloc(Value, module.imported_tags);
 
+    // Root import_object, intermediate namespace objects, and every collected
+    // imported Value + coerced global slot across user getters and coercions so
+    // a moving GC cannot invalidate native slices before resolveImports returns.
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.gc_temp_roots.items.len = root_mark;
+    const import_obj_root = try self.pushTempRoot(import_object);
+    const ns_root = try self.pushTempRoot(Value.undef());
+    const values_root_mark = self.gc_temp_roots.items.len;
+    if (self.gc != null and module.imports.len > 0) {
+        try self.gc_temp_roots.appendNTimes(self.arena, Value.undef(), module.imports.len);
+    }
+
+    const func_import_indices = try store.gpa.alloc(usize, module.imported_funcs);
+    defer store.gpa.free(func_import_indices);
+    const table_import_indices = try store.gpa.alloc(usize, module.imported_tables);
+    defer store.gpa.free(table_import_indices);
+    const mem_import_indices = try store.gpa.alloc(usize, module.imported_mems);
+    defer store.gpa.free(mem_import_indices);
+    const global_import_indices = try store.gpa.alloc(?usize, module.imported_globals);
+    defer store.gpa.free(global_import_indices);
+    const tag_import_indices = try store.gpa.alloc(usize, module.imported_tags);
+    defer store.gpa.free(tag_import_indices);
+
+    const coerced_slots = try store.gpa.alloc(exec.ValueSlot, module.imported_globals);
+    defer store.gpa.free(coerced_slots);
+    const coerced_global_indices = try store.gpa.alloc(usize, module.imported_globals);
+    defer store.gpa.free(coerced_global_indices);
+    const coerced_global_types = try store.gpa.alloc(types.GlobalType, module.imported_globals);
+    defer store.gpa.free(coerced_global_types);
+    var coerced_count: usize = 0;
+    var coerced_roots: value.WasmExecutionRoots = .{
+        .stack = coerced_slots[0..0],
+        .locals = &.{},
+        .exceptions = &.{},
+    };
+    try self.pushWasmRoots(&coerced_roots);
+    defer self.popWasmRoots(&coerced_roots);
+
     var fi: usize = 0;
     var ti: usize = 0;
     var mi: usize = 0;
     var gi: usize = 0;
     var tag_i: usize = 0;
     for (module.imports, 0..) |entry, import_index| {
-        const namespace_value = try self.getProperty(import_object, try wasmNameKey(self, entry.module));
-        const namespace = languageObject(namespace_value) orelse
+        const current_import_object = self.tempRoot(import_obj_root, import_object);
+        const namespace_value = try self.getProperty(current_import_object, try wasmNameKey(self, entry.module));
+        if (self.gc != null) self.gc_temp_roots.items[ns_root] = namespace_value;
+        const namespace_checked = self.tempRoot(ns_root, namespace_value);
+        if (languageObject(namespace_checked) == null)
             return throwWasmWithProto(self, "LinkError", "WebAssembly import module is not an object", descriptor.link_error_proto);
-        const imported = try self.getProperty(Value.obj(namespace), try wasmNameKey(self, entry.name));
+        const imported_key = try wasmNameKey(self, entry.name);
+        const imported = try self.getProperty(self.tempRoot(ns_root, namespace_value), imported_key);
         values[import_index] = imported;
+        if (self.gc != null) self.gc_temp_roots.items[values_root_mark + import_index] = imported;
         switch (entry.desc) {
             .func => |type_index| {
                 const function_type = module.funcTypeAt(type_index) orelse
@@ -2250,6 +2350,7 @@ fn resolveImports(self: *Interpreter, store: *context.Context, module: *types.Mo
                     .nominal_type_owner = nominal_type_owner,
                     .nominal_type_index = nominal_type_index,
                 };
+                func_import_indices[fi] = import_index;
                 fi += 1;
             },
             .table => {
@@ -2259,6 +2360,7 @@ fn resolveImports(self: *Interpreter, store: *context.Context, module: *types.Mo
                 if (owner.store != store) return throwWasmWithProto(self, "LinkError", "WebAssembly table import belongs to another store", descriptor.link_error_proto);
                 tables[ti] = owner.table;
                 table_values[ti] = imported;
+                table_import_indices[ti] = import_index;
                 ti += 1;
             },
             .mem => {
@@ -2268,6 +2370,7 @@ fn resolveImports(self: *Interpreter, store: *context.Context, module: *types.Mo
                 if (owner.store != store) return throwWasmWithProto(self, "LinkError", "WebAssembly memory import belongs to another store", descriptor.link_error_proto);
                 mems[mi] = owner.mem;
                 mem_values[mi] = imported;
+                mem_import_indices[mi] = import_index;
                 mi += 1;
             },
             .global => |global_type| {
@@ -2277,29 +2380,39 @@ fn resolveImports(self: *Interpreter, store: *context.Context, module: *types.Mo
                         if (owner.store != store) return throwWasmWithProto(self, "LinkError", "WebAssembly global import belongs to another store", descriptor.link_error_proto);
                         globals[gi] = owner.glob;
                         global_values[gi] = imported;
+                        global_import_indices[gi] = import_index;
                         gi += 1;
                         continue;
                     }
                 }
                 if (global_type.mutable)
                     return throwWasmWithProto(self, "LinkError", "mutable WebAssembly global import requires a Global", descriptor.link_error_proto);
-                const primitive_matches = switch (global_type.val) {
-                    .i32, .f32, .f64 => imported.isNumber(),
-                    .i64 => imported.isObject() and imported.asObj().is_bigint,
-                    .externref => true,
-                    .funcref, .exnref, .v128 => false,
-                    else => false,
+                const slot = if (global_type.val.refType() != null)
+                    coerceGlobalSlotWithModule(self, module, global_type.val, imported) catch |err| switch (err) {
+                        error.Thrown => {
+                            self.exception = Value.undef();
+                            return throwWasmWithProto(self, "LinkError", "incompatible WebAssembly global import type", descriptor.link_error_proto);
+                        },
+                        else => return err,
+                    }
+                else blk: {
+                    const primitive_matches = switch (global_type.val) {
+                        .i32, .f32, .f64 => imported.isNumber(),
+                        .i64 => imported.isObject() and imported.asObj().is_bigint,
+                        .v128 => false,
+                        else => false,
+                    };
+                    if (!primitive_matches)
+                        return throwWasmWithProto(self, "LinkError", "incompatible WebAssembly global import type", descriptor.link_error_proto);
+                    break :blk try coerceGlobalSlotWithModule(self, module, global_type.val, imported);
                 };
-                if (!primitive_matches)
-                    return throwWasmWithProto(self, "LinkError", "incompatible WebAssembly global import type", descriptor.link_error_proto);
-                const global = try exec.createGlobalSlot(
-                    store.gpa,
-                    global_type,
-                    try coerceGlobalSlot(self, null, global_type.val, imported),
-                );
-                coerced_globals[gi] = global;
-                globals[gi] = global;
+                coerced_slots[coerced_count] = slot;
+                coerced_global_indices[coerced_count] = gi;
+                coerced_global_types[coerced_count] = global_type;
+                coerced_count += 1;
+                coerced_roots.stack = coerced_slots[0..coerced_count];
                 global_values[gi] = Value.undef();
+                global_import_indices[gi] = null;
                 gi += 1;
             },
             .tag => {
@@ -2307,9 +2420,33 @@ fn resolveImports(self: *Interpreter, store: *context.Context, module: *types.Mo
                     return throwWasmWithProto(self, "LinkError", "WebAssembly tag import is not a Tag", descriptor.link_error_proto);
                 tags[tag_i] = tag;
                 tag_values[tag_i] = imported;
+                tag_import_indices[tag_i] = import_index;
                 tag_i += 1;
             },
         }
+    }
+
+    // Materialize coerced GlobalInsts from GC-relocated coerced_slots after all
+    // user getters/coercions have completed.
+    for (0..coerced_count) |ci| {
+        const global = try exec.createGlobalSlot(store.gpa, coerced_global_types[ci], coerced_slots[ci]);
+        const target_gi = coerced_global_indices[ci];
+        coerced_globals[target_gi] = global;
+        globals[target_gi] = global;
+    }
+
+    // Reload relocated JS values from gc_temp_roots into the returned slices.
+    if (self.gc != null) {
+        for (0..module.imports.len) |idx| {
+            values[idx] = self.gc_temp_roots.items[values_root_mark + idx];
+        }
+        for (0..fi) |idx| bridges[idx].callable = values[func_import_indices[idx]];
+        for (0..ti) |idx| table_values[idx] = values[table_import_indices[idx]];
+        for (0..mi) |idx| mem_values[idx] = values[mem_import_indices[idx]];
+        for (0..gi) |idx| {
+            if (global_import_indices[idx]) |imp_idx| global_values[idx] = values[imp_idx];
+        }
+        for (0..tag_i) |idx| tag_values[idx] = values[tag_import_indices[idx]];
     }
     return .{
         .store = store,
