@@ -216,7 +216,7 @@ pub const CompileQueue = struct {
                     return .deduplicated;
                 }
                 slot.canceled = true;
-                self.canceled_total += 1;
+                self.canceled_inflight_total += 1;
             }
         }
 

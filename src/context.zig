@@ -4047,7 +4047,7 @@ test "GC cell backing reserves chunk metadata capacity chunks" {
     defer backing.deinit();
 
     const idx = GcCellBacking.bucketIndex(48, .@"16").?;
-    try std.testing.expect(backing.addChunk(idx));
+    try std.testing.expect(backing.addChunk(idx, 1));
     try std.testing.expectEqual(@as(usize, 1), backing.bucket_chunks[idx].items.len);
     try std.testing.expectEqual(backing.bucket_chunks[idx].items.len, backing.bucket_next_offsets[idx].items.len);
     try std.testing.expectEqual(backing.bucket_chunks[idx].items.len, backing.bucket_live_counts[idx].items.len);
@@ -43985,7 +43985,7 @@ test "enable_gc concurrent finish drains post-sweep slab maintenance once" {
     try std.testing.expectEqual(@as(usize, 1), backing.bucket_chunks[idx].items.len);
 
     const empty_chunks = GcCellBacking.reusable_tail_chunks + 2;
-    for (0..empty_chunks) |_| try std.testing.expect(backing.addChunk(idx));
+    for (0..empty_chunks) |_| try std.testing.expect(backing.addChunk(idx, 1));
     try std.testing.expectEqual(empty_chunks + 1, backing.bucket_chunks[idx].items.len);
 
     // Reproduce the production begin/finish boundary without a marker thread:

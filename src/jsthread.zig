@@ -2659,7 +2659,16 @@ test "jsthread native private relocation mirrors every traced payload" {
     lock.pending = .fromOwnedSlice(&pending);
 
     var waiter_lock = LockRecord{ .gil = undefined, .owner = &old_objects[4] };
-    var waiter = AsyncCondWaiter{ .lock = &waiter_lock, .outer = &old_objects[5] };
+    var waiter = AsyncCondWaiter{
+        .lock = &waiter_lock,
+        .outer = &old_objects[5],
+        .job = .{
+            .lock = &waiter_lock,
+            .outer = &old_objects[5],
+            .cb = Value.undef(),
+            .release_state = .{ .lock = &waiter_lock },
+        },
+    };
     var queue = [_]CondEntry{.{ .asynchronous = &waiter }};
     var condition = CondRecord{
         .gil = undefined,

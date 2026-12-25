@@ -24169,7 +24169,7 @@ pub const Interpreter = struct {
                             fell_back = true;
                             break;
                         }
-                        if (after_o.shapeAtomic() != shape_snap or after_o.elementsLen() != dense_snap) continue;
+                        if (after_o.shapeSnapshot() != shape_snap or after_o.elementsLen() != dense_snap) continue;
                         return self.tempRoot(result_root, result);
                     }
                 }
@@ -24252,7 +24252,7 @@ pub const Interpreter = struct {
                             fell_back = true;
                             break;
                         }
-                        if (after_o.shapeAtomic() != shape_snap or after_o.elementsLen() != dense_snap) continue;
+                        if (after_o.shapeSnapshot() != shape_snap or after_o.elementsLen() != dense_snap) continue;
                         return Value.undef();
                     }
                 }
@@ -24392,7 +24392,7 @@ pub const Interpreter = struct {
                             fell_back = true;
                             break;
                         }
-                        if (after_o.shapeAtomic() != shape_snap or after_o.elementsLen() != dense_snap) continue;
+                        if (after_o.shapeSnapshot() != shape_snap or after_o.elementsLen() != dense_snap) continue;
                         if (!seeded) return self.throwErrorFmt("TypeError", "{s} of empty array with no initial value", .{name});
                         return self.tempRoot(acc_root, acc);
                     }
@@ -24486,7 +24486,7 @@ pub const Interpreter = struct {
                                 fell_back = true;
                                 break;
                             }
-                            if (after_o.shapeAtomic() != shape_snap or after_o.elementsLen() != dense_snap) continue;
+                            if (after_o.shapeSnapshot() != shape_snap or after_o.elementsLen() != dense_snap) continue;
                             i = dense_hi;
                         }
                         continue;

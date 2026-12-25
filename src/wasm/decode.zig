@@ -1659,9 +1659,9 @@ test "wasm.decode malformed declarations" {
         .{ .bytes = hdr ++ "\x04\x05\x01\x70\x01\x02\x01", .msg = "size minimum must not be greater than maximum" },
     }) |case| {
         var diag: types.Diagnostic = .{};
-        var mod = try decode(std.testing.allocator, case.bytes, &diag);
-        defer mod.deinit();
-        try std.testing.expectError(error.Invalid, validate_mod.validate(&mod, &diag));
+        const mod = try decode(std.testing.allocator, case.bytes, &diag);
+        defer destroyModule(std.testing.allocator, mod);
+        try std.testing.expectError(error.Invalid, validate_mod.validate(mod, &diag));
         try std.testing.expect(std.mem.indexOf(u8, diag.slice(), case.msg) != null);
     }
     // Non-UTF-8 import module name.
@@ -1760,9 +1760,9 @@ test "wasm.decode memory64 feature gates and malformed u64 limits" {
     ));
     {
         var diag: types.Diagnostic = .{};
-        var mod = try decodeWithFeatures(std.testing.allocator, too_many_pages, .{ .memory64 = true }, &diag);
-        defer mod.deinit();
-        try std.testing.expectError(error.Invalid, @import("validate.zig").validate(&mod, &diag));
+        const mod = try decodeWithFeatures(std.testing.allocator, too_many_pages, .{ .memory64 = true }, &diag);
+        defer destroyModule(std.testing.allocator, mod);
+        try std.testing.expectError(error.Invalid, @import("validate.zig").validate(mod, &diag));
         try std.testing.expect(std.mem.indexOf(u8, diag.slice(), "memory size exceeds address type limit") != null);
     }
 

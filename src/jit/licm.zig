@@ -869,8 +869,8 @@ fn ivExitBranchCmp(plan: *const optimizer.Plan, loop: *const NaturalLoop, iv_phi
         if (br.block >= plan.blocks.len or !loop.contains(br.block)) continue;
         const exits_loop = !loop.contains(br.true_block) or !loop.contains(br.false_block);
         if (!exits_loop) continue;
-        if (br.predicate >= nodes.len) continue;
-        var pred = nodes[br.predicate];
+        if (br.condition >= nodes.len) continue;
+        var pred = nodes[br.condition];
         if (pred.kind == .branch_predicate and pred.lhs < nodes.len) pred = nodes[pred.lhs];
         if (pred.kind == .not and pred.lhs < nodes.len) pred = nodes[pred.lhs];
         switch (pred.kind) {

@@ -3410,7 +3410,7 @@ fn classSet(
     const machine: *interp.Interpreter = @ptrCast(@alignCast(raw_machine));
     // Root `new_value` and own `key` across reentrant JS/C callbacks (#288).
     var roots_buf = [_]Value{new_value};
-    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    var op_roots: interp.OperandRoots = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
     machine.gc_operand_roots = &op_roots;
     defer machine.gc_operand_roots = op_roots.previous;
     const owned_key = gpa.dupe(u8, key) catch return error.OutOfMemory;
@@ -4198,7 +4198,7 @@ export fn AsyncContextFrame__withAsyncContextIfNeeded(
     defer context.popActiveInterpreter(&machine);
     // Root `callback` across `machine.newObject()` under moving GC (#280).
     var roots_buf = [_]Value{callback};
-    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    var op_roots: interp.OperandRoots = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
     machine.gc_operand_roots = &op_roots;
     defer machine.gc_operand_roots = op_roots.previous;
 
@@ -9015,7 +9015,7 @@ export fn JSC__JSValue__createObject2(
     };
     // Root both values and the created object across allocations (#286).
     var roots_buf = [_]Value{ first_value, second_value, Value.undef() };
-    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    var op_roots: interp.OperandRoots = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
     machine.gc_operand_roots = &op_roots;
     defer machine.gc_operand_roots = op_roots.previous;
 
@@ -9437,7 +9437,7 @@ export fn JSC__JSValue__hasOwnPropertyValue(
         return false;
     }
     var roots_buf = [_]Value{ target, key_value };
-    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    var op_roots: interp.OperandRoots = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
     machine.gc_operand_roots = &op_roots;
     defer machine.gc_operand_roots = op_roots.previous;
 
@@ -9480,7 +9480,7 @@ export fn JSC__JSValue__putToPropertyKey(
     };
     defer context.popActiveInterpreter(&machine);
     var roots_buf = [_]Value{ target, key_value, stored };
-    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    var op_roots: interp.OperandRoots = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
     machine.gc_operand_roots = &op_roots;
     defer machine.gc_operand_roots = op_roots.previous;
 
@@ -9641,7 +9641,7 @@ export fn JSC__JSValue__getOwnByValue(
     };
     defer context.popActiveInterpreter(&machine);
     var roots_buf = [_]Value{ target, key_value };
-    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    var op_roots: interp.OperandRoots = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
     machine.gc_operand_roots = &op_roots;
     defer machine.gc_operand_roots = op_roots.previous;
 
@@ -9699,7 +9699,7 @@ fn privateFastBuiltinGet(
     };
     defer context.popActiveInterpreter(&machine);
     var roots_buf = [_]Value{target};
-    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    var op_roots: interp.OperandRoots = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
     machine.gc_operand_roots = &op_roots;
     defer machine.gc_operand_roots = op_roots.previous;
 
@@ -9791,7 +9791,7 @@ fn privatePropertyIteratorKeys(
     var seen: CPropertyNameMembership = .{};
     // Root `current` across `ownEnumerablePropertyKeys` and `getPrototypeOfObject` (#289).
     var roots_buf = [_]Value{Value.obj(start)};
-    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    var op_roots: interp.OperandRoots = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
     machine.gc_operand_roots = &op_roots;
     defer machine.gc_operand_roots = op_roots.previous;
     var prototype_count: usize = 0;
@@ -12075,7 +12075,7 @@ export fn JSC__JSValue__forEach(
     };
     // Root [iterable, iterator, next, result, item] across JS & host callbacks (#281).
     var roots_buf = [_]Value{ iterable, Value.undef(), Value.undef(), Value.undef(), Value.undef() };
-    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    var op_roots: interp.OperandRoots = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
     machine.gc_operand_roots = &op_roots;
     defer machine.gc_operand_roots = op_roots.previous;
 
@@ -12245,7 +12245,7 @@ fn privateDeepCompareEnumerable(
     skip_error_stack: bool,
 ) interp.EvalError!bool {
     var roots_buf = [_]Value{ Value.obj(left), Value.obj(right), Value.undef(), Value.undef() };
-    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    var op_roots: interp.OperandRoots = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
     machine.gc_operand_roots = &op_roots;
     defer machine.gc_operand_roots = op_roots.previous;
 
@@ -12309,7 +12309,7 @@ fn privateDeepCompareMap(
     stack: *std.ArrayListUnmanaged(PrivateDeepPair),
 ) interp.EvalError!bool {
     var roots_buf = [_]Value{ Value.obj(left), Value.obj(right) };
-    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    var op_roots: interp.OperandRoots = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
     machine.gc_operand_roots = &op_roots;
     defer machine.gc_operand_roots = op_roots.previous;
 
@@ -12397,7 +12397,7 @@ fn privateDeepCompareSet(
     stack: *std.ArrayListUnmanaged(PrivateDeepPair),
 ) interp.EvalError!bool {
     var roots_buf = [_]Value{ Value.obj(left), Value.obj(right) };
-    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    var op_roots: interp.OperandRoots = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
     machine.gc_operand_roots = &op_roots;
     defer machine.gc_operand_roots = op_roots.previous;
 
@@ -12572,7 +12572,7 @@ fn privateAsymmetricMatcher(
 ) interp.EvalError!?PrivateAsymmetricMatcher {
     if (privateDeepObject(input) == null) return null;
     var roots_buf = [_]Value{ input, Value.undef() };
-    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    var op_roots: interp.OperandRoots = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
     machine.gc_operand_roots = &op_roots;
     defer machine.gc_operand_roots = op_roots.previous;
 
@@ -12637,7 +12637,7 @@ fn privateAsymmetricCompare(
 ) interp.EvalError!?bool {
     // Root [matcher_value, other_value, processed/other, expected/sample, aux1, aux2] (#287).
     var roots_buf = [_]Value{ matcher_value, other_value, Value.undef(), Value.undef(), Value.undef(), Value.undef() };
-    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    var op_roots: interp.OperandRoots = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
     machine.gc_operand_roots = &op_roots;
     defer machine.gc_operand_roots = op_roots.previous;
 
@@ -12833,7 +12833,7 @@ fn privateDeepCompare(
         const right_len = right.arrayLength();
         if (strict and left_len != right_len) return false;
         var elem_roots = [_]Value{ Value.undef(), Value.undef() };
-        var elem_frame: interp.Interpreter.OperandFrame = .{ .values = &elem_roots, .previous = machine.gc_operand_roots };
+        var elem_frame: interp.OperandRoots = .{ .values = &elem_roots, .previous = machine.gc_operand_roots };
         machine.gc_operand_roots = &elem_frame;
         defer machine.gc_operand_roots = elem_frame.previous;
         for (0..left_len) |index| {
@@ -12908,7 +12908,7 @@ fn privateDeepCompare(
         if (!left.behavior.is_error or !right.behavior.is_error) return false;
         if (!std.mem.eql(u8, left.errorName(), right.errorName())) return false;
         var err_roots = [_]Value{ Value.undef(), Value.undef() };
-        var err_frame: interp.Interpreter.OperandFrame = .{ .values = &err_roots, .previous = machine.gc_operand_roots };
+        var err_frame: interp.OperandRoots = .{ .values = &err_roots, .previous = machine.gc_operand_roots };
         machine.gc_operand_roots = &err_frame;
         defer machine.gc_operand_roots = err_frame.previous;
         for ([_][]const u8{ "name", "message" }) |key| {
@@ -12975,7 +12975,7 @@ fn privateDeepSeen(machine: *const interp.Interpreter, roots: []const usize, nee
 
 fn privateDeepReplace(machine: *interp.Interpreter, target: *Object, key: []const u8, replacement: Value) interp.EvalError!void {
     var roots_buf = [_]Value{ Value.obj(target), replacement };
-    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    var op_roots: interp.OperandRoots = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
     machine.gc_operand_roots = &op_roots;
     defer machine.gc_operand_roots = op_roots.previous;
 
@@ -13004,7 +13004,7 @@ fn privateDeepMatch(
     if (object == subset) return true;
 
     var roots_buf = [_]Value{ Value.obj(object), Value.obj(subset), Value.undef(), Value.undef() };
-    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    var op_roots: interp.OperandRoots = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
     machine.gc_operand_roots = &op_roots;
     defer machine.gc_operand_roots = op_roots.previous;
 
@@ -17555,7 +17555,7 @@ export fn Bun__WeakRef__get(ref: ?*PrivateWeakRef) callconv(.c) EncodedValue {
         const raw = weak.root.target.load(.acquire) orelse break :blk null;
         const obj: *Object = @ptrCast(@alignCast(raw));
         // Shade resurrected weak target under active incremental/concurrent marking (#302).
-        gc_mod.barrierObject(obj);
+        gc_mod.barrierMarkOnly(obj);
         break :blk obj;
     };
     const obj = target orelse return .empty;
@@ -18251,7 +18251,7 @@ export fn JSC__JSValue___then(
     // Root promise, context, resolve, and reject across `JSFunction__createFromZig`
     // allocations so moving GC cannot collect or stale-alias them (#282).
     var roots_buf = [_]Value{ promise_box.value, retained_context, Value.undef(), Value.undef() };
-    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    var op_roots: interp.OperandRoots = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
     machine.gc_operand_roots = &op_roots;
     defer machine.gc_operand_roots = op_roots.previous;
 
@@ -18412,7 +18412,7 @@ export fn JSC__AnyPromise__wrap(
     }
     // Root `target_value` and outcome across host `callback`/`makeError` (#283).
     var roots_buf = [_]Value{ target_value, Value.undef() };
-    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    var op_roots: interp.OperandRoots = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
     machine.gc_operand_roots = &op_roots;
     defer machine.gc_operand_roots = op_roots.previous;
 
@@ -19191,7 +19191,7 @@ export fn ZJSWeakRefCreate(ctx: JSContextRef, target_ref: JSValueRef) callconv(.
     c.pushActiveInterpreter(&machine) catch return null;
     defer c.popActiveInterpreter(&machine);
     var roots_buf = [_]Value{target};
-    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    var op_roots: interp.OperandRoots = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
     machine.gc_operand_roots = &op_roots;
     defer machine.gc_operand_roots = op_roots.previous;
     machine.noteWeakWork();
