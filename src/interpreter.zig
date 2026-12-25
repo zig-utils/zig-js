@@ -52,6 +52,7 @@ const wasm_api = @import("wasm/api.zig");
 const fetch_headers = @import("fetch_headers.zig");
 const webidl = @import("webidl.zig");
 const web_events = @import("web_events.zig");
+const web_headers = @import("web_headers.zig");
 const strcell = @import("strcell.zig");
 const StringCell = strcell.StringCell;
 
@@ -30322,13 +30323,25 @@ pub fn mirrorGlobalsOnto(env: *Environment, gobj: *value.Object, rs: *Shape) Eva
         if (name.len > 0 and name[0] == 0) continue;
         if (gobj.getOwn(name) != null) continue;
         try gobj.setOwn(env.arena, rs, name, e.value_ptr.*);
-        const frozen = eq(name, "undefined") or eq(name, "NaN") or eq(name, "Infinity");
-        try gobj.setAttr(env.arena, name, if (frozen)
-            .{ .writable = false, .enumerable = false, .configurable = false }
-        else
-            .{ .writable = true, .enumerable = false, .configurable = true });
+        try gobj.setAttr(env.arena, name, globalAttributes(name));
     }
 }
+
+pub fn globalAttributes(name: []const u8) value.PropAttr {
+    const frozen = eq(name, "undefined") or eq(name, "NaN") or eq(name, "Infinity");
+    return .{ .writable = !frozen, .enumerable = enumerable_globals.has(name), .configurable = !frozen };
+}
+
+/// What the web platform adds to a global object is enumerable in Bun, where the
+/// language's own globals, streams and URLs are not.
+const enumerable_globals = std.StaticStringMap(void).initComptime(.{
+    .{"AbortController"}, .{"AbortSignal"},     .{"Blob"},         .{"BroadcastChannel"}, .{"CloseEvent"},
+    .{"CustomEvent"},     .{"DOMException"},    .{"ErrorEvent"},   .{"Event"},            .{"EventTarget"},
+    .{"FormData"},        .{"Headers"},         .{"MessageEvent"}, .{"Request"},          .{"Response"},
+    .{"TextDecoder"},     .{"TextEncoder"},     .{"atob"},         .{"btoa"},             .{"clearInterval"},
+    .{"clearTimeout"},    .{"fetch"},           .{"performance"},  .{"queueMicrotask"},   .{"setInterval"},
+    .{"setTimeout"},      .{"structuredClone"},
+});
 
 /// `$262.gc()` — a no-op (the engine uses an arena, no explicit GC).
 fn host262GcFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -47721,7 +47734,7 @@ fn installTypedArrays(env: *Environment, rs: *Shape) EvalError!void {
     try installURL(env, rs, object_proto);
     try installProcess(env, rs, object_proto);
     try web_events.install(env, rs, object_proto);
-    try installHeaders(env, rs, object_proto);
+    try web_headers.install(env, rs, object_proto);
     try installFormData(env, rs, object_proto);
     try installBlob(env, rs, object_proto);
     try installReadableStream(env, rs, object_proto);
@@ -58567,318 +58580,15 @@ fn installURLSearchParams(env: *Environment, rs: *Shape, object_proto: *value.Ob
 }
 
 // ===== Headers (Fetch) ===============================================
-// JavaScript and the private WebCore ABI share one independently owned native
-// record. A wrapper owns exactly one record reference and is branded by the
-// private-data tag; prototype spoofing cannot manufacture a Headers instance.
-pub fn fetchHeadersRecord(input: Value) ?*fetch_headers.Record {
-    if (!input.isObject()) return null;
-    const object = input.asObj();
-    if (object.private_data_tag != .fetch_headers) return null;
-    return @ptrCast(@alignCast(object.private_data orelse return null));
-}
-
-fn headersRecord(self: *Interpreter, this: Value) EvalError!*fetch_headers.Record {
-    return fetchHeadersRecord(this) orelse self.throwError("TypeError", "Illegal invocation");
-}
-
-fn headersThrow(self: *Interpreter, err: fetch_headers.Error) EvalError {
-    return switch (err) {
-        error.InvalidName => self.throwError("TypeError", "Invalid header name"),
-        error.InvalidValue => self.throwError("TypeError", "Invalid header value"),
-        error.Immutable => self.throwError("TypeError", "Headers are immutable"),
-        error.OutOfMemory => error.OutOfMemory,
-    };
-}
-
-/// Web IDL ByteString conversion for Fetch header names and values. Header
-/// storage is the isomorphic byte image, not the string's WTF-8 encoding.
-/// When `copy_to_allocator` is true, always returns bytes owned by `allocator`
-/// so a subsequent JS coercion cannot relocate a borrowed StringCell buffer.
-fn headersByteStringIn(self: *Interpreter, allocator: std.mem.Allocator, input: Value, copy_to_allocator: bool) EvalError![]const u8 {
-    const string = try self.toStringValue(input);
-    if (string.strIsAscii() or string.strIsFlatLatin1()) {
-        const raw = string.asStr();
-        return if (copy_to_allocator) try allocator.dupe(u8, raw) else raw;
-    }
-    var length: usize = 0;
-    var units = Interpreter.StringCodeUnitIterator.initValue(string);
-    while (units.next()) |unit| {
-        if (unit.unit > 0xff) return self.throwError("TypeError", "Header value is not a ByteString");
-        length += 1;
-    }
-    const bytes = try allocator.alloc(u8, length);
-    units = Interpreter.StringCodeUnitIterator.initValue(string);
-    var index: usize = 0;
-    while (units.next()) |unit| : (index += 1) bytes[index] = @intCast(unit.unit);
-    return bytes;
-}
-
-fn headersStringValue(self: *Interpreter, bytes: []const u8) EvalError!Value {
-    for (bytes) |byte| if (byte >= 0x80) {
-        var scratch = self.stringScratch();
-        defer scratch.deinit();
-        return Value.strAlloc(self.arena, try strcell.latin1FlatToWtf8(scratch.allocator(), bytes));
-    };
-    return Value.strAlloc(self.arena, bytes);
-}
-
-/// Consume one native record reference and create its genuine JS wrapper.
-pub fn fetchHeadersCreateWithRecord(self: *Interpreter, record: *fetch_headers.Record) EvalError!Value {
-    var consumed = false;
-    defer if (!consumed) record.release();
-    const object = try gc_mod.allocObj(self.arena);
-    object.* = .{};
-    if (self.env.get("Headers")) |constructor| if (constructor.isObject()) {
-        if (constructor.asObj().getOwn("prototype")) |prototype| if (prototype.isObject()) object.setProtoAtomic(prototype.asObj());
-    };
-    if (self.fetch_headers_attach) |attach| {
-        try attach(self.fetch_headers_attach_ctx, object, record);
-    } else {
-        object.private_data = @ptrCast(record);
-        object.private_data_tag = .fetch_headers;
-    }
-    consumed = true;
-    return Value.obj(object);
-}
-
-pub fn fetchHeadersCreateEmpty(self: *Interpreter) EvalError!Value {
-    return fetchHeadersCreateWithRecord(self, fetch_headers.Record.create() catch return error.OutOfMemory);
-}
-
-fn fetchHeadersCreateEmptyGuarded(self: *Interpreter, guard: fetch_headers.Guard) EvalError!Value {
-    const record = fetch_headers.Record.create() catch return error.OutOfMemory;
-    record.setGuard(guard);
-    return fetchHeadersCreateWithRecord(self, record);
-}
-
-fn fetchHeadersCloneWithGuard(self: *Interpreter, source: Value, guard: fetch_headers.Guard) EvalError!Value {
-    const record = fetchHeadersRecord(source) orelse return fetchHeadersCreateEmptyGuarded(self, guard);
-    return fetchHeadersCreateWithRecord(self, record.cloneWithGuard(guard) catch return error.OutOfMemory);
-}
-
-pub fn fetchHeadersAppendBytes(self: *Interpreter, this: Value, name: []const u8, header_value: []const u8) EvalError!void {
-    const record = try headersRecord(self, this);
-    record.appendGuarded(name, header_value) catch |err| return headersThrow(self, err);
-}
-
-fn fetchHeadersAppendBytesPrivileged(self: *Interpreter, this: Value, name: []const u8, header_value: []const u8) EvalError!void {
-    const record = try headersRecord(self, this);
-    record.append(name, header_value) catch |err| return headersThrow(self, err);
-}
-
-fn headersAppendRaw(self: *Interpreter, this: Value, name_v: Value, value_v: Value) EvalError!void {
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const tmp = scratch.allocator();
-    const name = try headersByteStringIn(self, tmp, name_v, true);
-    const header_value = try headersByteStringIn(self, tmp, value_v, false);
-    try fetchHeadersAppendBytes(self, this, name, header_value);
-}
-fn headersAppendFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    try headersAppendRaw(self, this, if (args.len > 0) args[0] else Value.undef(), if (args.len > 1) args[1] else Value.undef());
-    return Value.undef();
-}
-fn headersSetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const tmp = scratch.allocator();
-    const name = try headersByteStringIn(self, tmp, if (args.len > 0) args[0] else Value.undef(), true);
-    const header_value = try headersByteStringIn(self, tmp, if (args.len > 1) args[1] else Value.undef(), false);
-    const record = try headersRecord(self, this);
-    record.setGuarded(name, header_value) catch |err| return headersThrow(self, err);
-    return Value.undef();
-}
-fn headersGetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const tmp = scratch.allocator();
-    const name = try headersByteStringIn(self, tmp, if (args.len > 0) args[0] else Value.undef(), false);
-    const record = try headersRecord(self, this);
-    const result = record.getCopy(tmp, name) catch |err| return headersThrow(self, err);
-    return if (result) |bytes| try headersStringValue(self, bytes) else Value.nul();
-}
-fn headersHasFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const name = try headersByteStringIn(self, scratch.allocator(), if (args.len > 0) args[0] else Value.undef(), false);
-    const record = try headersRecord(self, this);
-    return Value.boolVal(record.has(name) catch |err| return headersThrow(self, err));
-}
-fn headersDeleteFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const name = try headersByteStringIn(self, scratch.allocator(), if (args.len > 0) args[0] else Value.undef(), false);
-    const record = try headersRecord(self, this);
-    record.removeGuarded(name) catch |err| return headersThrow(self, err);
-    return Value.undef();
-}
-fn headersGetSetCookieFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = args;
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const tmp = gc_mod.temporaryAllocator(self.arena);
-    const arr = (try self.newArray()).asObj();
-    const snapshot = (try headersRecord(self, this)).snapshot(tmp, .lower) catch |err| return headersThrow(self, err);
-    defer snapshot.deinit(tmp);
-    for (snapshot.rows) |row| {
-        if (std.mem.eql(u8, row.name, "set-cookie")) try arr.appendElement(self.arena, try headersStringValue(self, row.value));
-    }
-    return Value.obj(arr);
-}
-fn headersSortedEntries(self: *Interpreter, this: Value) EvalError!*value.Object {
-    const tmp = gc_mod.temporaryAllocator(self.arena);
-    const snapshot = (try headersRecord(self, this)).snapshot(tmp, .lower) catch |err| return headersThrow(self, err);
-    defer snapshot.deinit(tmp);
-    const out = (try self.newArray()).asObj();
-    for (snapshot.rows) |row| {
-        const pair = (try self.newArray()).asObj();
-        try pair.appendElement(self.arena, try headersStringValue(self, row.name));
-        try pair.appendElement(self.arena, try headersStringValue(self, row.value));
-        try out.appendElement(self.arena, Value.obj(pair));
-    }
-    return out;
-}
-fn headersForEachFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const cb = if (args.len > 0) args[0] else Value.undef();
-    if (!cb.isObject() or !cb.asObj().isCallableObject()) return self.throwError("TypeError", "Headers.forEach callback is not a function");
-    const this_arg = if (args.len > 1) args[1] else Value.undef();
-    const root_mark = self.gc_temp_roots.items.len;
-    defer self.restoreTempRoots(root_mark);
-    const this_root = try self.pushTempRoot(this);
-    const cb_root = try self.pushTempRoot(cb);
-    const targ_root = try self.pushTempRoot(this_arg);
-    const tmp = gc_mod.temporaryAllocator(self.arena);
-    const snapshot = try (try headersSortedEntries(self, this)).internalElementsSnapshot(tmp);
-    defer tmp.free(snapshot);
-    const snap_root = try self.pushTempRootSlice(snapshot);
-    for (snapshot, 0..) |snap_item, idx| {
-        var scratch = self.stringScratch();
-        defer scratch.deinit();
-        const kv = try uspPairKVIn(scratch.allocator(), self.tempRoot(snap_root + idx, snap_item));
-        const val_s = try Value.strAlloc(self.arena, kv.v);
-        const key_s = try Value.strAlloc(self.arena, kv.k);
-        _ = try self.callValueWithThis(
-            self.tempRoot(cb_root, cb),
-            &.{ val_s, key_s, self.tempRoot(this_root, this) },
-            self.tempRoot(targ_root, this_arg),
-        );
-    }
-    return Value.undef();
-}
-fn headersIterFn(comptime which: enum { entries, keys, values }) value.NativeFn {
-    return struct {
-        fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-            _ = args;
-            const self: *Interpreter = @ptrCast(@alignCast(ctx));
-            var scratch = self.stringScratch();
-            defer scratch.deinit();
-            const tmp = scratch.allocator();
-            const snap = (try self.newArray()).asObj();
-            for (try (try headersSortedEntries(self, this)).internalElementsSnapshot(tmp)) |pair| {
-                const kv = try uspPairKVIn(tmp, pair);
-                switch (which) {
-                    .keys => try snap.appendElement(self.arena, try Value.strAlloc(self.arena, kv.k)),
-                    .values => try snap.appendElement(self.arena, try Value.strAlloc(self.arena, kv.v)),
-                    .entries => try snap.appendElement(self.arena, pair),
-                }
-            }
-            return try self.makeCursorIterator(Value.obj(snap));
-        }
-    }.call;
-}
-pub fn fetchHeadersFill(self: *Interpreter, this: Value, init: Value) EvalError!void {
-    if (fetchHeadersRecord(init)) |source| {
-        // Another Headers: copy its (already validated) entries.
-        const tmp = gc_mod.temporaryAllocator(self.arena);
-        const snapshot = source.snapshot(tmp, .display) catch |err| return headersThrow(self, err);
-        defer snapshot.deinit(tmp);
-        for (snapshot.rows) |row| {
-            try fetchHeadersAppendBytes(self, this, row.name, row.value);
-        }
-        return;
-    }
-    var is_sequence = init.isObject() and init.asObj().is_array;
-    if (init.isObject() and !is_sequence) {
-        if (self.env.get("Symbol")) |symbol| if (symbol.isObject()) {
-            if (symbol.asObj().getOwn("iterator")) |iterator_symbol| if (iterator_symbol.isObject() and iterator_symbol.asObj().is_symbol) {
-                const iterator = try self.getProperty(init, iterator_symbol.asObj().symbolKey());
-                is_sequence = iterator.isObject() and iterator.asObj().isCallableObject();
-            };
-        };
-    }
-    if (is_sequence) {
-        // Sequence of [name, value] sequences.
-        var entry_buf: Interpreter.RootedArgBuffer = .{};
-        defer entry_buf.deinit(self);
-        const entries = try collectIterableInto(self, &entry_buf, init);
-        for (0..entries.len) |i| {
-            var pair_buf: Interpreter.RootedArgBuffer = .{};
-            defer pair_buf.deinit(self);
-            const pair = try collectIterableInto(self, &pair_buf, entries[i]);
-            if (pair.len != 2) return self.throwError("TypeError", "Invalid header init: expected name/value pair");
-            try headersAppendRaw(self, this, pair[0], pair[1]);
-        }
-        return;
-    }
-    if (init.isObject()) {
-        // Record<string, string>: own enumerable string keys in order.
-        var key_snapshot = try self.objectOwnKeysList(init.asObj());
-        defer key_snapshot.deinit();
-        for (key_snapshot.items) |k| {
-            try headersAppendRaw(self, this, try Value.strAlloc(self.arena, value.decodeStringKey(k)), try self.getProperty(init, k));
-        }
-        return;
-    }
-    return self.throwError("TypeError", "Invalid Headers initializer");
-}
-fn headersConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = this;
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'Headers': Please use the 'new' operator");
-    const created = try fetchHeadersCreateEmpty(self);
-    if (args.len > 0 and !args[0].isUndefined() and !args[0].isNull()) try fetchHeadersFill(self, created, args[0]);
-    return forNewTarget(self, created);
-}
-fn installHeaders(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalError!void {
-    const a = env.arena;
-    const symKey = struct {
-        fn f(e: *Environment, name: []const u8) ?[]const u8 {
-            if (e.get("Symbol")) |s| if (s.isObject()) {
-                if (s.asObj().getOwn(name)) |t| if (t.isObject() and t.asObj().is_symbol) return t.asObj().symbolKey();
-            };
-            return null;
-        }
-    }.f;
-    const proto = try gc_mod.allocObj(a);
-    proto.* = .{ .proto = object_proto };
-    try setNative(a, rs, proto, "append", 2, headersAppendFn);
-    try setNative(a, rs, proto, "set", 2, headersSetFn);
-    try setNative(a, rs, proto, "get", 1, headersGetFn);
-    try setNative(a, rs, proto, "has", 1, headersHasFn);
-    try setNative(a, rs, proto, "delete", 1, headersDeleteFn);
-    try setNative(a, rs, proto, "getSetCookie", 0, headersGetSetCookieFn);
-    try setNative(a, rs, proto, "forEach", 1, headersForEachFn);
-    try setNative(a, rs, proto, "entries", 0, headersIterFn(.entries));
-    try setNative(a, rs, proto, "keys", 0, headersIterFn(.keys));
-    try setNative(a, rs, proto, "values", 0, headersIterFn(.values));
-    if (symKey(env, "iterator")) |k| try setNative(a, rs, proto, k, 0, headersIterFn(.entries));
-    if (symKey(env, "toStringTag")) |k| {
-        try proto.setOwn(a, rs, k, Value.str("Headers"));
-        try proto.setAttr(a, k, .{ .writable = false, .enumerable = false, .configurable = true });
-    }
-    const ctor = try gc_mod.allocObj(a);
-    ctor.* = .{ .native = headersConstructorFn, .native_ctor = true };
-    try installNativeProps(a, rs, ctor, "Headers", 0);
-    try ctor.setOwn(a, rs, "prototype", Value.obj(proto));
-    try ctor.setAttr(a, "prototype", .{ .writable = false, .enumerable = false, .configurable = false });
-    try setConstructor(a, rs, proto, ctor);
-    try env.put("Headers", Value.obj(ctor));
-}
+pub const fetchHeadersRecord = web_headers.fetchHeadersRecord;
+pub const fetchHeadersCreateWithRecord = web_headers.fetchHeadersCreateWithRecord;
+pub const fetchHeadersCreateEmpty = web_headers.fetchHeadersCreateEmpty;
+const fetchHeadersCreateEmptyGuarded = web_headers.fetchHeadersCreateEmptyGuarded;
+const fetchHeadersCloneWithGuard = web_headers.fetchHeadersCloneWithGuard;
+pub const fetchHeadersAppendBytes = web_headers.fetchHeadersAppendBytes;
+const fetchHeadersAppendBytesPrivileged = web_headers.fetchHeadersAppendBytesPrivileged;
+pub const fetchHeadersFill = web_headers.fetchHeadersFill;
+const headersStringValue = web_headers.headersStringValue;
 
 // ===== FormData ======================================================
 // Entries live in \x00fd as [USVString name, USVString|File value] pairs in
@@ -60758,9 +60468,9 @@ fn fetchMakeHeaders(self: *Interpreter, init_v: Value, guard: fetch_headers.Guar
     if (!init_v.isUndefined() and !init_v.isNull()) try fetchHeadersFill(self, created, init_v);
     return created.asObj();
 }
-fn fetchHeadersHasName(self: *Interpreter, headers: *value.Object, lower: []const u8) EvalError!bool {
-    const record = try headersRecord(self, Value.obj(headers));
-    return record.has(lower) catch |err| return headersThrow(self, err);
+fn fetchHeadersHasName(headers: *value.Object, lower: []const u8) EvalError!bool {
+    const record = fetchHeadersRecord(Value.obj(headers)).?;
+    return record.has(lower) catch return error.OutOfMemory;
 }
 fn fetchStoreBody(self: *Interpreter, obj: *value.Object, slot: []const u8, body: BodyExtract) EvalError!void {
     if (body.stream) |stream| {
@@ -60794,10 +60504,10 @@ fn fetchBodyIsUsed(object: *value.Object) bool {
 fn fetchBodyContentType(self: *Interpreter, object: *value.Object) EvalError!Value {
     const headers_value = object.getOwn("\x00Rheaders") orelse object.getOwn("\x00Qheaders") orelse return Value.str("");
     if (!headers_value.isObject()) return Value.str("");
-    const record = try headersRecord(self, headers_value);
+    const record = fetchHeadersRecord(headers_value).?;
     var scratch = self.stringScratch();
     defer scratch.deinit();
-    const content_type = (record.getCopy(scratch.allocator(), "content-type") catch |err| return headersThrow(self, err)) orelse "";
+    const content_type = (record.getCopy(scratch.allocator(), "content-type") catch return error.OutOfMemory) orelse "";
     return headersStringValue(self, content_type);
 }
 fn fetchEnsureBodyStream(self: *Interpreter, object: *value.Object) EvalError!?*value.Object {
@@ -60924,8 +60634,8 @@ fn responseMake(self: *Interpreter, status: u32, status_text: []const u8, header
 }
 fn responseApplyBodyCT(self: *Interpreter, headers: *value.Object, be: BodyExtract) EvalError!void {
     if (be.ctype) |ct| {
-        if (!try fetchHeadersHasName(self, headers, "content-type"))
-            try headersAppendRaw(self, Value.obj(headers), Value.str("content-type"), try Value.strAlloc(self.arena, ct));
+        if (!try fetchHeadersHasName(headers, "content-type"))
+            try fetchHeadersAppendBytes(self, Value.obj(headers), "content-type", ct);
     }
 }
 fn responseConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -61056,8 +60766,8 @@ fn responseJsonStaticFn(ctx: *anyopaque, this: Value, args: []const Value) value
         headers_init = try self.getProperty(args[1], "headers");
     }
     const headers = try fetchMakeHeaders(self, headers_init, .response);
-    if (!try fetchHeadersHasName(self, headers, "content-type"))
-        try headersAppendRaw(self, Value.obj(headers), Value.str("content-type"), Value.str("application/json"));
+    if (!try fetchHeadersHasName(headers, "content-type"))
+        try fetchHeadersAppendBytes(self, Value.obj(headers), "content-type", "application/json");
     return Value.obj(try responseMake(self, status, status_text, headers, .{ .bytes = bytes, .ctype = "application/json" }, "default", "", false));
 }
 fn responseRedirectStaticFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -61334,7 +61044,7 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
             Value.obj(configured)
         else
             try fetchHeadersCloneWithGuard(self, Value.obj(headers), .none);
-        (try headersRecord(self, Value.obj(headers))).clear();
+        fetchHeadersRecord(Value.obj(headers)).?.clear();
         try fetchHeadersFill(self, Value.obj(headers), fill_source);
     }
     const has_body = body_override != null or (!inherited_body.isUndefined() and !inherited_body.isNull());
@@ -61359,8 +61069,8 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
         try source.setOwn(self.arena, self.root_shape, "\x00QbodyUsed", Value.boolVal(true));
     };
     if (be.ctype) |ct| {
-        if (!try fetchHeadersHasName(self, headers, "content-type"))
-            try headersAppendRaw(self, Value.obj(headers), Value.str("content-type"), try Value.strAlloc(self.arena, ct));
+        if (!try fetchHeadersHasName(headers, "content-type"))
+            try fetchHeadersAppendBytes(self, Value.obj(headers), "content-type", ct);
     }
     const obj = try gc_mod.allocObj(self.arena);
     obj.* = .{};

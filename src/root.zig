@@ -130,6 +130,7 @@ test {
     _ = @import("interpreter.zig");
     _ = @import("webidl.zig");
     _ = @import("web_events.zig");
+    _ = @import("web_headers.zig");
     _ = @import("builtins.zig");
     _ = @import("unicode_normalize.zig");
     _ = @import("bytecode.zig");

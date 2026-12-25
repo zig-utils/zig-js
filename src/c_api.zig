@@ -13361,7 +13361,7 @@ fn privateFetchHeadersExistingBox(group: *CContextGroup, record: *fetch_headers.
 }
 
 fn privatePublishFetchHeadersError(context: *Context, err: fetch_headers.Error) void {
-    if (err == error.OutOfMemory) {
+    if (err == error.OutOfMemory or err == error.ValueTooLong) {
         privateSetPendingOutOfMemory(context);
         return;
     }
@@ -13379,7 +13379,7 @@ fn privatePublishFetchHeadersError(context: *Context, err: fetch_headers.Error) 
         error.InvalidName => "Invalid header name",
         error.InvalidValue => "Invalid header value",
         error.Immutable => "Headers are immutable",
-        error.OutOfMemory => unreachable,
+        error.OutOfMemory, error.ValueTooLong => unreachable,
     });
     privateSetPendingAbrupt(context, &machine, abrupt);
 }
