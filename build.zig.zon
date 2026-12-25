@@ -13,8 +13,8 @@
         // docs/threads/P7-gc-design.md. Opt-in contexts route heap cells
         // through this collector; the binding lives in src/gc.zig.
         .zig_gc = .{
-            .url = "https://codeload.github.com/zig-utils/zig-gc/tar.gz/9bdb139cb4c6cdaa37b6fa2abebcf549cfe43762",
-            .hash = "zig_gc-0.0.1-e4SVf1WzBAA0WpyH09Vg97LmvYYKPjZ9n8LBvrwGxh-V",
+            .url = "https://codeload.github.com/zig-utils/zig-gc/tar.gz/3fb69144287f7051cb310e22055c82752f573d19",
+            .hash = "zig_gc-0.1.0-e4SVf1m8CQBTHAiyR3J092-9clqWIsenHBsqE55Zwfww",
         },
     },
     .paths = .{
