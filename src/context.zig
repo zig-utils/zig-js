@@ -551,7 +551,7 @@ pub const BudgetAllocator = struct {
     fn tryRecover(self: *BudgetAllocator) bool {
         if (recovery_depth != 0) return false;
         const ctx = self.recover_ctx orelse return false;
-        if (gc_runtime.allocationRecoveryBlocked()) {
+        if (gc_runtime.allocationRecoveryBlocked() or gc_runtime.inTraceSensitiveLock()) {
             self.deferred_recovery_pending.store(true, .release);
             return false;
         }
@@ -5349,6 +5349,9 @@ pub const Context = struct {
     pub const AbortSignalOwner = struct {
         context: *Context,
         object: *value.Object,
+        /// Weak mirror of `object` cleared by zig-gc's weak pass when an
+        /// unrooted signal dies, before `relocateContextRoots` runs (#130).
+        weak_object: std.atomic.Value(?*anyopaque),
         native: value.AbortSignalNativeState = .{},
         root: PrivateStrongRoot,
         timeout: ?*AbortSignalTimeout = null,
@@ -6017,12 +6020,19 @@ pub const Context = struct {
             self.gc_state = null;
         };
         if (shared_owner) |owner| {
+            // Serialize sibling bootstrap with the GC conductor so no concurrent
+            // or parallel collection can run while the sibling is unrooted (#133).
+            owner.enterJitGcConductor();
             self.gc = owner.gc;
             self.gc_binding = owner.gc_binding;
             self.gc_cell_backing = owner.gc_cell_backing;
             self.gc_state = owner.gc_state;
-            try owner.gc_state.?.realms.beginBootstrap(owner.gpa, self);
+            owner.gc_state.?.realms.beginBootstrap(owner.gpa, self) catch |err| {
+                owner.leaveJitGcConductor();
+                return err;
+            };
             errdefer {
+                owner.leaveJitGcConductor();
                 const saved = gc_mod.setActiveContext(owner);
                 defer gc_mod.restoreActiveContext(saved);
                 owner.collectGarbage();
@@ -6199,6 +6209,7 @@ pub const Context = struct {
             owner.shared_function_code.close();
             self.shared_function_code.close();
             try owner.gc_state.?.realms.registerBootstrapped(owner.gpa, self);
+            owner.leaveJitGcConductor();
         }
         self.gc_bootstrapping = false;
         return self;
@@ -6232,9 +6243,26 @@ pub const Context = struct {
     /// working — but `exception` now identifies the exact failure. No-op without
     /// a configured heap limit: there the failure is the host allocator's, not a
     /// realm-visible one, and no reserved value exists to report.
+    pub fn setException(self: *Context, v: ?value.Value) void {
+        self.realmLock();
+        defer self.realmUnlock();
+        if (v) |val| gc_mod.barrierValue(val);
+        self.exception = v;
+    }
+
+    fn setProtectedRecordValue(self: *Context, record: *ProtectedValueRecord, v: value.Value) void {
+        self.realmLock();
+        defer self.realmUnlock();
+        gc_mod.barrierValue(v);
+        record.value = v;
+    }
+
     fn surfaceEscapedOutOfMemory(self: *Context, err: anyerror) void {
         if (err != error.OutOfMemory) return;
+        self.realmLock();
+        defer self.realmUnlock();
         if (self.exception != null) return;
+        if (self.reserved_thread_oom_error) |v| gc_mod.barrierValue(v);
         self.exception = self.reserved_thread_oom_error;
     }
 
@@ -7600,6 +7628,16 @@ pub const Context = struct {
         }
     }
 
+    pub fn lockAbortSignalTimeouts(self: *Context) void {
+        spinLockMutex(&self.abort_signal_timeout_lock);
+        gc_runtime.enterTraceSensitiveLock();
+    }
+
+    pub fn unlockAbortSignalTimeouts(self: *Context) void {
+        gc_runtime.leaveTraceSensitiveLock();
+        self.abort_signal_timeout_lock.unlock();
+    }
+
     fn refreshAbortSignalTimeoutRootLocked(owner: *AbortSignalOwner) bool {
         const self = owner.context;
         const should_root = owner.timeout != null and (owner.js_observed or owner.native_observed);
@@ -7607,6 +7645,7 @@ pub const Context = struct {
         self.realmLock();
         defer self.realmUnlock();
         if (should_root) {
+            gc_mod.barrierValue(owner.root.value);
             self.private_strong_roots.append(self.gpa, &owner.root) catch return false;
             owner.rooted = true;
             return true;
@@ -7727,6 +7766,7 @@ pub const Context = struct {
         owner.* = .{
             .context = self,
             .object = object,
+            .weak_object = .init(@ptrCast(object)),
             .root = .{ .value = value.Value.obj(object) },
         };
         owner.native = .{
@@ -7787,6 +7827,9 @@ pub const Context = struct {
         owner.deadline_ns = deadline;
         native.timeout_handle = @ptrCast(timeout);
         _ = refreshAbortSignalTimeoutRootLocked(owner);
+        // Ensure weak passes run even for unrooted `AbortSignal.timeout()` so
+        // `owner.weak_object` clears before relocation if the signal dies (#130).
+        if (!owner.rooted) self.gc_weak_work.store(true, .release);
         self.abort_signal_timeout_lock.unlock();
     }
 
@@ -7805,10 +7848,11 @@ pub const Context = struct {
             spinLockMutex(&self.abort_signal_timeout_lock);
             for (self.abort_signal_timeout_owners.items) |owner| {
                 const timeout = owner.timeout orelse continue;
-                if (timeout.generation != generation or owner.deadline_ns <= now) {
+                const dead_unrooted = !owner.rooted and owner.weak_object.load(.acquire) == null;
+                if (dead_unrooted or timeout.generation != generation or owner.deadline_ns <= now) {
                     selected = owner;
                     selected_timeout = timeout;
-                    stale = timeout.generation != generation;
+                    stale = dead_unrooted or timeout.generation != generation;
                     break;
                 }
             }
@@ -8139,6 +8183,7 @@ pub const Context = struct {
         owner.* = .{ .class_ref = class_ref, .object = object, .finish_fn = finish_fn };
         self.realmLock();
         defer self.realmUnlock();
+        gc_mod.barrierCell(object);
         try self.c_api_class_prototypes.append(self.gpa, owner);
     }
 
@@ -8325,6 +8370,7 @@ pub const Context = struct {
         );
         const handle = try self.gpa.create(ProtectedValueRecord);
         handle.* = .{ .owner = self, .value = protected };
+        gc_mod.barrierValue(protected);
         self.protected_values.appendAssumeCapacity(handle);
         return @ptrCast(handle);
     }
@@ -8395,7 +8441,7 @@ pub const Context = struct {
     /// or by destroying the Context. A released handle must never be reused.
     pub fn evaluateProtected(self: *Context, source: []const u8) HostError!*ProtectedValue {
         try self.checkHostAccess();
-        self.exception = null;
+        self.setException(null);
         const result = self.protectValue(Value.undef()) catch |err| {
             self.surfaceEscapedOutOfMemory(err);
             return err;
@@ -8405,7 +8451,7 @@ pub const Context = struct {
             if (self.terminationRequested()) return error.Terminated;
             return err;
         };
-        (try self.hostRecord(result)).value = completed;
+        self.setProtectedRecordValue(try self.hostRecord(result), completed);
         return result;
     }
 
@@ -8432,7 +8478,7 @@ pub const Context = struct {
 
     fn runHostOperation(self: *Context, operation: HostOperation) HostError!*ProtectedValue {
         try self.checkHostAccess();
-        self.exception = null;
+        self.setException(null);
         const output = self.protectValue(Value.undef()) catch |err| {
             self.surfaceEscapedOutOfMemory(err);
             return err;
@@ -8463,17 +8509,17 @@ pub const Context = struct {
             .call => |call| self.invokeHostValue(&machine, call),
         };
         const failed = if (completed) |result| failed: {
-            output_record.value = result;
+            self.setProtectedRecordValue(output_record, result);
             break :failed false;
         } else |err| failed: {
             self.surfaceEscapedOutOfMemory(err);
             if (self.terminationRequested()) return error.Terminated;
             if (err != error.Throw) return err;
-            self.exception = machine.exception;
+            self.setException(machine.exception);
             // An uncaught reserved OutOfMemoryError is the heap-limit failure
             // itself (see escapedHostError); it is not a completion to retain.
             if (self.escapedHostError(err) != error.Throw) return error.OutOfMemory;
-            output_record.value = machine.exception;
+            self.setProtectedRecordValue(output_record, machine.exception);
             break :failed true;
         };
         // Root the completion before the ordinary host checkpoint, which can
@@ -8481,7 +8527,7 @@ pub const Context = struct {
         // secondary checkpoint work exactly as evaluateWithThis does.
         if (operation == .call) machine.drainHostCheckpoint(false) catch |err| {
             if (!failed) {
-                if (err == error.Throw) self.exception = machine.exception;
+                if (err == error.Throw) self.setException(machine.exception);
                 if (self.terminationRequested()) return error.Terminated;
                 return self.escapedHostError(err);
             }
@@ -8489,7 +8535,7 @@ pub const Context = struct {
         self.collectRequestedGarbage();
         if (self.terminationRequested()) return error.Terminated;
         if (failed) {
-            self.exception = output_record.value;
+            self.setException(output_record.value);
             return error.Throw;
         }
         return output;
@@ -9543,8 +9589,26 @@ pub const Context = struct {
             full_collection = true;
         } else if (h.shouldCollectYoung()) {
             vm.trimActivationPoolFrames(self.vm_activation_pool);
-            const result = self.collectYoungAfterRootValidation(h);
-            if (result.status == .unsupported) h.collectYoung();
+            // Only attempt moving nursery compaction when all quiescent
+            // relocation safety preconditions hold; otherwise fall back to
+            // non-moving young collection (#131).
+            const can_move_quiescent = blk: {
+                if (self.gc_state) |state| {
+                    if (state.realms.owner != self or !state.realms.liveSiblingsAreQuiescent())
+                        break :blk false;
+                }
+                if (self.gc_scan_native_stack or self.gc_scan_parked_stacks) break :blk false;
+                self.lockActiveInterpreters();
+                const active_empty = self.active_interpreters.items.len == 0;
+                self.unlockActiveInterpreters();
+                break :blk active_empty;
+            };
+            if (can_move_quiescent) {
+                const result = self.collectYoungAfterRootValidation(h);
+                if (result.status == .unsupported) h.collectYoung();
+            } else {
+                h.collectYoung();
+            }
             if (self.markWorkCollectionAborted(h)) return;
         } else {
             return;
@@ -9575,6 +9639,7 @@ pub const Context = struct {
 
     pub fn collectForAllocationFailure(self: *Context, machine: ?*interp.Interpreter) bool {
         if (self.gc_bootstrapping) return false;
+        if (gc_runtime.inTraceSensitiveLock()) return false;
         const h = self.gc orelse return false;
         if (!stack_scan.supported) return false;
         if (self.gc_par_collector.load(.acquire) != null) return false;
@@ -10966,7 +11031,7 @@ pub const Context = struct {
         if (acquired_gil) self.gil.?.acquire();
         defer if (acquired_gil) self.gil.?.release();
         self.assertOwnerThread();
-        self.exception = null;
+        self.setException(null);
         const gc_saved = gc_mod.setActiveContext(self);
         defer gc_mod.restoreActiveContext(gc_saved);
         const sa_saved = strcell.setActiveArena(self.arena());
@@ -11079,7 +11144,7 @@ pub const Context = struct {
             .code_type = .global,
         };
         machine.stack_trace_call_frame = &stack_trace_frame;
-        self.exception = null;
+        self.setException(null);
         // Top-level-script dynamic `import()`: when a module host is installed,
         // resolve specifiers relative to the script's referrer path.
         if (self.mod_host != null) {
@@ -11282,7 +11347,7 @@ pub const Context = struct {
             return machine.tempRoot(result_root_mark, result);
         } else |err| {
             self.collectRequestedGarbage();
-            if (err == error.Throw) self.exception = machine.tempRoot(result_root_mark, primary_exception);
+            if (err == error.Throw) self.setException(machine.tempRoot(result_root_mark, primary_exception));
             return self.escapedHostError(err);
         }
     }
@@ -11385,7 +11450,7 @@ pub const Context = struct {
         if (self.gil) |g| if (!self.parallel_js) g.acquire();
         defer if (self.gil) |g| if (!self.parallel_js) g.release();
         self.assertOwnerThread();
-        self.exception = null;
+        self.setException(null);
         const gc_saved = gc_mod.setActiveContext(self);
         defer gc_mod.restoreActiveContext(gc_saved);
         const sa_saved = strcell.setActiveArena(self.arena());
@@ -11442,7 +11507,7 @@ pub const Context = struct {
             checkpoint_error = err;
         };
         outcome catch |err| {
-            if (err == error.Throw) self.exception = machine.tempRoot(completion_root, primary_exception);
+            if (err == error.Throw) self.setException(machine.tempRoot(completion_root, primary_exception));
             return self.escapedHostError(err);
         };
         if (checkpoint_error) |err| {
@@ -11507,7 +11572,7 @@ pub const Context = struct {
             try machine.makeError("RangeError", "Maximum call stack size exceeded.")
         else
             try machine.makeError("SyntaxError", "Cannot load or evaluate module");
-        self.exception = null;
+        self.setException(null);
         machine.exception = Value.undef();
         return Value.obj(try promise.newRejectedPromise(machine, reason));
     }
@@ -11530,7 +11595,7 @@ pub const Context = struct {
         self.collectQuiescentGarbage();
         self.collectRequestedGarbage();
         self.installPrivateModuleLoader();
-        self.exception = null;
+        self.setException(null);
 
         var machine = self.interpreter();
         try self.pushActiveInterpreter(&machine);
@@ -11545,7 +11610,7 @@ pub const Context = struct {
         const host = self.mod_host.?;
         const source = host.load(host.ctx, referrer, specifier, &path) orelse {
             machine.throwError("TypeError", "Cannot resolve module specifier") catch {};
-            self.exception = machine.exception;
+            self.setException(machine.exception);
             return self.rejectedModuleLoaderPromise(&machine, error.Throw);
         };
         const root = self.loadModule(path, source, host, &self.module_registry) catch |err|
@@ -11921,14 +11986,14 @@ pub const Context = struct {
     fn moduleError(self: *Context, msg: []const u8) RunError {
         var machine = self.interpreter();
         machine.throwError("SyntaxError", msg) catch {};
-        self.exception = machine.exception; // surface to the caller (load/link run outside evalModule)
+        self.setException(machine.exception); // surface to the caller (load/link run outside evalModule)
         return error.Throw;
     }
 
     fn moduleTypeError(self: *Context, msg: []const u8) RunError {
         var machine = self.interpreter();
         machine.throwError("TypeError", msg) catch {};
-        self.exception = machine.exception;
+        self.setException(machine.exception);
         return error.Throw;
     }
 
@@ -12130,7 +12195,7 @@ pub const Context = struct {
             // compiler can recurse (#937). Linking runs outside evalModule, so
             // surface the reason on the context the way moduleError does;
             // otherwise loaders and import() report a SyntaxError instead.
-            if (err == error.Throw) self.exception = machine.exception;
+            if (err == error.Throw) self.setException(machine.exception);
             return err;
         };
     }
@@ -12169,7 +12234,7 @@ pub const Context = struct {
         if (m.evaluated) {
             if (m.eval_error) |err| {
                 machine.exception = err;
-                self.exception = err;
+                self.setException(err);
                 return error.Throw;
             }
             return;
@@ -12187,7 +12252,7 @@ pub const Context = struct {
     fn finishModuleError(self: *Context, machine: *interp.Interpreter, m: *Module, err: interp.EvalError) interp.EvalError {
         if (err == error.Throw) {
             m.eval_error = machine.exception;
-            self.exception = machine.exception;
+            self.setException(machine.exception);
             m.evaluated = true;
             self.rejectModuleNamespaceWaiters(machine, m, machine.exception) catch {};
             if (m.completion_promise) |p| promise.reject(machine, p, machine.exception) catch {};
@@ -12285,7 +12350,7 @@ pub const Context = struct {
         if (dep.evaluated) {
             if (dep.eval_error) |err| {
                 machine.exception = err;
-                self.exception = err;
+                self.setException(err);
                 return error.Throw;
             }
             return true;
@@ -12426,7 +12491,7 @@ pub const Context = struct {
         if (rejected) {
             machine.exception = value_arg;
             m.eval_error = value_arg;
-            self.exception = value_arg;
+            self.setException(value_arg);
             m.evaluated = true;
             try self.rejectModuleNamespaceWaiters(machine, m, value_arg);
             if (m.completion_promise) |p| try promise.reject(machine, p, value_arg);
@@ -12457,7 +12522,7 @@ pub const Context = struct {
         while (!m.evaluated and rounds < 10_000) : (rounds += 1) {
             if (m.eval_error) |err| {
                 machine.exception = err;
-                self.exception = err;
+                self.setException(err);
                 return error.Throw;
             }
             const before = self.microtaskPendingLen(machine);

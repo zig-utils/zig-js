@@ -142,6 +142,7 @@ pub const Frame = struct {
     /// per minor cycle marks its slots and records whether this frame's chain
     /// still reaches a cell that stays young, for the closures that skip it.
     gc_minor_trace_epoch: u64 = 0,
+    gc_relocate_epoch: u64 = 0,
     /// Set once a collector has traced a Function whose captured chain
     /// includes this frame. Old Function cells are not rescanned by minor
     /// collections, so only a flagged frame can be reachable from one; its
@@ -3010,8 +3011,7 @@ fn nativePrepareClassPrivateEnvironment(vm: *Interpreter, exec: *Exec, template:
     else
         null;
     vm.env.class_outer_private_map = outer_private_map;
-    vm.env.class_outer_code_owner = rooted_outer_owner;
-    if (rooted_outer_owner) |o| gc_mod.barrierCellFrom(vm.env, o);
+    vm.env.setClassOuterCodeOwner(rooted_outer_owner);
     vm.env.class_private_environment_active = true;
     vm.env.class_owns_code_arena = prepared.code_owner != null;
     vm.call_state.current_private_map = prepared.map;
@@ -10338,8 +10338,7 @@ fn runChunk(
                 const kind_index = stack.items.len - 1;
                 if (kind == .throw) {
                     const thrown = stack.items[kind_index - 1];
-                    vm.env.dispose_pending = thrown;
-                    gc_mod.barrierValueFrom(vm.env, thrown);
+                    vm.env.setDisposePending(thrown);
                     stack.items[kind_index - 1] = Value.undef();
                     stack.items[kind_index] = Value.num(@floatFromInt(@backingInt(Completion.normal)));
                 }
@@ -10362,8 +10361,7 @@ fn runChunk(
                         else => vm.tempRoot(err_root, this_err),
                     };
                 } else vm.tempRoot(err_root, this_err);
-                vm.env.dispose_pending = chained;
-                gc_mod.barrierValueFrom(vm.env, chained);
+                vm.env.setDisposePending(chained);
             },
             .enter_with => {
                 // `with (obj)`: push an object Environment Record. ToObject(obj)
@@ -11374,8 +11372,7 @@ fn runChunk(
                 else
                     null;
                 vm.env.class_outer_private_map = outer_private_map;
-                vm.env.class_outer_code_owner = rooted_outer_owner;
-                if (rooted_outer_owner) |o| gc_mod.barrierCellFrom(vm.env, o);
+                vm.env.setClassOuterCodeOwner(rooted_outer_owner);
                 vm.env.class_private_environment_active = true;
                 vm.env.class_owns_code_arena = prepared.code_owner != null;
                 vm.call_state.current_private_map = prepared.map;
@@ -11849,9 +11846,11 @@ fn claimActiveAsyncResume(generator: *Generator, root: *interp.ActiveGeneratorRo
 
 fn releaseActiveAsyncResume(vm: *Interpreter, generator: *Generator, root: *interp.ActiveGeneratorRoot) void {
     // `execLoop` must have withdrawn its nested exact-safepoint root before the
-    // native tail publishes the execution handoff. Service any open parallel
-    // request while this owner can still trace the activation itself.
+    // native tail publishes the execution handoff. Force re-publication of this
+    // activation in case it mutated after an earlier safepoint published it for
+    // the current parallel GC generation (#132).
     std.debug.assert(!root.trace_owned.load(.acquire));
+    generator.gc_published_gen.store(0, .release);
     vm.serviceGcSafepoint();
     root.publication_owned.store(false, .release);
     generator.gc_publication_owner_active.store(false, .release);
@@ -11990,7 +11989,12 @@ fn genResume(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKind, val: Va
     }
 
     g.running.store(true, .monotonic);
-    defer g.running.store(false, .monotonic);
+    defer {
+        // Force parallel GC re-publication if the generator mutated after an
+        // earlier safepoint published it in this generation (#132).
+        g.gc_published_gen.store(0, .release);
+        g.running.store(false, .monotonic);
+    }
     g.started = true;
     g.suspended = false;
 
@@ -12401,12 +12405,7 @@ const AsyncDisposeCompletion = struct {
 };
 
 fn clearDisposables(env: *Environment) void {
-    if (env.bindings_allocator != null) {
-        env.disposables.deinit(env.bindingAllocator());
-        env.disposables = .empty;
-    } else {
-        env.disposables.clearRetainingCapacity();
-    }
+    env.clearDisposablesLocked();
 }
 
 fn suppressDisposeError(vm: *Interpreter, pending: ?Value, this_err: Value) EvalError!Value {
@@ -12633,7 +12632,7 @@ fn completeAsyncWithDisposal(vm: *Interpreter, g: *Generator, result_value: Valu
     defer vm.restoreTempRoots(roots);
     var combined_pending = pending;
     if (g.env.dispose_pending) |earlier| {
-        g.env.dispose_pending = null;
+        g.env.setDisposePending(null);
         if (pending) |this_err| {
             combined_pending = try suppressDisposeError(
                 vm,
@@ -13611,7 +13610,8 @@ pub fn traceNativePrivateData(o: *value.Object, v: anytype) void {
     }
     if (nf == asyncOnFulfill or nf == asyncOnReject or
         nf == agOnFulfill or nf == agOnReject or
-        nf == agReturnFulfill or nf == agReturnReject)
+        nf == agReturnFulfill or nf == agReturnReject or
+        nf == agReturnFinallyFulfill)
     {
         const g: *Generator = @ptrCast(@alignCast(pd));
         v.mark(g);
@@ -13642,6 +13642,7 @@ pub fn relocateNativePrivateData(o: *value.Object, v: anytype) void {
     if (nf == asyncOnFulfill or nf == asyncOnReject or
         nf == agOnFulfill or nf == agOnReject or
         nf == agReturnFulfill or nf == agReturnReject or
+        nf == agReturnFinallyFulfill or
         nf == agDoneReturnFulfill or nf == agDoneReturnReject)
     {
         gc_relocation.rewriteOptionalSlot(v, anyopaque, &o.private_data);

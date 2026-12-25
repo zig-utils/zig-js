@@ -1390,6 +1390,7 @@ fn tableConstructor(ctx: *anyopaque, _: Value, args: []const Value) value.HostEr
     owner.* = .{ .store = store, .arena = self.arena, .table = table, .wrapper = object, .refs = refs };
     owner.gc_state = .{
         .context = @ptrCast(owner),
+        .trace = traceTableOwnerGcRoots,
         .verify = traceTableOwnerGcRoots,
         .relocate = relocateTableOwnerGcRoots,
     };
@@ -2089,6 +2090,7 @@ fn globalConstructor(ctx: *anyopaque, _: Value, args: []const Value) value.HostE
     owner.* = .{ .store = store, .glob = glob, .wrapper = object };
     owner.gc_state = .{
         .context = @ptrCast(owner),
+        .trace = traceGlobalOwnerGcRoots,
         .verify = traceGlobalOwnerGcRoots,
         .relocate = relocateGlobalOwnerGcRoots,
     };
@@ -2753,6 +2755,7 @@ fn wrapDefinedGlobal(self: *Interpreter, descriptor: *InstanceDescriptor, store:
     owner.* = .{ .store = store, .glob = glob, .wrapper = object, .owns_native = false };
     owner.gc_state = .{
         .context = @ptrCast(owner),
+        .trace = traceGlobalOwnerGcRoots,
         .verify = traceGlobalOwnerGcRoots,
         .relocate = relocateGlobalOwnerGcRoots,
     };
@@ -2835,6 +2838,7 @@ fn wrapDefinedTable(
     owner.* = .{ .store = store, .arena = self.arena, .table = table, .wrapper = object, .owns_native = false, .refs = refs };
     owner.gc_state = .{
         .context = @ptrCast(owner),
+        .trace = traceTableOwnerGcRoots,
         .verify = traceTableOwnerGcRoots,
         .relocate = relocateTableOwnerGcRoots,
     };

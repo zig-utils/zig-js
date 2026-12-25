@@ -244,14 +244,13 @@ pub fn scanRecord(rec: *const ParkScan, v: anytype) void {
     v.markConservativeWords(@ptrFromInt(lo), words);
 }
 
-/// Callee-saved general-purpose registers per target ABI. A live `Value`'s `*Object`
-/// word can sit in one of these across the collection call, where the ordinary
-/// stack scan would miss it; we spill them into a buffer and explicitly mark
-/// them so the conservative pass picks them up on every ABI (including Win64's
-/// additional callee-saved `rdi`/`rsi` registers, #500 / #1252).
+/// Callee-saved general-purpose + FP/SIMD registers per target ABI. A live
+/// `Value` word can sit in a GPR or FP/SIMD callee-saved register (`d8–d15` on
+/// AArch64, `xmm6–xmm15` on Win64 x86-64) across collection, so we spill all of
+/// them into the buffer and mark them explicitly (#500 / #1252 / #150).
 pub const spill_count: usize = switch (builtin.cpu.arch) {
-    .aarch64, .aarch64_be => 11, // x19–x28, x29 (fp)
-    .x86_64 => if (builtin.os.tag == .windows) 8 else 6, // Win64 adds rdi, rsi to rbx, rbp, r12–r15
+    .aarch64, .aarch64_be => 11 + 8, // x19–x28, x29 (fp), d8–d15
+    .x86_64 => if (builtin.os.tag == .windows) 8 + 20 else 6, // Win64 adds rdi, rsi, xmm6–xmm15 (10 * 16B = 20 usize)
     else => 1,
 };
 
@@ -264,13 +263,17 @@ inline fn spillRegisters(buf: *[spill_count]usize) void {
             \\stp x25, x26, [%[b], #48]
             \\stp x27, x28, [%[b], #64]
             \\str x29, [%[b], #80]
+            \\stp d8, d9, [%[b], #88]
+            \\stp d10, d11, [%[b], #104]
+            \\stp d12, d13, [%[b], #120]
+            \\stp d14, d15, [%[b], #136]
             :
             : [b] "r" (buf),
             : .{ .memory = true }),
         // Spill each callee-saved register to a memory output (a per-register
         // `=m` slot, so the source registers are never clobbered mid-sequence),
         // then copy into `buf`. On Windows x64 (`builtin.os.tag == .windows`),
-        // `rdi` and `rsi` are also callee-saved and must be rooted (#500 / #1252).
+        // `rdi`, `rsi`, and `xmm6–xmm15` are also callee-saved (#500 / #1252 / #150).
         .x86_64 => {
             var r0: usize = undefined;
             var r1: usize = undefined;
@@ -281,6 +284,7 @@ inline fn spillRegisters(buf: *[spill_count]usize) void {
             if (comptime builtin.os.tag == .windows) {
                 var r6: usize = undefined;
                 var r7: usize = undefined;
+                var xmm_buf: [20]usize align(16) = undefined;
                 asm volatile (
                     \\movq %%rbx, %[r0]
                     \\movq %%rbp, %[r1]
@@ -290,6 +294,16 @@ inline fn spillRegisters(buf: *[spill_count]usize) void {
                     \\movq %%r15, %[r5]
                     \\movq %%rdi, %[r6]
                     \\movq %%rsi, %[r7]
+                    \\movdqu %%xmm6, 0(%[xb])
+                    \\movdqu %%xmm7, 16(%[xb])
+                    \\movdqu %%xmm8, 32(%[xb])
+                    \\movdqu %%xmm9, 48(%[xb])
+                    \\movdqu %%xmm10, 64(%[xb])
+                    \\movdqu %%xmm11, 80(%[xb])
+                    \\movdqu %%xmm12, 96(%[xb])
+                    \\movdqu %%xmm13, 112(%[xb])
+                    \\movdqu %%xmm14, 128(%[xb])
+                    \\movdqu %%xmm15, 144(%[xb])
                     : [r0] "=m" (r0),
                       [r1] "=m" (r1),
                       [r2] "=m" (r2),
@@ -298,7 +312,7 @@ inline fn spillRegisters(buf: *[spill_count]usize) void {
                       [r5] "=m" (r5),
                       [r6] "=m" (r6),
                       [r7] "=m" (r7),
-                    :
+                    : [xb] "r" (&xmm_buf),
                     : .{ .memory = true });
                 buf[0] = r0;
                 buf[1] = r1;
@@ -308,6 +322,7 @@ inline fn spillRegisters(buf: *[spill_count]usize) void {
                 buf[5] = r5;
                 buf[6] = r6;
                 buf[7] = r7;
+                @memcpy(buf[8..28], &xmm_buf);
             } else {
                 asm volatile (
                     \\movq %%rbx, %[r0]
@@ -456,6 +471,12 @@ pub fn boundsKnown() bool {
 /// scanned range, and caller-saved registers holding live values across the
 /// collection call are spilled to the stack by the ABI, so both are covered.
 pub fn scan(v: anytype) bool {
+    // Route through a `noinline` trampoline so the compiler flushes all
+    // caller-saved registers to the stack before `spillRegisters` + stack scan.
+    return @call(.never_inline, scanNoInline, .{v});
+}
+
+fn scanNoInline(v: anytype) bool {
     if (!supported) return false;
     // A scan needs an upper bound: either the registered JS-entry frame or, for
     // a thread with no frame registered, the OS stack base. With neither, fall

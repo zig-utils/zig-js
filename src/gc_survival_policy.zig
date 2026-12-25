@@ -243,7 +243,10 @@ pub const PretenureController = struct {
         var active: u32 = 0;
         const alpha = @min(cfg.ewma_alpha_permille, 1000);
         for (&self.slots) |*slot| {
-            if (slot.state.load(.acquire) != 2) continue;
+            // Claim exclusive ownership (`2 -> 1`) so concurrent `recordSiteBytes`
+            // eviction cannot race our EWMA/pretenure state update (#149).
+            if (slot.state.cmpxchgStrong(2, 1, .acq_rel, .acquire) != null) continue;
+            defer slot.state.store(2, .release);
             const alloc_b = slot.allocated_bytes.swap(0, .acq_rel);
             const surv_b = slot.survived_bytes.swap(0, .acq_rel);
             var is_pret = slot.pretenured.load(.acquire) != 0;

@@ -16874,6 +16874,7 @@ export fn Bun__StrongRef__new(global: JSContextRef, encoded: EncodedValue) callc
     };
     group.primary.realmLock();
     defer group.primary.realmUnlock();
+    gc_mod.barrierValue(internal);
     group.primary.private_strong_roots.append(group.primary.gpa, &ref.root) catch return null;
     ok = true;
     return ref;
@@ -16891,6 +16892,7 @@ export fn Bun__StrongRef__set(ref: ?*PrivateStrongRef, global: JSContextRef, enc
     if (!strong.alive) return;
     // Publish the traced value and consumer-visible encoding as one operation
     // with respect to the collector's root snapshot.
+    gc_mod.barrierValue(internal);
     strong.root.value = internal;
     strong.root.boxed_slot = boxed_slot;
     strong.encoded = encoded;
@@ -17071,6 +17073,7 @@ export fn MarkedArgumentBuffer__append(raw: ?*anyopaque, encoded: EncodedValue) 
         primary.gpa.destroy(root);
         return;
     };
+    gc_mod.barrierValue(boxed.value);
     primary.private_strong_roots.appendAssumeCapacity(root);
     buffer.roots.appendAssumeCapacity(root);
     buffer.values.appendAssumeCapacity(encoded);
@@ -17110,6 +17113,7 @@ export fn JSCommonJSExtensions__appendFunction(global: JSContextRef, encoded: En
         return std.math.maxInt(u32);
     };
     const index: u32 = @intCast(context.private_commonjs_functions.items.len);
+    gc_mod.barrierValue(internal);
     context.private_commonjs_functions.appendAssumeCapacity(root);
     context.private_strong_roots.appendAssumeCapacity(root);
     context.realmUnlock();
@@ -17122,6 +17126,7 @@ export fn JSCommonJSExtensions__setFunction(global: JSContextRef, index: u32, en
     context.realmLock();
     defer context.realmUnlock();
     if (index >= context.private_commonjs_functions.items.len) return;
+    gc_mod.barrierValue(internal);
     context.private_commonjs_functions.items[index].value = internal;
 }
 
@@ -22237,6 +22242,7 @@ fn valueProtectInContext(c: *Context, boxed: *Boxed, raw: *anyopaque) bool {
     // VM exactly once after removing the root.
     if (group) |owner| if (!owner.retain()) return false;
     const new_idx = root_context.c_api_handles.items.len;
+    gc_mod.barrierValue(boxed.value);
     root_context.c_api_handles.appendAssumeCapacity(.{
         .ref = raw,
         .count = 1,

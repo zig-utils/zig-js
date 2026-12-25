@@ -522,6 +522,11 @@ pub const ArrayBufferData = struct {
     /// The live buffer exposed by a WebAssembly.Memory. Ordinary JS transfer
     /// operations must not detach it; only Memory.grow may replace/detach it.
     is_wasm_memory: bool = false,
+    /// Under parallel mode (`Object.element_locks_enabled`), lock-free `bytes()`
+    /// seqlock readers may briefly observe the previous `local_data` slice across
+    /// `ArrayBuffer.prototype.resize`. Retain replaced slabs here until GC
+    /// finalization instead of freeing them immediately (#147).
+    retired_local_data: std.ArrayListUnmanaged([]u8) = .empty,
 
     /// The buffer's live bytes: the shared storage's published slice for a
     /// SharedArrayBuffer (always current, even after another realm grows it),
@@ -2354,6 +2359,27 @@ pub fn ObjectNameMapUnmanaged(comptime MapValue: type) type {
             if (tracks_bloom) self.bloom |= nameBloomBits(key);
         }
 
+        pub fn ensureUnusedCapacity(
+            self: *@This(),
+            allocator: std.mem.Allocator,
+            additional: u32,
+            context: ObjectNameHashContext,
+        ) std.mem.Allocator.Error!void {
+            std.debug.assert(!self.isShared());
+            try self.index.ensureUnusedCapacityContext(allocator, additional, context);
+        }
+
+        pub fn putAssumeCapacity(
+            self: *@This(),
+            key: []const u8,
+            map_value: MapValue,
+            context: ObjectNameHashContext,
+        ) void {
+            std.debug.assert(!self.isShared());
+            self.index.putAssumeCapacityContext(key, map_value, context);
+            if (tracks_bloom) self.bloom |= nameBloomBits(key);
+        }
+
         pub fn fetchRemove(self: *@This(), context: ?ObjectNameHashContext, key: []const u8) ?Index.KV {
             std.debug.assert(!self.isShared());
             return self.index.fetchRemoveContext(key, context orelse return null);
@@ -2847,6 +2873,7 @@ pub const WasmInstanceGcState = struct {
 /// variant from widening every Object cold sidecar.
 pub const WasmOwnerGcState = struct {
     context: ?*anyopaque = null,
+    trace: ?WasmGcTraceRootsFn = null,
     verify: ?WasmGcTraceRootsFn = null,
     relocate: ?WasmGcRelocateRootsFn = null,
 };
@@ -3858,13 +3885,25 @@ pub const Object = struct {
                 .buffer_obj = cold.rare.wasm_memory.buffer_obj,
                 .owner_obj = cold.rare.wasm_memory.owner_obj,
             },
-            .wasm_table => .{
-                .table_refs = cold.rare.wasm_table.refs,
-                .owner_obj = cold.rare.wasm_table.owner_obj,
+            .wasm_table => table: {
+                const state = cold.rare.wasm_table;
+                const gc_state = state.gc_state;
+                break :table .{
+                    .table_refs = state.refs,
+                    .owner_obj = state.owner_obj,
+                    .gc_trace_context = if (gc_state) |trace| trace.context else null,
+                    .gc_trace = if (gc_state) |trace| trace.trace orelse trace.verify else null,
+                };
             },
-            .wasm_global => .{
-                .global_ref = cold.rare.wasm_global.ref,
-                .owner_obj = cold.rare.wasm_global.owner_obj,
+            .wasm_global => global: {
+                const state = cold.rare.wasm_global;
+                const gc_state = state.gc_state;
+                break :global .{
+                    .global_ref = state.ref,
+                    .owner_obj = state.owner_obj,
+                    .gc_trace_context = if (gc_state) |trace| trace.context else null,
+                    .gc_trace = if (gc_state) |trace| trace.trace orelse trace.verify else null,
+                };
             },
             .wasm_function => .{ .owner_obj = cold.rare.wasm_function.owner_obj },
             .wasm_tag => .{ .owner_obj = cold.rare.wasm_tag.owner_obj },
@@ -4034,6 +4073,8 @@ pub const Object = struct {
 
     pub fn setWeakRefTarget(self: *Object, fallback: std.mem.Allocator, target: *Object) std.mem.Allocator.Error!void {
         const state = try self.ensureRare(fallback, .weak_ref, .{ .target = target });
+        // Old-generation WeakRef must be remembered for minor GC pruning (#141).
+        gc_runtime.barrierWeak(@ptrCast(self));
         if (state.target != target) {
             const backing_locked = self.lockBacking();
             defer self.unlockBacking(backing_locked);
@@ -5989,7 +6030,12 @@ pub const Object = struct {
             allocator.destroy(records);
             cold.finalization_records = null;
         };
-        try records.list.append(allocator, record);
+        // Reserve capacity BEFORE firing GC barriers so a collection triggered
+        // by growth cannot promote `self` after barriers ran as no-ops (#140).
+        try records.list.ensureUnusedCapacity(allocator, 1);
+        gcBarrier(self, record.held);
+        gc_runtime.barrierWeak(@ptrCast(self));
+        records.list.appendAssumeCapacity(record);
     }
 
     fn maybeShrinkFinalizationRecords(self: *Object, records: *FinalizationRecordList) void {
@@ -6714,7 +6760,7 @@ pub const Object = struct {
     /// by `lockProperties`.
     pub inline fn attrsMap(self: *const Object) ?*ObjectNameMapUnmanaged(PropAttr) {
         const cold = self.coldState() orelse return null;
-        return @atomicLoad(?*ObjectNameMapUnmanaged(PropAttr), &cold.attrs, .monotonic);
+        return @atomicLoad(?*ObjectNameMapUnmanaged(PropAttr), &cold.attrs, .acquire);
     }
 
     /// The attributes of own property `name` (all-true default if no override).
@@ -6963,9 +7009,10 @@ pub const Object = struct {
         const hash_context = try self.candidateNameHashContext();
         const owned_name = try alloc.dupe(u8, name);
         errdefer alloc.free(owned_name);
+        try elements.ensureUnusedCapacity(alloc, 1, hash_context);
         if (get) |g| gcBarrier(self, g);
         if (set) |s| gcBarrier(self, s);
-        try elements.put(alloc, owned_name, .{ .accessor = .{ .get = get, .set = set } }, hash_context);
+        elements.putAssumeCapacity(owned_name, .{ .accessor = .{ .get = get, .set = set } }, hash_context);
         self.publishNameHashContext(hash_context);
     }
 
@@ -6992,6 +7039,7 @@ pub const Object = struct {
         const hash_context = try self.candidateNameHashContext();
         const owned_name = try alloc.dupe(u8, name);
         errdefer alloc.free(owned_name);
+        try elements.ensureUnusedCapacity(alloc, 1, hash_context);
         switch (elem) {
             .field => |v| gcBarrier(self, v),
             .method => |v| gcBarrier(self, v),
@@ -7000,7 +7048,7 @@ pub const Object = struct {
                 if (acc.set) |s| gcBarrier(self, s);
             },
         }
-        try elements.put(alloc, owned_name, elem, hash_context);
+        elements.putAssumeCapacity(owned_name, elem, hash_context);
         self.publishNameHashContext(hash_context);
     }
 
@@ -7636,12 +7684,12 @@ pub const Object = struct {
     }
 
     pub fn setOwnUnlocked(self: *Object, arena: std.mem.Allocator, root: *Shape, name: []const u8, v: Value) std.mem.Allocator.Error!void {
-        gcBarrier(self, v); // stored into this cell's slots on either path below
         const base = self.shape orelse root;
         // A cached transition edge proves the name absent (or names the slot a
         // cached deletion removed) without walking the parent chain.
         const transition = switch (try base.planDataWrite(name)) {
             .present => |slot| {
+                gcBarrier(self, v);
                 self.slotsItems()[slot] = v;
                 return;
             },
@@ -7676,9 +7724,11 @@ pub const Object = struct {
         }
         const target_slot = transition.slot;
         if (target_slot < self.slotsItems().len) {
+            gcBarrier(self, v);
             self.slotsItems()[target_slot] = v;
         } else {
             try self.appendSlot(arena, v);
+            gcBarrier(self, v);
         }
         self.publishShapeUnlocked(child);
         if (consumed_conversion) {
@@ -7920,8 +7970,8 @@ pub const Object = struct {
         if (child.name == null or self.accessorsMap() != null or
             self.keyOrder() != null or self.attrsMap() != null or !self.isExtensible()) return false;
 
-        gcBarrier(self, v);
         try self.appendSlot(arena, v);
+        gcBarrier(self, v);
         self.publishShapeUnlocked(child);
         if (canonicalIndex(child.name.?) != null) {
             self.has_indexed_property.store(true, .monotonic);

@@ -1632,6 +1632,9 @@ pub const Environment = struct {
     /// immutable after initialization, allowing precise Environment edges to
     /// skip broad heap-membership scans during tracing.
     gc_managed: bool = false,
+    /// World-stopped relocation pass epoch so non-GC-managed Environments
+    /// reachable from multiple roots are relocated at most once (#134).
+    gc_relocate_epoch: u64 = 0,
     /// Stable `%Object.prototype%` for this realm. Only the root environment
     /// owns a value; object allocation walks to that root and caches the
     /// intrinsic there so lexical shadowing, global replacement, and temporary
@@ -2576,6 +2579,43 @@ pub const Environment = struct {
         self.direct_eval_forward_target = null;
     }
 
+    pub fn setDisposePending(self: *Environment, val: ?Value) void {
+        if (val) |v| self.barrierStoredValue(v);
+        const locked = self.lockBindingsForWrite();
+        defer self.unlockBindingsForWrite(locked);
+        self.dispose_pending = val;
+    }
+
+    pub fn setClassOuterCodeOwner(self: *Environment, owner: ?*value.Object) void {
+        if (owner) |o| gc_mod.barrierCellFrom(self, o);
+        const locked = self.lockBindingsForWrite();
+        defer self.unlockBindingsForWrite(locked);
+        self.class_outer_code_owner = owner;
+    }
+
+    pub fn clearDisposablesLocked(self: *Environment) void {
+        var stolen: std.ArrayListUnmanaged(Disposable) = .empty;
+        const alloc = self.bindings_allocator;
+        {
+            const locked = self.lockBindingsForWrite();
+            defer self.unlockBindingsForWrite(locked);
+            if (alloc != null) {
+                stolen = self.disposables;
+                self.disposables = .empty;
+            } else {
+                self.disposables.clearRetainingCapacity();
+            }
+        }
+        if (alloc) |a| stolen.deinit(a);
+    }
+
+    pub fn popDisposableLocked(self: *Environment) ?Disposable {
+        const locked = self.lockBindingsForWrite();
+        defer self.unlockBindingsForWrite(locked);
+        if (self.disposables.items.len == 0) return null;
+        return self.disposables.pop();
+    }
+
     /// Clear a completed private activation while retaining its static binding
     /// layout for the next call of the same AST. Values are overwritten with
     /// `undefined` under the trace lock so the cache retains no user object
@@ -2583,29 +2623,35 @@ pub const Environment = struct {
     /// by releaseCallEnvironment; only bounded parameter/declaration spelling
     /// tables survive.
     pub fn resetForCallReuse(self: *Environment) void {
-        const locked = self.lockBindingsForWrite();
-        defer self.unlockBindingsForWrite(locked);
-        var values = self.vars.valueIterator();
-        while (values.next()) |slot| slot.* = Value.undef();
-        if (self.bindings_allocator) |a| {
-            self.disposables.deinit(a);
-            self.disposables = .empty;
-        } else {
-            self.disposables.clearRetainingCapacity();
+        var stolen_disposables: std.ArrayListUnmanaged(Disposable) = .empty;
+        const alloc = self.bindings_allocator;
+        {
+            const locked = self.lockBindingsForWrite();
+            defer self.unlockBindingsForWrite(locked);
+            var values = self.vars.valueIterator();
+            while (values.next()) |slot| slot.* = Value.undef();
+            if (alloc != null) {
+                stolen_disposables = self.disposables;
+                self.disposables = .empty;
+            } else {
+                self.disposables.clearRetainingCapacity();
+            }
+            self.dispose_pending = null;
+            self.dispose_needs_await = false;
+            self.dispose_has_awaited = false;
+            self.parent = null;
+            self.object_proto_intrinsic = null;
+            std.debug.assert(self.realm_intrinsics == null);
+            self.captured.store(false, .monotonic);
+            self.fn_scope = false;
+            self.private_activation.store(false, .monotonic);
+            self.fn_body = false;
+            self.is_catch_param = false;
+            self.with_object = null;
+            self.direct_eval_forward_target = null;
+            self.class_outer_code_owner = null;
         }
-        self.dispose_pending = null;
-        self.dispose_needs_await = false;
-        self.dispose_has_awaited = false;
-        self.parent = null;
-        self.object_proto_intrinsic = null;
-        std.debug.assert(self.realm_intrinsics == null);
-        self.captured.store(false, .monotonic);
-        self.fn_scope = false;
-        self.private_activation.store(false, .monotonic);
-        self.fn_body = false;
-        self.is_catch_param = false;
-        self.with_object = null;
-        self.direct_eval_forward_target = null;
+        if (alloc) |a| stolen_disposables.deinit(a);
     }
 
     pub fn finalizeOwnedBindingStorage(self: *Environment) void {
@@ -6061,7 +6107,7 @@ pub const Interpreter = struct {
             has_pending = true;
             pending_val = p;
         }
-        env.dispose_pending = null;
+        env.setDisposePending(null);
         env.dispose_needs_await = false;
         env.dispose_has_awaited = false;
         const pending_root = try self.pushTempRoot(pending_val);
@@ -6135,12 +6181,7 @@ pub const Interpreter = struct {
             };
         }
         const cur_env = self.tempEnvRoot(env_root, env);
-        if (cur_env.bindings_allocator != null) {
-            cur_env.disposables.deinit(cur_env.bindingAllocator());
-            cur_env.disposables = .empty;
-        } else {
-            cur_env.disposables.clearRetainingCapacity();
-        }
+        cur_env.clearDisposablesLocked();
         return if (has_pending) self.tempRoot(pending_root, pending_val) else null;
     }
 
@@ -6153,18 +6194,16 @@ pub const Interpreter = struct {
             has_pending = true;
             pending_val = p;
         }
-        env.dispose_pending = null;
+        env.setDisposePending(null);
         const pending_root = try self.pushTempRoot(pending_val);
         defer self.restoreTempRoots(pending_root);
-        while (self.tempEnvRoot(env_root, env).disposables.items.len > 0) {
+        while (true) {
             const cur_env = self.tempEnvRoot(env_root, env);
-            const idx = cur_env.disposables.items.len - 1;
-            const d = cur_env.disposables.items[idx];
-            // Root method and value BEFORE removing from `disposables`, because
-            // a moving GC during `callValueWithThis` can relocate both cells.
+            const d = cur_env.popDisposableLocked() orelse break;
+            // Root method and value immediately after popping so a moving GC
+            // during `callValueWithThis` can relocate both cells safely.
             const disp_roots = try self.pushTempRootSlice(&.{ d.method, d.value });
             defer self.restoreTempRoots(disp_roots);
-            self.tempEnvRoot(env_root, env).disposables.shrinkRetainingCapacity(idx);
             var dispose_err: ?Value = null;
             // The caller awaits the returned value and resumes with another
             // step; the error accumulated so far must already be back on the
@@ -6182,13 +6221,7 @@ pub const Interpreter = struct {
                 if (d.is_async) {
                     post_env.dispose_has_awaited = true;
                     post_env.dispose_needs_await = false;
-                    if (has_pending) {
-                        const p = self.tempRoot(pending_root, pending_val);
-                        post_env.barrierStoredValue(p);
-                        post_env.dispose_pending = p;
-                    } else {
-                        post_env.dispose_pending = null;
-                    }
+                    post_env.setDisposePending(if (has_pending) self.tempRoot(pending_root, pending_val) else null);
                     // For `await using` falling back to `[Symbol.dispose]`,
                     // discard `rv` and yield `undefined` to Await(undefined).
                     return if (d.await_result) rv else Value.undef();
@@ -6217,39 +6250,20 @@ pub const Interpreter = struct {
                 }
             }
             const post_env = self.tempEnvRoot(env_root, env);
-            if (has_pending) {
-                const p = self.tempRoot(pending_root, pending_val);
-                post_env.barrierStoredValue(p);
-                post_env.dispose_pending = p;
-            } else {
-                post_env.dispose_pending = null;
-            }
+            post_env.setDisposePending(if (has_pending) self.tempRoot(pending_root, pending_val) else null);
         }
         const final_env = self.tempEnvRoot(env_root, env);
         if (final_env.dispose_needs_await and !final_env.dispose_has_awaited) {
             final_env.dispose_has_awaited = true;
             final_env.dispose_needs_await = false;
-            if (has_pending) {
-                const p = self.tempRoot(pending_root, pending_val);
-                final_env.barrierStoredValue(p);
-                final_env.dispose_pending = p;
-            } else {
-                final_env.dispose_pending = null;
-            }
+            final_env.setDisposePending(if (has_pending) self.tempRoot(pending_root, pending_val) else null);
             return Value.undef();
         }
         final_env.dispose_needs_await = false;
         final_env.dispose_has_awaited = false;
-        clear: {
-            if (final_env.bindings_allocator != null) {
-                final_env.disposables.deinit(final_env.bindingAllocator());
-                final_env.disposables = .empty;
-                break :clear;
-            }
-            final_env.disposables.clearRetainingCapacity();
-        }
+        final_env.clearDisposablesLocked();
         if (has_pending) {
-            final_env.dispose_pending = null;
+            final_env.setDisposePending(null);
             self.exception = self.tempRoot(pending_root, pending_val);
             return error.Throw;
         }
@@ -9372,6 +9386,8 @@ pub const Interpreter = struct {
         // owner barrier saw; have the next minor cycle trace it.
         gc_mod.rememberFunction(func);
         if (func.compiledChunk()) |chunk| gc_mod.barrierChunkConstants(chunk);
+        if (func.gen_chunk) |chunk| gc_mod.barrierChunkConstants(chunk);
+        if (func.async_chunk) |chunk| gc_mod.barrierChunkConstants(chunk);
         gc_mod.barrierFunctionEdge(func, fproto);
         gc_mod.barrierFunctionEdge(func, func.code_owner);
         try installFunctionProps(self.arena, self.root_shape, obj, fnode.params, func.name);
@@ -9968,7 +9984,7 @@ pub const Interpreter = struct {
         ) void {
             if (!self.owns_source_nodes or !compiler_mod.SharedFunctionCode.wanted(fnode)) return;
             self.acquire();
-            defer self.lock.unlock();
+            defer self.release();
             const alloc = self.arena_state.allocator();
             const record = alloc.create(compiler_mod.SharedFunctionCode) catch return;
             record.* = code;
@@ -9982,7 +9998,7 @@ pub const Interpreter = struct {
 
         pub fn trackJitChunk(self: *OwnedCodeArena, owner: *jit.Owner, chunk: *bc.Chunk) bool {
             self.acquire();
-            defer self.lock.unlock();
+            defer self.release();
             if (self.jit_owner) |existing| {
                 if (existing != owner) return false;
             } else {
@@ -10000,6 +10016,14 @@ pub const Interpreter = struct {
             while (!self.lock.tryLock()) : (spins += 1) {
                 if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
             }
+            // `traceNativePrivateData` acquires this lock during GC, so
+            // allocations while holding it must not trigger recovery GC (#145).
+            gc_mod.enterTraceSensitiveLock();
+        }
+
+        fn release(self: *OwnedCodeArena) void {
+            gc_mod.leaveTraceSensitiveLock();
+            self.lock.unlock();
         }
 
         fn literalIndex(self: *OwnedCodeArena, kind: RealmLiteralCaches.Kind) *RealmLiteralCaches.Index {
@@ -10011,7 +10035,7 @@ pub const Interpreter = struct {
 
         fn getLiteral(self: *OwnedCodeArena, kind: RealmLiteralCaches.Kind, identity: usize) ?Value {
             self.acquire();
-            defer self.lock.unlock();
+            defer self.release();
             const context = self.literal_hash_context orelse return null;
             return self.literalIndex(kind).getContext(identity, context);
         }
@@ -10026,12 +10050,12 @@ pub const Interpreter = struct {
         ) EvalError!Value {
             const seed: ?u64 = blk: {
                 self.acquire();
-                defer self.lock.unlock();
+                defer self.release();
                 break :blk if (self.literal_hash_context == null) null else 0;
             };
             const derived_seed: ?u64 = if (seed == null) try interpreter.newSecureHashSeed() else null;
             self.acquire();
-            defer self.lock.unlock();
+            defer self.release();
             const context = self.literal_hash_context orelse
                 SecureIdentityHashContext{ .seed = derived_seed.? };
             const entry = try self.literalIndex(kind).getOrPutContext(self.arena_state.allocator(), identity, context);
@@ -10052,7 +10076,7 @@ pub const Interpreter = struct {
         ) EvalError!void {
             if (locations.len == 0) return;
             self.acquire();
-            defer self.lock.unlock();
+            defer self.release();
             const alloc = self.arena_state.allocator();
             const owned_url = try alloc.dupe(u8, source_url);
             const effective_start_line = @max(start_line, 1);
@@ -10078,7 +10102,7 @@ pub const Interpreter = struct {
                 arena_state.acquire();
                 const found = arena_state.debug_locations.get(node);
                 const parent_obj = arena_state.parent;
-                arena_state.lock.unlock();
+                arena_state.release();
                 if (found) |loc| return loc;
                 cur = if (parent_obj) |p| ownedCodeArenaOf(p) else null;
             }
@@ -10102,28 +10126,28 @@ pub const Interpreter = struct {
         fn allocLocked(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
             const self: *OwnedCodeArena = @ptrCast(@alignCast(ctx));
             self.acquire();
-            defer self.lock.unlock();
+            defer self.release();
             return self.arena_state.allocator().rawAlloc(len, alignment, ret_addr);
         }
 
         fn resizeLocked(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
             const self: *OwnedCodeArena = @ptrCast(@alignCast(ctx));
             self.acquire();
-            defer self.lock.unlock();
+            defer self.release();
             return self.arena_state.allocator().rawResize(memory, alignment, new_len, ret_addr);
         }
 
         fn remapLocked(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
             const self: *OwnedCodeArena = @ptrCast(@alignCast(ctx));
             self.acquire();
-            defer self.lock.unlock();
+            defer self.release();
             return self.arena_state.allocator().rawRemap(memory, alignment, new_len, ret_addr);
         }
 
         fn freeLocked(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
             const self: *OwnedCodeArena = @ptrCast(@alignCast(ctx));
             self.acquire();
-            defer self.lock.unlock();
+            defer self.release();
             self.arena_state.allocator().rawFree(memory, alignment, ret_addr);
         }
     };
@@ -28659,7 +28683,7 @@ pub fn traceNativePrivateData(o: *value.Object, v: anytype) void {
     if (o.private_data_tag == .owned_code_arena) {
         const owned: *Interpreter.OwnedCodeArena = @ptrCast(@alignCast(pd));
         owned.acquire();
-        defer owned.lock.unlock();
+        defer owned.release();
         if (owned.parent) |parent| v.mark(parent);
         var strings = owned.strings.valueIterator();
         while (strings.next()) |val| tracePrivateValue(v, val.*);
@@ -29035,8 +29059,12 @@ fn capabilityExecutorFn(ctx: *anyopaque, this: Value, args: []const Value) value
     // [[Resolve]] or [[Reject]] is already set, a second call throws.
     if (!cap.resolve.isUndefined() or !cap.reject.isUndefined())
         return self.throwError("TypeError", "Promise capability executor already invoked");
-    cap.resolve = if (args.len > 0) args[0] else Value.undef();
-    cap.reject = if (args.len > 1) args[1] else Value.undef();
+    const res = if (args.len > 0) args[0] else Value.undef();
+    const rej = if (args.len > 1) args[1] else Value.undef();
+    gc_mod.barrierValueFrom(fnobj, res);
+    gc_mod.barrierValueFrom(fnobj, rej);
+    cap.resolve = res;
+    cap.reject = rej;
     return Value.undef();
 }
 
@@ -33982,11 +34010,24 @@ fn finalizationRegistryConstructorFn(ctx: *anyopaque, this: Value, args: []const
     const cb = if (args.len > 0) args[0] else Value.undef();
     if (!cb.isCallable()) return self.throwError("TypeError", "First argument to FinalizationRegistry should be a function");
     self.noteWeakWork();
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = cb;
     const o = (try self.newObject()).asObj();
+    roots.slot(1).* = Value.obj(o);
     o.behavior.is_finalization_registry = true;
-    (try o.ensureCold(self.arena)).finalization_callback = cb;
-    if (try self.protoFromCtor("FinalizationRegistry")) |pr| o.setProtoAtomic(pr);
-    return Value.obj(o);
+    const cold = try o.ensureCold(self.arena);
+    const live_o = roots.slot(1).*.asObj();
+    const live_cb = roots.slot(0).*;
+    gc_mod.barrierValueFrom(live_o, live_cb);
+    cold.finalization_callback = live_cb;
+    if (try self.protoFromCtor("FinalizationRegistry")) |pr| {
+        const post_o = roots.slot(1).*.asObj();
+        gc_mod.barrierCellFrom(post_o, pr);
+        post_o.setProtoAtomic(pr);
+    }
+    return roots.slot(1).*;
 }
 
 fn finRegRegisterFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -36361,6 +36402,13 @@ fn arrayBufferResizeFn(ctx: *anyopaque, this: Value, args: []const Value) value.
     const fresh = try self.allocArrayBufferBytes(nl);
     errdefer self.freeArrayBufferBytes(fresh, ab.gc_owned);
     const live_ab = roots.slot(0).*.asObj().arrayBuffer().?;
+    const retire_old = value.Object.element_locks_enabled.load(.monotonic) and live_ab.gc_owned and self.gc_side_storage != null;
+    if (retire_old) {
+        live_ab.lockBuffer();
+        const cap_ok = live_ab.retired_local_data.ensureUnusedCapacity(self.gc_side_storage.?, 1);
+        live_ab.unlockBuffer();
+        try cap_ok;
+    }
     live_ab.lockBuffer();
     if (live_ab.isDetached()) {
         live_ab.unlockBuffer();
@@ -36370,8 +36418,15 @@ fn arrayBufferResizeFn(ctx: *anyopaque, this: Value, args: []const Value) value.
     const copy_len = @min(nl, old_data.len);
     @memcpy(fresh[0..copy_len], old_data[0..copy_len]);
     live_ab.swapLocalData(fresh); // seqlock: bytes() readers retry across the swap
-    live_ab.unlockBuffer();
-    self.freeArrayBufferBytes(old_data, live_ab.gc_owned);
+    if (retire_old and old_data.len > 0) {
+        // Retire replaced slab until GC finalization so lock-free `bytes()`
+        // readers cannot UAF while reading across a concurrent resize (#147).
+        live_ab.retired_local_data.appendAssumeCapacity(old_data);
+        live_ab.unlockBuffer();
+    } else {
+        live_ab.unlockBuffer();
+        self.freeArrayBufferBytes(old_data, live_ab.gc_owned);
+    }
     return Value.undef();
 }
 
