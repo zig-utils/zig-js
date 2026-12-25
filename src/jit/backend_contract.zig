@@ -354,7 +354,7 @@ pub const ArtifactEnvelope = struct {
                 return error.InvalidUnwindPlan) orelse return error.InvalidUnwindPlan;
             break :blk try executable_memory.Memory.initFromBytesWithWindowsUnwind(self.code, unwind_buf[0..ui.len]);
         } else if (self.abi == .windows_aarch64 and (self.unwind == .aarch64_leaf or self.unwind == .aarch64_frame_pointer)) blk: {
-            var unwind_buf: [28]u8 = undefined;
+            var unwind_buf: [52]u8 = undefined;
             const ui = (observability.encodeWindowsArm64UnwindInfoBuf(&unwind_buf, self.code, self.unwind) catch
                 return error.InvalidUnwindPlan) orelse return error.InvalidUnwindPlan;
             break :blk try executable_memory.Memory.initFromBytesWithWindowsUnwind(self.code, unwind_buf[0..ui.len]);

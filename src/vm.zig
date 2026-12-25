@@ -5954,6 +5954,18 @@ fn reconstructNativeSideExit(
     exec: *Exec,
     allocator: std.mem.Allocator,
 ) EvalError!bool {
+    return reconstructNativeSideExitWithVm(metadata, native_frame, slots, scratch, exec, allocator, null);
+}
+
+fn reconstructNativeSideExitWithVm(
+    metadata: *const jit.DeoptMetadata,
+    native_frame: *const jit.NativeFrame,
+    slots: []Value,
+    scratch: []const u64,
+    exec: *Exec,
+    allocator: std.mem.Allocator,
+    maybe_vm: ?*Interpreter,
+) EvalError!bool {
     if (native_frame.deopt_index >= metadata.points.len) return false;
     const point = metadata.points[native_frame.deopt_index];
     if (point.exit_ip != native_frame.exit_ip or point.local_count > slots.len or
@@ -5981,11 +5993,24 @@ fn reconstructNativeSideExit(
         if ((handler.catch_ip == jit.RecoveryHandler.none and handler.finally_ip == jit.RecoveryHandler.none) or
             handler.stack_depth > point.stack_count)
             return false;
-        recovered_handlers[index] = .{
-            .catch_pc = handler.catch_ip,
-            .finally_pc = handler.finally_ip,
-            .stack_depth = handler.stack_depth,
-        };
+        if (index < exec.handlers.items.len and
+            exec.handlers.items[index].catch_pc == handler.catch_ip and
+            exec.handlers.items[index].finally_pc == handler.finally_ip and
+            exec.handlers.items[index].stack_depth == handler.stack_depth)
+        {
+            recovered_handlers[index] = exec.handlers.items[index];
+        } else {
+            recovered_handlers[index] = .{
+                .catch_pc = handler.catch_ip,
+                .finally_pc = handler.finally_ip,
+                .stack_depth = handler.stack_depth,
+                .environment = if (maybe_vm) |interp_vm| interp_vm.env else null,
+                .environment_depth = exec.environment_depth,
+                .class_strict_depth = exec.class_strict_depth,
+                .private_map = if (maybe_vm) |interp_vm| interp_vm.call_state.current_private_map else null,
+                .code_owner = if (maybe_vm) |interp_vm| interp_vm.call_state.current_code_owner else null,
+            };
+        }
     }
 
     try exec.stack.ensureTotalCapacity(allocator, point.stack_count);
@@ -6008,6 +6033,7 @@ fn reconstructNativeOperationException(
     scratch: []const u64,
     exec: *Exec,
     allocator: std.mem.Allocator,
+    maybe_vm: ?*Interpreter,
 ) EvalError!bool {
     const operations = native.native_operations orelse return false;
     const deopt = native.deopt orelse return false;
@@ -6032,21 +6058,35 @@ fn reconstructNativeOperationException(
         target.handler_count > deopt.handlers.len - target.first_handler)
         return false;
 
+    try exec.stack.ensureTotalCapacity(allocator, target.target_stack_depth);
+    try exec.handlers.ensureTotalCapacity(allocator, target.handler_count);
+    if (!try reconstructNativeSideExitWithVm(deopt, native_frame, slots, scratch, exec, allocator, maybe_vm)) return false;
+    if (target.unwind_stack_depth > exec.stack.items.len) return false;
+
     var recovered_handlers: [64]Handler = undefined;
     for (deopt.handlers[target.first_handler .. target.first_handler + target.handler_count], 0..) |handler, index| {
         if ((handler.catch_ip == jit.RecoveryHandler.none and handler.finally_ip == jit.RecoveryHandler.none) or
             handler.stack_depth > target.unwind_stack_depth)
             return false;
-        recovered_handlers[index] = .{
-            .catch_pc = handler.catch_ip,
-            .finally_pc = handler.finally_ip,
-            .stack_depth = handler.stack_depth,
-        };
+        if (index < exec.handlers.items.len and
+            exec.handlers.items[index].catch_pc == handler.catch_ip and
+            exec.handlers.items[index].finally_pc == handler.finally_ip and
+            exec.handlers.items[index].stack_depth == handler.stack_depth)
+        {
+            recovered_handlers[index] = exec.handlers.items[index];
+        } else {
+            recovered_handlers[index] = .{
+                .catch_pc = handler.catch_ip,
+                .finally_pc = handler.finally_ip,
+                .stack_depth = handler.stack_depth,
+                .environment = if (maybe_vm) |interp_vm| interp_vm.env else null,
+                .environment_depth = exec.environment_depth,
+                .class_strict_depth = exec.class_strict_depth,
+                .private_map = if (maybe_vm) |interp_vm| interp_vm.call_state.current_private_map else null,
+                .code_owner = if (maybe_vm) |interp_vm| interp_vm.call_state.current_code_owner else null,
+            };
+        }
     }
-    try exec.stack.ensureTotalCapacity(allocator, target.target_stack_depth);
-    try exec.handlers.ensureTotalCapacity(allocator, target.handler_count);
-    if (!try reconstructNativeSideExit(deopt, native_frame, slots, scratch, exec, allocator)) return false;
-    if (target.unwind_stack_depth > exec.stack.items.len) return false;
 
     exec.stack.shrinkRetainingCapacity(target.unwind_stack_depth);
     exec.stack.appendAssumeCapacity(Value.fromRawBits(native_frame.operation_value_bits));
@@ -6069,7 +6109,7 @@ fn resumeNativeFinallyDispatch(
     recovery_started_ns: i96,
 ) EvalError!NativeRunOutcome {
     const metadata = native.deopt orelse return error.OutOfMemory;
-    if (!try reconstructNativeSideExit(metadata, native_frame, slots, scratch, exec, execListAllocator(vm, exec)))
+    if (!try reconstructNativeSideExitWithVm(metadata, native_frame, slots, scratch, exec, execListAllocator(vm, exec), vm))
         return error.OutOfMemory;
     if (native_frame.deopt_index >= metadata.points.len or
         metadata.points[native_frame.deopt_index].kind != .finally_dispatch or exec.stack.items.len < 2)
@@ -7808,6 +7848,7 @@ fn tryRunManagedNativeWithProfileContext(
                 &scratch,
                 target,
                 execListAllocator(vm, target),
+                vm,
             )) return error.OutOfMemory;
             recordDeoptimization(vm, recovery_started_ns);
             break :operation_exception .deoptimized;
@@ -7820,7 +7861,7 @@ fn tryRunManagedNativeWithProfileContext(
             std.debug.assert(native.has_side_exits);
             const target = exec orelse break :side_exit .miss;
             const metadata = native.deopt orelse return error.OutOfMemory;
-            if (!try reconstructNativeSideExit(metadata, &native_frame, live_slots, &scratch, target, execListAllocator(vm, target)))
+            if (!try reconstructNativeSideExitWithVm(metadata, &native_frame, live_slots, &scratch, target, execListAllocator(vm, target), vm))
                 return error.OutOfMemory;
             recordDeoptimization(vm, recovery_started_ns);
             break :side_exit .deoptimized;
@@ -7906,6 +7947,7 @@ fn tryRunOsrNative(
                 &scratch,
                 exec,
                 execListAllocator(vm, exec),
+                vm,
             )) return error.OutOfMemory;
             recordDeoptimization(vm, recovery_started_ns);
             break :operation_exception .deoptimized;
@@ -7915,7 +7957,7 @@ fn tryRunOsrNative(
         },
         .side_exit => side_exit: {
             const deopt = native.deopt orelse return error.OutOfMemory;
-            if (!try reconstructNativeSideExit(deopt, &native_frame, slots, &scratch, exec, execListAllocator(vm, exec)))
+            if (!try reconstructNativeSideExitWithVm(deopt, &native_frame, slots, &scratch, exec, execListAllocator(vm, exec), vm))
                 return error.OutOfMemory;
             recordDeoptimization(vm, recovery_started_ns);
             break :side_exit .deoptimized;

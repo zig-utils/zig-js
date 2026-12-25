@@ -1753,11 +1753,18 @@ pub const Owner = struct {
         _ = self.watched_shape_filter[bit.word].fetchOr(@as(u64, 1) << bit.mask, .release);
     }
 
+    /// Whether any compilation is currently in flight. Mutators must still
+    /// trigger shape invalidation while a compilation is active so pending
+    /// compiles cannot publish stale shape assumptions.
+    pub fn hasActiveCompilations(self: *const Owner) bool {
+        return self.active_compilations.load(.acquire) != 0;
+    }
+
     /// Whether mutating an object with this shape could invalidate a published
-    /// assumption. Zero means no object was available and remains conservative;
-    /// shapeless receivers use `NativePropertyCache.empty_receiver_shape_token`.
+    /// or in-flight assumption. Zero means no object was available and remains
+    /// conservative; active compilations also remain conservative until published.
     pub fn shapeMayInvalidate(self: *const Owner, token: usize) bool {
-        if (token == 0) return true;
+        if (token == 0 or self.active_compilations.load(.acquire) != 0) return true;
         const bit = shapeFilterBit(token);
         return (self.watched_shape_filter[bit.word].load(.acquire) & (@as(u64, 1) << bit.mask)) != 0;
     }
@@ -1971,7 +1978,8 @@ pub const Owner = struct {
         if (!self.executionPermitted() or
             self.current_execution_epoch.load(.acquire) != @intFromPtr(epoch))
         {
-            if (epoch.active.fetchSub(1, .acq_rel) == 1) self.reclaimRetiredEpochs();
+            if (epoch.active.fetchSub(1, .acq_rel) == 1 and !self.invalidating.load(.acquire))
+                self.reclaimRetiredEpochs();
             return null;
         }
         return .{ .owner = self, .epoch = epoch };
@@ -2358,6 +2366,19 @@ pub const Owner = struct {
     }
 
     fn createExecutionEpochLocked(self: *Owner) std.mem.Allocator.Error!*ExecutionEpoch {
+        const current = self.current_execution_epoch.load(.monotonic);
+        // Reuse an idle, non-retired epoch struct so `ExecutionEpoch` storage
+        // stays alive until `Owner.deinit()` (eliminating the lock-free UAF
+        // window in `enterExecution` while bounding epoch memory).
+        for (self.execution_epochs.items) |existing| {
+            if (@intFromPtr(existing) != current and
+                !existing.retired and
+                existing.codes.items.len == 0 and
+                existing.active.load(.acquire) == 0)
+            {
+                return existing;
+            }
+        }
         const allocator = self.allocator.?;
         const epoch = try allocator.create(ExecutionEpoch);
         errdefer allocator.destroy(epoch);
@@ -2445,16 +2466,10 @@ pub const Owner = struct {
             self.destroyCodeListLocked(&self.initial_execution_epoch.codes, true);
             self.initial_execution_epoch.retired = false;
         }
-        const allocator = self.allocator.?;
-        var index: usize = 0;
-        while (index < self.execution_epochs.items.len) {
-            const epoch = self.execution_epochs.items[index];
+        for (self.execution_epochs.items) |epoch| {
             if (@intFromPtr(epoch) != current and epoch.retired and epoch.active.load(.acquire) == 0) {
                 self.destroyCodeListLocked(&epoch.codes, true);
-                _ = self.execution_epochs.swapRemove(index);
-                allocator.destroy(epoch);
-            } else {
-                index += 1;
+                epoch.retired = false;
             }
         }
     }

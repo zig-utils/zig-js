@@ -324,6 +324,7 @@ pub const SharedFunctionProfile = struct {
     cooldown_until_heat: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     evidence_epoch: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     last_reason: std.atomic.Value(u8) = std.atomic.Value(u8).init(0xff),
+    transition_lock: std.atomic.Mutex = .unlocked,
 
     pub fn init(bytecode_size: u32) SharedFunctionProfile {
         return .{ .bytecode_size = bytecode_size };
@@ -375,22 +376,20 @@ pub const SharedFunctionProfile = struct {
 
     /// Epoch-fenced promotion commit: returns `false` if `evidence_epoch` has
     /// changed since compilation started or if `new_tier` exceeds `pinned_max_tier`.
+    /// Serialized under `transition_lock` so concurrent `recordFailure` /
+    /// `noteEvidenceChange` calls cannot race or lose permanent tier caps.
     pub fn tryCommitTierPromotion(self: *SharedFunctionProfile, new_tier: Tier, expected_epoch: u32) bool {
+        self.lockTransition();
+        defer self.transition_lock.unlock();
         if (self.evidence_epoch.load(.acquire) != expected_epoch) return false;
         const max_tier: Tier = @enumFromInt(self.pinned_max_tier.load(.acquire));
         if (@intFromEnum(new_tier) > @intFromEnum(max_tier)) return false;
-        // Advance current_tier monotonically while preserving epoch check.
-        var cur = self.current_tier.load(.acquire);
-        while (cur < @intFromEnum(new_tier)) {
-            if (self.evidence_epoch.load(.acquire) != expected_epoch) return false;
-            if (self.current_tier.cmpxchgWeak(cur, @intFromEnum(new_tier), .acq_rel, .acquire)) |actual| {
-                cur = actual;
-            } else {
-                self.consecutive_failures.store(0, .release);
-                self.backoff_shift.store(0, .release);
-                self.cooldown_until_heat.store(0, .release);
-                return true;
-            }
+        const cur = self.current_tier.load(.acquire);
+        if (cur < @intFromEnum(new_tier)) {
+            self.current_tier.store(@intFromEnum(new_tier), .release);
+            self.consecutive_failures.store(0, .release);
+            self.backoff_shift.store(0, .release);
+            self.cooldown_until_heat.store(0, .release);
         }
         return true;
     }
@@ -399,6 +398,11 @@ pub const SharedFunctionProfile = struct {
     /// `evidence_epoch` on deopts/invalidations so any in-flight compile for the
     /// prior epoch is rejected at commit time.
     pub fn recordFailure(self: *SharedFunctionProfile, attempted_tier: Tier, reason: BackoffReason, cfg: Config) Decision {
+        self.lockTransition();
+        defer self.transition_lock.unlock();
+        if (reason == .transient_deopt or reason == .shape_invalidation or reason == .polymorphic_site or reason == .unsupported_feature) {
+            _ = self.evidence_epoch.fetchAdd(1, .acq_rel);
+        }
         self.last_reason.store(@intFromEnum(reason), .release);
         var snap = self.snapshot();
         const decision = snap.recordFailure(attempted_tier, reason, cfg);
@@ -411,15 +415,14 @@ pub const SharedFunctionProfile = struct {
         self.consecutive_failures.store(snap.consecutive_failures, .monotonic);
         self.backoff_shift.store(snap.backoff_shift, .monotonic);
         self.cooldown_until_heat.store(snap.cooldown_until_heat, .release);
-        if (reason == .transient_deopt or reason == .shape_invalidation or reason == .polymorphic_site or reason == .unsupported_feature) {
-            _ = self.evidence_epoch.fetchAdd(1, .acq_rel);
-        }
         return decision;
     }
 
     /// Advance evidence epoch and reopen optimizer eligibility unless permanently
     /// capped by `.unsupported_feature`.
     pub fn noteEvidenceChange(self: *SharedFunctionProfile) u32 {
+        self.lockTransition();
+        defer self.transition_lock.unlock();
         const next_epoch = self.evidence_epoch.fetchAdd(1, .acq_rel) +% 1;
         const raw_reason = self.last_reason.load(.acquire);
         if (raw_reason != @intFromEnum(BackoffReason.unsupported_feature)) {
@@ -429,6 +432,13 @@ pub const SharedFunctionProfile = struct {
             self.cooldown_until_heat.store(0, .release);
         }
         return next_epoch;
+    }
+
+    fn lockTransition(self: *SharedFunctionProfile) void {
+        var spins: usize = 0;
+        while (!self.transition_lock.tryLock()) : (spins += 1) {
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+        }
     }
 };
 

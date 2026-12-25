@@ -5091,7 +5091,7 @@ pub const Interpreter = struct {
     /// nothing, so published code must not cost the fused fast paths.
     pub inline fn jitHeapFactsWatched(self: *const Interpreter) bool {
         const owner = self.jit_owner orelse return false;
-        return self.jit_invalidation_fn != null and owner.hasPublishedArtifacts();
+        return self.jit_invalidation_fn != null and (owner.hasPublishedArtifacts() or owner.hasActiveCompilations());
     }
 
     pub fn invalidateJitHeapFactsFor(self: *Interpreter, obj: ?*const value.Object) void {

@@ -381,8 +381,13 @@ pub const RegAllocPlan = struct {
             var expected_gpr: u32 = 0;
             var expected_spill: u64 = 0;
             for (self.intervals) |iv| {
-                // Live strictly across safepoint position (def < sp < end):
-                if (!(iv.start < sp.position and sp.position < iv.end)) continue;
+                // Frame-state safepoints (including `.block_entry` where phis
+                // start at `block_start[b] == sp.position`) include `iv.start == sp.position`.
+                const live_at_sp = if (sp.kind == .frame_state)
+                    (iv.start <= sp.position and sp.position < iv.end)
+                else
+                    (iv.start < sp.position and sp.position < iv.end);
+                if (!live_at_sp) continue;
                 if (sp.kind == .call_or_effect) {
                     switch (iv.location) {
                         .gpr => |r| if ((self.bank.calleeMask(.gpr) & (@as(u32, 1) << @as(u5, @intCast(r)))) == 0) return error.CallerSavedAcrossCall,
@@ -859,12 +864,17 @@ pub fn allocate(
         }
     }.call;
 
-    // Extend intervals for direct uses inside blocks.
+    // Extend intervals for direct uses inside blocks. For call/effect safepoint
+    // nodes, extend managed inputs to `p + 1` so last-use managed call arguments
+    // stay rooted across the safepoint.
     for (plan.graph.nodes) |node| {
         const p = node_pos[node.id];
-        extendEnd(iv_start, iv_end, node.lhs, p);
-        extendEnd(iv_start, iv_end, node.rhs, p);
-        extendEnd(iv_start, iv_end, node.third, p);
+        const is_sp = isSafepointNode(node);
+        for ([_]optimizer.ValueId{ node.lhs, node.rhs, node.third }) |op_id| {
+            if (op_id == optimizer.ValueNode.none) continue;
+            const use_end: u32 = if (is_sp and op_id < n_nodes and rep.entryAt(op_id).repr.needsGcRoot()) p + 1 else p;
+            extendEnd(iv_start, iv_end, op_id, use_end);
+        }
     }
     for (plan.graph.returns) |ret| {
         const p: u32 = if (ret.block < n_blocks) block_end[ret.block] else 0;
@@ -995,14 +1005,13 @@ pub fn allocate(
     defer active_gpr.deinit(allocator);
     var active_fpr: std.ArrayListUnmanaged(usize) = .empty;
     defer active_fpr.deinit(allocator);
-    var active_managed_spills: std.ArrayListUnmanaged(usize) = .empty;
-    defer active_managed_spills.deinit(allocator);
-    var active_unboxed_spills: std.ArrayListUnmanaged(usize) = .empty;
-    defer active_unboxed_spills.deinit(allocator);
-    var free_managed_slots: std.ArrayListUnmanaged(u16) = .empty;
-    defer free_managed_slots.deinit(allocator);
-    var free_unboxed_slots: std.ArrayListUnmanaged(u16) = .empty;
-    defer free_unboxed_slots.deinit(allocator);
+    // Track the maximum `end` of any interval assigned to each spill slot so
+    // evicted victims (`victim.start < cur_start`) never reuse an expired slot
+    // whose previous occupant still overlapped `[victim.start, victim.end)`.
+    var managed_slot_free_at: std.ArrayListUnmanaged(u32) = .empty;
+    defer managed_slot_free_at.deinit(allocator);
+    var unboxed_slot_free_at: std.ArrayListUnmanaged(u32) = .empty;
+    defer unboxed_slot_free_at.deinit(allocator);
 
     var free_gpr_mask: u32 = bank.allocatableMask(.gpr);
     var free_fpr_mask: u32 = bank.allocatableMask(.fpr);
@@ -1030,51 +1039,33 @@ pub fn allocate(
                 }
             }
         }
-        fn expireSpills(
-            active: *std.ArrayListUnmanaged(usize),
-            free_slots: *std.ArrayListUnmanaged(u16),
-            all_intervals: []const LiveInterval,
-            cur_start: u32,
-            alloc: std.mem.Allocator,
-        ) !void {
-            var i: usize = 0;
-            while (i < active.items.len) {
-                const iv = all_intervals[active.items[i]];
-                if (iv.end <= cur_start) {
-                    const slot: u16 = switch (iv.location) {
-                        .managed_spill => |s| s,
-                        .unboxed_spill => |s| s,
-                        else => unreachable,
-                    };
-                    try free_slots.append(alloc, slot);
-                    _ = active.swapRemove(i);
-                } else {
-                    i += 1;
-                }
-            }
-        }
     };
 
     const allocSpillSlot = struct {
         fn call(
+            alloc: std.mem.Allocator,
             needs_gc_root: bool,
-            free_managed: *std.ArrayListUnmanaged(u16),
-            free_unboxed: *std.ArrayListUnmanaged(u16),
+            target_start: u32,
+            target_end: u32,
+            managed_free_at: *std.ArrayListUnmanaged(u32),
+            unboxed_free_at: *std.ArrayListUnmanaged(u32),
             st: *Stats,
-        ) Location {
+        ) std.mem.Allocator.Error!Location {
+            const table = if (needs_gc_root) managed_free_at else unboxed_free_at;
+            for (table.items, 0..) |*free_at, slot_i| {
+                if (free_at.* <= target_start) {
+                    free_at.* = target_end;
+                    const slot: u16 = @intCast(slot_i);
+                    return if (needs_gc_root) .{ .managed_spill = slot } else .{ .unboxed_spill = slot };
+                }
+            }
+            const slot: u16 = @intCast(table.items.len);
+            try table.append(alloc, target_end);
             if (needs_gc_root) {
-                const slot = if (free_managed.items.len > 0) free_managed.pop().? else blk: {
-                    const s = st.managed_spill_slots;
-                    st.managed_spill_slots += 1;
-                    break :blk s;
-                };
+                st.managed_spill_slots = @intCast(table.items.len);
                 return .{ .managed_spill = slot };
             } else {
-                const slot = if (free_unboxed.items.len > 0) free_unboxed.pop().? else blk: {
-                    const s = st.unboxed_spill_slots;
-                    st.unboxed_spill_slots += 1;
-                    break :blk s;
-                };
+                st.unboxed_spill_slots = @intCast(table.items.len);
                 return .{ .unboxed_spill = slot };
             }
         }
@@ -1083,8 +1074,6 @@ pub fn allocate(
     for (intervals, 0..) |*iv, idx| {
         expireActive.expireRegs(&active_gpr, &free_gpr_mask, intervals, iv.start);
         expireActive.expireRegs(&active_fpr, &free_fpr_mask, intervals, iv.start);
-        try expireActive.expireSpills(&active_managed_spills, &free_managed_slots, intervals, iv.start, allocator);
-        try expireActive.expireSpills(&active_unboxed_spills, &free_unboxed_slots, intervals, iv.start, allocator);
 
         const active_list = if (iv.class == .gpr) &active_gpr else &active_fpr;
         const free_mask = if (iv.class == .gpr) &free_gpr_mask else &free_fpr_mask;
@@ -1129,33 +1118,29 @@ pub fn allocate(
             if (victim_pos) |vp| {
                 const victim_idx = active_list.swapRemove(vp);
                 const freed_loc = intervals[victim_idx].location;
-                // Reassign victim to a segregated spill slot.
-                intervals[victim_idx].location = allocSpillSlot(
+                // Reassign victim to a non-overlapping segregated spill slot.
+                intervals[victim_idx].location = try allocSpillSlot(
+                    allocator,
                     intervals[victim_idx].needs_gc_root,
-                    &free_managed_slots,
-                    &free_unboxed_slots,
+                    intervals[victim_idx].start,
+                    intervals[victim_idx].end,
+                    &managed_slot_free_at,
+                    &unboxed_slot_free_at,
                     &stats,
                 );
-                if (intervals[victim_idx].needs_gc_root) {
-                    try active_managed_spills.append(allocator, victim_idx);
-                } else {
-                    try active_unboxed_spills.append(allocator, victim_idx);
-                }
                 iv.location = freed_loc;
                 try active_list.append(allocator, idx);
             } else {
                 // Spill current interval directly into its segregated spill partition.
-                iv.location = allocSpillSlot(
+                iv.location = try allocSpillSlot(
+                    allocator,
                     iv.needs_gc_root,
-                    &free_managed_slots,
-                    &free_unboxed_slots,
+                    iv.start,
+                    iv.end,
+                    &managed_slot_free_at,
+                    &unboxed_slot_free_at,
                     &stats,
                 );
-                if (iv.needs_gc_root) {
-                    try active_managed_spills.append(allocator, idx);
-                } else {
-                    try active_unboxed_spills.append(allocator, idx);
-                }
             }
         }
     }
@@ -1196,7 +1181,11 @@ pub fn allocate(
         var live_managed: u16 = 0;
         var live_unboxed: u16 = 0;
         for (intervals) |iv| {
-            if (!(iv.start < rsp.pos and rsp.pos < iv.end)) continue;
+            const live_at_sp = if (rsp.kind == .frame_state)
+                (iv.start <= rsp.pos and rsp.pos < iv.end)
+            else
+                (iv.start < rsp.pos and rsp.pos < iv.end);
+            if (!live_at_sp) continue;
             if (iv.needs_gc_root) {
                 live_managed +|= 1;
                 switch (iv.location) {
@@ -1333,48 +1322,83 @@ fn frameStatePosition(
             return node_pos[node.id];
         }
     }
+    if (fs.kind == .continuation) {
+        var best_pos: ?u32 = null;
+        for (plan.graph.nodes) |node| {
+            if (node.block == fs.block and node.origin < fs.origin and node.kind != .block_argument) {
+                const candidate = node_pos[node.id] + 1;
+                if (best_pos == null or candidate > best_pos.?) best_pos = candidate;
+            }
+        }
+        if (best_pos) |p| return @min(p, block_end[fs.block]);
+    }
     return block_end[fs.block];
 }
 
 fn computeRpoOrder(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u32 {
     const n = plan.blocks.len;
+    const rpo = try allocator.alloc(u32, n);
+    errdefer allocator.free(rpo);
+    if (n == 0) return rpo;
+
     const visited = try allocator.alloc(bool, n);
     defer allocator.free(visited);
     @memset(visited, false);
 
     var postorder: std.ArrayListUnmanaged(u32) = .empty;
     defer postorder.deinit(allocator);
+    try postorder.ensureTotalCapacity(allocator, n);
 
-    const Frame = struct { block: u32, next_succ: u8 };
+    const Frame = struct { block: u32, next_succ: u8, next_exc: usize };
     var stack: std.ArrayListUnmanaged(Frame) = .empty;
     defer stack.deinit(allocator);
 
-    // Seed from block 0, then append any remaining disconnected blocks deterministically.
-    for (0..n) |seed_i| {
-        const seed: u32 = @intCast(seed_i);
-        if (visited[seed]) continue;
-        visited[seed] = true;
-        try stack.append(allocator, .{ .block = seed, .next_succ = 0 });
-        while (stack.items.len > 0) {
-            const top = &stack.items[stack.items.len - 1];
-            const blk = plan.blocks[top.block];
-            if (top.next_succ < blk.successor_count) {
-                const succ = blk.successors[top.next_succ];
-                top.next_succ += 1;
-                if (succ != optimizer.Block.none and succ < n and !visited[succ]) {
-                    visited[succ] = true;
-                    try stack.append(allocator, .{ .block = succ, .next_succ = 0 });
-                }
-            } else {
-                const done_b = stack.pop().?.block;
-                try postorder.append(allocator, done_b);
+    // Traverse from entry block 0 following both normal successors and
+    // exceptional targets (`plan.graph.exceptional_targets`) so catch/finally
+    // handlers are ordered AFTER entry block 0 rather than prepended ahead of it.
+    visited[0] = true;
+    try stack.append(allocator, .{ .block = 0, .next_succ = 0, .next_exc = 0 });
+    while (stack.items.len > 0) {
+        const top = &stack.items[stack.items.len - 1];
+        const blk = plan.blocks[top.block];
+        if (top.next_succ < blk.successor_count) {
+            const succ = blk.successors[top.next_succ];
+            top.next_succ += 1;
+            if (succ != optimizer.Block.none and succ < n and !visited[succ]) {
+                visited[succ] = true;
+                try stack.append(allocator, .{ .block = succ, .next_succ = 0, .next_exc = 0 });
+            }
+            continue;
+        }
+        var pushed_exc = false;
+        while (top.next_exc < plan.graph.exceptional_targets.len) {
+            const et = plan.graph.exceptional_targets[top.next_exc];
+            top.next_exc += 1;
+            if (et.block == top.block and et.target < n and !visited[et.target]) {
+                visited[et.target] = true;
+                try stack.append(allocator, .{ .block = et.target, .next_succ = 0, .next_exc = 0 });
+                pushed_exc = true;
+                break;
             }
         }
+        if (pushed_exc) continue;
+        const done_b = stack.pop().?.block;
+        postorder.appendAssumeCapacity(done_b);
     }
 
-    const rpo = try allocator.alloc(u32, n);
-    for (0..n) |i| {
-        rpo[i] = postorder.items[n - 1 - i];
+    var out_idx: usize = 0;
+    var pi = postorder.items.len;
+    while (pi > 0) {
+        pi -= 1;
+        rpo[out_idx] = postorder.items[pi];
+        out_idx += 1;
+    }
+    // Append any truly unreachable blocks AFTER reachable RPO blocks.
+    for (0..n) |bi| {
+        if (!visited[bi]) {
+            rpo[out_idx] = @intCast(bi);
+            out_idx += 1;
+        }
     }
     return rpo;
 }

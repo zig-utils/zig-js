@@ -5525,20 +5525,8 @@ fn emitDirectDenseArrayPush(
     try assembler.movImmediate32(1, @intCast(operation.immediate));
     try assembler.branchLinkRegister(17);
 
-    try assembler.compareImmediate64(0, @backingInt(jit.NativeOperationStatus.value));
-    const non_value = try assembler.branchConditionPlaceholder(.ne);
-    try assembler.load64(17, 19, frameOffset("operation_value_bits"));
-    try assembler.store64(17, 21, try slotOffset(operation.destination));
-    try direct.addCompletion(try assembler.branchPlaceholder());
-
-    try assembler.patchConditionBranch(non_value, assembler.position());
-    try assembler.compareImmediate64(0, @backingInt(jit.NativeOperationStatus.out_of_memory));
-    const trap = try assembler.branchConditionPlaceholder(.ne);
-    try assembler.movImmediate32(0, @backingInt(jit.ExitStatus.stop));
-    try emitReturn(assembler, returns);
-    try assembler.patchConditionBranch(trap, assembler.position());
-    try assembler.movImmediate32(0, @backingInt(jit.ExitStatus.operation_trap));
-    try emitReturn(assembler, returns);
+    _ = returns;
+    try direct.addStatus(try assembler.branchPlaceholder());
     return direct;
 }
 

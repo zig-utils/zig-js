@@ -841,7 +841,9 @@ fn createElf64ObjectForArch(
         .st_info = (@as(u8, elf.STB_GLOBAL) << 4) | elf.STT_FUNC,
         .st_other = 0,
         .st_shndx = 1, // .text
-        .st_value = artifact.pc_start,
+        // In ELF64 ET_REL objects, st_value is a section-relative offset
+        // (relocated against `.text.sh_addr = artifact.pc_start`).
+        .st_value = 0,
         .st_size = artifact.code.len,
     };
     writeStruct(bytes, symtab_off + @sizeOf(elf.Elf64_Sym), func_sym);
@@ -1363,7 +1365,7 @@ test "ELF64 publication object emits valid AArch64 and x86-64 symbols, DWARF lin
     try std.testing.expectEqual(@as(u64, x64_code.len), sh_text.sh_size);
     const sh_sym = std.mem.bytesToValue(elf.Elf64_Shdr, elf_x64[@intCast(ehdr.e_shoff + 2 * @sizeOf(elf.Elf64_Shdr))..][0..@sizeOf(elf.Elf64_Shdr)]);
     const sym = std.mem.bytesToValue(elf.Elf64_Sym, elf_x64[@intCast(sh_sym.sh_offset + @sizeOf(elf.Elf64_Sym))..][0..@sizeOf(elf.Elf64_Sym)]);
-    try std.testing.expectEqual(@as(u64, @intFromPtr(&x64_code)), sym.st_value);
+    try std.testing.expectEqual(@as(u64, 0), sym.st_value);
     try std.testing.expectEqual(@as(u64, x64_code.len), sym.st_size);
 
     // 2. Verify AArch64 Linux ELF64 object (EM_AARCH64, with .eh_frame, no DWARF = 6 sections).

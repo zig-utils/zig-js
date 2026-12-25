@@ -1140,20 +1140,8 @@ fn emitDirectDenseArrayPush(
     try asm_.movImm32(arg1Reg(abi), @intCast(operation.immediate));
     try asm_.callReg(.r10);
 
-    try asm_.aluImm32(.cmp, .rax, @backingInt(jit.NativeOperationStatus.value));
-    const non_value = try asm_.jccPlaceholder(.ne);
-    try asm_.load64(.rax, frameMem("operation_value_bits"));
-    try asm_.store64(try slotMem(.r13, operation.destination), .rax);
-    try direct.addCompletion(try asm_.jmpPlaceholder());
-
-    try asm_.patchRel32(non_value, asm_.position());
-    try asm_.aluImm32(.cmp, .rax, @backingInt(jit.NativeOperationStatus.out_of_memory));
-    const trap = try asm_.jccPlaceholder(.ne);
-    try asm_.movImm32(.rax, @backingInt(jit.ExitStatus.stop));
-    try returns.emit(asm_);
-    try asm_.patchRel32(trap, asm_.position());
-    try asm_.movImm32(.rax, @backingInt(jit.ExitStatus.operation_trap));
-    try returns.emit(asm_);
+    _ = returns;
+    try direct.addStatus(try asm_.jmpPlaceholder());
     return direct;
 }
 

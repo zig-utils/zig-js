@@ -270,7 +270,9 @@ fn appendArtifactRecordsForArch(
     var counts = RecordCounts{};
 
     // Emit JIT_CODE_UNWINDING_INFO ahead of JIT_CODE_LOAD per perf jitdump spec (#485 / #501 / #1174).
-    if (try observability.buildEhFrameForArch(allocator, arch, artifact)) |eh| {
+    // Use absolute FDE pointer encoding (`DW_EH_PE_absptr`) because the buffer
+    // is serialized to disk and freed rather than left mapped at its heap address.
+    if (try observability.buildEhFrameForArchWithEncoding(allocator, arch, artifact, .absptr)) |eh| {
         defer allocator.free(eh.bytes);
         const total_size = std.math.add(usize, @sizeOf(CodeUnwindingInfo), eh.bytes.len) catch
             return error.NativeUnwindInfoTooLarge;
@@ -282,7 +284,7 @@ fn appendArtifactRecordsForArch(
             },
             .unwinding_size = eh.bytes.len,
             .eh_frame_hdr_size = 0,
-            .mapped_size = 0,
+            .mapped_size = eh.bytes.len,
         };
         try output.appendSlice(allocator, std.mem.asBytes(&unwind_rec));
         try output.appendSlice(allocator, eh.bytes);

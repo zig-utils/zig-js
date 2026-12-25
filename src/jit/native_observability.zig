@@ -484,6 +484,13 @@ fn alignUnwindSize(value: usize, alignment: usize) PublishError!usize {
     return added & ~(alignment - 1);
 }
 
+pub const EhFrameFdeEncoding = enum {
+    /// `DW_EH_PE_pcrel | DW_EH_PE_absptr` (`0x10`) relative to the in-memory FDE address.
+    pcrel,
+    /// `DW_EH_PE_absptr` (`0x00`) storing absolute `artifact.pc_start` for file-serialized jitdump FDEs.
+    absptr,
+};
+
 /// Build canonical DWARF `.eh_frame` CIE + FDE records for `arch` (`aarch64` or
 /// `x86_64`) matching `artifact.unwind`. Returns `null` for `UnwindPlan.none`.
 pub fn buildEhFrameForArch(
@@ -491,14 +498,27 @@ pub fn buildEhFrameForArch(
     arch: std.Target.Cpu.Arch,
     artifact: Artifact,
 ) PublishError!?EhFrame {
+    return buildEhFrameForArchWithEncoding(allocator, arch, artifact, .pcrel);
+}
+
+pub fn buildEhFrameForArchWithEncoding(
+    allocator: std.mem.Allocator,
+    arch: std.Target.Cpu.Arch,
+    artifact: Artifact,
+    encoding: EhFrameFdeEncoding,
+) PublishError!?EhFrame {
     if (artifact.unwind == .none) return null;
 
+    const enc_byte: u8 = switch (encoding) {
+        .pcrel => 0x10,
+        .absptr => 0x00,
+    };
     const aarch64_cie = [_]u8{
         0x10, 0x00, 0x00, 0x00, // record length (16)
         0x00, 0x00, 0x00, 0x00, // CIE id
         0x01, 'z', 'R', 0x00, // version and augmentation
         0x01, 0x78, 0x1e, // code alignment 1, data alignment -8, LR (30)
-        0x01, 0x10, // augmentation length 1, DW_EH_PE_pcrel|absptr
+        0x01, enc_byte, // augmentation length 1, FDE pointer encoding
         0x0c, 0x1f, 0x00, // DW_CFA_def_cfa WSP+0
     };
     const x86_64_cie = [_]u8{
@@ -506,7 +526,7 @@ pub fn buildEhFrameForArch(
         0x00, 0x00, 0x00, 0x00, // CIE id
         0x01, 'z', 'R', 0x00, // version and augmentation
         0x01, 0x78, 0x10, // code alignment 1, data alignment -8, RIP (16)
-        0x01, 0x10, // augmentation length 1, DW_EH_PE_pcrel|absptr
+        0x01, enc_byte, // augmentation length 1, FDE pointer encoding
         0x0c, 0x07, 0x08, // DW_CFA_def_cfa RSP+8
         0x90, 0x01, // DW_CFA_offset RIP(16) at CFA-8
         0x00, 0x00, // DW_CFA_nop padding to 8-byte alignment
@@ -640,10 +660,17 @@ pub fn buildEhFrameForArch(
     std.mem.writeInt(u32, bytes[fde_offset..][0..4], std.math.cast(u32, fde_length) orelse return error.NativeUnwindInfoTooLarge, .little);
     std.mem.writeInt(u32, bytes[fde_offset + 4 ..][0..4], std.math.cast(u32, fde_offset + 4) orelse return error.NativeUnwindInfoTooLarge, .little);
     const initial_location_offset = fde_offset + 8;
-    const initial_location_address = @intFromPtr(&bytes[initial_location_offset]);
-    const pc_delta = @as(i128, @intCast(artifact.pc_start)) - @as(i128, @intCast(initial_location_address));
-    const pc_relative = std.math.cast(i64, pc_delta) orelse return error.NativeUnwindInfoTooLarge;
-    std.mem.writeInt(i64, bytes[initial_location_offset..][0..8], pc_relative, .little);
+    switch (encoding) {
+        .pcrel => {
+            const initial_location_address = @intFromPtr(&bytes[initial_location_offset]);
+            const pc_delta = @as(i128, @intCast(artifact.pc_start)) - @as(i128, @intCast(initial_location_address));
+            const pc_relative = std.math.cast(i64, pc_delta) orelse return error.NativeUnwindInfoTooLarge;
+            std.mem.writeInt(i64, bytes[initial_location_offset..][0..8], pc_relative, .little);
+        },
+        .absptr => {
+            std.mem.writeInt(u64, bytes[initial_location_offset..][0..8], artifact.pc_start, .little);
+        },
+    }
     std.mem.writeInt(u64, bytes[fde_offset + 16 ..][0..8], artifact.code.len, .little);
     bytes[fde_offset + 24] = 0; // z augmentation payload length
     @memcpy(bytes[fde_offset + 25 ..][0..cfi_len], cfi_storage[0..cfi_len]);
@@ -729,8 +756,11 @@ pub fn encodeWindowsX64UnwindInfoBuf(
                 count += 1;
             }
 
-            // 4. Optional `sub rsp, imm8` (`48 83 ec <imm8>`) stack alignment immediately
-            //    after odd-count callee-saved pushes (e.g. optimize_x86_64 `sub rsp, 8`).
+            // 4. Optional stack allocation immediately after callee-saved pushes:
+            //    - `sub rsp, imm8` (`48 83 ec <imm8>`) -> UWOP_ALLOC_SMALL (1 slot)
+            //    - `sub rsp, imm32` (`48 81 ec <imm32>`) -> UWOP_ALLOC_LARGE (2 or 3 slots)
+            var large_alloc_bytes: u32 = 0;
+            var large_alloc_offset: u8 = 0;
             if (cursor + 4 <= epilogue_offset and
                 code[cursor] == 0x48 and code[cursor + 1] == 0x83 and code[cursor + 2] == 0xec)
             {
@@ -744,10 +774,28 @@ pub fn encodeWindowsX64UnwindInfoBuf(
                     };
                     count += 1;
                 }
+            } else if (cursor + 7 <= epilogue_offset and
+                code[cursor] == 0x48 and code[cursor + 1] == 0x81 and code[cursor + 2] == 0xec)
+            {
+                const alloc_bytes = std.mem.readInt(u32, code[cursor + 3 ..][0..4], .little);
+                if (alloc_bytes != 0 and (alloc_bytes % 8) == 0) {
+                    cursor += 7;
+                    large_alloc_bytes = alloc_bytes;
+                    large_alloc_offset = std.math.cast(u8, cursor) orelse return error.NativeUnwindInfoTooLarge;
+                }
             }
 
+            const extra_slots: usize = if (large_alloc_bytes == 0)
+                0
+            else if (large_alloc_bytes <= 128)
+                1
+            else if (large_alloc_bytes <= 512 * 1024 - 8)
+                2
+            else
+                3;
+            const total_slots = count + extra_slots;
             const prolog_size: u8 = std.math.cast(u8, cursor) orelse return error.NativeUnwindInfoTooLarge;
-            const padded_codes = (count + 1) & ~@as(usize, 1);
+            const padded_codes = (total_slots + 1) & ~@as(usize, 1);
             const total_bytes = 4 + padded_codes * 2;
             std.debug.assert(total_bytes <= out.len);
             @memset(out[0..total_bytes], 0);
@@ -755,20 +803,39 @@ pub fn encodeWindowsX64UnwindInfoBuf(
             // Header: Version=1 (bits 0..2), Flags=0 (bits 3..7), FrameReg=RBP(5), FrameOffset=0.
             out[0] = 0x01;
             out[1] = prolog_size;
-            out[2] = @intCast(count);
+            out[2] = @intCast(total_slots);
             out[3] = 0x05;
 
             // Microsoft x64 ABI requires UNWIND_CODE entries in descending CodeOffset order.
+            var slot_idx: usize = 0;
+            if (large_alloc_bytes != 0) {
+                if (large_alloc_bytes <= 128) {
+                    out[4 + slot_idx * 2] = large_alloc_offset;
+                    out[4 + slot_idx * 2 + 1] = @as(u8, 2) | (@as(u8, @intCast((large_alloc_bytes / 8) - 1)) << 4);
+                    slot_idx += 1;
+                } else if (large_alloc_bytes <= 512 * 1024 - 8) {
+                    out[4 + slot_idx * 2] = large_alloc_offset;
+                    out[4 + slot_idx * 2 + 1] = @as(u8, 1) | (@as(u8, 0) << 4); // UWOP_ALLOC_LARGE, info=0
+                    std.mem.writeInt(u16, out[4 + (slot_idx + 1) * 2 ..][0..2], @intCast(large_alloc_bytes / 8), .little);
+                    slot_idx += 2;
+                } else {
+                    out[4 + slot_idx * 2] = large_alloc_offset;
+                    out[4 + slot_idx * 2 + 1] = @as(u8, 1) | (@as(u8, 1) << 4); // UWOP_ALLOC_LARGE, info=1
+                    std.mem.writeInt(u32, out[4 + (slot_idx + 1) * 2 ..][0..4], large_alloc_bytes, .little);
+                    slot_idx += 3;
+                }
+            }
             for (0..count) |i| {
                 const src = ascending[count - 1 - i];
-                out[4 + i * 2] = src.code_offset;
-                out[4 + i * 2 + 1] = @as(u8, src.op) | (@as(u8, src.info) << 4);
+                out[4 + slot_idx * 2] = src.code_offset;
+                out[4 + slot_idx * 2 + 1] = @as(u8, src.op) | (@as(u8, src.info) << 4);
+                slot_idx += 1;
             }
 
             return .{
                 .len = total_bytes,
                 .prolog_size = prolog_size,
-                .code_count = @intCast(count),
+                .code_count = @intCast(total_slots),
             };
         },
     }
@@ -889,12 +956,13 @@ pub const WindowsArm64UnwindInfo = struct {
 };
 
 /// Stack-buffered Microsoft ARM64 `.xdata` unwind record encoder (zero heap allocation).
-/// Emits canonical 32-bit header (`Vers=0, X=0, E=1, EpilogStart=0, CodeWords`) plus
-/// reverse-prologue / forward-epilogue unwind codes (`save_fregp_x`, `save_regp_x`,
-/// `set_fp`, `save_fplr_x`, `end`) padded to 4-byte words with `end` (`0xE4`).
+/// For `.aarch64_leaf`, emits `E=1, EpilogStartIndex=0` with `[end]`.
+/// For `.aarch64_frame_pointer`, emits `E=0, EpilogCount=1` with an explicit
+/// epilogue scope whose unwind sequence omits `set_fp` (`0xE1`), matching the
+/// actual AArch64 epilogue (`ldp` restores + `ldp x29, x30, [sp], #16` + `ret`).
 /// Returns `null` for `UnwindPlan.none`.
 pub fn encodeWindowsArm64UnwindInfoBuf(
-    out: *[28]u8,
+    out: *[52]u8,
     code: []const u8,
     unwind: UnwindPlan,
 ) PublishError!?WindowsArm64UnwindInfoBuf {
@@ -903,9 +971,11 @@ pub fn encodeWindowsArm64UnwindInfoBuf(
     const func_words_usize = code.len / 4;
     const func_words: u18 = std.math.cast(u18, func_words_usize) orelse return error.NativeUnwindInfoTooLarge;
 
-    // Max unwind code bytes: 4 float pairs (8B) + 5 GPR pairs (10B) + set_fp (1B) + save_fplr_x (1B) + end (1B) = 21B -> 6 words (24B) + 4B header = 28B.
-    var codes: [24]u8 = @splat(0xe4); // pad trailing bytes with `end` (0xE4)
+    // Max unwind code bytes: prologue (21B) + epilogue (20B) = 41B -> 11 words (44B) + 4B header + 4B epilogue scope = 52B.
+    var codes: [44]u8 = @splat(0xe4); // pad trailing bytes with `end` (0xE4)
     var clen: usize = 0;
+    var has_explicit_epilogue = false;
+    var epilogue_scope_word: u32 = 0;
 
     switch (unwind) {
         .none => unreachable,
@@ -916,15 +986,15 @@ pub fn encodeWindowsArm64UnwindInfoBuf(
         },
         .aarch64_frame_pointer => |frame| {
             const epilogue_offset: usize = frame.epilogue_offset;
-            if (epilogue_offset < 8 or epilogue_offset > code.len or
+            const restore_instrs: usize = frame.saved_float_count / 2 + frame.saved_gpr_count / 2;
+            const restore_bytes: usize = restore_instrs * 4;
+            if (epilogue_offset < 8 or epilogue_offset < restore_bytes or epilogue_offset > code.len or
                 code.len - epilogue_offset != 8 or
                 frame.saved_gpr_count > 10 or (frame.saved_gpr_count % 2) != 0 or
                 frame.saved_float_count > 8 or (frame.saved_float_count % 2) != 0)
                 return error.NativeCodePublicationFailed;
 
-            // ARM64 .xdata lists unwind codes in reverse prologue (= forward epilogue) order.
-            // 1. Floating-point callee-saved pairs (d8..d15), highest pair first:
-            //    save_fregp_x: `1101101x xxzzzzzz` for `stp d(8+X), d(9+X), [sp, #-(Z+1)*8]!` (Z=1 => -16).
+            // Prologue unwind codes (reverse prologue order):
             var fpair: usize = frame.saved_float_count / 2;
             while (fpair > 0) {
                 fpair -= 1;
@@ -933,8 +1003,6 @@ pub fn encodeWindowsArm64UnwindInfoBuf(
                 codes[clen + 1] = ((x & 0x03) << 6) | 0x01;
                 clen += 2;
             }
-            // 2. Integer callee-saved pairs (x19..x28), highest pair first:
-            //    save_regp_x: `110011xx xxzzzzzz` for `stp x(19+X), x(20+X), [sp, #-(Z+1)*8]!` (Z=1 => -16).
             var gpair: usize = frame.saved_gpr_count / 2;
             while (gpair > 0) {
                 gpair -= 1;
@@ -943,32 +1011,56 @@ pub fn encodeWindowsArm64UnwindInfoBuf(
                 codes[clen + 1] = ((x & 0x03) << 6) | 0x01;
                 clen += 2;
             }
-            // 3. `mov x29, sp` -> set_fp (`0xE1`)
-            codes[clen] = 0xe1;
+            codes[clen] = 0xe1; // set_fp
             clen += 1;
-            // 4. `stp x29, x30, [sp, #-16]!` -> save_fplr_x (`10zzzzzz`, Z=1 => `0x81`)
-            codes[clen] = 0x81;
+            codes[clen] = 0x81; // save_fplr_x (Z=1 => -16)
             clen += 1;
-            // 5. Terminator `end` (`0xE4`)
-            codes[clen] = 0xe4;
+            codes[clen] = 0xe4; // prologue end
             clen += 1;
+
+            // Epilogue unwind codes (omits `set_fp` since epilogue has no `mov sp, x29`).
+            const epilogue_start_index: u10 = @intCast(clen);
+            fpair = frame.saved_float_count / 2;
+            while (fpair > 0) {
+                fpair -= 1;
+                const x: u8 = @intCast(fpair * 2);
+                codes[clen] = 0xda | (x >> 2);
+                codes[clen + 1] = ((x & 0x03) << 6) | 0x01;
+                clen += 2;
+            }
+            gpair = frame.saved_gpr_count / 2;
+            while (gpair > 0) {
+                gpair -= 1;
+                const x: u8 = @intCast(gpair * 2);
+                codes[clen] = 0xcc | (x >> 2);
+                codes[clen + 1] = ((x & 0x03) << 6) | 0x01;
+                clen += 2;
+            }
+            codes[clen] = 0x81; // ldp x29, x30, [sp], #16
+            clen += 1;
+            codes[clen] = 0xe4; // epilogue end
+            clen += 1;
+
+            const epilogue_start_words: u18 = @intCast((epilogue_offset - restore_bytes) / 4);
+            epilogue_scope_word = @as(u32, epilogue_start_words) | (@as(u32, epilogue_start_index) << 22);
+            has_explicit_epilogue = true;
         },
     }
 
     const code_words: u5 = @intCast((clen + 3) / 4);
-    const total_bytes: usize = 4 + @as(usize, code_words) * 4;
+    const header_and_scopes: usize = if (has_explicit_epilogue) 8 else 4;
+    const total_bytes: usize = header_and_scopes + @as(usize, code_words) * 4;
     std.debug.assert(total_bytes <= out.len);
 
-    // Header word 0:
-    //   bits  0..17: FunctionLength (in 4-byte instructions)
-    //   bits 18..19: Vers = 0
-    //   bit  20:     X = 0 (no exception handler)
-    //   bit  21:     E = 1 (single epilogue at function end, starting at code index 0)
-    //   bits 22..26: EpilogStartIndex = 0
-    //   bits 27..31: CodeWords
-    const header: u32 = @as(u32, func_words) | (@as(u32, 1) << 21) | (@as(u32, code_words) << 27);
+    const header: u32 = if (has_explicit_epilogue)
+        @as(u32, func_words) | (@as(u32, 1) << 22) | (@as(u32, code_words) << 27)
+    else
+        @as(u32, func_words) | (@as(u32, 1) << 21) | (@as(u32, code_words) << 27);
     std.mem.writeInt(u32, out[0..4], header, .little);
-    @memcpy(out[4..total_bytes], codes[0 .. total_bytes - 4]);
+    if (has_explicit_epilogue) {
+        std.mem.writeInt(u32, out[4..8], epilogue_scope_word, .little);
+    }
+    @memcpy(out[header_and_scopes..total_bytes], codes[0 .. total_bytes - header_and_scopes]);
 
     return .{
         .len = total_bytes,
@@ -982,7 +1074,7 @@ pub fn encodeWindowsArm64UnwindInfo(
     code: []const u8,
     unwind: UnwindPlan,
 ) PublishError!?WindowsArm64UnwindInfo {
-    var buf: [28]u8 = undefined;
+    var buf: [52]u8 = undefined;
     const meta = (try encodeWindowsArm64UnwindInfoBuf(&buf, code, unwind)) orelse return null;
     const bytes = try allocator.alignedAlloc(u8, .@"4", meta.len);
     errdefer allocator.free(bytes);
@@ -1479,15 +1571,17 @@ test "Windows ARM64 SEH .pdata and .xdata unwind encoding (#500 / #501 / #1234)"
     try std.testing.expectEqual(@as(u32, 1 | (3 << 2)), packed_leaf.unwind_data);
 
     // 2. Frame-pointer prologue with 4 saved GPRs (x19..x22) and 4 saved floats (d8..d11).
-    var fp_code: [40]u8 = @splat(0); // 10 instructions, epilogue at byte 32 (8B left: ldp + ret)
+    var fp_code: [40]u8 = @splat(0); // 10 instructions, epilogue at byte 32 (8B left: ldp + ret), 4 restore instrs starting at word 4
     var fp_ui = (try encodeWindowsArm64UnwindInfo(alloc, &fp_code, .{
         .aarch64_frame_pointer = .{ .epilogue_offset = 32, .saved_gpr_count = 4, .saved_float_count = 4 },
     })) orelse return error.TestUnexpectedResult;
     defer fp_ui.deinit(alloc);
     try std.testing.expectEqual(@as(u18, 10), fp_ui.function_words);
-    try std.testing.expectEqual(@as(u5, 3), fp_ui.code_words); // 11 code bytes -> 3 words (12B) + 4B header = 16B
-    const expected_fp_header: u32 = 10 | (1 << 21) | (3 << 27);
+    try std.testing.expectEqual(@as(u5, 6), fp_ui.code_words); // 11B prologue + 10B epilogue = 21B -> 6 words (24B) + 4B header + 4B epilogue scope = 32B
+    const expected_fp_header: u32 = 10 | (1 << 22) | (6 << 27);
     try std.testing.expectEqual(expected_fp_header, std.mem.readInt(u32, fp_ui.bytes[0..4], .little));
+    const expected_epilogue_scope: u32 = 4 | (11 << 22);
+    try std.testing.expectEqual(expected_epilogue_scope, std.mem.readInt(u32, fp_ui.bytes[4..8], .little));
     const expected_fp_codes = [_]u8{
         0xda, 0x81, // save_fregp_x d10,d11 (X=2, Z=1)
         0xda, 0x01, // save_fregp_x d8,d9   (X=0, Z=1)
@@ -1495,10 +1589,17 @@ test "Windows ARM64 SEH .pdata and .xdata unwind encoding (#500 / #501 / #1234)"
         0xcc, 0x01, // save_regp_x  x19,x20 (X=0, Z=1)
         0xe1, // set_fp
         0x81, // save_fplr_x (Z=1 => -16)
-        0xe4, // end
-        0xe4, // pad
+        0xe4, // prologue end
+        // Epilogue (starts at index 11, omits set_fp):
+        0xda, 0x81,
+        0xda, 0x01,
+        0xcc, 0x81,
+        0xcc, 0x01,
+        0x81,
+        0xe4,
+        0xe4, 0xe4, 0xe4, // pad
     };
-    try std.testing.expectEqualSlices(u8, &expected_fp_codes, fp_ui.bytes[4..16]);
+    try std.testing.expectEqualSlices(u8, &expected_fp_codes, fp_ui.bytes[8..32]);
 
     // 3. .pdata RVA record & fail-closed validation.
     const rf = try buildWindowsArm64RuntimeFunction(0x2000_0000, 0x2000_0040, fp_code.len, 0x2000_0100);
