@@ -9922,6 +9922,7 @@ test "wasm.exec GC array data element and overlapping copy operations" {
         typesSec(&.{ "\x5E\x7F\x01", "\x5E\x70\x01", ft("", I32) }) ++
         funcSec(&.{ 2, 2 }) ++
         sec(9, "\x01\x01\x00\x01\x00") ++
+        sec(12, "\x01") ++
         codeSec(&.{
             i32c(0) ++ i32c(1) ++ "\xFB\x09\x00\x00" ++ i32c(0) ++ "\xFB\x0B\x00",
             i32c(0) ++ i32c(1) ++ "\xFB\x0A\x01\x00\xFB\x0F",

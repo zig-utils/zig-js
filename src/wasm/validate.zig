@@ -3364,6 +3364,7 @@ test "wasm.validate GC array segment copy and initialization signatures" {
         "\x60\x00\x00"); // type 2: () -> ()
     const function_section = comptime sec(3, "\x01\x02");
     const element_section = comptime sec(9, "\x01\x01\x00\x01\x00");
+    const data_count_section = comptime sec(12, "\x01");
     const data_section = comptime sec(11, "\x01\x01\x01A");
     const body =
         // array.new_data and array.new_elem
@@ -3376,10 +3377,14 @@ test "wasm.validate GC array segment copy and initialization signatures" {
         "\x41\x01\xFB\x07\x00\x41\x00\x41\x00\x41\x01\xFB\x12\x00\x00" ++
         "\x41\x01\xFB\x07\x01\x41\x00\x41\x00\x41\x01\xFB\x13\x01\x00\x0B";
     const bytes = comptime (hdr ++ type_section ++ function_section ++ element_section ++
-        code1(body) ++ data_section);
+        data_count_section ++ code1(body) ++ data_section);
     var features = gc_validation_features;
     features.bulk_memory = true;
     try expectValidWithFeatures(bytes, features);
+    // Omitting DataCount section when array.new_data / array.init_data appear is invalid.
+    const missing_dc = comptime (hdr ++ type_section ++ function_section ++ element_section ++
+        code1(body) ++ data_section);
+    try expectInvalidAtWithFeatures(missing_dc, features, 0, 2, "data count section required");
 
     const precise_ref_func = comptime (hdr ++
         sec(1, "\x03\x60\x00\x00\x5E\x64\x00\x00\x60\x00\x00") ++
