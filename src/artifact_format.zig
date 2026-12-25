@@ -149,7 +149,7 @@ fn validateView(view: ArtifactView, limits: ResourceLimits) CodecError!void {
         return error.InvalidPortableMetadata;
     if (view.kind == .wasm_aot and view.compat.target_abi == null)
         return error.TargetMismatch;
-    if ((view.kind == .js_bytecode or view.kind == .realm_template) and view.compat.target_abi != null)
+    if (view.kind != .wasm_aot and view.compat.target_abi != null)
         return error.InvalidPortableMetadata;
     if (view.strings.len > limits.max_strings) return error.ResourceLimitExceeded;
     if (view.constants.len > limits.max_constants) return error.ResourceLimitExceeded;
@@ -663,4 +663,18 @@ test "artifact_format: OOM safety across encode and decodeVerified" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, S.run, .{ view, compat });
+}
+
+test "artifact_format: js_module rejects non-null target_abi consistently in encode and decode" {
+    const view = ArtifactView{
+        .kind = .js_module,
+        .compat = .{
+            .engine_semantics_version = 1,
+            .feature_flags = 1,
+            .target_abi = .darwin_aarch64,
+            .deps_fingerprint = "mod-abi-test0001".*,
+        },
+        .code = &.{},
+    };
+    try std.testing.expectError(error.InvalidPortableMetadata, encode(std.testing.allocator, view, .{}));
 }

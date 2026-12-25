@@ -632,6 +632,7 @@ pub fn build(b: *std.Build) void {
                 .target = target,
                 .optimize = std.builtin.OptimizeMode.fast,
                 .link_libc = true,
+                .sanitize_thread = tsan,
             }),
         });
         objc_abi_benchmark.root_module.addCSourceFile(.{
@@ -691,10 +692,12 @@ pub fn build(b: *std.Build) void {
         const objc_lifetime_step = b.step("test-objc-api-lifetime", "Stress Objective-C VM, wrapper, managed-reference, and autorelease teardown");
         objc_lifetime_step.dependOn(&run_objc_lifetime_stress.step);
 
+        const objc_arch = if (target.result.cpu.arch == .x86_64) "x86_64" else "arm64";
         const objc_sanitized_stress = b.addSystemCommand(&.{
             "xcrun",                          "--sdk",                        "macosx",                 "clang",
-            "-fobjc-arc",                     "-fblocks",                     "-Wno-arc-retain-cycles", "-Wno-objc-circular-container",
-            "-Wno-incomplete-implementation", "-fsanitize=address,undefined",
+            "-arch",                          objc_arch,                      "-fobjc-arc",             "-fblocks",
+            "-Wno-arc-retain-cycles",         "-Wno-objc-circular-container", "-Wno-incomplete-implementation",
+            "-fsanitize=address,undefined",
         });
         objc_sanitized_stress.addPrefixedDirectoryArg("-I", b.path("include"));
         objc_sanitized_stress.addFileArg(b.path("tests/objc_api_lifetime_stress.m"));
@@ -715,7 +718,7 @@ pub fn build(b: *std.Build) void {
         objc_leak_step.dependOn(&objc_leak_stress.step);
 
         const objc_fault_injection = b.addSystemCommand(&.{
-            "xcrun",                          "--sdk",                               "macosx", "clang", "-fobjc-arc", "-fblocks",
+            "xcrun",                          "--sdk",                               "macosx", "clang", "-arch", objc_arch, "-fobjc-arc", "-fblocks",
             "-Wno-incomplete-implementation", "-DZJS_OBJC_BRIDGE_FAULT_INJECTION=1",
         });
         objc_fault_injection.addPrefixedDirectoryArg("-I", b.path("include"));

@@ -128,6 +128,15 @@ pub const DecodedSnapshot = struct {
     // moving `DecodedSnapshot` by value preserves internal slice pointers.
     template_arena: *std.heap.ArenaAllocator,
     estimated_bytes: usize,
+    // Peak table counts/sizes across the outer snapshot and every embedded ZJSB
+    // builtin so cache hits enforce every ResourceLimits field in O(1).
+    peak_strings: usize = 0,
+    peak_string_bytes: usize = 0,
+    peak_constants: usize = 0,
+    peak_code_bytes: usize = 0,
+    peak_handlers: usize = 0,
+    peak_source_locs: usize = 0,
+    peak_builtin_artifact_bytes: usize = 0,
 
     pub fn deinit(self: *DecodedSnapshot) void {
         self.template_arena.deinit();
@@ -391,6 +400,15 @@ pub fn decodeSnapshot(
     defer seen_builtins.deinit(allocator);
     const bc_compat = bytecode_artifact.defaultCompatibilityKey(expected_compat.feature_flags);
 
+    var peak_strings: usize = @max(owned_strings.len, @max(atoms.len, @max(shapes.len, builtins.len)));
+    var peak_string_bytes: usize = 0;
+    for (owned_strings) |s| peak_string_bytes = @max(peak_string_bytes, s.len);
+    var peak_constants: usize = 0;
+    var peak_code_bytes: usize = decoded.code.len;
+    var peak_handlers: usize = 0;
+    var peak_source_locs: usize = 0;
+    var peak_builtin_artifact_bytes: usize = 0;
+
     for (0..builtin_count) |i| {
         const name_idx = try r.readU32();
         if (name_idx >= owned_strings.len) return error.InvalidAtomIndex;
@@ -412,6 +430,29 @@ pub fn decodeSnapshot(
             limits,
             null,
         );
+
+        peak_builtin_artifact_bytes = @max(peak_builtin_artifact_bytes, blob_slice.len);
+        if (blob_slice.len >= artifact_format.header_size) {
+            const b_strings = std.mem.readInt(u32, blob_slice[44..48], .little);
+            const b_constants = std.mem.readInt(u32, blob_slice[48..52], .little);
+            const b_code = std.mem.readInt(u32, blob_slice[52..56], .little);
+            const b_handlers = std.mem.readInt(u32, blob_slice[56..60], .little);
+            const b_locs = std.mem.readInt(u32, blob_slice[60..64], .little);
+            peak_strings = @max(peak_strings, b_strings);
+            peak_constants = @max(peak_constants, b_constants);
+            peak_code_bytes = @max(peak_code_bytes, b_code);
+            peak_handlers = @max(peak_handlers, b_handlers);
+            peak_source_locs = @max(peak_source_locs, b_locs);
+            var pos: usize = artifact_format.header_size;
+            var si: u32 = 0;
+            while (si < b_strings and pos + 4 <= blob_slice.len) : (si += 1) {
+                const slen = std.mem.readInt(u32, blob_slice[pos..][0..4], .little);
+                pos += 4;
+                if (slen > blob_slice.len - pos) break;
+                peak_string_bytes = @max(peak_string_bytes, slen);
+                pos += slen;
+            }
+        }
 
         owned_builtin_blobs[i] = try allocator.dupe(u8, blob_slice);
         blobs_init += 1;
@@ -446,6 +487,13 @@ pub fn decodeSnapshot(
         .owned_builtin_blobs = owned_builtin_blobs,
         .template_arena = template_arena,
         .estimated_bytes = est_bytes,
+        .peak_strings = peak_strings,
+        .peak_string_bytes = peak_string_bytes,
+        .peak_constants = peak_constants,
+        .peak_code_bytes = peak_code_bytes,
+        .peak_handlers = peak_handlers,
+        .peak_source_locs = peak_source_locs,
+        .peak_builtin_artifact_bytes = peak_builtin_artifact_bytes,
     };
 }
 
@@ -955,15 +1003,15 @@ pub const RealmSnapshotCache = struct {
                     std.mem.eql(u8, &entry.raw_sha256, &raw_sha256))
                 {
                     // Still honor tighter caller-supplied limits without re-decoding.
-                    if (entry.snapshot.atoms.len > limits.max_strings or
-                        entry.snapshot.shapes.len > limits.max_strings or
-                        entry.snapshot.builtins.len > limits.max_strings or
+                    if (entry.snapshot.peak_strings > limits.max_strings or
+                        entry.snapshot.peak_string_bytes > limits.max_string_bytes or
+                        entry.snapshot.peak_constants > limits.max_constants or
+                        entry.snapshot.peak_code_bytes > limits.max_code_bytes or
+                        entry.snapshot.peak_handlers > limits.max_handlers or
+                        entry.snapshot.peak_source_locs > limits.max_source_locs or
+                        entry.snapshot.peak_builtin_artifact_bytes > limits.max_artifact_bytes or
                         bytes.len > limits.max_artifact_bytes)
                         return error.ResourceLimitExceeded;
-                    for (entry.snapshot.builtins) |b| {
-                        if (b.zjsb_bytes.len > limits.max_artifact_bytes)
-                            return error.ResourceLimitExceeded;
-                    }
                     self.promoteToMruLocked(idx);
                     entry.retain();
                     self.hits += 1;
@@ -1027,7 +1075,7 @@ pub const RealmSnapshotCache = struct {
                 if (self.entries.ensureTotalCapacity(self.allocator, @min(self.config.max_entries, self.entries.items.len + 1))) |_| {
                     while (self.entries.items.len > 0 and
                         (self.entries.items.len >= self.config.max_entries or
-                            self.current_bytes + est_bytes > self.config.max_bytes))
+                            self.current_bytes > self.config.max_bytes - est_bytes))
                     {
                         const victim = self.entries.pop().?;
                         self.current_bytes -= victim.estimated_bytes;

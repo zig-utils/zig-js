@@ -1045,8 +1045,13 @@ fn runParent(gpa: std.mem.Allocator, io: std.Io, init: std.process.Init, spec_di
         defer gpa.free(res.stdout);
         defer gpa.free(res.stderr);
 
-        if (parseWorkerReport(gpa, res.stdout)) |rep| {
-            report = rep;
+        if (res.term.success()) {
+            if (parseWorkerReport(gpa, res.stdout)) |rep| {
+                report = rep;
+            } else {
+                const reason = try std.fmt.allocPrint(gpa, "worker emitted malformed report ({s})", .{try termText(gpa, res.term)});
+                report = try crashReport(gpa, file.file, reason, res.stderr);
+            }
         } else {
             const reason = try std.fmt.allocPrint(gpa, "worker crashed ({s})", .{try termText(gpa, res.term)});
             report = try crashReport(gpa, file.file, reason, res.stderr);
