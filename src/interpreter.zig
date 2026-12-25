@@ -22257,29 +22257,35 @@ pub const Interpreter = struct {
     /// array / array-like / iterable.
     pub fn makeTypedArray(self: *Interpreter, kind: value.TAKind, args: []const Value) EvalError!Value {
         const size = kind.byteSize();
-        const a0 = if (args.len > 0) args[0] else Value.undef();
-        const o = (try self.newObject()).asObj();
-        const ta = try (try o.typedArrayAllocator(self.arena)).create(value.TypedArrayData);
+        var base_roots: OperandFrame(5) = .{};
+        base_roots.enter(self);
+        defer base_roots.leave(self);
+        base_roots.slot(0).* = if (args.len > 0) args[0] else Value.undef();
+        base_roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
+        base_roots.slot(2).* = if (args.len > 2) args[2] else Value.undef();
+        const o0 = (try self.newObject()).asObj();
+        base_roots.slot(3).* = Value.obj(o0);
+        const ta = try (try base_roots.slot(3).*.asObj().typedArrayAllocator(self.arena)).create(value.TypedArrayData);
         var ta_installed = false;
-        errdefer if (!ta_installed) o.destroyUninstalledTypedArray(self.arena, ta);
+        errdefer if (!ta_installed) base_roots.slot(3).*.asObj().destroyUninstalledTypedArray(self.arena, ta);
 
-        if (a0.isObject() and a0.asObj().arrayBuffer() != null) {
+        if (base_roots.slot(0).*.isObject() and base_roots.slot(0).*.asObj().arrayBuffer() != null) {
             // AllocateTypedArray runs before byteOffset/length coercion, so a
             // throwing newTarget.prototype getter wins over poisoned arguments.
-            try self.initTypedArrayProto(o, kind);
+            try self.initTypedArrayProto(base_roots.slot(3).*.asObj(), kind);
             // new TA(buffer, byteOffset?, length?). byteOffset/length are ToIndex
             // (a negative or non-integer-huge value is a RangeError), the offset
             // alignment is checked before the length coerces, and the buffer is
             // re-checked for detachment AFTER both coercions run user code.
-            const buffer = a0.asObj();
-            const byte_offset: usize = @intCast(if (args.len > 1) try toIndexArg(self, args[1], "byteOffset") else 0);
+            const byte_offset: usize = @intCast(if (args.len > 1) try toIndexArg(self, base_roots.slot(1).*, "byteOffset") else 0);
             if (byte_offset % size != 0) return self.throwError("RangeError", "ArrayBuffer length minus the byteOffset is not a multiple of the element size");
-            const has_len = args.len > 2 and !args[2].isUndefined();
-            const req_len: usize = if (has_len) @intCast(try toIndexArg(self, args[2], "length")) else 0;
+            const has_len = args.len > 2 and !base_roots.slot(2).*.isUndefined();
+            const req_len: usize = if (has_len) @intCast(try toIndexArg(self, base_roots.slot(2).*, "length")) else 0;
             // Snapshot detached + byte length under the buffer lock: a peer's
             // ArrayBuffer.resize swaps `local_data` concurrently (no-GIL), which
             // this read of `bytes()` would otherwise race. The earlier
             // byteOffset/length coercions run user code, so they stay outside.
+            const buffer = base_roots.slot(0).*.asObj();
             const abuf = buffer.arrayBuffer().?;
             abuf.lockBuffer();
             const ab_detached = abuf.isDetached();
@@ -22290,7 +22296,7 @@ pub const Interpreter = struct {
             var length: usize = undefined;
             // Omitting the length on a resizable buffer makes the view
             // length-tracking; on a fixed buffer it spans the remaining bytes.
-            const track = !has_len and buffer.arrayBuffer().?.max_byte_length != null;
+            const track = !has_len and abuf.max_byte_length != null;
             if (has_len) {
                 length = req_len;
             } else {
@@ -22301,67 +22307,79 @@ pub const Interpreter = struct {
                 length = (buflen - byte_offset) / size;
             }
             if (byte_offset + length * size > buflen) return self.throwError("RangeError", "Length out of range of buffer");
-            ta.* = .{ .buffer = buffer, .byte_offset = byte_offset, .length = length, .kind = kind, .track_length = track };
-            try o.setTypedArray(self.arena, ta);
+            const live_o = base_roots.slot(3).*.asObj();
+            const live_buf = base_roots.slot(0).*.asObj();
+            ta.* = .{ .buffer = live_buf, .byte_offset = byte_offset, .length = length, .kind = kind, .track_length = track };
+            try live_o.setTypedArray(self.arena, ta);
+            gc_mod.barrierCellFrom(live_o, live_buf);
             ta_installed = true;
-            return Value.obj(o);
+            return base_roots.slot(3).*;
         }
-        if (a0.isObject() and a0.asObj().typedArray() != null) {
+        if (base_roots.slot(0).*.isObject() and base_roots.slot(0).*.asObj().typedArray() != null) {
             // new TA(typedArray): copy elements (converting numeric types). A
             // BigInt and a non-BigInt element type can't be mixed.
-            const src = a0.asObj().typedArray().?;
-            if (src.kind.isBigInt() != kind.isBigInt()) return self.throwError("TypeError", "Cannot mix BigInt and other types when constructing a TypedArray");
-            const length = src.currentLength() orelse return self.throwError("TypeError", "Cannot construct from an out-of-bounds TypedArray");
-            try self.initTypedArrayProto(o, kind);
-            ta.* = .{ .buffer = try self.makeArrayBuffer(length * size), .byte_offset = 0, .length = length, .kind = kind };
-            try o.setTypedArray(self.arena, ta);
+            const src0 = base_roots.slot(0).*.asObj().typedArray().?;
+            if (src0.kind.isBigInt() != kind.isBigInt()) return self.throwError("TypeError", "Cannot mix BigInt and other types when constructing a TypedArray");
+            const length = src0.currentLength() orelse return self.throwError("TypeError", "Cannot construct from an out-of-bounds TypedArray");
+            try self.initTypedArrayProto(base_roots.slot(3).*.asObj(), kind);
+            base_roots.slot(4).* = Value.obj(try self.makeArrayBuffer(length * size));
+            const live_o = base_roots.slot(3).*.asObj();
+            const live_buf = base_roots.slot(4).*.asObj();
+            ta.* = .{ .buffer = live_buf, .byte_offset = 0, .length = length, .kind = kind };
+            try live_o.setTypedArray(self.arena, ta);
+            gc_mod.barrierCellFrom(live_o, live_buf);
             ta_installed = true;
+            const src = base_roots.slot(0).*.asObj().typedArray().?;
+            const dst_ta = base_roots.slot(3).*.asObj().typedArray().?;
             var i: usize = 0;
             while (i < length) : (i += 1) {
-                if (kind.isBigInt()) value.taWriteBig(ta, i, value.taReadBig(src, i)) else value.taWrite(ta, i, value.taRead(src, i).asNum());
+                if (kind.isBigInt()) value.taWriteBig(dst_ta, i, value.taReadBig(src, i)) else value.taWrite(dst_ta, i, value.taRead(src, i).asNum());
             }
-            return Value.obj(o);
+            return base_roots.slot(3).*;
         }
-        if (a0.isObject() and !a0.asObj().is_symbol and !a0.asObj().is_bigint) {
+        if (base_roots.slot(0).*.isObject() and !base_roots.slot(0).*.asObj().is_symbol and !base_roots.slot(0).*.asObj().is_bigint) {
             // new TA(arrayLike | iterable): collect the values, then coerce + copy
             // (ToBigInt for a BigInt view, ToNumber otherwise). The iterable path
             // is taken only when GetMethod(@@iterator) yields a callable — a null
             // or undefined @@iterator falls back to the array-like length path.
-            var ctor_slots = [_]Value{ Value.obj(o), a0, Value.undef() };
-            var ctor_roots = OperandRoots{ .values = &ctor_slots, .previous = self.gc_operand_roots };
-            self.gc_operand_roots = &ctor_roots;
-            defer self.gc_operand_roots = ctor_roots.previous;
             const ik = self.symbolIteratorKey();
-            ctor_slots[2] = if (ik) |k| try self.getProperty(ctor_slots[1], k) else Value.undef();
-            const use_iter = !ctor_slots[2].isUndefined() and !ctor_slots[2].isNull();
-            if (use_iter and !ctor_slots[2].isCallable()) return self.throwError("TypeError", "@@iterator is not a function");
+            base_roots.slot(4).* = if (ik) |k| try self.getProperty(base_roots.slot(0).*, k) else Value.undef();
+            const use_iter = !base_roots.slot(4).*.isUndefined() and !base_roots.slot(4).*.isNull();
+            if (use_iter and !base_roots.slot(4).*.isCallable()) return self.throwError("TypeError", "@@iterator is not a function");
             var list_buf: RootedArgBuffer = .{};
             defer list_buf.deinit(self);
-            const list = if (use_iter) try self.iterableToListFromMethodInto(&list_buf, ctor_slots[1], ctor_slots[2]) else blk: {
-                const len = toLen(try self.toNumberV(try self.getProperty(ctor_slots[1], "length")));
+            const list = if (use_iter) try self.iterableToListFromMethodInto(&list_buf, base_roots.slot(0).*, base_roots.slot(4).*) else blk: {
+                const len = toLen(try self.toNumberV(try self.getProperty(base_roots.slot(0).*, "length")));
                 if (len > typedArrayLengthLimit(size)) return self.throwError("RangeError", "Length out of range of buffer");
-                break :blk try self.arrayLikeToListLenInto(&list_buf, ctor_slots[1], len);
+                break :blk try self.arrayLikeToListLenInto(&list_buf, base_roots.slot(0).*, len);
             };
             if (list.len > typedArrayLengthLimit(size)) return self.throwError("RangeError", "Length out of range of buffer");
-            const dst_obj = ctor_slots[0].asObj();
-            try self.initTypedArrayProto(dst_obj, kind);
-            ta.* = .{ .buffer = try self.makeArrayBuffer(list.len * size), .byte_offset = 0, .length = list.len, .kind = kind };
+            try self.initTypedArrayProto(base_roots.slot(3).*.asObj(), kind);
+            base_roots.slot(4).* = Value.obj(try self.makeArrayBuffer(list.len * size));
+            const dst_obj = base_roots.slot(3).*.asObj();
+            const dst_buf = base_roots.slot(4).*.asObj();
+            ta.* = .{ .buffer = dst_buf, .byte_offset = 0, .length = list.len, .kind = kind };
             try dst_obj.setTypedArray(self.arena, ta);
+            gc_mod.barrierCellFrom(dst_obj, dst_buf);
             ta_installed = true;
             var i: usize = 0;
-            while (i < list.len) : (i += 1) try self.taStore(ctor_slots[0].asObj().typedArray().?, i, list[i]);
-            return ctor_slots[0];
+            while (i < list.len) : (i += 1) try self.taStore(base_roots.slot(3).*.asObj().typedArray().?, i, list_buf.slice()[i]);
+            return base_roots.slot(3).*;
         }
         // new TA(length): ToIndex(length) — truncates (0.9→0, 1.9→1), a Symbol or
         // BigInt throws (ToNumber), a negative or >2^53-1 value is a RangeError.
-        const len_idx = try toIndexArg(self, a0, "length");
+        const len_idx = try toIndexArg(self, base_roots.slot(0).*, "length");
         if (len_idx > typedArrayLengthLimit(size)) return self.throwError("RangeError", "Length out of range of buffer");
         const length: usize = @intCast(len_idx);
-        try self.initTypedArrayProto(o, kind);
-        ta.* = .{ .buffer = try self.makeArrayBuffer(length * size), .byte_offset = 0, .length = length, .kind = kind };
-        try o.setTypedArray(self.arena, ta);
+        try self.initTypedArrayProto(base_roots.slot(3).*.asObj(), kind);
+        base_roots.slot(4).* = Value.obj(try self.makeArrayBuffer(length * size));
+        const live_o = base_roots.slot(3).*.asObj();
+        const live_buf = base_roots.slot(4).*.asObj();
+        ta.* = .{ .buffer = live_buf, .byte_offset = 0, .length = length, .kind = kind };
+        try live_o.setTypedArray(self.arena, ta);
+        gc_mod.barrierCellFrom(live_o, live_buf);
         ta_installed = true;
-        return Value.obj(o);
+        return base_roots.slot(3).*;
     }
 
     /// Store `v` into typed-array element `i`, coercing per the element type:
@@ -25000,38 +25018,53 @@ pub const Interpreter = struct {
     fn stringProtocolDispatch(self: *Interpreter, name: []const u8, receiver: Value, args: []const Value) EvalError!?Value {
         const sym = self.stringProtocolSymbol(name) orelse return null;
         const target = arg0(args);
-        if (!builtins.isRealObject(target)) return null;
+        if (target.isUndefined() or target.isNull()) return null;
         const key = self.wellKnownSymbolKey(sym) orelse return null;
-        const method = try self.getProperty(target, key);
+        var roots: OperandFrame(3) = .{};
+        roots.enter(self);
+        defer roots.leave(self);
+        roots.slot(0).* = receiver;
+        roots.slot(1).* = target;
+        var extra_buf: RootedArgBuffer = .{};
+        defer extra_buf.deinit(self);
+        if (args.len > 1) _ = try extra_buf.copyFrom(self, args[1..]);
+        const method = try self.getProperty(roots.slot(1).*, key);
         if (method.isUndefined() or method.isNull()) return null;
-        if (!method.isCallable()) {
+        roots.slot(2).* = method;
+        if (!roots.slot(2).*.isCallable()) {
             var scratch = self.stringScratch();
             defer scratch.deinit();
-            return self.throwErrorFmt("TypeError", "{s} is not a function", .{try notAConstructorSubject(self, scratch.allocator(), method)});
+            return self.throwErrorFmt("TypeError", "{s} is not a function", .{try notAConstructorSubject(self, scratch.allocator(), roots.slot(2).*)});
         }
+        const extra: []const Value = if (args.len > 1) extra_buf.slice() else &.{};
         if (args.len <= 4) {
             var stack_argv: [4]Value = undefined;
-            stack_argv[0] = receiver;
-            const n = if (args.len > 1) blk: {
-                @memcpy(stack_argv[1..args.len], args[1..]);
-                break :blk args.len;
+            stack_argv[0] = roots.slot(0).*;
+            const n = if (extra.len > 0) blk: {
+                @memcpy(stack_argv[1 .. 1 + extra.len], extra);
+                break :blk 1 + extra.len;
             } else 1;
-            return try self.callValueWithThis(method, stack_argv[0..n], target);
+            return try self.callValueWithThis(roots.slot(2).*, stack_argv[0..n], roots.slot(1).*);
         }
-        const scratch = gc_mod.temporaryAllocator(self.arena);
-        var argv: std.ArrayListUnmanaged(Value) = .empty;
-        defer argv.deinit(scratch);
-        try argv.ensureTotalCapacity(scratch, args.len);
-        argv.appendAssumeCapacity(receiver);
-        argv.appendSliceAssumeCapacity(args[1..]);
-        return try self.callValueWithThis(method, argv.items, target);
+        var argv_buf: RootedArgBuffer = .{};
+        defer argv_buf.deinit(self);
+        const argv = try argv_buf.prepare(self, 1 + extra.len);
+        argv[0] = roots.slot(0).*;
+        @memcpy(argv[1..], extra);
+        return try self.callValueWithThis(roots.slot(2).*, argv_buf.slice(), roots.slot(1).*);
     }
 
     fn replaceAllProtocolDispatch(self: *Interpreter, receiver: Value, args: []const Value) EvalError!?Value {
         const search = arg0(args);
         if (search.isUndefined() or search.isNull()) return null;
-        if (try self.isRegExp(search)) {
-            const flags_v = try self.getProperty(search, "flags");
+        var roots: OperandFrame(4) = .{};
+        roots.enter(self);
+        defer roots.leave(self);
+        roots.slot(0).* = receiver;
+        roots.slot(1).* = search;
+        roots.slot(2).* = arg(args, 1);
+        if (try self.isRegExp(roots.slot(1).*)) {
+            const flags_v = try self.getProperty(roots.slot(1).*, "flags");
             if (flags_v.isUndefined() or flags_v.isNull())
                 return self.throwError("TypeError", "String.prototype.replaceAll called with a RegExp whose flags is undefined or null");
             var flags_s_root: OperandFrame(1) = .{};
@@ -25041,12 +25074,17 @@ pub const Interpreter = struct {
             if (std.mem.indexOfScalar(u8, flags_s, 'g') == null)
                 return self.throwError("TypeError", "String.prototype.replaceAll argument must not be a non-global regular expression");
         }
-        if (!builtins.isRealObject(search)) return null;
         const key = self.wellKnownSymbolKey("replace") orelse return null;
-        const method = try self.getProperty(search, key);
+        const method = try self.getProperty(roots.slot(1).*, key);
         if (method.isUndefined() or method.isNull()) return null;
-        if (!method.isCallable()) return self.throwError("TypeError", "searchValue[Symbol.replace] is not callable");
-        return try self.callValueWithThis(method, &.{ receiver, arg(args, 1) }, search);
+        roots.slot(3).* = method;
+        if (!roots.slot(3).*.isCallable()) return self.throwError("TypeError", "searchValue[Symbol.replace] is not callable");
+        return try self.callValueWithThis(roots.slot(3).*, &.{ roots.slot(0).*, roots.slot(2).* }, roots.slot(1).*);
+    }
+
+    fn liveStringCell(s_val_slot: ?*const Value) ?*const StringCell {
+        const slot = s_val_slot orelse return null;
+        return if (slot.*.isString()) slot.*.asStringCell() else null;
     }
 
     fn stringReceiverValue(self: *Interpreter, s: []const u8, s_cell: ?*const StringCell) EvalError!Value {
@@ -25091,22 +25129,26 @@ pub const Interpreter = struct {
         defer str_roots.leave(self);
         str_roots.slot(0).* = string;
         str_roots.slot(1).* = protocol_receiver orelse Value.undef();
-        const flat = string.strIsFlatLatin1() and stringMethodReadsFlatImage(name);
+        var args_buf: RootedArgBuffer = .{};
+        defer args_buf.deinit(self);
+        const rooted_args = if (args.len > 0) try args_buf.copyFrom(self, args) else args;
+        const live_str = str_roots.slot(0).*;
+        const flat = live_str.strIsFlatLatin1() and stringMethodReadsFlatImage(name);
         const tmp_alloc = gc_mod.temporaryAllocator(self.arena);
-        const owned_wtf8: ?[]u8 = if (!flat and !stringMethodUsesCodeUnitCell(name) and string.strIsFlatLatin1())
-            try strcell.latin1FlatToWtf8(tmp_alloc, string.asStr())
+        const owned_wtf8: ?[]u8 = if (!flat and !stringMethodUsesCodeUnitCell(name) and live_str.strIsFlatLatin1())
+            try strcell.latin1FlatToWtf8(tmp_alloc, live_str.asStr())
         else if (self.gc != null and (args.len > 0 or check_protocol))
-            try tmp_alloc.dupe(u8, string.asStr())
+            try tmp_alloc.dupe(u8, live_str.asStr())
         else
             null;
         defer if (owned_wtf8) |buf| if (self.gc != null) tmp_alloc.free(buf);
-        const bytes = owned_wtf8 orelse string.asStr();
+        const bytes = owned_wtf8 orelse str_roots.slot(0).*.asStr();
         return self.stringMethod(
             bytes,
             name,
-            args,
+            rooted_args,
             check_protocol,
-            str_roots.slot(0).*.asStringCell(),
+            str_roots.slot(0),
             if (protocol_receiver != null) str_roots.slot(1).* else null,
             flat,
         );
@@ -25387,7 +25429,7 @@ pub const Interpreter = struct {
         name: []const u8,
         args: []const Value,
         check_protocol: bool,
-        s_cell: ?*const StringCell,
+        s_val_slot: ?*const Value,
         protocol_receiver: ?Value,
         /// `s` is the receiver's flat latin1 image rather than its WTF-8 view —
         /// set only for `stringMethodReadsFlatImage` names. It describes the
@@ -25396,9 +25438,9 @@ pub const Interpreter = struct {
     ) EvalError!?Value {
         // Both representations are one byte per UTF-16 code unit, so a byte
         // offset into `s` is a code-unit index.
-        const s_ascii = s_flat or if (s_cell) |cell| cell.isAscii() else false;
+        const s_ascii = s_flat or if (liveStringCell(s_val_slot)) |cell| cell.isAscii() else false;
         if (check_protocol and eq(name, "replaceAll"))
-            if (try self.replaceAllProtocolDispatch(protocol_receiver orelse try self.stringReceiverValue(s, s_cell), args)) |r| return r;
+            if (try self.replaceAllProtocolDispatch(protocol_receiver orelse try self.stringReceiverValue(s, liveStringCell(s_val_slot)), args)) |r| return r;
         // Well-known Symbol method protocol: `split`/`match`/`matchAll`/`search`/
         // `replace`/`replaceAll` first check their first argument for the matching
         // `Symbol.*` method and, if it is callable, delegate to it (with `this` =
@@ -25408,16 +25450,16 @@ pub const Interpreter = struct {
         // receiver Value at all. Protocol methods retain an existing immutable
         // StringData cell instead of copying its canonical bytes into a new one.
         if (check_protocol and self.stringProtocolSymbol(name) != null)
-            if (try self.stringProtocolDispatch(name, protocol_receiver orelse try self.stringReceiverValue(s, s_cell), args)) |r| return r;
+            if (try self.stringProtocolDispatch(name, protocol_receiver orelse try self.stringReceiverValue(s, liveStringCell(s_val_slot)), args)) |r| return r;
         if (eq(name, "charAt")) {
-            const pos = try self.stringPosition(s, arg0(args), s_ascii, s_cell) orelse return Value.str("");
-            const cu = try self.stringCodeUnitAtAccess(s, pos, s_ascii, s_cell) orelse return Value.str("");
+            const pos = try self.stringPosition(s, arg0(args), s_ascii, liveStringCell(s_val_slot)) orelse return Value.str("");
+            const cu = try self.stringCodeUnitAtAccess(s, pos, s_ascii, liveStringCell(s_val_slot)) orelse return Value.str("");
             var unit_buf: [4]u8 = undefined;
             return try Value.strAlloc(self.arena, codeUnitWtf8Buf(&unit_buf, cu.unit));
         }
         if (eq(name, "charCodeAt")) {
-            const pos = try self.stringPosition(s, arg0(args), s_ascii, s_cell) orelse return Value.num(std.math.nan(f64));
-            const cu = try self.stringCodeUnitAtAccess(s, pos, s_ascii, s_cell) orelse return Value.num(std.math.nan(f64));
+            const pos = try self.stringPosition(s, arg0(args), s_ascii, liveStringCell(s_val_slot)) orelse return Value.num(std.math.nan(f64));
+            const cu = try self.stringCodeUnitAtAccess(s, pos, s_ascii, liveStringCell(s_val_slot)) orelse return Value.num(std.math.nan(f64));
             return Value.num(@floatFromInt(cu.unit));
         }
         if (eq(name, "indexOf")) {
@@ -25433,7 +25475,7 @@ pub const Interpreter = struct {
             const sub = try self.toStringWtf8RootedIn(sub_scratch.allocator(), arg0(args), &sub_slot[0]);
             // ECMA-262 String.prototype.indexOf steps 5–10: both `start` and
             // StringIndexOf are defined over UTF-16 code units.
-            const len = stringLengthForAccess(s, s_ascii, s_cell);
+            const len = stringLengthForAccess(s, s_ascii, liveStringCell(s_val_slot));
             const start = try self.clampPos(arg(args, 1), len);
             return Value.num(if (try self.stringIndexOfUtf16(s, sub, start, len, s_ascii, s_flat)) |index| @floatFromInt(index) else -1);
         }
@@ -25448,7 +25490,7 @@ pub const Interpreter = struct {
             const sub = try self.toStringWtf8RootedIn(sub_scratch.allocator(), arg0(args), &sub_slot[0]);
             // ECMA-262 String.prototype.includes steps 7–10: positions and
             // StringIndexOf operate on UTF-16 code units, not backing bytes.
-            const len = stringLengthForAccess(s, s_ascii, s_cell);
+            const len = stringLengthForAccess(s, s_ascii, liveStringCell(s_val_slot));
             const pos = try self.clampPos(arg(args, 1), len);
             return Value.boolVal((try self.stringIndexOfUtf16(s, sub, pos, len, s_ascii, s_flat)) != null);
         }
@@ -25463,7 +25505,7 @@ pub const Interpreter = struct {
             const sub = try self.toStringWtf8RootedIn(sub_scratch.allocator(), arg0(args), &sub_slot[0]);
             // ECMA-262 String.prototype.startsWith steps 7–15: `start` and the
             // extracted substring are UTF-16 code-unit boundaries.
-            const len = stringLengthForAccess(s, s_ascii, s_cell);
+            const len = stringLengthForAccess(s, s_ascii, liveStringCell(s_val_slot));
             const pos = try self.clampPos(arg(args, 1), len);
             const sub_len = utf16LenOfStringA(sub, stringBytesAreAscii(sub));
             if (sub_len > len - pos) return Value.boolVal(false);
@@ -25483,7 +25525,7 @@ pub const Interpreter = struct {
             const sub = try self.toStringWtf8RootedIn(sub_scratch.allocator(), arg0(args), &sub_slot[0]);
             // ECMA-262 String.prototype.endsWith steps 7–14: compute the
             // candidate substring entirely in UTF-16 code-unit space.
-            const len = stringLengthForAccess(s, s_ascii, s_cell);
+            const len = stringLengthForAccess(s, s_ascii, liveStringCell(s_val_slot));
             const end_pos = if (args.len > 1 and !args[1].isUndefined()) try self.clampPos(args[1], len) else len;
             const sub_len = utf16LenOfStringA(sub, stringBytesAreAscii(sub));
             if (sub_len > end_pos) return Value.boolVal(false);
@@ -25491,16 +25533,16 @@ pub const Interpreter = struct {
             return Value.boolVal(stringCodeUnitsEqualAt(s, sub_flat, end_pos - sub_len, s_ascii, s_flat));
         }
         if (eq(name, "slice")) {
-            const len = stringLengthForAccess(s, s_ascii, s_cell);
+            const len = stringLengthForAccess(s, s_ascii, liveStringCell(s_val_slot));
             const start = try relIndex(self, arg0(args), len, 0);
             const end = try relIndex(self, arg(args, 1), len, @floatFromInt(len));
             if (start < end) return try self.stringSliceValue(s, start, end, s_ascii);
             return Value.str("");
         }
         if (eq(name, "substring")) {
-            const len = stringLengthForAccess(s, s_ascii, s_cell);
-            var a0 = try self.stringClampPosition(s, arg0(args), 0, s_ascii, s_cell);
-            var b0 = try self.stringClampPosition(s, arg(args, 1), len, s_ascii, s_cell);
+            const len = stringLengthForAccess(s, s_ascii, liveStringCell(s_val_slot));
+            var a0 = try self.stringClampPosition(s, arg0(args), 0, s_ascii, liveStringCell(s_val_slot));
+            var b0 = try self.stringClampPosition(s, arg(args, 1), len, s_ascii, liveStringCell(s_val_slot));
             if (a0 > b0) {
                 const t = a0;
                 a0 = b0;
@@ -25528,7 +25570,7 @@ pub const Interpreter = struct {
             const output_allocator = gc_mod.temporaryAllocator(self.arena);
             return try Value.strOwned(output_allocator, try unicode_case.toLower(output_allocator, s));
         }
-        if (eq(name, "trim")) return if (s_ascii) try self.trimmedFixedWidthValue(s, s_cell, s_flat, true, true) else try Value.strAlloc(self.arena, jsTrim(s, true, true));
+        if (eq(name, "trim")) return if (s_ascii) try self.trimmedFixedWidthValue(s, liveStringCell(s_val_slot), s_flat, true, true) else try Value.strAlloc(self.arena, jsTrim(s, true, true));
         if (eq(name, "split")) {
             const result = try self.newArray();
             const result_root = try self.pushTempRoot(result);
@@ -25560,10 +25602,9 @@ pub const Interpreter = struct {
                 // astral character becomes its two surrogate halves), not
                 // bytes. Stream once instead of restarting at byte zero for
                 // every result, which would make a long non-ASCII split O(n²).
-                var code_units = if (s_cell) |cell|
-                    StringCodeUnitIterator.initValue(Value.strCell(cell))
-                else
-                    StringCodeUnitIterator.initWtf8(s);
+                // Use WTF-8 slice `s` directly because `out.append` can trigger
+                // moving GC inside the loop.
+                var code_units = StringCodeUnitIterator.initWtf8(s);
                 while (code_units.next()) |code_unit| {
                     if (out.len() >= lim) return out.value();
                     try out.append(try self.stringValueFromCodeUnit(code_unit.unit));
@@ -25587,7 +25628,7 @@ pub const Interpreter = struct {
             // ECMA-262 split steps 14–15 repeatedly apply StringIndexOf and
             // form substrings in UTF-16 code-unit space. A byte split cannot
             // observe a surrogate half inside an astral scalar.
-            const s_len = stringLengthForAccess(s, s_ascii, s_cell);
+            const s_len = stringLengthForAccess(s, s_ascii, liveStringCell(s_val_slot));
             const sep_len = utf16LenOfString(sep);
             const scratch = self.scratch_allocator orelse self.arena;
             const part_alloc = gc_mod.temporaryAllocator(self.arena);
@@ -25614,17 +25655,17 @@ pub const Interpreter = struct {
             const n = try self.toNumberV(arg0(args));
             const fl = if (std.math.isNan(n)) 0 else @trunc(n);
             if (std.math.isInf(fl)) return Value.undef();
-            const slen = stringLengthForAccess(s, s_ascii, s_cell);
+            const slen = stringLengthForAccess(s, s_ascii, liveStringCell(s_val_slot));
             const slen_f = @as(f64, @floatFromInt(slen));
             if (fl < -slen_f or fl >= slen_f) return Value.undef();
             const idx: i64 = if (fl < 0) @as(i64, @intCast(slen)) + @as(i64, @intFromFloat(fl)) else @intFromFloat(fl);
             if (idx < 0 or idx >= slen) return Value.undef();
-            const cu = try self.stringCodeUnitAtAccess(s, @intCast(idx), s_ascii, s_cell) orelse return Value.undef();
+            const cu = try self.stringCodeUnitAtAccess(s, @intCast(idx), s_ascii, liveStringCell(s_val_slot)) orelse return Value.undef();
             var unit_buf: [4]u8 = undefined;
             return try Value.strAlloc(self.arena, codeUnitWtf8Buf(&unit_buf, cu.unit));
         }
-        if (eq(name, "trimStart")) return if (s_ascii) try self.trimmedFixedWidthValue(s, s_cell, s_flat, true, false) else try Value.strAlloc(self.arena, jsTrim(s, true, false));
-        if (eq(name, "trimEnd")) return if (s_ascii) try self.trimmedFixedWidthValue(s, s_cell, s_flat, false, true) else try Value.strAlloc(self.arena, jsTrim(s, false, true));
+        if (eq(name, "trimStart")) return if (s_ascii) try self.trimmedFixedWidthValue(s, liveStringCell(s_val_slot), s_flat, true, false) else try Value.strAlloc(self.arena, jsTrim(s, true, false));
+        if (eq(name, "trimEnd")) return if (s_ascii) try self.trimmedFixedWidthValue(s, liveStringCell(s_val_slot), s_flat, false, true) else try Value.strAlloc(self.arena, jsTrim(s, false, true));
         if (eq(name, "isWellFormed")) {
             // Well-formed UTF-16 has no LONE surrogate. An astral code point is a
             // 4-byte UTF-8 sequence here; a high+low surrogate pair (e.g. from
@@ -25672,16 +25713,16 @@ pub const Interpreter = struct {
         if (eq(name, "padStart") or eq(name, "padEnd")) {
             const start = eq(name, "padStart");
             const target = toLen(try self.toNumberV(arg0(args)));
-            const len = stringLengthForAccess(s, s_ascii, s_cell);
+            const len = stringLengthForAccess(s, s_ascii, liveStringCell(s_val_slot));
             // The result is the receiver itself; returning its cell keeps an
             // immutable string from being copied (and never re-encodes a flat one).
-            if (len >= target) return try self.stringReceiverValue(s, s_cell);
+            if (len >= target) return try self.stringReceiverValue(s, liveStringCell(s_val_slot));
             var pad_root: OperandFrame(1) = .{};
             pad_root.enter(self);
             defer pad_root.leave(self);
             const pad = if (args.len > 1 and !args[1].isUndefined()) try self.toStringWtf8Rooted(args[1], pad_root.slot(0)) else " ";
             const pad_units = utf16LenOfString(pad);
-            if (pad_units == 0) return try self.stringReceiverValue(s, s_cell);
+            if (pad_units == 0) return try self.stringReceiverValue(s, liveStringCell(s_val_slot));
             // The result has `target` code units, each at least one byte, so a
             // target past the string cap can only throw -- decide that before
             // the fill is allocated, as `repeat` does, instead of building a
@@ -25704,7 +25745,7 @@ pub const Interpreter = struct {
                     @memcpy(fill[written..][0..chunk], pad[0..chunk]);
                     written += chunk;
                 }
-                const receiver = try self.stringReceiverValue(s, s_cell);
+                const receiver = try self.stringReceiverValue(s, liveStringCell(s_val_slot));
                 return if (start)
                     try self.stringValueWithAsciiAffixes(fill, receiver, "")
                 else
@@ -25752,8 +25793,8 @@ pub const Interpreter = struct {
             defer arg_scratch.deinit();
             const arg_alloc = arg_scratch.allocator();
             const pat = try self.toStringWtf8RootedIn(arg_alloc, arg0(args), &str_repl_roots_buf[0]);
-            const template: []const u8 = if (is_func) "" else try self.toStringWtf8RootedIn(arg_alloc, repl_val, &str_repl_roots_buf[1]);
-            const s_len = stringLengthForAccess(s, s_ascii, s_cell);
+            const template: []const u8 = if (is_func) "" else try self.toStringWtf8RootedIn(arg_alloc, arg(args, 1), &str_repl_roots_buf[1]);
+            const s_len = stringLengthForAccess(s, s_ascii, liveStringCell(s_val_slot));
             const pat_len = utf16LenOfString(pat);
             const scratch = self.scratch_allocator orelse self.arena;
             var positions: std.ArrayListUnmanaged(u32) = .empty;
@@ -25778,7 +25819,7 @@ pub const Interpreter = struct {
             var repl_call_roots: OperandFrame(3) = .{};
             repl_call_roots.enter(self);
             defer repl_call_roots.leave(self);
-            repl_call_roots.slot(0).* = repl_val;
+            repl_call_roots.slot(0).* = arg(args, 1);
             repl_call_roots.slot(1).* = if (is_func and match_positions.len != 0) try Value.strAlloc(self.arena, pat) else Value.undef();
             repl_call_roots.slot(2).* = if (is_func and match_positions.len != 0) try Value.strAlloc(self.arena, s) else Value.undef();
             for (match_positions) |compact_position| {
@@ -25801,11 +25842,11 @@ pub const Interpreter = struct {
         if (eq(name, "codePointAt")) {
             // ToIntegerOrInfinity(pos): a position outside [0, len) yields undefined
             // (so a negative position is undefined, not clamped to index 0).
-            const pos = try self.stringPosition(s, arg0(args), s_ascii, s_cell) orelse return Value.undef();
-            const cu = try self.stringCodeUnitAtAccess(s, pos, s_ascii, s_cell) orelse return Value.undef();
+            const pos = try self.stringPosition(s, arg0(args), s_ascii, liveStringCell(s_val_slot)) orelse return Value.undef();
+            const cu = try self.stringCodeUnitAtAccess(s, pos, s_ascii, liveStringCell(s_val_slot)) orelse return Value.undef();
             if (cu.astral) |cp| return Value.num(@floatFromInt(cp));
             if (isHighSurrogate(cu.unit)) {
-                if (try self.stringCodeUnitAtAccess(s, pos + 1, s_ascii, s_cell)) |next| if (isLowSurrogate(next.unit)) {
+                if (try self.stringCodeUnitAtAccess(s, pos + 1, s_ascii, liveStringCell(s_val_slot))) |next| if (isLowSurrogate(next.unit)) {
                     const cp: u21 = 0x10000 + ((@as(u21, cu.unit) - 0xD800) << 10) + (@as(u21, next.unit) - 0xDC00);
                     return Value.num(@floatFromInt(cp));
                 };
@@ -25824,7 +25865,7 @@ pub const Interpreter = struct {
             defer sub_scratch.deinit();
             const sub = try self.toStringWtf8RootedIn(sub_scratch.allocator(), arg0(args), &sub_slot[0]);
             // `position` and the returned index are UTF-16 code-unit offsets.
-            const cu_len = stringLengthForAccess(s, s_ascii, s_cell);
+            const cu_len = stringLengthForAccess(s, s_ascii, liveStringCell(s_val_slot));
             const np = try self.toNumberV(arg(args, 1));
             const limit_cu: usize = if (std.math.isNan(np)) cu_len else if (np <= 0)
                 0
@@ -25835,7 +25876,7 @@ pub const Interpreter = struct {
         }
         if (eq(name, "substr")) {
             // `substr(start, length)`: start may count from the end.
-            const size = stringLengthForAccess(s, s_ascii, s_cell);
+            const size = stringLengthForAccess(s, s_ascii, liveStringCell(s_val_slot));
             const start = try relIndex(self, arg0(args), size, 0);
             const remaining = size - start;
             const len: usize = if (args.len > 1 and !arg(args, 1).isUndefined()) blk: {
@@ -25847,8 +25888,8 @@ pub const Interpreter = struct {
             } else remaining;
             return try self.stringSliceValue(s, start, start + len, s_ascii);
         }
-        if (eq(name, "trimLeft")) return if (s_ascii) try self.trimmedFixedWidthValue(s, s_cell, s_flat, true, false) else try Value.strAlloc(self.arena, jsTrim(s, true, false));
-        if (eq(name, "trimRight")) return if (s_ascii) try self.trimmedFixedWidthValue(s, s_cell, s_flat, false, true) else try Value.strAlloc(self.arena, jsTrim(s, false, true));
+        if (eq(name, "trimLeft")) return if (s_ascii) try self.trimmedFixedWidthValue(s, liveStringCell(s_val_slot), s_flat, true, false) else try Value.strAlloc(self.arena, jsTrim(s, true, false));
+        if (eq(name, "trimRight")) return if (s_ascii) try self.trimmedFixedWidthValue(s, liveStringCell(s_val_slot), s_flat, false, true) else try Value.strAlloc(self.arena, jsTrim(s, false, true));
         // Annex B B.2.3 HTML wrapper methods (CreateHTML).
         {
             const HtmlSpec = struct { m: []const u8, tag: []const u8, attr: []const u8 };
@@ -25933,29 +25974,40 @@ pub const Interpreter = struct {
             return try Value.strOwned(output_allocator, try unicode_normalize.normalize(output_allocator, s, nf));
         }
         if (eq(name, "search")) {
-            const re_obj = try self.toRegexObject(arg0(args));
+            var roots: OperandFrame(4) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = Value.obj(try self.toRegexObject(arg0(args)));
             if (self.wellKnownSymbolKey("search")) |key| {
-                const method = try self.getProperty(Value.obj(re_obj), key);
-                return try self.callValueWithThis(method, &.{try Value.strAlloc(self.arena, s)}, Value.obj(re_obj));
+                roots.slot(1).* = try self.getProperty(roots.slot(0).*, key);
+                roots.slot(2).* = try Value.strAlloc(self.arena, s);
+                return try self.callValueWithThis(roots.slot(1).*, &.{roots.slot(2).*}, roots.slot(0).*);
             }
-            return try self.regexpSearch(Value.obj(re_obj), s);
+            return try self.regexpSearch(roots.slot(0).*, s);
         }
         if (eq(name, "match")) {
-            const re_obj = try self.toRegexObject(arg0(args));
+            var roots: OperandFrame(4) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = Value.obj(try self.toRegexObject(arg0(args)));
             if (self.wellKnownSymbolKey("match")) |key| {
-                const method = try self.getProperty(Value.obj(re_obj), key);
-                return try self.callValueWithThis(method, &.{try Value.strAlloc(self.arena, s)}, Value.obj(re_obj));
+                roots.slot(1).* = try self.getProperty(roots.slot(0).*, key);
+                roots.slot(2).* = try Value.strAlloc(self.arena, s);
+                return try self.callValueWithThis(roots.slot(1).*, &.{roots.slot(2).*}, roots.slot(0).*);
             }
-            return try self.regexpMatch(Value.obj(re_obj), s);
+            return try self.regexpMatch(roots.slot(0).*, s);
         }
         if (eq(name, "matchAll")) {
             // String.prototype.matchAll(regexp): dispatch to regexp[@@matchAll]
             // when the argument supplies one, after the global-flag invariant.
-            const regexp = arg0(args);
+            var roots: OperandFrame(4) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = arg0(args);
             const skey = self.wellKnownSymbolKey("matchAll");
-            if (!regexp.isUndefined() and !regexp.isNull()) {
-                if (try self.isRegExp(regexp)) {
-                    const flags_v = try self.getProperty(regexp, "flags");
+            if (!roots.slot(0).*.isUndefined() and !roots.slot(0).*.isNull()) {
+                if (try self.isRegExp(roots.slot(0).*)) {
+                    const flags_v = try self.getProperty(roots.slot(0).*, "flags");
                     if (flags_v.isUndefined() or flags_v.isNull())
                         return self.throwError("TypeError", "String.prototype.matchAll called with a RegExp whose flags is undefined or null");
                     var flags_s_root: OperandFrame(1) = .{};
@@ -25965,34 +26017,33 @@ pub const Interpreter = struct {
                     if (std.mem.indexOfScalar(u8, flags_s, 'g') == null)
                         return self.throwError("TypeError", "String.prototype.matchAll argument must not be a non-global regular expression");
                 }
-                // GetMethod(regexp, @@matchAll) — only an object can carry one; a
-                // primitive argument (string/number, and the object-boxed
-                // BigInt/Symbol) is left to the RegExpCreate fallback below.
-                if (isRegExpObjectValue(regexp)) if (skey) |k| {
-                    const m = try self.getProperty(regexp, k);
+                if (skey) |k| {
+                    const m = try self.getProperty(roots.slot(0).*, k);
                     if (!m.isUndefined() and !m.isNull()) {
-                        if (!m.isCallable()) return self.throwError("TypeError", "regexp[Symbol.matchAll] is not callable");
-                        return try self.callValueWithThis(m, &.{try Value.strAlloc(self.arena, s)}, regexp);
+                        roots.slot(1).* = m;
+                        if (!roots.slot(1).*.isCallable()) return self.throwError("TypeError", "regexp[Symbol.matchAll] is not callable");
+                        roots.slot(2).* = try Value.strAlloc(self.arena, s);
+                        return try self.callValueWithThis(roots.slot(1).*, &.{roots.slot(2).*}, roots.slot(0).*);
                     }
-                };
+                }
             }
             // RegExpCreate(regexp, "g"), then Invoke(rx, @@matchAll, « S ») so a
             // replaced/deleted RegExp.prototype[@@matchAll] is honoured.
-            var src_root: OperandFrame(1) = .{};
-            src_root.enter(self);
-            defer src_root.leave(self);
-            const src = if (regexp.isObject() and regexp.asObj().behavior.is_regex)
-                regexp.asObj().regexSource()
-            else if (regexp.isUndefined())
+            var src_scratch = self.stringScratch();
+            defer src_scratch.deinit();
+            const src = if (roots.slot(0).*.isObject() and roots.slot(0).*.asObj().behavior.is_regex)
+                try src_scratch.allocator().dupe(u8, roots.slot(0).*.asObj().regexSource())
+            else if (roots.slot(0).*.isUndefined())
                 ""
             else
-                try self.toStringWtf8Rooted(regexp, src_root.slot(0));
-            const rx = try self.makeRegex(src, "g");
+                try self.toStringWtf8RootedIn(src_scratch.allocator(), roots.slot(0).*, roots.slot(1));
+            roots.slot(1).* = try self.makeRegex(src, "g");
             if (skey) |k| {
-                const m = try self.getProperty(rx, k);
-                return try self.callValueWithThis(m, &.{try Value.strAlloc(self.arena, s)}, rx);
+                roots.slot(2).* = try self.getProperty(roots.slot(1).*, k);
+                roots.slot(3).* = try Value.strAlloc(self.arena, s);
+                return try self.callValueWithThis(roots.slot(2).*, &.{roots.slot(3).*}, roots.slot(1).*);
             }
-            return try self.regexpMatchAll(rx, s);
+            return try self.regexpMatchAll(roots.slot(1).*, s);
         }
         return null;
     }
@@ -31364,6 +31415,11 @@ fn dataViewConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     return roots.slot(3).*;
 }
 
+fn throwDataViewRangeError(self: *Interpreter, message: []const u8) EvalError {
+    if (dataViewNativeRealm(self)) |realm| return throwErrorInRealm(self, realm, "RangeError", message);
+    return self.throwError("RangeError", message);
+}
+
 /// A `DataView.prototype.get<Type>(byteOffset, littleEndian)` accessor.
 fn dataViewGetFn(comptime t: DVType) value.NativeFn {
     return struct {
@@ -31379,29 +31435,43 @@ fn dataViewGetFn(comptime t: DVType) value.NativeFn {
             const little = if (args.len > 1) roots.slot(1).*.toBoolean() else false;
             const dv = roots.slot(0).*.asObj().dataView().?;
             const ab = dv.buffer.arrayBuffer().?;
-            const locked = ab.needsElementLock();
-            if (locked) ab.lockBuffer();
-            defer if (locked) ab.unlockBuffer();
-            const bytes = ab.bytes();
-            const view_len = blk: {
-                if (ab.isDetached()) return throwDataViewTypeError(self, "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
-                if (dv.byte_offset > bytes.len) return throwDataViewTypeError(self, "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
-                if (dv.track_length) break :blk bytes.len - dv.byte_offset;
-                if (dv.byte_length > bytes.len - dv.byte_offset) return throwDataViewTypeError(self, "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
-                break :blk dv.byte_length;
-            };
-            const view_len_u64: u64 = @intCast(view_len);
-            if (get_index > view_len_u64 or @as(u64, t.bytes) > view_len_u64 - get_index)
-                return self.throwError("RangeError", "Out of bounds access");
-            const off = dv.byte_offset + @as(usize, @intCast(get_index));
-            const endian: std.builtin.Endian = if (little) .little else .big;
             const UInt = switch (t.bytes) {
                 1 => u8,
                 2 => u16,
                 4 => u32,
                 else => u64,
             };
-            const raw: UInt = @truncate(ab.readUnordered(bytes, off, t.bytes, endian));
+            const ReadResult = union(enum) {
+                ok: UInt,
+                detached_or_oob,
+                range_error,
+            };
+            // Release ab.lockBuffer() BEFORE any GC allocation (makeBigInt or
+            // Error object construction) so moving GC cannot deadlock on lock.
+            const outcome: ReadResult = blk: {
+                const locked = ab.needsElementLock();
+                if (locked) ab.lockBuffer();
+                defer if (locked) ab.unlockBuffer();
+                const bytes = ab.bytes();
+                if (ab.isDetached() or dv.byte_offset > bytes.len) break :blk .detached_or_oob;
+                const view_len = if (dv.track_length)
+                    bytes.len - dv.byte_offset
+                else if (dv.byte_length > bytes.len - dv.byte_offset)
+                    break :blk .detached_or_oob
+                else
+                    dv.byte_length;
+                const view_len_u64: u64 = @intCast(view_len);
+                if (get_index > view_len_u64 or @as(u64, t.bytes) > view_len_u64 - get_index)
+                    break :blk .range_error;
+                const off = dv.byte_offset + @as(usize, @intCast(get_index));
+                const endian: std.builtin.Endian = if (little) .little else .big;
+                break :blk .{ .ok = @truncate(ab.readUnordered(bytes, off, t.bytes, endian)) };
+            };
+            const raw: UInt = switch (outcome) {
+                .ok => |v| v,
+                .detached_or_oob => return throwDataViewTypeError(self, "Underlying ArrayBuffer has been detached from the view or out-of-bounds"),
+                .range_error => return throwDataViewRangeError(self, "Out of bounds access"),
+            };
             if (t.big) {
                 if (t.signed) return self.makeBigInt(@as(i64, @bitCast(@as(u64, raw))));
                 return self.makeBigInt(@as(i128, @as(u64, raw)));
@@ -34190,22 +34260,33 @@ fn newTypedArrayWithInitialization(self: *Interpreter, kind: value.TAKind, len: 
     const element_size = kind.byteSize();
     if (len > @min(std.math.maxInt(usize) / element_size, max_typed_array_bytes / element_size))
         return self.throwError("RangeError", "Length out of range of buffer");
-    const o = (try self.newObject()).asObj();
-    const ta = try (try o.typedArrayAllocator(self.arena)).create(value.TypedArrayData);
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    const o0 = (try self.newObject()).asObj();
+    roots.slot(0).* = Value.obj(o0);
+    const ta = try (try roots.slot(0).*.asObj().typedArrayAllocator(self.arena)).create(value.TypedArrayData);
     var ta_installed = false;
-    errdefer if (!ta_installed) o.destroyUninstalledTypedArray(self.arena, ta);
+    errdefer if (!ta_installed) roots.slot(0).*.asObj().destroyUninstalledTypedArray(self.arena, ta);
 
-    const buffer = if (zero_fill)
+    const buffer0 = if (zero_fill)
         try self.makeArrayBuffer(len * element_size)
     else
         try self.makeUninitializedArrayBuffer(len * element_size);
-    ta.* = .{ .buffer = buffer, .byte_offset = 0, .length = len, .kind = kind };
-    try o.setTypedArray(self.arena, ta);
+    roots.slot(1).* = Value.obj(buffer0);
+    const live_o = roots.slot(0).*.asObj();
+    const live_buf = roots.slot(1).*.asObj();
+    ta.* = .{ .buffer = live_buf, .byte_offset = 0, .length = len, .kind = kind };
+    try live_o.setTypedArray(self.arena, ta);
+    gc_mod.barrierCellFrom(live_o, live_buf);
     ta_installed = true;
     if (self.env.get(kind.ctorName())) |c| {
-        if (c.isObject()) o.setProtoAtomic(try self.protoObject(c.asObj()));
+        if (c.isObject()) {
+            const p = try self.protoObject(c.asObj());
+            roots.slot(0).*.asObj().setProtoAtomic(p);
+        }
     }
-    return o;
+    return roots.slot(0).*.asObj();
 }
 
 fn collectionIterKind(name: []const u8) u8 {
@@ -34217,6 +34298,10 @@ fn collectionIterKind(name: []const u8) u8 {
 /// %TypedArray%.prototype methods. The receiver is a typed array; element reads
 /// go through the buffer (`taRead`), writes coerce via ToNumber + `taWrite`.
 fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args: []const Value) EvalError!?Value {
+    // %TypedArray%.prototype.toString is the exact same function object as
+    // Array.prototype.toString (ECMA-262 §23.2.3.30): it invokes Get(this,
+    // "join") without a TypedArray brand or detached-buffer pre-check.
+    if (eq(name, "toString")) return try self.arrayMethod(o, "toString", args);
     const ta = o.typedArray().?;
     // ValidateTypedArray(O, write): the in-place mutators reject an immutable
     // buffer up front, before coercing any argument.
@@ -34247,6 +34332,10 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
         }
     }
     if (eq(name, "at")) {
+        var at_roots: OperandFrame(1) = .{};
+        at_roots.enter(self);
+        defer at_roots.leave(self);
+        at_roots.slot(0).* = recv;
         const n = if (args.len > 0) try self.toNumberV(args[0]) else 0;
         const rel = if (std.math.isNan(n)) @as(f64, 0) else @trunc(n);
         if (std.math.isInf(rel)) return Value.undef();
@@ -34254,16 +34343,21 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
         if (rel < -len_f or rel >= len_f) return Value.undef();
         var idx: i64 = @intFromFloat(rel);
         if (idx < 0) idx += @as(i64, @intCast(len));
-        return try self.taLoadIdx(ta, @intCast(idx));
+        return try self.taLoadIdx(at_roots.slot(0).*.asObj().typedArray().?, @intCast(idx));
     }
     if (eq(name, "join")) {
         // The separator coerces once (it can resize the buffer); each element is
         // then read length-aware — an index now out of bounds joins as "".
-        var sep_root = [_]Value{Value.undef()};
-        var sep_roots = OperandRoots{ .values = &sep_root, .previous = self.gc_operand_roots };
-        self.gc_operand_roots = &sep_roots;
-        defer self.gc_operand_roots = sep_roots.previous;
-        const sep = if (args.len > 0 and !args[0].isUndefined()) try self.toStringWtf8Rooted(args[0], &sep_root[0]) else ",";
+        var join_roots: OperandFrame(2) = .{};
+        join_roots.enter(self);
+        defer join_roots.leave(self);
+        join_roots.slot(0).* = recv;
+        var sep_scratch = self.stringScratch();
+        defer sep_scratch.deinit();
+        const sep = if (args.len > 0 and !args[0].isUndefined())
+            try self.toStringWtf8RootedIn(sep_scratch.allocator(), args[0], join_roots.slot(1))
+        else
+            ",";
         const out_alloc = gc_mod.temporaryAllocator(self.arena);
         var elem_scratch = self.stringScratch();
         defer elem_scratch.deinit();
@@ -34272,8 +34366,9 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
         var i: usize = 0;
         while (i < len) : (i += 1) {
             if (i > 0) try buf.appendSlice(out_alloc, sep);
-            const el = try self.taLoadIdx(ta, i);
+            const el = try self.taLoadIdx(join_roots.slot(0).*.asObj().typedArray().?, i);
             if (!el.isUndefined()) try buf.appendSlice(out_alloc, try el.toString(elem_scratch.allocator()));
+            _ = elem_scratch.reset(.retain_capacity);
         }
         return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
     }
@@ -34284,24 +34379,21 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
         defer str_scratch.deinit();
         var buf: std.ArrayListUnmanaged(u8) = .empty;
         errdefer buf.deinit(out_alloc);
-        var loc_slots = [_]Value{
-            recv,
-            if (args.len > 0) args[0] else Value.undef(),
-            if (args.len > 1) args[1] else Value.undef(),
-            Value.undef(),
-        };
-        var loc_roots = OperandRoots{ .values = &loc_slots, .previous = self.gc_operand_roots };
-        self.gc_operand_roots = &loc_roots;
-        defer self.gc_operand_roots = loc_roots.previous;
+        var loc_roots: OperandFrame(6) = .{};
+        loc_roots.enter(self);
+        defer loc_roots.leave(self);
+        loc_roots.slot(0).* = recv;
+        loc_roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+        loc_roots.slot(2).* = if (args.len > 1) args[1] else Value.undef();
         var i: usize = 0;
         while (i < len) : (i += 1) {
             if (i > 0) try buf.append(out_alloc, ',');
-            const el = try self.taLoadIdx(loc_slots[0].asObj().typedArray().?, i);
-            if (el.isUndefined()) continue;
-            const method = try self.getProperty(el, "toLocaleString");
-            const forwarded = [_]Value{ loc_slots[1], loc_slots[2] };
-            const r = try self.callValueWithThis(method, &forwarded, el);
-            try buf.appendSlice(out_alloc, try self.toStringWtf8RootedIn(str_scratch.allocator(), r, &loc_slots[3]));
+            loc_roots.slot(3).* = try self.taLoadIdx(loc_roots.slot(0).*.asObj().typedArray().?, i);
+            if (loc_roots.slot(3).*.isUndefined()) continue;
+            loc_roots.slot(4).* = try self.getProperty(loc_roots.slot(3).*, "toLocaleString");
+            const forwarded = [_]Value{ loc_roots.slot(1).*, loc_roots.slot(2).* };
+            const r = try self.callValueWithThis(loc_roots.slot(4).*, &forwarded, loc_roots.slot(3).*);
+            try buf.appendSlice(out_alloc, try self.toStringWtf8RootedIn(str_scratch.allocator(), r, loc_roots.slot(5)));
             _ = str_scratch.reset(.retain_capacity);
         }
         return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
@@ -34426,9 +34518,13 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
     if (eq(name, "indexOf") or eq(name, "lastIndexOf") or eq(name, "includes")) {
         const incl = eq(name, "includes");
         const last = eq(name, "lastIndexOf");
-        const search = if (args.len > 0) args[0] else Value.undef();
         const not_found: Value = if (incl) Value.boolVal(false) else Value.num(-1);
         if (len == 0) return not_found;
+        var idx_roots: OperandFrame(2) = .{};
+        idx_roots.enter(self);
+        defer idx_roots.leave(self);
+        idx_roots.slot(0).* = recv;
+        idx_roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
         const flen: f64 = @floatFromInt(len);
         // ToIntegerOrInfinity(fromIndex): default 0 (indexOf/includes) or len-1
         // (lastIndexOf). The coercion runs user code that may detach/shrink the
@@ -34439,7 +34535,7 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
             const raw = try self.toNumberV(args[1]);
             n = if (std.math.isNan(raw)) 0 else @trunc(raw);
         }
-        const cur = ta.currentLength() orelse 0;
+        const cur = idx_roots.slot(0).*.asObj().typedArray().?.currentLength() orelse 0;
         if (!last) {
             if (n == std.math.inf(f64)) return not_found;
             const start: usize = if (n >= flen) len else if (n >= 0) @intFromFloat(n) else blk: {
@@ -34452,11 +34548,11 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
                 // (Get-based, sameValueZero) compares it, so includes(undefined)
                 // matches; indexOf/lastIndexOf (HasProperty-based) skip it.
                 if (k >= cur) {
-                    if (incl and value.sameValueZero(Value.undef(), search)) return Value.boolVal(true);
+                    if (incl and value.sameValueZero(Value.undef(), idx_roots.slot(1).*)) return Value.boolVal(true);
                     continue;
                 }
-                const el = try self.taLoad(ta, k);
-                const match = if (incl) value.sameValueZero(el, search) else value.strictEquals(el, search);
+                const el = try self.taLoad(idx_roots.slot(0).*.asObj().typedArray().?, k);
+                const match = if (incl) value.sameValueZero(el, idx_roots.slot(1).*) else value.strictEquals(el, idx_roots.slot(1).*);
                 if (match) return if (incl) Value.boolVal(true) else Value.num(@floatFromInt(k));
             }
             return not_found;
@@ -34472,8 +34568,8 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
         while (k >= 0) : (k -= 1) {
             const ku: usize = @intCast(k);
             if (ku >= cur) continue;
-            const el = try self.taLoad(ta, ku);
-            if (value.strictEquals(el, search)) return Value.num(@floatFromInt(ku));
+            const el = try self.taLoad(idx_roots.slot(0).*.asObj().typedArray().?, ku);
+            if (value.strictEquals(el, idx_roots.slot(1).*)) return Value.num(@floatFromInt(ku));
         }
         return Value.num(-1);
     }
@@ -34555,87 +34651,126 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
         return fill_roots.slot(0).*;
     }
     if (eq(name, "reverse")) {
+        var rev_roots: OperandFrame(2) = .{};
+        rev_roots.enter(self);
+        defer rev_roots.leave(self);
+        rev_roots.slot(0).* = recv;
         if (len > 1) {
-            const abuf = ta.buffer.arrayBuffer().?;
+            const live_ta0 = rev_roots.slot(0).*.asObj().typedArray().?;
+            const abuf = live_ta0.buffer.arrayBuffer().?;
             if (abuf.shared == null and !abuf.immutable) {
                 const locked = abuf.needsElementLock();
                 if (locked) abuf.lockBuffer();
                 defer if (locked) abuf.unlockBuffer();
-                if (ta.currentLength()) |live_len| if (live_len >= len) {
-                    const esz = ta.kind.byteSize();
-                    const slice = abuf.bytes()[ta.byte_offset .. ta.byte_offset + len * esz];
+                if (live_ta0.currentLength()) |live_len| if (live_len >= len) {
+                    const esz = live_ta0.kind.byteSize();
+                    const slice = abuf.bytes()[live_ta0.byte_offset .. live_ta0.byte_offset + len * esz];
                     reverseTypedSlice(slice, esz);
-                    return recv;
+                    return rev_roots.slot(0).*;
                 };
             }
             var i: usize = 0;
             while (i < len / 2) : (i += 1) {
-                const tmp = try self.taLoad(ta, i);
-                try self.taStore(ta, i, try self.taLoad(ta, len - 1 - i));
-                try self.taStore(ta, len - 1 - i, tmp);
+                rev_roots.slot(1).* = try self.taLoad(rev_roots.slot(0).*.asObj().typedArray().?, i);
+                const hi_v = try self.taLoad(rev_roots.slot(0).*.asObj().typedArray().?, len - 1 - i);
+                try self.taStore(rev_roots.slot(0).*.asObj().typedArray().?, i, hi_v);
+                try self.taStore(rev_roots.slot(0).*.asObj().typedArray().?, len - 1 - i, rev_roots.slot(1).*);
             }
         }
-        return recv;
+        return rev_roots.slot(0).*;
     }
     if (eq(name, "copyWithin")) {
+        var cw_roots: OperandFrame(3) = .{};
+        cw_roots.enter(self);
+        defer cw_roots.leave(self);
+        cw_roots.slot(0).* = recv;
+        cw_roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
+        cw_roots.slot(2).* = if (args.len > 2) args[2] else Value.undef();
         const target = try relIndex(self, if (args.len > 0) args[0] else Value.undef(), len, 0);
-        const start = try relIndex(self, if (args.len > 1) args[1] else Value.undef(), len, 0);
-        const end = try relIndex(self, if (args.len > 2) args[2] else Value.undef(), len, @floatFromInt(len));
+        const start = try relIndex(self, cw_roots.slot(1).*, len, 0);
+        const end = try relIndex(self, cw_roots.slot(2).*, len, @floatFromInt(len));
         // A peer thread's ArrayBuffer.resize() swaps local_data and immediately
         // frees the old backing, so under no-GIL it could pull `bytes` out from
         // under this bulk memmove — a use-after-free / torn copy (same class as
         // the Atomics UAF). Hold lockBuffer across the live-length re-read and the
-        // copy so a concurrent resize/swap/free cannot occur mid-copy; the range
-        // is clamped to the length observed under the lock. Shared buffers (never
-        // freed on grow) and the single-threaded engine need no lock.
-        const abuf = ta.buffer.arrayBuffer().?;
-        const locked = abuf.needsElementLock();
-        if (locked) abuf.lockBuffer();
-        defer if (locked) abuf.unlockBuffer();
-        const live_len = ta.currentLength() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
-        const count = @min(
-            @min(if (end > start) end - start else 0, len - target),
-            @min(if (target < live_len) live_len - target else 0, if (start < live_len) live_len - start else 0),
-        );
-        if (count > 0) {
-            const esz = ta.kind.byteSize();
-            const bytes = abuf.bytes();
-            const base = ta.byte_offset;
-            value.copyArrayBufferBytes(abuf, bytes, base + target * esz, abuf, bytes, base + start * esz, count * esz);
+        // copy so a concurrent resize/swap/free cannot occur mid-copy; release
+        // BEFORE throwing if detached so Error allocation cannot deadlock GC.
+        const live_ta = cw_roots.slot(0).*.asObj().typedArray().?;
+        const abuf = live_ta.buffer.arrayBuffer().?;
+        var detached_or_oob = false;
+        {
+            const locked = abuf.needsElementLock();
+            if (locked) abuf.lockBuffer();
+            defer if (locked) abuf.unlockBuffer();
+            if (live_ta.currentLength()) |live_len| {
+                const count = @min(
+                    @min(if (end > start) end - start else 0, len - target),
+                    @min(if (target < live_len) live_len - target else 0, if (start < live_len) live_len - start else 0),
+                );
+                if (count > 0) {
+                    const esz = live_ta.kind.byteSize();
+                    const bytes = abuf.bytes();
+                    const base = live_ta.byte_offset;
+                    value.copyArrayBufferBytes(abuf, bytes, base + target * esz, abuf, bytes, base + start * esz, count * esz);
+                }
+            } else {
+                detached_or_oob = true;
+            }
         }
-        return recv;
+        if (detached_or_oob)
+            return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
+        return cw_roots.slot(0).*;
     }
     if (eq(name, "subarray")) {
         // subarray returns a view (sharing the buffer) built through the species
         // constructor. Length-tracking views over resizable buffers omit
         // `newLength` when `end` is undefined so the result stays length-tracking.
+        var sub_roots: OperandFrame(2) = .{};
+        sub_roots.enter(self);
+        defer sub_roots.leave(self);
+        sub_roots.slot(0).* = recv;
+        sub_roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
         const start = try relIndex(self, if (args.len > 0) args[0] else Value.undef(), len, 0);
-        const end_is_undefined = args.len < 2 or args[1].isUndefined();
-        const end = try relIndex(self, if (!end_is_undefined) args[1] else Value.undef(), len, @floatFromInt(len));
+        const end_is_undefined = args.len < 2 or sub_roots.slot(1).*.isUndefined();
+        const end = try relIndex(self, if (!end_is_undefined) sub_roots.slot(1).* else Value.undef(), len, @floatFromInt(len));
         const count = if (end > start) end - start else 0;
-        const begin_byte = ta.byte_offset + start * ta.kind.byteSize();
-        const sub_len: ?usize = if (ta.track_length and end_is_undefined) null else count;
-        const sub = try self.typedArraySubarrayCreate(o, ta.buffer, begin_byte, sub_len);
+        const live_o = sub_roots.slot(0).*.asObj();
+        const live_ta = live_o.typedArray().?;
+        const begin_byte = live_ta.byte_offset + start * live_ta.kind.byteSize();
+        const sub_len: ?usize = if (live_ta.track_length and end_is_undefined) null else count;
+        const sub = try self.typedArraySubarrayCreate(live_o, live_ta.buffer, begin_byte, sub_len);
         return sub;
     }
     if (eq(name, "slice")) {
+        var slice_roots: OperandFrame(3) = .{};
+        slice_roots.enter(self);
+        defer slice_roots.leave(self);
+        slice_roots.slot(0).* = recv;
+        slice_roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
         const start = try relIndex(self, if (args.len > 0) args[0] else Value.undef(), len, 0);
-        const end = try relIndex(self, if (args.len > 1) args[1] else Value.undef(), len, @floatFromInt(len));
+        const end = try relIndex(self, slice_roots.slot(1).*, len, @floatFromInt(len));
         const count = if (end > start) end - start else 0;
-        const result = try self.typedArraySpeciesCreate(o, count, ta.buffer);
+        const live_o0 = slice_roots.slot(0).*.asObj();
+        const result0 = try self.typedArraySpeciesCreate(live_o0, count, live_o0.typedArray().?.buffer);
+        slice_roots.slot(2).* = Value.obj(result0);
         // TypedArraySpeciesCreate can run user code (the `constructor`/@@species
         // getters) that detaches O's buffer; per spec slice re-checks before the
         // copy when count > 0.
-        if (count > 0 and ta.currentLength() == null)
+        const live_ta0 = slice_roots.slot(0).*.asObj().typedArray().?;
+        if (count > 0 and live_ta0.currentLength() == null)
             return self.throwError("TypeError", "Cannot slice a TypedArray whose buffer is detached or out of bounds");
-        const aliases_immutable = result.typedArray().?.buffer == ta.buffer and ta.buffer.arrayBuffer().?.immutable;
-        if (result.typedArray().?.kind == ta.kind and result.typedArray().?.buffer != ta.buffer) {
-            try self.taSliceRawCopy(ta, result.typedArray().?, start, count);
-            return Value.obj(result);
+        const res_ta0 = slice_roots.slot(2).*.asObj().typedArray().?;
+        const aliases_immutable = res_ta0.buffer == live_ta0.buffer and live_ta0.buffer.arrayBuffer().?.immutable;
+        if (res_ta0.kind == live_ta0.kind and res_ta0.buffer != live_ta0.buffer) {
+            try self.taSliceRawCopy(live_ta0, res_ta0, start, count);
+            return slice_roots.slot(2).*;
         }
         var i: usize = 0;
-        while (i < count) : (i += 1) try self.taStoreInternal(result.typedArray().?, i, try self.taLoad(ta, start + i), aliases_immutable);
-        return Value.obj(result);
+        while (i < count) : (i += 1) {
+            const el = try self.taLoadIdx(slice_roots.slot(0).*.asObj().typedArray().?, start + i);
+            try self.taStoreInternal(slice_roots.slot(2).*.asObj().typedArray().?, i, el, aliases_immutable);
+        }
+        return slice_roots.slot(2).*;
     }
     if (eq(name, "with")) {
         var with_roots: OperandFrame(4) = .{};
@@ -34665,21 +34800,25 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
         const res_ta = with_roots.slot(3).*.asObj().typedArray().?;
         const abuf = live_ta.buffer.arrayBuffer().?;
         if (len > 0 and abuf.shared == null) {
-            const locked = abuf.needsElementLock();
-            if (locked) abuf.lockBuffer();
-            defer if (locked) abuf.unlockBuffer();
-            const live_len = live_ta.currentLength() orelse 0;
-            const copy_count = @min(len, live_len);
-            const esz = live_ta.kind.byteSize();
-            if (copy_count > 0) {
-                const dst_bytes = res_ta.buffer.arrayBuffer().?.bytes();
-                const src_bytes = abuf.bytes();
-                @memcpy(dst_bytes[0 .. copy_count * esz], src_bytes[live_ta.byte_offset .. live_ta.byte_offset + copy_count * esz]);
-            }
+            const copy_count = blk: {
+                const locked = abuf.needsElementLock();
+                if (locked) abuf.lockBuffer();
+                defer if (locked) abuf.unlockBuffer();
+                const live_len = live_ta.currentLength() orelse 0;
+                const cc = @min(len, live_len);
+                const esz = live_ta.kind.byteSize();
+                if (cc > 0) {
+                    const dst_bytes = res_ta.buffer.arrayBuffer().?.bytes();
+                    const src_bytes = abuf.bytes();
+                    @memcpy(dst_bytes[0 .. cc * esz], src_bytes[live_ta.byte_offset .. live_ta.byte_offset + cc * esz]);
+                }
+                break :blk cc;
+            };
             // Out-of-bounds tail (if buffer shrank during value coercion) gets undefined.
+            // Written after releasing abuf.lockBuffer() so taStore/GC never nests under it.
             var tail: usize = copy_count;
-            while (tail < len) : (tail += 1) try self.taStore(res_ta, tail, Value.undef());
-            try self.taStore(res_ta, idx, with_roots.slot(2).*);
+            while (tail < len) : (tail += 1) try self.taStore(with_roots.slot(3).*.asObj().typedArray().?, tail, Value.undef());
+            try self.taStore(with_roots.slot(3).*.asObj().typedArray().?, idx, with_roots.slot(2).*);
         } else {
             var i: usize = 0;
             while (i < len) : (i += 1) {
@@ -34690,25 +34829,33 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
         return with_roots.slot(3).*;
     }
     if (eq(name, "toReversed")) {
-        const result = try newTypedArray(self, ta.kind, len);
-        const res_ta = result.typedArray().?;
-        const abuf = ta.buffer.arrayBuffer().?;
+        var tr_roots: OperandFrame(2) = .{};
+        tr_roots.enter(self);
+        defer tr_roots.leave(self);
+        tr_roots.slot(0).* = recv;
+        tr_roots.slot(1).* = Value.obj(try newTypedArray(self, ta.kind, len));
+        const live_ta = tr_roots.slot(0).*.asObj().typedArray().?;
+        const res_ta = tr_roots.slot(1).*.asObj().typedArray().?;
+        const abuf = live_ta.buffer.arrayBuffer().?;
         if (len > 0 and abuf.shared == null) {
             const locked = abuf.needsElementLock();
             if (locked) abuf.lockBuffer();
             defer if (locked) abuf.unlockBuffer();
-            if (ta.currentLength()) |live_len| if (live_len >= len) {
-                const esz = ta.kind.byteSize();
+            if (live_ta.currentLength()) |live_len| if (live_len >= len) {
+                const esz = live_ta.kind.byteSize();
                 const dst_bytes = res_ta.buffer.arrayBuffer().?.bytes()[0 .. len * esz];
-                const src_bytes = abuf.bytes()[ta.byte_offset .. ta.byte_offset + len * esz];
+                const src_bytes = abuf.bytes()[live_ta.byte_offset .. live_ta.byte_offset + len * esz];
                 @memcpy(dst_bytes, src_bytes);
                 reverseTypedSlice(dst_bytes, esz);
-                return Value.obj(result);
+                return tr_roots.slot(1).*;
             };
         }
         var i: usize = 0;
-        while (i < len) : (i += 1) try self.taStore(res_ta, i, try self.taLoad(ta, len - 1 - i));
-        return Value.obj(result);
+        while (i < len) : (i += 1) {
+            const el = try self.taLoad(tr_roots.slot(0).*.asObj().typedArray().?, len - 1 - i);
+            try self.taStore(tr_roots.slot(1).*.asObj().typedArray().?, i, el);
+        }
+        return tr_roots.slot(1).*;
     }
     if (eq(name, "sort") or eq(name, "toSorted")) {
         const cmp = if (args.len > 0) args[0] else Value.undef();
@@ -34737,7 +34884,7 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
         defer self.gc_operand_roots = buf_roots.previous;
         var i: usize = 0;
         while (i < len) : (i += 1) buf[i] = try self.taLoad(sort_roots.slot(0).*.asObj().typedArray().?, i);
-        try taSort(self, buf, sort_roots.slot(1).*);
+        try taSort(self, buf, sort_roots.slot(1));
         if (eq(name, "toSorted")) {
             sort_roots.slot(2).* = Value.obj(try newTypedArray(self, sort_roots.slot(0).*.asObj().typedArray().?.kind, len));
             for (buf, 0..) |v, k| try self.taStore(sort_roots.slot(2).*.asObj().typedArray().?, k, v);
@@ -34846,9 +34993,6 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
         }
         return Value.undef();
     }
-    if (eq(name, "toString")) {
-        return try typedArrayMethod(self, o, "join", &.{});
-    }
     if (eq(name, "keys") or eq(name, "values") or eq(name, "entries"))
         return try self.makeCursorIteratorWithKind(recv, collectionIterKind(name));
     return null;
@@ -34892,81 +35036,80 @@ fn taSortDefaultTwoByte(self: *Interpreter, src: *const value.TypedArrayData, ds
         .i16, .u16, .f16 => {},
         else => return false,
     }
+    // Avoid allocating a 512 KB histogram and scanning 65,536 buckets for small arrays.
+    if (len < 4096) return false;
 
     const tmp = gc_mod.temporaryAllocator(self.arena);
     const counts = try tmp.alloc(usize, 65536);
     defer tmp.free(counts);
     @memset(counts, 0);
-    var i: usize = 0;
-    while (i < len) : (i += 1) counts[taReadRawU16(src, i)] += 1;
+    {
+        const sbuf = src.buffer.arrayBuffer().?;
+        sbuf.lockBuffer();
+        defer sbuf.unlockBuffer();
+        const sbytes = sbuf.bytes();
+        var i: usize = 0;
+        while (i < len) : (i += 1) {
+            const off = src.byte_offset + i * 2;
+            const raw: u16 = if (off + 2 <= sbytes.len) @truncate(sbuf.readUnordered(sbytes, off, 2, .little)) else 0;
+            counts[raw] += 1;
+        }
+    }
 
-    const live_len = dst.currentLength() orelse return true;
-    var out_i: usize = 0;
-    switch (src.kind) {
-        .u16 => {
-            var raw_i: usize = 0;
-            while (raw_i < counts.len and out_i < live_len) : (raw_i += 1)
-                taWriteRawU16Run(dst, @intCast(raw_i), counts[raw_i], live_len, &out_i);
-        },
-        .i16 => {
-            var raw_i: usize = 0;
-            while (raw_i < counts.len and out_i < live_len) : (raw_i += 1) {
-                const raw: u16 = @truncate(raw_i + 0x8000);
-                taWriteRawU16Run(dst, raw, counts[raw], live_len, &out_i);
-            }
-        },
-        .f16 => {
-            var raw_i: usize = 0xfc00; // -Infinity down through -0.
-            while (raw_i >= 0x8000 and out_i < live_len) : (raw_i -= 1) {
-                const raw: u16 = @intCast(raw_i);
-                taWriteRawU16Run(dst, raw, counts[raw], live_len, &out_i);
-                if (raw_i == 0x8000) break;
-            }
-            raw_i = 0; // +0 up through +Infinity.
-            while (raw_i <= 0x7c00 and out_i < live_len) : (raw_i += 1) {
-                const raw: u16 = @intCast(raw_i);
-                taWriteRawU16Run(dst, raw, counts[raw], live_len, &out_i);
-            }
-            raw_i = 0x7c01; // Positive NaNs, then negative NaNs.
-            while (raw_i <= 0x7fff and out_i < live_len) : (raw_i += 1) {
-                const raw: u16 = @intCast(raw_i);
-                taWriteRawU16Run(dst, raw, counts[raw], live_len, &out_i);
-            }
-            raw_i = 0xfc01;
-            while (raw_i <= 0xffff and out_i < live_len) : (raw_i += 1) {
-                const raw: u16 = @intCast(raw_i);
-                taWriteRawU16Run(dst, raw, counts[raw], live_len, &out_i);
-            }
-        },
-        else => unreachable,
+    {
+        const dbuf = dst.buffer.arrayBuffer().?;
+        dbuf.lockBuffer();
+        defer dbuf.unlockBuffer();
+        const live_len = dst.currentLength() orelse return true;
+        const dbytes = dbuf.bytes();
+        var out_i: usize = 0;
+        switch (src.kind) {
+            .u16 => {
+                var raw_i: usize = 0;
+                while (raw_i < counts.len and out_i < live_len) : (raw_i += 1)
+                    taWriteRawU16RunLocked(dbuf, dbytes, dst.byte_offset, @intCast(raw_i), counts[raw_i], live_len, &out_i);
+            },
+            .i16 => {
+                var raw_i: usize = 0;
+                while (raw_i < counts.len and out_i < live_len) : (raw_i += 1) {
+                    const raw: u16 = @truncate(raw_i + 0x8000);
+                    taWriteRawU16RunLocked(dbuf, dbytes, dst.byte_offset, raw, counts[raw], live_len, &out_i);
+                }
+            },
+            .f16 => {
+                var raw_i: usize = 0xfc00; // -Infinity down through -0.
+                while (raw_i >= 0x8000 and out_i < live_len) : (raw_i -= 1) {
+                    const raw: u16 = @intCast(raw_i);
+                    taWriteRawU16RunLocked(dbuf, dbytes, dst.byte_offset, raw, counts[raw], live_len, &out_i);
+                    if (raw_i == 0x8000) break;
+                }
+                raw_i = 0; // +0 up through +Infinity.
+                while (raw_i <= 0x7c00 and out_i < live_len) : (raw_i += 1) {
+                    const raw: u16 = @intCast(raw_i);
+                    taWriteRawU16RunLocked(dbuf, dbytes, dst.byte_offset, raw, counts[raw], live_len, &out_i);
+                }
+                raw_i = 0x7c01; // Positive NaNs, then negative NaNs.
+                while (raw_i <= 0x7fff and out_i < live_len) : (raw_i += 1) {
+                    const raw: u16 = @intCast(raw_i);
+                    taWriteRawU16RunLocked(dbuf, dbytes, dst.byte_offset, raw, counts[raw], live_len, &out_i);
+                }
+                raw_i = 0xfc01;
+                while (raw_i <= 0xffff and out_i < live_len) : (raw_i += 1) {
+                    const raw: u16 = @intCast(raw_i);
+                    taWriteRawU16RunLocked(dbuf, dbytes, dst.byte_offset, raw, counts[raw], live_len, &out_i);
+                }
+            },
+            else => unreachable,
+        }
     }
     return true;
 }
 
-fn taReadRawU16(ta: *const value.TypedArrayData, i: usize) u16 {
-    const buf = ta.buffer.arrayBuffer().?;
-    buf.lockBuffer();
-    defer buf.unlockBuffer();
-    const bytes = buf.bytes();
-    const off = ta.byte_offset + i * 2;
-    if (off + 2 > bytes.len) return 0;
-    return @truncate(buf.readUnordered(bytes, off, 2, .little));
-}
-
-fn taWriteRawU16(ta: *value.TypedArrayData, i: usize, raw: u16) void {
-    const buf = ta.buffer.arrayBuffer().?;
-    buf.lockBuffer();
-    defer buf.unlockBuffer();
-    const bytes = buf.bytes();
-    const off = ta.byte_offset + i * 2;
-    if (off + 2 > bytes.len) return;
-    buf.writeUnordered(bytes, off, 2, .little, raw);
-}
-
-fn taWriteRawU16Run(ta: *value.TypedArrayData, raw: u16, count: usize, live_len: usize, out_i: *usize) void {
+fn taWriteRawU16RunLocked(buf: *value.ArrayBufferData, bytes: []u8, byte_offset: usize, raw: u16, count: usize, live_len: usize, out_i: *usize) void {
     var n = count;
     while (n > 0 and out_i.* < live_len) : (n -= 1) {
-        taWriteRawU16(ta, out_i.*, raw);
+        const off = byte_offset + out_i.* * 2;
+        if (off + 2 <= bytes.len) buf.writeUnordered(bytes, off, 2, .little, raw);
         out_i.* += 1;
     }
 }
@@ -34982,7 +35125,7 @@ fn taDefaultNumberLess(_: void, a: f64, b: f64) bool {
     return a < b;
 }
 
-fn taSort(self: *Interpreter, buf: []Value, cmp: Value) EvalError!void {
+fn taSort(self: *Interpreter, buf: []Value, cmp_slot: *const Value) EvalError!void {
     if (buf.len < 2) return;
     const sort_alloc = gc_mod.temporaryAllocator(self.arena);
     const tmp = try sort_alloc.alloc(Value, buf.len);
@@ -35003,7 +35146,7 @@ fn taSort(self: *Interpreter, buf: []Value, cmp: Value) EvalError!void {
         while (start < buf.len) : (start += width * 2) {
             const mid = @min(start + width, buf.len);
             const end = @min(start + width * 2, buf.len);
-            try taSortMerge(self, from[start..mid], from[mid..end], to[start..end], cmp);
+            try taSortMerge(self, from[start..mid], from[mid..end], to[start..end], cmp_slot);
         }
         const old = from;
         from = to;
@@ -35014,12 +35157,12 @@ fn taSort(self: *Interpreter, buf: []Value, cmp: Value) EvalError!void {
     if (in_tmp) std.mem.copyForwards(Value, buf, from);
 }
 
-fn taSortMerge(self: *Interpreter, left: []Value, right: []Value, out: []Value, cmp: Value) EvalError!void {
+fn taSortMerge(self: *Interpreter, left: []Value, right: []Value, out: []Value, cmp_slot: *const Value) EvalError!void {
     var li: usize = 0;
     var ri: usize = 0;
     var oi: usize = 0;
     while (li < left.len and ri < right.len) : (oi += 1) {
-        const ord = try taSortCompare(self, left[li], right[ri], cmp);
+        const ord = try taSortCompare(self, left[li], right[ri], cmp_slot);
         if (ord <= 0) {
             out[oi] = left[li];
             li += 1;
@@ -35032,7 +35175,8 @@ fn taSortMerge(self: *Interpreter, left: []Value, right: []Value, out: []Value, 
     if (ri < right.len) std.mem.copyForwards(Value, out[oi..], right[ri..]);
 }
 
-fn taSortCompare(self: *Interpreter, a: Value, b: Value, cmp: Value) EvalError!f64 {
+fn taSortCompare(self: *Interpreter, a: Value, b: Value, cmp_slot: *const Value) EvalError!f64 {
+    const cmp = cmp_slot.*;
     if (cmp.isCallable()) {
         const r = try self.callValueWithThis(cmp, &.{ a, b }, Value.undef());
         const n = try self.toNumberV(r);
@@ -35652,11 +35796,15 @@ fn arrayBufferConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) v
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Constructor ArrayBuffer requires 'new'");
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = if (args.len > 1) args[1] else Value.undef();
     const len = try toIndexArg(self, if (args.len > 0) args[0] else Value.undef(), "length");
     // The optional `maxByteLength` option makes the buffer resizable.
     var max: ?usize = null;
-    if (args.len > 1 and args[1].isObject()) {
-        const mv = try self.getProperty(args[1], "maxByteLength");
+    if (args.len > 1 and builtins.isRealObject(roots.slot(0).*)) {
+        const mv = try self.getProperty(roots.slot(0).*, "maxByteLength");
         if (!mv.isUndefined()) {
             const m = try toIndexArg(self, mv, "maxByteLength");
             if (m > 0x7fffffff or m < len) return self.throwError("RangeError", "ArrayBuffer length exceeds maxByteLength option");
@@ -35667,14 +35815,11 @@ fn arrayBufferConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) v
     // CreateByteDataBlock — so a throwing `newTarget.prototype` getter wins over
     // the length RangeError.
     const proto = try self.protoFromCtor("ArrayBuffer");
-    var proto_root: OperandFrame(1) = .{};
-    proto_root.enter(self);
-    defer proto_root.leave(self);
-    proto_root.slot(0).* = if (proto) |pr| Value.obj(pr) else Value.undef();
+    roots.slot(1).* = if (proto) |pr| Value.obj(pr) else Value.undef();
     if (len > 0x7fffffff) return self.throwError("RangeError", "Invalid ArrayBuffer length");
     const o = try self.makeArrayBuffer(@intCast(len));
     o.arrayBuffer().?.max_byte_length = max;
-    if (proto != null) o.setProtoAtomic(proto_root.slot(0).*.asObj());
+    if (proto != null) o.setProtoAtomic(roots.slot(1).*.asObj());
     return Value.obj(o);
 }
 
@@ -35756,21 +35901,26 @@ fn arrayBufferSliceToImmutableFn(ctx: *anyopaque, this: Value, args: []const Val
     const count = if (end > start) end - start else 0;
     if (roots.slot(0).*.asObj().arrayBuffer().?.isDetached()) return self.throwError("TypeError", "Receiver is detached");
     roots.slot(2).* = Value.obj(try self.makeArrayBuffer(count));
+    var was_detached = false;
     {
         const ab = roots.slot(0).*.asObj().arrayBuffer().?;
         const out = roots.slot(2).*.asObj();
         // `sliceToImmutable` leaves the source buffer live, so a no-GIL peer can
-        // resize()+free its backing while this bulk copy is in flight. Re-check
-        // the resolved range and copy through the same locked slice, mirroring
-        // ArrayBuffer.prototype.slice's source-side UAF guard.
+        // resize()+free its backing while this bulk copy is in flight. Clamp
+        // `copy_n` to the live source length under the lock (matching
+        // ArrayBuffer.prototype.slice) and unlock BEFORE throwing if detached.
         const locked = ab.needsElementLock();
         if (locked) ab.lockBuffer();
         defer if (locked) ab.unlockBuffer();
-        if (ab.isDetached()) return self.throwError("TypeError", "Receiver is detached");
-        const src = ab.bytes();
-        if (src.len < end) return self.throwError("RangeError", "ArrayBuffer shrank below resolved slice end");
-        if (count > 0) @memcpy(out.arrayBuffer().?.bytes()[0..count], src[start .. start + count]);
+        if (ab.isDetached()) {
+            was_detached = true;
+        } else {
+            const src = ab.bytes();
+            const copy_n = @min(count, if (start < src.len) src.len - start else 0);
+            if (copy_n > 0) @memcpy(out.arrayBuffer().?.bytes()[0..copy_n], src[start .. start + copy_n]);
+        }
     }
+    if (was_detached) return self.throwError("TypeError", "Receiver is detached");
     roots.slot(2).*.asObj().arrayBuffer().?.immutable = true;
     return roots.slot(2).*;
 }
@@ -35779,37 +35929,53 @@ fn arrayBufferSliceToImmutableFn(ctx: *anyopaque, this: Value, args: []const Val
 fn arrayBufferResizeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().arrayBuffer() == null) return self.throwError("TypeError", "Receiver must be ArrayBuffer");
-    const ab = this.asObj().arrayBuffer().?;
-    if (ab.is_shared) return self.throwError("TypeError", "ArrayBuffer.prototype.resize called on a SharedArrayBuffer");
-    if (ab.max_byte_length == null) return self.throwError("TypeError", "ArrayBuffer is not resizable");
+    const ab0 = this.asObj().arrayBuffer().?;
+    if (ab0.is_shared) return self.throwError("TypeError", "ArrayBuffer.prototype.resize called on a SharedArrayBuffer");
+    if (ab0.max_byte_length == null) return self.throwError("TypeError", "ArrayBuffer is not resizable");
+    var roots: OperandFrame(1) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
     const new_len = try toIndexArg(self, if (args.len > 0) args[0] else Value.undef(), "newLength");
+    const ab = roots.slot(0).*.asObj().arrayBuffer().?;
     if (ab.isDetached()) return self.throwError("TypeError", "Receiver is detached");
     if (new_len > ab.max_byte_length.?) return self.throwError("RangeError", "resize exceeds maxByteLength");
     const nl: usize = @intCast(new_len);
     if (ab.native_handle.load(.acquire)) |handle| {
-        ab.lockBuffer();
-        defer ab.unlockBuffer();
-        if (ab.isDetached()) return self.throwError("TypeError", "Receiver is detached");
-        handle.resize(nl) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.NotResizable => return self.throwError("TypeError", "ArrayBuffer is not resizable"),
-            error.OutOfRange => return self.throwError("RangeError", "resize exceeds maxByteLength"),
+        const HandleOutcome = enum { ok, detached, oom, not_resizable, out_of_range };
+        const outcome: HandleOutcome = blk: {
+            ab.lockBuffer();
+            defer ab.unlockBuffer();
+            if (ab.isDetached()) break :blk .detached;
+            handle.resize(nl) catch |err| switch (err) {
+                error.OutOfMemory => break :blk .oom,
+                error.NotResizable => break :blk .not_resizable,
+                error.OutOfRange => break :blk .out_of_range,
+            };
+            break :blk .ok;
         };
-        return Value.undef();
+        return switch (outcome) {
+            .ok => Value.undef(),
+            .detached => self.throwError("TypeError", "Receiver is detached"),
+            .oom => error.OutOfMemory,
+            .not_resizable => self.throwError("TypeError", "ArrayBuffer is not resizable"),
+            .out_of_range => self.throwError("RangeError", "resize exceeds maxByteLength"),
+        };
     }
     const fresh = try self.allocArrayBufferBytes(nl);
     errdefer self.freeArrayBufferBytes(fresh, ab.gc_owned);
-    ab.lockBuffer();
-    if (ab.isDetached()) {
-        ab.unlockBuffer();
+    const live_ab = roots.slot(0).*.asObj().arrayBuffer().?;
+    live_ab.lockBuffer();
+    if (live_ab.isDetached()) {
+        live_ab.unlockBuffer();
         return self.throwError("TypeError", "Receiver is detached");
     }
-    const old_data = ab.local_data;
+    const old_data = live_ab.local_data;
     const copy_len = @min(nl, old_data.len);
     @memcpy(fresh[0..copy_len], old_data[0..copy_len]);
-    ab.swapLocalData(fresh); // seqlock: bytes() readers retry across the swap
-    ab.unlockBuffer();
-    self.freeArrayBufferBytes(old_data, ab.gc_owned);
+    live_ab.swapLocalData(fresh); // seqlock: bytes() readers retry across the swap
+    live_ab.unlockBuffer();
+    self.freeArrayBufferBytes(old_data, live_ab.gc_owned);
     return Value.undef();
 }
 
@@ -44365,10 +44531,14 @@ fn sharedArrayBufferConstructorFn(ctx: *anyopaque, this: Value, args: []const Va
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Constructor SharedArrayBuffer requires 'new'");
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = if (args.len > 1) args[1] else Value.undef();
     const len = try toIndexArg(self, if (args.len > 0) args[0] else Value.undef(), "length");
     var max: ?usize = null;
-    if (args.len > 1 and args[1].isObject()) {
-        const mv = try self.getProperty(args[1], "maxByteLength");
+    if (args.len > 1 and builtins.isRealObject(roots.slot(0).*)) {
+        const mv = try self.getProperty(roots.slot(0).*, "maxByteLength");
         if (!mv.isUndefined()) {
             const m = try toIndexArg(self, mv, "maxByteLength");
             if (m > 0x7fffffff or m < len) return self.throwError("RangeError", "ArrayBuffer length exceeds maxByteLength option");
@@ -44379,11 +44549,12 @@ fn sharedArrayBufferConstructorFn(ctx: *anyopaque, this: Value, args: []const Va
     // GetPrototypeFromConstructor) before CreateByteDataBlock, so a throwing
     // newTarget.prototype getter wins over allocation/length RangeError.
     const proto = try self.protoFromCtor("SharedArrayBuffer");
+    roots.slot(1).* = if (proto) |pr| Value.obj(pr) else Value.undef();
     if (len > 0x7fffffff) return self.throwError("RangeError", "Invalid SharedArrayBuffer length");
     const storage = shared_buffer.SharedBufferStorage.create(@intCast(len), max) catch
         return self.throwError("RangeError", "SharedArrayBuffer allocation failed");
     const o = try makeSharedArrayBufferWrapper(self, storage);
-    if (proto) |pr| o.setProtoAtomic(pr);
+    if (proto != null) o.setProtoAtomic(roots.slot(1).*.asObj());
     return Value.obj(o);
 }
 
@@ -44412,9 +44583,13 @@ fn sabGrowFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().arrayBuffer() == null or !this.asObj().arrayBuffer().?.is_shared)
         return self.throwError("TypeError", "SharedArrayBuffer.prototype.grow called on a non-SharedArrayBuffer");
-    const ab = this.asObj().arrayBuffer().?;
-    if (ab.max_byte_length == null) return self.throwError("TypeError", "SharedArrayBuffer is not growable");
+    if (this.asObj().arrayBuffer().?.max_byte_length == null) return self.throwError("TypeError", "SharedArrayBuffer is not growable");
+    var roots: OperandFrame(1) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
     const new_len = try toIndexArg(self, if (args.len > 0) args[0] else Value.undef(), "newLength");
+    const ab = roots.slot(0).*.asObj().arrayBuffer().?;
     const storage = ab.shared orelse return self.throwError("TypeError", "SharedArrayBuffer is not growable");
     storage.grow(@intCast(new_len)) catch |err| return switch (err) {
         error.NotGrowable => self.throwError("TypeError", "SharedArrayBuffer is not growable"),
@@ -44520,7 +44695,11 @@ pub fn makeSharedArrayBufferWrapper(self: *Interpreter, storage: *shared_buffer.
             storage.release();
         }
     }
-    const o = (try self.newObject()).asObj();
+    var roots: OperandFrame(1) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    const o0 = (try self.newObject()).asObj();
+    roots.slot(0).* = Value.obj(o0);
     const ab = try self.allocArrayBufferData();
     errdefer self.destroyArrayBufferData(ab);
     ab.* = .{
@@ -44530,13 +44709,14 @@ pub fn makeSharedArrayBufferWrapper(self: *Interpreter, storage: *shared_buffer.
         .is_shared = true,
         .max_byte_length = if (storage.growable) storage.capacity else null,
     };
-    try o.setArrayBuffer(self.arena, ab);
-    errdefer o.clearArrayBuffer();
+    try roots.slot(0).*.asObj().setArrayBuffer(self.arena, ab);
+    errdefer roots.slot(0).*.asObj().clearArrayBuffer();
     if (self.env.get("SharedArrayBuffer")) |c| if (c.isObject()) {
-        o.setProtoAtomic(try self.protoObject(c.asObj()));
+        const p = try self.protoObject(c.asObj());
+        roots.slot(0).*.asObj().setProtoAtomic(p);
     };
     tracked = false;
-    return o;
+    return roots.slot(0).*.asObj();
 }
 
 fn makeAgentRealmGlobal(env: *Environment, root_shape: *Shape) EvalError!*value.Object {
@@ -47540,7 +47720,7 @@ fn regexpSymbolMethod(comptime op: []const u8) value.NativeFn {
             if (comptime std.mem.eql(u8, op, "matchAll")) {
                 return try self.regexpMatchAll(sym_roots.slot(0).*, str);
             }
-            return (try self.stringMethod(str, op, &.{sym_roots.slot(0).*}, false, sym_roots.slot(1).*.asStringCell(), null, false)) orelse Value.undef();
+            return (try self.stringMethod(str, op, &.{sym_roots.slot(0).*}, false, sym_roots.slot(1), null, false)) orelse Value.undef();
         }
     }.call;
 }
@@ -67302,7 +67482,7 @@ test "String indexed access publishes one bounded immutable cell index" {
     const string = try Value.strAlloc(a, source.items);
     try std.testing.expect(!string.asStringCell().hasUtf16Index());
     const bytes = try string.asWtf8(a);
-    const char_code = (try machine.stringMethod(bytes, "charCodeAt", &.{Value.num(100)}, false, string.asStringCell(), null, false)).?;
+    const char_code = (try machine.stringMethod(bytes, "charCodeAt", &.{Value.num(100)}, false, &string, null, false)).?;
     try std.testing.expect(char_code.isNumber());
     try std.testing.expect(string.asStringCell().hasUtf16Index());
     const primitive = try machine.getPrimitiveMember(string, "100", null);
@@ -67318,7 +67498,7 @@ test "String indexed access publishes one bounded immutable cell index" {
     machine.arena = unavailable.allocator();
     try std.testing.expectError(
         error.OutOfMemory,
-        machine.stringMethod(failing_bytes, "charCodeAt", &.{Value.num(100)}, false, failing_string.asStringCell(), null, false),
+        machine.stringMethod(failing_bytes, "charCodeAt", &.{Value.num(100)}, false, &failing_string, null, false),
     );
     try std.testing.expect(!failing_string.asStringCell().hasUtf16Index());
     machine.arena = a;
