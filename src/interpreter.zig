@@ -17839,12 +17839,24 @@ pub const Interpreter = struct {
                     break :cb candidate;
                 } else Value.undef();
                 if (o.weakEntryGet(key_obj)) |existing| return existing;
+                // Root receiver, key, callback, and computed value across the
+                // callback and recompute weakKeyPtr after GC may relocate key.
+                var wm_roots: OperandFrame(4) = .{};
+                wm_roots.enter(self);
+                defer wm_roots.leave(self);
+                wm_roots.slot(0).* = self_v;
+                wm_roots.slot(1).* = key;
+                wm_roots.slot(2).* = cb;
+                wm_roots.slot(3).* = arg(args, 1);
                 // The callback runs with no lock held (it may re-enter the map);
                 // the upsert then keeps existing-entry-wins semantics.
-                const v = if (eq(name, "getOrInsertComputed")) try self.callValue(cb, &.{key}) else arg(args, 1);
-                try self.prepareWeakCollection(o);
-                try o.weakEntrySet(self.arena, key_obj, v);
-                return v;
+                if (eq(name, "getOrInsertComputed")) {
+                    wm_roots.slot(3).* = try self.callValue(wm_roots.slot(2).*, &.{wm_roots.slot(1).*});
+                }
+                try self.prepareWeakCollection(wm_roots.slot(0).*.asObj());
+                const live_key_obj = weakKeyPtr(wm_roots.slot(1).*);
+                try wm_roots.slot(0).*.asObj().weakEntrySet(self.arena, live_key_obj, wm_roots.slot(3).*);
+                return wm_roots.slot(3).*;
             }
             return null;
         }
@@ -17860,26 +17872,36 @@ pub const Interpreter = struct {
                     return self_v;
                 }
             }
-            const pair = (try self.newArray()).asObj();
-            try pair.appendElement(self.arena, key);
-            try pair.appendElement(self.arena, val);
-            const elements_locked_1 = o.lockElements();
-            defer o.unlockElements(elements_locked_1);
-            if (mapFindPos(o, key, self.arena)) |pos| {
-                _ = liveMapEntry(o.elementsItems()[pos]).?.setElementAt(1, val);
-                return self_v;
+            var set_roots: OperandFrame(4) = .{};
+            set_roots.enter(self);
+            defer set_roots.leave(self);
+            set_roots.slot(0).* = self_v;
+            set_roots.slot(1).* = key;
+            set_roots.slot(2).* = val;
+            set_roots.slot(3).* = try self.newArray();
+            try set_roots.slot(3).*.asObj().appendElement(self.arena, set_roots.slot(1).*);
+            try set_roots.slot(3).*.asObj().appendElement(self.arena, set_roots.slot(2).*);
+            const live_o = set_roots.slot(0).*.asObj();
+            const live_key = set_roots.slot(1).*;
+            const live_val = set_roots.slot(2).*;
+            const live_pair = set_roots.slot(3).*.asObj();
+            const elements_locked_1 = live_o.lockElements();
+            defer live_o.unlockElements(elements_locked_1);
+            if (mapFindPos(live_o, live_key, self.arena)) |pos| {
+                _ = liveMapEntry(live_o.elementsItems()[pos]).?.setElementAt(1, live_val);
+                return set_roots.slot(0).*;
             }
-            gc_mod.barrierCellFrom(o, @ptrCast(pair)); // new entry hidden behind the live map
-            const elements = try o.ensureElementsList(self.arena);
+            gc_mod.barrierCellFrom(live_o, @ptrCast(live_pair)); // new entry hidden behind the live map
+            const elements = try live_o.ensureElementsList(self.arena);
             const pos: u32 = @intCast(elements.items.len);
-            const serial = try o.collPrepareInsert(self.arena);
-            try elements.append(o.elementsAllocator(self.arena), Value.obj(pair));
-            o.collCommitInsert(serial);
-            if (!o.collUnindexed()) if (o.collHashSeed()) |seed| {
-                const hkey = hashKey(seed, key);
-                if (!o.collIndexPut(self.arena, hkey, pos)) o.collDisableIndex(self.arena);
+            const serial = try live_o.collPrepareInsert(self.arena);
+            try elements.append(live_o.elementsAllocator(self.arena), set_roots.slot(3).*);
+            live_o.collCommitInsert(serial);
+            if (!live_o.collUnindexed()) if (live_o.collHashSeed()) |seed| {
+                const hkey = hashKey(seed, live_key);
+                if (!live_o.collIndexPut(self.arena, hkey, pos)) live_o.collDisableIndex(self.arena);
             };
-            return self_v;
+            return set_roots.slot(0).*;
         }
         if (eq(name, "get")) {
             const elements_locked_2 = o.lockElements();
@@ -17912,6 +17934,12 @@ pub const Interpreter = struct {
         if (eq(name, "forEach")) {
             const cb = arg0(args);
             if (!cb.isCallable()) return self.throwError("TypeError", "Map.prototype.forEach callback is not callable");
+            var fe_roots: OperandFrame(3) = .{};
+            fe_roots.enter(self);
+            defer fe_roots.leave(self);
+            fe_roots.slot(0).* = self_v;
+            fe_roots.slot(1).* = cb;
+            fe_roots.slot(2).* = arg(args, 1);
             var next_serial: u64 = 0;
             var next_pos: usize = 0;
             var layout_generation: ?u64 = null;
@@ -17919,22 +17947,23 @@ pub const Interpreter = struct {
                 var found = false;
                 var entry_key: Value = Value.undef();
                 var entry_value: Value = Value.undef();
-                const elements_locked_5 = o.lockElements();
-                var pos = o.collCursorStart(next_serial, next_pos, layout_generation);
-                layout_generation = o.collLayoutGeneration();
-                while (pos < o.elementsItems().len) : (pos += 1) {
-                    const serial = o.collSerialAt(pos);
+                const live_o = fe_roots.slot(0).*.asObj();
+                const elements_locked_5 = live_o.lockElements();
+                var pos = live_o.collCursorStart(next_serial, next_pos, layout_generation);
+                layout_generation = live_o.collLayoutGeneration();
+                while (pos < live_o.elementsItems().len) : (pos += 1) {
+                    const serial = live_o.collSerialAt(pos);
                     next_serial = serial + 1;
                     next_pos = pos + 1;
-                    const entry = liveMapEntry(o.elementsItems()[pos]) orelse continue;
+                    const entry = liveMapEntry(live_o.elementsItems()[pos]) orelse continue;
                     entry_key = entry.elementAt(0) orelse Value.undef();
                     entry_value = mapEntryValue(entry);
                     found = true;
                     break;
                 }
-                o.unlockElements(elements_locked_5);
+                live_o.unlockElements(elements_locked_5);
                 if (!found) break;
-                _ = try self.callValueWithThis(cb, &.{ entry_value, entry_key, self_v }, arg(args, 1));
+                _ = try self.callValueWithThis(fe_roots.slot(1).*, &.{ entry_value, entry_key, fe_roots.slot(0).* }, fe_roots.slot(2).*);
             }
             return Value.undef();
         }
@@ -17951,11 +17980,18 @@ pub const Interpreter = struct {
                 defer o.unlockElements(elements_locked_6);
                 if (mapFindPos(o, key, self.arena)) |pos| return mapEntryValue(liveMapEntry(o.elementsItems()[pos]).?);
             }
-            const v = if (eq(name, "getOrInsertComputed")) blk: {
-                break :blk try self.callValue(cb, &.{key});
-            } else arg(args, 1);
-            _ = try self.mapMethod(o, "set", &.{ key, v });
-            return v;
+            var up_roots: OperandFrame(4) = .{};
+            up_roots.enter(self);
+            defer up_roots.leave(self);
+            up_roots.slot(0).* = self_v;
+            up_roots.slot(1).* = key;
+            up_roots.slot(2).* = cb;
+            up_roots.slot(3).* = arg(args, 1);
+            if (eq(name, "getOrInsertComputed")) {
+                up_roots.slot(3).* = try self.callValue(up_roots.slot(2).*, &.{up_roots.slot(1).*});
+            }
+            _ = try self.mapMethod(up_roots.slot(0).*.asObj(), "set", &.{ up_roots.slot(1).*, up_roots.slot(3).* });
+            return up_roots.slot(3).*;
         }
         if (eq(name, "keys") or eq(name, "values") or eq(name, "entries"))
             return try self.makeCursorIteratorWithKind(self_v, collectionIterKind(name));
@@ -18053,19 +18089,26 @@ pub const Interpreter = struct {
                 defer o.unlockElements(elements_locked_pre);
                 if (setFindPos(o, key, self.arena) == null) return Value.boolVal(false);
             }
+            var del_roots: OperandFrame(2) = .{};
+            del_roots.enter(self);
+            defer del_roots.leave(self);
+            del_roots.slot(0).* = self_v;
+            del_roots.slot(1).* = key;
             const tomb = try gc_mod.allocObj(self.arena);
             tomb.* = .{ .behavior = .{ .is_set_deleted = true } };
-            const elements_locked_9 = o.lockElements();
-            defer o.unlockElements(elements_locked_9);
-            if (setFindPos(o, key, self.arena)) |pos| {
+            const live_o = del_roots.slot(0).*.asObj();
+            const live_key = del_roots.slot(1).*;
+            const elements_locked_9 = live_o.lockElements();
+            defer live_o.unlockElements(elements_locked_9);
+            if (setFindPos(live_o, live_key, self.arena)) |pos| {
                 // A new tombstone behind a live set: without the barrier an old
                 // set hid it from the next minor collection, which freed it.
-                gc_mod.barrierCellFrom(o, @ptrCast(tomb));
-                o.elementsItems()[pos] = Value.obj(tomb);
-                o.collRecordDelete();
-                if (!o.collUnindexed()) if (o.collHashSeed()) |seed|
-                    o.collIndexRemove(hashKey(seed, key), @intCast(pos));
-                maybeCompactStrongCollection(o, self.arena);
+                gc_mod.barrierCellFrom(live_o, @ptrCast(tomb));
+                live_o.elementsItems()[pos] = Value.obj(tomb);
+                live_o.collRecordDelete();
+                if (!live_o.collUnindexed()) if (live_o.collHashSeed()) |seed|
+                    live_o.collIndexRemove(hashKey(seed, live_key), @intCast(pos));
+                maybeCompactStrongCollection(live_o, self.arena);
                 return Value.boolVal(true);
             }
             return Value.boolVal(false);
@@ -18077,206 +18120,263 @@ pub const Interpreter = struct {
         if (eq(name, "forEach")) {
             const cb = arg0(args);
             if (!cb.isCallable()) return self.throwError("TypeError", "Set.prototype.forEach callback is not callable");
+            var fe_roots: OperandFrame(3) = .{};
+            fe_roots.enter(self);
+            defer fe_roots.leave(self);
+            fe_roots.slot(0).* = self_v;
+            fe_roots.slot(1).* = cb;
+            fe_roots.slot(2).* = arg(args, 1);
             var next_serial: u64 = 0;
             var next_pos: usize = 0;
             var layout_generation: ?u64 = null;
             while (true) {
                 var live_entry: ?Value = null;
-                const elements_locked_10 = o.lockElements();
-                var pos = o.collCursorStart(next_serial, next_pos, layout_generation);
-                layout_generation = o.collLayoutGeneration();
-                while (pos < o.elementsItems().len) : (pos += 1) {
-                    const serial = o.collSerialAt(pos);
+                const live_o = fe_roots.slot(0).*.asObj();
+                const elements_locked_10 = live_o.lockElements();
+                var pos = live_o.collCursorStart(next_serial, next_pos, layout_generation);
+                layout_generation = live_o.collLayoutGeneration();
+                while (pos < live_o.elementsItems().len) : (pos += 1) {
+                    const serial = live_o.collSerialAt(pos);
                     next_serial = serial + 1;
                     next_pos = pos + 1;
-                    live_entry = liveSetEntry(o.elementsItems()[pos]) orelse continue;
+                    live_entry = liveSetEntry(live_o.elementsItems()[pos]) orelse continue;
                     break;
                 }
-                o.unlockElements(elements_locked_10);
+                live_o.unlockElements(elements_locked_10);
                 if (live_entry == null) break;
-                _ = try self.callValueWithThis(cb, &.{ live_entry.?, live_entry.?, self_v }, arg(args, 1));
+                _ = try self.callValueWithThis(fe_roots.slot(1).*, &.{ live_entry.?, live_entry.?, fe_roots.slot(0).* }, fe_roots.slot(2).*);
             }
             return Value.undef();
         }
-        // ES2024 set-operation methods. They take a set-like argument (the
+        // ES2025 set-operation methods. They take a set-like argument (the
         // set-record protocol: `size`, `has`, `keys`) and either return a new
         // Set (union/intersection/difference/symmetricDifference) or a boolean.
         const is_setop = eq(name, "union") or eq(name, "intersection") or eq(name, "difference") or
             eq(name, "symmetricDifference") or eq(name, "isSubsetOf") or eq(name, "isSupersetOf") or
             eq(name, "isDisjointFrom");
         if (is_setop) {
-            const rec = try self.getSetRecord(arg0(args), name);
+            // Root receiver, SetRecord fields, result, iterator/next, and
+            // per-step values across every JS call and allocation.
+            // [0]=o, [1]=rec.obj, [2]=rec.has, [3]=rec.keys, [4]=result,
+            // [5]=other_iter, [6]=other_next, [7]=step_r, [8]=entry_or_k.
+            var op_roots: OperandFrame(9) = .{};
+            op_roots.enter(self);
+            defer op_roots.leave(self);
+            op_roots.slot(0).* = self_v;
+            const rec0 = try self.getSetRecord(arg0(args), name);
+            op_roots.slot(1).* = Value.obj(rec0.obj);
+            op_roots.slot(2).* = rec0.has;
+            op_roots.slot(3).* = rec0.keys;
+            const liveRec = struct {
+                fn get(frame: *OperandFrame(9), size: f64, is_set: bool) SetRecord {
+                    return .{
+                        .obj = frame.slot(1).*.asObj(),
+                        .has = frame.slot(2).*,
+                        .keys = frame.slot(3).*,
+                        .size = size,
+                        .is_set = is_set,
+                    };
+                }
+            }.get;
+            const nextLiveEntry = struct {
+                fn step(target: *value.Object, next_serial: *u64, next_pos: *usize, layout_gen: *?u64) ?Value {
+                    const locked = target.lockElements();
+                    defer target.unlockElements(locked);
+                    var pos = target.collCursorStart(next_serial.*, next_pos.*, layout_gen.*);
+                    layout_gen.* = target.collLayoutGeneration();
+                    while (pos < target.elementsItems().len) : (pos += 1) {
+                        next_serial.* = target.collSerialAt(pos) + 1;
+                        next_pos.* = pos + 1;
+                        if (liveSetEntry(target.elementsItems()[pos])) |entry| return entry;
+                    }
+                    return null;
+                }
+            }.step;
             if (eq(name, "union")) {
-                var other_iter: Value = Value.undef();
-                var other_next: Value = Value.undef();
                 var other_keys = TempValueList.init(self);
                 other_keys.enter(self);
                 defer other_keys.deinit(self);
-                if (rec.is_set) {
-                    try self.collectSetKeysInto(rec, &other_keys);
+                if (rec0.is_set) {
+                    try self.collectSetKeysInto(liveRec(&op_roots, rec0.size, rec0.is_set), &other_keys);
                 } else {
-                    other_iter = try self.callValueWithThis(rec.keys, &.{}, Value.obj(rec.obj));
-                    if (!builtins.isRealObject(other_iter)) return self.throwError("TypeError", "iterator.next() did not return an object");
-                    other_next = try self.getProperty(other_iter, "next");
+                    op_roots.slot(5).* = try self.callValueWithThis(op_roots.slot(3).*, &.{}, op_roots.slot(1).*);
+                    if (!builtins.isRealObject(op_roots.slot(5).*)) return self.throwError("TypeError", "iterator.next() did not return an object");
+                    op_roots.slot(6).* = try self.getProperty(op_roots.slot(5).*, "next");
                 }
-                const result = (try self.makeSet(Value.undef())).asObj();
+                op_roots.slot(4).* = try self.makeSet(Value.undef());
                 var live = TempValueList.init(self);
                 live.enter(self);
                 defer live.deinit(self);
-                try self.collectLiveSetEntriesInto(o, &live);
+                try self.collectLiveSetEntriesInto(op_roots.slot(0).*.asObj(), &live);
                 for (live.list.items) |entry| {
-                    _ = try self.setMethod(result, "add", &.{entry});
+                    _ = try self.setMethod(op_roots.slot(4).*.asObj(), "add", &.{entry});
                 }
-                if (rec.is_set) {
-                    for (other_keys.list.items) |k| _ = try self.setMethod(result, "add", &.{k});
+                if (rec0.is_set) {
+                    for (other_keys.list.items) |k| _ = try self.setMethod(op_roots.slot(4).*.asObj(), "add", &.{k});
                 } else {
                     while (true) {
-                        const r = try self.callValueWithThis(other_next, &.{}, other_iter);
-                        if (!builtins.isRealObject(r)) return self.throwError("TypeError", "iterator.next() did not return an object");
-                        if ((try self.getProperty(r, "done")).toBoolean()) break;
-                        _ = try self.setMethod(result, "add", &.{try self.getProperty(r, "value")});
+                        op_roots.slot(7).* = try self.callValueWithThis(op_roots.slot(6).*, &.{}, op_roots.slot(5).*);
+                        if (!builtins.isRealObject(op_roots.slot(7).*)) return self.throwError("TypeError", "iterator.next() did not return an object");
+                        if ((try self.getProperty(op_roots.slot(7).*, "done")).toBoolean()) break;
+                        op_roots.slot(8).* = try self.getProperty(op_roots.slot(7).*, "value");
+                        _ = try self.setMethod(op_roots.slot(4).*.asObj(), "add", &.{op_roots.slot(8).*});
                     }
                 }
-                return Value.obj(result);
+                return op_roots.slot(4).*;
             }
-            const this_size: f64 = @floatFromInt(liveSetEntryCount(o));
+            const this_size: f64 = @floatFromInt(liveSetEntryCount(op_roots.slot(0).*.asObj()));
             if (eq(name, "intersection")) {
-                const result = (try self.makeSet(Value.undef())).asObj();
-                if (this_size <= rec.size) {
-                    // Smaller `this`: walk this, probe the other set's `has`.
-                    var i: usize = 0;
-                    while (i < o.elementsLen()) : (i += 1) {
-                        const entry = liveSetEntryAt(o, i) orelse continue;
-                        if (try self.recordHas(rec, entry)) _ = try self.setMethod(result, "add", &.{entry});
+                op_roots.slot(4).* = try self.makeSet(Value.undef());
+                if (this_size <= rec0.size) {
+                    // Smaller `this`: walk this using serial cursor so compaction
+                    // during user `has` never skips live elements.
+                    var next_serial: u64 = 0;
+                    var next_pos: usize = 0;
+                    var layout_gen: ?u64 = null;
+                    while (nextLiveEntry(op_roots.slot(0).*.asObj(), &next_serial, &next_pos, &layout_gen)) |entry| {
+                        op_roots.slot(8).* = entry;
+                        if (try self.recordHas(liveRec(&op_roots, rec0.size, rec0.is_set), op_roots.slot(8).*))
+                            _ = try self.setMethod(op_roots.slot(4).*.asObj(), "add", &.{op_roots.slot(8).*});
                     }
                 } else {
                     // Smaller other: walk the other set's keys, keep those in this.
-                    if (rec.is_set) {
+                    if (rec0.is_set) {
                         var other_keys = TempValueList.init(self);
                         other_keys.enter(self);
                         defer other_keys.deinit(self);
-                        try self.collectSetKeysInto(rec, &other_keys);
+                        try self.collectSetKeysInto(liveRec(&op_roots, rec0.size, rec0.is_set), &other_keys);
                         for (other_keys.list.items) |k| {
-                            if (setContains(o, k)) _ = try self.setMethod(result, "add", &.{k});
+                            if (self.setContains(op_roots.slot(0).*.asObj(), k))
+                                _ = try self.setMethod(op_roots.slot(4).*.asObj(), "add", &.{k});
                         }
                     } else {
-                        const iter = try self.callValueWithThis(rec.keys, &.{}, Value.obj(rec.obj));
-                        const next_m = try self.getProperty(iter, "next");
+                        op_roots.slot(5).* = try self.callValueWithThis(op_roots.slot(3).*, &.{}, op_roots.slot(1).*);
+                        if (!builtins.isRealObject(op_roots.slot(5).*)) return self.throwError("TypeError", "iterator.next() did not return an object");
+                        op_roots.slot(6).* = try self.getProperty(op_roots.slot(5).*, "next");
                         while (true) {
-                            const r = try self.callValueWithThis(next_m, &.{}, iter);
-                            if (!builtins.isRealObject(r)) return self.throwError("TypeError", "iterator.next() did not return an object");
-                            if ((try self.getProperty(r, "done")).toBoolean()) break;
-                            const k = try self.getProperty(r, "value");
-                            if (setContains(o, k)) _ = try self.setMethod(result, "add", &.{k});
+                            op_roots.slot(7).* = try self.callValueWithThis(op_roots.slot(6).*, &.{}, op_roots.slot(5).*);
+                            if (!builtins.isRealObject(op_roots.slot(7).*)) return self.throwError("TypeError", "iterator.next() did not return an object");
+                            if ((try self.getProperty(op_roots.slot(7).*, "done")).toBoolean()) break;
+                            op_roots.slot(8).* = try self.getProperty(op_roots.slot(7).*, "value");
+                            if (self.setContains(op_roots.slot(0).*.asObj(), op_roots.slot(8).*))
+                                _ = try self.setMethod(op_roots.slot(4).*.asObj(), "add", &.{op_roots.slot(8).*});
                         }
                     }
                 }
-                return Value.obj(result);
+                return op_roots.slot(4).*;
             }
             if (eq(name, "difference")) {
                 // result starts as a copy of this; the smaller operand drives the walk.
-                const result = (try self.makeSet(Value.undef())).asObj();
+                op_roots.slot(4).* = try self.makeSet(Value.undef());
                 {
                     var live = TempValueList.init(self);
                     live.enter(self);
                     defer live.deinit(self);
-                    try self.collectLiveSetEntriesInto(o, &live);
+                    try self.collectLiveSetEntriesInto(op_roots.slot(0).*.asObj(), &live);
                     for (live.list.items) |entry| {
-                        _ = try self.setMethod(result, "add", &.{entry});
+                        _ = try self.setMethod(op_roots.slot(4).*.asObj(), "add", &.{entry});
                     }
                 }
-                if (this_size <= rec.size) {
-                    var i: usize = 0;
-                    while (i < result.elementsLen()) : (i += 1) {
-                        const entry = liveSetEntryAt(result, i) orelse continue;
-                        if (try self.recordHas(rec, entry)) _ = try self.setMethod(result, "delete", &.{entry});
+                if (this_size <= rec0.size) {
+                    // Use serial cursor so `maybeCompactStrongCollection` on
+                    // delete (>=64 entries) never shifts unread entries below cursor.
+                    var next_serial: u64 = 0;
+                    var next_pos: usize = 0;
+                    var layout_gen: ?u64 = null;
+                    while (nextLiveEntry(op_roots.slot(4).*.asObj(), &next_serial, &next_pos, &layout_gen)) |entry| {
+                        op_roots.slot(8).* = entry;
+                        if (try self.recordHas(liveRec(&op_roots, rec0.size, rec0.is_set), op_roots.slot(8).*))
+                            _ = try self.setMethod(op_roots.slot(4).*.asObj(), "delete", &.{op_roots.slot(8).*});
                     }
                 } else {
                     var other_keys = TempValueList.init(self);
                     other_keys.enter(self);
                     defer other_keys.deinit(self);
-                    try self.collectSetKeysInto(rec, &other_keys);
+                    try self.collectSetKeysInto(liveRec(&op_roots, rec0.size, rec0.is_set), &other_keys);
                     for (other_keys.list.items) |k| {
-                        _ = try self.setMethod(result, "delete", &.{k});
+                        _ = try self.setMethod(op_roots.slot(4).*.asObj(), "delete", &.{k});
                     }
                 }
-                return Value.obj(result);
+                return op_roots.slot(4).*;
             }
             if (eq(name, "symmetricDifference")) {
-                var other_iter: Value = Value.undef();
-                var other_next: Value = Value.undef();
                 var other_keys = TempValueList.init(self);
                 other_keys.enter(self);
                 defer other_keys.deinit(self);
-                if (rec.is_set) {
-                    try self.collectSetKeysInto(rec, &other_keys);
+                if (rec0.is_set) {
+                    try self.collectSetKeysInto(liveRec(&op_roots, rec0.size, rec0.is_set), &other_keys);
                 } else {
-                    other_iter = try self.callValueWithThis(rec.keys, &.{}, Value.obj(rec.obj));
-                    if (!builtins.isRealObject(other_iter)) return self.throwError("TypeError", "iterator.next() did not return an object");
-                    other_next = try self.getProperty(other_iter, "next");
+                    op_roots.slot(5).* = try self.callValueWithThis(op_roots.slot(3).*, &.{}, op_roots.slot(1).*);
+                    if (!builtins.isRealObject(op_roots.slot(5).*)) return self.throwError("TypeError", "iterator.next() did not return an object");
+                    op_roots.slot(6).* = try self.getProperty(op_roots.slot(5).*, "next");
                 }
-                const result = (try self.makeSet(Value.undef())).asObj();
+                op_roots.slot(4).* = try self.makeSet(Value.undef());
                 {
                     var live = TempValueList.init(self);
                     live.enter(self);
                     defer live.deinit(self);
-                    try self.collectLiveSetEntriesInto(o, &live);
+                    try self.collectLiveSetEntriesInto(op_roots.slot(0).*.asObj(), &live);
                     for (live.list.items) |entry| {
-                        _ = try self.setMethod(result, "add", &.{entry});
+                        _ = try self.setMethod(op_roots.slot(4).*.asObj(), "add", &.{entry});
                     }
                 }
-                if (rec.is_set) {
+                if (rec0.is_set) {
                     for (other_keys.list.items) |k| {
-                        if (setContains(o, k))
-                            _ = try self.setMethod(result, "delete", &.{k})
-                        else if (!setContains(result, k))
-                            _ = try self.setMethod(result, "add", &.{k});
+                        if (self.setContains(op_roots.slot(0).*.asObj(), k))
+                            _ = try self.setMethod(op_roots.slot(4).*.asObj(), "delete", &.{k})
+                        else if (!self.setContains(op_roots.slot(4).*.asObj(), k))
+                            _ = try self.setMethod(op_roots.slot(4).*.asObj(), "add", &.{k});
                     }
                 } else {
                     while (true) {
-                        const r = try self.callValueWithThis(other_next, &.{}, other_iter);
-                        if (!builtins.isRealObject(r)) return self.throwError("TypeError", "iterator.next() did not return an object");
-                        if ((try self.getProperty(r, "done")).toBoolean()) break;
-                        const k = try self.getProperty(r, "value");
-                        if (setContains(o, k))
-                            _ = try self.setMethod(result, "delete", &.{k})
-                        else if (!setContains(result, k))
-                            _ = try self.setMethod(result, "add", &.{k});
+                        op_roots.slot(7).* = try self.callValueWithThis(op_roots.slot(6).*, &.{}, op_roots.slot(5).*);
+                        if (!builtins.isRealObject(op_roots.slot(7).*)) return self.throwError("TypeError", "iterator.next() did not return an object");
+                        if ((try self.getProperty(op_roots.slot(7).*, "done")).toBoolean()) break;
+                        op_roots.slot(8).* = try self.getProperty(op_roots.slot(7).*, "value");
+                        if (self.setContains(op_roots.slot(0).*.asObj(), op_roots.slot(8).*))
+                            _ = try self.setMethod(op_roots.slot(4).*.asObj(), "delete", &.{op_roots.slot(8).*})
+                        else if (!self.setContains(op_roots.slot(4).*.asObj(), op_roots.slot(8).*))
+                            _ = try self.setMethod(op_roots.slot(4).*.asObj(), "add", &.{op_roots.slot(8).*});
                     }
                 }
-                return Value.obj(result);
+                return op_roots.slot(4).*;
             }
             if (eq(name, "isSubsetOf")) {
                 // A larger `this` cannot be a subset (and must not probe `has`).
-                if (this_size > rec.size) return Value.boolVal(false);
-                // Iterate the LIVE [[SetData]] by index: `rec.has` may mutate `this`
-                // (e.g. delete a trailing element), and a removed slot must be
-                // skipped rather than re-probed from a stale snapshot.
-                var i: usize = 0;
-                while (i < o.elementsLen()) : (i += 1) {
-                    const entry = liveSetEntryAt(o, i) orelse continue;
-                    if (!(try self.recordHas(rec, entry)))
+                if (this_size > rec0.size) return Value.boolVal(false);
+                // Iterate the LIVE [[SetData]] using the serial cursor so
+                // mutations/compactions during `rec.has` neither re-probe
+                // removed slots nor skip surviving elements.
+                var next_serial: u64 = 0;
+                var next_pos: usize = 0;
+                var layout_gen: ?u64 = null;
+                while (nextLiveEntry(op_roots.slot(0).*.asObj(), &next_serial, &next_pos, &layout_gen)) |entry| {
+                    op_roots.slot(8).* = entry;
+                    if (!(try self.recordHas(liveRec(&op_roots, rec0.size, rec0.is_set), op_roots.slot(8).*)))
                         return Value.boolVal(false);
                 }
                 return Value.boolVal(true);
             }
             if (eq(name, "isSupersetOf")) {
                 // A smaller `this` cannot be a superset (and must not iterate keys).
-                if (this_size < rec.size) return Value.boolVal(false);
+                if (this_size < rec0.size) return Value.boolVal(false);
                 // Stop (closing the iterator) at the first other-key absent from this.
-                return Value.boolVal(!(try self.setKeysAny(rec, o, false)));
+                return Value.boolVal(!(try self.setKeysAny(liveRec(&op_roots, rec0.size, rec0.is_set), op_roots.slot(0).*.asObj(), false)));
             }
             if (eq(name, "isDisjointFrom")) {
-                if (this_size <= rec.size) {
-                    var i: usize = 0;
-                    while (i < o.elementsLen()) : (i += 1) {
-                        const entry = liveSetEntryAt(o, i) orelse continue;
-                        if (try self.recordHas(rec, entry)) return Value.boolVal(false);
+                if (this_size <= rec0.size) {
+                    var next_serial: u64 = 0;
+                    var next_pos: usize = 0;
+                    var layout_gen: ?u64 = null;
+                    while (nextLiveEntry(op_roots.slot(0).*.asObj(), &next_serial, &next_pos, &layout_gen)) |entry| {
+                        op_roots.slot(8).* = entry;
+                        if (try self.recordHas(liveRec(&op_roots, rec0.size, rec0.is_set), op_roots.slot(8).*))
+                            return Value.boolVal(false);
                     }
                     return Value.boolVal(true);
                 }
                 // Stop (closing the iterator) at the first other-key present in this.
-                return Value.boolVal(!(try self.setKeysAny(rec, o, true)));
+                return Value.boolVal(!(try self.setKeysAny(liveRec(&op_roots, rec0.size, rec0.is_set), op_roots.slot(0).*.asObj(), true)));
             }
         }
         if (eq(name, "keys") or eq(name, "values") or eq(name, "entries"))
@@ -18287,23 +18387,34 @@ pub const Interpreter = struct {
     const SetRecord = struct { obj: *value.Object, has: Value, keys: Value, size: f64, is_set: bool };
 
     /// GetSetRecord: a set-like argument must be an object with a numeric `size`
-    /// and callable `has`/`keys`. A native Set is recognized directly (its
-    /// `has`/`keys` are dispatched, not stored properties), so it's served from
-    /// its own elements rather than the protocol.
+    /// and callable `has`/`keys`. Even for native Set instances, `has` and `keys`
+    /// are observably read and validated; the native fast path is enabled only
+    /// when both are the unmodified intrinsics.
     fn getSetRecord(self: *Interpreter, v: Value, method: []const u8) EvalError!SetRecord {
-        if (!v.isObject()) return self.throwError("TypeError", "Set operation expects first argument to be an object");
+        if (!builtins.isRealObject(v)) return self.throwError("TypeError", "Set operation expects first argument to be an object");
+        var roots: OperandFrame(3) = .{};
+        roots.enter(self);
+        defer roots.leave(self);
+        roots.slot(0).* = v;
         // GetSetRecord: rawSize = Get(obj,"size"); numSize = ToNumber(rawSize)
         // (a Symbol/BigInt size throws a TypeError); NaN throws; intSize < 0 is a
         // RangeError. ToNumber runs before `has`/`keys` are read.
-        const size = try self.toNumberV(try self.getProperty(v, "size"));
+        const size = try self.toNumberV(try self.getProperty(roots.slot(0).*, "size"));
         if (std.math.isNan(size)) return self.throwError("TypeError", "Set operation expects first argument to have non-NaN 'size' property");
         if (@trunc(size) < 0) return self.throwError("RangeError", "Set operation expects first argument to have non-negative 'size' property"); // intSize = ToIntegerOrInfinity
-        if (v.asObj().is_set) return .{ .obj = v.asObj(), .has = Value.undef(), .keys = Value.undef(), .size = size, .is_set = true };
-        const has = try self.getProperty(v, "has");
+        const has = try self.getProperty(roots.slot(0).*, "has");
         if (!has.isCallable()) return self.throwErrorFmt("TypeError", "Set.prototype.{s} expects other.has to be callable", .{method});
-        const keys = try self.getProperty(v, "keys");
+        roots.slot(1).* = has;
+        const keys = try self.getProperty(roots.slot(0).*, "keys");
         if (!keys.isCallable()) return self.throwErrorFmt("TypeError", "Set.prototype.{s} expects other.keys to be callable", .{method});
-        return .{ .obj = v.asObj(), .has = has, .keys = keys, .size = size, .is_set = false };
+        roots.slot(2).* = keys;
+        const live_obj = roots.slot(0).*.asObj();
+        const live_has = roots.slot(1).*;
+        const live_keys = roots.slot(2).*;
+        const is_intrinsic_set = live_obj.is_set and !live_obj.is_weak and
+            live_has.isObject() and live_has.asObj().native == setProtoMethod("has", false) and
+            live_keys.isObject() and live_keys.asObj().native == setProtoMethod("values", false);
+        return .{ .obj = live_obj, .has = live_has, .keys = live_keys, .size = size, .is_set = is_intrinsic_set };
     }
 
     /// Lazily walk `rec`'s keys (GetIteratorDirect — `next` captured once),
@@ -18315,48 +18426,46 @@ pub const Interpreter = struct {
             var other_keys = TempValueList.init(self);
             other_keys.enter(self);
             defer other_keys.deinit(self);
+            var o_root: OperandFrame(1) = .{};
+            o_root.enter(self);
+            defer o_root.leave(self);
+            o_root.slot(0).* = Value.obj(o);
             try self.collectSetKeysInto(rec, &other_keys);
-            for (other_keys.list.items) |entry| if (setContains(o, entry) == want) return true;
+            for (other_keys.list.items) |entry| if (self.setContains(o_root.slot(0).*.asObj(), entry) == want) return true;
             return false;
         }
-        const iter = try self.callValueWithThis(rec.keys, &.{}, Value.obj(rec.obj));
-        const next_m = try self.getProperty(iter, "next");
+        var roots: OperandFrame(5) = .{};
+        roots.enter(self);
+        defer roots.leave(self);
+        roots.slot(0).* = Value.obj(o);
+        roots.slot(1).* = try self.callValueWithThis(rec.keys, &.{}, Value.obj(rec.obj));
+        if (!builtins.isRealObject(roots.slot(1).*)) return self.throwError("TypeError", "iterator.next() did not return an object");
+        roots.slot(2).* = try self.getProperty(roots.slot(1).*, "next");
         while (true) {
-            const r = try self.callValueWithThis(next_m, &.{}, iter);
-            if (!r.isObject()) return self.throwError("TypeError", "iterator.next() did not return an object");
-            if ((try self.getProperty(r, "done")).toBoolean()) return false;
-            const k = try self.getProperty(r, "value");
-            if (setContains(o, k) == want) {
-                try self.iteratorClose(iter);
+            roots.slot(3).* = try self.callValueWithThis(roots.slot(2).*, &.{}, roots.slot(1).*);
+            if (!builtins.isRealObject(roots.slot(3).*)) return self.throwError("TypeError", "iterator.next() did not return an object");
+            if ((try self.getProperty(roots.slot(3).*, "done")).toBoolean()) return false;
+            roots.slot(4).* = try self.getProperty(roots.slot(3).*, "value");
+            if (self.setContains(roots.slot(0).*.asObj(), roots.slot(4).*) == want) {
+                try self.iteratorClose(roots.slot(1).*);
                 return true;
             }
         }
     }
 
-    /// SetDataHas: whether the native Set `o` contains `elem` (SameValueZero) —
-    /// used by the set operations when they iterate the *other* operand.
-    fn setContains(o: *value.Object, elem: Value) bool {
+    /// SetDataHas: whether the native Set `o` contains `elem` (SameValueZero)
+    /// using the indexed hash table for O(1) lookup.
+    fn setContains(self: *Interpreter, o: *value.Object, elem: Value) bool {
+        const key = canonicalCollectionKey(elem);
         const elements_locked_11 = o.lockElements();
         defer o.unlockElements(elements_locked_11);
-        for (o.elementsItems()) |e| {
-            const entry = liveSetEntry(e) orelse continue;
-            if (value.sameValueZero(entry, elem)) return true;
-        }
-        return false;
+        return setFindPos(o, key, self.arena) != null;
     }
 
-    /// Whether the set-like contains `elem` (a native Set scans its elements; a
-    /// set-like calls its `has`).
+    /// Whether the set-like contains `elem` (a native Set uses O(1) `setFindPos`;
+    /// a custom set-like calls its `has`).
     fn recordHas(self: *Interpreter, rec: SetRecord, elem: Value) EvalError!bool {
-        if (rec.is_set) {
-            const elements_locked_12 = rec.obj.lockElements();
-            defer rec.obj.unlockElements(elements_locked_12);
-            for (rec.obj.elementsItems()) |e| {
-                const entry = liveSetEntry(e) orelse continue;
-                if (value.sameValueZero(entry, elem)) return true;
-            }
-            return false;
-        }
+        if (rec.is_set) return self.setContains(rec.obj, elem);
         return (try self.callValueWithThis(rec.has, &.{elem}, Value.obj(rec.obj))).toBoolean();
     }
 
@@ -18393,15 +18502,19 @@ pub const Interpreter = struct {
         if (rec.is_set) {
             return self.collectLiveSetEntriesInto(rec.obj, out);
         }
-        const iter = try self.callValueWithThis(rec.keys, &.{}, Value.obj(rec.obj));
+        var roots: OperandFrame(3) = .{};
+        roots.enter(self);
+        defer roots.leave(self);
+        roots.slot(0).* = try self.callValueWithThis(rec.keys, &.{}, Value.obj(rec.obj));
+        if (!builtins.isRealObject(roots.slot(0).*)) return self.throwError("TypeError", "iterator.next() did not return an object");
         // GetIteratorDirect: capture `next` ONCE, then call it each step (the
         // spec does not re-read the `next` property on every iteration).
-        const next_method = try self.getProperty(iter, "next");
+        roots.slot(1).* = try self.getProperty(roots.slot(0).*, "next");
         while (true) {
-            const r = try self.callValueWithThis(next_method, &.{}, iter);
-            if (!r.isObject()) return self.throwError("TypeError", "iterator.next() did not return an object");
-            if ((try self.getProperty(r, "done")).toBoolean()) break;
-            try out.append(try self.getProperty(r, "value"));
+            roots.slot(2).* = try self.callValueWithThis(roots.slot(1).*, &.{}, roots.slot(0).*);
+            if (!builtins.isRealObject(roots.slot(2).*)) return self.throwError("TypeError", "iterator.next() did not return an object");
+            if ((try self.getProperty(roots.slot(2).*, "done")).toBoolean()) break;
+            try out.append(try self.getProperty(roots.slot(2).*, "value"));
         }
     }
 
@@ -22634,14 +22747,18 @@ pub const Interpreter = struct {
             const element_root = try self.pushTempRoot(element);
             defer self.restoreTempRoots(element_root);
             const live_receiver = self.tempRoot(roots, receiver).asObj();
-            if (live_receiver.is_array) {
+            if (live_receiver.is_array and !live_receiver.is_arguments) {
                 if (arrayElemNonConfigurable(live_receiver, last)) return self.throwError("TypeError", "Unable to delete property.");
-                if (!arrayLenWritable(live_receiver)) return self.throwError("TypeError", "Array length is not writable");
-                try live_receiver.truncateDenseElementsAndSetLength(self.arena, last);
+                if (live_receiver.getAccessor(idx) != null or live_receiver.getOwn(idx) != null) {
+                    if (!try self.deleteOwn(live_receiver, idx)) return self.throwError("TypeError", "Unable to delete property.");
+                }
+                const live_after_del = self.tempRoot(roots, receiver).asObj();
+                if (!arrayLenWritable(live_after_del)) return self.throwError("TypeError", "Array length is not writable");
+                try live_after_del.truncateDenseElementsAndSetLength(self.arena, last);
                 return self.tempRoot(element_root, element);
             }
             if (!try self.deleteOwn(self.tempRoot(roots, receiver).asObj(), idx)) return self.throwError("TypeError", "Unable to delete property.");
-            try self.setMember(self.tempRoot(roots, receiver), "length", Value.num(@floatFromInt(last)));
+            try self.arraySetLengthThrowing(self.tempRoot(roots, receiver).asObj(), last);
             return self.tempRoot(element_root, element);
         }
         if (eq(name, "shift")) {
@@ -22899,7 +23016,7 @@ pub const Interpreter = struct {
                 k += 1;
             }
             if (!arrayResultIsPlainDense(self.tempRoot(result_root, result)))
-                try self.setMember(self.tempRoot(result_root, result), "length", Value.num(@floatFromInt(k)));
+                try self.arraySetLengthThrowing(self.tempRoot(result_root, result).asObj(), k);
             return self.tempRoot(result_root, result);
         }
         if (eq(name, "concat")) {
@@ -22914,7 +23031,7 @@ pub const Interpreter = struct {
             // Set the result length (so trailing holes are reflected) when the
             // species result isn't a plain dense array that already tracks it.
             if (!arrayResultIsPlainDense(self.tempRoot(result_root, result)))
-                try self.setMember(self.tempRoot(result_root, result), "length", Value.num(@floatFromInt(n)));
+                try self.arraySetLengthThrowing(self.tempRoot(result_root, result).asObj(), n);
             return self.tempRoot(result_root, result);
         }
         if (eq(name, "reverse")) {
@@ -22922,7 +23039,7 @@ pub const Interpreter = struct {
             // Dense fast path: a plain array with no holes, no accessors, and no
             // sparse tail is a contiguous value slice — swap in place.
             const dense_receiver = self.tempRoot(roots, receiver).asObj();
-            if (dense_receiver.is_array and dense_receiver.accessorsMap() == null and dense_receiver.attrsMap() == null and dense_receiver.reversePackedDenseElements()) {
+            if (dense_receiver.is_array and !dense_receiver.is_arguments and dense_receiver.accessorsMap() == null and dense_receiver.attrsMap() == null and dense_receiver.reversePackedDenseElements()) {
                 return self.tempRoot(roots, receiver);
             }
             // Generic Array.prototype.reverse: Get/Set/HasProperty/Delete keyed by
@@ -23428,6 +23545,7 @@ pub const Interpreter = struct {
             }
             const sorted_receiver = self.tempRoot(roots, receiver).asObj();
             const dense_plain_array = sorted_receiver.is_array and
+                !sorted_receiver.is_arguments and
                 sorted_receiver.accessorsMap() == null and
                 sorted_receiver.attrsMap() == null and
                 sorted_receiver.proxyHandler() == null and
@@ -23625,8 +23743,7 @@ pub const Interpreter = struct {
         defer self.restoreTempRoots(roots);
         const live_source = self.tempRoot(roots + 1, source).asObj();
         const len: usize = if (live_source.is_array) live_source.arrayLength() else blk: {
-            const lv = try self.toPrimitive(try self.getProperty(self.tempRoot(roots + 1, source), "length"), .number);
-            break :blk toLen(lv.toNumber());
+            break :blk toLen(try self.toNumberV(try self.getProperty(self.tempRoot(roots + 1, source), "length")));
         };
         return self.flattenIntoLen(self.tempRoot(roots, dst), self.tempRoot(roots + 1, source).asObj(), len, depth, start);
     }
@@ -28507,18 +28624,14 @@ pub fn objectToStringTagKey(self: *Interpreter) ?[]const u8 {
     return symbolToStringTagKey(self);
 }
 
-/// `Error.isError(v)` — true iff `v` is an object with [[ErrorData]], looking
-/// through a Proxy to its target (and false for a revoked proxy).
+/// `Error.isError(v)` — true iff `v` is an object with own [[ErrorData]]
+/// (does NOT unwrap Proxies per TC39 Error.isError specification).
 fn errorIsErrorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = ctx;
     _ = this;
     const v = if (args.len > 0) args[0] else Value.undef();
-    if (!v.isObject()) return Value.boolVal(false);
-    var o = v.asObj();
-    while (o.proxyHandler() != null) {
-        if (o.proxyTarget()) |t| o = t else break;
-    }
-    return Value.boolVal(o.behavior.is_error);
+    if (!builtins.isRealObject(v)) return Value.boolVal(false);
+    return Value.boolVal(v.asObj().behavior.is_error);
 }
 
 /// `Error.prototype.toString`: `"name: message"`, or just one when the other is
@@ -28877,8 +28990,13 @@ fn reflectGetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const target = if (args.len > 0) args[0] else Value.undef();
     if (!builtins.isRealObject(target)) return self.throwError("TypeError", "Reflect.get requires the first argument be an object");
-    const receiver = if (args.len > 2) args[2] else target;
-    return self.getPropertyWithReceiver(target, try self.keyOf(if (args.len > 1) args[1] else Value.undef()), receiver);
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = target;
+    roots.slot(1).* = if (args.len > 2) args[2] else target;
+    const key = try self.keyOf(if (args.len > 1) args[1] else Value.undef());
+    return self.getPropertyWithReceiver(roots.slot(0).*, key, roots.slot(1).*);
 }
 
 fn reflectSetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -28886,11 +29004,17 @@ fn reflectSetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const target = if (args.len > 0) args[0] else Value.undef();
     if (!builtins.isRealObject(target)) return self.throwError("TypeError", "Reflect.set requires the first argument be an object");
-    // A module namespace's [[Set]] returns false (Reflect.set reports it without
-    // throwing, unlike a strict assignment).
-    if (target.isObject() and isModuleNs(target.asObj())) return Value.boolVal(false);
-    const receiver = if (args.len > 3) args[3] else target;
-    return Value.boolVal(try self.setMemberResult(target, try self.keyOf(if (args.len > 1) args[1] else Value.undef()), if (args.len > 2) args[2] else Value.undef(), receiver));
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = target;
+    roots.slot(1).* = if (args.len > 2) args[2] else Value.undef();
+    roots.slot(2).* = if (args.len > 3) args[3] else target;
+    // ECMA-262 28.1.12: ToPropertyKey runs BEFORE target.[[Set]] (including
+    // ModuleNamespace exotic [[Set]]).
+    const key = try self.keyOf(if (args.len > 1) args[1] else Value.undef());
+    if (isModuleNs(roots.slot(0).*.asObj())) return Value.boolVal(false);
+    return Value.boolVal(try self.setMemberResult(roots.slot(0).*, key, roots.slot(1).*, roots.slot(2).*));
 }
 
 fn reflectHasFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -28898,7 +29022,11 @@ fn reflectHasFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const target = if (args.len > 0) args[0] else Value.undef();
     if (!builtins.isRealObject(target)) return self.throwError("TypeError", "Reflect.has requires the first argument be an object");
-    return Value.boolVal(try self.inOperator(if (args.len > 1) args[1] else Value.undef(), target));
+    var root: OperandFrame(1) = .{};
+    root.enter(self);
+    defer root.leave(self);
+    root.slot(0).* = target;
+    return Value.boolVal(try self.inOperator(if (args.len > 1) args[1] else Value.undef(), root.slot(0).*));
 }
 
 fn reflectDeleteFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -28906,7 +29034,12 @@ fn reflectDeleteFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const target = if (args.len > 0) args[0] else Value.undef();
     if (!builtins.isRealObject(target)) return self.throwError("TypeError", "Reflect.deleteProperty requires the first argument be an object");
-    return Value.boolVal(try self.deleteOwn(target.asObj(), try self.keyOf(if (args.len > 1) args[1] else Value.undef())));
+    var root: OperandFrame(1) = .{};
+    root.enter(self);
+    defer root.leave(self);
+    root.slot(0).* = target;
+    const key = try self.keyOf(if (args.len > 1) args[1] else Value.undef());
+    return Value.boolVal(try self.deleteOwn(root.slot(0).*.asObj(), key));
 }
 
 fn reflectOwnKeysFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -28919,9 +29052,15 @@ fn reflectOwnKeysFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
     var keys_snapshot = try self.objectOwnKeysList(target.asObj());
     defer keys_snapshot.deinit();
     const keys = keys_snapshot.items;
-    const arr = try self.newArray();
-    for (keys) |k| try arr.asObj().appendElement(self.arena, try self.keyToValue(k));
-    return arr;
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = try self.newArray();
+    for (keys) |k| {
+        roots.slot(1).* = try self.keyToValue(k);
+        try roots.slot(0).*.asObj().appendElement(self.arena, roots.slot(1).*);
+    }
+    return roots.slot(0).*;
 }
 
 fn reflectGetProtoFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -28930,7 +29069,7 @@ fn reflectGetProtoFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     const target = if (args.len > 0) args[0] else Value.undef();
     if (!builtins.isRealObject(target)) return self.throwError("TypeError", "Reflect.getPrototypeOf requires the first argument be an object");
     if (target.asObj().proxyHandler() != null or target.asObj().proxy_revoked) return self.proxyGetProto(target.asObj());
-    return if (target.asObj().proto) |p| Value.obj(p) else Value.nul();
+    return if (self.effectiveProto(target.asObj())) |p| Value.obj(p) else Value.nul();
 }
 
 /// CreateListFromArrayLike: a non-Array argumentsList is still read via its
@@ -28944,7 +29083,7 @@ fn createListFromArrayLikeInto(self: *Interpreter, buf: *Interpreter.RootedArgBu
     var v_roots = OperandRoots{ .values = &v_slot, .previous = self.gc_operand_roots };
     self.gc_operand_roots = &v_roots;
     defer self.gc_operand_roots = v_roots.previous;
-    const len = toLen((try self.toPrimitive(try self.getProperty(v_slot[0], "length"), .number)).toNumber());
+    const len = toLen(try self.toNumberV(try self.getProperty(v_slot[0], "length")));
     if (len > (1 << 22)) return self.throwError("RangeError", "arguments list is too large");
     if (len == 0) return &.{};
     if (v_slot[0].asObj().is_array) {

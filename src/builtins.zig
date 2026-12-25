@@ -1767,22 +1767,22 @@ pub fn objectGetPrototypeOf(ctx: *anyopaque, this: Value, args: []const Value) H
 pub fn objectCreate(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
     _ = this;
     const self = interp(ctx);
+    const proto_arg = arg(args, 0);
+    const props_arg = arg(args, 1);
+    if (!proto_arg.isNull() and !isRealObject(proto_arg))
+        return self.throwError("TypeError", "Object prototype may only be an Object or null.");
+    const roots = try self.pushTempRootSlice(&.{ proto_arg, props_arg, Value.undef() });
+    defer self.restoreTempRoots(roots);
     const object = try self.newObject();
-    const object_root = try self.pushTempRoot(object);
-    defer self.restoreTempRoots(object_root);
-    var obj = object.asObj();
-    switch (arg(args, 0).kind()) {
-        .object => obj.setPrototypeStateAtomic(arg(args, 0).asObj()),
-        .null => obj.setPrototypeStateAtomic(null),
-        else => return self.throwError("TypeError", "Object prototype may only be an Object or null."),
-    }
+    self.setTempRoot(roots + 2, object);
+    const live_proto = self.tempRoot(roots, proto_arg);
+    self.tempRoot(roots + 2, object).asObj().setPrototypeStateAtomic(if (live_proto.isObject()) live_proto.asObj() else null);
     // The optional second argument is a Properties object processed exactly like
     // `Object.defineProperties` (skipped only when undefined).
-    if (!arg(args, 1).isUndefined()) {
-        try applyProperties(self, obj, arg(args, 1));
-        obj = self.tempRoot(object_root, object).asObj();
+    if (!self.tempRoot(roots + 1, props_arg).isUndefined()) {
+        try applyProperties(self, self.tempRoot(roots + 2, object).asObj(), self.tempRoot(roots + 1, props_arg));
     }
-    return Value.obj(obj);
+    return self.tempRoot(roots + 2, object);
 }
 
 pub fn objectDefineProperty(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
@@ -2564,8 +2564,17 @@ fn lockKeys(self: *Interpreter, o: *value.Object, freeze: bool) HostError!void {
     }
     // Dense element indices live in `elements` (not the shape), so they aren't
     // in `ownKeys` — lock each present one, plus Array `length` below.
+    // For mapped `arguments`, freezing must snapshot live parameter values and
+    // sever the parameter mapping so later parameter writes cannot mutate the
+    // frozen property.
     var i: usize = 0;
     while (i < o.elementsLen()) : (i += 1) {
+        if (freeze and o.is_arguments) {
+            if (interpreter.argMapGet(o, i)) |bv| {
+                _ = o.setElementAt(i, bv);
+                interpreter.argMapSever(o, i);
+            }
+        }
         if (!o.denseElementPresent(i)) continue;
         var kb: [24]u8 = undefined;
         const k = std.fmt.bufPrint(&kb, "{d}", .{i}) catch unreachable;
@@ -2682,11 +2691,13 @@ pub fn objectSetPrototypeOf(ctx: *anyopaque, this: Value, args: []const Value) H
     const p = arg(args, 1);
     if (!p.isNull() and !isRealObject(p))
         return self.throwError("TypeError", "Object prototype may only be an Object or null.");
-    if (!o.isObject()) return o; // a primitive `this` has no own [[Prototype]] to set
+    if (!isRealObject(o)) return o; // a primitive (including Symbol/BigInt) has no own [[Prototype]] to set
+    const o_root = try self.pushTempRoot(o);
+    defer self.restoreTempRoots(o_root);
     const new_proto: ?*value.Object = if (p.isObject()) p.asObj() else null;
-    if (!try self.setPrototypeOfObject(o.asObj(), new_proto))
+    if (!try self.setPrototypeOfObject(self.tempRoot(o_root, o).asObj(), new_proto))
         return self.throwError("TypeError", "Attempted to assign to readonly property.");
-    return o;
+    return self.tempRoot(o_root, o);
 }
 
 pub fn objectGetOwnPropertySymbols(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
