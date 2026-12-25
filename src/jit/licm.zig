@@ -80,6 +80,10 @@ pub const AffineStrengthReduction = struct {
     delta_per_iter: i64,
     /// Preheader initial accumulator value (`init_const * stride`) when IV starts at a constant.
     init_mul_const: ?i64 = null,
+    /// True when `base_node` is not statically proven to be an exact safe integer;
+    /// codegen must emit a preheader safe-integer range guard on `base_node` before
+    /// using the additive recurrence so IEEE-754 rounding (`1e16 + 1`) is preserved.
+    requires_safe_int_base_guard: bool = false,
 };
 
 pub const Stats = struct {
@@ -189,6 +193,8 @@ pub const LicmPlan = struct {
                 .invariant_length_guard => {
                     if (!isLengthPropertyRead(node, chunk))
                         return error.HoistedAcrossEffectBarrier;
+                    if (plan.blocks[h.target_preheader].successor_count != 1)
+                        return error.PreheaderNotDominatingOrigin;
                     if (!h.guards.clean_prototype or !h.guards.no_detach_or_resize)
                         return error.HoistedAcrossEffectBarrier;
                     if (loopHasEffectBarrier(plan, chunk, &rep, &bce, loop, node.lhs))
@@ -254,8 +260,10 @@ pub const LicmPlan = struct {
             const stride_val = constantSafeInt(nodes, stride_id) orelse return error.InvalidStrengthReduction;
             if (stride_val != sr.stride) return error.InvalidStrengthReduction;
 
+            if (sr.stride < 0 and ivMayHitZero(iv)) return error.InvalidStrengthReduction;
+
             if (sr.target_node == sr.mul_node) {
-                if (sr.base_node != optimizer.ValueNode.none or sr.negated_mul)
+                if (sr.base_node != optimizer.ValueNode.none or sr.negated_mul or sr.requires_safe_int_base_guard)
                     return error.InvalidStrengthReduction;
             } else {
                 const target = nodes[sr.target_node];
@@ -264,6 +272,9 @@ pub const LicmPlan = struct {
                 if (sr.base_node == optimizer.ValueNode.none or sr.base_node >= nodes.len)
                     return error.InvalidStrengthReduction;
                 if (!isAvailableAtBlock(plan, &cfg, nodes, effective_block, loop, sr.base_node, sr.target_preheader))
+                    return error.InvalidStrengthReduction;
+                const base_is_safe_int = rep.entryAt(sr.base_node).fact == .int_range;
+                if (!base_is_safe_int and !sr.requires_safe_int_base_guard)
                     return error.InvalidStrengthReduction;
                 const t_lhs = resolveSinglePredChain(&plan.graph, target.lhs);
                 const t_rhs = resolveSinglePredChain(&plan.graph, target.rhs);
@@ -820,14 +831,23 @@ fn loopHasEffectBarrier(
     return false;
 }
 
+fn ivMayHitZero(iv: bounds_check.InductionVar) bool {
+    if (iv.init_kind != .constant_int) return true;
+    if (iv.init_const == 0) return true;
+    if (iv.init_const < 0 and iv.step > 0) return true;
+    if (iv.init_const > 0 and iv.step < 0) return true;
+    return false;
+}
+
 fn blockHasEarlierEffect(
     plan: *const optimizer.Plan,
     chunk: *const bc.Chunk,
     target_node: optimizer.ValueNode,
+    cur_block: u32,
 ) bool {
     for (plan.graph.nodes) |earlier| {
-        if (earlier.id >= target_node.id) break;
-        if (earlier.block != target_node.block) continue;
+        if (cur_block == target_node.block and earlier.id >= target_node.id) break;
+        if (earlier.block != cur_block) continue;
         if (!earlier.may_have_effect) continue;
         if (isLengthPropertyRead(earlier, chunk) and earlier.lhs == target_node.lhs) continue;
         return true;
@@ -965,9 +985,10 @@ pub fn analyze(plan: *const optimizer.Plan, chunk: *const bc.Chunk, allocator: s
                     isNodeProvenPureBinary(&rep, &bce, plan, node))
                     .pure_op
                 else if (isLengthPropertyRead(node, chunk) and
+                    plan.blocks[loop.preheader].successor_count == 1 and
                     !loopHasEffectBarrier(plan, chunk, &rep, &bce, loop, node.lhs) and
                     blockDominatesAllLoopExits(&cfg, plan, loop, cur_block) and
-                    !blockHasEarlierEffect(plan, chunk, node))
+                    !blockHasEarlierEffect(plan, chunk, node, cur_block))
                     .invariant_length_guard
                 else
                     continue;
@@ -1038,6 +1059,9 @@ pub fn analyze(plan: *const optimizer.Plan, chunk: *const bc.Chunk, allocator: s
             const stride_id = if (lhs_is_iv) mul_rhs else mul_lhs;
             const stride = constantSafeInt(nodes, stride_id) orelse continue;
             if (stride == 0 or stride > max_strength_reduction_stride or stride < -max_strength_reduction_stride) continue;
+            // Reject negative stride whenever `iv` can reach `0`, because `0 * negative_stride`
+            // produces `-0.0` in IEEE-754 whereas an integer-stepped recurrence loses `-0.0`.
+            if (stride < 0 and ivMayHitZero(iv)) continue;
 
             const raw_delta = std.math.mul(i64, @as(i64, iv.step), stride) catch continue;
             if (raw_delta > max_safe_int or raw_delta < -max_safe_int) continue;
@@ -1077,6 +1101,7 @@ pub fn analyze(plan: *const optimizer.Plan, chunk: *const bc.Chunk, allocator: s
                 if (base_id == optimizer.ValueNode.none) continue;
 
                 const delta = if (negated_mul) -raw_delta else raw_delta;
+                const base_is_safe_int = rep.entryAt(base_id).fact == .int_range;
                 try reductions.append(allocator, .{
                     .target_node = use_id,
                     .mul_node = mul_id,
@@ -1089,6 +1114,7 @@ pub fn analyze(plan: *const optimizer.Plan, chunk: *const bc.Chunk, allocator: s
                     .stride = stride,
                     .delta_per_iter = delta,
                     .init_mul_const = init_mul_const,
+                    .requires_safe_int_base_guard = !base_is_safe_int,
                 });
                 stats.affine_strength_reductions += 1;
                 fused_any = true;

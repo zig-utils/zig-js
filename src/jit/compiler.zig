@@ -502,12 +502,15 @@ fn mergeState(existing: *State, incoming: State, widen_ranges: bool, thresholds:
     return changed;
 }
 
-fn arithmeticIntegerFact(op: bc.Op, lhs: IntegerFact, rhs: IntegerFact) IntegerFact {
-    if (lhs == .unknown or rhs == .unknown) return .unknown;
+fn arithmeticIntegerFact(op: bc.Op, lhs: StackValue, rhs: StackValue, range: IntegerRange) IntegerFact {
+    // Only propagate integer facts when the result has a proven finite safe-integer
+    // range; otherwise IEEE-754 overflow can yield +/-Infinity or NaN.
+    if (!range.isKnown() or !lhs.range.isKnown() or !rhs.range.isKnown()) return .unknown;
+    if (lhs.integer == .unknown or rhs.integer == .unknown) return .unknown;
     return switch (op) {
-        .add, .mul => if (lhs == .signed or rhs == .signed) .signed else .nonnegative,
-        .sub => .signed,
-        .mod => if (rhs != .positive) .unknown else if (lhs == .signed) .signed else .nonnegative,
+        .add, .mul => if (range.min > 0) .positive else if (range.min >= 0) .nonnegative else .signed,
+        .sub => if (range.min > 0) .positive else if (range.min >= 0) .nonnegative else .signed,
+        .mod => if (rhs.range.min <= 0) .unknown else if (range.min >= 0) .nonnegative else .signed,
         .div => .unknown,
         else => unreachable,
     };
@@ -519,19 +522,18 @@ fn boundedIntegerRange(min: i128, max: i128) IntegerRange {
 }
 
 fn arithmeticIntegerRange(op: bc.Op, lhs: StackValue, rhs: StackValue) IntegerRange {
-    if (op == .mod and rhs.range.isKnown() and rhs.range.min > 0) {
-        const remainder_bound = rhs.range.max - 1;
-        if (lhs.integer == .nonnegative or lhs.integer == .positive) {
-            const upper = if (lhs.range.isKnown()) @min(lhs.range.max, remainder_bound) else remainder_bound;
-            return .{ .min = 0, .max = upper };
-        }
-        if (lhs.integer == .signed) {
-            const lower = if (lhs.range.isKnown()) @max(lhs.range.min, -remainder_bound) else -remainder_bound;
-            const upper = if (lhs.range.isKnown()) @min(lhs.range.max, remainder_bound) else remainder_bound;
-            return .{ .min = lower, .max = upper };
-        }
-    }
     if (!lhs.range.isKnown() or !rhs.range.isKnown()) return .unknown;
+    if (op == .mod) {
+        if (rhs.range.min <= 0) return .unknown;
+        const remainder_bound = rhs.range.max - 1;
+        if (lhs.range.min >= 0) {
+            return .{ .min = 0, .max = @min(lhs.range.max, remainder_bound) };
+        }
+        return .{
+            .min = @max(lhs.range.min, -remainder_bound),
+            .max = @min(lhs.range.max, remainder_bound),
+        };
+    }
     const lhs_min: i128 = lhs.range.min;
     const lhs_max: i128 = lhs.range.max;
     const rhs_min: i128 = rhs.range.min;
@@ -603,7 +605,10 @@ fn refineEqual(state: *State, lhs: RangeOperand, rhs: RangeOperand) void {
 }
 
 fn refineComparison(state: *State, condition: Condition, truth: bool) void {
+    // Both operands must have proven finite integer ranges; an unbounded operand
+    // may be NaN, where `!(n < NaN)` does NOT imply `n >= rhs`.
     if (condition.lhs.integer == .unknown or condition.rhs.integer == .unknown) return;
+    if (!condition.lhs.range.isKnown() or !condition.rhs.range.isKnown()) return;
     switch (condition.op) {
         .lt => if (truth) refineOrdered(state, condition.lhs, condition.rhs, false) else refineOrdered(state, condition.rhs, condition.lhs, true),
         .le => if (truth) refineOrdered(state, condition.lhs, condition.rhs, true) else refineOrdered(state, condition.rhs, condition.lhs, false),
@@ -736,10 +741,11 @@ pub fn analyzeNumeric(chunk: *const Chunk, integer_parameters: bool, allocator: 
                 const rhs = try state.pop();
                 const lhs = try state.pop();
                 if (rhs.kind != .number or lhs.kind != .number) return error.UnsupportedChunk;
+                const range = arithmeticIntegerRange(inst.op, lhs, rhs);
                 try state.push(.{
                     .kind = .number,
-                    .integer = arithmeticIntegerFact(inst.op, lhs.integer, rhs.integer),
-                    .range = arithmeticIntegerRange(inst.op, lhs, rhs),
+                    .integer = arithmeticIntegerFact(inst.op, lhs, rhs, range),
+                    .range = range,
                 });
             },
             .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict => {

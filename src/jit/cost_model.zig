@@ -576,7 +576,9 @@ pub fn analyze(
         ) void {
             var cur = start_b;
             while (cur < p.blocks.len and !is_placed[cur]) {
-                if (!allow_cold and colds[cur]) break;
+                // Entry block 0 must always be placed at `layout_order[0]` even
+                // when it terminates in `throw_op` (which marks `colds[0]`).
+                if (cur != 0 and !allow_cold and colds[cur]) break;
                 is_placed[cur] = true;
                 order[cursor.*] = cur;
                 pos_map[cur] = @intCast(cursor.*);

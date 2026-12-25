@@ -1276,8 +1276,9 @@ pub fn allocate(
             if (iv_idx == RegAllocPlan.no_interval) continue;
             const iv = intervals[iv_idx];
             const sra_alloc: ?optimizer.ValueId = if (sra) |sp| blk: {
+                const orig_id = escape_analysis.originAlloc(plan.graph.nodes, val_id) orelse val_id;
                 for (sp.eliminated_allocs) |ea| {
-                    if (ea.alloc_id == val_id) break :blk ea.alloc_id;
+                    if (ea.alloc_id == orig_id) break :blk ea.alloc_id;
                 }
                 break :blk null;
             } else null;

@@ -2502,7 +2502,16 @@ fn foldFactComparison(kind: ValueKind, norm_lhs: ValueId, norm_rhs: ValueId, fl:
     }
 
     // 2. Reflexive same-operand comparisons when proven non-NaN.
+    // Note: `undefined` equals itself (`==`/`===`), but relational comparisons
+    // convert `undefined` via ToNumber to `NaN` so `<`/`<=`/`>`/`>=` are false!
     if (norm_lhs == norm_rhs and fl.isNonNaN()) {
+        if (fl == .undefined_val) {
+            return switch (kind) {
+                .eq, .eq_strict => foldBoolResult(true),
+                .neq, .neq_strict, .lt, .le, .gt, .ge => foldBoolResult(false),
+                else => null,
+            };
+        }
         return switch (kind) {
             .eq, .eq_strict, .le, .ge => foldBoolResult(true),
             .neq, .neq_strict, .lt, .gt => foldBoolResult(false),

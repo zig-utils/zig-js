@@ -178,7 +178,8 @@ pub const ScalarReplacementPlan = struct {
             is_elim[ea.alloc_id] = true;
         }
 
-        // 2. Verify no eliminated allocation ever touches `__proto__` or mutates outside `alloc_block`.
+        // 2. Verify no eliminated allocation ever touches `__proto__`, mutates outside
+        //    `alloc_block`, or is referenced in `rhs`/`third` of a surviving (non-eliminated) node.
         for (nodes) |node| {
             switch (node.kind) {
                 .init_prop, .set_prop, .get_prop => {
@@ -199,6 +200,20 @@ pub const ScalarReplacementPlan = struct {
                     }
                 },
                 else => {},
+            }
+            if (node.kind == .block_argument) continue;
+            // Any reference to an eliminated allocation in `rhs` or `third` is ONLY
+            // sound when stored into a container that is ALSO eliminated!
+            for ([_]optimizer.ValueId{ node.rhs, node.third }) |op_id| {
+                if (op_id == optimizer.ValueNode.none or op_id >= n_nodes) continue;
+                const op_cid = canon[op_id];
+                if (op_cid >= n_nodes or !is_elim[op_cid]) continue;
+                const stored_into_elim_container = switch (node.kind) {
+                    .init_prop, .set_prop, .array_append => op_id == node.rhs and node.lhs < n_nodes and canon[node.lhs] < n_nodes and is_elim[canon[node.lhs]],
+                    .set_index => op_id == node.third and node.lhs < n_nodes and canon[node.lhs] < n_nodes and is_elim[canon[node.lhs]],
+                    else => false,
+                };
+                if (!stored_into_elim_container) return error.EscapingAllocationEliminated;
             }
         }
 
@@ -465,7 +480,7 @@ fn constantArrayIndex(nodes: []const optimizer.ValueNode, id: optimizer.ValueId)
     const v = RuntimeValue.fromRawBits(node.immediate);
     if (v.kind() != .number) return null;
     const f = v.asNum();
-    if (!std.math.isFinite(f) or @trunc(f) != f or f < 0 or f > @as(f64, @floatFromInt(std.math.maxInt(u32))))
+    if (!std.math.isFinite(f) or @trunc(f) != f or f < 0 or f >= @as(f64, @floatFromInt(std.math.maxInt(u32))))
         return null;
     return @intFromFloat(f);
 }
@@ -659,6 +674,24 @@ pub fn analyze(
     var mat_fields: std.ArrayListUnmanaged(MaterializedField) = .empty;
     errdefer mat_fields.deinit(allocator);
 
+    // Track per-allocation candidate eligibility across a fixpoint so that if
+    // container `outer` is disqualified (e.g. missing property, OOB index, etc.),
+    // any nested `inner` stored into `outer` via `rhs`/`third` is also disqualified.
+    const cand_active = try allocator.alloc(bool, n_nodes);
+    defer allocator.free(cand_active);
+    @memset(cand_active, false);
+    for (escape_plan.descriptors) |desc| {
+        if (!desc.scalar_replaceable or desc.escape == .global_escape) continue;
+        if (desc.kind != .object and desc.kind != .array) continue;
+        if (desc.alloc_id >= n_nodes or nodes[desc.alloc_id].block >= n_blocks) continue;
+        cand_active[desc.alloc_id] = true;
+    }
+
+    // Preliminary single-allocation qualification + container-use fixpoint.
+    const cand_indiv_ok = try allocator.alloc(bool, n_nodes);
+    defer allocator.free(cand_indiv_ok);
+    @memset(cand_indiv_ok, false);
+
     // Scratch buffers reused per candidate allocation so a disqualified candidate
     // cleanly rolls back with zero partial entries emitted.
     var live_fields: std.ArrayListUnmanaged(MaterializedField) = .empty;
@@ -670,18 +703,208 @@ pub fn analyze(
     var snap_fields: std.ArrayListUnmanaged(MaterializedField) = .empty;
     defer snap_fields.deinit(allocator);
 
+    // Phase A: Qualify each candidate individually (Pass 1/2/3 checks).
+    for (escape_plan.descriptors) |desc| {
+        if (!desc.scalar_replaceable or desc.escape == .global_escape) continue;
+        if (desc.kind != .object and desc.kind != .array) continue;
+        if (desc.alloc_id >= n_nodes) continue;
+        stats.candidates_considered += 1;
+        const alloc_id = desc.alloc_id;
+        const alloc_node = nodes[alloc_id];
+        if (alloc_node.block >= n_blocks) {
+            cand_active[alloc_id] = false;
+            continue;
+        }
+
+        live_fields.clearRetainingCapacity();
+        var disqualified = false;
+        var elem_count: u32 = 0;
+
+        for (nodes, 0..) |n, idx| {
+            const id: optimizer.ValueId = @intCast(idx);
+            if (n.block != alloc_node.block or id == alloc_id) continue;
+            if (n.lhs >= n_nodes or canon[n.lhs] != alloc_id) continue;
+            if (desc.kind == .object) {
+                switch (n.kind) {
+                    .init_prop => {
+                        if (isProtoName(chunk, n.immediate)) {
+                            disqualified = true;
+                            break;
+                        }
+                        try upsertField(&live_fields, allocator, @intCast(n.immediate), n.rhs);
+                    },
+                    .set_prop => {
+                        // `set_prop` on an uninitialized property must run `[[Set]]`
+                        // against `Object.prototype` (may trigger an inherited setter).
+                        if (isProtoName(chunk, n.immediate) or lookupField(live_fields.items, @intCast(n.immediate)) == null) {
+                            disqualified = true;
+                            break;
+                        }
+                        try upsertField(&live_fields, allocator, @intCast(n.immediate), n.rhs);
+                    },
+                    .get_prop => {
+                        if (isProtoName(chunk, n.immediate) or lookupField(live_fields.items, @intCast(n.immediate)) == null) {
+                            disqualified = true;
+                            break;
+                        }
+                    },
+                    .branch_predicate => {},
+                    else => {
+                        disqualified = true;
+                        break;
+                    },
+                }
+            } else {
+                switch (n.kind) {
+                    .array_append => {
+                        try upsertField(&live_fields, allocator, elem_count, n.rhs);
+                        elem_count += 1;
+                    },
+                    .set_index => {
+                        const k = constantArrayIndex(nodes, n.rhs) orelse {
+                            disqualified = true;
+                            break;
+                        };
+                        if (k >= elem_count) {
+                            disqualified = true;
+                            break;
+                        }
+                        try upsertField(&live_fields, allocator, k, n.third);
+                    },
+                    .get_index => {
+                        const k = constantArrayIndex(nodes, n.rhs) orelse {
+                            disqualified = true;
+                            break;
+                        };
+                        if (k >= elem_count or lookupField(live_fields.items, k) == null) {
+                            disqualified = true;
+                            break;
+                        }
+                    },
+                    .get_prop => {
+                        if (!isLengthName(chunk, n.immediate)) {
+                            disqualified = true;
+                            break;
+                        }
+                    },
+                    .branch_predicate => {},
+                    else => {
+                        disqualified = true;
+                        break;
+                    },
+                }
+            }
+        }
+
+        if (!disqualified) {
+            for (nodes, 0..) |n, idx| {
+                const id: optimizer.ValueId = @intCast(idx);
+                if (n.block == alloc_node.block or n.block >= n_blocks or n.kind == .block_argument) continue;
+                if (n.lhs >= n_nodes or canon[n.lhs] != alloc_id) continue;
+                if (!dom.dominates(alloc_node.block, n.block)) {
+                    disqualified = true;
+                    break;
+                }
+                if (desc.kind == .object) {
+                    if (n.kind == .get_prop) {
+                        const val = if (isProtoName(chunk, n.immediate)) null else lookupField(live_fields.items, @intCast(n.immediate));
+                        if (val == null or !valueAvailableAtNode(&dom, nodes, val.?, id)) {
+                            disqualified = true;
+                            break;
+                        }
+                    } else if (n.kind != .branch_predicate) {
+                        disqualified = true;
+                        break;
+                    }
+                } else {
+                    if (n.kind == .get_index) {
+                        const k = constantArrayIndex(nodes, n.rhs) orelse {
+                            disqualified = true;
+                            break;
+                        };
+                        const val = if (k < elem_count) lookupField(live_fields.items, k) else null;
+                        if (val == null or !valueAvailableAtNode(&dom, nodes, val.?, id)) {
+                            disqualified = true;
+                            break;
+                        }
+                    } else if (n.kind == .get_prop and isLengthName(chunk, n.immediate)) {
+                        // ok
+                    } else if (n.kind != .branch_predicate) {
+                        disqualified = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (!disqualified) {
+            for (graph.frame_states) |fs| {
+                const total = @as(usize, fs.local_count) + fs.stack_count;
+                const vals = graph.frame_state_values[fs.first_value .. fs.first_value + total];
+                var refs_alloc = false;
+                for (vals) |v| {
+                    if (v < n_nodes and canon[v] == alloc_id) {
+                        refs_alloc = true;
+                        break;
+                    }
+                }
+                if (!refs_alloc) continue;
+                if (fs.block >= n_blocks or !dom.dominates(alloc_node.block, fs.block)) {
+                    disqualified = true;
+                    break;
+                }
+                snap_fields.clearRetainingCapacity();
+                _ = try reconstructFieldsAtPoint(nodes, canon, alloc_id, fs.block, fs.origin, &snap_fields, allocator);
+                for (snap_fields.items) |sf| {
+                    if (!valueAvailableAtOrigin(&dom, nodes, sf.value, fs.block, fs.origin)) {
+                        disqualified = true;
+                        break;
+                    }
+                }
+                if (disqualified) break;
+            }
+        }
+
+        cand_active[alloc_id] = !disqualified;
+        cand_indiv_ok[alloc_id] = !disqualified;
+    }
+
+    // Phase B: Fixpoint disqualify any candidate referenced in `rhs`/`third` of
+    // a node whose target container is NOT also an active eliminated candidate.
+    var fp_changed = true;
+    while (fp_changed) {
+        fp_changed = false;
+        for (nodes) |n| {
+            if (n.kind == .block_argument) continue;
+            for ([_]optimizer.ValueId{ n.rhs, n.third }) |op_id| {
+                if (op_id == optimizer.ValueNode.none or op_id >= n_nodes) continue;
+                const op_cid = canon[op_id];
+                if (op_cid >= n_nodes or !cand_active[op_cid]) continue;
+                const stored_into_active_container = switch (n.kind) {
+                    .init_prop, .set_prop, .array_append => op_id == n.rhs and n.lhs < n_nodes and canon[n.lhs] < n_nodes and cand_active[canon[n.lhs]],
+                    .set_index => op_id == n.third and n.lhs < n_nodes and canon[n.lhs] < n_nodes and cand_active[canon[n.lhs]],
+                    else => false,
+                };
+                if (!stored_into_active_container) {
+                    cand_active[op_cid] = false;
+                    fp_changed = true;
+                }
+            }
+        }
+    }
+
+    // Phase C: Emit finalized SRA tables only for candidates surviving the fixpoint.
     for (escape_plan.descriptors) |desc| {
         if (!desc.scalar_replaceable or desc.escape == .global_escape) continue;
         if (desc.kind != .object and desc.kind != .array) continue;
         if (desc.alloc_id >= n_nodes) continue;
 
-        stats.candidates_considered += 1;
         const alloc_id = desc.alloc_id;
-        const alloc_node = nodes[alloc_id];
-        if (alloc_node.block >= n_blocks) {
+        if (!cand_active[alloc_id]) {
             stats.allocations_disqualified += 1;
             continue;
         }
+        const alloc_node = nodes[alloc_id];
 
         live_fields.clearRetainingCapacity();
         cand_ops.clearRetainingCapacity();
@@ -702,8 +925,16 @@ pub fn analyze(
 
             if (desc.kind == .object) {
                 switch (n.kind) {
-                    .init_prop, .set_prop => {
+                    .init_prop => {
                         if (isProtoName(chunk, n.immediate)) {
+                            disqualified = true;
+                            break;
+                        }
+                        try upsertField(&live_fields, allocator, @intCast(n.immediate), n.rhs);
+                        try cand_ops.append(allocator, id);
+                    },
+                    .set_prop => {
+                        if (isProtoName(chunk, n.immediate) or lookupField(live_fields.items, @intCast(n.immediate)) == null) {
                             disqualified = true;
                             break;
                         }

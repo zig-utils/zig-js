@@ -51,6 +51,8 @@ pub const RejectReason = enum(u8) {
     bytecode_budget_exceeded,
     callee_not_optimizable,
     target_below_share_threshold,
+    missing_frame_state,
+    not_a_constructor,
 };
 
 pub const CallKind = enum(u8) {
@@ -404,6 +406,14 @@ pub fn analyzeCallee(
             => {
                 calls_unknown = true;
             },
+            .interpreter_value => {
+                if (node.may_have_effect) writes_heap = true;
+                for ([_]optimizer.ValueId{ node.lhs, node.rhs, node.third }) |op_id| {
+                    if (op_id != optimizer.ValueNode.none and op_id < n_nodes) {
+                        param_escapes |= param_mask[op_id];
+                    }
+                }
+            },
             .block_argument, .argument, .frame_slot, .constant, .undefined, .null, .true, .false => {},
             else => {
                 // Any other consumer (binary/unary coercions, dynamic get_index, etc.)
@@ -414,6 +424,18 @@ pub fn analyzeCallee(
                     }
                 }
             },
+        }
+    }
+
+    // Scan raw bytecode for mutating opcodes not represented as distinct
+    // SSA write kinds (e.g. `delete_prop`, `delete_index`, `delete_name`,
+    // private field/name writes).
+    for (chunk.code.items) |inst| {
+        switch (inst.op) {
+            .delete_prop, .delete_index, .delete_name, .set_private_name, .init_private_field => {
+                writes_heap = true;
+            },
+            else => {},
         }
     }
 
@@ -584,9 +606,27 @@ const PlannerContext = struct {
             if (!isCallNodeKind(node.kind)) continue;
             self.stats.call_sites_inspected += 1;
 
-            const fs_idx = findCallFrameStateIndex(graph, node.block, node.origin) orelse 0;
             const blk_freq = if (node.block < cost.block_metrics.len) cost.block_metrics[node.block].frequency else 1.0;
             const site_freq = parent_frequency * blk_freq;
+
+            const fs_idx = findCallFrameStateIndex(graph, node.block, node.origin) orelse {
+                self.stats.sites_rejected += 1;
+                try self.decisions.append(self.allocator, .{
+                    .caller_id = caller_id,
+                    .parent_frame_index = parent_frame_index,
+                    .depth = depth,
+                    .call_node_id = node.id,
+                    .call_origin = node.origin,
+                    .call_block = node.block,
+                    .call_kind = supportedCallKind(node.kind) orelse .call,
+                    .frame_state_index = optimizer.Block.none,
+                    .site_frequency = site_freq,
+                    .targets = &.{},
+                    .has_polymorphic_fallback = false,
+                    .rejected = .missing_frame_state,
+                });
+                continue;
+            };
 
             const call_kind = supportedCallKind(node.kind) orelse {
                 self.stats.sites_rejected += 1;
@@ -723,6 +763,11 @@ const PlannerContext = struct {
                 }
                 if (prof.targets.len > 1 and share_pct < self.budget.min_polymorphic_share_pct) {
                     if (first_reject == null) first_reject = .target_below_share_threshold;
+                    skipped_any = true;
+                    continue;
+                }
+                if (call_kind == .construct and !target.is_constructor) {
+                    if (first_reject == null) first_reject = .not_a_constructor;
                     skipped_any = true;
                     continue;
                 }
@@ -868,7 +913,7 @@ const PlannerContext = struct {
                         if (!isCallNodeKind(cnode.kind)) continue;
                         self.stats.call_sites_inspected += 1;
                         self.stats.sites_rejected += 1;
-                        const cfs_idx = findCallFrameStateIndex(&child_plan.graph, cnode.block, cnode.origin) orelse 0;
+                        const cfs_idx = findCallFrameStateIndex(&child_plan.graph, cnode.block, cnode.origin) orelse optimizer.Block.none;
                         try self.decisions.append(self.allocator, .{
                             .caller_id = ch.target.callee_id,
                             .parent_frame_index = ch.frame_idx,
