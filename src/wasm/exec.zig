@@ -4140,18 +4140,32 @@ fn relaxedDotAddI32x4(left: u128, right: u128, addend: u128) u128 {
 }
 
 fn relaxedMulAdd(comptime width: u8, left: u128, right: u128, addend: u128, negate: bool) u128 {
+    // WebAssembly Relaxed SIMD permits either fused FMA (single rounding, used
+    // by AArch64 NEON FMLA/FMLS) or unfused mul+add/sub (double rounding, used
+    // by x86-64 SSE2 mulps/mulpd + addps/subps). Match the host native tier so
+    // differential checks remain bit-exact across interpreter, baseline, and
+    // optimizing tiers on every architecture.
+    const use_unfused = @import("builtin").cpu.arch == .x86_64;
     var result: u128 = 0;
     for (0..128 / width) |lane| {
         if (width == 32) {
             const a = f32Lane(left, @intCast(lane));
             const b = f32Lane(right, @intCast(lane));
             const c = f32Lane(addend, @intCast(lane));
-            result = replaceF32Lane(result, @intCast(lane), @mulAdd(f32, if (negate) -a else a, b, c));
+            const val: f32 = if (use_unfused)
+                (if (negate) c - (a * b) else (a * b) + c)
+            else
+                @mulAdd(f32, if (negate) -a else a, b, c);
+            result = replaceF32Lane(result, @intCast(lane), val);
         } else {
             const a = f64Lane(left, @intCast(lane));
             const b = f64Lane(right, @intCast(lane));
             const c = f64Lane(addend, @intCast(lane));
-            result = replaceF64Lane(result, @intCast(lane), @mulAdd(f64, if (negate) -a else a, b, c));
+            const val: f64 = if (use_unfused)
+                (if (negate) c - (a * b) else (a * b) + c)
+            else
+                @mulAdd(f64, if (negate) -a else a, b, c);
+            result = replaceF64Lane(result, @intCast(lane), val);
         }
     }
     return result;

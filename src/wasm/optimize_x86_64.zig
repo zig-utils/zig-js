@@ -1193,6 +1193,18 @@ const Compiler = struct {
         }
     }
 
+    /// Materialize a popped `.flags` operand into a GPR without triggering Zig's
+    /// result-location self-aliasing (`x = .{ .gpr = try materializeGpr(x, ...) }`),
+    /// which would overwrite `x`'s union tag to `.gpr` before `materializeGpr`
+    /// inspects `x` by reference.
+    fn materializeFlagOperand(self: *Compiler, slot: *VVal, forbidden_mask: u16) OptError!void {
+        if (slot.* == .flags) {
+            const cond = slot.flags;
+            const r = try self.materializeGpr(.{ .flags = cond }, forbidden_mask);
+            slot.* = .{ .gpr = r };
+        }
+    }
+
     pub fn materializeFlags(self: *Compiler) OptError!void {
         for (self.vstack.items, 0..) |val, idx| {
             if (val == .flags) {
@@ -2315,7 +2327,7 @@ const Compiler = struct {
                 // whenever doing so could emit flag-clobbering `xor` (zero imm)
                 // or register spills.
                 if (cond_v == .flags and (is_v128 or false_v != .gpr or true_v != .gpr)) {
-                    cond_v = .{ .gpr = try self.materializeGpr(cond_v, 0) };
+                    try self.materializeFlagOperand(&cond_v, 0);
                 }
                 if (is_v128) {
                     const t_x = try self.materializeV128(true_v, 0);
@@ -2470,8 +2482,11 @@ const Compiler = struct {
                 // Fast path: 0-arity fused compare-and-branch (loop backedge / loop exit)!
                 if (arity == 0 and cond_v == .flags and self.vstack.items.len == 0) {
                     if (target.kind == .loop) {
-                        const br = try self.asm_.jccPlaceholder(cond_v.flags);
+                        const skip = try self.asm_.jccPlaceholder(invertCond(cond_v.flags));
+                        try self.emitLoopCheckpoint();
+                        const br = try self.asm_.jmpPlaceholder();
                         self.asm_.patchRel32(br, target.loop_head) catch return error.CodeTooLarge;
+                        self.asm_.patchRel32(skip, self.asm_.position()) catch return error.CodeTooLarge;
                     } else if (target.kind == .function) {
                         const br = try self.asm_.jccPlaceholder(cond_v.flags);
                         try self.return_branches.append(self.allocator, br);
@@ -3255,7 +3270,7 @@ const Compiler = struct {
                 const addr_v = self.popVVal();
                 // Materialize deferred `.flags` before `emitMemBoundsCheck`
                 // mutates RFLAGS.
-                if (val_v == .flags) val_v = .{ .gpr = try self.materializeGpr(val_v, 0) };
+                try self.materializeFlagOperand(&val_v, 0);
                 const val_mask: u16 = switch (val_v) {
                     .gpr => |r| regBit(r),
                     else => 0,
@@ -3356,7 +3371,7 @@ const Compiler = struct {
                     .i32_ge_u => .ae,
                     else => unreachable,
                 };
-                if (rhs_v == .flags) rhs_v = .{ .gpr = try self.materializeGpr(rhs_v, 0) };
+                try self.materializeFlagOperand(&rhs_v, 0);
                 try self.materializeFlags();
                 const rhs_mask: u16 = if (rhs_v == .gpr) regBit(rhs_v.gpr) else 0;
                 const lhs = try self.readGpr(lhs_v, rhs_mask);
@@ -3417,7 +3432,7 @@ const Compiler = struct {
                     .i64_ge_u => .ae,
                     else => unreachable,
                 };
-                if (rhs_v == .flags) rhs_v = .{ .gpr = try self.materializeGpr(rhs_v, 0) };
+                try self.materializeFlagOperand(&rhs_v, 0);
                 try self.materializeFlags();
                 const rhs_mask: u16 = if (rhs_v == .gpr) regBit(rhs_v.gpr) else 0;
                 const lhs = try self.readGpr(lhs_v, rhs_mask);
@@ -3446,7 +3461,7 @@ const Compiler = struct {
                     try self.vstack.append(self.allocator, .{ .const_i32 = res });
                     return;
                 }
-                if (v == .flags) v = .{ .gpr = try self.materializeGpr(v, 0) };
+                try self.materializeFlagOperand(&v, 0);
                 try self.materializeFlags();
                 const dst = try self.materializeGpr(v, 0);
                 switch (instr.op) {
@@ -3487,7 +3502,7 @@ const Compiler = struct {
                     try self.vstack.append(self.allocator, .{ .const_i64 = res });
                     return;
                 }
-                if (v == .flags) v = .{ .gpr = try self.materializeGpr(v, 0) };
+                try self.materializeFlagOperand(&v, 0);
                 try self.materializeFlags();
                 const dst = try self.materializeGpr(v, 0);
                 switch (instr.op) {
@@ -3573,8 +3588,8 @@ const Compiler = struct {
                     .i32_xor => .xor_,
                     else => unreachable,
                 };
-                if (rhs_v == .flags) rhs_v = .{ .gpr = try self.materializeGpr(rhs_v, 0) };
-                if (lhs_v == .flags) lhs_v = .{ .gpr = try self.materializeGpr(lhs_v, if (rhs_v == .gpr) regBit(rhs_v.gpr) else 0) };
+                try self.materializeFlagOperand(&rhs_v, 0);
+                try self.materializeFlagOperand(&lhs_v, if (rhs_v == .gpr) regBit(rhs_v.gpr) else 0);
                 try self.materializeFlags();
                 const rhs_mask: u16 = if (rhs_v == .gpr) regBit(rhs_v.gpr) else 0;
                 const dst = try self.materializeGpr(lhs_v, rhs_mask);
@@ -3598,8 +3613,8 @@ const Compiler = struct {
                     try self.vstack.append(self.allocator, .{ .const_i32 = lhs_v.const_i32 *% rhs_v.const_i32 });
                     return;
                 }
-                if (rhs_v == .flags) rhs_v = .{ .gpr = try self.materializeGpr(rhs_v, 0) };
-                if (lhs_v == .flags) lhs_v = .{ .gpr = try self.materializeGpr(lhs_v, if (rhs_v == .gpr) regBit(rhs_v.gpr) else 0) };
+                try self.materializeFlagOperand(&rhs_v, 0);
+                try self.materializeFlagOperand(&lhs_v, if (rhs_v == .gpr) regBit(rhs_v.gpr) else 0);
                 try self.materializeFlags();
                 if ((lhs_v == .const_i32 and rhs_v != .const_i32) or
                     (lhs_v != .gpr and rhs_v == .gpr))
@@ -3669,8 +3684,8 @@ const Compiler = struct {
                     try self.vstack.append(self.allocator, .{ .const_i32 = res });
                     return;
                 }
-                if (rhs_v == .flags) rhs_v = .{ .gpr = try self.materializeGpr(rhs_v, 0) };
-                if (lhs_v == .flags) lhs_v = .{ .gpr = try self.materializeGpr(lhs_v, if (rhs_v == .gpr) regBit(rhs_v.gpr) else 0) };
+                try self.materializeFlagOperand(&rhs_v, 0);
+                try self.materializeFlagOperand(&lhs_v, if (rhs_v == .gpr) regBit(rhs_v.gpr) else 0);
                 try self.materializeFlags();
                 const sop: Assembler.ShiftOp = switch (instr.op) {
                     .i32_shl => .shl,
