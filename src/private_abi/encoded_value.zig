@@ -95,7 +95,8 @@ pub const EncodedValue = enum(i64) {
 
     pub inline fn isCell(self: EncodedValue) bool {
         if (self == .empty or self == .deleted) return false;
-        return self.rawBits() & NOT_CELL_MASK == 0;
+        const bits = self.rawBits();
+        return (bits & NOT_CELL_MASK) == 0 and (bits & 0x7) == 0;
     }
 
     pub inline fn isImmediate(self: EncodedValue) bool {
