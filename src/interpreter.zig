@@ -24443,7 +24443,7 @@ pub const Interpreter = struct {
                     if (i > dense_hi) {
                         var sparse_snapshot = OwnKeySnapshot.init(self);
                         defer sparse_snapshot.deinit();
-                        const shape_snap = live_o.shapeAtomic();
+                        const shape_snap = live_o.shapeSnapshot();
                         const dense_snap = live_o.elementsLen();
                         const sparse = try self.arrSparseIndices(live_o, dense_hi, i, sparse_snapshot.arena.allocator());
                         var mutated = false;
@@ -24457,7 +24457,7 @@ pub const Interpreter = struct {
                                 fell_back = true;
                                 break;
                             }
-                            if (cur_o.shapeAtomic() != shape_snap or cur_o.elementsLen() != dense_snap) {
+                            if (cur_o.shapeSnapshot() != shape_snap or cur_o.elementsLen() != dense_snap) {
                                 mutated = true;
                                 break;
                             }
