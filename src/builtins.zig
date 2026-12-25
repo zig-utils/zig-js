@@ -2330,7 +2330,7 @@ fn applyDescriptor(self: *Interpreter, target_input: *value.Object, key: []const
         // Converting a global data property to an accessor preserves its shape
         // slot; bump binding_cache_epoch so quickGlobalBindingValue invalidates.
         if (self.global_object != null and target == self.global_object.?) {
-            _ = interp.binding_cache_epoch.fetchAdd(1, .release);
+            _ = interpreter.binding_cache_epoch.fetchAdd(1, .release);
         }
         // A dense array element converted to an accessor must vacate the element
         // store (now an accessor index) so it isn't double-counted in own keys.

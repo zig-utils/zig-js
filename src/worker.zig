@@ -950,7 +950,7 @@ pub const Worker = struct {
 };
 
 fn serializeForChannel(ch: *Channel, self: *interp.Interpreter, v: Value) value.HostError![]u8 {
-    return structured_clone.serializeWithLimit(self, alloc, v, ch.limits.max_message_bytes) catch |err| switch (err) {
+    return structured_clone.serializeWithLimit(self, alloc, v, ch.inner.limits.max_message_bytes) catch |err| switch (err) {
         error.MessageTooLarge => self.throwError("RangeError", "Worker message exceeds the channel message limit"),
         error.OutOfMemory => error.OutOfMemory,
         error.Throw => error.Throw,

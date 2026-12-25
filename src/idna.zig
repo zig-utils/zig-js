@@ -297,7 +297,7 @@ fn punyDecode(arena: std.mem.Allocator, input: []const u8) !?[]const u21 {
 /// Decode and validate an `xn--` label (without CheckBidi, which requires
 /// whole-domain bidi classification after all `xn--` labels are decoded).
 /// Rejects empty, all-ASCII, non-NFC, non-canonical, or invalid labels.
-fn decodeValidXnLabel(arena: std.mem.Allocator, puny: []const u8) !?[]u21 {
+fn decodeValidXnLabel(arena: std.mem.Allocator, puny: []const u8) !?[]const u21 {
     const cps = (try punyDecode(arena, puny)) orelse return null;
     if (cps.len == 0) return null;
     // RFC 5891 / UTS-46: a Punycode A-label must contain at least one non-ASCII

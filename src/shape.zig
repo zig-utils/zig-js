@@ -869,7 +869,7 @@ pub const Shape = struct {
         const raw = try arena.alignedAlloc(u8, slab_align, total_bytes);
         const owned = raw[name_off .. name_off + name.len];
         @memcpy(owned, name);
-        const lookup_root = try self.nextLookupRoot(owned, slot, deleted);
+        const next_lookup = try self.nextLookupCheckpoint(owned, slot, deleted);
         const child: *Shape = @ptrCast(@alignCast(raw.ptr));
         child.* = .{
             .parent = self,
@@ -879,7 +879,8 @@ pub const Shape = struct {
             .count = next_count,
             .live_count = next_live_count,
             .depth = self.depth + 1,
-            .lookup_root = lookup_root,
+            .lookup_root = next_lookup.root,
+            .lookup_root_depth = next_lookup.depth,
             .owner = self.owner,
         };
         self.single_transition.store(child, .release);

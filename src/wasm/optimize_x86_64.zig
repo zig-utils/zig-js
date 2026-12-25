@@ -2365,8 +2365,8 @@ const Compiler = struct {
             },
             .select, .typed_select => {
                 var cond_v = self.popVVal();
-                const false_v = self.popVVal();
-                const true_v = self.popVVal();
+                var false_v = self.popVVal();
+                var true_v = self.popVVal();
                 if (cond_v == .const_i32) {
                     if (cond_v.const_i32 != 0) {
                         self.freeVVal(false_v);

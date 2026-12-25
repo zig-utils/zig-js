@@ -8974,7 +8974,7 @@ fn bigIntEqualsF64(big_obj: *const Object, num: f64) bool {
 /// `0x`/`0o`/`0b` prefixes, optional `+`/`-` decimal signs, rejects numeric
 /// separators `_`, and supports arbitrary-precision `bigIntText()`.
 fn stringToBigIntEquals(big_obj: *const Object, cell: *const StringCell) bool {
-    const trimmed = trimStringNumberWhitespace(cell.bytes, cell.isFlatLatin1());
+    const trimmed = trimStringNumberWhitespace(cell.bytes, cell.isLatin1());
     if (trimmed.len == 0) {
         return big_obj.bigIntText() == null and big_obj.bigIntValue() == 0;
     }

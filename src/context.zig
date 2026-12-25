@@ -6014,7 +6014,10 @@ pub const Context = struct {
         tdz.* = .{};
         self.tdz_marker = tdz;
 
-        const parent_symbol: ?Value = if (shared_owner) |owner| owner.env.get("Symbol") else null;
+        const parent_symbol: ?*value.Object = if (shared_owner) |owner|
+            if (owner.env.get("Symbol")) |sym| (if (sym.isObject()) sym.asObj() else null) else null
+        else
+            null;
         try interp.installGlobalsInner(&self.env, self.root_shape, parent_symbol);
         if (shared_owner) |owner| try self.shareSymbolRegistry(owner);
         if (engine_options.enable_wasm and options.wasm_spec_bit_exact)

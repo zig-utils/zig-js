@@ -1215,7 +1215,7 @@ pub fn memoryGrow(mem: *MemoryInst, delta: u32) i32 {
 /// conversion is checked before mutation, and the host callback can still
 /// roll back a published candidate buffer atomically.
 pub fn memoryGrowAddressed(mem: *MemoryInst, delta: u64) ?u64 {
-    const grow_ctx = mem.on_grow_ctx orelse @ptrCast(mem);
+    const grow_ctx: *anyopaque = mem.on_grow_ctx orelse @ptrCast(mem);
     const host_limit: u64 = if (mem.address == .i64) MAX_HOST_MEMORY64_PAGES else types.MAX_PAGES;
     const limit = @min(mem.limits.max orelse mem.address.maxMemoryPages(), host_limit);
 
