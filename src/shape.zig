@@ -537,8 +537,8 @@ pub const Shape = struct {
     const max_lookup_stride: u32 = 128;
 
     inline fn lookupStrideForDepth(depth: u32) u32 {
-        if (depth < 256) return 32;
-        if (depth < 2048) return 64;
+        if (depth < 512) return 1;
+        if (depth < 2048) return 32;
         return max_lookup_stride;
     }
 

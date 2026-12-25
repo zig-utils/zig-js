@@ -864,7 +864,7 @@ jobs:
           : > base_fails.txt
           for s in $SUBS; do
             out=$("$BASE" --diag "$s" 2>&1)
-            printf '%s\n' "$out" | awk -F'\t' -v sub="$s" 'NF >= 2 && $1 ~ /^fail_/ { print sub "/" $2 }' >> base_fails.txt
+            printf '%s\n' "$out" | awk -F'\t' -v prefix="$s" 'NF >= 2 && $1 ~ /^fail_/ { print prefix "/" $2 }' >> base_fails.txt
             line=$(printf '%s\n' "$out" | tail -1)
             p=$(printf '%s\n' "$line" | grep -oE '[0-9]+ pass' | grep -oE '[0-9]+' | head -1 || true)
             f=$(printf '%s\n' "$line" | grep -oE '[0-9]+ fail' | grep -oE '[0-9]+' | head -1 || true)
@@ -883,7 +883,7 @@ jobs:
           : > par_fails.txt
           for s in $SUBS; do
             out=$("$PAR" --diag "$s" 2>&1)
-            printf '%s\n' "$out" | awk -F'\t' -v sub="$s" 'NF >= 2 && $1 ~ /^fail_/ { print sub "/" $2 }' >> par_fails.txt
+            printf '%s\n' "$out" | awk -F'\t' -v prefix="$s" 'NF >= 2 && $1 ~ /^fail_/ { print prefix "/" $2 }' >> par_fails.txt
             line=$(printf '%s\n' "$out" | tail -1); echo "$line"
             p=$(printf '%s\n' "$line" | grep -oE '[0-9]+ pass' | grep -oE '[0-9]+' | head -1 || true)
             f=$(printf '%s\n' "$line" | grep -oE '[0-9]+ fail' | grep -oE '[0-9]+' | head -1 || true)

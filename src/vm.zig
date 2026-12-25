@@ -3049,25 +3049,34 @@ fn nativeGetIndexAtSite(vm: *Interpreter, object: Value, key: Value, site: inter
     return vm.getProperty(vm.tempRoot(object_root, object), property);
 }
 
-fn getSuperIndex(vm: *Interpreter, parent: Value, key: Value, receiver: Value) EvalError!Value {
-    if (!parent.isObject()) return vm.throwError("TypeError", "null is not an object");
-    const parent_root = try vm.pushTempRoot(parent);
-    defer vm.restoreTempRoots(parent_root);
+fn getSuperIndex(vm: *Interpreter, home_val: Value, key: Value, receiver: Value) EvalError!Value {
+    if (!home_val.isObject()) return vm.throwError("TypeError", "null is not an object");
+    const home_root = try vm.pushTempRoot(home_val);
+    defer vm.restoreTempRoots(home_root);
     const receiver_root = try vm.pushTempRoot(receiver);
     const property = try propKey(vm, key);
-    return vm.getPropertyWithReceiver(vm.tempRoot(parent_root, parent), property, vm.tempRoot(receiver_root, receiver));
+    // ECMA-262 GetValue on a SuperReference resolves GetSuperBase
+    // (home.[[Prototype]]) AFTER ToPropertyKey(key).
+    const home = vm.tempRoot(home_root, home_val).asObj();
+    const parent = home.protoAtomic() orelse return vm.throwError("TypeError", "null is not an object");
+    return vm.getPropertyWithReceiver(Value.obj(parent), property, vm.tempRoot(receiver_root, receiver));
 }
 
-fn setSuperProperty(vm: *Interpreter, parent: Value, name: []const u8, key: ?Value, stored: Value, strict: bool) EvalError!Value {
-    if (!parent.isObject()) return vm.throwError("TypeError", "null is not an object");
-    const parent_root = try vm.pushTempRoot(parent);
-    defer vm.restoreTempRoots(parent_root);
+fn setSuperProperty(vm: *Interpreter, home_val: Value, name: []const u8, key: ?Value, stored: Value, strict: bool) EvalError!Value {
+    if (!home_val.isObject()) return vm.throwError("TypeError", "null is not an object");
+    const home_root = try vm.pushTempRoot(home_val);
+    defer vm.restoreTempRoots(home_root);
     const value_root = try vm.pushTempRoot(stored);
     const receiver = vm.this_value;
     const receiver_root = try vm.pushTempRoot(receiver);
     const property = if (key) |computed| try propKey(vm, computed) else name;
-    if (!try vm.setMemberResult(vm.tempRoot(parent_root, parent), property, vm.tempRoot(value_root, stored), vm.tempRoot(receiver_root, receiver)) and strict)
-        return vm.throwSetFailed(vm.tempRoot(parent_root, parent), property);
+    // ECMA-262 PutValue on a SuperReference resolves GetSuperBase
+    // (home.[[Prototype]]) AFTER RHS evaluation and ToPropertyKey(key).
+    const home = vm.tempRoot(home_root, home_val).asObj();
+    const parent = home.protoAtomic() orelse return vm.throwError("TypeError", "null is not an object");
+    const parent_val = Value.obj(parent);
+    if (!try vm.setMemberResult(parent_val, property, vm.tempRoot(value_root, stored), vm.tempRoot(receiver_root, receiver)) and strict)
+        return vm.throwSetFailed(parent_val, property);
     return vm.tempRoot(value_root, stored);
 }
 
@@ -5411,13 +5420,10 @@ fn nativeOperationDispatch(frame: *jit.NativeFrame, operation_id: u32) callconv(
             if (instruction.a >= chunk.classes.items.len or descriptor.result_count != 1 or inputs.len != instruction.b)
                 return @backingInt(jit.NativeOperationStatus.host_trap);
             const values: []const Value = @ptrCast(inputs);
-            const roots = vm.pushTempRootSlice(values) catch |err|
+            var args_buf: Interpreter.RootedArgBuffer = .{};
+            defer args_buf.deinit(vm);
+            const rooted_values = args_buf.copyFrom(vm, values) catch |err|
                 return finishNativeOperationError(frame, vm, operation_id, err);
-            defer vm.restoreTempRoots(roots);
-            const rooted_values: []const Value = if (vm.gc != null)
-                vm.gc_temp_roots.items[roots .. roots + values.len]
-            else
-                values;
             return finishNativeOperation(
                 frame,
                 vm,
@@ -10164,33 +10170,32 @@ fn runChunk(
                 const key = stack.pop().?;
                 const home = vm.call_state.home_object orelse return vm.throwError("SyntaxError", "'super' outside a method");
                 const receiver = try initializedThis(vm);
-                const parent = home.protoAtomic() orelse return vm.throwError("TypeError", "null is not an object");
-                try stack.append(stack_alloc, try getSuperIndex(vm, Value.obj(parent), key, receiver));
+                try stack.append(stack_alloc, try getSuperIndex(vm, Value.obj(home), key, receiver));
             },
             .check_super_this => {
                 _ = vm.call_state.home_object orelse return vm.throwError("SyntaxError", "'super' outside a method");
                 _ = try initializedThis(vm);
             },
             .super_base => {
+                // Capture `home_object` (not its prototype) so GetValue/PutValue
+                // resolve GetSuperBase (`home.[[Prototype]]`) at access time per ECMA-262.
                 const home = vm.call_state.home_object orelse return vm.throwError("SyntaxError", "'super' outside a method");
                 _ = try initializedThis(vm);
-                const parent = home.protoAtomic();
-                if (parent == null and inst.a != 0)
-                    return vm.throwError("TypeError", "null is not an object");
-                try stack.append(stack_alloc, if (parent) |object| Value.obj(object) else Value.nul());
+                try stack.append(stack_alloc, Value.obj(home));
             },
             .super_get_from => {
-                const parent = stack.pop().?;
-                if (!parent.isObject())
+                const home_val = stack.pop().?;
+                if (!home_val.isObject())
                     return vm.throwError("TypeError", "null is not an object");
-                try stack.append(stack_alloc, try vm.getPropertyWithReceiver(parent, chunk.names.items[inst.a], vm.this_value));
+                const parent = home_val.asObj().protoAtomic() orelse return vm.throwError("TypeError", "null is not an object");
+                try stack.append(stack_alloc, try vm.getPropertyWithReceiver(Value.obj(parent), chunk.names.items[inst.a], vm.this_value));
             },
             .super_get_index_from => {
                 const key = stack.pop().?;
-                const parent = stack.pop().?;
-                if (!parent.isObject())
+                const home_val = stack.pop().?;
+                if (!home_val.isObject())
                     return vm.throwError("TypeError", "null is not an object");
-                try stack.append(stack_alloc, try getSuperIndex(vm, parent, key, vm.this_value));
+                try stack.append(stack_alloc, try getSuperIndex(vm, home_val, key, vm.this_value));
             },
             .enter_block => {
                 const benv = try gc_mod.allocEnv(vm.arena);

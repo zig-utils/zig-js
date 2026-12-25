@@ -1631,11 +1631,14 @@ test "structured clone SAB release rejects replay and cleans valid trailing toke
 }
 
 test "structured clone wire depth is bounded and rejected manifests clean up" {
-    const allowed_wrappers: usize = max_nesting_depth;
-    const allowed_payload = try std.testing.allocator.alloc(u8, allowed_wrappers + 1);
+    // Each error_obj cause layer is 7 wire bytes: tag + empty name (u32=0) +
+    // has_message=0 + has_cause=1.
+    const err_layer = [_]u8{ @backingInt(Tag.error_obj), 0, 0, 0, 0, 0, 1 };
+    const allowed_layers: usize = max_nesting_depth;
+    const allowed_payload = try std.testing.allocator.alloc(u8, allowed_layers * err_layer.len + 1);
     defer std.testing.allocator.free(allowed_payload);
-    @memset(allowed_payload[0..allowed_wrappers], @backingInt(Tag.wrapper));
-    allowed_payload[allowed_wrappers] = @backingInt(Tag.undef);
+    for (0..allowed_layers) |i| @memcpy(allowed_payload[i * err_layer.len ..][0..err_layer.len], &err_layer);
+    allowed_payload[allowed_layers * err_layer.len] = @backingInt(Tag.undef);
     const allowed_frame_bytes = try encodeFrame(std.testing.allocator, &.{}, allowed_payload);
     defer std.testing.allocator.free(allowed_frame_bytes);
     const allowed_frame = try readFrame(allowed_frame_bytes);
@@ -1644,17 +1647,28 @@ test "structured clone wire depth is bounded and rejected manifests clean up" {
     try skipSerialized(&allowed_reader, &allowed_state, 0);
     try std.testing.expectEqual(allowed_frame.payload.len, allowed_reader.pos);
 
+    // Non-primitive wrapper payloads (such as nested wrappers) must be rejected.
+    const nested_wrapper_bytes = try encodeFrame(std.testing.allocator, &.{}, &.{
+        @backingInt(Tag.wrapper), @backingInt(Tag.wrapper), @backingInt(Tag.undef),
+    });
+    defer std.testing.allocator.free(nested_wrapper_bytes);
+    const nested_wrapper_frame = try readFrame(nested_wrapper_bytes);
+    var nested_wrapper_reader = Reader{ .bytes = nested_wrapper_frame.payload };
+    var nested_wrapper_state = SkipState{ .frame = nested_wrapper_frame };
+    try std.testing.expectError(error.Malformed, skipSerialized(&nested_wrapper_reader, &nested_wrapper_state, 0));
+
     const baseline = sharedRefTokenCount();
     const storage = try shared_buffer.SharedBufferStorage.create(8, null);
     defer storage.release();
     const token = try registerSharedRefToken(storage);
-    const rejected_wrappers = allowed_wrappers + 1;
-    const rejected_payload = try std.testing.allocator.alloc(u8, rejected_wrappers + shared_array_buffer_wire_len);
+    const rejected_layers = allowed_layers + 1;
+    const rejected_payload = try std.testing.allocator.alloc(u8, rejected_layers * err_layer.len + shared_array_buffer_wire_len);
     defer std.testing.allocator.free(rejected_payload);
-    @memset(rejected_payload[0..rejected_wrappers], @backingInt(Tag.wrapper));
-    rejected_payload[rejected_wrappers] = @backingInt(Tag.shared_array_buffer);
-    std.mem.writeInt(u32, rejected_payload[rejected_wrappers + 1 ..][0..@sizeOf(u32)], 0, .little);
-    @memset(rejected_payload[rejected_wrappers + 1 + @sizeOf(u32) ..], 0xff);
+    for (0..rejected_layers) |i| @memcpy(rejected_payload[i * err_layer.len ..][0..err_layer.len], &err_layer);
+    const sab_off = rejected_layers * err_layer.len;
+    rejected_payload[sab_off] = @backingInt(Tag.shared_array_buffer);
+    std.mem.writeInt(u32, rejected_payload[sab_off + 1 ..][0..@sizeOf(u32)], 0, .little);
+    @memset(rejected_payload[sab_off + 1 + @sizeOf(u32) ..], 0xff);
     const rejected_frame_bytes = try encodeFrame(std.testing.allocator, &.{token}, rejected_payload);
     defer std.testing.allocator.free(rejected_frame_bytes);
     const rejected_frame = try readFrame(rejected_frame_bytes);

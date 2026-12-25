@@ -11,6 +11,9 @@ extern "C" {
 JS_EXPORT bool ZJSValueProtect(JSContextRef ctx, JSValueRef value);
 JS_EXPORT bool ZJSValueUnprotect(JSContextRef ctx, JSValueRef value);
 
+/* Moving-GC-stable numeric identity for an object value, or 0 for non-objects. */
+JS_EXPORT uint64_t ZJSValueObjectIdentity(JSContextRef ctx, JSValueRef value);
+
 /* Owner-thread, side-effect-free native brand inspection. No Proxy traps,
  * user getters, jobs, or Promise reactions run. Revoked proxies retain their
  * brand; a Proxy wrapping a Promise is not itself a Promise. Same-group realm
