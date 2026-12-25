@@ -14199,6 +14199,10 @@ pub const Interpreter = struct {
         return null;
     }
 
+    pub fn realmIntrinsicProto(self: *const Interpreter, intrinsic: []const u8) ?*value.Object {
+        return envIntrinsicProto(rootEnv(self.env), intrinsic);
+    }
+
     fn envIntrinsicProto(env: *Environment, intrinsic: []const u8) ?*value.Object {
         if (ErrorIntrinsics.index(intrinsic) != null) return env.errorIntrinsic(intrinsic, true);
         if (std.mem.eql(u8, intrinsic, "Array")) return env.arrayIntrinsic(true);

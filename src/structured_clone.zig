@@ -595,17 +595,23 @@ const Serializer = struct {
         if (o.object(s.self).behavior.is_error) {
             try s.w.tag(.error_obj);
             try s.writeStr(o.object(s.self).errorName());
-            const msg = try RootedValue.init(s.self, try s.self.getProperty(o.get(s.self), "message"));
-            if (msg.get(s.self).isString()) {
-                try s.w.byte(1);
-                try s.writeValueStr(msg.get(s.self));
+            const has_own_message = o.object(s.self).getOwn("message") != null or o.object(s.self).getAccessor("message") != null;
+            if (has_own_message) {
+                const msg = try RootedValue.init(s.self, try s.self.getProperty(o.get(s.self), "message"));
+                if (msg.get(s.self).isString()) {
+                    try s.w.byte(1);
+                    try s.writeValueStr(msg.get(s.self));
+                } else {
+                    try s.w.byte(0);
+                }
             } else {
                 try s.w.byte(0);
             }
             // HTML structured clone copies an Error's own `cause` when present
-            // (an own `cause` of `undefined` still counts as present).
-            if (o.object(s.self).getOwn("cause")) |cause| {
-                const rooted_cause = try RootedValue.init(s.self, cause);
+            // (including own accessor `cause` or an own `cause` of `undefined`).
+            const has_own_cause = o.object(s.self).getOwn("cause") != null or o.object(s.self).getAccessor("cause") != null;
+            if (has_own_cause) {
+                const rooted_cause = try RootedValue.init(s.self, try s.self.getProperty(o.get(s.self), "cause"));
                 try s.w.byte(1);
                 try s.ser(rooted_cause.get(s.self), try s.childDepth(depth));
             } else {
@@ -672,17 +678,22 @@ const Serializer = struct {
                 try s.w.byte(@intFromBool(hole));
                 if (!hole) try s.ser(s.self.tempRoot(root_mark + index, el), try s.childDepth(depth));
             }
-            try s.serNamedProps(o.object(s.self), true, depth);
+            try s.serNamedProps(o.object(s.self), snap.holes, depth);
             return;
         }
+        // Reject unhandled host / thread / native-state objects instead of
+        // silently cloning them as empty plain objects.
+        if (o.object(s.self).private_data_tag != .none)
+            return s.throwClone("DataCloneError: this object cannot be cloned");
         try s.w.tag(.object);
-        try s.serNamedProps(o.object(s.self), false, depth);
+        try s.serNamedProps(o.object(s.self), null, depth);
     }
 
     /// Own enumerable named properties, read through [[Get]] (getters run),
-    /// in creation order. For arrays, index-shaped keys are skipped (the
-    /// elements were serialized densely already).
-    fn serNamedProps(s: *Serializer, input: *value.Object, skip_indices: bool, depth: u16) HostError!void {
+    /// in creation order. For arrays, only indices already emitted as dense
+    /// non-hole elements are skipped; sparse tail indices and hole-index
+    /// properties are preserved.
+    fn serNamedProps(s: *Serializer, input: *value.Object, dense_holes: ?[]const bool, depth: u16) HostError!void {
         const o = try RootedValue.init(s.self, Value.obj(input));
         defer s.self.restoreTempRoots(o.slot);
         var keys_snapshot = try builtins.ownEnumerableKeys(s.self, o.object(s.self));
@@ -690,7 +701,7 @@ const Serializer = struct {
         const keys = keys_snapshot.items;
         var count: u32 = 0;
         for (keys) |k| {
-            if (skip_indices and isIndexKey(k)) continue;
+            if (isEmittedDenseIndex(k, dense_holes)) continue;
             count = std.math.add(u32, count, 1) catch
                 return s.throwClone("DataCloneError: too many object properties");
         }
@@ -698,15 +709,17 @@ const Serializer = struct {
         if (count == 0) return;
         const child_depth = try s.childDepth(depth);
         for (keys) |k| {
-            if (skip_indices and isIndexKey(k)) continue;
+            if (isEmittedDenseIndex(k, dense_holes)) continue;
             try s.writeStr(k);
             try s.ser(try s.self.getProperty(o.get(s.self), k), child_depth);
         }
     }
 };
 
-fn isIndexKey(k: []const u8) bool {
-    return value.canonicalIndex(k) != null;
+fn isEmittedDenseIndex(k: []const u8, dense_holes: ?[]const bool) bool {
+    const holes = dense_holes orelse return false;
+    const idx = value.canonicalIndex(k) orelse return false;
+    return idx < holes.len and !holes[idx];
 }
 
 /// Serialize `v` into a self-contained byte stream allocated from `gpa`.
@@ -1006,7 +1019,16 @@ fn skipSerialized(r: *Reader, state: *SkipState, depth: u16) Reader.Error!void {
             // A present `cause` is a full serialized value (matches serialize/deser).
             if (try r.flag()) try skipSerialized(r, state, try wireChildDepth(depth));
         },
-        .wrapper => try skipSerialized(r, state, try wireChildDepth(depth)),
+        .wrapper => {
+            const inner_tag = try r.tag();
+            switch (inner_tag) {
+                .bool_v => _ = try r.flag(),
+                .number => _ = try r.num(),
+                .string, .bigint_text => _ = try r.str(),
+                .bigint => _ = try r.int(i128),
+                else => return error.Malformed,
+            }
+        },
         .array => {
             const logical_len = try wireUsize(try r.int(u64));
             const n = try r.int(u32);
@@ -1073,9 +1095,15 @@ const Deserializer = struct {
     }
 
     fn protoFor(d: *Deserializer, name: []const u8) ?*value.Object {
-        const c = d.self.env.get(name) orelse return null;
-        if (!c.isObject()) return null;
-        return d.self.protoObject(c.asObj()) catch null;
+        // Resolve standard built-in prototypes from immutable realm intrinsics
+        // so user mutations to `globalThis` cannot hijack structured cloning.
+        if (d.self.realmIntrinsicProto(name)) |p| return p;
+        if (std.mem.eql(u8, name, "BigInt")) {
+            const c = d.self.env.get(name) orelse return null;
+            if (!c.isObject()) return null;
+            return d.self.protoObject(c.asObj()) catch null;
+        }
+        return null;
     }
 
     fn deser(d: *Deserializer, depth: u16) HostError!Value {
@@ -1105,6 +1133,9 @@ const Deserializer = struct {
                 const len = try d.readUsize();
                 if (len > 4294967295) return d.fail();
                 const n = std.math.cast(usize, d.r.int(u32) catch return d.fail()) orelse return d.fail();
+                var elem_frame: interpreter.OperandFrame(1) = .{};
+                elem_frame.enter(d.self);
+                defer elem_frame.leave(d.self);
                 var i: usize = 0;
                 while (i < n) : (i += 1) {
                     const hole = try d.readFlag();
@@ -1112,8 +1143,9 @@ const Deserializer = struct {
                         try arr.object(d.self).appendElement(a, Value.undef());
                         try arr.object(d.self).markHole(a, i);
                     } else {
-                        const element = try RootedValue.init(d.self, try d.deser(try d.childDepth(depth)));
-                        try arr.object(d.self).appendElement(a, element.get(d.self));
+                        elem_frame.slot(0).* = try d.deser(try d.childDepth(depth));
+                        try arr.object(d.self).appendElement(a, elem_frame.slot(0).*);
+                        elem_frame.slot(0).* = Value.undef();
                     }
                 }
                 try arr.object(d.self).extendArrayLengthFloor(a, len);
@@ -1158,11 +1190,16 @@ const Deserializer = struct {
                 try d.self.prepareStrongCollection(o.object(d.self));
                 const n = d.r.int(u32) catch return d.fail();
                 const child_depth = if (n == 0) 0 else try d.childDepth(depth);
+                var kv_frame: interpreter.OperandFrame(2) = .{};
+                kv_frame.enter(d.self);
+                defer kv_frame.leave(d.self);
                 var i: u32 = 0;
                 while (i < n) : (i += 1) {
-                    const k = try RootedValue.init(d.self, try d.deser(child_depth));
-                    const v = try RootedValue.init(d.self, try d.deser(child_depth));
-                    try d.self.nativeMapSet(o.object(d.self), k.get(d.self), v.get(d.self));
+                    kv_frame.slot(0).* = try d.deser(child_depth);
+                    kv_frame.slot(1).* = try d.deser(child_depth);
+                    try d.self.nativeMapSet(o.object(d.self), kv_frame.slot(0).*, kv_frame.slot(1).*);
+                    kv_frame.slot(0).* = Value.undef();
+                    kv_frame.slot(1).* = Value.undef();
                 }
                 return o.get(d.self);
             },
@@ -1173,10 +1210,14 @@ const Deserializer = struct {
                 try d.self.prepareStrongCollection(o.object(d.self));
                 const n = d.r.int(u32) catch return d.fail();
                 const child_depth = if (n == 0) 0 else try d.childDepth(depth);
+                var entry_frame: interpreter.OperandFrame(1) = .{};
+                entry_frame.enter(d.self);
+                defer entry_frame.leave(d.self);
                 var i: u32 = 0;
                 while (i < n) : (i += 1) {
-                    const entry = try d.deser(child_depth);
-                    try d.self.nativeSetAdd(o.object(d.self), entry);
+                    entry_frame.slot(0).* = try d.deser(child_depth);
+                    try d.self.nativeSetAdd(o.object(d.self), entry_frame.slot(0).*);
+                    entry_frame.slot(0).* = Value.undef();
                 }
                 return o.get(d.self);
             },
@@ -1185,7 +1226,10 @@ const Deserializer = struct {
                 const o = try d.rememberObject((try d.self.newObject()).asObj());
                 o.object(d.self).behavior.is_error = true;
                 try o.object(d.self).setErrorName(a, name);
-                const prototype = d.protoFor(name) orelse d.protoFor("Error");
+                const prototype = if (interpreter.ErrorIntrinsics.index(name) != null)
+                    d.protoFor(name) orelse d.protoFor("Error")
+                else
+                    d.protoFor("Error");
                 o.object(d.self).proto = prototype;
                 if (try d.readFlag()) {
                     const msg = try RootedValue.init(d.self, try Value.strAlloc(a, d.r.str() catch return d.fail()));
@@ -1200,16 +1244,21 @@ const Deserializer = struct {
                 return o.get(d.self);
             },
             .wrapper => {
-                const p = try RootedValue.init(d.self, try d.deser(try d.childDepth(depth)));
+                // Allocate and remember the wrapper BEFORE deserializing its
+                // inner primitive so object-ID numbering matches `Serializer`.
                 const o = try d.rememberObject((try d.self.newObject()).asObj());
-                try o.object(d.self).setBoxedPrimitive(a, p.get(d.self));
-                const ctor_name: []const u8 = switch (p.get(d.self).kind()) {
+                var p_frame: interpreter.OperandFrame(1) = .{};
+                p_frame.enter(d.self);
+                defer p_frame.leave(d.self);
+                p_frame.slot(0).* = try d.deser(try d.childDepth(depth));
+                const ctor_name: []const u8 = switch (p_frame.slot(0).*.kind()) {
                     .number => "Number",
                     .string => "String",
                     .boolean => "Boolean",
-                    .object => if (p.get(d.self).asObj().is_bigint) "BigInt" else return d.fail(),
+                    .object => if (p_frame.slot(0).*.asObj().is_bigint) "BigInt" else return d.fail(),
                     else => return d.fail(),
                 };
+                try o.object(d.self).setBoxedPrimitive(a, p_frame.slot(0).*);
                 if (d.protoFor(ctor_name)) |pr| o.object(d.self).proto = pr;
                 return o.get(d.self);
             },
@@ -1322,13 +1371,17 @@ const Deserializer = struct {
         const n = d.r.int(u32) catch return d.fail();
         if (n == 0) return;
         const child_depth = try d.childDepth(depth);
+        var val_frame: interpreter.OperandFrame(1) = .{};
+        val_frame.enter(d.self);
+        defer val_frame.leave(d.self);
         var i: u32 = 0;
         while (i < n) : (i += 1) {
             // Shape transitions copy new names into their owned key storage;
             // existing transitions retain their original owned name.
             const k = d.r.str() catch return d.fail();
-            const v = try RootedValue.init(d.self, try d.deser(child_depth));
-            try d.self.setProp(o.object(d.self), k, v.get(d.self));
+            val_frame.slot(0).* = try d.deser(child_depth);
+            try d.self.setProp(o.object(d.self), k, val_frame.slot(0).*);
+            val_frame.slot(0).* = Value.undef();
         }
     }
 };
