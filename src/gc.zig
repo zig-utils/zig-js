@@ -4726,6 +4726,7 @@ pub const Binding = struct {
     }
 
     fn traceRealmRoots(ctx: *ContextMod.Context, v: anytype) void {
+        @setEvalBranchQuota(10_000);
         // Mid-script collection: conservatively root the collecting thread's
         // live native stack + spilled callee-saved registers, which hold the
         // tree-walker's `Value` locals and the VM's transient accumulator. Only
@@ -6679,7 +6680,7 @@ test "setActiveHeap clears TLS slab-range cache and generator trace/relocate vis
     var new_scratch_obj = Object{};
     var scratch = [_]Value{Value.obj(&old_scratch_obj)};
     var env = Environment{ .arena = std.testing.allocator };
-    var chunk = bytecode.Chunk{};
+    var chunk = bytecode.Chunk{ .arena = std.testing.allocator };
     var gen = vm.Generator{
         .chunk = &chunk,
         .env = &env,

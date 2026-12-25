@@ -3595,10 +3595,13 @@ test "lexer Clinger float and hex fast paths match exact IEEE-754 and diagnostic
     }
 
     // Legacy octal / non-octal-decimal flags must remain preserved.
+    // Per ECMA-262 12.9.3 + B.1.1, a NonOctalDecimalIntegerLiteral (`08.5`)
+    // accepts a fractional part, whereas a LegacyOctalIntegerLiteral (`01.5`)
+    // terminates before `.` (yielding `01` followed by `.5`).
     {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
-        var lx = Lexer.init(arena.allocator(), "010 08 01.5");
+        var lx = Lexer.init(arena.allocator(), "010 08 08.5 01.5");
         const t1 = try lx.next();
         try std.testing.expect(t1.legacy_octal);
         try std.testing.expectEqual(@as(f64, 8.0), t1.numberValue());
@@ -3607,7 +3610,13 @@ test "lexer Clinger float and hex fast paths match exact IEEE-754 and diagnostic
         try std.testing.expectEqual(@as(f64, 8.0), t2.numberValue());
         const t3 = try lx.next();
         try std.testing.expect(t3.legacy_octal);
-        try std.testing.expectEqual(@as(f64, 1.5), t3.numberValue());
+        try std.testing.expectEqual(@as(f64, 8.5), t3.numberValue());
+        const t4 = try lx.next();
+        try std.testing.expect(t4.legacy_octal);
+        try std.testing.expectEqual(@as(f64, 1.0), t4.numberValue());
+        const t5 = try lx.next();
+        try std.testing.expect(!t5.legacy_octal);
+        try std.testing.expectEqual(@as(f64, 0.5), t5.numberValue());
     }
 
     // BigInt literals must still route to BigInt tokens.

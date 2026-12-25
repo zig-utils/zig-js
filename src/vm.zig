@@ -10236,7 +10236,7 @@ fn runChunk(
                         vm.tempRoot(err_root, this_err),
                         vm.tempRoot(prev_root, prev),
                     }) catch |err| switch (err) {
-                        error.OutOfMemory, error.StackExhausted => return err,
+                        error.OutOfMemory => return err,
                         else => vm.tempRoot(err_root, this_err),
                     };
                 } else vm.tempRoot(err_root, this_err);

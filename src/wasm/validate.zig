@@ -901,8 +901,9 @@ fn checkExtendedConstExpr(
     }
 
     const slots = extended.instrs.len + 1;
-    const opds = try allocator.alloc(StackVal, slots);
-    defer allocator.free(opds);
+    var opds_buf: std.ArrayListUnmanaged(StackVal) = .empty;
+    defer opds_buf.deinit(allocator);
+    try opds_buf.ensureTotalCapacity(allocator, @min(slots, 256));
     const frames = try allocator.alloc(Frame, slots);
     defer allocator.free(frames);
     var v: FuncValidator = .{
@@ -914,7 +915,8 @@ fn checkExtendedConstExpr(
         .init_stack = &.{},
         .instrs = extended.instrs,
         .offsets = extended.offsets,
-        .opds = opds,
+        .opds_buf = &opds_buf,
+        .allocator = allocator,
         .frames = frames,
     };
     try v.pushFrame(.block, .{ .params = &.{}, .results = &.{expected} });

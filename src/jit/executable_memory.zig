@@ -365,9 +365,7 @@ pub const Memory = struct {
         if (min_capacity == 0) return error.InvalidCapacity;
         switch (comptime selected.backend) {
             .darwin_map_jit => {
-                const max_cap = maxMappingBytes();
-                const slab_fits_budget = max_cap == 0 or darwin_slab_size <= max_cap;
-                if (min_capacity <= darwin_slab_max_suballoc and slab_fits_budget) {
+                if (min_capacity <= darwin_slab_max_suballoc) {
                     const sub_size = std.mem.alignForward(usize, min_capacity, darwin_suballoc_align);
                     if (!tryReserveMappingBytes(sub_size)) return error.CodeBudgetExceeded;
                     if (darwin_slab_pool.alloc(min_capacity)) |sub| {
@@ -619,7 +617,12 @@ const DarwinJitSlabPool = struct {
             }
         }
 
-        const slab_capacity = alignedCapacity(darwin_slab_size) catch return error.InvalidCapacity;
+        const max_cap = maxMappingBytes();
+        const target_slab_bytes = if (max_cap != 0 and max_cap < darwin_slab_size)
+            @max(size, max_cap)
+        else
+            darwin_slab_size;
+        const slab_capacity = alignedCapacity(target_slab_bytes) catch return error.InvalidCapacity;
         const protection: std.posix.PROT = .{ .READ = true, .WRITE = true, .EXEC = true };
         var flags: std.posix.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true };
         flags.JIT = true;

@@ -2231,17 +2231,17 @@ fn patternTouchesCandidate(
 ) error{StackExhausted}!bool {
     if (stack_scan.stackAddress() <= floor) return error.StackExhausted;
     return switch (pattern.*) {
-        .identifier => |id| candidates.contains(id),
-        .assign_pattern => |ap| try patternTouchesCandidate(ap.target, candidates, floor),
-        .obj_pattern => |props| blk: {
-            for (props) |p| if (try patternTouchesCandidate(p.target, candidates, floor)) break :blk true;
+        .identifier => |id| candidates.get(id) != null,
+        .obj_pattern => |op| blk: {
+            for (op.props) |p| if (try patternTouchesCandidate(p.target, candidates, floor)) break :blk true;
+            if (op.rest) |r| if (try patternTouchesCandidate(r, candidates, floor)) break :blk true;
             break :blk false;
         },
-        .arr_pattern => |elems| blk: {
-            for (elems) |e| if (e) |elem| if (try patternTouchesCandidate(elem, candidates, floor)) break :blk true;
+        .arr_pattern => |ap| blk: {
+            for (ap.elems) |e| if (e.target) |t| if (try patternTouchesCandidate(t, candidates, floor)) break :blk true;
+            if (ap.rest) |r| if (try patternTouchesCandidate(r, candidates, floor)) break :blk true;
             break :blk false;
         },
-        .rest_element => |inner| try patternTouchesCandidate(inner, candidates, floor),
         else => false,
     };
 }
@@ -2267,7 +2267,7 @@ fn scanProgramScratchNode(
                 return false;
             },
             .var_decl => |d| {
-                if (node != active_declaring and candidates.contains(d.name)) return true;
+                if (node != active_declaring and candidates.get(d.name) != null) return true;
                 if (d.init) |init_node| {
                     const next_in_init = in_init or (node == active_declaring);
                     return scanProgramScratchNode(init_node, candidates, in_fn, next_in_init, null, floor);
@@ -2280,7 +2280,7 @@ fn scanProgramScratchNode(
                 return scanProgramScratchNode(d.init, candidates, in_fn, in_init, null, floor);
             },
             .func_decl => |f| {
-                if (candidates.contains(f.name)) return true;
+                if (candidates.get(f.name) != null) return true;
                 for (f.params) |p| {
                     if (p.pattern) |pat| if (try scanProgramScratchNode(pat, candidates, true, in_init, null, floor)) return true;
                     if (p.default) |def| if (try scanProgramScratchNode(def, candidates, true, in_init, null, floor)) return true;
@@ -2288,7 +2288,7 @@ fn scanProgramScratchNode(
                 return scanProgramScratchNode(f.body, candidates, true, in_init, null, floor);
             },
             .function => |f| {
-                if (candidates.contains(f.name)) return true;
+                if (candidates.get(f.name) != null) return true;
                 for (f.params) |p| {
                     if (p.pattern) |pat| if (try scanProgramScratchNode(pat, candidates, true, in_init, null, floor)) return true;
                     if (p.default) |def| if (try scanProgramScratchNode(def, candidates, true, in_init, null, floor)) return true;
@@ -2296,8 +2296,8 @@ fn scanProgramScratchNode(
                 return scanProgramScratchNode(f.body, candidates, true, in_init, null, floor);
             },
             .class_expr => |c| {
-                if (candidates.contains(c.name)) return true;
-                if (c.super) |sup| if (try scanProgramScratchNode(sup, candidates, in_fn, in_init, null, floor)) return true;
+                if (candidates.get(c.name) != null) return true;
+                if (c.superclass) |sup| if (try scanProgramScratchNode(sup, candidates, in_fn, in_init, null, floor)) return true;
                 for (c.members) |m| {
                     if (m.key_expr) |ke| if (try scanProgramScratchNode(ke, candidates, in_fn, in_init, null, floor)) return true;
                     if (m.func) |fn_node| if (try scanProgramScratchNode(fn_node, candidates, true, in_init, null, floor)) return true;
@@ -2440,7 +2440,8 @@ fn programScratchNames(
     for (declarations) |declaration| if (!try simpleLexicalNames(arena, declaration, &names)) return null;
     if (names.items.len == 0) return null;
 
-    var candidates: SecureStringMapUnmanaged(ScratchCandidate) = .{};
+    var hash_state: CompileHashState = .{};
+    var candidates: SecureStringMapUnmanaged(ScratchCandidate) = .{ .state = &hash_state };
     for (names.items) |declaring| {
         const decl = declaring.var_decl;
         const gop = try candidates.getOrPut(arena, decl.name);

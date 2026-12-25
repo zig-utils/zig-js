@@ -11811,7 +11811,7 @@ pub const Context = struct {
 
     /// Pre-declare a statement's top-level lexical (`let`/`const`) bindings as
     /// TDZ sentinels in the module environment.
-    fn instantiateLexical(self: *Context, m: *Module, item: *ast.Node) error{OutOfMemory}!void {
+    fn instantiateLexical(self: *Context, m: *Module, item: *ast.Node) RunError!void {
         const tdz = Value.obj(self.tdz_marker);
         switch (item.*) {
             .var_decl => |v| if (v.kind != .@"var") try m.env.put(v.name, tdz),
