@@ -396,6 +396,7 @@ const MemoryOwner = struct {
     mem: *exec.MemoryInst,
     wrapper: *Object,
     owns_native: bool = true,
+    gc_state: value.WasmOwnerGcState = .{},
 
     fn deinit(self: *MemoryOwner) void {
         if (self.mem.on_grow_ctx == @as(?*anyopaque, @ptrCast(self))) {
@@ -410,6 +411,13 @@ const MemoryOwner = struct {
         self.store.gpa.destroy(self);
     }
 };
+
+fn relocateMemoryOwnerGcRoots(raw: *anyopaque, visitor: *anyopaque, rewrite_value: value.WasmGcRewriteValueFn) void {
+    const owner: *MemoryOwner = @ptrCast(@alignCast(raw));
+    var wrapped = Value.obj(owner.wrapper);
+    rewrite_value(visitor, &wrapped);
+    owner.wrapper = wrapped.asObj();
+}
 
 const GlobalOwner = struct {
     store: *context.Context,
@@ -474,6 +482,13 @@ fn traceGlobalOwnerGcRoots(raw: *anyopaque, visitor: *anyopaque, mark_value: val
 
 fn relocateGlobalOwnerGcRoots(raw: *anyopaque, visitor: *anyopaque, rewrite_value: value.WasmGcRewriteValueFn) void {
     const owner: *GlobalOwner = @ptrCast(@alignCast(raw));
+    const old_wrapper = owner.wrapper;
+    var wrapped = Value.obj(old_wrapper);
+    rewrite_value(visitor, &wrapped);
+    owner.wrapper = wrapped.asObj();
+    if (owner.glob.barrier_ctx == @as(?*anyopaque, @ptrCast(old_wrapper))) {
+        owner.glob.barrier_ctx = @ptrCast(owner.wrapper);
+    }
     exec.relocateGcRootSlot(&owner.glob.value, visitor, rewrite_value);
 }
 
@@ -494,6 +509,9 @@ fn traceTableOwnerGcRoots(raw: *anyopaque, visitor: *anyopaque, mark_value: valu
 
 fn relocateTableOwnerGcRoots(raw: *anyopaque, visitor: *anyopaque, rewrite_value: value.WasmGcRewriteValueFn) void {
     const owner: *TableOwner = @ptrCast(@alignCast(raw));
+    var wrapped = Value.obj(owner.wrapper);
+    rewrite_value(visitor, &wrapped);
+    owner.wrapper = wrapped.asObj();
     for (owner.table.elems) |*slot| exec.relocateGcRootSlot(slot, visitor, rewrite_value);
 }
 
@@ -550,7 +568,20 @@ fn tableHostSync(raw: *anyopaque, table: *exec.TableInst, start: usize, len: usi
             owner.refs[index].store(ref.bits, .release);
             gc.barrierValueFrom(owner.wrapper, ref);
         },
-        .numeric, .vector, .exnref => unreachable,
+        .exnref => |maybe_exn| {
+            if (maybe_exn) |exn| {
+                if (exn.wrapper.load(.acquire)) |wrapper| {
+                    const v = Value.obj(wrapper);
+                    owner.refs[index].store(v.bits, .release);
+                    gc.barrierValueFrom(owner.wrapper, v);
+                } else {
+                    owner.refs[index].store(Value.nul().bits, .release);
+                }
+            } else {
+                owner.refs[index].store(Value.nul().bits, .release);
+            }
+        },
+        .numeric, .vector => unreachable,
     };
 }
 
@@ -593,8 +624,10 @@ const FunctionHostContext = struct {
 const InstanceOwner = struct {
     store: *context.Context,
     inst: *exec.Instance,
+    wrapper: *Object,
     bridges: []JsImportBridge,
     coerced_globals: []?*exec.GlobalInst,
+    function_host: ?*FunctionHostContext = null,
 
     fn deinit(self: *InstanceOwner) void {
         exec.destroyInstance(self.store.gpa, self.inst);
@@ -605,6 +638,37 @@ const InstanceOwner = struct {
         self.store.gpa.destroy(self);
     }
 };
+
+fn traceInstanceOwnerGcRoots(raw: *anyopaque, visitor: *anyopaque, mark_value: value.WasmGcMarkValueFn) void {
+    const owner: *InstanceOwner = @ptrCast(@alignCast(raw));
+    exec.traceInstanceGcRoots(@ptrCast(owner.inst), visitor, mark_value);
+    for (owner.bridges) |bridge| mark_value(visitor, bridge.callable);
+    if (owner.function_host) |fh| {
+        mark_value(visitor, Value.obj(fh.instance_object));
+        for (fh.cache) |entry| mark_value(visitor, entry);
+    }
+}
+
+fn relocateInstanceOwnerGcRoots(raw: *anyopaque, visitor: *anyopaque, rewrite_value: value.WasmGcRewriteValueFn) void {
+    const owner: *InstanceOwner = @ptrCast(@alignCast(raw));
+    exec.relocateInstanceGcRoots(@ptrCast(owner.inst), visitor, rewrite_value);
+    for (owner.bridges) |*bridge| rewrite_value(visitor, &bridge.callable);
+    const old_wrapper = owner.wrapper;
+    var wrapped = Value.obj(old_wrapper);
+    rewrite_value(visitor, &wrapped);
+    owner.wrapper = wrapped.asObj();
+    for (owner.inst.globals[owner.inst.module.imported_globals..]) |global| {
+        if (global.barrier_ctx == @as(?*anyopaque, @ptrCast(old_wrapper))) {
+            global.barrier_ctx = @ptrCast(owner.wrapper);
+        }
+    }
+    if (owner.function_host) |fh| {
+        var host_obj = Value.obj(fh.instance_object);
+        rewrite_value(visitor, &host_obj);
+        fh.instance_object = host_obj.asObj();
+        for (fh.cache) |*entry| rewrite_value(visitor, entry);
+    }
+}
 
 fn setData(a: std.mem.Allocator, rs: *Shape, obj: *Object, name: []const u8, v: Value, attrs: value.PropAttr) !void {
     try obj.setOwn(a, rs, name, v);
@@ -1015,10 +1079,15 @@ fn memoryConstructor(ctx: *anyopaque, _: Value, args: []const Value) value.HostE
     const owner = try store.gpa.create(MemoryOwner);
     errdefer store.gpa.destroy(owner);
     owner.* = .{ .store = store, .mem = mem, .wrapper = object };
+    owner.gc_state = .{
+        .context = @ptrCast(owner),
+        .relocate = relocateMemoryOwnerGcRoots,
+    };
     const buffer = try makeMemoryBuffer(self, store, mem);
     const state = try object.wasmMemoryState(self.arena);
     state.mem = @ptrCast(owner);
     state.buffer_obj = buffer;
+    state.gc_state = &owner.gc_state;
     mem.on_grow = memoryDidGrow;
     mem.on_relocate_lock = memoryRelocationLock;
     mem.on_relocate_unlock = memoryRelocationUnlock;
@@ -1077,12 +1146,28 @@ fn tableRefFromValue(self: *Interpreter, store: *context.Context, inst: ?*exec.I
             try jsToWasmGcReference(self, inst, elem_type, input);
         return .{ .value = if (is_exception) input else Value.nul(), .slot = slot };
     };
-    if (input.isNull()) return .{ .value = Value.nul(), .slot = .{ .funcref = null } };
+    const ref_type = elem_type.refType();
+    if (input.isNull()) {
+        if (ref_type) |reference| {
+            if (!reference.nullable)
+                return self.throwError("TypeError", "WebAssembly non-nullable function reference cannot be null");
+        }
+        return .{ .value = Value.nul(), .slot = .{ .funcref = null } };
+    }
     const object = languageObject(input) orelse return self.throwError("TypeError", "WebAssembly.Table value must be null or a WebAssembly function");
     const state = object.wasmFunction() orelse return self.throwError("TypeError", "WebAssembly.Table value must be null or a WebAssembly function");
     const owner: *FunctionOwner = @ptrCast(@alignCast(state.func orelse return self.throwError("TypeError", "WebAssembly function is unavailable")));
     if (owner.store != store) return self.throwError("TypeError", "WebAssembly function belongs to a different store");
-    return .{ .value = input, .slot = .{ .funcref = @ptrCast(owner.func) } };
+    const slot: exec.ValueSlot = .{ .funcref = @ptrCast(owner.func) };
+    if (ref_type) |reference| {
+        if (reference.heap == .nofunc)
+            return self.throwError("TypeError", "WebAssembly function does not match nofuncref");
+        if (reference.heap.concreteIndex() != null) {
+            if (!exec.gcReferenceSlotMatches(inst, slot, elem_type))
+                return self.throwError("TypeError", "WebAssembly function signature does not match reference type");
+        }
+    }
+    return .{ .value = input, .slot = slot };
 }
 
 fn tableFromThis(self: *Interpreter, this: Value, operation: []const u8) value.HostError!*TableOwner {
@@ -1754,8 +1839,12 @@ fn wasmSpecInvokeBits(ctx: *anyopaque, _: Value, args: []const Value) value.Host
 }
 
 fn globalValue(self: *Interpreter, glob: *exec.GlobalInst) value.HostError!Value {
-    if (glob.type.val.refType() != null)
+    if (glob.type.val.refType() != null) {
+        const previous = active_wasm_interp;
+        active_wasm_interp = @ptrCast(self);
+        defer active_wasm_interp = previous;
         return wasmSlotToJs(self, glob.type.val, glob.value, glob.owner_instance);
+    }
     return switch (glob.type.val) {
         .i32 => Value.num(@floatFromInt(@as(i32, @bitCast(@as(u32, @truncate(glob.value.numericBits())))))),
         .i64 => try self.makeBigInt(@as(i64, @bitCast(glob.value.numericBits()))),
@@ -1944,6 +2033,8 @@ fn exceptionConstructor(ctx: *anyopaque, _: Value, args: []const Value) value.Ho
         return self.throwError("TypeError", "WebAssembly.Exception cannot be constructed with WebAssembly.JSTag");
     if (args.len < 2) return self.throwError("TypeError", "WebAssembly.Exception requires a payload sequence");
     const payload_values = try sequenceValues(self, args[1]);
+    const root_mark = try self.pushTempRootSlice(payload_values);
+    defer self.restoreTempRoots(root_mark);
     if (args.len > 2 and !args[2].isUndefined() and !args[2].isNull()) {
         const options = languageObject(args[2]) orelse return self.throwError("TypeError", "WebAssembly.Exception options must be an object");
         _ = (try self.getProperty(Value.obj(options), "traceStack")).toBoolean();
@@ -1952,20 +2043,25 @@ fn exceptionConstructor(ctx: *anyopaque, _: Value, args: []const Value) value.Ho
         return self.throwError("TypeError", "WebAssembly.Exception payload length does not match its Tag");
 
     const temporary = try self.arena.alloc(exec.ValueSlot, tag.type.params.len);
-    var externref_count: usize = 0;
-    for (tag.type.params, payload_values, 0..) |kind, entry, index| {
-        temporary[index] = try jsToWasmSlot(self, store, tag.owner_instance, kind, entry);
-        if (kind == .externref) externref_count += 1;
+    var externrefs_list: std.ArrayListUnmanaged(Value) = .empty;
+    defer externrefs_list.deinit(store.gpa);
+    for (tag.type.params, 0..) |kind, index| {
+        const entry = self.tempRoot(root_mark + index, payload_values[index]);
+        const slot = try jsToWasmSlot(self, store, tag.owner_instance, kind, entry);
+        temporary[index] = slot;
+        switch (slot) {
+            .externref, .hostref => |v| try externrefs_list.append(store.gpa, v),
+            .exnref => |maybe_exn| if (maybe_exn) |nested| {
+                if (nested.wrapper.load(.acquire)) |w| try externrefs_list.append(store.gpa, Value.obj(w));
+                for (nested.externrefs) |v| try externrefs_list.append(store.gpa, v);
+            },
+            else => {},
+        }
     }
     const payload = try store.gpa.dupe(exec.ValueSlot, temporary);
     errdefer store.gpa.free(payload);
-    const externrefs = try store.gpa.alloc(Value, externref_count);
+    const externrefs = try store.gpa.dupe(Value, externrefs_list.items);
     errdefer store.gpa.free(externrefs);
-    var externref_index: usize = 0;
-    for (payload) |slot| if (slot == .externref) {
-        externrefs[externref_index] = slot.externref;
-        externref_index += 1;
-    };
     const exception = try store.gpa.create(value.WasmException);
     errdefer store.gpa.destroy(exception);
     exception.* = .{
@@ -1982,7 +2078,11 @@ fn exceptionConstructor(ctx: *anyopaque, _: Value, args: []const Value) value.Ho
     object.* = .{ .proto = try constructedPrototype(self, descriptor.proto) };
     const state = try object.wasmExceptionState(self.arena);
     state.exception = exception;
-    state.payload_values = try self.arena.dupe(Value, payload_values);
+    const rooted_payload = if (self.gc != null)
+        self.gc_temp_roots.items[root_mark .. root_mark + payload_values.len]
+    else
+        payload_values;
+    state.payload_values = try self.arena.dupe(Value, rooted_payload);
     exception.wrapper.store(object, .release);
     store.appendWasmOwned(.{ .exception = @ptrCast(exception) }) catch |err| {
         state.exception = null;
@@ -2018,7 +2118,10 @@ fn exceptionGetArg(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     const index = try exceptionIndex(self, args[1]);
     if (index >= exception.payload.len)
         return self.throwError("RangeError", "WebAssembly.Exception argument index is out of bounds");
-    return wasmSlotToJs(self, tag.type.params[index], exception.payload[index], null);
+    const previous = active_wasm_interp;
+    active_wasm_interp = @ptrCast(self);
+    defer active_wasm_interp = previous;
+    return wasmSlotToJs(self, tag.type.params[index], exception.payload[index], tag.owner_instance);
 }
 
 fn exceptionStackGetter(ctx: *anyopaque, this: Value, _: []const Value) value.HostError!Value {
@@ -2271,6 +2374,7 @@ fn functionValueFor(
     state.func = @ptrCast(owner);
     state.owner_obj = instance_object;
     cache[index] = Value.obj(object);
+    gc.barrierCellFrom(instance_object, object);
     return cache[index];
 }
 
@@ -2280,11 +2384,16 @@ fn wrapDefinedMemory(self: *Interpreter, descriptor: *InstanceDescriptor, store:
     const owner = try store.gpa.create(MemoryOwner);
     errdefer store.gpa.destroy(owner);
     owner.* = .{ .store = store, .mem = mem, .wrapper = object, .owns_native = false };
+    owner.gc_state = .{
+        .context = @ptrCast(owner),
+        .relocate = relocateMemoryOwnerGcRoots,
+    };
     const buffer = try makeMemoryBuffer(self, store, mem);
     const state = try object.wasmMemoryState(self.arena);
     state.mem = @ptrCast(owner);
     state.buffer_obj = buffer;
     state.owner_obj = instance_object;
+    state.gc_state = &owner.gc_state;
     try store.appendWasmOwned(.{ .memory = @ptrCast(owner) });
     mem.on_grow = memoryDidGrow;
     mem.on_relocate_lock = memoryRelocationLock;
@@ -2338,7 +2447,10 @@ fn wrapDefinedTable(
     errdefer store.gpa.free(refs);
     for (table.elems, 0..) |slot, i| switch (slot) {
         .externref, .hostref => |ref| refs[i].store(ref.bits, .monotonic),
-        .exnref => return self.throwError("TypeError", "exnref table requires the WebAssembly.Exception API"),
+        .exnref => |maybe_exn| if (maybe_exn) |exn| {
+            if (exn.wrapper.load(.acquire)) |wrapper|
+                refs[i].store(Value.obj(wrapper).bits, .monotonic);
+        },
         .funcref => |raw_func| if (raw_func) |raw| {
             const entry: *exec.FuncInst = @ptrCast(@alignCast(raw));
             var func_index: ?u32 = null;
@@ -2485,14 +2597,15 @@ fn instantiateModuleObject(
     const owner = try store.gpa.create(InstanceOwner);
     var owner_registered = false;
     defer if (!owner_registered) store.gpa.destroy(owner);
+    const object = try gc.allocObj(self.arena);
+    object.* = .{ .proto = prototype };
     owner.* = .{
         .store = store,
         .inst = inst,
+        .wrapper = object,
         .bridges = resolved.bridges,
         .coerced_globals = resolved.coerced_globals,
     };
-    const object = try gc.allocObj(self.arena);
-    object.* = .{ .proto = prototype };
     const state = try object.wasmInstanceState(self.arena);
     state.inst = @ptrCast(owner);
     state.module_obj = module_object;
@@ -2502,9 +2615,9 @@ fn instantiateModuleObject(
     const gc_state = try self.arena.create(value.WasmInstanceGcState);
     gc_state.* = .{
         .global_refs = global_refs,
-        .context = @ptrCast(inst),
-        .trace = exec.traceInstanceGcRoots,
-        .relocate = exec.relocateInstanceGcRoots,
+        .context = @ptrCast(owner),
+        .trace = traceInstanceOwnerGcRoots,
+        .relocate = relocateInstanceOwnerGcRoots,
     };
     state.gc_state = gc_state;
     for (inst.globals[module.imported_globals..]) |global| {
@@ -2536,6 +2649,7 @@ fn instantiateModuleObject(
         .inst = inst,
         .cache = function_cache,
     };
+    owner.function_host = function_host;
     inst.function_host = .{ .ctx = @ptrCast(function_host), .resolve = resolveFunctionReference };
     for (resolved.bridges) |*bridge| bridge.inst = inst;
     for (resolved.table_values, 0..) |entry, i| table_cache[i] = entry;

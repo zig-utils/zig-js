@@ -968,8 +968,12 @@ pub fn relocateObjectWasmState(o: *Object, v: anytype) void {
             }
         },
         .wasm_memory => {
-            gc_relocation.rewriteOptionalSlot(v, Object, &cold.rare.wasm_memory.buffer_obj);
-            gc_relocation.rewriteOptionalSlot(v, Object, &cold.rare.wasm_memory.owner_obj);
+            const state = &cold.rare.wasm_memory;
+            gc_relocation.rewriteOptionalSlot(v, Object, &state.buffer_obj);
+            gc_relocation.rewriteOptionalSlot(v, Object, &state.owner_obj);
+            if (state.gc_state) |gc_state|
+                if (gc_state.relocate) |relocate| if (gc_state.context) |context|
+                    relocate(context, @ptrCast(@constCast(v)), Rewriter.rewrite);
         },
         .wasm_table => {
             const state = &cold.rare.wasm_table;

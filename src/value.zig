@@ -2557,7 +2557,7 @@ pub const ObjectRareState = union(ObjectRareTag) {
     // Object edges below participate in GC tracing.
     wasm_module: struct { mod: ?*anyopaque = null }, // *wasm/types.Module
     wasm_instance: struct { inst: ?*anyopaque = null, module_obj: ?*Object = null, import_vals: []const Value = &.{}, exports_obj: ?*Object = null, gc_state: ?*WasmInstanceGcState = null },
-    wasm_memory: struct { mem: ?*anyopaque = null, buffer_obj: ?*Object = null, owner_obj: ?*Object = null }, // *wasm/api.MemoryOwner
+    wasm_memory: struct { mem: ?*anyopaque = null, buffer_obj: ?*Object = null, owner_obj: ?*Object = null, gc_state: ?*WasmOwnerGcState = null }, // *wasm/api.MemoryOwner
     wasm_table: struct {
         table: ?*anyopaque = null,
         refs: []const std.atomic.Value(u64) = &.{},
