@@ -263,20 +263,32 @@ fn isSafeLoopBinaryOperandDepth(
     iv_phi: optimizer.ValueId,
     guarded_limit: optimizer.ValueId,
     id: optimizer.ValueId,
+    visiting_phis: []const optimizer.ValueId,
     depth: u8,
 ) bool {
     if (id == optimizer.ValueNode.none or id >= plan.graph.nodes.len) return true;
     const canon = resolveAlias(plan, members, header, id);
     if (canon == iv_phi) return true;
     if (guarded_limit != optimizer.ValueNode.none and canon == guarded_limit) return true;
+    for (visiting_phis) |active_phi| {
+        if (active_phi == canon) return true;
+    }
     if (depth >= 8) return false;
     const n = plan.graph.nodes[canon];
     return switch (n.kind) {
         .constant, .undefined, .null, .true, .false => true,
         .block_argument => blk: {
             // Only accept a loop-internal phi when every non-self incoming edge
-            // value is recursively proven primitive/safe (e.g. numeric accumulator `sum = 0; sum += arr[i]`).
+            // value is recursively proven primitive/safe (e.g. numeric accumulator
+            // `sum = 0; sum = ((sum + arr[i]) + (i * stride + base)) + (base * inv)`).
+            // Coinductively assume `canon` is safe while checking its incoming edges
+            // so arbitrary-depth pure arithmetic backedges terminate cleanly.
             if (n.block >= members.len or !members[n.block]) break :blk false;
+            if (visiting_phis.len >= 4) break :blk false;
+            var next_visiting: [4]optimizer.ValueId = undefined;
+            @memcpy(next_visiting[0..visiting_phis.len], visiting_phis);
+            next_visiting[visiting_phis.len] = canon;
+            const next_slice = next_visiting[0 .. visiting_phis.len + 1];
             const slot = plan.graph.blockArgumentOrdinal(canon) orelse break :blk false;
             var saw_edge = false;
             for (plan.graph.edges) |e| {
@@ -286,24 +298,7 @@ fn isSafeLoopBinaryOperandDepth(
                 const src = plan.graph.edge_arguments[e.first_argument + slot];
                 const src_canon = resolveAlias(plan, members, header, src);
                 if (src_canon == canon) continue;
-                // Allow a backedge directly updating this phi with pure arithmetic
-                // on this phi and safe operands without infinite recursion.
-                if (e.from < members.len and members[e.from] and src_canon < plan.graph.nodes.len) {
-                    const sn = plan.graph.nodes[src_canon];
-                    switch (sn.kind) {
-                        .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor, .shl, .shr, .ushr => {
-                            const l = resolveAlias(plan, members, header, sn.lhs);
-                            const r = resolveAlias(plan, members, header, sn.rhs);
-                            if (l == canon and isSafeLoopBinaryOperandDepth(plan, chunk, members, header, recv_canon, iv_phi, guarded_limit, r, depth + 1)) continue;
-                            if (r == canon and isSafeLoopBinaryOperandDepth(plan, chunk, members, header, recv_canon, iv_phi, guarded_limit, l, depth + 1)) continue;
-                        },
-                        .inc, .dec, .neg, .pos, .bit_not => {
-                            if (resolveAlias(plan, members, header, sn.lhs) == canon) continue;
-                        },
-                        else => {},
-                    }
-                }
-                if (!isSafeLoopBinaryOperandDepth(plan, chunk, members, header, recv_canon, iv_phi, guarded_limit, src_canon, depth + 1))
+                if (!isSafeLoopBinaryOperandDepth(plan, chunk, members, header, recv_canon, iv_phi, guarded_limit, src_canon, next_slice, depth + 1))
                     break :blk false;
             }
             break :blk saw_edge;
@@ -319,12 +314,12 @@ fn isSafeLoopBinaryOperandDepth(
             // the loop.
             true
         else
-            isSafeLoopBinaryOperandDepth(plan, chunk, members, header, recv_canon, iv_phi, guarded_limit, n.lhs, depth + 1) and
-                isSafeLoopBinaryOperandDepth(plan, chunk, members, header, recv_canon, iv_phi, guarded_limit, n.rhs, depth + 1),
+            isSafeLoopBinaryOperandDepth(plan, chunk, members, header, recv_canon, iv_phi, guarded_limit, n.lhs, visiting_phis, depth + 1) and
+                isSafeLoopBinaryOperandDepth(plan, chunk, members, header, recv_canon, iv_phi, guarded_limit, n.rhs, visiting_phis, depth + 1),
         .not, .neg, .pos, .inc, .dec, .bit_not => if (n.block < members.len and !members[n.block])
             true
         else
-            isSafeLoopBinaryOperandDepth(plan, chunk, members, header, recv_canon, iv_phi, guarded_limit, n.lhs, depth + 1),
+            isSafeLoopBinaryOperandDepth(plan, chunk, members, header, recv_canon, iv_phi, guarded_limit, n.lhs, visiting_phis, depth + 1),
         else => false,
     };
 }
@@ -339,7 +334,7 @@ fn isSafeLoopBinaryOperand(
     guarded_limit: optimizer.ValueId,
     id: optimizer.ValueId,
 ) bool {
-    return isSafeLoopBinaryOperandDepth(plan, chunk, members, header, recv_canon, iv_phi, guarded_limit, id, 0);
+    return isSafeLoopBinaryOperandDepth(plan, chunk, members, header, recv_canon, iv_phi, guarded_limit, id, &.{}, 0);
 }
 
 fn isLengthPropNode(chunk: *const bc.Chunk, node: optimizer.ValueNode) bool {
