@@ -36757,7 +36757,7 @@ fn arrayBufferTransferToImmutableFn(ctx: *anyopaque, this: Value, args: []const 
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().arrayBuffer() == null) return self.throwError("TypeError", "Receiver must be ArrayBuffer");
     if (this.asObj().arrayBuffer().?.is_shared) return self.throwError("TypeError", "transferToImmutable cannot be called on a SharedArrayBuffer");
-    if (this.asObj().arrayBuffer().?.is_wasm_memory) return self.throwError("TypeError", "WebAssembly.Memory buffers cannot be transferred");
+    if (this.asObj().arrayBuffer().?.is_wasm_memory) return self.throwError("TypeError", "Receiver cannot be detached because it is WebAssembly.Memory");
     var roots: OperandFrame(2) = .{};
     roots.enter(self);
     defer roots.leave(self);
@@ -36907,7 +36907,7 @@ fn arrayBufferTransferFn(comptime fixed: bool) value.NativeFn {
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             if (!this.isObject() or this.asObj().arrayBuffer() == null) return self.throwError("TypeError", "Receiver must be ArrayBuffer");
             if (this.asObj().arrayBuffer().?.is_shared) return self.throwError("TypeError", "ArrayBuffer.prototype.transfer called on a SharedArrayBuffer");
-            if (this.asObj().arrayBuffer().?.is_wasm_memory) return self.throwError("TypeError", "WebAssembly.Memory buffers cannot be transferred");
+            if (this.asObj().arrayBuffer().?.is_wasm_memory) return self.throwError("TypeError", "Receiver cannot be detached because it is WebAssembly.Memory");
             var roots: OperandFrame(2) = .{};
             roots.enter(self);
             defer roots.leave(self);

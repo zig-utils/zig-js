@@ -5462,9 +5462,9 @@ test "wasm api Memory grows failure-atomically and detaches the old buffer" {
         \\const grown = memory.buffer;
         \\let limit = false, transfer = false;
         \\try { memory.grow(1); } catch (e) { limit = e instanceof RangeError && memory.buffer === grown; }
-        \\try { grown.transfer(); } catch (e) { transfer = e instanceof TypeError && !grown.detached; }
+        \\try { grown.transfer(); } catch (e) { transfer = e instanceof TypeError && e.message === 'Receiver cannot be detached because it is WebAssembly.Memory' && !grown.detached; }
         \\let clone = false, hostDetach = false;
-        \\try { structuredClone(grown, { transfer: [grown] }); } catch (e) { clone = e.name === 'DataCloneError' && !grown.detached; }
+        \\try { structuredClone(grown, { transfer: [grown] }); } catch (e) { clone = e.name === 'TypeError' && e.message === 'Cannot transfer a WebAssembly.Memory' && !grown.detached; }
         \\try { $262.detachArrayBuffer(grown); } catch (e) { hostDetach = e instanceof TypeError && !grown.detached; }
         \\previous === 1 && old.detached && old.byteLength === 0 && grown !== old &&
         \\grown.byteLength === 131072 && new Uint8Array(grown)[0] === 0x2a &&
