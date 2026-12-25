@@ -18362,6 +18362,24 @@ export fn ZJSContextSetScriptCacheDirectory(ctx: JSContextRef, path: [*c]const u
 
 /// zig-js extension: semantic reachability from every strong realm root in the
 /// value's context group. WeakRef and weak-collection edges do not retain it.
+/// Relocation-stable non-zero identity token for a JS object handle, or 0 for
+/// non-objects / invalid handles. Used by the Objective-C bridge to key its
+/// per-context JSValue wrapper table in O(1) across moving GC cycles.
+export fn ZJSValueObjectIdentity(ctx: JSContextRef, value_ref: JSValueRef) callconv(.c) u64 {
+    const c = ctxForHandleInspection(ctx) orelse return 0;
+    const v = valueFromContext(c, value_ref) orelse return 0;
+    if (!v.isObject()) return 0;
+    const obj = v.asObj();
+    if (obj.is_symbol or obj.is_bigint) return 0;
+    if (c.gc) |heap| {
+        if (heap.cellMetadata(obj)) |metadata| {
+            const raw: u64 = @intCast(@backingInt(metadata.id));
+            return (raw << 1) | 1;
+        }
+    }
+    return @as(u64, @intFromPtr(obj)) & ~@as(u64, 1);
+}
+
 export fn ZJSValueIsReachable(ctx: JSContextRef, value_ref: JSValueRef) callconv(.c) bool {
     const c = ctxFrom(ctx) orelse return false;
     const value_to_find = valueFromContext(c, value_ref) orelse return false;
