@@ -1229,10 +1229,10 @@ pub fn objectConstructor(ctx: *anyopaque, this: Value, args: []const Value) Host
         if (self.active_native) |callee| {
             if (self.new_target.asObj() != callee) {
                 const proto = try self.ctorRealmIntrinsicProto(self.new_target.asObj(), "Object");
-                const proto_root = try self.pushTempRoot(if (proto) |p| Value.obj(p) else Value.undef());
+                const proto_root = try self.pushTempRoot(Value.obj(proto));
                 defer self.restoreTempRoots(proto_root);
                 const obj = (try self.newObject()).asObj();
-                if (proto != null) obj.setProtoAtomic(self.tempRoot(proto_root, Value.obj(proto.?)).asObj());
+                obj.setProtoAtomic(self.tempRoot(proto_root, Value.obj(proto)).asObj());
                 return Value.obj(obj);
             }
         }

@@ -41913,7 +41913,7 @@ fn intlSegmentsContainingFn(ctx: *anyopaque, this: Value, args: []const Value) v
     var cur_units: usize = 0;
     while (pos < input.bytes.len) {
         const nx = segNext(input, pos, gran);
-        const seg_units = if (input.is_flat_latin1) (nx.end - pos) else Interpreter.utf16LenOfString(input.bytes[pos..nx.end]);
+        const seg_units = if (input.flat_latin1) (nx.end - pos) else Interpreter.utf16LenOfString(input.bytes[pos..nx.end]);
         const end_units = cur_units + seg_units;
         if (target_units >= cur_units and target_units < end_units) return try segDataObj(self, input, pos, nx.end, cur_units, gran, nx.word_like);
         pos = nx.end;
@@ -41960,7 +41960,7 @@ fn intlSegmentIterNextFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     const u16pos: usize = if (it_obj.getOwn("\x00u16pos")) |u| @intFromFloat(u.asNum()) else input.utf16Index(pos);
     if (pos >= input.bytes.len) return self.iterResultObj(Value.undef(), true);
     const nx = segNext(input, pos, gran);
-    const seg_units = if (input.is_flat_latin1) (nx.end - pos) else Interpreter.utf16LenOfString(input.bytes[pos..nx.end]);
+    const seg_units = if (input.flat_latin1) (nx.end - pos) else Interpreter.utf16LenOfString(input.bytes[pos..nx.end]);
     try self.setProp(self.tempRoot(this_root, this).asObj(), "\x00pos", Value.num(@floatFromInt(nx.end)));
     try self.setProp(self.tempRoot(this_root, this).asObj(), "\x00u16pos", Value.num(@floatFromInt(u16pos + seg_units)));
     // Reload `input` after setProp in case moving GC relocated `\x00segstr`.
@@ -41987,7 +41987,8 @@ fn intlPluralSelectRangeFn(ctx: *anyopaque, this: Value, args: []const Value) va
     const start_cat = pluralSelectCategory(data, start);
     const end_cat = pluralSelectCategory(data, end);
     const range_cat = cldr_plurals.range(localeLanguage(data.locale), @tagName(start_cat), @tagName(end_cat));
-    return (PluralCategory.fromString(range_cat) orelse .other).value();
+    const cat: PluralCategory = PluralCategory.fromString(range_cat) orelse .other;
+    return cat.value();
 }
 
 /// Binary search a sorted DisplayNames name table for `code` (exact match).

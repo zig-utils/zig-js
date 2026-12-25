@@ -1570,7 +1570,7 @@ pub inline fn getPropAtSite(
             if (parallel_sync and o.is_array) o.unlockProperties();
             defer if (parallel_sync and !o.is_array) o.unlockProperties();
             if (observed_shape) |shape| optimizer_delta.observeShape(@intFromPtr(shape));
-            if (o.is_array and !o.is_arguments and o.c_api_object_owner == null and o.proxyHandler() == null and !o.proxy_revoked and
+            if (o.is_array and !o.is_arguments and o.cApiObjectOwner() == null and o.proxyHandler() == null and !o.proxy_revoked and
                 std.mem.eql(u8, name, "length"))
             {
                 const length = if (parallel_sync) o.arrayLength() else @max(o.elementsItems().len, o.arrayLengthFloor());
@@ -1584,7 +1584,7 @@ pub inline fn getPropAtSite(
             // retaining the observable own-property and accessor
             // checks. A replaced method value is read from the live
             // slot, and any shape transition invalidates the cache.
-            if (o.is_array and !o.is_arguments and o.c_api_object_owner == null and o.proxyHandler() == null and !o.proxy_revoked) {
+            if (o.is_array and !o.is_arguments and o.cApiObjectOwner() == null and o.proxyHandler() == null and !o.proxy_revoked) {
                 if (quickArrayPrototypeData(chunk, instruction, o, name, parallel_sync)) |data| {
                     result = data;
                     if (builtin.is_test) _ = quick_array_prototype_data_hits.fetchAdd(1, .monotonic);
@@ -1593,7 +1593,7 @@ pub inline fn getPropAtSite(
             }
             if (parallel_sync and o.is_array) o.lockProperties();
             defer if (parallel_sync and o.is_array) o.unlockProperties();
-            const plain_ordinary = !o.is_array and !o.is_arguments and o.c_api_object_owner == null and
+            const plain_ordinary = !o.is_array and !o.is_arguments and o.cApiObjectOwner() == null and
                 o.proxyHandler() == null and !o.proxy_revoked and o.moduleNs() == null;
             if (plain_ordinary and !parallel_sync) {
                 // Isolated realms: an own-data hit stays valid on an
@@ -3215,7 +3215,7 @@ fn nativeSetPropertyAtSite(
         if (parallel) object.lockProperties();
         defer if (parallel) object.unlockProperties();
         if (!object.is_array and !object.is_arguments and !object.is_symbol and !object.is_bigint and
-            object.c_api_object_owner == null and object.moduleNs() == null and
+            object.cApiObjectOwner() == null and object.moduleNs() == null and
             (vm.global_object == null or object != vm.global_object.?) and
             object.proxyHandler() == null and !object.proxy_revoked and object.accessorsMap() == null and
             object.attrsMap() == null)
@@ -10374,7 +10374,7 @@ fn runChunk(
                         defer if (parallel_sync) o.unlockProperties();
                         const plain_metadata = o.accessorsMap() == null and o.attrsMap() == null;
                         if (!o.is_array and !o.is_arguments and !o.is_symbol and !o.is_bigint and
-                            o.c_api_object_owner == null and o.moduleNs() == null and
+                            o.cApiObjectOwner() == null and o.moduleNs() == null and
                             o.proxyHandler() == null and !o.proxy_revoked and
                             (vm.global_object == null or o != vm.global_object.?) and (plain_metadata or !parallel_sync))
                         {

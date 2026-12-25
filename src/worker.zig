@@ -360,7 +360,7 @@ const InspectorEventQueue = struct {
         q: *InspectorEventQueue,
         runtime_detached: *const std.atomic.Value(bool),
         detach_fallback: *std.atomic.Value(bool),
-        pending: *std.atomic.Value(usize),
+        pending: *std.atomic.Value(u32),
     ) bool {
         const io = agent.engineIo();
         q.mutex.lockUncancelable(io);
@@ -382,7 +382,7 @@ const InspectorEventQueue = struct {
         q: *InspectorEventQueue,
         runtime_detached: *std.atomic.Value(bool),
         detach_fallback: *std.atomic.Value(bool),
-        pending: *std.atomic.Value(usize),
+        pending: *std.atomic.Value(u32),
     ) void {
         const io = agent.engineIo();
         q.mutex.lockUncancelable(io);

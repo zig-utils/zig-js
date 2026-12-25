@@ -1037,7 +1037,7 @@ const Compiler = struct {
         try self.trap_branches.append(self.allocator, .{ .site = site, .code = code });
     }
 
-    fn emitReloadMem0(self: *Compiler) OptError!void {
+    pub fn emitReloadMem0(self: *Compiler) OptError!void {
         if (!self.uses_mem0) return;
         if (self.mem0_shared) {
             try self.asm_.load64(temp_gpr, ctxMem("mem_views"));

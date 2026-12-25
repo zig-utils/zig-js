@@ -12491,7 +12491,7 @@ export fn JSC__JSObject__create(global: JSContextRef, initial_capacity: usize, c
     const encoded = privateEncodedFromValue(context, machine.tempRoot(created_root, created));
     if (encoded == .empty) return .empty;
     const boxed = privateBoxedFrom(encoded) orelse return .empty;
-    const raw_ref: JSValueRef = @ptrCast(boxed);
+    const raw_ref: *anyopaque = @ptrCast(boxed);
     const protected = valueProtectInContext(context, boxed, raw_ref);
     defer if (protected) {
         _ = valueUnprotectInContext(context, boxed, raw_ref);

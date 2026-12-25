@@ -208,9 +208,6 @@ fn nodeTaintsLoop(kind: optimizer.ValueKind) bool {
         .construct,
         .construct_spread,
         .set_prop,
-        .del_prop,
-        .del_index,
-        .del_var,
         .store_var,
         .store_capture,
         .store_binding_ref,
@@ -243,6 +240,7 @@ fn nodeTaintsLoop(kind: optimizer.ValueKind) bool {
         .init_setter,
         .init_spread,
         .init_prop_computed,
+        .interpreter_value,
         => true,
         else => false,
     };

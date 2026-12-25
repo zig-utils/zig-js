@@ -184,6 +184,10 @@
       "count": 1
     },
     {
+      "path": "src/io_compat.zig",
+      "count": 2
+    },
+    {
       "path": "src/jit.zig",
       "count": 15
     },

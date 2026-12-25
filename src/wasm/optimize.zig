@@ -787,6 +787,15 @@ const OptCompiler = struct {
         self.asm_.patchBranch(br_at, loop_start) catch return error.CodeTooLarge;
     }
 
+    /// Reload cached `mem0_base` (`x27`) and `mem0_len` (`x28`) after any host
+    /// call or blocking wait that may allow a peer thread to grow/relocate
+    /// unshared linear memory 0.
+    pub fn emitReloadMem0(self: *OptCompiler) OptError!void {
+        if (!self.uses_mem0 or self.mem0_shared) return;
+        self.asm_.load64(27, 19, @offsetOf(RuntimeContext, "mem0_base")) catch return error.FrameTooLarge;
+        self.asm_.load64(28, 19, @offsetOf(RuntimeContext, "mem0_len")) catch return error.FrameTooLarge;
+    }
+
     /// Emit one shared cold checkpoint handler + 2-instruction per-site stubs
     /// before the trap stubs so `.interrupted` shares the cold trap table.
     fn emitCheckpointColdTail(self: *OptCompiler) OptError!void {

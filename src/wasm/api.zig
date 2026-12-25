@@ -2389,7 +2389,7 @@ fn resolveImports(self: *Interpreter, store: *context.Context, module: *types.Mo
                     return throwWasmWithProto(self, "LinkError", "mutable WebAssembly global import requires a Global", descriptor.link_error_proto);
                 const slot = if (global_type.val.refType() != null)
                     coerceGlobalSlotWithModule(self, module, global_type.val, imported) catch |err| switch (err) {
-                        error.Thrown => {
+                        error.Throw => {
                             self.exception = Value.undef();
                             return throwWasmWithProto(self, "LinkError", "incompatible WebAssembly global import type", descriptor.link_error_proto);
                         },
