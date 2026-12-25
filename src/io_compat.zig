@@ -143,6 +143,9 @@ test "conditionWaitTimeout preserves signals <= waiters across concurrent signal
     }
 
     // A fresh waiter must still wake on a normal signal (no stranded signal deadlock).
+    // Reset `shared.ready` BEFORE spawning `waiter` so `waiter` cannot store
+    // `true` before main clears it back to `false` and spins forever.
+    shared.ready.store(false, .release);
     var woken = std.atomic.Value(bool).init(false);
     const waiter = try std.Thread.spawn(.{}, struct {
         fn run(s: *State, flag: *std.atomic.Value(bool)) void {
@@ -159,7 +162,6 @@ test "conditionWaitTimeout preserves signals <= waiters across concurrent signal
             s.mutex.unlock(s.io);
         }
     }.run, .{ &shared, &woken });
-    shared.ready.store(false, .release);
     while (!shared.ready.load(.acquire)) std.atomic.spinLoopHint();
     mutex.lockUncancelable(io);
     cond.signal(io);
