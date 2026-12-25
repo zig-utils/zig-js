@@ -346,6 +346,9 @@ pub fn compileAtomic(c: anytype, instr: types.Instr) !void {
             try c.emitHostCallFromSlots("atomic_wait_fn", tmp_base, 6);
             try c.asm_.aluImm32(.cmp, .rax, 2);
             try c.emitTrapIfCond(.a, .external_error);
+            // A peer thread may have grown and reallocated unshared `mem0`
+            // while this thread blocked in `memory.atomic.wait*` on another memory.
+            if (c.uses_mem0 and !c.mem0_shared) try c.emitReloadMem0();
             try c.asm_.movReg32(.rax, .rax);
             c.claimGpr(.rax);
             try c.vstack.append(c.allocator, .{ .gpr = .rax });

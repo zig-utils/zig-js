@@ -1149,7 +1149,16 @@ pub fn memoryGrowAddressed(mem: *MemoryInst, delta: u64) ?u64 {
     while (!mem.grow_lock.tryLock()) std.atomic.spinLoopHint();
     defer mem.grow_lock.unlock();
     const old_pages: u64 = mem.pages();
-    if (delta == 0) return old_pages;
+    if (delta == 0) {
+        // Wasm JS API §4.4.4 requires `grow(0)` on an unshared memory to still
+        // detach the existing ArrayBuffer and create a fresh one.
+        if (mem.shared_storage == null) {
+            if (mem.on_grow) |cb| {
+                if (!cb(mem.on_grow_ctx orelse @ptrCast(mem), mem)) return null;
+            }
+        }
+        return old_pages;
+    }
     const host_limit: u64 = if (mem.address == .i64) MAX_HOST_MEMORY64_PAGES else types.MAX_PAGES;
     const limit = @min(mem.limits.max orelse mem.address.maxMemoryPages(), host_limit);
     if (old_pages >= limit or delta > limit - old_pages) return null;
@@ -1340,6 +1349,7 @@ fn publishGlobalValue(global: *GlobalInst, slot: ValueSlot) void {
 }
 
 pub fn setGlobalValue(global: *GlobalInst, slot: ValueSlot) void {
+    publishSlotException(slot);
     global.value = slot;
     publishGlobalValue(global, slot);
 }
@@ -2188,6 +2198,9 @@ const NativeExecBridge = struct {
             agent.waitInterruptible(storage, @intCast(ea), i64, @bitCast(expected), timeout_ns, interrupt)
         else
             agent.waitInterruptible(storage, @intCast(ea), i32, @bitCast(@as(u32, @truncate(expected))), timeout_ns, interrupt);
+        // Refresh cached memory slices in case another thread grew and
+        // reallocated an unshared memory while this thread was blocked.
+        self.refreshMems(ctx);
         return switch (outcome) {
             .ok => 0,
             .not_equal => 1,
@@ -4595,6 +4608,7 @@ fn publishSlotException(slot: WasmSlot) void {
 
 fn publishStoredException(exception: *js_value.WasmException) void {
     if (exception.published) return;
+    exception.published = true;
     const owner: *Instance = @ptrCast(@alignCast(exception.owner));
     var head = owner.exception_head.load(.acquire);
     while (true) {
@@ -4603,7 +4617,9 @@ fn publishStoredException(exception: *js_value.WasmException) void {
             head = observed;
         } else break;
     }
-    exception.published = true;
+    // Recursively publish any nested `exnref` payloads so `finalizeExceptions`
+    // cannot free inner exceptions reachable through this escaped outer one.
+    for (exception.payload) |slot| publishSlotException(slot);
 }
 
 /// Exception root order is not observable. Sorting exact Value encodings gives
@@ -5708,6 +5724,7 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
             },
             .table_set => {
                 const slot = popSlot(s);
+                publishSlotException(slot);
                 const table = inst.tables[instr.imm.idx];
                 const index = popAddress(s, table.address);
                 if (table.host) |host| host.lock(host.ctx);
@@ -5728,6 +5745,7 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                 const table = inst.tables[instr.imm.idx];
                 const delta = popAddress(s, table.address);
                 const slot = popSlot(s);
+                publishSlotException(slot);
                 try pushAddressGrowResult(s, table.address, tableGrowObserved(table, delta, slot));
             },
             .table_size => {
@@ -5741,6 +5759,7 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                 const table = inst.tables[instr.imm.idx];
                 const count = popAddress(s, table.address);
                 const slot = popSlot(s);
+                publishSlotException(slot);
                 const start = popAddress(s, table.address);
                 if (table.host) |host| host.lock(host.ctx);
                 defer if (table.host) |host| host.unlock(host.ctx);
@@ -5938,7 +5957,13 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                 try pushSlot(s, reference);
             },
             .simd => try executeSimd(s, inst, instr),
-            .atomic => try executeAtomic(s, inst, instr),
+            .atomic => {
+                try executeAtomic(s, inst, instr);
+                // Blocking `memory.atomic.wait*` on a shared memory releases
+                // the mutator so a peer thread can grow and reallocate unshared
+                // `mem0`; refresh cached `mem0` base/len after atomic ops.
+                mem0 = ExecMem0.init(inst);
+            },
             .i32_eqz => {
                 const top = topNumericPtr(s);
                 top.* = @intFromBool(@as(u32, @truncate(top.*)) == 0);

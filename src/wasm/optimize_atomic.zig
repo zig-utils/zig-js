@@ -346,6 +346,9 @@ pub fn compileAtomic(c: anytype, instrs: []const types.Instr, pc: *usize) !void 
             // Return value 0..2 is normal; 0xffff_ffff means trap/interrupt in bridge.
             try c.asm_.compareImmediate32(0, 2);
             try c.emitTrapIfCond(.hi, .external_error);
+            // A peer thread may have grown and reallocated unshared `mem0`
+            // while this thread blocked in `memory.atomic.wait*` on another memory.
+            if (c.uses_mem0 and !c.mem0_shared) try c.emitReloadMem0();
             try c.emitZeroExt32(0, 0);
             std.debug.assert((c.reg_used & 1) == 0);
             c.reg_used |= 1;

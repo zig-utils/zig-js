@@ -2020,8 +2020,7 @@ const Compiler = struct {
             }
         }
         try self.asm_.testReg32(.rax, .rax);
-        const trap_br = try self.asm_.jccPlaceholder(.ne);
-        try self.shared_epilogue_branches.append(self.allocator, trap_br);
+        try self.emitTrapIfCond(.ne, .interrupted);
         // Refresh cached mem0_base/len in case a peer thread grew and relocated
         // unshared linear memory while this thread paused at the checkpoint.
         if (!self.mem0_shared) try self.emitReloadMem0();
@@ -2218,6 +2217,8 @@ const Compiler = struct {
                         },
                         .param_count = ar.params,
                         .result_count = ar.results,
+                        .param_types = ar.param_types,
+                        .result_types = ar.result_types,
                         .base_sp = self.currentSp(),
                         .unreachable_stack = true,
                     });
@@ -2235,7 +2236,10 @@ const Compiler = struct {
                         }
                         self.vstack.shrinkRetainingCapacity(top.base_sp + top.param_count);
                         for (top.base_sp..self.vstack.items.len) |i| {
-                            self.vstack.items[i] = .{ .slot = self.total_locals + @as(u32, @intCast(i)) };
+                            const slot = self.total_locals + @as(u32, @intCast(i));
+                            const pi = i - top.base_sp;
+                            const is_v128 = pi < top.param_types.len and top.param_types[pi] == .v128;
+                            self.vstack.items[i] = if (is_v128) .{ .slot_v128 = slot } else .{ .slot = slot };
                         }
                         self.gpr_used = 0;
                         self.xmm_used = 0;
@@ -2257,7 +2261,9 @@ const Compiler = struct {
                         self.vstack.shrinkRetainingCapacity(top.base_sp);
                         var i: u32 = 0;
                         while (i < top.result_count) : (i += 1) {
-                            try self.vstack.append(self.allocator, .{ .slot = self.total_locals + top.base_sp + i });
+                            const slot = self.total_locals + top.base_sp + i;
+                            const is_v128 = i < top.result_types.len and top.result_types[i] == .v128;
+                            try self.vstack.append(self.allocator, if (is_v128) .{ .slot_v128 = slot } else .{ .slot = slot });
                         }
                         self.gpr_used = 0;
                         self.xmm_used = 0;
@@ -2280,7 +2286,7 @@ const Compiler = struct {
                 self.freeVVal(v);
             },
             .select, .typed_select => {
-                const cond_v = self.popVVal();
+                var cond_v = self.popVVal();
                 const false_v = self.popVVal();
                 const true_v = self.popVVal();
                 if (cond_v == .const_i32) {
@@ -2295,27 +2301,28 @@ const Compiler = struct {
                 }
                 const is_v128 = (instr.op == .typed_select and instr.imm.type == .v128) or
                     true_v.isV128() or false_v.isV128();
+                // Materialize `.flags` before materializing `true_v`/`false_v`
+                // whenever doing so could emit flag-clobbering `xor` (zero imm)
+                // or register spills.
+                if (cond_v == .flags and (is_v128 or false_v != .gpr or true_v != .gpr)) {
+                    cond_v = .{ .gpr = try self.materializeGpr(cond_v, 0) };
+                }
                 if (is_v128) {
                     const t_x = try self.materializeV128(true_v, 0);
                     const f_x = try self.materializeV128(false_v, xmmBit(t_x));
-                    if (cond_v == .flags) {
-                        const keep_true = try self.asm_.jccPlaceholder(cond_v.flags);
-                        try self.asm_.movdqa(t_x, f_x);
-                        self.asm_.patchRel32(keep_true, self.asm_.position()) catch return error.CodeTooLarge;
-                    } else {
-                        const c_r = try self.readGpr(cond_v, 0);
-                        try self.asm_.testReg32(c_r.reg, c_r.reg);
-                        if (c_r.owned) self.gpr_used &= ~regBit(c_r.reg);
-                        const keep_true = try self.asm_.jccPlaceholder(.ne);
-                        try self.asm_.movdqa(t_x, f_x);
-                        self.asm_.patchRel32(keep_true, self.asm_.position()) catch return error.CodeTooLarge;
-                    }
+                    const c_r = try self.readGpr(cond_v, 0);
+                    try self.asm_.testReg32(c_r.reg, c_r.reg);
+                    if (c_r.owned) self.gpr_used &= ~regBit(c_r.reg);
+                    const keep_true = try self.asm_.jccPlaceholder(.ne);
+                    try self.asm_.movdqa(t_x, f_x);
+                    self.asm_.patchRel32(keep_true, self.asm_.position()) catch return error.CodeTooLarge;
                     self.xmm_used &= ~xmmBit(f_x);
                     try self.vstack.append(self.allocator, .{ .v128_xmm = t_x });
                     return;
                 }
-                const f_reg = try self.materializeGpr(false_v, 0);
-                const t_reg = try self.materializeGpr(true_v, regBit(f_reg));
+                const cond_mask: u16 = if (cond_v == .gpr) regBit(cond_v.gpr) else 0;
+                const f_reg = try self.materializeGpr(false_v, cond_mask);
+                const t_reg = try self.materializeGpr(true_v, cond_mask | regBit(f_reg));
                 if (cond_v == .flags) {
                     try self.asm_.cmovcc64(cond_v.flags, f_reg, t_reg);
                 } else {
@@ -2378,12 +2385,14 @@ const Compiler = struct {
                         .if_false_branch = fb,
                     });
                 } else {
-                    const c_reg = try self.materializeGpr(cond_v, 0);
-                    // Preserve condition in temp_gpr across spillAll!
-                    try self.asm_.movReg32(temp_gpr, c_reg);
-                    self.gpr_used &= ~regBit(c_reg);
+                    // Spill the full stack (including cond_v) BEFORE reading the
+                    // condition so `spillEntryAt` can never clobber `temp_gpr`.
+                    try self.vstack.append(self.allocator, cond_v);
                     try self.spillAll();
-                    try self.asm_.testReg32(temp_gpr, temp_gpr);
+                    const spilled_cond = self.popVVal();
+                    const c_r = try self.readGpr(spilled_cond, 0);
+                    try self.asm_.testReg32(c_r.reg, c_r.reg);
+                    if (c_r.owned) self.gpr_used &= ~regBit(c_r.reg);
                     const fb = try self.asm_.jccPlaceholder(.e);
                     try self.control.append(self.allocator, .{
                         .kind = .@"if",
@@ -2464,26 +2473,26 @@ const Compiler = struct {
                     return;
                 }
 
-                // General path: evaluate condition, spill stack, conditionally branch.
-                const c_reg = try self.materializeGpr(cond_v, 0);
-                try self.asm_.movReg32(temp_gpr, c_reg);
-                self.gpr_used &= ~regBit(c_reg);
+                // General path: spill stack (including cond_v) first so
+                // `spillEntryAt` cannot clobber `temp_gpr`, then test & branch.
+                try self.vstack.append(self.allocator, cond_v);
                 try self.spillAll();
-                try self.asm_.testReg32(temp_gpr, temp_gpr);
+                const spilled_cond = self.popVVal();
+                const c_r = try self.readGpr(spilled_cond, 0);
+                try self.asm_.testReg32(c_r.reg, c_r.reg);
+                if (c_r.owned) self.gpr_used &= ~regBit(c_r.reg);
                 const skip = try self.asm_.jccPlaceholder(.e);
                 try self.emitBranchTransferAndJump(depth);
                 self.asm_.patchRel32(skip, self.asm_.position()) catch return error.CodeTooLarge;
             },
             .br_table => {
                 const bt = instr.imm.br_table;
-                const idx_v = self.popVVal();
-                const idx_r = try self.materializeGpr(idx_v, 0);
-                try self.asm_.movReg32(temp_gpr, idx_r);
-                self.gpr_used &= ~regBit(idx_r);
+                // Spill everything (including index) first so `spillEntryAt`
+                // cannot clobber `temp_gpr`, then load index into `rax`.
                 try self.spillAll();
-
-                // Save zero-extended index in rax (free after spillAll).
-                try self.asm_.movReg32(.rax, temp_gpr);
+                const idx_v = self.popVVal();
+                try self.loadIntoExactGpr(idx_v, .rax);
+                try self.asm_.movReg32(.rax, .rax);
                 if (bt.targets.len <= 8) {
                     for (bt.targets, 0..) |t_depth, ti| {
                         try self.asm_.aluImm32(.cmp, .rax, @intCast(ti));
@@ -2636,11 +2645,14 @@ const Compiler = struct {
                 const pc: u32 = @intCast(ft.params.len);
                 const rc: u32 = @intCast(ft.results.len);
 
-                const elem_v = self.popVVal();
-                const elem_r = try self.materializeGpr(elem_v, 0);
-                try self.asm_.movReg32(temp_gpr, elem_r);
-                self.gpr_used &= ~regBit(elem_r);
+                // Spill everything (including elem index) BEFORE reading it so
+                // `spillEntryAt` cannot clobber `temp_gpr`, and preserve all 64
+                // bits for `table64`.
                 try self.spillAll();
+                const elem_v = self.popVVal();
+                const elem_r = try self.readGpr(elem_v, 0);
+                try self.asm_.movReg64(temp_gpr, elem_r.reg);
+                if (elem_r.owned) self.gpr_used &= ~regBit(elem_r.reg);
 
                 const sp_before = self.currentSp();
                 const arg_base = self.total_locals + (sp_before - pc);
@@ -2748,11 +2760,14 @@ const Compiler = struct {
                 const ft = self.mod.funcTypeAt(ci.type_index).?;
                 const pc: u32 = @intCast(ft.params.len);
 
-                const elem_v = self.popVVal();
-                const elem_r = try self.materializeGpr(elem_v, 0);
-                try self.asm_.movReg32(temp_gpr, elem_r);
-                self.gpr_used &= ~regBit(elem_r);
+                // Spill everything (including elem index) BEFORE reading it so
+                // `spillEntryAt` cannot clobber `temp_gpr`, and preserve all 64
+                // bits for `table64`.
                 try self.spillAll();
+                const elem_v = self.popVVal();
+                const elem_r = try self.readGpr(elem_v, 0);
+                try self.asm_.movReg64(temp_gpr, elem_r.reg);
+                if (elem_r.owned) self.gpr_used &= ~regBit(elem_r.reg);
 
                 const sp_before = self.currentSp();
                 const arg_base = self.total_locals + (sp_before - pc);
@@ -3227,8 +3242,11 @@ const Compiler = struct {
                     .i64_store, .f64_store => 8,
                     else => unreachable,
                 };
-                const val_v = self.popVVal();
+                var val_v = self.popVVal();
                 const addr_v = self.popVVal();
+                // Materialize deferred `.flags` before `emitMemBoundsCheck`
+                // mutates RFLAGS.
+                if (val_v == .flags) val_v = .{ .gpr = try self.materializeGpr(val_v, 0) };
                 const val_mask: u16 = switch (val_v) {
                     .gpr => |r| regBit(r),
                     else => 0,
@@ -3293,7 +3311,7 @@ const Compiler = struct {
             .i32_ge_s,
             .i32_ge_u,
             => {
-                const rhs_v = self.popVVal();
+                var rhs_v = self.popVVal();
                 const lhs_v = self.popVVal();
                 if (lhs_v == .const_i32 and rhs_v == .const_i32) {
                     const a = lhs_v.const_i32;
@@ -3329,8 +3347,10 @@ const Compiler = struct {
                     .i32_ge_u => .ae,
                     else => unreachable,
                 };
+                if (rhs_v == .flags) rhs_v = .{ .gpr = try self.materializeGpr(rhs_v, 0) };
                 try self.materializeFlags();
-                const lhs = try self.readGpr(lhs_v, 0);
+                const rhs_mask: u16 = if (rhs_v == .gpr) regBit(rhs_v.gpr) else 0;
+                const lhs = try self.readGpr(lhs_v, rhs_mask);
                 if (rhs_v == .const_i32) {
                     try self.asm_.aluImm32(.cmp, lhs.reg, rhs_v.const_i32);
                 } else {
@@ -3352,7 +3372,7 @@ const Compiler = struct {
             .i64_ge_s,
             .i64_ge_u,
             => {
-                const rhs_v = self.popVVal();
+                var rhs_v = self.popVVal();
                 const lhs_v = self.popVVal();
                 if (lhs_v == .const_i64 and rhs_v == .const_i64) {
                     const a = lhs_v.const_i64;
@@ -3388,8 +3408,10 @@ const Compiler = struct {
                     .i64_ge_u => .ae,
                     else => unreachable,
                 };
+                if (rhs_v == .flags) rhs_v = .{ .gpr = try self.materializeGpr(rhs_v, 0) };
                 try self.materializeFlags();
-                const lhs = try self.readGpr(lhs_v, 0);
+                const rhs_mask: u16 = if (rhs_v == .gpr) regBit(rhs_v.gpr) else 0;
+                const lhs = try self.readGpr(lhs_v, rhs_mask);
                 if (rhs_v == .const_i64 and rhs_v.const_i64 >= std.math.minInt(i32) and rhs_v.const_i64 <= std.math.maxInt(i32)) {
                     try self.asm_.aluImm64(.cmp, lhs.reg, @intCast(rhs_v.const_i64));
                 } else {
@@ -3403,7 +3425,7 @@ const Compiler = struct {
 
             // ---- Integer unary ops ----------------------------------------
             .i32_clz, .i32_ctz, .i32_popcnt => {
-                const v = self.popVVal();
+                var v = self.popVVal();
                 if (v == .const_i32) {
                     const u: u32 = @bitCast(v.const_i32);
                     const res: i32 = switch (instr.op) {
@@ -3415,6 +3437,8 @@ const Compiler = struct {
                     try self.vstack.append(self.allocator, .{ .const_i32 = res });
                     return;
                 }
+                if (v == .flags) v = .{ .gpr = try self.materializeGpr(v, 0) };
+                try self.materializeFlags();
                 const dst = try self.materializeGpr(v, 0);
                 switch (instr.op) {
                     .i32_popcnt => try self.asm_.popcnt32(dst, dst),
@@ -3442,7 +3466,7 @@ const Compiler = struct {
                 try self.vstack.append(self.allocator, .{ .gpr = dst });
             },
             .i64_clz, .i64_ctz, .i64_popcnt => {
-                const v = self.popVVal();
+                var v = self.popVVal();
                 if (v == .const_i64) {
                     const u: u64 = @bitCast(v.const_i64);
                     const res: i64 = switch (instr.op) {
@@ -3454,6 +3478,8 @@ const Compiler = struct {
                     try self.vstack.append(self.allocator, .{ .const_i64 = res });
                     return;
                 }
+                if (v == .flags) v = .{ .gpr = try self.materializeGpr(v, 0) };
+                try self.materializeFlags();
                 const dst = try self.materializeGpr(v, 0);
                 switch (instr.op) {
                     .i64_popcnt => try self.asm_.popcnt64(dst, dst),
@@ -3538,7 +3564,11 @@ const Compiler = struct {
                     .i32_xor => .xor_,
                     else => unreachable,
                 };
-                const dst = try self.materializeGpr(lhs_v, 0);
+                if (rhs_v == .flags) rhs_v = .{ .gpr = try self.materializeGpr(rhs_v, 0) };
+                if (lhs_v == .flags) lhs_v = .{ .gpr = try self.materializeGpr(lhs_v, if (rhs_v == .gpr) regBit(rhs_v.gpr) else 0) };
+                try self.materializeFlags();
+                const rhs_mask: u16 = if (rhs_v == .gpr) regBit(rhs_v.gpr) else 0;
+                const dst = try self.materializeGpr(lhs_v, rhs_mask);
                 if (rhs_v == .const_i32) {
                     if (rhs_v.const_i32 != 0 or instr.op == .i32_and) {
                         try self.asm_.aluImm32(alu, dst, rhs_v.const_i32);
@@ -3559,6 +3589,9 @@ const Compiler = struct {
                     try self.vstack.append(self.allocator, .{ .const_i32 = lhs_v.const_i32 *% rhs_v.const_i32 });
                     return;
                 }
+                if (rhs_v == .flags) rhs_v = .{ .gpr = try self.materializeGpr(rhs_v, 0) };
+                if (lhs_v == .flags) lhs_v = .{ .gpr = try self.materializeGpr(lhs_v, if (rhs_v == .gpr) regBit(rhs_v.gpr) else 0) };
+                try self.materializeFlags();
                 if ((lhs_v == .const_i32 and rhs_v != .const_i32) or
                     (lhs_v != .gpr and rhs_v == .gpr))
                 {
@@ -3603,15 +3636,16 @@ const Compiler = struct {
                     try self.vstack.append(self.allocator, .{ .gpr = dst });
                     return;
                 }
-                const dst = try self.materializeGpr(lhs_v, 0);
+                const rhs_mask: u16 = if (rhs_v == .gpr) regBit(rhs_v.gpr) else 0;
+                const dst = try self.materializeGpr(lhs_v, rhs_mask);
                 const rhs = try self.readGpr(rhs_v, regBit(dst));
                 try self.asm_.imulReg32(dst, rhs.reg);
                 if (rhs.owned) self.gpr_used &= ~regBit(rhs.reg);
                 try self.vstack.append(self.allocator, .{ .gpr = dst });
             },
             .i32_shl, .i32_shr_s, .i32_shr_u, .i32_rotl, .i32_rotr => {
-                const rhs_v = self.popVVal();
-                const lhs_v = self.popVVal();
+                var rhs_v = self.popVVal();
+                var lhs_v = self.popVVal();
                 if (lhs_v == .const_i32 and rhs_v == .const_i32) {
                     const a: u32 = @bitCast(lhs_v.const_i32);
                     const s: u5 = @truncate(@as(u32, @bitCast(rhs_v.const_i32)));
@@ -3626,6 +3660,9 @@ const Compiler = struct {
                     try self.vstack.append(self.allocator, .{ .const_i32 = res });
                     return;
                 }
+                if (rhs_v == .flags) rhs_v = .{ .gpr = try self.materializeGpr(rhs_v, 0) };
+                if (lhs_v == .flags) lhs_v = .{ .gpr = try self.materializeGpr(lhs_v, if (rhs_v == .gpr) regBit(rhs_v.gpr) else 0) };
+                try self.materializeFlags();
                 const sop: Assembler.ShiftOp = switch (instr.op) {
                     .i32_shl => .shl,
                     .i32_shr_s => .sar,
@@ -3641,7 +3678,8 @@ const Compiler = struct {
                     try self.vstack.append(self.allocator, .{ .gpr = dst });
                     return;
                 }
-                const dst = try self.materializeGpr(lhs_v, regBit(.rcx));
+                const rhs_mask: u16 = if (rhs_v == .gpr) regBit(rhs_v.gpr) else 0;
+                const dst = try self.materializeGpr(lhs_v, regBit(.rcx) | rhs_mask);
                 try self.evictGpr(.rcx, regBit(dst));
                 try self.loadIntoExactGpr(rhs_v, .rcx);
                 try self.asm_.shiftCl32(sop, dst);
@@ -3915,6 +3953,7 @@ const Compiler = struct {
                     .i64_xor => .xor_,
                     else => unreachable,
                 };
+                try self.materializeFlags();
                 const dst = try self.materializeGpr(lhs_v, 0);
                 if (rhs_v == .const_i64 and rhs_v.const_i64 >= std.math.minInt(i32) and rhs_v.const_i64 <= std.math.maxInt(i32)) {
                     if (rhs_v.const_i64 != 0 or instr.op == .i64_and) {
@@ -3934,6 +3973,7 @@ const Compiler = struct {
                     try self.vstack.append(self.allocator, .{ .const_i64 = lhs_v.const_i64 *% rhs_v.const_i64 });
                     return;
                 }
+                try self.materializeFlags();
                 if ((lhs_v == .const_i64 and rhs_v != .const_i64) or
                     (lhs_v != .gpr and rhs_v == .gpr))
                 {
@@ -4011,6 +4051,7 @@ const Compiler = struct {
                     .i64_rotr => .ror,
                     else => unreachable,
                 };
+                try self.materializeFlags();
                 if (rhs_v == .const_i64) {
                     const s: u6 = @truncate(@as(u64, @bitCast(rhs_v.const_i64)));
                     const dst = try self.materializeGpr(lhs_v, 0);

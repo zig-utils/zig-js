@@ -1091,11 +1091,7 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
             if (accr.owned) c.releaseXmm(accr.reg);
             try c.vstack.append(c.allocator, .{ .v128_xmm = r });
         },
-        .i8x16_relaxed_laneselect,
-        .i16x8_relaxed_laneselect,
-        .i32x4_relaxed_laneselect,
-        .i64x2_relaxed_laneselect,
-        => {
+        .i8x16_relaxed_laneselect => {
             // pblendvb(dst=right, src=left) uses implicit xmm0 byte-MSB mask:
             // dst = (msb(xmm0) ? left : right).
             const mask_v = c.popVVal();
@@ -1115,6 +1111,25 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
             if (mask_in_xmm0) c.releaseXmm(.xmm0);
             if (left_r.owned) c.releaseXmm(left_r.reg);
             try c.vstack.append(c.allocator, .{ .v128_xmm = right });
+        },
+        .i16x8_relaxed_laneselect,
+        .i32x4_relaxed_laneselect,
+        .i64x2_relaxed_laneselect,
+        => {
+            // Lower multi-byte lane relaxed_laneselect to v128.bitselect:
+            // (left & mask) | (right & ~mask).
+            const mask_v = c.popVVal();
+            const right_v = c.popVVal();
+            const left_v = c.popVVal();
+            const mask = try c.materializeV128(mask_v, 0);
+            const left = try c.materializeV128(left_v, xmmBit(mask));
+            const right_r = try c.readV128(right_v, xmmBit(mask) | xmmBit(left));
+            try c.asm_.pand(left, mask);
+            try c.asm_.pandn(mask, right_r.reg);
+            try c.asm_.por(left, mask);
+            c.releaseXmm(mask);
+            if (right_r.owned) c.releaseXmm(right_r.reg);
+            try c.vstack.append(c.allocator, .{ .v128_xmm = left });
         },
 
         // ---- Register-allocated integer/float unary, rounding, widen, convert --
