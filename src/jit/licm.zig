@@ -45,7 +45,8 @@ pub const HoistKind = enum(u8) {
 pub const HoistGuardFlags = packed struct(u8) {
     clean_prototype: bool = false,
     no_detach_or_resize: bool = false,
-    _reserved: u6 = 0,
+    is_array_or_typed_array: bool = false,
+    _reserved: u5 = 0,
 };
 
 pub const HoistedNode = struct {
@@ -84,6 +85,12 @@ pub const AffineStrengthReduction = struct {
     /// codegen must emit a preheader safe-integer range guard on `base_node` before
     /// using the additive recurrence so IEEE-754 rounding (`1e16 + 1`) is preserved.
     requires_safe_int_base_guard: bool = false,
+    /// True when the loop's trip count / IV range is not statically proven to keep
+    /// `|iv * stride|` (and `|base + iv * stride|`) within IEEE-754 exact safe
+    /// integer bounds, so codegen must guard `|iv| <= max_safe_iv_magnitude` (#165).
+    requires_trip_count_safe_int_guard: bool = false,
+    /// Maximum exact safe magnitude of `iv` for this affine recurrence (#165).
+    max_safe_iv_magnitude: i64 = 0,
 };
 
 pub const Stats = struct {
@@ -195,7 +202,7 @@ pub const LicmPlan = struct {
                         return error.HoistedAcrossEffectBarrier;
                     if (plan.blocks[h.target_preheader].successor_count != 1)
                         return error.PreheaderNotDominatingOrigin;
-                    if (!h.guards.clean_prototype or !h.guards.no_detach_or_resize)
+                    if (!h.guards.clean_prototype or !h.guards.no_detach_or_resize or !h.guards.is_array_or_typed_array)
                         return error.HoistedAcrossEffectBarrier;
                     if (loopHasEffectBarrier(plan, chunk, &rep, &bce, loop, node.lhs))
                         return error.HoistedAcrossEffectBarrier;
@@ -261,6 +268,20 @@ pub const LicmPlan = struct {
             if (stride_val != sr.stride) return error.InvalidStrengthReduction;
 
             if (sr.stride < 0 and ivMayHitZero(iv)) return error.InvalidStrengthReduction;
+            if (!ivHasLoopExitBound(plan, loop, sr.iv_phi)) return error.InvalidStrengthReduction;
+
+            const abs_stride: i64 = if (sr.stride < 0) -sr.stride else sr.stride;
+            const expected_max_iv: i64 = if (sr.target_node == sr.mul_node)
+                @divTrunc(max_safe_int, abs_stride)
+            else
+                @divTrunc(@divTrunc(max_safe_int, 2), abs_stride);
+            if (sr.max_safe_iv_magnitude != expected_max_iv or expected_max_iv <= 0)
+                return error.InvalidStrengthReduction;
+            if (ivConstantBoundMagnitude(plan, loop, iv)) |const_mag| {
+                if (const_mag > expected_max_iv) return error.InvalidStrengthReduction;
+            } else if (!sr.requires_trip_count_safe_int_guard) {
+                return error.InvalidStrengthReduction;
+            }
 
             if (sr.target_node == sr.mul_node) {
                 if (sr.base_node != optimizer.ValueNode.none or sr.negated_mul or sr.requires_safe_int_base_guard)
@@ -839,9 +860,50 @@ fn ivMayHitZero(iv: bounds_check.InductionVar) bool {
     return false;
 }
 
+fn ivExitBranchCmp(plan: *const optimizer.Plan, loop: *const NaturalLoop, iv_phi: optimizer.ValueId) ?struct {
+    cmp: optimizer.ValueNode,
+    other_id: optimizer.ValueId,
+} {
+    const nodes = plan.graph.nodes;
+    for (plan.graph.branches) |br| {
+        if (br.block >= plan.blocks.len or !loop.contains(br.block)) continue;
+        const exits_loop = !loop.contains(br.true_block) or !loop.contains(br.false_block);
+        if (!exits_loop) continue;
+        if (br.predicate >= nodes.len) continue;
+        var pred = nodes[br.predicate];
+        if (pred.kind == .branch_predicate and pred.lhs < nodes.len) pred = nodes[pred.lhs];
+        if (pred.kind == .not and pred.lhs < nodes.len) pred = nodes[pred.lhs];
+        switch (pred.kind) {
+            .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict => {},
+            else => continue,
+        }
+        const l = resolveSinglePredChain(&plan.graph, pred.lhs);
+        const r = resolveSinglePredChain(&plan.graph, pred.rhs);
+        if (l == iv_phi) return .{ .cmp = pred, .other_id = r };
+        if (r == iv_phi) return .{ .cmp = pred, .other_id = l };
+    }
+    return null;
+}
+
+fn ivHasLoopExitBound(plan: *const optimizer.Plan, loop: *const NaturalLoop, iv_phi: optimizer.ValueId) bool {
+    return ivExitBranchCmp(plan, loop, iv_phi) != null;
+}
+
+fn ivConstantBoundMagnitude(plan: *const optimizer.Plan, loop: *const NaturalLoop, iv: bounds_check.InductionVar) ?i64 {
+    if (iv.init_kind != .constant_int) return null;
+    const hit = ivExitBranchCmp(plan, loop, iv.phi_id) orelse return null;
+    const bound = constantSafeInt(plan.graph.nodes, hit.other_id) orelse return null;
+    const init_abs: i64 = if (iv.init_const < 0) -iv.init_const else iv.init_const;
+    const bound_abs: i64 = if (bound < 0) -bound else bound;
+    const step_abs: i64 = if (iv.step < 0) -@as(i64, iv.step) else @as(i64, iv.step);
+    return std.math.add(i64, @max(init_abs, bound_abs), step_abs) catch null;
+}
+
 fn blockHasEarlierEffect(
     plan: *const optimizer.Plan,
     chunk: *const bc.Chunk,
+    cfg: *const CfgAnalysis,
+    loop: *const NaturalLoop,
     target_node: optimizer.ValueNode,
     cur_block: u32,
 ) bool {
@@ -851,6 +913,16 @@ fn blockHasEarlierEffect(
         if (!earlier.may_have_effect) continue;
         if (isLengthPropertyRead(earlier, chunk) and earlier.lhs == target_node.lhs) continue;
         return true;
+    }
+    if (cur_block == loop.header) return false;
+    // Also check any earlier loop block reachable from `loop.header` before `cur_block`
+    // (on the first iteration, effects in those blocks execute before `cur_block`, #166).
+    const n_blocks = cfg.n_blocks;
+    for (plan.graph.nodes) |earlier| {
+        if (earlier.block >= n_blocks or earlier.block == cur_block or !loop.contains(earlier.block)) continue;
+        if (!earlier.may_have_effect) continue;
+        if (isLengthPropertyRead(earlier, chunk) and earlier.lhs == target_node.lhs) continue;
+        if (!cfg.dominates(cur_block, earlier.block)) return true;
     }
     return false;
 }
@@ -988,7 +1060,7 @@ pub fn analyze(plan: *const optimizer.Plan, chunk: *const bc.Chunk, allocator: s
                     plan.blocks[loop.preheader].successor_count == 1 and
                     !loopHasEffectBarrier(plan, chunk, &rep, &bce, loop, node.lhs) and
                     blockDominatesAllLoopExits(&cfg, plan, loop, cur_block) and
-                    !blockHasEarlierEffect(plan, chunk, node, cur_block))
+                    !blockHasEarlierEffect(plan, chunk, &cfg, loop, node, cur_block))
                     .invariant_length_guard
                 else
                     continue;
@@ -1021,6 +1093,7 @@ pub fn analyze(plan: *const optimizer.Plan, chunk: *const bc.Chunk, allocator: s
                         .guards = if (hoist_kind == .invariant_length_guard) .{
                             .clean_prototype = true,
                             .no_detach_or_resize = true,
+                            .is_array_or_typed_array = true,
                         } else .{},
                     });
                     switch (hoist_kind) {
@@ -1062,9 +1135,13 @@ pub fn analyze(plan: *const optimizer.Plan, chunk: *const bc.Chunk, allocator: s
             // Reject negative stride whenever `iv` can reach `0`, because `0 * negative_stride`
             // produces `-0.0` in IEEE-754 whereas an integer-stepped recurrence loses `-0.0`.
             if (stride < 0 and ivMayHitZero(iv)) continue;
+            // Reject loops with no exit bound on `iv` to prevent IEEE-754 precision stall at 2^53 (#165).
+            if (!ivHasLoopExitBound(plan, loop, iv.phi_id)) continue;
 
             const raw_delta = std.math.mul(i64, @as(i64, iv.step), stride) catch continue;
             if (raw_delta > max_safe_int or raw_delta < -max_safe_int) continue;
+            const abs_stride: i64 = if (stride < 0) -stride else stride;
+            const const_bound_mag = ivConstantBoundMagnitude(plan, loop, iv);
 
             const init_mul_const: ?i64 = if (iv.init_kind == .constant_int) blk: {
                 const prod = std.math.mul(i64, iv.init_const, stride) catch continue;
@@ -1074,6 +1151,7 @@ pub fn analyze(plan: *const optimizer.Plan, chunk: *const bc.Chunk, allocator: s
 
             // Check if any pure `add`/`sub` inside `loop` fuses this `mul_id` with an invariant `base`.
             var fused_any = false;
+            const fused_max_iv = @divTrunc(@divTrunc(max_safe_int, 2), abs_stride);
             for (nodes, 0..) |use_node, use_idx| {
                 const use_id: optimizer.ValueId = @intCast(use_idx);
                 if (!isNodeProvenPureBinary(&rep, &bce, plan, use_node)) continue;
@@ -1099,6 +1177,10 @@ pub fn analyze(plan: *const optimizer.Plan, chunk: *const bc.Chunk, allocator: s
                     }
                 }
                 if (base_id == optimizer.ValueNode.none) continue;
+                if (fused_max_iv <= 0) continue;
+                if (const_bound_mag) |mag| {
+                    if (mag > fused_max_iv) continue;
+                }
 
                 const delta = if (negated_mul) -raw_delta else raw_delta;
                 const base_is_safe_int = rep.entryAt(base_id).fact == .int_range;
@@ -1115,12 +1197,19 @@ pub fn analyze(plan: *const optimizer.Plan, chunk: *const bc.Chunk, allocator: s
                     .delta_per_iter = delta,
                     .init_mul_const = init_mul_const,
                     .requires_safe_int_base_guard = !base_is_safe_int,
+                    .requires_trip_count_safe_int_guard = const_bound_mag == null,
+                    .max_safe_iv_magnitude = fused_max_iv,
                 });
                 stats.affine_strength_reductions += 1;
                 fused_any = true;
             }
 
             if (!fused_any) {
+                const mul_max_iv = @divTrunc(max_safe_int, abs_stride);
+                if (mul_max_iv <= 0) continue;
+                if (const_bound_mag) |mag| {
+                    if (mag > mul_max_iv) continue;
+                }
                 try reductions.append(allocator, .{
                     .target_node = mul_id,
                     .mul_node = mul_id,
@@ -1133,6 +1222,8 @@ pub fn analyze(plan: *const optimizer.Plan, chunk: *const bc.Chunk, allocator: s
                     .stride = stride,
                     .delta_per_iter = raw_delta,
                     .init_mul_const = init_mul_const,
+                    .requires_trip_count_safe_int_guard = const_bound_mag == null,
+                    .max_safe_iv_magnitude = mul_max_iv,
                 });
                 stats.affine_strength_reductions += 1;
             }

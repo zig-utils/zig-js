@@ -49,7 +49,11 @@ pub const GuardFlags = packed struct(u8) {
     /// Preheader must check `hoisted_limit` is a primitive number with
     /// `0 <= hoisted_limit <= arr.length` (or `constant_limit <= arr.length`).
     hoisted_limit_le_length: bool = false,
-    _reserved: u4 = 0,
+    /// Elements read into arithmetic/coercion operations must be proven
+    /// primitives (e.g., TypedArray or unboxed-number dense Array) so
+    /// `valueOf()` cannot shrink `.length` mid-loop (#164).
+    primitive_elements_or_typed: bool = false,
+    _reserved: u3 = 0,
 };
 
 pub const AccessKind = enum(u8) {
@@ -304,9 +308,17 @@ fn isSafeLoopBinaryOperandDepth(
             break :blk saw_edge;
         },
         .get_prop => isLengthPropNode(chunk, n) and resolveAlias(plan, members, header, n.lhs) == recv_canon,
-        .get_index => resolveAlias(plan, members, header, n.lhs) == recv_canon and
-            (resolveAlias(plan, members, header, n.rhs) == iv_phi or
-            (if (exactSafeIntOfNode(plan.graph.nodes[resolveAlias(plan, members, header, n.rhs)])) |k| k >= 0 else false)),
+        .get_index => blk: {
+            if (resolveAlias(plan, members, header, n.lhs) != recv_canon) break :blk false;
+            const idx = resolveAlias(plan, members, header, n.rhs);
+            if (idx == iv_phi) break :blk true;
+            // Constant index `k` is only safe when proven `< guarded_limit` (#164).
+            const k = exactSafeIntOfNode(plan.graph.nodes[idx]) orelse break :blk false;
+            if (k < 0) break :blk false;
+            if (guarded_limit >= plan.graph.nodes.len) break :blk false;
+            const lim = exactSafeIntOfNode(plan.graph.nodes[guarded_limit]) orelse break :blk false;
+            break :blk k < lim;
+        },
         .add, .sub, .mul, .div, .mod, .pow, .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict, .bit_and, .bit_or, .bit_xor, .shl, .shr, .ushr => if (n.block < members.len and !members[n.block])
             // Computed outside the loop: any ToPrimitive side effects on its
             // inputs happened before loop entry, and its result is a JS primitive
@@ -366,6 +378,10 @@ fn loopHasUnsafeAccessEffects(
                 if (idx != iv_phi) {
                     const k = exactSafeIntOfNode(nodes[idx]) orelse return true;
                     if (k < 0) return true;
+                    // Reject unbounded constant indices not proven `< guarded_limit` (#164).
+                    if (guarded_limit >= nodes.len) return true;
+                    const lim = exactSafeIntOfNode(nodes[guarded_limit]) orelse return true;
+                    if (k >= lim) return true;
                 }
             },
             .set_index => {
@@ -1092,6 +1108,7 @@ pub fn analyze(
                 .packed_elements_or_typed = true,
                 .clean_prototype = true,
                 .no_detach_or_resize = true,
+                .primitive_elements_or_typed = true,
             };
 
             switch (guard.kind) {
@@ -1114,6 +1131,7 @@ pub fn analyze(
                                     .clean_prototype = true,
                                     .no_detach_or_resize = true,
                                     .hoisted_limit_le_length = true,
+                                    .primitive_elements_or_typed = true,
                                 };
                                 if (iv.step == 1) {
                                     acc.vectorizable_stride = 1;
@@ -1147,6 +1165,7 @@ pub fn analyze(
                                 .clean_prototype = true,
                                 .no_detach_or_resize = true,
                                 .hoisted_limit_le_length = true,
+                                .primitive_elements_or_typed = true,
                             };
                             if (iv.step == 1) {
                                 acc.vectorizable_stride = 1;
@@ -1168,6 +1187,7 @@ pub fn analyze(
                             .clean_prototype = true,
                             .no_detach_or_resize = true,
                             .hoisted_limit_le_length = true,
+                            .primitive_elements_or_typed = true,
                         };
                         if (iv.step == 1) {
                             acc.vectorizable_stride = 1;
@@ -1193,6 +1213,7 @@ pub fn analyze(
                                     .clean_prototype = true,
                                     .no_detach_or_resize = true,
                                     .hoisted_limit_le_length = true,
+                                    .primitive_elements_or_typed = true,
                                 };
                                 if (iv.step == 1) {
                                     acc.vectorizable_stride = 1;

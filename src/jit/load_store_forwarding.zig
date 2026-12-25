@@ -38,6 +38,12 @@ pub const MemoryModelMode = enum(u8) {
 pub const GuardKind = enum(u8) {
     shape_no_getter,
     packed_elements,
+    /// Own data property is proven writable (not frozen/read-only) so `set_prop`
+    /// actually stores the forwarded value (#167).
+    writable_own_data_prop,
+    /// Receiver is a plain JS Array (not a TypedArray that coerces/truncates
+    /// stored elements) with packed elements (#168).
+    packed_plain_array_elements,
 };
 
 pub const ForwardKind = enum(u8) {
@@ -245,6 +251,7 @@ pub const LoadStorePlan = struct {
             const s1 = nodes[ds.dead_store_id];
             const s2 = nodes[ds.overwritten_by_id];
             if (s1.block != s2.block or s1.kind != .set_prop or s2.kind != .set_prop) return error.InvalidDeadStore;
+            if (isLengthProp(chunk, @truncate(s1.immediate))) return error.InvalidDeadStore;
             if (self.mode == .shared_nogil_conservative) {
                 const orig = escape_analysis.originAlloc(nodes, ds.receiver_id) orelse return error.SharedNoGilViolation;
                 if (esc.states[orig] == .global_escape) return error.SharedNoGilViolation;
@@ -1128,7 +1135,7 @@ pub fn analyze(
                                 .forwarded_value = pf.value_id,
                                 .receiver_id = recv,
                                 .kind = fkind,
-                                .requires_guard = .shape_no_getter,
+                                .requires_guard = if (pf.from_store) .writable_own_data_prop else .shape_no_getter,
                             });
                             if (pf.from_store) {
                                 stats.prop_store_to_load_forwarded += 1;
@@ -1151,7 +1158,15 @@ pub fn analyze(
                             esc.states[orig] != .global_escape
                         else
                             false;
-                        if (!recv_non_esc and state.findGuard(recv, .packed_elements) == null) {
+                        // Dynamic-key `.get_index` runs `ToPropertyKey`, which
+                        // may invoke user `toString`/`valueOf` and mutate
+                        // arbitrary properties or object shapes (#169).
+                        const dynamic_key = constIntIndex(nodes, node.rhs) == null;
+                        if (dynamic_key) {
+                            state.killEscapingStateExcept(nodes, &esc, null);
+                            state.killAllPropsFor(nodes, &esc, recv);
+                            state.killGuardsFor(nodes, &esc, recv, null);
+                        } else if (!recv_non_esc and state.findGuard(recv, .packed_elements) == null) {
                             state.killEscapingStateExcept(nodes, &esc, recv);
                         }
                         if (!receiverAllowedForMode(mode, nodes, &esc, recv)) continue;
@@ -1173,20 +1188,26 @@ pub fn analyze(
                         if (state.findElem(nodes, recv, node.rhs)) |fi| {
                             const ef = state.elems.items[fi];
                             const fkind: ForwardKind = if (ef.from_store) .store_to_load_index else .load_to_load_index;
-                            try forwarded.append(allocator, .{
-                                .load_id = nid,
-                                .load_block = b,
-                                .load_origin = node.origin,
-                                .producer_id = ef.producer_id,
-                                .forwarded_value = ef.value_id,
-                                .receiver_id = recv,
-                                .kind = fkind,
-                                .requires_guard = .packed_elements,
-                            });
-                            if (ef.from_store) {
-                                stats.index_store_to_load_forwarded += 1;
-                            } else {
-                                stats.index_load_to_load_forwarded += 1;
+                            // `store_to_load_index` must only forward on canonical
+                            // array indices (`0 <= idx < 2^32 - 1`) and requires
+                            // a plain JS Array guard (TypedArrays coerce writes) (#168).
+                            const can_forward_elem = !ef.from_store or constIntIndex(nodes, node.rhs) != null;
+                            if (can_forward_elem) {
+                                try forwarded.append(allocator, .{
+                                    .load_id = nid,
+                                    .load_block = b,
+                                    .load_origin = node.origin,
+                                    .producer_id = ef.producer_id,
+                                    .forwarded_value = ef.value_id,
+                                    .receiver_id = recv,
+                                    .kind = fkind,
+                                    .requires_guard = if (ef.from_store) .packed_plain_array_elements else .packed_elements,
+                                });
+                                if (ef.from_store) {
+                                    stats.index_store_to_load_forwarded += 1;
+                                } else {
+                                    stats.index_load_to_load_forwarded += 1;
+                                }
                             }
                         } else {
                             try state.elems.append(allocator, .{
@@ -1211,7 +1232,9 @@ pub fn analyze(
                         state.killEscapingStateExcept(nodes, &esc, recv);
                     }
                     // Detect same-block unread `set_prop` overwritten by another `set_prop` on exact same receiver & prop!
-                    if (node.kind == .set_prop and receiverAllowedForMode(mode, nodes, &esc, recv)) {
+                    // Never eliminate `.length` stores: `arr.length = 0; arr.length = 5;` truncates elements (#167).
+                    const known_prop_present = state.findProp(recv, wp.prop_idx) != null;
+                    if (node.kind == .set_prop and !isLengthProp(chunk, wp.prop_idx) and receiverAllowedForMode(mode, nodes, &esc, recv)) {
                         if (state.findProp(recv, wp.prop_idx)) |fi| {
                             const prev = state.props.items[fi];
                             if (prev.unread_set_prop_id) |dead_id| {
@@ -1231,6 +1254,11 @@ pub fn analyze(
                     // A potentially-throwing `set_prop` makes any earlier unread store
                     // on another property/receiver observable if this store throws.
                     if (node.kind == .set_prop) state.clearUnreadStores();
+                    // A `set_prop` on a property not already known present may
+                    // transition `recv`'s hidden class; invalidate prior shape guard (#167).
+                    if (node.kind == .set_prop and !known_prop_present) {
+                        state.killGuardsFor(nodes, &esc, recv, .shape_no_getter);
+                    }
                     state.killProp(nodes, &esc, chunk, recv, wp.prop_idx);
                     if (receiverAllowedForMode(mode, nodes, &esc, recv) and node.rhs < nodes.len) {
                         if (state.findGuard(recv, .shape_no_getter)) |dom_node| {
@@ -1293,13 +1321,15 @@ pub fn analyze(
                         } else {
                             try state.recordGuard(allocator, recv, .packed_elements, nid);
                         }
-                        try state.elems.append(allocator, .{
-                            .receiver = recv,
-                            .index_id = we.index_id,
-                            .producer_id = nid,
-                            .value_id = node.third,
-                            .from_store = true,
-                        });
+                        if (constIntIndex(nodes, we.index_id) != null) {
+                            try state.elems.append(allocator, .{
+                                .receiver = recv,
+                                .index_id = we.index_id,
+                                .producer_id = nid,
+                                .value_id = node.third,
+                                .from_store = true,
+                            });
+                        }
                     }
                 },
             }
