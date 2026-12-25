@@ -666,6 +666,36 @@ pub const BudgetAllocator = struct {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
+    fn allocPagesFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *BudgetAllocator = @ptrCast(@alignCast(ctx));
+        const next = self.reserveWithRecovery(len) orelse return null;
+        const ptr = std.heap.page_allocator.rawAlloc(len, alignment, ret_addr) orelse {
+            self.release(len);
+            return null;
+        };
+        self.recordPeak(next);
+        return ptr;
+    }
+
+    fn freePagesFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *BudgetAllocator = @ptrCast(@alignCast(ctx));
+        std.heap.page_allocator.rawFree(mem, alignment, ret_addr);
+        self.release(mem.len);
+    }
+
+    const pages_vtable: std.mem.Allocator.VTable = .{
+        .alloc = allocPagesFn,
+        .resize = std.mem.Allocator.noResize,
+        .remap = std.mem.Allocator.noRemap,
+        .free = freePagesFn,
+    };
+
+    /// Fresh system pages, charged to the budget `general` stands for, if any.
+    pub fn pagesFor(general: std.mem.Allocator) std.mem.Allocator {
+        if (general.vtable != &vtable) return std.heap.page_allocator;
+        return .{ .ptr = general.ptr, .vtable = &pages_vtable };
+    }
+
     pub fn setRecovery(self: *BudgetAllocator, ctx: *anyopaque, f: RecoveryFn) void {
         self.recover_ctx = ctx;
         self.recover_fn = f;
@@ -1482,6 +1512,20 @@ test "BudgetAllocator enforces outstanding byte limit" {
     a.free(second);
     try std.testing.expectEqual(@as(usize, 0), budget.used.load(.acquire));
     try std.testing.expectEqual(@as(usize, 64), budget.peak.load(.acquire));
+}
+
+test "BudgetAllocator charges the pages of large buffers" {
+    const len = value.large_buffer_bytes;
+    var budget = BudgetAllocator{ .inner = std.testing.allocator, .limit = len + 64 };
+    const a = value.bufferAllocator(budget.allocator(), len);
+    // Raw, as the engine asks for them: alloc() overwrites new memory.
+    const first = a.rawAlloc(len, .@"8", @returnAddress()).?;
+    try std.testing.expectEqual(len, budget.used.load(.acquire));
+    try std.testing.expectEqual(len, budget.peak.load(.acquire));
+    try std.testing.expectEqual(@as(u8, 0), first[len - 1]);
+    try std.testing.expect(a.rawAlloc(len, .@"8", @returnAddress()) == null);
+    a.rawFree(first[0..len], .@"8", @returnAddress());
+    try std.testing.expectEqual(@as(usize, 0), budget.used.load(.acquire));
 }
 
 test "BudgetAllocator accounts resize growth and shrink" {
@@ -17155,6 +17199,68 @@ test "Proxy and detached-buffer TypeErrors match JavaScriptCore" {
         \\try { new Uint8Array(new ArrayBuffer(8), 16); } catch (e) { caught = e.message; }
         \\caught
     );
+}
+
+test "typed arrays read and store the elements of an array-like in turn" {
+    const setup =
+        \\var log = [];
+        \\var item = (n) => ({ valueOf() { log.push('number' + n); return n; } });
+        \\var source = {
+        \\  get length() { log.push('length'); return 2; },
+        \\  get 0() { log.push('get0'); return item(0); },
+        \\  get 1() { log.push('get1'); return item(1); },
+        \\};
+        \\
+    ;
+    try expectEvalStr("prototype length get0 number0 get1 number1", setup ++
+        \\var target = new Proxy(function () {}, { get(o, key) { log.push(String(key)); return o[key]; } });
+        \\Reflect.construct(Uint8Array, [source], target);
+        \\log.join(' ')
+    );
+    try expectEvalStr("length get0 number0 get1 number1", setup ++ "Uint8Array.from(source); log.join(' ')");
+    try expectEvalStr("length get0 number0 get1 number1", setup ++ "new Uint8Array(2).set(source); log.join(' ')");
+}
+
+test "the length of an array-like is not cut to 32 bits" {
+    const report = "var said = (run) => { try { run(); return 'no error'; } catch (e) { return `${e.name}: ${e.message}`; } }; ";
+    const lengths = [_][]const u8{ "2 ** 32 + 1", "2 ** 34", "2 ** 53", "Infinity" };
+    for (lengths) |length| {
+        var buffer: [512]u8 = undefined;
+        for ([_][]const u8{ "new Uint8Array(source)", "Uint8Array.from(source)" }) |source|
+            try expectEvalStr("RangeError: Out of memory", try std.fmt.bufPrint(&buffer, "{s}var source = {{ length: {s} }}; said(() => {s})", .{ report, length, source }));
+        try expectEvalStr("RangeError: Range consisting of offset and length are out of bounds", try std.fmt.bufPrint(&buffer, "{s}said(() => new Uint8Array(4).set({{ length: {s} }}))", .{ report, length }));
+        for ([_][]const u8{ "Math.max.apply(null, source)", "Reflect.construct(Object, source)" }) |source|
+            try expectEvalStr("RangeError: Maximum call stack size exceeded.", try std.fmt.bufPrint(&buffer, "{s}var source = {{ length: {s} }}; said(() => {s})", .{ report, length, source }));
+    }
+}
+
+test "strings and buffers past JavaScriptCore's limits are out of memory" {
+    const sources = [_][]const u8{
+        "'a'.repeat(2 ** 31)",
+        "'a'.padStart(2 ** 31)",
+        "new Array(2 ** 20).join('x'.repeat(4096))",
+        "new Uint8Array(2 ** 32 + 1)",
+        "new Uint32Array(2 ** 40)",
+        "new Uint8Array({ length: 2 ** 34 })",
+        "new ArrayBuffer(2 ** 33)",
+        "new SharedArrayBuffer(2 ** 33)",
+        "new ArrayBuffer(8, { maxByteLength: 2 ** 40 })",
+    };
+    for (sources) |source| {
+        var buffer: [256]u8 = undefined;
+        const probe = try std.fmt.bufPrint(&buffer, "var caught = ''; try {{ {s} }} catch (e) {{ caught = `${{e.name}}: ${{e.message}}`; }} caught", .{source});
+        try expectEvalStr("RangeError: Out of memory", probe);
+    }
+    // The largest buffer is allowed, starts as zeros and is only paid for
+    // where it is written (a realm without a collector clears it by hand).
+    const ctx = try Context.createWith(std.testing.allocator, .{ .enable_gc = true, .enable_jit = false });
+    defer ctx.destroy();
+    const v = try ctx.evaluate(
+        \\var largest = new Uint8Array(2 ** 32);
+        \\largest[2 ** 32 - 1] = 7;
+        \\[largest.length, largest[2 ** 31], largest[2 ** 32 - 1], largest[2 ** 32 - 2]].join(' ')
+    );
+    try std.testing.expectEqualStrings("4294967296 0 7 0", v.asStr());
 }
 
 // JavaScriptCore enumerates an Intl option's legal values instead of echoing

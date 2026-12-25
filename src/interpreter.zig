@@ -106,8 +106,14 @@ const stack_check_floor: u32 = 32;
 /// frames inflate ~10×, so the redzone does too; a normal build keeps it small
 /// so the reserve doesn't needlessly cap recursion depth.
 const stack_redzone: usize = if (builtin.sanitize_thread) 1 << 20 else 1 << 18; // 1 MiB TSan / 256 KiB normal
-const max_string_bytes: usize = 1 << 26;
-const max_typed_array_bytes: usize = 1 << 30;
+/// The longest string an operation may build: JavaScriptCore's
+/// `String::MaxLength`, counted in canonical bytes.
+const max_string_bytes: usize = std.math.maxInt(i32);
+/// The largest ArrayBuffer: JavaScriptCore's `MAX_ARRAY_BUFFER_SIZE`.
+const max_typed_array_bytes: usize = 1 << 32;
+/// JavaScriptCore puts the arguments of a call on its stack, of which one
+/// thread uses at most 5 MiB.
+const max_call_arguments: usize = 5 * 1024 * 1024 / @sizeOf(u64);
 const max_temporal_instant_ns: i128 = 8_640_000_000_000_000_000_000;
 
 /// Coerce a JS number to a length/index, clamping NaN/negative to 0 and huge
@@ -12476,8 +12482,8 @@ pub const Interpreter = struct {
         var v_roots = OperandRoots{ .values = &v_slot, .previous = self.gc_operand_roots };
         self.gc_operand_roots = &v_roots;
         defer self.gc_operand_roots = v_roots.previous;
-        const len = toLen((try self.toPrimitive(try self.getProperty(v_slot[0], "length"), .number)).toNumber());
-        if (len > (1 << 24)) return self.throwError("RangeError", "argument list too large");
+        const len = toArrayLikeLen((try self.toPrimitive(try self.getProperty(v_slot[0], "length"), .number)).toNumber());
+        if (len > max_call_arguments) return self.throwError("RangeError", "Maximum call stack size exceeded.");
         if (len == 0) return &.{};
         const o = v_slot[0].asObj();
         // Dense fast path for a plain array with no accessors.
@@ -16752,7 +16758,7 @@ pub const Interpreter = struct {
     fn stringValueWithAsciiAffixes(self: *Interpreter, prefix: []const u8, middle: Value, suffix: []const u8) EvalError!Value {
         std.debug.assert(middle.isString());
         const canonical_len = try strcell.asciiAffixedCanonicalLength(prefix, middle.asStr(), middle.strIsFlatLatin1(), suffix);
-        if (canonical_len > max_string_bytes) return self.throwError("RangeError", "Invalid string length");
+        if (canonical_len > max_string_bytes) return self.throwError("RangeError", "Out of memory");
         return Value.strCell(try strcell.createCellWithAsciiAffixes(
             self.arena,
             prefix,
@@ -16776,13 +16782,13 @@ pub const Interpreter = struct {
 
     fn ensureStringAppend(self: *Interpreter, buf: *const std.ArrayListUnmanaged(u8), add_len: usize) EvalError!void {
         if (add_len > max_string_bytes or buf.items.len > max_string_bytes - add_len)
-            return self.throwError("RangeError", "Invalid string length");
+            return self.throwError("RangeError", "Out of memory");
     }
 
     /// `remaining` more separators of `sep_len` bytes will follow what `buf`
     /// holds; throw now if they alone would pass the string cap.
     fn ensureJoinSeparators(self: *Interpreter, buf: *const std.ArrayListUnmanaged(u8), sep_len: usize, remaining: usize) EvalError!void {
-        const floor = std.math.mul(usize, sep_len, remaining) catch return self.throwError("RangeError", "Invalid string length");
+        const floor = std.math.mul(usize, sep_len, remaining) catch return self.throwError("RangeError", "Out of memory");
         try self.ensureStringAppend(buf, floor);
     }
 
@@ -17024,8 +17030,8 @@ pub const Interpreter = struct {
             var needle_it = StringCodeUnitIterator.initWtf8(needle);
             for (units) |*unit| unit.* = needle_it.next().?.unit;
 
-            // Ordinary constructed strings are capped at `max_string_bytes`
-            // (2^26); the explicit guard above also covers larger external
+            // Ordinary constructed strings are capped at `max_string_bytes`;
+            // the explicit guard above also covers larger external
             // strings. A u32 prefix bounds freeable KMP scratch to six bytes
             // per needle code unit instead of a native usize pair.
             const prefix = try scratch.alloc(u32, needle_len);
@@ -20262,7 +20268,7 @@ pub const Interpreter = struct {
         const res = try self.callValueWithThis(trap, &.{self.tempRoot(target_root, Value.obj(target))}, self.tempRoot(handler_root, Value.obj(handler)));
         if (!builtins.isRealObject(res)) return self.throwError("TypeError", "Proxy handler's 'ownKeys' method must return an object");
         const result_root = try self.pushTempRoot(res);
-        const len = toLen(try self.toNumberV(try self.getProperty(res, "length")));
+        const len = toArrayLikeLen(try self.toNumberV(try self.getProperty(res, "length")));
         var list: std.ArrayListUnmanaged([]const u8) = .empty;
         var i: usize = 0;
         while (i < len) : (i += 1) {
@@ -22417,7 +22423,8 @@ pub const Interpreter = struct {
 
     fn allocArrayBufferBytesWithInitialization(self: *Interpreter, len: usize, zero_fill: bool) EvalError![]u8 {
         if (len == 0) return &.{};
-        const data = if (self.gc_side_storage) |a| blk: {
+        const data = if (self.gc_side_storage) |general| blk: {
+            const a = value.bufferAllocator(general, len);
             const p = a.rawAlloc(len, .@"8", @returnAddress()) orelse retry: {
                 if (self.gc_checkpoint_ctx) |ctx| {
                     if (self.gc_recover_allocation_fn) |recover| {
@@ -22429,6 +22436,8 @@ pub const Interpreter = struct {
                 return error.OutOfMemory;
             };
             if (self.gc_array_buffer_bytes_live) |live| _ = @atomicRmw(usize, live, .Add, len, .monotonic);
+            // Fresh pages are zero already, and cost no memory until written.
+            if (len >= value.large_buffer_bytes) return p[0..len];
             break :blk p[0..len];
         } else try self.arena.alignedAlloc(u8, .@"8", len);
         if (zero_fill) @memset(data, 0);
@@ -22437,8 +22446,8 @@ pub const Interpreter = struct {
 
     fn freeArrayBufferBytes(self: *Interpreter, bytes: []u8, gc_owned: bool) void {
         if (!gc_owned or bytes.len == 0) return;
-        const a = self.gc_side_storage orelse return;
-        a.rawFree(bytes, .@"8", @returnAddress());
+        const general = self.gc_side_storage orelse return;
+        value.bufferAllocator(general, bytes.len).rawFree(bytes, .@"8", @returnAddress());
         if (self.gc_array_buffer_bytes_live) |live| {
             _ = @atomicRmw(usize, live, .Sub, bytes.len, .monotonic);
         }
@@ -22551,20 +22560,34 @@ pub const Interpreter = struct {
             var ctor_roots = OperandRoots{ .values = &ctor_slots, .previous = self.gc_operand_roots };
             self.gc_operand_roots = &ctor_roots;
             defer self.gc_operand_roots = ctor_roots.previous;
+            // AllocateTypedArray reads newTarget.prototype before the source.
+            try self.initTypedArrayProto(ctor_slots[0].asObj(), kind);
             const ik = self.symbolIteratorKey();
             ctor_slots[2] = if (ik) |k| try self.getProperty(ctor_slots[1], k) else Value.undef();
             const use_iter = !ctor_slots[2].isUndefined() and !ctor_slots[2].isNull();
             if (use_iter and !ctor_slots[2].isCallable()) return self.throwError("TypeError", "@@iterator is not a function");
+            if (!use_iter) {
+                // InitializeTypedArrayFromArrayLike: the elements exist first,
+                // then each one is read and stored in turn.
+                const len = toArrayLikeLen(try self.toNumberV(try self.getProperty(ctor_slots[1], "length")));
+                if (len > typedArrayLengthLimit(size)) return self.throwError("RangeError", "Out of memory");
+                const view = ctor_slots[0].asObj();
+                ta.* = .{ .buffer = try self.makeArrayBuffer(len * size), .byte_offset = 0, .length = len, .kind = kind };
+                try view.setTypedArray(self.arena, ta);
+                ta_installed = true;
+                var key_buf: [24]u8 = undefined;
+                for (0..len) |i| {
+                    const key = std.fmt.bufPrint(&key_buf, "{d}", .{i}) catch unreachable;
+                    const element = try self.getProperty(ctor_slots[1], key);
+                    try self.taStore(ctor_slots[0].asObj().typedArray().?, i, element);
+                }
+                return ctor_slots[0];
+            }
             var list_buf: RootedArgBuffer = .{};
             defer list_buf.deinit(self);
-            const list = if (use_iter) try self.iterableToListFromMethodInto(&list_buf, ctor_slots[1], ctor_slots[2]) else blk: {
-                const len = toLen(try self.toNumberV(try self.getProperty(ctor_slots[1], "length")));
-                if (len > typedArrayLengthLimit(size)) return self.throwError("RangeError", "Length out of range of buffer");
-                break :blk try self.arrayLikeToListLenInto(&list_buf, ctor_slots[1], len);
-            };
-            if (list.len > typedArrayLengthLimit(size)) return self.throwError("RangeError", "Length out of range of buffer");
+            const list = try self.iterableToListFromMethodInto(&list_buf, ctor_slots[1], ctor_slots[2]);
+            if (list.len > typedArrayLengthLimit(size)) return self.throwError("RangeError", "Out of memory");
             const dst_obj = ctor_slots[0].asObj();
-            try self.initTypedArrayProto(dst_obj, kind);
             ta.* = .{ .buffer = try self.makeArrayBuffer(list.len * size), .byte_offset = 0, .length = list.len, .kind = kind };
             try dst_obj.setTypedArray(self.arena, ta);
             ta_installed = true;
@@ -22575,7 +22598,7 @@ pub const Interpreter = struct {
         // new TA(length): ToIndex(length) — truncates (0.9→0, 1.9→1), a Symbol or
         // BigInt throws (ToNumber), a negative or >2^53-1 value is a RangeError.
         const len_idx = try toIndexArg(self, a0, "length");
-        if (len_idx > typedArrayLengthLimit(size)) return self.throwError("RangeError", "Length out of range of buffer");
+        if (len_idx > typedArrayLengthLimit(size)) return self.throwError("RangeError", "Out of memory");
         const length: usize = @intCast(len_idx);
         try self.initTypedArrayProto(o, kind);
         ta.* = .{ .buffer = try self.makeArrayBuffer(length * size), .byte_offset = 0, .length = length, .kind = kind };
@@ -22720,33 +22743,6 @@ pub const Interpreter = struct {
             .iterator = iterator,
             .next_method = try self.getProperty(iterator, "next"),
         };
-    }
-
-    fn arrayLikeToListLenInto(self: *Interpreter, buf: *RootedArgBuffer, v: Value, len: usize) EvalError![]const Value {
-        buf.begin(self);
-        if (len == 0) return &.{};
-        var v_slot = [_]Value{v};
-        var v_roots = OperandRoots{ .values = &v_slot, .previous = self.gc_operand_roots };
-        self.gc_operand_roots = &v_roots;
-        defer self.gc_operand_roots = v_roots.previous;
-        var kb: [24]u8 = undefined;
-        if (len <= buf.stack.len) {
-            for (0..len) |i| {
-                const k = std.fmt.bufPrint(&kb, "{d}", .{i}) catch unreachable;
-                buf.stack[i] = try self.getProperty(v_slot[0], k);
-                buf.roots.values = buf.stack[0 .. i + 1];
-            }
-            return buf.roots.values;
-        }
-        const alloc = gc_mod.temporaryAllocator(self.arena);
-        buf.heap_alloc = alloc;
-        try buf.heap.ensureTotalCapacity(alloc, len);
-        for (0..len) |i| {
-            const k = std.fmt.bufPrint(&kb, "{d}", .{i}) catch unreachable;
-            buf.heap.appendAssumeCapacity(try self.getProperty(v_slot[0], k));
-            buf.roots.values = buf.heap.items;
-        }
-        return buf.roots.values;
     }
 
     /// Append `v` as the next element of a method's result (an array uses its
@@ -24735,7 +24731,7 @@ pub const Interpreter = struct {
         defer self.restoreTempRoots(roots);
         const live_source = self.tempRoot(roots + 1, source).asObj();
         const len: usize = if (live_source.is_array) live_source.arrayLength() else blk: {
-            break :blk toLen(try self.toNumberV(try self.getProperty(self.tempRoot(roots + 1, source), "length")));
+            break :blk toArrayLikeLen(try self.toNumberV(try self.getProperty(self.tempRoot(roots + 1, source), "length")));
         };
         return self.flattenIntoLen(self.tempRoot(roots, dst), self.tempRoot(roots + 1, source).asObj(), len, depth, start);
     }
@@ -25210,7 +25206,7 @@ pub const Interpreter = struct {
             if (previous) |left| {
                 if (stringEndsWithHighSurrogate(left) and stringStartsWithLowSurrogate(string)) output_len -= 2;
             }
-            if (output_len > max_string_bytes) return self.throwError("RangeError", "Invalid string length");
+            if (output_len > max_string_bytes) return self.throwError("RangeError", "Out of memory");
             nonempty_count += 1;
             sole_nonempty = string;
             previous = string;
@@ -25343,10 +25339,10 @@ pub const Interpreter = struct {
         const joins_surrogate_pair = first_surrogate != null and last_surrogate != null and
             isLowSurrogate(first_surrogate.?) and isHighSurrogate(last_surrogate.?);
         const per_additional_copy = canonical_source_len - @as(usize, if (joins_surrogate_pair) 2 else 0);
-        if (canonical_source_len > max_string_bytes) return self.throwError("RangeError", "Invalid string length");
+        if (canonical_source_len > max_string_bytes) return self.throwError("RangeError", "Out of memory");
         const max_count = 1 + (max_string_bytes - canonical_source_len) / per_additional_copy;
         if (count_integer > @as(f64, @floatFromInt(max_count)))
-            return self.throwError("RangeError", "Invalid string length");
+            return self.throwError("RangeError", "Out of memory");
         const count: usize = @intFromFloat(count_integer);
         const tail_len = std.math.mul(usize, count - 1, per_additional_copy) catch return error.OutOfMemory;
         const output_len = std.math.add(usize, canonical_source_len, tail_len) catch return error.OutOfMemory;
@@ -25707,7 +25703,7 @@ pub const Interpreter = struct {
             // target past the string cap can only throw -- decide that before
             // the fill is allocated, as `repeat` does, instead of building a
             // multi-gigabyte buffer first (#970).
-            if (target > max_string_bytes) return self.throwError("RangeError", "Invalid string length");
+            if (target > max_string_bytes) return self.throwError("RangeError", "Out of memory");
             const fill_units = target - len;
 
             // A flat receiver with an ASCII pad — including the default " " — is a
@@ -30203,8 +30199,8 @@ fn createListFromArrayLikeInto(self: *Interpreter, buf: *Interpreter.RootedArgBu
     var v_roots = OperandRoots{ .values = &v_slot, .previous = self.gc_operand_roots };
     self.gc_operand_roots = &v_roots;
     defer self.gc_operand_roots = v_roots.previous;
-    const len = toLen(try self.toNumberV(try self.getProperty(v_slot[0], "length")));
-    if (len > (1 << 22)) return self.throwError("RangeError", "arguments list is too large");
+    const len = toArrayLikeLen(try self.toNumberV(try self.getProperty(v_slot[0], "length")));
+    if (len > max_call_arguments) return self.throwError("RangeError", "Maximum call stack size exceeded.");
     if (len == 0) return &.{};
     if (v_slot[0].asObj().is_array) {
         const tmp_alloc = gc_mod.temporaryAllocator(self.arena);
@@ -34204,7 +34200,7 @@ fn newTypedArray(self: *Interpreter, kind: value.TAKind, len: usize) EvalError!*
 fn newTypedArrayWithInitialization(self: *Interpreter, kind: value.TAKind, len: usize, zero_fill: bool) EvalError!*value.Object {
     const element_size = kind.byteSize();
     if (len > @min(std.math.maxInt(usize) / element_size, max_typed_array_bytes / element_size))
-        return self.throwError("RangeError", "Length out of range of buffer");
+        return self.throwError("RangeError", "Out of memory");
     const o = (try self.newObject()).asObj();
     const ta = try (try o.typedArrayAllocator(self.arena)).create(value.TypedArrayData);
     var ta_installed = false;
@@ -34777,10 +34773,10 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
             const raw = try self.toNumberV(args[1]);
             const truncated = if (std.math.isNan(raw)) 0 else @trunc(raw);
             if (truncated < 0) return self.throwError("RangeError", "Offset should not be negative");
-            if (truncated > 9007199254740991.0) return self.throwError("RangeError", "offset larger than (2 ** 53) - 1");
+            if (truncated > 9007199254740991.0) return self.throwError("RangeError", "Range consisting of offset and length are out of bounds");
             break :blk @intFromFloat(truncated);
         };
-        if (offset_u64 > std.math.maxInt(usize)) return self.throwError("RangeError", "offset is out of bounds");
+        if (offset_u64 > std.math.maxInt(usize)) return self.throwError("RangeError", "Range consisting of offset and length are out of bounds");
         const offset: usize = @intCast(offset_u64);
         const live_ta = set_roots.slot(0).*.asObj().typedArray().?;
         const src = set_roots.slot(1).*;
@@ -34791,7 +34787,7 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
             const s = src.asObj().typedArray().?;
             if (s.kind.isBigInt() != live_ta.kind.isBigInt()) return self.throwError("TypeError", "Cannot mix BigInt and other types when setting a TypedArray");
             const slen = s.currentLength() orelse return self.throwError("TypeError", "source TypedArray buffer is detached or out of bounds");
-            if (offset > tlen or slen > tlen - offset) return self.throwError("RangeError", "offset is out of bounds");
+            if (offset > tlen or slen > tlen - offset) return self.throwError("RangeError", "Range consisting of offset and length are out of bounds");
             const dst_abuf = live_ta.buffer.arrayBuffer().?;
             if (dst_abuf.immutable) return self.throwError("TypeError", "Cannot modify an immutable ArrayBuffer");
             if (s.kind == live_ta.kind and slen > 0) {
@@ -34849,8 +34845,8 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
             // (string/number/boolean/symbol), throws on undefined/null — then Get
             // each index in order, writing as we go (so a getter sees prior writes).
             set_roots.slot(2).* = Value.obj(try self.toObject(src));
-            const slen = toLen(try self.toNumberV(try self.getProperty(set_roots.slot(2).*, "length")));
-            if (offset > tlen or slen > tlen - offset) return self.throwError("RangeError", "offset is out of bounds");
+            const slen = toArrayLikeLen(try self.toNumberV(try self.getProperty(set_roots.slot(2).*, "length")));
+            if (offset > tlen or slen > tlen - offset) return self.throwError("RangeError", "Range consisting of offset and length are out of bounds");
             var kbuf: [32]u8 = undefined;
             var k: usize = 0;
             while (k < slen) : (k += 1) {
@@ -35163,7 +35159,7 @@ fn typedArrayFromFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
         return from_slots[6];
     }
 
-    const len = toLen(try self.toNumberV(try self.getProperty(from_slots[1], "length")));
+    const len = toArrayLikeLen(try self.toNumberV(try self.getProperty(from_slots[1], "length")));
     from_slots[6] = try typedArrayCreateLen(self, from_slots[0], len);
     var i: usize = 0;
     while (i < len) : (i += 1) {
@@ -35676,7 +35672,8 @@ fn arrayBufferConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) v
         const mv = try self.getProperty(args[1], "maxByteLength");
         if (!mv.isUndefined()) {
             const m = try toIndexArg(self, mv, "maxByteLength");
-            if (m > 0x7fffffff or m < len) return self.throwError("RangeError", "ArrayBuffer length exceeds maxByteLength option");
+            if (m > max_typed_array_bytes) return self.throwError("RangeError", "Out of memory");
+            if (m < len) return self.throwError("RangeError", "ArrayBuffer length exceeds maxByteLength option");
             max = @intCast(m);
         }
     }
@@ -35688,7 +35685,7 @@ fn arrayBufferConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) v
     proto_root.enter(self);
     defer proto_root.leave(self);
     proto_root.slot(0).* = if (proto) |pr| Value.obj(pr) else Value.undef();
-    if (len > 0x7fffffff) return self.throwError("RangeError", "Invalid ArrayBuffer length");
+    if (len > max_typed_array_bytes) return self.throwError("RangeError", "Out of memory");
     const o = try self.makeArrayBuffer(@intCast(len));
     o.arrayBuffer().?.max_byte_length = max;
     if (proto != null) o.setProtoAtomic(proto_root.slot(0).*.asObj());
@@ -35735,7 +35732,7 @@ fn arrayBufferTransferToImmutableFn(ctx: *anyopaque, this: Value, args: []const 
     const ab0 = roots.slot(0).*.asObj().arrayBuffer().?;
     if (ab0.isDetached()) return self.throwError("TypeError", "Receiver is detached");
     if (ab0.immutable) return self.throwError("TypeError", "ArrayBuffer is already immutable");
-    if (new_len_u64 > 0x7fffffff) return self.throwError("RangeError", "Invalid ArrayBuffer length");
+    if (new_len_u64 > max_typed_array_bytes) return self.throwError("RangeError", "Out of memory");
     const new_len: usize = @intCast(new_len_u64);
     roots.slot(1).* = Value.obj(try self.makeArrayBuffer(new_len)); // alloc before the lock (may GC)
     const ab = roots.slot(0).*.asObj().arrayBuffer().?;
@@ -35856,7 +35853,7 @@ fn arrayBufferTransferFn(comptime fixed: bool) value.NativeFn {
                         return self.throwError("RangeError", "ArrayBuffer transfer newLength exceeds maxByteLength");
                 }
             }
-            if (new_len_u64 > 0x7fffffff) return self.throwError("RangeError", "Invalid ArrayBuffer length");
+            if (new_len_u64 > max_typed_array_bytes) return self.throwError("RangeError", "Out of memory");
             const new_len: usize = @intCast(new_len_u64);
             roots.slot(1).* = Value.obj(try self.makeArrayBuffer(new_len)); // alloc before the lock (may GC)
             const ab = roots.slot(0).*.asObj().arrayBuffer().?;
@@ -36631,7 +36628,7 @@ fn canonicalizeLocaleList(self: *Interpreter, v: Value) EvalError!*value.Object 
     const boxed: Value = Value.obj(try self.toObject(v));
     const boxed_root = try self.pushTempRoot(boxed);
     defer self.restoreTempRoots(boxed_root);
-    const len = toLen((try self.toNumberV(try self.getProperty(self.tempRoot(boxed_root, boxed), "length"))));
+    const len = toArrayLikeLen((try self.toNumberV(try self.getProperty(self.tempRoot(boxed_root, boxed), "length"))));
     // The map and its key copies share one invocation arena so all native index
     // storage is released together on success, invalid input, a user throw, or
     // OOM. Key copies cannot be invalidated by a moving GC triggered from a
@@ -44195,7 +44192,8 @@ fn sharedArrayBufferConstructorFn(ctx: *anyopaque, this: Value, args: []const Va
         const mv = try self.getProperty(args[1], "maxByteLength");
         if (!mv.isUndefined()) {
             const m = try toIndexArg(self, mv, "maxByteLength");
-            if (m > 0x7fffffff or m < len) return self.throwError("RangeError", "ArrayBuffer length exceeds maxByteLength option");
+            if (m > max_typed_array_bytes) return self.throwError("RangeError", "Out of memory");
+            if (m < len) return self.throwError("RangeError", "ArrayBuffer length exceeds maxByteLength option");
             max = @intCast(m);
         }
     }
@@ -44203,9 +44201,9 @@ fn sharedArrayBufferConstructorFn(ctx: *anyopaque, this: Value, args: []const Va
     // GetPrototypeFromConstructor) before CreateByteDataBlock, so a throwing
     // newTarget.prototype getter wins over allocation/length RangeError.
     const proto = try self.protoFromCtor("SharedArrayBuffer");
-    if (len > 0x7fffffff) return self.throwError("RangeError", "Invalid SharedArrayBuffer length");
+    if (len > max_typed_array_bytes) return self.throwError("RangeError", "Out of memory");
     const storage = shared_buffer.SharedBufferStorage.create(@intCast(len), max) catch
-        return self.throwError("RangeError", "SharedArrayBuffer allocation failed");
+        return self.throwError("RangeError", "Out of memory");
     const o = try makeSharedArrayBufferWrapper(self, storage);
     if (proto) |pr| o.setProtoAtomic(pr);
     return Value.obj(o);

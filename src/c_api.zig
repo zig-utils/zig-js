@@ -24241,7 +24241,7 @@ fn privateEnsureNativeArrayBufferHandle(
             // External storage was transferred rather than allocated by gpa.
             const handle_bytes = handle.snapshotBytes();
             if (old.ptr != handle_bytes.ptr) {
-                context.gpa.rawFree(old, .@"8", @returnAddress());
+                value.bufferAllocator(context.gpa, old.len).rawFree(old, .@"8", @returnAddress());
                 _ = @atomicRmw(usize, &context.gc_array_buffer_bytes_live, .Sub, old.len, .monotonic);
             }
         }

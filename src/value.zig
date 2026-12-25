@@ -476,6 +476,17 @@ pub const NativeArrayBufferHandle = struct {
     }
 };
 
+/// Buffers of at least this many bytes come straight from the system as
+/// fresh, lazily committed zero pages, so a large sparse buffer only uses the
+/// memory that is written.
+pub const large_buffer_bytes: usize = 4 << 20;
+
+/// The allocator that owns the garbage-collected bytes of an ArrayBuffer of
+/// `len` bytes. Allocation and release both choose by the same length.
+pub fn bufferAllocator(general: std.mem.Allocator, len: usize) std.mem.Allocator {
+    return if (len >= large_buffer_bytes) @import("context.zig").BudgetAllocator.pagesFor(general) else general;
+}
+
 /// An `ArrayBuffer`'s backing bytes. `detached` is set by `$262.detachArrayBuffer`
 /// / transfer; a detached buffer's views read undefined / throw on length checks.
 pub const ArrayBufferData = struct {

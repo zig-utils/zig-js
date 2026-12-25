@@ -5213,7 +5213,7 @@ pub const Binding = struct {
                         ctx.queueExternalOwnerRelease(owner);
                         ab.external_owner = null;
                     } else if (ab.gc_owned and ab.local_data.len > 0) {
-                        ctx.gpa.rawFree(ab.local_data, .@"8", @returnAddress());
+                        value.bufferAllocator(ctx.gpa, ab.local_data.len).rawFree(ab.local_data, .@"8", @returnAddress());
                         _ = @atomicRmw(usize, &ctx.gc_array_buffer_bytes_live, .Sub, ab.local_data.len, .monotonic);
                         ab.local_data = &.{};
                     }
