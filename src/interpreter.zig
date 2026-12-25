@@ -16394,20 +16394,6 @@ pub const Interpreter = struct {
             exec_roots.slot(0).* = Value.obj(o);
             exec_roots.slot(1).* = try self.toStringValue(arg0(args));
             const src = exec_roots.slot(1).*;
-            // The regex engine scans `input` as WTF-8, so a flat-latin1 subject
-            // cell must be re-encoded (not read as its raw 1-byte-per-unit image).
-            const tmp_alloc = gc_mod.temporaryAllocator(self.arena);
-            const owned_input: ?[]u8 = if (src.isString() and src.strIsFlatLatin1())
-                try strcell.latin1FlatToWtf8(tmp_alloc, src.asStr())
-            else
-                null;
-            defer if (owned_input) |buf| if (self.gc != null) tmp_alloc.free(buf);
-            const input = owned_input orelse src.asStr();
-            // ASCII input ⇒ byte offset == UTF-16 index, so the conversions below
-            // are O(1) and this exec-in-a-loop stays O(n) overall (see isAscii).
-            // The flag is cached on the source string's cell; a coerced non-string
-            // has no cell, so fall back to the O(n) walk (false).
-            const ascii = src.isString() and src.strIsAscii();
             // RegExpBuiltinExec always reads/coerces `lastIndex`; it only uses it
             // as the search start for global/sticky regexps.
             const li = toLen(try self.toNumberV(try self.getProperty(exec_roots.slot(0).*, "lastIndex")));
@@ -16416,15 +16402,17 @@ pub const Interpreter = struct {
             const global = std.mem.indexOfScalar(u8, flags, 'g') != null;
             const sticky = std.mem.indexOfScalar(u8, flags, 'y') != null;
             const unicode = std.mem.indexOfScalar(u8, flags, 'u') != null or std.mem.indexOfScalar(u8, flags, 'v') != null;
-            // ASCII has no astral chars, so regexpSearchInput would rescan O(n)
-            // only to return `input` unchanged — skip it so exec-in-a-loop is O(n).
-            const search_input = if (ascii) input else try self.regexpSearchInput(input, unicode);
+            // The regex engine scans WTF-8, so a flat latin1 subject is re-encoded.
+            var subject = try self.regexpSubject(src, unicode, global or sticky);
+            defer self.releaseRegexpSubject(&subject);
+            const input = subject.input;
+            const search_input = subject.search;
             const start_units = if (global or sticky) li else 0;
-            if (start_units > utf16LenOfStringA(input, ascii)) {
+            if (start_units > subject.units) {
                 if (global or sticky) try self.setRegExpLastIndex(exec_roots.slot(0).*.asObj(), 0);
                 return Value.nul();
             }
-            const start = byteOffsetForUtf16IndexA(search_input, start_units, ascii);
+            const start = subject.search_cursor.byteForUtf16(search_input, start_units);
             var program = try self.compileRegex(exec_roots.slot(0).*.asObj());
             defer program.release();
             const re = program.program();
@@ -16440,26 +16428,29 @@ pub const Interpreter = struct {
                 }
                 const mstart = m.start;
                 const mend = m.end;
-                if (global or sticky) try self.setRegExpLastIndex(exec_roots.slot(0).*.asObj(), @floatFromInt(utf16IndexForByteOffsetA(search_input, mend, ascii)));
+                const mstart_units = subject.search_cursor.utf16ForByte(search_input, mstart);
+                _ = subject.input_cursor.byteForUtf16(input, mstart_units);
+                const origin = subject.origin();
+                if (global or sticky) try self.setRegExpLastIndex(exec_roots.slot(0).*.asObj(), @floatFromInt(subject.search_cursor.utf16ForByte(search_input, mend)));
                 // Borrowed legacy slices + reuse of the source string cell avoid an
                 // O(n) input/context copy per call, so exec-in-a-loop stays O(n)
                 // (search_input is arena/cell lifetime — same as the fast path).
-                try recordRegexpLegacyBorrowed(self, exec_roots.slot(1).*, search_input, m);
+                try recordRegexpLegacyBorrowed(self, exec_roots.slot(1).*, search_input, m, origin.search);
                 exec_roots.slot(2).* = try self.newArray();
-                exec_roots.slot(3).* = try self.stringValueFromSearchSpan(input, search_input, mstart, mend, null);
+                exec_roots.slot(3).* = try self.stringValueFromSearchSpan(input, search_input, mstart, mend, origin);
                 try exec_roots.slot(2).*.asObj().appendElement(self.arena, exec_roots.slot(3).*);
                 for (0..m.captures.len) |i| {
-                    exec_roots.slot(3).* = try self.captureValSpan(m, i, input, search_input, null);
+                    exec_roots.slot(3).* = try self.captureValSpan(m, i, input, search_input, origin);
                     try exec_roots.slot(2).*.asObj().appendElement(self.arena, exec_roots.slot(3).*);
                 }
-                try self.setProp(exec_roots.slot(2).*.asObj(), "index", Value.num(@floatFromInt(utf16IndexForByteOffsetA(search_input, mstart, ascii))));
+                try self.setProp(exec_roots.slot(2).*.asObj(), "index", Value.num(@floatFromInt(mstart_units)));
                 try self.setProp(exec_roots.slot(2).*.asObj(), "input", exec_roots.slot(1).*);
-                const groups = try self.regexGroupsSpan(re, m, input, search_input, null);
+                const groups = try self.regexGroupsSpan(re, m, input, search_input, origin);
                 exec_roots.slot(3).* = if (groups) |g| Value.obj(g) else Value.undef();
                 try self.setProp(exec_roots.slot(2).*.asObj(), "groups", exec_roots.slot(3).*);
                 // The `d` (hasIndices) flag adds a parallel match-indices array.
                 if (std.mem.indexOfScalar(u8, flags, 'd') != null) {
-                    exec_roots.slot(3).* = Value.obj(try self.makeIndicesArray(re, m, search_input, 0, null));
+                    exec_roots.slot(3).* = Value.obj(try self.makeIndicesArray(re, m, search_input, 0, origin.search));
                     try self.setProp(exec_roots.slot(2).*.asObj(), "indices", exec_roots.slot(3).*);
                 }
                 return exec_roots.slot(2).*;
@@ -16481,28 +16472,20 @@ pub const Interpreter = struct {
         defer if (self.gc != null) {
             self.gc_operand_roots = subject_roots.previous;
         };
-        const tmp_alloc = gc_mod.temporaryAllocator(self.arena);
-        const owned_input: ?[]u8 = if (subject[0].isString() and subject[0].strIsFlatLatin1())
-            try strcell.latin1FlatToWtf8(tmp_alloc, subject[0].asStr())
-        else
-            null;
-        defer if (owned_input) |buf| if (self.gc != null) tmp_alloc.free(buf);
-        const input = owned_input orelse subject[0].asStr();
-        const ascii = subject[0].strIsAscii();
         const li = toLen(try self.toNumberV(try self.getProperty(Value.obj(o), "lastIndex")));
         const flags = o.regexFlags();
         const global = std.mem.indexOfScalar(u8, flags, 'g') != null;
         const sticky = std.mem.indexOfScalar(u8, flags, 'y') != null;
         const unicode = std.mem.indexOfScalar(u8, flags, 'u') != null or std.mem.indexOfScalar(u8, flags, 'v') != null;
-        // ASCII has no astral chars, so regexpSearchInput would rescan O(n) only to
-        // return `input` unchanged — skip it so test-in-a-loop is O(n).
-        const search_input = if (ascii) input else try self.regexpSearchInput(input, unicode);
+        var text = try self.regexpSubject(subject[0], unicode, global or sticky);
+        defer self.releaseRegexpSubject(&text);
+        const search_input = text.search;
         const start_units = if (global or sticky) li else 0;
-        if (start_units > utf16LenOfStringA(input, ascii)) {
+        if (start_units > text.units) {
             if (global or sticky) try self.setRegExpLastIndex(o, 0);
             return false;
         }
-        const start = byteOffsetForUtf16IndexA(search_input, start_units, ascii);
+        const start = text.search_cursor.byteForUtf16(search_input, start_units);
         var program = try self.compileRegex(o);
         defer program.release();
         const found = try self.regexFindFrom(&program, search_input, start);
@@ -16514,10 +16497,10 @@ pub const Interpreter = struct {
                 try self.setRegExpLastIndex(o, 0);
                 return false;
             }
-            if (global or sticky) try self.setRegExpLastIndex(o, @floatFromInt(utf16IndexForByteOffsetA(search_input, m.end, ascii)));
+            if (global or sticky) try self.setRegExpLastIndex(o, @floatFromInt(text.search_cursor.utf16ForByte(search_input, m.end)));
             // Borrowed legacy slices avoid an O(n) copy per call → test-in-a-loop
             // is O(n) (search_input is arena/cell lifetime, same as the fast path).
-            try recordRegexpLegacyBorrowed(self, subject[0], search_input, m);
+            try recordRegexpLegacyBorrowed(self, subject[0], search_input, m, text.search_cursor);
             return true;
         }
         if (global or sticky) try self.setRegExpLastIndex(o, 0);
@@ -16841,7 +16824,7 @@ pub const Interpreter = struct {
     /// as in `concatStringSequence`), so a precise realm adopts the buffer
     /// instead of copying it out of the execution arena, where the scratch
     /// copy would stay allocated for the Context's whole lifetime.
-    fn stringSliceValue(self: *Interpreter, s: []const u8, start: usize, end: usize, fixed_width: bool) EvalError!Value {
+    fn stringSliceValue(self: *Interpreter, s: []const u8, start: usize, end: usize, fixed_width: bool, cell: ?*const StringCell) EvalError!Value {
         const output_allocator = gc_mod.temporaryAllocator(self.arena);
         if (fixed_width) {
             const lo = @min(start, s.len);
@@ -16849,7 +16832,11 @@ pub const Interpreter = struct {
             if (lo >= hi) return Value.str("");
             return Value.strOwned(output_allocator, try strcell.latin1FlatToWtf8(output_allocator, s[lo..hi]));
         }
-        return Value.strOwned(output_allocator, try stringSliceUtf16In(output_allocator, s, start, end));
+        var cursor = self.stringCursor(s, false, cell, start >= index_from_unit);
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer buf.deinit(output_allocator);
+        try appendUtf16SliceFrom(&buf, output_allocator, s, &cursor, start, end);
+        return Value.strOwned(output_allocator, try buf.toOwnedSlice(output_allocator));
     }
 
     fn stringSliceUtf16(self: *Interpreter, s: []const u8, start: usize, end: usize) EvalError![]const u8 {
@@ -17086,7 +17073,7 @@ pub const Interpreter = struct {
         return try strcell.wtf8ToLatin1Flat(self.arena, needle);
     }
 
-    fn stringIndexOfUtf16(self: *Interpreter, haystack: []const u8, needle: []const u8, start: usize, haystack_len: usize, haystack_ascii: bool, haystack_flat: bool) EvalError!?usize {
+    fn stringIndexOfUtf16(self: *Interpreter, haystack: []const u8, needle: []const u8, start: usize, haystack_len: usize, haystack_ascii: bool, haystack_flat: bool, cell: ?*const StringCell) EvalError!?usize {
         if (start > haystack_len) return null;
         if (needle.len == 0) return start;
         // A flat latin1 haystack is one byte per code unit, so — once the needle
@@ -17106,6 +17093,12 @@ pub const Interpreter = struct {
         const needle_len = utf16LenOfString(needle);
         if (needle_len == 0) return start;
         if (needle_len > haystack_len - start) return null;
+        if (isWholeText(needle)) {
+            var cursor = self.stringCursor(haystack, false, cell, start >= index_from_unit);
+            const from = cursor.byteForUtf16(haystack, start);
+            const position = std.mem.indexOfPos(u8, haystack, from, needle) orelse return null;
+            return cursor.utf16ForByte(haystack, position);
+        }
         const scratch = self.scratch_allocator orelse self.arena;
         var pattern = try Utf16KmpPattern.init(scratch, needle, needle_len);
         defer pattern.deinit();
@@ -17121,10 +17114,20 @@ pub const Interpreter = struct {
         return null;
     }
 
+    /// Whether the places where `needle` occurs as bytes are those where it occurs
+    /// as code units: always, unless it begins or ends with a lone surrogate that
+    /// can be half of an astral scalar in the other string.
+    fn isWholeText(needle: []const u8) bool {
+        if (needle.len < 3) return true;
+        if (needle[0] == 0xED and needle[1] >= 0xB0) return false;
+        const last = needle[needle.len - 3 ..];
+        return !(last[0] == 0xED and last[1] >= 0xA0 and last[1] < 0xB0);
+    }
+
     /// Greatest UTF-16 match start at or before `limit`. Scanning only through
     /// `max_start + needle_len` observes every admissible candidate exactly
     /// once, including overlaps, without a reverse/random-access decode.
-    fn stringLastIndexOfUtf16(self: *Interpreter, haystack: []const u8, needle: []const u8, limit: usize, haystack_len: usize, haystack_ascii: bool, haystack_flat: bool) EvalError!?usize {
+    fn stringLastIndexOfUtf16(self: *Interpreter, haystack: []const u8, needle: []const u8, limit: usize, haystack_len: usize, haystack_ascii: bool, haystack_flat: bool, cell: ?*const StringCell) EvalError!?usize {
         if (limit > haystack_len) return null;
         if (needle.len == 0) return limit;
         if (haystack_flat) {
@@ -17145,6 +17148,14 @@ pub const Interpreter = struct {
         if (needle_len == 0) return limit;
         if (needle_len > haystack_len) return null;
         const max_start = @min(limit, haystack_len - needle_len);
+        if (isWholeText(needle)) {
+            var cursor = self.stringCursor(haystack, false, cell, max_start >= index_from_unit);
+            _ = cursor.byteForUtf16(haystack, max_start);
+            // The start of the sequence that holds `max_start`, not the end of it.
+            const until = @min(cursor.byte + needle.len, haystack.len);
+            const position = std.mem.lastIndexOf(u8, haystack[0..until], needle) orelse return null;
+            return cursor.utf16ForByte(haystack, position);
+        }
         const scan_units = max_start + needle_len;
         const scratch = self.scratch_allocator orelse self.arena;
         var pattern = try Utf16KmpPattern.init(scratch, needle, needle_len);
@@ -17205,6 +17216,18 @@ pub const Interpreter = struct {
 
         const needle_len = utf16LenOfString(needle);
         if (needle_len == 0 or needle_len > haystack_len) return positions;
+        if (isWholeText(needle)) {
+            var cursor = RxCursor{};
+            var from: usize = 0;
+            while (positions.items.len < limit) {
+                const found = std.mem.indexOfPos(u8, haystack, from, needle) orelse break;
+                const position = cursor.utf16ForByte(haystack, found);
+                if (position > std.math.maxInt(u32)) return error.OutOfMemory;
+                try positions.append(scratch, @intCast(position));
+                from = found + needle.len;
+            }
+            return positions;
+        }
         var pattern = try Utf16KmpPattern.init(scratch, needle, needle_len);
         defer pattern.deinit();
 
@@ -17232,7 +17255,7 @@ pub const Interpreter = struct {
     pub fn stringIncludesUtf16(self: *Interpreter, haystack: []const u8, needle: []const u8) EvalError!bool {
         const haystack_ascii = stringBytesAreAscii(haystack);
         const haystack_len = utf16LenOfStringA(haystack, haystack_ascii);
-        return (try self.stringIndexOfUtf16(haystack, needle, 0, haystack_len, haystack_ascii, false)) != null;
+        return (try self.stringIndexOfUtf16(haystack, needle, 0, haystack_len, haystack_ascii, false, null)) != null;
     }
 
     /// Compare `needle` with the UTF-16 substring beginning at `start` without
@@ -17241,7 +17264,7 @@ pub const Interpreter = struct {
     /// `needle_flat` says `needle` has already been converted to the haystack's
     /// flat latin1 representation by the caller (which owns the allocator), so
     /// both sides are one byte per code unit and `start` is a byte offset.
-    fn stringCodeUnitsEqualAt(haystack: []const u8, needle: []const u8, start: usize, haystack_ascii: bool, needle_flat: bool) bool {
+    fn stringCodeUnitsEqualAt(self: *Interpreter, haystack: []const u8, needle: []const u8, start: usize, haystack_ascii: bool, needle_flat: bool, cell: ?*const StringCell) bool {
         if (needle.len == 0) return true;
         if (needle_flat) {
             if (start > haystack.len) return false;
@@ -17253,9 +17276,11 @@ pub const Interpreter = struct {
             return std.mem.startsWith(u8, haystack[start..], needle);
         }
 
+        const cursor = self.stringCursor(haystack, false, cell, start >= index_from_unit);
         var haystack_it = StringCodeUnitIterator.initWtf8(haystack);
-        var skipped: usize = 0;
-        while (skipped < start) : (skipped += 1) _ = haystack_it.next() orelse return false;
+        if (cursor.index) |index| {
+            haystack_it.inner = index.iteratorAt(haystack, start);
+        } else for (0..start) |_| _ = haystack_it.next() orelse return false;
         var needle_it = StringCodeUnitIterator.initWtf8(needle);
         while (needle_it.next()) |expected| {
             const actual = haystack_it.next() orelse return false;
@@ -17280,12 +17305,33 @@ pub const Interpreter = struct {
         /// True when the scanned string is ASCII: byte offset == UTF-16 index,
         /// so both conversions are identity and never walk (see `RxCursor` doc).
         ascii: bool = false,
+        /// The string's own index, which makes a far position as cheap as a near one.
+        index: ?*const strcell.Utf16Index = null,
+
+        /// Farther than this from the cursor, the index is asked for a nearer place.
+        const near = 2 * strcell.utf16_index_stride;
+
+        fn moveTo(self: *RxCursor, place: strcell.Utf16Index.Place) void {
+            self.byte = place.byte;
+            self.units = place.units;
+        }
+
+        /// Go back when `index` is behind the cursor, and skip ahead when it is far.
+        fn approachUnit(self: *RxCursor, unit: usize) void {
+            if (unit >= self.units and unit - self.units <= near) return;
+            if (self.index) |known| return self.moveTo(known.placeBeforeUnit(unit));
+            if (unit < self.units) self.moveTo(.{ .byte = 0, .units = 0 });
+        }
+
+        fn approachByte(self: *RxCursor, byte: usize) void {
+            if (byte >= self.byte and byte - self.byte <= near) return;
+            if (self.index) |known| return self.moveTo(known.placeBeforeByte(byte));
+            if (byte < self.byte) self.moveTo(.{ .byte = 0, .units = 0 });
+        }
+
         fn byteForUtf16(self: *RxCursor, s: []const u8, index: usize) usize {
             if (self.ascii) return @min(index, s.len);
-            if (index < self.units) {
-                self.byte = 0;
-                self.units = 0;
-            }
+            self.approachUnit(index);
             var i = self.byte;
             var u = self.units;
             while (i < s.len) {
@@ -17306,10 +17352,7 @@ pub const Interpreter = struct {
         fn utf16ForByte(self: *RxCursor, s: []const u8, byte: usize) usize {
             if (self.ascii) return @min(byte, s.len);
             const target = @min(byte, s.len);
-            if (target < self.byte) {
-                self.byte = 0;
-                self.units = 0;
-            }
+            self.approachByte(target);
             var i = self.byte;
             var u = self.units;
             while (i < s.len and i < target) {
@@ -17321,6 +17364,75 @@ pub const Interpreter = struct {
             return u;
         }
     };
+
+    /// Below this position in a string, counting from its start costs less than
+    /// an index of all of it.
+    const index_from_unit = 256;
+
+    /// A cursor for the string `s` that `cell` holds. `wanted` asks for the index
+    /// to be made; without memory for one the cursor counts from the start.
+    fn stringCursor(self: *Interpreter, s: []const u8, fixed_width: bool, cell: ?*const StringCell, wanted: bool) RxCursor {
+        if (fixed_width) return .{ .ascii = true };
+        const owner = cell orelse return .{};
+        if (owner.bytes.ptr != s.ptr or owner.bytes.len != s.len) return .{};
+        return .{ .index = if (wanted) owner.ensureUtf16Index(self.stringIndexAllocator(owner)) catch null else owner.utf16Index() };
+    }
+
+    fn parseDateValue(self: *Interpreter, text: Value) EvalError!f64 {
+        if (!text.strIsFlatLatin1()) return parseDateString(text.asStr());
+        const allocator = gc_mod.temporaryAllocator(self.arena);
+        const wtf8 = try strcell.latin1FlatToWtf8(allocator, text.asStr());
+        defer allocator.free(wtf8);
+        return parseDateString(wtf8);
+    }
+
+    fn stringIndexAllocator(self: *Interpreter, cell: *const StringCell) std.mem.Allocator {
+        return if (cell.isGcManaged()) gc_mod.temporaryAllocator(self.arena) else self.arena;
+    }
+
+    /// What one match of a regular expression reads: the subject as WTF-8, the
+    /// text that is searched, and a cursor for each.
+    const RxSubject = struct {
+        input: []const u8,
+        search: []const u8,
+        input_cursor: RxCursor,
+        search_cursor: RxCursor,
+        units: usize,
+        owned: ?[]u8 = null,
+
+        fn origin(self: *const RxSubject) RxSpanOrigin {
+            return .{ .search = self.search_cursor, .input = self.input_cursor };
+        }
+    };
+
+    /// `repeated` is for a match that goes on from `lastIndex`: what it needs is
+    /// kept with the string, so that a loop over the matches does not convert and
+    /// count the whole of it each time. `src` must stay rooted.
+    fn regexpSubject(self: *Interpreter, src: Value, unicode: bool, repeated: bool) EvalError!RxSubject {
+        const cell = src.asStringCell();
+        const units = cell.utf16Len();
+        if (src.strIsAscii()) return .{ .input = src.asStr(), .search = src.asStr(), .input_cursor = .{ .ascii = true }, .search_cursor = .{ .ascii = true }, .units = units };
+        const flat = src.strIsFlatLatin1();
+        const image = if (repeated and (flat or !unicode)) try cell.searchImage(self.stringIndexAllocator(cell)) else null;
+        if (flat) {
+            if (image) |kept| {
+                const cursor = RxCursor{ .index = kept.index };
+                return .{ .input = kept.bytes, .search = kept.bytes, .input_cursor = cursor, .search_cursor = cursor, .units = units };
+            }
+            const owned = try strcell.latin1FlatToWtf8(gc_mod.temporaryAllocator(self.arena), src.asStr());
+            return .{ .input = owned, .search = owned, .input_cursor = .{}, .search_cursor = .{}, .units = units, .owned = owned };
+        }
+        const input = src.asStr();
+        const cursor = self.stringCursor(input, false, cell, repeated);
+        if (image) |kept| return .{ .input = input, .search = kept.bytes, .input_cursor = cursor, .search_cursor = .{ .index = kept.index }, .units = units };
+        const no_astral = if (cursor.index) |index| !index.astral else false;
+        const search = if (no_astral) input else try self.regexpSearchInput(input, unicode);
+        return .{ .input = input, .search = search, .input_cursor = cursor, .search_cursor = if (search.ptr == input.ptr) cursor else .{}, .units = units };
+    }
+
+    fn releaseRegexpSubject(self: *Interpreter, subject: *const RxSubject) void {
+        if (subject.owned) |buf| if (self.gc != null) gc_mod.temporaryAllocator(self.arena).free(buf);
+    }
 
     /// Per-match anchors for mapping the surrogate search image back to the
     /// original WTF-8 string. Each capture gets a copy: nested/lookahead spans
@@ -17404,7 +17516,7 @@ pub const Interpreter = struct {
             // `search_input` is `input` itself unless a non-Unicode scan had to
             // expand astral scalars, and that expansion lives in the arena.
             std.debug.assert(legacy_input.len == input.len);
-            try recordRegexpLegacyBorrowed(self, input_value, if (search_input.ptr == input.ptr) legacy_input else search_input, m);
+            try recordRegexpLegacyBorrowed(self, input_value, if (search_input.ptr == input.ptr) legacy_input else search_input, m, origin.search);
             const arr = try self.newArray();
             try arr.asObj().appendElement(self.arena, try self.stringValueFromSearchSpan(input, search_input, mstart, mend, origin));
             for (0..m.captures.len) |i| try arr.asObj().appendElement(self.arena, try self.captureValSpan(m, i, input, search_input, origin));
@@ -17453,10 +17565,7 @@ pub const Interpreter = struct {
             if (lo < hi) try buf.appendSlice(a, s[lo..hi]);
             return;
         }
-        if (start < cursor.units) {
-            cursor.byte = 0;
-            cursor.units = 0;
-        }
+        cursor.approachUnit(start);
         while (cursor.byte < s.len) {
             const su = utf16LenOfSeq(s, cursor.byte);
             if (cursor.units + su > start) break;
@@ -25347,7 +25456,7 @@ pub const Interpreter = struct {
             // StringIndexOf are defined over UTF-16 code units.
             const len = stringLengthForAccess(s, s_ascii, s_cell);
             const start = try self.clampPos(arg(args, 1), len);
-            return Value.num(if (try self.stringIndexOfUtf16(s, sub, start, len, s_ascii, s_flat)) |index| @floatFromInt(index) else -1);
+            return Value.num(if (try self.stringIndexOfUtf16(s, sub, start, len, s_ascii, s_flat, s_cell)) |index| @floatFromInt(index) else -1);
         }
         if (eq(name, "includes")) {
             if (try self.isRegExp(arg0(args))) return self.throwError("TypeError", "First argument to String.prototype.includes must not be a regular expression");
@@ -25362,7 +25471,7 @@ pub const Interpreter = struct {
             // StringIndexOf operate on UTF-16 code units, not backing bytes.
             const len = stringLengthForAccess(s, s_ascii, s_cell);
             const pos = try self.clampPos(arg(args, 1), len);
-            return Value.boolVal((try self.stringIndexOfUtf16(s, sub, pos, len, s_ascii, s_flat)) != null);
+            return Value.boolVal((try self.stringIndexOfUtf16(s, sub, pos, len, s_ascii, s_flat, s_cell)) != null);
         }
         if (eq(name, "startsWith")) {
             if (try self.isRegExp(arg0(args))) return self.throwError("TypeError", "First argument to String.prototype.startsWith must not be a regular expression");
@@ -25382,7 +25491,7 @@ pub const Interpreter = struct {
             // On a flat receiver put the needle in the same representation and
             // compare bytes; a needle holding a unit above 0xFF cannot match.
             const sub_flat = if (s_flat) (try self.flatLatin1Needle(sub)) orelse return Value.boolVal(false) else sub;
-            return Value.boolVal(stringCodeUnitsEqualAt(s, sub_flat, pos, s_ascii, s_flat));
+            return Value.boolVal(self.stringCodeUnitsEqualAt(s, sub_flat, pos, s_ascii, s_flat, s_cell));
         }
         if (eq(name, "endsWith")) {
             if (try self.isRegExp(arg0(args))) return self.throwError("TypeError", "First argument to String.prototype.endsWith must not be a regular expression");
@@ -25400,13 +25509,13 @@ pub const Interpreter = struct {
             const sub_len = utf16LenOfStringA(sub, stringBytesAreAscii(sub));
             if (sub_len > end_pos) return Value.boolVal(false);
             const sub_flat = if (s_flat) (try self.flatLatin1Needle(sub)) orelse return Value.boolVal(false) else sub;
-            return Value.boolVal(stringCodeUnitsEqualAt(s, sub_flat, end_pos - sub_len, s_ascii, s_flat));
+            return Value.boolVal(self.stringCodeUnitsEqualAt(s, sub_flat, end_pos - sub_len, s_ascii, s_flat, s_cell));
         }
         if (eq(name, "slice")) {
             const len = stringLengthForAccess(s, s_ascii, s_cell);
             const start = try relIndex(self, arg0(args), len, 0);
             const end = try relIndex(self, arg(args, 1), len, @floatFromInt(len));
-            if (start < end) return try self.stringSliceValue(s, start, end, s_ascii);
+            if (start < end) return try self.stringSliceValue(s, start, end, s_ascii, s_cell);
             return Value.str("");
         }
         if (eq(name, "substring")) {
@@ -25418,7 +25527,7 @@ pub const Interpreter = struct {
                 a0 = b0;
                 b0 = t;
             }
-            return try self.stringSliceValue(s, a0, b0, s_ascii);
+            return try self.stringSliceValue(s, a0, b0, s_ascii, s_cell);
         }
         if (eq(name, "toUpperCase") or eq(name, "toLocaleUpperCase")) {
             if (eq(name, "toLocaleUpperCase")) {
@@ -25677,7 +25786,7 @@ pub const Interpreter = struct {
                 positions = try self.stringMatchPositionsUtf16(s, pat, s_len, s_ascii, null);
                 break :blk positions.items;
             } else blk: {
-                if (try self.stringIndexOfUtf16(s, pat, 0, s_len, s_ascii, s_flat)) |position| {
+                if (try self.stringIndexOfUtf16(s, pat, 0, s_len, s_ascii, s_flat, s_cell)) |position| {
                     if (position > std.math.maxInt(u32)) return error.OutOfMemory;
                     first_position[0] = @intCast(position);
                     break :blk first_position[0..];
@@ -25743,7 +25852,7 @@ pub const Interpreter = struct {
             else if (np >= @as(f64, @floatFromInt(cu_len))) cu_len else @intFromFloat(@trunc(np));
             // StringLastIndexOf compares the abstract code-unit sequence and
             // constrains the match's start (not its end) to `limit_cu`.
-            return Value.num(if (try self.stringLastIndexOfUtf16(s, sub, limit_cu, cu_len, s_ascii, s_flat)) |index| @floatFromInt(index) else -1);
+            return Value.num(if (try self.stringLastIndexOfUtf16(s, sub, limit_cu, cu_len, s_ascii, s_flat, s_cell)) |index| @floatFromInt(index) else -1);
         }
         if (eq(name, "substr")) {
             // `substr(start, length)`: start may count from the end.
@@ -25757,7 +25866,7 @@ pub const Interpreter = struct {
                 const lu: usize = @intFromFloat(@trunc(l));
                 break :blk @min(lu, remaining);
             } else remaining;
-            return try self.stringSliceValue(s, start, start + len, s_ascii);
+            return try self.stringSliceValue(s, start, start + len, s_ascii, s_cell);
         }
         if (eq(name, "trimLeft")) return if (s_ascii) try self.trimmedFixedWidthValue(s, s_cell, s_flat, true, false) else try Value.strAlloc(self.arena, jsTrim(s, true, false));
         if (eq(name, "trimRight")) return if (s_ascii) try self.trimmedFixedWidthValue(s, s_cell, s_flat, false, true) else try Value.strAlloc(self.arena, jsTrim(s, false, true));
@@ -47321,28 +47430,19 @@ fn regexpSymbolMethod(comptime op: []const u8) value.NativeFn {
 /// so the borrowed slices cannot outlive it. Capture groups borrow the same
 /// way through their byte spans; only a match that reports no spans has its
 /// (small) capture strings copied, since those may sit in a reused buffer.
-fn wtf8OffsetToFlatLatin1(wtf8: []const u8, byte_off: usize) usize {
-    const end = @min(byte_off, wtf8.len);
-    var i: usize = 0;
-    var units: usize = 0;
-    while (i < end) : (units += 1) {
-        i += if (wtf8[i] < 0x80) 1 else 2;
-    }
-    return units;
-}
-
-pub fn recordRegexpLegacyBorrowed(self: *Interpreter, subject: Value, input: []const u8, m: regex.Match) EvalError!void {
+pub fn recordRegexpLegacyBorrowed(self: *Interpreter, subject: Value, input: []const u8, m: regex.Match, near: Interpreter.RxCursor) EvalError!void {
+    var place = near;
     const use_flat = subject.isString() and subject.strIsFlatLatin1();
     const raw = if (use_flat) subject.asStr() else input;
-    const s = if (use_flat) wtf8OffsetToFlatLatin1(input, m.start) else @min(m.start, input.len);
-    const e = if (use_flat) wtf8OffsetToFlatLatin1(input, m.end) else @min(m.end, input.len);
+    const s = if (use_flat) place.utf16ForByte(input, m.start) else @min(m.start, input.len);
+    const e = if (use_flat) place.utf16ForByte(input, m.end) else @min(m.end, input.len);
     var groups: [9][]const u8 = .{ "", "", "", "", "", "", "", "", "" };
     var last_paren: []const u8 = "";
     for (0..m.captures.len) |i| {
         if (i < m.captures_present.len and !m.captures_present[i]) continue;
         const cap: []const u8 = if (i < m.capture_spans.len) span: {
-            const lo = if (use_flat) wtf8OffsetToFlatLatin1(input, m.capture_spans[i][0]) else @min(m.capture_spans[i][0], input.len);
-            const hi = if (use_flat) wtf8OffsetToFlatLatin1(input, m.capture_spans[i][1]) else @min(m.capture_spans[i][1], input.len);
+            const lo = if (use_flat) place.utf16ForByte(input, m.capture_spans[i][0]) else @min(m.capture_spans[i][0], input.len);
+            const hi = if (use_flat) place.utf16ForByte(input, m.capture_spans[i][1]) else @min(m.capture_spans[i][1], input.len);
             break :span if (lo < hi) raw[lo..hi] else "";
         } else try self.arena.dupe(u8, m.captures[i]);
         if (i < groups.len) groups[i] = cap;
@@ -66139,6 +66239,116 @@ test "UTF-16 replacement match collection releases scratch on allocation failure
         }
     }.check;
     try std.testing.checkAllAllocationFailures(std.testing.allocator, run, .{});
+}
+
+test "searches and slices of long non-ASCII strings agree with their code units" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try evalSource(arena.allocator(),
+        \\const wrong = [];
+        \\const units = text => { const out = []; for (let i = 0; i < text.length; i++) out.push(text.charCodeAt(i)); return out; };
+        \\const at = (hay, needle, i) => { for (let k = 0; k < needle.length; k++) if (hay[i + k] !== needle[k]) return false; return i + needle.length <= hay.length; };
+        \\const text = list => String.fromCharCode(...list);
+        \\const subjects = {
+        \\  latin1: "aé ÿb".repeat(120),
+        \\  bmp: "a水é bΩ".repeat(120),
+        \\  astral: "a😀é水b😁 ".repeat(120),
+        \\  lone: "x\udc00é😀\ud83d y\ud800".repeat(120),
+        \\};
+        \\for (const [name, subject] of Object.entries(subjects)) {
+        \\  // Every operation gets a string of its own, so that none finds an index the last one made.
+        \\  const fresh = () => ("~" + subject).slice(1);
+        \\  const all = units(subject);
+        \\  const say = (what, got, want) => { if (got !== want) wrong.push(`${name} ${what}: ${got} for ${want}`); };
+        \\  const places = [0, 1, 2, 63, 64, 65, 127, 128, 129, 255, 256, 257, 300, 319, 320, 321, 511, 512, 513, all.length - 2, all.length - 1, all.length];
+        \\  for (const from of places) {
+        \\    for (const count of [0, 1, 2, 3, 70]) say(`slice ${from} ${count}`, units(fresh().slice(from, from + count)).join(), all.slice(from, from + count).join());
+        \\    for (const needle of ["b", "é", "水", "😁", "😀é", "\udc00", "\ud83d", "\ude00é", "é😀\ud83d", "absent水"]) {
+        \\      const wanted = units(needle);
+        \\      let first = -1, last = -1;
+        \\      for (let i = from; i <= all.length; i++) if (at(all, wanted, i)) { first = i; break; }
+        \\      for (let i = Math.min(from, all.length); i >= 0; i--) if (at(all, wanted, i)) { last = i; break; }
+        \\      say(`indexOf ${escape(needle)} ${from}`, fresh().indexOf(needle, from), first);
+        \\      say(`includes ${escape(needle)} ${from}`, fresh().includes(needle, from), first !== -1);
+        \\      say(`lastIndexOf ${escape(needle)} ${from}`, fresh().lastIndexOf(needle, from), last);
+        \\      say(`startsWith ${escape(needle)} ${from}`, fresh().startsWith(needle, from), at(all, wanted, from));
+        \\      say(`endsWith ${escape(needle)} ${from}`, fresh().endsWith(needle, from), from >= wanted.length && at(all, wanted, from - wanted.length));
+        \\    }
+        \\  }
+        \\  for (const needle of ["b", "é", "😀", "\ude00", "\ud83d"]) {
+        \\    const wanted = units(needle), parts = [];
+        \\    let start = 0;
+        \\    for (let i = 0; i < all.length;) if (at(all, wanted, i)) { parts.push(text(all.slice(start, i))); i += wanted.length; start = i; } else i++;
+        \\    parts.push(text(all.slice(start)));
+        \\    say(`split ${escape(needle)}`, fresh().split(needle).map(units).join("|"), parts.map(units).join("|"));
+        \\    say(`replaceAll ${escape(needle)}`, units(fresh().replaceAll(needle, "<>")).join(), units(parts.join("<>")).join());
+        \\  }
+        \\  // A loop over the matches, one `exec` and one `test` at a time, and from a place in the middle.
+        \\  for (const flags of ["g", "gu", "gd", "y", "yu"]) {
+        \\    const rx = new RegExp("(?<one>[^a-z ])", flags), again = new RegExp(rx), target = fresh();
+        \\    const wide = flags.includes("u");
+        \\    let i = 0;
+        \\    while (i < all.length) {
+        \\      const high = all[i] >= 0xd800 && all[i] < 0xdc00 && all[i + 1] >= 0xdc00 && all[i + 1] < 0xe000;
+        \\      const size = wide && high ? 2 : 1;
+        \\      const plain = (all[i] >= 97 && all[i] <= 122) || all[i] === 32;
+        \\      if (plain) { i++; if (flags[0] === "y") rx.lastIndex = again.lastIndex = i; continue; }
+        \\      const m = rx.exec(target);
+        \\      say(`exec ${flags} ${i}`, m && [m.index, rx.lastIndex, units(m[0]), units(m.groups.one), m.indices?.[1]].join(), [i, i + size, all.slice(i, i + size), all.slice(i, i + size), flags === "gd" ? [i, i + size] : undefined].join());
+        \\      say(`test ${flags} ${i}`, again.test(target) + " " + again.lastIndex, "true " + (i + size));
+        \\      say(`left ${flags} ${i}`, RegExp["$`"].length + " " + units(RegExp.$1).join(), i + " " + all.slice(i, i + size).join());
+        \\      i += size;
+        \\      if (wrong.length > 5) break;
+        \\    }
+        \\  }
+        \\  const middle = /b/g;
+        \\  middle.lastIndex = 400;
+        \\  let next = 400;
+        \\  while (next < all.length && all[next] !== 98) next++;
+        \\  const found = middle.exec(fresh());
+        \\  say("from the middle", found ? found.index : -1, next < all.length ? next : -1);
+        \\}
+        \\wrong.slice(0, 6).join("\n");
+    );
+    try std.testing.expectEqualStrings("", result.asStr());
+}
+
+test "a scan of a long non-ASCII string takes time in proportion to its length" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // 300,000 code units and 50,000 steps each: counted from the start every
+    // time, this would be over 20 billion steps.
+    const result = try evalSource(arena.allocator(),
+        \\const counts = [];
+        \\for (const piece of ["abcdé ", "abcd水 ", "abc😀 "]) {
+        \\  const text = piece.repeat(50000);
+        \\  let words = 0, spaces = 0, letters = 0;
+        \\  const word = /\w+/g, space = / /g;
+        \\  while (word.exec(text)) words++;
+        \\  while (space.test(text)) spaces++;
+        \\  for (let i = text.indexOf("a"); i !== -1; i = text.indexOf("a", i + 1)) if (text.slice(i, i + 2) === "ab") letters++;
+        \\  counts.push(words, spaces, letters);
+        \\}
+        \\counts.join();
+    );
+    try std.testing.expectEqualStrings("50000,50000,50000,50000,50000,50000,50000,50000,50000", result.asStr());
+}
+
+test "Date reads the texts that people write" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try evalSource(arena.allocator(),
+        \\const local = new Date(2026, 11, 25, 15, 30).getTime(), utc = Date.UTC(2026, 11, 25, 15, 30);
+        \\const wrong = [];
+        \\for (const text of ["Dec 25, 2026 15:30", "December 25, 2026 3:30 PM", "25 Dec 2026 15:30:00", "12/25/2026 15:30", "2026/12/25 15:30", "2026-12-25 15:30", "12/25/2026, 3:30:00 PM", "Fri Dec 25 2026 15:30:00 (é)"])
+        \\  if (Date.parse(text) !== local || new Date(text).getTime() !== local) wrong.push(text);
+        \\for (const text of ["Fri, 25 Dec 2026 15:30:00 GMT", "Dec 25 15:30:00 2026 GMT", "2026-12-25T15:30Z", "2026-12-25 17:30 +0200", "Dec 25 2026 10:30 EST"])
+        \\  if (Date.parse(text) !== utc) wrong.push(text);
+        \\for (const date of [new Date(local), new Date(0), new Date(2026, 5, 1)]) if (Date.parse(date.toString()) !== date.getTime() || Date.parse(date.toUTCString()) !== date.getTime()) wrong.push(date.toString());
+        \\for (const text of ["", "tomorrow", "2026-13-45", "25:00", "+275760-09-14"]) if (!isNaN(new Date(text))) wrong.push(text);
+        \\wrong.join("; ");
+    );
+    try std.testing.expectEqualStrings("", result.asStr());
 }
 
 test "interpreter numeric literals (separators, binary/octal) and optional chaining" {

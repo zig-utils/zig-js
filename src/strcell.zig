@@ -570,6 +570,10 @@ pub const Utf16Index = struct {
     allocator: ?std.mem.Allocator = null,
     units: usize,
     checkpoints: []const usize,
+    /// Whether a scalar outside the BMP occurs, so that a search by code unit
+    /// needs `SearchImage`.
+    astral: bool = false,
+    search_image: std.atomic.Value(?*const SearchImage) = .init(null),
 
     fn checkpointCount(units: usize) usize {
         return if (units == 0) 0 else (units - 1) / utf16_index_stride + 1;
@@ -598,12 +602,70 @@ pub const Utf16Index = struct {
             .allocator = allocator,
             .units = units,
             .checkpoints = checkpoints,
+            .astral = hasAstralLead(bytes),
         };
         return index;
     }
 
+    /// The index of a flat latin1 cell, whose bytes are its code units. It only
+    /// carries the search image.
+    fn createFlat(allocator: std.mem.Allocator, units: usize, previous_owner: ?*anyopaque) std.mem.Allocator.Error!*Utf16Index {
+        const index = try allocator.create(Utf16Index);
+        index.* = .{
+            .aux_header = .{ .kind = .utf16_index },
+            .previous_owner = .init(previous_owner),
+            .allocator = allocator,
+            .units = units,
+            .checkpoints = &.{},
+        };
+        return index;
+    }
+
+    fn hasAstralLead(bytes: []const u8) bool {
+        for (bytes) |byte| if (byte >= 0xF0) return true;
+        return false;
+    }
+
+    /// A place in the string at the start of a sequence.
+    pub const Place = struct { byte: usize, units: usize };
+
+    fn placeOf(self: *const Utf16Index, checkpoint_index: usize) Place {
+        const encoded = self.checkpoints[checkpoint_index];
+        const units = checkpoint_index * utf16_index_stride;
+        // Between the halves of an astral scalar: its sequence began a unit ago.
+        if (encoded & 1 != 0) return .{ .byte = (encoded >> 1) - 4, .units = units - 1 };
+        return .{ .byte = encoded >> 1, .units = units };
+    }
+
+    /// The last known place at or before a code unit.
+    pub fn placeBeforeUnit(self: *const Utf16Index, unit: usize) Place {
+        if (self.checkpoints.len == 0) return .{ .byte = 0, .units = 0 };
+        return self.placeOf(@min(unit / utf16_index_stride, self.checkpoints.len - 1));
+    }
+
+    /// The last known place at or before a byte.
+    pub fn placeBeforeByte(self: *const Utf16Index, byte: usize) Place {
+        var low: usize = 0;
+        var high = self.checkpoints.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (self.placeOf(middle).byte <= byte) low = middle + 1 else high = middle;
+        }
+        return if (low == 0) .{ .byte = 0, .units = 0 } else self.placeOf(low - 1);
+    }
+
+    /// The code units from `unit` on.
+    pub fn iteratorAt(self: *const Utf16Index, bytes: []const u8, unit: usize) Utf16CodeUnitIterator {
+        const place = self.placeBeforeUnit(unit);
+        var iterator = Utf16CodeUnitIterator.init(bytes, false);
+        iterator.byte_index = place.byte;
+        for (place.units..unit) |_| _ = iterator.next() orelse break;
+        return iterator;
+    }
+
     fn destroy(self: *Utf16Index, fallback_allocator: std.mem.Allocator) void {
         const alloc = self.allocator orelse fallback_allocator;
+        if (self.search_image.load(.acquire)) |image| image.destroy(alloc);
         alloc.free(@constCast(self.checkpoints));
         alloc.destroy(self);
     }
@@ -618,6 +680,62 @@ pub const Utf16Index = struct {
         return iterator.next();
     }
 };
+
+/// The text a regular expression without the `u` flag searches: WTF-8 with every
+/// code unit as a sequence of its own, so an astral scalar is two. It belongs to
+/// the index of the cell it was made from.
+pub const SearchImage = struct {
+    bytes: []const u8,
+    index: *Utf16Index,
+
+    fn create(allocator: std.mem.Allocator, source: []const u8, flat_latin1: bool, units: usize) std.mem.Allocator.Error!*SearchImage {
+        const bytes = if (flat_latin1) try latin1FlatToWtf8(allocator, source) else try splitAstral(allocator, source);
+        errdefer allocator.free(bytes);
+        const index = try Utf16Index.create(allocator, bytes, units, null);
+        errdefer index.destroy(allocator);
+        const image = try allocator.create(SearchImage);
+        image.* = .{ .bytes = bytes, .index = index };
+        return image;
+    }
+
+    fn splitAstral(allocator: std.mem.Allocator, source: []const u8) std.mem.Allocator.Error![]u8 {
+        var astral: usize = 0;
+        var count = Utf16CodeUnitIterator.init(source, false);
+        while (count.next()) |unit| astral += @intFromBool(unit.astral != null);
+        const out = try allocator.alloc(u8, source.len + 2 * astral);
+        var written: usize = 0;
+        var iterator = Utf16CodeUnitIterator.init(source, false);
+        while (true) {
+            const from = iterator.byte_index;
+            const unit = iterator.next() orelse break;
+            if (unit.astral == null) {
+                const sequence = source[from..iterator.byte_index];
+                @memcpy(out[written..][0..sequence.len], sequence);
+                written += sequence.len;
+                continue;
+            }
+            for ([_]u16{ unit.unit, iterator.next().?.unit }) |half| {
+                out[written..][0..3].* = .{ @intCast(0xE0 | (half >> 12)), @intCast(0x80 | ((half >> 6) & 0x3F)), @intCast(0x80 | (half & 0x3F)) };
+                written += 3;
+            }
+        }
+        std.debug.assert(written == out.len);
+        return out;
+    }
+
+    fn destroy(self: *const SearchImage, allocator: std.mem.Allocator) void {
+        self.index.destroy(allocator);
+        allocator.free(@constCast(self.bytes));
+        allocator.destroy(@constCast(self));
+    }
+};
+
+fn staticHasAstral(comptime bytes: []const u8) bool {
+    comptime {
+        @setEvalBranchQuota(1000 + bytes.len * 4);
+        return Utf16Index.hasAstralLead(bytes);
+    }
+}
 
 fn staticUtf16Checkpoints(comptime bytes: []const u8) [Utf16Index.checkpointCount(utf16LengthOfWtf8(bytes))]usize {
     comptime {
@@ -852,6 +970,46 @@ pub const StringCell = struct {
         return self.publishUtf16Index(fallback_allocator, self.utf16Len());
     }
 
+    /// The sparse index if one was made already.
+    pub fn utf16Index(self: *const StringCell) ?*const Utf16Index {
+        return if (isFlatLatin1(self.hashState())) null else indexFromAux(self.aux.load(.acquire));
+    }
+
+    /// The text for a search by code unit, kept with the cell. Null when the
+    /// cell's own bytes are that text, or for a short string, which is not worth
+    /// keeping one for.
+    pub fn searchImage(self: *const StringCell, fallback_allocator: std.mem.Allocator) std.mem.Allocator.Error!?*const SearchImage {
+        const state = self.hashState();
+        if (state & ascii_flag != 0 or self.bytes.len < utf16_index_min_bytes) return null;
+        const flat = isFlatLatin1(state);
+        const index = if (flat) try self.publishFlatIndex(fallback_allocator) else (try self.ensureUtf16Index(fallback_allocator)) orelse return null;
+        if (!flat and !index.astral) return null;
+        if (index.search_image.load(.acquire)) |image| return image;
+        // The index of a literal is part of the executable and cannot hold one.
+        const allocator = index.allocator orelse return null;
+        const image = try SearchImage.create(allocator, self.bytes, flat, index.units);
+        if (@constCast(index).search_image.cmpxchgStrong(null, image, .release, .acquire)) |winner| {
+            image.destroy(allocator);
+            return winner;
+        }
+        return image;
+    }
+
+    fn publishFlatIndex(self: *const StringCell, fallback_allocator: std.mem.Allocator) std.mem.Allocator.Error!*const Utf16Index {
+        var observed = self.aux.load(.acquire);
+        while (true) {
+            if (indexFromAux(observed)) |index| return index;
+            const allocator = indexAllocator(observed, fallback_allocator);
+            const candidate = try Utf16Index.createFlat(allocator, self.bytes.len, observed);
+            if (@constCast(self).aux.cmpxchgStrong(observed, @ptrCast(&candidate.aux_header), .release, .acquire)) |actual| {
+                candidate.destroy(allocator);
+                observed = actual;
+                continue;
+            }
+            return candidate;
+        }
+    }
+
     /// Release dynamic index backing during the cell owner's normal teardown.
     /// Static metadata is part of the executable image and is never freed.
     pub fn deinitUtf16Index(self: *StringCell, allocator: std.mem.Allocator) void {
@@ -966,6 +1124,7 @@ pub fn staticCell(comptime s: []const u8) *const StringCell {
             .previous_owner = .init(null),
             .units = utf16LengthOfWtf8(stored),
             .checkpoints = &checkpoints,
+            .astral = staticHasAstral(stored),
         };
         const cell = StringCell{
             .bytes = stored,
