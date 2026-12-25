@@ -1713,6 +1713,7 @@ pub const Parser = struct {
     }
 
     inline fn isKeyword(t: Token, comptime word: []const u8) bool {
+        if (t.escaped_identifier) return false;
         const kw = comptime lex.classifyKeyword(word);
         if (kw != .none) return t.kind == .identifier and t.keyword == kw;
         return t.kind == .identifier and std.mem.eql(u8, t.text, word);
@@ -2991,8 +2992,9 @@ pub const Parser = struct {
                 node.star_as = try self.moduleExportName(.exported);
             }
             try self.expectContextual("from");
+            if (!self.check(.string)) return self.failWithTokenReason(.expected_token);
             node.from = self.advance().text;
-            _ = try self.parseImportAttributesOpt(); // export-from attributes: validated, not yet typed
+            node.attr_type = try self.parseImportAttributesOpt();
             try self.consumeStatementTerminator();
             return self.alloc(.{ .export_decl = node });
         }
@@ -3016,8 +3018,9 @@ pub const Parser = struct {
             try self.expect(.rbrace);
             if (self.checkContextual("from")) {
                 _ = self.advance();
+                if (!self.check(.string)) return self.failWithTokenReason(.expected_token);
                 node.from = self.advance().text;
-                _ = try self.parseImportAttributesOpt(); // re-export attributes: validated, not yet typed
+                node.attr_type = try self.parseImportAttributesOpt();
                 // Re-export: the names are imported from the source module, not local.
                 for (entries.items) |*e| {
                     e.imported = e.local;
@@ -3033,7 +3036,7 @@ pub const Parser = struct {
         if (self.isContextual("default")) {
             _ = self.advance(); // `default`
             // `export default function/class …` binds a (possibly anonymous) name.
-            if (self.isContextual("function") or (self.isContextual("async") and !self.cur().escaped_identifier and self.peekIsKeyword(1, "function"))) {
+            if (self.isContextual("function") or (self.isContextual("async") and !self.cur().escaped_identifier and self.peekIsKeyword(1, "function") and self.noNewlineBefore(1))) {
                 // `export default function …` may be anonymous, so parse it as a
                 // function *expression* (which permits no name).
                 const is_async = self.isContextual("async");
@@ -3116,10 +3119,9 @@ pub const Parser = struct {
         if (self.check(.at)) {
             try self.parseDecorators();
             const cls = try self.parseClassExpr();
-            if (cls.class_expr.name.len > 0)
-                return self.alloc(.{ .var_decl = .{ .kind = .let, .name = cls.class_expr.name, .init = cls } });
-            _ = self.match(.semicolon);
-            return self.alloc(.{ .expr_stmt = cls });
+            if (cls.class_expr.name.len == 0)
+                return self.failWithTokenReason(.expected_token);
+            return self.alloc(.{ .var_decl = .{ .kind = .let, .name = cls.class_expr.name, .init = cls } });
         }
         const t = self.cur();
         if (t.kind == .identifier) {
@@ -3132,13 +3134,14 @@ pub const Parser = struct {
                     } else if (self.letDeclAhead()) return self.parseVarDecl(.let);
                 },
                 .@"const" => return self.parseVarDecl(.@"const"),
-                .using => if (self.peekKind(1) == .identifier and
+                .using => if (!t.escaped_identifier and self.peekKind(1) == .identifier and
                     self.noNewlineBefore(1) and !isReservedWord(self.tokens.items[self.pos + 1].text))
                 {
                     if (!self.using_allowed) return self.failWithReasonAt(.using_declaration_invalid_context, t.pos);
                     return self.parseVarDeclDispose(.@"const", 1);
                 },
-                .await => if (self.peekIsKeyword(1, "using") and
+                .await => if (!t.escaped_identifier and (self.in_async or !self.using_allowed) and
+                    self.peekIsKeyword(1, "using") and self.noNewlineBefore(1) and
                     self.peekKind(2) == .identifier and self.noNewlineBefore(2))
                 {
                     if (!self.using_allowed) return self.failWithReasonAt(.using_declaration_invalid_context, t.pos);
@@ -3172,11 +3175,9 @@ pub const Parser = struct {
                 },
                 .class => {
                     const cls = try self.parseClassExpr();
-                    if (cls.class_expr.name.len > 0) {
-                        return self.alloc(.{ .var_decl = .{ .kind = .let, .name = cls.class_expr.name, .init = cls } });
-                    }
-                    _ = self.match(.semicolon);
-                    return self.alloc(.{ .expr_stmt = cls });
+                    if (cls.class_expr.name.len == 0)
+                        return self.failWithTokenReason(.expected_token);
+                    return self.alloc(.{ .var_decl = .{ .kind = .let, .name = cls.class_expr.name, .init = cls } });
                 },
                 .@"break" => {
                     _ = self.advance();
@@ -3283,6 +3284,13 @@ pub const Parser = struct {
                 return self.failWithToken(reason, start_token);
             },
             .destructure_decl => |d| if (d.kind != .@"var") return self.failWithToken(.unexpected_token, self.tokens.items[start_index]),
+            .decl_group => |stmts| {
+                for (stmts) |item| switch (item.*) {
+                    .var_decl => |d| if (d.kind != .@"var") return self.failWithToken(.unexpected_token, self.tokens.items[start_index]),
+                    .destructure_decl => |d| if (d.kind != .@"var") return self.failWithToken(.unexpected_token, self.tokens.items[start_index]),
+                    else => {},
+                };
+            },
             .func_decl => |f| {
                 if (f.is_async) return self.failWithToken(.async_function_single_statement, self.functionKeywordFrom(start_index));
                 if (self.strict) return self.failWithReasonAt(.strict_function_single_statement, self.functionKeywordFrom(start_index).pos);
@@ -3707,7 +3715,7 @@ pub const Parser = struct {
             dispose = 1;
             using_binding_index = self.pos + 1;
             _ = self.advance();
-        } else if (isKeyword(self.cur(), "await") and self.peekIsKeyword(1, "using") and
+        } else if (self.in_async and isKeyword(self.cur(), "await") and self.peekIsKeyword(1, "using") and
             self.peekKind(2) == .identifier and self.noNewlineBefore(1) and self.noNewlineBefore(2))
         {
             // `for (await using x of …)`; `x` may itself be the contextual name
@@ -3835,7 +3843,7 @@ pub const Parser = struct {
             // `for (using x = e; …)` — a using declaration head (the `using of`
             // lookahead restriction applies only to for-of, not the classic for).
             init_node = try self.parseForInitVarDeclDispose(.@"const", 1);
-        } else if (isKeyword(self.cur(), "await") and self.peekIsKeyword(1, "using") and
+        } else if (self.in_async and isKeyword(self.cur(), "await") and self.peekIsKeyword(1, "using") and
             self.peekKind(2) == .identifier and self.noNewlineBefore(1) and self.noNewlineBefore(2))
         {
             _ = self.advance(); // await
@@ -5750,15 +5758,20 @@ pub const Parser = struct {
         if (self.check(.star_star)) return self.failWithTokenReason(.unary_exponentiation);
     }
 
+    fn parseLeftHandSide(self: *Parser) ParseError!*Node {
+        const start_token = self.pos;
+        const e = try self.parsePrimary();
+        return switch (self.current_token.kind) {
+            .dot, .question_dot, .lbracket, .lparen, .template_no_substitution, .template_head => try self.parseMemberTail(e, start_token),
+            else => e,
+        };
+    }
+
     fn parsePostfix(self: *Parser) ParseError!*Node {
         // The first token of the LeftHandSideExpression, so a call suffix can
         // retain its exact source span (see `callSourceFrom`).
         const start_token = self.pos;
-        const e = try self.parsePrimary();
-        const m = switch (self.current_token.kind) {
-            .dot, .question_dot, .lbracket, .lparen, .template_no_substitution, .template_head => try self.parseMemberTail(e, start_token),
-            else => e,
-        };
+        const m = try self.parseLeftHandSide();
         if ((self.current_token.kind == .plus_plus or self.current_token.kind == .minus_minus) and !self.hasLineTerminatorBefore(0)) {
             const inc = self.current_token.kind == .plus_plus;
             // A postfix `++`/`--` target must be a simple assignment target —
@@ -6534,8 +6547,8 @@ pub const Parser = struct {
         var superclass: ?*Node = null;
         if (isKeyword(self.cur(), "extends")) {
             _ = self.advance();
-            // Superclass is a LeftHandSide expression (allow member/call chains).
-            superclass = try self.parseUnary();
+            // ECMA-262 ClassHeritage : extends LeftHandSideExpression.
+            superclass = try self.parseLeftHandSide();
         }
         try self.expect(.lbrace);
         const saved_in_class = self.in_class;
@@ -6656,13 +6669,21 @@ pub const Parser = struct {
                 const is_ctor = !is_static and !gen_method and !async_method and pn.expr == null and std.mem.eql(u8, pn.key, "constructor");
                 try members.append(self.arena, .{ .key = pn.key, .key_expr = pn.expr, .func = func, .is_static = is_static, .is_ctor = is_ctor });
             } else {
+                // `async` and `*` modifiers are valid only on methods, never class fields.
+                if (async_method or gen_method)
+                    return self.failWithTokenReason(.expected_token);
                 // Field: `x;` or `x = init;`.
                 const init_expr = if (self.match(.assign)) blk: {
-                    // Field initializers do not inherit an enclosing async
-                    // function's Await context; computed keys above still do.
+                    // Field initializers do not inherit an enclosing async or
+                    // generator function's context; computed keys above still do.
                     const saved_async = self.in_async;
+                    const saved_gen = self.in_generator;
                     self.in_async = false;
-                    defer self.in_async = saved_async;
+                    self.in_generator = false;
+                    defer {
+                        self.in_async = saved_async;
+                        self.in_generator = saved_gen;
+                    }
                     // ClassFieldDefinitionEvaluation creates an initializer
                     // function. NewTarget is valid there and in its arrows;
                     // computed names above retain the enclosing context.

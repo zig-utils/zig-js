@@ -11477,7 +11477,7 @@ pub const Context = struct {
                     _ = try self.loadDep(m, imp.specifier, imp.attr_type, host, cache);
             },
             .export_decl => |e| {
-                if (e.from.len > 0) _ = try self.loadDep(m, e.from, "", host, cache);
+                if (e.from.len > 0) _ = try self.loadDep(m, e.from, e.attr_type, host, cache);
                 try self.collectExports(m, e);
             },
             else => {},

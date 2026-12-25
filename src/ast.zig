@@ -440,6 +440,7 @@ pub const ExportNode = struct {
     default_name: []const u8 = "",
     entries: []ExportEntry = &.{},
     from: []const u8 = "",
+    attr_type: []const u8 = "",
     star: bool = false,
     star_as: []const u8 = "",
 };

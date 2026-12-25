@@ -2329,6 +2329,34 @@ fn decodedCodePoint(cp: u21, next: usize) DecodedEscape {
     return result;
 }
 
+fn parseUnicodeEscape(src: []const u8, after_u: usize) ?struct { cp: u32, next: usize } {
+    if (after_u < src.len and src[after_u] == '{') {
+        // `\u{ HHHH }` — variable-length, up to 0x10FFFF.
+        var j = after_u + 1;
+        var cp: u32 = 0;
+        var any = false;
+        while (j < src.len and src[j] != '}') : (j += 1) {
+            const h = hexVal(src[j]) orelse return null;
+            if (cp <= 0x10FFFF) cp = cp * 16 + h;
+            any = true;
+        }
+        if (any and j < src.len and src[j] == '}') {
+            return .{ .cp = cp, .next = j + 1 };
+        }
+        return null;
+    }
+    if (after_u + 3 < src.len) {
+        // `\uHHHH` — exactly four hex digits.
+        const a = hexVal(src[after_u]) orelse return null;
+        const b = hexVal(src[after_u + 1]) orelse return null;
+        const c = hexVal(src[after_u + 2]) orelse return null;
+        const d = hexVal(src[after_u + 3]) orelse return null;
+        const cp = (@as(u32, a) << 12) | (@as(u32, b) << 8) | (@as(u32, c) << 4) | d;
+        return .{ .cp = cp, .next = after_u + 4 };
+    }
+    return null;
+}
+
 /// Decode one escape into fixed storage. `src[i]` is the character immediately
 /// after the backslash. Malformed hex/unicode escapes degrade to their literal
 /// leading character for tagged-template cooking; strings validate them first.
@@ -2367,42 +2395,34 @@ pub fn decodeEscape(src: []const u8, i: usize) DecodedEscape {
             return decodedByte('x', i + 1);
         },
         'u' => {
-            if (i + 1 < src.len and src[i + 1] == '{') {
-                // `\u{ HHHH }` — variable-length, up to 0x10FFFF.
-                var j = i + 2;
-                var cp: u21 = 0;
-                var any = false;
-                while (j < src.len and src[j] != '}') : (j += 1) {
-                    const h = hexVal(src[j]) orelse break;
-                    cp = @truncate(@as(u32, cp) * 16 + h);
-                    any = true;
+            if (parseUnicodeEscape(src, i + 1)) |first| {
+                if (first.cp > 0x10FFFF) {
+                    return decodedCodePoint(0x110000, first.next);
                 }
-                if (any and j < src.len and src[j] == '}') {
-                    return decodedCodePoint(cp, j + 1);
-                }
-            } else if (i + 4 < src.len) {
-                // `\uHHHH` — exactly four hex digits.
-                const a = hexVal(src[i + 1]);
-                const b = hexVal(src[i + 2]);
-                const c = hexVal(src[i + 3]);
-                const d = hexVal(src[i + 4]);
-                if (a != null and b != null and c != null and d != null) {
-                    const cp = (@as(u21, a.?) << 12) | (@as(u21, b.?) << 8) | (@as(u21, c.?) << 4) | d.?;
-                    if (cp >= 0xD800 and cp <= 0xDBFF and i + 10 < src.len and src[i + 5] == '\\' and src[i + 6] == 'u') {
-                        const e2 = hexVal(src[i + 7]);
-                        const f2 = hexVal(src[i + 8]);
-                        const g2 = hexVal(src[i + 9]);
-                        const h2 = hexVal(src[i + 10]);
-                        if (e2 != null and f2 != null and g2 != null and h2 != null) {
-                            const lo = (@as(u21, e2.?) << 12) | (@as(u21, f2.?) << 8) | (@as(u21, g2.?) << 4) | h2.?;
-                            if (lo >= 0xDC00 and lo <= 0xDFFF) {
+                const cp: u21 = @intCast(first.cp);
+                // Merge adjacent WTF-8 high + low surrogate escapes across
+                // `\uHHHH`, `\u{...}`, and intervening line continuations so
+                // strings uphold the WTF-8 surrogate-pair merging invariant.
+                if (cp >= 0xD800 and cp <= 0xDBFF) {
+                    var look = first.next;
+                    while (look + 1 < src.len and src[look] == '\\') {
+                        if (lineTerminatorLen(src, look + 1)) |lt_len| {
+                            look += 1 + lt_len;
+                            continue;
+                        }
+                        break;
+                    }
+                    if (look + 1 < src.len and src[look] == '\\' and src[look + 1] == 'u') {
+                        if (parseUnicodeEscape(src, look + 2)) |second| {
+                            if (second.cp >= 0xDC00 and second.cp <= 0xDFFF) {
+                                const lo: u21 = @intCast(second.cp);
                                 const full: u21 = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
-                                return decodedCodePoint(full, i + 11);
+                                return decodedCodePoint(full, second.next);
                             }
                         }
                     }
-                    return decodedCodePoint(cp, i + 5);
                 }
+                return decodedCodePoint(cp, first.next);
             }
             return decodedByte('u', i + 1);
         },
