@@ -2704,6 +2704,18 @@ pub fn relocateThreadRecordRoots(record: *ThreadRecord, v: anytype) void {
         gc_relocation.rewriteOptionalSlot(v, value.Object, &tl.owner);
 }
 
+/// Trace the managed object root in a type-erased synchronous property waiter ticket.
+pub fn tracePropTicketRoot(raw: *anyopaque, v: anytype) void {
+    const ticket: *PropTicket = @ptrCast(@alignCast(raw));
+    v.mark(ticket.obj);
+}
+
+/// Rewrite the managed object root in a type-erased synchronous property waiter ticket.
+pub fn relocatePropTicketRoot(raw: *anyopaque, v: anytype) void {
+    const ticket: *PropTicket = @ptrCast(@alignCast(raw));
+    gc_relocation.rewriteRequiredSlot(v, value.Object, &ticket.obj);
+}
+
 /// Rewrite the managed fields in a type-erased property waitAsync ticket.
 /// The ticket and its captured native queue/thread ownership stay stable.
 pub fn relocatePropAsyncTicketRoot(raw: *anyopaque, v: anytype) void {
@@ -4652,6 +4664,7 @@ pub fn propWait(self: *Interpreter, args: []const Value, timeout_ns: ?u64) value
     };
     if (!sameValueZero(cur_locked, expected)) return Value.str("not-equal");
     appendPropTicketLocked(g, ticket) catch return error.OutOfMemory;
+    gc_mod.barrierCell(ticket.obj);
     linked = true;
     bumpContention("property_waits");
     const deadline_ns: ?i96 = if (timeout_ns) |ns|

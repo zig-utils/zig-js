@@ -4355,6 +4355,11 @@ pub fn publishInterpreterRoots(machine: *interp.Interpreter, generation: u64) vo
         generator.gc_published_gen.store(generation, .release);
         pv.mark(generator);
     }
+    // Unused reserve cells are only safe to keep while no concurrent/parallel
+    // marker is active; discard them before publishing interpreter roots so
+    // the background marker never races lock-free unpublished initialization.
+    machine.gc_object_reserve.clearRetainingCapacity();
+    machine.gc_string_reserve.clearRetainingCapacity();
     traceInterpreterRoots(machine, &pv);
 }
 
@@ -4424,8 +4429,12 @@ pub fn relocateContextRoots(ctx: *ContextMod.Context, v: anytype) void {
         jsthread.relocateThreadRecordRoots(record, v);
     for (ctx.active_interpreters.items) |machine|
         relocateInterpreterRoots(machine, v);
-    if (ctx.gil) |g| for (g.prop_async.items) |raw|
-        jsthread.relocatePropAsyncTicketRoot(raw, v);
+    if (ctx.gil) |g| {
+        for (g.prop_waiters.items) |raw|
+            jsthread.relocatePropTicketRoot(raw, v);
+        for (g.prop_async.items) |raw|
+            jsthread.relocatePropAsyncTicketRoot(raw, v);
+    }
     gc_relocation.rewriteOptionalValueSlot(v, &ctx.exception);
 }
 
@@ -4747,6 +4756,8 @@ pub const Binding = struct {
             // use precise publication/direct parked-interpreter tracing below.
             if (ctx.gc_scan_parked_stacks) if (ctx.gil) |g| {
                 const me = stack_scan.parkRecord();
+                g.lockParkRecords();
+                defer g.unlockParkRecords();
                 for (g.park_records.items) |rec| {
                     if (rec == me) continue;
                     if (stack_scan.isParked(rec)) stack_scan.scanRecord(rec, v);
@@ -4870,6 +4881,9 @@ pub const Binding = struct {
         if (ctx.gil) |g| {
             g.lockPropWaiters();
             defer g.unlockPropWaiters();
+            for (g.prop_waiters.items) |raw| {
+                jsthread.tracePropTicketRoot(raw, v);
+            }
             for (g.prop_async.items) |raw| {
                 const t: *jsthread.PropAsyncTicket = @ptrCast(@alignCast(raw));
                 v.mark(t.obj);
@@ -5845,6 +5859,19 @@ fn finishManagedStoredString(heap: *Heap, stored: []u8, hash: u64) std.mem.Alloc
     return cell;
 }
 
+/// Whether an interpreter's unpublished cell reserve (`gc_object_reserve` or
+/// `gc_string_reserve`) may be used for lock-free/barrier-free initialization.
+/// Parallel or active concurrent/incremental marking can race with unpublished
+/// mutations, and a completed minor/major GC can promote reserve cells to
+/// old-gen where barrier-free writes would break the generational invariant.
+pub fn reserveBatchEpochIfSafe(raw_gc: ?*anyopaque) ?u64 {
+    const raw = raw_gc orelse return null;
+    const heap: *Heap = @ptrCast(@alignCast(raw));
+    if (heap.parallel or heap.marking.load(.acquire) or heap.concurrent.load(.acquire)) return null;
+    const accounting = heap.accounting();
+    return heap.collections +% accounting.minor_collections;
+}
+
 /// Keep one-shot string construction exact, then reuse the active
 /// interpreter's relocatable reserve for sustained production. A reserve is
 /// realm-local even when sibling Contexts share one heap: finalization must
@@ -5854,6 +5881,14 @@ fn takeManagedStringCell(heap: *Heap, realm: *ContextMod.Context) std.mem.Alloca
     if (machine.gc != @as(*anyopaque, @ptrCast(heap)) or
         machine.gc_realm_context != @as(*anyopaque, @ptrCast(realm)))
         return heap.create(StringCell, .string);
+
+    const safe_epoch = reserveBatchEpochIfSafe(machine.gc) orelse {
+        machine.gc_string_reserve.clearRetainingCapacity();
+        return heap.create(StringCell, .string);
+    };
+    if (machine.gc_string_reserve.items.len != 0 and machine.gc_string_reserve_epoch != safe_epoch) {
+        machine.gc_string_reserve.clearRetainingCapacity();
+    }
 
     const reserve_batch = 16;
     if (machine.gc_string_reserve.items.len == 0) {
@@ -5865,11 +5900,15 @@ fn takeManagedStringCell(heap: *Heap, realm: *ContextMod.Context) std.mem.Alloca
         var fresh: [reserve_batch]*StringCell = undefined;
         const count = try heap.createBatch(StringCell, .string, &fresh);
         std.debug.assert(count != 0);
+        const post_epoch = reserveBatchEpochIfSafe(machine.gc) orelse {
+            return fresh[0];
+        };
         for (fresh[0..count]) |cell| {
             cell.* = .{ .bytes = &.{}, .hash = strcell.uninternedHashState("") };
             cell.setGcManaged(true);
             machine.gc_string_reserve.appendAssumeCapacity(cell);
         }
+        machine.gc_string_reserve_epoch = post_epoch;
         if (builtin.is_test) _ = string_batch_cells_for_testing.fetchAdd(count, .monotonic);
     }
     return machine.gc_string_reserve.pop().?;

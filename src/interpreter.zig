@@ -4669,10 +4669,16 @@ pub const Interpreter = struct {
     /// tranche amortizes shared-heap publication; tracing this list keeps the
     /// unused suffix alive until later allocations consume it.
     gc_object_reserve: std.ArrayListUnmanaged(*value.Object) = .empty,
+    /// Collection epoch when `gc_object_reserve` was populated; any intervening
+    /// GC invalidates the reserve so promoted cells are never initialized
+    /// barrier-free.
+    gc_object_reserve_epoch: u64 = 0,
     /// Default-initialized managed string cells reserved after sustained
     /// allocation. Cells stay valid empty strings until their caller installs
     /// immutable bytes, so a safepoint can trace/finalize the unused suffix.
     gc_string_reserve: std.ArrayListUnmanaged(*StringCell) = .empty,
+    /// Collection epoch when `gc_string_reserve` was populated.
+    gc_string_reserve_epoch: u64 = 0,
     /// Keep one-shot native builders on exact single-cell allocation. Once one
     /// Interpreter invocation proves sustained private-container demand, later
     /// allocations may refill the traced reserve in bounded batches.
@@ -13597,6 +13603,13 @@ pub const Interpreter = struct {
     /// its one-allocation behavior and OOM footprint unchanged.
     fn takeUnpublishedObjectAllocation(self: *Interpreter) EvalError!*value.Object {
         if (self.gc == null) return gc_mod.allocObject(null, self.arena);
+        const safe_epoch = gc_mod.reserveBatchEpochIfSafe(self.gc) orelse {
+            self.gc_object_reserve.clearRetainingCapacity();
+            return gc_mod.allocObject(self.gc, self.arena);
+        };
+        if (self.gc_object_reserve.items.len != 0 and self.gc_object_reserve_epoch != safe_epoch) {
+            self.gc_object_reserve.clearRetainingCapacity();
+        }
         if (self.gc_object_reserve.items.len == 0) {
             const reserve_batch = 16;
             if (self.gc_unpublished_object_warmup < reserve_batch) {
@@ -13607,22 +13620,24 @@ pub const Interpreter = struct {
             var fresh: [reserve_batch]*value.Object = undefined;
             const count = try gc_mod.allocObjectBatch(self.gc, self.arena, &fresh);
             std.debug.assert(count != 0);
+            const post_epoch = gc_mod.reserveBatchEpochIfSafe(self.gc) orelse return fresh[0];
             for (fresh[0..count]) |object|
                 self.gc_object_reserve.appendAssumeCapacity(object);
+            self.gc_object_reserve_epoch = post_epoch;
         }
         return self.gc_object_reserve.pop().?;
     }
 
     pub fn newUnpublishedObject(self: *Interpreter) EvalError!Value {
         const obj = try self.takeUnpublishedObjectAllocation();
-        obj.proto = self.objectProto();
+        obj.setProtoAtomic(self.objectProto());
         return Value.obj(obj);
     }
 
     pub fn newUnpublishedArray(self: *Interpreter) EvalError!Value {
         const obj = try self.takeUnpublishedObjectAllocation();
         obj.is_array = true;
-        obj.proto = self.arrayProto();
+        obj.setProtoAtomic(self.arrayProto());
         return Value.obj(obj);
     }
 

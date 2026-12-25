@@ -6900,14 +6900,21 @@ pub const Context = struct {
                     t.join();
                 }
             }
+        } else {
+            self.assertOwnerThread();
+        }
+        // Finish any active concurrent GC marker BEFORE tearing down `gil` or
+        // any root container; `finishConcurrentGCIfActive` invokes
+        // `traceRealmRoots` over all realm root lists.
+        if (self.finishConcurrentGCIfActive() == .deferred)
+            @panic("parallel collector remained active after every Context thread joined");
+        if (self.gil) |g| {
             var property_cleanup = self.interpreter();
             jsthread.abandonPropAsync(&property_cleanup);
             g.unregisterPark(stack_scan.parkRecord());
             g.park_records.deinit(self.gpa);
             self.gpa.destroy(g);
             self.gil = null;
-        } else {
-            self.assertOwnerThread();
         }
         var waiter_cleanup = self.interpreter();
         waiter_cleanup.abandonAsyncWaiters();
@@ -6929,8 +6936,6 @@ pub const Context = struct {
         self.private_weak_roots.deinit(self.gpa);
         for (self.private_commonjs_functions.items) |root| self.gpa.destroy(root);
         self.private_commonjs_functions.deinit(self.gpa);
-        if (self.finishConcurrentGCIfActive() == .deferred)
-            @panic("parallel collector remained active after every Context thread joined");
         // Intrusive rejection queues store their successor in Promise cells.
         // Unlink them while the precise heap is still live; after `h.deinit`
         // even reading the next pointer would dereference reclaimed storage.
@@ -7890,7 +7895,11 @@ pub const Context = struct {
         const self: *Context = @ptrCast(@alignCast(raw_context orelse return));
         const owner = machine.microtasks orelse return;
         while (self.earliestRefedTimerDeadline(owner)) |deadline| {
+            if (machine.stop_flag) |sf| if (sf.load(.acquire))
+                return machine.throwError("Error", "worker terminated");
             if (machine.host_checkpoint_error) |err| return err;
+            machine.serviceMutatorStopSafepoint();
+            machine.serviceGcSafepoint();
             machine.drainMicrotasks() catch |err| {
                 if (err == error.Throw) return;
                 return err;
@@ -7902,11 +7911,19 @@ pub const Context = struct {
             // without leaving the owner asleep until the old deadline.
             const park_ns = @min(next - now, 5 * std.time.ns_per_ms);
             const release_gil = machine.use_thread_gil and machine.gil != null;
-            var blocking = runtime_threads.beginBlocking();
-            if (release_gil) machine.gil.?.release();
-            std.Io.sleep(agent.engineIo(), .fromNanoseconds(@intCast(park_ns)), .awake) catch {};
-            blocking.end();
-            if (release_gil) machine.gil.?.acquire();
+            stack_scan.beginPark();
+            machine.gc_parked.store(true, .release);
+            {
+                defer {
+                    machine.leaveGcPark();
+                    stack_scan.endPark();
+                }
+                var blocking = runtime_threads.beginBlocking();
+                if (release_gil) machine.gil.?.release();
+                std.Io.sleep(agent.engineIo(), .fromNanoseconds(@intCast(park_ns)), .awake) catch {};
+                blocking.end();
+                if (release_gil) machine.gil.?.acquire();
+            }
             _ = deadline;
         }
     }
@@ -8730,6 +8747,9 @@ pub const Context = struct {
 
     fn waitForCooperativeGcGate(self: *Context) void {
         if (!self.gc_cooperative_enabled) return;
+        if (self.gc_par_request.load(.acquire) == 0) return;
+        var blocking = runtime_threads.beginBlocking();
+        defer blocking.end();
         var spins: usize = 0;
         while (self.gc_par_request.load(.acquire) != 0) : (spins += 1) {
             if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
@@ -9113,6 +9133,7 @@ pub const Context = struct {
             return .{ .status = .unsupported };
         if (self.hasRunningJsThreads() or self.gc_par_collector.load(.acquire) != null)
             return .{ .status = .unsupported };
+        if (self.holdsJitGcConductor()) return .{ .status = .unsupported };
 
         self.enterJitGcConductor();
         defer self.leaveJitGcConductor();
@@ -9331,6 +9352,7 @@ pub const Context = struct {
         const h = self.gc orelse return;
         if (self.hasRunningJsThreads()) return;
         if (self.gc_par_collector.load(.acquire) != null) return;
+        if (self.holdsJitGcConductor()) return;
         self.enterJitGcConductor();
         defer self.leaveJitGcConductor();
         if (self.hasRunningJsThreads() or self.gc_par_collector.load(.acquire) != null) return;
@@ -9414,6 +9436,7 @@ pub const Context = struct {
         } else if (self.hasRunningJsThreads()) {
             return false;
         }
+        if (self.holdsJitGcConductor()) return false;
         self.enterJitGcConductor();
         defer self.leaveJitGcConductor();
         if (self.gc_par_collector.load(.acquire) != null) return false;
@@ -9423,7 +9446,11 @@ pub const Context = struct {
             return true;
         }
         self.gc_scan_native_stack = true;
-        defer self.gc_scan_native_stack = false;
+        self.gc_scan_parked_stacks = true;
+        defer {
+            self.gc_scan_parked_stacks = false;
+            self.gc_scan_native_stack = false;
+        }
         h.collect();
         if (self.markWorkCollectionAborted(h)) return false;
         // The failed request may itself be larger than the ordinary headroom
@@ -9440,6 +9467,13 @@ pub const Context = struct {
         if (self.shouldDeferParallelGcRetry()) return false;
         if (!self.tryEnterJitGcConductor()) return false;
         defer self.leaveJitGcConductor();
+        if (self.jitGcConductor().exclusive_phase.cmpxchgStrong(
+            exclusive_phase_idle,
+            exclusive_phase_gc,
+            .acq_rel,
+            .acquire,
+        ) != null) return false;
+        defer self.jitGcConductor().exclusive_phase.store(exclusive_phase_idle, .release);
         if (self.gc_par_collector.cmpxchgStrong(null, machine, .acq_rel, .acquire) != null) return false;
         _ = self.gc_par_attempts.fetchAdd(1, .monotonic);
         defer self.gc_par_collector.store(null, .release);
@@ -9648,11 +9682,23 @@ pub const Context = struct {
         );
         stack_scan.beginPark();
         machine.gc_parked.store(true, .release);
+        var blocking = runtime_threads.beginBlocking();
+        defer blocking.end();
         var spins: usize = 0;
         while (true) {
             const request = self.gc_par_request.load(.acquire);
             if (request == 0 or self.gc_par_collector.load(.acquire) == machine) break;
             if (machine.gc_published_gen.load(.monotonic) != request) {
+                // If the collector is driving a concurrent parallel mark (for
+                // example via `collectForParallelAllocationFailure`), publish
+                // active generator/interpreter roots through the insertion
+                // barrier before marking this generation published so the
+                // marker never skips owner-held generators.
+                if (self.gc) |h| if (h.concurrent.load(.acquire)) {
+                    machine.lockGcRoots();
+                    gc_mod.publishInterpreterRoots(machine, request);
+                    machine.unlockGcRoots();
+                };
                 machine.gc_published_gen.store(request, .release);
                 _ = self.gc_cooperative_peer_parks.fetchAdd(1, .monotonic);
             }
@@ -9832,29 +9878,33 @@ pub const Context = struct {
         defer self.gc_par_request.store(0, .release);
 
         const deadline = parallelGcNowNs() + 100 * std.time.ns_per_ms;
-        var spins: usize = 0;
-        while (!(if (moving_request)
-            self.allCooperativePeersAtMovingSafepoint(request, machine)
-        else
-            self.allCooperativePeersStopped(request, machine))) : (spins += 1)
         {
-            if (parallelGcNowNs() >= deadline) {
-                if (moving_request) {
-                    if (automatic_moving_request) {
-                        _ = self.gc_auto_compaction_shared_timeouts.fetchAdd(1, .monotonic);
-                        self.recordAutomaticSharedCompactionRendezvous(started_ns);
+            var blocking = runtime_threads.beginBlocking();
+            defer blocking.end();
+            var spins: usize = 0;
+            while (!(if (moving_request)
+                self.allCooperativePeersAtMovingSafepoint(request, machine)
+            else
+                self.allCooperativePeersStopped(request, machine))) : (spins += 1)
+            {
+                if (parallelGcNowNs() >= deadline) {
+                    if (moving_request) {
+                        if (automatic_moving_request) {
+                            _ = self.gc_auto_compaction_shared_timeouts.fetchAdd(1, .monotonic);
+                            self.recordAutomaticSharedCompactionRendezvous(started_ns);
+                        } else {
+                            _ = self.gc_cooperative_timeouts.fetchAdd(1, .monotonic);
+                            self.recordCooperativeGcRendezvous(started_ns);
+                        }
                     } else {
                         _ = self.gc_cooperative_timeouts.fetchAdd(1, .monotonic);
                         self.recordCooperativeGcRendezvous(started_ns);
                     }
-                } else {
-                    _ = self.gc_cooperative_timeouts.fetchAdd(1, .monotonic);
-                    self.recordCooperativeGcRendezvous(started_ns);
+                    self.deferParallelGcRetry();
+                    return;
                 }
-                self.deferParallelGcRetry();
-                return;
+                if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
             }
-            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
         if (moving_request) {
             if (automatic_moving_request) {

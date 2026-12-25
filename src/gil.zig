@@ -81,15 +81,14 @@ pub const Gil = struct {
     /// cancellation handles, including starts that have no OS handle yet.
     thread_starts_closed: bool = false,
     /// Conservative-scan park records for every thread that runs JS in this
-    /// realm (the main thread plus each spawned `Thread`). A thread registers
-    /// its threadlocal record on entry and unregisters on exit, both under the
-    /// GIL. During a mid-script collection the GIL-holding collector walks this
-    /// list to root every *parked* thread's native stack + registers — the
-    /// multi-thread safepoint protocol (issue #1 Phase 7). Mutated and read only
-    /// under the GIL, so no extra lock is needed.
+    /// realm (the main thread plus each spawned `Thread`). Protected by
+    /// `park_records_lock` so cooperative/no-GIL `traceRealmRoots` can scan
+    /// parked stacks safely even while another thread is entering/exiting.
     park_records: std.ArrayListUnmanaged(*stack_scan.ParkScan) = .empty,
     /// Backing allocator for `park_records` (the Context's gpa).
     park_alloc: ?std.mem.Allocator = null,
+    /// Serializes `park_records` registration, unregistration, and GC scanning.
+    park_records_lock: std.atomic.Mutex = .unlocked,
     /// Serializes the cross-realm GlobalSymbolRegistry get-or-create
     /// (`Symbol.for` / lazy registry creation). The registry is a check-then-act
     /// over shared object storage: without this, two threads calling
@@ -382,10 +381,24 @@ pub const Gil = struct {
         try std.testing.expectEqual(@as(usize, 0), g.inFlightTaskCount());
     }
 
-    /// Register this thread's park record. Call under the GIL once per thread
-    /// that will run JS in the realm.
+    /// Lock/unlock `park_records` across registration, unregistration, and GC
+    /// parked-stack scanning. Non-recursive; trace-sensitive because
+    /// `traceRealmRoots` acquires it during GC.
+    pub fn lockParkRecords(g: *Gil) void {
+        spinLock(&g.park_records_lock);
+        gc_runtime.enterTraceSensitiveLock();
+    }
+    pub fn unlockParkRecords(g: *Gil) void {
+        gc_runtime.leaveTraceSensitiveLock();
+        g.park_records_lock.unlock();
+    }
+
+    /// Register this thread's park record. Call once per thread that will run
+    /// JS in the realm.
     pub fn registerPark(g: *Gil, rec: *stack_scan.ParkScan) void {
         const a = g.park_alloc orelse return;
+        g.lockParkRecords();
+        defer g.unlockParkRecords();
         for (g.park_records.items) |existing| if (existing == rec) return;
         g.ensureParkRecordCapacityLocked(a, 1) catch return;
         g.park_records.appendAssumeCapacity(rec);
@@ -398,9 +411,10 @@ pub const Gil = struct {
         try g.park_records.ensureTotalCapacity(a, g.park_records.items.len + extra);
     }
 
-    /// Unregister this thread's park record. Call under the GIL before the
-    /// thread's final GIL release / before its stack is torn down.
+    /// Unregister this thread's park record before the thread's stack is torn down.
     pub fn unregisterPark(g: *Gil, rec: *stack_scan.ParkScan) void {
+        g.lockParkRecords();
+        defer g.unlockParkRecords();
         var i: usize = g.park_records.items.len;
         while (i > 0) {
             i -= 1;
@@ -418,6 +432,8 @@ pub const Gil = struct {
     /// startup), so the collector must not collect (it would miss live roots).
     pub fn allOthersParked(g: *const Gil) bool {
         const me = stack_scan.parkRecord();
+        @constCast(g).lockParkRecords();
+        defer @constCast(g).unlockParkRecords();
         for (g.park_records.items) |rec| {
             if (rec == me) continue;
             if (!stack_scan.isParked(rec)) return false;
