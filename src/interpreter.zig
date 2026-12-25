@@ -15449,7 +15449,8 @@ pub const Interpreter = struct {
         };
         const compiled = try scratch.create(regex.Regex);
         var diagnostic: ?regex.CompileErrorReason = null;
-        compiled.* = regex.Regex.compileWithFlagsDiagnostic(scratch, src, cf, &diagnostic) catch {
+        compiled.* = regex.Regex.compileWithFlagsDiagnostic(scratch, src, cf, &diagnostic) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
             if (diagnostic) |reason|
                 return self.throwError("SyntaxError", regexp_compat.compileErrorMessage(reason));
             return self.throwError("SyntaxError", "invalid regular expression");
@@ -31922,9 +31923,9 @@ fn weakRefDerefFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or !this.asObj().behavior.is_weak_ref) return self.throwError("TypeError", "WeakRef.prototype.deref called on a non-WeakRef");
     const target = this.asObj().weakRefTarget() orelse return Value.undef();
-    // Shade the weakly held target on deref so an active concurrent/incremental
-    // mark cannot sweep it after handing a strong reference back to JS.
-    gc_mod.barrierCell(target);
+    // Shade the weakly held target on deref when a concurrent/incremental mark
+    // is active so the marker cannot sweep it after handing a strong ref to JS.
+    gc_mod.barrierMarkOnly(target);
     return Value.obj(target);
 }
 

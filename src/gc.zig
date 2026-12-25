@@ -6071,6 +6071,15 @@ pub inline fn barrierCell(cell: ?*anyopaque) void {
     gc_runtime.barrier(cell);
 }
 
+/// Shade a cell ONLY when an incremental or concurrent mark cycle is active.
+/// Used by `WeakRef.prototype.deref()` so an idle generational nursery does not
+/// conservatively pin a dereferenced young target into the remembered set.
+pub inline fn barrierMarkOnly(cell: ?*anyopaque) void {
+    const raw = active_heap orelse return;
+    const heap: *Heap = @ptrCast(@alignCast(raw));
+    if (heap.marking.load(.acquire)) gc_runtime.barrier(cell);
+}
+
 pub inline fn barrierCellFrom(owner: ?*anyopaque, cell: ?*anyopaque) void {
     gc_runtime.barrierFrom(owner, cell);
 }

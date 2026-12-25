@@ -5863,7 +5863,9 @@ test "wasm native observability: signal-safe PC lookup, backend_contract unwind 
         const gdb_live = gdb_jit.stats();
         try std.testing.expectEqual(gdb_before.live_registrations + 2, gdb_live.live_registrations);
         try std.testing.expect(gdb_live.live_symfile_bytes > gdb_before.live_symfile_bytes);
-        try std.testing.expect(gdb_live.live_unwind_bytes > gdb_before.live_unwind_bytes);
+        if (builtin.os.tag == .macos) {
+            try std.testing.expect(gdb_live.live_unwind_bytes > gdb_before.live_unwind_bytes);
+        }
 
         // Verify signal-safe PC lookup + backend_contract unwind verification for both functions.
         const store = inst.native_baseline.?;

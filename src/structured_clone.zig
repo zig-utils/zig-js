@@ -98,7 +98,10 @@ fn consumeSharedRefToken(token: SharedRefToken) ?*shared_buffer.SharedBufferStor
     lockSharedRefs();
     defer shared_ref_lock.unlock();
     const removed = shared_ref_map.fetchRemove(token) orelse return null;
-    if (shared_ref_map.count() == 0) shared_ref_map.deinit(std.heap.smp_allocator);
+    if (shared_ref_map.count() == 0) {
+        shared_ref_map.deinit(std.heap.smp_allocator);
+        shared_ref_map = .empty;
+    }
     return removed.value;
 }
 

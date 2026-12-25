@@ -7599,9 +7599,10 @@ export fn JSC__JSString__iterator(
     // it directly without interning permanently into `group.zig_string_views`.
     if (boxed.value.strIsAscii() or boxed.value.strIsFlatLatin1()) {
         const raw_bytes = boxed.value.asStr();
-        if (raw_bytes.len == 0 or raw_bytes.len > std.math.maxInt(u32)) return;
+        if (raw_bytes.len > std.math.maxInt(u32)) return;
         const callback = iterator.append8 orelse return;
-        callback(iterator, raw_bytes.ptr, @intCast(raw_bytes.len));
+        const ptr: [*]const u8 = if (raw_bytes.len == 0) "".ptr else raw_bytes.ptr;
+        callback(iterator, ptr, @intCast(raw_bytes.len));
         return;
     }
     const w = boxed.value.asWtf8Owned(gpa) catch |err| {
@@ -7609,7 +7610,11 @@ export fn JSC__JSString__iterator(
         return;
     };
     defer gpa.free(w);
-    if (w.len == 0) return;
+    if (w.len == 0) {
+        const callback = iterator.append8 orelse return;
+        callback(iterator, "".ptr, 0);
+        return;
+    }
     const units = privateWTF8ToUTF16(gpa, w) catch |err| {
         privatePublishBunStringError(context, err);
         return;

@@ -91,7 +91,8 @@ jobs:
           - name: frontend and CLI checks
             cmd: zig build test-frontend test-parser-arrow-lookahead test262-cli-test
           - name: public C API suite
-            cmd: zig build test-c-api
+            home_tool: true
+            cmd: zig build test-c-api -Dhome-tool="$GITHUB_WORKSPACE/Home/lang/zig-out/bin/home-tool"
           - name: slim build profile
             cmd: zig build -Dslim=true
           - name: runtime-thread-audit

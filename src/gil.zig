@@ -24,6 +24,10 @@ pub const Gil = struct {
     /// Threads currently blocked in `acquire` — the step checkpoints' cheap
     /// "should I yield" signal.
     contenders: std.atomic.Value(u32) = .init(0),
+    /// Incremented on every GIL acquisition so `yieldIfContended` waits until
+    /// a contender actually acquires the lock (preserving fairness on Linux
+    /// futexes) without spinning indefinitely under multi-contender traffic.
+    handoff_epoch: std.atomic.Value(u64) = .init(0),
     /// The realm's run-loop TASK queue (engine tasks: lock-grant deliveries),
     /// distinct from per-thread microtask queues. Parks pump it (a parked
     /// thread's run loop still serves tasks; each pumped task drains
@@ -487,6 +491,7 @@ pub const Gil = struct {
             _ = g.contenders.fetchSub(1, .monotonic);
         }
         g.holder.store(currentId(), .monotonic);
+        _ = g.handoff_epoch.fetchAdd(1, .release);
     }
 
     /// Non-blocking acquire: on success records ownership and returns true; on
@@ -497,6 +502,7 @@ pub const Gil = struct {
     pub fn tryAcquire(g: *Gil) bool {
         if (!g.mutex.tryLock()) return false;
         g.holder.store(currentId(), .monotonic);
+        _ = g.handoff_epoch.fetchAdd(1, .release);
         return true;
     }
 
@@ -518,8 +524,15 @@ pub const Gil = struct {
         stack_scan.beginPark();
         defer stack_scan.endPark();
         var blocking = runtime_threads.beginBlocking();
+        const before_epoch = g.handoff_epoch.load(.monotonic);
         g.release();
-        std.Thread.yield() catch {};
+        var spins: usize = 0;
+        while (g.handoff_epoch.load(.acquire) == before_epoch and
+            g.contenders.load(.acquire) != 0 and
+            spins < 1024) : (spins += 1)
+        {
+            std.Thread.yield() catch {};
+        }
         blocking.end();
         g.acquire();
     }
