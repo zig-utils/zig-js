@@ -5876,7 +5876,7 @@ pub const Parser = struct {
                         return self.alloc(.{ .unary = .{ .op = o, .operand = operand } });
                     },
                     else => {},
-                }
+                };
                 return self.parsePostfix();
             },
             .plus_plus, .minus_minus => {
