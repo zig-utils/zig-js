@@ -9534,6 +9534,15 @@ pub const Interpreter = struct {
         }
     }
 
+    /// `required` execution compiles every nested function up front, as it does
+    /// for a program; automatic execution defers them to their first call.
+    fn compilePlainAdmission(self: *Interpreter, arena: std.mem.Allocator, fnode: *const ast.FunctionNode) error{ OutOfMemory, StackExhausted }!Compiler.PlainFunctionAdmission {
+        return if (self.call_state.bytecode_execution_mode == .automatic)
+            Compiler.admitPlainFunctionLazy(arena, fnode)
+        else
+            Compiler.admitPlainFunction(arena, fnode);
+    }
+
     /// The plain-function admission of `fnode`, with a compiled chunk already
     /// installed in `func`: the node's shared code when it has some, a fresh
     /// compilation otherwise.
@@ -9549,7 +9558,7 @@ pub const Interpreter = struct {
             }
             const compile_owner = source_owner orelse owner;
             const owned = ownedCodeArenaOf(compile_owner);
-            const admission = Compiler.admitPlainFunction(owned.allocator(), fnode) catch |err| return self.compileAdmissionFailed(err);
+            const admission = self.compilePlainAdmission(owned.allocator(), fnode) catch |err| return self.compileAdmissionFailed(err);
             if (admission == .compiled) {
                 compiler_mod.LazyFunction.markChunkReclaimable(admission.compiled.chunk);
                 @atomicStore(?*bc.Chunk, &func.chunk, admission.compiled.chunk, .release);
@@ -9564,7 +9573,7 @@ pub const Interpreter = struct {
             if (admission == .compiled) @atomicStore(?*bc.Chunk, &func.chunk, admission.compiled.chunk, .release);
             return admission;
         }
-        const admission = Compiler.admitPlainFunction(self.arena, fnode) catch |err| return self.compileAdmissionFailed(err);
+        const admission = self.compilePlainAdmission(self.arena, fnode) catch |err| return self.compileAdmissionFailed(err);
         if (admission == .compiled) @atomicStore(?*bc.Chunk, &func.chunk, admission.compiled.chunk, .release);
         self.publishFunctionCode(fnode, .{ .plain = admission });
         return admission;

@@ -3379,9 +3379,26 @@ pub const Compiler = struct {
     /// `error.Unsupported`. The legacy compile API below deliberately retains its
     /// error contract while tier inventories consume this stable result.
     pub fn admitPlainFunction(arena: std.mem.Allocator, fnode: *const ast.FunctionNode) error{ OutOfMemory, StackExhausted }!PlainFunctionAdmission {
-        var rejection: ?PlainFunctionRejection = null;
         var hash_state: CompileHashState = .{};
-        const compiled = compilePlainFunctionInner(arena, fnode, &hash_state, &rejection) catch |err| switch (err) {
+        return admitPlainFunctionWith(arena, fnode, &hash_state, null);
+    }
+
+    /// Like `admitPlainFunction`, but plain functions nested in `fnode` compile
+    /// on their first call, as they do under `admitProgramLazy`. The arena must
+    /// outlive every closure of the function and be safe to allocate from
+    /// whenever one of them is first called.
+    pub fn admitPlainFunctionLazy(arena: std.mem.Allocator, fnode: *const ast.FunctionNode) error{ OutOfMemory, StackExhausted }!PlainFunctionAdmission {
+        // Deferred bodies compile against these after this call returns.
+        const hash_state = try arena.create(CompileHashState);
+        hash_state.* = .{};
+        const lazy_program = try arena.create(LazyProgram);
+        lazy_program.* = .{ .arena = arena, .hash_state = hash_state };
+        return admitPlainFunctionWith(arena, fnode, hash_state, lazy_program);
+    }
+
+    fn admitPlainFunctionWith(arena: std.mem.Allocator, fnode: *const ast.FunctionNode, hash_state: *CompileHashState, lazy_program: ?*LazyProgram) error{ OutOfMemory, StackExhausted }!PlainFunctionAdmission {
+        var rejection: ?PlainFunctionRejection = null;
+        const compiled = compilePlainFunctionInner(arena, fnode, hash_state, lazy_program, &rejection) catch |err| switch (err) {
             error.Unsupported => return .{ .rejected = rejection orelse .unsupported_lowering },
             error.OutOfMemory => return error.OutOfMemory,
             error.StackExhausted => return error.StackExhausted,
@@ -3485,7 +3502,7 @@ pub const Compiler = struct {
         _ = try self.chunk.emit(.exit_field_initializers, 0);
     }
 
-    fn compilePlainFunctionInner(arena: std.mem.Allocator, fnode: *const ast.FunctionNode, hash_state: *CompileHashState, rejection: *?PlainFunctionRejection) CompileError!PlainFunctionCode {
+    fn compilePlainFunctionInner(arena: std.mem.Allocator, fnode: *const ast.FunctionNode, hash_state: *CompileHashState, lazy_program: ?*LazyProgram, rejection: *?PlainFunctionRejection) CompileError!PlainFunctionCode {
         const stack_floor = stack_scan.nestingStackFloor();
         if (fnode.is_generator or fnode.is_async)
             return rejectPlainFunction(rejection, .generator_or_async);
@@ -3533,6 +3550,7 @@ pub const Compiler = struct {
             .is_default_constructor = fnode.is_default_class_constructor,
             .derived_instance_initializers = if (fnode.is_derived_class_constructor) fnode.class_instance_initializers else &.{},
             .debug_checkpoints = true,
+            .lazy_program = lazy_program,
         };
         if (!fnode.is_derived_class_constructor) try c.compileClassInitializers(fnode.class_instance_initializers);
         // FunctionDeclarationInstantiation uses the same expression and pattern
