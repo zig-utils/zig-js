@@ -2881,10 +2881,11 @@ pub const Parser = struct {
             try self.consumeStatementTerminator();
             return self.alloc(.{ .import_decl = try self.box(ast.ImportDecl{ .specifier = spec, .entries = &.{}, .attr_type = at }) });
         }
-        // Source-phase import: `import source x from "mod"`. The contextual
-        // keyword is only recognized when a binding and following `from` are
-        // present, so `import source from "mod"` remains a default import.
-        if (self.checkContextual("source") and self.peekKind(1) == .identifier and self.peekIsKeyword(2, "from")) {
+        // Source-phase import: `import source [no LineTerminator here] x from "mod"`.
+        // The contextual keyword is only recognized when a binding on the same line
+        // and following `from` are present, so `import source from "mod"` remains a
+        // default import.
+        if (self.checkContextual("source") and self.noNewlineBefore(1) and self.peekKind(1) == .identifier and self.peekIsKeyword(2, "from")) {
             _ = self.advance(); // source
             const name_token = self.advance();
             const name = name_token.text;
@@ -2896,30 +2897,39 @@ pub const Parser = struct {
             try self.consumeStatementTerminator();
             return self.alloc(.{ .import_decl = try self.box(ast.ImportDecl{ .specifier = spec, .entries = entries.items, .attr_type = at }) });
         }
-        // Deferred namespace import: `import defer * as ns from "m"`. `defer` is
-        // a contextual keyword recognized only when followed by `*` (otherwise it
-        // is an ordinary default-import binding name, e.g. `import defer from …`).
-        const deferred = self.checkContextual("defer") and self.peekKind(1) == .star;
+        // Deferred namespace import: `import defer [no LineTerminator here] * as ns from "m"`.
+        // `defer` is a contextual keyword recognized only when followed on the same line
+        // by `*` (otherwise it is an ordinary default-import binding name).
+        const deferred = self.checkContextual("defer") and self.noNewlineBefore(1) and self.peekKind(1) == .star;
         if (deferred) _ = self.advance(); // consume `defer`
         // Default binding: `import name ...`
+        var has_default = false;
+        var has_comma = false;
         if (self.check(.identifier)) {
             const name_token = self.advance();
             const name = name_token.text;
             if (self.isForbiddenBindingName(name)) return self.failWithToken(.unexpected_token, name_token);
             try entries.append(self.arena, .{ .imported = "default", .local = name });
-            _ = self.match(.comma);
+            has_default = true;
+            has_comma = self.match(.comma);
         }
         // `* as ns` namespace, or `{ ... }` named bindings.
-        if (self.check(.star)) {
-            _ = self.advance();
-            try self.expectContextual("as");
-            const ns_token = self.advance();
-            if (ns_token.kind != .identifier) return self.failWithToken(.expected_import_binding, ns_token);
-            const ns = ns_token.text;
-            if (self.isForbiddenBindingName(ns)) return self.failWithToken(.unexpected_token, ns_token);
-            try entries.append(self.arena, .{ .imported = "*", .local = ns, .namespace = true });
-        } else if (self.check(.lbrace)) {
-            try self.parseNamedImports(&entries);
+        // ECMA-262 16.2.2: after a default binding, a namespace/named clause
+        // requires `,`, and a trailing `,` requires a namespace/named clause.
+        if (!has_default or has_comma) {
+            if (self.check(.star)) {
+                _ = self.advance();
+                try self.expectContextual("as");
+                const ns_token = self.advance();
+                if (ns_token.kind != .identifier) return self.failWithToken(.expected_import_binding, ns_token);
+                const ns = ns_token.text;
+                if (self.isForbiddenBindingName(ns)) return self.failWithToken(.unexpected_token, ns_token);
+                try entries.append(self.arena, .{ .imported = "*", .local = ns, .namespace = true });
+            } else if (self.check(.lbrace)) {
+                try self.parseNamedImports(&entries);
+            } else {
+                return self.failWithTokenReason(.unexpected_token);
+            }
         }
         try self.expectContextual("from");
         const spec = if (self.check(.string)) self.advance().text else return self.failWithTokenReason(.expected_module_specifier);
@@ -2928,12 +2938,12 @@ pub const Parser = struct {
         return self.alloc(.{ .import_decl = try self.box(ast.ImportDecl{ .specifier = spec, .entries = entries.items, .attr_type = at, .deferred = deferred }) });
     }
 
-    /// Static import attributes: `with { key: "value", ... }`. Validates the
-    /// clause shape and duplicate keys, and returns the value of the `type`
-    /// attribute (`""` when absent) — which selects the imported module's type
+    /// Static import attributes: `[no LineTerminator here] with { key: "value", ... }`.
+    /// Validates the clause shape and duplicate keys, and returns the value of the
+    /// `type` attribute (`""` when absent) — which selects the imported module's type
     /// (e.g. `"json"`).
     fn parseImportAttributesOpt(self: *Parser) ParseError![]const u8 {
-        if (!self.checkContextual("with")) return "";
+        if (!self.checkContextual("with") or !self.noNewlineBefore(0)) return "";
         _ = self.advance();
         try self.expect(.lbrace);
         var keys = self.secureStringMap(void);
@@ -3058,9 +3068,32 @@ pub const Parser = struct {
             try self.consumeStatementTerminator();
             return self.alloc(.{ .export_decl = node });
         }
-        // `export <declaration>` — var/let/const/function/class. The declaration
-        // also binds locally; its bound names become exports.
-        const decl = try self.parseStatement();
+        // `export VariableStatement` / `export Declaration` (ECMA-262 16.2.3):
+        // only `var`, `let`, `const`, `function`, `async function`, and `class`
+        // (including decorated `class`) are valid after `export`.
+        const t = self.cur();
+        const decl: *Node = if (self.check(.at)) blk: {
+            try self.parseDecorators();
+            if (!self.isContextual("class")) return self.failWithTokenReason(.unexpected_token);
+            const cls = try self.parseClassExpr();
+            if (cls.class_expr.name.len == 0) return self.failWithTokenReason(.expected_token);
+            break :blk try self.alloc(.{ .var_decl = .{ .kind = .let, .name = cls.class_expr.name, .init = cls } });
+        } else if (t.kind == .identifier and !t.escaped_identifier) switch (t.keyword) {
+            .@"var" => try self.parseVarDecl(.@"var"),
+            .let => try self.parseVarDecl(.let),
+            .@"const" => try self.parseVarDecl(.@"const"),
+            .function => try self.parseFunctionDecl(false),
+            .async => if (self.peekIsKeyword(1, "function") and self.noNewlineBefore(1))
+                try self.parseFunctionDecl(true)
+            else
+                return self.failWithToken(.unexpected_token, t),
+            .class => blk: {
+                const cls = try self.parseClassExpr();
+                if (cls.class_expr.name.len == 0) return self.failWithTokenReason(.expected_token);
+                break :blk try self.alloc(.{ .var_decl = .{ .kind = .let, .name = cls.class_expr.name, .init = cls } });
+            },
+            else => return self.failWithToken(.unexpected_token, t),
+        } else return self.failWithToken(.unexpected_token, t);
         node.declaration = decl;
         return self.alloc(.{ .export_decl = node });
     }
@@ -3772,7 +3805,7 @@ pub const Parser = struct {
                 var_init_offset = self.advance().pos;
                 const saved_no_in = self.no_in;
                 self.no_in = true;
-                var_init = try self.parseExpression();
+                var_init = try self.parseAssignment();
                 self.no_in = saved_no_in;
                 nameAnon(var_init.?, target.identifier);
             }
@@ -5281,10 +5314,28 @@ pub const Parser = struct {
                 continue;
             }
             if (source[i] == quote) return i + 1;
-            if (lex.lineTerminatorLen(source, i) != null) return null;
+            // ES2019 (JSON superset): U+2028/U+2029 are valid unescaped in strings.
+            if (source[i] == '\n' or source[i] == '\r') return null;
             i += 1;
         }
         return null;
+    }
+
+    fn isRegexPrefixKeyword(word: []const u8) bool {
+        return std.mem.eql(u8, word, "return") or
+            std.mem.eql(u8, word, "typeof") or
+            std.mem.eql(u8, word, "void") or
+            std.mem.eql(u8, word, "delete") or
+            std.mem.eql(u8, word, "in") or
+            std.mem.eql(u8, word, "of") or
+            std.mem.eql(u8, word, "new") or
+            std.mem.eql(u8, word, "yield") or
+            std.mem.eql(u8, word, "await") or
+            std.mem.eql(u8, word, "throw") or
+            std.mem.eql(u8, word, "case") or
+            std.mem.eql(u8, word, "instanceof") or
+            std.mem.eql(u8, word, "else") or
+            std.mem.eql(u8, word, "do");
     }
 
     /// Iterative template scanner (no mutual recursion on nested `${`...`}`).
@@ -5292,6 +5343,7 @@ pub const Parser = struct {
         var brace_depths: std.ArrayListUnmanaged(usize) = .empty;
         defer brace_depths.deinit(scratch);
         var in_template = true;
+        var regex_allowed = true;
         var i = start + 1;
         while (i < source.len) {
             if (in_template) {
@@ -5307,19 +5359,26 @@ pub const Parser = struct {
                     i += 1;
                     if (brace_depths.items.len == 0) return i;
                     in_template = false;
+                    regex_allowed = false;
                     continue;
                 }
                 if (source[i] == '$' and i + 1 < source.len and source[i + 1] == '{') {
                     try brace_depths.append(scratch, 0);
                     i += 2;
                     in_template = false;
+                    regex_allowed = true;
                     continue;
                 }
                 i += 1;
             } else {
                 const c = source[i];
+                if (c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == 0x0b or c == 0x0c) {
+                    i += 1;
+                    continue;
+                }
                 if (c == '\'' or c == '"') {
                     i = scanQuotedSource(source, i, c) orelse return null;
+                    regex_allowed = false;
                     continue;
                 }
                 if (c == '`') {
@@ -5337,8 +5396,36 @@ pub const Parser = struct {
                     i = end + 2;
                     continue;
                 }
+                if (c == '/') {
+                    if (regex_allowed) {
+                        if (scanRegexSource(source, i)) |regex_end| {
+                            i = regex_end;
+                            regex_allowed = false;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                    regex_allowed = true;
+                    continue;
+                }
+                if (std.ascii.isAlphabetic(c) or c == '_' or c == '$') {
+                    const word_start = i;
+                    i += 1;
+                    while (i < source.len and (std.ascii.isAlphanumeric(source[i]) or source[i] == '_' or source[i] == '$')) i += 1;
+                    regex_allowed = isRegexPrefixKeyword(source[word_start..i]);
+                    continue;
+                }
+                if (std.ascii.isDigit(c)) {
+                    i += 1;
+                    while (i < source.len and (std.ascii.isAlphanumeric(source[i]) or source[i] == '_' or source[i] == '.')) i += 1;
+                    regex_allowed = false;
+                    continue;
+                }
                 switch (c) {
-                    '{' => brace_depths.items[brace_depths.items.len - 1] += 1,
+                    '{' => {
+                        brace_depths.items[brace_depths.items.len - 1] += 1;
+                        regex_allowed = true;
+                    },
                     '}' => {
                         const top = &brace_depths.items[brace_depths.items.len - 1];
                         if (top.* == 0) {
@@ -5348,8 +5435,10 @@ pub const Parser = struct {
                             continue;
                         }
                         top.* -= 1;
+                        regex_allowed = false;
                     },
-                    else => {},
+                    ')', ']' => regex_allowed = false,
+                    else => regex_allowed = true,
                 }
                 i += 1;
             }
@@ -6313,6 +6402,7 @@ pub const Parser = struct {
                     const fnode = try self.parseMethodTail("", gen_method, async_method, member_start, .none);
                     try props.append(self.arena, .{ .key_expr = key_expr, .value = fnode });
                 } else {
+                    if (gen_method or async_method) return self.failWithTokenReason(.expected_method_parenthesis);
                     try self.expect(.colon);
                     try props.append(self.arena, .{ .key_expr = key_expr, .value = try self.parseAssignment() });
                 }
@@ -6328,7 +6418,7 @@ pub const Parser = struct {
                 const pn = try self.parsePropertyName();
                 // A private name (`#x`) is only a valid member name in a class
                 // body, never in an object literal accessor (`({ get #x(){} })`).
-                if (pn.key.len > 0 and pn.key[0] == '#') return self.failWithReasonAt(.private_accessor_outside_class, property_token.pos);
+                if (pn.is_private) return self.failWithReasonAt(.private_accessor_outside_class, property_token.pos);
                 const func = try self.parseMethodTail(pn.key, false, false, member_start, kind);
                 try props.append(self.arena, .{ .key = pn.key, .key_expr = pn.expr, .value = func, .accessor = kind });
                 if (!self.match(.comma)) break;
@@ -6445,6 +6535,7 @@ pub const Parser = struct {
                 return self.alloc(.import_meta);
             }
             if (std.mem.eql(u8, m.text, "source") or std.mem.eql(u8, m.text, "defer")) {
+                if (m.escaped_identifier) return self.failWithToken(.import_meta_property, m);
                 phase = m.text; // phased dynamic import; fall through to the call form
             } else return self.failWithToken(.import_meta_property, m);
         }
@@ -6477,13 +6568,15 @@ pub const Parser = struct {
         };
     }
 
-    /// Parse a property/method name: identifier/string/number, or a computed
-    /// `[expr]`. Returns the static key (or "" if computed) and the computed expr.
-    fn parsePropertyName(self: *Parser) ParseError!struct { key: []const u8, expr: ?*Node } {
+    /// Parse a property/method name: identifier/string/number/private_name, or a
+    /// computed `[expr]`. Returns the static key (or "" if computed), computed expr,
+    /// and whether the token was a genuine PrivateIdentifier (`#x`) rather than a
+    /// string literal whose text happens to start with `#` (e.g. `"#x"`).
+    fn parsePropertyName(self: *Parser) ParseError!struct { key: []const u8, expr: ?*Node, is_private: bool } {
         if (self.match(.lbracket)) {
             const e = try self.parseAssignment();
             try self.expect(.rbracket);
-            return .{ .key = "", .expr = e };
+            return .{ .key = "", .expr = e, .is_private = false };
         }
         const t = self.advance();
         const key: []const u8 = switch (t.kind) {
@@ -6492,7 +6585,7 @@ pub const Parser = struct {
             .number => try self.numericLiteralPropertyKey(t),
             else => return self.failWithToken(.unexpected_token, t),
         };
-        return .{ .key = key, .expr = null };
+        return .{ .key = key, .expr = null, .is_private = t.kind == .private_name };
     }
 
     /// `class [Name] { members }`. v1: constructor, instance methods, static
@@ -6649,7 +6742,7 @@ pub const Parser = struct {
                 _ = self.advance(); // get/set
                 const apn = try self.parsePropertyName();
                 const func = try self.parseMethodTail(apn.key, false, false, member_start, kind);
-                try members.append(self.arena, .{ .key = apn.key, .key_expr = apn.expr, .func = func, .is_static = is_static, .accessor = kind });
+                try members.append(self.arena, .{ .key = apn.key, .key_expr = apn.expr, .func = func, .is_static = is_static, .is_private = apn.is_private, .accessor = kind });
                 continue;
             }
             // `accessor x` auto-accessor field (decorators proposal). `accessor`
@@ -6666,8 +6759,8 @@ pub const Parser = struct {
             if (self.check(.lparen)) {
                 // Method.
                 const func = try self.parseMethodTail(pn.key, gen_method, async_method, member_start, .none);
-                const is_ctor = !is_static and !gen_method and !async_method and pn.expr == null and std.mem.eql(u8, pn.key, "constructor");
-                try members.append(self.arena, .{ .key = pn.key, .key_expr = pn.expr, .func = func, .is_static = is_static, .is_ctor = is_ctor });
+                const is_ctor = !is_static and !gen_method and !async_method and !pn.is_private and pn.expr == null and std.mem.eql(u8, pn.key, "constructor");
+                try members.append(self.arena, .{ .key = pn.key, .key_expr = pn.expr, .func = func, .is_static = is_static, .is_ctor = is_ctor, .is_private = pn.is_private });
             } else {
                 // `async` and `*` modifiers are valid only on methods, never class fields.
                 if (async_method or gen_method)
@@ -6710,7 +6803,8 @@ pub const Parser = struct {
                     .field_init = init_expr,
                     .is_static = is_static,
                     .is_field = true,
-                    .is_auto_accessor = saw_auto_accessor and !(pn.expr == null and pn.key.len > 0 and pn.key[0] == '#'),
+                    .is_private = pn.is_private,
+                    .is_auto_accessor = saw_auto_accessor and !pn.is_private,
                 });
             }
         }
@@ -6737,7 +6831,7 @@ pub const Parser = struct {
         };
         for (members, offsets) |m, offset| {
             const named = m.key_expr == null and m.key.len > 0;
-            const not_private = named and m.key[0] != '#';
+            const not_private = named and !m.is_private;
             if (m.is_static and not_private and std.mem.eql(u8, m.key, "prototype"))
                 return self.failWithReasonAt(if (m.is_field) .static_prototype_field else .static_prototype_method, offset);
             // A field — instance or static — may not be named `constructor`
@@ -6772,7 +6866,7 @@ pub const Parser = struct {
     fn checkPrivateNames(self: *Parser, members: []const ast.ClassMember, offsets: []const usize) ParseError!void {
         var private_count: usize = 0;
         for (members, offsets) |m, offset| {
-            if (m.key_expr != null or m.key.len == 0 or m.key[0] != '#') continue;
+            if (!m.is_private) continue;
             // A private name may not be `#constructor` (in any element form).
             if (std.mem.eql(u8, m.key, "#constructor"))
                 return self.failWithReasonAt(if (m.is_field) .private_constructor_field else if (m.accessor != .none) .private_constructor_accessor else .private_constructor_method, offset);
@@ -6788,7 +6882,7 @@ pub const Parser = struct {
         defer self.scratch_allocator.free(private);
         var at: usize = 0;
         for (members, 0..) |m, index| {
-            if (m.key_expr != null or m.key.len == 0 or m.key[0] != '#') continue;
+            if (!m.is_private) continue;
             private[at] = index;
             at += 1;
         }
@@ -6860,8 +6954,14 @@ pub const Parser = struct {
                 try self.addPatternNames(&names, d.pattern);
                 for (names.items) |n| if (std.mem.eql(u8, n, "arguments")) return true;
             },
-            .decl_group => |g| for (g) |d2| {
-                if (d2.* == .var_decl and d2.var_decl.kind != .@"var" and std.mem.eql(u8, d2.var_decl.name, "arguments")) return true;
+            .decl_group => |g| for (g) |d2| switch (d2.*) {
+                .var_decl => |d| if (d.kind != .@"var" and std.mem.eql(u8, d.name, "arguments")) return true,
+                .destructure_decl => |d| if (d.kind != .@"var") {
+                    var names: std.ArrayListUnmanaged([]const u8) = .empty;
+                    try self.addPatternNames(&names, d.pattern);
+                    for (names.items) |n| if (std.mem.eql(u8, n, "arguments")) return true;
+                },
+                else => {},
             },
             .func_decl => |f| if (std.mem.eql(u8, f.name, "arguments")) return true,
             .class_expr => |c| if (std.mem.eql(u8, c.name, "arguments")) return true,
@@ -7605,7 +7705,7 @@ pub const Parser = struct {
         // at all and therefore never records an undo.
         var private_declarations: usize = 0;
         for (members) |member| {
-            if (member.key_expr == null and isPrivateNameText(member.key)) private_declarations += 1;
+            if (member.is_private) private_declarations += 1;
         }
         // Reserved before the first insertion so recording an insertion cannot
         // fail after the name is already visible: a half-recorded insertion
@@ -7613,7 +7713,7 @@ pub const Parser = struct {
         if (private_declarations != 0)
             try added.ensureTotalCapacity(self.scratch_allocator, private_declarations);
         for (members) |member| {
-            if (member.key_expr == null and isPrivateNameText(member.key)) {
+            if (member.is_private) {
                 // A legal accessor pair declares the same name twice, so the
                 // second `get`/`set` member must not record a second undo.
                 const result = try declared.getOrPut(self.arena, member.key);

@@ -10533,7 +10533,7 @@ pub const Interpreter = struct {
 
     pub fn prepareClassPrivateEnvironmentWithOwner(self: *Interpreter, members: []const ast.ClassMember) EvalError!PreparedPrivateEnvironment {
         var has_private_bound_name = false;
-        for (members) |member| if (member.key_expr == null and value.isRawPrivateName(member.key)) {
+        for (members) |member| if (member.is_private) {
             has_private_bound_name = true;
             break;
         };
@@ -10554,7 +10554,7 @@ pub const Interpreter = struct {
         const map = try alloc.create(PrivateNameMap);
         map.* = PrivateNameMap.initChild(seed, self.call_state.current_private_map);
         for (members) |m| {
-            if (m.key_expr != null or !value.isRawPrivateName(m.key) or map.containsOwn(m.key)) continue;
+            if (!m.is_private or map.containsOwn(m.key)) continue;
             try map.put(alloc, m.key, .{
                 .storage_key = try self.nextPrivateStorageKeyInto(alloc, m.key),
                 .kind = if (m.is_field and !m.is_auto_accessor) .field else .method_or_accessor,
@@ -10568,7 +10568,7 @@ pub const Interpreter = struct {
     /// keys and bodies using an already-created per-evaluation PrivateEnvironment.
     fn rewriteClassPrivateNamesWithMap(self: *Interpreter, members: []ast.ClassMember, map: *const PrivateNameMap) EvalError!void {
         for (members) |*m| {
-            m.key = remapPrivateName(map, m.key);
+            if (m.is_private) m.key = remapPrivateName(map, m.key);
             // A computed key (`[expr]`) may itself reference a private name —
             // `[self.#f]` — so rewrite it too, else the raw `#f` is mistaken for a
             // public property at runtime.
@@ -10777,7 +10777,7 @@ pub const Interpreter = struct {
         // identities without recursively copying the remaining class tree (#927).
         var has_private = false;
         for (members_arg) |m| {
-            if (m.key_expr == null and value.isRawPrivateName(m.key)) {
+            if (m.is_private) {
                 has_private = true;
                 break;
             }
@@ -10843,7 +10843,7 @@ pub const Interpreter = struct {
                 return self.throwError("InternalError", "class PrivateEnvironment was not prepared");
             if (private_map) |map| {
                 for (members) |member|
-                    if (member.key_expr == null and value.isRawPrivateName(member.key) and !map.containsOwn(member.key))
+                    if (member.is_private and !map.containsOwn(member.key))
                         return self.throwError("InternalError", "class PrivateEnvironment is missing a bound name");
                 try self.rewriteClassPrivateNamesWithMap(members, map);
             }
@@ -11039,7 +11039,7 @@ pub const Interpreter = struct {
             // declaration must still throw. Static members brand the class object.
             var brand_names: std.ArrayListUnmanaged([]const u8) = .empty;
             for (members) |m| {
-                if (m.key_expr != null or m.static_block != null or m.key.len == 0 or m.key[0] != '#') continue;
+                if (!m.is_private or m.static_block != null) continue;
                 if (m.is_field and !m.is_auto_accessor) continue; // plain fields brand at their initializer
                 if (m.is_static) {
                     try class_obj.addPrivateBrand(self.arena, m.key);
@@ -69633,8 +69633,8 @@ test "runtime class private environments preserve reuse shadowing and identity" 
     var machine = Interpreter{ .arena = allocator, .env = &environment, .root_shape = root_shape };
 
     const outer_members = [_]ast.ClassMember{
-        .{ .key = "#outer", .is_field = true },
-        .{ .key = "#shared", .is_field = true },
+        .{ .key = "#outer", .is_field = true, .is_private = true },
+        .{ .key = "#shared", .is_field = true, .is_private = true },
     };
     const outer = (try machine.prepareClassPrivateEnvironment(&outer_members)) orelse return error.TestUnexpectedResult;
     const outer_name = outer.get("#outer") orelse return error.TestUnexpectedResult;
@@ -69645,8 +69645,8 @@ test "runtime class private environments preserve reuse shadowing and identity" 
     try std.testing.expectEqual(outer, (try machine.prepareClassPrivateEnvironment(&public_only)).?);
 
     const inner_members = [_]ast.ClassMember{
-        .{ .key = "#shared", .is_field = true },
-        .{ .key = "#inner", .is_field = true },
+        .{ .key = "#shared", .is_field = true, .is_private = true },
+        .{ .key = "#inner", .is_field = true, .is_private = true },
     };
     const inner = (try machine.prepareClassPrivateEnvironment(&inner_members)) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings(outer_name, inner.get("#outer") orelse return error.TestUnexpectedResult);

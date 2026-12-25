@@ -7929,7 +7929,7 @@ pub const Compiler = struct {
 
     fn classHasPrivateBoundNames(members: []const ast.ClassMember) bool {
         for (members) |member|
-            if (member.key_expr == null and value_mod.isRawPrivateName(member.key)) return true;
+            if (member.is_private) return true;
         return false;
     }
 

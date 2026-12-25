@@ -2024,9 +2024,7 @@ pub const Lexer = struct {
                 break;
             };
             if (all_octal) {
-                var v: f64 = 0;
-                for (num_tok) |c| v = v * 8 + @as(f64, @floatFromInt(c - '0'));
-                n = v;
+                n = try radixIntegerToF64(num_tok, 8);
             }
         }
         return Token.fromNumber(num_tok, start, n, legacy);
@@ -2265,7 +2263,28 @@ pub const Lexer = struct {
         const pattern = self.src[pat_start..self.i];
         self.i += 1; // closing /
         const flags_start = self.i;
-        while (self.i < self.src.len and isIdentPart(self.src[self.i])) self.i += 1;
+        while (self.i < self.src.len) {
+            const c = self.src[self.i];
+            if (c < 0x80) {
+                if (isIdentPart(c)) {
+                    self.i += 1;
+                    continue;
+                }
+                if (c == '\\' and self.peek2() == 'u') {
+                    // ECMA-262 12.9.5 / 13.2.7.1: `\u` escapes after the closing
+                    // slash belong to RegularExpressionFlags and must be rejected
+                    // as invalid flags rather than split into a separate token.
+                    self.i = self.rawEscapedIdentifierEnd(self.i);
+                    break;
+                }
+                break;
+            }
+            const len = std.unicode.utf8ByteSequenceLength(c) catch break;
+            if (self.i + len > self.src.len) break;
+            const cp = std.unicode.utf8Decode(self.src[self.i .. self.i + len]) catch break;
+            if (!isIdContinueCp(cp)) break;
+            self.i += len;
+        }
         return Token.fromRegex(pattern, self.src[flags_start..self.i], start);
     }
 };
