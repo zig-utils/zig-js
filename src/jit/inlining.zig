@@ -328,8 +328,43 @@ pub fn analyzeCallee(
 
     for (nodes) |node| {
         if (!isMarkerNode(node.kind)) op_count += 1;
-        if (node.may_have_effect and node.kind != .new_object and node.kind != .new_array and node.kind != .make_closure) {
-            throws = true;
+        if (node.may_have_effect) {
+            switch (node.kind) {
+                .new_object,
+                .new_array,
+                .make_closure,
+                .init_prop,
+                .get_prop,
+                .branch_predicate,
+                .add,
+                .sub,
+                .mul,
+                .div,
+                .mod,
+                .pow,
+                .lt,
+                .le,
+                .gt,
+                .ge,
+                .eq,
+                .neq,
+                .eq_strict,
+                .neq_strict,
+                .not,
+                .neg,
+                .pos,
+                .inc,
+                .dec,
+                .bit_not,
+                .bit_and,
+                .bit_or,
+                .bit_xor,
+                .shl,
+                .shr,
+                .ushr,
+                => {},
+                else => throws = true,
+            }
         }
         switch (node.kind) {
             .new_object, .new_array, .make_closure, .eval_class => {

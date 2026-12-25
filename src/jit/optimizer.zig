@@ -893,13 +893,17 @@ const GraphBuilder = struct {
         return id;
     }
 
-    fn isKnownNumeric(node: ValueNode) bool {
+    fn isKnownNumeric(nodes: []const ValueNode, node: ValueNode) bool {
         return switch (node.kind) {
             .constant => RuntimeValue.fromRawBits(node.immediate).isNumber(),
-            // Effectful arithmetic ops can produce a GC-managed BigInt when
-            // both operands are unknown; only proven-pure nodes are guaranteed
-            // Number results.
-            .add, .sub, .mul, .div, .mod => !node.may_have_effect,
+            // Pure `.add` only accepts `knownSafePrimitive` operands (no strings
+            // or objects), so its ECMAScript result is always a Number.
+            .add => !node.may_have_effect,
+            // `-`, `*`, `/`, `%` either throws TypeError on BigInt/Symbol or
+            // produces a primitive Number when pure or when either operand is a
+            // Number constant (mixing BigInt with Number always throws).
+            .sub, .mul, .div, .mod => !node.may_have_effect or
+                isNumericConstantNode(nodes, node.lhs) or isNumericConstantNode(nodes, node.rhs),
             else => false,
         };
     }
@@ -932,12 +936,12 @@ const GraphBuilder = struct {
     /// Strictly bit-exact IEEE-754 numeric identities (preserving `-0.0`, `+0.0`,
     /// `NaN`, and `+/-Inf` bit-for-bit; deliberately NOT folding `x + +0.0`,
     /// `x * 0.0`, or `x - x`).
-    fn simplifyNumericIdentity(kind: ValueKind, lhs: ValueId, rhs: ValueId, lhs_node: ValueNode, rhs_node: ValueNode) ?ValueId {
+    fn simplifyNumericIdentity(nodes: []const ValueNode, kind: ValueKind, lhs: ValueId, rhs: ValueId, lhs_node: ValueNode, rhs_node: ValueNode) ?ValueId {
         const one_bits: u64 = @bitCast(@as(f64, 1.0));
         const pos_zero_bits: u64 = @bitCast(@as(f64, 0.0));
         const neg_zero_bits: u64 = @bitCast(@as(f64, -0.0));
-        const lhs_is_num = isKnownNumeric(lhs_node);
-        const rhs_is_num = isKnownNumeric(rhs_node);
+        const lhs_is_num = isKnownNumeric(nodes, lhs_node);
+        const rhs_is_num = isKnownNumeric(nodes, rhs_node);
         return switch (kind) {
             .mul => if (rhs_node.kind == .constant and rhs_node.immediate == one_bits and lhs_is_num)
                 lhs
@@ -982,7 +986,7 @@ const GraphBuilder = struct {
                     }
                 }
             }
-            if (simplifyNumericIdentity(kind, lhs, rhs, lhs_node, rhs_node)) |identity_id| {
+            if (simplifyNumericIdentity(self.nodes.items, kind, lhs, rhs, lhs_node, rhs_node)) |identity_id| {
                 self.stats.identities_simplified += 1;
                 return identity_id;
             }
@@ -991,7 +995,7 @@ const GraphBuilder = struct {
             // proven numeric, since string concatenation is non-commutative).
             const commutative = switch (kind) {
                 .mul, .eq, .neq, .eq_strict, .neq_strict => true,
-                .add => isKnownNumeric(lhs_node) and isKnownNumeric(rhs_node),
+                .add => isKnownNumeric(self.nodes.items, lhs_node) and isKnownNumeric(self.nodes.items, rhs_node),
                 else => false,
             };
             const key_lhs = if (commutative and lhs > rhs) rhs else lhs;
@@ -3155,7 +3159,7 @@ fn optimizeValueGraph(
             if (knownSafePrimitive(builder.nodes.items, norm_lhs) and
                 knownSafePrimitive(builder.nodes.items, norm_rhs))
             {
-                if (GraphBuilder.simplifyNumericIdentity(node.kind, norm_lhs, norm_rhs, ln, rn)) |ident_id| {
+                if (GraphBuilder.simplifyNumericIdentity(builder.nodes.items, node.kind, norm_lhs, norm_rhs, ln, rn)) |ident_id| {
                     const ident_node = builder.nodes.items[ident_id];
                     const can_reuse = ident_id < id and
                         !(canonical and (ident_node.kind == .frame_slot or ident_node.kind == .block_argument)) and
@@ -3173,7 +3177,7 @@ fn optimizeValueGraph(
                 // (4) Dominator-tree GVN within the same loop region.
                 const commutative = switch (node.kind) {
                     .mul, .eq, .neq, .eq_strict, .neq_strict => true,
-                    .add => GraphBuilder.isKnownNumeric(ln) and GraphBuilder.isKnownNumeric(rn),
+                    .add => GraphBuilder.isKnownNumeric(builder.nodes.items, ln) and GraphBuilder.isKnownNumeric(builder.nodes.items, rn),
                     else => false,
                 };
                 const k_lhs = if (commutative and norm_lhs > norm_rhs) norm_rhs else norm_lhs;

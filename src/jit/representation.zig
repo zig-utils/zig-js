@@ -550,6 +550,10 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
                                 fact = optimizer.transferBinaryFact(node.kind, fl, fr);
                             } else if (mayProduceManaged(entries, node)) {
                                 fact = .unknown;
+                            } else if (node.kind == .sub or node.kind == .mul or node.kind == .div or node.kind == .mod) {
+                                // At least one operand is proven non-BigInt, so
+                                // normal completion always yields a Number.
+                                fact = .number_any;
                             }
                         } else if (mayProduceManaged(entries, node)) {
                             fact = .unknown;
