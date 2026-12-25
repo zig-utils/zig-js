@@ -503,15 +503,28 @@ fn mergeState(existing: *State, incoming: State, widen_ranges: bool, thresholds:
 }
 
 fn arithmeticIntegerFact(op: bc.Op, lhs: StackValue, rhs: StackValue, range: IntegerRange) IntegerFact {
-    // Only propagate integer facts when the result has a proven finite safe-integer
-    // range; otherwise IEEE-754 overflow can yield +/-Infinity or NaN.
-    if (!range.isKnown() or !lhs.range.isKnown() or !rhs.range.isKnown()) return .unknown;
     if (lhs.integer == .unknown or rhs.integer == .unknown) return .unknown;
+    if (range.isKnown()) {
+        return switch (op) {
+            .add, .sub, .mul => if (range.min > 0) .positive else if (range.min >= 0) .nonnegative else .signed,
+            .mod => if (!rhs.range.isKnown() or rhs.range.min <= 0) .unknown else if (range.min >= 0) .nonnegative else .signed,
+            .div => .unknown,
+            else => unreachable,
+        };
+    }
+    // Without a finite safe-integer range, only preserve sign provenance when
+    // IEEE-754 overflow cannot yield NaN (e.g. nonnegative + nonnegative can
+    // overflow to +Infinity but never Infinity - Infinity or 0 * Infinity).
+    // Note: lowering and comparison refinement independently require `range.isKnown()`.
     return switch (op) {
-        .add, .mul => if (range.min > 0) .positive else if (range.min >= 0) .nonnegative else .signed,
-        .sub => if (range.min > 0) .positive else if (range.min >= 0) .nonnegative else .signed,
-        .mod => if (rhs.range.min <= 0) .unknown else if (range.min >= 0) .nonnegative else .signed,
-        .div => .unknown,
+        .add => if (lhs.integer == .signed or rhs.integer == .signed)
+            .unknown
+        else if (lhs.integer == .positive or rhs.integer == .positive)
+            .positive
+        else
+            .nonnegative,
+        .mul => if (lhs.integer == .positive and rhs.integer == .positive) .positive else .unknown,
+        .sub, .mod, .div => .unknown,
         else => unreachable,
     };
 }

@@ -312,9 +312,19 @@ fn isSafeLoopBinaryOperandDepth(
         .get_index => resolveAlias(plan, members, header, n.lhs) == recv_canon and
             (resolveAlias(plan, members, header, n.rhs) == iv_phi or
             (if (exactSafeIntOfNode(plan.graph.nodes[resolveAlias(plan, members, header, n.rhs)])) |k| k >= 0 else false)),
-        .add, .sub, .mul, .div, .mod, .pow, .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict, .bit_and, .bit_or, .bit_xor, .shl, .shr, .ushr => isSafeLoopBinaryOperandDepth(plan, chunk, members, header, recv_canon, iv_phi, guarded_limit, n.lhs, depth + 1) and
-            isSafeLoopBinaryOperandDepth(plan, chunk, members, header, recv_canon, iv_phi, guarded_limit, n.rhs, depth + 1),
-        .not, .neg, .pos, .inc, .dec, .bit_not => isSafeLoopBinaryOperandDepth(plan, chunk, members, header, recv_canon, iv_phi, guarded_limit, n.lhs, depth + 1),
+        .add, .sub, .mul, .div, .mod, .pow, .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict, .bit_and, .bit_or, .bit_xor, .shl, .shr, .ushr => if (n.block < members.len and !members[n.block])
+            // Computed outside the loop: any ToPrimitive side effects on its
+            // inputs happened before loop entry, and its result is a JS primitive
+            // (Number/BigInt/String/Boolean) that cannot invoke `valueOf()` inside
+            // the loop.
+            true
+        else
+            isSafeLoopBinaryOperandDepth(plan, chunk, members, header, recv_canon, iv_phi, guarded_limit, n.lhs, depth + 1) and
+                isSafeLoopBinaryOperandDepth(plan, chunk, members, header, recv_canon, iv_phi, guarded_limit, n.rhs, depth + 1),
+        .not, .neg, .pos, .inc, .dec, .bit_not => if (n.block < members.len and !members[n.block])
+            true
+        else
+            isSafeLoopBinaryOperandDepth(plan, chunk, members, header, recv_canon, iv_phi, guarded_limit, n.lhs, depth + 1),
         else => false,
     };
 }

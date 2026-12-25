@@ -2453,7 +2453,10 @@ pub fn compileWithAllocator(
     native_observability: bool,
     scratch_allocator: std.mem.Allocator,
 ) !jit.CompiledCode {
-    if (!jit.executable_memory_supported) return error.UnsupportedTarget;
+    // Production native publication is gated by `jit.optimizer_supported`
+    // (see `src/jit.zig`); offline/unit cross-ABI tests invoke
+    // `compileProgramCode` directly.
+    if (!jit.optimizer_supported) return error.UnsupportedTarget;
     const host_abi = TargetAbi.host() orelse return error.UnsupportedTarget;
     if (host_abi.isa() != .x86_64) return error.UnsupportedTarget;
 
