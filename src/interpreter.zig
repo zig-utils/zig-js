@@ -30482,7 +30482,9 @@ fn host262AbstractModuleSourceTagGetter(ctx: *anyopaque, this: Value, args: []co
     return Value.undef();
 }
 
-fn install262AbstractModuleSource(env: *Environment, rs: *Shape, host: *value.Object, object_proto: *value.Object) EvalError!void {
+/// %AbstractModuleSource%, the prototype of what a source phase import gives.
+/// No global refers to it; `$262` does.
+fn installAbstractModuleSource(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalError!void {
     const a = env.arena;
     const proto = try gc_mod.allocObj(a);
     proto.* = .{ .proto = object_proto };
@@ -30510,8 +30512,7 @@ fn install262AbstractModuleSource(env: *Environment, rs: *Shape, host: *value.Ob
         };
     };
 
-    try host.setOwn(a, rs, "AbstractModuleSource", Value.obj(ctor));
-    try host.setAttr(a, "AbstractModuleSource", .{ .writable = true, .enumerable = false, .configurable = true });
+    try env.put("\x00AbstractModuleSource", Value.obj(ctor));
 }
 
 /// Build a fresh realm (own global env + global object + intrinsics), sharing
@@ -30525,7 +30526,7 @@ fn makeChildRealm(self: *Interpreter) EvalError!*Environment {
     genv.realm_global = gobj;
     const parent_symbol: ?*value.Object = if (self.env.get("Symbol")) |sv| (if (sv.isObject()) sv.asObj() else null) else null;
     const parent_symbol_registry = try symbolRegistry(self);
-    try installGlobalsInner(genv, self.root_shape, parent_symbol);
+    try installGlobalsInner(genv, self.root_shape, .{ .parent_symbol = parent_symbol, .shell = hasShellGlobals(self.env) });
     if (parent_symbol_registry) |reg| {
         if (genv.get("Symbol")) |sv| if (sv.isObject())
             try sv.asObj().setOwn(a, self.root_shape, "\x00registry", Value.obj(reg));
@@ -30865,7 +30866,7 @@ pub fn install262(env: *Environment, rs: *Shape, object_proto: *value.Object) Ev
     es.* = .{ .native = host262EvalScriptFn, .private_data = @ptrCast(env) };
     try installNativeProps(a, rs, es, "evalScript", 1);
     try d.setOwn(a, rs, "evalScript", Value.obj(es));
-    try install262AbstractModuleSource(env, rs, d, object_proto);
+    try d.setOwnWithAttr(a, rs, "AbstractModuleSource", env.get("\x00AbstractModuleSource").?, .{ .writable = true, .enumerable = false, .configurable = true });
     try installAgent(a, rs, d);
     // On the main thread, each test gets a fresh Context → reset cross-test
     // agent coordination state. Agent threads must NOT reset it (the parent owns
@@ -44965,14 +44966,32 @@ pub fn moduleNsDesc(self: *Interpreter, o: *value.Object, key: []const u8) EvalE
 }
 
 pub fn installGlobals(env: *Environment, root_shape: *Shape) EvalError!void {
-    return installGlobalsInner(env, root_shape, null);
+    return installGlobalsInner(env, root_shape, .{});
 }
 
-/// `parent_symbol`, when non-null (a `$262.createRealm()` child realm), is the
-/// creating realm's `Symbol` object: the well-known symbols are *shared* across
-/// realms, so the child reuses those same symbol objects (identity holds across
-/// realms) and keys all its `@@`-methods under them.
-pub fn installGlobalsInner(env: *Environment, root_shape: *Shape, parent_symbol: ?*value.Object) EvalError!void {
+/// The engine's tests, and programs whose root file says so with
+/// `pub const zig_js_shell_globals = true;`, have the shell's globals.
+pub const shell_globals_default = if (@hasDecl(@import("root"), "zig_js_shell_globals")) @import("root").zig_js_shell_globals else builtin.is_test;
+
+pub const GlobalOptions = struct {
+    /// The `Symbol` object of the realm that creates this one: the well-known
+    /// symbols are *shared* across realms, so the new realm reuses those same
+    /// symbol objects (identity holds across realms) and keys all its
+    /// `@@`-methods under them.
+    parent_symbol: ?*value.Object = null,
+    /// What only a shell and the conformance suites have: `print`, `gc`,
+    /// `quit`, `$vm`, `$262` and the like, and constructors without a
+    /// standard global (`AsyncIterator`, `OutOfMemoryError`).
+    shell: bool = shell_globals_default,
+};
+
+/// Whether the realm of `env` was created with the shell's globals.
+pub fn hasShellGlobals(env: *Environment) bool {
+    return rootEnv(env).get("\x00shellGlobals") != null;
+}
+
+pub fn installGlobalsInner(env: *Environment, root_shape: *Shape, options: GlobalOptions) EvalError!void {
+    const parent_symbol = options.parent_symbol;
     const a = env.arena;
     try env.initRealmIntrinsics();
     for (ErrorIntrinsics.core_names, 0..) |name, index| {
@@ -45017,13 +45036,17 @@ pub fn installGlobalsInner(env: *Environment, root_shape: *Shape, parent_symbol:
     try defineGlobalFn(env, root_shape, "clearTimeout", 1, clearTimerFn);
     try defineGlobalFn(env, root_shape, "setInterval", 1, setIntervalFn);
     try defineGlobalFn(env, root_shape, "clearInterval", 1, clearTimerFn);
-    try defineGlobalFn(env, root_shape, "drainMicrotasks", 0, drainMicrotasksFn);
-    try defineGlobalFn(env, root_shape, "$drainRunLoop", 0, drainRunLoopFn);
-    try defineGlobalFn(env, root_shape, "$drainFinalizationCleanup", 0, drainFinalizationCleanupFn);
-    try defineGlobalFn(env, root_shape, "noInline", 1, noInlineFn);
-    try defineGlobalFn(env, root_shape, "numberOfDFGCompiles", 1, numberOfDFGCompilesFn);
-    try defineGlobalFn(env, root_shape, "gc", 0, gcFn);
-    try defineGlobalFn(env, root_shape, "quit", 0, quitFn);
+    if (options.shell) {
+        try env.put("\x00shellGlobals", Value.boolVal(true));
+        try defineGlobalFn(env, root_shape, "drainMicrotasks", 0, drainMicrotasksFn);
+        try defineGlobalFn(env, root_shape, "$drainRunLoop", 0, drainRunLoopFn);
+        try defineGlobalFn(env, root_shape, "$drainFinalizationCleanup", 0, drainFinalizationCleanupFn);
+        try defineGlobalFn(env, root_shape, "noInline", 1, noInlineFn);
+        try defineGlobalFn(env, root_shape, "numberOfDFGCompiles", 1, numberOfDFGCompilesFn);
+        try defineGlobalFn(env, root_shape, "gc", 0, gcFn);
+        try defineGlobalFn(env, root_shape, "quit", 0, quitFn);
+        try defineGlobalFn(env, root_shape, "print", 1, printFn);
+    }
     try defineGlobalFnC(env, root_shape, "RegExp", 2, true, builtins.regExpFn);
     try installRegExpProto(env, root_shape);
     if (env.get("RegExp")) |re| {
@@ -45055,7 +45078,6 @@ pub fn installGlobalsInner(env: *Environment, root_shape: *Shape, parent_symbol:
         };
     };
     try defineGlobalFnC(env, root_shape, "Boolean", 1, true, builtins.booleanFn);
-    try defineGlobalFn(env, root_shape, "print", 1, printFn);
 
     // Promise — constructor, prototype (then/catch/finally), and statics.
     const promise_proto = try gc_mod.allocObj(a);
@@ -45267,7 +45289,7 @@ pub fn installGlobalsInner(env: *Environment, root_shape: *Shape, parent_symbol:
     }
     try object_ns.setOwn(a, root_shape, "prototype", Value.obj(object_proto));
     try object_ns.setAttr(a, "prototype", .{ .writable = false, .enumerable = false, .configurable = false });
-    try installDollarVM(env, root_shape, object_proto);
+    if (options.shell) try installDollarVM(env, root_shape, object_proto);
 
     // Error prototypes: `Error.prototype` carries name/message/constructor/toString
     // and protos to Object.prototype; each subclass (`TypeError.prototype`, …)
@@ -45729,8 +45751,9 @@ pub fn installGlobalsInner(env: *Environment, root_shape: *Shape, parent_symbol:
         try env.put("BigInt", Value.obj(bi_ns));
     }
 
+    try installAbstractModuleSource(env, root_shape, object_proto);
     // The test262 `$262` host object (its `global` is set by the realm owner).
-    try install262(env, root_shape, object_proto);
+    if (options.shell) try install262(env, root_shape, object_proto);
 
     // The WebAssembly JS API (issue #141, part 1): the WebAssembly namespace,
     // its CompileError/LinkError/RuntimeError constructors, and Module.
@@ -45738,6 +45761,9 @@ pub fn installGlobalsInner(env: *Environment, root_shape: *Shape, parent_symbol:
         try wasm_api.installWebAssembly(env, root_shape);
     }
     try env.captureRealmIntrinsics();
+    if (!options.shell) for ([_][]const u8{ "AsyncIterator", "OutOfMemoryError" }) |name| {
+        _ = env.removeVar(name);
+    };
 }
 
 /// `next()` for a `makeCursorIterator` object: yields successive elements of the

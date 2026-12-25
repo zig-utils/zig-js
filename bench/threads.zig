@@ -10,6 +10,9 @@
 //! message traffic, empty receive polling, and self-close / host-close /
 //! terminate teardown cost.
 
+/// Its scripts use the globals of an engine shell (see `Context.Options.shell_globals`).
+pub const zig_js_shell_globals = true;
+
 const std = @import("std");
 const js = @import("js");
 

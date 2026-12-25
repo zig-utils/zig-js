@@ -39,6 +39,9 @@
 //! files removed from the configured conformance surface. A missing corpus is
 //! reported and skipped cleanly (exit 0).
 
+/// Its scripts use the globals of an engine shell (see `Context.Options.shell_globals`).
+pub const zig_js_shell_globals = true;
+
 const std = @import("std");
 const js = @import("js");
 const build_options = @import("build_options");

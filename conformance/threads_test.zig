@@ -10,6 +10,9 @@
 //! stress and $vm hooks), plus tests whose JSC-specific contract conflicts with
 //! zig-js behavior, stay reference-only.
 
+/// Its scripts use the globals of an engine shell (see `Context.Options.shell_globals`).
+pub const zig_js_shell_globals = true;
+
 const std = @import("std");
 const builtin = @import("builtin");
 const js = @import("js");

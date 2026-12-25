@@ -15555,6 +15555,7 @@ fn privateCreateVMWithAllocator(allocator: std.mem.Allocator, heap_type: u8) ?*a
     const primary = Context.createWith(allocator, .{
         .enable_jit = options.use_jit,
         .enable_gc = true,
+        .shell_globals = false,
     }) catch return null;
     const group_ref = createContextGroupForPrimary(primary, allocator) orelse return null;
     const group: *CContextGroup = @ptrCast(@alignCast(group_ref));
@@ -18573,7 +18574,7 @@ fn createContextGroupForPrimary(primary: *Context, record_allocator: std.mem.All
 
 export fn JSContextGroupCreate() callconv(.c) JSContextGroupRef {
     const options = privateCurrentJSCProcessOptions();
-    const primary = Context.createWith(gpa, .{ .enable_jit = options.use_jit }) catch return null;
+    const primary = Context.createWith(gpa, .{ .enable_jit = options.use_jit, .shell_globals = false }) catch return null;
     return createContextGroupForPrimary(primary, gpa);
 }
 
@@ -18888,7 +18889,7 @@ export fn JSGlobalContextCreateInGroup(group_ref: JSContextGroupRef, global_clas
 /// with `gil == true` they're serialized behind the per-context GIL. Returns null
 /// on failure. (`JSGlobalContextCreate` stays single-threaded for JSC parity.)
 export fn ZJSGlobalContextCreateThreaded(gil: bool) callconv(.c) JSContextRef {
-    const ctx = Context.createWith(gpa, .{ .enable_threads = true, .gil = gil }) catch return null;
+    const ctx = Context.createWith(gpa, .{ .enable_threads = true, .gil = gil, .shell_globals = false }) catch return null;
     initializeCApiOomHandle(ctx) catch {
         ctx.destroy();
         return null;
@@ -18900,7 +18901,7 @@ export fn ZJSGlobalContextCreateThreaded(gil: bool) callconv(.c) JSContextRef {
 /// zig-js extension: create a standalone precise-GC context. The current
 /// pointer-free baseline JIT may remain enabled across quiescent movement.
 export fn ZJSGlobalContextCreateGarbageCollected(enable_jit: bool) callconv(.c) JSContextRef {
-    const ctx = Context.createWith(gpa, .{ .enable_gc = true, .enable_jit = enable_jit }) catch return null;
+    const ctx = Context.createWith(gpa, .{ .enable_gc = true, .enable_jit = enable_jit, .shell_globals = false }) catch return null;
     _ = createContextGroupForPrimary(ctx, gpa) orelse return null;
     ctx.initCApiRef();
     return @ptrCast(ctx);
@@ -25694,6 +25695,8 @@ fn workerFrom(ref: JSWorkerRef) ?*WorkerMod.Worker {
     return w;
 }
 
+const c_worker_options: Context.Options = .{ .enable_gc = true, .shell_globals = false };
+
 /// Spawn a worker running `source` (a script) in a fresh realm on its own
 /// thread. Returns null on spawn failure. The worker installs
 /// `globalThis.onmessage` from its own script and replies via `postMessage`.
@@ -25702,7 +25705,7 @@ export fn JSWorkerCreate(source: JSStringRef) callconv(.c) JSWorkerRef {
     var wtf8_scratch: std.ArrayListUnmanaged(u8) = .empty;
     defer wtf8_scratch.deinit(gpa);
     const bytes = jsStringAsWtf8(s, &wtf8_scratch) catch return null;
-    const w = WorkerMod.Worker.spawnWith(bytes, .{ .inspector_backend = &worker_inspector_backend }) catch return null;
+    const w = WorkerMod.Worker.spawnWith(bytes, .{ .inspector_backend = &worker_inspector_backend, .context_options = c_worker_options }) catch return null;
     return @ptrCast(w);
 }
 
@@ -25727,6 +25730,7 @@ export fn JSWorkerCreateWithLimits(
         .inbox_limits = limits,
         .outbox_limits = limits,
         .inspector_backend = &worker_inspector_backend,
+        .context_options = c_worker_options,
     }) catch return null;
     return @ptrCast(w);
 }
@@ -38073,6 +38077,19 @@ test "private structured serialization owns bytes and preserves clone semantics"
     );
 }
 
+/// A global `gc()`, which contexts of this API don't have.
+fn exposeGcForTesting(context: JSContextRef) !void {
+    const collect = struct {
+        fn call(ctx: JSContextRef, _: JSObjectRef, _: JSObjectRef, _: usize, _: [*c]const JSValueRef, _: [*c]JSValueRef) callconv(.c) JSValueRef {
+            _ = ZJSContextCollectGarbage(ctx);
+            return JSValueMakeUndefined(ctx);
+        }
+    }.call;
+    const name = JSStringCreateWithUTF8CString("gc") orelse return error.StringCreateFailed;
+    defer JSStringRelease(name);
+    JSObjectSetProperty(context, JSContextGetGlobalObject(context), name, JSObjectMakeFunctionWithCallback(context, name, collect), 0, null);
+}
+
 test "an embedder hears of errors that event listeners throw, between the listeners" {
     const Host = struct {
         fn uncaught(ctx: JSContextRef, exception: JSValueRef, user_data: ?*anyopaque) callconv(.c) void {
@@ -38116,6 +38133,21 @@ test "an embedder hears of errors that event listeners throw, between the listen
     try std.testing.expectEqual(@as(usize, 2), count);
 }
 
+test "contexts of the C API have no globals of an engine shell" {
+    const context = JSGlobalContextCreate(null) orelse return error.ContextCreateFailed;
+    defer JSGlobalContextRelease(context);
+    const source = JSStringCreateWithUTF8CString(
+        \\["print", "quit", "gc", "noInline", "drainMicrotasks", "numberOfDFGCompiles", "$vm", "$262", "$drainFinalizationCleanup", "$drainRunLoop",
+        \\ "AsyncIterator", "OutOfMemoryError", "ProgressEvent", "Scheduler", "scheduler"].filter(name => name in globalThis).join() +
+        \\ "|" + Object.keys(globalThis).includes("EventTarget") + Object.keys(globalThis).includes("URL")
+    ) orelse return error.StringCreateFailed;
+    defer JSStringRelease(source);
+    const result = JSEvaluateScript(context, source, null, null, 1, null) orelse return error.EvaluateFailed;
+    const text = JSValueToStringCopy(context, result, null) orelse return error.EvaluateFailed;
+    defer JSStringRelease(text);
+    try std.testing.expect(JSStringIsEqualToUTF8CString(text, "|truefalse"));
+}
+
 test "private custom inspect invokes exact receiver options and helper" {
     const Probe = struct {
         fn encoded(context: *Context, source: []const u8) !EncodedValue {
@@ -38139,6 +38171,7 @@ test "private custom inspect invokes exact receiver options and helper" {
 
     const context = JSGlobalContextCreate(null) orelse return error.ContextCreateFailed;
     defer JSGlobalContextRelease(context);
+    try exposeGcForTesting(context);
     const internal = ctxForEvaluation(context) orelse return error.ContextCreateFailed;
     const receiver = try Probe.encoded(internal, "({ marker: 322, value: 323 })");
     const function = try Probe.encoded(
@@ -39109,6 +39142,7 @@ test "Fetch Body preserves ReadableStream lifecycle" {
     defer JSContextGroupRelease(group_ref);
     const context = JSGlobalContextCreateInGroup(group_ref, null) orelse return error.ContextCreateFailed;
     defer JSGlobalContextRelease(context);
+    try exposeGcForTesting(context);
     const internal = ctxForEvaluation(context) orelse return error.ContextCreateFailed;
 
     _ = try internal.evaluate(

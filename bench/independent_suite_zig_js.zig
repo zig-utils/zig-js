@@ -7,6 +7,9 @@
 //! counts. Checkout identity is verified by the build step before this process
 //! starts; this executable repeats the file-level SHA-256 boundary itself.
 
+/// Its scripts use the globals of an engine shell (see `Context.Options.shell_globals`).
+pub const zig_js_shell_globals = true;
+
 const std = @import("std");
 const builtin = @import("builtin");
 const js = @import("js");

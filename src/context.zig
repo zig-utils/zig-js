@@ -5054,6 +5054,9 @@ pub const Context = struct {
         /// integration. Supplying one implies `native_observability`; its
         /// context must outlive this Context and every shared realm.
         native_code_publisher: ?jit.NativeCodePublisher = null,
+        /// Globals for a shell and the conformance suites, which other hosts
+        /// must not show their programs (`interpreter.GlobalOptions.shell`).
+        shell_globals: bool = interp.shell_globals_default,
     };
 
     /// Test/conformance-only creation knobs. These model harness flags such as
@@ -5066,6 +5069,7 @@ pub const Context = struct {
         profile_execution_tiers: bool = false,
         native_observability: bool = false,
         native_code_publisher: ?jit.NativeCodePublisher = null,
+        shell_globals: bool = interp.shell_globals_default,
         /// Force plain synchronous execution through one tier for exact
         /// differentials. `required` throws instead of silently accepting a
         /// compiler or template fallback as VM coverage.
@@ -5686,6 +5690,7 @@ pub const Context = struct {
             .profile_execution_tiers = options.profile_execution_tiers,
             .native_observability = options.native_observability,
             .native_code_publisher = options.native_code_publisher,
+            .shell_globals = options.shell_globals,
         });
     }
 
@@ -5747,7 +5752,7 @@ pub const Context = struct {
             if (symbol.isObject()) symbol.asObj() else null
         else
             null;
-        try interp.installGlobalsInner(&self.env, self.root_shape, parent_symbol);
+        try interp.installGlobalsInner(&self.env, self.root_shape, .{ .parent_symbol = parent_symbol, .shell = interp.hasShellGlobals(&primary.env) });
         if (parent_symbol) |source_symbol| {
             // Every exposed C-API realm must point at one VM-wide
             // GlobalSymbolRegistry even when no realm has called Symbol.for yet.
@@ -5779,12 +5784,7 @@ pub const Context = struct {
         var it = self.env.vars.iterator();
         while (it.next()) |entry| {
             const name = entry.key_ptr.*;
-            const frozen = std.mem.eql(u8, name, "undefined") or
-                std.mem.eql(u8, name, "NaN") or std.mem.eql(u8, name, "Infinity");
-            try global_obj.setOwnWithAttr(a, self.root_shape, name, entry.value_ptr.*, if (frozen)
-                .{ .writable = false, .enumerable = false, .configurable = false }
-            else
-                .{ .writable = true, .enumerable = false, .configurable = true });
+            try global_obj.setOwnWithAttr(a, self.root_shape, name, entry.value_ptr.*, interp.globalAttributes(name));
         }
         if (self.env.get("$262")) |harness| {
             if (harness.isObject()) try harness.asObj().setOwn(a, self.root_shape, "global", Value.obj(global_obj));
@@ -5812,6 +5812,7 @@ pub const Context = struct {
             .native_code_publisher = primary.jit_owner.nativeCodePublisher(),
             .enable_gc = true,
             .wasm_features = primary.wasm_features,
+            .shell_globals = interp.hasShellGlobals(&primary.env),
         }, primary);
     }
 
@@ -6061,7 +6062,7 @@ pub const Context = struct {
         // Realms of one VM share the well-known symbols, so that an iterable or
         // tagged object keeps working in a realm other than its own.
         const parent_symbol: ?*value.Object = if (shared_owner) |owner| owner.symbolNamespace() else null;
-        try interp.installGlobalsInner(&self.env, self.root_shape, parent_symbol);
+        try interp.installGlobalsInner(&self.env, self.root_shape, .{ .parent_symbol = parent_symbol, .shell = options.shell_globals });
         if (shared_owner) |owner| try self.shareSymbolRegistry(owner);
         if (engine_options.enable_wasm and options.wasm_spec_bit_exact)
             try wasm_api.installSpecHarness(&self.env, self.root_shape);
@@ -6084,16 +6085,12 @@ pub const Context = struct {
         // properties (with spec attributes), so `Object.getOwnPropertyDescriptor
         // (globalThis, "Math")`, `Object.keys`, `hasOwnProperty`, etc. see them.
         // `undefined`/`NaN`/`Infinity` are non-writable/-enumerable/-configurable;
-        // the rest are writable, non-enumerable, configurable.
+        // the rest are writable and configurable, and enumerable only where they
+        // are the web platform's.
         var it = self.env.vars.iterator();
         while (it.next()) |e| {
             const name = e.key_ptr.*;
-            const frozen = std.mem.eql(u8, name, "undefined") or
-                std.mem.eql(u8, name, "NaN") or std.mem.eql(u8, name, "Infinity");
-            try global_obj.setOwnWithAttr(a, self.root_shape, name, e.value_ptr.*, if (frozen)
-                .{ .writable = false, .enumerable = false, .configurable = false }
-            else
-                .{ .writable = true, .enumerable = false, .configurable = true });
+            try global_obj.setOwnWithAttr(a, self.root_shape, name, e.value_ptr.*, interp.globalAttributes(name));
         }
         // `$262.global` is this realm's global object.
         if (self.env.get("$262")) |d| {
@@ -11847,13 +11844,7 @@ pub const Context = struct {
         const a = self.arena();
         const obj = try gc_mod.allocObj(a);
         obj.* = .{};
-        if (self.env.get("$262")) |host| if (host.isObject()) {
-            if (host.asObj().getOwn("AbstractModuleSource")) |ctor| if (ctor.isObject()) {
-                if (ctor.asObj().getOwn("prototype")) |proto| if (proto.isObject()) {
-                    obj.proto = proto.asObj();
-                };
-            };
-        };
+        obj.proto = self.env.get("\x00AbstractModuleSource").?.asObj().getOwn("prototype").?.asObj();
         self.module_source_object = obj;
         return obj;
     }

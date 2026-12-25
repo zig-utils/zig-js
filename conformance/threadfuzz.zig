@@ -12,6 +12,9 @@
 //!
 //! This industrializes the find-race loop instead of relying on hand-written cases.
 
+/// Its scripts use the globals of an engine shell (see `Context.Options.shell_globals`).
+pub const zig_js_shell_globals = true;
+
 const std = @import("std");
 const builtin = @import("builtin");
 const js = @import("js");
