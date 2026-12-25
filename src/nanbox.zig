@@ -137,6 +137,14 @@ pub const NanBox = enum(u64) {
         return !self.isNumber() and self.rawTag() == @intFromEnum(Tag.null);
     }
 
+    /// The address a machine word refers to, for a conservative scan: that of the
+    /// cell if the word is a boxed object or string, or else the word itself.
+    /// Optimized code often keeps only the boxed form of a live value.
+    pub inline fn conservativeAddress(word: usize) usize {
+        const value = from(word);
+        return if (value.isObject() or value.isString()) @intCast(value.bits() & PAYLOAD_MASK) else word;
+    }
+
     // ---- Accessors (caller checks the kind first) -------------------------
 
     pub inline fn asNumber(self: NanBox) f64 {

@@ -9,7 +9,9 @@
 //! `Value`s. This module lifts that restriction for the **collecting thread**:
 //! it spills callee-saved registers, captures the current stack pointer, and
 //! conservatively marks every machine word in the live stack range that points
-//! into a managed GC cell (`zig-gc`'s `Visitor.markConservativeWord`).
+//! into a managed GC cell (`zig-gc`'s `Visitor.markConservativeWord`). A `Value`
+//! has a tag above its pointer, so each word is unboxed first: the collector
+//! knows plain addresses only.
 //!
 //! Over-scanning is safe — a stale word that happens to point at an otherwise
 //! dead cell merely retains it for one extra cycle (a bounded false retention,
@@ -29,6 +31,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const NanBox = @import("nanbox.zig").NanBox;
 
 /// High address (outermost JS frame) of the current thread's live stack region,
 /// captured by `enter()` at the realm's execution entry points. `null` means no
@@ -58,7 +61,7 @@ pub const supported = switch (builtin.cpu.arch) {
 /// native frames (issue #1, the Layer-C "per-thread stack-bound registration"
 /// blocker in docs/threads/limits.md):
 ///   - Safety: the scan range is clamped to `[limit, base]`, so a stale or
-///     unusual frame address can never make `markConservativeWords` read memory
+///     unusual frame address can never make the scan read memory
 ///     outside the real stack mapping (which would fault or mark garbage).
 ///   - Completeness: a thread parked with no JS-entry frame registered
 ///     (`stack_high == null`) is scanned from its current SP up to the true
@@ -235,13 +238,20 @@ pub fn isParked(rec: *const ParkScan) bool {
 /// Mirrors `scan()` but operates on a foreign, frozen stack (the parked thread
 /// cannot run until the collecting thread releases the GIL).
 pub fn scanRecord(rec: *const ParkScan, v: anytype) void {
-    for (rec.regs) |word| v.markConservativeWord(word);
+    for (rec.regs) |word| markWord(v, word);
     if (rec.high <= rec.lo) return;
     const wsz = @sizeOf(usize);
     const lo = std.mem.alignForward(usize, rec.lo, wsz);
     if (lo >= rec.high) return;
-    const words = (rec.high - lo) / wsz;
-    v.markConservativeWords(@ptrFromInt(lo), words);
+    markWords(v, @ptrFromInt(lo), (rec.high - lo) / wsz);
+}
+
+inline fn markWord(v: anytype, word: usize) void {
+    v.markConservativeWord(NanBox.conservativeAddress(word));
+}
+
+fn markWords(v: anytype, start: [*]const usize, count: usize) void {
+    for (start[0..count]) |word| markWord(v, word);
 }
 
 /// Callee-saved general-purpose registers per target ABI. A live `Value`'s `*Object`
@@ -447,7 +457,7 @@ pub fn boundsKnown() bool {
 }
 
 /// Conservatively mark the current thread's live stack as GC roots, using
-/// `v.markConservativeWords` from the `zig-gc` `Visitor`. Returns false (a
+/// `v.markConservativeWord` from the `zig-gc` `Visitor`. Returns false (a
 /// no-op) when no boundary is registered or the target is unsupported — the
 /// caller treats that as "stack roots unavailable" and must not collect while
 /// the native stack holds live `Value`s.
@@ -467,7 +477,7 @@ pub fn scan(v: anytype) bool {
     // cannot skip a spilled callee-saved root.
     var regs: [spill_count]usize = undefined;
     spillRegisters(&regs);
-    for (regs) |word_val| v.markConservativeWord(word_val);
+    for (regs) |word_val| markWord(v, word_val);
 
     // Real current stack pointer: the lowest live address. Everything from here
     // up to `high` is a live frame (downward-growing stacks: aarch64/x86_64).
@@ -488,8 +498,7 @@ pub fn scan(v: anytype) bool {
         std.mem.doNotOptimizeAway(&regs);
         return true;
     }
-    const words = (high - lo) / word;
-    v.markConservativeWords(@ptrFromInt(lo), words);
+    markWords(v, @ptrFromInt(lo), (high - lo) / word);
 
     // Keep the spill buffer materialized until after the scan reads it.
     std.mem.doNotOptimizeAway(&regs);
@@ -572,19 +581,45 @@ test "stack_scan: ABI spill_count covers every callee-saved GPR and scan marks s
     defer leave(saved);
 
     const Counter = struct {
-        reg_words: usize = 0,
-        stack_words: usize = 0,
+        words: usize = 0,
         pub fn markConservativeWord(self: *@This(), _: usize) void {
-            self.reg_words += 1;
-        }
-        pub fn markConservativeWords(self: *@This(), _: [*]const usize, count: usize) void {
-            self.stack_words += count;
+            self.words += 1;
         }
     };
     var counter = Counter{};
     const ran = scan(&counter);
     if (supported) {
         try std.testing.expect(ran);
-        try std.testing.expectEqual(spill_count, counter.reg_words);
+        // The registers, and at least the frame that holds `anchor`.
+        try std.testing.expect(counter.words > spill_count);
     }
+}
+
+test "stack_scan: a value that is live only in boxed form is a root" {
+    const Finder = struct {
+        address: usize,
+        found: usize = 0,
+        pub fn markConservativeWord(self: *@This(), word: usize) void {
+            if (word == self.address) self.found += 1;
+        }
+    };
+    // No cell has these addresses; the scan only compares words.
+    const address: usize = 0x1234_5678_9ab0;
+    const cell: *anyopaque = @ptrFromInt(address);
+    for ([_]NanBox{ NanBox.encodeObject(cell), NanBox.encodeString(cell) }) |boxed| {
+        var record: ParkScan = .{ .parked = true };
+        record.regs[0] = boxed.bits();
+        var in_register: Finder = .{ .address = address };
+        scanRecord(&record, &in_register);
+        try std.testing.expectEqual(@as(usize, 1), in_register.found);
+
+        const frame = [_]usize{ 7, boxed.bits(), address + 8 };
+        record = .{ .parked = true, .lo = @intFromPtr(&frame), .high = @intFromPtr(&frame) + @sizeOf(@TypeOf(frame)) };
+        var on_stack: Finder = .{ .address = address };
+        scanRecord(&record, &on_stack);
+        try std.testing.expectEqual(@as(usize, 1), on_stack.found);
+    }
+    // Words that are no pointers stay as they are.
+    for ([_]usize{ 0, address, NanBox.encodeUndefined().bits(), NanBox.encodeBool(true).bits(), NanBox.encodeNumber(-1.5).bits() }) |word|
+        try std.testing.expectEqual(word, NanBox.conservativeAddress(word));
 }

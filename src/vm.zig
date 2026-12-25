@@ -11797,8 +11797,11 @@ fn resumeKindNum(kind: ResumeKind) Value {
 /// context, applies the resume action at the suspend point, runs the VM to the
 /// next `yield` (or completion), then restores the caller's context.
 fn genResume(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKind, val: Value) EvalError!Value {
-    const generator_root = try vm.pushTempRoot(Value.obj(gen_obj));
+    const generator_root = try vm.pushTempRootSlice(&.{ Value.obj(gen_obj), Value.undef() });
     defer vm.restoreTempRoots(generator_root);
+    // Reserved now, so that an outcome that already happened cannot be lost to
+    // a failed allocation.
+    const result_root = generator_root + 1;
     const g: *Generator = @ptrCast(@alignCast(vm.tempRoot(generator_root, Value.obj(gen_obj)).asObj().generator().?));
     // GeneratorValidate rejects actual reentry, not a concurrent marker's
     // temporary trace ownership. Claim the native borrow first, so another
@@ -11814,16 +11817,27 @@ fn genResume(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKind, val: Va
     defer {
         // No JavaScript/safepoint runs between releasing the address borrow and
         // unlocking. Clear under the mutex so a later owner cannot lose its pin.
-        vm.serviceGcSafepoint();
         active_generator_root.publication_owned.store(false, .release);
         g.gc_publication_owner_active.store(false, .release);
         g.native_resume_active.store(false, .release);
         g.resume_mutex.unlock(agent.engineIo());
     }
+    const outcome = genResumeOwned(vm, g, kind, val);
+    // The result is in no root of its own once the body has returned, and this
+    // safepoint can move or free it. A thrown value is in `vm.exception`, which
+    // is one.
+    if (outcome) |result| vm.setTempRoot(result_root, result) else |_| {}
+    vm.serviceGcSafepoint();
+    return vm.tempRoot(result_root, try outcome);
+}
+
+/// `genResume` while it owns the generator.
+fn genResumeOwned(vm: *Interpreter, g: *Generator, kind: ResumeKind, val: Value) EvalError!Value {
     if (g.running.load(.monotonic)) return vm.throwError("TypeError", "Generator is executing");
 
     // Reserve the saved caller roots before changing any suspended state. A
     // root-allocation failure must leave the generator resumable and unlocked.
+    // The caller drops the value roots of this function.
     const s_env = vm.env;
     const s_this = vm.this_value;
     const s_home = vm.call_state.home_object;
@@ -12085,7 +12099,7 @@ test "generator native resume root allocation failure preserves suspended owners
         const stack_length = generator.exec.stack.items.len;
         var machine = context.interpreter();
         const allocator = machine.arena;
-        if (reservation > 0) try machine.gc_temp_roots.ensureTotalCapacityPrecise(allocator, 1);
+        if (reservation > 0) try machine.gc_temp_roots.ensureTotalCapacityPrecise(allocator, 2);
         if (reservation > 1) try machine.gc_env_roots.ensureTotalCapacityPrecise(allocator, 1);
         var failing: std.testing.FailingAllocator = .init(allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
         machine.arena = failing.allocator();
