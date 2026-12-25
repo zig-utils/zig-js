@@ -706,9 +706,7 @@ const Serializer = struct {
 };
 
 fn isIndexKey(k: []const u8) bool {
-    if (k.len == 0) return false;
-    for (k) |c| if (c < '0' or c > '9') return false;
-    return true;
+    return value.canonicalIndex(k) != null;
 }
 
 /// Serialize `v` into a self-contained byte stream allocated from `gpa`.
@@ -1163,8 +1161,8 @@ const Deserializer = struct {
                 var i: u32 = 0;
                 while (i < n) : (i += 1) {
                     const k = try RootedValue.init(d.self, try d.deser(child_depth));
-                    const v = try d.deser(child_depth);
-                    try d.self.nativeMapSet(o.object(d.self), k.get(d.self), v);
+                    const v = try RootedValue.init(d.self, try d.deser(child_depth));
+                    try d.self.nativeMapSet(o.object(d.self), k.get(d.self), v.get(d.self));
                 }
                 return o.get(d.self);
             },
@@ -1195,8 +1193,8 @@ const Deserializer = struct {
                     try o.object(d.self).setAttr(a, "message", .{ .writable = true, .enumerable = false, .configurable = true });
                 }
                 if (try d.readFlag()) {
-                    const cause = try d.deser(try d.childDepth(depth));
-                    try o.object(d.self).setOwn(a, d.self.root_shape, "cause", cause);
+                    const cause = try RootedValue.init(d.self, try d.deser(try d.childDepth(depth)));
+                    try o.object(d.self).setOwn(a, d.self.root_shape, "cause", cause.get(d.self));
                     try o.object(d.self).setAttr(a, "cause", .{ .writable = true, .enumerable = false, .configurable = true });
                 }
                 return o.get(d.self);
@@ -1274,7 +1272,9 @@ const Deserializer = struct {
                     const byte_length = std.math.mul(usize, length, element_size) catch return d.fail();
                     if (byte_length > buffer_len - byte_offset) return d.fail();
                 }
-                const ta = try (try o.object(d.self).typedArrayAllocator(a)).create(value.TypedArrayData);
+                const ta_alloc = try o.object(d.self).typedArrayAllocator(a);
+                const ta = try ta_alloc.create(value.TypedArrayData);
+                errdefer ta_alloc.destroy(ta);
                 ta.* = .{
                     .buffer = buf.object(d.self),
                     .byte_offset = byte_offset,
@@ -1302,7 +1302,9 @@ const Deserializer = struct {
                 if (track_length) {
                     if (!resizable or byte_length != 0) return d.fail();
                 } else if (byte_length > buffer_len - byte_offset) return d.fail();
-                const dv = try (try o.object(d.self).dataViewAllocator(a)).create(value.DataViewData);
+                const dv_alloc = try o.object(d.self).dataViewAllocator(a);
+                const dv = try dv_alloc.create(value.DataViewData);
+                errdefer dv_alloc.destroy(dv);
                 dv.* = .{
                     .buffer = buf.object(d.self),
                     .byte_offset = byte_offset,

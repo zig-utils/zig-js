@@ -2399,7 +2399,7 @@ fn clearThreadLocalValuesForCurrentThread(thread_rec: *ThreadRecord) void {
 
 const UnlockTokenRecord = struct {
     brand: SyncBrand = sync_brand_unlock_token,
-    lock: ?*LockRecord = null,
+    lock: std.atomic.Value(?*LockRecord) = .init(null),
     gc_owned: bool = false,
 };
 
@@ -2471,7 +2471,7 @@ pub fn traceNativePrivateData(o: *value.Object, v: anytype) void {
         },
         .jsthread_unlock_token => {
             const tok: *UnlockTokenRecord = @ptrCast(@alignCast(pd));
-            if (tok.lock) |lock| {
+            if (tok.lock.load(.acquire)) |lock| {
                 v.mark(lock.owner);
                 traceLockRecordRoots(lock, v);
             }
@@ -2573,7 +2573,7 @@ pub fn relocateNativePrivateData(o: *value.Object, v: anytype) void {
         },
         .jsthread_unlock_token => {
             const tok: *UnlockTokenRecord = @ptrCast(@alignCast(pd));
-            if (tok.lock) |lock| relocateLockRecordRoots(lock, v);
+            if (tok.lock.load(.acquire)) |lock| relocateLockRecordRoots(lock, v);
         },
         .jsthread_thread, .abort_signal, .form_data_native_blob, .fetch_headers, .promise, .temporal, .native_realm, .owned_code_arena, .auto_accessor_key, .owned_native_payload, .host, .none => {},
     }
@@ -3091,12 +3091,19 @@ fn unlockTokenCreate(self: *Interpreter, token_v: Value, lock: *LockRecord) valu
     } else blk: {
         const rec = recOf(UnlockTokenRecord, token_v) orelse
             return self.throwError("TypeError", "Atomics.Mutex expected an UnlockToken");
-        if (rec.lock != null)
+        if (rec.lock.cmpxchgStrong(null, lock, .acq_rel, .acquire) != null)
             return self.throwError("TypeError", "Atomics.Mutex UnlockToken is already locked");
         break :blk token_v.asObj();
     };
-    const rec = recOf(UnlockTokenRecord, Value.obj(token)).?;
-    rec.lock = lock;
+    if (token_v.isUndefined()) {
+        const rec = recOf(UnlockTokenRecord, Value.obj(token)).?;
+        rec.lock.store(lock, .release);
+    }
+    if (lock.owner) |lock_owner| {
+        gc_mod.barrierCellFrom(@ptrCast(token), @ptrCast(lock_owner));
+    } else {
+        gc_mod.barrierCell(@ptrCast(token));
+    }
     return Value.obj(token);
 }
 
@@ -3131,18 +3138,22 @@ fn unlockTokenLockedGetter(ctx_ptr: *anyopaque, this: Value, args: []const Value
     const self: *Interpreter = @ptrCast(@alignCast(ctx_ptr));
     const rec = recOf(UnlockTokenRecord, this) orelse
         return self.throwError("TypeError", "Atomics.Mutex.UnlockToken.prototype.locked called on incompatible receiver");
-    return Value.boolVal(rec.lock != null);
+    return Value.boolVal(rec.lock.load(.acquire) != null);
 }
 
 fn unlockTokenUnlock(self: *Interpreter, rec: *UnlockTokenRecord) value.HostError!bool {
-    const lock = rec.lock orelse return false;
+    const lock = rec.lock.load(.acquire) orelse return false;
     var job_to_enqueue: ?*HoldJob = null;
     lock.mutex.lockUncancelable(agent.engineIo());
+    if (rec.lock.load(.acquire) != lock) {
+        lock.mutex.unlock(agent.engineIo());
+        return false;
+    }
     if (!lock.locked or lock.holder != currentTid()) {
         lock.mutex.unlock(agent.engineIo());
         return self.throwError("TypeError", "Atomics.Mutex.UnlockToken does not own the mutex");
     }
-    rec.lock = null;
+    rec.lock.store(null, .release);
     job_to_enqueue = lockReleaseLocked(lock);
     lock.mutex.unlock(agent.engineIo());
     if (job_to_enqueue) |job| enqueueHoldJob(self, job) catch {};
@@ -3205,13 +3216,13 @@ fn lockHoldFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.HostE
     if (!cb.isCallable()) return self.throwError("TypeError", "Lock.prototype.hold requires a callable argument");
     const root_mark = try self.pushTempRoot(this);
     defer self.restoreTempRoots(root_mark);
-    _ = try self.pushTempRoot(cb);
+    const cb_slot = try self.pushTempRoot(cb);
     rec.mutex.lockUncancelable(agent.engineIo());
     const recursive = rec.locked and (rec.holder == currentTid() or rec.async_runner == currentTid());
     rec.mutex.unlock(agent.engineIo());
     if (recursive) return self.throwError("Error", "Lock is not recursive");
     _ = try acquireLock(self, rec, null, "Lock.prototype.hold cannot block the current thread");
-    const out = self.callValueWithThis(cb, &.{}, Value.undef());
+    const out = self.callValueWithThis(self.tempRoot(cb_slot, cb), &.{}, Value.undef());
     // Epilogue guard: a termination thrown from a cond.wait inside cb left
     // the lock unheld (D9) — releasing here would corrupt the lock state.
     lockReleaseIfHeldByCurrent(self, rec);
@@ -3446,14 +3457,29 @@ fn condNotify(self: *Interpreter, rec: *CondRecord, count: usize) value.HostErro
 
     // Mixed wakeups keep the old ordering shape: async regrants are prepared
     // before the sync handoff wait, while the condition mutex still serializes
-    // the notify operation.
-    wakeAsyncCondWaiters(self, woken);
+    // the notify operation. Hold trace-sensitive lock scope while allocating
+    // HoldJobs under `rec.mutex` so OOM recovery cannot re-enter `rec.mutex`.
+    {
+        gc_runtime.enterTraceSensitiveLock();
+        defer gc_runtime.leaveTraceSensitiveLock();
+        wakeAsyncCondWaiters(self, woken);
+    }
     rec.cond.broadcast(io);
     // Depth-free handoff (notify-all-shared-lock) + FIFO against
     // async regrants (condition-async-wait): loop until every woken
     // sync waiter has re-registered on its lock.
     while (rec.sync_handoff_pending != 0) {
         if (self.stop_flag) |sf| if (sf.load(.acquire)) break;
+        // Release `rec.mutex` briefly to service mutator-stop and GC
+        // safepoints so a woken waiter parked at a safepoint before
+        // `ackSyncCondTicketLocked` cannot deadlock with this notifier.
+        rec.mutex.unlock(io);
+        locked = false;
+        self.serviceMutatorStopSafepoint();
+        self.serviceGcSafepoint();
+        rec.mutex.lockUncancelable(io);
+        locked = true;
+        if (rec.sync_handoff_pending == 0) break;
         // Woken sync waiters signal this same condition after re-registering on
         // their lock. The timeout keeps spurious or missed wakes bounded without
         // paying the old fixed 1ms sleep when the waiter acks immediately.
@@ -3480,7 +3506,7 @@ fn condNotifyFn(comptime all: bool) value.NativeFn {
 fn lockFromToken(self: *Interpreter, token_v: Value, name: []const u8) value.HostError!*LockRecord {
     const token = recOf(UnlockTokenRecord, token_v) orelse
         return self.throwError("TypeError", name);
-    return token.lock orelse self.throwError("TypeError", name);
+    return token.lock.load(.acquire) orelse self.throwError("TypeError", name);
 }
 
 fn conditionStaticWaitFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -3516,12 +3542,13 @@ fn conditionStaticWaitForFn(ctx_ptr: *anyopaque, this: Value, args: []const Valu
     const root_mark = try self.pushTempRoot(cond_v);
     defer self.restoreTempRoots(root_mark);
     _ = try self.pushTempRoot(token_v);
-    if (!pred.isUndefined()) _ = try self.pushTempRoot(pred);
+    const pred_slot: ?usize = if (!pred.isUndefined()) try self.pushTempRoot(pred) else null;
 
     const start = std.Io.Timestamp.now(agent.engineIo(), .awake).nanoseconds;
     while (true) {
-        if (pred.isCallable()) {
-            const ok = try self.callValueWithThis(pred, &.{}, Value.undef());
+        const live_pred = if (pred_slot) |s| self.tempRoot(s, pred) else pred;
+        if (live_pred.isCallable()) {
+            const ok = try self.callValueWithThis(live_pred, &.{}, Value.undef());
             if (ok.toBoolean()) return Value.boolVal(true);
         }
         const remaining: ?u64 = if (timeout_ns) |ns| blk: {
@@ -3674,8 +3701,10 @@ fn argAt(args: []const Value, i: usize) Value {
 }
 
 pub fn propLoad(self: *Interpreter, args: []const Value) value.HostError!Value {
-    const o = args[0].asObj();
+    const obj_root = try self.pushTempRoot(args[0]);
+    defer self.restoreTempRoots(obj_root);
     const key = try self.keyOf(argAt(args, 1));
+    const o = self.tempRoot(obj_root, args[0]).asObj();
     const indexed_locked = lockIndexedAtomicsProperty(o, key);
     defer if (indexed_locked) o.unlockIndexedProperty();
     if (denseAtomicsIndex(o, key)) |i| {
@@ -3685,9 +3714,12 @@ pub fn propLoad(self: *Interpreter, args: []const Value) value.HostError!Value {
 }
 
 pub fn propStore(self: *Interpreter, args: []const Value) value.HostError!Value {
-    const o = args[0].asObj();
+    const raw_v = argAt(args, 2);
+    const roots = try self.pushTempRootSlice(&.{ args[0], raw_v });
+    defer self.restoreTempRoots(roots);
     const key = try self.keyOf(argAt(args, 1));
-    const v = argAt(args, 2);
+    const o = self.tempRoot(roots, args[0]).asObj();
+    const v = self.tempRoot(roots + 1, raw_v);
     const indexed_locked = lockIndexedAtomicsProperty(o, key);
     defer if (indexed_locked) o.unlockIndexedProperty();
     if (denseAtomicsIndex(o, key)) |i| {
@@ -3744,12 +3776,16 @@ pub fn propStore(self: *Interpreter, args: []const Value) value.HostError!Value 
 }
 
 pub fn propExchange(self: *Interpreter, args: []const Value) value.HostError!Value {
-    const o = args[0].asObj();
+    const raw_v = argAt(args, 2);
+    const roots = try self.pushTempRootSlice(&.{ args[0], raw_v });
+    defer self.restoreTempRoots(roots);
     const key = try self.keyOf(argAt(args, 1));
+    const o = self.tempRoot(roots, args[0]).asObj();
+    const v = self.tempRoot(roots + 1, raw_v);
     const indexed_locked = lockIndexedAtomicsProperty(o, key);
     defer if (indexed_locked) o.unlockIndexedProperty();
     if (denseAtomicsIndex(o, key)) |i| {
-        if (o.atomicDenseElementExchange(i, argAt(args, 2))) |old| return old;
+        if (o.atomicDenseElementExchange(i, v)) |old| return old;
     }
     if (isLockedNamedAtomicsKey(key)) {
         o.lockProperties();
@@ -3759,22 +3795,28 @@ pub fn propExchange(self: *Interpreter, args: []const Value) value.HostError!Val
             return self.throwError("TypeError", "Atomics.exchange: object has no own data property");
         const old = o.slotsItems()[slot];
         if (!attrUnlocked(o, key).writable) return self.throwError("TypeError", "Atomics.exchange: property is not writable");
-        o.writeExistingSlotUnlocked(@intCast(slot), argAt(args, 2));
+        o.writeExistingSlotUnlocked(@intCast(slot), v);
         return old;
     }
     const old = try ownDataOrThrow(self, o, key, "Atomics.exchange: object has no own data property");
     try writableOrThrow(self, o, key, "Atomics.exchange: property is not writable");
-    try self.setProp(o, key, argAt(args, 2));
+    try self.setProp(o, key, v);
     return old;
 }
 
 pub fn propCompareExchange(self: *Interpreter, args: []const Value) value.HostError!Value {
-    const o = args[0].asObj();
+    const raw_exp = argAt(args, 2);
+    const raw_rep = argAt(args, 3);
+    const roots = try self.pushTempRootSlice(&.{ args[0], raw_exp, raw_rep });
+    defer self.restoreTempRoots(roots);
     const key = try self.keyOf(argAt(args, 1));
+    const o = self.tempRoot(roots, args[0]).asObj();
+    const exp = self.tempRoot(roots + 1, raw_exp);
+    const rep = self.tempRoot(roots + 2, raw_rep);
     const indexed_locked = lockIndexedAtomicsProperty(o, key);
     defer if (indexed_locked) o.unlockIndexedProperty();
     if (denseAtomicsIndex(o, key)) |i| {
-        if (o.atomicDenseElementCompareExchange(i, argAt(args, 2), argAt(args, 3))) |old| return old;
+        if (o.atomicDenseElementCompareExchange(i, exp, rep)) |old| return old;
     }
     if (isLockedNamedAtomicsKey(key)) {
         o.lockProperties();
@@ -3786,25 +3828,28 @@ pub fn propCompareExchange(self: *Interpreter, args: []const Value) value.HostEr
         // The writability rule throws unconditionally — even when the compare
         // would fail.
         if (!attrUnlocked(o, key).writable) return self.throwError("TypeError", "Atomics.compareExchange: property is not writable");
-        if (sameValueZero(old, argAt(args, 2)))
-            o.writeExistingSlotUnlocked(@intCast(slot), argAt(args, 3));
+        if (sameValueZero(old, exp))
+            o.writeExistingSlotUnlocked(@intCast(slot), rep);
         return old;
     }
     const old = try ownDataOrThrow(self, o, key, "Atomics.compareExchange: object has no own data property");
     // The writability rule throws unconditionally — even when the compare
     // would fail.
     try writableOrThrow(self, o, key, "Atomics.compareExchange: property is not writable");
-    if (sameValueZero(old, argAt(args, 2)))
-        try self.setProp(o, key, argAt(args, 3));
+    if (sameValueZero(old, exp))
+        try self.setProp(o, key, rep);
     return old;
 }
 
 pub const PropRmwOp = enum { add, sub, and_, or_, xor };
 
 pub fn propRmw(self: *Interpreter, op: PropRmwOp, args: []const Value) value.HostError!Value {
-    const o = args[0].asObj();
+    const raw_op = argAt(args, 2);
+    const roots = try self.pushTempRootSlice(&.{ args[0], raw_op });
+    defer self.restoreTempRoots(roots);
     const key = try self.keyOf(argAt(args, 1));
-    const operand = try self.toNumberV(argAt(args, 2));
+    const operand = try self.toNumberV(self.tempRoot(roots + 1, raw_op));
+    const o = self.tempRoot(roots, args[0]).asObj();
     const indexed_locked = lockIndexedAtomicsProperty(o, key);
     defer if (indexed_locked) o.unlockIndexedProperty();
     if (denseAtomicsIndex(o, key)) |i| {
@@ -4627,11 +4672,14 @@ fn waitPropTicketTimeout(self: *Interpreter, g: *gil_mod.Gil, ticket: *PropTicke
 }
 
 pub fn propWait(self: *Interpreter, args: []const Value, timeout_ns: ?u64) value.HostError!Value {
-    const o = args[0].asObj();
+    const raw_expected = argAt(args, 2);
+    const roots = try self.pushTempRootSlice(&.{ args[0], raw_expected });
+    defer self.restoreTempRoots(roots);
     const g = self.gil.?;
     const prop_alloc = g.prop_alloc;
     const key_tmp = try self.keyOf(argAt(args, 1));
-    const expected = argAt(args, 2);
+    const o = self.tempRoot(roots, args[0]).asObj();
+    const expected = self.tempRoot(roots + 1, raw_expected);
     const cur = blk: {
         const indexed_locked = lockIndexedAtomicsProperty(o, key_tmp);
         defer if (indexed_locked) o.unlockIndexedProperty();
@@ -5229,15 +5277,21 @@ test "jsthread join park termination leaves parked state and mutex balanced" {
 }
 
 fn runHoldJob(self: *Interpreter, job: *HoldJob) value.HostError!void {
-    const outer_pp = promise.promiseOf(Value.obj(job.outer)).?;
-    var release_fn: ?*value.Object = null;
+    const roots = try self.pushTempRootSlice(&.{
+        Value.obj(job.outer),
+        job.cb orelse Value.undef(),
+        Value.undef(),
+    });
+    defer self.restoreTempRoots(roots);
+    var has_release_fn = false;
     if (job.cb == null) {
         job.release_state.used = false;
         job.release_state.lock = job.lock;
         const rel = try gc_mod.allocObj(self.arena);
         rel.* = .{ .native = releaseFnNative, .private_data = &job.release_state, .private_data_tag = .jsthread_release_state };
         gc_mod.barrierValue(Value.obj(rel));
-        release_fn = rel;
+        self.setTempRoot(roots + 2, Value.obj(rel));
+        has_release_fn = true;
     }
     const tid = currentTid();
     job.lock.mutex.lockUncancelable(agent.engineIo());
@@ -5254,13 +5308,19 @@ fn runHoldJob(self: *Interpreter, job: *HoldJob) value.HostError!void {
     }
     // The grant is now DELIVERED.
     job.lock.grant_pending = false;
-    if (job.cb) |cb| {
+    if (job.cb != null) {
         // A live with-fn grant is async-held by the thread running fn (D12):
         // cond.asyncWait may consume it, but sync cond.wait still requires a
         // genuine sync hold.
         job.lock.async_runner = tid;
         job.lock.mutex.unlock(agent.engineIo());
+        const cb = self.tempRoot(roots + 1, job.cb.?);
         const out = self.callValueWithThis(cb, &.{}, Value.undef());
+        if (out) |v| {
+            self.setTempRoot(roots + 2, v);
+        } else |err| if (err == error.Throw) {
+            self.setTempRoot(roots + 2, self.exception);
+        }
         // fn may itself have consumed the hold (same-thread asyncWait, I23);
         // only release when this grant still owns the lock.
         var job_to_enqueue: ?*HoldJob = null;
@@ -5271,11 +5331,12 @@ fn runHoldJob(self: *Interpreter, job: *HoldJob) value.HostError!void {
         }
         job.lock.mutex.unlock(agent.engineIo());
         if (job_to_enqueue) |next| enqueueHoldJob(self, next) catch {};
+        const outer_pp = promise.promiseOf(self.tempRoot(roots, Value.obj(job.outer))).?;
         if (out) |v| {
-            try promise.resolve(self, outer_pp, v);
+            try promise.resolve(self, outer_pp, self.tempRoot(roots + 2, v));
         } else |err| {
             if (err != error.Throw) return err;
-            const reason = self.exception;
+            const reason = self.tempRoot(roots + 2, self.exception);
             self.exception = Value.undef();
             try promise.reject(self, outer_pp, reason);
         }
@@ -5284,7 +5345,9 @@ fn runHoldJob(self: *Interpreter, job: *HoldJob) value.HostError!void {
     // no-fn arity: resolve with a once-only release() function.
     job.lock.active_release = &job.release_state;
     job.lock.mutex.unlock(agent.engineIo());
-    try promise.resolve(self, outer_pp, Value.obj(release_fn.?));
+    std.debug.assert(has_release_fn);
+    const outer_pp = promise.promiseOf(self.tempRoot(roots, Value.obj(job.outer))).?;
+    try promise.resolve(self, outer_pp, self.tempRoot(roots + 2, Value.undef()));
     if (job.condition_async_reacquire) bumpContention("condition_async_settled");
 }
 
@@ -5317,9 +5380,14 @@ fn lockAsyncHoldFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.
     const cb = if (args.len > 0) args[0] else Value.undef();
     if (!cb.isUndefined() and !cb.isCallable())
         return self.throwError("TypeError", "Lock.prototype.asyncHold requires a callable argument when one is provided");
+    const roots = try self.pushTempRootSlice(&.{ this, cb, Value.undef() });
+    defer self.restoreTempRoots(roots);
     const outer = try promise.newPromise(self);
+    self.setTempRoot(roots + 2, Value.obj(outer));
     const job = try self.arena.create(HoldJob);
-    job.* = .{ .lock = rec, .outer = outer, .cb = if (cb.isUndefined()) null else cb, .release_state = .{ .lock = rec } };
+    const live_cb = self.tempRoot(roots + 1, cb);
+    const live_outer = self.tempRoot(roots + 2, Value.obj(outer)).asObj();
+    job.* = .{ .lock = rec, .outer = live_outer, .cb = if (live_cb.isUndefined()) null else live_cb, .release_state = .{ .lock = rec } };
     barrierHoldJob(job);
     var enqueue_now = false;
     rec.mutex.lockUncancelable(agent.engineIo());
@@ -5341,7 +5409,7 @@ fn lockAsyncHoldFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.
     }
     rec.mutex.unlock(agent.engineIo());
     if (enqueue_now) try enqueueHoldJob(self, job);
-    return Value.obj(outer);
+    return self.tempRoot(roots + 2, Value.obj(live_outer));
 }
 
 const AsyncCondWaiter = struct { lock: *LockRecord, outer: *value.Object };
@@ -5351,8 +5419,11 @@ const AsyncCondWaiter = struct { lock: *LockRecord, outer: *value.Object };
 fn condAsyncWaitFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx_ptr));
     const rec = recOf(CondRecord, this) orelse return self.throwError("TypeError", "Condition.prototype.asyncWait called on incompatible receiver");
-    const lock = recOf(LockRecord, if (args.len > 0) args[0] else Value.undef()) orelse
+    const lock_v = if (args.len > 0) args[0] else Value.undef();
+    const lock = recOf(LockRecord, lock_v) orelse
         return self.throwError("TypeError", "Condition.prototype.asyncWait requires a Lock argument");
+    const roots = try self.pushTempRootSlice(&.{ this, lock_v, Value.undef() });
+    defer self.restoreTempRoots(roots);
     // 4.3(b) hold-state rules: an UNDELIVERED grant is not held; a delivered
     // no-fn grant is consumable from anywhere (poisoning its release()); a
     // delivered with-fn grant or sync hold is held only for its own thread.
@@ -5365,10 +5436,12 @@ fn condAsyncWaitFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.
     }
     lock.mutex.unlock(agent.engineIo());
     const outer = try promise.newPromise(self);
+    self.setTempRoot(roots + 2, Value.obj(outer));
     const w = try self.arena.create(AsyncCondWaiter);
-    w.* = .{ .lock = lock, .outer = outer };
+    const live_outer = self.tempRoot(roots + 2, Value.obj(outer)).asObj();
+    w.* = .{ .lock = lock, .outer = live_outer };
     const cond_owner: ?*anyopaque = if (rec.owner) |o| @ptrCast(o) else null;
-    gc_mod.barrierCellFrom(cond_owner, @ptrCast(outer));
+    gc_mod.barrierCellFrom(cond_owner, @ptrCast(live_outer));
     gc_mod.barrierCellFrom(cond_owner, if (lock.owner) |o| @ptrCast(o) else null);
     const io = agent.engineIo();
     rec.mutex.lockUncancelable(io);
@@ -5379,27 +5452,32 @@ fn condAsyncWaitFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.
         rec.mutex.unlock(io);
         return self.throwError("TypeError", "Condition.prototype.asyncWait requires the lock to be held");
     }
-    if (lock.active_release) |st| {
-        st.used = true; // consume: the original release() now throws
-        lock.active_release = null;
-    } else if (lock.async_runner == currentTid()) {
-        lock.async_runner = 0;
-    } else if (lock.holder != currentTid()) {
+    const consume_release = lock.active_release;
+    const consume_async_runner = consume_release == null and lock.async_runner == currentTid();
+    if (consume_release == null and !consume_async_runner and lock.holder != currentTid()) {
         lock.mutex.unlock(io);
         rec.mutex.unlock(io);
         return self.throwError("TypeError", "Condition.prototype.asyncWait requires the lock to be held");
     }
+    // Append waiter BEFORE consuming lock ownership so OOM never leaves the
+    // lock permanently locked with no remaining owner able to release it.
     rec.appendWaiter(self.arena, .{ .asynchronous = w }) catch |err| {
         lock.mutex.unlock(io);
         rec.mutex.unlock(io);
         return err;
     };
+    if (consume_release) |st| {
+        st.used = true; // consume: the original release() now throws
+        lock.active_release = null;
+    } else if (consume_async_runner) {
+        lock.async_runner = 0;
+    }
     bumpContention("condition_async_waits");
     job_to_enqueue = lockReleaseLocked(lock);
     lock.mutex.unlock(io);
     rec.mutex.unlock(io);
     if (job_to_enqueue) |job| enqueueHoldJob(self, job) catch {};
-    return Value.obj(outer);
+    return self.tempRoot(roots + 2, Value.obj(live_outer));
 }
 
 /// Notify-side wake of an async cond waiter: the wake is a no-fn asyncHold
@@ -5424,6 +5502,18 @@ fn grantAsyncCondReacquireLocked(lock: *LockRecord, arena: std.mem.Allocator, jo
 }
 
 fn wakeAsyncCondWaiters(self: *Interpreter, entries: []const CondEntry) void {
+    // Keep detached async waiters' Promise and Lock owners rooted across
+    // `HoldJob` allocations until every job is installed in `lock.pending`
+    // or `g.tasks`.
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    for (entries) |entry| switch (entry) {
+        .sync => {},
+        .asynchronous => |w| {
+            _ = self.pushTempRoot(Value.obj(w.outer)) catch {};
+            if (w.lock.owner) |owner| _ = self.pushTempRoot(Value.obj(owner)) catch {};
+        },
+    };
     var batch: [256]*HoldJob = undefined;
     var ready_batch: [256]*HoldJob = undefined;
     var ready_len: usize = 0;

@@ -352,15 +352,44 @@ const InspectorEventQueue = struct {
         q.mutex.unlock(io);
     }
 
+    /// Atomically request fallback detach only if the runtime has not already
+    /// detached. Serializing against `closeAndDetach` under `q.mutex` prevents
+    /// leaking `pending` (which would trap `workerMain` in a spin loop) and
+    /// guarantees `fetchAdd(1)` happens-before `fetchSub(1)`.
+    fn trySetDetachFallback(
+        q: *InspectorEventQueue,
+        runtime_detached: *const std.atomic.Value(bool),
+        detach_fallback: *std.atomic.Value(bool),
+        pending: *std.atomic.Value(usize),
+    ) bool {
+        const io = agent.engineIo();
+        q.mutex.lockUncancelable(io);
+        defer q.mutex.unlock(io);
+        if (runtime_detached.load(.acquire)) return false;
+        if (!detach_fallback.swap(true, .acq_rel)) {
+            _ = pending.fetchAdd(1, .release);
+            return true;
+        }
+        return false;
+    }
+
     /// Publish terminal runtime ownership while holding the queue mutex. An
     /// owner that observes `runtime_detached` must still take this mutex in
     /// `close`, so it cannot deinitialize the queue until this final worker-side
-    /// access has completed.
-    fn closeAndDetach(q: *InspectorEventQueue, runtime_detached: *std.atomic.Value(bool)) void {
+    /// access has completed. Also consumes any pending `detach_fallback` under
+    /// the same mutex so `inspector_commands.pending` can never leak.
+    fn closeAndDetach(
+        q: *InspectorEventQueue,
+        runtime_detached: *std.atomic.Value(bool),
+        detach_fallback: *std.atomic.Value(bool),
+        pending: *std.atomic.Value(usize),
+    ) void {
         const io = agent.engineIo();
         q.mutex.lockUncancelable(io);
         q.closed = true;
         runtime_detached.store(true, .release);
+        if (detach_fallback.swap(false, .acq_rel))
+            _ = pending.fetchSub(1, .acq_rel);
         q.cond.broadcast(io);
         q.mutex.unlock(io);
     }
@@ -852,8 +881,13 @@ pub const Worker = struct {
             client.worker.enqueueInspectorCommand(.detach, client, "") catch {
                 // The client itself carries the fallback request, so teardown
                 // remains guaranteed even when the command queue cannot grow.
-                if (!client.detach_fallback.swap(true, .acq_rel))
-                    _ = client.worker.inspector_commands.pending.fetchAdd(1, .release);
+                // Serialized with `closeAndDetach` so an already-detached
+                // client can never leak `inspector_commands.pending`.
+                _ = client.events.trySetDetachFallback(
+                    &client.runtime_detached,
+                    &client.detach_fallback,
+                    &client.worker.inspector_commands.pending,
+                );
                 client.worker.inbox.wake();
                 client.worker.inspector_commands.wake();
             };
@@ -1055,8 +1089,6 @@ fn activeInspectorSessionIndex(w: *Worker, client: *InspectorClient) ?usize {
 
 fn finishInspectorClient(client: *InspectorClient, reason: []const u8) void {
     if (client.runtime_detached.load(.acquire)) return;
-    if (client.detach_fallback.swap(false, .acq_rel))
-        _ = client.worker.inspector_commands.pending.fetchSub(1, .acq_rel);
     if (!client.transport_closed.load(.acquire)) {
         const message = std.fmt.allocPrint(
             alloc,
@@ -1067,7 +1099,11 @@ fn finishInspectorClient(client: *InspectorClient, reason: []const u8) void {
         client.events.push(.{ .kind = .detached }) catch {};
     }
     client.transport_closed.store(true, .release);
-    client.events.closeAndDetach(&client.runtime_detached);
+    client.events.closeAndDetach(
+        &client.runtime_detached,
+        &client.detach_fallback,
+        &client.worker.inspector_commands.pending,
+    );
 }
 
 fn serviceInspectorFallbackDetaches(w: *Worker) bool {
@@ -1243,6 +1279,7 @@ fn workerMain(w: *Worker) void {
         defer alloc.free(bytes);
         var machine = ctx.interpreter();
         ctx.pushActiveInterpreter(&machine) catch {
+            structured_clone.releaseSerialized(bytes);
             machine.deinit();
             continue;
         };
