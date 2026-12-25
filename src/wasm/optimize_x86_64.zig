@@ -2031,6 +2031,7 @@ const Compiler = struct {
     // ---- Float min/max & trunc helpers ------------------------------------
 
     fn emitFloatMinMax(self: *Compiler, is_f64: bool, is_max: bool) OptError!void {
+        try self.materializeFlags();
         const rhs_v = self.popVVal();
         const lhs_v = self.popVVal();
         const lhs = try self.materializeXmm(lhs_v, is_f64, 0);
@@ -2079,6 +2080,7 @@ const Compiler = struct {
         is_unsigned: bool,
         saturating: bool,
     ) OptError!void {
+        try self.materializeFlags();
         const val = self.popVVal();
         const xsrc = try self.materializeXmm(val, src_is_f64, 0);
         const dst = try self.allocGpr();
@@ -3008,6 +3010,12 @@ const Compiler = struct {
             .memory_grow => {
                 const mem_idx: u32 = if (instr.imm == .idx) instr.imm.idx else 0;
                 const mt = memTypeAt(self.mod, mem_idx) orelse return error.Ineligible;
+                // Materialize any deferred `.flags` (including `delta` itself)
+                // and spill everything BELOW `delta` BEFORE moving `delta` into
+                // `temp_gpr` (`r11`), since `spillEntryAt` clobbers `temp_gpr`.
+                try self.materializeFlags();
+                const delta_idx = self.vstack.items.len - 1;
+                for (0..delta_idx) |i| try self.spillEntryAt(i);
                 const delta_v = self.popVVal();
                 const delta_r = try self.materializeGpr(delta_v, 0);
                 if (mt.address == .i32) {
@@ -3016,7 +3024,6 @@ const Compiler = struct {
                     try self.asm_.movReg64(temp_gpr, delta_r);
                 }
                 self.gpr_used &= ~regBit(delta_r);
-                try self.spillAll();
 
                 if (self.isWin64()) {
                     try self.asm_.aluImm64(.sub, .rsp, 32);
@@ -4360,6 +4367,7 @@ const Compiler = struct {
                 try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = x, .is_f64 = true } });
             },
             .f32_copysign, .f64_copysign => {
+                try self.materializeFlags();
                 const is_f64 = instr.op == .f64_copysign;
                 const rhs_v = self.popVVal();
                 const lhs_v = self.popVVal();
@@ -4536,6 +4544,7 @@ const Compiler = struct {
                 try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = dst, .is_f64 = false } });
             },
             .f32_convert_i64_u => {
+                try self.materializeFlags();
                 const v = self.popVVal();
                 const r = try self.materializeGpr(v, 0);
                 const dst = try self.allocXmm();
@@ -4581,6 +4590,7 @@ const Compiler = struct {
                 try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = dst, .is_f64 = true } });
             },
             .f64_convert_i64_u => {
+                try self.materializeFlags();
                 const v = self.popVVal();
                 const r = try self.materializeGpr(v, 0);
                 const dst = try self.allocXmm();

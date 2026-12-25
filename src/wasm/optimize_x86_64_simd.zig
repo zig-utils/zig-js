@@ -1314,6 +1314,7 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
                     }
                 }
             } else {
+                try c.materializeFlags();
                 const r = try c.readGpr(cnt_v, 0);
                 try c.asm_.movReg32(temp_gpr, r.reg);
                 if (r.owned) c.releaseGpr(r.reg);

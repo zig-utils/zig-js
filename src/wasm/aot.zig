@@ -100,104 +100,297 @@ fn hashU64(h: *std.crypto.hash.sha2.Sha256, v: u64) void {
     h.update(&buf);
 }
 
+fn hashBytes(h: *std.crypto.hash.sha2.Sha256, bytes: []const u8) void {
+    hashU32(h, @intCast(bytes.len));
+    h.update(bytes);
+}
+
+fn hashBlockType(h: *std.crypto.hash.sha2.Sha256, bt: types.BlockType) void {
+    hashU32(h, @intFromEnum(std.meta.activeTag(bt)));
+    switch (bt) {
+        .empty => {},
+        .value => |vt| hashU64(h, @intFromEnum(vt)),
+        .explicit_value => |vals| {
+            hashU32(h, @intCast(vals.len));
+            for (vals) |vt| hashU64(h, @intFromEnum(vt));
+        },
+        .type_index => |idx| hashU32(h, idx),
+    }
+}
+
+fn hashStorageType(h: *std.crypto.hash.sha2.Sha256, st: types.StorageType) void {
+    hashU32(h, @intFromEnum(std.meta.activeTag(st)));
+    switch (st) {
+        .value => |vt| hashU64(h, @intFromEnum(vt)),
+        .i8, .i16 => {},
+    }
+}
+
+fn hashTableType(h: *std.crypto.hash.sha2.Sha256, tt: types.TableType) void {
+    hashU64(h, @intFromEnum(tt.elem));
+    hashU64(h, tt.limits.min);
+    hashU64(h, tt.limits.max orelse std.math.maxInt(u64));
+    h.update(&.{ @intFromBool(tt.address == .i64), @intFromBool(tt.init != null) });
+    if (tt.init) |init_expr| hashConstExpr(h, init_expr);
+}
+
+fn hashMemType(h: *std.crypto.hash.sha2.Sha256, m: types.MemType) void {
+    hashU64(h, m.limits.min);
+    hashU64(h, m.limits.max orelse std.math.maxInt(u64));
+    h.update(&.{ @intFromBool(m.shared), @intFromBool(m.address == .i64) });
+}
+
+fn hashInstr(h: *std.crypto.hash.sha2.Sha256, instr: types.Instr) void {
+    hashU32(h, @intFromEnum(instr.op));
+    hashU32(h, @intFromEnum(std.meta.activeTag(instr.imm)));
+    switch (instr.imm) {
+        .none => {},
+        .idx => |v| hashU32(h, v),
+        .type => |vt| hashU64(h, @intFromEnum(vt)),
+        .i32 => |v| hashU32(h, @bitCast(v)),
+        .i64 => |v| hashU64(h, @bitCast(v)),
+        .f32 => |v| hashU32(h, v),
+        .f64 => |v| hashU64(h, v),
+        .memarg => |m| {
+            hashU64(h, m.offset);
+            hashU32(h, m.align_);
+            hashU32(h, m.memory_index);
+        },
+        .call_indirect => |ci| {
+            hashU32(h, ci.type_index);
+            hashU32(h, ci.table_index);
+        },
+        .block => |b| {
+            hashBlockType(h, b.type);
+            hashU32(h, b.else_pc);
+            hashU32(h, b.end_pc);
+        },
+        .try_table => |tt| {
+            hashBlockType(h, tt.block.type);
+            hashU32(h, tt.block.else_pc);
+            hashU32(h, tt.block.end_pc);
+            hashU32(h, @intCast(tt.catches.len));
+            for (tt.catches) |c| {
+                hashU32(h, @intFromEnum(std.meta.activeTag(c)));
+                switch (c) {
+                    .catch_tag, .catch_ref => |t| {
+                        hashU32(h, t.tag_index);
+                        hashU32(h, t.label_index);
+                    },
+                    .catch_all, .catch_all_ref => |l| hashU32(h, l),
+                }
+            }
+        },
+        .br_table => |bt| {
+            hashU32(h, @intCast(bt.targets.len));
+            for (bt.targets) |t| hashU32(h, t);
+            hashU32(h, bt.default);
+        },
+        .indices => |ix| {
+            hashU32(h, ix.first);
+            hashU32(h, ix.second);
+        },
+        .simd => |op| hashU32(h, @intFromEnum(op)),
+        .simd_v128 => |sv| {
+            hashU32(h, @intFromEnum(sv.op));
+            hashU64(h, @truncate(sv.bits));
+            hashU64(h, @truncate(sv.bits >> 64));
+        },
+        .simd_shuffle => |ss| {
+            hashU32(h, @intFromEnum(ss.op));
+            h.update(&ss.lanes);
+        },
+        .simd_lane => |sl| {
+            hashU32(h, @intFromEnum(sl.op));
+            h.update(&.{sl.lane});
+        },
+        .simd_memarg => |sm| {
+            hashU32(h, @intFromEnum(sm.op));
+            hashU64(h, sm.memarg.offset);
+            hashU32(h, sm.memarg.align_);
+            hashU32(h, sm.memarg.memory_index);
+        },
+        .simd_memarg_lane => |sml| {
+            hashU32(h, @intFromEnum(sml.op));
+            hashU64(h, sml.memarg.offset);
+            hashU32(h, sml.memarg.align_);
+            hashU32(h, sml.memarg.memory_index);
+            h.update(&.{sml.lane});
+        },
+        .atomic => |op| hashU32(h, @intFromEnum(op)),
+        .atomic_memarg => |am| {
+            hashU32(h, @intFromEnum(am.op));
+            hashU64(h, am.memarg.offset);
+            hashU32(h, am.memarg.align_);
+            hashU32(h, am.memarg.memory_index);
+        },
+        .gc => |op| hashU32(h, @intFromEnum(op)),
+        .gc_type => |gt| {
+            hashU32(h, @intFromEnum(gt.op));
+            hashU32(h, gt.type_index);
+        },
+        .gc_type_field => |gtf| {
+            hashU32(h, @intFromEnum(gtf.op));
+            hashU32(h, gtf.type_index);
+            hashU32(h, gtf.field_index);
+        },
+        .gc_two_indices => |gti| {
+            hashU32(h, @intFromEnum(gti.op));
+            hashU32(h, gti.first);
+            hashU32(h, gti.second);
+        },
+        .gc_heap => |gh| {
+            hashU32(h, @intFromEnum(gh.op));
+            hashU64(h, @intFromEnum(gh.heap));
+        },
+        .gc_cast_branch => |gcb| {
+            hashU32(h, @intFromEnum(gcb.op));
+            h.update(&.{ @intFromBool(gcb.source_nullable), @intFromBool(gcb.target_nullable) });
+            hashU32(h, gcb.label_index);
+            hashU64(h, @intFromEnum(gcb.source_heap));
+            hashU64(h, @intFromEnum(gcb.target_heap));
+        },
+    }
+}
+
+fn hashConstExpr(h: *std.crypto.hash.sha2.Sha256, expr: types.ConstExpr) void {
+    hashU32(h, @intFromEnum(std.meta.activeTag(expr)));
+    switch (expr) {
+        .i32 => |v| hashU32(h, @bitCast(v)),
+        .i64 => |v| hashU64(h, @bitCast(v)),
+        .f32 => |v| hashU32(h, v),
+        .f64 => |v| hashU64(h, v),
+        .v128 => |v| {
+            hashU64(h, @truncate(v));
+            hashU64(h, @truncate(v >> 64));
+        },
+        .global => |idx| hashU32(h, idx),
+        .ref_null => |vt| hashU64(h, @intFromEnum(vt)),
+        .ref_func => |idx| hashU32(h, idx),
+        .extended => |ext| {
+            hashU32(h, @intCast(ext.instrs.len));
+            for (ext.instrs) |instr| hashInstr(h, instr);
+        },
+    }
+}
+
 /// Deterministic, address-independent 16-byte canonical fingerprint of a
-/// validated WebAssembly module's types, imports, globals, memories, and code.
+/// validated WebAssembly module's types, imports, tables, memories, globals,
+/// tags, exports, segments, and code.
 pub fn moduleFingerprint(mod: *const types.Module) [16]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
-    h.update("zig-js:wasm-mod:v1");
+    h.update("zig-js:wasm-mod:v2");
     hashU64(&h, featureFlags(mod.features));
     hashU32(&h, mod.imported_funcs);
     hashU32(&h, mod.imported_tables);
     hashU32(&h, mod.imported_mems);
     hashU32(&h, mod.imported_globals);
+    hashU32(&h, mod.imported_tags);
+    hashU32(&h, @intCast(mod.types.len));
+    hashU32(&h, @intCast(mod.rec_groups.len));
+    hashU32(&h, @intCast(mod.imports.len));
     hashU32(&h, @intCast(mod.funcs.len));
+    hashU32(&h, @intCast(mod.tables.len));
     hashU32(&h, @intCast(mod.mems.len));
     hashU32(&h, @intCast(mod.globals.len));
+    hashU32(&h, @intCast(mod.tags.len));
     hashU32(&h, @intCast(mod.exports.len));
+    hashU32(&h, @intCast(mod.elems.len));
+    hashU32(&h, @intCast(mod.datas.len));
+    hashU32(&h, mod.start orelse std.math.maxInt(u32));
+    hashU32(&h, mod.data_count orelse std.math.maxInt(u32));
 
-    for (mod.funcs) |type_idx| {
-        hashU32(&h, type_idx);
-        if (mod.funcTypeAt(type_idx)) |ft| {
-            hashU32(&h, @intCast(ft.params.len));
-            for (ft.params) |p| hashU64(&h, @intFromEnum(p));
-            hashU32(&h, @intCast(ft.results.len));
-            for (ft.results) |r| hashU64(&h, @intFromEnum(r));
+    for (mod.rec_groups) |rg| {
+        hashU32(&h, rg.start);
+        hashU32(&h, rg.len);
+    }
+    for (mod.types) |def| {
+        hashU32(&h, def.rec_group);
+        hashU32(&h, def.rec_index);
+        h.update(&.{@intFromBool(def.subtype.final)});
+        hashU32(&h, @intCast(def.subtype.supertypes.len));
+        for (def.subtype.supertypes) |sup| hashU32(&h, sup);
+        hashU32(&h, @intFromEnum(std.meta.activeTag(def.subtype.composite)));
+        switch (def.subtype.composite) {
+            .func => |ft| {
+                hashU32(&h, @intCast(ft.params.len));
+                for (ft.params) |p| hashU64(&h, @intFromEnum(p));
+                hashU32(&h, @intCast(ft.results.len));
+                for (ft.results) |r| hashU64(&h, @intFromEnum(r));
+            },
+            .struct_ => |st| {
+                hashU32(&h, @intCast(st.fields.len));
+                for (st.fields) |f| {
+                    hashStorageType(&h, f.storage);
+                    h.update(&.{@intFromBool(f.mutable)});
+                }
+            },
+            .array => |arr| {
+                hashStorageType(&h, arr.field.storage);
+                h.update(&.{@intFromBool(arr.field.mutable)});
+            },
         }
     }
-    for (mod.mems) |m| {
-        hashU64(&h, m.limits.min);
-        hashU64(&h, m.limits.max orelse std.math.maxInt(u64));
-        h.update(&.{ @intFromBool(m.shared), @intFromBool(m.address == .i64) });
+    for (mod.imports) |imp| {
+        hashBytes(&h, imp.module);
+        hashBytes(&h, imp.name);
+        hashU32(&h, @intFromEnum(std.meta.activeTag(imp.desc)));
+        switch (imp.desc) {
+            .func => |type_idx| hashU32(&h, type_idx),
+            .table => |tt| hashTableType(&h, tt),
+            .mem => |mt| hashMemType(&h, mt),
+            .global => |gt| {
+                hashU64(&h, @intFromEnum(gt.val));
+                h.update(&.{@intFromBool(gt.mutable)});
+            },
+            .tag => |tag| hashU32(&h, tag.type_index),
+        }
     }
+    for (mod.funcs) |type_idx| {
+        hashU32(&h, type_idx);
+    }
+    for (mod.tables) |tt| hashTableType(&h, tt);
+    for (mod.mems) |m| hashMemType(&h, m);
     for (mod.globals) |g| {
         hashU64(&h, @intFromEnum(g.type.val));
         h.update(&.{@intFromBool(g.type.mutable)});
+        hashConstExpr(&h, g.init);
+    }
+    for (mod.tags) |t| hashU32(&h, t.type_index);
+    for (mod.exports) |exp| {
+        hashBytes(&h, exp.name);
+        h.update(&.{@intFromEnum(exp.kind)});
+        hashU32(&h, exp.index);
+    }
+    for (mod.elems) |el| {
+        hashU64(&h, @intFromEnum(el.type));
+        hashU32(&h, @intFromEnum(std.meta.activeTag(el.mode)));
+        switch (el.mode) {
+            .passive, .declarative => {},
+            .active => |act| {
+                hashU32(&h, act.table);
+                hashConstExpr(&h, act.offset);
+            },
+        }
+        hashU32(&h, @intCast(el.init.len));
+        for (el.init) |init_expr| hashConstExpr(&h, init_expr);
+    }
+    for (mod.datas) |d| {
+        hashU32(&h, @intFromEnum(std.meta.activeTag(d.mode)));
+        switch (d.mode) {
+            .passive => {},
+            .active => |act| {
+                hashU32(&h, act.mem);
+                hashConstExpr(&h, act.offset);
+            },
+        }
+        hashBytes(&h, d.bytes);
     }
     for (mod.code) |body| {
         hashU32(&h, @intCast(body.locals.len));
         for (body.locals) |vt| hashU64(&h, @intFromEnum(vt));
         hashU32(&h, @intCast(body.instrs.len));
-        for (body.instrs) |instr| {
-            hashU32(&h, @intFromEnum(instr.op));
-            switch (instr.imm) {
-                .none => {},
-                .idx => |v| hashU32(&h, v),
-                .type => |vt| hashU64(&h, @intFromEnum(vt)),
-                .i32 => |v| hashU32(&h, @bitCast(v)),
-                .i64 => |v| hashU64(&h, @bitCast(v)),
-                .f32 => |v| hashU32(&h, v),
-                .f64 => |v| hashU64(&h, v),
-                .memarg => |m| {
-                    hashU64(&h, m.offset);
-                    hashU32(&h, m.align_);
-                    hashU32(&h, m.memory_index);
-                },
-                .call_indirect => |ci| {
-                    hashU32(&h, ci.type_index);
-                    hashU32(&h, ci.table_index);
-                },
-                .br_table => |bt| {
-                    hashU32(&h, @intCast(bt.targets.len));
-                    for (bt.targets) |t| hashU32(&h, t);
-                    hashU32(&h, bt.default);
-                },
-                .simd => |op| hashU32(&h, @intFromEnum(op)),
-                .simd_v128 => |sv| {
-                    hashU32(&h, @intFromEnum(sv.op));
-                    hashU64(&h, @truncate(sv.bits));
-                    hashU64(&h, @truncate(sv.bits >> 64));
-                },
-                .simd_shuffle => |ss| {
-                    hashU32(&h, @intFromEnum(ss.op));
-                    h.update(&ss.lanes);
-                },
-                .simd_lane => |sl| {
-                    hashU32(&h, @intFromEnum(sl.op));
-                    h.update(&.{sl.lane});
-                },
-                .simd_memarg => |sm| {
-                    hashU32(&h, @intFromEnum(sm.op));
-                    hashU64(&h, sm.memarg.offset);
-                    hashU32(&h, sm.memarg.align_);
-                    hashU32(&h, sm.memarg.memory_index);
-                },
-                .simd_memarg_lane => |sml| {
-                    hashU32(&h, @intFromEnum(sml.op));
-                    hashU64(&h, sml.memarg.offset);
-                    hashU32(&h, sml.memarg.align_);
-                    hashU32(&h, sml.memarg.memory_index);
-                    h.update(&.{sml.lane});
-                },
-                .atomic => |op| hashU32(&h, @intFromEnum(op)),
-                .atomic_memarg => |am| {
-                    hashU32(&h, @intFromEnum(am.op));
-                    hashU64(&h, am.memarg.offset);
-                    hashU32(&h, am.memarg.align_);
-                    hashU32(&h, am.memarg.memory_index);
-                },
-                else => hashU32(&h, @intFromEnum(std.meta.activeTag(instr.imm))),
-            }
-        }
+        for (body.instrs) |instr| hashInstr(&h, instr);
     }
     var full: [32]u8 = undefined;
     h.final(&full);
@@ -538,13 +731,16 @@ pub const SharedAotModule = struct {
         defer decoded.deinit();
         if (decoded.kind != .wasm_aot) return error.InvalidArtifactKind;
         if ((decoded.constants.len % fields_per_func) != 0) return error.MalformedAotMetadata;
+        if (max_code_bytes) |cap| {
+            if (decoded.code.len > cap) return error.CodeBudgetExceeded;
+        }
 
         const fn_count = decoded.constants.len / fields_per_func;
         const funcs = try allocator.alloc(PackedFuncMeta, fn_count);
         errdefer allocator.free(funcs);
 
-        // Phase 1: validate ALL descriptors, code bounds, alignment, and
-        // backend contracts BEFORE touching executable memory!
+        // Phase 1: validate ALL descriptors, module signatures, code bounds,
+        // alignment, and backend contracts BEFORE touching executable memory!
         var prev_def: ?u32 = null;
         var prev_end_off: usize = 0;
         var total_code_bytes: usize = 0;
@@ -562,9 +758,23 @@ pub const SharedAotModule = struct {
             const epilogue_off = try readConstU32(decoded.constants[base + 9]);
             const saved_packed = try readConstU32(decoded.constants[base + 10]);
 
-            if (def_idx >= mod.funcs.len) return error.MalformedAotMetadata;
+            if (def_idx >= mod.funcs.len or def_idx >= mod.code.len) return error.MalformedAotMetadata;
             if (prev_def) |p| if (def_idx <= p) return error.MalformedAotMetadata;
             prev_def = def_idx;
+
+            if ((flags_bits & ~@as(u32, 0xF)) != 0) return error.MalformedAotMetadata;
+            const fty = mod.funcTypeAt(mod.funcs[def_idx]) orelse return error.MalformedAotMetadata;
+            const body = &mod.code[def_idx];
+            if (param_count != fty.params.len or result_count != fty.results.len) return error.MalformedAotMetadata;
+            const expected_locals = std.math.add(u32, param_count, @as(u32, @intCast(body.locals.len))) catch
+                return error.MalformedAotMetadata;
+            if (total_locals != expected_locals) return error.MalformedAotMetadata;
+            const min_slots = @max(total_locals, @max(param_count, result_count));
+            if (frame_slots < min_slots) return error.MalformedAotMetadata;
+            const has_v128 = (flags_bits & 4) != 0;
+            for (fty.params) |vt| if (vt == .v128 and !has_v128) return error.MalformedAotMetadata;
+            for (fty.results) |vt| if (vt == .v128 and !has_v128) return error.MalformedAotMetadata;
+            for (body.locals) |vt| if (vt == .v128 and !has_v128) return error.MalformedAotMetadata;
 
             if (code_off < prev_end_off or (code_off % 16) != 0) return error.MalformedAotMetadata;
             const end_off = std.math.add(usize, code_off, code_len) catch return error.MalformedAotMetadata;

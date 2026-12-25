@@ -889,6 +889,7 @@ fn parseDataSection(r: *Reader, a: Allocator) DecodeError![]const types.Data {
 fn parseCodeSection(r: *Reader, a: Allocator) DecodeError![]const types.FuncBody {
     const n = try r.readCount();
     const bodies = try a.alloc(types.FuncBody, n);
+    var module_locals: u64 = 0;
     for (bodies) |*body| {
         const size_off = r.offset();
         const body_size = try r.readU32Leb();
@@ -896,7 +897,7 @@ fn parseCodeSection(r: *Reader, a: Allocator) DecodeError![]const types.FuncBody
             return r.failAt(size_off, "unexpected end of section or function", .{});
         const saved_limit = r.limit;
         r.limit = r.pos + body_size;
-        body.* = try decodeOneBody(r, a);
+        body.* = try decodeOneBody(r, a, &module_locals);
         if (r.pos != r.limit)
             return r.fail("junk after last expression", .{});
         r.limit = saved_limit;
@@ -908,8 +909,11 @@ fn parseCodeSection(r: *Reader, a: Allocator) DecodeError![]const types.FuncBody
 /// 50,000; 1,000,000 bounds adversarial 10-byte RLE DoS without rejecting any
 /// valid WebAssembly core test module).
 const max_function_locals: u64 = 1_000_000;
+/// Module-wide cap on total RLE-expanded locals across all function bodies so
+/// repeated small bodies cannot amplify kilobytes into multi-gigabyte arenas.
+const max_module_locals: u64 = 10_000_000;
 
-fn decodeOneBody(r: *Reader, a: Allocator) DecodeError!types.FuncBody {
+fn decodeOneBody(r: *Reader, a: Allocator, module_locals: *u64) DecodeError!types.FuncBody {
     // Parse and bound every declaration before expanding any group. A hostile
     // first count may fit u32 by itself but must not force a multi-gigabyte
     // allocation before a later group proves the total malformed.
@@ -927,12 +931,13 @@ fn decodeOneBody(r: *Reader, a: Allocator) DecodeError!types.FuncBody {
         total += cnt;
         if (total > std.math.maxInt(u32))
             return r.failAt(cnt_off, "too many locals", .{});
-        if (total > max_function_locals and cap_exceeded_off == null)
+        if ((total > max_function_locals or module_locals.* + total > max_module_locals) and cap_exceeded_off == null)
             cap_exceeded_off = cnt_off;
         try groups.append(r.scratch, .{ .count = cnt, .value_type = t });
     }
     if (cap_exceeded_off) |off|
         return r.failAt(off, "too many locals", .{});
+    module_locals.* += total;
     const locals = try a.alloc(types.ValType, @intCast(total));
     errdefer a.free(locals);
     var start: usize = 0;
@@ -1182,6 +1187,9 @@ fn decodeInstrs(r: *Reader, a: Allocator) DecodeError!struct { instrs: []types.I
                 } else {
                     const heap = try r.readHeapType();
                     const ref_type = types.ValType.fromRef(.{ .nullable = true, .heap = heap });
+                    if ((heap.concreteIndex() != null or heap == .nofunc or heap == .noextern or heap == .noexn) and
+                        !r.features.typed_function_references)
+                        return r.unsupportedFeature(type_off, .typed_function_references);
                     if (ref_type.isAbstractGcReference() and !r.features.gc)
                         return r.unsupportedFeature(type_off, .gc);
                     instr.imm = .{ .type = ref_type };

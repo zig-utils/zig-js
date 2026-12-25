@@ -409,9 +409,17 @@ pub const Store = struct {
         def_idx: u32,
         cc: *const CompiledCode,
     ) error{ OutOfMemory, UnsupportedTarget, PolicyRestricted, CodeBudgetExceeded }!void {
-        if (def_idx >= self.slots.len) return error.UnsupportedTarget;
+        if (def_idx >= self.slots.len or def_idx >= mod.funcs.len or def_idx >= mod.code.len) return error.UnsupportedTarget;
         if (!supported) return error.UnsupportedTarget;
         if (executable_memory.runtimePolicy() == .restricted_no_jit) return error.PolicyRestricted;
+        const fty = mod.funcTypeAt(mod.funcs[def_idx]) orelse return error.UnsupportedTarget;
+        const body = &mod.code[def_idx];
+        const expected_locals = std.math.add(u32, cc.param_count, @as(u32, @intCast(body.locals.len))) catch
+            return error.UnsupportedTarget;
+        const min_slots = @max(expected_locals, @max(cc.param_count, cc.result_count));
+        if (cc.param_count != fty.params.len or cc.result_count != fty.results.len or
+            cc.total_locals != expected_locals or cc.frame_slots < min_slots)
+            return error.UnsupportedTarget;
 
         self.acquireLock();
         defer self.unlock();

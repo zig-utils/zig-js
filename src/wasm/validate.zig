@@ -763,20 +763,15 @@ fn validateAllocating(mod: *types.Module, diag: *types.Diagnostic, allocator: Al
     const operand_depths = try arena.alloc(u32, mod.code.len);
     const label_depths = try arena.alloc(u32, mod.code.len);
 
-    // Precompute module-wide `max_arity` and `declared_funcs` bitset once, and
-    // reuse per-body scratch buffers across all function bodies.
-    var max_arity: usize = 1;
-    for (mod.types) |definition| {
-        if (definition.funcType()) |signature|
-            max_arity = @max(max_arity, signature.params.len, signature.results.len);
-    }
+    // Precompute module-wide `declared_funcs` bitset once, and reuse per-body
+    // scratch buffers across all function bodies.
     var declared_funcs = try buildDeclaredFuncSet(mod, allocator);
     defer declared_funcs.deinit(allocator);
     var scratch: FuncScratch = .{};
     defer scratch.deinit(allocator);
 
     for (mod.funcs, mod.code, operand_depths, label_depths) |typeidx, body, *operand_depth, *label_depth| {
-        const depths = try validateFunc(mod, diag, mod.funcTypeAt(typeidx).?, body, max_arity, &declared_funcs, &scratch, allocator);
+        const depths = try validateFunc(mod, diag, mod.funcTypeAt(typeidx).?, body, &declared_funcs, &scratch, allocator);
         operand_depth.* = depths.operands;
         label_depth.* = depths.labels;
     }
@@ -1069,6 +1064,8 @@ fn memInfo(op: types.Op) MemInfo {
     };
 }
 
+const MAX_OPERAND_SLOTS: usize = 1 << 20;
+
 const FuncValidator = struct {
     mod: *const types.Module,
     diag: *types.Diagnostic,
@@ -1081,7 +1078,9 @@ const FuncValidator = struct {
     instrs: []const types.Instr,
     offsets: []const u32,
     pc: usize = 0,
-    opds: []StackVal,
+    opds_buf: *std.ArrayListUnmanaged(StackVal),
+    allocator: Allocator,
+    oom: bool = false,
     op_len: usize = 0,
     frames: []Frame,
     fr_len: usize = 0,
@@ -1095,7 +1094,19 @@ const FuncValidator = struct {
     }
 
     fn push(self: *FuncValidator, v: StackVal) void {
-        self.opds[self.op_len] = v;
+        if (self.oom) return;
+        if (self.op_len >= MAX_OPERAND_SLOTS) {
+            self.oom = true;
+            return;
+        }
+        if (self.op_len == self.opds_buf.items.len) {
+            const next_cap = @min(@max(self.opds_buf.items.len * 2, 64), MAX_OPERAND_SLOTS);
+            self.opds_buf.resize(self.allocator, next_cap) catch {
+                self.oom = true;
+                return;
+            };
+        }
+        self.opds_buf.items[self.op_len] = v;
         self.op_len += 1;
         self.max_op_len = @max(self.max_op_len, self.op_len);
     }
@@ -1109,7 +1120,7 @@ const FuncValidator = struct {
             return self.fail("type mismatch");
         }
         self.op_len -= 1;
-        return self.opds[self.op_len];
+        return self.opds_buf.items[self.op_len];
     }
 
     fn popExpect(self: *FuncValidator, t: types.ValType) Error!void {
@@ -1140,7 +1151,7 @@ const FuncValidator = struct {
                 break :blk .unknown;
             } else blk: {
                 cursor -= 1;
-                break :blk self.opds[cursor];
+                break :blk self.opds_buf.items[cursor];
             };
             if (actual != .unknown and !valTypeMatches(self.mod, @enumFromInt(@intFromEnum(actual)), values[i]))
                 return self.fail("type mismatch");
@@ -1471,8 +1482,11 @@ const FuncValidator = struct {
                     },
                     .array_new_fixed => {
                         var count = immediate.second;
-                        while (count > 0) : (count -= 1)
+                        while (count > 0) : (count -= 1) {
+                            const f = &self.frames[self.fr_len - 1];
+                            if (self.op_len == f.height and f.unreach) break;
                             try self.popExpect(array.field.storage.unpacked());
+                        }
                     },
                     else => unreachable,
                 }
@@ -1482,6 +1496,7 @@ const FuncValidator = struct {
                 const immediate = instr.imm.gc_two_indices;
                 const array = try self.arrayType(immediate.first);
                 if (op == .array_new_data) {
+                    if (self.mod.data_count == null) return self.fail("data count section required");
                     try self.requireNumericOrVector(array.field.storage.unpacked());
                     if (immediate.second >= self.mod.datas.len) return self.fail("unknown data segment");
                 } else {
@@ -1544,6 +1559,7 @@ const FuncValidator = struct {
                 const array = try self.arrayType(immediate.first);
                 if (!array.field.mutable) return self.fail("field is immutable");
                 if (op == .array_init_data) {
+                    if (self.mod.data_count == null) return self.fail("data count section required");
                     try self.requireNumericOrVector(array.field.storage.unpacked());
                     if (immediate.second >= self.mod.datas.len) return self.fail("unknown data segment");
                 } else {
@@ -1808,7 +1824,7 @@ const FuncValidator = struct {
         }
     }
 
-    fn run(self: *FuncValidator) Error!void {
+    fn run(self: *FuncValidator) (Error || Allocator.Error)!void {
         while (self.pc < self.instrs.len) : (self.pc += 1) {
             const instr = self.instrs[self.pc];
             switch (instr.op) {
@@ -2021,7 +2037,13 @@ const FuncValidator = struct {
                     try self.popExpect(self.mod.tableType(tableidx).elem);
                     try self.popExpect(self.mod.tableType(tableidx).address.valType());
                 },
-                .ref_null => self.push(stackVal(instr.imm.type)),
+                .ref_null => {
+                    validateValType(self.mod, instr.imm.type, self.diag) catch |err| {
+                        self.diag.offset = self.offsets[self.pc];
+                        return err;
+                    };
+                    self.push(stackVal(instr.imm.type));
+                },
                 .ref_is_null => {
                     const ref = try self.pop();
                     if (ref != .unknown) {
@@ -2191,6 +2213,7 @@ const FuncValidator = struct {
                 .i64_trunc_sat_f32_s, .i64_trunc_sat_f32_u => try self.cvtop(.f32, .i64),
                 .i64_trunc_sat_f64_s, .i64_trunc_sat_f64_u => try self.cvtop(.f64, .i64),
             }
+            if (self.oom) return error.OutOfMemory;
         }
         // The final `end` closed the function frame exactly at instrs.len.
         std.debug.assert(self.fr_len == 0);
@@ -2218,16 +2241,17 @@ fn validateFunc(
     diag: *types.Diagnostic,
     ft: types.FuncType,
     body: types.FuncBody,
-    max_arity: usize,
     declared_funcs: *const std.DynamicBitSetUnmanaged,
     scratch: *FuncScratch,
     allocator: Allocator,
 ) (Error || Allocator.Error)!BodyDepths {
-    // Both stacks are bounded by the instruction count: each instruction
-    // pushes at most one operand and opens at most one control frame.
+    // Control frames are bounded by the instruction count; operand slots grow
+    // on demand up to `MAX_OPERAND_SLOTS` so unused high-arity signatures do
+    // not force multi-gigabyte pre-allocations.
     const n = body.instrs.len + 1;
-    const operand_slots = std.math.mul(usize, n, max_arity) catch return error.OutOfMemory;
-    try scratch.opds.resize(allocator, operand_slots);
+    if (scratch.opds.items.len < 64) {
+        try scratch.opds.resize(allocator, 64);
+    }
     try scratch.frames.resize(allocator, n);
     const local_count = ft.params.len + body.locals.len;
     try scratch.locals_init.resize(allocator, local_count);
@@ -2246,10 +2270,12 @@ fn validateFunc(
         .init_stack = scratch.init_stack.items,
         .instrs = body.instrs,
         .offsets = body.offsets,
-        .opds = scratch.opds.items,
+        .opds_buf = &scratch.opds,
+        .allocator = allocator,
         .frames = scratch.frames.items,
     };
     try v.pushFrame(.block, .{ .params = &.{}, .results = ft.results });
+    if (v.oom) return error.OutOfMemory;
     try v.run();
     return .{ .operands = @intCast(v.max_op_len), .labels = @intCast(v.max_fr_len) };
 }
