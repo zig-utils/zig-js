@@ -5099,7 +5099,7 @@ test "wasm api memory64 constructors use BigInt addresses and host limits" {
         \\zero === 1n && previous === 1n && firstBuffer.detached &&
         \\  memory.grow(0n) === 2n && memory.buffer.byteLength === 2 * 65536 &&
         \\  memoryLimit && numberRejected && negativeRejected && hostMemoryLimit &&
-        \\  table.length === 2n && tablePrevious === 1n && table.get(0n) === marker && table.get(1n) === null &&
+        \\  table.length === 2n && tablePrevious === 1n && table.get(0n) === marker && table.get(1n) === undefined &&
         \\  table.grow(0n) === 2n && tableNumberRejected && tableLimit && hostTableLimit;
     );
     try std.testing.expect(result.isBoolean() and result.asBool());

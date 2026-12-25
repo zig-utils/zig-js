@@ -69717,13 +69717,27 @@ test "interpreter class private fields/methods and static blocks" {
         \\}
         \\C.val(new C({}))
     )).asNum());
+    // ECMA-262 7.3.29/7.3.30: PrivateMethodOrAccessorAdd / PrivateFieldAdd do
+    // not check IsExtensible(O); non-extensible objects accept private brands,
+    // while installing the same private brand twice throws TypeError.
+    try std.testing.expectEqual(@as(f64, 42), (try evalSource(a,
+        \\class Base { constructor(obj) { return obj; } }
+        \\class C extends Base {
+        \\  constructor(obj) { super(obj); }
+        \\  #m() { return 42; }
+        \\  static val(obj) { return obj.#m(); }
+        \\}
+        \\C.val(new C(Object.preventExtensions({})))
+    )).asNum());
     try std.testing.expectError(error.Throw, evalSource(a,
         \\class Base { constructor(obj) { return obj; } }
         \\class C extends Base {
         \\  constructor(obj) { super(obj); }
         \\  #m() { return 42; }
         \\}
-        \\new C(Object.preventExtensions({}))
+        \\const shared = {};
+        \\new C(shared);
+        \\new C(shared);
     ));
 }
 
