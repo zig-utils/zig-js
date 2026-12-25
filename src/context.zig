@@ -6876,28 +6876,25 @@ pub const Context = struct {
             self.teardown_stop.store(true, .release);
             agent.interruptWaiters();
             jsthread.cancelQueuedThreadStarts(self);
-            // Spawned threads need the lock to finish: park until each is
-            // done, then OS-join the handles.
-            if (self.parallel_js) {
-                const io = agent.engineIo();
-                for (self.js_threads.items) |rec| {
-                    rec.join_mutex.lockUncancelable(io);
-                    while (!rec.exited) {
-                        var blocking = runtime_threads.beginBlocking();
-                        defer blocking.endWithMutex(&rec.join_mutex, io);
-                        rec.done_cond.wait(io, &rec.join_mutex) catch {};
-                    }
-                    rec.join_mutex.unlock(io);
+            // Spawned threads need the lock to finish: park until each has
+            // exited via `rec.join_mutex` / `rec.done_cond` (in both GIL and
+            // parallel modes; `publishThreadCompletion` / `markThreadExited`
+            // signal `rec.done_cond` under `rec.join_mutex`), then OS-join.
+            const io = agent.engineIo();
+            for (self.js_threads.items) |rec| {
+                rec.join_mutex.lockUncancelable(io);
+                while (!rec.exited) {
+                    var blocking = runtime_threads.beginBlocking();
+                    defer blocking.endWithMutex(&rec.join_mutex, io);
+                    rec.done_cond.wait(io, &rec.join_mutex) catch {};
                 }
-            } else {
-                g.acquire();
-                for (self.js_threads.items) |rec| {
-                    while (!rec.done) g.wait(&rec.done_cond);
-                }
-                g.release();
+                rec.join_mutex.unlock(io);
             }
             for (self.js_threads.items) |rec| {
-                if (rec.thread) |t| {
+                g.lockApi();
+                const maybe_thread = rec.thread;
+                g.unlockApi();
+                if (maybe_thread) |t| {
                     var blocking = runtime_threads.beginBlocking();
                     defer blocking.end();
                     t.join();

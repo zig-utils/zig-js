@@ -169,6 +169,14 @@ pub const Gil = struct {
     }
 
     fn ensureTaskCapacityLocked(g: *Gil, a: std.mem.Allocator, additional: usize) !void {
+        if (g.tasks.items.len + additional > g.tasks.capacity and g.tasks_head > 0) {
+            const remaining = g.tasks.items.len - g.tasks_head;
+            if (remaining > 0) {
+                std.mem.copyForwards(*anyopaque, g.tasks.items[0..remaining], g.tasks.items[g.tasks_head..]);
+            }
+            g.tasks.items.len = remaining;
+            g.tasks_head = 0;
+        }
         const needed = g.tasks.items.len + additional;
         if (needed <= g.tasks.capacity) return;
         const extra = @max(additional, task_queue_reserve_granularity);
@@ -511,9 +519,7 @@ pub const Gil = struct {
         defer stack_scan.endPark();
         var blocking = runtime_threads.beginBlocking();
         g.release();
-        while (g.contenders.load(.acquire) != 0) {
-            std.Thread.yield() catch {};
-        }
+        std.Thread.yield() catch {};
         blocking.end();
         g.acquire();
     }

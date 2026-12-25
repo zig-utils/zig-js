@@ -810,7 +810,7 @@ pub fn waitInterruptible(storage: *SharedBufferStorage, offset: usize, comptime 
         shard.mutex.unlock(io);
         return .interrupted;
     };
-    if (group.stopping.load(.acquire)) {
+    if (group.stopping.load(.seq_cst)) {
         shard.mutex.unlock(io);
         return .timed_out;
     }
@@ -838,7 +838,11 @@ pub fn waitInterruptible(storage: *SharedBufferStorage, offset: usize, comptime 
     } }).toDeadline(io) else .none;
     var outcome: WaitOutcome = .ok;
     while (!ticket.woken) {
-        if (group.stopping.load(.acquire)) {
+        if (interrupt) |i| if (i.is_interrupted(i.ctx)) {
+            outcome = .interrupted;
+            break;
+        };
+        if (group.stopping.load(.seq_cst)) {
             outcome = .timed_out;
             break;
         }
@@ -854,6 +858,11 @@ pub fn waitInterruptible(storage: *SharedBufferStorage, offset: usize, comptime 
             };
         }
     }
+    // `blocking.endWithMutex` can release and reacquire `shard.mutex` after
+    // `error.Timeout` sets `outcome = .timed_out`; if a racing `notify()`
+    // consumed this ticket in that window (already counting it toward its
+    // return value), observe the wakeup as `.ok` rather than `.timed_out`.
+    if (ticket.woken and !ticket.interrupted) outcome = .ok;
     // Unlink before returning — unless notify/teardown already unlinked the
     // stack ticket before signaling us.
     if (ticket.linked) {
@@ -885,7 +894,7 @@ fn unlinkTicket(list: *WaiterList, ticket: *Ticket) void {
 /// alike, in list order); returns the number actually woken.
 pub fn notify(storage: *SharedBufferStorage, offset: usize, count: usize) usize {
     if (count == 0) return 0;
-    if (!waiters_used.load(.acquire)) return 0;
+    if (!waiters_used.load(.seq_cst)) return 0;
     const key = WaitKey{ .storage = storage, .offset = offset };
     const shard = shardForKey(key);
     // Dekker-fenced lock-free fast path (#482 / #490 / #1281): when zero
