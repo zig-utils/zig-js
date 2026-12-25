@@ -5426,13 +5426,10 @@ fn nativeOperationDispatch(frame: *jit.NativeFrame, operation_id: u32) callconv(
             if (instruction.a >= chunk.classes.items.len or descriptor.result_count != 1 or inputs.len != instruction.b)
                 return @backingInt(jit.NativeOperationStatus.host_trap);
             const values: []const Value = @ptrCast(inputs);
-            const roots = vm.pushTempRootSlice(values) catch |err|
+            var args_buf: Interpreter.RootedArgBuffer = .{};
+            defer args_buf.deinit(vm);
+            const rooted_values = args_buf.copyFrom(vm, values) catch |err|
                 return finishNativeOperationError(frame, vm, operation_id, err);
-            defer vm.restoreTempRoots(roots);
-            const rooted_values: []const Value = if (vm.gc != null)
-                vm.gc_temp_roots.items[roots .. roots + values.len]
-            else
-                values;
             return finishNativeOperation(
                 frame,
                 vm,

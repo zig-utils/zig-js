@@ -1811,25 +1811,15 @@ fn importCallError(err: value.HostError) exec.ImportCallError {
 fn jsImportCall(raw: *anyopaque, args: []const u64, results: []u64, _: *types.Diagnostic) exec.ImportCallError!void {
     const bridge: *JsImportBridge = @ptrCast(@alignCast(raw));
     const self: *Interpreter = @ptrCast(@alignCast(active_wasm_interp orelse return error.Host));
-    const inline_arg_cap = 8;
-    var stack_args: [inline_arg_cap]Value = undefined;
-    const js_args: []Value = if (args.len <= inline_arg_cap)
-        stack_args[0..args.len]
-    else
-        bridge.store.gpa.alloc(Value, args.len) catch return error.OutOfMemory;
-    defer if (args.len > inline_arg_cap) bridge.store.gpa.free(js_args);
+    var arg_buf: Interpreter.RootedArgBuffer = .{};
+    defer arg_buf.deinit(self);
+    const js_args = arg_buf.prepare(self, args.len) catch |err| return importCallError(err);
+    for (args, bridge.function_type.params, 0..) |bits, kind, i| {
+        js_args[i] = wasmBitsToJs(self, kind, bits) catch |err| return importCallError(err);
+    }
     const root_mark = self.gc_temp_roots.items.len;
     defer self.restoreTempRoots(root_mark);
-    for (args, bridge.function_type.params, 0..) |bits, kind, i| {
-        const converted = wasmBitsToJs(self, kind, bits) catch |err| return importCallError(err);
-        js_args[i] = converted;
-        _ = self.pushTempRoot(converted) catch |err| return importCallError(err);
-    }
-    const call_args: []const Value = if (self.gc != null)
-        self.gc_temp_roots.items[root_mark .. root_mark + args.len]
-    else
-        js_args;
-    const result = self.callValueWithThis(bridge.callable, call_args, Value.undef()) catch |err| return importCallError(err);
+    const result = self.callValueWithThis(bridge.callable, arg_buf.slice(), Value.undef()) catch |err| return importCallError(err);
     if (bridge.function_type.results.len == 1) {
         results[0] = coerceGlobalBits(self, bridge.function_type.results[0], result) catch |err| return importCallError(err);
     } else if (bridge.function_type.results.len > 1) {
@@ -1851,26 +1841,16 @@ fn jsImportCall(raw: *anyopaque, args: []const u64, results: []u64, _: *types.Di
 fn jsImportCallSlots(raw: *anyopaque, args: []const exec.ValueSlot, results: []exec.ValueSlot, _: *types.Diagnostic) exec.ImportCallError!void {
     const bridge: *JsImportBridge = @ptrCast(@alignCast(raw));
     const self: *Interpreter = @ptrCast(@alignCast(active_wasm_interp orelse return error.Host));
-    const inline_arg_cap = 8;
-    var stack_args: [inline_arg_cap]Value = undefined;
-    const js_args: []Value = if (args.len <= inline_arg_cap)
-        stack_args[0..args.len]
-    else
-        bridge.store.gpa.alloc(Value, args.len) catch return error.OutOfMemory;
-    defer if (args.len > inline_arg_cap) bridge.store.gpa.free(js_args);
+    var arg_buf: Interpreter.RootedArgBuffer = .{};
+    defer arg_buf.deinit(self);
+    const js_args = arg_buf.prepare(self, args.len) catch |err| return importCallError(err);
+    for (args, bridge.function_type.params, 0..) |slot, kind, i| {
+        js_args[i] = wasmSlotToJs(self, kind, slot, bridge.inst) catch |err| return importCallError(err);
+    }
     const root_mark = self.gc_temp_roots.items.len;
     defer self.restoreTempRoots(root_mark);
-    for (args, bridge.function_type.params, 0..) |slot, kind, i| {
-        const converted = wasmSlotToJs(self, kind, slot, bridge.inst) catch |err| return importCallError(err);
-        js_args[i] = converted;
-        _ = self.pushTempRoot(converted) catch |err| return importCallError(err);
-    }
-    const call_args: []const Value = if (self.gc != null)
-        self.gc_temp_roots.items[root_mark .. root_mark + args.len]
-    else
-        js_args;
 
-    const result = self.callValueWithThis(bridge.callable, call_args, Value.undef()) catch |err| return importCallError(err);
+    const result = self.callValueWithThis(bridge.callable, arg_buf.slice(), Value.undef()) catch |err| return importCallError(err);
     if (bridge.function_type.results.len == 0) return;
     if (bridge.function_type.results.len == 1) {
         results[0] = jsToWasmSlot(self, bridge.store, bridge.inst, bridge.function_type.results[0], result) catch |err| return importCallError(err);

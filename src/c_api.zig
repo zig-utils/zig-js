@@ -4116,14 +4116,12 @@ export fn Bun__JSValue__call(
         return .empty;
     };
     defer machine.restoreTempRoots(root_mark);
-    const args_root = machine.pushTempRootSlice(arguments) catch |err| {
+    var args_buf: interp.Interpreter.RootedArgBuffer = .{};
+    defer args_buf.deinit(&machine);
+    const rooted_args = args_buf.copyFrom(&machine, arguments) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    const rooted_args = if (machine.gc != null)
-        machine.gc_temp_roots.items[args_root .. args_root + argument_count]
-    else
-        arguments;
     const result = privateCallWithAsyncContext(
         context,
         &machine,
@@ -22425,15 +22423,12 @@ fn makeBuiltinObject(
     machine.debug_dynamic_url_override = debug_source_url;
     machine.debug_dynamic_start_line = debug_start_line;
     const constructor = c.c_api_builtin_constructors[@backingInt(constructor_kind)];
-    const args_root = machine.pushTempRootSlice(args) catch {
+    var args_buf: interp.Interpreter.RootedArgBuffer = .{};
+    defer args_buf.deinit(&machine);
+    const rooted_args = args_buf.copyFrom(&machine, args) catch {
         setException(c, exception, "OutOfMemory");
         return null;
     };
-    defer machine.restoreTempRoots(args_root);
-    const rooted_args = if (machine.gc != null)
-        machine.gc_temp_roots.items[args_root .. args_root + args.len]
-    else
-        args;
     const result = machine.construct(constructor, rooted_args) catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
@@ -22496,31 +22491,18 @@ export fn JSObjectMakeFunction(
         return null;
     }
     const total_args = @as(usize, parameter_count) + 1;
-    var stack_args: [16]Value = undefined;
-    var heap_args: ?[]Value = null;
-    defer if (heap_args) |buf| gpa.free(buf);
-    const args: []Value = if (total_args <= stack_args.len)
-        stack_args[0..total_args]
-    else blk: {
-        const allocated = gpa.alloc(Value, total_args) catch {
-            setException(c, exception, "OutOfMemory");
-            return null;
-        };
-        heap_args = allocated;
-        break :blk allocated;
-    };
-    @memset(args, Value.undef());
     var machine = c.interpreter();
     c.pushActiveInterpreter(&machine) catch {
         setException(c, exception, "OutOfMemory");
         return null;
     };
     defer c.popActiveInterpreter(&machine);
-    const args_root = machine.pushTempRootSlice(args) catch {
+    var args_buf: interp.Interpreter.RootedArgBuffer = .{};
+    defer args_buf.deinit(&machine);
+    const args = args_buf.prepare(&machine, total_args) catch {
         setException(c, exception, "OutOfMemory");
         return null;
     };
-    defer machine.restoreTempRoots(args_root);
     var wtf8_scratch: std.ArrayListUnmanaged(u8) = .empty;
     defer wtf8_scratch.deinit(gpa);
     for (0..parameter_count) |index| {
@@ -22538,7 +22520,6 @@ export fn JSObjectMakeFunction(
             return null;
         };
         args[index] = param_val;
-        machine.setTempRoot(args_root + index, param_val);
     }
     var body_scratch: std.ArrayListUnmanaged(u8) = .empty;
     defer body_scratch.deinit(gpa);
@@ -22554,15 +22535,10 @@ export fn JSObjectMakeFunction(
         return null;
     };
     args[parameter_count] = body_val;
-    machine.setTempRoot(args_root + parameter_count, body_val);
-    const rooted_args = if (machine.gc != null)
-        machine.gc_temp_roots.items[args_root .. args_root + total_args]
-    else
-        args;
     const function_ref = makeBuiltinObject(
         c,
         .function,
-        rooted_args,
+        args_buf.slice(),
         exception,
         evaluationSourceName(source_url),
         if (starting_line_number > 0) @intCast(starting_line_number) else 1,
@@ -22734,15 +22710,12 @@ fn makeTypedArrayObject(c: *Context, kind: value.TAKind, args: []const Value, ex
         return null;
     };
     defer c.popActiveInterpreter(&machine);
-    const args_root = machine.pushTempRootSlice(args) catch {
+    var args_buf: interp.Interpreter.RootedArgBuffer = .{};
+    defer args_buf.deinit(&machine);
+    const rooted_args = args_buf.copyFrom(&machine, args) catch {
         setException(c, exception, "OutOfMemory");
         return null;
     };
-    defer machine.restoreTempRoots(args_root);
-    const rooted_args = if (machine.gc != null)
-        machine.gc_temp_roots.items[args_root .. args_root + args.len]
-    else
-        args;
     const result = machine.makeTypedArray(kind, rooted_args) catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
@@ -22875,15 +22848,12 @@ fn privateMakeUint8Array(
         // owns `owner` even if subsequent TypedArray allocation fails.
         owner_transferred = true;
         const args = [_]Value{Value.obj(buffer)};
-        const args_root = machine.pushTempRootSlice(&args) catch |err| {
+        var args_buf: interp.Interpreter.RootedArgBuffer = .{};
+        defer args_buf.deinit(&machine);
+        const rooted_args = args_buf.copyFrom(&machine, &args) catch |err| {
             privateSetPendingAbrupt(context, &machine, err);
             return .empty;
         };
-        defer machine.restoreTempRoots(args_root);
-        const rooted_args = if (machine.gc != null)
-            machine.gc_temp_roots.items[args_root .. args_root + args.len]
-        else
-            &args;
         const typed = machine.makeTypedArray(.u8, rooted_args) catch |err| {
             privateSetPendingAbrupt(context, &machine, err);
             return .empty;
@@ -23350,15 +23320,12 @@ fn privateMakeExternalBufferValue(
             Value.num(0),
             Value.num(@floatFromInt(byte_length / typed_kind.byteSize())),
         };
-        const args_root = machine.pushTempRootSlice(&args) catch |err| {
+        var args_buf: interp.Interpreter.RootedArgBuffer = .{};
+        defer args_buf.deinit(&machine);
+        const rooted_args = args_buf.copyFrom(&machine, &args) catch |err| {
             privateSetPendingAbrupt(context, &machine, err);
             return .empty;
         };
-        defer machine.restoreTempRoots(args_root);
-        const rooted_args = if (machine.gc != null)
-            machine.gc_temp_roots.items[args_root .. args_root + args.len]
-        else
-            &args;
         break :typed machine.makeTypedArray(typed_kind, rooted_args) catch |err| {
             privateSetPendingAbrupt(context, &machine, err);
             return .empty;
@@ -23705,16 +23672,13 @@ export fn JSObjectMakeTypedArrayWithBytesNoCopy(
         return null;
     };
     owner_transferred = true;
-    const buf_root = machine.pushTempRoot(Value.obj(buffer_obj)) catch {
+    var args_buf: interp.Interpreter.RootedArgBuffer = .{};
+    defer args_buf.deinit(&machine);
+    const rooted_args = args_buf.copyFrom(&machine, &.{Value.obj(buffer_obj)}) catch {
         _ = owner.release();
         setException(c, exception, "OutOfMemory");
         return null;
     };
-    defer machine.restoreTempRoots(buf_root);
-    const rooted_args: []const Value = if (machine.gc != null)
-        machine.gc_temp_roots.items[buf_root .. buf_root + 1]
-    else
-        &.{Value.obj(buffer_obj)};
     const result = machine.makeTypedArray(kind, rooted_args) catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
@@ -24352,14 +24316,12 @@ export fn JSObjectCallAsFunction(ctx: JSContextRef, function: JSObjectRef, this_
         return null;
     };
     defer interpreter.restoreTempRoots(roots);
-    const args_root = interpreter.pushTempRootSlice(args) catch {
+    var args_buf: interp.Interpreter.RootedArgBuffer = .{};
+    defer args_buf.deinit(&interpreter);
+    const rooted_args = args_buf.copyFrom(&interpreter, args) catch {
         setException(c, exception, "OutOfMemory");
         return null;
     };
-    const rooted_args = if (interpreter.gc != null)
-        interpreter.gc_temp_roots.items[args_root .. args_root + argc]
-    else
-        args;
     var result_ref: JSValueRef = null;
     var thrown_ref: JSValueRef = null;
     var result_value = Value.undef();
@@ -24635,14 +24597,12 @@ export fn JSObjectCallAsConstructor(ctx: JSContextRef, constructor: JSObjectRef,
         return null;
     };
     defer interpreter.restoreTempRoots(roots);
-    const args_root = interpreter.pushTempRootSlice(args) catch {
+    var args_buf: interp.Interpreter.RootedArgBuffer = .{};
+    defer args_buf.deinit(&interpreter);
+    const rooted_args = args_buf.copyFrom(&interpreter, args) catch {
         setException(c, exception, "OutOfMemory");
         return null;
     };
-    const rooted_args = if (interpreter.gc != null)
-        interpreter.gc_temp_roots.items[args_root .. args_root + argc]
-    else
-        args;
     var result_ref: JSObjectRef = null;
     var thrown_ref: JSValueRef = null;
     var result_value = Value.undef();

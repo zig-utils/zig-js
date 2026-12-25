@@ -11439,20 +11439,20 @@ pub const Interpreter = struct {
         return self.tempRoot(class_root, class_val);
     }
 
-    const RootedArgBuffer = struct {
+    pub const RootedArgBuffer = struct {
         stack: [8]Value = undefined,
         heap: std.ArrayListUnmanaged(Value) = .empty,
         heap_alloc: ?std.mem.Allocator = null,
         roots: OperandRoots = .{ .values = &.{}, .previous = null },
         registered: bool = false,
 
-        fn begin(buf: *RootedArgBuffer, self: *Interpreter) void {
+        pub fn begin(buf: *RootedArgBuffer, self: *Interpreter) void {
             buf.roots = .{ .values = &.{}, .previous = self.gc_operand_roots };
             self.gc_operand_roots = &buf.roots;
             buf.registered = true;
         }
 
-        fn deinit(buf: *RootedArgBuffer, self: *Interpreter) void {
+        pub fn deinit(buf: *RootedArgBuffer, self: *Interpreter) void {
             if (buf.registered) {
                 self.gc_operand_roots = buf.roots.previous;
                 buf.registered = false;
@@ -11463,7 +11463,7 @@ pub const Interpreter = struct {
             }
         }
 
-        fn prepare(buf: *RootedArgBuffer, self: *Interpreter, len: usize) EvalError![]Value {
+        pub fn prepare(buf: *RootedArgBuffer, self: *Interpreter, len: usize) EvalError![]Value {
             buf.begin(self);
             if (len <= buf.stack.len) {
                 const dest = buf.stack[0..len];
@@ -11479,7 +11479,14 @@ pub const Interpreter = struct {
             return buf.heap.items;
         }
 
-        fn slice(buf: *const RootedArgBuffer) []const Value {
+        pub fn copyFrom(buf: *RootedArgBuffer, self: *Interpreter, values: []const Value) EvalError![]const Value {
+            if (values.len == 0) return &.{};
+            const dest = try buf.prepare(self, values.len);
+            @memcpy(dest, values);
+            return dest;
+        }
+
+        pub fn slice(buf: *const RootedArgBuffer) []const Value {
             return buf.roots.values;
         }
     };
@@ -13650,9 +13657,9 @@ pub const Interpreter = struct {
             defer self.restoreTempRoots(callee_root);
             const nt_root = try self.pushTempRoot(cur_new_target);
             defer self.restoreTempRoots(nt_root);
-            const args_root = self.gc_temp_roots.items.len;
-            defer self.restoreTempRoots(args_root);
-            for (args) |a| _ = try self.pushTempRoot(a);
+            var args_buf: RootedArgBuffer = .{};
+            defer args_buf.deinit(self);
+            const rooted_args = try args_buf.copyFrom(self, args);
             // Resolve prototype BEFORE allocating `inst` so a `newTarget.prototype`
             // getter cannot move or collect an unrooted `inst`.
             const proto_obj: ?*value.Object = if (cur_new_target.isObject())
@@ -13671,10 +13678,6 @@ pub const Interpreter = struct {
             const cur_callee = self.tempRoot(callee_root, callee).asObj();
             try self.tempRoot(this_root, this_val).asObj().setCtorRef(self.arena, cur_callee);
             func = @ptrCast(@alignCast(self.tempRoot(callee_root, callee).asObj().jsFunction().?));
-            const rooted_args: []const Value = if (self.gc != null and args.len > 0)
-                self.gc_temp_roots.items[args_root .. args_root + args.len]
-            else
-                args;
             const ret = try self.callFunctionNT(func, rooted_args, self.tempRoot(this_root, this_val), self.tempRoot(nt_root, cur_new_target));
             // [[Construct]] returns the implicit receiver when the body has no
             // object result. A nested initializer may have moved that receiver.
@@ -21625,9 +21628,9 @@ pub const Interpreter = struct {
     pub fn callMethod(self: *Interpreter, recv: Value, name: []const u8, args: []const Value) EvalError!Value {
         const recv_root = try self.pushTempRoot(recv);
         defer self.restoreTempRoots(recv_root);
-        const args_root = self.gc_temp_roots.items.len;
-        defer self.restoreTempRoots(args_root);
-        for (args) |a| _ = try self.pushTempRoot(a);
+        var args_buf: RootedArgBuffer = .{};
+        defer args_buf.deinit(self);
+        const rooted_args = try args_buf.copyFrom(self, args);
         // A real (possibly user-reassigned) method property found on the receiver
         // or its prototype chain takes precedence over the engine's native
         // fast-path, so an override like `Date.prototype.toString =
@@ -21636,10 +21639,6 @@ pub const Interpreter = struct {
         // the unshadowed intrinsics and the fallback for method names that aren't
         // installed as real own properties (synthesized push/getDay/etc.).
         const method = try self.getProperty(self.tempRoot(recv_root, recv), name);
-        const rooted_args: []const Value = if (self.gc != null and args.len > 0)
-            self.gc_temp_roots.items[args_root .. args_root + args.len]
-        else
-            args;
         return self.callResolvedMethod(self.tempRoot(recv_root, recv), name, method, rooted_args, .none);
     }
 
@@ -28525,15 +28524,13 @@ fn promiseTryFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
         Value.undef(), // result / reason
     });
     defer self.restoreTempRoots(roots);
-    const extra_mark = try self.pushTempRootSlice(extra_raw);
+    var extra_buf: Interpreter.RootedArgBuffer = .{};
+    defer extra_buf.deinit(self);
+    const live_extra = try extra_buf.copyFrom(self, extra_raw);
     const cap = try newPromiseCapability(self, this);
     self.setTempRoot(roots + 1, cap.promise);
     self.setTempRoot(roots + 2, cap.resolve);
     self.setTempRoot(roots + 3, cap.reject);
-    const live_extra = if (self.gc != null and extra_raw.len > 0)
-        self.gc_temp_roots.items[extra_mark .. extra_mark + extra_raw.len]
-    else
-        extra_raw;
     const result = self.callValue(self.tempRoot(roots, cb_raw), live_extra) catch |e| {
         if (e != error.Throw) return e;
         const reason = self.exception;
