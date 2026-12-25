@@ -182,6 +182,13 @@ const runtime_gc_tenuring_age: u8 = 3;
 const runtime_gc_nursery_minimum_bytes: usize = 8 * 1024 * 1024;
 const precise_gc_nursery_threshold_bytes: usize = 2 * 1024 * 1024;
 const gc_auto_compaction_min_reclaimable_bytes: usize = 512 * 1024;
+/// Old-heap bytes at which a Context's first full collection runs. Until then
+/// there is no live size to scale the threshold by, and from zig-gc's 64 KiB an
+/// application whose start-up builds a few megabytes of objects that all stay
+/// alive would trace them once per doubling. A Context that promotes less than
+/// this never needs the collection. Contexts with a heap limit keep the small
+/// threshold.
+const runtime_gc_first_full_bytes: usize = 16 * 1024 * 1024;
 
 /// Serializes calls into an embedder allocator that may not itself be safe for
 /// concurrent use. Under no-GIL execution, otherwise-independent engine locks
@@ -6068,6 +6075,10 @@ pub const Context = struct {
             h.setNurseryMinimumBytes(runtime_gc_nursery_minimum_bytes);
             h.setNurseryEnabled(true);
             h.setMovingNurseryEnabled(true);
+            if (options.heap_limit_bytes == null) {
+                h.threshold_bytes = runtime_gc_first_full_bytes;
+                gc_state.quiescent_full_live_bytes = runtime_gc_first_full_bytes;
+            }
             self.gc = h;
             self.gc_binding = &gc_state.binding;
             self.gc_cell_backing = &gc_state.backing;
@@ -31578,6 +31589,24 @@ test "enable_gc nursery: closures sharing a captured frame keep its young slot v
         const read = try std.fmt.bufPrint(&source_buf, "(() => {{ const v = sharedFrameClosures[{d}].get(); return v.round === {d} && v.text === 'young-{d}'; }})()", .{ 15 - round % 16, round, round });
         try std.testing.expect((try ctx.evaluate(read)).asBool());
     }
+}
+
+test "enable_gc: a Context without a heap limit starts with room for its first live size" {
+    const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{ .enable_gc = true });
+    defer ctx.destroy();
+    const before = ctx.gc.?.full_collections;
+    // Promoted garbage well past the old threshold, all of it below the floor.
+    _ = try ctx.evaluate("globalThis.kept = []; for (let i = 0; i < 4000; i++) kept.push({ i, inner: { i } }); 0");
+    for (0..runtime_gc_tenuring_age) |_| ctx.gc.?.collectYoung();
+    ctx.collectQuiescentGarbage();
+    try std.testing.expectEqual(before, ctx.gc.?.full_collections);
+    // From the first full collection on, the threshold follows the live size.
+    ctx.collectGarbage();
+    try std.testing.expect(ctx.gc.?.threshold_bytes < runtime_gc_first_full_bytes);
+
+    const limited = try Context.createWithTestingOptions(std.testing.allocator, .{ .enable_gc = true, .heap_limit_bytes = 8 * 1024 * 1024 });
+    defer limited.destroy();
+    try std.testing.expect(limited.gc.?.threshold_bytes < runtime_gc_first_full_bytes);
 }
 
 test "enable_gc: quiescent promotion debt reclaims a transient tenured burst" {
