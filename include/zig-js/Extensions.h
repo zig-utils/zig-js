@@ -81,6 +81,10 @@ JS_EXPORT JSValueRef ZJSContextSwapAsyncContext(JSContextRef ctx,
 JS_EXPORT uint64_t ZJSContextGetCollectionEpoch(JSContextRef ctx);
 JS_EXPORT bool ZJSValueIsReachable(JSContextRef ctx, JSValueRef value);
 
+/* Intrinsic WeakRef creation and deref bypassing user-mutable globalThis.WeakRef. */
+JS_EXPORT JSValueRef ZJSWeakRefCreate(JSContextRef ctx, JSValueRef target);
+JS_EXPORT JSValueRef ZJSWeakRefDeref(JSContextRef ctx, JSValueRef weakRef);
+
 /* Lifetime-safe owner for the pinned Home/Bun
  * JSC__Wasm__StreamingCompiler__addBytes bridge. Finalize copies into caller
  * storage and may be repeated; release and context teardown retire the token. */

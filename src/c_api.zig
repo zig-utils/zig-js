@@ -19177,6 +19177,44 @@ export fn ZJSValueIsReachable(ctx: JSContextRef, value_ref: JSValueRef) callconv
     return visitor.isMarked(value_to_find.asObj());
 }
 
+/// zig-js extension: create an internal WeakRef object without looking up
+/// user-mutable `globalThis.WeakRef`, used by Objective-C `JSManagedValue` (#311).
+export fn ZJSWeakRefCreate(ctx: JSContextRef, target_ref: JSValueRef) callconv(.c) JSValueRef {
+    const c = ctxFrom(ctx) orelse return null;
+    const target = valueFromContext(c, target_ref) orelse return null;
+    if (!target.isObject()) return null;
+    const gc_saved = gc_mod.setActiveContext(c);
+    defer gc_mod.restoreActiveContext(gc_saved);
+    const sa_saved = strcell.setActiveArena(c.arena());
+    defer _ = strcell.setActiveArena(sa_saved);
+    var machine = c.interpreter();
+    c.pushActiveInterpreter(&machine) catch return null;
+    defer c.popActiveInterpreter(&machine);
+    var roots_buf = [_]Value{target};
+    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    machine.gc_operand_roots = &op_roots;
+    defer machine.gc_operand_roots = op_roots.previous;
+    machine.noteWeakWork();
+    const o = (machine.newObject() catch return null).asObj();
+    o.setWeakRefTarget(c.arena(), roots_buf[0].asObj()) catch return null;
+    o.behavior.is_weak_ref = true;
+    gc_mod.barrierWeak(o);
+    return box(c, Value.obj(o));
+}
+
+/// zig-js extension: deref an internal WeakRef without invoking user-mutable
+/// `WeakRef.prototype.deref`, returning NULL if the target was collected (#311).
+export fn ZJSWeakRefDeref(ctx: JSContextRef, weak_ref: JSValueRef) callconv(.c) JSValueRef {
+    const c = ctxFrom(ctx) orelse return null;
+    const weak = valueFromContext(c, weak_ref) orelse return null;
+    if (!weak.isObject() or !weak.asObj().behavior.is_weak_ref) return null;
+    const target = weak.asObj().weakRefTarget() orelse return null;
+    const gc_saved = gc_mod.setActiveContext(c);
+    defer gc_mod.restoreActiveContext(gc_saved);
+    gc_mod.barrierMarkOnly(target);
+    return box(c, Value.obj(target));
+}
+
 export fn JSGlobalContextCreate(global_class: ?*anyopaque) callconv(.c) JSContextRef {
     return JSGlobalContextCreateInGroup(null, global_class);
 }

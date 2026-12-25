@@ -167,6 +167,7 @@
     "ZJSValueObjectIdentity",
     "ZJSValueIsPromise", "ZJSValueIsProxy",
     "ZJSContextGetCollectionEpoch", "ZJSValueIsReachable",
+    "ZJSWeakRefCreate", "ZJSWeakRefDeref",
     "ZJSContextTakeUnhandledRejection",
     "ZJSContextGetAsyncContext", "ZJSContextSwapAsyncContext",
     "ZJSContextSetScriptCacheDirectory", "ZJSContextStartCPUProfile",
