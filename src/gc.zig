@@ -1668,7 +1668,7 @@ fn finalizeEnv(e: *Environment) void {
 fn finalizeObjectBacking(o: *Object, a: std.mem.Allocator) usize {
     var released: usize = 0;
     const storage = o.storageState().?;
-    const flags = storage.backing_flags;
+    const flags = storage.loadBackingFlags();
 
     if (flags.slots) {
         if (o.slotsState()) |state| {
@@ -5186,10 +5186,11 @@ pub const Binding = struct {
                 }
                 const backing_flags = o.backingFlagsSnapshot();
                 if (hasObjectBacking(backing_flags) or o.privateBrands() != null or o.privateElements() != null) {
+                    const stores_live = o.storageStoresLive();
                     const released = finalizeObjectBacking(o, o.backingAllocatorIfActive() orelse ctx.gpa);
                     if (released > 0) {
                         if (ctx.gc_finalizer_stats_out) |stats| stats.object_backing_releases += released;
-                        _ = @atomicRmw(usize, &ctx.gc_object_backing_stores_live, .Sub, released, .monotonic);
+                        _ = @atomicRmw(usize, stores_live orelse &ctx.gc_object_backing_stores_live, .Sub, released, .monotonic);
                     }
                 }
             },

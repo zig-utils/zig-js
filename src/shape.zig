@@ -154,6 +154,73 @@ fn PersistentStringTree(comptime ValueType: type) type {
             return create(arena, left, right, key, tree_value);
         }
 
+        pub const BatchEntry = struct {
+            key: []const u8,
+            value: ValueType,
+        };
+
+        /// Balance two AVL subtrees with arbitrary heights around `(key, val)`.
+        fn join(
+            arena: std.mem.Allocator,
+            left: ?*const Node,
+            key: []const u8,
+            tree_value: ValueType,
+            right: ?*const Node,
+        ) std.mem.Allocator.Error!*const Node {
+            const lh: i16 = height(left);
+            const rh: i16 = height(right);
+            if (lh > rh + 1) {
+                const l = left.?;
+                return assemble(arena, l.left, try join(arena, l.right, key, tree_value, right), l.key, l.value);
+            }
+            if (rh > lh + 1) {
+                const r = right.?;
+                return assemble(arena, try join(arena, left, key, tree_value, r.left), r.right, r.key, r.value);
+            }
+            return create(arena, left, right, key, tree_value);
+        }
+
+        fn buildBalanced(arena: std.mem.Allocator, sorted: []const BatchEntry) std.mem.Allocator.Error!?*const Node {
+            if (sorted.len == 0) return null;
+            const mid = sorted.len / 2;
+            const left = try buildBalanced(arena, sorted[0..mid]);
+            const right = try buildBalanced(arena, sorted[mid + 1 ..]);
+            return try create(arena, left, right, sorted[mid].key, sorted[mid].value);
+        }
+
+        /// Merge a strictly-sorted unique slice of entries into an immutable
+        /// AVL tree in a single bottom-up pass, avoiding per-key spine copies.
+        pub fn putSorted(
+            arena: std.mem.Allocator,
+            root: ?*const Node,
+            sorted: []const BatchEntry,
+        ) std.mem.Allocator.Error!?*const Node {
+            if (sorted.len == 0) return root;
+            const current = root orelse return buildBalanced(arena, sorted);
+            // Binary search `sorted` for `current.key`.
+            var lo: usize = 0;
+            var hi: usize = sorted.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (std.mem.order(u8, sorted[mid].key, current.key) == .lt) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            const left_entries = sorted[0..lo];
+            var val = current.value;
+            var right_start = lo;
+            if (lo < sorted.len and std.mem.eql(u8, sorted[lo].key, current.key)) {
+                val = sorted[lo].value;
+                right_start = lo + 1;
+            }
+            const right_entries = sorted[right_start..];
+            const new_left = if (left_entries.len > 0) try putSorted(arena, current.left, left_entries) else current.left;
+            const new_right = if (right_entries.len > 0) try putSorted(arena, current.right, right_entries) else current.right;
+            return try join(arena, new_left, current.key, val, new_right);
+        }
+
         pub fn put(
             arena: std.mem.Allocator,
             root: ?*const Node,
@@ -443,9 +510,11 @@ pub const Shape = struct {
     /// includes tombstones and re-adds, so Objects can bound historical lookup
     /// work independently of their physical slot span.
     depth: u32,
-    /// Deep shapes carry a persistent exact name -> latest-operation index.
-    /// Shallow shapes retain the compact parent-chain representation.
+    /// Deep shapes carry a persistent exact name -> latest-operation index
+    /// checkpointed at adaptive strides, bounding worst-case parent hops while
+    /// avoiding Θ(N log N) Context-arena spine amplification on dynamic dicts.
     lookup_root: ?*const LookupTree.Node = null,
+    lookup_root_depth: u32 = 0,
     /// Transition fanout is an append-only, keyed skip list. Readers acquire
     /// published links without locking; the existing per-Shape writer lock
     /// Inline fan-out-1 transition edge. Linear shape chains (`{a}->{a,b}->{a,b,c}`)
@@ -465,6 +534,13 @@ pub const Shape = struct {
     owner: *ShapeOwner,
 
     const lookup_index_threshold: u32 = 32;
+    const max_lookup_stride: u32 = 128;
+
+    inline fn lookupStrideForDepth(depth: u32) u32 {
+        if (depth < 256) return 32;
+        if (depth < 2048) return 64;
+        return max_lookup_stride;
+    }
 
     const TransitionLockResult = union(enum) {
         locked,
@@ -519,10 +595,10 @@ pub const Shape = struct {
     const TransitionList = ConcurrentStringSkipList(*Shape);
 
     pub fn lookupState(self: *Shape, name: []const u8) LookupState {
-        if (self.lookup_root) |root|
-            return LookupTree.get(root, name) orelse .absent;
+        const stop_depth = self.lookup_root_depth;
         var shape: ?*Shape = self;
         while (shape) |current| {
+            if (current.depth <= stop_depth) break;
             if (current.name) |candidate| {
                 // Most steps are misses between names of equal length; the
                 // last byte rejects nearly all of them without a call.
@@ -532,6 +608,8 @@ pub const Shape = struct {
             }
             shape = current.parent;
         }
+        if (self.lookup_root) |root|
+            return LookupTree.get(root, name) orelse .absent;
         return .absent;
     }
 
@@ -725,7 +803,7 @@ pub const Shape = struct {
             const raw = try arena.alignedAlloc(u8, slab_align, total_bytes);
             const owned = raw[name_off .. name_off + name.len];
             @memcpy(owned, name);
-            const lookup_root = try self.nextLookupRoot(owned, slot, deleted);
+            const next_lookup = try self.nextLookupCheckpoint(owned, slot, deleted);
             const child: *Shape = @ptrCast(@alignCast(raw.ptr));
             child.* = .{
                 .parent = self,
@@ -735,7 +813,8 @@ pub const Shape = struct {
                 .count = next_count,
                 .live_count = next_live_count,
                 .depth = self.depth + 1,
-                .lookup_root = lookup_root,
+                .lookup_root = next_lookup.root,
+                .lookup_root_depth = next_lookup.depth,
                 .owner = self.owner,
             };
             const node: *TransitionList.Node = @ptrCast(@alignCast(raw.ptr + node_off));
@@ -757,7 +836,7 @@ pub const Shape = struct {
             const raw = try arena.alignedAlloc(u8, slab_align, total_bytes);
             const owned = raw[name_off .. name_off + name.len];
             @memcpy(owned, name);
-            const lookup_root = try self.nextLookupRoot(owned, slot, deleted);
+            const next_lookup = try self.nextLookupCheckpoint(owned, slot, deleted);
             const child: *Shape = @ptrCast(@alignCast(raw.ptr));
             child.* = .{
                 .parent = self,
@@ -767,7 +846,8 @@ pub const Shape = struct {
                 .count = next_count,
                 .live_count = next_live_count,
                 .depth = self.depth + 1,
-                .lookup_root = lookup_root,
+                .lookup_root = next_lookup.root,
+                .lookup_root_depth = next_lookup.depth,
                 .owner = self.owner,
             };
             const head: *TransitionList.Head = @ptrCast(@alignCast(raw.ptr + head_off));
@@ -861,47 +941,75 @@ pub const Shape = struct {
         return if (shape.deleted) .{ .deleted = shape.slot } else .{ .present = shape.slot };
     }
 
-    fn nextLookupRoot(
+    const LookupCheckpoint = struct {
+        root: ?*const LookupTree.Node,
+        depth: u32,
+    };
+
+    fn nextLookupCheckpoint(
         self: *Shape,
         owned_name: []const u8,
         slot: u32,
         deleted: bool,
-    ) std.mem.Allocator.Error!?*const LookupTree.Node {
+    ) std.mem.Allocator.Error!LookupCheckpoint {
         const child_depth = self.depth + 1;
-        if (child_depth < lookup_index_threshold) return null;
-        const next_state: LookupState = if (deleted) .{ .deleted = slot } else .{ .present = slot };
-        if (child_depth > lookup_index_threshold)
-            return try LookupTree.put(self.owner.arena, self.lookup_root.?, owned_name, next_state);
+        if (child_depth < lookup_index_threshold) return .{ .root = null, .depth = 0 };
+        const stride = lookupStrideForDepth(child_depth);
+        const pending = child_depth - self.lookup_root_depth;
+        if ((child_depth % stride) != 0 and pending < max_lookup_stride) {
+            return .{ .root = self.lookup_root, .depth = self.lookup_root_depth };
+        }
 
-        var operations: [lookup_index_threshold - 1]*Shape = undefined;
+        // Collect the newest operations since `self.lookup_root_depth`
+        // (at most `max_lookup_stride`), deduplicate keeping the newest state
+        // per key, sort by byte order, and batch-merge in one AVL pass.
+        var entries: [max_lookup_stride]LookupTree.BatchEntry = undefined;
         var count: usize = 0;
+        const next_state: LookupState = if (deleted) .{ .deleted = slot } else .{ .present = slot };
+        entries[count] = .{ .key = owned_name, .value = next_state };
+        count += 1;
+
         var cursor: ?*Shape = self;
         while (cursor) |operation| : (cursor = operation.parent) {
-            if (operation.name == null) break;
-            operations[count] = operation;
-            count += 1;
+            if (operation.depth <= self.lookup_root_depth) break;
+            const op_name = operation.name orelse break;
+            // Newest-first walk: skip any older operation for a key we already captured.
+            var dup = false;
+            for (entries[0..count]) |existing| {
+                if (std.mem.eql(u8, existing.key, op_name)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                entries[count] = .{ .key = op_name, .value = stateForOperation(operation) };
+                count += 1;
+            }
         }
-        std.debug.assert(count == lookup_index_threshold - 1);
 
-        var root: ?*const LookupTree.Node = null;
-        while (count > 0) {
-            count -= 1;
-            const operation = operations[count];
-            root = try LookupTree.put(self.owner.arena, root, operation.name.?, stateForOperation(operation));
-        }
-        return try LookupTree.put(self.owner.arena, root, owned_name, next_state);
+        const batch = entries[0..count];
+        std.mem.sortUnstable(LookupTree.BatchEntry, batch, {}, struct {
+            fn lessThan(_: void, a: LookupTree.BatchEntry, b: LookupTree.BatchEntry) bool {
+                return std.mem.order(u8, a.key, b.key) == .lt;
+            }
+        }.lessThan);
+
+        const merged = try LookupTree.putSorted(self.owner.arena, self.lookup_root, batch);
+        return .{ .root = merged, .depth = child_depth };
     }
 
     pub fn lookupComparisonCountForTesting(self: *const Shape, name: []const u8) usize {
-        if (self.lookup_root) |root| return LookupTree.getComparisonCount(root, name);
         var comparisons: usize = 0;
+        const stop_depth = self.lookup_root_depth;
         var cursor: ?*const Shape = self;
         while (cursor) |operation| : (cursor = operation.parent) {
+            if (operation.depth <= stop_depth) break;
             if (operation.name) |candidate| {
                 comparisons += 1;
-                if (std.mem.eql(u8, candidate, name)) break;
+                if (std.mem.eql(u8, candidate, name)) return comparisons;
             }
         }
+        if (self.lookup_root) |root| return comparisons + LookupTree.getComparisonCount(root, name);
         return comparisons;
     }
 
