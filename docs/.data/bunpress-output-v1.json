@@ -171,7 +171,7 @@
     {
       "path": "platforms/index.html",
       "bytes": 217541,
-      "sha256": "519686abac1842ab19b73f96ec0e78e93aaf44bab63deef9e623e322c329ba17"
+      "sha256": "c580c58ef98dd49dbba39b4229ce0d7ea548a1c1e95246d03a34e5a815277806"
     },
     {
       "path": "robots.txt",
@@ -181,7 +181,7 @@
     {
       "path": "search-index.json",
       "bytes": 276913,
-      "sha256": "a190f403fdbe6c06dad05454964b83ffd4d78684448bef27aa70c69424475080"
+      "sha256": "598956b3e965356ce9dbaa85c0a46f257f716b9abd54da4964e46cefb2503875"
     },
     {
       "path": "sitemap.xml",
@@ -279,5 +279,5 @@
       "sha256": "51a1b101a171cb21eb88f49b2b3a8c2bd032da92bcec26589423924de7f8785a"
     }
   ],
-  "tree_sha256": "a629e9afb96b946d3da93d63e490f40f4af9f5c8f175c2f7e71ba2b8c41b6f59"
+  "tree_sha256": "932668cb144745c895ce96e14c362da657d7f0a8cb2709637df9cbcbb8680ae3"
 }

@@ -20,7 +20,7 @@
       "observable_steps_debugger": "The shortcut stays inside one already-counted get_prop or set_prop dispatch; property quick kernels are disabled while statement debugging is active.",
       "source_anchors": [
         {"path": "src/bytecode.zig", "text": "pub const InlineCache = struct {"},
-        {"path": "src/vm.zig", "text": "const ic = &chunk.ics[ip - 1];"},
+        {"path": "src/vm.zig", "text": "if (chunk.icAt(ip - 1)) |ic| {"},
         {"path": "src/vm.zig", "text": "fn nativeInheritedPropertyCacheValue("},
         {"path": "src/vm.zig", "text": "inline fn quickCachedPrototypeChain("},
         {"path": "src/bytecode.zig", "text": "pub const InheritedChain = struct {"}
@@ -71,7 +71,7 @@
       "observable_steps_debugger": "The cached transition implements the same single init_prop bytecode and method home-object setup remains outside the shortcut.",
       "source_anchors": [
         {"path": "src/bytecode.zig", "text": "pub inline fn lookupLiteralTransitionMode("},
-        {"path": "src/vm.zig", "text": "if (cache.lookupLiteralTransitionMode(base_shape, parallel_sync)) |transition| {"}
+        {"path": "src/vm.zig", "text": "if (cache) |ic| if (ic.lookupLiteralTransitionMode(base_shape, parallel_sync)) |transition| {"}
       ],
       "test_anchors": [
         {"path": "src/vm.zig", "text": "test \"vm: fixed-name object literals cache shape transitions across realms\""}
