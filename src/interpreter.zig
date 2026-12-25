@@ -26665,7 +26665,7 @@ fn promiseConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
 /// subclass instance. The fast path (intrinsic species) skips the capability.
 fn promiseThenImpl(self: *Interpreter, this: Value, on_f: Value, on_r: Value) value.HostError!Value {
     const p = promise.promiseOf(this) orelse return self.throwError("TypeError", "|this| is not a Promise");
-    const default_ctor = self.env.get("Promise") orelse Value.undef();
+    const default_ctor = self.env.get("\x00Promise") orelse self.env.get("Promise") orelse Value.undef();
     const c = try self.speciesConstructor(this, default_ctor, Interpreter.bad_species_this);
     // Intrinsic Promise → cheap native capability; a subclass/custom → its own.
     if (c.isObject() and default_ctor.isObject() and c.asObj() == default_ctor.asObj())
@@ -26747,7 +26747,7 @@ fn promiseFinallyFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
     // `finally` requires an Object `this` (not necessarily a Promise) and ends in
     // `Invoke(this, "then", …)`, so it composes over any thenable.
     if (!this.isObject()) return self.throwError("TypeError", "|this| is not an object");
-    const default_ctor = self.env.get("Promise") orelse Value.undef();
+    const default_ctor = self.env.get("\x00Promise") orelse self.env.get("Promise") orelse Value.undef();
     const c = try self.speciesConstructor(this, default_ctor, Interpreter.bad_species_this);
     const cb = if (args.len > 0) args[0] else Value.undef();
     // A non-callable `onFinally` is used directly for both reactions (spec).
@@ -26797,7 +26797,7 @@ fn promiseResolveForConstructor(self: *Interpreter, c: Value, v: Value) EvalErro
 /// native promise fulfilled with `v` (adopting a thenable).
 pub fn promiseResolveValue(self: *Interpreter, v: Value) EvalError!Value {
     if (promise.promiseOf(v) != null) {
-        if (self.env.get("Promise")) |pc| if (pc.isObject()) {
+        if (self.env.get("\x00Promise") orelse self.env.get("Promise")) |pc| if (pc.isObject()) {
             const ctor = try self.getProperty(v, "constructor");
             if (ctor.isObject() and ctor.asObj() == pc.asObj()) return v;
         };
@@ -27520,16 +27520,39 @@ fn promiseWithResolversFn(ctx: *anyopaque, this: Value, args: []const Value) val
 /// fresh capability of `this` constructor with its result or thrown reason.
 fn promiseTryFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    const cb_raw = if (args.len > 0) args[0] else Value.undef();
+    const extra_raw = if (args.len > 1) args[1..] else &[_]Value{};
+    // Root callback, arguments, capability, and any thrown reason across
+    // NewPromiseCapability and callback invocation, and clear self.exception
+    // before invoking cap.reject.
+    const roots = try self.pushTempRootSlice(&.{
+        cb_raw,
+        Value.undef(), // cap.promise
+        Value.undef(), // cap.resolve
+        Value.undef(), // cap.reject
+        Value.undef(), // result / reason
+    });
+    defer self.restoreTempRoots(roots);
+    const extra_mark = try self.pushTempRootSlice(extra_raw);
     const cap = try newPromiseCapability(self, this);
-    const cb = if (args.len > 0) args[0] else Value.undef();
-    const extra = if (args.len > 1) args[1..] else &[_]Value{};
-    const result = self.callValue(cb, extra) catch |e| {
+    self.setTempRoot(roots + 1, cap.promise);
+    self.setTempRoot(roots + 2, cap.resolve);
+    self.setTempRoot(roots + 3, cap.reject);
+    const live_extra = if (self.gc != null and extra_raw.len > 0)
+        self.gc_temp_roots.items[extra_mark .. extra_mark + extra_raw.len]
+    else
+        extra_raw;
+    const result = self.callValue(self.tempRoot(roots, cb_raw), live_extra) catch |e| {
         if (e != error.Throw) return e;
-        _ = try self.callValue(cap.reject, &.{self.exception});
-        return cap.promise;
+        const reason = self.exception;
+        self.exception = Value.undef();
+        self.setTempRoot(roots + 4, reason);
+        _ = try self.callValue(self.tempRoot(roots + 3, cap.reject), &.{self.tempRoot(roots + 4, reason)});
+        return self.tempRoot(roots + 1, cap.promise);
     };
-    _ = try self.callValue(cap.resolve, &.{result});
-    return cap.promise;
+    self.setTempRoot(roots + 4, result);
+    _ = try self.callValue(self.tempRoot(roots + 2, cap.resolve), &.{self.tempRoot(roots + 4, result)});
+    return self.tempRoot(roots + 1, cap.promise);
 }
 
 fn newPromiseCapability(self: *Interpreter, c: Value) EvalError!Capability {
@@ -27605,13 +27628,48 @@ fn makeCombineElemFn(
 }
 
 fn setupCombinator(self: *Interpreter, this: Value, iterable: Value, kind: @TypeOf(@as(promise.Combine, undefined).kind)) value.HostError!Value {
+    // Root receiver, iterable, capability, promise_resolve, values array, and
+    // per-element temporaries across all user getters, iterator steps, and calls.
+    // Slots: [0]=this, [1]=iterable, [2]=cap.promise, [3]=cap.resolve,
+    // [4]=cap.reject, [5]=promise_resolve, [6]=values, [7]=el, [8]=next,
+    // [9]=fulfill_element, [10]=reject_element.
+    const comb_roots = try self.pushTempRootSlice(&.{
+        this,
+        iterable,
+        Value.undef(),
+        Value.undef(),
+        Value.undef(),
+        Value.undef(),
+        Value.undef(),
+        Value.undef(),
+        Value.undef(),
+        Value.undef(),
+        Value.undef(),
+    });
+    defer self.restoreTempRoots(comb_roots);
+
     // NewPromiseCapability(C): C (the `this` value) must be a constructor. This
     // throws synchronously (it is before the IfAbruptRejectPromise region).
-    const cap = try newPromiseCapability(self, this);
+    const cap0 = try newPromiseCapability(self, self.tempRoot(comb_roots, this));
+    self.setTempRoot(comb_roots + 2, cap0.promise);
+    self.setTempRoot(comb_roots + 3, cap0.resolve);
+    self.setTempRoot(comb_roots + 4, cap0.reject);
+    const liveCap = struct {
+        fn get(interp: *Interpreter, mark: usize, fallback: Capability) Capability {
+            return .{
+                .promise = interp.tempRoot(mark + 2, fallback.promise),
+                .resolve = interp.tempRoot(mark + 3, fallback.resolve),
+                .reject = interp.tempRoot(mark + 4, fallback.reject),
+            };
+        }
+    }.get;
     // GetPromiseResolve + GetIterator are abrupt-rejected: a failure rejects the
     // returned promise (IfAbruptRejectPromise) rather than throwing out of the call.
-    const promise_resolve = getPromiseResolve(self, this) catch |err| return rejectAbrupt(self, cap, err);
-    const record = self.getIteratorRecord(iterable) catch |err| return rejectAbrupt(self, cap, err);
+    const promise_resolve0 = getPromiseResolve(self, self.tempRoot(comb_roots, this)) catch |err|
+        return rejectAbrupt(self, liveCap(self, comb_roots, cap0), err);
+    self.setTempRoot(comb_roots + 5, promise_resolve0);
+    const record = self.getIteratorRecord(self.tempRoot(comb_roots + 1, iterable)) catch |err|
+        return rejectAbrupt(self, liveCap(self, comb_roots, cap0), err);
     const iter = record.iterator;
     const iter_root = try self.pushTempRoot(iter);
     defer self.restoreTempRoots(iter_root);
@@ -27621,15 +27679,17 @@ fn setupCombinator(self: *Interpreter, this: Value, iterable: Value, kind: @Type
 
     const managed = gc_mod.allocationsAreManaged();
     const payload_alloc = if (managed) gc_mod.temporaryAllocator(self.arena) else self.arena;
-    const values = (try self.newArray()).asObj();
+    const values0 = try self.newArray();
+    self.setTempRoot(comb_roots + 6, values0);
     const combine = try payload_alloc.create(promise.Combine);
     // `remaining` starts at 1 for the loop itself, so a synchronously-settling
     // input can't fire the final settle before the iteration completes; it is
     // decremented once the iterator is exhausted (PerformPromiseAll pattern).
+    const cap_init = liveCap(self, comb_roots, cap0);
     combine.* = .{
-        .resolve = cap.resolve,
-        .reject = cap.reject,
-        .values = values,
+        .resolve = cap_init.resolve,
+        .reject = cap_init.reject,
+        .values = self.tempRoot(comb_roots + 6, values0).asObj(),
         .remaining = 1,
         .kind = kind,
         .refs = .init(1),
@@ -27643,35 +27703,56 @@ fn setupCombinator(self: *Interpreter, this: Value, iterable: Value, kind: @Type
         const step = self.iterStepM(
             self.tempRoot(iter_root, iter),
             self.tempRoot(next_root, next_method),
-        ) catch |err| return rejectAbrupt(self, cap, err);
+        ) catch |err| return rejectAbrupt(self, liveCap(self, comb_roots, cap0), err);
         if (step.done) break;
-        const el = step.value;
-        try values.appendElement(self.arena, Value.undef());
+        self.setTempRoot(comb_roots + 7, step.value);
+        const live_values = self.tempRoot(comb_roots + 6, values0).asObj();
+        combine.values = live_values;
+        try live_values.appendElement(self.arena, Value.undef());
         combineAddPending(combine);
         // `nextPromise = Call(promiseResolve, C, «el»)` — an abrupt completion
         // here closes the (still-open) iterator before rejecting.
-        const next = self.callValueWithThis(promise_resolve, &.{el}, this) catch |err| return closeAndReject(self, cap, self.tempRoot(iter_root, iter), err);
+        const next0 = self.callValueWithThis(
+            self.tempRoot(comb_roots + 5, promise_resolve0),
+            &.{self.tempRoot(comb_roots + 7, step.value)},
+            self.tempRoot(comb_roots, this),
+        ) catch |err| return closeAndReject(self, liveCap(self, comb_roots, cap0), self.tempRoot(iter_root, iter), err);
+        self.setTempRoot(comb_roots + 8, next0);
         // One [[AlreadyCalled]] record shared by this element's resolve & reject
         // functions — the element settles at most once.
         const already = try payload_alloc.create(promise.AlreadyCalled);
         already.* = .{ .called = false, .refs = .init(1), .gc_owned = managed };
         defer already.release(payload_alloc);
+        const cap_now = liveCap(self, comb_roots, cap0);
+        combine.resolve = cap_now.resolve;
+        combine.reject = cap_now.reject;
+        combine.values = self.tempRoot(comb_roots + 6, values0).asObj();
         const fulfill_element = if (kind == .any)
-            cap.resolve
+            cap_now.resolve
         else
             Value.obj(try makeCombineElemFn(self, payload_alloc, managed, combine, index, false, already));
+        self.setTempRoot(comb_roots + 9, fulfill_element);
         const reject_element = if (kind == .all)
-            cap.reject
+            self.tempRoot(comb_roots + 4, cap0.reject)
         else
             Value.obj(try makeCombineElemFn(self, payload_alloc, managed, combine, index, true, already));
+        self.setTempRoot(comb_roots + 10, reject_element);
         // Invoke(nextPromise, "then", «resolveElement, rejectElement»): for a
         // native promise this is the native `then`; for a thenable it runs its
         // own `then` (which may settle synchronously).
-        _ = self.callMethod(next, "then", &.{ fulfill_element, reject_element }) catch |err| return closeAndReject(self, cap, self.tempRoot(iter_root, iter), err);
+        _ = self.callMethod(
+            self.tempRoot(comb_roots + 8, next0),
+            "then",
+            &.{ self.tempRoot(comb_roots + 9, fulfill_element), self.tempRoot(comb_roots + 10, reject_element) },
+        ) catch |err| return closeAndReject(self, liveCap(self, comb_roots, cap0), self.tempRoot(iter_root, iter), err);
         index += 1;
     }
+    const cap_final = liveCap(self, comb_roots, cap0);
+    combine.resolve = cap_final.resolve;
+    combine.reject = cap_final.reject;
+    combine.values = self.tempRoot(comb_roots + 6, values0).asObj();
     if (combineDropPending(combine)) try combineSettle(self, combine);
-    return cap.promise;
+    return self.tempRoot(comb_roots + 2, cap0.promise);
 }
 
 fn addCombineElement(

@@ -11134,6 +11134,7 @@ pub const Context = struct {
     const ExportKind = union(enum) {
         local: []const u8, // a binding name in this module's environment
         indirect: struct { module: *Module, name: []const u8 }, // re-export
+        namespace: *Module, // `export * as ns from "m"`
     };
 
     fn isSourceImport(entry: ast.ImportEntry) bool {
@@ -11426,6 +11427,21 @@ pub const Context = struct {
         try cache.put(self.arena(), self.root_shape, key, module);
     }
 
+    fn removeModuleCache(
+        self: *Context,
+        cache: *ModuleCache,
+        key: []const u8,
+    ) void {
+        if (cache == &self.module_registry) self.realmLock();
+        defer if (cache == &self.module_registry) self.realmUnlock();
+        _ = cache.remove(key);
+    }
+
+    fn depKey(self: *Context, specifier: []const u8, module_type: []const u8) std.mem.Allocator.Error![]const u8 {
+        if (module_type.len == 0) return specifier;
+        return std.fmt.allocPrint(self.arena(), "{s}\x00type:{s}", .{ specifier, module_type });
+    }
+
     /// Recursively load and parse a module and its dependencies into `cache`
     /// (keyed by canonical path), collecting each module's imports and exports.
     fn loadModule(self: *Context, path: []const u8, source: []const u8, host: ModuleHost, cache: *ModuleCache) RunError!*Module {
@@ -11468,6 +11484,9 @@ pub const Context = struct {
             .has_tla = try moduleItemsHaveTopLevelAwait(items, 0),
         };
         try self.putModuleCache(cache, m.path, m);
+        // Remove the module from the cache if any dependency fails to load or
+        // export collection fails, so a later import never observes incomplete `m.deps`.
+        errdefer self.removeModuleCache(cache, m.path);
 
         // Load every dependency and record this module's export map.
         for (items) |item| switch (item.*) {
@@ -11583,7 +11602,8 @@ pub const Context = struct {
     /// `module_type` is the `type` import attribute ("json" → a synthetic JSON
     /// module; "" → an ordinary JS module).
     fn loadDep(self: *Context, m: *Module, specifier: []const u8, module_type: []const u8, host: ModuleHost, cache: *ModuleCache) RunError!*Module {
-        if (m.deps.get(specifier)) |d| return d;
+        const key = try self.depKey(specifier, module_type);
+        if (m.deps.get(key)) |d| return d;
         var dep_path: []const u8 = "";
         const dep_src = host.load(host.ctx, m.path, specifier, &dep_path) orelse
             return self.moduleTypeError("Cannot resolve module specifier");
@@ -11591,7 +11611,7 @@ pub const Context = struct {
             try self.loadSyntheticModule(dep_path, dep_src, module_type, cache)
         else
             try self.loadModule(dep_path, dep_src, host, cache);
-        try m.deps.put(self.arena(), self.root_shape, specifier, dep);
+        try m.deps.put(self.arena(), self.root_shape, key, dep);
         return dep;
     }
 
@@ -11615,6 +11635,9 @@ pub const Context = struct {
         m.* = .{ .path = cache_key, .items = &.{}, .env = env, .syn_source = try a.dupe(u8, source), .syn_type = syn_type };
         try m.exports.put(a, self.root_shape, "default", .{ .local = "*default*" });
         try self.putModuleCache(cache, m.path, m);
+        // Remove the module from the cache if any dependency fails to load or
+        // export collection fails, so a later import never observes incomplete `m.deps`.
+        errdefer self.removeModuleCache(cache, m.path);
         return m;
     }
 
@@ -11648,15 +11671,15 @@ pub const Context = struct {
             if (e.from.len == 0) {
                 try m.exports.put(a, self.root_shape, entry.exported, .{ .local = entry.local });
             } else {
-                const dep = m.deps.get(e.from).?;
+                const dep = m.deps.get(try self.depKey(e.from, e.attr_type)).?;
                 try m.exports.put(a, self.root_shape, entry.exported, .{ .indirect = .{ .module = dep, .name = entry.imported } });
             }
         }
         if (e.star) {
-            const dep = m.deps.get(e.from).?;
+            const dep = m.deps.get(try self.depKey(e.from, e.attr_type)).?;
             if (e.star_as.len > 0) {
-                // `export * as ns from "m"` — a namespace re-export.
-                try m.exports.put(a, self.root_shape, e.star_as, .{ .local = e.star_as });
+                // `export * as ns from "m"` — explicit namespace re-export.
+                try m.exports.put(a, self.root_shape, e.star_as, .{ .namespace = dep });
             } else {
                 try m.star_sources.append(a, dep); // `export * from "m"`
             }
@@ -11709,20 +11732,22 @@ pub const Context = struct {
         return error.Throw;
     }
 
+    const ResolvedExport = struct {
+        env: *interp.Environment,
+        name: []const u8,
+        namespace_target: ?*Module = null,
+    };
+
     const ExportResolution = union(enum) {
         not_found,
-        found: interp.Environment.Alias,
+        found: ResolvedExport,
         ambiguous,
     };
 
-    fn sameExportResolution(self: *Context, a: interp.Environment.Alias, b: interp.Environment.Alias) bool {
-        if (a.env == b.env and std.mem.eql(u8, a.name, b.name)) return true;
-        const left = a.env.get(a.name) orelse return false;
-        const right = b.env.get(b.name) orelse return false;
-        if (!left.isObject() or !right.isObject()) return false;
-        const lo = left.asObj();
-        if (lo == self.tdz_marker) return false;
-        return lo == right.asObj();
+    fn sameExportResolution(a: ResolvedExport, b: ResolvedExport) bool {
+        if (a.namespace_target != null or b.namespace_target != null)
+            return a.namespace_target == b.namespace_target;
+        return a.env == b.env and std.mem.eql(u8, a.name, b.name);
     }
 
     /// Resolve an export `name` of `module`, chasing re-exports and `export *`
@@ -11754,9 +11779,10 @@ pub const Context = struct {
         if (module.exports.get(name)) |kind| switch (kind) {
             .local => |local| {
                 if (module.env.aliases.get(module.env.bindingHashContext(), local)) |alias|
-                    return .{ .found = alias };
+                    return .{ .found = .{ .env = alias.env, .name = alias.name } };
                 return .{ .found = .{ .env = module.env, .name = local } };
             },
+            .namespace => |target| return .{ .found = .{ .env = module.env, .name = name, .namespace_target = target } },
             .indirect => |ind| {
                 if (std.mem.eql(u8, ind.name, "*namespace*")) return .not_found; // namespace handled separately
                 return self.resolveExportSet(ind.module, ind.name, set);
@@ -11765,14 +11791,14 @@ pub const Context = struct {
         // ECMA-262 16.2.1.6.3 step 10: `export *` never re-exports `"default"`.
         if (std.mem.eql(u8, name, "default")) return .not_found;
         // `export *` sources: a name not directly exported may come from one.
-        var star_resolution: ?interp.Environment.Alias = null;
+        var star_resolution: ?ResolvedExport = null;
         for (module.star_sources.items) |src| {
             switch (self.resolveExportSet(src, name, set)) {
                 .not_found => {},
                 .ambiguous => return .ambiguous,
                 .found => |r| {
                     if (star_resolution) |existing| {
-                        if (!self.sameExportResolution(existing, r)) return .ambiguous;
+                        if (!sameExportResolution(existing, r)) return .ambiguous;
                     } else {
                         star_resolution = r;
                     }
@@ -11810,7 +11836,7 @@ pub const Context = struct {
 
         var eit = m.exports.iterator();
         while (eit.next()) |entry| switch (entry.value_ptr.*) {
-            .local => {},
+            .local, .namespace => {},
             .indirect => |ind| {
                 if (std.mem.eql(u8, ind.name, "*namespace*")) continue;
                 switch (self.resolveExport(ind.module, ind.name, 0)) {
@@ -11822,7 +11848,7 @@ pub const Context = struct {
 
         for (m.items) |item| switch (item.*) {
             .import_decl => |imp| {
-                const dep = if (m.deps.get(imp.specifier)) |d| d else null;
+                const dep = if (m.deps.get(try self.depKey(imp.specifier, imp.attr_type))) |d| d else null;
                 for (imp.entries) |entry| {
                     if (isSourceImport(entry)) {
                         try m.env.putConst(entry.local, Value.obj(try self.newModuleSourceObject()));
@@ -11840,7 +11866,7 @@ pub const Context = struct {
             .export_decl => |e| {
                 // `export * as ns from "m"` needs a namespace object for `m`.
                 if (e.star and e.star_as.len > 0) {
-                    const dep = m.deps.get(e.from).?;
+                    const dep = m.deps.get(try self.depKey(e.from, e.attr_type)).?;
                     try m.env.put(e.star_as, Value.obj(try self.namespaceObject(dep)));
                 }
             },
@@ -12004,12 +12030,12 @@ pub const Context = struct {
                 // async dependencies still start eagerly so top-level-await work
                 // completes before the deferred namespace is exposed.
                 if ((!source_only or !isHostModuleSourceSpecifier(imp.specifier)) and !imp.deferred) {
-                    try self.evalModule(machine, m.deps.get(imp.specifier).?);
+                    try self.evalModule(machine, m.deps.get(try self.depKey(imp.specifier, imp.attr_type)).?);
                 } else if (imp.deferred) {
-                    try self.evalDeferredAsyncDependencies(machine, m.deps.get(imp.specifier).?);
+                    try self.evalDeferredAsyncDependencies(machine, m.deps.get(try self.depKey(imp.specifier, imp.attr_type)).?);
                 }
             },
-            .export_decl => |e| if (e.from.len > 0) try self.evalModule(machine, m.deps.get(e.from).?),
+            .export_decl => |e| if (e.from.len > 0) try self.evalModule(machine, m.deps.get(try self.depKey(e.from, e.attr_type)).?),
             else => {},
         };
         if (self.module_dependency_depth == 1) try self.drainDeferredAsyncWork(machine);
@@ -12021,10 +12047,10 @@ pub const Context = struct {
                 if (imp.deferred) continue;
                 const source_only = imp.entries.len == 1 and isSourceImport(imp.entries[0]);
                 if (source_only and isHostModuleSourceSpecifier(imp.specifier)) continue;
-                if (!try self.waitModuleDependency(machine, m, m.deps.get(imp.specifier).?)) return false;
+                if (!try self.waitModuleDependency(machine, m, m.deps.get(try self.depKey(imp.specifier, imp.attr_type)).?)) return false;
             },
             .export_decl => |e| if (e.from.len > 0) {
-                if (!try self.waitModuleDependency(machine, m, m.deps.get(e.from).?)) return false;
+                if (!try self.waitModuleDependency(machine, m, m.deps.get(try self.depKey(e.from, e.attr_type)).?)) return false;
             },
             else => {},
         };
@@ -12280,10 +12306,10 @@ pub const Context = struct {
         for (module.items) |item| switch (item.*) {
             .import_decl => |imp| {
                 if (imp.entries.len == 1 and isSourceImport(imp.entries[0])) continue;
-                try self.gatherDeferredAsyncDependencies(module.deps.get(imp.specifier).?, seen, out);
+                try self.gatherDeferredAsyncDependencies(module.deps.get(try self.depKey(imp.specifier, imp.attr_type)).?, seen, out);
             },
             .export_decl => |e| if (e.from.len > 0) {
-                try self.gatherDeferredAsyncDependencies(module.deps.get(e.from).?, seen, out);
+                try self.gatherDeferredAsyncDependencies(module.deps.get(try self.depKey(e.from, e.attr_type)).?, seen, out);
             },
             else => {},
         };
@@ -12327,12 +12353,12 @@ pub const Context = struct {
             .import_decl => |imp| {
                 if (imp.deferred) continue;
                 if (imp.entries.len == 1 and isSourceImport(imp.entries[0])) continue;
-                const dep = module.deps.get(imp.specifier).?;
+                const dep = module.deps.get(try self.depKey(imp.specifier, imp.attr_type)).?;
                 if (dep.eval_started and !dep.evaluated) return true;
                 if (try self.moduleHasPendingStartedDependencyInner(dep, seen)) return true;
             },
             .export_decl => |e| if (e.from.len > 0) {
-                const dep = module.deps.get(e.from).?;
+                const dep = module.deps.get(try self.depKey(e.from, e.attr_type)).?;
                 if (dep.eval_started and !dep.evaluated) return true;
                 if (try self.moduleHasPendingStartedDependencyInner(dep, seen)) return true;
             },
@@ -12507,10 +12533,12 @@ pub const Context = struct {
         else
             self.loadModule(dep_path, src, host, cache) catch |err| return self.surfaceFail(machine, err);
         self.linkModule(dep) catch |err| return self.surfaceFail(machine, err);
-        // `import.defer(x)`: resolve the promise with the deferred namespace
-        // without evaluating — evaluation is triggered lazily on first access.
+        // `import.defer(x)`: start and settle transitive async dependencies
+        // before fulfilling with the deferred namespace so immediate reads do
+        // not fail with "already evaluating".
         if (std.mem.eql(u8, phase, "defer")) {
             self.evalDeferredAsyncDependencies(machine, dep) catch |err| return self.surfaceFail(machine, err);
+            self.drainDeferredAsyncWork(machine) catch |err| return self.surfaceFail(machine, err);
             const dns = self.deferredNamespaceObject(dep) catch |err| return self.surfaceFail(machine, err);
             out.* = Value.obj(dns);
             return .success;
@@ -12578,6 +12606,7 @@ pub const Context = struct {
         var names: std.ArrayListUnmanaged([]const u8) = .empty;
         var envs: std.ArrayListUnmanaged(*interp.Environment) = .empty;
         var locals: std.ArrayListUnmanaged([]const u8) = .empty;
+        var ns_targets: std.ArrayListUnmanaged(?*Module) = .empty;
         var ambiguous: std.ArrayListUnmanaged([]const u8) = .empty;
         const add = struct {
             fn contains(list: []const []const u8, name: []const u8) bool {
@@ -12585,53 +12614,70 @@ pub const Context = struct {
                 return false;
             }
 
-            fn sameObjectBinding(env: *interp.Environment, local: []const u8, res: interp.Environment.Alias) bool {
-                const left = env.get(local) orelse return false;
-                const right = res.env.get(res.name) orelse return false;
-                return left.isObject() and right.isObject() and left.asObj() == right.asObj();
-            }
-
             fn f(
                 aa: std.mem.Allocator,
                 nm: *std.ArrayListUnmanaged([]const u8),
                 ev: *std.ArrayListUnmanaged(*interp.Environment),
                 lo: *std.ArrayListUnmanaged([]const u8),
+                nt: *std.ArrayListUnmanaged(?*Module),
                 amb: *std.ArrayListUnmanaged([]const u8),
                 name: []const u8,
-                res: interp.Environment.Alias,
+                res: ResolvedExport,
             ) !void {
                 if (contains(amb.items, name)) return;
                 for (nm.items, 0..) |existing, i| {
                     if (!std.mem.eql(u8, existing, name)) continue;
-                    if ((ev.items[i] == res.env and std.mem.eql(u8, lo.items[i], res.name)) or
-                        sameObjectBinding(ev.items[i], lo.items[i], res))
-                        return;
+                    const existing_res: ResolvedExport = .{
+                        .env = ev.items[i],
+                        .name = lo.items[i],
+                        .namespace_target = nt.items[i],
+                    };
+                    if (sameExportResolution(existing_res, res)) return;
                     try amb.append(aa, name);
                     return;
                 }
                 try nm.append(aa, name);
                 try ev.append(aa, res.env);
                 try lo.append(aa, res.name);
+                try nt.append(aa, res.namespace_target);
             }
         }.f;
         var it = module.exports.iterator();
         while (it.next()) |e| {
             switch (self.resolveExport(module, e.key_ptr.*, 0)) {
-                .found => |res| try add(a, &names, &envs, &locals, &ambiguous, e.key_ptr.*, res),
+                .found => |res| try add(a, &names, &envs, &locals, &ns_targets, &ambiguous, e.key_ptr.*, res),
                 .not_found, .ambiguous => {},
             }
         }
-        for (module.star_sources.items) |src| {
+        // ECMA-262 16.2.1.6.2 GetExportedNames: walk `export *` sources
+        // transitively with a visited set, excluding `"default"`.
+        var star_queue: std.ArrayListUnmanaged(*Module) = .empty;
+        var star_seen: std.ArrayListUnmanaged(*Module) = .empty;
+        try star_seen.append(a, module);
+        for (module.star_sources.items) |src| try star_queue.append(a, src);
+        var sq_idx: usize = 0;
+        while (sq_idx < star_queue.items.len) : (sq_idx += 1) {
+            const src = star_queue.items[sq_idx];
+            var seen_src = false;
+            for (star_seen.items) |v| {
+                if (v == src) {
+                    seen_src = true;
+                    break;
+                }
+            }
+            if (seen_src) continue;
+            try star_seen.append(a, src);
             var sit = src.exports.iterator();
             while (sit.next()) |e| {
                 const name = e.key_ptr.*;
                 if (std.mem.eql(u8, name, "default")) continue;
                 if (module.exports.contains(name)) continue;
-                switch (self.resolveExport(src, name, 0)) {
-                    .found => |res| try add(a, &names, &envs, &locals, &ambiguous, name, res),
+                switch (self.resolveExport(module, name, 0)) {
+                    .found => |res| try add(a, &names, &envs, &locals, &ns_targets, &ambiguous, name, res),
                     .not_found, .ambiguous => {},
                 }
             }
+            for (src.star_sources.items) |nested| try star_queue.append(a, nested);
         }
         var write_i: usize = 0;
         for (names.items, 0..) |name, read_i| {

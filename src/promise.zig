@@ -1406,18 +1406,27 @@ pub fn newPromise(self: *Interpreter) EvalError!*Object {
         .gc_owned = gc_mod.allocationsAreManaged(),
         .state_locking = self.lock_promise_state,
     };
+    const p_mark = try self.pushTempPromiseRoot(p);
+    defer self.restoreTempPromiseRoots(p_mark);
     const obj = try gc_mod.allocObj(self.arena);
     promise_profile.recordPromiseWrapperObject();
     obj.* = .{};
-    try obj.setPromiseData(self.arena, @ptrCast(p));
-    gc_mod.barrierCellFrom(p, @ptrCast(obj));
-    p.wrapper = obj;
+    const obj_mark = try self.pushTempRoot(Value.obj(obj));
+    defer self.restoreTempRoots(obj_mark);
+    try self.tempRoot(obj_mark, Value.obj(obj)).asObj().setPromiseData(self.arena, @ptrCast(self.tempPromiseRoot(p_mark, p)));
+    const live_p = self.tempPromiseRoot(p_mark, p);
+    const live_obj = self.tempRoot(obj_mark, Value.obj(obj)).asObj();
+    gc_mod.barrierCellFrom(live_p, @ptrCast(live_obj));
+    live_p.wrapper = live_obj;
     const promise_ctor = self.env.get("\x00Promise") orelse self.env.get("Promise");
     if (promise_ctor) |ctor| {
-        if (ctor.isObject()) obj.proto = try self.protoObject(ctor.asObj());
+        if (ctor.isObject()) {
+            const proto = try self.protoObject(ctor.asObj());
+            self.tempRoot(obj_mark, Value.obj(obj)).asObj().setProtoAtomic(proto);
+        }
     }
     promise_profile.recordPromiseCreated();
-    return obj;
+    return self.tempRoot(obj_mark, Value.obj(obj)).asObj();
 }
 
 /// Allocate a fresh already-settled native Promise object. This is only valid
@@ -1425,11 +1434,14 @@ pub fn newPromise(self: *Interpreter) EvalError!*Object {
 /// functions or thenable assimilation.
 pub fn newSettledPromise(self: *Interpreter, state: State, v: Value) EvalError!*Object {
     std.debug.assert(state != .pending);
+    const v_mark = try self.pushTempRoot(v);
+    defer self.restoreTempRoots(v_mark);
     const obj = try newPromise(self);
+    const live_v = self.tempRoot(v_mark, v);
     const p: *Promise = @ptrCast(@alignCast(obj.promiseData().?));
     p.state = state;
-    gc_mod.barrierValueFrom(p, v);
-    p.value = v;
+    gc_mod.barrierValueFrom(p, live_v);
+    p.value = live_v;
     return obj;
 }
 
@@ -1437,9 +1449,17 @@ pub fn newSettledPromise(self: *Interpreter, state: State, v: Value) EvalError!*
 /// realm's HostPromiseRejectionTracker observes it. Private ABI constructors
 /// that deliberately suppress tracking keep using `newSettledPromise`.
 pub fn newRejectedPromise(self: *Interpreter, reason: Value) EvalError!*Object {
+    const reason_mark = try self.pushTempRoot(reason);
+    defer self.restoreTempRoots(reason_mark);
     const obj = try newPromise(self);
-    try reject(self, @ptrCast(@alignCast(obj.promiseData().?)), reason);
-    return obj;
+    const obj_mark = try self.pushTempRoot(Value.obj(obj));
+    defer self.restoreTempRoots(obj_mark);
+    try reject(
+        self,
+        @ptrCast(@alignCast(self.tempRoot(obj_mark, Value.obj(obj)).asObj().promiseData().?)),
+        self.tempRoot(reason_mark, reason),
+    );
+    return self.tempRoot(obj_mark, Value.obj(obj)).asObj();
 }
 
 inline fn reactionAllocator(self: *Interpreter) std.mem.Allocator {
@@ -1993,14 +2013,22 @@ pub fn thenRetainingAsyncActivation(
     on_r: Value,
     activation: *anyopaque,
 ) EvalError!Value {
+    const p_mark = try self.pushTempPromiseRoot(p);
+    defer self.restoreTempPromiseRoots(p_mark);
+    const val_mark = try self.pushTempRootSlice(&.{ on_f, on_r, Value.undef() });
+    defer self.restoreTempRoots(val_mark);
     const result = try newPromise(self);
-    const rp: *Promise = @ptrCast(@alignCast(result.promiseData().?));
-    const fh: ?Value = if (on_f.isCallable()) on_f else null;
-    const rh: ?Value = if (on_r.isCallable()) on_r else null;
+    self.setTempRoot(val_mark + 2, Value.obj(result));
+    const live_on_f = self.tempRoot(val_mark, on_f);
+    const live_on_r = self.tempRoot(val_mark + 1, on_r);
+    const live_result = self.tempRoot(val_mark + 2, Value.obj(result)).asObj();
+    const rp: *Promise = @ptrCast(@alignCast(live_result.promiseData().?));
+    const fh: ?Value = if (live_on_f.isCallable()) live_on_f else null;
+    const rh: ?Value = if (live_on_r.isCallable()) live_on_r else null;
     const react_f = Reaction.initPromise(fh, rp).withAsyncActivation(activation);
     const react_r = Reaction.initPromise(rh, rp).withAsyncActivation(activation);
-    try performThenReactions(self, p, react_f, react_r);
-    return Value.obj(result);
+    try performThenReactions(self, self.tempPromiseRoot(p_mark, p), react_f, react_r);
+    return self.tempRoot(val_mark + 2, Value.obj(result));
 }
 
 /// Register host callbacks without creating a dependent Promise. Both handlers
@@ -2190,10 +2218,21 @@ test "Promise compact reactions shade a host argument published after the root s
 }
 
 pub fn then(self: *Interpreter, p: *Promise, on_f: Value, on_r: Value) EvalError!Value {
+    const p_mark = try self.pushTempPromiseRoot(p);
+    defer self.restoreTempPromiseRoots(p_mark);
+    const val_mark = try self.pushTempRootSlice(&.{ on_f, on_r, Value.undef() });
+    defer self.restoreTempRoots(val_mark);
     const result = try newPromise(self);
-    const rp: *Promise = @ptrCast(@alignCast(result.promiseData().?));
-    try performThenResult(self, p, on_f, on_r, rp);
-    return Value.obj(result);
+    self.setTempRoot(val_mark + 2, Value.obj(result));
+    const rp: *Promise = @ptrCast(@alignCast(self.tempRoot(val_mark + 2, Value.obj(result)).asObj().promiseData().?));
+    try performThenResult(
+        self,
+        self.tempPromiseRoot(p_mark, p),
+        self.tempRoot(val_mark, on_f),
+        self.tempRoot(val_mark + 1, on_r),
+        rp,
+    );
+    return self.tempRoot(val_mark + 2, Value.obj(result));
 }
 
 fn performThenReactions(self: *Interpreter, p: *Promise, fulfill: Reaction, reject_handler: Reaction) EvalError!void {

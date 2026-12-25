@@ -776,6 +776,17 @@ pub const EvaluationDriver = struct {
                     try queue.append(self.allocator, parent_idx);
                 }
             }
+            // Propagate rejection to all direct dependents (sync or async) so a
+            // failing synchronous dependency never leaves parents stuck `.ready`.
+            for (self.graph.modules, 0..) |m, idx| {
+                if (self.states[idx] == .rejected or self.states[idx] == .evaluated) continue;
+                for (m.dependencies) |dep_idx| {
+                    if (dep_idx == cur) {
+                        try queue.append(self.allocator, @intCast(idx));
+                        break;
+                    }
+                }
+            }
             // Per ECMA-262 AsyncModuleExecutionRejected, rejecting a module in
             // an async cycle also rejects any uncompleted members of the same SCC.
             const cur_scc = self.graph.modules[cur].scc_id;
@@ -814,6 +825,16 @@ pub fn computeGraphDigest(inputs: []const ModuleInput, root_idx: u32) [32]u8 {
             std.mem.writeInt(u32, &u32_buf, @intCast(req.specifier.len), .little);
             h.update(&u32_buf);
             h.update(req.specifier);
+            std.mem.writeInt(u32, &u32_buf, @intCast(req.attributes.len), .little);
+            h.update(&u32_buf);
+            for (req.attributes) |attr| {
+                std.mem.writeInt(u32, &u32_buf, @intCast(attr.key.len), .little);
+                h.update(&u32_buf);
+                h.update(attr.key);
+                std.mem.writeInt(u32, &u32_buf, @intCast(attr.value.len), .little);
+                h.update(&u32_buf);
+                h.update(attr.value);
+            }
         }
         std.mem.writeInt(u32, &u32_buf, @intCast(inp.import_entries.len), .little);
         h.update(&u32_buf);
