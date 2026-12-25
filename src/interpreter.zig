@@ -36441,11 +36441,12 @@ fn intlSupportedValuesOfFn(ctx: *anyopaque, this: Value, args: []const Value) va
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const key = try self.toStringV(if (args.len > 0) args[0] else Value.undef());
-    const arr = (try self.newArray()).asObj();
+    const out = try newIntlPartsArray(self);
+    defer self.restoreTempRoots(out.root);
     if (std.mem.eql(u8, key, "currency")) {
         for (0..dn_data.en_currencies_long.len) |i|
-            try arr.appendElement(self.arena, try Value.strAlloc(self.arena, dn_data.en_currencies_long.at(i).code));
-        return Value.obj(arr);
+            try out.append(try Value.strAlloc(self.arena, dn_data.en_currencies_long.at(i).code));
+        return out.value();
     }
     // Each list must be sorted ascending by code point and contain no
     // duplicates (the source tables are kept sorted to satisfy this).
@@ -36468,9 +36469,9 @@ fn intlSupportedValuesOfFn(ctx: *anyopaque, this: Value, args: []const Value) va
     const tz = std.mem.eql(u8, key, "timeZone");
     for (items) |s| {
         if (tz and !std.mem.eql(u8, canonicalTimeZoneName(s), s)) continue;
-        try arr.appendElement(self.arena, try Value.strAlloc(self.arena, s));
+        try out.append(try Value.strAlloc(self.arena, s));
     }
-    return Value.obj(arr);
+    return out.value();
 }
 
 // ---- Intl.Locale ----------------------------------------------------
@@ -36674,17 +36675,22 @@ fn intlLocaleConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) va
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Constructor Intl.Locale requires 'new'");
-    const tagv = if (args.len > 0) args[0] else Value.undef();
+    var arg_roots: OperandFrame(3) = .{};
+    arg_roots.enter(self);
+    defer arg_roots.leave(self);
+    arg_roots.slot(0).* = if (args.len > 0) args[0] else Value.undef();
+    arg_roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
+    const tagv = arg_roots.slot(0).*;
     const is_real_obj = tagv.isObject() and !tagv.asObj().is_symbol and !tagv.asObj().is_bigint;
     if (!tagv.isString() and !is_real_obj) return self.throwError("TypeError", "First argument to Intl.Locale must be a string or an object");
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const a = scratch.allocator();
-    const tag_raw = intlLocaleTag(tagv) orelse try self.toStringV(tagv);
+    const tag_raw = intlLocaleTag(tagv) orelse try self.toStringWtf8RootedIn(a, tagv, arg_roots.slot(2));
     var canon = try canonicalizeLocaleTagForIntl(self, a, tag_raw);
 
     // Apply the options bag (ApplyOptionsToTag + per-keyword -u- options).
-    const optsv = if (args.len > 1) args[1] else Value.undef();
+    const optsv = arg_roots.slot(1).*;
     if (!optsv.isUndefined()) {
         const opts_val = Value.obj(try self.toObject(optsv));
         const opts_root = try self.pushTempRoot(opts_val);
@@ -36862,10 +36868,19 @@ fn intlLocaleConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) va
         canon = try canonicalizeLocaleTagForIntl(self, a, buf.items);
     }
 
-    const o = (try self.newObject()).asObj();
-    if (self.new_target.isObject()) o.setProtoAtomic(try self.ctorRealmProto(self.new_target.asObj(), "Locale"));
-    try installIntlLocaleData(self, o, canon);
-    return Value.obj(o);
+    // Resolve subclass prototype (may execute user getters) before allocating
+    // the Locale instance, then root the instance across installIntlLocaleData.
+    const proto: ?*value.Object = if (self.new_target.isObject())
+        try self.ctorRealmProto(self.new_target.asObj(), "Locale")
+    else
+        null;
+    const proto_root = if (proto) |p| try self.pushTempRoot(Value.obj(p)) else null;
+    defer if (proto_root) |pr| self.restoreTempRoots(pr);
+    const instance = try self.newObject();
+    arg_roots.slot(2).* = instance;
+    if (proto) |p| arg_roots.slot(2).*.asObj().setProtoAtomic(self.tempRoot(proto_root.?, Value.obj(p)).asObj());
+    try installIntlLocaleData(self, arg_roots.slot(2).*.asObj(), canon);
+    return arg_roots.slot(2).*;
 }
 
 const LocaleField = enum { base_name, language, script, region, variants, calendar, case_first, collation, hour_cycle, numeric, numbering_system, first_day_of_week };
@@ -36945,14 +36960,17 @@ fn intlLocaleTransformFn(comptime kind: enum { max, min }) value.NativeFn {
             }
             try buf.appendSlice(a, tail);
             const canon = try canonicalizeLocaleTagForIntl(self, a, buf.items);
-            const o = (try self.newObject()).asObj();
+            var out_root: OperandFrame(1) = .{};
+            out_root.enter(self);
+            defer out_root.leave(self);
+            out_root.slot(0).* = try self.newObject();
             // ECMA-402 14.3.3/14.3.4: construct a new %Intl.Locale% instance
             // with %Intl.Locale.prototype% (not `this`'s subclass prototype).
             if (self.env.get("\x00IntlLocaleProto")) |lp| if (lp.isObject()) {
-                o.setProtoAtomic(lp.asObj());
+                out_root.slot(0).*.asObj().setProtoAtomic(lp.asObj());
             };
-            try installIntlLocaleData(self, o, canon);
-            return Value.obj(o);
+            try installIntlLocaleData(self, out_root.slot(0).*.asObj(), canon);
+            return out_root.slot(0).*;
         }
     }.call;
 }
@@ -36965,9 +36983,15 @@ fn intlLocaleListFn(comptime which: enum { calendars, collations, hour_cycles, n
             _ = args;
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             if (!this.isObject()) return self.throwError("TypeError", "Intl.Locale.prototype method on incompatible receiver");
-            const data = this.asObj().intlLocaleData() orelse return self.throwError("TypeError", "Intl.Locale.prototype method on incompatible receiver");
+            if (this.asObj().intlLocaleData() == null) return self.throwError("TypeError", "Intl.Locale.prototype method on incompatible receiver");
+            var this_root: OperandFrame(1) = .{};
+            this_root.enter(self);
+            defer this_root.leave(self);
+            this_root.slot(0).* = this;
+            const out = try newIntlPartsArray(self);
+            defer self.restoreTempRoots(out.root);
+            const data = this_root.slot(0).*.asObj().intlLocaleData().?;
             const tag = data.locale.asStr();
-            const arr = (try self.newArray()).asObj();
             // The region drives calendar/hour-cycle preferences (maximize when the
             // tag has no region).
             var scratch = self.stringScratch();
@@ -36980,29 +37004,36 @@ fn intlLocaleListFn(comptime which: enum { calendars, collations, hour_cycles, n
             switch (which) {
                 .calendars => {
                     if (data.calendar) |range| {
-                        try arr.appendElement(self.arena, try Value.strAlloc(self.arena, range.bytes(tag)));
+                        const s = try scratch.allocator().dupe(u8, range.bytes(tag));
+                        try out.append(try Value.strAlloc(self.arena, s));
                     } else {
                         var list: []const []const u8 = &localeinfo.default_calendars;
                         for (localeinfo.calendars) |c| if (std.ascii.eqlIgnoreCase(c.region, tri.r)) {
                             list = c.cals;
                         };
-                        for (list) |c| try arr.appendElement(self.arena, try Value.strAlloc(self.arena, c));
+                        for (list) |c| try out.append(try Value.strAlloc(self.arena, c));
                     }
                 },
                 .hour_cycles => {
                     var hc: []const u8 = localeinfo.default_hour_cycle;
                     if (data.hour_cycle) |range| {
-                        hc = range.bytes(tag);
+                        hc = try scratch.allocator().dupe(u8, range.bytes(tag));
                     } else for (localeinfo.hour_cycles) |h| if (std.ascii.eqlIgnoreCase(h.region, tri.r)) {
                         hc = h.hc;
                     };
-                    try arr.appendElement(self.arena, try Value.strAlloc(self.arena, hc));
+                    try out.append(try Value.strAlloc(self.arena, hc));
                 },
-                .collations => try arr.appendElement(self.arena, try Value.strAlloc(self.arena, if (data.collation) |range| range.bytes(tag) else "default")),
-                .numbering_systems => try arr.appendElement(self.arena, try Value.strAlloc(self.arena, if (data.numbering_system) |range| range.bytes(tag) else localeDefaultNumberingSystem(tag))),
+                .collations => {
+                    const col = if (data.collation) |range| try scratch.allocator().dupe(u8, range.bytes(tag)) else "default";
+                    try out.append(try Value.strAlloc(self.arena, col));
+                },
+                .numbering_systems => {
+                    const ns = if (data.numbering_system) |range| try scratch.allocator().dupe(u8, range.bytes(tag)) else localeDefaultNumberingSystem(tag);
+                    try out.append(try Value.strAlloc(self.arena, ns));
+                },
                 .time_zones => {}, // requires region-to-zone data
             }
-            return Value.obj(arr);
+            return out.value();
         }
     }.call;
 }
@@ -37012,7 +37043,6 @@ fn intlLocaleTextInfoFn(ctx: *anyopaque, this: Value, args: []const Value) value
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject()) return self.throwError("TypeError", "Intl.Locale.prototype.getTextInfo on incompatible receiver");
     const data = this.asObj().intlLocaleData() orelse return self.throwError("TypeError", "Intl.Locale.prototype.getTextInfo on incompatible receiver");
-    const o = (try self.newObject()).asObj();
     var scratch = self.stringScratch();
     defer scratch.deinit();
     var tri = intlLocaleTriple(data);
@@ -37024,8 +37054,13 @@ fn intlLocaleTextInfoFn(ctx: *anyopaque, this: Value, args: []const Value) value
     for (rtl_scripts) |s| if (std.ascii.eqlIgnoreCase(tri.s, s)) {
         dir = "rtl";
     };
-    try self.setProp(o, "direction", try Value.strAlloc(self.arena, dir));
-    return Value.obj(o);
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = try self.newObject();
+    roots.slot(1).* = try Value.strAlloc(self.arena, dir);
+    try self.setProp(roots.slot(0).*.asObj(), "direction", roots.slot(1).*);
+    return roots.slot(0).*;
 }
 
 fn intlLocaleWeekInfoFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -37034,7 +37069,6 @@ fn intlLocaleWeekInfoFn(ctx: *anyopaque, this: Value, args: []const Value) value
     if (!this.isObject()) return self.throwError("TypeError", "Intl.Locale.prototype.getWeekInfo on incompatible receiver");
     const data = this.asObj().intlLocaleData() orelse return self.throwError("TypeError", "Intl.Locale.prototype.getWeekInfo on incompatible receiver");
     const tag = data.locale.asStr();
-    const o = (try self.newObject()).asObj();
     // Region drives the CLDR week data; maximize when the tag has no region.
     var scratch = self.stringScratch();
     defer scratch.deinit();
@@ -37054,15 +37088,19 @@ fn intlLocaleWeekInfoFn(ctx: *anyopaque, this: Value, args: []const Value) value
             first_day = @floatFromInt(i);
         };
     }
-    try self.setProp(o, "firstDay", Value.num(first_day));
     var weekend_days: []const u8 = weekdata.default_weekend[0..];
     for (weekdata.weekends) |w| if (std.ascii.eqlIgnoreCase(w.region, tri.r)) {
         weekend_days = w.days;
     };
-    const we = (try self.newArray()).asObj();
-    for (weekend_days) |dnum| try we.appendElement(self.arena, Value.num(@floatFromInt(dnum)));
-    try self.setProp(o, "weekend", Value.obj(we));
-    return Value.obj(o);
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = try self.newObject();
+    try self.setProp(roots.slot(0).*.asObj(), "firstDay", Value.num(first_day));
+    roots.slot(1).* = try self.newArray();
+    for (weekend_days) |dnum| try roots.slot(1).*.asObj().appendElement(self.arena, Value.num(@floatFromInt(dnum)));
+    try self.setProp(roots.slot(0).*.asObj(), "weekend", roots.slot(1).*);
+    return roots.slot(0).*;
 }
 
 fn intlLocaleTimeZonesFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -37073,9 +37111,10 @@ fn intlLocaleTimeZonesFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     // Without a region subtag in the language-id, return undefined.
     if (data.region == null) return Value.undef();
     // We lack per-region zone data; report UTC so the result is a non-empty array.
-    const arr = (try self.newArray()).asObj();
-    try arr.appendElement(self.arena, Value.str("UTC"));
-    return Value.obj(arr);
+    const out = try newIntlPartsArray(self);
+    defer self.restoreTempRoots(out.root);
+    try out.append(Value.str("UTC"));
+    return out.value();
 }
 
 fn intlLocaleToStringFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -38239,21 +38278,23 @@ fn durationFormatProcessOptions(self: *Interpreter, scratch_alloc: std.mem.Alloc
         .unit_displays = undefined,
     };
     if (raw.isObject()) {
-        _ = try dtfGetStr(self, raw, "localeMatcher", &.{ "lookup", "best fit" }, "best fit");
-        options.numbering_system = try dtfGetType(self, scratch_alloc, raw, "numberingSystem");
-        options.style = .fromString((try dtfGetStr(self, raw, "style", &.{ "long", "short", "narrow", "digital" }, "short")).?);
+        const raw_root = try self.pushTempRoot(raw);
+        defer self.restoreTempRoots(raw_root);
+        _ = try dtfGetStr(self, self.tempRoot(raw_root, raw), "localeMatcher", &.{ "lookup", "best fit" }, "best fit");
+        options.numbering_system = try dtfGetType(self, scratch_alloc, self.tempRoot(raw_root, raw), "numberingSystem");
+        options.style = .fromString((try dtfGetStr(self, self.tempRoot(raw_root, raw), "style", &.{ "long", "short", "narrow", "digital" }, "short")).?);
         inline for (duration_units, 0..) |unit, index| {
             const is_time = index >= 4 and index <= 6;
             const allowed: []const []const u8 = if (is_time)
                 &.{ "long", "short", "narrow", "numeric", "2-digit" }
             else
                 &.{ "long", "short", "narrow", "numeric" };
-            if (try dtfGetStr(self, raw, unit, allowed, null)) |name|
+            if (try dtfGetStr(self, self.tempRoot(raw_root, raw), unit, allowed, null)) |name|
                 options.explicit_styles[index] = .fromString(name);
-            if (try dtfGetStr(self, raw, unit ++ "Display", &.{ "always", "auto" }, null)) |name|
+            if (try dtfGetStr(self, self.tempRoot(raw_root, raw), unit ++ "Display", &.{ "always", "auto" }, null)) |name|
                 options.explicit_displays[index] = .fromString(name);
         }
-        const fractional = try self.getProperty(raw, "fractionalDigits");
+        const fractional = try self.getProperty(self.tempRoot(raw_root, raw), "fractionalDigits");
         if (!fractional.isUndefined()) {
             const number = @trunc(try self.toNumberV(fractional));
             if (std.math.isNan(number) or number < 0 or number > 9)
@@ -38302,7 +38343,7 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
                             // FallbackSymbol chaining; Collator ignores `this`.
                             const can_chain = comptime (std.mem.eql(u8, service, "NumberFormat") or std.mem.eql(u8, service, "DateTimeFormat"));
                             if (can_chain and this.isObject()) {
-                                var p: ?*value.Object = this.asObj().proto;
+                                var p: ?*value.Object = this.asObj().protoAtomic();
                                 while (p) |pp| : (p = pp.protoAtomic()) if (pp == pv.asObj()) {
                                     chain_root.slot(0).* = this;
                                     break;
@@ -38357,10 +38398,10 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
                 var style: []const u8 = "long";
                 var numeric: []const u8 = "always";
                 if (raw.isObject()) {
-                    _ = try dtfGetStr(self, raw, "localeMatcher", &.{ "lookup", "best fit" }, "best fit");
-                    numbering_system = try dtfGetType(self, rtf_scratch.allocator(), raw, "numberingSystem");
-                    style = (try dtfGetStr(self, raw, "style", &.{ "long", "short", "narrow" }, "long")).?;
-                    numeric = (try dtfGetStr(self, raw, "numeric", &.{ "always", "auto" }, "always")).?;
+                    _ = try dtfGetStr(self, self.tempRoot(raw_root, raw), "localeMatcher", &.{ "lookup", "best fit" }, "best fit");
+                    numbering_system = try dtfGetType(self, rtf_scratch.allocator(), self.tempRoot(raw_root, raw), "numberingSystem");
+                    style = (try dtfGetStr(self, self.tempRoot(raw_root, raw), "style", &.{ "long", "short", "narrow" }, "long")).?;
+                    numeric = (try dtfGetStr(self, self.tempRoot(raw_root, raw), "numeric", &.{ "always", "auto" }, "always")).?;
                 }
                 try installRelativeTimeFormatData(self, self.tempRoot(instance_root, instance).asObj(), resolved, numbering_system, style, numeric);
             } else if (comptime std.mem.eql(u8, service, "ListFormat")) {
@@ -38373,9 +38414,11 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
                 var kind: []const u8 = "conjunction";
                 var style: []const u8 = "long";
                 if (raw.isObject()) {
-                    _ = try dtfGetStr(self, raw, "localeMatcher", &.{ "lookup", "best fit" }, "best fit");
-                    kind = (try dtfGetStr(self, raw, "type", &.{ "conjunction", "disjunction", "unit" }, "conjunction")).?;
-                    style = (try dtfGetStr(self, raw, "style", &.{ "long", "short", "narrow" }, "long")).?;
+                    const raw_root = try self.pushTempRoot(raw);
+                    defer self.restoreTempRoots(raw_root);
+                    _ = try dtfGetStr(self, self.tempRoot(raw_root, raw), "localeMatcher", &.{ "lookup", "best fit" }, "best fit");
+                    kind = (try dtfGetStr(self, self.tempRoot(raw_root, raw), "type", &.{ "conjunction", "disjunction", "unit" }, "conjunction")).?;
+                    style = (try dtfGetStr(self, self.tempRoot(raw_root, raw), "style", &.{ "long", "short", "narrow" }, "long")).?;
                 }
                 try installListFormatData(self, self.tempRoot(instance_root, instance).asObj(), resolved, kind, style);
             } else if (comptime std.mem.eql(u8, service, "DisplayNames")) {
@@ -38753,16 +38796,26 @@ fn dtfOffsetZoneName(allocator: std.mem.Allocator, off_ns: i64) EvalError![]cons
 }
 
 fn dtfTimeZoneName(allocator: std.mem.Allocator, name: []const u8, off_ns: i64, width: []const u8) EvalError![]const u8 {
+    if (eq(width, "shortOffset") or eq(width, "longOffset")) {
+        if (eq(width, "longOffset")) {
+            if (off_ns == 0) return "GMT";
+            const neg = off_ns < 0;
+            var v: u64 = @intCast(if (neg) -off_ns else off_ns);
+            const hh = v / 3_600_000_000_000;
+            v %= 3_600_000_000_000;
+            const mm = v / 60_000_000_000;
+            return std.fmt.allocPrint(allocator, "GMT{s}{d:0>2}:{d:0>2}", .{ if (neg) "-" else "+", hh, mm });
+        }
+        return dtfOffsetZoneName(allocator, off_ns);
+    }
     if (std.mem.eql(u8, name, "UTC")) {
         return if (eq(width, "long") or eq(width, "longGeneric")) "Coordinated Universal Time" else "UTC";
     }
     if (name.len > 0 and (name[0] == '+' or name[0] == '-')) return dtfOffsetZoneName(allocator, off_ns);
-    if (std.mem.eql(u8, name, "Europe/Vienna")) {
+    if (std.mem.eql(u8, name, "Europe/Vienna") or std.mem.eql(u8, name, "Europe/Berlin")) {
         return if (eq(width, "long") or eq(width, "longGeneric")) "Central European Standard Time" else "GMT+1";
     }
-    if (std.mem.eql(u8, name, "Europe/Berlin")) {
-        return if (eq(width, "long") or eq(width, "longGeneric")) "Central European Standard Time" else "GMT+1";
-    }
+    if (off_ns != 0) return dtfOffsetZoneName(allocator, off_ns);
     return if (eq(width, "long") or eq(width, "longGeneric")) "Coordinated Universal Time" else "UTC";
 }
 
@@ -38819,9 +38872,13 @@ fn dtfAppendMonthPart(self: *Interpreter, output: *DtfOutput, cal: []const u8, y
 fn dtfBuildOutput(self: *Interpreter, this: Value, args: []const Value, output: *DtfOutput) value.HostError!void {
     // Construction publishes the complete immutable record before the object is
     // observable. Reject a non-branded direct caller before converting its
-    // attacker-controlled value argument.
-    const data = this.asObj().intlDateTimeFormatData() orelse
+    // attacker-controlled value argument, and keep `this` rooted across toNumberV.
+    if (this.asObj().intlDateTimeFormatData() == null)
         return self.throwError("TypeError", "Intl.DateTimeFormat has no resolved state");
+    var this_root: OperandFrame(1) = .{};
+    this_root.enter(self);
+    defer this_root.leave(self);
+    this_root.slot(0).* = this;
     // The value to format. A Temporal PlainDate/Time/DateTime/YearMonth/MonthDay
     // supplies its ISO fields directly (no TimeClip — its range exceeds Date's);
     // an Instant uses its epoch nanoseconds; everything else is a TimeClip'd time
@@ -38831,6 +38888,7 @@ fn dtfBuildOutput(self: *Interpreter, this: Value, args: []const Value, output: 
     var temporal_tz_name: []const u8 = "UTC";
     var temporal_tz_offset_ns: i64 = 0;
     var civ: Civil = .{ .y = 1970, .m = 1, .d = 1 };
+    var iso_civ: Civil = .{ .y = 1970, .m = 1, .d = 1 };
     var hour24: u8 = 0;
     var minute: u8 = 0;
     var second: u8 = 0;
@@ -38843,7 +38901,8 @@ fn dtfBuildOutput(self: *Interpreter, this: Value, args: []const Value, output: 
         };
         if (direct) {
             const t = t_obj.?;
-            if (t.kind == .zoned_date_time and !data.allow_temporal_zoned_date_time)
+            const init_data = this_root.slot(0).*.asObj().intlDateTimeFormatData().?;
+            if (t.kind == .zoned_date_time and !init_data.allow_temporal_zoned_date_time)
                 return self.throwError("TypeError", "Intl.DateTimeFormat does not support Temporal.ZonedDateTime");
             temporal_kind = t.kind;
             temporal_calendar = t.calendar;
@@ -38853,6 +38912,7 @@ fn dtfBuildOutput(self: *Interpreter, this: Value, args: []const Value, output: 
                 const local_ns = t.epoch_ns + @as(i128, temporal_tz_offset_ns);
                 const days = @divFloor(local_ns, 86_400_000_000_000);
                 const iso = tCivilFromDays(@intCast(days));
+                iso_civ = iso;
                 const cal = calendarDateFromIso(t.calendar, iso.y, iso.m, iso.d);
                 civ = .{ .y = cal.y, .m = cal.m, .d = cal.d };
                 hour24 = @intCast(@divFloor(@mod(local_ns, 86_400_000_000_000), 3_600_000_000_000));
@@ -38860,6 +38920,7 @@ fn dtfBuildOutput(self: *Interpreter, this: Value, args: []const Value, output: 
                 second = @intCast(@divFloor(@mod(local_ns, 60_000_000_000), 1_000_000_000));
                 frac_ms = @intCast(@divFloor(@mod(local_ns, 1_000_000_000), 1_000_000));
             } else if (t.kind == .plain_month_day) {
+                iso_civ = .{ .y = @as(i64, t.year), .m = t.month, .d = t.day };
                 const cal = calendarDateFromIso(t.calendar, t.year, t.month, t.day);
                 civ = .{ .y = cal.y, .m = cal.m, .d = cal.d };
                 hour24 = t.hour;
@@ -38868,6 +38929,7 @@ fn dtfBuildOutput(self: *Interpreter, this: Value, args: []const Value, output: 
                 frac_ms = t.millisecond;
             } else {
                 civ = .{ .y = @as(i64, t.year), .m = t.month, .d = t.day };
+                iso_civ = calendarDateToIso(t.calendar, civ.y, civ.m, civ.d);
                 hour24 = t.hour;
                 minute = t.minute;
                 second = t.second;
@@ -38879,7 +38941,7 @@ fn dtfBuildOutput(self: *Interpreter, this: Value, args: []const Value, output: 
             const raw_ms: f64 = if (is_instant)
                 @as(f64, @floatFromInt(@divFloor(t_obj.?.epoch_ns, 1_000_000)))
             else if (args.len == 0 or args[0].isUndefined())
-                0
+                currentTimeMilliseconds()
             else
                 try self.toNumberV(args[0]);
             // PartitionDateTimePattern applies TimeClip before converting the
@@ -38887,19 +38949,26 @@ fn dtfBuildOutput(self: *Interpreter, this: Value, args: []const Value, output: 
             // would turn values such as -0.9 into the preceding second.
             const ms = Interpreter.dateTimeClip(raw_ms);
             if (std.math.isNan(ms)) return self.throwError("RangeError", "Invalid Date");
+            const live_this = this_root.slot(0).*;
+            const tz_off_ms = dtfTimeZoneOffsetMs(live_this, ms);
+            temporal_tz_name = live_this.asObj().intlDateTimeFormatData().?.time_zone;
+            temporal_tz_offset_ns = tz_off_ms * 1_000_000;
             const day_ms: i64 = 86_400_000;
-            const total_ms: i64 = @intFromFloat(@trunc(ms + @as(f64, @floatFromInt(dtfTimeZoneOffsetMs(this, ms)))));
+            const total_ms: i64 = @intFromFloat(@trunc(ms + @as(f64, @floatFromInt(tz_off_ms))));
             const epoch_days = @divFloor(total_ms, day_ms);
             var tod = @mod(total_ms, day_ms);
             if (tod < 0) tod += day_ms;
             civ = tCivilFromDays(epoch_days);
+            iso_civ = civ;
             hour24 = @intCast(@divFloor(tod, 3_600_000));
             minute = @intCast(@divFloor(@mod(tod, 3_600_000), 60_000));
             second = @intCast(@divFloor(@mod(tod, 60_000), 1000));
             frac_ms = @intCast(@mod(tod, 1000));
         }
     }
-    const wday = isoDayOfWeek(civ.y, civ.m, civ.d) % 7; // 0=Sun..6=Sat
+    const data = this_root.slot(0).*.asObj().intlDateTimeFormatData().?;
+    // Compute weekday from ISO coordinates before any calendar projection.
+    const wday = isoDayOfWeek(iso_civ.y, iso_civ.m, iso_civ.d) % 7; // 0=Sun..6=Sat
 
     // Constructor resolution publishes immutable native state. No user or
     // internal ordinary property lookup occurs on a steady consumer call.
@@ -39163,16 +39232,7 @@ fn dtfBuildOutput(self: *Interpreter, this: Value, args: []const Value, output: 
             try output.push(self, .day_period, ap);
         }
         if (o_tzname.len > 0) {
-            const tzn: []const u8 = if (temporal_kind != null and temporal_kind.? == .zoned_date_time)
-                try dtfTimeZoneName(output.storageAllocator(self), temporal_tz_name, temporal_tz_offset_ns, o_tzname)
-            else if (eq(o_tzname, "long"))
-                "Coordinated Universal Time"
-            else if (eq(o_tzname, "longOffset") or eq(o_tzname, "shortOffset"))
-                "GMT"
-            else if (eq(o_tzname, "longGeneric"))
-                "Coordinated Universal Time"
-            else
-                "UTC"; // "short", "shortGeneric"
+            const tzn: []const u8 = try dtfTimeZoneName(output.storageAllocator(self), temporal_tz_name, temporal_tz_offset_ns, o_tzname);
             if (have_clock or ap.len > 0) try P.lit(self, output, " ");
             try output.push(self, .time_zone_name, tzn);
         }
@@ -39409,16 +39469,22 @@ fn intlDateTimeFormatRangeFn(ctx: *anyopaque, this: Value, args: []const Value) 
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!intlBrandOk(this, "DateTimeFormat")) return self.throwError("TypeError", "Intl.DateTimeFormat.prototype.formatRange on incompatible receiver");
     if (args.len < 2 or args[0].isUndefined() or args[1].isUndefined()) return self.throwError("TypeError", "formatRange requires two defined arguments");
-    const start = try dtfToDateTimeFormattable(self, args[0]);
-    const end = try dtfToDateTimeFormattable(self, args[1]);
-    try dtfRangeCheckKinds(self, start, end);
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = args[0];
+    roots.slot(2).* = args[1];
+    roots.slot(1).* = try dtfToDateTimeFormattable(self, roots.slot(1).*);
+    roots.slot(2).* = try dtfToDateTimeFormattable(self, roots.slot(2).*);
+    try dtfRangeCheckKinds(self, roots.slot(1).*, roots.slot(2).*);
     const out_alloc = gc_mod.temporaryAllocator(self.arena);
-    if (dtfFormattableSame(start, end))
-        return try Value.strOwned(out_alloc, try dtfBuildTextIn(self, out_alloc, this, &.{start}));
+    if (dtfFormattableSame(roots.slot(1).*, roots.slot(2).*))
+        return try Value.strOwned(out_alloc, try dtfBuildTextIn(self, out_alloc, roots.slot(0).*, &.{roots.slot(1).*}));
     var scratch = std.heap.ArenaAllocator.init(self.scratch_allocator orelse out_alloc);
     defer scratch.deinit();
-    const xp = try dtfBuildParts(self, this, &.{start}, scratch.allocator()); // dtfBuildParts TimeClips (RangeError on bad value)
-    const yp = try dtfBuildParts(self, this, &.{end}, scratch.allocator());
+    const xp = try dtfBuildParts(self, roots.slot(0).*, &.{roots.slot(1).*}, scratch.allocator()); // dtfBuildParts TimeClips (RangeError on bad value)
+    const yp = try dtfBuildParts(self, roots.slot(0).*, &.{roots.slot(2).*}, scratch.allocator());
     return try Value.strOwned(out_alloc, try dtfFormatRangePartsTextIn(out_alloc, xp.items(), yp.items()));
 }
 
@@ -39426,13 +39492,19 @@ fn intlDateTimeFormatRangeToPartsFn(ctx: *anyopaque, this: Value, args: []const 
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!intlBrandOk(this, "DateTimeFormat")) return self.throwError("TypeError", "Intl.DateTimeFormat.prototype.formatRangeToParts on incompatible receiver");
     if (args.len < 2 or args[0].isUndefined() or args[1].isUndefined()) return self.throwError("TypeError", "formatRangeToParts requires two defined arguments");
-    const start = try dtfToDateTimeFormattable(self, args[0]);
-    const end = try dtfToDateTimeFormattable(self, args[1]);
-    try dtfRangeCheckKinds(self, start, end);
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = args[0];
+    roots.slot(2).* = args[1];
+    roots.slot(1).* = try dtfToDateTimeFormattable(self, roots.slot(1).*);
+    roots.slot(2).* = try dtfToDateTimeFormattable(self, roots.slot(2).*);
+    try dtfRangeCheckKinds(self, roots.slot(1).*, roots.slot(2).*);
     var scratch = std.heap.ArenaAllocator.init(self.scratch_allocator orelse gc_mod.temporaryAllocator(self.arena));
     defer scratch.deinit();
-    const xp = try dtfBuildParts(self, this, &.{start}, scratch.allocator());
-    const yp = if (dtfFormattableSame(start, end)) xp else try dtfBuildParts(self, this, &.{end}, scratch.allocator());
+    const xp = try dtfBuildParts(self, roots.slot(0).*, &.{roots.slot(1).*}, scratch.allocator());
+    const yp = if (dtfFormattableSame(roots.slot(1).*, roots.slot(2).*)) xp else try dtfBuildParts(self, roots.slot(0).*, &.{roots.slot(2).*}, scratch.allocator());
     const xparts = xp.items();
     const yparts = yp.items();
     const arr = try newIntlPartsArray(self);
@@ -39535,9 +39607,10 @@ fn currencyInfo(code: []const u8) CurrencyInfo {
 /// f64 fractional remainder — which matches the spec, since the value being
 /// formatted is already the nearest f64 to the source decimal.
 fn roundMag(m: f64, neg: bool, mode: []const u8) f64 {
+    if (m >= 4503599627370496.0) return m; // >= 2^52: already exact integer
     const low = @floor(m);
     const frac = m - low;
-    const eps = 1e-12 * @max(@as(f64, 1), @abs(m));
+    const eps: f64 = 1e-12;
     if (frac <= eps) return low;
     const eqs = std.mem.eql;
     const up = blk: {
@@ -40275,18 +40348,36 @@ fn isCombiningMarkStart(s: []const u8, i: usize) ?usize {
     return null;
 }
 
-fn appendLowerAscii(buf: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, b: u8) !void {
-    try buf.append(a, if (b >= 'A' and b <= 'Z') b + 32 else b);
+fn collatorAppendNumericToken(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), digits: []const u8) EvalError!void {
+    var s: usize = 0;
+    while (s + 1 < digits.len and digits[s] == '0') : (s += 1) {}
+    const sig = digits[s..];
+    // Leading '0' (0x30) keeps numbers ordered after ASCII punctuation (<0x30)
+    // and before ASCII letters (>0x39). The 4-byte big-endian significant-digit
+    // length ensures shorter values (e.g. "2") always precede longer ones ("10").
+    const len32: u32 = @intCast(@min(sig.len, std.math.maxInt(u32)));
+    try out.appendSlice(allocator, &.{
+        '0',
+        @intCast((len32 >> 24) & 0xff),
+        @intCast((len32 >> 16) & 0xff),
+        @intCast((len32 >> 8) & 0xff),
+        @intCast(len32 & 0xff),
+    });
+    try out.appendSlice(allocator, sig);
 }
 
-fn collatorTailoredPrimaryKey(allocator: std.mem.Allocator, s: []const u8, opts: CollatorOptions) EvalError!?[]const u8 {
+fn collatorTailoredPrimaryKeyFromFolded(allocator: std.mem.Allocator, folded: []const u8, opts: CollatorOptions) EvalError!?[]const u8 {
     if (opts.collation != .default) return null;
     const profile = cldr_collation.forLocale(opts.locale) orelse return null;
-    const nfd = try unicode_normalize.normalize(allocator, s, .nfd);
-    const folded = try unicode_case.toLower(allocator, nfd);
     var out: std.ArrayListUnmanaged(u8) = .empty;
     var i: usize = 0;
     while (i < folded.len) {
+        if (opts.numeric and std.ascii.isDigit(folded[i])) {
+            const start = i;
+            while (i < folded.len and std.ascii.isDigit(folded[i])) : (i += 1) {}
+            try collatorAppendNumericToken(allocator, &out, folded[start..i]);
+            continue;
+        }
         var weight: ?u16 = null;
         var token_len: usize = 0;
         for (profile.tokens) |token| {
@@ -40324,13 +40415,21 @@ fn collatorTailoredPrimaryKey(allocator: std.mem.Allocator, s: []const u8, opts:
     return try out.toOwnedSlice(allocator);
 }
 
-fn collatorKey(allocator: std.mem.Allocator, s: []const u8, opts: CollatorOptions, comptime keep_accents: bool, comptime keep_case: bool) EvalError![]const u8 {
-    const nfd = try unicode_normalize.normalize(allocator, s, .nfd);
+fn collatorKeyFromNfd(allocator: std.mem.Allocator, src: []const u8, opts: CollatorOptions, comptime keep_accents: bool, comptime keep_case: bool) EvalError![]const u8 {
+    // When `!keep_case`, `src` is already whole-string case-folded NFD so
+    // contextual rules like Greek Final_Sigma are preserved without per-char
+    // allocations or repeated NFD passes.
     var out: std.ArrayListUnmanaged(u8) = .empty;
     var i: usize = 0;
-    while (i < nfd.len) {
-        if (i + 2 <= nfd.len) {
-            const two = nfd[i .. i + 2];
+    while (i < src.len) {
+        if (opts.numeric and std.ascii.isDigit(src[i])) {
+            const start = i;
+            while (i < src.len and std.ascii.isDigit(src[i])) : (i += 1) {}
+            try collatorAppendNumericToken(allocator, &out, src[start..i]);
+            continue;
+        }
+        if (i + 2 <= src.len) {
+            const two = src[i .. i + 2];
             const Acc = struct { s: []const u8, base: u8, upper: bool, mark: []const u8, umlaut: bool = false };
             const accents = [_]Acc{
                 .{ .s = "\xc3\x81", .base = 'a', .upper = true, .mark = "\xcc\x81" }, // Á
@@ -40356,38 +40455,27 @@ fn collatorKey(allocator: std.mem.Allocator, s: []const u8, opts: CollatorOption
             };
             if (matched) continue;
         }
-        if (isCombiningMarkStart(nfd, i)) |n| {
-            if (keep_accents) try out.appendSlice(allocator, nfd[i .. i + n]);
+        if (isCombiningMarkStart(src, i)) |n| {
+            if (keep_accents) try out.appendSlice(allocator, src[i .. i + n]);
             i += n;
             continue;
         }
-        if (opts.ignore_punctuation and nfd[i] < 0x80 and !std.ascii.isAlphanumeric(nfd[i])) {
+        if (opts.ignore_punctuation and src[i] < 0x80 and !std.ascii.isAlphanumeric(src[i])) {
             i += 1;
             continue;
         }
         if (std.mem.eql(u8, parseTriple(opts.locale).l, "de") and
             (opts.usage == .search or opts.collation == .phonebk) and
-            i + 2 < nfd.len and (nfd[i] == 'A' or nfd[i] == 'a' or nfd[i] == 'O' or nfd[i] == 'o' or nfd[i] == 'U' or nfd[i] == 'u') and
-            nfd[i + 1] == 0xcc and nfd[i + 2] == 0x88)
+            i + 2 < src.len and (src[i] == 'A' or src[i] == 'a' or src[i] == 'O' or src[i] == 'o' or src[i] == 'U' or src[i] == 'u') and
+            src[i + 1] == 0xcc and src[i + 2] == 0x88)
         {
-            const base = if (keep_case) nfd[i] else if (nfd[i] >= 'A' and nfd[i] <= 'Z') nfd[i] + 32 else nfd[i];
+            const base = if (keep_case) src[i] else if (src[i] >= 'A' and src[i] <= 'Z') src[i] + 32 else src[i];
             try out.append(allocator, base);
             try out.append(allocator, 'e');
             i += 3;
             continue;
         }
-        if (keep_case) {
-            try out.append(allocator, nfd[i]);
-        } else if (nfd[i] < 0x80) {
-            try appendLowerAscii(&out, allocator, nfd[i]);
-        } else {
-            const seq_len: usize = std.unicode.utf8ByteSequenceLength(nfd[i]) catch 1;
-            const j = i + seq_len;
-            const lowered = try unicode_case.toLower(allocator, nfd[i..@min(j, nfd.len)]);
-            try out.appendSlice(allocator, lowered);
-            i = j;
-            continue;
-        }
+        try out.append(allocator, src[i]);
         i += 1;
     }
     return out.toOwnedSlice(allocator);
@@ -40428,58 +40516,7 @@ fn collatorGermanSearchAeVsAUmlaut(x: []const u8, y: []const u8, opts: CollatorO
     return null;
 }
 
-/// Compare two ASCII digit runs by numeric value: fewer significant digits is
-/// smaller; equal width compares lexicographically. Leading zeros are ignored
-/// (so "007" and "7" are equal in value).
-fn collatorDigitRunCmp(a: []const u8, b: []const u8) i32 {
-    const strip = struct {
-        fn f(s: []const u8) []const u8 {
-            var i: usize = 0;
-            while (i < s.len and s[i] == '0') i += 1;
-            return s[i..];
-        }
-    }.f;
-    const as = strip(a);
-    const bs = strip(b);
-    if (as.len != bs.len) return if (as.len < bs.len) -1 else 1;
-    return switch (std.mem.order(u8, as, bs)) {
-        .lt => -1,
-        .gt => 1,
-        .eq => 0,
-    };
-}
-
-/// Numeric collation: walk both strings, comparing maximal ASCII-digit runs by
-/// value and the intervening non-digit segments with the ordinary collator.
-fn collatorNumericCompare(allocator: std.mem.Allocator, x: []const u8, y: []const u8, opts: CollatorOptions) EvalError!i32 {
-    var plain = opts;
-    plain.numeric = false;
-    var i: usize = 0;
-    var j: usize = 0;
-    while (i < x.len and j < y.len) {
-        if (std.ascii.isDigit(x[i]) and std.ascii.isDigit(y[j])) {
-            const xs = i;
-            while (i < x.len and std.ascii.isDigit(x[i])) i += 1;
-            const ys = j;
-            while (j < y.len and std.ascii.isDigit(y[j])) j += 1;
-            const c = collatorDigitRunCmp(x[xs..i], y[ys..j]);
-            if (c != 0) return c;
-        } else {
-            const xs = i;
-            while (i < x.len and !std.ascii.isDigit(x[i])) i += 1;
-            const ys = j;
-            while (j < y.len and !std.ascii.isDigit(y[j])) j += 1;
-            const c = try collatorCompareStringsWithAllocator(allocator, x[xs..i], y[ys..j], plain);
-            if (c != 0) return c;
-        }
-    }
-    if (i < x.len) return 1;
-    if (j < y.len) return -1;
-    return 0;
-}
-
 fn collatorCompareStringsWithAllocator(allocator: std.mem.Allocator, x: []const u8, y: []const u8, opts: CollatorOptions) EvalError!i32 {
-    if (opts.numeric) return collatorNumericCompare(allocator, x, y, opts);
     if (collatorGermanSearchAeVsAUmlaut(x, y, opts)) |cmp| return cmp;
     if ((std.mem.eql(u8, x, "\xf0\x9d\x85\x9e") and std.mem.eql(u8, y, "\xf0\x9d\x85\x97\xf0\x9d\x85\xa5")) or
         (std.mem.eql(u8, y, "\xf0\x9d\x85\x9e") and std.mem.eql(u8, x, "\xf0\x9d\x85\x97\xf0\x9d\x85\xa5")))
@@ -40487,29 +40524,35 @@ fn collatorCompareStringsWithAllocator(allocator: std.mem.Allocator, x: []const 
     if ((std.mem.eql(u8, x, "\xf0\xaf\xa0\xab") and std.mem.eql(u8, y, "\xe5\x8c\x97")) or
         (std.mem.eql(u8, y, "\xf0\xaf\xa0\xab") and std.mem.eql(u8, x, "\xe5\x8c\x97")))
         return 0;
-    const primary_x = (try collatorTailoredPrimaryKey(allocator, x, opts)) orelse try collatorKey(allocator, x, opts, false, false);
-    const primary_y = (try collatorTailoredPrimaryKey(allocator, y, opts)) orelse try collatorKey(allocator, y, opts, false, false);
+    // Normalize and case-fold each operand once up front; numeric runs are
+    // encoded directly into primary tokens so primary numeric order always
+    // beats secondary/tertiary differences (e.g. "a10" > "A2").
+    const nfd_x = try unicode_normalize.normalize(allocator, x, .nfd);
+    const nfd_y = try unicode_normalize.normalize(allocator, y, .nfd);
+    const folded_x = try unicode_case.toLower(allocator, nfd_x);
+    const folded_y = try unicode_case.toLower(allocator, nfd_y);
+    const primary_x = (try collatorTailoredPrimaryKeyFromFolded(allocator, folded_x, opts)) orelse try collatorKeyFromNfd(allocator, folded_x, opts, false, false);
+    const primary_y = (try collatorTailoredPrimaryKeyFromFolded(allocator, folded_y, opts)) orelse try collatorKeyFromNfd(allocator, folded_y, opts, false, false);
     const primary = cmpBytes(primary_x, primary_y);
     if (primary != 0) return primary;
     if (opts.sensitivity == .base) return 0;
 
-    const accent_x = try collatorKey(allocator, x, opts, true, false);
-    const accent_y = try collatorKey(allocator, y, opts, true, false);
+    const accent_x = try collatorKeyFromNfd(allocator, folded_x, opts, true, false);
+    const accent_y = try collatorKeyFromNfd(allocator, folded_y, opts, true, false);
     const accent = cmpBytes(accent_x, accent_y);
     if (opts.sensitivity == .accent) return accent;
 
-    const case_x = try collatorKey(allocator, x, opts, false, true);
-    const case_y = try collatorKey(allocator, y, opts, false, true);
+    const case_x = try collatorKeyFromNfd(allocator, nfd_x, opts, false, true);
+    const case_y = try collatorKeyFromNfd(allocator, nfd_y, opts, false, true);
     // caseFirst:"upper" reverses the default (lowercase-first) tertiary order.
     const case_cmp = collatorCaseOrder(case_x, case_y) * @as(i32, if (opts.case_first == .upper) -1 else 1);
     if (opts.sensitivity == .case) return case_cmp;
     if (accent != 0) return accent;
     if (case_cmp != 0) return case_cmp;
-    // Punctuation was removed from every collation key above. It participates
-    // in neither the primary nor later weights, but ignorePunctuation must not
-    // erase an accent or case difference which those keys already found.
-    if (opts.ignore_punctuation) return 0;
-    return cmpBytes(try unicode_normalize.normalize(allocator, x, .nfd), try unicode_normalize.normalize(allocator, y, .nfd));
+    // Punctuation was removed from every collation key above, and leading
+    // zeros were canonicalized in numeric tokens; do not re-introduce either.
+    if (opts.ignore_punctuation or opts.numeric) return 0;
+    return cmpBytes(nfd_x, nfd_y);
 }
 
 fn collatorCompareStrings(self: *Interpreter, x: []const u8, y: []const u8, opts: CollatorOptions) EvalError!i32 {
@@ -40779,8 +40822,26 @@ fn nfParseExactDecimalString(s: []const u8) ?NfExactDecimal {
 /// Run the Intl.NumberFormat emission algorithm once. The text sink appends
 /// directly to the final string buffer; the structural sink retains exact part
 /// boundaries for formatToParts and range formatting.
+fn nfBuildOutputForFormatter(self: *Interpreter, this_val: Value, input: Value, output: *NfOutput, currency_plural_override: ?[]const u8) value.HostError!void {
+    // Root `this_val` and `input` across `toNumberV(input)` so user valueOf/
+    // toString triggering moving GC cannot invalidate `this_val` or its data.
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this_val;
+    roots.slot(1).* = input;
+    _ = try numberFormatDataFor(self, roots.slot(0).*.asObj());
+    const coerced: Value = if (input.isObject() and input.asObj().is_bigint)
+        roots.slot(1).*
+    else if (input.isString()) blk: {
+        const num = try self.toNumberV(roots.slot(1).*);
+        break :blk if (!std.math.isNan(num)) roots.slot(1).* else Value.num(num);
+    } else Value.num(try self.toNumberV(roots.slot(1).*));
+    const data = try numberFormatDataFor(self, roots.slot(0).*.asObj());
+    return nfBuildOutputResolved(self, coerced, data, output, currency_plural_override);
+}
+
 fn nfBuildOutputResolved(self: *Interpreter, input: Value, data: *const value.IntlNumberFormatData, output: *NfOutput, currency_plural_override: ?[]const u8) value.HostError!void {
-    output.numbering_system = data.numbering_system;
     const big = if (input.isObject() and input.asObj().is_bigint) input.asObj() else null;
     var big_digits: []const u8 = "";
     var big_neg = false;
@@ -40791,12 +40852,15 @@ fn nfBuildOutputResolved(self: *Interpreter, input: Value, data: *const value.In
         big_digits = source;
     }
     var n: f64 = if (big == null) try self.toNumberV(input) else 0;
+    const live_input = input;
+    output.numbering_system = data.numbering_system;
     var decimal_scratch: NfDecimalScratch = .{};
 
     const min_int: usize = data.minimum_integer_digits;
     const min_frac: usize = data.minimum_fraction_digits;
     const max_frac: usize = data.maximum_fraction_digits;
     const is_percent = std.mem.eql(u8, data.style, "percent");
+    const is_unit = std.mem.eql(u8, data.style, "unit");
     var cur_prefix: []const u8 = ""; // currency symbol/code prefix (en places before)
     var cur_suffix: []const u8 = "";
     var cur_name_code: []const u8 = ""; // ISO code for currencyDisplay:"name" (resolved to a plural long name after the fraction is known)
@@ -40835,39 +40899,10 @@ fn nfBuildOutputResolved(self: *Interpreter, input: Value, data: *const value.In
             cur_symbol = info.symbol;
             cur_code = code;
         }
-    } else if (std.mem.eql(u8, data.style, "unit")) {
-        const unit = data.unit orelse "";
-        const ud = data.unit_display;
-        const unit_locale = data.locale;
-        const unit_lang = parseTriple(unit_locale).l;
-        const unit_long = std.mem.eql(u8, ud, "long");
-        if (std.mem.eql(u8, unit, "kilometer-per-hour") and unit_long) {
-            if (std.ascii.eqlIgnoreCase(unit_lang, "ja")) unit_prefix = "\u{6642}\u{901f}";
-            if (std.ascii.eqlIgnoreCase(unit_lang, "ko")) unit_prefix = "\u{c2dc}\u{c18d}";
-            if (std.ascii.eqlIgnoreCase(unit_lang, "zh")) unit_prefix = "\u{6bcf}\u{5c0f}\u{6642}";
-        }
-        // en cardinal plural: singular only for an exact magnitude of 1.
-        const plural = if (big != null) !std.mem.eql(u8, big_digits, "1") else !(@abs(n) == 1.0);
-        if (std.ascii.eqlIgnoreCase(unit_lang, "en") and unit_prefix.len == 0) {
-            if (try numberFormatUnitNameEn(output.storageAllocator(self), unit, ud, plural)) |suf| {
-                unit_suffix = suf; // spacing is baked into the CLDR pattern
-                unit_space = false;
-            }
-        }
-        if (unit_suffix.len == 0) {
-            unit_space = !std.mem.eql(u8, unit, "percent") and
-                if (std.ascii.eqlIgnoreCase(unit_lang, "ko"))
-                    false
-                else if (std.ascii.eqlIgnoreCase(unit_lang, "de"))
-                    true
-                else
-                    !std.mem.eql(u8, ud, "narrow");
-            unit_suffix = try numberFormatUnitName(output.storageAllocator(self), unit_locale, unit, ud, plural);
-        }
     }
 
-    const exact_decimal = if (input.isString() and rounding_increment == 1 and !is_percent and unit_suffix.len == 0 and cur_prefix.len == 0 and cur_suffix.len == 0 and cur_name_code.len == 0 and cur_symbol.len == 0 and std.mem.eql(u8, notation, "standard") and min_sig == null and max_sig == null)
-        nfParseExactDecimalString(input.asStr())
+    const exact_decimal = if (live_input.isString() and rounding_increment == 1 and !is_percent and !is_unit and cur_prefix.len == 0 and cur_suffix.len == 0 and cur_name_code.len == 0 and cur_symbol.len == 0 and std.mem.eql(u8, notation, "standard") and min_sig == null and max_sig == null)
+        nfParseExactDecimalString(live_input.asStr())
     else
         null;
     const is_nan = big == null and std.math.isNan(n);
@@ -40892,10 +40927,18 @@ fn nfBuildOutputResolved(self: *Interpreter, input: Value, data: *const value.In
         const base_decimal_pos = big_digits.len + @as(usize, if (is_percent) 2 else 0);
         const exact_alloc = output.storageAllocator(self);
         if (sci) {
+            const engineering = std.mem.eql(u8, notation, "engineering");
             const order = base_decimal_pos - 1;
-            const mantissa_pos: usize = if (std.mem.eql(u8, notation, "engineering")) order % 3 + 1 else 1;
+            const mantissa_pos: usize = if (engineering) order % 3 + 1 else 1;
             exponent = @as(isize, @intCast(order)) - @as(isize, @intCast(mantissa_pos - 1));
-            const r = try nfRoundExact(exact_alloc, big_digits, mantissa_pos, neg, min_int, min_frac, max_frac, min_sig, max_sig, frac_set, rounding_priority, rounding_increment, rounding_mode);
+            var r = try nfRoundExact(exact_alloc, big_digits, mantissa_pos, neg, min_int, min_frac, max_frac, min_sig, max_sig, frac_set, rounding_priority, rounding_increment, rounding_mode);
+            var sig_int = r.int_str;
+            while (sig_int.len > 1 and sig_int[0] == '0') sig_int = sig_int[1..];
+            const max_int_len: usize = if (engineering) 3 else 1;
+            if (sig_int.len > max_int_len) {
+                exponent += if (engineering) 3 else 1;
+                r = try nfRoundExact(exact_alloc, "1", 1, neg, min_int, min_frac, max_frac, min_sig, max_sig, frac_set, rounding_priority, rounding_increment, rounding_mode);
+            }
             digits = r.int_str;
             frac_str = r.frac_str;
             is_zero = r.is_zero;
@@ -40952,14 +40995,25 @@ fn nfBuildOutputResolved(self: *Interpreter, input: Value, data: *const value.In
         };
     } else if (finite and sci) {
         // Scientific: one integer digit; engineering: exponent is a multiple of 3.
+        const engineering = std.mem.eql(u8, notation, "engineering");
         var mant = @abs(n);
         if (mant != 0) {
             const e = orderOfMagnitude(mant);
-            const exp32 = if (std.mem.eql(u8, notation, "engineering")) @divFloor(e, 3) * 3 else e;
+            const exp32 = if (engineering) @divFloor(e, 3) * 3 else e;
             exponent = exp32;
             mant = mant / powi10(exp32);
         }
-        const r = nfRound(&decimal_scratch, mant, neg, min_int, min_frac, max_frac, min_sig, max_sig, frac_set, rounding_priority, rounding_increment, rounding_mode);
+        var r = nfRound(&decimal_scratch, mant, neg, min_int, min_frac, max_frac, min_sig, max_sig, frac_set, rounding_priority, rounding_increment, rounding_mode);
+        // Renormalize scientific/engineering carry (e.g. 9.99 -> "1E1", 999.9 -> "1E3").
+        if (mant != 0) {
+            var sig_int = r.int_str;
+            while (sig_int.len > 1 and sig_int[0] == '0') sig_int = sig_int[1..];
+            const max_int_len: usize = if (engineering) 3 else 1;
+            if (sig_int.len > max_int_len) {
+                exponent += if (engineering) 3 else 1;
+                r = nfRound(&decimal_scratch, 1.0, neg, min_int, min_frac, max_frac, min_sig, max_sig, frac_set, rounding_priority, rounding_increment, rounding_mode);
+            }
+        }
         digits = r.int_str;
         frac_str = r.frac_str;
         is_zero = (@abs(n) == 0);
@@ -41045,8 +41099,8 @@ fn nfBuildOutputResolved(self: *Interpreter, input: Value, data: *const value.In
     const acct = accounting and syms.accounting_parens and (cur_prefix.len > 0 or cur_suffix.len > 0);
 
     // trailingZeroDisplay changes both the emitted fraction and the CLDR plural
-    // operands used by long currency names ("1 US dollar" versus "1.00 US
-    // dollars"), so resolve it before selecting the currency unit pattern.
+    // operands used by long currency and unit names ("1 meter" versus "1.00
+    // meters"), so resolve it before selecting currency/unit plural forms.
     if (strip_if_integer and finite and frac_str.len > 0) {
         var all_zero = true;
         for (frac_str) |c| if (c != '0') {
@@ -41054,6 +41108,37 @@ fn nfBuildOutputResolved(self: *Interpreter, input: Value, data: *const value.In
             break;
         };
         if (all_zero) frac_str = "";
+    }
+    if (is_unit) {
+        const unit = data.unit orelse "";
+        const ud = data.unit_display;
+        const unit_locale = data.locale;
+        const unit_lang = parseTriple(unit_locale).l;
+        const unit_long = std.mem.eql(u8, ud, "long");
+        if (std.mem.eql(u8, unit, "kilometer-per-hour") and unit_long) {
+            if (std.ascii.eqlIgnoreCase(unit_lang, "ja")) unit_prefix = "\u{6642}\u{901f}";
+            if (std.ascii.eqlIgnoreCase(unit_lang, "ko")) unit_prefix = "\u{c2dc}\u{c18d}";
+            if (std.ascii.eqlIgnoreCase(unit_lang, "zh")) unit_prefix = "\u{6bcf}\u{5c0f}\u{6642}";
+        }
+        // Compute unit plural category from the rounded formatted digits/fraction.
+        const unit_cat = if (finite) nfPluralCategoryExact(unit_locale, digits, frac_str, if (sci) 0 else compact_pattern.exponent) else "other";
+        const plural = !std.mem.eql(u8, unit_cat, "one");
+        if (std.ascii.eqlIgnoreCase(unit_lang, "en") and unit_prefix.len == 0) {
+            if (try numberFormatUnitNameEn(output.storageAllocator(self), unit, ud, plural)) |suf| {
+                unit_suffix = suf; // spacing is baked into the CLDR pattern
+                unit_space = false;
+            }
+        }
+        if (unit_suffix.len == 0) {
+            unit_space = !std.mem.eql(u8, unit, "percent") and
+                if (std.ascii.eqlIgnoreCase(unit_lang, "ko"))
+                    false
+                else if (std.ascii.eqlIgnoreCase(unit_lang, "de"))
+                    true
+                else
+                    !std.mem.eql(u8, ud, "narrow");
+            unit_suffix = try numberFormatUnitName(output.storageAllocator(self), unit_locale, unit, ud, plural);
+        }
     }
     const currency_display: ?cldr_numbers.CurrencyDisplay = if (cur_name_code.len > 0) blk: {
         var category = currency_plural_override orelse "other";
@@ -41170,14 +41255,12 @@ fn nfBuildOutputResolved(self: *Interpreter, input: Value, data: *const value.In
 }
 
 fn nfBuildOutput(self: *Interpreter, this: Value, args: []const Value, output: *NfOutput) value.HostError!void {
-    const data = try numberFormatDataFor(self, this.asObj());
-    return nfBuildOutputResolved(self, if (args.len > 0) args[0] else Value.undef(), data, output, null);
+    return nfBuildOutputForFormatter(self, this, if (args.len > 0) args[0] else Value.undef(), output, null);
 }
 
 fn nfBuildPartsMeta(self: *Interpreter, this: Value, input: Value, currency_plural_override: ?[]const u8, scratch: std.mem.Allocator) value.HostError!NfOutput {
     var output = NfOutput{ .mode = .parts, .scratch = scratch };
-    const data = try numberFormatDataFor(self, this.asObj());
-    try nfBuildOutputResolved(self, input, data, &output, currency_plural_override);
+    try nfBuildOutputForFormatter(self, this, input, &output, currency_plural_override);
     return output;
 }
 
@@ -41409,10 +41492,18 @@ const NfRangeOutputs = struct { start: NfOutput, end: NfOutput, data: *const val
 /// when the range category keeps the same unit pattern; only the rare locale
 /// whose plural unit pattern changes order/literals needs a structural rebuild.
 fn nfBuildRangeOutputs(self: *Interpreter, this: Value, start: Value, end: Value, scratch: std.mem.Allocator) value.HostError!NfRangeOutputs {
-    const data = try numberFormatDataFor(self, this.asObj());
-    var result = NfRangeOutputs{ .start = .{ .mode = .parts, .scratch = scratch }, .end = .{ .mode = .parts, .scratch = scratch }, .data = data };
-    try nfBuildOutputResolved(self, start, data, &result.start, null);
-    try nfBuildOutputResolved(self, end, data, &result.end, null);
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = start;
+    roots.slot(2).* = end;
+    const init_data = try numberFormatDataFor(self, roots.slot(0).*.asObj());
+    var result = NfRangeOutputs{ .start = .{ .mode = .parts, .scratch = scratch }, .end = .{ .mode = .parts, .scratch = scratch }, .data = init_data };
+    try nfBuildOutputForFormatter(self, roots.slot(0).*, roots.slot(1).*, &result.start, null);
+    try nfBuildOutputForFormatter(self, roots.slot(0).*, roots.slot(2).*, &result.end, null);
+    const data = try numberFormatDataFor(self, roots.slot(0).*.asObj());
+    result.data = data;
     if (nfPartValuesEqual(result.start.parts.items, result.end.parts.items)) return result;
     if (!std.mem.eql(u8, data.style, "currency") or !std.mem.eql(u8, data.currency_display, "name")) return result;
 
@@ -41434,8 +41525,9 @@ fn nfBuildRangeOutputs(self: *Interpreter, this: Value, start: Value, end: Value
 
     result.start = .{ .mode = .parts, .scratch = scratch };
     result.end = .{ .mode = .parts, .scratch = scratch };
-    try nfBuildOutputResolved(self, start, data, &result.start, category);
-    try nfBuildOutputResolved(self, end, data, &result.end, category);
+    try nfBuildOutputForFormatter(self, roots.slot(0).*, roots.slot(1).*, &result.start, category);
+    try nfBuildOutputForFormatter(self, roots.slot(0).*, roots.slot(2).*, &result.end, category);
+    result.data = try numberFormatDataFor(self, roots.slot(0).*.asObj());
     return result;
 }
 
@@ -41443,13 +41535,21 @@ fn intlNumberFormatRangeFn(ctx: *anyopaque, this: Value, args: []const Value) va
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!intlBrandOk(this, "NumberFormat")) return self.throwError("TypeError", "Intl.NumberFormat.prototype.formatRange on incompatible receiver");
     if (args.len < 2 or args[0].isUndefined() or args[1].isUndefined()) return self.throwError("TypeError", "formatRange requires two defined arguments");
-    const xv = try nfMathematicalArg(self, args[0]);
-    const yv = try nfMathematicalArg(self, args[1]);
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = args[0];
+    roots.slot(2).* = args[1];
+    roots.slot(1).* = try nfMathematicalArg(self, roots.slot(1).*);
+    roots.slot(2).* = try nfMathematicalArg(self, roots.slot(2).*);
+    const xv = roots.slot(1).*;
+    const yv = roots.slot(2).*;
     if ((xv.isNumber() and std.math.isNan(xv.asNum())) or (yv.isNumber() and std.math.isNan(yv.asNum())))
         return self.throwError("RangeError", "formatRange arguments must not be NaN");
     var scratch = std.heap.ArenaAllocator.init(self.scratch_allocator orelse gc_mod.temporaryAllocator(self.arena));
     defer scratch.deinit();
-    const outputs = try nfBuildRangeOutputs(self, this, xv, yv, scratch.allocator());
+    const outputs = try nfBuildRangeOutputs(self, roots.slot(0).*, roots.slot(1).*, roots.slot(2).*, scratch.allocator());
     const xp = outputs.start.parts;
     const yp = outputs.end.parts;
     const pattern = cldr_numbers.numberRange(outputs.data.locale, outputs.data.numbering_system);
@@ -41470,8 +41570,16 @@ fn intlNumberFormatRangeToPartsFn(ctx: *anyopaque, this: Value, args: []const Va
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!intlBrandOk(this, "NumberFormat")) return self.throwError("TypeError", "Intl.NumberFormat.prototype.formatRangeToParts on incompatible receiver");
     if (args.len < 2 or args[0].isUndefined() or args[1].isUndefined()) return self.throwError("TypeError", "formatRangeToParts requires two defined arguments");
-    const xv = try nfMathematicalArg(self, args[0]);
-    const yv = try nfMathematicalArg(self, args[1]);
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = args[0];
+    roots.slot(2).* = args[1];
+    roots.slot(1).* = try nfMathematicalArg(self, roots.slot(1).*);
+    roots.slot(2).* = try nfMathematicalArg(self, roots.slot(2).*);
+    const xv = roots.slot(1).*;
+    const yv = roots.slot(2).*;
     if ((xv.isNumber() and std.math.isNan(xv.asNum())) or (yv.isNumber() and std.math.isNan(yv.asNum())))
         return self.throwError("RangeError", "formatRangeToParts arguments must not be NaN");
     const arr = try newIntlPartsArray(self);
@@ -41486,7 +41594,7 @@ fn intlNumberFormatRangeToPartsFn(ctx: *anyopaque, this: Value, args: []const Va
     };
     var scratch = std.heap.ArenaAllocator.init(self.scratch_allocator orelse gc_mod.temporaryAllocator(self.arena));
     defer scratch.deinit();
-    const outputs = try nfBuildRangeOutputs(self, this, xv, yv, scratch.allocator());
+    const outputs = try nfBuildRangeOutputs(self, roots.slot(0).*, roots.slot(1).*, roots.slot(2).*, scratch.allocator());
     const xp = outputs.start.parts;
     const yp = outputs.end.parts;
     const pattern = cldr_numbers.numberRange(outputs.data.locale, outputs.data.numbering_system);
@@ -41578,10 +41686,14 @@ fn durationToRecord(self: *Interpreter, d: Value) value.HostError![10]f64 {
             p.* = 0; // normalize -0 to +0
         };
     } else if (d.isObject()) {
+        var d_root: OperandFrame(1) = .{};
+        d_root.enter(self);
+        defer d_root.leave(self);
+        d_root.slot(0).* = d;
         var any = false;
         var sign: f64 = 0;
         inline for (duration_units, 0..) |u, i| {
-            const v = try self.getProperty(d, u);
+            const v = try self.getProperty(d_root.slot(0).*, u);
             if (!v.isUndefined()) {
                 any = true;
                 const n = try self.toNumberV(v);
@@ -41804,12 +41916,12 @@ fn intlDurationFormatFn(ctx: *anyopaque, this: Value, args: []const Value) value
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().intlDurationFormatData() == null)
         return self.throwError("TypeError", "Intl.DurationFormat.prototype.format on incompatible receiver");
-    const data = this.asObj().intlDurationFormatData().?;
+    var roots: OperandFrame(1) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
     const d = if (args.len > 0) args[0] else Value.undef();
     const vals = try durationToRecord(self, d);
-    const base = data.style.string();
-    const locale = data.locale;
-    const numbering_system = durNumberingOption(data);
 
     // Build the list of formatted items. Consecutive numeric/2-digit units join
     // with ":" into one item (digital style); standalone units are separate
@@ -41825,6 +41937,9 @@ fn intlDurationFormatFn(ctx: *anyopaque, this: Value, args: []const Value) value
         break :blk false;
     };
     inline for (duration_units, 0..) |u, i| {
+        const data = roots.slot(0).*.asObj().intlDurationFormatData().?;
+        const locale = data.locale;
+        const numbering_system = durNumberingOption(data);
         const uval = vals[i];
         const unit_style = data.unit_styles[i];
         const style = unit_style.string();
@@ -41864,8 +41979,9 @@ fn intlDurationFormatFn(ctx: *anyopaque, this: Value, args: []const Value) value
     }
     // Join the items as a type:"unit" list (locale + style aware; digital uses
     // the short list style).
-    const lstyle = if (data.style == .digital) "short" else base;
-    const uc = unitConnectors(localeLanguage(locale), lstyle);
+    const final_data = roots.slot(0).*.asObj().intlDurationFormatData().?;
+    const lstyle = if (final_data.style == .digital) "short" else final_data.style.string();
+    const uc = unitConnectors(localeLanguage(final_data.locale), lstyle);
     const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(out_alloc);
@@ -41885,13 +42001,12 @@ fn intlDurationFormatToPartsFn(ctx: *anyopaque, this: Value, args: []const Value
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().intlDurationFormatData() == null)
         return self.throwError("TypeError", "Intl.DurationFormat.prototype.formatToParts on incompatible receiver");
-    const data = this.asObj().intlDurationFormatData().?;
+    var roots: OperandFrame(1) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
     const d = if (args.len > 0) args[0] else Value.undef();
     const vals = try durationToRecord(self, d);
-    const base = data.style.string();
-    const locale = data.locale;
-    const numbering_system = durNumberingOption(data);
-    const number_symbols = localeNumberSymbols(locale, data.numbering_system);
 
     // Each group is one ListFormat "element" (a unit, or a ":"-joined numeric run).
     var scratch_arena = std.heap.ArenaAllocator.init(self.scratch_allocator orelse gc_mod.temporaryAllocator(self.arena));
@@ -41905,6 +42020,9 @@ fn intlDurationFormatToPartsFn(ctx: *anyopaque, this: Value, args: []const Value
         break :blk false;
     };
     inline for (duration_units, 0..) |u, i| {
+        const data = roots.slot(0).*.asObj().intlDurationFormatData().?;
+        const locale = data.locale;
+        const numbering_system = durNumberingOption(data);
         const uval = vals[i];
         const unit_style = data.unit_styles[i];
         const style = unit_style.string();
@@ -41929,21 +42047,37 @@ fn intlDurationFormatToPartsFn(ctx: *anyopaque, this: Value, args: []const Value
                 if (numeric) need_sep = true;
             }
             if (combine) {
-                // Parse the exact "[-]int[.frac]" combine string into typed parts.
+                // Route combined sub-second parts through the same NumberFormat
+                // options as `format()` so unit names, grouping, localized minus
+                // signs, and numbering systems match exactly.
                 const fd: ?usize = if (data.fractional_digits) |digits| digits else null;
                 const min_int: usize = if (unit_style == .two_digit) 2 else 1;
-                var s = try durCombineFrac(scratch, vals, u, fd orelse 9, fd orelse 0, sign_never, min_int);
-                if (s.len > 0 and s[0] == '-') {
-                    try grp.append(scratch, .{ .typ = .minus_sign, .value = "-", .unit = sing });
-                    s = s[1..];
-                }
-                if (std.mem.indexOfScalar(u8, s, '.')) |dot| {
-                    try grp.append(scratch, .{ .typ = .integer, .value = try rtfTranslateNumberAlloc(scratch, s[0..dot], data.numbering_system), .unit = sing });
-                    try grp.append(scratch, .{ .typ = .decimal, .value = number_symbols.decimal, .unit = sing });
-                    try grp.append(scratch, .{ .typ = .fraction, .value = try rtfTranslateNumberAlloc(scratch, s[dot + 1 ..], data.numbering_system), .unit = sing });
-                } else {
-                    try grp.append(scratch, .{ .typ = .integer, .value = try rtfTranslateNumberAlloc(scratch, s, data.numbering_system), .unit = sing });
-                }
+                const dec = try durCombineFrac(scratch, vals, u, fd orelse 9, fd orelse 0, sign_never, min_int);
+                const comb_formatter = try durNumberFormat(self, locale, if (numeric) .{
+                    .numbering_system = numbering_system,
+                    .use_grouping = false,
+                    .minimum_integer_digits = @floatFromInt(min_int),
+                    .minimum_fraction_digits = if (fd) |f| @floatFromInt(f) else 0,
+                    .maximum_fraction_digits = if (fd) |f| @floatFromInt(f) else 9,
+                    .rounding_mode = "trunc",
+                    .sign_never = sign_never,
+                } else .{
+                    .numbering_system = numbering_system,
+                    .style = "unit",
+                    .unit = sing,
+                    .unit_display = style,
+                    .minimum_fraction_digits = if (fd) |f| @floatFromInt(f) else 0,
+                    .maximum_fraction_digits = if (fd) |f| @floatFromInt(f) else 9,
+                    .rounding_mode = "trunc",
+                    .sign_never = sign_never,
+                });
+                const comb_fmt_root = try self.pushTempRoot(comb_formatter);
+                defer self.restoreTempRoots(comb_fmt_root);
+                const dec_val = try Value.strAlloc(self.arena, dec);
+                const dec_root = try self.pushTempRoot(dec_val);
+                defer self.restoreTempRoots(dec_root);
+                const nf_parts = try nfBuildParts(self, self.tempRoot(comb_fmt_root, comb_formatter), &.{self.tempRoot(dec_root, dec_val)}, scratch);
+                for (nf_parts.items) |p| try grp.append(scratch, .{ .typ = p.typ, .value = p.value, .unit = sing });
             } else {
                 const unit_formatter = try durUnitNf(self, locale, numbering_system, style, sing, sign_never);
                 const unit_formatter_root = try self.pushTempRoot(unit_formatter);
@@ -41955,8 +42089,9 @@ fn intlDurationFormatToPartsFn(ctx: *anyopaque, this: Value, args: []const Value
         if (combine and shown) break;
     }
     // Flatten: a type:"unit" list literal between element groups (locale/style aware).
-    const lstyle = if (data.style == .digital) "short" else base;
-    const uc = unitConnectors(localeLanguage(locale), lstyle);
+    const final_data = roots.slot(0).*.asObj().intlDurationFormatData().?;
+    const lstyle = if (final_data.style == .digital) "short" else final_data.style.string();
+    const uc = unitConnectors(localeLanguage(final_data.locale), lstyle);
     const out = try newIntlPartsArray(self);
     defer self.restoreTempRoots(out.root);
     for (groups.items, 0..) |grp, gi| {
@@ -42039,14 +42174,20 @@ fn installIntlCompare(a: std.mem.Allocator, rs: *Shape, proto: *value.Object, im
 
 fn intlCollatorCompareFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return self.throwError("TypeError", "Intl.Collator.prototype.compare on incompatible receiver");
-    const data = this.asObj().intlCollatorData() orelse return self.throwError("TypeError", "Intl.Collator.prototype.compare on incompatible receiver");
-    var cmp_roots_buf = [_]Value{ Value.undef(), Value.undef() };
+    if (!this.isObject() or this.asObj().intlCollatorData() == null)
+        return self.throwError("TypeError", "Intl.Collator.prototype.compare on incompatible receiver");
+    // Root `this` and both arguments across arbitrary toString() coercions.
+    var cmp_roots_buf = [_]Value{
+        this,
+        if (args.len > 0) args[0] else Value.undef(),
+        if (args.len > 1) args[1] else Value.undef(),
+    };
     var cmp_roots = OperandRoots{ .values = &cmp_roots_buf, .previous = self.gc_operand_roots };
     self.gc_operand_roots = &cmp_roots;
     defer self.gc_operand_roots = cmp_roots.previous;
-    const x = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), &cmp_roots_buf[0]);
-    const y = try self.toStringWtf8Rooted(if (args.len > 1) args[1] else Value.undef(), &cmp_roots_buf[1]);
+    const x = try self.toStringWtf8Rooted(cmp_roots_buf[1], &cmp_roots_buf[1]);
+    const y = try self.toStringWtf8Rooted(cmp_roots_buf[2], &cmp_roots_buf[2]);
+    const data = cmp_roots_buf[0].asObj().intlCollatorData().?;
     return Value.num(try collatorCompareStrings(self, x, y, data.*));
 }
 
@@ -42181,33 +42322,84 @@ fn pluralOperandsForData(num: f64, data: *const value.IntlPluralRulesData) Plura
     const neg = std.math.signbit(num);
     var exp: i32 = 0;
     var scaled: f64 = absn;
-    if (absn != 0 and data.notation != .standard) {
-        const oom = orderOfMagnitude(absn);
-        exp = switch (data.notation) {
-            .standard => 0,
-            .scientific => oom,
-            .engineering => @divFloor(oom, 3) * 3,
-            .compact => if (oom >= 3) @divFloor(oom, 3) * 3 else 0,
-        };
-        if (exp != 0) scaled = absn / powi10(exp);
-    }
     var decimal_scratch: NfDecimalScratch = .{};
     const min_sig: ?usize = if (data.minimum_significant_digits) |v| v else null;
     const max_sig: ?usize = if (data.maximum_significant_digits) |v| v else null;
-    const rounded = nfRound(
-        &decimal_scratch,
-        scaled,
-        neg,
-        data.minimum_integer_digits,
-        data.minimum_fraction_digits,
-        data.maximum_fraction_digits,
-        min_sig,
-        max_sig,
-        data.fraction_digits_explicit,
-        data.rounding_priority.string(),
-        data.rounding_increment,
-        data.rounding_mode.string(),
-    );
+    var rounded: NfRound = undefined;
+    if (absn != 0 and data.notation == .compact) {
+        // Resolve locale-specific compact divisor (e.g. 10^4 for ja/zh, 10^5 for hi)
+        // and re-check threshold crossing after rounding, matching NumberFormat.
+        const oom = orderOfMagnitude(absn);
+        const magnitude: usize = @intCast(@max(oom, 0));
+        const compact_long = data.compact_display == .long;
+        var compact = cldr_numbers.compact(data.locale, compact_long, magnitude, "other", false);
+        exp = compact.exponent;
+        scaled = if (exp > 0) absn / powi10(exp) else absn;
+        rounded = nfRoundCompact(
+            &decimal_scratch,
+            scaled,
+            orderOfMagnitude(scaled),
+            neg,
+            data.minimum_integer_digits,
+            data.minimum_fraction_digits,
+            data.maximum_fraction_digits,
+            min_sig,
+            max_sig,
+            data.fraction_digits_explicit,
+            data.rounding_priority.string(),
+            data.rounding_increment,
+            data.rounding_mode.string(),
+        );
+        if (nfRoundedMagnitude(rounded)) |rounded_order| {
+            if (rounded_order != oom - exp) {
+                const next = cldr_numbers.compact(data.locale, compact_long, magnitude + 1, "other", false);
+                if (next.exponent != compact.exponent) {
+                    compact = next;
+                    exp = compact.exponent;
+                    scaled = if (exp > 0) absn / powi10(exp) else absn;
+                    rounded = nfRoundCompact(
+                        &decimal_scratch,
+                        scaled,
+                        orderOfMagnitude(scaled),
+                        neg,
+                        data.minimum_integer_digits,
+                        data.minimum_fraction_digits,
+                        data.maximum_fraction_digits,
+                        min_sig,
+                        max_sig,
+                        data.fraction_digits_explicit,
+                        data.rounding_priority.string(),
+                        data.rounding_increment,
+                        data.rounding_mode.string(),
+                    );
+                }
+            }
+        }
+    } else {
+        if (absn != 0 and data.notation != .standard) {
+            const oom = orderOfMagnitude(absn);
+            exp = switch (data.notation) {
+                .standard, .compact => 0,
+                .scientific => oom,
+                .engineering => @divFloor(oom, 3) * 3,
+            };
+            if (exp != 0) scaled = absn / powi10(exp);
+        }
+        rounded = nfRound(
+            &decimal_scratch,
+            scaled,
+            neg,
+            data.minimum_integer_digits,
+            data.minimum_fraction_digits,
+            data.maximum_fraction_digits,
+            min_sig,
+            max_sig,
+            data.fraction_digits_explicit,
+            data.rounding_priority.string(),
+            data.rounding_increment,
+            data.rounding_mode.string(),
+        );
+    }
     var frac_str = rounded.frac_str;
     if (data.trailing_zero_display == .strip_if_integer and frac_str.len > 0) {
         var all_zero = true;
@@ -42289,32 +42481,35 @@ fn lfBuildParts(self: *Interpreter, allocator: std.mem.Allocator, this: Value, a
     var parts: std.ArrayListUnmanaged(LfPart) = .empty;
     const v = if (args.len > 0) args[0] else Value.undef();
     if (v.isUndefined()) return parts;
+    // Root `this`, `it`, `next_method`, and each step result `r` across
+    // arbitrary user iterator calls so moving GC cannot invalidate any handle.
+    var roots: OperandFrame(4) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
     // StringListFromIterable: drain the iterator, type-checking each value and
     // closing the iterator on the first non-string (the list is not fully
     // consumed past the offending element).
     var strs: std.ArrayListUnmanaged([]const u8) = .empty;
     const record = try self.getIteratorRecord(v);
-    const it = record.iterator;
-    const iter_root = try self.pushTempRoot(it);
-    defer self.restoreTempRoots(iter_root);
-    const next_method = record.next_method;
-    const next_root = try self.pushTempRoot(next_method);
-    defer self.restoreTempRoots(next_root);
+    roots.slot(1).* = record.iterator;
+    roots.slot(2).* = record.next_method;
     while (true) {
-        const r = try self.callValueWithThis(next_method, &.{}, it);
+        const r = try self.callValueWithThis(roots.slot(2).*, &.{}, roots.slot(1).*);
         if (!builtins.isRealObject(r)) return self.throwError("TypeError", "Iterator result interface is not an object");
-        if ((try self.getProperty(r, "done")).toBoolean()) break;
-        const nv = try self.getProperty(r, "value");
+        roots.slot(3).* = r;
+        if ((try self.getProperty(roots.slot(3).*, "done")).toBoolean()) break;
+        const nv = try self.getProperty(roots.slot(3).*, "value");
         if (!nv.isString()) {
             self.exception = try self.makeError("TypeError", "Intl.ListFormat: list items must be strings");
-            self.iteratorCloseKeepingThrow(it);
+            self.iteratorCloseKeepingThrow(roots.slot(1).*);
             try self.notifyDebuggerException(false);
             return error.Throw;
         }
         try strs.append(allocator, try nv.asWtf8(allocator));
     }
     const list = strs.items;
-    const data = this.asObj().intlListFormatData() orelse
+    const data = roots.slot(0).*.asObj().intlListFormatData() orelse
         return self.throwError("TypeError", "Intl.ListFormat has no resolved state");
     const typ = data.kind.string();
     const style = data.style.string();
@@ -42538,12 +42733,22 @@ fn segNextGrapheme(input: SegmenterInput, pos: usize) usize {
     return end;
 }
 
-/// Whether the code point starting at `str[pos]` is "word-like" (letters/digits).
-/// ASCII is classified exactly; any non-ASCII byte is treated as a letter (the
-/// structural Segmenter tests don't require precise UAX#29 categories).
+/// Whether the code point starting at `str[pos]` is "word-like" (letters,
+/// numbers, and combining marks per UAX #29). Non-ASCII whitespace,
+/// punctuation, symbols, controls, and emoji return false so word breaks split
+/// properly and U+2019 apostrophes reach the WB6/WB7 mid-word branch.
 fn segWordCat(input: SegmenterInput, pos: usize) bool {
     const b = input.bytes[pos];
     if (b < 0x80) return std.ascii.isAlphanumeric(b);
+    const cp = segCodePoint(input, pos);
+    if (isJsTrimCp(cp)) return false;
+    if (cp <= 0x00BF or cp == 0x00D7 or cp == 0x00F7) return false; // Latin-1 controls/punct/math
+    if (cp >= 0x2000 and cp <= 0x206F) return false; // General Punctuation (incl. U+2019)
+    if (cp >= 0x20A0 and cp <= 0x20CF) return false; // Currency Symbols
+    if (cp >= 0x2190 and cp <= 0x2BFF) return false; // Arrows, Math, Box, Geometric, Misc Symbols, Dingbats
+    if ((cp >= 0x3000 and cp <= 0x3004) or (cp >= 0x3008 and cp <= 0x3020) or cp == 0x3030 or (cp >= 0x3036 and cp <= 0x303F)) return false; // CJK punct/symbols
+    if ((cp >= 0xFF01 and cp <= 0xFF0F) or (cp >= 0xFF1A and cp <= 0xFF20) or (cp >= 0xFF3B and cp <= 0xFF40) or (cp >= 0xFF5B and cp <= 0xFF65)) return false; // Fullwidth punct
+    if (gbClassOf(cp) == .control or gbIsExtPict(cp)) return false;
     return true;
 }
 
@@ -42996,12 +43201,14 @@ fn dnLanguageName(
 /// fallback "none" returns undefined and "code" returns the canonicalized code.
 fn intlDisplayNamesOfFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return self.throwError("TypeError", "Intl.DisplayNames.prototype.of on incompatible receiver");
-    const data = this.asObj().intlDisplayNamesData() orelse return self.throwError("TypeError", "Intl.DisplayNames.prototype.of on incompatible receiver");
-    var code_root: OperandFrame(1) = .{};
-    code_root.enter(self);
-    defer code_root.leave(self);
-    const code = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), code_root.slot(0));
+    if (!this.isObject() or this.asObj().intlDisplayNamesData() == null)
+        return self.throwError("TypeError", "Intl.DisplayNames.prototype.of on incompatible receiver");
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    const code = try self.toStringWtf8Rooted(if (args.len > 0) args[0] else Value.undef(), roots.slot(1));
+    const data = roots.slot(0).*.asObj().intlDisplayNamesData().?;
     var scratch = std.heap.ArenaAllocator.init(self.scratch_allocator orelse gc_mod.temporaryAllocator(self.arena));
     defer scratch.deinit();
     const scratch_allocator = scratch.allocator();
@@ -43178,12 +43385,13 @@ fn rtfNarrowName(unit: []const u8) ?[]const u8 {
     return null;
 }
 
-fn rtfPolishCategory(mag: f64) []const u8 {
-    if (mag != @trunc(mag)) return "other";
-    const n: u64 = @intFromFloat(@abs(mag));
-    if (n == 1) return "one";
-    const mod10 = n % 10;
-    const mod100 = n % 100;
+fn rtfPolishCategory(int_str: []const u8, frac_str: []const u8) []const u8 {
+    if (frac_str.len > 0) return "other";
+    if (std.mem.eql(u8, int_str, "1")) return "one";
+    if (int_str.len == 0) return "many";
+    const mod10: u8 = int_str[int_str.len - 1] - '0';
+    const tens: u8 = if (int_str.len >= 2) int_str[int_str.len - 2] - '0' else 0;
+    const mod100: u8 = tens * 10 + mod10;
     if (mod10 >= 2 and mod10 <= 4 and !(mod100 >= 12 and mod100 <= 14)) return "few";
     return "many";
 }
@@ -43229,15 +43437,17 @@ fn rtfPolishUnitName(unit: []const u8, style: []const u8, category: []const u8) 
 }
 
 fn rtfCompute(self: *Interpreter, allocator: std.mem.Allocator, this: Value, args: []const Value) value.HostError!RtfResult {
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
     const valnum = try self.toNumberV(if (args.len > 0) args[0] else Value.undef());
     if (!std.math.isFinite(valnum)) return self.throwError("RangeError", "value must be finite");
-    var unit_s_root: OperandFrame(1) = .{};
-    unit_s_root.enter(self);
-    defer unit_s_root.leave(self);
-    const unit_s = try self.toStringWtf8Rooted(if (args.len > 1) args[1] else Value.undef(), unit_s_root.slot(0));
+    const unit_s = try self.toStringWtf8Rooted(roots.slot(1).*, roots.slot(2));
     const info = rtfUnitInfo(unit_s) orelse return self.throwErrorFmt("RangeError", "invalid unit '{s}'", .{unit_s});
 
-    const data = this.asObj().intlRelativeTimeFormatData() orelse
+    const data = roots.slot(0).*.asObj().intlRelativeTimeFormatData() orelse
         return self.throwError("TypeError", "Intl.RelativeTimeFormat has no resolved state");
     const numeric = data.numeric.string();
     const style = data.style.string();
@@ -43261,14 +43471,14 @@ fn rtfCompute(self: *Interpreter, allocator: std.mem.Allocator, this: Value, arg
         .frac_str = if (rounded.frac_str.len > 0) try allocator.dupe(u8, rounded.frac_str) else "",
         .is_zero = rounded.is_zero,
     };
-    const plural = mag != 1;
+    const plural = !(std.mem.eql(u8, r.int_str, "1") and r.frac_str.len == 0);
     const locale = data.locale;
-    const numbering = data.numbering_system;
+    const numbering = try allocator.dupe(u8, data.numbering_system);
     const syms = localeNumberSymbols(locale, numbering);
     const lang = localeLanguage(locale);
     const is_narrow = std.mem.eql(u8, style, "narrow");
     const unit_name = if (std.mem.eql(u8, lang, "pl"))
-        rtfPolishUnitName(info.singular, style, rtfPolishCategory(mag)) orelse info.singular
+        rtfPolishUnitName(info.singular, style, rtfPolishCategory(r.int_str, r.frac_str)) orelse info.singular
     else blk: {
         if (is_narrow) if (rtfNarrowName(info.singular)) |nn| break :blk nn;
         const short = std.mem.eql(u8, style, "short") or is_narrow;
@@ -43302,10 +43512,14 @@ fn intlRelativeTimeFormatFn(ctx: *anyopaque, this: Value, args: []const Value) v
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().intlRelativeTimeFormatData() == null)
         return self.throwError("TypeError", "Intl.RelativeTimeFormat.prototype.format on incompatible receiver");
+    var this_root: OperandFrame(1) = .{};
+    this_root.enter(self);
+    defer this_root.leave(self);
+    this_root.slot(0).* = this;
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const scratch_alloc = scratch.allocator();
-    const r = try rtfCompute(self, scratch_alloc, this, args);
+    const r = try rtfCompute(self, scratch_alloc, this_root.slot(0).*, args);
     if (r.term) |t| return try Value.strAlloc(self.arena, t);
     const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
@@ -43345,10 +43559,14 @@ fn intlRelativeTimeFormatToPartsFn(ctx: *anyopaque, this: Value, args: []const V
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().intlRelativeTimeFormatData() == null)
         return self.throwError("TypeError", "Intl.RelativeTimeFormat.prototype.formatToParts on incompatible receiver");
+    var this_root: OperandFrame(1) = .{};
+    this_root.enter(self);
+    defer this_root.leave(self);
+    this_root.slot(0).* = this;
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const scratch_alloc = scratch.allocator();
-    const r = try rtfCompute(self, scratch_alloc, this, args);
+    const r = try rtfCompute(self, scratch_alloc, this_root.slot(0).*, args);
     const arr = try newIntlPartsArray(self);
     defer self.restoreTempRoots(arr.root);
     const addPart = struct {
