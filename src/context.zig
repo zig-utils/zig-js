@@ -13674,7 +13674,7 @@ test "Date local operations follow the process default IANA zone" {
         \\  new Date(1970, 0, 1).getTime() === -28800000 &&
         \\  Date.parse("1970-01-01T00:00:00") === -28800000 &&
         \\  Date.parse("1970-01-01") === 0 &&
-        \\  epoch.toString().includes("GMT+0800 (Asia/Manila)") &&
+        \\  epoch.toString().includes("GMT+0800 (Philippine Standard Time)") &&
         \\  new Intl.DateTimeFormat("en").resolvedOptions().timeZone === "Asia/Manila" &&
         \\  Temporal.Now.timeZoneId() === "Asia/Manila"
     )).asBool());
@@ -13693,6 +13693,14 @@ test "Date local operations follow the process default IANA zone" {
         \\  setter.getTime() === Date.UTC(2024, 2, 10, 7, 30) &&
         \\  Date.parse("2024-03-10T02:30:00") === gap.getTime()
     )).asBool());
+
+    // The last rules hold for all the time to come.
+    try expectEvalStr("Fri Sep 12 275760 19:59:00 GMT-0400 (Eastern Daylight Time)", "String(new Date(8.64e15 - 60000))");
+    try expectEvalStr("240,300", "[new Date(3000, 6, 1).getTimezoneOffset(), new Date(3000, 0, 1).getTimezoneOffset()].join()");
+
+    try std.testing.expect(interp.setTimeZoneOverride(std.heap.page_allocator, "Asia/Kolkata"));
+    try expectEvalStr("Asia/Calcutta,Asia/Kolkata", "[undefined, 'asia/kolkata'].map(timeZone => new Intl.DateTimeFormat('en', { timeZone }).resolvedOptions().timeZone).join()");
+    try expectEvalStr("Mon Jan 01 1945 06:30:00 GMT+0630 (GMT+05:30)", "String(new Date(Date.UTC(1945, 0)))");
 }
 
 test "Date parses W3C NOTE space-separated date-times" {
@@ -19771,9 +19779,7 @@ test "parallel_js: Intl bound accessors publish one exact cached callable" {
     try std.testing.expect(result.asBool());
 }
 
-test "Intl.DateTimeFormat resolved enums use exact unmanaged static cells" {
-    try std.testing.expect(value.IntlDateTimeFormatData.Field.none.value() == null);
-    try std.testing.expect(value.IntlDateTimeFormatData.HourCycle.none.value() == null);
+test "Intl.DateTimeFormat resolved options use exact unmanaged static cells" {
     const Case = struct { source: []const u8, expected: []const u8, cell: *const strcell.StringCell };
     const cases = [_]Case{
         .{ .source = "new Intl.DateTimeFormat('en', {timeZone:'UTC',year:'numeric'}).resolvedOptions().year", .expected = "numeric", .cell = strcell.staticCell("numeric") },
@@ -19791,7 +19797,7 @@ test "Intl.DateTimeFormat resolved enums use exact unmanaged static cells" {
         .{ .source = "new Intl.DateTimeFormat('en', {timeZone:'UTC',hour:'numeric',hourCycle:'h12'}).resolvedOptions().hourCycle", .expected = "h12", .cell = strcell.staticCell("h12") },
         .{ .source = "new Intl.DateTimeFormat('en', {timeZone:'UTC',hour:'numeric',hourCycle:'h23'}).resolvedOptions().hourCycle", .expected = "h23", .cell = strcell.staticCell("h23") },
         .{ .source = "new Intl.DateTimeFormat('en', {timeZone:'UTC',hour:'numeric',hourCycle:'h24'}).resolvedOptions().hourCycle", .expected = "h24", .cell = strcell.staticCell("h24") },
-        .{ .source = "new Intl.DateTimeFormat('en', {timeZone:'UTC',hour:'numeric',hourCycle:'h12'}).resolvedOptions().dayPeriod", .expected = "short", .cell = strcell.staticCell("short") },
+        .{ .source = "new Intl.DateTimeFormat('en', {timeZone:'UTC',hour:'numeric',dayPeriod:'short'}).resolvedOptions().dayPeriod", .expected = "short", .cell = strcell.staticCell("short") },
         .{ .source = "new Intl.DateTimeFormat('en', {timeZone:'UTC',hour:'numeric',hourCycle:'h23'}).resolvedOptions().hour", .expected = "2-digit", .cell = strcell.staticCell("2-digit") },
     };
 
@@ -19841,8 +19847,7 @@ test "Intl.DateTimeFormat hour-cycle reflection agrees in tree-walker and requir
         \\var expectedHourCycles = ["h11", "h12", "h23", "h24", "h11", "h23", "h12", undefined];
         \\var expectedHour12 = [true, true, false, false, true, false, true, undefined];
         \\var expectedHours = ["numeric", "numeric", "2-digit", "2-digit", "numeric", "2-digit", "numeric", undefined];
-        \\var twelveHourKeys = "locale,calendar,numberingSystem,timeZone,hourCycle,hour12,dayPeriod,hour";
-        \\var twentyFourHourKeys = "locale,calendar,numberingSystem,timeZone,hourCycle,hour12,hour";
+        \\var hourKeys = "locale,calendar,numberingSystem,timeZone,hourCycle,hour12,hour";
         \\var noHourKeys = "locale,calendar,numberingSystem,timeZone,year,month,day";
         \\function verifyHourCycleReflection() {
         \\  for (var index = 0; index < hourCycleFormatters.length; index++) {
@@ -19851,24 +19856,23 @@ test "Intl.DateTimeFormat hour-cycle reflection agrees in tree-walker and requir
         \\    var cycle = expectedHourCycles[index];
         \\    var hour12 = expectedHour12[index];
         \\    var expectedHour = expectedHours[index];
-        \\    var expectedDayPeriod = hour12 === true ? "short" : undefined;
         \\    if (first === second || first.hourCycle !== cycle || second.hourCycle !== cycle ||
         \\        first.hour12 !== hour12 || second.hour12 !== hour12 || first.hour !== expectedHour || second.hour !== expectedHour ||
-        \\        first.dayPeriod !== expectedDayPeriod || second.dayPeriod !== expectedDayPeriod) return false;
+        \\        first.dayPeriod !== undefined || second.dayPeriod !== undefined) return false;
         \\    var keys = Object.keys(first).join(",");
         \\    if (cycle === undefined ? keys !== noHourKeys :
-        \\        (hour12 ? keys !== twelveHourKeys : keys !== twentyFourHourKeys)) return false;
+        \\        keys !== hourKeys) return false;
         \\    var parts = hourCycleFormatters[index].formatToParts(43200000);
         \\    var dayPeriodPart = undefined;
         \\    for (var partIndex = 0; partIndex < parts.length; partIndex++)
         \\      if (parts[partIndex].type === "dayPeriod") dayPeriodPart = parts[partIndex].value;
-        \\    if (expectedDayPeriod === undefined ? dayPeriodPart !== undefined : dayPeriodPart !== "PM") return false;
+        \\    if (dayPeriodPart !== (hour12 ? "PM" : undefined)) return false;
         \\    first.hourCycle = "mutated";
         \\    first.hour12 = !hour12;
         \\    first.dayPeriod = "mutated";
         \\    var third = hourCycleFormatters[index].resolvedOptions();
         \\    if (third.hourCycle !== cycle || third.hour12 !== hour12 || third.hour !== expectedHour ||
-        \\        third.dayPeriod !== expectedDayPeriod || Object.keys(third).join(",") !== keys) return false;
+        \\        third.dayPeriod !== undefined || Object.keys(third).join(",") !== keys) return false;
         \\  }
         \\  return true;
         \\}
@@ -19893,11 +19897,11 @@ test "Intl.DateTimeFormat hour-cycle reflection agrees in tree-walker and requir
         \\  var koreanOptions = korean.resolvedOptions();
         \\  var flexiblePatternOptions = flexiblePattern.resolvedOptions();
         \\  var clockOptions = clock.resolvedOptions();
-        \\  if (basicOptions.dayPeriod !== "short" || bestOptions.dayPeriod !== "short" ||
+        \\  if (basicOptions.dayPeriod !== undefined || bestOptions.dayPeriod !== undefined ||
         \\      flexibleOptions.dayPeriod !== "long" || droppedOptions.dayPeriod !== undefined ||
         \\      droppedOptions.hour !== "2-digit" || styleOptions.dayPeriod !== undefined ||
         \\      Object.keys(styleOptions).join(",") !== "locale,calendar,numberingSystem,timeZone,hourCycle,hour12,timeStyle" ||
-        \\      germanOptions.dayPeriod !== "short" || japaneseOptions.hour !== "numeric" ||
+        \\      germanOptions.dayPeriod !== undefined || japaneseOptions.hour !== "numeric" ||
         \\      koreanOptions.hour !== "numeric" || koreanOptions.minute !== "numeric" || koreanOptions.second !== "numeric" ||
         \\      flexiblePatternOptions.dayPeriod !== "short" || flexiblePatternOptions.hour !== "numeric" ||
         \\      clockOptions.hour !== "2-digit" ||
@@ -19922,7 +19926,7 @@ test "Intl.DateTimeFormat hour-cycle reflection agrees in tree-walker and requir
         \\    if (basicRangeParts[index].type === "dayPeriod") basicRangeHasPeriod = true;
         \\  for (var index = 0; index < droppedRangeParts.length; index++)
         \\    if (droppedRangeParts[index].type === "dayPeriod") droppedRangeHasPeriod = true;
-        \\  return flexiblePeriod === "in the morning" && stylePeriod === "AM" && flexiblePatternPeriod === "in the afternoon" &&
+        \\  return flexiblePeriod === "in the morning" && stylePeriod === "AM" && flexiblePatternPeriod === "下午" &&
         \\    basic.format(3600000).indexOf("AM") >= 0 && flexible.format(3600000).indexOf("in the morning") >= 0 &&
         \\    basic.formatRange(3600000, 43200000).indexOf("AM") >= 0 && basicRangeHasPeriod && !droppedRangeHasPeriod &&
         \\    clock.format(3723000) === "01:02:03";
