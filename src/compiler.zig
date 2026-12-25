@@ -5416,7 +5416,7 @@ pub const Compiler = struct {
             false;
         if (lexical_scope) {
             try self.pushLexicalScope();
-            if (captured_binding) {
+            if (environment_binding) {
                 if (target.* == .identifier)
                     try self.scope.?.addEnvironmentLexical(self.arena, target.identifier, decl_kind.? == .@"const")
                 else
@@ -5755,12 +5755,16 @@ pub const Compiler = struct {
                 // resolved targets share the enclosing bytecode state.
                 try self.compilePattern(target, val, mode);
             },
+            .call => if (patternModeIsAssignment(mode))
+                try self.emitCallTargetRejection(target, .assignment, false)
+            else
+                return error.Unsupported,
             else => return error.Unsupported, // member handled separately (ordered ref eval)
         }
     }
 
-    fn emitPatternDefault(self: *Compiler, default: *Node, target: *Node, val: ActivationTemp) CompileError!void {
-        try self.compileNamedExpr(default, if (target.* == .identifier) target.identifier else null);
+    fn emitPatternDefault(self: *Compiler, default: *Node, target: *Node, target_parenthesized: bool, val: ActivationTemp) CompileError!void {
+        try self.compileNamedExpr(default, if (target.* == .identifier and !target_parenthesized) target.identifier else null);
         try self.emitStoreActivationTempDiscard(val);
     }
 
@@ -5773,6 +5777,7 @@ pub const Compiler = struct {
         binding: u32,
         member: MemberRef,
         super: CompiledSuperRef,
+        call_target: void,
     };
 
     fn isUnresolvedPrivateName(name: []const u8) bool {
@@ -5827,6 +5832,10 @@ pub const Compiler = struct {
             },
             .super_member => if (patternModeIsAssignment(mode))
                 return .{ .super = try self.compileSuperRef(t, false, false) },
+            .call => if (patternModeIsAssignment(mode)) {
+                try self.emitCallTargetRejection(t, .assignment, false);
+                return .{ .call_target = {} };
+            },
             else => return null,
         }
         return null;
@@ -5835,6 +5844,7 @@ pub const Compiler = struct {
     /// Store `val` through an already-evaluated member or super Reference.
     fn storePatternAssignmentRef(self: *Compiler, target: *Node, ref: PatternAssignmentRef, val: ActivationTemp) CompileError!void {
         switch (ref) {
+            .call_target => return,
             .binding => |reference| {
                 try self.emitLoadActivationTemp(val);
                 try self.emitStoreBindingReference(reference);
@@ -5958,7 +5968,7 @@ pub const Compiler = struct {
                 _ = try self.chunk.emit(.eq_strict, 0);
                 const has_val = try self.chunk.emit(.jump_if_false, 0);
                 if (elem.target) |target|
-                    try self.emitPatternDefault(d, target, ev)
+                    try self.emitPatternDefault(d, target, elem.target_parenthesized, ev)
                 else {
                     try self.compileExpr(d);
                     _ = try self.chunk.emit(.pop, 0);
@@ -6055,7 +6065,7 @@ pub const Compiler = struct {
                 _ = try self.chunk.emit(.load_undefined, 0);
                 _ = try self.chunk.emit(.eq_strict, 0);
                 const has_val = try self.chunk.emit(.jump_if_false, 0);
-                try self.emitPatternDefault(d, prop.target, ev);
+                try self.emitPatternDefault(d, prop.target, prop.target_parenthesized, ev);
                 self.chunk.patchToHere(has_val);
             }
             if (ref) |reference|
@@ -6390,6 +6400,7 @@ pub const Compiler = struct {
                 _ = try self.chunk.emit(.delete_super, 0);
             },
             .identifier => |name| {
+                const eval_extendable_depth = self.directEvalExtendableFrameDepth();
                 switch (self.resolve(name)) {
                     // A frame slot is a declarative binding and cannot be deleted.
                     // Activation-local block/with records may still shadow it, so
@@ -6403,10 +6414,15 @@ pub const Compiler = struct {
                     },
                     .upval => |upvalue| {
                         const environment_depth = self.environment_depth + upvalue.environment_depth;
-                        if (environment_depth == 0)
+                        const eval_may_shadow = if (eval_extendable_depth) |ed| ed < upvalue.depth else false;
+                        if (environment_depth == 0 and !eval_may_shadow)
                             _ = try self.chunk.emit(.load_false, 0)
                         else
-                            _ = try self.chunk.emitAB(.delete_name, try self.chunk.addName(name), environment_depth);
+                            _ = try self.chunk.emitAB(
+                                .delete_name,
+                                try self.chunk.addName(name),
+                                if (eval_may_shadow) bc.delete_name_full_environment_depth else environment_depth,
+                            );
                     },
                     // A scratch binding is declarative and nothing shadows it.
                     .scratch => _ = try self.chunk.emit(.load_false, 0),
@@ -7383,11 +7399,23 @@ pub const Compiler = struct {
         ch.patchToHere(to_return);
         // ECMA-262 27.6.3.8 AsyncGeneratorUnwrapYieldResumption awaits the
         // resumption value ONLY for `return` (before GetMethod(it, "return")),
-        // never for `next` or `throw`.
+        // never for `next` or `throw`. If awaiting rejects, ECMA-262 15.5.5
+        // converts the completion into ThrowCompletion and loops back to `top`
+        // so the rejection is forwarded to `inner.throw(err)`.
         if (async_d) {
+            const none = std.math.maxInt(u32);
+            const ph = try self.emitPushHandler(.push_handler, none, none);
             try self.emitLoadActivationTemp(recv_v);
             _ = try ch.emit(.await_op, 0);
             try self.emitStoreActivationTempDiscard(recv_v);
+            try self.emitPopHandler();
+            const to_after_unwrap = try ch.emit(.jump, 0);
+            ch.code.items[ph].a = @intCast(ch.here());
+            try self.emitStoreActivationTempDiscard(recv_v);
+            _ = try ch.emit(.load_const, try ch.addConst(Value.num(1)));
+            try self.emitStoreActivationTempDiscard(recv_k);
+            _ = try ch.emit(.jump, @intCast(top));
+            ch.patchToHere(to_after_unwrap);
         }
         // m = GetMethod(it, "return")
         try self.emitLoadActivationTemp(it);

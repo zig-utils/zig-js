@@ -53,6 +53,7 @@ pub const ObjPatProp = struct {
     key_expr: ?*Node = null,
     target: *Node,
     default: ?*Node = null,
+    target_parenthesized: bool = false,
 };
 
 /// One element in an array destructuring pattern: `target = default` (null
@@ -60,6 +61,7 @@ pub const ObjPatProp = struct {
 pub const ArrPatElem = struct {
     target: ?*Node = null,
     default: ?*Node = null,
+    target_parenthesized: bool = false,
 };
 
 /// Run-time state the engine attaches to a syntax node. It is not syntax: a

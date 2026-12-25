@@ -3394,7 +3394,11 @@ pub const Parser = struct {
                         rest = try self.exprToTarget(e.spread);
                     } else if (e.* == .assign) {
                         if (self.isParenWrapped(e)) return self.failWithReasonAt(.invalid_destructuring_assignment, self.cur().pos);
-                        try out.append(self.arena, .{ .target = try self.exprToTarget(e.assign.target), .default = e.assign.value });
+                        try out.append(self.arena, .{
+                            .target = try self.exprToTarget(e.assign.target),
+                            .default = e.assign.value,
+                            .target_parenthesized = self.isParenWrapped(e.assign.target),
+                        });
                     } else {
                         try out.append(self.arena, .{ .target = try self.exprToTarget(e) });
                     }
@@ -3433,7 +3437,13 @@ pub const Parser = struct {
                         rest_target = try self.exprToTarget(p.value);
                     } else if (p.value.* == .assign) {
                         if (self.isParenWrapped(p.value)) return self.failWithReasonAt(.invalid_destructuring_assignment, self.cur().pos);
-                        try out.append(self.arena, .{ .key = p.key, .key_expr = p.key_expr, .target = try self.exprToTarget(p.value.assign.target), .default = p.value.assign.value });
+                        try out.append(self.arena, .{
+                            .key = p.key,
+                            .key_expr = p.key_expr,
+                            .target = try self.exprToTarget(p.value.assign.target),
+                            .default = p.value.assign.value,
+                            .target_parenthesized = self.isParenWrapped(p.value.assign.target),
+                        });
                     } else {
                         try out.append(self.arena, .{ .key = p.key, .key_expr = p.key_expr, .target = try self.exprToTarget(p.value) });
                     }

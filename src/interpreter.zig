@@ -6160,15 +6160,24 @@ pub const Interpreter = struct {
             const cur_env = self.tempEnvRoot(env_root, env);
             const idx = cur_env.disposables.items.len - 1;
             const d = cur_env.disposables.items[idx];
-            cur_env.disposables.shrinkRetainingCapacity(idx);
+            // Root method and value BEFORE removing from `disposables`, because
+            // a moving GC during `callValueWithThis` can relocate both cells.
+            const disp_roots = try self.pushTempRootSlice(&.{ d.method, d.value });
+            defer self.restoreTempRoots(disp_roots);
+            self.tempEnvRoot(env_root, env).disposables.shrinkRetainingCapacity(idx);
             var dispose_err: ?Value = null;
             // The caller awaits the returned value and resumes with another
             // step; the error accumulated so far must already be back on the
             // record, or a body throw seeded before an async resource is lost.
-            if (d.method.isUndefined()) {
-                if (d.is_async and !cur_env.dispose_has_awaited) cur_env.dispose_needs_await = true;
+            if (self.tempRoot(disp_roots, d.method).isUndefined()) {
+                const post_env = self.tempEnvRoot(env_root, env);
+                if (d.is_async and !post_env.dispose_has_awaited) post_env.dispose_needs_await = true;
                 continue;
-            } else if (self.callValueWithThis(d.method, &.{}, d.value)) |rv| {
+            } else if (self.callValueWithThis(
+                self.tempRoot(disp_roots, d.method),
+                &.{},
+                self.tempRoot(disp_roots + 1, d.value),
+            )) |rv| {
                 const post_env = self.tempEnvRoot(env_root, env);
                 if (d.is_async) {
                     post_env.dispose_has_awaited = true;
@@ -6195,7 +6204,10 @@ pub const Interpreter = struct {
                 if (has_pending) {
                     const prev = self.tempRoot(pending_root, pending_val);
                     const cur_err = self.tempRoot(err_root, this_err);
-                    const wrapped = self.makeErrorWithArgs("SuppressedError", &.{ cur_err, prev }) catch self.tempRoot(err_root, this_err);
+                    const wrapped = self.makeErrorWithArgs("SuppressedError", &.{ cur_err, prev }) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => self.tempRoot(err_root, this_err),
+                    };
                     pending_val = wrapped;
                     self.setTempRoot(pending_root, wrapped);
                 } else {
@@ -10487,12 +10499,12 @@ pub const Interpreter = struct {
             .spread => |x| .{ .spread = try self.deepCopyNodeInto(alloc, x) },
             .obj_pattern => |pat| blk: {
                 const props = try alloc.alloc(ast.ObjPatProp, pat.props.len);
-                for (pat.props, 0..) |p, i| props[i] = .{ .key = p.key, .key_expr = try self.deepCopyOptInto(alloc, p.key_expr), .target = try self.deepCopyNodeInto(alloc, p.target), .default = try self.deepCopyOptInto(alloc, p.default) };
+                for (pat.props, 0..) |p, i| props[i] = .{ .key = p.key, .key_expr = try self.deepCopyOptInto(alloc, p.key_expr), .target = try self.deepCopyNodeInto(alloc, p.target), .default = try self.deepCopyOptInto(alloc, p.default), .target_parenthesized = p.target_parenthesized };
                 break :blk .{ .obj_pattern = .{ .props = props, .rest = try self.deepCopyOptInto(alloc, pat.rest) } };
             },
             .arr_pattern => |pat| blk: {
                 const elems = try alloc.alloc(ast.ArrPatElem, pat.elems.len);
-                for (pat.elems, 0..) |el, i| elems[i] = .{ .target = try self.deepCopyOptInto(alloc, el.target), .default = try self.deepCopyOptInto(alloc, el.default) };
+                for (pat.elems, 0..) |el, i| elems[i] = .{ .target = try self.deepCopyOptInto(alloc, el.target), .default = try self.deepCopyOptInto(alloc, el.default), .target_parenthesized = el.target_parenthesized };
                 break :blk .{ .arr_pattern = .{ .elems = elems, .rest = try self.deepCopyOptInto(alloc, pat.rest) } };
             },
             .var_decl => |vd| .{ .var_decl = .{ .kind = vd.kind, .name = vd.name, .init = try self.deepCopyOptInto(alloc, vd.init), .dispose = vd.dispose, .await_offset = vd.await_offset } },
@@ -20637,7 +20649,7 @@ pub const Interpreter = struct {
             var v = try self.getProperty(self.tempRoot(source_root, val), key);
             if (v.isUndefined()) {
                 if (prop.default) |d| {
-                    v = if (prop.target.* == .identifier) try self.evalNamed(d, prop.target.identifier) else try self.eval(d);
+                    v = if (prop.target.* == .identifier and !prop.target_parenthesized) try self.evalNamed(d, prop.target.identifier) else try self.eval(d);
                 }
             }
             if (property_reference) |*reference| {
@@ -20806,7 +20818,7 @@ pub const Interpreter = struct {
             if (elem.target) |t| {
                 if (v.isUndefined()) {
                     if (elem.default) |d| {
-                        v = if (t.* == .identifier) try self.evalNamed(d, t.identifier) else try self.eval(d);
+                        v = if (t.* == .identifier and !elem.target_parenthesized) try self.evalNamed(d, t.identifier) else try self.eval(d);
                     }
                 }
                 if (property_reference) |*reference| {
