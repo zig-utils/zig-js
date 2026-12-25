@@ -239,7 +239,8 @@ pub const ClassExpr = struct {
 };
 pub const TaggedTemplate = struct { tag: *Node, cooked: []?[]const u8, raw: [][]const u8, exprs: []*Node, source: []const u8 = "" };
 pub const ForIn = struct { decl_kind: ?DeclKind, target: *Node, var_init: ?*Node = null, iterable: *Node, body: *Node, is_of: bool, is_await: bool = false, dispose: u8 = 0, await_offset: usize = 0 };
-pub const ImportDecl = struct { specifier: []const u8, entries: []ImportEntry, attr_type: []const u8 = "", deferred: bool = false };
+pub const ImportAttribute = struct { key: []const u8, value: []const u8 };
+pub const ImportDecl = struct { specifier: []const u8, entries: []ImportEntry, attr_type: []const u8 = "", attributes: []ImportAttribute = &.{}, deferred: bool = false };
 
 pub const Node = union(enum) {
     // expressions
@@ -444,6 +445,7 @@ pub const ExportNode = struct {
     entries: []ExportEntry = &.{},
     from: []const u8 = "",
     attr_type: []const u8 = "",
+    attributes: []ImportAttribute = &.{},
     star: bool = false,
     star_as: []const u8 = "",
 };

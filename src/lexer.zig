@@ -2750,10 +2750,11 @@ fn bracePosIsObject(prev_kind: TokenKind, prev_keyword: Keyword) bool {
         .shr,
         .ushr,
         => true,
-        // Expression-introducing keywords (but NOT do/else/case/default, which
-        // introduce a block/clause body).
+        // Expression-introducing keywords (but NOT do/else/case, which introduce
+        // a statement/clause body; `default` directly before `{` is always
+        // `export default { ... }`, as `switch` uses `default:`).
         .identifier => switch (prev_keyword) {
-            .@"return", .typeof, .instanceof, .in, .new, .delete, .void, .throw => true,
+            .@"return", .typeof, .instanceof, .in, .new, .delete, .void, .throw, .yield, .await, .default => true,
             else => false,
         },
         else => false,

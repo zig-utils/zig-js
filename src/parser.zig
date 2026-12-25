@@ -2860,15 +2860,40 @@ pub const Parser = struct {
     /// A ModuleItem: an `import`/`export` declaration or an ordinary statement.
     fn parseModuleItem(self: *Parser) ParseError!*Node {
         const t = self.cur();
-        if (t.kind == .identifier) {
+        if (t.kind == .identifier and !t.escaped_identifier) {
             // `import` declaration — but `import(` (dynamic) and `import.meta`
             // are expressions, so only treat it as a declaration otherwise.
             if (t.keyword == .import and !self.peekIs(1, .lparen) and !self.peekIs(1, .dot))
                 return self.parseImportDecl();
-            if (t.keyword == .@"export") return self.parseExportDecl();
+            if (t.keyword == .@"export") return self.parseExportDecl(false);
+        }
+        // Decorated export (`@dec export class C {}`, `@dec export default class {}`)
+        // or decorated class declaration (`@dec class C {}`) at module top level.
+        if (t.kind == .at) {
+            const start_location = try self.statementLocationAt(t.pos);
+            try self.parseDecorators();
+            const after = self.cur();
+            if (after.kind == .identifier and !after.escaped_identifier and after.keyword == .@"export") {
+                return self.parseExportDecl(true);
+            }
+            if (!self.isContextual("class")) return self.failWithTokenReason(.unexpected_token);
+            const cls = try self.parseClassExpr();
+            if (cls.class_expr.name.len == 0) return self.failWithTokenReason(.expected_token);
+            const decl = try self.alloc(.{ .var_decl = .{ .kind = .let, .name = cls.class_expr.name, .init = cls } });
+            try self.statement_locations.append(self.arena, .{
+                .node = decl,
+                .location = start_location,
+                .debugger_statement = false,
+            });
+            return decl;
         }
         return self.parseStatement();
     }
+
+    const ParsedImportAttributes = struct {
+        attr_type: []const u8 = "",
+        attributes: []ast.ImportAttribute = &.{},
+    };
 
     /// `import "spec";` | `import default, * as ns, { a as b } from "spec";`
     fn parseImportDecl(self: *Parser) ParseError!*Node {
@@ -2877,9 +2902,9 @@ pub const Parser = struct {
         // Bare side-effect import: `import "spec";`
         if (self.check(.string)) {
             const spec = self.advance().text;
-            const at = try self.parseImportAttributesOpt();
+            const attrs = try self.parseImportAttributesOpt();
             try self.consumeStatementTerminator();
-            return self.alloc(.{ .import_decl = try self.box(ast.ImportDecl{ .specifier = spec, .entries = &.{}, .attr_type = at }) });
+            return self.alloc(.{ .import_decl = try self.box(ast.ImportDecl{ .specifier = spec, .entries = &.{}, .attr_type = attrs.attr_type, .attributes = attrs.attributes }) });
         }
         // Source-phase import: `import source [no LineTerminator here] x from "mod"`.
         // The contextual keyword is only recognized when a binding on the same line
@@ -2893,9 +2918,9 @@ pub const Parser = struct {
             try entries.append(self.arena, .{ .imported = "source", .local = name });
             try self.expectContextual("from");
             const spec = if (self.check(.string)) self.advance().text else return self.failWithTokenReason(.expected_module_specifier);
-            const at = try self.parseImportAttributesOpt();
+            const attrs = try self.parseImportAttributesOpt();
             try self.consumeStatementTerminator();
-            return self.alloc(.{ .import_decl = try self.box(ast.ImportDecl{ .specifier = spec, .entries = entries.items, .attr_type = at }) });
+            return self.alloc(.{ .import_decl = try self.box(ast.ImportDecl{ .specifier = spec, .entries = entries.items, .attr_type = attrs.attr_type, .attributes = attrs.attributes }) });
         }
         // Deferred namespace import: `import defer [no LineTerminator here] * as ns from "m"`.
         // `defer` is a contextual keyword recognized only when followed on the same line
@@ -2933,20 +2958,21 @@ pub const Parser = struct {
         }
         try self.expectContextual("from");
         const spec = if (self.check(.string)) self.advance().text else return self.failWithTokenReason(.expected_module_specifier);
-        const at = try self.parseImportAttributesOpt();
+        const attrs = try self.parseImportAttributesOpt();
         try self.consumeStatementTerminator();
-        return self.alloc(.{ .import_decl = try self.box(ast.ImportDecl{ .specifier = spec, .entries = entries.items, .attr_type = at, .deferred = deferred }) });
+        return self.alloc(.{ .import_decl = try self.box(ast.ImportDecl{ .specifier = spec, .entries = entries.items, .attr_type = attrs.attr_type, .attributes = attrs.attributes, .deferred = deferred }) });
     }
 
     /// Static import attributes: `with { key: "value", ... }` (ECMA-262 16.2.2
     /// permits LineTerminator before `WithClause`). Validates the clause shape
-    /// and duplicate keys, and returns the value of the `type` attribute (`""`
-    /// when absent) — which selects the imported module's type (e.g. `"json"`).
-    fn parseImportAttributesOpt(self: *Parser) ParseError![]const u8 {
-        if (!self.checkContextual("with")) return "";
+    /// and duplicate keys, preserves all parsed attributes, and surfaces the
+    /// `type` attribute (`""` when absent) for module type selection.
+    fn parseImportAttributesOpt(self: *Parser) ParseError!ParsedImportAttributes {
+        if (!self.checkContextual("with")) return .{};
         _ = self.advance();
         try self.expect(.lbrace);
         var keys = self.secureStringMap(void);
+        var attrs: std.ArrayListUnmanaged(ast.ImportAttribute) = .empty;
         var type_value: []const u8 = "";
         while (!self.check(.rbrace)) {
             const key_token = self.cur();
@@ -2956,11 +2982,12 @@ pub const Parser = struct {
             try self.expect(.colon);
             if (!self.check(.string)) return self.failWithTokenReason(.expected_import_attribute_value);
             const val = self.advance().text;
+            try attrs.append(self.arena, .{ .key = key, .value = val });
             if (std.mem.eql(u8, key, "type")) type_value = val;
             if (!self.match(.comma)) break;
         }
         try self.expect(.rbrace);
-        return type_value;
+        return .{ .attr_type = type_value, .attributes = attrs.items };
     }
 
     /// `{ a, b as c, "str" as d }` import bindings.
@@ -2988,12 +3015,13 @@ pub const Parser = struct {
     }
 
     /// `export` in all its forms.
-    fn parseExportDecl(self: *Parser) ParseError!*Node {
+    fn parseExportDecl(self: *Parser, has_leading_decorators: bool) ParseError!*Node {
         _ = self.advance(); // `export`
         const node = try self.arena.create(ast.ExportNode);
         node.* = .{};
 
         if (self.check(.star)) {
+            if (has_leading_decorators) return self.failWithTokenReason(.unexpected_token);
             // `export * from "m"` / `export * as ns from "m"`
             _ = self.advance();
             node.star = true;
@@ -3004,11 +3032,14 @@ pub const Parser = struct {
             try self.expectContextual("from");
             if (!self.check(.string)) return self.failWithTokenReason(.expected_token);
             node.from = self.advance().text;
-            node.attr_type = try self.parseImportAttributesOpt();
+            const attrs = try self.parseImportAttributesOpt();
+            node.attr_type = attrs.attr_type;
+            node.attributes = attrs.attributes;
             try self.consumeStatementTerminator();
             return self.alloc(.{ .export_decl = node });
         }
         if (self.check(.lbrace)) {
+            if (has_leading_decorators) return self.failWithTokenReason(.unexpected_token);
             // `export { a, b as c }` [from "m"]
             var entries: std.ArrayListUnmanaged(ast.ExportEntry) = .empty;
             var referenced_module_export_offset: ?usize = null;
@@ -3030,7 +3061,9 @@ pub const Parser = struct {
                 _ = self.advance();
                 if (!self.check(.string)) return self.failWithTokenReason(.expected_token);
                 node.from = self.advance().text;
-                node.attr_type = try self.parseImportAttributesOpt();
+                const attrs = try self.parseImportAttributesOpt();
+                node.attr_type = attrs.attr_type;
+                node.attributes = attrs.attributes;
                 // Re-export: the names are imported from the source module, not local.
                 for (entries.items) |*e| {
                     e.imported = e.local;
@@ -3045,6 +3078,24 @@ pub const Parser = struct {
         }
         if (self.isContextual("default")) {
             _ = self.advance(); // `default`
+            if (has_leading_decorators) {
+                // `@dec export default class ...` only; decorators cannot appear
+                // both before `export` and after `export default`, nor on non-classes.
+                if (!self.isContextual("class")) return self.failWithTokenReason(.unexpected_token);
+                const cls = try self.parseClassExpr();
+                node.default_expr = cls;
+                node.default_name = cls.class_expr.name;
+                return self.alloc(.{ .export_decl = node });
+            }
+            // `export default @dec class ...`
+            if (self.check(.at)) {
+                try self.parseDecorators();
+                if (!self.isContextual("class")) return self.failWithTokenReason(.unexpected_token);
+                const cls = try self.parseClassExpr();
+                node.default_expr = cls;
+                node.default_name = cls.class_expr.name;
+                return self.alloc(.{ .export_decl = node });
+            }
             // `export default function/class …` binds a (possibly anonymous) name.
             if (self.isContextual("function") or (self.isContextual("async") and !self.cur().escaped_identifier and self.peekIsKeyword(1, "function") and self.noNewlineBefore(1))) {
                 // `export default function …` may be anonymous, so parse it as a
@@ -3073,7 +3124,12 @@ pub const Parser = struct {
         // (including decorated `class`) are valid after `export`.
         const t = self.cur();
         const decl_location = try self.statementLocationAt(t.pos);
-        const decl: *Node = if (self.check(.at)) blk: {
+        const decl: *Node = if (has_leading_decorators) blk: {
+            if (!self.isContextual("class")) return self.failWithTokenReason(.unexpected_token);
+            const cls = try self.parseClassExpr();
+            if (cls.class_expr.name.len == 0) return self.failWithTokenReason(.expected_token);
+            break :blk try self.alloc(.{ .var_decl = .{ .kind = .let, .name = cls.class_expr.name, .init = cls } });
+        } else if (self.check(.at)) blk: {
             try self.parseDecorators();
             if (!self.isContextual("class")) return self.failWithTokenReason(.unexpected_token);
             const cls = try self.parseClassExpr();
@@ -3105,6 +3161,9 @@ pub const Parser = struct {
     }
 
     /// A ModuleExportName: an identifier or a string literal (ES2022).
+    /// Import attribute keys (ECMA-262 16.2.2 `AttributeKey`) allow any string
+    /// literal including lone surrogates, whereas ModuleExportName requires
+    /// well-formed Unicode strings.
     fn moduleExportName(self: *Parser, context: ModuleExportNameContext) ParseError![]const u8 {
         const t = self.cur();
         if (t.kind != .identifier and t.kind != .string) return self.failWithToken(switch (context) {
@@ -3113,7 +3172,7 @@ pub const Parser = struct {
             .exported => .expected_exported_name,
             .import_attribute => .expected_import_attribute_key,
         }, t);
-        if (t.kind == .string and !isWellFormedStringValue(t.text))
+        if (t.kind == .string and context != .import_attribute and !isWellFormedStringValue(t.text))
             return self.failWithToken(.malformed_module_export_name, t);
         return self.advance().text;
     }
@@ -3157,6 +3216,7 @@ pub const Parser = struct {
         // A decorated class declaration: `@dec class C {…}`.
         if (self.check(.at)) {
             try self.parseDecorators();
+            if (!self.isContextual("class")) return self.failWithTokenReason(.unexpected_token);
             const cls = try self.parseClassExpr();
             if (cls.class_expr.name.len == 0)
                 return self.failWithTokenReason(.expected_token);
@@ -3181,7 +3241,8 @@ pub const Parser = struct {
                 },
                 .await => if (!t.escaped_identifier and (self.in_async or !self.using_allowed) and
                     self.peekIsKeyword(1, "using") and self.noNewlineBefore(1) and
-                    self.peekKind(2) == .identifier and self.noNewlineBefore(2))
+                    self.peekKind(2) == .identifier and self.noNewlineBefore(2) and
+                    !isReservedWord(self.tokenAt(self.pos + 2).text))
                 {
                     if (!self.using_allowed) return self.failWithReasonAt(.using_declaration_invalid_context, t.pos);
                     _ = self.advance(); // await
@@ -3222,7 +3283,7 @@ pub const Parser = struct {
                     _ = self.advance();
                     const label_token = self.cur();
                     const label = self.optionalLabel();
-                    _ = self.match(.semicolon);
+                    try self.consumeStatementTerminator();
                     if (label == null and self.iter_depth == 0 and self.switch_depth == 0) return self.failWithReasonAt(.break_outside_loop_or_switch, t.pos);
                     if (label) |name| {
                         if (!labelListContains(self.active_labels.items, name)) return self.failWithToken(.undeclared_label, label_token);
@@ -3233,7 +3294,7 @@ pub const Parser = struct {
                     _ = self.advance();
                     const label_token = self.cur();
                     const label = self.optionalLabel();
-                    _ = self.match(.semicolon);
+                    try self.consumeStatementTerminator();
                     if (label) |name| {
                         if (!labelListContains(self.active_labels.items, name)) return self.failWithToken(.undeclared_label, label_token);
                         if (!labelListContains(self.continue_labels.items, name)) return self.failWithToken(.continue_non_loop_label, label_token);
@@ -4804,7 +4865,7 @@ pub const Parser = struct {
         switch (self.current_token.kind) {
             .identifier => {
                 // `yield` is an AssignmentExpression-level production inside generators.
-                if (self.in_generator and self.current_token.keyword == .yield) return self.parseYield();
+                if (self.in_generator and self.current_token.keyword == .yield and !self.current_token.escaped_identifier) return self.parseYield();
                 // Async arrows: `async x => ...` and `async (a, b) => ...`. (`async` here
                 // is a contextual keyword; a `=>` must follow its parameter list.)
                 // An escaped `async` (`async`) is never the contextual keyword, so it
@@ -5695,7 +5756,7 @@ pub const Parser = struct {
         const t = self.current_token;
         const entry = bin_info_table[@intFromEnum(t.kind)];
         if (entry.bp != 0) return entry;
-        if (t.kind == .identifier) {
+        if (t.kind == .identifier and !t.escaped_identifier) {
             if (t.keyword == .instanceof) return .{ .bp = 7, .binary = .instanceof };
             // `[~In]` (classic for-init): a top-level `in` is not a binary operator.
             if (!self.no_in and t.keyword == .in) return .{ .bp = 7, .binary = .in_op };
@@ -5768,10 +5829,10 @@ pub const Parser = struct {
         switch (self.current_token.kind) {
             .identifier => {
                 const t = self.current_token;
-                switch (t.keyword) {
+                if (!t.escaped_identifier) switch (t.keyword) {
                     .await => {
                         // `await expr` — a unary operator, only inside an async function body.
-                        if (self.in_async and !t.escaped_identifier) {
+                        if (self.in_async) {
                             const await_token = self.advance();
                             if (self.parsing_parameter_suspension_diagnostic != null and switch (self.cur().kind) {
                                 .rparen, .rbracket, .rbrace, .comma, .eof => true,
@@ -6616,7 +6677,8 @@ pub const Parser = struct {
                 _ = try self.parseExpression();
                 try self.expect(.rparen);
             } else {
-                if (!self.check(.identifier) and !self.check(.private_name))
+                // DecoratorMemberExpression starts with IdentifierReference, never PrivateIdentifier.
+                if (!self.check(.identifier))
                     return self.failWithToken(.unexpected_token, at_token);
                 _ = self.advance(); // IdentifierReference
                 while (self.check(.dot)) {
@@ -6676,7 +6738,10 @@ pub const Parser = struct {
             try member_offsets.append(self.scratch_allocator, self.cur().pos);
             var is_static = false;
             // An escaped `static` (`static`) is never the contextual keyword.
-            if (isKeyword(self.cur(), "static") and !self.cur().escaped_identifier and self.peekKind(1) != .semicolon and self.peekKind(1) != .lparen and self.peekKind(1) != .assign) {
+            if (isKeyword(self.cur(), "static") and !self.cur().escaped_identifier and
+                self.peekKind(1) != .semicolon and self.peekKind(1) != .lparen and
+                self.peekKind(1) != .assign and self.peekKind(1) != .rbrace)
+            {
                 is_static = true;
                 _ = self.advance();
             }
@@ -6773,6 +6838,8 @@ pub const Parser = struct {
             }
             const pn = try self.parsePropertyName();
             if (self.check(.lparen)) {
+                // `accessor` modifier is only valid on auto-accessor fields, never methods or constructors.
+                if (saw_auto_accessor) return self.failWithTokenReason(.unexpected_token);
                 // Method.
                 const func = try self.parseMethodTail(pn.key, gen_method, async_method, member_start, .none);
                 const is_ctor = !is_static and !gen_method and !async_method and !pn.is_private and pn.expr == null and std.mem.eql(u8, pn.key, "constructor");
@@ -7838,6 +7905,7 @@ pub const Parser = struct {
         // A decorated class expression: `@dec class {…}`.
         if (cur_tok.kind == .at) {
             try self.parseDecorators();
+            if (!self.isContextual("class")) return self.failWithTokenReason(.unexpected_token);
             return self.parseClassExpr();
         }
         if (cur_tok.kind == .regex or cur_tok.kind == .slash or cur_tok.kind == .slash_eq) return self.parseRegexLiteralFromSlash();
