@@ -588,11 +588,10 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
         .v128_load => {
             const addr = c.popVVal();
             const mb = try c.emitMemBoundsCheck(addr, instr.imm.simd_memarg.memarg, 16, 0);
-            try c.asm_.loadDqu(temp_xmm, mb.mem);
+            const dst = try c.allocXmm();
+            try c.asm_.loadDqu(dst, mb.mem);
             if (mb.ea) |ea| c.releaseGpr(ea);
             if (mb.base_reg) |br| c.releaseGpr(br);
-            const dst = try c.allocXmm();
-            try c.asm_.movdqa(dst, temp_xmm);
             try c.vstack.append(c.allocator, .{ .v128_xmm = dst });
         },
         .v128_store => {
@@ -608,30 +607,32 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
         .v128_load32_zero => {
             const addr = c.popVVal();
             const mb = try c.emitMemBoundsCheck(addr, instr.imm.simd_memarg.memarg, 4, 0);
+            // Allocate destination XMM before touching `temp_gpr` (`r11`), since
+            // `allocXmm()` spilling can clobber `temp_gpr` (#229).
+            const dst = try c.allocXmm();
             try c.asm_.load32(temp_gpr, mb.mem);
             if (mb.ea) |ea| c.releaseGpr(ea);
             if (mb.base_reg) |br| c.releaseGpr(br);
-            const dst = try c.allocXmm();
             try c.asm_.movdFromGpr(dst, temp_gpr);
             try c.vstack.append(c.allocator, .{ .v128_xmm = dst });
         },
         .v128_load64_zero => {
             const addr = c.popVVal();
             const mb = try c.emitMemBoundsCheck(addr, instr.imm.simd_memarg.memarg, 8, 0);
+            const dst = try c.allocXmm();
             try c.asm_.load64(temp_gpr, mb.mem);
             if (mb.ea) |ea| c.releaseGpr(ea);
             if (mb.base_reg) |br| c.releaseGpr(br);
-            const dst = try c.allocXmm();
             try c.asm_.movqFromGpr(dst, temp_gpr);
             try c.vstack.append(c.allocator, .{ .v128_xmm = dst });
         },
         .v128_load8_splat => {
             const addr = c.popVVal();
             const mb = try c.emitMemBoundsCheck(addr, instr.imm.simd_memarg.memarg, 1, 0);
+            const dst = try c.allocXmm();
             try c.asm_.load8ZeroExt(temp_gpr, mb.mem);
             if (mb.ea) |ea| c.releaseGpr(ea);
             if (mb.base_reg) |br| c.releaseGpr(br);
-            const dst = try c.allocXmm();
             try c.asm_.movdFromGpr(dst, temp_gpr);
             try c.asm_.pxor(temp_xmm, temp_xmm);
             try c.asm_.pshufb(dst, temp_xmm);
@@ -640,10 +641,10 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
         .v128_load16_splat => {
             const addr = c.popVVal();
             const mb = try c.emitMemBoundsCheck(addr, instr.imm.simd_memarg.memarg, 2, 0);
+            const dst = try c.allocXmm();
             try c.asm_.load16ZeroExt(temp_gpr, mb.mem);
             if (mb.ea) |ea| c.releaseGpr(ea);
             if (mb.base_reg) |br| c.releaseGpr(br);
-            const dst = try c.allocXmm();
             try c.asm_.movdFromGpr(dst, temp_gpr);
             try c.asm_.pshuflw(dst, dst, 0);
             try c.asm_.pshufd(dst, dst, 0);
@@ -652,10 +653,10 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
         .v128_load32_splat => {
             const addr = c.popVVal();
             const mb = try c.emitMemBoundsCheck(addr, instr.imm.simd_memarg.memarg, 4, 0);
+            const dst = try c.allocXmm();
             try c.asm_.load32(temp_gpr, mb.mem);
             if (mb.ea) |ea| c.releaseGpr(ea);
             if (mb.base_reg) |br| c.releaseGpr(br);
-            const dst = try c.allocXmm();
             try c.asm_.movdFromGpr(dst, temp_gpr);
             try c.asm_.pshufd(dst, dst, 0);
             try c.vstack.append(c.allocator, .{ .v128_xmm = dst });
@@ -663,10 +664,10 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
         .v128_load64_splat => {
             const addr = c.popVVal();
             const mb = try c.emitMemBoundsCheck(addr, instr.imm.simd_memarg.memarg, 8, 0);
+            const dst = try c.allocXmm();
             try c.asm_.load64(temp_gpr, mb.mem);
             if (mb.ea) |ea| c.releaseGpr(ea);
             if (mb.base_reg) |br| c.releaseGpr(br);
-            const dst = try c.allocXmm();
             try c.asm_.movqFromGpr(dst, temp_gpr);
             try c.asm_.punpcklqdq(dst, dst);
             try c.vstack.append(c.allocator, .{ .v128_xmm = dst });
@@ -680,10 +681,10 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
         => {
             const addr = c.popVVal();
             const mb = try c.emitMemBoundsCheck(addr, instr.imm.simd_memarg.memarg, 8, 0);
+            const dst = try c.allocXmm();
             try c.asm_.load64(temp_gpr, mb.mem);
             if (mb.ea) |ea| c.releaseGpr(ea);
             if (mb.base_reg) |br| c.releaseGpr(br);
-            const dst = try c.allocXmm();
             try c.asm_.movqFromGpr(dst, temp_gpr);
             switch (op) {
                 .v128_load8x8_s => try c.asm_.pmovsxbw(dst, dst),

@@ -18,8 +18,26 @@ const aarch64 = @import("../jit/aarch64.zig");
 const executable_memory = @import("../jit/executable_memory.zig");
 const backend_contract = @import("../jit/backend_contract.zig");
 const runtime_threads = @import("../runtime_threads.zig");
+const agent = @import("../agent.zig");
 pub const tier_policy = @import("../jit/tier_policy.zig");
 pub const observability = @import("../jit/native_observability.zig");
+
+pub fn funcBodyHasCalls(body: *const types.FuncBody) bool {
+    for (body.instrs) |instr| {
+        if (instr.op == .call or instr.op == .call_indirect or instr.op == .return_call or instr.op == .return_call_indirect) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn funcNeedsV128(fty: types.FuncType, body: *const types.FuncBody) bool {
+    for (fty.params) |vt| if (vt == .v128) return true;
+    for (fty.results) |vt| if (vt == .v128) return true;
+    for (body.locals) |vt| if (vt == .v128) return true;
+    for (body.instrs) |instr| if (instr.op == .simd) return true;
+    return false;
+}
 
 const Assembler = aarch64.Assembler;
 const Condition = aarch64.Condition;
@@ -257,6 +275,7 @@ pub const CompiledFunc = struct {
     has_loops: bool,
     has_v128: bool,
     used_optimizer: bool = false,
+    upgrading: bool = false,
     unwind: observability.UnwindPlan = .none,
     obs: ?*ObservabilityRecord = null,
     /// When false, `memory` is a placeholder and `shared_code` is a borrowed
@@ -304,9 +323,13 @@ const FuncSlotState = union(enum) {
 
 /// Per-instance owner of native baseline artifacts, runtime tables, and stats.
 pub const Store = struct {
-    lock: std.atomic.Mutex = .unlocked,
+    lock: std.Io.Mutex = .init,
     gpa: std.mem.Allocator,
     slots: []FuncSlotState,
+    /// Lock-free published immutable dispatch snapshots indexed by defined function index (#235).
+    published_entries: []std.atomic.Value(?*const CompiledEntry),
+    /// Heap-owned immutable `CompiledEntry` snapshots retained until `Store.deinit()`.
+    owned_entries: std.ArrayListUnmanaged(*CompiledEntry) = .empty,
     /// Stable pointer table indexed by defined function index (`0` = uncompiled/rejected or v128-stride).
     call_entries: []usize,
     /// Stable pointer table for 16-byte-stride (`has_v128`) compiled functions.
@@ -328,6 +351,8 @@ pub const Store = struct {
     /// Refcounted shared packed RX AOT owners retained until all observability
     /// nodes and function slots are torn down in Store.deinit (#480 / #499 / #1275).
     shared_code_owners: std.ArrayListUnmanaged(SharedCodeOwner) = .empty,
+    native_entries_atomic: std.atomic.Value(usize) = .init(0),
+    native_traps_atomic: std.atomic.Value(usize) = .init(0),
     stats: Stats = .{},
 
     pub fn init(gpa: std.mem.Allocator, defined_func_count: usize, global_ptrs: []*anyopaque, code_budget_bytes: usize) error{OutOfMemory}!*Store {
@@ -336,6 +361,9 @@ pub const Store = struct {
         const slots = try gpa.alloc(FuncSlotState, defined_func_count);
         errdefer gpa.free(slots);
         @memset(slots, .uncompiled);
+        const published_entries = try gpa.alloc(std.atomic.Value(?*const CompiledEntry), defined_func_count);
+        errdefer gpa.free(published_entries);
+        for (published_entries) |*slot| slot.* = .init(null);
         const entries = try gpa.alloc(usize, defined_func_count);
         errdefer gpa.free(entries);
         @memset(entries, 0);
@@ -345,6 +373,7 @@ pub const Store = struct {
         store.* = .{
             .gpa = gpa,
             .slots = slots,
+            .published_entries = published_entries,
             .call_entries = entries,
             .call_entries_v128 = entries_v128,
             .global_ptrs = global_ptrs.ptr,
@@ -354,16 +383,20 @@ pub const Store = struct {
         return store;
     }
 
+    fn freeObservabilityRecord(gpa: std.mem.Allocator, obs: *ObservabilityRecord) void {
+        if (obs.publication) |*pub_| pub_.deinit();
+        gpa.free(obs.symbol_name);
+        gpa.free(obs.function_name);
+        gpa.destroy(obs);
+    }
+
     fn retireAndFreeCompiled(self: *Store, compiled: *CompiledFunc) void {
         // Retire & unregister signal-safe metadata and external debugger/profiler
         // publications BEFORE releasing executable memory (#501 / #1165).
         if (compiled.obs) |obs| {
             obs.node.retired.store(true, .release);
             self.observability_registry.unregister(&obs.node);
-            if (obs.publication) |*pub_| pub_.deinit();
-            self.gpa.free(obs.symbol_name);
-            self.gpa.free(obs.function_name);
-            self.gpa.destroy(obs);
+            freeObservabilityRecord(self.gpa, obs);
             compiled.obs = null;
         }
         if (compiled.owns_memory) {
@@ -388,12 +421,26 @@ pub const Store = struct {
             owner.release(owner.ctx);
         }
         self.shared_code_owners.deinit(self.gpa);
+        for (self.owned_entries.items) |entry_ptr| {
+            self.gpa.destroy(entry_ptr);
+        }
+        self.owned_entries.deinit(self.gpa);
+        self.gpa.free(self.published_entries);
         if (self.profiles) |p| self.gpa.free(p);
         self.gpa.free(self.slots);
         self.gpa.free(self.call_entries);
         self.gpa.free(self.call_entries_v128);
         if (self.global_count > 0) self.gpa.free(self.global_ptrs[0..self.global_count]);
         self.gpa.destroy(self);
+    }
+
+    fn publishEntryLocked(self: *Store, def_idx: u32, compiled: *const CompiledFunc) error{OutOfMemory}!*const CompiledEntry {
+        try self.owned_entries.ensureUnusedCapacity(self.gpa, 1);
+        const entry_ptr = try self.gpa.create(CompiledEntry);
+        entry_ptr.* = CompiledEntry.fromCompiled(compiled);
+        self.owned_entries.appendAssumeCapacity(entry_ptr);
+        self.published_entries[def_idx].store(entry_ptr, .release);
+        return entry_ptr;
     }
 
     pub fn setObservabilityPublisher(self: *Store, publisher: ?observability.Publisher) void {
@@ -417,20 +464,17 @@ pub const Store = struct {
         const body = &mod.code[def_idx];
         const expected_locals = std.math.add(u32, cc.param_count, @as(u32, @intCast(body.locals.len))) catch
             return error.UnsupportedTarget;
-        const min_slots = @max(expected_locals, @max(cc.param_count, cc.result_count));
-        if (cc.param_count != fty.params.len or cc.result_count != fty.results.len or
-            cc.total_locals != expected_locals or cc.frame_slots < min_slots)
+        const operand_depth: u32 = if (def_idx < mod.operand_depths.len) mod.operand_depths[def_idx] else 0;
+        const needed_stack = std.math.add(u32, expected_locals, operand_depth) catch
             return error.UnsupportedTarget;
+        const min_slots = @max(needed_stack, @max(cc.param_count, cc.result_count));
+        const max_slots: u32 = if (cc.has_v128) @intCast(max_frame_slots_v128) else @intCast(max_frame_slots);
+        if (cc.param_count != fty.params.len or cc.result_count != fty.results.len or
+            cc.total_locals != expected_locals or cc.frame_slots < min_slots or cc.frame_slots > max_slots)
+            return error.UnsupportedTarget;
+        if (!cc.has_calls and funcBodyHasCalls(body)) return error.UnsupportedTarget;
+        if (!cc.has_v128 and funcNeedsV128(fty, body)) return error.UnsupportedTarget;
 
-        self.acquireLock();
-        defer self.unlock();
-        switch (self.slots[def_idx]) {
-            .compiled => return, // already installed
-            else => {},
-        }
-        if (self.stats.code_bytes + cc.code.len > self.max_code_bytes) {
-            return error.CodeBudgetExceeded;
-        }
         const host_abi = backend_contract.TargetAbi.host() orelse return error.UnsupportedTarget;
         const env = backend_contract.ArtifactEnvelope{
             .abi = host_abi,
@@ -438,6 +482,24 @@ pub const Store = struct {
             .code = cc.code,
             .unwind = cc.unwind,
         };
+
+        var artifact_id: u64 = 0;
+        var publisher: ?observability.Publisher = null;
+        {
+            self.acquireLock();
+            defer self.unlock();
+            switch (self.slots[def_idx]) {
+                .compiled => return, // already installed
+                else => {},
+            }
+            if (self.stats.code_bytes + cc.code.len > self.max_code_bytes) {
+                return error.CodeBudgetExceeded;
+            }
+            artifact_id = self.next_artifact_id;
+            self.next_artifact_id += 1;
+            publisher = self.observability_publisher;
+        }
+
         const published = env.publishVerified() catch |err| switch (err) {
             error.UnsupportedTarget, error.ProfileMismatch => return error.UnsupportedTarget,
             error.JitPolicyRestricted => return error.PolicyRestricted,
@@ -458,10 +520,34 @@ pub const Store = struct {
             .used_optimizer = cc.used_optimizer,
             .unwind = cc.unwind,
         };
-        self.publishObservabilityLocked(mod, def_idx, &compiled) catch |err| {
+        const obs_record = prepareObservabilityRecord(self.gpa, mod, def_idx, artifact_id, &compiled, publisher) catch |err| {
             compiled.memory.deinit();
             return err;
         };
+
+        self.acquireLock();
+        switch (self.slots[def_idx]) {
+            .compiled => {
+                self.unlock();
+                freeObservabilityRecord(self.gpa, obs_record);
+                compiled.memory.deinit();
+                return;
+            },
+            else => {},
+        }
+        if (self.stats.code_bytes + cc.code.len > self.max_code_bytes) {
+            self.unlock();
+            freeObservabilityRecord(self.gpa, obs_record);
+            compiled.memory.deinit();
+            return error.CodeBudgetExceeded;
+        }
+        _ = self.publishEntryLocked(def_idx, &compiled) catch |err| {
+            self.unlock();
+            freeObservabilityRecord(self.gpa, obs_record);
+            compiled.memory.deinit();
+            return err;
+        };
+        self.attachObservabilityLocked(&compiled, obs_record);
         self.slots[def_idx] = .{ .compiled = compiled };
         if (compiled.has_v128) {
             @atomicStore(usize, &self.call_entries[def_idx], 0, .release);
@@ -474,6 +560,7 @@ pub const Store = struct {
         self.stats.aot_loaded_functions += 1;
         if (compiled.used_optimizer) self.stats.optimized_functions += 1;
         self.stats.code_bytes += cc.code.len;
+        self.unlock();
     }
 
     /// Transactionally install a batch of pre-verified functions whose machine
@@ -518,15 +605,14 @@ pub const Store = struct {
             const expected_locals = std.math.add(u32, e.param_count, @as(u32, @intCast(body.locals.len))) catch
                 return error.UnsupportedTarget;
             if (e.total_locals != expected_locals) return error.UnsupportedTarget;
-            const min_slots = @max(e.total_locals, @max(e.param_count, e.result_count));
+            const operand_depth: u32 = if (e.def_idx < mod.operand_depths.len) mod.operand_depths[e.def_idx] else 0;
+            const needed_stack = std.math.add(u32, e.total_locals, operand_depth) catch
+                return error.UnsupportedTarget;
+            const min_slots = @max(needed_stack, @max(e.param_count, e.result_count));
             const max_slots: u32 = if (e.has_v128) @intCast(max_frame_slots_v128) else @intCast(max_frame_slots);
             if (e.frame_slots < min_slots or e.frame_slots > max_slots) return error.UnsupportedTarget;
-            if (!e.has_v128) {
-                for (fty.params) |vt| if (vt == .v128) return error.UnsupportedTarget;
-                for (fty.results) |vt| if (vt == .v128) return error.UnsupportedTarget;
-                for (body.locals) |vt| if (vt == .v128) return error.UnsupportedTarget;
-                for (body.instrs) |instr| if (instr.op == .simd) return error.UnsupportedTarget;
-            }
+            if (!e.has_calls and funcBodyHasCalls(body)) return error.UnsupportedTarget;
+            if (!e.has_v128 and funcNeedsV128(fty, body)) return error.UnsupportedTarget;
 
             switch (self.slots[e.def_idx]) {
                 .compiled => continue,
@@ -556,6 +642,7 @@ pub const Store = struct {
         var installed_len: usize = 0;
         errdefer {
             for (installed_indices[0..installed_len]) |idx| {
+                self.published_entries[idx].store(null, .release);
                 switch (self.slots[idx]) {
                     .compiled => |*compiled| {
                         self.retireAndFreeCompiled(compiled);
@@ -593,6 +680,7 @@ pub const Store = struct {
                 .shared_code = e.code_slice,
             };
             try self.publishObservabilityLocked(mod, e.def_idx, &compiled);
+            _ = try self.publishEntryLocked(e.def_idx, &compiled);
             self.slots[e.def_idx] = .{ .compiled = compiled };
             if (compiled.has_v128) {
                 @atomicStore(usize, &self.call_entries[e.def_idx], 0, .release);
@@ -642,28 +730,27 @@ pub const Store = struct {
         return null;
     }
 
-    fn publishObservabilityLocked(
-        self: *Store,
+    fn prepareObservabilityRecord(
+        gpa: std.mem.Allocator,
         mod: *const types.Module,
         def_idx: u32,
-        compiled: *CompiledFunc,
-    ) error{OutOfMemory}!void {
-        const artifact_id = self.next_artifact_id;
-        self.next_artifact_id += 1;
-
+        artifact_id: u64,
+        compiled: *const CompiledFunc,
+        publisher: ?observability.Publisher,
+    ) error{OutOfMemory}!*ObservabilityRecord {
         const fn_name = if (resolveExportedFuncName(mod, def_idx)) |exp_name|
-            try self.gpa.dupe(u8, exp_name)
+            try gpa.dupe(u8, exp_name)
         else
-            try std.fmt.allocPrint(self.gpa, "wasm_func_{d}", .{def_idx});
-        errdefer self.gpa.free(fn_name);
+            try std.fmt.allocPrint(gpa, "wasm_func_{d}", .{def_idx});
+        errdefer gpa.free(fn_name);
 
         const kind: observability.CodeKind = if (compiled.used_optimizer) .wasm_optimizer else .wasm_baseline;
         const prefix = if (compiled.used_optimizer) "wasm_opt" else "wasm_base";
-        const sym_name = try std.fmt.allocPrint(self.gpa, "zig_js_{s}_{d}_{s}", .{ prefix, artifact_id, fn_name });
-        errdefer self.gpa.free(sym_name);
+        const sym_name = try std.fmt.allocPrint(gpa, "zig_js_{s}_{d}_{s}", .{ prefix, artifact_id, fn_name });
+        errdefer gpa.free(sym_name);
 
-        const record = try self.gpa.create(ObservabilityRecord);
-        errdefer self.gpa.destroy(record);
+        const record = try gpa.create(ObservabilityRecord);
+        errdefer gpa.destroy(record);
 
         const code = compiled.codeBytes();
         const artifact = observability.Artifact{
@@ -690,37 +777,54 @@ pub const Store = struct {
             .publication = null,
         };
 
-        if (self.observability_publisher) |publisher| {
-            record.publication = publisher.publish(self.gpa, artifact) catch |err| switch (err) {
+        if (publisher) |pub_| {
+            record.publication = pub_.publish(gpa, artifact) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => null,
             };
         }
+        return record;
+    }
+
+    fn attachObservabilityLocked(self: *Store, compiled: *CompiledFunc, record: *ObservabilityRecord) void {
         self.observability_registry.register(&record.node);
         compiled.obs = record;
         self.stats.published_symbols += 1;
         if (record.publication != null) self.stats.external_publications += 1;
     }
 
+    fn publishObservabilityLocked(
+        self: *Store,
+        mod: *const types.Module,
+        def_idx: u32,
+        compiled: *CompiledFunc,
+    ) error{OutOfMemory}!void {
+        const artifact_id = self.next_artifact_id;
+        self.next_artifact_id += 1;
+        const record = try prepareObservabilityRecord(self.gpa, mod, def_idx, artifact_id, compiled, self.observability_publisher);
+        self.attachObservabilityLocked(compiled, record);
+    }
+
     pub fn acquireLock(self: *Store) void {
-        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+        self.lock.lockUncancelable(agent.engineIo());
     }
 
     pub fn unlock(self: *Store) void {
-        self.lock.unlock();
+        self.lock.unlock(agent.engineIo());
     }
 
     pub fn snapshotStats(self: *Store) Stats {
         self.acquireLock();
         defer self.unlock();
-        return self.stats;
+        var s = self.stats;
+        s.native_entries = self.native_entries_atomic.load(.monotonic);
+        s.native_traps = self.native_traps_atomic.load(.monotonic);
+        return s;
     }
 
     pub fn recordExecution(self: *Store, trap: TrapCode) void {
-        self.acquireLock();
-        defer self.unlock();
-        self.stats.native_entries += 1;
-        if (trap != .ok) self.stats.native_traps += 1;
+        _ = self.native_entries_atomic.fetchAdd(1, .monotonic);
+        if (trap != .ok) _ = self.native_traps_atomic.fetchAdd(1, .monotonic);
     }
 
     pub fn getOrCompile(
@@ -731,10 +835,10 @@ pub const Store = struct {
         enable_optimize: bool,
     ) error{OutOfMemory}!?CompiledEntry {
         if (def_idx >= self.slots.len) return null;
-        self.acquireLock();
-        defer self.unlock();
-        const compiled = (try self.getOrCompileLocked(mod, mem0_usable, def_idx, 0, enable_optimize)) orelse return null;
-        return CompiledEntry.fromCompiled(compiled);
+        if (self.published_entries[def_idx].load(.acquire)) |entry_ptr| {
+            return entry_ptr.*;
+        }
+        return self.getOrCompileDepth(mod, mem0_usable, def_idx, 0, enable_optimize);
     }
 
     /// Adaptive 3-tier execution entry driven by `src/jit/tier_policy.zig` (#481 / #1175):
@@ -750,11 +854,21 @@ pub const Store = struct {
         cfg: tier_policy.Config,
     ) error{OutOfMemory}!?CompiledEntry {
         if (def_idx >= self.slots.len) return null;
+        // Lock-free fast path once steady-state tier has been reached (#235).
+        if (self.published_entries[def_idx].load(.acquire)) |entry_ptr| {
+            if (!enable_optimize or entry_ptr.used_optimizer or
+                (builtin.cpu.arch != .aarch64 and builtin.cpu.arch != .x86_64))
+            {
+                return entry_ptr.*;
+            }
+        }
         self.acquireLock();
-        defer self.unlock();
 
         const profiles = self.profiles orelse blk: {
-            const p = try self.gpa.alloc(tier_policy.FunctionProfile, self.slots.len);
+            const p = self.gpa.alloc(tier_policy.FunctionProfile, self.slots.len) catch |err| {
+                self.unlock();
+                return err;
+            };
             for (p, 0..) |*slot_prof, i| {
                 const instr_bytes: u32 = if (i < mod.code.len)
                     @intCast(@min(mod.code[i].instrs.len * 4, std.math.maxInt(u32)))
@@ -777,55 +891,76 @@ pub const Store = struct {
         switch (self.slots[def_idx]) {
             .uncompiled => {
                 switch (decision) {
-                    .stay => return null,
+                    .stay => {
+                        self.unlock();
+                        return null;
+                    },
                     .promote_vm => {
                         prof.noteTierPromoted(.vm);
+                        self.unlock();
                         return null;
                     },
                     .promote_baseline, .promote_optimizer, .osr_baseline, .osr_optimizer => {
-                        if (try self.getOrCompileLocked(mod, mem0_usable, def_idx, 0, false)) |compiled| {
-                            prof.noteTierPromoted(.baseline);
-                            return CompiledEntry.fromCompiled(compiled);
+                        self.unlock();
+                        const compiled_opt = try self.getOrCompileDepth(mod, mem0_usable, def_idx, 0, false);
+                        self.acquireLock();
+                        defer self.unlock();
+                        if (compiled_opt) |entry| {
+                            self.profiles.?[def_idx].noteTierPromoted(.baseline);
+                            return entry;
                         }
-                        _ = prof.recordFailure(.baseline, .unsupported_feature, cfg);
+                        _ = self.profiles.?[def_idx].recordFailure(.baseline, .unsupported_feature, cfg);
                         return null;
                     },
-                    else => return null,
+                    else => {
+                        self.unlock();
+                        return null;
+                    },
                 }
             },
             .compiled => |*cur| {
-                if (enable_optimize and !cur.used_optimizer and
+                const current_snap = CompiledEntry.fromCompiled(cur);
+                if (enable_optimize and !cur.used_optimizer and !cur.upgrading and
                     (decision == .promote_optimizer or decision == .osr_optimizer) and
                     (builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .x86_64))
                 {
-                    if (try self.tryUpgradeToOptimizerLocked(mod, mem0_usable, def_idx, prof, cfg)) |upgraded| {
-                        return CompiledEntry.fromCompiled(upgraded);
+                    if (!supported or executable_memory.runtimePolicy() == .restricted_no_jit) {
+                        self.unlock();
+                        return current_snap;
                     }
+                    cur.upgrading = true;
+                    const artifact_id = self.next_artifact_id;
+                    self.next_artifact_id += 1;
+                    const publisher = self.observability_publisher;
+                    self.unlock();
+                    if (try self.upgradeToOptimizerUnlocked(mod, mem0_usable, def_idx, artifact_id, publisher, cfg)) |upgraded| {
+                        return upgraded;
+                    }
+                    return current_snap;
                 }
-                return CompiledEntry.fromCompiled(&self.slots[def_idx].compiled);
+                self.unlock();
+                return current_snap;
             },
-            .rejected, .compiling => return null,
+            .rejected, .compiling => {
+                self.unlock();
+                return null;
+            },
         }
     }
 
-    fn tryUpgradeToOptimizerLocked(
+    fn upgradeToOptimizerUnlocked(
         self: *Store,
         mod: *const types.Module,
         mem0_usable: bool,
         def_idx: u32,
-        prof: *tier_policy.FunctionProfile,
+        artifact_id: u64,
+        publisher: ?observability.Publisher,
         cfg: tier_policy.Config,
-    ) error{OutOfMemory}!?*const CompiledFunc {
-        if (!supported or executable_memory.runtimePolicy() == .restricted_no_jit) return null;
+    ) error{OutOfMemory}!?CompiledEntry {
         const body = &mod.code[def_idx];
-        var has_calls = false;
-        for (body.instrs) |instr| {
-            if (instr.op == .call or instr.op == .call_indirect or instr.op == .return_call or instr.op == .return_call_indirect) {
-                has_calls = true;
-                break;
-            }
-        }
+        const has_calls = funcBodyHasCalls(body);
 
+        var failure_kind: ?tier_policy.FailureKind = null;
         const opt_compiled_maybe: ?CompiledFunc = opt_blk: {
             var work = runtime_threads.beginInternalWork(.wasm_compilation);
             defer work.end();
@@ -839,29 +974,68 @@ pub const Store = struct {
             break :opt_blk opt_compile_res catch |err| switch (err) {
                 error.OutOfMemory => {
                     if (runtime_threads.snapshot().scratch.domain(.wasm_compilation).policy_rejections > denials_before) {
-                        _ = prof.recordFailure(.optimizer, .code_budget_pressure, cfg);
+                        failure_kind = .code_budget_pressure;
                         break :opt_blk null;
                     }
+                    self.acquireLock();
+                    if (self.slots[def_idx] == .compiled) self.slots[def_idx].compiled.upgrading = false;
+                    self.unlock();
                     return error.OutOfMemory;
                 },
                 else => {
-                    _ = prof.recordFailure(.optimizer, .unsupported_feature, cfg);
+                    failure_kind = .unsupported_feature;
                     break :opt_blk null;
                 },
             };
         };
-        var opt_compiled = opt_compiled_maybe orelse return null;
+        var opt_compiled = opt_compiled_maybe orelse {
+            self.acquireLock();
+            defer self.unlock();
+            if (self.slots[def_idx] == .compiled) self.slots[def_idx].compiled.upgrading = false;
+            if (failure_kind) |fk| {
+                if (self.profiles) |p| _ = p[def_idx].recordFailure(.optimizer, fk, cfg);
+            }
+            return null;
+        };
         const opt_bytes = opt_compiled.memory.executableBytes().len;
-        if (self.stats.code_bytes + opt_bytes > self.max_code_bytes) {
+        const obs_record = prepareObservabilityRecord(self.gpa, mod, def_idx, artifact_id, &opt_compiled, publisher) catch |err| {
             opt_compiled.memory.deinit();
-            _ = prof.recordFailure(.optimizer, .code_budget_pressure, cfg);
+            self.acquireLock();
+            if (self.slots[def_idx] == .compiled) self.slots[def_idx].compiled.upgrading = false;
+            self.unlock();
+            return err;
+        };
+
+        self.acquireLock();
+        if (self.slots[def_idx] != .compiled or self.slots[def_idx].compiled.used_optimizer) {
+            self.unlock();
+            freeObservabilityRecord(self.gpa, obs_record);
+            opt_compiled.memory.deinit();
             return null;
         }
-        try self.retired_funcs.ensureUnusedCapacity(self.gpa, 1);
-        self.publishObservabilityLocked(mod, def_idx, &opt_compiled) catch |err| {
+        if (self.stats.code_bytes + opt_bytes > self.max_code_bytes) {
+            self.slots[def_idx].compiled.upgrading = false;
+            if (self.profiles) |p| _ = p[def_idx].recordFailure(.optimizer, .code_budget_pressure, cfg);
+            self.unlock();
+            freeObservabilityRecord(self.gpa, obs_record);
+            opt_compiled.memory.deinit();
+            return null;
+        }
+        self.retired_funcs.ensureUnusedCapacity(self.gpa, 1) catch |err| {
+            self.slots[def_idx].compiled.upgrading = false;
+            self.unlock();
+            freeObservabilityRecord(self.gpa, obs_record);
             opt_compiled.memory.deinit();
             return err;
         };
+        const entry_ptr = self.publishEntryLocked(def_idx, &opt_compiled) catch |err| {
+            self.slots[def_idx].compiled.upgrading = false;
+            self.unlock();
+            freeObservabilityRecord(self.gpa, obs_record);
+            opt_compiled.memory.deinit();
+            return err;
+        };
+        self.attachObservabilityLocked(&opt_compiled, obs_record);
 
         const old = self.slots[def_idx].compiled;
         if (old.obs) |old_obs| old_obs.node.retired.store(true, .release);
@@ -879,54 +1053,60 @@ pub const Store = struct {
         self.stats.tier_upgrades += 1;
         self.stats.retired_artifacts += 1;
         self.stats.code_bytes += opt_bytes;
-        prof.noteTierPromoted(.optimizer);
-        return &self.slots[def_idx].compiled;
+        if (self.profiles) |p| p[def_idx].noteTierPromoted(.optimizer);
+        const snap = entry_ptr.*;
+        self.unlock();
+        return snap;
     }
 
-    fn getOrCompileLocked(
+    fn getOrCompileDepth(
         self: *Store,
         mod: *const types.Module,
         mem0_usable: bool,
         def_idx: u32,
         recursion_depth: u8,
         enable_optimize: bool,
-    ) error{OutOfMemory}!?*const CompiledFunc {
+    ) error{OutOfMemory}!?CompiledEntry {
         if (def_idx >= self.slots.len) return null;
-        switch (self.slots[def_idx]) {
-            .compiled => |*c| return c,
-            .rejected, .compiling => return null,
-            .uncompiled => {},
+        if (self.published_entries[def_idx].load(.acquire)) |entry_ptr| {
+            return entry_ptr.*;
         }
-        if (!supported) {
-            self.recordRejectionLocked(def_idx, .unsupported_target);
-            return null;
-        }
-        if (executable_memory.runtimePolicy() == .restricted_no_jit) {
-            self.recordRejectionLocked(def_idx, .policy_restricted);
-            return null;
-        }
-        if (self.stats.code_bytes >= self.max_code_bytes) {
-            self.recordRejectionLocked(def_idx, .code_budget_exceeded);
-            return null;
-        }
-        self.slots[def_idx] = .compiling;
 
-        // Compile `def_idx` first and publish its `call_entries[def_idx]` slot
-        // before pre-compiling direct defined callees. Because cross-function
-        // calls dispatch dynamically through `ctx.call_entries[callee_def]`
-        // (falling back to `ctx.call_direct_fn` if zero), mutually-recursive
-        // call cycles compile cleanly to direct native-to-native calls while
-        // calls to imports or uncompiled helpers remain supported transparently.
-        const body = &mod.code[def_idx];
-        var has_calls = false;
-        for (body.instrs) |instr| {
-            if (instr.op == .call or instr.op == .call_indirect or instr.op == .return_call or instr.op == .return_call_indirect) {
-                has_calls = true;
-                break;
+        var artifact_id: u64 = 0;
+        var publisher: ?observability.Publisher = null;
+        {
+            self.acquireLock();
+            defer self.unlock();
+            switch (self.slots[def_idx]) {
+                .compiled => |*c| return CompiledEntry.fromCompiled(c),
+                .rejected, .compiling => return null,
+                .uncompiled => {},
             }
+            if (!supported) {
+                self.recordRejectionLocked(def_idx, .unsupported_target);
+                return null;
+            }
+            if (executable_memory.runtimePolicy() == .restricted_no_jit) {
+                self.recordRejectionLocked(def_idx, .policy_restricted);
+                return null;
+            }
+            if (self.stats.code_bytes >= self.max_code_bytes) {
+                self.recordRejectionLocked(def_idx, .code_budget_exceeded);
+                return null;
+            }
+            self.slots[def_idx] = .compiling;
+            artifact_id = self.next_artifact_id;
+            self.next_artifact_id += 1;
+            publisher = self.observability_publisher;
         }
+
+        // Compile `def_idx` OUTSIDE `Store.lock` (#235) and publish its
+        // `call_entries[def_idx]` slot before pre-compiling direct defined callees.
+        const body = &mod.code[def_idx];
+        const has_calls = funcBodyHasCalls(body);
 
         var used_optimizer = false;
+        var rejected_reason: ?RejectionReason = null;
         const compiled_opt: ?CompiledFunc = compile_blk: {
             var work = runtime_threads.beginInternalWork(.wasm_compilation);
             defer work.end();
@@ -943,10 +1123,12 @@ pub const Store = struct {
                 break :blk res catch |err| switch (err) {
                     error.OutOfMemory => {
                         if (runtime_threads.snapshot().scratch.domain(.wasm_compilation).policy_rejections > denials_before) {
-                            self.recordRejectionLocked(def_idx, .scratch_budget_exceeded);
+                            rejected_reason = .scratch_budget_exceeded;
                             break :compile_blk null;
                         }
+                        self.acquireLock();
                         self.slots[def_idx] = .uncompiled;
+                        self.unlock();
                         return error.OutOfMemory;
                     },
                     else => null,
@@ -963,13 +1145,15 @@ pub const Store = struct {
                 compileFunction(scratch_alloc, mod, mem0_usable, def_idx, has_calls)) catch |err| {
                 if (err == error.OutOfMemory) {
                     if (runtime_threads.snapshot().scratch.domain(.wasm_compilation).policy_rejections > denials_before) {
-                        self.recordRejectionLocked(def_idx, .scratch_budget_exceeded);
+                        rejected_reason = .scratch_budget_exceeded;
                         break :compile_blk null;
                     }
+                    self.acquireLock();
                     self.slots[def_idx] = .uncompiled;
+                    self.unlock();
                     return error.OutOfMemory;
                 }
-                const reason: RejectionReason = switch (err) {
+                rejected_reason = switch (err) {
                     error.NonNumericSignature => .non_numeric_signature,
                     error.NonNumericLocal => .non_numeric_local,
                     error.UnsupportedOpcode => .unsupported_opcode,
@@ -983,56 +1167,83 @@ pub const Store = struct {
                     error.UnsupportedTarget => .unsupported_target,
                     error.OutOfMemory => unreachable,
                 };
-                self.recordRejectionLocked(def_idx, reason);
                 break :compile_blk null;
             };
         };
-        var compiled = compiled_opt orelse return null;
-        const fn_code_bytes = compiled.memory.executableBytes().len;
-        if (self.stats.code_bytes + fn_code_bytes > self.max_code_bytes) {
-            compiled.memory.deinit();
-            self.recordRejectionLocked(def_idx, .code_budget_exceeded);
+        var compiled = compiled_opt orelse {
+            self.acquireLock();
+            defer self.unlock();
+            if (rejected_reason) |reason| {
+                self.recordRejectionLocked(def_idx, reason);
+            } else {
+                self.slots[def_idx] = .uncompiled;
+            }
             return null;
-        }
-        self.publishObservabilityLocked(mod, def_idx, &compiled) catch |err| {
+        };
+        const fn_code_bytes = compiled.memory.executableBytes().len;
+        const obs_record = prepareObservabilityRecord(self.gpa, mod, def_idx, artifact_id, &compiled, publisher) catch |err| {
             compiled.memory.deinit();
+            self.acquireLock();
             self.slots[def_idx] = .uncompiled;
+            self.unlock();
             return err;
         };
-        self.slots[def_idx] = .{ .compiled = compiled };
-        if (compiled.has_v128) {
-            @atomicStore(usize, &self.call_entries[def_idx], 0, .release);
-            @atomicStore(usize, &self.call_entries_v128[def_idx], @intFromPtr(compiled.entry), .release);
-        } else {
-            @atomicStore(usize, &self.call_entries[def_idx], @intFromPtr(compiled.entry), .release);
-            @atomicStore(usize, &self.call_entries_v128[def_idx], 0, .release);
-        }
-        self.stats.compiled_functions += 1;
-        if (used_optimizer) self.stats.optimized_functions += 1;
-        self.stats.code_bytes += fn_code_bytes;
 
-        // Eagerly pre-compile direct defined callees (bounded depth) so
-        // intra-module calls — including mutual recursion — hit native `BLR`
-        // immediately on first execution instead of bouncing through the helper.
+        var published_snap: CompiledEntry = undefined;
+        {
+            self.acquireLock();
+            if (self.stats.code_bytes + fn_code_bytes > self.max_code_bytes) {
+                self.recordRejectionLocked(def_idx, .code_budget_exceeded);
+                self.unlock();
+                freeObservabilityRecord(self.gpa, obs_record);
+                compiled.memory.deinit();
+                return null;
+            }
+            const entry_ptr = self.publishEntryLocked(def_idx, &compiled) catch |err| {
+                self.slots[def_idx] = .uncompiled;
+                self.unlock();
+                freeObservabilityRecord(self.gpa, obs_record);
+                compiled.memory.deinit();
+                return err;
+            };
+            self.attachObservabilityLocked(&compiled, obs_record);
+            self.slots[def_idx] = .{ .compiled = compiled };
+            if (compiled.has_v128) {
+                @atomicStore(usize, &self.call_entries[def_idx], 0, .release);
+                @atomicStore(usize, &self.call_entries_v128[def_idx], @intFromPtr(compiled.entry), .release);
+            } else {
+                @atomicStore(usize, &self.call_entries[def_idx], @intFromPtr(compiled.entry), .release);
+                @atomicStore(usize, &self.call_entries_v128[def_idx], 0, .release);
+            }
+            self.stats.compiled_functions += 1;
+            if (used_optimizer) self.stats.optimized_functions += 1;
+            self.stats.code_bytes += fn_code_bytes;
+            published_snap = entry_ptr.*;
+            self.unlock();
+        }
+
+        // Eagerly pre-compile direct defined callees (bounded depth) OUTSIDE
+        // `Store.lock` so intra-module calls — including mutual recursion — hit
+        // native `BLR`/`CALL` immediately on first execution.
         if (has_calls and recursion_depth < 16) {
             for (body.instrs) |instr| {
                 if (instr.op == .call or instr.op == .return_call) {
                     const target_idx = instr.imm.idx;
                     if (target_idx < mod.imported_funcs) continue;
                     const callee_def = target_idx - mod.imported_funcs;
-                    if (callee_def < self.slots.len and self.slots[callee_def] == .uncompiled) {
-                        _ = try self.getOrCompileLocked(mod, mem0_usable, callee_def, recursion_depth + 1, enable_optimize);
+                    if (callee_def < self.slots.len and self.published_entries[callee_def].load(.acquire) == null) {
+                        _ = try self.getOrCompileDepth(mod, mem0_usable, callee_def, recursion_depth + 1, enable_optimize);
                     }
                 }
             }
         }
-        return &self.slots[def_idx].compiled;
+        return published_snap;
     }
 
     fn recordRejectionLocked(self: *Store, def_idx: u32, reason: RejectionReason) void {
         self.slots[def_idx] = .{ .rejected = reason };
-        self.call_entries[def_idx] = 0;
-        self.call_entries_v128[def_idx] = 0;
+        @atomicStore(usize, &self.call_entries[def_idx], 0, .release);
+        @atomicStore(usize, &self.call_entries_v128[def_idx], 0, .release);
         self.stats.rejected_functions += 1;
         self.stats.rejections[@intFromEnum(reason)] += 1;
     }

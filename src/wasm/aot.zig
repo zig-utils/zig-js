@@ -145,14 +145,16 @@ fn hashStorageType(h: *std.crypto.hash.sha2.Sha256, st: types.StorageType) void 
 fn hashTableType(h: *std.crypto.hash.sha2.Sha256, tt: types.TableType) void {
     hashU64(h, @intFromEnum(tt.elem));
     hashU64(h, tt.limits.min);
-    hashU64(h, tt.limits.max orelse std.math.maxInt(u64));
+    h.update(&.{@intFromBool(tt.limits.max != null)});
+    hashU64(h, tt.limits.max orelse 0);
     h.update(&.{ @intFromBool(tt.address == .i64), @intFromBool(tt.init != null) });
     if (tt.init) |init_expr| hashConstExpr(h, init_expr);
 }
 
 fn hashMemType(h: *std.crypto.hash.sha2.Sha256, m: types.MemType) void {
     hashU64(h, m.limits.min);
-    hashU64(h, m.limits.max orelse std.math.maxInt(u64));
+    h.update(&.{@intFromBool(m.limits.max != null)});
+    hashU64(h, m.limits.max orelse 0);
     h.update(&.{ @intFromBool(m.shared), @intFromBool(m.address == .i64) });
 }
 
@@ -313,8 +315,10 @@ pub fn moduleFingerprint(mod: *const types.Module) [16]u8 {
     hashU32(&h, @intCast(mod.exports.len));
     hashU32(&h, @intCast(mod.elems.len));
     hashU32(&h, @intCast(mod.datas.len));
-    hashU32(&h, mod.start orelse std.math.maxInt(u32));
-    hashU32(&h, mod.data_count orelse std.math.maxInt(u32));
+    h.update(&.{@intFromBool(mod.start != null)});
+    hashU32(&h, mod.start orelse 0);
+    h.update(&.{@intFromBool(mod.data_count != null)});
+    hashU32(&h, mod.data_count orelse 0);
 
     for (mod.rec_groups) |rg| {
         hashU32(&h, rg.start);
@@ -740,6 +744,11 @@ pub const SharedAotModule = struct {
     per_func_memories: []executable_memory.Memory = &.{},
     funcs: []PackedFuncMeta,
     code_bytes: usize,
+    packed_code_bytes: usize = 0,
+    string_count: usize = 0,
+    string_bytes: usize = 0,
+    handler_count: usize = 0,
+    source_loc_count: usize = 0,
     refcount: std.atomic.Value(usize),
 
     fn retain(self: *SharedAotModule) void {
@@ -836,7 +845,12 @@ pub const SharedAotModule = struct {
             const expected_locals = std.math.add(u32, param_count, @as(u32, @intCast(body.locals.len))) catch
                 return error.MalformedAotMetadata;
             if (total_locals != expected_locals) return error.MalformedAotMetadata;
-            const min_slots = @max(total_locals, @max(param_count, result_count));
+            const operand_depth: u32 = if (def_idx < mod.operand_depths.len) mod.operand_depths[def_idx] else 0;
+            const needed_stack = std.math.add(u32, total_locals, operand_depth) catch
+                return error.MalformedAotMetadata;
+            const min_slots = @max(needed_stack, @max(param_count, result_count));
+            const has_calls = (flags_bits & 1) != 0;
+            if (!has_calls and baseline.funcBodyHasCalls(body)) return error.MalformedAotMetadata;
             const has_v128 = (flags_bits & 4) != 0;
             const max_slots: u32 = if (has_v128) @intCast(baseline.max_frame_slots_v128) else @intCast(baseline.max_frame_slots);
             if (frame_slots < min_slots or frame_slots > max_slots) return error.MalformedAotMetadata;
@@ -957,6 +971,9 @@ pub const SharedAotModule = struct {
         var raw_sha256: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes, &raw_sha256, .{});
 
+        var total_string_bytes: usize = 0;
+        for (decoded.strings) |s| total_string_bytes += s.len;
+
         const shared = try allocator.create(SharedAotModule);
         shared.* = .{
             .allocator = allocator,
@@ -969,6 +986,11 @@ pub const SharedAotModule = struct {
             .per_func_memories = per_func_mems,
             .funcs = funcs,
             .code_bytes = total_code_bytes,
+            .packed_code_bytes = decoded.code.len,
+            .string_count = decoded.strings.len,
+            .string_bytes = total_string_bytes,
+            .handler_count = decoded.handlers.len,
+            .source_loc_count = decoded.source_locs.len,
             .refcount = .init(1),
         };
         return shared;
@@ -1209,11 +1231,16 @@ pub const WasmAotCache = struct {
                     std.mem.eql(u8, &entry.raw_sha256, &raw_sha256))
                 {
                     if (bytes.len > limits.max_artifact_bytes or
+                        entry.packed_code_bytes > limits.max_code_bytes or
                         entry.code_bytes > limits.max_code_bytes or
-                        entry.funcs.len * fields_per_func > limits.max_constants)
+                        entry.funcs.len * fields_per_func > limits.max_constants or
+                        entry.string_count > limits.max_strings or
+                        entry.string_bytes > limits.max_string_bytes or
+                        entry.handler_count > limits.max_handlers or
+                        entry.source_loc_count > limits.max_source_locs)
                         return error.ResourceLimitExceeded;
                     if (max_code_bytes) |cap| {
-                        if (entry.code_bytes > cap) return error.CodeBudgetExceeded;
+                        if (entry.packed_code_bytes > cap or entry.code_bytes > cap) return error.CodeBudgetExceeded;
                     }
                     self.promoteToMruLocked(idx);
                     entry.retain();
