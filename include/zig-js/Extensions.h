@@ -182,6 +182,16 @@ JS_EXPORT void ZJSSetAsyncWaitWake(void (*wake)(void));
  * jobs that follow. Returns the milliseconds until the next one times out,
  * infinity if those that are left have no time limit, and -1 if none is left. */
 JS_EXPORT double ZJSContextPollAsyncWaits(JSContextRef ctx, JSValueRef* exception);
+/* What import() does in this realm, for hosts that load modules themselves.
+ * `function` is called from a job with the module that made the running code
+ * (ZJSFunctionSetModuleReferrer; empty for other code), the specifier and the
+ * `type` attribute or undefined; its result settles the promise of the import.
+ * NULL takes it away again. */
+JS_EXPORT bool ZJSContextSetDynamicImportFunction(JSContextRef ctx, JSObjectRef function);
+/* Say which module a JavaScript function belongs to. What it runs and every
+ * function made meanwhile, those of eval and Function included, imports as that
+ * module. False when `function` is not one written in JavaScript. */
+JS_EXPORT bool ZJSFunctionSetModuleReferrer(JSContextRef ctx, JSObjectRef function, JSStringRef referrer);
 /* The value of serialized structured-clone bytes. NULL, with `exception` set,
  * when they are not valid. */
 JS_EXPORT JSValueRef ZJSValueDeserialize(JSContextRef ctx, const uint8_t* data, size_t size, JSValueRef* exception);

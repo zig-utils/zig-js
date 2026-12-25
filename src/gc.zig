@@ -4461,6 +4461,7 @@ pub fn relocateContextRoots(ctx: *ContextMod.Context, v: anytype) void {
         }
     }
     gc_relocation.rewriteValueSlot(v, &ctx.private_async_context);
+    gc_relocation.rewriteValueSlot(v, &ctx.host_import);
     gc_relocation.rewriteValueSlot(v, &ctx.re_legacy.input_owner);
     gc_relocation.rewriteValueSlot(v, &ctx.re_legacy.match_owner);
     inline for (.{ .string, .template }) |kind| {
@@ -4873,6 +4874,7 @@ pub const Binding = struct {
         for (ctx.c_api_builtin_constructors) |constructor| markValue(v, constructor);
         if (ctx.reserved_thread_oom_error) |err| markValue(v, err);
         markValue(v, ctx.private_async_context);
+        markValue(v, ctx.host_import);
         traceEnv(&ctx.env, v); // the global environment is embedded by value (binding_lock)
         vm.traceActivationPool(ctx.vm_activation_pool, v);
 

@@ -4533,6 +4533,11 @@ pub const Context = struct {
     /// by JSC. This realm-local slot is a precise root because a callback can
     /// snapshot it without otherwise making it reachable from JavaScript.
     private_async_context: value.Value = value.Value.undef(),
+    /// The embedder's `import()` for code that no module host of the engine
+    /// loaded (see `ZJSContextSetDynamicImportFunction`); undefined without one.
+    host_import: value.Value = value.Value.undef(),
+    /// The module names given to functions by `setFunctionModuleReferrer`.
+    host_referrers: SecureModuleStringMapUnmanaged([]const u8) = .{},
     /// Prebuilt, immutable-ish OOM completion object for capped shared-realm
     /// `Thread`s. It is allocated during bootstrap, while budget is still
     /// available, so an exhausted thread can publish a real Error object without
@@ -6333,8 +6338,8 @@ pub const Context = struct {
             .parallel_worker_count = if (self.parallel_js) &self.parallel_worker_count else null,
             .private_name_serial = &self.private_name_serial,
             .wasm_store_ctx = self,
-            .dyn_import = if (self.mod_host != null) dynImportHook else null,
-            .dyn_import_ctx = if (self.mod_host != null) self else null,
+            .dyn_import = if (self.mod_host != null) dynImportHook else if (!self.host_import.isUndefined()) hostImportHook else null,
+            .dyn_import_ctx = if (self.mod_host != null or !self.host_import.isUndefined()) self else null,
             .defer_trigger = if (self.mod_host != null) deferTriggerHook else null,
             .defer_trigger_ctx = if (self.mod_host != null) self else null,
         };
@@ -7089,6 +7094,7 @@ pub const Context = struct {
         self.external_string_owners.deinit(self.gpa);
         self.module_registry.deinit(self.arena());
         self.module_loader_sources.deinit(self.arena());
+        self.host_referrers.deinit(self.arena());
         if (self.locked_arena) |la| {
             la.resetLocalFor();
             self.gpa.destroy(la);
@@ -7171,6 +7177,7 @@ pub const Context = struct {
         self.external_string_owners.deinit(self.gpa);
         self.module_registry.deinit(self.arena());
         self.module_loader_sources.deinit(self.arena());
+        self.host_referrers.deinit(self.arena());
         if (engine_options.enable_wasm) wasm_api.teardownWasmStore(self);
         self.wasm_registry.deinit(self.gpa);
         self.sab_retains.deinit();
@@ -12806,6 +12813,47 @@ pub const Context = struct {
         self.fillNamespace(machine, dep, ns) catch |err| return self.surfaceFail(machine, err);
         out.* = Value.obj(ns);
         return .success;
+    }
+
+    /// `import()` as the embedder has it: a call of `host_import` with the
+    /// module that made the running code (empty for code of no module), the
+    /// specifier and the `type` attribute. Its result settles the import.
+    fn hostImportHook(ctx: *anyopaque, machine: *interp.Interpreter, referrer: []const u8, specifier: []const u8, phase: []const u8, module_type: []const u8, out: *value.Value, capability: ?*promise.Promise) interp.DynamicImportResult {
+        _ = capability;
+        const self: *Context = @ptrCast(@alignCast(ctx));
+        // `import.source()` or `import.defer()`; a plain `import()` names none.
+        if (phase.len != 0)
+            return self.dynImportFailKind(machine, "SyntaxError", "import() phases are not available");
+        out.* = self.callHostImport(machine, referrer, specifier, module_type) catch |err| {
+            if (err == error.Throw) return .failure;
+            return self.surfaceFail(machine, err);
+        };
+        return .success;
+    }
+
+    fn callHostImport(self: *Context, machine: *interp.Interpreter, referrer: []const u8, specifier: []const u8, module_type: []const u8) interp.EvalError!value.Value {
+        var args: [3]value.Value = @splat(Value.undef());
+        const mark = try machine.pushTempRoot(self.host_import);
+        defer machine.restoreTempRoots(mark);
+        var roots: [3]usize = undefined;
+        // Each string is rooted before the next one is made.
+        for ([_][]const u8{ referrer, specifier, module_type }, &args, &roots) |text, *arg, *root| {
+            if (text.len > 0 or root != &roots[2]) arg.* = try Value.strAlloc(self.arena(), text);
+            root.* = try machine.pushTempRoot(arg.*);
+        }
+        for (&args, roots) |*arg, root| arg.* = machine.tempRoot(root, arg.*);
+        return machine.callValue(self.host_import, &args);
+    }
+
+    /// Say which module `function` belongs to: what it runs, and every function
+    /// made meanwhile, `eval` and `Function` included, imports as that module.
+    pub fn setFunctionModuleReferrer(self: *Context, function: *interp.Function, referrer: []const u8) error{OutOfMemory}!void {
+        self.assertOwnerThread();
+        function.module_referrer = self.host_referrers.get(referrer) orelse kept: {
+            const copy = try self.arena().dupe(u8, referrer);
+            try self.host_referrers.put(self.arena(), self.root_shape, copy, copy);
+            break :kept copy;
+        };
     }
 
     fn dynImportFail(self: *Context, machine: *interp.Interpreter, msg: []const u8) interp.DynamicImportResult {
