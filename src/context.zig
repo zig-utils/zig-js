@@ -508,6 +508,13 @@ pub const BudgetAllocator = struct {
     /// no-GIL mutators can miss the cap together; exactly one frees the reserve
     /// and peers wait only for that infallible allocator release to publish.
     recovery_reserve_state: std.atomic.Value(u8) = .init(0),
+    /// Second precharged slice inside `limit`, held back from normal
+    /// `reserveWithRecovery` retries so a runaway allocation loop cannot spend
+    /// it before throwing OOM. Released only when `catchableOutOfMemory` enters
+    /// a JS `catch` handler so the handler has bounded headroom to inspect the
+    /// error and drop live references.
+    catch_unwind_reserve: []u8 = &.{},
+    catch_unwind_reserve_state: std.atomic.Value(u8) = .init(0),
     recover_ctx: ?*anyopaque = null,
     recover_fn: ?RecoveryFn = null,
     /// A quota miss under an allocator/GC lock cannot collect synchronously.
@@ -606,6 +613,40 @@ pub const BudgetAllocator = struct {
         };
     }
 
+    fn installCatchUnwindReserve(self: *BudgetAllocator, amount: usize) !void {
+        if (amount == 0) return;
+        std.debug.assert(self.catch_unwind_reserve_state.load(.monotonic) == 0);
+        self.catch_unwind_reserve = try self.allocator().alloc(u8, amount);
+        self.catch_unwind_reserve_state.store(1, .release);
+    }
+
+    fn releaseCatchUnwindReserve(self: *BudgetAllocator) bool {
+        var state = self.catch_unwind_reserve_state.load(.acquire);
+        var spins: usize = 0;
+        while (true) switch (state) {
+            0 => return false,
+            1 => {
+                if (self.catch_unwind_reserve_state.cmpxchgWeak(1, 2, .acq_rel, .acquire)) |observed| {
+                    state = observed;
+                    continue;
+                }
+                const memory = self.catch_unwind_reserve;
+                self.inner.free(memory);
+                self.release(memory.len);
+                self.catch_unwind_reserve_state.store(3, .release);
+                return true;
+            },
+            2 => {
+                while (self.catch_unwind_reserve_state.load(.acquire) == 2) : (spins += 1) {
+                    if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+                }
+                state = self.catch_unwind_reserve_state.load(.acquire);
+            },
+            3 => return true,
+            else => unreachable,
+        };
+    }
+
     fn deinit(self: *BudgetAllocator) void {
         const state = self.recovery_reserve_state.load(.acquire);
         std.debug.assert(state != 2);
@@ -615,6 +656,15 @@ pub const BudgetAllocator = struct {
         }
         self.recovery_reserve = &.{};
         self.recovery_reserve_state.store(0, .release);
+
+        const unwind_state = self.catch_unwind_reserve_state.load(.acquire);
+        std.debug.assert(unwind_state != 2);
+        if (unwind_state == 1) {
+            self.inner.free(self.catch_unwind_reserve);
+            self.release(self.catch_unwind_reserve.len);
+        }
+        self.catch_unwind_reserve = &.{};
+        self.catch_unwind_reserve_state.store(0, .release);
     }
 
     fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
@@ -682,13 +732,18 @@ pub const BudgetAllocator = struct {
     pub fn stats(self: *const BudgetAllocator) Context.HeapBudgetStats {
         const used = @constCast(self).used.load(.acquire);
         const reserve_state = self.recovery_reserve_state.load(.acquire);
+        const unwind_state = self.catch_unwind_reserve_state.load(.acquire);
+        const reserve_total = self.recovery_reserve.len + self.catch_unwind_reserve.len;
+        const reserve_released =
+            (if (reserve_state == 3) self.recovery_reserve.len else 0) +
+            (if (unwind_state == 3) self.catch_unwind_reserve.len else 0);
         return .{
             .limit_bytes = self.limit,
             .used_bytes = used,
             .peak_bytes = @constCast(self).peak.load(.acquire),
             .remaining_bytes = self.limit -| used,
-            .recovery_reserve_bytes = self.recovery_reserve.len,
-            .recovery_reserve_released_bytes = if (reserve_state == 3) self.recovery_reserve.len else 0,
+            .recovery_reserve_bytes = reserve_total,
+            .recovery_reserve_released_bytes = reserve_released,
         };
     }
 };
@@ -1610,6 +1665,45 @@ test "BudgetAllocator recovery reserve stays inside the hard limit" {
     try std.testing.expectError(error.OutOfMemory, a.alloc(u8, 9));
     try std.testing.expectEqual(@as(usize, 2), state.calls);
     a.free(retry);
+    a.free(held);
+    try std.testing.expectEqual(@as(usize, 0), budget.used.load(.acquire));
+}
+
+test "BudgetAllocator catch-unwind reserve survives allocation exhaustion until explicit release" {
+    var budget = BudgetAllocator{ .inner = std.testing.allocator, .limit = 64 };
+    defer budget.deinit();
+    try budget.installRecoveryReserve(12);
+    try budget.installCatchUnwindReserve(4);
+    const a = budget.allocator();
+
+    const State = struct {
+        calls: usize = 0,
+        fn recover(raw: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return true;
+        }
+    };
+    var state = State{};
+    budget.setRecovery(&state, State.recover);
+
+    const held = try a.alloc(u8, 48);
+    // Exhaust the ordinary recovery reserve (12 bytes): catch_unwind_reserve (4 bytes) stays held.
+    const hog = try a.alloc(u8, 12);
+    try std.testing.expectError(error.OutOfMemory, a.alloc(u8, 4));
+    const before_stats = budget.stats();
+    try std.testing.expectEqual(@as(usize, 16), before_stats.recovery_reserve_bytes);
+    try std.testing.expectEqual(@as(usize, 12), before_stats.recovery_reserve_released_bytes);
+    try std.testing.expectEqual(@as(usize, 64), before_stats.used_bytes);
+
+    // Explicit catch-unwind release frees the 4-byte headroom strictly within the hard limit.
+    try std.testing.expect(budget.releaseCatchUnwindReserve());
+    const unwind = try a.alloc(u8, 4);
+    const after_stats = budget.stats();
+    try std.testing.expectEqual(@as(usize, 16), after_stats.recovery_reserve_released_bytes);
+    try std.testing.expect(after_stats.peak_bytes <= after_stats.limit_bytes);
+    a.free(unwind);
+    a.free(hog);
     a.free(held);
     try std.testing.expectEqual(@as(usize, 0), budget.used.load(.acquire));
 }
@@ -5813,8 +5907,14 @@ pub const Context = struct {
             ba.* = .{ .inner = serialized_gpa, .limit = limit };
             budget_allocator = ba;
             // #722: reserve proportional emergency headroom inside, rather than
-            // above, the public hard cap. A too-small cap fails at creation.
-            try ba.installRecoveryReserve(@min(limit / 64, 1024 * 1024));
+            // above, the public hard cap. Split a quarter into a dedicated
+            // catch-unwind reserve that ordinary allocation retries cannot
+            // spend, guaranteeing OOM catch handlers headroom to inspect the
+            // error and release live references.
+            const total_reserve = @min(limit / 64, 1024 * 1024);
+            const unwind_reserve = total_reserve / 4;
+            try ba.installRecoveryReserve(total_reserve - unwind_reserve);
+            try ba.installCatchUnwindReserve(unwind_reserve);
             break :blk ba.allocator();
         } else serialized_gpa;
         var runtime_attribution_profiler: ?*RuntimeAttributionProfiler = null;
@@ -6282,6 +6382,7 @@ pub const Context = struct {
             .gc_checkpoint_ctx = self,
             .gc_checkpoint_fn = serviceRequestedGcCheckpoint,
             .gc_recover_allocation_fn = recoverAllocationFailure,
+            .gc_release_oom_unwind_reserve_fn = if (self.budget_allocator != null) releaseOomUnwindReserve else null,
             .gc_deferred_allocation_recovery = if (self.budget_allocator) |ba| &ba.deferred_recovery_pending else null,
             // Mid-script collection hook: wired only when the GC is on, so the
             // arena engine pays nothing (the VM/tree-walker skip on a null fn).
@@ -8497,6 +8598,11 @@ pub const Context = struct {
     fn recoverAllocationFailure(ctx: *anyopaque) bool {
         const self: *Context = @ptrCast(@alignCast(ctx));
         return self.collectForAllocationFailure(gc_mod.currentInterpreter());
+    }
+
+    fn releaseOomUnwindReserve(ctx: *anyopaque) void {
+        const self: *Context = @ptrCast(@alignCast(ctx));
+        if (self.budget_allocator) |ba| _ = ba.releaseCatchUnwindReserve();
     }
 
     fn hasRunningJsThreads(self: *const Context) bool {

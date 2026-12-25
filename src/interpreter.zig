@@ -4537,6 +4537,12 @@ pub const Interpreter = struct {
     gc_checkpoint_ctx: ?*anyopaque = null,
     gc_checkpoint_fn: ?*const fn (ctx: *anyopaque) void = null,
     gc_recover_allocation_fn: ?*const fn (ctx: *anyopaque) bool = null,
+    /// Releases the precharged OOM catch-unwind reserve (if still held inside
+    /// `heap_limit_bytes`) when an allocation failure converts into a catchable
+    /// JS `OutOfMemoryError`, so `catch (e)` handlers have guaranteed headroom
+    /// to inspect the error and drop references even if the throwing loop spent
+    /// the ordinary recovery reserve.
+    gc_release_oom_unwind_reserve_fn: ?*const fn (ctx: *anyopaque) void = null,
     /// Set by the quota allocator when synchronous collection was refused
     /// inside a trace-sensitive lock. A catchable OOM services it only after
     /// unwinding that lock and while this interpreter's roots remain published.
@@ -6704,6 +6710,9 @@ pub const Interpreter = struct {
     pub fn catchableOutOfMemory(self: *Interpreter, err: EvalError) EvalError {
         if (err == error.OutOfMemory and !self.out_of_memory_exception.isUndefined()) {
             self.serviceDeferredAllocationRecovery();
+            if (self.gc_release_oom_unwind_reserve_fn) |release| {
+                if (self.gc_checkpoint_ctx) |ctx| release(ctx);
+            }
             self.exception = self.out_of_memory_exception;
             return error.Throw;
         }
