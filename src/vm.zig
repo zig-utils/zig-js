@@ -14443,15 +14443,11 @@ fn callValue(vm: *Interpreter, callee: Value, args: []const Value, this_val: Val
     return vm.callValueWithThisAtSite(callee, args, this_val, site);
 }
 
-/// `recv.name(args)` — mirrors the tree-walker's `callMethod`: a real (possibly
-/// user-overridden) method property on the receiver/prototype chain wins over the
-/// engine's native fast-path, which remains the implementation of the unshadowed
-/// intrinsics and the fallback for synthesized-only method names.
+/// `recv.name(args)` — mirrors the tree-walker's `callMethod`: resolve the
+/// property on the receiver/prototype chain and invoke it directly without
+/// resurrecting deleted, uninherited, or non-callable built-in methods.
 fn invokeMethod(vm: *Interpreter, recv: Value, name: []const u8, args: []const Value, site: interp.CallSite) EvalError!Value {
     const method = try vm.getProperty(recv, name);
-    if (method.isObject() and method.asObj().isCallableObject())
-        return callValue(vm, method, args, recv, site);
-    if (try vm.builtinMethod(recv, name, args)) |r| return r;
     return callValue(vm, method, args, recv, site);
 }
 

@@ -12382,7 +12382,7 @@ pub const Interpreter = struct {
         var v_roots = OperandRoots{ .values = &v_slot, .previous = self.gc_operand_roots };
         self.gc_operand_roots = &v_roots;
         defer self.gc_operand_roots = v_roots.previous;
-        const len = toLen((try self.toPrimitive(try self.getProperty(v_slot[0], "length"), .number)).toNumber());
+        const len = toLen(try self.toNumberV(try self.getProperty(v_slot[0], "length")));
         if (len > (1 << 24)) return self.throwError("RangeError", "argument list too large");
         if (len == 0) return &.{};
         const o = v_slot[0].asObj();
@@ -12446,6 +12446,14 @@ pub const Interpreter = struct {
         const proto_root = try self.pushTempRoot(target_proto_val);
         defer self.restoreTempRoots(proto_root);
 
+        const obj = try gc_mod.allocObj(self.arena);
+        const cur_proto_val = self.tempRoot(proto_root, target_proto_val);
+        const cur_proto: ?*value.Object = if (cur_proto_val.isObject()) cur_proto_val.asObj() else null;
+        obj.* = .{ .proto = cur_proto };
+        obj.setProtoExplicitNull(cur_proto == null);
+        const obj_root = try self.pushTempRoot(Value.obj(obj));
+        defer self.restoreTempRoots(obj_root);
+
         const managed = gc_mod.allocationsAreManaged();
         const args_alloc = if (managed) gc_mod.temporaryAllocator(self.arena) else self.arena;
         const duped_args: []Value = if (bound_args.len > 0) try args_alloc.alloc(Value, bound_args.len) else &.{};
@@ -12463,15 +12471,10 @@ pub const Interpreter = struct {
             .gc_owned_args = managed and duped_args.len > 0,
         };
         args_handed_off = true;
-        // Link bf into obj immediately after allocObj; no user code runs between
-        // allocBoundFn and allocObj, and we keep target_proto rooted across allocObj.
-        const obj = try gc_mod.allocObj(self.arena);
-        const cur_proto_val = self.tempRoot(proto_root, target_proto_val);
-        const cur_proto: ?*value.Object = if (cur_proto_val.isObject()) cur_proto_val.asObj() else null;
-        obj.* = .{ .proto = cur_proto };
-        try obj.setBoundFunction(self.arena, @ptrCast(bf));
-        obj.setProtoExplicitNull(cur_proto == null);
-        return obj;
+        const live_obj = self.tempRoot(obj_root, Value.obj(obj)).asObj();
+        try live_obj.setBoundFunction(self.arena, @ptrCast(bf));
+        gc_mod.barrierCellFrom(live_obj, bf);
+        return live_obj;
     }
 
     fn installBoundMetadata(self: *Interpreter, obj: *value.Object, bound_len: f64, bound_name: Value) EvalError!void {
@@ -12610,7 +12613,7 @@ pub const Interpreter = struct {
         // AggregateError installs cause before iterating errors; SuppressedError
         // has no options argument and must not inspect an extra fourth value.
         const options = self.errorArgument(args, args_root, opt_i);
-        if (!suppressed and options.isObject()) {
+        if (!suppressed and builtins.isRealObject(options)) {
             if (try self.inOperator(Value.str("cause"), options)) {
                 const cause = try self.getProperty(self.errorArgument(args, args_root, opt_i), "cause");
                 const rooted_error = self.tempRoot(err_root, err).asObj();
@@ -18388,28 +18391,34 @@ pub const Interpreter = struct {
     }
 
     fn makeMapWithIntrinsic(self: *Interpreter, init_v: Value, intrinsic: []const u8) EvalError!Value {
-        const o = (try self.newObject()).asObj();
-        o.is_map = true;
+        var roots: OperandFrame(2) = .{};
+        roots.enter(self);
+        defer roots.leave(self);
+        roots.slot(0).* = init_v;
+        const o0 = (try self.newObject()).asObj();
+        roots.slot(1).* = Value.obj(o0);
+        o0.is_map = true;
+        o0.is_weak = std.mem.eql(u8, intrinsic, "WeakMap");
         if (self.new_target.isObject()) {
-            o.setProtoAtomic(try self.ctorRealmIntrinsicProto(self.new_target.asObj(), intrinsic));
-        } else if (self.env.get("Map")) |ctor| {
+            const p = try self.ctorRealmIntrinsicProto(self.new_target.asObj(), intrinsic);
+            roots.slot(1).*.asObj().setProtoAtomic(p);
+        } else if (self.env.get(intrinsic)) |ctor| {
             if (ctor.isObject()) {
                 if (ctor.asObj().getOwn("prototype")) |p| {
-                    if (p.isObject()) o.setProtoAtomic(p.asObj());
+                    if (p.isObject()) roots.slot(1).*.asObj().setProtoAtomic(p.asObj());
                 }
             }
         }
-        o.is_weak = self.protoReachesCtorProto("WeakMap", o.protoAtomic());
-        if (o.is_weak) {
+        if (roots.slot(1).*.asObj().is_weak) {
             self.noteWeakWork();
         } else {
             // A strong collection always owns its seeded index state. Failing
             // construction is preferable to later publishing an index that
             // omits entries inserted during an earlier sidecar OOM.
-            try self.prepareStrongCollection(o);
+            try self.prepareStrongCollection(roots.slot(1).*.asObj());
         }
-        try self.addEntriesFromIterable(o, init_v, false);
-        return Value.obj(o);
+        try self.addEntriesFromIterable(roots.slot(1).*.asObj(), roots.slot(0).*, false);
+        return roots.slot(1).*;
     }
 
     /// Build a `Set`, optionally populated from an iterable of values.
@@ -18422,27 +18431,33 @@ pub const Interpreter = struct {
     }
 
     fn makeSetWithIntrinsic(self: *Interpreter, init_v: Value, intrinsic: []const u8) EvalError!Value {
-        const o = (try self.newObject()).asObj();
-        o.is_set = true;
+        var roots: OperandFrame(2) = .{};
+        roots.enter(self);
+        defer roots.leave(self);
+        roots.slot(0).* = init_v;
+        const o0 = (try self.newObject()).asObj();
+        roots.slot(1).* = Value.obj(o0);
+        o0.is_set = true;
+        o0.is_weak = std.mem.eql(u8, intrinsic, "WeakSet");
         // Proto from the in-flight constructor (`new Set`/`new WeakSet`), so a
         // WeakSet doesn't inherit Set.prototype; internal results default to Set.
         if (self.new_target.isObject()) {
-            o.setProtoAtomic(try self.ctorRealmIntrinsicProto(self.new_target.asObj(), intrinsic));
-        } else if (self.env.get("Set")) |ctor| {
+            const p = try self.ctorRealmIntrinsicProto(self.new_target.asObj(), intrinsic);
+            roots.slot(1).*.asObj().setProtoAtomic(p);
+        } else if (self.env.get(intrinsic)) |ctor| {
             if (ctor.isObject()) {
                 if (ctor.asObj().getOwn("prototype")) |p| {
-                    if (p.isObject()) o.setProtoAtomic(p.asObj());
+                    if (p.isObject()) roots.slot(1).*.asObj().setProtoAtomic(p.asObj());
                 }
             }
         }
-        o.is_weak = self.protoReachesCtorProto("WeakSet", o.protoAtomic());
-        if (o.is_weak) {
+        if (roots.slot(1).*.asObj().is_weak) {
             self.noteWeakWork();
         } else {
-            try self.prepareStrongCollection(o);
+            try self.prepareStrongCollection(roots.slot(1).*.asObj());
         }
-        try self.addEntriesFromIterable(o, init_v, true);
-        return Value.obj(o);
+        try self.addEntriesFromIterable(roots.slot(1).*.asObj(), roots.slot(0).*, true);
+        return roots.slot(1).*;
     }
 
     /// Map's AddEntriesFromIterable and the Set constructor's add loop: drain
@@ -18969,8 +18984,13 @@ pub const Interpreter = struct {
                     var layout_gen: ?u64 = null;
                     while (nextLiveEntry(op_roots.slot(0).*.asObj(), &next_serial, &next_pos, &layout_gen)) |entry| {
                         op_roots.slot(8).* = entry;
-                        if (try self.recordHas(liveRec(&op_roots, rec0.size, rec0.is_set), op_roots.slot(8).*))
-                            _ = try self.setMethod(op_roots.slot(4).*.asObj(), "add", &.{op_roots.slot(8).*});
+                        if (try self.recordHas(liveRec(&op_roots, rec0.size, rec0.is_set), op_roots.slot(8).*)) {
+                            // ECMA-262 Set.prototype.intersection step 6.a.iii:
+                            // other.has(e) may have mutated `this`, so re-check
+                            // membership in `this` before adding to the result.
+                            if (self.setContains(op_roots.slot(0).*.asObj(), op_roots.slot(8).*))
+                                _ = try self.setMethod(op_roots.slot(4).*.asObj(), "add", &.{op_roots.slot(8).*});
+                        }
                     }
                 } else {
                     // Smaller other: walk the other set's keys, keep those in this.
@@ -19124,6 +19144,18 @@ pub const Interpreter = struct {
     /// and callable `has`/`keys`. Even for native Set instances, `has` and `keys`
     /// are observably read and validated; the native fast path is enabled only
     /// when both are the unmodified intrinsics.
+    fn setIteratorNextIsIntrinsic(self: *Interpreter) bool {
+        const proto_value = self.env.get("\x00SetIterProto") orelse return false;
+        if (!proto_value.isObject()) return false;
+        const proto = proto_value.asObj();
+        if (proto.proxyHandler() != null or proto.proxy_revoked) return false;
+        if (proto.restrictionOwner() != 0 or proto.hostClassHooks() != null) return false;
+        if (proto.getAccessor("next") != null) return false;
+        const next = proto.getOwn("next") orelse return false;
+        if (!next.isObject()) return false;
+        return (next.asObj().native orelse return false) == &cursorIterNext;
+    }
+
     fn getSetRecord(self: *Interpreter, v: Value, method: []const u8) EvalError!SetRecord {
         if (!builtins.isRealObject(v)) return self.throwError("TypeError", "Set operation expects first argument to be an object");
         var roots: OperandFrame(3) = .{};
@@ -19135,7 +19167,8 @@ pub const Interpreter = struct {
         // RangeError. ToNumber runs before `has`/`keys` are read.
         const size = try self.toNumberV(try self.getProperty(roots.slot(0).*, "size"));
         if (std.math.isNan(size)) return self.throwError("TypeError", "Set operation expects first argument to have non-NaN 'size' property");
-        if (@trunc(size) < 0) return self.throwError("RangeError", "Set operation expects first argument to have non-negative 'size' property"); // intSize = ToIntegerOrInfinity
+        const int_size = @trunc(size) + 0.0;
+        if (int_size < 0) return self.throwError("RangeError", "Set operation expects first argument to have non-negative 'size' property"); // intSize = ToIntegerOrInfinity
         const has = try self.getProperty(roots.slot(0).*, "has");
         if (!has.isCallable()) return self.throwErrorFmt("TypeError", "Set.prototype.{s} expects other.has to be callable", .{method});
         roots.slot(1).* = has;
@@ -19147,8 +19180,9 @@ pub const Interpreter = struct {
         const live_keys = roots.slot(2).*;
         const is_intrinsic_set = live_obj.is_set and !live_obj.is_weak and
             live_has.isObject() and live_has.asObj().native == setProtoMethod("has", false) and
-            live_keys.isObject() and live_keys.asObj().native == setProtoMethod("values", false);
-        return .{ .obj = live_obj, .has = live_has, .keys = live_keys, .size = size, .is_set = is_intrinsic_set };
+            live_keys.isObject() and live_keys.asObj().native == setProtoMethod("values", false) and
+            self.setIteratorNextIsIntrinsic();
+        return .{ .obj = live_obj, .has = live_has, .keys = live_keys, .size = int_size, .is_set = is_intrinsic_set };
     }
 
     /// Lazily walk `rec`'s keys (GetIteratorDirect — `next` captured once),
@@ -21744,9 +21778,9 @@ pub const Interpreter = struct {
     }
 
     pub fn callResolvedMethod(self: *Interpreter, recv: Value, name: []const u8, method: Value, args: []const Value, site: CallSite) EvalError!Value {
+        _ = name;
         if (method.isObject() and method.asObj().isCallableObject())
             return self.callValueWithThis(method, args, recv);
-        if (try self.builtinMethod(recv, name, args)) |result| return result;
         return self.callValueWithThisAtSite(method, args, recv, site);
     }
 
@@ -22773,26 +22807,42 @@ pub const Interpreter = struct {
     /// builtin for `recv`, so the caller falls back to a property lookup + call.
     pub fn objectPrototypeMethod(self: *Interpreter, recv: Value, name: []const u8, args: []const Value) EvalError!?Value {
         if (eq(name, "hasOwnProperty")) {
-            const k = if (args.len > 0) try self.keyOf(args[0]) else "undefined";
-            const o = try self.toObject(recv);
+            var roots: OperandFrame(1) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = recv;
+            var key_scratch = self.stringScratch();
+            defer key_scratch.deinit();
+            const k = if (args.len > 0) try key_scratch.allocator().dupe(u8, try self.keyOf(args[0])) else "undefined";
+            const o = try self.toObject(roots.slot(0).*);
             return Value.boolVal(try self.objectProtoHasOwn(o, k));
         }
         if (eq(name, "propertyIsEnumerable")) {
-            const k = if (args.len > 0) try self.keyOf(args[0]) else "undefined";
-            const o = try self.toObject(recv);
+            var roots: OperandFrame(1) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = recv;
+            var key_scratch = self.stringScratch();
+            defer key_scratch.deinit();
+            const k = if (args.len > 0) try key_scratch.allocator().dupe(u8, try self.keyOf(args[0])) else "undefined";
+            const o = try self.toObject(roots.slot(0).*);
             return Value.boolVal(try self.objectProtoPropertyIsEnumerable(o, k));
         }
         if (eq(name, "isPrototypeOf")) {
-            if (!(args.len > 0 and args[0].isObject() and !args[0].asObj().is_symbol and !args[0].asObj().is_bigint)) return Value.boolVal(false);
-            const o = try self.toObject(recv);
-            var cur: Value = args[0];
-            while (cur.isObject()) {
-                const next = if (cur.asObj().proxyHandler() != null or cur.asObj().proxy_revoked)
-                    try self.proxyGetProto(cur.asObj())
-                else if (cur.asObj().proto) |p| Value.obj(p) else Value.nul();
+            if (!(args.len > 0 and builtins.isRealObject(args[0]))) return Value.boolVal(false);
+            var roots: OperandFrame(2) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(1).* = args[0];
+            roots.slot(0).* = Value.obj(try self.toObject(recv));
+            while (roots.slot(1).*.isObject()) {
+                const cur_obj = roots.slot(1).*.asObj();
+                const next = if (cur_obj.proxyHandler() != null or cur_obj.proxy_revoked)
+                    try self.proxyGetProto(cur_obj)
+                else if (self.effectiveProto(cur_obj)) |p| Value.obj(p) else Value.nul();
                 if (!next.isObject()) return Value.boolVal(false);
-                if (next.asObj() == o) return Value.boolVal(true);
-                cur = next;
+                if (next.asObj() == roots.slot(0).*.asObj()) return Value.boolVal(true);
+                roots.slot(1).* = next;
             }
             return Value.boolVal(false);
         }
@@ -22867,15 +22917,20 @@ pub const Interpreter = struct {
                         return Value.boolVal(try self.objectProtoPropertyIsEnumerable(o, k));
                     }
                     if (eq(name, "isPrototypeOf")) {
-                        if (!(args.len > 0 and args[0].isObject() and !args[0].asObj().is_symbol and !args[0].asObj().is_bigint)) return Value.boolVal(false);
-                        var cur: Value = args[0];
-                        while (cur.isObject()) {
-                            const next = if (cur.asObj().proxyHandler() != null or cur.asObj().proxy_revoked)
-                                try self.proxyGetProto(cur.asObj())
-                            else if (cur.asObj().proto) |p| Value.obj(p) else Value.nul();
+                        if (!(args.len > 0 and builtins.isRealObject(args[0]))) return Value.boolVal(false);
+                        var roots: OperandFrame(2) = .{};
+                        roots.enter(self);
+                        defer roots.leave(self);
+                        roots.slot(0).* = recv;
+                        roots.slot(1).* = args[0];
+                        while (roots.slot(1).*.isObject()) {
+                            const cur_obj = roots.slot(1).*.asObj();
+                            const next = if (cur_obj.proxyHandler() != null or cur_obj.proxy_revoked)
+                                try self.proxyGetProto(cur_obj)
+                            else if (self.effectiveProto(cur_obj)) |p| Value.obj(p) else Value.nul();
                             if (!next.isObject()) return Value.boolVal(false);
-                            if (next.asObj() == o) return Value.boolVal(true);
-                            cur = next;
+                            if (next.asObj() == roots.slot(0).*.asObj()) return Value.boolVal(true);
+                            roots.slot(1).* = next;
                         }
                         return Value.boolVal(false);
                     }
@@ -28109,27 +28164,35 @@ fn finallyReactionFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const fnobj = self.active_native orelse return Value.undef();
-    const d: *FinallyData = @ptrCast(@alignCast(fnobj.private_data.?));
-    const incoming = if (args.len > 0) args[0] else Value.undef();
-    const result = try self.callValue(d.on_finally, &.{}); // may throw → propagates (rejects)
-    const wrapped = try promiseResolveForConstructor(self, d.ctor, result);
+    var roots: OperandFrame(5) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = Value.obj(fnobj);
+    roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+    const d0: *FinallyData = @ptrCast(@alignCast(roots.slot(0).*.asObj().private_data.?));
+    const is_catch = d0.is_catch;
+    roots.slot(2).* = try self.callValue(d0.on_finally, &.{}); // may throw → propagates (rejects)
+    const d1: *FinallyData = @ptrCast(@alignCast(roots.slot(0).*.asObj().private_data.?));
+    roots.slot(3).* = try promiseResolveForConstructor(self, d1.ctor, roots.slot(2).*);
     // After onFinally's result settles, a thunk that ignores its argument and
     // reinstates the original completion.
     const managed = gc_mod.allocationsAreManaged();
     const payload_alloc = if (managed) gc_mod.temporaryAllocator(self.arena) else self.arena;
+    const thunk = try gc_mod.allocObj(self.arena);
+    roots.slot(4).* = Value.obj(thunk);
     const td = try payload_alloc.create(FinallyData);
     var handed_off = false;
     errdefer if (managed and !handed_off) payload_alloc.destroy(td);
-    td.* = .{ .on_finally = Value.undef(), .captured = incoming, .is_catch = d.is_catch };
-    const thunk = try gc_mod.allocObj(self.arena);
-    thunk.* = .{
+    td.* = .{ .on_finally = Value.undef(), .captured = roots.slot(1).*, .is_catch = is_catch };
+    const live_thunk = roots.slot(4).*.asObj();
+    live_thunk.* = .{
         .native = finallyThunkFn,
         .private_data = @ptrCast(td),
         .private_data_tag = if (managed) .owned_native_payload else .none,
     };
     handed_off = true;
-    try installNativeProps(self.arena, self.root_shape, thunk, "", 0);
-    return self.callMethod(wrapped, "then", &.{Value.obj(thunk)});
+    try installNativeProps(self.arena, self.root_shape, roots.slot(4).*.asObj(), "", 0);
+    return self.callMethod(roots.slot(3).*, "then", &.{roots.slot(4).*});
 }
 
 fn finallyThunkFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -28147,78 +28210,104 @@ fn finallyThunkFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
 
 fn promiseFinallyFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    // `finally` requires an Object `this` (not necessarily a Promise) and ends in
-    // `Invoke(this, "then", …)`, so it composes over any thenable.
-    if (!this.isObject()) return self.throwError("TypeError", "|this| is not an object");
+    // `finally` requires an Object `this` (not Symbol/BigInt/primitive) and ends
+    // in `Invoke(this, "then", …)`, so it composes over any thenable.
+    if (!builtins.isRealObject(this)) return self.throwError("TypeError", "|this| is not an object");
+    var roots: OperandFrame(5) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
     const default_ctor = self.env.get("\x00Promise") orelse self.env.get("Promise") orelse Value.undef();
-    const c = try self.speciesConstructor(this, default_ctor, Interpreter.bad_species_this);
-    const cb = if (args.len > 0) args[0] else Value.undef();
+    roots.slot(2).* = try self.speciesConstructor(roots.slot(0).*, default_ctor, Interpreter.bad_species_this);
     // A non-callable `onFinally` is used directly for both reactions (spec).
-    if (!cb.isCallable()) return self.callMethod(this, "then", &.{ cb, cb });
+    if (!roots.slot(1).*.isCallable()) return self.callMethod(roots.slot(0).*, "then", &.{ roots.slot(1).*, roots.slot(1).* });
     const managed = gc_mod.allocationsAreManaged();
     const payload_alloc = if (managed) gc_mod.temporaryAllocator(self.arena) else self.arena;
+    const onf0 = try gc_mod.allocObj(self.arena);
+    roots.slot(3).* = Value.obj(onf0);
     const ond = try payload_alloc.create(FinallyData);
     var onf_handed_off = false;
     errdefer if (managed and !onf_handed_off) payload_alloc.destroy(ond);
-    ond.* = .{ .on_finally = cb, .ctor = c, .is_catch = false };
-    const onf = try gc_mod.allocObj(self.arena);
-    onf.* = .{
+    ond.* = .{ .on_finally = roots.slot(1).*, .ctor = roots.slot(2).*, .is_catch = false };
+    roots.slot(3).*.asObj().* = .{
         .native = finallyReactionFn,
         .private_data = @ptrCast(ond),
         .private_data_tag = if (managed) .owned_native_payload else .none,
     };
     onf_handed_off = true;
-    try installNativeProps(self.arena, self.root_shape, onf, "", 1);
+    try installNativeProps(self.arena, self.root_shape, roots.slot(3).*.asObj(), "", 1);
+    const onr0 = try gc_mod.allocObj(self.arena);
+    roots.slot(4).* = Value.obj(onr0);
     const ord = try payload_alloc.create(FinallyData);
     var onr_handed_off = false;
     errdefer if (managed and !onr_handed_off) payload_alloc.destroy(ord);
-    ord.* = .{ .on_finally = cb, .ctor = c, .is_catch = true };
-    const onr = try gc_mod.allocObj(self.arena);
-    onr.* = .{
+    ord.* = .{ .on_finally = roots.slot(1).*, .ctor = roots.slot(2).*, .is_catch = true };
+    roots.slot(4).*.asObj().* = .{
         .native = finallyReactionFn,
         .private_data = @ptrCast(ord),
         .private_data_tag = if (managed) .owned_native_payload else .none,
     };
     onr_handed_off = true;
-    try installNativeProps(self.arena, self.root_shape, onr, "", 1);
-    return self.callMethod(this, "then", &.{ Value.obj(onf), Value.obj(onr) });
+    try installNativeProps(self.arena, self.root_shape, roots.slot(4).*.asObj(), "", 1);
+    return self.callMethod(roots.slot(0).*, "then", &.{ roots.slot(3).*, roots.slot(4).* });
 }
 
 fn promiseResolveForConstructor(self: *Interpreter, c: Value, v: Value) EvalError!Value {
-    if (isIntrinsicPromiseConstructor(self, c)) return promiseResolveValue(self, v);
-    if (promise.promiseOf(v) != null) {
-        const ctor = try self.getProperty(v, "constructor");
-        if (ctor.isObject() and c.isObject() and ctor.asObj() == c.asObj()) return v;
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = c;
+    roots.slot(1).* = v;
+    if (isIntrinsicPromiseConstructor(self, roots.slot(0).*)) return promiseResolveValue(self, roots.slot(1).*);
+    if (promise.promiseOf(roots.slot(1).*) != null) {
+        const ctor = try self.getProperty(roots.slot(1).*, "constructor");
+        if (ctor.isObject() and roots.slot(0).*.isObject() and ctor.asObj() == roots.slot(0).*.asObj()) return roots.slot(1).*;
     }
-    const cap = try newPromiseCapability(self, c);
-    _ = try self.callValue(cap.resolve, &.{v});
-    return cap.promise;
+    const cap = try newPromiseCapability(self, roots.slot(0).*);
+    var cap_roots: OperandFrame(2) = .{};
+    cap_roots.enter(self);
+    defer cap_roots.leave(self);
+    cap_roots.slot(0).* = cap.promise;
+    cap_roots.slot(1).* = cap.resolve;
+    _ = try self.callValue(cap_roots.slot(1).*, &.{roots.slot(1).*});
+    return cap_roots.slot(0).*;
 }
 
 /// Internal `PromiseResolve(%Promise%, v)`: `v` itself only when it is a native
 /// promise whose observable `constructor` is the intrinsic Promise, else a fresh
 /// native promise fulfilled with `v` (adopting a thenable).
 pub fn promiseResolveValue(self: *Interpreter, v: Value) EvalError!Value {
-    if (promise.promiseOf(v) != null) {
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = v;
+    if (promise.promiseOf(roots.slot(0).*) != null) {
         if (self.env.get("\x00Promise") orelse self.env.get("Promise")) |pc| if (pc.isObject()) {
-            const ctor = try self.getProperty(v, "constructor");
-            if (ctor.isObject() and ctor.asObj() == pc.asObj()) return v;
+            const ctor = try self.getProperty(roots.slot(0).*, "constructor");
+            const cur_pc = self.env.get("\x00Promise") orelse self.env.get("Promise") orelse Value.undef();
+            if (ctor.isObject() and cur_pc.isObject() and ctor.asObj() == cur_pc.asObj()) return roots.slot(0).*;
         };
     }
-    if (!v.isObject()) return Value.obj(try promise.newSettledPromise(self, .fulfilled, v));
+    if (!roots.slot(0).*.isObject()) return Value.obj(try promise.newSettledPromise(self, .fulfilled, roots.slot(0).*));
     const pobj = try promise.newPromise(self);
-    try promise.resolve(self, @ptrCast(@alignCast(pobj.promiseData().?)), v);
-    return Value.obj(pobj);
+    roots.slot(1).* = Value.obj(pobj);
+    try promise.resolve(self, @ptrCast(@alignCast(roots.slot(1).*.asObj().promiseData().?)), roots.slot(0).*);
+    return roots.slot(1).*;
 }
 
 fn promiseResolveAfterTick(self: *Interpreter, v: Value) EvalError!Value {
-    const result = try promise.newPromise(self);
-    const rp: *promise.Promise = @ptrCast(@alignCast(result.promiseData().?));
-    const tick = try promise.newPromise(self);
-    const tp: *promise.Promise = @ptrCast(@alignCast(tick.promiseData().?));
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = v;
+    roots.slot(1).* = Value.obj(try promise.newPromise(self));
+    roots.slot(2).* = Value.obj(try promise.newPromise(self));
+    const rp: *promise.Promise = @ptrCast(@alignCast(roots.slot(1).*.asObj().promiseData().?));
+    const tp: *promise.Promise = @ptrCast(@alignCast(roots.slot(2).*.asObj().promiseData().?));
     try promise.performThenResult(self, tp, Value.undef(), Value.undef(), rp);
-    try promise.resolve(self, tp, v);
-    return Value.obj(result);
+    try promise.resolve(self, @ptrCast(@alignCast(roots.slot(2).*.asObj().promiseData().?)), roots.slot(0).*);
+    return roots.slot(1).*;
 }
 
 /// A fresh promise already rejected with `reason`.
@@ -28355,57 +28444,61 @@ fn combineElemFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const fnobj = self.active_native orelse return Value.undef();
-    const e: *promise.Elem = @ptrCast(@alignCast(fnobj.private_data.?));
-    const c = e.combine;
-    const val = if (args.len > 0) args[0] else Value.undef();
-    const recorded: Value = blk: {
-        switch (c.kind) {
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = Value.obj(fnobj);
+    roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+    const e0: *promise.Elem = @ptrCast(@alignCast(roots.slot(0).*.asObj().private_data.?));
+    const c0 = e0.combine;
+    roots.slot(2).* = blk: {
+        switch (c0.kind) {
             .all => {
-                if (e.is_reject) {
-                    break :blk Value.undef();
-                }
-                break :blk val;
+                if (e0.is_reject) break :blk Value.undef();
+                break :blk roots.slot(1).*;
             },
             .all_settled => {
                 const o = (try self.newObject()).asObj();
-                if (e.is_reject) {
-                    try self.setProp(o, "status", Value.str("rejected"));
-                    try self.setProp(o, "reason", val);
+                const o_val = Value.obj(o);
+                roots.slot(2).* = o_val;
+                if (e0.is_reject) {
+                    try self.setProp(roots.slot(2).*.asObj(), "status", Value.str("rejected"));
+                    try self.setProp(roots.slot(2).*.asObj(), "reason", roots.slot(1).*);
                 } else {
-                    try self.setProp(o, "status", Value.str("fulfilled"));
-                    try self.setProp(o, "value", val);
+                    try self.setProp(roots.slot(2).*.asObj(), "status", Value.str("fulfilled"));
+                    try self.setProp(roots.slot(2).*.asObj(), "value", roots.slot(1).*);
                 }
-                break :blk Value.obj(o);
+                break :blk roots.slot(2).*;
             },
             .all_keyed => {
-                if (e.is_reject) {
-                    break :blk Value.undef();
-                }
-                break :blk val;
+                if (e0.is_reject) break :blk Value.undef();
+                break :blk roots.slot(1).*;
             },
             .all_settled_keyed => {
                 const o = (try self.newObject()).asObj();
-                if (e.is_reject) {
-                    try self.setProp(o, "status", Value.str("rejected"));
-                    try self.setProp(o, "reason", val);
+                const o_val = Value.obj(o);
+                roots.slot(2).* = o_val;
+                if (e0.is_reject) {
+                    try self.setProp(roots.slot(2).*.asObj(), "status", Value.str("rejected"));
+                    try self.setProp(roots.slot(2).*.asObj(), "reason", roots.slot(1).*);
                 } else {
-                    try self.setProp(o, "status", Value.str("fulfilled"));
-                    try self.setProp(o, "value", val);
+                    try self.setProp(roots.slot(2).*.asObj(), "status", Value.str("fulfilled"));
+                    try self.setProp(roots.slot(2).*.asObj(), "value", roots.slot(1).*);
                 }
-                break :blk Value.obj(o);
+                break :blk roots.slot(2).*;
             },
             .any => {
-                if (!e.is_reject) {
-                    break :blk Value.undef();
-                }
-                break :blk val; // collect the error
+                if (!e0.is_reject) break :blk Value.undef();
+                break :blk roots.slot(1).*; // collect the error
             },
         }
     };
+    const e: *promise.Elem = @ptrCast(@alignCast(roots.slot(0).*.asObj().private_data.?));
+    const c = e.combine;
     const Action = union(enum) {
         none,
-        resolve: Value,
-        reject: Value,
+        resolve,
+        reject,
         final,
         index_oob,
     };
@@ -28420,8 +28513,8 @@ fn combineElemFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
             .all, .all_keyed => {
                 if (e.is_reject) {
                     c.settled = true;
-                    action = .{ .reject = val };
-                } else if (!c.values.setElementAt(e.index, recorded)) {
+                    action = .reject;
+                } else if (!c.values.setElementAt(e.index, roots.slot(2).*)) {
                     action = .index_oob;
                 } else {
                     c.remaining -= 1;
@@ -28432,7 +28525,7 @@ fn combineElemFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
                 }
             },
             .all_settled, .all_settled_keyed => {
-                if (!c.values.setElementAt(e.index, recorded)) {
+                if (!c.values.setElementAt(e.index, roots.slot(2).*)) {
                     action = .index_oob;
                 } else {
                     c.remaining -= 1;
@@ -28445,8 +28538,8 @@ fn combineElemFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
             .any => {
                 if (!e.is_reject) {
                     c.settled = true;
-                    action = .{ .resolve = val };
-                } else if (!c.values.setElementAt(e.index, recorded)) {
+                    action = .resolve;
+                } else if (!c.values.setElementAt(e.index, roots.slot(2).*)) {
                     action = .index_oob;
                 } else {
                     c.remaining -= 1;
@@ -28461,9 +28554,11 @@ fn combineElemFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
     c.unlockState();
     switch (action) {
         .none => {},
-        .resolve => |v| _ = try self.callValue(c.resolve, &.{v}),
-        .reject => |v| _ = try self.callValue(c.reject, &.{v}),
-        .final => try combineSettle(self, c),
+        .resolve => _ = try self.callValue(c.resolve, &.{roots.slot(1).*}),
+        .reject => _ = try self.callValue(c.reject, &.{roots.slot(1).*}),
+        // Async resolve/reject element functions invoke capability.[[Resolve]]
+        // directly without catching throws into capability.[[Reject]].
+        .final => try combineSettle(self, c, false),
         .index_oob => return self.throwError("RangeError", "Promise combinator result index out of range"),
     }
     return Value.undef();
@@ -28487,27 +28582,56 @@ fn combineDropPending(c: *promise.Combine) bool {
 
 /// Settle a combinator once its `remaining` count reaches zero: `all`/
 /// `allSettled` fulfill with the values array; `any` rejects with an
-/// AggregateError carrying the collected rejection reasons.
-fn combineSettle(self: *Interpreter, c: *promise.Combine) value.HostError!void {
+/// AggregateError carrying the collected rejection reasons (built directly via
+/// CreateArrayFromList without consulting observable Array[@@iterator]).
+fn combineSettle(self: *Interpreter, c: *promise.Combine, reject_on_resolve_throw: bool) value.HostError!void {
+    var roots: OperandFrame(4) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = c.resolve;
+    roots.slot(1).* = c.reject;
+    roots.slot(2).* = Value.obj(c.values);
     if (c.kind == .any) {
-        const agg = try self.makeErrorWithArgs("AggregateError", &.{Value.obj(c.values)});
-        _ = try self.callValue(c.reject, &.{agg});
+        const agg = try self.makeErrorWithProto("AggregateError", "All promises were rejected", null);
+        roots.slot(3).* = agg;
+        const errs_arr = try self.newArray();
+        const errs_root = try self.pushTempRoot(errs_arr);
+        defer self.restoreTempRoots(errs_root);
+        const vals_len = roots.slot(2).*.asObj().elementsLen();
+        var i: usize = 0;
+        while (i < vals_len) : (i += 1) {
+            const elem = roots.slot(2).*.asObj().elementAt(i) orelse Value.undef();
+            try self.tempRoot(errs_root, errs_arr).asObj().appendElement(self.arena, elem);
+        }
+        try self.setProp(roots.slot(3).*.asObj(), "errors", self.tempRoot(errs_root, errs_arr));
+        try roots.slot(3).*.asObj().setAttr(self.arena, "errors", .{ .enumerable = false, .configurable = true, .writable = true });
+        _ = try self.callValue(roots.slot(1).*, &.{roots.slot(3).*});
     } else if (c.keys) |keys| {
         const result = (try self.newObject()).asObj();
         result.setProtoAtomic(null);
+        roots.slot(3).* = Value.obj(result);
         for (keys, 0..) |key, i| {
-            try self.setProp(result, key, c.values.elementAt(i) orelse Value.undef());
+            const elem = roots.slot(2).*.asObj().elementAt(i) orelse Value.undef();
+            try self.setProp(roots.slot(3).*.asObj(), key, elem);
         }
-        try callCapabilityResolve(self, c, Value.obj(result));
-    } else try callCapabilityResolve(self, c, Value.obj(c.values));
+        try callCapabilityResolve(self, roots.slot(0).*, roots.slot(1).*, roots.slot(3).*, reject_on_resolve_throw);
+    } else try callCapabilityResolve(self, roots.slot(0).*, roots.slot(1).*, roots.slot(2).*, reject_on_resolve_throw);
 }
 
-fn callCapabilityResolve(self: *Interpreter, c: *promise.Combine, value_arg: Value) value.HostError!void {
-    if (self.callValue(c.resolve, &.{value_arg})) |_| return else |err| {
+fn callCapabilityResolve(self: *Interpreter, resolve_fn: Value, reject_fn: Value, value_arg: Value, reject_on_throw: bool) value.HostError!void {
+    if (!reject_on_throw) {
+        _ = try self.callValue(resolve_fn, &.{value_arg});
+        return;
+    }
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = reject_fn;
+    if (self.callValue(resolve_fn, &.{value_arg})) |_| return else |err| {
         if (err != error.Throw) return err;
-        const reason = self.exception;
+        roots.slot(1).* = self.exception;
         self.exception = Value.undef();
-        _ = try self.callValue(c.reject, &.{reason});
+        _ = try self.callValue(roots.slot(0).*, &.{roots.slot(1).*});
     }
 }
 
@@ -28913,11 +29037,17 @@ fn promiseWithResolversFn(ctx: *anyopaque, this: Value, args: []const Value) val
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const cap = try newPromiseCapability(self, this);
-    const obj = (try self.newObject()).asObj();
-    try self.setProp(obj, "promise", cap.promise);
-    try self.setProp(obj, "resolve", cap.resolve);
-    try self.setProp(obj, "reject", cap.reject);
-    return Value.obj(obj);
+    var roots: OperandFrame(4) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = cap.promise;
+    roots.slot(1).* = cap.resolve;
+    roots.slot(2).* = cap.reject;
+    roots.slot(3).* = try self.newObject();
+    try self.setProp(roots.slot(3).*.asObj(), "promise", roots.slot(0).*);
+    try self.setProp(roots.slot(3).*.asObj(), "resolve", roots.slot(1).*);
+    try self.setProp(roots.slot(3).*.asObj(), "reject", roots.slot(2).*);
+    return roots.slot(3).*;
 }
 
 /// `Promise.try(callback, ...args)` — run `callback(...args)` now, settling a
@@ -29153,7 +29283,7 @@ fn setupCombinator(self: *Interpreter, this: Value, iterable: Value, kind: @Type
     combine.resolve = cap_final.resolve;
     combine.reject = cap_final.reject;
     combine.values = self.tempRoot(comb_roots + 6, values0).asObj();
-    if (combineDropPending(combine)) try combineSettle(self, combine);
+    if (combineDropPending(combine)) try combineSettle(self, combine, true);
     return self.tempRoot(comb_roots + 2, cap0.promise);
 }
 
@@ -29161,43 +29291,71 @@ fn addCombineElement(
     self: *Interpreter,
     payload_alloc: std.mem.Allocator,
     managed: bool,
-    cap: Capability,
+    cap_promise: *const Value,
+    cap_resolve: *const Value,
+    cap_reject: *const Value,
+    values_slot: *const Value,
     combine: *promise.Combine,
-    promise_resolve: Value,
-    c: Value,
-    next_value: Value,
+    promise_resolve_slot: *const Value,
+    c_slot: *const Value,
+    next_value_slot: *const Value,
     index: usize,
 ) value.HostError!bool {
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    combine.values = values_slot.*.asObj();
     try combine.values.appendElement(self.arena, Value.undef());
     combineAddPending(combine);
-    const next = self.callValueWithThis(promise_resolve, &.{next_value}, c) catch |err| {
-        _ = try rejectAbrupt(self, cap, err);
+    const next = self.callValueWithThis(promise_resolve_slot.*, &.{next_value_slot.*}, c_slot.*) catch |err| {
+        _ = try rejectAbrupt(self, .{ .promise = cap_promise.*, .resolve = cap_resolve.*, .reject = cap_reject.* }, err);
         return false;
     };
+    roots.slot(0).* = next;
     const already = try payload_alloc.create(promise.AlreadyCalled);
     already.* = .{ .called = false, .refs = .init(1), .gc_owned = managed };
     defer already.release(payload_alloc);
+    combine.resolve = cap_resolve.*;
+    combine.reject = cap_reject.*;
+    combine.values = values_slot.*.asObj();
     const f = try makeCombineElemFn(self, payload_alloc, managed, combine, index, false, already);
+    roots.slot(1).* = Value.obj(f);
     const reject_element = if (combine.kind == .all_keyed)
-        cap.reject
+        cap_reject.*
     else
         Value.obj(try makeCombineElemFn(self, payload_alloc, managed, combine, index, true, already));
-    _ = self.callMethod(next, "then", &.{ Value.obj(f), reject_element }) catch |err| {
-        _ = try rejectAbrupt(self, cap, err);
+    roots.slot(2).* = reject_element;
+    _ = self.callMethod(roots.slot(0).*, "then", &.{ roots.slot(1).*, roots.slot(2).* }) catch |err| {
+        _ = try rejectAbrupt(self, .{ .promise = cap_promise.*, .resolve = cap_resolve.*, .reject = cap_reject.* }, err);
         return false;
     };
     return true;
 }
 
 fn setupKeyedCombinator(self: *Interpreter, this: Value, promises: Value, kind: @TypeOf(@as(promise.Combine, undefined).kind)) value.HostError!Value {
-    const cap = try newPromiseCapability(self, this);
-    const promise_resolve = getPromiseResolve(self, this) catch |err| return rejectAbrupt(self, cap, err);
-    if (!promises.isObject() or promises.asObj().is_symbol or promises.asObj().is_bigint) {
-        _ = try self.callValue(cap.reject, &.{try self.makeError("TypeError", "Promise keyed combinator argument is not an object")});
-        return cap.promise;
+    // Slots: 0=this, 1=promises, 2=cap.promise, 3=cap.resolve, 4=cap.reject,
+    // 5=promise_resolve, 6=values, 7=desc, 8=next_value.
+    var roots: OperandFrame(9) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = promises;
+    const cap0 = try newPromiseCapability(self, roots.slot(0).*);
+    roots.slot(2).* = cap0.promise;
+    roots.slot(3).* = cap0.resolve;
+    roots.slot(4).* = cap0.reject;
+    const liveCap = struct {
+        fn get(r: *OperandFrame(9)) Capability {
+            return .{ .promise = r.slot(2).*, .resolve = r.slot(3).*, .reject = r.slot(4).* };
+        }
+    }.get;
+    roots.slot(5).* = getPromiseResolve(self, roots.slot(0).*) catch |err| return rejectAbrupt(self, liveCap(&roots), err);
+    if (!builtins.isRealObject(roots.slot(1).*)) {
+        const te = try self.makeError("TypeError", "Promise keyed combinator argument is not an object");
+        _ = try self.callValue(roots.slot(4).*, &.{te});
+        return roots.slot(2).*;
     }
-    const source = promises.asObj();
-    var key_snapshot = self.objectOwnKeysList(source) catch |err| return rejectAbrupt(self, cap, err);
+    var key_snapshot = self.objectOwnKeysList(roots.slot(1).*.asObj()) catch |err| return rejectAbrupt(self, liveCap(&roots), err);
     defer key_snapshot.deinit();
     const all_keys = key_snapshot.items;
     const managed = gc_mod.allocationsAreManaged();
@@ -29208,12 +29366,12 @@ fn setupKeyedCombinator(self: *Interpreter, this: Value, promises: Value, kind: 
         for (kept_keys.items) |k| payload_alloc.free(k);
         kept_keys.deinit(payload_alloc);
     };
-    const values = (try self.newArray()).asObj();
+    roots.slot(6).* = try self.newArray();
     const combine = try payload_alloc.create(promise.Combine);
     combine.* = .{
-        .resolve = cap.resolve,
-        .reject = cap.reject,
-        .values = values,
+        .resolve = roots.slot(3).*,
+        .reject = roots.slot(4).*,
+        .values = roots.slot(6).*.asObj(),
         .remaining = 1,
         .kind = kind,
         .refs = .init(1),
@@ -29221,44 +29379,59 @@ fn setupKeyedCombinator(self: *Interpreter, this: Value, promises: Value, kind: 
     };
     defer combine.release(payload_alloc);
     for (all_keys) |key| {
-        const desc = builtins.objectGetOwnPropertyDescriptor(@ptrCast(self), Value.undef(), &.{ Value.obj(source), try self.keyToValue(key) }) catch |err| return rejectAbrupt(self, cap, err);
-        if (desc.isUndefined()) continue;
-        const enumerable = self.getProperty(desc, "enumerable") catch |err| return rejectAbrupt(self, cap, err);
+        const key_v = try self.keyToValue(key);
+        roots.slot(7).* = builtins.objectGetOwnPropertyDescriptor(@ptrCast(self), Value.undef(), &.{ roots.slot(1).*, key_v }) catch |err| return rejectAbrupt(self, liveCap(&roots), err);
+        if (roots.slot(7).*.isUndefined()) continue;
+        const enumerable = self.getProperty(roots.slot(7).*, "enumerable") catch |err| return rejectAbrupt(self, liveCap(&roots), err);
         if (!enumerable.toBoolean()) continue;
         const duped_key = try payload_alloc.dupe(u8, key);
         errdefer if (managed) payload_alloc.free(duped_key);
         try kept_keys.append(payload_alloc, duped_key);
-        const next_value = self.getProperty(promises, key) catch |err| return rejectAbrupt(self, cap, err);
-        if (!try addCombineElement(self, payload_alloc, managed, cap, combine, promise_resolve, this, next_value, kept_keys.items.len - 1))
-            return cap.promise;
+        roots.slot(8).* = self.getProperty(roots.slot(1).*, key) catch |err| return rejectAbrupt(self, liveCap(&roots), err);
+        if (!try addCombineElement(self, payload_alloc, managed, roots.slot(2), roots.slot(3), roots.slot(4), roots.slot(6), combine, roots.slot(5), roots.slot(0), roots.slot(8), kept_keys.items.len - 1))
+            return roots.slot(2).*;
     }
     combine.keys = try kept_keys.toOwnedSlice(payload_alloc);
     combine.keys_owned = managed;
     keys_handed_off = true;
-    if (combineDropPending(combine)) try combineSettle(self, combine);
-    return cap.promise;
+    combine.resolve = roots.slot(3).*;
+    combine.reject = roots.slot(4).*;
+    combine.values = roots.slot(6).*.asObj();
+    if (combineDropPending(combine)) try combineSettle(self, combine, true);
+    return roots.slot(2).*;
 }
 
 /// IfAbruptRejectPromise: a thrown completion rejects the capability and returns
 /// its promise; any non-throw (host) error propagates unchanged.
 fn rejectAbrupt(self: *Interpreter, cap: Capability, err: value.HostError) value.HostError!Value {
     if (err != error.Throw) return err;
-    const reason = self.exception;
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = cap.promise;
+    roots.slot(1).* = cap.reject;
+    roots.slot(2).* = self.exception;
     self.exception = Value.undef();
-    _ = try self.callValue(cap.reject, &.{reason});
-    return cap.promise;
+    _ = try self.callValue(roots.slot(1).*, &.{roots.slot(2).*});
+    return roots.slot(0).*;
 }
 
 /// Abrupt completion mid-iteration: close the still-open iterator (its own
 /// errors are swallowed — the original completion wins) and reject the result.
 fn closeAndReject(self: *Interpreter, cap: Capability, iter: Value, err: value.HostError) value.HostError!Value {
     if (err != error.Throw) return err;
-    const reason = self.exception;
+    var roots: OperandFrame(4) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = cap.promise;
+    roots.slot(1).* = cap.reject;
+    roots.slot(2).* = self.exception;
+    roots.slot(3).* = iter;
     self.exception = Value.undef();
-    self.iteratorClose(iter) catch {};
+    self.iteratorClose(roots.slot(3).*) catch {};
     self.exception = Value.undef();
-    _ = try self.callValue(cap.reject, &.{reason});
-    return cap.promise;
+    _ = try self.callValue(roots.slot(1).*, &.{roots.slot(2).*});
+    return roots.slot(0).*;
 }
 
 fn promiseAllFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -29289,28 +29462,36 @@ fn promiseAnyFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
 /// `Promise.race(iterable)` — settle with the first input to settle.
 fn promiseRaceFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const cap = try newPromiseCapability(self, this);
-    const promise_resolve = getPromiseResolve(self, this) catch |err| return rejectAbrupt(self, cap, err);
-    const record = self.getIteratorRecord(if (args.len > 0) args[0] else Value.undef()) catch |err| return rejectAbrupt(self, cap, err);
-    const iter = record.iterator;
-    const iter_root = try self.pushTempRoot(iter);
-    defer self.restoreTempRoots(iter_root);
-    const next_method = record.next_method;
-    const next_root = try self.pushTempRoot(next_method);
-    defer self.restoreTempRoots(next_root);
+    // Slots: 0=this, 1=iterable, 2=cap.promise, 3=cap.resolve, 4=cap.reject,
+    // 5=promise_resolve, 6=iter, 7=next_method, 8=el, 9=next.
+    var roots: OperandFrame(10) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+    const cap0 = try newPromiseCapability(self, roots.slot(0).*);
+    roots.slot(2).* = cap0.promise;
+    roots.slot(3).* = cap0.resolve;
+    roots.slot(4).* = cap0.reject;
+    const liveCap = struct {
+        fn get(r: *OperandFrame(10)) Capability {
+            return .{ .promise = r.slot(2).*, .resolve = r.slot(3).*, .reject = r.slot(4).* };
+        }
+    }.get;
+    roots.slot(5).* = getPromiseResolve(self, roots.slot(0).*) catch |err| return rejectAbrupt(self, liveCap(&roots), err);
+    const record = self.getIteratorRecord(roots.slot(1).*) catch |err| return rejectAbrupt(self, liveCap(&roots), err);
+    roots.slot(6).* = record.iterator;
+    roots.slot(7).* = record.next_method;
     while (true) {
-        const step = self.iterStepM(
-            self.tempRoot(iter_root, iter),
-            self.tempRoot(next_root, next_method),
-        ) catch |err| return rejectAbrupt(self, cap, err);
+        const step = self.iterStepM(roots.slot(6).*, roots.slot(7).*) catch |err| return rejectAbrupt(self, liveCap(&roots), err);
         if (step.done) break;
-        const el = step.value;
-        const next = self.callValueWithThis(promise_resolve, &.{el}, this) catch |err| return closeAndReject(self, cap, self.tempRoot(iter_root, iter), err);
+        roots.slot(8).* = step.value;
+        roots.slot(9).* = self.callValueWithThis(roots.slot(5).*, &.{roots.slot(8).*}, roots.slot(0).*) catch |err| return closeAndReject(self, liveCap(&roots), roots.slot(6).*, err);
         // The capability's resolve/reject settle the result; the first input to
         // fire wins (later settlements are no-ops on an already-settled promise).
-        _ = self.callMethod(next, "then", &.{ cap.resolve, cap.reject }) catch |err| return closeAndReject(self, cap, self.tempRoot(iter_root, iter), err);
+        _ = self.callMethod(roots.slot(9).*, "then", &.{ roots.slot(3).*, roots.slot(4).* }) catch |err| return closeAndReject(self, liveCap(&roots), roots.slot(6).*, err);
     }
-    return cap.promise;
+    return roots.slot(2).*;
 }
 
 /// `print(...)` — appends a space-joined line to the Context's print buffer
@@ -31061,11 +31242,16 @@ fn bigIntFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!V
 fn bigIntToLocaleStringFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     if (!engine_options.enable_intl) return bigIntToStringFn(ctx, this, &.{});
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const big = if (this.isObject() and this.asObj().is_bigint) this.asObj() else if (this.isObject() and this.asObj().boxedPrimitive() != null and this.asObj().boxedPrimitive().?.isObject() and this.asObj().boxedPrimitive().?.asObj().is_bigint) this.asObj().boxedPrimitive().?.asObj() else return self.throwError("TypeError", "'this' value must be a BigInt or BigIntObject");
+    const big0 = if (this.isObject() and this.asObj().is_bigint) this.asObj() else if (this.isObject() and this.asObj().boxedPrimitive() != null and this.asObj().boxedPrimitive().?.isObject() and this.asObj().boxedPrimitive().?.asObj().is_bigint) this.asObj().boxedPrimitive().?.asObj() else return self.throwError("TypeError", "'this' value must be a BigInt or BigIntObject");
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = Value.obj(big0);
+    roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
     const locs = try rootedLocaleList(self, if (args.len > 0) args[0] else Value.undef());
     defer self.restoreTempRoots(locs.root);
     const loc = localeListFirstOr(locs.object(), "en");
-    const ro = Value.obj(try nfProcessOptions(self, if (args.len > 1) args[1] else Value.undef()));
+    const ro = Value.obj(try nfProcessOptions(self, roots.slot(1).*));
     const ro_root = try self.pushTempRoot(ro);
     defer self.restoreTempRoots(ro_root);
     var scratch = self.stringScratch();
@@ -31074,14 +31260,18 @@ fn bigIntToLocaleStringFn(ctx: *anyopaque, this: Value, args: []const Value) val
     const data = try nfResolvedData(self, scratch.allocator(), loc, self.tempRoot(ro_root, ro).asObj());
     var output = NfOutput{ .mode = .text, .scratch = scratch.allocator(), .text_allocator = out_alloc };
     errdefer output.text.deinit(out_alloc);
-    try nfBuildOutputResolved(self, Value.obj(big), &data, &output, null);
+    try nfBuildOutputResolved(self, roots.slot(0).*, &data, &output, null);
     return try Value.strOwned(out_alloc, try output.text.toOwnedSlice(out_alloc));
 }
 
 /// `BigInt.prototype.toString(radix)` — the BigInt rendered in `radix` (2..36).
 fn bigIntToStringFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const big = if (this.isObject() and this.asObj().is_bigint) this.asObj() else if (this.isObject() and this.asObj().boxedPrimitive() != null and this.asObj().boxedPrimitive().?.isObject() and this.asObj().boxedPrimitive().?.asObj().is_bigint) this.asObj().boxedPrimitive().?.asObj() else return self.throwError("TypeError", "'this' value must be a BigInt or BigIntObject");
+    const big0 = if (this.isObject() and this.asObj().is_bigint) this.asObj() else if (this.isObject() and this.asObj().boxedPrimitive() != null and this.asObj().boxedPrimitive().?.isObject() and this.asObj().boxedPrimitive().?.asObj().is_bigint) this.asObj().boxedPrimitive().?.asObj() else return self.throwError("TypeError", "'this' value must be a BigInt or BigIntObject");
+    var root: OperandFrame(1) = .{};
+    root.enter(self);
+    defer root.leave(self);
+    root.slot(0).* = Value.obj(big0);
     // Validate the radix on the FLOAT before narrowing to u8: ToIntegerOrInfinity
     // then range-check, so 256/-1/Infinity/NaN/1e100 throw RangeError instead of
     // panicking in `@intFromFloat` on an out-of-range value.
@@ -31091,15 +31281,19 @@ fn bigIntToStringFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
         if (!(rf >= 2 and rf <= 36)) return self.throwError("RangeError", "toString() radix must be between 2 and 36");
         radix = @intFromFloat(rf);
     }
+    const big = root.slot(0).*.asObj();
     if (big.bigIntText() != null and radix == 10) return try Value.strAlloc(self.arena, big.bigIntText().?);
     if (big.bigIntText() != null) {
         // Value beyond i128 (radix 10 already returned above via the cached decimal
         // text): reconstruct the bignum and let it format in the requested radix.
-        var m = try managedBigIntFromObject(self.arena, big);
-        const s = m.toString(self.arena, radix, .lower) catch |err| switch (err) {
+        const tmp = gc_mod.temporaryAllocator(self.arena);
+        var m = try managedBigIntFromObject(tmp, big);
+        defer m.deinit();
+        const s = m.toString(tmp, radix, .lower) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => unreachable,
         };
+        defer tmp.free(s);
         return try Value.strAlloc(self.arena, s);
     }
     var scratch = self.stringScratch();
@@ -31121,11 +31315,17 @@ fn bigIntValueOfFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
 /// throwing). Mirrors the BigInt() string grammar: trim, then `0x`/`0o`/`0b`
 /// radix literals or an optionally-signed decimal; empty ⇒ 0n.
 fn stringToBigIntManaged(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}!?std.math.big.int.Managed {
-    const cs = (try canonicalStringToBigInt(arena, s)) orelse return null;
+    var scratch_arena = std.heap.ArenaAllocator.init(arena);
+    defer scratch_arena.deinit();
+    const cs = (try canonicalStringToBigInt(scratch_arena.allocator(), s)) orelse return null;
     var out = try std.math.big.int.Managed.init(arena);
+    errdefer out.deinit();
     out.setString(10, cs) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
+        else => {
+            out.deinit();
+            return null;
+        },
     };
     return out;
 }
@@ -31149,14 +31349,17 @@ fn bigVsFiniteF64(arena: std.mem.Allocator, big: *std.math.big.int.Managed, y: f
         e = @as(i64, @intCast(exp_field)) - 1075;
     }
     var mb = try std.math.big.int.Managed.initSet(arena, m);
+    defer mb.deinit();
     if (neg) mb.negate();
     if (e >= 0) {
         var ms = try std.math.big.int.Managed.init(arena);
+        defer ms.deinit();
         try ms.shiftLeft(&mb, @intCast(e));
         return big.toConst().order(ms.toConst());
     }
     // E < 0: y may be fractional. Compare big·2^(-E) against M (both integers).
     var a = try std.math.big.int.Managed.init(arena);
+    defer a.deinit();
     try a.shiftLeft(big, @intCast(-e));
     return a.toConst().order(mb.toConst());
 }
@@ -31285,6 +31488,10 @@ fn bigIntAsIntNFn(comptime signed: bool) value.NativeFn {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             _ = this;
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
+            var roots: OperandFrame(2) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = if (args.len > 1) args[1] else Value.undef();
             // ToIndex(bits) first (the Number coercion runs valueOf and rejects a
             // Symbol/BigInt), then ToBigInt(x) (which rejects a Number) — matching
             // the spec's step order.
@@ -31292,23 +31499,25 @@ fn bigIntAsIntNFn(comptime signed: bool) value.NativeFn {
             const bits_int = if (std.math.isNan(bits_f)) 0 else @trunc(bits_f);
             if (bits_int < 0 or bits_int > 9007199254740991.0) return self.throwError("RangeError", "BigInt.asIntN bit count is out of range");
             const bits_count: u64 = @intFromFloat(bits_int);
-            const xv = try self.toBigIntValueImpl(if (args.len > 1) args[1] else Value.undef(), false);
-            if (bits_count == 0) return self.makeBigInt(if (signed) 0 else 0);
+            roots.slot(1).* = try self.toBigIntValueImpl(roots.slot(0).*, false);
+            if (bits_count == 0) return self.makeBigInt(0);
             const bit_count: usize = std.math.cast(usize, bits_count) orelse
                 return self.throwError("RangeError", "BigInt.asIntN bit count is out of range");
-            var input = try managedBigIntFromObject(self.arena, xv.asObj());
+            const tmp = gc_mod.temporaryAllocator(self.arena);
+            var input = try managedBigIntFromObject(tmp, roots.slot(1).*.asObj());
+            defer input.deinit();
             const sgn: std.builtin.Signedness = if (signed) .signed else .unsigned;
             const ic = input.toConst();
             // If the requested width already covers the operand, the result is the
-            // operand unchanged, so skip the truncate — `std.math.big`'s truncate
-            // allocates ~bit_count/64 limbs, which for a near-2^53 width is a
-            // multi-petabyte request that returns error.OutOfMemory. That error is
-            // not JS-catchable (only error.Throw is), so it crashes the host instead
-            // of letting the script's try/catch see a RangeError. For unsigned this
-            // no-op also requires a non-negative operand (a negative always wraps).
+            // operand unchanged (skipping truncation avoids allocating limbs).
             if ((signed or ic.positive) and bit_count >= ic.bitCountTwosCompForSignedness(sgn))
                 return makeBigIntFromManaged(self, &input);
-            var truncated = try std.math.big.int.Managed.init(self.arena);
+            // Cap allocation width (e.g. BigInt.asUintN(2**50, -1n)) to a JS-catchable
+            // RangeError instead of triggering an uncatchable multi-TB OOM.
+            if (bit_count > Interpreter.max_bigint_bits)
+                return self.throwError("RangeError", "Maximum BigInt size exceeded");
+            var truncated = try std.math.big.int.Managed.init(tmp);
+            defer truncated.deinit();
             try truncated.truncate(&input, sgn, bit_count);
             return makeBigIntFromManaged(self, &truncated);
         }
@@ -31655,10 +31864,8 @@ fn makeIterWrapHelper(self: *Interpreter, src: Value, next_method: Value) EvalEr
     return roots.slot(2).*;
 }
 
-fn iteratorPrototypeForFrom(self: *Interpreter, receiver: Value) ?Value {
-    if (receiver.isObject()) {
-        if (receiver.asObj().getOwn("prototype")) |proto| if (proto.isObject()) return proto;
-    }
+fn iteratorPrototypeForFrom(self: *Interpreter) ?Value {
+    if (self.env.get("\x00IterProto")) |proto| if (proto.isObject()) return proto;
     const ctor = self.env.get("Iterator") orelse return null;
     if (!ctor.isObject()) return null;
     const proto = ctor.asObj().getOwn("prototype") orelse return null;
@@ -31668,11 +31875,14 @@ fn iteratorPrototypeForFrom(self: *Interpreter, receiver: Value) ?Value {
 
 fn iteratorInheritsPrototype(self: *Interpreter, iterator: Value, proto: Value) EvalError!bool {
     if (!proto.isObject()) return false;
-
-    var cur = try self.objectGetPrototypeValue(iterator.asObj());
-    while (cur.isObject()) {
-        if (cur.asObj() == proto.asObj()) return true;
-        cur = try self.objectGetPrototypeValue(cur.asObj());
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = proto;
+    roots.slot(1).* = try self.objectGetPrototypeValue(iterator.asObj());
+    while (roots.slot(1).*.isObject()) {
+        if (roots.slot(1).*.asObj() == roots.slot(0).*.asObj()) return true;
+        roots.slot(1).* = try self.objectGetPrototypeValue(roots.slot(1).*.asObj());
     }
     return false;
 }
@@ -31693,6 +31903,11 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
         }
     }.get;
     const h0 = liveH(helper_roots.slot(0));
+    // %WrapForValidIteratorPrototype%.next is NOT a Generator and does not
+    // enforce the GeneratorValidate `running` guard (re-entrant calls are valid).
+    if (h0.kind == .wrap) {
+        return try self.callValueWithThis(h0.next_method, &.{}, h0.src);
+    }
     // GeneratorValidate: re-entering an already-executing helper (e.g. its
     // mapper calls back into next()) is a TypeError, not a stack RangeError.
     h0.lockState();
@@ -31713,11 +31928,12 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
         h_end.unlockState();
     }
     switch (h0.kind) {
-        .wrap => {
-            return try self.callValueWithThis(h0.next_method, &.{}, h0.src);
-        },
+        .wrap => unreachable,
         .map => {
-            const s = try self.iterStepM(h0.src, h0.next_method);
+            const s = self.iterStepM(h0.src, h0.next_method) catch |e| {
+                if (e == error.Throw) liveH(helper_roots.slot(0)).done = true;
+                return e;
+            };
             const h1 = liveH(helper_roots.slot(0));
             if (s.done) {
                 h1.done = true;
@@ -31737,7 +31953,10 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
         .filter => {
             while (true) {
                 const h_loop = liveH(helper_roots.slot(0));
-                const s = try self.iterStepM(h_loop.src, h_loop.next_method);
+                const s = self.iterStepM(h_loop.src, h_loop.next_method) catch |e| {
+                    if (e == error.Throw) liveH(helper_roots.slot(0)).done = true;
+                    return e;
+                };
                 const h1 = liveH(helper_roots.slot(0));
                 if (s.done) {
                     h1.done = true;
@@ -31763,7 +31982,10 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
                 try self.iteratorClose(h0.src);
                 return self.iterResultObj(Value.undef(), true);
             }
-            const s = try self.iterStepM(h0.src, h0.next_method);
+            const s = self.iterStepM(h0.src, h0.next_method) catch |e| {
+                if (e == error.Throw) liveH(helper_roots.slot(0)).done = true;
+                return e;
+            };
             const h1 = liveH(helper_roots.slot(0));
             if (s.done) {
                 h1.done = true;
@@ -31777,7 +31999,10 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
                 h0.started = true;
                 while (liveH(helper_roots.slot(0)).counter < liveH(helper_roots.slot(0)).limit) {
                     const h_loop = liveH(helper_roots.slot(0));
-                    const s = try self.iterStepM(h_loop.src, h_loop.next_method);
+                    const s = self.iterStepM(h_loop.src, h_loop.next_method) catch |e| {
+                        if (e == error.Throw) liveH(helper_roots.slot(0)).done = true;
+                        return e;
+                    };
                     const h_after = liveH(helper_roots.slot(0));
                     if (s.done) {
                         h_after.done = true;
@@ -31787,7 +32012,10 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
                 }
             }
             const h_cur = liveH(helper_roots.slot(0));
-            const s = try self.iterStepM(h_cur.src, h_cur.next_method);
+            const s = self.iterStepM(h_cur.src, h_cur.next_method) catch |e| {
+                if (e == error.Throw) liveH(helper_roots.slot(0)).done = true;
+                return e;
+            };
             if (s.done) {
                 liveH(helper_roots.slot(0)).done = true;
                 return self.iterResultObj(Value.undef(), true);
@@ -31798,7 +32026,10 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
             while (true) {
                 var h = liveH(helper_roots.slot(0));
                 if (h.inner == null) {
-                    const s = try self.iterStepM(h.src, h.next_method);
+                    const s = self.iterStepM(h.src, h.next_method) catch |e| {
+                        if (e == error.Throw) liveH(helper_roots.slot(0)).done = true;
+                        return e;
+                    };
                     h = liveH(helper_roots.slot(0));
                     if (s.done) {
                         h.done = true;
@@ -31865,10 +32096,19 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
                     // Open the source with its pre-captured @@iterator method.
                     const method = h.func.asObj().elementAt(idx) orelse Value.undef();
                     const src = srcs.elementAt(idx) orelse Value.undef();
-                    const it = try self.callValueWithThis(method, &.{}, src);
-                    if (!builtins.isRealObject(it)) return self.throwError("TypeError", "Iterator.concat: @@iterator did not return an object");
+                    const it = self.callValueWithThis(method, &.{}, src) catch |e| {
+                        if (e == error.Throw) liveH(helper_roots.slot(0)).done = true;
+                        return e;
+                    };
+                    if (!builtins.isRealObject(it)) {
+                        liveH(helper_roots.slot(0)).done = true;
+                        return self.throwError("TypeError", "Iterator.concat: @@iterator did not return an object");
+                    }
                     helper_roots.slot(1).* = it;
-                    const next_m = try self.getProperty(helper_roots.slot(1).*, "next");
+                    const next_m = self.getProperty(helper_roots.slot(1).*, "next") catch |e| {
+                        if (e == error.Throw) liveH(helper_roots.slot(0)).done = true;
+                        return e;
+                    };
                     h = liveH(helper_roots.slot(0));
                     const live_it = helper_roots.slot(1).*;
                     gc_mod.barrierValueFrom(h, live_it);
@@ -31876,7 +32116,10 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
                     h.inner = live_it;
                     h.inner_next = next_m;
                 }
-                const is = try self.iterStepM(h.inner.?, h.inner_next);
+                const is = self.iterStepM(h.inner.?, h.inner_next) catch |e| {
+                    if (e == error.Throw) liveH(helper_roots.slot(0)).done = true;
+                    return e;
+                };
                 if (is.done) {
                     const h_after = liveH(helper_roots.slot(0));
                     h_after.inner = null;
@@ -32061,30 +32304,22 @@ fn iterHelperReturnFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
         }
     }.get;
     const h0 = liveH(helper_roots.slot(0));
-    // GeneratorValidate: a re-entrant return() while the helper is mid-close
-    // (state "executing") is a TypeError.
-    h0.lockState();
-    if (h0.running) {
-        h0.unlockState();
-        return self.throwError("TypeError", "Iterator Helper is already running");
-    }
-    // A WrapForValidIterator forwards return() to its underlying iterator and
-    // returns THAT result (or {undefined, done:true} when there is no return()).
+    // %WrapForValidIteratorPrototype%.return forwards directly to the
+    // underlying iterator without enforcing the Generator `running` guard.
     if (h0.kind == .wrap) {
-        h0.running = true;
-        h0.unlockState();
-        defer {
-            const h_end = liveH(helper_roots.slot(0));
-            h_end.lockState();
-            h_end.running = false;
-            h_end.unlockState();
-        }
         if (!h0.src.isObject()) return self.iterResultObj(Value.undef(), true);
         const ret = try self.getProperty(h0.src, "return");
         if (ret.isUndefined() or ret.isNull()) return self.iterResultObj(Value.undef(), true);
         if (!ret.isCallable()) return self.throwError("TypeError", "iterator return is not callable");
         helper_roots.slot(1).* = ret;
         return try self.callValueWithThis(helper_roots.slot(1).*, &.{}, liveH(helper_roots.slot(0)).src);
+    }
+    // GeneratorValidate: a re-entrant return() while the helper is mid-close
+    // (state "executing") is a TypeError.
+    h0.lockState();
+    if (h0.running) {
+        h0.unlockState();
+        return self.throwError("TypeError", "Iterator Helper is already running");
     }
     const was_done = h0.done;
     h0.done = true;
@@ -32184,18 +32419,18 @@ fn iterFlatMapFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
 /// on an abrupt completion), then ToIntegerOrInfinity, requiring NaN→RangeError
 /// and a non-negative result (the truncation happens before the `< 0` check, so
 /// `-0.5` yields 0, not a RangeError). Closes `this` before any RangeError.
-fn iterLimitArg(self: *Interpreter, this: Value, arg_v: Value, comptime who: []const u8) EvalError!f64 {
+fn iterLimitArg(self: *Interpreter, this_slot: *const Value, arg_v: Value, comptime who: []const u8) EvalError!f64 {
     const n = self.toNumberV(arg_v) catch |e| {
-        if (e == error.Throw) self.iteratorCloseKeepingThrow(this);
+        if (e == error.Throw) self.iteratorCloseKeepingThrow(this_slot.*);
         return e;
     };
     if (std.math.isNan(n)) {
-        self.iteratorClose(this) catch {};
+        self.iteratorClose(this_slot.*) catch {};
         return self.throwError("RangeError", who ++ " argument must not be NaN.");
     }
     const lim = @trunc(n); // ToIntegerOrInfinity (-0.5 → -0, which is not < 0)
     if (lim < 0) {
-        self.iteratorClose(this) catch {};
+        self.iteratorClose(this_slot.*) catch {};
         return self.throwError("RangeError", who ++ " argument must be non-negative.");
     }
     return lim;
@@ -32207,7 +32442,7 @@ fn iterTakeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError
     root.enter(self);
     defer root.leave(self);
     root.slot(0).* = this;
-    const lim = try iterLimitArg(self, root.slot(0).*, if (args.len > 0) args[0] else Value.undef(), "Iterator.prototype.take");
+    const lim = try iterLimitArg(self, root.slot(0), if (args.len > 0) args[0] else Value.undef(), "Iterator.prototype.take");
     return makeIterHelper(self, root.slot(0).*, .take, Value.undef(), lim);
 }
 fn iterDropFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -32217,7 +32452,7 @@ fn iterDropFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError
     root.enter(self);
     defer root.leave(self);
     root.slot(0).* = this;
-    const lim = try iterLimitArg(self, root.slot(0).*, if (args.len > 0) args[0] else Value.undef(), "Iterator.prototype.drop");
+    const lim = try iterLimitArg(self, root.slot(0), if (args.len > 0) args[0] else Value.undef(), "Iterator.prototype.drop");
     return makeIterHelper(self, root.slot(0).*, .drop, Value.undef(), lim);
 }
 
@@ -32389,12 +32624,19 @@ fn iterProtoSymbolIteratorFn(ctx: *anyopaque, this: Value, args: []const Value) 
     return this; // %IteratorPrototype%[@@iterator] returns the iterator itself
 }
 
-/// %IteratorPrototype%[@@dispose]: call `this.return()` (if present); undefined.
+/// %IteratorPrototype%[@@dispose]: GetMethod(this, "return"), call if present.
 fn iterProtoDisposeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const ret = try self.getProperty(this, "return");
-    if (ret.isObject() and ret.asObj().isCallableObject()) _ = try self.callValueWithThis(ret, &.{}, this);
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    const ret = try self.getProperty(roots.slot(0).*, "return");
+    if (ret.isUndefined() or ret.isNull()) return Value.undef();
+    if (!ret.isCallable()) return self.throwError("TypeError", "iterator 'return' is not a function");
+    roots.slot(1).* = ret;
+    _ = try self.callValueWithThis(roots.slot(1).*, &.{}, roots.slot(0).*);
     return Value.undef();
 }
 
@@ -32456,6 +32698,7 @@ fn installSymbolMethod(a: std.mem.Allocator, rs: *Shape, obj: *value.Object, key
 
 /// `Iterator.from(O)`: wrap an iterator/iterable so the helper methods apply.
 fn iteratorFromFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+    _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const o = if (args.len > 0) args[0] else Value.undef();
     // GetIteratorFlattenable(O, iterate-string-primitives): among primitives only a
@@ -32465,26 +32708,31 @@ fn iteratorFromFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
     } else if (o.asObj().is_symbol or o.asObj().is_bigint) {
         return self.throwError("TypeError", "Iterator.from: argument is not iterable");
     }
+    var roots: OperandFrame(4) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = o;
+    roots.slot(1).* = o; // iterator
     // method = GetMethod(O, @@iterator): an undefined method means O is itself the
     // iterator; otherwise Call(method, O) yields the iterator. Reads run getters in
     // spec order (@@iterator before next).
-    var iterator: Value = o;
     if (self.wellKnownSymbolKey("iterator")) |ikey| {
-        const method = try self.getProperty(o, ikey);
+        const method = try self.getProperty(roots.slot(0).*, ikey);
         if (!method.isUndefined() and !method.isNull()) {
             if (!method.isCallable()) return self.throwError("TypeError", "Iterator.from: @@iterator is not callable");
-            iterator = try self.callValueWithThis(method, &.{}, o);
+            roots.slot(2).* = method;
+            roots.slot(1).* = try self.callValueWithThis(roots.slot(2).*, &.{}, roots.slot(0).*);
         }
     }
-    if (!iterator.isObject() or iterator.asObj().is_symbol or iterator.asObj().is_bigint)
+    if (!builtins.isRealObject(roots.slot(1).*))
         return self.throwError("TypeError", "Iterator.from: the iterator is not an object");
-    const next_method = try self.getProperty(iterator, "next");
+    roots.slot(3).* = try self.getProperty(roots.slot(1).*, "next");
     // If the iterator already inherits from this realm's %Iterator.prototype%,
     // return it as-is; otherwise wrap it (WrapForValidIteratorPrototype).
-    if (iteratorPrototypeForFrom(self, this)) |proto| {
-        if (try iteratorInheritsPrototype(self, iterator, proto)) return iterator;
+    if (iteratorPrototypeForFrom(self)) |proto| {
+        if (try iteratorInheritsPrototype(self, roots.slot(1).*, proto)) return roots.slot(1).*;
     }
-    return makeIterWrapHelper(self, iterator, next_method);
+    return makeIterWrapHelper(self, roots.slot(1).*, roots.slot(3).*);
 }
 
 /// `Iterator.concat(...items)` — an iterator yielding all values of each
@@ -32492,21 +32740,29 @@ fn iteratorFromFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
 fn iteratorConcatFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const srcs = (try self.newArray()).asObj();
-    const methods = (try self.newArray()).asObj();
+    var args_buf: Interpreter.RootedArgBuffer = .{};
+    defer args_buf.deinit(self);
+    const rooted_args = try args_buf.copyFrom(self, args);
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = try self.newArray();
+    roots.slot(1).* = try self.newArray();
     const ikey = self.wellKnownSymbolKey("iterator") orelse "";
-    // Validate every argument up front, in order: each must be an Object whose
-    // @@iterator (GetMethod, read exactly once now) is callable.
-    for (args) |arg_v| {
-        if (!arg_v.isObject()) return self.throwError("TypeError", "Iterator.concat: each argument must be an object");
+    // Validate every argument up front, in order: each must be an Object
+    // (rejecting Symbol/BigInt/primitives) whose @@iterator is callable.
+    for (0..rooted_args.len) |i| {
+        const arg_v = args_buf.slice()[i];
+        if (!builtins.isRealObject(arg_v)) return self.throwError("TypeError", "Iterator.concat: each argument must be an object");
         const method = try self.getProperty(arg_v, ikey);
         if (method.isUndefined() or method.isNull() or !method.isCallable())
             return self.throwError("TypeError", "Iterator.concat: each argument must have a callable @@iterator");
-        try srcs.appendInternalElement(self.arena, arg_v);
-        try methods.appendInternalElement(self.arena, method);
+        roots.slot(2).* = method;
+        try roots.slot(0).*.asObj().appendInternalElement(self.arena, args_buf.slice()[i]);
+        try roots.slot(1).*.asObj().appendInternalElement(self.arena, roots.slot(2).*);
     }
     // The captured @@iterator methods ride in `func` for the .concat consumer.
-    return makeIterHelper(self, Value.obj(srcs), .concat, Value.obj(methods), 0);
+    return makeIterHelper(self, roots.slot(0).*, .concat, roots.slot(1).*, 0);
 }
 
 /// Read the shared `{ mode, padding }` options of `Iterator.zip`/`zipKeyed`.
@@ -32515,9 +32771,13 @@ fn iteratorConcatFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
 fn zipReadMode(self: *Interpreter, options: Value, padding_out: *Value) EvalError!u8 {
     padding_out.* = Value.undef();
     if (options.isUndefined()) return 0;
-    if (!options.isObject() or options.asObj().is_bigint or options.asObj().is_symbol)
+    if (!builtins.isRealObject(options))
         return self.throwError("TypeError", "Iterator.zip: options must be an object");
-    const mv = try self.getProperty(options, "mode");
+    var opt_root: OperandFrame(1) = .{};
+    opt_root.enter(self);
+    defer opt_root.leave(self);
+    opt_root.slot(0).* = options;
+    const mv = try self.getProperty(opt_root.slot(0).*, "mode");
     var mode: u8 = 0;
     if (!mv.isUndefined()) {
         // The mode is compared by value (no ToString): only the primitive
@@ -32532,8 +32792,18 @@ fn zipReadMode(self: *Interpreter, options: Value, padding_out: *Value) EvalErro
             mode = 2;
         } else return self.throwError("TypeError", "Iterator.zip: mode must be 'shortest', 'longest', or 'strict'");
     }
-    if (mode == 1) padding_out.* = try self.getProperty(options, "padding");
+    if (mode == 1) padding_out.* = try self.getProperty(opt_root.slot(0).*, "padding");
     return mode;
+}
+
+fn closeArrayListKeepingThrow(self: *Interpreter, iters_obj_slot: *const Value) void {
+    const tmp_alloc = gc_mod.temporaryAllocator(self.arena);
+    const snap = iters_obj_slot.*.asObj().internalElementsSnapshot(tmp_alloc) catch return;
+    defer tmp_alloc.free(snap);
+    var snap_roots = OperandRoots{ .values = snap, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &snap_roots;
+    defer self.gc_operand_roots = snap_roots.previous;
+    self.closeListKeepingThrow(snap);
 }
 
 /// `Iterator.zip(iterables[, options])` — yields arrays of one value pulled
@@ -32543,64 +32813,73 @@ fn iteratorZipFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const iterables = if (args.len > 0) args[0] else Value.undef();
-    if (!iterables.isObject() or iterables.asObj().is_bigint or iterables.asObj().is_symbol)
+    if (!builtins.isRealObject(iterables))
         return self.throwError("TypeError", "Iterator.zip: iterables must be an object");
-    var padding: Value = Value.undef();
-    const mode = try zipReadMode(self, if (args.len > 1) args[1] else Value.undef(), &padding);
+    // Slots: 0=iterables, 1=padding, 2=iters, 3=next_methods, 4=method,
+    // 5=input_iter, 6=next_method, 7=r, 8=item, 9=sub.iterator, 10=sub.next_method, 11=pad_arr.
+    var roots: OperandFrame(12) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = iterables;
+    const mode = try zipReadMode(self, if (args.len > 1) args[1] else Value.undef(), roots.slot(1));
 
     // GetIterator(iterables, sync): a strict `@@iterator` lookup (no array-like
     // fallback). Then drain it, flattening each yielded value into an iterator.
-    const iters = (try self.newArray()).asObj();
-    const next_methods = (try self.newArray()).asObj();
+    roots.slot(2).* = try self.newArray();
+    roots.slot(3).* = try self.newArray();
     const ik = self.symbolIteratorKey();
-    const method: Value = if (ik) |k| try self.getProperty(iterables, k) else Value.undef();
-    if (method.isUndefined() or method.isNull() or !method.isObject() or !method.asObj().isCallableObject())
+    roots.slot(4).* = if (ik) |k| try self.getProperty(roots.slot(0).*, k) else Value.undef();
+    if (roots.slot(4).*.isUndefined() or roots.slot(4).*.isNull() or !roots.slot(4).*.isCallable())
         return self.throwError("TypeError", "Iterator.zip: iterables is not iterable");
-    const input_iter = try self.callValueWithThis(method, &.{}, iterables);
-    if (!input_iter.isObject()) return self.throwError("TypeError", "Iterator.zip: iterator is not an object");
-    const next_method = try self.getProperty(input_iter, "next");
-    if (!next_method.isObject() or !next_method.asObj().isCallableObject())
+    roots.slot(5).* = try self.callValueWithThis(roots.slot(4).*, &.{}, roots.slot(0).*);
+    if (!builtins.isRealObject(roots.slot(5).*)) return self.throwError("TypeError", "Iterator.zip: iterator is not an object");
+    roots.slot(6).* = try self.getProperty(roots.slot(5).*, "next");
+    if (!roots.slot(6).*.isCallable())
         return self.throwError("TypeError", "Iterator.zip: iterator.next is not callable");
     while (true) {
         // IteratorStepValue(inputIter). An abrupt completion runs
         // IfAbruptCloseIterators(next, iters): close every opened input (reverse
         // order) but NOT inputIter, then re-raise.
-        const r = self.callValueWithThis(next_method, &.{}, input_iter) catch {
-            self.closeListKeepingThrow(iters.elementsItems());
-            return error.Throw;
+        roots.slot(7).* = self.callValueWithThis(roots.slot(6).*, &.{}, roots.slot(5).*) catch |err| {
+            if (err == error.Throw) closeArrayListKeepingThrow(self, roots.slot(2));
+            return err;
         };
-        if (!r.isObject()) {
+        if (!builtins.isRealObject(roots.slot(7).*)) {
             self.exception = try self.makeError("TypeError", "Iterator.zip: iterator result is not an object");
-            self.closeListKeepingThrow(iters.elementsItems());
+            closeArrayListKeepingThrow(self, roots.slot(2));
             return error.Throw;
         }
-        const dn = (self.getProperty(r, "done") catch {
-            self.closeListKeepingThrow(iters.elementsItems());
-            return error.Throw;
+        const dn = (self.getProperty(roots.slot(7).*, "done") catch |err| {
+            if (err == error.Throw) closeArrayListKeepingThrow(self, roots.slot(2));
+            return err;
         }).toBoolean();
         if (dn) break;
-        const item = self.getProperty(r, "value") catch {
-            self.closeListKeepingThrow(iters.elementsItems());
-            return error.Throw;
+        roots.slot(8).* = self.getProperty(roots.slot(7).*, "value") catch |err| {
+            if (err == error.Throw) closeArrayListKeepingThrow(self, roots.slot(2));
+            return err;
         };
         // GetIteratorFlattenable(item) abrupt → IfAbruptCloseIterators over the
         // list-concatenation « inputIter » ++ iters (reverse): iters then input.
-        const sub = self.getIteratorFlattenableRecord(item) catch {
-            self.closeListKeepingThrow(iters.elementsItems());
-            self.iteratorCloseKeepingThrow(input_iter);
-            return error.Throw;
+        const sub = self.getIteratorFlattenableRecord(roots.slot(8).*) catch |err| {
+            if (err == error.Throw) {
+                closeArrayListKeepingThrow(self, roots.slot(2));
+                self.iteratorCloseKeepingThrow(roots.slot(5).*);
+            }
+            return err;
         };
-        try iters.appendInternalElement(self.arena, sub.iterator);
-        try next_methods.appendInternalElement(self.arena, sub.next_method);
+        roots.slot(9).* = sub.iterator;
+        roots.slot(10).* = sub.next_method;
+        try roots.slot(2).*.asObj().appendInternalElement(self.arena, roots.slot(9).*);
+        try roots.slot(3).*.asObj().appendInternalElement(self.arena, roots.slot(10).*);
     }
     // Per-source padding aligned to iterator order (longest mode only): pull
     // exactly `iterCount` values from the padding iterable, padding short. Any
     // abrupt completion here closes the opened inputs (reverse) and re-raises.
-    const pad_arr = buildZipPadding(self, mode, padding, iters.elementsItems().len) catch {
-        self.closeListKeepingThrow(iters.elementsItems());
-        return error.Throw;
+    roots.slot(11).* = buildZipPadding(self, mode, roots.slot(1).*, roots.slot(2).*.asObj().elementsLen()) catch |err| {
+        if (err == error.Throw) closeArrayListKeepingThrow(self, roots.slot(2));
+        return err;
     };
-    return makeZipHelper(self, .zip, iters, next_methods, Value.undef(), mode, pad_arr);
+    return makeZipHelper(self, .zip, roots.slot(2).*.asObj(), roots.slot(3).*.asObj(), Value.undef(), mode, roots.slot(11).*);
 }
 
 /// `Iterator.zipKeyed(iterables[, options])` — like zip but `iterables` is an
@@ -32609,65 +32888,77 @@ fn iteratorZipKeyedFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const iterables = if (args.len > 0) args[0] else Value.undef();
-    if (!iterables.isObject() or iterables.asObj().is_bigint or iterables.asObj().is_symbol)
+    if (!builtins.isRealObject(iterables))
         return self.throwError("TypeError", "Iterator.zipKeyed: iterables must be an object");
-    var padding: Value = Value.undef();
-    const mode = try zipReadMode(self, if (args.len > 1) args[1] else Value.undef(), &padding);
+    // Slots: 0=iterables, 1=padding, 2=keys, 3=iters, 4=next_methods,
+    // 5=v, 6=sub.iterator, 7=sub.next_method, 8=key_str, 9=pads/pad_arr, 10=pv.
+    var roots: OperandFrame(11) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = iterables;
+    const mode = try zipReadMode(self, if (args.len > 1) args[1] else Value.undef(), roots.slot(1));
     // Longest-mode padding must be undefined or an Object (validated up front,
     // independent of how many keys `iterables` has).
-    if (mode == 1 and !padding.isUndefined() and (!padding.isObject() or padding.asObj().is_bigint or padding.asObj().is_symbol))
+    if (mode == 1 and !roots.slot(1).*.isUndefined() and !builtins.isRealObject(roots.slot(1).*))
         return self.throwError("TypeError", "Iterator.zipKeyed: padding must be an object");
 
-    const keys = (try self.newArray()).asObj();
-    const iters = (try self.newArray()).asObj();
-    const next_methods = (try self.newArray()).asObj();
+    roots.slot(2).* = try self.newArray();
+    roots.slot(3).* = try self.newArray();
+    roots.slot(4).* = try self.newArray();
     // [[OwnPropertyKeys]] snapshot, then per key: [[GetOwnProperty]] (enumerable
     // check), [[Get]] (value), GetIteratorFlattenable. Both string and symbol
     // keys participate. An abrupt completion closes opened inputs (reverse).
-    var all_keys_snapshot = try self.objectOwnKeysList(iterables.asObj());
+    var all_keys_snapshot = try self.objectOwnKeysList(roots.slot(0).*.asObj());
     defer all_keys_snapshot.deinit();
     const all_keys = all_keys_snapshot.items;
     for (all_keys) |key| {
-        const en = self.objectProtoPropertyIsEnumerable(iterables.asObj(), key) catch {
-            self.closeListKeepingThrow(iters.elementsItems());
-            return error.Throw;
+        const en = self.objectProtoPropertyIsEnumerable(roots.slot(0).*.asObj(), key) catch |err| {
+            if (err == error.Throw) closeArrayListKeepingThrow(self, roots.slot(3));
+            return err;
         };
         if (!en) continue;
-        const v = self.getProperty(iterables, key) catch {
-            self.closeListKeepingThrow(iters.elementsItems());
-            return error.Throw;
+        roots.slot(5).* = self.getProperty(roots.slot(0).*, key) catch |err| {
+            if (err == error.Throw) closeArrayListKeepingThrow(self, roots.slot(3));
+            return err;
         };
         // An `undefined` value excludes the key entirely (no result property).
-        if (v.isUndefined()) continue;
-        const sub = self.getIteratorFlattenableRecord(v) catch {
-            self.closeListKeepingThrow(iters.elementsItems());
-            return error.Throw;
+        if (roots.slot(5).*.isUndefined()) continue;
+        const sub = self.getIteratorFlattenableRecord(roots.slot(5).*) catch |err| {
+            if (err == error.Throw) closeArrayListKeepingThrow(self, roots.slot(3));
+            return err;
         };
-        try keys.appendInternalElement(self.arena, try Value.strAlloc(self.arena, key));
-        try iters.appendInternalElement(self.arena, sub.iterator);
-        try next_methods.appendInternalElement(self.arena, sub.next_method);
+        roots.slot(6).* = sub.iterator;
+        roots.slot(7).* = sub.next_method;
+        roots.slot(8).* = try Value.strAlloc(self.arena, key);
+        try roots.slot(2).*.asObj().appendInternalElement(self.arena, roots.slot(8).*);
+        try roots.slot(3).*.asObj().appendInternalElement(self.arena, roots.slot(6).*);
+        try roots.slot(4).*.asObj().appendInternalElement(self.arena, roots.slot(7).*);
     }
     // Per-key padding (longest mode): Get(padding, key) for each key, or all
     // undefined when padding is absent.
-    var pad_arr: Value = Value.undef();
+    roots.slot(9).* = Value.undef();
     if (mode == 1) {
-        const pads = (try self.newArray()).asObj();
-        for (keys.elementsItems()) |kv| {
-            if (padding.isObject()) {
-                const key = kv.asWtf8(self.arena) catch |err| {
-                    self.closeListKeepingThrow(iters.elementsItems());
+        roots.slot(9).* = try self.newArray();
+        const key_count = roots.slot(2).*.asObj().elementsLen();
+        var key_scratch = self.stringScratch();
+        defer key_scratch.deinit();
+        var ki: usize = 0;
+        while (ki < key_count) : (ki += 1) {
+            if (roots.slot(1).*.isObject()) {
+                const kv = roots.slot(2).*.asObj().elementAt(ki) orelse Value.undef();
+                const key = kv.asWtf8(key_scratch.allocator()) catch |err| {
                     return err;
                 };
-                const pv = self.getProperty(padding, key) catch {
-                    self.closeListKeepingThrow(iters.elementsItems());
-                    return error.Throw;
+                roots.slot(10).* = self.getProperty(roots.slot(1).*, key) catch |err| {
+                    if (err == error.Throw) closeArrayListKeepingThrow(self, roots.slot(3));
+                    return err;
                 };
-                try pads.appendInternalElement(self.arena, pv);
-            } else try pads.appendInternalElement(self.arena, Value.undef());
+                try roots.slot(9).*.asObj().appendInternalElement(self.arena, roots.slot(10).*);
+                _ = key_scratch.reset(.retain_capacity);
+            } else try roots.slot(9).*.asObj().appendInternalElement(self.arena, Value.undef());
         }
-        pad_arr = Value.obj(pads);
     }
-    return makeZipHelper(self, .zip_keyed, iters, next_methods, Value.obj(keys), mode, pad_arr);
+    return makeZipHelper(self, .zip_keyed, roots.slot(3).*.asObj(), roots.slot(4).*.asObj(), roots.slot(2).*, mode, roots.slot(9).*);
 }
 
 /// Build the per-source padding list for `Iterator.zip` longest mode: pull
@@ -32676,53 +32967,79 @@ fn iteratorZipKeyedFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
 /// Returns `Value.undef()` for non-longest modes or an n-length array otherwise.
 fn buildZipPadding(self: *Interpreter, mode: u8, padding: Value, n: usize) EvalError!Value {
     if (mode != 1) return Value.undef();
-    const pads = (try self.newArray()).asObj();
-    if (padding.isUndefined()) {
+    var roots: OperandFrame(6) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = padding;
+    roots.slot(1).* = try self.newArray();
+    if (roots.slot(0).*.isUndefined()) {
         var i: usize = 0;
-        while (i < n) : (i += 1) try pads.appendInternalElement(self.arena, Value.undef());
-        return Value.obj(pads);
+        while (i < n) : (i += 1) try roots.slot(1).*.asObj().appendInternalElement(self.arena, Value.undef());
+        return roots.slot(1).*;
     }
-    if (!padding.isObject() or padding.asObj().is_bigint or padding.asObj().is_symbol)
+    if (!builtins.isRealObject(roots.slot(0).*))
         return self.throwError("TypeError", "Iterator.zip: padding must be an object");
     // GetIterator(padding, sync): strict — a missing @@iterator is a TypeError.
     const ik = self.symbolIteratorKey();
-    const method: Value = if (ik) |k| try self.getProperty(padding, k) else Value.undef();
-    if (method.isUndefined() or method.isNull() or !method.isObject() or !method.asObj().isCallableObject())
+    roots.slot(2).* = if (ik) |k| try self.getProperty(roots.slot(0).*, k) else Value.undef();
+    if (roots.slot(2).*.isUndefined() or roots.slot(2).*.isNull() or !roots.slot(2).*.isCallable())
         return self.throwError("TypeError", "Iterator.zip: padding is not iterable");
-    const pit = try self.callValueWithThis(method, &.{}, padding);
-    if (!pit.isObject()) return self.throwError("TypeError", "Iterator.zip: padding iterator is not an object");
+    roots.slot(3).* = try self.callValueWithThis(roots.slot(2).*, &.{}, roots.slot(0).*);
+    if (!builtins.isRealObject(roots.slot(3).*)) return self.throwError("TypeError", "Iterator.zip: padding iterator is not an object");
     // GetIteratorDirect captures `next` once (so an accessor runs a single time).
-    const pnext = try self.getProperty(pit, "next");
+    roots.slot(4).* = try self.getProperty(roots.slot(3).*, "next");
     var exhausted = false;
     var i: usize = 0;
     while (i < n) : (i += 1) {
         if (exhausted) {
-            try pads.appendInternalElement(self.arena, Value.undef());
+            try roots.slot(1).*.asObj().appendInternalElement(self.arena, Value.undef());
             continue;
         }
-        const s = try self.iterStepM(pit, pnext);
+        const s = try self.iterStepM(roots.slot(3).*, roots.slot(4).*);
         if (s.done) {
             exhausted = true;
-            try pads.appendInternalElement(self.arena, Value.undef());
-        } else try pads.appendInternalElement(self.arena, s.value);
+            try roots.slot(1).*.asObj().appendInternalElement(self.arena, Value.undef());
+        } else {
+            roots.slot(5).* = s.value;
+            try roots.slot(1).*.asObj().appendInternalElement(self.arena, roots.slot(5).*);
+        }
     }
     // Close the padding iterator (normal completion) if it still has values.
-    if (!exhausted) try self.iteratorClose(pit);
-    return Value.obj(pads);
+    if (!exhausted) try self.iteratorClose(roots.slot(3).*);
+    return roots.slot(1).*;
 }
 
 /// Build a zip/zipKeyed iterator-helper object with its per-source done flags.
 fn makeZipHelper(self: *Interpreter, kind: value.IterHelper.Kind, iters: *value.Object, next_methods: *value.Object, keys: Value, mode: u8, padding: Value) EvalError!Value {
-    const flags = (try self.newArray()).asObj();
-    for (iters.elementsItems()) |_| try flags.appendInternalElement(self.arena, Value.boolVal(false));
-    const o = (try self.newObject()).asObj();
+    var roots: OperandFrame(6) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = Value.obj(iters);
+    roots.slot(1).* = Value.obj(next_methods);
+    roots.slot(2).* = keys;
+    roots.slot(3).* = padding;
+    roots.slot(4).* = try self.newArray();
+    const iter_count = roots.slot(0).*.asObj().elementsLen();
+    var i: usize = 0;
+    while (i < iter_count) : (i += 1) try roots.slot(4).*.asObj().appendInternalElement(self.arena, Value.boolVal(false));
+    roots.slot(5).* = try self.newObject();
     const h = try gc_mod.allocIterHelper(self.arena);
-    h.* = .{ .src = Value.obj(iters), .kind = kind, .func = keys, .limit = @floatFromInt(mode), .inner = Value.obj(flags), .inner_next = Value.obj(next_methods), .padding = padding };
-    try o.setIteratorHelper(self.arena, h);
-    if (self.env.get("\x00IterHelperProto")) |p| if (p.isObject()) {
-        o.setProtoAtomic(p.asObj());
+    h.* = .{
+        .src = roots.slot(0).*,
+        .kind = kind,
+        .func = roots.slot(2).*,
+        .limit = @floatFromInt(mode),
+        .inner = roots.slot(4).*,
+        .inner_next = roots.slot(1).*,
+        .padding = roots.slot(3).*,
     };
-    return Value.obj(o);
+    const live_o = roots.slot(5).*.asObj();
+    try live_o.setIteratorHelper(self.arena, h);
+    gc_mod.barrierCellFrom(live_o, h);
+    if (self.env.get("\x00IterHelperProto")) |p| if (p.isObject()) {
+        roots.slot(5).*.asObj().setProtoAtomic(p.asObj());
+    };
+    return roots.slot(5).*;
 }
 
 /// `Iterator` is abstract — `new Iterator()` directly throws.
@@ -33730,37 +34047,51 @@ fn disposableStackConstructorFn(comptime is_async: bool) value.NativeFn {
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             const name = if (is_async) "AsyncDisposableStack" else "DisposableStack";
             if (self.new_target.isUndefined()) return self.throwError("TypeError", "Constructor " ++ name ++ " requires 'new'");
-            const o = (try self.newObject()).asObj();
-            if (try self.protoFromCtor(name)) |pr| o.setProtoAtomic(pr);
-            try dsHidden(self, o, "\x00ds_res", try self.newArray());
-            try dsHidden(self, o, "\x00ds_done", Value.boolVal(false));
-            try dsHidden(self, o, "\x00ds_async", Value.boolVal(is_async));
-            return Value.obj(o);
+            var roots: OperandFrame(2) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            const pr = try self.protoFromCtor(name);
+            roots.slot(0).* = if (pr) |p| Value.obj(p) else Value.undef();
+            roots.slot(1).* = try self.newObject();
+            if (pr != null) roots.slot(1).*.asObj().setProtoAtomic(roots.slot(0).*.asObj());
+            const res_arr = try self.newArray();
+            try dsHidden(self, roots.slot(1).*.asObj(), "\x00ds_res", res_arr);
+            try dsHidden(self, roots.slot(1).*.asObj(), "\x00ds_done", Value.boolVal(false));
+            try dsHidden(self, roots.slot(1).*.asObj(), "\x00ds_async", Value.boolVal(is_async));
+            return roots.slot(1).*;
         }
     }.call;
 }
 
 /// Push a resource entry [value, onDispose, kind] (kind 0=use,1=adopt,2=defer).
-fn dispPush(self: *Interpreter, o: *value.Object, v: Value, f: Value, kind: f64) EvalError!void {
-    const entry = (try self.newArray()).asObj();
-    try entry.appendInternalElement(self.arena, v);
-    try entry.appendInternalElement(self.arena, f);
-    try entry.appendInternalElement(self.arena, Value.num(kind));
+fn dispPush(self: *Interpreter, o_in: *value.Object, v_in: Value, f_in: Value, kind: f64) EvalError!void {
+    var roots: OperandFrame(4) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = Value.obj(o_in);
+    roots.slot(1).* = v_in;
+    roots.slot(2).* = f_in;
+    roots.slot(3).* = try self.newArray();
+    try roots.slot(3).*.asObj().appendInternalElement(self.arena, roots.slot(1).*);
+    try roots.slot(3).*.asObj().appendInternalElement(self.arena, roots.slot(2).*);
+    try roots.slot(3).*.asObj().appendInternalElement(self.arena, Value.num(kind));
     // The stack object's elements_lock acts as the native state mutex for
     // disposed-state publication, move/transfer, and resource-list mutation.
-    // It is never held while resolving disposal methods or invoking callbacks.
-    const elements_locked_14 = o.lockElements();
-    defer o.unlockElements(elements_locked_14);
-    if (dispDisposed(o)) return dispThrowDisposed(self);
-    const res = o.getOwn("\x00ds_res").?.asObj();
-    try res.appendInternalElement(self.arena, Value.obj(entry));
-}
-
-fn dispGetMethod(self: *Interpreter, v: Value, sym_key: []const u8) EvalError!Value {
-    const m = try self.getProperty(v, sym_key);
-    if (m.isUndefined() or m.isNull()) return self.throwError("TypeError", "value is not disposable (no dispose method)");
-    if (!m.isCallable()) return self.throwError("TypeError", "dispose method is not callable");
-    return m;
+    // Release the lock BEFORE throwing ReferenceError so Error allocation
+    // cannot run under elements_lock.
+    const o = roots.slot(0).*.asObj();
+    var was_disposed = false;
+    {
+        const elements_locked_14 = o.lockElements();
+        defer o.unlockElements(elements_locked_14);
+        if (dispDisposed(o)) {
+            was_disposed = true;
+        } else {
+            const res = o.getOwn("\x00ds_res").?.asObj();
+            try res.appendInternalElement(self.arena, roots.slot(3).*);
+        }
+    }
+    if (was_disposed) return dispThrowDisposed(self);
 }
 
 fn dispUseFn(comptime is_async: bool) value.NativeFn {
@@ -33769,51 +34100,78 @@ fn dispUseFn(comptime is_async: bool) value.NativeFn {
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             if (!isDispStackOf(this, is_async)) return self.throwError("TypeError", "use called on an incompatible receiver");
             if (dispDisposed(this.asObj())) return dispThrowDisposed(self);
-            const v = if (args.len > 0) args[0] else Value.undef();
-            if (v.isUndefined() or v.isNull()) {
-                if (is_async) try dispPush(self, this.asObj(), v, Value.undef(), 3);
-                if (!is_async) {
-                    const stack = this.asObj();
-                    const elements_locked_15 = stack.lockElements();
-                    defer stack.unlockElements(elements_locked_15);
-                    if (dispDisposed(stack)) return dispThrowDisposed(self);
+            var roots: OperandFrame(3) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = this;
+            roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+            if (roots.slot(1).*.isUndefined() or roots.slot(1).*.isNull()) {
+                if (is_async) {
+                    try dispPush(self, roots.slot(0).*.asObj(), roots.slot(1).*, Value.undef(), 3);
+                } else {
+                    const stack = roots.slot(0).*.asObj();
+                    const was_disposed = blk: {
+                        const elements_locked_15 = stack.lockElements();
+                        defer stack.unlockElements(elements_locked_15);
+                        break :blk dispDisposed(stack);
+                    };
+                    if (was_disposed) return dispThrowDisposed(self);
                 }
-                return v;
+                return roots.slot(1).*;
             }
+            if (!builtins.isRealObject(roots.slot(1).*))
+                return self.throwError("TypeError", "use value must be an object, null, or undefined");
             const key = self.wellKnownSymbolKey(if (is_async) "asyncDispose" else "dispose") orelse return self.throwError("TypeError", "Symbol.dispose unavailable");
-            var method = self.getProperty(v, key) catch return error.Throw;
+            var method = try self.getProperty(roots.slot(1).*, key);
             if (is_async and (method.isUndefined() or method.isNull())) {
                 // async stacks fall back to the sync @@dispose method.
                 const sk = self.wellKnownSymbolKey("dispose") orelse "";
-                method = try self.getProperty(v, sk);
+                method = try self.getProperty(roots.slot(1).*, sk);
             }
             if (method.isUndefined() or method.isNull()) return self.throwError("TypeError", "value is not disposable");
             if (!method.isCallable()) return self.throwError("TypeError", "dispose method is not callable");
-            try dispPush(self, this.asObj(), v, method, 0);
-            return v;
+            roots.slot(2).* = method;
+            try dispPush(self, roots.slot(0).*.asObj(), roots.slot(1).*, roots.slot(2).*, 0);
+            return roots.slot(1).*;
         }
     }.call;
 }
 
-fn dispAdoptFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!isDispStack(this)) return self.throwError("TypeError", "adopt called on a non-DisposableStack");
-    if (dispDisposed(this.asObj())) return dispThrowDisposed(self);
-    const v = if (args.len > 0) args[0] else Value.undef();
-    const f = if (args.len > 1) args[1] else Value.undef();
-    if (!f.isCallable()) return self.throwError("TypeError", "onDispose is not callable");
-    try dispPush(self, this.asObj(), v, f, 1);
-    return v;
+fn dispAdoptFn(comptime is_async: bool) value.NativeFn {
+    return struct {
+        fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+            const self: *Interpreter = @ptrCast(@alignCast(ctx));
+            if (!isDispStackOf(this, is_async)) return self.throwError("TypeError", "adopt called on an incompatible receiver");
+            if (dispDisposed(this.asObj())) return dispThrowDisposed(self);
+            var roots: OperandFrame(3) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = this;
+            roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+            roots.slot(2).* = if (args.len > 1) args[1] else Value.undef();
+            if (!roots.slot(2).*.isCallable()) return self.throwError("TypeError", "onDispose is not callable");
+            try dispPush(self, roots.slot(0).*.asObj(), roots.slot(1).*, roots.slot(2).*, 1);
+            return roots.slot(1).*;
+        }
+    }.call;
 }
 
-fn dispDeferFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!isDispStack(this)) return self.throwError("TypeError", "defer called on a non-DisposableStack");
-    if (dispDisposed(this.asObj())) return dispThrowDisposed(self);
-    const f = if (args.len > 0) args[0] else Value.undef();
-    if (!f.isCallable()) return self.throwError("TypeError", "onDispose is not callable");
-    try dispPush(self, this.asObj(), Value.undef(), f, 2);
-    return Value.undef();
+fn dispDeferFn(comptime is_async: bool) value.NativeFn {
+    return struct {
+        fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+            const self: *Interpreter = @ptrCast(@alignCast(ctx));
+            if (!isDispStackOf(this, is_async)) return self.throwError("TypeError", "defer called on an incompatible receiver");
+            if (dispDisposed(this.asObj())) return dispThrowDisposed(self);
+            var roots: OperandFrame(2) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = this;
+            roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+            if (!roots.slot(1).*.isCallable()) return self.throwError("TypeError", "onDispose is not callable");
+            try dispPush(self, roots.slot(0).*.asObj(), Value.undef(), roots.slot(1).*, 2);
+            return Value.undef();
+        }
+    }.call;
 }
 
 fn dispMoveFn(comptime is_async: bool) value.NativeFn {
@@ -33822,24 +34180,44 @@ fn dispMoveFn(comptime is_async: bool) value.NativeFn {
             _ = args;
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             if (!isDispStackOf(this, is_async)) return self.throwError("TypeError", "move called on an incompatible receiver");
-            const src = this.asObj();
-            const elements_locked_16 = src.lockElements();
-            defer src.unlockElements(elements_locked_16);
-            if (dispDisposed(src)) return dispThrowDisposed(self);
-            // OrdinaryCreateFromConstructor(%DisposableStack%, …): the new stack
-            // uses the INTRINSIC prototype, never the subclass's.
+            if (dispDisposed(this.asObj())) return dispThrowDisposed(self);
+            // Pre-allocate the destination stack, its prototype, and the fresh
+            // empty replacement resource list OUTSIDE `src.lockElements()` so
+            // GC/allocations never run while holding `elements_lock`.
+            var roots: OperandFrame(4) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = this;
             const name = if (is_async) "AsyncDisposableStack" else "DisposableStack";
-            const o = (try self.newObject()).asObj();
             if (self.env.get(name)) |c| if (c.isObject()) {
-                o.setProtoAtomic(try self.protoObject(c.asObj()));
+                if (try self.protoObject(c.asObj())) |pr| roots.slot(1).* = Value.obj(pr);
             };
-            try dsHidden(self, o, "\x00ds_res", src.getOwn("\x00ds_res").?);
-            try dsHidden(self, o, "\x00ds_done", Value.boolVal(false));
-            try dsHidden(self, o, "\x00ds_async", Value.boolVal(is_async));
-            // The source keeps an empty list and is marked disposed.
-            try dsHidden(self, src, "\x00ds_res", try self.newArray());
-            try dsHidden(self, src, "\x00ds_done", Value.boolVal(true));
-            return Value.obj(o);
+            roots.slot(2).* = try self.newObject();
+            if (roots.slot(1).*.isObject()) roots.slot(2).*.asObj().setProtoAtomic(roots.slot(1).*.asObj());
+            roots.slot(3).* = try self.newArray();
+            try dsHidden(self, roots.slot(2).*.asObj(), "\x00ds_res", Value.undef());
+            try dsHidden(self, roots.slot(2).*.asObj(), "\x00ds_done", Value.boolVal(false));
+            try dsHidden(self, roots.slot(2).*.asObj(), "\x00ds_async", Value.boolVal(is_async));
+
+            const src = roots.slot(0).*.asObj();
+            const dst = roots.slot(2).*.asObj();
+            var was_disposed = false;
+            {
+                const elements_locked_16 = src.lockElements();
+                defer src.unlockElements(elements_locked_16);
+                if (dispDisposed(src)) {
+                    was_disposed = true;
+                } else {
+                    const transferred = src.getOwn("\x00ds_res").?;
+                    // All three hidden slots already exist on both `dst` and `src`,
+                    // so overwriting them performs zero shape/GC allocations.
+                    try dsHidden(self, dst, "\x00ds_res", transferred);
+                    try dsHidden(self, src, "\x00ds_res", roots.slot(3).*);
+                    try dsHidden(self, src, "\x00ds_done", Value.boolVal(true));
+                }
+            }
+            if (was_disposed) return dispThrowDisposed(self);
+            return roots.slot(2).*;
         }
     }.call;
 }
@@ -33958,13 +34336,15 @@ fn dispDisposeAsyncFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!isDispStackOf(this, true)) return promiseRejectValue(self, try self.makeError("TypeError", "disposeAsync called on an incompatible receiver"));
-    const start = (dispStartDispose(self, this.asObj(), true) catch {
+    const start = (dispStartDispose(self, this.asObj(), true) catch |e| {
+        if (e != error.Throw) return e;
         const exc = self.exception;
         self.exception = Value.undef();
         return promiseRejectValue(self, exc);
     }) orelse return promiseResolveValue(self, Value.undef());
     defer start.deinit();
-    const r = dispRunAll(self, start.entries, true) catch {
+    const r = dispRunAll(self, start.entries, true) catch |e| {
+        if (e != error.Throw) return e;
         const exc = self.exception;
         self.exception = Value.undef();
         return promiseRejectValue(self, exc);
@@ -33974,14 +34354,18 @@ fn dispDisposeAsyncFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
     return promiseResolveValue(self, Value.undef());
 }
 
-fn dispDisposedGetter(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = args;
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!isDispStack(this)) return self.throwError("TypeError", "disposed getter on a non-DisposableStack");
-    const stack = this.asObj();
-    const elements_locked_18 = stack.lockElements();
-    defer stack.unlockElements(elements_locked_18);
-    return Value.boolVal(dispDisposed(stack));
+fn dispDisposedGetter(comptime is_async: bool) value.NativeFn {
+    return struct {
+        fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+            _ = args;
+            const self: *Interpreter = @ptrCast(@alignCast(ctx));
+            if (!isDispStackOf(this, is_async)) return self.throwError("TypeError", "disposed getter called on an incompatible receiver");
+            const stack = this.asObj();
+            const elements_locked_18 = stack.lockElements();
+            defer stack.unlockElements(elements_locked_18);
+            return Value.boolVal(dispDisposed(stack));
+        }
+    }.call;
 }
 
 fn installDisposableStacks(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalError!void {
@@ -34002,11 +34386,11 @@ fn installDisposableStacks(env: *Environment, rs: *Shape, object_proto: *value.O
         const proto = try gc_mod.allocObj(a);
         proto.* = .{ .proto = object_proto };
         try setNative(a, rs, proto, "use", 1, dispUseFn(false));
-        try setNative(a, rs, proto, "adopt", 2, dispAdoptFn);
-        try setNative(a, rs, proto, "defer", 1, dispDeferFn);
+        try setNative(a, rs, proto, "adopt", 2, dispAdoptFn(false));
+        try setNative(a, rs, proto, "defer", 1, dispDeferFn(false));
         try setNative(a, rs, proto, "move", 0, dispMoveFn(false));
         try setNative(a, rs, proto, "dispose", 0, dispDisposeFn);
-        try setNativeGetter(a, rs, proto, "disposed", dispDisposedGetter);
+        try setNativeGetter(a, rs, proto, "disposed", dispDisposedGetter(false));
         // %DisposableStack.prototype%[@@dispose] is the SAME function as `dispose`
         // (a writable, configurable, non-enumerable data property).
         if (symKey(sym, "dispose")) |k| if (proto.getOwn("dispose")) |dv| {
@@ -34030,11 +34414,11 @@ fn installDisposableStacks(env: *Environment, rs: *Shape, object_proto: *value.O
         const proto = try gc_mod.allocObj(a);
         proto.* = .{ .proto = object_proto };
         try setNative(a, rs, proto, "use", 1, dispUseFn(true));
-        try setNative(a, rs, proto, "adopt", 2, dispAdoptFn);
-        try setNative(a, rs, proto, "defer", 1, dispDeferFn);
+        try setNative(a, rs, proto, "adopt", 2, dispAdoptFn(true));
+        try setNative(a, rs, proto, "defer", 1, dispDeferFn(true));
         try setNative(a, rs, proto, "move", 0, dispMoveFn(true));
         try setNative(a, rs, proto, "disposeAsync", 0, dispDisposeAsyncFn);
-        try setNativeGetter(a, rs, proto, "disposed", dispDisposedGetter);
+        try setNativeGetter(a, rs, proto, "disposed", dispDisposedGetter(true));
         // [@@asyncDispose] is the SAME function as `disposeAsync`.
         if (symKey(sym, "asyncDispose")) |k| if (proto.getOwn("disposeAsync")) |dv| {
             try proto.setOwn(a, rs, k, dv);
