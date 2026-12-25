@@ -264,13 +264,46 @@ fn compileAarch64(
             try a.movImmediate64(12, not_found);
             try a.store64(12, 0, @offsetOf(ArrayKernelArgs, "out_value"));
 
-            // For index_of (===): NaN never equals NaN -> O(1) not_found!
+            // Detect ANY IEEE-754 NaN (canonical or non-canonical):
+            //   bits < BOX_MASK && (bits << 1) > 0xFFE0_0000_0000_0000 (#188).
+            const NAN_SHIFTED_INF: u64 = 0xffe0_0000_0000_0000;
             var nan_fast_done: ?usize = null;
+            var nan_includes_hit: ?usize = null;
+            try a.movImmediate64(6, BOX_MASK);
+            try a.compareRegister64(5, 6);
+            const needle_not_nan_box = try a.branchConditionPlaceholder(.hs);
+            try emitLslImm64(&a, 12, 5, 1);
+            try a.movImmediate64(7, NAN_SHIFTED_INF);
+            try a.compareRegister64(12, 7);
+            const needle_not_nan_exp = try a.branchConditionPlaceholder(.ls);
             if (op == .index_of) {
-                try a.movImmediate64(7, CANON_NAN);
-                try a.compareRegister64(5, 7);
-                nan_fast_done = try a.branchConditionPlaceholder(.eq);
+                // Strict equality (`===`): NaN never equals any value -> O(1) not_found.
+                nan_fast_done = try a.branchPlaceholder();
+            } else {
+                // SameValueZero (`includes`): match ANY IEEE-754 NaN element.
+                const nan_empty = try a.branchZero64Placeholder(4);
+                const nan_loop = a.position();
+                try a.emit32(0xf840_8400 | (1 << 5) | 9); // LDR X9, [x1], #8
+                try a.compareRegister64(9, 6);
+                const elem_not_nan_1 = try a.branchConditionPlaceholder(.hs);
+                try emitLslImm64(&a, 10, 9, 1);
+                try a.compareRegister64(10, 7);
+                const elem_not_nan_2 = try a.branchConditionPlaceholder(.ls);
+                try a.store64(2, 0, @offsetOf(ArrayKernelArgs, "out_value"));
+                nan_includes_hit = try a.branchPlaceholder();
+                const nan_next = a.position();
+                try a.patchConditionBranch(elem_not_nan_1, nan_next);
+                try a.patchConditionBranch(elem_not_nan_2, nan_next);
+                try a.addImmediate64(2, 2, 1);
+                try a.subtractImmediateSetFlags64(4, 4, 1);
+                const nan_back = try a.branchConditionPlaceholder(.ne);
+                try a.patchConditionBranch(nan_back, nan_loop);
+                try a.patchCompareBranch(nan_empty, a.position());
+                nan_fast_done = try a.branchPlaceholder();
             }
+            const not_nan_needle = a.position();
+            try a.patchConditionBranch(needle_not_nan_box, not_nan_needle);
+            try a.patchConditionBranch(needle_not_nan_exp, not_nan_needle);
 
             const empty_done = try a.branchZero64Placeholder(4);
 
@@ -358,7 +391,8 @@ fn compileAarch64(
 
             try a.patchBranch(zero_done, a.position());
             try a.patchCompareBranch(empty_done, a.position());
-            if (nan_fast_done) |nb| try a.patchConditionBranch(nb, a.position());
+            if (nan_fast_done) |nb| try a.patchBranch(nb, a.position());
+            if (nan_includes_hit) |nh| try a.patchBranch(nh, a.position());
         },
         .fill_packed => {
             // Write-barrier guard: only bail when BOTH gc write-barrier is active
@@ -616,12 +650,49 @@ fn compileX86_64(
             try asm_.movImm64(.rax, not_found);
             try asm_.store64(arrArgMem("out_value"), .rax);
 
+            // Detect ANY IEEE-754 NaN (canonical or non-canonical):
+            //   bits < BOX_MASK && (bits << 1) > 0xFFE0_0000_0000_0000 (#188).
+            const NAN_SHIFTED_INF: u64 = 0xffe0_0000_0000_0000;
             var nan_fast_done: ?usize = null;
+            var nan_includes_hit: ?usize = null;
+            try asm_.movImm64(.rdx, BOX_MASK);
+            try asm_.aluReg64(.cmp, .r10, .rdx);
+            const needle_not_nan_box = try asm_.jccPlaceholder(.ae);
+            try asm_.movReg64(.rax, .r10);
+            try asm_.shiftImm64(.shl, .rax, 1);
+            try asm_.movImm64(.rdx, NAN_SHIFTED_INF);
+            try asm_.aluReg64(.cmp, .rax, .rdx);
+            const needle_not_nan_exp = try asm_.jccPlaceholder(.be);
             if (op == .index_of) {
-                try asm_.movImm64(.rdx, CANON_NAN);
-                try asm_.aluReg64(.cmp, .r10, .rdx);
-                nan_fast_done = try asm_.jccPlaceholder(.e);
+                nan_fast_done = try asm_.jmpPlaceholder();
+            } else {
+                // SameValueZero (`includes`): match ANY IEEE-754 NaN element.
+                try asm_.testReg64(.rcx, .rcx);
+                const nan_empty = try asm_.jccPlaceholder(.e);
+                try asm_.movImm64(.r10, BOX_MASK); // r10 no longer needed in NaN-only path
+                const nan_loop = asm_.position();
+                try asm_.load64(.rax, x86_64.Mem.baseDisp(.r8, 0));
+                try asm_.aluReg64(.cmp, .rax, .r10);
+                const elem_not_nan_1 = try asm_.jccPlaceholder(.ae);
+                try asm_.shiftImm64(.shl, .rax, 1);
+                try asm_.aluReg64(.cmp, .rax, .rdx);
+                const elem_not_nan_2 = try asm_.jccPlaceholder(.be);
+                try asm_.store64(arrArgMem("out_value"), .r9);
+                nan_includes_hit = try asm_.jmpPlaceholder();
+                const nan_next = asm_.position();
+                try asm_.patchRel32(elem_not_nan_1, nan_next);
+                try asm_.patchRel32(elem_not_nan_2, nan_next);
+                try asm_.aluImm64(.add, .r8, 8);
+                try asm_.aluImm64(.add, .r9, 1);
+                try asm_.aluImm64(.sub, .rcx, 1);
+                const nan_back = try asm_.jccPlaceholder(.ne);
+                try asm_.patchRel32(nan_back, nan_loop);
+                try asm_.patchRel32(nan_empty, asm_.position());
+                nan_fast_done = try asm_.jmpPlaceholder();
             }
+            const not_nan_needle = asm_.position();
+            try asm_.patchRel32(needle_not_nan_box, not_nan_needle);
+            try asm_.patchRel32(needle_not_nan_exp, not_nan_needle);
 
             try asm_.testReg64(.rcx, .rcx);
             const empty_done = try asm_.jccPlaceholder(.e);
@@ -721,6 +792,7 @@ fn compileX86_64(
             try asm_.patchRel32(zero_done, asm_.position());
             try asm_.patchRel32(empty_done, asm_.position());
             if (nan_fast_done) |nb| try asm_.patchRel32(nb, asm_.position());
+            if (nan_includes_hit) |nh| try asm_.patchRel32(nh, asm_.position());
         },
         .fill_packed => {
             try asm_.load64(.rax, arrArgMem("flags"));

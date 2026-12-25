@@ -613,6 +613,18 @@ fn emitDirectGlobalBindingRead(
     try asm_.testReg64(.r11, .r11);
     try direct.addFallback(try asm_.jccPlaceholder(.e));
 
+    // Guard `binding_cache_epoch` so later global `let`/`const`/`class` lexical
+    // declarations invalidate cached root-global reads (#175).
+    try asm_.load64(.r10, frameMem("binding_cache_epoch"));
+    try asm_.testReg64(.r10, .r10);
+    try direct.addFallback(try asm_.jccPlaceholder(.e));
+    try asm_.load64(.r10, Mem.baseDisp(.r10, 0));
+    const epoch_off = std.math.cast(i32, @offsetOf(jit.NativeGlobalBindingCache, "binding_cache_epoch")) orelse
+        return error.UnsupportedChunk;
+    try asm_.load64(.rax, Mem.baseDisp(.rdx, epoch_off));
+    try asm_.aluReg64(.cmp, .r10, .rax);
+    try direct.addFallback(try asm_.jccPlaceholder(.ne));
+
     // Rejects uninitialized (0), in-flight `publishing_token` (1), and foreign environments.
     try asm_.load64(.r8, frameMem("runtime_context"));
     try asm_.testReg64(.r8, .r8);
@@ -864,6 +876,9 @@ fn emitDirectDenseArrayGuards(
     try asm_.testReg64(.r10, .r10);
     try direct.addFallback(try asm_.jccPlaceholder(.e));
     try asm_.load64(.r11, try objectStorageMem(.r10, "cold"));
+    try asm_.testReg64(.r11, .r11);
+    try direct.addFallback(try asm_.jccPlaceholder(.ne));
+    try asm_.load64(.r11, try objectStorageMem(.r10, "c_api_object_owner"));
     try asm_.testReg64(.r11, .r11);
     try direct.addFallback(try asm_.jccPlaceholder(.ne));
     try asm_.load64(.r9, try objectStorageMem(.r10, "elements"));
@@ -1139,6 +1154,10 @@ fn emitDirectDenseArrayPush(
     try asm_.movReg64(arg0Reg(abi), .rbx);
     try asm_.movImm32(arg1Reg(abi), @intCast(operation.immediate));
     try asm_.callReg(.r10);
+
+    // Route `.fallback` from `array_push_grow` back to canonical `frame.operation` (#181).
+    try asm_.aluImm32(.cmp, .rax, @backingInt(jit.NativeOperationStatus.fallback));
+    try direct.addFallback(try asm_.jccPlaceholder(.e));
 
     _ = returns;
     try direct.addStatus(try asm_.jmpPlaceholder());
@@ -1509,6 +1528,8 @@ fn emitRuntimeOperation(
             try asm_.patchRel32(completed, asm_.position());
             return;
         }
+        // Never publish guaranteed-deopt OSR artifacts for unspecialized numeric_result ops (#180).
+        if (program.osr != null) return error.UnsupportedChunk;
         // Unspecialized numeric_result op (e.g. root global binding read): fail closed to side-exit.
         unlowered_runtime_ops.* +|= 1;
         try asm_.movImm64(.rax, descriptor.origin);
@@ -1652,6 +1673,8 @@ fn emitRuntimeOperation(
         try asm_.store64(try slotMem(.r13, cleanup_kind_slot), .rax);
 
         try asm_.load64(.r10, frameMem("operation"));
+        try asm_.testReg64(.r10, .r10);
+        const cleanup_absent = try asm_.jccPlaceholder(.e);
         try asm_.movReg64(arg0Reg(abi), .rbx);
         try asm_.movImm32(arg1Reg(abi), cleanup_index);
         try asm_.callReg(.r10);
@@ -1666,7 +1689,9 @@ fn emitRuntimeOperation(
         try asm_.store64(frameMem("operation_detail"), .rax);
         try asm_.movImm32(.rax, @backingInt(jit.ExitStatus.side_exit));
         try returns.emit(asm_);
-        try asm_.patchRel32(cleanup_not_value, asm_.position());
+        const cleanup_trap = asm_.position();
+        try asm_.patchRel32(cleanup_absent, cleanup_trap);
+        try asm_.patchRel32(cleanup_not_value, cleanup_trap);
         try asm_.movImm32(.rax, @backingInt(jit.ExitStatus.operation_trap));
         try returns.emit(asm_);
     }

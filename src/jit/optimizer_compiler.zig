@@ -2406,9 +2406,17 @@ fn lowerRegionOsr(
     defer allocator.free(state_deopt_indexes);
     @memset(state_deopt_indexes, std.math.maxInt(u16));
     for (graph.frame_states, 0..) |state, state_index| {
+        const match_origin: u32 = switch (state.kind) {
+            .effect, .call => state.origin,
+            .continuation => blk: {
+                if (state.origin == 0) continue;
+                break :blk state.origin - 1;
+            },
+            else => continue,
+        };
         var has_runtime_operation = false;
         for (operations.items) |operation| if (operation.kind == .runtime_operation and
-            operation.block == state.block and operation.immediate == (if (state.kind == .continuation) state.origin - 1 else state.origin))
+            operation.block == state.block and operation.immediate == match_origin)
         {
             if (has_runtime_operation) return error.UnsupportedChunk;
             has_runtime_operation = true;
@@ -4065,13 +4073,16 @@ fn compileAarch64WithAllocator(
         if (tracks_arm_steps) try emitBlockStepSuffix(&assembler, program, program.execution_block, branch.entry_steps);
         try pc_map.mark(assembler.position(), branch.origin);
         try assembler.load64(9, 21, try slotOffset(branch.condition));
-        const false_jump = try assembler.testBitZeroPlaceholder(9, 0);
+        // Inverted TBNZ +8 over 26-bit B avoids TBZ's ±32 KiB displacement limit (#176).
+        const skip_false = try assembler.testBitNotZeroPlaceholder(9, 0);
+        const false_jump = try assembler.branchPlaceholder();
+        try assembler.patchTestBranch(skip_false, assembler.position());
         try emitBlockOperations(&assembler, &returns, program, branch.true_block, &pc_map, &unlowered_runtime_ops);
         if (tracks_arm_steps) try emitBlockStepSuffix(&assembler, program, branch.true_block, branch.true_steps);
         try pc_map.mark(assembler.position(), branch.true_return_origin);
         if (branch.merge_block == null) try assembler.load64(9, 21, try slotOffset(branch.true_result));
         const done = try assembler.branchPlaceholder();
-        try assembler.patchTestBranch(false_jump, assembler.position());
+        try assembler.patchBranch(false_jump, assembler.position());
         try emitBlockOperations(&assembler, &returns, program, branch.false_block, &pc_map, &unlowered_runtime_ops);
         if (tracks_arm_steps) try emitBlockStepSuffix(&assembler, program, branch.false_block, branch.false_steps);
         try pc_map.mark(assembler.position(), branch.false_return_origin);
@@ -4756,6 +4767,15 @@ fn emitDirectGlobalBindingRead(
     try assembler.loadAcquire64(11, 17);
     try direct.addFallback(try assembler.branchZero64Placeholder(11), true);
 
+    // Guard `binding_cache_epoch` so later global `let`/`const`/`class` lexical
+    // declarations invalidate cached root-global reads (#175).
+    try assembler.load64(10, 19, frameOffset("binding_cache_epoch"));
+    try direct.addFallback(try assembler.branchZero64Placeholder(10), true);
+    try assembler.loadAcquire64(10, 10);
+    try assembler.load64(9, 17, try globalBindingCacheByteOffset("binding_cache_epoch"));
+    try assembler.compareRegister64(10, 9);
+    try direct.addFallback(try assembler.branchConditionPlaceholder(.ne), false);
+
     try assembler.load64(9, 19, frameOffset("runtime_context"));
     try direct.addFallback(try assembler.branchZero64Placeholder(9), true);
     try assembler.load64(10, 9, try interpreterByteOffset("env"));
@@ -5061,6 +5081,9 @@ fn emitDirectDenseArrayGuards(
     try assembler.compareImmediate64(10, 0);
     try direct.addFallback(try assembler.branchConditionPlaceholder(.eq), false);
     try assembler.load64(11, 10, try objectStorageByteOffset("cold"));
+    try assembler.compareImmediate64(11, 0);
+    try direct.addFallback(try assembler.branchConditionPlaceholder(.ne), false);
+    try assembler.load64(11, 10, try objectStorageByteOffset("c_api_object_owner"));
     try assembler.compareImmediate64(11, 0);
     try direct.addFallback(try assembler.branchConditionPlaceholder(.ne), false);
     try assembler.load64(10, 10, try objectStorageByteOffset("elements"));
@@ -5560,6 +5583,10 @@ fn emitDirectDenseArrayPush(
     try assembler.movImmediate32(1, @intCast(operation.immediate));
     try assembler.branchLinkRegister(17);
 
+    // Route `.fallback` from `array_push_grow` back to canonical `frame.operation` (#181).
+    try assembler.compareImmediate64(0, @backingInt(jit.NativeOperationStatus.fallback));
+    try direct.addFallback(try assembler.branchConditionPlaceholder(.eq), false);
+
     _ = returns;
     try direct.addStatus(try assembler.branchPlaceholder());
     return direct;
@@ -5852,6 +5879,7 @@ fn emitRuntimeOperation(
         // its own load. Reusing the stale register branched to whatever the
         // first callee left there.
         try assembler.load64(17, 19, frameOffset("operation"));
+        const cleanup_absent = try assembler.branchZero64Placeholder(17);
         try assembler.moveRegister64(0, 19);
         try assembler.movImmediate32(1, cleanup_index);
         try assembler.branchLinkRegister(17);
@@ -5867,6 +5895,7 @@ fn emitRuntimeOperation(
         try assembler.movImmediate32(0, @backingInt(jit.ExitStatus.side_exit));
         try emitReturn(assembler, returns);
         const cleanup_trap = assembler.position();
+        try assembler.patchCompareBranch(cleanup_absent, cleanup_trap);
         try assembler.patchConditionBranch(cleanup_not_value, cleanup_trap);
         try assembler.movImmediate32(0, @backingInt(jit.ExitStatus.operation_trap));
         try emitReturn(assembler, returns);

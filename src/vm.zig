@@ -2822,7 +2822,7 @@ fn nativeArrayPushGrow(frame: *jit.NativeFrame, operation_id: u32) callconv(.c) 
         frame,
         vm,
         operation_id,
-        result orelse return @backingInt(jit.NativeOperationStatus.host_trap),
+        result orelse return @backingInt(jit.NativeOperationStatus.fallback),
     );
 }
 
@@ -3145,6 +3145,9 @@ fn nativeLoadVar(vm: *Interpreter, name: []const u8) EvalError!Value {
 
 fn publishNativeGlobalBinding(cache: *jit.NativeGlobalBindingCache, vm: *Interpreter, name: []const u8) void {
     if (bc.ic_seqlock_enabled.load(.monotonic) or cache.environment_token.load(.acquire) != 0) return;
+    // Capture `binding_cache_epoch` BEFORE resolving so any concurrent/later
+    // global `let`/`const`/`class` lexical definition invalidates the cache (#175).
+    const epoch = interp.binding_cache_epoch.load(.acquire);
     const resolved = resolveQuickGlobalBinding(vm, name, false) orelse return;
     const object_cache = switch (resolved) {
         .object => |candidate| candidate,
@@ -3157,7 +3160,7 @@ fn publishNativeGlobalBinding(cache: *jit.NativeGlobalBindingCache, vm: *Interpr
     const slot: usize = @intCast(object_cache.slot);
     if (slot >= object_cache.object.slotsItems().len or object_cache.object.slotsState() == null) return;
     const byte_offset = std.math.mul(u64, object_cache.slot, @sizeOf(Value)) catch return;
-    _ = cache.publish(@intFromPtr(object_cache.env), @intFromPtr(object_cache.shape), byte_offset);
+    _ = cache.publish(@intFromPtr(object_cache.env), @intFromPtr(object_cache.shape), byte_offset, epoch);
 }
 
 fn nativeGetProperty(
@@ -7857,6 +7860,7 @@ fn tryRunManagedNativeWithProfileContext(
         .steps_until_budget = if (vm.steps <= vm.step_budget) vm.step_budget - vm.steps else 0,
         .invalidation_generation = native.invalidation_generation,
         .expected_invalidation_generation = native.expected_invalidation_generation,
+        .binding_cache_epoch = @ptrCast(&interp.binding_cache_epoch),
     };
     const status = runNativeWithPublishedRoots(vm, native, &native_frame);
     const recovery_started_ns = switch (status) {
@@ -7956,6 +7960,7 @@ fn tryRunOsrNative(
         .steps_until_budget = if (vm.steps <= vm.step_budget) vm.step_budget - vm.steps else 0,
         .invalidation_generation = native.invalidation_generation,
         .expected_invalidation_generation = native.expected_invalidation_generation,
+        .binding_cache_epoch = @ptrCast(&interp.binding_cache_epoch),
     };
     vm.recordExecutionTier(.optimizer_osr_entries);
     const status = runNativeWithPublishedRoots(vm, native, &native_frame);
@@ -8016,6 +8021,7 @@ fn tryRunUnmanagedNative(vm: *Interpreter, native: *const jit.CompiledCode, slot
         .scratch = scratch[0..].ptr,
         .invalidation_generation = native.invalidation_generation,
         .expected_invalidation_generation = native.expected_invalidation_generation,
+        .binding_cache_epoch = @ptrCast(&interp.binding_cache_epoch),
     };
     vm.recordExecutionTier(if (native.kind == .optimizer) .optimizer_entries else .baseline_entries);
     return switch (native.run(&native_frame)) {

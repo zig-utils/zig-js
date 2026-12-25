@@ -537,13 +537,24 @@ pub const NativeGlobalBindingCache = struct {
     environment_token: std.atomic.Value(usize) = .init(0),
     shape_token: usize = 0,
     slot_byte_offset: u64 = 0,
+    /// `interp.binding_cache_epoch` captured before the resolving walk so a
+    /// subsequent global `let`/`const`/`class` lexical shadowing invalidates
+    /// this cache without relying solely on global-object shape transitions (#175).
+    binding_cache_epoch: u64 = 0,
 
-    pub fn publish(self: *@This(), environment_token: usize, shape_token: usize, slot_byte_offset: u64) bool {
+    pub fn publish(
+        self: *@This(),
+        environment_token: usize,
+        shape_token: usize,
+        slot_byte_offset: u64,
+        binding_cache_epoch: u64,
+    ) bool {
         if (environment_token <= publishing_token or shape_token == 0) return false;
         if (self.environment_token.cmpxchgStrong(0, publishing_token, .acquire, .monotonic) != null)
             return false;
         self.shape_token = shape_token;
         self.slot_byte_offset = slot_byte_offset;
+        self.binding_cache_epoch = binding_cache_epoch;
         self.environment_token.store(environment_token, .release);
         return true;
     }
@@ -951,6 +962,9 @@ pub const NativeFrame = extern struct {
     /// Relocatable pointers for cross-target/AOT-safe codegen (avoids baking
     /// process-local virtual addresses directly into generated machine code).
     ic_seqlock_enabled: *const anyopaque = @ptrCast(&@import("bytecode.zig").ic_seqlock_enabled),
+    /// Pointer to `interp.binding_cache_epoch` (`*const std.atomic.Value(u64)`)
+    /// checked by direct global-binding cache reads (#175).
+    binding_cache_epoch: ?*const anyopaque = null,
     evaluate_branch_predicate: *const fn (u64, u64) callconv(.c) u64 = &evaluateBranchPredicate,
 };
 

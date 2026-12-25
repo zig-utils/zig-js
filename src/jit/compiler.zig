@@ -1151,6 +1151,13 @@ const FusedComparisonBranch = struct {
     branch_offset: usize,
 };
 
+fn emitFarConditionBranchPlaceholder(assembler: *aarch64.Assembler, condition: aarch64.Condition) !usize {
+    const skip = try assembler.branchConditionPlaceholder(condition.inverted());
+    const jump = try assembler.branchPlaceholder();
+    try assembler.patchConditionBranch(skip, assembler.position());
+    return jump;
+}
+
 fn emitFusedComparisonBranch(
     assembler: *aarch64.Assembler,
     state: State,
@@ -1168,12 +1175,14 @@ fn emitFusedComparisonBranch(
         try assembler.compareFloat64(try numericRegister(lhs_slot), try numericRegister(lhs_slot + 1));
     }
     const branch_offset = assembler.position();
+    const cond = if (both_integer)
+        integerComparisonFalseCondition(comparison)
+    else
+        comparisonFalseCondition(comparison);
+    // Inverted short B.cond + 26-bit B trampoline avoids ±1 MiB B.cond range limits (#177).
     return .{
-        .fixup = .{ .condition = .{
-            .at = try assembler.branchConditionPlaceholder(if (both_integer)
-                integerComparisonFalseCondition(comparison)
-            else
-                comparisonFalseCondition(comparison)),
+        .fixup = .{ .branch = .{
+            .at = try emitFarConditionBranchPlaceholder(assembler, cond),
             .target = target,
         } },
         .branch_offset = branch_offset,
@@ -1316,6 +1325,10 @@ fn emitOperation(
                     try assembler.moveFloat64(0, result_register);
                     try assembler.moveFloat64(1, rhs_register);
                     try assembler.load64(16, 21, frameOffset("remainder"));
+                    const rem_present = try assembler.branchNotZero64Placeholder(16);
+                    try assembler.movImmediate32(0, @backingInt(jit.ExitStatus.operation_trap));
+                    try returns.emit(assembler);
+                    try assembler.patchCompareBranch(rem_present, assembler.position());
                     try assembler.branchLinkRegister(16);
                     try assembler.moveFloat64(result_register, 0);
                     for (0..result_slot) |slot| if (state.stack[slot] == .number) {
@@ -1543,9 +1556,9 @@ fn compileNumeric(
             else
                 block.instructionCount();
             try assembler.compareImmediate64(25, instruction_count);
-            fast_budget_fixups[block_index] = try assembler.branchConditionPlaceholder(.lo);
+            fast_budget_fixups[block_index] = try emitFarConditionBranchPlaceholder(&assembler, .lo);
             try assembler.compareImmediate64(24, instruction_count);
-            fast_checkpoint_fixups[block_index] = try assembler.branchConditionPlaceholder(.ls);
+            fast_checkpoint_fixups[block_index] = try emitFarConditionBranchPlaceholder(&assembler, .ls);
             try assembler.subtractImmediate64(25, 25, instruction_count);
             try assembler.subtractImmediate64(24, 24, instruction_count);
             try assembler.addImmediate64(19, 19, instruction_count);
@@ -1589,9 +1602,9 @@ fn compileNumeric(
         fast_offsets[block.start] = assembler.position();
         const instruction_count = block.instructionCount();
         try assembler.compareImmediate64(25, instruction_count);
-        fast_budget_fixups[block_index] = try assembler.branchConditionPlaceholder(.lo);
+        fast_budget_fixups[block_index] = try emitFarConditionBranchPlaceholder(&assembler, .lo);
         try assembler.compareImmediate64(24, instruction_count);
-        fast_checkpoint_fixups[block_index] = try assembler.branchConditionPlaceholder(.ls);
+        fast_checkpoint_fixups[block_index] = try emitFarConditionBranchPlaceholder(&assembler, .ls);
         try assembler.subtractImmediate64(25, 25, instruction_count);
         try assembler.subtractImmediate64(24, 24, instruction_count);
         try assembler.addImmediate64(19, 19, instruction_count);
@@ -1623,8 +1636,8 @@ fn compileNumeric(
     for (blocks, 0..) |block, block_index| {
         try pc_map.mark(assembler.position(), block.start);
         slow_offsets[block_index] = assembler.position();
-        try assembler.patchConditionBranch(fast_budget_fixups[block_index], slow_offsets[block_index]);
-        try assembler.patchConditionBranch(fast_checkpoint_fixups[block_index], slow_offsets[block_index]);
+        try assembler.patchBranch(fast_budget_fixups[block_index], slow_offsets[block_index]);
+        try assembler.patchBranch(fast_checkpoint_fixups[block_index], slow_offsets[block_index]);
 
         for (block.start..block.end) |ip| {
             const state = analysis.states[ip].?;
@@ -1632,9 +1645,9 @@ fn compileNumeric(
             try pc_map.mark(assembler.position(), ip);
             try assembler.addImmediate64(19, 19, 1);
             try assembler.subtractImmediateSetFlags64(25, 25, 1);
-            budget_fixups[ip] = try assembler.branchConditionPlaceholder(.lo);
+            budget_fixups[ip] = try emitFarConditionBranchPlaceholder(&assembler, .lo);
             try assembler.subtractImmediateSetFlags64(24, 24, 1);
-            checkpoint_fixups[ip] = try assembler.branchConditionPlaceholder(.ls);
+            checkpoint_fixups[ip] = try emitFarConditionBranchPlaceholder(&assembler, .ls);
             operation_offsets[ip] = assembler.position();
             slow_control_fixups[ip] = try emitOperation(
                 &assembler,
@@ -1666,8 +1679,8 @@ fn compileNumeric(
         const representation = selection.states[ip].?;
         const stub = assembler.position();
         try pc_map.mark(stub, ip);
-        try assembler.patchConditionBranch(budget_fixups[ip], stub);
-        try assembler.patchConditionBranch(checkpoint_fixups[ip], stub);
+        try assembler.patchBranch(budget_fixups[ip], stub);
+        try assembler.patchBranch(checkpoint_fixups[ip], stub);
         // Numeric locals live in callee-saved d8-d15 or, for selected safe
         // integers, x23/x26-x28. Publish canonical frame words only at a
         // safepoint, where precise GC and error creation can inspect the
@@ -1697,8 +1710,14 @@ fn compileNumeric(
         try assembler.store64(9, 21, frameOffset("exit_ip"));
         try assembler.moveRegister64(0, 21);
         try assembler.load64(16, 21, frameOffset("checkpoint"));
+        const chk_present = try assembler.branchNotZero64Placeholder(16);
+        try assembler.movImmediate32(0, @backingInt(jit.ExitStatus.operation_trap));
+        try returns.emit(&assembler);
+        try assembler.patchCompareBranch(chk_present, assembler.position());
         try assembler.branchLinkRegister(16);
-        status_fixups[ip] = try assembler.branchNotZero32Placeholder(0);
+        const skip_status = try assembler.branchZero32Placeholder(0);
+        status_fixups[ip] = try assembler.branchPlaceholder();
+        try assembler.patchCompareBranch(skip_status, assembler.position());
         for (0..state.depth) |slot| if (state.stack[slot] == .number) {
             try assembler.load64(9, 20, try slotOffset(slot));
             if (stackIsInteger(representation, slot)) {
@@ -1714,7 +1733,7 @@ fn compileNumeric(
     const status_exit = assembler.position();
     try pc_map.mark(status_exit, null);
     try returns.emit(&assembler);
-    for (status_fixups) |at| if (at != unreachable_offset) try assembler.patchCompareBranch(at, status_exit);
+    for (status_fixups) |at| if (at != unreachable_offset) try assembler.patchBranch(at, status_exit);
 
     const epilogue_offset = assembler.position();
     try returns.patchAll(&assembler, epilogue_offset);
