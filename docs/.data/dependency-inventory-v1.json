@@ -128,7 +128,7 @@
       "class": "checksum_pinned_oracle",
       "status": "allowed",
       "scope": "WebAssembly conformance acquisition jobs",
-      "locator": "WABT 1.0.12/1.0.39 and wasm-tools 1.253.0 archives",
+      "locator": "WABT 1.0.39 and wasm-tools 1.253.0 archives",
       "pin": "release version plus SHA-256 listed in boundaries",
       "license": "Apache-2.0",
       "affects_runtime_semantics": false,
@@ -271,14 +271,13 @@
       { "name": "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803", "count": 38, "edge": "ci-bootstrap-actions" },
       { "name": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02", "count": 5, "edge": "ci-bootstrap-actions" },
       { "name": "stacksjs/action-releaser@e925e292fd97978624d41cb513d7b1a5e120d693", "count": 1, "edge": "ci-bootstrap-actions" },
-      { "name": "pantry-pm/pantry/packages/action@4ad0cc7b728ba6dc295fcccf9b88240f9fe610c9", "count": 10, "edge": "pantry-docs-bootstrap" },
+      { "name": "pantry-pm/pantry/packages/action@4ad0cc7b728ba6dc295fcccf9b88240f9fe610c9", "count": 11, "edge": "pantry-docs-bootstrap" },
       { "name": "pantry-pm/pantry/packages/action@fada133db14e94ebc132d2519ea71c2f79f467ed", "count": 1, "edge": "pantry-release-bootstrap" },
       { "name": "pantry-pm/pantry/packages/action@edda9c23439a37a35e0f828315e2380889cc75e9", "count": 1, "edge": "pantry-release-bootstrap" },
       { "name": "zig-utils/zig-js-ecosystem/.github/workflows/ecosystem.yml@76b5b9a4e67ab69a672dce9cc6eb9f0cbf86a72c", "count": 1, "edge": "zig-js-ecosystem-workflow" }
     ],
     "pinned_downloads": [
       { "url": "https://github.com/BurntSushi/ripgrep/releases/download/$RIPGREP_VERSION/ripgrep-$RIPGREP_VERSION-x86_64-unknown-linux-musl.tar.gz", "sha256": "1c9297be4a084eea7ecaedf93eb03d058d6faae29bbc57ecdaf5063921491599", "occurrences": 1, "edge": "pinned-ripgrep-bootstrap" },
-      { "url": "https://github.com/WebAssembly/wabt/releases/download/1.0.12/wabt-1.0.12-linux.tar.gz", "sha256": "540632382afd3e658761f2abb742e0504b4986ffcd127cef250fc843e46d9271", "occurrences": 1, "edge": "pinned-wasm-converters" },
       { "url": "https://github.com/WebAssembly/wabt/releases/download/1.0.39/wabt-1.0.39-linux-x64.tar.gz", "sha256": "1df1254b6639f5f1f89665907ee8cd0cd30114f40483515e583cccb86240840f", "occurrences": 4, "edge": "pinned-wasm-converters" },
       { "url": "https://github.com/bytecodealliance/wasm-tools/releases/download/v1.253.0/wasm-tools-1.253.0-x86_64-linux.tar.gz", "sha256": "4e2898f7ca3bd0536218ed9b7b36ff7b86954c57ae0e6272fde69728cbe01088", "occurrences": 1, "edge": "pinned-wasm-converters" }
     ],
