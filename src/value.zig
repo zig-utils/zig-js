@@ -4407,6 +4407,10 @@ pub const Object = struct {
 
     pub fn setWasmTableRefs(self: *Object, fallback: std.mem.Allocator, refs: []const std.atomic.Value(u64)) std.mem.Allocator.Error!void {
         _ = try self.ensureRare(fallback, .wasm_table, .{});
+        self.replaceWasmTableRefs(refs);
+    }
+
+    pub fn replaceWasmTableRefs(self: *Object, refs: []const std.atomic.Value(u64)) void {
         const backing_locked = self.lockBacking();
         defer self.unlockBacking(backing_locked);
         self.coldState().?.rare.wasm_table.refs = refs;

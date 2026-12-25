@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const engine_options = @import("engine_options");
 const gc = @import("gc");
 const value = @import("value.zig");
 const ast = @import("ast.zig");
@@ -26,6 +27,7 @@ const jit = @import("jit.zig");
 const bytecode = @import("bytecode.zig");
 const ContextMod = @import("context.zig");
 const jsthread = @import("jsthread.zig");
+const wasm_api = if (engine_options.enable_wasm) @import("wasm/api.zig") else struct {};
 const gc_runtime = @import("gc_runtime.zig");
 const gc_relocation = @import("gc_relocation.zig");
 const stack_scan = @import("stack_scan.zig");
@@ -382,6 +384,7 @@ pub fn traceObject(o: *Object, v: anytype) void {
     interp.traceNativePrivateData(o, v);
     jsthread.traceNativePrivateData(o, v);
     vm.traceNativePrivateData(o, v);
+    if (engine_options.enable_wasm) wasm_api.traceNativePrivateData(o, v);
     // The viewed ArrayBuffer object keeps a TypedArray/DataView's storage alive.
     if (cold.typed_array) |ta| markInternal(v, "[[ViewedArrayBuffer]]", ta.buffer);
     if (cold.data_view) |dv| markInternal(v, "[[ViewedArrayBuffer]]", dv.buffer);
@@ -1184,6 +1187,7 @@ pub fn relocateObjectNativePrivateData(o: *Object, v: anytype) void {
     interp.relocateNativePrivateData(o, v);
     jsthread.relocateNativePrivateData(o, v);
     vm.relocateNativePrivateData(o, v);
+    if (engine_options.enable_wasm) wasm_api.relocateNativePrivateData(o, v);
 }
 
 /// Complete Object-cell rewrite in the same semantic layers as `traceObject`.
