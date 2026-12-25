@@ -47812,24 +47812,38 @@ fn differenceISODate(y1: i64, m1: u8, d1: u8, y2: i64, m2: u8, d2: u8, largest: 
     }
 }
 
-/// A resolved `relativeTo` anchor: an ISO date plus its time-of-day in ns.
-const RelTo = struct { y: i64, m: u8, d: u8, time_ns: i128, zoned: bool = false, has_time_zone: bool = false, epoch_ns: i128 = 0, tz_name: []const u8 = "UTC", tz_offset_ns: i64 = 0 };
+/// A resolved `relativeTo` anchor: an ISO date plus its time-of-day in ns,
+/// along with the originating calendar so non-ISO relativeTo anchors preserve
+/// calendar-specific year/month arithmetic in Duration.{total, round, compare}.
+const RelTo = struct { y: i64, m: u8, d: u8, time_ns: i128, cal: []const u8 = "iso8601", zoned: bool = false, has_time_zone: bool = false, epoch_ns: i128 = 0, tz_name: []const u8 = "UTC", tz_offset_ns: i64 = 0 };
 
 /// Resolve the `relativeTo` option (a Temporal date/dateTime/zonedDateTime, an
 /// ISO string, or a property bag). Null when absent.
 fn resolveRelativeTo(self: *Interpreter, opts: Value) EvalError!?RelTo {
     if (!opts.isObject()) return null;
-    const rv = try self.getProperty(opts, "relativeTo");
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = opts;
+    const rv = try self.getProperty(roots.slot(0).*, "relativeTo");
     if (rv.isUndefined()) return null;
     if (rv.isNull()) return self.throwError("TypeError", "invalid relativeTo");
+    roots.slot(1).* = rv;
     if (rv.isObject() and rv.asObj().temporalData() != null) {
         const t = rv.asObj().temporalData().?;
         switch (t.kind) {
-            .plain_date => return .{ .y = t.year, .m = t.month, .d = t.day, .time_ns = 0 },
-            .plain_date_time => return .{ .y = t.year, .m = t.month, .d = t.day, .time_ns = timeToNs(t) },
+            .plain_date => {
+                const iso = calendarDateToIso(t.calendar, t.year, t.month, t.day);
+                return .{ .y = iso.y, .m = iso.m, .d = iso.d, .time_ns = 0, .cal = t.calendar };
+            },
+            .plain_date_time => {
+                const iso = calendarDateToIso(t.calendar, t.year, t.month, t.day);
+                return .{ .y = iso.y, .m = iso.m, .d = iso.d, .time_ns = timeToNs(t), .cal = t.calendar };
+            },
             .zoned_date_time => {
                 const local = zdtLocal(t);
-                return .{ .y = local.year, .m = local.month, .d = local.day, .time_ns = timeToNs(&local), .zoned = true, .has_time_zone = true, .epoch_ns = t.epoch_ns, .tz_name = t.tz_name, .tz_offset_ns = t.tz_offset_ns };
+                const iso = calendarDateToIso(t.calendar, local.year, local.month, local.day);
+                return .{ .y = iso.y, .m = iso.m, .d = iso.d, .time_ns = timeToNs(&local), .cal = t.calendar, .zoned = true, .has_time_zone = true, .epoch_ns = t.epoch_ns, .tz_name = t.tz_name, .tz_offset_ns = t.tz_offset_ns };
             },
             else => return self.throwError("TypeError", "relativeTo must be a PlainDate, PlainDateTime, or ZonedDateTime"),
         }
@@ -47860,10 +47874,10 @@ fn resolveRelativeTo(self: *Interpreter, opts: Value) EvalError!?RelTo {
             if (local_ns < -max_temporal_instant_ns)
                 return self.throwError("RangeError", "relativeTo date-time out of range");
         }
-        return .{ .y = p.y, .m = p.mo, .d = p.d, .time_ns = tod, .zoned = ann.has_tz and !isFixedTimeZone(rel_tz), .has_time_zone = ann.has_tz, .epoch_ns = rel_epoch_ns, .tz_name = rel_tz.name, .tz_offset_ns = rel_tz.offset_ns };
+        return .{ .y = p.y, .m = p.mo, .d = p.d, .time_ns = tod, .cal = p.cal, .zoned = ann.has_tz and !isFixedTimeZone(rel_tz), .has_time_zone = ann.has_tz, .epoch_ns = rel_epoch_ns, .tz_name = rel_tz.name, .tz_offset_ns = rel_tz.offset_ns };
     }
     if (rv.isObject()) {
-        const bag_cal = try readCalendarField(self, rv);
+        const bag_cal = try readCalendarField(self, roots.slot(1).*);
         var y: ?i64 = null;
         var m: ?f64 = null;
         var d: ?f64 = null;
@@ -47871,32 +47885,32 @@ fn resolveRelativeTo(self: *Interpreter, opts: Value) EvalError!?RelTo {
         var offset_ns: ?i128 = null;
         var time_zone: ?TimeZone = null;
 
-        const dv = try self.getProperty(rv, "day");
+        const dv = try self.getProperty(roots.slot(1).*, "day");
         if (!dv.isUndefined()) d = try temporalIntArg(self, dv, "day");
 
-        const hv = try self.getProperty(rv, "hour");
+        const hv = try self.getProperty(roots.slot(1).*, "hour");
         if (!hv.isUndefined()) vals[0] = try relativeTimeField(self, hv, "hour", 23);
-        const usv = try self.getProperty(rv, "microsecond");
+        const usv = try self.getProperty(roots.slot(1).*, "microsecond");
         if (!usv.isUndefined()) vals[4] = try relativeTimeField(self, usv, "microsecond", 999);
-        const msv = try self.getProperty(rv, "millisecond");
+        const msv = try self.getProperty(roots.slot(1).*, "millisecond");
         if (!msv.isUndefined()) vals[3] = try relativeTimeField(self, msv, "millisecond", 999);
-        const minv = try self.getProperty(rv, "minute");
+        const minv = try self.getProperty(roots.slot(1).*, "minute");
         if (!minv.isUndefined()) vals[1] = try relativeTimeField(self, minv, "minute", 59);
 
-        const mv = try self.getProperty(rv, "month");
+        const mv = try self.getProperty(roots.slot(1).*, "month");
         if (!mv.isUndefined()) m = try temporalIntArg(self, mv, "month");
-        const mcv = try self.getProperty(rv, "monthCode");
+        const mcv = try self.getProperty(roots.slot(1).*, "monthCode");
         const mc: ?MonthCodeInfo = if (mcv.isUndefined()) null else try readMonthCodeInfo(self, mcv);
 
-        const nsv = try self.getProperty(rv, "nanosecond");
+        const nsv = try self.getProperty(roots.slot(1).*, "nanosecond");
         if (!nsv.isUndefined()) vals[5] = try relativeTimeField(self, nsv, "nanosecond", 999);
-        const offv = try self.getProperty(rv, "offset");
+        const offv = try self.getProperty(roots.slot(1).*, "offset");
         if (!offv.isUndefined()) offset_ns = try validateRelativeOffset(self, offv);
-        const sv = try self.getProperty(rv, "second");
+        const sv = try self.getProperty(roots.slot(1).*, "second");
         if (!sv.isUndefined()) vals[2] = try relativeTimeField(self, sv, "second", 59);
-        const tzv = try self.getProperty(rv, "timeZone");
+        const tzv = try self.getProperty(roots.slot(1).*, "timeZone");
         if (!tzv.isUndefined()) time_zone = try resolveTimeZoneArg(self, tzv);
-        y = try bagCalendarYear(self, rv, bag_cal);
+        y = try bagCalendarYear(self, roots.slot(1).*, bag_cal);
 
         if (y == null or (m == null and mc == null) or d == null)
             return self.throwError("TypeError", "relativeTo object must have year, month, and day");
@@ -47924,6 +47938,7 @@ fn resolveRelativeTo(self: *Interpreter, opts: Value) EvalError!?RelTo {
             .m = iso.m,
             .d = iso.d,
             .time_ns = time_ns,
+            .cal = bag_cal,
             .zoned = zoned,
             .has_time_zone = time_zone != null,
             .epoch_ns = epoch_ns,
@@ -48012,10 +48027,27 @@ fn relEpochForDate(rel: RelTo, y: i64, m: u8, d: u8, time_ns: i128) i128 {
     return relLocalEpochNs(rel, y, m, d, time_ns);
 }
 
+fn relAddCalendarDate(rel: RelTo, years: i64, months: i64, weeks: i64, days: i64) Civil {
+    if (std.mem.eql(u8, rel.cal, "iso8601"))
+        return isoDateAdd(rel.y, rel.m, rel.d, years, months, weeks, days);
+    const start_cal = calendarDateFromIso(rel.cal, rel.y, rel.m, rel.d);
+    const end_cal = addCalendarDate(rel.cal, start_cal.y, start_cal.m, start_cal.d, @floatFromInt(years), @floatFromInt(months), @floatFromInt(weeks), @floatFromInt(days), 1, false) orelse return isoDateAdd(rel.y, rel.m, rel.d, years, months, weeks, days);
+    return calendarDateToIso(rel.cal, end_cal.y, end_cal.m, end_cal.d);
+}
+
+fn relDiffCalendarDate(rel: RelTo, end_y: i64, end_m: u8, end_d: u8, largest: TUnit) [4]f64 {
+    if (std.mem.eql(u8, rel.cal, "iso8601"))
+        return differenceISODate(rel.y, rel.m, rel.d, end_y, end_m, end_d, largest);
+    const start_cal = calendarDateFromIso(rel.cal, rel.y, rel.m, rel.d);
+    const end_cal = calendarDateFromIso(rel.cal, end_y, end_m, end_d);
+    const d10 = calendarDateDiff(rel.cal, start_cal.y, start_cal.m, start_cal.d, end_cal.y, end_cal.m, end_cal.d, largest);
+    return .{ d10[0], d10[1], d10[2], d10[3] };
+}
+
 /// The absolute end nanoseconds of `rel + dur` (calendar part added on the date,
 /// time part added on top), and the start nanoseconds of `rel`.
 fn durEndpointsNs(self: *Interpreter, dur: [10]f64, rel: RelTo) EvalError!struct { start: i128, end: i128 } {
-    const end_date = isoDateAdd(rel.y, rel.m, rel.d, @intFromFloat(dur[0]), @intFromFloat(dur[1]), @intFromFloat(dur[2]), @intFromFloat(dur[3]));
+    const end_date = relAddCalendarDate(rel, @intFromFloat(dur[0]), @intFromFloat(dur[1]), @intFromFloat(dur[2]), @intFromFloat(dur[3]));
     try checkIsoDate(self, @floatFromInt(end_date.y), @floatFromInt(end_date.m), @floatFromInt(end_date.d));
     const start = if (rel.zoned) rel.epoch_ns else relLocalNs(rel.y, rel.m, rel.d, rel.time_ns);
     const same_date = end_date.y == rel.y and end_date.m == rel.m and end_date.d == rel.d;
@@ -48172,17 +48204,17 @@ fn totalDurationRel(self: *Interpreter, dur: [10]f64, rel: RelTo, unit: TUnit) E
     // Year/month: whole calendar units toward the end, plus a fraction of the
     // next unit (variable length).
     const end_floor = tCivilFromDays(@intCast(@divFloor(relEpochToLocalNs(rel, ep.end), DAY_NS)));
-    const diff = differenceISODate(rel.y, rel.m, rel.d, end_floor.y, end_floor.m, end_floor.d, unit);
+    const diff = relDiffCalendarDate(rel, end_floor.y, end_floor.m, end_floor.d, unit);
     const whole: i64 = if (unit == .year) @intFromFloat(diff[0]) else @intFromFloat(diff[1]);
     const lo_date = if (unit == .year)
-        isoDateAdd(rel.y, rel.m, rel.d, whole, 0, 0, 0)
+        relAddCalendarDate(rel, whole, 0, 0, 0)
     else
-        isoDateAdd(rel.y, rel.m, rel.d, 0, whole, 0, 0);
+        relAddCalendarDate(rel, 0, whole, 0, 0);
     const sign: i64 = if (ep.end >= ep.start) 1 else -1;
     const hi_date = if (unit == .year)
-        isoDateAdd(rel.y, rel.m, rel.d, whole + sign, 0, 0, 0)
+        relAddCalendarDate(rel, whole + sign, 0, 0, 0)
     else
-        isoDateAdd(rel.y, rel.m, rel.d, 0, whole + sign, 0, 0);
+        relAddCalendarDate(rel, 0, whole + sign, 0, 0);
     try checkIsoDate(self, @floatFromInt(lo_date.y), @floatFromInt(lo_date.m), @floatFromInt(lo_date.d));
     try checkIsoDate(self, @floatFromInt(hi_date.y), @floatFromInt(hi_date.m), @floatFromInt(hi_date.d));
     const lo_ns = relEpochForDate(rel, lo_date.y, lo_date.m, lo_date.d, rel.time_ns);
@@ -48264,7 +48296,7 @@ fn roundDurationRel(self: *Interpreter, dur: [10]f64, rel: RelTo, opts: RoundOpt
             time_ns -= DAY_NS;
         }
         const ed = tCivilFromDays(@intCast(rounded_end_days));
-        const diff = differenceISODate(rel.y, rel.m, rel.d, ed.y, ed.m, ed.d, largest);
+        const diff = relDiffCalendarDate(rel, ed.y, ed.m, ed.d, largest);
         var out: [10]f64 = .{ diff[0], diff[1], diff[2], diff[3], 0, 0, 0, 0, 0, 0 };
         if (rel.zoned and @backingInt(smallest) > @backingInt(TUnit.day) and opts.increment != 1)
             time_ns = roundNs(time_ns, smallest, opts.increment, opts.mode);
@@ -48703,8 +48735,12 @@ fn temporalDurationTotalFn(ctx: *anyopaque, this: Value, args: []const Value) va
     const a0 = if (args.len > 0) args[0] else Value.undef();
     if (!a0.isString() and !(a0.isObject() and !a0.asObj().is_symbol and !a0.asObj().is_bigint))
         return self.throwError("TypeError", "Temporal.Duration.prototype.total requires a string or options object");
-    const rel = try resolveRelativeTo(self, a0);
-    const unit = (try readUnitOption(self, a0, "unit")) orelse return self.throwError("RangeError", "Temporal.Duration.prototype.total requires a unit");
+    var a0_root: OperandFrame(1) = .{};
+    a0_root.enter(self);
+    defer a0_root.leave(self);
+    a0_root.slot(0).* = a0;
+    const rel = try resolveRelativeTo(self, a0_root.slot(0).*);
+    const unit = (try readUnitOption(self, a0_root.slot(0).*, "unit")) orelse return self.throwError("RangeError", "Temporal.Duration.prototype.total requires a unit");
     if (durIsBlank(dur)) {
         if (unit == .day) if (rel) |anchor| {
             if ((anchor.zoned or anchor.has_time_zone) and (anchor.epoch_ns < -max_temporal_instant_ns or anchor.epoch_ns > max_temporal_instant_ns - DAY_NS))
@@ -48758,14 +48794,19 @@ fn temporalDurationRoundFn(ctx: *anyopaque, this: Value, args: []const Value) va
 fn temporalDurationCompareFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = if (args.len > 1) args[1] else Value.undef();
+    roots.slot(1).* = if (args.len > 2) args[2] else Value.undef();
     const a = try durationFromArg(self, if (args.len > 0) args[0] else Value.undef());
-    const b = try durationFromArg(self, if (args.len > 1) args[1] else Value.undef());
-    const options = if (args.len > 2) args[2] else Value.undef();
+    const b = try durationFromArg(self, roots.slot(0).*);
+    const options = roots.slot(1).*;
     if (!options.isUndefined() and (!options.isObject() or options.asObj().is_symbol or options.asObj().is_bigint))
         return self.throwError("TypeError", "options must be an object or undefined");
     // With a relativeTo anchor, compare the two durations' absolute endpoints
     // (handles calendar units of differing real length).
-    if (try resolveRelativeTo(self, options)) |rel| {
+    if (try resolveRelativeTo(self, roots.slot(1).*)) |rel| {
         if (!durHasDateUnits(a) and !durHasDateUnits(b)) {
             const na = durationTimeNs(a);
             const nb = durationTimeNs(b);
@@ -48786,8 +48827,12 @@ fn temporalDurationCompareFn(ctx: *anyopaque, this: Value, args: []const Value) 
 fn temporalDurationToStringFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().temporalData() == null or this.asObj().temporalData().?.kind != .duration) return self.throwError("TypeError", "non-Duration");
+    var this_root: OperandFrame(1) = .{};
+    this_root.enter(self);
+    defer this_root.leave(self);
+    this_root.slot(0).* = this;
     const precision = try readTemporalStringPrecision(self, if (args.len > 0) args[0] else Value.undef(), .second);
-    const d = try durationApplyStringPrecision(self, this.asObj().temporalData().?.dur, precision);
+    const d = try durationApplyStringPrecision(self, this_root.slot(0).*.asObj().temporalData().?.dur, precision);
     // Compute sign from the rounded duration `d`, not the unrounded receiver, so
     // a negative duration that rounds to zero serializes as "PT0S" (never "-PT0S").
     var sign: i8 = 0;
@@ -48860,11 +48905,15 @@ fn temporalDurationFromFn(ctx: *anyopaque, this: Value, args: []const Value) val
         return Value.obj(o);
     }
     if (a0.isObject() and !a0.asObj().is_symbol and !a0.asObj().is_bigint) {
+        var a0_root: OperandFrame(1) = .{};
+        a0_root.enter(self);
+        defer a0_root.leave(self);
+        a0_root.slot(0).* = a0;
         var dur: [10]f64 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
         var any = false;
         var any_sign: f64 = 0;
         for (dur_read_fields) |field| {
-            const pv = try self.getProperty(a0, field.name);
+            const pv = try self.getProperty(a0_root.slot(0).*, field.name);
             if (pv.isUndefined()) continue;
             any = true;
             const n = try temporalIntegralArg(self, pv, "Duration component must be an integer");
@@ -49551,11 +49600,12 @@ fn calDayOfYear(cal: []const u8, year: i64, month: u8, day: u8) i64 {
 
 fn chineseLikeLeapYear(year: i64) bool {
     const leap_years = [_]i64{
-        1938, 1941, 1944, 1947, 1952, 1955, 1957, 1960, 1963, 1966,
-        1968, 1971, 1974, 1976, 1979, 1982, 1984, 1987, 1990, 1993,
-        1995, 1998, 2001, 2004, 2006, 2009, 2012, 2014, 2017, 2020,
-        2023, 2025, 2028, 2031, 2033, 2036, 2039, 2042, 2044, 2047,
-        2050, 2099,
+        1900, 1903, 1906, 1909, 1911, 1914, 1917, 1919, 1922, 1925,
+        1928, 1930, 1933, 1936, 1938, 1941, 1944, 1947, 1949, 1952,
+        1955, 1957, 1960, 1963, 1966, 1968, 1971, 1974, 1976, 1979,
+        1982, 1984, 1987, 1990, 1993, 1995, 1998, 2001, 2004, 2006,
+        2009, 2012, 2014, 2017, 2020, 2023, 2025, 2028, 2031, 2033,
+        2036, 2039, 2042, 2044, 2047, 2050, 2099,
     };
     return intIn(i64, year, &leap_years);
 }
@@ -49565,25 +49615,28 @@ fn chineseLikeSupportedYear(cal: []const u8, year: i64) bool {
     return year >= 1900 and year <= max_year;
 }
 
+/// Complete 1900..1969 Chinese Lunar New Year table (`{iso_month, iso_day}`),
+/// covering every year before the 1970..2100 cumulative-days range so no year
+/// in 1900..1969 falls back to Gregorian coordinates.
+const chinese_new_year_1900_1969 = [70][2]u8{
+    .{ 1, 31 }, .{ 2, 19 }, .{ 2, 8 },  .{ 1, 29 }, .{ 2, 16 }, .{ 2, 4 },  .{ 1, 25 }, .{ 2, 13 }, .{ 2, 2 },  .{ 1, 22 },
+    .{ 2, 10 }, .{ 1, 30 }, .{ 2, 18 }, .{ 2, 6 },  .{ 1, 26 }, .{ 2, 14 }, .{ 2, 3 },  .{ 1, 23 }, .{ 2, 11 }, .{ 2, 1 },
+    .{ 2, 20 }, .{ 2, 8 },  .{ 1, 28 }, .{ 2, 16 }, .{ 2, 5 },  .{ 1, 24 }, .{ 2, 13 }, .{ 2, 2 },  .{ 1, 23 }, .{ 2, 10 },
+    .{ 1, 30 }, .{ 2, 17 }, .{ 2, 6 },  .{ 1, 26 }, .{ 2, 14 }, .{ 2, 4 },  .{ 1, 24 }, .{ 2, 11 }, .{ 1, 31 }, .{ 2, 19 },
+    .{ 2, 8 },  .{ 1, 27 }, .{ 2, 15 }, .{ 2, 5 },  .{ 1, 25 }, .{ 2, 13 }, .{ 2, 2 },  .{ 1, 22 }, .{ 2, 10 }, .{ 1, 29 },
+    .{ 2, 17 }, .{ 2, 6 },  .{ 1, 27 }, .{ 2, 14 }, .{ 2, 4 },  .{ 1, 24 }, .{ 2, 12 }, .{ 1, 31 }, .{ 2, 18 }, .{ 2, 8 },
+    .{ 1, 28 }, .{ 2, 15 }, .{ 2, 5 },  .{ 1, 25 }, .{ 2, 13 }, .{ 2, 2 },  .{ 1, 21 }, .{ 2, 9 },  .{ 1, 30 }, .{ 2, 17 },
+};
+
 fn chineseLikeYearStartEpochDay(cal: []const u8, year: i64) ?i64 {
     if (!chineseLikeSupportedYear(cal, year)) return null;
-    if (year == 1900) return tDaysFromCivil(1900, 1, 31);
-    if (year == 1947) return tDaysFromCivil(1947, 1, 22);
-    if (year == 1955) return tDaysFromCivil(1955, 1, 24);
-    if (year == 1952) return tDaysFromCivil(1952, 1, 27);
-    if (year == 1953) return tDaysFromCivil(1953, 2, 14);
-    if (year == 1956) return tDaysFromCivil(1956, 2, 12);
-    if (year == 1957) return tDaysFromCivil(1957, 1, 31);
-    if (year == 1958) return tDaysFromCivil(1958, 2, if (std.mem.eql(u8, cal, "dangi")) 19 else 18);
-    if (year == 1960) return tDaysFromCivil(1960, 1, 28);
-    if (year == 1961) return tDaysFromCivil(1961, 2, 15);
-    if (year == 1963) return tDaysFromCivil(1963, 1, 25);
-    if (year == 1964) return tDaysFromCivil(1964, 2, 13);
-    if (year == 1966) return tDaysFromCivil(1966, 1, if (std.mem.eql(u8, cal, "dangi")) 22 else 21);
-    if (year == 1967) return tDaysFromCivil(1967, 2, 9);
-    if (year == 1968) return tDaysFromCivil(1968, 1, 30);
-    if (year == 1969) return tDaysFromCivil(1969, 2, 17);
-    if (year < 1970) return null;
+    if (year < 1970) {
+        const md = chinese_new_year_1900_1969[@intCast(year - 1900)];
+        var day = tDaysFromCivil(year, md[0], md[1]);
+        if (std.mem.eql(u8, cal, "dangi") and (year == 1916 or year == 1944 or year == 1958 or year == 1966))
+            day += 1;
+        return day;
+    }
 
     var epoch_day = tDaysFromCivil(2022, 2, 1);
     if (year >= 2022) {
@@ -49750,21 +49803,25 @@ fn chineseLikeFromEpochDay(cal: []const u8, epoch_day: i64) Civil {
 
     var month: u8 = 1;
     var day_of_year = epoch_day - (chineseLikeYearStartEpochDay(cal, year) orelse return tCivilFromDays(epoch_day));
+    if (day_of_year < 0) return tCivilFromDays(epoch_day);
+    const max_months = calMonthsInYear(cal, year);
     var known_month: u8 = 1;
-    while (known_month <= calMonthsInYear(cal, year)) : (known_month += 1) {
+    while (known_month <= max_months) : (known_month += 1) {
         if (chineseLikeKnownMonthStartEpochDay(cal, year, known_month)) |start| {
             const dim = calDaysInMonth(cal, year, known_month);
             if (epoch_day >= start and epoch_day < start + dim)
                 return .{ .y = year, .m = known_month, .d = @intCast(epoch_day - start + 1) };
         }
     }
-    while (true) {
+    while (month < max_months) {
         const dim = calDaysInMonth(cal, year, month);
         if (dim == 0 or day_of_year < dim) break;
         day_of_year -= dim;
         month += 1;
     }
-    return .{ .y = year, .m = month, .d = @intCast(day_of_year + 1) };
+    const max_day: i64 = calDaysInMonth(cal, year, month);
+    const clamped_day: u8 = @intCast(@max(@as(i64, 1), @min(max_day, day_of_year + 1)));
+    return .{ .y = year, .m = month, .d = clamped_day };
 }
 
 fn umalquraLeapYear(year: i64) bool {
@@ -50140,20 +50197,25 @@ fn bagIsoYear(self: *Interpreter, bag: Value, cal: []const u8) EvalError!?i64 {
     // Only calendars with an era model (the solar-Gregorian family) read era
     // fields; for iso8601 (and ids that collapse to it) era/eraYear are ignored,
     // exactly as the spec's iso8601 field list omits them.
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = bag;
     const has_era = calEraOf(cal, 0, 1, 1).era != null;
-    const ev = if (has_era) try self.getProperty(bag, "era") else Value.undef();
-    const eyv = if (has_era) try self.getProperty(bag, "eraYear") else Value.undef();
+    const ev = if (has_era) try self.getProperty(roots.slot(0).*, "era") else Value.undef();
+    roots.slot(1).* = ev;
+    const eyv = if (has_era) try self.getProperty(roots.slot(0).*, "eraYear") else Value.undef();
     var from_era: ?i64 = null;
-    if (!ev.isUndefined() or !eyv.isUndefined()) {
-        if (ev.isUndefined() or eyv.isUndefined())
+    if (!roots.slot(1).*.isUndefined() or !eyv.isUndefined()) {
+        if (roots.slot(1).*.isUndefined() or eyv.isUndefined())
             return self.throwError("TypeError", "era and eraYear must be provided together");
-        if (!ev.isString()) return self.throwError("RangeError", "era must be a string");
+        if (!roots.slot(1).*.isString()) return self.throwError("RangeError", "era must be a string");
         const ey = try temporalIntArg(self, eyv, "eraYear");
         const ey_i = try temporalBoundedI64(self, ey, -1_000_000, 1_000_000, "eraYear out of range");
-        from_era = calIsoFromEra(cal, ev.asStr(), ey_i) orelse
+        from_era = calIsoFromEra(cal, roots.slot(1).*.asStr(), ey_i) orelse
             return self.throwError("RangeError", "invalid era for this calendar");
     }
-    const yv = try self.getProperty(bag, "year");
+    const yv = try self.getProperty(roots.slot(0).*, "year");
     if (!yv.isUndefined()) {
         const yy = try temporalIntArg(self, yv, "year");
         const yy_i = try temporalBoundedI64(self, yy, -1_000_000, 1_000_000, "year out of range");
@@ -51128,6 +51190,10 @@ fn parseDurationString(self: *Interpreter, s: []const u8) EvalError![10]f64 {
     if (i < s.len and (s[i] == '+' or s[i] == '-')) {
         if (s[i] == '-') sign = -1;
         i += 1;
+    } else if (std.mem.startsWith(u8, s[i..], "\xE2\x88\x92")) {
+        // RFC 9557 / ISO 8601 allows U+2212 MINUS SIGN as the negative sign.
+        sign = -1;
+        i += 3;
     }
     if (i >= s.len or (s[i] != 'P' and s[i] != 'p')) return self.throwError("RangeError", "invalid ISO 8601 duration");
     i += 1;
@@ -51410,12 +51476,20 @@ fn temporalPlainDateTimeToJSONFn(ctx: *anyopaque, this: Value, args: []const Val
 
 // ---- `with` (PlainDate / PlainTime / PlainDateTime) -----------------
 
+/// Clamp a finite integer `f64` from `temporalIntArg` to a safe `i64` range
+/// before `@intFromFloat` so huge finite inputs (e.g. `1e30`) never panic and
+/// still undergo `constrain`/`reject` regulation cleanly.
+fn temporalClampedI64(v: f64) i64 {
+    const limit: f64 = 1_000_000_000.0;
+    return @intFromFloat(@max(-limit, @min(limit, v)));
+}
+
 /// Read an integer override field from a `with`/`from` options bag, defaulting
 /// to `cur` when absent.
 fn withIntField(self: *Interpreter, bag: Value, name: []const u8, cur: i64) EvalError!i64 {
     const v = try self.getProperty(bag, name);
     if (v.isUndefined()) return cur;
-    return @intFromFloat(try temporalIntArg(self, v, name));
+    return temporalClampedI64(try temporalIntArg(self, v, name));
 }
 
 fn hasBagField(self: *Interpreter, bag: Value, name: []const u8) EvalError!bool {
@@ -51472,7 +51546,8 @@ fn hasZonedDateTimeWithField(self: *Interpreter, bag: Value) EvalError!bool {
 fn resolveZdtWithMonth(self: *Interpreter, cal: []const u8, year: i64, cur_year: i64, cur_month: u8, month: ?f64, month_code: ?MonthCodeInfo, constrain: bool) EvalError!u8 {
     if (month != null or month_code != null) {
         const raw = try resolvePlainDateBagMonth(self, cal, year, month, month_code, constrain);
-        return @intCast(@max(0, @min(255, @as(i64, @intFromFloat(raw)))));
+        const clamped = @max(0.0, @min(255.0, raw));
+        return @intFromFloat(clamped);
     }
     const info = calMonthCodeInfo(cal, cur_year, cur_month);
     const max_month = calMonthsInYear(cal, year);
@@ -51525,64 +51600,72 @@ const PlainDateWithFields = struct { y: ?i64, m: ?f64, mc: ?MonthCodeInfo, d: ?f
 const PlainDateTimeWithFields = struct { date: PlainDateWithFields, time: [6]f64, offset: ?i128 = null, any: bool };
 
 fn readPlainDateWithFields(self: *Interpreter, bag: Value, cal: []const u8) EvalError!PlainDateWithFields {
-    const dv = try self.getProperty(bag, "day");
+    var bag_root: OperandFrame(1) = .{};
+    bag_root.enter(self);
+    defer bag_root.leave(self);
+    bag_root.slot(0).* = bag;
+    const dv = try self.getProperty(bag_root.slot(0).*, "day");
     const d: ?f64 = if (dv.isUndefined()) null else try temporalIntArg(self, dv, "day");
-    const mv = try self.getProperty(bag, "month");
+    const mv = try self.getProperty(bag_root.slot(0).*, "month");
     const m: ?f64 = if (mv.isUndefined()) null else try temporalIntArg(self, mv, "month");
-    const mcv = try self.getProperty(bag, "monthCode");
+    const mcv = try self.getProperty(bag_root.slot(0).*, "monthCode");
     const mc: ?MonthCodeInfo = if (mcv.isUndefined()) null else try readMonthCodeInfo(self, mcv);
-    const y = try bagCalendarYear(self, bag, cal);
+    const y = try bagCalendarYear(self, bag_root.slot(0).*, cal);
     return .{ .y = y, .m = m, .mc = mc, .d = d, .any = d != null or m != null or mc != null or y != null };
 }
 
 fn readPlainDateTimeWithFields(self: *Interpreter, bag: Value, cal: []const u8, time_defaults: [6]f64, read_offset: bool) EvalError!PlainDateTimeWithFields {
-    const dv = try self.getProperty(bag, "day");
+    var bag_root: OperandFrame(1) = .{};
+    bag_root.enter(self);
+    defer bag_root.leave(self);
+    bag_root.slot(0).* = bag;
+    const dv = try self.getProperty(bag_root.slot(0).*, "day");
     const d: ?f64 = if (dv.isUndefined()) null else try temporalIntArg(self, dv, "day");
 
     var time_raw = time_defaults;
     var time_any = false;
-    const hv = try self.getProperty(bag, "hour");
+    const hv = try self.getProperty(bag_root.slot(0).*, "hour");
     if (!hv.isUndefined()) {
         time_raw[0] = try temporalIntArg(self, hv, "hour");
         time_any = true;
     }
-    const usv = try self.getProperty(bag, "microsecond");
+    const usv = try self.getProperty(bag_root.slot(0).*, "microsecond");
     if (!usv.isUndefined()) {
         time_raw[4] = try temporalIntArg(self, usv, "microsecond");
         time_any = true;
     }
-    const msv = try self.getProperty(bag, "millisecond");
+    const msv = try self.getProperty(bag_root.slot(0).*, "millisecond");
     if (!msv.isUndefined()) {
         time_raw[3] = try temporalIntArg(self, msv, "millisecond");
         time_any = true;
     }
-    const minv = try self.getProperty(bag, "minute");
+    const minv = try self.getProperty(bag_root.slot(0).*, "minute");
     if (!minv.isUndefined()) {
         time_raw[1] = try temporalIntArg(self, minv, "minute");
         time_any = true;
     }
 
-    const mv = try self.getProperty(bag, "month");
+    const mv = try self.getProperty(bag_root.slot(0).*, "month");
     const m: ?f64 = if (mv.isUndefined()) null else try temporalIntArg(self, mv, "month");
-    const mcv = try self.getProperty(bag, "monthCode");
+    const mcv = try self.getProperty(bag_root.slot(0).*, "monthCode");
     const mc: ?MonthCodeInfo = if (mcv.isUndefined()) null else try readMonthCodeInfo(self, mcv);
 
-    const nsv = try self.getProperty(bag, "nanosecond");
+    const nsv = try self.getProperty(bag_root.slot(0).*, "nanosecond");
     if (!nsv.isUndefined()) {
         time_raw[5] = try temporalIntArg(self, nsv, "nanosecond");
         time_any = true;
     }
     const offset_field: ?i128 = if (read_offset) blk: {
-        const offset_v = try self.getProperty(bag, "offset");
+        const offset_v = try self.getProperty(bag_root.slot(0).*, "offset");
         break :blk if (offset_v.isUndefined()) null else try validateRelativeOffset(self, offset_v);
     } else null;
-    const sv = try self.getProperty(bag, "second");
+    const sv = try self.getProperty(bag_root.slot(0).*, "second");
     if (!sv.isUndefined()) {
         time_raw[2] = try temporalIntArg(self, sv, "second");
         time_any = true;
     }
 
-    const y = try bagCalendarYear(self, bag, cal);
+    const y = try bagCalendarYear(self, bag_root.slot(0).*, cal);
     const date_any = d != null or m != null or mc != null or y != null;
     return .{ .date = .{ .y = y, .m = m, .mc = mc, .d = d, .any = date_any }, .time = time_raw, .offset = offset_field, .any = date_any or time_any };
 }
@@ -51606,41 +51689,54 @@ fn resolvePlainDateWithMonth(self: *Interpreter, cal: []const u8, fields: PlainD
 fn temporalPlainDateWithFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_date)) return self.throwError("TypeError", "non-PlainDate");
-    const t = this.asObj().temporalData().?;
-    const bag = if (args.len > 0) args[0] else Value.undef();
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+    roots.slot(2).* = if (args.len > 1) args[1] else Value.undef();
+    const bag = roots.slot(1).*;
     if (!isObjectLike(bag)) return self.throwError("TypeError", "Temporal.PlainDate.prototype.with: argument must be a PlainDate-like object");
-    try rejectObjectWithCalendarOrTimeZone(self, bag);
-    const fields = try readPlainDateWithFields(self, bag, t.calendar);
+    try rejectObjectWithCalendarOrTimeZone(self, roots.slot(1).*);
+    const cal = roots.slot(0).*.asObj().temporalData().?.calendar;
+    const fields = try readPlainDateWithFields(self, roots.slot(1).*, cal);
     if (!fields.any) return self.throwError("TypeError", "Temporal.PlainDate.prototype.with: no supported fields");
-    const options = if (args.len > 1) args[1] else Value.undef();
-    const y = fields.y orelse t.year;
-    const d: f64 = fields.d orelse @floatFromInt(t.day);
-    const object_options_reject = try readOverflowRejectIfOptionsObject(self, options);
-    const constrained_m = try resolvePlainDateWithMonth(self, t.calendar, fields, y, t.year, t.month, true);
-    const constrained = try regulateCalendarDate(self, t.calendar, @floatFromInt(y), @floatFromInt(@as(i64, constrained_m)), d, true);
-    const reject = object_options_reject orelse try readOverflowReject(self, options);
+    const t0 = roots.slot(0).*.asObj().temporalData().?;
+    const y = fields.y orelse t0.year;
+    const d: f64 = fields.d orelse @floatFromInt(t0.day);
+    const object_options_reject = try readOverflowRejectIfOptionsObject(self, roots.slot(2).*);
+    const t1 = roots.slot(0).*.asObj().temporalData().?;
+    const constrained_m = try resolvePlainDateWithMonth(self, t1.calendar, fields, y, t1.year, t1.month, true);
+    const constrained = try regulateCalendarDate(self, t1.calendar, @floatFromInt(y), @floatFromInt(@as(i64, constrained_m)), d, true);
+    const reject = object_options_reject orelse try readOverflowReject(self, roots.slot(2).*);
+    const t = roots.slot(0).*.asObj().temporalData().?;
     const r = if (reject) blk: {
         const reject_m = try resolvePlainDateWithMonth(self, t.calendar, fields, y, t.year, t.month, false);
         break :blk try regulateCalendarDate(self, t.calendar, @floatFromInt(y), @floatFromInt(@as(i64, reject_m)), d, false);
     } else constrained;
+    const cal_out = t.calendar;
     const o = try makeTemporal(self, .plain_date, "\x00T.PlainDate");
     o.temporalData().?.year = @intCast(r.y);
     o.temporalData().?.month = r.m;
     o.temporalData().?.day = r.d;
-    o.temporalData().?.calendar = t.calendar; // with() preserves the calendar
+    o.temporalData().?.calendar = cal_out; // with() preserves the calendar
     return Value.obj(o);
 }
 
 fn temporalPlainTimeWithFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_time)) return self.throwError("TypeError", "non-PlainTime");
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = if (args.len > 0) args[0] else Value.undef();
+    roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
     const t = this.asObj().temporalData().?;
-    const bag = if (args.len > 0) args[0] else Value.undef();
-    if (!isObjectLike(bag) or isAnyTemporal(bag)) return self.throwError("TypeError", "Temporal.PlainTime.prototype.with: argument must be a PlainTime-like object");
-    try rejectPlainTimeLikeInvalidFields(self, bag);
     const cur = [_]f64{ @floatFromInt(t.hour), @floatFromInt(t.minute), @floatFromInt(t.second), @floatFromInt(t.millisecond), @floatFromInt(t.microsecond), @floatFromInt(t.nanosecond) };
-    const raw = try readPlainTimeRawFields(self, bag, cur, true);
-    const reject = try readOverflowReject(self, if (args.len > 1) args[1] else Value.undef());
+    if (!isObjectLike(roots.slot(0).*) or isAnyTemporal(roots.slot(0).*)) return self.throwError("TypeError", "Temporal.PlainTime.prototype.with: argument must be a PlainTime-like object");
+    try rejectPlainTimeLikeInvalidFields(self, roots.slot(0).*);
+    const raw = try readPlainTimeRawFields(self, roots.slot(0).*, cur, true);
+    const reject = try readOverflowReject(self, roots.slot(1).*);
     const o = try makeTemporal(self, .plain_time, "\x00T.PlainTime");
     o.temporalData().?.* = try regulatePlainTimeRawFields(self, raw, reject);
     o.temporalData().?.kind = .plain_time;
@@ -51650,30 +51746,38 @@ fn temporalPlainTimeWithFn(ctx: *anyopaque, this: Value, args: []const Value) va
 fn temporalPlainDateTimeWithFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_date_time)) return self.throwError("TypeError", "non-PlainDateTime");
-    const t = this.asObj().temporalData().?;
-    const bag = if (args.len > 0) args[0] else Value.undef();
-    if (!isObjectLike(bag)) return self.throwError("TypeError", "Temporal.PlainDateTime.prototype.with: argument must be a PlainDateTime-like object");
-    try rejectObjectWithCalendarOrTimeZone(self, bag);
-    const cur_time = [_]f64{ @floatFromInt(t.hour), @floatFromInt(t.minute), @floatFromInt(t.second), @floatFromInt(t.millisecond), @floatFromInt(t.microsecond), @floatFromInt(t.nanosecond) };
-    const fields = try readPlainDateTimeWithFields(self, bag, t.calendar, cur_time, false);
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+    roots.slot(2).* = if (args.len > 1) args[1] else Value.undef();
+    const t0 = roots.slot(0).*.asObj().temporalData().?;
+    const cur_time = [_]f64{ @floatFromInt(t0.hour), @floatFromInt(t0.minute), @floatFromInt(t0.second), @floatFromInt(t0.millisecond), @floatFromInt(t0.microsecond), @floatFromInt(t0.nanosecond) };
+    if (!isObjectLike(roots.slot(1).*)) return self.throwError("TypeError", "Temporal.PlainDateTime.prototype.with: argument must be a PlainDateTime-like object");
+    try rejectObjectWithCalendarOrTimeZone(self, roots.slot(1).*);
+    const fields = try readPlainDateTimeWithFields(self, roots.slot(1).*, roots.slot(0).*.asObj().temporalData().?.calendar, cur_time, false);
     if (!fields.any) return self.throwError("TypeError", "Temporal.PlainDateTime.prototype.with: no supported fields");
-    const options = if (args.len > 1) args[1] else Value.undef();
-    const y = fields.date.y orelse t.year;
-    const object_options_reject = try readOverflowRejectIfOptionsObject(self, options);
-    const constrained_m = try resolvePlainDateWithMonth(self, t.calendar, fields.date, y, t.year, t.month, true);
-    const d: f64 = fields.date.d orelse @floatFromInt(t.day);
-    const constrained = try regulateCalendarDate(self, t.calendar, @floatFromInt(y), @floatFromInt(@as(i64, constrained_m)), d, true);
-    const reject = object_options_reject orelse try readOverflowReject(self, options);
+    const t1 = roots.slot(0).*.asObj().temporalData().?;
+    const y = fields.date.y orelse t1.year;
+    const object_options_reject = try readOverflowRejectIfOptionsObject(self, roots.slot(2).*);
+    const t2 = roots.slot(0).*.asObj().temporalData().?;
+    const constrained_m = try resolvePlainDateWithMonth(self, t2.calendar, fields.date, y, t2.year, t2.month, true);
+    const d: f64 = fields.date.d orelse @floatFromInt(t2.day);
+    const constrained = try regulateCalendarDate(self, t2.calendar, @floatFromInt(y), @floatFromInt(@as(i64, constrained_m)), d, true);
+    const reject = object_options_reject orelse try readOverflowReject(self, roots.slot(2).*);
+    const t = roots.slot(0).*.asObj().temporalData().?;
     const r = if (reject) blk: {
         const reject_m = try resolvePlainDateWithMonth(self, t.calendar, fields.date, y, t.year, t.month, false);
         break :blk try regulateCalendarDate(self, t.calendar, @floatFromInt(y), @floatFromInt(@as(i64, reject_m)), d, false);
     } else constrained;
+    const cal_out = t.calendar;
     const tm = try regulatePlainTimeRawFields(self, fields.time, reject);
     const o = try makeTemporal(self, .plain_date_time, "\x00T.PlainDateTime");
     o.temporalData().?.year = @intCast(r.y);
     o.temporalData().?.month = r.m;
     o.temporalData().?.day = r.d;
-    o.temporalData().?.calendar = t.calendar; // with() preserves the calendar
+    o.temporalData().?.calendar = cal_out; // with() preserves the calendar
     o.temporalData().?.hour = tm.hour;
     o.temporalData().?.minute = tm.minute;
     o.temporalData().?.second = tm.second;
@@ -51733,8 +51837,12 @@ fn temporalYearMonthGetter(comptime f: YearMonthField) value.NativeFn {
 fn temporalYearMonthToStringFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_year_month)) return self.throwError("TypeError", "non-PlainYearMonth");
+    var this_root: OperandFrame(1) = .{};
+    this_root.enter(self);
+    defer this_root.leave(self);
+    this_root.slot(0).* = this;
     const cal = try readCalendarName(self, if (args.len > 0) args[0] else Value.undef());
-    const t = this.asObj().temporalData().?;
+    const t = this_root.slot(0).*.asObj().temporalData().?;
     const iso = calendarDateToIso(t.calendar, t.year, t.month, t.day);
     const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
@@ -51787,12 +51895,16 @@ const RawYM = struct {
 };
 
 fn readYearMonthBagRaw(self: *Interpreter, v: Value) EvalError!RawYM {
-    const bag_cal = try readCalendarField(self, v);
-    const mv = try self.getProperty(v, "month");
-    const maybe_m: ?i64 = if (!mv.isUndefined()) @intFromFloat(try temporalIntArg(self, mv, "month")) else null;
-    const mcv = try self.getProperty(v, "monthCode");
+    var v_root: OperandFrame(1) = .{};
+    v_root.enter(self);
+    defer v_root.leave(self);
+    v_root.slot(0).* = v;
+    const bag_cal = try readCalendarField(self, v_root.slot(0).*);
+    const mv = try self.getProperty(v_root.slot(0).*, "month");
+    const maybe_m: ?i64 = if (!mv.isUndefined()) temporalClampedI64(try temporalIntArg(self, mv, "month")) else null;
+    const mcv = try self.getProperty(v_root.slot(0).*, "monthCode");
     const mc = if (!mcv.isUndefined()) try readMonthCodeInfo(self, mcv) else null;
-    const cal_year = try bagCalendarYear(self, v, bag_cal);
+    const cal_year = try bagCalendarYear(self, v_root.slot(0).*, bag_cal);
     return .{ .y = cal_year, .m = maybe_m, .month_code = mc, .cal = bag_cal };
 }
 
@@ -51923,44 +52035,54 @@ fn temporalYearMonthFromFn(ctx: *anyopaque, this: Value, args: []const Value) va
 fn temporalYearMonthWithFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_year_month)) return self.throwError("TypeError", "non-PlainYearMonth");
-    const t = this.asObj().temporalData().?;
-    const bag = if (args.len > 0) args[0] else Value.undef();
+    var roots: OperandFrame(4) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+    roots.slot(2).* = if (args.len > 1) args[1] else Value.undef();
+    const bag = roots.slot(1).*;
     if (!bag.isObject()) return self.throwError("TypeError", "Temporal.PlainYearMonth.prototype.with: argument must be an object");
     if (bag.asObj().temporalData() != null) return self.throwError("TypeError", "Temporal.PlainYearMonth.prototype.with: argument must be a partial object");
 
-    if (!(try self.getProperty(bag, "calendar")).isUndefined())
+    if (!(try self.getProperty(roots.slot(1).*, "calendar")).isUndefined())
         return self.throwError("TypeError", "calendar is not allowed in PlainYearMonth.with");
-    if (!(try self.getProperty(bag, "timeZone")).isUndefined())
+    if (!(try self.getProperty(roots.slot(1).*, "timeZone")).isUndefined())
         return self.throwError("TypeError", "timeZone is not allowed in PlainYearMonth.with");
 
-    const mv = try self.getProperty(bag, "month");
-    const maybe_month: ?i64 = if (!mv.isUndefined()) @intFromFloat(try temporalIntArg(self, mv, "month")) else null;
+    const mv = try self.getProperty(roots.slot(1).*, "month");
+    const maybe_month: ?i64 = if (!mv.isUndefined()) temporalClampedI64(try temporalIntArg(self, mv, "month")) else null;
     if (maybe_month) |raw_m| if (raw_m < 1) return self.throwError("RangeError", "month out of range");
 
-    const mcv = try self.getProperty(bag, "monthCode");
+    const mcv = try self.getProperty(roots.slot(1).*, "monthCode");
     const maybe_month_code: ?MonthCodeInfo = if (!mcv.isUndefined()) try readMonthCodeInfo(self, mcv) else null;
 
-    const yv = try self.getProperty(bag, "year");
-    const maybe_year: ?i64 = if (!yv.isUndefined()) @intFromFloat(try temporalIntArg(self, yv, "year")) else null;
+    const yv = try self.getProperty(roots.slot(1).*, "year");
+    const maybe_year: ?i64 = if (!yv.isUndefined()) try temporalBoundedI64(self, try temporalIntArg(self, yv, "year"), -1_000_000, 1_000_000, "year out of range") else null;
 
-    const has_era = calEraOf(t.calendar, 0, 1, 1).era != null;
-    const ev = if (has_era) try self.getProperty(bag, "era") else Value.undef();
-    const eyv = if (has_era) try self.getProperty(bag, "eraYear") else Value.undef();
+    const cal0 = roots.slot(0).*.asObj().temporalData().?.calendar;
+    const has_era = calEraOf(cal0, 0, 1, 1).era != null;
+    const ev = if (has_era) try self.getProperty(roots.slot(1).*, "era") else Value.undef();
+    roots.slot(3).* = ev;
+    const eyv = if (has_era) try self.getProperty(roots.slot(1).*, "eraYear") else Value.undef();
     var era_year: ?i64 = null;
-    if (maybe_year == null and (!ev.isUndefined() or !eyv.isUndefined())) {
-        if (ev.isUndefined() or eyv.isUndefined())
+    if (maybe_year == null and (!roots.slot(3).*.isUndefined() or !eyv.isUndefined())) {
+        if (roots.slot(3).*.isUndefined() or eyv.isUndefined())
             return self.throwError("TypeError", "era and eraYear must be provided together");
-        if (!ev.isString()) return self.throwError("RangeError", "era must be a string");
+        if (!roots.slot(3).*.isString()) return self.throwError("RangeError", "era must be a string");
         const ey = try temporalIntArg(self, eyv, "eraYear");
-        const iso_year = calIsoFromEra(t.calendar, ev.asStr(), @intFromFloat(ey)) orelse
+        const ey_i = try temporalBoundedI64(self, ey, -1_000_000, 1_000_000, "eraYear out of range");
+        const cal_cur = roots.slot(0).*.asObj().temporalData().?.calendar;
+        const iso_year = calIsoFromEra(cal_cur, roots.slot(3).*.asStr(), ey_i) orelse
             return self.throwError("RangeError", "invalid era for this calendar");
-        era_year = calDisplayYear(t.calendar, iso_year);
+        era_year = calDisplayYear(cal_cur, iso_year);
     }
 
     if (maybe_month == null and maybe_month_code == null and maybe_year == null and era_year == null)
         return self.throwError("TypeError", "PlainYearMonth.with requires a year, month, or monthCode");
 
-    const reject = try readOverflowReject(self, if (args.len > 1) args[1] else Value.undef());
+    const reject = try readOverflowReject(self, roots.slot(2).*);
+    const t = roots.slot(0).*.asObj().temporalData().?;
     const y = maybe_year orelse era_year orelse t.year;
     const max_month = calMonthsInYear(t.calendar, y);
 
@@ -52000,8 +52122,12 @@ fn temporalYearMonthWithFn(ctx: *anyopaque, this: Value, args: []const Value) va
 fn temporalYearMonthEqualsFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_year_month)) return self.throwError("TypeError", "non-PlainYearMonth");
-    const t = this.asObj().temporalData().?;
+    var this_root: OperandFrame(1) = .{};
+    this_root.enter(self);
+    defer this_root.leave(self);
+    this_root.slot(0).* = this;
     const b = try toYearMonthFields(self, if (args.len > 0) args[0] else Value.undef(), true);
+    const t = this_root.slot(0).*.asObj().temporalData().?;
     return Value.boolVal(t.year == b.y and t.month == b.m and t.day == b.d and temporalCalendarIdsEqual(t.calendar, b.cal));
 }
 
@@ -52040,9 +52166,14 @@ fn temporalYearMonthAddFn(comptime sign: f64) value.NativeFn {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             if (!tIsTemporal(this, .plain_year_month)) return self.throwError("TypeError", "non-PlainYearMonth");
-            const t = this.asObj().temporalData().?;
+            var roots: OperandFrame(2) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = this;
+            roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
             const dur = try durationFromArg(self, if (args.len > 0) args[0] else Value.undef());
-            const reject = try readOverflowReject(self, if (args.len > 1) args[1] else Value.undef());
+            const reject = try readOverflowReject(self, roots.slot(1).*);
+            const t = roots.slot(0).*.asObj().temporalData().?;
             if (!durInRange(dur)) return self.throwError("RangeError", "duration out of range");
             if (dur[2] != 0 or dur[3] != 0 or dur[4] != 0 or dur[5] != 0 or dur[6] != 0 or dur[7] != 0 or dur[8] != 0 or dur[9] != 0)
                 return self.throwError("RangeError", "PlainYearMonth arithmetic only accepts years and months");
@@ -52072,13 +52203,18 @@ fn temporalYearMonthUntilFn(comptime sign: f64) value.NativeFn {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             if (!tIsTemporal(this, .plain_year_month)) return self.throwError("TypeError", "non-PlainYearMonth");
+            var roots: OperandFrame(2) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = this;
+            roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
             const other = try toYearMonthFields(self, if (args.len > 0) args[0] else Value.undef(), true);
-            const opts = try readRoundOpts(self, if (args.len > 1) args[1] else Value.undef(), .{ .largest = .year, .smallest = .month, .mode = .trunc, .increment = 1 }, false);
+            const opts = try readRoundOpts(self, roots.slot(1).*, .{ .largest = .year, .smallest = .month, .mode = .trunc, .increment = 1 }, false);
             // Only year/month units are valid for a PlainYearMonth difference.
             if (@backingInt(opts.largest) > @backingInt(TUnit.month)) return self.throwError("RangeError", "PlainYearMonth difference largestUnit must be year or month");
             if (@backingInt(opts.smallest) > @backingInt(TUnit.month)) return self.throwError("RangeError", "PlainYearMonth difference smallestUnit must be year or month");
             if (@backingInt(opts.largest) > @backingInt(opts.smallest)) return self.throwError("RangeError", "largestUnit cannot be smaller than smallestUnit");
-            const a = this.asObj().temporalData().?;
+            const a = roots.slot(0).*.asObj().temporalData().?;
             if (!temporalCalendarIdsEqual(a.calendar, other.cal))
                 return self.throwError("RangeError", "calendar mismatch");
             if (a.year == other.y and a.month == other.m and temporalCalendarIdsEqual(a.calendar, other.cal)) {
@@ -52146,7 +52282,10 @@ fn temporalYearMonthUntilFn(comptime sign: f64) value.NativeFn {
 fn temporalYearMonthToPlainDateFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_year_month)) return self.throwError("TypeError", "non-PlainYearMonth");
-    const t = this.asObj().temporalData().?;
+    var roots: OperandFrame(1) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
     const bag = if (args.len > 0) args[0] else Value.undef();
     if (!bag.isObject()) return self.throwError("TypeError", "Temporal.PlainYearMonth.prototype.toPlainDate: argument must be an object");
     const dv = try self.getProperty(bag, "day");
@@ -52154,15 +52293,19 @@ fn temporalYearMonthToPlainDateFn(ctx: *anyopaque, this: Value, args: []const Va
     const d = try temporalIntArg(self, dv, "day");
     if (d < 1)
         return self.throwError("RangeError", "day out of range");
+    const t = roots.slot(0).*.asObj().temporalData().?;
     const max_day: f64 = @floatFromInt(calDaysInMonth(t.calendar, t.year, t.month));
     const di: u8 = @intFromFloat(@min(d, max_day));
     const iso = calendarDateToIso(t.calendar, t.year, t.month, di);
     try checkIsoDate(self, @floatFromInt(iso.y), @floatFromInt(iso.m), @floatFromInt(iso.d));
+    const y_out = t.year;
+    const m_out = t.month;
+    const cal_out = t.calendar;
     const o = try makeTemporal(self, .plain_date, "\x00T.PlainDate");
-    o.temporalData().?.year = t.year;
-    o.temporalData().?.month = t.month;
+    o.temporalData().?.year = y_out;
+    o.temporalData().?.month = m_out;
     o.temporalData().?.day = di;
-    o.temporalData().?.calendar = t.calendar;
+    o.temporalData().?.calendar = cal_out;
     return Value.obj(o);
 }
 
@@ -52213,8 +52356,12 @@ fn temporalMonthDayGetter(comptime f: MonthDayField) value.NativeFn {
 fn temporalMonthDayToStringFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_month_day)) return self.throwError("TypeError", "non-PlainMonthDay");
+    var this_root: OperandFrame(1) = .{};
+    this_root.enter(self);
+    defer this_root.leave(self);
+    this_root.slot(0).* = this;
     const cal = try readCalendarName(self, if (args.len > 0) args[0] else Value.undef());
-    const t = this.asObj().temporalData().?;
+    const t = this_root.slot(0).*.asObj().temporalData().?;
     const out_alloc = gc_mod.temporaryAllocator(self.arena);
     return try Value.strOwned(out_alloc, try temporalMonthDayStringIn(out_alloc, t, cal));
 }
@@ -52446,17 +52593,21 @@ fn validateMonthDayRaw(self: *Interpreter, raw: RawMD, constrain: bool) EvalErro
 }
 
 fn readMonthDayBagRaw(self: *Interpreter, v: Value) EvalError!RawMD {
-    const cal = try readCalendarField(self, v);
-    const dv = try self.getProperty(v, "day");
+    var v_root: OperandFrame(1) = .{};
+    v_root.enter(self);
+    defer v_root.leave(self);
+    v_root.slot(0).* = v;
+    const cal = try readCalendarField(self, v_root.slot(0).*);
+    const dv = try self.getProperty(v_root.slot(0).*, "day");
     if (dv.isUndefined()) return self.throwError("TypeError", "PlainMonthDay fields require day");
-    const d: i64 = @intFromFloat(try temporalIntArg(self, dv, "day"));
-    const mv = try self.getProperty(v, "month");
-    const maybe_m: ?i64 = if (!mv.isUndefined()) @intFromFloat(try temporalIntArg(self, mv, "month")) else null;
-    const mcv = try self.getProperty(v, "monthCode");
+    const d: i64 = temporalClampedI64(try temporalIntArg(self, dv, "day"));
+    const mv = try self.getProperty(v_root.slot(0).*, "month");
+    const maybe_m: ?i64 = if (!mv.isUndefined()) temporalClampedI64(try temporalIntArg(self, mv, "month")) else null;
+    const mcv = try self.getProperty(v_root.slot(0).*, "monthCode");
     const mc = if (!mcv.isUndefined()) try readMonthCodeInfo(self, mcv) else null;
     if (maybe_m == null and mc == null)
         return self.throwError("TypeError", "PlainMonthDay fields require month or monthCode");
-    const maybe_year = try bagCalendarYear(self, v, cal);
+    const maybe_year = try bagCalendarYear(self, v_root.slot(0).*, cal);
     const has_year = maybe_year != null;
     if (maybe_year) |y| {
         if (!std.mem.eql(u8, cal, "iso8601")) {
@@ -52469,7 +52620,7 @@ fn readMonthDayBagRaw(self: *Interpreter, v: Value) EvalError!RawMD {
     const validation_year: i64 = if (maybe_year) |y| y else if (mc) |info| blk: {
         if (std.mem.eql(u8, cal, "iso8601")) break :blk 1972;
         if (monthDayReferenceIsoMaybe(cal, info, 0, d)) |ref| break :blk ref.cal_year;
-        var probe_day = d - 1;
+        var probe_day = @min(d - 1, @as(i64, 31));
         while (probe_day >= 1) : (probe_day -= 1) {
             if (monthDayReferenceIsoMaybe(cal, info, 0, probe_day)) |ref| break :blk ref.cal_year;
         }
@@ -52588,30 +52739,35 @@ fn temporalMonthDayFromFn(ctx: *anyopaque, this: Value, args: []const Value) val
 
 fn readMonthDayPartialRaw(self: *Interpreter, bag: Value, t: *const value.TemporalData) EvalError!RawMD {
     const base = calendarDateFromIso(t.calendar, t.year, t.month, t.day);
-    const dv = try self.getProperty(bag, "day");
+    const cal = t.calendar;
+    var bag_root: OperandFrame(1) = .{};
+    bag_root.enter(self);
+    defer bag_root.leave(self);
+    bag_root.slot(0).* = bag;
+    const dv = try self.getProperty(bag_root.slot(0).*, "day");
     const has_day = !dv.isUndefined();
-    const d: i64 = if (has_day) @intFromFloat(try temporalIntArg(self, dv, "day")) else base.d;
-    const mv = try self.getProperty(bag, "month");
-    const maybe_m: ?i64 = if (!mv.isUndefined()) @intFromFloat(try temporalIntArg(self, mv, "month")) else null;
-    const mcv = try self.getProperty(bag, "monthCode");
+    const d: i64 = if (has_day) temporalClampedI64(try temporalIntArg(self, dv, "day")) else base.d;
+    const mv = try self.getProperty(bag_root.slot(0).*, "month");
+    const maybe_m: ?i64 = if (!mv.isUndefined()) temporalClampedI64(try temporalIntArg(self, mv, "month")) else null;
+    const mcv = try self.getProperty(bag_root.slot(0).*, "monthCode");
     const mc = if (!mcv.isUndefined()) try readMonthCodeInfo(self, mcv) else null;
-    const yv = try self.getProperty(bag, "year");
+    const yv = try self.getProperty(bag_root.slot(0).*, "year");
     const has_year = !yv.isUndefined();
-    const ref_year: i64 = if (has_year) @intFromFloat(try temporalIntArg(self, yv, "year")) else base.y;
+    const ref_year: i64 = if (has_year) try temporalBoundedI64(self, try temporalIntArg(self, yv, "year"), -1_000_000, 1_000_000, "year out of range") else base.y;
     if (!has_day and maybe_m == null and mc == null and !has_year)
         return self.throwError("TypeError", "Temporal.PlainMonthDay.prototype.with requires a recognized field");
-    if (!std.mem.eql(u8, t.calendar, "iso8601") and !has_year and maybe_m != null and mc == null)
+    if (!std.mem.eql(u8, cal, "iso8601") and !has_year and maybe_m != null and mc == null)
         return self.throwError("TypeError", "non-ISO PlainMonthDay fields require monthCode or year");
     return .{
         .validation_year = ref_year,
         .m = maybe_m orelse if (mc) |info|
-            @as(i64, calMonthFromCodeMaybe(t.calendar, ref_year, info) orelse info.month)
+            @as(i64, calMonthFromCodeMaybe(cal, ref_year, info) orelse info.month)
         else
             base.m,
         .d = d,
         .month_code = mc,
         .month_provided = maybe_m != null,
-        .cal = t.calendar,
+        .cal = cal,
     };
 }
 
@@ -52628,46 +52784,61 @@ fn prevalidateMonthDayRaw(self: *Interpreter, raw: RawMD) EvalError!void {
 fn temporalMonthDayWithFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_month_day)) return self.throwError("TypeError", "non-PlainMonthDay");
-    const t = this.asObj().temporalData().?;
-    const bag = if (args.len > 0) args[0] else Value.undef();
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+    roots.slot(2).* = if (args.len > 1) args[1] else Value.undef();
+    const bag = roots.slot(1).*;
     if (!bag.isObject()) return self.throwError("TypeError", "Temporal.PlainMonthDay.prototype.with: argument must be an object");
     if (bag.asObj().temporalData() != null) return self.throwError("TypeError", "Temporal.PlainMonthDay.prototype.with requires a partial object");
-    if (!(try self.getProperty(bag, "calendar")).isUndefined()) return self.throwError("TypeError", "Temporal.PlainMonthDay.prototype.with does not accept calendar");
-    if (!(try self.getProperty(bag, "timeZone")).isUndefined()) return self.throwError("TypeError", "Temporal.PlainMonthDay.prototype.with does not accept timeZone");
-    const raw = try readMonthDayPartialRaw(self, bag, t);
-    const options = if (args.len > 1) args[1] else Value.undef();
+    if (!(try self.getProperty(roots.slot(1).*, "calendar")).isUndefined()) return self.throwError("TypeError", "Temporal.PlainMonthDay.prototype.with does not accept calendar");
+    if (!(try self.getProperty(roots.slot(1).*, "timeZone")).isUndefined()) return self.throwError("TypeError", "Temporal.PlainMonthDay.prototype.with does not accept timeZone");
+    const raw = try readMonthDayPartialRaw(self, roots.slot(1).*, roots.slot(0).*.asObj().temporalData().?);
+    const options = roots.slot(2).*;
     if (!options.isUndefined() and (!options.isObject() or options.asObj().is_symbol or options.asObj().is_bigint)) {
         try prevalidateMonthDayRaw(self, raw);
     }
-    const reject = try readOverflowReject(self, options);
+    const reject = try readOverflowReject(self, roots.slot(2).*);
     const f = try validateMonthDayRaw(self, raw, !reject);
-    return makeMonthDay(self, f.y, f.m, f.d, t.calendar);
+    return makeMonthDay(self, f.y, f.m, f.d, roots.slot(0).*.asObj().temporalData().?.calendar);
 }
 
 fn temporalMonthDayEqualsFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_month_day)) return self.throwError("TypeError", "non-PlainMonthDay");
-    const t = this.asObj().temporalData().?;
+    var this_root: OperandFrame(1) = .{};
+    this_root.enter(self);
+    defer this_root.leave(self);
+    this_root.slot(0).* = this;
     const b = try toMonthDayFields(self, if (args.len > 0) args[0] else Value.undef(), true);
+    const t = this_root.slot(0).*.asObj().temporalData().?;
     return Value.boolVal(t.year == b.y and t.month == b.m and t.day == b.d and temporalCalendarIdsEqual(t.calendar, b.cal));
 }
 
 fn temporalMonthDayToPlainDateFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_month_day)) return self.throwError("TypeError", "non-PlainMonthDay");
-    const t = this.asObj().temporalData().?;
+    var this_root: OperandFrame(1) = .{};
+    this_root.enter(self);
+    defer this_root.leave(self);
+    this_root.slot(0).* = this;
     const bag = if (args.len > 0) args[0] else Value.undef();
     if (!bag.isObject()) return self.throwError("TypeError", "Temporal.PlainMonthDay.prototype.toPlainDate: argument must be an object");
-    const y = (try bagCalendarYear(self, bag, t.calendar)) orelse return self.throwError("TypeError", "toPlainDate requires a year");
-    const dim = calDaysInMonth(t.calendar, y, t.month);
+    const y = (try bagCalendarYear(self, bag, this_root.slot(0).*.asObj().temporalData().?.calendar)) orelse return self.throwError("TypeError", "toPlainDate requires a year");
+    const t = this_root.slot(0).*.asObj().temporalData().?;
+    const m_out = t.month;
+    const cal_out = t.calendar;
+    const dim = calDaysInMonth(cal_out, y, m_out);
     const day: u8 = @intCast(@min(@as(i64, t.day), @as(i64, dim)));
-    const iso = calendarDateToIso(t.calendar, y, t.month, day);
+    const iso = calendarDateToIso(cal_out, y, m_out, day);
     try checkIsoDate(self, @floatFromInt(iso.y), @floatFromInt(iso.m), @floatFromInt(iso.d));
     const o = try makeTemporal(self, .plain_date, "\x00T.PlainDate");
     o.temporalData().?.year = @intCast(y);
-    o.temporalData().?.month = t.month;
+    o.temporalData().?.month = m_out;
     o.temporalData().?.day = day;
-    o.temporalData().?.calendar = t.calendar;
+    o.temporalData().?.calendar = cal_out;
     return Value.obj(o);
 }
 
@@ -53371,10 +53542,13 @@ fn toInstantArg(self: *Interpreter, v: Value) EvalError!i128 {
         v.asObj().temporalData().?.epoch_ns
     else if (v.isString())
         try parseInstantString(self, v.asStr())
-    else if (v.isObject() and !v.asObj().is_symbol and !v.asObj().is_bigint)
-        try parseInstantString(self, try self.toStringV(v))
-    else
-        return self.throwError("TypeError", "value is not an Instant");
+    else if (v.isObject() and !v.asObj().is_symbol and !v.asObj().is_bigint) blk: {
+        // TC39 ToTemporalInstant: ToPrimitive(item, string) must yield a String,
+        // otherwise throw TypeError (not RangeError).
+        const prim = try self.toPrimitive(v, .string);
+        if (!prim.isString()) return self.throwError("TypeError", "value is not an Instant");
+        break :blk try parseInstantString(self, prim.asStr());
+    } else return self.throwError("TypeError", "value is not an Instant");
     try checkInstantEpochNs(self, ns);
     return ns;
 }
@@ -53439,8 +53613,9 @@ fn temporalPlainTimeAddFn(comptime sign: f64) value.NativeFn {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             if (!tIsTemporal(this, .plain_time)) return self.throwError("TypeError", "non-PlainTime");
+            const base_ns = timeToNs(this.asObj().temporalData().?);
             const dur = try durationFromArg(self, if (args.len > 0) args[0] else Value.undef());
-            const total = timeToNs(this.asObj().temporalData().?) + @as(i128, @intFromFloat(sign)) * durationTimeNs(dur);
+            const total = base_ns + @as(i128, @intFromFloat(sign)) * durationTimeNs(dur);
             const o = try makeTemporal(self, .plain_time, "\x00T.PlainTime");
             nsToTime(o.temporalData().?, total);
             return Value.obj(o);
@@ -53453,12 +53628,17 @@ fn temporalPlainTimeUntilFn(comptime sign: f64) value.NativeFn {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             if (!tIsTemporal(this, .plain_time)) return self.throwError("TypeError", "non-PlainTime");
+            const base_ns = timeToNs(this.asObj().temporalData().?);
+            var opts_root: OperandFrame(1) = .{};
+            opts_root.enter(self);
+            defer opts_root.leave(self);
+            opts_root.slot(0).* = if (args.len > 1) args[1] else Value.undef();
             const other = try toPlainTimeData(self, if (args.len > 0) args[0] else Value.undef());
-            const opts = try readRoundOpts(self, if (args.len > 1) args[1] else Value.undef(), .{ .largest = .hour, .smallest = .nanosecond, .mode = .trunc, .increment = 1 }, false);
+            const opts = try readRoundOpts(self, opts_root.slot(0).*, .{ .largest = .hour, .smallest = .nanosecond, .mode = .trunc, .increment = 1 }, false);
             if (@backingInt(opts.largest) < @backingInt(TUnit.hour)) return self.throwError("RangeError", "PlainTime difference largestUnit must be hour or smaller");
             if (@backingInt(opts.smallest) < @backingInt(TUnit.hour)) return self.throwError("RangeError", "PlainTime difference smallestUnit must be hour or smaller");
             try validateDurationRoundingIncrement(self, opts.smallest, opts.increment);
-            var diff = @as(i128, @intFromFloat(sign)) * (timeToNs(&other) - timeToNs(this.asObj().temporalData().?));
+            var diff = @as(i128, @intFromFloat(sign)) * (timeToNs(&other) - base_ns);
             diff = roundNs(diff, opts.smallest, opts.increment, opts.mode);
             return makeDuration(self, balanceTimeNs(diff, opts.largest));
         }
@@ -53469,11 +53649,12 @@ fn temporalPlainTimeRoundFn(ctx: *anyopaque, this: Value, args: []const Value) v
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_time)) return self.throwError("TypeError", "non-PlainTime");
     if (args.len == 0 or args[0].isUndefined()) return self.throwError("TypeError", "PlainTime.round requires options");
+    const base_ns = timeToNs(this.asObj().temporalData().?);
     const opts = try readRoundOpts(self, args[0], .{ .largest = .day, .smallest = .nanosecond, .mode = .half_expand, .increment = 1 }, true);
     if (!opts.smallest_set) return self.throwError("RangeError", "smallestUnit is required");
     if (@backingInt(opts.smallest) < @backingInt(TUnit.hour)) return self.throwError("RangeError", "PlainTime.round smallestUnit must be hour or smaller");
     try validateDurationRoundingIncrement(self, opts.smallest, opts.increment);
-    const rounded = roundNs(timeToNs(this.asObj().temporalData().?), opts.smallest, opts.increment, opts.mode);
+    const rounded = roundNs(base_ns, opts.smallest, opts.increment, opts.mode);
     const o = try makeTemporal(self, .plain_time, "\x00T.PlainTime");
     nsToTime(o.temporalData().?, rounded);
     return Value.obj(o);
@@ -53591,8 +53772,9 @@ fn temporalPlainTimeFromFn(ctx: *anyopaque, this: Value, args: []const Value) va
 fn temporalPlainTimeEqualsFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_time)) return self.throwError("TypeError", "non-PlainTime");
+    const base_ns = timeToNs(this.asObj().temporalData().?);
     const other = try toPlainTimeData(self, if (args.len > 0) args[0] else Value.undef());
-    return Value.boolVal(timeToNs(this.asObj().temporalData().?) == timeToNs(&other));
+    return Value.boolVal(base_ns == timeToNs(&other));
 }
 
 fn temporalPlainTimeCompareFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -53608,17 +53790,53 @@ fn temporalPlainTimeCompareFn(ctx: *anyopaque, this: Value, args: []const Value)
 // ---- PlainDateTime arithmetic / conversions -------------------------
 
 fn balanceCalendarYearMonth(cal: []const u8, y0: i64, m0: u8, month_delta: i64) struct { y: i64, m: u8 } {
-    var y = y0;
-    var m: i64 = @as(i64, m0) + month_delta;
-    while (m < 1) {
-        y -= 1;
-        m += calMonthsInYear(cal, y);
+    if (std.mem.eql(u8, cal, "coptic") or std.mem.eql(u8, cal, "ethiopic") or std.mem.eql(u8, cal, "ethioaa")) {
+        const total: i128 = @as(i128, m0 - 1) + @as(i128, month_delta);
+        const dy: i64 = @intCast(@max(std.math.minInt(i64) / 2, @min(std.math.maxInt(i64) / 2, @divFloor(total, 13))));
+        const nm: u8 = @intCast(@mod(total, 13) + 1);
+        return .{ .y = y0 +| dy, .m = nm };
     }
-    while (m > calMonthsInYear(cal, y)) {
-        m -= calMonthsInYear(cal, y);
-        y += 1;
+    if (std.mem.eql(u8, cal, "hebrew")) {
+        // Hebrew follows an exact 19-year Metonic cycle of 235 months.
+        var y = y0;
+        var delta = month_delta;
+        const cycles = @divTrunc(delta, 235);
+        y = y +| (cycles *| 19);
+        delta -= cycles * 235;
+        var m: i64 = @as(i64, m0) + delta;
+        while (m < 1) {
+            y -= 1;
+            m += calMonthsInYear(cal, y);
+        }
+        while (m > calMonthsInYear(cal, y)) {
+            m -= calMonthsInYear(cal, y);
+            y += 1;
+        }
+        return .{ .y = y, .m = @intCast(m) };
     }
-    return .{ .y = y, .m = @intCast(m) };
+    if (std.mem.eql(u8, cal, "chinese") or std.mem.eql(u8, cal, "dangi")) {
+        // Reject extreme month deltas in O(1) by projecting out of ISO range
+        // (callers validate via checkIsoDate / checkIsoYearMonth -> RangeError).
+        if (month_delta > 8_000_000 or month_delta < -8_000_000) {
+            return .{ .y = y0 +| @divTrunc(month_delta, 12), .m = 1 };
+        }
+        var y = y0;
+        var m: i64 = @as(i64, m0) + month_delta;
+        while (m < 1) {
+            y -= 1;
+            m += calMonthsInYear(cal, y);
+        }
+        while (m > calMonthsInYear(cal, y)) {
+            m -= calMonthsInYear(cal, y);
+            y += 1;
+        }
+        return .{ .y = y, .m = @intCast(m) };
+    }
+    // All remaining calendars have exactly 12 months per year: O(1) div/mod.
+    const total: i128 = @as(i128, m0 - 1) + @as(i128, month_delta);
+    const dy: i64 = @intCast(@max(std.math.minInt(i64) / 2, @min(std.math.maxInt(i64) / 2, @divFloor(total, 12))));
+    const nm: u8 = @intCast(@mod(total, 12) + 1);
+    return .{ .y = y0 +| dy, .m = nm };
 }
 
 fn calendarYearMonthDistance(cal: []const u8, y0: i64, m0: u8, y1: i64, m1: u8) i64 {
@@ -53715,27 +53933,33 @@ fn temporalPlainDateTimeAddFn(comptime sign: f64) value.NativeFn {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             if (!tIsTemporal(this, .plain_date_time)) return self.throwError("TypeError", "non-PlainDateTime");
-            const t = this.asObj().temporalData().?;
+            var roots: OperandFrame(2) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = this;
+            roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
             const dur = try durationFromArg(self, if (args.len > 0) args[0] else Value.undef());
-            const reject = try readOverflowReject(self, if (args.len > 1) args[1] else Value.undef());
+            const reject = try readOverflowReject(self, roots.slot(1).*);
+            const t = roots.slot(0).*.asObj().temporalData().?;
+            const cal = t.calendar;
             // Date part with constrain, then time part carrying whole days.
-            const c = addCalendarDate(t.calendar, t.year, t.month, t.day, dur[0], dur[1], dur[2], dur[3], sign, reject) orelse return self.throwError("RangeError", "date overflow");
+            const c = addCalendarDate(cal, t.year, t.month, t.day, dur[0], dur[1], dur[2], dur[3], sign, reject) orelse return self.throwError("RangeError", "date overflow");
             const time_ns = timeToNs(t) + @as(i128, @intFromFloat(sign)) * (durationTimeNs(dur) - (@as(i128, @intFromFloat(dur[2])) * 7 + @as(i128, @intFromFloat(dur[3]))) * nsPerUnit(.day));
             const day_carry = @divFloor(time_ns, 86_400_000_000_000);
             const cc, const cc_iso = if (day_carry == 0) .{
                 c,
-                calendarDateToIso(t.calendar, c.y, c.m, c.d),
+                calendarDateToIso(cal, c.y, c.m, c.d),
             } else blk: {
-                const iso = calendarDateToIso(t.calendar, c.y, c.m, c.d);
+                const iso = calendarDateToIso(cal, c.y, c.m, c.d);
                 const shifted_iso = tCivilFromDays(tDaysFromCivil(iso.y, iso.m, iso.d) + @as(i64, @intCast(day_carry)));
-                break :blk .{ calendarDateFromIso(t.calendar, shifted_iso.y, shifted_iso.m, shifted_iso.d), shifted_iso };
+                break :blk .{ calendarDateFromIso(cal, shifted_iso.y, shifted_iso.m, shifted_iso.d), shifted_iso };
             };
             try checkIsoDate(self, @floatFromInt(cc_iso.y), @floatFromInt(cc_iso.m), @floatFromInt(cc_iso.d));
             const o = try makeTemporal(self, .plain_date_time, "\x00T.PlainDateTime");
             o.temporalData().?.year = @intCast(cc.y);
             o.temporalData().?.month = cc.m;
             o.temporalData().?.day = cc.d;
-            o.temporalData().?.calendar = t.calendar; // add/subtract preserve the calendar
+            o.temporalData().?.calendar = cal; // add/subtract preserve the calendar
             nsToTime(o.temporalData().?, time_ns);
             try checkPlainDateTimeNs(self, dateTimeToNs(o.temporalData().?));
             return Value.obj(o);
@@ -53754,11 +53978,16 @@ fn temporalPlainDateTimeUntilFn(comptime sign: f64) value.NativeFn {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             if (!tIsTemporal(this, .plain_date_time)) return self.throwError("TypeError", "non-PlainDateTime");
+            var roots: OperandFrame(2) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = this;
+            roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
             const other = try toPlainDateTimeData(self, if (args.len > 0) args[0] else Value.undef(), true);
-            const opts = try readRoundOpts(self, if (args.len > 1) args[1] else Value.undef(), .{ .largest = .day, .smallest = .nanosecond, .mode = .trunc, .increment = 1 }, false);
+            const opts = try readRoundOpts(self, roots.slot(1).*, .{ .largest = .day, .smallest = .nanosecond, .mode = .trunc, .increment = 1 }, false);
             try validateDurationRoundingIncrement(self, opts.smallest, opts.increment);
             const largest = if (!opts.largest_set and @backingInt(opts.smallest) < @backingInt(TUnit.day)) opts.smallest else opts.largest;
-            const a = this.asObj().temporalData().?;
+            const a = roots.slot(0).*.asObj().temporalData().?;
             const b = &other;
             if (!temporalCalendarIdsEqual(a.calendar, b.calendar)) return self.throwError("RangeError", "calendar mismatch");
             if (@backingInt(largest) >= @backingInt(TUnit.day)) {
@@ -53919,20 +54148,27 @@ fn temporalPlainDateTimeRoundFn(ctx: *anyopaque, this: Value, args: []const Valu
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_date_time)) return self.throwError("TypeError", "non-PlainDateTime");
     if (args.len == 0 or args[0].isUndefined()) return self.throwError("TypeError", "PlainDateTime.round requires options");
+    var this_root: OperandFrame(1) = .{};
+    this_root.enter(self);
+    defer this_root.leave(self);
+    this_root.slot(0).* = this;
     const opts = try readRoundOpts(self, args[0], .{ .largest = .day, .smallest = .nanosecond, .mode = .half_expand, .increment = 1 }, true);
     if (!opts.smallest_set) return self.throwError("RangeError", "smallestUnit is required");
     if (@backingInt(opts.smallest) < @backingInt(TUnit.day)) return self.throwError("RangeError", "PlainDateTime.round smallestUnit must be day or smaller");
     try validatePlainDateTimeRoundingIncrement(self, opts.smallest, opts.increment);
-    const t = this.asObj().temporalData().?;
+    const t = this_root.slot(0).*.asObj().temporalData().?;
+    const cal = t.calendar;
     const total = dateTimeToNs(t);
     const rounded = roundInstantNs(total, opts.smallest, opts.increment, opts.mode);
     try checkPlainDateTimeNs(self, rounded);
     const days = @divFloor(rounded, 86_400_000_000_000);
-    const c = tCivilFromDays(@intCast(days));
+    const iso = tCivilFromDays(@intCast(days));
+    const cd = calendarDateFromIso(cal, iso.y, iso.m, iso.d);
     const o = try makeTemporal(self, .plain_date_time, "\x00T.PlainDateTime");
-    o.temporalData().?.year = @intCast(c.y);
-    o.temporalData().?.month = c.m;
-    o.temporalData().?.day = c.d;
+    o.temporalData().?.year = @intCast(cd.y);
+    o.temporalData().?.month = cd.m;
+    o.temporalData().?.day = cd.d;
+    o.temporalData().?.calendar = cal;
     nsToTime(o.temporalData().?, rounded);
     return Value.obj(o);
 }
@@ -53972,8 +54208,12 @@ fn toPlainDateTimeData(self: *Interpreter, v: Value, constrain: bool) EvalError!
 fn temporalPlainDateTimeEqualsFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_date_time)) return self.throwError("TypeError", "non-PlainDateTime");
-    const t = this.asObj().temporalData().?;
+    var this_root: OperandFrame(1) = .{};
+    this_root.enter(self);
+    defer this_root.leave(self);
+    this_root.slot(0).* = this;
     const other = try toPlainDateTimeData(self, if (args.len > 0) args[0] else Value.undef(), true);
+    const t = this_root.slot(0).*.asObj().temporalData().?;
     return Value.boolVal(dateTimeToNs(t) == dateTimeToNs(&other) and temporalCalendarIdsEqual(t.calendar, other.calendar));
 }
 
@@ -54034,8 +54274,12 @@ fn temporalDateTimeToPlainMonthDayFn(ctx: *anyopaque, this: Value, args: []const
 fn temporalDateTimeWithPlainTimeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_date_time)) return self.throwError("TypeError", "non-PlainDateTime");
-    const t = this.asObj().temporalData().?;
+    var this_root: OperandFrame(1) = .{};
+    this_root.enter(self);
+    defer this_root.leave(self);
+    this_root.slot(0).* = this;
     const tm = if (args.len == 0 or args[0].isUndefined()) value.TemporalData{ .kind = .plain_time } else try toPlainTimeData(self, args[0]);
+    const t = this_root.slot(0).*.asObj().temporalData().?.*;
     const o = try makeTemporal(self, .plain_date_time, "\x00T.PlainDateTime");
     o.temporalData().?.year = t.year;
     o.temporalData().?.month = t.month;
@@ -54054,8 +54298,12 @@ fn temporalDateTimeWithPlainTimeFn(ctx: *anyopaque, this: Value, args: []const V
 fn temporalDateTimeWithPlainDateFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_date_time)) return self.throwError("TypeError", "non-PlainDateTime");
-    const t = this.asObj().temporalData().?;
+    var this_root: OperandFrame(1) = .{};
+    this_root.enter(self);
+    defer this_root.leave(self);
+    this_root.slot(0).* = this;
     const f = try toPlainDateFields(self, if (args.len > 0) args[0] else Value.undef(), true);
+    const t = this_root.slot(0).*.asObj().temporalData().?.*;
     const o = try makeTemporal(self, .plain_date_time, "\x00T.PlainDateTime");
     o.temporalData().?.year = @intCast(f.y);
     o.temporalData().?.month = f.m;
@@ -54097,10 +54345,16 @@ fn temporalPlainDateUntilFn(comptime sign: f64) value.NativeFn {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             if (!tIsTemporal(this, .plain_date)) return self.throwError("TypeError", "non-PlainDate");
-            const t = this.asObj().temporalData().?;
+            var roots: OperandFrame(2) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = this;
+            roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
             const b = try toPlainDateFields(self, if (args.len > 0) args[0] else Value.undef(), true);
-            if (!temporalCalendarIdsEqual(t.calendar, b.cal)) return self.throwError("RangeError", "calendar mismatch");
-            const opts = try readRoundOpts(self, if (args.len > 1) args[1] else Value.undef(), .{ .largest = .day, .smallest = .day, .mode = .trunc, .increment = 1 }, false);
+            const t0 = roots.slot(0).*.asObj().temporalData().?;
+            if (!temporalCalendarIdsEqual(t0.calendar, b.cal)) return self.throwError("RangeError", "calendar mismatch");
+            const opts = try readRoundOpts(self, roots.slot(1).*, .{ .largest = .day, .smallest = .day, .mode = .trunc, .increment = 1 }, false);
+            const t = roots.slot(0).*.asObj().temporalData().?;
             const largest = if (!opts.largest_set and @backingInt(opts.smallest) < @backingInt(TUnit.day)) opts.smallest else opts.largest;
             if (@backingInt(largest) > @backingInt(TUnit.day)) return self.throwError("RangeError", "PlainDate largestUnit cannot be a time unit");
             if (@backingInt(opts.smallest) > @backingInt(TUnit.day)) return self.throwError("RangeError", "PlainDate smallestUnit cannot be a time unit");
@@ -54133,8 +54387,12 @@ fn temporalPlainDateUntilFn(comptime sign: f64) value.NativeFn {
 fn temporalDateToPlainDateTimeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_date)) return self.throwError("TypeError", "non-PlainDate");
-    const t = this.asObj().temporalData().?;
+    var this_root: OperandFrame(1) = .{};
+    this_root.enter(self);
+    defer this_root.leave(self);
+    this_root.slot(0).* = this;
     const tm = if (args.len == 0 or args[0].isUndefined()) value.TemporalData{ .kind = .plain_time } else try toPlainTimeData(self, args[0]);
+    const t = this_root.slot(0).*.asObj().temporalData().?.*;
     const o = try makeTemporal(self, .plain_date_time, "\x00T.PlainDateTime");
     o.temporalData().?.year = t.year;
     o.temporalData().?.month = t.month;
@@ -54288,12 +54546,16 @@ fn temporalPlainDateWithCalendarFn(ctx: *anyopaque, this: Value, args: []const V
 fn temporalDateTimeWithCalendarFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_date_time)) return self.throwError("TypeError", "non-PlainDateTime");
+    var this_root: OperandFrame(1) = .{};
+    this_root.enter(self);
+    defer this_root.leave(self);
+    this_root.slot(0).* = this;
     const cal = try toCalendarId(self, if (args.len > 0) args[0] else Value.undef(), true);
-    const t = this.asObj().temporalData().?;
+    const t = this_root.slot(0).*.asObj().temporalData().?.*;
     const iso = calendarDateToIso(t.calendar, t.year, t.month, t.day);
     const cd = calendarDateFromIso(cal, iso.y, iso.m, iso.d);
     const o = try makeTemporal(self, .plain_date_time, "\x00T.PlainDateTime");
-    o.temporalData().?.* = t.*;
+    o.temporalData().?.* = t;
     o.temporalData().?.year = @intCast(cd.y);
     o.temporalData().?.month = cd.m;
     o.temporalData().?.day = cd.d;
@@ -54327,20 +54589,25 @@ fn temporalDateTimeToZonedDateTimeFn(ctx: *anyopaque, this: Value, args: []const
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_date_time)) return self.throwError("TypeError", "non-PlainDateTime");
     if (args.len == 0 or args[0].isUndefined()) return self.throwError("TypeError", "toZonedDateTime requires a time zone");
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
     const tz = try resolveTimeZoneArg(self, args[0]);
     // GetTemporalDisambiguationOption (validated even though fixed-offset zones
     // ignore it — an invalid value must still throw).
     var disambiguation = ZdtDisambiguation.compatible;
-    if (args.len > 1 and !args[1].isUndefined()) {
-        if (!isObjectLike(args[1])) return self.throwError("TypeError", "options must be an object");
-        disambiguation = try readZdtDisambiguation(self, args[1]);
+    if (!roots.slot(1).*.isUndefined()) {
+        if (!isObjectLike(roots.slot(1).*)) return self.throwError("TypeError", "options must be an object");
+        disambiguation = try readZdtDisambiguation(self, roots.slot(1).*);
     }
-    const t = this.asObj().temporalData().?;
+    const t = roots.slot(0).*.asObj().temporalData().?.*;
     const iso = calendarDateToIso(t.calendar, t.year, t.month, t.day);
-    const local = @as(i128, tDaysFromCivil(iso.y, iso.m, iso.d)) * DAY_NS + timeToNs(t);
+    const local = @as(i128, tDaysFromCivil(iso.y, iso.m, iso.d)) * DAY_NS + timeToNs(&t);
     const offset = if (isFixedTimeZone(tz)) tz.offset_ns else try zdtOffsetForLocalDisambiguation(self, tz, local, disambiguation);
     const o = try zdtMake(self, local - @as(i128, offset), tz.name, tz.offset_ns);
-    o.asObj().temporalData().?.* = t.*;
+    o.asObj().temporalData().?.* = t;
     o.asObj().temporalData().?.kind = .zoned_date_time;
     o.asObj().temporalData().?.epoch_ns = local - @as(i128, offset);
     o.asObj().temporalData().?.tz_name = tz.name;
@@ -54353,16 +54620,21 @@ fn temporalDateTimeToZonedDateTimeFn(ctx: *anyopaque, this: Value, args: []const
 fn temporalDateToZonedDateTimeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_date)) return self.throwError("TypeError", "non-PlainDate");
-    const item = if (args.len > 0) args[0] else Value.undef();
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+    const item = roots.slot(1).*;
     var tz: TimeZone = undefined;
     var time = value.TemporalData{ .kind = .plain_time }; // midnight
     var has_explicit_time = false;
     if (item.isObject() and (item.asObj().temporalData() == null or item.asObj().temporalData().?.kind != .zoned_date_time)) {
         // A bag: { timeZone (required), plainTime (optional) }.
-        const tzv = try self.getProperty(item, "timeZone");
+        const tzv = try self.getProperty(roots.slot(1).*, "timeZone");
         if (tzv.isUndefined()) return self.throwError("TypeError", "toZonedDateTime: missing timeZone");
         tz = try resolveTimeZoneArg(self, tzv);
-        const ptv = try self.getProperty(item, "plainTime");
+        const ptv = try self.getProperty(roots.slot(1).*, "plainTime");
         if (!ptv.isUndefined()) {
             has_explicit_time = true;
             time = try toPlainTimeData(self, ptv);
@@ -54371,36 +54643,16 @@ fn temporalDateToZonedDateTimeFn(ctx: *anyopaque, this: Value, args: []const Val
         if (item.isUndefined()) return self.throwError("TypeError", "toZonedDateTime requires a time zone");
         tz = try resolveTimeZoneArg(self, item);
     }
-    const d = this.asObj().temporalData().?;
+    const d = roots.slot(0).*.asObj().temporalData().?;
     const iso_date = calendarDateToIso(d.calendar, d.year, d.month, d.day);
     if (!has_explicit_time) {
-        if (skippedMidnightStartEpoch(tz.name, iso_date.y, iso_date.m, iso_date.d)) |epoch|
-            return zdtMakeWithCalendar(self, epoch, tz.name, tz.offset_ns, d.calendar);
+        const tmp_t: value.TemporalData = .{ .kind = .zoned_date_time, .calendar = d.calendar, .tz_name = tz.name, .tz_offset_ns = tz.offset_ns };
+        const start_epoch = try zdtStartOfDayEpochNs(self, &tmp_t, d.year, d.month, d.day);
+        return zdtMakeWithCalendar(self, start_epoch, tz.name, tz.offset_ns, d.calendar);
     }
-    var combined = value.TemporalData{ .kind = .plain_date_time };
-    combined.year = d.year;
-    combined.month = d.month;
-    combined.day = d.day;
-    combined.hour = time.hour;
-    combined.minute = time.minute;
-    combined.second = time.second;
-    combined.millisecond = time.millisecond;
-    combined.microsecond = time.microsecond;
-    combined.nanosecond = time.nanosecond;
-    const local = @as(i128, tDaysFromCivil(iso_date.y, iso_date.m, iso_date.d)) * DAY_NS + timeToNs(&combined);
-    const o = try zdtMake(self, local - @as(i128, tz.offset_ns), tz.name, tz.offset_ns);
-    const out = o.asObj().temporalData().?;
-    out.year = d.year;
-    out.month = d.month;
-    out.day = d.day;
-    out.hour = time.hour;
-    out.minute = time.minute;
-    out.second = time.second;
-    out.millisecond = time.millisecond;
-    out.microsecond = time.microsecond;
-    out.nanosecond = time.nanosecond;
-    out.calendar = d.calendar;
-    return o;
+    const local = @as(i128, tDaysFromCivil(iso_date.y, iso_date.m, iso_date.d)) * DAY_NS + timeToNs(&time);
+    const offset = if (isFixedTimeZone(tz)) tz.offset_ns else try zdtOffsetForLocalDisambiguation(self, tz, local, .compatible);
+    return zdtMakeWithCalendar(self, local - @as(i128, offset), tz.name, tz.offset_ns, d.calendar);
 }
 
 /// `Temporal.Instant.prototype.toZonedDateTimeISO(timeZone)`.
@@ -54408,8 +54660,9 @@ fn temporalInstantToZonedDateTimeISOFn(ctx: *anyopaque, this: Value, args: []con
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .instant)) return self.throwError("TypeError", "non-Instant");
     if (args.len == 0 or args[0].isUndefined()) return self.throwError("TypeError", "toZonedDateTimeISO requires a time zone");
+    const epoch_ns = this.asObj().temporalData().?.epoch_ns;
     const tz = try resolveTimeZoneArg(self, args[0]);
-    return zdtMake(self, this.asObj().temporalData().?.epoch_ns, tz.name, tz.offset_ns);
+    return zdtMake(self, epoch_ns, tz.name, tz.offset_ns);
 }
 
 fn temporalDateToMonthDayFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -54522,9 +54775,13 @@ fn readInstantToStringOptions(self: *Interpreter, options: Value) EvalError!Inst
 fn temporalInstantToStringFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .instant)) return self.throwError("TypeError", "non-Instant");
+    var this_root: OperandFrame(1) = .{};
+    this_root.enter(self);
+    defer this_root.leave(self);
+    this_root.slot(0).* = this;
     const options = if (args.len > 0) args[0] else Value.undef();
     const opts = try readInstantToStringOptions(self, options);
-    const rounded_epoch = roundInstantNsForString(this.asObj().temporalData().?.epoch_ns, opts.precision);
+    const rounded_epoch = roundInstantNsForString(this_root.slot(0).*.asObj().temporalData().?.epoch_ns, opts.precision);
     const render_offset = timeZoneOffsetAtEpoch(opts.tz.name, rounded_epoch, opts.tz.offset_ns);
     const ns = rounded_epoch + @as(i128, render_offset);
     const days = @divFloor(ns, 86_400_000_000_000);
@@ -54541,10 +54798,8 @@ fn temporalInstantToStringFn(ctx: *anyopaque, this: Value, args: []const Value) 
     try appendIsoTimeFromNsIn(out_alloc, &buf, ns, opts.precision);
     if (opts.z_suffix)
         try buf.append(out_alloc, 'Z')
-    else if (std.mem.eql(u8, opts.tz.name, "Africa/Monrovia"))
-        try buf.appendSlice(out_alloc, "-00:45")
     else
-        try appendOffsetNsIn(out_alloc, &buf, render_offset);
+        try appendOffsetNsIn(out_alloc, &buf, @intCast(roundOffsetToMinute(@as(i128, render_offset))));
     return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
 }
 
@@ -54609,22 +54864,32 @@ fn temporalNowPlainDateTimeFn(ctx: *anyopaque, this: Value, args: []const Value)
     return Value.obj(o);
 }
 fn temporalNowPlainDateFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const dt = try temporalNowPlainDateTimeFn(ctx, this, args);
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    var dt_root: OperandFrame(1) = .{};
+    dt_root.enter(self);
+    defer dt_root.leave(self);
+    dt_root.slot(0).* = try temporalNowPlainDateTimeFn(ctx, this, args);
     const o = try makeTemporal(self, .plain_date, "\x00T.PlainDate");
-    o.temporalData().?.year = dt.asObj().temporalData().?.year;
-    o.temporalData().?.month = dt.asObj().temporalData().?.month;
-    o.temporalData().?.day = dt.asObj().temporalData().?.day;
+    const td = dt_root.slot(0).*.asObj().temporalData().?;
+    o.temporalData().?.year = td.year;
+    o.temporalData().?.month = td.month;
+    o.temporalData().?.day = td.day;
     return Value.obj(o);
 }
 fn temporalNowPlainTimeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const dt = try temporalNowPlainDateTimeFn(ctx, this, args);
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    var dt_root: OperandFrame(1) = .{};
+    dt_root.enter(self);
+    defer dt_root.leave(self);
+    dt_root.slot(0).* = try temporalNowPlainDateTimeFn(ctx, this, args);
     const o = try makeTemporal(self, .plain_time, "\x00T.PlainTime");
-    o.temporalData().?.hour = dt.asObj().temporalData().?.hour;
-    o.temporalData().?.minute = dt.asObj().temporalData().?.minute;
-    o.temporalData().?.second = dt.asObj().temporalData().?.second;
-    o.temporalData().?.millisecond = dt.asObj().temporalData().?.millisecond;
+    const td = dt_root.slot(0).*.asObj().temporalData().?;
+    o.temporalData().?.hour = td.hour;
+    o.temporalData().?.minute = td.minute;
+    o.temporalData().?.second = td.second;
+    o.temporalData().?.millisecond = td.millisecond;
+    o.temporalData().?.microsecond = td.microsecond;
+    o.temporalData().?.nanosecond = td.nanosecond;
     return Value.obj(o);
 }
 fn temporalNowTimeZoneIdFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -55874,9 +56139,13 @@ fn readZdtToStringOptions(self: *Interpreter, options: Value) EvalError!ZdtToStr
 fn temporalZdtToStringFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsZdt(this)) return self.throwError("TypeError", "non-ZonedDateTime");
+    var this_root: OperandFrame(1) = .{};
+    this_root.enter(self);
+    defer this_root.leave(self);
+    this_root.slot(0).* = this;
     const options = if (args.len > 0) args[0] else Value.undef();
     const opts = try readZdtToStringOptions(self, options);
-    const t = this.asObj().temporalData().?;
+    const t = this_root.slot(0).*.asObj().temporalData().?;
     const rounded_epoch = roundInstantNsForString(t.epoch_ns, opts.precision);
     const render_offset = timeZoneOffsetAtEpoch(t.tz_name, rounded_epoch, t.tz_offset_ns);
     const local_ns = rounded_epoch + @as(i128, render_offset);
@@ -55889,10 +56158,7 @@ fn temporalZdtToStringFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     try tfmtIn(out_alloc, &buf, "-{d:0>2}-{d:0>2}T", .{ c.m, c.d });
     try appendIsoTimeFromNsIn(out_alloc, &buf, local_ns, opts.precision);
     if (opts.show_offset) {
-        if (std.mem.eql(u8, t.tz_name, "Europe/Paris") and render_offset == 9 * 60_000_000_000 + 21 * 1_000_000_000)
-            try buf.appendSlice(out_alloc, "+00:09")
-        else
-            try appendOffsetNsIn(out_alloc, &buf, render_offset);
+        try appendOffsetNsIn(out_alloc, &buf, @intCast(roundOffsetToMinute(@as(i128, render_offset))));
     }
     if (!std.mem.eql(u8, opts.time_zone_name, "never")) {
         try buf.appendSlice(out_alloc, if (std.mem.eql(u8, opts.time_zone_name, "critical")) "[!" else "[");
@@ -55936,12 +56202,37 @@ fn zdtMakeWithCalendar(self: *Interpreter, epoch_ns: i128, tz_name: []const u8, 
 
 fn zdtStartOfDayEpochNs(self: *Interpreter, t: *const value.TemporalData, year: i32, month: u8, day: u8) EvalError!i128 {
     const iso = calendarDateToIso(t.calendar, year, month, day);
+    const local_ns = @as(i128, tDaysFromCivil(iso.y, iso.m, iso.d)) * DAY_NS;
+    const tz: TimeZone = .{ .name = t.tz_name, .offset_ns = t.tz_offset_ns };
+    var possible: [3]i64 = undefined;
+    const count = zdtPossibleOffsets(tz, local_ns, &possible);
+    if (count > 0) {
+        // Pick the earliest valid instant for midnight (largest offset).
+        var earlier = possible[0];
+        for (possible[1..count]) |off| earlier = @max(earlier, off);
+        const epoch_ns = local_ns - @as(i128, earlier);
+        try checkInstantEpochNs(self, epoch_ns);
+        return epoch_ns;
+    }
+    // Midnight does not exist in this zone on this date (forward DST or
+    // date-line jump): query the exact transition from tzdata so all skipped-
+    // midnight zones (America/Havana, Asia/Gaza, America/Sao_Paulo, etc.) work.
+    if (!isFixedTimeZone(tz)) {
+        const before_off = timeZoneOffsetAtEpoch(tz.name, local_ns - DAY_NS, tz.offset_ns);
+        const probe_epoch = local_ns - @as(i128, before_off) - 1;
+        if (timeZoneTransitionEpoch(tz.name, probe_epoch, true)) |trans_epoch| {
+            const after_off = timeZoneOffsetAtEpoch(tz.name, trans_epoch, tz.offset_ns);
+            const trans_local = trans_epoch + @as(i128, after_off);
+            if (trans_local >= local_ns and trans_local < local_ns + DAY_NS) {
+                try checkInstantEpochNs(self, trans_epoch);
+                return trans_epoch;
+            }
+        }
+    }
     if (skippedMidnightStartEpoch(t.tz_name, iso.y, iso.m, iso.d)) |epoch| {
         try checkInstantEpochNs(self, epoch);
         return epoch;
     }
-    const local_ns = @as(i128, tDaysFromCivil(iso.y, iso.m, iso.d)) * DAY_NS;
-    const tz: TimeZone = .{ .name = t.tz_name, .offset_ns = t.tz_offset_ns };
     const offset = try zdtOffsetForLocalDisambiguation(self, tz, local_ns, .compatible);
     const epoch_ns = local_ns - @as(i128, offset);
     try checkInstantEpochNs(self, epoch_ns);
@@ -55976,8 +56267,9 @@ fn temporalZdtToInstantFn(ctx: *anyopaque, this: Value, args: []const Value) val
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsZdt(this)) return self.throwError("TypeError", "non-ZonedDateTime");
+    const epoch_ns = this.asObj().temporalData().?.epoch_ns;
     const o = try makeTemporal(self, .instant, "\x00T.Instant");
-    o.temporalData().?.epoch_ns = this.asObj().temporalData().?.epoch_ns;
+    o.temporalData().?.epoch_ns = epoch_ns;
     return Value.obj(o);
 }
 
@@ -56039,9 +56331,14 @@ fn temporalZdtAddFn(comptime sign: f64) value.NativeFn {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             if (!tIsZdt(this)) return self.throwError("TypeError", "non-ZonedDateTime");
-            const t = this.asObj().temporalData().?;
+            var roots: OperandFrame(2) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = this;
+            roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
             const dur = try durationFromArg(self, if (args.len > 0) args[0] else Value.undef());
-            const reject = try readOverflowReject(self, if (args.len > 1) args[1] else Value.undef());
+            const reject = try readOverflowReject(self, roots.slot(1).*);
+            const t = roots.slot(0).*.asObj().temporalData().?;
             var epoch = t.epoch_ns;
             if (durHasCalendar(dur) or dur[3] != 0) {
                 // Apply date units to the local date.
@@ -56084,12 +56381,18 @@ fn temporalZdtUntilFn(comptime sign: f64) value.NativeFn {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             if (!tIsZdt(this)) return self.throwError("TypeError", "non-ZonedDateTime");
-            const other_arg = if (args.len > 0) args[0] else Value.undef();
-            const other = try toZdtArg(self, other_arg, true, .reject, .compatible);
-            const opts = try readRoundOpts(self, if (args.len > 1) args[1] else Value.undef(), .{ .largest = .hour, .smallest = .nanosecond, .mode = .trunc, .increment = 1 }, false);
+            var roots: OperandFrame(3) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = this;
+            roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+            roots.slot(2).* = if (args.len > 1) args[1] else Value.undef();
+            const other = try toZdtArg(self, roots.slot(1).*, true, .reject, .compatible);
+            const opts = try readRoundOpts(self, roots.slot(2).*, .{ .largest = .hour, .smallest = .nanosecond, .mode = .trunc, .increment = 1 }, false);
             try validateDurationRoundingIncrement(self, opts.smallest, opts.increment);
             const largest = if (!opts.largest_set and @backingInt(opts.smallest) <= @backingInt(TUnit.day)) opts.smallest else opts.largest;
-            const t = this.asObj().temporalData().?;
+            const t = roots.slot(0).*.asObj().temporalData().?;
+            const other_arg = roots.slot(1).*;
             if (!temporalCalendarIdsEqual(t.calendar, other.calendar)) return self.throwError("RangeError", "calendar mismatch");
             if (!other_arg.isString() and !temporalTimeZoneIdsEqual(t.tz_name, other.tz_name)) return self.throwError("RangeError", "time zone mismatch");
             if (@backingInt(largest) >= @backingInt(TUnit.day)) {
@@ -56208,11 +56511,15 @@ fn temporalZdtRoundFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsZdt(this)) return self.throwError("TypeError", "non-ZonedDateTime");
     if (args.len == 0 or args[0].isUndefined()) return self.throwError("TypeError", "ZonedDateTime.round requires options");
+    var this_root: OperandFrame(1) = .{};
+    this_root.enter(self);
+    defer this_root.leave(self);
+    this_root.slot(0).* = this;
     const opts = try readRoundOpts(self, args[0], .{ .largest = .day, .smallest = .nanosecond, .mode = .half_expand, .increment = 1 }, true);
     if (!opts.smallest_set) return self.throwError("RangeError", "smallestUnit is required");
     if (@backingInt(opts.smallest) < @backingInt(TUnit.day)) return self.throwError("RangeError", "ZonedDateTime.round smallestUnit must be day or smaller");
     try validateZonedDateTimeRoundingIncrement(self, opts.smallest, opts.increment);
-    const t = this.asObj().temporalData().?;
+    const t = this_root.slot(0).*.asObj().temporalData().?;
     if (opts.smallest == .day) {
         const l = zdtRoundingLocalDate(t, zdtLocal(t));
         const start_ns = try zdtStartOfDayEpochNs(self, t, l.year, l.month, l.day);
@@ -56249,8 +56556,12 @@ fn temporalZdtRoundFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
 fn temporalZdtEqualsFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsZdt(this)) return self.throwError("TypeError", "non-ZonedDateTime");
+    var this_root: OperandFrame(1) = .{};
+    this_root.enter(self);
+    defer this_root.leave(self);
+    this_root.slot(0).* = this;
     const other = try toZdtArg(self, if (args.len > 0) args[0] else Value.undef(), true, .reject, .compatible);
-    const t = this.asObj().temporalData().?;
+    const t = this_root.slot(0).*.asObj().temporalData().?;
     return Value.boolVal(t.epoch_ns == other.epoch_ns and temporalTimeZoneIdsEqual(t.tz_name, other.tz_name) and temporalCalendarIdsEqual(t.calendar, other.calendar));
 }
 
@@ -56265,26 +56576,33 @@ fn temporalZdtCompareFn(ctx: *anyopaque, this: Value, args: []const Value) value
 fn temporalZdtWithFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsZdt(this)) return self.throwError("TypeError", "non-ZonedDateTime");
-    const t = this.asObj().temporalData().?;
-    const bag = if (args.len > 0) args[0] else Value.undef();
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+    roots.slot(2).* = if (args.len > 1) args[1] else Value.undef();
+    const bag = roots.slot(1).*;
     if (!bag.isObject()) return self.throwError("TypeError", "Temporal.ZonedDateTime.prototype.with: argument must be an object");
-    var l = zdtLocal(t);
-    try rejectObjectWithCalendarOrTimeZone(self, bag);
+    var l = zdtLocal(roots.slot(0).*.asObj().temporalData().?);
+    try rejectObjectWithCalendarOrTimeZone(self, roots.slot(1).*);
 
     const cur_time = [_]f64{ @floatFromInt(l.hour), @floatFromInt(l.minute), @floatFromInt(l.second), @floatFromInt(l.millisecond), @floatFromInt(l.microsecond), @floatFromInt(l.nanosecond) };
-    const fields = try readPlainDateTimeWithFields(self, bag, t.calendar, cur_time, true);
+    const fields = try readPlainDateTimeWithFields(self, roots.slot(1).*, roots.slot(0).*.asObj().temporalData().?.calendar, cur_time, true);
     const offset_field = fields.offset;
     if (!fields.any and offset_field == null)
         return self.throwError("TypeError", "Temporal.ZonedDateTime.prototype.with: property bag must contain at least one valid field");
 
-    const options = if (args.len > 1) args[1] else Value.undef();
+    const options = roots.slot(2).*;
     if (!options.isUndefined() and (!options.isObject() or options.asObj().is_symbol or options.asObj().is_bigint)) {
+        const cal0 = roots.slot(0).*.asObj().temporalData().?.calendar;
         const y0 = fields.date.y orelse l.year;
-        const m0 = try resolvePlainDateWithMonth(self, t.calendar, fields.date, y0, l.year, l.month, true);
+        const m0 = try resolvePlainDateWithMonth(self, cal0, fields.date, y0, l.year, l.month, true);
         const d0: f64 = fields.date.d orelse @floatFromInt(l.day);
-        _ = try regulateCalendarDate(self, t.calendar, @floatFromInt(y0), @floatFromInt(@as(i64, m0)), d0, true);
+        _ = try regulateCalendarDate(self, cal0, @floatFromInt(y0), @floatFromInt(@as(i64, m0)), d0, true);
     }
-    const zdt_opts = try readZdtOptions(self, options);
+    const zdt_opts = try readZdtOptions(self, roots.slot(2).*);
+    const t = roots.slot(0).*.asObj().temporalData().?;
     const reject = zdt_opts.reject;
     const y = fields.date.y orelse l.year;
     const m = try resolvePlainDateWithMonth(self, t.calendar, fields.date, y, l.year, l.month, !reject);
@@ -56317,16 +56635,20 @@ fn temporalZdtWithFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
 fn temporalZdtWithPlainTimeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsZdt(this)) return self.throwError("TypeError", "non-ZonedDateTime");
-    const t = this.asObj().temporalData().?;
-    const l = zdtLocal(t);
+    var this_root: OperandFrame(1) = .{};
+    this_root.enter(self);
+    defer this_root.leave(self);
+    this_root.slot(0).* = this;
     const omitted_time = args.len == 0 or args[0].isUndefined();
     if (omitted_time) {
-        const iso = calendarDateToIso(t.calendar, l.year, l.month, l.day);
-        if (skippedMidnightStartEpoch(t.tz_name, iso.y, iso.m, iso.d)) |epoch|
-            return zdtMakeWithCalendar(self, epoch, t.tz_name, t.tz_offset_ns, t.calendar);
+        const t0 = this_root.slot(0).*.asObj().temporalData().?;
+        const l0 = zdtLocal(t0);
+        const start_epoch = try zdtStartOfDayEpochNs(self, t0, l0.year, l0.month, l0.day);
+        return zdtMakeWithCalendar(self, start_epoch, t0.tz_name, t0.tz_offset_ns, t0.calendar);
     }
-    const tm = if (omitted_time) value.TemporalData{ .kind = .plain_time } else try toPlainTimeData(self, args[0]);
-    var nl = l;
+    const tm = try toPlainTimeData(self, args[0]);
+    const t = this_root.slot(0).*.asObj().temporalData().?;
+    var nl = zdtLocal(t);
     nl.hour = tm.hour;
     nl.minute = tm.minute;
     nl.second = tm.second;
@@ -56352,11 +56674,13 @@ fn temporalZdtWithTimeZoneFn(ctx: *anyopaque, this: Value, args: []const Value) 
 fn temporalZdtWithCalendarFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsZdt(this)) return self.throwError("TypeError", "non-ZonedDateTime");
+    var this_root: OperandFrame(1) = .{};
+    this_root.enter(self);
+    defer this_root.leave(self);
+    this_root.slot(0).* = this;
     const cal = try toCalendarId(self, if (args.len > 0) args[0] else Value.undef(), true);
-    const t = this.asObj().temporalData().?;
-    const r = try zdtMake(self, t.epoch_ns, t.tz_name, t.tz_offset_ns);
-    r.asObj().temporalData().?.calendar = cal;
-    return r;
+    const t = this_root.slot(0).*.asObj().temporalData().?;
+    return zdtMakeWithCalendar(self, t.epoch_ns, t.tz_name, t.tz_offset_ns, cal);
 }
 
 fn temporalZdtStartOfDayFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -56365,9 +56689,6 @@ fn temporalZdtStartOfDayFn(ctx: *anyopaque, this: Value, args: []const Value) va
     if (!tIsZdt(this)) return self.throwError("TypeError", "non-ZonedDateTime");
     const t = this.asObj().temporalData().?;
     const l = zdtLocal(t);
-    const iso = calendarDateToIso(t.calendar, l.year, l.month, l.day);
-    if (skippedMidnightStartEpoch(t.tz_name, iso.y, iso.m, iso.d)) |epoch|
-        return zdtMakeWithCalendar(self, epoch, t.tz_name, t.tz_offset_ns, t.calendar);
     const epoch_ns = try zdtStartOfDayEpochNs(self, t, l.year, l.month, l.day);
     return zdtMakeWithCalendar(self, epoch_ns, t.tz_name, t.tz_offset_ns, t.calendar);
 }
