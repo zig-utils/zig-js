@@ -1145,6 +1145,7 @@ const Compiler = struct {
     trap_branches: std.ArrayListUnmanaged(TrapBranch) = .empty,
     return_branches: std.ArrayListUnmanaged(usize) = .empty,
     checkpoint_branches: std.ArrayListUnmanaged(usize) = .empty,
+    shared_epilogue_branches: std.ArrayListUnmanaged(usize) = .empty,
 
     fn deinit(self: *Compiler) void {
         for (self.control.items) |*cf| cf.deinit(self.allocator);
@@ -1152,6 +1153,7 @@ const Compiler = struct {
         self.trap_branches.deinit(self.allocator);
         self.return_branches.deinit(self.allocator);
         self.checkpoint_branches.deinit(self.allocator);
+        self.shared_epilogue_branches.deinit(self.allocator);
         self.asm_.deinit();
     }
 
@@ -1736,9 +1738,7 @@ const Compiler = struct {
                 try self.asm_.compareImmediate32(0, 2);
                 const ok_br = try self.asm_.branchConditionPlaceholder(.ls);
                 try self.asm_.movImmediate32(0, @intFromEnum(TrapCode.external_error));
-                try self.asm_.popPair(19, 20);
-                try self.asm_.popPair(29, 30);
-                try self.asm_.ret();
+                try self.shared_epilogue_branches.append(self.allocator, try self.asm_.branchPlaceholder());
                 self.asm_.patchConditionBranch(ok_br, self.asm_.position()) catch return error.CodeTooLarge;
                 try self.emitZeroExt32(0, 0);
                 try self.push64(0);
@@ -1910,6 +1910,9 @@ const Compiler = struct {
                 self.asm_.patchBranch(br_at, shared_epilogue) catch return error.CodeTooLarge;
             }
         }
+        for (self.shared_epilogue_branches.items) |br_at| {
+            self.asm_.patchBranch(br_at, shared_epilogue) catch return error.CodeTooLarge;
+        }
         try self.asm_.popPair(19, 20);
         const epilogue_offset: u32 = @intCast(self.asm_.position());
         try self.asm_.popPair(29, 30);
@@ -1937,9 +1940,7 @@ const Compiler = struct {
 
     fn emitPropagateTrapInW0(self: *Compiler) CompileError!void {
         const call_ok = try self.asm_.branchZero32Placeholder(0);
-        try self.asm_.popPair(19, 20);
-        try self.asm_.popPair(29, 30);
-        try self.asm_.ret();
+        try self.shared_epilogue_branches.append(self.allocator, try self.asm_.branchPlaceholder());
         self.asm_.patchCompareBranch(call_ok, self.asm_.position()) catch return error.CodeTooLarge;
     }
 
@@ -2299,9 +2300,7 @@ const Compiler = struct {
                         try self.asm_.moveRegister64(2, 20);
                         self.asm_.load64(9, 19, direct_fn_off) catch return error.FrameTooLarge;
                         try self.asm_.branchLinkRegister(9);
-                        try self.asm_.popPair(19, 20);
-                        try self.asm_.popPair(29, 30);
-                        try self.asm_.ret();
+                        try self.shared_epilogue_branches.append(self.allocator, try self.asm_.branchPlaceholder());
                     }
                 } else {
                     // Tail call to imported function via call_direct[_v128]_fn.
@@ -2310,9 +2309,7 @@ const Compiler = struct {
                     try self.asm_.moveRegister64(2, 20);
                     self.asm_.load64(9, 19, direct_fn_off) catch return error.FrameTooLarge;
                     try self.asm_.branchLinkRegister(9);
-                    try self.asm_.popPair(19, 20);
-                    try self.asm_.popPair(29, 30);
-                    try self.asm_.ret();
+                    try self.shared_epilogue_branches.append(self.allocator, try self.asm_.branchPlaceholder());
                 }
                 self.currentFrame().is_unreachable = true;
             },
@@ -2349,18 +2346,14 @@ const Compiler = struct {
                 // If x0 == 0 -> external_error
                 const non_zero = try self.asm_.branchNotZero64Placeholder(0);
                 try self.asm_.movImmediate32(0, @intFromEnum(TrapCode.external_error));
-                try self.asm_.popPair(19, 20);
-                try self.asm_.popPair(29, 30);
-                try self.asm_.ret();
+                try self.shared_epilogue_branches.append(self.allocator, try self.asm_.branchPlaceholder());
                 self.asm_.patchCompareBranch(non_zero, self.asm_.position()) catch return error.CodeTooLarge;
 
                 // If x0 == 1 -> already completed ok
                 try self.asm_.compareImmediate64(0, 1);
                 const is_native = try self.asm_.branchConditionPlaceholder(.ne);
                 try self.asm_.movImmediate32(0, @intFromEnum(TrapCode.ok));
-                try self.asm_.popPair(19, 20);
-                try self.asm_.popPair(29, 30);
-                try self.asm_.ret();
+                try self.shared_epilogue_branches.append(self.allocator, try self.asm_.branchPlaceholder());
                 self.asm_.patchConditionBranch(is_native, self.asm_.position()) catch return error.CodeTooLarge;
 
                 // Native EntryFn in x0 -> O(1) tail jump!

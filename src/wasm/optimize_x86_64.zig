@@ -1263,15 +1263,19 @@ const Compiler = struct {
                 return freed;
             }
         }
-        // Fallback: spill all and pick first non-forbidden pool reg.
-        try self.spillAll();
+        // Fallback: spill all entries currently on `vstack` WITHOUT zeroing
+        // `gpr_used`/`xmm_used` bits owned by popped live caller registers.
+        for (0..self.vstack.items.len) |i| {
+            try self.spillEntryAt(i);
+        }
         for (pool) |r| {
-            if ((forbidden_mask & regBit(r)) == 0) {
-                self.gpr_used |= regBit(r);
+            const b = regBit(r);
+            if ((self.gpr_used & b) == 0 and (forbidden_mask & b) == 0) {
+                self.gpr_used |= b;
                 return r;
             }
         }
-        unreachable;
+        return error.FrameTooLarge;
     }
 
     pub fn allocGpr(self: *Compiler) OptError!Reg {
@@ -1299,14 +1303,21 @@ const Compiler = struct {
                 return freed;
             }
         }
-        try self.spillAll();
+        // Fallback: spill XMM entries currently on `vstack` without touching
+        // RFLAGS or clearing bits belonging to popped live caller registers.
+        for (self.vstack.items, 0..) |val, i| {
+            if (val == .fpr or val == .v128_xmm) {
+                try self.spillEntryAt(i);
+            }
+        }
         for (xmm_pool) |x| {
-            if ((forbidden_mask & xmmBit(x)) == 0) {
-                self.xmm_used |= xmmBit(x);
+            const b = xmmBit(x);
+            if ((self.xmm_used & b) == 0 and (forbidden_mask & b) == 0) {
+                self.xmm_used |= b;
                 return x;
             }
         }
-        unreachable;
+        return error.FrameTooLarge;
     }
 
     pub fn allocXmm(self: *Compiler) OptError!Xmm {
@@ -1629,14 +1640,22 @@ const Compiler = struct {
             },
             .const_i32 => |v| {
                 const dst = try self.allocXmmExcluding(forbidden_mask);
-                try self.asm_.movImm32(temp_gpr, @bitCast(v));
-                try self.asm_.movdFromGpr(dst, temp_gpr);
+                if (v == 0) {
+                    try self.asm_.pxor(dst, dst);
+                } else {
+                    try self.asm_.movImm32(temp_gpr, @bitCast(v));
+                    try self.asm_.movdFromGpr(dst, temp_gpr);
+                }
                 return dst;
             },
             .const_i64 => |v| {
                 const dst = try self.allocXmmExcluding(forbidden_mask);
-                try self.asm_.movImm64(temp_gpr, @bitCast(v));
-                try self.asm_.movqFromGpr(dst, temp_gpr);
+                if (v == 0) {
+                    try self.asm_.pxor(dst, dst);
+                } else {
+                    try self.asm_.movImm64(temp_gpr, @bitCast(v));
+                    try self.asm_.movqFromGpr(dst, temp_gpr);
+                }
                 return dst;
             },
             .gpr => |r| {
@@ -1651,9 +1670,12 @@ const Compiler = struct {
                 return dst;
             },
             .flags => |cond| {
+                // Allocate XMM FIRST: `allocXmmExcluding` never clobbers RFLAGS,
+                // whereas spilling an f32 `.fpr` uses `temp_gpr` (`r11`), which
+                // would overwrite the boolean if `setcc` ran beforehand.
+                const dst = try self.allocXmmExcluding(forbidden_mask);
                 try self.asm_.setcc(cond, temp_gpr);
                 try self.asm_.movzxByteTo32(temp_gpr, temp_gpr);
-                const dst = try self.allocXmmExcluding(forbidden_mask);
                 if (is_f64) try self.asm_.movqFromGpr(dst, temp_gpr) else try self.asm_.movdFromGpr(dst, temp_gpr);
                 return dst;
             },
@@ -1765,12 +1787,20 @@ const Compiler = struct {
                 }
             },
             .const_i32 => |v| {
-                try self.asm_.movImm32(temp_gpr, @bitCast(v));
-                try self.asm_.movdFromGpr(dst, temp_gpr);
+                if (v == 0) {
+                    try self.asm_.pxor(dst, dst);
+                } else {
+                    try self.asm_.movImm32(temp_gpr, @bitCast(v));
+                    try self.asm_.movdFromGpr(dst, temp_gpr);
+                }
             },
             .const_i64 => |v| {
-                try self.asm_.movImm64(temp_gpr, @bitCast(v));
-                try self.asm_.movqFromGpr(dst, temp_gpr);
+                if (v == 0) {
+                    try self.asm_.pxor(dst, dst);
+                } else {
+                    try self.asm_.movImm64(temp_gpr, @bitCast(v));
+                    try self.asm_.movqFromGpr(dst, temp_gpr);
+                }
             },
             .gpr => |r| {
                 if (val_type == .f64) try self.asm_.movqFromGpr(dst, r) else try self.asm_.movdFromGpr(dst, r);
@@ -2373,7 +2403,14 @@ const Compiler = struct {
                     return;
                 }
                 const cond_mask: u16 = if (cond_v == .gpr) regBit(cond_v.gpr) else 0;
-                const f_reg = try self.materializeGpr(false_v, cond_mask);
+                // Materialize any popped `.flags` in `false_v`/`true_v` BEFORE
+                // `materializeGpr` can emit `xor reg, reg` for a constant `0`!
+                const true_mask: u16 = if (true_v == .gpr) regBit(true_v.gpr) else 0;
+                const false_mask: u16 = if (false_v == .gpr) regBit(false_v.gpr) else 0;
+                if (false_v == .flags) try self.materializeFlagOperand(&false_v, cond_mask | true_mask);
+                if (true_v == .flags) try self.materializeFlagOperand(&true_v, cond_mask | false_mask);
+                const true_mask_after: u16 = if (true_v == .gpr) regBit(true_v.gpr) else 0;
+                const f_reg = try self.materializeGpr(false_v, cond_mask | true_mask_after);
                 const t_reg = try self.materializeGpr(true_v, cond_mask | regBit(f_reg));
                 if (cond_v == .flags) {
                     try self.asm_.cmovcc64(cond_v.flags, f_reg, t_reg);
@@ -2615,6 +2652,7 @@ const Compiler = struct {
                 const rc: u32 = @intCast(ft.results.len);
 
                 try self.spillAll();
+                try self.emitLoopCheckpoint();
                 const arg_base = self.total_locals + (self.currentSp() - pc);
 
                 // Depth guard: ctx.call_depth + 1 <= max_call_frames
@@ -3130,6 +3168,7 @@ const Compiler = struct {
                 const dst_mt = memTypeAt(self.mod, imm.first) orelse return error.Ineligible;
                 const src_mt = memTypeAt(self.mod, imm.second) orelse return error.Ineligible;
                 const len_is_i32 = dst_mt.address == .i32 or src_mt.address == .i32;
+                try self.materializeFlags();
                 const len_v = self.popVVal();
                 const src_v = self.popVVal();
                 const dst_v = self.popVVal();
@@ -3137,18 +3176,20 @@ const Compiler = struct {
                 const tmp_base = self.total_locals + sp_after;
                 if (tmp_base + 6 > self.frame_slots) return error.FrameTooLarge;
 
+                const src_m: u16 = if (src_v == .gpr) regBit(src_v.gpr) else 0;
+                const dst_m: u16 = if (dst_v == .gpr) regBit(dst_v.gpr) else 0;
+                const l_r = try self.materializeGpr(len_v, src_m | dst_m);
+                if (len_is_i32) try self.asm_.movReg32(l_r, l_r);
+                try self.asm_.store64(self.slotMem(tmp_base + 5), l_r);
+                self.gpr_used &= ~regBit(l_r);
+                const s_r = try self.materializeGpr(src_v, dst_m);
+                if (src_mt.address == .i32) try self.asm_.movReg32(s_r, s_r);
+                try self.asm_.store64(self.slotMem(tmp_base + 4), s_r);
+                self.gpr_used &= ~regBit(s_r);
                 const d_r = try self.materializeGpr(dst_v, 0);
                 if (dst_mt.address == .i32) try self.asm_.movReg32(d_r, d_r);
                 try self.asm_.store64(self.slotMem(tmp_base + 3), d_r);
                 self.gpr_used &= ~regBit(d_r);
-                const s_r = try self.materializeGpr(src_v, 0);
-                if (src_mt.address == .i32) try self.asm_.movReg32(s_r, s_r);
-                try self.asm_.store64(self.slotMem(tmp_base + 4), s_r);
-                self.gpr_used &= ~regBit(s_r);
-                const l_r = try self.materializeGpr(len_v, 0);
-                if (len_is_i32) try self.asm_.movReg32(l_r, l_r);
-                try self.asm_.store64(self.slotMem(tmp_base + 5), l_r);
-                self.gpr_used &= ~regBit(l_r);
 
                 try self.spillAll();
                 try self.asm_.store64(self.slotMem(tmp_base + 0), .rbx);
@@ -3164,6 +3205,7 @@ const Compiler = struct {
             .memory_fill => {
                 const mem_idx: u32 = if (instr.imm == .idx) instr.imm.idx else 0;
                 const mt = memTypeAt(self.mod, mem_idx) orelse return error.Ineligible;
+                try self.materializeFlags();
                 const len_v = self.popVVal();
                 const val_v = self.popVVal();
                 const dst_v = self.popVVal();
@@ -3171,18 +3213,22 @@ const Compiler = struct {
                 const tmp_base = self.total_locals + sp_after;
                 if (tmp_base + 5 > self.frame_slots) return error.FrameTooLarge;
 
+                // Store high-to-low (`len_v` -> +4, `val_v` -> +3, `dst_v` -> +2) so
+                // writing `dst` to `tmp_base + 2` never overwrites a spilled `len_v`.
+                const val_m: u16 = if (val_v == .gpr) regBit(val_v.gpr) else 0;
+                const dst_m: u16 = if (dst_v == .gpr) regBit(dst_v.gpr) else 0;
+                const l_r = try self.materializeGpr(len_v, val_m | dst_m);
+                if (mt.address == .i32) try self.asm_.movReg32(l_r, l_r);
+                try self.asm_.store64(self.slotMem(tmp_base + 4), l_r);
+                self.gpr_used &= ~regBit(l_r);
+                const v_r = try self.materializeGpr(val_v, dst_m);
+                try self.asm_.movReg32(v_r, v_r);
+                try self.asm_.store64(self.slotMem(tmp_base + 3), v_r);
+                self.gpr_used &= ~regBit(v_r);
                 const d_r = try self.materializeGpr(dst_v, 0);
                 if (mt.address == .i32) try self.asm_.movReg32(d_r, d_r);
                 try self.asm_.store64(self.slotMem(tmp_base + 2), d_r);
                 self.gpr_used &= ~regBit(d_r);
-                const v_r = try self.materializeGpr(val_v, 0);
-                try self.asm_.movReg32(v_r, v_r);
-                try self.asm_.store64(self.slotMem(tmp_base + 3), v_r);
-                self.gpr_used &= ~regBit(v_r);
-                const l_r = try self.materializeGpr(len_v, 0);
-                if (mt.address == .i32) try self.asm_.movReg32(l_r, l_r);
-                try self.asm_.store64(self.slotMem(tmp_base + 4), l_r);
-                self.gpr_used &= ~regBit(l_r);
 
                 try self.spillAll();
                 try self.asm_.store64(self.slotMem(tmp_base + 0), .rbx);
@@ -3196,6 +3242,7 @@ const Compiler = struct {
             .memory_init => {
                 const imm = instr.imm.indices;
                 const mt = memTypeAt(self.mod, imm.second) orelse return error.Ineligible;
+                try self.materializeFlags();
                 const len_v = self.popVVal();
                 const src_v = self.popVVal();
                 const dst_v = self.popVVal();
@@ -3203,18 +3250,20 @@ const Compiler = struct {
                 const tmp_base = self.total_locals + sp_after;
                 if (tmp_base + 6 > self.frame_slots) return error.FrameTooLarge;
 
+                const src_m: u16 = if (src_v == .gpr) regBit(src_v.gpr) else 0;
+                const dst_m: u16 = if (dst_v == .gpr) regBit(dst_v.gpr) else 0;
+                const l_r = try self.materializeGpr(len_v, src_m | dst_m);
+                try self.asm_.movReg32(l_r, l_r);
+                try self.asm_.store64(self.slotMem(tmp_base + 5), l_r);
+                self.gpr_used &= ~regBit(l_r);
+                const s_r = try self.materializeGpr(src_v, dst_m);
+                try self.asm_.movReg32(s_r, s_r);
+                try self.asm_.store64(self.slotMem(tmp_base + 4), s_r);
+                self.gpr_used &= ~regBit(s_r);
                 const d_r = try self.materializeGpr(dst_v, 0);
                 if (mt.address == .i32) try self.asm_.movReg32(d_r, d_r);
                 try self.asm_.store64(self.slotMem(tmp_base + 3), d_r);
                 self.gpr_used &= ~regBit(d_r);
-                const s_r = try self.materializeGpr(src_v, 0);
-                try self.asm_.movReg32(s_r, s_r);
-                try self.asm_.store64(self.slotMem(tmp_base + 4), s_r);
-                self.gpr_used &= ~regBit(s_r);
-                const l_r = try self.materializeGpr(len_v, 0);
-                try self.asm_.movReg32(l_r, l_r);
-                try self.asm_.store64(self.slotMem(tmp_base + 5), l_r);
-                self.gpr_used &= ~regBit(l_r);
 
                 try self.spillAll();
                 try self.asm_.store64(self.slotMem(tmp_base + 0), .rbx);
@@ -4358,6 +4407,9 @@ const Compiler = struct {
             .f32_eq, .f32_ne, .f32_lt, .f32_gt, .f32_le, .f32_ge,
             .f64_eq, .f64_ne, .f64_lt, .f64_gt, .f64_le, .f64_ge,
             => {
+                // `ucomiss`/`ucomisd` overwrite RFLAGS: materialize any live
+                // deferred `.flags` on `vstack` first.
+                try self.materializeFlags();
                 const is_f64 = switch (instr.op) {
                     .f64_eq, .f64_ne, .f64_lt, .f64_gt, .f64_le, .f64_ge => true,
                     else => false,

@@ -78,6 +78,13 @@ pub fn emitLoadV128Imm(asm_: *Assembler, dst: Xmm, bits: u128) !void {
         try asm_.movdFromGpr(dst, temp_gpr);
         return;
     }
+    // Avoid `movImm64(temp_gpr, 0)` (which emits `xor` and clobbers live RFLAGS).
+    if (lo == 0) {
+        try asm_.pxor(dst, dst);
+        try asm_.movImm64(temp_gpr, hi);
+        try asm_.pinsrq(dst, temp_gpr, 1);
+        return;
+    }
     try asm_.movImm64(temp_gpr, lo);
     try asm_.movqFromGpr(dst, temp_gpr);
     if (hi == lo) {

@@ -452,6 +452,8 @@ const VItem = union(enum) {
     vconst_reg: u5,
     /// Value residing in frame slot `total_locals + slot`.
     spill: u32,
+    /// 128-bit `v128` value residing in frame slot `total_locals + slot`.
+    vspill: u32,
 };
 
 const BlockKind = enum { function, block, loop, if_ };
@@ -460,6 +462,8 @@ const ControlFrame = struct {
     kind: BlockKind,
     param_count: u32,
     result_count: u32,
+    param_types: []const types.ValType = &.{},
+    result_types: []const types.ValType = &.{},
     base_sp: u32,
     loop_start: usize = 0,
     if_false_branch: ?usize = null,
@@ -702,7 +706,7 @@ const OptCompiler = struct {
             } else if (item.* == .vreg) {
                 const r = item.vreg;
                 try self.storeFrameVec128(r, self.total_locals + @as(u32, @intCast(idx)));
-                item.* = .{ .spill = @intCast(idx) };
+                item.* = .{ .vspill = @intCast(idx) };
                 return r;
             }
         }
@@ -721,7 +725,7 @@ const OptCompiler = struct {
             if (item.* == .vreg) {
                 const r = item.vreg;
                 try self.storeFrameVec128(r, self.total_locals + @as(u32, @intCast(idx)));
-                item.* = .{ .spill = @intCast(idx) };
+                item.* = .{ .vspill = @intCast(idx) };
                 return r;
             } else if (item.* == .freg) {
                 const r = item.freg;
@@ -894,7 +898,7 @@ const OptCompiler = struct {
                 try self.asm_.moveRegisterFromFloat64(r, self.pinnedFpr(idx));
                 break :blk .{ .reg = r, .owned = true };
             },
-            .vreg, .vlocal_reg, .vconst_reg => return error.Ineligible,
+            .vreg, .vlocal_reg, .vconst_reg, .vspill => return error.Ineligible,
             .const_u64 => |val| blk: {
                 const r = try self.allocReg();
                 try self.asm_.movImmediate64(r, val);
@@ -930,7 +934,7 @@ const OptCompiler = struct {
                 try self.asm_.moveFloatFromRegister64(fr, self.pinnedGpr(idx));
                 break :blk .{ .reg = fr, .owned = true };
             },
-            .vreg, .vlocal_reg, .vconst_reg => return error.Ineligible,
+            .vreg, .vlocal_reg, .vconst_reg, .vspill => return error.Ineligible,
             .const_u64 => |val| blk: {
                 if (self.findHoistedVConst(@as(u128, val))) |vr| {
                     break :blk .{ .reg = vr, .owned = false };
@@ -972,7 +976,7 @@ const OptCompiler = struct {
             .vreg => |vr| .{ .reg = vr, .owned = true },
             .vlocal_reg => |idx| .{ .reg = self.pinnedVpr(idx), .owned = false },
             .vconst_reg => |vr| .{ .reg = vr, .owned = false },
-            .spill => |slot| blk: {
+            .vspill, .spill => |slot| blk: {
                 const vr = try self.allocVReg();
                 try self.loadFrameVec128(vr, self.total_locals + slot);
                 break :blk .{ .reg = vr, .owned = true };
@@ -990,7 +994,7 @@ const OptCompiler = struct {
             },
             .vlocal_reg => |idx| try opt_simd.emitMovVec(self, dst, self.pinnedVpr(idx)),
             .vconst_reg => |vr| try opt_simd.emitMovVec(self, dst, vr),
-            .spill => |slot| try self.loadFrameVec128(dst, self.total_locals + slot),
+            .vspill, .spill => |slot| try self.loadFrameVec128(dst, self.total_locals + slot),
             else => return error.Ineligible,
         }
     }
@@ -1013,7 +1017,7 @@ const OptCompiler = struct {
             .flocal_reg => |idx| {
                 try self.asm_.moveRegisterFromFloat64(dst, self.pinnedFpr(idx));
             },
-            .vreg, .vlocal_reg, .vconst_reg => return error.Ineligible,
+            .vreg, .vlocal_reg, .vconst_reg, .vspill => return error.Ineligible,
             .const_u64 => |val| try self.asm_.movImmediate64(dst, val),
             .spill => |slot| try self.loadFrameSlot(dst, self.total_locals + slot),
         }
@@ -1037,7 +1041,7 @@ const OptCompiler = struct {
             .local_reg => |idx| {
                 try self.asm_.moveFloatFromRegister64(dst, self.pinnedGpr(idx));
             },
-            .vreg, .vlocal_reg, .vconst_reg => return error.Ineligible,
+            .vreg, .vlocal_reg, .vconst_reg, .vspill => return error.Ineligible,
             .const_u64 => |val| {
                 if (self.findHoistedVConst(@as(u128, val))) |vr| {
                     try self.emitFmovD(dst, vr);
@@ -1052,10 +1056,24 @@ const OptCompiler = struct {
         }
     }
 
+    fn isVecItem(item: VItem) bool {
+        return switch (item) {
+            .vreg, .vlocal_reg, .vconst_reg, .vspill => true,
+            else => false,
+        };
+    }
+
     /// Store any `VItem` (scalar or 128-bit `v128`) into frame slot `dst_slot`,
-    /// preserving all 128 bits for `.spill` moves when `self.has_v128` is true.
+    /// preserving all 128 bits for `.vspill` moves (and `.spill` when `has_v128`).
     fn storeItemToSlot(self: *OptCompiler, item: VItem, dst_slot: u32) OptError!void {
         switch (item) {
+            .vspill => |s| {
+                const src_slot = self.total_locals + s;
+                if (src_slot != dst_slot) {
+                    try self.loadFrameVec128(28, src_slot);
+                    try self.storeFrameVec128(28, dst_slot);
+                }
+            },
             .spill => |s| {
                 const src_slot = self.total_locals + s;
                 if (src_slot != dst_slot) {
@@ -1096,9 +1114,10 @@ const OptCompiler = struct {
     pub fn flushPrefix(self: *OptCompiler, count: usize) OptError!void {
         for (self.vstack.items[0..count], 0..) |*item, i| {
             const slot: u32 = @intCast(i);
-            if (item.* == .spill and item.spill == slot) continue;
+            const is_vec = isVecItem(item.*);
+            if ((item.* == .spill and item.spill == slot) or (item.* == .vspill and item.vspill == slot)) continue;
             try self.storeItemToSlot(item.*, self.total_locals + slot);
-            item.* = .{ .spill = slot };
+            item.* = if (is_vec) .{ .vspill = slot } else .{ .spill = slot };
         }
     }
 
@@ -1107,13 +1126,23 @@ const OptCompiler = struct {
         std.debug.assert(self.reg_used == 0 and self.freg_used == 0);
     }
 
-    fn clearVStackToSpills(self: *OptCompiler, count: u32) OptError!void {
+    fn clearVStackToSpills(self: *OptCompiler, base_sp: u32, trailing_types: []const types.ValType) OptError!void {
         self.reg_used = 0;
         self.freg_used = 0;
-        self.vstack.items.len = 0;
-        var i: u32 = 0;
-        while (i < count) : (i += 1) {
+        const prev_len = self.vstack.items.len;
+        const keep_len = @min(base_sp, prev_len);
+        for (self.vstack.items[0..keep_len], 0..) |*item, i| {
+            const slot: u32 = @intCast(i);
+            item.* = if (isVecItem(item.*)) .{ .vspill = slot } else .{ .spill = slot };
+        }
+        self.vstack.items.len = keep_len;
+        var i: u32 = @intCast(keep_len);
+        while (i < base_sp) : (i += 1) {
             try self.vstack.append(self.allocator, .{ .spill = i });
+        }
+        for (trailing_types, 0..) |vt, ti| {
+            const slot: u32 = base_sp + @as(u32, @intCast(ti));
+            try self.vstack.append(self.allocator, if (vt == .v128) .{ .vspill = slot } else .{ .spill = slot });
         }
     }
 
@@ -1153,7 +1182,8 @@ const OptCompiler = struct {
         while (i < arity) : (i += 1) {
             const item = self.vstack.items[cur_sp - arity + i];
             const dst_slot = self.total_locals + target.base_sp + i;
-            if (item == .spill and item.spill == target.base_sp + i) continue;
+            if ((item == .spill and item.spill == target.base_sp + i) or
+                (item == .vspill and item.vspill == target.base_sp + i)) continue;
             try self.storeItemToSlot(item, dst_slot);
         }
         if (target.kind == .loop) {
@@ -1368,10 +1398,9 @@ const OptCompiler = struct {
         pc: *usize,
         select_pc: usize,
     ) OptError!void {
-        const is_vec_select = (a_item == .vreg or a_item == .vlocal_reg or a_item == .vconst_reg or
-            b_item == .vreg or b_item == .vlocal_reg or b_item == .vconst_reg) or
-            (select_instr.op == .typed_select and select_instr.imm.type == .v128) or
-            (self.has_v128 and a_item == .spill and b_item == .spill);
+        const is_vec_select = (a_item == .vreg or a_item == .vlocal_reg or a_item == .vconst_reg or a_item == .vspill or
+            b_item == .vreg or b_item == .vlocal_reg or b_item == .vconst_reg or b_item == .vspill) or
+            (select_instr.op == .typed_select and select_instr.imm.type == .v128);
         if (is_vec_select) {
             const ar = try self.materializeReadVec(a_item);
             const br = try self.materializeReadVec(b_item);
@@ -2012,7 +2041,7 @@ const OptCompiler = struct {
                             frame.if_false_branch = null;
                         }
                         frame.is_unreachable = false;
-                        try self.clearVStackToSpills(frame.base_sp + frame.param_count);
+                        try self.clearVStackToSpills(frame.base_sp, frame.param_types);
                     }
                     return;
                 },
@@ -2040,6 +2069,8 @@ const OptCompiler = struct {
                     .kind = .if_,
                     .param_count = @intCast(bt.params.len),
                     .result_count = @intCast(bt.results.len),
+                    .param_types = bt.params,
+                    .result_types = bt.results,
                     .base_sp = base_sp,
                     .if_false_branch = false_br,
                     .if_false_is_cond = true,
@@ -2088,6 +2119,8 @@ const OptCompiler = struct {
                     .kind = .block,
                     .param_count = @intCast(bt.params.len),
                     .result_count = @intCast(bt.results.len),
+                    .param_types = bt.params,
+                    .result_types = bt.results,
                     .base_sp = @intCast(self.vstack.items.len - bt.params.len),
                 });
             },
@@ -2099,6 +2132,8 @@ const OptCompiler = struct {
                     .kind = .loop,
                     .param_count = @intCast(bt.params.len),
                     .result_count = @intCast(bt.results.len),
+                    .param_types = bt.params,
+                    .result_types = bt.results,
                     .base_sp = @intCast(self.vstack.items.len - bt.params.len),
                     .loop_start = self.asm_.position(),
                 });
@@ -2114,6 +2149,8 @@ const OptCompiler = struct {
                     .kind = .if_,
                     .param_count = @intCast(bt.params.len),
                     .result_count = @intCast(bt.results.len),
+                    .param_types = bt.params,
+                    .result_types = bt.results,
                     .base_sp = @intCast(self.vstack.items.len - bt.params.len),
                     .if_false_branch = false_br,
                     .if_false_is_cond = false,
@@ -2130,7 +2167,7 @@ const OptCompiler = struct {
                         self.asm_.patchCompareBranch(fb, self.asm_.position()) catch return error.CodeTooLarge;
                     frame.if_false_branch = null;
                 }
-                try self.clearVStackToSpills(frame.base_sp + frame.param_count);
+                try self.clearVStackToSpills(frame.base_sp, frame.param_types);
             },
             .end => try self.compileEnd(),
             .br => {
@@ -2295,7 +2332,8 @@ const OptCompiler = struct {
 
                 var r: u32 = 0;
                 while (r < callee_results) : (r += 1) {
-                    try self.pushItem(.{ .spill = arg_base + r });
+                    const is_vec = callee_ty.results[r] == .v128;
+                    try self.pushItem(if (is_vec) .{ .vspill = arg_base + r } else .{ .spill = arg_base + r });
                 }
             },
             .call_indirect => {
@@ -2336,7 +2374,8 @@ const OptCompiler = struct {
 
                 var r: u32 = 0;
                 while (r < callee_results) : (r += 1) {
-                    try self.pushItem(.{ .spill = arg_base + r });
+                    const is_vec = callee_ty.results[r] == .v128;
+                    try self.pushItem(if (is_vec) .{ .vspill = arg_base + r } else .{ .spill = arg_base + r });
                 }
             },
             .return_call => {
@@ -4421,7 +4460,7 @@ const OptCompiler = struct {
         for (frame.end_branches.items) |br_at| {
             self.asm_.patchBranch(br_at, end_pos) catch return error.CodeTooLarge;
         }
-        try self.clearVStackToSpills(frame.base_sp + frame.result_count);
+        try self.clearVStackToSpills(frame.base_sp, frame.result_types);
     }
 };
 

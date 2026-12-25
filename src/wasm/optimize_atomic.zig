@@ -170,11 +170,13 @@ pub fn compileAtomic(c: anytype, instrs: []const types.Instr, pc: *usize) !void 
             if (c.has_lse) {
                 // ARMv8.1-A LSE single-instruction acquire-release atomics (#490 / #1200 / #1207):
                 // LDADDAL (add, sub via NEG), LDCLRAL (and via MVN), LDSETAL (or),
-                // LDEORAL (xor), SWPAL (xchg). Fuse trailing `drop` to Rt=XZR (31)!
+                // LDEORAL (xor), SWPAL (xchg). Never encode Rt=XZR (31) on a fused
+                // `drop`: ARM64 aliases Rt=31 to Release-only ST*L, violating Wasm
+                // seq_cst Acquire semantics — use dead caller-saved scratch x14 instead.
                 const is_dropped = pc.* + 1 < instrs.len and instrs[pc.* + 1].op == .drop;
                 const fused = if (is_dropped) null else try c.tryFuseDestLocal(instrs, pc.*);
                 const rd: u5 = if (is_dropped)
-                    31
+                    14
                 else if (fused) |k|
                     c.pinnedGpr(k)
                 else if (vr.owned)
