@@ -18652,15 +18652,42 @@ pub const Interpreter = struct {
     pub fn proxySetProto(self: *Interpreter, o: *value.Object, new_proto: ?*value.Object) EvalError!bool {
         try self.proxyDepth();
         const target = o.proxyTarget() orelse return self.throwError("TypeError", "Cannot perform 'setPrototypeOf' on a proxy that has been revoked");
+        const handler = o.proxyHandler() orelse return self.throwError("TypeError", "Cannot perform 'setPrototypeOf' on a proxy that has been revoked");
         const proto_v: Value = if (new_proto) |p| Value.obj(p) else Value.nul();
-        const trap = (try self.proxyTrap(o, "setPrototypeOf")) orelse return self.setPrototypeOfObject(target, new_proto);
-        const ok = (try self.callValueWithThis(trap, &.{ Value.obj(target), proto_v }, Value.obj(o.proxyHandler().?))).toBoolean();
+        const roots = try self.pushTempRootSlice(&.{ Value.obj(target), Value.obj(handler), proto_v, Value.undef() });
+        defer self.restoreTempRoots(roots);
+        const trap = (try self.proxyTrapFromHandler(self.tempRoot(roots + 1, Value.obj(handler)), "setPrototypeOf")) orelse {
+            const live_proto_v = self.tempRoot(roots + 2, proto_v);
+            const live_proto: ?*value.Object = if (live_proto_v.isObject()) live_proto_v.asObj() else null;
+            return self.setPrototypeOfObject(self.tempRoot(roots, Value.obj(target)).asObj(), live_proto);
+        };
+        self.setTempRoot(roots + 3, trap);
+        const ok = (try self.callValueWithThis(
+            self.tempRoot(roots + 3, trap),
+            &.{ self.tempRoot(roots, Value.obj(target)), self.tempRoot(roots + 2, proto_v) },
+            self.tempRoot(roots + 1, Value.obj(handler)),
+        )).toBoolean();
         if (!ok) return false;
-        if (try self.ordinaryIsExtensible(target)) return true;
-        const target_proto = try self.ordinaryProtoValue(target);
-        if (!sameProtoValue(new_proto, target_proto))
+        if (try self.ordinaryIsExtensible(self.tempRoot(roots, Value.obj(target)).asObj())) return true;
+        const target_proto = try self.ordinaryProtoValue(self.tempRoot(roots, Value.obj(target)).asObj());
+        const live_proto_v = self.tempRoot(roots + 2, proto_v);
+        const live_proto: ?*value.Object = if (live_proto_v.isObject()) live_proto_v.asObj() else null;
+        if (!sameProtoValue(live_proto, target_proto))
             return self.throwError("TypeError", "Proxy 'setPrototypeOf' trap returned true when its target is non-extensible and the new prototype value is not the same as the current prototype value. It should have returned false");
         return true;
+    }
+
+    fn proxyTargetOwnDescriptorForInvariant(self: *Interpreter, target_v: Value, key: []const u8, key_v: Value) EvalError!Value {
+        const target = target_v.asObj();
+        // Fast path: ordinary non-exotic target without own property `key`.
+        if (target.proxyHandler() == null and !target.proxy_revoked and
+            !target.is_array and target.boxedPrimitive() == null and
+            target.typedArray() == null and target.moduleNs() == null and
+            target.hostClassHooks() == null and !objectHasOwn(target, key))
+        {
+            return Value.undef();
+        }
+        return builtins.objectGetOwnPropertyDescriptor(@ptrCast(self), Value.undef(), &.{ target_v, key_v });
     }
 
     fn proxyGet(self: *Interpreter, o: *value.Object, key: []const u8, receiver: Value) EvalError!Value {
@@ -18668,24 +18695,50 @@ pub const Interpreter = struct {
         self.depth += 1;
         defer self.depth -= 1;
         const target = o.proxyTarget() orelse return self.throwError("TypeError", "Proxy has already been revoked. No more operations are allowed to be performed on it");
-        if (try self.proxyTrap(o, "get")) |trap| {
-            const res = try self.callValueWithThis(trap, &.{ Value.obj(target), try self.keyToValue(key), receiver }, Value.obj(o.proxyHandler().?));
-            // [[Get]] invariant (9.5.8): a non-configurable non-writable data
-            // property must report its value; a non-configurable accessor with
-            // no getter must report undefined.
-            try self.checkRestricted(target); // target.[[GetOwnProperty]] follows the trap
-            if (target.proxyHandler() == null and !target.proxy_revoked and objectHasOwn(target, key) and !target.getAttr(key).configurable) {
-                if (target.getAccessor(key)) |acc| {
-                    if ((acc.get == null or acc.get.?.isUndefined()) and !res.isUndefined())
-                        return self.throwError("TypeError", "Proxy handler's 'get' result of a non-configurable accessor property without a getter should be undefined");
-                } else if (!target.getAttr(key).writable) {
-                    if (target.getOwn(key)) |tv| if (!value.sameValue(res, tv))
-                        return self.throwError("TypeError", "Proxy handler's 'get' result of a non-configurable and non-writable property should be the same value as the target's property");
+        const handler = o.proxyHandler() orelse return self.throwError("TypeError", "Proxy has already been revoked. No more operations are allowed to be performed on it");
+        const roots = try self.pushTempRootSlice(&.{ Value.obj(target), Value.obj(handler), receiver, Value.undef(), Value.undef(), Value.undef() });
+        defer self.restoreTempRoots(roots);
+        if (try self.proxyTrapFromHandler(self.tempRoot(roots + 1, Value.obj(handler)), "get")) |trap| {
+            self.setTempRoot(roots + 3, trap);
+            const key_v = try self.keyToValue(key);
+            self.setTempRoot(roots + 4, key_v);
+            const res = try self.callValueWithThis(
+                self.tempRoot(roots + 3, trap),
+                &.{ self.tempRoot(roots, Value.obj(target)), self.tempRoot(roots + 4, key_v), self.tempRoot(roots + 2, receiver) },
+                self.tempRoot(roots + 1, Value.obj(handler)),
+            );
+            self.setTempRoot(roots + 5, res);
+            // [[Get]] invariant (9.5.8): query target.[[GetOwnProperty]] for
+            // ordinary, exotic, and nested-Proxy targets alike.
+            const live_target_v = self.tempRoot(roots, Value.obj(target));
+            try self.checkRestricted(live_target_v.asObj());
+            const target_desc = try self.proxyTargetOwnDescriptorForInvariant(
+                self.tempRoot(roots, Value.obj(target)),
+                key,
+                self.tempRoot(roots + 4, key_v),
+            );
+            const live_res = self.tempRoot(roots + 5, res);
+            if (target_desc.isObject()) {
+                const desc_obj = target_desc.asObj();
+                const configurable = if (desc_obj.getOwn("configurable")) |c| c.toBoolean() else false;
+                if (!configurable) {
+                    if (desc_obj.getOwn("get") != null or desc_obj.getOwn("set") != null) {
+                        const getter = desc_obj.getOwn("get") orelse Value.undef();
+                        if (getter.isUndefined() and !live_res.isUndefined())
+                            return self.throwError("TypeError", "Proxy handler's 'get' result of a non-configurable accessor property without a getter should be undefined");
+                    } else {
+                        const writable = if (desc_obj.getOwn("writable")) |w| w.toBoolean() else false;
+                        if (!writable) {
+                            const tv = desc_obj.getOwn("value") orelse Value.undef();
+                            if (!value.sameValue(live_res, tv))
+                                return self.throwError("TypeError", "Proxy handler's 'get' result of a non-configurable and non-writable property should be the same value as the target's property");
+                        }
+                    }
                 }
             }
-            return res;
+            return live_res;
         }
-        return self.getPropertyWithReceiver(Value.obj(target), key, receiver);
+        return self.getPropertyWithReceiver(self.tempRoot(roots, Value.obj(target)), key, self.tempRoot(roots + 2, receiver));
     }
 
     fn proxySet(self: *Interpreter, o: *value.Object, key: []const u8, v: Value, receiver: Value) EvalError!bool {
@@ -18693,23 +18746,50 @@ pub const Interpreter = struct {
         self.depth += 1;
         defer self.depth -= 1;
         const target = o.proxyTarget() orelse return self.throwError("TypeError", "Proxy has already been revoked. No more operations are allowed to be performed on it");
-        if (try self.proxyTrap(o, "set")) |trap| {
-            const ok = (try self.callValueWithThis(trap, &.{ Value.obj(target), try self.keyToValue(key), v, receiver }, Value.obj(o.proxyHandler().?))).toBoolean();
-            // [[Set]] invariant (9.5.9): a successful set can't disagree with a
-            // non-configurable non-writable data property, nor target a
-            // non-configurable accessor that has no setter.
-            if (ok) try self.checkRestricted(target);
-            if (ok and target.proxyHandler() == null and !target.proxy_revoked and objectHasOwn(target, key) and !target.getAttr(key).configurable) {
-                if (target.getAccessor(key)) |acc| {
-                    if (acc.set == null or acc.set.?.isUndefined()) return self.throwError("TypeError", "Proxy handler's 'set' method on a non-configurable accessor property without a setter should return false");
-                } else if (!target.getAttr(key).writable) {
-                    if (target.getOwn(key)) |tv| if (!value.sameValue(v, tv))
-                        return self.throwError("TypeError", "Proxy handler's 'set' on a non-configurable and non-writable property on 'target' should either return false or be the same value already on the 'target'");
+        const handler = o.proxyHandler() orelse return self.throwError("TypeError", "Proxy has already been revoked. No more operations are allowed to be performed on it");
+        const roots = try self.pushTempRootSlice(&.{ Value.obj(target), Value.obj(handler), v, receiver, Value.undef(), Value.undef() });
+        defer self.restoreTempRoots(roots);
+        if (try self.proxyTrapFromHandler(self.tempRoot(roots + 1, Value.obj(handler)), "set")) |trap| {
+            self.setTempRoot(roots + 4, trap);
+            const key_v = try self.keyToValue(key);
+            self.setTempRoot(roots + 5, key_v);
+            const ok = (try self.callValueWithThis(
+                self.tempRoot(roots + 4, trap),
+                &.{ self.tempRoot(roots, Value.obj(target)), self.tempRoot(roots + 5, key_v), self.tempRoot(roots + 2, v), self.tempRoot(roots + 3, receiver) },
+                self.tempRoot(roots + 1, Value.obj(handler)),
+            )).toBoolean();
+            // [[Set]] invariant (9.5.9): query target.[[GetOwnProperty]] for
+            // ordinary, exotic, and nested-Proxy targets alike.
+            if (ok) {
+                try self.checkRestricted(self.tempRoot(roots, Value.obj(target)).asObj());
+                const target_desc = try self.proxyTargetOwnDescriptorForInvariant(
+                    self.tempRoot(roots, Value.obj(target)),
+                    key,
+                    self.tempRoot(roots + 5, key_v),
+                );
+                const live_v = self.tempRoot(roots + 2, v);
+                if (target_desc.isObject()) {
+                    const desc_obj = target_desc.asObj();
+                    const configurable = if (desc_obj.getOwn("configurable")) |c| c.toBoolean() else false;
+                    if (!configurable) {
+                        if (desc_obj.getOwn("get") != null or desc_obj.getOwn("set") != null) {
+                            const setter = desc_obj.getOwn("set") orelse Value.undef();
+                            if (setter.isUndefined())
+                                return self.throwError("TypeError", "Proxy handler's 'set' method on a non-configurable accessor property without a setter should return false");
+                        } else {
+                            const writable = if (desc_obj.getOwn("writable")) |w| w.toBoolean() else false;
+                            if (!writable) {
+                                const tv = desc_obj.getOwn("value") orelse Value.undef();
+                                if (!value.sameValue(live_v, tv))
+                                    return self.throwError("TypeError", "Proxy handler's 'set' on a non-configurable and non-writable property on 'target' should either return false or be the same value already on the 'target'");
+                            }
+                        }
+                    }
                 }
             }
             return ok;
         }
-        return self.setMemberResult(Value.obj(target), key, v, receiver);
+        return self.setMemberResult(self.tempRoot(roots, Value.obj(target)), key, self.tempRoot(roots + 2, v), self.tempRoot(roots + 3, receiver));
     }
 
     fn proxyHas(self: *Interpreter, o: *value.Object, key: []const u8) EvalError!bool {
@@ -18717,18 +18797,37 @@ pub const Interpreter = struct {
         self.depth += 1;
         defer self.depth -= 1;
         const target = o.proxyTarget() orelse return self.throwError("TypeError", "Proxy has already been revoked. No more operations are allowed to be performed on it");
-        if (try self.proxyTrap(o, "has")) |trap| {
-            const b = (try self.callValueWithThis(trap, &.{ Value.obj(target), try self.keyToValue(key) }, Value.obj(o.proxyHandler().?))).toBoolean();
+        const handler = o.proxyHandler() orelse return self.throwError("TypeError", "Proxy has already been revoked. No more operations are allowed to be performed on it");
+        const roots = try self.pushTempRootSlice(&.{ Value.obj(target), Value.obj(handler), Value.undef(), Value.undef() });
+        defer self.restoreTempRoots(roots);
+        if (try self.proxyTrapFromHandler(self.tempRoot(roots + 1, Value.obj(handler)), "has")) |trap| {
+            self.setTempRoot(roots + 2, trap);
+            const key_v = try self.keyToValue(key);
+            self.setTempRoot(roots + 3, key_v);
+            const b = (try self.callValueWithThis(
+                self.tempRoot(roots + 2, trap),
+                &.{ self.tempRoot(roots, Value.obj(target)), self.tempRoot(roots + 3, key_v) },
+                self.tempRoot(roots + 1, Value.obj(handler)),
+            )).toBoolean();
             // [[HasProperty]] invariant (9.5.7): can't hide a non-configurable
             // own property, nor an own property of a non-extensible target.
-            if (!b) try self.checkRestricted(target);
-            if (!b and target.proxyHandler() == null and !target.proxy_revoked and objectHasOwn(target, key)) {
-                if (!target.getAttr(key).configurable) return self.throwError("TypeError", "Proxy 'has' must return 'true' for non-configurable properties");
-                if (!try self.ordinaryIsExtensible(target)) return self.throwError("TypeError", "proxy 'has' cannot report an own property of a non-extensible target as absent");
+            if (!b) {
+                try self.checkRestricted(self.tempRoot(roots, Value.obj(target)).asObj());
+                const target_desc = try self.proxyTargetOwnDescriptorForInvariant(
+                    self.tempRoot(roots, Value.obj(target)),
+                    key,
+                    self.tempRoot(roots + 3, key_v),
+                );
+                if (target_desc.isObject()) {
+                    const configurable = if (target_desc.asObj().getOwn("configurable")) |c| c.toBoolean() else false;
+                    if (!configurable) return self.throwError("TypeError", "Proxy 'has' must return 'true' for non-configurable properties");
+                    if (!try self.ordinaryIsExtensible(self.tempRoot(roots, Value.obj(target)).asObj()))
+                        return self.throwError("TypeError", "proxy 'has' cannot report an own property of a non-extensible target as absent");
+                }
             }
             return b;
         }
-        return self.hasPropertyResult(target, key);
+        return self.hasPropertyResult(self.tempRoot(roots, Value.obj(target)).asObj(), key);
     }
 
     fn proxyDelete(self: *Interpreter, o: *value.Object, key: []const u8) EvalError!bool {
@@ -18736,17 +18835,37 @@ pub const Interpreter = struct {
         self.depth += 1;
         defer self.depth -= 1;
         const target = o.proxyTarget() orelse return self.throwError("TypeError", "Proxy has already been revoked. No more operations are allowed to be performed on it");
-        if (try self.proxyTrap(o, "deleteProperty")) |trap| {
-            const b = (try self.callValueWithThis(trap, &.{ Value.obj(target), try self.keyToValue(key) }, Value.obj(o.proxyHandler().?))).toBoolean();
+        const handler = o.proxyHandler() orelse return self.throwError("TypeError", "Proxy has already been revoked. No more operations are allowed to be performed on it");
+        const roots = try self.pushTempRootSlice(&.{ Value.obj(target), Value.obj(handler), Value.undef(), Value.undef() });
+        defer self.restoreTempRoots(roots);
+        if (try self.proxyTrapFromHandler(self.tempRoot(roots + 1, Value.obj(handler)), "deleteProperty")) |trap| {
+            self.setTempRoot(roots + 2, trap);
+            const key_v = try self.keyToValue(key);
+            self.setTempRoot(roots + 3, key_v);
+            const b = (try self.callValueWithThis(
+                self.tempRoot(roots + 2, trap),
+                &.{ self.tempRoot(roots, Value.obj(target)), self.tempRoot(roots + 3, key_v) },
+                self.tempRoot(roots + 1, Value.obj(handler)),
+            )).toBoolean();
             // [[Delete]] invariant (9.5.10): can't report deleting a
             // non-configurable property, nor any property of a non-extensible target.
-            if (b and target.proxyHandler() == null and !target.proxy_revoked and objectHasOwn(target, key)) {
-                if (!target.getAttr(key).configurable) return self.throwError("TypeError", "Proxy handler's 'deleteProperty' method should return false when the target's property is not configurable");
-                if (!try self.ordinaryIsExtensible(target)) return self.throwError("TypeError", "proxy 'deleteProperty' cannot delete a property of a non-extensible target");
+            if (b) {
+                try self.checkRestricted(self.tempRoot(roots, Value.obj(target)).asObj());
+                const target_desc = try self.proxyTargetOwnDescriptorForInvariant(
+                    self.tempRoot(roots, Value.obj(target)),
+                    key,
+                    self.tempRoot(roots + 3, key_v),
+                );
+                if (target_desc.isObject()) {
+                    const configurable = if (target_desc.asObj().getOwn("configurable")) |c| c.toBoolean() else false;
+                    if (!configurable) return self.throwError("TypeError", "Proxy handler's 'deleteProperty' method should return false when the target's property is not configurable");
+                    if (!try self.ordinaryIsExtensible(self.tempRoot(roots, Value.obj(target)).asObj()))
+                        return self.throwError("TypeError", "proxy 'deleteProperty' cannot delete a property of a non-extensible target");
+                }
             }
             return b;
         }
-        return self.deleteOwn(target, key);
+        return self.deleteOwn(self.tempRoot(roots, Value.obj(target)).asObj(), key);
     }
 
     /// Sort canonical array-index keys in spec order and collapse overlaps from
@@ -23827,20 +23946,34 @@ pub const Interpreter = struct {
         std.debug.assert(string.isString());
         if (eq(name, "repeat")) return try self.stringRepeatValue(string, args);
         if (eq(name, "concat")) return try self.stringConcatValue(string, args);
-        // A flat latin1 cell stores one byte per code unit, so `asWtf8` has to
-        // re-encode the WHOLE receiver — O(n) per call, which turns a loop of
-        // short slices into O(n^2). Methods that only need fixed-width index
-        // math read the stored image directly instead; everything else keeps the
-        // WTF-8 view, so no other reader can meet a flat byte.
+        // Root receiver string and protocol receiver across argument coercions
+        // and callbacks; when GC is active and arguments/protocol hooks can run
+        // arbitrary JS, copy the receiver bytes out of GC-managed StringCell
+        // memory so `bytes` never dangles across compaction.
+        var str_roots: OperandFrame(2) = .{};
+        str_roots.enter(self);
+        defer str_roots.leave(self);
+        str_roots.slot(0).* = string;
+        str_roots.slot(1).* = protocol_receiver orelse Value.undef();
         const flat = string.strIsFlatLatin1() and stringMethodReadsFlatImage(name);
         const tmp_alloc = gc_mod.temporaryAllocator(self.arena);
         const owned_wtf8: ?[]u8 = if (!flat and !stringMethodUsesCodeUnitCell(name) and string.strIsFlatLatin1())
             try strcell.latin1FlatToWtf8(tmp_alloc, string.asStr())
+        else if (self.gc != null and (args.len > 0 or check_protocol))
+            try tmp_alloc.dupe(u8, string.asStr())
         else
             null;
         defer if (owned_wtf8) |buf| if (self.gc != null) tmp_alloc.free(buf);
         const bytes = owned_wtf8 orelse string.asStr();
-        return self.stringMethod(bytes, name, args, check_protocol, string.asStringCell(), protocol_receiver, flat);
+        return self.stringMethod(
+            bytes,
+            name,
+            args,
+            check_protocol,
+            str_roots.slot(0).*.asStringCell(),
+            if (protocol_receiver != null) str_roots.slot(1).* else null,
+            flat,
+        );
     }
 
     fn canonicalStringByteLength(string: Value) EvalError!usize {
@@ -24016,8 +24149,13 @@ pub const Interpreter = struct {
         return self.stringConcatReceiverValue(string, args, true);
     }
 
-    fn stringRepeatValue(self: *Interpreter, string: Value, args: []const Value) EvalError!Value {
+    fn stringRepeatValue(self: *Interpreter, string_in: Value, args: []const Value) EvalError!Value {
+        var str_root: OperandFrame(1) = .{};
+        str_root.enter(self);
+        defer str_root.leave(self);
+        str_root.slot(0).* = string_in;
         const count_number = try self.toNumberV(arg0(args));
+        const string = str_root.slot(0).*;
         const count_integer = if (std.math.isNan(count_number)) @as(f64, 0) else @trunc(count_number);
         if (count_integer < 0 or std.math.isInf(count_integer))
             return self.throwError("RangeError", "String.prototype.repeat argument must be greater than or equal to 0 and not be Infinity");
@@ -24579,13 +24717,20 @@ pub const Interpreter = struct {
 
             var end_of_last_match: usize = 0;
             var slice_cursor = RxCursor{ .ascii = s_ascii };
-            const matched_value = if (is_func and match_positions.len != 0) try Value.strAlloc(self.arena, pat) else Value.undef();
-            const source_value = if (is_func and match_positions.len != 0) try Value.strAlloc(self.arena, s) else Value.undef();
+            var repl_call_roots: OperandFrame(3) = .{};
+            repl_call_roots.enter(self);
+            defer repl_call_roots.leave(self);
+            repl_call_roots.slot(0).* = repl_val;
+            repl_call_roots.slot(1).* = if (is_func and match_positions.len != 0) try Value.strAlloc(self.arena, pat) else Value.undef();
+            repl_call_roots.slot(2).* = if (is_func and match_positions.len != 0) try Value.strAlloc(self.arena, s) else Value.undef();
             for (match_positions) |compact_position| {
                 const position: usize = compact_position;
                 try appendUtf16SliceFrom(&buf, out_alloc, s, &slice_cursor, end_of_last_match, position);
                 if (is_func) {
-                    const r = try self.callValue(repl_val, &.{ matched_value, Value.num(@floatFromInt(position)), source_value });
+                    const r = try self.callValue(
+                        repl_call_roots.slot(0).*,
+                        &.{ repl_call_roots.slot(1).*, Value.num(@floatFromInt(position)), repl_call_roots.slot(2).* },
+                    );
                     try buf.appendSlice(out_alloc, try self.toStringWtf8Rooted(r, &str_repl_roots_buf[2]));
                 } else {
                     try self.getSubstitutionValues(&buf, out_alloc, template, pat, s, position, &.{}, Value.undef());
@@ -28683,16 +28828,31 @@ fn proxyRevocableFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
         return self.throwError("TypeError", "A Proxy's 'target' should be an Object");
     if (!builtins.isRealObject(handler))
         return self.throwError("TypeError", "A Proxy's 'handler' should be an Object");
+    var roots: OperandFrame(5) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = target;
+    roots.slot(1).* = handler;
     const p = try gc_mod.allocObj(self.arena);
-    p.* = .{ .behavior = .{ .proxy_callable = target.asObj().isCallableObject() } };
-    try p.setProxyState(self.arena, target.asObj(), handler.asObj(), isConstructorValue(target));
+    roots.slot(2).* = Value.obj(p);
+    p.* = .{ .behavior = .{ .proxy_callable = roots.slot(0).*.asObj().isCallableObject() } };
+    try roots.slot(2).*.asObj().setProxyState(
+        self.arena,
+        roots.slot(0).*.asObj(),
+        roots.slot(1).*.asObj(),
+        isConstructorValue(roots.slot(0).*),
+    );
     const revoke = try gc_mod.allocObj(self.arena);
-    revoke.* = .{ .native = proxyRevokeFn, .private_data = @ptrCast(p) };
-    try installNativeProps(self.arena, self.root_shape, revoke, "", 0);
-    const result = (try self.newObject()).asObj();
-    try self.setProp(result, "proxy", Value.obj(p));
-    try self.setProp(result, "revoke", Value.obj(revoke));
-    return Value.obj(result);
+    roots.slot(3).* = Value.obj(revoke);
+    revoke.* = .{ .native = proxyRevokeFn };
+    // Store the revocable Proxy in a GC-traced/relocated internal element slot
+    // (never raw `private_data`) so moving GC rewrites it and revoke clears it.
+    try roots.slot(3).*.asObj().appendInternalElement(self.arena, roots.slot(2).*);
+    try installNativeProps(self.arena, self.root_shape, roots.slot(3).*.asObj(), "", 0);
+    roots.slot(4).* = try self.newObject();
+    try self.setProp(roots.slot(4).*.asObj(), "proxy", roots.slot(2).*);
+    try self.setProp(roots.slot(4).*.asObj(), "revoke", roots.slot(3).*);
+    return roots.slot(4).*;
 }
 
 fn proxyRevokeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -28700,10 +28860,13 @@ fn proxyRevokeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.active_native) |nf| {
-        if (nf.private_data) |pd| {
-            const p: *value.Object = @ptrCast(@alignCast(pd));
-            p.proxy_revoked = true;
-            p.clearProxyState();
+        if (nf.elementAt(0)) |pv| {
+            if (pv.isObject()) {
+                const p = pv.asObj();
+                p.proxy_revoked = true;
+                p.clearProxyState();
+            }
+            _ = nf.setElementAt(0, Value.undef());
         }
     }
     return Value.undef();
@@ -29905,33 +30068,42 @@ fn dataViewConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Constructor DataView requires 'new'");
     const buf_v = if (args.len > 0) args[0] else Value.undef();
     if (!buf_v.isObject() or buf_v.asObj().arrayBuffer() == null) return self.throwError("TypeError", "First argument to DataView must be an ArrayBuffer");
-    const ab = buf_v.asObj().arrayBuffer().?;
+    var roots: OperandFrame(4) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = buf_v;
+    roots.slot(1).* = if (args.len > 2) args[2] else Value.undef();
     const offset = try toIndexArg(self, if (args.len > 1) args[1] else Value.undef(), "byteOffset");
-    ab.lockBuffer();
-    const initial_detached = ab.isDetached();
-    const buf_len = if (initial_detached) 0 else ab.bytes().len;
-    ab.unlockBuffer();
+    const ab0 = roots.slot(0).*.asObj().arrayBuffer().?;
+    ab0.lockBuffer();
+    const initial_detached = ab0.isDetached();
+    const buf_len = if (initial_detached) 0 else ab0.bytes().len;
+    ab0.unlockBuffer();
     if (initial_detached) return self.throwError("TypeError", "Buffer is already detached");
     if (offset > @as(u64, @intCast(buf_len))) return self.throwError("RangeError", "byteOffset exceeds source ArrayBuffer byteLength");
     var view_len: usize = buf_len - @as(usize, @intCast(offset));
     // Omitting byteLength on a resizable buffer makes the view length-tracking.
-    const track = (args.len <= 2 or args[2].isUndefined()) and ab.max_byte_length != null;
-    if (args.len > 2 and !args[2].isUndefined()) {
-        const vl = try toIndexArg(self, args[2], "byteLength");
-        ab.lockBuffer();
-        const length_detached = ab.isDetached();
-        const length_buf_len = if (length_detached) 0 else ab.bytes().len;
-        ab.unlockBuffer();
+    const track = (args.len <= 2 or roots.slot(1).*.isUndefined()) and ab0.max_byte_length != null;
+    if (args.len > 2 and !roots.slot(1).*.isUndefined()) {
+        const vl = try toIndexArg(self, roots.slot(1).*, "byteLength");
+        const ab1 = roots.slot(0).*.asObj().arrayBuffer().?;
+        ab1.lockBuffer();
+        const length_detached = ab1.isDetached();
+        const length_buf_len = if (length_detached) 0 else ab1.bytes().len;
+        ab1.unlockBuffer();
         if (length_detached) return self.throwError("TypeError", "Buffer is already detached");
         if (offset + vl > @as(u64, @intCast(length_buf_len))) return self.throwError("RangeError", "Length out of range of buffer");
         view_len = @intCast(vl);
     }
-    const o = (try self.newObject()).asObj();
-    if (self.new_target.isObject()) o.setProtoAtomic(try self.ctorRealmIntrinsicProto(self.new_target.asObj(), "DataView"));
+    const proto = if (self.new_target.isObject()) try self.ctorRealmIntrinsicProto(self.new_target.asObj(), "DataView") else null;
+    roots.slot(2).* = if (proto) |p| Value.obj(p) else Value.undef();
+    roots.slot(3).* = try self.newObject();
+    if (proto != null) roots.slot(3).*.asObj().setProtoAtomic(roots.slot(2).*.asObj());
     // The detached/out-of-bounds re-check after OrdinaryCreateFromConstructor is
     // spec'd: reading newTarget.prototype can run user code that detaches or
     // resizes the buffer. Snapshot under the buffer lock so no-GIL peers cannot
     // swap the backing slice while this constructor reads its length.
+    const ab = roots.slot(0).*.asObj().arrayBuffer().?;
     ab.lockBuffer();
     const final_detached = ab.isDetached();
     const live_len = if (final_detached) 0 else ab.bytes().len;
@@ -29940,10 +30112,12 @@ fn dataViewConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     if (offset > @as(u64, @intCast(live_len))) return self.throwError("RangeError", "byteOffset exceeds source ArrayBuffer byteLength");
     if (!track and offset + @as(u64, @intCast(view_len)) > @as(u64, @intCast(live_len)))
         return self.throwError("RangeError", "Length out of range of buffer");
-    const dv = try (try o.dataViewAllocator(self.arena)).create(value.DataViewData);
-    dv.* = .{ .buffer = buf_v.asObj(), .byte_offset = @intCast(offset), .byte_length = view_len, .track_length = track };
-    try o.setDataView(self.arena, dv);
-    return Value.obj(o);
+    const live_o = roots.slot(3).*.asObj();
+    const dv = try (try live_o.dataViewAllocator(self.arena)).create(value.DataViewData);
+    dv.* = .{ .buffer = roots.slot(0).*.asObj(), .byte_offset = @intCast(offset), .byte_length = view_len, .track_length = track };
+    try roots.slot(3).*.asObj().setDataView(self.arena, dv);
+    gc_mod.barrierCellFrom(roots.slot(3).*.asObj(), roots.slot(0).*.asObj());
+    return roots.slot(3).*;
 }
 
 /// A `DataView.prototype.get<Type>(byteOffset, littleEndian)` accessor.
@@ -30110,34 +30284,51 @@ fn dataViewByteOffsetGetter(ctx: *anyopaque, this: Value, args: []const Value) v
 
 /// Build a lazy iterator-helper object (`map`/`filter`/…) wrapping `src`.
 fn makeIterHelper(self: *Interpreter, src: Value, kind: value.IterHelper.Kind, func: Value, limit: f64) EvalError!Value {
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = src;
+    roots.slot(1).* = func;
     const o = (try self.newObject()).asObj();
+    roots.slot(2).* = Value.obj(o);
     const h = try gc_mod.allocIterHelper(self.arena);
-    h.* = .{ .src = src, .kind = kind, .func = func, .limit = limit };
+    h.* = .{ .src = roots.slot(0).*, .kind = kind, .func = roots.slot(1).*, .limit = limit };
+    // Attach `h` to rooted `o` BEFORE calling `getProperty(src, "next")` so
+    // moving GC traces and relocates `h` and its Value fields across user getters.
+    try roots.slot(2).*.asObj().setIteratorHelper(self.arena, h);
     // GetIteratorDirect: capture the source iterator's `next` method once at
     // creation (the concat/zip kinds hold an array of iterables, not a single
     // iterator, so they capture per-source instead).
     switch (kind) {
         .concat, .zip, .zip_keyed => {},
-        else => if (src.isObject()) {
-            h.next_method = try self.getProperty(src, "next");
+        else => if (roots.slot(0).*.isObject()) {
+            const next_m = try self.getProperty(roots.slot(0).*, "next");
+            const live_h = roots.slot(2).*.asObj().iteratorHelper().?;
+            gc_mod.barrierValueFrom(live_h, next_m);
+            live_h.next_method = next_m;
         },
     }
-    try o.setIteratorHelper(self.arena, h);
     if (self.env.get("\x00IterHelperProto")) |p| if (p.isObject()) {
-        o.setProtoAtomic(p.asObj());
+        roots.slot(2).*.asObj().setProtoAtomic(p.asObj());
     };
-    return Value.obj(o);
+    return roots.slot(2).*;
 }
 
 fn makeIterWrapHelper(self: *Interpreter, src: Value, next_method: Value) EvalError!Value {
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = src;
+    roots.slot(1).* = next_method;
     const o = (try self.newObject()).asObj();
+    roots.slot(2).* = Value.obj(o);
     const h = try gc_mod.allocIterHelper(self.arena);
-    h.* = .{ .src = src, .kind = .wrap, .next_method = next_method };
-    try o.setIteratorHelper(self.arena, h);
+    h.* = .{ .src = roots.slot(0).*, .kind = .wrap, .next_method = roots.slot(1).* };
+    try roots.slot(2).*.asObj().setIteratorHelper(self.arena, h);
     if (self.env.get("\x00IterHelperProto")) |p| if (p.isObject()) {
-        o.setProtoAtomic(p.asObj());
+        roots.slot(2).*.asObj().setProtoAtomic(p.asObj());
     };
-    return Value.obj(o);
+    return roots.slot(2).*;
 }
 
 fn iteratorPrototypeForFrom(self: *Interpreter, receiver: Value) ?Value {
@@ -30168,135 +30359,166 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().iteratorHelper() == null) return self.throwError("TypeError", "Iterator Helper next called on an incompatible receiver");
-    const h = this.asObj().iteratorHelper().?;
+    var helper_roots: OperandFrame(3) = .{};
+    helper_roots.enter(self);
+    defer helper_roots.leave(self);
+    helper_roots.slot(0).* = this;
+    const liveH = struct {
+        fn get(slot: *const Value) *value.IterHelper {
+            return slot.*.asObj().iteratorHelper().?;
+        }
+    }.get;
+    const h0 = liveH(helper_roots.slot(0));
     // GeneratorValidate: re-entering an already-executing helper (e.g. its
     // mapper calls back into next()) is a TypeError, not a stack RangeError.
-    h.lockState();
-    if (h.running) {
-        h.unlockState();
+    h0.lockState();
+    if (h0.running) {
+        h0.unlockState();
         return self.throwError("TypeError", "Iterator Helper is already running");
     }
-    if (h.done) {
-        h.unlockState();
+    if (h0.done) {
+        h0.unlockState();
         return self.iterResultObj(Value.undef(), true);
     }
-    h.running = true;
-    h.unlockState();
+    h0.running = true;
+    h0.unlockState();
     defer {
-        h.lockState();
-        h.running = false;
-        h.unlockState();
+        const h_end = liveH(helper_roots.slot(0));
+        h_end.lockState();
+        h_end.running = false;
+        h_end.unlockState();
     }
-    switch (h.kind) {
+    switch (h0.kind) {
         .wrap => {
-            return try self.callValueWithThis(h.next_method, &.{}, h.src);
+            return try self.callValueWithThis(h0.next_method, &.{}, h0.src);
         },
         .map => {
-            const s = try self.iterStepM(h.src, h.next_method);
+            const s = try self.iterStepM(h0.src, h0.next_method);
+            const h1 = liveH(helper_roots.slot(0));
             if (s.done) {
-                h.done = true;
+                h1.done = true;
                 return self.iterResultObj(Value.undef(), true);
             }
-            const mapped = self.callValueWithThis(h.func, &.{ s.value, Value.num(h.counter) }, Value.undef()) catch |e| {
+            const mapped = self.callValueWithThis(h1.func, &.{ s.value, Value.num(h1.counter) }, Value.undef()) catch |e| {
                 if (e == error.Throw) {
-                    h.done = true;
-                    self.iteratorCloseKeepingThrow(h.src);
+                    const h_err = liveH(helper_roots.slot(0));
+                    h_err.done = true;
+                    self.iteratorCloseKeepingThrow(h_err.src);
                 }
                 return e;
             };
-            h.counter += 1;
+            liveH(helper_roots.slot(0)).counter += 1;
             return self.iterResultObj(mapped, false);
         },
         .filter => {
             while (true) {
-                const s = try self.iterStepM(h.src, h.next_method);
+                const h_loop = liveH(helper_roots.slot(0));
+                const s = try self.iterStepM(h_loop.src, h_loop.next_method);
+                const h1 = liveH(helper_roots.slot(0));
                 if (s.done) {
-                    h.done = true;
+                    h1.done = true;
                     return self.iterResultObj(Value.undef(), true);
                 }
-                const keep = (self.callValueWithThis(h.func, &.{ s.value, Value.num(h.counter) }, Value.undef()) catch |e| {
+                helper_roots.slot(1).* = s.value;
+                const keep = (self.callValueWithThis(h1.func, &.{ helper_roots.slot(1).*, Value.num(h1.counter) }, Value.undef()) catch |e| {
                     if (e == error.Throw) {
-                        h.done = true;
-                        self.iteratorCloseKeepingThrow(h.src);
+                        const h_err = liveH(helper_roots.slot(0));
+                        h_err.done = true;
+                        self.iteratorCloseKeepingThrow(h_err.src);
                     }
                     return e;
                 }).toBoolean();
-                h.counter += 1;
-                if (keep) return self.iterResultObj(s.value, false);
+                liveH(helper_roots.slot(0)).counter += 1;
+                if (keep) return self.iterResultObj(helper_roots.slot(1).*, false);
             }
         },
         .take => {
-            if (h.counter >= h.limit) {
-                h.done = true;
+            if (h0.counter >= h0.limit) {
+                h0.done = true;
                 // Reaching the limit closes the underlying iterator (IteratorClose).
-                try self.iteratorClose(h.src);
+                try self.iteratorClose(h0.src);
                 return self.iterResultObj(Value.undef(), true);
             }
-            const s = try self.iterStepM(h.src, h.next_method);
+            const s = try self.iterStepM(h0.src, h0.next_method);
+            const h1 = liveH(helper_roots.slot(0));
             if (s.done) {
-                h.done = true;
+                h1.done = true;
                 return self.iterResultObj(Value.undef(), true);
             }
-            h.counter += 1;
+            h1.counter += 1;
             return self.iterResultObj(s.value, false);
         },
         .drop => {
-            if (!h.started) {
-                h.started = true;
-                while (h.counter < h.limit) : (h.counter += 1) {
-                    const s = try self.iterStepM(h.src, h.next_method);
+            if (!h0.started) {
+                h0.started = true;
+                while (liveH(helper_roots.slot(0)).counter < liveH(helper_roots.slot(0)).limit) {
+                    const h_loop = liveH(helper_roots.slot(0));
+                    const s = try self.iterStepM(h_loop.src, h_loop.next_method);
+                    const h_after = liveH(helper_roots.slot(0));
                     if (s.done) {
-                        h.done = true;
+                        h_after.done = true;
                         return self.iterResultObj(Value.undef(), true);
                     }
+                    h_after.counter += 1;
                 }
             }
-            const s = try self.iterStepM(h.src, h.next_method);
+            const h_cur = liveH(helper_roots.slot(0));
+            const s = try self.iterStepM(h_cur.src, h_cur.next_method);
             if (s.done) {
-                h.done = true;
+                liveH(helper_roots.slot(0)).done = true;
                 return self.iterResultObj(Value.undef(), true);
             }
             return self.iterResultObj(s.value, false);
         },
         .flat_map => {
             while (true) {
+                var h = liveH(helper_roots.slot(0));
                 if (h.inner == null) {
                     const s = try self.iterStepM(h.src, h.next_method);
+                    h = liveH(helper_roots.slot(0));
                     if (s.done) {
                         h.done = true;
                         return self.iterResultObj(Value.undef(), true);
                     }
                     const mapped = self.callValueWithThis(h.func, &.{ s.value, Value.num(h.counter) }, Value.undef()) catch |e| {
                         if (e == error.Throw) {
-                            h.done = true;
-                            self.iteratorCloseKeepingThrow(h.src);
+                            const h_err = liveH(helper_roots.slot(0));
+                            h_err.done = true;
+                            self.iteratorCloseKeepingThrow(h_err.src);
                         }
                         return e;
                     };
-                    h.counter += 1;
+                    helper_roots.slot(1).* = mapped;
+                    liveH(helper_roots.slot(0)).counter += 1;
                     // GetIteratorFlattenable(mapped, reject-primitives): a primitive
                     // (including a primitive string) is a TypeError; an abrupt
                     // completion closes the source iterator.
-                    const inner_record = self.getIteratorFlattenableRecord(mapped) catch |e| {
+                    const inner_record = self.getIteratorFlattenableRecord(helper_roots.slot(1).*) catch |e| {
                         if (e == error.Throw) {
-                            h.done = true;
-                            self.iteratorCloseKeepingThrow(h.src);
+                            const h_err = liveH(helper_roots.slot(0));
+                            h_err.done = true;
+                            self.iteratorCloseKeepingThrow(h_err.src);
                         }
                         return e;
                     };
+                    h = liveH(helper_roots.slot(0));
+                    gc_mod.barrierValueFrom(h, inner_record.iterator);
+                    gc_mod.barrierValueFrom(h, inner_record.next_method);
                     h.inner = inner_record.iterator;
                     h.inner_next = inner_record.next_method;
                 }
                 const is = self.iterStepM(h.inner.?, h.inner_next) catch |e| {
                     if (e == error.Throw) {
-                        h.done = true;
-                        self.iteratorCloseKeepingThrow(h.src);
+                        const h_err = liveH(helper_roots.slot(0));
+                        h_err.done = true;
+                        self.iteratorCloseKeepingThrow(h_err.src);
                     }
                     return e;
                 };
                 if (is.done) {
-                    h.inner = null;
-                    h.inner_next = Value.undef();
+                    const h_after = liveH(helper_roots.slot(0));
+                    h_after.inner = null;
+                    h_after.inner_next = Value.undef();
                     continue;
                 }
                 return self.iterResultObj(is.value, false);
@@ -30305,10 +30527,11 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
         .concat => {
             // `h.src` is a JS array of the source iterables; `counter` is the next
             // source index and `inner` the iterator currently being drained.
-            h.started = true; // the generator has run (→ "suspended-yield")
-            const srcs = h.src.asObj();
+            h0.started = true; // the generator has run (→ "suspended-yield")
             while (true) {
+                var h = liveH(helper_roots.slot(0));
                 if (h.inner == null) {
+                    const srcs = h.src.asObj();
                     const idx: usize = @intFromFloat(h.counter);
                     if (idx >= srcs.elementsLen()) {
                         h.done = true;
@@ -30319,14 +30542,21 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
                     const method = h.func.asObj().elementAt(idx) orelse Value.undef();
                     const src = srcs.elementAt(idx) orelse Value.undef();
                     const it = try self.callValueWithThis(method, &.{}, src);
-                    if (!it.isObject()) return self.throwError("TypeError", "Iterator.concat: @@iterator did not return an object");
-                    h.inner = it;
-                    h.inner_next = try self.getProperty(it, "next");
+                    if (!builtins.isRealObject(it)) return self.throwError("TypeError", "Iterator.concat: @@iterator did not return an object");
+                    helper_roots.slot(1).* = it;
+                    const next_m = try self.getProperty(helper_roots.slot(1).*, "next");
+                    h = liveH(helper_roots.slot(0));
+                    const live_it = helper_roots.slot(1).*;
+                    gc_mod.barrierValueFrom(h, live_it);
+                    gc_mod.barrierValueFrom(h, next_m);
+                    h.inner = live_it;
+                    h.inner_next = next_m;
                 }
                 const is = try self.iterStepM(h.inner.?, h.inner_next);
                 if (is.done) {
-                    h.inner = null;
-                    h.inner_next = Value.undef();
+                    const h_after = liveH(helper_roots.slot(0));
+                    h_after.inner = null;
+                    h_after.inner_next = Value.undef();
                     continue;
                 }
                 return self.iterResultObj(is.value, false);
@@ -30337,19 +30567,19 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
             // openIters[i] is null); `limit` = mode (0 shortest, 1 longest, 2
             // strict); `padding` = per-source padding (longest); `func` = key
             // array (zip_keyed). Implements the IteratorZip abstract closure.
-            h.started = true; // the generator has run (→ "suspended-yield")
+            h0.started = true; // the generator has run (→ "suspended-yield")
             const tmp_alloc = gc_mod.temporaryAllocator(self.arena);
-            const iters = try h.src.asObj().internalElementsSnapshot(tmp_alloc);
+            const iters = try h0.src.asObj().internalElementsSnapshot(tmp_alloc);
             defer tmp_alloc.free(iters);
             var iters_roots = OperandRoots{ .values = iters, .previous = self.gc_operand_roots };
             self.gc_operand_roots = &iters_roots;
             defer self.gc_operand_roots = iters_roots.previous;
             const n = iters.len;
             if (n == 0) {
-                h.done = true;
+                liveH(helper_roots.slot(0)).done = true;
                 return self.iterResultObj(Value.undef(), true);
             }
-            const mode: u8 = @intFromFloat(h.limit);
+            const mode: u8 = @intFromFloat(liveH(helper_roots.slot(0)).limit);
             var zip_slots = [_]Value{ try self.newArray(), Value.undef() };
             var zip_roots = OperandRoots{ .values = &zip_slots, .previous = self.gc_operand_roots };
             self.gc_operand_roots = &zip_roots;
@@ -30358,6 +30588,7 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
             try result_elements.ensureTotalCapacity(zip_slots[0].asObj().elementsAllocator(self.arena), n);
             var i: usize = 0;
             while (i < n) : (i += 1) {
+                var h = liveH(helper_roots.slot(0));
                 const flags = h.inner.?.asObj();
                 if ((flags.elementAt(i) orelse Value.undef()).toBoolean()) {
                     // openIters[i] is null — longest padding.
@@ -30370,11 +30601,13 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
                 const next_method = h.inner_next.asObj().elementAt(i) orelse Value.undef();
                 const s = self.iterStepM(iters[i], next_method) catch |err| {
                     if (err != error.Throw) return err;
-                    _ = h.inner.?.asObj().setElementAt(i, Value.boolVal(true));
-                    h.done = true;
-                    try zipCloseAll(self, iters, h.inner.?.asObj(), true);
+                    const h_err = liveH(helper_roots.slot(0));
+                    _ = h_err.inner.?.asObj().setElementAt(i, Value.boolVal(true));
+                    h_err.done = true;
+                    try zipCloseAll(self, iters, h_err.inner.?.asObj(), true);
                     return error.Throw;
                 };
+                h = liveH(helper_roots.slot(0));
                 if (!s.done) {
                     try zip_slots[0].asObj().appendElement(self.arena, s.value);
                     continue;
@@ -30391,26 +30624,29 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
                         h.done = true;
                         if (i != 0) {
                             self.exception = try self.makeError("TypeError", "Iterator.zip: strict mode requires all iterators to have the same length");
-                            try zipCloseAll(self, iters, h.inner.?.asObj(), true);
+                            try zipCloseAll(self, iters, liveH(helper_roots.slot(0)).inner.?.asObj(), true);
                             return error.Throw;
                         }
                         // i == 0: each remaining source must also be done now.
                         var k: usize = 1;
                         while (k < n) : (k += 1) {
-                            if ((h.inner.?.asObj().elementAt(k) orelse Value.undef()).toBoolean()) continue;
-                            const k_next_method = h.inner_next.asObj().elementAt(k) orelse Value.undef();
+                            const h_k = liveH(helper_roots.slot(0));
+                            if ((h_k.inner.?.asObj().elementAt(k) orelse Value.undef()).toBoolean()) continue;
+                            const k_next_method = h_k.inner_next.asObj().elementAt(k) orelse Value.undef();
                             const kdone = self.iterStepDoneOnlyM(iters[k], k_next_method) catch |err| {
                                 if (err != error.Throw) return err;
-                                _ = h.inner.?.asObj().setElementAt(k, Value.boolVal(true));
-                                try zipCloseAll(self, iters, h.inner.?.asObj(), true);
+                                const h_kerr = liveH(helper_roots.slot(0));
+                                _ = h_kerr.inner.?.asObj().setElementAt(k, Value.boolVal(true));
+                                try zipCloseAll(self, iters, h_kerr.inner.?.asObj(), true);
                                 return error.Throw;
                             };
+                            const h_kafter = liveH(helper_roots.slot(0));
                             if (!kdone) {
                                 self.exception = try self.makeError("TypeError", "Iterator.zip: strict mode requires all iterators to have the same length");
-                                try zipCloseAll(self, iters, h.inner.?.asObj(), true);
+                                try zipCloseAll(self, iters, liveH(helper_roots.slot(0)).inner.?.asObj(), true);
                                 return error.Throw;
                             }
-                            _ = h.inner.?.asObj().setElementAt(k, Value.boolVal(true));
+                            _ = h_kafter.inner.?.asObj().setElementAt(k, Value.boolVal(true));
                         }
                         return self.iterResultObj(Value.undef(), true);
                     },
@@ -30421,30 +30657,31 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
                 }
             }
             // Longest mode: finish once every source has been removed.
+            const h_fin = liveH(helper_roots.slot(0));
             var all_null = true;
             var flag_i: usize = 0;
             while (flag_i < n) : (flag_i += 1) {
-                if (!(h.inner.?.asObj().elementAt(flag_i) orelse Value.undef()).toBoolean()) {
+                if (!(h_fin.inner.?.asObj().elementAt(flag_i) orelse Value.undef()).toBoolean()) {
                     all_null = false;
                     break;
                 }
             }
             if (all_null) {
-                h.done = true;
+                h_fin.done = true;
                 return self.iterResultObj(Value.undef(), true);
             }
-            if (h.kind == .zip) return self.iterResultObj(zip_slots[0], false);
+            if (h_fin.kind == .zip) return self.iterResultObj(zip_slots[0], false);
             // zip_keyed: OrdinaryObjectCreate(null) with one data property per
             // key (CreateDataPropertyOrThrow → writable/enumerable/configurable).
             zip_slots[1] = try self.newObject();
             zip_slots[1].asObj().setProtoAtomic(null);
             var key_scratch = self.stringScratch();
             defer key_scratch.deinit();
-            const keys_len = h.func.asObj().elementsLen();
+            const keys_len = liveH(helper_roots.slot(0)).func.asObj().elementsLen();
             const result_len = zip_slots[0].asObj().elementsLen();
             var k: usize = 0;
             while (k < keys_len and k < result_len) : (k += 1) {
-                const key_val = h.func.asObj().elementAt(k) orelse Value.undef();
+                const key_val = liveH(helper_roots.slot(0)).func.asObj().elementAt(k) orelse Value.undef();
                 const val = zip_slots[0].asObj().elementAt(k) orelse Value.undef();
                 try self.setProp(zip_slots[1].asObj(), try key_val.asWtf8(key_scratch.allocator()), val);
             }
@@ -30460,23 +30697,27 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
 /// normal — the first close error becomes the completion and is raised.
 fn zipCloseAll(self: *Interpreter, iters: []Value, flags: *value.Object, pending: bool) EvalError!void {
     var thrown = pending;
-    var pending_val: Value = if (pending) self.exception else Value.undef();
+    var close_roots: OperandFrame(2) = .{};
+    close_roots.enter(self);
+    defer close_roots.leave(self);
+    close_roots.slot(0).* = Value.obj(flags);
+    close_roots.slot(1).* = if (pending) self.exception else Value.undef();
     var i: usize = iters.len;
     while (i > 0) {
         i -= 1;
-        if ((flags.elementAt(i) orelse Value.undef()).toBoolean()) continue;
+        if ((close_roots.slot(0).*.asObj().elementAt(i) orelse Value.undef()).toBoolean()) continue;
         if (thrown) {
             self.iteratorClose(iters[i]) catch {};
-            self.exception = pending_val; // a throw completion discards close errors
+            self.exception = close_roots.slot(1).*; // a throw completion discards close errors
         } else {
             self.iteratorClose(iters[i]) catch {
                 thrown = true;
-                pending_val = self.exception;
+                close_roots.slot(1).* = self.exception;
             };
         }
     }
     if (thrown) {
-        self.exception = pending_val;
+        self.exception = close_roots.slot(1).*;
         return error.Throw;
     }
 }
@@ -30486,77 +30727,99 @@ fn iterHelperReturnFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().iteratorHelper() == null)
         return self.throwError("TypeError", "Iterator Helper return called on an incompatible receiver");
-    const h = this.asObj().iteratorHelper().?;
+    var helper_roots: OperandFrame(2) = .{};
+    helper_roots.enter(self);
+    defer helper_roots.leave(self);
+    helper_roots.slot(0).* = this;
+    const liveH = struct {
+        fn get(slot: *const Value) *value.IterHelper {
+            return slot.*.asObj().iteratorHelper().?;
+        }
+    }.get;
+    const h0 = liveH(helper_roots.slot(0));
     // GeneratorValidate: a re-entrant return() while the helper is mid-close
     // (state "executing") is a TypeError.
-    h.lockState();
-    if (h.running) {
-        h.unlockState();
+    h0.lockState();
+    if (h0.running) {
+        h0.unlockState();
         return self.throwError("TypeError", "Iterator Helper is already running");
     }
     // A WrapForValidIterator forwards return() to its underlying iterator and
     // returns THAT result (or {undefined, done:true} when there is no return()).
-    if (h.kind == .wrap) {
-        h.running = true;
-        h.unlockState();
+    if (h0.kind == .wrap) {
+        h0.running = true;
+        h0.unlockState();
         defer {
-            h.lockState();
-            h.running = false;
-            h.unlockState();
+            const h_end = liveH(helper_roots.slot(0));
+            h_end.lockState();
+            h_end.running = false;
+            h_end.unlockState();
         }
-        if (!h.src.isObject()) return self.iterResultObj(Value.undef(), true);
-        const ret = try self.getProperty(h.src, "return");
+        if (!h0.src.isObject()) return self.iterResultObj(Value.undef(), true);
+        const ret = try self.getProperty(h0.src, "return");
         if (ret.isUndefined() or ret.isNull()) return self.iterResultObj(Value.undef(), true);
         if (!ret.isCallable()) return self.throwError("TypeError", "iterator return is not callable");
-        return try self.callValueWithThis(ret, &.{}, h.src);
+        helper_roots.slot(1).* = ret;
+        return try self.callValueWithThis(helper_roots.slot(1).*, &.{}, liveH(helper_roots.slot(0)).src);
     }
-    const was_done = h.done;
-    h.done = true;
-    const run_during_close = !was_done and switch (h.kind) {
-        .zip, .zip_keyed => h.started,
+    const was_done = h0.done;
+    h0.done = true;
+    const run_during_close = !was_done and switch (h0.kind) {
+        .zip, .zip_keyed => h0.started,
         else => true,
     };
-    h.running = run_during_close;
-    h.unlockState();
+    h0.running = run_during_close;
+    h0.unlockState();
     defer if (run_during_close) {
-        h.lockState();
-        h.running = false;
-        h.unlockState();
+        const h_end = liveH(helper_roots.slot(0));
+        h_end.lockState();
+        h_end.running = false;
+        h_end.unlockState();
     };
     // An IteratorHelper closes its source iterator(s) and yields {undefined, done}.
     if (!was_done) {
-        switch (h.kind) {
+        switch (h0.kind) {
             // zip closes every still-open source via IteratorCloseAll (reverse
             // order, normal completion → a return() error propagates). The
             // `running` guard makes a re-entrant next() from a source's return()
             // a TypeError (GeneratorValidate sees the "executing" state).
             .zip, .zip_keyed => {
-                if (h.src.isObject() and h.inner != null and h.inner.?.isObject()) {
-                    // "suspended-yield" (already started) → state is "executing"
-                    // during the close, so a re-entrant call throws TypeError.
-                    // "suspended-start" (never stepped) → state is "completed",
-                    // so a re-entrant call just returns {undefined, done:true}.
+                if (h0.src.isObject() and h0.inner != null and h0.inner.?.isObject()) {
                     const tmp_alloc = gc_mod.temporaryAllocator(self.arena);
-                    const iters = try h.src.asObj().internalElementsSnapshot(tmp_alloc);
+                    const iters = try h0.src.asObj().internalElementsSnapshot(tmp_alloc);
                     defer tmp_alloc.free(iters);
                     var iters_roots = OperandRoots{ .values = iters, .previous = self.gc_operand_roots };
                     self.gc_operand_roots = &iters_roots;
                     defer self.gc_operand_roots = iters_roots.previous;
-                    try zipCloseAll(self, iters, h.inner.?.asObj(), false);
+                    try zipCloseAll(self, iters, liveH(helper_roots.slot(0)).inner.?.asObj(), false);
                 }
                 return self.iterResultObj(Value.undef(), true);
             },
-            // concat closes the iterator it is currently draining; the running
-            // guard makes a re-entrant return() from that close a TypeError.
+            // concat closes the iterator it is currently draining (including a
+            // nested IteratorHelper); the running guard makes a re-entrant
+            // return() from that close a TypeError.
             .concat => {
-                if (h.inner) |inner| if (inner.isObject() and inner.asObj().iteratorHelper() == null) {
+                if (h0.inner) |inner| if (builtins.isRealObject(inner)) {
                     try self.iteratorClose(inner);
                 };
                 return self.iterResultObj(Value.undef(), true);
             },
-            else => if (h.src.isObject()) try self.iteratorClose(h.src),
+            else => {
+                // Close any active inner iterator (e.g. flatMap) BEFORE closing
+                // the outer source iterator, preserving an inner close error if
+                // closing inner throws while still closing outer.
+                if (h0.inner) |inner| if (builtins.isRealObject(inner)) {
+                    self.iteratorClose(inner) catch |err| {
+                        const h_err = liveH(helper_roots.slot(0));
+                        if (err == error.Throw and builtins.isRealObject(h_err.src))
+                            self.iteratorCloseKeepingThrow(h_err.src);
+                        return err;
+                    };
+                };
+                const h_outer = liveH(helper_roots.slot(0));
+                if (builtins.isRealObject(h_outer.src)) try self.iteratorClose(h_outer.src);
+            },
         }
-        if (h.inner) |inner| if (inner.isObject() and inner.asObj().iteratorHelper() == null) try self.iteratorClose(inner);
     }
     return self.iterResultObj(Value.undef(), true);
 }
@@ -30616,14 +30879,22 @@ fn iterLimitArg(self: *Interpreter, this: Value, arg_v: Value, comptime who: []c
 fn iterTakeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!builtins.isRealObject(this)) return self.throwError("TypeError", "Iterator.prototype.take called on a non-object");
-    const lim = try iterLimitArg(self, this, if (args.len > 0) args[0] else Value.undef(), "Iterator.prototype.take");
-    return makeIterHelper(self, this, .take, Value.undef(), lim);
+    var root: OperandFrame(1) = .{};
+    root.enter(self);
+    defer root.leave(self);
+    root.slot(0).* = this;
+    const lim = try iterLimitArg(self, root.slot(0).*, if (args.len > 0) args[0] else Value.undef(), "Iterator.prototype.take");
+    return makeIterHelper(self, root.slot(0).*, .take, Value.undef(), lim);
 }
 fn iterDropFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!builtins.isRealObject(this)) return self.throwError("TypeError", "Iterator.prototype.drop called on a non-object");
-    const lim = try iterLimitArg(self, this, if (args.len > 0) args[0] else Value.undef(), "Iterator.prototype.drop");
-    return makeIterHelper(self, this, .drop, Value.undef(), lim);
+    var root: OperandFrame(1) = .{};
+    root.enter(self);
+    defer root.leave(self);
+    root.slot(0).* = this;
+    const lim = try iterLimitArg(self, root.slot(0).*, if (args.len > 0) args[0] else Value.undef(), "Iterator.prototype.drop");
+    return makeIterHelper(self, root.slot(0).*, .drop, Value.undef(), lim);
 }
 
 // --- the eager helper methods (consume `this`) -----------------------
@@ -30656,7 +30927,7 @@ fn iterToArrayFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
     defer leaveNativeMethodRealm(self, realm);
     const roots = try self.pushTempRootSlice(&.{ this, Value.undef(), Value.undef(), Value.undef() });
     defer self.restoreTempRoots(roots);
-    if (!self.tempRoot(roots, this).isObject()) return self.throwError("TypeError", "Iterator.prototype.toArray called on a non-object");
+    if (!builtins.isRealObject(self.tempRoot(roots, this))) return self.throwError("TypeError", "Iterator.prototype.toArray called on a non-object");
     // GetIteratorDirect captures `next` once (a `next` accessor runs a single time).
     const next_method = try self.getProperty(self.tempRoot(roots, this), "next");
     self.setTempRoot(roots + 1, next_method);
@@ -30680,19 +30951,23 @@ fn iterForEachFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const realm = try enterNativeMethodRealm(self);
     defer leaveNativeMethodRealm(self, realm);
-    if (!this.isObject()) return self.throwError("TypeError", "Iterator.prototype.forEach called on a non-object");
-    const f = if (args.len > 0) args[0] else Value.undef();
-    if (!f.isCallable()) {
-        self.iteratorClose(this) catch {};
+    if (!builtins.isRealObject(this)) return self.throwError("TypeError", "Iterator.prototype.forEach called on a non-object");
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+    if (!roots.slot(1).*.isCallable()) {
+        self.iteratorClose(roots.slot(0).*) catch {};
         return self.throwError("TypeError", "Iterator.prototype.forEach requires the callback argument to be callable.");
     }
-    const next_method = try self.getProperty(this, "next");
+    roots.slot(2).* = try self.getProperty(roots.slot(0).*, "next");
     var i: f64 = 0;
     while (true) : (i += 1) {
-        const s = try self.iterStepM(this, next_method);
+        const s = try self.iterStepM(roots.slot(0).*, roots.slot(2).*);
         if (s.done) break;
-        _ = self.callValueWithThis(f, &.{ s.value, Value.num(i) }, Value.undef()) catch |e| {
-            if (e == error.Throw) self.iteratorCloseKeepingThrow(this);
+        _ = self.callValueWithThis(roots.slot(1).*, &.{ s.value, Value.num(i) }, Value.undef()) catch |e| {
+            if (e == error.Throw) self.iteratorCloseKeepingThrow(roots.slot(0).*);
             return e;
         };
     }
@@ -30702,32 +30977,34 @@ fn iterReduceFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const realm = try enterNativeMethodRealm(self);
     defer leaveNativeMethodRealm(self, realm);
-    if (!this.isObject()) return self.throwError("TypeError", "Iterator.prototype.reduce called on a non-object");
-    const f = if (args.len > 0) args[0] else Value.undef();
-    if (!f.isCallable()) {
-        self.iteratorClose(this) catch {};
+    if (!builtins.isRealObject(this)) return self.throwError("TypeError", "Iterator.prototype.reduce called on a non-object");
+    var roots: OperandFrame(4) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+    roots.slot(3).* = if (args.len > 1) args[1] else Value.undef();
+    if (!roots.slot(1).*.isCallable()) {
+        self.iteratorClose(roots.slot(0).*) catch {};
         return self.throwError("TypeError", "Iterator.prototype.reduce reducer argument must be a function.");
     }
-    const next_method = try self.getProperty(this, "next");
-    var acc: Value = undefined;
+    roots.slot(2).* = try self.getProperty(roots.slot(0).*, "next");
     var i: f64 = 0;
-    if (args.len > 1) {
-        acc = args[1];
-    } else {
-        const s = try self.iterStepM(this, next_method);
+    if (args.len <= 1) {
+        const s = try self.iterStepM(roots.slot(0).*, roots.slot(2).*);
         if (s.done) return self.throwError("TypeError", "Reduce of empty iterator with no initial value");
-        acc = s.value;
+        roots.slot(3).* = s.value;
         i = 1;
     }
     while (true) : (i += 1) {
-        const s = try self.iterStepM(this, next_method);
+        const s = try self.iterStepM(roots.slot(0).*, roots.slot(2).*);
         if (s.done) break;
-        acc = self.callValueWithThis(f, &.{ acc, s.value, Value.num(i) }, Value.undef()) catch |e| {
-            if (e == error.Throw) self.iteratorCloseKeepingThrow(this);
+        roots.slot(3).* = self.callValueWithThis(roots.slot(1).*, &.{ roots.slot(3).*, s.value, Value.num(i) }, Value.undef()) catch |e| {
+            if (e == error.Throw) self.iteratorCloseKeepingThrow(roots.slot(0).*);
             return e;
         };
     }
-    return acc;
+    return roots.slot(3).*;
 }
 fn iterSomeEveryFindFn(comptime which: enum { some, every, find }) value.NativeFn {
     return struct {
@@ -30735,36 +31012,41 @@ fn iterSomeEveryFindFn(comptime which: enum { some, every, find }) value.NativeF
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             const realm = try enterNativeMethodRealm(self);
             defer leaveNativeMethodRealm(self, realm);
-            if (!this.isObject()) return self.throwError("TypeError", "Iterator.prototype method called on a non-object");
-            const f = if (args.len > 0) args[0] else Value.undef();
-            if (!f.isCallable()) {
+            if (!builtins.isRealObject(this)) return self.throwError("TypeError", "Iterator.prototype method called on a non-object");
+            var roots: OperandFrame(4) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = this;
+            roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+            if (!roots.slot(1).*.isCallable()) {
                 // IteratorClose(O, ThrowCompletion): a non-callable predicate
                 // closes the underlying iterator before the TypeError propagates.
-                self.iteratorClose(this) catch {};
+                self.iteratorClose(roots.slot(0).*) catch {};
                 return self.throwErrorFmt("TypeError", "Iterator.prototype.{s} callback must be a function.", .{@tagName(which)});
             }
-            const next_method = try self.getProperty(this, "next");
+            roots.slot(2).* = try self.getProperty(roots.slot(0).*, "next");
             var i: f64 = 0;
             while (true) : (i += 1) {
-                const s = try self.iterStepM(this, next_method);
+                const s = try self.iterStepM(roots.slot(0).*, roots.slot(2).*);
                 if (s.done) break;
-                const tv = self.callValueWithThis(f, &.{ s.value, Value.num(i) }, Value.undef()) catch |e| {
-                    if (e == error.Throw) self.iteratorCloseKeepingThrow(this);
+                roots.slot(3).* = s.value;
+                const tv = self.callValueWithThis(roots.slot(1).*, &.{ roots.slot(3).*, Value.num(i) }, Value.undef()) catch |e| {
+                    if (e == error.Throw) self.iteratorCloseKeepingThrow(roots.slot(0).*);
                     return e;
                 };
                 const t = tv.toBoolean();
                 switch (which) {
                     .some => if (t) {
-                        try self.iteratorClose(this);
+                        try self.iteratorClose(roots.slot(0).*);
                         return Value.boolVal(true);
                     },
                     .every => if (!t) {
-                        try self.iteratorClose(this);
+                        try self.iteratorClose(roots.slot(0).*);
                         return Value.boolVal(false);
                     },
                     .find => if (t) {
-                        try self.iteratorClose(this);
-                        return s.value;
+                        try self.iteratorClose(roots.slot(0).*);
+                        return roots.slot(3).*;
                     },
                 }
             }
@@ -34034,10 +34316,14 @@ fn arrayBufferConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) v
     // CreateByteDataBlock — so a throwing `newTarget.prototype` getter wins over
     // the length RangeError.
     const proto = try self.protoFromCtor("ArrayBuffer");
+    var proto_root: OperandFrame(1) = .{};
+    proto_root.enter(self);
+    defer proto_root.leave(self);
+    proto_root.slot(0).* = if (proto) |pr| Value.obj(pr) else Value.undef();
     if (len > 0x7fffffff) return self.throwError("RangeError", "Invalid ArrayBuffer length");
     const o = try self.makeArrayBuffer(@intCast(len));
     o.arrayBuffer().?.max_byte_length = max;
-    if (proto) |pr| o.setProtoAtomic(pr);
+    if (proto != null) o.setProtoAtomic(proto_root.slot(0).*.asObj());
     return Value.obj(o);
 }
 
