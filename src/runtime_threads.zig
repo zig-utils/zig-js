@@ -90,9 +90,9 @@ const Counters = struct {
     peak_configured_stack_bytes: std.atomic.Value(u64) = .init(0),
 };
 
-var counters: [kind_count]Counters = @splat(.{});
-var mutation_writers: std.atomic.Value(u64) = .init(0);
-var mutation_generation: std.atomic.Value(u64) = .init(0);
+var counters: [kind_count]Counters align(std.atomic.cache_line) = @splat(.{});
+var mutation_writers: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0);
+var mutation_generation: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0);
 
 const SlotWaiter = struct {
     kind: Kind,
@@ -409,7 +409,10 @@ fn recordPeak(value: *std.atomic.Value(u64), candidate: u64) void {
 }
 
 fn lockScratchAdmission() void {
-    while (!scratch_coordinator.admission_lock.tryLock()) std.atomic.spinLoopHint();
+    var spins: usize = 0;
+    while (!scratch_coordinator.admission_lock.tryLock()) : (spins += 1) {
+        if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+    }
 }
 
 fn scratchState(kind: ScratchKind) *ScratchCounters {
@@ -620,7 +623,10 @@ fn finishWorkWaitState(kind: InternalWorkKind, ticket: u64, elapsed_ns: u64, adm
 }
 
 fn lockAdmission(state: *Counters) void {
-    while (!state.admission_lock.tryLock()) std.atomic.spinLoopHint();
+    var spins: usize = 0;
+    while (!state.admission_lock.tryLock()) : (spins += 1) {
+        if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+    }
 }
 
 fn tryAdmit(kind: Kind, stack_bytes: usize) bool {

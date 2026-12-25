@@ -172,6 +172,13 @@ const Channel = struct {
     /// a message; the caller services commands and then re-enters the wait.
     fn popInterruptible(ch: *Channel, timeout_ms: ?u64, interrupt: ?*const std.atomic.Value(u32)) ?[]u8 {
         const io = agent.engineIo();
+        const deadline: std.Io.Timeout = if (timeout_ms) |ms|
+            if (ms == 0) .none else (std.Io.Timeout{ .duration = .{
+                .raw = boundedWaitDuration(ms),
+                .clock = .awake,
+            } }).toDeadline(io)
+        else
+            .none;
         ch.mutex.lockUncancelable(io);
         defer ch.mutex.unlock(io);
         while (!ch.hasQueued()) {
@@ -185,20 +192,21 @@ const Channel = struct {
                 return null;
             };
             ch.clearQueue();
-            const tmo: std.Io.Timeout = if (timeout_ms) |ms| .{ .duration = .{
-                .raw = boundedWaitDuration(ms),
-                .clock = .awake,
-            } } else .none;
+            var timed_out = false;
             {
                 var blocking = runtime_threads.beginBlocking();
                 defer blocking.endWithMutex(&ch.mutex, io);
-                io_compat.conditionWaitTimeout(&ch.cond, io, &ch.mutex, tmo) catch |err| switch (err) {
-                    error.Timeout => if (!ch.hasQueued()) {
-                        jsthread.recordWorkerChannelEmptyPop();
-                        return null;
-                    } else break,
-                    error.Canceled => continue,
+                io_compat.conditionWaitTimeout(&ch.cond, io, &ch.mutex, deadline) catch |err| switch (err) {
+                    error.Timeout => timed_out = true,
+                    error.Canceled => {},
                 };
+            }
+            // Re-check `hasQueued()` AFTER `endWithMutex` has reacquired
+            // `ch.mutex`, so a competing consumer cannot drain the queue
+            // between `error.Timeout` and the pop below.
+            if (timed_out and !ch.hasQueued()) {
+                jsthread.recordWorkerChannelEmptyPop();
+                return null;
             }
         }
         const bytes = ch.queue.items[ch.queue_head];
@@ -300,6 +308,13 @@ const InspectorEventQueue = struct {
 
     fn pop(q: *InspectorEventQueue, timeout_ms: ?u64) ?InspectorEvent {
         const io = agent.engineIo();
+        const deadline: std.Io.Timeout = if (timeout_ms) |ms|
+            if (ms == 0) .none else (std.Io.Timeout{ .duration = .{
+                .raw = boundedWaitDuration(ms),
+                .clock = .awake,
+            } }).toDeadline(io)
+        else
+            .none;
         q.mutex.lockUncancelable(io);
         defer q.mutex.unlock(io);
         while (q.head == q.items.items.len) {
@@ -309,18 +324,16 @@ const InspectorEventQueue = struct {
                 q.items.clearRetainingCapacity();
                 q.head = 0;
             }
-            const tmo: std.Io.Timeout = if (timeout_ms) |ms| .{ .duration = .{
-                .raw = boundedWaitDuration(ms),
-                .clock = .awake,
-            } } else .none;
+            var timed_out = false;
             {
                 var blocking = runtime_threads.beginBlocking();
                 defer blocking.endWithMutex(&q.mutex, io);
-                io_compat.conditionWaitTimeout(&q.cond, io, &q.mutex, tmo) catch |err| switch (err) {
-                    error.Timeout => return null,
-                    error.Canceled => continue,
+                io_compat.conditionWaitTimeout(&q.cond, io, &q.mutex, deadline) catch |err| switch (err) {
+                    error.Timeout => timed_out = true,
+                    error.Canceled => {},
                 };
             }
+            if (timed_out and q.head == q.items.items.len) return null;
         }
         const event = q.items.items[q.head];
         q.head += 1;
@@ -957,7 +970,7 @@ pub const Worker = struct {
     pub fn terminate(w: *Worker) void {
         w.beginClosing();
         w.inspector_wait_abort.store(true, .release);
-        w.stop.store(true, .monotonic);
+        w.stop.store(true, .release);
         _ = w.start_cancellation.cancel();
         agent.interruptWaiters();
         w.inbox.close();
@@ -1182,7 +1195,7 @@ fn workerStartCanceled(w: *Worker) void {
 
 fn workerMain(w: *Worker) void {
     defer finishWorkerStart(w);
-    if (w.stop.load(.monotonic)) return;
+    if (w.stop.load(.acquire)) return;
     const ctx = Context.createWith(alloc, w.context_options) catch {
         return;
     };
@@ -1221,7 +1234,7 @@ fn workerMain(w: *Worker) void {
     }
 
     // Delivery loop: park on the inbox, hand each message to onmessage.
-    while (!w.stop.load(.monotonic)) {
+    while (!w.stop.load(.acquire)) {
         serviceInspectorCommands(w, ctx);
         const bytes = w.inbox.popInterruptible(null, &w.inspector_commands.pending) orelse {
             if (w.inspector_commands.pending.load(.acquire) != 0) continue;

@@ -785,7 +785,10 @@ fn signatureCacheLookupOrParse(encoding: []const u8) ?SignaturePlan {
 
     const h = std.hash.Wyhash.hash(0x4f42_4a43_5349_4700, encoding);
     const slot = &signature_cache[@intCast(h & (signature_cache_slots - 1))];
-    while (!slot.lock.tryLock()) std.atomic.spinLoopHint();
+    var spins: usize = 0;
+    while (!slot.lock.tryLock()) : (spins += 1) {
+        if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+    }
     defer slot.lock.unlock();
 
     if (slot.valid and slot.key_len == encoding.len and

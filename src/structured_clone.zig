@@ -62,14 +62,8 @@ const shared_array_buffer_wire_len = 1 + @sizeOf(u32) + 2 * @sizeOf(u64);
 /// limit. This is a wire-format complexity contract, not a JS call-stack cap.
 pub const max_nesting_depth: u16 = 256;
 
-const SharedRefEntry = struct {
-    token: SharedRefToken,
-    storage: *shared_buffer.SharedBufferStorage,
-    next: ?*SharedRefEntry = null,
-};
-
 var shared_ref_lock: std.atomic.Mutex = .unlocked;
-var shared_ref_head: ?*SharedRefEntry = null;
+var shared_ref_map: std.AutoHashMapUnmanaged(SharedRefToken, *shared_buffer.SharedBufferStorage) = .empty;
 
 fn lockSharedRefs() void {
     var spins: usize = 0;
@@ -78,49 +72,34 @@ fn lockSharedRefs() void {
     }
 }
 
-fn tokenExistsLocked(token: SharedRefToken) bool {
-    var current = shared_ref_head;
-    while (current) |entry| : (current = entry.next) {
-        if (std.mem.eql(u8, &entry.token, &token)) return true;
-    }
-    return false;
-}
-
 fn registerSharedRefToken(storage: *shared_buffer.SharedBufferStorage) error{OutOfMemory}!SharedRefToken {
-    const entry = try std.heap.smp_allocator.create(SharedRefEntry);
-    errdefer std.heap.smp_allocator.destroy(entry);
-    entry.storage = storage.tryRetain() orelse return error.OutOfMemory;
-    errdefer entry.storage.release();
+    const retained = storage.tryRetain() orelse return error.OutOfMemory;
+    errdefer retained.release();
 
+    var token: SharedRefToken = undefined;
     while (true) {
-        agent.engineIo().randomSecure(&entry.token) catch return error.OutOfMemory;
+        agent.engineIo().randomSecure(&token) catch return error.OutOfMemory;
         lockSharedRefs();
-        if (tokenExistsLocked(entry.token)) {
+        const gop = shared_ref_map.getOrPut(std.heap.smp_allocator, token) catch |err| {
+            shared_ref_lock.unlock();
+            return err;
+        };
+        if (gop.found_existing) {
             shared_ref_lock.unlock();
             continue;
         }
-        entry.next = shared_ref_head;
-        shared_ref_head = entry;
+        gop.value_ptr.* = retained;
         shared_ref_lock.unlock();
-        return entry.token;
+        return token;
     }
 }
 
 fn consumeSharedRefToken(token: SharedRefToken) ?*shared_buffer.SharedBufferStorage {
     lockSharedRefs();
-    var link = &shared_ref_head;
-    while (link.*) |entry| {
-        if (std.mem.eql(u8, &entry.token, &token)) {
-            link.* = entry.next;
-            shared_ref_lock.unlock();
-            const storage = entry.storage;
-            std.heap.smp_allocator.destroy(entry);
-            return storage;
-        }
-        link = &entry.next;
-    }
-    shared_ref_lock.unlock();
-    return null;
+    defer shared_ref_lock.unlock();
+    const removed = shared_ref_map.fetchRemove(token) orelse return null;
+    if (shared_ref_map.count() == 0) shared_ref_map.deinit(std.heap.smp_allocator);
+    return removed.value;
 }
 
 fn releaseSharedRefToken(token: SharedRefToken) bool {
@@ -132,16 +111,13 @@ fn releaseSharedRefToken(token: SharedRefToken) bool {
 fn sharedRefTokenExists(token: SharedRefToken) bool {
     lockSharedRefs();
     defer shared_ref_lock.unlock();
-    return tokenExistsLocked(token);
+    return shared_ref_map.contains(token);
 }
 
 fn sharedRefTokenCount() usize {
     lockSharedRefs();
     defer shared_ref_lock.unlock();
-    var count: usize = 0;
-    var current = shared_ref_head;
-    while (current) |entry| : (current = entry.next) count += 1;
-    return count;
+    return shared_ref_map.count();
 }
 
 const Tag = enum(u8) {
@@ -510,16 +486,42 @@ const Serializer = struct {
                     std.math.maxInt(u64));
                 return;
             }
-            if (ab.isDetached()) return s.throwClone("DataCloneError: detached ArrayBuffer cannot be cloned");
+            ab.lockBuffer();
+            if (ab.isDetached()) {
+                ab.unlockBuffer();
+                return s.throwClone("DataCloneError: detached ArrayBuffer cannot be cloned");
+            }
+            const max_len = ab.max_byte_length;
+            const copied = s.w.gpa.dupe(u8, ab.bytes()) catch {
+                ab.unlockBuffer();
+                return error.OutOfMemory;
+            };
+            ab.unlockBuffer();
+            defer s.w.gpa.free(copied);
             try s.w.tag(.array_buffer);
-            try s.w.int(u64, if (ab.max_byte_length) |m|
+            try s.w.int(u64, if (max_len) |m|
                 try s.wireU64(m, "DataCloneError: ArrayBuffer maximum is too large")
             else
                 std.math.maxInt(u64));
-            try s.writeStr(ab.bytes());
+            try s.writeStr(copied);
             return;
         }
         if (o.object(s.self).typedArray()) |ta| {
+            if (ta.buffer.arrayBuffer()) |ab| {
+                ab.lockBuffer();
+                const detached = ab.isDetached();
+                const byte_len = ab.bytes().len;
+                ab.unlockBuffer();
+                if (detached) return s.throwClone("DataCloneError: detached ArrayBuffer cannot be cloned");
+                const elem_bytes = ta.kind.byteSize();
+                const view_end = if (ta.track_length)
+                    ta.byte_offset
+                else
+                    std.math.add(usize, ta.byte_offset, std.math.mul(usize, ta.length, elem_bytes) catch
+                        return s.throwClone("DataCloneError: TypedArray is out of bounds")) catch
+                        return s.throwClone("DataCloneError: TypedArray is out of bounds");
+                if (view_end > byte_len) return s.throwClone("DataCloneError: TypedArray is out of bounds");
+            }
             try s.w.tag(.typed_array);
             try s.w.byte(@backingInt(ta.kind));
             try s.serObject(ta.buffer, try s.childDepth(depth));
@@ -529,6 +531,19 @@ const Serializer = struct {
             return;
         }
         if (o.object(s.self).dataView()) |dv| {
+            if (dv.buffer.arrayBuffer()) |ab| {
+                ab.lockBuffer();
+                const detached = ab.isDetached();
+                const byte_len = ab.bytes().len;
+                ab.unlockBuffer();
+                if (detached) return s.throwClone("DataCloneError: detached ArrayBuffer cannot be cloned");
+                const view_end = if (dv.track_length)
+                    dv.byte_offset
+                else
+                    std.math.add(usize, dv.byte_offset, dv.byte_length) catch
+                        return s.throwClone("DataCloneError: DataView is out of bounds");
+                if (view_end > byte_len) return s.throwClone("DataCloneError: DataView is out of bounds");
+            }
             try s.w.tag(.data_view);
             try s.serObject(dv.buffer, try s.childDepth(depth));
             try s.w.int(u64, try s.wireU64(dv.byte_offset, "DataCloneError: DataView offset is too large"));
@@ -601,7 +616,22 @@ const Serializer = struct {
             const is_file = o.object(s.self).getOwn("\x00filename") != null;
             try s.w.tag(if (is_file) .file else .blob);
             const current_buffer = buffer.get(s.self);
-            const bytes: []const u8 = if (current_buffer.isObject()) (if (current_buffer.asObj().arrayBuffer()) |ab| ab.bytes() else &.{}) else &.{};
+            var copied_blob: ?[]u8 = null;
+            defer if (copied_blob) |buf| s.w.gpa.free(buf);
+            const bytes: []const u8 = if (current_buffer.isObject()) blk: {
+                if (current_buffer.asObj().arrayBuffer()) |ab| {
+                    ab.lockBuffer();
+                    const slice = if (!ab.isDetached()) ab.bytes() else &.{};
+                    const duped = s.w.gpa.dupe(u8, slice) catch {
+                        ab.unlockBuffer();
+                        return error.OutOfMemory;
+                    };
+                    ab.unlockBuffer();
+                    copied_blob = duped;
+                    break :blk duped;
+                }
+                break :blk &.{};
+            } else &.{};
             try s.writeStr(bytes);
             const tv = o.object(s.self).getOwn("\x00blobtype");
             if (tv != null and tv.?.isString())
@@ -1099,14 +1129,9 @@ const Deserializer = struct {
             .regexp => {
                 const src = d.r.str() catch return d.fail();
                 const flags = d.r.str() catch return d.fail();
-                // Rebuild through the realm's RegExp constructor so the
-                // compiled program and lastIndex slot are consistent.
-                const ctor = d.self.env.get("RegExp") orelse return d.fail();
-                if (!ctor.isObject()) return d.fail();
-                const constructor = try RootedValue.init(d.self, ctor);
-                const source_value = try RootedValue.init(d.self, try Value.strAlloc(a, src));
-                const flags_value = try RootedValue.init(d.self, try Value.strAlloc(a, flags));
-                const re = try d.self.construct(constructor.get(d.self), &.{ source_value.get(d.self), flags_value.get(d.self) });
+                // Rebuild via the realm's intrinsic %RegExp% factory so user
+                // mutations to `globalThis.RegExp` cannot hijack cloning.
+                const re = try d.self.makeRegex(src, flags);
                 if (!re.isObject()) return d.fail();
                 const root = try d.rememberObject(re.asObj());
                 return root.get(d.self);
@@ -1181,6 +1206,7 @@ const Deserializer = struct {
                     .number => "Number",
                     .string => "String",
                     .boolean => "Boolean",
+                    .object => if (p.get(d.self).asObj().is_bigint) "BigInt" else return d.fail(),
                     else => return d.fail(),
                 };
                 if (d.protoFor(ctor_name)) |pr| o.object(d.self).proto = pr;
