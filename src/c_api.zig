@@ -13246,7 +13246,7 @@ export fn WebCore__DOMFormData__count(raw_form: ?*anyopaque) callconv(.c) usize 
     defer context.popActiveInterpreter(&machine);
     const root_mark = machine.pushTempRoot(boxed.value) catch return 0;
     defer machine.restoreTempRoots(root_mark);
-    return interp.formDataCount(&machine, privateFormDataRootValue(&machine, root_mark, boxed.value)) catch 0;
+    return interp.formDataCount(&machine, privateFormDataRootValue(&machine, root_mark, boxed.value));
 }
 
 fn privateDOMFormDataToQueryString(
@@ -13302,7 +13302,7 @@ export fn DOMFormData__forEach(
     defer context.popActiveInterpreter(&machine);
     const root_mark = machine.pushTempRoot(boxed.value) catch return;
     defer machine.restoreTempRoots(root_mark);
-    const initial_count = interp.formDataCount(&machine, privateFormDataRootValue(&machine, root_mark, boxed.value)) catch return;
+    const initial_count = interp.formDataCount(&machine, privateFormDataRootValue(&machine, root_mark, boxed.value));
     for (0..initial_count) |index| {
         const form = privateFormDataRootValue(&machine, root_mark, boxed.value);
         const entry = (interp.formDataEntryAt(&machine, form, index) catch return) orelse continue;

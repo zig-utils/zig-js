@@ -131,6 +131,7 @@ test {
     _ = @import("webidl.zig");
     _ = @import("web_encoding.zig");
     _ = @import("web_events.zig");
+    _ = @import("web_form_data.zig");
     _ = @import("web_headers.zig");
     _ = @import("builtins.zig");
     _ = @import("unicode_normalize.zig");

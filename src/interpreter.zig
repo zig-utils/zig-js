@@ -51,6 +51,7 @@ const fetch_headers = @import("fetch_headers.zig");
 const webidl = @import("webidl.zig");
 const web_encoding = @import("web_encoding.zig");
 const web_events = @import("web_events.zig");
+const web_form_data = @import("web_form_data.zig");
 const web_headers = @import("web_headers.zig");
 const strcell = @import("strcell.zig");
 const StringCell = strcell.StringCell;
@@ -47759,7 +47760,7 @@ fn installTypedArrays(env: *Environment, rs: *Shape) EvalError!void {
     try installProcess(env, rs, object_proto);
     try web_events.install(env, rs, object_proto);
     try web_headers.install(env, rs, object_proto);
-    try installFormData(env, rs, object_proto);
+    try web_form_data.install(env, rs, object_proto);
     try installBlob(env, rs, object_proto);
     try installReadableStream(env, rs, object_proto);
     try installFetchTypes(env, rs, object_proto);
@@ -58306,396 +58307,17 @@ pub const fetchHeadersFill = web_headers.fetchHeadersFill;
 const headersStringValue = web_headers.headersStringValue;
 
 // ===== FormData ======================================================
-// Entries live in \x00fd as [USVString name, USVString|File value] pairs in
-// insertion order. The ordinary Value edges are the canonical storage for both
-// JS-created and private-ABI-created instances, so GC traces Blob/File values
-// without a parallel native list. A File created for an opaque native BlobImpl
-// carries that pointer under the `form_data_native_blob` owner tag; it is an
-// identity token only and is never dereferenced by the engine.
-fn fdList(self: *Interpreter, this: Value) EvalError!*value.Object {
-    if (!this.isObject() or !this.asObj().behavior.is_form_data)
-        return self.throwError("TypeError", "FormData method called on an incompatible receiver");
-    const slot = this.asObj().getOwn("\x00fd") orelse
-        return self.throwError("TypeError", "FormData entry list is unavailable");
-    if (!slot.isObject()) return self.throwError("TypeError", "FormData entry list is unavailable");
-    return slot.asObj();
-}
-
-const FormDataAllocation = struct { obj: *value.Object, list: *value.Object };
-
-fn fdAllocate(self: *Interpreter) EvalError!FormDataAllocation {
-    const obj = try gc_mod.allocObj(self.arena);
-    obj.* = .{ .behavior = .{ .is_form_data = true } };
-    if (self.env.get("FormData")) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |p| if (p.isObject()) obj.setProtoAtomic(p.asObj());
-    };
-    const list = (try self.newArray()).asObj();
-    try obj.setOwn(self.arena, self.root_shape, "\x00fd", Value.obj(list));
-    return .{ .obj = obj, .list = list };
-}
-
-fn fdUSVStringIn(self: *Interpreter, allocator: std.mem.Allocator, input: Value) EvalError![]const u8 {
-    var slot: Value = Value.undef();
-    var roots = OperandRoots{ .values = (&slot)[0..1], .previous = self.gc_operand_roots };
-    self.gc_operand_roots = &roots;
-    defer self.gc_operand_roots = roots.previous;
-    const raw = try self.toStringWtf8RootedIn(allocator, input, &slot);
-    return try allocator.dupe(u8, try wtf8ToUtf8Bytes(allocator, raw));
-}
-
-fn fdUSVString(self: *Interpreter, input: Value) EvalError![]const u8 {
-    return fdUSVStringIn(self, self.arena, input);
-}
-
-const FdPair = struct { name: []const u8, value: Value };
-
-fn fdPairIn(allocator: std.mem.Allocator, pair: Value) EvalError!FdPair {
-    if (!pair.isObject()) return .{ .name = "", .value = Value.str("") };
-    const entry = pair.asObj();
-    const name_value = entry.elementAt(0) orelse Value.str("");
-    return .{
-        .name = if (name_value.isString()) try name_value.asWtf8(allocator) else "",
-        .value = entry.elementAt(1) orelse Value.str(""),
-    };
-}
-
-fn fdPair(self: *Interpreter, pair: Value) EvalError!FdPair {
-    return fdPairIn(self.arena, pair);
-}
-
-fn fdPushValue(self: *Interpreter, list: *value.Object, name: []const u8, entry_value: Value) EvalError!void {
-    const pair = (try self.newArray()).asObj();
-    try pair.appendElement(self.arena, try Value.strAlloc(self.arena, name));
-    try pair.appendElement(self.arena, entry_value);
-    try list.appendElement(self.arena, Value.obj(pair));
-}
-
-fn fdPushString(self: *Interpreter, list: *value.Object, name: []const u8, string: []const u8) EvalError!void {
-    try fdPushValue(self, list, name, try Value.strAlloc(self.arena, string));
-}
-
-fn fdRequireArgs(self: *Interpreter, args: []const Value, required: usize, method: []const u8) EvalError!void {
-    if (args.len >= required) return;
-    var msg_buf: [128]u8 = undefined;
-    const message = std.fmt.bufPrint(&msg_buf, "Failed to execute '{s}' on 'FormData': {d} arguments required", .{ method, required }) catch
-        "Failed to execute method on 'FormData': insufficient arguments";
-    return self.throwError("TypeError", message);
-}
-
-fn fdEntryValueIn(
-    self: *Interpreter,
-    allocator: std.mem.Allocator,
-    input: Value,
-    filename: ?[]const u8,
-) EvalError!Value {
-    if (!blobIsBlob(input)) return try Value.strAlloc(self.arena, try fdUSVStringIn(self, allocator, input));
-    if (blobIsFile(input) and filename == null) return input;
-    return Value.obj(try blobCloneAsFile(self, input.asObj(), filename orelse "blob"));
-}
-
-fn fdMethodEntryIn(self: *Interpreter, allocator: std.mem.Allocator, args: []const Value, method: []const u8) EvalError!struct { name: []const u8, value: Value } {
-    try fdRequireArgs(self, args, 2, method);
-    const name = try fdUSVStringIn(self, allocator, args[0]);
-    if (args.len > 2 and !blobIsBlob(args[1]))
-        return self.throwError("TypeError", "FormData filename is only valid for a Blob value");
-    const filename_given = args.len > 2 and !args[2].isUndefined();
-    const filename: ?[]const u8 = if (filename_given) try fdUSVStringIn(self, allocator, args[2]) else null;
-    return .{ .name = name, .value = try fdEntryValueIn(self, allocator, args[1], filename) };
-}
-
-fn fdAppendFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const entry = try fdMethodEntryIn(self, scratch.allocator(), args, "append");
-    try fdPushValue(self, try fdList(self, this), entry.name, entry.value);
-    return Value.undef();
-}
-fn fdSetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const tmp = scratch.allocator();
-    const entry = try fdMethodEntryIn(self, tmp, args, "set");
-    // Replace the first occurrence in place, drop the rest; append if absent.
-    const list = try fdList(self, this);
-    const fresh = (try self.newArray()).asObj();
-    var placed = false;
-    for (try list.internalElementsSnapshot(tmp)) |pair| {
-        if (std.mem.eql(u8, (try fdPairIn(tmp, pair)).name, entry.name)) {
-            if (!placed) {
-                try fdPushValue(self, fresh, entry.name, entry.value);
-                placed = true;
-            }
-            continue;
-        }
-        try fresh.appendElement(self.arena, pair);
-    }
-    if (!placed) try fdPushValue(self, fresh, entry.name, entry.value);
-    try this.asObj().setOwn(self.arena, self.root_shape, "\x00fd", Value.obj(fresh));
-    return Value.undef();
-}
-fn fdGetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    try fdRequireArgs(self, args, 1, "get");
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const tmp = scratch.allocator();
-    const name = try fdUSVStringIn(self, tmp, args[0]);
-    for (try (try fdList(self, this)).internalElementsSnapshot(tmp)) |pair| {
-        const entry = try fdPairIn(tmp, pair);
-        if (std.mem.eql(u8, entry.name, name)) return entry.value;
-    }
-    return Value.nul();
-}
-fn fdGetAllFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    try fdRequireArgs(self, args, 1, "getAll");
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const tmp = scratch.allocator();
-    const name = try fdUSVStringIn(self, tmp, args[0]);
-    const arr = (try self.newArray()).asObj();
-    for (try (try fdList(self, this)).internalElementsSnapshot(tmp)) |pair| {
-        const entry = try fdPairIn(tmp, pair);
-        if (std.mem.eql(u8, entry.name, name)) try arr.appendElement(self.arena, entry.value);
-    }
-    return Value.obj(arr);
-}
-fn fdHasFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    try fdRequireArgs(self, args, 1, "has");
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const tmp = scratch.allocator();
-    const name = try fdUSVStringIn(self, tmp, args[0]);
-    for (try (try fdList(self, this)).internalElementsSnapshot(tmp)) |pair| {
-        if (std.mem.eql(u8, (try fdPairIn(tmp, pair)).name, name)) return Value.boolVal(true);
-    }
-    return Value.boolVal(false);
-}
-fn fdDeleteFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    try fdRequireArgs(self, args, 1, "delete");
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const tmp = scratch.allocator();
-    const name = try fdUSVStringIn(self, tmp, args[0]);
-    const list = try fdList(self, this);
-    const fresh = (try self.newArray()).asObj();
-    for (try list.internalElementsSnapshot(tmp)) |pair| {
-        if (std.mem.eql(u8, (try fdPairIn(tmp, pair)).name, name)) continue;
-        try fresh.appendElement(self.arena, pair);
-    }
-    try this.asObj().setOwn(self.arena, self.root_shape, "\x00fd", Value.obj(fresh));
-    return Value.undef();
-}
-fn fdForEachFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const cb = if (args.len > 0) args[0] else Value.undef();
-    if (!cb.isObject() or !cb.asObj().isCallableObject()) return self.throwError("TypeError", "FormData.forEach callback is not a function");
-    const this_arg = if (args.len > 1) args[1] else Value.undef();
-    const root_mark = self.gc_temp_roots.items.len;
-    defer self.restoreTempRoots(root_mark);
-    const this_root = try self.pushTempRoot(this);
-    const cb_root = try self.pushTempRoot(cb);
-    const targ_root = try self.pushTempRoot(this_arg);
-    const tmp = gc_mod.temporaryAllocator(self.arena);
-    const snapshot = try (try fdList(self, this)).internalElementsSnapshot(tmp);
-    defer tmp.free(snapshot);
-    const snap_root = try self.pushTempRootSlice(snapshot);
-    for (snapshot, 0..) |snap_item, idx| {
-        var scratch = self.stringScratch();
-        defer scratch.deinit();
-        const entry = try fdPairIn(scratch.allocator(), self.tempRoot(snap_root + idx, snap_item));
-        const name_s = try Value.strAlloc(self.arena, entry.name);
-        _ = try self.callValueWithThis(
-            self.tempRoot(cb_root, cb),
-            &.{ entry.value, name_s, self.tempRoot(this_root, this) },
-            self.tempRoot(targ_root, this_arg),
-        );
-    }
-    return Value.undef();
-}
-fn fdIterFn(comptime which: enum { entries, keys, values }) value.NativeFn {
-    return struct {
-        fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-            _ = args;
-            const self: *Interpreter = @ptrCast(@alignCast(ctx));
-            var scratch = self.stringScratch();
-            defer scratch.deinit();
-            const tmp = scratch.allocator();
-            const snap = (try self.newArray()).asObj();
-            for (try (try fdList(self, this)).internalElementsSnapshot(tmp)) |pair| {
-                const entry = try fdPairIn(tmp, pair);
-                switch (which) {
-                    .keys => try snap.appendElement(self.arena, try Value.strAlloc(self.arena, entry.name)),
-                    .values => try snap.appendElement(self.arena, entry.value),
-                    .entries => try snap.appendElement(self.arena, pair),
-                }
-            }
-            return try self.makeCursorIterator(Value.obj(snap));
-        }
-    }.call;
-}
-fn fdConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = this;
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'FormData': Please use the 'new' operator");
-    // A form argument (HTMLFormElement) is the only accepted init; there is no
-    // DOM here, so a supplied non-undefined argument is a conversion failure.
-    if (args.len > 0 and !args[0].isUndefined()) return self.throwError("TypeError", "Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.");
-    return forNewTarget(self, Value.obj((try fdAllocate(self)).obj));
-}
-
-pub const FormDataEntry = struct {
-    name: []const u8,
-    value: Value,
-};
-
-pub fn formDataIsInstance(input: Value) bool {
-    return input.isObject() and input.asObj().behavior.is_form_data;
-}
-
-pub fn formDataCreate(self: *Interpreter) EvalError!Value {
-    return Value.obj((try fdAllocate(self)).obj);
-}
-
-pub fn formDataCreateFromURLQuery(self: *Interpreter, query: []const u8) EvalError!Value {
-    const allocation = try fdAllocate(self);
-    const input = query;
-    if (input.len != 0) {
-        var scratch = self.stringScratch();
-        defer scratch.deinit();
-        const tmp = scratch.allocator();
-        var segments = std.mem.splitScalar(u8, input, '&');
-        while (segments.next()) |segment| {
-            if (segment.len == 0) continue;
-            const equal = std.mem.indexOfScalar(u8, segment, '=');
-            const raw_name = if (equal) |index| segment[0..index] else segment;
-            const raw_value = if (equal) |index| segment[index + 1 ..] else "";
-            const name = try formUrlDecodeIn(tmp, raw_name);
-            const string = try formUrlDecodeIn(tmp, raw_value);
-            try fdPushString(self, allocation.list, name, string);
-        }
-    }
-    return Value.obj(allocation.obj);
-}
-
-pub fn formDataAppendString(self: *Interpreter, form: Value, name: []const u8, string: []const u8) EvalError!void {
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const tmp = scratch.allocator();
-    const normalized_name = try wtf8ToUtf8Bytes(tmp, name);
-    const normalized_string = try wtf8ToUtf8Bytes(tmp, string);
-    try fdPushString(self, try fdList(self, form), normalized_name, normalized_string);
-}
-
-pub fn formDataAppendNativeBlob(
-    self: *Interpreter,
-    form: Value,
-    name: []const u8,
-    raw_blob: *anyopaque,
-    filename: []const u8,
-    source: ?Value,
-) EvalError!void {
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const tmp = scratch.allocator();
-    const normalized_name = try wtf8ToUtf8Bytes(tmp, name);
-    const normalized_filename = try wtf8ToUtf8Bytes(tmp, filename);
-    const file = if (source) |blob|
-        try blobCloneAsFile(self, blob.asObj(), normalized_filename)
-    else
-        try blobMakeNativeFile(self, raw_blob, normalized_filename);
-    file.private_data = raw_blob;
-    file.private_data_tag = .form_data_native_blob;
-    try fdPushValue(self, try fdList(self, form), normalized_name, Value.obj(file));
-}
-
-pub fn formDataCount(self: *Interpreter, form: Value) EvalError!usize {
-    const tmp = gc_mod.temporaryAllocator(self.arena);
-    const snap = try (try fdList(self, form)).internalElementsSnapshot(tmp);
-    defer tmp.free(snap);
-    return snap.len;
-}
-
-pub fn formDataEntries(self: *Interpreter, form: Value) EvalError![]FormDataEntry {
-    const items = try (try fdList(self, form)).internalElementsSnapshot(self.arena);
-    const entries = try self.arena.alloc(FormDataEntry, items.len);
-    for (items, entries) |pair, *entry| {
-        const decoded = try fdPair(self, pair);
-        entry.* = .{ .name = decoded.name, .value = decoded.value };
-    }
-    return entries;
-}
-
-pub fn formDataEntryAt(self: *Interpreter, form: Value, index: usize) EvalError!?FormDataEntry {
-    const list = try fdList(self, form);
-    const pair = list.elementAt(index) orelse return null;
-    const decoded = try fdPair(self, pair);
-    return .{ .name = decoded.name, .value = decoded.value };
-}
-
-pub fn formDataSerialize(self: *Interpreter, form: Value) EvalError![]const u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    var first = true;
-    for (try formDataEntries(self, form)) |entry| {
-        if (!entry.value.isString()) continue;
-        if (!first) try out.append(self.arena, '&');
-        first = false;
-        try out.appendSlice(self.arena, try formUrlEncode(self, entry.name));
-        try out.append(self.arena, '=');
-        try out.appendSlice(self.arena, try formUrlEncode(self, try entry.value.asWtf8(self.arena)));
-    }
-    return out.items;
-}
-
-pub fn formDataNativeBlobPointer(input: Value) ?*anyopaque {
-    if (!blobIsBlob(input) or input.asObj().private_data_tag != .form_data_native_blob) return null;
-    return input.asObj().private_data;
-}
-
-pub fn formDataFilename(self: *Interpreter, input: Value) EvalError!?[]const u8 {
-    if (!blobIsFile(input)) return null;
-    const filename = input.asObj().getOwn("\x00filename") orelse return "";
-    return if (filename.isString()) try filename.asWtf8(self.arena) else "";
-}
-fn installFormData(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalError!void {
-    const a = env.arena;
-    const symKey = struct {
-        fn f(e: *Environment, name: []const u8) ?[]const u8 {
-            if (e.get("Symbol")) |s| if (s.isObject()) {
-                if (s.asObj().getOwn(name)) |t| if (t.isObject() and t.asObj().is_symbol) return t.asObj().symbolKey();
-            };
-            return null;
-        }
-    }.f;
-    const proto = try gc_mod.allocObj(a);
-    proto.* = .{ .proto = object_proto };
-    try setNative(a, rs, proto, "append", 2, fdAppendFn);
-    try setNative(a, rs, proto, "set", 2, fdSetFn);
-    try setNative(a, rs, proto, "get", 1, fdGetFn);
-    try setNative(a, rs, proto, "getAll", 1, fdGetAllFn);
-    try setNative(a, rs, proto, "has", 1, fdHasFn);
-    try setNative(a, rs, proto, "delete", 1, fdDeleteFn);
-    try setNative(a, rs, proto, "forEach", 1, fdForEachFn);
-    try setNative(a, rs, proto, "entries", 0, fdIterFn(.entries));
-    try setNative(a, rs, proto, "keys", 0, fdIterFn(.keys));
-    try setNative(a, rs, proto, "values", 0, fdIterFn(.values));
-    if (symKey(env, "iterator")) |k| try setNative(a, rs, proto, k, 0, fdIterFn(.entries));
-    if (symKey(env, "toStringTag")) |k| {
-        try proto.setOwn(a, rs, k, Value.str("FormData"));
-        try proto.setAttr(a, k, .{ .writable = false, .enumerable = false, .configurable = true });
-    }
-    const ctor = try gc_mod.allocObj(a);
-    ctor.* = .{ .native = fdConstructorFn, .native_ctor = true };
-    try installNativeProps(a, rs, ctor, "FormData", 1);
-    try ctor.setOwn(a, rs, "prototype", Value.obj(proto));
-    try ctor.setAttr(a, "prototype", .{ .writable = false, .enumerable = false, .configurable = false });
-    try setConstructor(a, rs, proto, ctor);
-    try env.put("FormData", Value.obj(ctor));
-}
+pub const FormDataEntry = web_form_data.FormDataEntry;
+pub const formDataIsInstance = web_form_data.formDataIsInstance;
+pub const formDataCreate = web_form_data.formDataCreate;
+pub const formDataCreateFromURLQuery = web_form_data.formDataCreateFromURLQuery;
+pub const formDataAppendString = web_form_data.formDataAppendString;
+pub const formDataAppendNativeBlob = web_form_data.formDataAppendNativeBlob;
+pub const formDataCount = web_form_data.formDataCount;
+pub const formDataEntryAt = web_form_data.formDataEntryAt;
+pub const formDataSerialize = web_form_data.formDataSerialize;
+pub const formDataNativeBlobPointer = web_form_data.formDataNativeBlobPointer;
+pub const formDataFilename = web_form_data.formDataFilename;
 
 // ===== Blob / File ===================================================
 // A Blob keeps its bytes in a hidden ArrayBuffer (\x00blobbuf) and its MIME type
@@ -58793,7 +58415,10 @@ pub fn blobCloneAsFile(self: *Interpreter, source: *value.Object, filename: []co
     const type_value = source.getOwn("\x00blobtype");
     const blob_type = if (type_value != null and type_value.?.isString()) type_value.?.asStr() else "";
     const clone = try blobMake(self, "File", blobBytesOf(source), blob_type);
-    try clone.setOwn(self.arena, self.root_shape, "\x00filename", try Value.strAlloc(self.arena, normalized_name));
+    const scope = webidl.Scope.enter(self);
+    defer scope.leave();
+    _ = try scope.keep(Value.obj(clone));
+    if (normalized_name.len > 0) try clone.setOwn(self.arena, self.root_shape, "\x00filename", try Value.strAlloc(self.arena, normalized_name));
     const last_modified = if (source.behavior.is_file) source.getOwn("\x00filemod") orelse Value.num(0) else Value.num(0);
     try clone.setOwn(self.arena, self.root_shape, "\x00filemod", last_modified);
     if (source.private_data_tag == .form_data_native_blob) {
@@ -58936,7 +58561,7 @@ fn fileNameGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostErro
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!blobIsFile(this)) return self.throwError("TypeError", "Illegal invocation");
-    return this.asObj().getOwn("\x00filename") orelse Value.str("");
+    return this.asObj().getOwn("\x00filename") orelse Value.undef();
 }
 fn fileLastModifiedGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
@@ -59938,7 +59563,9 @@ fn rscParseMultipart(self: *Interpreter, bytes: []const u8, content_type: []cons
     const boundary = try rscMultipartBoundary(self, content_type);
     const marker = try std.fmt.allocPrint(tmp, "--{s}", .{boundary});
     const body_marker = try std.fmt.allocPrint(tmp, "\r\n--{s}", .{boundary});
-    const allocation = try fdAllocate(self);
+    const scope = webidl.Scope.enter(self);
+    defer scope.leave();
+    const form = try scope.keep(try formDataCreate(self));
     var cursor: usize = 0;
     var saw_boundary = false;
     var saw_terminal = false;
@@ -59967,16 +59594,17 @@ fn rscParseMultipart(self: *Interpreter, bytes: []const u8, content_type: []cons
             const raw_type = rscHeaderValue(headers, "content-type") orelse "application/octet-stream";
             const normalized_type = try blobNormalizeTypeIn(tmp, raw_type);
             const file = try blobMake(self, "File", body, normalized_type);
+            _ = try scope.keep(Value.obj(file));
             try file.setOwn(self.arena, self.root_shape, "\x00filename", try Value.strAlloc(self.arena, try utf8DecodeReplacingIn(tmp, filename)));
             try file.setOwn(self.arena, self.root_shape, "\x00filemod", Value.num(0));
-            try fdPushValue(self, allocation.list, try utf8DecodeReplacingIn(tmp, name), Value.obj(file));
+            try web_form_data.formDataAppendFile(self, form, try utf8DecodeReplacingIn(tmp, name), Value.obj(file));
         } else {
-            try fdPushString(self, allocation.list, try utf8DecodeReplacingIn(tmp, name), try utf8DecodeReplacingIn(tmp, body));
+            try formDataAppendString(self, form, try utf8DecodeReplacingIn(tmp, name), try utf8DecodeReplacingIn(tmp, body));
         }
         cursor = body_end + 2;
     }
     if (!saw_boundary or !saw_terminal) return self.throwError("TypeError", "Malformed multipart/form-data boundary");
-    return Value.obj(allocation.obj);
+    return form;
 }
 
 fn rscContentTypeIn(self: *Interpreter, allocator: std.mem.Allocator, input: Value) EvalError![]const u8 {
@@ -60155,6 +59783,14 @@ fn readableStreamConsumeInner(
 }
 
 // ===== Request / Response (Fetch bodies) =============================
+fn usvStringIn(self: *Interpreter, allocator: std.mem.Allocator, input: Value) EvalError![]const u8 {
+    var frame: OperandFrame(1) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    try webidl.toUsvString(self, input, frame.slot(0));
+    return allocator.dupe(u8, try frame.slot(0).asWtf8(allocator));
+}
+
 // Response state: \x00Rstatus/RstatusText/Rheaders/Rtype/Rurl/Rredirected/
 // Rbody(ArrayBuffer|ReadableStream|null)/RbodyUsed. Request state: \x00Qurl/Qmethod/Qheaders/
 // Qbody/QbodyUsed + the request-init string slots (cache/credentials/…).
@@ -60614,7 +60250,7 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
     } else {
         // RequestInfo is converted before RequestInit, but URL parsing belongs
         // to the constructor algorithm after both arguments are converted.
-        input_url = try fdUSVStringIn(self, tmp, input);
+        input_url = try usvStringIn(self, tmp, input);
     }
     const init = if (args.len > 1) args[1] else Value.undef();
     if (!init.isUndefined() and !init.isNull() and !builtins.isRealObject(init))
@@ -60690,7 +60326,7 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
         const rv = try self.getProperty(init, "referrer");
         if (!rv.isUndefined()) {
             init_nonempty = true;
-            referrer_override = try fdUSVStringIn(self, tmp, rv);
+            referrer_override = try usvStringIn(self, tmp, rv);
         }
         const rpv = try self.getProperty(init, "referrerPolicy");
         if (!rpv.isUndefined()) {
