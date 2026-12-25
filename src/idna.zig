@@ -400,18 +400,13 @@ fn bidiClass(cp: u21) data.BidiClass {
 /// LTR-safe classes and must end in L/EN; EN and AN can't mix in an RTL label.
 fn checkBidiLabel(cps: []const u21) bool {
     if (cps.len == 0) return true;
-    // Direction is set by the first STRONG character (matching ICU, which is
-    // looser than RFC 5893 rule 1: a leading weak char — EN/AN/ON — does not
-    // reject, it just doesn't set direction). No strong char → LTR.
-    var rtl = false;
-    for (cps) |cp| {
-        const bc = bidiClass(cp);
-        if (bc == .r or bc == .al) {
-            rtl = true;
-            break;
-        }
-        if (bc == .l) break;
-    }
+    // RFC 5893 Rule 1: the first character of every label in a bidi domain
+    // must be a strong directional character (L, R, or AL).
+    const rtl = switch (bidiClass(cps[0])) {
+        .r, .al => true,
+        .l => false,
+        else => return false,
+    };
     var last = cps.len;
     while (last > 0 and bidiClass(cps[last - 1]) == .nsm) last -= 1;
     if (last == 0) return false;
@@ -607,6 +602,9 @@ pub fn domainToAscii(arena: std.mem.Allocator, input: []const u8) !?[]const u8 {
             }
             continue;
         }
+        // UTS-46 §4 step 4.1: a label starting with "xn--" that contains
+        // non-ASCII code points is invalid and must not be double-encoded.
+        if (label.len >= 4 and std.ascii.eqlIgnoreCase(label[0..4], "xn--")) return null;
         var cps: std.ArrayListUnmanaged(u21) = .empty;
         var j: usize = 0;
         while (j < label.len) {
@@ -686,6 +684,10 @@ test "IDNA domainToAscii handles ASCII, uppercase SIMD, forbidden bytes, xn-- la
     try std.testing.expectEqualStrings("axn--foo.com", (try domainToAscii(alloc, "aXN--FOO.COM")).?);
     try std.testing.expectEqualStrings("xn--bcher-kva.example", (try domainToAscii(alloc, "XN--BCHER-KVA.EXAMPLE")).?);
     try std.testing.expect((try domainToAscii(alloc, "xn--.example")) == null);
+    // UTS-46 §4 step 4.1: leading "xn--" with non-ASCII must fail (never double-encode).
+    try std.testing.expect((try domainToAscii(alloc, "xn--é.example")) == null);
+    // RFC 5893 Rule 1: bidi domain labels cannot start with a weak digit/symbol.
+    try std.testing.expect((try domainToAscii(alloc, "1\u{05D0}.example")) == null);
     try std.testing.expect((try domainToAscii(alloc, "sub.XN--")) == null);
 
     // Forbidden domain code points rejected immediately.

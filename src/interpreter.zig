@@ -56675,62 +56675,73 @@ fn textEncoderEncodeFn(ctx: *anyopaque, this: Value, args: []const Value) value.
 fn textEncoderEncodeIntoFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const tmp = scratch.allocator();
-    var slot: Value = Value.undef();
-    const s = if (args.len > 0 and !args[0].isUndefined()) try self.toStringWtf8RootedIn(tmp, args[0], &slot) else "";
-    const dv = if (args.len > 1) args[1] else Value.undef();
+    const s = if (args.len > 0 and !args[0].isUndefined()) try self.toStringWtf8RootedIn(tmp, args[0], roots.slot(0)) else "";
+    const dv = roots.slot(1).*;
     if (!dv.isObject() or dv.asObj().typedArray() == null or dv.asObj().typedArray().?.kind != .u8)
         return self.throwError("TypeError", "TextEncoder.encodeInto destination must be a Uint8Array");
     const ta = dv.asObj().typedArray().?;
     const dest_buf = ta.buffer.arrayBuffer().?;
     const locked = dest_buf.needsElementLock();
     if (locked) dest_buf.lockBuffer();
-    const dest = dest_buf.bytes()[ta.byte_offset .. ta.byte_offset + (ta.currentLength() orelse 0)];
     var read: usize = 0;
     var written: usize = 0;
-    var i: usize = 0;
-    var b: [4]u8 = undefined;
-    while (i < s.len) {
-        var cp: u21 = undefined;
-        var byte_adv: usize = undefined;
-        var cu: usize = undefined;
-        if (wtf8SurrogateAt(s, i)) |first| {
-            var handled_pair = false;
-            if (isHighSurrogate(first)) {
-                if (wtf8SurrogateAt(s, i + 3)) |second| {
-                    if (isLowSurrogate(second)) {
-                        cp = 0x10000 + ((@as(u21, first - 0xD800) << 10) | (second - 0xDC00));
-                        byte_adv = 6;
-                        cu = 2;
-                        handled_pair = true;
+    {
+        defer if (locked) dest_buf.unlockBuffer();
+        const raw = dest_buf.bytes();
+        const cur_len = if (dest_buf.isDetached()) 0 else (ta.currentLength() orelse 0);
+        const dest: []u8 = if (cur_len == 0 or ta.byte_offset > raw.len or cur_len > raw.len - ta.byte_offset)
+            &.{}
+        else
+            raw[ta.byte_offset .. ta.byte_offset + cur_len];
+        var i: usize = 0;
+        var b: [4]u8 = undefined;
+        while (i < s.len) {
+            var cp: u21 = undefined;
+            var byte_adv: usize = undefined;
+            var cu: usize = undefined;
+            if (wtf8SurrogateAt(s, i)) |first| {
+                var handled_pair = false;
+                if (isHighSurrogate(first)) {
+                    if (wtf8SurrogateAt(s, i + 3)) |second| {
+                        if (isLowSurrogate(second)) {
+                            cp = 0x10000 + ((@as(u21, first - 0xD800) << 10) | (second - 0xDC00));
+                            byte_adv = 6;
+                            cu = 2;
+                            handled_pair = true;
+                        }
                     }
                 }
+                if (!handled_pair) {
+                    cp = 0xFFFD;
+                    byte_adv = 3;
+                    cu = 1;
+                }
+            } else {
+                const n = utf8SeqLen(s, i);
+                cp = std.unicode.utf8Decode(s[i .. i + n]) catch 0xFFFD;
+                byte_adv = n;
+                cu = if (cp >= 0x10000) 2 else 1;
             }
-            if (!handled_pair) {
-                cp = 0xFFFD;
-                byte_adv = 3;
-                cu = 1;
-            }
-        } else {
-            const n = utf8SeqLen(s, i);
-            cp = std.unicode.utf8Decode(s[i .. i + n]) catch 0xFFFD;
-            byte_adv = n;
-            cu = if (cp >= 0x10000) 2 else 1;
+            const enc_n = std.unicode.utf8Encode(cp, &b) catch unreachable;
+            if (written + enc_n > dest.len) break;
+            value.writeArrayBufferBytes(dest_buf, dest, written, b[0..enc_n]);
+            written += enc_n;
+            read += cu;
+            i += byte_adv;
         }
-        const enc_n = std.unicode.utf8Encode(cp, &b) catch unreachable;
-        if (written + enc_n > dest.len) break;
-        value.writeArrayBufferBytes(dest_buf, dest, written, b[0..enc_n]);
-        written += enc_n;
-        read += cu;
-        i += byte_adv;
     }
-    if (locked) dest_buf.unlockBuffer();
-    const res = (try self.newObject()).asObj();
-    try self.setProp(res, "read", Value.num(@floatFromInt(read)));
-    try self.setProp(res, "written", Value.num(@floatFromInt(written)));
-    return Value.obj(res);
+    const res = try self.newObject();
+    roots.slot(2).* = res;
+    try self.setProp(roots.slot(2).*.asObj(), "read", Value.num(@floatFromInt(read)));
+    try self.setProp(roots.slot(2).*.asObj(), "written", Value.num(@floatFromInt(written)));
+    return roots.slot(2).*;
 }
 
 fn installTextEncoder(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalError!void {
@@ -56779,20 +56790,27 @@ fn textDecoderEncoding(label: []const u8) ?[]const u8 {
 }
 
 /// The bytes a BufferSource (ArrayBuffer/SharedArrayBuffer/TypedArray/DataView)
-/// currently views, or null if `v` is not a buffer source.
+/// currently views, or null if `v` is not a buffer source. Bounds-checked
+/// against shrunk resizable ArrayBuffers and detached buffers.
 fn bufferSourceBytes(v: Value) ?[]const u8 {
     if (!v.isObject()) return null;
     const o = v.asObj();
     if (o.typedArray()) |ta| {
         const ab = ta.buffer.arrayBuffer() orelse return null;
         if (ab.isDetached()) return &.{};
-        const len = (ta.currentLength() orelse 0) * ta.kind.byteSize();
-        return ab.bytes()[ta.byte_offset .. ta.byte_offset + len];
+        const cur_elems = ta.currentLength() orelse return &.{};
+        const len = cur_elems * ta.kind.byteSize();
+        const raw = ab.bytes();
+        if (ta.byte_offset > raw.len or len > raw.len - ta.byte_offset) return &.{};
+        return raw[ta.byte_offset .. ta.byte_offset + len];
     }
     if (o.dataView()) |dv| {
         const ab = dv.buffer.arrayBuffer() orelse return null;
         if (ab.isDetached()) return &.{};
-        return ab.bytes()[dv.byte_offset .. dv.byte_offset + (dv.currentByteLength() orelse 0)];
+        const len = dv.currentByteLength() orelse return &.{};
+        const raw = ab.bytes();
+        if (dv.byte_offset > raw.len or len > raw.len - dv.byte_offset) return &.{};
+        return raw[dv.byte_offset .. dv.byte_offset + len];
     }
     if (o.arrayBuffer()) |ab| {
         if (ab.isDetached()) return &.{};
@@ -56800,6 +56818,87 @@ fn bufferSourceBytes(v: Value) ?[]const u8 {
     }
     return null;
 }
+
+const BufferSourceSnapshotError = error{ NotBufferSource, SharedBufferNotAllowed, OutOfMemory };
+
+/// Copy the bytes of a BufferSource under `ab.lockBuffer()` (and atomic reads
+/// for SharedArrayBuffer when `allow_shared == true`). Rejects SharedArrayBuffer
+/// with `error.SharedBufferNotAllowed` when `allow_shared == false`.
+fn snapshotBufferSourceBytes(
+    allocator: std.mem.Allocator,
+    v: Value,
+    allow_shared: bool,
+) BufferSourceSnapshotError![]u8 {
+    if (!v.isObject()) return error.NotBufferSource;
+    const o = v.asObj();
+    var ab: *value.ArrayBufferData = undefined;
+    var offset: usize = 0;
+    var byte_len: usize = 0;
+    if (o.typedArray()) |ta| {
+        ab = ta.buffer.arrayBuffer() orelse return error.NotBufferSource;
+        if (ab.shared and !allow_shared) return error.SharedBufferNotAllowed;
+        const locked = ab.needsElementLock();
+        if (locked) ab.lockBuffer();
+        defer if (locked) ab.unlockBuffer();
+        if (ab.isDetached()) return try allocator.alloc(u8, 0);
+        const cur_elems = ta.currentLength() orelse return try allocator.alloc(u8, 0);
+        offset = ta.byte_offset;
+        byte_len = cur_elems * ta.kind.byteSize();
+        const raw = ab.bytes();
+        if (offset > raw.len or byte_len > raw.len - offset) return try allocator.alloc(u8, 0);
+        const copy = try allocator.alloc(u8, byte_len);
+        if (ab.shared) {
+            for (copy, 0..) |*dst, idx| dst.* = @atomicLoad(u8, &raw[offset + idx], .monotonic);
+        } else {
+            @memcpy(copy, raw[offset .. offset + byte_len]);
+        }
+        return copy;
+    }
+    if (o.dataView()) |dv| {
+        ab = dv.buffer.arrayBuffer() orelse return error.NotBufferSource;
+        if (ab.shared and !allow_shared) return error.SharedBufferNotAllowed;
+        const locked = ab.needsElementLock();
+        if (locked) ab.lockBuffer();
+        defer if (locked) ab.unlockBuffer();
+        if (ab.isDetached()) return try allocator.alloc(u8, 0);
+        offset = dv.byte_offset;
+        byte_len = dv.currentByteLength() orelse return try allocator.alloc(u8, 0);
+        const raw = ab.bytes();
+        if (offset > raw.len or byte_len > raw.len - offset) return try allocator.alloc(u8, 0);
+        const copy = try allocator.alloc(u8, byte_len);
+        if (ab.shared) {
+            for (copy, 0..) |*dst, idx| dst.* = @atomicLoad(u8, &raw[offset + idx], .monotonic);
+        } else {
+            @memcpy(copy, raw[offset .. offset + byte_len]);
+        }
+        return copy;
+    }
+    if (o.arrayBuffer()) |buf| {
+        ab = buf;
+        if (ab.shared and !allow_shared) return error.SharedBufferNotAllowed;
+        const locked = ab.needsElementLock();
+        if (locked) ab.lockBuffer();
+        defer if (locked) ab.unlockBuffer();
+        if (ab.isDetached()) return try allocator.alloc(u8, 0);
+        const raw = ab.bytes();
+        const copy = try allocator.alloc(u8, raw.len);
+        if (ab.shared) {
+            for (copy, 0..) |*dst, idx| dst.* = @atomicLoad(u8, &raw[idx], .monotonic);
+        } else {
+            @memcpy(copy, raw);
+        }
+        return copy;
+    }
+    return error.NotBufferSource;
+}
+
+/// WHATWG Encoding §10.2 windows-1252 C1 range (0x80..0x9F) code points.
+const windows_1252_c1: [32]u21 = .{
+    0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+    0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+    0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+};
 
 fn tdEmit(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), cp: u21) std.mem.Allocator.Error!void {
     var b: [4]u8 = undefined;
@@ -56814,84 +56913,272 @@ fn textDecoderConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) v
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'TextDecoder': Please use the 'new' operator");
-    const label = if (args.len > 0 and !args[0].isUndefined()) try self.toStringV(args[0]) else "utf-8";
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const label = if (args.len > 0 and !args[0].isUndefined())
+        try self.toStringWtf8RootedIn(scratch.allocator(), args[0], roots.slot(0))
+    else
+        "utf-8";
     const enc = textDecoderEncoding(label) orelse return self.throwError("RangeError", "The encoding label provided is invalid.");
     var fatal = false;
     var ignore_bom = false;
-    if (args.len > 1 and args[1].isObject()) {
-        fatal = (try self.getProperty(args[1], "fatal")).toBoolean();
-        ignore_bom = (try self.getProperty(args[1], "ignoreBOM")).toBoolean();
+    const opts = roots.slot(1).*;
+    if (!opts.isUndefined() and !opts.isNull()) {
+        if (!builtins.isRealObject(opts)) {
+            return self.throwError("TypeError", "Failed to construct 'TextDecoder': parameter 2 is not of type 'TextDecoderOptions'.");
+        }
+        fatal = (try self.getProperty(roots.slot(1).*, "fatal")).toBoolean();
+        ignore_bom = (try self.getProperty(roots.slot(1).*, "ignoreBOM")).toBoolean();
     }
     const obj = try gc_mod.allocObj(self.arena);
     obj.* = .{};
+    roots.slot(2).* = Value.obj(obj);
     if (self.env.get("TextDecoder")) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |p| if (p.isObject()) obj.setProtoAtomic(p.asObj());
+        if (c.asObj().getOwn("prototype")) |p| if (p.isObject()) roots.slot(2).*.asObj().setProtoAtomic(p.asObj());
     };
-    try obj.setOwn(self.arena, self.root_shape, "\x00tdenc", try Value.strAlloc(self.arena, enc));
-    try obj.setOwn(self.arena, self.root_shape, "\x00tdfatal", Value.boolVal(fatal));
-    try obj.setOwn(self.arena, self.root_shape, "\x00tdbom", Value.boolVal(ignore_bom));
-    return Value.obj(obj);
+    const enc_val = try Value.strAlloc(self.arena, enc);
+    roots.slot(0).* = enc_val;
+    try roots.slot(2).*.asObj().setOwn(self.arena, self.root_shape, "\x00tdenc", roots.slot(0).*);
+    try roots.slot(2).*.asObj().setOwn(self.arena, self.root_shape, "\x00tdfatal", Value.boolVal(fatal));
+    try roots.slot(2).*.asObj().setOwn(self.arena, self.root_shape, "\x00tdbom", Value.boolVal(ignore_bom));
+    try roots.slot(2).*.asObj().setOwn(self.arena, self.root_shape, "\x00tdbomseen", Value.boolVal(false));
+    try roots.slot(2).*.asObj().setOwn(self.arena, self.root_shape, "\x00tdpend", Value.num(0));
+    return roots.slot(2).*;
 }
-fn tdSlotStr(this: Value, key: []const u8, dflt: []const u8) []const u8 {
-    if (this.isObject()) if (this.asObj().getOwn(key)) |v| if (v.isString()) return v.asStr();
+fn tdPackPending(bytes: []const u8) Value {
+    const n: usize = @min(bytes.len, 4);
+    var packed_bits: u64 = @intCast(n);
+    for (0..n) |idx| {
+        packed_bits |= @as(u64, bytes[idx]) << @intCast(8 * (idx + 1));
+    }
+    return Value.num(@floatFromInt(packed_bits));
+}
+fn tdUnpackPending(o: *value.Object, out: *[4]u8) []const u8 {
+    const v = o.getOwn("\x00tdpend") orelse return &.{};
+    if (!v.isNumber()) return &.{};
+    const f = v.asNum();
+    if (!std.math.isFinite(f) or f <= 0 or f >= 1099511627776.0) return &.{};
+    const packed_bits: u64 = @intFromFloat(f);
+    const n: usize = @intCast(packed_bits & 0xFF);
+    if (n == 0 or n > 4) return &.{};
+    for (0..n) |idx| {
+        out[idx] = @truncate(packed_bits >> @intCast(8 * (idx + 1)));
+    }
+    return out[0..n];
+}
+fn tdBrandCheck(self: *Interpreter, this: Value) EvalError!*value.Object {
+    if (this.isObject()) {
+        const o = this.asObj();
+        if (o.getOwn("\x00tdenc") != null) return o;
+    }
+    return self.throwError("TypeError", "Illegal invocation: receiver is not a TextDecoder");
+}
+fn tdSlotStr(o: *value.Object, key: []const u8, dflt: []const u8) []const u8 {
+    if (o.getOwn(key)) |v| if (v.isString()) return v.asStr();
     return dflt;
 }
-fn tdSlotBool(this: Value, key: []const u8) bool {
-    if (this.isObject()) if (this.asObj().getOwn(key)) |v| return v.toBoolean();
+fn tdSlotBool(o: *value.Object, key: []const u8) bool {
+    if (o.getOwn(key)) |v| return v.toBoolean();
     return false;
 }
 fn textDecoderEncodingGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = ctx;
     _ = args;
-    if (this.isObject()) if (this.asObj().getOwn("\x00tdenc")) |v| return v;
-    return Value.str("utf-8");
+    const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    const o = try tdBrandCheck(self, this);
+    return o.getOwn("\x00tdenc").?;
 }
 fn textDecoderFatalGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = ctx;
     _ = args;
-    return Value.boolVal(tdSlotBool(this, "\x00tdfatal"));
+    const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    const o = try tdBrandCheck(self, this);
+    return Value.boolVal(tdSlotBool(o, "\x00tdfatal"));
 }
 fn textDecoderIgnoreBomGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = ctx;
     _ = args;
-    return Value.boolVal(tdSlotBool(this, "\x00tdbom"));
+    const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    const o = try tdBrandCheck(self, this);
+    return Value.boolVal(tdSlotBool(o, "\x00tdbom"));
 }
+
+/// WHATWG Encoding §8.1.1 UTF-8 maximal-subpart streaming decoder.
+/// Appends decoded UTF-8 bytes to `out` and leaves any incomplete trailing
+/// valid prefix in `pending_out[0..pending_len.*]` when `stream == true`.
+fn tdDecodeUtf8(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+    input: []const u8,
+    fatal: bool,
+    stream: bool,
+    ignore_bom: bool,
+    bom_seen: *bool,
+    pending_out: *[4]u8,
+    pending_len: *usize,
+) error{ DecodeInvalid, OutOfMemory }!void {
+    var cp: u21 = 0;
+    var bytes_seen: u8 = 0;
+    var bytes_needed: u8 = 0;
+    var lower: u8 = 0x80;
+    var upper: u8 = 0xBF;
+    var seq_start: usize = 0;
+    var i: usize = 0;
+    while (i < input.len) {
+        const byte = input[i];
+        if (bytes_needed == 0) {
+            if (byte <= 0x7F) {
+                if (!bom_seen.*) bom_seen.* = true;
+                try out.append(allocator, byte);
+                i += 1;
+            } else if (byte >= 0xC2 and byte <= 0xDF) {
+                seq_start = i;
+                bytes_needed = 1;
+                cp = byte & 0x1F;
+                lower = 0x80;
+                upper = 0xBF;
+                i += 1;
+            } else if (byte >= 0xE0 and byte <= 0xEF) {
+                seq_start = i;
+                lower = if (byte == 0xE0) 0xA0 else 0x80;
+                upper = if (byte == 0xED) 0x9F else 0xBF;
+                bytes_needed = 2;
+                cp = byte & 0x0F;
+                i += 1;
+            } else if (byte >= 0xF0 and byte <= 0xF4) {
+                seq_start = i;
+                lower = if (byte == 0xF0) 0x90 else 0x80;
+                upper = if (byte == 0xF4) 0x8F else 0xBF;
+                bytes_needed = 3;
+                cp = byte & 0x07;
+                i += 1;
+            } else {
+                if (fatal) return error.DecodeInvalid;
+                if (!bom_seen.*) bom_seen.* = true;
+                try out.appendSlice(allocator, "\u{FFFD}");
+                i += 1;
+            }
+            continue;
+        }
+        if (byte < lower or byte > upper) {
+            // Ill-formed continuation: emit a single U+FFFD for the maximal
+            // valid prefix consumed so far and reprocess `byte`.
+            cp = 0;
+            bytes_needed = 0;
+            bytes_seen = 0;
+            lower = 0x80;
+            upper = 0xBF;
+            if (fatal) return error.DecodeInvalid;
+            if (!bom_seen.*) bom_seen.* = true;
+            try out.appendSlice(allocator, "\u{FFFD}");
+            continue;
+        }
+        lower = 0x80;
+        upper = 0xBF;
+        cp = (cp << 6) | (byte & 0x3F);
+        bytes_seen += 1;
+        i += 1;
+        if (bytes_seen != bytes_needed) continue;
+        const completed = cp;
+        cp = 0;
+        bytes_needed = 0;
+        bytes_seen = 0;
+        if (!bom_seen.*) {
+            bom_seen.* = true;
+            if (!ignore_bom and completed == 0xFEFF) continue;
+        }
+        try tdEmit(allocator, out, completed);
+    }
+    if (bytes_needed != 0) {
+        if (stream) {
+            const rem = input[seq_start..];
+            const copy_n = @min(rem.len, pending_out.len);
+            @memcpy(pending_out[0..copy_n], rem[0..copy_n]);
+            pending_len.* = copy_n;
+        } else {
+            if (fatal) return error.DecodeInvalid;
+            if (!bom_seen.*) bom_seen.* = true;
+            try out.appendSlice(allocator, "\u{FFFD}");
+        }
+    }
+}
+
 fn textDecoderDecodeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return self.throwError("TypeError", "TextDecoder.decode called on non-object");
-    const enc = tdSlotStr(this, "\x00tdenc", "utf-8");
-    const fatal = tdSlotBool(this, "\x00tdfatal");
-    const ignore_bom = tdSlotBool(this, "\x00tdbom");
-    var bytes: []const u8 = "";
-    if (args.len > 0 and !args[0].isUndefined()) {
-        bytes = bufferSourceBytes(args[0]) orelse return self.throwError("TypeError", "TextDecoder.decode input must be a BufferSource");
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    _ = try tdBrandCheck(self, this);
+    roots.slot(0).* = this;
+    roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+    roots.slot(2).* = if (args.len > 1) args[1] else Value.undef();
+
+    var stream = false;
+    const opts = roots.slot(2).*;
+    if (!opts.isUndefined() and !opts.isNull()) {
+        if (!builtins.isRealObject(opts)) {
+            return self.throwError("TypeError", "Failed to execute 'decode' on 'TextDecoder': parameter 2 is not of type 'TextDecodeOptions'.");
+        }
+        stream = (try self.getProperty(roots.slot(2).*, "stream")).toBoolean();
     }
+
     const out_alloc = gc_mod.temporaryAllocator(self.arena);
+    var snapshot_owned: ?[]u8 = null;
+    defer if (snapshot_owned) |buf| out_alloc.free(buf);
+    var chunk_bytes: []const u8 = "";
+    const input_val = roots.slot(1).*;
+    if (!input_val.isUndefined()) {
+        snapshot_owned = snapshotBufferSourceBytes(out_alloc, input_val, false) catch |err| switch (err) {
+            error.NotBufferSource => return self.throwError("TypeError", "TextDecoder.decode input must be a BufferSource"),
+            error.SharedBufferNotAllowed => return self.throwError("TypeError", "TextDecoder.decode does not allow SharedArrayBuffer views"),
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        chunk_bytes = snapshot_owned.?;
+    }
+
+    const live_obj = roots.slot(0).*.asObj();
+    const enc = tdSlotStr(live_obj, "\x00tdenc", "utf-8");
+    const fatal = tdSlotBool(live_obj, "\x00tdfatal");
+    const ignore_bom = tdSlotBool(live_obj, "\x00tdbom");
+    var bom_seen = tdSlotBool(live_obj, "\x00tdbomseen");
+    var prev_pending_buf: [4]u8 = undefined;
+    const prev_pending = tdUnpackPending(live_obj, &prev_pending_buf);
+
+    // Combine any carried-over streaming prefix bytes with the new chunk.
+    var combined_owned: ?[]u8 = null;
+    defer if (combined_owned) |buf| out_alloc.free(buf);
+    const bytes: []const u8 = if (prev_pending.len != 0) blk: {
+        const joined = try out_alloc.alloc(u8, prev_pending.len + chunk_bytes.len);
+        @memcpy(joined[0..prev_pending.len], prev_pending);
+        @memcpy(joined[prev_pending.len..], chunk_bytes);
+        combined_owned = joined;
+        break :blk joined;
+    } else chunk_bytes;
+
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(out_alloc);
+    var next_pending: [4]u8 = undefined;
+    var next_pending_len: usize = 0;
+
     if (std.mem.eql(u8, enc, "utf-8")) {
-        var i: usize = 0;
-        if (!ignore_bom and bytes.len >= 3 and bytes[0] == 0xEF and bytes[1] == 0xBB and bytes[2] == 0xBF) i = 3;
-        while (i < bytes.len) {
-            const n = std.unicode.utf8ByteSequenceLength(bytes[i]) catch {
-                if (fatal) return self.throwError("TypeError", "The encoded data was not valid.");
-                try out.appendSlice(out_alloc, "\u{FFFD}");
-                i += 1;
-                continue;
-            };
-            if (i + n > bytes.len or (std.unicode.utf8Decode(bytes[i .. i + n]) catch null) == null) {
-                if (fatal) return self.throwError("TypeError", "The encoded data was not valid.");
-                try out.appendSlice(out_alloc, "\u{FFFD}");
-                i += 1;
-                continue;
-            }
-            try out.appendSlice(out_alloc, bytes[i .. i + n]);
-            i += n;
-        }
+        tdDecodeUtf8(out_alloc, &out, bytes, fatal, stream, ignore_bom, &bom_seen, &next_pending, &next_pending_len) catch |err| switch (err) {
+            error.DecodeInvalid => {
+                if (!stream) {
+                    try roots.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00tdbomseen", Value.boolVal(false));
+                    try roots.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00tdpend", Value.num(0));
+                }
+                return self.throwError("TypeError", "The encoded data was not valid.");
+            },
+            error.OutOfMemory => return error.OutOfMemory,
+        };
     } else if (std.mem.eql(u8, enc, "windows-1252")) {
-        // node/V8 decodes windows-1252 (and its iso-8859-1/latin1/ascii aliases)
-        // as latin1 — a raw byte→code-point map, not the WHATWG index.
-        for (bytes) |b| try tdEmit(out_alloc, &out, b);
+        // WHATWG Encoding §10.2 windows-1252: 0x80..0x9F map via the CP1252
+        // C1 table (e.g. 0x80 -> U+20AC €), all other bytes map 1:1.
+        for (bytes) |b| {
+            const cp: u21 = if (b >= 0x80 and b <= 0x9F) windows_1252_c1[b - 0x80] else b;
+            try tdEmit(out_alloc, &out, cp);
+        }
     } else if (engine_options.enable_legacy_encodings and enc_mb.isMultibyte(enc)) {
         enc_mb.decode(out_alloc, &out, enc, bytes, fatal) catch |e| switch (e) {
             error.DecodeInvalid => return self.throwError("TypeError", "The encoded data was not valid."),
@@ -56913,30 +57200,71 @@ fn textDecoderDecodeFn(ctx: *anyopaque, this: Value, args: []const Value) value.
     } else { // utf-16le / utf-16be
         const le = std.mem.eql(u8, enc, "utf-16le");
         var i: usize = 0;
-        if (!ignore_bom and bytes.len >= 2) {
-            if (le and bytes[0] == 0xFF and bytes[1] == 0xFE) i = 2 else if (!le and bytes[0] == 0xFE and bytes[1] == 0xFF) i = 2;
+        if (!bom_seen and bytes.len >= 2) {
+            bom_seen = true;
+            if (!ignore_bom) {
+                if (le and bytes[0] == 0xFF and bytes[1] == 0xFE) i = 2 else if (!le and bytes[0] == 0xFE and bytes[1] == 0xFF) i = 2;
+            }
         }
-        while (i + 1 < bytes.len) : (i += 2) {
+        while (i + 1 < bytes.len) {
             const unit: u16 = if (le) @as(u16, bytes[i]) | (@as(u16, bytes[i + 1]) << 8) else (@as(u16, bytes[i]) << 8) | bytes[i + 1];
-            if (unit >= 0xD800 and unit <= 0xDBFF and i + 3 < bytes.len) {
-                const lo: u16 = if (le) @as(u16, bytes[i + 2]) | (@as(u16, bytes[i + 3]) << 8) else (@as(u16, bytes[i + 2]) << 8) | bytes[i + 3];
-                if (lo >= 0xDC00 and lo <= 0xDFFF) {
-                    const cp: u21 = 0x10000 + ((@as(u21, unit - 0xD800) << 10) | (lo - 0xDC00));
-                    try tdEmit(out_alloc, &out, cp);
-                    i += 2;
-                    continue;
+            if (unit >= 0xD800 and unit <= 0xDBFF) {
+                if (i + 3 < bytes.len) {
+                    const lo: u16 = if (le) @as(u16, bytes[i + 2]) | (@as(u16, bytes[i + 3]) << 8) else (@as(u16, bytes[i + 2]) << 8) | bytes[i + 3];
+                    if (lo >= 0xDC00 and lo <= 0xDFFF) {
+                        const cp: u21 = 0x10000 + ((@as(u21, unit - 0xD800) << 10) | (lo - 0xDC00));
+                        try tdEmit(out_alloc, &out, cp);
+                        i += 4;
+                        continue;
+                    }
+                } else if (stream) {
+                    // Carry trailing high surrogate (+ optional odd byte) into next stream chunk.
+                    const rem = bytes[i..];
+                    const copy_n = @min(rem.len, next_pending.len);
+                    @memcpy(next_pending[0..copy_n], rem[0..copy_n]);
+                    next_pending_len = copy_n;
+                    i = bytes.len;
+                    break;
                 }
             }
             if (unit >= 0xD800 and unit <= 0xDFFF) {
-                if (fatal) return self.throwError("TypeError", "The encoded data was not valid.");
+                if (fatal) {
+                    if (!stream) {
+                        try roots.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00tdbomseen", Value.boolVal(false));
+                        try roots.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00tdpend", Value.num(0));
+                    }
+                    return self.throwError("TypeError", "The encoded data was not valid.");
+                }
                 try out.appendSlice(out_alloc, "\u{FFFD}");
-            } else try tdEmit(out_alloc, &out, unit);
+            } else {
+                try tdEmit(out_alloc, &out, unit);
+            }
+            i += 2;
         }
-        if (i < bytes.len) { // dangling odd byte
-            if (fatal) return self.throwError("TypeError", "The encoded data was not valid.");
-            try out.appendSlice(out_alloc, "\u{FFFD}");
+        if (i < bytes.len) {
+            if (stream) {
+                next_pending[0] = bytes[i];
+                next_pending_len = 1;
+            } else {
+                if (fatal) {
+                    try roots.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00tdbomseen", Value.boolVal(false));
+                    try roots.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00tdpend", Value.num(0));
+                    return self.throwError("TypeError", "The encoded data was not valid.");
+                }
+                try out.appendSlice(out_alloc, "\u{FFFD}");
+            }
         }
     }
+
+    // Update or reset streaming state on the TextDecoder instance.
+    const persist_bom_seen = if (stream) bom_seen else false;
+    const pend_val = if (stream and next_pending_len > 0)
+        tdPackPending(next_pending[0..next_pending_len])
+    else
+        Value.num(0);
+    try roots.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00tdbomseen", Value.boolVal(persist_bom_seen));
+    try roots.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00tdpend", pend_val);
+
     return try Value.strOwned(out_alloc, try out.toOwnedSlice(out_alloc));
 }
 
