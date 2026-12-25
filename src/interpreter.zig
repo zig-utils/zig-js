@@ -12910,7 +12910,7 @@ pub const Interpreter = struct {
         };
         var stack_trace_call_frame = StackTraceCallFrame{
             .function_name = func.name,
-            .function_identity = @intFromPtr(func),
+            .function_identity = @intFromPtr(func.body),
             .definition_location = func.definition_location,
             .code_owner = func.code_owner,
             .code_type = if (!new_target.isUndefined() or func.is_class_constructor) .constructor else .function,

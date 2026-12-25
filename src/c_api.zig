@@ -1224,10 +1224,13 @@ const PrivateCPUProfileSample = struct {
     frames: []PrivateCPUProfileFrame,
 };
 
+const private_cpu_max_samples: usize = 500_000;
+
 const PrivateCPUProfiler = struct {
     lock: std.atomic.Mutex = .unlocked,
     running: std.atomic.Value(bool) = .init(false),
     start_wall_us: i64 = 0,
+    start_mono_ns: i128 = 0,
     next_sample_mono_ns: i128 = 0,
     interval_us: u32 = 1000,
     override_interval_us: ?u32 = null,
@@ -1908,8 +1911,9 @@ fn privateHeapSnapshotCellIdUsing(
 ) !u64 {
     if (group.primary.gc) |heap| if (heap.cellMetadata(pointer)) |metadata| {
         const raw = @backingInt(metadata.id);
-        if (raw > (std.math.maxInt(u64) - 1) / 2) return error.StableIdExhausted;
-        return raw * 2 + 1;
+        if (raw >= (std.math.maxInt(u64) - 1) / 2) return error.StableIdExhausted;
+        // Synthetic root uses ID 1; start GC cell odd IDs at 3 so raw == 0 never collides.
+        return (raw + 1) * 2 + 1;
     };
     const address = @intFromPtr(pointer);
     if (group.heap_snapshot_ids.get(address)) |id| return id;
@@ -2013,6 +2017,29 @@ fn privateHeapSnapshotNodes(
             .kind = cell.kind,
             .pointer = cell.pointer,
         };
+    }
+    // Prune unreachable unmanaged addresses from `heap_snapshot_ids` so freed
+    // addresses do not leak map entries or alias freshly allocated cells.
+    if (group.heap_snapshot_ids.context) |id_ctx| {
+        if (group.heap_snapshot_ids.index.count() > 0) {
+            var live_addrs = std.AutoHashMapUnmanaged(usize, void).empty;
+            defer live_addrs.deinit(allocator);
+            try live_addrs.ensureTotalCapacity(allocator, @intCast(visitor.queue.items.len));
+            for (visitor.queue.items) |cell| {
+                live_addrs.putAssumeCapacity(@intFromPtr(cell.pointer), {});
+            }
+            var stale_addrs: std.ArrayListUnmanaged(usize) = .empty;
+            defer stale_addrs.deinit(allocator);
+            var key_it = group.heap_snapshot_ids.index.keyIterator();
+            while (key_it.next()) |key_ptr| {
+                if (!live_addrs.contains(key_ptr.*)) {
+                    try stale_addrs.append(allocator, key_ptr.*);
+                }
+            }
+            for (stale_addrs.items) |addr| {
+                _ = group.heap_snapshot_ids.index.removeContext(addr, id_ctx);
+            }
+        }
     }
     return nodes;
 }
@@ -2138,6 +2165,87 @@ fn privateSnapshotAppendJsonValue(output: *std.ArrayListUnmanaged(u8), allocator
     try output.appendSlice(allocator, encoded);
 }
 
+/// Emit a JSON string literal from WTF-8 bytes, escaping 3-byte WTF-8 lone
+/// surrogates (`0xED 0xA0..0xBF 0x80..0xBF`) as `\uXXXX` so the serialized
+/// snapshot/profile is always valid UTF-8 JSON.
+fn privateSnapshotAppendJsonString(output: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
+    try output.append(allocator, '"');
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const b = bytes[i];
+        switch (b) {
+            '"' => {
+                try output.appendSlice(allocator, "\\\"");
+                i += 1;
+            },
+            '\\' => {
+                try output.appendSlice(allocator, "\\\\");
+                i += 1;
+            },
+            0x08 => {
+                try output.appendSlice(allocator, "\\b");
+                i += 1;
+            },
+            0x0c => {
+                try output.appendSlice(allocator, "\\f");
+                i += 1;
+            },
+            '\n' => {
+                try output.appendSlice(allocator, "\\n");
+                i += 1;
+            },
+            '\r' => {
+                try output.appendSlice(allocator, "\\r");
+                i += 1;
+            },
+            '\t' => {
+                try output.appendSlice(allocator, "\\t");
+                i += 1;
+            },
+            0x00...0x07, 0x0b, 0x0e...0x1f => {
+                try privateSnapshotAppendFmt(output, allocator, "\\u{x:0>4}", .{b});
+                i += 1;
+            },
+            else => {
+                if (b < 0x80) {
+                    try output.append(allocator, b);
+                    i += 1;
+                } else if (b == 0xED and i + 2 < bytes.len and
+                    bytes[i + 1] >= 0xA0 and bytes[i + 1] <= 0xBF and
+                    (bytes[i + 2] & 0xC0) == 0x80)
+                {
+                    const unit: u16 = (@as(u16, 0xD000)) |
+                        (@as(u16, bytes[i + 1] & 0x3F) << 6) |
+                        @as(u16, bytes[i + 2] & 0x3F);
+                    try privateSnapshotAppendFmt(output, allocator, "\\u{x:0>4}", .{unit});
+                    i += 3;
+                } else {
+                    const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 1;
+                    if (seq_len > 1 and i + seq_len <= bytes.len and
+                        (std.unicode.utf8Decode(bytes[i .. i + seq_len]) catch null) != null)
+                    {
+                        try output.appendSlice(allocator, bytes[i .. i + seq_len]);
+                        i += seq_len;
+                    } else {
+                        try privateSnapshotAppendFmt(output, allocator, "\\u{x:0>4}", .{b});
+                        i += 1;
+                    }
+                }
+            },
+        }
+    }
+    try output.append(allocator, '"');
+}
+
+fn privateSnapshotAppendJsonStringArray(output: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, items: []const []const u8) !void {
+    try output.append(allocator, '[');
+    for (items, 0..) |item, idx| {
+        if (idx != 0) try output.append(allocator, ',');
+        try privateSnapshotAppendJsonString(output, allocator, item);
+    }
+    try output.append(allocator, ']');
+}
+
 fn privateHeapSnapshotEdgeName(strings: *PrivateHeapSnapshotStrings, edge: ReachabilityEdge) !u64 {
     return switch (edge.name) {
         .none => try strings.intern(""),
@@ -2150,7 +2258,15 @@ fn privateHeapSnapshotV8NodeType(node: PrivateHeapSnapshotNode) u64 {
     return switch (node.kind) {
         .string => 2,
         .function, .bound_fn => 5,
-        .object => if (@as(*Object, @ptrCast(@alignCast(node.pointer))).is_array) 1 else 3,
+        .object => blk: {
+            const obj: *Object = @ptrCast(@alignCast(node.pointer));
+            if (obj.is_symbol) break :blk 12;
+            if (obj.is_bigint) break :blk 13;
+            if (obj.is_array) break :blk 1;
+            if (obj.behavior.is_regex) break :blk 6;
+            if (obj.isCallableObject()) break :blk 5;
+            break :blk 3;
+        },
         else => 8,
     };
 }
@@ -2232,7 +2348,7 @@ fn privateGenerateHeapSnapshotV8(group: *CContextGroup, allocator: std.mem.Alloc
     try output.appendSlice(allocator, ",\"edges\":");
     try privateSnapshotAppendJsonValue(&output, allocator, edges.items);
     try output.appendSlice(allocator, ",\"trace_function_infos\":[],\"trace_tree\":[],\"samples\":[],\"locations\":[],\"strings\":");
-    try privateSnapshotAppendJsonValue(&output, allocator, strings.items.items);
+    try privateSnapshotAppendJsonStringArray(&output, allocator, strings.items.items);
     try output.append(allocator, '}');
     return try output.toOwnedSlice(allocator);
 }
@@ -2300,11 +2416,11 @@ fn privateGenerateHeapSnapshotGCDebugging(group: *CContextGroup, allocator: std.
         });
     }
     try output.appendSlice(allocator, "],\"nodeClassNames\":");
-    try privateSnapshotAppendJsonValue(&output, allocator, class_names.items.items);
+    try privateSnapshotAppendJsonStringArray(&output, allocator, class_names.items.items);
     try output.appendSlice(allocator, ",\"edges\":");
     try privateSnapshotAppendJsonValue(&output, allocator, edges.items);
     try output.appendSlice(allocator, ",\"edgeTypes\":[\"Internal\",\"Property\",\"Index\",\"Variable\"],\"edgeNames\":");
-    try privateSnapshotAppendJsonValue(&output, allocator, edge_names.items.items);
+    try privateSnapshotAppendJsonStringArray(&output, allocator, edge_names.items.items);
     try output.appendSlice(allocator, ",\"roots\":");
     try privateSnapshotAppendJsonValue(&output, allocator, roots.items);
     try output.appendSlice(allocator, ",\"labels\":[\"Strong root\"]}");
@@ -2615,6 +2731,7 @@ const InspectorProtocolLocation = struct {
 const InspectorRemoteValue = struct {
     type: []const u8,
     value: ?std.json.Value = null,
+    unserializableValue: ?[]const u8 = null,
     description: []const u8,
     objectId: ?u64 = null,
 };
@@ -2676,9 +2793,14 @@ const CInspectorSession = struct {
     broadcast_refs: usize = 0,
 };
 
+const CInspectorScopeRef = struct {
+    frame_id: u64,
+    scope_index: usize,
+};
+
 const CInspectorRemoteKind = union(enum) {
     value: JSValueRef,
-    scope: *interp.Environment,
+    scope: CInspectorScopeRef,
 };
 
 const CInspectorRemoteObject = struct {
@@ -14870,6 +14992,10 @@ fn privateCPUProfilerStatementBoundary(
     }
     if (now_mono < profiler.next_sample_mono_ns) return;
     profiler.next_sample_mono_ns = now_mono + @as(i128, profiler.interval_us) * std.time.ns_per_us;
+    if (profiler.samples.items.len >= private_cpu_max_samples) {
+        profiler.dropped_samples += 1;
+        return;
+    }
 
     machine.resolveStackTraceLocations();
     var frame_count: usize = 0;
@@ -14932,8 +15058,9 @@ fn privateCPUProfilerStatementBoundary(
             .is_async = false,
         };
     }
+    const elapsed_us: i64 = @intCast(@divTrunc(@max(@as(i128, 0), now_mono - profiler.start_mono_ns), std.time.ns_per_us));
     profiler.samples.append(gpa, .{
-        .wall_time_us = @intCast(@divTrunc(std.Io.Timestamp.now(agent.engineIo(), .real).nanoseconds, std.time.ns_per_us)),
+        .wall_time_us = profiler.start_wall_us +| elapsed_us,
         .frames = frames,
     }) catch {
         gpa.free(frames);
@@ -14979,9 +15106,9 @@ fn privateCPUProfileAppendURL(
     if (url.len > 0 and url[0] == '/') {
         const normalized = try std.fmt.allocPrint(allocator, "file://{s}", .{url});
         defer allocator.free(normalized);
-        return privateSnapshotAppendJsonValue(output, allocator, normalized);
+        return privateSnapshotAppendJsonString(output, allocator, normalized);
     }
-    return privateSnapshotAppendJsonValue(output, allocator, url);
+    return privateSnapshotAppendJsonString(output, allocator, url);
 }
 
 fn privateBuildCPUProfileNodes(
@@ -15016,9 +15143,9 @@ fn privateBuildCPUProfileNodes(
             reverse_index -= 1;
             const frame = sample.frames[reverse_index];
             var node_id: ?u32 = null;
-            for (nodes.items[1..]) |node| {
-                if (node.parent_id == parent_id and privateCPUProfileFrameEqual(node.frame, frame)) {
-                    node_id = node.id;
+            for (nodes.items[parent_id - 1].children.items) |child_id| {
+                if (privateCPUProfileFrameEqual(nodes.items[child_id - 1].frame, frame)) {
+                    node_id = child_id;
                     break;
                 }
             }
@@ -15067,7 +15194,7 @@ fn privateGenerateCPUProfileJSON(
     for (profile.nodes.items, 0..) |node, node_index| {
         if (node_index != 0) try output.append(allocator, ',');
         try privateSnapshotAppendFmt(&output, allocator, "{{\"id\":{d},\"callFrame\":{{\"functionName\":", .{node.id});
-        try privateSnapshotAppendJsonValue(&output, allocator, node.frame.function_name);
+        try privateSnapshotAppendJsonString(&output, allocator, node.frame.function_name);
         try privateSnapshotAppendFmt(&output, allocator, ",\"scriptId\":\"{d}\",\"url\":", .{node.frame.script_id});
         try privateCPUProfileAppendURL(&output, allocator, node.frame.source_url);
         try privateSnapshotAppendFmt(&output, allocator, ",\"lineNumber\":{d},\"columnNumber\":{d}}},\"hitCount\":{d}", .{
@@ -15175,12 +15302,15 @@ fn privateGenerateCPUProfileMarkdown(
     if (samples.len == 0) return allocator.dupe(u8, "No samples collected.\n");
     var stats: std.ArrayListUnmanaged(PrivateCPUFunctionStats) = .empty;
     defer stats.deinit(allocator);
+    var sample_seen: std.ArrayListUnmanaged(usize) = .empty;
+    defer sample_seen.deinit(allocator);
     var previous = start_wall_us;
     var total_time_us: i64 = 0;
     for (samples) |sample| {
         const delta = @max(@as(i64, 0), sample.wall_time_us - previous);
         previous = @max(previous, sample.wall_time_us);
         total_time_us +|= delta;
+        sample_seen.clearRetainingCapacity();
         for (sample.frames, 0..) |frame, depth| {
             var stats_index: ?usize = null;
             for (stats.items, 0..) |entry, index| {
@@ -15193,9 +15323,16 @@ fn privateGenerateCPUProfileMarkdown(
                 try stats.append(allocator, .{ .frame = frame });
                 stats_index = stats.items.len - 1;
             }
-            const entry = &stats.items[stats_index.?];
-            entry.total_samples += 1;
-            entry.total_time_us +|= delta;
+            const idx = stats_index.?;
+            const entry = &stats.items[idx];
+            // Deduplicate recursive activations of the same function within a
+            // single sample so inclusive total time/samples are never double-counted.
+            const already_counted = std.mem.indexOfScalar(usize, sample_seen.items, idx) != null;
+            if (!already_counted) {
+                try sample_seen.append(allocator, idx);
+                entry.total_samples += 1;
+                entry.total_time_us +|= delta;
+            }
             if (depth == 0) {
                 entry.self_samples += 1;
                 entry.self_time_us +|= delta;
@@ -15235,6 +15372,14 @@ fn privateGenerateCPUProfileMarkdown(
         try privateCPUAppendLocation(&output, allocator, entry.frame);
         try output.appendSlice(allocator, " |\n");
     }
+
+    std.mem.sort(PrivateCPUFunctionStats, stats.items, {}, struct {
+        fn lessThan(_: void, left: PrivateCPUFunctionStats, right: PrivateCPUFunctionStats) bool {
+            if (left.total_time_us != right.total_time_us) return left.total_time_us > right.total_time_us;
+            if (left.self_time_us != right.self_time_us) return left.self_time_us > right.self_time_us;
+            return std.mem.lessThan(u8, left.frame.function_name, right.frame.function_name);
+        }
+    }.lessThan);
 
     try output.appendSlice(allocator, "\n## Call Tree (Total Time)\n\n| Total% | Total | Self% | Self | Function | Location |\n|-------:|------:|------:|-----:|----------|----------|\n");
     for (stats.items) |entry| {
@@ -15516,10 +15661,12 @@ fn privateStartCPUProfiler(group: *CContextGroup, override_interval_us: ?u32) vo
     privateCPUProfilerSetHooks(group, false);
     profiler.acquire();
     profiler.clearSamples(gpa);
+    const start_mono_ns: i128 = @intCast(std.Io.Timestamp.now(agent.engineIo(), .awake).nanoseconds);
     profiler.start_wall_us = @intCast(@divTrunc(std.Io.Timestamp.now(agent.engineIo(), .real).nanoseconds, std.time.ns_per_us));
+    profiler.start_mono_ns = start_mono_ns;
     profiler.override_interval_us = override_interval_us;
     profiler.interval_us = override_interval_us orelse private_cpu_sampling_interval_us.load(.acquire);
-    profiler.next_sample_mono_ns = @intCast(std.Io.Timestamp.now(agent.engineIo(), .awake).nanoseconds);
+    profiler.next_sample_mono_ns = start_mono_ns;
     profiler.release();
     privateCPUProfilerSetHooks(group, true);
     profiler.running.store(true, .release);
@@ -20038,14 +20185,20 @@ fn inspectorRemoteValue(arena: std.mem.Allocator, raw: Value) std.mem.Allocator.
             .value = .{ .bool = raw.asBool() },
             .description = if (raw.asBool()) "true" else "false",
         },
-        .number => .{
-            .type = "number",
-            .value = if (std.math.isFinite(raw.asNum())) .{ .float = raw.asNum() } else null,
-            .description = "number",
+        .number => blk: {
+            const n = raw.asNum();
+            if (std.math.isNan(n)) break :blk .{ .type = "number", .unserializableValue = "NaN", .description = "NaN" };
+            if (std.math.isPositiveInf(n)) break :blk .{ .type = "number", .unserializableValue = "Infinity", .description = "Infinity" };
+            if (std.math.isNegativeInf(n)) break :blk .{ .type = "number", .unserializableValue = "-Infinity", .description = "-Infinity" };
+            if (n == 0 and std.math.signbit(n)) break :blk .{ .type = "number", .unserializableValue = "-0", .description = "-0" };
+            break :blk .{
+                .type = "number",
+                .value = .{ .float = n },
+                .description = "number",
+            };
         },
         .string => blk: {
-            // WTF-8 view (long-lived arena alloc for a flat cell) shared by the
-            // protocol value and description fields.
+            // WTF-8 view allocated in the short-lived request/pause arena.
             const w = try raw.asWtf8(arena);
             break :blk .{
                 .type = "string",
@@ -20057,14 +20210,14 @@ fn inspectorRemoteValue(arena: std.mem.Allocator, raw: Value) std.mem.Allocator.
             const object = raw.asObj();
             if (object.is_symbol) break :blk .{ .type = "symbol", .description = "Symbol" };
             if (object.is_bigint) break :blk .{ .type = "bigint", .description = "BigInt" };
-            if (object.jsFunction() != null) break :blk .{ .type = "function", .description = "Function" };
+            if (object.isCallableObject()) break :blk .{ .type = "function", .description = "Function" };
             break :blk .{ .type = "object", .description = "Object" };
         },
     };
 }
 
-fn inspectorRemoteValueForSession(session: *CInspectorSession, raw: Value, group: []const u8, pause_only: bool) !InspectorRemoteValue {
-    var remote = try inspectorRemoteValue(session.state.context.arena(), raw);
+fn inspectorRemoteValueForSession(arena: std.mem.Allocator, session: *CInspectorSession, raw: Value, group: []const u8, pause_only: bool) !InspectorRemoteValue {
+    var remote = try inspectorRemoteValue(arena, raw);
     if (raw.kind() == .object) {
         const value_ref = box(session.state.context, raw) orelse return error.OutOfMemory;
         remote.objectId = try registerInspectorRemote(session, .{ .value = value_ref }, group, pause_only);
@@ -20076,8 +20229,16 @@ fn inspectorProperties(arena: std.mem.Allocator, session: *CInspectorSession, re
     const RawBinding = struct { name: []const u8, value: Value, writable: bool };
     var properties: std.ArrayListUnmanaged(InspectorPropertyDescriptor) = .empty;
     switch (remote.kind) {
-        .scope => |environment| {
-            if (!session.state.paused or session.state.paused_machine == null) return error.InvalidRemoteObject;
+        .scope => |scope_ref| {
+            if (!session.state.paused) return error.InvalidRemoteObject;
+            const paused_machine = session.state.paused_machine orelse return error.InvalidRemoteObject;
+            const eval_frame = inspectorEvaluationFrame(paused_machine, scope_ref.frame_id) orelse return error.InvalidRemoteObject;
+            var cur_env: ?*interp.Environment = eval_frame.environment;
+            var step: usize = 0;
+            while (cur_env != null and step < scope_ref.scope_index) : (step += 1) {
+                cur_env = cur_env.?.parent;
+            }
+            const environment = cur_env orelse return error.InvalidRemoteObject;
             var raw_bindings: std.ArrayListUnmanaged(RawBinding) = .empty;
             const AliasSnapshot = struct { local_name: []const u8, target: interp.Environment.Alias };
             var aliases: std.ArrayListUnmanaged(AliasSnapshot) = .empty;
@@ -20100,7 +20261,7 @@ fn inspectorProperties(arena: std.mem.Allocator, session: *CInspectorSession, re
             });
             for (raw_bindings.items) |binding| try properties.append(arena, .{
                 .name = binding.name,
-                .value = try inspectorRemoteValueForSession(session, binding.value, remote.group, remote.pause_only),
+                .value = try inspectorRemoteValueForSession(arena, session, binding.value, remote.group, remote.pause_only),
                 .writable = binding.writable,
                 .enumerable = true,
                 .configurable = false,
@@ -20116,7 +20277,7 @@ fn inspectorProperties(arena: std.mem.Allocator, session: *CInspectorSession, re
                 if (object.getOwn(key)) |property_value| {
                     try properties.append(arena, .{
                         .name = key,
-                        .value = try inspectorRemoteValueForSession(session, property_value, remote.group, remote.pause_only),
+                        .value = try inspectorRemoteValueForSession(arena, session, property_value, remote.group, remote.pause_only),
                         .writable = attr.writable,
                         .enumerable = attr.enumerable,
                         .configurable = attr.configurable,
@@ -20124,8 +20285,8 @@ fn inspectorProperties(arena: std.mem.Allocator, session: *CInspectorSession, re
                 } else if (object.getAccessor(key)) |accessor| {
                     try properties.append(arena, .{
                         .name = key,
-                        .get = if (accessor.get) |getter| try inspectorRemoteValueForSession(session, getter, remote.group, remote.pause_only) else null,
-                        .set = if (accessor.set) |setter| try inspectorRemoteValueForSession(session, setter, remote.group, remote.pause_only) else null,
+                        .get = if (accessor.get) |getter| try inspectorRemoteValueForSession(arena, session, getter, remote.group, remote.pause_only) else null,
+                        .set = if (accessor.set) |setter| try inspectorRemoteValueForSession(arena, session, setter, remote.group, remote.pause_only) else null,
                         .writable = false,
                         .enumerable = attr.enumerable,
                         .configurable = attr.configurable,
@@ -20137,13 +20298,18 @@ fn inspectorProperties(arena: std.mem.Allocator, session: *CInspectorSession, re
     return properties.items;
 }
 
-fn inspectorScopeChain(arena: std.mem.Allocator, session: *CInspectorSession, start: *interp.Environment) ![]const InspectorScope {
+fn inspectorScopeChain(arena: std.mem.Allocator, session: *CInspectorSession, frame_id: u64, start: *interp.Environment) ![]const InspectorScope {
+    const RawScopeBinding = struct { name: []const u8, value: Value };
     const AliasSnapshot = struct { local_name: []const u8, target: interp.Environment.Alias };
     var scopes: std.ArrayListUnmanaged(InspectorScope) = .empty;
     var current: ?*interp.Environment = start;
-    while (current) |environment| : (current = environment.parent) {
+    var scope_index: usize = 0;
+    while (current) |environment| : ({
+        current = environment.parent;
+        scope_index += 1;
+    }) {
         const is_global = environment.parent == null;
-        var bindings: std.ArrayListUnmanaged(InspectorScopeBinding) = .empty;
+        var raw_bindings: std.ArrayListUnmanaged(RawScopeBinding) = .empty;
         var aliases: std.ArrayListUnmanaged(AliasSnapshot) = .empty;
         const binding_count = locked: {
             const locked = environment.lockBindingsForRead();
@@ -20151,9 +20317,9 @@ fn inspectorScopeChain(arena: std.mem.Allocator, session: *CInspectorSession, st
             const count = environment.vars.count() + environment.aliases.count();
             if (!is_global) {
                 var iterator = environment.vars.iterator();
-                while (iterator.next()) |entry| try bindings.append(arena, .{
+                while (iterator.next()) |entry| try raw_bindings.append(arena, .{
                     .name = entry.key_ptr.*,
-                    .value = try inspectorRemoteValueForSession(session, entry.value_ptr.*, "backtrace", true),
+                    .value = entry.value_ptr.*,
                 });
                 var alias_iterator = environment.aliases.iterator();
                 while (alias_iterator.next()) |entry| try aliases.append(arena, .{
@@ -20163,11 +20329,16 @@ fn inspectorScopeChain(arena: std.mem.Allocator, session: *CInspectorSession, st
             }
             break :locked count;
         };
+        var bindings: std.ArrayListUnmanaged(InspectorScopeBinding) = .empty;
+        for (raw_bindings.items) |binding| try bindings.append(arena, .{
+            .name = binding.name,
+            .value = try inspectorRemoteValueForSession(arena, session, binding.value, "backtrace", true),
+        });
         for (aliases.items) |alias| try bindings.append(arena, .{
             .name = alias.local_name,
-            .value = try inspectorRemoteValueForSession(session, alias.target.env.get(alias.target.name) orelse Value.undef(), "backtrace", true),
+            .value = try inspectorRemoteValueForSession(arena, session, alias.target.env.get(alias.target.name) orelse Value.undef(), "backtrace", true),
         });
-        const scope_id = try registerInspectorRemote(session, .{ .scope = environment }, "backtrace", true);
+        const scope_id = try registerInspectorRemote(session, .{ .scope = .{ .frame_id = frame_id, .scope_index = scope_index } }, "backtrace", true);
         try scopes.append(arena, .{
             .type = if (is_global) "global" else if (environment.fn_scope) "local" else "block",
             .name = if (is_global) "Global" else if (environment.fn_scope) "Local" else "Block",
@@ -20189,8 +20360,8 @@ fn inspectorCallFrames(arena: std.mem.Allocator, session: *CInspectorSession, ma
             .callFrameId = frame_id,
             .functionName = if (frame.function_name.len == 0) "(anonymous)" else frame.function_name,
             .location = inspectorProtocolLocation(location),
-            .scopeChain = try inspectorScopeChain(arena, session, frame.environment),
-            .this = try inspectorRemoteValueForSession(session, frame.this_value, "backtrace", true),
+            .scopeChain = try inspectorScopeChain(arena, session, frame_id, frame.environment),
+            .this = try inspectorRemoteValueForSession(arena, session, frame.this_value, "backtrace", true),
         });
         frame_id += 1;
     }
@@ -20200,8 +20371,8 @@ fn inspectorCallFrames(arena: std.mem.Allocator, session: *CInspectorSession, ma
         .callFrameId = frame_id,
         .functionName = "(global)",
         .location = inspectorProtocolLocation(top_location),
-        .scopeChain = try inspectorScopeChain(arena, session, top_environment),
-        .this = try inspectorRemoteValueForSession(session, if (machine.global_object) |global| Value.obj(global) else machine.this_value, "backtrace", true),
+        .scopeChain = try inspectorScopeChain(arena, session, frame_id, top_environment),
+        .this = try inspectorRemoteValueForSession(arena, session, if (machine.global_object) |global| Value.obj(global) else machine.this_value, "backtrace", true),
     });
     return frames.items;
 }
@@ -20301,6 +20472,14 @@ fn inspectorStatementBoundary(
     state.paused_at_uncaught_boundary = false;
     state.paused_machine = machine;
     state.pause_owner = chooseInspectorPauseOwner(state);
+    errdefer {
+        state.paused = false;
+        state.paused_depth = 0;
+        state.paused_at_uncaught_boundary = false;
+        state.paused_machine = null;
+        state.pause_owner = null;
+        releaseInspectorRemotes(state, null, null, true);
+    }
     var pause_arena = std.heap.ArenaAllocator.init(gpa);
     defer pause_arena.deinit();
     var owner_pass = false;
@@ -20430,6 +20609,14 @@ fn inspectorExceptionBoundary(
     state.pause_owner = chooseInspectorPauseOwner(state);
     state.pause_requested.store(false, .monotonic);
     state.step_mode = .none;
+    errdefer {
+        state.paused = false;
+        state.paused_depth = 0;
+        state.paused_at_uncaught_boundary = false;
+        state.paused_machine = null;
+        state.pause_owner = null;
+        releaseInspectorRemotes(state, null, null, true);
+    }
     var pause_arena = std.heap.ArenaAllocator.init(gpa);
     defer pause_arena.deinit();
     const frame_location = maybe_location orelse machine.currentDebugLocation() orelse interp.DebugStatementLocation{
@@ -20528,7 +20715,9 @@ fn sendInspectorRemoteObject(session: *CInspectorSession, id: i64, value_ref: JS
     const description_bytes = if (description) |desc| desc.bytes else "";
     const raw = valueFromContext(session.state.context, target) orelse
         return sendInspectorError(session, id, -32000, "evaluation returned an invalid value");
-    var remote = inspectorRemoteValueForSession(session, raw, object_group, false) catch
+    var remote_arena = std.heap.ArenaAllocator.init(gpa);
+    defer remote_arena.deinit();
+    var remote = inspectorRemoteValueForSession(remote_arena.allocator(), session, raw, object_group, false) catch
         return sendInspectorError(session, id, -32000, "could not retain evaluation result");
     remote.description = description_bytes;
     if (exception_ref != null) {
@@ -20677,6 +20866,9 @@ fn releaseInspectorSessionNow(session: *CInspectorSession) bool {
         state.context.unlockDebugRegistry();
         state.sessions.deinit(gpa);
         state.scripts.deinit(gpa);
+        for (state.breakpoints.items) |bp| {
+            if (bp.kind == .url and bp.url.len > 0) gpa.free(bp.url);
+        }
         state.breakpoints.deinit(gpa);
         state.resolved_breakpoints.deinit(gpa);
         state.remote_objects.deinit(gpa);
@@ -20924,7 +21116,10 @@ export fn ZJSInspectorSessionDispatch(
         machine.exception = Value.undef();
         const outcome = machine.evaluateForDebugger(expression, frame.environment, frame.this_value, frame.strict);
         if (outcome) |result| {
-            const result_ref = box(session.state.context, result);
+            const result_ref = box(session.state.context, result) orelse {
+                machine.exception = machine.tempRoot(exc_root, saved_exception);
+                return sendInspectorError(session, id, -32000, "OutOfMemory");
+            };
             machine.exception = machine.tempRoot(exc_root, saved_exception);
             return sendInspectorRemoteObject(session, id, result_ref, null, object_group);
         } else |err| {
@@ -20932,7 +21127,10 @@ export fn ZJSInspectorSessionDispatch(
                 machine.exception = machine.tempRoot(exc_root, saved_exception);
                 return sendInspectorError(session, id, -32000, @errorName(err));
             }
-            const exception_ref = box(session.state.context, machine.exception);
+            const exception_ref = box(session.state.context, machine.exception) orelse {
+                machine.exception = machine.tempRoot(exc_root, saved_exception);
+                return sendInspectorError(session, id, -32000, "OutOfMemory");
+            };
             machine.exception = machine.tempRoot(exc_root, saved_exception);
             return sendInspectorRemoteObject(session, id, null, exception_ref, object_group);
         }
@@ -20999,7 +21197,7 @@ export fn ZJSInspectorSessionDispatch(
                 .string => |string| string,
                 else => return sendInspectorError(session, id, -32602, "url must be a string"),
             };
-            breakpoint.url = session.state.context.arena().dupe(u8, url) catch return sendInspectorError(session, id, -32000, "out of memory");
+            breakpoint.url = gpa.dupe(u8, url) catch return sendInspectorError(session, id, -32000, "out of memory");
         } else {
             const script_id_value = location_params.get("scriptId") orelse return sendInspectorError(session, id, -32602, "scriptId is required");
             breakpoint.script_id = switch (script_id_value) {
@@ -21008,8 +21206,11 @@ export fn ZJSInspectorSessionDispatch(
             };
             if (inspectorScript(session.state, breakpoint.script_id) == null) return sendInspectorError(session, id, -32000, "unknown scriptId");
         }
+        session.state.breakpoints.append(gpa, breakpoint) catch {
+            if (by_url and breakpoint.url.len > 0) gpa.free(breakpoint.url);
+            return sendInspectorError(session, id, -32000, "out of memory");
+        };
         session.state.next_breakpoint_id += 1;
-        session.state.breakpoints.append(gpa, breakpoint) catch return sendInspectorError(session, id, -32000, "out of memory");
         var locations: std.ArrayListUnmanaged(InspectorProtocolLocation) = .empty;
         defer locations.deinit(gpa);
         for (session.state.scripts.items) |script| {
@@ -21042,7 +21243,8 @@ export fn ZJSInspectorSessionDispatch(
         var breakpoint_index: usize = 0;
         while (breakpoint_index < session.state.breakpoints.items.len) {
             if (session.state.breakpoints.items[breakpoint_index].id == breakpoint_id) {
-                _ = session.state.breakpoints.swapRemove(breakpoint_index);
+                const removed = session.state.breakpoints.swapRemove(breakpoint_index);
+                if (removed.kind == .url and removed.url.len > 0) gpa.free(removed.url);
                 found = true;
                 break;
             }
