@@ -199,7 +199,11 @@ pub fn parkRecord() *ParkScan {
 /// mark it parked, immediately before releasing the GIL to block. The collector
 /// scans `[lo, high]` plus `regs`. A no-op-ish publish (empty range) is fine when
 /// no boundary is registered — the collector just finds nothing.
-pub fn beginPark() void {
+///
+/// Must be `inline` so `spillRegisters` and `currentSp()` capture the caller's
+/// live callee-saved registers and stack frame rather than an ephemeral callee
+/// frame that pops before the caller blocks.
+pub inline fn beginPark() void {
     spillRegisters(&tl_park.regs);
     const sp = currentSp();
     // Clamp to the OS stack bounds: defends the collector against a wild `high`

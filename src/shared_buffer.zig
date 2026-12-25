@@ -22,6 +22,7 @@
 //!   DataView, float/BigInt, bulk, and Wasm operations that may tear.
 
 const std = @import("std");
+const gc_runtime = @import("gc_runtime.zig");
 
 /// Stable allocator for slabs and headers. `page_allocator` needs no libc, is
 /// thread-safe, and page-aligns slabs (so every typed-array element offset is
@@ -185,9 +186,11 @@ pub const RetainList = struct {
                 std.atomic.spinLoopHint();
             }
         }
+        gc_runtime.enterTraceSensitiveLock();
     }
 
     fn unlockList(self: *RetainList) void {
+        gc_runtime.leaveTraceSensitiveLock();
         self.lock.unlock();
     }
 

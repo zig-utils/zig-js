@@ -390,12 +390,12 @@ threadlocal var current_thread: ?ThreadState = null;
 threadlocal var internal_work_depth: usize = 0;
 
 fn beginMutation() void {
-    _ = mutation_writers.fetchAdd(1, .acquire);
+    _ = mutation_writers.fetchAdd(1, .seq_cst);
 }
 
 fn finishMutation() void {
-    _ = mutation_generation.fetchAdd(1, .release);
-    const previous = mutation_writers.fetchSub(1, .release);
+    _ = mutation_generation.fetchAdd(1, .seq_cst);
+    const previous = mutation_writers.fetchSub(1, .seq_cst);
     std.debug.assert(previous > 0);
 }
 
@@ -1227,7 +1227,7 @@ pub fn snapshot() Snapshot {
     ensureCoordinatorInitialized();
     while (true) {
         const generation = mutation_generation.load(.acquire);
-        if (mutation_writers.load(.acquire) != 0) {
+        if (mutation_writers.load(.seq_cst) != 0) {
             std.atomic.spinLoopHint();
             continue;
         }
@@ -1240,9 +1240,9 @@ pub fn snapshot() Snapshot {
         };
         for (&counters, 0..) |*state, index| result.resources[index] = loadResource(state);
         for (&work_counters, 0..) |*state, index| result.internal_work[index] = loadInternalWork(state);
-        const after_generation = mutation_generation.load(.acquire);
-        const after_writers = mutation_writers.load(.acquire);
-        const final_generation = mutation_generation.load(.acquire);
+        const after_generation = mutation_generation.load(.seq_cst);
+        const after_writers = mutation_writers.load(.seq_cst);
+        const final_generation = mutation_generation.load(.seq_cst);
         if (after_writers == 0 and generation == after_generation and after_generation == final_generation)
             return result;
         std.atomic.spinLoopHint();

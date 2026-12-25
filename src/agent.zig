@@ -517,6 +517,7 @@ const Ticket = struct {
     interrupt_ctx: ?*anyopaque = null,
     interrupted_fn: ?*const fn (*anyopaque) bool = null,
     interrupted: bool = false,
+    stopped: bool = false,
 };
 
 const WaiterList = struct {
@@ -788,7 +789,7 @@ pub fn waitInterruptible(storage: *SharedBufferStorage, offset: usize, comptime 
     if (@atomicLoad(T, p, .seq_cst) != expected) return .not_equal;
 
     const io = engineIo();
-    if (!waiters_used.load(.monotonic)) waiters_used.store(true, .seq_cst);
+    if (!waiters_used.load(.seq_cst)) waiters_used.store(true, .seq_cst);
     const key = WaitKey{ .storage = storage, .offset = offset };
     const shard = shardForKey(key);
     shard.mutex.lockUncancelable(io);
@@ -862,7 +863,13 @@ pub fn waitInterruptible(storage: *SharedBufferStorage, offset: usize, comptime 
     // `error.Timeout` sets `outcome = .timed_out`; if a racing `notify()`
     // consumed this ticket in that window (already counting it toward its
     // return value), observe the wakeup as `.ok` rather than `.timed_out`.
-    if (ticket.woken and !ticket.interrupted) outcome = .ok;
+    // Teardown via `wakeAllWaiters()` marks `ticket.stopped = true` and must
+    // still report `.timed_out`.
+    if (ticket.stopped) {
+        outcome = .timed_out;
+    } else if (ticket.woken and !ticket.interrupted) {
+        outcome = .ok;
+    }
     // Unlink before returning — unless notify/teardown already unlinked the
     // stack ticket before signaling us.
     if (ticket.linked) {
@@ -1065,7 +1072,7 @@ fn waitAsyncEnqueueWithAllocator(storage: *SharedBufferStorage, offset: usize, c
 
 fn waitAsyncEnqueueImpl(storage: *SharedBufferStorage, offset: usize, comptime T: type, expected: T, timeout_ns: ?u64, owner: *const anyopaque, allocator: std.mem.Allocator, use_cached: bool) error{OutOfMemory}!AsyncEnqueue {
     const io = engineIo();
-    if (!waiters_used.load(.monotonic)) waiters_used.store(true, .seq_cst);
+    if (!waiters_used.load(.seq_cst)) waiters_used.store(true, .seq_cst);
     // If 64-bit wraparound ever occurred, resolve a globally unique ID before taking `shard.mutex`.
     const pre_id: ?u64 = if (async_id_wrapped.load(.monotonic)) nextAsyncWaiterIdUnlocked(io) else null;
     const key = WaitKey{ .storage = storage, .offset = offset };
@@ -1238,6 +1245,7 @@ fn wakeAllWaiters() void {
                     continue; // harvest sees group.stopping
                 }
                 t.woken = true;
+                t.stopped = true;
                 t.linked = false;
                 t.cond.signal(io);
             }

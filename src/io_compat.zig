@@ -70,17 +70,100 @@ pub fn conditionWaitTimeout(
 
         // No signal available: cancelation, deadline, or a spurious wakeup.
         wait_result catch {
-            _ = cond.state.fetchSub(.{ .waiters = 1, .signals = 0 }, .monotonic);
+            if (deregisterOrConsumeSignal(cond)) return;
             return error.Canceled;
         };
 
         if (deadline) |ts| {
             const now_ts = Io.Clock.Timestamp.now(io, ts.clock);
             if (ts.compare(.lte, now_ts)) {
-                _ = cond.state.fetchSub(.{ .waiters = 1, .signals = 0 }, .monotonic);
+                if (deregisterOrConsumeSignal(cond)) return;
                 return error.Timeout;
             }
         }
         // Spurious wakeup with time still remaining: loop and re-wait.
     }
+}
+
+/// Atomically deregister one waiter from `cond.state`, or consume a racing
+/// pending signal so `signals <= waiters` is never violated. Returns `true`
+/// when a real signal was consumed (caller should return normally instead of
+/// `Timeout`/`Canceled`).
+fn deregisterOrConsumeSignal(cond: *Condition) bool {
+    var prev_state = cond.state.load(.monotonic);
+    while (true) {
+        if (prev_state.signals > 0) {
+            prev_state = cond.state.cmpxchgWeak(prev_state, .{
+                .waiters = prev_state.waiters - 1,
+                .signals = prev_state.signals - 1,
+            }, .acquire, .monotonic) orelse return true;
+        } else {
+            prev_state = cond.state.cmpxchgWeak(prev_state, .{
+                .waiters = prev_state.waiters - 1,
+                .signals = 0,
+            }, .monotonic, .monotonic) orelse return false;
+        }
+    }
+}
+
+test "conditionWaitTimeout preserves signals <= waiters across concurrent signal and timeout" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var mutex: Mutex = .init;
+    var cond: Condition = .init;
+
+    const State = struct {
+        mutex: *Mutex,
+        cond: *Condition,
+        io: Io,
+        ready: std.atomic.Value(bool) = .init(false),
+    };
+    var shared: State = .{ .mutex = &mutex, .cond = &cond, .io = io };
+
+    // Repeatedly race short timeouts against signals and confirm `signals <= waiters`
+    // holds afterward and a subsequent waiter wakes promptly.
+    var i: usize = 0;
+    while (i < 64) : (i += 1) {
+        shared.ready.store(false, .release);
+        const notifier = try std.Thread.spawn(.{}, struct {
+            fn run(s: *State) void {
+                while (!s.ready.load(.acquire)) std.atomic.spinLoopHint();
+                s.cond.signal(s.io);
+            }
+        }.run, .{&shared});
+        mutex.lockUncancelable(io);
+        shared.ready.store(true, .release);
+        _ = conditionWaitTimeout(&cond, io, &mutex, .{ .duration = .{
+            .raw = .fromNanoseconds(1_000),
+            .clock = .awake,
+        } }) catch {};
+        mutex.unlock(io);
+        notifier.join();
+        const st = cond.state.load(.acquire);
+        try std.testing.expect(st.signals <= st.waiters);
+    }
+
+    // A fresh waiter must still wake on a normal signal (no stranded signal deadlock).
+    var woken = std.atomic.Value(bool).init(false);
+    const waiter = try std.Thread.spawn(.{}, struct {
+        fn run(s: *State, flag: *std.atomic.Value(bool)) void {
+            s.mutex.lockUncancelable(s.io);
+            s.ready.store(true, .release);
+            conditionWaitTimeout(s.cond, s.io, s.mutex, .{ .duration = .{
+                .raw = .fromMilliseconds(2_000),
+                .clock = .awake,
+            } }) catch {
+                s.mutex.unlock(s.io);
+                return;
+            };
+            flag.store(true, .release);
+            s.mutex.unlock(s.io);
+        }
+    }.run, .{ &shared, &woken });
+    shared.ready.store(false, .release);
+    while (!shared.ready.load(.acquire)) std.atomic.spinLoopHint();
+    mutex.lockUncancelable(io);
+    cond.signal(io);
+    mutex.unlock(io);
+    waiter.join();
+    try std.testing.expect(woken.load(.acquire));
 }
