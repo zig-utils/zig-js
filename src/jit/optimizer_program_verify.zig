@@ -236,8 +236,17 @@ pub fn verify(program: *const ir.Program) Error!void {
             },
             .runtime_result => {
                 // `operation.lhs` is a 0..3 runtime result ordinal, not a scratch-slot operand (#185).
-                if (operation.lhs >= 4) return error.InvalidOperation;
-                managed[operation.destination] = true;
+                if (operation.immediate >= descriptor_count) return error.InvalidOperation;
+                const descriptor = program.native_operations[operation.immediate];
+                if (operation.lhs >= descriptor.result_count) return error.InvalidOperation;
+                const op = std.enums.fromInt(bc.Op, descriptor.bytecode_op) orelse return error.InvalidDescriptor;
+                const is_primitive = switch (op) {
+                    .enum_keys => operation.lhs == 2,
+                    .enum_next => operation.lhs == 0 or operation.lhs == 2 or operation.lhs == 3,
+                    .iter_step => operation.lhs == 1,
+                    else => false,
+                };
+                if (!is_primitive) managed[operation.destination] = true;
             },
             .runtime_operation => {
                 if (operation.immediate >= descriptor_count) return error.InvalidOperation;

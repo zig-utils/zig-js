@@ -13743,11 +13743,11 @@ pub const Interpreter = struct {
         // into every downstream constructor branch.
         var cur_new_target = new_target;
         var cur_args = args;
-        var proxy_roots_buf: RootedArgBuffer = .{};
-        defer proxy_roots_buf.deinit(self);
         var proxy_frame: OperandFrame(2) = .{};
         var has_proxy_roots = false;
         defer if (has_proxy_roots) proxy_frame.leave(self);
+        var proxy_roots_buf: RootedArgBuffer = .{};
+        defer proxy_roots_buf.deinit(self);
         if (obj.proxyHandler() != null or obj.proxy_revoked) {
             proxy_frame.enter(self);
             has_proxy_roots = true;
@@ -36871,7 +36871,10 @@ fn arrayBufferResizeFn(ctx: *anyopaque, this: Value, args: []const Value) value.
     const fresh = try self.allocArrayBufferBytes(nl);
     errdefer self.freeArrayBufferBytes(fresh, ab.gc_owned);
     const live_ab = roots.slot(0).*.asObj().arrayBuffer().?;
-    const retire_old = value.Object.element_locks_enabled.load(.monotonic) and live_ab.gc_owned and self.gc_side_storage != null;
+    // Retire replaced slabs only in `parallel_js` realms (`realm_lock != null`)
+    // where concurrent seqlock `bytes()` readers can observe the old slice;
+    // single-threaded/GIL realms free immediately so GC byte accounting stays exact.
+    const retire_old = self.realm_lock != null and live_ab.gc_owned and self.gc_side_storage != null;
     if (retire_old) {
         live_ab.lockBuffer();
         const cap_ok = live_ab.retired_local_data.ensureUnusedCapacity(self.gc_side_storage.?, 1);
@@ -45591,7 +45594,7 @@ fn detachArrayBufferLocked(self: *Interpreter, ab: *value.ArrayBufferData) bool 
             detached_external = ext;
         } else if (ab.gc_owned and ab.local_data.len > 0) {
             const old = ab.local_data;
-            if (value.Object.element_locks_enabled.load(.monotonic)) {
+            if (self.realm_lock != null) {
                 ab.swapLocalData(&.{});
                 if (self.gc_side_storage) |gpa| {
                     ab.retired_local_data.append(gpa, old) catch {};
