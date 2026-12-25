@@ -2469,9 +2469,16 @@ pub const Owner = struct {
 
     fn createExecutionEpochLocked(self: *Owner) std.mem.Allocator.Error!*ExecutionEpoch {
         const current = self.current_execution_epoch.load(.monotonic);
-        // Reuse an idle, non-retired epoch struct so `ExecutionEpoch` storage
-        // stays alive until `Owner.deinit()` (eliminating the lock-free UAF
-        // window in `enterExecution` while bounding epoch memory).
+        // Reuse an idle, non-retired epoch struct (including the embedded
+        // `initial_execution_epoch`) so `ExecutionEpoch` storage stays alive
+        // until `Owner.deinit()` while keeping `execution_epochs.len` bounded.
+        if (@intFromPtr(&self.initial_execution_epoch) != current and
+            !self.initial_execution_epoch.retired and
+            self.initial_execution_epoch.codes.items.len == 0 and
+            self.initial_execution_epoch.active.load(.acquire) == 0)
+        {
+            return &self.initial_execution_epoch;
+        }
         for (self.execution_epochs.items) |existing| {
             if (@intFromPtr(existing) != current and
                 !existing.retired and
