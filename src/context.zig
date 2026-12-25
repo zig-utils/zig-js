@@ -52191,7 +52191,7 @@ fn multiArgToStringWtf8SurvivesGc(allocator: std.mem.Allocator) anyerror!void {
         \\// 6. new DOMException: message stays live while name triggers GC
         \\var dom = new DOMException(
         \\  { toString() { return fresh("dm"); } },
-        \\  { toString() { churn(); churn(); return "AbortError"; } }
+        \\  { get name() { churn(); churn(); return "AbortError"; } }
         \\);
         \\var domOk = dom.message === fresh("dm") && dom.name === "AbortError";
         \\
