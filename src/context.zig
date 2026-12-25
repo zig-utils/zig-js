@@ -10884,8 +10884,10 @@ pub const Context = struct {
                     }
                 }
             }
-            // Match `.caller` or `.arguments` with identifier boundary after the property name.
-            if (c == '.') {
+            // Match `.caller` or `.arguments` with identifier boundary after the
+            // property name. The last dot of a spread (`...arguments`) reads the
+            // function's own arguments object, not a property.
+            if (c == '.' and !(i >= 2 and source[i - 1] == '.' and source[i - 2] == '.')) {
                 if (std.mem.startsWith(u8, source[i + 1 ..], "caller")) {
                     const after = i + 1 + "caller".len;
                     if (after >= source.len or !isIdentChar(source[after])) {
@@ -32744,10 +32746,32 @@ test "bytecode admission source policies retain causal reasons" {
         .{ .source = "fn.arguments", .reason = .program_policy_legacy_arguments },
         .{ .source = "// fn.caller\nconst s = 'x.arguments'; obj.argumentsList = 1;", .reason = null },
         .{ .source = "/* fn.arguments */ const x = \"fn.caller\"; obj.callerName;", .reason = null },
+        .{ .source = "function f() { return g(...arguments) } f(...caller, [...arguments])", .reason = null },
+        .{ .source = "f(...x.arguments)", .reason = .program_policy_legacy_arguments },
+        .{ .source = "f?.caller", .reason = .program_policy_legacy_caller },
         .{ .source = "\n    function nested() {}", .reason = null },
         .{ .source = "var value = 1", .reason = null },
     };
     for (cases) |case| try std.testing.expectEqual(case.reason, Context.scriptTreeWalkPolicy(case.source));
+}
+
+test "spreading arguments keeps a script on compiled code" {
+    const cases = [_]struct { source: []const u8, expected: []const u8, compiled: bool }{
+        .{ .source = "function sum(a, b, c) { return a + b + c; } function pass() { return sum(...arguments); } String(pass(1, 2, 3))", .expected = "6", .compiled = true },
+        .{ .source = "function list() { return [...arguments, ... arguments].join(); } list(1, 2)", .expected = "1,2,1,2", .compiled = true },
+        .{ .source = "function make() { return new Date(...arguments).getTime(); } String(make(5))", .expected = "5", .compiled = true },
+        .{ .source = "function aliased(a) { arguments[0] = 9; a += 1; return [a, ...arguments].join(); } aliased(1)", .expected = "10,10", .compiled = true },
+        .{ .source = "function legacy(a) { return String(legacy.arguments.length); } legacy(1, 2)", .expected = "2", .compiled = false },
+    };
+    for (cases) |case| {
+        const ctx = try Context.create(std.testing.allocator);
+        defer ctx.destroy();
+        const before = ctx.bytecodeAdmissionSnapshot();
+        try std.testing.expectEqualStrings(case.expected, (try ctx.evaluate(case.source)).asStr());
+        const after = ctx.bytecodeAdmissionSnapshot();
+        try std.testing.expectEqual(@as(u64, @intFromBool(case.compiled)), after.count(.program_compiled) - before.count(.program_compiled));
+        try std.testing.expectEqual(@as(u64, @intFromBool(!case.compiled)), after.count(.program_policy_legacy_arguments) - before.count(.program_policy_legacy_arguments));
+    }
 }
 
 test "forced tree-walker and required bytecode preserve exact observable state" {
