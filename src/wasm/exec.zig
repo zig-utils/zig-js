@@ -4114,27 +4114,47 @@ fn q15MulRoundSaturate(left: u128, right: u128) u128 {
 }
 
 fn relaxedDotI16x8(left: u128, right: u128) u128 {
+    // WebAssembly Relaxed SIMD permits either signed i8*i8 pairwise dot
+    // (AArch64 NEON) or SSSE3 `pmaddubsw(right_u8, left_i8)` with saturating
+    // i16 pairwise sums (x86-64 baseline/optimizer). Match the host native
+    // tier so differential tests stay bit-exact across all tiers.
     const a: [16]i8 = @bitCast(left);
-    const b: [16]i8 = @bitCast(right);
     var result: [8]i16 = undefined;
-    for (0..8) |lane| {
-        const first = @as(i16, a[lane * 2]) * @as(i16, b[lane * 2]);
-        const second = @as(i16, a[lane * 2 + 1]) * @as(i16, b[lane * 2 + 1]);
-        result[lane] = first +% second;
+    if (@import("builtin").cpu.arch == .x86_64) {
+        const b: [16]u8 = @bitCast(right);
+        for (0..8) |lane| {
+            const sum: i32 = @as(i32, a[lane * 2]) * @as(i32, b[lane * 2]) +
+                @as(i32, a[lane * 2 + 1]) * @as(i32, b[lane * 2 + 1]);
+            result[lane] = @intCast(std.math.clamp(sum, std.math.minInt(i16), std.math.maxInt(i16)));
+        }
+    } else {
+        const b: [16]i8 = @bitCast(right);
+        for (0..8) |lane| {
+            const first = @as(i16, a[lane * 2]) * @as(i16, b[lane * 2]);
+            const second = @as(i16, a[lane * 2 + 1]) * @as(i16, b[lane * 2 + 1]);
+            result[lane] = first +% second;
+        }
     }
     return @bitCast(result);
 }
 
 fn relaxedDotAddI32x4(left: u128, right: u128, addend: u128) u128 {
-    const a: [16]i8 = @bitCast(left);
-    const b: [16]i8 = @bitCast(right);
     const c: [4]i32 = @bitCast(addend);
     var result: [4]i32 = undefined;
-    for (0..4) |lane| {
-        var sum = c[lane];
-        for (0..4) |part|
-            sum +%= @as(i32, a[lane * 4 + part]) * @as(i32, b[lane * 4 + part]);
-        result[lane] = sum;
+    if (@import("builtin").cpu.arch == .x86_64) {
+        const pairs: [8]i16 = @bitCast(relaxedDotI16x8(left, right));
+        for (0..4) |lane| {
+            result[lane] = c[lane] +% @as(i32, pairs[lane * 2]) +% @as(i32, pairs[lane * 2 + 1]);
+        }
+    } else {
+        const a: [16]i8 = @bitCast(left);
+        const b: [16]i8 = @bitCast(right);
+        for (0..4) |lane| {
+            var sum = c[lane];
+            for (0..4) |part|
+                sum +%= @as(i32, a[lane * 4 + part]) * @as(i32, b[lane * 4 + part]);
+            result[lane] = sum;
+        }
     }
     return @bitCast(result);
 }

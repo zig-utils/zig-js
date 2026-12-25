@@ -4546,7 +4546,7 @@ pub fn compileFunction(
     def_idx: u32,
     has_calls: bool,
 ) OptError!CompiledFunc {
-    if (!baseline.supported) return error.UnsupportedTarget;
+    if (!baseline.supported or builtin.cpu.arch != .aarch64) return error.UnsupportedTarget;
     var cc = try compileAArch64CodeWithFeatures(gpa, mod, mem0_usable, def_idx, has_calls, host_has_lse, host_has_dotprod);
     defer cc.deinit();
     const memory = executable_memory.Memory.initFromBytes(cc.code) catch |err| switch (err) {
@@ -4927,7 +4927,11 @@ test "wasm optimize aarch64: out-of-line checkpoint stubs, CMN/swapped compares,
             return if (st.calls >= st.stop_at) 1 else 0;
         }
     };
-    var compiled_loop = try compileFunction(alloc, mod, true, 0, false);
+    var compiled_loop = switch (builtin.cpu.arch) {
+        .aarch64 => try compileFunction(alloc, mod, true, 0, false),
+        .x86_64 => try @import("optimize_x86_64.zig").compileFunction(alloc, mod, true, 0, false),
+        else => return error.SkipZigTest,
+    };
     defer compiled_loop.memory.deinit();
     var chk = ChkState{ .stop_at = 2 };
     var frame_buf: [32]u64 = @splat(0);
